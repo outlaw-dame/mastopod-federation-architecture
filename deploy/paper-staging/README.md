@@ -2071,3 +2071,46 @@ returned before merge. Production signup remains **CLOSED**, and
 federation P0 #186 remains open until actual separately administered
 immutable custody, nonrewindable signed latest-head, owner consent,
 OAuth/PDS fencing and physical multi-store recovery are proved.
+
+## Storj local AWS CLI read-only preflight — CLOSED (2026-11-28)
+
+Staging only advances the ActivityPods source from
+`52fd9ba44bd493c0d9fa7222714249b2a1daa05e` to
+merged [ActivityPods PR #326](https://github.com/outlaw-dame/activity-pods/pull/326)
+`ad136d04ff14baf0df4636517b947b33773419df`,
+tested exact PR head `89a6060294ceb6e2a7a7b923ad82997774ec0359`.
+The federation source pin, all five immutable OCI image digests,
+and `release=CLOSED` remain unchanged.
+
+A **NONACTIVATED** AWS CLI v2 operator helper,
+`pod-provider/backend/scripts/probe-storj-cli-readonly.sh`,
+uses exactly two read-only Storj S3 API calls with the pre-provisioned
+local `storj-custody-reader` AWS CLI profile, approved gateway and
+`paper-worm-disposable` bucket. On real API responses it requires
+bucket versioning `Enabled`, Object Lock `Enabled`, and a default
+COMPLIANCE rule of at least 400 days (or 2 years).
+The helper cannot create or modify objects, buckets, retention,
+provider accounts, keys or production signup. It never reads the S3
+secret into shell variables; it refuses AWS ambient identity/config
+file overrides, custom S3 service models (including on-disk
+`~/.aws/models`), dynamic assume-role, credential-process and SSO
+profiles, and non-v2 AWS CLI. Read-only retries are bounded to 3,
+while all production release flags remain explicitly false.
+
+Codex initially found **two P1 concerns** on AWS credential/config
+file redirection and user-controlled S3 service models. Both were
+fixed and review threads resolved before merging #326. Exact-head
+upstream S3 contract, independent restore-witness, backend,
+lint/regressions all **SUCCESS** on
+`89a6060294ceb6e2a7a7b923ad82997774ec0359`.
+
+The Storj browser showed that the restricted
+`paper-custody-reader` grant exists under the `APods_test`
+project. **No live S3 API requests have been executed by CI,
+ChatGPT, GitHub or this staging pin.** The operator must configure
+its secret locally and run the newly merged helper to establish
+actual provider response evidence. A successful read-only report
+still does NOT prove independently administered custody, immutable
+exact-version hostile rejection, an independently signed monotonic
+latest head, owner consent, PITR recovery or hosted positive signup.
+Federation production P0 #186 stays OPEN; `release=CLOSED`.
