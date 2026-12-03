@@ -108,7 +108,8 @@ async function callPipeline(deps: MediaTakedownDeps, action: "block" | "unblock"
     method: "POST",
     headers: { authorization: `Bearer ${deps.pipelineToken}`, "content-type": "application/json" },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(5_000),
+    // A block can move every public object of a local video (segments included) into quarantine.
+    signal: AbortSignal.timeout(action === "block" ? 60_000 : 30_000),
   });
   await response.arrayBuffer().catch(() => undefined);
   if (!response.ok) throw internal(`Media pipeline ${action} failed with status ${response.status}`);
