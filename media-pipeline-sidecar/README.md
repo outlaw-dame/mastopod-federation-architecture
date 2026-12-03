@@ -81,15 +81,24 @@ URL priority for externally served media:
 2. `S3_PUBLIC_BASE_URL` if configured.
 3. Provider endpoint/bucket fallback.
 
-## Filebase + IPFS Notes
+## Hash-keyed bucket behind the CDN
 
-Filebase is compatible because it exposes an S3 API for object writes and can additionally expose objects through an IPFS gateway model.
+Public media is content-addressed: the key is the SHA-256 of the processed bytes, so identical media from any number
+of owners is one object, and the object never changes, so it can be cached for a year.
 
-Operational impact versus plain S3:
-- Object persistence still uses S3 semantics in this service.
-- Optional gateway links are CID-based through `IPFS_GATEWAY_BASE` (with backward compatibility for `FILEBASE_GATEWAY_BASE`).
-- Gateway-read latency and propagation can differ from direct S3 reads depending on gateway caching/availability.
-- If strict low-latency media delivery is required, prefer CDN/object URL delivery and treat IPFS gateway URLs as secondary access paths.
+- **Delivery:** `CLOUDFLARE_MEDIA_DOMAIN` (or `S3_PUBLIC_BASE_URL`) should front the S3 bucket. Objects carry
+  `Cache-Control: public, max-age=31536000, immutable`; streaming manifests carry a short policy; private and transient
+  objects carry `private, no-store`. Configure the CDN to send `X-Content-Type-Options: nosniff` for this host.
+- **IPFS links are optional.** `MEDIA_IPFS_LINKS_ENABLED` is `auto` by default: on for Filebase (the only provider that
+  returns a CID in object metadata), off elsewhere. Gateway URLs are secondary; nothing in the pipeline or the pod uses
+  them for delivery. Filebase forbids serving its IPFS gateway through a third-party CDN, so keep
+  `IPFS_GATEWAY_BASE` on Filebase's own host; the sidecar logs a warning at startup if it shares the CDN's host.
+  Every object in a Filebase bucket is published to the public IPFS DHT, which is why private media never goes there.
+- **Dedupe:** existing content-addressed objects are not rewritten (`HEAD` before `PUT`,
+  `MEDIA_SKIP_EXISTING_OBJECTS=true`). Where the provider supports it, writes are conditional (`If-None-Match: *`), so
+  two workers racing on the same hash cannot both write; `S3_CONDITIONAL_WRITES` is `auto` (on for AWS S3 and
+  Cloudflare R2), and a provider answering `501` gets one unconditional retry. Transient hand-off objects are never
+  conditional.
 
 ## Private media tier
 

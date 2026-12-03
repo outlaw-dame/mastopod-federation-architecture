@@ -393,17 +393,33 @@ async function putObjectWithRetry(
   if (target.kind !== 's3') {
     throw new Error('putObjectWithRetry called for a local object');
   }
+  // Content-addressed keys never change content, so a conditional create is
+  // safe: if another worker already wrote the key, 412 means "done".
+  let conditional = config.s3ConditionalWrites && objectClass !== 'transient';
   await retryAsync(async () => {
-    await target.client.send(new PutObjectCommand({
-      Bucket: target.bucket,
-      Key: key,
-      Body: bodyFactory(),
-      ContentType: contentType,
-      CacheControl: policy.cacheControl,
-      ContentDisposition: policy.contentDisposition,
-      Metadata: policy.metadata,
-      Tagging: policy.tagging
-    }));
+    try {
+      await target.client.send(new PutObjectCommand({
+        Bucket: target.bucket,
+        Key: key,
+        Body: bodyFactory(),
+        ContentType: contentType,
+        CacheControl: policy.cacheControl,
+        ContentDisposition: policy.contentDisposition,
+        Metadata: policy.metadata,
+        Tagging: policy.tagging,
+        IfNoneMatch: conditional ? '*' : undefined
+      }));
+    } catch (error) {
+      const status = httpStatusOf(error);
+      if (conditional && (status === 412 || status === 409)) {
+        return;
+      }
+      if (conditional && status === 501) {
+        // Provider does not implement conditional writes: fall back once.
+        conditional = false;
+      }
+      throw error;
+    }
   }, {
     retries: 3,
     baseDelayMs: 400,
@@ -511,6 +527,42 @@ function bodyToReadable(body: unknown): Readable {
   }
 
   throw new Error('Unsupported S3 body type');
+}
+
+function httpStatusOf(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const status = (error as { $metadata?: { httpStatusCode?: unknown } }).$metadata?.httpStatusCode;
+  return typeof status === 'number' ? status : undefined;
+}
+
+/**
+ * Delivery settings that break a provider's terms or leak private media.
+ * Logged at startup; see README "Hash-keyed bucket behind the CDN".
+ */
+export function mediaDeliveryConfigWarnings(): string[] {
+  const warnings: string[] = [];
+  const hostOf = (value: string): string | null => {
+    try {
+      return new URL(value.includes('://') ? value : `https://${value}`).hostname.toLowerCase();
+    } catch {
+      return null;
+    }
+  };
+  const gatewayHost = hostOf(config.ipfsGatewayBase);
+  const cdnHosts = [config.cloudflareMediaDomain, config.s3.publicBaseUrl, config.mediaPrivateBaseUrl]
+    .filter(Boolean)
+    .map((value) => hostOf(value))
+    .filter((value): value is string => Boolean(value));
+  if (gatewayHost && cdnHosts.includes(gatewayHost)) {
+    warnings.push(
+      'IPFS_GATEWAY_BASE uses the same host as the media CDN. Filebase forbids serving its IPFS gateway through a '
+      + 'third-party CDN; point the CDN at the S3 bucket and keep gateway links on the provider\'s own host.'
+    );
+  }
+  if (config.mediaIpfsLinksEnabled && !/(^|\.)filebase\.com$/i.test(hostOf(config.s3.endpoint) || '')) {
+    warnings.push('MEDIA_IPFS_LINKS_ENABLED is on but the S3 endpoint is not Filebase; no CID will be found and each upload pays an extra HEAD.');
+  }
+  return warnings;
 }
 
 function isMissingObjectError(error: unknown): boolean {

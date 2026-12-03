@@ -11,6 +11,7 @@ import { sanitizeOptionalText } from '../ingest/sanitizeMetadata';
 import { logger } from '../logger';
 import { handleLocalMediaDelivery } from './localMediaDelivery';
 import { handleInternalBlobs } from './internalBlobs';
+import { assertPrivateMediaConfig, mediaDeliveryConfigWarnings } from '../storage/filebaseClient';
 import { appendVaryHeader, resolveLocale, t, type Locale } from './i18n';
 
 const bodySchema = z.object({
@@ -224,6 +225,10 @@ function localizeFlattenedValidation(
 async function main(): Promise<void> {
   if (!config.token) {
     throw new Error('INTERNAL_BEARER_TOKEN must be set');
+  }
+  assertPrivateMediaConfig();
+  for (const warning of mediaDeliveryConfigWarnings()) {
+    logger.warn({ warning }, 'media-delivery-config-warning');
   }
   await initRedis();
   await new Promise<void>((resolve, reject) => {

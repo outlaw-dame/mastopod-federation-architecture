@@ -25,6 +25,19 @@ function parseNonEmptyString(value: string | undefined, fallback: string): strin
   return normalized.length > 0 ? normalized : fallback;
 }
 
+function parseBooleanOrAuto(value: string | undefined, auto: boolean): boolean {
+  if (value === undefined || value.trim().toLowerCase() === 'auto' || value.trim() === '') return auto;
+  return parseBoolean(value, auto);
+}
+
+function endpointHostMatches(endpoint: string, pattern: RegExp): boolean {
+  try {
+    return pattern.test(new URL(endpoint).hostname);
+  } catch {
+    return false;
+  }
+}
+
 function parsePositiveIntList(value: string | undefined, fallback: number[]): number[] {
   if (!value || value.trim().length === 0) {
     return fallback;
@@ -169,8 +182,24 @@ function loadConfigFromEnv() {
     mediaSignedUrlMaxTtlSeconds: parsePositiveInt(process.env.MEDIA_SIGNED_URL_MAX_TTL_SECONDS, 7 * 24 * 60 * 60),
     mediaPrivateMaxCacheSeconds: parsePositiveInt(process.env.MEDIA_PRIVATE_MAX_CACHE_SECONDS, 3600),
     mediaPrivateAllowIpfsProvider: parseBoolean(process.env.MEDIA_PRIVATE_ALLOW_IPFS_PROVIDER, false),
-    /** Ask the store for an IPFS CID on public originals (Filebase). Optional; CDN URLs stay primary. */
-    mediaIpfsLinksEnabled: parseBoolean(process.env.MEDIA_IPFS_LINKS_ENABLED, true),
+    /**
+     * Ask the store for an IPFS CID on public originals. Optional; CDN URLs
+     * stay primary. auto (default): on for Filebase, the only provider that
+     * returns one, off elsewhere so other providers skip a HEAD per upload.
+     */
+    mediaIpfsLinksEnabled: parseBooleanOrAuto(
+      process.env.MEDIA_IPFS_LINKS_ENABLED,
+      endpointHostMatches(process.env.S3_ENDPOINT || 'https://s3.filebase.com', /(^|\.)filebase\.com$/i)
+    ),
+    /**
+     * Write content-addressed objects with If-None-Match: * so two workers
+     * racing on the same hash cannot both write. auto (default): on for AWS S3
+     * and Cloudflare R2, which document conditional writes; off elsewhere.
+     */
+    s3ConditionalWrites: parseBooleanOrAuto(
+      process.env.S3_CONDITIONAL_WRITES,
+      endpointHostMatches(process.env.S3_ENDPOINT || 'https://s3.filebase.com', /(^|\.)(amazonaws\.com|r2\.cloudflarestorage\.com)$/i)
+    ),
     /** Skip re-uploading content-addressed objects that already exist (HEAD before PUT). */
     mediaSkipExistingObjects: parseBoolean(process.env.MEDIA_SKIP_EXISTING_OBJECTS, true),
     privateS3: {
