@@ -37,7 +37,10 @@ disposable runs passed on December 3, 2026:
 [The papel-staging project](https://railway.com/project/93161ec9-89dc-49a2-82a4-45220f357245)
 has a staging environment with successful PostgreSQL 18.7 and Redis 8.2
 deployments. Both have persistent volumes and no public TCP proxies. The
-PostgreSQL database has no application tables yet.
+PostgreSQL database has no application tables yet. The private
+[Fuseki service](https://railway.com/project/93161ec9-89dc-49a2-82a4-45220f357245/service/b80b6aa8-3cf1-4546-beb9-11b2782997a9)
+deployed the pinned SemApps image with a persistent volume at `/fuseki`.
+Provider connectivity and the separate protected consent store remain pending.
 
 Railway Pro is active and PostgreSQL point-in-time recovery is enabled.
 Railway created a volume snapshot before applying the change, and the
