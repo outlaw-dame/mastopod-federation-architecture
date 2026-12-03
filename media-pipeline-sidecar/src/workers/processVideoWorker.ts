@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { MediaStreams } from '../contracts/MediaStreams';
 import { logger } from '../logger';
-import { processVideoFile, videoExtensionForMime } from '../processing/video';
+import { processVideoFile, stripVideoContainerMetadata, videoExtensionForMime } from '../processing/video';
 import { enqueue } from '../queue/producer';
 import { runSecureWorker } from '../queue/secureWorker';
 import { rename } from 'node:fs/promises';
@@ -47,7 +47,23 @@ runSecureWorker({
         throw new Error('Missing transient video object reference');
       }
 
-      const processed = await processVideoFile(inputPath, message.mimeType);
+      // The stored original is public on the CDN for public posts, so it must
+      // not carry the location and device tags the camera wrote. MP4 and
+      // QuickTime sources are remuxed into a clean MP4; the asset is keyed by
+      // the cleaned bytes.
+      let sourcePath = inputPath;
+      let sourceMimeType = message.mimeType;
+      if (sourceMimeType === 'video/mp4' || sourceMimeType === 'video/quicktime') {
+        const strippedPath = path.join(scratchDir, 'source-video-clean.mp4');
+        if (await stripVideoContainerMetadata(inputPath, strippedPath)) {
+          sourcePath = strippedPath;
+          sourceMimeType = 'video/mp4';
+        } else {
+          logger.warn({ traceId: message.traceId || null }, 'process-video-worker-metadata-strip-failed');
+        }
+      }
+
+      const processed = await processVideoFile(sourcePath, sourceMimeType);
 
       if (!shouldUploadDerivatives(visibility)) {
         // No private store: private video never leaves the pod; skip
@@ -86,7 +102,7 @@ runSecureWorker({
       const layout = mediaObjectLayout(processed.sha256, visibility);
       const original = await uploadFileToFilebase({
         key: layout.original(videoExtensionForMime(processed.mimeType)),
-        filePath: inputPath,
+        filePath: sourcePath,
         contentType: processed.mimeType,
         resolveCid: visibility === 'public',
         objectClass: 'canonical-original'

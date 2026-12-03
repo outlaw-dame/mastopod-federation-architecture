@@ -154,10 +154,22 @@ needs a reference count across owners and a CDN purge; that is follow-up work.
 The fedify sidecar stores ATProto blobs here so that each blob's bytes live once, in the same hash-keyed bucket as
 ActivityPub media:
 
-- `PUT /internal/blobs/<sha256>` with the exact bytes and `Content-Type` (image, video or audio). The body is hashed and
-  must match the path; it is stored at `<sha256>.<ext>`, the key the pipeline already uses for originals, and not
-  rewritten if it exists. Limit: `MEDIA_BLOB_MAX_BYTES` (100 MB).
-- `GET /internal/blobs/<sha256>?mimeType=<type>` returns the bytes.
+- `PUT /internal/blobs/<sha256>` with the exact bytes and `Content-Type` (image, video, audio or `text/vtt` captions).
+  The body is hashed and must match the path. The sniffed type wins over the declared one, as in the reference PDS, and
+  the response returns it. With `x-reject-location-metadata: 1` an image with an EXIF GPS block or a video with
+  location atoms is refused (422): ATProto blobs must stay byte-exact, so refusing is the only way to keep a location
+  out of them. Stored at `<sha256>.<ext>`. Limit: `MEDIA_BLOB_MAX_BYTES` (100 MB).
+- `GET /internal/blobs/<sha256>?mimeType=<type>` returns the bytes; `GET .../<sha256>/meta?mimeType=` returns size and
+  CDN URL.
+- `POST /internal/blobs/prepare?profile=<p>` (body = source bytes) or `POST /internal/blobs/<sha256>/prepare?profile=<p>
+  &mimeType=` stores an ATProto rendition and returns its SHA-256. Profiles follow the app.bsky lexicon limits:
+  `post-image` (image/*, 2,000,000 bytes), `external-thumb` (image/*, 1,000,000), `profile-image` (PNG or JPEG,
+  1,000,000), `post-video` (MP4, 300 MB). An image that fits is the pipeline's own canonical WebP, so ActivityPub and
+  ATProto publish the same bytes; otherwise it is downscaled with the same privacy processing. Video is remuxed (or
+  transcoded) to MP4 without container metadata.
+- `DELETE /internal/blobs/<sha256>?mimeType=` deletes the object unless a canonical media asset uses the same SHA-256.
+- `POST /internal/blobs/<sha256>/quarantine?mimeType=` and `/unquarantine` move the object to the private store
+  (`private/quarantine/...`) and back, for takedowns. The CDN may still hold a cached copy: purge it separately.
 
 Both need `Authorization: Bearer $INTERNAL_BEARER_TOKEN`. The blob CID is CIDv1, raw, SHA-256 of the same bytes, so the
 fedify sidecar derives it from the key without rehashing. Fedify settings: `MEDIA_PIPELINE_BLOB_BASE_URL`,

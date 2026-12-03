@@ -1,14 +1,41 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { fileTypeFromBuffer } from 'file-type';
 import { config } from '../config/config';
 import { logger } from '../logger';
-import { downloadFromFilebase, headFilebaseObject, uploadToFilebase } from '../storage/filebaseClient';
+import {
+  deleteFromFilebase,
+  downloadFromFilebase,
+  headFilebaseObject,
+  uploadToFilebase
+} from '../storage/filebaseClient';
+import { buildMediaObjectUrl } from '../storage/mediaObjectLayout';
+import { loadAsset } from '../storage/assetStore';
+import { hasLocationMetadata } from '../processing/locationMetadata';
+import {
+  isAtprotoRenditionProfile,
+  renderForAtproto,
+  RenditionTooLargeError
+} from '../processing/atprotoRenditions';
 
 /**
  * Internal blob API for the fedify sidecar's ATProto blob store.
  *
- *   PUT /internal/blobs/<sha256>   body = exact blob bytes, Content-Type = MIME
- *   GET /internal/blobs/<sha256>?mimeType=<MIME>
+ *   PUT    /internal/blobs/<sha256>                   exact bytes (ATProto uploadBlob); the
+ *                                                     sniffed MIME type wins over the declared
+ *                                                     one, as in the reference PDS;
+ *                                                     `x-reject-location-metadata: 1` refuses
+ *                                                     media that carries a location
+ *   GET    /internal/blobs/<sha256>?mimeType=         bytes
+ *   GET    /internal/blobs/<sha256>/meta?mimeType=    { sha256, size, mimeType, url } or 404
+ *   DELETE /internal/blobs/<sha256>?mimeType=         deletes the object unless a canonical
+ *                                                     media asset uses it
+ *   POST   /internal/blobs/<sha256>/quarantine?mimeType=    moves the object out of the
+ *   POST   /internal/blobs/<sha256>/unquarantine?mimeType=  public bucket and back (takedowns)
+ *   POST   /internal/blobs/prepare?profile=<p>        body = source bytes: stores an ATProto
+ *   POST   /internal/blobs/<sha256>/prepare?profile=<p>&mimeType=   rendition (see
+ *                                                     processing/atprotoRenditions.ts) and
+ *                                                     returns { sha256, size, mimeType, url }
  *
  * Bytes are stored once at `<sha256>.<ext>` in the public bucket, the same key
  * the pipeline uses for its own processed originals, so a blob that is also an
@@ -18,7 +45,8 @@ import { downloadFromFilebase, headFilebaseObject, uploadToFilebase } from '../s
  * Bearer-authenticated with INTERNAL_BEARER_TOKEN; never exposed publicly.
  */
 
-const SHA256_PATH = /^\/internal\/blobs\/([0-9a-f]{64})$/;
+const BLOB_PATH = /^\/internal\/blobs\/([0-9a-f]{64})(?:\/(meta|quarantine|unquarantine|prepare))?$/;
+const PREPARE_PATH = '/internal/blobs/prepare';
 const MIME_EXTENSIONS: Record<string, string> = {
   'image/jpeg': 'jpg',
   'image/png': 'png',
@@ -35,7 +63,8 @@ const MIME_EXTENSIONS: Record<string, string> = {
   'audio/aac': 'aac',
   'audio/ogg': 'ogg',
   'audio/wav': 'wav',
-  'audio/webm': 'weba'
+  'audio/webm': 'weba',
+  'text/vtt': 'vtt'
 };
 
 export function blobObjectKey(sha256: string, mimeType: string): string {
@@ -48,7 +77,22 @@ function normalizeMime(value: string | undefined | null): string {
 }
 
 function isAllowedBlobMime(mimeType: string): boolean {
-  return /^(image|video|audio)\/[a-z0-9.+-]+$/.test(mimeType);
+  // text/vtt for app.bsky.embed.video captions.
+  return /^(image|video|audio)\/[a-z0-9.+-]+$/.test(mimeType) || mimeType === 'text/vtt';
+}
+
+/** The sniffed type wins when it is a known media type, as in the reference PDS. */
+async function effectiveMime(body: Buffer, declared: string): Promise<string | null> {
+  if (declared === 'text/vtt') {
+    return body.subarray(0, 16).toString('utf8').replace(/^\uFEFF/, '').startsWith('WEBVTT') ? 'text/vtt' : null;
+  }
+  const detected = (await fileTypeFromBuffer(body))?.mime?.toLowerCase();
+  if (detected && isAllowedBlobMime(detected)) return detected;
+  return detected ? null : declared;
+}
+
+function quarantineKey(sha256: string, mimeType: string): string {
+  return `private/quarantine/${blobObjectKey(sha256, mimeType)}`;
 }
 
 export function isInternalBearerAuthorized(authorizationHeader: string | undefined): boolean {
@@ -92,17 +136,35 @@ export async function handleInternalBlobs(
     return true;
   }
 
-  const match = SHA256_PATH.exec(url.pathname);
-  if (!match) {
-    writeJson(response, 404, { error: 'not-found' });
-    return true;
-  }
-  const sha256 = match[1];
-
   try {
-    if (request.method === 'PUT') {
-      const mimeType = normalizeMime(request.headers['content-type']);
-      if (!isAllowedBlobMime(mimeType)) {
+    if (url.pathname === PREPARE_PATH) {
+      if (request.method !== 'POST') return methodNotAllowed(response, 'POST');
+      const declared = normalizeMime(request.headers['content-type']);
+      const body = await readBoundedBody(request, config.blobMaxBytes);
+      if (!body) {
+        writeJson(response, 413, { error: 'payload-too-large', maxBytes: config.blobMaxBytes });
+        return true;
+      }
+      const mimeType = await effectiveMime(body, declared);
+      if (!mimeType) {
+        writeJson(response, 415, { error: 'unsupported-media-type' });
+        return true;
+      }
+      await prepareRendition(response, body, mimeType, url.searchParams.get('profile'));
+      return true;
+    }
+
+    const match = BLOB_PATH.exec(url.pathname);
+    if (!match) {
+      writeJson(response, 404, { error: 'not-found' });
+      return true;
+    }
+    const sha256 = match[1];
+    const action = match[2] ?? '';
+
+    if (action === '' && request.method === 'PUT') {
+      const declared = normalizeMime(request.headers['content-type']);
+      if (!isAllowedBlobMime(declared)) {
         writeJson(response, 415, { error: 'unsupported-media-type' });
         return true;
       }
@@ -121,23 +183,33 @@ export async function handleInternalBlobs(
         writeJson(response, 400, { error: 'digest-mismatch' });
         return true;
       }
+      const mimeType = await effectiveMime(body, declared);
+      if (!mimeType) {
+        writeJson(response, 415, { error: 'unsupported-media-type' });
+        return true;
+      }
+      if (request.headers['x-reject-location-metadata'] === '1' && (await hasLocationMetadata(body, mimeType))) {
+        writeJson(response, 422, { error: 'location-metadata' });
+        return true;
+      }
       const stored = await uploadToFilebase({
         key: blobObjectKey(sha256, mimeType),
         body,
         contentType: mimeType,
         objectClass: 'canonical-original'
       });
-      writeJson(response, 200, { sha256, size: body.byteLength, key: stored.key, url: stored.url });
+      writeJson(response, 200, { sha256, size: body.byteLength, mimeType, key: stored.key, url: stored.url });
       return true;
     }
 
-    if (request.method === 'GET') {
-      const mimeType = normalizeMime(url.searchParams.get('mimeType'));
-      if (!isAllowedBlobMime(mimeType)) {
-        writeJson(response, 400, { error: 'mimeType query parameter is required' });
-        return true;
-      }
-      const key = blobObjectKey(sha256, mimeType);
+    const mimeType = normalizeMime(url.searchParams.get('mimeType'));
+    if (!isAllowedBlobMime(mimeType)) {
+      writeJson(response, 400, { error: 'mimeType query parameter is required' });
+      return true;
+    }
+    const key = blobObjectKey(sha256, mimeType);
+
+    if (action === '' && request.method === 'GET') {
       const head = await headFilebaseObject(key);
       if (!head.exists) {
         writeJson(response, 404, { error: 'not-found' });
@@ -152,13 +224,114 @@ export async function handleInternalBlobs(
       return true;
     }
 
-    response.setHeader('allow', 'GET, PUT');
-    writeJson(response, 405, { error: 'method-not-allowed' });
-    return true;
+    if (action === 'meta' && request.method === 'GET') {
+      const head = await headFilebaseObject(key);
+      if (!head.exists) {
+        writeJson(response, 404, { error: 'not-found' });
+        return true;
+      }
+      writeJson(response, 200, { sha256, size: head.contentLength ?? null, mimeType, key, url: buildMediaObjectUrl(key) });
+      return true;
+    }
+
+    if (action === '' && request.method === 'DELETE') {
+      // A canonical media asset keyed by the same SHA-256 means ActivityPub
+      // still publishes these bytes; only the ATProto hold goes away.
+      if (await loadAsset(sha256)) {
+        writeJson(response, 200, { deleted: false, reason: 'in-use' });
+        return true;
+      }
+      const head = await headFilebaseObject(key);
+      if (head.exists) await deleteFromFilebase(key);
+      writeJson(response, 200, { deleted: head.exists });
+      return true;
+    }
+
+    if ((action === 'quarantine' || action === 'unquarantine') && request.method === 'POST') {
+      if (config.mediaPrivateStore === 'none') {
+        writeJson(response, 409, { error: 'quarantine-store-unavailable' });
+        return true;
+      }
+      const from = action === 'quarantine' ? key : quarantineKey(sha256, mimeType);
+      const to = action === 'quarantine' ? quarantineKey(sha256, mimeType) : key;
+      const head = await headFilebaseObject(from);
+      if (!head.exists) {
+        writeJson(response, 200, { moved: false });
+        return true;
+      }
+      const bytes = await downloadFromFilebase(from);
+      await uploadToFilebase({ key: to, body: bytes, contentType: mimeType, objectClass: 'canonical-original' });
+      await deleteFromFilebase(from);
+      // The CDN may still hold a cached copy of the public object; purging it
+      // is an operator step outside this service.
+      writeJson(response, 200, { moved: true });
+      return true;
+    }
+
+    if (action === 'prepare' && request.method === 'POST') {
+      const head = await headFilebaseObject(key);
+      if (!head.exists) {
+        writeJson(response, 404, { error: 'not-found' });
+        return true;
+      }
+      await prepareRendition(response, await downloadFromFilebase(key), mimeType, url.searchParams.get('profile'));
+      return true;
+    }
+
+    return methodNotAllowed(response, 'GET, PUT, DELETE, POST');
   } catch (error) {
     logger.error({ error: error instanceof Error ? error.message : String(error) }, 'internal-blob-request-failed');
     if (!response.headersSent) writeJson(response, 502, { error: 'storage-unavailable' });
     else response.destroy();
     return true;
+  }
+}
+
+function methodNotAllowed(response: ServerResponse<IncomingMessage>, allow: string): true {
+  response.setHeader('allow', allow);
+  writeJson(response, 405, { error: 'method-not-allowed' });
+  return true;
+}
+
+async function prepareRendition(
+  response: ServerResponse<IncomingMessage>,
+  source: Buffer,
+  mimeType: string,
+  profile: string | null
+): Promise<void> {
+  if (!isAtprotoRenditionProfile(profile)) {
+    writeJson(response, 400, { error: 'profile must be post-image, external-thumb, profile-image or post-video' });
+    return;
+  }
+  const expectsVideo = profile === 'post-video';
+  if (expectsVideo !== mimeType.startsWith('video/') || (!expectsVideo && !mimeType.startsWith('image/'))) {
+    writeJson(response, 415, { error: 'unsupported-media-type' });
+    return;
+  }
+  try {
+    const rendition = await renderForAtproto(source, mimeType, profile);
+    const sha256 = createHash('sha256').update(rendition.buffer).digest('hex');
+    const stored = await uploadToFilebase({
+      key: blobObjectKey(sha256, rendition.mimeType),
+      body: rendition.buffer,
+      contentType: rendition.mimeType,
+      objectClass: 'canonical-original'
+    });
+    writeJson(response, 200, {
+      sha256,
+      size: rendition.buffer.byteLength,
+      mimeType: rendition.mimeType,
+      width: rendition.width,
+      height: rendition.height,
+      sourceSha256: createHash('sha256').update(source).digest('hex'),
+      key: stored.key,
+      url: stored.url
+    });
+  } catch (error) {
+    if (error instanceof RenditionTooLargeError) {
+      writeJson(response, 422, { error: 'rendition-too-large' });
+      return;
+    }
+    throw error;
   }
 }

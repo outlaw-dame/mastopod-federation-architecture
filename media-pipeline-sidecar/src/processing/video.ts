@@ -258,6 +258,8 @@ async function transcodePlaybackVariants(options: {
         '-y',
         '-i',
         options.inputPath,
+        '-map_metadata',
+        '-1',
         '-map',
         '0:v:0',
         '-map',
@@ -448,6 +450,8 @@ async function renderHlsManifest(
         '-y',
         '-i',
         source.filePath,
+        '-map_metadata',
+        '-1',
         '-map',
         '0:v:0',
         '-map',
@@ -561,6 +565,8 @@ async function renderDashManifest(
       '-y',
       '-i',
       defaultSource.filePath,
+      '-map_metadata',
+      '-1',
       '-map',
       '0:v:0',
       '-map',
@@ -701,3 +707,32 @@ function toVariantSlug(label: string): string {
 
   return slug || 'variant';
 }
+
+/**
+ * Copies a video with container metadata removed: global and per-stream tags,
+ * chapters, and the location atoms phones write (ISO 6709 `©xyz`, Apple's
+ * `com.apple.quicktime.location.ISO6709`, 3GPP `loci`). Streams are copied,
+ * not re-encoded. Returns false when the container cannot be remuxed; the
+ * caller then keeps the source, and renditions still drop the metadata.
+ */
+export async function stripVideoContainerMetadata(inputPath: string, outputPath: string): Promise<boolean> {
+  const ffmpegBinary = getFfmpegPath() || 'ffmpeg';
+  try {
+    await execFileAsync(ffmpegBinary, [
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-i', inputPath,
+      '-map', '0:v', '-map', '0:a?',
+      '-c', 'copy',
+      '-map_metadata', '-1', '-map_chapters', '-1',
+      '-movflags', '+faststart',
+      '-f', 'mp4',
+      outputPath
+    ], {
+      timeout: config.videoRenditionTimeoutMs
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
