@@ -48,6 +48,7 @@ import {
   createFederation,
   type Context,
   type Federation,
+  type FederationOptions,
   type InboxContext,
   type KvStore,
 } from "@fedify/fedify";
@@ -116,6 +117,13 @@ export interface FedifyAdapterConfig {
    * proxied from ActivityPods.
    */
   sidecarServiceActors?: string[];
+  /**
+   * Override Fedify's document loader factory (used for remote actor and key
+   * fetches during inbox signature verification). Leave unset in production:
+   * Fedify's default loader enforces its SSRF and size protections. Intended
+   * for tests that need deterministic remote documents.
+   */
+  documentLoaderFactory?: FederationOptions<SidecarContext>["documentLoaderFactory"];
   onModerationReportDelivered?: (input: {
     meta: OutboundDeliveryModerationReportMeta;
     targetDomain: string;
@@ -762,6 +770,9 @@ ${responseBody}`,
   private buildFederation(kv: KvStore): Federation<SidecarContext> {
     const federation = createFederation<SidecarContext>({
       kv,
+      ...(this.config.documentLoaderFactory
+        ? { documentLoaderFactory: this.config.documentLoaderFactory }
+        : {}),
 
       // Fedify 2.x: documentLoaderFactory replaces deprecated documentLoader.
       // The default factory is adequate; override only if you need custom
