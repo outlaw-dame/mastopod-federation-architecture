@@ -237,6 +237,35 @@ describe("takedowns reach the bytes", () => {
     expect(binding.status).toBe("active");
     await app.close();
   });
+
+  it("lifting an account takedown restores a deactivation the owner made before it", async () => {
+    const Fastify = (await import("fastify")).default;
+    const { registerAtAdminSubjectStatusRoutes } = await import("../../xrpc/AtAdminSubjectStatusRoutes.js");
+    let binding: Record<string, unknown> = { atprotoDid: DID, status: "deactivated", updatedAt: "2026-12-01T00:00:00Z" };
+    const identityRepo = {
+      getByAtprotoDid: vi.fn(async (did: string) => (did === DID ? { ...binding } : null)),
+      update: vi.fn(async (next: Record<string, unknown>) => { binding = { ...next }; }),
+    };
+    const app = Fastify();
+    registerAtAdminSubjectStatusRoutes(app, { adminToken: "secret", identityRepo: identityRepo as never });
+    const auth = { authorization: "Bearer secret" };
+    const subject = { $type: "com.atproto.admin.defs#repoRef", did: DID };
+
+    // The moderation bridge suspends with takedown and deactivated together.
+    await app.inject({ method: "POST", url: "/xrpc/com.atproto.admin.updateSubjectStatus", headers: auth, payload: { subject, takedown: { applied: true, ref: "MOD-9" }, deactivated: { applied: true } } });
+    expect(binding["status"]).toBe("suspended");
+    const status = await app.inject({ method: "GET", url: `/xrpc/com.atproto.admin.getSubjectStatus?did=${DID}`, headers: auth });
+    expect(status.json()).toMatchObject({ takedown: { applied: true }, deactivated: { applied: true } });
+
+    await app.inject({ method: "POST", url: "/xrpc/com.atproto.admin.updateSubjectStatus", headers: auth, payload: { subject, takedown: { applied: false } } });
+    expect(binding["status"]).toBe("deactivated");
+    expect(binding["statusBeforeTakedown"]).toBeUndefined();
+
+    // Lifting a takedown that is not there does not reactivate the account either.
+    await app.inject({ method: "POST", url: "/xrpc/com.atproto.admin.updateSubjectStatus", headers: auth, payload: { subject, takedown: { applied: false } } });
+    expect(binding["status"]).toBe("deactivated");
+    await app.close();
+  });
 });
 
 describe("blob release waits for the commit", () => {

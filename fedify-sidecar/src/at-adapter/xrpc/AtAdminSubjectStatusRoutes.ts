@@ -61,15 +61,15 @@ export function registerAtAdminSubjectStatusRoutes(app: FastifyInstance, options
     if (!options.identityRepo) return reply.status(501).send({ error: 'MethodNotImplemented', message: 'Account store not configured' });
     const binding = await options.identityRepo.getByAtprotoDid(subject.did);
     if (!binding) return reply.status(400).send({ error: 'RepoNotFound', message: 'Unknown account' });
-    const status = takedown?.applied
-      ? 'suspended'
-      : deactivated?.applied
-        ? 'deactivated'
-        : (takedown && !takedown.applied) || (deactivated && !deactivated.applied)
-          ? 'active'
-          : binding.status;
-    if (status !== binding.status) {
-      await options.identityRepo.update({ ...binding, status, updatedAt: new Date().toISOString() });
+    const next = nextAccountStatus(binding, takedown, deactivated);
+    if (next.status !== binding.status || next.statusBeforeTakedown !== binding.statusBeforeTakedown) {
+      const { statusBeforeTakedown: _previous, ...rest } = binding;
+      await options.identityRepo.update({
+        ...rest,
+        status: next.status,
+        ...(next.statusBeforeTakedown ? { statusBeforeTakedown: next.statusBeforeTakedown } : {}),
+        updatedAt: new Date().toISOString(),
+      });
     }
     return reply.send({ subject: body['subject'], ...(takedown ? { takedown } : {}), ...(deactivated ? { deactivated } : {}) });
   });
@@ -94,9 +94,42 @@ export function registerAtAdminSubjectStatusRoutes(app: FastifyInstance, options
     return reply.send({
       subject: { $type: 'com.atproto.admin.defs#repoRef', did },
       takedown: { applied: binding.status === 'suspended' },
-      deactivated: { applied: binding.status === 'deactivated' },
+      deactivated: {
+        applied: binding.status === 'deactivated'
+          || (binding.status === 'suspended' && binding.statusBeforeTakedown === 'deactivated'),
+      },
     });
   });
+}
+
+type AccountStatus = 'active' | 'suspended' | 'deactivated';
+
+/**
+ * A takedown sits on top of the account's own status: applying one keeps the
+ * status it had (active, or deactivated by its owner) and lifting it restores
+ * that status. A deactivation change while taken down changes the status to
+ * restore, not the takedown. Deactivation sent with a takedown (as the
+ * moderation bridge does for a suspension) is part of that takedown.
+ */
+export function nextAccountStatus(
+  binding: { status: AccountStatus; statusBeforeTakedown?: 'active' | 'deactivated' },
+  takedown: StatusAttr | null,
+  deactivated: StatusAttr | null,
+): { status: AccountStatus; statusBeforeTakedown?: 'active' | 'deactivated' } {
+  const suspended = binding.status === 'suspended';
+  const own: 'active' | 'deactivated' = suspended ? (binding.statusBeforeTakedown ?? 'active') : binding.status === 'deactivated' ? 'deactivated' : 'active';
+  if (takedown?.applied) return { status: 'suspended', statusBeforeTakedown: own };
+  if (takedown) {
+    if (deactivated) return { status: deactivated.applied ? 'deactivated' : 'active' };
+    return { status: own };
+  }
+  if (deactivated) {
+    const changed = deactivated.applied ? 'deactivated' : 'active';
+    return suspended ? { status: 'suspended', statusBeforeTakedown: changed } : { status: changed };
+  }
+  return binding.statusBeforeTakedown
+    ? { status: binding.status, statusBeforeTakedown: binding.statusBeforeTakedown }
+    : { status: binding.status };
 }
 
 function parseSubject(value: unknown): { kind: 'repo'; did: string } | { kind: 'blob'; did: string; cid: string } | null {

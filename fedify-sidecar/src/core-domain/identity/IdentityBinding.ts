@@ -241,6 +241,13 @@ export interface IdentityBinding {
   status: 'active' | 'suspended' | 'deactivated';
 
   /**
+   * While suspended (taken down): the status the account had before the
+   * takedown, restored when it is lifted, so lifting a takedown does not
+   * reactivate an account its owner had deactivated.
+   */
+  statusBeforeTakedown?: 'active' | 'deactivated';
+
+  /**
    * ISO 8601 timestamp of binding creation
    */
   createdAt: string;
