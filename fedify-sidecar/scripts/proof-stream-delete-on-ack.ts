@@ -93,6 +93,9 @@ const queueConfig = {
   consumerId: `proof-${suffix}`,
   blockTimeoutMs: 100,
   claimIdleTimeMs: 60_000,
+  // One entry per read, so exactly one entry is delivered (pending) below.
+  readBatchCount: 1,
+  claimBatchCount: 1,
   maxStreamLength: 5,
   maxDlqLength: 2,
 };

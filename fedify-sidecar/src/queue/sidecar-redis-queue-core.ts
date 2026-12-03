@@ -30,6 +30,7 @@ import {
   REDIS_STREAM_AT_CAPACITY,
   REDIS_STREAM_GROUP_CARDINALITY,
   ackAndDelete,
+  appendOneWithAdmission,
   appendWithAdmission,
   reclaimAcknowledgedHistory,
 } from "./redis-stream-retention.js";
@@ -325,7 +326,7 @@ export class RedisStreamsQueue {
   async enqueueInbound(envelope: InboundEnvelope): Promise<void> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
-    const [messageId] = await appendWithAdmission(this.redis as any, this.inboundStreamKey, [
+    const messageId = await appendOneWithAdmission(this.redis as any, this.inboundStreamKey, [
       {
         envelopeId: envelope.envelopeId,
         method: envelope.method,
@@ -549,7 +550,7 @@ export class RedisStreamsQueue {
   async enqueueOutboxIntent(intent: OutboxIntent): Promise<string> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
-    const [messageId] = await appendWithAdmission(
+    const messageId = await appendOneWithAdmission(
       this.redis as any,
       this.outboxIntentStreamKey,
       [this.serializeOutboxIntent(intent)],
@@ -634,7 +635,7 @@ export class RedisStreamsQueue {
   async enqueueOriginReconciliation(job: OriginReconciliationJob): Promise<string> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
-    const [messageId] = await appendWithAdmission(
+    const messageId = await appendOneWithAdmission(
       this.redis as any,
       this.originReconcileStreamKey,
       [this.serializeOriginReconciliationJob(job)],

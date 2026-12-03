@@ -197,6 +197,20 @@ export async function appendWithAdmission(
   return result as string[];
 }
 
+/** Admit exactly one record and return its stream ID. */
+export async function appendOneWithAdmission(
+  redis: StreamEvalClient,
+  streamKey: string,
+  records: [Record<string, string>],
+  capacity: number,
+): Promise<string> {
+  const [id] = await appendWithAdmission(redis, streamKey, records, capacity);
+  if (id === undefined) {
+    throw new Error(`Unexpected Redis Stream admission result for ${streamKey}`);
+  }
+  return id;
+}
+
 /** Acknowledge and delete one entry of a single-group work stream. */
 export async function ackAndDelete(
   redis: StreamEvalClient,
