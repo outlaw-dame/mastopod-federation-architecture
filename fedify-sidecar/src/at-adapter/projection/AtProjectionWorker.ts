@@ -167,18 +167,24 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
   private async persistAndUpdateRepoState(repoState: any, commitResult: any): Promise<void> {
     // Blob side of the commit first: a record that references a blob this
     // account does not hold, or with the wrong type or size, is refused before
-    // anything is written (as the reference PDS does).
-    if (this.deps.blobLifecycle && Array.isArray(commitResult?.ops)) {
-      await this.deps.blobLifecycle.applyWrites(
-        commitResult.did,
-        commitResult.ops.map((op: any) => ({
-          action: op.opType,
-          uri: `at://${commitResult.did}/${op.collection}/${op.rkey}`,
-          collection: op.collection,
-          ...(op.record !== undefined && op.record !== null ? { record: op.record } : {}),
-        }))
-      );
-    }
+    // anything is written (as the reference PDS does). New blobs are linked
+    // before the commit is saved; blobs that updated or deleted records stop
+    // using are released only after it is saved, so a failed save never
+    // leaves a stored record pointing at deleted bytes.
+    const lifecycle = this.deps.blobLifecycle;
+    const blobPlan = lifecycle && Array.isArray(commitResult?.ops)
+      ? await lifecycle.prepareWrites(
+          commitResult.did,
+          commitResult.ops.map((op: any) => ({
+            action: op.opType,
+            uri: `at://${commitResult.did}/${op.collection}/${op.rkey}`,
+            collection: op.collection,
+            ...(op.record !== undefined && op.record !== null ? { record: op.record } : {}),
+          }))
+        )
+      : null;
+    if (lifecycle && blobPlan) await lifecycle.linkWrites(blobPlan);
+
     await this.persistenceService.persist(commitResult);
 
     const updatedState: any = {
@@ -192,6 +198,20 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
       await this.repoRegistry.update(updatedState);
     } catch {
       // Repo may have been removed/recreated concurrently; best-effort update only.
+    }
+
+    if (lifecycle && blobPlan) {
+      try {
+        await lifecycle.releaseWrites(blobPlan);
+      } catch (error) {
+        // The commit is saved; failing here only keeps bytes longer than
+        // needed. Do not fail (and so retry) a projection that already landed.
+        console.warn('[AtProjectionWorker] releasing unreferenced blobs failed', {
+          did: commitResult.did,
+          rev: commitResult.rev,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
     }
   }
 

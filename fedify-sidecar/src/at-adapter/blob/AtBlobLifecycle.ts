@@ -58,6 +58,13 @@ export interface BlobRecordWrite {
 
 export type BlobAccess = 'ok' | 'not-found' | 'takendown';
 
+/** The validated blob side of one commit (see AtBlobLifecycle.prepareWrites). */
+export interface BlobCommitPlan {
+  readonly did: string;
+  readonly writes: readonly BlobRecordWrite[];
+  readonly additions: ReadonlyArray<{ uri: string; cid: string }>;
+}
+
 export class BlobLifecycleError extends Error {
   constructor(
     message: string,
@@ -115,11 +122,23 @@ export class AtBlobLifecycle {
   }
 
   /**
-   * Validates and applies the blob side of one commit. Throws before anything
-   * changes if a created or updated record references a blob this DID does
-   * not hold, with a different MIME type or size, or outside lexicon limits.
+   * Validates and applies the blob side of one commit in a single step. A
+   * caller that stores the commit should use prepareWrites, linkWrites and
+   * releaseWrites around its own write instead, so that no bytes are released
+   * before the commit that stops using them is saved.
    */
   async applyWrites(did: string, writes: readonly BlobRecordWrite[]): Promise<void> {
+    const plan = await this.prepareWrites(did, writes);
+    await this.linkWrites(plan);
+    await this.releaseWrites(plan);
+  }
+
+  /**
+   * Validates the blob side of one commit and changes nothing. Throws if a
+   * created or updated record references a blob this DID does not hold, with a
+   * different MIME type or size, or outside lexicon limits.
+   */
+  async prepareWrites(did: string, writes: readonly BlobRecordWrite[]): Promise<BlobCommitPlan> {
     const additions: Array<{ uri: string; cid: string }> = [];
     for (const write of writes) {
       if (write.action === 'delete' || write.record === undefined) continue;
@@ -149,23 +168,38 @@ export class AtBlobLifecycle {
         additions.push({ uri: write.uri, cid: ref.cid });
       }
     }
+    return { did, writes: [...writes], additions };
+  }
 
-    // Unlink records that are replaced or removed, keeping blobs this commit re-links.
-    const keep = new Set(additions.map((addition) => addition.cid));
-    for (const write of writes) {
-      if (write.action === 'create') continue;
-      const previous = await this.index.smembers(this.key('recblobs', did, write.uri));
-      await this.index.del(this.key('recblobs', did, write.uri));
-      for (const cid of previous) {
-        await this.index.srem(this.key('records', did, cid), write.uri);
-        if (!keep.has(cid)) await this.dropIfUnlinked(did, cid);
-      }
+  /**
+   * Before the commit is saved: links the blobs its records reference and makes
+   * them permanent. Releases nothing, so if saving the commit fails the stored
+   * records still have every blob they reference.
+   */
+  async linkWrites(plan: BlobCommitPlan): Promise<void> {
+    for (const { uri, cid } of plan.additions) {
+      await this.index.sadd(this.key('records', plan.did, cid), uri);
+      await this.index.sadd(this.key('recblobs', plan.did, uri), cid);
+      await this.makePermanent(plan.did, cid);
     }
+  }
 
-    for (const { uri, cid } of additions) {
-      await this.index.sadd(this.key('records', did, cid), uri);
-      await this.index.sadd(this.key('recblobs', did, uri), cid);
-      await this.makePermanent(did, cid);
+  /**
+   * After the commit is saved: unlinks blobs that updated or deleted records no
+   * longer reference, and releases each one no record of this repo links.
+   */
+  async releaseWrites(plan: BlobCommitPlan): Promise<void> {
+    for (const write of plan.writes) {
+      if (write.action === 'create') continue;
+      const keep = new Set(plan.additions.filter((addition) => addition.uri === write.uri).map((addition) => addition.cid));
+      const linked = await this.index.smembers(this.key('recblobs', plan.did, write.uri));
+      for (const cid of linked) {
+        if (keep.has(cid)) continue;
+        await this.index.srem(this.key('recblobs', plan.did, write.uri), cid);
+        await this.index.srem(this.key('records', plan.did, cid), write.uri);
+        // Blobs this commit links from another record still have that record.
+        await this.dropIfUnlinked(plan.did, cid);
+      }
     }
   }
 
