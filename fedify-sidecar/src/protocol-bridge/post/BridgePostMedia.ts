@@ -87,6 +87,7 @@ export interface RedisBridgePostMediaStoreOptions {
 }
 
 type RedisLike = {
+  set(key: string, value: string): Promise<unknown>;
   set(key: string, value: string, mode: "EX", ttlSeconds: number): Promise<unknown>;
   get(key: string): Promise<string | null>;
   del(key: string): Promise<unknown>;
@@ -94,26 +95,22 @@ type RedisLike = {
 
 export class RedisBridgePostMediaStore implements BridgePostMediaStore {
   private readonly keyPrefix: string;
-  private readonly ttlSeconds: number;
+  /** null: no expiry; descriptors live until their post is deleted or edited. */
+  private readonly ttlSeconds: number | null;
 
   public constructor(
     private readonly redis: RedisLike,
     options: RedisBridgePostMediaStoreOptions = {},
   ) {
     this.keyPrefix = options.keyPrefix ?? "protocol-bridge:post-media";
-    this.ttlSeconds = Number.isFinite(options.ttlSeconds)
+    this.ttlSeconds = Number.isFinite(options.ttlSeconds) && options.ttlSeconds! > 0
       ? Math.max(60, Math.trunc(options.ttlSeconds!))
-      : 60 * 60 * 24;
+      : null;
   }
 
   public async put(descriptor: BridgePostMediaDescriptor): Promise<void> {
     const existing = await this.get(descriptor.mediaId);
-    await this.redis.set(
-      this.buildKey(descriptor.mediaId),
-      JSON.stringify(descriptor),
-      "EX",
-      this.ttlSeconds,
-    );
+    await this.write(this.buildKey(descriptor.mediaId), JSON.stringify(descriptor));
     if (existing && existing.canonicalPostId !== descriptor.canonicalPostId) {
       await this.removeFromPostIndex(existing.canonicalPostId, existing.mediaId);
     }
@@ -174,6 +171,14 @@ export class RedisBridgePostMediaStore implements BridgePostMediaStore {
     );
   }
 
+  private async write(key: string, value: string): Promise<void> {
+    if (this.ttlSeconds === null) {
+      await this.redis.set(key, value);
+    } else {
+      await this.redis.set(key, value, "EX", this.ttlSeconds);
+    }
+  }
+
   private buildKey(mediaId: string): string {
     return `${this.keyPrefix}:${mediaId}`;
   }
@@ -218,12 +223,7 @@ export class RedisBridgePostMediaStore implements BridgePostMediaStore {
   }
 
   private async writePostIndex(canonicalPostId: string, mediaIds: string[]): Promise<void> {
-    await this.redis.set(
-      this.buildPostIndexKey(canonicalPostId),
-      JSON.stringify(Array.from(new Set(mediaIds))),
-      "EX",
-      this.ttlSeconds,
-    );
+    await this.write(this.buildPostIndexKey(canonicalPostId), JSON.stringify(Array.from(new Set(mediaIds))));
   }
 }
 

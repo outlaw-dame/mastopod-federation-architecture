@@ -1,0 +1,369 @@
+import { randomUUID } from 'node:crypto';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { config } from '../config/config';
+import type { CanonicalAsset } from '../contracts/CanonicalAsset';
+import { MediaStreams } from '../contracts/MediaStreams';
+import { logger } from '../logger';
+import { enqueue } from '../queue/producer';
+import { initRedis, redis } from '../queue/redisClient';
+import { deleteAsset, loadAsset } from '../storage/assetStore';
+import { objectKeyFromCanonicalMediaUrl } from '../storage/cdnUrlBuilder';
+import { deleteFromFilebase } from '../storage/filebaseClient';
+import { purgeCdnUrls } from '../storage/cdnPurge';
+import { LOCAL_BLOB_KEYS, withAssetGcLock, type AssetGcStore } from '../storage/assetGc';
+import { RemoteMediaCache, type RemoteCacheStore, signRemoteProxyPath, verifyRemoteProxyPathWithRotation } from './remoteMediaCache';
+import { isInternalBearerAuthorized } from '../server/internalBlobs';
+
+/**
+ * GET /media/proxy/<sig>/<base64url(url)>[?variant=preview|thumbnail]
+ *
+ * Serves remote media (other ActivityPub servers, other ATProto PDSes) as the
+ * pipeline's processed copy, so readers here never load the remote server
+ * directly (their address is not shown to it) and never get its metadata.
+ *
+ *   cached      -> 302 to the processed object on the CDN; the view restarts
+ *                  the retention clock
+ *   not cached  -> the pipeline fetches it (SSRF guard, size and type caps);
+ *                  the first view waits up to REMOTE_MEDIA_WAIT_MS, then gets
+ *                  503 with Retry-After
+ *   taken down  -> 410, even when a copy is still cached
+ *   bad link    -> 404
+ */
+export const REMOTE_OWNER_PREFIX = 'remote:';
+const MAX_WAITING_REQUESTS = 64;
+let waitingRequests = 0;
+
+let cache: RemoteMediaCache | null = null;
+
+export async function remoteMediaCache(): Promise<RemoteMediaCache> {
+  if (!cache) {
+    await initRedis();
+    cache = new RemoteMediaCache(redis as unknown as RemoteCacheStore, { retentionDays: config.remoteMediaRetentionDays });
+  }
+  return cache;
+}
+
+export function isRemoteOwner(ownerId: string | undefined): boolean {
+  return typeof ownerId === 'string' && ownerId.startsWith(REMOTE_OWNER_PREFIX);
+}
+
+/** Deletes a remote asset's objects and record unless a local account also holds the bytes. */
+export async function removeRemoteAssetIfUnowned(sha256: string): Promise<void> {
+  await initRedis();
+  // Under the GC lock and only while no local upload of the same bytes is in
+  // flight (see assetGc.ts); the owners are re-read under the lock.
+  await withAssetGcLock(redis as unknown as AssetGcStore, sha256, () => removeUnownedLocked(sha256));
+}
+
+async function removeUnownedLocked(sha256: string): Promise<void> {
+  const asset = await loadAsset(sha256);
+  if (!asset) return;
+  const owners = asset.ownerIds?.length ? asset.ownerIds : [asset.ownerId];
+  if (owners.some((owner) => !isRemoteOwner(owner))) return;
+  const removed: string[] = [];
+  for (const url of assetObjectUrls(asset)) {
+    const key = objectKeyFromCanonicalMediaUrl(url);
+    if (!key || key.startsWith('private/')) continue;
+    // The same key may hold a local account's ATProto blob of identical bytes.
+    if (await redis.sIsMember(LOCAL_BLOB_KEYS, key)) continue;
+    try {
+      await deleteFromFilebase(key);
+      removed.push(url);
+    } catch (error) {
+      logger.warn({ sha256, key, error: error instanceof Error ? error.message : String(error) }, 'remote-media-object-delete-failed');
+    }
+  }
+  await deleteAsset(sha256);
+  // Takedowns, suspensions and evictions all end here: clear the edge copies too.
+  await purgeCdnUrls(removed);
+}
+
+function assetObjectUrls(asset: CanonicalAsset): string[] {
+  const urls = [asset.canonicalUrl, asset.variants.original, asset.variants.preview, asset.variants.thumbnail];
+  for (const playback of asset.variants.playback ?? []) urls.push(playback.url);
+  // Streaming manifests point at a directory of segments; the manifest is
+  // removed here and the segment prefix is left for bucket lifecycle rules.
+  for (const manifest of asset.variants.streaming ?? []) urls.push(manifest.url);
+  return [...new Set(urls.filter((url): url is string => typeof url === 'string' && url.length > 0))];
+}
+
+export async function handleRemoteMediaProxy(request: IncomingMessage, response: ServerResponse): Promise<boolean> {
+  const url = new URL(request.url || '/', 'http://localhost');
+  if (!url.pathname.startsWith('/media/proxy/')) return false;
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    send(response, 405, { allow: 'GET, HEAD' });
+    return true;
+  }
+  const link = config.remoteMediaProxySecret
+    ? verifyRemoteProxyPathWithRotation(
+        url.pathname,
+        [config.remoteMediaProxySecret, config.remoteMediaProxySecretPrevious].filter(Boolean)
+      )
+    : null;
+  if (!link) {
+    send(response, 404);
+    return true;
+  }
+  const sourceUrl = link.url;
+  const variant = url.searchParams.get('variant');
+  const remote = await remoteMediaCache();
+  if (link.account) await remote.linkAccount(sourceUrl, link.account);
+
+  let entry = await remote.lookup(sourceUrl);
+  if (await remote.isBlocked(sourceUrl, entry?.sha256, link.account)) {
+    send(response, 410);
+    return true;
+  }
+
+  let asset = entry ? await loadAsset(entry.sha256) : null;
+  if (!asset) {
+    // Each miss holds its request open while the pipeline fetches; past a
+    // bound, answer at once instead of piling up waiting requests.
+    if (waitingRequests >= MAX_WAITING_REQUESTS) {
+      send(response, 503, { 'retry-after': '5' });
+      return true;
+    }
+    if (await remote.recentlyFailed(sourceUrl)) {
+      send(response, 404);
+      return true;
+    }
+    if (!(await fetchQueueHasRoom())) {
+      // Views must never push local uploads out of the shared fetch queue.
+      send(response, 503, { 'retry-after': '30' });
+      return true;
+    }
+    const admission = await remote.admitFetch(sourceUrl, {
+      perHostPerMinute: config.remoteMediaFetchesPerHostPerMinute,
+      perMinute: config.remoteMediaFetchesPerMinute
+    });
+    if (admission === 'recently-failed') {
+      send(response, 404);
+      return true;
+    }
+    if (admission !== 'ok') {
+      send(response, 503, { 'retry-after': '30' });
+      return true;
+    }
+    if (await remote.claimFetch(sourceUrl)) {
+      await enqueue(MediaStreams.FETCH, {
+        sourceUrl,
+        ownerId: `${REMOTE_OWNER_PREFIX}${new URL(sourceUrl).host}`,
+        visibility: 'public',
+        traceId: randomUUID(),
+        alt: '',
+        contentWarning: '',
+        isSensitive: 'false'
+      });
+    }
+    waitingRequests += 1;
+    try {
+      const deadline = Date.now() + config.remoteMediaWaitMs;
+      while (!asset && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        entry = await remote.lookup(sourceUrl);
+        asset = entry ? await loadAsset(entry.sha256) : null;
+      }
+    } finally {
+      waitingRequests -= 1;
+    }
+    if (!asset) {
+      send(response, 503, { 'retry-after': '5' });
+      return true;
+    }
+    if (await remote.isBlocked(sourceUrl, asset.sha256, link.account)) {
+      send(response, 410);
+      return true;
+    }
+  }
+
+  await remote.touch(sourceUrl);
+  const target =
+    (variant === 'thumbnail' && asset.variants.thumbnail) ||
+    (variant === 'preview' && asset.variants.preview) ||
+    asset.variants.original ||
+    asset.canonicalUrl;
+  // Short: a takedown must stop the redirect quickly, even where it is cached.
+  send(response, 302, { location: target, 'cache-control': 'public, max-age=300' });
+  return true;
+}
+
+/** Remote fetches stop being admitted at half the stream's trim threshold. */
+async function fetchQueueHasRoom(): Promise<boolean> {
+  try {
+    const length = await (redis as unknown as { xLen(key: string): Promise<number> }).xLen(MediaStreams.FETCH);
+    return length < Math.max(1, Math.floor(config.streamMaxLen / 2));
+  } catch {
+    return false;
+  }
+}
+
+/** Drops unviewed remote media on a timer; returns a stop function. */
+export function startRemoteMediaEviction(intervalMs = 15 * 60 * 1000): () => void {
+  const timer = setInterval(() => {
+    void (async () => {
+      try {
+        const remote = await remoteMediaCache();
+        const dropped = await remote.evictUnviewed(removeRemoteAssetIfUnowned);
+        if (dropped > 0) logger.info({ dropped }, 'remote-media-evicted');
+      } catch (error) {
+        logger.warn({ error: error instanceof Error ? error.message : String(error) }, 'remote-media-eviction-failed');
+      }
+    })();
+  }, intervalMs);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
+function send(response: ServerResponse, status: number, headers: Record<string, string> = {}): void {
+  response.statusCode = status;
+  response.setHeader('referrer-policy', 'no-referrer');
+  if (!headers['cache-control']) response.setHeader('cache-control', 'no-store');
+  for (const [name, value] of Object.entries(headers)) response.setHeader(name, value);
+  response.end();
+}
+
+/**
+ * Internal API (bearer INTERNAL_BEARER_TOKEN):
+ *   POST /internal/remote-media/links    {"items": [{"url", "account"?}]} or {"urls": [...]}
+ *                                        -> {"links": {url: proxyUrl}} or {"items": [{url, account?, link}]}
+ *   POST /internal/remote-media/block    {"sourceUrl"?, "sha256"?, "reason"}
+ *   POST /internal/remote-media/unblock  {"sourceUrl"?, "sha256"?}
+ *   POST /internal/remote-media/block-account    {"accounts": [...], "reason"}  (suspension)
+ *   POST /internal/remote-media/unblock-account  {"accounts": [...]}
+ * Links are only made for http(s) URLs; the proxy key never leaves this service.
+ */
+export async function handleRemoteMediaInternal(request: IncomingMessage, response: ServerResponse): Promise<boolean> {
+  const url = new URL(request.url || '/', 'http://localhost');
+  const action = /^\/internal\/remote-media\/(links|block|unblock|block-account|unblock-account|status)$/.exec(url.pathname)?.[1];
+  if (!action) return false;
+  if (!isInternalBearerAuthorized(request.headers.authorization)) {
+    sendJson(response, 401, { error: 'unauthorized' });
+    return true;
+  }
+  if (request.method !== 'POST') {
+    sendJson(response, 405, { error: 'method-not-allowed' });
+    return true;
+  }
+  // Only minting proxy links needs the proxy configured; takedowns never do.
+  if (action === 'links' && (!config.remoteMediaProxySecret || !config.remoteMediaProxyBaseUrl)) {
+    sendJson(response, 409, { error: 'remote-media-proxy-disabled' });
+    return true;
+  }
+  let body: Record<string, unknown>;
+  try {
+    body = await readJson(request, 256 * 1024);
+  } catch {
+    sendJson(response, 400, { error: 'invalid-json' });
+    return true;
+  }
+
+  if (action === 'links') {
+    const base = config.remoteMediaProxyBaseUrl.replace(/\/$/, '');
+    const sign = (source: string, account?: string): string | null => {
+      try {
+        return `${base}${signRemoteProxyPath(source, config.remoteMediaProxySecret, account)}`;
+      } catch {
+        return null; // not an http(s) URL, or not an account
+      }
+    };
+    if (Array.isArray(body.items)) {
+      const items = body.items.slice(0, 100).flatMap((item) => {
+        if (!item || typeof item !== 'object') return [];
+        const { url: source, account } = item as Record<string, unknown>;
+        if (typeof source !== 'string') return [];
+        const accountValue = typeof account === 'string' ? account : undefined;
+        const signed = sign(source, accountValue);
+        return signed ? [{ url: source, ...(accountValue ? { account: accountValue } : {}), link: signed }] : [];
+      });
+      sendJson(response, 200, { items });
+      return true;
+    }
+    const urls = Array.isArray(body.urls) ? body.urls.filter((value): value is string => typeof value === 'string').slice(0, 100) : [];
+    const links: Record<string, string> = {};
+    for (const source of urls) {
+      const signed = sign(source);
+      if (signed) links[source] = signed;
+    }
+    sendJson(response, 200, { links });
+    return true;
+  }
+
+  if (action === 'block-account' || action === 'unblock-account') {
+    const accounts = Array.isArray(body.accounts) ? body.accounts.filter((value): value is string => typeof value === 'string').slice(0, 10) : [];
+    if (accounts.length === 0) {
+      sendJson(response, 400, { error: 'accounts-required' });
+      return true;
+    }
+    const remote = await remoteMediaCache();
+    let dropped = 0;
+    try {
+      for (const account of accounts) {
+        if (action === 'block-account') {
+          dropped += await remote.blockAccount(account, typeof body.reason === 'string' ? body.reason : 'suspended', removeRemoteAssetIfUnowned);
+        } else {
+          await remote.unblockAccount(account);
+        }
+      }
+    } catch {
+      sendJson(response, 400, { error: 'invalid-account' });
+      return true;
+    }
+    sendJson(response, 200, { ok: true, ...(action === 'block-account' ? { dropped } : {}) });
+    return true;
+  }
+
+  const sourceUrl = typeof body.sourceUrl === 'string' ? body.sourceUrl : undefined;
+  const sha256 = typeof body.sha256 === 'string' && /^[0-9a-f]{64}$/.test(body.sha256) ? body.sha256 : undefined;
+  if (!sourceUrl && !sha256) {
+    sendJson(response, 400, { error: 'sourceUrl-or-sha256-required' });
+    return true;
+  }
+  const remote = await remoteMediaCache();
+  try {
+    if (action === 'status') {
+      // Asked by the pod before it serves or redirects to a file it holds.
+      if (!sourceUrl && !sha256) throw new Error('no-target');
+      const blocked = sourceUrl ? await remote.isBlocked(sourceUrl, sha256) : await remote.isBlockedHash(sha256!);
+      sendJson(response, 200, { blocked });
+      return true;
+    }
+    const { takeDownContent, liftContentTakedown } = await import('./contentTakedown');
+    const reason = typeof body.reason === 'string' && body.reason.length > 0 ? body.reason : undefined;
+    if (action === 'block') {
+      // Blocks serving and ingest of the URL/hash and, for media our own
+      // accounts posted, moves the public copies out and purges the CDN.
+      const result = await takeDownContent({ sourceUrl, sha256 }, reason ?? 'takedown');
+      sendJson(response, 200, { ok: true, ...(result ? { local: result.local, blobs: result.blobs } : {}) });
+      return true;
+    }
+    // Lifts this takedown only; the bytes come back once no other takedown holds them.
+    const { lifted, restored } = await liftContentTakedown({ sourceUrl, sha256 }, reason);
+    sendJson(response, 200, { ok: true, lifted, restored });
+    return true;
+  } catch (error) {
+    logger.warn({ action, error: error instanceof Error ? error.message : String(error) }, 'remote-media-takedown-failed');
+    sendJson(response, 400, { error: 'invalid-target' });
+    return true;
+  }
+}
+
+async function readJson(request: IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of request) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buffer.length;
+    if (total > maxBytes) throw new Error('too-large');
+    chunks.push(buffer);
+  }
+  const parsed = JSON.parse(Buffer.concat(chunks).toString('utf-8')) as unknown;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not-object');
+  return parsed as Record<string, unknown>;
+}
+
+function sendJson(response: ServerResponse, status: number, payload: unknown): void {
+  response.statusCode = status;
+  response.setHeader('content-type', 'application/json; charset=utf-8');
+  response.setHeader('cache-control', 'no-store');
+  response.end(JSON.stringify(payload));
+}

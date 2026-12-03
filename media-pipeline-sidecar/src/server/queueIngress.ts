@@ -9,7 +9,9 @@ import { enqueue } from '../queue/producer';
 import { initRedis, redis } from '../queue/redisClient';
 import { sanitizeOptionalText } from '../ingest/sanitizeMetadata';
 import { logger } from '../logger';
-import { handleLocalMediaDelivery } from './localMediaDelivery';
+import { handleMediaRoutes } from './mediaRoutes';
+import { startRemoteMediaEviction } from '../remote/remoteMediaProxy';
+import { assertPrivateMediaConfig, mediaDeliveryConfigWarnings } from '../storage/filebaseClient';
 import { appendVaryHeader, resolveLocale, t, type Locale } from './i18n';
 
 const bodySchema = z.object({
@@ -18,7 +20,13 @@ const bodySchema = z.object({
   sourceResolver: z.enum(['activitypods-file']).optional(),
   alt: z.string().max(500).optional(),
   contentWarning: z.string().max(300).optional(),
-  isSensitive: z.boolean().optional()
+  isSensitive: z.boolean().optional(),
+  /**
+   * Audience of the media. Pods that gate private media send "private" until a
+   * public post attaches the file, then re-submit the same source with
+   * "public". Pod uploads that don't say use MEDIA_DEFAULT_VISIBILITY (public).
+   */
+  visibility: z.enum(['public', 'private']).optional()
 }).superRefine((value, ctx) => {
   try {
     const parsed = new URL(value.sourceUrl);
@@ -93,7 +101,7 @@ const server = createServer(async (request, response) => {
   try {
     const locale = resolveLocale(request.headers['accept-language']);
 
-    if (await handleLocalMediaDelivery(request, response)) {
+    if (await handleMediaRoutes(request, response)) {
       return;
     }
 
@@ -147,7 +155,18 @@ const server = createServer(async (request, response) => {
         return;
       }
 
+      const visibility = parsed.data.visibility
+        ?? (parsed.data.sourceResolver === 'activitypods-file' ? config.mediaDefaultVisibility : 'public');
+      if (visibility === 'private' && parsed.data.sourceResolver !== 'activitypods-file') {
+        writeJson(response, 400, {
+          error: 'invalid-request-body',
+          detail: 'private media must come from the activitypods-file source resolver'
+        }, locale);
+        return;
+      }
+
       await enqueue(MediaStreams.INGEST, {
+        visibility,
         traceId,
         sourceUrl: parsed.data.sourceUrl,
         ownerId,
@@ -203,7 +222,12 @@ async function main(): Promise<void> {
   if (!config.token) {
     throw new Error('INTERNAL_BEARER_TOKEN must be set');
   }
+  assertPrivateMediaConfig();
+  for (const warning of mediaDeliveryConfigWarnings()) {
+    logger.warn({ warning }, 'media-delivery-config-warning');
+  }
   await initRedis();
+  if (config.remoteMediaProxySecret) startRemoteMediaEviction();
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(config.port, config.host, () => resolve());

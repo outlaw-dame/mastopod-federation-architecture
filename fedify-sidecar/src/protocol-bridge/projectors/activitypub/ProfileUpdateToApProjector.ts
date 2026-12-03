@@ -1,3 +1,4 @@
+import { attachmentBlobCid } from "../../canonical/CanonicalMedia.js";
 import { canonicalBlocksToHtml } from "../../text/CanonicalBlocksToHtml.js";
 import type { CanonicalIntent, CanonicalProfileUpdateIntent } from "../../canonical/CanonicalIntent.js";
 import { canonicalActorIdentityKey } from "../../canonical/CanonicalActorRef.js";
@@ -129,8 +130,9 @@ async function toActivityPubImage(
     return null;
   }
 
-  const url = attachment.url ?? (did && attachment.cid && ctx.resolveBlobUrl
-    ? await ctx.resolveBlobUrl(did, attachment.cid)
+  const blobCid = attachmentBlobCid(attachment);
+  const url = attachment.url ?? (did && blobCid && ctx.resolveBlobUrl
+    ? await ctx.resolveBlobUrl(did, blobCid)
     : null);
   if (!url) {
     return null;

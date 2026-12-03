@@ -46,6 +46,12 @@ export interface CanonicalAsset {
   height?: number;
   focalPoint?: [number, number];
   canonicalUrl: string;
+  /**
+   * public: served from the public tier (CDN, immutable).
+   * private: served only via the pod (no private store) or via signed links.
+   * Records written before this field existed are public.
+   */
+  visibility?: 'public' | 'private';
   gatewayUrl?: string;
   sourceUrls?: string[];
   variants: AssetVariant;

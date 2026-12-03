@@ -1,23 +1,136 @@
-import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { config } from '../config/config';
-import { buildCanonicalMediaUrl } from './cdnUrlBuilder';
+import { buildMediaObjectUrl } from './mediaObjectLayout';
 import { retryAsync } from '../utils/retry';
 import { buildPutObjectPolicy } from './objectStorePolicy';
 import {
   copyLocalObjectToPath,
   deleteLocalObject,
   headLocalObject,
+  listLocalObjectKeys,
   putLocalObject,
   readLocalObject
 } from './localObjectStore';
 import type { MediaObjectClass, MediaObjectMetadata } from './objectStoreTypes';
+import { isPrivateObjectKey } from './mediaSigning';
+import { stat } from 'node:fs/promises';
 
 let client: S3Client | null = null;
 let clientSignature = '';
+let privateClient: S3Client | null = null;
+let privateClientSignature = '';
+
+type StoreTarget =
+  | { kind: 'local' }
+  | { kind: 's3'; bucket: string; client: S3Client; isPrivate: boolean };
+
+const IPFS_PUBLISHING_S3_HOSTS = [/(^|\.)filebase\.com$/i];
+
+/**
+ * Refuses private-tier configurations that would publish private media:
+ * a missing signing secret, a private bucket that is the public bucket, or a
+ * provider that announces every object to the public IPFS network.
+ */
+export function assertPrivateMediaConfig(): void {
+  if (config.mediaPrivateStore === 'none') {
+    return;
+  }
+
+  if (!config.mediaUrlSigningSecret || config.mediaUrlSigningSecret.length < 32) {
+    throw new Error('MEDIA_URL_SIGNING_SECRET (32+ characters) is required when MEDIA_PRIVATE_STORE is set');
+  }
+
+  if (config.mediaPrivateStore === 's3') {
+    const privateS3 = config.privateS3;
+    if (!privateS3.bucket) {
+      throw new Error('MEDIA_PRIVATE_S3_BUCKET is required when MEDIA_PRIVATE_STORE=s3');
+    }
+    if (privateS3.bucket === config.s3.bucket && sameEndpoint(privateS3.endpoint, config.s3.endpoint)) {
+      throw new Error('MEDIA_PRIVATE_S3_BUCKET must not be the public media bucket');
+    }
+    if (!config.mediaPrivateAllowIpfsProvider && isIpfsPublishingEndpoint(privateS3.endpoint)) {
+      throw new Error(
+        'MEDIA_PRIVATE_S3_ENDPOINT points at a provider that publishes every object to the public IPFS DHT; '
+        + 'use a non-IPFS bucket or set MEDIA_PRIVATE_ALLOW_IPFS_PROVIDER=true'
+      );
+    }
+  }
+}
+
+function sameEndpoint(a: string, b: string): boolean {
+  try {
+    return new URL(a).host.toLowerCase() === new URL(b).host.toLowerCase();
+  } catch {
+    return a === b;
+  }
+}
+
+function isIpfsPublishingEndpoint(endpoint: string): boolean {
+  try {
+    const host = new URL(endpoint).hostname;
+    return IPFS_PUBLISHING_S3_HOSTS.some((pattern) => pattern.test(host));
+  } catch {
+    return false;
+  }
+}
+
+function getPrivateClient(): S3Client {
+  const privateS3 = config.privateS3;
+  const nextSignature = JSON.stringify(privateS3);
+  if (!privateClient || privateClientSignature !== nextSignature) {
+    privateClient?.destroy();
+    privateClient = new S3Client({
+      endpoint: privateS3.endpoint,
+      region: privateS3.region,
+      forcePathStyle: privateS3.forcePathStyle,
+      credentials: {
+        accessKeyId: privateS3.accessKeyId,
+        secretAccessKey: privateS3.secretAccessKey
+      }
+    });
+    privateClientSignature = nextSignature;
+  }
+  return privateClient;
+}
+
+function targetForKey(key: string): StoreTarget {
+  if (isPrivateObjectKey(key)) {
+    assertPrivateMediaConfig();
+    switch (config.mediaPrivateStore) {
+      case 'local':
+        return { kind: 'local' };
+      case 's3':
+        return { kind: 's3', bucket: config.privateS3.bucket, client: getPrivateClient(), isPrivate: true };
+      default:
+        throw new Error('Private media store is disabled (MEDIA_PRIVATE_STORE=none); private objects are never uploaded');
+    }
+  }
+
+  if (useLocalObjectStore()) {
+    return { kind: 'local' };
+  }
+
+  return { kind: 's3', bucket: config.s3.bucket, client: getClient(), isPrivate: false };
+}
+
+function shouldSkipExisting(objectClass: FilebaseObjectClass): boolean {
+  return config.mediaSkipExistingObjects && objectClass !== 'transient';
+}
+
+async function existingObjectMatches(key: string, expectedSize: number | undefined): Promise<boolean> {
+  try {
+    const head = await headFilebaseObject(key);
+    if (!head.exists) return false;
+    return expectedSize === undefined || head.contentLength === undefined || head.contentLength === expectedSize;
+  } catch {
+    // A failed HEAD must never block the upload; fall through to PUT.
+    return false;
+  }
+}
 
 export type FilebaseObjectClass = MediaObjectClass;
 export type FilebaseObjectMetadata = MediaObjectMetadata;
@@ -56,22 +169,30 @@ export async function uploadToFilebase(params: {
   objectClass?: FilebaseObjectClass;
 }): Promise<{ key: string; cid?: string; url: string }> {
   const objectClass = params.objectClass || 'canonical-original';
-  if (useLocalObjectStore()) {
-    await putLocalObject(params.key, params.contentType, () => params.body, objectClass);
+  const target = targetForKey(params.key);
+  const exists = shouldSkipExisting(objectClass)
+    && await existingObjectMatches(params.key, params.body.byteLength);
+
+  if (target.kind === 'local') {
+    if (!exists) {
+      await putLocalObject(params.key, params.contentType, () => params.body, objectClass);
+    }
     return {
       key: params.key,
-      url: buildCanonicalMediaUrl(params.key)
+      url: buildMediaObjectUrl(params.key)
     };
   }
 
-  await putObjectWithRetry(params.key, params.contentType, () => params.body, objectClass);
+  if (!exists) {
+    await putObjectWithRetry(params.key, params.contentType, () => params.body, objectClass);
+  }
 
-  const cid = params.resolveCid ? await resolveObjectCid(params.key) : undefined;
+  const cid = shouldResolveCid(params.resolveCid, target) ? await resolveObjectCid(params.key) : undefined;
 
   return {
     key: params.key,
     cid,
-    url: buildCanonicalMediaUrl(params.key)
+    url: buildMediaObjectUrl(params.key)
   };
 }
 
@@ -80,13 +201,16 @@ export async function uploadTransientToFilebase(params: {
   filePath?: string;
   contentType: string;
   traceId?: string;
+  /** Private sources are handed off through the private store, never the public bucket. */
+  private?: boolean;
 }): Promise<{ key: string }> {
   if (!params.body && !params.filePath) {
     throw new Error('Transient upload requires either an in-memory body or a file path');
   }
 
-  const key = `${config.transientObjectPrefix}/${params.traceId || randomUUID()}/${randomUUID()}`;
-  if (useLocalObjectStore()) {
+  const prefix = params.private ? 'private-transient' : config.transientObjectPrefix;
+  const key = `${prefix}/${sanitizeTraceSegment(params.traceId) || randomUUID()}/${randomUUID()}`;
+  if (targetForKey(key).kind === 'local') {
     await putLocalObject(key, params.contentType, () => {
       if (params.filePath) {
         return createReadStream(params.filePath);
@@ -110,13 +234,14 @@ export async function uploadTransientToFilebase(params: {
 }
 
 export async function downloadFromFilebase(key: string): Promise<Buffer> {
-  if (useLocalObjectStore()) {
+  const target = targetForKey(key);
+  if (target.kind === 'local') {
     return readLocalObject(key);
   }
 
   return retryAsync(async () => {
-    const response = await getClient().send(new GetObjectCommand({
-      Bucket: config.s3.bucket,
+    const response = await target.client.send(new GetObjectCommand({
+      Bucket: target.bucket,
       Key: key
     }));
 
@@ -140,48 +265,57 @@ export async function uploadFileToFilebase(params: {
   objectClass?: FilebaseObjectClass;
 }): Promise<{ key: string; cid?: string; url: string }> {
   const objectClass = params.objectClass || 'canonical-original';
-  if (useLocalObjectStore()) {
-    await putLocalObject(
+  const target = targetForKey(params.key);
+  const exists = shouldSkipExisting(objectClass)
+    && await existingObjectMatches(params.key, (await stat(params.filePath)).size);
+
+  if (target.kind === 'local') {
+    if (!exists) {
+      await putLocalObject(
+        params.key,
+        params.contentType,
+        () => createReadStream(params.filePath),
+        objectClass
+      );
+    }
+
+    return {
+      key: params.key,
+      url: buildMediaObjectUrl(params.key)
+    };
+  }
+
+  if (!exists) {
+    await putObjectWithRetry(
       params.key,
       params.contentType,
       () => createReadStream(params.filePath),
       objectClass
     );
-
-    return {
-      key: params.key,
-      url: buildCanonicalMediaUrl(params.key)
-    };
   }
 
-  await putObjectWithRetry(
-    params.key,
-    params.contentType,
-    () => createReadStream(params.filePath),
-    objectClass
-  );
-
   let cid: string | undefined;
-  if (params.resolveCid) {
+  if (shouldResolveCid(params.resolveCid, target)) {
     cid = await resolveObjectCid(params.key);
   }
 
   return {
     key: params.key,
     cid,
-    url: buildCanonicalMediaUrl(params.key)
+    url: buildMediaObjectUrl(params.key)
   };
 }
 
 export async function downloadFromFilebaseToPath(key: string, destinationPath: string): Promise<void> {
-  if (useLocalObjectStore()) {
+  const target = targetForKey(key);
+  if (target.kind === 'local') {
     await copyLocalObjectToPath(key, destinationPath);
     return;
   }
 
   await retryAsync(async () => {
-    const response = await getClient().send(new GetObjectCommand({
-      Bucket: config.s3.bucket,
+    const response = await target.client.send(new GetObjectCommand({
+      Bucket: target.bucket,
       Key: key
     }));
 
@@ -198,14 +332,15 @@ export async function downloadFromFilebaseToPath(key: string, destinationPath: s
 }
 
 export async function deleteFromFilebase(key: string): Promise<void> {
-  if (useLocalObjectStore()) {
+  const target = targetForKey(key);
+  if (target.kind === 'local') {
     await deleteLocalObject(key);
     return;
   }
 
   await retryAsync(async () => {
-    await getClient().send(new DeleteObjectCommand({
-      Bucket: config.s3.bucket,
+    await target.client.send(new DeleteObjectCommand({
+      Bucket: target.bucket,
       Key: key
     }));
   }, {
@@ -215,14 +350,38 @@ export async function deleteFromFilebase(key: string): Promise<void> {
   });
 }
 
+/**
+ * Keys under a directory prefix (`<prefix>/...`) in the store that holds that
+ * prefix, at most `limit`. Used to find every segment of a streaming set.
+ */
+export async function listFilebaseKeys(prefix: string, limit = 10_000): Promise<string[]> {
+  const base = prefix.replace(/\/+$/, '');
+  const target = targetForKey(`${base}/x`);
+  if (target.kind === 'local') return listLocalObjectKeys(base, limit);
+  const keys: string[] = [];
+  let token: string | undefined;
+  do {
+    const page = await retryAsync(() => target.client.send(new ListObjectsV2Command({
+      Bucket: target.bucket,
+      Prefix: `${base}/`,
+      ContinuationToken: token,
+      MaxKeys: Math.min(1000, limit - keys.length)
+    })), { retries: 3, baseDelayMs: 400, maxDelayMs: 4000 });
+    for (const item of page.Contents ?? []) if (item.Key) keys.push(item.Key);
+    token = page.IsTruncated ? page.NextContinuationToken : undefined;
+  } while (token && keys.length < limit);
+  return keys;
+}
+
 export async function headFilebaseObject(key: string): Promise<FilebaseObjectMetadata> {
-  if (useLocalObjectStore()) {
+  const target = targetForKey(key);
+  if (target.kind === 'local') {
     return headLocalObject(key);
   }
 
   try {
-    const response = await retryAsync(async () => getClient().send(new HeadObjectCommand({
-      Bucket: config.s3.bucket,
+    const response = await retryAsync(async () => target.client.send(new HeadObjectCommand({
+      Bucket: target.bucket,
       Key: key
     })), {
       retries: 3,
@@ -254,17 +413,37 @@ async function putObjectWithRetry(
   objectClass: FilebaseObjectClass
 ): Promise<void> {
   const policy = buildPutObjectPolicy(key, contentType, objectClass);
+  const target = targetForKey(key);
+  if (target.kind !== 's3') {
+    throw new Error('putObjectWithRetry called for a local object');
+  }
+  // Content-addressed keys never change content, so a conditional create is
+  // safe: if another worker already wrote the key, 412 means "done".
+  let conditional = config.s3ConditionalWrites && objectClass !== 'transient';
   await retryAsync(async () => {
-    await getClient().send(new PutObjectCommand({
-      Bucket: config.s3.bucket,
-      Key: key,
-      Body: bodyFactory(),
-      ContentType: contentType,
-      CacheControl: policy.cacheControl,
-      ContentDisposition: policy.contentDisposition,
-      Metadata: policy.metadata,
-      Tagging: policy.tagging
-    }));
+    try {
+      await target.client.send(new PutObjectCommand({
+        Bucket: target.bucket,
+        Key: key,
+        Body: bodyFactory(),
+        ContentType: contentType,
+        CacheControl: policy.cacheControl,
+        ContentDisposition: policy.contentDisposition,
+        Metadata: policy.metadata,
+        Tagging: policy.tagging,
+        IfNoneMatch: conditional ? '*' : undefined
+      }));
+    } catch (error) {
+      const status = httpStatusOf(error);
+      if (conditional && (status === 412 || status === 409)) {
+        return;
+      }
+      if (conditional && status === 501) {
+        // Provider does not implement conditional writes: fall back once.
+        conditional = false;
+      }
+      throw error;
+    }
   }, {
     retries: 3,
     baseDelayMs: 400,
@@ -276,7 +455,59 @@ function useLocalObjectStore(): boolean {
   return config.mediaObjectStoreBackend === 'file';
 }
 
+function shouldResolveCid(requested: boolean | undefined, target: StoreTarget): boolean {
+  return Boolean(requested) && config.mediaIpfsLinksEnabled && target.kind === 's3' && !target.isPrivate;
+}
+
+function sanitizeTraceSegment(traceId: string | undefined): string {
+  return (traceId || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64);
+}
+
+/**
+ * Opens a stored object for delivery (used by the signed private route).
+ * Returns null when the object does not exist.
+ */
+export async function openStoredObject(key: string, range?: { start: number; end: number }): Promise<{
+  body: Readable;
+  contentLength: number;
+  totalLength?: number;
+  contentType?: string;
+  etag?: string;
+  lastModified?: Date;
+} | null> {
+  const target = targetForKey(key);
+  if (target.kind === 'local') {
+    throw new Error('openStoredObject is only used for S3-backed objects; local objects are streamed from disk');
+  }
+
+  try {
+    const response = await target.client.send(new GetObjectCommand({
+      Bucket: target.bucket,
+      Key: key,
+      Range: range ? `bytes=${range.start}-${range.end}` : undefined
+    }));
+    if (!response.Body) return null;
+    const totalFromRange = typeof response.ContentRange === 'string'
+      ? Number.parseInt(response.ContentRange.split('/')[1] || '', 10)
+      : undefined;
+    return {
+      body: bodyToReadable(response.Body),
+      contentLength: typeof response.ContentLength === 'number' ? response.ContentLength : 0,
+      totalLength: Number.isFinite(totalFromRange) ? totalFromRange : undefined,
+      contentType: response.ContentType,
+      etag: response.ETag,
+      lastModified: response.LastModified
+    };
+  } catch (error) {
+    if (isMissingObjectError(error)) return null;
+    throw error;
+  }
+}
+
 async function resolveObjectCid(key: string): Promise<string | undefined> {
+  if (isPrivateObjectKey(key)) {
+    return undefined;
+  }
   try {
     const head = await getClient().send(new HeadObjectCommand({
       Bucket: config.s3.bucket,
@@ -320,6 +551,42 @@ function bodyToReadable(body: unknown): Readable {
   }
 
   throw new Error('Unsupported S3 body type');
+}
+
+function httpStatusOf(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const status = (error as { $metadata?: { httpStatusCode?: unknown } }).$metadata?.httpStatusCode;
+  return typeof status === 'number' ? status : undefined;
+}
+
+/**
+ * Delivery settings that break a provider's terms or leak private media.
+ * Logged at startup; see README "Hash-keyed bucket behind the CDN".
+ */
+export function mediaDeliveryConfigWarnings(): string[] {
+  const warnings: string[] = [];
+  const hostOf = (value: string): string | null => {
+    try {
+      return new URL(value.includes('://') ? value : `https://${value}`).hostname.toLowerCase();
+    } catch {
+      return null;
+    }
+  };
+  const gatewayHost = hostOf(config.ipfsGatewayBase);
+  const cdnHosts = [config.cloudflareMediaDomain, config.s3.publicBaseUrl, config.mediaPrivateBaseUrl]
+    .filter(Boolean)
+    .map((value) => hostOf(value))
+    .filter((value): value is string => Boolean(value));
+  if (gatewayHost && cdnHosts.includes(gatewayHost)) {
+    warnings.push(
+      'IPFS_GATEWAY_BASE uses the same host as the media CDN. Filebase forbids serving its IPFS gateway through a '
+      + 'third-party CDN; point the CDN at the S3 bucket and keep gateway links on the provider\'s own host.'
+    );
+  }
+  if (config.mediaIpfsLinksEnabled && !/(^|\.)filebase\.com$/i.test(hostOf(config.s3.endpoint) || '')) {
+    warnings.push('MEDIA_IPFS_LINKS_ENABLED is on but the S3 endpoint is not Filebase; no CID will be found and each upload pays an extra HEAD.');
+  }
+  return warnings;
 }
 
 function isMissingObjectError(error: unknown): boolean {

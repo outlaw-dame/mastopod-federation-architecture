@@ -36,11 +36,15 @@ export async function validateMediaPayload(params: {
   const detected = await fileTypeFromBuffer(params.buffer);
   const detectedMime = normalizeMimeType(detected?.mime);
   const declaredMime = normalizeMimeType(params.declaredMimeType);
-  const effectiveMime = detectedMime || declaredMime;
-
-  if (!effectiveMime) {
-    throw new Error('Unable to determine media type');
+  // Only the bytes decide. A declared type alone is never trusted: SVG, HTML
+  // and other text formats have no magic bytes and would pass as whatever
+  // the sender claims. Every accepted format is recognised by its signature.
+  if (!detectedMime) {
+    throw new Error(
+      declaredMime ? `Media bytes are not a recognised format (declared ${declaredMime})` : 'Unable to determine media type'
+    );
   }
+  const effectiveMime = detectedMime;
 
   if (declaredMime && detectedMime && declaredMime !== detectedMime) {
     const sameFamily = declaredMime.split('/')[0] === detectedMime.split('/')[0];

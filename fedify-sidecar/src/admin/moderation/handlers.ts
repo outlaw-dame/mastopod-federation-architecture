@@ -412,6 +412,20 @@ export async function handleApplyDecision(
   }
 
   // ------------------------------------------------------------------
+  // 2b. A suspension also stops the account's media: every cached file the
+  //     account posted is dropped and none is served or fetched again.
+  // ------------------------------------------------------------------
+  let accountMediaBlocked = false;
+  const mediaAccounts = [resolvedActorUri, resolvedAtDid].filter((value): value is string => Boolean(value));
+  if (body.action === "suspend" && deps.setAccountMediaBlocked && mediaAccounts.length > 0) {
+    try {
+      accountMediaBlocked = await retry(() => deps.setAccountMediaBlocked!(mediaAccounts, `moderation-decision:${id}`));
+    } catch {
+      accountMediaBlocked = false;
+    }
+  }
+
+  // ------------------------------------------------------------------
   // 3. Update protocol propagation status and persist
   // ------------------------------------------------------------------
   if (apPatchAttempted && !mrfPatched && !atLabelEmitted) {
@@ -432,6 +446,7 @@ export async function handleApplyDecision(
     mrfPatched,
     atLabelEmitted,
     atStatusUpdated,
+    ...(body.action === "suspend" ? { accountMediaBlocked } : {}),
     protocols,
   };
 
@@ -549,6 +564,12 @@ export async function handleRevokeDecision(
         // best-effort
       }
     }
+  }
+
+  if (decision.accountMediaBlocked && deps.setAccountMediaBlocked) {
+    const accounts = [decision.targetActorUri, decision.targetAtDid].filter((value): value is string => Boolean(value));
+    const restored = await retry(() => deps.setAccountMediaBlocked!(accounts, null)).catch(() => false);
+    if (!restored) throw internal("Failed to restore the account's media");
   }
 
   const updated = await deps.store.patchDecision(safeId, {

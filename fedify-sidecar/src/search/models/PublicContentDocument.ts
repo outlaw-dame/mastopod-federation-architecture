@@ -1,3 +1,5 @@
+import type { PublicContentMediaItem } from './PublicContentMedia.js';
+
 /**
  * V6.5 Phase 5.5: Unified OpenSearch Read Stack
  *
@@ -43,6 +45,8 @@ export interface PublicContentDocument {
 
   hasMedia: boolean;
   mediaCount: number;
+  /** Media sources (not delivery links); see PublicContentMedia.ts. */
+  mediaItems?: PublicContentMediaItem[];
 
   engagement?: {
     likeCount?: number;

@@ -28,6 +28,12 @@
  * Ref: https://atproto.com/specs/xrpc
  */
 
+import type { AtBlobLifecycle } from '../blob/AtBlobLifecycle.js';
+import { SyncListBlobsRoute } from './routes/SyncListBlobsRoute.js';
+import { RepoUploadBlobRoute } from './routes/RepoUploadBlobRoute.js';
+import { RepoListMissingBlobsRoute } from './routes/RepoListMissingBlobsRoute.js';
+import type { AtAccountStatus } from './routes/SyncGetBlobRoute.js';
+import { isExternalAtprotoBinding } from '../external/ExternalAccountMode.js';
 import { AtRecordReader } from '../repo/AtRecordReader.js';
 import { AtCarExporter } from '../repo/AtCarExporter.js';
 import type { AtBlobStore } from '../blob/AtBlobStore.js';
@@ -69,6 +75,14 @@ export interface AtXrpcServerDeps {
   recordReader: AtRecordReader;
   carExporter: AtCarExporter;
   blobStore?: AtBlobStore;
+  /** Blob lifecycle (temporary vs referenced, takedowns); enables uploadBlob and the blob listing routes. */
+  blobLifecycle?: AtBlobLifecycle;
+  /** Account status for blob serving; suspended, taken-down and deactivated repos serve no blobs. */
+  accountStatus?: (did: string) => Promise<AtAccountStatus | null>;
+  /** uploadBlob size cap (bytes). */
+  uploadBlobMaxBytes?: number;
+  /** Refuse uploads that carry location metadata (default true). */
+  rejectLocationMetadata?: boolean;
   handleResolutionReader: HandleResolutionReader;
   firehoseSubscriptions: AtFirehoseSubscriptionManager;
   repoRegistry: AtprotoRepoRegistry;
@@ -112,6 +126,9 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
   private readonly getRepoRoute: SyncGetRepoRoute;
   private readonly getLatestCommitRoute: SyncGetLatestCommitRoute;
   private readonly getBlobRoute: SyncGetBlobRoute | null;
+  private readonly listBlobsRoute: SyncListBlobsRoute | null;
+  private readonly uploadBlobRoute: RepoUploadBlobRoute | null;
+  private readonly listMissingBlobsRoute: RepoListMissingBlobsRoute | null;
   private readonly getRecordRoute: RepoGetRecordRoute;
   private readonly listRecordsRoute: RepoListRecordsRoute;
   private readonly resolveHandleRoute: IdentityResolveHandleRoute;
@@ -148,7 +165,33 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
       ? new SyncGetBlobRoute({
           blobStore: deps.blobStore,
           handleResolutionReader: deps.handleResolutionReader,
+          ...(deps.blobLifecycle ? { blobLifecycle: deps.blobLifecycle } : {}),
+          ...(deps.accountStatus ? { accountStatus: deps.accountStatus } : {}),
         })
+      : null;
+
+    this.listBlobsRoute = deps.blobLifecycle
+      ? new SyncListBlobsRoute({
+          blobLifecycle: deps.blobLifecycle,
+          handleResolutionReader: deps.handleResolutionReader,
+          ...(deps.accountStatus ? { accountStatus: deps.accountStatus } : {}),
+        })
+      : null;
+
+    this.uploadBlobRoute = deps.blobLifecycle
+      ? new RepoUploadBlobRoute({
+          blobLifecycle: deps.blobLifecycle,
+          maxBytes: deps.uploadBlobMaxBytes ?? 100 * 1024 * 1024,
+          rejectLocationMetadata: deps.rejectLocationMetadata ?? true,
+          isExternalAccount: async (auth) => {
+            const binding = deps.identityRepo ? await deps.identityRepo.getByCanonicalAccountId(auth.canonicalAccountId) : null;
+            return Boolean(binding && isExternalAtprotoBinding(binding));
+          },
+        })
+      : null;
+
+    this.listMissingBlobsRoute = deps.blobLifecycle
+      ? new RepoListMissingBlobsRoute({ blobLifecycle: deps.blobLifecycle })
       : null;
 
     this.getRecordRoute = new RepoGetRecordRoute(
@@ -274,6 +317,12 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
         }
         result = await this.getBlobRoute.handle(did as string, cid as string);
 
+      } else if (method === 'GET' && path === '/xrpc/com.atproto.sync.listBlobs') {
+        if (!this.listBlobsRoute) {
+          return { status: 501, headers: { ...SECURITY_HEADERS }, body: { error: 'MethodNotImplemented', message: 'Blob listing not configured' } };
+        }
+        result = await this.listBlobsRoute.handle(did, cursor, limitValue);
+
       } else if (method === 'GET' && path === '/xrpc/com.atproto.repo.getRecord') {
         result = await this.getRecordRoute.handle(
           repo as string,
@@ -355,6 +404,19 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
         }
         result = await this.putRecordRoute.handle(body, auth);
 
+      } else if (method === 'GET' && path === '/xrpc/com.atproto.repo.listMissingBlobs') {
+        if (!this.listMissingBlobsRoute) {
+          return { status: 501, headers: { ...SECURITY_HEADERS }, body: { error: 'MethodNotImplemented', message: 'Blob listing not configured' } };
+        }
+        const query = (body ?? {}) as Record<string, unknown>;
+        result = await this.listMissingBlobsRoute.handle(
+          {
+            ...(typeof query['cursor'] === 'string' ? { cursor: query['cursor'] } : {}),
+            ...(typeof query['limit'] === 'string' ? { limit: query['limit'] } : {}),
+          },
+          auth
+        );
+
       } else if (method === 'POST' && path === '/xrpc/com.atproto.repo.deleteRecord') {
         if (!this.deleteRecordRoute) {
           return { status: 501, headers: { ...SECURITY_HEADERS }, body: { error: 'MethodNotImplemented', message: 'Write endpoints not configured' } };
@@ -382,6 +444,24 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
         headers: { ...SECURITY_HEADERS, 'Content-Type': 'application/json' },
         body: mapped.body
       };
+    }
+  }
+
+  /** com.atproto.repo.uploadBlob: the raw body is the blob. */
+  async handleUploadBlob(
+    body: Buffer | undefined,
+    contentType: string | undefined,
+    auth: AtSessionContext
+  ): Promise<{ status: number; headers: Record<string, string>; body: any }> {
+    if (!this.uploadBlobRoute) {
+      return { status: 501, headers: { ...SECURITY_HEADERS }, body: { error: 'MethodNotImplemented', message: 'Blob uploads not configured' } };
+    }
+    try {
+      const result = await this.uploadBlobRoute.handle(body, contentType, auth);
+      return { status: 200, headers: { ...SECURITY_HEADERS, ...result.headers }, body: result.body };
+    } catch (err) {
+      const mapped = mapToXrpcError(err);
+      return { status: mapped.status, headers: { ...SECURITY_HEADERS, 'Content-Type': 'application/json' }, body: mapped.body };
     }
   }
 

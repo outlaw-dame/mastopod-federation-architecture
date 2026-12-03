@@ -50,7 +50,7 @@ describe("alt-text parity", () => {
                 alt: "A red kite above the sea",
                 image: {
                   $type: "blob",
-                  ref: { $link: "bafkrei-image-1" },
+                  ref: { $link: "bafkreidillzadz7fyc23h2ysodwpjh2n2hjdaxadpvye3iwpol3ux4kfyy" },
                   mimeType: "image/jpeg",
                   size: 2048,
                 },
@@ -76,7 +76,8 @@ describe("alt-text parity", () => {
     expect(intent.content.attachments[0]).toEqual(
       expect.objectContaining({
         mediaType: "image/jpeg",
-        cid: "bafkrei-image-1",
+        blobCid: "bafkreidillzadz7fyc23h2ysodwpjh2n2hjdaxadpvye3iwpol3ux4kfyy",
+        sha256: "685af201e7e5c0b5b3eb1270ecf49f4dd1d2305c037d704da2cf72f74bf145c6",
         byteSize: 2048,
         alt: "A red kite above the sea",
         width: 1200,
@@ -110,7 +111,8 @@ describe("alt-text parity", () => {
       {
         attachmentId: "https://example.com/notes/1#attachment-1",
         mediaType: "image/jpeg",
-        cid: "bafkrei-image-2",
+        // Legacy single `cid` field, as older serialized intents carry it.
+        cid: "bafkreif5osrcfudrnx6wn7yyxzocyw6tm3qnhy44u5laxqbala3iouujye",
         byteSize: 4096,
         alt: "A calm mountain lake at sunrise",
         width: 1600,
@@ -148,7 +150,7 @@ describe("alt-text parity", () => {
               alt: "A calm mountain lake at sunrise",
               image: {
                 $type: "blob",
-                ref: { $link: "bafkrei-image-2" },
+                ref: { $link: "bafkreif5osrcfudrnx6wn7yyxzocyw6tm3qnhy44u5laxqbala3iouujye" },
                 mimeType: "image/jpeg",
                 size: 4096,
               },

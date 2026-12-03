@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { copyFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -127,6 +127,30 @@ export async function getLocalObjectHandle(key: string): Promise<LocalMediaObjec
 
     throw error;
   }
+}
+
+/** Keys under a directory prefix (`<prefix>/...`), at most `limit`. */
+export async function listLocalObjectKeys(prefix: string, limit: number): Promise<string[]> {
+  const base = normalizeObjectKey(prefix).replace(/\/+$/, '');
+  const root = join(config.mediaObjectRoot, 'objects', ...base.split('/'));
+  const keys: string[] = [];
+  const walk = async (dir: string, keyPrefix: string): Promise<void> => {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (keys.length >= limit) return;
+      if (entry.name.endsWith('.tmp')) continue;
+      const key = `${keyPrefix}/${entry.name}`;
+      if (entry.isDirectory()) await walk(join(dir, entry.name), key);
+      else if (entry.isFile()) keys.push(key);
+    }
+  };
+  await walk(root, base);
+  return keys.sort();
 }
 
 function resolveLocalObjectPaths(rawKey: string): LocalObjectPaths {
