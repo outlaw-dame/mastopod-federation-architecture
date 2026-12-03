@@ -97,7 +97,7 @@ Operational impact versus plain S3:
 - Fetch workers spool remote media to local scratch disk and upload transient objects by stream instead of buffering large payloads wholly in memory.
 - Retryable worker failures are rescheduled through Redis with bounded exponential backoff before falling through to DLQ.
 - Worker scratch directories are pruned opportunistically so stale crash leftovers do not accumulate forever on disk.
-- Redis Streams are trimmed with bounded retention (`STREAM_MAX_LEN`, `DLQ_MAX_LEN`).
+- Work streams are bounded by admission, not trimming (`STREAM_MAX_LEN`, `DLQ_MAX_LEN`): a full stream refuses new work, and acknowledged entries are deleted, so pending or unread jobs are never dropped.
 - Workers reclaim stale pending entries (`PENDING_MIN_IDLE_MS`, `PENDING_CLAIM_BATCH_SIZE`).
 - Canonical assets persist to Redis by default (`ASSET_STORE_BACKEND=redis`) for multi-instance consistency.
 - Legacy in-flight messages with `bytesBase64` are still accepted for safe migration.

@@ -1,13 +1,11 @@
 import { MediaStreams } from '../contracts/MediaStreams';
-import { redis } from './redisClient';
 import { config } from '../config/config';
+import { appendWithAdmission } from './streamRetention';
 
+/**
+ * Dead letters are kept for review and never trimmed. A full DLQ refuses the
+ * write; the worker then leaves the source pending instead of dropping it.
+ */
 export async function pushToDlq(payload: Record<string, string>): Promise<void> {
-  await redis.xAdd(MediaStreams.DLQ, '*', payload, {
-    TRIM: {
-      strategy: 'MAXLEN',
-      strategyModifier: '~',
-      threshold: config.dlqMaxLen
-    }
-  });
+  await appendWithAdmission(MediaStreams.DLQ, payload, config.dlqMaxLen);
 }

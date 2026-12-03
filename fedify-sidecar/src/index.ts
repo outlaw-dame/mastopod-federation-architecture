@@ -16,6 +16,7 @@
 
 process.env["KAFKAJS_NO_PARTITIONER_WARNING"] ??= "1";
 
+import { isRedisStreamCapacityError, REDIS_STREAM_RETRY_AFTER_SECONDS } from "./queue/redis-stream-retention.js";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { Redis } from "ioredis";
 import {
@@ -885,6 +886,23 @@ function populateCapabilityHealthGauges(doc: import("./capabilities/types.js").P
 // ============================================================================
 // Main Application
 // ============================================================================
+
+/**
+ * A full Redis work stream refuses new work instead of trimming pending work.
+ * Tell the sender to retry later (remote servers and the ActivityPods handoff
+ * queue both retry 503 with backoff). Returns false for any other error.
+ */
+function sendQueueCapacityResponse(reply: FastifyReply, error: unknown): boolean {
+  if (!isRedisStreamCapacityError(error)) return false;
+  logger.warn("Rejected work: Redis stream at capacity", {
+    error: error instanceof Error ? error.message : String(error),
+  });
+  reply
+    .header("Retry-After", String(REDIS_STREAM_RETRY_AFTER_SECONDS))
+    .status(503)
+    .send({ error: "Service unavailable", code: "QUEUE_AT_CAPACITY" });
+  return true;
+}
 
 async function main() {
   // Validate before opening Redis/Kafka sockets or reporting provider readiness.
@@ -2334,7 +2352,12 @@ async function main() {
         remoteIp: request.ip,
       });
 
-      await queue.enqueueInbound(envelope);
+      try {
+        await queue.enqueueInbound(envelope);
+      } catch (error) {
+        if (sendQueueCapacityResponse(reply, error)) return;
+        throw error;
+      }
       reply.status(202).send({ accepted: true, envelopeId: envelope.envelopeId });
     };
 
@@ -2684,7 +2707,12 @@ async function main() {
         ...(normalizedMeta ? { meta: normalizedMeta } : {}),
         bridgeHints: { observationOnly: true },
       });
-      await queue.enqueueOutboxIntent(intent);
+      try {
+        await queue.enqueueOutboxIntent(intent);
+      } catch (error) {
+        if (sendQueueCapacityResponse(reply, error)) return;
+        throw error;
+      }
       reply.status(202).send({
         accepted: true,
         intentId: intent.intentId,
@@ -2854,6 +2882,11 @@ async function main() {
             error: error.message,
             code: error.code,
           });
+          return;
+        }
+        if (isRedisStreamCapacityError(error)) {
+          promMetrics.outboundWebhookRequestsTotal.inc({ status: "backpressure" });
+          sendQueueCapacityResponse(reply, error);
           return;
         }
         promMetrics.outboundWebhookRequestsTotal.inc({ status: "error" });

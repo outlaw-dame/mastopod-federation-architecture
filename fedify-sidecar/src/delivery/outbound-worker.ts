@@ -12,6 +12,7 @@
  * - Shared inbox optimization
  */
 
+import { isRedisStreamCapacityError } from "../queue/redis-stream-retention.js";
 import { randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import { isUnsafeActivityPubTargetError, secureActivityPubRequest } from "../security/activitypub-egress-policy.js";
@@ -636,11 +637,17 @@ export class OutboundWorker {
       }
     } catch (err: any) {
       const sanitized = sanitizeErrorText(err?.message ?? err);
-      logger.error("Error processing outbound job", { jobId: job.jobId, error: sanitized });
       if (claimHeld) {
         await this.deliveryClaimStore.release(job.jobId, claimToken).catch(() => undefined);
         claimHeld = false;
       }
+      if (isRedisStreamCapacityError(err)) {
+        // Queue or DLQ at capacity is backpressure, not a delivery failure:
+        // leave the source pending for reclaim and spend no retry attempt.
+        logger.warn("Outbound job left pending: Redis stream at capacity", { jobId: job.jobId, error: sanitized });
+        return;
+      }
+      logger.error("Error processing outbound job", { jobId: job.jobId, error: sanitized });
 
       await this.queue.moveToDlq(
         "outbound",

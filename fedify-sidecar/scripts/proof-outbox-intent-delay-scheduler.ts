@@ -83,16 +83,17 @@ try {
 
   assert(delayedScore !== null, "Delayed schedule entry was not persisted");
   assert(typeof delayedPayload === "string" && JSON.parse(delayedPayload).attempt === 1, "Delayed payload was not persisted");
-  assert(readyLenAfterPark === 1, `Parking created an unexpected ready replacement: XLEN=${readyLenAfterPark}`);
+  // Delete-on-ack: parking acknowledges and deletes the source entry.
+  assert(readyLenAfterPark === 0, `Parking left the source or created a ready replacement: XLEN=${readyLenAfterPark}`);
   assert(Array.isArray(pendingAfterPark) && Number(pendingAfterPark[0]) === 0, "Source message was not acknowledged atomically");
 
   const early = await scheduler.promoteDue(dueAt - 1);
   assert(early === 0, `Future work promoted early: ${early}`);
-  assert(Number(await client.sendCommand(["XLEN", readyStreamKey])) === 1, "Future work appeared in ready Stream early");
+  assert(Number(await client.sendCommand(["XLEN", readyStreamKey])) === 0, "Future work appeared in ready Stream early");
 
   const promoted = await scheduler.promoteDue(dueAt + 1);
   assert(promoted === 1, `Expected one due intent promotion, got ${promoted}`);
-  assert(Number(await client.sendCommand(["XLEN", readyStreamKey])) === 2, "Due intent was not XADDed to ready Stream");
+  assert(Number(await client.sendCommand(["XLEN", readyStreamKey])) === 1, "Due intent was not XADDed to ready Stream");
   assert(await client.sendCommand(["ZSCORE", delayedKey, intent.intentId]) === null, "Promoted schedule entry was not removed");
   assert(await client.sendCommand(["HGET", payloadKey, intent.intentId]) === null, "Promoted payload was not removed");
 

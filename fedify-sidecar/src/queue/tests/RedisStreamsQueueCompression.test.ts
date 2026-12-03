@@ -12,6 +12,7 @@ type FakeRedisClient = {
   quit: ReturnType<typeof vi.fn>;
   on: ReturnType<typeof vi.fn>;
   xGroupCreate: ReturnType<typeof vi.fn>;
+  xInfoGroups: ReturnType<typeof vi.fn>;
   xAutoClaim: ReturnType<typeof vi.fn>;
   xReadGroup: ReturnType<typeof vi.fn>;
   xAdd: ReturnType<typeof vi.fn>;
@@ -34,18 +35,45 @@ import {
   type OutboxIntent,
 } from "../sidecar-redis-queue-core.js";
 
+/** Redis eval double: admission appends return one ID per record. */
+function fakeEval(): ReturnType<typeof vi.fn> {
+  return vi.fn(async (script: string, options: { keys: string[]; arguments: string[] }) => {
+    if (script.includes("ids[i] = redis.call('XADD'")) {
+      return Array.from({ length: Number(options.arguments[1]) }, (_, index) => `${index + 1}-0`);
+    }
+    if (script.includes("'XINFO', 'GROUPS'")) return [0, ""];
+    return 1;
+  });
+}
+
 function makeClient(overrides: Partial<FakeRedisClient> = {}): FakeRedisClient {
   return {
     connect: vi.fn().mockResolvedValue(undefined),
     quit: vi.fn().mockResolvedValue(undefined),
     on: vi.fn(),
     xGroupCreate: vi.fn().mockResolvedValue("OK"),
+    xInfoGroups: vi.fn().mockResolvedValue([{ name: "sidecar-workers" }]),
     xAutoClaim: vi.fn().mockResolvedValue({ messages: [] }),
     xReadGroup: vi.fn().mockResolvedValue([]),
     xAdd: vi.fn().mockResolvedValue("1-0"),
-    eval: vi.fn().mockResolvedValue(["1", "1"]),
+    eval: fakeEval(),
     ...overrides,
   };
+}
+
+/** Field map written by the admission script for the first append to a stream. */
+function appendedFields(client: FakeRedisClient, streamKey: string): Record<string, string> {
+  const call = client.eval.mock.calls.find(([script, options]) =>
+    String(script).includes("ids[i] = redis.call('XADD'") &&
+    (options as { keys: string[] }).keys[0] === streamKey);
+  if (!call) throw new Error(`No admission append for ${streamKey}`);
+  const args = (call[1] as { arguments: string[] }).arguments;
+  const fieldCount = Number(args[2]);
+  const fields: Record<string, string> = {};
+  for (let index = 0; index < fieldCount; index += 1) {
+    fields[args[3 + index * 2] as string] = args[4 + index * 2] as string;
+  }
+  return fields;
 }
 
 function installClients(overrides: {
@@ -137,7 +165,7 @@ describe("RedisStreamsQueue compression boundary", () => {
 
     await queue.enqueueOutboxIntent(makeIntent());
 
-    const fields = admin.xAdd.mock.calls[0]?.[2] as Record<string, string>;
+    const fields = appendedFields(admin, "ap:queue:outbox-intent:v1");
     expect(fields["activity"]).toBe(activity);
     expect(fields["targets"]).toBe(JSON.stringify(targets));
     await queue.disconnect();
@@ -152,7 +180,7 @@ describe("RedisStreamsQueue compression boundary", () => {
 
     await queue.enqueueOutboxIntent(makeIntent());
 
-    const fields = admin.xAdd.mock.calls[0]?.[2] as Record<string, string>;
+    const fields = appendedFields(admin, "ap:queue:outbox-intent:v1");
     expect(fields["activity"]).toMatch(/^apq1:br:/u);
     expect(fields["targets"]).toMatch(/^apq1:br:/u);
     await queue.disconnect();
@@ -282,13 +310,13 @@ describe("RedisStreamsQueue compression boundary", () => {
   });
 
   it("uses one identical encoded Activity representation across atomic fanout arguments", async () => {
-    const { admin } = installClients({
-      admin: { eval: vi.fn().mockResolvedValue(["1", "2"]) },
-    });
+    const { admin } = installClients();
     const queue = new RedisStreamsQueue({
       payloadCompression: { writeEnabled: true, minBytes: 1 },
     });
     await queue.connect();
+    admin.eval.mockClear();
+    admin.eval.mockResolvedValue(["1", "2"]);
 
     await queue.enqueueOutboundBatchForIntent("intent-1", [makeJob(1), makeJob(2)]);
 
