@@ -57,3 +57,24 @@ describe("bridge media descriptors", () => {
     expect([...redis.values.keys()].filter((key) => key.includes("avatar"))).toEqual([]);
   });
 });
+
+describe("ATProto media URLs for ActivityPub", () => {
+  it("accounts hosted here use the CDN copy; external accounts and unserved blobs use getBlob", async () => {
+    const { createProtocolBridgeContexts } = await import("../runtime/createProtocolBridgeContexts.js");
+    const bindings: Record<string, { atprotoSource: string; atprotoPdsEndpoint: string | null }> = {
+      [DID]: { atprotoSource: "local", atprotoPdsEndpoint: null },
+      "did:plc:remote123456789abcdefghij": { atprotoSource: "external", atprotoPdsEndpoint: "https://pds.example" },
+    };
+    const identityRepo = { getByAtprotoDid: async (did: string) => bindings[did] ?? null } as never;
+    const served = new Set(["bafkreiserved"]);
+    const { translationContext } = createProtocolBridgeContexts(identityRepo, {} as never, {
+      localPdsOrigin: "https://pod.example",
+      localBlobPublicUrl: async (_did, cid) => (served.has(cid) ? `https://media.example/${cid}.jpg` : null),
+    });
+    expect(await translationContext.resolveBlobUrl!(DID, "bafkreiserved")).toBe("https://media.example/bafkreiserved.jpg");
+    expect(await translationContext.resolveBlobUrl!(DID, "bafkreiother")).toBe(
+      "https://pod.example/xrpc/com.atproto.sync.getBlob?did=did%3Aplc%3Aalice123456789abcdefghij&cid=bafkreiother",
+    );
+    expect(await translationContext.resolveBlobUrl!("did:plc:remote123456789abcdefghij", "bafkreiserved")).toMatch(/^https:\/\/pds\.example\/xrpc\/com\.atproto\.sync\.getBlob/);
+  });
+});

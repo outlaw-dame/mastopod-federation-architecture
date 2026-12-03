@@ -3295,6 +3295,11 @@ async function main() {
             aliasStore,
             {
               localPdsOrigin: config.atOauthResourceServerOrigin,
+              localBlobPublicUrl: async (did: string, cid: string) => {
+                if (!blobStore.publicUrl || (await blobLifecycle.access(did, cid)) !== "ok") return null;
+                const meta = await blobStore.getBlobMetadata(did, cid);
+                return meta ? blobStore.publicUrl(cid, meta.mimeType) : null;
+              },
               ...(config.enableProtocolBridgeApToAt
                 ? {
                     activityResolver: new ActivityPubBridgeActivityResolverClient({

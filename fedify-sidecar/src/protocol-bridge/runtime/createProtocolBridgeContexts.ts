@@ -23,6 +23,13 @@ export interface ProtocolBridgeContextOptions {
     ): Promise<Record<string, unknown> | null>;
   };
   localPdsOrigin?: string;
+  /**
+   * Public CDN address of a blob this PDS holds, or null. Used for media of
+   * accounts hosted here so ActivityPub readers fetch the same bytes from the
+   * media bucket rather than from getBlob. Must return null for blobs that
+   * are not referenced or are taken down.
+   */
+  localBlobPublicUrl?: (did: string, cid: string) => Promise<string | null>;
 }
 
 export function createProtocolBridgeContexts(
@@ -46,7 +53,7 @@ export function createProtocolBridgeContexts(
         canonicalUrl: ref.canonicalUrl ?? alias?.canonicalUrl ?? null,
       };
     },
-    resolveBlobUrl: async (did, cid) => resolveBlobUrl(identityRepo, did, cid, options.localPdsOrigin),
+    resolveBlobUrl: async (did, cid) => resolveBlobUrl(identityRepo, did, cid, options.localPdsOrigin, options.localBlobPublicUrl),
     resolveActivityObject: options.activityResolver
       ? async (activityId, resolutionOptions) =>
           options.activityResolver!.resolveActivityObject(activityId, resolutionOptions)
@@ -155,12 +162,19 @@ async function resolveBlobUrl(
   did: string,
   cid: string,
   localPdsOrigin?: string,
+  localBlobPublicUrl?: (did: string, cid: string) => Promise<string | null>,
 ): Promise<string | null> {
   if (!did?.trim() || !cid?.trim()) {
     return null;
   }
 
   const binding = await identityRepo.getByAtprotoDid(did.trim());
+  if (binding && binding.atprotoSource !== "external" && localBlobPublicUrl) {
+    const cdnUrl = await localBlobPublicUrl(did.trim(), cid.trim()).catch(() => null);
+    if (cdnUrl && normalizePublicOrigin(cdnUrl)) {
+      return cdnUrl;
+    }
+  }
   const baseOrigin = binding?.atprotoSource === "external"
     ? normalizePublicOrigin(binding.atprotoPdsEndpoint)
     : normalizePublicOrigin(localPdsOrigin ?? binding?.atprotoPdsEndpoint ?? null);
