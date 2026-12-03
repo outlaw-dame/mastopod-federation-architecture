@@ -10,6 +10,7 @@ import { deleteAsset, loadAsset } from '../storage/assetStore';
 import { objectKeyFromCanonicalMediaUrl } from '../storage/cdnUrlBuilder';
 import { deleteFromFilebase } from '../storage/filebaseClient';
 import { purgeCdnUrls } from '../storage/cdnPurge';
+import { LOCAL_BLOB_KEYS, withAssetGcLock, type AssetGcStore } from '../storage/assetGc';
 import { RemoteMediaCache, type RemoteCacheStore, signRemoteProxyPath, verifyRemoteProxyPath } from './remoteMediaCache';
 import { isInternalBearerAuthorized } from '../server/internalBlobs';
 
@@ -48,6 +49,13 @@ export function isRemoteOwner(ownerId: string | undefined): boolean {
 
 /** Deletes a remote asset's objects and record unless a local account also holds the bytes. */
 export async function removeRemoteAssetIfUnowned(sha256: string): Promise<void> {
+  await initRedis();
+  // Under the GC lock and only while no local upload of the same bytes is in
+  // flight (see assetGc.ts); the owners are re-read under the lock.
+  await withAssetGcLock(redis as unknown as AssetGcStore, sha256, () => removeUnownedLocked(sha256));
+}
+
+async function removeUnownedLocked(sha256: string): Promise<void> {
   const asset = await loadAsset(sha256);
   if (!asset) return;
   const owners = asset.ownerIds?.length ? asset.ownerIds : [asset.ownerId];
@@ -56,6 +64,8 @@ export async function removeRemoteAssetIfUnowned(sha256: string): Promise<void> 
   for (const url of assetObjectUrls(asset)) {
     const key = objectKeyFromCanonicalMediaUrl(url);
     if (!key || key.startsWith('private/')) continue;
+    // The same key may hold a local account's ATProto blob of identical bytes.
+    if (await redis.sIsMember(LOCAL_BLOB_KEYS, key)) continue;
     try {
       await deleteFromFilebase(key);
       removed.push(url);

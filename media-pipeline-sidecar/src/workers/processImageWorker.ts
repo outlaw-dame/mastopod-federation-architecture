@@ -13,6 +13,9 @@ import { buildMediaObjectUrl, mediaObjectLayout, normalizeVisibility, shouldUplo
 import { tryResolveTrustedActivityPodsSource } from '../ingest/trustedPodSource';
 import { NonRetryableMediaPipelineError } from '../utils/errorHandling';
 import { deleteFromFilebase, downloadFromFilebaseToPath, uploadToFilebase } from '../storage/filebaseClient';
+import { pinAssetForWriteBestEffort, type AssetGcStore } from '../storage/assetGc';
+import { redis } from '../queue/redisClient';
+import { isRemoteOwner } from '../remote/remoteMediaProxy';
 import { cleanupWorkerScratchDir, createWorkerScratchDir } from '../utils/tempFiles';
 
 /**
@@ -42,6 +45,8 @@ runSecureWorker({
           : await processInlineImage(message.bytesBase64 || '');
       const blurPreview = await generateBlurPreview(processed.buffer);
       const fileHash = sha256(processed.buffer);
+      // Same bytes may be under removal as unviewed remote media: wait it out.
+      if (!isRemoteOwner(message.ownerId)) await pinAssetForWriteBestEffort(redis as unknown as AssetGcStore, fileHash);
       const existingSignals = parseSafetySignals(message.signals);
 
       if (!shouldUploadDerivatives(visibility)) {

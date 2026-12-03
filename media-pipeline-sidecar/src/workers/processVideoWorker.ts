@@ -10,6 +10,9 @@ import { buildMediaObjectUrl, mediaObjectLayout, normalizeVisibility, shouldUplo
 import { tryResolveTrustedActivityPodsSource } from '../ingest/trustedPodSource';
 import { NonRetryableMediaPipelineError } from '../utils/errorHandling';
 import { deleteFromFilebase, downloadFromFilebaseToPath, uploadFileToFilebase } from '../storage/filebaseClient';
+import { pinAssetForWriteBestEffort, type AssetGcStore } from '../storage/assetGc';
+import { redis } from '../queue/redisClient';
+import { isRemoteOwner } from '../remote/remoteMediaProxy';
 import { cleanupWorkerScratchDir, createWorkerScratchDir } from '../utils/tempFiles';
 
 /**
@@ -104,6 +107,7 @@ runSecureWorker({
         return;
       }
 
+      if (!isRemoteOwner(message.ownerId)) await pinAssetForWriteBestEffort(redis as unknown as AssetGcStore, processed.sha256);
       const layout = mediaObjectLayout(processed.sha256, visibility);
       const original = await uploadFileToFilebase({
         key: layout.original(videoExtensionForMime(processed.mimeType)),

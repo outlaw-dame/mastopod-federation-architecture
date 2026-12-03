@@ -131,3 +131,28 @@ test('suspending the posting account stops its media through its links, and unsu
   // Not cached and not fetchable here (no workers): 503, but no longer refused.
   assert.equal((await fetch(`${baseUrl}${path}`, { redirect: 'manual' })).status, 503);
 });
+
+test('evicting remote media never deletes a local account blob of the same bytes', async (t) => {
+  if (!redisUp) return t.skip('no local Redis');
+  const { removeRemoteAssetIfUnowned } = await import('../src/remote/remoteMediaProxy.ts');
+  const { saveAsset, loadAsset } = await import('../src/storage/assetStore.ts');
+  const { uploadToFilebase, headFilebaseObject } = await import('../src/storage/filebaseClient.ts');
+  const { redis } = await import('../src/queue/redisClient.ts');
+  const { LOCAL_BLOB_KEYS } = await import('../src/storage/assetGc.ts');
+  const shared = 'e'.repeat(64);
+  const key = `${shared}.webp`;
+  await uploadToFilebase({ key, body: Buffer.from('RIFF....WEBPVP8 shared bytes'), contentType: 'image/webp', objectClass: 'canonical-original' });
+  await redis.sAdd(LOCAL_BLOB_KEYS, key); // a local account stored these bytes as an ATProto blob
+  await saveAsset({
+    assetId: shared, ownerId: 'remote:mastodon.example', ownerIds: ['remote:mastodon.example'], sha256: shared,
+    mimeType: 'image/webp', size: 10, canonicalUrl: `https://media.example/${key}`, visibility: 'public',
+    variants: { original: `https://media.example/${key}` }, createdAt: new Date().toISOString()
+  });
+  try {
+    await removeRemoteAssetIfUnowned(shared);
+    assert.equal(await loadAsset(shared), null, 'the remote asset record is gone');
+    assert.equal((await headFilebaseObject(key)).exists, true, 'the local blob is kept');
+  } finally {
+    await redis.sRem(LOCAL_BLOB_KEYS, key);
+  }
+});

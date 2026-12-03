@@ -11,6 +11,8 @@ import {
 } from '../storage/filebaseClient';
 import { buildMediaObjectUrl } from '../storage/mediaObjectLayout';
 import { purgeCdnUrls } from '../storage/cdnPurge';
+import { LOCAL_BLOB_KEYS, pinAssetForWriteBestEffort, type AssetGcStore } from '../storage/assetGc';
+import { redis } from '../queue/redisClient';
 import { loadAsset } from '../storage/assetStore';
 import { hasLocationMetadata } from '../processing/locationMetadata';
 import {
@@ -197,8 +199,10 @@ export async function handleInternalBlobs(
         writeJson(response, 422, { error: 'location-metadata' });
         return true;
       }
+      const blobKey = blobObjectKey(sha256, mimeType);
+      await trackLocalBlobKey(sha256, blobKey, 'add');
       const stored = await uploadToFilebase({
-        key: blobObjectKey(sha256, mimeType),
+        key: blobKey,
         body,
         contentType: mimeType,
         objectClass: 'canonical-original'
@@ -248,6 +252,7 @@ export async function handleInternalBlobs(
       }
       const head = await headFilebaseObject(key);
       if (head.exists) await deleteFromFilebase(key);
+      await trackLocalBlobKey(sha256, key, 'remove');
       const cdnPurge = head.exists ? await purgeCdnUrls([buildMediaObjectUrl(key)]) : 'not-configured';
       writeJson(response, 200, { deleted: head.exists, cdnPurge });
       return true;
@@ -340,5 +345,29 @@ async function prepareRendition(
       return;
     }
     throw error;
+  }
+}
+
+/**
+ * Records which object keys hold a local account's blob (see assetGc.ts).
+ * Best effort: a removal of remote media needs its lock in the same Redis,
+ * so without Redis nothing can delete the blob either.
+ */
+async function trackLocalBlobKey(sha256: string, key: string, change: 'add' | 'remove'): Promise<void> {
+  // The server connects Redis at start (ingress enqueues through it); never
+  // wait for a connection here, since the client retries forever.
+  if (!redis.isReady) {
+    logger.warn({ key }, 'local-blob-key-tracking-unavailable');
+    return;
+  }
+  try {
+    if (change === 'add') {
+      await pinAssetForWriteBestEffort(redis as unknown as AssetGcStore, sha256);
+      await redis.sAdd(LOCAL_BLOB_KEYS, key);
+    } else {
+      await redis.sRem(LOCAL_BLOB_KEYS, key);
+    }
+  } catch (error) {
+    logger.warn({ key, error: error instanceof Error ? error.message : String(error) }, 'local-blob-key-tracking-unavailable');
   }
 }
