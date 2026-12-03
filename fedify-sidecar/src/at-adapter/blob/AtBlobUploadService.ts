@@ -26,8 +26,8 @@ export interface AtBlobUploadService {
    * A blob for canonical media this server published (ActivityPods or
    * ActivityPub side): the media pipeline's privacy-processed rendition that
    * fits the lexicon limits for `profile`, from bytes or from the canonical
-   * asset's SHA-256. Falls back to the given bytes, unchanged, when no
-   * pipeline is configured and they already fit.
+   * asset's SHA-256. Without a pipeline, stores the given bytes unchanged
+   * when they fit, and throws AtMediaDoesNotFitError when they do not.
    */
   ensureRendition(input: {
     did: string;
@@ -36,6 +36,30 @@ export interface AtBlobUploadService {
     bytes?: Uint8Array;
     sha256?: string;
   }): Promise<AtBlobRef>;
+}
+
+/**
+ * The media does not fit the lexicon limits for its place in the record and
+ * no media pipeline is configured to make a rendition that does. Callers skip
+ * that one media item for ATProto (ActivityPub still carries it) instead of
+ * failing the whole record.
+ */
+export class AtMediaDoesNotFitError extends Error {
+  readonly code = 'AT_MEDIA_DOES_NOT_FIT';
+  constructor(
+    readonly profile: AtBlobRenditionProfile,
+    readonly mimeType: string,
+    readonly size: number,
+    readonly limit: BlobConstraint
+  ) {
+    super(`Media does not fit ${profile} (${mimeType}, ${size} bytes) and no media pipeline is configured to make a rendition`);
+    this.name = 'AtMediaDoesNotFitError';
+  }
+}
+
+export function isAtMediaDoesNotFitError(error: unknown): error is AtMediaDoesNotFitError {
+  return error instanceof AtMediaDoesNotFitError
+    || (typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'AT_MEDIA_DOES_NOT_FIT');
 }
 
 const PROFILE_LIMITS: Record<AtBlobRenditionProfile, BlobConstraint> = {
@@ -94,7 +118,7 @@ export class DefaultAtBlobUploadService implements AtBlobUploadService {
     }
     const limit = PROFILE_LIMITS[input.profile];
     if (!mimeAccepted(input.mimeType, limit.accept) || input.bytes.byteLength > limit.maxSize) {
-      throw new Error(`Media does not fit ${input.profile} (${input.mimeType}, ${input.bytes.byteLength} bytes) and no media pipeline is configured to make a rendition`);
+      throw new AtMediaDoesNotFitError(input.profile, input.mimeType, input.bytes.byteLength, limit);
     }
     return this.ensureBlob({ did: input.did, mediaId: input.sha256 ?? 'inline', mimeType: input.mimeType, bytes: input.bytes });
   }
