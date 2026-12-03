@@ -8,7 +8,7 @@ import { validateMediaPayload } from '../ingest/mimeValidation';
 import { logger } from '../logger';
 import { enqueue } from '../queue/producer';
 import { runSecureWorker } from '../queue/secureWorker';
-import { assertSafeRemoteUrl } from '../security/ssrfGuard';
+import { assertSafeRemoteUrl, createRemoteFetchDispatcher } from '../security/ssrfGuard';
 import { deleteFromFilebase, uploadTransientToFilebase } from '../storage/filebaseClient';
 import { NonRetryableMediaPipelineError, RetryableMediaPipelineError, isLikelyTransientError } from '../utils/errorHandling';
 import { cleanupWorkerScratchDir, createWorkerScratchDir } from '../utils/tempFiles';
@@ -70,6 +70,7 @@ runSecureWorker({
           });
 
           if (response.status >= 500 || response.status === 429) {
+            await response.body?.cancel().catch(() => undefined);
             throw new RetryableMediaPipelineError({
               code: 'FETCH_TRANSIENT_FAILURE',
               message: `Transient fetch failure: ${response.status}`,
@@ -86,6 +87,7 @@ runSecureWorker({
         });
 
         if (!res.ok) {
+          await res.body?.cancel().catch(() => undefined);
           throw new NonRetryableMediaPipelineError({
             code: 'FETCH_REJECTED',
             message: `Fetch failed: ${res.status}`,
@@ -172,6 +174,15 @@ runSecureWorker({
   }
 });
 
+// Every remote connection re-checks the address it dials (DNS rebinding) and
+// stops reading past the download cap.
+const remoteDispatcher = createRemoteFetchDispatcher({
+  connectTimeoutMs: config.requestTimeoutMs,
+  headersTimeoutMs: config.requestTimeoutMs,
+  bodyTimeoutMs: config.requestTimeoutMs,
+  maxResponseBytes: config.maxDownloadBytes
+});
+
 async function fetchWithValidatedRedirects(
   initialUrl: URL,
   options: { timeoutMs: number; maxRedirects: number }
@@ -182,13 +193,16 @@ async function fetchWithValidatedRedirects(
     const response = await fetch(currentUrl, {
       headers: { 'user-agent': 'media-pipeline-sidecar/1.0' },
       redirect: 'manual',
-      signal: AbortSignal.timeout(options.timeoutMs)
+      signal: AbortSignal.timeout(options.timeoutMs),
+      dispatcher: remoteDispatcher
     });
 
     if (!isRedirectStatus(response.status)) {
       return response;
     }
 
+    // Release the redirect's connection before following it.
+    await response.body?.cancel().catch(() => undefined);
     const location = response.headers.get('location');
     if (!location) {
       throw new Error('Redirect response missing location header');

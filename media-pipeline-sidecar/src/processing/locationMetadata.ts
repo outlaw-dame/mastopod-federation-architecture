@@ -1,4 +1,4 @@
-import sharp from 'sharp';
+import sharp from './safeSharp';
 
 /**
  * Detects location metadata in media bytes without decoding pixels.
