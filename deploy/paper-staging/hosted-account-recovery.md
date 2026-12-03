@@ -1,11 +1,66 @@
-# Hosted PostgreSQL signup and recovery rehearsal
+# Papel production signup handoff
+
+**Checkpoint: December 3, 2026. Production signup is CLOSED.** The goal is to
+get production signup fully functional. The next milestone is a positive
+hosted signup in disposable staging, followed by a same-account restore
+that preserves revoked access. No hosted signup attempt has completed.
+
+## Start here
+
+1. Open [draft PR #239](https://github.com/outlaw-dame/mastopod-federation-architecture/pull/239)
+   and [release gate #186](https://github.com/outlaw-dame/mastopod-federation-architecture/issues/186).
+   Work in the ActivityPods and Mastopod repositories. [Mastopod PR #236](https://github.com/outlaw-dame/mastopod-federation-architecture/pull/236)
+   is merged at `2fd345a35eb3104e673c20ca0244112636bb74a5`. Its staging lock
+   pins ActivityPods at `0b8bef362c5145da9413745c09ddb821edb24faf`.
+2. Use `papel-staging` on Railway in **Damon O’s Projects**. The four existing
+   services are `Postgres`, `Redis`, `fuseki`, and the empty baseline recovery
+   service `postgres-pitr-rehearsal`. Railway reported SUCCESS for the latest
+   deployment of each. Start with application wiring. The databases and Fuseki
+   already exist.
+3. Inspect the existing staging generator (`deploy/paper-staging/provider.py`
+   and `provider-start.cjs`) and the ActivityPods
+   `pod-provider/backend/services/unified-account-api.service.js`.
+   The generator targets local HTTPS names and the service closes unified
+   signup in production mode. Read the positive local candidate
+   (`pod-provider/backend/candidates/local-browser-provider-runtime.js`,
+   `tests/browser-enrollment/provider-signup.cjs`) for the existing enrollment
+   flow. It assumes a loopback PLC directory and disposable PostgreSQL.
+   Implement a hosted disposable path using real dependencies and the
+   appropriate isolated test configuration. Preserve the production release
+   gate. The hosted provider, callback, signed PDS, and separate protected
+   consent store are still missing from Railway.
+4. Once the hosted components are wired, run the rehearsal below. The baseline
+   PITR fork contains no Papel account data. Use an actual pre-revocation
+   recovery point from the new rehearsal, check both workers, and record why
+   they reject the still-valid old credentials. Independently administered
+   custody and current authorization evidence remain release requirements.
+
+## Operational notes
+
+- Lamont asked to set PostgREST aside. Keep the disposable Storj bucket at
+  its current 30-day COMPLIANCE default for staging functional work. The
+  repository's current archive qualification checks for 400 days. The
+  restricted-reader check confirmed versioning, Object Lock and the 30-day
+  setting. It did not qualify independent custody or certify production.
+- Local Docker builds timed out fetching `sharp`'s pinned libvips asset on both
+  ARM and amd64. The same pinned provider and frontend built on GitHub's
+  Linux runner in the successful staging run below. Start there for
+  reproducible build evidence.
+- Fuseki has a volume at `/fuseki` and no public domain or TCP proxy. Railway's
+  health-check field rejected `/$/ping`. Deployment SUCCESS is the available
+  evidence so far. Verify the private endpoint from the hosted provider.
+- The draft PR holds the evidence and procedure. It does not contain the
+  hosted application implementation. Keep credentials in the deployment
+  environment and use redacted evidence in GitHub.
+
+## Hosted PostgreSQL signup and recovery rehearsal
 
 Track evidence for [production gate #186](https://github.com/outlaw-dame/mastopod-federation-architecture/issues/186).
 Use one synthetic owner throughout, from the first browser signup through recovery.
 Run on an isolated, disposable hosted deployment. Production signup stays closed
 while the rehearsal is pending.
 
-## Baseline
+### Baseline
 
 [ActivityPods #252](https://github.com/outlaw-dame/activity-pods/pull/252) exercised
 local browser signup, native owner sign-in, signed repository readback, consent
@@ -32,7 +87,7 @@ disposable runs passed on December 3, 2026:
 - [Physical recovery](https://github.com/outlaw-dame/activity-pods/actions/runs/47160859785)
   recovered two PostgreSQL 18 clusters to points before and after credential disablement.
 
-## Railway staging
+### Railway staging
 
 [The papel-staging project](https://railway.com/project/93161ec9-89dc-49a2-82a4-45220f357245)
 has a staging environment with successful PostgreSQL 18.7 and Redis 8.2
@@ -55,7 +110,7 @@ pre-revocation timestamp and restore to a separate service. The recovered
 provider must use that restored database and check consent against the
 independently current authority.
 
-## Deployment prerequisites
+### Deployment prerequisites
 
 Record the disposable deployment and exact build revisions, the trusted HTTPS
 origins for the provider, frontend, app callback and PDS, and the isolated data
@@ -67,7 +122,7 @@ Use a separate recovery target and keep the current authorization authority
 reachable from it. The rehearsal may exercise these components with synthetic
 data while archive qualification proceeds separately.
 
-## Run in order
+### Run in order
 
 | Step | Expected evidence |
 | --- | --- |
