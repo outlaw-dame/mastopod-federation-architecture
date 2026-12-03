@@ -328,6 +328,35 @@ Each item below has a test that fails without the fix.
   with 410 to everyone before any redirect (6.5). The fetch worker checks takedowns for local sources
   too, so a taken-down file is not processed again.
 
+### 7.3 Pre-merge review (Dec 3)
+
+An independent review of both PRs found these; each is fixed with a test.
+
+- **Defaults.** Pod uploads that state no visibility (older pods, jobs queued before an upgrade) are
+  public (`MEDIA_DEFAULT_VISIBILITY=public`); treating them as private stopped public posts getting
+  CDN media. Pods that gate private media always send `visibility`.
+- **One takedown path, held per takedown.** A moderation takedown by hash, an ATProto blob takedown
+  and an account takedown are the same operation on the bytes, each held under its own reason
+  (`media-takedown:<id>`, `at-blob`, `account:<did>`). The bytes come back only when the last hold
+  is lifted; before, revoking one lifted all of them.
+- **Re-publishing taken-down bytes.** Blob upload, ATProto renditions and both process workers (by the
+  processed hash, which assets are keyed by) refuse taken-down bytes, whoever sends them. uploadBlob
+  checks before storing anything.
+- **All public copies.** Quarantine moves every streaming segment (listed from the store), not just
+  the manifest, and ATProto blob objects of the same bytes; restored objects keep their own cache
+  class. Without a private store the public copies are deleted instead of left up.
+- **Suspended accounts hosted here.** An account takedown stops links to the account's blobs in both
+  projections and pulls their public copies until it is lifted.
+- **ATProto.** Replaced blobs are released only after the commit is saved; without the pipeline,
+  media over the lexicon limits is left out of the ATProto record (logged) instead of failing the
+  whole post; an attachment's digest is trusted only when the asset is at the attachment's URL;
+  lifting a takedown restores the account's own earlier status; suspension media blocking retries.
+- **Pod** (activity-pods#330): avatars and banners set on the actor are made public; the pod only
+  redirects or signs a delivery URL the pipeline reported for that file (HMAC-bound), never one the
+  owner wrote; originals served by the pod get a 5-minute cache, never a year; link previews are not
+  treated as media; an old or unreachable pipeline leaves responses unchanged (cached 30 s) and
+  takedown checks back off for 15 s; rollbacks don't revoke read another post relies on.
+
 ### 7.2 Left
 
 - **Stream trimming.** Every stream is trimmed with `MAXLEN ~`, which can drop undelivered jobs.
@@ -341,6 +370,13 @@ Each item below has a test that fails without the fix.
   served during an outage (public copies are already pulled). Failing closed would block every pod
   file whenever the pipeline is down.
 - **Takedowns by URL alone** of local media block serving but do not quarantine CDN objects.
+- **Media of a suspended local account's ActivityPub posts** stays on the CDN (its ATProto blobs are
+  pulled): the pipeline has no index from an account to its canonical assets yet. The pod still
+  answers for its own files. Take specific media down by hash meanwhile.
+- **Rollback reference counts** for public grants live in one pod process; posts handled on another
+  Moleculer node don't see them.
+- **Location metadata check** treats a metadata parse error as no location.
+- **GC pins** expire after 30 minutes, which a long finalize backlog could exceed.
 - **CDN edge for remote media that a local account also holds**: the objects stay (they are the local
   account's), so a takedown of remote media relies on the proxy refusing it, not on removal.
 - **Signed-link lifetimes**: the pipeline accepts private links up to 7 days and pod file
