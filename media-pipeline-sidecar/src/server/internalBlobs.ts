@@ -10,6 +10,7 @@ import {
   uploadToFilebase
 } from '../storage/filebaseClient';
 import { buildMediaObjectUrl } from '../storage/mediaObjectLayout';
+import { purgeCdnUrls } from '../storage/cdnPurge';
 import { loadAsset } from '../storage/assetStore';
 import { hasLocationMetadata } from '../processing/locationMetadata';
 import {
@@ -77,6 +78,8 @@ function normalizeMime(value: string | undefined | null): string {
 }
 
 function isAllowedBlobMime(mimeType: string): boolean {
+  // Never a type a browser runs as a document (SVG and other XML).
+  if (/(?:svg|xml|html)/.test(mimeType)) return false;
   // text/vtt for app.bsky.embed.video captions.
   return /^(image|video|audio)\/[a-z0-9.+-]+$/.test(mimeType) || mimeType === 'text/vtt';
 }
@@ -86,9 +89,11 @@ async function effectiveMime(body: Buffer, declared: string): Promise<string | n
   if (declared === 'text/vtt') {
     return body.subarray(0, 16).toString('utf8').replace(/^\uFEFF/, '').startsWith('WEBVTT') ? 'text/vtt' : null;
   }
+  // Only recognised bytes are stored. Falling back to the declared type let
+  // an SVG or HTML body labelled image/* be stored and served inline from
+  // the media origin.
   const detected = (await fileTypeFromBuffer(body))?.mime?.toLowerCase();
-  if (detected && isAllowedBlobMime(detected)) return detected;
-  return detected ? null : declared;
+  return detected && isAllowedBlobMime(detected) ? detected : null;
 }
 
 function quarantineKey(sha256: string, mimeType: string): string {
@@ -243,7 +248,8 @@ export async function handleInternalBlobs(
       }
       const head = await headFilebaseObject(key);
       if (head.exists) await deleteFromFilebase(key);
-      writeJson(response, 200, { deleted: head.exists });
+      const cdnPurge = head.exists ? await purgeCdnUrls([buildMediaObjectUrl(key)]) : 'not-configured';
+      writeJson(response, 200, { deleted: head.exists, cdnPurge });
       return true;
     }
 
@@ -262,9 +268,10 @@ export async function handleInternalBlobs(
       const bytes = await downloadFromFilebase(from);
       await uploadToFilebase({ key: to, body: bytes, contentType: mimeType, objectClass: 'canonical-original' });
       await deleteFromFilebase(from);
-      // The CDN may still hold a cached copy of the public object; purging it
-      // is an operator step outside this service.
-      writeJson(response, 200, { moved: true });
+      // An edge cache may still hold the public object: purge it (on
+      // quarantine; on restore there is nothing stale to clear).
+      const cdnPurge = action === 'quarantine' ? await purgeCdnUrls([buildMediaObjectUrl(key)]) : 'not-configured';
+      writeJson(response, 200, { moved: true, cdnPurge });
       return true;
     }
 

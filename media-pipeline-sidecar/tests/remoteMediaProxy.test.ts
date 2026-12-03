@@ -43,7 +43,9 @@ before(async () => {
   });
   const { reloadConfigFromEnv } = await import('../src/config/config.ts');
   reloadConfigFromEnv();
-  const { handleRemoteMediaProxy, handleRemoteMediaInternal, remoteMediaCache } = await import('../src/remote/remoteMediaProxy.ts');
+  const { remoteMediaCache } = await import('../src/remote/remoteMediaProxy.ts');
+  // The server's own route order: the proxy must not be shadowed by /media/*.
+  const { handleMediaRoutes } = await import('../src/server/mediaRoutes.ts');
   const { saveAsset } = await import('../src/storage/assetStore.ts');
   const remote = await remoteMediaCache();
   await remote.unblock({ sourceUrl: SOURCE, sha256: SHA });
@@ -55,8 +57,7 @@ before(async () => {
   });
   await remote.record(SOURCE, SHA, 'image/webp');
   server = createServer(async (req, res) => {
-    if (await handleRemoteMediaProxy(req, res)) return;
-    if (await handleRemoteMediaInternal(req, res)) return;
+    if (await handleMediaRoutes(req, res)) return;
     res.statusCode = 404;
     res.end();
   });

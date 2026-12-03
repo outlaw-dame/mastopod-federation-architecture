@@ -9,6 +9,7 @@ import { initRedis, redis } from '../queue/redisClient';
 import { deleteAsset, loadAsset } from '../storage/assetStore';
 import { objectKeyFromCanonicalMediaUrl } from '../storage/cdnUrlBuilder';
 import { deleteFromFilebase } from '../storage/filebaseClient';
+import { purgeCdnUrls } from '../storage/cdnPurge';
 import { RemoteMediaCache, type RemoteCacheStore, signRemoteProxyPath, verifyRemoteProxyPath } from './remoteMediaCache';
 import { isInternalBearerAuthorized } from '../server/internalBlobs';
 
@@ -51,16 +52,20 @@ export async function removeRemoteAssetIfUnowned(sha256: string): Promise<void> 
   if (!asset) return;
   const owners = asset.ownerIds?.length ? asset.ownerIds : [asset.ownerId];
   if (owners.some((owner) => !isRemoteOwner(owner))) return;
+  const removed: string[] = [];
   for (const url of assetObjectUrls(asset)) {
     const key = objectKeyFromCanonicalMediaUrl(url);
     if (!key || key.startsWith('private/')) continue;
     try {
       await deleteFromFilebase(key);
+      removed.push(url);
     } catch (error) {
       logger.warn({ sha256, key, error: error instanceof Error ? error.message : String(error) }, 'remote-media-object-delete-failed');
     }
   }
   await deleteAsset(sha256);
+  // Takedowns, suspensions and evictions all end here: clear the edge copies too.
+  await purgeCdnUrls(removed);
 }
 
 function assetObjectUrls(asset: CanonicalAsset): string[] {

@@ -103,3 +103,21 @@ test('refuses wrong digests, oversized bodies, other types and missing auth', as
   const missing = await fetch(`${baseUrl}/internal/blobs/${'0'.repeat(64)}?mimeType=image/png`, { headers: auth });
   assert.equal(missing.status, 404);
 });
+
+test('script-capable or unrecognised bytes are never stored, whatever type is declared', async () => {
+  const cases: Array<[string, Buffer]> = [
+    ['image/svg+xml', Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')],
+    ['image/png', Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>')],
+    ['image/jpeg', Buffer.from('<!doctype html><script>alert(1)</script>')],
+    ['video/mp4', Buffer.from('just some text that is not a video')]
+  ];
+  for (const [declared, bytes] of cases) {
+    const digest = sha(bytes);
+    const put = await fetch(`${baseUrl}/internal/blobs/${digest}`, {
+      method: 'PUT',
+      headers: { ...auth, 'content-type': declared, 'x-content-sha256': digest },
+      body: bytes
+    });
+    assert.equal(put.status, 415, `${declared} carrying ${bytes.subarray(0, 12).toString()} must be refused`);
+  }
+});

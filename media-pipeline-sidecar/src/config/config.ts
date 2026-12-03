@@ -135,6 +135,9 @@ function loadConfigFromEnv() {
     workerScratchDir: process.env.WORKER_SCRATCH_DIR || 'tmp',
     workerScratchMaxAgeMs: parsePositiveInt(process.env.WORKER_SCRATCH_MAX_AGE_MS, 6 * 60 * 60 * 1000),
     workerScratchCleanupIntervalMs: parsePositiveInt(process.env.WORKER_SCRATCH_CLEANUP_INTERVAL_MS, 10 * 60 * 1000),
+    // Optional CDN purge hook (Cloudflare purge-by-URL format), called when a public object is removed.
+    cdnPurgeUrl: process.env.CDN_PURGE_URL?.trim() || '',
+    cdnPurgeToken: process.env.CDN_PURGE_TOKEN?.trim() || '',
     immutableAssetCacheControl: parseNonEmptyString(
       process.env.IMMUTABLE_ASSET_CACHE_CONTROL,
       'public, max-age=31536000, immutable'

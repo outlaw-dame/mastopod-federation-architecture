@@ -227,7 +227,7 @@ describe('internal blob API', () => {
     const keptDelete = await fetch(`${baseUrl}/internal/blobs/${sha(kept)}?mimeType=image/jpeg`, { method: 'DELETE', headers: auth });
     assert.deepEqual(await keptDelete.json(), { deleted: false, reason: 'in-use' });
     const goneDelete = await fetch(`${baseUrl}/internal/blobs/${sha(gone)}?mimeType=image/jpeg`, { method: 'DELETE', headers: auth });
-    assert.deepEqual(await goneDelete.json(), { deleted: true });
+    assert.deepEqual(await goneDelete.json(), { deleted: true, cdnPurge: 'not-configured' });
     const after = await fetch(`${baseUrl}/internal/blobs/${sha(gone)}?mimeType=image/jpeg`, { headers: auth });
     assert.equal(after.status, 404);
   });
@@ -240,12 +240,12 @@ describe('internal blob API', () => {
     await stat(publicPath);
 
     const quarantined = await fetch(`${baseUrl}/internal/blobs/${digest}/quarantine?mimeType=image/jpeg`, { method: 'POST', headers: auth });
-    assert.deepEqual(await quarantined.json(), { moved: true });
+    assert.deepEqual(await quarantined.json(), { moved: true, cdnPurge: 'not-configured' });
     await assert.rejects(stat(publicPath));
     assert.equal((await fetch(`${baseUrl}/internal/blobs/${digest}?mimeType=image/jpeg`, { headers: auth })).status, 404);
 
     const restored = await fetch(`${baseUrl}/internal/blobs/${digest}/unquarantine?mimeType=image/jpeg`, { method: 'POST', headers: auth });
-    assert.deepEqual(await restored.json(), { moved: true });
+    assert.deepEqual(await restored.json(), { moved: true, cdnPurge: 'not-configured' });
     await stat(publicPath);
   });
 });

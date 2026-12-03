@@ -49,6 +49,16 @@ export async function handleLocalMediaDelivery(
     return true;
   }
 
+  // Only canonical keys: the storage layer strips leading slashes and turns
+  // backslashes into slashes, so `//private/x`, `%2Fprivate/x` or
+  // `private\\x` would otherwise dodge the `private/` check below and be
+  // served unsigned.
+  if (!isCanonicalObjectKey(key)) {
+    writeResponse(response, 404, { 'cache-control': 'no-store' });
+    response.end();
+    return true;
+  }
+
   if (key.startsWith(`${SIGNED_PATH_MARKER}/`)) {
     await serveSignedPrivateObject(request, response, key, method);
     return true;
@@ -251,6 +261,10 @@ function writeObjectHeaders(
     'cache-control': cacheControl || 'public, max-age=60',
     'content-disposition': contentDisposition || 'inline',
     'x-content-type-options': 'nosniff',
+    // Media is never a document: if a stored object were ever script-capable,
+    // opening it directly still runs nothing and reaches nothing.
+    'content-security-policy': "default-src 'none'; sandbox",
+    'cross-origin-resource-policy': 'cross-origin',
     'accept-ranges': 'bytes',
     'content-length': String(contentLength)
   });
@@ -342,4 +356,11 @@ function parseRangeHeader(
     start,
     end: Math.min(end, size - 1)
   };
+}
+
+/** A key exactly as stored: no leading slash, no backslash, no empty, `.` or `..` segment, no control characters. */
+export function isCanonicalObjectKey(key: string): boolean {
+  if (!key || key.length > 1024) return false;
+  if (key.startsWith('/') || key.includes('\\') || /[\u0000-\u001f\u007f]/.test(key)) return false;
+  return key.split('/').every((segment) => segment.length > 0 && segment !== '.' && segment !== '..');
 }

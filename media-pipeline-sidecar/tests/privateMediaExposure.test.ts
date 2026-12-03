@@ -118,3 +118,39 @@ test('media uploaded to a pod is not readable anonymously before a public post a
     assert.ok(!/\bpublic\b/.test(cacheControl), `response must not be publicly cacheable (${cacheControl})`);
   }
 });
+
+test('a private object cannot be read unsigned by re-spelling its path', async () => {
+  enqueued.length = 0;
+  await imageHandler!({
+    traceId: 'exposure-trace-2',
+    ownerId: 'https://pod.example/alice',
+    sourceUrl: 'https://pod.example/alice/data/files/photo2.png',
+    sourceResolver: 'activitypods-file',
+    alt: '',
+    contentWarning: '',
+    isSensitive: 'false',
+    mimeType: 'image/png',
+    bytesBase64: PNG_1X1.toString('base64'),
+    signals: '[]'
+  });
+  const finalize = enqueued.find((entry) => entry.stream.includes('finalize'));
+  const signed = [finalize!.payload.canonicalUrl, finalize!.payload.previewUrl, finalize!.payload.thumbnailUrl]
+    .filter((value): value is string => typeof value === 'string' && value.startsWith(baseUrl));
+  assert.ok(signed.length > 0);
+  for (const url of signed) {
+    const key = /\/media\/(?:_s\/[^/]+\/[^/]+\/)?(private\/.+)$/.exec(new URL(url).pathname)?.[1];
+    assert.ok(key, `private path expected, got ${url}`);
+    const rest = key.slice('private/'.length);
+    for (const path of [
+      `/media//${key}`,
+      `/media/%2F${key}`,
+      `/media/%2f${key}`,
+      `/media/private%5C${rest.replace(/\//g, '%5C')}`,
+      `/media/./${key}`,
+      `/media/public/../${key}`
+    ]) {
+      const response = await fetch(`${baseUrl}${path}`);
+      assert.notEqual(response.status, 200, `unsigned ${path} must not be served`);
+    }
+  }
+});

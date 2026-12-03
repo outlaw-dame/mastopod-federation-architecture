@@ -9,9 +9,8 @@ import { enqueue } from '../queue/producer';
 import { initRedis, redis } from '../queue/redisClient';
 import { sanitizeOptionalText } from '../ingest/sanitizeMetadata';
 import { logger } from '../logger';
-import { handleLocalMediaDelivery } from './localMediaDelivery';
-import { handleInternalBlobs } from './internalBlobs';
-import { handleRemoteMediaInternal, handleRemoteMediaProxy, startRemoteMediaEviction } from '../remote/remoteMediaProxy';
+import { handleMediaRoutes } from './mediaRoutes';
+import { startRemoteMediaEviction } from '../remote/remoteMediaProxy';
 import { assertPrivateMediaConfig, mediaDeliveryConfigWarnings } from '../storage/filebaseClient';
 import { appendVaryHeader, resolveLocale, t, type Locale } from './i18n';
 
@@ -102,19 +101,7 @@ const server = createServer(async (request, response) => {
   try {
     const locale = resolveLocale(request.headers['accept-language']);
 
-    if (await handleLocalMediaDelivery(request, response)) {
-      return;
-    }
-
-    if (await handleInternalBlobs(request, response)) {
-      return;
-    }
-
-    if (await handleRemoteMediaProxy(request, response)) {
-      return;
-    }
-
-    if (await handleRemoteMediaInternal(request, response)) {
+    if (await handleMediaRoutes(request, response)) {
       return;
     }
 

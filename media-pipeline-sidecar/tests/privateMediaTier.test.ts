@@ -219,6 +219,7 @@ describe('private tier with a store (signed links)', () => {
       assert.ok(Number(cacheControl.split('=')[1]) <= 300);
       assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
       assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(response.headers.get('content-security-policy'), "default-src 'none'; sandbox");
       await response.arrayBuffer();
     }
     assert.equal(signatures.size, 1, 'the signature is scoped to the asset prefix');
