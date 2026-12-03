@@ -162,6 +162,16 @@ async function runSample(input: {
     throw new Error(`Unexpected fanout result for ${suffix}: ${JSON.stringify(fanout)}`);
   }
 
+  // Work streams delete entries on acknowledgement, so stored size is measured
+  // at peak backlog (intent plus full fan-out queued, nothing consumed yet).
+  // The probe is excluded from the latency and CPU measurements.
+  const enqueueElapsedMs = performance.now() - start;
+  const enqueueCpu = process.cpuUsage(cpuStart);
+  const intentBytes = await streamMemory(admin, intentStream);
+  const outboundBytes = await streamMemory(admin, outboundStream);
+  const consumeCpuStart = process.cpuUsage();
+  const consumeStart = performance.now();
+
   const intentIterator = queue.consumeOutboxIntents()[Symbol.asyncIterator]();
   const intentEntry = await intentIterator.next();
   if (intentEntry.done || intentEntry.value.intent.intentId !== intent.intentId) {
@@ -186,11 +196,9 @@ async function runSample(input: {
   }
   await outboundIterator.return?.();
 
-  const elapsedMs = performance.now() - start;
-  const cpu = process.cpuUsage(cpuStart);
-  const cpuMicros = cpu.user + cpu.system;
-  const intentBytes = await streamMemory(admin, intentStream);
-  const outboundBytes = await streamMemory(admin, outboundStream);
+  const elapsedMs = enqueueElapsedMs + (performance.now() - consumeStart);
+  const consumeCpu = process.cpuUsage(consumeCpuStart);
+  const cpuMicros = enqueueCpu.user + enqueueCpu.system + consumeCpu.user + consumeCpu.system;
 
   return { elapsedMs, cpuMicros, intentBytes, outboundBytes, completedOutbound };
 }
@@ -199,9 +207,8 @@ async function createArmQueue(caseName: string, arm: Arm, endpoints: number) {
   const token = `${process.pid}-${Date.now()}-${caseName}-${arm}`;
   const intentStream = `ap:bench:brotli-queue:${token}:intent`;
   const outboundStream = `ap:bench:brotli-queue:${token}:outbound`;
-  // Retention is deliberately independent of the percentile sample population.
-  // Keep enough entries to measure a representative steady-state Stream while
-  // preventing 100+ benchmark iterations from accumulating multi-gigabyte keys.
+  // Admission capacity: one sample's intent plus full fan-out must fit. Entries
+  // are deleted on acknowledgement, so samples never accumulate.
   const maxStreamLength = Math.max(100, endpoints * 2);
   const queue = new RedisStreamsQueue({
     redisUrl: REDIS_URL,

@@ -93,18 +93,49 @@ async function searchCount(text: string, excludeText?: string): Promise<number> 
   return Number(response?.body?.hits?.total?.value ?? 0);
 }
 
-async function inboundEvidence() {
-  const rows = await redis.xRange('ap:queue:inbound:v1', '-', '+').catch(() => [] as any[]);
+function countMarkers(rows: any[]) {
   let valid = 0;
   let warmup = 0;
   let invalid = 0;
-  for (const row of rows as any[]) {
+  for (const row of rows) {
     const raw = JSON.stringify(row?.message ?? {});
     if (raw.includes(invalidMarker)) invalid++;
     else if (raw.includes(warmupMarker)) warmup++;
     else if (raw.includes(marker)) valid++;
   }
-  return { valid, warmup, invalid, totalEntries: rows.length };
+  return { valid, warmup, invalid };
+}
+
+/** XINFO STREAM entries-added: every entry ever admitted, including deleted ones. */
+async function entriesAdded(streamKey: string): Promise<number> {
+  const reply = await redis.sendCommand(['XINFO', 'STREAM', streamKey]).catch(() => null) as unknown;
+  if (Array.isArray(reply)) {
+    for (let index = 0; index + 1 < reply.length; index += 2) {
+      if (String(reply[index]) === 'entries-added') return Number(reply[index + 1]);
+    }
+  } else if (reply instanceof Map) {
+    return Number(reply.get('entries-added') ?? 0);
+  }
+  return 0;
+}
+
+// The inbound stream is a work queue: entries are deleted once acknowledged
+// (delete-on-ack), so processed activities are no longer in XRANGE. Admission
+// is proven by the stream's entries-added counter (the fixture's only inbound
+// traffic is the marked run plus one warmup), completion by an empty PEL and
+// no remaining entries, and per-marker routing by the downstream Stream2,
+// firehose and search counts below. Rejections are checked in the inbound DLQ.
+async function inboundEvidence() {
+  const remaining = await redis.xRange('ap:queue:inbound:v1', '-', '+').catch(() => [] as any[]);
+  const deadLetters = await redis.xRange('ap:queue:dlq:inbound:v1', '-', '+').catch(() => [] as any[]);
+  const left = countMarkers(remaining as any[]);
+  const dead = countMarkers(deadLetters as any[]);
+  return {
+    admitted: await entriesAdded('ap:queue:inbound:v1'),
+    remaining: remaining.length,
+    invalid: left.invalid + dead.invalid,
+    deadLettered: dead.valid + dead.warmup + dead.invalid,
+  };
 }
 
 async function batchingEvidence() {
@@ -132,10 +163,10 @@ let searchHits = 0;
 let warmupSearchHits = Number.POSITIVE_INFINITY;
 let invalidSearchHits = Number.POSITIVE_INFINITY;
 let inboundPending = Number.POSITIVE_INFINITY;
-let inboundObserved = 0;
-let inboundWarmup = 0;
+let inboundAdmitted = 0;
+let inboundRemaining = Number.POSITIVE_INFINITY;
 let inboundInvalid = Number.POSITIVE_INFINITY;
-let inboundTotalEntries = 0;
+let inboundDeadLettered = Number.POSITIVE_INFINITY;
 let batching = { observedBatchCalls: 0, maxObservedBatchSize: 0, totalBatchedDocuments: 0 };
 while (Date.now() - startedAt < timeoutMs) {
   searchHits = await searchCount(marker, warmupMarker);
@@ -144,20 +175,21 @@ while (Date.now() - startedAt < timeoutMs) {
   const pendingRows = await redis.xPending('ap:queue:inbound:v1', 'sidecar-workers').catch(() => null as any);
   inboundPending = typeof pendingRows?.pending === 'number' ? pendingRows.pending : Number.POSITIVE_INFINITY;
   const inbound = await inboundEvidence();
-  inboundObserved = inbound.valid;
-  inboundWarmup = inbound.warmup;
+  inboundAdmitted = inbound.admitted;
+  inboundRemaining = inbound.remaining;
   inboundInvalid = inbound.invalid;
-  inboundTotalEntries = inbound.totalEntries;
+  inboundDeadLettered = inbound.deadLettered;
   batching = await batchingEvidence();
 
   if (
     searchHits === expected
     && stream2Matched === expected
     && firehoseMatched === expected
-    && inboundObserved === expected
+    && inboundAdmitted === expected + 1
+    && inboundRemaining === 0
+    && inboundDeadLettered === 0
     && inboundPending === 0
     && warmupSearchHits === 1
-    && inboundWarmup === 1
     && stream2Warmup === 1
     && firehoseWarmup === 1
     && invalidSearchHits === 0
@@ -180,10 +212,11 @@ const result = {
     searchHits === expected
     && stream2Matched === expected
     && firehoseMatched === expected
-    && inboundObserved === expected
+    && inboundAdmitted === expected + 1
+    && inboundRemaining === 0
+    && inboundDeadLettered === 0
     && inboundPending === 0
     && warmupSearchHits === 1
-    && inboundWarmup === 1
     && stream2Warmup === 1
     && firehoseWarmup === 1
     && invalidSearchHits === 0
@@ -199,12 +232,12 @@ const result = {
   searchHits,
   stream2Matched,
   firehoseMatched,
-  inboundObserved,
-  inboundTotalEntries,
+  inboundAdmitted,
+  inboundRemaining,
+  inboundDeadLettered,
   inboundPending,
   batching,
   warmupControl: {
-    inboundWarmup,
     stream2Warmup,
     firehoseWarmup,
     warmupSearchHits,
