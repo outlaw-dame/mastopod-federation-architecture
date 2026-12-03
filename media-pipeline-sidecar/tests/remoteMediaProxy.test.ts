@@ -1,0 +1,114 @@
+/**
+ * /media/proxy/ end to end against a local Redis: cached media redirects to
+ * the processed copy, takedowns win over the cache, bad links are refused,
+ * and links are only made through the internal API. Skipped without Redis.
+ */
+import { after, before, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { createServer, type Server } from 'node:http';
+import { createConnection } from 'node:net';
+
+const TOKEN = 'internal-token-for-tests';
+const SHA = 'b'.repeat(64);
+const SOURCE = 'https://mastodon.example/media/remote-proxy-test.jpg';
+let tmpDir = '';
+let server: Server | undefined;
+let baseUrl = '';
+let redisUp = false;
+
+async function redisAvailable(): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = createConnection({ host: '127.0.0.1', port: 6379 }, () => { socket.end(); resolve(true); });
+    socket.on('error', () => resolve(false));
+  });
+}
+
+before(async () => {
+  redisUp = await redisAvailable();
+  if (!redisUp) return;
+  tmpDir = await mkdtemp(path.join(os.tmpdir(), 'media-remote-'));
+  Object.assign(process.env, {
+    MEDIA_OBJECT_STORE_BACKEND: 'file',
+    MEDIA_DATA_DIR: tmpDir,
+    MEDIA_OBJECT_ROOT: path.join(tmpDir, 'objects'),
+    ASSET_STORE_BACKEND: 'file',
+    INTERNAL_BEARER_TOKEN: TOKEN,
+    MEDIA_PROXY_SECRET: 'proxy-secret-for-tests',
+    MEDIA_PROXY_PUBLIC_BASE_URL: 'https://media.example',
+    REMOTE_MEDIA_WAIT_MS: '300',
+    REDIS_URL: 'redis://127.0.0.1:6379'
+  });
+  const { reloadConfigFromEnv } = await import('../src/config/config.ts');
+  reloadConfigFromEnv();
+  const { handleRemoteMediaProxy, handleRemoteMediaInternal, remoteMediaCache } = await import('../src/remote/remoteMediaProxy.ts');
+  const { saveAsset } = await import('../src/storage/assetStore.ts');
+  const remote = await remoteMediaCache();
+  await remote.unblock({ sourceUrl: SOURCE, sha256: SHA });
+  await saveAsset({
+    assetId: SHA, ownerId: 'remote:mastodon.example', ownerIds: ['remote:mastodon.example'], sha256: SHA,
+    mimeType: 'image/webp', size: 10, canonicalUrl: `https://media.example/${SHA}.webp`, visibility: 'public',
+    variants: { original: `https://media.example/${SHA}.webp`, thumbnail: `https://media.example/${SHA}-thumb.webp` },
+    createdAt: new Date().toISOString()
+  });
+  await remote.record(SOURCE, SHA, 'image/webp');
+  server = createServer(async (req, res) => {
+    if (await handleRemoteMediaProxy(req, res)) return;
+    if (await handleRemoteMediaInternal(req, res)) return;
+    res.statusCode = 404;
+    res.end();
+  });
+  await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  baseUrl = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}`;
+});
+
+after(async () => {
+  if (!redisUp) return;
+  const { redis } = await import('../src/queue/redisClient.ts');
+  await new Promise<void>((resolve) => server?.close(() => resolve()));
+  await redis.quit().catch(() => undefined);
+  await rm(tmpDir, { recursive: true, force: true });
+});
+
+async function proxyLink(url: string): Promise<string> {
+  const response = await fetch(`${baseUrl}/internal/remote-media/links`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ urls: [url, 'file:///etc/passwd'] })
+  });
+  const { links } = await response.json() as { links: Record<string, string> };
+  assert.equal(links['file:///etc/passwd'], undefined);
+  return links[url];
+}
+
+test('cached remote media redirects to the processed copy; thumbnails too', async (t) => {
+  if (!redisUp) return t.skip('no local Redis');
+  const link = await proxyLink(SOURCE);
+  assert.match(link, /^https:\/\/media\.example\/media\/proxy\//);
+  const path = new URL(link).pathname;
+  const original = await fetch(`${baseUrl}${path}`, { redirect: 'manual' });
+  assert.equal(original.status, 302);
+  assert.equal(original.headers.get('location'), `https://media.example/${SHA}.webp`);
+  const thumb = await fetch(`${baseUrl}${path}?variant=thumbnail`, { redirect: 'manual' });
+  assert.equal(thumb.headers.get('location'), `https://media.example/${SHA}-thumb.webp`);
+});
+
+test('a takedown wins over the cache, and links need the internal token', async (t) => {
+  if (!redisUp) return t.skip('no local Redis');
+  const path = new URL(await proxyLink(SOURCE)).pathname;
+  const blocked = await fetch(`${baseUrl}/internal/remote-media/block`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ sourceUrl: SOURCE, reason: 'MOD-1' })
+  });
+  assert.equal(blocked.status, 200);
+  assert.equal((await fetch(`${baseUrl}${path}`, { redirect: 'manual' })).status, 410);
+
+  const forged = path.replace(/\/media\/proxy\/[^/]+\//, `/media/proxy/${'A'.repeat(43)}/`);
+  assert.equal((await fetch(`${baseUrl}${forged}`, { redirect: 'manual' })).status, 404);
+  const noToken = await fetch(`${baseUrl}/internal/remote-media/links`, { method: 'POST', body: '{"urls":[]}' });
+  assert.equal(noToken.status, 401);
+});

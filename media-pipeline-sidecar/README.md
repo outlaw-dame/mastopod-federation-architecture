@@ -175,6 +175,20 @@ Both need `Authorization: Bearer $INTERNAL_BEARER_TOKEN`. The blob CID is CIDv1,
 fedify sidecar derives it from the key without rehashing. Fedify settings: `MEDIA_PIPELINE_BLOB_BASE_URL`,
 `MEDIA_PIPELINE_BLOB_TOKEN` (or `AT_BLOB_STORE=redis|memory`).
 
+## Remote media proxy and cache
+
+Media from other servers (ActivityPub instances, other ATProto PDSes) is served to readers here as the
+pipeline's processed copy. See `docs/architecture/canonical-media-asset.md` section 6.
+
+- `GET /media/proxy/<sig>/<base64url(url)>[?variant=thumbnail|preview]`: 302 to the processed copy;
+  fetches it through the pipeline on a miss (first view waits up to `REMOTE_MEDIA_WAIT_MS`, default 8000);
+  410 after a takedown; 404 for a link this service did not sign.
+- `POST /internal/remote-media/links` `{"urls": [...]}` returns signed proxy links.
+- `POST /internal/remote-media/block` and `/unblock` `{"sourceUrl"?, "sha256"?, "reason"?}`.
+- `REMOTE_MEDIA_RETENTION_DAYS` (default 45): media not viewed for that long is dropped and fetched again
+  on the next view. Bytes a local account also holds are kept.
+- Settings: `MEDIA_PROXY_SECRET` (enables the proxy and the eviction timer), `MEDIA_PROXY_PUBLIC_BASE_URL`.
+
 ## Production hardening defaults
 
 - Stream payloads carry object references instead of inline media bytes.

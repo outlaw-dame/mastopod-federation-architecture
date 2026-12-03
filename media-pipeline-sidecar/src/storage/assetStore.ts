@@ -270,3 +270,22 @@ export async function loadAllAssets(): Promise<CanonicalAsset[]> {
   const parsed = JSON.parse(raw) as { assets: CanonicalAsset[] };
   return parsed.assets;
 }
+
+/** Removes an asset record (its objects are deleted by the caller). */
+export async function deleteAsset(assetId: string): Promise<void> {
+  if (config.assetStoreBackend === 'redis') {
+    await initRedis();
+    await redis.del(redisAssetKey(assetId));
+    await redis.sRem(redisIndexKey, assetId);
+    return;
+  }
+
+  await ensureStore();
+  const filePath = getFilePath();
+  const raw = await fs.readFile(filePath, 'utf-8');
+  const parsed = JSON.parse(raw) as { assets: CanonicalAsset[] };
+  const remaining = parsed.assets.filter((asset) => asset.assetId !== assetId);
+  if (remaining.length !== parsed.assets.length) {
+    await fs.writeFile(filePath, JSON.stringify({ ...parsed, assets: remaining }, null, 2), 'utf-8');
+  }
+}

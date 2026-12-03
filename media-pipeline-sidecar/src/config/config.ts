@@ -100,6 +100,18 @@ function loadConfigFromEnv() {
     maxDownloadBytes: parsePositiveInt(process.env.MAX_DOWNLOAD_BYTES, 52428800),
     requestTimeoutMs: parsePositiveInt(process.env.REQUEST_TIMEOUT_MS, 20000),
     blobMaxBytes: parsePositiveInt(process.env.MEDIA_BLOB_MAX_BYTES, 100 * 1024 * 1024),
+    /**
+     * Remote (fediverse and other PDS) media cached through the pipeline is
+     * dropped after this many days without a view, then fetched again on the
+     * next view. One setting for every network.
+     */
+    remoteMediaRetentionDays: parsePositiveInt(process.env.REMOTE_MEDIA_RETENTION_DAYS, 45),
+    /** HMAC key for /media/proxy/ links; the proxy is off when empty. */
+    remoteMediaProxySecret: process.env.MEDIA_PROXY_SECRET || '',
+    /** Public origin readers reach /media/proxy/ on, e.g. https://media.example. */
+    remoteMediaProxyBaseUrl: process.env.MEDIA_PROXY_PUBLIC_BASE_URL || '',
+    /** How long a first view waits for the pipeline to fetch and process a remote file. */
+    remoteMediaWaitMs: parsePositiveInt(process.env.REMOTE_MEDIA_WAIT_MS, 8000),
     ingressMaxBodyBytes: parsePositiveInt(process.env.INGRESS_MAX_BODY_BYTES, 16384),
     streamMaxLen: parsePositiveInt(process.env.STREAM_MAX_LEN, 10000),
     dlqMaxLen: parsePositiveInt(process.env.DLQ_MAX_LEN, 50000),

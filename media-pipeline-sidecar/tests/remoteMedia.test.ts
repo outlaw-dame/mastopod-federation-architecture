@@ -1,0 +1,144 @@
+/**
+ * Remote media cache: one retention setting (days since last view), refetch
+ * after eviction, takedowns checked before serving, and signed proxy links.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  RemoteMediaCache,
+  remoteSourceId,
+  signRemoteProxyPath,
+  verifyRemoteProxyPath,
+  type RemoteCacheStore
+} from '../src/remote/remoteMediaCache.ts';
+
+class MemoryStore implements RemoteCacheStore {
+  values = new Map<string, string>();
+  zsets = new Map<string, Map<string, number>>();
+  sets = new Map<string, Set<string>>();
+
+  async get(key: string) { return this.values.get(key) ?? null; }
+  async set(key: string, value: string, options?: { NX?: boolean }) {
+    if (options?.NX && this.values.has(key)) return null;
+    this.values.set(key, value);
+    return 'OK';
+  }
+  async del(keys: string | string[]) {
+    let removed = 0;
+    for (const key of Array.isArray(keys) ? keys : [keys]) if (this.values.delete(key)) removed += 1;
+    return removed;
+  }
+  async zAdd(key: string, members: Array<{ score: number; value: string }>) {
+    const zset = this.zsets.get(key) ?? new Map<string, number>();
+    for (const member of members) zset.set(member.value, member.score);
+    this.zsets.set(key, zset);
+    return members.length;
+  }
+  async zRem(key: string, members: string | string[]) {
+    let removed = 0;
+    for (const member of Array.isArray(members) ? members : [members]) if (this.zsets.get(key)?.delete(member)) removed += 1;
+    return removed;
+  }
+  async zRangeByScore(key: string, min: number | string, max: number | string, options?: { LIMIT: { offset: number; count: number } }) {
+    const lo = min === '-inf' ? -Infinity : Number(min);
+    const hi = max === '+inf' ? Infinity : Number(max);
+    const items = [...(this.zsets.get(key) ?? new Map()).entries()]
+      .filter(([, score]) => score >= lo && score <= hi)
+      .sort((a, b) => a[1] - b[1])
+      .map(([value]) => value);
+    return options ? items.slice(options.LIMIT.offset, options.LIMIT.offset + options.LIMIT.count) : items;
+  }
+  async sAdd(key: string, members: string | string[]) {
+    const set = this.sets.get(key) ?? new Set<string>();
+    for (const member of Array.isArray(members) ? members : [members]) set.add(member);
+    this.sets.set(key, set);
+    return 1;
+  }
+  async sRem(key: string, members: string | string[]) {
+    for (const member of Array.isArray(members) ? members : [members]) this.sets.get(key)?.delete(member);
+    return 1;
+  }
+  async sCard(key: string) { return this.sets.get(key)?.size ?? 0; }
+  async sMembers(key: string) { return [...(this.sets.get(key) ?? [])]; }
+}
+
+const DAY = 24 * 60 * 60 * 1000;
+const SHA = 'a'.repeat(64);
+const URL_A = 'https://mastodon.example/system/media_attachments/files/1/original/photo.jpg';
+const URL_B = 'https://cdn.other.example/img/same-bytes.jpg';
+
+function setup() {
+  const clock = { t: Date.UTC(2026, 11, 3) };
+  const store = new MemoryStore();
+  const cache = new RemoteMediaCache(store, { retentionDays: 45, now: () => clock.t });
+  const removed: string[] = [];
+  const remover = async (sha: string) => { removed.push(sha); };
+  return { clock, store, cache, removed, remover };
+}
+
+test('remote media unviewed for 45 days is dropped; a view restarts the clock', async () => {
+  const { clock, cache, removed, remover } = setup();
+  await cache.record(URL_A, SHA, 'image/webp');
+  clock.t += 44 * DAY;
+  await cache.touch(URL_A);
+  clock.t += 44 * DAY;
+  assert.equal(await cache.evictUnviewed(remover), 0);
+  assert.ok(await cache.lookup(URL_A));
+
+  clock.t += 2 * DAY;
+  assert.equal(await cache.evictUnviewed(remover), 1);
+  assert.equal(await cache.lookup(URL_A), null);
+  assert.deepEqual(removed, [SHA]);
+});
+
+test('bytes stay while another source still points at them', async () => {
+  const { clock, cache, removed, remover } = setup();
+  await cache.record(URL_A, SHA, 'image/webp');
+  clock.t += 30 * DAY;
+  await cache.record(URL_B, SHA, 'image/webp');
+  clock.t += 16 * DAY;
+  assert.equal(await cache.evictUnviewed(remover), 1);
+  assert.deepEqual(removed, []);
+  assert.ok(await cache.lookup(URL_B));
+});
+
+test('a takedown by URL or by hash is checked before serving and drops the cached copy', async () => {
+  const { cache, removed, remover } = setup();
+  await cache.record(URL_A, SHA, 'image/webp');
+  await cache.record(URL_B, SHA, 'image/webp');
+  await cache.block({ sha256: SHA }, 'MOD-9', remover);
+  assert.equal(await cache.isBlocked(URL_A, SHA), true);
+  assert.equal(await cache.lookup(URL_A), null);
+  assert.equal(await cache.lookup(URL_B), null);
+  assert.deepEqual(removed, [SHA]);
+
+  await cache.unblock({ sha256: SHA });
+  assert.equal(await cache.isBlocked(URL_A, SHA), false);
+  await cache.block({ sourceUrl: URL_A }, 'MOD-10', remover);
+  assert.equal(await cache.isBlocked(URL_A), true);
+  assert.equal(await cache.isBlocked(URL_B), false);
+});
+
+test('one view starts one fetch', async () => {
+  const { cache } = setup();
+  assert.equal(await cache.claimFetch(URL_A), true);
+  assert.equal(await cache.claimFetch(URL_A), false);
+  await cache.record(URL_A, SHA, 'image/webp');
+  assert.equal(await cache.claimFetch(URL_A), true);
+});
+
+test('URLs are keyed without their fragment and must be http(s) without credentials', () => {
+  assert.equal(remoteSourceId(`${URL_A}#x`), remoteSourceId(URL_A));
+  assert.throws(() => remoteSourceId('file:///etc/passwd'));
+  assert.throws(() => remoteSourceId('https://user:pass@example.com/a.jpg'));
+});
+
+test('proxy links verify only with the key that signed them and the same URL', () => {
+  const path = signRemoteProxyPath(URL_A, 'proxy-secret');
+  assert.equal(verifyRemoteProxyPath(path, 'proxy-secret'), URL_A);
+  assert.equal(verifyRemoteProxyPath(path, 'other-secret'), null);
+  assert.equal(verifyRemoteProxyPath(path, ''), null);
+  const [, , , sig] = path.split('/');
+  const forged = `/media/proxy/${sig}/${Buffer.from(URL_B).toString('base64url')}`;
+  assert.equal(verifyRemoteProxyPath(forged, 'proxy-secret'), null);
+});

@@ -10,6 +10,7 @@ import { saveAsset } from '../storage/assetStore';
 import { sha256HexToDigestMultibase } from '../utils/digest';
 import { parsePlaybackVariants, parseStreamingManifests } from '../utils/playbackVariants';
 import { projectToActivityPubMedia } from '../projection/activitypubMedia';
+import { isRemoteOwner, remoteMediaCache } from '../remote/remoteMediaProxy';
 
 /**
  * MEDIA PIPELINE RULE:
@@ -37,6 +38,7 @@ runSecureWorker({
       const indexedAsset = indexedAssets[index];
       try {
         const persistedAsset = await saveAsset(indexedAsset.asset);
+        await recordRemoteSource(rawMessages[index], persistedAsset);
         await publishMediaEvent(MediaEvents.ASSET_CREATED, {
           asset: persistedAsset,
           signals: indexedAsset.signals,
@@ -61,8 +63,10 @@ async function persistAndPublish(messages: Array<Record<string, string>>): Promi
   const indexedAssets = buildAssets(messages);
   await indexMediaAssets(publicOnly(indexedAssets));
 
-  for (const indexedAsset of indexedAssets) {
+  for (let index = 0; index < indexedAssets.length; index += 1) {
+    const indexedAsset = indexedAssets[index];
     const persistedAsset = await saveAsset(indexedAsset.asset);
+    await recordRemoteSource(messages[index], persistedAsset);
     await publishMediaEvent(MediaEvents.ASSET_CREATED, {
       asset: persistedAsset,
       signals: indexedAsset.signals,
@@ -71,6 +75,13 @@ async function persistAndPublish(messages: Array<Record<string, string>>): Promi
       },
     });
   }
+}
+
+/** Remote media: map the source URL to the asset so views can be served and counted. */
+async function recordRemoteSource(message: Record<string, string>, asset: CanonicalAsset): Promise<void> {
+  if (!isRemoteOwner(message.ownerId) || !message.sourceUrl) return;
+  const remote = await remoteMediaCache();
+  await remote.record(message.sourceUrl, asset.sha256, asset.mimeType);
 }
 
 /**

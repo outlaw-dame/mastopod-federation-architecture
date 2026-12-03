@@ -11,6 +11,7 @@ import { sanitizeOptionalText } from '../ingest/sanitizeMetadata';
 import { logger } from '../logger';
 import { handleLocalMediaDelivery } from './localMediaDelivery';
 import { handleInternalBlobs } from './internalBlobs';
+import { handleRemoteMediaInternal, handleRemoteMediaProxy, startRemoteMediaEviction } from '../remote/remoteMediaProxy';
 import { assertPrivateMediaConfig, mediaDeliveryConfigWarnings } from '../storage/filebaseClient';
 import { appendVaryHeader, resolveLocale, t, type Locale } from './i18n';
 
@@ -106,6 +107,14 @@ const server = createServer(async (request, response) => {
     }
 
     if (await handleInternalBlobs(request, response)) {
+      return;
+    }
+
+    if (await handleRemoteMediaProxy(request, response)) {
+      return;
+    }
+
+    if (await handleRemoteMediaInternal(request, response)) {
       return;
     }
 
@@ -231,6 +240,7 @@ async function main(): Promise<void> {
     logger.warn({ warning }, 'media-delivery-config-warning');
   }
   await initRedis();
+  if (config.remoteMediaProxySecret) startRemoteMediaEviction();
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(config.port, config.host, () => resolve());

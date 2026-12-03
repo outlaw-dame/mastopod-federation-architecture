@@ -159,25 +159,69 @@ ATProto uploadBlob ─────┘   (sniff, cap, strip,     └─> ATProto:
 - `CanonicalAttachment.cid` split into `blobCid`, `ipfsCid` and `sha256`, with readers for intents
   serialized before the split (`canonical/CanonicalMedia.ts`); regression tests for both directions.
 - `digestMultibase` emitted as a base58btc multihash; older bare digests still read.
-
-### 4.2 In progress, same PRs
-
-- Sidecar: temporary/permanent blob references, record links, takedowns, lexicon limits; `uploadBlob`,
-  `listBlobs`, `listMissingBlobs`; `getBlob` account and takedown checks.
-- Pipeline: ATProto renditions by profile, location-metadata check, delete-when-unreferenced, quarantine,
-  metadata stripping for original videos, multihash digests.
+- Sidecar blob lifecycle per the blob spec (`at-adapter/blob/AtBlobLifecycle.ts`): uploads are temporary
+  until a record references them; record writes check holder, type, size and the app.bsky lexicon limits;
+  the last reference released frees the blob, and bytes are deleted only when no account and no canonical
+  asset uses them; unreferenced uploads swept after the grace period (one hour minimum).
+- `uploadBlob`, `listBlobs`, `listMissingBlobs`; `getBlob` refuses taken-down blobs and suspended,
+  taken-down or deactivated accounts.
+- Takedowns: `com.atproto.admin.updateSubjectStatus` / `getSubjectStatus` for `repoRef` and
+  `repoBlobRef` (enabled by `AT_ADMIN_BEARER_TOKEN`). A blob takedown moves the bytes out of the public
+  bucket and refuses re-upload; bytes come back only when the last takedown on them is lifted. Bytes are
+  stored once per SHA-256, so a takedown applies to identical bytes for every account.
+- Pipeline: ATProto renditions by profile, location-metadata check (GPS-tagged ATProto uploads are refused
+  by default, since a PDS must keep blobs byte-exact), delete-when-unreferenced, quarantine, metadata
+  stripping for original videos.
 - Bridge: ActivityPods/ActivityPub media reaches ATProto as the pipeline's processed bytes, adopted by hash
-  when the asset exists; ATProto media reaches ActivityPub as its CDN object with a digest, and is ingested
-  for derivatives; media descriptors no longer expire.
-- activity-pods (#330): public read granted before a public post goes out; non-owners of a public file are
-  redirected to the processed copy; attachments carry the asset's `digestMultibase`.
+  when the asset exists. ATProto media of accounts hosted here reaches ActivityPub as its CDN object (same
+  bytes, same digest) once referenced and not taken down. Post and profile media descriptors no longer
+  expire after a day.
+- activity-pods (#330): public read granted before a public post goes out (taken back if posting fails);
+  non-owners of a processed public file are redirected to the processed copy; public posts carry the
+  asset's `digestMultibase` and media type.
+- Remote media (section 6): pipeline proxy, cache and retention.
 
 ## 5. Follow-ups, not in these PRs
 
+- Where readers get proxy links: the hydration step or the client must swap remote media URLs for
+  `/media/proxy/` links (internal API `POST /internal/remote-media/links`). Until then the proxy is
+  built but unused.
+- Prefetch remote media when a post arrives for a local reader, so first views do not wait.
+- Thumbnails/derivatives for ATProto-origin media of accounts hosted here (today: original bytes only).
+- Streaming segments of evicted remote videos: the manifest is deleted, the segment prefix is left to
+  bucket lifecycle rules.
+- CDN purge on takedown (the bucket object is moved; an edge cache may still hold it until it expires).
 - `app.bsky.video.uploadVideo` / `getJobStatus` on top of the pipeline's video worker, as Bluesky and
   Blacksky do.
 - Animated GIF: the pipeline keeps the first frame; Bluesky and Blacksky turn GIFs into MP4 video.
-- Remote media through the pipeline (Mastodon-style cache with signals) for fediverse and other PDSes.
 - Merging the older `at-adapter` `CanonicalPost` model into `CanonicalIntent`.
-- An `admin.updateSubjectStatus` route for blob subjects, wired to the moderation queue, and CDN purge on
-  takedown.
+- Account takedown is stored as status `suspended`: the identity binding has no separate taken-down state.
+
+## 6. Remote media: cache, proxy and retention
+
+### 6.1 What others do
+
+- **Mastodon:** downloads remote media when a post arrives; `MEDIA_CACHE_RETENTION_PERIOD` is blank
+  (keep forever) by default, its admin help recommends at least 14 days, and `tootctl media remove`
+  defaults to 7 days. Removed media is fetched again when someone views it (MediaProxyController).
+- **Akkoma:** media proxy that fetches on request and is cached by nginx; the documented example evicts
+  after one year without use (`inactive=1y`). By default the proxy passes files through unchanged.
+- **Bluesky / Blacksky:** the AppView image service re-encodes to fixed presets (metadata removed) and
+  caches on disk with no eviction, so storage only grows and a cached copy can outlive a takedown.
+
+### 6.2 What we do
+
+One setting, `REMOTE_MEDIA_RETENTION_DAYS` (45, chosen by the project owner): remote media not viewed for
+that long is dropped, and a view restarts the clock. Every network goes through the same path:
+
+1. A reader gets `/media/proxy/<sig>/<base64url(url)>`; the HMAC stops the proxy being used as an open
+   fetcher (`MEDIA_PROXY_SECRET`, links made only through the internal API).
+2. Cached: 302 to the processed object on the CDN (`?variant=thumbnail|preview` for derivatives).
+3. Not cached: the fetch worker gets it (SSRF guard on every redirect, size and type caps, sniffed type),
+   the image/video workers re-encode it with metadata removed and make thumbnails, and finalize records
+   the source. The first view waits up to `REMOTE_MEDIA_WAIT_MS`, then gets 503 with Retry-After.
+4. Takedowns (`/internal/remote-media/block`, by source URL or content hash) are checked before every
+   serve and drop the cached copy at once, so a cached copy is never served after a takedown.
+5. Eviction deletes the bytes only when no local account holds the same SHA-256.
+
+Code: `media-pipeline-sidecar/src/remote/`.
