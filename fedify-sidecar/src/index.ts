@@ -121,9 +121,10 @@ import { ExternalPdsClient } from "./at-adapter/external/ExternalPdsClient.js";
 import { RedisExternalAtSessionStore } from "./at-adapter/external/ExternalAtSessionStore.js";
 import { ExternalWriteGateway } from "./at-adapter/external/ExternalWriteGateway.js";
 import { ExternalReadGateway } from "./at-adapter/external/ExternalReadGateway.js";
-import { createAtBlobStoreFromEnv } from "./at-adapter/blob/AtBlobStore.js";
+import { createAtBlobStoreFromEnv, MediaPipelineAtBlobStore } from "./at-adapter/blob/AtBlobStore.js";
 import { DefaultBlobReferenceMapper } from "./at-adapter/blob/BlobReferenceMapper.js";
 import { DefaultAtBlobUploadService } from "./at-adapter/blob/AtBlobUploadService.js";
+import { AtBlobLifecycle, type BlobLifecycleIndex } from "./at-adapter/blob/AtBlobLifecycle.js";
 // AT local fixture signing (dev/test only — activated by AT_LOCAL_FIXTURE=true)
 import { LocalAtSigningService } from "./signing/LocalAtSigningService.js";
 // AT adapter — projection
@@ -3169,8 +3170,22 @@ async function main() {
         } else {
           logger.info({ atBlobStore: blobStoreSelection.kind }, "AT blob store ready");
         }
+        // Blob lifecycle per the ATProto blob spec: uploads are temporary until a
+        // record references them, unreferenced ones are dropped after a grace
+        // period, takedowns stop serving. Bytes no account or ActivityPub asset
+        // uses are deleted from the media bucket.
+        const blobLifecycle = new AtBlobLifecycle(blobStore, atRedis as unknown as BlobLifecycleIndex, {
+          temporaryTtlSeconds: Number(process.env["AT_BLOB_TEMP_TTL_SECONDS"]) || undefined,
+          ...(blobStore instanceof MediaPipelineAtBlobStore ? { janitor: blobStore } : {}),
+        });
+        const blobSweepTimer = setInterval(() => {
+          blobLifecycle.sweepExpiredTemporary().catch((error: unknown) => {
+            logger.warn({ error: error instanceof Error ? error.message : String(error) }, "AT temporary blob sweep failed");
+          });
+        }, 10 * 60_000);
+        blobSweepTimer.unref();
         const blobReferenceMapper   = new DefaultBlobReferenceMapper();
-        const blobUploadService     = new DefaultAtBlobUploadService(blobStore, blobReferenceMapper);
+        const blobUploadService     = new DefaultAtBlobUploadService(blobStore, blobReferenceMapper, blobLifecycle);
         const profileMediaStore     = new RedisBridgeProfileMediaStore(atRedis, {
           ttlSeconds: config.protocolBridgeProfileMediaTtlSec,
         });
@@ -3236,6 +3251,7 @@ async function main() {
             recordRefResolver,
             subjectResolver,
             targetAliasResolver,
+            blobLifecycle,
             followSerializer:    new DefaultFollowRecordSerializer(),
             likeSerializer:      new DefaultLikeRecordSerializer(),
             repostSerializer:    new DefaultRepostRecordSerializer(),
@@ -3595,6 +3611,10 @@ async function main() {
           recordReader,
           carExporter,
           blobStore,
+          blobLifecycle,
+          accountStatus: async (did: string) => (await identityRepo?.getByAtprotoDid(did))?.status ?? null,
+          uploadBlobMaxBytes: Number(process.env["AT_BLOB_UPLOAD_MAX_BYTES"]) || 100 * 1024 * 1024,
+          rejectLocationMetadata: process.env["AT_BLOB_REJECT_LOCATION_METADATA"] !== "false",
           handleResolutionReader,
           firehoseSubscriptions,
           repoRegistry,
@@ -3617,6 +3637,7 @@ async function main() {
           sessionService,
           oauthTokenVerifier,
           capabilityGate,
+          uploadBlobMaxBytes: Number(process.env["AT_BLOB_UPLOAD_MAX_BYTES"]) || 100 * 1024 * 1024,
         });
         xrpcServerForWebSocket = xrpcServer;
 

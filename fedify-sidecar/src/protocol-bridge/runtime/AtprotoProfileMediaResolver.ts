@@ -56,9 +56,11 @@ export class AtprotoProfileMediaResolver implements ProfileMediaResolver {
       return null;
     }
 
-    return this.blobUploadService.ensureImageBlob({
+    // app.bsky.actor.profile avatars and banners must be PNG or JPEG under
+    // 1,000,000 bytes; the pipeline makes that rendition with metadata removed.
+    return this.blobUploadService.ensureRendition({
       did: descriptor.ownerDid,
-      mediaId: descriptor.mediaId,
+      profile: "profile-image",
       mimeType: resolved.mimeType,
       bytes: resolved.bytes,
     });

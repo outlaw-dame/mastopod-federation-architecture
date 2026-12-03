@@ -22,7 +22,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { WebSocket } from 'ws';
 import { WebSocketServer } from 'ws';
 import type { DefaultAtXrpcServer } from './AtXrpcServer.js';
-import type { AtSessionService } from '../auth/AtSessionTypes.js';
+import type { AtSessionContext, AtSessionService } from '../auth/AtSessionTypes.js';
 import type { OAuthAccessTokenVerifier } from '../oauth/OAuthTokenVerifier.js';
 import type { CapabilityGateResult } from '../../capabilities/gates.js';
 
@@ -59,6 +59,9 @@ export interface AtXrpcFastifyBridgeOptions {
    * If provided, XRPC routes enforce feature availability per provider profile.
    */
   capabilityGate?: (capabilityId: string) => CapabilityGateResult;
+
+  /** Largest uploadBlob body accepted (bytes). Defaults to 100 MB. */
+  uploadBlobMaxBytes?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -86,6 +89,100 @@ export function registerAtXrpcRoutes(
 ): void {
   const { xrpcServer, sessionService, oauthTokenVerifier, capabilityGate } = opts;
 
+  /**
+   * Resolves the caller's session from an OAuth (DPoP) or legacy bearer token.
+   * Sends the error response itself and returns null when it cannot.
+   */
+  async function authenticate(
+    req: FastifyRequest,
+    reply: FastifyReply,
+    method: 'GET' | 'POST'
+  ): Promise<AtSessionContext | null> {
+    const authHeader = (req.headers.authorization as string | undefined) ?? '';
+    const dpopHeader = typeof req.headers['dpop'] === 'string' ? req.headers['dpop'] : undefined;
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+    if (!token) {
+      reply.status(401).send({ error: 'AuthRequired', message: 'Authorization header with Bearer token is required' });
+      return null;
+    }
+
+    let sessionCtx: AtSessionContext | null = null;
+    if (oauthTokenVerifier) {
+      const host = req.headers.host ?? 'localhost';
+      const htu = `${req.protocol}://${host}${req.url.split('?')[0]}`;
+      const oauthResult = await oauthTokenVerifier.verify(authHeader, dpopHeader, method, htu);
+      if (oauthResult.errorCode === 'use_dpop_nonce') {
+        if (oauthResult.nonce) reply.header('DPoP-Nonce', oauthResult.nonce);
+        reply.status(401).send({ error: 'AuthRequired', message: 'DPoP nonce required' });
+        return null;
+      }
+      if (oauthResult.session) sessionCtx = oauthResult.session;
+    }
+
+    if (!sessionCtx && !sessionService) {
+      reply.status(501).send({ error: 'MethodNotImplemented', message: 'No auth verifier configured' });
+      return null;
+    }
+    if (!sessionCtx && sessionService) {
+      sessionCtx = await sessionService.verifyAccessToken(token);
+    }
+    if (!sessionCtx) {
+      reply.status(401).send({ error: 'AuthRequired', message: 'Invalid or expired access token' });
+      return null;
+    }
+    return sessionCtx;
+  }
+
+  function repoCapabilityBlocked(reply: FastifyReply): boolean {
+    if (!capabilityGate) return false;
+    const gate = capabilityGate('at.xrpc.repo');
+    if (gate.allowed) return false;
+    reply.status(403).send({
+      error: gate.reasonCode ?? 'feature_disabled',
+      message: gate.message ?? 'AT XRPC repo capability is disabled',
+      capabilityId: gate.capabilityId,
+      retryable: gate.retryable ?? false,
+    });
+    return true;
+  }
+
+  // ---- Blob upload: the raw body is the blob ------------------------------
+
+  app.register(async (scope) => {
+    // uploadBlob takes any media type as an opaque body, so this scope parses
+    // every content type as a Buffer, capped at the upload limit.
+    scope.removeAllContentTypeParsers();
+    scope.addContentTypeParser(
+      '*',
+      { parseAs: 'buffer', bodyLimit: opts.uploadBlobMaxBytes ?? 100 * 1024 * 1024 },
+      (_req, body, done) => done(null, body)
+    );
+    scope.post('/xrpc/com.atproto.repo.uploadBlob', async (req: FastifyRequest, reply: FastifyReply) => {
+      if (repoCapabilityBlocked(reply)) return reply;
+      const sessionCtx = await authenticate(req, reply, 'POST');
+      if (!sessionCtx) return reply;
+      const result = await xrpcServer.handleUploadBlob(
+        Buffer.isBuffer(req.body) ? req.body : undefined,
+        typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : undefined,
+        sessionCtx
+      );
+      return reply.status(result.status).headers(result.headers).send(result.body);
+    });
+  });
+
+  // ---- Authenticated GET: listMissingBlobs --------------------------------
+
+  app.get('/xrpc/com.atproto.repo.listMissingBlobs', async (req: FastifyRequest, reply: FastifyReply) => {
+    if (repoCapabilityBlocked(reply)) return reply;
+    const sessionCtx = await authenticate(req, reply, 'GET');
+    if (!sessionCtx) return reply;
+    const query = Object.fromEntries(
+      Object.entries(req.query as Record<string, unknown>).filter(([, value]) => typeof value === 'string')
+    ) as Record<string, unknown>;
+    const result = await xrpcServer.handleAuthenticatedRequest('GET', '/xrpc/com.atproto.repo.listMissingBlobs', query, sessionCtx);
+    return reply.status(result.status).headers(result.headers).send(result.body);
+  });
+
   // ---- Unauthenticated GET routes ----------------------------------------
 
  const getRoutes: string[] = [
@@ -93,6 +190,7 @@ export function registerAtXrpcRoutes(
     '/xrpc/com.atproto.sync.getLatestCommit',
     // Public immutable blob reads used by profile/avatar and media projection.
     '/xrpc/com.atproto.sync.getBlob',
+    '/xrpc/com.atproto.sync.listBlobs',
     '/xrpc/com.atproto.repo.getRecord',
     '/xrpc/com.atproto.repo.listRecords',
     '/xrpc/com.atproto.identity.resolveHandle',
@@ -195,65 +293,8 @@ export function registerAtXrpcRoutes(
         }
       }
 
-      const authHeader = (req.headers.authorization as string | undefined) ?? '';
-      const dpopHeader =
-        typeof req.headers["dpop"] === 'string'
-          ? req.headers["dpop"]
-          : undefined;
-
-      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
-
-      if (!token) {
-        return reply.status(401).send({
-          error: 'AuthRequired',
-          message: 'Authorization header with Bearer token is required',
-        });
-      }
-
-      let sessionCtx = null;
-
-      if (oauthTokenVerifier) {
-        const host = req.headers.host ?? 'localhost';
-        const htu = `${req.protocol}://${host}${req.url.split('?')[0]}`;
-        const oauthResult = await oauthTokenVerifier.verify(
-          authHeader,
-          dpopHeader,
-          'POST',
-          htu,
-        );
-
-        if (oauthResult.errorCode === 'use_dpop_nonce') {
-          if (oauthResult.nonce) {
-            reply.header('DPoP-Nonce', oauthResult.nonce);
-          }
-          return reply.status(401).send({
-            error: 'AuthRequired',
-            message: 'DPoP nonce required',
-          });
-        }
-
-        if (oauthResult.session) {
-          sessionCtx = oauthResult.session;
-        }
-      }
-
-      if (!sessionCtx && !sessionService) {
-        return reply.status(501).send({
-          error: 'MethodNotImplemented',
-          message: 'No auth verifier configured',
-        });
-      }
-
-      if (!sessionCtx && sessionService) {
-        sessionCtx = await sessionService.verifyAccessToken(token);
-      }
-
-      if (!sessionCtx) {
-        return reply.status(401).send({
-          error: 'AuthRequired',
-          message: 'Invalid or expired access token',
-        });
-      }
+      const sessionCtx = await authenticate(req, reply, 'POST');
+      if (!sessionCtx) return reply;
 
       const body = typeof req.body === 'string'
         ? JSON.parse(req.body)

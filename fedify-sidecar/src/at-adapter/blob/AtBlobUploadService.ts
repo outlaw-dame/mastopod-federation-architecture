@@ -4,8 +4,10 @@
  * Handles uploading canonical media bytes to the AT blob store.
  */
 
-import type { AtBlobRef, AtBlobStore } from './AtBlobStore.js';
+import type { AtBlobRef, AtBlobRenditionProfile, AtBlobStore } from './AtBlobStore.js';
 import type { BlobReferenceMapper } from './BlobReferenceMapper.js';
+import type { AtBlobLifecycle } from './AtBlobLifecycle.js';
+import { AT_BLOB_LIMITS, mimeAccepted, type BlobConstraint } from './AtBlobConstraints.js';
 
 export interface AtBlobUploadService {
   ensureBlob(input: {
@@ -20,12 +22,34 @@ export interface AtBlobUploadService {
     mimeType: string;
     bytes: Uint8Array;
   }): Promise<AtBlobRef>;
+  /**
+   * A blob for canonical media this server published (ActivityPods or
+   * ActivityPub side): the media pipeline's privacy-processed rendition that
+   * fits the lexicon limits for `profile`, from bytes or from the canonical
+   * asset's SHA-256. Falls back to the given bytes, unchanged, when no
+   * pipeline is configured and they already fit.
+   */
+  ensureRendition(input: {
+    did: string;
+    profile: AtBlobRenditionProfile;
+    mimeType: string;
+    bytes?: Uint8Array;
+    sha256?: string;
+  }): Promise<AtBlobRef>;
 }
+
+const PROFILE_LIMITS: Record<AtBlobRenditionProfile, BlobConstraint> = {
+  'post-image': AT_BLOB_LIMITS.postImage,
+  'external-thumb': AT_BLOB_LIMITS.externalThumb,
+  'profile-image': AT_BLOB_LIMITS.profileImage,
+  'post-video': AT_BLOB_LIMITS.postVideo,
+};
 
 export class DefaultAtBlobUploadService implements AtBlobUploadService {
   constructor(
     private readonly blobStore: AtBlobStore,
-    private readonly blobMapper: BlobReferenceMapper
+    private readonly blobMapper: BlobReferenceMapper,
+    private readonly lifecycle?: AtBlobLifecycle
   ) {}
 
   async ensureBlob(input: {
@@ -42,11 +66,37 @@ export class DefaultAtBlobUploadService implements AtBlobUploadService {
       throw new Error(`Unsupported blob mime type: ${input.mimeType}. Only image, video, and audio blobs are supported.`);
     }
 
-    // 2. Store blob
+    // Stored as a temporary blob; the record write that uses it makes it permanent.
+    if (this.lifecycle) {
+      return this.lifecycle.putTemporary(input.did, input.bytes, input.mimeType);
+    }
     const meta = await this.blobStore.putBlob(input.did, input.bytes, input.mimeType);
-
-    // 3. Map to AT blob ref
     return this.blobMapper.toAtBlobRef(meta);
+  }
+
+  async ensureRendition(input: {
+    did: string;
+    profile: AtBlobRenditionProfile;
+    mimeType: string;
+    bytes?: Uint8Array;
+    sha256?: string;
+  }): Promise<AtBlobRef> {
+    if (this.blobStore.prepare && (input.bytes || input.sha256)) {
+      const source = input.sha256
+        ? { sha256: input.sha256, mimeType: input.mimeType }
+        : { bytes: input.bytes!, mimeType: input.mimeType };
+      const meta = await this.blobStore.prepare(input.did, source, input.profile);
+      if (this.lifecycle) await this.lifecycle.trackTemporary(meta);
+      return this.blobMapper.toAtBlobRef(meta);
+    }
+    if (!input.bytes) {
+      throw new Error('No media pipeline is configured to prepare this media from its SHA-256');
+    }
+    const limit = PROFILE_LIMITS[input.profile];
+    if (!mimeAccepted(input.mimeType, limit.accept) || input.bytes.byteLength > limit.maxSize) {
+      throw new Error(`Media does not fit ${input.profile} (${input.mimeType}, ${input.bytes.byteLength} bytes) and no media pipeline is configured to make a rendition`);
+    }
+    return this.ensureBlob({ did: input.did, mediaId: input.sha256 ?? 'inline', mimeType: input.mimeType, bytes: input.bytes });
   }
 
   async ensureImageBlob(input: {

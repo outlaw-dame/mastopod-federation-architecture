@@ -32,10 +32,41 @@ export interface StoredBlobMetadata {
   createdAt: string;
 }
 
+export interface PutBlobOptions {
+  /** Refuse media that carries a location (EXIF GPS, video location atoms). */
+  rejectLocationMetadata?: boolean;
+}
+
+/** ATProto rendition profiles, matching the media pipeline's (app.bsky lexicon limits). */
+export type AtBlobRenditionProfile = 'post-image' | 'external-thumb' | 'profile-image' | 'post-video';
+
 export interface AtBlobStore {
-  putBlob(did: string, bytes: Uint8Array, mimeType: string): Promise<StoredBlobMetadata>;
+  /** Stores the exact bytes. The returned MIME type may be the sniffed one. */
+  putBlob(did: string, bytes: Uint8Array, mimeType: string, options?: PutBlobOptions): Promise<StoredBlobMetadata>;
   getBlob(did: string, cid: string): Promise<Uint8Array | null>;
   getBlobMetadata(did: string, cid: string): Promise<StoredBlobMetadata | null>;
+  /** Drops this DID's metadata for a blob (the lifecycle decides when). */
+  forget?(did: string, cid: string): Promise<void>;
+  /**
+   * Stores an ATProto rendition of canonical media (privacy-processed, within
+   * lexicon limits) for this DID, from bytes or from an object already stored
+   * under a SHA-256. Stores without a media pipeline cannot.
+   */
+  prepare?(
+    did: string,
+    source: { bytes: Uint8Array; mimeType: string } | { sha256: string; mimeType: string },
+    profile: AtBlobRenditionProfile
+  ): Promise<StoredBlobMetadata>;
+  /** Public CDN URL of a blob's bytes, when the store has one. */
+  publicUrl?(cid: string, mimeType: string): Promise<string | null>;
+}
+
+/** The byte store refused the media; `code` says why. */
+export class BlobRejectedError extends Error {
+  constructor(message: string, readonly code: 'LocationMetadata' | 'UnsupportedMediaType' | 'TooLarge') {
+    super(message);
+    this.name = 'BlobRejectedError';
+  }
 }
 
 /** In-process blob store for tests. Blobs are lost on restart and not shared between instances. */
@@ -70,11 +101,16 @@ export class DefaultAtBlobStore implements AtBlobStore {
     const entry = this.blobs.get(key);
     return entry ? entry.meta : null;
   }
+
+  async forget(did: string, cid: string): Promise<void> {
+    this.blobs.delete(`${did}:${cid}`);
+  }
 }
 
 type RedisLike = {
   set(key: string, value: string): Promise<unknown>;
   get(key: string): Promise<string | null>;
+  del?(...keys: string[]): Promise<unknown>;
 };
 
 type RedisBlobRecord = {
@@ -143,6 +179,10 @@ export class RedisAtBlobStore implements AtBlobStore {
     };
   }
 
+  async forget(did: string, cid: string): Promise<void> {
+    await this.redis.del?.(this.buildKey(did, cid));
+  }
+
   private buildKey(did: string, cid: string): string {
     return `${this.keyPrefix}:${did}:${cid}`;
   }
@@ -194,6 +234,7 @@ function assertBytesMatchCid(bytes: Uint8Array, cid: string): void {
 type RedisIndexLike = {
   set(key: string, value: string): Promise<unknown>;
   get(key: string): Promise<string | null>;
+  del?(...keys: string[]): Promise<unknown>;
 };
 
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
@@ -244,9 +285,9 @@ export class MediaPipelineAtBlobStore implements AtBlobStore {
     this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
   }
 
-  async putBlob(did: string, bytes: Uint8Array, mimeType: string): Promise<StoredBlobMetadata> {
+  async putBlob(did: string, bytes: Uint8Array, mimeType: string, options: PutBlobOptions = {}): Promise<StoredBlobMetadata> {
     if (bytes.byteLength > this.maxBytes) {
-      throw new Error(`Blob exceeds the ${this.maxBytes}-byte limit`);
+      throw new BlobRejectedError(`Blob exceeds the ${this.maxBytes}-byte limit`, 'TooLarge');
     }
     const digest = sha256Hex(bytes);
     const cid = rawBlobCidFromSha256Hex(digest);
@@ -255,25 +296,66 @@ export class MediaPipelineAtBlobStore implements AtBlobStore {
       method: 'PUT',
       headers: {
         'content-type': mimeType,
-        'x-content-sha256': digest
+        'x-content-sha256': digest,
+        ...(options.rejectLocationMetadata ? { 'x-reject-location-metadata': '1' } : {})
       },
       body: Buffer.from(bytes)
     });
-    if (!response.ok) {
-      throw new Error(`Media pipeline rejected blob ${cid}: HTTP ${response.status}`);
-    }
-    const stored = (await response.json()) as { sha256?: string; size?: number };
+    await throwIfRejected(response, cid);
+    const stored = (await response.json()) as { sha256?: string; size?: number; mimeType?: string };
     if (stored.sha256 !== digest || stored.size !== bytes.byteLength) {
       throw new Error(`Media pipeline stored different bytes for blob ${cid}`);
     }
+    return this.remember(did, cid, stored.mimeType || mimeType, bytes.byteLength);
+  }
 
-    const meta: StoredBlobMetadata = {
-      did,
-      cid,
-      mimeType,
-      size: bytes.byteLength,
-      createdAt: new Date().toISOString()
-    };
+  async prepare(
+    did: string,
+    source: { bytes: Uint8Array; mimeType: string } | { sha256: string; mimeType: string },
+    profile: AtBlobRenditionProfile
+  ): Promise<StoredBlobMetadata> {
+    const response = 'bytes' in source
+      ? await this.request(`/internal/blobs/prepare?profile=${encodeURIComponent(profile)}`, {
+          method: 'POST',
+          headers: { 'content-type': source.mimeType },
+          body: Buffer.from(source.bytes)
+        })
+      : await this.request(
+          `/internal/blobs/${source.sha256}/prepare?profile=${encodeURIComponent(profile)}&mimeType=${encodeURIComponent(source.mimeType)}`,
+          { method: 'POST' }
+        );
+    await throwIfRejected(response, profile);
+    const stored = (await response.json()) as { sha256?: string; size?: number; mimeType?: string };
+    if (!stored.sha256 || !/^[0-9a-f]{64}$/.test(stored.sha256) || typeof stored.size !== 'number' || !stored.mimeType) {
+      throw new Error('Media pipeline returned an invalid rendition');
+    }
+    return this.remember(did, rawBlobCidFromSha256Hex(stored.sha256), stored.mimeType, stored.size);
+  }
+
+  async publicUrl(cid: string, mimeType: string): Promise<string | null> {
+    const digest = sha256HexFromRawBlobCid(cid);
+    if (!digest) return null;
+    const response = await this.request(`/internal/blobs/${digest}/meta?mimeType=${encodeURIComponent(mimeType)}`, { method: 'GET' });
+    if (!response.ok) {
+      await response.arrayBuffer().catch(() => undefined);
+      return null;
+    }
+    const meta = (await response.json()) as { url?: string };
+    return typeof meta.url === 'string' && /^https?:\/\//.test(meta.url) ? meta.url : null;
+  }
+
+  async forget(did: string, cid: string): Promise<void> {
+    await this.options.index.del?.(this.refKey(did, cid));
+  }
+
+  /** BlobBytesJanitor: delete bytes no account and no canonical asset uses. */
+  async deleteIfUnused(sha256: string, mimeType: string): Promise<void> {
+    const response = await this.request(`/internal/blobs/${sha256}?mimeType=${encodeURIComponent(mimeType)}`, { method: 'DELETE' });
+    await response.arrayBuffer().catch(() => undefined);
+  }
+
+  private async remember(did: string, cid: string, mimeType: string, size: number): Promise<StoredBlobMetadata> {
+    const meta: StoredBlobMetadata = { did, cid, mimeType, size, createdAt: new Date().toISOString() };
     await this.options.index.set(this.refKey(did, cid), JSON.stringify(meta));
     return meta;
   }
@@ -343,6 +425,24 @@ export class MediaPipelineAtBlobStore implements AtBlobStore {
     }
     throw lastError instanceof Error ? lastError : new Error('Media pipeline request failed');
   }
+}
+
+async function throwIfRejected(response: Response, subject: string): Promise<void> {
+  if (response.ok) return;
+  let error = '';
+  try {
+    error = ((await response.json()) as { error?: string }).error ?? '';
+  } catch {
+    // not JSON
+  }
+  if (response.status === 422 && error === 'location-metadata') {
+    throw new BlobRejectedError('Media carries location metadata; remove it and upload again', 'LocationMetadata');
+  }
+  if (response.status === 415) throw new BlobRejectedError(`Unsupported media type for ${subject}`, 'UnsupportedMediaType');
+  if (response.status === 413 || (response.status === 422 && error === 'rendition-too-large')) {
+    throw new BlobRejectedError(`Media too large for ${subject}`, 'TooLarge');
+  }
+  throw new Error(`Media pipeline rejected ${subject}: HTTP ${response.status}`);
 }
 
 function delay(attempt: number): Promise<void> {

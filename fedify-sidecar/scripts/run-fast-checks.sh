@@ -39,6 +39,7 @@ npm exec -- vitest run \
   src/security/tests/ActivityPubPinnedDns.test.ts \
   src/at-adapter/external/ExternalAtSessionStore.test.ts \
   src/at-adapter/blob/tests/AtBlobStore.test.ts \
+  src/at-adapter/blob/tests/AtBlobLifecycle.test.ts \
   src/protocol-bridge/tests/SyncGetBlobRoute.test.ts \
   src/protocol-bridge/tests/CanonicalMediaIdentity.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeAltTextParity.test.ts \

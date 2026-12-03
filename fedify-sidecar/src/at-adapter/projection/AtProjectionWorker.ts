@@ -1,3 +1,4 @@
+import type { AtBlobLifecycle } from '../blob/AtBlobLifecycle.js';
 import { createHash } from 'node:crypto';
 import { AtProjectionPolicy, CanonicalProfile, CanonicalPost } from './AtProjectionPolicy.js';
 import { ProfileRecordSerializer, ProfileMediaResolver } from './serializers/ProfileRecordSerializer.js';
@@ -128,6 +129,8 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
       likeSerializer: LikeRecordSerializer;
       repostSerializer: RepostRecordSerializer;
       emojiReactionSerializer?: EmojiReactionRecordSerializer;
+      /** Makes referenced blobs permanent and releases dereferenced ones on each commit. */
+      blobLifecycle?: AtBlobLifecycle;
     }
   ) {
     this.articleTeaserSerializer = deps.articleTeaserSerializer ?? new DefaultArticleTeaserRecordSerializer();
@@ -162,6 +165,20 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
   }
 
   private async persistAndUpdateRepoState(repoState: any, commitResult: any): Promise<void> {
+    // Blob side of the commit first: a record that references a blob this
+    // account does not hold, or with the wrong type or size, is refused before
+    // anything is written (as the reference PDS does).
+    if (this.deps.blobLifecycle && Array.isArray(commitResult?.ops)) {
+      await this.deps.blobLifecycle.applyWrites(
+        commitResult.did,
+        commitResult.ops.map((op: any) => ({
+          action: op.opType,
+          uri: `at://${commitResult.did}/${op.collection}/${op.rkey}`,
+          collection: op.collection,
+          ...(op.record !== undefined && op.record !== null ? { record: op.record } : {}),
+        }))
+      );
+    }
     await this.persistenceService.persist(commitResult);
 
     const updatedState: any = {

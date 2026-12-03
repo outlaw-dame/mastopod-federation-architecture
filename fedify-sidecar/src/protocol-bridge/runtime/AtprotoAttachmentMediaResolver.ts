@@ -1,3 +1,4 @@
+import { attachmentSha256 } from "../canonical/CanonicalMedia.js";
 import type { AtBlobUploadService } from "../../at-adapter/blob/AtBlobUploadService.js";
 import type { AtAttachmentMediaHint } from "../ports/ProtocolBridgePorts.js";
 import type { AttachmentMediaResolver } from "../adapters/AtprotoWriteGatewayPort.js";
@@ -25,6 +26,24 @@ export class AtprotoAttachmentMediaResolver implements AttachmentMediaResolver {
       rkey?: string | null;
     },
   ): Promise<unknown | null> {
+    const profile = attachment.mediaType.toLowerCase().startsWith("video/") ? "post-video" : "post-image";
+
+    // Canonical media first: when the attachment names its asset by SHA-256
+    // (digestMultibase), the media pipeline already holds the processed bytes
+    // ActivityPub publishes, so ATProto gets the same bytes without a fetch.
+    const sha256 = attachmentSha256(attachment);
+    if (sha256 && attachment.mediaType.includes("/") && !attachment.mediaType.endsWith("/*")) {
+      try {
+        return await this.blobUploadService.ensureRendition({ did, profile, sha256, mimeType: attachment.mediaType });
+      } catch (error) {
+        this.logger?.warn("Canonical media asset not available by hash; fetching the attachment instead", {
+          did,
+          attachmentId: attachment.attachmentId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+
     if (!attachment.url) {
       return null;
     }
@@ -56,9 +75,12 @@ export class AtprotoAttachmentMediaResolver implements AttachmentMediaResolver {
       return null;
     }
 
-    return this.blobUploadService.ensureBlob({
+    // Fetched bytes are the author's upload; the pipeline makes the same
+    // privacy-processed rendition ActivityPub gets (location and other
+    // metadata removed, sized for the lexicon) before it becomes a blob.
+    return this.blobUploadService.ensureRendition({
       did,
-      mediaId: attachment.attachmentId,
+      profile,
       mimeType: resolved.mimeType,
       bytes: resolved.bytes,
     });

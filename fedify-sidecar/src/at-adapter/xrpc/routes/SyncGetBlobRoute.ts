@@ -6,8 +6,9 @@
  * Security:
  *   - DID and CID are validated before storage access; only CIDv1/raw/sha2-256
  *     blob CIDs (the one type the blob spec allows) are accepted.
- *   - Only blobs referenced by this account are served; external linked repos
- *     fail closed.
+ *   - Only blobs this account holds and a record references are served
+ *     (temporary uploads and taken-down blobs are not); suspended, taken-down
+ *     and deactivated accounts get the matching error, as the blob spec asks.
  *   - Same protective headers as the reference PDS: the blob is a download
  *     (Content-Disposition: attachment) under a sandboxing CSP and nosniff, so
  *     an uploaded HTML or SVG file cannot run in a browser.
@@ -17,13 +18,20 @@
  */
 
 import type { AtBlobStore } from "../../blob/AtBlobStore.js";
+import type { AtBlobLifecycle } from "../../blob/AtBlobLifecycle.js";
 import { HandleResolutionReader, isValidDid } from "../../identity/HandleResolutionReader.js";
 import { XrpcErrors } from "../middleware/XrpcErrorMapper.js";
 import { sha256HexFromRawBlobCid } from "../../blob/BlobCid.js";
 
+export type AtAccountStatus = 'active' | 'suspended' | 'deactivated' | 'takendown';
+
 export interface SyncGetBlobRouteDeps {
   blobStore: AtBlobStore;
   handleResolutionReader: HandleResolutionReader;
+  /** Serves only permanent (record-referenced), not taken-down blobs. */
+  blobLifecycle?: AtBlobLifecycle;
+  /** Blobs of suspended, taken-down or deactivated accounts are not public (blob spec). */
+  accountStatus?: (did: string) => Promise<AtAccountStatus | null>;
 }
 
 export interface SyncGetBlobResult {
@@ -54,6 +62,16 @@ export class SyncGetBlobRoute {
     const resolved = await this.deps.handleResolutionReader.resolveRepoInput(trimmedDid);
     if (!resolved) {
       throw XrpcErrors.repoNotFound(trimmedDid);
+    }
+
+    const status = this.deps.accountStatus ? await this.deps.accountStatus(resolved.did) : null;
+    if (status === 'takendown') throw XrpcErrors.repoTakendown(resolved.did);
+    if (status === 'suspended') throw XrpcErrors.repoSuspended(resolved.did);
+    if (status === 'deactivated') throw XrpcErrors.repoDeactivated(resolved.did);
+
+    if (this.deps.blobLifecycle && (await this.deps.blobLifecycle.access(resolved.did, trimmedCid)) !== 'ok') {
+      // Temporary (not yet referenced by a record) and taken-down blobs are not served.
+      throw XrpcErrors.blobNotFound(trimmedCid);
     }
 
     const metadata = await this.deps.blobStore.getBlobMetadata(resolved.did, trimmedCid);
