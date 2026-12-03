@@ -140,6 +140,20 @@ Rules the code enforces:
 Limitation: a public object stays on the CDN if the post that made it public is later deleted or narrowed. Removing it
 needs a reference count across owners and a CDN purge; that is follow-up work.
 
+## Internal blob API (ATProto blobs)
+
+The fedify sidecar stores ATProto blobs here so that each blob's bytes live once, in the same hash-keyed bucket as
+ActivityPub media:
+
+- `PUT /internal/blobs/<sha256>` with the exact bytes and `Content-Type` (image, video or audio). The body is hashed and
+  must match the path; it is stored at `<sha256>.<ext>`, the key the pipeline already uses for originals, and not
+  rewritten if it exists. Limit: `MEDIA_BLOB_MAX_BYTES` (100 MB).
+- `GET /internal/blobs/<sha256>?mimeType=<type>` returns the bytes.
+
+Both need `Authorization: Bearer $INTERNAL_BEARER_TOKEN`. The blob CID is CIDv1, raw, SHA-256 of the same bytes, so the
+fedify sidecar derives it from the key without rehashing. Fedify settings: `MEDIA_PIPELINE_BLOB_BASE_URL`,
+`MEDIA_PIPELINE_BLOB_TOKEN` (or `AT_BLOB_STORE=redis|memory`).
+
 ## Production hardening defaults
 
 - Stream payloads carry object references instead of inline media bytes.

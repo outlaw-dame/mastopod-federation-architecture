@@ -121,7 +121,7 @@ import { ExternalPdsClient } from "./at-adapter/external/ExternalPdsClient.js";
 import { RedisExternalAtSessionStore } from "./at-adapter/external/ExternalAtSessionStore.js";
 import { ExternalWriteGateway } from "./at-adapter/external/ExternalWriteGateway.js";
 import { ExternalReadGateway } from "./at-adapter/external/ExternalReadGateway.js";
-import { DefaultAtBlobStore } from "./at-adapter/blob/AtBlobStore.js";
+import { createAtBlobStoreFromEnv } from "./at-adapter/blob/AtBlobStore.js";
 import { DefaultBlobReferenceMapper } from "./at-adapter/blob/BlobReferenceMapper.js";
 import { DefaultAtBlobUploadService } from "./at-adapter/blob/AtBlobUploadService.js";
 // AT local fixture signing (dev/test only — activated by AT_LOCAL_FIXTURE=true)
@@ -3160,7 +3160,15 @@ async function main() {
         });
 
         // ---- Projection worker ----
-        const blobStore             = new DefaultAtBlobStore();
+        // Real blob CIDs (CIDv1 raw sha2-256); bytes stored once in the media
+        // pipeline's hash-keyed bucket when it is configured, Redis otherwise.
+        const blobStoreSelection    = createAtBlobStoreFromEnv(process.env, atRedis);
+        const blobStore             = blobStoreSelection.store;
+        if (blobStoreSelection.warning) {
+          logger.warn({ atBlobStore: blobStoreSelection.kind }, blobStoreSelection.warning);
+        } else {
+          logger.info({ atBlobStore: blobStoreSelection.kind }, "AT blob store ready");
+        }
         const blobReferenceMapper   = new DefaultBlobReferenceMapper();
         const blobUploadService     = new DefaultAtBlobUploadService(blobStore, blobReferenceMapper);
         const profileMediaStore     = new RedisBridgeProfileMediaStore(atRedis, {

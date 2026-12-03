@@ -86,6 +86,7 @@ function loadConfigFromEnv() {
     redisUrl: process.env.REDIS_URL || 'redis://localhost:6379',
     maxDownloadBytes: parsePositiveInt(process.env.MAX_DOWNLOAD_BYTES, 52428800),
     requestTimeoutMs: parsePositiveInt(process.env.REQUEST_TIMEOUT_MS, 20000),
+    blobMaxBytes: parsePositiveInt(process.env.MEDIA_BLOB_MAX_BYTES, 100 * 1024 * 1024),
     ingressMaxBodyBytes: parsePositiveInt(process.env.INGRESS_MAX_BODY_BYTES, 16384),
     streamMaxLen: parsePositiveInt(process.env.STREAM_MAX_LEN, 10000),
     dlqMaxLen: parsePositiveInt(process.env.DLQ_MAX_LEN, 50000),

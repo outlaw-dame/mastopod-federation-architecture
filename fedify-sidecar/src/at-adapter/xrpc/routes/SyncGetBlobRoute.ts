@@ -4,8 +4,13 @@
  * Returns an immutable blob previously uploaded to a hosted AT repository.
  *
  * Security:
- *   - DID and CID are validated before storage access.
- *   - Only locally stored blobs are served; external linked repos fail closed.
+ *   - DID and CID are validated before storage access; only CIDv1/raw/sha2-256
+ *     blob CIDs (the one type the blob spec allows) are accepted.
+ *   - Only blobs referenced by this account are served; external linked repos
+ *     fail closed.
+ *   - Same protective headers as the reference PDS: the blob is a download
+ *     (Content-Disposition: attachment) under a sandboxing CSP and nosniff, so
+ *     an uploaded HTML or SVG file cannot run in a browser.
  *   - Responses are cacheable because blob CIDs are content-addressed.
  *
  * Ref: https://docs.bsky.app/docs/api/com-atproto-sync-get-blob
@@ -14,6 +19,7 @@
 import type { AtBlobStore } from "../../blob/AtBlobStore.js";
 import { HandleResolutionReader, isValidDid } from "../../identity/HandleResolutionReader.js";
 import { XrpcErrors } from "../middleware/XrpcErrorMapper.js";
+import { sha256HexFromRawBlobCid } from "../../blob/BlobCid.js";
 
 export interface SyncGetBlobRouteDeps {
   blobStore: AtBlobStore;
@@ -42,7 +48,7 @@ export class SyncGetBlobRoute {
       throw XrpcErrors.invalidDid(trimmedDid);
     }
     if (!isValidCid(trimmedCid)) {
-      throw XrpcErrors.invalidRequest("cid parameter must be a non-empty CID string");
+      throw XrpcErrors.invalidRequest("cid parameter must be a CIDv1 raw sha2-256 blob CID");
     }
 
     const resolved = await this.deps.handleResolutionReader.resolveRepoInput(trimmedDid);
@@ -50,19 +56,21 @@ export class SyncGetBlobRoute {
       throw XrpcErrors.repoNotFound(trimmedDid);
     }
 
-    const bytes = await this.deps.blobStore.getBlob(resolved.did, trimmedCid);
     const metadata = await this.deps.blobStore.getBlobMetadata(resolved.did, trimmedCid);
+    const bytes = metadata ? await this.deps.blobStore.getBlob(resolved.did, trimmedCid) : null;
     if (!bytes || !metadata) {
-      throw XrpcErrors.recordNotFound(`blob:${trimmedCid}`);
+      throw XrpcErrors.blobNotFound(trimmedCid);
     }
 
     return {
       headers: {
-        "Content-Type": metadata.mimeType,
-        "Content-Length": String(metadata.size),
+        "Content-Type": metadata.mimeType || "application/octet-stream",
+        "Content-Length": String(bytes.byteLength),
         "Cache-Control": "public, max-age=31536000, immutable",
         ETag: `"${metadata.cid}"`,
-        "Content-Disposition": "inline",
+        "Content-Disposition": `attachment; filename="${metadata.cid}"`,
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "X-Content-Type-Options": "nosniff",
       },
       body: bytes,
     };
@@ -70,5 +78,5 @@ export class SyncGetBlobRoute {
 }
 
 function isValidCid(cid: string): boolean {
-  return /^[a-z0-9]+$/i.test(cid);
+  return sha256HexFromRawBlobCid(cid) !== null;
 }

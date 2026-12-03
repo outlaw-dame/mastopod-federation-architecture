@@ -10,6 +10,7 @@ import { initRedis, redis } from '../queue/redisClient';
 import { sanitizeOptionalText } from '../ingest/sanitizeMetadata';
 import { logger } from '../logger';
 import { handleLocalMediaDelivery } from './localMediaDelivery';
+import { handleInternalBlobs } from './internalBlobs';
 import { appendVaryHeader, resolveLocale, t, type Locale } from './i18n';
 
 const bodySchema = z.object({
@@ -100,6 +101,10 @@ const server = createServer(async (request, response) => {
     const locale = resolveLocale(request.headers['accept-language']);
 
     if (await handleLocalMediaDelivery(request, response)) {
+      return;
+    }
+
+    if (await handleInternalBlobs(request, response)) {
       return;
     }
 

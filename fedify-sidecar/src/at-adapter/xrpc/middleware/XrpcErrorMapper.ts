@@ -24,6 +24,7 @@ export type XrpcErrorName =
   | 'NotFound'
   | 'RepoNotFound'
   | 'RecordNotFound'
+  | 'BlobNotFound'
   | 'HandleNotFound'
   | 'InvalidDid'
   | 'InvalidHandle'
@@ -69,6 +70,7 @@ export const XrpcErrors = {
   invalidRkey: (rkey: string) => new XrpcError(400, 'InvalidRkey', `Invalid rkey: ${rkey}`),
   repoNotFound: (did: string) => new XrpcError(404, 'RepoNotFound', `Repo not found: ${did}`),
   recordNotFound: (uri: string) => new XrpcError(404, 'RecordNotFound', `Record not found: ${uri}`),
+  blobNotFound: (cid: string) => new XrpcError(404, 'BlobNotFound', `Blob not found: ${cid}`),
   handleNotFound: (handle: string) => new XrpcError(404, 'HandleNotFound', `Handle not found: ${handle}`),
   repoDeactivated: (did: string) => new XrpcError(400, 'RepoDeactivated', `Repo is deactivated: ${did}`),
   repoTakendown: (did: string) => new XrpcError(400, 'RepoTakendown', `Repo is taken down: ${did}`),
