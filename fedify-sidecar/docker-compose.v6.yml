@@ -112,6 +112,10 @@ services:
       ACTIVITYPODS_URL: 'http://activitypods:3000'
       ACTIVITYPODS_TOKEN: '${ACTIVITYPODS_TOKEN}'
 
+      # ATProto (Bluesky app) sessions; required while ENABLE_XRPC_SERVER is on.
+      AT_SESSION_SECRET: '${AT_SESSION_SECRET}'
+      EXTERNAL_AT_SESSION_KEY_HEX: '${EXTERNAL_AT_SESSION_KEY_HEX}'
+
       REDIS_URL: 'redis://redis:6379'
       MAX_CONCURRENT_PER_DOMAIN: '5'
       IDEMPOTENCY_TTL_MS: '86400000'

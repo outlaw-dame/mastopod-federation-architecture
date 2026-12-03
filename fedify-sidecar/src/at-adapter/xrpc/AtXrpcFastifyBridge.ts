@@ -232,6 +232,16 @@ export function registerAtXrpcRoutes(
           });
         }
 
+        // A verified OAuth token whose scope grants no PDS access must be
+        // refused here, never retried as a password-session token.
+        if (oauthResult.errorCode === 'insufficient_scope') {
+          reply.header('WWW-Authenticate', 'DPoP error="insufficient_scope"');
+          return reply.status(403).send({
+            error: 'InsufficientScope',
+            message: 'Access token scope does not grant this PDS operation',
+          });
+        }
+
         if (oauthResult.session) {
           sessionCtx = oauthResult.session;
         }
