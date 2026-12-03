@@ -31,8 +31,17 @@ export class AtprotoAttachmentMediaResolver implements AttachmentMediaResolver {
     // Canonical media first: when the attachment names its asset by SHA-256
     // (digestMultibase), the media pipeline already holds the processed bytes
     // ActivityPub publishes, so ATProto gets the same bytes without a fetch.
+    // The digest is the attachment's own claim, so it is used only when the
+    // pipeline confirms that asset is the one at the attachment's URL;
+    // otherwise any known hash (say, a followers-only image) could be named
+    // and published as a public blob. Unconfirmed, the URL's bytes are used.
     const sha256 = attachmentSha256(attachment);
-    if (sha256 && attachment.mediaType.includes("/") && !attachment.mediaType.endsWith("/*")) {
+    if (
+      sha256
+      && attachment.mediaType.includes("/")
+      && !attachment.mediaType.endsWith("/*")
+      && (await this.assetIsAtAttachmentUrl(did, sha256, attachment))
+    ) {
       try {
         return await this.blobUploadService.ensureRendition({ did, profile, sha256, mimeType: attachment.mediaType });
       } catch (error) {
@@ -84,6 +93,36 @@ export class AtprotoAttachmentMediaResolver implements AttachmentMediaResolver {
       mimeType: resolved.mimeType,
       bytes: resolved.bytes,
     });
+  }
+
+  /** Whether the media store holds the asset under this hash at the attachment's own URL. */
+  private async assetIsAtAttachmentUrl(did: string, sha256: string, attachment: AtAttachmentMediaHint): Promise<boolean> {
+    if (!attachment.url || !this.blobUploadService.canonicalAssetUrl) return false;
+    try {
+      const assetUrl = await this.blobUploadService.canonicalAssetUrl(sha256, attachment.mediaType);
+      if (assetUrl && sameUrl(assetUrl, attachment.url)) return true;
+      this.logger?.warn("Attachment digest does not name the asset at its URL; resolving the attachment by URL", {
+        did,
+        attachmentId: attachment.attachmentId,
+        attachmentUrl: attachment.url,
+      });
+      return false;
+    } catch (error) {
+      this.logger?.warn("Canonical media asset lookup failed; resolving the attachment by URL", {
+        did,
+        attachmentId: attachment.attachmentId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return false;
+    }
+  }
+}
+
+function sameUrl(a: string, b: string): boolean {
+  try {
+    return new URL(a).href === new URL(b).href;
+  } catch {
+    return false;
   }
 }
 

@@ -8,6 +8,7 @@ import type { AtBlobRef, AtBlobRenditionProfile, AtBlobStore } from './AtBlobSto
 import type { BlobReferenceMapper } from './BlobReferenceMapper.js';
 import type { AtBlobLifecycle } from './AtBlobLifecycle.js';
 import { AT_BLOB_LIMITS, mimeAccepted, type BlobConstraint } from './AtBlobConstraints.js';
+import { rawBlobCidFromSha256Hex } from './BlobCid.js';
 
 export interface AtBlobUploadService {
   ensureBlob(input: {
@@ -36,6 +37,11 @@ export interface AtBlobUploadService {
     bytes?: Uint8Array;
     sha256?: string;
   }): Promise<AtBlobRef>;
+  /**
+   * The public URL of the canonical media asset stored under this SHA-256,
+   * or null when the store has no such asset or cannot say (no pipeline).
+   */
+  canonicalAssetUrl?(sha256: string, mimeType: string): Promise<string | null>;
 }
 
 /**
@@ -121,6 +127,11 @@ export class DefaultAtBlobUploadService implements AtBlobUploadService {
       throw new AtMediaDoesNotFitError(input.profile, input.mimeType, input.bytes.byteLength, limit);
     }
     return this.ensureBlob({ did: input.did, mediaId: input.sha256 ?? 'inline', mimeType: input.mimeType, bytes: input.bytes });
+  }
+
+  async canonicalAssetUrl(sha256: string, mimeType: string): Promise<string | null> {
+    if (!this.blobStore.publicUrl || !/^[0-9a-f]{64}$/.test(sha256)) return null;
+    return this.blobStore.publicUrl(rawBlobCidFromSha256Hex(sha256), mimeType);
   }
 
   async ensureImageBlob(input: {
