@@ -1,3 +1,4 @@
+import { attachmentBlobCid } from "../canonical/CanonicalMedia.js";
 import { createHash } from "node:crypto";
 import type { AtAccountResolver, AtSessionContext } from "../../at-adapter/auth/AtSessionTypes.js";
 import {
@@ -434,7 +435,11 @@ function selectPreferredAttachmentHintKind(
 }
 
 function toInlineBlobRef(attachment: AtAttachmentMediaHint): Record<string, unknown> | null {
-  if (!attachment.cid || attachment.byteSize == null || attachment.byteSize < 0) {
+  // Only a real ATProto blob CID may be copied into a record as-is. An IPFS CID
+  // (or a digest alone) names bytes we may not hold as a blob, so those go
+  // through the attachment media resolver, which stores the blob first.
+  const blobCid = attachmentBlobCid(attachment);
+  if (!blobCid || attachment.byteSize == null || attachment.byteSize < 0) {
     return null;
   }
   const mimeType = attachment.mediaType.trim();
@@ -444,7 +449,7 @@ function toInlineBlobRef(attachment: AtAttachmentMediaHint): Record<string, unkn
   return {
     $type: "blob",
     ref: {
-      $link: attachment.cid,
+      $link: blobCid,
     },
     mimeType,
     size: Math.floor(attachment.byteSize),

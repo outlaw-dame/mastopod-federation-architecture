@@ -140,7 +140,7 @@ describe("quote-post parity", () => {
                   alt: "Quoted render image",
                   image: {
                     $type: "blob",
-                    ref: { $link: "bafy-render-image" },
+                    ref: { $link: "bafkreigq7m56dq5oep72faxvcyjargitxl43ggtercglisojt3xvxre23y" },
                     mimeType: "image/jpeg",
                     size: 4096,
                   },
@@ -177,10 +177,7 @@ describe("quote-post parity", () => {
             expect.objectContaining({
               type: "Image",
               mediaType: "image/jpeg",
-              url: [
-                "https://cdn.example.com/did:plc:alice/bafy-render-image",
-                "ipfs://bafy-render-image",
-              ],
+              url: "https://cdn.example.com/did:plc:alice/bafkreigq7m56dq5oep72faxvcyjargitxl43ggtercglisojt3xvxre23y",
               name: "Quoted render image",
               width: 1600,
               height: 900,
@@ -262,7 +259,7 @@ describe("quote-post parity", () => {
     );
   });
 
-  it("projects AP quote plus image attachment to AT embed.recordWithMedia", async () => {
+  it("projects AP quote plus image attachment as a quote embed with a media hint for the gateway", async () => {
     const aliasStore = new InMemoryAtAliasStore();
     await aliasStore.put({
       canonicalRefId: "https://remote.example/notes/quoted-2",
@@ -321,33 +318,30 @@ describe("quote-post parity", () => {
     const postCommand = projected.commands.find((command) => command.collection === "app.bsky.feed.post");
     expect(postCommand?.record).toEqual(
       expect.objectContaining({
-        embed: expect.objectContaining({
-          $type: "app.bsky.embed.recordWithMedia",
+        // The ActivityPub `cid` is an IPFS CID, not an ATProto blob we hold, so
+        // it must not be copied into the record as a blob ref. The image goes
+        // to the write gateway as a hint, which stores the blob and then turns
+        // this quote embed into recordWithMedia.
+        embed: {
+          $type: "app.bsky.embed.record",
           record: {
             uri: "at://did:plc:bob/app.bsky.feed.post/3kquotedmedia",
             cid: "bafy-quoted-media",
           },
-          media: expect.objectContaining({
-            $type: "app.bsky.embed.images",
-            images: [
-              expect.objectContaining({
-                alt: "Quoted image alt",
-                image: expect.objectContaining({
-                  $type: "blob",
-                  ref: { $link: "bafy-local-image" },
-                  mimeType: "image/png",
-                  size: 2048,
-                }),
-                aspectRatio: {
-                  width: 1280,
-                  height: 720,
-                },
-              }),
-            ],
-          }),
-        }),
+        },
       }),
     );
+    expect(postCommand?.attachmentMediaHints).toEqual([
+      expect.objectContaining({
+        mediaType: "image/png",
+        url: "https://cdn.example.com/media/quote-image.png",
+        ipfsCid: "bafy-local-image",
+        blobCid: null,
+        alt: "Quoted image alt",
+        width: 1280,
+        height: 720,
+      }),
+    ]);
   });
 
   it("projects AP quote posts with media while warning that AT link previews cannot coexist with quote embeds", async () => {
@@ -424,18 +418,18 @@ describe("quote-post parity", () => {
     const postCommand = projected.commands.find((command) => command.collection === "app.bsky.feed.post");
     expect(postCommand?.record).toEqual(
       expect.objectContaining({
-        embed: expect.objectContaining({
-          $type: "app.bsky.embed.recordWithMedia",
+        embed: {
+          $type: "app.bsky.embed.record",
           record: {
             uri: "at://did:plc:bob/app.bsky.feed.post/3kquotedlink",
             cid: "bafy-quoted-link",
           },
-          media: expect.objectContaining({
-            $type: "app.bsky.embed.images",
-          }),
-        }),
+        },
       }),
     );
+    expect(postCommand?.attachmentMediaHints).toEqual([
+      expect.objectContaining({ ipfsCid: "bafy-quote-link-image", blobCid: null }),
+    ]);
     expect(postCommand?.linkPreviewThumbUrlHint).toBe("https://cdn.example.com/cards/quote-link.png");
   });
 

@@ -40,6 +40,10 @@ npm exec -- vitest run \
   src/at-adapter/external/ExternalAtSessionStore.test.ts \
   src/at-adapter/blob/tests/AtBlobStore.test.ts \
   src/protocol-bridge/tests/SyncGetBlobRoute.test.ts \
+  src/protocol-bridge/tests/CanonicalMediaIdentity.test.ts \
+  src/protocol-bridge/tests/ProtocolBridgeAltTextParity.test.ts \
+  src/protocol-bridge/tests/ProtocolBridgeQuoteParity.test.ts \
+  src/protocol-bridge/tests/ProtocolBridgeVideoParity.test.ts \
   src/at-adapter/oauth/OAuthRefreshTokenStore.scalability.test.ts \
   src/atproto/repo/AtprotoRepoRegistry.scalability.test.ts \
   src/atproto/repo/AtprotoRepoRegistry.collection-index.test.ts \

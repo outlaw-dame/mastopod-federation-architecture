@@ -154,14 +154,15 @@ export function buildProfileMediaDraft(
 export function deriveBridgeProfileMediaId(
   ownerStableId: string,
   role: CanonicalAttachmentRole,
-  attachment: Pick<CanonicalAttachment, "attachmentId" | "url" | "cid">,
+  attachment: Pick<CanonicalAttachment, "attachmentId" | "url" | "cid" | "blobCid" | "ipfsCid">,
 ): string {
   return createHash("sha256")
     .update(ownerStableId)
     .update(":")
     .update(role)
     .update(":")
-    .update(attachment.cid ?? "")
+    // Same input as before the cid split, so existing media ids stay stable.
+    .update(attachment.blobCid ?? attachment.ipfsCid ?? attachment.cid ?? "")
     .update(":")
     .update(attachment.url ?? "")
     .update(":")

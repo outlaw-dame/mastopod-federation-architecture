@@ -1,3 +1,5 @@
+import { isRawBlobCid } from "../../canonical/CanonicalMedia.js";
+import { sha256HexFromRawBlobCid } from "../../../at-adapter/blob/BlobCid.js";
 import { z } from "zod";
 import type { CanonicalIntent, CanonicalPostCreateIntent, CanonicalPostEditIntent } from "../../canonical/CanonicalIntent.js";
 import type { CanonicalProvenance } from "../../canonical/CanonicalEnvelope.js";
@@ -366,7 +368,7 @@ async function parseEmbedAttachments(
         attachmentId: `${objectUri}#attachment-${index + 1}`,
         mediaType,
         ...(url ? { url } : {}),
-        ...(cid ? { cid } : {}),
+        ...(cid && isRawBlobCid(cid) ? { blobCid: cid, sha256: sha256HexFromRawBlobCid(cid) } : {}),
         ...(byteSize != null ? { byteSize } : {}),
         ...(alt ? { alt } : {}),
         ...(width != null ? { width } : {}),
