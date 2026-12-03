@@ -187,7 +187,11 @@ ATProto uploadBlob ─────┘   (sniff, cap, strip,     └─> ATProto:
 - Thumbnails/derivatives for ATProto-origin media of accounts hosted here (today: original bytes only).
 - Streaming segments of evicted remote videos: the manifest is deleted, the segment prefix is left to
   bucket lifecycle rules.
-- CDN purge on takedown (the bucket object is moved; an edge cache may still hold it until it expires).
+- Takedown of a local account's ActivityPub media by content hash: it reaches the pipeline's remote
+  cache only. The pod still redirects readers to the processed copy and still serves the original
+  (see 7.2).
+- The pod's `/proxy` fetches remote servers from Tier 1, outside the sidecar's queueing, rate limits
+  and MRF. Scoping routing it through a Tier 2 signed-fetch endpoint is the next task.
 - `app.bsky.video.uploadVideo` / `getJobStatus` on top of the pipeline's video worker, as Bluesky and
   Blacksky do.
 - Animated GIF: the pipeline keeps the first frame; Bluesky and Blacksky turn GIFs into MP4 video.
@@ -259,3 +263,72 @@ known to be the account's. Revoking the decision calls `unblock-account`; files 
 the next view. A file whose account, URL or content was taken down while it was being fetched is
 dropped instead of cached.
 
+
+
+## 7. Hardening
+
+Each item below has a test that fails without the fix.
+
+### 7.1 Done
+
+- **SSRF.** Remote fetches use an undici dispatcher whose socket lookup refuses any non-public address,
+  so a name that resolves publicly for the first check and internally at connect time (DNS rebinding)
+  is refused. Ranges come from Node's `BlockList` (separate IPv4 and IPv6 lists: one list matches
+  IPv4 addresses against IPv6 rules and refuses everything). Single-label names are refused; unread
+  bodies are released.
+- **Types and decoders.** The bytes alone decide the type; a declared type is never trusted (SVG or
+  HTML labelled `image/*` was accepted by the fetch path and stored by the blob API). sharp's SVG,
+  TIFF, VIPS and raw loaders are blocked process-wide, every decode has a pixel limit, and the libvips
+  cache is bounded.
+- **ffmpeg.** Every input is limited to local files (`-protocol_whitelist file`), and every
+  ffmpeg/ffprobe run has a hard timeout and `SIGKILL` (`runFfmpeg` had none). The bundled ffmpeg 7
+  already refuses network segments in a local HLS playlist by default; the flag holds that for every
+  demuxer and build. Videos over `VIDEO_MAX_DURATION_SECONDS` (3600) or `VIDEO_MAX_PIXELS` (4K) are
+  refused before transcoding.
+- **Video metadata.** A public video whose metadata could not be removed is refused instead of being
+  stored raw; WebM is stripped too.
+- **Private objects.** `/media//private/...`, `%2Fprivate/...` and backslash spellings served private
+  originals without a signature (the storage layer normalised the key after the `private/` check).
+  Non-canonical keys now get 404.
+- **Routing.** `/media/proxy/` was shadowed by the generic `/media/*` handler and answered 404 in the
+  running server. Routes are in `handleMediaRoutes`, proxy first; the proxy test uses it.
+- **Takedowns.** Remote media is cached under the processed copy's hash; takedowns name the original's
+  hash (an ATProto blob CID is that hash). The original's hash is now recorded per source and both are
+  checked; a taken-down source stops before processing. Suspension covers all of an account's media
+  (6.5). Every removal of a public object can purge the CDN (`CDN_PURGE_URL`, `CDN_PURGE_TOKEN`,
+  Cloudflare purge-by-URL format), and takedown responses record whether it did.
+- **Serving headers.** Locally served media gets `content-security-policy: default-src 'none'; sandbox`
+  with `nosniff`. A pod file URL that answers differently per caller (owner: original; others:
+  processed copy) varies on `Authorization`, `Signature` and `Cookie`, and the owner's answer is
+  `private, no-cache`, so a shared cache cannot hand the owner's original to everyone.
+- **Signed links.** Proxy links bind the account to the URL in one signature; they do not expire, since
+  takedowns are checked on every serve. `MEDIA_PROXY_SECRET_PREVIOUS` verifies (never signs) during a
+  key rotation.
+- **Rate limits and queue.** Proxy misses wait in at most 64 requests; new fetches are admitted only
+  below half the fetch stream's trim threshold, so views cannot push local uploads out of the shared
+  queue, and within `REMOTE_MEDIA_FETCHES_PER_HOST_PER_MINUTE` (60) and
+  `REMOTE_MEDIA_FETCHES_PER_MINUTE` (600). A source that failed for good is not refetched for
+  `REMOTE_MEDIA_FAILURE_TTL_SECONDS` (3600).
+- **Races.** A takedown that lands mid-fetch drops the file. Removal of remote media and a local upload
+  of the same bytes (keys are content-addressed) coordinate through a pin and a per-hash lock
+  (`storage/assetGc.ts`); local accounts' ATProto blob keys are never deleted by remote removal.
+- **Pod.** Media nested past the walker's depth limit is removed (it was passed through when nothing
+  else needed linking).
+
+### 7.2 Left
+
+- **Local media takedown by hash** (see 5): needs the pod to check takedowns before serving or
+  redirecting a file, and the pipeline to quarantine local assets' public objects.
+- **Stream trimming.** Every stream is trimmed with `MAXLEN ~`, which can drop undelivered jobs.
+  Admission control protects the fetch stream from proxy floods; the general fix (delete on ack,
+  admission on length) belongs with the Redis/Valkey decision in #150/#154.
+- **Pod reads in Turtle or as streams** pass remote media URLs through unchanged; only JSON is
+  rewritten.
+- **Links without an account** (a post with no `attributedTo` or `actor`) are not covered by a
+  suspension unless the same source was also seen with an account.
+- **CDN edge for remote media that a local account also holds**: the objects stay (they are the local
+  account's), so a takedown of remote media relies on the proxy refusing it, not on removal.
+- **Signed-link lifetimes**: the pipeline accepts private links up to 7 days and pod file
+  capabilities up to 90 days, with no revocation when a post's audience changes.
+- **Retries and transient objects**: a video that fails processing leaves its transient source object
+  to bucket lifecycle rules.
