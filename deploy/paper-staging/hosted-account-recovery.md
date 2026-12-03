@@ -13,6 +13,9 @@ revocation and regrant. Use its browser flow and assertions as the starting poin
 The [staging provider profile](README.md#local-provider-browser-profile) supplies
 the HTTPS, PostgreSQL TLS and protected Fuseki baseline. Its provider is configured
 to refuse signup and it does not include a hosted PDS or app callback server.
+The [December 3 staging run](https://github.com/outlaw-dame/mastopod-federation-architecture/actions/runs/47176171438) passed both the provider and
+PostgreSQL TLS jobs, including HTTPS, protected Jena isolation and OIDC key
+continuity across restarts.
 
 On ActivityPods `0b8bef362c5145da9413745c09ddb821edb24faf`, the following
 disposable runs passed on December 3, 2026:
