@@ -38,6 +38,8 @@ before(async () => {
     INTERNAL_BEARER_TOKEN: TOKEN,
     MEDIA_PROXY_SECRET: 'proxy-secret-for-tests',
     MEDIA_PROXY_PUBLIC_BASE_URL: 'https://media.example',
+    MEDIA_PRIVATE_STORE: 'local',
+    MEDIA_URL_SIGNING_SECRET: 'media-url-signing-secret-for-tests-0123456789',
     REMOTE_MEDIA_WAIT_MS: '300',
     REDIS_URL: 'redis://127.0.0.1:6379'
   });
@@ -155,4 +157,43 @@ test('evicting remote media never deletes a local account blob of the same bytes
   } finally {
     await redis.sRem(LOCAL_BLOB_KEYS, key);
   }
+});
+
+test("taking down our own account's media pulls its public copies and is undone on revoke", async (t) => {
+  if (!redisUp) return t.skip('no local Redis');
+  const { saveAsset } = await import('../src/storage/assetStore.ts');
+  const { uploadToFilebase, headFilebaseObject } = await import('../src/storage/filebaseClient.ts');
+  const own = 'f'.repeat(64);
+  const keys = [`${own}.webp`, `${own}-thumb.webp`];
+  for (const key of keys) {
+    await uploadToFilebase({ key, body: Buffer.from(`RIFF....WEBPVP8 ${key}`), contentType: 'image/webp', objectClass: 'canonical-original' });
+  }
+  await saveAsset({
+    assetId: own, ownerId: 'https://pod.example/alice', ownerIds: ['https://pod.example/alice'], sha256: own,
+    mimeType: 'image/webp', size: 10, canonicalUrl: `https://media.example/${keys[0]}`, visibility: 'public',
+    variants: { original: `https://media.example/${keys[0]}`, thumbnail: `https://media.example/${keys[1]}` },
+    createdAt: new Date().toISOString()
+  });
+  const call = (action: string, body: unknown) =>
+    fetch(`${baseUrl}/internal/remote-media/${action}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then((response) => response.json() as Promise<Record<string, unknown>>);
+
+  await call('unblock', { sha256: own }); // a clean start if an earlier run stopped half way
+  assert.deepEqual(await call('status', { sha256: own }), { blocked: false });
+  const blocked = await call('block', { sha256: own, reason: 'MOD-42' });
+  assert.equal((blocked.local as { status: string } | undefined)?.status, 'quarantined', JSON.stringify(blocked));
+  for (const key of keys) {
+    assert.equal((await headFilebaseObject(key)).exists, false, `${key} left the public bucket`);
+    assert.equal((await headFilebaseObject(`private/quarantine/${key}`)).exists, true, `${key} kept for a revoke`);
+  }
+  assert.deepEqual(await call('status', { sha256: own }), { blocked: true });
+  assert.deepEqual(await call('status', { sourceUrl: 'https://pod.example/alice/data/files/a.png', sha256: own }), { blocked: true });
+
+  const revoked = await call('unblock', { sha256: own });
+  assert.equal(revoked.restored, 2);
+  for (const key of keys) assert.equal((await headFilebaseObject(key)).exists, true, `${key} restored`);
+  assert.deepEqual(await call('status', { sha256: own }), { blocked: false });
 });

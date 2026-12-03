@@ -11,6 +11,7 @@ import { objectKeyFromCanonicalMediaUrl } from '../storage/cdnUrlBuilder';
 import { deleteFromFilebase } from '../storage/filebaseClient';
 import { purgeCdnUrls } from '../storage/cdnPurge';
 import { LOCAL_BLOB_KEYS, withAssetGcLock, type AssetGcStore } from '../storage/assetGc';
+import { quarantineLocalAsset, restoreLocalAsset, type QuarantineRecordStore } from '../storage/assetQuarantine';
 import { RemoteMediaCache, type RemoteCacheStore, signRemoteProxyPath, verifyRemoteProxyPathWithRotation } from './remoteMediaCache';
 import { isInternalBearerAuthorized } from '../server/internalBlobs';
 
@@ -234,7 +235,7 @@ function send(response: ServerResponse, status: number, headers: Record<string, 
  */
 export async function handleRemoteMediaInternal(request: IncomingMessage, response: ServerResponse): Promise<boolean> {
   const url = new URL(request.url || '/', 'http://localhost');
-  const action = /^\/internal\/remote-media\/(links|block|unblock|block-account|unblock-account)$/.exec(url.pathname)?.[1];
+  const action = /^\/internal\/remote-media\/(links|block|unblock|block-account|unblock-account|status)$/.exec(url.pathname)?.[1];
   if (!action) return false;
   if (!isInternalBearerAuthorized(request.headers.authorization)) {
     sendJson(response, 401, { error: 'unauthorized' });
@@ -244,7 +245,8 @@ export async function handleRemoteMediaInternal(request: IncomingMessage, respon
     sendJson(response, 405, { error: 'method-not-allowed' });
     return true;
   }
-  if (!config.remoteMediaProxySecret || !config.remoteMediaProxyBaseUrl) {
+  // Only minting proxy links needs the proxy configured; takedowns never do.
+  if (action === 'links' && (!config.remoteMediaProxySecret || !config.remoteMediaProxyBaseUrl)) {
     sendJson(response, 409, { error: 'remote-media-proxy-disabled' });
     return true;
   }
@@ -319,18 +321,36 @@ export async function handleRemoteMediaInternal(request: IncomingMessage, respon
   }
   const remote = await remoteMediaCache();
   try {
+    if (action === 'status') {
+      // Asked by the pod before it serves or redirects to a file it holds.
+      if (!sourceUrl && !sha256) throw new Error('no-target');
+      const blocked = sourceUrl ? await remote.isBlocked(sourceUrl, sha256) : await remote.isBlockedHash(sha256!);
+      sendJson(response, 200, { blocked });
+      return true;
+    }
     if (action === 'block') {
       const reason = typeof body.reason === 'string' ? body.reason : 'takedown';
       await remote.block({ sourceUrl, sha256 }, reason, removeRemoteAssetIfUnowned);
-    } else {
-      await remote.unblock({ sourceUrl, sha256 });
+      // Media our own accounts posted: move the public copies out and purge the CDN.
+      // The block above already stops serving; a quarantine failure is reported, not fatal.
+      const local = sha256
+        ? await quarantineLocalAsset(redis as unknown as QuarantineRecordStore, sha256, isRemoteOwner).catch((error) => {
+            logger.error({ sha256, error: error instanceof Error ? error.message : String(error) }, 'takedown-quarantine-failed');
+            return { status: 'failed' as const };
+          })
+        : null;
+      sendJson(response, 200, { ok: true, ...(local ? { local } : {}) });
+      return true;
     }
-  } catch {
+    await remote.unblock({ sourceUrl, sha256 });
+    const restored = sha256 ? await restoreLocalAsset(redis as unknown as QuarantineRecordStore, sha256) : [];
+    sendJson(response, 200, { ok: true, restored: restored.length });
+    return true;
+  } catch (error) {
+    logger.warn({ action, error: error instanceof Error ? error.message : String(error) }, 'remote-media-takedown-failed');
     sendJson(response, 400, { error: 'invalid-target' });
     return true;
   }
-  sendJson(response, 200, { ok: true });
-  return true;
 }
 
 async function readJson(request: IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> {

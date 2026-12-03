@@ -187,6 +187,11 @@ export class RemoteMediaCache {
     return (await this.store.get(this.key('failed', remoteSourceId(sourceUrl)))) !== null;
   }
 
+  /** Taken down by content hash alone (no source URL known). */
+  async isBlockedHash(sha256: string): Promise<boolean> {
+    return (await this.store.get(this.key('blocked', 'sha', sha256))) !== null;
+  }
+
   /** Taken down by URL, by content hash (processed or original), or through a suspended account that posted it. */
   async isBlocked(sourceUrl: string, sha256?: string | null, account?: string | null): Promise<boolean> {
     const id = remoteSourceId(sourceUrl);

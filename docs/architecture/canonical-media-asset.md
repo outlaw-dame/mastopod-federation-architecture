@@ -187,9 +187,6 @@ ATProto uploadBlob ─────┘   (sniff, cap, strip,     └─> ATProto:
 - Thumbnails/derivatives for ATProto-origin media of accounts hosted here (today: original bytes only).
 - Streaming segments of evicted remote videos: the manifest is deleted, the segment prefix is left to
   bucket lifecycle rules.
-- Takedown of a local account's ActivityPub media by content hash: it reaches the pipeline's remote
-  cache only. The pod still redirects readers to the processed copy and still serves the original
-  (see 7.2).
 - The pod's `/proxy` fetches remote servers from Tier 1, outside the sidecar's queueing, rate limits
   and MRF. Scoping routing it through a Tier 2 signed-fetch endpoint is the next task.
 - `app.bsky.video.uploadVideo` / `getJobStatus` on top of the pipeline's video worker, as Bluesky and
@@ -263,6 +260,18 @@ known to be the account's. Revoking the decision calls `unblock-account`; files 
 the next view. A file whose account, URL or content was taken down while it was being fetched is
 dropped instead of cached.
 
+A takedown also covers media of accounts hosted here. When the hash names a local asset, the pipeline
+moves each of its public objects (original, processed copies, poster, segments) under
+`private/quarantine/` and purges them from the CDN; revoking the takedown moves them back. The record
+of what was moved (`media:takedown:quarantine:<sha256>`) is written before anything is deleted. The
+pod asks the pipeline (`POST /internal/remote-media/status`, cached 30 seconds) before it serves or
+redirects any pod file, and answers 410 to everyone, the owner included. If the pipeline cannot be
+reached, the pod serves the file (fail open, logged): the public copies are already pulled, so only the
+pod-held original stays reachable during the outage. Quarantine needs a private store
+(`MEDIA_PRIVATE_STORE`); without one the takedown is recorded, the pod still refuses the file, and the
+response says `no-private-store`. A takedown by URL alone blocks serving but moves no objects; take
+local media down by hash to pull its CDN copies.
+
 
 
 ## 7. Hardening
@@ -314,11 +323,13 @@ Each item below has a test that fails without the fix.
   (`storage/assetGc.ts`); local accounts' ATProto blob keys are never deleted by remote removal.
 - **Pod.** Media nested past the walker's depth limit is removed (it was passed through when nothing
   else needed linking).
+- **Local media takedowns.** A takedown by hash now reaches media of accounts hosted here: its public
+  objects are quarantined and purged from the CDN, restored on revoke, and the pod refuses the file
+  with 410 to everyone before any redirect (6.5). The fetch worker checks takedowns for local sources
+  too, so a taken-down file is not processed again.
 
 ### 7.2 Left
 
-- **Local media takedown by hash** (see 5): needs the pod to check takedowns before serving or
-  redirecting a file, and the pipeline to quarantine local assets' public objects.
 - **Stream trimming.** Every stream is trimmed with `MAXLEN ~`, which can drop undelivered jobs.
   Admission control protects the fetch stream from proxy floods; the general fix (delete on ack,
   admission on length) belongs with the Redis/Valkey decision in #150/#154.
@@ -326,6 +337,10 @@ Each item below has a test that fails without the fix.
   rewritten.
 - **Links without an account** (a post with no `attributedTo` or `actor`) are not covered by a
   suspension unless the same source was also seen with an account.
+- **Pod takedown check fails open** when the pipeline is unreachable, so a pod-held original can be
+  served during an outage (public copies are already pulled). Failing closed would block every pod
+  file whenever the pipeline is down.
+- **Takedowns by URL alone** of local media block serving but do not quarantine CDN objects.
 - **CDN edge for remote media that a local account also holds**: the objects stay (they are the local
   account's), so a takedown of remote media relies on the proxy refusing it, not on removal.
 - **Signed-link lifetimes**: the pipeline accepts private links up to 7 days and pod file

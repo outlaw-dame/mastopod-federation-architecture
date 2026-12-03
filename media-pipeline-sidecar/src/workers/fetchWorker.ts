@@ -124,16 +124,17 @@ runSecureWorker({
         serializedSignals = serializeSafetySignals(urlSignals, config.maxSignalPayloadBytes);
       }
 
-      // Remote media: remember the original bytes' hash (takedowns name it)
-      // and stop here if those bytes are taken down, before any processing.
-      if (isRemoteOwner(message.ownerId) && message.sourceUrl) {
+      // Remember the original bytes' hash for this source (takedowns may name
+      // it; ours and remote media alike) and stop here if those bytes are
+      // taken down, before any processing.
+      if (message.sourceUrl) {
         const originSha256 = await sha256File(path.join(scratchDir!, 'source.bin'));
         const remote = await remoteMediaCache();
         await remote.noteOrigin(message.sourceUrl, originSha256);
         if (await remote.isBlocked(message.sourceUrl, originSha256)) {
           throw new NonRetryableMediaPipelineError({
-            code: 'REMOTE_MEDIA_TAKEN_DOWN',
-            message: 'Remote media was taken down'
+            code: 'MEDIA_TAKEN_DOWN',
+            message: 'Media was taken down'
           });
         }
       }
