@@ -54,21 +54,29 @@ export class FeedMediaLinker {
     this.fetchImpl = deps.fetchImpl ?? fetch;
   }
 
-  /** Links for each post's media, in the same order. */
-  async link(posts: PublicContentMediaItem[][]): Promise<HydratedMediaLink[][]> {
-    const sources = await Promise.all(posts.map((items) => Promise.all(items.map((item) => this.source(item)))));
-    const remote = new Set<string>();
-    for (const list of sources) {
-      for (const source of list) if (source && !source.local && !this.cache.has(source.url)) remote.add(source.url);
-    }
-    if (remote.size > 0) await this.fetchProxyLinks([...remote]);
+  /**
+   * Links for each post's media, in the same order. `account` is the post's
+   * author (actor URI or DID): it is signed into remote links so suspending
+   * the account stops all of its media.
+   */
+  async link(posts: Array<{ items: PublicContentMediaItem[]; account?: string }>): Promise<HydratedMediaLink[][]> {
+    const sources = await Promise.all(posts.map((post) => Promise.all(post.items.map((item) => this.source(item)))));
+    const remote = new Map<string, { url: string; account?: string }>();
+    posts.forEach((post, postIndex) => {
+      for (const source of sources[postIndex]!) {
+        if (!source || source.local) continue;
+        const key = cacheKey(source.url, post.account);
+        if (!this.cache.has(key)) remote.set(key, { url: source.url, ...(post.account ? { account: post.account } : {}) });
+      }
+    });
+    if (remote.size > 0) await this.fetchProxyLinks([...remote.values()]);
 
-    return posts.map((items, postIndex) =>
-      items.flatMap((item, itemIndex) => {
+    return posts.map((post, postIndex) =>
+      post.items.flatMap((item, itemIndex) => {
         const source = sources[postIndex]![itemIndex];
         if (!source) return [];
         const local = source.local;
-        const url = local ? source.url : this.cache.get(source.url);
+        const url = local ? source.url : this.cache.get(cacheKey(source.url, post.account));
         if (!url) return [];
         const isImage = (item.mimeType ?? "").startsWith("image/");
         return [compact({
@@ -106,15 +114,15 @@ export class FeedMediaLinker {
     return origin !== null && this.localOrigins.has(origin);
   }
 
-  private async fetchProxyLinks(urls: string[]): Promise<void> {
+  private async fetchProxyLinks(entries: Array<{ url: string; account?: string }>): Promise<void> {
     if (!this.deps.pipelineBaseUrl || !this.deps.pipelineToken) return;
-    for (let start = 0; start < urls.length; start += 100) {
-      const batch = urls.slice(start, start + 100);
+    for (let start = 0; start < entries.length; start += 100) {
+      const batch = entries.slice(start, start + 100);
       try {
         const response = await this.fetchImpl(`${this.deps.pipelineBaseUrl.replace(/\/$/, "")}/internal/remote-media/links`, {
           method: "POST",
           headers: { authorization: `Bearer ${this.deps.pipelineToken}`, "content-type": "application/json" },
-          body: JSON.stringify({ urls: batch }),
+          body: JSON.stringify({ items: batch }),
           signal: AbortSignal.timeout(this.deps.timeoutMs ?? 2_000),
         });
         if (!response.ok) {
@@ -122,10 +130,10 @@ export class FeedMediaLinker {
           this.deps.logger?.warn({ status: response.status }, "remote media links unavailable; remote media left out of the feed");
           return;
         }
-        const body = (await response.json()) as { links?: Record<string, unknown> };
-        for (const source of batch) {
-          const link = body.links?.[source];
-          if (typeof link === "string" && /^https:\/\//.test(link)) this.remember(source, link);
+        const body = (await response.json()) as { items?: Array<{ url?: unknown; account?: unknown; link?: unknown }> };
+        for (const item of body.items ?? []) {
+          if (typeof item.url !== "string" || typeof item.link !== "string" || !/^https:\/\//.test(item.link)) continue;
+          this.remember(cacheKey(item.url, typeof item.account === "string" ? item.account : undefined), item.link);
         }
       } catch (error) {
         this.deps.logger?.warn(
@@ -145,6 +153,10 @@ export class FeedMediaLinker {
     }
     this.cache.set(source, link);
   }
+}
+
+function cacheKey(url: string, account?: string): string {
+  return account ? `${url}\n${account}` : url;
 }
 
 function originOf(value: string): string | null {

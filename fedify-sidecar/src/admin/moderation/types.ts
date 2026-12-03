@@ -175,6 +175,9 @@ export interface ModerationDecision {
   /** Whether com.atproto.admin.updateSubjectStatus was called (for suspend action) */
   atStatusUpdated: boolean;
 
+  /** Whether the account's cached media was stopped in the media pipeline (suspend action) */
+  accountMediaBlocked?: boolean;
+
   /** Whether the decision has been revoked */
   revoked: boolean;
 
@@ -470,6 +473,13 @@ export interface ModerationBridgeDeps {
     did: string;
     reason?: string;
   }): Promise<boolean>;
+
+  /**
+   * Optional: stop (reason set) or restore (reason null) all cached media of
+   * these accounts (actor URIs and DIDs) in the media pipeline. Used for
+   * suspensions.
+   */
+  setAccountMediaBlocked?(accounts: string[], reason: string | null): Promise<boolean>;
 
   /**
    * Resolve the AT DID for a given WebID (from identity binding store).

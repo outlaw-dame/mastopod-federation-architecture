@@ -35,7 +35,7 @@ export class SearchHydrator implements PodHydrator {
     }
 
     const hydrated: HydratedObject[] = [];
-    const hydratedMedia: PublicContentDocument["mediaItems"][] = [];
+    const hydratedMedia: Array<{ items: NonNullable<PublicContentDocument["mediaItems"]>; account?: string }> = [];
     const omitted: Array<{ id: string; reason: "not_found" | "invalid_request" }> = [];
 
     for (const item of input.items) {
@@ -57,11 +57,12 @@ export class SearchHydrator implements PodHydrator {
       }
 
       hydrated.push(hydratedItem);
-      hydratedMedia.push(doc.mediaItems);
+      const account = isSafeUrl(doc.author.apUri) ? doc.author.apUri : isSafeDid(doc.author.did) ? doc.author.did : undefined;
+      hydratedMedia.push({ items: doc.mediaItems ?? [], ...(account ? { account } : {}) });
     }
 
-    if (this.mediaLinker && hydratedMedia.some((items) => items && items.length > 0)) {
-      const links = await this.mediaLinker.link(hydratedMedia.map((items) => items ?? []));
+    if (this.mediaLinker && hydratedMedia.some((post) => post.items.length > 0)) {
+      const links = await this.mediaLinker.link(hydratedMedia);
       links.forEach((media, index) => {
         if (media.length > 0) hydrated[index] = { ...hydrated[index]!, media };
       });

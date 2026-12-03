@@ -135,10 +135,45 @@ test('URLs are keyed without their fragment and must be http(s) without credenti
 
 test('proxy links verify only with the key that signed them and the same URL', () => {
   const path = signRemoteProxyPath(URL_A, 'proxy-secret');
-  assert.equal(verifyRemoteProxyPath(path, 'proxy-secret'), URL_A);
+  assert.deepEqual(verifyRemoteProxyPath(path, 'proxy-secret'), { url: URL_A });
   assert.equal(verifyRemoteProxyPath(path, 'other-secret'), null);
   assert.equal(verifyRemoteProxyPath(path, ''), null);
   const [, , , sig] = path.split('/');
   const forged = `/media/proxy/${sig}/${Buffer.from(URL_B).toString('base64url')}`;
   assert.equal(verifyRemoteProxyPath(forged, 'proxy-secret'), null);
+});
+
+test('suspending an account drops its cached files and stops serving them, by any link', async () => {
+  const { cache, removed, remover } = setup();
+  const ACCOUNT = 'https://mastodon.example/users/bob';
+  await cache.linkAccount(URL_A, ACCOUNT);
+  await cache.record(URL_A, SHA, 'image/webp');
+  assert.equal(await cache.blockAccount(ACCOUNT, 'suspended', remover), 1);
+  assert.equal(await cache.lookup(URL_A), null);
+  assert.deepEqual(removed, [SHA]);
+  // Even a link that names no account is refused: the source is known to be the account's.
+  assert.equal(await cache.isBlocked(URL_A), true);
+  assert.equal(await cache.isBlocked(URL_B, null, ACCOUNT), true);
+  await cache.unblockAccount(ACCOUNT);
+  assert.equal(await cache.isBlocked(URL_A), false);
+});
+
+test('a file taken down while it was being fetched is dropped, not cached', async () => {
+  const { cache, removed, remover } = setup();
+  await cache.block({ sha256: SHA }, 'MOD-3', remover);
+  removed.length = 0;
+  await cache.record(URL_A, SHA, 'image/webp', remover);
+  assert.equal(await cache.lookup(URL_A), null);
+  assert.deepEqual(removed, [SHA]);
+});
+
+test('links carry the posting account, and the account cannot be swapped', () => {
+  const ATPROTO = 'did:plc:bobremote234567890abcdefg';
+  const path = signRemoteProxyPath(URL_A, 'proxy-secret', ATPROTO);
+  assert.deepEqual(verifyRemoteProxyPath(path, 'proxy-secret'), { url: URL_A, account: ATPROTO });
+  const parts = path.split('/');
+  parts[5] = Buffer.from('did:plc:someoneelse234567890abcd').toString('base64url');
+  assert.equal(verifyRemoteProxyPath(parts.join('/'), 'proxy-secret'), null);
+  // Dropping the account segment does not verify either.
+  assert.equal(verifyRemoteProxyPath(parts.slice(0, 5).join('/'), 'proxy-secret'), null);
 });

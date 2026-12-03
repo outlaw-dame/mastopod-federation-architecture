@@ -65,6 +65,21 @@ export function remoteSourceId(url: string): string {
   return createHash('sha256').update(normalizeRemoteUrl(url)).digest('hex');
 }
 
+/**
+ * A remote account: an ActivityPub actor URI or an ATProto DID. Media links
+ * carry the account that posted the media, so suspending the account can
+ * stop all of it at once.
+ */
+export function normalizeRemoteAccount(raw: string): string {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 2048) throw new Error('Invalid account');
+  if (/^did:[a-z]+:[A-Za-z0-9._:%-]+$/.test(raw)) return raw;
+  return normalizeRemoteUrl(raw);
+}
+
+export function remoteAccountId(account: string): string {
+  return createHash('sha256').update(normalizeRemoteAccount(account)).digest('hex');
+}
+
 export class RemoteMediaCache {
   private readonly prefix: string;
   private readonly retentionMs: number;
@@ -87,9 +102,18 @@ export class RemoteMediaCache {
     }
   }
 
-  /** Called when the pipeline has finished a remote file. */
-  async record(sourceUrl: string, sha256: string, mimeType: string): Promise<void> {
+  /**
+   * Called when the pipeline has finished a remote file. A file whose URL,
+   * content or account was taken down while it was being fetched is dropped
+   * instead of cached (the takedown may have landed mid-fetch).
+   */
+  async record(sourceUrl: string, sha256: string, mimeType: string, remover?: RemoteAssetRemover): Promise<void> {
     const id = remoteSourceId(sourceUrl);
+    if (await this.isBlocked(sourceUrl, sha256)) {
+      await this.store.del(this.key('fetching', id));
+      if (remover && (await this.store.sCard(this.key('sources', sha256))) === 0) await remover(sha256);
+      return;
+    }
     const entry: RemoteCacheEntry = { sourceUrl: normalizeRemoteUrl(sourceUrl), sha256, mimeType, cachedAt: new Date(this.now()).toISOString() };
     await this.store.set(this.key('src', id), JSON.stringify(entry));
     await this.store.sAdd(this.key('sources', sha256), id);
@@ -108,9 +132,38 @@ export class RemoteMediaCache {
     return result === 'OK';
   }
 
-  async isBlocked(sourceUrl: string, sha256?: string | null): Promise<boolean> {
-    if ((await this.store.get(this.key('blocked', 'url', remoteSourceId(sourceUrl)))) !== null) return true;
-    return sha256 ? (await this.store.get(this.key('blocked', 'sha', sha256))) !== null : false;
+  /** Taken down by URL, by content hash, or through a suspended account that posted it. */
+  async isBlocked(sourceUrl: string, sha256?: string | null, account?: string | null): Promise<boolean> {
+    const id = remoteSourceId(sourceUrl);
+    if ((await this.store.get(this.key('blocked', 'url', id))) !== null) return true;
+    if (sha256 && (await this.store.get(this.key('blocked', 'sha', sha256))) !== null) return true;
+    const accounts = new Set(await this.store.sMembers(this.key('source-accounts', id)));
+    if (account) accounts.add(remoteAccountId(account));
+    for (const accountId of accounts) {
+      if ((await this.store.get(this.key('blocked', 'account', accountId))) !== null) return true;
+    }
+    return false;
+  }
+
+  /** Remembers which account's post a source belongs to (from the proxy link). */
+  async linkAccount(sourceUrl: string, account: string): Promise<void> {
+    const id = remoteSourceId(sourceUrl);
+    const accountId = remoteAccountId(account);
+    await this.store.sAdd(this.key('account-sources', accountId), id);
+    await this.store.sAdd(this.key('source-accounts', id), accountId);
+  }
+
+  /** Suspension: every cached file of the account is dropped and none is served or fetched. */
+  async blockAccount(account: string, reason: string, remover: RemoteAssetRemover): Promise<number> {
+    const accountId = remoteAccountId(account);
+    await this.store.set(this.key('blocked', 'account', accountId), reason.slice(0, 256));
+    const ids = await this.store.sMembers(this.key('account-sources', accountId));
+    for (const id of ids) await this.drop(id, remover);
+    return ids.length;
+  }
+
+  async unblockAccount(account: string): Promise<void> {
+    await this.store.del(this.key('blocked', 'account', remoteAccountId(account)));
   }
 
   /**
@@ -170,30 +223,45 @@ export class RemoteMediaCache {
 }
 
 /**
- * Proxy links: /media/proxy/<sig>/<base64url(url)>. The signature stops the
- * proxy from being used to fetch arbitrary URLs; only links this deployment
- * signed (for media in posts readers here see) are accepted.
+ * Proxy links: /media/proxy/<sig>/<base64url(url)>[/<base64url(account)>].
+ * The signature (over the URL and, when present, the account) stops the
+ * proxy from being used to fetch arbitrary URLs and stops a link from being
+ * re-attributed to another account to dodge a suspension: only links this
+ * deployment signed are accepted.
  */
-export function signRemoteProxyPath(sourceUrl: string, secret: string): string {
-  const url = normalizeRemoteUrl(sourceUrl);
-  return `/media/proxy/${proxySignature(url, secret)}/${Buffer.from(url, 'utf-8').toString('base64url')}`;
+export interface VerifiedProxyLink {
+  url: string;
+  account?: string;
 }
 
-export function verifyRemoteProxyPath(pathname: string, secret: string): string | null {
+export function signRemoteProxyPath(sourceUrl: string, secret: string, account?: string): string {
+  const url = normalizeRemoteUrl(sourceUrl);
+  const encodedUrl = Buffer.from(url, 'utf-8').toString('base64url');
+  if (!account) return `/media/proxy/${proxySignature(url, undefined, secret)}/${encodedUrl}`;
+  const normalizedAccount = normalizeRemoteAccount(account);
+  return `/media/proxy/${proxySignature(url, normalizedAccount, secret)}/${encodedUrl}/${Buffer.from(normalizedAccount, 'utf-8').toString('base64url')}`;
+}
+
+export function verifyRemoteProxyPath(pathname: string, secret: string): VerifiedProxyLink | null {
   if (!secret) return null;
-  const match = /^\/media\/proxy\/([A-Za-z0-9_-]{43})\/([A-Za-z0-9_-]{1,4096})$/.exec(pathname);
+  const match = /^\/media\/proxy\/([A-Za-z0-9_-]{43})\/([A-Za-z0-9_-]{1,4096})(?:\/([A-Za-z0-9_-]{1,4096}))?$/.exec(pathname);
   if (!match) return null;
   let url: string;
+  let account: string | undefined;
   try {
     url = normalizeRemoteUrl(Buffer.from(match[2], 'base64url').toString('utf-8'));
+    if (match[3] !== undefined) account = normalizeRemoteAccount(Buffer.from(match[3], 'base64url').toString('utf-8'));
   } catch {
     return null;
   }
-  const expected = Buffer.from(proxySignature(url, secret));
+  const expected = Buffer.from(proxySignature(url, account, secret));
   const provided = Buffer.from(match[1]);
-  return expected.length === provided.length && timingSafeEqual(expected, provided) ? url : null;
+  if (expected.length !== provided.length || !timingSafeEqual(expected, provided)) return null;
+  return account ? { url, account } : { url };
 }
 
-function proxySignature(url: string, secret: string): string {
-  return createHmac('sha256', secret).update('media-proxy:v1:').update(url).digest('base64url');
+function proxySignature(url: string, account: string | undefined, secret: string): string {
+  const mac = createHmac('sha256', secret);
+  if (account === undefined) return mac.update('media-proxy:v1:').update(url).digest('base64url');
+  return mac.update('media-proxy:v2:').update(url).update('\n').update(account).digest('base64url');
 }

@@ -181,6 +181,29 @@ export async function registerModerationBridgeIntegration(options: RegisterOptio
         headers: new Headers(headerPairs),
       });
     },
+    setAccountMediaBlocked:
+      options.mediaTakedowns?.pipelineBaseUrl && options.mediaTakedowns.pipelineToken
+        ? async (accounts: string[], reason: string | null): Promise<boolean> => {
+            const action = reason ? "block-account" : "unblock-account";
+            const response = await fetch(
+              `${options.mediaTakedowns!.pipelineBaseUrl!.replace(/\/$/, "")}/internal/remote-media/${action}`,
+              {
+                method: "POST",
+                headers: {
+                  authorization: `Bearer ${options.mediaTakedowns!.pipelineToken}`,
+                  "content-type": "application/json",
+                },
+                body: JSON.stringify({ accounts, ...(reason ? { reason } : {}) }),
+                signal: AbortSignal.timeout(5_000),
+              },
+            );
+            await response.arrayBuffer().catch(() => undefined);
+            if (!response.ok) {
+              options.logger.warn({ status: response.status, action }, "Media pipeline account media update failed");
+            }
+            return response.ok;
+          }
+        : undefined,
     updateAtSubjectStatus: options.atAdminXrpcBaseUrl && options.atAdminBearerToken
       ? async ({ did, reason }: { did: string; reason?: string }): Promise<boolean> => {
           const endpoint = `${options.atAdminXrpcBaseUrl!.replace(/\/$/, "")}/xrpc/com.atproto.admin.updateSubjectStatus`;

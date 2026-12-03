@@ -112,3 +112,21 @@ test('a takedown wins over the cache, and links need the internal token', async 
   const noToken = await fetch(`${baseUrl}/internal/remote-media/links`, { method: 'POST', body: '{"urls":[]}' });
   assert.equal(noToken.status, 401);
 });
+
+test('suspending the posting account stops its media through its links, and unsuspending restores it', async (t) => {
+  if (!redisUp) return t.skip('no local Redis');
+  const ACCOUNT = 'https://mastodon.example/users/carol';
+  const OTHER_SOURCE = 'https://mastodon.example/media/remote-proxy-account-test.jpg';
+  const post = (path: string, body: unknown) => fetch(`${baseUrl}${path}`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  const linked = await (await post('/internal/remote-media/links', { items: [{ url: OTHER_SOURCE, account: ACCOUNT }] })).json() as { items: Array<{ link: string }> };
+  const path = new URL(linked.items[0].link).pathname;
+  assert.equal((await post('/internal/remote-media/block-account', { accounts: [ACCOUNT], reason: 'suspended' })).status, 200);
+  assert.equal((await fetch(`${baseUrl}${path}`, { redirect: 'manual' })).status, 410);
+  assert.equal((await post('/internal/remote-media/unblock-account', { accounts: [ACCOUNT] })).status, 200);
+  // Not cached and not fetchable here (no workers): 503, but no longer refused.
+  assert.equal((await fetch(`${baseUrl}${path}`, { redirect: 'manual' })).status, 503);
+});

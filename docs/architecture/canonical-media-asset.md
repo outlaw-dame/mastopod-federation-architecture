@@ -183,7 +183,6 @@ ATProto uploadBlob ─────┘   (sniff, cap, strip,     └─> ATProto:
 
 ## 5. Follow-ups, not in these PRs
 
-- Suspending a remote account does not yet take down its media; each file is taken down on its own.
 - Prefetch remote media when a post arrives for a local reader, so first views do not wait.
 - Thumbnails/derivatives for ATProto-origin media of accounts hosted here (today: original bytes only).
 - Streaming segments of evicted remote videos: the manifest is deleted, the segment prefix is left to
@@ -250,4 +249,13 @@ content hash or ATProto DID + blob CID; `GET` lists takedowns and `POST .../<id>
 The pipeline blocks the URL and/or hash (an ATProto blob by the SHA-256 in its CID), which drops the
 cached copy at once and stops serving it to feed and pod readers. A blob of an account hosted here is
 also taken down on this PDS. Each takedown is recorded with what it changed, before and after each step.
+
+Suspending a remote account takes down all of its cached media. Every proxy link carries the account
+that posted the media (`/media/proxy/<sig>/<url>/<account>`, the signature covering both, so a link
+cannot be re-attributed or stripped of its account to dodge a suspension). The pipeline remembers
+which account each source came from; a suspension decision calls `block-account`, which drops every
+cached file of that account and refuses its links, including links that name no account for a source
+known to be the account's. Revoking the decision calls `unblock-account`; files are fetched again on
+the next view. A file whose account, URL or content was taken down while it was being fetched is
+dropped instead of cached.
 

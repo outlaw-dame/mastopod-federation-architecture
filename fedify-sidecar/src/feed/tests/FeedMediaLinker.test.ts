@@ -12,9 +12,12 @@ const REMOTE_DID = "did:plc:bobremote234567890abcdefg";
 
 function proxyFetch() {
   return vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
-    const { urls } = JSON.parse(String(init?.body)) as { urls: string[] };
-    const links = Object.fromEntries(urls.map((url) => [url, `https://media.example/media/proxy/sig/${Buffer.from(url).toString("base64url")}`]));
-    return new Response(JSON.stringify({ links }), { status: 200, headers: { "content-type": "application/json" } });
+    const { items } = JSON.parse(String(init?.body)) as { items: Array<{ url: string; account?: string }> };
+    const signed = items.map((item) => ({
+      ...item,
+      link: `https://media.example/media/proxy/sig/${Buffer.from(item.url).toString("base64url")}${item.account ? `/${Buffer.from(item.account).toString("base64url")}` : ""}`,
+    }));
+    return new Response(JSON.stringify({ items: signed }), { status: 200, headers: { "content-type": "application/json" } });
   });
 }
 
@@ -68,33 +71,35 @@ describe("feed media sources", () => {
 describe("FeedMediaLinker", () => {
   it("links our media directly and everyone else's through the proxy, for both protocols", async () => {
     const { linker: subject, fetchImpl } = linker();
-    const [post] = await subject.link([[
+    const [post] = await subject.link([{ account: REMOTE_DID, items: [
       { url: "https://pod.example/alice/data/file/photo.png", mimeType: "image/png" },
       { url: "https://mastodon.example/a.jpg", mimeType: "image/jpeg", alt: "A cat" },
       { atDid: LOCAL_DID, atCid: CID_A, mimeType: "image/webp" },
       { atDid: REMOTE_DID, atCid: CID_B, mimeType: "image/jpeg" },
-    ]]);
+    ] }]);
     expect(post).toHaveLength(4);
     expect(post![0]).toEqual({ url: "https://pod.example/alice/data/file/photo.png", mimeType: "image/png" });
     expect(post![1]!.url).toMatch(/^https:\/\/media\.example\/media\/proxy\//);
     expect(post![1]!.previewUrl).toBe(`${post![1]!.url}?variant=thumbnail`);
     expect(post![1]!.alt).toBe("A cat");
     expect(post![2]!.url).toBe(`https://cdn.example/${CID_A}.webp`);
-    const remoteBlob = Buffer.from(post![3]!.url.split("/").pop()!, "base64url").toString();
+    const segments = post![3]!.url.split("/");
+    const remoteBlob = Buffer.from(segments.at(-2)!, "base64url").toString();
+    expect(Buffer.from(segments.at(-1)!, "base64url").toString()).toBe(REMOTE_DID);
     expect(remoteBlob).toBe(`https://pds.remote.example/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(REMOTE_DID)}&cid=${CID_B}`);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
 
-    await subject.link([[{ url: "https://mastodon.example/a.jpg", mimeType: "image/jpeg" }]]);
+    await subject.link([{ account: REMOTE_DID, items: [{ url: "https://mastodon.example/a.jpg", mimeType: "image/jpeg" }] }]);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
   it("leaves remote media out rather than linking the remote server when links cannot be made", async () => {
     const failing = vi.fn(async () => new Response("down", { status: 503 }));
     const { linker: subject } = linker(failing as never);
-    const [post] = await subject.link([[
+    const [post] = await subject.link([{ items: [
       { url: "https://pod.example/alice/data/file/photo.png" },
       { url: "https://mastodon.example/a.jpg" },
-    ]]);
+    ] }]);
     expect(post).toEqual([{ url: "https://pod.example/alice/data/file/photo.png" }]);
   });
 

@@ -10,7 +10,7 @@ import { saveAsset } from '../storage/assetStore';
 import { sha256HexToDigestMultibase } from '../utils/digest';
 import { parsePlaybackVariants, parseStreamingManifests } from '../utils/playbackVariants';
 import { projectToActivityPubMedia } from '../projection/activitypubMedia';
-import { isRemoteOwner, remoteMediaCache } from '../remote/remoteMediaProxy';
+import { isRemoteOwner, remoteMediaCache, removeRemoteAssetIfUnowned } from '../remote/remoteMediaProxy';
 
 /**
  * MEDIA PIPELINE RULE:
@@ -81,7 +81,7 @@ async function persistAndPublish(messages: Array<Record<string, string>>): Promi
 async function recordRemoteSource(message: Record<string, string>, asset: CanonicalAsset): Promise<void> {
   if (!isRemoteOwner(message.ownerId) || !message.sourceUrl) return;
   const remote = await remoteMediaCache();
-  await remote.record(message.sourceUrl, asset.sha256, asset.mimeType);
+  await remote.record(message.sourceUrl, asset.sha256, asset.mimeType, removeRemoteAssetIfUnowned);
 }
 
 /**

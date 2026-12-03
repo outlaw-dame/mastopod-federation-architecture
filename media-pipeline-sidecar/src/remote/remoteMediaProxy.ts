@@ -28,6 +28,8 @@ import { isInternalBearerAuthorized } from '../server/internalBlobs';
  *   bad link    -> 404
  */
 export const REMOTE_OWNER_PREFIX = 'remote:';
+const MAX_WAITING_REQUESTS = 64;
+let waitingRequests = 0;
 
 let cache: RemoteMediaCache | null = null;
 
@@ -77,22 +79,30 @@ export async function handleRemoteMediaProxy(request: IncomingMessage, response:
     send(response, 405, { allow: 'GET, HEAD' });
     return true;
   }
-  const sourceUrl = verifyRemoteProxyPath(url.pathname, config.remoteMediaProxySecret);
-  if (!sourceUrl) {
+  const link = verifyRemoteProxyPath(url.pathname, config.remoteMediaProxySecret);
+  if (!link) {
     send(response, 404);
     return true;
   }
+  const sourceUrl = link.url;
   const variant = url.searchParams.get('variant');
   const remote = await remoteMediaCache();
+  if (link.account) await remote.linkAccount(sourceUrl, link.account);
 
   let entry = await remote.lookup(sourceUrl);
-  if (await remote.isBlocked(sourceUrl, entry?.sha256)) {
+  if (await remote.isBlocked(sourceUrl, entry?.sha256, link.account)) {
     send(response, 410);
     return true;
   }
 
   let asset = entry ? await loadAsset(entry.sha256) : null;
   if (!asset) {
+    // Each miss holds its request open while the pipeline fetches; past a
+    // bound, answer at once instead of piling up waiting requests.
+    if (waitingRequests >= MAX_WAITING_REQUESTS) {
+      send(response, 503, { 'retry-after': '5' });
+      return true;
+    }
     if (await remote.claimFetch(sourceUrl)) {
       await enqueue(MediaStreams.FETCH, {
         sourceUrl,
@@ -104,17 +114,22 @@ export async function handleRemoteMediaProxy(request: IncomingMessage, response:
         isSensitive: 'false'
       });
     }
-    const deadline = Date.now() + config.remoteMediaWaitMs;
-    while (!asset && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      entry = await remote.lookup(sourceUrl);
-      asset = entry ? await loadAsset(entry.sha256) : null;
+    waitingRequests += 1;
+    try {
+      const deadline = Date.now() + config.remoteMediaWaitMs;
+      while (!asset && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        entry = await remote.lookup(sourceUrl);
+        asset = entry ? await loadAsset(entry.sha256) : null;
+      }
+    } finally {
+      waitingRequests -= 1;
     }
     if (!asset) {
       send(response, 503, { 'retry-after': '5' });
       return true;
     }
-    if (await remote.isBlocked(sourceUrl, asset.sha256)) {
+    if (await remote.isBlocked(sourceUrl, asset.sha256, link.account)) {
       send(response, 410);
       return true;
     }
@@ -126,7 +141,8 @@ export async function handleRemoteMediaProxy(request: IncomingMessage, response:
     (variant === 'preview' && asset.variants.preview) ||
     asset.variants.original ||
     asset.canonicalUrl;
-  send(response, 302, { location: target, 'cache-control': 'public, max-age=3600' });
+  // Short: a takedown must stop the redirect quickly, even where it is cached.
+  send(response, 302, { location: target, 'cache-control': 'public, max-age=300' });
   return true;
 }
 
@@ -157,14 +173,17 @@ function send(response: ServerResponse, status: number, headers: Record<string, 
 
 /**
  * Internal API (bearer INTERNAL_BEARER_TOKEN):
- *   POST /internal/remote-media/links    {"urls": [...]} -> {"links": {url: proxyUrl}}
+ *   POST /internal/remote-media/links    {"items": [{"url", "account"?}]} or {"urls": [...]}
+ *                                        -> {"links": {url: proxyUrl}} or {"items": [{url, account?, link}]}
  *   POST /internal/remote-media/block    {"sourceUrl"?, "sha256"?, "reason"}
  *   POST /internal/remote-media/unblock  {"sourceUrl"?, "sha256"?}
+ *   POST /internal/remote-media/block-account    {"accounts": [...], "reason"}  (suspension)
+ *   POST /internal/remote-media/unblock-account  {"accounts": [...]}
  * Links are only made for http(s) URLs; the proxy key never leaves this service.
  */
 export async function handleRemoteMediaInternal(request: IncomingMessage, response: ServerResponse): Promise<boolean> {
   const url = new URL(request.url || '/', 'http://localhost');
-  const action = /^\/internal\/remote-media\/(links|block|unblock)$/.exec(url.pathname)?.[1];
+  const action = /^\/internal\/remote-media\/(links|block|unblock|block-account|unblock-account)$/.exec(url.pathname)?.[1];
   if (!action) return false;
   if (!isInternalBearerAuthorized(request.headers.authorization)) {
     sendJson(response, 401, { error: 'unauthorized' });
@@ -187,17 +206,57 @@ export async function handleRemoteMediaInternal(request: IncomingMessage, respon
   }
 
   if (action === 'links') {
-    const urls = Array.isArray(body.urls) ? body.urls.filter((value): value is string => typeof value === 'string').slice(0, 100) : [];
     const base = config.remoteMediaProxyBaseUrl.replace(/\/$/, '');
+    const sign = (source: string, account?: string): string | null => {
+      try {
+        return `${base}${signRemoteProxyPath(source, config.remoteMediaProxySecret, account)}`;
+      } catch {
+        return null; // not an http(s) URL, or not an account
+      }
+    };
+    if (Array.isArray(body.items)) {
+      const items = body.items.slice(0, 100).flatMap((item) => {
+        if (!item || typeof item !== 'object') return [];
+        const { url: source, account } = item as Record<string, unknown>;
+        if (typeof source !== 'string') return [];
+        const accountValue = typeof account === 'string' ? account : undefined;
+        const signed = sign(source, accountValue);
+        return signed ? [{ url: source, ...(accountValue ? { account: accountValue } : {}), link: signed }] : [];
+      });
+      sendJson(response, 200, { items });
+      return true;
+    }
+    const urls = Array.isArray(body.urls) ? body.urls.filter((value): value is string => typeof value === 'string').slice(0, 100) : [];
     const links: Record<string, string> = {};
     for (const source of urls) {
-      try {
-        links[source] = `${base}${signRemoteProxyPath(source, config.remoteMediaProxySecret)}`;
-      } catch {
-        // Not an http(s) URL: no link.
-      }
+      const signed = sign(source);
+      if (signed) links[source] = signed;
     }
     sendJson(response, 200, { links });
+    return true;
+  }
+
+  if (action === 'block-account' || action === 'unblock-account') {
+    const accounts = Array.isArray(body.accounts) ? body.accounts.filter((value): value is string => typeof value === 'string').slice(0, 10) : [];
+    if (accounts.length === 0) {
+      sendJson(response, 400, { error: 'accounts-required' });
+      return true;
+    }
+    const remote = await remoteMediaCache();
+    let dropped = 0;
+    try {
+      for (const account of accounts) {
+        if (action === 'block-account') {
+          dropped += await remote.blockAccount(account, typeof body.reason === 'string' ? body.reason : 'suspended', removeRemoteAssetIfUnowned);
+        } else {
+          await remote.unblockAccount(account);
+        }
+      }
+    } catch {
+      sendJson(response, 400, { error: 'invalid-account' });
+      return true;
+    }
+    sendJson(response, 200, { ok: true, ...(action === 'block-account' ? { dropped } : {}) });
     return true;
   }
 
