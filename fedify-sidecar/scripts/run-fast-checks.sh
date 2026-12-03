@@ -34,6 +34,8 @@ npm exec -- vitest run \
   src/delivery/tests/OutboxIntentWorker.test.ts \
   src/delivery/tests/RemoteSharedInboxCacheRetired.test.ts \
   src/delivery/tests/InboundPerRecipientDelivery.test.ts \
+  src/delivery/tests/ProviderInboxEventInbound.test.ts \
+  src/delivery/tests/RoutingManifest.test.ts \
   src/delivery/tests/StreamOriginAuthority.test.ts \
   src/security/tests/ActivityPubEgressPolicy.test.ts \
   src/security/tests/ActivityPubEgressPolicyPhase5Regression.test.ts \
