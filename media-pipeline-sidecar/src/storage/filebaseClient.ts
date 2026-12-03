@@ -1,4 +1,4 @@
-import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { Readable } from 'node:stream';
@@ -11,6 +11,7 @@ import {
   copyLocalObjectToPath,
   deleteLocalObject,
   headLocalObject,
+  listLocalObjectKeys,
   putLocalObject,
   readLocalObject
 } from './localObjectStore';
@@ -347,6 +348,29 @@ export async function deleteFromFilebase(key: string): Promise<void> {
     baseDelayMs: 400,
     maxDelayMs: 4000
   });
+}
+
+/**
+ * Keys under a directory prefix (`<prefix>/...`) in the store that holds that
+ * prefix, at most `limit`. Used to find every segment of a streaming set.
+ */
+export async function listFilebaseKeys(prefix: string, limit = 10_000): Promise<string[]> {
+  const base = prefix.replace(/\/+$/, '');
+  const target = targetForKey(`${base}/x`);
+  if (target.kind === 'local') return listLocalObjectKeys(base, limit);
+  const keys: string[] = [];
+  let token: string | undefined;
+  do {
+    const page = await retryAsync(() => target.client.send(new ListObjectsV2Command({
+      Bucket: target.bucket,
+      Prefix: `${base}/`,
+      ContinuationToken: token,
+      MaxKeys: Math.min(1000, limit - keys.length)
+    })), { retries: 3, baseDelayMs: 400, maxDelayMs: 4000 });
+    for (const item of page.Contents ?? []) if (item.Key) keys.push(item.Key);
+    token = page.IsTruncated ? page.NextContinuationToken : undefined;
+  } while (token && keys.length < limit);
+  return keys;
 }
 
 export async function headFilebaseObject(key: string): Promise<FilebaseObjectMetadata> {

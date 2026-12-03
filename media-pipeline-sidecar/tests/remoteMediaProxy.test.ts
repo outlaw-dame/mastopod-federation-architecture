@@ -197,3 +197,111 @@ test("taking down our own account's media pulls its public copies and is undone 
   for (const key of keys) assert.equal((await headFilebaseObject(key)).exists, true, `${key} restored`);
   assert.deepEqual(await call('status', { sha256: own }), { blocked: false });
 });
+
+test('a takedown of our own video pulls every streaming segment and restores each with its own cache class', async (t) => {
+  if (!redisUp) return t.skip('no local Redis');
+  const { saveAsset } = await import('../src/storage/assetStore.ts');
+  const { uploadToFilebase, headFilebaseObject } = await import('../src/storage/filebaseClient.ts');
+  const own = 'e'.repeat(64);
+  const manifest = `${own}/hls/master.m3u8`;
+  const variant = `${own}/hls/720p/index.m3u8`;
+  const segments = [0, 1, 2].map((n) => `${own}/hls/720p/segment-00${n}.ts`);
+  const poster = `${own}-preview.webp`;
+  await uploadToFilebase({ key: manifest, body: Buffer.from('#EXTM3U\n720p/index.m3u8\n'), contentType: 'application/vnd.apple.mpegurl', objectClass: 'streaming-manifest' });
+  await uploadToFilebase({ key: variant, body: Buffer.from('#EXTM3U\nsegment-000.ts\n'), contentType: 'application/vnd.apple.mpegurl', objectClass: 'streaming-manifest' });
+  for (const key of segments) await uploadToFilebase({ key, body: Buffer.from(key), contentType: 'video/mp2t', objectClass: 'streaming-segment' });
+  await uploadToFilebase({ key: poster, body: Buffer.from('RIFF....WEBPVP8 '), contentType: 'image/webp', objectClass: 'image-preview' });
+  await saveAsset({
+    assetId: own, ownerId: 'https://pod.example/alice', ownerIds: ['https://pod.example/alice'], sha256: own,
+    mimeType: 'video/mp4', size: 10, canonicalUrl: `https://media.example/${manifest}`, visibility: 'public',
+    variants: {
+      preview: `https://media.example/${poster}`,
+      streaming: [{
+        protocol: 'hls', url: `https://media.example/${manifest}`, mimeType: 'application/vnd.apple.mpegurl',
+        variants: [{ label: '720p', url: `https://media.example/${variant}`, mimeType: 'application/vnd.apple.mpegurl' }]
+      }]
+    },
+    createdAt: new Date().toISOString()
+  });
+  const call = (action: string, body: unknown) =>
+    fetch(`${baseUrl}/internal/remote-media/${action}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then((response) => response.json() as Promise<Record<string, unknown>>);
+
+  await call('unblock', { sha256: own });
+  const blocked = await call('block', { sha256: own, reason: 'MOD-43' });
+  const local = blocked.local as { status: string; keys: string[] };
+  assert.equal(local.status, 'quarantined');
+  for (const key of [manifest, variant, ...segments, poster]) {
+    assert.ok(local.keys.includes(key), `${key} recorded`);
+    assert.equal((await headFilebaseObject(key)).exists, false, `${key} left the public bucket`);
+  }
+
+  // A second takedown of the same bytes keeps them down when the first is revoked.
+  await call('block', { sha256: own, reason: 'MOD-44' });
+  const first = await call('unblock', { sha256: own, reason: 'MOD-43' });
+  assert.equal(first.lifted, false);
+  assert.equal((await headFilebaseObject(segments[0])).exists, false, 'still taken down by MOD-44');
+
+  const second = await call('unblock', { sha256: own, reason: 'MOD-44' });
+  assert.equal(second.lifted, true);
+  for (const key of [manifest, variant, ...segments, poster]) assert.equal((await headFilebaseObject(key)).exists, true, `${key} restored`);
+  const manifestHead = await headFilebaseObject(manifest);
+  assert.doesNotMatch(manifestHead.cacheControl ?? '', /immutable/, 'a restored manifest keeps its short cache');
+});
+
+test('without a private store a takedown deletes our public copies instead of leaving them up', async (t) => {
+  if (!redisUp) return t.skip('no local Redis');
+  const { reloadConfigFromEnv } = await import('../src/config/config.ts');
+  const { saveAsset } = await import('../src/storage/assetStore.ts');
+  const { uploadToFilebase, headFilebaseObject } = await import('../src/storage/filebaseClient.ts');
+  const own = 'd'.repeat(64);
+  const key = `${own}.webp`;
+  await uploadToFilebase({ key, body: Buffer.from('RIFF....WEBPVP8 x'), contentType: 'image/webp', objectClass: 'canonical-original' });
+  await saveAsset({
+    assetId: own, ownerId: 'https://pod.example/alice', ownerIds: ['https://pod.example/alice'], sha256: own,
+    mimeType: 'image/webp', size: 10, canonicalUrl: `https://media.example/${key}`, visibility: 'public',
+    variants: { original: `https://media.example/${key}` }, createdAt: new Date().toISOString()
+  });
+  const call = (action: string, body: unknown) =>
+    fetch(`${baseUrl}/internal/remote-media/${action}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then((response) => response.json() as Promise<Record<string, unknown>>);
+  await call('unblock', { sha256: own });
+  process.env.MEDIA_PRIVATE_STORE = 'none';
+  reloadConfigFromEnv();
+  try {
+    const blocked = await call('block', { sha256: own, reason: 'MOD-45' });
+    assert.equal((blocked.local as { status: string }).status, 'deleted');
+    assert.equal((await headFilebaseObject(key)).exists, false);
+  } finally {
+    process.env.MEDIA_PRIVATE_STORE = 'local';
+    reloadConfigFromEnv();
+    await call('unblock', { sha256: own });
+  }
+});
+
+test('processing refuses bytes whose processed hash was taken down, whatever source they came from', async (t) => {
+  if (!redisUp) return t.skip('no local Redis');
+  const { refuseTakenDownContent } = await import('../src/remote/contentTakedown.ts');
+  const { redis, initRedis } = await import('../src/queue/redisClient.ts');
+  await initRedis();
+  assert.ok(redis.isReady);
+  const processed = 'c'.repeat(64);
+  const call = (action: string, body: unknown) =>
+    fetch(`${baseUrl}/internal/remote-media/${action}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+  await call('unblock', { sha256: processed });
+  await refuseTakenDownContent(processed);
+  await call('block', { sha256: processed, reason: 'MOD-46' });
+  await assert.rejects(refuseTakenDownContent(processed), (error: { code?: string }) => error.code === 'MEDIA_TAKEN_DOWN');
+  await call('unblock', { sha256: processed, reason: 'MOD-46' });
+  await refuseTakenDownContent(processed);
+});

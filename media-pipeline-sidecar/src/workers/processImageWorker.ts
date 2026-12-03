@@ -16,6 +16,7 @@ import { deleteFromFilebase, downloadFromFilebaseToPath, uploadToFilebase } from
 import { pinAssetForWriteBestEffort, type AssetGcStore } from '../storage/assetGc';
 import { redis } from '../queue/redisClient';
 import { isRemoteOwner } from '../remote/remoteMediaProxy';
+import { refuseTakenDownContent } from '../remote/contentTakedown';
 import { cleanupWorkerScratchDir, createWorkerScratchDir } from '../utils/tempFiles';
 
 /**
@@ -45,6 +46,9 @@ runSecureWorker({
           : await processInlineImage(message.bytesBase64 || '');
       const blurPreview = await generateBlurPreview(processed.buffer);
       const fileHash = sha256(processed.buffer);
+      // A takedown can name the processed bytes (assets are keyed by them):
+      // never publish them again from a new source or upload.
+      await refuseTakenDownContent(fileHash);
       // Same bytes may be under removal as unviewed remote media: wait it out.
       if (!isRemoteOwner(message.ownerId)) await pinAssetForWriteBestEffort(redis as unknown as AssetGcStore, fileHash);
       const existingSignals = parseSafetySignals(message.signals);

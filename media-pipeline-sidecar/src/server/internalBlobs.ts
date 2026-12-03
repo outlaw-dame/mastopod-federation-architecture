@@ -98,10 +98,6 @@ async function effectiveMime(body: Buffer, declared: string): Promise<string | n
   return detected && isAllowedBlobMime(detected) ? detected : null;
 }
 
-function quarantineKey(sha256: string, mimeType: string): string {
-  return `private/quarantine/${blobObjectKey(sha256, mimeType)}`;
-}
-
 export function isInternalBearerAuthorized(authorizationHeader: string | undefined): boolean {
   if (!config.token || !authorizationHeader) return false;
   const expected = Buffer.from(`Bearer ${config.token}`);
@@ -190,6 +186,11 @@ export async function handleInternalBlobs(
         writeJson(response, 400, { error: 'digest-mismatch' });
         return true;
       }
+      // Taken-down bytes are never published again, whoever uploads them.
+      if (await isTakenDown(sha256)) {
+        writeJson(response, 410, { error: 'taken-down' });
+        return true;
+      }
       const mimeType = await effectiveMime(body, declared);
       if (!mimeType) {
         writeJson(response, 415, { error: 'unsupported-media-type' });
@@ -259,28 +260,31 @@ export async function handleInternalBlobs(
     }
 
     if ((action === 'quarantine' || action === 'unquarantine') && request.method === 'POST') {
-      if (config.mediaPrivateStore === 'none') {
-        writeJson(response, 409, { error: 'quarantine-store-unavailable' });
-        return true;
+      // An ATProto blob takedown is a takedown of these bytes: the same path as
+      // a moderation takedown by hash, held under its own reason so revoking
+      // one leaves the other in force.
+      const { takeDownContent, liftContentTakedown } = await import('../remote/contentTakedown');
+      if (action === 'quarantine') {
+        const result = await takeDownContent({ sha256 }, AT_BLOB_TAKEDOWN_REASON);
+        const blobs = result && 'keys' in result.blobs ? result.blobs : null;
+        if (result && !blobs) throw new Error('blob quarantine failed');
+        writeJson(response, 200, {
+          moved: (blobs?.keys.length ?? 0) > 0,
+          cdnPurge: blobs?.cdnPurge ?? 'not-configured',
+          ...(result ? { local: result.local } : {})
+        });
+      } else {
+        const { lifted, restored } = await liftContentTakedown({ sha256 }, AT_BLOB_TAKEDOWN_REASON);
+        writeJson(response, 200, { moved: restored > 0, cdnPurge: 'not-configured', lifted });
       }
-      const from = action === 'quarantine' ? key : quarantineKey(sha256, mimeType);
-      const to = action === 'quarantine' ? quarantineKey(sha256, mimeType) : key;
-      const head = await headFilebaseObject(from);
-      if (!head.exists) {
-        writeJson(response, 200, { moved: false });
-        return true;
-      }
-      const bytes = await downloadFromFilebase(from);
-      await uploadToFilebase({ key: to, body: bytes, contentType: mimeType, objectClass: 'canonical-original' });
-      await deleteFromFilebase(from);
-      // An edge cache may still hold the public object: purge it (on
-      // quarantine; on restore there is nothing stale to clear).
-      const cdnPurge = action === 'quarantine' ? await purgeCdnUrls([buildMediaObjectUrl(key)]) : 'not-configured';
-      writeJson(response, 200, { moved: true, cdnPurge });
       return true;
     }
 
     if (action === 'prepare' && request.method === 'POST') {
+      if (await isTakenDown(sha256)) {
+        writeJson(response, 410, { error: 'taken-down' });
+        return true;
+      }
       const head = await headFilebaseObject(key);
       if (!head.exists) {
         writeJson(response, 404, { error: 'not-found' });
@@ -297,6 +301,19 @@ export async function handleInternalBlobs(
     else response.destroy();
     return true;
   }
+}
+
+const AT_BLOB_TAKEDOWN_REASON = 'at-blob';
+
+async function isTakenDown(sha256: string): Promise<boolean> {
+  // The server connects Redis at start; never wait here for a connection,
+  // since the client retries forever (same as local blob key tracking).
+  if (!redis.isReady) {
+    logger.warn({ sha256 }, 'takedown-check-skipped-redis-not-ready');
+    return false;
+  }
+  const { isContentTakenDown } = await import('../remote/contentTakedown');
+  return isContentTakenDown(sha256);
 }
 
 function methodNotAllowed(response: ServerResponse<IncomingMessage>, allow: string): true {
@@ -321,10 +338,23 @@ async function prepareRendition(
     return;
   }
   try {
+    const sourceSha256 = createHash('sha256').update(source).digest('hex');
+    if (await isTakenDown(sourceSha256)) {
+      writeJson(response, 410, { error: 'taken-down' });
+      return;
+    }
     const rendition = await renderForAtproto(source, mimeType, profile);
     const sha256 = createHash('sha256').update(rendition.buffer).digest('hex');
+    if (await isTakenDown(sha256)) {
+      writeJson(response, 410, { error: 'taken-down' });
+      return;
+    }
+    const renditionKey = blobObjectKey(sha256, rendition.mimeType);
+    // The rendition key can equal a remote asset's canonical WebP: track it as
+    // a local blob so evicting that remote asset never deletes it.
+    await trackLocalBlobKey(sha256, renditionKey, 'add');
     const stored = await uploadToFilebase({
-      key: blobObjectKey(sha256, rendition.mimeType),
+      key: renditionKey,
       body: rendition.buffer,
       contentType: rendition.mimeType,
       objectClass: 'canonical-original'
@@ -335,7 +365,7 @@ async function prepareRendition(
       mimeType: rendition.mimeType,
       width: rendition.width,
       height: rendition.height,
-      sourceSha256: createHash('sha256').update(source).digest('hex'),
+      sourceSha256,
       key: stored.key,
       url: stored.url
     });

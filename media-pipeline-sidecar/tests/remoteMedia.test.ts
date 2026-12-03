@@ -26,7 +26,8 @@ class MemoryStore implements RemoteCacheStore {
   }
   async del(keys: string | string[]) {
     let removed = 0;
-    for (const key of Array.isArray(keys) ? keys : [keys]) if (this.values.delete(key)) removed += 1;
+    // Like Redis DEL: removes a key of any type.
+    for (const key of Array.isArray(keys) ? keys : [keys]) if (this.values.delete(key) || this.sets.delete(key)) removed += 1;
     return removed;
   }
   async zAdd(key: string, members: Array<{ score: number; value: string }>) {
@@ -228,4 +229,14 @@ test('during a key rotation, links signed with the previous key still verify; ot
   assert.deepEqual(verifyRemoteProxyPathWithRotation(fresh, ['new-secret', 'old-secret'])?.url, URL_A);
   assert.equal(verifyRemoteProxyPathWithRotation(old, ['new-secret']), null);
   assert.equal(verifyRemoteProxyPathWithRotation(signRemoteProxyPath(URL_A, 'other'), ['new-secret', 'old-secret']), null);
+});
+
+test('each takedown of the same bytes holds them until it is revoked', async () => {
+  const { cache, remover } = setup();
+  await cache.block({ sha256: SHA }, 'media-takedown:A', remover);
+  await cache.block({ sha256: SHA }, 'at-blob', remover);
+  assert.deepEqual(await cache.unblock({ sha256: SHA }, 'media-takedown:A'), { shaLifted: false });
+  assert.equal(await cache.isBlockedHash(SHA), true);
+  assert.deepEqual(await cache.unblock({ sha256: SHA }, 'at-blob'), { shaLifted: true });
+  assert.equal(await cache.isBlockedHash(SHA), false);
 });

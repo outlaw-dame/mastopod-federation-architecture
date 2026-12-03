@@ -239,6 +239,10 @@ export class RemoteMediaCache {
       if (entry) await this.drop(remoteSourceId(target.sourceUrl), remover);
     }
     if (target.sha256) {
+      // Several takedowns can name the same bytes (a moderation takedown by
+      // hash, an ATProto blob takedown); each adds its reason and the bytes
+      // stay blocked until every one is revoked.
+      await this.store.sAdd(this.key('blocked', 'sha-reasons', target.sha256), reason.slice(0, 256));
       await this.store.set(this.key('blocked', 'sha', target.sha256), reason.slice(0, 256));
       const ids = new Set([
         ...(await this.sourcesOf(target.sha256)),
@@ -248,9 +252,20 @@ export class RemoteMediaCache {
     }
   }
 
-  async unblock(target: { sourceUrl?: string; sha256?: string }): Promise<void> {
+  /**
+   * Lifts one takedown. With a reason, only that takedown's hold on the bytes
+   * is removed; without one (older callers), every hold is. Returns whether the
+   * hash is no longer blocked at all.
+   */
+  async unblock(target: { sourceUrl?: string; sha256?: string }, reason?: string): Promise<{ shaLifted: boolean }> {
     if (target.sourceUrl) await this.store.del(this.key('blocked', 'url', remoteSourceId(target.sourceUrl)));
-    if (target.sha256) await this.store.del(this.key('blocked', 'sha', target.sha256));
+    if (!target.sha256) return { shaLifted: false };
+    const reasonsKey = this.key('blocked', 'sha-reasons', target.sha256);
+    if (reason) await this.store.sRem(reasonsKey, reason.slice(0, 256));
+    else await this.store.del(reasonsKey);
+    if ((await this.store.sCard(reasonsKey)) > 0) return { shaLifted: false };
+    await this.store.del(this.key('blocked', 'sha', target.sha256));
+    return { shaLifted: true };
   }
 
   /** Drops sources not viewed within the retention period. Returns how many. */

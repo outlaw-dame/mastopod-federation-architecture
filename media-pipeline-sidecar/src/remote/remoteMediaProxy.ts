@@ -11,7 +11,6 @@ import { objectKeyFromCanonicalMediaUrl } from '../storage/cdnUrlBuilder';
 import { deleteFromFilebase } from '../storage/filebaseClient';
 import { purgeCdnUrls } from '../storage/cdnPurge';
 import { LOCAL_BLOB_KEYS, withAssetGcLock, type AssetGcStore } from '../storage/assetGc';
-import { quarantineLocalAsset, restoreLocalAsset, type QuarantineRecordStore } from '../storage/assetQuarantine';
 import { RemoteMediaCache, type RemoteCacheStore, signRemoteProxyPath, verifyRemoteProxyPathWithRotation } from './remoteMediaCache';
 import { isInternalBearerAuthorized } from '../server/internalBlobs';
 
@@ -328,23 +327,18 @@ export async function handleRemoteMediaInternal(request: IncomingMessage, respon
       sendJson(response, 200, { blocked });
       return true;
     }
+    const { takeDownContent, liftContentTakedown } = await import('./contentTakedown');
+    const reason = typeof body.reason === 'string' && body.reason.length > 0 ? body.reason : undefined;
     if (action === 'block') {
-      const reason = typeof body.reason === 'string' ? body.reason : 'takedown';
-      await remote.block({ sourceUrl, sha256 }, reason, removeRemoteAssetIfUnowned);
-      // Media our own accounts posted: move the public copies out and purge the CDN.
-      // The block above already stops serving; a quarantine failure is reported, not fatal.
-      const local = sha256
-        ? await quarantineLocalAsset(redis as unknown as QuarantineRecordStore, sha256, isRemoteOwner).catch((error) => {
-            logger.error({ sha256, error: error instanceof Error ? error.message : String(error) }, 'takedown-quarantine-failed');
-            return { status: 'failed' as const };
-          })
-        : null;
-      sendJson(response, 200, { ok: true, ...(local ? { local } : {}) });
+      // Blocks serving and ingest of the URL/hash and, for media our own
+      // accounts posted, moves the public copies out and purges the CDN.
+      const result = await takeDownContent({ sourceUrl, sha256 }, reason ?? 'takedown');
+      sendJson(response, 200, { ok: true, ...(result ? { local: result.local, blobs: result.blobs } : {}) });
       return true;
     }
-    await remote.unblock({ sourceUrl, sha256 });
-    const restored = sha256 ? await restoreLocalAsset(redis as unknown as QuarantineRecordStore, sha256) : [];
-    sendJson(response, 200, { ok: true, restored: restored.length });
+    // Lifts this takedown only; the bytes come back once no other takedown holds them.
+    const { lifted, restored } = await liftContentTakedown({ sourceUrl, sha256 }, reason);
+    sendJson(response, 200, { ok: true, lifted, restored });
     return true;
   } catch (error) {
     logger.warn({ action, error: error instanceof Error ? error.message : String(error) }, 'remote-media-takedown-failed');

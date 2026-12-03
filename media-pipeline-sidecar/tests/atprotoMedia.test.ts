@@ -12,6 +12,7 @@ import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createServer, type Server } from 'node:http';
+import { createConnection } from 'node:net';
 import sharp from 'sharp';
 
 const TOKEN = 'internal-token-for-tests';
@@ -33,6 +34,14 @@ const ffmpegSkip = (() => {
   }
 })();
 const sha = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+// Takedowns keep their state in Redis (CI runs a Redis service; locally they skip without one).
+const noRedis = new Promise<string | false>((resolve) => {
+  const socket = createConnection({ host: '127.0.0.1', port: 6379 }, () => {
+    socket.end();
+    resolve(false);
+  });
+  socket.on('error', () => resolve('no local Redis'));
+});
 
 before(async () => {
   tmpDir = await mkdtemp(path.join(os.tmpdir(), 'media-atproto-'));
@@ -53,13 +62,14 @@ before(async () => {
   image = await import('../src/processing/image.ts');
   assets = await import('../src/storage/assetStore.ts');
   const { handleInternalBlobs } = await import('../src/server/internalBlobs.ts');
+  const { handleMediaRoutes } = await import('../src/server/mediaRoutes.ts');
   server = createServer((req, res) => {
-    handleInternalBlobs(req, res).then((handled) => {
-      if (!handled) {
-        res.statusCode = 404;
-        res.end();
-      }
-    });
+    void (async () => {
+      if (await handleInternalBlobs(req, res)) return;
+      if (await handleMediaRoutes(req, res)) return;
+      res.statusCode = 404;
+      res.end();
+    })();
   });
   await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
   const address = server.address();
@@ -69,8 +79,21 @@ before(async () => {
 
 after(async () => {
   await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
+  const { redis } = await import('../src/queue/redisClient.ts');
+  if (redis.isOpen) await redis.quit().catch(() => undefined);
   await rm(tmpDir, { recursive: true, force: true });
 });
+
+/** Lifts any takedown a crashed earlier run left on these deterministic test images. */
+async function clearTakedowns(): Promise<void> {
+  for (const size of [28, 29, 31]) {
+    await fetch(`${baseUrl}/internal/remote-media/unblock`, {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ sha256: sha(await photo(size, size)) })
+    });
+  }
+}
 
 async function photo(width: number, height: number, options: { gps?: boolean; noise?: boolean; alpha?: boolean } = {}): Promise<Buffer> {
   const channels = options.alpha ? 4 : 3;
@@ -232,7 +255,10 @@ describe('internal blob API', () => {
     assert.equal(after.status, 404);
   });
 
-  test('quarantine moves the object out of the public bucket and back', async () => {
+  test('quarantine moves the object out of the public bucket and back', async (t) => {
+    const skip = await noRedis;
+    if (skip) return t.skip(skip);
+    await clearTakedowns();
     const bytes = await photo(28, 28);
     const digest = sha(bytes);
     await fetch(`${baseUrl}/internal/blobs/${digest}`, { method: 'PUT', headers: { ...auth, 'content-type': 'image/jpeg' }, body: bytes });
@@ -240,12 +266,70 @@ describe('internal blob API', () => {
     await stat(publicPath);
 
     const quarantined = await fetch(`${baseUrl}/internal/blobs/${digest}/quarantine?mimeType=image/jpeg`, { method: 'POST', headers: auth });
-    assert.deepEqual(await quarantined.json(), { moved: true, cdnPurge: 'not-configured' });
+    const quarantinedBody = await quarantined.json();
+    assert.equal(quarantinedBody.moved, true);
+    assert.equal(quarantinedBody.cdnPurge, 'not-configured');
     await assert.rejects(stat(publicPath));
     assert.equal((await fetch(`${baseUrl}/internal/blobs/${digest}?mimeType=image/jpeg`, { headers: auth })).status, 404);
 
     const restored = await fetch(`${baseUrl}/internal/blobs/${digest}/unquarantine?mimeType=image/jpeg`, { method: 'POST', headers: auth });
-    assert.deepEqual(await restored.json(), { moved: true, cdnPurge: 'not-configured' });
+    const restoredBody = await restored.json();
+    assert.equal(restoredBody.moved, true);
+    assert.equal(restoredBody.lifted, true);
+    await stat(publicPath);
+  });
+
+  test('taken-down bytes cannot be uploaded again, by anyone', async (t) => {
+    const skip = await noRedis;
+    if (skip) return t.skip(skip);
+    await clearTakedowns();
+    const bytes = await photo(29, 29);
+    const digest = sha(bytes);
+    const put = () =>
+      fetch(`${baseUrl}/internal/blobs/${digest}`, { method: 'PUT', headers: { ...auth, 'content-type': 'image/jpeg' }, body: bytes });
+    assert.equal((await put()).status, 200);
+    const publicPath = path.join(tmpDir, 'objects', 'objects', `${digest}.jpg`);
+    await fetch(`${baseUrl}/internal/blobs/${digest}/quarantine?mimeType=image/jpeg`, { method: 'POST', headers: auth });
+    await assert.rejects(stat(publicPath));
+
+    const again = await put();
+    assert.equal(again.status, 410);
+    assert.deepEqual(await again.json(), { error: 'taken-down' });
+    await assert.rejects(stat(publicPath), 'still out of the public bucket');
+
+    await fetch(`${baseUrl}/internal/blobs/${digest}/unquarantine?mimeType=image/jpeg`, { method: 'POST', headers: auth });
+    assert.equal((await put()).status, 200);
+  });
+
+  test('revoking one takedown of the same bytes leaves the other in force', async (t) => {
+    const skip = await noRedis;
+    if (skip) return t.skip(skip);
+    await clearTakedowns();
+    const bytes = await photo(31, 31);
+    const digest = sha(bytes);
+    await fetch(`${baseUrl}/internal/blobs/${digest}`, { method: 'PUT', headers: { ...auth, 'content-type': 'image/jpeg' }, body: bytes });
+    const publicPath = path.join(tmpDir, 'objects', 'objects', `${digest}.jpg`);
+    const moderation = (action: 'block' | 'unblock') =>
+      fetch(`${baseUrl}/internal/remote-media/${action}`, {
+        method: 'POST',
+        headers: { ...auth, 'content-type': 'application/json' },
+        body: JSON.stringify({ sha256: digest, reason: 'media-takedown:01J0000000000000000000000A' })
+      });
+
+    // A moderation takedown by hash also pulls the ATProto blob object.
+    assert.equal((await moderation('block')).status, 200);
+    await assert.rejects(stat(publicPath));
+    // An ATProto blob takedown of the same bytes.
+    await fetch(`${baseUrl}/internal/blobs/${digest}/quarantine?mimeType=image/jpeg`, { method: 'POST', headers: auth });
+
+    // Lifting the ATProto takedown leaves the moderation takedown in force.
+    const lifted = await (await fetch(`${baseUrl}/internal/blobs/${digest}/unquarantine?mimeType=image/jpeg`, { method: 'POST', headers: auth })).json();
+    assert.equal(lifted.lifted, false);
+    await assert.rejects(stat(publicPath), 'still taken down by the moderation takedown');
+
+    // Revoking the moderation takedown restores the object.
+    const revoked = await (await moderation('unblock')).json();
+    assert.equal(revoked.lifted, true);
     await stat(publicPath);
   });
 });
