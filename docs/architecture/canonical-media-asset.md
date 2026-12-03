@@ -1,0 +1,183 @@
+# Canonical media asset: ActivityPub and ATProto as equal projections
+
+Status: design, December 2026. Implemented in draft PRs #240 (this repo) and #330 (activity-pods).
+
+ActivityPods treats ActivityPub and ATProto as first-class, co-equal protocols: every account is on both
+networks, and posts are canonical intents projected to each (`fedify-sidecar/src/protocol-bridge/canonical/`).
+Media was the exception. A post's attachment carried whatever the origin protocol used (a pod URL, an
+ATProto blob CID, an IPFS CID in the same field), the other side re-fetched or hot-linked it, and the media
+pipeline only saw pod uploads. This document records how ATProto is meant to handle media (from primary
+sources), how Bluesky and Blacksky do it, how our three media sources are processed today, and the
+canonical model both protocols now project from.
+
+Sources are cited inline. "Verified" means read in source or run locally; "unconfirmed" means a source
+could not be reached on 2026-12-03.
+
+## 1. How ATProto intends media to work
+
+### 1.1 Blob identity
+
+- A blob is referenced by a CIDv1 with the `raw` codec (0x55) and a sha2-256 multihash. Size and CID are
+  deterministic and must match the bytes ([blob spec](https://atproto.com/specs/blob)).
+- A blob belongs to one account (DID). Records in that repo reference it with
+  `{"$type":"blob","ref":{"$link":<cid>},"mimeType","size"}`; several records may share one blob.
+
+### 1.2 Lifecycle
+
+| Stage | Spec | Bluesky reference PDS (`@atproto/pds` 0.6.2, verified) |
+| --- | --- | --- |
+| Upload | `com.atproto.repo.uploadBlob`; server may sniff the MIME type and should reject a size that differs from Content-Length; generic limits at upload, lexicon limits when the record is created | Streams through sha256, max-size and `file-type` sniffing; sniffed type wins over the declared one; default `PDS_BLOB_UPLOAD_LIMIT` 5 MB (`config/config.js`); rate limit 1,000 uploads/day per DID; bytes stored **as uploaded** under `tmp/<did>/<key>` (`actor-store/blob/transactor.js`) |
+| Temporary | Not downloadable or listed until a record references it | `blob` row with `tempKey`; `getBlob` only serves CIDs that have a `record_blob` row |
+| Referenced | Becomes public when a record referencing it is created; lexicon limits enforced then | `processWriteBlobs` checks the stored MIME type and size match the ref, then moves `tmp/` to the permanent key; strict lexicon validation (`@atproto/lex-schema` `BlobSchema`) enforces `accept` and `maxSize` |
+| Garbage collection | Unreferenced temporary blobs should be deleted, with "several hours of grace", one hour minimum | Not swept by the PDS itself; temp objects live under `tmp/` (left to store lifecycle rules) |
+| Record delete or update | Blob deleted when no other current record in that repo references it | `deleteDereferencedBlobs` drops `record_blob` rows, deletes unreferenced `blob` rows and their bytes |
+| Account deletion | Blobs deleted within a reasonable time | Best effort |
+| Account takedown or deactivation | Blobs must not be publicly accessible | `getBlob` returns `RepoTakendown` / `RepoDeactivated` unless owner or admin (`api/com/atproto/sync/util.js`) |
+| Blob takedown | Servers may make single blobs inaccessible | `admin.updateSubjectStatus` with a `repoBlobRef`; sets `takedownRef`, moves bytes to `quarantine/`, refuses re-upload of the same CID |
+| Migration | `sync.listBlobs`, `repo.listMissingBlobs`, re-upload after `importRepo` | Re-uploaded bytes must hash to the CID already referenced, so a PDS must store uploads byte-for-byte |
+
+### 1.3 Serving and processing
+
+- `getBlob` must send `Content-Security-Policy: default-src 'none'; sandbox` and `X-Content-Type-Options:
+  nosniff`; the reference also sends `Content-Disposition: attachment`. Browsers should get media from a CDN
+  or proxy, and "the PDS should not directly implement media resizing or transcoding" (blob spec).
+- Bluesky's image CDN is part of the AppView (`@atproto/bsky` 0.5.28, `image/`): URLs
+  `/<preset>/plain/<did>/<cid>@jpeg|webp`; it resolves the account's PDS from the DID document, fetches
+  `getBlob`, verifies the CID, refuses taken-down blobs and inactive accounts (`api/blob-resolver.js`), and
+  resizes with sharp. Sharp drops all metadata by default, so CDN output has no EXIF; the blob itself keeps
+  whatever the client uploaded. Presets in the open code: avatar 1000×1000, banner 3000×1000, feed images up
+  to 2000×2000.
+- EXIF and GPS: the spec notes GPS in EXIF and allows servers to refuse such uploads; it does not require
+  stripping. The Bluesky app re-encodes post images to JPEG ≤ 2,000,000 bytes before upload (canvas on web,
+  which drops EXIF; native behaviour unconfirmed) (`bluesky-social/social-app` `src/lib/api/index.ts`).
+- Video: clients upload to `video.bsky.app` (`app.bsky.video.uploadVideo`) with a service token; the
+  service transcodes, then uploads the processed MP4 to the user's PDS as a blob on their behalf; the
+  AppView serves HLS. Plain `uploadBlob` of an MP4 also works and is processed once the post is seen on the
+  firehose ([bsky-docs video tutorial](https://raw.githubusercontent.com/bluesky-social/bsky-docs/main/docs/tutorials/video.mdx)).
+
+### 1.4 Lexicon limits that decide what bytes ATProto can carry
+
+From `bluesky-social/bsky` lexicons, same values in `@atproto/api` 0.33.0 (verified):
+
+| Use | Accept | Max size |
+| --- | --- | --- |
+| `app.bsky.embed.images` image (up to 4) | `image/*` | 2,000,000 bytes |
+| `app.bsky.embed.video` video | `video/mp4` | 300,000,000 bytes (was 100 MB) |
+| `app.bsky.embed.video` captions (up to 20) | `text/vtt` | 20,000 bytes |
+| `app.bsky.actor.profile` avatar, banner | `image/png`, `image/jpeg` | 1,000,000 bytes |
+| `app.bsky.embed.external` thumb | `image/*` | 1,000,000 bytes |
+
+### 1.5 Blacksky
+
+Blacksky runs its own PDS (`rsky-pds`, Rust), relay, an AppView forked from Bluesky's with a Rust indexer,
+and `rsky-video` ([services](https://docs.blacksky.community/readme/list-of-our-services.md),
+[rsky](https://raw.githubusercontent.com/blacksky-algorithms/rsky/main/README.md)).
+
+- `rsky-pds` follows the reference closely: temporary then permanent blobs, sniffed MIME wins, 5 MB default
+  limit, quarantine on takedown, deletion when dereferenced; it checks MIME only on writes, not lexicon size
+  limits, and does not strip EXIF. No time-based sweep of temporary blobs was found (unconfirmed).
+- `rsky-video` implements `app.bsky.video.*`, re-encodes every upload to H.264/AAC MP4 (also GIF to MP4),
+  uploads the result to the user's PDS with the client's service token, and serves HLS through Bunny Stream.
+  It does not pass `-map_metadata -1` to ffmpeg, so container metadata may survive (inferred). Reason given
+  for re-encoding everything: lightly processed MP4s fail on Bluesky's player.
+- No Blacksky image CDN was found (unconfirmed); its web client is a fork of Bluesky's.
+
+Lesson for us: both stacks keep the PDS byte-exact and put processing in a separate service (image CDN,
+video service). Neither strips location metadata from the blob itself; Bluesky relies on its client.
+
+## 2. Our three media sources today (before this change)
+
+| | ActivityPods (pod upload, local AP clients) | ATProto clients | Remote networks |
+| --- | --- | --- | --- |
+| Entry | LDP upload of `semapps:File`; pod emits an ingest to the pipeline | No `uploadBlob` route: clients cannot upload | Fediverse: attachments hot-linked; other PDSes: not projected for non-local accounts |
+| Pipeline | fetch via trusted pod resolver, `file-type` sniffing, 50 MB cap, SSRF guard, sharp re-encode to WebP (orientation applied, metadata dropped), 320px thumbnail, blurred preview, ffmpeg renditions, safety signals, assets keyed by SHA-256 of processed bytes | Bypassed | Bypassed: no fetch, no signals, no derivatives |
+| To the other protocol | Bridge fetched the **original upload** anonymously from the pod (EXIF and GPS kept, not resized) and stored it as a blob; a second copy of the same image | ATProto-origin media linked to `getBlob` (download disposition, no thumbnails or cleaned copy) | n/a |
+| Lifecycle | Pod file stays; public objects stay | Blob refs never removed; no takedown check in `getBlob` | n/a |
+
+Other gaps found: `CanonicalAttachment.cid` meant an IPFS CID to the ActivityPub projector and a blob CID
+to the ATProto projector (fixed, see 4.1); pipeline `digestMultibase` was a bare base64url digest, not a
+multibase multihash as Data Integrity defines; original videos were stored with their container metadata;
+media descriptors for ATProto client posts expired after 24 hours; two canonical post models.
+
+## 3. The canonical media asset
+
+One canonical asset per distinct set of bytes, keyed by the SHA-256 of those bytes, owned by the media
+pipeline (`CanonicalAsset`, `assetId = sha256`). Every attachment in a canonical intent carries its identity:
+
+```
+CanonicalAttachment.sha256          hex SHA-256 of the canonical bytes (asset key)
+CanonicalAttachment.blobCid         CIDv1(raw, sha2-256(same bytes))   -> ATProto blob ref
+CanonicalAttachment.digestMultibase multibase(multihash(sha2-256))     -> ActivityPub / FEP-1311
+CanonicalAttachment.ipfsCid         IPFS CID of a pinned copy, only for ipfs:// URLs
+```
+
+`blobCid` and `digestMultibase` are two encodings of the same digest, so a reader of either protocol can
+confirm it has the same bytes as the other.
+
+### 3.1 Which bytes are canonical
+
+- **Media authored through ActivityPods or an ActivityPub client:** the pipeline's processed bytes
+  (orientation applied, all metadata dropped). The pod serves them to everyone but the owner; ActivityPub
+  attachments carry their `digestMultibase`; ATProto references the same object as a blob. Where a lexicon
+  limit needs other bytes (an image over 2,000,000 bytes, avatars and banners that must be PNG/JPEG under
+  1,000,000 bytes, video that must be MP4), the pipeline makes an ATProto rendition with the same privacy
+  processing and links it from the asset.
+- **Media authored through an ATProto client:** the uploaded bytes, unchanged. The CID is the client's
+  contract and account migration re-uploads the same bytes, so the PDS stays byte-exact as the spec and both
+  reference implementations do. Uploads are checked for location metadata and refused if they carry GPS
+  (the spec allows this; `AT_BLOB_REJECT_LOCATION_METADATA`, on by default). The pipeline then ingests the
+  blob by hash to make ActivityPub derivatives, thumbnails, previews and safety signals.
+- **Remote media** (other PDSes, fediverse servers): linked, not copied. Routing it through the pipeline
+  (cache, signals, derivatives) is a follow-up (section 5).
+
+### 3.2 Lifecycle, per the ATProto spec
+
+1. `uploadBlob` stores bytes once in the shared hash-keyed bucket and records a **temporary** reference for
+   the DID (grace period `AT_BLOB_TEMP_TTL_SECONDS`, default 6 hours). Not served, not listed.
+2. A record write that references the blob checks the DID holds it, that `mimeType` and `size` match, and
+   the lexicon `accept`/`maxSize`; the reference becomes **permanent** and the record is linked to it.
+3. Updating or deleting a record unlinks it; the DID's reference is dropped when no record in that repo
+   links the blob. The bytes are deleted only when no account and no pipeline asset uses them.
+4. `getBlob` serves only permanent blobs, refuses suspended or deactivated accounts and taken-down blobs, and
+   keeps the reference headers. `sync.listBlobs` and `repo.listMissingBlobs` support migration.
+5. Blob takedown (per DID and CID) hides the blob and refuses re-upload; a takedown of the bytes quarantines
+   the object in the bucket (CDN purge is a separate operational step).
+
+### 3.3 Flow through the pipeline
+
+```
+pod upload / AP client ─┐                           ┌─> ActivityPub: CDN URL + digestMultibase
+                        ├─> media pipeline ─ asset ─┤
+ATProto uploadBlob ─────┘   (sniff, cap, strip,     └─> ATProto: blob ref (same SHA-256)
+                             renditions, signals)
+```
+
+## 4. Changes in the draft PRs
+
+### 4.1 Done
+
+- `CanonicalAttachment.cid` split into `blobCid`, `ipfsCid` and `sha256`, with readers for intents
+  serialized before the split (`canonical/CanonicalMedia.ts`); regression tests for both directions.
+- `digestMultibase` emitted as a base58btc multihash; older bare digests still read.
+
+### 4.2 In progress, same PRs
+
+- Sidecar: temporary/permanent blob references, record links, takedowns, lexicon limits; `uploadBlob`,
+  `listBlobs`, `listMissingBlobs`; `getBlob` account and takedown checks.
+- Pipeline: ATProto renditions by profile, location-metadata check, delete-when-unreferenced, quarantine,
+  metadata stripping for original videos, multihash digests.
+- Bridge: ActivityPods/ActivityPub media reaches ATProto as the pipeline's processed bytes, adopted by hash
+  when the asset exists; ATProto media reaches ActivityPub as its CDN object with a digest, and is ingested
+  for derivatives; media descriptors no longer expire.
+- activity-pods (#330): public read granted before a public post goes out; non-owners of a public file are
+  redirected to the processed copy; attachments carry the asset's `digestMultibase`.
+
+## 5. Follow-ups, not in these PRs
+
+- `app.bsky.video.uploadVideo` / `getJobStatus` on top of the pipeline's video worker, as Bluesky and
+  Blacksky do.
+- Animated GIF: the pipeline keeps the first frame; Bluesky and Blacksky turn GIFs into MP4 video.
+- Remote media through the pipeline (Mastodon-style cache with signals) for fediverse and other PDSes.
+- Merging the older `at-adapter` `CanonicalPost` model into `CanonicalIntent`.
+- An `admin.updateSubjectStatus` route for blob subjects, wired to the moderation queue, and CDN purge on
+  takedown.
