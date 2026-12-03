@@ -39,6 +39,11 @@ PostgreSQL database has no application tables yet.
 Railway Pro is active and PostgreSQL point-in-time recovery is enabled.
 Railway created a volume snapshot before applying the change, and the
 PostgreSQL redeployment succeeded. The snapshot predates application data.
+A baseline PITR restore also deployed successfully as the private
+[`postgres-pitr-rehearsal` service](https://railway.com/project/93161ec9-89dc-49a2-82a4-45220f357245/service/4f40938c-dc20-437f-ab7f-69a18a1afe2a).
+Railway selected `2026-12-03T18:27:59.787Z` for the requested
+`2026-12-03T18:30:00Z` target. This records a platform-level restore of the
+empty database. Application rows and post-revocation denial remain pending.
 Before the rehearsal, verify the available archive window, choose the
 pre-revocation timestamp and restore to a separate service. The recovered
 provider must use that restored database and check consent against the
