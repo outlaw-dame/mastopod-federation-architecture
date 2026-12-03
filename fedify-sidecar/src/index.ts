@@ -18,6 +18,9 @@ process.env["KAFKAJS_NO_PARTITIONER_WARNING"] ??= "1";
 
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { Redis } from "ioredis";
+import { RemoteFetchService } from "./remote-fetch/RemoteFetchService.js";
+import { registerRemoteFetchRoute } from "./remote-fetch/routes.js";
+import { evaluateActivityPubSubjectPolicy } from "./mrf/ActivityPubSubjectPolicy.js";
 import {
   RedisStreamsQueue,
   createDefaultConfig as createQueueConfig,
@@ -2692,6 +2695,53 @@ async function main() {
         observationOnly: true,
       });
     });
+
+    // Remote reads for ActivityPods: the pod's dereferences of remote actors,
+    // objects and collections (and its /proxy endpoint) come through here, so
+    // they get the egress policy, blocks, subject rules and rate limits.
+    if (config.sidecarToken) {
+      const remoteFetchQueue = queue;
+      const remoteFetchRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+      const remoteFetchPerDomainPerMinute = Math.max(1, Number(process.env["REMOTE_FETCH_PER_DOMAIN_PER_MINUTE"] ?? 300) || 300);
+      const remoteFetchService = new RemoteFetchService({
+        sign: async (actorUri, url) => {
+          const result = await signingClient.signOne({ actorUri, method: "GET", targetUrl: url });
+          return result.ok ? { date: result.signedHeaders.date, signature: result.signedHeaders.signature } : null;
+        },
+        isDomainBlocked: (domain) => remoteFetchQueue.isDomainBlocked(domain),
+        // Its own counter: heavy reading must not use up delivery's per-domain budget.
+        checkDomainRateLimit: (domain) => remoteFetchQueue.checkDomainRateLimit(`fetch:${domain}`, remoteFetchPerDomainPerMinute, 60),
+        subjectPolicy: async ({ url, originHost }) => {
+          const decision = await evaluateActivityPubSubjectPolicy(mrfAdminStore, {
+            activityId: url,
+            actorUri: url,
+            originHost,
+          });
+          return decision?.appliedAction ?? "accept";
+        },
+        cache: {
+          get: (key) => remoteFetchRedis.get(key),
+          set: async (key, value, ttlSeconds) => {
+            await remoteFetchRedis.set(key, value, "EX", ttlSeconds);
+          },
+        },
+        instanceActorUri: config.apRelayLocalActorUri || `https://${config.domain}/users/relay`,
+        userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
+        maxBytes: Math.max(1024, Number(process.env["REMOTE_FETCH_MAX_BYTES"] ?? 1024 * 1024) || 1024 * 1024),
+        timeoutMs: Math.max(1000, Number(process.env["REMOTE_FETCH_TIMEOUT_MS"] ?? 10_000) || 10_000),
+      });
+      const localActorOrigins = (process.env["REMOTE_FETCH_LOCAL_ACTOR_ORIGINS"] ?? "")
+        .split(",")
+        .map((value) => value.trim())
+        .filter(Boolean);
+      registerRemoteFetchRoute(app, {
+        service: remoteFetchService,
+        token: config.sidecarToken,
+        localActorOrigins: localActorOrigins.length > 0
+          ? localActorOrigins
+          : [process.env["ACTIVITYPODS_URL"] ?? "http://localhost:3000", `https://${config.domain}`],
+      });
+    }
 
     // Outbound webhook — receives delivery work from ActivityPods
     app.post("/webhook/outbox", async (request, reply) => {
