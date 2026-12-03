@@ -40,7 +40,16 @@ export interface RemoteCacheStore {
   sRem(key: string, members: string | string[]): Promise<number>;
   sCard(key: string): Promise<number>;
   sMembers(key: string): Promise<string[]>;
+  incr(key: string): Promise<number>;
+  expire(key: string, seconds: number): Promise<boolean | number>;
 }
+
+export interface FetchAdmissionLimits {
+  perHostPerMinute: number;
+  perMinute: number;
+}
+
+export type FetchAdmission = 'ok' | 'host-rate' | 'global-rate' | 'recently-failed';
 
 /** Deletes an asset's bytes and record if no local account holds it. */
 export type RemoteAssetRemover = (sha256: string) => Promise<void>;
@@ -132,11 +141,59 @@ export class RemoteMediaCache {
     return result === 'OK';
   }
 
-  /** Taken down by URL, by content hash, or through a suspended account that posted it. */
+  /**
+   * Records the SHA-256 of the bytes as fetched from the source. The cached
+   * asset is keyed by the processed copy's hash, but takedowns name the
+   * original's hash (or an ATProto blob CID, which is that same hash), so
+   * both are checked.
+   */
+  async noteOrigin(sourceUrl: string, originSha256: string): Promise<void> {
+    if (!/^[0-9a-f]{64}$/.test(originSha256)) return;
+    const id = remoteSourceId(sourceUrl);
+    await this.store.set(this.key('origin', id), originSha256);
+    await this.store.sAdd(this.key('origin-sources', originSha256), id);
+  }
+
+  /**
+   * Whether a view may start a fetch now. Views come from the public proxy,
+   * so starting fetches is bounded per remote host (we must not hammer
+   * another server on anyone's behalf) and overall, and a source that just
+   * failed is not fetched again until its failure mark expires.
+   */
+  async admitFetch(sourceUrl: string, limits: FetchAdmissionLimits): Promise<FetchAdmission> {
+    const id = remoteSourceId(sourceUrl);
+    if ((await this.store.get(this.key('failed', id))) !== null) return 'recently-failed';
+    const minute = Math.floor(this.now() / 60_000);
+    const host = new URL(normalizeRemoteUrl(sourceUrl)).host;
+    const hostKey = this.key('rate', 'host', createHash('sha256').update(host).digest('hex').slice(0, 32), String(minute));
+    const hostCount = await this.store.incr(hostKey);
+    if (hostCount === 1) await this.store.expire(hostKey, 120);
+    if (hostCount > limits.perHostPerMinute) return 'host-rate';
+    const allKey = this.key('rate', 'all', String(minute));
+    const allCount = await this.store.incr(allKey);
+    if (allCount === 1) await this.store.expire(allKey, 120);
+    if (allCount > limits.perMinute) return 'global-rate';
+    return 'ok';
+  }
+
+  /** A fetch that failed for good (too big, wrong type, refused): don't retry it on every view. */
+  async markFailed(sourceUrl: string, seconds: number): Promise<void> {
+    const id = remoteSourceId(sourceUrl);
+    await this.store.set(this.key('failed', id), '1', { EX: Math.max(60, Math.floor(seconds)) });
+    await this.store.del(this.key('fetching', id));
+  }
+
+  async recentlyFailed(sourceUrl: string): Promise<boolean> {
+    return (await this.store.get(this.key('failed', remoteSourceId(sourceUrl)))) !== null;
+  }
+
+  /** Taken down by URL, by content hash (processed or original), or through a suspended account that posted it. */
   async isBlocked(sourceUrl: string, sha256?: string | null, account?: string | null): Promise<boolean> {
     const id = remoteSourceId(sourceUrl);
     if ((await this.store.get(this.key('blocked', 'url', id))) !== null) return true;
     if (sha256 && (await this.store.get(this.key('blocked', 'sha', sha256))) !== null) return true;
+    const origin = await this.store.get(this.key('origin', id));
+    if (origin && origin !== sha256 && (await this.store.get(this.key('blocked', 'sha', origin))) !== null) return true;
     const accounts = new Set(await this.store.sMembers(this.key('source-accounts', id)));
     if (account) accounts.add(remoteAccountId(account));
     for (const accountId of accounts) {
@@ -178,7 +235,10 @@ export class RemoteMediaCache {
     }
     if (target.sha256) {
       await this.store.set(this.key('blocked', 'sha', target.sha256), reason.slice(0, 256));
-      const ids = await this.sourcesOf(target.sha256);
+      const ids = new Set([
+        ...(await this.sourcesOf(target.sha256)),
+        ...(await this.store.sMembers(this.key('origin-sources', target.sha256)))
+      ]);
       for (const id of ids) await this.drop(id, remover);
     }
   }

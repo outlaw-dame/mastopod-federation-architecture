@@ -108,6 +108,27 @@ export async function handleRemoteMediaProxy(request: IncomingMessage, response:
       send(response, 503, { 'retry-after': '5' });
       return true;
     }
+    if (await remote.recentlyFailed(sourceUrl)) {
+      send(response, 404);
+      return true;
+    }
+    if (!(await fetchQueueHasRoom())) {
+      // Views must never push local uploads out of the shared fetch queue.
+      send(response, 503, { 'retry-after': '30' });
+      return true;
+    }
+    const admission = await remote.admitFetch(sourceUrl, {
+      perHostPerMinute: config.remoteMediaFetchesPerHostPerMinute,
+      perMinute: config.remoteMediaFetchesPerMinute
+    });
+    if (admission === 'recently-failed') {
+      send(response, 404);
+      return true;
+    }
+    if (admission !== 'ok') {
+      send(response, 503, { 'retry-after': '30' });
+      return true;
+    }
     if (await remote.claimFetch(sourceUrl)) {
       await enqueue(MediaStreams.FETCH, {
         sourceUrl,
@@ -149,6 +170,16 @@ export async function handleRemoteMediaProxy(request: IncomingMessage, response:
   // Short: a takedown must stop the redirect quickly, even where it is cached.
   send(response, 302, { location: target, 'cache-control': 'public, max-age=300' });
   return true;
+}
+
+/** Remote fetches stop being admitted at half the stream's trim threshold. */
+async function fetchQueueHasRoom(): Promise<boolean> {
+  try {
+    const length = await (redis as unknown as { xLen(key: string): Promise<number> }).xLen(MediaStreams.FETCH);
+    return length < Math.max(1, Math.floor(config.streamMaxLen / 2));
+  } catch {
+    return false;
+  }
 }
 
 /** Drops unviewed remote media on a timer; returns a stop function. */

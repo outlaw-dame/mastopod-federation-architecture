@@ -154,6 +154,10 @@ function loadConfigFromEnv() {
     assetStoreRedisPrefix: process.env.ASSET_STORE_REDIS_PREFIX || 'media:assets',
     transientObjectPrefix: process.env.TRANSIENT_OBJECT_PREFIX || 'transient-media',
     videoRenditionTimeoutMs: parsePositiveInt(process.env.VIDEO_RENDITION_TIMEOUT_MS, 120000),
+    // Remote media proxy: bounds on fetches started by views.
+    remoteMediaFetchesPerHostPerMinute: parsePositiveInt(process.env.REMOTE_MEDIA_FETCHES_PER_HOST_PER_MINUTE, 60),
+    remoteMediaFetchesPerMinute: parsePositiveInt(process.env.REMOTE_MEDIA_FETCHES_PER_MINUTE, 600),
+    remoteMediaFailureTtlSeconds: parsePositiveInt(process.env.REMOTE_MEDIA_FAILURE_TTL_SECONDS, 3600),
     // Remote and local videos longer or larger than this are refused before transcoding.
     videoMaxDurationSeconds: parsePositiveInt(process.env.VIDEO_MAX_DURATION_SECONDS, 3600),
     videoMaxPixels: parsePositiveInt(process.env.VIDEO_MAX_PIXELS, 3840 * 2160),

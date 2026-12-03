@@ -78,3 +78,29 @@ test('ffmpeg does not follow a network URL inside a local playlist', async () =>
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('WebM sources lose their container metadata too', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const { getFfmpegPath, getFfprobePath } = await import('../src/utils/videoTooling.ts');
+  const { stripVideoContainerMetadata } = await import('../src/processing/video.ts');
+  const run = promisify(execFile);
+  const dir = await mkdtemp(path.join(tmpdir(), 'webm-meta-'));
+  try {
+    const source = path.join(dir, 'in.webm');
+    await run(getFfmpegPath()!, ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=32x32:rate=5', '-t', '1',
+      '-metadata', 'title=HOME-ADDRESS', '-metadata', 'location=+51.5-000.1/', '-c:v', 'libvpx', '-f', 'webm', source]);
+    const tags = async (file: string) =>
+      (await run(getFfprobePath()!, ['-v', 'error', '-show_entries', 'format_tags', '-of', 'json', file])).stdout;
+    assert.match(await tags(source), /HOME-ADDRESS/);
+    const clean = path.join(dir, 'clean.webm');
+    assert.equal(await stripVideoContainerMetadata(source, clean, 'webm'), true);
+    const after = await tags(clean);
+    assert.doesNotMatch(after, /HOME-ADDRESS|51\.5/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

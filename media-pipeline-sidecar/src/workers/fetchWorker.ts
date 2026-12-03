@@ -14,6 +14,8 @@ import { NonRetryableMediaPipelineError, RetryableMediaPipelineError, isLikelyTr
 import { cleanupWorkerScratchDir, createWorkerScratchDir } from '../utils/tempFiles';
 import { retryAsync } from '../utils/retry';
 import { normalizeVisibility, privateStoreEnabled } from '../storage/mediaObjectLayout';
+import { isRemoteOwner, remoteMediaCache } from '../remote/remoteMediaProxy';
+import { sha256File } from '../utils/digest';
 import {
   normalizeSourceUrl,
   parseContentLength,
@@ -122,6 +124,20 @@ runSecureWorker({
         serializedSignals = serializeSafetySignals(urlSignals, config.maxSignalPayloadBytes);
       }
 
+      // Remote media: remember the original bytes' hash (takedowns name it)
+      // and stop here if those bytes are taken down, before any processing.
+      if (isRemoteOwner(message.ownerId) && message.sourceUrl) {
+        const originSha256 = await sha256File(path.join(scratchDir!, 'source.bin'));
+        const remote = await remoteMediaCache();
+        await remote.noteOrigin(message.sourceUrl, originSha256);
+        if (await remote.isBlocked(message.sourceUrl, originSha256)) {
+          throw new NonRetryableMediaPipelineError({
+            code: 'REMOTE_MEDIA_TAKEN_DOWN',
+            message: 'Remote media was taken down'
+          });
+        }
+      }
+
       const targetStream = validatedMedia.kind === 'video'
         ? MediaStreams.PROCESS_VIDEO
         : MediaStreams.PROCESS_IMAGE;
@@ -166,6 +182,12 @@ runSecureWorker({
     } catch (error) {
       if (transientObjectKey) {
         await deleteTransientObject(transientObjectKey, message.traceId);
+      }
+      // A remote source that failed for good is not fetched again on every view.
+      if (isRemoteOwner(message.ownerId) && message.sourceUrl && !isLikelyTransientError(error)) {
+        await (await remoteMediaCache())
+          .markFailed(message.sourceUrl, config.remoteMediaFailureTtlSeconds)
+          .catch(() => undefined);
       }
       throw error;
     } finally {

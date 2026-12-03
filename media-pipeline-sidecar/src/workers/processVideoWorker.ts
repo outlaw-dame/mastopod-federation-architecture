@@ -53,14 +53,19 @@ runSecureWorker({
       // the cleaned bytes.
       let sourcePath = inputPath;
       let sourceMimeType = message.mimeType;
-      if (sourceMimeType === 'video/mp4' || sourceMimeType === 'video/quicktime') {
-        const strippedPath = path.join(scratchDir, 'source-video-clean.mp4');
-        if (await stripVideoContainerMetadata(inputPath, strippedPath)) {
-          sourcePath = strippedPath;
-          sourceMimeType = 'video/mp4';
-        } else {
-          logger.warn({ traceId: message.traceId || null }, 'process-video-worker-metadata-strip-failed');
-        }
+      const container = sourceMimeType === 'video/webm' ? 'webm' : 'mp4';
+      const strippedPath = path.join(scratchDir, `source-video-clean.${container}`);
+      if (await stripVideoContainerMetadata(inputPath, strippedPath, container)) {
+        sourcePath = strippedPath;
+        sourceMimeType = container === 'webm' ? 'video/webm' : 'video/mp4';
+      } else if (visibility === 'public') {
+        // Never publish a source whose metadata could not be removed.
+        throw new NonRetryableMediaPipelineError({
+          code: 'VIDEO_METADATA_STRIP_FAILED',
+          message: 'Video metadata could not be removed; the source is not published'
+        });
+      } else {
+        logger.warn({ traceId: message.traceId || null }, 'process-video-worker-metadata-strip-failed');
       }
 
       const processed = await processVideoFile(sourcePath, sourceMimeType);

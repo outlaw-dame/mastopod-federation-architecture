@@ -60,6 +60,12 @@ class MemoryStore implements RemoteCacheStore {
   }
   async sCard(key: string) { return this.sets.get(key)?.size ?? 0; }
   async sMembers(key: string) { return [...(this.sets.get(key) ?? [])]; }
+  async incr(key: string) {
+    const next = Number(this.values.get(key) ?? '0') + 1;
+    this.values.set(key, String(next));
+    return next;
+  }
+  async expire() { return true; }
 }
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -176,4 +182,40 @@ test('links carry the posting account, and the account cannot be swapped', () =>
   assert.equal(verifyRemoteProxyPath(parts.join('/'), 'proxy-secret'), null);
   // Dropping the account segment does not verify either.
   assert.equal(verifyRemoteProxyPath(parts.slice(0, 5).join('/'), 'proxy-secret'), null);
+});
+
+test('a takedown naming the original bytes reaches the processed cached copy', async () => {
+  const { cache, removed, remover } = setup();
+  const ORIGINAL = 'c'.repeat(64); // e.g. the SHA-256 inside an ATProto blob CID
+  await cache.noteOrigin(URL_A, ORIGINAL);
+  await cache.record(URL_A, SHA, 'image/webp'); // cached under the re-encoded copy's hash
+  await cache.block({ sha256: ORIGINAL }, 'MOD-11', remover);
+  assert.equal(await cache.lookup(URL_A), null);
+  assert.deepEqual(removed, [SHA]);
+  assert.equal(await cache.isBlocked(URL_A, SHA), true);
+  // A later refetch of the same source stays refused.
+  assert.equal(await cache.isBlocked(URL_A), true);
+  await cache.unblock({ sha256: ORIGINAL });
+  assert.equal(await cache.isBlocked(URL_A, SHA), false);
+});
+
+test('views start fetches at a bounded rate per remote host and overall', async () => {
+  const { clock, cache } = setup();
+  const limits = { perHostPerMinute: 3, perMinute: 4 }; // a request refused per host does not count globally
+  const results: string[] = [];
+  for (let index = 0; index < 4; index += 1) results.push(await cache.admitFetch(`https://busy.example/${index}.jpg`, limits));
+  assert.deepEqual(results, ['ok', 'ok', 'ok', 'host-rate']);
+  assert.equal(await cache.admitFetch('https://other.example/a.jpg', limits), 'ok');
+  assert.equal(await cache.admitFetch('https://third.example/a.jpg', limits), 'global-rate');
+  clock.t += 60_000; // next minute
+  assert.equal(await cache.admitFetch('https://busy.example/9.jpg', limits), 'ok');
+});
+
+test('a source that failed for good is not refetched on every view', async () => {
+  const { cache } = setup();
+  await cache.claimFetch(URL_A);
+  await cache.markFailed(URL_A, 3600);
+  assert.equal(await cache.recentlyFailed(URL_A), true);
+  assert.equal(await cache.admitFetch(URL_A, { perHostPerMinute: 10, perMinute: 10 }), 'recently-failed');
+  assert.equal(await cache.claimFetch(URL_A), true, 'the in-flight claim is released');
 });

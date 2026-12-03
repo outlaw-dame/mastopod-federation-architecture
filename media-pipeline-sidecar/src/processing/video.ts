@@ -722,7 +722,11 @@ function toVariantSlug(label: string): string {
  * not re-encoded. Returns false when the container cannot be remuxed; the
  * caller then keeps the source, and renditions still drop the metadata.
  */
-export async function stripVideoContainerMetadata(inputPath: string, outputPath: string): Promise<boolean> {
+export async function stripVideoContainerMetadata(
+  inputPath: string,
+  outputPath: string,
+  container: 'mp4' | 'webm' = 'mp4'
+): Promise<boolean> {
   const ffmpegBinary = getFfmpegPath() || 'ffmpeg';
   try {
     await execFileAsync(ffmpegBinary, [
@@ -731,8 +735,8 @@ export async function stripVideoContainerMetadata(inputPath: string, outputPath:
       '-map', '0:v', '-map', '0:a?',
       '-c', 'copy',
       '-map_metadata', '-1', '-map_chapters', '-1',
-      '-movflags', '+faststart',
-      '-f', 'mp4',
+      ...(container === 'mp4' ? ['-movflags', '+faststart'] : []),
+      '-f', container,
       outputPath
     ], {
       timeout: config.videoRenditionTimeoutMs
