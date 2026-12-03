@@ -53,6 +53,13 @@ data while archive qualification proceeds separately.
 | Verify the same account after recovery | On both workers, verify that the test's old browser grant, access JWT, authorization code, refresh credentials and PDS write are denied. Confirm that PostgreSQL still identifies one owner and that a newly authenticated owner can consent at a fresh generation without reactivating earlier credentials. |
 | Verify authority failure | With the current authority unavailable to the disposable recovery target, verify that authorization fails closed. Reconnect it and verify the latest generation before retrying. |
 
+For each denial, record which check rejected the request. Verify the credentials
+are within their validity period. For one-use credentials, use distinct unconsumed
+samples for the live and restored checks. Expiry or replay denial alone leaves
+revocation-after-restore unverified. If recovery takes longer than a credential's
+lifetime, record that case as pending and test it separately with an approved
+controlled clock on the disposable environment.
+
 Preserve the environment identifier, commit SHAs, image digests, redacted operation
 identifier, pre/post generations, backup/restore identifiers, per-worker outcomes,
 and links to protected logs. Remove bearer tokens, authorization codes,
