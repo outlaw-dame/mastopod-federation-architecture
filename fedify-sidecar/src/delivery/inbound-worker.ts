@@ -15,7 +15,9 @@
  */
 
 import { request } from "undici";
-import { createVerify, createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { verifyLegacyHttpSignature } from "./legacy-http-signature-verifier.js";
+import { fetchRemoteActivityPubDocument } from "../federation/fep8fcf/RemoteKeyDocumentFetcher.js";
 import {
   RedisStreamsQueue,
   InboundEnvelope,
@@ -59,6 +61,12 @@ export interface InboundWorkerConfig {
   userAgent: string;
   /** TTL for remote actor document cache entries in Redis. Defaults to 3600000 (1h). */
   actorCacheTtlMs?: number;
+  /**
+   * Allowed distance, either direction, between a legacy HTTP Signature's
+   * signed time (Date / created) and the ingress receipt time.
+   * Defaults to 3600000 (1h), Fedify's default window.
+   */
+  signatureTimeWindowMs?: number;
   capabilityGate?: (capabilityId: string) => CapabilityGateResult;
   fedifyRuntimeIntegrationEnabled: boolean;
   /** Injected adapter — defaults to NoopFederationRuntimeAdapter when flag is off. */
@@ -171,7 +179,14 @@ export interface InboundWorkerConfig {
    * Supersedes the in-process seenActivityIds for production deployments.
    */
   inboundIdempotencyGuard?: {
+    /** Provider-wide first sighting of an activity id (gates Stream/AT/canonical publication). */
     claimIfNew(activityId: string): Promise<boolean>;
+    /**
+     * First delivery of an activity id to one target inbox path. Local actors advertise no
+     * sharedInbox, so remote servers deliver the same activity once per local recipient inbox;
+     * each of those deliveries must be forwarded. Guards without it fall back to claimIfNew.
+     */
+    claimDeliveryIfNew?(activityId: string, targetPath: string): Promise<boolean>;
   };
   /**
    * Optional provider-level Announce (boost) aggregator.
@@ -186,7 +201,8 @@ export interface InboundWorkerConfig {
    * deduplicates by activity ID).
    */
   announceAggregator?: {
-    claimIfNew(actorUri: string, objectId: string): Promise<boolean>;
+    /** `scope` (the target inbox path) keeps one local recipient's boost from suppressing another's. */
+    claimIfNew(actorUri: string, objectId: string, scope?: string): Promise<boolean>;
   };
   /**
    * Full set of provider actor URIs (canonical + aliases, e.g.
@@ -217,6 +233,9 @@ export interface InboundWorkerConfig {
    */
   providerInboxEventClient?: ActivityPodsProviderInboxEventClient;
 }
+
+/** Upper bound for a fetched remote actor/key document (1 MiB). */
+const REMOTE_DOCUMENT_MAX_BYTES = 1024 * 1024;
 
 export interface VerificationResult {
   valid: boolean;
@@ -252,57 +271,6 @@ function looksLikeActorType(value: unknown): boolean {
   }
 
   return false;
-}
-
-function looksLikeActorDocument(document: Record<string, unknown>): boolean {
-  return (
-    looksLikeActorType(document["type"]) ||
-    isNonEmptyString(document["inbox"]) ||
-    isNonEmptyString(document["preferredUsername"]) ||
-    isNonEmptyString(document["followers"]) ||
-    isNonEmptyString(document["following"])
-  );
-}
-
-export function extractPublicKeyPemFromVerificationDocument(document: unknown): string | null {
-  if (!isRecord(document)) {
-    return null;
-  }
-
-  if (isNonEmptyString(document["publicKeyPem"])) {
-    return document["publicKeyPem"];
-  }
-
-  const publicKey = document["publicKey"];
-  if (isRecord(publicKey) && isNonEmptyString(publicKey["publicKeyPem"])) {
-    return publicKey["publicKeyPem"];
-  }
-
-  return null;
-}
-
-export function resolveActorUriFromVerificationDocument(
-  keyId: string,
-  document: unknown,
-): string | null {
-  if (isRecord(document)) {
-    const publicKey = isRecord(document["publicKey"]) ? document["publicKey"] : null;
-    const ownerCandidate =
-      document["owner"] ??
-      document["controller"] ??
-      publicKey?.["owner"] ??
-      publicKey?.["controller"];
-
-    if (isNonEmptyString(ownerCandidate)) {
-      return ownerCandidate;
-    }
-
-    if (isNonEmptyString(document["id"]) && looksLikeActorDocument(document)) {
-      return document["id"];
-    }
-  }
-
-  return keyId.includes("#") ? (keyId.split("#")[0] ?? null) : null;
 }
 
 // ============================================================================
@@ -1310,8 +1278,14 @@ export class InboundWorker {
         const activityId = String(activity.id);
 
         // Durable Redis idempotency guard (production path — survives restarts).
-        if (this.config.inboundIdempotencyGuard) {
-          const isNew = await this.config.inboundIdempotencyGuard.claimIfNew(activityId);
+        // Keyed per target inbox: the same activity delivered to two local inboxes is two
+        // deliveries. A requeued envelope (attempt > 0) is this worker's own retry of a delivery
+        // its first attempt already claimed, so it is not checked again.
+        if (this.config.inboundIdempotencyGuard && envelope.attempt === 0) {
+          const guard = this.config.inboundIdempotencyGuard;
+          const isNew = guard.claimDeliveryIfNew
+            ? await guard.claimDeliveryIfNew(activityId, envelope.path)
+            : await guard.claimIfNew(activityId);
           if (!isNew) {
             metrics.inboundActivityPubActivities.inc({ stage: "duplicate", activity_type: activityType });
             await this.queue.ack("inbound", messageId);
@@ -1323,18 +1297,41 @@ export class InboundWorker {
           }
         }
 
-        // In-process dedup (lightweight secondary guard, primarily for tests).
-        if (this.config.seenActivityIds) {
-          if (this.config.seenActivityIds.has(activityId)) {
+        // In-process dedup (lightweight secondary guard, primarily for tests), also per inbox.
+        const deliveryKey = `${activityId}\u0000${envelope.path}`;
+        if (this.config.seenActivityIds && envelope.attempt === 0) {
+          if (this.config.seenActivityIds.has(deliveryKey)) {
             await this.queue.ack("inbound", messageId);
             logger.debug("Duplicate activity suppressed by in-process idempotency gate", {
               activityId,
             });
             return;
           }
-          this.config.seenActivityIds.add(activityId);
+          this.config.seenActivityIds.add(deliveryKey);
         }
       }
+
+      // Provider-wide work (Stream1/Stream2 publication, tombstones, AT projection, canonical
+      // events, relay webhook, replies backfill) must happen once per activity, not once per local
+      // inbox that receives it. Claimed lazily, only where that work runs, so a delivery that fails
+      // before reaching it leaves the claim for its retry or for another inbox's copy.
+      let providerEffectsClaim: Promise<boolean> | undefined;
+      const shouldRunProviderEffects = (): Promise<boolean> => {
+        if (!providerEffectsClaim) {
+          const guard = this.config.inboundIdempotencyGuard;
+          providerEffectsClaim =
+            activity.id && guard?.claimDeliveryIfNew
+              ? guard.claimIfNew(String(activity.id)).catch((err: Error) => {
+                  logger.warn("Provider-wide claim failed; running provider-wide work anyway", {
+                    envelopeId: envelope.envelopeId,
+                    error: err.message,
+                  });
+                  return true;
+                })
+              : Promise.resolve(true);
+        }
+        return providerEffectsClaim;
+      };
 
       // Step 3.8: Provider-level Announce aggregation.
       // Deduplicates Announce (boost) activities at the (actor, boosted-object)
@@ -1346,10 +1343,10 @@ export class InboundWorker {
       //
       // Activities with no resolvable object URI fall through unchanged: the
       // idempotency guard above already handles them by activity ID.
-      if (activityType === "Announce" && this.config.announceAggregator) {
+      if (activityType === "Announce" && this.config.announceAggregator && envelope.attempt === 0) {
         const objectId = extractAnnounceObjectId(activity);
         if (objectId) {
-          const isNew = await this.config.announceAggregator.claimIfNew(verifiedActorUri, objectId);
+          const isNew = await this.config.announceAggregator.claimIfNew(verifiedActorUri, objectId, envelope.path);
           if (!isNew) {
             metrics.inboundActivityPubActivities.inc({ stage: "announce_aggregated", activity_type: activityType });
             await this.queue.ack("inbound", messageId);
@@ -1391,7 +1388,8 @@ export class InboundWorker {
       if (isSidecarActor) {
         metrics.inboundActivityPubActivities.inc({ stage: "sidecar_actor_uri", activity_type: activityType });
         await this.queue.ack("inbound", messageId);
-        if (isPublic) {
+        const runProviderEffects = await shouldRunProviderEffects();
+        if (isPublic && runProviderEffects) {
           try {
             await this.redpanda.publishToStream2({
               activity,
@@ -1413,10 +1411,12 @@ export class InboundWorker {
           }
         }
         // Canonical publisher (fault-isolated) for sidecar actor activities
-        await this.invokeCanonicalPublisher(
-          { activity, actorUri: verifiedActorUri, isPublic, isPrivate: !isPublic, isLocal: false },
-          envelope.envelopeId,
-        );
+        if (runProviderEffects) {
+          await this.invokeCanonicalPublisher(
+            { activity, actorUri: verifiedActorUri, isPublic, isPrivate: !isPublic, isLocal: false },
+            envelope.envelopeId,
+          );
+        }
         logger.info("Inbound activity handled for sidecar actor (actor URI path)", {
           envelopeId: envelope.envelopeId,
           actorUri: verifiedActorUri,
@@ -1437,7 +1437,8 @@ export class InboundWorker {
       if (isLocalActor) {
         metrics.inboundActivityPubActivities.inc({ stage: "local_actor", activity_type: activityType });
         await this.queue.ack("inbound", messageId);
-        if (isPublic) {
+        const runProviderEffects = await shouldRunProviderEffects();
+        if (isPublic && runProviderEffects) {
           try {
             await this.redpanda.publishToStream1({
               activity,
@@ -1454,8 +1455,8 @@ export class InboundWorker {
           }
         }
         // AT projection + canonical (fault-isolated) for local activities
-        await this.invokeAtProjection(activity, verifiedActorUri, envelope.envelopeId);
-        {
+        if (runProviderEffects) {
+          await this.invokeAtProjection(activity, verifiedActorUri, envelope.envelopeId);
           const kind =
             activityType === "Update"
               ? "PostEdit"
@@ -1484,7 +1485,8 @@ export class InboundWorker {
         if (this.config.sidecarActorPaths.has(pathWithoutInbox)) {
           metrics.inboundActivityPubActivities.inc({ stage: "sidecar_actor", activity_type: activityType });
           await this.queue.ack("inbound", messageId);
-          if (isPublic) {
+          const runProviderEffects = await shouldRunProviderEffects();
+          if (isPublic && runProviderEffects) {
             try {
               await this.redpanda.publishToStream2({
                 activity,
@@ -1510,7 +1512,7 @@ export class InboundWorker {
             path: envelope.path,
             activityType,
           });
-          if (this.config.apRemoteWebhookUrl && isPublic) {
+          if (this.config.apRemoteWebhookUrl && isPublic && runProviderEffects) {
             try {
               await request(this.config.apRemoteWebhookUrl, {
                 method: "POST",
@@ -1595,101 +1597,104 @@ export class InboundWorker {
         forwardedSuccessfully = true;
       }
 
-      // Step 6: Publish public activities to Stream2 (remote actors only).
-      if (isPublic) {
-        try {
-          await this.redpanda.publishToStream2({
-            activity,
-            actorUri: verifiedActorUri,
-            receivedAt: envelope.receivedAt,
-            path: envelope.path,
-            meta: searchEventMeta,
-            delivery: {
-              forwarding: "attempted",
-              recipientCount: recipientCounts.total,
-              localRecipientCount: recipientCounts.local,
-            },
-          });
-          logger.debug("Published to Stream2", {
-            activityId: activity.id,
-            type: activity.type,
-          });
-        } catch (err: any) {
-          // Log but don't fail — Stream2 is best-effort
-          logger.error("Failed to publish to Stream2", {
-            envelopeId: envelope.envelopeId,
-            error: err.message,
-          });
-        }
-
-        // Step 6.1: Tombstone lifecycle activities that remove content.
-        const tombstoneTypes = new Set(["Delete", "Undo"]);
-        if (tombstoneTypes.has(String(activity.type))) {
+      // Steps 6-6.9 are provider-wide: once per activity, however many local inboxes receive it.
+      if (await shouldRunProviderEffects()) {
+        // Step 6: Publish public activities to Stream2 (remote actors only).
+        if (isPublic) {
           try {
-            const objectId =
-              typeof activity.object === "string"
-                ? activity.object
-                : typeof activity.object?.id === "string"
-                  ? activity.object.id
-                  : undefined;
-            await this.redpanda.publishTombstone({
-              activityId: String(activity.id ?? ""),
-              objectId,
+            await this.redpanda.publishToStream2({
+              activity,
               actorUri: verifiedActorUri,
-              deletedAt: Date.now(),
+              receivedAt: envelope.receivedAt,
+              path: envelope.path,
+              meta: searchEventMeta,
+              delivery: {
+                forwarding: "attempted",
+                recipientCount: recipientCounts.total,
+                localRecipientCount: recipientCounts.local,
+              },
+            });
+            logger.debug("Published to Stream2", {
+              activityId: activity.id,
+              type: activity.type,
             });
           } catch (err: any) {
-            logger.error("Failed to publish tombstone", {
+            // Log but don't fail — Stream2 is best-effort
+            logger.error("Failed to publish to Stream2", {
               envelopeId: envelope.envelopeId,
               error: err.message,
             });
           }
+
+          // Step 6.1: Tombstone lifecycle activities that remove content.
+          const tombstoneTypes = new Set(["Delete", "Undo"]);
+          if (tombstoneTypes.has(String(activity.type))) {
+            try {
+              const objectId =
+                typeof activity.object === "string"
+                  ? activity.object
+                  : typeof activity.object?.id === "string"
+                    ? activity.object.id
+                    : undefined;
+              await this.redpanda.publishTombstone({
+                activityId: String(activity.id ?? ""),
+                objectId,
+                actorUri: verifiedActorUri,
+                deletedAt: Date.now(),
+              });
+            } catch (err: any) {
+              logger.error("Failed to publish tombstone", {
+                envelopeId: envelope.envelopeId,
+                error: err.message,
+              });
+            }
+          }
         }
-      }
 
-      // Step 6.5: AT projection (fault-isolated — never affects AP routing).
-      await this.invokeAtProjection(activity, verifiedActorUri, envelope.envelopeId);
+        // Step 6.5: AT projection (fault-isolated — never affects AP routing).
+        await this.invokeAtProjection(activity, verifiedActorUri, envelope.envelopeId);
 
-      // Step 6.7: Canonical event publisher (fault-isolated).
-      {
-        const kind =
-          activityType === "Update"
-            ? "PostEdit"
-            : activityType === "Delete" || activityType === "Undo"
-              ? "PostDelete"
-              : undefined;
-        await this.invokeCanonicalPublisher(
-          { activity, actorUri: verifiedActorUri, isPublic, isPrivate: !isPublic, isLocal: false, ...(kind ? { kind } : {}) },
-          envelope.envelopeId,
-        );
-      }
-
-      // Step 6.9: Mastodon-compatible replies backfill (fault-isolated).
-      // For incoming Create/Announce/Update wrapping a Note, trigger async
-      // recursive fetching of the replies collection from origin servers.
-      // This implements the same convention as Mastodon's FetchAllRepliesWorker
-      // (merged in PR #32615) to ensure conversation threads are hydrated.
-      if (this.config.repliesBackfillService && isPublic) {
-        const noteObject = extractNoteObject(activity);
-        if (noteObject) {
-          this.config.repliesBackfillService.triggerFromActivity(activity).catch((err: Error) => {
-            logger.warn("[replies-backfill] trigger error (swallowed)", {
-              envelopeId: envelope.envelopeId,
-              error: err.message,
-            });
-          });
+        // Step 6.7: Canonical event publisher (fault-isolated).
+        {
+          const kind =
+            activityType === "Update"
+              ? "PostEdit"
+              : activityType === "Delete" || activityType === "Undo"
+                ? "PostDelete"
+                : undefined;
+          await this.invokeCanonicalPublisher(
+            { activity, actorUri: verifiedActorUri, isPublic, isPrivate: !isPublic, isLocal: false, ...(kind ? { kind } : {}) },
+            envelope.envelopeId,
+          );
         }
-      }
 
-      if (this.config.originReconciliationService && isPublic) {
-        const noteObject = extractNoteObject(activity);
-        if (noteObject) {
-          this.config.originReconciliationService.scheduleFromActivity(activity).catch((err: Error) => {
-            logger.warn("[origin-reconcile] schedule error (swallowed)", {
-              envelopeId: envelope.envelopeId,
-              error: err.message,
+        // Step 6.9: Mastodon-compatible replies backfill (fault-isolated).
+        // For incoming Create/Announce/Update wrapping a Note, trigger async
+        // recursive fetching of the replies collection from origin servers.
+        // This implements the same convention as Mastodon's FetchAllRepliesWorker
+        // (merged in PR #32615) to ensure conversation threads are hydrated.
+        if (this.config.repliesBackfillService && isPublic) {
+          const noteObject = extractNoteObject(activity);
+          if (noteObject) {
+            this.config.repliesBackfillService.triggerFromActivity(activity).catch((err: Error) => {
+              logger.warn("[replies-backfill] trigger error (swallowed)", {
+                envelopeId: envelope.envelopeId,
+                error: err.message,
+              });
             });
-          });
+          }
+        }
+
+        if (this.config.originReconciliationService && isPublic) {
+          const noteObject = extractNoteObject(activity);
+          if (noteObject) {
+            this.config.originReconciliationService.scheduleFromActivity(activity).catch((err: Error) => {
+              logger.warn("[origin-reconcile] schedule error (swallowed)", {
+                envelopeId: envelope.envelopeId,
+                error: err.message,
+              });
+            });
+          }
         }
       }
 
@@ -1850,153 +1855,63 @@ export class InboundWorker {
   }
 
   /**
-   * Verify HTTP signature on an inbound envelope
+   * Verify the draft-cavage HTTP Signature on an inbound envelope that did not
+   * arrive through Fedify's inbox handler. The verified actor is the actor
+   * that provably owns the signing key (see legacy-http-signature-verifier),
+   * never the key document's self-declared owner.
    */
   protected async verifySignature(envelope: InboundEnvelope): Promise<VerificationResult> {
-    try {
-      const signatureHeader = envelope.headers["signature"];
-      if (!signatureHeader) {
-        return { valid: false, error: "Missing Signature header" };
-      }
-
-      // Parse signature header
-      const sigParams = this.parseSignatureHeader(signatureHeader);
-      const keyId = sigParams["keyId"];
-      const signature = sigParams["signature"];
-      const signedHeaders = sigParams["headers"];
-      if (
-        typeof keyId !== "string" ||
-        typeof signature !== "string" ||
-        typeof signedHeaders !== "string"
-      ) {
-        return { valid: false, error: "Invalid Signature header format" };
-      }
-
-      // Fetch an actor or key document to get the public key and actor owner.
-      const verificationDocument = await this.fetchActorDocument(keyId);
-      if (!verificationDocument) {
-        return { valid: false, error: "Could not fetch actor or key document" };
-      }
-
-      const publicKeyPem = extractPublicKeyPemFromVerificationDocument(verificationDocument);
-      if (!publicKeyPem) {
-        return { valid: false, error: "Actor has no public key" };
-      }
-
-      // Verify digest if present
-      const digestHeader = envelope.headers["digest"];
-      if (digestHeader) {
-        const expectedDigest = `SHA-256=${createHash("sha256").update(envelope.body).digest("base64")}`;
-        if (digestHeader !== expectedDigest) {
-          return { valid: false, error: "Digest mismatch" };
-        }
-      }
-
-      // Build signing string
-      const signingString = this.buildSigningString(envelope, signedHeaders.split(" "));
-
-      // Verify signature
-      const verifier = createVerify("RSA-SHA256");
-      verifier.update(signingString);
-      const isValid = verifier.verify(publicKeyPem, signature, "base64");
-
-      if (!isValid) {
-        return { valid: false, error: "Signature verification failed" };
-      }
-
-      const actorUri = resolveActorUriFromVerificationDocument(keyId, verificationDocument);
-      if (!actorUri) {
-        return { valid: false, error: "Could not resolve actor owner for keyId" };
-      }
-
-      return { valid: true, actorUri };
-
-    } catch (err: any) {
-      return { valid: false, error: `Verification error: ${err.message}` };
+    const result = await verifyLegacyHttpSignature(envelope, {
+      fetchDocument: (url, options) => this.fetchActorDocument(url, options),
+      timeWindowMs: this.config.signatureTimeWindowMs,
+    });
+    if (result.valid && result.actorUri) {
+      return { valid: true, actorUri: result.actorUri };
     }
+    return { valid: false, error: result.error ?? "Signature verification failed" };
   }
 
   /**
-   * Parse HTTP Signature header
+   * Fetch a remote actor or key document with caching.
+   *
+   * Goes through the shared SSRF-guarded egress policy (DNS resolution
+   * checked and pinned, private/loopback addresses refused, same-origin
+   * redirects only) with a hard response-size cap.
    */
-  private parseSignatureHeader(header: string): Record<string, string> {
-    const params: Record<string, string> = {};
-    const regex = /(\w+)="([^"]+)"/g;
-    let match;
-    while ((match = regex.exec(header)) !== null) {
-      const key = match[1];
-      const value = match[2];
-      if (key !== undefined && value !== undefined) {
-        params[key] = value;
-      }
-    }
-    return params;
-  }
-
-  /**
-   * Build signing string for verification
-   */
-  private buildSigningString(envelope: InboundEnvelope, signedHeaders: string[]): string {
-    const lines: string[] = [];
-    
-    for (const header of signedHeaders) {
-      const h = header.toLowerCase();
-      if (h === "(request-target)") {
-        lines.push(`(request-target): ${envelope.method.toLowerCase()} ${envelope.path}`);
-      } else if (h === "host") {
-        lines.push(`host: ${envelope.headers["host"]}`);
-      } else if (h === "date") {
-        lines.push(`date: ${envelope.headers["date"]}`);
-      } else if (h === "digest") {
-        lines.push(`digest: ${envelope.headers["digest"]}`);
-      } else if (h === "content-type") {
-        lines.push(`content-type: ${envelope.headers["content-type"]}`);
-      } else if (envelope.headers[h]) {
-        lines.push(`${h}: ${envelope.headers[h]}`);
-      }
-    }
-    
-    return lines.join("\n");
-  }
-
-  /**
-   * Fetch actor or key documents with caching.
-   */
-  private async fetchActorDocument(keyId: string): Promise<any | null> {
-    const fetchUrl = keyId.includes("#") ? (keyId.split("#")[0] ?? null) : keyId;
+  private async fetchActorDocument(
+    url: string,
+    options: { bypassCache?: boolean } = {},
+  ): Promise<any | null> {
+    const fetchUrl = url.includes("#") ? (url.split("#")[0] ?? null) : url;
     if (!fetchUrl) {
       return null;
     }
 
-    // Check cache first
-    const cached = await this.queue.getCachedActorDoc(fetchUrl);
-    if (cached) {
-      return cached;
+    if (!options.bypassCache) {
+      const cached = await this.queue.getCachedActorDoc(fetchUrl);
+      if (cached) {
+        return cached;
+      }
     }
 
     try {
-      const response = await request(fetchUrl, {
-        method: "GET",
-        headers: {
-          "accept": "application/activity+json, application/ld+json",
-          "user-agent": this.config.userAgent,
-        },
-        bodyTimeout: this.config.requestTimeoutMs,
-        headersTimeout: this.config.requestTimeoutMs,
+      const fetched = await fetchRemoteActivityPubDocument(fetchUrl, {
+        userAgent: this.config.userAgent,
+        timeoutMs: this.config.requestTimeoutMs,
+        maxResponseBytes: REMOTE_DOCUMENT_MAX_BYTES,
       });
-
-      if (response.statusCode !== 200) {
-        logger.warn("Failed to fetch verification document", { fetchUrl, statusCode: response.statusCode });
+      if (!fetched) {
+        logger.warn("Failed to fetch verification document", { fetchUrl });
         return null;
       }
 
-      const doc = await response.body.json() as any;
+      await this.queue.cacheActorDoc(
+        fetchUrl,
+        fetched.document,
+        Math.ceil((this.config.actorCacheTtlMs ?? 3_600_000) / 1000),
+      );
 
-      // Cache the document
-      await this.queue.cacheActorDoc(fetchUrl, doc, Math.ceil((this.config.actorCacheTtlMs ?? 3_600_000) / 1000));
-
-      return doc;
-
+      return fetched.document;
     } catch (err: any) {
       logger.error("Error fetching verification document", { fetchUrl, error: err.message });
       return null;
@@ -2194,6 +2109,7 @@ export function createInboundWorker(
     requestTimeoutMs: parseInt(process.env["REQUEST_TIMEOUT_MS"] || "30000", 10),
     userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/1.0 (ActivityPods)",
     actorCacheTtlMs: parseInt(process.env["ACTOR_CACHE_TTL_MS"] || "3600000", 10),
+    signatureTimeWindowMs: parseInt(process.env["INBOUND_SIGNATURE_TIME_WINDOW_MS"] || "3600000", 10),
     fedifyRuntimeIntegrationEnabled:
       process.env["ENABLE_FEDIFY_RUNTIME_INTEGRATION"] === "true",
     domain: process.env["DOMAIN"],
