@@ -13,6 +13,12 @@ import {
 import type { ActivityPubReportForwardingService } from "./ActivityPubReportForwardingService.js";
 import type { AtprotoReportForwardingService } from "./AtprotoReportForwardingService.js";
 import { handleIngestReportCreate, handleRetryReportForwarding } from "./report-handlers.js";
+import {
+  handleCreateMediaTakedown,
+  handleListMediaTakedowns,
+  handleRevokeMediaTakedown,
+  type MediaTakedownDeps,
+} from "./media-takedowns.js";
 import { errorToResponse } from "../mrf/utils.js";
 import { assertRateLimit, InMemoryRateLimiter, type RateLimitRule } from "../mrf/rate-limit.js";
 import { internal } from "../mrf/errors.js";
@@ -101,6 +107,8 @@ export function registerModerationBridgeFastifyRoutes(
     atprotoReportForwardingService?: Pick<AtprotoReportForwardingService, "handleCanonicalEvent">;
     now?: () => string;
     clientIpResolver?: EffectiveClientIpResolver;
+    /** Media takedowns for remote media and ATProto blobs; routes are off without it. */
+    mediaTakedowns?: Omit<MediaTakedownDeps, "adminToken" | "authorize" | "actorFromRequest" | "now">;
   } = {},
 ): void {
   const limiter = new InMemoryRateLimiter();
@@ -118,6 +126,33 @@ export function registerModerationBridgeFastifyRoutes(
   // --------------------------------------------------------------------------
   // Internal admin endpoints (require bearer auth + X-Provider-Permissions)
   // --------------------------------------------------------------------------
+
+  if (options.mediaTakedowns) {
+    const takedownDeps: MediaTakedownDeps = {
+      ...options.mediaTakedowns,
+      adminToken: deps.adminToken,
+      authorize: deps.authorize,
+      actorFromRequest: deps.actorFromRequest,
+      now: deps.now,
+    };
+    const route = (key: string, rule: RateLimitRule, run: (request: Request, req: FastifyRequest) => Promise<Response>) =>
+      async (req: FastifyRequest, reply: unknown) => {
+        const request = toRequest(req);
+        try {
+          applyRateLimit(req, key, rule, limiter, resolveClientIp);
+          await sendResponse(reply, await run(request, req));
+        } catch (err) {
+          await sendResponse(reply, errorToResponse(err, request.headers.get("x-request-id") || undefined));
+        }
+      };
+    app.post("/internal/admin/moderation/media-takedowns",
+      route("moderation-media-takedown", applyRule, (request) => handleCreateMediaTakedown(request, takedownDeps)));
+    app.get("/internal/admin/moderation/media-takedowns",
+      route("moderation-media-takedown-list", readRule, (request) => handleListMediaTakedowns(request, takedownDeps)));
+    app.post("/internal/admin/moderation/media-takedowns/:id/revoke",
+      route("moderation-media-takedown-revoke", applyRule, (request, req) =>
+        handleRevokeMediaTakedown(request, takedownDeps, (req.params as { id: string }).id)));
+  }
 
   app.post("/internal/admin/moderation/decisions", async (req, reply) => {
     const request = toRequest(req);

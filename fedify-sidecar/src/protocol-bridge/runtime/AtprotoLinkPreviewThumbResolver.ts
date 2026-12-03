@@ -35,9 +35,11 @@ export class AtprotoLinkPreviewThumbResolver {
       return null;
     }
 
-    return this.blobUploadService.ensureImageBlob({
+    // Link card thumbs go through the media pipeline like any other image:
+    // metadata stripped and made to fit app.bsky.embed.external (1,000,000 bytes).
+    return this.blobUploadService.ensureRendition({
       did,
-      mediaId: buildLinkPreviewMediaId(thumbUrl, scope),
+      profile: "external-thumb",
       mimeType: media.mimeType,
       bytes: media.bytes,
     });

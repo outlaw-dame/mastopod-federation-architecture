@@ -15,6 +15,7 @@ import {
 } from '../events/SearchEvents.js';
 import { IdentityAliasResolver } from '../identity/IdentityAliasResolver.js';
 import { SearchDocIdStrategy } from '../identity/SearchDocIdStrategy.js';
+import { mediaItemsFromActivityPub } from '../models/PublicContentMedia.js';
 import { EventPublisher } from '../../core-domain/events/CoreIdentityEvents.js';
 import { extractHashtagsFromActivityPubTags, extractHashtagsFromText } from '../../utils/hashtags.js';
 import {
@@ -130,7 +131,8 @@ export class ApSearchProjector {
       relations,
       media: {
         hasMedia: mediaCount > 0,
-        mediaCount
+        mediaCount,
+        items: mediaItemsFromActivityPub(object.attachment)
       },
       indexedAt: new Date().toISOString()
     };

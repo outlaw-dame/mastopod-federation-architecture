@@ -45,6 +45,15 @@ export function buildPutObjectPolicy(
       break;
   }
 
+  if (key.startsWith('private/') || key.startsWith('private-transient/')) {
+    // Private objects are only ever served through the signed route, which sets
+    // its own short browser cache. If the bucket is ever exposed directly, the
+    // stored header still forbids shared caching.
+    cacheControl = 'private, no-store, max-age=0';
+    metadata['media-visibility'] = 'private';
+    taggingPairs.set('media-visibility', 'private');
+  }
+
   metadata['media-class'] = mediaClass;
   metadata['media-role'] = mediaRole;
   metadata['content-type'] = contentType;

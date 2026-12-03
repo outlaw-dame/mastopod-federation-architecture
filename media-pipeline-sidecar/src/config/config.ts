@@ -25,6 +25,19 @@ function parseNonEmptyString(value: string | undefined, fallback: string): strin
   return normalized.length > 0 ? normalized : fallback;
 }
 
+function parseBooleanOrAuto(value: string | undefined, auto: boolean): boolean {
+  if (value === undefined || value.trim().toLowerCase() === 'auto' || value.trim() === '') return auto;
+  return parseBoolean(value, auto);
+}
+
+function endpointHostMatches(endpoint: string, pattern: RegExp): boolean {
+  try {
+    return pattern.test(new URL(endpoint).hostname);
+  } catch {
+    return false;
+  }
+}
+
 function parsePositiveIntList(value: string | undefined, fallback: number[]): number[] {
   if (!value || value.trim().length === 0) {
     return fallback;
@@ -36,6 +49,19 @@ function parsePositiveIntList(value: string | undefined, fallback: number[]): nu
     .filter((entry) => Number.isFinite(entry) && entry > 0);
 
   return parsed.length > 0 ? parsed : fallback;
+}
+
+export type MediaVisibility = 'public' | 'private';
+export type MediaPrivateStoreMode = 'none' | 'local' | 's3';
+
+function parseVisibility(value: string | undefined, fallback: MediaVisibility): MediaVisibility {
+  const normalized = (value || '').trim().toLowerCase();
+  return normalized === 'public' || normalized === 'private' ? normalized : fallback;
+}
+
+function parsePrivateStoreMode(value: string | undefined): MediaPrivateStoreMode {
+  const normalized = (value || '').trim().toLowerCase();
+  return normalized === 'local' || normalized === 's3' ? normalized : 'none';
 }
 
 type VideoDeliveryPreference = 'playback' | 'original' | 'stream:hls' | 'stream:dash';
@@ -73,6 +99,21 @@ function loadConfigFromEnv() {
     redisUrl: process.env.REDIS_URL || 'redis://localhost:6379',
     maxDownloadBytes: parsePositiveInt(process.env.MAX_DOWNLOAD_BYTES, 52428800),
     requestTimeoutMs: parsePositiveInt(process.env.REQUEST_TIMEOUT_MS, 20000),
+    blobMaxBytes: parsePositiveInt(process.env.MEDIA_BLOB_MAX_BYTES, 100 * 1024 * 1024),
+    /**
+     * Remote (fediverse and other PDS) media cached through the pipeline is
+     * dropped after this many days without a view, then fetched again on the
+     * next view. One setting for every network.
+     */
+    remoteMediaRetentionDays: parsePositiveInt(process.env.REMOTE_MEDIA_RETENTION_DAYS, 45),
+    /** HMAC key for /media/proxy/ links; the proxy is off when empty. */
+    remoteMediaProxySecret: process.env.MEDIA_PROXY_SECRET || '',
+    // During a key rotation: links signed with the previous key are still accepted (never used to sign).
+    remoteMediaProxySecretPrevious: process.env.MEDIA_PROXY_SECRET_PREVIOUS || '',
+    /** Public origin readers reach /media/proxy/ on, e.g. https://media.example. */
+    remoteMediaProxyBaseUrl: process.env.MEDIA_PROXY_PUBLIC_BASE_URL || '',
+    /** How long a first view waits for the pipeline to fetch and process a remote file. */
+    remoteMediaWaitMs: parsePositiveInt(process.env.REMOTE_MEDIA_WAIT_MS, 8000),
     ingressMaxBodyBytes: parsePositiveInt(process.env.INGRESS_MAX_BODY_BYTES, 16384),
     streamMaxLen: parsePositiveInt(process.env.STREAM_MAX_LEN, 10000),
     dlqMaxLen: parsePositiveInt(process.env.DLQ_MAX_LEN, 50000),
@@ -96,6 +137,9 @@ function loadConfigFromEnv() {
     workerScratchDir: process.env.WORKER_SCRATCH_DIR || 'tmp',
     workerScratchMaxAgeMs: parsePositiveInt(process.env.WORKER_SCRATCH_MAX_AGE_MS, 6 * 60 * 60 * 1000),
     workerScratchCleanupIntervalMs: parsePositiveInt(process.env.WORKER_SCRATCH_CLEANUP_INTERVAL_MS, 10 * 60 * 1000),
+    // Optional CDN purge hook (Cloudflare purge-by-URL format), called when a public object is removed.
+    cdnPurgeUrl: process.env.CDN_PURGE_URL?.trim() || '',
+    cdnPurgeToken: process.env.CDN_PURGE_TOKEN?.trim() || '',
     immutableAssetCacheControl: parseNonEmptyString(
       process.env.IMMUTABLE_ASSET_CACHE_CONTROL,
       'public, max-age=31536000, immutable'
@@ -112,6 +156,13 @@ function loadConfigFromEnv() {
     assetStoreRedisPrefix: process.env.ASSET_STORE_REDIS_PREFIX || 'media:assets',
     transientObjectPrefix: process.env.TRANSIENT_OBJECT_PREFIX || 'transient-media',
     videoRenditionTimeoutMs: parsePositiveInt(process.env.VIDEO_RENDITION_TIMEOUT_MS, 120000),
+    // Remote media proxy: bounds on fetches started by views.
+    remoteMediaFetchesPerHostPerMinute: parsePositiveInt(process.env.REMOTE_MEDIA_FETCHES_PER_HOST_PER_MINUTE, 60),
+    remoteMediaFetchesPerMinute: parsePositiveInt(process.env.REMOTE_MEDIA_FETCHES_PER_MINUTE, 600),
+    remoteMediaFailureTtlSeconds: parsePositiveInt(process.env.REMOTE_MEDIA_FAILURE_TTL_SECONDS, 3600),
+    // Remote and local videos longer or larger than this are refused before transcoding.
+    videoMaxDurationSeconds: parsePositiveInt(process.env.VIDEO_MAX_DURATION_SECONDS, 3600),
+    videoMaxPixels: parsePositiveInt(process.env.VIDEO_MAX_PIXELS, 3840 * 2160),
     videoPosterCaptureOffsetSeconds: parsePositiveInt(process.env.VIDEO_POSTER_CAPTURE_OFFSET_SECONDS, 1),
     videoPreviewWidth: parsePositiveInt(process.env.VIDEO_PREVIEW_WIDTH, 960),
     videoThumbnailWidth: parsePositiveInt(process.env.VIDEO_THUMBNAIL_WIDTH, 320),
@@ -135,6 +186,56 @@ function loadConfigFromEnv() {
       '/api/internal/media-pipeline/resolve-source'
     ),
     cloudflareMediaDomain: process.env.CLOUDFLARE_MEDIA_DOMAIN || '',
+    /**
+     * Audience assumed for pod uploads that don't state one. Pods that gate
+     * private media always send `visibility`; older pods and jobs queued before
+     * an upgrade don't, and treating those as private would stop public posts
+     * getting CDN media. Set `private` once every pod sends `visibility`.
+     */
+    mediaDefaultVisibility: parseVisibility(process.env.MEDIA_DEFAULT_VISIBILITY, 'public'),
+    /**
+     * Where derivatives of non-public media are stored.
+     * - none (default): nothing is uploaded; the pod keeps serving the
+     *   original behind its access check.
+     * - local: the sidecar's own file store, served only through signed links.
+     * - s3: a separate, non-public, non-IPFS bucket, served only through
+     *   signed links.
+     */
+    mediaPrivateStore: parsePrivateStoreMode(process.env.MEDIA_PRIVATE_STORE),
+    mediaPrivateBaseUrl: (process.env.MEDIA_PRIVATE_BASE_URL || '').trim(),
+    mediaUrlSigningSecret: process.env.MEDIA_URL_SIGNING_SECRET || '',
+    mediaPrivateNameSecret: process.env.MEDIA_PRIVATE_NAME_SECRET || process.env.MEDIA_URL_SIGNING_SECRET || '',
+    mediaSignedUrlMaxTtlSeconds: parsePositiveInt(process.env.MEDIA_SIGNED_URL_MAX_TTL_SECONDS, 7 * 24 * 60 * 60),
+    mediaPrivateMaxCacheSeconds: parsePositiveInt(process.env.MEDIA_PRIVATE_MAX_CACHE_SECONDS, 3600),
+    mediaPrivateAllowIpfsProvider: parseBoolean(process.env.MEDIA_PRIVATE_ALLOW_IPFS_PROVIDER, false),
+    /**
+     * Ask the store for an IPFS CID on public originals. Optional; CDN URLs
+     * stay primary. auto (default): on for Filebase, the only provider that
+     * returns one, off elsewhere so other providers skip a HEAD per upload.
+     */
+    mediaIpfsLinksEnabled: parseBooleanOrAuto(
+      process.env.MEDIA_IPFS_LINKS_ENABLED,
+      endpointHostMatches(process.env.S3_ENDPOINT || 'https://s3.filebase.com', /(^|\.)filebase\.com$/i)
+    ),
+    /**
+     * Write content-addressed objects with If-None-Match: * so two workers
+     * racing on the same hash cannot both write. auto (default): on for AWS S3
+     * and Cloudflare R2, which document conditional writes; off elsewhere.
+     */
+    s3ConditionalWrites: parseBooleanOrAuto(
+      process.env.S3_CONDITIONAL_WRITES,
+      endpointHostMatches(process.env.S3_ENDPOINT || 'https://s3.filebase.com', /(^|\.)(amazonaws\.com|r2\.cloudflarestorage\.com)$/i)
+    ),
+    /** Skip re-uploading content-addressed objects that already exist (HEAD before PUT). */
+    mediaSkipExistingObjects: parseBoolean(process.env.MEDIA_SKIP_EXISTING_OBJECTS, true),
+    privateS3: {
+      endpoint: process.env.MEDIA_PRIVATE_S3_ENDPOINT || process.env.S3_ENDPOINT || 'https://s3.filebase.com',
+      region: process.env.MEDIA_PRIVATE_S3_REGION || process.env.S3_REGION || 'us-east-1',
+      bucket: process.env.MEDIA_PRIVATE_S3_BUCKET || '',
+      accessKeyId: process.env.MEDIA_PRIVATE_S3_ACCESS_KEY_ID || process.env.S3_ACCESS_KEY_ID || '',
+      secretAccessKey: process.env.MEDIA_PRIVATE_S3_SECRET_ACCESS_KEY || process.env.S3_SECRET_ACCESS_KEY || '',
+      forcePathStyle: parseBoolean(process.env.MEDIA_PRIVATE_S3_FORCE_PATH_STYLE ?? process.env.S3_FORCE_PATH_STYLE, true)
+    },
     ipfsGatewayBase: process.env.IPFS_GATEWAY_BASE || process.env.FILEBASE_GATEWAY_BASE || 'https://ipfs.filebase.io/ipfs',
     filebaseGatewayBase: process.env.FILEBASE_GATEWAY_BASE || 'https://ipfs.filebase.io/ipfs',
     safeBrowsingApiKey: process.env.SAFE_BROWSING_API_KEY || '',
@@ -166,10 +267,14 @@ export function reloadConfigFromEnv(): void {
   const nextRedpanda = next.redpanda;
   const currentS3 = config.s3;
   const currentRedpanda = config.redpanda;
+  const nextPrivateS3 = next.privateS3;
+  const currentPrivateS3 = config.privateS3;
 
   Object.assign(config, next);
   Object.assign(currentS3, nextS3);
   Object.assign(currentRedpanda, nextRedpanda);
   config.s3 = currentS3;
   config.redpanda = currentRedpanda;
+  Object.assign(currentPrivateS3, nextPrivateS3);
+  config.privateS3 = currentPrivateS3;
 }

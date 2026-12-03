@@ -13,6 +13,8 @@
  * Ref: https://atproto.com/specs/xrpc
  */
 
+import { BlobLifecycleError } from '../../blob/AtBlobLifecycle.js';
+import { BlobRejectedError } from '../../blob/AtBlobStore.js';
 import { AtprotoRepositoryNotReadyError } from '../../repo/AtprotoRepositoryReadiness.js';
 
 // ---------------------------------------------------------------------------
@@ -24,6 +26,7 @@ export type XrpcErrorName =
   | 'NotFound'
   | 'RepoNotFound'
   | 'RecordNotFound'
+  | 'BlobNotFound'
   | 'HandleNotFound'
   | 'InvalidDid'
   | 'InvalidHandle'
@@ -32,6 +35,12 @@ export type XrpcErrorName =
   | 'InvalidRkey'
   | 'RepoDeactivated'
   | 'RepoTakendown'
+  | 'RepoSuspended'
+  | 'InvalidMimeType'
+  | 'InvalidSize'
+  | 'BlobTooLarge'
+  | 'PayloadTooLarge'
+  | 'RateLimitExceeded'
   | 'UnsupportedAlgorithm'
   | 'InternalServerError'
   | 'ServiceUnavailable'
@@ -69,9 +78,14 @@ export const XrpcErrors = {
   invalidRkey: (rkey: string) => new XrpcError(400, 'InvalidRkey', `Invalid rkey: ${rkey}`),
   repoNotFound: (did: string) => new XrpcError(404, 'RepoNotFound', `Repo not found: ${did}`),
   recordNotFound: (uri: string) => new XrpcError(404, 'RecordNotFound', `Record not found: ${uri}`),
+  blobNotFound: (cid: string) => new XrpcError(404, 'BlobNotFound', `Blob not found: ${cid}`),
   handleNotFound: (handle: string) => new XrpcError(404, 'HandleNotFound', `Handle not found: ${handle}`),
   repoDeactivated: (did: string) => new XrpcError(400, 'RepoDeactivated', `Repo is deactivated: ${did}`),
   repoTakendown: (did: string) => new XrpcError(400, 'RepoTakendown', `Repo is taken down: ${did}`),
+  repoSuspended: (did: string) => new XrpcError(400, 'RepoSuspended', `Repo is suspended: ${did}`),
+  invalidMimeType: (msg: string) => new XrpcError(400, 'InvalidMimeType', msg),
+  invalidSize: (msg: string) => new XrpcError(400, 'InvalidSize', msg),
+  payloadTooLarge: (msg: string) => new XrpcError(413, 'PayloadTooLarge', msg),
   internal: () => new XrpcError(500, 'InternalServerError', 'An unexpected error occurred'),
   // Phase 7: auth + write errors
   authRequired: (msg = 'Authentication required') => new XrpcError(401, 'AuthRequired', msg),
@@ -97,6 +111,17 @@ export function mapToXrpcError(err: unknown): XrpcErrorResponse {
       status: err.status,
       body: { error: err.error, message: err.message }
     };
+  }
+
+  // Blob lifecycle and byte-store refusals carry stable, client-safe codes.
+  if (err instanceof BlobLifecycleError) {
+    const error = err.code === 'BlobTakendown' ? 'InvalidRequest' : err.code;
+    return { status: 400, body: { error, message: err.message } };
+  }
+  if (err instanceof BlobRejectedError) {
+    if (err.code === 'TooLarge') return { status: 413, body: { error: 'PayloadTooLarge', message: err.message } };
+    if (err.code === 'UnsupportedMediaType') return { status: 400, body: { error: 'InvalidMimeType', message: err.message } };
+    return { status: 400, body: { error: 'InvalidRequest', message: err.message } };
   }
 
   // Only the specific production mock-repository fence maps to this

@@ -1,3 +1,4 @@
+import { attachmentBlobCid } from "../canonical/CanonicalMedia.js";
 import { createHash } from "node:crypto";
 import type { AtAccountResolver, AtSessionContext } from "../../at-adapter/auth/AtSessionTypes.js";
 import {
@@ -12,6 +13,7 @@ import type {
   AtprotoWritePort,
 } from "../ports/ProtocolBridgePorts.js";
 import { ProtocolBridgeAdapterError } from "./ProtocolBridgeAdapterError.js";
+import { isAtMediaDoesNotFitError } from "../../at-adapter/blob/AtBlobUploadService.js";
 
 export interface LinkPreviewThumbResolver {
   resolveThumbBlob(
@@ -274,7 +276,10 @@ export class AtprotoWriteGatewayPort implements AtprotoWritePort {
 
     if (preferredKind === "video") {
       const attachment = selectedHints[0]!;
-      const blob = await this.resolveAttachmentBlob(command, attachment);
+      const blob = await this.resolveAttachmentBlobUnlessTooLarge(command, attachment);
+      if (!blob) {
+        return;
+      }
       const mediaEmbed = buildVideoEmbed(blob, attachment);
       record["embed"] = mergeEmbedWithResolvedMedia(existingEmbed, mediaEmbed);
       return;
@@ -282,8 +287,10 @@ export class AtprotoWriteGatewayPort implements AtprotoWritePort {
 
     const images = [];
     for (const attachment of selectedHints) {
-      const blob = await this.resolveAttachmentBlob(command, attachment);
-      images.push(buildImageEntry(blob, attachment));
+      const blob = await this.resolveAttachmentBlobUnlessTooLarge(command, attachment);
+      if (blob) {
+        images.push(buildImageEntry(blob, attachment));
+      }
     }
     if (images.length > 0) {
       const mediaEmbed = {
@@ -343,6 +350,40 @@ export class AtprotoWriteGatewayPort implements AtprotoWritePort {
           error: error instanceof Error ? error.message : String(error),
         },
       );
+    }
+  }
+
+  /**
+   * The attachment's blob, or null when the media does not fit the lexicon
+   * limits and nothing can make a rendition that does (no media pipeline):
+   * that one item is left out of the ATProto record, which still goes out,
+   * while ActivityPub keeps the media.
+   */
+  private async resolveAttachmentBlobUnlessTooLarge(
+    command: AtProjectionCommand,
+    attachment: AtAttachmentMediaHint,
+  ): Promise<Record<string, unknown> | null> {
+    try {
+      return await this.resolveAttachmentBlob(command, attachment);
+    } catch (error) {
+      if (!isAtMediaDoesNotFitError(error)) {
+        throw error;
+      }
+      this.logger?.warn("ATProto bridge attachment does not fit the lexicon limits; leaving it out of the ATProto record", {
+        code: error.code,
+        repoDid: command.repoDid,
+        collection: command.collection,
+        rkey: command.rkey ?? null,
+        attachmentId: attachment.attachmentId,
+        attachmentUrl: attachment.url ?? null,
+        canonicalIntentId: command.metadata?.canonicalIntentId ?? null,
+        profile: error.profile,
+        mimeType: error.mimeType,
+        size: error.size,
+        maxSize: error.limit.maxSize,
+        accept: [...error.limit.accept],
+      });
+      return null;
     }
   }
 
@@ -434,7 +475,11 @@ function selectPreferredAttachmentHintKind(
 }
 
 function toInlineBlobRef(attachment: AtAttachmentMediaHint): Record<string, unknown> | null {
-  if (!attachment.cid || attachment.byteSize == null || attachment.byteSize < 0) {
+  // Only a real ATProto blob CID may be copied into a record as-is. An IPFS CID
+  // (or a digest alone) names bytes we may not hold as a blob, so those go
+  // through the attachment media resolver, which stores the blob first.
+  const blobCid = attachmentBlobCid(attachment);
+  if (!blobCid || attachment.byteSize == null || attachment.byteSize < 0) {
     return null;
   }
   const mimeType = attachment.mediaType.trim();
@@ -444,7 +489,7 @@ function toInlineBlobRef(attachment: AtAttachmentMediaHint): Record<string, unkn
   return {
     $type: "blob",
     ref: {
-      $link: attachment.cid,
+      $link: blobCid,
     },
     mimeType,
     size: Math.floor(attachment.byteSize),

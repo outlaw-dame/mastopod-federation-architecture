@@ -273,6 +273,7 @@ export class PublicContentIndexWriter {
           quoteOfStableId: event.relations?.quoteOfStableId,
           hasMedia: event.media?.hasMedia || false,
           mediaCount: event.media?.mediaCount || 0,
+          ...(event.media?.items?.length ? { mediaItems: event.media.items } : {}),
           isDeleted: false,
           indexedAt: new Date().toISOString(),
         };
@@ -284,6 +285,13 @@ export class PublicContentIndexWriter {
 
     if (!doc.protocolPresence) doc.protocolPresence = [];
     if (!doc.protocolPresence.includes(event.protocolSource)) doc.protocolPresence.push(event.protocolSource);
+    // An edit can change a post's media; the newest upsert wins.
+    if (existingDoc && event.media) {
+      doc.hasMedia = event.media.hasMedia;
+      doc.mediaCount = event.media.mediaCount;
+      if (event.media.items?.length) doc.mediaItems = event.media.items;
+      else delete doc.mediaItems;
+    }
     if (event.ap) doc.ap = { ...doc.ap, ...event.ap };
     if (event.at) doc.at = { ...doc.at, ...event.at };
     if (!existingDoc) {

@@ -1,3 +1,5 @@
+import { isRawBlobCid } from "../../canonical/CanonicalMedia.js";
+import { sha256HexFromRawBlobCid } from "../../../at-adapter/blob/BlobCid.js";
 import { z } from "zod";
 import type { CanonicalIntent, CanonicalProfileUpdateIntent } from "../../canonical/CanonicalIntent.js";
 import type { CanonicalProvenance } from "../../canonical/CanonicalEnvelope.js";
@@ -192,9 +194,10 @@ async function translateBlobAttachment(
     {
       attachmentId: `${repoDid}:${role}:${cid}`,
       mediaType: parsed.data.mimeType ?? "image/*",
-      cid,
+      ...(isRawBlobCid(cid) ? { blobCid: cid, sha256: sha256HexFromRawBlobCid(cid) } : {}),
       url,
       role,
+      byteSize: parsed.data.size ?? null,
       alt: null,
       width: null,
       height: null,

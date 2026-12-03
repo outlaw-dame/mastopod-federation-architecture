@@ -38,7 +38,18 @@ export interface CanonicalAttachment {
   attachmentId: string;
   mediaType: string;
   url?: string | null;
+  /**
+   * @deprecated Ambiguous: older intents used it for both ATProto blob CIDs and
+   * IPFS CIDs. Read through canonical/CanonicalMedia.ts helpers; new code sets
+   * `blobCid`, `ipfsCid` and `sha256` instead.
+   */
   cid?: string | null;
+  /** ATProto blob CID (CIDv1, raw, sha2-256) of the bytes published to ATProto. */
+  blobCid?: string | null;
+  /** IPFS CID of a pinned copy, for FEP-1311 `ipfs://` URLs only. */
+  ipfsCid?: string | null;
+  /** Hex SHA-256 of the canonical bytes: the shared media asset key. */
+  sha256?: string | null;
   byteSize?: number | null;
   duration?: string | number | null;
   digestMultibase?: string | null;

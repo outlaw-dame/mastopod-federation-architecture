@@ -1,4 +1,4 @@
-import sharp from 'sharp';
+import sharp from './safeSharp';
 import crypto from 'node:crypto';
 import { config } from '../config/config';
 

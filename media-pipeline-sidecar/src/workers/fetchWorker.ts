@@ -1,6 +1,4 @@
 import path from 'node:path';
-import { createWriteStream } from 'node:fs';
-import { once } from 'node:events';
 import { fetch } from 'undici';
 import { safetyAdapters } from '../adapters';
 import { runSafetyAdapters, serializeSafetySignals } from '../adapters/safetySignals';
@@ -10,13 +8,21 @@ import { validateMediaPayload } from '../ingest/mimeValidation';
 import { logger } from '../logger';
 import { enqueue } from '../queue/producer';
 import { runSecureWorker } from '../queue/secureWorker';
-import { assertSafeRemoteUrl } from '../security/ssrfGuard';
+import { assertSafeRemoteUrl, createRemoteFetchDispatcher } from '../security/ssrfGuard';
 import { deleteFromFilebase, uploadTransientToFilebase } from '../storage/filebaseClient';
 import { NonRetryableMediaPipelineError, RetryableMediaPipelineError, isLikelyTransientError } from '../utils/errorHandling';
 import { cleanupWorkerScratchDir, createWorkerScratchDir } from '../utils/tempFiles';
 import { retryAsync } from '../utils/retry';
-
-type FetchResponse = Awaited<ReturnType<typeof fetch>>;
+import { normalizeVisibility, privateStoreEnabled } from '../storage/mediaObjectLayout';
+import { isRemoteOwner, remoteMediaCache } from '../remote/remoteMediaProxy';
+import { sha256File } from '../utils/digest';
+import {
+  normalizeSourceUrl,
+  parseContentLength,
+  readBodyToTempFile,
+  tryResolveTrustedActivityPodsSource,
+  type FetchResponse
+} from '../ingest/trustedPodSource';
 
 /**
  * MEDIA PIPELINE RULE:
@@ -35,6 +41,7 @@ runSecureWorker({
     try {
       let resolvedSourceUrl = normalizeSourceUrl(message.sourceUrl);
       let serializedSignals = '[]';
+      let trustedPodSourceUsed = false;
       let validatedMedia:
         | Awaited<ReturnType<typeof validateMediaPayload>>
         | undefined;
@@ -48,6 +55,7 @@ runSecureWorker({
         scratchDir = await createWorkerScratchDir('fetch');
         const trustedResolution = await tryResolveTrustedActivityPodsSource(message, scratchDir);
         if (trustedResolution) {
+          trustedPodSourceUsed = true;
           download = trustedResolution.download;
           validatedMedia = trustedResolution.validatedMedia;
           resolvedSourceUrl = trustedResolution.sourceUrl;
@@ -64,6 +72,7 @@ runSecureWorker({
           });
 
           if (response.status >= 500 || response.status === 429) {
+            await response.body?.cancel().catch(() => undefined);
             throw new RetryableMediaPipelineError({
               code: 'FETCH_TRANSIENT_FAILURE',
               message: `Transient fetch failure: ${response.status}`,
@@ -80,6 +89,7 @@ runSecureWorker({
         });
 
         if (!res.ok) {
+          await res.body?.cancel().catch(() => undefined);
           throw new NonRetryableMediaPipelineError({
             code: 'FETCH_REJECTED',
             message: `Fetch failed: ${res.status}`,
@@ -114,18 +124,51 @@ runSecureWorker({
         serializedSignals = serializeSafetySignals(urlSignals, config.maxSignalPayloadBytes);
       }
 
+      // Remember the original bytes' hash for this source (takedowns may name
+      // it; ours and remote media alike) and stop here if those bytes are
+      // taken down, before any processing.
+      if (message.sourceUrl) {
+        const originSha256 = await sha256File(path.join(scratchDir!, 'source.bin'));
+        const remote = await remoteMediaCache();
+        await remote.noteOrigin(message.sourceUrl, originSha256);
+        if (await remote.isBlocked(message.sourceUrl, originSha256)) {
+          throw new NonRetryableMediaPipelineError({
+            code: 'MEDIA_TAKEN_DOWN',
+            message: 'Media was taken down'
+          });
+        }
+      }
+
       const targetStream = validatedMedia.kind === 'video'
         ? MediaStreams.PROCESS_VIDEO
         : MediaStreams.PROCESS_IMAGE;
       const spoolPath = path.join(scratchDir!, 'source.bin');
 
-      transientObjectKey = (await uploadTransientToFilebase({
-        filePath: spoolPath,
-        contentType: validatedMedia.mimeType,
-        traceId: message.traceId
-      })).key;
+      const visibility = normalizeVisibility(message.visibility);
+      const fromPod = message.sourceResolver === 'activitypods-file' && trustedPodSourceUsed;
+      if (visibility === 'private' && !fromPod) {
+        throw new NonRetryableMediaPipelineError({
+          code: 'PRIVATE_SOURCE_NOT_FROM_POD',
+          message: 'Private media must be read through the pod\'s trusted source resolver'
+        });
+      }
+
+      // Hand-off to the process worker. Private sources never go through the
+      // public bucket: they use the private store when one is configured, and
+      // otherwise the process worker re-reads them from the pod.
+      const refetchFromPod = visibility === 'private' && !privateStoreEnabled();
+      if (!refetchFromPod) {
+        transientObjectKey = (await uploadTransientToFilebase({
+          filePath: spoolPath,
+          contentType: validatedMedia.mimeType,
+          traceId: message.traceId,
+          private: visibility === 'private'
+        })).key;
+      }
 
       await enqueue(targetStream, {
+        visibility,
+        refetchFromPod: refetchFromPod ? 'true' : 'false',
         traceId: message.traceId,
         ownerId: message.ownerId,
         alt: message.alt || '',
@@ -134,12 +177,18 @@ runSecureWorker({
         sourceUrl: resolvedSourceUrl,
         sourceResolver: message.sourceResolver || '',
         mimeType: validatedMedia.mimeType,
-        sourceObjectKey: transientObjectKey,
+        sourceObjectKey: transientObjectKey || '',
         signals: serializedSignals
       });
     } catch (error) {
       if (transientObjectKey) {
         await deleteTransientObject(transientObjectKey, message.traceId);
+      }
+      // A remote source that failed for good is not fetched again on every view.
+      if (isRemoteOwner(message.ownerId) && message.sourceUrl && !isLikelyTransientError(error)) {
+        await (await remoteMediaCache())
+          .markFailed(message.sourceUrl, config.remoteMediaFailureTtlSeconds)
+          .catch(() => undefined);
       }
       throw error;
     } finally {
@@ -148,113 +197,14 @@ runSecureWorker({
   }
 });
 
-async function tryResolveTrustedActivityPodsSource(
-  message: Record<string, string>,
-  scratchDir: string,
-): Promise<{
-  sourceUrl: string;
-  download: { sniffBuffer: Buffer };
-  validatedMedia: Awaited<ReturnType<typeof validateMediaPayload>>;
-} | null> {
-  const endpointUrl = buildTrustedMediaSourceEndpointUrl();
-  if (!endpointUrl) {
-    return null;
-  }
-
-  const sourceUrl = normalizeSourceUrl(message.sourceUrl);
-  const requestBody = JSON.stringify({ sourceUrl });
-
-  try {
-    const response = await retryAsync(async () => {
-      const nextResponse = await fetch(endpointUrl, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${config.activityPodsMediaSourceToken}`
-        },
-        body: requestBody,
-        redirect: 'manual',
-        signal: AbortSignal.timeout(config.requestTimeoutMs)
-      });
-
-      if (nextResponse.status === 429 || nextResponse.status >= 500) {
-        throw new RetryableMediaPipelineError({
-          code: 'TRUSTED_SOURCE_TRANSIENT_FAILURE',
-          message: `Trusted media source resolver failed with HTTP ${nextResponse.status}`,
-          statusCode: nextResponse.status
-        });
-      }
-
-      return nextResponse;
-    }, {
-      retries: 3,
-      baseDelayMs: 400,
-      maxDelayMs: 4000,
-      shouldRetry: isLikelyTransientError
-    });
-
-    if ([404, 415, 422, 501].includes(response.status)) {
-      logger.warn({
-        sourceUrl,
-        statusCode: response.status
-      }, 'fetch-worker-trusted-source-fallback');
-      return null;
-    }
-
-    if (!response.ok) {
-      throw new NonRetryableMediaPipelineError({
-        code: 'TRUSTED_SOURCE_REJECTED',
-        message: `Trusted media source resolver failed with HTTP ${response.status}`,
-        statusCode: response.status
-      });
-    }
-
-    const contentLength = parseContentLength(response.headers.get('content-length'));
-    if (contentLength !== undefined && contentLength > config.maxDownloadBytes) {
-      throw new NonRetryableMediaPipelineError({
-        code: 'TRUSTED_SOURCE_CONTENT_LENGTH_EXCEEDED',
-        message: 'Trusted media source exceeds configured maximum before download'
-      });
-    }
-
-    const spoolPath = path.join(scratchDir, 'source.bin');
-    const download = await readBodyToTempFile(response, {
-      destinationPath: spoolPath,
-      maxBytes: config.maxDownloadBytes,
-      sniffBytes: config.mediaSniffBytes
-    });
-    const declaredMimeType = response.headers.get('content-type') || 'application/octet-stream';
-    const validatedMedia = await validateMediaPayload({
-      buffer: download.sniffBuffer,
-      declaredMimeType
-    });
-
-    return {
-      sourceUrl,
-      download,
-      validatedMedia
-    };
-  } catch (error) {
-    if (isLikelyTransientError(error)) {
-      throw error;
-    }
-
-    if (
-      error instanceof NonRetryableMediaPipelineError &&
-      error.statusCode !== undefined &&
-      [404, 415, 422, 501].includes(error.statusCode)
-    ) {
-      logger.warn({
-        sourceUrl,
-        statusCode: error.statusCode,
-        error: error.message
-      }, 'fetch-worker-trusted-source-fallback');
-      return null;
-    }
-
-    throw error;
-  }
-}
+// Every remote connection re-checks the address it dials (DNS rebinding) and
+// stops reading past the download cap.
+const remoteDispatcher = createRemoteFetchDispatcher({
+  connectTimeoutMs: config.requestTimeoutMs,
+  headersTimeoutMs: config.requestTimeoutMs,
+  bodyTimeoutMs: config.requestTimeoutMs,
+  maxResponseBytes: config.maxDownloadBytes
+});
 
 async function fetchWithValidatedRedirects(
   initialUrl: URL,
@@ -266,13 +216,16 @@ async function fetchWithValidatedRedirects(
     const response = await fetch(currentUrl, {
       headers: { 'user-agent': 'media-pipeline-sidecar/1.0' },
       redirect: 'manual',
-      signal: AbortSignal.timeout(options.timeoutMs)
+      signal: AbortSignal.timeout(options.timeoutMs),
+      dispatcher: remoteDispatcher
     });
 
     if (!isRedirectStatus(response.status)) {
       return response;
     }
 
+    // Release the redirect's connection before following it.
+    await response.body?.cancel().catch(() => undefined);
     const location = response.headers.get('location');
     if (!location) {
       throw new Error('Redirect response missing location header');
@@ -297,102 +250,9 @@ function isRedirectStatus(status: number): boolean {
   return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
 }
 
-function parseContentLength(value: string | null): number | undefined {
-  if (!value) {
-    return undefined;
-  }
 
-  const parsed = Number.parseInt(value, 10);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
-}
 
-function buildTrustedMediaSourceEndpointUrl(): string | null {
-  if (!config.activityPodsMediaSourceBaseUrl || !config.activityPodsMediaSourceToken) {
-    return null;
-  }
 
-  return new URL(
-    config.activityPodsMediaSourcePath,
-    config.activityPodsMediaSourceBaseUrl,
-  ).toString();
-}
-
-function normalizeSourceUrl(rawUrl: string): string {
-  const parsed = new URL(rawUrl);
-  if (parsed.username || parsed.password) {
-    throw new Error('Userinfo is not permitted in media URLs');
-  }
-  return parsed.toString();
-}
-
-async function readBodyToTempFile(
-  response: FetchResponse,
-  options: { destinationPath: string; maxBytes: number; sniffBytes: number }
-): Promise<{ sniffBuffer: Buffer }> {
-  const body = response.body;
-  if (!body) {
-    throw new Error('Remote response had no body');
-  }
-
-  const writer = createWriteStream(options.destinationPath, { flags: 'w' });
-  const sniffChunks: Buffer[] = [];
-  let sniffCollected = 0;
-  let total = 0;
-
-  if (typeof body.getReader !== 'function') {
-    const fallback = Buffer.from(await response.arrayBuffer());
-    if (fallback.byteLength > options.maxBytes) {
-      throw new Error('Downloaded media exceeds configured maximum');
-    }
-
-    writer.end(fallback);
-    await once(writer, 'finish');
-
-    return {
-      sniffBuffer: fallback.subarray(0, Math.min(fallback.byteLength, options.sniffBytes))
-    };
-  }
-
-  const reader = body.getReader();
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      const chunk = Buffer.from(value);
-      total += chunk.byteLength;
-      if (total > options.maxBytes) {
-        try {
-          await reader.cancel();
-        } catch {
-          // Best-effort cancellation to stop upstream transfer.
-        }
-        throw new Error('Downloaded media exceeds configured maximum');
-      }
-
-      if (sniffCollected < options.sniffBytes) {
-        const remaining = options.sniffBytes - sniffCollected;
-        const slice = chunk.subarray(0, Math.min(chunk.byteLength, remaining));
-        sniffChunks.push(slice);
-        sniffCollected += slice.byteLength;
-      }
-
-      if (!writer.write(chunk)) {
-        await once(writer, 'drain');
-      }
-    }
-
-    writer.end();
-    await once(writer, 'finish');
-  } catch (error) {
-    writer.destroy();
-    throw error;
-  }
-
-  return {
-    sniffBuffer: Buffer.concat(sniffChunks, sniffCollected)
-  };
-}
 
 async function deleteTransientObject(key: string, traceId: string | undefined): Promise<void> {
   try {
