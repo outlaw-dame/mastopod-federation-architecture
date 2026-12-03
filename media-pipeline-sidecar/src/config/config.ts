@@ -187,10 +187,12 @@ function loadConfigFromEnv() {
     ),
     cloudflareMediaDomain: process.env.CLOUDFLARE_MEDIA_DOMAIN || '',
     /**
-     * Audience assumed for pod uploads whose post audience is not known yet.
-     * Pod uploads are private until a public post attaches them.
+     * Audience assumed for pod uploads that don't state one. Pods that gate
+     * private media always send `visibility`; older pods and jobs queued before
+     * an upgrade don't, and treating those as private would stop public posts
+     * getting CDN media. Set `private` once every pod sends `visibility`.
      */
-    mediaDefaultVisibility: parseVisibility(process.env.MEDIA_DEFAULT_VISIBILITY, 'private'),
+    mediaDefaultVisibility: parseVisibility(process.env.MEDIA_DEFAULT_VISIBILITY, 'public'),
     /**
      * Where derivatives of non-public media are stored.
      * - none (default): nothing is uploaded; the pod keeps serving the

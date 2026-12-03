@@ -103,9 +103,11 @@ of owners is one object, and the object never changes, so it can be cached for a
 ## Private media tier
 
 Pod uploads are private until a public post attaches them. The pod submits
-uploads with `visibility: "private"` (the default for the `activitypods-file`
-resolver, set by `MEDIA_DEFAULT_VISIBILITY`) and re-submits the same source
-with `visibility: "public"` when a public post uses it.
+uploads with `visibility: "private"` and re-submits the same source with
+`visibility: "public"` when a public post uses it. A pod upload that states no
+visibility (an older pod, or a job queued before an upgrade) uses
+`MEDIA_DEFAULT_VISIBILITY`, which defaults to `public` so existing deployments
+keep working; set it to `private` once every pod sends `visibility`.
 
 | Audience | Object keys | How it is served |
 | --- | --- | --- |
@@ -137,7 +139,7 @@ Rules the code enforces:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `MEDIA_DEFAULT_VISIBILITY` | `private` | audience of pod uploads that don't say |
+| `MEDIA_DEFAULT_VISIBILITY` | `public` | audience of pod uploads that don't say (pods that gate private media always say; set `private` once all do) |
 | `MEDIA_PRIVATE_STORE` | `none` | `none`, `local` or `s3` |
 | `MEDIA_PRIVATE_BASE_URL` | public base | base URL in front of `/media/` for private links (the sidecar, or a CDN that forwards `/media/_s/*` to it) |
 | `MEDIA_URL_SIGNING_SECRET` | none | 32+ characters, shared with the pod |

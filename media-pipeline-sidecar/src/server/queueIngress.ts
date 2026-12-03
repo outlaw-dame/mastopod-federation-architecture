@@ -22,9 +22,9 @@ const bodySchema = z.object({
   contentWarning: z.string().max(300).optional(),
   isSensitive: z.boolean().optional(),
   /**
-   * Audience of the media. Pod uploads default to MEDIA_DEFAULT_VISIBILITY
-   * (private) until a public post attaches them; the pod then re-submits the
-   * same source with visibility "public" to promote it to the public tier.
+   * Audience of the media. Pods that gate private media send "private" until a
+   * public post attaches the file, then re-submit the same source with
+   * "public". Pod uploads that don't say use MEDIA_DEFAULT_VISIBILITY (public).
    */
   visibility: z.enum(['public', 'private']).optional()
 }).superRefine((value, ctx) => {

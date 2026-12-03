@@ -86,6 +86,7 @@ async function runImage(overrides: Record<string, string>): Promise<Record<strin
     ownerId: 'https://pod.example/alice',
     sourceUrl: 'https://pod.example/alice/data/files/photo.png',
     sourceResolver: 'activitypods-file',
+    visibility: 'private',
     alt: '',
     contentWarning: '',
     isSensitive: 'false',
@@ -306,6 +307,14 @@ describe('public tier and promotion', () => {
 });
 
 describe('no private store (default)', () => {
+  test('a pod upload that states no visibility stays public (older pods keep working)', async () => {
+    setEnv({ ...baseEnv(), MEDIA_PRIVATE_STORE: undefined });
+    const payload = await runImage({ sourceUrl: 'https://pod.example/carol/data/files/c.png', visibility: '' });
+    assert.equal(payload.visibility, 'public');
+    assert.notEqual(payload.canonicalUrl, 'https://pod.example/carol/data/files/c.png');
+    assert.ok(payload.canonicalUrl.startsWith(`${baseUrl}/media/`), 'served from the public tier');
+  });
+
   test('private media is not uploaded anywhere; the pod URL stays canonical', async () => {
     setEnv({ ...baseEnv(), MEDIA_PRIVATE_STORE: undefined });
     const privateDir = path.join(tmpDir, 'objects', 'objects', 'private');
