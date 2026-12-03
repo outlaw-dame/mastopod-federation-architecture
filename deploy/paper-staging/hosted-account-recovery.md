@@ -29,6 +29,24 @@ disposable runs passed on December 3, 2026:
 - [Physical recovery](https://github.com/outlaw-dame/activity-pods/actions/runs/47160859785)
   recovered two PostgreSQL 18 clusters to points before and after credential disablement.
 
+## Railway staging
+
+[The papel-staging project](https://railway.com/project/93161ec9-89dc-49a2-82a4-45220f357245)
+has a staging environment with successful PostgreSQL 18.7 and Redis 8.2
+deployments. Both have persistent volumes and no public TCP proxies. The
+PostgreSQL database has no application tables yet.
+
+Railway rejected enabling point-in-time recovery and creating a manual
+volume backup because these features require a Pro workspace. For the current
+plan, the managed PostgreSQL and Redis services can support application
+bring-up. Use a separately managed disposable PostgreSQL 18 recovery pair
+for the physical rehearsal, following the existing
+[physical recovery CI run](https://github.com/outlaw-dame/activity-pods/actions/runs/47160859785)
+for verified base backups and WAL replay. The recovered provider must point
+to that rehearsal's restored database and independently current consent
+authority. Keep a logical export and restore result labeled separately
+from physical point-in-time recovery.
+
 ## Deployment prerequisites
 
 Record the disposable deployment and exact build revisions, the trusted HTTPS
