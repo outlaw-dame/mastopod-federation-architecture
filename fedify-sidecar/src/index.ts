@@ -116,6 +116,7 @@ import { DefaultAtAccountResolver } from "./at-adapter/auth/DefaultAtAccountReso
 import { DefaultAtSessionService } from "./at-adapter/auth/DefaultAtSessionService.js";
 import { RedisSessionFamilyStateStore } from "./at-adapter/auth/SessionFamilyStateStore.js";
 import { createHttpAtPasswordVerifier } from "./at-adapter/auth/HttpAtPasswordVerifier.js";
+import { resolveAtSessionSecret } from "./at-adapter/auth/AtSessionSecret.js";
 import { LocalAtPasswordVerifier } from "./at-adapter/auth/LocalAtPasswordVerifier.js";
 import { ExternalPdsClient } from "./at-adapter/external/ExternalPdsClient.js";
 import { RedisExternalAtSessionStore } from "./at-adapter/external/ExternalAtSessionStore.js";
@@ -1020,6 +1021,16 @@ async function main() {
       throw new Error("ENABLE_XRPC_SERVER requires EXTERNAL_AT_SESSION_KEY_HEX when AT_LOCAL_FIXTURE is false");
     }
   }
+
+  // Fail closed before any listener starts: a public default secret would let
+  // anyone mint session tokens for any account.
+  const atSessionSecret = config.enableXrpcServer
+    ? resolveAtSessionSecret({
+        secret: config.atSessionSecret,
+        nodeEnv: config.nodeEnv,
+        localFixture: config.atLocalFixture,
+      })
+    : "";
 
   if (config.enableEntryway) {
     if (!config.enableAccountProvisioning) {
@@ -3023,9 +3034,7 @@ async function main() {
         );
 
         // ---- Session service ----
-        const sessionSecret =
-          config.atSessionSecret ||
-          "dev-session-secret-at-least-32-characters";
+        const sessionSecret = atSessionSecret;
         const sessionEndpointEnabled = true;
         let sessionService: any = undefined;
         let accountResolverForSession: any = undefined;

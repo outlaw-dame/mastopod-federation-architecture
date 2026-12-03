@@ -4,10 +4,7 @@ import type { AtSessionContext } from '../auth/AtSessionTypes.js';
 import { DpopVerifier } from './DpopVerifier.js';
 import type { OAuthTokenVerifyResult } from './OAuthTypes.js';
 import type { OAuthAccessTokenVerifier } from './OAuthTokenVerifier.js';
-
-function splitScope(scope: string): string[] {
-  return scope.split(/\s+/g).map((item) => item.trim()).filter(Boolean);
-}
+import { resolveOAuthPdsAccess, splitOAuthScope } from './OAuthScopePolicy.js';
 
 interface IdentityBindingLookup {
   getByCanonicalAccountId(canonicalAccountId: string): Promise<IdentityBinding | null>;
@@ -105,9 +102,8 @@ export class BackendIntrospectionTokenVerifier implements OAuthAccessTokenVerifi
       return { session: null, errorCode: 'invalid_token' };
     }
 
-    const scope = typeof introspection.scope === 'string' ? introspection.scope : '';
-    const scopeList = splitScope(scope);
-    if (!scopeList.includes('atproto')) {
+    const pdsAccess = resolveOAuthPdsAccess(splitOAuthScope(introspection.scope));
+    if (!pdsAccess) {
       return { session: null, errorCode: 'insufficient_scope' };
     }
 
@@ -120,7 +116,7 @@ export class BackendIntrospectionTokenVerifier implements OAuthAccessTokenVerifi
       canonicalAccountId: binding.canonicalAccountId,
       did: binding.atprotoDid,
       handle: binding.atprotoHandle,
-      scope: scopeList.includes('transition:generic') ? 'app_password_restricted' : 'full',
+      scope: pdsAccess,
     };
 
     return { session };
