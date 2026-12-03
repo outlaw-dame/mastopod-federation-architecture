@@ -71,6 +71,9 @@ export function registerAtAdminSubjectStatusRoutes(app: FastifyInstance, options
         updatedAt: new Date().toISOString(),
       });
     }
+    // The account's blobs follow its takedown: no links are made to them and
+    // their public copies leave the bucket and CDN until it is lifted.
+    if (takedown && options.blobLifecycle) await options.blobLifecycle.setAccountTakedown(subject.did, takedown.applied);
     return reply.send({ subject: body['subject'], ...(takedown ? { takedown } : {}), ...(deactivated ? { deactivated } : {}) });
   });
 

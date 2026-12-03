@@ -63,7 +63,7 @@ export interface AtBlobStore {
 
 /** The byte store refused the media; `code` says why. */
 export class BlobRejectedError extends Error {
-  constructor(message: string, readonly code: 'LocationMetadata' | 'UnsupportedMediaType' | 'TooLarge') {
+  constructor(message: string, readonly code: 'LocationMetadata' | 'UnsupportedMediaType' | 'TooLarge' | 'TakenDown') {
     super(message);
     this.name = 'BlobRejectedError';
   }
@@ -355,16 +355,17 @@ export class MediaPipelineAtBlobStore implements AtBlobStore {
   }
 
   /** BlobBytesJanitor: move the object out of the public bucket for a takedown. */
-  async quarantine(sha256: string, mimeType: string): Promise<void> {
-    await this.moderate(sha256, mimeType, 'quarantine');
+  async quarantine(sha256: string, mimeType: string, reason?: string): Promise<void> {
+    await this.moderate(sha256, mimeType, 'quarantine', reason);
   }
 
-  async unquarantine(sha256: string, mimeType: string): Promise<void> {
-    await this.moderate(sha256, mimeType, 'unquarantine');
+  async unquarantine(sha256: string, mimeType: string, reason?: string): Promise<void> {
+    await this.moderate(sha256, mimeType, 'unquarantine', reason);
   }
 
-  private async moderate(sha256: string, mimeType: string, action: 'quarantine' | 'unquarantine'): Promise<void> {
-    const response = await this.request(`/internal/blobs/${sha256}/${action}?mimeType=${encodeURIComponent(mimeType)}`, { method: 'POST' });
+  private async moderate(sha256: string, mimeType: string, action: 'quarantine' | 'unquarantine', reason?: string): Promise<void> {
+    const query = new URLSearchParams({ mimeType, ...(reason ? { reason } : {}) });
+    const response = await this.request(`/internal/blobs/${sha256}/${action}?${query.toString()}`, { method: 'POST' });
     await response.arrayBuffer().catch(() => undefined);
     if (!response.ok) {
       // A takedown that cannot be enforced on the bucket must not pass silently.
@@ -456,6 +457,7 @@ async function throwIfRejected(response: Response, subject: string): Promise<voi
   if (response.status === 422 && error === 'location-metadata') {
     throw new BlobRejectedError('Media carries location metadata; remove it and upload again', 'LocationMetadata');
   }
+  if (response.status === 410) throw new BlobRejectedError(`Blob ${subject} has been taken down, cannot re-upload`, 'TakenDown');
   if (response.status === 415) throw new BlobRejectedError(`Unsupported media type for ${subject}`, 'UnsupportedMediaType');
   if (response.status === 413 || (response.status === 422 && error === 'rendition-too-large')) {
     throw new BlobRejectedError(`Media too large for ${subject}`, 'TooLarge');

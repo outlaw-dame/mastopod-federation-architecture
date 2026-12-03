@@ -205,6 +205,44 @@ describe("takedowns reach the bytes", () => {
     expect(janitor.unquarantine).toHaveBeenCalledTimes(1);
   });
 
+  it("taken-down bytes are refused before anything is stored, whichever account uploads them", async () => {
+    const { lifecycle, store } = setup();
+    const blob = await lifecycle.putTemporary(DID, bytes("reported"), "image/jpeg");
+    await lifecycle.setTakedown(DID, blob.ref.$link, "MOD-1");
+    const put = vi.spyOn(store, "putBlob");
+    await expect(lifecycle.putTemporary(OTHER, bytes("reported"), "image/jpeg")).rejects.toMatchObject({ code: "BlobTakendown" });
+    await expect(lifecycle.putTemporary(DID, bytes("reported"), "image/jpeg")).rejects.toMatchObject({ code: "BlobTakendown" });
+    expect(put).not.toHaveBeenCalled();
+  });
+
+  it("an account takedown stops links to all its blobs and pulls them under a hold of its own, until lifted", async () => {
+    const store = new DefaultAtBlobStore();
+    const janitor = {
+      deleteIfUnused: vi.fn(async () => undefined),
+      quarantine: vi.fn(async (_sha: string, _mime: string, _reason?: string) => undefined),
+      unquarantine: vi.fn(async (_sha: string, _mime: string, _reason?: string) => undefined),
+    };
+    const lifecycle = new AtBlobLifecycle(store, new MemoryBlobLifecycleIndex(), { janitor });
+    const first = await lifecycle.putTemporary(DID, bytes("one"), "image/jpeg");
+    const second = await lifecycle.putTemporary(DID, bytes("two"), "image/png");
+    await lifecycle.applyWrites(DID, [
+      { action: "create", uri: `at://${DID}/app.bsky.feed.post/1`, collection: "app.bsky.feed.post", record: post(first) },
+      { action: "create", uri: `at://${DID}/app.bsky.feed.post/2`, collection: "app.bsky.feed.post", record: post(second) },
+    ]);
+
+    await lifecycle.setAccountTakedown(DID, true);
+    expect(await lifecycle.access(DID, first.ref.$link)).toBe("takendown");
+    expect(await lifecycle.access(DID, second.ref.$link)).toBe("takendown");
+    expect(janitor.quarantine).toHaveBeenCalledTimes(2);
+    expect(janitor.quarantine.mock.calls.every((call) => call[2] === `account:${DID}`)).toBe(true);
+    await expect(lifecycle.putTemporary(DID, bytes("three"), "image/jpeg")).rejects.toMatchObject({ code: "BlobTakendown" });
+
+    await lifecycle.setAccountTakedown(DID, false);
+    expect(await lifecycle.access(DID, first.ref.$link)).toBe("ok");
+    expect(janitor.unquarantine).toHaveBeenCalledTimes(2);
+    expect(janitor.unquarantine.mock.calls.every((call) => call[2] === `account:${DID}`)).toBe(true);
+  });
+
   it("com.atproto.admin.updateSubjectStatus takes down a blob and suspends an account, admin only", async () => {
     const Fastify = (await import("fastify")).default;
     const { registerAtAdminSubjectStatusRoutes } = await import("../../xrpc/AtAdminSubjectStatusRoutes.js");
@@ -233,8 +271,13 @@ describe("takedowns reach the bytes", () => {
     const repoSubject = { $type: "com.atproto.admin.defs#repoRef", did: DID };
     await app.inject({ method: "POST", url: "/xrpc/com.atproto.admin.updateSubjectStatus", headers: auth, payload: { subject: repoSubject, takedown: { applied: true }, deactivated: { applied: true } } });
     expect(binding.status).toBe("suspended");
+    // The account's other blobs follow its takedown.
+    const other = await lifecycle.putTemporary(OTHER, bytes("untouched"), "image/jpeg");
+    expect(await lifecycle.access(DID, blob.ref.$link)).toBe("takendown");
     await app.inject({ method: "POST", url: "/xrpc/com.atproto.admin.updateSubjectStatus", headers: auth, payload: { subject: repoSubject, takedown: { applied: false } } });
     expect(binding.status).toBe("active");
+    await expect(lifecycle.putTemporary(DID, bytes("after"), "image/jpeg")).resolves.toBeDefined();
+    expect(other).toBeDefined();
     await app.close();
   });
 

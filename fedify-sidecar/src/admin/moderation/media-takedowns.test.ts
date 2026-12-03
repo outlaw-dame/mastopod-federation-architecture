@@ -75,13 +75,28 @@ describe("media takedowns from the moderation dashboard", () => {
     expect(takedown.effects).toEqual({ pipelineBlocked: true, pdsBlobTakendown: true });
   });
 
+  it("refuses a takedown nothing could enforce instead of recording one that did nothing", async () => {
+    const { deps } = setup({ pipelineBaseUrl: undefined, pipelineToken: undefined });
+    await expect(handleCreateMediaTakedown(request("POST", { target: { sourceUrl: REMOTE_URL } }), deps)).rejects.toMatchObject({ status: 500 });
+    const list = (await (await handleListMediaTakedowns(request("GET", undefined, "provider:read"), deps)).json()) as { takedowns: unknown[] };
+    expect(list.takedowns).toEqual([]);
+  });
+
+  it("a pipeline call that fails after it may have applied still leaves a takedown that can be revoked", async () => {
+    const failing = vi.fn(async () => { throw new Error("timeout"); });
+    const { deps } = setup({ fetchImpl: failing as unknown as typeof fetch });
+    await expect(handleCreateMediaTakedown(request("POST", { target: { sourceUrl: REMOTE_URL } }), deps)).rejects.toThrow();
+    const list = (await (await handleListMediaTakedowns(request("GET", undefined, "provider:read"), deps)).json()) as { takedowns: Array<{ effects: { pipelineBlocked: boolean } }> };
+    expect(list.takedowns[0]?.effects.pipelineBlocked).toBe(true);
+  });
+
   it("revoking restores exactly what the takedown did", async () => {
     const { deps, pipelineCalls, pdsCalls } = setup();
     const created = await handleCreateMediaTakedown(request("POST", { target: { atDid: LOCAL_DID, atCid: CID } }), deps);
     const { takedown } = (await created.json()) as { takedown: { id: string } };
     const revoked = await handleRevokeMediaTakedown(request("POST", undefined), deps, takedown.id);
     expect(revoked.status).toBe(200);
-    expect(pipelineCalls.at(-1)).toEqual({ action: "unblock", body: { sha256: SHA_OF_CID } });
+    expect(pipelineCalls.at(-1)).toEqual({ action: "unblock", body: { sha256: SHA_OF_CID, reason: `media-takedown:${takedown.id}` } });
     expect(pdsCalls.at(-1)).toEqual([LOCAL_DID, CID, null]);
     const again = (await (await handleRevokeMediaTakedown(request("POST", undefined), deps, takedown.id)).json()) as { message: string };
     expect(again.message).toBe("Already revoked");

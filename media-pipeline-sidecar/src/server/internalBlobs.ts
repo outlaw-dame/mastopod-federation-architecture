@@ -264,8 +264,14 @@ export async function handleInternalBlobs(
       // a moderation takedown by hash, held under its own reason so revoking
       // one leaves the other in force.
       const { takeDownContent, liftContentTakedown } = await import('../remote/contentTakedown');
+      const requested = url.searchParams.get('reason');
+      if (requested !== null && !TAKEDOWN_REASON.test(requested)) {
+        writeJson(response, 400, { error: 'invalid-reason' });
+        return true;
+      }
+      const reason = requested ?? AT_BLOB_TAKEDOWN_REASON;
       if (action === 'quarantine') {
-        const result = await takeDownContent({ sha256 }, AT_BLOB_TAKEDOWN_REASON);
+        const result = await takeDownContent({ sha256 }, reason);
         const blobs = result && 'keys' in result.blobs ? result.blobs : null;
         if (result && !blobs) throw new Error('blob quarantine failed');
         writeJson(response, 200, {
@@ -274,7 +280,7 @@ export async function handleInternalBlobs(
           ...(result ? { local: result.local } : {})
         });
       } else {
-        const { lifted, restored } = await liftContentTakedown({ sha256 }, AT_BLOB_TAKEDOWN_REASON);
+        const { lifted, restored } = await liftContentTakedown({ sha256 }, reason);
         writeJson(response, 200, { moved: restored > 0, cdnPurge: 'not-configured', lifted });
       }
       return true;
@@ -304,6 +310,8 @@ export async function handleInternalBlobs(
 }
 
 const AT_BLOB_TAKEDOWN_REASON = 'at-blob';
+/** A takedown's own hold, e.g. `at-blob` or `account:did:plc:...`. */
+const TAKEDOWN_REASON = /^[A-Za-z0-9:._%-]{1,256}$/;
 
 async function isTakenDown(sha256: string): Promise<boolean> {
   // The server connects Redis at start; never wait here for a connection,

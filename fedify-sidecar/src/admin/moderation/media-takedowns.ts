@@ -127,6 +127,11 @@ export async function handleCreateMediaTakedown(req: Request, deps: MediaTakedow
   const target = parseMediaTakedownTarget(body);
   const reasonRaw = (body as Record<string, unknown>)["reason"];
   const reason = typeof reasonRaw === "string" ? reasonRaw.replace(/[\u0000-\u001F\u007F]/g, " ").trim().slice(0, 500) : undefined;
+  const canTakeDownBlob = Boolean(target.atDid && target.atCid && deps.setLocalBlobTakedown);
+  if (!(deps.pipelineBaseUrl && deps.pipelineToken) && !canTakeDownBlob) {
+    // Nothing could enforce it: refuse instead of recording a takedown that did nothing.
+    throw internal("Media pipeline is not configured for takedowns");
+  }
   const id = ulid();
   const ref = `media-takedown:${id}`;
 
@@ -150,9 +155,12 @@ export async function handleCreateMediaTakedown(req: Request, deps: MediaTakedow
   const forPipeline = pipelineTarget(target);
   const pipelineConfigured = Boolean(deps.pipelineBaseUrl && deps.pipelineToken);
   if (Object.keys(forPipeline).length > 0 && (pipelineConfigured || !record.effects.pdsBlobTakendown)) {
-    await callPipeline(deps, "block", { ...forPipeline, reason: ref });
+    // Marked before the call: a call that times out may still have been
+    // applied, and revoking an unapplied hold is harmless (it lifts only this
+    // takedown's own reason).
     record.effects.pipelineBlocked = true;
     await deps.store.put(record);
+    await callPipeline(deps, "block", { ...forPipeline, reason: ref });
   }
   return json({ takedown: record }, 201);
 }
@@ -165,7 +173,8 @@ export async function handleRevokeMediaTakedown(req: Request, deps: MediaTakedow
   if (!record) throw notFound(`Media takedown ${id} not found`);
   if (record.revoked) return json({ takedown: record, ok: true, message: "Already revoked" });
 
-  if (record.effects.pipelineBlocked) await callPipeline(deps, "unblock", pipelineTarget(record.target));
+  // Lifts this takedown's hold only: other takedowns of the same bytes stay in force.
+  if (record.effects.pipelineBlocked) await callPipeline(deps, "unblock", { ...pipelineTarget(record.target), reason: `media-takedown:${record.id}` });
   if (record.effects.pdsBlobTakendown && record.target.atDid && record.target.atCid && deps.setLocalBlobTakedown) {
     await deps.setLocalBlobTakedown(record.target.atDid, record.target.atCid, null);
   }

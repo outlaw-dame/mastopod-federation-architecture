@@ -19,7 +19,7 @@
  */
 
 import type { AtBlobRef, AtBlobStore, PutBlobOptions, StoredBlobMetadata } from './AtBlobStore.js';
-import { sha256HexFromRawBlobCid } from './BlobCid.js';
+import { rawBlobCidFromBytes, sha256HexFromRawBlobCid } from './BlobCid.js';
 import { checkBlobConstraints, findBlobRefs } from './AtBlobConstraints.js';
 
 /** The Redis commands the lifecycle needs; ioredis satisfies it. */
@@ -44,8 +44,8 @@ export interface BlobBytesJanitor {
    * Bytes are stored once per SHA-256, so a takedown hides identical bytes
    * for every account: the judgement is about the content.
    */
-  quarantine?(sha256: string, mimeType: string): Promise<void>;
-  unquarantine?(sha256: string, mimeType: string): Promise<void>;
+  quarantine?(sha256: string, mimeType: string, reason?: string): Promise<void>;
+  unquarantine?(sha256: string, mimeType: string, reason?: string): Promise<void>;
 }
 
 export interface BlobRecordWrite {
@@ -105,10 +105,18 @@ export class AtBlobLifecycle {
    * uploadBlob and by the protocol bridge before it writes the record.
    */
   async putTemporary(did: string, bytes: Uint8Array, mimeType: string, options: PutBlobOptions = {}): Promise<AtBlobRef> {
-    const meta = await this.store.putBlob(did, bytes, mimeType, options);
-    if (await this.isTakendown(did, meta.cid)) {
+    // Check before storing: storing taken-down bytes would publish them again.
+    // A takedown hides the content for every account (bytes are stored once
+    // per hash), so a takedown by any account refuses the upload.
+    const cid = rawBlobCidFromBytes(bytes);
+    if (
+      (await this.isTakendown(did, cid)) ||
+      (await this.index.scard(this.key('takendown-by', cid))) > 0 ||
+      (await this.isAccountTakendown(did))
+    ) {
       throw new BlobLifecycleError('Blob has been taken down, cannot re-upload', 'BlobTakendown');
     }
+    const meta = await this.store.putBlob(did, bytes, mimeType, options);
     await this.trackTemporary(meta);
     return toBlobRef(meta);
   }
@@ -205,7 +213,7 @@ export class AtBlobLifecycle {
 
   /** Whether getBlob may serve this blob for this DID. Temporary blobs are not served. */
   async access(did: string, cid: string): Promise<BlobAccess> {
-    if (await this.isTakendown(did, cid)) return 'takendown';
+    if ((await this.isTakendown(did, cid)) || (await this.isAccountTakendown(did))) return 'takendown';
     return (await this.isPermanent(did, cid)) ? 'ok' : 'not-found';
   }
 
@@ -249,6 +257,27 @@ export class AtBlobLifecycle {
     // Restore public serving only when no other takedown covers the same bytes.
     if ((await this.index.scard(this.key('takendown-by', cid))) > 0) return;
     if (sha256 && meta && janitor?.unquarantine) await janitor.unquarantine(sha256, meta.mimeType);
+  }
+
+  /**
+   * Applies or lifts an account takedown for its blobs: no link is made to
+   * them (access() answers 'takendown') and their public copies are pulled
+   * from the bucket and CDN, under a hold of their own so a blob takedown of
+   * the same bytes stays in force when the account comes back.
+   */
+  async setAccountTakedown(did: string, applied: boolean): Promise<void> {
+    const flag = this.key('account-takedown', did);
+    if (applied) await this.index.set(flag, '1');
+    const janitor = this.options.janitor;
+    const reason = `account:${did}`;
+    for (const cid of await this.index.smembers(this.key('permanent', did))) {
+      const sha256 = sha256HexFromRawBlobCid(cid);
+      const meta = await this.store.getBlobMetadata(did, cid);
+      if (!sha256 || !meta) continue;
+      if (applied && janitor?.quarantine) await janitor.quarantine(sha256, meta.mimeType, reason);
+      if (!applied && janitor?.unquarantine) await janitor.unquarantine(sha256, meta.mimeType, reason);
+    }
+    if (!applied) await this.index.del(flag);
   }
 
   /** Drops every blob reference of a deleted account. */
@@ -311,6 +340,10 @@ export class AtBlobLifecycle {
 
   private async isPermanent(did: string, cid: string): Promise<boolean> {
     return (await this.index.get(this.key('state', did, cid))) === 'permanent';
+  }
+
+  private async isAccountTakendown(did: string): Promise<boolean> {
+    return (await this.index.get(this.key('account-takedown', did))) !== null;
   }
 
   private async isTakendown(did: string, cid: string): Promise<boolean> {
