@@ -17,6 +17,12 @@
 import { request } from "undici";
 import { createHash, randomUUID } from "node:crypto";
 import { verifyLegacyHttpSignature } from "./legacy-http-signature-verifier.js";
+import {
+  InboundForwardBatcher,
+  forwardResultFromStatus,
+  type InboundForwardPayload,
+  type InboundForwardResult,
+} from "./inbound-forward-batcher.js";
 import { fetchRemoteActivityPubDocument } from "../federation/fep8fcf/RemoteKeyDocumentFetcher.js";
 import {
   RedisStreamsQueue,
@@ -58,6 +64,15 @@ export interface InboundWorkerConfig {
   activityPodsUrl: string;
   activityPodsToken: string;
   requestTimeoutMs: number;
+  /**
+   * How long the first copy of an activity being forwarded waits for copies of the same activity to
+   * other local inboxes, so they reach ActivityPods in one request (one account lookup and one
+   * side-effects job there; each Pod is still written on its own). 0 forwards every copy alone.
+   * Default 50 ms (INBOUND_FORWARD_BATCH_WINDOW_MS).
+   */
+  inboundForwardBatchWindowMs?: number;
+  /** Most inboxes in one forwarded request. Default 200 (INBOUND_FORWARD_BATCH_MAX). */
+  inboundForwardBatchMax?: number;
   userAgent: string;
   /** TTL for remote actor document cache entries in Redis. Defaults to 3600000 (1h). */
   actorCacheTtlMs?: number;
@@ -559,6 +574,7 @@ export class InboundWorker {
   private redpanda: RedPandaProducer;
   private config: InboundWorkerConfig;
   private adapter: FederationRuntimeAdapter;
+  private readonly inboundForwardBatcher: InboundForwardBatcher;
   private isRunning = false;
   private activeJobs = 0;
 
@@ -573,6 +589,14 @@ export class InboundWorker {
     this.adapter = config.fedifyRuntimeIntegrationEnabled
       ? (config.adapter ?? NoopFederationRuntimeAdapter)
       : NoopFederationRuntimeAdapter;
+    this.inboundForwardBatcher = new InboundForwardBatcher({
+      windowMs: Math.max(0, config.inboundForwardBatchWindowMs ?? 50),
+      maxBatch: Math.max(1, config.inboundForwardBatchMax ?? 200),
+      sendSingle: (targetInbox, payload) => this.sendInboundForward(targetInbox, payload),
+      sendBatch: (targetInboxes, payload) => this.sendInboundForwardBatch(targetInboxes, payload),
+      onBatchUnsupported: () =>
+        logger.warn("ActivityPods does not accept batched inbound forwards; forwarding each inbox alone for 10 minutes"),
+    });
   }
 
   /**
@@ -2023,69 +2047,105 @@ export class InboundWorker {
   /**
    * Forward activity to ActivityPods
    */
-  /** Forward a verified activity to ActivityPods internal inbox receiver. */
+  /**
+   * Forward a verified activity to ActivityPods' internal inbox receiver. Copies of the same activity
+   * forwarded to other local inboxes at the same time go in one request (see InboundForwardBatcher);
+   * the result is still this delivery's own.
+   */
   protected async forwardToActivityPods(
-    envelope: InboundEnvelope, 
+    envelope: InboundEnvelope,
     activity: any,
     verifiedActorUri: string
   ): Promise<{ success: boolean; permanent?: boolean; error?: string }> {
-    try {
-      // Determine target inbox from path
-      // Path format: /users/{username}/inbox or /{username}/inbox
-      const targetInbox = `${this.config.activityPodsUrl}${envelope.path}`;
-      const isBenchmark = envelope.headers?.["x-sidecar-benchmark"] === "1";
+    // Path format: /users/{username}/inbox or /{username}/inbox
+    const targetInbox = `${this.config.activityPodsUrl}${envelope.path}`;
+    const payload: InboundForwardPayload = {
+      activity,
+      verifiedActorUri,
+      receivedAt: envelope.receivedAt,
+      remoteIp: envelope.remoteIp,
+      benchmark: envelope.headers?.["x-sidecar-benchmark"] === "1",
+    };
+    return this.inboundForwardBatcher.forward(targetInbox, payload);
+  }
 
-      const response = await request(
-        `${this.config.activityPodsUrl}/api/internal/activitypub-bridge/inbox/receive`,
-        {
+  private inboundReceiveUrl(): string {
+    return `${this.config.activityPodsUrl}/api/internal/activitypub-bridge/inbox/receive`;
+  }
+
+  /** One copy, in the single-inbox form every ActivityPods version accepts. */
+  private async sendInboundForward(
+    targetInbox: string,
+    payload: InboundForwardPayload
+  ): Promise<InboundForwardResult> {
+    try {
+      const response = await request(this.inboundReceiveUrl(), {
         method: "POST",
         headers: {
           "content-type": "application/json",
           "authorization": `Bearer ${this.config.activityPodsToken}`,
         },
-        body: JSON.stringify({
-          targetInbox,
-          activity,
-          verifiedActorUri,
-          receivedAt: envelope.receivedAt,
-          remoteIp: envelope.remoteIp,
-          benchmark: isBenchmark,
-        }),
+        body: JSON.stringify({ targetInbox, ...payload }),
         bodyTimeout: this.config.requestTimeoutMs,
         headersTimeout: this.config.requestTimeoutMs,
-        }
-      );
-
-      if (response.statusCode >= 200 && response.statusCode < 300) {
-        await response.body.text();  // Consume body
-        return { success: true };
-      }
-
+      });
       const body = await response.body.text();
-      
-      // 4xx errors are permanent (except 429)
-      if (response.statusCode >= 400 && response.statusCode < 500 && response.statusCode !== 429) {
-        return { 
-          success: false, 
-          permanent: true, 
-          error: `ActivityPods returned ${response.statusCode}: ${body}` 
-        };
-      }
-
-      // 5xx and 429 are transient
-      return { 
-        success: false, 
-        permanent: false, 
-        error: `ActivityPods returned ${response.statusCode}: ${body}` 
-      };
-
+      return forwardResultFromStatus(response.statusCode, response.statusCode >= 300 ? body : undefined);
     } catch (err: any) {
-      return { 
-        success: false, 
-        permanent: false, 
-        error: `Network error: ${err.message}` 
-      };
+      return { success: false, permanent: false, error: `Network error: ${err.message}` };
     }
+  }
+
+  /**
+   * Several copies in one request. Returns a result per inbox, or null when ActivityPods rejects the
+   * batch form itself (an older version), so the batcher sends each copy alone. A transient failure of
+   * the whole request (network, 5xx, 429) throws, and every copy in it is retried like a single one.
+   */
+  private async sendInboundForwardBatch(
+    targetInboxes: string[],
+    payload: InboundForwardPayload
+  ): Promise<Map<string, InboundForwardResult> | null> {
+    let response: Awaited<ReturnType<typeof request>>;
+    try {
+      response = await request(this.inboundReceiveUrl(), {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "authorization": `Bearer ${this.config.activityPodsToken}`,
+        },
+        body: JSON.stringify({ targetInboxes, ...payload }),
+        bodyTimeout: this.config.requestTimeoutMs,
+        headersTimeout: this.config.requestTimeoutMs,
+      });
+    } catch (err: any) {
+      throw new Error(`Network error: ${err.message}`);
+    }
+    const text = await response.body.text();
+    let body: any = null;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = null;
+    }
+    if (response.statusCode === 200 && body?.batch === true && Array.isArray(body.results)) {
+      const results = new Map<string, InboundForwardResult>();
+      for (const item of body.results) {
+        if (item && typeof item.targetInbox === "string" && Number.isInteger(item.status)) {
+          results.set(item.targetInbox, forwardResultFromStatus(item.status, item.error));
+        }
+      }
+      return results;
+    }
+    // An ActivityPods that predates batches validates targetInbox and answers 400 invalid_request.
+    if (response.statusCode === 400 && body?.error === "invalid_request" && !("batch" in (body ?? {}))) {
+      return null;
+    }
+    if (response.statusCode >= 500 || response.statusCode === 429) {
+      throw new Error(`ActivityPods returned ${response.statusCode}: ${text}`);
+    }
+    // Any other answer about the request as a whole (401, 413, ...) applies to every copy in it.
+    const whole = forwardResultFromStatus(response.statusCode, text);
+    return new Map(targetInboxes.map((target) => [target, whole]));
   }
 
   private sleep(ms: number): Promise<void> {
@@ -2107,6 +2167,8 @@ export function createInboundWorker(
     activityPodsUrl: process.env["ACTIVITYPODS_URL"] || "http://localhost:3000",
     activityPodsToken: process.env["ACTIVITYPODS_TOKEN"] || "",
     requestTimeoutMs: parseInt(process.env["REQUEST_TIMEOUT_MS"] || "30000", 10),
+    inboundForwardBatchWindowMs: parseInt(process.env["INBOUND_FORWARD_BATCH_WINDOW_MS"] || "50", 10),
+    inboundForwardBatchMax: parseInt(process.env["INBOUND_FORWARD_BATCH_MAX"] || "200", 10),
     userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/1.0 (ActivityPods)",
     actorCacheTtlMs: parseInt(process.env["ACTOR_CACHE_TTL_MS"] || "3600000", 10),
     signatureTimeWindowMs: parseInt(process.env["INBOUND_SIGNATURE_TIME_WINDOW_MS"] || "3600000", 10),
