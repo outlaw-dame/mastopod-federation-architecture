@@ -36,16 +36,13 @@ has a staging environment with successful PostgreSQL 18.7 and Redis 8.2
 deployments. Both have persistent volumes and no public TCP proxies. The
 PostgreSQL database has no application tables yet.
 
-Railway rejected enabling point-in-time recovery and creating a manual
-volume backup because these features require a Pro workspace. For the current
-plan, the managed PostgreSQL and Redis services can support application
-bring-up. Use a separately managed disposable PostgreSQL 18 recovery pair
-for the physical rehearsal, following the existing
-[physical recovery CI run](https://github.com/outlaw-dame/activity-pods/actions/runs/47160859785)
-for verified base backups and WAL replay. The recovered provider must point
-to that rehearsal's restored database and independently current consent
-authority. Keep a logical export and restore result labeled separately
-from physical point-in-time recovery.
+Railway Pro is active and PostgreSQL point-in-time recovery is enabled.
+Railway created a volume snapshot before applying the change, and the
+PostgreSQL redeployment succeeded. The snapshot predates application data.
+Before the rehearsal, verify the available archive window, choose the
+pre-revocation timestamp and restore to a separate service. The recovered
+provider must use that restored database and check consent against the
+independently current authority.
 
 ## Deployment prerequisites
 
