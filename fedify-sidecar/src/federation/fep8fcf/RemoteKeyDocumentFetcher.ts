@@ -22,10 +22,49 @@ export interface RemoteKeyDocumentResult {
 
 type BoundedBody = AsyncIterable<Uint8Array> & { destroy?: () => void };
 
+export interface RemoteJsonDocumentResult {
+  document: Record<string, unknown>;
+  /** Final URL the document was served from (fragment removed, after any same-origin redirects). */
+  resolvedUrl: string;
+}
+
 export async function fetchRemoteKeyDocument(
   keyIdValue: string,
   options: RemoteKeyDocumentFetcherOptions,
 ): Promise<RemoteKeyDocumentResult | null> {
+  const maxPublicKeyPemBytes = clampInteger(
+    options.maxPublicKeyPemBytes,
+    DEFAULT_MAX_PUBLIC_KEY_PEM_BYTES,
+    1024,
+    64 * 1024,
+  );
+
+  const fetched = await fetchRemoteActivityPubDocument(keyIdValue, options);
+  if (!fetched) return null;
+
+  const publicKeyPem = extractPublicKeyPem(fetched.document, maxPublicKeyPemBytes);
+  if (!publicKeyPem) return null;
+
+  return {
+    document: fetched.document,
+    publicKeyPem,
+    resolvedUrl: fetched.resolvedUrl,
+  };
+}
+
+/**
+ * Fetch a remote ActivityPub JSON object (actor, key, or other document)
+ * through the shared pinned-DNS egress policy.
+ *
+ * - The URL fragment is dropped before fetching.
+ * - Only same-origin redirects are followed, each revalidated by the egress
+ *   policy, up to `maxRedirects`.
+ * - The response body is read with a hard byte cap and must be a JSON object.
+ */
+export async function fetchRemoteActivityPubDocument(
+  urlValue: string,
+  options: RemoteKeyDocumentFetcherOptions,
+): Promise<RemoteJsonDocumentResult | null> {
   const maxKeyIdBytes = clampInteger(options.maxKeyIdBytes, DEFAULT_MAX_KEY_ID_BYTES, 256, 16 * 1024);
   const maxResponseBytes = clampInteger(
     options.maxResponseBytes,
@@ -34,12 +73,7 @@ export async function fetchRemoteKeyDocument(
     4 * 1024 * 1024,
   );
   const maxRedirects = clampInteger(options.maxRedirects, DEFAULT_MAX_REDIRECTS, 0, 4);
-  const maxPublicKeyPemBytes = clampInteger(
-    options.maxPublicKeyPemBytes,
-    DEFAULT_MAX_PUBLIC_KEY_PEM_BYTES,
-    1024,
-    64 * 1024,
-  );
+  const keyIdValue = urlValue;
 
   if (
     typeof keyIdValue !== "string"
@@ -117,12 +151,8 @@ export async function fetchRemoteKeyDocument(
     );
     if (!document) return null;
 
-    const publicKeyPem = extractPublicKeyPem(document, maxPublicKeyPemBytes);
-    if (!publicKeyPem) return null;
-
     return {
       document,
-      publicKeyPem,
       resolvedUrl: current.toString(),
     };
   }
