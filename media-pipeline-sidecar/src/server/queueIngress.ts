@@ -18,7 +18,13 @@ const bodySchema = z.object({
   sourceResolver: z.enum(['activitypods-file']).optional(),
   alt: z.string().max(500).optional(),
   contentWarning: z.string().max(300).optional(),
-  isSensitive: z.boolean().optional()
+  isSensitive: z.boolean().optional(),
+  /**
+   * Audience of the media. Pod uploads default to MEDIA_DEFAULT_VISIBILITY
+   * (private) until a public post attaches them; the pod then re-submits the
+   * same source with visibility "public" to promote it to the public tier.
+   */
+  visibility: z.enum(['public', 'private']).optional()
 }).superRefine((value, ctx) => {
   try {
     const parsed = new URL(value.sourceUrl);
@@ -147,7 +153,18 @@ const server = createServer(async (request, response) => {
         return;
       }
 
+      const visibility = parsed.data.visibility
+        ?? (parsed.data.sourceResolver === 'activitypods-file' ? config.mediaDefaultVisibility : 'public');
+      if (visibility === 'private' && parsed.data.sourceResolver !== 'activitypods-file') {
+        writeJson(response, 400, {
+          error: 'invalid-request-body',
+          detail: 'private media must come from the activitypods-file source resolver'
+        }, locale);
+        return;
+      }
+
       await enqueue(MediaStreams.INGEST, {
+        visibility,
         traceId,
         sourceUrl: parsed.data.sourceUrl,
         ownerId,

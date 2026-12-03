@@ -91,6 +91,55 @@ Operational impact versus plain S3:
 - Gateway-read latency and propagation can differ from direct S3 reads depending on gateway caching/availability.
 - If strict low-latency media delivery is required, prefer CDN/object URL delivery and treat IPFS gateway URLs as secondary access paths.
 
+## Private media tier
+
+Pod uploads are private until a public post attaches them. The pod submits
+uploads with `visibility: "private"` (the default for the `activitypods-file`
+resolver, set by `MEDIA_DEFAULT_VISIBILITY`) and re-submits the same source
+with `visibility: "public"` when a public post uses it.
+
+| Audience | Object keys | How it is served |
+| --- | --- | --- |
+| public | `<sha256>.webp`, `<sha256>-preview.webp`, `<sha256>-thumb.webp`, `<sha256>.<ext>`, `<sha256>-<label>.mp4`, `<sha256>/<protocol>/...` (unchanged) | CDN or public bucket, `public, max-age=31536000, immutable` |
+| private, `MEDIA_PRIVATE_STORE=none` (default) | nothing is uploaded | the pod serves the original behind its own access check; the asset's canonical URL is the pod file URL |
+| private, `MEDIA_PRIVATE_STORE=local` or `s3` | `private/<hmac-name>/original.<ext>`, `preview.webp`, `thumb.webp`, `playback-<label>.mp4`, `<protocol>/...` | only `GET /media/_s/<exp>/<sig>/private/<hmac-name>/...`, a link the pod signs after its access check |
+
+The private name is `HMAC-SHA256(MEDIA_PRIVATE_NAME_SECRET, "apods-media-name-v1\n" + sha256)`, so a private key
+cannot be found from a known file. The link signature is
+`base64url(HMAC-SHA256(MEDIA_URL_SIGNING_SECRET, "apods-media-v1\n" + exp + "\n" + "private/<hmac-name>/"))`.
+It covers the whole asset prefix and sits in the path, so HLS and DASH segment URLs resolved relative to a signed
+manifest stay signed. The pod implements the same algorithm (`pod-provider/backend/utils/media-signing.js` in
+activity-pods); both test suites pin one vector.
+
+Rules the code enforces:
+
+- Private objects and private hand-off objects are stored with `private, no-store`, never get an IPFS CID or gateway
+  URL, are never sent to the shared OpenSearch index, and are never shown to third-party safety services by URL
+  (bytes only).
+- `/media/private/...`, `/media/private-transient/...` and `/media/transient-media/...` are refused without a
+  signature. Signed responses carry `Cache-Control: private, max-age=<min(time left, MEDIA_PRIVATE_MAX_CACHE_SECONDS)>`,
+  `Referrer-Policy: no-referrer` and `X-Robots-Tag: noindex`.
+- Expiries further out than `MEDIA_SIGNED_URL_MAX_TTL_SECONDS` (7 days) are refused.
+- `MEDIA_PRIVATE_STORE=s3` refuses to start if `MEDIA_PRIVATE_S3_BUCKET` is missing, is the public bucket, or is on
+  Filebase, which publishes every object's CID to the public IPFS DHT (override: `MEDIA_PRIVATE_ALLOW_IPFS_PROVIDER=true`).
+- With no private store, the process worker re-reads a private source from the pod's internal resolver instead of
+  handing the raw upload (with its EXIF data) through the public bucket.
+- When identical bytes are both private and public, the public record wins: the bytes are already public.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `MEDIA_DEFAULT_VISIBILITY` | `private` | audience of pod uploads that don't say |
+| `MEDIA_PRIVATE_STORE` | `none` | `none`, `local` or `s3` |
+| `MEDIA_PRIVATE_BASE_URL` | public base | base URL in front of `/media/` for private links (the sidecar, or a CDN that forwards `/media/_s/*` to it) |
+| `MEDIA_URL_SIGNING_SECRET` | none | 32+ characters, shared with the pod |
+| `MEDIA_PRIVATE_NAME_SECRET` | signing secret | set separately if you want to rotate the signing secret without renaming objects |
+| `MEDIA_PRIVATE_S3_BUCKET`, `MEDIA_PRIVATE_S3_ENDPOINT`, `..._REGION`, `..._ACCESS_KEY_ID`, `..._SECRET_ACCESS_KEY` | main S3 settings except the bucket | private bucket |
+| `MEDIA_SIGNED_URL_MAX_TTL_SECONDS` | `604800` | longest accepted link lifetime |
+| `MEDIA_PRIVATE_MAX_CACHE_SECONDS` | `3600` | browser cache cap for signed responses |
+
+Limitation: a public object stays on the CDN if the post that made it public is later deleted or narrowed. Removing it
+needs a reference count across owners and a CDN purge; that is follow-up work.
+
 ## Production hardening defaults
 
 - Stream payloads carry object references instead of inline media bytes.

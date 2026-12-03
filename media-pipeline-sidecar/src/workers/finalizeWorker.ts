@@ -28,7 +28,7 @@ runSecureWorker({
   batchHandler: async (messages) => {
     const rawMessages = messages.map((message) => message.message);
     const indexedAssets = buildAssets(rawMessages);
-    await indexMediaAssets(indexedAssets);
+    await indexMediaAssets(publicOnly(indexedAssets));
 
     const handledMessageIds: string[] = [];
     const failedMessages: typeof messages = [];
@@ -59,7 +59,7 @@ runSecureWorker({
 
 async function persistAndPublish(messages: Array<Record<string, string>>): Promise<void> {
   const indexedAssets = buildAssets(messages);
-  await indexMediaAssets(indexedAssets);
+  await indexMediaAssets(publicOnly(indexedAssets));
 
   for (const indexedAsset of indexedAssets) {
     const persistedAsset = await saveAsset(indexedAsset.asset);
@@ -71,6 +71,14 @@ async function persistAndPublish(messages: Array<Record<string, string>>): Promi
       },
     });
   }
+}
+
+/**
+ * The shared search index is readable across accounts, so private media
+ * (alt text, owner, URLs) is never indexed there.
+ */
+function publicOnly<T extends { asset: CanonicalAsset }>(items: T[]): T[] {
+  return items.filter((item) => item.asset.visibility !== 'private');
 }
 
 function buildAssets(messages: Array<Record<string, string>>): Array<{ asset: CanonicalAsset; signals: ReturnType<typeof parseSafetySignals> }> {
@@ -90,6 +98,7 @@ function buildAssets(messages: Array<Record<string, string>>): Array<{ asset: Ca
       height: message.height ? Number(message.height) : undefined,
       focalPoint: parseFocalPoint(message.focalPoint),
       canonicalUrl: message.canonicalUrl,
+      visibility: message.visibility === 'private' ? 'private' : 'public',
       gatewayUrl: message.gatewayUrl || undefined,
       sourceUrls: message.sourceUrl ? [message.sourceUrl] : undefined,
       variants: {

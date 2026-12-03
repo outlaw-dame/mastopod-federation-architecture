@@ -8,7 +8,7 @@ import { logger } from '../logger';
 import { renderVideoRenditions } from '../processing/video';
 import { enqueue } from '../queue/producer';
 import { runSecureWorker } from '../queue/secureWorker';
-import { buildCanonicalMediaUrl } from '../storage/cdnUrlBuilder';
+import { buildMediaObjectUrl, normalizeVisibility } from '../storage/mediaObjectLayout';
 import { downloadFromFilebaseToPath } from '../storage/filebaseClient';
 import { persistVideoRenditions } from '../storage/videoArtifactPersistence';
 import { cleanupWorkerScratchDir, createWorkerScratchDir } from '../utils/tempFiles';
@@ -52,12 +52,15 @@ runSecureWorker({
         renditions = {};
       }
 
-      const persistedRenditions = await persistVideoRenditions(message.sha256, renditions);
+      const visibility = normalizeVisibility(message.visibility);
+      const persistedRenditions = await persistVideoRenditions(message.sha256, renditions, visibility);
 
       const existingSignals = parseSafetySignals(message.signals);
       const previewBuffer = renditions.previewPath ? await readFile(renditions.previewPath) : undefined;
+      const canonicalUrl = message.canonicalUrl || buildMediaObjectUrl(originalObjectKey);
       const contentSignals = await runSafetyAdapters(safetyAdapters, {
-        url: message.canonicalUrl || buildCanonicalMediaUrl(originalObjectKey),
+        // Only public URLs are shown to third-party safety services.
+        url: visibility === 'public' ? canonicalUrl : undefined,
         buffer: previewBuffer,
         mimeType: previewBuffer ? 'image/webp' : message.mimeType
       });
@@ -69,9 +72,10 @@ runSecureWorker({
         alt: message.alt || '',
         contentWarning: message.contentWarning || '',
         isSensitive: message.isSensitive || 'false',
+        visibility,
         sha256: message.sha256,
         cid: message.cid || '',
-        canonicalUrl: message.canonicalUrl || buildCanonicalMediaUrl(originalObjectKey),
+        canonicalUrl,
         gatewayUrl: message.gatewayUrl || '',
         previewUrl: persistedRenditions.previewUrl || '',
         thumbnailUrl: persistedRenditions.thumbnailUrl || '',

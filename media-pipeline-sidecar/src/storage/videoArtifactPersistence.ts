@@ -1,10 +1,12 @@
-import { buildCanonicalMediaUrl } from './cdnUrlBuilder';
+import type { MediaVisibility } from '../config/config';
+import { buildMediaObjectUrl, mediaObjectLayout } from './mediaObjectLayout';
 import { uploadFileToFilebase } from './filebaseClient';
 import type { GeneratedVideoStreamingManifest, VideoRenditionResult } from '../processing/video';
 
 export async function persistVideoRenditions(
   sha256: string,
-  renditions: VideoRenditionResult
+  renditions: VideoRenditionResult,
+  visibility: MediaVisibility = 'public'
 ): Promise<{
   previewUrl?: string;
   thumbnailUrl?: string;
@@ -31,9 +33,10 @@ export async function persistVideoRenditions(
     }>;
   }>;
 }> {
+  const layout = mediaObjectLayout(sha256, visibility);
   const preview = renditions.previewPath
     ? await uploadFileToFilebase({
-        key: `${sha256}-preview.webp`,
+        key: layout.preview(),
         filePath: renditions.previewPath,
         contentType: 'image/webp',
         objectClass: 'image-preview'
@@ -41,7 +44,7 @@ export async function persistVideoRenditions(
     : null;
   const thumbnail = renditions.thumbnailPath
     ? await uploadFileToFilebase({
-        key: `${sha256}-thumb.webp`,
+        key: layout.thumbnail(),
         filePath: renditions.thumbnailPath,
         contentType: 'image/webp',
         objectClass: 'image-thumbnail'
@@ -50,7 +53,7 @@ export async function persistVideoRenditions(
 
   const playbackVariants = await Promise.all((renditions.playbackVariants || []).map(async (variant) => {
     const uploaded = await uploadFileToFilebase({
-      key: `${sha256}-${variant.label}.mp4`,
+      key: layout.playback(variant.label),
       filePath: variant.filePath,
       contentType: variant.mimeType,
       objectClass: 'video-playback'
@@ -58,7 +61,7 @@ export async function persistVideoRenditions(
 
     return {
       label: variant.label,
-      url: buildCanonicalMediaUrl(uploaded.key),
+      url: buildMediaObjectUrl(uploaded.key),
       mimeType: variant.mimeType,
       width: variant.width,
       height: variant.height,
@@ -67,19 +70,19 @@ export async function persistVideoRenditions(
   }));
 
   const streamingManifests = await Promise.all((renditions.streamingManifests || []).map((manifest) => {
-    return persistStreamingManifestSet(sha256, manifest);
+    return persistStreamingManifestSet(layout.streamingBase(manifest.protocol), manifest);
   }));
 
   return {
-    previewUrl: preview ? buildCanonicalMediaUrl(preview.key) : undefined,
-    thumbnailUrl: thumbnail ? buildCanonicalMediaUrl(thumbnail.key) : undefined,
+    previewUrl: preview ? buildMediaObjectUrl(preview.key) : undefined,
+    thumbnailUrl: thumbnail ? buildMediaObjectUrl(thumbnail.key) : undefined,
     playbackVariants,
     streamingManifests
   };
 }
 
 async function persistStreamingManifestSet(
-  sha256: string,
+  basePrefix: string,
   manifest: GeneratedVideoStreamingManifest
 ): Promise<{
   protocol: 'hls' | 'dash';
@@ -95,8 +98,6 @@ async function persistStreamingManifestSet(
     bitrateKbps?: number;
   }>;
 }> {
-  const basePrefix = `${sha256}/${manifest.protocol}`;
-
   await Promise.all(manifest.artifactFiles.map((artifact) => uploadFileToFilebase({
     key: `${basePrefix}/${artifact.relativePath}`,
     filePath: artifact.filePath,
@@ -106,12 +107,12 @@ async function persistStreamingManifestSet(
 
   return {
     protocol: manifest.protocol,
-    url: buildCanonicalMediaUrl(`${basePrefix}/${manifest.relativePath}`),
+    url: buildMediaObjectUrl(`${basePrefix}/${manifest.relativePath}`),
     mimeType: manifest.mimeType,
     defaultVariantLabel: manifest.defaultVariantLabel,
     variants: manifest.variants.map((variant) => ({
       label: variant.label,
-      url: buildCanonicalMediaUrl(`${basePrefix}/${variant.relativePath}`),
+      url: buildMediaObjectUrl(`${basePrefix}/${variant.relativePath}`),
       mimeType: variant.mimeType,
       width: variant.width,
       height: variant.height,

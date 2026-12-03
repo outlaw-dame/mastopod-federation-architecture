@@ -38,6 +38,19 @@ function parsePositiveIntList(value: string | undefined, fallback: number[]): nu
   return parsed.length > 0 ? parsed : fallback;
 }
 
+export type MediaVisibility = 'public' | 'private';
+export type MediaPrivateStoreMode = 'none' | 'local' | 's3';
+
+function parseVisibility(value: string | undefined, fallback: MediaVisibility): MediaVisibility {
+  const normalized = (value || '').trim().toLowerCase();
+  return normalized === 'public' || normalized === 'private' ? normalized : fallback;
+}
+
+function parsePrivateStoreMode(value: string | undefined): MediaPrivateStoreMode {
+  const normalized = (value || '').trim().toLowerCase();
+  return normalized === 'local' || normalized === 's3' ? normalized : 'none';
+}
+
 type VideoDeliveryPreference = 'playback' | 'original' | 'stream:hls' | 'stream:dash';
 
 function parseVideoDeliveryOrder(
@@ -135,6 +148,38 @@ function loadConfigFromEnv() {
       '/api/internal/media-pipeline/resolve-source'
     ),
     cloudflareMediaDomain: process.env.CLOUDFLARE_MEDIA_DOMAIN || '',
+    /**
+     * Audience assumed for pod uploads whose post audience is not known yet.
+     * Pod uploads are private until a public post attaches them.
+     */
+    mediaDefaultVisibility: parseVisibility(process.env.MEDIA_DEFAULT_VISIBILITY, 'private'),
+    /**
+     * Where derivatives of non-public media are stored.
+     * - none (default): nothing is uploaded; the pod keeps serving the
+     *   original behind its access check.
+     * - local: the sidecar's own file store, served only through signed links.
+     * - s3: a separate, non-public, non-IPFS bucket, served only through
+     *   signed links.
+     */
+    mediaPrivateStore: parsePrivateStoreMode(process.env.MEDIA_PRIVATE_STORE),
+    mediaPrivateBaseUrl: (process.env.MEDIA_PRIVATE_BASE_URL || '').trim(),
+    mediaUrlSigningSecret: process.env.MEDIA_URL_SIGNING_SECRET || '',
+    mediaPrivateNameSecret: process.env.MEDIA_PRIVATE_NAME_SECRET || process.env.MEDIA_URL_SIGNING_SECRET || '',
+    mediaSignedUrlMaxTtlSeconds: parsePositiveInt(process.env.MEDIA_SIGNED_URL_MAX_TTL_SECONDS, 7 * 24 * 60 * 60),
+    mediaPrivateMaxCacheSeconds: parsePositiveInt(process.env.MEDIA_PRIVATE_MAX_CACHE_SECONDS, 3600),
+    mediaPrivateAllowIpfsProvider: parseBoolean(process.env.MEDIA_PRIVATE_ALLOW_IPFS_PROVIDER, false),
+    /** Ask the store for an IPFS CID on public originals (Filebase). Optional; CDN URLs stay primary. */
+    mediaIpfsLinksEnabled: parseBoolean(process.env.MEDIA_IPFS_LINKS_ENABLED, true),
+    /** Skip re-uploading content-addressed objects that already exist (HEAD before PUT). */
+    mediaSkipExistingObjects: parseBoolean(process.env.MEDIA_SKIP_EXISTING_OBJECTS, true),
+    privateS3: {
+      endpoint: process.env.MEDIA_PRIVATE_S3_ENDPOINT || process.env.S3_ENDPOINT || 'https://s3.filebase.com',
+      region: process.env.MEDIA_PRIVATE_S3_REGION || process.env.S3_REGION || 'us-east-1',
+      bucket: process.env.MEDIA_PRIVATE_S3_BUCKET || '',
+      accessKeyId: process.env.MEDIA_PRIVATE_S3_ACCESS_KEY_ID || process.env.S3_ACCESS_KEY_ID || '',
+      secretAccessKey: process.env.MEDIA_PRIVATE_S3_SECRET_ACCESS_KEY || process.env.S3_SECRET_ACCESS_KEY || '',
+      forcePathStyle: parseBoolean(process.env.MEDIA_PRIVATE_S3_FORCE_PATH_STYLE ?? process.env.S3_FORCE_PATH_STYLE, true)
+    },
     ipfsGatewayBase: process.env.IPFS_GATEWAY_BASE || process.env.FILEBASE_GATEWAY_BASE || 'https://ipfs.filebase.io/ipfs',
     filebaseGatewayBase: process.env.FILEBASE_GATEWAY_BASE || 'https://ipfs.filebase.io/ipfs',
     safeBrowsingApiKey: process.env.SAFE_BROWSING_API_KEY || '',
@@ -166,10 +211,14 @@ export function reloadConfigFromEnv(): void {
   const nextRedpanda = next.redpanda;
   const currentS3 = config.s3;
   const currentRedpanda = config.redpanda;
+  const nextPrivateS3 = next.privateS3;
+  const currentPrivateS3 = config.privateS3;
 
   Object.assign(config, next);
   Object.assign(currentS3, nextS3);
   Object.assign(currentRedpanda, nextRedpanda);
   config.s3 = currentS3;
   config.redpanda = currentRedpanda;
+  Object.assign(currentPrivateS3, nextPrivateS3);
+  config.privateS3 = currentPrivateS3;
 }

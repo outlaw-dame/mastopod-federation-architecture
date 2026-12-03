@@ -8,7 +8,10 @@ import { processImage, processImageFile, sha256 } from '../processing/image';
 import { generateBlurPreview } from '../processing/blurPreview';
 import { enqueue } from '../queue/producer';
 import { runSecureWorker } from '../queue/secureWorker';
-import { buildCanonicalMediaUrl, buildGatewayUrl } from '../storage/cdnUrlBuilder';
+import { buildGatewayUrl } from '../storage/cdnUrlBuilder';
+import { buildMediaObjectUrl, mediaObjectLayout, normalizeVisibility, shouldUploadDerivatives } from '../storage/mediaObjectLayout';
+import { tryResolveTrustedActivityPodsSource } from '../ingest/trustedPodSource';
+import { NonRetryableMediaPipelineError } from '../utils/errorHandling';
 import { deleteFromFilebase, downloadFromFilebaseToPath, uploadToFilebase } from '../storage/filebaseClient';
 import { cleanupWorkerScratchDir, createWorkerScratchDir } from '../utils/tempFiles';
 
@@ -27,35 +30,58 @@ runSecureWorker({
     let scratchDir: string | undefined;
 
     try {
+      const visibility = normalizeVisibility(message.visibility);
       const processed = transientKey
         ? await processTransientImage(transientKey, (dir) => {
             scratchDir = dir;
           })
-        : await processInlineImage(message.bytesBase64 || '');
+        : message.refetchFromPod === 'true'
+          ? await processPodSourceImage(message, (dir) => {
+              scratchDir = dir;
+            })
+          : await processInlineImage(message.bytesBase64 || '');
       const blurPreview = await generateBlurPreview(processed.buffer);
-
       const fileHash = sha256(processed.buffer);
-      const originalKey = `${fileHash}.webp`;
-      const previewKey = `${fileHash}-preview.webp`;
-      const thumbnailKey = `${fileHash}-thumb.webp`;
+      const existingSignals = parseSafetySignals(message.signals);
 
+      if (!shouldUploadDerivatives(visibility)) {
+        // No private store: private media never leaves the pod. The pipeline
+        // still extracts metadata and safety signals; the pod keeps serving
+        // the original behind its own access check.
+        const contentSignals = await runSafetyAdapters(safetyAdapters, {
+          buffer: processed.buffer,
+          mimeType: 'image/webp'
+        });
+        await enqueue(MediaStreams.FINALIZE, buildFinalizeMessage(message, {
+          visibility,
+          sha256: fileHash,
+          canonicalUrl: requirePodSourceUrl(message),
+          size: processed.buffer.byteLength,
+          width: processed.width,
+          height: processed.height,
+          signals: [...existingSignals, ...contentSignals]
+        }));
+        return;
+      }
+
+      const layout = mediaObjectLayout(fileHash, visibility);
       const [original, preview, thumbnail] = await Promise.all([
         uploadToFilebase({
-          key: originalKey,
+          key: layout.original('webp'),
           body: processed.buffer,
           contentType: 'image/webp',
-          resolveCid: true,
+          resolveCid: visibility === 'public',
           objectClass: 'canonical-original'
         }),
         uploadToFilebase({
-          key: previewKey,
+          key: layout.preview(),
           body: blurPreview,
           contentType: 'image/webp',
           objectClass: 'image-preview'
         }),
         processed.thumbnail
           ? uploadToFilebase({
-              key: thumbnailKey,
+              key: layout.thumbnail(),
               body: processed.thumbnail,
               contentType: 'image/webp',
               objectClass: 'image-thumbnail'
@@ -63,32 +89,27 @@ runSecureWorker({
           : Promise.resolve(null)
       ]);
 
-      const existingSignals = parseSafetySignals(message.signals);
+      const canonicalUrl = buildMediaObjectUrl(original.key);
       const contentSignals = await runSafetyAdapters(safetyAdapters, {
-        url: buildCanonicalMediaUrl(original.key),
+        // Only public URLs are shown to third-party safety services.
+        url: visibility === 'public' ? canonicalUrl : undefined,
         buffer: processed.buffer,
         mimeType: 'image/webp'
       });
 
-      await enqueue(MediaStreams.FINALIZE, {
-        traceId: message.traceId,
-        ownerId: message.ownerId,
-        sourceUrl: message.sourceUrl || '',
-        alt: message.alt || '',
-        contentWarning: message.contentWarning || '',
-        isSensitive: message.isSensitive || 'false',
+      await enqueue(MediaStreams.FINALIZE, buildFinalizeMessage(message, {
+        visibility,
         sha256: fileHash,
-        cid: original.cid || '',
-        canonicalUrl: buildCanonicalMediaUrl(original.key),
-        gatewayUrl: buildGatewayUrl(original.cid) || '',
-        previewUrl: buildCanonicalMediaUrl(preview.key),
-        thumbnailUrl: thumbnail ? buildCanonicalMediaUrl(thumbnail.key) : '',
-        mimeType: 'image/webp',
-        size: String(processed.buffer.byteLength),
-        width: String(processed.width || ''),
-        height: String(processed.height || ''),
-        signals: serializeSafetySignals([...existingSignals, ...contentSignals], config.maxSignalPayloadBytes)
-      });
+        cid: original.cid,
+        canonicalUrl,
+        gatewayUrl: visibility === 'public' ? buildGatewayUrl(original.cid) : undefined,
+        previewUrl: buildMediaObjectUrl(preview.key),
+        thumbnailUrl: thumbnail ? buildMediaObjectUrl(thumbnail.key) : undefined,
+        size: processed.buffer.byteLength,
+        width: processed.width,
+        height: processed.height,
+        signals: [...existingSignals, ...contentSignals]
+      }));
     } finally {
       if (transientKey) {
         await deleteTransientObject(transientKey, message.traceId);
@@ -97,6 +118,70 @@ runSecureWorker({
     }
   }
 });
+
+function buildFinalizeMessage(
+  message: Record<string, string>,
+  result: {
+    visibility: 'public' | 'private';
+    sha256: string;
+    canonicalUrl: string;
+    cid?: string;
+    gatewayUrl?: string;
+    previewUrl?: string;
+    thumbnailUrl?: string;
+    size: number;
+    width?: number;
+    height?: number;
+    signals: ReturnType<typeof parseSafetySignals>;
+  }
+): Record<string, string> {
+  return {
+    traceId: message.traceId,
+    ownerId: message.ownerId,
+    sourceUrl: message.sourceUrl || '',
+    alt: message.alt || '',
+    contentWarning: message.contentWarning || '',
+    isSensitive: message.isSensitive || 'false',
+    visibility: result.visibility,
+    sha256: result.sha256,
+    cid: result.cid || '',
+    canonicalUrl: result.canonicalUrl,
+    gatewayUrl: result.gatewayUrl || '',
+    previewUrl: result.previewUrl || '',
+    thumbnailUrl: result.thumbnailUrl || '',
+    mimeType: 'image/webp',
+    size: String(result.size),
+    width: String(result.width || ''),
+    height: String(result.height || ''),
+    signals: serializeSafetySignals(result.signals, config.maxSignalPayloadBytes)
+  };
+}
+
+function requirePodSourceUrl(message: Record<string, string>): string {
+  if (!message.sourceUrl) {
+    throw new NonRetryableMediaPipelineError({
+      code: 'PRIVATE_SOURCE_URL_MISSING',
+      message: 'Private media without a private store needs the pod source URL as its canonical URL'
+    });
+  }
+  return message.sourceUrl;
+}
+
+async function processPodSourceImage(
+  message: Record<string, string>,
+  onScratchDir: (dirPath: string) => void
+): Promise<Awaited<ReturnType<typeof processImageFile>>> {
+  const scratchDir = await createWorkerScratchDir('process-image');
+  onScratchDir(scratchDir);
+  const resolved = await tryResolveTrustedActivityPodsSource(message, scratchDir);
+  if (!resolved) {
+    throw new NonRetryableMediaPipelineError({
+      code: 'PRIVATE_SOURCE_UNAVAILABLE',
+      message: 'The pod did not return the private source for processing'
+    });
+  }
+  return processImageFile(path.join(scratchDir, 'source.bin'));
+}
 
 async function processTransientImage(
   transientKey: string,

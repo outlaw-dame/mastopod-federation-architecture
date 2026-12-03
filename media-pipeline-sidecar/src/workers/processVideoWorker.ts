@@ -4,7 +4,11 @@ import { logger } from '../logger';
 import { processVideoFile, videoExtensionForMime } from '../processing/video';
 import { enqueue } from '../queue/producer';
 import { runSecureWorker } from '../queue/secureWorker';
-import { buildCanonicalMediaUrl, buildGatewayUrl } from '../storage/cdnUrlBuilder';
+import { rename } from 'node:fs/promises';
+import { buildGatewayUrl } from '../storage/cdnUrlBuilder';
+import { buildMediaObjectUrl, mediaObjectLayout, normalizeVisibility, shouldUploadDerivatives } from '../storage/mediaObjectLayout';
+import { tryResolveTrustedActivityPodsSource } from '../ingest/trustedPodSource';
+import { NonRetryableMediaPipelineError } from '../utils/errorHandling';
 import { deleteFromFilebase, downloadFromFilebaseToPath, uploadFileToFilebase } from '../storage/filebaseClient';
 import { cleanupWorkerScratchDir, createWorkerScratchDir } from '../utils/tempFiles';
 
@@ -24,20 +28,67 @@ runSecureWorker({
     let deleteTransientOnExit = false;
 
     try {
-      if (!transientKey) {
+      const visibility = normalizeVisibility(message.visibility);
+      scratchDir = await createWorkerScratchDir('process-video');
+      const inputPath = path.join(scratchDir, 'source-video.bin');
+
+      if (transientKey) {
+        await downloadFromFilebaseToPath(transientKey, inputPath);
+      } else if (message.refetchFromPod === 'true') {
+        const resolved = await tryResolveTrustedActivityPodsSource(message, scratchDir);
+        if (!resolved) {
+          throw new NonRetryableMediaPipelineError({
+            code: 'PRIVATE_SOURCE_UNAVAILABLE',
+            message: 'The pod did not return the private source for processing'
+          });
+        }
+        await rename(path.join(scratchDir, 'source.bin'), inputPath);
+      } else {
         throw new Error('Missing transient video object reference');
       }
 
-      scratchDir = await createWorkerScratchDir('process-video');
-      const inputPath = path.join(scratchDir, 'source-video.bin');
-      await downloadFromFilebaseToPath(transientKey, inputPath);
-
       const processed = await processVideoFile(inputPath, message.mimeType);
+
+      if (!shouldUploadDerivatives(visibility)) {
+        // No private store: private video never leaves the pod; skip
+        // renditions (they would have nowhere private to live) and finalize
+        // with metadata only. The pod keeps serving the original.
+        if (!message.sourceUrl) {
+          throw new NonRetryableMediaPipelineError({
+            code: 'PRIVATE_SOURCE_URL_MISSING',
+            message: 'Private media without a private store needs the pod source URL as its canonical URL'
+          });
+        }
+        await enqueue(MediaStreams.FINALIZE, {
+          traceId: message.traceId,
+          ownerId: message.ownerId,
+          sourceUrl: message.sourceUrl,
+          alt: message.alt || '',
+          contentWarning: message.contentWarning || '',
+          isSensitive: message.isSensitive || 'false',
+          visibility,
+          sha256: processed.sha256,
+          cid: '',
+          canonicalUrl: message.sourceUrl,
+          gatewayUrl: '',
+          previewUrl: '',
+          thumbnailUrl: '',
+          playbackVariants: '',
+          streamingManifests: '',
+          mimeType: processed.mimeType,
+          size: String(processed.size),
+          signals: message.signals || '[]'
+        });
+        deleteTransientOnExit = true;
+        return;
+      }
+
+      const layout = mediaObjectLayout(processed.sha256, visibility);
       const original = await uploadFileToFilebase({
-        key: `${processed.sha256}.${videoExtensionForMime(processed.mimeType)}`,
+        key: layout.original(videoExtensionForMime(processed.mimeType)),
         filePath: inputPath,
         contentType: processed.mimeType,
-        resolveCid: true,
+        resolveCid: visibility === 'public',
         objectClass: 'canonical-original'
       });
 
@@ -48,11 +99,12 @@ runSecureWorker({
         alt: message.alt || '',
         contentWarning: message.contentWarning || '',
         isSensitive: message.isSensitive || 'false',
+        visibility,
         sha256: processed.sha256,
         cid: original.cid || '',
         originalObjectKey: original.key,
-        canonicalUrl: buildCanonicalMediaUrl(original.key),
-        gatewayUrl: buildGatewayUrl(original.cid) || '',
+        canonicalUrl: buildMediaObjectUrl(original.key),
+        gatewayUrl: visibility === 'public' ? buildGatewayUrl(original.cid) || '' : '',
         mimeType: processed.mimeType,
         size: String(processed.size),
         signals: message.signals || '[]'
