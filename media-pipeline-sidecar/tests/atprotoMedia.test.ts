@@ -24,6 +24,14 @@ let image: typeof import('../src/processing/image.ts');
 let assets: typeof import('../src/storage/assetStore.ts');
 
 const auth = { authorization: `Bearer ${TOKEN}` };
+const ffmpegSkip = (() => {
+  try {
+    execFileSync('ffmpeg', ['-hide_banner', '-encoders'], { stdio: 'pipe' }).toString().includes('libx264') || (() => { throw new Error(); })();
+    return false;
+  } catch {
+    return 'ffmpeg with libx264 is not installed';
+  }
+})();
 const sha = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 
 before(async () => {
@@ -118,7 +126,7 @@ describe('ATProto renditions', () => {
     assert.equal(transparent.mimeType, 'image/png');
   });
 
-  test('post video comes out as MP4 without container metadata', async () => {
+  test('post video comes out as MP4 without container metadata', { skip: ffmpegSkip }, async () => {
     const workDir = await mkdtemp(path.join(os.tmpdir(), 'video-src-'));
     try {
       const source = path.join(workDir, 'in.mp4');
@@ -140,7 +148,7 @@ describe('ATProto renditions', () => {
 });
 
 describe('stored video originals', () => {
-  test('are remuxed without container metadata', async () => {
+  test('are remuxed without container metadata', { skip: ffmpegSkip }, async () => {
     const { stripVideoContainerMetadata } = await import('../src/processing/video.ts');
     const workDir = await mkdtemp(path.join(os.tmpdir(), 'video-strip-'));
     try {
