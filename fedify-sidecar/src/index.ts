@@ -3716,6 +3716,16 @@ async function main() {
             canonicalPublisher,
             activityPubReportForwardingService: activityPubReportForwardingService || undefined,
             atprotoReportForwardingService: atprotoReportForwardingService || undefined,
+            mediaTakedowns: {
+              pipelineBaseUrl: process.env["MEDIA_PIPELINE_BLOB_BASE_URL"] || undefined,
+              pipelineToken: process.env["MEDIA_PIPELINE_BLOB_TOKEN"] || undefined,
+              setLocalBlobTakedown: async (did: string, cid: string, ref: string | null) => {
+                const binding = await identityRepo?.getByAtprotoDid(did);
+                if (!binding || binding.atprotoSource === "external") return false;
+                await blobLifecycle.setTakedown(did, cid, ref);
+                return true;
+              },
+            },
           });
           moderationBridgeRedisClient = moderationRegistration.redisClient;
           moderationBridgeStore = moderationRegistration.store;

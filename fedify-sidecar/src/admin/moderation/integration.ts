@@ -13,6 +13,7 @@ import type { ModerationBridgeDeps, ModerationBridgeStore } from "./types.js";
 import type { CanonicalIntentPublisher } from "../../protocol-bridge/canonical/CanonicalIntentPublisher.js";
 import type { ActivityPubReportForwardingService } from "./ActivityPubReportForwardingService.js";
 import type { AtprotoReportForwardingService } from "./AtprotoReportForwardingService.js";
+import { InMemoryMediaTakedownStore, RedisMediaTakedownStore } from "./media-takedowns.js";
 
 interface RegisterOptions {
   app: any;
@@ -38,6 +39,12 @@ interface RegisterOptions {
   canonicalPublisher?: CanonicalIntentPublisher;
   activityPubReportForwardingService?: Pick<ActivityPubReportForwardingService, "handleCanonicalEvent">;
   atprotoReportForwardingService?: Pick<AtprotoReportForwardingService, "handleCanonicalEvent">;
+  /** Media takedowns: the media pipeline's internal API and the PDS blob takedown. */
+  mediaTakedowns?: {
+    pipelineBaseUrl?: string;
+    pipelineToken?: string;
+    setLocalBlobTakedown?: (did: string, cid: string, ref: string | null) => Promise<boolean>;
+  };
 }
 
 function parsePermissions(req: Request): Set<string> {
@@ -234,6 +241,16 @@ export async function registerModerationBridgeIntegration(options: RegisterOptio
     activityPubReportForwardingService: options.activityPubReportForwardingService,
     atprotoReportForwardingService: options.atprotoReportForwardingService,
     now,
+    ...(options.mediaTakedowns
+      ? {
+          mediaTakedowns: {
+            ...options.mediaTakedowns,
+            store: redisClient
+              ? new RedisMediaTakedownStore(redisClient, `${options.redisPrefix}:media-takedown`)
+              : new InMemoryMediaTakedownStore(),
+          },
+        }
+      : {}),
   });
 
   options.logger.info(
