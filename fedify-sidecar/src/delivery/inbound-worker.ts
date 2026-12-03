@@ -171,7 +171,14 @@ export interface InboundWorkerConfig {
    * Supersedes the in-process seenActivityIds for production deployments.
    */
   inboundIdempotencyGuard?: {
+    /** Provider-wide first sighting of an activity id (gates Stream/AT/canonical publication). */
     claimIfNew(activityId: string): Promise<boolean>;
+    /**
+     * First delivery of an activity id to one target inbox path. Local actors advertise no
+     * sharedInbox, so remote servers deliver the same activity once per local recipient inbox;
+     * each of those deliveries must be forwarded. Guards without it fall back to claimIfNew.
+     */
+    claimDeliveryIfNew?(activityId: string, targetPath: string): Promise<boolean>;
   };
   /**
    * Optional provider-level Announce (boost) aggregator.
@@ -186,7 +193,8 @@ export interface InboundWorkerConfig {
    * deduplicates by activity ID).
    */
   announceAggregator?: {
-    claimIfNew(actorUri: string, objectId: string): Promise<boolean>;
+    /** `scope` (the target inbox path) keeps one local recipient's boost from suppressing another's. */
+    claimIfNew(actorUri: string, objectId: string, scope?: string): Promise<boolean>;
   };
   /**
    * Full set of provider actor URIs (canonical + aliases, e.g.
@@ -1310,8 +1318,14 @@ export class InboundWorker {
         const activityId = String(activity.id);
 
         // Durable Redis idempotency guard (production path — survives restarts).
-        if (this.config.inboundIdempotencyGuard) {
-          const isNew = await this.config.inboundIdempotencyGuard.claimIfNew(activityId);
+        // Keyed per target inbox: the same activity delivered to two local inboxes is two
+        // deliveries. A requeued envelope (attempt > 0) is this worker's own retry of a delivery
+        // its first attempt already claimed, so it is not checked again.
+        if (this.config.inboundIdempotencyGuard && envelope.attempt === 0) {
+          const guard = this.config.inboundIdempotencyGuard;
+          const isNew = guard.claimDeliveryIfNew
+            ? await guard.claimDeliveryIfNew(activityId, envelope.path)
+            : await guard.claimIfNew(activityId);
           if (!isNew) {
             metrics.inboundActivityPubActivities.inc({ stage: "duplicate", activity_type: activityType });
             await this.queue.ack("inbound", messageId);
@@ -1323,18 +1337,41 @@ export class InboundWorker {
           }
         }
 
-        // In-process dedup (lightweight secondary guard, primarily for tests).
-        if (this.config.seenActivityIds) {
-          if (this.config.seenActivityIds.has(activityId)) {
+        // In-process dedup (lightweight secondary guard, primarily for tests), also per inbox.
+        const deliveryKey = `${activityId}\u0000${envelope.path}`;
+        if (this.config.seenActivityIds && envelope.attempt === 0) {
+          if (this.config.seenActivityIds.has(deliveryKey)) {
             await this.queue.ack("inbound", messageId);
             logger.debug("Duplicate activity suppressed by in-process idempotency gate", {
               activityId,
             });
             return;
           }
-          this.config.seenActivityIds.add(activityId);
+          this.config.seenActivityIds.add(deliveryKey);
         }
       }
+
+      // Provider-wide work (Stream1/Stream2 publication, tombstones, AT projection, canonical
+      // events, relay webhook, replies backfill) must happen once per activity, not once per local
+      // inbox that receives it. Claimed lazily, only where that work runs, so a delivery that fails
+      // before reaching it leaves the claim for its retry or for another inbox's copy.
+      let providerEffectsClaim: Promise<boolean> | undefined;
+      const shouldRunProviderEffects = (): Promise<boolean> => {
+        if (!providerEffectsClaim) {
+          const guard = this.config.inboundIdempotencyGuard;
+          providerEffectsClaim =
+            activity.id && guard?.claimDeliveryIfNew
+              ? guard.claimIfNew(String(activity.id)).catch((err: Error) => {
+                  logger.warn("Provider-wide claim failed; running provider-wide work anyway", {
+                    envelopeId: envelope.envelopeId,
+                    error: err.message,
+                  });
+                  return true;
+                })
+              : Promise.resolve(true);
+        }
+        return providerEffectsClaim;
+      };
 
       // Step 3.8: Provider-level Announce aggregation.
       // Deduplicates Announce (boost) activities at the (actor, boosted-object)
@@ -1346,10 +1383,10 @@ export class InboundWorker {
       //
       // Activities with no resolvable object URI fall through unchanged: the
       // idempotency guard above already handles them by activity ID.
-      if (activityType === "Announce" && this.config.announceAggregator) {
+      if (activityType === "Announce" && this.config.announceAggregator && envelope.attempt === 0) {
         const objectId = extractAnnounceObjectId(activity);
         if (objectId) {
-          const isNew = await this.config.announceAggregator.claimIfNew(verifiedActorUri, objectId);
+          const isNew = await this.config.announceAggregator.claimIfNew(verifiedActorUri, objectId, envelope.path);
           if (!isNew) {
             metrics.inboundActivityPubActivities.inc({ stage: "announce_aggregated", activity_type: activityType });
             await this.queue.ack("inbound", messageId);
@@ -1391,7 +1428,8 @@ export class InboundWorker {
       if (isSidecarActor) {
         metrics.inboundActivityPubActivities.inc({ stage: "sidecar_actor_uri", activity_type: activityType });
         await this.queue.ack("inbound", messageId);
-        if (isPublic) {
+        const runProviderEffects = await shouldRunProviderEffects();
+        if (isPublic && runProviderEffects) {
           try {
             await this.redpanda.publishToStream2({
               activity,
@@ -1413,10 +1451,12 @@ export class InboundWorker {
           }
         }
         // Canonical publisher (fault-isolated) for sidecar actor activities
-        await this.invokeCanonicalPublisher(
-          { activity, actorUri: verifiedActorUri, isPublic, isPrivate: !isPublic, isLocal: false },
-          envelope.envelopeId,
-        );
+        if (runProviderEffects) {
+          await this.invokeCanonicalPublisher(
+            { activity, actorUri: verifiedActorUri, isPublic, isPrivate: !isPublic, isLocal: false },
+            envelope.envelopeId,
+          );
+        }
         logger.info("Inbound activity handled for sidecar actor (actor URI path)", {
           envelopeId: envelope.envelopeId,
           actorUri: verifiedActorUri,
@@ -1437,7 +1477,8 @@ export class InboundWorker {
       if (isLocalActor) {
         metrics.inboundActivityPubActivities.inc({ stage: "local_actor", activity_type: activityType });
         await this.queue.ack("inbound", messageId);
-        if (isPublic) {
+        const runProviderEffects = await shouldRunProviderEffects();
+        if (isPublic && runProviderEffects) {
           try {
             await this.redpanda.publishToStream1({
               activity,
@@ -1454,8 +1495,8 @@ export class InboundWorker {
           }
         }
         // AT projection + canonical (fault-isolated) for local activities
-        await this.invokeAtProjection(activity, verifiedActorUri, envelope.envelopeId);
-        {
+        if (runProviderEffects) {
+          await this.invokeAtProjection(activity, verifiedActorUri, envelope.envelopeId);
           const kind =
             activityType === "Update"
               ? "PostEdit"
@@ -1484,7 +1525,8 @@ export class InboundWorker {
         if (this.config.sidecarActorPaths.has(pathWithoutInbox)) {
           metrics.inboundActivityPubActivities.inc({ stage: "sidecar_actor", activity_type: activityType });
           await this.queue.ack("inbound", messageId);
-          if (isPublic) {
+          const runProviderEffects = await shouldRunProviderEffects();
+          if (isPublic && runProviderEffects) {
             try {
               await this.redpanda.publishToStream2({
                 activity,
@@ -1510,7 +1552,7 @@ export class InboundWorker {
             path: envelope.path,
             activityType,
           });
-          if (this.config.apRemoteWebhookUrl && isPublic) {
+          if (this.config.apRemoteWebhookUrl && isPublic && runProviderEffects) {
             try {
               await request(this.config.apRemoteWebhookUrl, {
                 method: "POST",
@@ -1595,101 +1637,104 @@ export class InboundWorker {
         forwardedSuccessfully = true;
       }
 
-      // Step 6: Publish public activities to Stream2 (remote actors only).
-      if (isPublic) {
-        try {
-          await this.redpanda.publishToStream2({
-            activity,
-            actorUri: verifiedActorUri,
-            receivedAt: envelope.receivedAt,
-            path: envelope.path,
-            meta: searchEventMeta,
-            delivery: {
-              forwarding: "attempted",
-              recipientCount: recipientCounts.total,
-              localRecipientCount: recipientCounts.local,
-            },
-          });
-          logger.debug("Published to Stream2", {
-            activityId: activity.id,
-            type: activity.type,
-          });
-        } catch (err: any) {
-          // Log but don't fail — Stream2 is best-effort
-          logger.error("Failed to publish to Stream2", {
-            envelopeId: envelope.envelopeId,
-            error: err.message,
-          });
-        }
-
-        // Step 6.1: Tombstone lifecycle activities that remove content.
-        const tombstoneTypes = new Set(["Delete", "Undo"]);
-        if (tombstoneTypes.has(String(activity.type))) {
+      // Steps 6-6.9 are provider-wide: once per activity, however many local inboxes receive it.
+      if (await shouldRunProviderEffects()) {
+        // Step 6: Publish public activities to Stream2 (remote actors only).
+        if (isPublic) {
           try {
-            const objectId =
-              typeof activity.object === "string"
-                ? activity.object
-                : typeof activity.object?.id === "string"
-                  ? activity.object.id
-                  : undefined;
-            await this.redpanda.publishTombstone({
-              activityId: String(activity.id ?? ""),
-              objectId,
+            await this.redpanda.publishToStream2({
+              activity,
               actorUri: verifiedActorUri,
-              deletedAt: Date.now(),
+              receivedAt: envelope.receivedAt,
+              path: envelope.path,
+              meta: searchEventMeta,
+              delivery: {
+                forwarding: "attempted",
+                recipientCount: recipientCounts.total,
+                localRecipientCount: recipientCounts.local,
+              },
+            });
+            logger.debug("Published to Stream2", {
+              activityId: activity.id,
+              type: activity.type,
             });
           } catch (err: any) {
-            logger.error("Failed to publish tombstone", {
+            // Log but don't fail — Stream2 is best-effort
+            logger.error("Failed to publish to Stream2", {
               envelopeId: envelope.envelopeId,
               error: err.message,
             });
           }
+
+          // Step 6.1: Tombstone lifecycle activities that remove content.
+          const tombstoneTypes = new Set(["Delete", "Undo"]);
+          if (tombstoneTypes.has(String(activity.type))) {
+            try {
+              const objectId =
+                typeof activity.object === "string"
+                  ? activity.object
+                  : typeof activity.object?.id === "string"
+                    ? activity.object.id
+                    : undefined;
+              await this.redpanda.publishTombstone({
+                activityId: String(activity.id ?? ""),
+                objectId,
+                actorUri: verifiedActorUri,
+                deletedAt: Date.now(),
+              });
+            } catch (err: any) {
+              logger.error("Failed to publish tombstone", {
+                envelopeId: envelope.envelopeId,
+                error: err.message,
+              });
+            }
+          }
         }
-      }
 
-      // Step 6.5: AT projection (fault-isolated — never affects AP routing).
-      await this.invokeAtProjection(activity, verifiedActorUri, envelope.envelopeId);
+        // Step 6.5: AT projection (fault-isolated — never affects AP routing).
+        await this.invokeAtProjection(activity, verifiedActorUri, envelope.envelopeId);
 
-      // Step 6.7: Canonical event publisher (fault-isolated).
-      {
-        const kind =
-          activityType === "Update"
-            ? "PostEdit"
-            : activityType === "Delete" || activityType === "Undo"
-              ? "PostDelete"
-              : undefined;
-        await this.invokeCanonicalPublisher(
-          { activity, actorUri: verifiedActorUri, isPublic, isPrivate: !isPublic, isLocal: false, ...(kind ? { kind } : {}) },
-          envelope.envelopeId,
-        );
-      }
-
-      // Step 6.9: Mastodon-compatible replies backfill (fault-isolated).
-      // For incoming Create/Announce/Update wrapping a Note, trigger async
-      // recursive fetching of the replies collection from origin servers.
-      // This implements the same convention as Mastodon's FetchAllRepliesWorker
-      // (merged in PR #32615) to ensure conversation threads are hydrated.
-      if (this.config.repliesBackfillService && isPublic) {
-        const noteObject = extractNoteObject(activity);
-        if (noteObject) {
-          this.config.repliesBackfillService.triggerFromActivity(activity).catch((err: Error) => {
-            logger.warn("[replies-backfill] trigger error (swallowed)", {
-              envelopeId: envelope.envelopeId,
-              error: err.message,
-            });
-          });
+        // Step 6.7: Canonical event publisher (fault-isolated).
+        {
+          const kind =
+            activityType === "Update"
+              ? "PostEdit"
+              : activityType === "Delete" || activityType === "Undo"
+                ? "PostDelete"
+                : undefined;
+          await this.invokeCanonicalPublisher(
+            { activity, actorUri: verifiedActorUri, isPublic, isPrivate: !isPublic, isLocal: false, ...(kind ? { kind } : {}) },
+            envelope.envelopeId,
+          );
         }
-      }
 
-      if (this.config.originReconciliationService && isPublic) {
-        const noteObject = extractNoteObject(activity);
-        if (noteObject) {
-          this.config.originReconciliationService.scheduleFromActivity(activity).catch((err: Error) => {
-            logger.warn("[origin-reconcile] schedule error (swallowed)", {
-              envelopeId: envelope.envelopeId,
-              error: err.message,
+        // Step 6.9: Mastodon-compatible replies backfill (fault-isolated).
+        // For incoming Create/Announce/Update wrapping a Note, trigger async
+        // recursive fetching of the replies collection from origin servers.
+        // This implements the same convention as Mastodon's FetchAllRepliesWorker
+        // (merged in PR #32615) to ensure conversation threads are hydrated.
+        if (this.config.repliesBackfillService && isPublic) {
+          const noteObject = extractNoteObject(activity);
+          if (noteObject) {
+            this.config.repliesBackfillService.triggerFromActivity(activity).catch((err: Error) => {
+              logger.warn("[replies-backfill] trigger error (swallowed)", {
+                envelopeId: envelope.envelopeId,
+                error: err.message,
+              });
             });
-          });
+          }
+        }
+
+        if (this.config.originReconciliationService && isPublic) {
+          const noteObject = extractNoteObject(activity);
+          if (noteObject) {
+            this.config.originReconciliationService.scheduleFromActivity(activity).catch((err: Error) => {
+              logger.warn("[origin-reconcile] schedule error (swallowed)", {
+                envelopeId: envelope.envelopeId,
+                error: err.message,
+              });
+            });
+          }
         }
       }
 

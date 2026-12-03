@@ -3,9 +3,11 @@
  *
  * Durable Redis-based idempotency guard for inbound ActivityPub activities.
  *
- * Uses SETNX (set-if-not-exists) with a configurable TTL to ensure each
- * activity ID is processed at most once, even across worker restarts or
- * during burst re-delivery from a remote server.
+ * Uses SETNX (set-if-not-exists) with a configurable TTL. claimDeliveryIfNew
+ * ensures each (activity ID, target inbox) delivery is forwarded at most once;
+ * claimIfNew marks the provider-wide first sighting of an activity ID, which
+ * gates work that must happen once per activity (stream publication etc.),
+ * even across worker restarts or during burst re-delivery from a remote server.
  *
  * Keys are hashed with SHA-256 so that arbitrarily long or unusual activity
  * IDs (relative URIs, opaque strings) never exceed Redis key-length limits.
@@ -41,6 +43,19 @@ export class InboundIdempotencyGuard {
    * The operation is atomic: concurrent workers racing on the same activity ID
    * will result in exactly one `true` return.
    */
+  /**
+   * Attempt to atomically claim one delivery: an activity ID to one target inbox path.
+   *
+   * Local actors advertise no sharedInbox, so a remote server delivers the same activity once to
+   * each local recipient's inbox. Each of those is a separate delivery that must be forwarded;
+   * only a repeat of the same activity to the same inbox is a duplicate.
+   */
+  async claimDeliveryIfNew(activityId: string, targetPath: string): Promise<boolean> {
+    const digest = createHash("sha256").update(activityId).update("\u0000").update(targetPath).digest("hex");
+    const result = await this.redis.set(`ap:ingress:delivery:v1:${digest}`, "1", "EX", this.ttlSeconds, "NX");
+    return result === "OK";
+  }
+
   async claimIfNew(activityId: string): Promise<boolean> {
     const digest = createHash("sha256").update(activityId).digest("hex");
     const key = `ap:ingress:v1:${digest}`;

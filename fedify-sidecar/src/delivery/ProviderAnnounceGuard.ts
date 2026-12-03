@@ -6,7 +6,7 @@
  *
  * ## Why a separate guard from InboundIdempotencyGuard
  *
- * InboundIdempotencyGuard deduplicates by activity ID.  A remote server may
+ * InboundIdempotencyGuard deduplicates by activity ID and target inbox.  A remote server may
  * deliver the same semantic boost (same actor, same boosted object) under
  * different activity IDs when:
  *   - retrying delivery to individual pod inboxes before sharedInbox collapses
@@ -56,13 +56,12 @@ export class ProviderAnnounceGuard {
    * Returns false when the same semantic boost has already been processed
    * and should be suppressed.
    */
-  async claimIfNew(actorUri: string, objectId: string): Promise<boolean> {
-    const digest = createHash("sha256")
-      .update(actorUri)
-      .update("::")
-      .update(objectId)
-      .digest("hex");
-    const key = `ap:announce:v1:${digest}`;
+  async claimIfNew(actorUri: string, objectId: string, scope?: string): Promise<boolean> {
+    const hash = createHash("sha256").update(actorUri).update("::").update(objectId);
+    // A scope (the target inbox path) makes the claim per local recipient: local actors advertise
+    // no sharedInbox, so one boost arrives once per local follower's inbox and each must be kept.
+    if (scope !== undefined) hash.update("::").update(scope);
+    const key = `ap:announce:${scope !== undefined ? "v2" : "v1"}:${hash.digest("hex")}`;
     const result = await this.redis.set(key, "1", "EX", this.ttlSeconds, "NX");
     return result === "OK";
   }
