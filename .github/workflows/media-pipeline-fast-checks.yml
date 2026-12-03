@@ -43,5 +43,8 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Unit And Exposure Tests
+        run: npm test
+
       - name: Run Deterministic Local Smoke
         run: npm run smoke:runtime
