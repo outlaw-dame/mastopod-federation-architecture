@@ -2114,3 +2114,43 @@ still does NOT prove independently administered custody, immutable
 exact-version hostile rejection, an independently signed monotonic
 latest head, owner consent, PITR recovery or hosted positive signup.
 Federation production P0 #186 stays OPEN; `release=CLOSED`.
+
+## Storj AWS CLI second security review remediation — CLOSED (2026-11-28)
+
+Staging only advances the ActivityPods source pin from
+`ad136d04ff14baf0df4636517b947b33773419df` to
+merged [ActivityPods PR #327](https://github.com/outlaw-dame/activity-pods/pull/327)
+`0b8bef362c5145da9413745c09ddb821edb24faf`
+(exact PR head `a625d160c3107d566be89f69de2082cf14428662`).
+The federation source SHA, all five OCI runtime image digests and
+`release=CLOSED` are **unchanged**.
+
+**Corrective work following the second Codex review of #326**:
+the existing NONACTIVATED operator-only AWS CLI v2 Storj helper
+must not execute any AWS CLI process if either default on-disk
+AWS configuration/credentials file contains `data_path` or
+`login_session`. It also refuses nonstandard/unsafe bytes before
+parsing, including CR-only/CRLF line endings, Unicode whitespace,
+binary or NUL: only ASCII printable, TAB and LF are permitted.
+This prevents Python RawConfigParser from accepting a model-path
+or login-session key that a C-locale grep would miss. The command
+`od -An -v -tu1` explicitly disables duplicate-line compression,
+so repeated printable ASCII comments remain valid (Codex P2 fix).
+
+The helper still pins literal `paper-worm-disposable`, the Storj
+HTTPS gateway, a static `storj-custody-reader` profile and 2 read-only
+S3 APIs only. It never accesses an S3 secret in shell, has no live
+S3 mutation path, uses at most 3 SDK retries on READS and always
+returns `releaseAccepted:false`, regardless of passing configuration.
+All Codex review findings for #327 were answered and resolved; exact
+PR head S3 contract, backend and lint/regressions CI **SUCCESS**.
+A separate local 41-case fixture run completed without network use.
+
+NO REAL Storj S3 credential was read, no authenticated bucket API
+check occurred and NO retained synthetic object was written.
+The operator still must locally install AWS CLI v2, configure their
+existing restricted Storj S3 credential and run the read-only script
+before the external 400-day COMPLIANCE check can be reported.
+This does not certify independent custody, a signed monotonic
+high-water, owner Solid-OIDC/SAI, PITR or hosted signup.
+Federation P0 #186 remains OPEN, `release=CLOSED`.

@@ -73,6 +73,9 @@ npm exec -- vitest run \
   src/federation/tests/FedifyFederationAdapterOutbound.test.ts \
   src/federation/tests/Phase5OutboundProtocolMatrix.test.ts \
   src/delivery/tests/FederationRuntimeAdapterParity.test.ts \
+  src/delivery/tests/LegacyHttpSignatureVerifier.test.ts \
+  src/federation/tests/FedifyInboxSenderForgery.test.ts \
+  src/federation/fep8fcf/RemoteKeyDocumentFetcher.test.ts \
   src/signing/tests/ActivityPubHttpSignatureGoldenVectors.test.ts \
   src/core-domain/identity/RedisIdentityBindingRepository.test.ts \
   src/interop/ap/FixtureMetadata.test.ts \

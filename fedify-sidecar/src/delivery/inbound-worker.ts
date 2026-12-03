@@ -15,7 +15,9 @@
  */
 
 import { request } from "undici";
-import { createVerify, createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { verifyLegacyHttpSignature } from "./legacy-http-signature-verifier.js";
+import { fetchRemoteActivityPubDocument } from "../federation/fep8fcf/RemoteKeyDocumentFetcher.js";
 import {
   RedisStreamsQueue,
   InboundEnvelope,
@@ -59,6 +61,12 @@ export interface InboundWorkerConfig {
   userAgent: string;
   /** TTL for remote actor document cache entries in Redis. Defaults to 3600000 (1h). */
   actorCacheTtlMs?: number;
+  /**
+   * Allowed distance, either direction, between a legacy HTTP Signature's
+   * signed time (Date / created) and the ingress receipt time.
+   * Defaults to 3600000 (1h), Fedify's default window.
+   */
+  signatureTimeWindowMs?: number;
   capabilityGate?: (capabilityId: string) => CapabilityGateResult;
   fedifyRuntimeIntegrationEnabled: boolean;
   /** Injected adapter — defaults to NoopFederationRuntimeAdapter when flag is off. */
@@ -226,6 +234,9 @@ export interface InboundWorkerConfig {
   providerInboxEventClient?: ActivityPodsProviderInboxEventClient;
 }
 
+/** Upper bound for a fetched remote actor/key document (1 MiB). */
+const REMOTE_DOCUMENT_MAX_BYTES = 1024 * 1024;
+
 export interface VerificationResult {
   valid: boolean;
   actorUri?: string;
@@ -260,57 +271,6 @@ function looksLikeActorType(value: unknown): boolean {
   }
 
   return false;
-}
-
-function looksLikeActorDocument(document: Record<string, unknown>): boolean {
-  return (
-    looksLikeActorType(document["type"]) ||
-    isNonEmptyString(document["inbox"]) ||
-    isNonEmptyString(document["preferredUsername"]) ||
-    isNonEmptyString(document["followers"]) ||
-    isNonEmptyString(document["following"])
-  );
-}
-
-export function extractPublicKeyPemFromVerificationDocument(document: unknown): string | null {
-  if (!isRecord(document)) {
-    return null;
-  }
-
-  if (isNonEmptyString(document["publicKeyPem"])) {
-    return document["publicKeyPem"];
-  }
-
-  const publicKey = document["publicKey"];
-  if (isRecord(publicKey) && isNonEmptyString(publicKey["publicKeyPem"])) {
-    return publicKey["publicKeyPem"];
-  }
-
-  return null;
-}
-
-export function resolveActorUriFromVerificationDocument(
-  keyId: string,
-  document: unknown,
-): string | null {
-  if (isRecord(document)) {
-    const publicKey = isRecord(document["publicKey"]) ? document["publicKey"] : null;
-    const ownerCandidate =
-      document["owner"] ??
-      document["controller"] ??
-      publicKey?.["owner"] ??
-      publicKey?.["controller"];
-
-    if (isNonEmptyString(ownerCandidate)) {
-      return ownerCandidate;
-    }
-
-    if (isNonEmptyString(document["id"]) && looksLikeActorDocument(document)) {
-      return document["id"];
-    }
-  }
-
-  return keyId.includes("#") ? (keyId.split("#")[0] ?? null) : null;
 }
 
 // ============================================================================
@@ -1895,153 +1855,63 @@ export class InboundWorker {
   }
 
   /**
-   * Verify HTTP signature on an inbound envelope
+   * Verify the draft-cavage HTTP Signature on an inbound envelope that did not
+   * arrive through Fedify's inbox handler. The verified actor is the actor
+   * that provably owns the signing key (see legacy-http-signature-verifier),
+   * never the key document's self-declared owner.
    */
   protected async verifySignature(envelope: InboundEnvelope): Promise<VerificationResult> {
-    try {
-      const signatureHeader = envelope.headers["signature"];
-      if (!signatureHeader) {
-        return { valid: false, error: "Missing Signature header" };
-      }
-
-      // Parse signature header
-      const sigParams = this.parseSignatureHeader(signatureHeader);
-      const keyId = sigParams["keyId"];
-      const signature = sigParams["signature"];
-      const signedHeaders = sigParams["headers"];
-      if (
-        typeof keyId !== "string" ||
-        typeof signature !== "string" ||
-        typeof signedHeaders !== "string"
-      ) {
-        return { valid: false, error: "Invalid Signature header format" };
-      }
-
-      // Fetch an actor or key document to get the public key and actor owner.
-      const verificationDocument = await this.fetchActorDocument(keyId);
-      if (!verificationDocument) {
-        return { valid: false, error: "Could not fetch actor or key document" };
-      }
-
-      const publicKeyPem = extractPublicKeyPemFromVerificationDocument(verificationDocument);
-      if (!publicKeyPem) {
-        return { valid: false, error: "Actor has no public key" };
-      }
-
-      // Verify digest if present
-      const digestHeader = envelope.headers["digest"];
-      if (digestHeader) {
-        const expectedDigest = `SHA-256=${createHash("sha256").update(envelope.body).digest("base64")}`;
-        if (digestHeader !== expectedDigest) {
-          return { valid: false, error: "Digest mismatch" };
-        }
-      }
-
-      // Build signing string
-      const signingString = this.buildSigningString(envelope, signedHeaders.split(" "));
-
-      // Verify signature
-      const verifier = createVerify("RSA-SHA256");
-      verifier.update(signingString);
-      const isValid = verifier.verify(publicKeyPem, signature, "base64");
-
-      if (!isValid) {
-        return { valid: false, error: "Signature verification failed" };
-      }
-
-      const actorUri = resolveActorUriFromVerificationDocument(keyId, verificationDocument);
-      if (!actorUri) {
-        return { valid: false, error: "Could not resolve actor owner for keyId" };
-      }
-
-      return { valid: true, actorUri };
-
-    } catch (err: any) {
-      return { valid: false, error: `Verification error: ${err.message}` };
+    const result = await verifyLegacyHttpSignature(envelope, {
+      fetchDocument: (url, options) => this.fetchActorDocument(url, options),
+      timeWindowMs: this.config.signatureTimeWindowMs,
+    });
+    if (result.valid && result.actorUri) {
+      return { valid: true, actorUri: result.actorUri };
     }
+    return { valid: false, error: result.error ?? "Signature verification failed" };
   }
 
   /**
-   * Parse HTTP Signature header
+   * Fetch a remote actor or key document with caching.
+   *
+   * Goes through the shared SSRF-guarded egress policy (DNS resolution
+   * checked and pinned, private/loopback addresses refused, same-origin
+   * redirects only) with a hard response-size cap.
    */
-  private parseSignatureHeader(header: string): Record<string, string> {
-    const params: Record<string, string> = {};
-    const regex = /(\w+)="([^"]+)"/g;
-    let match;
-    while ((match = regex.exec(header)) !== null) {
-      const key = match[1];
-      const value = match[2];
-      if (key !== undefined && value !== undefined) {
-        params[key] = value;
-      }
-    }
-    return params;
-  }
-
-  /**
-   * Build signing string for verification
-   */
-  private buildSigningString(envelope: InboundEnvelope, signedHeaders: string[]): string {
-    const lines: string[] = [];
-    
-    for (const header of signedHeaders) {
-      const h = header.toLowerCase();
-      if (h === "(request-target)") {
-        lines.push(`(request-target): ${envelope.method.toLowerCase()} ${envelope.path}`);
-      } else if (h === "host") {
-        lines.push(`host: ${envelope.headers["host"]}`);
-      } else if (h === "date") {
-        lines.push(`date: ${envelope.headers["date"]}`);
-      } else if (h === "digest") {
-        lines.push(`digest: ${envelope.headers["digest"]}`);
-      } else if (h === "content-type") {
-        lines.push(`content-type: ${envelope.headers["content-type"]}`);
-      } else if (envelope.headers[h]) {
-        lines.push(`${h}: ${envelope.headers[h]}`);
-      }
-    }
-    
-    return lines.join("\n");
-  }
-
-  /**
-   * Fetch actor or key documents with caching.
-   */
-  private async fetchActorDocument(keyId: string): Promise<any | null> {
-    const fetchUrl = keyId.includes("#") ? (keyId.split("#")[0] ?? null) : keyId;
+  private async fetchActorDocument(
+    url: string,
+    options: { bypassCache?: boolean } = {},
+  ): Promise<any | null> {
+    const fetchUrl = url.includes("#") ? (url.split("#")[0] ?? null) : url;
     if (!fetchUrl) {
       return null;
     }
 
-    // Check cache first
-    const cached = await this.queue.getCachedActorDoc(fetchUrl);
-    if (cached) {
-      return cached;
+    if (!options.bypassCache) {
+      const cached = await this.queue.getCachedActorDoc(fetchUrl);
+      if (cached) {
+        return cached;
+      }
     }
 
     try {
-      const response = await request(fetchUrl, {
-        method: "GET",
-        headers: {
-          "accept": "application/activity+json, application/ld+json",
-          "user-agent": this.config.userAgent,
-        },
-        bodyTimeout: this.config.requestTimeoutMs,
-        headersTimeout: this.config.requestTimeoutMs,
+      const fetched = await fetchRemoteActivityPubDocument(fetchUrl, {
+        userAgent: this.config.userAgent,
+        timeoutMs: this.config.requestTimeoutMs,
+        maxResponseBytes: REMOTE_DOCUMENT_MAX_BYTES,
       });
-
-      if (response.statusCode !== 200) {
-        logger.warn("Failed to fetch verification document", { fetchUrl, statusCode: response.statusCode });
+      if (!fetched) {
+        logger.warn("Failed to fetch verification document", { fetchUrl });
         return null;
       }
 
-      const doc = await response.body.json() as any;
+      await this.queue.cacheActorDoc(
+        fetchUrl,
+        fetched.document,
+        Math.ceil((this.config.actorCacheTtlMs ?? 3_600_000) / 1000),
+      );
 
-      // Cache the document
-      await this.queue.cacheActorDoc(fetchUrl, doc, Math.ceil((this.config.actorCacheTtlMs ?? 3_600_000) / 1000));
-
-      return doc;
-
+      return fetched.document;
     } catch (err: any) {
       logger.error("Error fetching verification document", { fetchUrl, error: err.message });
       return null;
@@ -2239,6 +2109,7 @@ export function createInboundWorker(
     requestTimeoutMs: parseInt(process.env["REQUEST_TIMEOUT_MS"] || "30000", 10),
     userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/1.0 (ActivityPods)",
     actorCacheTtlMs: parseInt(process.env["ACTOR_CACHE_TTL_MS"] || "3600000", 10),
+    signatureTimeWindowMs: parseInt(process.env["INBOUND_SIGNATURE_TIME_WINDOW_MS"] || "3600000", 10),
     fedifyRuntimeIntegrationEnabled:
       process.env["ENABLE_FEDIFY_RUNTIME_INTEGRATION"] === "true",
     domain: process.env["DOMAIN"],
