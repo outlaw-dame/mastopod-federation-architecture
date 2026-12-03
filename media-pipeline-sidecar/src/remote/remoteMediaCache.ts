@@ -320,6 +320,19 @@ export function verifyRemoteProxyPath(pathname: string, secret: string): Verifie
   return account ? { url, account } : { url };
 }
 
+/**
+ * Verification during a key rotation: links signed with the current key or
+ * with the previous one are accepted, so links already in apps and feeds
+ * keep working while new ones are signed with the new key.
+ */
+export function verifyRemoteProxyPathWithRotation(pathname: string, secrets: readonly string[]): VerifiedProxyLink | null {
+  for (const secret of secrets) {
+    const verified = verifyRemoteProxyPath(pathname, secret);
+    if (verified) return verified;
+  }
+  return null;
+}
+
 function proxySignature(url: string, account: string | undefined, secret: string): string {
   const mac = createHmac('sha256', secret);
   if (account === undefined) return mac.update('media-proxy:v1:').update(url).digest('base64url');

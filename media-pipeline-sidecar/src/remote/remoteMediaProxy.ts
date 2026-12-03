@@ -11,7 +11,7 @@ import { objectKeyFromCanonicalMediaUrl } from '../storage/cdnUrlBuilder';
 import { deleteFromFilebase } from '../storage/filebaseClient';
 import { purgeCdnUrls } from '../storage/cdnPurge';
 import { LOCAL_BLOB_KEYS, withAssetGcLock, type AssetGcStore } from '../storage/assetGc';
-import { RemoteMediaCache, type RemoteCacheStore, signRemoteProxyPath, verifyRemoteProxyPath } from './remoteMediaCache';
+import { RemoteMediaCache, type RemoteCacheStore, signRemoteProxyPath, verifyRemoteProxyPathWithRotation } from './remoteMediaCache';
 import { isInternalBearerAuthorized } from '../server/internalBlobs';
 
 /**
@@ -94,7 +94,12 @@ export async function handleRemoteMediaProxy(request: IncomingMessage, response:
     send(response, 405, { allow: 'GET, HEAD' });
     return true;
   }
-  const link = verifyRemoteProxyPath(url.pathname, config.remoteMediaProxySecret);
+  const link = config.remoteMediaProxySecret
+    ? verifyRemoteProxyPathWithRotation(
+        url.pathname,
+        [config.remoteMediaProxySecret, config.remoteMediaProxySecretPrevious].filter(Boolean)
+      )
+    : null;
   if (!link) {
     send(response, 404);
     return true;

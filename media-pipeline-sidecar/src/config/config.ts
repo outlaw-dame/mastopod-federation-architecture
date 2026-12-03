@@ -108,6 +108,8 @@ function loadConfigFromEnv() {
     remoteMediaRetentionDays: parsePositiveInt(process.env.REMOTE_MEDIA_RETENTION_DAYS, 45),
     /** HMAC key for /media/proxy/ links; the proxy is off when empty. */
     remoteMediaProxySecret: process.env.MEDIA_PROXY_SECRET || '',
+    // During a key rotation: links signed with the previous key are still accepted (never used to sign).
+    remoteMediaProxySecretPrevious: process.env.MEDIA_PROXY_SECRET_PREVIOUS || '',
     /** Public origin readers reach /media/proxy/ on, e.g. https://media.example. */
     remoteMediaProxyBaseUrl: process.env.MEDIA_PROXY_PUBLIC_BASE_URL || '',
     /** How long a first view waits for the pipeline to fetch and process a remote file. */

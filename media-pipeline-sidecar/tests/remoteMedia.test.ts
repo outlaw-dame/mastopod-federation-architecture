@@ -9,6 +9,7 @@ import {
   remoteSourceId,
   signRemoteProxyPath,
   verifyRemoteProxyPath,
+  verifyRemoteProxyPathWithRotation,
   type RemoteCacheStore
 } from '../src/remote/remoteMediaCache.ts';
 
@@ -218,4 +219,13 @@ test('a source that failed for good is not refetched on every view', async () =>
   assert.equal(await cache.recentlyFailed(URL_A), true);
   assert.equal(await cache.admitFetch(URL_A, { perHostPerMinute: 10, perMinute: 10 }), 'recently-failed');
   assert.equal(await cache.claimFetch(URL_A), true, 'the in-flight claim is released');
+});
+
+test('during a key rotation, links signed with the previous key still verify; others do not', () => {
+  const old = signRemoteProxyPath(URL_A, 'old-secret', 'did:plc:bobremote234567890abcdefg');
+  const fresh = signRemoteProxyPath(URL_A, 'new-secret');
+  assert.deepEqual(verifyRemoteProxyPathWithRotation(old, ['new-secret', 'old-secret'])?.url, URL_A);
+  assert.deepEqual(verifyRemoteProxyPathWithRotation(fresh, ['new-secret', 'old-secret'])?.url, URL_A);
+  assert.equal(verifyRemoteProxyPathWithRotation(old, ['new-secret']), null);
+  assert.equal(verifyRemoteProxyPathWithRotation(signRemoteProxyPath(URL_A, 'other'), ['new-secret', 'old-secret']), null);
 });
