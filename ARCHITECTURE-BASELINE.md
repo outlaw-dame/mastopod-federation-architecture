@@ -124,6 +124,10 @@ underlying authoritative AP/AT data stores.
 
 OpenSearch is a public-query projection. It is never an authority for identity, inbox state, repository state, or protocol correctness.
 
+## Optional PostgreSQL API projection: PostgREST (proposed only)
+
+PostgREST is an **evaluation candidate**, not part of the activated runtime or a prerequisite for releasing accounts. If measurements justify it, a private, read-only, authenticated and tenant-scoped PostgREST API may serve selected PostgreSQL-owned projections through a dedicated least-privileged exposed schema. It must never replace ActivityPods/SemApps canonical account, consent, signing, Pod/RDF authority, Entryway's provisioning control plane, or the independent immutable authorization witness. All private reads require revocation-fresh authorization and denial tests; direct signup, credential, grant/revocation or signed-write mutations remain excluded. See [the phased PostgREST roadmap](docs/postgrest-evaluation-roadmap.md) for threat-model, RLS, pooling, performance, CI and rollback gates.
+
 ## Identity Baseline
 
 - `IdentityBinding` is the canonical dual-protocol model.
