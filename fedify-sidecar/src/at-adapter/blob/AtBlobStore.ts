@@ -354,6 +354,24 @@ export class MediaPipelineAtBlobStore implements AtBlobStore {
     await response.arrayBuffer().catch(() => undefined);
   }
 
+  /** BlobBytesJanitor: move the object out of the public bucket for a takedown. */
+  async quarantine(sha256: string, mimeType: string): Promise<void> {
+    await this.moderate(sha256, mimeType, 'quarantine');
+  }
+
+  async unquarantine(sha256: string, mimeType: string): Promise<void> {
+    await this.moderate(sha256, mimeType, 'unquarantine');
+  }
+
+  private async moderate(sha256: string, mimeType: string, action: 'quarantine' | 'unquarantine'): Promise<void> {
+    const response = await this.request(`/internal/blobs/${sha256}/${action}?mimeType=${encodeURIComponent(mimeType)}`, { method: 'POST' });
+    await response.arrayBuffer().catch(() => undefined);
+    if (!response.ok) {
+      // A takedown that cannot be enforced on the bucket must not pass silently.
+      throw new Error(`media pipeline ${action} failed with status ${response.status}`);
+    }
+  }
+
   private async remember(did: string, cid: string, mimeType: string, size: number): Promise<StoredBlobMetadata> {
     const meta: StoredBlobMetadata = { did, cid, mimeType, size, createdAt: new Date().toISOString() };
     await this.options.index.set(this.refKey(did, cid), JSON.stringify(meta));

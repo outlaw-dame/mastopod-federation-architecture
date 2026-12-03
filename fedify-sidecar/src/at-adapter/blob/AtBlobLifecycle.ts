@@ -39,6 +39,13 @@ export interface BlobLifecycleIndex {
 export interface BlobBytesJanitor {
   /** Delete stored bytes if nothing else (for example an ActivityPub asset) uses them. */
   deleteIfUnused(sha256: string, mimeType: string): Promise<void>;
+  /**
+   * Take the bytes out of public serving (CDN included) and put them back.
+   * Bytes are stored once per SHA-256, so a takedown hides identical bytes
+   * for every account: the judgement is about the content.
+   */
+  quarantine?(sha256: string, mimeType: string): Promise<void>;
+  unquarantine?(sha256: string, mimeType: string): Promise<void>;
 }
 
 export interface BlobRecordWrite {
@@ -194,11 +201,20 @@ export class AtBlobLifecycle {
 
   /** Applies or lifts a takedown of one blob for one DID. */
   async setTakedown(did: string, cid: string, takedownRef: string | null): Promise<void> {
+    const sha256 = sha256HexFromRawBlobCid(cid);
+    const meta = await this.store.getBlobMetadata(did, cid);
+    const janitor = this.options.janitor;
     if (takedownRef) {
       await this.index.set(this.key('takedown', did, cid), takedownRef);
-    } else {
-      await this.index.del(this.key('takedown', did, cid));
+      await this.index.sadd(this.key('takendown-by', cid), did);
+      if (sha256 && meta && janitor?.quarantine) await janitor.quarantine(sha256, meta.mimeType);
+      return;
     }
+    await this.index.del(this.key('takedown', did, cid));
+    await this.index.srem(this.key('takendown-by', cid), did);
+    // Restore public serving only when no other takedown covers the same bytes.
+    if ((await this.index.scard(this.key('takendown-by', cid))) > 0) return;
+    if (sha256 && meta && janitor?.unquarantine) await janitor.unquarantine(sha256, meta.mimeType);
   }
 
   /** Drops every blob reference of a deleted account. */

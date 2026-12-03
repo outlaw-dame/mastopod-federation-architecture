@@ -62,6 +62,7 @@ import {
 import { logger } from "./utils/logger.js";
 import { ActivityPodsClient } from "./services/activitypods-client.js";
 import { registerAtXrpcRoutes, attachSubscribeReposWebSocket } from "./at-adapter/xrpc/AtXrpcFastifyBridge.js";
+import { registerAtAdminSubjectStatusRoutes } from "./at-adapter/xrpc/AtAdminSubjectStatusRoutes.js";
 import { registerOAuthRoutes } from "./at-adapter/oauth/OAuthFastifyBridge.js";
 import { OAuthParStore, OAuthAuthorizationCodeStore, OAuthRefreshTokenStore, OAuthGrantStore, OAuthDpopNonceStore, OAuthConsentChallengeStore, OAuthRateLimitStore } from "./at-adapter/oauth/OAuthRedisStores.js";
 import { OAuthAsKeyManager } from "./at-adapter/oauth/OAuthAsKeyManager.js";
@@ -745,11 +746,11 @@ const config = {
     10,
   ),
   protocolBridgeProfileMediaTtlSec: Number.parseInt(
-    process.env["PROTOCOL_BRIDGE_PROFILE_MEDIA_TTL_SEC"] || `${60 * 60 * 24}`,
+    process.env["PROTOCOL_BRIDGE_PROFILE_MEDIA_TTL_SEC"] || "0",
     10,
   ),
   protocolBridgePostMediaTtlSec: Number.parseInt(
-    process.env["PROTOCOL_BRIDGE_POST_MEDIA_TTL_SEC"] || `${60 * 60 * 24}`,
+    process.env["PROTOCOL_BRIDGE_POST_MEDIA_TTL_SEC"] || "0",
     10,
   ),
   protocolBridgeApNoteLinkPreviewMode: normalizeActivityPubNoteLinkPreviewMode(
@@ -3638,6 +3639,12 @@ async function main() {
           oauthTokenVerifier,
           capabilityGate,
           uploadBlobMaxBytes: Number(process.env["AT_BLOB_UPLOAD_MAX_BYTES"]) || 100 * 1024 * 1024,
+        });
+        // Account and blob takedowns for this PDS; disabled without a token.
+        registerAtAdminSubjectStatusRoutes(app, {
+          adminToken: process.env["AT_ADMIN_BEARER_TOKEN"] || "",
+          blobLifecycle,
+          identityRepo,
         });
         xrpcServerForWebSocket = xrpcServer;
 

@@ -183,3 +183,58 @@ describe("blob routes", () => {
     expect(second.body.cursor).toBeUndefined();
   });
 });
+
+describe("takedowns reach the bytes", () => {
+  it("a takedown quarantines the bytes; they return only when the last takedown on them is lifted", async () => {
+    const store = new DefaultAtBlobStore();
+    const janitor = {
+      deleteIfUnused: vi.fn(async () => undefined),
+      quarantine: vi.fn(async () => undefined),
+      unquarantine: vi.fn(async () => undefined),
+    };
+    const lifecycle = new AtBlobLifecycle(store, new MemoryBlobLifecycleIndex(), { janitor });
+    const blob = await lifecycle.putTemporary(DID, bytes("reported"), "image/jpeg");
+    await lifecycle.putTemporary(OTHER, bytes("reported"), "image/jpeg");
+    await lifecycle.setTakedown(DID, blob.ref.$link, "MOD-1");
+    await lifecycle.setTakedown(OTHER, blob.ref.$link, "MOD-2");
+    expect(janitor.quarantine).toHaveBeenCalledTimes(2);
+
+    await lifecycle.setTakedown(DID, blob.ref.$link, null);
+    expect(janitor.unquarantine).not.toHaveBeenCalled();
+    await lifecycle.setTakedown(OTHER, blob.ref.$link, null);
+    expect(janitor.unquarantine).toHaveBeenCalledTimes(1);
+  });
+
+  it("com.atproto.admin.updateSubjectStatus takes down a blob and suspends an account, admin only", async () => {
+    const Fastify = (await import("fastify")).default;
+    const { registerAtAdminSubjectStatusRoutes } = await import("../../xrpc/AtAdminSubjectStatusRoutes.js");
+    const { lifecycle } = setup();
+    const blob = await lifecycle.putTemporary(DID, bytes("photo"), "image/jpeg");
+    await lifecycle.applyWrites(DID, [{ action: "create", uri: `at://${DID}/app.bsky.feed.post/1`, collection: "app.bsky.feed.post", record: post(blob) }]);
+    const binding = { atprotoDid: DID, status: "active", updatedAt: "2026-12-01T00:00:00Z" };
+    const identityRepo = {
+      getByAtprotoDid: vi.fn(async (did: string) => (did === DID ? { ...binding } : null)),
+      update: vi.fn(async (next: typeof binding) => { Object.assign(binding, next); }),
+    };
+    const app = Fastify();
+    registerAtAdminSubjectStatusRoutes(app, { adminToken: "secret", blobLifecycle: lifecycle, identityRepo: identityRepo as never });
+
+    const blobSubject = { $type: "com.atproto.admin.defs#repoBlobRef", did: DID, cid: blob.ref.$link };
+    const denied = await app.inject({ method: "POST", url: "/xrpc/com.atproto.admin.updateSubjectStatus", payload: { subject: blobSubject, takedown: { applied: true } } });
+    expect(denied.statusCode).toBe(401);
+
+    const auth = { authorization: "Bearer secret" };
+    const taken = await app.inject({ method: "POST", url: "/xrpc/com.atproto.admin.updateSubjectStatus", headers: auth, payload: { subject: blobSubject, takedown: { applied: true, ref: "MOD-7" } } });
+    expect(taken.statusCode).toBe(200);
+    expect(await lifecycle.access(DID, blob.ref.$link)).toBe("takendown");
+    const status = await app.inject({ method: "GET", url: `/xrpc/com.atproto.admin.getSubjectStatus?did=${DID}&blob=${blob.ref.$link}`, headers: auth });
+    expect(status.json()).toMatchObject({ takedown: { applied: true } });
+
+    const repoSubject = { $type: "com.atproto.admin.defs#repoRef", did: DID };
+    await app.inject({ method: "POST", url: "/xrpc/com.atproto.admin.updateSubjectStatus", headers: auth, payload: { subject: repoSubject, takedown: { applied: true }, deactivated: { applied: true } } });
+    expect(binding.status).toBe("suspended");
+    await app.inject({ method: "POST", url: "/xrpc/com.atproto.admin.updateSubjectStatus", headers: auth, payload: { subject: repoSubject, takedown: { applied: false } } });
+    expect(binding.status).toBe("active");
+    await app.close();
+  });
+});
