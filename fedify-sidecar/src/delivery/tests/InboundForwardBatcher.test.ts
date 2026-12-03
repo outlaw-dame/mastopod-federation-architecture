@@ -50,7 +50,7 @@ describe("InboundForwardBatcher", () => {
       ["bob", "alice", "gone"].map((name) => batcher.forward(inbox(name), payload())),
     );
     expect(batch).toHaveBeenCalledTimes(1);
-    expect(batch.mock.calls[0][0]).toEqual([inbox("bob"), inbox("alice"), inbox("gone")]);
+    expect(batch.mock.calls[0]?.[0]).toEqual([inbox("bob"), inbox("alice"), inbox("gone")]);
     expect(single).not.toHaveBeenCalled();
     expect(results[0]).toEqual({ success: true });
     expect(results[1]).toEqual({ success: true });
@@ -113,7 +113,7 @@ describe("InboundForwardBatcher", () => {
       batcher.forward(inbox("bob"), payload()),
       batcher.forward(inbox("alice"), payload()),
     ]);
-    expect(batch.mock.calls[0][0]).toEqual([inbox("bob"), inbox("alice")]);
+    expect(batch.mock.calls[0]?.[0]).toEqual([inbox("bob"), inbox("alice")]);
     expect(results).toEqual([{ success: true }, { success: true }, { success: true }]);
   });
 
