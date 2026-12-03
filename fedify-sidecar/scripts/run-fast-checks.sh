@@ -43,6 +43,7 @@ npm exec -- vitest run \
   src/protocol-bridge/tests/SyncGetBlobRoute.test.ts \
   src/protocol-bridge/tests/CanonicalMediaIdentity.test.ts \
   src/protocol-bridge/tests/BridgeMediaDescriptorDurability.test.ts \
+  src/feed/tests/FeedMediaLinker.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeAltTextParity.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeQuoteParity.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeVideoParity.test.ts \

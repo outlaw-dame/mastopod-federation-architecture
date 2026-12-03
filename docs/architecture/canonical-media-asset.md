@@ -183,9 +183,10 @@ ATProto uploadBlob ─────┘   (sniff, cap, strip,     └─> ATProto:
 
 ## 5. Follow-ups, not in these PRs
 
-- Where readers get proxy links: the hydration step or the client must swap remote media URLs for
-  `/media/proxy/` links (internal API `POST /internal/remote-media/links`). Until then the proxy is
-  built but unused.
+- Pod reads: the sidecar feed now hands readers proxy links (section 6.3), but a client that reads
+  posts straight from a pod's inbox still gets the remote server's own URLs.
+- Moderation: remote-media takedowns exist in the pipeline (`/internal/remote-media/block`) but the
+  moderation bridge does not call them yet.
 - Prefetch remote media when a post arrives for a local reader, so first views do not wait.
 - Thumbnails/derivatives for ATProto-origin media of accounts hosted here (today: original bytes only).
 - Streaming segments of evicted remote videos: the manifest is deleted, the segment prefix is left to
@@ -225,3 +226,15 @@ that long is dropped, and a view restarts the clock. Every network goes through 
 5. Eviction deletes the bytes only when no local account holds the same SHA-256.
 
 Code: `media-pipeline-sidecar/src/remote/`.
+
+### 6.3 Feed
+
+Search/feed documents store each post's media sources (`mediaItems`: an ActivityPub attachment URL, or
+an ATProto DID and blob CID), never delivery links. At hydration, `feed/FeedMediaLinker.ts` turns them
+into reader links the same way for both networks: media hosted here (pods, our PDS, our CDN, listed in
+`MEDIA_PUBLIC_ORIGINS`) is linked directly; other servers' media gets a signed proxy link, with a
+`previewUrl` thumbnail for images. ATProto blobs of accounts hosted here resolve to the CDN copy; other
+accounts' blobs resolve through their DID document's PDS. If the pipeline cannot make links, remote
+media is left out instead of linking the remote server. Hydration also stopped dropping ATProto-only
+posts, which were rejected for having an `at://` rather than an http(s) ID.
+

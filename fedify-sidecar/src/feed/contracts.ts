@@ -208,6 +208,9 @@ export const HydratedActorSchema = z.object({
 
 export const HydratedMediaSchema = z.object({
   url: SafeHttpUrlSchema,
+  /** Small rendition for grids and previews, when the media pipeline has one. */
+  previewUrl: SafeHttpUrlSchema.optional(),
+  alt: z.string().trim().max(1_500).optional(),
   mimeType: nonControlTrimmedString(128, "mimeType").optional(),
   width: z.number().int().min(1).max(20_000).optional(),
   height: z.number().int().min(1).max(20_000).optional(),

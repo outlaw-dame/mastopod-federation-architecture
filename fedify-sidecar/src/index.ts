@@ -250,6 +250,7 @@ import { QdrantFeedCandidateService } from "./search/queries/QdrantFeedCandidate
 import { FeedRegistry } from "./feed/FeedRegistry.js";
 import { DefaultPodFeedService } from "./feed/PodFeedService.js";
 import { DefaultPodHydrationService } from "./feed/PodHydrationService.js";
+import { FeedMediaLinker } from "./feed/FeedMediaLinker.js";
 import { OpenSearchFeedProvider } from "./feed/OpenSearchFeedProvider.js";
 import { OpenSearchHydrator } from "./feed/OpenSearchHydrator.js";
 import { QdrantFeedProvider } from "./feed/QdrantFeedProvider.js";
@@ -793,6 +794,11 @@ let spamEvaluator: SpamEvaluator | null = null;
 let moderationBridgeRedisClient: Redis | null = null;
 let moderationBridgeStore: ModerationBridgeStore | null = null;
 let identityRepo: RedisIdentityBindingRepository | null = null;
+/** Set once the ATProto side is up; the feed's media linker reads them per request. */
+const feedAtMediaResolvers: {
+  localBlobUrl?: (did: string, cid: string) => Promise<string | null>;
+  pdsEndpoint?: (did: string) => Promise<string | null>;
+} = {};
 let fedifyAdapter: FedifyFederationAdapter | null = null;
 let activityPubReportForwardingService: ActivityPubReportForwardingService | null = null;
 let canonicalActivityPubReportForwarder: CanonicalActivityPubReportForwarder | null = null;
@@ -2103,13 +2109,27 @@ async function main() {
         maxDelayMs: 2_000,
       },
     );
+    // Feed media for both networks: ours linked directly, everyone else's
+    // through the media pipeline's proxy (processed copy, 45-day cache).
+    const feedMediaLinker = new FeedMediaLinker({
+      localOrigins: [
+        process.env["ACTIVITYPODS_URL"] || "",
+        config.atOauthResourceServerOrigin || "",
+        ...(process.env["MEDIA_PUBLIC_ORIGINS"] || "").split(","),
+      ].map((value) => value.trim()).filter(Boolean),
+      pipelineBaseUrl: process.env["MEDIA_PIPELINE_BLOB_BASE_URL"] || undefined,
+      pipelineToken: process.env["MEDIA_PIPELINE_BLOB_TOKEN"] || undefined,
+      resolveLocalBlobUrl: async (did, cid) => feedAtMediaResolvers.localBlobUrl?.(did, cid) ?? null,
+      resolvePdsEndpoint: async (did) => feedAtMediaResolvers.pdsEndpoint?.(did) ?? null,
+      logger: { warn: (meta, message) => logger.warn(meta, message) },
+    });
     const hydrationService = new DefaultPodHydrationService(
       new Map([
         [
           "default",
           config.searchBackend === "opensearch"
-            ? new OpenSearchHydrator(openSearchReader as any)
-            : new QdrantHydrator(qdrantReadConfig),
+            ? new OpenSearchHydrator(openSearchReader as any, {}, feedMediaLinker)
+            : new QdrantHydrator(qdrantReadConfig, feedMediaLinker),
         ],
       ]),
       {
@@ -2981,6 +3001,8 @@ async function main() {
           redisCache: atRedis,
           redisCacheTtlSeconds: config.didDocCacheTtlSeconds,
         });
+        feedAtMediaResolvers.pdsEndpoint = async (did: string) =>
+          (await observedAtIdentityResolver.resolveDocument(did).catch(() => null))?.pdsEndpoint ?? null;
         const atIdentityObservationService = new AtIdentityObservationService(
           observedAtIdentityStore,
           identityRepo,
@@ -3185,6 +3207,20 @@ async function main() {
           });
         }, 10 * 60_000);
         blobSweepTimer.unref();
+        feedAtMediaResolvers.localBlobUrl = async (did: string, cid: string) => {
+          const binding = await identityRepo?.getByAtprotoDid(did);
+          if (!binding || binding.atprotoSource === "external") return null;
+          if ((await blobLifecycle.access(did, cid)) !== "ok") return null;
+          const meta = await blobStore.getBlobMetadata(did, cid);
+          const cdnUrl = meta && blobStore.publicUrl ? await blobStore.publicUrl(cid, meta.mimeType) : null;
+          if (cdnUrl) return cdnUrl;
+          const origin = config.atOauthResourceServerOrigin;
+          if (!origin) return null;
+          const url = new URL("/xrpc/com.atproto.sync.getBlob", origin);
+          url.searchParams.set("did", did);
+          url.searchParams.set("cid", cid);
+          return url.toString();
+        };
         const blobReferenceMapper   = new DefaultBlobReferenceMapper();
         const blobUploadService     = new DefaultAtBlobUploadService(blobStore, blobReferenceMapper, blobLifecycle);
         const profileMediaStore     = new RedisBridgeProfileMediaStore(atRedis, {

@@ -4,9 +4,13 @@ import type { FeedSource, HydratedObject, HydrationResult } from "./contracts.js
 import { OpenSearchDocumentStore, type OpenSearchSearchClient } from "./OpenSearchDocumentStore.js";
 import type { SearchDocumentStore } from "./SearchDocumentStore.js";
 import type { SearchReadRetryPolicy } from "./OpenSearchRetry.js";
+import type { FeedMediaLinker } from "./FeedMediaLinker.js";
 
 export class SearchHydrator implements PodHydrator {
-  constructor(private readonly documentStore: SearchDocumentStore) {}
+  constructor(
+    private readonly documentStore: SearchDocumentStore,
+    private readonly mediaLinker?: FeedMediaLinker,
+  ) {}
 
   async hydrate(input: HydrationSourceRequest): Promise<HydrationResult> {
     const stableIds = new Set<string>();
@@ -31,6 +35,7 @@ export class SearchHydrator implements PodHydrator {
     }
 
     const hydrated: HydratedObject[] = [];
+    const hydratedMedia: PublicContentDocument["mediaItems"][] = [];
     const omitted: Array<{ id: string; reason: "not_found" | "invalid_request" }> = [];
 
     for (const item of input.items) {
@@ -52,6 +57,14 @@ export class SearchHydrator implements PodHydrator {
       }
 
       hydrated.push(hydratedItem);
+      hydratedMedia.push(doc.mediaItems);
+    }
+
+    if (this.mediaLinker && hydratedMedia.some((items) => items && items.length > 0)) {
+      const links = await this.mediaLinker.link(hydratedMedia.map((items) => items ?? []));
+      links.forEach((media, index) => {
+        if (media.length > 0) hydrated[index] = { ...hydrated[index]!, media };
+      });
     }
 
     return omitted.length > 0 ? { items: hydrated, omitted } : { items: hydrated };
@@ -63,16 +76,19 @@ export class OpenSearchHydrator extends SearchHydrator {
   constructor(
     osClient: OpenSearchSearchClient,
     options: { indexName?: string; retryPolicy?: Partial<SearchReadRetryPolicy>; requestTimeoutMs?: number } = {},
+    mediaLinker?: FeedMediaLinker,
   ) {
-    super(new OpenSearchDocumentStore(osClient, options));
+    super(new OpenSearchDocumentStore(osClient, options), mediaLinker);
   }
 }
 
 function toHydratedObject(doc: PublicContentDocument, source: FeedSource): HydratedObject | null {
+  // ATProto posts are identified by at:// URIs, which the feed contract
+  // accepts; requiring http(s) here dropped every ATProto-only post.
   const id = isSafeUrl(doc.ap?.objectUri)
     ? doc.ap.objectUri
-    : isSafeUrl(doc.at?.uri)
-      ? doc.at.uri
+    : isSafeAtUri(doc.at?.uri) || isSafeUrl(doc.at?.uri)
+      ? doc.at!.uri
       : isSafeUrl(doc.canonicalContentId)
         ? doc.canonicalContentId
         : null;
@@ -136,6 +152,10 @@ function isSafeUrl(value: string | undefined): value is string {
   } catch {
     return false;
   }
+}
+
+function isSafeAtUri(value: string | undefined): value is string {
+  return Boolean(value && /^at:\/\/did:[a-z]+:[A-Za-z0-9._:%-]+\/[A-Za-z0-9.-]+\/[A-Za-z0-9._~:-]+$/.test(value) && value.length <= 2048);
 }
 
 function isSafeDid(value: string | undefined): value is string {
