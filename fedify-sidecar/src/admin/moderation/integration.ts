@@ -65,6 +65,39 @@ function sanitizeActor(raw: string | null): string {
   return trimmed.slice(0, 256);
 }
 
+/**
+ * Stops (reason set) or restores (reason null) an account's media in the
+ * media pipeline. Resolves true once the pipeline has done it and throws when
+ * it has not, so the caller's retry runs and a failure is never recorded as
+ * a deliberate "not blocked".
+ */
+export function createAccountMediaBlocker(options: {
+  pipelineBaseUrl: string;
+  pipelineToken: string;
+  logger: Pick<Logger, "warn">;
+  fetchImpl?: typeof fetch;
+}): (accounts: string[], reason: string | null) => Promise<boolean> {
+  const fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
+  return async (accounts, reason) => {
+    const action = reason ? "block-account" : "unblock-account";
+    const response = await fetchImpl(`${options.pipelineBaseUrl.replace(/\/$/, "")}/internal/remote-media/${action}`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${options.pipelineToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ accounts, ...(reason ? { reason } : {}) }),
+      signal: AbortSignal.timeout(5_000),
+    });
+    await response.arrayBuffer().catch(() => undefined);
+    if (!response.ok) {
+      options.logger.warn({ status: response.status, action }, "Media pipeline account media update failed");
+      throw new Error(`Media pipeline ${action} failed with status ${response.status}`);
+    }
+    return true;
+  };
+}
+
 export async function registerModerationBridgeIntegration(options: RegisterOptions): Promise<{
   redisClient: Redis | null;
   store: ModerationBridgeStore;
@@ -183,26 +216,11 @@ export async function registerModerationBridgeIntegration(options: RegisterOptio
     },
     setAccountMediaBlocked:
       options.mediaTakedowns?.pipelineBaseUrl && options.mediaTakedowns.pipelineToken
-        ? async (accounts: string[], reason: string | null): Promise<boolean> => {
-            const action = reason ? "block-account" : "unblock-account";
-            const response = await fetch(
-              `${options.mediaTakedowns!.pipelineBaseUrl!.replace(/\/$/, "")}/internal/remote-media/${action}`,
-              {
-                method: "POST",
-                headers: {
-                  authorization: `Bearer ${options.mediaTakedowns!.pipelineToken}`,
-                  "content-type": "application/json",
-                },
-                body: JSON.stringify({ accounts, ...(reason ? { reason } : {}) }),
-                signal: AbortSignal.timeout(5_000),
-              },
-            );
-            await response.arrayBuffer().catch(() => undefined);
-            if (!response.ok) {
-              options.logger.warn({ status: response.status, action }, "Media pipeline account media update failed");
-            }
-            return response.ok;
-          }
+        ? createAccountMediaBlocker({
+            pipelineBaseUrl: options.mediaTakedowns.pipelineBaseUrl,
+            pipelineToken: options.mediaTakedowns.pipelineToken,
+            logger: options.logger,
+          })
         : undefined,
     updateAtSubjectStatus: options.atAdminXrpcBaseUrl && options.atAdminBearerToken
       ? async ({ did, reason }: { did: string; reason?: string }): Promise<boolean> => {
