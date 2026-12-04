@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Dispatcher } from "undici";
+import { Parser as RdfParser } from "n3";
 import { secureActivityPubRequest, isUnsafeActivityPubTargetError } from "../security/activitypub-egress-policy.js";
 
 /**
@@ -45,6 +46,7 @@ export type RemoteFetchRefusal =
   | "unsupported-type"
   | "too-large"
   | "invalid-json"
+  | "invalid-rdf"
   | "origin-mismatch"
   | "too-many-authors"
   | "timeout"
@@ -119,7 +121,10 @@ const OBJECT_PROPERTY = /(^|[#:/])object$/;
 const ITEMS_PROPERTY = /(^|[#:/])(items|orderedItems)$/;
 /** How deep embedded collections are looked for (a post's replies' first page is 3 levels down). */
 const MAX_WALK_DEPTH = 8;
-const ACTIVITYSTREAMS_NAMESPACE = /www\.w3\.org\/ns\/activitystreams/i;
+const AS_NAMESPACES = ["https://www.w3.org/ns/activitystreams#", "http://www.w3.org/ns/activitystreams#"];
+const RDF_TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+const RDF_FIRST = "http://www.w3.org/1999/02/22-rdf-syntax-ns#first";
+const RDF_REST = "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest";
 const MAX_JSONLD_CONTEXT = 8192;
 
 type Fetched = Extract<RemoteFetchResult, { ok: true }>;
@@ -181,9 +186,6 @@ export class RemoteFetchService {
     if (first.text !== undefined) {
       // RDF text carries no `id` to check against: only the origin asked for may answer.
       if (!sameOrigin(request.url, first.finalUrl)) return { ok: false, status: 502, reason: "origin-mismatch" };
-      // Its authors can't be screened without an RDF parser, so ActivityStreams
-      // content (posts, actors, activities) must be read as JSON, where they can.
-      if (ACTIVITYSTREAMS_NAMESPACE.test(first.text)) return { ok: false, status: 415, reason: "unsupported-type" };
     } else {
       const graph = graphNodesOf(first.body);
       if (graph) {
@@ -369,9 +371,6 @@ export class RemoteFetchService {
    * naming more than can be screened is refused, not checked in part.
    */
   private async screenDocument(result: Fetched): Promise<Fetched | Extract<RemoteFetchResult, { ok: false }>> {
-    if (result.text !== undefined) {
-      return ACTIVITYSTREAMS_NAMESPACE.test(result.text) ? { ok: false, status: 415, reason: "unsupported-type" } : result;
-    }
     const verdicts = new Map<string, Extract<RemoteFetchResult, { ok: false }> | null>();
     const check = async (uri: string): Promise<Extract<RemoteFetchResult, { ok: false }> | null | "too-many"> => {
       if (!verdicts.has(uri)) {
@@ -382,6 +381,19 @@ export class RemoteFetchService {
       return verdicts.get(uri)!;
     };
     const tooMany = { ok: false as const, status: 502, reason: "too-many-authors" as const };
+
+    if (result.text !== undefined) {
+      // RDF text can't be filtered in place, so it is all or nothing: every
+      // author, actor and collection item it names must pass, or the read is refused.
+      const refs = rdfReferences(result.text, result.contentType, result.finalUrl);
+      if (!refs) return { ok: false, status: 502, reason: "invalid-rdf" };
+      for (const ref of refs) {
+        const verdict = await check(ref);
+        if (verdict === "too-many") return tooMany;
+        if (verdict) return verdict;
+      }
+      return result;
+    }
 
     const topNodes = graphNodesOf(result.body) ?? [result.body];
     for (const node of topNodes) {
@@ -514,6 +526,57 @@ function authorsOfNode(node: unknown): string[] {
 }
 
 const TOO_MANY = Symbol("too-many");
+
+/**
+ * What an RDF document speaks for, read with a real parser (N3.js): the
+ * objects of as:attributedTo and as:actor, subjects typed as an
+ * ActivityStreams actor, and the members of as:items / as:orderedItems
+ * (directly or through an rdf:List). Null when the document doesn't parse.
+ */
+function rdfReferences(text: string, contentType: string, baseIRI: string): string[] | null {
+  const format = contentType === "text/turtle" ? "text/turtle"
+    : contentType === "application/n-triples" ? "application/n-triples"
+    : contentType === "application/n-quads" ? "application/n-quads"
+    : "application/trig";
+  let quads;
+  try {
+    quads = new RdfParser({ format, baseIRI }).parse(text);
+  } catch {
+    return null;
+  }
+  const asTerm = (iri: string): string | null => {
+    for (const ns of AS_NAMESPACES) if (iri.startsWith(ns)) return iri.slice(ns.length);
+    return null;
+  };
+  const refs = new Set<string>();
+  const listNodes = new Set<string>();
+  const firstOf = new Map<string, string>();
+  const restOf = new Map<string, string>();
+  for (const quad of quads) {
+    const predicate = quad.predicate.value;
+    const term = asTerm(predicate);
+    if ((term === "attributedTo" || term === "actor") && quad.object.termType === "NamedNode") refs.add(quad.object.value);
+    if (predicate === RDF_TYPE && quad.subject.termType === "NamedNode" && ACTOR_TYPES.has(asTerm(quad.object.value) ?? "")) {
+      refs.add(quad.subject.value);
+    }
+    if (term === "items" || term === "orderedItems") {
+      if (quad.object.termType === "NamedNode") refs.add(quad.object.value);
+      else if (quad.object.termType === "BlankNode") listNodes.add(quad.object.value);
+    }
+    if (predicate === RDF_FIRST && quad.object.termType === "NamedNode") firstOf.set(quad.subject.value, quad.object.value);
+    if (predicate === RDF_REST && quad.object.termType === "BlankNode") restOf.set(quad.subject.value, quad.object.value);
+  }
+  // Ordered items are an rdf:List: walk its cells (rdf:first, rdf:rest) from the head.
+  for (const head of listNodes) {
+    const seen = new Set<string>();
+    for (let cell: string | undefined = head; cell && !seen.has(cell); cell = restOf.get(cell)) {
+      seen.add(cell);
+      const member = firstOf.get(cell);
+      if (member) refs.add(member);
+    }
+  }
+  return [...refs].filter((ref) => /^https?:\/\//.test(ref));
+}
 
 function isListObject(value: unknown): value is Record<string, unknown> & { "@list": unknown[] } {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value) && Array.isArray((value as Record<string, unknown>)["@list"]);
