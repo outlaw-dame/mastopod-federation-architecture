@@ -91,5 +91,21 @@ compose exec -T -u www-data friendica-app php bin/console.php config system debu
 # Same for the log level: web requests otherwise log only notices.
 compose exec -T -u www-data friendica-app php bin/console.php config system loglevel info || true
 
+# Friendica 2026.05 hangs (the web worker spins until the client times out)
+# when it receives an HTTP-signed request whose key is one of its own local
+# actors while that actor has no row in its apcontact table yet. On an
+# inbound Follow it fetches its own local profile with exactly such a signed
+# request to learn the object's type, so on a fresh install the fetch times
+# out and the Follow is dropped. Serving the actor's outbox makes Friendica
+# store that row from local data, so prime it before any inbound activity.
+compose exec -T friendica-app curl -fsS -o /dev/null \
+  -H 'Host: friendica.test' -H 'Accept: application/activity+json' \
+  "http://127.0.0.1/outbox/${USERNAME}"
+if ! compose exec -T friendica-db /bin/sh -lc \
+  "MYSQL_PWD=\"\$MARIADB_PASSWORD\" mariadb --batch --skip-column-names -u friendica friendica -e \"select 1 from apcontact where url='https://friendica.test/profile/${USERNAME}' and type='Person' limit 1;\"" | grep -qx 1; then
+  echo "Friendica did not store its own actor ${USERNAME}; inbound Follows would be dropped" >&2
+  exit 1
+fi
+
 compose up -d friendica-worker
 echo "Bootstrapped Friendica federation target ${USERNAME}"
