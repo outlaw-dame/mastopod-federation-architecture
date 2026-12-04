@@ -14,11 +14,16 @@ type Handler = (req: IncomingMessage, res: ServerResponse) => void;
 const routes = new Map<string, Handler>();
 let server: Server;
 let base = "";
-const requests: Array<{ path: string; signature?: string; accept?: string }> = [];
+const requests: Array<{ path: string; signature?: string; accept?: string; context?: string }> = [];
 
 beforeAll(async () => {
   server = createServer((req, res) => {
-    requests.push({ path: req.url ?? "", signature: req.headers["signature"] as string, accept: req.headers["accept"] as string });
+    requests.push({
+      path: req.url ?? "",
+      signature: req.headers["signature"] as string,
+      accept: req.headers["accept"] as string,
+      context: req.headers["jsonldcontext"] as string,
+    });
     const handler = routes.get(req.url ?? "");
     if (handler) return handler(req, res);
     res.statusCode = 404;
@@ -184,6 +189,98 @@ describe("RemoteFetchService", () => {
   });
 });
 
+describe("RemoteFetchService hardening", () => {
+  it("refuses an object whose author is blocked or suspended, even fetched by its own URL", async () => {
+    routes.set("/notes/by-mallory", json({ id: `${base}/notes/by-mallory`, type: "Note", attributedTo: `${base}/users/mallory` }));
+    routes.set("/users/mallory", json({ id: `${base}/users/mallory`, type: "Person" }));
+    const suspended = `${base}/users/mallory`;
+    const subjectPolicy = vi.fn(async ({ actorUri }: { actorUri: string }) => (actorUri === suspended ? "reject" as const : "accept" as const));
+    const { svc } = service({ subjectPolicy });
+    expect(await svc.fetch({ url: `${base}/notes/by-mallory` })).toEqual({ ok: false, status: 403, reason: "policy" });
+    expect(await svc.fetch({ url: `${base}/users/mallory` })).toEqual({ ok: false, status: 403, reason: "policy" });
+    // A wrapped actor ({ id }) and an `actor` field count too.
+    routes.set("/activities/1", json({ id: `${base}/activities/1`, type: "Create", actor: { id: suspended } }));
+    expect(await svc.fetch({ url: `${base}/activities/1` })).toEqual({ ok: false, status: 403, reason: "policy" });
+  });
+
+  it("screens a cached answer again, so a block applies at once", async () => {
+    routes.set("/notes/cached", json({ id: `${base}/notes/cached`, type: "Note", attributedTo: `${base}/users/erin` }));
+    let blocked = false;
+    const { svc } = service({ subjectPolicy: async ({ actorUri }) => (blocked && actorUri === `${base}/users/erin` ? "reject" : "accept") });
+    expect((await svc.fetch({ url: `${base}/notes/cached` })).ok).toBe(true);
+    blocked = true;
+    expect(await svc.fetch({ url: `${base}/notes/cached` })).toEqual({ ok: false, status: 403, reason: "policy" });
+  });
+
+  it("reads RDF text from the origin asked for, and refuses it from anywhere else", async () => {
+    routes.set("/pod/data.ttl", (_req, res) => {
+      res.setHeader("content-type", "text/turtle; charset=utf-8");
+      res.end('<#me> <http://xmlns.com/foaf/0.1/name> "Bob" .');
+    });
+    const { svc } = service();
+    expect(await svc.fetch({ url: `${base}/pod/data.ttl`, accept: "text/turtle" })).toMatchObject({
+      ok: true,
+      contentType: "text/turtle",
+      text: '<#me> <http://xmlns.com/foaf/0.1/name> "Bob" .',
+    });
+    expect(requests.at(-1)?.accept).toBe("text/turtle");
+
+    const other = createServer((_req, res) => {
+      res.statusCode = 302;
+      res.setHeader("location", `${base}/pod/data.ttl`);
+      res.end();
+    });
+    await new Promise<void>((resolve) => other.listen(0, "127.0.0.1", resolve));
+    try {
+      const otherBase = `http://127.0.0.1:${(other.address() as AddressInfo).port}`;
+      expect(await svc.fetch({ url: `${otherBase}/x.ttl`, accept: "text/turtle" })).toEqual({ ok: false, status: 502, reason: "origin-mismatch" });
+    } finally {
+      await new Promise<void>((resolve) => other.close(() => resolve()));
+    }
+  });
+
+  it("refuses expanded JSON-LD that carries nodes of another origin", async () => {
+    routes.set("/expanded", json([{ "@id": `${base}/expanded`, "@type": ["https://www.w3.org/ns/activitystreams#Note"] }, { "@id": "https://elsewhere.example/forged" }], "application/ld+json"));
+    expect(await service().svc.fetch({ url: `${base}/expanded` })).toEqual({ ok: false, status: 502, reason: "origin-mismatch" });
+  });
+
+  it("passes the SemApps JsonLdContext header through and keys the cache on it", async () => {
+    let hits = 0;
+    routes.set("/ctx", (req, res) => {
+      hits += 1;
+      json({ id: `${base}/ctx`, type: "Note", ctx: req.headers["jsonldcontext"] ?? null })(req, res);
+    });
+    const { svc } = service();
+    const context = JSON.stringify({ as: "https://www.w3.org/ns/activitystreams#" });
+    expect(await svc.fetch({ url: `${base}/ctx`, jsonLdContext: context })).toMatchObject({ ok: true, body: { ctx: context } });
+    expect(await svc.fetch({ url: `${base}/ctx` })).toMatchObject({ ok: true, body: { ctx: null } });
+    expect(hits).toBe(2);
+    expect(await svc.fetch({ url: `${base}/ctx`, jsonLdContext: "a\r\nInjected: 1" })).toEqual({ ok: false, status: 400, reason: "invalid-request" });
+  });
+
+  it("sends a system read unsigned when the instance actor can't sign, but never a user's read", async () => {
+    routes.set("/public", json({ id: `${base}/public`, type: "Note" }));
+    const { svc } = service({ sign: async () => null });
+    expect(await svc.fetch({ url: `${base}/public` })).toMatchObject({ ok: true });
+    expect(requests.at(-1)?.signature).toBeUndefined();
+    expect(await svc.fetch({ url: `${base}/public`, signAs: "https://pod.example/alice" })).toEqual({ ok: false, status: 502, reason: "signing-failed" });
+  });
+
+  it("gives up at the overall deadline instead of per hop", async () => {
+    routes.set("/slow", (_req, res) => {
+      setTimeout(() => {
+        res.statusCode = 302;
+        res.setHeader("location", "/slow");
+        res.end();
+      }, 700);
+    });
+    const started = Date.now();
+    const result = await service({ timeoutMs: 1000 }).svc.fetch({ url: `${base}/slow` });
+    expect(result).toMatchObject({ ok: false, status: 504, reason: "timeout" });
+    expect(Date.now() - started).toBeLessThan(2500);
+  });
+});
+
 describe("POST /internal/ap/fetch", () => {
   async function app() {
     const instance = Fastify();
@@ -216,6 +313,30 @@ describe("POST /internal/ap/fetch", () => {
     });
     expect(response.statusCode).toBe(400);
     expect(response.json()).toEqual({ error: "invalid-signer" });
+  });
+
+  it("passes RDF text and the JsonLdContext through, and checks their types", async () => {
+    routes.set("/pod/card.ttl", (_req, res) => {
+      res.setHeader("content-type", "text/turtle");
+      res.end("<#me> a <http://xmlns.com/foaf/0.1/Person> .");
+    });
+    const instance = await app();
+    const response = await instance.inject({
+      method: "POST",
+      url: "/internal/ap/fetch",
+      headers: { authorization: "Bearer sidecar-token" },
+      payload: { url: `${base}/pod/card.ttl`, accept: "text/turtle", jsonLdContext: "{}" },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ contentType: "text/turtle", text: "<#me> a <http://xmlns.com/foaf/0.1/Person> .", finalUrl: `${base}/pod/card.ttl` });
+    expect(requests.at(-1)?.context).toBe("{}");
+    const bad = await instance.inject({
+      method: "POST",
+      url: "/internal/ap/fetch",
+      headers: { authorization: "Bearer sidecar-token" },
+      payload: { url: `${base}/pod/card.ttl`, jsonLdContext: { "@vocab": "x" } },
+    });
+    expect(bad.statusCode).toBe(400);
   });
 
   it("returns the object, uncacheable", async () => {

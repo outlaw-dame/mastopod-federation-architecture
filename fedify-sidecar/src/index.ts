@@ -2702,6 +2702,9 @@ async function main() {
     if (config.sidecarToken) {
       const remoteFetchQueue = queue;
       const remoteFetchRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+      remoteFetchRedis.on("error", (err: Error) =>
+        logger.error("Remote fetch cache Redis error", { error: err.message }),
+      );
       const remoteFetchPerDomainPerMinute = Math.max(1, Number(process.env["REMOTE_FETCH_PER_DOMAIN_PER_MINUTE"] ?? 300) || 300);
       const remoteFetchService = new RemoteFetchService({
         sign: async (actorUri, url) => {
@@ -2711,10 +2714,11 @@ async function main() {
         isDomainBlocked: (domain) => remoteFetchQueue.isDomainBlocked(domain),
         // Its own counter: heavy reading must not use up delivery's per-domain budget.
         checkDomainRateLimit: (domain) => remoteFetchQueue.checkDomainRateLimit(`fetch:${domain}`, remoteFetchPerDomainPerMinute, 60),
-        subjectPolicy: async ({ url, originHost }) => {
+        subjectPolicy: async ({ url, actorUri, originHost }) => {
           const decision = await evaluateActivityPubSubjectPolicy(mrfAdminStore, {
             activityId: url,
-            actorUri: url,
+            actorUri,
+            actorWebId: actorUri,
             originHost,
           });
           return decision?.appliedAction ?? "accept";

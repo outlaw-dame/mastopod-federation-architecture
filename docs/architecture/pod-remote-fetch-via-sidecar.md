@@ -1,6 +1,6 @@
 # Pod remote fetches through the sidecar
 
-Status: phase 1 (sidecar endpoint) in this PR. Decisions taken Dec 3 2026: fall back to direct fetches during `shadow`, fail closed once `sidecar` is the default; blocks and subject rules apply to lookups users make on purpose; writes through `/proxy` move to the sidecar in phase 4.
+Status: phase 1 (sidecar endpoint, this repository) and phase 2 (pod switch, activity-pods#331) built and reviewed; the pod switch stays at `direct` until the staging shadow run. Decisions taken Dec 3 2026: fall back to direct fetches during `shadow`, fail closed once `sidecar` is the default; blocks and subject rules apply to lookups users make on purpose; writes through `/proxy` move to the sidecar in phase 4.
 
 ## What happens today (from the code)
 
@@ -78,3 +78,27 @@ Apps can use `/proxy` to write to other servers, signed as the user. That needs 
 - Egress through the existing `secureActivityPubRequest` (validated, DNS-pinned, no automatic redirects); redirects re-checked here, at most 3, never https → http.
 - Domain blocks (`isDomainBlocked`), the ActivityPub subject policy, per-domain rate limit, signing through ActivityPods, 1 MB cap (`REMOTE_FETCH_MAX_BYTES`), 10 s timeout (`REMOTE_FETCH_TIMEOUT_MS`), JSON only, origin check with re-fetch from the claimed `id`, 60 s cache for instance-actor reads only.
 - Nothing calls it yet: the pod switch is phase 2.
+
+## Review before merge (Dec 4 2026)
+
+Fixed, each with a test:
+- **Suspended and blocked accounts:** the subject rules only saw the URL asked for, so a suspended account's post could still be read by its own URL. The author of what comes back (the actor itself, or its `attributedTo` or `actor`) is now screened too, against domain blocks and subject rules (where moderation blocks and suspensions land).
+- **Cached answers:** a cached read was served without looking at blocks again, so a new block took up to the cache lifetime to apply. Every cached answer is screened again when served.
+- **Expanded JSON-LD:** an array answer skipped the origin check. Every top-level node must now belong to the origin that served it.
+- **Turtle and other RDF text:** pods read other pods as Turtle; the endpoint refused anything but JSON, so those reads would have failed in `sidecar` mode. Turtle, N-Triples, N-Quads and TriG are carried as text. They carry no `id` to check, so they must come from the origin asked for (no cross-origin redirect).
+- **SemApps' `JsonLdContext` header:** reads asking a SemApps server to compact with a context would have lost it (and the pod's unsigned path left them direct). The header is passed through, length-checked and without line breaks, and is part of the cache key.
+- **Instance actor signing:** if ActivityPods can't sign as the instance actor, a system read goes out unsigned, as the pod's own direct fetch always did; a read for a pod user still fails without that user's signature.
+- **Deadline:** the timeout was per hop, so a redirect chain plus a re-fetch from the claimed `id` could run far past the pod's own timeout. One overall deadline now covers the whole read.
+- **Pod side:** headers are read case-insensitively from a plain object or a `Headers` object; `getNetwork` returns what SemApps returns (parsed JSON for `application/ld+json`, text otherwise); `shadow` also compares reads whose direct fetch failed; an unreachable sidecar is logged on both paths.
+
+Left as they are:
+- Binary bodies (images and other files) through `/proxy` are refused with 415 by the sidecar. SemApps' direct path reads every body as text, which already corrupts binaries, so no working use is lost.
+- A pod user's read when the SemApps proxy service isn't running takes SemApps' unsigned direct branch, which this switch doesn't cover.
+- Writes through `/proxy` stay direct until phase 4.
+- Remote media in fetched objects is still linked by the pod middleware from activity-pods#330 (phase 3 moves it).
+
+## Deploy
+
+- Sidecar: nothing new is required. The route is on when `SIDECAR_TOKEN` is set. Optional: `REMOTE_FETCH_LOCAL_ACTOR_ORIGINS` (comma-separated origins the sidecar may sign for; default `ACTIVITYPODS_URL` and `https://$DOMAIN`), `REMOTE_FETCH_PER_DOMAIN_PER_MINUTE` (300), `REMOTE_FETCH_MAX_BYTES` (1 MB), `REMOTE_FETCH_TIMEOUT_MS` (10 s).
+- Pod: `POD_REMOTE_FETCH` (`direct` by default; `shadow` for the staging comparison, then `sidecar`), the same `SIDECAR_TOKEN`, and optionally `SIDECAR_REMOTE_FETCH_URL` (default: the delivery hand-off sidecar's origin + `/internal/ap/fetch`) and `SIDECAR_REMOTE_FETCH_TIMEOUT_MS` (15 s).
+- Deploy the sidecar before setting `POD_REMOTE_FETCH` to anything but `direct`.

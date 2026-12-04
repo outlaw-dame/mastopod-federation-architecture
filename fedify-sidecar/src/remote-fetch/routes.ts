@@ -4,9 +4,11 @@ import type { RemoteFetchService } from "./RemoteFetchService.js";
 
 /**
  * POST /internal/ap/fetch   (Authorization: Bearer <sidecar token>; ActivityPods only)
- *   {"url": "https://remote.example/users/bob", "signAs"?: "https://pod.example/alice", "accept"?: "..."}
+ *   {"url": "https://remote.example/users/bob", "signAs"?: "https://pod.example/alice",
+ *    "accept"?: "...", "jsonLdContext"?: "<SemApps JsonLdContext header value>"}
  *
- *   200 {"contentType", "body", "finalUrl"}             the remote object
+ *   200 {"contentType", "body", "finalUrl"}             a JSON object
+ *   200 {"contentType", "text", "finalUrl"}             an RDF text document (Turtle and the like)
  *   4xx/5xx {"error": <reason>}                           refused or failed; 401/403/404/410 mirror the remote
  *
  * `signAs` must be an actor on one of this provider's origins: the sidecar
@@ -37,11 +39,24 @@ export function registerRemoteFetchRoute(app: FastifyInstance, options: RemoteFe
       }
     }
     const accept = typeof body["accept"] === "string" ? body["accept"] : undefined;
+    const rawContext = body["jsonLdContext"];
+    if (rawContext !== undefined && rawContext !== null && typeof rawContext !== "string") {
+      return reply.status(400).send({ error: "invalid-request" });
+    }
 
-    const result = await options.service.fetch({ url: body["url"], signAs: (signAs as string | null | undefined) ?? null, accept });
+    const result = await options.service.fetch({
+      url: body["url"],
+      signAs: (signAs as string | null | undefined) ?? null,
+      accept,
+      ...(typeof rawContext === "string" ? { jsonLdContext: rawContext } : {}),
+    });
     reply.header("cache-control", "no-store");
     if (!result.ok) return reply.status(result.status).send({ error: result.reason });
-    return reply.status(200).send({ contentType: result.contentType, body: result.body, finalUrl: result.finalUrl });
+    return reply.status(200).send(
+      result.text !== undefined
+        ? { contentType: result.contentType, text: result.text, finalUrl: result.finalUrl }
+        : { contentType: result.contentType, body: result.body, finalUrl: result.finalUrl },
+    );
   });
 }
 

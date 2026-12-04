@@ -16,16 +16,24 @@ import { secureActivityPubRequest, isUnsafeActivityPubTargetError } from "../sec
  *      when the pod asks for it, otherwise as the instance actor;
  *   4. goes through the egress policy: validated, DNS-pinned connection,
  *      no automatic redirects (each hop is re-checked here, at most 3);
- *   5. is read with a size cap and a timeout, and must be JSON (ActivityStreams);
+ *   5. is read with a size cap and an overall deadline, and must be JSON
+ *      (ActivityStreams, JSON-LD) or an RDF text type (Turtle, N-Triples,
+ *      N-Quads, TriG), which pods read from other pods;
  *   6. must come from the origin it claims: an object whose `id` is on
- *      another origin is fetched again from that `id`, as Mastodon does.
+ *      another origin is fetched again from that `id`, as Mastodon does. RDF
+ *      text has no `id` to check, so it must come from the origin asked for;
+ *   7. is refused when the object's author (the actor itself, or its
+ *      `attributedTo`/`actor`) is blocked or matched by a subject rule, so a
+ *      suspended account's posts can't be read by URL either.
  *
  * Unsigned reads (instance actor) are cached briefly; reads signed as a user
- * never are, since the remote server may answer per reader.
+ * never are, since the remote server may answer per reader. A cached answer
+ * is screened again (blocks, subject rules) every time it is served.
  */
 
 export type RemoteFetchRefusal =
   | "invalid-url"
+  | "invalid-request"
   | "unsafe-target"
   | "domain-blocked"
   | "policy"
@@ -42,7 +50,17 @@ export type RemoteFetchRefusal =
   | "network";
 
 export type RemoteFetchResult =
-  | { ok: true; status: 200; contentType: string; body: unknown; finalUrl: string; cached: boolean }
+  | {
+      ok: true;
+      status: 200;
+      contentType: string;
+      /** Parsed JSON, for JSON types. */
+      body?: unknown;
+      /** The document as text, for RDF text types (Turtle and the like). */
+      text?: string;
+      finalUrl: string;
+      cached: boolean;
+    }
   | { ok: false; status: number; reason: RemoteFetchRefusal };
 
 export interface RemoteFetchRequest {
@@ -50,6 +68,8 @@ export interface RemoteFetchRequest {
   /** A local actor to sign as (the pod user). Omitted: the instance actor signs. */
   signAs?: string | null;
   accept?: string;
+  /** SemApps' `JsonLdContext` request header (a JSON-LD context to compact with), passed through. */
+  jsonLdContext?: string;
 }
 
 export interface RemoteFetchCache {
@@ -61,8 +81,12 @@ export interface RemoteFetchDeps {
   sign(actorUri: string, url: string): Promise<{ date: string; signature: string } | null>;
   isDomainBlocked(domain: string): Promise<boolean>;
   checkDomainRateLimit(domain: string): Promise<boolean>;
-  /** Provider-managed subject rules; "filter" and "reject" both refuse the read. */
-  subjectPolicy?(input: { url: string; originHost: string }): Promise<"accept" | "filter" | "reject">;
+  /**
+   * Provider-managed subject rules (moderation blocks and suspensions land
+   * here); "filter" and "reject" both refuse the read. Called for every URL
+   * fetched (actorUri = that URL) and for the author of what came back.
+   */
+  subjectPolicy?(input: { url: string; actorUri: string; originHost: string }): Promise<"accept" | "filter" | "reject">;
   cache?: RemoteFetchCache;
   instanceActorUri: string;
   userAgent: string;
@@ -75,7 +99,21 @@ export interface RemoteFetchDeps {
 
 const ACCEPT_DEFAULT = 'application/activity+json, application/ld+json; profile="https://www.w3.org/ns/activitystreams", application/json;q=0.5';
 const JSON_TYPES = /^(application\/(activity\+json|ld\+json|json)|application\/[a-z0-9.+-]+\+json)$/;
+const RDF_TEXT_TYPES = new Set(["text/turtle", "application/n-triples", "application/n-quads", "application/trig"]);
+const ACTOR_TYPES = new Set(["Person", "Service", "Application", "Group", "Organization"]);
 const MAX_REDIRECTS = 3;
+const MAX_AUTHORS = 5;
+const MAX_JSONLD_CONTEXT = 8192;
+
+type Fetched = Extract<RemoteFetchResult, { ok: true }>;
+
+interface HopContext {
+  signer: string;
+  signedAsUser: boolean;
+  accept: string;
+  jsonLdContext: string | undefined;
+  deadline: number;
+}
 
 export class RemoteFetchService {
   private readonly maxBytes: number;
@@ -90,47 +128,75 @@ export class RemoteFetchService {
 
   async fetch(request: RemoteFetchRequest): Promise<RemoteFetchResult> {
     const accept = normalizeAccept(request.accept);
+    const jsonLdContext = normalizeJsonLdContext(request.jsonLdContext);
+    if (jsonLdContext === false) return { ok: false, status: 400, reason: "invalid-request" };
     const signer = request.signAs || this.deps.instanceActorUri;
-    const cacheable = !request.signAs && Boolean(this.deps.cache);
-    const cacheKey = `ap:remote-fetch:${createHash("sha256").update(`${accept}\n${request.url}`).digest("hex")}`;
+    const signedAsUser = Boolean(request.signAs);
+    const cacheable = !signedAsUser && Boolean(this.deps.cache);
+    const cacheKey = `ap:remote-fetch:${createHash("sha256").update(`${accept}\n${jsonLdContext ?? ""}\n${request.url}`).digest("hex")}`;
+    const deadline = Date.now() + this.timeoutMs;
 
     if (cacheable) {
       const hit = await this.deps.cache!.get(cacheKey).catch(() => null);
       if (hit) {
+        let parsed: { contentType: string; body?: unknown; text?: string; finalUrl: string } | null = null;
         try {
-          const parsed = JSON.parse(hit) as { contentType: string; body: unknown; finalUrl: string };
-          return { ok: true, status: 200, contentType: parsed.contentType, body: parsed.body, finalUrl: parsed.finalUrl, cached: true };
+          parsed = JSON.parse(hit) as { contentType: string; body?: unknown; text?: string; finalUrl: string };
         } catch {
-          // ignore a corrupt entry
+          parsed = null; // ignore a corrupt entry
+        }
+        if (parsed && typeof parsed.finalUrl === "string") {
+          const cached: Fetched = { ok: true, status: 200, contentType: parsed.contentType, finalUrl: parsed.finalUrl, cached: true };
+          if (parsed.text !== undefined) cached.text = parsed.text;
+          else cached.body = parsed.body;
+          // Blocks and subject rules may have changed since this was cached.
+          const refused = (await this.screen(request.url, false)) ?? (await this.screen(cached.finalUrl, false)) ?? (await this.screenAuthors(cached));
+          return refused ?? cached;
         }
       }
     }
 
-    const first = await this.fetchFollowingRedirects(request.url, signer, accept);
+    const ctx: HopContext = { signer, signedAsUser, accept, jsonLdContext, deadline };
+    const first = await this.fetchFollowingRedirects(request.url, ctx);
     if (!first.ok) return first;
 
-    let result = first;
-    const claimedId = idOf(first.body);
-    if (claimedId && !sameOrigin(claimedId, first.finalUrl)) {
-      // The object says it lives elsewhere: only believe its home server.
-      const fromHome = await this.fetchFollowingRedirects(claimedId, signer, accept);
-      if (!fromHome.ok) return fromHome.reason === "remote-status" ? { ok: false, status: 502, reason: "origin-mismatch" } : fromHome;
-      const homeId = idOf(fromHome.body);
-      if (homeId !== claimedId || !sameOrigin(homeId, fromHome.finalUrl)) {
-        return { ok: false, status: 502, reason: "origin-mismatch" };
+    let result: Fetched = first;
+    if (first.text !== undefined) {
+      // RDF text carries no `id` to check against: only the origin asked for may answer.
+      if (!sameOrigin(request.url, first.finalUrl)) return { ok: false, status: 502, reason: "origin-mismatch" };
+    } else {
+      if (Array.isArray(first.body)) {
+        // Expanded JSON-LD: every top-level node must belong to the origin that served it.
+        if (first.body.some((node) => { const id = idOf(node); return id !== null && !sameOrigin(id, first.finalUrl); })) {
+          return { ok: false, status: 502, reason: "origin-mismatch" };
+        }
       }
-      result = fromHome;
+      const claimedId = idOf(first.body);
+      if (claimedId && !sameOrigin(claimedId, first.finalUrl)) {
+        // The object says it lives elsewhere: only believe its home server.
+        const fromHome = await this.fetchFollowingRedirects(claimedId, ctx);
+        if (!fromHome.ok) return fromHome.reason === "remote-status" ? { ok: false, status: 502, reason: "origin-mismatch" } : fromHome;
+        const homeId = idOf(fromHome.body);
+        if (fromHome.text !== undefined || homeId !== claimedId || !sameOrigin(homeId, fromHome.finalUrl)) {
+          return { ok: false, status: 502, reason: "origin-mismatch" };
+        }
+        result = fromHome;
+      }
     }
 
+    const refused = await this.screenAuthors(result);
+    if (refused) return refused;
+
     if (cacheable) {
-      await this.deps.cache!
-        .set(cacheKey, JSON.stringify({ contentType: result.contentType, body: result.body, finalUrl: result.finalUrl }), this.cacheTtlSeconds)
-        .catch(() => undefined);
+      const entry = result.text !== undefined
+        ? { contentType: result.contentType, text: result.text, finalUrl: result.finalUrl }
+        : { contentType: result.contentType, body: result.body, finalUrl: result.finalUrl };
+      await this.deps.cache!.set(cacheKey, JSON.stringify(entry), this.cacheTtlSeconds).catch(() => undefined);
     }
     return result;
   }
 
-  private async fetchFollowingRedirects(startUrl: string, signer: string, accept: string): Promise<RemoteFetchResult> {
+  private async fetchFollowingRedirects(startUrl: string, ctx: HopContext): Promise<RemoteFetchResult> {
     let current: URL;
     try {
       current = new URL(startUrl);
@@ -140,24 +206,33 @@ export class RemoteFetchService {
     if (current.hash) current.hash = "";
 
     for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-      const refused = await this.checkPolicy(current);
+      const refused = await this.screen(current.href, true);
       if (refused) return refused;
 
-      const signed = await this.deps.sign(signer, current.href).catch(() => null);
-      if (!signed) return { ok: false, status: 502, reason: "signing-failed" };
+      const remaining = ctx.deadline - Date.now();
+      if (remaining <= 0) return { ok: false, status: 504, reason: "timeout" };
+
+      const signed = await this.deps.sign(ctx.signer, current.href).catch(() => null);
+      // A read for a pod user must carry that user's signature. A system read
+      // the instance actor can't sign goes out unsigned, as the pod's own
+      // direct fetch always did.
+      if (!signed && ctx.signedAsUser) return { ok: false, status: 502, reason: "signing-failed" };
+
+      const headers: Record<string, string> = { accept: ctx.accept, "user-agent": this.deps.userAgent };
+      if (signed) {
+        headers["date"] = signed.date;
+        headers["signature"] = signed.signature;
+      }
+      if (ctx.jsonLdContext) headers["jsonldcontext"] = ctx.jsonLdContext;
 
       let response: Dispatcher.ResponseData;
       try {
+        const hopTimeout = Math.max(1, Math.min(this.timeoutMs, ctx.deadline - Date.now()));
         response = await (this.deps.request ?? defaultRequest)(current.href, {
           method: "GET",
-          headers: {
-            accept,
-            date: signed.date,
-            signature: signed.signature,
-            "user-agent": this.deps.userAgent,
-          },
-          headersTimeout: this.timeoutMs,
-          bodyTimeout: this.timeoutMs,
+          headers,
+          headersTimeout: hopTimeout,
+          bodyTimeout: hopTimeout,
         });
       } catch (error) {
         if (isUnsafeActivityPubTargetError(error)) return { ok: false, status: 403, reason: "unsafe-target" };
@@ -192,7 +267,8 @@ export class RemoteFetchService {
       }
 
       const contentType = (headerValue(response.headers["content-type"]) ?? "").split(";")[0]!.trim().toLowerCase();
-      if (!JSON_TYPES.test(contentType)) {
+      const isRdfText = RDF_TEXT_TYPES.has(contentType);
+      if (!isRdfText && !JSON_TYPES.test(contentType)) {
         await response.body.dump().catch(() => undefined);
         return { ok: false, status: 415, reason: "unsupported-type" };
       }
@@ -212,6 +288,8 @@ export class RemoteFetchService {
         return { ok: false, status: 502, reason: "network" };
       }
 
+      if (isRdfText) return { ok: true, status: 200, contentType, text, finalUrl: current.href, cached: false };
+
       let body: unknown;
       try {
         body = JSON.parse(text);
@@ -223,16 +301,32 @@ export class RemoteFetchService {
     return { ok: false, status: 502, reason: "too-many-redirects" };
   }
 
-  private async checkPolicy(url: URL): Promise<RemoteFetchResult | null> {
+  /** Blocks and subject rules for one URL, and the rate limit when it is about to be requested. */
+  private async screen(value: string, countRequest: boolean): Promise<Extract<RemoteFetchResult, { ok: false }> | null> {
+    let url: URL;
+    try {
+      url = new URL(value);
+    } catch {
+      return { ok: false, status: 400, reason: "invalid-url" };
+    }
     if (url.protocol !== "https:" && url.protocol !== "http:") return { ok: false, status: 400, reason: "invalid-url" };
     if (url.username || url.password) return { ok: false, status: 400, reason: "invalid-url" };
     const host = url.hostname.toLowerCase();
     if (await this.deps.isDomainBlocked(host)) return { ok: false, status: 403, reason: "domain-blocked" };
     if (this.deps.subjectPolicy) {
-      const verdict = await this.deps.subjectPolicy({ url: url.href, originHost: host });
+      const verdict = await this.deps.subjectPolicy({ url: url.href, actorUri: url.href, originHost: host });
       if (verdict !== "accept") return { ok: false, status: 403, reason: "policy" };
     }
-    if (!(await this.deps.checkDomainRateLimit(host))) return { ok: false, status: 429, reason: "rate-limited" };
+    if (countRequest && !(await this.deps.checkDomainRateLimit(host))) return { ok: false, status: 429, reason: "rate-limited" };
+    return null;
+  }
+
+  /** The object's author (the actor itself, or its attributedTo/actor) must not be blocked either. */
+  private async screenAuthors(result: Fetched): Promise<Extract<RemoteFetchResult, { ok: false }> | null> {
+    for (const author of authorsOf(result.body)) {
+      const refused = await this.screen(author, false);
+      if (refused && refused.reason !== "invalid-url") return refused;
+    }
     return null;
   }
 }
@@ -247,6 +341,40 @@ function defaultRequest(
 function normalizeAccept(value: string | undefined): string {
   if (typeof value !== "string" || value.length === 0 || value.length > 512 || /[\r\n]/.test(value)) return ACCEPT_DEFAULT;
   return value;
+}
+
+function normalizeJsonLdContext(value: string | undefined): string | undefined | false {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (typeof value !== "string" || value.length > MAX_JSONLD_CONTEXT || /[\r\n\0]/.test(value)) return false;
+  return value;
+}
+
+function refOf(value: unknown): string | null {
+  if (typeof value === "string") return /^https?:\/\//.test(value) ? value : null;
+  return idOf(value);
+}
+
+/** The accounts an object speaks for: itself when it is an actor, else its attributedTo/actor. */
+function authorsOf(body: unknown): string[] {
+  const authors = new Set<string>();
+  const nodes = Array.isArray(body) ? body : [body];
+  for (const node of nodes) {
+    if (!node || typeof node !== "object" || Array.isArray(node)) continue;
+    const record = node as Record<string, unknown>;
+    const types = ([] as unknown[]).concat(record["type"] ?? record["@type"] ?? []);
+    if (types.some((type) => typeof type === "string" && ACTOR_TYPES.has(type.replace(/^.*[#/]/, "")))) {
+      const id = idOf(record);
+      if (id) authors.add(id);
+    }
+    for (const key of ["attributedTo", "actor"]) {
+      for (const value of ([] as unknown[]).concat(record[key] ?? [])) {
+        const ref = refOf(value);
+        if (ref) authors.add(ref);
+      }
+    }
+    if (authors.size >= MAX_AUTHORS) break;
+  }
+  return [...authors].slice(0, MAX_AUTHORS);
 }
 
 function headerValue(value: string | string[] | undefined): string | undefined {
