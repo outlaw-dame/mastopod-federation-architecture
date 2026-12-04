@@ -150,6 +150,85 @@ describe("AtListMembershipResolver", () => {
     expect(repos.listRecords).toHaveBeenCalledTimes(1);
   });
 
+  it("a listitem moved to another list of the same owner leaves the old list first", async () => {
+    const { repos, resolver, onChange } = harness();
+    const a = repos.addList(OWNER, "a", MODLIST);
+    const b = repos.addList(OWNER, "b", MODLIST);
+    repos.addListItem(OWNER, "i1", a, ALICE);
+    repos.addListItem(OWNER, "i2", b, BOB);
+    await resolver.resolve(a);
+    await resolver.resolve(b);
+    onChange.mockClear();
+
+    await resolver.applyCommit({
+      repoDid: OWNER,
+      operation: "update",
+      collection: "app.bsky.graph.listitem",
+      rkey: "i1",
+      record: { list: b, subject: ALICE },
+    });
+    expect(await resolver.isMember(a, ALICE)).toEqual({ member: false, known: true });
+    expect(resolver.cached(a)!.items.has("i1")).toBe(false);
+    expect(await resolver.isMember(b, ALICE)).toEqual({ member: true, known: true });
+    // The removal is reported before the addition.
+    expect(onChange.mock.calls.map(([change]) => change)).toEqual([
+      { listUri: a, added: [], removed: [ALICE] },
+      { listUri: b, added: [ALICE], removed: [] },
+    ]);
+
+    // Moved again, to a list that is not cached: it still leaves the one it was on.
+    onChange.mockClear();
+    const c = `at://${OWNER}/app.bsky.graph.list/c`;
+    await resolver.applyCommit({
+      repoDid: OWNER,
+      operation: "update",
+      collection: "app.bsky.graph.listitem",
+      rkey: "i1",
+      record: { list: c, subject: ALICE },
+    });
+    expect(await resolver.isMember(b, ALICE)).toEqual({ member: false, known: true });
+    expect(await resolver.isMember(b, BOB)).toEqual({ member: true, known: true });
+    expect(onChange.mock.calls.map(([change]) => change)).toEqual([{ listUri: b, added: [], removed: [ALICE] }]);
+
+    // An update that now names another repo's list belongs to no list.
+    await resolver.applyCommit({
+      repoDid: OWNER,
+      operation: "update",
+      collection: "app.bsky.graph.listitem",
+      rkey: "i2",
+      record: { list: "at://did:plc:mallory/app.bsky.graph.list/x", subject: BOB },
+    });
+    expect(await resolver.isMember(b, BOB)).toEqual({ member: false, known: true });
+    expect(onChange).toHaveBeenLastCalledWith({ listUri: b, added: [], removed: [BOB] });
+  });
+
+  it("a subject on a list through two records stays a member until both are gone", async () => {
+    const { repos, resolver, onChange } = harness();
+    const a = repos.addList(OWNER, "a", MODLIST);
+    const b = repos.addList(OWNER, "b", MODLIST);
+    repos.addListItem(OWNER, "i1", a, ALICE);
+    repos.addListItem(OWNER, "i2", a, ALICE);
+    await resolver.resolve(a);
+    await resolver.resolve(b);
+    onChange.mockClear();
+
+    await resolver.applyCommit({
+      repoDid: OWNER,
+      operation: "update",
+      collection: "app.bsky.graph.listitem",
+      rkey: "i1",
+      record: { list: b, subject: ALICE },
+    });
+    expect(await resolver.isMember(a, ALICE)).toEqual({ member: true, known: true });
+    expect(await resolver.isMember(b, ALICE)).toEqual({ member: true, known: true });
+    expect(onChange.mock.calls.map(([change]) => change)).toEqual([{ listUri: b, added: [ALICE], removed: [] }]);
+
+    await resolver.applyCommit({ repoDid: OWNER, operation: "delete", collection: "app.bsky.graph.listitem", rkey: "i2" });
+    expect(await resolver.isMember(a, ALICE)).toEqual({ member: false, known: true });
+    expect(await resolver.isMember(b, ALICE)).toEqual({ member: true, known: true });
+    expect(onChange).toHaveBeenLastCalledWith({ listUri: a, added: [], removed: [ALICE] });
+  });
+
   it("a list turned into a curation list (or deleted) is dropped and reported", async () => {
     const { repos, resolver, onChange } = harness();
     const list = repos.addList(OWNER, "mod", MODLIST);

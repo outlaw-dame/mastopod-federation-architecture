@@ -219,36 +219,48 @@ export class AtListMembershipResolver {
   }
 
   private async applyListItemCommit(commit: AtListCommit): Promise<void> {
-    if (commit.operation === 'delete') {
-      for (const uri of this.listsByOwner.get(commit.repoDid) ?? []) {
-        const cached = this.cache.peek(uri);
-        if (!cached || 'failed' in cached) continue;
-        const subject = cached.items.get(commit.rkey);
-        if (!subject) continue;
-        const gone = removeMember(cached, commit.rkey);
-        this.cache.touchWeight(uri);
-        if (gone) await this.emit({ listUri: uri, added: [], removed: [subject] });
-      }
-      return;
+    let destination: string | null = null;
+    let subject = '';
+    if (commit.operation !== 'delete') {
+      const listUri = typeof commit.record?.['list'] === 'string' ? (commit.record['list'] as string) : '';
+      subject = typeof commit.record?.['subject'] === 'string' ? (commit.record['subject'] as string) : '';
+      const parsed = parseListUri(listUri);
+      // A listitem lives in its list owner's repo: one naming another repo's list belongs to no list.
+      destination = parsed && parsed.ownerDid === commit.repoDid ? parsed.uri : null;
     }
-    const listUri = typeof commit.record?.['list'] === 'string' ? (commit.record['list'] as string) : '';
-    const subject = typeof commit.record?.['subject'] === 'string' ? (commit.record['subject'] as string) : '';
-    const parsed = parseListUri(listUri);
-    if (!parsed || parsed.ownerDid !== commit.repoDid) return; // a listitem lives in its list owner's repo
-    const cached = this.cache.peek(parsed.uri);
+    // A record key names one record of the owner, so it is in at most one list: a delete, or an update that moved
+    // it to another list (or to none), takes it out of every other cached list of that owner first.
+    await this.removeItemFromOwnerLists(commit.repoDid, commit.rkey, destination);
+    if (!destination) return;
+
+    const cached = this.cache.peek(destination);
     if (!cached || 'failed' in cached) return;
     if (!isValidDid(subject)) {
       const before = cached.items.get(commit.rkey);
-      if (removeMember(cached, commit.rkey) && before) await this.emit({ listUri: parsed.uri, added: [], removed: [before] });
-      this.cache.touchWeight(parsed.uri);
+      if (removeMember(cached, commit.rkey) && before) await this.emit({ listUri: destination, added: [], removed: [before] });
+      this.cache.touchWeight(destination);
       return;
     }
     const before = cached.items.get(commit.rkey);
     if (before === subject) return;
     const removed = before && removeMember(cached, commit.rkey) ? [before] : [];
     const added = addMember(cached, commit.rkey, subject) ? [subject] : [];
-    this.cache.touchWeight(parsed.uri);
-    if (added.length > 0 || removed.length > 0) await this.emit({ listUri: parsed.uri, added, removed });
+    this.cache.touchWeight(destination);
+    if (added.length > 0 || removed.length > 0) await this.emit({ listUri: destination, added, removed });
+  }
+
+  /** Take listitem `rkey` out of every cached list of `ownerDid` but `except`, reporting who left a list. */
+  private async removeItemFromOwnerLists(ownerDid: string, rkey: string, except: string | null): Promise<void> {
+    for (const uri of [...(this.listsByOwner.get(ownerDid) ?? [])]) {
+      if (uri === except) continue;
+      const cached = this.cache.peek(uri);
+      if (!cached || 'failed' in cached) continue;
+      const subject = cached.items.get(rkey);
+      if (!subject) continue;
+      const gone = removeMember(cached, rkey);
+      this.cache.touchWeight(uri);
+      if (gone) await this.emit({ listUri: uri, added: [], removed: [subject] });
+    }
   }
 
   private async fetch(uri: string, ownerDid: string, rkey: string): Promise<AtListMembership | null> {

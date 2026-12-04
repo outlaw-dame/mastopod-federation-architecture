@@ -8,7 +8,6 @@ const OWNER = "https://pod.example/alice";
 function harness(overrides: {
   binding?: Record<string, unknown> | null;
   aliases?: any[];
-  blocking?: boolean;
   resolver?: Partial<{ resolveHandleToDid: any; resolveDocument: any }>;
 } = {}) {
   const binding = overrides.binding === undefined
@@ -37,9 +36,6 @@ function harness(overrides: {
     getByCanonicalAccountId: vi.fn(async (id: string) => (binding && id === OWNER ? binding : null)),
     getByAtprotoHandle: vi.fn().mockResolvedValue(null),
   };
-  const relations = {
-    relationship: vi.fn().mockResolvedValue({ blocking: overrides.blocking ?? false, blockedBy: false }),
-  };
   const identityResolver = {
     resolveHandleToDid: vi.fn().mockResolvedValue(BOB),
     resolveDocument: vi.fn().mockResolvedValue({
@@ -53,11 +49,10 @@ function harness(overrides: {
     writeGateway,
     identityRepo: identityRepo as any,
     aliasStore: aliasStore as any,
-    relations,
     identityResolver,
     now: () => new Date("2026-12-04T10:00:00.000Z"),
   });
-  return { service, writeGateway, aliasStore, identityRepo, relations, identityResolver };
+  return { service, writeGateway, aliasStore, identityRepo, identityResolver };
 }
 
 function blockAlias(rkey: string, subjectDid: string, deletedAt: string | null = null, canonicalRefId = `ref-${rkey}`) {
@@ -117,9 +112,27 @@ describe("AtBlockWriteService", () => {
     expect(existing.writeGateway.createRecord).not.toHaveBeenCalled();
 
     // Blocked already by a record an ATProto app wrote (another record key).
-    const byApp = harness({ blocking: true });
-    expect((await byApp.service.block(OWNER, BOB)).created).toBe(false);
+    const byApp = harness({ aliases: [blockAlias("3kapp", BOB), blockAlias("3kzed", "did:plc:zed")] });
+    expect(await byApp.service.block(OWNER, BOB)).toEqual({
+      created: false,
+      subjectDid: BOB,
+      uri: `at://${ALICE}/app.bsky.graph.block/3kapp`,
+      rkey: "3kapp",
+    });
     expect(byApp.writeGateway.createRecord).not.toHaveBeenCalled();
+
+    // A deleted record, a listblock record or a record naming someone else does not make it a duplicate.
+    const listblock = {
+      ...blockAlias("3klist", BOB),
+      canonicalType: "listblock",
+      collection: "app.bsky.graph.listblock",
+      subjectUri: "at://did:plc:lister/app.bsky.graph.list/mod",
+    };
+    const notBlocked = harness({
+      aliases: [blockAlias("3kgone", BOB, "2026-12-02T00:00:00.000Z"), blockAlias("3kzed", "did:plc:zed"), listblock],
+    });
+    expect((await notBlocked.service.block(OWNER, BOB)).created).toBe(true);
+    expect(notBlocked.writeGateway.createRecord).toHaveBeenCalledTimes(1);
   });
 
   it("blocks by handle only when the handle and the DID document name each other", async () => {
@@ -172,6 +185,12 @@ describe("AtBlockWriteService", () => {
         blockAlias("3kapp", BOB),
         blockAlias("3kgone", BOB, "2026-12-02T00:00:00.000Z"),
         blockAlias("3kother", "did:plc:zed"),
+        {
+          ...blockAlias("3klist", BOB),
+          canonicalType: "listblock",
+          collection: "app.bsky.graph.listblock",
+          subjectUri: "at://did:plc:lister/app.bsky.graph.list/mod",
+        },
       ],
     });
 
@@ -218,7 +237,6 @@ describe("AtBlockWriteService", () => {
       writeGateway: { createRecord: vi.fn(), deleteRecord: vi.fn() },
       identityRepo: { getByCanonicalAccountId: vi.fn(), getByAtprotoHandle: vi.fn().mockResolvedValue(null) },
       aliasStore: { getByCanonicalRefId: vi.fn(), listByDid: vi.fn() },
-      relations: { relationship: vi.fn() },
     });
     await expect(service.resolveSubjectDid("bob.example.com")).rejects.toBeInstanceOf(AtBlockWriteError);
     await expect(service.resolveSubjectDid("bob.example.com")).rejects.toMatchObject({ status: 503 });

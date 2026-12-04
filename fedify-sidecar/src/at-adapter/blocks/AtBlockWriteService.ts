@@ -11,8 +11,12 @@
  * Safety: the subject is always a DID. A handle is resolved and accepted only
  * when it resolves both ways (handle -> DID and the DID document names the
  * handle back), so a record is never written for the wrong account.
- * Idempotent: a subject already blocked by a record is not blocked again, and
- * the record key is derived from (owner, subject).
+ * Idempotent: a subject already blocked by a block record of the owner is not
+ * blocked again, and the record key is derived from (owner, subject). Only
+ * direct block records count: a subject blocked through a subscribed
+ * moderation list still gets its own record, so leaving the list (or the list
+ * dropping the subject) does not lift a block the owner asked for. Unblocking
+ * deletes only block records and never touches list subscriptions.
  */
 
 import { createHash } from 'node:crypto';
@@ -21,7 +25,7 @@ import type { AtAliasRecord } from '../repo/AtAliasStore.js';
 import type { AtSessionContext } from '../auth/AtSessionTypes.js';
 import type { AtWriteGateway } from '../writes/AtWriteTypes.js';
 import { isValidDid, isValidHandle } from '../identity/HandleResolutionReader.js';
-import { AT_BLOCK_COLLECTION, isLocallyHostedBinding, type AtBlockRelationship } from './AtBlockRelationService.js';
+import { AT_BLOCK_COLLECTION, isLocallyHostedBinding } from './AtBlockRelationService.js';
 import { AT_LIST_COLLECTION, AT_LISTBLOCK_COLLECTION, isValidRkey, parseListUri } from './AtBlockListUris.js';
 import type { AtListMembership } from './AtListMembershipResolver.js';
 
@@ -51,7 +55,6 @@ export interface AtBlockWriteServiceDeps {
     getByCanonicalRefId(id: string): Promise<AtAliasRecord | null>;
     listByDid(did: string): Promise<AtAliasRecord[]>;
   };
-  relations: { relationship(firstDid: string, secondDid: string): Promise<AtBlockRelationship> };
   identityResolver?: AtBlockIdentityResolver;
   /** Moderation lists (purpose check on subscribe, names in the listing); needed for block lists. */
   lists?: {
@@ -140,10 +143,10 @@ export class AtBlockWriteService {
     if (existing && !existing.deletedAt) {
       return { created: false, subjectDid, uri: existing.atUri, rkey: existing.rkey };
     }
-    // A record written by an ATProto app (another record key) already blocks this account.
-    if ((await this.deps.relations.relationship(owner.atprotoDid, subjectDid)).blocking) {
-      return { created: false, subjectDid, uri: null, rkey: null };
-    }
+    // A block record written by an ATProto app (another record key) already blocks this account. Only a direct
+    // block record counts here, never a subscribed block list naming the subject.
+    const direct = (await this.directBlockRecords(owner.atprotoDid, subjectDid))[0];
+    if (direct) return { created: false, subjectDid, uri: direct.atUri, rkey: direct.rkey };
 
     const rkey = blockRkey(canonicalRefId);
     const result = await this.deps.writeGateway.createRecord(
@@ -167,13 +170,8 @@ export class AtBlockWriteService {
   async unblock(canonicalAccountId: string, subject: string): Promise<{ deleted: number; subjectDid: string }> {
     const owner = await this.requireLocalOwner(canonicalAccountId);
     const subjectDid = await this.resolveSubjectDid(subject);
-    const records = (await this.deps.aliasStore.listByDid(owner.atprotoDid)).filter(
-      (alias) =>
-        alias.collection === AT_BLOCK_COLLECTION &&
-        alias.did === owner.atprotoDid &&
-        alias.subjectDid === subjectDid &&
-        !alias.deletedAt,
-    );
+    // Block records only: a block list the owner subscribes to stays (it is left with unsubscribeList).
+    const records = await this.directBlockRecords(owner.atprotoDid, subjectDid);
     const auth = this.sessionFor(owner);
     for (const alias of records) {
       await this.deps.writeGateway.deleteRecord(
@@ -418,6 +416,17 @@ export class AtBlockWriteService {
       );
     }
     return did;
+  }
+
+  /** The owner's live app.bsky.graph.block records naming the subject (any record key, any writer). */
+  private async directBlockRecords(ownerDid: string, subjectDid: string): Promise<AtAliasRecord[]> {
+    return (await this.deps.aliasStore.listByDid(ownerDid)).filter(
+      (alias) =>
+        alias.collection === AT_BLOCK_COLLECTION &&
+        alias.did === ownerDid &&
+        alias.subjectDid === subjectDid &&
+        !alias.deletedAt,
+    );
   }
 
   private requireLists(): NonNullable<AtBlockWriteServiceDeps['lists']> {

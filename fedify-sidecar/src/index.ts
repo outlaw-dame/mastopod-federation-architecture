@@ -3458,7 +3458,6 @@ async function main() {
           writeGateway,
           identityRepo,
           aliasStore,
-          relations: atBlockRelations,
           identityResolver: observedAtIdentityResolver,
           lists: atListMembership,
           listSubscriptions: atListSubscriptions,

@@ -162,6 +162,37 @@ describe("block lists in the relationship check", () => {
     expect((await relations.relationship(BOB, ALICE)).blockedBy).toBe(true);
   });
 
+  it("a listitem moved to another list of the owner stops blocking through the old list", async () => {
+    const { repos, relations, notifier, lists } = system();
+    const a = repos.addList(LISTER, "a", MODLIST);
+    const b = repos.addList(LISTER, "b", MODLIST);
+    repos.addListItem(LISTER, "i5", a, BOB);
+    await relations.observe(listblock(ALICE, "lb1", a));
+    await lists.resolve(a);
+    await lists.resolve(b);
+    expect((await relations.relationship(ALICE, BOB)).blocking).toBe(true);
+    notifier.notify.mockClear();
+
+    await relations.observe({
+      repoDid: LISTER,
+      operation: "update",
+      collection: "app.bsky.graph.listitem",
+      rkey: "i5",
+      record: { list: b, subject: BOB },
+      source: "network",
+    });
+    expect(await relations.relationship(ALICE, BOB)).toMatchObject({ blocking: false, blockedBy: false });
+    expect(notifier.notify.mock.calls.map(([event]) => [event.event, event.listUri, event.added, event.removed])).toEqual([
+      ["list.members.changed", a, [], [BOB]],
+      ["list.members.changed", b, [BOB], []],
+    ]);
+    expect(notifier.notify).toHaveBeenCalledWith(expect.objectContaining({
+      listUri: a,
+      subscriberCanonicalAccountIds: [OWNER],
+      memberCanonicalAccountIds: ["https://pod.example/bob"],
+    }));
+  });
+
   it("listblock aliases of our repos are backfilled at start", async () => {
     const { relations, subscriptions } = system();
     const list = `at://${LISTER}/app.bsky.graph.list/mod`;
@@ -297,31 +328,46 @@ describe("Settings block lists (AtBlockWriteService + internal routes)", () => {
   function writeHarness() {
     const sys = system();
     const aliasStore = new InMemoryAtAliasStore();
+    // The write path as the gateway runs it: alias stored, then the record observed (block or listblock).
     const createRecord = vi.fn(async (input: any) => {
+      const isBlock = input.collection === "app.bsky.graph.block";
       await aliasStore.put({
         canonicalRefId: input.record._bridgeCanonicalRefId,
-        canonicalType: "listblock",
+        canonicalType: isBlock ? "block" : "listblock",
         did: ALICE,
-        collection: "app.bsky.graph.listblock",
+        collection: input.collection,
         rkey: input.rkey,
-        atUri: `at://${ALICE}/app.bsky.graph.listblock/${input.rkey}`,
-        subjectUri: input.record.subject,
+        atUri: `at://${ALICE}/${input.collection}/${input.rkey}`,
+        ...(isBlock ? { subjectDid: input.record.subject } : { subjectUri: input.record.subject }),
         createdAt: "2026-12-04T10:00:00.000Z",
         updatedAt: "2026-12-04T10:00:00.000Z",
       });
-      await sys.relations.observe(listblock(ALICE, input.rkey, input.record.subject));
-      return { uri: `at://${ALICE}/app.bsky.graph.listblock/${input.rkey}`, cid: "c" };
+      await sys.relations.observe({
+        repoDid: ALICE,
+        operation: "create",
+        collection: input.collection,
+        rkey: input.rkey,
+        record: { $type: input.collection, subject: input.record.subject, createdAt: input.record.createdAt },
+        source: "local-repo",
+      });
+      return { uri: `at://${ALICE}/${input.collection}/${input.rkey}`, cid: "c" };
     });
     const deleteRecord = vi.fn(async (input: any) => {
-      const alias = (await aliasStore.listByDid(ALICE)).find((a) => a.rkey === input.rkey)!;
+      const alias = (await aliasStore.listByDid(ALICE)).find((a) => a.collection === input.collection && a.rkey === input.rkey)!;
       await aliasStore.markDeleted(alias.canonicalRefId, "2026-12-04T11:00:00.000Z");
-      await sys.relations.observe({ ...listblock(ALICE, input.rkey, ""), operation: "delete", record: null });
+      await sys.relations.observe({
+        repoDid: ALICE,
+        operation: "delete",
+        collection: input.collection,
+        rkey: input.rkey,
+        record: null,
+        source: "local-repo",
+      });
     });
     const service = new AtBlockWriteService({
       writeGateway: { createRecord, deleteRecord } as any,
       identityRepo: identityRepo as any,
       aliasStore,
-      relations: sys.relations,
       identityResolver: {
         resolveHandleToDid: vi.fn(async (handle: string) => (handle === "lister.example.com" ? LISTER : null)),
         resolveDocument: vi.fn(async (did: string) => ({ did, didDocument: {}, handle: did === LISTER ? "lister.example.com" : null })),
@@ -355,6 +401,59 @@ describe("Settings block lists (AtBlockWriteService + internal routes)", () => {
     expect(deleteRecord).toHaveBeenCalledTimes(1);
     expect((await relations.relationship(ALICE, MALLORY)).blocking).toBe(false);
     expect((await service.listSubscriptions(OWNER)).removed).toEqual([{ listUri: list, deletedAt: "2026-12-04T11:00:00.000Z" }]);
+  });
+
+  it("a direct block made while the subject is list-blocked is written, and outlives the list", async () => {
+    const { repos, service, createRecord, deleteRecord, relations } = writeHarness();
+    const list = repos.addList(LISTER, "mod", MODLIST, "Spam");
+    repos.addListItem(LISTER, "i1", list, MALLORY);
+    await service.subscribeList(OWNER, list);
+    expect(await relations.relationship(ALICE, MALLORY)).toMatchObject({ blocking: true, blockingByList: list });
+
+    // Blocked through the list only: an explicit block from Settings still writes its own record.
+    const blocked = await service.block(OWNER, MALLORY);
+    expect(blocked).toMatchObject({ created: true, subjectDid: MALLORY });
+    expect(createRecord).toHaveBeenLastCalledWith(
+      expect.objectContaining({ collection: "app.bsky.graph.block", record: expect.objectContaining({ subject: MALLORY }) }),
+      expect.anything(),
+    );
+    expect((await service.block(OWNER, MALLORY)).created).toBe(false); // and only once
+
+    // Leaving the list keeps the block the owner asked for.
+    expect(await service.unsubscribeList(OWNER, list)).toEqual({ deleted: 1, listUri: list });
+    const after = await relations.relationship(ALICE, MALLORY);
+    expect(after.blocking).toBe(true);
+    expect(after.blockingByList).toBeUndefined();
+    expect((await service.list(OWNER)).blocks.map((block) => block.subjectDid)).toEqual([MALLORY]);
+
+    // So does the list owner taking the subject off the list.
+    await service.subscribeList(OWNER, list);
+    await relations.observe({
+      repoDid: LISTER,
+      operation: "delete",
+      collection: "app.bsky.graph.listitem",
+      rkey: "i1",
+      record: null,
+      source: "network",
+    });
+    expect((await relations.relationship(ALICE, MALLORY)).blocking).toBe(true);
+
+    // Unblocking deletes the block record only; the list subscription stays.
+    repos.addListItem(LISTER, "i2", list, MALLORY);
+    await relations.observe({
+      repoDid: LISTER,
+      operation: "create",
+      collection: "app.bsky.graph.listitem",
+      rkey: "i2",
+      record: { list, subject: MALLORY },
+      source: "network",
+    });
+    deleteRecord.mockClear();
+    expect(await service.unblock(OWNER, MALLORY)).toEqual({ deleted: 1, subjectDid: MALLORY });
+    expect(deleteRecord).toHaveBeenCalledTimes(1);
+    expect(deleteRecord).toHaveBeenCalledWith(expect.objectContaining({ collection: "app.bsky.graph.block" }), expect.anything());
+    expect((await service.listSubscriptions(OWNER)).lists.map((entry) => entry.listUri)).toEqual([list]);
+    expect(await relations.relationship(ALICE, MALLORY)).toMatchObject({ blocking: true, blockingByList: list });
   });
 
   it("only moderation lists can be subscribed to", async () => {
