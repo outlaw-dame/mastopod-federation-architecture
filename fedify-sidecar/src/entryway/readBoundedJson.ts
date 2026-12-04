@@ -33,6 +33,9 @@ export async function readBoundedJson(
   if (lengthHeader !== null) {
     const declared = Number(lengthHeader);
     if (!Number.isSafeInteger(declared) || declared < 0 || declared > maxBytes) {
+      // Rejecting on the header alone must still release the transfer;
+      // callers clear their abort timers as soon as this throws.
+      discardResponseBody(response);
       throw new EntrywayError(options.errorCode, options.invalidMessage, {
         statusCode: 502,
         retryable: false,
