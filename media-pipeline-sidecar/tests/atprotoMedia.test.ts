@@ -255,6 +255,55 @@ describe('internal blob API', () => {
     assert.equal(after.status, 404);
   });
 
+  test('an upload declared as application/octet-stream or with no type is stored under its sniffed type', async () => {
+    for (const declared of ['application/octet-stream', '']) {
+      const bytes = await photo(25 + declared.length % 3, 25);
+      const response = await fetch(`${baseUrl}/internal/blobs/${sha(bytes)}`, {
+        method: 'PUT',
+        headers: { ...auth, ...(declared ? { 'content-type': declared } : {}) },
+        body: bytes
+      });
+      assert.equal(response.status, 200, `declared ${declared || '(none)'}`);
+      assert.equal((await response.json()).mimeType, 'image/jpeg');
+    }
+  });
+
+  test('a temporary upload stays out of public delivery until a record publishes it', async () => {
+    const bytes = await photo(33, 33, { noise: true });
+    const digest = sha(bytes);
+    const publicPath = path.join(tmpDir, 'objects', 'objects', `${digest}.jpg`);
+    const put = await fetch(`${baseUrl}/internal/blobs/${digest}`, {
+      method: 'PUT',
+      headers: { ...auth, 'content-type': 'image/jpeg', 'x-blob-state': 'temporary' },
+      body: bytes
+    });
+    assert.equal(put.status, 200);
+    const stored = await put.json();
+    assert.equal(stored.temporary, true);
+    assert.equal(stored.url, undefined, 'no public URL for a temporary upload');
+    await assert.rejects(stat(publicPath), 'not in the public bucket');
+
+    // The PDS can still read it (getBlob refuses temporary blobs on its own).
+    const read = await fetch(`${baseUrl}/internal/blobs/${digest}?mimeType=image/jpeg`, { headers: auth });
+    assert.equal(read.status, 200);
+    assert.deepEqual(Buffer.from(await read.arrayBuffer()), bytes);
+    assert.equal((await (await fetch(`${baseUrl}/internal/blobs/${digest}/meta?mimeType=image/jpeg`, { headers: auth })).json()).temporary, true);
+
+    const published = await fetch(`${baseUrl}/internal/blobs/${digest}/publish?mimeType=image/jpeg`, { method: 'POST', headers: auth });
+    assert.equal(published.status, 200);
+    assert.ok((await published.json()).url);
+    await stat(publicPath);
+
+    // Bytes that are already public stay public on a later temporary upload.
+    const again = await fetch(`${baseUrl}/internal/blobs/${digest}`, {
+      method: 'PUT',
+      headers: { ...auth, 'content-type': 'image/jpeg', 'x-blob-state': 'temporary' },
+      body: bytes
+    });
+    assert.equal((await again.json()).temporary, undefined);
+    await stat(publicPath);
+  });
+
   test('quarantine moves the object out of the public bucket and back', async (t) => {
     const skip = await noRedis;
     if (skip) return t.skip(skip);

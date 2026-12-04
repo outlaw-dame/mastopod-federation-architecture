@@ -44,6 +44,8 @@ export interface BlobBytesJanitor {
    * Bytes are stored once per SHA-256, so a takedown hides identical bytes
    * for every account: the judgement is about the content.
    */
+  /** Make an upload's bytes public once a record references it. */
+  publish?(sha256: string, mimeType: string): Promise<void>;
   quarantine?(sha256: string, mimeType: string, reason?: string): Promise<void>;
   unquarantine?(sha256: string, mimeType: string, reason?: string): Promise<void>;
 }
@@ -116,7 +118,7 @@ export class AtBlobLifecycle {
     ) {
       throw new BlobLifecycleError('Blob has been taken down, cannot re-upload', 'BlobTakendown');
     }
-    const meta = await this.store.putBlob(did, bytes, mimeType, options);
+    const meta = await this.store.putBlob(did, bytes, mimeType, { ...options, temporary: true });
     await this.trackTemporary(meta);
     return toBlobRef(meta);
   }
@@ -185,6 +187,16 @@ export class AtBlobLifecycle {
    * records still have every blob they reference.
    */
   async linkWrites(plan: BlobCommitPlan): Promise<void> {
+    // Publish every referenced blob before linking any, so a failure leaves
+    // nothing half-linked and the record is not saved (see AtProjectionWorker).
+    const janitor = this.options.janitor;
+    if (janitor?.publish) {
+      for (const cid of new Set(plan.additions.map((addition) => addition.cid))) {
+        const sha256 = sha256HexFromRawBlobCid(cid);
+        const meta = await this.store.getBlobMetadata(plan.did, cid);
+        if (sha256 && meta) await janitor.publish(sha256, meta.mimeType);
+      }
+    }
     for (const { uri, cid } of plan.additions) {
       await this.index.sadd(this.key('records', plan.did, cid), uri);
       await this.index.sadd(this.key('recblobs', plan.did, uri), cid);

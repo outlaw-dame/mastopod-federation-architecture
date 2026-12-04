@@ -184,6 +184,34 @@ describe("blob routes", () => {
   });
 });
 
+describe("uploads stay private until a record references them", () => {
+  it("stores uploads as temporary and publishes the bytes when a record links them", async () => {
+    const store = new DefaultAtBlobStore();
+    const put = vi.spyOn(store, "putBlob");
+    const janitor = { deleteIfUnused: vi.fn(async () => undefined), publish: vi.fn(async (_sha: string, _mime: string) => undefined) };
+    const lifecycle = new AtBlobLifecycle(store, new MemoryBlobLifecycleIndex(), { janitor });
+    const blob = await lifecycle.putTemporary(DID, bytes("draft"), "image/jpeg");
+    expect((put.mock.calls[0] as unknown[] | undefined)?.[3]).toMatchObject({ temporary: true });
+    expect(janitor.publish).not.toHaveBeenCalled();
+
+    await lifecycle.applyWrites(DID, [{ action: "create", uri: `at://${DID}/app.bsky.feed.post/1`, collection: "app.bsky.feed.post", record: post(blob) }]);
+    expect(janitor.publish).toHaveBeenCalledTimes(1);
+    expect(janitor.publish.mock.calls[0]?.[1]).toBe("image/jpeg");
+    expect(await lifecycle.access(DID, blob.ref.$link)).toBe("ok");
+  });
+
+  it("does not link a blob whose bytes could not be published", async () => {
+    const store = new DefaultAtBlobStore();
+    const janitor = { deleteIfUnused: vi.fn(async () => undefined), publish: vi.fn(async () => { throw new Error("410"); }) };
+    const lifecycle = new AtBlobLifecycle(store, new MemoryBlobLifecycleIndex(), { janitor });
+    const blob = await lifecycle.putTemporary(DID, bytes("draft"), "image/jpeg");
+    await expect(
+      lifecycle.applyWrites(DID, [{ action: "create", uri: `at://${DID}/app.bsky.feed.post/1`, collection: "app.bsky.feed.post", record: post(blob) }]),
+    ).rejects.toThrow();
+    expect(await lifecycle.access(DID, blob.ref.$link)).toBe("not-found");
+  });
+});
+
 describe("takedowns reach the bytes", () => {
   it("a takedown quarantines the bytes; they return only when the last takedown on them is lifted", async () => {
     const store = new DefaultAtBlobStore();
