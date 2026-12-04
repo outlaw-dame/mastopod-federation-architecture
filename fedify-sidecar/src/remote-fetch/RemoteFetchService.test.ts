@@ -227,6 +227,32 @@ describe("RemoteFetchService hardening", () => {
     expect(await svc.fetch({ url: `${base}/users/mallory-prefixed` })).toEqual({ ok: false, status: 403, reason: "policy" });
   });
 
+  it("checks the nodes of a @graph container and the object embedded in an activity", async () => {
+    routes.set("/graph", json({ "@context": "https://www.w3.org/ns/activitystreams", "@graph": [{ "@id": "https://other.example/forged", "@type": "Person" }] }, "application/ld+json"));
+    expect(await service().svc.fetch({ url: `${base}/graph` })).toEqual({ ok: false, status: 502, reason: "origin-mismatch" });
+
+    const suspended = `${base}/users/mallory`;
+    const { svc } = service({ subjectPolicy: async ({ actorUri }) => (actorUri === suspended ? "reject" : "accept") });
+    routes.set("/announce", json({ id: `${base}/announce`, type: "Announce", actor: `${base}/users/erin`, object: { id: `${base}/notes/m`, attributedTo: suspended } }));
+    expect(await svc.fetch({ url: `${base}/announce` })).toEqual({ ok: false, status: 403, reason: "policy" });
+  });
+
+  it("refuses a document naming more authors than it can screen, rather than checking only some", async () => {
+    const many = Array.from({ length: 21 }, (_, i) => `${base}/users/u${i}`);
+    routes.set("/crowd", json({ id: `${base}/crowd`, type: "Note", attributedTo: many }));
+    expect(await service().svc.fetch({ url: `${base}/crowd` })).toEqual({ ok: false, status: 502, reason: "too-many-authors" });
+    routes.set("/twenty", json({ id: `${base}/twenty`, type: "Note", attributedTo: many.slice(0, 20) }));
+    expect((await service().svc.fetch({ url: `${base}/twenty` })).ok).toBe(true);
+  });
+
+  it("refuses ActivityStreams content as RDF text, since its authors can only be screened as JSON", async () => {
+    routes.set("/note.ttl", (_req, res) => {
+      res.setHeader("content-type", "text/turtle");
+      res.end(`@prefix as: <https://www.w3.org/ns/activitystreams#> .\n<${base}/note.ttl> as:attributedTo <${base}/users/mallory> .`);
+    });
+    expect(await service().svc.fetch({ url: `${base}/note.ttl`, accept: "text/turtle" })).toEqual({ ok: false, status: 415, reason: "unsupported-type" });
+  });
+
   it("screens a cached answer again, so a block applies at once", async () => {
     routes.set("/notes/cached", json({ id: `${base}/notes/cached`, type: "Note", attributedTo: `${base}/users/erin` }));
     let blocked = false;

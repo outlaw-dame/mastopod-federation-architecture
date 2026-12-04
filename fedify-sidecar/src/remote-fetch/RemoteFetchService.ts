@@ -46,6 +46,7 @@ export type RemoteFetchRefusal =
   | "too-large"
   | "invalid-json"
   | "origin-mismatch"
+  | "too-many-authors"
   | "timeout"
   | "network";
 
@@ -111,8 +112,10 @@ const JSON_TYPES = /^(application\/(activity\+json|ld\+json|json)|application\/[
 const RDF_TEXT_TYPES = new Set(["text/turtle", "application/n-triples", "application/n-quads", "application/trig"]);
 const ACTOR_TYPES = new Set(["Person", "Service", "Application", "Group", "Organization"]);
 const MAX_REDIRECTS = 3;
-const MAX_AUTHORS = 5;
+const MAX_AUTHORS = 20;
 const AUTHOR_PROPERTY = /(^|[#:/])(attributedTo|actor)$/;
+const OBJECT_PROPERTY = /(^|[#:/])object$/;
+const ACTIVITYSTREAMS_NAMESPACE = /www\.w3\.org\/ns\/activitystreams/i;
 const MAX_JSONLD_CONTEXT = 8192;
 
 type Fetched = Extract<RemoteFetchResult, { ok: true }>;
@@ -174,10 +177,15 @@ export class RemoteFetchService {
     if (first.text !== undefined) {
       // RDF text carries no `id` to check against: only the origin asked for may answer.
       if (!sameOrigin(request.url, first.finalUrl)) return { ok: false, status: 502, reason: "origin-mismatch" };
+      // Its authors can't be screened without an RDF parser, so ActivityStreams
+      // content (posts, actors, activities) must be read as JSON, where they can.
+      if (ACTIVITYSTREAMS_NAMESPACE.test(first.text)) return { ok: false, status: 415, reason: "unsupported-type" };
     } else {
-      if (Array.isArray(first.body)) {
-        // Expanded JSON-LD: every top-level node must belong to the origin that served it.
-        if (first.body.some((node) => { const id = idOf(node); return id !== null && !sameOrigin(id, first.finalUrl); })) {
+      const graph = graphNodesOf(first.body);
+      if (graph) {
+        // Expanded JSON-LD or a @graph container: every top-level node must
+        // belong to the origin that served it.
+        if (graph.some((node) => { const id = idOf(node); return id !== null && !sameOrigin(id, first.finalUrl); })) {
           return { ok: false, status: 502, reason: "origin-mismatch" };
         }
       }
@@ -348,7 +356,13 @@ export class RemoteFetchService {
 
   /** The object's author (the actor itself, or its attributedTo/actor) must not be blocked either. */
   private async screenAuthors(result: Fetched): Promise<Extract<RemoteFetchResult, { ok: false }> | null> {
-    for (const author of authorsOf(result.body)) {
+    if (result.text !== undefined && ACTIVITYSTREAMS_NAMESPACE.test(result.text)) {
+      return { ok: false, status: 415, reason: "unsupported-type" };
+    }
+    const authors = authorsOf(result.body);
+    // Every author is screened; a document naming more than we screen is refused, not half-checked.
+    if (authors === null) return { ok: false, status: 502, reason: "too-many-authors" };
+    for (const author of authors) {
       const refused = await this.screen(author, false);
       if (refused && refused.reason !== "invalid-url") return refused;
     }
@@ -376,10 +390,37 @@ function refOf(value: unknown): string | null {
   return idOf(value);
 }
 
-/** The accounts an object speaks for: itself when it is an actor, else its attributedTo/actor. */
-function authorsOf(body: unknown): string[] {
+/** Top-level nodes of expanded JSON-LD (an array) or of a @graph container; null for a single object. */
+function graphNodesOf(body: unknown): unknown[] | null {
+  if (Array.isArray(body)) {
+    return body.flatMap((node) => {
+      const inner = node && typeof node === "object" && !Array.isArray(node) ? (node as Record<string, unknown>)["@graph"] : undefined;
+      return Array.isArray(inner) ? [node, ...inner] : [node];
+    });
+  }
+  if (body && typeof body === "object") {
+    const inner = (body as Record<string, unknown>)["@graph"];
+    if (Array.isArray(inner)) return [body, ...inner];
+  }
+  return null;
+}
+
+/**
+ * The accounts an object speaks for: each node itself when it is an actor,
+ * else its attributedTo/actor; the nodes are the top-level ones (expanded
+ * JSON-LD, @graph) and the `object` embedded in each. Null when there are
+ * more than can be screened.
+ */
+function authorsOf(body: unknown): string[] | null {
   const authors = new Set<string>();
-  const nodes = Array.isArray(body) ? body : [body];
+  const nodes: unknown[] = [];
+  for (const node of graphNodesOf(body) ?? [body]) {
+    nodes.push(node);
+    if (!node || typeof node !== "object" || Array.isArray(node)) continue;
+    for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+      if (OBJECT_PROPERTY.test(key)) nodes.push(...([] as unknown[]).concat(value ?? []));
+    }
+  }
   for (const node of nodes) {
     if (!node || typeof node !== "object" || Array.isArray(node)) continue;
     const record = node as Record<string, unknown>;
@@ -397,9 +438,9 @@ function authorsOf(body: unknown): string[] {
         if (ref) authors.add(ref);
       }
     }
-    if (authors.size >= MAX_AUTHORS) break;
+    if (authors.size > MAX_AUTHORS) return null;
   }
-  return [...authors].slice(0, MAX_AUTHORS);
+  return [...authors];
 }
 
 function headerValue(value: string | string[] | undefined): string | undefined {
