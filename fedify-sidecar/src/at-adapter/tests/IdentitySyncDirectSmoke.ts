@@ -3,6 +3,7 @@ import { HttpIdentityBindingSyncService } from '../identity/IdentityBindingSyncS
 import { buildInternalIdentityProjectionPathsByCanonicalAccountId } from '../identity/InternalIdentityApi.js';
 import { RedisIdentityBindingRepository } from '../../core-domain/identity/RedisIdentityBindingRepository.js';
 import { RedisAtprotoRepoRegistry } from '../../atproto/repo/AtprotoRepoRegistry.js';
+import { requireInternalToken } from './requireInternalToken.js';
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -25,7 +26,7 @@ async function asJson(res: Response): Promise<unknown> {
 
 async function main() {
   const backendBase = env('ACTIVITYPODS_URL', 'http://localhost:3000');
-  const token = env('ACTIVITYPODS_TOKEN', 'test-atproto-signing-token-local');
+  const token = requireInternalToken('ACTIVITYPODS_TOKEN');
   const redisUrl = env('REDIS_URL', 'redis://localhost:6379');
   const canonicalAccountId = env(
     'IDENTITY_SYNC_CANONICAL_ACCOUNT_ID',

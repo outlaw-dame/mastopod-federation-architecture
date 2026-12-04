@@ -129,6 +129,14 @@ too. Services read them as `${{shared.NAME}}`.
 Production has its own Railway token, so it gets its own, separately made set.
 Nothing reuses a value from the leaked `pod-provider/backend/.env`.
 
+The sidecar refuses to start when any internal token variable
+(`ACTIVITYPODS_TOKEN`, `SIDECAR_TOKEN`, `INTERNAL_API_TOKEN`,
+`SIGNING_API_TOKEN`, `INTERNAL_IDENTITY_BEARER_TOKEN`, `MEDIA_PIPELINE_TOKEN`,
+`ACTIVITYPODS_MEDIA_SOURCE_TOKEN`) holds a value once published in these
+repositories. This is on by default with no off switch. The error names the
+variable: set a new value (`openssl rand -hex 32`) here and on the pod backend
+together. The ActivityPods backend runs the same check.
+
 ### Key variables
 
 Sidecar: `NODE_ENV=production`, `PORT=8080`, `HOST=0.0.0.0`, `DOMAIN` and

@@ -27,6 +27,27 @@ is_pid_running() {
   [ -n "$pid" ] && kill -0 "$pid" >/dev/null 2>&1
 }
 
+# Make sure a local-only secret exists. When the variable is empty, a fresh
+# random value is generated once and appended to the given env file (mode 600,
+# gitignored) so every local service started from this workspace shares it.
+# There is deliberately no fixed default: a literal checked into the repo
+# would be a working credential on any server that forgot to set its own.
+ensure_local_secret() {
+  name="$1"
+  file="$2"
+  eval "current=\${$name:-}"
+  if [ -n "$current" ]; then
+    return 0
+  fi
+  value=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
+  [ ${#value} -eq 64 ] || { printf '%s\n' "could not generate $name" >&2; exit 1; }
+  [ -f "$file" ] || (umask 077 && : > "$file")
+  chmod 600 "$file" 2>/dev/null || true
+  printf '%s=%s\n' "$name" "$value" >> "$file"
+  eval "$name=\$value"
+  export "$name"
+}
+
 load_env_file() {
   path="$1"
   if [ -f "$path" ]; then
@@ -142,8 +163,8 @@ main() {
 
   : "${ACTIVITYPODS_URL:=http://localhost:3000}"
   ACTIVITYPODS_URL=$(printf '%s' "$ACTIVITYPODS_URL" | sed 's#/*$##')
-  : "${ACTIVITYPODS_TOKEN:=test-atproto-signing-token-local}"
-  : "${SIDECAR_TOKEN:=sidecar-local-token}"
+  ensure_local_secret ACTIVITYPODS_TOKEN "$FEDIFY_ROOT/.env.local"
+  ensure_local_secret SIDECAR_TOKEN "$FEDIFY_ROOT/.env.local"
   : "${REDPANDA_BROKERS:=localhost:19092}"
   : "${MEDIA_PIPELINE_PORT:=8090}"
   : "${MEDIA_PIPELINE_HOST:=0.0.0.0}"
