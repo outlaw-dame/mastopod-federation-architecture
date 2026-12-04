@@ -16,6 +16,10 @@ describe("retired internal tokens", () => {
     expect(isRetiredInternalToken(`  ${RETIRED}\n`)).toBe(true);
   });
 
+  it("retires the old local-dev ACTIVITYPODS_TOKEN default", () => {
+    expect(isRetiredInternalToken(["local", "dev", "token"].join("-"))).toBe(true);
+  });
+
   it("accepts fresh and empty values", () => {
     expect(isRetiredInternalToken(randomBytes(32).toString("hex"))).toBe(false);
     expect(isRetiredInternalToken("")).toBe(false);
@@ -34,35 +38,45 @@ describe("retired internal tokens", () => {
 });
 
 describe("no copy of a retired token is left in the repository", () => {
-  // Scans this repository for any string whose SHA-256 is a retired
-  // fingerprint, so a reintroduced literal fails CI.
+  // Scans every tracked file for any string whose SHA-256 is a retired
+  // fingerprint, so a reintroduced literal fails CI. Untracked files (for
+  // example a local .env.local) are deliberately not read.
   it("finds none", async () => {
-    const { readdirSync, readFileSync, statSync } = await import("node:fs");
-    const { dirname, extname, join, relative } = await import("node:path");
+    const { execFileSync } = await import("node:child_process");
+    const { lstatSync, readFileSync } = await import("node:fs");
+    const { dirname, join } = await import("node:path");
     const { fileURLToPath } = await import("node:url");
     const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
-    const skipDirs = new Set(["node_modules", ".git", "dist", "build", "coverage", ".local", "data"]);
-    const exts = new Set([".ts", ".js", ".cjs", ".mjs", ".sh", ".md", ".json", ".yml", ".yaml", ".example", ".py"]);
+    let files: string[];
+    try {
+      files = execFileSync("git", ["ls-files", "-z"], { cwd: repoRoot, maxBuffer: 64 * 1024 * 1024 })
+        .toString("utf8")
+        .split("\0")
+        .filter(Boolean);
+    } catch {
+      return; // No git checkout (e.g. inside an image build): nothing to scan.
+    }
+    expect(files.length).toBeGreaterThan(100);
     const offenders: string[] = [];
-    const walk = (dir: string): void => {
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        const full = join(dir, entry.name);
-        if (entry.isDirectory()) {
-          if (!skipDirs.has(entry.name)) walk(full);
-          continue;
-        }
-        if (!exts.has(extname(entry.name)) && !entry.name.startsWith(".env")) continue;
-        if (statSync(full).size > 2_000_000) continue;
-        const text = readFileSync(full, "utf8");
-        for (const run of text.match(/[A-Za-z0-9_-]{8,128}/g) ?? []) {
-          if (isRetiredInternalToken(run.replace(/^-+|-+$/g, ""))) {
-            offenders.push(relative(repoRoot, full));
-            break;
-          }
+    for (const rel of files) {
+      const full = join(repoRoot, rel);
+      let size: number;
+      try {
+        const stat = lstatSync(full);
+        if (!stat.isFile()) continue;
+        size = stat.size;
+      } catch {
+        continue;
+      }
+      if (size > 2_000_000) continue;
+      const text = readFileSync(full).toString("latin1");
+      for (const run of text.match(/[A-Za-z0-9_-]{8,128}/g) ?? []) {
+        if (isRetiredInternalToken(run.replace(/^-+|-+$/g, ""))) {
+          offenders.push(rel);
+          break;
         }
       }
-    };
-    walk(repoRoot);
+    }
     expect(offenders).toEqual([]);
   });
 });
