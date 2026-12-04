@@ -94,6 +94,17 @@ export const XrpcErrors = {
   writeNotAllowed: (msg: string) => new XrpcError(403, 'WriteNotAllowed', msg),
   writeTimeout: () => new XrpcError(503, 'WriteTimeout', 'Write result not available; retry the request'),
   invalidSwap: (msg: string) => new XrpcError(400, 'InvalidSwap', msg),
+  /**
+   * Linking outside ATProto accounts (repo kept on another PDS, writes proxied
+   * through this server) is retired. A binding that is still external at
+   * runtime is refused until the operator detaches or migrates it.
+   */
+  linkedAccountUnsupported: () =>
+    new XrpcError(
+      400,
+      'InvalidRequest',
+      'Linked accounts are no longer supported; migrate the account into this server'
+    ),
 } as const;
 
 // ---------------------------------------------------------------------------
