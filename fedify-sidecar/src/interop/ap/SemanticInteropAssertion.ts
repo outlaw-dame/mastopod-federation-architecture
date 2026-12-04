@@ -300,6 +300,19 @@ export const SemanticInteropAssertionSchema = z.object({
   }
 
   if (
+    (value.visibility.class !== "unknown" && value.visibility.class !== "not_applicable") ||
+    value.visibility.recipients.length > 0
+  ) {
+    if (!boundarySet.has("visibility_privacy")) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["visibility"],
+        message: "a visibility classification or recipient set requires the visibility_privacy boundary to execute",
+      });
+    }
+  }
+
+  if (
     value.visibility.externalDeliveryBlindFieldsPresent !== undefined &&
     !boundarySet.has("external_delivery_plan")
   ) {

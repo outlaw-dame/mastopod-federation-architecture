@@ -203,6 +203,40 @@ describe("SemanticInteropAssertion", () => {
     }
   });
 
+  it("requires visibility_privacy before reporting a visibility classification or recipients", () => {
+    const withoutBoundary = () => {
+      const candidate = validAssertion();
+      candidate.direction = "semantic_only";
+      candidate.evidence.entryPoint = "parser_semantic_only";
+      candidate.evidence.transportAuthentication = "none";
+      candidate.evidence.actorProvenance = "self_claimed";
+      candidate.evidence.boundariesExecuted = ["activitystreams_structure", "jsonld_semantics"];
+      candidate.authorizationOutcome = "not_executed";
+      candidate.persistence = { attempted: false };
+      return candidate;
+    };
+
+    for (const visibilityClass of ["direct", "followers", "public"] as const) {
+      const candidate = withoutBoundary();
+      candidate.visibility = { class: visibilityClass, recipients: [], blindRecipientFieldsObserved: [] };
+      const parsed = SemanticInteropAssertionSchema.safeParse(candidate);
+      expect(parsed.success).toBe(false);
+      if (!parsed.success) {
+        expect(parsed.error.issues.some((issue) => issue.message.includes("visibility_privacy"))).toBe(true);
+      }
+    }
+
+    const recipientsOnly = withoutBoundary();
+    recipientsOnly.visibility = {
+      class: "unknown", recipients: ["https://local.example/users/bob"], blindRecipientFieldsObserved: [],
+    };
+    expect(SemanticInteropAssertionSchema.safeParse(recipientsOnly).success).toBe(false);
+
+    const unclassified = withoutBoundary();
+    unclassified.visibility = { class: "unknown", recipients: [], blindRecipientFieldsObserved: [] };
+    expect(SemanticInteropAssertionSchema.safeParse(unclassified).success).toBe(true);
+  });
+
   it("keeps external delivery privacy separate from native/local persistence privacy", () => {
     const candidate = validAssertion();
     candidate.visibility.nativeLocalBlindFieldsPresent = false;
