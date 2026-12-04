@@ -55,17 +55,17 @@ draft PR, to try it before merging). Manual runs never go on to production.
 
 ## One-time setup
 
-Nothing below exists yet. It is listed here so it can be reviewed before any of
-it is created.
+Railway staging was set up on Dec 4 (lean layout). GitHub settings below are
+the owner's to make: this repository's automation cannot change them.
 
 ### GitHub (this repository)
 
 | What | Setting |
 | --- | --- |
-| Environment `staging` | no reviewers; deployment branches: `master` and manual runs |
+| Environment `staging` | created by the first run; no reviewers |
 | Environment `production` | required reviewer (the owner); deployment branches: `master` only |
 | Secret `RAILWAY_TOKEN` in each environment | a Railway **project token** created for that environment only |
-| Variables in each environment | `RAILWAY_ENVIRONMENT_ID`, `RAILWAY_SERVICE_MEDIA_PIPELINE`, `RAILWAY_SERVICES_MEDIA_WORKERS` (comma-separated), `RAILWAY_SERVICE_FEDIFY_SIDECAR`, `SIDECAR_BASE_URL`, `MEDIA_PIPELINE_BASE_URL` (optional) |
+| Ids and URLs | committed in `deploy/railway/environments/staging.json` (not secrets); a GitHub environment variable of the same name overrides it. Production gets its own file when it exists |
 | Repository variable `PRODUCTION_ENABLED` | leave unset until production exists |
 | GHCR packages | after the first build, set `fedify-sidecar` and `media-pipeline-sidecar` to public (the repository is public), or give Railway registry credentials in its dashboard |
 
