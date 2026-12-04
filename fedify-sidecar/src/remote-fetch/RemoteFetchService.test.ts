@@ -363,6 +363,14 @@ describe("RemoteFetchService hardening", () => {
     );
     expect(await svc.fetch({ url: `${base}/ttl/named-list`, accept: "text/turtle" })).toEqual({ ok: false, status: 403, reason: "policy" });
 
+    // TriG: two named graphs reusing one list cell; the blocked member in the first graph still counts.
+    turtle(
+      "/trig/graphs",
+      `${AS}@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n<#g1> { <#page> as:orderedItems <#cell> . <#cell> rdf:first <${suspended}> ; rdf:rest rdf:nil . }\n<#g2> { <#cell> rdf:first <${base}/notes/ok> ; rdf:rest rdf:nil . }`,
+      "application/trig",
+    );
+    expect(await svc.fetch({ url: `${base}/trig/graphs`, accept: "application/trig" })).toEqual({ ok: false, status: 403, reason: "policy" });
+
     // Clean ActivityStreams Turtle and unrelated pod data go through.
     turtle("/ttl/clean", `${AS}<#it> a as:Note ; as:attributedTo <${base}/users/erin> .`);
     expect(await svc.fetch({ url: `${base}/ttl/clean`, accept: "text/turtle" })).toMatchObject({ ok: true, contentType: "text/turtle" });

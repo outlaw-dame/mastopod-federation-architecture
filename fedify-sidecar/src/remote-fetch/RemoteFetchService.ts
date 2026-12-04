@@ -551,8 +551,15 @@ function rdfReferences(text: string, contentType: string, baseIRI: string): stri
   };
   const refs = new Set<string>();
   const listNodes = new Set<string>();
-  const firstOf = new Map<string, string>();
-  const restOf = new Map<string, string>();
+  // Multi-valued: a cell can have several rdf:first/rdf:rest values (named
+  // graphs reusing an IRI, or a malformed list), and every one is screened.
+  const firstOf = new Map<string, string[]>();
+  const restOf = new Map<string, string[]>();
+  const add = (map: Map<string, string[]>, key: string, value: string) => {
+    const values = map.get(key);
+    if (values) values.push(value);
+    else map.set(key, [value]);
+  };
   for (const quad of quads) {
     const predicate = quad.predicate.value;
     const term = asTerm(predicate);
@@ -565,20 +572,22 @@ function rdfReferences(text: string, contentType: string, baseIRI: string): stri
       if (quad.object.termType === "NamedNode") refs.add(quad.object.value);
       if (quad.object.termType === "NamedNode" || quad.object.termType === "BlankNode") listNodes.add(quad.object.value);
     }
-    if (predicate === RDF_FIRST && quad.object.termType === "NamedNode") firstOf.set(quad.subject.value, quad.object.value);
+    if (predicate === RDF_FIRST && quad.object.termType === "NamedNode") add(firstOf, quad.subject.value, quad.object.value);
     if (predicate === RDF_REST && (quad.object.termType === "BlankNode" || quad.object.termType === "NamedNode") && quad.object.value !== RDF_NIL) {
-      restOf.set(quad.subject.value, quad.object.value);
+      add(restOf, quad.subject.value, quad.object.value);
     }
   }
   // Ordered items are an rdf:List: walk its cells (rdf:first, rdf:rest) from the head.
-  // One visited set across all heads: lists sharing a tail are walked once, so the walk is linear in the document.
+  // One visited set across all heads and branches: every cell is walked once,
+  // so the walk is linear in the document however lists share or fork.
   const seen = new Set<string>();
-  for (const head of listNodes) {
-    for (let cell: string | undefined = head; cell && !seen.has(cell); cell = restOf.get(cell)) {
-      seen.add(cell);
-      const member = firstOf.get(cell);
-      if (member) refs.add(member);
-    }
+  const pending = [...listNodes];
+  while (pending.length > 0) {
+    const cell = pending.pop()!;
+    if (seen.has(cell)) continue;
+    seen.add(cell);
+    for (const member of firstOf.get(cell) ?? []) refs.add(member);
+    for (const next of restOf.get(cell) ?? []) if (!seen.has(next)) pending.push(next);
   }
   return [...refs].filter((ref) => /^https?:\/\//.test(ref));
 }
