@@ -68,5 +68,11 @@ fi
 compose exec -T friendica-db /bin/sh -lc \
   "MYSQL_PWD=\"\$MARIADB_PASSWORD\" mariadb --batch --skip-column-names -u friendica friendica -e \"update user set nickname='friendica' where uid=0 and nickname='';\""
 
+# Friendica's stream logger only writes to a log file that already exists
+# and is writable; otherwise it logs nothing. Create it so the CI job can
+# print receiver, signature and worker decisions when the fixture fails.
+compose exec -T friendica-app sh -c \
+  'touch /var/www/html/friendica.log && chown www-data:www-data /var/www/html/friendica.log'
+
 compose up -d friendica-worker
 echo "Bootstrapped Friendica federation target ${USERNAME}"
