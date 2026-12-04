@@ -204,6 +204,29 @@ describe("RemoteFetchService hardening", () => {
     expect(await svc.fetch({ url: `${base}/activities/1` })).toEqual({ ok: false, status: 403, reason: "policy" });
   });
 
+  it("finds the author in expanded and prefixed JSON-LD too", async () => {
+    const suspended = `${base}/users/mallory`;
+    const { svc } = service({ subjectPolicy: async ({ actorUri }) => (actorUri === suspended ? "reject" : "accept") });
+    routes.set(
+      "/expanded-note",
+      json(
+        [
+          {
+            "@id": `${base}/expanded-note`,
+            "@type": ["https://www.w3.org/ns/activitystreams#Note"],
+            "https://www.w3.org/ns/activitystreams#attributedTo": [{ "@id": suspended }],
+          },
+        ],
+        "application/ld+json",
+      ),
+    );
+    expect(await svc.fetch({ url: `${base}/expanded-note` })).toEqual({ ok: false, status: 403, reason: "policy" });
+    routes.set("/prefixed-note", json({ "@id": `${base}/prefixed-note`, "@type": "as:Note", "as:attributedTo": { "@id": suspended } }));
+    expect(await svc.fetch({ url: `${base}/prefixed-note` })).toEqual({ ok: false, status: 403, reason: "policy" });
+    routes.set("/users/mallory-prefixed", json({ "@id": suspended, "@type": "as:Person" }));
+    expect(await svc.fetch({ url: `${base}/users/mallory-prefixed` })).toEqual({ ok: false, status: 403, reason: "policy" });
+  });
+
   it("screens a cached answer again, so a block applies at once", async () => {
     routes.set("/notes/cached", json({ id: `${base}/notes/cached`, type: "Note", attributedTo: `${base}/users/erin` }));
     let blocked = false;

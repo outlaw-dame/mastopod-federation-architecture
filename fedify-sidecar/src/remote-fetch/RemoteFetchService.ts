@@ -112,6 +112,7 @@ const RDF_TEXT_TYPES = new Set(["text/turtle", "application/n-triples", "applica
 const ACTOR_TYPES = new Set(["Person", "Service", "Application", "Group", "Organization"]);
 const MAX_REDIRECTS = 3;
 const MAX_AUTHORS = 5;
+const AUTHOR_PROPERTY = /(^|[#:/])(attributedTo|actor)$/;
 const MAX_JSONLD_CONTEXT = 8192;
 
 type Fetched = Extract<RemoteFetchResult, { ok: true }>;
@@ -383,11 +384,14 @@ function authorsOf(body: unknown): string[] {
     if (!node || typeof node !== "object" || Array.isArray(node)) continue;
     const record = node as Record<string, unknown>;
     const types = ([] as unknown[]).concat(record["type"] ?? record["@type"] ?? []);
-    if (types.some((type) => typeof type === "string" && ACTOR_TYPES.has(type.replace(/^.*[#/]/, "")))) {
+    if (types.some((type) => typeof type === "string" && ACTOR_TYPES.has(type.replace(/^.*[#/:]/, "")))) {
       const id = idOf(record);
       if (id) authors.add(id);
     }
-    for (const key of ["attributedTo", "actor"]) {
+    // Compact (`attributedTo`), prefixed (`as:attributedTo`) or expanded
+    // (`https://www.w3.org/ns/activitystreams#attributedTo`): moderation must
+    // not depend on how the remote server serialized the document.
+    for (const key of Object.keys(record).filter((name) => AUTHOR_PROPERTY.test(name))) {
       for (const value of ([] as unknown[]).concat(record[key] ?? [])) {
         const ref = refOf(value);
         if (ref) authors.add(ref);
