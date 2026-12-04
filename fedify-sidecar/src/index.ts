@@ -302,6 +302,7 @@ import { MediaAssetSyncConsumer } from "./media/MediaAssetSyncConsumer.js";
 import { evaluateMediaSignalPolicy } from "./media/MediaSignalPolicy.js";
 import type { MRFAdminStore } from "./admin/mrf/store.js";
 import { applyLocaleHeaders, resolveLocale, t as translateLocale } from "./http/locale.js";
+import { assertNoRetiredInternalTokens } from "./config/retired-internal-tokens.js";
 
 function normalizeMrfAdminStoreMode(raw: string | undefined): "memory" | "redis" {
   if (raw === "memory" || raw === "redis") {
@@ -912,6 +913,7 @@ function populateCapabilityHealthGauges(doc: import("./capabilities/types.js").P
 
 async function main() {
   // Validate before opening Redis/Kafka sockets or reporting provider readiness.
+  assertNoRetiredInternalTokens(process.env);
   const externalAtIngestionSource = selectExternalAtIngestionSource({
     enableVerifiedFirehose: config.enableAtExternalFirehose,
     enableJetstream: config.enableAtJetstream,

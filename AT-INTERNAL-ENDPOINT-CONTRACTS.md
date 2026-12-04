@@ -211,7 +211,7 @@ npm run test:atproto:signing
 
 Both scripts live in `pod-provider/backend/scripts/`.
 Environment defaults: `ATPROTO_SMOKE_BASE_URL=http://localhost:3004`,
-`ACTIVITYPODS_TOKEN=test-atproto-signing-token-local`,
+`ACTIVITYPODS_TOKEN` (required, no default: the backend's internal token),
 `ATPROTO_SMOKE_CANONICAL_ACCOUNT_ID=http://localhost:3000/atproto365133`.
 
 ---

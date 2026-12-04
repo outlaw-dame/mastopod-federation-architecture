@@ -7,15 +7,17 @@
  * Expected env vars:
  *   PHASE7_BACKEND_BASE (default: http://localhost:3004)
  *   PHASE7_SIDECAR_BASE (default: http://localhost:8084)
- *   PHASE7_BEARER_TOKEN (default: test-atproto-signing-token-local)
+ *   PHASE7_BEARER_TOKEN or ACTIVITYPODS_TOKEN (required: the backend's internal token)
  *   PHASE7_IDENTIFIER (default: did:plc:atproto365133)
  *   PHASE7_CANONICAL_ACCOUNT_ID (default: http://localhost:3000/atproto365133)
  *   PHASE7_PASSWORD (default: Phase7LivePass123)
  */
 
+import { requireInternalToken } from './requireInternalToken.js';
+
 const backendBase = process.env['PHASE7_BACKEND_BASE'] ?? 'http://localhost:3004';
 const sidecarBase = process.env['PHASE7_SIDECAR_BASE'] ?? 'http://localhost:8084';
-const bearerToken = process.env['PHASE7_BEARER_TOKEN'] ?? 'test-atproto-signing-token-local';
+const bearerToken = requireInternalToken('PHASE7_BEARER_TOKEN', 'ACTIVITYPODS_TOKEN');
 const identifier = process.env['PHASE7_IDENTIFIER'] ?? 'did:plc:atproto365133';
 const canonicalAccountId =
   process.env['PHASE7_CANONICAL_ACCOUNT_ID'] ?? 'http://localhost:3000/atproto365133';

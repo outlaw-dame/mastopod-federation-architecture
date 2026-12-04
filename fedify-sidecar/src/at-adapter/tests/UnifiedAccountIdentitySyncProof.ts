@@ -1,4 +1,5 @@
 import { buildInternalIdentityProjectionPathsByCanonicalAccountId } from '../identity/InternalIdentityApi.js';
+import { requireInternalToken } from './requireInternalToken.js';
 
 type Json = any;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
@@ -159,10 +160,7 @@ async function main() {
   const env = process.env as Record<string, string | undefined>;
   const backendBase = ensureEnv('UNIFIED_BACKEND_BASE', 'http://localhost:3000');
   const sidecarBase = ensureEnv('UNIFIED_SIDECAR_BASE', 'http://localhost:8085');
-  const internalToken =
-    env['INTERNAL_IDENTITY_BEARER_TOKEN'] ??
-    env['ACTIVITYPODS_TOKEN'] ??
-    'test-atproto-signing-token-local';
+  const internalToken = requireInternalToken('INTERNAL_IDENTITY_BEARER_TOKEN', 'ACTIVITYPODS_TOKEN');
   const identifierMode = (env['UNIFIED_TEST_IDENTIFIER_MODE'] ?? 'canonical') as
     | 'canonical'
     | 'did'
