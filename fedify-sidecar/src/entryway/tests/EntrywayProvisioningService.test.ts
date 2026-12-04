@@ -596,6 +596,44 @@ describe("EntrywayProvisioningService", () => {
     expect(calls.filter(c => c.url.endsWith("/api/accounts/create"))).toHaveLength(1);
   });
 
+  it("keeps a consent resume resumable after a transient provider outage, without replaying signup", async () => {
+    const { service, store, appBootstrapper, calls } = await consentPendingFixture();
+    appBootstrapper.bootstrap.mockRejectedValueOnce(new EntrywayError(
+      "app_bootstrap_failed", "Provider app bootstrap failed with HTTP 503",
+      { statusCode: 502, retryable: true },
+    ));
+    await expect(service.resumeAwaitingConsent(consentResume)).rejects.toMatchObject({
+      code: "app_bootstrap_failed", retryable: true,
+    });
+    const held = await store.getByUsername("alice");
+    expect(held?.status).toBe("awaiting_consent");
+    expect(held?.appBootstrap?.status).toBe("awaiting_consent");
+    expect(held?.provisioning.phase).toBe("AWAITING_APP_CONSENT");
+    expect(held?.provisioning.lastErrorCode).toBe("app_bootstrap_failed");
+
+    // After the provider recovers, a fresh owner-authenticated resume
+    // finishes the signup with no second provider account-create call.
+    const resumed = await service.resumeAwaitingConsent(consentResume);
+    expect(resumed.route.status).toBe("active");
+    expect(appBootstrapper.bootstrap).toHaveBeenCalledTimes(3);
+    expect(calls.filter(c => c.url.endsWith("/api/accounts/create"))).toHaveLength(1);
+  });
+
+  it("still marks a consent resume failed on a non-retryable provider error", async () => {
+    const { service, store, appBootstrapper } = await consentPendingFixture();
+    appBootstrapper.bootstrap.mockRejectedValueOnce(new EntrywayError(
+      "app_bootstrap_invalid_response", "Provider app bootstrap response is invalid",
+      { statusCode: 502, retryable: false },
+    ));
+    await expect(service.resumeAwaitingConsent(consentResume)).rejects.toMatchObject({
+      code: "app_bootstrap_invalid_response",
+    });
+    expect((await store.getByUsername("alice"))?.status).toBe("failed");
+    await expect(service.resumeAwaitingConsent(consentResume)).rejects.toMatchObject({
+      code: "consent_not_pending",
+    });
+  });
+
   it("retains unexpired keyed proof digests and rejects an A/B/A replay after failed consent rechecks", async () => {
     const proofA = "provider-signed-owner-session-proof-a-" + "x".repeat(96);
     const proofB = "provider-signed-owner-session-proof-b-" + "x".repeat(96);
