@@ -114,6 +114,16 @@ then demonstrate owner isolation with two disposable accounts. Preserve exact
 commit and head semantics through retry and restart. A Pod binding does not
 satisfy this storage requirement.
 
+[ActivityPods draft PR #350](https://github.com/outlaw-dame/activity-pods/pull/350)
+adds and tests the Space OAuth grant matcher. It checks the exact authority,
+Space type and key, limits direct OAuth reads and writes to the grant owner's
+repo, distinguishes self-read from delegation, and keeps Space management
+verbs separate. The [scope tests](https://github.com/outlaw-dame/activity-pods/actions/runs/47308489077/job/144957476736)
+passed. A covering OAuth scope is insufficient for peer reads. The app must
+obtain a short-lived authority-issued Space credential through the protocol,
+and authority membership, app policy and revocation must be checked separately.
+See [proposal 0016](https://github.com/bluesky-social/proposals/tree/main/0016-permissioned-data).
+
 Space records and blobs, Space authority and membership checks, and OAuth
 permission-set resolution are separate implementation work. Until enforcement
 exists, keep unsupported privileges unavailable. Use the
