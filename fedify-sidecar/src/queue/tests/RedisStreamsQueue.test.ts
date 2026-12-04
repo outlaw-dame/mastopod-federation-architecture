@@ -11,6 +11,8 @@ type FakeRedisClient = {
   quit: ReturnType<typeof vi.fn>;
   on: ReturnType<typeof vi.fn>;
   xGroupCreate: ReturnType<typeof vi.fn>;
+  xInfoGroups: ReturnType<typeof vi.fn>;
+  eval: ReturnType<typeof vi.fn>;
   xPending: ReturnType<typeof vi.fn>;
   xAutoClaim: ReturnType<typeof vi.fn>;
   xReadGroup: ReturnType<typeof vi.fn>;
@@ -30,12 +32,25 @@ vi.mock("redis", () => ({
 
 import { RedisStreamsQueue, nextAutoClaimCursor } from "../sidecar-redis-queue.js";
 
+/** Redis eval double: admission appends return one ID per record. */
+function fakeEval(): ReturnType<typeof vi.fn> {
+  return vi.fn(async (script: string, options: { keys: string[]; arguments: string[] }) => {
+    if (script.includes("ids[i] = redis.call('XADD'")) {
+      return Array.from({ length: Number(options.arguments[1]) }, (_, index) => `${index + 1}-0`);
+    }
+    if (script.includes("'XINFO', 'GROUPS'")) return [0, ""];
+    return 1;
+  });
+}
+
 function makeClient(overrides: Partial<FakeRedisClient> = {}): FakeRedisClient {
   return {
     connect: vi.fn().mockResolvedValue(undefined),
     quit: vi.fn().mockResolvedValue(undefined),
     on: vi.fn(),
     xGroupCreate: vi.fn().mockResolvedValue("OK"),
+    xInfoGroups: vi.fn().mockResolvedValue([{ name: "sidecar-workers" }]),
+    eval: fakeEval(),
     xPending: vi.fn().mockResolvedValue({ pending: 0 }),
     xAutoClaim: vi.fn().mockResolvedValue({ messages: [] }),
     xReadGroup: vi.fn().mockResolvedValue([]),

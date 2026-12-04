@@ -4,6 +4,7 @@ import {
   type OutboundJob,
   backoffMs,
 } from "../queue/sidecar-redis-queue.js";
+import { isRedisStreamCapacityError } from "../queue/redis-stream-retention.js";
 import {
   applyActivityPubOutboundDeliveryPolicy,
   type ActivityPubOutboundDeliveryPolicy,
@@ -251,6 +252,11 @@ export class OutboxIntentWorker {
       // pending and surface the infrastructure error without consuming a
       // business retry attempt or manufacturing another replacement.
       if (parkingAlreadyFutureIntent) {
+        throw error;
+      }
+      // A full outbound stream (or DLQ) is infrastructure backpressure. Leave
+      // the intent pending for reclaim and spend no business retry attempt.
+      if (isRedisStreamCapacityError(error)) {
         throw error;
       }
 

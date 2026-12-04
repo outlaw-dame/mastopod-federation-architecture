@@ -19,16 +19,16 @@ jobs:
   fast-checks:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # Takedowns, the remote media cache and GC locks keep their state in Redis;
+    # Takedowns, the remote media cache and GC locks keep their state in Valkey;
     # their tests skip without it.
     services:
       redis:
-        image: redis:7-alpine
+        image: valkey/valkey:9.1.4-alpine
         ports:
           - 6379:6379
         options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
+          --health-cmd "valkey-cli ping"
+          --health-interval 3s
           --health-timeout 3s
           --health-retries 20
     defaults:
@@ -60,3 +60,8 @@ jobs:
 
       - name: Run Deterministic Local Smoke
         run: npm run smoke:runtime
+
+      - name: Prove bounded media queue retention on real Valkey
+        env:
+          REDIS_URL: redis://127.0.0.1:6379
+        run: npx tsx scripts/proofStreamRetention.ts

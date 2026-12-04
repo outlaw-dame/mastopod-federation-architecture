@@ -138,11 +138,18 @@ async function main(): Promise<void> {
 
   const redis = createClient({ url: REDIS_URL });
   await redis.connect();
+  // The inbound stream is a work queue: the sidecar deletes each entry once it
+  // has processed it, so an Accept can be gone before a poll sees it. A
+  // separate MONITOR connection records every admission to the stream.
+  const admissions = new InboundAdmissionLog(INBOUND_STREAM_KEY);
+  const monitor = redis.duplicate();
+  await monitor.connect();
+  await monitor.monitor((line) => admissions.observe(String(line)));
 
   try {
     const startedAt = Date.now();
     await postWebhook(followActivity, remoteTarget);
-    const inboundAccept = await waitForAccept(redis, {
+    const inboundAccept = await waitForAccept(redis, admissions, {
       deadline,
       startedAt,
       followActivityId: followActivity.id,
@@ -182,7 +189,81 @@ async function main(): Promise<void> {
     await persistProofResult(result);
     console.log(JSON.stringify(result, null, 2));
   } finally {
+    await monitor.disconnect().catch(() => undefined);
     await redis.quit().catch(() => redis.disconnect());
+  }
+}
+
+/** Parse one MONITOR line's arguments (Redis/Valkey sdscatrepr quoting). */
+export function parseMonitorArgs(line: string): string[] {
+  const start = line.indexOf('] "');
+  if (start < 0) return [];
+  const args: string[] = [];
+  let index = start + 2;
+  while (index < line.length) {
+    if (line[index] !== '"') { index += 1; continue; }
+    index += 1;
+    const bytes: number[] = [];
+    while (index < line.length && line[index] !== '"') {
+      const char = line[index] as string;
+      if (char === "\\" && index + 1 < line.length) {
+        const next = line[index + 1] as string;
+        if (next === "x" && index + 3 < line.length) {
+          bytes.push(Number.parseInt(line.slice(index + 2, index + 4), 16));
+          index += 4;
+          continue;
+        }
+        const escapes: Record<string, number> = { n: 10, r: 13, t: 9, a: 7, b: 8, "\\": 92, '"': 34 };
+        bytes.push(escapes[next] ?? next.charCodeAt(0));
+        index += 2;
+        continue;
+      }
+      bytes.push(...Buffer.from(char, "utf8"));
+      index += 1;
+    }
+    args.push(Buffer.from(bytes).toString("utf8"));
+    index += 1;
+  }
+  return args;
+}
+
+/**
+ * Records entries admitted to the inbound stream, from either the admission
+ * script call (EVAL) or the XADD it runs, whichever the server reports.
+ */
+class InboundAdmissionLog {
+  private readonly entries: Array<Record<string, string>> = [];
+  constructor(private readonly streamKey: string) {}
+
+  observe(line: string): void {
+    const args = parseMonitorArgs(line);
+    const command = args[0]?.toUpperCase();
+    if (command === "XADD" && args[1] === this.streamKey) {
+      this.push(args.slice(3));
+    } else if ((command === "EVAL" || command === "EVAL_RO") && args[3] === this.streamKey &&
+        (args[1] ?? "").includes("REDIS_STREAM_AT_CAPACITY")) {
+      // ARGV: capacity, count, then per record a field count and its pairs.
+      const count = Number(args[5]);
+      let offset = 6;
+      for (let record = 0; record < count && offset < args.length; record += 1) {
+        const fieldCount = Number(args[offset]);
+        this.push(args.slice(offset + 1, offset + 1 + fieldCount * 2));
+        offset += 1 + fieldCount * 2;
+      }
+    }
+  }
+
+  snapshot(): Array<Record<string, string>> {
+    return [...this.entries];
+  }
+
+  private push(pairs: string[]): void {
+    const message: Record<string, string> = {};
+    for (let index = 0; index + 1 < pairs.length; index += 2) {
+      message[pairs[index] as string] = pairs[index + 1] as string;
+    }
+    if (this.entries.length >= 10_000) this.entries.shift();
+    this.entries.push(message);
   }
 }
 
@@ -404,6 +485,7 @@ async function postWebhook(
 
 async function waitForAccept(
   redis: ReturnType<typeof createClient>,
+  admissions: InboundAdmissionLog,
   params: {
     deadline: number;
     startedAt: number;
@@ -419,9 +501,16 @@ async function waitForAccept(
   let attempt = 0;
 
   while (Date.now() < params.deadline) {
-    const entries = await redis.xRevRange(INBOUND_STREAM_KEY, "+", "-", {
+    const queued = await redis.xRevRange(INBOUND_STREAM_KEY, "+", "-", {
       COUNT: 200,
     });
+    const entries: Array<{ id: string; message: Record<string, string> }> = [
+      ...queued.map((entry) => ({ id: String(entry.id), message: entry.message as Record<string, string> })),
+      ...admissions.snapshot().map((message) => ({
+        id: `admitted:${message["envelopeId"] ?? "unknown"}`,
+        message,
+      })),
+    ];
 
     for (const entry of entries) {
       const receivedAt = Number.parseInt(entry.message["receivedAt"] || "0", 10);

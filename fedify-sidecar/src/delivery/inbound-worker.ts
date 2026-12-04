@@ -43,6 +43,7 @@ import { createCanonicalReportCreateIntent } from "../admin/moderation/reporting
 import type { ActivityPodsProviderInboxEventClient } from "../admin/moderation/ActivityPodsProviderInboxEventClient.js";
 import { evaluateActivityPubSubjectPolicy } from "../mrf/ActivityPubSubjectPolicy.js";
 import type { SpamEvaluator } from "../mrf/SpamEvaluator.js";
+import { isRedisStreamCapacityError } from "../queue/redis-stream-retention.js";
 import {
   resolvePublicSearchConsent,
   isPublicSearchIndexable,
@@ -1035,8 +1036,8 @@ export class InboundWorker {
       if (this.config.capabilityGate) {
         const gate = this.config.capabilityGate("ap.federation.ingress");
         if (!gate.allowed) {
-          await this.queue.ack("inbound", messageId);
           await this.queue.moveToDlq("inbound", envelope, gate.message || `Capability denied: ${gate.reasonCode || "feature_disabled"}`);
+          await this.queue.ack("inbound", messageId);
           logger.warn("Inbound processing skipped by capability gate", {
             envelopeId: envelope.envelopeId,
             capabilityId: "ap.federation.ingress",
@@ -1051,8 +1052,8 @@ export class InboundWorker {
       try {
         activity = JSON.parse(envelope.body);
       } catch (err) {
-        await this.queue.ack("inbound", messageId);
         await this.queue.moveToDlq("inbound", envelope, "Invalid JSON body");
+        await this.queue.ack("inbound", messageId);
         logger.warn("Invalid JSON in inbound envelope", { envelopeId: envelope.envelopeId });
         return;
       }
@@ -1063,8 +1064,8 @@ export class InboundWorker {
 
       if (!activity.type || !activity.actor) {
         metrics.inboundActivityPubActivities.inc({ stage: "rejected", activity_type: activityType });
-        await this.queue.ack("inbound", messageId);
         await this.queue.moveToDlq("inbound", envelope, "Missing required activity fields");
+        await this.queue.ack("inbound", messageId);
         logger.warn("Invalid activity structure", { envelopeId: envelope.envelopeId });
         return;
       }
@@ -1569,8 +1570,8 @@ export class InboundWorker {
           forwardedSuccessfully = true;
         } catch (err: any) {
           metrics.inboundActivityPubActivities.inc({ stage: "failed_forward", activity_type: activityType });
-          await this.queue.ack("inbound", messageId);
           await this.queue.moveToDlq("inbound", envelope, `Bridge forward failed: ${err.message}`);
+          await this.queue.ack("inbound", messageId);
           logger.warn("Injectable bridge forward failed", {
             envelopeId: envelope.envelopeId,
             error: err.message,
@@ -1582,8 +1583,9 @@ export class InboundWorker {
 
         if (!forwardResult.success) {
           metrics.inboundActivityPubActivities.inc({ stage: "failed_forward", activity_type: activityType });
-          await this.queue.ack("inbound", messageId);
 
+          // Persist the DLQ entry or the retry first; acknowledge (and delete)
+          // the source only after its replacement exists.
           if (forwardResult.permanent || envelope.attempt >= MAX_INBOUND_ATTEMPTS) {
             await this.queue.moveToDlq(
               "inbound",
@@ -1613,6 +1615,7 @@ export class InboundWorker {
               error: forwardResult.error,
             });
           }
+          await this.queue.ack("inbound", messageId);
           return;
         }
         forwardedSuccessfully = true;
@@ -1743,11 +1746,28 @@ export class InboundWorker {
       });
 
     } catch (err: any) {
+      if (isRedisStreamCapacityError(err)) {
+        // Queue or DLQ is full: leave the source pending so it is reclaimed
+        // later, instead of acknowledging (and deleting) unfinished work.
+        logger.warn("Inbound envelope left pending: Redis stream at capacity", {
+          envelopeId: envelope.envelopeId,
+          error: err.message,
+        });
+        return;
+      }
       logger.error("Error processing inbound envelope", { 
         envelopeId: envelope.envelopeId, 
         error: err.message 
       });
-      await this.queue.ack("inbound", messageId);
+      try {
+        await this.queue.moveToDlq("inbound", envelope, `Worker processing error: ${err?.message ?? String(err)}`);
+        await this.queue.ack("inbound", messageId);
+      } catch (dlqError: any) {
+        logger.error("Inbound envelope left pending: DLQ write failed", {
+          envelopeId: envelope.envelopeId,
+          error: dlqError?.message ?? String(dlqError),
+        });
+      }
     } finally {
       this.activeJobs--;
     }
@@ -1774,12 +1794,12 @@ export class InboundWorker {
     if (!verification.valid || !verification.actorUri) {
       const activityType = this.normalizeActivityType(activity?.type);
       metrics.inboundActivityPubActivities.inc({ stage: "rejected", activity_type: activityType });
-      await this.queue.ack("inbound", messageId);
       await this.queue.moveToDlq(
         "inbound",
         envelope,
         `Signature verification failed: ${verification.error}`,
       );
+      await this.queue.ack("inbound", messageId);
       logger.warn("Signature verification failed", {
         envelopeId: envelope.envelopeId,
         error: verification.error,
@@ -1818,12 +1838,12 @@ export class InboundWorker {
 
     if (!activityActorUri) {
       metrics.inboundActivityPubActivities.inc({ stage: "rejected", activity_type: activityType });
-      await this.queue.ack("inbound", messageId);
       await this.queue.moveToDlq(
         "inbound",
         envelope,
         "Activity actor is missing a resolvable URI",
       );
+      await this.queue.ack("inbound", messageId);
       logger.warn("Inbound activity actor URI missing", {
         envelopeId: envelope.envelopeId,
         verificationSource,
@@ -1833,12 +1853,12 @@ export class InboundWorker {
 
     if (activityActorUri !== verifiedActorUri) {
       metrics.inboundActivityPubActivities.inc({ stage: "rejected", activity_type: activityType });
-      await this.queue.ack("inbound", messageId);
       await this.queue.moveToDlq(
         "inbound",
         envelope,
         `Verified actor mismatch: envelope actor ${verifiedActorUri} != activity actor ${activityActorUri}`,
       );
+      await this.queue.ack("inbound", messageId);
       logger.warn("Inbound activity rejected due to actor mismatch", {
         envelopeId: envelope.envelopeId,
         verificationSource,

@@ -57,8 +57,8 @@ export function stripUnverifiedSyntheticVerification(envelope: InboundEnvelope):
 /**
  * Durability wrapper around the core Redis Streams queue.
  *
- * The ready outbound Stream is intentionally MAXLEN-trimmed. Future-dated
- * retries therefore bypass that Stream and are written directly to a durable
+ * The ready outbound Stream is bounded by admission (never trimmed) and
+ * deletes entries on acknowledgement. Future-dated retries bypass that Stream and are written directly to a durable
  * ZSET + payload hash. Legacy/fresh ready entries that are discovered with a
  * long not-before are atomically moved to the same delayed store and ACKed.
  * Due promotion recreates ready work, while the original first-enqueue time is
@@ -381,7 +381,10 @@ export class RedisStreamsQueue extends CoreRedisStreamsQueue {
         redis.call('HSET', KEYS[2], ARGV[1], ARGV[3])
         redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
       end
+      -- Delete-on-ack: the ready entry is now durably represented by the
+      -- delayed store, and no other consumer group needs it.
       redis.call('XACK', KEYS[3], ARGV[5], ARGV[6])
+      redis.call('XDEL', KEYS[3], ARGV[6])
       return replace and 1 or 0
     `;
 
@@ -413,7 +416,13 @@ export class RedisStreamsQueue extends CoreRedisStreamsQueue {
     this.delayedPromotionRunning = true;
     try {
       const script = `
-        local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, ARGV[2])
+        -- Bounded admission: promote only while the ready stream has room.
+        -- Due jobs beyond capacity stay in the durable delayed store.
+        local room = tonumber(ARGV[3]) - redis.call('XLEN', KEYS[3])
+        if room <= 0 then return 0 end
+        local limit = tonumber(ARGV[2])
+        if room < limit then limit = room end
+        local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, limit)
         local promoted = 0
         for _, id in ipairs(ids) do
           local payload = redis.call('HGET', KEYS[2], id)
@@ -425,7 +434,7 @@ export class RedisStreamsQueue extends CoreRedisStreamsQueue {
             local meta = ''
             if job.meta ~= nil then meta = cjson.encode(job.meta) end
             redis.call(
-              'XADD', KEYS[3], 'MAXLEN', '~', ARGV[3], '*',
+              'XADD', KEYS[3], '*',
               'jobId', job.jobId,
               'activityId', job.activityId,
               'actorUri', job.actorUri,
