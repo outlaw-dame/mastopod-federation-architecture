@@ -110,6 +110,57 @@ function normalizeResolvedPrincipal(candidate) {
   );
 }
 
+// OAUTH_SESSION_SECRET signs OAuth owner browser-session cookies (the
+// backend's oauth-api signs, this service verifies). Mirrors
+// pod-provider/backend/lib/oauth-session-secret.js in activity-pods: no
+// fallback to ACTIVITYPODS_TOKEN or a built-in value; production needs its own
+// value of at least 32 bytes; outside production an unset secret is a random
+// key shared within the process.
+const MIN_PRODUCTION_SESSION_SECRET_BYTES = 32;
+const SESSION_SECRET_MUST_DIFFER_FROM = Object.freeze([
+  'ACTIVITYPODS_TOKEN',
+  'INTERNAL_API_TOKEN',
+  'SIDECAR_TOKEN',
+  'SIGNING_API_TOKEN',
+  'ATPROTO_SYNC_SECRET_KEY',
+  'SEMAPPS_COOKIE_SECRET'
+]);
+// SHA-256 of the old built-in development value; the value itself is not kept.
+const RETIRED_SESSION_SECRET_SHA256 = '757325f8edabc655641b3b45f38449804ad9f28915f0745cbec50e96bf226a70';
+let processSessionSecret = null;
+
+export function resolveOauthSessionSecret({ secret, env = process.env, production } = {}) {
+  const isProduction = production ?? env.NODE_ENV === 'production';
+  const raw = secret === undefined ? env.OAUTH_SESSION_SECRET : secret;
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  const warnings = [];
+  if (!value) {
+    if (isProduction) {
+      throw new Error(
+        `Set OAUTH_SESSION_SECRET to its own private random value of at least ${MIN_PRODUCTION_SESSION_SECRET_BYTES} bytes (openssl rand -hex 32).`
+      );
+    }
+    if (!processSessionSecret) processSessionSecret = crypto.randomBytes(32).toString('hex');
+    warnings.push('OAUTH_SESSION_SECRET is not set: using a random key for this process.');
+    return { secret: processSessionSecret, ephemeral: true, warnings };
+  }
+  if (crypto.createHash('sha256').update(value, 'utf8').digest('hex') === RETIRED_SESSION_SECRET_SHA256) {
+    throw new Error('OAUTH_SESSION_SECRET is set to a value that was published. Set a new one (openssl rand -hex 32).');
+  }
+  const borrowed = SESSION_SECRET_MUST_DIFFER_FROM.filter(
+    name => typeof env[name] === 'string' && env[name].trim() && env[name].trim() === value
+  );
+  if (borrowed.length > 0) {
+    const message = `OAUTH_SESSION_SECRET must have its own value; it equals ${borrowed.join(', ')}.`;
+    if (isProduction) throw new Error(message);
+    warnings.push(message);
+  }
+  if (isProduction && Buffer.byteLength(value, 'utf8') < MIN_PRODUCTION_SESSION_SECRET_BYTES) {
+    throw new Error(`OAUTH_SESSION_SECRET must be at least ${MIN_PRODUCTION_SESSION_SECRET_BYTES} bytes in production.`);
+  }
+  return { secret: value, ephemeral: false, warnings };
+}
+
 export default {
   name: 'internal-streaming-principal-api',
 
@@ -119,9 +170,8 @@ export default {
     auth: {
       bearerToken: process.env.ACTIVITYPODS_TOKEN || process.env.INTERNAL_API_TOKEN || process.env.SIDECAR_TOKEN || '',
       oauthSessionCookieName: process.env.OAUTH_SESSION_COOKIE_NAME || 'oauth_session',
-      oauthSessionSecret: String(
-        process.env.OAUTH_SESSION_SECRET || process.env.ACTIVITYPODS_TOKEN || 'dev-oauth-session-secret'
-      ),
+      // Resolved and checked in created(): see resolveOauthSessionSecret.
+      oauthSessionSecret: process.env.OAUTH_SESSION_SECRET || '',
       cookieResolverAction: process.env.STREAMING_PRINCIPAL_COOKIE_RESOLVER_ACTION || '',
       tokenCookieNames: String(
         process.env.STREAMING_PRINCIPAL_TOKEN_COOKIE_NAMES || 'access_token,token,jwt,id_token'
@@ -131,6 +181,12 @@ export default {
         .filter(Boolean)
     },
     routePath: '/api/internal/streaming'
+  },
+
+  created() {
+    const { secret, warnings } = resolveOauthSessionSecret({ secret: this.settings.auth.oauthSessionSecret });
+    this.settings.auth.oauthSessionSecret = secret;
+    for (const warning of warnings) this.logger?.warn(`[InternalStreamingPrincipalApi] ${warning}`);
   },
 
   async started() {
