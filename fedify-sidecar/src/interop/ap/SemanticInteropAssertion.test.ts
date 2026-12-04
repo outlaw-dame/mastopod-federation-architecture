@@ -110,6 +110,28 @@ describe("SemanticInteropAssertion", () => {
     }
   });
 
+  it("restricts each HTTP-signature claim to its matching wire entry point", () => {
+    const cases = [
+      ["parser_semantic_only", "fedify_http_signature", "wire_fedify"],
+      ["target_persistence_probe", "fedify_http_signature", "wire_fedify"],
+      ["wire_native", "fedify_http_signature", "wire_fedify"],
+      ["parser_semantic_only", "native_http_signature", "wire_native"],
+      ["wire_fedify", "native_http_signature", "wire_native"],
+    ] as const;
+    for (const [entryPoint, transportAuthentication, expected] of cases) {
+      const candidate = validAssertion();
+      candidate.evidence.entryPoint = entryPoint;
+      candidate.evidence.transportAuthentication = transportAuthentication;
+      candidate.evidence.actorProvenance = "self_claimed";
+
+      const parsed = SemanticInteropAssertionSchema.safeParse(candidate);
+      expect(parsed.success).toBe(false);
+      if (!parsed.success) {
+        expect(parsed.error.issues.some((issue) => issue.message.includes(`only at the ${expected} entry point`))).toBe(true);
+      }
+    }
+  });
+
   it("forbids parser-only evidence from claiming authenticated actor provenance", () => {
     const candidate = validAssertion();
     candidate.direction = "semantic_only";

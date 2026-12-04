@@ -199,6 +199,30 @@ export const SemanticInteropAssertionSchema = z.object({
     });
   }
 
+  // The binding runs both ways: a signature value is only meaningful at its
+  // own wire entry point, never on parser-only or persistence-probe cases.
+  if (
+    value.evidence.transportAuthentication === "fedify_http_signature" &&
+    value.evidence.entryPoint !== "wire_fedify"
+  ) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["evidence", "entryPoint"],
+      message: "Fedify HTTP-signature authentication is valid only at the wire_fedify entry point",
+    });
+  }
+
+  if (
+    value.evidence.transportAuthentication === "native_http_signature" &&
+    value.evidence.entryPoint !== "wire_native"
+  ) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["evidence", "entryPoint"],
+      message: "native HTTP-signature authentication is valid only at the wire_native entry point",
+    });
+  }
+
   if (
     (value.evidence.transportAuthentication === "fedify_http_signature" ||
       value.evidence.transportAuthentication === "native_http_signature") &&
