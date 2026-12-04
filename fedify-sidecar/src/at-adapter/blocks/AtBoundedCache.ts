@@ -9,11 +9,16 @@
  *  - singleFlight: concurrent callers for the same key share one promise.
  */
 
-export interface BoundedTtlCacheOptions<V> {
+export interface BoundedTtlCacheOptions<K, V> {
   maxEntries: number;
   maxWeight: number;
   weigh: (value: V) => number;
   now?: () => number;
+  /**
+   * Called whenever an entry leaves the cache (evicted, expired, deleted or replaced by set), so an index kept
+   * beside the cache can stay exactly as large as the cache.
+   */
+  onRemove?: (key: K, value: V) => void;
 }
 
 interface CacheSlot<V> {
@@ -27,7 +32,7 @@ export class BoundedTtlCache<K, V> {
   private totalWeight = 0;
   private readonly now: () => number;
 
-  public constructor(private readonly options: BoundedTtlCacheOptions<V>) {
+  public constructor(private readonly options: BoundedTtlCacheOptions<K, V>) {
     this.now = options.now ?? Date.now;
   }
 
@@ -81,6 +86,7 @@ export class BoundedTtlCache<K, V> {
     if (!slot) return false;
     this.slots.delete(key);
     this.totalWeight -= slot.weight;
+    this.options.onRemove?.(key, slot.value);
     return true;
   }
 

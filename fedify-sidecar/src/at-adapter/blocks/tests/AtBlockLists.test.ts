@@ -11,7 +11,7 @@ import { DefaultAtWritePolicyGate } from "../../writes/DefaultAtWritePolicyGate.
 import { DefaultCanonicalClientWriteService } from "../../writes/DefaultCanonicalClientWriteService.js";
 import { SUPPORTED_COLLECTIONS, type CanonicalMutationEnvelope } from "../../writes/AtWriteTypes.js";
 import { DefaultAtProjectionWorker } from "../../projection/AtProjectionWorker.js";
-import { InMemoryAtAliasStore } from "../../repo/AtAliasStore.js";
+import { InMemoryAtAliasStore, type AtAliasRecord } from "../../repo/AtAliasStore.js";
 import { AtBlockRelationService } from "../AtBlockRelationService.js";
 import { InMemoryAtBlockRelationStore } from "../AtBlockRelationStore.js";
 import { InMemoryAtListBlockSubscriptionStore, RedisAtListBlockSubscriptionStore } from "../AtListBlockSubscriptionStore.js";
@@ -193,15 +193,56 @@ describe("block lists in the relationship check", () => {
     }));
   });
 
+  const listBlockAlias = (canonicalRefId: string, rkey: string, subjectUri: string, deletedAt?: string): AtAliasRecord => ({
+    canonicalRefId,
+    canonicalType: "listblock",
+    did: ALICE,
+    collection: "app.bsky.graph.listblock",
+    rkey,
+    atUri: `at://${ALICE}/app.bsky.graph.listblock/${rkey}`,
+    subjectUri,
+    createdAt: "x",
+    updatedAt: "x",
+    ...(deletedAt ? { deletedAt } : {}),
+  });
+
+  /** The alias list as it was now (a copy), with reads of single aliases going to the live store. */
+  async function snapshotOf(aliasStore: InMemoryAtAliasStore) {
+    const snapshot = structuredClone(await aliasStore.listActive());
+    return { listActive: async () => snapshot, getByCanonicalRefId: (id: string) => aliasStore.getByCanonicalRefId(id) };
+  }
+
   it("listblock aliases of our repos are backfilled at start", async () => {
     const { relations, subscriptions } = system();
     const list = `at://${LISTER}/app.bsky.graph.list/mod`;
-    const result = await relations.backfillFromAliases([
-      { canonicalRefId: "x", canonicalType: "listblock", did: ALICE, collection: "app.bsky.graph.listblock", rkey: "lb1", atUri: "at://x", subjectUri: list, createdAt: "x", updatedAt: "x" },
-      { canonicalRefId: "y", canonicalType: "listblock", did: ALICE, collection: "app.bsky.graph.listblock", rkey: "lb2", atUri: "at://y", subjectUri: list, createdAt: "x", updatedAt: "x", deletedAt: "x" },
-    ] as any);
+    const aliasStore = new InMemoryAtAliasStore();
+    await aliasStore.put(listBlockAlias("x", "lb1", list));
+    await aliasStore.put(listBlockAlias("y", "lb2", list, "x"));
+    const result = await relations.backfillFromAliases(aliasStore);
     expect(result.recorded).toBe(1);
     expect(await subscriptions.listsOf(ALICE)).toEqual([list]);
+  });
+
+  it("the backfill never brings back a list left, or moved, after its snapshot", async () => {
+    const { relations, subscriptions } = system();
+    const list = `at://${LISTER}/app.bsky.graph.list/mod`;
+    const other = `at://${LISTER}/app.bsky.graph.list/other`;
+    const aliasStore = new InMemoryAtAliasStore();
+    await aliasStore.put(listBlockAlias("x", "lb1", list));
+    await aliasStore.put(listBlockAlias("y", "lb2", list));
+    await relations.observe(listblock(ALICE, "lb1", list));
+    await relations.observe(listblock(ALICE, "lb2", list));
+    const stale = await snapshotOf(aliasStore);
+
+    // lb1 deleted; lb2 rewritten (putRecord) to name another list.
+    await aliasStore.markDeleted("x", "2026-12-04T09:00:00.000Z");
+    await relations.observe({ ...listblock(ALICE, "lb1", list), operation: "delete", record: null });
+    await aliasStore.put(listBlockAlias("y", "lb2", other));
+    await relations.observe({ ...listblock(ALICE, "lb2", other), operation: "update" });
+    expect(await subscriptions.listsOf(ALICE)).toEqual([other]);
+
+    await relations.backfillFromAliases(stale);
+    expect(await subscriptions.listsOf(ALICE)).toEqual([other]);
   });
 });
 

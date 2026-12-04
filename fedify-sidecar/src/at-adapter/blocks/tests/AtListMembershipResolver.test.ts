@@ -7,7 +7,7 @@ const ALICE = "did:plc:alice";
 const BOB = "did:plc:bob";
 const CAROL = "did:plc:carol";
 
-function harness(options: { maxPages?: number; now?: () => number } = {}) {
+function harness(options: { maxPages?: number; now?: () => number; maxEntries?: number } = {}) {
   const repos = new FakeRemoteRepos();
   const onChange = vi.fn();
   const logger = { warn: vi.fn() };
@@ -17,6 +17,7 @@ function harness(options: { maxPages?: number; now?: () => number } = {}) {
     logger,
     ...(options.maxPages ? { maxPages: options.maxPages } : {}),
     ...(options.now ? { now: options.now } : {}),
+    ...(options.maxEntries ? { maxEntries: options.maxEntries } : {}),
   });
   return { repos, resolver, onChange, logger };
 }
@@ -244,6 +245,29 @@ describe("AtListMembershipResolver", () => {
     });
     expect(onChange).toHaveBeenLastCalledWith({ listUri: list, added: [], removed: [ALICE], reset: true });
     expect(await resolver.isMember(list, ALICE)).toEqual({ member: false, known: true });
+  });
+
+  it("the owner index stays as small as the cache: 1,000 lists of one owner, 2 cached", async () => {
+    const { repos, resolver, onChange } = harness({ maxEntries: 2 });
+    const uris: string[] = [];
+    for (let index = 0; index < 1_000; index += 1) uris.push(repos.addList(OWNER, `l${index}`, MODLIST));
+    repos.addListItem(OWNER, "i1", uris[999]!, ALICE);
+    for (const uri of uris) await resolver.resolve(uri);
+
+    const index = (resolver as any).listsByOwner as Map<string, Set<string>>;
+    expect([...(index.get(OWNER) ?? [])].sort()).toEqual([uris[998], uris[999]].sort());
+    expect([...index.get(OWNER)!].every((uri) => resolver.cached(uri) !== null)).toBe(true);
+
+    // A listitem delete looks only at what is cached, and still finds the record.
+    const peek = vi.spyOn((resolver as any).cache, "peek");
+    await resolver.applyCommit({ repoDid: OWNER, operation: "delete", collection: "app.bsky.graph.listitem", rkey: "i1" });
+    expect(peek.mock.calls.length).toBeLessThanOrEqual(2);
+    expect(onChange).toHaveBeenLastCalledWith({ listUri: uris[999], added: [], removed: [ALICE] });
+
+    // Expired and dropped entries leave the index too; an owner with nothing cached leaves it.
+    (resolver as any).cache.delete(uris[998]);
+    (resolver as any).cache.delete(uris[999]);
+    expect(index.has(OWNER)).toBe(false);
   });
 
   it("refresh reads subscribed lists again and reports the difference", async () => {

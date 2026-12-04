@@ -129,7 +129,10 @@ function removeMember(membership: AtListMembership, rkey: string): boolean {
 export class AtListMembershipResolver {
   private readonly cache: BoundedTtlCache<string, Cached>;
   private readonly flights = new SingleFlight<string, AtListMembership | null>();
-  /** owner DID -> cached list URIs (to apply listitem deletes, which name no list) */
+  /**
+   * owner DID -> cached list URIs (to apply listitem deletes, which name no list). Exactly the memberships in
+   * the cache: an entry leaves this index when it leaves the cache.
+   */
   private readonly listsByOwner = new Map<string, Set<string>>();
   private readonly maxPages: number;
   private readonly ttlMs: number;
@@ -148,6 +151,13 @@ export class AtListMembershipResolver {
       maxWeight: options.maxWeight ?? 500_000,
       weigh: (value) => ('failed' in value ? 1 : value.items.size + 1),
       now: this.now,
+      onRemove: (uri, value) => {
+        if ('failed' in value) return;
+        const lists = this.listsByOwner.get(value.ownerDid);
+        if (!lists) return;
+        lists.delete(uri);
+        if (lists.size === 0) this.listsByOwner.delete(value.ownerDid);
+      },
     });
   }
 
@@ -333,18 +343,14 @@ export class AtListMembershipResolver {
 
   private store(membership: AtListMembership): void {
     this.cache.set(membership.uri, membership, membership.complete ? this.ttlMs : this.partialTtlMs);
+    // Not indexed when the cache did not keep it (bigger than the whole budget, or evicted at once).
+    if (this.cache.peek(membership.uri) !== membership) return;
     let lists = this.listsByOwner.get(membership.ownerDid);
     if (!lists) {
       lists = new Set();
       this.listsByOwner.set(membership.ownerDid, lists);
     }
     lists.add(membership.uri);
-    if (this.listsByOwner.size > (this.options.maxEntries ?? 2_000) * 2) {
-      for (const [owner, uris] of this.listsByOwner) {
-        for (const listUri of uris) if (!this.cache.peek(listUri)) uris.delete(listUri);
-        if (uris.size === 0) this.listsByOwner.delete(owner);
-      }
-    }
   }
 
   private async emitDiff(previous: AtListMembership, next: AtListMembership): Promise<void> {

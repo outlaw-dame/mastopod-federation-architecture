@@ -3421,9 +3421,8 @@ async function main() {
             });
         }, Math.max(60_000, Number(process.env["AT_BLOCK_LIST_REFRESH_MS"]) || 10 * 60_000));
         atListRefreshTimer.unref?.();
-        void aliasStore
-          .listActive()
-          .then((aliases) => atBlockRelations.backfillFromAliases(aliases))
+        void atBlockRelations
+          .backfillFromAliases(aliasStore)
           .then(({ recorded }) => {
             if (recorded > 0) logger.info({ recorded }, "ATProto block records backfilled from local repos");
           })

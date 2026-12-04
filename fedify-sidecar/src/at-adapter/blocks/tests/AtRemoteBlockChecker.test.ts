@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { HostRateLimiter } from "../AtBoundedCache.js";
+import { BoundedTtlCache, HostRateLimiter } from "../AtBoundedCache.js";
 import { AtListMembershipResolver } from "../AtListMembershipResolver.js";
 import { AtRemoteBlockChecker } from "../AtRemoteBlockChecker.js";
 import { AtRemoteRepoError, HttpAtRemoteRepoReader } from "../AtRemoteRepoReader.js";
@@ -279,5 +279,32 @@ describe("HttpAtRemoteRepoReader (hardened reads of another PDS)", () => {
   it("an error status is a failure, never an empty answer", async () => {
     const { reader: r } = reader({ fetchJson: vi.fn(async () => ({ status: 502, body: null })) });
     await expect(r.listRecords(MALLORY, "app.bsky.graph.block")).rejects.toMatchObject({ code: "unavailable" });
+  });
+});
+
+describe("BoundedTtlCache", () => {
+  it("reports every entry that leaves it: evicted, expired, replaced or deleted", () => {
+    let now = 1_000;
+    const removed: Array<[string, number]> = [];
+    const cache = new BoundedTtlCache<string, number>({
+      maxEntries: 2,
+      maxWeight: 100,
+      weigh: (value) => value,
+      now: () => now,
+      onRemove: (key, value) => removed.push([key, value]),
+    });
+    cache.set("a", 1, 10_000);
+    cache.set("b", 2, 10_000);
+    cache.set("c", 3, 10_000); // over maxEntries: "a" (least recently used) goes
+    expect(removed).toEqual([["a", 1]]);
+    cache.set("b", 4, 10_000); // replaced
+    expect(removed).toEqual([["a", 1], ["b", 2]]);
+    cache.set("big", 200, 10_000); // never kept: bigger than the whole budget
+    expect(cache.peek("big")).toBeUndefined();
+    now += 20_000;
+    expect(cache.get("c")).toBeUndefined(); // expired
+    cache.delete("b");
+    expect(removed).toEqual([["a", 1], ["b", 2], ["c", 3], ["b", 4]]);
+    expect(cache.size).toBe(0);
   });
 });

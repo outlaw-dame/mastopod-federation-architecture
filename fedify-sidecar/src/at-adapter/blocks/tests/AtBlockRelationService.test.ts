@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { AtBlockRelationService } from "../AtBlockRelationService.js";
 import { InMemoryAtBlockRelationStore } from "../AtBlockRelationStore.js";
+import { InMemoryAtAliasStore, type AtAliasRecord } from "../../repo/AtAliasStore.js";
 
 const ALICE = "did:plc:alice"; // ours, hosted here
 const CAROL = "did:plc:carol"; // ours, a binding left over from retired linking (repo on another PDS)
@@ -177,37 +178,101 @@ describe("AtBlockRelationService", () => {
     );
   });
 
+  const blockAlias = (canonicalRefId: string, rkey: string, subjectDid: string, deletedAt?: string): AtAliasRecord => ({
+    canonicalRefId,
+    canonicalType: "block",
+    did: ALICE,
+    collection: "app.bsky.graph.block",
+    rkey,
+    atUri: `at://${ALICE}/app.bsky.graph.block/${rkey}`,
+    subjectDid,
+    createdAt: "2026-12-01T00:00:00.000Z",
+    updatedAt: deletedAt ?? "2026-12-01T00:00:00.000Z",
+    ...(deletedAt ? { deletedAt } : {}),
+  });
+
+  /** The alias list as it was now (a copy), with reads of single aliases going to the live store. */
+  async function snapshotOf(aliasStore: InMemoryAtAliasStore) {
+    const snapshot = structuredClone(await aliasStore.listActive());
+    return {
+      listActive: vi.fn(async () => snapshot),
+      getByCanonicalRefId: vi.fn((id: string) => aliasStore.getByCanonicalRefId(id)),
+    };
+  }
+
   it("backfills our repos' block records from the alias store", async () => {
     const { service } = harness();
-    const result = await service.backfillFromAliases([
-      {
-        canonicalRefId: "b1",
-        canonicalType: "block",
-        did: ALICE,
-        collection: "app.bsky.graph.block",
-        rkey: "3kb1",
-        atUri: `at://${ALICE}/app.bsky.graph.block/3kb1`,
-        subjectDid: MALLORY,
-        createdAt: "2026-12-01T00:00:00.000Z",
-        updatedAt: "2026-12-01T00:00:00.000Z",
-      },
-      {
-        canonicalRefId: "b2",
-        canonicalType: "block",
-        did: ALICE,
-        collection: "app.bsky.graph.block",
-        rkey: "3kb2",
-        atUri: `at://${ALICE}/app.bsky.graph.block/3kb2`,
-        subjectDid: ZED,
-        createdAt: "2026-12-01T00:00:00.000Z",
-        updatedAt: "2026-12-02T00:00:00.000Z",
-        deletedAt: "2026-12-02T00:00:00.000Z",
-      },
-    ] as any);
+    const aliasStore = new InMemoryAtAliasStore();
+    await aliasStore.put(blockAlias("b1", "3kb1", MALLORY));
+    await aliasStore.put(blockAlias("b2", "3kb2", ZED, "2026-12-02T00:00:00.000Z"));
 
-    expect(result).toEqual({ recorded: 1 });
+    expect(await service.backfillFromAliases(aliasStore)).toEqual({ recorded: 1 });
     expect((await service.relationship(ALICE, MALLORY)).blocking).toBe(true);
     expect((await service.relationship(ALICE, ZED)).blocking).toBe(false);
-    expect(await service.backfillFromAliases([])).toEqual({ recorded: 0 });
+    expect(await service.backfillFromAliases(aliasStore)).toEqual({ recorded: 0 }); // idempotent
+  });
+
+  it("backfill never undoes an unblock made after its snapshot", async () => {
+    const { service } = harness();
+    const aliasStore = new InMemoryAtAliasStore();
+    await aliasStore.put(blockAlias("b1", "3kb1", MALLORY));
+    await service.observe(block(ALICE, "3kb1", MALLORY, "local-repo"));
+    const stale = await snapshotOf(aliasStore);
+
+    // The live unblock: alias marked deleted, then the record reported.
+    await aliasStore.markDeleted("b1", "2026-12-04T09:00:00.000Z");
+    await service.observe(unblock(ALICE, "3kb1", "local-repo"));
+
+    expect(await service.backfillFromAliases(stale)).toEqual({ recorded: 0 });
+    expect((await service.relationship(ALICE, MALLORY)).blocking).toBe(false);
+  });
+
+  it("backfill never undoes a subject change made after its snapshot", async () => {
+    const { service } = harness();
+    const aliasStore = new InMemoryAtAliasStore();
+    await aliasStore.put(blockAlias("b1", "3kb1", MALLORY));
+    await service.observe(block(ALICE, "3kb1", MALLORY, "local-repo"));
+    const stale = await snapshotOf(aliasStore);
+
+    // putRecord over the record: alias rewritten in place, then the update reported.
+    await aliasStore.put(blockAlias("b1", "3kb1", ZED));
+    await service.observe({ ...block(ALICE, "3kb1", ZED, "local-repo"), operation: "update" });
+
+    await service.backfillFromAliases(stale);
+    expect((await service.relationship(ALICE, MALLORY)).blocking).toBe(false);
+    expect((await service.relationship(ALICE, ZED)).blocking).toBe(true);
+  });
+
+  it("a live unblock that arrives while the backfill holds the record goes after it, and wins", async () => {
+    const { service } = harness();
+    const aliasStore = new InMemoryAtAliasStore();
+    await aliasStore.put(blockAlias("b1", "3kb1", MALLORY));
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let reading: () => void = () => undefined;
+    const readStarted = new Promise<void>((resolve) => {
+      reading = resolve;
+    });
+    const slow = {
+      listActive: () => aliasStore.listActive(),
+      // Reads the alias while it is still live, and answers only later.
+      getByCanonicalRefId: async (id: string) => {
+        const alias = structuredClone(await aliasStore.getByCanonicalRefId(id));
+        reading();
+        await gate;
+        return alias;
+      },
+    };
+
+    const backfill = service.backfillFromAliases(slow);
+    await readStarted;
+    await aliasStore.markDeleted("b1", "2026-12-04T09:00:00.000Z");
+    const live = service.observe(unblock(ALICE, "3kb1", "local-repo"));
+    release();
+    await Promise.all([backfill, live]);
+
+    expect((await service.relationship(ALICE, MALLORY)).blocking).toBe(false);
   });
 });

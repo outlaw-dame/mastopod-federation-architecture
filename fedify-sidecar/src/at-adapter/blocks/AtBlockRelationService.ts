@@ -32,7 +32,7 @@
  */
 
 import type { IdentityBinding } from '../../core-domain/identity/IdentityBinding.js';
-import type { AtAliasRecord } from '../repo/AtAliasStore.js';
+import type { AtAliasRecord, AtAliasStore } from '../repo/AtAliasStore.js';
 import { isValidDid } from '../identity/HandleResolutionReader.js';
 import { isExternalAtprotoBinding } from '../identity/ExternalAccountMode.js';
 import type { AtBlockRelationStore } from './AtBlockRelationStore.js';
@@ -161,6 +161,11 @@ export interface AtBlockRelationServiceDeps {
 
 const MAX_NOTICE_DIDS = 100;
 
+/** One block or listblock record of one repo: live observations and the backfill of it take turns. */
+function recordLockKey(collection: string, repoDid: string, rkey: string): string {
+  return `${collection}|${repoDid}|${rkey}`;
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -175,6 +180,8 @@ export function isLocallyHostedBinding(binding: IdentityBinding | null | undefin
 
 export class AtBlockRelationService implements AtBlockRecordObserver {
   private readonly now: () => Date;
+  /** record -> the tail of the work queued on it (removed when idle) */
+  private readonly recordLocks = new Map<string, Promise<void>>();
 
   public constructor(private readonly deps: AtBlockRelationServiceDeps) {
     this.now = deps.now ?? (() => new Date());
@@ -205,11 +212,12 @@ export class AtBlockRelationService implements AtBlockRecordObserver {
         }
         return;
       }
+      const key = recordLockKey(collection, observation.repoDid, observation.rkey);
       if (collection === AT_LISTBLOCK_COLLECTION) {
-        await this.applyListBlock(observation);
+        await this.serialized(key, () => this.applyListBlock(observation));
         return;
       }
-      await this.apply(observation);
+      await this.serialized(key, () => this.apply(observation));
     } catch (error) {
       this.deps.logger?.warn('[at-blocks] could not record a block record', {
         repoDid: observation.repoDid,
@@ -423,25 +431,68 @@ export class AtBlockRelationService implements AtBlockRecordObserver {
   }
 
   /**
-   * Record the block records our write path already holds (alias store), so a
-   * relation store that starts empty (new deployment, lost keys) agrees with
-   * the repos again. Idempotent; meant to run once in the background at start.
+   * Record the block and listblock records our write path already holds
+   * (alias store), so a relation store that starts empty (new deployment,
+   * lost keys) agrees with the repos again. Idempotent; meant to run once in
+   * the background at start, while writes go on.
+   *
+   * The list of aliases is only a snapshot: each record is written from its
+   * alias as it is when the backfill reaches it, re-read under the same
+   * per-record turn as live observations, so an unblock or a subject change
+   * made after the snapshot is never undone. (The write path updates the
+   * alias before it reports the record here, so a live change is either
+   * already in the alias or queued behind the backfill's turn.)
    */
-  async backfillFromAliases(aliases: Iterable<AtAliasRecord>): Promise<{ recorded: number }> {
+  async backfillFromAliases(
+    aliasStore: Pick<AtAliasStore, 'listActive' | 'getByCanonicalRefId'>,
+  ): Promise<{ recorded: number }> {
     let recorded = 0;
-    for (const alias of aliases) {
-      if (alias.collection === AT_LISTBLOCK_COLLECTION && !alias.deletedAt && this.deps.listSubscriptions) {
-        const parsed = parseListUri(alias.subjectUri);
-        if (parsed && isValidDid(alias.did) && (await this.deps.listSubscriptions.put(alias.did, alias.rkey, parsed.uri))) {
-          recorded += 1;
-        }
-        continue;
-      }
-      if (alias.collection !== AT_BLOCK_COLLECTION || alias.deletedAt) continue;
-      if (!alias.subjectDid || !isValidDid(alias.subjectDid) || !isValidDid(alias.did)) continue;
-      if (await this.deps.store.put(alias.did, alias.rkey, alias.subjectDid)) recorded += 1;
+    for (const snapshot of await aliasStore.listActive()) {
+      if (snapshot.collection !== AT_BLOCK_COLLECTION && snapshot.collection !== AT_LISTBLOCK_COLLECTION) continue;
+      if (snapshot.collection === AT_LISTBLOCK_COLLECTION && !this.deps.listSubscriptions) continue;
+      if (snapshot.deletedAt || !isValidDid(snapshot.did)) continue;
+      const key = recordLockKey(snapshot.collection, snapshot.did, snapshot.rkey);
+      if (await this.serialized(key, () => this.backfillRecord(aliasStore, snapshot))) recorded += 1;
     }
     return { recorded };
+  }
+
+  /** One record of the backfill, from its alias as it is now; false when it is gone, moved or already known. */
+  private async backfillRecord(
+    aliasStore: Pick<AtAliasStore, 'getByCanonicalRefId'>,
+    snapshot: AtAliasRecord,
+  ): Promise<boolean> {
+    const alias = await aliasStore.getByCanonicalRefId(snapshot.canonicalRefId);
+    if (
+      !alias ||
+      alias.deletedAt ||
+      alias.did !== snapshot.did ||
+      alias.collection !== snapshot.collection ||
+      alias.rkey !== snapshot.rkey
+    ) {
+      return false;
+    }
+    if (alias.collection === AT_LISTBLOCK_COLLECTION) {
+      const parsed = parseListUri(alias.subjectUri);
+      return Boolean(parsed && this.deps.listSubscriptions && (await this.deps.listSubscriptions.put(alias.did, alias.rkey, parsed.uri)));
+    }
+    if (!alias.subjectDid || !isValidDid(alias.subjectDid)) return false;
+    return this.deps.store.put(alias.did, alias.rkey, alias.subjectDid);
+  }
+
+  /** Run `task` after everything already queued on `key`, one at a time. */
+  private async serialized<T>(key: string, task: () => Promise<T>): Promise<T> {
+    const run = (this.recordLocks.get(key) ?? Promise.resolve()).then(task);
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.recordLocks.set(key, settled);
+    try {
+      return await run;
+    } finally {
+      if (this.recordLocks.get(key) === settled) this.recordLocks.delete(key);
+    }
   }
 
   private async apply(observation: AtBlockRecordObservation): Promise<void> {
