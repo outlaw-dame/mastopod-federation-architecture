@@ -125,6 +125,7 @@ const AS_NAMESPACES = ["https://www.w3.org/ns/activitystreams#", "http://www.w3.
 const RDF_TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const RDF_FIRST = "http://www.w3.org/1999/02/22-rdf-syntax-ns#first";
 const RDF_REST = "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest";
+const RDF_NIL = "http://www.w3.org/1999/02/22-rdf-syntax-ns#nil";
 const MAX_JSONLD_CONTEXT = 8192;
 
 type Fetched = Extract<RemoteFetchResult, { ok: true }>;
@@ -560,15 +561,19 @@ function rdfReferences(text: string, contentType: string, baseIRI: string): stri
       refs.add(quad.subject.value);
     }
     if (term === "items" || term === "orderedItems") {
+      // The value is an item, or the head of an rdf:List (whose cells may be named or blank).
       if (quad.object.termType === "NamedNode") refs.add(quad.object.value);
-      else if (quad.object.termType === "BlankNode") listNodes.add(quad.object.value);
+      if (quad.object.termType === "NamedNode" || quad.object.termType === "BlankNode") listNodes.add(quad.object.value);
     }
     if (predicate === RDF_FIRST && quad.object.termType === "NamedNode") firstOf.set(quad.subject.value, quad.object.value);
-    if (predicate === RDF_REST && quad.object.termType === "BlankNode") restOf.set(quad.subject.value, quad.object.value);
+    if (predicate === RDF_REST && (quad.object.termType === "BlankNode" || quad.object.termType === "NamedNode") && quad.object.value !== RDF_NIL) {
+      restOf.set(quad.subject.value, quad.object.value);
+    }
   }
   // Ordered items are an rdf:List: walk its cells (rdf:first, rdf:rest) from the head.
+  // One visited set across all heads: lists sharing a tail are walked once, so the walk is linear in the document.
+  const seen = new Set<string>();
   for (const head of listNodes) {
-    const seen = new Set<string>();
     for (let cell: string | undefined = head; cell && !seen.has(cell); cell = restOf.get(cell)) {
       seen.add(cell);
       const member = firstOf.get(cell);

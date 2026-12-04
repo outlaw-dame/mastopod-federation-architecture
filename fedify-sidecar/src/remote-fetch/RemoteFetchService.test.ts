@@ -356,12 +356,35 @@ describe("RemoteFetchService hardening", () => {
     turtle("/ttl/items", `${AS}<#c> as:items <${suspended}> , <${base}/notes/ok> .`);
     expect(await svc.fetch({ url: `${base}/ttl/items`, accept: "text/turtle" })).toEqual({ ok: false, status: 403, reason: "policy" });
 
+    // A list whose cells are named, not blank, is walked too.
+    turtle(
+      "/ttl/named-list",
+      `${AS}@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n<#page> as:orderedItems <#l1> .\n<#l1> rdf:first <${base}/notes/ok> ; rdf:rest <#l2> .\n<#l2> rdf:first <${suspended}> ; rdf:rest rdf:nil .`,
+    );
+    expect(await svc.fetch({ url: `${base}/ttl/named-list`, accept: "text/turtle" })).toEqual({ ok: false, status: 403, reason: "policy" });
+
     // Clean ActivityStreams Turtle and unrelated pod data go through.
     turtle("/ttl/clean", `${AS}<#it> a as:Note ; as:attributedTo <${base}/users/erin> .`);
     expect(await svc.fetch({ url: `${base}/ttl/clean`, accept: "text/turtle" })).toMatchObject({ ok: true, contentType: "text/turtle" });
     // A broken document is refused, not passed on unscreened.
     turtle("/ttl/broken", `${AS}<#it> as:attributedTo <${suspended}`);
     expect(await svc.fetch({ url: `${base}/ttl/broken`, accept: "text/turtle" })).toEqual({ ok: false, status: 502, reason: "invalid-rdf" });
+  });
+
+  it("walks lists that share a tail once, so a crafted document can't stall the sidecar", async () => {
+    const heads = 10_000;
+    let doc = "@prefix as: <https://www.w3.org/ns/activitystreams#> .\n@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n";
+    for (let i = 0; i < heads; i += 1) {
+      doc += `<#p${i}> as:orderedItems _:c${i} .\n_:c${i} rdf:first <${base}/notes/n${i % 50}> ; rdf:rest ${i + 1 < heads ? `_:c${i + 1}` : "rdf:nil"} .\n`;
+    }
+    routes.set("/ttl/shared-tails", (_req, res) => {
+      res.setHeader("content-type", "text/turtle");
+      res.end(doc);
+    });
+    const started = Date.now();
+    const result = await service({ maxBytes: 4 * 1024 * 1024 }).svc.fetch({ url: `${base}/ttl/shared-tails`, accept: "text/turtle" });
+    expect(result).toMatchObject({ ok: true });
+    expect(Date.now() - started).toBeLessThan(3000);
   });
 
   it("screens a cached Turtle answer again", async () => {
