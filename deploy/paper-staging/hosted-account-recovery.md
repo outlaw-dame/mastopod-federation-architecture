@@ -86,8 +86,13 @@ from the respective Pod. The two repos share the same empty MST CID, and
 each Pod returned no block for the other owner's unique signed commit.
 The separate evidence file carried only public keys and expected CIDs.
 
-Next, connect the Pod storage handle in #344 to the CAR byte reader in #343,
-then integrate verified write-through before head publication. The current
+[ActivityPods draft PR #346](https://github.com/outlaw-dame/activity-pods/pull/346)
+adds owner/DID-scoped Pod pre-staging to the disposable multi-record writer.
+The [PG18 signed-repository test](https://github.com/outlaw-dame/activity-pods/actions/runs/47306390535/job/144950369490)
+confirmed that missing or unverified Pod blocks and revocation during staging
+leave the old head current. This test uses a separate simulated block store.
+The next integration is to connect #344's real Pod handle to #346's writer
+and #343's reader in the same test before deploying the hosted components. The current
 candidate head remains PostgreSQL-backed. Hosted signed-repo assembly,
 ordinary-provider access isolation for the new block graph, and the full
 two-owner acceptance test remain open.
