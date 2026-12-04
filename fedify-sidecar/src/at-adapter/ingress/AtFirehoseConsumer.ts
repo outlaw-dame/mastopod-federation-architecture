@@ -29,6 +29,7 @@ import type { FirehoseLease, FirehoseSourceFence } from './RedisAtFirehoseSource
 import { AtFirehoseRawEnvelope } from './AtIngressEvents.js';
 import { EventPublisher } from '../../core-domain/events/CoreIdentityEvents.js';
 import { AT_SYNC_MAX_FRAME_BYTES } from './AtExternalFirehosePayloadLimits.js';
+import { withRedisFenceDeadline } from './RedisFenceDeadline.js';
 
 // ---------------------------------------------------------------------------
 // Constants & Configuration
@@ -76,10 +77,16 @@ export interface AtFirehoseConsumer {
 // ---------------------------------------------------------------------------
 
 // A slow broker cannot cause overlapping frame handlers or unbounded process
-// memory. A single source has one active publish and at most two queued frames.
-const MAX_PENDING_FRAMES = 2;
+// memory. A single source has one active publish; reads are paused while it
+// runs. ws.pause() only stops new socket reads: frames already parsed from the
+// same read are still delivered, so a burst of small frames must be queued,
+// not treated as an overflow (terminating there loses the in-flight ack and
+// can loop forever without checkpoint progress). The byte cap is the memory
+// bound; the frame cap only guards against floods of tiny frames.
+const MAX_PENDING_FRAMES = 1024;
 const MAX_PENDING_BYTES = 10 * 1024 * 1024;
 const WS_RECONNECT_CEILING_MS = 30_000;
+const LEGACY_CURSOR_READ_DEADLINE_MS = 4_000;
 
 export class DefaultAtFirehoseConsumer implements AtFirehoseConsumer {
   private readonly activeConnections = new Map<string, FirehoseConnection>();
@@ -322,10 +329,20 @@ class FirehoseConnection {
   }
 
   private async connectAndWait(): Promise<void> {
-    const cursor = this.sourceFence
+    let cursor = this.sourceFence
       ? await this.sourceFence.getResumeCursor(
           this.source.id, this.requireLease())
       : await this.cursorManager.getResumeCursor(this.source.id);
+    if (this.sourceFence && cursor === null) {
+      // Deployments from before the source fence kept their checkpoint in
+      // the cursor manager's keys. The fence never writes those keys, so
+      // with no fenced checkpoint yet, resume from them instead of a cold
+      // live tail that would skip the backlog. An older cursor only means
+      // more inclusive replay. The first fenced ack supersedes it.
+      cursor = await withRedisFenceDeadline(
+        this.cursorManager.getResumeCursor(this.source.id), LEGACY_CURSOR_READ_DEADLINE_MS,
+      );
+    }
     if (!this.isRunning) return;
     const url = new URL(this.source.url);
     if (url.pathname === "/") url.pathname = "/xrpc/com.atproto.sync.subscribeRepos";
@@ -400,6 +417,14 @@ class FirehoseConnection {
         this.heartbeatSocket = ws;
         this.pingInterval = setInterval(() => {
           if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+          if (ws.isPaused) {
+            // Reads are paused on purpose while the broker applies
+            // backpressure, so a pong cannot be read. That is local delay,
+            // not a dead upstream: skip this check and start a fresh ping
+            // cycle once reads resume.
+            pongReceived = true;
+            return;
+          }
           if (!pongReceived) {
             ws.terminate();
             return;

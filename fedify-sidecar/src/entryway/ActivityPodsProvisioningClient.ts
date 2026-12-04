@@ -1,5 +1,5 @@
 import { EntrywayError } from "./errors.js";
-import { readBoundedJson } from "./readBoundedJson.js";
+import { discardResponseBody, readBoundedJson } from "./readBoundedJson.js";
 import {
   isRetryableHttpStatus,
   isRetryableTransportError,
@@ -124,7 +124,9 @@ export class ActivityPodsProvisioningClient {
           }
 
           // A failed signup response may echo a password, verification token
-          // or bearer credential. Never load its body into diagnostics.
+          // or bearer credential. Never load its body into diagnostics, but
+          // cancel it so the connection does not outlive the abort timer.
+          discardResponseBody(response);
           throw new EntrywayError(
             "provider_request_failed",
             `Provider request failed with HTTP ${response.status}`,

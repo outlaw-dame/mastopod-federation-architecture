@@ -34,6 +34,11 @@ services:
       MYSQL_USER: friendica
       MYSQL_PASSWORD: ${FRIENDICA_DB_PASSWORD:?FRIENDICA_DB_PASSWORD is required}
       SSL_CERT_FILE: /interop/runtime/certs/rootCA.crt
+      # Receiver, HTTP signature and worker decisions only appear in this file;
+      # the CI job prints it when the fixture fails.
+      FRIENDICA_DEBUGGING: "true"
+      FRIENDICA_LOGFILE: /var/www/html/friendica.log
+      FRIENDICA_LOGLEVEL: debug
       CURL_CA_BUNDLE: /interop/runtime/certs/rootCA.crt
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS -H 'Accept: application/activity+json' http://127.0.0.1/profile/interop >/dev/null"]

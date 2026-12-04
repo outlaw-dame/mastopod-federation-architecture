@@ -119,11 +119,14 @@ export class RedisAtFirehoseSourceFence implements FirehoseSourceFence {
     this.leaseTtlMs = leaseTtlMs;
   }
 
+  private get fenceDeadlineMs(): number {
+    return Math.max(200, Math.min(4000, Math.floor(this.leaseTtlMs / 3)));
+  }
+
   private evalGuarded(script: string, count: number,
     ...args: (string | number)[]): Promise<unknown> {
-    const timeoutMs = Math.max(200, Math.min(4000, Math.floor(this.leaseTtlMs / 3)));
     return withRedisFenceDeadline(
-      this.redis.eval(script, count, ...args), timeoutMs,
+      this.redis.eval(script, count, ...args), this.fenceDeadlineMs,
     );
   }
 
@@ -132,11 +135,13 @@ export class RedisAtFirehoseSourceFence implements FirehoseSourceFence {
     // Cluster-compatible v2 keys. This check intentionally fails closed until
     // an operator drains old writers and migrates the replay checkpoint.
     const legacy = legacyFenceKeys(sourceId);
-    const old = await Promise.all([
+    // Bounded like every other fence command: a connected but unresponsive
+    // Redis must not hang acquisition and keep the loop from reconnecting.
+    const old = await withRedisFenceDeadline(Promise.all([
       this.redis.get(legacy.owner),
       this.redis.get(legacy.hot),
       this.redis.get(legacy.committed),
-    ]);
+    ]), this.fenceDeadlineMs);
     if (old.some(value => value !== null)) {
       throw new FirehoseFenceError(
         "Legacy external Sync checkpoint/lease exists; drain and migrate before v2",

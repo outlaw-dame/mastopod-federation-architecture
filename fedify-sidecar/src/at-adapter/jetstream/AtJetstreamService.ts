@@ -201,6 +201,11 @@ export class AtJetstreamService {
     this.ws = ws;
 
     let heartbeatAlive = true;
+    // Set synchronously when a publish on this connection fails. `this.ws`
+    // only changes on the asynchronous 'close' event, so frames already
+    // queued behind the failed publish must check this flag; otherwise a
+    // later frame could publish and advance the cursor past the failed event.
+    let connectionFailed = false;
     const stopHeartbeat = () => {
       if (!this.heartbeatTimer || ws !== this.ws) return;
       clearInterval(this.heartbeatTimer);
@@ -224,7 +229,7 @@ export class AtJetstreamService {
     ws.on("pong", () => { heartbeatAlive = true; });
 
     ws.on("message", (data, isBinary) => {
-      if (isBinary || ws !== this.ws || !this.isRunning) return;
+      if (isBinary || ws !== this.ws || !this.isRunning || connectionFailed) return;
       const bytes = typeof data === "string" ? Buffer.byteLength(data)
         : Array.isArray(data) ? data.reduce((sum,chunk) => sum + chunk.byteLength, 0)
         : data.byteLength;
@@ -243,9 +248,10 @@ export class AtJetstreamService {
       this.pendingBytes += bytes;
       ws.pause();
       this.processing = this.processing.then(async () => {
-        if (!this.isRunning || ws !== this.ws) return;
+        if (!this.isRunning || ws !== this.ws || connectionFailed) return;
         await this.handleMessage(message);
       }).catch(error => {
+        connectionFailed = true;
         this.logger.error("Jetstream publishing failed", {
           error: error instanceof Error ? error.name : "UNKNOWN",
         });

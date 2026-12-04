@@ -113,6 +113,7 @@ import {
   requireVerifiedExternalTopicGovernance,
 } from "./at-adapter/ingress/AtExternalIngestionPolicy.js";
 import { RedisExternalAtModeGate } from "./at-adapter/ingress/RedisExternalAtModeGate.js";
+import { ExternalAtIngestionFence } from "./at-adapter/ingress/ExternalAtIngestionFence.js";
 import { DefaultAtRepoDiffBuilder } from "./at-adapter/repo/AtRepoDiffBuilder.js";
 // AT adapter — auth / session
 import { DefaultAtSessionTokenService } from "./at-adapter/auth/DefaultAtSessionTokenService.js";
@@ -809,6 +810,11 @@ let atprotoReportForwardingService: AtprotoReportForwardingService | null = null
 let canonicalAtprotoReportForwarder: CanonicalAtprotoReportForwarder | null = null;
 let apRelaySubscriptionService: ApRelaySubscriptionService | null = null;
 let atJetstreamService: AtJetstreamService | null = null;
+// Stops Jetstream and verified Sync intake synchronously when the fleet-mode
+// authority is lost, before graceful shutdown awaits unrelated teardown.
+const externalAtIngestionFence = new ExternalAtIngestionFence({
+  error: (message, meta) => logger.error(meta ?? {}, message),
+});
 let streamSubscriptionService: DurableStreamSubscriptionService | null = null;
 let feedStreamKafkaConsumer: FeedStreamKafkaConsumer | null = null;
 let unifiedFeedBridge: UnifiedFeedBridge | null = null;
@@ -3038,6 +3044,10 @@ async function main() {
           externalAtModeGate = new RedisExternalAtModeGate(atRedis);
           await externalAtModeGate.start(externalAtIngestionSource, () => {
             logger.error("External AT ingestion mode authority was lost");
+            // The marker is no longer renewed and expires by TTL. Stop
+            // external intake now; graceful shutdown may stall on other
+            // services well past that TTL.
+            externalAtIngestionFence.fence();
             void shutdown("external-ingestion-mode-lost");
           });
           logger.info("External AT ingestion mode admitted", {
@@ -3924,19 +3934,24 @@ async function main() {
                 });
 
                 requireVerifiedExternalFirehoseReady(externalIngressBootstrap);
-                if (externalIngressBootstrap.kind === "ready") {
+                if (externalIngressBootstrap.kind === "ready" && externalAtIngestionFence.isFenced) {
+                  logger.warn("External AT firehose intake not started: ingestion mode authority was lost");
+                } else if (externalIngressBootstrap.kind === "ready") {
                   await externalIngressBootstrap.runtime.start();
                   atExternalFirehoseRuntime = externalIngressBootstrap.runtime;
-
-                  logger.info(
-                    {
-                      enableAtExternalFirehose: true,
-                      sourceCount: externalIngressBootstrap.sources.length,
-                      rawTopic: config.atExternalFirehoseRawTopic,
-                      consumerGroupId: config.atExternalFirehoseConsumerGroupId,
-                    },
-                    "External AT firehose intake started",
-                  );
+                  if (!externalAtIngestionFence.registerSyncIntake(atExternalFirehoseRuntime)) {
+                    logger.warn("External AT firehose intake stopped: ingestion mode authority was lost during startup");
+                  } else {
+                    logger.info(
+                      {
+                        enableAtExternalFirehose: true,
+                        sourceCount: externalIngressBootstrap.sources.length,
+                        rawTopic: config.atExternalFirehoseRawTopic,
+                        consumerGroupId: config.atExternalFirehoseConsumerGroupId,
+                      },
+                      "External AT firehose intake started",
+                    );
+                  }
                 } else {
                   logger.warn(
                     {
@@ -4002,13 +4017,17 @@ async function main() {
                 logger.info("Jetstream maxEvents reached — initiating graceful shutdown");
                 process.emit("SIGTERM");
               });
-              atJetstreamService.start();
+              if (externalAtIngestionFence.registerJetstream(atJetstreamService)) {
+                atJetstreamService.start();
 
-              logger.info("AT Jetstream intake started", {
-                endpoint: safeJetstreamEndpointLabel(config.atJetstreamUrl),
-                publishTopic: config.atJetstreamPublishTopic,
-                maxEvents: config.atJetstreamMaxEvents ?? null,
-              });
+                logger.info("AT Jetstream intake started", {
+                  endpoint: safeJetstreamEndpointLabel(config.atJetstreamUrl),
+                  publishTopic: config.atJetstreamPublishTopic,
+                  maxEvents: config.atJetstreamMaxEvents ?? null,
+                });
+              } else {
+                logger.warn("AT Jetstream intake not started: ingestion mode authority was lost");
+              }
             }
           },
         });
@@ -4201,7 +4220,8 @@ async function shutdown(signal: string): Promise<void> {
     }
 
     if (atExternalFirehoseRuntime) {
-      await atExternalFirehoseRuntime.stop();
+      // Shares the stop the fence may already have started on authority loss.
+      await externalAtIngestionFence.stopSyncIntake();
       atExternalFirehoseRuntime = null;
       logger.info("External AT firehose runtime stopped");
     }

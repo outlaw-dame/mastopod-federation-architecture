@@ -110,6 +110,28 @@ describe("SemanticInteropAssertion", () => {
     }
   });
 
+  it("restricts each HTTP-signature claim to its matching wire entry point", () => {
+    const cases = [
+      ["parser_semantic_only", "fedify_http_signature", "wire_fedify"],
+      ["target_persistence_probe", "fedify_http_signature", "wire_fedify"],
+      ["wire_native", "fedify_http_signature", "wire_fedify"],
+      ["parser_semantic_only", "native_http_signature", "wire_native"],
+      ["wire_fedify", "native_http_signature", "wire_native"],
+    ] as const;
+    for (const [entryPoint, transportAuthentication, expected] of cases) {
+      const candidate = validAssertion();
+      candidate.evidence.entryPoint = entryPoint;
+      candidate.evidence.transportAuthentication = transportAuthentication;
+      candidate.evidence.actorProvenance = "self_claimed";
+
+      const parsed = SemanticInteropAssertionSchema.safeParse(candidate);
+      expect(parsed.success).toBe(false);
+      if (!parsed.success) {
+        expect(parsed.error.issues.some((issue) => issue.message.includes(`only at the ${expected} entry point`))).toBe(true);
+      }
+    }
+  });
+
   it("forbids parser-only evidence from claiming authenticated actor provenance", () => {
     const candidate = validAssertion();
     candidate.direction = "semantic_only";
@@ -201,6 +223,65 @@ describe("SemanticInteropAssertion", () => {
     if (!parsed.success) {
       expect(parsed.error.issues.some((issue) => issue.message.includes("authority_policy"))).toBe(true);
     }
+  });
+
+  it("requires visibility_privacy before reporting a visibility classification or recipients", () => {
+    const withoutBoundary = () => {
+      const candidate = validAssertion();
+      candidate.direction = "semantic_only";
+      candidate.evidence.entryPoint = "parser_semantic_only";
+      candidate.evidence.transportAuthentication = "none";
+      candidate.evidence.actorProvenance = "self_claimed";
+      candidate.evidence.boundariesExecuted = ["activitystreams_structure", "jsonld_semantics"];
+      candidate.authorizationOutcome = "not_executed";
+      candidate.persistence = { attempted: false };
+      return candidate;
+    };
+
+    for (const visibilityClass of ["direct", "followers", "public"] as const) {
+      const candidate = withoutBoundary();
+      candidate.visibility = { class: visibilityClass, recipients: [], blindRecipientFieldsObserved: [] };
+      const parsed = SemanticInteropAssertionSchema.safeParse(candidate);
+      expect(parsed.success).toBe(false);
+      if (!parsed.success) {
+        expect(parsed.error.issues.some((issue) => issue.message.includes("visibility_privacy"))).toBe(true);
+      }
+    }
+
+    const recipientsOnly = withoutBoundary();
+    recipientsOnly.visibility = {
+      class: "unknown", recipients: ["https://local.example/users/bob"], blindRecipientFieldsObserved: [],
+    };
+    expect(SemanticInteropAssertionSchema.safeParse(recipientsOnly).success).toBe(false);
+
+    const unclassified = withoutBoundary();
+    unclassified.visibility = { class: "unknown", recipients: [], blindRecipientFieldsObserved: [] };
+    expect(SemanticInteropAssertionSchema.safeParse(unclassified).success).toBe(true);
+  });
+
+  it("requires jsonld_semantics before asserting normalized semantic facts", () => {
+    const structuralOnly = () => {
+      const candidate = validAssertion();
+      candidate.direction = "semantic_only";
+      candidate.evidence.entryPoint = "parser_semantic_only";
+      candidate.evidence.transportAuthentication = "none";
+      candidate.evidence.actorProvenance = "self_claimed";
+      candidate.evidence.boundariesExecuted = ["activitystreams_structure"];
+      candidate.visibility = { class: "unknown", recipients: [], blindRecipientFieldsObserved: [] };
+      candidate.authorizationOutcome = "not_executed";
+      candidate.persistence = { attempted: false };
+      return candidate;
+    };
+
+    const parsed = SemanticInteropAssertionSchema.safeParse(structuralOnly());
+    expect(parsed.success).toBe(false);
+    if (!parsed.success) {
+      expect(parsed.error.issues.some((issue) => issue.message.includes("jsonld_semantics"))).toBe(true);
+    }
+
+    // A structure-layer case that never ran normalization omits semantic facts.
+    const { semantic: _omitted, ...withoutSemantic } = structuralOnly();
+    expect(SemanticInteropAssertionSchema.safeParse(withoutSemantic).success).toBe(true);
   });
 
   it("keeps external delivery privacy separate from native/local persistence privacy", () => {

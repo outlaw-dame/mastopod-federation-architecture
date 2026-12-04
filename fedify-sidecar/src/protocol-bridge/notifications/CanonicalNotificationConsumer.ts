@@ -76,6 +76,14 @@ const NOOP_LOGGER: CanonicalNotificationLogger = {
 // The set of intent kinds that generate actionable notifications.
 export const CANONICAL_NOTIFICATION_DEAD_LETTER_TOPIC = "canonical.notifications.dlq.v1";
 const MAX_QUARANTINE_RAW_BYTES = 262144;
+/**
+ * Upper bound on mention recipients forwarded to ActivityPods for one event.
+ * The canonical producer does not cap mentions, so a larger list is valid
+ * producer output: it is bounded here (first N distinct mentions, in producer
+ * order) instead of being rejected, which would hold the partition when the
+ * quarantine is disabled. Matches the durable receipt's queuedRecipients bound.
+ */
+export const MAX_NOTIFICATION_MENTIONS = 64;
 const DEAD_LETTER_REASON = new Set([
   "EMPTY_RECORD", "INVALID_JSON", "INVALID_EVENT",
   "INVALID_PAYLOAD", "PERMANENT_HTTP_REJECTION"
@@ -360,7 +368,7 @@ export class CanonicalNotificationConsumer {
          value["sourceProtocol"] !== "atproto" &&
          value["sourceProtocol"] !== "activitypods") ||
         (value["mentions"] !== undefined &&
-         (!Array.isArray(value["mentions"]) || value["mentions"].length > 64 ||
+         (!Array.isArray(value["mentions"]) ||
            !value["mentions"].every((x: unknown) =>
              typeof x === "string" && x.length > 0 && x.length <= 2048))) ||
         !value["actor"] || typeof value["actor"] !== "object" ||
@@ -424,7 +432,17 @@ export class CanonicalNotificationConsumer {
 
     if (event.object) payload.object = event.object;
     if (event.subject) payload.subject = event.subject;
-    if (event.mentions && event.mentions.length > 0) payload.mentions = event.mentions;
+    if (event.mentions && event.mentions.length > 0) {
+      const distinct = [...new Set(event.mentions)];
+      if (distinct.length > MAX_NOTIFICATION_MENTIONS) {
+        this.logger.warn("Canonical notification mention list bounded", {
+          canonicalIntentId: event.canonicalIntentId,
+          mentionCount: distinct.length,
+          forwardedMentions: MAX_NOTIFICATION_MENTIONS,
+        });
+      }
+      payload.mentions = distinct.slice(0, MAX_NOTIFICATION_MENTIONS);
+    }
 
     await this.callActivityPods(payload);
   }
