@@ -35,7 +35,10 @@ done
 if ! compose exec -T friendica-db /bin/sh -lc \
   "MYSQL_PWD=\"\$MARIADB_PASSWORD\" mariadb --batch --skip-column-names -u friendica friendica -e \"select 1 from user where nickname='${USERNAME}' limit 1;\"" | grep -qx 1; then
   # Supplying a newline answers only the documented optional avatar prompt.
-  printf '\n' | compose exec -T friendica-app php bin/console.php user add \
+  # Run as the web server user: `user add` renders mail templates, and Smarty
+  # compiled directories created by root stop Apache (www-data) from
+  # rendering any page that shares them.
+  printf '\n' | compose exec -T -u www-data friendica-app php bin/console.php user add \
     "Interop Federation" "${USERNAME}" "interop@friendi.ca" en
 fi
 
@@ -73,6 +76,15 @@ compose exec -T friendica-db /bin/sh -lc \
 # print receiver, signature and worker decisions when the fixture fails.
 compose exec -T friendica-app sh -c \
   'touch /var/www/html/friendica.log && chown www-data:www-data /var/www/html/friendica.log'
+
+# Friendica resolves the type of its own local profile (the object of an
+# inbound Follow) by fetching it over HTTPS, and first checks that its own
+# host answers on "/". That page is rendered with Smarty; if any compiled
+# template directory is not writable by www-data, "/" returns 503, Friendica
+# marks its own host unreachable, cannot tell that the Follow targets a
+# Person, and drops the Follow without storing a contact. Make sure the
+# template cache belongs to the web server user.
+compose exec -T friendica-app chown -R www-data:www-data /var/www/html/view/smarty3
 # The installer stores system.debugging=false in the database, which the web
 # requests (where inbox handling happens) read instead of the environment.
 compose exec -T -u www-data friendica-app php bin/console.php config system debugging 1
