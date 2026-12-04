@@ -299,7 +299,7 @@ describe('sessions for a still-external binding are refused', () => {
     const tokens = tokenService();
     const verifier: AtPasswordVerifier = { verify: vi.fn() };
     const service = new DefaultAtSessionService(resolver, verifier, tokens);
-    await expectXrpcError(service.refreshSession('refresh.jwt'), 400, 'InvalidRequest', LINKED_MESSAGE);
+    await expectXrpcError(service.refreshSession('refresh.jwt'), 400, 'ExpiredToken', LINKED_MESSAGE);
     expect(tokens.revokeRefreshToken).toHaveBeenCalledWith('refresh-jti');
     expect(tokens.rotateRefreshSession).not.toHaveBeenCalled();
   });

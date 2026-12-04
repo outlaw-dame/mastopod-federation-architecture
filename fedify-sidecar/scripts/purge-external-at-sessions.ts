@@ -55,6 +55,8 @@ async function main(): Promise<void> {
   const redisUrl = process.env["REDIS_URL"] ?? "redis://localhost:6379";
   const count = scanCount();
   const redis = new Redis(redisUrl, { lazyConnect: true, maxRetriesPerRequest: 3 });
+  // Report connection failures once through the normal error path instead of ioredis' unhandled-error log.
+  redis.on('error', () => {});
 
   let matched = 0;
   let deleted = 0;

@@ -111,6 +111,7 @@ import {
 } from "./at-adapter/ingress/AtExternalIngestionPolicy.js";
 import { RedisExternalAtModeGate } from "./at-adapter/ingress/RedisExternalAtModeGate.js";
 import { isExternalAtprotoBinding } from "./at-adapter/identity/ExternalAccountMode.js";
+import { XrpcErrors } from "./at-adapter/xrpc/middleware/XrpcErrorMapper.js";
 import { ExternalAtIngestionFence } from "./at-adapter/ingress/ExternalAtIngestionFence.js";
 import { DefaultAtRepoDiffBuilder } from "./at-adapter/repo/AtRepoDiffBuilder.js";
 // AT adapter — auth / session
@@ -3637,7 +3638,13 @@ async function main() {
           carExporter,
           blobStore,
           blobLifecycle,
-          accountStatus: async (did: string) => (await identityRepo?.getByAtprotoDid(did))?.status ?? null,
+          accountStatus: async (did: string) => {
+            const binding = await identityRepo?.getByAtprotoDid(did);
+            // A binding still pointing at an outside PDS (retired linking, not yet
+            // detached) is not hosted here: answer as for any unknown repo.
+            if (binding && isExternalAtprotoBinding(binding)) throw XrpcErrors.repoNotFound(did);
+            return binding?.status ?? null;
+          },
           uploadBlobMaxBytes: Number(process.env["AT_BLOB_UPLOAD_MAX_BYTES"]) || 100 * 1024 * 1024,
           rejectLocationMetadata: process.env["AT_BLOB_REJECT_LOCATION_METADATA"] !== "false",
           handleResolutionReader,

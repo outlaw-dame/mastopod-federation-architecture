@@ -102,7 +102,7 @@ export class DefaultAtSessionService implements AtSessionService {
     if (isExternalAtprotoBinding(account)) {
       // A session left over from the retired linking flow: end it.
       await this.safeRevokeRefreshToken(existing.tokenId);
-      throw XrpcErrors.linkedAccountUnsupported();
+      throw XrpcErrors.linkedAccountSessionEnded();
     }
 
     const local = await this.rotateLocalSession(refreshJwt);
