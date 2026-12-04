@@ -6,6 +6,7 @@ export type AtRepoCollection =
   | 'site.standard.document'
   | 'app.bsky.graph.follow'
   | 'app.bsky.graph.block'
+  | 'app.bsky.graph.listblock'
   | 'app.bsky.feed.like'
   | 'app.bsky.feed.repost'
   | 'org.activitypods.emojiReaction';
@@ -68,7 +69,7 @@ export interface AtCommitV1 {
 export interface AtEgressV1 {
   did: string;
   canonicalAccountId: string;
-  kind: 'profile' | 'post' | 'article' | 'follow' | 'block' | 'like' | 'repost' | 'emojiReaction';
+  kind: 'profile' | 'post' | 'article' | 'follow' | 'block' | 'listblock' | 'like' | 'repost' | 'emojiReaction';
   canonicalRefId: string;
   atUri?: string;
   cid?: string;

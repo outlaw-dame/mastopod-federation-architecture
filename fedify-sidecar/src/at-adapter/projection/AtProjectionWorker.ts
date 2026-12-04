@@ -73,6 +73,8 @@ export interface CorePostDeletedV1 {
 import {
   CoreBlockCreatedV1,
   CoreBlockDeletedV1,
+  CoreListBlockCreatedV1,
+  CoreListBlockDeletedV1,
   CoreEmojiReactionCreatedV1,
   CoreEmojiReactionDeletedV1,
   CoreFollowCreatedV1,
@@ -88,6 +90,7 @@ import { AtTargetAliasResolver } from '../repo/AtTargetAliasResolver.js';
 import { FollowRecordSerializer } from './serializers/FollowRecordSerializer.js';
 import {
   DefaultBlockRecordSerializer,
+  DefaultListBlockRecordSerializer,
   type BlockRecordSerializer,
 } from './serializers/BlockRecordSerializer.js';
 import { LikeRecordSerializer } from './serializers/LikeRecordSerializer.js';
@@ -105,6 +108,8 @@ export interface AtProjectionWorker {
   onFollowDeleted(event: CoreFollowDeletedV1): Promise<void>;
   onBlockCreated(event: CoreBlockCreatedV1): Promise<void>;
   onBlockDeleted(event: CoreBlockDeletedV1): Promise<void>;
+  onListBlockCreated(event: CoreListBlockCreatedV1): Promise<void>;
+  onListBlockDeleted(event: CoreListBlockDeletedV1): Promise<void>;
   onLikeCreated(event: CoreLikeCreatedV1): Promise<void>;
   onLikeDeleted(event: CoreLikeDeletedV1): Promise<void>;
   onRepostCreated(event: CoreRepostCreatedV1): Promise<void>;
@@ -150,6 +155,7 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
   private readonly articleTeaserSerializer: ArticleTeaserRecordSerializer;
   private readonly emojiReactionSerializer: EmojiReactionRecordSerializer;
   private readonly blockSerializer: BlockRecordSerializer;
+  private readonly listBlockSerializer = new DefaultListBlockRecordSerializer();
 
   private async getOrCreateRepoState(did: string): Promise<any | null> {
     const existing = await this.repoRegistry.getRepoState(did);
@@ -702,6 +708,93 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     await this.aliasStore.markDeleted(event.canonicalBlockId, event.deletedAt);
   }
 
+  /**
+   * app.bsky.graph.listblock in the subscriber's own repo: every member of
+   * the named moderation list is blocked by the subscriber (the list owner
+   * excepted). Like a block, it leaves follows as they are.
+   */
+  async onListBlockCreated(event: CoreListBlockCreatedV1): Promise<void> {
+    const binding = await this.identityRepo.getByCanonicalAccountId(event.subscriber.id);
+    if (!binding?.atprotoDid) return;
+
+    const decision = this.policy.canProjectSocialAction(binding);
+    if (!decision.allowed) return;
+
+    const repoState = await this.getOrCreateRepoState(binding.atprotoDid);
+    if (!repoState) return;
+
+    const record = this.listBlockSerializer.serialize({ listBlock: event.listBlock });
+    const collection = 'app.bsky.graph.listblock';
+    const rkey = this.getRequestedRkey(event.atRecord, collection)
+      ?? this.rkeyService.postRkey(event.listBlock.createdAt);
+
+    const op: AtSocialRepoOpV1 = {
+      did: binding.atprotoDid,
+      canonicalAccountId: binding.canonicalAccountId,
+      opId: `op-${Date.now()}`,
+      opType: 'create',
+      collection,
+      rkey,
+      canonicalRefId: event.listBlock.id,
+      record,
+      ...(event.bridge ? { bridge: event.bridge } : {}),
+      emittedAt: new Date().toISOString(),
+    };
+
+    await this.eventPublisher.publish('at.repo.op.v1', op as any);
+    const commitResult = await this.commitBuilder.buildCommit(repoState, [op as any]);
+
+    await this.aliasStore.put({
+      canonicalRefId: event.listBlock.id,
+      canonicalType: 'listblock',
+      did: binding.atprotoDid,
+      collection,
+      rkey,
+      atUri: `at://${binding.atprotoDid}/${collection}/${rkey}`,
+      subjectUri: event.listBlock.listUri,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    await this.persistAndUpdateRepoState(repoState, commitResult);
+  }
+
+  async onListBlockDeleted(event: CoreListBlockDeletedV1): Promise<void> {
+    const binding = await this.identityRepo.getByCanonicalAccountId(event.subscriberCanonicalId);
+    if (!binding?.atprotoDid) return;
+
+    const repoState = await this.getOrCreateRepoState(binding.atprotoDid);
+    if (!repoState) return;
+
+    const alias = await this.ensureAliasForLocator(
+      event.canonicalListBlockId,
+      'app.bsky.graph.listblock',
+      'listblock',
+      binding.atprotoDid,
+      event.atRecord,
+    );
+    if (!alias) return;
+
+    const op: AtSocialRepoOpV1 = {
+      did: binding.atprotoDid,
+      canonicalAccountId: binding.canonicalAccountId,
+      opId: `op-${Date.now()}`,
+      opType: 'delete',
+      collection: alias.collection as any,
+      rkey: alias.rkey,
+      canonicalRefId: event.canonicalListBlockId,
+      record: null,
+      ...(event.bridge ? { bridge: event.bridge } : {}),
+      emittedAt: new Date().toISOString(),
+    };
+
+    await this.eventPublisher.publish('at.repo.op.v1', op as any);
+    const commitResult = await this.commitBuilder.buildCommit(repoState, [op as any]);
+
+    await this.persistAndUpdateRepoState(repoState, commitResult);
+    await this.aliasStore.markDeleted(event.canonicalListBlockId, event.deletedAt);
+  }
+
   async onEmojiReactionCreated(event: CoreEmojiReactionCreatedV1): Promise<void> {
     const binding = await this.identityRepo.getByCanonicalAccountId(event.actor.id);
     if (!binding) return;
@@ -1006,6 +1099,8 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
         return 'follow';
       case 'app.bsky.graph.block':
         return 'block';
+      case 'app.bsky.graph.listblock':
+        return 'listblock';
       case 'app.bsky.feed.like':
         return 'like';
       case 'app.bsky.feed.repost':

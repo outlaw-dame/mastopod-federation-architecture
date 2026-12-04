@@ -1,15 +1,17 @@
 /**
- * Tells ActivityPods about a block record change that involves one of its
- * accounts: POST {ACTIVITYPODS_URL}/api/internal/atproto-blocks/notify with
+ * Tells ActivityPods about a block, block-list or preferences change that
+ * involves one of its accounts: POST {ACTIVITYPODS_URL}/api/internal/atproto-blocks/notify with
  * the internal bearer token (ACTIVITYPODS_TOKEN), like the other sidecar ->
  * ActivityPods internal calls.
  *
  * The Pod uses it to keep the owner's Settings "blocks" list in step with
- * their repo (a block made in an ATProto app) and to drop cached answers.
+ * their repo (a block or a block-list subscription made in an ATProto app),
+ * to drop cached answers (a moderation list's members changed) and to follow
+ * the owner's ATProto preferences (labelers).
  */
 
 import { isSecureOrTrustedInternalUrl } from '../../utils/internalAuthority.js';
-import type { AtBlockChangeEvent, AtBlockChangeNotifier } from './AtBlockRelationService.js';
+import type { AtBlockChangeNotifier, AtBlockNotice } from './AtBlockRelationService.js';
 
 export const AT_BLOCK_NOTIFY_PATH = '/api/internal/atproto-blocks/notify';
 
@@ -38,7 +40,7 @@ export class AtBlockPodNotifier implements AtBlockChangeNotifier {
     this.fetchImpl = config.fetchImpl ?? fetch;
   }
 
-  async notify(event: AtBlockChangeEvent): Promise<void> {
+  async notify(event: AtBlockNotice): Promise<void> {
     const response = await this.fetchImpl(this.endpointUrl, {
       method: 'POST',
       headers: {

@@ -7,6 +7,7 @@ import { InMemoryAtBlockRelationStore, RedisAtBlockRelationStore } from "../AtBl
 
 const TOKEN = "internal-secret";
 const OWNER = "https://pod.example/alice";
+const LIST = "at://did:plc:listowner/app.bsky.graph.list/3kmod";
 
 function app(overrides: { block?: any } = {}) {
   const server = Fastify();
@@ -15,6 +16,9 @@ function app(overrides: { block?: any } = {}) {
     unblock: vi.fn().mockResolvedValue({ deleted: 1, subjectDid: "did:plc:bob" }),
     list: vi.fn().mockResolvedValue({ did: "did:plc:alice", blocks: [], removed: [] }),
     describeSubject: vi.fn().mockResolvedValue({ did: "did:plc:bob", handle: "bob.example.com", alsoKnownAs: [] }),
+    subscribeList: vi.fn().mockResolvedValue({ created: true, listUri: LIST, uri: "at://y", rkey: "3l", name: "Spam" }),
+    unsubscribeList: vi.fn().mockResolvedValue({ deleted: 1, listUri: LIST }),
+    listSubscriptions: vi.fn().mockResolvedValue({ did: "did:plc:alice", lists: [], removed: [] }),
   };
   const relations = {
     relationship: vi.fn(async (_a: string, b: string) => ({ blocking: b === "did:plc:bob", blockedBy: b === "did:plc:mallory" })),

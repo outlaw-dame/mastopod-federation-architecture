@@ -25,6 +25,10 @@
  *      check cannot run, the write goes through and a warning is logged.
  *      AT_BLOCK_ENFORCEMENT=false turns the refusal off.
  *
+ *   7. Block lists (app.bsky.graph.listblock): the subject must be the at://
+ *      URI of an app.bsky.graph.list with a DID authority. Every member of
+ *      that list is then blocked by the caller (see AtBlockRelationService).
+ *
  * This gate is intentionally deny-by-default: any mutation that does not
  * match an explicit ACCEPT path is rejected with WriteNotAllowed.
  */
@@ -40,6 +44,7 @@ import type {
 import { SUPPORTED_COLLECTIONS as ALLOWED } from './AtWriteTypes.js';
 import type { AtSessionContext } from '../auth/AtSessionTypes.js';
 import { isValidDid } from '../identity/HandleResolutionReader.js';
+import { isListUri } from '../blocks/AtBlockListUris.js';
 import type { AtBlockLogger, AtBlockRelationship } from '../blocks/AtBlockRelationService.js';
 import { isAtBlockEnforcementEnabled } from '../blocks/AtBlockRelationService.js';
 import { blockRefusalMessage, extractInteractionTargets } from '../blocks/AtBlockInteractionTargets.js';
@@ -145,6 +150,20 @@ export class DefaultAtWritePolicyGate implements AtWritePolicyGate {
         );
       }
       return (await this.checkBlockedInteraction(mutation, binding.atprotoDid)) ?? ACCEPT;
+    }
+
+    // ------------------------------------------------------------------
+    // Rule 7: block lists — the at:// URI of an app.bsky.graph.list
+    // ------------------------------------------------------------------
+    if (mutation.mutationType === 'listblock_create') {
+      const subject = typeof mutation.payload['subject'] === 'string' ? mutation.payload['subject'].trim() : '';
+      if (!isListUri(subject)) {
+        return reject(
+          'InvalidRequest',
+          'app.bsky.graph.listblock subject must be the at:// URI of an app.bsky.graph.list (DID authority)'
+        );
+      }
+      return ACCEPT;
     }
 
     // ------------------------------------------------------------------
@@ -257,6 +276,7 @@ function _isDeleteMutation(t: CanonicalMutationEnvelope['mutationType']): boolea
     t === 'post_delete'   ||
     t === 'follow_delete' ||
     t === 'block_delete'  ||
+    t === 'listblock_delete' ||
     t === 'like_delete'   ||
     t === 'emoji_reaction_delete' ||
     t === 'repost_delete'

@@ -22,6 +22,8 @@ import type { AtSessionContext } from '../auth/AtSessionTypes.js';
 import type { AtWriteGateway } from '../writes/AtWriteTypes.js';
 import { isValidDid, isValidHandle } from '../identity/HandleResolutionReader.js';
 import { AT_BLOCK_COLLECTION, isLocallyHostedBinding, type AtBlockRelationship } from './AtBlockRelationService.js';
+import { AT_LIST_COLLECTION, AT_LISTBLOCK_COLLECTION, isValidRkey, parseListUri } from './AtBlockListUris.js';
+import type { AtListMembership } from './AtListMembershipResolver.js';
 
 export class AtBlockWriteError extends Error {
   public constructor(
@@ -51,7 +53,37 @@ export interface AtBlockWriteServiceDeps {
   };
   relations: { relationship(firstDid: string, secondDid: string): Promise<AtBlockRelationship> };
   identityResolver?: AtBlockIdentityResolver;
+  /** Moderation lists (purpose check on subscribe, names in the listing); needed for block lists. */
+  lists?: {
+    resolve(listUri: string, options?: { fresh?: boolean }): Promise<AtListMembership | null>;
+    cached(listUri: string): AtListMembership | null;
+  };
+  /** Our accounts' current block-list subscriptions (records written by ATProto apps included). */
+  listSubscriptions?: { listsOf(subscriberDid: string): Promise<string[]> };
   now?: () => Date;
+}
+
+export interface AtListBlockWriteResult {
+  created: boolean;
+  listUri: string;
+  uri: string | null;
+  rkey: string | null;
+  name: string | null;
+}
+
+export interface AtListBlockListing {
+  did: string;
+  lists: Array<{
+    uri: string;
+    rkey: string;
+    listUri: string;
+    createdAt: string;
+    name: string | null;
+    memberCount: number | null;
+    complete: boolean | null;
+  }>;
+  /** Lists whose listblock records were all deleted, with the latest deletion time. */
+  removed: Array<{ listUri: string; deletedAt: string }>;
 }
 
 export interface AtBlockWriteResult {
@@ -71,6 +103,10 @@ export interface AtBlockListing {
 /** Same derivation as the protocol bridge's social records: stable per (owner, subject). */
 export function blockCanonicalRefId(ownerDid: string, subjectDid: string): string {
   return createHash('sha256').update(`block:${ownerDid}:${subjectDid}`).digest('hex');
+}
+
+export function listBlockCanonicalRefId(ownerDid: string, listUri: string): string {
+  return createHash('sha256').update(`listblock:${ownerDid}:${listUri}`).digest('hex');
 }
 
 export function blockRkey(canonicalRefId: string): string {
@@ -181,6 +217,157 @@ export class AtBlockWriteService {
   }
 
   /**
+   * Subscribe to a Bluesky moderation list: an app.bsky.graph.listblock record
+   * in the owner's repo, so every member of the list is blocked (the list
+   * owner excepted). Only a list whose purpose is app.bsky.graph.defs#modlist
+   * is accepted (a curation list blocks nobody). Idempotent.
+   */
+  async subscribeList(canonicalAccountId: string, list: string): Promise<AtListBlockWriteResult> {
+    const owner = await this.requireLocalOwner(canonicalAccountId);
+    const listUri = await this.resolveListUri(list);
+    const lists = this.requireLists();
+
+    const canonicalRefId = listBlockCanonicalRefId(owner.atprotoDid, listUri);
+    const existing = await this.deps.aliasStore.getByCanonicalRefId(canonicalRefId);
+    if (existing && !existing.deletedAt) {
+      return { created: false, listUri, uri: existing.atUri, rkey: existing.rkey, name: lists.cached(listUri)?.name ?? null };
+    }
+    // A record written by an ATProto app (another record key) already subscribes to this list.
+    if (this.deps.listSubscriptions && (await this.deps.listSubscriptions.listsOf(owner.atprotoDid)).includes(listUri)) {
+      return { created: false, listUri, uri: null, rkey: null, name: lists.cached(listUri)?.name ?? null };
+    }
+
+    const membership = await lists.resolve(listUri, { fresh: true });
+    if (!membership) {
+      throw new AtBlockWriteError(502, 'ListUnavailable', `Could not read the list ${listUri} from its owner's repo`);
+    }
+    if (!membership.exists) throw new AtBlockWriteError(404, 'ListNotFound', `There is no list at ${listUri}`);
+    if (!membership.isModlist) {
+      throw new AtBlockWriteError(
+        400,
+        'NotAModerationList',
+        `${listUri} is not a moderation list (purpose ${membership.purpose ?? 'unknown'}); only moderation lists can be blocked`,
+      );
+    }
+
+    const rkey = blockRkey(canonicalRefId);
+    const result = await this.deps.writeGateway.createRecord(
+      {
+        repo: owner.atprotoDid,
+        collection: AT_LISTBLOCK_COLLECTION,
+        rkey,
+        validate: true,
+        record: {
+          $type: AT_LISTBLOCK_COLLECTION,
+          subject: listUri,
+          createdAt: this.now().toISOString(),
+          _bridgeCanonicalRefId: canonicalRefId,
+        },
+      },
+      this.sessionFor(owner),
+    );
+    return { created: true, listUri, uri: result.uri, rkey, name: membership.name };
+  }
+
+  /** Leave a block list: every listblock record of the owner naming it is deleted. */
+  async unsubscribeList(canonicalAccountId: string, list: string): Promise<{ deleted: number; listUri: string }> {
+    const owner = await this.requireLocalOwner(canonicalAccountId);
+    const listUri = await this.resolveListUri(list);
+    const records = (await this.deps.aliasStore.listByDid(owner.atprotoDid)).filter(
+      (alias) =>
+        alias.collection === AT_LISTBLOCK_COLLECTION &&
+        alias.did === owner.atprotoDid &&
+        alias.subjectUri === listUri &&
+        !alias.deletedAt,
+    );
+    const auth = this.sessionFor(owner);
+    for (const alias of records) {
+      await this.deps.writeGateway.deleteRecord(
+        {
+          repo: owner.atprotoDid,
+          collection: AT_LISTBLOCK_COLLECTION,
+          rkey: alias.rkey,
+          bridgeCanonicalRefId: alias.canonicalRefId,
+        },
+        auth,
+      );
+    }
+    return { deleted: records.length, listUri };
+  }
+
+  async listSubscriptions(canonicalAccountId: string): Promise<AtListBlockListing> {
+    const owner = await this.requireLocalOwner(canonicalAccountId);
+    const aliases = (await this.deps.aliasStore.listByDid(owner.atprotoDid)).filter(
+      (alias) =>
+        alias.collection === AT_LISTBLOCK_COLLECTION &&
+        alias.did === owner.atprotoDid &&
+        parseListUri(alias.subjectUri) !== null,
+    );
+    const lists: AtListBlockListing['lists'] = [];
+    const active = new Set<string>();
+    const deletedAt = new Map<string, string>();
+    for (const alias of aliases) {
+      const listUri = parseListUri(alias.subjectUri)!.uri;
+      if (!alias.deletedAt) {
+        active.add(listUri);
+        const cached = this.deps.lists?.cached(listUri) ?? null;
+        lists.push({
+          uri: alias.atUri,
+          rkey: alias.rkey,
+          listUri,
+          createdAt: alias.createdAt,
+          name: cached?.name ?? null,
+          memberCount: cached ? cached.memberCounts.size : null,
+          complete: cached ? cached.complete : null,
+        });
+      } else if ((deletedAt.get(listUri) ?? '') < alias.deletedAt) {
+        deletedAt.set(listUri, alias.deletedAt);
+      }
+    }
+    const removed = [...deletedAt.entries()]
+      .filter(([listUri]) => !active.has(listUri))
+      .map(([listUri, at]) => ({ listUri, deletedAt: at }));
+    return { did: owner.atprotoDid, lists, removed };
+  }
+
+  /**
+   * The at:// URI (DID authority) of a list given as an at:// URI (a handle
+   * authority is resolved both ways) or a bsky.app list link
+   * (https://bsky.app/profile/<handle or DID>/lists/<rkey>).
+   */
+  async resolveListUri(input: unknown): Promise<string> {
+    const value = typeof input === 'string' ? input.trim() : '';
+    if (!value) throw new AtBlockWriteError(400, 'InvalidList', 'list is required');
+    let authority = '';
+    let rkey = '';
+    const atMatch = /^at:\/\/([^/?#\s]+)\/app\.bsky\.graph\.list\/([^/?#\s]+)$/u.exec(value);
+    const webMatch = /^https:\/\/bsky\.app\/profile\/([^/?#\s]+)\/lists\/([^/?#\s]+)\/?$/u.exec(value);
+    if (atMatch) [authority, rkey] = [atMatch[1] ?? '', atMatch[2] ?? ''];
+    else if (webMatch) {
+      try {
+        [authority, rkey] = [decodeURIComponent(webMatch[1] ?? ''), webMatch[2] ?? ''];
+      } catch {
+        throw new AtBlockWriteError(400, 'InvalidList', 'Invalid list link');
+      }
+    }
+    else {
+      throw new AtBlockWriteError(
+        400,
+        'InvalidList',
+        `Not a list: ${value.slice(0, 200)} (expected at://<did>/${AT_LIST_COLLECTION}/<rkey> or a bsky.app list link)`,
+      );
+    }
+    if (!isValidRkey(rkey)) throw new AtBlockWriteError(400, 'InvalidList', `Invalid list record key: ${rkey}`);
+    const ownerDid = await this.resolveSubjectDid(authority).catch((error: unknown) => {
+      if (error instanceof AtBlockWriteError && error.code === 'InvalidSubject') {
+        throw new AtBlockWriteError(400, 'InvalidList', `Invalid list owner: ${authority}`);
+      }
+      throw error;
+    });
+    return `at://${ownerDid}/${AT_LIST_COLLECTION}/${rkey}`;
+  }
+
+  /**
    * The DID, verified handle and alsoKnownAs of an account, for checking a
    * claimed link between an ATProto account and an ActivityPub actor.
    */
@@ -231,6 +418,13 @@ export class AtBlockWriteService {
       );
     }
     return did;
+  }
+
+  private requireLists(): NonNullable<AtBlockWriteServiceDeps['lists']> {
+    if (!this.deps.lists) {
+      throw new AtBlockWriteError(503, 'ListsUnavailable', 'Block lists are not configured');
+    }
+    return this.deps.lists;
   }
 
   private requireResolver(): AtBlockIdentityResolver {

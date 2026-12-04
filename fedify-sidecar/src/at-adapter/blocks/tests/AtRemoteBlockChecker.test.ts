@@ -1,0 +1,217 @@
+import { describe, expect, it, vi } from "vitest";
+import { HostRateLimiter } from "../AtBoundedCache.js";
+import { AtListMembershipResolver } from "../AtListMembershipResolver.js";
+import { AtRemoteBlockChecker } from "../AtRemoteBlockChecker.js";
+import { AtRemoteRepoError, HttpAtRemoteRepoReader } from "../AtRemoteRepoReader.js";
+import { FakeRemoteRepos, MODLIST } from "./fakeRemoteRepos.js";
+
+const ALICE = "did:plc:alice"; // ours
+const BOB = "did:plc:bob"; // ours
+const MALLORY = "did:plc:mallory"; // remote
+const LISTER = "did:plc:lister"; // remote, owns a moderation list
+
+function harness(options: { now?: () => number; enabled?: () => boolean; waitMs?: number; maxPages?: number } = {}) {
+  const repos = new FakeRemoteRepos();
+  const logger = { warn: vi.fn() };
+  const lists = new AtListMembershipResolver({ reader: repos, logger, ...(options.now ? { now: options.now } : {}) });
+  const checker = new AtRemoteBlockChecker({
+    reader: repos,
+    lists,
+    logger,
+    ...(options.now ? { now: options.now } : {}),
+    ...(options.enabled ? { enabled: options.enabled } : {}),
+    ...(options.waitMs !== undefined ? { waitMs: options.waitMs } : {}),
+    ...(options.maxPages ? { maxPages: options.maxPages } : {}),
+  });
+  return { repos, checker, lists, logger };
+}
+
+describe("AtRemoteBlockChecker (blocks read from the remote account's own repo)", () => {
+  it("finds a block record naming our account", async () => {
+    const { repos, checker } = harness();
+    repos.put(MALLORY, "app.bsky.graph.block", "b1", { subject: ALICE, createdAt: "x" });
+    repos.put(MALLORY, "app.bsky.graph.block", "b2", { subject: "did:plc:someone", createdAt: "x" });
+    repos.put(MALLORY, "app.bsky.graph.block", "b3", { subject: "did:plc:other", createdAt: "x" });
+    expect(await checker.blocks(MALLORY, ALICE)).toBe(true);
+    expect(await checker.blocks(MALLORY, BOB)).toBe(false);
+  });
+
+  it("finds our account on a moderation list the remote account subscribes to (not the list owner)", async () => {
+    const { repos, checker } = harness();
+    const list = repos.addList(LISTER, "mod", MODLIST);
+    repos.addListItem(LISTER, "i1", list, ALICE);
+    repos.addListItem(LISTER, "i2", list, LISTER);
+    repos.put(MALLORY, "app.bsky.graph.listblock", "lb1", { subject: list, createdAt: "x" });
+    expect(await checker.blocks(MALLORY, ALICE)).toBe(true);
+    expect(await checker.blocks(MALLORY, BOB)).toBe(false);
+    expect(await checker.blocks(MALLORY, LISTER)).toBe(false);
+  });
+
+  it("caches per remote DID: a second check reads nothing", async () => {
+    const { repos, checker } = harness();
+    repos.put(MALLORY, "app.bsky.graph.block", "b1", { subject: ALICE, createdAt: "x" });
+    await checker.blocks(MALLORY, ALICE);
+    const reads = repos.listRecords.mock.calls.length;
+    expect(await checker.blocks(MALLORY, BOB)).toBe(false);
+    expect(repos.listRecords.mock.calls.length).toBe(reads);
+  });
+
+  it("concurrent checks share one read (single flight)", async () => {
+    const { repos, checker } = harness();
+    await Promise.all([checker.blocks(MALLORY, ALICE), checker.blocks(MALLORY, BOB), checker.blocks(MALLORY, ALICE)]);
+    expect(repos.listRecords.mock.calls.filter(([, collection]) => collection === "app.bsky.graph.block")).toHaveLength(1);
+  });
+
+  it("fails open: an unreadable repo answers unknown, cached only briefly (negative cache)", async () => {
+    let now = 10_000_000;
+    const { repos, checker, logger } = harness({ now: () => now });
+    repos.failing.add(MALLORY);
+    expect(await checker.blocks(MALLORY, ALICE)).toBeNull();
+    expect(await checker.blocks(MALLORY, ALICE)).toBeNull();
+    expect(repos.listRecords).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "[at-blocks] could not read the blocks of a remote account; treating as unknown",
+      expect.objectContaining({ did: MALLORY }),
+    );
+    // Never "not blocked" for long: after the failure TTL the repo is read again.
+    now += 61_000;
+    repos.failing.delete(MALLORY);
+    repos.put(MALLORY, "app.bsky.graph.block", "b1", { subject: ALICE, createdAt: "x" });
+    expect(await checker.blocks(MALLORY, ALICE)).toBe(true);
+  });
+
+  it("a partial read: a record found blocks, nothing found is unknown", async () => {
+    const { repos, checker } = harness({ maxPages: 1 });
+    repos.put(MALLORY, "app.bsky.graph.block", "b1", { subject: ALICE, createdAt: "x" });
+    repos.put(MALLORY, "app.bsky.graph.block", "b2", { subject: "did:plc:x", createdAt: "x" });
+    repos.put(MALLORY, "app.bsky.graph.block", "b3", { subject: BOB, createdAt: "x" }); // page 2, unread
+    expect(await checker.blocks(MALLORY, ALICE)).toBe(true);
+    expect(await checker.blocks(MALLORY, BOB)).toBeNull();
+  });
+
+  it("an unknown list membership makes the answer unknown, not 'not blocked'", async () => {
+    const { repos, checker } = harness();
+    const list = repos.addList(LISTER, "mod", MODLIST);
+    repos.put(MALLORY, "app.bsky.graph.listblock", "lb1", { subject: list, createdAt: "x" });
+    repos.failing.add(LISTER);
+    expect(await checker.blocks(MALLORY, ALICE)).toBeNull();
+  });
+
+  it("verified firehose commits keep the cached copy in step", async () => {
+    const { repos, checker } = harness();
+    await checker.blocks(MALLORY, ALICE);
+    checker.applyCommit({ repoDid: MALLORY, operation: "create", collection: "app.bsky.graph.block", rkey: "b9", record: { subject: ALICE } });
+    expect(await checker.blocks(MALLORY, ALICE)).toBe(true);
+    checker.applyCommit({ repoDid: MALLORY, operation: "delete", collection: "app.bsky.graph.block", rkey: "b9" });
+    expect(await checker.blocks(MALLORY, ALICE)).toBe(false);
+    expect(repos.listRecords.mock.calls.filter(([, collection]) => collection === "app.bsky.graph.block")).toHaveLength(1);
+  });
+
+  it("does not make a caller wait past its deadline; the read goes on and fills the cache", async () => {
+    const { repos, checker } = harness({ waitMs: 5 });
+    repos.put(MALLORY, "app.bsky.graph.block", "b1", { subject: ALICE, createdAt: "x" });
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const original = repos.listRecords.getMockImplementation()!;
+    repos.listRecords.mockImplementation(async (...args) => {
+      await gate;
+      return original(...args);
+    });
+    expect(await checker.blocks(MALLORY, ALICE)).toBeNull();
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(await checker.blocks(MALLORY, ALICE)).toBe(true);
+  });
+
+  it("AT_BLOCK_REMOTE_CHECK=false: no remote reads at all", async () => {
+    const { repos, checker } = harness({ enabled: () => false });
+    expect(await checker.blocks(MALLORY, ALICE)).toBeNull();
+    expect(repos.listRecords).not.toHaveBeenCalled();
+  });
+});
+
+describe("HttpAtRemoteRepoReader (hardened reads of another PDS)", () => {
+  const pds = "https://pds.example.com";
+
+  function reader(options: { fetchJson?: any; endpoint?: string | null; rateLimiter?: HostRateLimiter; maxInFlight?: number } = {}) {
+    const fetchJson = options.fetchJson ?? vi.fn(async () => ({ status: 200, body: { records: [] } }));
+    return {
+      fetchJson,
+      reader: new HttpAtRemoteRepoReader({
+        resolvePdsEndpoint: vi.fn(async () => (options.endpoint === undefined ? pds : options.endpoint)),
+        fetchJson,
+        ...(options.rateLimiter ? { rateLimiter: options.rateLimiter } : {}),
+        ...(options.maxInFlight ? { maxInFlight: options.maxInFlight } : {}),
+      }),
+    };
+  }
+
+  it("asks the PDS named by the DID document, over https, and keeps only records of that repo and collection", async () => {
+    const fetchJson = vi.fn(async () => ({
+      status: 200,
+      body: {
+        records: [
+          { uri: `at://${MALLORY}/app.bsky.graph.block/b1`, cid: "c1", value: { subject: ALICE } },
+          { uri: `at://did:plc:else/app.bsky.graph.block/b2`, cid: "c2", value: { subject: BOB } },
+          { uri: `at://${MALLORY}/app.bsky.feed.post/p1`, cid: "c3", value: { text: "x" } },
+          { uri: `at://${MALLORY}/app.bsky.graph.block/b3`, value: "not an object" },
+        ],
+        cursor: "next",
+      },
+    }));
+    const { reader: r } = reader({ fetchJson });
+    const page = await r.listRecords(MALLORY, "app.bsky.graph.block", { limit: 500 });
+    expect(page).toEqual({
+      records: [{ uri: `at://${MALLORY}/app.bsky.graph.block/b1`, rkey: "b1", cid: "c1", value: { subject: ALICE } }],
+      cursor: "next",
+    });
+    const url = (fetchJson.mock.calls[0] as any)[0] as URL;
+    expect(url.origin).toBe(pds);
+    expect(url.pathname).toBe("/xrpc/com.atproto.repo.listRecords");
+    expect(url.searchParams.get("limit")).toBe("100");
+  });
+
+  it("refuses a PDS that is not https, or a DID document without a PDS", async () => {
+    await expect(reader({ endpoint: "http://pds.example.com" }).reader.listRecords(MALLORY, "app.bsky.graph.block"))
+      .rejects.toMatchObject({ code: "unresolvable" });
+    await expect(reader({ endpoint: null }).reader.listRecords(MALLORY, "app.bsky.graph.block"))
+      .rejects.toMatchObject({ code: "unresolvable" });
+  });
+
+  it("stops on a cursor that does not move, and reads a missing record as null", async () => {
+    const fetchJson = vi.fn(async (url: URL) =>
+      url.pathname.endsWith("getRecord")
+        ? { status: 400, body: { error: "RecordNotFound" } }
+        : { status: 200, body: { records: [], cursor: "same" } },
+    );
+    const { reader: r } = reader({ fetchJson });
+    expect((await r.listRecords(MALLORY, "app.bsky.graph.block", { cursor: "same" })).cursor).toBeNull();
+    expect(await r.getRecord(MALLORY, "app.bsky.graph.list", "mod")).toBeNull();
+  });
+
+  it("rate-limits per PDS host and caps requests in flight", async () => {
+    const limiter = new HostRateLimiter({ capacity: 2, refillPerSecond: 0.0001 });
+    const { reader: r } = reader({ rateLimiter: limiter });
+    await r.listRecords(MALLORY, "app.bsky.graph.block");
+    await r.listRecords(MALLORY, "app.bsky.graph.block");
+    await expect(r.listRecords(MALLORY, "app.bsky.graph.block")).rejects.toMatchObject({ code: "rate_limited" });
+
+    let release: () => void = () => undefined;
+    const slow = vi.fn(() => new Promise<any>((resolve) => {
+      release = () => resolve({ status: 200, body: { records: [] } });
+    }));
+    const capped = reader({ fetchJson: slow, maxInFlight: 1 }).reader;
+    const first = capped.listRecords(MALLORY, "app.bsky.graph.block");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await expect(capped.listRecords(MALLORY, "app.bsky.graph.block")).rejects.toBeInstanceOf(AtRemoteRepoError);
+    release();
+    await first;
+  });
+
+  it("an error status is a failure, never an empty answer", async () => {
+    const { reader: r } = reader({ fetchJson: vi.fn(async () => ({ status: 502, body: null })) });
+    await expect(r.listRecords(MALLORY, "app.bsky.graph.block")).rejects.toMatchObject({ code: "unavailable" });
+  });
+});

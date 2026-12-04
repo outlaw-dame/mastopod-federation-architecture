@@ -183,6 +183,13 @@ import { RedisAtBlockRelationStore } from "./at-adapter/blocks/AtBlockRelationSt
 import { AtBlockWriteService } from "./at-adapter/blocks/AtBlockWriteService.js";
 import { AtBlockPodNotifier } from "./at-adapter/blocks/AtBlockPodNotifier.js";
 import { registerAtBlockInternalRoutes } from "./at-adapter/blocks/AtBlockInternalRoutes.js";
+import { RedisAtListBlockSubscriptionStore } from "./at-adapter/blocks/AtListBlockSubscriptionStore.js";
+import { AtListMembershipResolver } from "./at-adapter/blocks/AtListMembershipResolver.js";
+import { AtRemoteBlockChecker } from "./at-adapter/blocks/AtRemoteBlockChecker.js";
+import { HttpAtRemoteRepoReader } from "./at-adapter/blocks/AtRemoteRepoReader.js";
+import { AtActorPreferencesService, RedisAtActorPreferencesStore } from "./at-adapter/blocks/AtActorPreferencesService.js";
+import { AtMuteService, HttpAtPodMuteClient } from "./at-adapter/blocks/AtMuteService.js";
+import { AtPrivateStateXrpc } from "./at-adapter/blocks/AtPrivateStateXrpc.js";
 import { ProductionAtCommitVerifier } from "./at-adapter/ingress/ProductionAtCommitVerifier.js";
 import { normalizeActivityPubNoteLinkPreviewMode } from "./protocol-bridge/projectors/activitypub/ActivityPubProjectionPolicy.js";
 import {
@@ -3333,12 +3340,49 @@ async function main() {
             );
           }
         }
+        // Block lists (app.bsky.graph.listblock) and blocks of remote accounts read from their own repos:
+        // no AppView, the list owner's / blocker's PDS from its DID document, https only, through the shared
+        // egress policy, bounded and cached. AT_BLOCK_REMOTE_CHECK=false stops the lazy remote-repo reads.
+        const atRemoteRepoReader = new HttpAtRemoteRepoReader({
+          resolvePdsEndpoint: async (did: string) =>
+            (await observedAtIdentityResolver.resolveDocument(did)).pdsEndpoint,
+        });
+        const atListSubscriptions = new RedisAtListBlockSubscriptionStore(atRedis);
+        let onListMembershipChange: (change: import("./at-adapter/blocks/AtListMembershipResolver.js").AtListMembershipChange) => Promise<void> =
+          async () => undefined;
+        const atListMembership = new AtListMembershipResolver({
+          reader: atRemoteRepoReader,
+          onChange: (change) => onListMembershipChange(change),
+          logger: atBlockLogger,
+        });
+        const atRemoteBlockChecker = new AtRemoteBlockChecker({
+          reader: atRemoteRepoReader,
+          lists: atListMembership,
+          logger: atBlockLogger,
+        });
         const atBlockRelations = new AtBlockRelationService({
           store: new RedisAtBlockRelationStore(atRedis),
+          listSubscriptions: atListSubscriptions,
+          lists: atListMembership,
+          remoteChecker: atRemoteBlockChecker,
           identityRepo,
           ...(atBlockNotifier ? { notifier: atBlockNotifier } : {}),
           logger: atBlockLogger,
         });
+        onListMembershipChange = (change) => atBlockRelations.handleListMembershipChange(change);
+        // Keep the lists our accounts subscribe to fresh (the TTL is 15 minutes).
+        const atListRefreshTimer = setInterval(() => {
+          void atListSubscriptions
+            .allLists()
+            .then((lists) => atListMembership.refresh(lists))
+            .catch((error: unknown) => {
+              logger.warn(
+                { error: error instanceof Error ? error.message : String(error) },
+                "ATProto block-list refresh failed",
+              );
+            });
+        }, Math.max(60_000, Number(process.env["AT_BLOCK_LIST_REFRESH_MS"]) || 10 * 60_000));
+        atListRefreshTimer.unref?.();
         void aliasStore
           .listActive()
           .then((aliases) => atBlockRelations.backfillFromAliases(aliases))
@@ -3372,17 +3416,60 @@ async function main() {
           identityBindingSyncService,
           logger,
         });
+        const atBlockWriteService = new AtBlockWriteService({
+          writeGateway,
+          identityRepo,
+          aliasStore,
+          relations: atBlockRelations,
+          identityResolver: observedAtIdentityResolver,
+          lists: atListMembership,
+          listSubscriptions: atListSubscriptions,
+        });
+        // Preferences (app.bsky.actor.get/putPreferences) are kept here, privately, per hosted account.
+        const atPreferencesService = new AtActorPreferencesService({
+          store: new RedisAtActorPreferencesStore(atRedis),
+          identityRepo,
+          ...(atBlockNotifier ? { notifier: atBlockNotifier } : {}),
+          logger: atBlockLogger,
+        });
+        // Mutes (app.bsky.graph.muteActor & co.) are the owner's private Settings mutes at ActivityPods.
+        let atPodMuteClient: HttpAtPodMuteClient | undefined;
+        if (process.env["ACTIVITYPODS_URL"] && process.env["ACTIVITYPODS_TOKEN"]) {
+          try {
+            atPodMuteClient = new HttpAtPodMuteClient({
+              activityPodsBaseUrl: process.env["ACTIVITYPODS_URL"],
+              bearerToken: process.env["ACTIVITYPODS_TOKEN"],
+            });
+          } catch (error) {
+            logger.warn(
+              { error: error instanceof Error ? error.message : String(error) },
+              "ATProto mutes are off (no usable ActivityPods internal endpoint)",
+            );
+          }
+        }
+        const atPrivateStateXrpc = new AtPrivateStateXrpc({
+          preferences: atPreferencesService,
+          ...(atPodMuteClient
+            ? {
+                mutes: new AtMuteService({
+                  pod: atPodMuteClient,
+                  identityRepo,
+                  resolveActor: (actor) => atBlockWriteService.resolveSubjectDid(actor),
+                  handleOf: async (did) => {
+                    const handle = (await observedAtIdentityResolver.resolveDocument(did)).handle;
+                    return handle && handle !== "handle.invalid" ? handle : null;
+                  },
+                }),
+              }
+            : {}),
+          logger: atBlockLogger,
+        });
         registerAtBlockInternalRoutes(app, {
           bearerToken: process.env["ACTIVITYPODS_TOKEN"] || "",
-          writeService: new AtBlockWriteService({
-            writeGateway,
-            identityRepo,
-            aliasStore,
-            relations: atBlockRelations,
-            identityResolver: observedAtIdentityResolver,
-          }),
+          writeService: atBlockWriteService,
           relations: atBlockRelations,
           identityRepo,
+          preferences: atPreferencesService,
           logger: atBlockLogger,
         });
 
@@ -3744,6 +3831,7 @@ async function main() {
           oauthTokenVerifier,
           capabilityGate,
           uploadBlobMaxBytes: Number(process.env["AT_BLOB_UPLOAD_MAX_BYTES"]) || 100 * 1024 * 1024,
+          ...(atPrivateStateXrpc ? { privateState: atPrivateStateXrpc } : {}),
         });
         // Account and blob takedowns for this PDS; disabled without a token.
         registerAtAdminSubjectStatusRoutes(app, {

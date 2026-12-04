@@ -14,10 +14,30 @@
  *   POST /api/internal/atproto/identity/describe     { subject }
  *        -> 200 { did, handle, alsoKnownAs }
  *
+ * Block lists (app.bsky.graph.listblock; `list` is an at:// list URI or a
+ * bsky.app list link; only moderation lists are accepted):
+ *   POST /api/internal/atproto/blocks/lists          { canonicalAccountId, list }
+ *        -> 200 { created, listUri, uri, rkey, name }
+ *   POST /api/internal/atproto/blocks/lists/remove   { canonicalAccountId, list }
+ *        -> 200 { deleted, listUri }
+ *   GET  /api/internal/atproto/blocks/lists?canonicalAccountId=
+ *        -> 200 { did, lists: [{ uri, rkey, listUri, createdAt, name, memberCount, complete }],
+ *                 removed: [{ listUri, deletedAt }] }
+ *
+ * Preferences of an account hosted here (app.bsky.actor.getPreferences state):
+ *   GET  /api/internal/atproto/preferences?canonicalAccountId=
+ *        -> 200 { did, preferences, labelers }
+ *   POST /api/internal/atproto/preferences/labelers  { canonicalAccountId, labelers: DID[] }
+ *        -> 200 { did, labelers, changed }   (other preferences are kept)
+ *
+ * relationships also carry blockingByList / blockedByList (the list URI) when
+ * a block list is what blocks.
+ *
  * `subject` is a DID or a handle (an at:// URI or a leading @ is accepted).
  * Errors: { error: <code>, message } with 400 InvalidRequest / InvalidSubject,
  * 404 AccountNotFound / SubjectNotFound, 409 ExternalAccount,
- * 403 AccountInactive, 502/503 IdentityUnavailable, 500 InternalServerError.
+ * 403 AccountInactive, 502/503 IdentityUnavailable, 400 InvalidList / NotAModerationList,
+ * 404 ListNotFound, 502 ListUnavailable, 500 InternalServerError.
  */
 
 import { timingSafeEqual } from 'node:crypto';
@@ -27,16 +47,23 @@ import { isValidDid } from '../identity/HandleResolutionReader.js';
 import type { AtBlockRelationship } from './AtBlockRelationService.js';
 import { AtBlockWriteError, type AtBlockWriteService } from './AtBlockWriteService.js';
 import { XrpcError } from '../xrpc/middleware/XrpcErrorMapper.js';
+import { AtPreferencesError, type AtActorPreferencesService } from './AtActorPreferencesService.js';
 
 export interface AtBlockInternalRoutesOptions {
   bearerToken: string;
-  writeService: Pick<AtBlockWriteService, 'block' | 'unblock' | 'list' | 'describeSubject'>;
+  writeService: Pick<
+    AtBlockWriteService,
+    'block' | 'unblock' | 'list' | 'describeSubject' | 'subscribeList' | 'unsubscribeList' | 'listSubscriptions'
+  >;
   relations: { relationship(firstDid: string, secondDid: string): Promise<AtBlockRelationship> };
   identityRepo: { getByCanonicalAccountId(id: string): Promise<IdentityBinding | null> };
+  /** Preferences of accounts hosted here; the preferences routes are registered only with it. */
+  preferences?: Pick<AtActorPreferencesService, 'getForAccount' | 'setLabelers'>;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
 }
 
 const MAX_RELATIONSHIP_DIDS = 100;
+const RELATIONSHIP_CONCURRENCY = 10;
 
 function bodyOf(req: FastifyRequest): Record<string, unknown> {
   if (typeof req.body === 'string') {
@@ -65,7 +92,7 @@ export function registerAtBlockInternalRoutes(app: FastifyInstance, options: AtB
   };
 
   const fail = (reply: FastifyReply, error: unknown) => {
-    if (error instanceof AtBlockWriteError) {
+    if (error instanceof AtBlockWriteError || error instanceof AtPreferencesError) {
       return reply.status(error.status).send({ error: error.code, message: error.message });
     }
     if (error instanceof XrpcError) {
@@ -124,13 +151,54 @@ export function registerAtBlockInternalRoutes(app: FastifyInstance, options: AtB
       return reply.status(404).send({ error: 'AccountNotFound', message: 'No ATProto account is bound to this account' });
     }
     const relationships: Record<string, AtBlockRelationship> = {};
-    for (const did of dids) {
-      relationships[did] = isValidDid(did)
-        ? await options.relations.relationship(binding.atprotoDid, did)
-        : { blocking: false, blockedBy: false };
+    // A few at a time: an answer may need a (bounded, cached) read of a remote repo.
+    for (let start = 0; start < dids.length; start += RELATIONSHIP_CONCURRENCY) {
+      const chunk = dids.slice(start, start + RELATIONSHIP_CONCURRENCY);
+      const answers = await Promise.all(
+        chunk.map((did) =>
+          isValidDid(did)
+            ? options.relations.relationship(binding.atprotoDid!, did)
+            : Promise.resolve({ blocking: false, blockedBy: false }),
+        ),
+      );
+      chunk.forEach((did, index) => {
+        relationships[did] = answers[index]!;
+      });
     }
     return reply.status(200).send({ did: binding.atprotoDid, relationships });
   }));
+
+  app.post('/api/internal/atproto/blocks/lists', guarded(async (req, reply) => {
+    const body = bodyOf(req);
+    const result = await options.writeService.subscribeList(stringField(body['canonicalAccountId']), stringField(body['list']));
+    return reply.status(200).send(result);
+  }));
+
+  app.post('/api/internal/atproto/blocks/lists/remove', guarded(async (req, reply) => {
+    const body = bodyOf(req);
+    const result = await options.writeService.unsubscribeList(stringField(body['canonicalAccountId']), stringField(body['list']));
+    return reply.status(200).send(result);
+  }));
+
+  app.get('/api/internal/atproto/blocks/lists', guarded(async (req, reply) => {
+    const query = (req.query && typeof req.query === 'object' ? req.query : {}) as Record<string, unknown>;
+    const result = await options.writeService.listSubscriptions(stringField(query['canonicalAccountId']));
+    return reply.status(200).send(result);
+  }));
+
+  if (options.preferences) {
+    const preferences = options.preferences;
+    app.get('/api/internal/atproto/preferences', guarded(async (req, reply) => {
+      const query = (req.query && typeof req.query === 'object' ? req.query : {}) as Record<string, unknown>;
+      return reply.status(200).send(await preferences.getForAccount(stringField(query['canonicalAccountId'])));
+    }));
+
+    app.post('/api/internal/atproto/preferences/labelers', guarded(async (req, reply) => {
+      const body = bodyOf(req);
+      const result = await preferences.setLabelers(stringField(body['canonicalAccountId']), body['labelers']);
+      return reply.status(200).send(result);
+    }));
+  }
 
   app.post('/api/internal/atproto/identity/describe', guarded(async (req, reply) => {
     const body = bodyOf(req);

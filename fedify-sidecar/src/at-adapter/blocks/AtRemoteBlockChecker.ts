@@ -1,0 +1,230 @@
+/**
+ * Blocks by accounts on other servers, without the outside firehose.
+ *
+ * A block is a public record in the blocker's own repo, so whether a remote
+ * account blocks one of ours can be read from its repo directly: its
+ * app.bsky.graph.block records (subject: DID) and its
+ * app.bsky.graph.listblock records (subject: a moderation list, whose members
+ * AtListMembershipResolver reads from the list owner's repo). No AppView.
+ *
+ * Checked lazily, when one of our accounts interacts with the remote account
+ * (write time) or the remote account's interaction reaches a Pod (inbound).
+ *
+ *  - Bounded: at most `maxPages` pages of 100 records per collection, and at
+ *    most `maxLists` subscribed lists looked into.
+ *  - Cached per remote DID: complete answers for `ttlMs`, partial ones for
+ *    `partialTtlMs`; failures for `failureTtlMs` (negative caching, so a dead
+ *    PDS is not asked again and again).
+ *  - Single-flight per DID; the reader rate-limits per PDS host.
+ *  - Fail open: a failure or an unread page means "unknown" (null), logged,
+ *    never "not blocked" cached for long. A record found is a block.
+ *  - The firehose, when on, stays the primary source: its verified commits of
+ *    block and listblock records update what is cached here (applyCommit).
+ *
+ * AT_BLOCK_REMOTE_CHECK=false turns the remote reads off (escape hatch).
+ */
+
+import { isValidDid } from '../identity/HandleResolutionReader.js';
+import { AT_LISTBLOCK_COLLECTION, parseListUri } from './AtBlockListUris.js';
+import { BoundedTtlCache, SingleFlight, withDeadline } from './AtBoundedCache.js';
+import type { AtListMembershipResolver } from './AtListMembershipResolver.js';
+import type { AtRemoteRepoReader } from './AtRemoteRepoReader.js';
+
+export const AT_BLOCK_REMOTE_CHECK_ENV = 'AT_BLOCK_REMOTE_CHECK';
+const BLOCK_COLLECTION = 'app.bsky.graph.block';
+
+export function isAtBlockRemoteCheckEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env[AT_BLOCK_REMOTE_CHECK_ENV] !== 'false';
+}
+
+interface RemoteRepoBlocks {
+  /** block record key -> subject DID */
+  blocks: Map<string, string>;
+  /** subject DID -> number of block records naming it */
+  subjects: Map<string, number>;
+  /** listblock record key -> list URI */
+  listBlocks: Map<string, string>;
+  complete: boolean;
+}
+
+type Cached = RemoteRepoBlocks | { failed: true };
+
+export interface AtRemoteBlockCheckerOptions {
+  reader: AtRemoteRepoReader;
+  lists: Pick<AtListMembershipResolver, 'isMember'>;
+  maxPages?: number;
+  maxLists?: number;
+  ttlMs?: number;
+  partialTtlMs?: number;
+  failureTtlMs?: number;
+  maxEntries?: number;
+  maxWeight?: number;
+  /** How long a caller waits for a read before answering "unknown" (the read goes on and fills the cache). */
+  waitMs?: number;
+  enabled?: () => boolean;
+  logger?: { warn(message: string, meta?: Record<string, unknown>): void };
+  now?: () => number;
+}
+
+export interface AtRemoteCommit {
+  repoDid: string;
+  operation: 'create' | 'update' | 'delete';
+  collection: string;
+  rkey: string;
+  record?: Record<string, unknown> | null;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function addSubject(entry: RemoteRepoBlocks, rkey: string, subject: string): void {
+  removeSubject(entry, rkey);
+  entry.blocks.set(rkey, subject);
+  entry.subjects.set(subject, (entry.subjects.get(subject) ?? 0) + 1);
+}
+
+function removeSubject(entry: RemoteRepoBlocks, rkey: string): void {
+  const subject = entry.blocks.get(rkey);
+  if (!subject) return;
+  entry.blocks.delete(rkey);
+  const count = (entry.subjects.get(subject) ?? 1) - 1;
+  if (count <= 0) entry.subjects.delete(subject);
+  else entry.subjects.set(subject, count);
+}
+
+export class AtRemoteBlockChecker {
+  private readonly cache: BoundedTtlCache<string, Cached>;
+  private readonly flights = new SingleFlight<string, Cached>();
+  private readonly maxPages: number;
+  private readonly maxLists: number;
+  private readonly ttlMs: number;
+  private readonly partialTtlMs: number;
+  private readonly failureTtlMs: number;
+  private readonly waitMs: number;
+  private readonly enabled: () => boolean;
+
+  public constructor(private readonly options: AtRemoteBlockCheckerOptions) {
+    this.maxPages = Math.min(Math.max(options.maxPages ?? 20, 1), 200);
+    this.maxLists = Math.min(Math.max(options.maxLists ?? 50, 0), 500);
+    this.ttlMs = options.ttlMs ?? 10 * 60_000;
+    this.partialTtlMs = options.partialTtlMs ?? 2 * 60_000;
+    this.failureTtlMs = options.failureTtlMs ?? 60_000;
+    this.waitMs = options.waitMs ?? 3_000;
+    this.enabled = options.enabled ?? (() => isAtBlockRemoteCheckEnabled());
+    this.cache = new BoundedTtlCache<string, Cached>({
+      maxEntries: options.maxEntries ?? 5_000,
+      maxWeight: options.maxWeight ?? 500_000,
+      weigh: (value) => ('failed' in value ? 1 : value.blocks.size + value.listBlocks.size + 1),
+      now: options.now,
+    });
+  }
+
+  /**
+   * Does the remote account `remoteDid` block `localDid` (by a block record or
+   * a subscribed moderation list naming it)? true / false, or null when it
+   * could not be established (the caller fails open).
+   */
+  async blocks(remoteDid: string, localDid: string, options: { waitMs?: number } = {}): Promise<boolean | null> {
+    if (!this.enabled() || !isValidDid(remoteDid) || !isValidDid(localDid) || remoteDid === localDid) return null;
+    const waitMs = options.waitMs ?? this.waitMs;
+    return withDeadline(this.check(remoteDid, localDid), waitMs, null);
+  }
+
+  /** Verified firehose commit of a block or listblock record in a remote repo: update the cached copy. */
+  applyCommit(commit: AtRemoteCommit): void {
+    if (commit.collection !== BLOCK_COLLECTION && commit.collection !== AT_LISTBLOCK_COLLECTION) return;
+    const cached = this.cache.peek(commit.repoDid);
+    if (!cached || 'failed' in cached) return;
+    const subject = typeof commit.record?.['subject'] === 'string' ? (commit.record['subject'] as string).trim() : '';
+    if (commit.collection === BLOCK_COLLECTION) {
+      if (commit.operation === 'delete' || !isValidDid(subject)) removeSubject(cached, commit.rkey);
+      else addSubject(cached, commit.rkey, subject);
+    } else if (commit.operation === 'delete' || !parseListUri(subject)) {
+      cached.listBlocks.delete(commit.rkey);
+    } else {
+      cached.listBlocks.set(commit.rkey, parseListUri(subject)!.uri);
+    }
+    this.cache.touchWeight(commit.repoDid);
+  }
+
+  invalidate(remoteDid: string): void {
+    this.cache.delete(remoteDid);
+  }
+
+  private async check(remoteDid: string, localDid: string): Promise<boolean | null> {
+    const repo = await this.load(remoteDid);
+    if ('failed' in repo) return null;
+    if (repo.subjects.has(localDid)) return true;
+
+    let unknown = !repo.complete;
+    const lists = [...new Set(repo.listBlocks.values())];
+    if (lists.length > this.maxLists) unknown = true;
+    for (const listUri of lists.slice(0, this.maxLists)) {
+      if (parseListUri(listUri)?.ownerDid === localDid) continue; // the list owner is not blocked by it
+      const membership = await this.options.lists.isMember(listUri, localDid).catch(() => ({ member: false, known: false }));
+      if (membership.member) return true;
+      if (!membership.known) unknown = true;
+    }
+    return unknown ? null : false;
+  }
+
+  private async load(remoteDid: string): Promise<Cached> {
+    const cached = this.cache.get(remoteDid);
+    if (cached) return cached;
+    return this.flights.run(remoteDid, () => this.fetch(remoteDid));
+  }
+
+  private async fetch(remoteDid: string): Promise<Cached> {
+    const entry: RemoteRepoBlocks = { blocks: new Map(), subjects: new Map(), listBlocks: new Map(), complete: true };
+    try {
+      const blocksComplete = await this.readCollection(remoteDid, BLOCK_COLLECTION, (rkey, value) => {
+        const subject = typeof value['subject'] === 'string' ? value['subject'].trim() : '';
+        if (isValidDid(subject)) addSubject(entry, rkey, subject);
+      });
+      const listsComplete = await this.readCollection(remoteDid, AT_LISTBLOCK_COLLECTION, (rkey, value) => {
+        const parsed = parseListUri(value['subject']);
+        if (parsed) entry.listBlocks.set(rkey, parsed.uri);
+      });
+      entry.complete = blocksComplete && listsComplete;
+    } catch (error) {
+      this.options.logger?.warn('[at-blocks] could not read the blocks of a remote account; treating as unknown', {
+        did: remoteDid,
+        error: errorMessage(error),
+      });
+      const failed = { failed: true } as const;
+      this.cache.set(remoteDid, failed, this.failureTtlMs);
+      return failed;
+    }
+    this.cache.set(remoteDid, entry, entry.complete ? this.ttlMs : this.partialTtlMs);
+    return entry;
+  }
+
+  /** Page a collection; true when every page was read. A failure on the first page throws. */
+  private async readCollection(
+    did: string,
+    collection: string,
+    onRecord: (rkey: string, value: Record<string, unknown>) => void,
+  ): Promise<boolean> {
+    let cursor: string | null = null;
+    for (let page = 0; page < this.maxPages; page += 1) {
+      let result;
+      try {
+        result = await this.options.reader.listRecords(did, collection, { cursor, limit: 100 });
+      } catch (error) {
+        if (page === 0) throw error;
+        this.options.logger?.warn('[at-blocks] remote blocks read only in part', {
+          did,
+          collection,
+          pages: page,
+          error: errorMessage(error),
+        });
+        return false;
+      }
+      for (const record of result.records) onRecord(record.rkey, record.value);
+      cursor = result.cursor;
+      if (!cursor) return true;
+    }
+    return false;
+  }
+}

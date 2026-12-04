@@ -1,0 +1,361 @@
+/**
+ * Who is on a Bluesky moderation list, read from the list owner's own repo
+ * (no AppView): getRecord of the app.bsky.graph.list record (its purpose must
+ * be app.bsky.graph.defs#modlist; a curation list blocks nobody), then the
+ * owner's app.bsky.graph.listitem records {subject: DID, list: <list URI>},
+ * paged with com.atproto.repo.listRecords.
+ *
+ * Bounded: at most `maxPages` pages of 100 records per resolution. A list whose
+ * items could not all be read is "partial": a member found is a member, but
+ * "not found" is unknown, and a partial result is cached only briefly and
+ * never as complete. A failed read is remembered for a short while (no
+ * hammering) and answers "unknown".
+ *
+ * Kept fresh three ways: a TTL, a periodic refresh of the lists our users
+ * subscribe to (refresh), and verified firehose commits of listitem and list
+ * records (applyCommit) when the firehose is on. Every change of membership is
+ * reported through onChange (to drop cached answers at the Pod).
+ */
+
+import { isValidDid } from '../identity/HandleResolutionReader.js';
+import {
+  AT_LIST_COLLECTION,
+  AT_LISTITEM_COLLECTION,
+  AT_MODLIST_PURPOSE,
+  parseListUri,
+} from './AtBlockListUris.js';
+import { BoundedTtlCache, SingleFlight } from './AtBoundedCache.js';
+import type { AtRemoteRepoReader } from './AtRemoteRepoReader.js';
+
+export interface AtListMembership {
+  uri: string;
+  ownerDid: string;
+  /** False when the list record is missing. */
+  exists: boolean;
+  purpose: string | null;
+  name: string | null;
+  cid: string | null;
+  isModlist: boolean;
+  /** listitem record key -> subject DID */
+  items: Map<string, string>;
+  /** subject DID -> number of listitem records naming it */
+  memberCounts: Map<string, number>;
+  /** False when not every listitem page could be read. */
+  complete: boolean;
+  fetchedAt: string;
+}
+
+export interface AtListMembershipChange {
+  listUri: string;
+  added: string[];
+  removed: string[];
+  /** The list record itself changed or went away. */
+  reset?: boolean;
+}
+
+export interface AtListMembershipCheck {
+  member: boolean;
+  /** False when the answer "not a member" could not be established. */
+  known: boolean;
+}
+
+export interface AtListCommit {
+  repoDid: string;
+  operation: 'create' | 'update' | 'delete';
+  collection: string;
+  rkey: string;
+  record?: Record<string, unknown> | null;
+}
+
+export interface AtListMembershipResolverOptions {
+  reader: AtRemoteRepoReader;
+  maxPages?: number;
+  ttlMs?: number;
+  partialTtlMs?: number;
+  failureTtlMs?: number;
+  maxEntries?: number;
+  /** Total listitem entries kept across all cached lists. */
+  maxWeight?: number;
+  onChange?: (change: AtListMembershipChange) => void | Promise<void>;
+  logger?: { warn(message: string, meta?: Record<string, unknown>): void };
+  now?: () => number;
+}
+
+type Cached = AtListMembership | { failed: true; reason: string };
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function emptyMembership(uri: string, ownerDid: string, fetchedAt: string): AtListMembership {
+  return {
+    uri,
+    ownerDid,
+    exists: false,
+    purpose: null,
+    name: null,
+    cid: null,
+    isModlist: false,
+    items: new Map(),
+    memberCounts: new Map(),
+    complete: true,
+    fetchedAt,
+  };
+}
+
+/** Record listitem `rkey` -> subject. Returns true when the subject was not a member before. */
+function addMember(membership: AtListMembership, rkey: string, subject: string): boolean {
+  if (membership.items.get(rkey) === subject) return false;
+  removeMember(membership, rkey);
+  membership.items.set(rkey, subject);
+  const count = membership.memberCounts.get(subject) ?? 0;
+  membership.memberCounts.set(subject, count + 1);
+  return count === 0;
+}
+
+function removeMember(membership: AtListMembership, rkey: string): boolean {
+  const subject = membership.items.get(rkey);
+  if (!subject) return false;
+  membership.items.delete(rkey);
+  const count = (membership.memberCounts.get(subject) ?? 1) - 1;
+  if (count <= 0) {
+    membership.memberCounts.delete(subject);
+    return true;
+  }
+  membership.memberCounts.set(subject, count);
+  return false;
+}
+
+export class AtListMembershipResolver {
+  private readonly cache: BoundedTtlCache<string, Cached>;
+  private readonly flights = new SingleFlight<string, AtListMembership | null>();
+  /** owner DID -> cached list URIs (to apply listitem deletes, which name no list) */
+  private readonly listsByOwner = new Map<string, Set<string>>();
+  private readonly maxPages: number;
+  private readonly ttlMs: number;
+  private readonly partialTtlMs: number;
+  private readonly failureTtlMs: number;
+  private readonly now: () => number;
+
+  public constructor(private readonly options: AtListMembershipResolverOptions) {
+    this.maxPages = Math.min(Math.max(options.maxPages ?? 50, 1), 500);
+    this.ttlMs = options.ttlMs ?? 15 * 60_000;
+    this.partialTtlMs = options.partialTtlMs ?? 2 * 60_000;
+    this.failureTtlMs = options.failureTtlMs ?? 60_000;
+    this.now = options.now ?? Date.now;
+    this.cache = new BoundedTtlCache<string, Cached>({
+      maxEntries: options.maxEntries ?? 2_000,
+      maxWeight: options.maxWeight ?? 500_000,
+      weigh: (value) => ('failed' in value ? 1 : value.items.size + 1),
+      now: this.now,
+    });
+  }
+
+  /** The cached membership, without fetching (null when none is cached). */
+  cached(listUri: string): AtListMembership | null {
+    const value = this.cache.get(listUri);
+    return value && !('failed' in value) ? value : null;
+  }
+
+  /**
+   * The list's membership, from cache or read from the owner's repo. Null when
+   * it could not be read (unknown).
+   */
+  async resolve(listUri: string, options: { fresh?: boolean } = {}): Promise<AtListMembership | null> {
+    const parsed = parseListUri(listUri);
+    if (!parsed || parsed.uri !== listUri) return null;
+    if (!options.fresh) {
+      const cached = this.cache.get(listUri);
+      if (cached) return 'failed' in cached ? null : cached;
+    }
+    return this.flights.run(listUri, () => this.fetch(parsed.uri, parsed.ownerDid, parsed.rkey));
+  }
+
+  async isMember(listUri: string, did: string): Promise<AtListMembershipCheck> {
+    const membership = await this.resolve(listUri);
+    if (!membership) return { member: false, known: false };
+    // A curation list, or a list that no longer exists, blocks nobody; the list owner is never blocked by it.
+    if (!membership.isModlist || did === membership.ownerDid) return { member: false, known: true };
+    if (membership.memberCounts.has(did)) return { member: true, known: true };
+    return { member: false, known: membership.complete };
+  }
+
+  /** Read these lists again (the lists our users subscribe to), a few at a time. */
+  async refresh(listUris: Iterable<string>, concurrency = 2): Promise<{ refreshed: number; failed: number }> {
+    const queue = [...new Set(listUris)];
+    let refreshed = 0;
+    let failed = 0;
+    const worker = async () => {
+      for (let uri = queue.shift(); uri !== undefined; uri = queue.shift()) {
+        const result = await this.resolve(uri, { fresh: true }).catch(() => null);
+        if (result) refreshed += 1;
+        else failed += 1;
+      }
+    };
+    await Promise.all(Array.from({ length: Math.max(1, concurrency) }, worker));
+    return { refreshed, failed };
+  }
+
+  /** A verified firehose commit of a listitem or list record: update what is cached. */
+  async applyCommit(commit: AtListCommit): Promise<void> {
+    if (!isValidDid(commit.repoDid)) return;
+    if (commit.collection === AT_LISTITEM_COLLECTION) {
+      await this.applyListItemCommit(commit);
+    } else if (commit.collection === AT_LIST_COLLECTION) {
+      const uri = `at://${commit.repoDid}/${AT_LIST_COLLECTION}/${commit.rkey}`;
+      const cached = this.cache.peek(uri);
+      if (!cached) return;
+      this.cache.delete(uri);
+      if ('failed' in cached) return;
+      const purpose = typeof commit.record?.['purpose'] === 'string' ? commit.record['purpose'] : null;
+      if (commit.operation !== 'delete' && purpose === cached.purpose) {
+        // Only the name or description changed: keep the members.
+        cached.name = typeof commit.record?.['name'] === 'string' ? (commit.record['name'] as string) : cached.name;
+        this.store(cached);
+        return;
+      }
+      await this.emit({ listUri: uri, added: [], removed: [...cached.memberCounts.keys()], reset: true });
+    }
+  }
+
+  private async applyListItemCommit(commit: AtListCommit): Promise<void> {
+    if (commit.operation === 'delete') {
+      for (const uri of this.listsByOwner.get(commit.repoDid) ?? []) {
+        const cached = this.cache.peek(uri);
+        if (!cached || 'failed' in cached) continue;
+        const subject = cached.items.get(commit.rkey);
+        if (!subject) continue;
+        const gone = removeMember(cached, commit.rkey);
+        this.cache.touchWeight(uri);
+        if (gone) await this.emit({ listUri: uri, added: [], removed: [subject] });
+      }
+      return;
+    }
+    const listUri = typeof commit.record?.['list'] === 'string' ? (commit.record['list'] as string) : '';
+    const subject = typeof commit.record?.['subject'] === 'string' ? (commit.record['subject'] as string) : '';
+    const parsed = parseListUri(listUri);
+    if (!parsed || parsed.ownerDid !== commit.repoDid) return; // a listitem lives in its list owner's repo
+    const cached = this.cache.peek(parsed.uri);
+    if (!cached || 'failed' in cached) return;
+    if (!isValidDid(subject)) {
+      const before = cached.items.get(commit.rkey);
+      if (removeMember(cached, commit.rkey) && before) await this.emit({ listUri: parsed.uri, added: [], removed: [before] });
+      this.cache.touchWeight(parsed.uri);
+      return;
+    }
+    const before = cached.items.get(commit.rkey);
+    if (before === subject) return;
+    const removed = before && removeMember(cached, commit.rkey) ? [before] : [];
+    const added = addMember(cached, commit.rkey, subject) ? [subject] : [];
+    this.cache.touchWeight(parsed.uri);
+    if (added.length > 0 || removed.length > 0) await this.emit({ listUri: parsed.uri, added, removed });
+  }
+
+  private async fetch(uri: string, ownerDid: string, rkey: string): Promise<AtListMembership | null> {
+    const previous = this.cache.peek(uri);
+    const fetchedAt = new Date(this.now()).toISOString();
+    let membership: AtListMembership;
+    try {
+      const list = await this.options.reader.getRecord(ownerDid, AT_LIST_COLLECTION, rkey);
+      if (!list) {
+        membership = emptyMembership(uri, ownerDid, fetchedAt);
+      } else {
+        const purpose = typeof list.value['purpose'] === 'string' ? (list.value['purpose'] as string) : null;
+        membership = {
+          ...emptyMembership(uri, ownerDid, fetchedAt),
+          exists: true,
+          purpose,
+          name: typeof list.value['name'] === 'string' ? (list.value['name'] as string).slice(0, 640) : null,
+          cid: list.cid,
+          isModlist: purpose === AT_MODLIST_PURPOSE,
+        };
+        // A curation list blocks nobody: its items are not read.
+        if (membership.isModlist) await this.readItems(membership);
+      }
+    } catch (error) {
+      this.options.logger?.warn('[at-blocks] could not read a moderation list', { listUri: uri, error: errorMessage(error) });
+      this.cache.set(uri, { failed: true, reason: errorMessage(error) }, this.failureTtlMs);
+      return null;
+    }
+
+    this.store(membership);
+    if (previous && !('failed' in previous)) await this.emitDiff(previous, membership);
+    return membership;
+  }
+
+  private async readItems(membership: AtListMembership): Promise<void> {
+    let cursor: string | null = null;
+    for (let page = 0; page < this.maxPages; page += 1) {
+      let result;
+      try {
+        result = await this.options.reader.listRecords(membership.ownerDid, AT_LISTITEM_COLLECTION, { cursor, limit: 100 });
+      } catch (error) {
+        // Some pages were read: what was found stands, the rest is unknown.
+        if (page === 0) throw error;
+        this.options.logger?.warn('[at-blocks] moderation list read only in part', {
+          listUri: membership.uri,
+          pages: page,
+          error: errorMessage(error),
+        });
+        membership.complete = false;
+        return;
+      }
+      for (const record of result.records) {
+        if (record.value['list'] !== membership.uri) continue; // the owner's other lists share the collection
+        const subject = typeof record.value['subject'] === 'string' ? (record.value['subject'] as string) : '';
+        if (isValidDid(subject)) addMember(membership, record.rkey, subject);
+      }
+      cursor = result.cursor;
+      if (!cursor) {
+        membership.complete = true;
+        return;
+      }
+    }
+    membership.complete = false;
+    this.options.logger?.warn('[at-blocks] moderation list larger than the page budget; using what was read', {
+      listUri: membership.uri,
+      maxPages: this.maxPages,
+      members: membership.memberCounts.size,
+    });
+  }
+
+  private store(membership: AtListMembership): void {
+    this.cache.set(membership.uri, membership, membership.complete ? this.ttlMs : this.partialTtlMs);
+    let lists = this.listsByOwner.get(membership.ownerDid);
+    if (!lists) {
+      lists = new Set();
+      this.listsByOwner.set(membership.ownerDid, lists);
+    }
+    lists.add(membership.uri);
+    if (this.listsByOwner.size > (this.options.maxEntries ?? 2_000) * 2) {
+      for (const [owner, uris] of this.listsByOwner) {
+        for (const listUri of uris) if (!this.cache.peek(listUri)) uris.delete(listUri);
+        if (uris.size === 0) this.listsByOwner.delete(owner);
+      }
+    }
+  }
+
+  private async emitDiff(previous: AtListMembership, next: AtListMembership): Promise<void> {
+    const before = previous.isModlist ? previous.memberCounts : new Map<string, number>();
+    const after = next.isModlist ? next.memberCounts : new Map<string, number>();
+    const added = [...after.keys()].filter((did) => !before.has(did));
+    // Not on a partial read: a member not seen there may just be on an unread page.
+    const removed = next.complete ? [...before.keys()].filter((did) => !after.has(did)) : [];
+    const reset = previous.isModlist !== next.isModlist || previous.exists !== next.exists;
+    if (added.length > 0 || removed.length > 0 || reset) {
+      await this.emit({ listUri: next.uri, added, removed, ...(reset ? { reset: true } : {}) });
+    }
+  }
+
+  private async emit(change: AtListMembershipChange): Promise<void> {
+    if (!this.options.onChange) return;
+    try {
+      await this.options.onChange(change);
+    } catch (error) {
+      this.options.logger?.warn('[at-blocks] could not report a moderation list change', {
+        listUri: change.listUri,
+        error: errorMessage(error),
+      });
+    }
+  }
+}

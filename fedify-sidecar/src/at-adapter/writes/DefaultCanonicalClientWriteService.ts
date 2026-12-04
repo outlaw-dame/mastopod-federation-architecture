@@ -41,6 +41,7 @@ import type {
 import type { AtProjectionWorker } from '../projection/AtProjectionWorker.js';
 import type { AtBlockRecordObserver } from '../blocks/AtBlockRelationService.js';
 import { isValidDid } from '../identity/HandleResolutionReader.js';
+import { isListUri } from '../blocks/AtBlockListUris.js';
 import type { IdentityBindingRepository } from '../../core-domain/identity/IdentityBindingRepository.js';
 import type {
   BridgeProfileMediaDraft,
@@ -56,6 +57,8 @@ import {
 import type {
   CoreBlockCreatedV1,
   CoreBlockDeletedV1,
+  CoreListBlockCreatedV1,
+  CoreListBlockDeletedV1,
   CoreEmojiReactionCreatedV1,
   CoreEmojiReactionDeletedV1,
   CoreFollowCreatedV1,
@@ -134,6 +137,9 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
       case 'block_create':
         canonicalRefId = await this._applyBlockCreate(mutation, now);
         break;
+      case 'listblock_create':
+        canonicalRefId = await this._applyListBlockCreate(mutation, now);
+        break;
       case 'like_create':
         canonicalRefId = await this._applyLikeCreate(mutation, now);
         break;
@@ -151,6 +157,9 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
         break;
       case 'block_delete':
         await this._applyBlockDelete(mutation, now);
+        break;
+      case 'listblock_delete':
+        await this._applyListBlockDelete(mutation, now);
         break;
       case 'like_delete':
         await this._applySocialDelete(mutation, now, 'like');
@@ -425,6 +434,83 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
         repoDid: alias.did,
         operation: 'delete',
         collection: 'app.bsky.graph.block',
+        rkey: alias.rkey,
+        record: null,
+      });
+    }
+  }
+
+  private async _applyListBlockCreate(
+    mutation: CanonicalMutationEnvelope,
+    now: string
+  ): Promise<string> {
+    const canonicalRefId = _str(mutation.payload['_bridgeCanonicalRefId']) ?? randomUUID();
+    const listUri = _str(mutation.payload['subject']);
+    const bridge = asBridgeMetadata(mutation.payload['_bridgeMetadata']);
+    const atRecord = extractAtRecordLocator(mutation.payload);
+    if (!listUri || !isListUri(listUri)) {
+      throw new Error('listblock_create: subject (at:// URI of an app.bsky.graph.list) is required in payload');
+    }
+    const requestedCreatedAt = _str(mutation.payload['createdAt']);
+    const createdAt = requestedCreatedAt && !Number.isNaN(Date.parse(requestedCreatedAt))
+      ? requestedCreatedAt
+      : now;
+
+    const event: CoreListBlockCreatedV1 = {
+      listBlock: {
+        id: canonicalRefId,
+        subscriberId: mutation.canonicalAccountId,
+        listUri,
+        createdAt,
+      },
+      subscriber: { id: mutation.canonicalAccountId },
+      ...(atRecord ? { atRecord } : {}),
+      ...(bridge ? { bridge } : {}),
+      emittedAt: now,
+    };
+
+    await this.worker.onListBlockCreated(event);
+
+    const alias = await this.aliasStore.getByCanonicalRefId(canonicalRefId);
+    if (alias && !alias.deletedAt) {
+      await this._observeBlock({
+        repoDid: alias.did,
+        operation: 'create',
+        collection: 'app.bsky.graph.listblock',
+        rkey: alias.rkey,
+        record: { $type: 'app.bsky.graph.listblock', subject: listUri, createdAt },
+      });
+    }
+    return canonicalRefId;
+  }
+
+  private async _applyListBlockDelete(
+    mutation: CanonicalMutationEnvelope,
+    now: string
+  ): Promise<void> {
+    const canonicalRefId = await this._resolveDeleteCanonicalRefId(mutation);
+    if (!canonicalRefId) return;
+    const bridge = asBridgeMetadata(mutation.payload['_bridgeMetadata']);
+    const atRecord = extractAtRecordLocator(mutation.payload);
+    const before = await this.aliasStore.getByCanonicalRefId(canonicalRefId);
+
+    const event: CoreListBlockDeletedV1 = {
+      canonicalListBlockId: canonicalRefId,
+      subscriberCanonicalId: mutation.canonicalAccountId,
+      ...(atRecord ? { atRecord } : {}),
+      ...(bridge ? { bridge } : {}),
+      deletedAt: now,
+      emittedAt: now,
+    };
+    await this.worker.onListBlockDeleted(event);
+
+    const after = await this.aliasStore.getByCanonicalRefId(canonicalRefId);
+    const alias = after ?? before;
+    if (alias?.deletedAt) {
+      await this._observeBlock({
+        repoDid: alias.did,
+        operation: 'delete',
+        collection: 'app.bsky.graph.listblock',
         rkey: alias.rkey,
         record: null,
       });
@@ -930,6 +1016,7 @@ function isAtRepoCollection(value: string): value is AtRepoCollection {
     || value === 'site.standard.document'
     || value === 'app.bsky.graph.follow'
     || value === 'app.bsky.graph.block'
+    || value === 'app.bsky.graph.listblock'
     || value === 'app.bsky.feed.like'
     || value === ACTIVITYPODS_EMOJI_REACTION_COLLECTION
     || value === 'app.bsky.feed.repost';

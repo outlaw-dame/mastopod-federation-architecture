@@ -17,14 +17,33 @@
  * Enforcement is mutual, as on Bluesky: it applies whichever side blocked.
  * New follows are refused; existing follow records are never touched.
  *
+ * Block lists (app.bsky.graph.listblock) count as blocks of every member of
+ * the moderation list, the list owner excepted, mutually, exactly like a block
+ * record: the subscriptions of our accounts are recorded here (same sources
+ * as blocks), list members are read from the list owner's repo
+ * (AtListMembershipResolver), and a remote account's own blocks and block
+ * lists are read lazily from its repo (AtRemoteBlockChecker) when the
+ * firehose has not told us. Verified firehose commits of listitem, list,
+ * block and listblock records keep those caches fresh.
+ *
  * Recording is always on. AT_BLOCK_ENFORCEMENT=false only stops the sidecar
- * refusing writes (the Pod has its own switch, POD_BLOCK_ENFORCEMENT).
+ * refusing writes (the Pod has its own switch, POD_BLOCK_ENFORCEMENT);
+ * AT_BLOCK_REMOTE_CHECK=false stops the lazy reads of remote repos.
  */
 
 import type { IdentityBinding } from '../../core-domain/identity/IdentityBinding.js';
 import type { AtAliasRecord } from '../repo/AtAliasStore.js';
 import { isValidDid } from '../identity/HandleResolutionReader.js';
 import type { AtBlockRelationStore } from './AtBlockRelationStore.js';
+import type { AtListBlockSubscriptionStore } from './AtListBlockSubscriptionStore.js';
+import type { AtListMembershipChange, AtListMembershipResolver } from './AtListMembershipResolver.js';
+import type { AtRemoteBlockChecker } from './AtRemoteBlockChecker.js';
+import {
+  AT_LIST_COLLECTION,
+  AT_LISTBLOCK_COLLECTION,
+  AT_LISTITEM_COLLECTION,
+  parseListUri,
+} from './AtBlockListUris.js';
 
 export const AT_BLOCK_COLLECTION = 'app.bsky.graph.block';
 export const AT_BLOCK_ENFORCEMENT_ENV = 'AT_BLOCK_ENFORCEMENT';
@@ -62,8 +81,51 @@ export interface AtBlockChangeEvent {
   occurredAt: string;
 }
 
+/** One of our accounts subscribed to (or left) a block list. */
+export interface AtListBlockChangeEvent {
+  event: 'listblock.created' | 'listblock.deleted';
+  subscriberDid: string;
+  listUri: string;
+  rkey: string;
+  uri: string;
+  subscriberCanonicalAccountId: string | null;
+  source: AtBlockRecordObservation['source'];
+  occurredAt: string;
+}
+
+/** The members of a moderation list that matters here changed. */
+export interface AtListMembersChangeEvent {
+  event: 'list.members.changed';
+  listUri: string;
+  added: string[];
+  removed: string[];
+  /** More DIDs changed than are listed. */
+  truncated: boolean;
+  /** The list itself changed (purpose, gone): every answer about it is stale. */
+  reset: boolean;
+  /** Our accounts subscribed to the list. */
+  subscriberCanonicalAccountIds: string[];
+  /** Our accounts among the DIDs that were added or removed. */
+  memberCanonicalAccountIds: string[];
+  occurredAt: string;
+}
+
+/** An account hosted here changed its ATProto preferences (see AtActorPreferencesService). */
+export interface AtPreferencesChangeEvent {
+  event: 'preferences.updated';
+  did: string;
+  canonicalAccountId: string;
+  occurredAt: string;
+}
+
+export type AtBlockNotice =
+  | AtBlockChangeEvent
+  | AtListBlockChangeEvent
+  | AtListMembersChangeEvent
+  | AtPreferencesChangeEvent;
+
 export interface AtBlockChangeNotifier {
-  notify(event: AtBlockChangeEvent): Promise<void>;
+  notify(event: AtBlockNotice): Promise<void>;
 }
 
 export interface AtBlockRelationship {
@@ -71,6 +133,10 @@ export interface AtBlockRelationship {
   blocking: boolean;
   /** The second account blocks the first. */
   blockedBy: boolean;
+  /** Set when the first account blocks the second through this block list. */
+  blockingByList?: string;
+  /** Set when the second account blocks the first through this block list. */
+  blockedByList?: string;
 }
 
 export interface AtBlockLogger {
@@ -80,11 +146,19 @@ export interface AtBlockLogger {
 
 export interface AtBlockRelationServiceDeps {
   store: AtBlockRelationStore;
+  /** Block-list subscriptions of our accounts; without it block lists are not honoured. */
+  listSubscriptions?: AtListBlockSubscriptionStore;
+  /** Members of moderation lists; required with listSubscriptions. */
+  lists?: Pick<AtListMembershipResolver, 'isMember' | 'resolve' | 'applyCommit'>;
+  /** Lazy reads of remote accounts' own blocks; without it only recorded blocks count. */
+  remoteChecker?: Pick<AtRemoteBlockChecker, 'blocks' | 'applyCommit'>;
   identityRepo: { getByAtprotoDid(did: string): Promise<IdentityBinding | null> };
   notifier?: AtBlockChangeNotifier;
   logger?: AtBlockLogger;
   now?: () => Date;
 }
+
+const MAX_NOTICE_DIDS = 100;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -103,8 +177,34 @@ export class AtBlockRelationService implements AtBlockRecordObserver {
   }
 
   async observe(observation: AtBlockRecordObservation): Promise<void> {
-    if (observation.collection !== AT_BLOCK_COLLECTION) return;
+    const { collection } = observation;
+    if (
+      collection !== AT_BLOCK_COLLECTION &&
+      collection !== AT_LISTBLOCK_COLLECTION &&
+      collection !== AT_LISTITEM_COLLECTION &&
+      collection !== AT_LIST_COLLECTION
+    ) {
+      return;
+    }
     try {
+      if (collection === AT_LISTITEM_COLLECTION || collection === AT_LIST_COLLECTION) {
+        // List members (a list's items live in its owner's repo); records of our own repos come through the
+        // write path, so only network commits carry news here.
+        if (this.deps.lists) {
+          await this.deps.lists.applyCommit({
+            repoDid: observation.repoDid,
+            operation: observation.operation,
+            collection,
+            rkey: observation.rkey,
+            record: observation.record ?? null,
+          });
+        }
+        return;
+      }
+      if (collection === AT_LISTBLOCK_COLLECTION) {
+        await this.applyListBlock(observation);
+        return;
+      }
       await this.apply(observation);
     } catch (error) {
       this.deps.logger?.warn('[at-blocks] could not record a block record', {
@@ -117,6 +217,13 @@ export class AtBlockRelationService implements AtBlockRecordObserver {
     }
   }
 
+  /**
+   * Does the first account block the second, and the second the first? By a
+   * block record, or a subscribed moderation list that names the other
+   * account. Remote accounts' own repos are read lazily (bounded, cached) when
+   * the recorded state does not already answer; an unknown answer counts as no
+   * block (fail open).
+   */
   async relationship(firstDid: string, secondDid: string): Promise<AtBlockRelationship> {
     if (!isValidDid(firstDid) || !isValidDid(secondDid) || firstDid === secondDid) {
       return { blocking: false, blockedBy: false };
@@ -125,7 +232,190 @@ export class AtBlockRelationService implements AtBlockRecordObserver {
       this.deps.store.isBlocking(firstDid, secondDid),
       this.deps.store.isBlocking(secondDid, firstDid),
     ]);
-    return { blocking, blockedBy };
+    const result: AtBlockRelationship = { blocking, blockedBy };
+    if (!result.blocking) {
+      const list = await this.blockingList(firstDid, secondDid);
+      if (list) {
+        result.blocking = true;
+        result.blockingByList = list;
+      }
+    }
+    if (!result.blockedBy) {
+      const list = await this.blockingList(secondDid, firstDid);
+      if (list) {
+        result.blockedBy = true;
+        result.blockedByList = list;
+      }
+    }
+    if ((!result.blocking || !result.blockedBy) && this.deps.remoteChecker) {
+      const [first, second] = await Promise.all([
+        this.deps.identityRepo.getByAtprotoDid(firstDid),
+        this.deps.identityRepo.getByAtprotoDid(secondDid),
+      ]);
+      // A repo not hosted here, checked only about one of our accounts.
+      if (!result.blocking && second && !isLocallyHostedBinding(first)) {
+        result.blocking = (await this.remoteBlocks(firstDid, secondDid)) === true;
+      }
+      if (!result.blockedBy && first && !isLocallyHostedBinding(second)) {
+        result.blockedBy = (await this.remoteBlocks(secondDid, firstDid)) === true;
+      }
+    }
+    return result;
+  }
+
+  /** The block list through which `subscriberDid` (one of ours) blocks `targetDid`, or null. */
+  private async blockingList(subscriberDid: string, targetDid: string): Promise<string | null> {
+    const { listSubscriptions, lists } = this.deps;
+    if (!listSubscriptions || !lists) return null;
+    let subscribed: string[];
+    try {
+      subscribed = await listSubscriptions.listsOf(subscriberDid);
+    } catch (error) {
+      this.deps.logger?.warn('[at-blocks] could not read block-list subscriptions', {
+        subscriberDid,
+        error: errorMessage(error),
+      });
+      return null;
+    }
+    for (const listUri of subscribed) {
+      if (parseListUri(listUri)?.ownerDid === targetDid) continue; // the list owner is not blocked by it
+      try {
+        if ((await lists.isMember(listUri, targetDid)).member) return listUri;
+      } catch (error) {
+        this.deps.logger?.warn('[at-blocks] block-list check failed for one list', {
+          listUri,
+          targetDid,
+          error: errorMessage(error),
+        });
+      }
+    }
+    return null;
+  }
+
+  private async remoteBlocks(remoteDid: string, localDid: string): Promise<boolean | null> {
+    try {
+      return await this.deps.remoteChecker!.blocks(remoteDid, localDid);
+    } catch (error) {
+      this.deps.logger?.warn('[at-blocks] remote block check failed, treating as unknown', {
+        remoteDid,
+        localDid,
+        error: errorMessage(error),
+      });
+      return null;
+    }
+  }
+
+  /**
+   * The members of a moderation list changed (firehose commit or a refresh):
+   * tell ActivityPods which of our accounts' cached answers are stale.
+   */
+  async handleListMembershipChange(change: AtListMembershipChange): Promise<void> {
+    if (!this.deps.notifier) return;
+    const subscribers = this.deps.listSubscriptions
+      ? await this.deps.listSubscriptions.subscribersOf(change.listUri).catch(() => [] as string[])
+      : [];
+    const changed = [...new Set([...change.added, ...change.removed])];
+    const capped = changed.slice(0, MAX_NOTICE_DIDS);
+    const canonicalIds = async (dids: string[]) => {
+      const ids = new Set<string>();
+      for (const did of dids) {
+        const binding = await this.deps.identityRepo.getByAtprotoDid(did).catch(() => null);
+        if (binding?.canonicalAccountId) ids.add(binding.canonicalAccountId);
+      }
+      return [...ids];
+    };
+    const subscriberCanonicalAccountIds = await canonicalIds(subscribers);
+    const memberCanonicalAccountIds = await canonicalIds(capped);
+    if (subscriberCanonicalAccountIds.length === 0 && memberCanonicalAccountIds.length === 0) return;
+    try {
+      await this.deps.notifier.notify({
+        event: 'list.members.changed',
+        listUri: change.listUri,
+        added: change.added.slice(0, MAX_NOTICE_DIDS),
+        removed: change.removed.slice(0, MAX_NOTICE_DIDS),
+        truncated: changed.length > capped.length || change.added.length > MAX_NOTICE_DIDS || change.removed.length > MAX_NOTICE_DIDS,
+        reset: change.reset === true,
+        subscriberCanonicalAccountIds,
+        memberCanonicalAccountIds,
+        occurredAt: this.now().toISOString(),
+      });
+    } catch (error) {
+      this.deps.logger?.warn('[at-blocks] could not tell ActivityPods about a block-list change', {
+        listUri: change.listUri,
+        error: errorMessage(error),
+      });
+    }
+  }
+
+  private async applyListBlock(observation: AtBlockRecordObservation): Promise<void> {
+    const { repoDid, rkey, source } = observation;
+    if (!isValidDid(repoDid) || typeof rkey !== 'string' || rkey.length === 0) return;
+    const subscriber = await this.deps.identityRepo.getByAtprotoDid(repoDid);
+    if (!subscriber) {
+      // A remote account's block list: read lazily from its repo; keep the cached copy in step.
+      if (source === 'network') this.deps.remoteChecker?.applyCommit({ ...observation, record: observation.record ?? null });
+      return;
+    }
+    if (source === 'network' && isLocallyHostedBinding(subscriber)) return;
+    const store = this.deps.listSubscriptions;
+    if (!store) return;
+
+    const removePrevious = async () => {
+      const previous = await store.remove(repoDid, rkey);
+      if (previous) await this.notifyListBlock('listblock.deleted', repoDid, previous, rkey, subscriber, source);
+      return previous;
+    };
+
+    if (observation.operation === 'delete') {
+      await removePrevious();
+      return;
+    }
+    const parsed = parseListUri(observation.record?.['subject']);
+    if (!parsed) {
+      if (observation.operation === 'update') await removePrevious();
+      return;
+    }
+    if (observation.operation === 'update') {
+      const previous = await store.remove(repoDid, rkey);
+      await store.put(repoDid, rkey, parsed.uri);
+      if (previous === parsed.uri) return;
+      if (previous) await this.notifyListBlock('listblock.deleted', repoDid, previous, rkey, subscriber, source);
+    } else if (!(await store.put(repoDid, rkey, parsed.uri))) {
+      return;
+    }
+    // Read the list now, so the first check does not wait for it.
+    void this.deps.lists?.resolve(parsed.uri).catch(() => null);
+    await this.notifyListBlock('listblock.created', repoDid, parsed.uri, rkey, subscriber, source);
+  }
+
+  private async notifyListBlock(
+    event: AtListBlockChangeEvent['event'],
+    subscriberDid: string,
+    listUri: string,
+    rkey: string,
+    subscriber: IdentityBinding,
+    source: AtBlockRecordObservation['source'],
+  ): Promise<void> {
+    if (!this.deps.notifier) return;
+    try {
+      await this.deps.notifier.notify({
+        event,
+        subscriberDid,
+        listUri,
+        rkey,
+        uri: `at://${subscriberDid}/${AT_LISTBLOCK_COLLECTION}/${rkey}`,
+        subscriberCanonicalAccountId: subscriber.canonicalAccountId ?? null,
+        source,
+        occurredAt: this.now().toISOString(),
+      });
+    } catch (error) {
+      this.deps.logger?.warn('[at-blocks] could not tell ActivityPods about a block-list subscription', {
+        event,
+        subscriberDid,
+        listUri,
+        error: errorMessage(error),
+      });
+    }
   }
 
   /**
@@ -136,6 +426,13 @@ export class AtBlockRelationService implements AtBlockRecordObserver {
   async backfillFromAliases(aliases: Iterable<AtAliasRecord>): Promise<{ recorded: number }> {
     let recorded = 0;
     for (const alias of aliases) {
+      if (alias.collection === AT_LISTBLOCK_COLLECTION && !alias.deletedAt && this.deps.listSubscriptions) {
+        const parsed = parseListUri(alias.subjectUri);
+        if (parsed && isValidDid(alias.did) && (await this.deps.listSubscriptions.put(alias.did, alias.rkey, parsed.uri))) {
+          recorded += 1;
+        }
+        continue;
+      }
       if (alias.collection !== AT_BLOCK_COLLECTION || alias.deletedAt) continue;
       if (!alias.subjectDid || !isValidDid(alias.subjectDid) || !isValidDid(alias.did)) continue;
       if (await this.deps.store.put(alias.did, alias.rkey, alias.subjectDid)) recorded += 1;
@@ -148,6 +445,10 @@ export class AtBlockRelationService implements AtBlockRecordObserver {
     if (!isValidDid(repoDid) || typeof rkey !== 'string' || rkey.length === 0) return;
 
     const blocker = await this.deps.identityRepo.getByAtprotoDid(repoDid);
+    // A remote repo's block records: keep a lazily read copy (AtRemoteBlockChecker) in step.
+    if (source === 'network' && !isLocallyHostedBinding(blocker)) {
+      this.deps.remoteChecker?.applyCommit({ ...observation, record: observation.record ?? null });
+    }
     // Our own repos are written through this PDS, which records them as they are written. A network copy of
     // the same commit (a relay that carries this PDS) can arrive late, after a delete, and must not undo it.
     if (source === 'network' && isLocallyHostedBinding(blocker)) return;
