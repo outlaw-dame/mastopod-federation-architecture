@@ -328,7 +328,9 @@ export class AtBlockRelationService implements AtBlockRecordObserver {
     const now = this.now().getTime();
     const verifiedAt = await this.deps.store.verifiedAt(remoteDid, localDid).catch(() => null);
     if (verifiedAt !== null && now - verifiedAt < this.remoteReverifyMs) return true;
-    const answer = await this.remoteBlocks(remoteDid, localDid);
+    // Only a read made after the last confirmation can say the block is gone: a cached read from before it (made
+    // on this replica while another one saw the record) would drop a block that stands.
+    const answer = await this.remoteBlocks(remoteDid, localDid, verifiedAt ?? 0);
     if (answer === null) return true; // unknown: the recorded block stands (fail closed)
     if (answer) {
       await this.deps.store.markVerified(remoteDid, localDid, now).catch(() => undefined);
@@ -376,9 +378,10 @@ export class AtBlockRelationService implements AtBlockRecordObserver {
     return null;
   }
 
-  private async remoteBlocks(remoteDid: string, localDid: string): Promise<boolean | null> {
+  private async remoteBlocks(remoteDid: string, localDid: string, notReadBefore = 0): Promise<boolean | null> {
     try {
-      return await this.deps.remoteChecker!.blocks(remoteDid, localDid);
+      const checker = this.deps.remoteChecker!;
+      return await (notReadBefore > 0 ? checker.blocks(remoteDid, localDid, { notReadBefore }) : checker.blocks(remoteDid, localDid));
     } catch (error) {
       this.deps.logger?.warn('[at-blocks] remote block check failed, treating as unknown', {
         remoteDid,

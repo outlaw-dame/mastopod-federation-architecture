@@ -52,6 +52,8 @@ interface RemoteRepoBlocks {
   /** listblock record key -> list URI */
   listBlocks: Map<string, string>;
   complete: boolean;
+  /** When the read that made this entry started (commits seen here since are applied to it). */
+  readAt: number;
 }
 
 type Cached = RemoteRepoBlocks | { failed: true };
@@ -133,6 +135,7 @@ export class AtRemoteBlockChecker {
   private readonly failureTtlMs: number;
   private readonly waitMs: number;
   private readonly enabled: () => boolean;
+  private readonly now: () => number;
 
   public constructor(private readonly options: AtRemoteBlockCheckerOptions) {
     this.maxPages = Math.min(Math.max(options.maxPages ?? 20, 1), 200);
@@ -142,6 +145,7 @@ export class AtRemoteBlockChecker {
     this.failureTtlMs = options.failureTtlMs ?? 60_000;
     this.waitMs = options.waitMs ?? 3_000;
     this.enabled = options.enabled ?? (() => isAtBlockRemoteCheckEnabled());
+    this.now = options.now ?? Date.now;
     this.cache = new BoundedTtlCache<string, Cached>({
       maxEntries: options.maxEntries ?? 5_000,
       maxWeight: options.maxWeight ?? 500_000,
@@ -154,11 +158,19 @@ export class AtRemoteBlockChecker {
    * Does the remote account `remoteDid` block `localDid` (by a block record or
    * a subscribed moderation list naming it)? true / false, or null when it
    * could not be established (the caller fails open).
+   *
+   * `notReadBefore` (ms since the epoch): an answer must come from a read that started at or after it; a cached
+   * one that is older is read again (a record confirmed since may have been seen only by another replica, whose
+   * commits never reached this cache). When no such read can be had, the answer is unknown.
    */
-  async blocks(remoteDid: string, localDid: string, options: { waitMs?: number } = {}): Promise<boolean | null> {
+  async blocks(
+    remoteDid: string,
+    localDid: string,
+    options: { waitMs?: number; notReadBefore?: number } = {},
+  ): Promise<boolean | null> {
     if (!this.enabled() || !isValidDid(remoteDid) || !isValidDid(localDid) || remoteDid === localDid) return null;
     const waitMs = options.waitMs ?? this.waitMs;
-    return withDeadline(this.check(remoteDid, localDid), waitMs, null);
+    return withDeadline(this.check(remoteDid, localDid, options.notReadBefore ?? 0), waitMs, null);
   }
 
   /** Verified firehose commit of a block or listblock record in a remote repo: update the cached copy. */
@@ -175,8 +187,13 @@ export class AtRemoteBlockChecker {
     this.cache.delete(remoteDid);
   }
 
-  private async check(remoteDid: string, localDid: string): Promise<boolean | null> {
-    const repo = await this.load(remoteDid);
+  private async check(remoteDid: string, localDid: string, notReadBefore: number): Promise<boolean | null> {
+    let repo = await this.load(remoteDid);
+    if (!('failed' in repo) && repo.readAt < notReadBefore) {
+      if (this.cache.peek(remoteDid) === repo) this.cache.delete(remoteDid);
+      repo = await this.load(remoteDid);
+      if (!('failed' in repo) && repo.readAt < notReadBefore) return null; // joined a read that started earlier
+    }
     if ('failed' in repo) return null;
     if (repo.subjects.has(localDid)) return true;
 
@@ -199,7 +216,13 @@ export class AtRemoteBlockChecker {
   }
 
   private async fetch(remoteDid: string): Promise<Cached> {
-    const entry: RemoteRepoBlocks = { blocks: new Map(), subjects: new Map(), listBlocks: new Map(), complete: true };
+    const entry: RemoteRepoBlocks = {
+      blocks: new Map(),
+      subjects: new Map(),
+      listBlocks: new Map(),
+      complete: true,
+      readAt: this.now(),
+    };
     const journal = this.readJournals.start(remoteDid);
     // Every collection is read, whatever became of the one before: a block record already read stays a block when
     // the listblock read fails (a budget run out, a PDS gone mid-way), and the reverse.

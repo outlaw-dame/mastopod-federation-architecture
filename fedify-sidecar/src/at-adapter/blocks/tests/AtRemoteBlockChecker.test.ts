@@ -220,6 +220,25 @@ describe("AtRemoteBlockChecker (blocks read from the remote account's own repo)"
     expect(await checking).toBe(false);
   });
 
+  it("notReadBefore: a cached read older than it is read again; a read it cannot get answers unknown", async () => {
+    let now = 10_000_000;
+    const { repos, checker } = harness({ now: () => now });
+    expect(await checker.blocks(MALLORY, ALICE)).toBe(false); // cached, read at 10_000_000
+    now += 1_000;
+    repos.put(MALLORY, "app.bsky.graph.block", "b1", { subject: ALICE, createdAt: "x" }); // a commit seen elsewhere
+    expect(await checker.blocks(MALLORY, ALICE)).toBe(false); // the cache, as before
+    expect(await checker.blocks(MALLORY, ALICE, { notReadBefore: now })).toBe(true); // read again
+    // Joining a read that started before notReadBefore gives no answer.
+    const held = holdRead(repos, "app.bsky.graph.block");
+    checker.invalidate(MALLORY);
+    const earlier = checker.blocks(MALLORY, BOB);
+    await held.reached;
+    const later = checker.blocks(MALLORY, ALICE, { notReadBefore: now + 1 });
+    held.release();
+    expect(await earlier).toBe(false);
+    expect(await later).toBeNull();
+  });
+
   it("a read that throws leaves no journal running (commits are not kept for it afterwards)", async () => {
     const { repos, checker } = harness();
     // A reader answering a page it should not (no records array): the read throws past readCollection's catch.

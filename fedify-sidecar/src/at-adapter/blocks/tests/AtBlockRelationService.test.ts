@@ -2,6 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import { AtBlockRelationService, atBlockRemoteReverifyMs } from "../AtBlockRelationService.js";
 import { InMemoryAtBlockRelationStore } from "../AtBlockRelationStore.js";
 import { InMemoryAtAliasStore, type AtAliasRecord } from "../../repo/AtAliasStore.js";
+import { AtListMembershipResolver } from "../AtListMembershipResolver.js";
+import { AtRemoteBlockChecker } from "../AtRemoteBlockChecker.js";
+import { FakeRemoteRepos } from "./fakeRemoteRepos.js";
 
 const ALICE = "did:plc:alice"; // ours, hosted here
 const CAROL = "did:plc:carol"; // ours, a binding left over from retired linking (repo on another PDS)
@@ -353,6 +356,35 @@ describe("AtBlockRelationService", () => {
         return false;
       });
       expect((await service.relationship(ALICE, MALLORY)).blockedBy).toBe(true);
+      expect(await store.isBlocking(MALLORY, ALICE)).toBe(true);
+    });
+
+    it("a cached read older than the last confirmation never drops the block (two replicas, one sees the commit)", async () => {
+      let now = Date.parse("2026-12-04T10:00:00.000Z");
+      const repos = new FakeRemoteRepos();
+      const store = new InMemoryAtBlockRelationStore(); // shared, like Redis
+      const replica = () => {
+        const lists = new AtListMembershipResolver({ reader: repos, now: () => now });
+        const remoteChecker = new AtRemoteBlockChecker({ reader: repos, lists, now: () => now });
+        const { identityRepo } = harness();
+        const service = new AtBlockRelationService({
+          store,
+          identityRepo,
+          remoteChecker,
+          now: () => new Date(now),
+          remoteReverifyMs: 60_000,
+        });
+        return { service, remoteChecker };
+      };
+      const a = replica(); // ingests the firehose
+      const b = replica(); // answers a check
+      // B reads MALLORY's repo before the block exists and caches "no block" (10-minute TTL).
+      expect(await b.service.relationship(ALICE, MALLORY)).toEqual({ blocking: false, blockedBy: false });
+      now += 1_000;
+      repos.put(MALLORY, "app.bsky.graph.block", "3kb1", { subject: ALICE, createdAt: "x" });
+      await a.service.observe(block(MALLORY, "3kb1", ALICE)); // only A sees the commit
+      now += 2 * 60_000; // past the 1-minute re-confirmation age, inside B's cache TTL
+      expect((await b.service.relationship(ALICE, MALLORY)).blockedBy).toBe(true);
       expect(await store.isBlocking(MALLORY, ALICE)).toBe(true);
     });
 
