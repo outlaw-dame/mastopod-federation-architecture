@@ -123,10 +123,23 @@ const SESSION_SECRET_MUST_DIFFER_FROM = Object.freeze([
   'SIDECAR_TOKEN',
   'SIGNING_API_TOKEN',
   'ATPROTO_SYNC_SECRET_KEY',
-  'SEMAPPS_COOKIE_SECRET'
+  'SEMAPPS_COOKIE_SECRET',
+  'OAUTH_REFRESH_TOKEN_ENC_KEY_HEX',
+  'ATPROTO_MIGRATION_SECRET_ENC_KEY_HEX',
+  'SEMAPPS_LOG_HMAC_KEY',
+  'POD_MEDIA_BINDING_SECRET'
 ]);
-// SHA-256 of the old built-in development value; the value itself is not kept.
-const RETIRED_SESSION_SECRET_SHA256 = '757325f8edabc655641b3b45f38449804ad9f28915f0745cbec50e96bf226a70';
+// SHA-256 fingerprints of every value once published in these repositories,
+// the same list as src/config/retired-internal-tokens.ts; values are not kept.
+const RETIRED_SECRET_SHA256 = new Set([
+  '140ed99acb64359add31a7dd01a21551f7271dec168ef8aeb3145abcd74b0b1f',
+  'af4437690c2abab30fd8417be94d7fe676874fcdeddff38b2f829136116a8313',
+  'bba9af837e7322ac062d8837b2880a1706c64418f66482c94698068162d6999e',
+  'aa0acbed4d44e4ff9fee9b2d8a19285951bee9fb20c7a222caafb8ec2c4a63e7',
+  '0cd48eed49739dfdd99efaef37d251aae5a80866e5954763c6597943fff5ce9b',
+  '157ced771bacbc81552168d82355be8b1a50481d72eede6c924983c8b25e2f89',
+  '757325f8edabc655641b3b45f38449804ad9f28915f0745cbec50e96bf226a70'
+]);
 let processSessionSecret = null;
 
 export function resolveOauthSessionSecret({ secret, env = process.env, production } = {}) {
@@ -144,7 +157,7 @@ export function resolveOauthSessionSecret({ secret, env = process.env, productio
     warnings.push('OAUTH_SESSION_SECRET is not set: using a random key for this process.');
     return { secret: processSessionSecret, ephemeral: true, warnings };
   }
-  if (crypto.createHash('sha256').update(value, 'utf8').digest('hex') === RETIRED_SESSION_SECRET_SHA256) {
+  if (RETIRED_SECRET_SHA256.has(crypto.createHash('sha256').update(value, 'utf8').digest('hex'))) {
     throw new Error('OAUTH_SESSION_SECRET is set to a value that was published. Set a new one (openssl rand -hex 32).');
   }
   const borrowed = SESSION_SECRET_MUST_DIFFER_FROM.filter(
@@ -167,6 +180,8 @@ export default {
   dependencies: ['api', 'auth.jwt'],
 
   settings: {
+    // Never published to other nodes through the service registry.
+    $secureSettings: ['auth.bearerToken', 'auth.oauthSessionSecret'],
     auth: {
       bearerToken: process.env.ACTIVITYPODS_TOKEN || process.env.INTERNAL_API_TOKEN || process.env.SIDECAR_TOKEN || '',
       oauthSessionCookieName: process.env.OAUTH_SESSION_COOKIE_NAME || 'oauth_session',
