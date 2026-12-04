@@ -291,18 +291,23 @@ export async function handleInternalBlobs(
     }
 
     if (action === 'publish' && request.method === 'POST') {
-      // A record now references the blob: its bytes become public.
-      if ((await headFilebaseObject(key)).exists) {
-        await trackLocalBlobKey(sha256, key, 'add');
-        writeJson(response, 200, { published: true, url: buildMediaObjectUrl(key) });
-        return true;
-      }
+      // A record now references the blob: its bytes become public. Taken-down
+      // bytes are refused even when a public copy is still there (a takedown
+      // blocks the hash first; moving the objects can fail after it).
       if (await isTakenDown(sha256)) {
         writeJson(response, 410, { error: 'taken-down' });
         return true;
       }
+      const published = async (): Promise<true> => {
+        await trackLocalBlobKey(sha256, key, 'add');
+        writeJson(response, 200, { published: true, url: buildMediaObjectUrl(key) });
+        return true;
+      };
+      if ((await headFilebaseObject(key)).exists) return published();
       const from = temporaryBlobKey(key);
       if (config.mediaPrivateStore === 'none' || !(await headFilebaseObject(from)).exists) {
+        // Another record may have published the same bytes in between.
+        if ((await headFilebaseObject(key)).exists) return published();
         writeJson(response, 404, { error: 'not-found' });
         return true;
       }

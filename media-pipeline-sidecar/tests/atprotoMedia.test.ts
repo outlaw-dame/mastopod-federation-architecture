@@ -304,6 +304,30 @@ describe('internal blob API', () => {
     await stat(publicPath);
   });
 
+  test('publishing taken-down bytes is refused even while a public copy is still there', async (t) => {
+    const skip = await noRedis;
+    if (skip) return t.skip(skip);
+    const bytes = await photo(34, 34, { noise: true });
+    const digest = sha(bytes);
+    await fetch(`${baseUrl}/internal/blobs/${digest}`, { method: 'PUT', headers: { ...auth, 'content-type': 'image/jpeg' }, body: bytes });
+    const call = (action: 'block' | 'unblock') =>
+      fetch(`${baseUrl}/internal/remote-media/${action}`, {
+        method: 'POST',
+        headers: { ...auth, 'content-type': 'application/json' },
+        body: JSON.stringify({ sha256: digest, reason: 'media-takedown:publish-test' })
+      });
+    await call('unblock');
+    // Block the hash without moving objects (as when moving them failed).
+    const { remoteMediaCache } = await import('../src/remote/remoteMediaProxy.ts');
+    await (await remoteMediaCache()).block({ sha256: digest }, 'media-takedown:publish-test', async () => undefined);
+    await stat(path.join(tmpDir, 'objects', 'objects', `${digest}.jpg`));
+    const refused = await fetch(`${baseUrl}/internal/blobs/${digest}/publish?mimeType=image/jpeg`, { method: 'POST', headers: auth });
+    assert.equal(refused.status, 410);
+    await call('unblock');
+    const allowed = await fetch(`${baseUrl}/internal/blobs/${digest}/publish?mimeType=image/jpeg`, { method: 'POST', headers: auth });
+    assert.equal(allowed.status, 200);
+  });
+
   test('quarantine moves the object out of the public bucket and back', async (t) => {
     const skip = await noRedis;
     if (skip) return t.skip(skip);
