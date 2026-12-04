@@ -67,8 +67,10 @@ describe("AtRemoteBlockChecker (blocks read from the remote account's own repo)"
     const { repos, checker, logger } = harness({ now: () => now });
     repos.failing.add(MALLORY);
     expect(await checker.blocks(MALLORY, ALICE)).toBeNull();
+    const reads = repos.listRecords.mock.calls.length; // one try per collection
+    expect(reads).toBe(2);
     expect(await checker.blocks(MALLORY, ALICE)).toBeNull();
-    expect(repos.listRecords).toHaveBeenCalledTimes(1);
+    expect(repos.listRecords).toHaveBeenCalledTimes(reads);
     expect(logger.warn).toHaveBeenCalledWith(
       "[at-blocks] could not read the blocks of a remote account; treating as unknown",
       expect.objectContaining({ did: MALLORY }),
@@ -87,6 +89,70 @@ describe("AtRemoteBlockChecker (blocks read from the remote account's own repo)"
     repos.put(MALLORY, "app.bsky.graph.block", "b3", { subject: BOB, createdAt: "x" }); // page 2, unread
     expect(await checker.blocks(MALLORY, ALICE)).toBe(true);
     expect(await checker.blocks(MALLORY, BOB)).toBeNull();
+  });
+
+  it("a direct block already read stays a block when the listblock read fails (kept as partial, short TTL)", async () => {
+    let now = 10_000_000;
+    const { repos, checker, logger } = harness({ now: () => now });
+    repos.put(MALLORY, "app.bsky.graph.block", "b1", { subject: ALICE, createdAt: "x" });
+    repos.failCollectionAtPage.set(`${MALLORY} app.bsky.graph.listblock`, 0); // e.g. the host's budget ran out
+    expect(await checker.blocks(MALLORY, ALICE)).toBe(true);
+    // Anything not found is unknown: the unread block lists might name it.
+    expect(await checker.blocks(MALLORY, BOB)).toBeNull();
+    expect(logger.warn).toHaveBeenCalledWith(
+      "[at-blocks] remote blocks read only in part",
+      expect.objectContaining({ did: MALLORY, failures: [expect.objectContaining({ collection: "app.bsky.graph.listblock", pages: 0 })] }),
+    );
+
+    // Cached as partial: read again after the partial TTL (2 min), not the full one.
+    const reads = repos.listRecords.mock.calls.length;
+    now += 30_000;
+    expect(await checker.blocks(MALLORY, ALICE)).toBe(true);
+    expect(repos.listRecords.mock.calls.length).toBe(reads);
+    now += 3 * 60_000;
+    repos.failCollectionAtPage.clear();
+    expect(await checker.blocks(MALLORY, BOB)).toBe(false);
+    expect(repos.listRecords.mock.calls.length).toBeGreaterThan(reads);
+  });
+
+  it("a block-list subscription already read stays when the block read fails", async () => {
+    const { repos, checker } = harness();
+    const list = repos.addList(LISTER, "mod", MODLIST);
+    repos.addListItem(LISTER, "i1", list, ALICE);
+    repos.put(MALLORY, "app.bsky.graph.listblock", "lb1", { subject: list, createdAt: "x" });
+    repos.failCollectionAtPage.set(`${MALLORY} app.bsky.graph.block`, 0);
+    expect(await checker.blocks(MALLORY, ALICE)).toBe(true);
+    expect(await checker.blocks(MALLORY, BOB)).toBeNull();
+  });
+
+  it("a failure on page 2 keeps the blocks of page 1 (each stage)", async () => {
+    const { repos, checker } = harness();
+    repos.put(MALLORY, "app.bsky.graph.block", "b1", { subject: ALICE, createdAt: "x" });
+    repos.put(MALLORY, "app.bsky.graph.block", "b2", { subject: "did:plc:x", createdAt: "x" });
+    repos.put(MALLORY, "app.bsky.graph.block", "b3", { subject: BOB, createdAt: "x" }); // page 2, fails
+    repos.failCollectionAtPage.set(`${MALLORY} app.bsky.graph.block`, 1);
+    expect(await checker.blocks(MALLORY, ALICE)).toBe(true);
+    expect(await checker.blocks(MALLORY, BOB)).toBeNull();
+
+    // Listblock pages: the list on page 1 is checked, the unread page 2 leaves the rest unknown.
+    const list = repos.addList(LISTER, "mod", MODLIST);
+    repos.addListItem(LISTER, "i1", list, "did:plc:carol");
+    repos.put("did:plc:eve", "app.bsky.graph.listblock", "lb1", { subject: list, createdAt: "x" });
+    repos.put("did:plc:eve", "app.bsky.graph.listblock", "lb2", { subject: `at://${LISTER}/app.bsky.graph.list/x`, createdAt: "x" });
+    repos.put("did:plc:eve", "app.bsky.graph.listblock", "lb3", { subject: `at://${LISTER}/app.bsky.graph.list/y`, createdAt: "x" });
+    repos.failCollectionAtPage.set("did:plc:eve app.bsky.graph.listblock", 1);
+    expect(await checker.blocks("did:plc:eve", "did:plc:carol")).toBe(true);
+    expect(await checker.blocks("did:plc:eve", BOB)).toBeNull();
+
+    // List membership: a list whose items fail after page 1 keeps the members found there.
+    const big = repos.addList(LISTER, "big", MODLIST);
+    repos.addListItem(LISTER, "j1", big, "did:plc:dave");
+    repos.addListItem(LISTER, "j2", big, "did:plc:x");
+    repos.addListItem(LISTER, "j3", big, BOB); // j2 and j3 are on page 2 of the lister's listitem records, which fails
+    repos.put("did:plc:fay", "app.bsky.graph.listblock", "lb1", { subject: big, createdAt: "x" });
+    repos.failCollectionAtPage.set(`${LISTER} app.bsky.graph.listitem`, 1);
+    expect(await checker.blocks("did:plc:fay", "did:plc:dave")).toBe(true);
+    expect(await checker.blocks("did:plc:fay", BOB)).toBeNull();
   });
 
   it("an unknown list membership makes the answer unknown, not 'not blocked'", async () => {

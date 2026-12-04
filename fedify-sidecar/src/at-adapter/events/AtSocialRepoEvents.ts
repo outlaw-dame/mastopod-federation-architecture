@@ -204,7 +204,7 @@ export interface AtSocialRepoOpV1 {
   did: string;
   canonicalAccountId: string;
   opId: string;
-  opType: 'create' | 'delete';
+  opType: 'create' | 'update' | 'delete';
   collection: AtSocialCollection;
   rkey: string;
   canonicalRefId: string;

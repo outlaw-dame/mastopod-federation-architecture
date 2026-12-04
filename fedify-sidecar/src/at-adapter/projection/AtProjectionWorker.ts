@@ -638,14 +638,17 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
 
     const record = this.blockSerializer.serialize({ block: event.block });
     const collection = 'app.bsky.graph.block';
-    const rkey = this.getRequestedRkey(event.atRecord, collection)
+    // The same canonical block again (putRecord over its record key): the record is updated in place.
+    const replaced = await this.liveAliasOf(event.block.id, collection, this.getRequestedRkey(event.atRecord, collection));
+    const rkey = replaced?.rkey
+      ?? this.getRequestedRkey(event.atRecord, collection)
       ?? this.rkeyService.postRkey(event.block.createdAt);
 
     const op: AtSocialRepoOpV1 = {
       did: binding.atprotoDid,
       canonicalAccountId: binding.canonicalAccountId,
       opId: `op-${Date.now()}`,
-      opType: 'create',
+      opType: replaced ? 'update' : 'create',
       collection,
       rkey,
       canonicalRefId: event.block.id,
@@ -665,8 +668,11 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
       rkey,
       atUri: `at://${binding.atprotoDid}/${collection}/${rkey}`,
       subjectDid: event.block.subjectDid,
-      createdAt: new Date().toISOString(),
+      cid: replaced?.cid ?? null,
+      lastRev: replaced?.lastRev ?? null,
+      createdAt: replaced?.createdAt ?? new Date().toISOString(),
       updatedAt: new Date().toISOString(),
+      deletedAt: null,
     });
 
     await this.persistAndUpdateRepoState(repoState, commitResult);
@@ -725,14 +731,17 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
 
     const record = this.listBlockSerializer.serialize({ listBlock: event.listBlock });
     const collection = 'app.bsky.graph.listblock';
-    const rkey = this.getRequestedRkey(event.atRecord, collection)
+    // The same canonical subscription again (putRecord over its record key): the record is updated in place.
+    const replaced = await this.liveAliasOf(event.listBlock.id, collection, this.getRequestedRkey(event.atRecord, collection));
+    const rkey = replaced?.rkey
+      ?? this.getRequestedRkey(event.atRecord, collection)
       ?? this.rkeyService.postRkey(event.listBlock.createdAt);
 
     const op: AtSocialRepoOpV1 = {
       did: binding.atprotoDid,
       canonicalAccountId: binding.canonicalAccountId,
       opId: `op-${Date.now()}`,
-      opType: 'create',
+      opType: replaced ? 'update' : 'create',
       collection,
       rkey,
       canonicalRefId: event.listBlock.id,
@@ -752,8 +761,11 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
       rkey,
       atUri: `at://${binding.atprotoDid}/${collection}/${rkey}`,
       subjectUri: event.listBlock.listUri,
-      createdAt: new Date().toISOString(),
+      cid: replaced?.cid ?? null,
+      lastRev: replaced?.lastRev ?? null,
+      createdAt: replaced?.createdAt ?? new Date().toISOString(),
       updatedAt: new Date().toISOString(),
+      deletedAt: null,
     });
 
     await this.persistAndUpdateRepoState(repoState, commitResult);
@@ -1075,6 +1087,13 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     
     await this.persistAndUpdateRepoState(repoState, commitResult);
     await this.aliasStore.markDeleted(event.canonicalRepostId, event.deletedAt);
+  }
+
+  /** The live alias of a canonical record in `collection` (at `rkey`, when one is asked for), or null. */
+  private async liveAliasOf(canonicalRefId: string, collection: string, rkey: string | null): Promise<AtAliasRecord | null> {
+    const alias = await this.aliasStore.getByCanonicalRefId(canonicalRefId);
+    if (!alias || alias.deletedAt || alias.collection !== collection) return null;
+    return rkey === null || alias.rkey === rkey ? alias : null;
   }
 
   private getRequestedRkey(

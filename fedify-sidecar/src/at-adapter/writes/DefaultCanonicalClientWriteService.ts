@@ -367,7 +367,9 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
     mutation: CanonicalMutationEnvelope,
     now: string
   ): Promise<string> {
-    const canonicalRefId = _str(mutation.payload['_bridgeCanonicalRefId']) ?? randomUUID();
+    // putRecord over an existing record key replaces that record: same canonical ID, same alias.
+    const replaced = await this._resolveReplacedAlias(mutation);
+    const canonicalRefId = replaced?.canonicalRefId ?? _str(mutation.payload['_bridgeCanonicalRefId']) ?? randomUUID();
     const subjectDid = _str(mutation.payload['subject']);
     const bridge = asBridgeMetadata(mutation.payload['_bridgeMetadata']);
     const atRecord = extractAtRecordLocator(mutation.payload);
@@ -396,9 +398,10 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
 
     const alias = await this.aliasStore.getByCanonicalRefId(canonicalRefId);
     if (alias && !alias.deletedAt) {
+      // An update: the block of the record's previous subject ends (announced), the new one begins.
       await this._observeBlock({
         repoDid: alias.did,
-        operation: 'create',
+        operation: replaced ? 'update' : 'create',
         collection: 'app.bsky.graph.block',
         rkey: alias.rkey,
         record: { $type: 'app.bsky.graph.block', subject: subjectDid, createdAt },
@@ -444,7 +447,9 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
     mutation: CanonicalMutationEnvelope,
     now: string
   ): Promise<string> {
-    const canonicalRefId = _str(mutation.payload['_bridgeCanonicalRefId']) ?? randomUUID();
+    // putRecord over an existing record key replaces that record: same canonical ID, same alias.
+    const replaced = await this._resolveReplacedAlias(mutation);
+    const canonicalRefId = replaced?.canonicalRefId ?? _str(mutation.payload['_bridgeCanonicalRefId']) ?? randomUUID();
     const listUri = _str(mutation.payload['subject']);
     const bridge = asBridgeMetadata(mutation.payload['_bridgeMetadata']);
     const atRecord = extractAtRecordLocator(mutation.payload);
@@ -473,9 +478,10 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
 
     const alias = await this.aliasStore.getByCanonicalRefId(canonicalRefId);
     if (alias && !alias.deletedAt) {
+      // An update: the subscription to the record's previous list ends (announced), the new one begins.
       await this._observeBlock({
         repoDid: alias.did,
-        operation: 'create',
+        operation: replaced ? 'update' : 'create',
         collection: 'app.bsky.graph.listblock',
         rkey: alias.rkey,
         record: { $type: 'app.bsky.graph.listblock', subject: listUri, createdAt },
@@ -763,9 +769,18 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
   }
 
   /**
-   * Resolve the alias record for a delete mutation using _atRepo + _collection + _rkey.
+   * The live alias of the record a putRecord (_operation 'update') replaces, found by _atRepo + _collection +
+   * _rkey; null for a create, or a put to a record key that holds no record yet.
    */
-  private async _resolveDeleteAlias(mutation: CanonicalMutationEnvelope) {
+  private async _resolveReplacedAlias(mutation: CanonicalMutationEnvelope) {
+    if (getNormalizedWriteOperation(mutation.payload) !== 'update') return null;
+    return this._resolveAliasAtLocator(mutation);
+  }
+
+  /**
+   * Resolve the live alias record at _atRepo + _collection + _rkey (deletes, and records replaced by putRecord).
+   */
+  private async _resolveAliasAtLocator(mutation: CanonicalMutationEnvelope) {
     const p = mutation.payload;
     const collection = _str(p['_collection']);
     const rkey       = _str(p['_rkey']);
@@ -796,7 +811,7 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
       return explicit;
     }
 
-    const alias = await this._resolveDeleteAlias(mutation);
+    const alias = await this._resolveAliasAtLocator(mutation);
     return alias?.canonicalRefId ?? null;
   }
 

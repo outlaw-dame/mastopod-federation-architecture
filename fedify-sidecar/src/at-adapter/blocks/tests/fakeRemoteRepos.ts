@@ -16,6 +16,8 @@ export class FakeRemoteRepos implements AtRemoteRepoReader {
   readonly failing = new Set<string>();
   /** DID -> page index (0-based) at which listRecords starts failing */
   readonly failAtPage = new Map<string, number>();
+  /** "<DID> <collection>" -> page index (0-based) at which listRecords of that collection starts failing */
+  readonly failCollectionAtPage = new Map<string, number>();
   pageSize = 2;
   readonly listRecords = vi.fn(this.doListRecords.bind(this));
   readonly getRecord = vi.fn(this.doGetRecord.bind(this));
@@ -57,7 +59,11 @@ export class FakeRemoteRepos implements AtRemoteRepoReader {
     const records = this.repos.get(did)?.get(collection) ?? [];
     const start = options.cursor ? Number(options.cursor) : 0;
     const page = Math.floor(start / this.pageSize);
-    if ((this.failAtPage.get(did) ?? Number.POSITIVE_INFINITY) <= page) {
+    const failAt = Math.min(
+      this.failAtPage.get(did) ?? Number.POSITIVE_INFINITY,
+      this.failCollectionAtPage.get(`${did} ${collection}`) ?? Number.POSITIVE_INFINITY,
+    );
+    if (failAt <= page) {
       throw new AtRemoteRepoError("unavailable", `page ${page} of ${did} failed`);
     }
     const slice = records.slice(start, start + this.pageSize);

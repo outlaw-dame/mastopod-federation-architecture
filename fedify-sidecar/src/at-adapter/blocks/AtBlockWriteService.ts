@@ -19,7 +19,7 @@
  * deletes only block records and never touches list subscriptions.
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { IdentityBinding } from '../../core-domain/identity/IdentityBinding.js';
 import type { AtAliasRecord } from '../repo/AtAliasStore.js';
 import type { AtSessionContext } from '../auth/AtSessionTypes.js';
@@ -103,13 +103,16 @@ export interface AtBlockListing {
   removed: Array<{ subjectDid: string; deletedAt: string }>;
 }
 
-/** Same derivation as the protocol bridge's social records: stable per (owner, subject). */
-export function blockCanonicalRefId(ownerDid: string, subjectDid: string): string {
-  return createHash('sha256').update(`block:${ownerDid}:${subjectDid}`).digest('hex');
+/**
+ * Same derivation as the protocol bridge's social records: stable per (owner, subject). `salt` gives another
+ * one, for when the derived record key holds a record an ATProto app has since pointed at someone else.
+ */
+export function blockCanonicalRefId(ownerDid: string, subjectDid: string, salt?: string): string {
+  return createHash('sha256').update(`block:${ownerDid}:${subjectDid}${salt ? `:${salt}` : ''}`).digest('hex');
 }
 
-export function listBlockCanonicalRefId(ownerDid: string, listUri: string): string {
-  return createHash('sha256').update(`listblock:${ownerDid}:${listUri}`).digest('hex');
+export function listBlockCanonicalRefId(ownerDid: string, listUri: string, salt?: string): string {
+  return createHash('sha256').update(`listblock:${ownerDid}:${listUri}${salt ? `:${salt}` : ''}`).digest('hex');
 }
 
 export function blockRkey(canonicalRefId: string): string {
@@ -138,9 +141,9 @@ export class AtBlockWriteService {
       throw new AtBlockWriteError(400, 'InvalidSubject', 'An account cannot block itself');
     }
 
-    const canonicalRefId = blockCanonicalRefId(owner.atprotoDid, subjectDid);
-    const existing = await this.deps.aliasStore.getByCanonicalRefId(canonicalRefId);
-    if (existing && !existing.deletedAt) {
+    const derivedRefId = blockCanonicalRefId(owner.atprotoDid, subjectDid);
+    const existing = await this.deps.aliasStore.getByCanonicalRefId(derivedRefId);
+    if (existing && !existing.deletedAt && existing.subjectDid === subjectDid) {
       return { created: false, subjectDid, uri: existing.atUri, rkey: existing.rkey };
     }
     // A block record written by an ATProto app (another record key) already blocks this account. Only a direct
@@ -148,6 +151,11 @@ export class AtBlockWriteService {
     const direct = (await this.directBlockRecords(owner.atprotoDid, subjectDid))[0];
     if (direct) return { created: false, subjectDid, uri: direct.atUri, rkey: direct.rkey };
 
+    // The derived record key still holds a record that an ATProto app has pointed at another account (putRecord):
+    // that block stays, this one gets a record key of its own.
+    const canonicalRefId = existing && !existing.deletedAt
+      ? blockCanonicalRefId(owner.atprotoDid, subjectDid, randomUUID())
+      : derivedRefId;
     const rkey = blockRkey(canonicalRefId);
     const result = await this.deps.writeGateway.createRecord(
       {
@@ -225,9 +233,9 @@ export class AtBlockWriteService {
     const listUri = await this.resolveListUri(list);
     const lists = this.requireLists();
 
-    const canonicalRefId = listBlockCanonicalRefId(owner.atprotoDid, listUri);
-    const existing = await this.deps.aliasStore.getByCanonicalRefId(canonicalRefId);
-    if (existing && !existing.deletedAt) {
+    const derivedRefId = listBlockCanonicalRefId(owner.atprotoDid, listUri);
+    const existing = await this.deps.aliasStore.getByCanonicalRefId(derivedRefId);
+    if (existing && !existing.deletedAt && existing.subjectUri === listUri) {
       return { created: false, listUri, uri: existing.atUri, rkey: existing.rkey, name: lists.cached(listUri)?.name ?? null };
     }
     // A record written by an ATProto app (another record key) already subscribes to this list.
@@ -248,6 +256,10 @@ export class AtBlockWriteService {
       );
     }
 
+    // As for blocks: a derived record key an ATProto app has pointed at another list keeps that subscription.
+    const canonicalRefId = existing && !existing.deletedAt
+      ? listBlockCanonicalRefId(owner.atprotoDid, listUri, randomUUID())
+      : derivedRefId;
     const rkey = blockRkey(canonicalRefId);
     const result = await this.deps.writeGateway.createRecord(
       {

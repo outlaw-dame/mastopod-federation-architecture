@@ -13,10 +13,12 @@ import { DefaultAtProjectionWorker } from "../../projection/AtProjectionWorker.j
 import { InMemoryAtAliasStore } from "../../repo/AtAliasStore.js";
 import { XrpcError } from "../../xrpc/middleware/XrpcErrorMapper.js";
 import { AtBlockRelationService } from "../AtBlockRelationService.js";
+import { AtBlockWriteService, blockCanonicalRefId, blockRkey } from "../AtBlockWriteService.js";
 import { InMemoryAtBlockRelationStore } from "../AtBlockRelationStore.js";
 
 const ALICE = "did:plc:alice";
 const BOB = "did:plc:bob";
+const CAROL = "did:plc:carol";
 const OWNER = "acct:alice";
 const auth = { canonicalAccountId: OWNER, did: ALICE, handle: "alice.example.com", scope: "full" } as any;
 const activeBinding = {
@@ -289,9 +291,11 @@ describe("block records through the canonical write service and projection", () 
         repostSerializer: {} as any,
       },
     );
+    const notifier = { notify: vi.fn(async (_event: any) => undefined) };
     const relations = new AtBlockRelationService({
       store: new InMemoryAtBlockRelationStore(),
       identityRepo: { getByAtprotoDid: vi.fn(async (did: string) => (did === ALICE ? activeBinding : null)) as any },
+      notifier,
     });
     const resultStore = { publishResult: vi.fn().mockResolvedValue(undefined) };
     const service = new DefaultCanonicalClientWriteService({
@@ -301,8 +305,43 @@ describe("block records through the canonical write service and projection", () 
       identityRepo: identityRepo as any,
       blockObserver: relations,
     });
-    return { service, aliasStore, commitBuilder, relations, resultStore };
+    return { service, aliasStore, commitBuilder, relations, resultStore, notifier };
   }
+
+  /** Settings blocks (AtBlockWriteService) through the real normalizer and canonical write service. */
+  function settingsOver(harness: ReturnType<typeof projectionHarness>) {
+    const normalizer = new DefaultAtWriteNormalizer();
+    const writeGateway = {
+      createRecord: vi.fn(async (input: any, session: any) => {
+        await harness.service.applyClientMutation(await normalizer.normalizeCreate(input, session));
+        return { uri: `at://${input.repo}/${input.collection}/${input.rkey}`, cid: "c" };
+      }),
+      deleteRecord: vi.fn(async (input: any, session: any) => {
+        await harness.service.applyClientMutation(await normalizer.normalizeDelete(input, session));
+        return {};
+      }),
+    };
+    return new AtBlockWriteService({
+      writeGateway,
+      identityRepo: {
+        getByCanonicalAccountId: vi.fn(async (id: string) => (id === OWNER ? (activeBinding as any) : null)),
+        getByAtprotoHandle: vi.fn().mockResolvedValue(null),
+      },
+      aliasStore: harness.aliasStore,
+    });
+  }
+
+  const put = (rkey: string, subject: string, clientMutationId: string): CanonicalMutationEnvelope => ({
+    ...mutation("block_create", {
+      _collection: "app.bsky.graph.block",
+      _rkey: rkey,
+      _operation: "update",
+      $type: "app.bsky.graph.block",
+      subject,
+      createdAt: "2026-12-04T09:30:00.000Z",
+    }),
+    clientMutationId,
+  });
 
   it("commits an app.bsky.graph.block record, keeps its alias and records the block", async () => {
     const { service, aliasStore, commitBuilder, relations, resultStore } = projectionHarness();
@@ -347,6 +386,89 @@ describe("block records through the canonical write service and projection", () 
     ]);
     expect((await aliasStore.getByCanonicalRefId("block-ref-1"))?.deletedAt).toBeTruthy();
     expect(await relations.relationship(ALICE, BOB)).toEqual({ blocking: false, blockedBy: false });
+  });
+
+  it("putRecord over a block record replaces it: one alias, the old block ends (announced), the new one begins", async () => {
+    const harness = projectionHarness();
+    const { service, aliasStore, commitBuilder, relations, notifier, resultStore } = harness;
+    await service.applyClientMutation(
+      mutation("block_create", { _collection: "app.bsky.graph.block", _rkey: "3kblock", subject: BOB, createdAt: "2026-12-04T09:00:00.000Z" }),
+    );
+    const [first] = await aliasStore.listByDid(ALICE);
+    notifier.notify.mockClear();
+
+    await service.applyClientMutation(put("3kblock", CAROL, "m-2"));
+
+    expect(commitBuilder.buildCommit).toHaveBeenLastCalledWith(expect.anything(), [
+      expect.objectContaining({
+        opType: "update",
+        collection: "app.bsky.graph.block",
+        rkey: "3kblock",
+        record: { $type: "app.bsky.graph.block", subject: CAROL, createdAt: "2026-12-04T09:30:00.000Z" },
+      }),
+    ]);
+    const live = (await aliasStore.listByDid(ALICE)).filter((alias) => !alias.deletedAt);
+    expect(live).toEqual([
+      expect.objectContaining({ canonicalRefId: first!.canonicalRefId, rkey: "3kblock", subjectDid: CAROL, createdAt: first!.createdAt }),
+    ]);
+    expect(resultStore.publishResult).toHaveBeenLastCalledWith("m-2", expect.objectContaining({ uri: `at://${ALICE}/app.bsky.graph.block/3kblock` }));
+    expect(await relations.relationship(ALICE, BOB)).toEqual({ blocking: false, blockedBy: false });
+    expect(await relations.relationship(ALICE, CAROL)).toEqual({ blocking: true, blockedBy: false });
+    expect(notifier.notify.mock.calls.map(([event]) => [event.event, event.subjectDid, event.rkey])).toEqual([
+      ["block.deleted", BOB, "3kblock"],
+      ["block.created", CAROL, "3kblock"],
+    ]);
+
+    // Settings sees one block, of the new subject; unblocking the old one leaves the record that now blocks the new.
+    const settings = settingsOver(harness);
+    expect((await settings.list(OWNER)).blocks.map((block) => block.subjectDid)).toEqual([CAROL]);
+    expect(await settings.unblock(OWNER, BOB)).toEqual({ deleted: 0, subjectDid: BOB });
+    expect(await relations.relationship(ALICE, CAROL)).toEqual({ blocking: true, blockedBy: false });
+    expect(await settings.unblock(OWNER, CAROL)).toEqual({ deleted: 1, subjectDid: CAROL });
+    expect(await relations.relationship(ALICE, CAROL)).toEqual({ blocking: false, blockedBy: false });
+    expect(commitBuilder.buildCommit).toHaveBeenLastCalledWith(expect.anything(), [
+      expect.objectContaining({ opType: "delete", collection: "app.bsky.graph.block", rkey: "3kblock" }),
+    ]);
+  });
+
+  it("a putRecord to a record key with no record yet is a create; a create never takes over another record", async () => {
+    const { service, aliasStore, commitBuilder, relations } = projectionHarness();
+    await service.applyClientMutation(put("3knew", BOB, "m-1"));
+    expect(commitBuilder.buildCommit).toHaveBeenLastCalledWith(expect.anything(), [
+      expect.objectContaining({ opType: "create", rkey: "3knew" }),
+    ]);
+    await service.applyClientMutation({
+      ...mutation("block_create", { _collection: "app.bsky.graph.block", _rkey: "3kother", subject: CAROL }),
+      clientMutationId: "m-2",
+    });
+    const live = (await aliasStore.listByDid(ALICE)).filter((alias) => !alias.deletedAt);
+    expect(live.map((alias) => [alias.rkey, alias.subjectDid])).toEqual([["3knew", BOB], ["3kother", CAROL]]);
+    expect(new Set(live.map((alias) => alias.canonicalRefId)).size).toBe(2);
+    expect((await relations.relationship(ALICE, BOB)).blocking).toBe(true);
+    expect((await relations.relationship(ALICE, CAROL)).blocking).toBe(true);
+  });
+
+  it("Settings: a block whose derived record an app has pointed at someone else gets a record of its own", async () => {
+    const harness = projectionHarness();
+    const { relations } = harness;
+    const settings = settingsOver(harness);
+    const derived = blockRkey(blockCanonicalRefId(ALICE, BOB));
+    expect(await settings.block(OWNER, BOB)).toMatchObject({ created: true, rkey: derived });
+
+    // An ATProto app rewrites that record to block CAROL instead.
+    await harness.service.applyClientMutation(put(derived, CAROL, "m-9"));
+    expect((await relations.relationship(ALICE, BOB)).blocking).toBe(false);
+
+    const again = await settings.block(OWNER, BOB);
+    expect(again.created).toBe(true);
+    expect(again.rkey).not.toBe(derived);
+    expect(await relations.relationship(ALICE, BOB)).toEqual({ blocking: true, blockedBy: false });
+    expect(await relations.relationship(ALICE, CAROL)).toEqual({ blocking: true, blockedBy: false });
+    expect((await settings.list(OWNER)).blocks.map((block) => [block.rkey, block.subjectDid])).toEqual([
+      [derived, CAROL],
+      [again.rkey, BOB],
+    ]);
+    expect((await settings.block(OWNER, BOB)).created).toBe(false); // idempotent from here
   });
 
   it("refuses a block record without a DID subject", async () => {

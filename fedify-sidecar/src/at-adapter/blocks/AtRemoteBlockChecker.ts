@@ -17,7 +17,11 @@
  *    PDS is not asked again and again).
  *  - Single-flight per DID; the reader rate-limits per PDS host.
  *  - Fail open: a failure or an unread page means "unknown" (null), logged,
- *    never "not blocked" cached for long. A record found is a block.
+ *    never "not blocked" cached for long. A record found is a block, also
+ *    when a later page or the other collection could not be read: what was
+ *    read is kept as a partial result (blocks found stay blocks, the rest is
+ *    unknown). Only a repo of which no page at all could be read is a
+ *    failure.
  *  - The firehose, when on, stays the primary source: its verified commits of
  *    block and listblock records update what is cached here (applyCommit).
  *
@@ -76,6 +80,14 @@ export interface AtRemoteCommit {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+interface CollectionRead {
+  /** Every page was read. */
+  complete: boolean;
+  /** Pages read successfully (0 when the first one failed). */
+  pages: number;
+  error?: string;
 }
 
 function addSubject(entry: RemoteRepoBlocks, rkey: string, subject: string): void {
@@ -177,54 +189,64 @@ export class AtRemoteBlockChecker {
 
   private async fetch(remoteDid: string): Promise<Cached> {
     const entry: RemoteRepoBlocks = { blocks: new Map(), subjects: new Map(), listBlocks: new Map(), complete: true };
-    try {
-      const blocksComplete = await this.readCollection(remoteDid, BLOCK_COLLECTION, (rkey, value) => {
-        const subject = typeof value['subject'] === 'string' ? value['subject'].trim() : '';
-        if (isValidDid(subject)) addSubject(entry, rkey, subject);
-      });
-      const listsComplete = await this.readCollection(remoteDid, AT_LISTBLOCK_COLLECTION, (rkey, value) => {
-        const parsed = parseListUri(value['subject']);
-        if (parsed) entry.listBlocks.set(rkey, parsed.uri);
-      });
-      entry.complete = blocksComplete && listsComplete;
-    } catch (error) {
+    // Every collection is read, whatever became of the one before: a block record already read stays a block when
+    // the listblock read fails (a budget run out, a PDS gone mid-way), and the reverse.
+    const reads: Array<[string, CollectionRead]> = [
+      [
+        BLOCK_COLLECTION,
+        await this.readCollection(remoteDid, BLOCK_COLLECTION, (rkey, value) => {
+          const subject = typeof value['subject'] === 'string' ? value['subject'].trim() : '';
+          if (isValidDid(subject)) addSubject(entry, rkey, subject);
+        }),
+      ],
+      [
+        AT_LISTBLOCK_COLLECTION,
+        await this.readCollection(remoteDid, AT_LISTBLOCK_COLLECTION, (rkey, value) => {
+          const parsed = parseListUri(value['subject']);
+          if (parsed) entry.listBlocks.set(rkey, parsed.uri);
+        }),
+      ],
+    ];
+    entry.complete = reads.every(([, read]) => read.complete);
+    const failures = reads
+      .filter(([, read]) => read.error !== undefined)
+      .map(([collection, read]) => ({ collection, pages: read.pages, error: read.error }));
+
+    if (reads.every(([, read]) => read.pages === 0)) {
       this.options.logger?.warn('[at-blocks] could not read the blocks of a remote account; treating as unknown', {
         did: remoteDid,
-        error: errorMessage(error),
+        error: failures.map((failure) => failure.error).join('; '),
       });
       const failed = { failed: true } as const;
       this.cache.set(remoteDid, failed, this.failureTtlMs);
       return failed;
     }
+    if (failures.length > 0) {
+      this.options.logger?.warn('[at-blocks] remote blocks read only in part', { did: remoteDid, failures });
+    }
+    // A partial result (a page unread or failed) is kept only briefly: what was not read is unknown, never "not blocked".
     this.cache.set(remoteDid, entry, entry.complete ? this.ttlMs : this.partialTtlMs);
     return entry;
   }
 
-  /** Page a collection; true when every page was read. A failure on the first page throws. */
+  /** Page a collection. A failed page ends the read: what was read before it stands, the rest is unread. */
   private async readCollection(
     did: string,
     collection: string,
     onRecord: (rkey: string, value: Record<string, unknown>) => void,
-  ): Promise<boolean> {
+  ): Promise<CollectionRead> {
     let cursor: string | null = null;
     for (let page = 0; page < this.maxPages; page += 1) {
       let result;
       try {
         result = await this.options.reader.listRecords(did, collection, { cursor, limit: 100 });
       } catch (error) {
-        if (page === 0) throw error;
-        this.options.logger?.warn('[at-blocks] remote blocks read only in part', {
-          did,
-          collection,
-          pages: page,
-          error: errorMessage(error),
-        });
-        return false;
+        return { complete: false, pages: page, error: errorMessage(error) };
       }
       for (const record of result.records) onRecord(record.rkey, record.value);
       cursor = result.cursor;
-      if (!cursor) return true;
+      if (!cursor) return { complete: true, pages: page + 1 };
     }
-    return false;
+    return { complete: false, pages: this.maxPages };
   }
 }
