@@ -203,24 +203,29 @@ export class AtRemoteBlockChecker {
     const journal = this.readJournals.start(remoteDid);
     // Every collection is read, whatever became of the one before: a block record already read stays a block when
     // the listblock read fails (a budget run out, a PDS gone mid-way), and the reverse.
-    const reads: Array<[string, CollectionRead]> = [
-      [
-        BLOCK_COLLECTION,
-        await this.readCollection(remoteDid, BLOCK_COLLECTION, (rkey, value) => {
-          const subject = typeof value['subject'] === 'string' ? value['subject'].trim() : '';
-          if (isValidDid(subject)) addSubject(entry, rkey, subject);
-        }),
-      ],
-      [
-        AT_LISTBLOCK_COLLECTION,
-        await this.readCollection(remoteDid, AT_LISTBLOCK_COLLECTION, (rkey, value) => {
-          const parsed = parseListUri(value['subject']);
-          if (parsed) entry.listBlocks.set(rkey, parsed.uri);
-        }),
-      ],
-    ];
-    // From here to the cache nothing waits, so no commit can slip between the replay and the cached result.
-    this.readJournals.finish(remoteDid, journal);
+    let reads: Array<[string, CollectionRead]>;
+    try {
+      reads = [
+        [
+          BLOCK_COLLECTION,
+          await this.readCollection(remoteDid, BLOCK_COLLECTION, (rkey, value) => {
+            const subject = typeof value['subject'] === 'string' ? value['subject'].trim() : '';
+            if (isValidDid(subject)) addSubject(entry, rkey, subject);
+          }),
+        ],
+        [
+          AT_LISTBLOCK_COLLECTION,
+          await this.readCollection(remoteDid, AT_LISTBLOCK_COLLECTION, (rkey, value) => {
+            const parsed = parseListUri(value['subject']);
+            if (parsed) entry.listBlocks.set(rkey, parsed.uri);
+          }),
+        ],
+      ];
+    } finally {
+      // Also when the read throws, so no journal is left running (and collecting commits) for it.
+      // From here to the cache nothing waits, so no commit can slip between the replay and the cached result.
+      this.readJournals.finish(remoteDid, journal);
+    }
     if (journal.overflowed) {
       // Too much changed while reading to bring the result up to date: answer unknown, cache nothing.
       this.options.logger?.warn('[at-blocks] remote repo changed too much while it was read; not cached', { did: remoteDid });

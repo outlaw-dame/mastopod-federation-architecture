@@ -220,6 +220,16 @@ describe("AtRemoteBlockChecker (blocks read from the remote account's own repo)"
     expect(await checking).toBe(false);
   });
 
+  it("a read that throws leaves no journal running (commits are not kept for it afterwards)", async () => {
+    const { repos, checker } = harness();
+    // A reader answering a page it should not (no records array): the read throws past readCollection's catch.
+    repos.listRecords.mockResolvedValueOnce({ records: null as never, cursor: null });
+    await expect(checker.blocks(MALLORY, ALICE)).rejects.toThrow();
+    expect((checker as any).readJournals.size).toBe(0);
+    checker.applyCommit({ repoDid: MALLORY, operation: "create", collection: "app.bsky.graph.block", rkey: "b9", record: { subject: ALICE } });
+    expect((checker as any).readJournals.size).toBe(0);
+  });
+
   it("a commit seen while nothing could be read still counts (partial, not a failure)", async () => {
     const { repos, checker } = harness();
     repos.failCollectionAtPage.set(`${MALLORY} app.bsky.graph.listblock`, 0);
