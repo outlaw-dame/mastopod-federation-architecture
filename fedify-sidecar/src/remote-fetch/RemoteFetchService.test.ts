@@ -34,6 +34,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  server.closeAllConnections();
   await new Promise<void>((resolve) => server.close(() => resolve()));
 });
 
@@ -264,6 +265,27 @@ describe("RemoteFetchService hardening", () => {
     expect(await svc.fetch({ url: `${base}/public` })).toMatchObject({ ok: true });
     expect(requests.at(-1)?.signature).toBeUndefined();
     expect(await svc.fetch({ url: `${base}/public`, signAs: "https://pod.example/alice" })).toEqual({ ok: false, status: 502, reason: "signing-failed" });
+  });
+
+  it("ends a body that keeps trickling in past the deadline", async () => {
+    routes.set("/trickle", (_req, res) => {
+      res.setHeader("content-type", "application/activity+json");
+      res.write('{"id":"x","filler":"');
+      const timer = setInterval(() => res.write("x"), 100);
+      res.on("close", () => clearInterval(timer));
+    });
+    const started = Date.now();
+    const result = await service({ timeoutMs: 1000 }).svc.fetch({ url: `${base}/trickle` });
+    expect(result).toEqual({ ok: false, status: 504, reason: "timeout" });
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it("does not wait on signing past the deadline", async () => {
+    routes.set("/public", json({ id: `${base}/public`, type: "Note" }));
+    const started = Date.now();
+    const result = await service({ timeoutMs: 1000, sign: () => new Promise(() => undefined) }).svc.fetch({ url: `${base}/public` });
+    expect(result).toEqual({ ok: false, status: 504, reason: "timeout" });
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 
   it("gives up at the overall deadline instead of per hop", async () => {

@@ -72,6 +72,15 @@ export interface RemoteFetchRequest {
   jsonLdContext?: string;
 }
 
+export interface RemoteFetchRequestOptions {
+  method: "GET";
+  headers: Record<string, string>;
+  headersTimeout: number;
+  bodyTimeout: number;
+  /** Aborts the request, body included, at the read's overall deadline. */
+  signal: AbortSignal;
+}
+
 export interface RemoteFetchCache {
   get(key: string): Promise<string | null>;
   set(key: string, value: string, ttlSeconds: number): Promise<void>;
@@ -91,7 +100,7 @@ export interface RemoteFetchDeps {
   instanceActorUri: string;
   userAgent: string;
   /** Defaults to the sidecar's egress policy; injectable for tests. */
-  request?: (url: string, options: { method: "GET"; headers: Record<string, string>; headersTimeout: number; bodyTimeout: number }) => Promise<Dispatcher.ResponseData>;
+  request?: (url: string, options: RemoteFetchRequestOptions) => Promise<Dispatcher.ResponseData>;
   maxBytes?: number;
   timeoutMs?: number;
   cacheTtlSeconds?: number;
@@ -212,7 +221,9 @@ export class RemoteFetchService {
       const remaining = ctx.deadline - Date.now();
       if (remaining <= 0) return { ok: false, status: 504, reason: "timeout" };
 
-      const signed = await this.deps.sign(ctx.signer, current.href).catch(() => null);
+      const signing = await withDeadline(this.deps.sign(ctx.signer, current.href).catch(() => null), remaining);
+      if (signing === DEADLINE) return { ok: false, status: 504, reason: "timeout" };
+      const signed = signing;
       // A read for a pod user must carry that user's signature. A system read
       // the instance actor can't sign goes out unsigned, as the pod's own
       // direct fetch always did.
@@ -225,15 +236,28 @@ export class RemoteFetchService {
       }
       if (ctx.jsonLdContext) headers["jsonldcontext"] = ctx.jsonLdContext;
 
+      const left = ctx.deadline - Date.now();
+      if (left <= 0) return { ok: false, status: 504, reason: "timeout" };
+      // undici's timeouts measure inactivity; this signal ends the whole hop
+      // (connect, headers and a slowly trickled body) at the deadline.
+      const signal = AbortSignal.timeout(left);
       let response: Dispatcher.ResponseData;
       try {
-        const hopTimeout = Math.max(1, Math.min(this.timeoutMs, ctx.deadline - Date.now()));
-        response = await (this.deps.request ?? defaultRequest)(current.href, {
+        const hopTimeout = Math.max(1, Math.min(this.timeoutMs, left));
+        const pending = (this.deps.request ?? defaultRequest)(current.href, {
           method: "GET",
           headers,
           headersTimeout: hopTimeout,
           bodyTimeout: hopTimeout,
+          signal,
         });
+        // The target check resolves DNS before the signal is in play: bound it too.
+        const settled = await withDeadline(pending, left);
+        if (settled === DEADLINE) {
+          void pending.then((late) => late.body.dump().catch(() => undefined), () => undefined);
+          return { ok: false, status: 504, reason: "timeout" };
+        }
+        response = settled;
       } catch (error) {
         if (isUnsafeActivityPubTargetError(error)) return { ok: false, status: 403, reason: "unsafe-target" };
         if (isTimeout(error)) return { ok: false, status: 504, reason: "timeout" };
@@ -281,7 +305,7 @@ export class RemoteFetchService {
 
       let text: string;
       try {
-        text = await readCapped(response.body, this.maxBytes);
+        text = await readCapped(response.body, this.maxBytes, signal);
       } catch (error) {
         if ((error as Error).message === "too-large") return { ok: false, status: 413, reason: "too-large" };
         if (isTimeout(error)) return { ok: false, status: 504, reason: "timeout" };
@@ -331,10 +355,7 @@ export class RemoteFetchService {
   }
 }
 
-function defaultRequest(
-  url: string,
-  options: { method: "GET"; headers: Record<string, string>; headersTimeout: number; bodyTimeout: number },
-): Promise<Dispatcher.ResponseData> {
+function defaultRequest(url: string, options: RemoteFetchRequestOptions): Promise<Dispatcher.ResponseData> {
   return secureActivityPubRequest(url, options);
 }
 
@@ -397,20 +418,52 @@ function sameOrigin(a: string, b: string): boolean {
 
 function isTimeout(error: unknown): boolean {
   const code = (error as { code?: string } | null)?.code ?? "";
-  return /TIMEOUT/i.test(code) || (error as Error | null)?.name === "TimeoutError";
+  const name = (error as Error | null)?.name;
+  return /TIMEOUT/i.test(code) || name === "TimeoutError" || name === "AbortError";
 }
 
-async function readCapped(body: Dispatcher.ResponseData["body"], maxBytes: number): Promise<string> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of body) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
-    total += buffer.byteLength;
-    if (total > maxBytes) {
-      body.destroy();
-      throw new Error("too-large");
-    }
-    chunks.push(buffer);
+function timeoutError(): Error {
+  const error = new Error("remote read deadline reached");
+  error.name = "TimeoutError";
+  return error;
+}
+
+const DEADLINE = Symbol("deadline");
+
+/** The promise's value, or DEADLINE if it hasn't settled within `ms`. */
+async function withDeadline<T>(promise: Promise<T>, ms: number): Promise<T | typeof DEADLINE> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<typeof DEADLINE>((resolve) => {
+        timer = setTimeout(() => resolve(DEADLINE), Math.max(0, ms));
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function readCapped(body: Dispatcher.ResponseData["body"], maxBytes: number, signal: AbortSignal): Promise<string> {
+  // Ends a body that keeps trickling in past the deadline (undici's bodyTimeout only measures gaps).
+  const onAbort = () => body.destroy(signal.reason instanceof Error ? signal.reason : timeoutError());
+  if (signal.aborted) onAbort();
+  else signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of body) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+      total += buffer.byteLength;
+      if (total > maxBytes) {
+        body.destroy();
+        throw new Error("too-large");
+      }
+      chunks.push(buffer);
+    }
+    return Buffer.concat(chunks).toString("utf8");
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
 }
