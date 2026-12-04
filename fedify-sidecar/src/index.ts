@@ -30,6 +30,7 @@ import {
 } from "./queue/sidecar-redis-queue.js";
 import { createSigningClient } from "./signing/signing-client.js";
 import { createRedPandaProducer } from "./streams/redpanda-producer.js";
+import { bearerTokenMatches } from "./security/bearer-token.js";
 import { createSearchIndexerService, SearchIndexerService } from "./search/service/SearchIndexerService.js";
 import {
   OpenSearchBootstrapService,
@@ -2375,8 +2376,7 @@ async function main() {
       }
 
       const authHeader = (request.headers["authorization"] as string) || "";
-      const [scheme, token] = authHeader.split(" ");
-      if (scheme !== "Bearer" || token !== config.sidecarToken) {
+      if (!bearerTokenMatches(authHeader, config.sidecarToken)) {
         reply.status(401).send({
           error: "Unauthorized",
           message: translateLocale(locale, "common.unauthorized"),
@@ -2433,8 +2433,7 @@ async function main() {
 
     const isAuthorizedSidecarInternalRequest = (request: FastifyRequest): boolean => {
       const authHeader = (request.headers["authorization"] as string) || "";
-      const [scheme, token] = authHeader.split(" ");
-      return scheme === "Bearer" && token === config.sidecarToken;
+      return bearerTokenMatches(authHeader, config.sidecarToken);
     };
 
     if (config.enableApInteropMediaFixtures) {
@@ -2602,8 +2601,7 @@ async function main() {
     // OutboxIntentWorker returns before any recipient normalization or fan-out.
     app.post("/webhook/outbox-observation", async (request, reply) => {
       const authHeader = (request.headers["authorization"] as string) || "";
-      const [scheme, token] = authHeader.split(" ");
-      if (scheme !== "Bearer" || token !== config.sidecarToken) {
+      if (!bearerTokenMatches(authHeader, config.sidecarToken)) {
         reply.status(401).send({ error: "Unauthorized" });
         return;
       }
@@ -2770,8 +2768,7 @@ async function main() {
     app.post("/webhook/outbox", async (request, reply) => {
       const requestStartedAt = Date.now();
       const authHeader = (request.headers["authorization"] as string) || "";
-      const [scheme, token] = authHeader.split(" ");
-      if (scheme !== "Bearer" || token !== config.sidecarToken) {
+      if (!bearerTokenMatches(authHeader, config.sidecarToken)) {
         promMetrics.outboundWebhookRequestsTotal.inc({ status: "unauthorized" });
         reply.status(401).send({ error: "Unauthorized" });
         return;
@@ -3616,8 +3613,8 @@ async function main() {
         // AT access token for managed accounts without requiring an app password.
         app.post('/api/internal/atproto/session', async (request, reply) => {
           const authHeader = (request.headers.authorization as string | undefined) ?? '';
-          const [scheme, token] = authHeader.split(' ');
-          if (scheme !== 'Bearer' || token !== (process.env['ACTIVITYPODS_TOKEN'] || '')) {
+          // An unset ACTIVITYPODS_TOKEN must close this endpoint, not open it to `Bearer `.
+          if (!bearerTokenMatches(authHeader, process.env['ACTIVITYPODS_TOKEN'])) {
             reply.status(401).send({ error: 'Unauthorized' });
             return;
           }
