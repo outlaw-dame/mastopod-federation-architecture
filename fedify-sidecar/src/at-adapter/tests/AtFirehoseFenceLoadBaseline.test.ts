@@ -33,6 +33,20 @@ describe("disposable Sync source-fence scaling baseline", () => {
       expect(winners).toHaveLength(1);
       const winner = winners[0]!;
       const store = stores[winner.index]!;
+      // Losing replicas stay active as standbys for the whole timed interval,
+      // retrying acquisition on their own Redis connections as the consumer
+      // does, so 2/4-worker samples measure the owner under real contention.
+      // A standby must never win while the owner holds the lease.
+      let contending = true;
+      let standbyAttempts = 0;
+      const standbys = stores.filter((_, index) => index !== winner.index)
+        .map(async (standby) => {
+          while (contending) {
+            const stolen = await standby.tryAcquire(id);
+            if (stolen) throw new Error("Standby acquired a lease the owner still holds");
+            standbyAttempts++;
+          }
+        });
       const latencies: number[] = [];
       const count = 512;
       const rssBefore = process.memoryUsage().rss;
@@ -49,6 +63,9 @@ describe("disposable Sync source-fence scaling baseline", () => {
         }
       }
       const durationMs = performance.now()-t0;
+      contending = false;
+      await Promise.all(standbys);
+      expect(standbyAttempts > 0).toBe(workers > 1);
       const committed = await store.getResumeCursor(id, winner.claim);
       expect(committed).toBe(count);
       await store.release(id, winner.claim);
@@ -56,6 +73,7 @@ describe("disposable Sync source-fence scaling baseline", () => {
       const pct=(p:number)=>Number(latencies[Math.ceil(p*count)-1]!.toFixed(3));
       const sample={
         label:"disposable-redis-only",workers,activeSourceOwners:1,
+        contendingStandbys:workers-1,standbyAcquireAttempts:standbyAttempts,
         acknowledgedEvents:count,checkpointEvery:64,
         ackLatencyMs:{p50:pct(.50),p95:pct(.95),p99:pct(.99)},
         ackPerSecond:Number((1000*count/durationMs).toFixed(2)),
