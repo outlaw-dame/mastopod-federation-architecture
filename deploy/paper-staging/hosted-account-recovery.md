@@ -64,6 +64,20 @@ a Space-only grant on the public repo write endpoint. The
 and [protected Fuseki proof](https://github.com/outlaw-dame/activity-pods/actions/runs/47303811535)
 also passed.
 
+[ActivityPods draft PR #343](https://github.com/outlaw-dame/activity-pods/pull/343)
+adds an owner- and DID-bound block source to the disposable CAR exporter.
+The [signed repository CI](https://github.com/outlaw-dame/activity-pods/actions/runs/47304669230)
+passed: a complete signed CAR reconstructed byte-for-byte from a separate
+memory-backed source. Missing or corrupt blocks fail without falling back to
+the SQL block table. Existing PostgreSQL head checks remain in this test.
+
+The next implementation step is a real protected per-Pod block store, bound
+to the owner WebID and DID using the existing Pod location resolver. Keep
+writes content-addressed and immutable. Verify durable block readback before
+publishing a new head, and make retries resume safely after partial writes.
+Run acceptance with actual Pod storage and two disposable identities.
+The separate in-memory reader proof does not establish Pod persistence.
+
 The signed store persists commit and MST blocks in PostgreSQL. The Pod adapter
 persists the owner-specific identity binding and repo head metadata inside the
 owner's dataset. Lamont requires the repository itself to live in the user's
