@@ -3,6 +3,7 @@ import { config } from '../config/config';
 import { logger } from '../logger';
 import { pushToDlq } from './dlq';
 import { initRedis, redis } from './redisClient';
+import { assertPrivateMediaConfig } from '../storage/filebaseClient';
 import { canScheduleRetry, drainDueRetries, retryAttemptForMessage, scheduleRetry } from './retryScheduler';
 import { errorCode, errorMessage, errorStatusCode, isRetryableError } from '../utils/errorHandling';
 import { sanitizeMessageForDlq } from '../utils/messageSanitization';
@@ -34,6 +35,9 @@ export async function runSecureWorker(params: {
   handler: (message: Record<string, string>) => Promise<void>;
   batchHandler?: (messages: WorkerEnvelope[]) => Promise<BatchHandlerResult | void>;
 }): Promise<void> {
+  // Refuse to start a worker whose private-media settings would publish
+  // private media (shared bucket, IPFS provider, missing signing secret).
+  assertPrivateMediaConfig();
   await initRedis();
   const consumerId = `${params.consumer}-${hostname()}-${process.pid}`;
   let failureStreak = 0;

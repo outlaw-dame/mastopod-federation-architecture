@@ -65,6 +65,7 @@ import {
 import { logger } from "./utils/logger.js";
 import { ActivityPodsClient } from "./services/activitypods-client.js";
 import { registerAtXrpcRoutes, attachSubscribeReposWebSocket } from "./at-adapter/xrpc/AtXrpcFastifyBridge.js";
+import { registerAtAdminSubjectStatusRoutes } from "./at-adapter/xrpc/AtAdminSubjectStatusRoutes.js";
 import { registerOAuthRoutes } from "./at-adapter/oauth/OAuthFastifyBridge.js";
 import { OAuthParStore, OAuthAuthorizationCodeStore, OAuthRefreshTokenStore, OAuthGrantStore, OAuthDpopNonceStore, OAuthConsentChallengeStore, OAuthRateLimitStore } from "./at-adapter/oauth/OAuthRedisStores.js";
 import { OAuthAsKeyManager } from "./at-adapter/oauth/OAuthAsKeyManager.js";
@@ -124,9 +125,10 @@ import { ExternalPdsClient } from "./at-adapter/external/ExternalPdsClient.js";
 import { RedisExternalAtSessionStore } from "./at-adapter/external/ExternalAtSessionStore.js";
 import { ExternalWriteGateway } from "./at-adapter/external/ExternalWriteGateway.js";
 import { ExternalReadGateway } from "./at-adapter/external/ExternalReadGateway.js";
-import { DefaultAtBlobStore } from "./at-adapter/blob/AtBlobStore.js";
+import { createAtBlobStoreFromEnv, MediaPipelineAtBlobStore } from "./at-adapter/blob/AtBlobStore.js";
 import { DefaultBlobReferenceMapper } from "./at-adapter/blob/BlobReferenceMapper.js";
 import { DefaultAtBlobUploadService } from "./at-adapter/blob/AtBlobUploadService.js";
+import { AtBlobLifecycle, type BlobLifecycleIndex } from "./at-adapter/blob/AtBlobLifecycle.js";
 // AT local fixture signing (dev/test only — activated by AT_LOCAL_FIXTURE=true)
 import { LocalAtSigningService } from "./signing/LocalAtSigningService.js";
 // AT adapter — projection
@@ -251,6 +253,7 @@ import { QdrantFeedCandidateService } from "./search/queries/QdrantFeedCandidate
 import { FeedRegistry } from "./feed/FeedRegistry.js";
 import { DefaultPodFeedService } from "./feed/PodFeedService.js";
 import { DefaultPodHydrationService } from "./feed/PodHydrationService.js";
+import { FeedMediaLinker } from "./feed/FeedMediaLinker.js";
 import { OpenSearchFeedProvider } from "./feed/OpenSearchFeedProvider.js";
 import { OpenSearchHydrator } from "./feed/OpenSearchHydrator.js";
 import { QdrantFeedProvider } from "./feed/QdrantFeedProvider.js";
@@ -747,11 +750,11 @@ const config = {
     10,
   ),
   protocolBridgeProfileMediaTtlSec: Number.parseInt(
-    process.env["PROTOCOL_BRIDGE_PROFILE_MEDIA_TTL_SEC"] || `${60 * 60 * 24}`,
+    process.env["PROTOCOL_BRIDGE_PROFILE_MEDIA_TTL_SEC"] || "0",
     10,
   ),
   protocolBridgePostMediaTtlSec: Number.parseInt(
-    process.env["PROTOCOL_BRIDGE_POST_MEDIA_TTL_SEC"] || `${60 * 60 * 24}`,
+    process.env["PROTOCOL_BRIDGE_POST_MEDIA_TTL_SEC"] || "0",
     10,
   ),
   protocolBridgeApNoteLinkPreviewMode: normalizeActivityPubNoteLinkPreviewMode(
@@ -794,6 +797,11 @@ let spamEvaluator: SpamEvaluator | null = null;
 let moderationBridgeRedisClient: Redis | null = null;
 let moderationBridgeStore: ModerationBridgeStore | null = null;
 let identityRepo: RedisIdentityBindingRepository | null = null;
+/** Set once the ATProto side is up; the feed's media linker reads them per request. */
+const feedAtMediaResolvers: {
+  localBlobUrl?: (did: string, cid: string) => Promise<string | null>;
+  pdsEndpoint?: (did: string) => Promise<string | null>;
+} = {};
 let fedifyAdapter: FedifyFederationAdapter | null = null;
 let activityPubReportForwardingService: ActivityPubReportForwardingService | null = null;
 let canonicalActivityPubReportForwarder: CanonicalActivityPubReportForwarder | null = null;
@@ -2104,13 +2112,27 @@ async function main() {
         maxDelayMs: 2_000,
       },
     );
+    // Feed media for both networks: ours linked directly, everyone else's
+    // through the media pipeline's proxy (processed copy, 45-day cache).
+    const feedMediaLinker = new FeedMediaLinker({
+      localOrigins: [
+        process.env["ACTIVITYPODS_URL"] || "",
+        config.atOauthResourceServerOrigin || "",
+        ...(process.env["MEDIA_PUBLIC_ORIGINS"] || "").split(","),
+      ].map((value) => value.trim()).filter(Boolean),
+      pipelineBaseUrl: process.env["MEDIA_PIPELINE_BLOB_BASE_URL"] || undefined,
+      pipelineToken: process.env["MEDIA_PIPELINE_BLOB_TOKEN"] || undefined,
+      resolveLocalBlobUrl: async (did, cid) => feedAtMediaResolvers.localBlobUrl?.(did, cid) ?? null,
+      resolvePdsEndpoint: async (did) => feedAtMediaResolvers.pdsEndpoint?.(did) ?? null,
+      logger: { warn: (meta, message) => logger.warn(meta, message) },
+    });
     const hydrationService = new DefaultPodHydrationService(
       new Map([
         [
           "default",
           config.searchBackend === "opensearch"
-            ? new OpenSearchHydrator(openSearchReader as any)
-            : new QdrantHydrator(qdrantReadConfig),
+            ? new OpenSearchHydrator(openSearchReader as any, {}, feedMediaLinker)
+            : new QdrantHydrator(qdrantReadConfig, feedMediaLinker),
         ],
       ]),
       {
@@ -3033,6 +3055,8 @@ async function main() {
           redisCache: atRedis,
           redisCacheTtlSeconds: config.didDocCacheTtlSeconds,
         });
+        feedAtMediaResolvers.pdsEndpoint = async (did: string) =>
+          (await observedAtIdentityResolver.resolveDocument(did).catch(() => null))?.pdsEndpoint ?? null;
         const atIdentityObservationService = new AtIdentityObservationService(
           observedAtIdentityStore,
           identityRepo,
@@ -3214,9 +3238,45 @@ async function main() {
         });
 
         // ---- Projection worker ----
-        const blobStore             = new DefaultAtBlobStore();
+        // Real blob CIDs (CIDv1 raw sha2-256); bytes stored once in the media
+        // pipeline's hash-keyed bucket when it is configured, Redis otherwise.
+        const blobStoreSelection    = createAtBlobStoreFromEnv(process.env, atRedis);
+        const blobStore             = blobStoreSelection.store;
+        if (blobStoreSelection.warning) {
+          logger.warn({ atBlobStore: blobStoreSelection.kind }, blobStoreSelection.warning);
+        } else {
+          logger.info({ atBlobStore: blobStoreSelection.kind }, "AT blob store ready");
+        }
+        // Blob lifecycle per the ATProto blob spec: uploads are temporary until a
+        // record references them, unreferenced ones are dropped after a grace
+        // period, takedowns stop serving. Bytes no account or ActivityPub asset
+        // uses are deleted from the media bucket.
+        const blobLifecycle = new AtBlobLifecycle(blobStore, atRedis as unknown as BlobLifecycleIndex, {
+          temporaryTtlSeconds: Number(process.env["AT_BLOB_TEMP_TTL_SECONDS"]) || undefined,
+          ...(blobStore instanceof MediaPipelineAtBlobStore ? { janitor: blobStore } : {}),
+        });
+        const blobSweepTimer = setInterval(() => {
+          blobLifecycle.sweepExpiredTemporary().catch((error: unknown) => {
+            logger.warn({ error: error instanceof Error ? error.message : String(error) }, "AT temporary blob sweep failed");
+          });
+        }, 10 * 60_000);
+        blobSweepTimer.unref();
+        feedAtMediaResolvers.localBlobUrl = async (did: string, cid: string) => {
+          const binding = await identityRepo?.getByAtprotoDid(did);
+          if (!binding || binding.atprotoSource === "external") return null;
+          if ((await blobLifecycle.access(did, cid)) !== "ok") return null;
+          const meta = await blobStore.getBlobMetadata(did, cid);
+          const cdnUrl = meta && blobStore.publicUrl ? await blobStore.publicUrl(cid, meta.mimeType) : null;
+          if (cdnUrl) return cdnUrl;
+          const origin = config.atOauthResourceServerOrigin;
+          if (!origin) return null;
+          const url = new URL("/xrpc/com.atproto.sync.getBlob", origin);
+          url.searchParams.set("did", did);
+          url.searchParams.set("cid", cid);
+          return url.toString();
+        };
         const blobReferenceMapper   = new DefaultBlobReferenceMapper();
-        const blobUploadService     = new DefaultAtBlobUploadService(blobStore, blobReferenceMapper);
+        const blobUploadService     = new DefaultAtBlobUploadService(blobStore, blobReferenceMapper, blobLifecycle);
         const profileMediaStore     = new RedisBridgeProfileMediaStore(atRedis, {
           ttlSeconds: config.protocolBridgeProfileMediaTtlSec,
         });
@@ -3282,6 +3342,7 @@ async function main() {
             recordRefResolver,
             subjectResolver,
             targetAliasResolver,
+            blobLifecycle,
             followSerializer:    new DefaultFollowRecordSerializer(),
             likeSerializer:      new DefaultLikeRecordSerializer(),
             repostSerializer:    new DefaultRepostRecordSerializer(),
@@ -3324,6 +3385,11 @@ async function main() {
             aliasStore,
             {
               localPdsOrigin: config.atOauthResourceServerOrigin,
+              localBlobPublicUrl: async (did: string, cid: string) => {
+                if (!blobStore.publicUrl || (await blobLifecycle.access(did, cid)) !== "ok") return null;
+                const meta = await blobStore.getBlobMetadata(did, cid);
+                return meta ? blobStore.publicUrl(cid, meta.mimeType) : null;
+              },
               ...(config.enableProtocolBridgeApToAt
                 ? {
                     activityResolver: new ActivityPubBridgeActivityResolverClient({
@@ -3641,6 +3707,10 @@ async function main() {
           recordReader,
           carExporter,
           blobStore,
+          blobLifecycle,
+          accountStatus: async (did: string) => (await identityRepo?.getByAtprotoDid(did))?.status ?? null,
+          uploadBlobMaxBytes: Number(process.env["AT_BLOB_UPLOAD_MAX_BYTES"]) || 100 * 1024 * 1024,
+          rejectLocationMetadata: process.env["AT_BLOB_REJECT_LOCATION_METADATA"] !== "false",
           handleResolutionReader,
           firehoseSubscriptions,
           repoRegistry,
@@ -3663,6 +3733,13 @@ async function main() {
           sessionService,
           oauthTokenVerifier,
           capabilityGate,
+          uploadBlobMaxBytes: Number(process.env["AT_BLOB_UPLOAD_MAX_BYTES"]) || 100 * 1024 * 1024,
+        });
+        // Account and blob takedowns for this PDS; disabled without a token.
+        registerAtAdminSubjectStatusRoutes(app, {
+          adminToken: process.env["AT_ADMIN_BEARER_TOKEN"] || "",
+          blobLifecycle,
+          identityRepo,
         });
         xrpcServerForWebSocket = xrpcServer;
 
@@ -3693,6 +3770,16 @@ async function main() {
             canonicalPublisher,
             activityPubReportForwardingService: activityPubReportForwardingService || undefined,
             atprotoReportForwardingService: atprotoReportForwardingService || undefined,
+            mediaTakedowns: {
+              pipelineBaseUrl: process.env["MEDIA_PIPELINE_BLOB_BASE_URL"] || undefined,
+              pipelineToken: process.env["MEDIA_PIPELINE_BLOB_TOKEN"] || undefined,
+              setLocalBlobTakedown: async (did: string, cid: string, ref: string | null) => {
+                const binding = await identityRepo?.getByAtprotoDid(did);
+                if (!binding || binding.atprotoSource === "external") return false;
+                await blobLifecycle.setTakedown(did, cid, ref);
+                return true;
+              },
+            },
           });
           moderationBridgeRedisClient = moderationRegistration.redisClient;
           moderationBridgeStore = moderationRegistration.store;

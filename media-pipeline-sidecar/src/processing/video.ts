@@ -1,8 +1,9 @@
 import path from 'node:path';
 import { mkdir, readdir, stat, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
+import { boundedExecOptions, withLocalInputsOnly } from './ffmpegArgs';
 import { promisify } from 'node:util';
-import sharp from 'sharp';
+import sharp from './safeSharp';
 import { VideoPlaybackVariant, VideoStreamingManifest, VideoStreamingVariant } from '../contracts/CanonicalAsset';
 import { config } from '../config/config';
 import { logger } from '../logger';
@@ -10,7 +11,10 @@ import { NonRetryableMediaPipelineError } from '../utils/errorHandling';
 import { sha256File } from '../utils/digest';
 import { assertVideoToolingReady, getFfmpegPath, getFfprobePath } from '../utils/videoTooling';
 
-const execFileAsync = promisify(execFile);
+const rawExecFileAsync = promisify(execFile);
+// Every ffmpeg/ffprobe run here reads local files only and is killed at its timeout.
+const execFileAsync = (binary: string, args: string[], options: { timeout: number }) =>
+  rawExecFileAsync(binary, withLocalInputsOnly(args), boundedExecOptions(options.timeout));
 
 const SUPPORTED_VIDEO_MIME_TYPES = new Set([
   'video/mp4',
@@ -90,6 +94,7 @@ export async function renderVideoRenditions(
   await assertVideoToolingReady();
 
   const probed = await probeVideoMetadata(inputPath);
+  assertVideoWithinLimits(probed);
   const result: VideoRenditionResult = {
     duration: typeof probed.duration === 'number' && Number.isFinite(probed.duration)
       ? String(probed.duration)
@@ -123,11 +128,11 @@ export async function renderVideoRenditions(
   const thumbnailPath = path.join(outputDir, 'video-thumb.webp');
 
   await Promise.all([
-    sharp(posterSourcePath)
+    sharp(posterSourcePath, { limitInputPixels: config.imageMaxInputPixels })
       .resize({ width: config.videoPreviewWidth, withoutEnlargement: true })
       .webp({ quality: 78 })
       .toFile(previewPath),
-    sharp(posterSourcePath)
+    sharp(posterSourcePath, { limitInputPixels: config.imageMaxInputPixels })
       .resize({ width: config.videoThumbnailWidth, withoutEnlargement: true })
       .webp({ quality: 70 })
       .toFile(thumbnailPath)
@@ -194,6 +199,8 @@ async function probeVideoMetadata(
   }
 
   const { stdout } = await execFileAsync(ffprobeBinary, [
+    '-protocol_whitelist',
+    'file',
     '-v',
     'error',
     '-select_streams',
@@ -258,6 +265,8 @@ async function transcodePlaybackVariants(options: {
         '-y',
         '-i',
         options.inputPath,
+        '-map_metadata',
+        '-1',
         '-map',
         '0:v:0',
         '-map',
@@ -448,6 +457,8 @@ async function renderHlsManifest(
         '-y',
         '-i',
         source.filePath,
+        '-map_metadata',
+        '-1',
         '-map',
         '0:v:0',
         '-map',
@@ -561,6 +572,8 @@ async function renderDashManifest(
       '-y',
       '-i',
       defaultSource.filePath,
+      '-map_metadata',
+      '-1',
       '-map',
       '0:v:0',
       '-map',
@@ -700,4 +713,58 @@ function toVariantSlug(label: string): string {
     .replace(/^-+|-+$/g, '');
 
   return slug || 'variant';
+}
+
+/**
+ * Copies a video with container metadata removed: global and per-stream tags,
+ * chapters, and the location atoms phones write (ISO 6709 `©xyz`, Apple's
+ * `com.apple.quicktime.location.ISO6709`, 3GPP `loci`). Streams are copied,
+ * not re-encoded. Returns false when the container cannot be remuxed; the
+ * caller then keeps the source, and renditions still drop the metadata.
+ */
+export async function stripVideoContainerMetadata(
+  inputPath: string,
+  outputPath: string,
+  container: 'mp4' | 'webm' = 'mp4'
+): Promise<boolean> {
+  const ffmpegBinary = getFfmpegPath() || 'ffmpeg';
+  try {
+    await execFileAsync(ffmpegBinary, [
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-i', inputPath,
+      '-map', '0:v', '-map', '0:a?',
+      '-c', 'copy',
+      '-map_metadata', '-1', '-map_chapters', '-1',
+      ...(container === 'mp4' ? ['-movflags', '+faststart'] : []),
+      '-f', container,
+      outputPath
+    ], {
+      timeout: config.videoRenditionTimeoutMs
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+
+/**
+ * A small file can describe a very long or very large video. Refuse those
+ * before any transcode: each rendition would otherwise run to its timeout.
+ */
+export function assertVideoWithinLimits(probed: { duration?: number; width?: number; height?: number }): void {
+  if (typeof probed.duration === 'number' && probed.duration > config.videoMaxDurationSeconds) {
+    throw new NonRetryableMediaPipelineError({
+      code: 'VIDEO_TOO_LONG',
+      message: `Video is longer than ${config.videoMaxDurationSeconds} seconds`
+    });
+  }
+  const width = probed.width ?? 0;
+  const height = probed.height ?? 0;
+  if (width * height > config.videoMaxPixels || width > 16384 || height > 16384) {
+    throw new NonRetryableMediaPipelineError({
+      code: 'VIDEO_TOO_LARGE',
+      message: `Video frame ${width}x${height} exceeds the configured limit`
+    });
+  }
 }

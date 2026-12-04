@@ -10,6 +10,7 @@ import { saveAsset } from '../storage/assetStore';
 import { sha256HexToDigestMultibase } from '../utils/digest';
 import { parsePlaybackVariants, parseStreamingManifests } from '../utils/playbackVariants';
 import { projectToActivityPubMedia } from '../projection/activitypubMedia';
+import { isRemoteOwner, remoteMediaCache, removeRemoteAssetIfUnowned } from '../remote/remoteMediaProxy';
 
 /**
  * MEDIA PIPELINE RULE:
@@ -28,7 +29,7 @@ runSecureWorker({
   batchHandler: async (messages) => {
     const rawMessages = messages.map((message) => message.message);
     const indexedAssets = buildAssets(rawMessages);
-    await indexMediaAssets(indexedAssets);
+    await indexMediaAssets(publicOnly(indexedAssets));
 
     const handledMessageIds: string[] = [];
     const failedMessages: typeof messages = [];
@@ -37,6 +38,7 @@ runSecureWorker({
       const indexedAsset = indexedAssets[index];
       try {
         const persistedAsset = await saveAsset(indexedAsset.asset);
+        await recordRemoteSource(rawMessages[index], persistedAsset);
         await publishMediaEvent(MediaEvents.ASSET_CREATED, {
           asset: persistedAsset,
           signals: indexedAsset.signals,
@@ -59,10 +61,12 @@ runSecureWorker({
 
 async function persistAndPublish(messages: Array<Record<string, string>>): Promise<void> {
   const indexedAssets = buildAssets(messages);
-  await indexMediaAssets(indexedAssets);
+  await indexMediaAssets(publicOnly(indexedAssets));
 
-  for (const indexedAsset of indexedAssets) {
+  for (let index = 0; index < indexedAssets.length; index += 1) {
+    const indexedAsset = indexedAssets[index];
     const persistedAsset = await saveAsset(indexedAsset.asset);
+    await recordRemoteSource(messages[index], persistedAsset);
     await publishMediaEvent(MediaEvents.ASSET_CREATED, {
       asset: persistedAsset,
       signals: indexedAsset.signals,
@@ -71,6 +75,21 @@ async function persistAndPublish(messages: Array<Record<string, string>>): Promi
       },
     });
   }
+}
+
+/** Remote media: map the source URL to the asset so views can be served and counted. */
+async function recordRemoteSource(message: Record<string, string>, asset: CanonicalAsset): Promise<void> {
+  if (!isRemoteOwner(message.ownerId) || !message.sourceUrl) return;
+  const remote = await remoteMediaCache();
+  await remote.record(message.sourceUrl, asset.sha256, asset.mimeType, removeRemoteAssetIfUnowned);
+}
+
+/**
+ * The shared search index is readable across accounts, so private media
+ * (alt text, owner, URLs) is never indexed there.
+ */
+function publicOnly<T extends { asset: CanonicalAsset }>(items: T[]): T[] {
+  return items.filter((item) => item.asset.visibility !== 'private');
 }
 
 function buildAssets(messages: Array<Record<string, string>>): Array<{ asset: CanonicalAsset; signals: ReturnType<typeof parseSafetySignals> }> {
@@ -90,6 +109,7 @@ function buildAssets(messages: Array<Record<string, string>>): Array<{ asset: Ca
       height: message.height ? Number(message.height) : undefined,
       focalPoint: parseFocalPoint(message.focalPoint),
       canonicalUrl: message.canonicalUrl,
+      visibility: message.visibility === 'private' ? 'private' : 'public',
       gatewayUrl: message.gatewayUrl || undefined,
       sourceUrls: message.sourceUrl ? [message.sourceUrl] : undefined,
       variants: {

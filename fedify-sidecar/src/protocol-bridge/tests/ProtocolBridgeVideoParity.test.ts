@@ -49,7 +49,7 @@ describe("protocol bridge video parity", () => {
             $type: "app.bsky.embed.video",
             video: {
               $type: "blob",
-              ref: { $link: "bafkrei-video-1" },
+              ref: { $link: "bafkreid455fptxrxzwyixf7nps3ht255himtakfjne6pt4yxoldgzx6ccy" },
               mimeType: "video/mp4",
               size: 1024,
             },
@@ -73,12 +73,13 @@ describe("protocol bridge video parity", () => {
     expect(intent.content.attachments).toEqual([
       expect.objectContaining({
         mediaType: "video/mp4",
-        cid: "bafkrei-video-1",
+        blobCid: "bafkreid455fptxrxzwyixf7nps3ht255himtakfjne6pt4yxoldgzx6ccy",
+        sha256: "7cef4af9de37cdb08b97ed7cb679ebbd3a193028a9693cf9f31772c66cdfc216",
         byteSize: 1024,
         alt: "A sample bridge video",
         width: 1920,
         height: 1080,
-        url: "https://cdn.example.com/did:plc:alice/bafkrei-video-1",
+        url: "https://cdn.example.com/did:plc:alice/bafkreid455fptxrxzwyixf7nps3ht255himtakfjne6pt4yxoldgzx6ccy",
       }),
     ]);
 
@@ -98,16 +99,13 @@ describe("protocol bridge video parity", () => {
     }
 
     const object = projected.commands[0]?.activity["object"] as Record<string, unknown>;
-    // FEP-1311: when both HTTP URL and CID are present, both are emitted
-    // so recipients can verify integrity and access via IPFS.
+    // An ATProto blob CID is not an IPFS pin, so no ipfs:// URL is emitted; the
+    // digest lets recipients check the bytes match the ATProto blob.
     expect(object["attachment"]).toEqual([
       expect.objectContaining({
         type: "Video",
         mediaType: "video/mp4",
-        url: [
-          "https://cdn.example.com/did:plc:alice/bafkrei-video-1",
-          "ipfs://bafkrei-video-1",
-        ],
+        url: "https://cdn.example.com/did:plc:alice/bafkreid455fptxrxzwyixf7nps3ht255himtakfjne6pt4yxoldgzx6ccy",
         name: "A sample bridge video",
         size: 1024,
         duration: "PT12S",

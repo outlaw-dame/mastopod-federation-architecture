@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { getFfmpegPath } from '../utils/videoTooling.js';
+import { config } from '../config/config.js';
+import { boundedExecOptions, withLocalInputsOnly } from './ffmpegArgs.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -11,9 +13,7 @@ interface EncoderFallbackOptions {
 
 export async function runFfmpeg(args: string[]): Promise<void> {
   const ffmpegBinary = getFfmpegPath() || 'ffmpeg';
-  await execFileAsync(ffmpegBinary, args, {
-    maxBuffer: 10 * 1024 * 1024,
-  });
+  await execFileAsync(ffmpegBinary, withLocalInputsOnly(args), boundedExecOptions(config.videoRenditionTimeoutMs));
 }
 
 export async function runFfmpegWithEncoderFallback(

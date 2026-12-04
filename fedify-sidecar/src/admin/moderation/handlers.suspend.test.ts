@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { handleApplyDecision } from "./handlers.js";
+import { handleApplyDecision, handleRevokeDecision } from "./handlers.js";
 import type { ModerationBridgeDeps, ModerationDecision } from "./types.js";
 
 // ---------------------------------------------------------------------------
@@ -225,5 +225,54 @@ describe("suspend action", () => {
     expect(payload.decision.atLabelEmitted).toBe(false);
     expect(payload.decision.mrfPatched).toBe(false);
     expect(payload.decision.protocols).toBe("none");
+  });
+});
+
+describe("suspend action: the account's media", () => {
+  it("stops all cached media of a suspended remote account, on both protocols, and restores it on revoke", async () => {
+    const setAccountMediaBlocked = vi.fn().mockResolvedValue(true);
+    const deps = { ...makeDeps(), setAccountMediaBlocked } as ModerationBridgeDeps;
+    // A fresh MRF response per call (the shared one can only be read once).
+    deps.mrfInternalFetch = vi.fn().mockImplementation(async () =>
+      new Response(JSON.stringify({ data: { config: { enabled: true, mode: "enforce", revision: 0, config: { rules: [], traceReasons: true } } } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    const response = await handleApplyDecision(
+      makeRequest({
+        targetActorUri: "https://mastodon.example/users/bob",
+        targetAtDid: "did:plc:examplebob12345678",
+        action: "suspend",
+      }),
+      deps,
+    );
+    expect(response.status).toBe(201);
+    const { decision } = (await response.json()) as { decision: ModerationDecision };
+    expect(decision.accountMediaBlocked).toBe(true);
+    expect(setAccountMediaBlocked).toHaveBeenCalledWith(
+      ["https://mastodon.example/users/bob", "did:plc:examplebob12345678"],
+      `moderation-decision:${decision.id}`,
+    );
+
+    (deps.store.getDecision as ReturnType<typeof vi.fn>).mockResolvedValue(decision);
+    (deps.store.patchDecision as ReturnType<typeof vi.fn>).mockResolvedValue({ ...decision, revoked: true });
+    const revoke = await handleRevokeDecision(
+      new Request(`http://localhost/internal/admin/moderation/decisions/${decision.id}/revoke`, {
+        method: "POST",
+        headers: { authorization: "Bearer admin-token", "x-provider-permissions": "provider:write" },
+      }),
+      deps,
+      decision.id,
+    );
+    expect(revoke.status).toBe(200);
+    expect(setAccountMediaBlocked).toHaveBeenLastCalledWith(["https://mastodon.example/users/bob", "did:plc:examplebob12345678"], null);
+  });
+
+  it("other actions leave media alone", async () => {
+    const setAccountMediaBlocked = vi.fn().mockResolvedValue(true);
+    const deps = { ...makeDeps(), setAccountMediaBlocked } as ModerationBridgeDeps;
+    await handleApplyDecision(makeRequest({ targetAtDid: "did:plc:examplebob12345678", action: "warn" }), deps);
+    expect(setAccountMediaBlocked).not.toHaveBeenCalled();
   });
 });

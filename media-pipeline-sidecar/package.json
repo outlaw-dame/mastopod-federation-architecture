@@ -26,7 +26,8 @@
     "worker:process:video": "tsx src/workers/processVideoWorker.ts",
     "worker:rendition:video": "tsx src/workers/videoRenditionWorker.ts",
     "worker:finalize": "tsx src/workers/finalizeWorker.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --experimental-test-module-mocks --test tests/*.test.ts"
   },
   "engines": {
     "node": ">=20.0.0"

@@ -38,7 +38,26 @@ function mergeOptionalNumber(primary?: number, secondary?: number): number | und
   return typeof primary === 'number' ? primary : secondary;
 }
 
-function mergeCanonicalAsset(existing: CanonicalAsset, incoming: CanonicalAsset): CanonicalAsset {
+export function assetVisibility(asset: CanonicalAsset): 'public' | 'private' {
+  return asset.visibility === 'private' ? 'private' : 'public';
+}
+
+export function mergeCanonicalAsset(existing: CanonicalAsset, incoming: CanonicalAsset): CanonicalAsset {
+  // Same bytes, different audience. Public wins: once any post has made the
+  // bytes public, the public tier serves them, and a later private ingest of
+  // identical bytes reveals nothing new by reusing it. A private record is
+  // promoted when a public ingest of the same bytes arrives.
+  if (assetVisibility(existing) === 'private' && assetVisibility(incoming) === 'public') {
+    return mergeCanonicalAsset({
+      ...existing,
+      visibility: 'public',
+      canonicalUrl: incoming.canonicalUrl,
+      cid: incoming.cid,
+      gatewayUrl: incoming.gatewayUrl,
+      variants: incoming.variants
+    }, incoming);
+  }
+
   const firstSeenAt = existing.firstSeenAt || existing.createdAt || incoming.firstSeenAt || incoming.createdAt;
   const ownerIds = [...new Set([
     ...(Array.isArray(existing.ownerIds) ? existing.ownerIds : []),
@@ -53,6 +72,7 @@ function mergeCanonicalAsset(existing: CanonicalAsset, incoming: CanonicalAsset)
 
   return {
     ...existing,
+    visibility: assetVisibility(existing),
     ownerIds,
     sourceUrls: sourceUrls.length > 0 ? sourceUrls : undefined,
     cid: mergeOptionalString(existing.cid, incoming.cid),
@@ -249,4 +269,23 @@ export async function loadAllAssets(): Promise<CanonicalAsset[]> {
   const raw = await fs.readFile(filePath, 'utf-8');
   const parsed = JSON.parse(raw) as { assets: CanonicalAsset[] };
   return parsed.assets;
+}
+
+/** Removes an asset record (its objects are deleted by the caller). */
+export async function deleteAsset(assetId: string): Promise<void> {
+  if (config.assetStoreBackend === 'redis') {
+    await initRedis();
+    await redis.del(redisAssetKey(assetId));
+    await redis.sRem(redisIndexKey, assetId);
+    return;
+  }
+
+  await ensureStore();
+  const filePath = getFilePath();
+  const raw = await fs.readFile(filePath, 'utf-8');
+  const parsed = JSON.parse(raw) as { assets: CanonicalAsset[] };
+  const remaining = parsed.assets.filter((asset) => asset.assetId !== assetId);
+  if (remaining.length !== parsed.assets.length) {
+    await fs.writeFile(filePath, JSON.stringify({ ...parsed, assets: remaining }, null, 2), 'utf-8');
+  }
 }

@@ -1,0 +1,242 @@
+/**
+ * Remote media cache: one retention setting (days since last view), refetch
+ * after eviction, takedowns checked before serving, and signed proxy links.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  RemoteMediaCache,
+  remoteSourceId,
+  signRemoteProxyPath,
+  verifyRemoteProxyPath,
+  verifyRemoteProxyPathWithRotation,
+  type RemoteCacheStore
+} from '../src/remote/remoteMediaCache.ts';
+
+class MemoryStore implements RemoteCacheStore {
+  values = new Map<string, string>();
+  zsets = new Map<string, Map<string, number>>();
+  sets = new Map<string, Set<string>>();
+
+  async get(key: string) { return this.values.get(key) ?? null; }
+  async set(key: string, value: string, options?: { NX?: boolean }) {
+    if (options?.NX && this.values.has(key)) return null;
+    this.values.set(key, value);
+    return 'OK';
+  }
+  async del(keys: string | string[]) {
+    let removed = 0;
+    // Like Redis DEL: removes a key of any type.
+    for (const key of Array.isArray(keys) ? keys : [keys]) if (this.values.delete(key) || this.sets.delete(key)) removed += 1;
+    return removed;
+  }
+  async zAdd(key: string, members: Array<{ score: number; value: string }>) {
+    const zset = this.zsets.get(key) ?? new Map<string, number>();
+    for (const member of members) zset.set(member.value, member.score);
+    this.zsets.set(key, zset);
+    return members.length;
+  }
+  async zRem(key: string, members: string | string[]) {
+    let removed = 0;
+    for (const member of Array.isArray(members) ? members : [members]) if (this.zsets.get(key)?.delete(member)) removed += 1;
+    return removed;
+  }
+  async zRangeByScore(key: string, min: number | string, max: number | string, options?: { LIMIT: { offset: number; count: number } }) {
+    const lo = min === '-inf' ? -Infinity : Number(min);
+    const hi = max === '+inf' ? Infinity : Number(max);
+    const items = [...(this.zsets.get(key) ?? new Map()).entries()]
+      .filter(([, score]) => score >= lo && score <= hi)
+      .sort((a, b) => a[1] - b[1])
+      .map(([value]) => value);
+    return options ? items.slice(options.LIMIT.offset, options.LIMIT.offset + options.LIMIT.count) : items;
+  }
+  async sAdd(key: string, members: string | string[]) {
+    const set = this.sets.get(key) ?? new Set<string>();
+    for (const member of Array.isArray(members) ? members : [members]) set.add(member);
+    this.sets.set(key, set);
+    return 1;
+  }
+  async sRem(key: string, members: string | string[]) {
+    for (const member of Array.isArray(members) ? members : [members]) this.sets.get(key)?.delete(member);
+    return 1;
+  }
+  async sCard(key: string) { return this.sets.get(key)?.size ?? 0; }
+  async sMembers(key: string) { return [...(this.sets.get(key) ?? [])]; }
+  async incr(key: string) {
+    const next = Number(this.values.get(key) ?? '0') + 1;
+    this.values.set(key, String(next));
+    return next;
+  }
+  async expire() { return true; }
+}
+
+const DAY = 24 * 60 * 60 * 1000;
+const SHA = 'a'.repeat(64);
+const URL_A = 'https://mastodon.example/system/media_attachments/files/1/original/photo.jpg';
+const URL_B = 'https://cdn.other.example/img/same-bytes.jpg';
+
+function setup() {
+  const clock = { t: Date.UTC(2026, 11, 3) };
+  const store = new MemoryStore();
+  const cache = new RemoteMediaCache(store, { retentionDays: 45, now: () => clock.t });
+  const removed: string[] = [];
+  const remover = async (sha: string) => { removed.push(sha); };
+  return { clock, store, cache, removed, remover };
+}
+
+test('remote media unviewed for 45 days is dropped; a view restarts the clock', async () => {
+  const { clock, cache, removed, remover } = setup();
+  await cache.record(URL_A, SHA, 'image/webp');
+  clock.t += 44 * DAY;
+  await cache.touch(URL_A);
+  clock.t += 44 * DAY;
+  assert.equal(await cache.evictUnviewed(remover), 0);
+  assert.ok(await cache.lookup(URL_A));
+
+  clock.t += 2 * DAY;
+  assert.equal(await cache.evictUnviewed(remover), 1);
+  assert.equal(await cache.lookup(URL_A), null);
+  assert.deepEqual(removed, [SHA]);
+});
+
+test('bytes stay while another source still points at them', async () => {
+  const { clock, cache, removed, remover } = setup();
+  await cache.record(URL_A, SHA, 'image/webp');
+  clock.t += 30 * DAY;
+  await cache.record(URL_B, SHA, 'image/webp');
+  clock.t += 16 * DAY;
+  assert.equal(await cache.evictUnviewed(remover), 1);
+  assert.deepEqual(removed, []);
+  assert.ok(await cache.lookup(URL_B));
+});
+
+test('a takedown by URL or by hash is checked before serving and drops the cached copy', async () => {
+  const { cache, removed, remover } = setup();
+  await cache.record(URL_A, SHA, 'image/webp');
+  await cache.record(URL_B, SHA, 'image/webp');
+  await cache.block({ sha256: SHA }, 'MOD-9', remover);
+  assert.equal(await cache.isBlocked(URL_A, SHA), true);
+  assert.equal(await cache.lookup(URL_A), null);
+  assert.equal(await cache.lookup(URL_B), null);
+  assert.deepEqual(removed, [SHA]);
+
+  await cache.unblock({ sha256: SHA });
+  assert.equal(await cache.isBlocked(URL_A, SHA), false);
+  await cache.block({ sourceUrl: URL_A }, 'MOD-10', remover);
+  assert.equal(await cache.isBlocked(URL_A), true);
+  assert.equal(await cache.isBlocked(URL_B), false);
+});
+
+test('one view starts one fetch', async () => {
+  const { cache } = setup();
+  assert.equal(await cache.claimFetch(URL_A), true);
+  assert.equal(await cache.claimFetch(URL_A), false);
+  await cache.record(URL_A, SHA, 'image/webp');
+  assert.equal(await cache.claimFetch(URL_A), true);
+});
+
+test('URLs are keyed without their fragment and must be http(s) without credentials', () => {
+  assert.equal(remoteSourceId(`${URL_A}#x`), remoteSourceId(URL_A));
+  assert.throws(() => remoteSourceId('file:///etc/passwd'));
+  assert.throws(() => remoteSourceId('https://user:pass@example.com/a.jpg'));
+});
+
+test('proxy links verify only with the key that signed them and the same URL', () => {
+  const path = signRemoteProxyPath(URL_A, 'proxy-secret');
+  assert.deepEqual(verifyRemoteProxyPath(path, 'proxy-secret'), { url: URL_A });
+  assert.equal(verifyRemoteProxyPath(path, 'other-secret'), null);
+  assert.equal(verifyRemoteProxyPath(path, ''), null);
+  const [, , , sig] = path.split('/');
+  const forged = `/media/proxy/${sig}/${Buffer.from(URL_B).toString('base64url')}`;
+  assert.equal(verifyRemoteProxyPath(forged, 'proxy-secret'), null);
+});
+
+test('suspending an account drops its cached files and stops serving them, by any link', async () => {
+  const { cache, removed, remover } = setup();
+  const ACCOUNT = 'https://mastodon.example/users/bob';
+  await cache.linkAccount(URL_A, ACCOUNT);
+  await cache.record(URL_A, SHA, 'image/webp');
+  assert.equal(await cache.blockAccount(ACCOUNT, 'suspended', remover), 1);
+  assert.equal(await cache.lookup(URL_A), null);
+  assert.deepEqual(removed, [SHA]);
+  // Even a link that names no account is refused: the source is known to be the account's.
+  assert.equal(await cache.isBlocked(URL_A), true);
+  assert.equal(await cache.isBlocked(URL_B, null, ACCOUNT), true);
+  await cache.unblockAccount(ACCOUNT);
+  assert.equal(await cache.isBlocked(URL_A), false);
+});
+
+test('a file taken down while it was being fetched is dropped, not cached', async () => {
+  const { cache, removed, remover } = setup();
+  await cache.block({ sha256: SHA }, 'MOD-3', remover);
+  removed.length = 0;
+  await cache.record(URL_A, SHA, 'image/webp', remover);
+  assert.equal(await cache.lookup(URL_A), null);
+  assert.deepEqual(removed, [SHA]);
+});
+
+test('links carry the posting account, and the account cannot be swapped', () => {
+  const ATPROTO = 'did:plc:bobremote234567890abcdefg';
+  const path = signRemoteProxyPath(URL_A, 'proxy-secret', ATPROTO);
+  assert.deepEqual(verifyRemoteProxyPath(path, 'proxy-secret'), { url: URL_A, account: ATPROTO });
+  const parts = path.split('/');
+  parts[5] = Buffer.from('did:plc:someoneelse234567890abcd').toString('base64url');
+  assert.equal(verifyRemoteProxyPath(parts.join('/'), 'proxy-secret'), null);
+  // Dropping the account segment does not verify either.
+  assert.equal(verifyRemoteProxyPath(parts.slice(0, 5).join('/'), 'proxy-secret'), null);
+});
+
+test('a takedown naming the original bytes reaches the processed cached copy', async () => {
+  const { cache, removed, remover } = setup();
+  const ORIGINAL = 'c'.repeat(64); // e.g. the SHA-256 inside an ATProto blob CID
+  await cache.noteOrigin(URL_A, ORIGINAL);
+  await cache.record(URL_A, SHA, 'image/webp'); // cached under the re-encoded copy's hash
+  await cache.block({ sha256: ORIGINAL }, 'MOD-11', remover);
+  assert.equal(await cache.lookup(URL_A), null);
+  assert.deepEqual(removed, [SHA]);
+  assert.equal(await cache.isBlocked(URL_A, SHA), true);
+  // A later refetch of the same source stays refused.
+  assert.equal(await cache.isBlocked(URL_A), true);
+  await cache.unblock({ sha256: ORIGINAL });
+  assert.equal(await cache.isBlocked(URL_A, SHA), false);
+});
+
+test('views start fetches at a bounded rate per remote host and overall', async () => {
+  const { clock, cache } = setup();
+  const limits = { perHostPerMinute: 3, perMinute: 4 }; // a request refused per host does not count globally
+  const results: string[] = [];
+  for (let index = 0; index < 4; index += 1) results.push(await cache.admitFetch(`https://busy.example/${index}.jpg`, limits));
+  assert.deepEqual(results, ['ok', 'ok', 'ok', 'host-rate']);
+  assert.equal(await cache.admitFetch('https://other.example/a.jpg', limits), 'ok');
+  assert.equal(await cache.admitFetch('https://third.example/a.jpg', limits), 'global-rate');
+  clock.t += 60_000; // next minute
+  assert.equal(await cache.admitFetch('https://busy.example/9.jpg', limits), 'ok');
+});
+
+test('a source that failed for good is not refetched on every view', async () => {
+  const { cache } = setup();
+  await cache.claimFetch(URL_A);
+  await cache.markFailed(URL_A, 3600);
+  assert.equal(await cache.recentlyFailed(URL_A), true);
+  assert.equal(await cache.admitFetch(URL_A, { perHostPerMinute: 10, perMinute: 10 }), 'recently-failed');
+  assert.equal(await cache.claimFetch(URL_A), true, 'the in-flight claim is released');
+});
+
+test('during a key rotation, links signed with the previous key still verify; others do not', () => {
+  const old = signRemoteProxyPath(URL_A, 'old-secret', 'did:plc:bobremote234567890abcdefg');
+  const fresh = signRemoteProxyPath(URL_A, 'new-secret');
+  assert.deepEqual(verifyRemoteProxyPathWithRotation(old, ['new-secret', 'old-secret'])?.url, URL_A);
+  assert.deepEqual(verifyRemoteProxyPathWithRotation(fresh, ['new-secret', 'old-secret'])?.url, URL_A);
+  assert.equal(verifyRemoteProxyPathWithRotation(old, ['new-secret']), null);
+  assert.equal(verifyRemoteProxyPathWithRotation(signRemoteProxyPath(URL_A, 'other'), ['new-secret', 'old-secret']), null);
+});
+
+test('each takedown of the same bytes holds them until it is revoked', async () => {
+  const { cache, remover } = setup();
+  await cache.block({ sha256: SHA }, 'media-takedown:A', remover);
+  await cache.block({ sha256: SHA }, 'at-blob', remover);
+  assert.deepEqual(await cache.unblock({ sha256: SHA }, 'media-takedown:A'), { shaLifted: false });
+  assert.equal(await cache.isBlockedHash(SHA), true);
+  assert.deepEqual(await cache.unblock({ sha256: SHA }, 'at-blob'), { shaLifted: true });
+  assert.equal(await cache.isBlockedHash(SHA), false);
+});
