@@ -362,7 +362,9 @@ An independent review of both PRs found these; each is fixed with a test.
 - **Temporary uploads stay private.** An ATProto `uploadBlob` is stored under `private/blobs/temporary/`
   (with `MEDIA_PRIVATE_STORE` set) and becomes public only when a record references it
   (`POST /internal/blobs/<sha>/publish`, called before the record is saved). Bytes already public stay
-  where they are. Without a private store, uploads are still written public, as before.
+  where they are. Without a private store, uploads are still written public, as before. A sidecar
+  talking to a media pipeline from before the publish route treats bytes the pipeline already serves
+  publicly as published (logged), so the two can be deployed in either order.
 - **Sniffed type decides.** A blob upload declared as `application/octet-stream`, or with no type, is
   accepted when its bytes are a supported media type; a declared SVG, XML or HTML type is refused.
 
