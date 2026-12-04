@@ -91,6 +91,14 @@ compose exec -T -u www-data friendica-app php bin/console.php config system debu
 # Same for the log level: web requests otherwise log only notices.
 compose exec -T -u www-data friendica-app php bin/console.php config system loglevel info || true
 
+# A Friendica account created with `user add` is a normal personal account,
+# which holds every inbound Follow as a pending request for manual approval.
+# The fixture asserts an accepted follow (like the other targets, which accept
+# by default), so make the account a public profile (User::PAGE_FLAGS_SOAPBOX)
+# that approves followers automatically.
+compose exec -T friendica-db /bin/sh -lc \
+  "MYSQL_PWD=\"\$MARIADB_PASSWORD\" mariadb --batch --skip-column-names -u friendica friendica -e \"update user set \\\`page-flags\\\`=1 where nickname='${USERNAME}';\""
+
 # Friendica 2026.05 hangs (the web worker spins until the client times out)
 # when it receives an HTTP-signed request whose key is one of its own local
 # actors while that actor has no row in its apcontact table yet. On an
