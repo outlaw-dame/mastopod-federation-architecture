@@ -14,7 +14,8 @@ import { DefaultAtProjectionWorker } from "../../projection/AtProjectionWorker.j
 import { InMemoryAtAliasStore, type AtAliasRecord } from "../../repo/AtAliasStore.js";
 import { AtBlockRelationService } from "../AtBlockRelationService.js";
 import { InMemoryAtBlockRelationStore } from "../AtBlockRelationStore.js";
-import { InMemoryAtListBlockSubscriptionStore, RedisAtListBlockSubscriptionStore } from "../AtListBlockSubscriptionStore.js";
+import { InMemoryAtListBlockSubscriptionStore } from "../AtListBlockSubscriptionStore.js";
+import { expectListBlockSubscriptionContract } from "./listBlockSubscriptionContract.js";
 import { AtListMembershipResolver } from "../AtListMembershipResolver.js";
 import { AtRemoteBlockChecker } from "../AtRemoteBlockChecker.js";
 import { AtBlockWriteService } from "../AtBlockWriteService.js";
@@ -580,41 +581,13 @@ describe("Settings block lists (AtBlockWriteService + internal routes)", () => {
   });
 });
 
-describe("RedisAtListBlockSubscriptionStore", () => {
-  it("keeps records, pairs and the reverse index in step", async () => {
-    const strings = new Map<string, string>();
-    const sets = new Map<string, Set<string>>();
-    const set = (key: string) => {
-      let value = sets.get(key);
-      if (!value) {
-        value = new Set();
-        sets.set(key, value);
-      }
-      return value;
-    };
-    const redis = {
-      get: async (key: string) => strings.get(key) ?? null,
-      set: async (key: string, value: string) => strings.set(key, value),
-      del: async (key: string) => strings.delete(key),
-      sadd: async (key: string, member: string) => set(key).add(member),
-      srem: async (key: string, member: string) => set(key).delete(member),
-      scard: async (key: string) => set(key).size,
-      smembers: async (key: string) => [...set(key)],
-    };
-    const store = new RedisAtListBlockSubscriptionStore(redis);
-    const list = `at://${LISTER}/app.bsky.graph.list/mod`;
-    expect(await store.put(ALICE, "a", list)).toBe(true);
-    expect(await store.put(ALICE, "a", list)).toBe(false);
-    expect(await store.put(ALICE, "b", list)).toBe(true);
-    expect(await store.put(BOB, "c", list)).toBe(true);
-    expect(await store.subscribersOf(list)).toEqual([ALICE, BOB]);
-    expect(await store.remove(ALICE, "a")).toBe(list);
-    expect(await store.listsOf(ALICE)).toEqual([list]);
-    await store.remove(ALICE, "b");
-    expect(await store.listsOf(ALICE)).toEqual([]);
-    expect(await store.allLists()).toEqual([list]);
-    await store.remove(BOB, "c");
-    expect(await store.allLists()).toEqual([]);
-    expect(await store.remove(BOB, "c")).toBeNull();
+describe("InMemoryAtListBlockSubscriptionStore", () => {
+  it("keeps records, pairs and the indexes in step (the Redis store is held to the same on real Redis)", async () => {
+    await expectListBlockSubscriptionContract(new InMemoryAtListBlockSubscriptionStore(), {
+      alice: ALICE,
+      bob: BOB,
+      list: `at://${LISTER}/app.bsky.graph.list/mod`,
+      other: `at://${LISTER}/app.bsky.graph.list/other`,
+    });
   });
 });

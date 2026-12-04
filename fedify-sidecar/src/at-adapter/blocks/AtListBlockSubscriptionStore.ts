@@ -6,6 +6,10 @@
  * still holds. Only records in our accounts' repos are kept (see
  * AtBlockRelationService); a remote account's subscriptions are read lazily
  * from its own repo (AtRemoteBlockChecker).
+ *
+ * Writing one record and the indexes it touches is atomic: in memory nothing
+ * waits between the size check and the index changes; in Redis each put or
+ * remove is one Lua script.
  */
 
 export interface AtListBlockSubscriptionStore {
@@ -90,41 +94,66 @@ export class InMemoryAtListBlockSubscriptionStore implements AtListBlockSubscrip
 
 /** The ioredis commands this store uses. */
 export interface AtListBlockSubscriptionRedis {
-  get(key: string): Promise<string | null>;
-  set(key: string, value: string): Promise<unknown>;
-  del(key: string): Promise<unknown>;
-  sadd(key: string, member: string): Promise<unknown>;
-  srem(key: string, member: string): Promise<unknown>;
-  scard(key: string): Promise<number>;
   smembers(key: string): Promise<string[]>;
+  eval(script: string, numKeys: number, ...args: string[]): Promise<unknown>;
 }
 
+/**
+ * One record put or removed, with the pair set and every index it touches, in one script: Redis runs it
+ * atomically, so a delete of one record and a write of another subscribing the same account to the same
+ * list cannot interleave (the size check and the index changes go together). Every key shares the store's
+ * hash tag, so the script also runs on a Redis Cluster. Idempotent: a retry of either converges.
+ *
+ * KEYS[1] the record key. ARGV: prefix, subscriber DID, record key, list URI ('' for remove), 'put' | 'remove'.
+ * put answers 1 (new or moved) or 0 (already known); remove answers the list the record named, or ''.
+ */
+const SUBSCRIPTION_SCRIPT = `
+local prefix, subscriber, rkey, list, op = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5]
+local function link(l)
+  redis.call('SADD', prefix .. 'pair:' .. subscriber .. '|' .. l, rkey)
+  redis.call('SADD', prefix .. 'subs:' .. subscriber, l)
+  redis.call('SADD', prefix .. 'list:' .. l, subscriber)
+  redis.call('SADD', prefix .. 'lists:all', l)
+end
+local function unlink(l)
+  local pair = prefix .. 'pair:' .. subscriber .. '|' .. l
+  redis.call('SREM', pair, rkey)
+  if redis.call('SCARD', pair) > 0 then return end
+  redis.call('SREM', prefix .. 'subs:' .. subscriber, l)
+  redis.call('SREM', prefix .. 'list:' .. l, subscriber)
+  if redis.call('SCARD', prefix .. 'list:' .. l) == 0 then redis.call('SREM', prefix .. 'lists:all', l) end
+end
+local previous = redis.call('GET', KEYS[1])
+if op == 'remove' then
+  if not previous then return '' end
+  redis.call('DEL', KEYS[1])
+  unlink(previous)
+  return previous
+end
+if previous == list then
+  link(list)
+  return 0
+end
+if previous then unlink(previous) end
+redis.call('SET', KEYS[1], list)
+link(list)
+return 1
+`;
+
 export class RedisAtListBlockSubscriptionStore implements AtListBlockSubscriptionStore {
+  /** `prefix` should carry a hash tag ({...}) so every key of the store is in one Cluster slot. */
   public constructor(
     private readonly redis: AtListBlockSubscriptionRedis,
-    private readonly prefix = 'at:listblock:',
+    private readonly prefix = '{at:listblock}:',
   ) {}
 
   async put(subscriberDid: string, rkey: string, listUri: string): Promise<boolean> {
-    const recordKey = this.key('rec', `${subscriberDid}|${rkey}`);
-    const previous = await this.redis.get(recordKey);
-    if (previous === listUri) {
-      await this.link(subscriberDid, listUri, rkey);
-      return false;
-    }
-    if (previous) await this.unlink(subscriberDid, previous, rkey);
-    await this.redis.set(recordKey, listUri);
-    await this.link(subscriberDid, listUri, rkey);
-    return true;
+    return Number(await this.run(subscriberDid, rkey, listUri, 'put')) === 1;
   }
 
   async remove(subscriberDid: string, rkey: string): Promise<string | null> {
-    const recordKey = this.key('rec', `${subscriberDid}|${rkey}`);
-    const listUri = await this.redis.get(recordKey);
-    if (!listUri) return null;
-    await this.redis.del(recordKey);
-    await this.unlink(subscriberDid, listUri, rkey);
-    return listUri;
+    const previous = await this.run(subscriberDid, rkey, '', 'remove');
+    return typeof previous === 'string' && previous.length > 0 ? previous : null;
   }
 
   async listsOf(subscriberDid: string): Promise<string[]> {
@@ -139,22 +168,17 @@ export class RedisAtListBlockSubscriptionStore implements AtListBlockSubscriptio
     return this.redis.smembers(this.key('lists', 'all'));
   }
 
-  private async link(subscriberDid: string, listUri: string, rkey: string): Promise<void> {
-    await this.redis.sadd(this.key('pair', `${subscriberDid}|${listUri}`), rkey);
-    await this.redis.sadd(this.key('subs', subscriberDid), listUri);
-    await this.redis.sadd(this.key('list', listUri), subscriberDid);
-    await this.redis.sadd(this.key('lists', 'all'), listUri);
-  }
-
-  private async unlink(subscriberDid: string, listUri: string, rkey: string): Promise<void> {
-    const pairKey = this.key('pair', `${subscriberDid}|${listUri}`);
-    await this.redis.srem(pairKey, rkey);
-    if ((await this.redis.scard(pairKey)) > 0) return;
-    await this.redis.srem(this.key('subs', subscriberDid), listUri);
-    await this.redis.srem(this.key('list', listUri), subscriberDid);
-    if ((await this.redis.scard(this.key('list', listUri))) === 0) {
-      await this.redis.srem(this.key('lists', 'all'), listUri);
-    }
+  private run(subscriberDid: string, rkey: string, listUri: string, op: 'put' | 'remove'): Promise<unknown> {
+    return this.redis.eval(
+      SUBSCRIPTION_SCRIPT,
+      1,
+      this.key('rec', `${subscriberDid}|${rkey}`),
+      this.prefix,
+      subscriberDid,
+      rkey,
+      listUri,
+      op,
+    );
   }
 
   private key(kind: string, id: string): string {
