@@ -78,6 +78,14 @@ through the existing managed DID binding. The
 passed concurrent identical writes, wrong-byte and wrong-DID rejection,
 exclusion from the shared settings dataset, and readback after restart.
 
+The [two-owner follow-up](https://github.com/outlaw-dame/activity-pods/actions/runs/47305885537/job/144948667962)
+passed on December 4 in the real Fuseki TDB2 fixture. Each disposable Pod
+held its own signed genesis commit and empty MST. The proof reconstructed
+and verified both CARs before and after Fuseki restart using bytes read
+from the respective Pod. The two repos share the same empty MST CID, and
+each Pod returned no block for the other owner's unique signed commit.
+The separate evidence file carried only public keys and expected CIDs.
+
 Next, connect the Pod storage handle in #344 to the CAR byte reader in #343,
 then integrate verified write-through before head publication. The current
 candidate head remains PostgreSQL-backed. Hosted signed-repo assembly,
