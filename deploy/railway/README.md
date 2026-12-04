@@ -20,14 +20,20 @@ same way from `outlaw-dame/activity-pods` (`.github/workflows/pod-provider-deliv
    media pipeline API → each media worker → fedify sidecar, one at a time.
    Each must reach `SUCCESS` before the next starts; the first failure stops
    the run. The sidecar never runs ahead of the pipeline it hands media to.
-   Then `smoke-federation.mjs`.
+   Then, 90 seconds later, every service must still be running
+   (`RAILWAY_SETTLE_MS`): the media workers have no health check, so this is
+   what catches a worker that crashes right after starting. Then
+   `smoke-federation.mjs`.
 4. **Production** (GitHub environment `production`, required reviewer): only
    for pushes to `master`, only when staging passed, and only when the
    repository variable `PRODUCTION_ENABLED` is `true`. Same order, same
    digests. A failed deploy or smoke test puts the earlier images back.
 
-`workflow_dispatch` with a `ref` puts any branch on staging (for example a
-draft PR, to try it before merging). Manual runs never go on to production.
+`workflow_dispatch` with a `ref` puts a branch of this repository on staging
+(for example a draft PR's branch, to try it before merging). Only branch names
+are taken, so commits from forks are refused, and the deploy tooling and
+environment settings always come from the workflow's own commit, not from that
+branch. Manual runs never go on to production.
 
 ## What `railway.mjs` guarantees
 
@@ -39,8 +45,10 @@ draft PR, to try it before merging). Manual runs never go on to production.
   uses; if Railway changed its API the run stops with nothing changed.
 - It reads the image back after setting it, so a change that Railway staged
   instead of applying is caught.
-- A lost answer to "deploy" is resolved by looking at the latest deployment,
-  never by starting a second one.
+- A lost answer to "deploy" (or an API timeout) is resolved by looking for a
+  deployment newer than the one that was latest before, never by starting a
+  second one.
+- A rollback only ever puts back a digest-pinned `ghcr.io/outlaw-dame/` image.
 - The token is passed only to the steps that call Railway and never printed.
 
 ## What the smoke test checks (read-only)
@@ -49,6 +57,9 @@ draft PR, to try it before merging). Manual runs never go on to production.
 - `/webhook/outbox`, `/webhook/outbox-observation`,
   `/api/internal/atproto/session` and `/internal/ap/fetch` refuse no token,
   `Bearer`, `Bearer  x` and a wrong token, and never answer 2xx to them.
+  `/internal/ap/fetch` must exist: the sidecar only registers it when
+  `SIDECAR_TOKEN` is set, so its absence means ActivityPods can't reach the
+  sidecar.
   (`Bearer  x` with two spaces used to read as an empty token; see
   `fedify-sidecar/src/security/bearer-token.ts`.)
 - Media pipeline `/health`, when it has a public address.
@@ -98,10 +109,14 @@ Valkey change merges.
 ### Secrets
 
 The deploy workflows create them. Before each deploy,
-`railway.mjs ensure-secrets` creates any listed shared variable that is
-missing, with a random value made on the runner and sent straight to Railway;
-existing values are never changed or read out, and no value appears in a log,
-chat or file. Services read them as `${{shared.NAME}}`.
+`railway.mjs ensure-secrets` creates any listed shared variable that does not
+exist at all, with a random value made on the runner and sent straight to
+Railway; no value appears in a log, chat or file. A variable that exists, even
+empty or sealed, is never touched, and if Railway's answer can't be read
+nothing is created. Each name it creates is also listed in the plain shared
+variable `DEPLOY_SECRETS_CREATED_FEDERATION`, so sealing a secret later is safe; if you set
+and seal one of these yourself before the first deploy, add its name there
+too. Services read them as `${{shared.NAME}}`.
 
 - This repository's workflow owns `MEDIA_PIPELINE_TOKEN` (the pipeline's
   `INTERNAL_BEARER_TOKEN`), `MEDIA_URL_SIGNING_SECRET`,
@@ -141,6 +156,13 @@ process, Redpanda at 512 MB): about $24 a month for the whole of staging.
 
 ## Rolling back by hand
 
-Each run uploads `result.json` with every service's earlier image. Re-run the
-workflow with `ref` set to the earlier commit, or in Railway set the service's
-image to the `previousImage` digest and redeploy.
+Each run uploads `result.json` with every service's earlier image. For
+production, set the service's image in Railway to the `previousImage` digest
+and redeploy, or re-run the earlier commit's own run from master (that goes
+through staging and the production approval again). A manual run with `ref`
+only reaches staging.
+
+A failed deploy, a service that stops within 90 seconds of starting, or a
+failed or timed-out smoke test puts the earlier images back in production.
+Cancelling a run by hand while a service is deploying does not: check
+`result.json` and Railway afterwards.

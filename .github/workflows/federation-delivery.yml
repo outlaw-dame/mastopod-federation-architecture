@@ -19,23 +19,28 @@ on:
       - '.github/workflows/federation-delivery.yml'
       - '.github/workflows/federation-deploy.yml'
   # Pull requests build both images without publishing them, so a broken
-  # Dockerfile shows up before merge. Nothing is deployed from a pull request.
+  # Dockerfile or a source change that breaks the image's TypeScript build shows
+  # up before merge. Nothing is deployed from a pull request.
   pull_request:
     branches: [master]
     paths:
       - 'fedify-sidecar/Dockerfile'
       - 'fedify-sidecar/package.json'
       - 'fedify-sidecar/package-lock.json'
+      - 'fedify-sidecar/tsconfig.json'
+      - 'fedify-sidecar/src/**'
       - 'media-pipeline-sidecar/Dockerfile'
       - 'media-pipeline-sidecar/package.json'
       - 'media-pipeline-sidecar/package-lock.json'
+      - 'media-pipeline-sidecar/tsconfig*.json'
+      - 'media-pipeline-sidecar/src/**'
       - 'deploy/railway/**'
       - '.github/workflows/federation-delivery.yml'
       - '.github/workflows/federation-deploy.yml'
   workflow_dispatch:
     inputs:
       ref:
-        description: 'Branch, tag or commit to put on staging (production only ever takes master)'
+        description: 'Branch of this repository to put on staging (production only ever takes master)'
         required: false
         default: ''
 
@@ -50,7 +55,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          # Only a branch of this repository, never a fork's pull request commit.
+          ref: ${{ inputs.ref && format('refs/heads/{0}', inputs.ref) || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -73,7 +79,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          # Only a branch of this repository, never a fork's pull request commit.
+          ref: ${{ inputs.ref && format('refs/heads/{0}', inputs.ref) || github.sha }}
           persist-credentials: false
       - id: rev
         name: Resolve the commit

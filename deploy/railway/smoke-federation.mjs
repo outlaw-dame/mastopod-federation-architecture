@@ -55,12 +55,15 @@ async function request(url, { method = 'GET', headers = {}, body, timeoutMs = 10
 }
 
 // Internal endpoints that take the sidecar or ActivityPods bearer token.
-// 404 is accepted where a route ships in a later release (the remote-fetch one).
+// /internal/ap/fetch is only registered when SIDECAR_TOKEN is set, so a 404
+// there means the sidecar has no token and ActivityPods can't reach it: fail.
+// The other two depend on optional features (ATProto, provider actor), so a
+// 404 is accepted for them.
 const GUARDED = [
   { path: '/webhook/outbox', allowMissing: false },
+  { path: '/internal/ap/fetch', allowMissing: false },
   { path: '/webhook/outbox-observation', allowMissing: true },
-  { path: '/api/internal/atproto/session', allowMissing: true },
-  { path: '/internal/ap/fetch', allowMissing: true }
+  { path: '/api/internal/atproto/session', allowMissing: true }
 ];
 
 export async function smoke({ sidecar, mediaPipeline, readyTimeoutMs = 300_000, log = console.log, allowHttp = false }) {

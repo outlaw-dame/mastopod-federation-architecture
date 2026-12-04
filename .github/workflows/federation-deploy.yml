@@ -48,7 +48,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.ref }}
+          # Deploy tooling and environment settings come from this workflow's own
+          # commit, never from the commit being deployed: a manual run of another
+          # branch only chooses which images are built.
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -135,7 +138,7 @@ jobs:
         # workflow owns SIDECAR_TOKEN, ACTIVITYPODS_TOKEN and the other pod ones.
         # Missing ones get fresh random values made on the runner and sent straight
         # to Railway; existing ones are never changed or read out.
-        run: node deploy/railway/railway.mjs ensure-secrets --environment "${RAILWAY_ENVIRONMENT_ID}" --names "${SECRET_NAMES}"
+        run: node deploy/railway/railway.mjs ensure-secrets --environment "${RAILWAY_ENVIRONMENT_ID}" --names "${SECRET_NAMES}" --record DEPLOY_SECRETS_CREATED_FEDERATION
         env:
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
           SECRET_NAMES: MEDIA_PIPELINE_TOKEN,MEDIA_URL_SIGNING_SECRET,MEDIA_PRIVATE_NAME_SECRET,MEDIA_PROXY_SECRET,AP_BRIDGE_SECRET
@@ -157,7 +160,8 @@ jobs:
           READY_TIMEOUT_MS: ${{ vars.SMOKE_READY_TIMEOUT_MS || '600000' }}
 
       - name: Put the earlier images back after a failed smoke test
-        if: failure() && inputs.rollback_on_failure && steps.deploy.outcome == 'success' && steps.smoke.outcome == 'failure'
+        # Also runs when the job is cancelled or times out during the smoke test.
+        if: (failure() || cancelled()) && inputs.rollback_on_failure && steps.deploy.outcome == 'success' && (steps.smoke.outcome == 'failure' || steps.smoke.outcome == 'cancelled')
         run: |
           set -euo pipefail
           # Reverse order: the sidecar goes back before the pipeline it depends on.
@@ -185,4 +189,5 @@ jobs:
           name: deploy-${{ inputs.environment }}-${{ inputs.ref }}
           path: ${{ runner.temp }}/result.json
           if-no-files-found: ignore
+          overwrite: true
           retention-days: 30

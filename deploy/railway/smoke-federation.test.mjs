@@ -6,7 +6,7 @@ import { smoke } from './smoke-federation.mjs';
 
 const TOKEN = 't'.repeat(40);
 
-function sidecar({ emptyTokenOpens = false, ready = 200 } = {}) {
+function sidecar({ emptyTokenOpens = false, ready = 200, tokenSet = true } = {}) {
   const server = createServer((req, res) => {
     const send = (status, body) => {
       res.writeHead(status, { 'content-type': 'application/json' });
@@ -21,6 +21,8 @@ function sidecar({ emptyTokenOpens = false, ready = 200 } = {}) {
         const expected = emptyTokenOpens ? '' : TOKEN;
         return scheme === 'Bearer' && token === expected ? send(202, {}) : send(401, { error: 'Unauthorized' });
       }
+      // Like the sidecar: the remote-fetch route exists only when SIDECAR_TOKEN is set.
+      if (req.method === 'POST' && req.url === '/internal/ap/fetch' && tokenSet) return send(401, { error: 'Unauthorized' });
       return send(404, {});
     });
   });
@@ -46,4 +48,8 @@ test('fails when an empty bearer token opens an internal endpoint', async () => 
 
 test('fails when the sidecar never becomes ready', async () => {
   await assert.rejects(run(await sidecar({ ready: 503 })), /not ready/);
+});
+
+test('fails when the sidecar has no SIDECAR_TOKEN (remote-fetch route missing)', async () => {
+  await assert.rejects(run(await sidecar({ tokenSet: false })), /internal\/ap\/fetch/);
 });
