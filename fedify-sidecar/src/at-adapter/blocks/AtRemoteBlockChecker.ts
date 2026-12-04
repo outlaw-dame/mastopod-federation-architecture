@@ -24,13 +24,16 @@
  *    failure.
  *  - The firehose, when on, stays the primary source: its verified commits of
  *    block and listblock records update what is cached here (applyCommit).
+ *    One that arrives while the repo is being read is kept and applied again
+ *    to what the read found before that is cached, so it is never lost to
+ *    the read (nor applied to an entry the read then replaces).
  *
  * AT_BLOCK_REMOTE_CHECK=false turns the remote reads off (escape hatch).
  */
 
 import { isValidDid } from '../identity/HandleResolutionReader.js';
 import { AT_LISTBLOCK_COLLECTION, parseListUri } from './AtBlockListUris.js';
-import { BoundedTtlCache, SingleFlight, withDeadline } from './AtBoundedCache.js';
+import { BoundedTtlCache, ReadJournals, SingleFlight, withDeadline } from './AtBoundedCache.js';
 import type { AtListMembershipResolver } from './AtListMembershipResolver.js';
 import type { AtRemoteRepoReader } from './AtRemoteRepoReader.js';
 
@@ -105,9 +108,24 @@ function removeSubject(entry: RemoteRepoBlocks, rkey: string): void {
   else entry.subjects.set(subject, count);
 }
 
+/** A block or listblock commit sets its record absolutely: applying one twice changes nothing. */
+function applyToEntry(entry: RemoteRepoBlocks, commit: AtRemoteCommit): void {
+  const subject = typeof commit.record?.['subject'] === 'string' ? (commit.record['subject'] as string).trim() : '';
+  if (commit.collection === BLOCK_COLLECTION) {
+    if (commit.operation === 'delete' || !isValidDid(subject)) removeSubject(entry, commit.rkey);
+    else addSubject(entry, commit.rkey, subject);
+    return;
+  }
+  const list = commit.operation === 'delete' ? null : parseListUri(subject);
+  if (list) entry.listBlocks.set(commit.rkey, list.uri);
+  else entry.listBlocks.delete(commit.rkey);
+}
+
 export class AtRemoteBlockChecker {
   private readonly cache: BoundedTtlCache<string, Cached>;
   private readonly flights = new SingleFlight<string, Cached>();
+  /** remote DID -> the commits of that repo seen while it is being read */
+  private readonly readJournals = new ReadJournals<string, AtRemoteCommit>();
   private readonly maxPages: number;
   private readonly maxLists: number;
   private readonly ttlMs: number;
@@ -146,17 +164,10 @@ export class AtRemoteBlockChecker {
   /** Verified firehose commit of a block or listblock record in a remote repo: update the cached copy. */
   applyCommit(commit: AtRemoteCommit): void {
     if (commit.collection !== BLOCK_COLLECTION && commit.collection !== AT_LISTBLOCK_COLLECTION) return;
+    this.readJournals.record(commit.repoDid, { ...commit, record: commit.record ? { ...commit.record } : null });
     const cached = this.cache.peek(commit.repoDid);
     if (!cached || 'failed' in cached) return;
-    const subject = typeof commit.record?.['subject'] === 'string' ? (commit.record['subject'] as string).trim() : '';
-    if (commit.collection === BLOCK_COLLECTION) {
-      if (commit.operation === 'delete' || !isValidDid(subject)) removeSubject(cached, commit.rkey);
-      else addSubject(cached, commit.rkey, subject);
-    } else if (commit.operation === 'delete' || !parseListUri(subject)) {
-      cached.listBlocks.delete(commit.rkey);
-    } else {
-      cached.listBlocks.set(commit.rkey, parseListUri(subject)!.uri);
-    }
+    applyToEntry(cached, commit);
     this.cache.touchWeight(commit.repoDid);
   }
 
@@ -189,6 +200,7 @@ export class AtRemoteBlockChecker {
 
   private async fetch(remoteDid: string): Promise<Cached> {
     const entry: RemoteRepoBlocks = { blocks: new Map(), subjects: new Map(), listBlocks: new Map(), complete: true };
+    const journal = this.readJournals.start(remoteDid);
     // Every collection is read, whatever became of the one before: a block record already read stays a block when
     // the listblock read fails (a budget run out, a PDS gone mid-way), and the reverse.
     const reads: Array<[string, CollectionRead]> = [
@@ -207,12 +219,22 @@ export class AtRemoteBlockChecker {
         }),
       ],
     ];
+    // From here to the cache nothing waits, so no commit can slip between the replay and the cached result.
+    this.readJournals.finish(remoteDid, journal);
+    if (journal.overflowed) {
+      // Too much changed while reading to bring the result up to date: answer unknown, cache nothing.
+      this.options.logger?.warn('[at-blocks] remote repo changed too much while it was read; not cached', { did: remoteDid });
+      return { failed: true };
+    }
+    for (const commit of journal.commits) applyToEntry(entry, commit);
+
     entry.complete = reads.every(([, read]) => read.complete);
     const failures = reads
       .filter(([, read]) => read.error !== undefined)
       .map(([collection, read]) => ({ collection, pages: read.pages, error: read.error }));
 
-    if (reads.every(([, read]) => read.pages === 0)) {
+    // Nothing read and no commit seen meanwhile: a failure. (Commits seen still count, as a partial result.)
+    if (reads.every(([, read]) => read.pages === 0) && journal.commits.length === 0) {
       this.options.logger?.warn('[at-blocks] could not read the blocks of a remote account; treating as unknown', {
         did: remoteDid,
         error: failures.map((failure) => failure.error).join('; '),

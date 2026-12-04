@@ -30,7 +30,7 @@ import {
   AT_MODLIST_PURPOSE,
   parseListUri,
 } from './AtBlockListUris.js';
-import { BoundedTtlCache, SingleFlight } from './AtBoundedCache.js';
+import { BoundedTtlCache, ReadJournals, SingleFlight } from './AtBoundedCache.js';
 import type { AtRemoteRepoReader } from './AtRemoteRepoReader.js';
 
 export interface AtListMembership {
@@ -88,15 +88,6 @@ export interface AtListMembershipResolverOptions {
 }
 
 type Cached = AtListMembership | { failed: true; reason: string };
-
-/** The commits of one owner's repo seen while one of its lists is being read. */
-interface ReadJournal {
-  commits: AtListCommit[];
-  /** More commits came than are kept: the read's result cannot be brought up to date. */
-  overflowed: boolean;
-}
-
-const MAX_JOURNAL_COMMITS = 10_000;
 
 /** Where a listitem commit puts its record: the list (in the owner's own repo) and the subject. */
 function listItemTarget(commit: AtListCommit): { destination: string | null; subject: string } {
@@ -159,8 +150,8 @@ export class AtListMembershipResolver {
    * the cache: an entry leaves this index when it leaves the cache.
    */
   private readonly listsByOwner = new Map<string, Set<string>>();
-  /** owner DID -> the journals of the reads of that owner's lists now running */
-  private readonly readJournals = new Map<string, Set<ReadJournal>>();
+  /** owner DID -> the commits of that repo seen while one of its lists is being read */
+  private readonly readJournals = new ReadJournals<string, AtListCommit>();
   private readonly maxPages: number;
   private readonly ttlMs: number;
   private readonly partialTtlMs: number;
@@ -296,7 +287,7 @@ export class AtListMembershipResolver {
   private async fetch(uri: string, ownerDid: string, rkey: string): Promise<AtListMembership | null> {
     const previous = this.cache.peek(uri);
     const fetchedAt = new Date(this.now()).toISOString();
-    const journal = this.openJournal(ownerDid);
+    const journal = this.readJournals.start(ownerDid);
     let membership: AtListMembership;
     try {
       const list = await this.options.reader.getRecord(ownerDid, AT_LIST_COLLECTION, rkey);
@@ -316,14 +307,14 @@ export class AtListMembershipResolver {
         if (membership.isModlist) await this.readItems(membership);
       }
     } catch (error) {
-      this.closeJournal(ownerDid, journal);
+      this.readJournals.finish(ownerDid, journal);
       this.options.logger?.warn('[at-blocks] could not read a moderation list', { listUri: uri, error: errorMessage(error) });
       this.cache.set(uri, { failed: true, reason: errorMessage(error) }, this.failureTtlMs);
       return null;
     }
 
     // From here to store() nothing waits, so no commit can slip between the replay and the cached result.
-    this.closeJournal(ownerDid, journal);
+    this.readJournals.finish(ownerDid, journal);
     const current = this.cache.peek(uri);
     const live = current && !('failed' in current) ? current : null;
     if (journal.overflowed) {
@@ -339,31 +330,10 @@ export class AtListMembershipResolver {
     return membership;
   }
 
-  private openJournal(ownerDid: string): ReadJournal {
-    const journal: ReadJournal = { commits: [], overflowed: false };
-    let journals = this.readJournals.get(ownerDid);
-    if (!journals) {
-      journals = new Set();
-      this.readJournals.set(ownerDid, journals);
-    }
-    journals.add(journal);
-    return journal;
-  }
-
-  private closeJournal(ownerDid: string, journal: ReadJournal): void {
-    const journals = this.readJournals.get(ownerDid);
-    if (!journals) return;
-    journals.delete(journal);
-    if (journals.size === 0) this.readJournals.delete(ownerDid);
-  }
-
   /** Keep a commit for every read of the owner's lists now running. */
   private recordForReads(commit: AtListCommit): void {
     if (commit.collection !== AT_LISTITEM_COLLECTION && commit.collection !== AT_LIST_COLLECTION) return;
-    for (const journal of this.readJournals.get(commit.repoDid) ?? []) {
-      if (journal.commits.length >= MAX_JOURNAL_COMMITS) journal.overflowed = true;
-      else journal.commits.push({ ...commit, record: commit.record ? { ...commit.record } : null });
-    }
+    this.readJournals.record(commit.repoDid, { ...commit, record: commit.record ? { ...commit.record } : null });
   }
 
   /** Apply, in order, the commits seen while the list was read to what the read found. */

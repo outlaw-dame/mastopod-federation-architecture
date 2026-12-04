@@ -321,7 +321,7 @@ describe("AtListMembershipResolver", () => {
       { listUri: list, added: [], removed: [CAROL] },
       { listUri: other, added: [CAROL], removed: [] },
     ]);
-    expect((resolver as any).readJournals.size).toBe(0);
+    expect((resolver as any).readJournals.size).toBe(0); // no read running, nothing kept
   });
 
   it("a first read keeps a live change too, and a list deleted while read is cached as gone", async () => {

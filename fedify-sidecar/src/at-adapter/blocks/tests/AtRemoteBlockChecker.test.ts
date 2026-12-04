@@ -155,6 +155,83 @@ describe("AtRemoteBlockChecker (blocks read from the remote account's own repo)"
     expect(await checker.blocks("did:plc:fay", BOB)).toBeNull();
   });
 
+  /** Holds the next listRecords of `collection` (it reads the repo first, answers on release, or fails). */
+  function holdRead(repos: FakeRemoteRepos, collection: string, outcome: "answer" | "fail" = "answer") {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started: () => void = () => undefined;
+    const reached = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const original = repos.listRecords.getMockImplementation()!;
+    let held = false;
+    repos.listRecords.mockImplementation(async (did, wanted, options) => {
+      if (held || wanted !== collection) return original(did, wanted, options);
+      held = true;
+      const page = await original(did, wanted, options);
+      started();
+      await gate;
+      if (outcome === "fail") throw new AtRemoteRepoError("unavailable", "gone mid-read");
+      return page;
+    });
+    return { reached, release };
+  }
+
+  it("a block deleted while the repo is being read is not cached as active (the commit is kept and replayed)", async () => {
+    const { repos, checker } = harness();
+    repos.put(MALLORY, "app.bsky.graph.block", "b1", { subject: ALICE, createdAt: "x" });
+    const held = holdRead(repos, "app.bsky.graph.listblock"); // the block records are read already
+    const checking = checker.blocks(MALLORY, ALICE);
+    await held.reached;
+    checker.applyCommit({ repoDid: MALLORY, operation: "delete", collection: "app.bsky.graph.block", rkey: "b1" });
+    held.release();
+    expect(await checking).toBe(false);
+    expect(await checker.blocks(MALLORY, ALICE)).toBe(false);
+    expect((checker as any).readJournals.size).toBe(0);
+  });
+
+  it("a block or block list created while the repo is being read counts", async () => {
+    const { repos, checker } = harness();
+    const list = repos.addList(LISTER, "mod", MODLIST);
+    repos.addListItem(LISTER, "i1", list, BOB);
+    const held = holdRead(repos, "app.bsky.graph.block");
+    const checking = checker.blocks(MALLORY, ALICE);
+    await held.reached;
+    checker.applyCommit({ repoDid: MALLORY, operation: "create", collection: "app.bsky.graph.block", rkey: "b9", record: { subject: ALICE } });
+    checker.applyCommit({ repoDid: MALLORY, operation: "create", collection: "app.bsky.graph.listblock", rkey: "lb9", record: { subject: list } });
+    held.release();
+    expect(await checking).toBe(true);
+    expect(await checker.blocks(MALLORY, BOB)).toBe(true);
+  });
+
+  it("a re-read after expiry keeps a delete that arrived during it (not applied to the entry it replaces)", async () => {
+    let now = 10_000_000;
+    const { repos, checker } = harness({ now: () => now });
+    repos.put(MALLORY, "app.bsky.graph.block", "b1", { subject: ALICE, createdAt: "x" });
+    expect(await checker.blocks(MALLORY, ALICE)).toBe(true);
+    now += 11 * 60_000; // past the 10-minute TTL
+    const held = holdRead(repos, "app.bsky.graph.listblock");
+    const checking = checker.blocks(MALLORY, ALICE);
+    await held.reached;
+    checker.applyCommit({ repoDid: MALLORY, operation: "delete", collection: "app.bsky.graph.block", rkey: "b1" });
+    held.release();
+    expect(await checking).toBe(false);
+  });
+
+  it("a commit seen while nothing could be read still counts (partial, not a failure)", async () => {
+    const { repos, checker } = harness();
+    repos.failCollectionAtPage.set(`${MALLORY} app.bsky.graph.listblock`, 0);
+    const held = holdRead(repos, "app.bsky.graph.block", "fail");
+    const checking = checker.blocks(MALLORY, ALICE);
+    await held.reached;
+    checker.applyCommit({ repoDid: MALLORY, operation: "create", collection: "app.bsky.graph.block", rkey: "b9", record: { subject: ALICE } });
+    held.release();
+    expect(await checking).toBe(true);
+    expect(await checker.blocks(MALLORY, BOB)).toBeNull(); // the rest is unknown
+  });
+
   it("an unknown list membership makes the answer unknown, not 'not blocked'", async () => {
     const { repos, checker } = harness();
     const list = repos.addList(LISTER, "mod", MODLIST);
