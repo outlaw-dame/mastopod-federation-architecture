@@ -6,6 +6,7 @@ import type { AtFirehoseDecoder } from "../ingress/AtFirehoseDecoder.js";
 import { DefaultAtFirehoseConsumer } from "../ingress/AtFirehoseConsumer.js";
 import { AT_SYNC_MAX_FRAME_BYTES } from "../ingress/AtExternalFirehosePayloadLimits.js";
 import { InMemoryAtFirehoseCursorManager } from "../ingress/AtFirehoseCursorManager.js";
+import type { FirehoseLease, FirehoseSourceFence } from "../ingress/RedisAtFirehoseSourceFence.js";
 
 const path="/xrpc/com.atproto.sync.subscribeRepos";
 const decoder: AtFirehoseDecoder = {
@@ -210,6 +211,54 @@ describe("verified Sync firehose WebSocket resource and cursor safety",()=>{
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("resumes a fenced source from its pre-fence checkpoint instead of a cold live tail",async()=>{
+    const requested:string[]=[];
+    const url=await serve(()=>undefined);
+    sockets[sockets.length-1]!.on("connection",(_socket,request)=>{requested.push(request.url ?? "");});
+    let fencedHot:number|null=null;
+    const lease:FirehoseLease={token:"owner:1"};
+    const fence:FirehoseSourceFence={
+      tryAcquire:async()=>lease,
+      renew:async()=>true,
+      release:async()=>undefined,
+      getResumeCursor:async()=>fencedHot,
+      markAcknowledged:async(_id,_lease,seq)=>{fencedHot=seq;},
+      commit:async()=>undefined,
+    };
+    // Checkpoint written by the pre-fence cursor manager.
+    const legacy=new InMemoryAtFirehoseCursorManager();
+    await legacy.commitCursor("fixture",41);
+    const consumer=new DefaultAtFirehoseConsumer(decoder,legacy,
+      publishAdapter(async()=>undefined),"at.firehose.raw.v1",fence);
+    consumers.push(consumer);
+    await consumer.start({id:"fixture",url,sourceType:"relay"});
+    await until(()=>requested.length===1);
+    expect(new URL(requested[0]!,"ws://x").searchParams.get("cursor")).toBe("41");
+  });
+
+  it("prefers the fenced checkpoint over a pre-fence one",async()=>{
+    const requested:string[]=[];
+    const url=await serve(()=>undefined);
+    sockets[sockets.length-1]!.on("connection",(_socket,request)=>{requested.push(request.url ?? "");});
+    const lease:FirehoseLease={token:"owner:1"};
+    const fence:FirehoseSourceFence={
+      tryAcquire:async()=>lease,
+      renew:async()=>true,
+      release:async()=>undefined,
+      getResumeCursor:async()=>77,
+      markAcknowledged:async()=>undefined,
+      commit:async()=>undefined,
+    };
+    const legacy=new InMemoryAtFirehoseCursorManager();
+    await legacy.commitCursor("fixture",41);
+    const consumer=new DefaultAtFirehoseConsumer(decoder,legacy,
+      publishAdapter(async()=>undefined),"at.firehose.raw.v1",fence);
+    consumers.push(consumer);
+    await consumer.start({id:"fixture",url,sourceType:"relay"});
+    await until(()=>requested.length===1);
+    expect(new URL(requested[0]!,"ws://x").searchParams.get("cursor")).toBe("77");
   });
 
   it("replays unacknowledged frames after broker failure without cursor advancement",async()=>{
