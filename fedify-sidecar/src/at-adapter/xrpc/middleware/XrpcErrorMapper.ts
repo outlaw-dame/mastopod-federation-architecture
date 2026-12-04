@@ -46,6 +46,7 @@ export type XrpcErrorName =
   | 'ServiceUnavailable'
   // Phase 7: auth + write errors
   | 'AuthRequired'
+  | 'ExpiredToken'
   | 'Forbidden'
   | 'UnsupportedCollection'
   | 'WriteNotAllowed'
@@ -101,6 +102,24 @@ export const XrpcErrors = {
   blockedActor: (msg: string) => new XrpcError(400, 'BlockedActor', msg),
   /** The account being interacted with blocked the author. */
   blockedByActor: (msg: string) => new XrpcError(400, 'BlockedByActor', msg),
+  /**
+   * Linking outside ATProto accounts (repo kept on another PDS, writes proxied
+   * through this server) is retired. A binding that is still external at
+   * runtime is refused until the operator detaches or migrates it.
+   */
+  linkedAccountUnsupported: () =>
+    new XrpcError(
+      400,
+      'InvalidRequest',
+      'Linked accounts are no longer supported; migrate the account into this server'
+    ),
+  /** Refresh of a session left over from retired linking: ExpiredToken makes clients drop it. */
+  linkedAccountSessionEnded: () =>
+    new XrpcError(
+      400,
+      'ExpiredToken',
+      'Linked accounts are no longer supported; migrate the account into this server'
+    ),
 } as const;
 
 // ---------------------------------------------------------------------------

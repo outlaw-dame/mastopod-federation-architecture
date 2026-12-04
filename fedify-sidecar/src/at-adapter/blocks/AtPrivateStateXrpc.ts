@@ -3,7 +3,7 @@
  * proxy app.bsky.* to an AppView): preferences and mutes. Every method needs
  * the account's own session (registered behind the XRPC bridge's
  * authentication, OAuth DPoP or legacy bearer), works only for accounts hosted
- * here, and never writes a repo record.
+ * here (a binding left over from retired linking is refused), and never writes a repo record.
  *
  *   GET  /xrpc/app.bsky.actor.getPreferences            -> { preferences }
  *   POST /xrpc/app.bsky.actor.putPreferences  { preferences }

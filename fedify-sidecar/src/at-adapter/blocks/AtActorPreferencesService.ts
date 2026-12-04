@@ -259,8 +259,8 @@ export class AtActorPreferencesService {
     if (!isLocallyHostedBinding(binding)) {
       throw new AtPreferencesError(
         400,
-        'AccountNotHostedHere',
-        'This account is hosted on another PDS; its preferences are kept there',
+        'InvalidRequest',
+        'Linked accounts are no longer supported; migrate the account into this server',
       );
     }
     return binding as IdentityBinding & { atprotoDid: string };

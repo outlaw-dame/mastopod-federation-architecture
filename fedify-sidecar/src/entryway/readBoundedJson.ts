@@ -8,6 +8,16 @@ export interface BoundedJsonOptions {
   maxBytes?: number;
 }
 
+// Release a response whose body will not be read (error statuses, redirects,
+// rejected sizes). Leaving it unconsumed keeps the connection open after the
+// caller clears its abort timer. Cancelling never reads upstream bytes, and it
+// is not awaited so a misbehaving stream cannot stall the error path.
+export function discardResponseBody(response: Response): void {
+  const body = response.body;
+  if (!body || body.locked) return;
+  void body.cancel().catch(() => undefined);
+}
+
 // Reading via Response.text() permits an upstream host to allocate unlimited
 // memory before JSON validation. Bound bytes before decoding or parsing.
 export async function readBoundedJson(
@@ -23,6 +33,9 @@ export async function readBoundedJson(
   if (lengthHeader !== null) {
     const declared = Number(lengthHeader);
     if (!Number.isSafeInteger(declared) || declared < 0 || declared > maxBytes) {
+      // Rejecting on the header alone must still release the transfer;
+      // callers clear their abort timers as soon as this throws.
+      discardResponseBody(response);
       throw new EntrywayError(options.errorCode, options.invalidMessage, {
         statusCode: 502,
         retryable: false,

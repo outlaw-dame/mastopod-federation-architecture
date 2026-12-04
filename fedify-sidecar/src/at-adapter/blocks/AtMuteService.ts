@@ -179,7 +179,8 @@ export class AtMuteService {
       throw new AtMuteError(404, 'AccountNotFound', 'No ATProto account is bound to this session');
     }
     if (!isLocallyHostedBinding(binding)) {
-      throw new AtMuteError(400, 'AccountNotHostedHere', 'This account is hosted on another PDS; its mutes are kept there');
+      // A binding left over from retired linking: refused, as everywhere else.
+      throw new AtMuteError(400, 'InvalidRequest', 'Linked accounts are no longer supported; migrate the account into this server');
     }
     return binding as IdentityBinding & { atprotoDid: string };
   }

@@ -163,3 +163,73 @@ function createMockConsumer() {
     disconnect: vi.fn().mockResolvedValue(undefined),
   };
 }
+
+describe("AtIngressRuntime stop", () => {
+  it("begins stopping every source at once so one stalled source cannot keep another ingesting", async () => {
+    const broker = {
+      connect: vi.fn().mockResolvedValue(undefined),
+      subscribe: vi.fn().mockResolvedValue(undefined),
+      run: vi.fn().mockResolvedValue(undefined),
+      stop: vi.fn().mockResolvedValue(undefined),
+      disconnect: vi.fn().mockResolvedValue(undefined),
+    };
+    let releaseFirst: (() => void) | undefined;
+    const firehoseConsumer = {
+      start: vi.fn(async () => undefined),
+      stop: vi.fn((sourceId: string) => sourceId === "first"
+        ? new Promise<void>((resolve) => { releaseFirst = resolve; })
+        : Promise.resolve()),
+    };
+    const runtime = new AtIngressRuntime({
+      config: {
+        brokers: ["localhost:9092"], clientId: "test",
+        consumerGroupId: "test", rawTopic: "at.firehose.raw.v1",
+        sources: [
+          { id: "first", url: "wss://one.example.test", sourceType: "relay" },
+          { id: "second", url: "wss://two.example.test", sourceType: "relay" },
+        ],
+      },
+      firehoseConsumer,
+      verifier: { handleRawEvent: vi.fn().mockResolvedValue(true) },
+      consumerFactory: () => broker,
+    });
+    await runtime.start();
+
+    const stopping = runtime.stop();
+    // Both source stops were requested synchronously, while "first" stalls.
+    expect(firehoseConsumer.stop).toHaveBeenCalledWith("first");
+    expect(firehoseConsumer.stop).toHaveBeenCalledWith("second");
+    releaseFirst?.();
+    await stopping;
+    expect(broker.stop).toHaveBeenCalledOnce();
+    expect(broker.disconnect).toHaveBeenCalledOnce();
+  });
+
+  it("still stops the raw-topic consumer and reports a failed source stop", async () => {
+    const broker = {
+      connect: vi.fn().mockResolvedValue(undefined),
+      subscribe: vi.fn().mockResolvedValue(undefined),
+      run: vi.fn().mockResolvedValue(undefined),
+      stop: vi.fn().mockResolvedValue(undefined),
+      disconnect: vi.fn().mockResolvedValue(undefined),
+    };
+    const runtime = new AtIngressRuntime({
+      config: {
+        brokers: ["localhost:9092"], clientId: "test",
+        consumerGroupId: "test", rawTopic: "at.firehose.raw.v1",
+        sources: [{ id: "only", url: "wss://one.example.test", sourceType: "relay" }],
+      },
+      firehoseConsumer: {
+        start: vi.fn(async () => undefined),
+        stop: vi.fn(async () => { throw new Error("checkpoint flush failed"); }),
+      },
+      verifier: { handleRawEvent: vi.fn().mockResolvedValue(true) },
+      consumerFactory: () => broker,
+    });
+    await runtime.start();
+
+    await expect(runtime.stop()).rejects.toThrow("checkpoint flush failed");
+    expect(broker.stop).toHaveBeenCalledOnce();
+    expect(broker.disconnect).toHaveBeenCalledOnce();
+  });
+});

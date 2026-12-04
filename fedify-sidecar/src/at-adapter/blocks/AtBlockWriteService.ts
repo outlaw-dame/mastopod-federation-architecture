@@ -445,7 +445,7 @@ export class AtBlockWriteService {
       throw new AtBlockWriteError(
         409,
         'ExternalAccount',
-        'This ATProto account is hosted on another PDS; its blocks are written there',
+        'Linked accounts are no longer supported; migrate the account into this server',
       );
     }
     if (binding.status !== 'active') {

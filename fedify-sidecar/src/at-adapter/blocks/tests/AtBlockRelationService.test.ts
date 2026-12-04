@@ -3,7 +3,7 @@ import { AtBlockRelationService } from "../AtBlockRelationService.js";
 import { InMemoryAtBlockRelationStore } from "../AtBlockRelationStore.js";
 
 const ALICE = "did:plc:alice"; // ours, hosted here
-const CAROL = "did:plc:carol"; // ours, hosted on another PDS
+const CAROL = "did:plc:carol"; // ours, a binding left over from retired linking (repo on another PDS)
 const MALLORY = "did:plc:mallory"; // remote
 const ZED = "did:plc:zed"; // remote
 

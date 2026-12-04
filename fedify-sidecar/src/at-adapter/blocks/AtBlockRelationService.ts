@@ -7,7 +7,7 @@
  *   - our own write path (a block written to a local repo, by an ATProto app or
  *     by ActivityPods Settings), and
  *   - verified commits from the network firehose (someone blocks one of our
- *     accounts, or one of our accounts hosted on another PDS blocks someone),
+ *     accounts, or a binding left over from retired linking blocks someone),
  *
  * keeps the pairs that involve one of our accounts, tells ActivityPods about
  * every change (so the owner's Settings list follows their repo and cached
@@ -34,6 +34,7 @@
 import type { IdentityBinding } from '../../core-domain/identity/IdentityBinding.js';
 import type { AtAliasRecord } from '../repo/AtAliasStore.js';
 import { isValidDid } from '../identity/HandleResolutionReader.js';
+import { isExternalAtprotoBinding } from '../identity/ExternalAccountMode.js';
 import type { AtBlockRelationStore } from './AtBlockRelationStore.js';
 import type { AtListBlockSubscriptionStore } from './AtListBlockSubscriptionStore.js';
 import type { AtListMembershipChange, AtListMembershipResolver } from './AtListMembershipResolver.js';
@@ -164,9 +165,12 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Our own repo, written through this PDS (not an account hosted on another PDS). */
+/**
+ * Our own repo, written through this PDS. A binding left over from retired
+ * linking (isExternalAtprotoBinding) is not: its repo is on another PDS.
+ */
 export function isLocallyHostedBinding(binding: IdentityBinding | null | undefined): boolean {
-  return Boolean(binding && binding.atprotoSource !== 'external' && binding.atprotoManaged !== false);
+  return Boolean(binding && !isExternalAtprotoBinding(binding));
 }
 
 export class AtBlockRelationService implements AtBlockRecordObserver {

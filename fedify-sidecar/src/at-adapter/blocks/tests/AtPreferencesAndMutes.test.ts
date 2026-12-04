@@ -121,7 +121,7 @@ describe("app.bsky.actor preferences kept by this PDS", () => {
     expect(await service.getPreferences(session(BOB))).toEqual({ preferences: [] });
     // A session whose canonical id points elsewhere still reads only its own DID's preferences.
     expect(await service.getPreferences({ ...session(BOB), canonicalAccountId: "https://pod.example/alice" })).toEqual({ preferences: [] });
-    await expect(service.getPreferences(session(EXTERNAL))).rejects.toMatchObject({ status: 400, code: "AccountNotHostedHere" });
+    await expect(service.getPreferences(session(EXTERNAL))).rejects.toMatchObject({ status: 400, code: "InvalidRequest", message: "Linked accounts are no longer supported; migrate the account into this server" });
     await expect(service.getPreferences(session(MALLORY))).rejects.toMatchObject({ status: 404 });
   });
 
@@ -218,7 +218,7 @@ describe("app.bsky.graph mutes backed by Settings at ActivityPods", () => {
     await expect(service.getMutes(session(ALICE), { cursor: "abc" })).rejects.toMatchObject({ status: 400 });
     await expect(service.muteActor(session(ALICE), ALICE)).rejects.toMatchObject({ message: "Cannot mute oneself" });
     await expect(service.muteActor(session(ALICE), "nobody.example.com")).rejects.toMatchObject({ status: 400 });
-    await expect(service.muteActor(session(EXTERNAL), MALLORY)).rejects.toMatchObject({ code: "AccountNotHostedHere" });
+    await expect(service.muteActor(session(EXTERNAL), MALLORY)).rejects.toMatchObject({ code: "InvalidRequest", message: "Linked accounts are no longer supported; migrate the account into this server" });
   });
 
   it("the Pod client posts to the internal mutes routes with the internal token", async () => {
