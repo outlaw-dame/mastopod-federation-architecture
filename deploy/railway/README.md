@@ -95,16 +95,24 @@ Redis: the existing `Redis` service, with the sidecar on database 4 and the
 media pipeline on database 5 (the pod uses 0–3). It moves to Valkey when the
 Valkey change merges.
 
-### Secrets generated for staging
+### Secrets
 
-Generated with `openssl rand`, set straight into Railway, never shown or
-committed: `SIDECAR_TOKEN`, `ACTIVITYPODS_TOKEN`, `SIGNING_API_TOKEN`,
-`MEDIA_PIPELINE_TOKEN` (the pipeline's `INTERNAL_BEARER_TOKEN`),
-`MEDIA_URL_SIGNING_SECRET` (32+ characters), `MEDIA_PRIVATE_NAME_SECRET`,
-`MEDIA_PROXY_SECRET`, `POD_MEDIA_BINDING_SECRET`, `AP_BRIDGE_SECRET`.
-Production gets its own, separately generated set; nothing is shared between
-staging and production, and nothing reuses a value from the leaked
-`pod-provider/backend/.env`.
+The deploy workflows create them. Before each deploy,
+`railway.mjs ensure-secrets` creates any listed shared variable that is
+missing, with a random value made on the runner and sent straight to Railway;
+existing values are never changed or read out, and no value appears in a log,
+chat or file. Services read them as `${{shared.NAME}}`.
+
+- This repository's workflow owns `MEDIA_PIPELINE_TOKEN` (the pipeline's
+  `INTERNAL_BEARER_TOKEN`), `MEDIA_URL_SIGNING_SECRET`,
+  `MEDIA_PRIVATE_NAME_SECRET`, `MEDIA_PROXY_SECRET` and `AP_BRIDGE_SECRET`.
+- The pod provider's workflow owns `SIDECAR_TOKEN`, `ACTIVITYPODS_TOKEN`,
+  `SIGNING_API_TOKEN` and the pod's own secrets. On a fresh environment, deploy
+  the pod provider first so the sidecar finds them; until then the sidecar's
+  internal routes refuse every request.
+
+Production has its own Railway token, so it gets its own, separately made set.
+Nothing reuses a value from the leaked `pod-provider/backend/.env`.
 
 ### Key variables
 

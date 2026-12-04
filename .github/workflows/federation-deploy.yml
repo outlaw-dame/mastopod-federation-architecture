@@ -107,6 +107,17 @@ jobs:
           MEDIA_IMAGE: ${{ inputs.media_pipeline_image }}
           SIDECAR_IMAGE: ${{ inputs.sidecar_image }}
 
+      - name: Create missing shared secrets
+        if: steps.cfg.outputs.configured == 'true'
+        # This workflow owns these environment-wide secrets; the pod provider's
+        # workflow owns SIDECAR_TOKEN, ACTIVITYPODS_TOKEN and the other pod ones.
+        # Missing ones get fresh random values made on the runner and sent straight
+        # to Railway; existing ones are never changed or read out.
+        run: node deploy/railway/railway.mjs ensure-secrets --environment "${RAILWAY_ENVIRONMENT_ID}" --names "${SECRET_NAMES}"
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          SECRET_NAMES: MEDIA_PIPELINE_TOKEN,MEDIA_URL_SIGNING_SECRET,MEDIA_PRIVATE_NAME_SECRET,MEDIA_PROXY_SECRET,AP_BRIDGE_SECRET
+
       - id: deploy
         if: steps.cfg.outputs.configured == 'true'
         name: Deploy to Railway
