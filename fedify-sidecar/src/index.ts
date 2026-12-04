@@ -178,6 +178,11 @@ import {
   resolveApInteropMediaFixtureResponse,
 } from "./interop/ap/mediaFixtures.js";
 import { HttpAtIdentityResolver } from "./at-adapter/ingress/HttpAtIdentityResolver.js";
+import { AtBlockRelationService } from "./at-adapter/blocks/AtBlockRelationService.js";
+import { RedisAtBlockRelationStore } from "./at-adapter/blocks/AtBlockRelationStore.js";
+import { AtBlockWriteService } from "./at-adapter/blocks/AtBlockWriteService.js";
+import { AtBlockPodNotifier } from "./at-adapter/blocks/AtBlockPodNotifier.js";
+import { registerAtBlockInternalRoutes } from "./at-adapter/blocks/AtBlockInternalRoutes.js";
 import { ProductionAtCommitVerifier } from "./at-adapter/ingress/ProductionAtCommitVerifier.js";
 import { normalizeActivityPubNoteLinkPreviewMode } from "./protocol-bridge/projectors/activitypub/ActivityPubProjectionPolicy.js";
 import {
@@ -3305,6 +3310,48 @@ async function main() {
           channelPrefix: config.atWriteResultChannelPrefix,
         });
         writeResultStore = resultStore;
+        // ---- ATProto blocks (app.bsky.graph.block) ----
+        // Records which accounts block ours or are blocked by ours (our own
+        // write path + verified network commits), refuses interactions across
+        // a block at write time, and tells ActivityPods about every change.
+        // AT_BLOCK_ENFORCEMENT=false turns the write-time refusal off.
+        const atBlockLogger = {
+          info: (message: string, meta?: Record<string, unknown>) => logger.info(meta || {}, message),
+          warn: (message: string, meta?: Record<string, unknown>) => logger.warn(meta || {}, message),
+        };
+        let atBlockNotifier: AtBlockPodNotifier | undefined;
+        if (process.env["ACTIVITYPODS_URL"] && process.env["ACTIVITYPODS_TOKEN"]) {
+          try {
+            atBlockNotifier = new AtBlockPodNotifier({
+              activityPodsBaseUrl: process.env["ACTIVITYPODS_URL"],
+              bearerToken: process.env["ACTIVITYPODS_TOKEN"],
+            });
+          } catch (error) {
+            logger.warn(
+              { error: error instanceof Error ? error.message : String(error) },
+              "ATProto block notices to ActivityPods are off",
+            );
+          }
+        }
+        const atBlockRelations = new AtBlockRelationService({
+          store: new RedisAtBlockRelationStore(atRedis),
+          identityRepo,
+          ...(atBlockNotifier ? { notifier: atBlockNotifier } : {}),
+          logger: atBlockLogger,
+        });
+        void aliasStore
+          .listActive()
+          .then((aliases) => atBlockRelations.backfillFromAliases(aliases))
+          .then(({ recorded }) => {
+            if (recorded > 0) logger.info({ recorded }, "ATProto block records backfilled from local repos");
+          })
+          .catch((error: unknown) => {
+            logger.warn(
+              { error: error instanceof Error ? error.message : String(error) },
+              "ATProto block backfill failed",
+            );
+          });
+
         const writeService  = new DefaultCanonicalClientWriteService({
           projectionWorker,
           aliasStore,
@@ -3312,14 +3359,31 @@ async function main() {
           identityRepo,
           profileMediaStore,
           postMediaStore,
+          blockObserver: atBlockRelations,
         });
         const writeGateway  = new DefaultAtWriteGateway({
           normalizer:  new DefaultAtWriteNormalizer(),
-          policyGate:  new DefaultAtWritePolicyGate(identityRepo, aliasStore),
+          policyGate:  new DefaultAtWritePolicyGate(identityRepo, aliasStore, {
+            blockRelations: atBlockRelations,
+            logger: atBlockLogger,
+          }),
           writeService,
           resultStore,
           identityBindingSyncService,
           logger,
+        });
+        registerAtBlockInternalRoutes(app, {
+          bearerToken: process.env["ACTIVITYPODS_TOKEN"] || "",
+          writeService: new AtBlockWriteService({
+            writeGateway,
+            identityRepo,
+            aliasStore,
+            relations: atBlockRelations,
+            identityResolver: observedAtIdentityResolver,
+          }),
+          relations: atBlockRelations,
+          identityRepo,
+          logger: atBlockLogger,
         });
 
         if (
@@ -3867,6 +3931,17 @@ async function main() {
                     maxAttempts: config.externalPdsMaxAttempts,
                   },
                   ...(spamEvaluator ? { spamEvaluator } : {}),
+                  commitObserver: {
+                    observeVerifiedCommit: (commit) =>
+                      atBlockRelations.observe({
+                        repoDid: commit.did,
+                        operation: commit.operation,
+                        collection: commit.collection,
+                        rkey: commit.rkey,
+                        record: commit.record,
+                        source: "network",
+                      }),
+                  },
                 });
 
                 requireVerifiedExternalFirehoseReady(externalIngressBootstrap);

@@ -23,6 +23,7 @@ export type SupportedAtCollection =
   | 'site.standard.document'
   | 'app.bsky.actor.profile'
   | 'app.bsky.graph.follow'
+  | 'app.bsky.graph.block'
   | 'app.bsky.feed.like'
   | 'app.bsky.feed.repost'
   | 'org.activitypods.emojiReaction';
@@ -32,6 +33,7 @@ export const SUPPORTED_COLLECTIONS: ReadonlySet<string> = new Set([
   'site.standard.document',
   'app.bsky.actor.profile',
   'app.bsky.graph.follow',
+  'app.bsky.graph.block',
   'app.bsky.feed.like',
   'app.bsky.feed.repost',
   'org.activitypods.emojiReaction',
@@ -147,6 +149,8 @@ export interface CanonicalMutationEnvelope {
     | 'profile_upsert'
     | 'follow_create'
     | 'follow_delete'
+    | 'block_create'
+    | 'block_delete'
     | 'like_create'
     | 'like_delete'
     | 'emoji_reaction_create'
@@ -287,6 +291,6 @@ export interface AtWriteAliasResolver {
     rkey: string
   ): Promise<{
     canonicalRefId: string;
-    canonicalType: 'profile' | 'post' | 'article' | 'follow' | 'like' | 'repost' | 'emojiReaction';
+    canonicalType: 'profile' | 'post' | 'article' | 'follow' | 'block' | 'like' | 'repost' | 'emojiReaction';
   } | null>;
 }

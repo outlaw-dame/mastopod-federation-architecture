@@ -25,6 +25,18 @@ export interface CanonicalFollow {
   createdAt: string;
 }
 
+/**
+ * An ATProto block (app.bsky.graph.block): the blocker's repo holds a public
+ * record naming the blocked account's DID. Unlike an ActivityPub Block it does
+ * not touch follows; it only stops interactions between the two accounts.
+ */
+export interface CanonicalBlock {
+  id: string;
+  blockerId: string;
+  subjectDid: string;
+  createdAt: string;
+}
+
 export interface CanonicalLike {
   id: string;
   actorId: string;
@@ -65,6 +77,23 @@ export interface CoreFollowDeletedV1 {
   canonicalFollowId: string;
   followerCanonicalId: string;
   followedCanonicalId: string;
+  atRecord?: AtRecordLocator;
+  bridge?: AtRepoBridgeMetadata;
+  deletedAt: string;
+  emittedAt: string;
+}
+
+export interface CoreBlockCreatedV1 {
+  block: CanonicalBlock;
+  blocker: CanonicalIdentity;
+  atRecord?: AtRecordLocator;
+  bridge?: AtRepoBridgeMetadata;
+  emittedAt: string;
+}
+
+export interface CoreBlockDeletedV1 {
+  canonicalBlockId: string;
+  blockerCanonicalId: string;
   atRecord?: AtRecordLocator;
   bridge?: AtRepoBridgeMetadata;
   deletedAt: string;
@@ -135,6 +164,7 @@ export interface CoreEmojiReactionDeletedV1 {
 
 export type AtSocialCollection =
   | 'app.bsky.graph.follow'
+  | 'app.bsky.graph.block'
   | 'app.bsky.feed.like'
   | 'app.bsky.feed.repost'
   | 'org.activitypods.emojiReaction';

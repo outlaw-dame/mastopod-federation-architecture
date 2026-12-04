@@ -39,6 +39,8 @@ import type {
   AtRepoCollection,
 } from '../events/AtRepoEvents.js';
 import type { AtProjectionWorker } from '../projection/AtProjectionWorker.js';
+import type { AtBlockRecordObserver } from '../blocks/AtBlockRelationService.js';
+import { isValidDid } from '../identity/HandleResolutionReader.js';
 import type { IdentityBindingRepository } from '../../core-domain/identity/IdentityBindingRepository.js';
 import type {
   BridgeProfileMediaDraft,
@@ -52,6 +54,8 @@ import {
   buildPostMediaDraftsFromRecord,
 } from '../../protocol-bridge/post/BridgePostMedia.js';
 import type {
+  CoreBlockCreatedV1,
+  CoreBlockDeletedV1,
   CoreEmojiReactionCreatedV1,
   CoreEmojiReactionDeletedV1,
   CoreFollowCreatedV1,
@@ -84,6 +88,8 @@ export interface DefaultCanonicalClientWriteServiceDeps {
   identityRepo:     IdentityBindingRepository;
   profileMediaStore?: BridgeProfileMediaStore;
   postMediaStore?: BridgePostMediaStore;
+  /** Told about every block record written to or deleted from a local repo. */
+  blockObserver?: AtBlockRecordObserver;
 }
 
 // ---------------------------------------------------------------------------
@@ -97,6 +103,7 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
   private readonly identityRepo: IdentityBindingRepository;
   private readonly profileMediaStore?: BridgeProfileMediaStore;
   private readonly postMediaStore?: BridgePostMediaStore;
+  private readonly blockObserver?: AtBlockRecordObserver;
 
   constructor(deps: DefaultCanonicalClientWriteServiceDeps) {
     this.worker      = deps.projectionWorker;
@@ -105,6 +112,7 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
     this.identityRepo = deps.identityRepo;
     this.profileMediaStore = deps.profileMediaStore;
     this.postMediaStore = deps.postMediaStore;
+    this.blockObserver = deps.blockObserver;
   }
 
   async applyClientMutation(
@@ -123,6 +131,9 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
       case 'follow_create':
         canonicalRefId = await this._applyFollowCreate(mutation, now);
         break;
+      case 'block_create':
+        canonicalRefId = await this._applyBlockCreate(mutation, now);
+        break;
       case 'like_create':
         canonicalRefId = await this._applyLikeCreate(mutation, now);
         break;
@@ -137,6 +148,9 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
         break;
       case 'follow_delete':
         await this._applySocialDelete(mutation, now, 'follow');
+        break;
+      case 'block_delete':
+        await this._applyBlockDelete(mutation, now);
         break;
       case 'like_delete':
         await this._applySocialDelete(mutation, now, 'like');
@@ -338,6 +352,95 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
 
     await this.worker.onFollowCreated(event);
     return canonicalRefId;
+  }
+
+  private async _applyBlockCreate(
+    mutation: CanonicalMutationEnvelope,
+    now: string
+  ): Promise<string> {
+    const canonicalRefId = _str(mutation.payload['_bridgeCanonicalRefId']) ?? randomUUID();
+    const subjectDid = _str(mutation.payload['subject']);
+    const bridge = asBridgeMetadata(mutation.payload['_bridgeMetadata']);
+    const atRecord = extractAtRecordLocator(mutation.payload);
+    if (!subjectDid || !isValidDid(subjectDid)) {
+      throw new Error('block_create: subject (DID) is required in payload');
+    }
+    const requestedCreatedAt = _str(mutation.payload['createdAt']);
+    const createdAt = requestedCreatedAt && !Number.isNaN(Date.parse(requestedCreatedAt))
+      ? requestedCreatedAt
+      : now;
+
+    const event: CoreBlockCreatedV1 = {
+      block: {
+        id: canonicalRefId,
+        blockerId: mutation.canonicalAccountId,
+        subjectDid,
+        createdAt,
+      },
+      blocker: { id: mutation.canonicalAccountId },
+      ...(atRecord ? { atRecord } : {}),
+      ...(bridge ? { bridge } : {}),
+      emittedAt: now,
+    };
+
+    await this.worker.onBlockCreated(event);
+
+    const alias = await this.aliasStore.getByCanonicalRefId(canonicalRefId);
+    if (alias && !alias.deletedAt) {
+      await this._observeBlock({
+        repoDid: alias.did,
+        operation: 'create',
+        collection: 'app.bsky.graph.block',
+        rkey: alias.rkey,
+        record: { $type: 'app.bsky.graph.block', subject: subjectDid, createdAt },
+      });
+    }
+    return canonicalRefId;
+  }
+
+  private async _applyBlockDelete(
+    mutation: CanonicalMutationEnvelope,
+    now: string
+  ): Promise<void> {
+    const canonicalRefId = await this._resolveDeleteCanonicalRefId(mutation);
+    if (!canonicalRefId) return;
+    const bridge = asBridgeMetadata(mutation.payload['_bridgeMetadata']);
+    const atRecord = extractAtRecordLocator(mutation.payload);
+    const before = await this.aliasStore.getByCanonicalRefId(canonicalRefId);
+
+    const event: CoreBlockDeletedV1 = {
+      canonicalBlockId: canonicalRefId,
+      blockerCanonicalId: mutation.canonicalAccountId,
+      ...(atRecord ? { atRecord } : {}),
+      ...(bridge ? { bridge } : {}),
+      deletedAt: now,
+      emittedAt: now,
+    };
+    await this.worker.onBlockDeleted(event);
+
+    const after = await this.aliasStore.getByCanonicalRefId(canonicalRefId);
+    const alias = after ?? before;
+    if (alias?.deletedAt) {
+      await this._observeBlock({
+        repoDid: alias.did,
+        operation: 'delete',
+        collection: 'app.bsky.graph.block',
+        rkey: alias.rkey,
+        record: null,
+      });
+    }
+  }
+
+  /** The observer records the block for enforcement; it never fails the write. */
+  private async _observeBlock(
+    observation: Omit<Parameters<AtBlockRecordObserver['observe']>[0], 'source'>,
+  ): Promise<void> {
+    if (!this.blockObserver) return;
+    try {
+      await this.blockObserver.observe({ ...observation, source: 'local-repo' });
+    } catch {
+      // The observer logs its own failures; the record is written either way.
+    }
   }
 
   private async _applyLikeCreate(
@@ -826,6 +929,7 @@ function isAtRepoCollection(value: string): value is AtRepoCollection {
     || value === 'app.bsky.feed.post'
     || value === 'site.standard.document'
     || value === 'app.bsky.graph.follow'
+    || value === 'app.bsky.graph.block'
     || value === 'app.bsky.feed.like'
     || value === ACTIVITYPODS_EMOJI_REACTION_COLLECTION
     || value === 'app.bsky.feed.repost';

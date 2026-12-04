@@ -8,13 +8,14 @@ import type { ActivityPodsEmojiDefinition } from "../lexicon/ActivityPodsEmojiLe
 
 export interface AtAliasRecord {
   canonicalRefId: string;
-  canonicalType: 'profile' | 'post' | 'article' | 'follow' | 'like' | 'repost' | 'emojiReaction';
+  canonicalType: 'profile' | 'post' | 'article' | 'follow' | 'block' | 'like' | 'repost' | 'emojiReaction';
   did: string;
   collection:
     | 'app.bsky.actor.profile'
     | 'app.bsky.feed.post'
     | 'site.standard.document'
     | 'app.bsky.graph.follow'
+    | 'app.bsky.graph.block'
     | 'app.bsky.feed.like'
     | 'app.bsky.feed.repost'
     | 'org.activitypods.emojiReaction';

@@ -86,6 +86,8 @@ export class DefaultAtCommitPersistenceService implements AtCommitPersistenceSer
               ? 'article'
               : op.collection === 'app.bsky.graph.follow'
                 ? 'follow'
+                : op.collection === 'app.bsky.graph.block'
+                  ? 'block'
                 : op.collection === 'app.bsky.feed.like'
                   ? 'like'
                   : op.collection === 'org.activitypods.emojiReaction'

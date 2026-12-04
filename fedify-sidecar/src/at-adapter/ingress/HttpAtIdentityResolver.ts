@@ -215,6 +215,15 @@ export class HttpAtIdentityResolver implements AtIdentityResolver {
     }
   }
 
+  /**
+   * The DID a handle claims (DNS TXT, then /.well-known/atproto-did), or null.
+   * One direction only: callers that act on the DID must check that the DID
+   * document names the handle back (resolveDocument(did).handle === handle).
+   */
+  public async resolveHandleToDid(handle: string): Promise<string | null> {
+    return this.resolveHandle(handle.trim().toLowerCase());
+  }
+
   private async resolveHandle(handle: string): Promise<string | null> {
     if (!isValidHandle(handle) || handle === "handle.invalid") {
       return null;

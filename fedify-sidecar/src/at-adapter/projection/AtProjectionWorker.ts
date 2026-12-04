@@ -71,6 +71,8 @@ export interface CorePostDeletedV1 {
 }
 
 import {
+  CoreBlockCreatedV1,
+  CoreBlockDeletedV1,
   CoreEmojiReactionCreatedV1,
   CoreEmojiReactionDeletedV1,
   CoreFollowCreatedV1,
@@ -84,6 +86,10 @@ import {
 import { AtSubjectResolver } from '../identity/AtSubjectResolver.js';
 import { AtTargetAliasResolver } from '../repo/AtTargetAliasResolver.js';
 import { FollowRecordSerializer } from './serializers/FollowRecordSerializer.js';
+import {
+  DefaultBlockRecordSerializer,
+  type BlockRecordSerializer,
+} from './serializers/BlockRecordSerializer.js';
 import { LikeRecordSerializer } from './serializers/LikeRecordSerializer.js';
 import { RepostRecordSerializer } from './serializers/RepostRecordSerializer.js';
 
@@ -97,6 +103,8 @@ export interface AtProjectionWorker {
   onEmojiReactionDeleted(event: CoreEmojiReactionDeletedV1): Promise<void>;
   onFollowCreated(event: CoreFollowCreatedV1): Promise<void>;
   onFollowDeleted(event: CoreFollowDeletedV1): Promise<void>;
+  onBlockCreated(event: CoreBlockCreatedV1): Promise<void>;
+  onBlockDeleted(event: CoreBlockDeletedV1): Promise<void>;
   onLikeCreated(event: CoreLikeCreatedV1): Promise<void>;
   onLikeDeleted(event: CoreLikeDeletedV1): Promise<void>;
   onRepostCreated(event: CoreRepostCreatedV1): Promise<void>;
@@ -129,16 +137,19 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
       likeSerializer: LikeRecordSerializer;
       repostSerializer: RepostRecordSerializer;
       emojiReactionSerializer?: EmojiReactionRecordSerializer;
+      blockSerializer?: BlockRecordSerializer;
       /** Makes referenced blobs permanent and releases dereferenced ones on each commit. */
       blobLifecycle?: AtBlobLifecycle;
     }
   ) {
     this.articleTeaserSerializer = deps.articleTeaserSerializer ?? new DefaultArticleTeaserRecordSerializer();
     this.emojiReactionSerializer = deps.emojiReactionSerializer ?? new DefaultEmojiReactionRecordSerializer();
+    this.blockSerializer = deps.blockSerializer ?? new DefaultBlockRecordSerializer();
   }
 
   private readonly articleTeaserSerializer: ArticleTeaserRecordSerializer;
   private readonly emojiReactionSerializer: EmojiReactionRecordSerializer;
+  private readonly blockSerializer: BlockRecordSerializer;
 
   private async getOrCreateRepoState(did: string): Promise<any | null> {
     const existing = await this.repoRegistry.getRepoState(did);
@@ -604,6 +615,93 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     await this.aliasStore.markDeleted(event.canonicalFollowId, event.deletedAt);
   }
 
+  /**
+   * app.bsky.graph.block in the blocker's own repo. Follows are left as they
+   * are: on ATProto a block only stops interactions (see
+   * atproto.com/blog/block-implementation).
+   */
+  async onBlockCreated(event: CoreBlockCreatedV1): Promise<void> {
+    const binding = await this.identityRepo.getByCanonicalAccountId(event.blocker.id);
+    if (!binding?.atprotoDid) return;
+
+    const decision = this.policy.canProjectSocialAction(binding);
+    if (!decision.allowed) return;
+
+    const repoState = await this.getOrCreateRepoState(binding.atprotoDid);
+    if (!repoState) return;
+
+    const record = this.blockSerializer.serialize({ block: event.block });
+    const collection = 'app.bsky.graph.block';
+    const rkey = this.getRequestedRkey(event.atRecord, collection)
+      ?? this.rkeyService.postRkey(event.block.createdAt);
+
+    const op: AtSocialRepoOpV1 = {
+      did: binding.atprotoDid,
+      canonicalAccountId: binding.canonicalAccountId,
+      opId: `op-${Date.now()}`,
+      opType: 'create',
+      collection,
+      rkey,
+      canonicalRefId: event.block.id,
+      record,
+      ...(event.bridge ? { bridge: event.bridge } : {}),
+      emittedAt: new Date().toISOString(),
+    };
+
+    await this.eventPublisher.publish('at.repo.op.v1', op as any);
+    const commitResult = await this.commitBuilder.buildCommit(repoState, [op as any]);
+
+    await this.aliasStore.put({
+      canonicalRefId: event.block.id,
+      canonicalType: 'block',
+      did: binding.atprotoDid,
+      collection,
+      rkey,
+      atUri: `at://${binding.atprotoDid}/${collection}/${rkey}`,
+      subjectDid: event.block.subjectDid,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    await this.persistAndUpdateRepoState(repoState, commitResult);
+  }
+
+  async onBlockDeleted(event: CoreBlockDeletedV1): Promise<void> {
+    const binding = await this.identityRepo.getByCanonicalAccountId(event.blockerCanonicalId);
+    if (!binding?.atprotoDid) return;
+
+    const repoState = await this.getOrCreateRepoState(binding.atprotoDid);
+    if (!repoState) return;
+
+    const alias = await this.ensureAliasForLocator(
+      event.canonicalBlockId,
+      'app.bsky.graph.block',
+      'block',
+      binding.atprotoDid,
+      event.atRecord,
+    );
+    if (!alias) return;
+
+    const op: AtSocialRepoOpV1 = {
+      did: binding.atprotoDid,
+      canonicalAccountId: binding.canonicalAccountId,
+      opId: `op-${Date.now()}`,
+      opType: 'delete',
+      collection: alias.collection as any,
+      rkey: alias.rkey,
+      canonicalRefId: event.canonicalBlockId,
+      record: null,
+      ...(event.bridge ? { bridge: event.bridge } : {}),
+      emittedAt: new Date().toISOString(),
+    };
+
+    await this.eventPublisher.publish('at.repo.op.v1', op as any);
+    const commitResult = await this.commitBuilder.buildCommit(repoState, [op as any]);
+
+    await this.persistAndUpdateRepoState(repoState, commitResult);
+    await this.aliasStore.markDeleted(event.canonicalBlockId, event.deletedAt);
+  }
+
   async onEmojiReactionCreated(event: CoreEmojiReactionCreatedV1): Promise<void> {
     const binding = await this.identityRepo.getByCanonicalAccountId(event.actor.id);
     if (!binding) return;
@@ -906,6 +1004,8 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
         return 'article';
       case 'app.bsky.graph.follow':
         return 'follow';
+      case 'app.bsky.graph.block':
+        return 'block';
       case 'app.bsky.feed.like':
         return 'like';
       case 'app.bsky.feed.repost':

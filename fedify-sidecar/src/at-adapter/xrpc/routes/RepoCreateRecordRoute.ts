@@ -13,6 +13,7 @@
  *   app.bsky.feed.post
  *   app.bsky.actor.profile
  *   app.bsky.graph.follow
+ *   app.bsky.graph.block
  *   app.bsky.feed.like
  *   app.bsky.feed.repost
  *
