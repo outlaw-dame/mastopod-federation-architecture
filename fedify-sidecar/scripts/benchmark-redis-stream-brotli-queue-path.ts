@@ -164,13 +164,11 @@ async function runSample(input: {
 
   // Work streams delete entries on acknowledgement, so stored size is measured
   // at peak backlog (intent plus full fan-out queued, nothing consumed yet).
-  // The probe is excluded from the latency and CPU measurements.
-  const enqueueElapsedMs = performance.now() - start;
-  const enqueueCpu = process.cpuUsage(cpuStart);
+  // The two MEMORY USAGE round trips stay inside the one timed span: they are
+  // identical in both arms, and splitting the span would double the CPU
+  // accounting granularity error on the short medium-size samples.
   const intentBytes = await streamMemory(admin, intentStream);
   const outboundBytes = await streamMemory(admin, outboundStream);
-  const consumeCpuStart = process.cpuUsage();
-  const consumeStart = performance.now();
 
   const intentIterator = queue.consumeOutboxIntents()[Symbol.asyncIterator]();
   const intentEntry = await intentIterator.next();
@@ -196,9 +194,9 @@ async function runSample(input: {
   }
   await outboundIterator.return?.();
 
-  const elapsedMs = enqueueElapsedMs + (performance.now() - consumeStart);
-  const consumeCpu = process.cpuUsage(consumeCpuStart);
-  const cpuMicros = enqueueCpu.user + enqueueCpu.system + consumeCpu.user + consumeCpu.system;
+  const elapsedMs = performance.now() - start;
+  const cpu = process.cpuUsage(cpuStart);
+  const cpuMicros = cpu.user + cpu.system;
 
   return { elapsedMs, cpuMicros, intentBytes, outboundBytes, completedOutbound };
 }
