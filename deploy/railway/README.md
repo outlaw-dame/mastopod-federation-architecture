@@ -76,12 +76,17 @@ bucket `Postgres-PITR`. The federation side adds:
 
 | Service | Image / start command | Network | Health check |
 | --- | --- | --- | --- |
-| `redpanda` | `docker.redpanda.com/redpandadata/redpanda` (pinned digest), single node, `--overprovisioned --smp 1 --memory 1G`, 5 GB volume | private only | broker port |
+| `redpanda` | `docker.redpanda.com/redpandadata/redpanda` (pinned digest), single node, dev-container mode, `--smp 1 --memory 512M` (raise when needed), 5 GB volume | private only | broker port |
 | `media-pipeline` | `ghcr.io/outlaw-dame/media-pipeline-sidecar@…` | public domain (serves media) | `/health` |
-| `media-worker-ingest` … `media-worker-finalize` (6) | same image; `npm run worker:ingest`, `worker:fetch`, `worker:process:image`, `worker:process:video`, `worker:rendition:video`, `worker:finalize` | private only | none |
+| `media-workers` | same image; `npm run worker:all` with `MEDIA_WORKERS=all` (one process, each worker on its own Redis connection). To split later, add services with a narrower `MEDIA_WORKERS` list, e.g. `process-video,rendition-video`, and list their ids in `RAILWAY_SERVICES_MEDIA_WORKERS` | private only | none |
 | `fedify-sidecar` | `ghcr.io/outlaw-dame/fedify-sidecar@…` | public domain (inboxes) | `/ready` |
 | bucket `media-public` | Railway bucket (S3 API) | | |
 | bucket `media-private` | Railway bucket, never public | | |
+
+Staging is the lean layout (chosen Dec 4): one media worker process, Redpanda
+at 512 MB, Fuseki heap at 256 MB (`JVM_ARGS=-Xmx256m`), the frontend allowed
+to sleep. Every cap is a Railway setting or variable, so it can be raised
+without a code change.
 
 Not in staging at first: OpenSearch (`ENABLE_OPENSEARCH_INDEXER=false`,
 search is not exercised), PDQ hashing (`PDQ_HASH_SERVICE_BASE_URL` empty).
@@ -121,8 +126,10 @@ Media pipeline (API and workers): `NODE_ENV=production`, `PORT=8090`,
 ## Cost
 
 Railway bills what services use: $10 per GB of memory and $20 per vCPU per
-month. Idle, this side of staging is mostly Redpanda (about 1 GB) and nine
-small Node processes.
+month. Measured on Dec 4, the services already there (Fuseki, Postgres, Redis, the
+restore rehearsal) use about 0.4 GB together. The lean layout adds an
+estimated 1.8 GB (pod backend, sidecar, media pipeline API, one worker
+process, Redpanda at 512 MB): about $24 a month for the whole of staging.
 
 ## Rolling back by hand
 
