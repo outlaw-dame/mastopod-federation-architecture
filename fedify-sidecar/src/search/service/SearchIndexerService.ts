@@ -93,7 +93,17 @@ export class SearchIndexerService {
   private readonly authorWriter: PublicAuthorIndexWriter;
   private readonly contentStore: DefaultOpenSearchClient | DefaultQdrantContentClient;
   private readonly authorStore: DefaultOpenSearchAuthorClient | NoopPublicAuthorStore;
+  /**
+   * Completion markers are scoped per source topic. The outbox intent worker
+   * publishes a public lifecycle Delete to both the firehose and the tombstone
+   * topic under the same outboxIntentId, and the firehose copy is a projection
+   * no-op. A marker shared across topics would let a firehose completion
+   * suppress the paired tombstone and leave deleted content searchable.
+   * The firehose keeps the original key prefix so markers written before this
+   * split remain valid; tombstones use their own prefix.
+   */
   private readonly outboxIntentDeduper: OutboxIntentDeduper;
+  private readonly tombstoneOutboxIntentDeduper: OutboxIntentDeduper;
   private readonly processingAttempts = new Map<string, number>();
   private isRunning = false;
   private backpressureActive = false;
@@ -140,6 +150,11 @@ export class SearchIndexerService {
     const dedupService = new DefaultSearchDedupService(aliasCache);
     this.outboxIntentDeduper = new OutboxIntentDeduper({
       prefix: 'search:completed-outbox-intent:v1',
+      ttlSeconds: config.outboxIntentDedupTtlSec,
+      store: config.redis,
+    });
+    this.tombstoneOutboxIntentDeduper = new OutboxIntentDeduper({
+      prefix: 'search:completed-outbox-intent:tombstone:v1',
       ttlSeconds: config.outboxIntentDedupTtlSec,
       store: config.redis,
     });
@@ -190,9 +205,15 @@ export class SearchIndexerService {
     logger.info('[SearchIndexerService] Stopped');
   }
 
-  private async markCompleted(outboxIntentId: string | undefined): Promise<void> {
+  private completionDeduperFor(topic: string): OutboxIntentDeduper {
+    return topic === this.config.tombstoneTopic
+      ? this.tombstoneOutboxIntentDeduper
+      : this.outboxIntentDeduper;
+  }
+
+  private async markCompleted(topic: string, outboxIntentId: string | undefined): Promise<void> {
     if (!outboxIntentId) return;
-    await this.outboxIntentDeduper.claim(outboxIntentId);
+    await this.completionDeduperFor(topic).claim(outboxIntentId);
   }
 
   private async processBatch(payload: EachBatchPayload): Promise<void> {
@@ -259,7 +280,7 @@ export class SearchIndexerService {
         if (
           outboxIntentId
           && await this.runWithHeartbeat(
-            () => this.outboxIntentDeduper.has(outboxIntentId),
+            () => this.completionDeduperFor(payload.batch.topic).has(outboxIntentId),
             payload,
           )
         ) {
@@ -380,7 +401,7 @@ export class SearchIndexerService {
   }
 
   private async finalizePlan(plan: ContentPlan, payload: EachBatchPayload): Promise<void> {
-    if (!plan.alreadyCompleted) await this.markCompleted(plan.outboxIntentId);
+    if (!plan.alreadyCompleted) await this.markCompleted(payload.batch.topic, plan.outboxIntentId);
     payload.resolveOffset(plan.message.offset);
     this.processingAttempts.delete(plan.retryKey);
     await payload.heartbeat();
@@ -406,7 +427,7 @@ export class SearchIndexerService {
         message.headers as Record<string, Buffer | string | undefined> | undefined,
       );
 
-      if (outboxIntentId && await this.outboxIntentDeduper.has(outboxIntentId)) {
+      if (outboxIntentId && await this.completionDeduperFor(batch.topic).has(outboxIntentId)) {
         logger.debug('[SearchIndexerService] Skipping completed local outbox intent replay', {
           outboxIntentId, topic: batch.topic, partition: batch.partition, offset: message.offset,
         });
@@ -424,7 +445,7 @@ export class SearchIndexerService {
           logger.debug('[SearchIndexerService] Skipping non-searchable activity (FEP-268d)', {
             activityId: (event['activity'] as any)?.id, source: consent.source,
           });
-          await this.markCompleted(outboxIntentId);
+          await this.markCompleted(batch.topic, outboxIntentId);
           resolveOffset(message.offset);
           this.processingAttempts.delete(retryKey);
           await heartbeat();
@@ -433,7 +454,7 @@ export class SearchIndexerService {
         await this.projector.onApFirehoseEvent(event);
       }
 
-      await this.markCompleted(outboxIntentId);
+      await this.markCompleted(batch.topic, outboxIntentId);
       resolveOffset(message.offset);
       this.processingAttempts.delete(retryKey);
       await heartbeat();
