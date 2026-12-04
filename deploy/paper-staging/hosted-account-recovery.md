@@ -71,12 +71,18 @@ passed: a complete signed CAR reconstructed byte-for-byte from a separate
 memory-backed source. Missing or corrupt blocks fail without falling back to
 the SQL block table. Existing PostgreSQL head checks remain in this test.
 
-The next implementation step is a real protected per-Pod block store, bound
-to the owner WebID and DID using the existing Pod location resolver. Keep
-writes content-addressed and immutable. Verify durable block readback before
-publishing a new head, and make retries resume safely after partial writes.
-Run acceptance with actual Pod storage and two disposable identities.
-The separate in-memory reader proof does not establish Pod persistence.
+[ActivityPods draft PR #344](https://github.com/outlaw-dame/activity-pods/pull/344)
+adds immutable content-addressed blocks to the owner's per-user TDB2 dataset
+through the existing managed DID binding. The
+[real Fuseki test](https://github.com/outlaw-dame/activity-pods/actions/runs/47305254022)
+passed concurrent identical writes, wrong-byte and wrong-DID rejection,
+exclusion from the shared settings dataset, and readback after restart.
+
+Next, connect the Pod storage handle in #344 to the CAR byte reader in #343,
+then integrate verified write-through before head publication. The current
+candidate head remains PostgreSQL-backed. Hosted signed-repo assembly,
+ordinary-provider access isolation for the new block graph, and the full
+two-owner acceptance test remain open.
 
 The signed store persists commit and MST blocks in PostgreSQL. The Pod adapter
 persists the owner-specific identity binding and repo head metadata inside the
