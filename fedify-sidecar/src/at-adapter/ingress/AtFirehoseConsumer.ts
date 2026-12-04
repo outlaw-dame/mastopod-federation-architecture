@@ -76,8 +76,13 @@ export interface AtFirehoseConsumer {
 // ---------------------------------------------------------------------------
 
 // A slow broker cannot cause overlapping frame handlers or unbounded process
-// memory. A single source has one active publish and at most two queued frames.
-const MAX_PENDING_FRAMES = 2;
+// memory. A single source has one active publish; reads are paused while it
+// runs. ws.pause() only stops new socket reads: frames already parsed from the
+// same read are still delivered, so a burst of small frames must be queued,
+// not treated as an overflow (terminating there loses the in-flight ack and
+// can loop forever without checkpoint progress). The byte cap is the memory
+// bound; the frame cap only guards against floods of tiny frames.
+const MAX_PENDING_FRAMES = 1024;
 const MAX_PENDING_BYTES = 10 * 1024 * 1024;
 const WS_RECONNECT_CEILING_MS = 30_000;
 

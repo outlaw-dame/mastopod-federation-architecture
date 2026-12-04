@@ -136,6 +136,42 @@ describe("verified Sync firehose WebSocket resource and cursor safety",()=>{
     expect(await cursor.getCommittedCursor("fixture")).toBe(3);
   });
 
+  it("keeps forward progress when one socket read delivers several frames",async()=>{
+    let connections=0;
+    const url=await serve(socket=>{
+      connections++;
+      // Six unmasked binary frames in a single TCP write, so they arrive in
+      // one read and are all parsed even though the client pauses reads.
+      const frames=[1,2,3,4,5,6].map(seq=>{
+        const payload=Buffer.from(String(seq));
+        return Buffer.concat([Buffer.from([0x82,payload.byteLength]),payload]);
+      });
+      (socket as unknown as {_socket:net.Socket})._socket.write(Buffer.concat(frames));
+    });
+    const cursor=new InMemoryAtFirehoseCursorManager();
+    const processed:number[]=[];
+    let unblock: (()=>void)|undefined;
+    const blocked=new Promise<void>(resolve=>{unblock=resolve;});
+    const publish=vi.fn(async(_topic:string,event:{seq:number})=>{
+      if(event.seq===1)await blocked;
+      processed.push(event.seq);
+    });
+    const consumer=new DefaultAtFirehoseConsumer(decoder,cursor,publishAdapter(publish));
+    consumers.push(consumer);
+    await consumer.start({id:"fixture",url,sourceType:"relay"});
+    await until(()=>publish.mock.calls.length===1);
+    await new Promise(resolve=>setTimeout(resolve,60));
+    unblock?.();
+    await until(()=>processed.length===6);
+    expect(processed).toEqual([1,2,3,4,5,6]);
+    expect(connections).toBe(1);
+    const deadline=Date.now()+2000;
+    while(await cursor.getHotCursor("fixture")!==6 && Date.now()<deadline) {
+      await new Promise(resolve=>setTimeout(resolve,10));
+    }
+    expect(await cursor.getHotCursor("fixture")).toBe(6);
+  });
+
   it("replays unacknowledged frames after broker failure without cursor advancement",async()=>{
     let connections=0;
     const url=await serve(socket=>{
