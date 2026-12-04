@@ -84,6 +84,23 @@ describe('RedisAtAliasStore bounded enumeration', () => {
     expect(redis.keys).not.toHaveBeenCalled();
   });
 
+  it('caps each MGET even when one SCAN reply exceeds the COUNT hint', async () => {
+    const records = Array.from({ length: 250 }, (_, i) => alias(`a${i}`, 'did:plc:alice'));
+    const keys = records.map((_, i) => `at:alias:canonical:a${i}`);
+    const byKey = new Map(keys.map((key, i) => [key, JSON.stringify(records[i])]));
+    const redis = {
+      scan: vi.fn().mockResolvedValue(['0', keys]),
+      mget: vi.fn(async (...batch: string[]) => batch.map((key) => byKey.get(key) ?? null)),
+    };
+
+    const store = new RedisAtAliasStore(redis);
+    await expect(store.listActive()).resolves.toEqual(records);
+    expect(redis.mget).toHaveBeenCalledTimes(3);
+    for (const call of redis.mget.mock.calls) {
+      expect(call.length).toBeLessThanOrEqual(100);
+    }
+  });
+
   it('skips aliases removed between SCAN and MGET', async () => {
     const active = alias('active', 'did:plc:alice');
     const redis = {

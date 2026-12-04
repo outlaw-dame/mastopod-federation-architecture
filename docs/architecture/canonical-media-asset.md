@@ -357,6 +357,17 @@ An independent review of both PRs found these; each is fixed with a test.
   treated as media; an old or unreachable pipeline leaves responses unchanged (cached 30 s) and
   takedown checks back off for 15 s; rollbacks don't revoke read another post relies on.
 
+### 7.4 Codex review follow-up (Dec 4)
+
+- **Temporary uploads stay private.** An ATProto `uploadBlob` is stored under `private/blobs/temporary/`
+  (with `MEDIA_PRIVATE_STORE` set) and becomes public only when a record references it
+  (`POST /internal/blobs/<sha>/publish`, called before the record is saved). Bytes already public stay
+  where they are. Without a private store, uploads are still written public, as before. A sidecar
+  talking to a media pipeline from before the publish route treats bytes the pipeline already serves
+  publicly as published (logged), so the two can be deployed in either order.
+- **Sniffed type decides.** A blob upload declared as `application/octet-stream`, or with no type, is
+  accepted when its bytes are a supported media type; a declared SVG, XML or HTML type is refused.
+
 ### 7.2 Left
 
 - **Stream trimming.** Every stream is trimmed with `MAXLEN ~`, which can drop undelivered jobs.

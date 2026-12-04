@@ -98,7 +98,7 @@ describe("RedisAtBlobStore", () => {
 describe("MediaPipelineAtBlobStore", () => {
   const TOKEN = "pipeline-token";
   const objects = new Map<string, { bytes: Buffer; mime: string }>();
-  const requests: Array<{ method: string; url: string; auth?: string }> = [];
+  const requests: Array<{ method: string; url: string; auth?: string; state?: string }> = [];
   let failNext = 0;
   let tamper = false;
   let server: Server;
@@ -106,7 +106,7 @@ describe("MediaPipelineAtBlobStore", () => {
 
   beforeAll(async () => {
     server = createServer(async (req, res) => {
-      requests.push({ method: req.method!, url: req.url!, auth: req.headers.authorization });
+      requests.push({ method: req.method!, url: req.url!, auth: req.headers.authorization, state: req.headers["x-blob-state"] as string | undefined });
       if (req.headers.authorization !== `Bearer ${TOKEN}`) {
         res.statusCode = 401;
         res.end();
@@ -119,6 +119,21 @@ describe("MediaPipelineAtBlobStore", () => {
         return;
       }
       const url = new URL(req.url!, "http://x");
+      // Like a media pipeline from before the publish route: /meta answers,
+      // /publish is an unknown path (404).
+      const [, , , pathDigest, action] = url.pathname.split("/");
+      if (action === "meta") {
+        const known = objects.get(pathDigest!);
+        res.statusCode = known ? 200 : 404;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify(known ? { url: `https://media.example/${pathDigest}.webp` } : { error: "not-found" }));
+        return;
+      }
+      if (action) {
+        res.statusCode = 404;
+        res.end(JSON.stringify({ error: "not-found" }));
+        return;
+      }
       const digest = url.pathname.split("/").pop()!;
       if (req.method === "PUT") {
         const chunks: Buffer[] = [];
@@ -168,6 +183,22 @@ describe("MediaPipelineAtBlobStore", () => {
 
     await store.putBlob("did:plc:bob", IMAGE, "image/webp");
     expect(objects.size).toBe(1);
+  });
+
+  it("marks an upload temporary so the pipeline keeps it out of public delivery", async () => {
+    const store = makeStore();
+    await store.putBlob("did:plc:alice", IMAGE, "image/webp", { temporary: true });
+    expect(requests.find((request) => request.method === "PUT")?.state).toBe("temporary");
+    requests.length = 0;
+    await store.putBlob("did:plc:alice", IMAGE, "image/webp");
+    expect(requests.find((request) => request.method === "PUT")?.state).toBeUndefined();
+  });
+
+  it("works with a media pipeline that predates publish: public bytes count as published, missing ones still fail", async () => {
+    const store = makeStore();
+    await store.putBlob("did:plc:alice", IMAGE, "image/webp", { temporary: true });
+    await expect(store.publish(sha256Hex(IMAGE), "image/webp")).resolves.toBeUndefined();
+    await expect(store.publish("0".repeat(64), "image/webp")).rejects.toThrow(/publish failed/);
   });
 
   it("only serves a blob to the accounts that referenced it", async () => {

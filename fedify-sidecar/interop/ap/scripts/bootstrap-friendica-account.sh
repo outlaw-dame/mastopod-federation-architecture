@@ -35,7 +35,10 @@ done
 if ! compose exec -T friendica-db /bin/sh -lc \
   "MYSQL_PWD=\"\$MARIADB_PASSWORD\" mariadb --batch --skip-column-names -u friendica friendica -e \"select 1 from user where nickname='${USERNAME}' limit 1;\"" | grep -qx 1; then
   # Supplying a newline answers only the documented optional avatar prompt.
-  printf '\n' | compose exec -T friendica-app php bin/console.php user add \
+  # Run as the web server user: `user add` renders mail templates, and Smarty
+  # compiled directories created by root stop Apache (www-data) from
+  # rendering any page that shares them.
+  printf '\n' | compose exec -T -u www-data friendica-app php bin/console.php user add \
     "Interop Federation" "${USERNAME}" "interop@friendi.ca" en
 fi
 
@@ -67,6 +70,50 @@ fi
 # needs Friendica to dereference a remote actor.
 compose exec -T friendica-db /bin/sh -lc \
   "MYSQL_PWD=\"\$MARIADB_PASSWORD\" mariadb --batch --skip-column-names -u friendica friendica -e \"update user set nickname='friendica' where uid=0 and nickname='';\""
+
+# Friendica's stream logger only writes to a log file that already exists
+# and is writable; otherwise it logs nothing. Create it so the CI job can
+# print receiver, signature and worker decisions when the fixture fails.
+compose exec -T friendica-app sh -c \
+  'touch /var/www/html/friendica.log && chown www-data:www-data /var/www/html/friendica.log'
+
+# Friendica resolves the type of its own local profile (the object of an
+# inbound Follow) by fetching it over HTTPS, and first checks that its own
+# host answers on "/". That page is rendered with Smarty; if any compiled
+# template directory is not writable by www-data, "/" returns 503, Friendica
+# marks its own host unreachable, cannot tell that the Follow targets a
+# Person, and drops the Follow without storing a contact. Make sure the
+# template cache belongs to the web server user.
+compose exec -T friendica-app chown -R www-data:www-data /var/www/html/view/smarty3
+# The installer stores system.debugging=false in the database, which the web
+# requests (where inbox handling happens) read instead of the environment.
+compose exec -T -u www-data friendica-app php bin/console.php config system debugging 1
+# Same for the log level: web requests otherwise log only notices.
+compose exec -T -u www-data friendica-app php bin/console.php config system loglevel info || true
+
+# A Friendica account created with `user add` is a normal personal account,
+# which holds every inbound Follow as a pending request for manual approval.
+# The fixture asserts an accepted follow (like the other targets, which accept
+# by default), so make the account a public profile (User::PAGE_FLAGS_SOAPBOX)
+# that approves followers automatically.
+compose exec -T friendica-db /bin/sh -lc \
+  "MYSQL_PWD=\"\$MARIADB_PASSWORD\" mariadb --batch --skip-column-names -u friendica friendica -e \"update user set \\\`page-flags\\\`=1 where nickname='${USERNAME}';\""
+
+# Friendica 2026.05 hangs (the web worker spins until the client times out)
+# when it receives an HTTP-signed request whose key is one of its own local
+# actors while that actor has no row in its apcontact table yet. On an
+# inbound Follow it fetches its own local profile with exactly such a signed
+# request to learn the object's type, so on a fresh install the fetch times
+# out and the Follow is dropped. Serving the actor's outbox makes Friendica
+# store that row from local data, so prime it before any inbound activity.
+compose exec -T friendica-app curl -fsS -o /dev/null \
+  -H 'Host: friendica.test' -H 'Accept: application/activity+json' \
+  "http://127.0.0.1/outbox/${USERNAME}"
+if ! compose exec -T friendica-db /bin/sh -lc \
+  "MYSQL_PWD=\"\$MARIADB_PASSWORD\" mariadb --batch --skip-column-names -u friendica friendica -e \"select 1 from apcontact where url='https://friendica.test/profile/${USERNAME}' and type='Person' limit 1;\"" | grep -qx 1; then
+  echo "Friendica did not store its own actor ${USERNAME}; inbound Follows would be dropped" >&2
+  exit 1
+fi
 
 compose up -d friendica-worker
 echo "Bootstrapped Friendica federation target ${USERNAME}"

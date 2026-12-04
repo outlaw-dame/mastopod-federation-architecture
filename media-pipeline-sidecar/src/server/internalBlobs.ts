@@ -29,7 +29,11 @@ import {
  *                                                     one, as in the reference PDS;
  *                                                     `x-reject-location-metadata: 1` refuses
  *                                                     media that carries a location
- *   GET    /internal/blobs/<sha256>?mimeType=         bytes
+ *                                                     `x-blob-state: temporary` keeps an upload
+ *                                                     no record references yet out of public
+ *                                                     delivery (under private/) until publish
+ *   POST   /internal/blobs/<sha256>/publish?mimeType= makes a temporary upload public
+ *   GET    /internal/blobs/<sha256>?mimeType=         bytes (public or temporary)
  *   GET    /internal/blobs/<sha256>/meta?mimeType=    { sha256, size, mimeType, url } or 404
  *   DELETE /internal/blobs/<sha256>?mimeType=         deletes the object unless a canonical
  *                                                     media asset uses it
@@ -48,7 +52,7 @@ import {
  * Bearer-authenticated with INTERNAL_BEARER_TOKEN; never exposed publicly.
  */
 
-const BLOB_PATH = /^\/internal\/blobs\/([0-9a-f]{64})(?:\/(meta|quarantine|unquarantine|prepare))?$/;
+const BLOB_PATH = /^\/internal\/blobs\/([0-9a-f]{64})(?:\/(meta|quarantine|unquarantine|prepare|publish))?$/;
 const PREPARE_PATH = '/internal/blobs/prepare';
 const MIME_EXTENSIONS: Record<string, string> = {
   'image/jpeg': 'jpg',
@@ -96,6 +100,19 @@ async function effectiveMime(body: Buffer, declared: string): Promise<string | n
   // the media origin.
   const detected = (await fileTypeFromBuffer(body))?.mime?.toLowerCase();
   return detected && isAllowedBlobMime(detected) ? detected : null;
+}
+
+/** Where an ATProto upload waits, outside public delivery, until a record references it. */
+function temporaryBlobKey(key: string): string {
+  return `private/blobs/temporary/${key}`;
+}
+
+/** The public object, else the temporary copy, else null. */
+async function findBlobObject(key: string): Promise<string | null> {
+  if ((await headFilebaseObject(key)).exists) return key;
+  if (config.mediaPrivateStore === 'none') return null;
+  const temporary = temporaryBlobKey(key);
+  return (await headFilebaseObject(temporary)).exists ? temporary : null;
 }
 
 export function isInternalBearerAuthorized(authorizationHeader: string | undefined): boolean {
@@ -166,8 +183,11 @@ export async function handleInternalBlobs(
     const action = match[2] ?? '';
 
     if (action === '' && request.method === 'PUT') {
+      // The sniffed type decides (below), as in the reference PDS: clients may
+      // send application/octet-stream or no type at all. A declared type a
+      // browser would run as a document is refused outright.
       const declared = normalizeMime(request.headers['content-type']);
-      if (!isAllowedBlobMime(declared)) {
+      if (/(?:svg|xml|html)/.test(declared)) {
         writeJson(response, 415, { error: 'unsupported-media-type' });
         return true;
       }
@@ -201,6 +221,24 @@ export async function handleInternalBlobs(
         return true;
       }
       const blobKey = blobObjectKey(sha256, mimeType);
+      // An upload no record references yet (ATProto uploadBlob) is not public:
+      // it waits under private/ until a record makes it permanent (publish).
+      // Bytes already public (an ActivityPub copy, another account's blob) stay
+      // where they are.
+      if (request.headers['x-blob-state'] === 'temporary' && config.mediaPrivateStore !== 'none') {
+        if (!(await headFilebaseObject(blobKey)).exists) {
+          const stored = await uploadToFilebase({
+            key: temporaryBlobKey(blobKey),
+            body,
+            contentType: mimeType,
+            objectClass: 'canonical-original'
+          });
+          writeJson(response, 200, { sha256, size: body.byteLength, mimeType, key: stored.key, temporary: true });
+          return true;
+        }
+      } else if (request.headers['x-blob-state'] === 'temporary') {
+        logger.warn({ sha256 }, 'temporary-blob-stored-public-no-private-store');
+      }
       await trackLocalBlobKey(sha256, blobKey, 'add');
       const stored = await uploadToFilebase({
         key: blobKey,
@@ -220,12 +258,12 @@ export async function handleInternalBlobs(
     const key = blobObjectKey(sha256, mimeType);
 
     if (action === '' && request.method === 'GET') {
-      const head = await headFilebaseObject(key);
-      if (!head.exists) {
+      const found = await findBlobObject(key);
+      if (!found) {
         writeJson(response, 404, { error: 'not-found' });
         return true;
       }
-      const bytes = await downloadFromFilebase(key);
+      const bytes = await downloadFromFilebase(found);
       response.statusCode = 200;
       response.setHeader('content-type', mimeType);
       response.setHeader('content-length', String(bytes.byteLength));
@@ -235,12 +273,48 @@ export async function handleInternalBlobs(
     }
 
     if (action === 'meta' && request.method === 'GET') {
-      const head = await headFilebaseObject(key);
-      if (!head.exists) {
+      const found = await findBlobObject(key);
+      if (!found) {
         writeJson(response, 404, { error: 'not-found' });
         return true;
       }
-      writeJson(response, 200, { sha256, size: head.contentLength ?? null, mimeType, key, url: buildMediaObjectUrl(key) });
+      const head = await headFilebaseObject(found);
+      const temporary = found !== key;
+      writeJson(response, 200, {
+        sha256,
+        size: head.contentLength ?? null,
+        mimeType,
+        key: found,
+        ...(temporary ? { temporary: true } : { url: buildMediaObjectUrl(key) })
+      });
+      return true;
+    }
+
+    if (action === 'publish' && request.method === 'POST') {
+      // A record now references the blob: its bytes become public. Taken-down
+      // bytes are refused even when a public copy is still there (a takedown
+      // blocks the hash first; moving the objects can fail after it).
+      if (await isTakenDown(sha256)) {
+        writeJson(response, 410, { error: 'taken-down' });
+        return true;
+      }
+      const published = async (): Promise<true> => {
+        await trackLocalBlobKey(sha256, key, 'add');
+        writeJson(response, 200, { published: true, url: buildMediaObjectUrl(key) });
+        return true;
+      };
+      if ((await headFilebaseObject(key)).exists) return published();
+      const from = temporaryBlobKey(key);
+      if (config.mediaPrivateStore === 'none' || !(await headFilebaseObject(from)).exists) {
+        // Another record may have published the same bytes in between.
+        if ((await headFilebaseObject(key)).exists) return published();
+        writeJson(response, 404, { error: 'not-found' });
+        return true;
+      }
+      await trackLocalBlobKey(sha256, key, 'add');
+      await uploadToFilebase({ key, body: await downloadFromFilebase(from), contentType: mimeType, objectClass: 'canonical-original' });
+      await deleteFromFilebase(from);
+      writeJson(response, 200, { published: true, url: buildMediaObjectUrl(key) });
       return true;
     }
 
@@ -250,6 +324,10 @@ export async function handleInternalBlobs(
       if (await loadAsset(sha256)) {
         writeJson(response, 200, { deleted: false, reason: 'in-use' });
         return true;
+      }
+      if (config.mediaPrivateStore !== 'none') {
+        const temporary = temporaryBlobKey(key);
+        if ((await headFilebaseObject(temporary)).exists) await deleteFromFilebase(temporary);
       }
       const head = await headFilebaseObject(key);
       if (head.exists) await deleteFromFilebase(key);

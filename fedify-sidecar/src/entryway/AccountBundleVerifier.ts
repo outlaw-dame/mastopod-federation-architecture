@@ -1,5 +1,5 @@
 import { EntrywayError } from "./errors.js";
-import { readBoundedJson } from "./readBoundedJson.js";
+import { discardResponseBody, readBoundedJson } from "./readBoundedJson.js";
 import {
   isRetryableHttpStatus,
   isRetryableTransportError,
@@ -105,6 +105,8 @@ export class AccountBundleVerifier {
         accept: "text/turtle, application/ld+json, application/rdf+xml, text/html;q=0.8, */*;q=0.5",
       },
     });
+    // Only reachability is checked; the WebID document itself is never read.
+    discardResponseBody(response);
     if (!response.ok) {
       throw httpCheckError("webid_unavailable", "WebID did not resolve", response.status);
     }
@@ -130,6 +132,7 @@ export class AccountBundleVerifier {
       headers: { accept: "application/json" },
     });
     if (!response.ok) {
+      discardResponseBody(response);
       throw httpCheckError("oidc_issuer_unavailable", "OIDC issuer metadata did not resolve", response.status);
     }
 
@@ -165,6 +168,7 @@ export class AccountBundleVerifier {
       },
     });
     if (!response.ok) {
+      discardResponseBody(response);
       throw httpCheckError("actor_unavailable", "ActivityPub actor did not resolve", response.status);
     }
 
@@ -227,6 +231,7 @@ export class AccountBundleVerifier {
             signal: controller.signal,
           });
           if (isRetryableHttpStatus(response.status)) {
+            discardResponseBody(response);
             throw httpCheckError("verification_transient_http_error", "Verification request failed transiently", response.status);
           }
           return response;
