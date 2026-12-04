@@ -405,6 +405,14 @@ class FirehoseConnection {
         this.heartbeatSocket = ws;
         this.pingInterval = setInterval(() => {
           if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+          if (ws.isPaused) {
+            // Reads are paused on purpose while the broker applies
+            // backpressure, so a pong cannot be read. That is local delay,
+            // not a dead upstream: skip this check and start a fresh ping
+            // cycle once reads resume.
+            pongReceived = true;
+            return;
+          }
           if (!pongReceived) {
             ws.terminate();
             return;

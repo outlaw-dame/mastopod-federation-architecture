@@ -172,6 +172,46 @@ describe("verified Sync firehose WebSocket resource and cursor safety",()=>{
     expect(await cursor.getHotCursor("fixture")).toBe(6);
   });
 
+  it("does not treat broker backpressure as a dead upstream",async()=>{
+    // Only intervals are faked: the heartbeat runs on setInterval, while
+    // sockets and test polling use real I/O and setTimeout.
+    vi.useFakeTimers({toFake:["setInterval","clearInterval"]});
+    try {
+      let connections=0;
+      let closed=0;
+      const url=await serve(socket=>{
+        connections++;
+        socket.once("close",()=>{closed++;});
+        socket.send(Buffer.from("1"));
+      });
+      const cursor=new InMemoryAtFirehoseCursorManager();
+      let unblock: (()=>void)|undefined;
+      const blocked=new Promise<void>(resolve=>{unblock=resolve;});
+      const publish=vi.fn(async()=>{await blocked;});
+      const consumer=new DefaultAtFirehoseConsumer(decoder,cursor,publishAdapter(publish));
+      consumers.push(consumer);
+      await consumer.start({id:"fixture",url,sourceType:"relay"});
+      await until(()=>publish.mock.calls.length===1);
+      // Several heartbeat periods pass while the publish is stalled and
+      // reads are paused, so no pong can be processed.
+      for(let i=0;i<4;i++){
+        vi.advanceTimersByTime(30_000);
+        await new Promise(resolve=>setTimeout(resolve,20));
+      }
+      expect(closed).toBe(0);
+      expect(connections).toBe(1);
+      unblock?.();
+      const deadline=Date.now()+2000;
+      while(await cursor.getHotCursor("fixture")!==1 && Date.now()<deadline) {
+        await new Promise(resolve=>setTimeout(resolve,10));
+      }
+      expect(await cursor.getHotCursor("fixture")).toBe(1);
+      expect(connections).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("replays unacknowledged frames after broker failure without cursor advancement",async()=>{
     let connections=0;
     const url=await serve(socket=>{
