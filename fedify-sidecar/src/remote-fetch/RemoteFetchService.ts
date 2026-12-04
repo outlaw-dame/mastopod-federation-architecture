@@ -112,9 +112,11 @@ const JSON_TYPES = /^(application\/(activity\+json|ld\+json|json)|application\/[
 const RDF_TEXT_TYPES = new Set(["text/turtle", "application/n-triples", "application/n-quads", "application/trig"]);
 const ACTOR_TYPES = new Set(["Person", "Service", "Application", "Group", "Organization"]);
 const MAX_REDIRECTS = 3;
-const MAX_AUTHORS = 20;
+/** Distinct authors and item links screened per document (a page of replies has many authors). */
+const MAX_SCREENED = 100;
 const AUTHOR_PROPERTY = /(^|[#:/])(attributedTo|actor)$/;
 const OBJECT_PROPERTY = /(^|[#:/])object$/;
+const ITEMS_PROPERTY = /(^|[#:/])(items|orderedItems)$/;
 const ACTIVITYSTREAMS_NAMESPACE = /www\.w3\.org\/ns\/activitystreams/i;
 const MAX_JSONLD_CONTEXT = 8192;
 
@@ -163,8 +165,8 @@ export class RemoteFetchService {
           if (parsed.text !== undefined) cached.text = parsed.text;
           else cached.body = parsed.body;
           // Blocks and subject rules may have changed since this was cached.
-          const refused = (await this.screen(request.url, false)) ?? (await this.screen(cached.finalUrl, false)) ?? (await this.screenAuthors(cached));
-          return refused ?? cached;
+          const refused = (await this.screen(request.url, false)) ?? (await this.screen(cached.finalUrl, false));
+          return refused ?? (await this.screenDocument(cached));
         }
       }
     }
@@ -202,16 +204,17 @@ export class RemoteFetchService {
       }
     }
 
-    const refused = await this.screenAuthors(result);
-    if (refused) return refused;
+    const screened = await this.screenDocument(result);
+    if (!screened.ok) return screened;
 
     if (cacheable) {
+      // The unfiltered document is cached; it is screened again each time it is served.
       const entry = result.text !== undefined
         ? { contentType: result.contentType, text: result.text, finalUrl: result.finalUrl }
         : { contentType: result.contentType, body: result.body, finalUrl: result.finalUrl };
       await this.deps.cache!.set(cacheKey, JSON.stringify(entry), this.cacheTtlSeconds).catch(() => undefined);
     }
-    return result;
+    return screened;
   }
 
   private async fetchFollowingRedirects(startUrl: string, ctx: HopContext): Promise<RemoteFetchResult> {
@@ -355,19 +358,88 @@ export class RemoteFetchService {
   }
 
   /** The object's author (the actor itself, or its attributedTo/actor) must not be blocked either. */
-  private async screenAuthors(result: Fetched): Promise<Extract<RemoteFetchResult, { ok: false }> | null> {
-    if (result.text !== undefined && ACTIVITYSTREAMS_NAMESPACE.test(result.text)) {
-      return { ok: false, status: 415, reason: "unsupported-type" };
+  /**
+   * Screens who a document speaks for. The authors of the document itself
+   * (each top-level or @graph node and the `object` it embeds) must all pass,
+   * or the read is refused. Items of an embedded collection page whose author
+   * (or, for a bare link, whose URL) is blocked are left out of the page, as
+   * a timeline hides them. Every distinct author is screened; a document
+   * naming more than can be screened is refused, not checked in part.
+   */
+  private async screenDocument(result: Fetched): Promise<Fetched | Extract<RemoteFetchResult, { ok: false }>> {
+    if (result.text !== undefined) {
+      return ACTIVITYSTREAMS_NAMESPACE.test(result.text) ? { ok: false, status: 415, reason: "unsupported-type" } : result;
     }
-    const authors = authorsOf(result.body);
-    // Every author is screened; a document naming more than we screen is refused, not half-checked.
-    if (authors === null) return { ok: false, status: 502, reason: "too-many-authors" };
-    for (const author of authors) {
-      const refused = await this.screen(author, false);
-      if (refused && refused.reason !== "invalid-url") return refused;
+    const verdicts = new Map<string, Extract<RemoteFetchResult, { ok: false }> | null>();
+    const check = async (uri: string): Promise<Extract<RemoteFetchResult, { ok: false }> | null | "too-many"> => {
+      if (!verdicts.has(uri)) {
+        if (verdicts.size >= MAX_SCREENED) return "too-many";
+        const refused = await this.screen(uri, false);
+        verdicts.set(uri, refused && refused.reason !== "invalid-url" ? refused : null);
+      }
+      return verdicts.get(uri)!;
+    };
+    const tooMany = { ok: false as const, status: 502, reason: "too-many-authors" as const };
+
+    const topNodes = graphNodesOf(result.body) ?? [result.body];
+    for (const node of topNodes) {
+      for (const author of authorsOfNode(node)) {
+        const verdict = await check(author);
+        if (verdict === "too-many") return tooMany;
+        if (verdict) return verdict;
+      }
     }
-    return null;
+
+    // Collection pages: drop the items that speak for a blocked account.
+    let filtered = false;
+    const keepItem = async (item: unknown): Promise<boolean | "too-many"> => {
+      // A bare link is screened by its URL; an embedded item by its authors and its own id.
+      const id = typeof item === "string" ? (/^https?:\/\//.test(item) ? item : null) : idOf(item);
+      const refs = [...(typeof item === "string" ? [] : authorsOfNode(item)), ...(id ? [id] : [])];
+      for (const ref of refs) {
+        const verdict = await check(ref);
+        if (verdict === "too-many") return "too-many";
+        if (verdict) return false;
+      }
+      return true;
+    };
+    const filterList = async (list: unknown[]): Promise<unknown[] | "too-many"> => {
+      const kept: unknown[] = [];
+      for (const item of list) {
+        const keep = await keepItem(item);
+        if (keep === "too-many") return "too-many";
+        if (keep) kept.push(item);
+        else filtered = true;
+      }
+      return kept;
+    };
+    const body = structuredCloneSafe(result.body);
+    for (const node of graphNodesOf(body) ?? [body]) {
+      if (!node || typeof node !== "object" || Array.isArray(node)) continue;
+      const record = node as Record<string, unknown>;
+      for (const key of Object.keys(record).filter((name) => ITEMS_PROPERTY.test(name))) {
+        const value = record[key];
+        if (Array.isArray(value)) {
+          const kept = await filterList(value);
+          if (kept === "too-many") return tooMany;
+          record[key] = kept;
+        } else if (value && typeof value === "object" && Array.isArray((value as Record<string, unknown>)["@list"])) {
+          const kept = await filterList((value as Record<string, unknown>)["@list"] as unknown[]);
+          if (kept === "too-many") return tooMany;
+          record[key] = { ...(value as Record<string, unknown>), "@list": kept };
+        } else if (value !== undefined && value !== null) {
+          const keep = await keepItem(value);
+          if (keep === "too-many") return tooMany;
+          if (!keep) {
+            filtered = true;
+            record[key] = [];
+          }
+        }
+      }
+    }
+    return filtered ? { ...result, body } : result;
   }
+
 }
 
 function defaultRequest(url: string, options: RemoteFetchRequestOptions): Promise<Dispatcher.ResponseData> {
@@ -405,25 +477,18 @@ function graphNodesOf(body: unknown): unknown[] | null {
   return null;
 }
 
-/**
- * The accounts an object speaks for: each node itself when it is an actor,
- * else its attributedTo/actor; the nodes are the top-level ones (expanded
- * JSON-LD, @graph) and the `object` embedded in each. Null when there are
- * more than can be screened.
- */
-function authorsOf(body: unknown): string[] | null {
+/** The accounts one node speaks for: itself when it is an actor, else its attributedTo/actor, and those of the `object` it embeds. */
+function authorsOfNode(node: unknown): string[] {
   const authors = new Set<string>();
-  const nodes: unknown[] = [];
-  for (const node of graphNodesOf(body) ?? [body]) {
-    nodes.push(node);
-    if (!node || typeof node !== "object" || Array.isArray(node)) continue;
+  const nodes: unknown[] = [node];
+  if (node && typeof node === "object" && !Array.isArray(node)) {
     for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
       if (OBJECT_PROPERTY.test(key)) nodes.push(...([] as unknown[]).concat(value ?? []));
     }
   }
-  for (const node of nodes) {
-    if (!node || typeof node !== "object" || Array.isArray(node)) continue;
-    const record = node as Record<string, unknown>;
+  for (const entry of nodes) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
     const types = ([] as unknown[]).concat(record["type"] ?? record["@type"] ?? []);
     if (types.some((type) => typeof type === "string" && ACTOR_TYPES.has(type.replace(/^.*[#/:]/, "")))) {
       const id = idOf(record);
@@ -438,9 +503,12 @@ function authorsOf(body: unknown): string[] | null {
         if (ref) authors.add(ref);
       }
     }
-    if (authors.size > MAX_AUTHORS) return null;
   }
   return [...authors];
+}
+
+function structuredCloneSafe<T>(value: T): T {
+  return value === undefined ? value : (JSON.parse(JSON.stringify(value)) as T);
 }
 
 function headerValue(value: string | string[] | undefined): string | undefined {

@@ -238,11 +238,59 @@ describe("RemoteFetchService hardening", () => {
   });
 
   it("refuses a document naming more authors than it can screen, rather than checking only some", async () => {
-    const many = Array.from({ length: 21 }, (_, i) => `${base}/users/u${i}`);
-    routes.set("/crowd", json({ id: `${base}/crowd`, type: "Note", attributedTo: many }));
+    const many = Array.from({ length: 100 }, (_, i) => `${base}/users/u${i}`);
+    routes.set("/crowd", json({ id: `${base}/crowd`, type: "Note", attributedTo: [...many, `${base}/users/one-more`] }));
     expect(await service().svc.fetch({ url: `${base}/crowd` })).toEqual({ ok: false, status: 502, reason: "too-many-authors" });
-    routes.set("/twenty", json({ id: `${base}/twenty`, type: "Note", attributedTo: many.slice(0, 20) }));
-    expect((await service().svc.fetch({ url: `${base}/twenty` })).ok).toBe(true);
+    routes.set("/hundred", json({ id: `${base}/hundred`, type: "Note", attributedTo: many }));
+    expect((await service().svc.fetch({ url: `${base}/hundred` })).ok).toBe(true);
+  });
+
+  it("leaves blocked accounts' posts out of a collection page, and keeps the rest", async () => {
+    const suspended = `${base}/users/mallory`;
+    const { svc } = service({
+      subjectPolicy: async ({ actorUri }) => (actorUri === suspended || actorUri === `${base}/notes/linked-bad` ? "reject" : "accept"),
+    });
+    routes.set(
+      "/outbox?page=1",
+      json({
+        id: `${base}/outbox?page=1`,
+        type: "OrderedCollectionPage",
+        orderedItems: [
+          { id: `${base}/notes/a`, type: "Note", attributedTo: `${base}/users/erin` },
+          { id: `${base}/notes/b`, type: "Note", attributedTo: suspended },
+          { id: `${base}/activities/c`, type: "Create", actor: `${base}/users/erin`, object: { id: `${base}/notes/c`, attributedTo: suspended } },
+          `${base}/notes/linked-ok`,
+          `${base}/notes/linked-bad`,
+        ],
+      }),
+    );
+    const result = await svc.fetch({ url: `${base}/outbox?page=1` });
+    expect(result).toMatchObject({ ok: true });
+    expect((result as { body: { orderedItems: unknown[] } }).body.orderedItems).toEqual([
+      { id: `${base}/notes/a`, type: "Note", attributedTo: `${base}/users/erin` },
+      `${base}/notes/linked-ok`,
+    ]);
+    // Served from the cache, the page is filtered again.
+    const again = await svc.fetch({ url: `${base}/outbox?page=1` });
+    expect(again).toMatchObject({ ok: true, cached: true });
+    expect((again as { body: { orderedItems: unknown[] } }).body.orderedItems).toHaveLength(2);
+
+    routes.set(
+      "/expanded-page",
+      json(
+        [
+          {
+            "@id": `${base}/expanded-page`,
+            "https://www.w3.org/ns/activitystreams#orderedItems": {
+              "@list": [{ "@id": `${base}/notes/x`, "https://www.w3.org/ns/activitystreams#attributedTo": [{ "@id": suspended }] }],
+            },
+          },
+        ],
+        "application/ld+json",
+      ),
+    );
+    const expanded = await svc.fetch({ url: `${base}/expanded-page` });
+    expect((expanded as { body: Array<Record<string, { "@list": unknown[] }>> }).body[0]!["https://www.w3.org/ns/activitystreams#orderedItems"]!["@list"]).toEqual([]);
   });
 
   it("refuses ActivityStreams content as RDF text, since its authors can only be screened as JSON", async () => {
