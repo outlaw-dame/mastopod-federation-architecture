@@ -16,6 +16,7 @@
  */
 
 import { rawBlobCidFromSha256Hex, sha256Hex, sha256HexFromRawBlobCid } from './BlobCid.js';
+import { logger } from '../../utils/logger.js';
 
 export interface AtBlobRef {
   $type: 'blob';
@@ -364,8 +365,16 @@ export class MediaPipelineAtBlobStore implements AtBlobStore {
   async publish(sha256: string, mimeType: string): Promise<void> {
     const response = await this.request(`/internal/blobs/${sha256}/publish?mimeType=${encodeURIComponent(mimeType)}`, { method: 'POST' });
     await response.arrayBuffer().catch(() => undefined);
+    if (response.ok) return;
+    // A media pipeline older than this sidecar has no publish route (404) and
+    // stores every upload public already. If the bytes are public, carry on,
+    // so the two can be deployed in either order.
+    if (response.status === 404 && (await this.publicUrl(rawBlobCidFromSha256Hex(sha256), mimeType))) {
+      logger.warn({ sha256, mimeType }, 'media pipeline has no blob publish route; the upload is already public (older pipeline)');
+      return;
+    }
     // A record must not point at bytes that could not be published.
-    if (!response.ok) throw new Error(`media pipeline publish failed with status ${response.status}`);
+    throw new Error(`media pipeline publish failed with status ${response.status}`);
   }
 
   /** BlobBytesJanitor: move the object out of the public bucket for a takedown. */

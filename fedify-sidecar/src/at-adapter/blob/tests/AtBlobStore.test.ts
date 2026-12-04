@@ -119,6 +119,21 @@ describe("MediaPipelineAtBlobStore", () => {
         return;
       }
       const url = new URL(req.url!, "http://x");
+      // Like a media pipeline from before the publish route: /meta answers,
+      // /publish is an unknown path (404).
+      const [, , , pathDigest, action] = url.pathname.split("/");
+      if (action === "meta") {
+        const known = objects.get(pathDigest!);
+        res.statusCode = known ? 200 : 404;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify(known ? { url: `https://media.example/${pathDigest}.webp` } : { error: "not-found" }));
+        return;
+      }
+      if (action) {
+        res.statusCode = 404;
+        res.end(JSON.stringify({ error: "not-found" }));
+        return;
+      }
       const digest = url.pathname.split("/").pop()!;
       if (req.method === "PUT") {
         const chunks: Buffer[] = [];
@@ -177,6 +192,13 @@ describe("MediaPipelineAtBlobStore", () => {
     requests.length = 0;
     await store.putBlob("did:plc:alice", IMAGE, "image/webp");
     expect(requests.find((request) => request.method === "PUT")?.state).toBeUndefined();
+  });
+
+  it("works with a media pipeline that predates publish: public bytes count as published, missing ones still fail", async () => {
+    const store = makeStore();
+    await store.putBlob("did:plc:alice", IMAGE, "image/webp", { temporary: true });
+    await expect(store.publish(sha256Hex(IMAGE), "image/webp")).resolves.toBeUndefined();
+    await expect(store.publish("0".repeat(64), "image/webp")).rejects.toThrow(/publish failed/);
   });
 
   it("only serves a blob to the accounts that referenced it", async () => {
