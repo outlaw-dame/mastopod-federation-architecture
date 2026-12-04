@@ -107,6 +107,16 @@ describe("Redis-backed external Sync source ownership and monotonic cursors", ()
       .rejects.toThrow(/deadline/);
   });
 
+  it("bounds stalled legacy-key reads during acquisition", async()=>{
+    const evalCalls:unknown[]=[];
+    const hung = new RedisAtFirehoseSourceFence({
+      get: async () => new Promise<string | null>(() => {}),
+      eval: async (...args: unknown[]) => { evalCalls.push(args); return ""; },
+    },600);
+    await expect(hung.tryAcquire(unique())).rejects.toThrow(/deadline/);
+    expect(evalCalls).toHaveLength(0);
+  });
+
   it("fails closed on Redis outages and rejects invalid cursor values", async () => {
     const source = unique(), store = new RedisAtFirehoseSourceFence({
       get: async () => { throw new Error("Redis disconnected"); },
