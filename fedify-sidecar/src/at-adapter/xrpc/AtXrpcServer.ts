@@ -33,7 +33,7 @@ import { SyncListBlobsRoute } from './routes/SyncListBlobsRoute.js';
 import { RepoUploadBlobRoute } from './routes/RepoUploadBlobRoute.js';
 import { RepoListMissingBlobsRoute } from './routes/RepoListMissingBlobsRoute.js';
 import type { AtAccountStatus } from './routes/SyncGetBlobRoute.js';
-import { isExternalAtprotoBinding } from '../external/ExternalAccountMode.js';
+import { isExternalAtprotoBinding } from '../identity/ExternalAccountMode.js';
 import { AtRecordReader } from '../repo/AtRecordReader.js';
 import { AtCarExporter } from '../repo/AtCarExporter.js';
 import type { AtBlobStore } from '../blob/AtBlobStore.js';
@@ -64,8 +64,6 @@ import { RepoDescribeRepoRoute } from './routes/RepoDescribeRepoRoute.js';
 import type { AtSessionService, AtAccountResolver, AtPasswordVerifier } from '../auth/AtSessionTypes.js';
 import type { AtWriteGateway } from '../writes/AtWriteTypes.js';
 import type { AtSessionContext } from '../auth/AtSessionTypes.js';
-import type { ExternalWriteGateway } from '../external/ExternalWriteGateway.js';
-import type { ExternalReadGateway } from '../external/ExternalReadGateway.js';
 
 // ---------------------------------------------------------------------------
 // Dependency injection interface
@@ -94,8 +92,6 @@ export interface AtXrpcServerDeps {
   accountResolver?: AtAccountResolver;
   passwordVerifier?: AtPasswordVerifier;
   writeGateway?: AtWriteGateway;
-  externalWriteGateway?: ExternalWriteGateway;
-  externalReadGateway?: ExternalReadGateway;
 }
 
 // ---------------------------------------------------------------------------
@@ -150,15 +146,13 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
       handleResolutionReader: deps.handleResolutionReader,
       repoRegistry: deps.repoRegistry,
       identityRepo: deps.identityRepo,
-      externalReadGateway: deps.externalReadGateway,
     });
 
     this.getLatestCommitRoute = new SyncGetLatestCommitRoute(
       deps.repoRegistry,
       deps.handleResolutionReader,
       revLookup,
-      deps.identityRepo,
-      deps.externalReadGateway
+      deps.identityRepo
     );
 
     this.getBlobRoute = deps.blobStore
@@ -198,16 +192,14 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
       deps.recordReader,
       deps.handleResolutionReader,
       revLookup,
-      deps.identityRepo,
-      deps.externalReadGateway
+      deps.identityRepo
     );
 
     this.listRecordsRoute = new RepoListRecordsRoute(
       deps.recordReader,
       deps.handleResolutionReader,
       revLookup,
-      deps.identityRepo,
-      deps.externalReadGateway
+      deps.identityRepo
     );
 
     this.resolveHandleRoute = new IdentityResolveHandleRoute(
@@ -236,32 +228,28 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
     this.createRecordRoute = deps.writeGateway
       ? new RepoCreateRecordRoute(
           deps.writeGateway,
-          deps.identityRepo,
-          deps.externalWriteGateway
+          deps.identityRepo
         )
       : null;
 
     this.putRecordRoute = deps.writeGateway
       ? new RepoPutRecordRoute(
           deps.writeGateway,
-          deps.identityRepo,
-          deps.externalWriteGateway
+          deps.identityRepo
         )
       : null;
 
     this.deleteRecordRoute = deps.writeGateway
       ? new RepoDeleteRecordRoute(
           deps.writeGateway,
-          deps.identityRepo,
-          deps.externalWriteGateway
+          deps.identityRepo
         )
       : null;
 
     this.describeRepoRoute = new RepoDescribeRepoRoute(
       deps.repoRegistry,
       deps.handleResolutionReader,
-      deps.identityRepo,
-      deps.externalReadGateway,
+      deps.identityRepo
     );
   }
 

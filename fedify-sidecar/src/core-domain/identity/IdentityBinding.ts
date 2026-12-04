@@ -100,14 +100,15 @@ export interface IdentityBinding {
   /**
    * ATProto hosting source.
    * - local: this sidecar/backend pair manages the AT identity and repo
-   * - external: identity is linked to an external PDS and must not be
-   *   treated as locally hosted unless an explicit import/migration occurs
+   * - external: identity was linked to an external PDS. Linking is retired;
+   *   such bindings remain only until the operator detaches or migrates
+   *   them, and must never be treated as locally hosted until then
    */
   atprotoSource?: 'local' | 'external';
 
   /**
    * Whether this deployment manages the ATProto signing and repo lifecycle.
-   * External linked accounts must set this to false and fail closed in
+   * Retired external (linked) bindings carry false here and fail closed in
    * local-only code paths.
    */
   atprotoManaged?: boolean;

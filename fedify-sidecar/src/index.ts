@@ -113,6 +113,8 @@ import {
   requireVerifiedExternalTopicGovernance,
 } from "./at-adapter/ingress/AtExternalIngestionPolicy.js";
 import { RedisExternalAtModeGate } from "./at-adapter/ingress/RedisExternalAtModeGate.js";
+import { isExternalAtprotoBinding } from "./at-adapter/identity/ExternalAccountMode.js";
+import { XrpcErrors } from "./at-adapter/xrpc/middleware/XrpcErrorMapper.js";
 import { ExternalAtIngestionFence } from "./at-adapter/ingress/ExternalAtIngestionFence.js";
 import { DefaultAtRepoDiffBuilder } from "./at-adapter/repo/AtRepoDiffBuilder.js";
 // AT adapter — auth / session
@@ -122,10 +124,6 @@ import { DefaultAtSessionService } from "./at-adapter/auth/DefaultAtSessionServi
 import { RedisSessionFamilyStateStore } from "./at-adapter/auth/SessionFamilyStateStore.js";
 import { createHttpAtPasswordVerifier } from "./at-adapter/auth/HttpAtPasswordVerifier.js";
 import { LocalAtPasswordVerifier } from "./at-adapter/auth/LocalAtPasswordVerifier.js";
-import { ExternalPdsClient } from "./at-adapter/external/ExternalPdsClient.js";
-import { RedisExternalAtSessionStore } from "./at-adapter/external/ExternalAtSessionStore.js";
-import { ExternalWriteGateway } from "./at-adapter/external/ExternalWriteGateway.js";
-import { ExternalReadGateway } from "./at-adapter/external/ExternalReadGateway.js";
 import { createAtBlobStoreFromEnv, MediaPipelineAtBlobStore } from "./at-adapter/blob/AtBlobStore.js";
 import { DefaultBlobReferenceMapper } from "./at-adapter/blob/BlobReferenceMapper.js";
 import { DefaultAtBlobUploadService } from "./at-adapter/blob/AtBlobUploadService.js";
@@ -687,10 +685,6 @@ const config = {
 
   identityWarmIntervalMs: Number.parseInt(process.env["IDENTITY_WARM_INTERVAL_MS"] || "30000", 10),
   identityWarmBatchLimit: Number.parseInt(process.env["IDENTITY_WARM_BATCH_LIMIT"] || "100", 10),
-  externalAtSessionTtlSeconds: Number.parseInt(
-    process.env["EXTERNAL_AT_SESSION_TTL_SECONDS"] || `${60 * 60 * 12}`,
-    10
-  ),
   externalPdsTimeoutMs: Number.parseInt(process.env["EXTERNAL_PDS_TIMEOUT_MS"] || "8000", 10),
   externalPdsMaxAttempts: Number.parseInt(process.env["EXTERNAL_PDS_MAX_ATTEMPTS"] || "5", 10),
   didDocCacheTtlSeconds: Number.parseInt(process.env["DID_DOC_CACHE_TTL_SECONDS"] || "300", 10),
@@ -1032,9 +1026,6 @@ async function main() {
     }
     if (!process.env["ACTIVITYPODS_TOKEN"]) {
       throw new Error("ENABLE_XRPC_SERVER requires ACTIVITYPODS_TOKEN when AT_LOCAL_FIXTURE is false");
-    }
-    if (!process.env["EXTERNAL_AT_SESSION_KEY_HEX"]) {
-      throw new Error("ENABLE_XRPC_SERVER requires EXTERNAL_AT_SESSION_KEY_HEX when AT_LOCAL_FIXTURE is false");
     }
   }
 
@@ -3120,21 +3111,6 @@ async function main() {
         let passwordVerifierForSession: any = undefined;
         let oauthTokenVerifier: OAuthAccessTokenVerifier | undefined = undefined;
         let identityBindingSyncService: HttpIdentityBindingSyncService | undefined = undefined;
-        const externalPdsClient = new ExternalPdsClient({
-          timeoutMs: config.externalPdsTimeoutMs,
-          maxAttempts: config.externalPdsMaxAttempts,
-        });
-        const externalAtSessionStore = new RedisExternalAtSessionStore(
-          atRedis,
-          process.env["EXTERNAL_AT_SESSION_KEY_HEX"] ?? "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          config.externalAtSessionTtlSeconds,
-        );
-        const externalWriteGateway = new ExternalWriteGateway(
-          externalPdsClient,
-          externalAtSessionStore,
-          process.env["AT_OAUTH_CLIENT_ID"] ?? config.atOauthIssuer.replace(/\/$/, '') + '/oauth/atproto-sidecar.client.json',
-        );
-        const externalReadGateway = new ExternalReadGateway(externalPdsClient);
         if (sessionEndpointEnabled) {
           const sessionFamilyStateStore = new RedisSessionFamilyStateStore(atRedis);
           const tokenService    = new DefaultAtSessionTokenService({
@@ -3177,8 +3153,6 @@ async function main() {
             accountResolver,
             passwordVerifier,
             tokenService,
-            externalPdsClient,
-            externalAtSessionStore,
           );
         }
 
@@ -3273,7 +3247,7 @@ async function main() {
         blobSweepTimer.unref();
         feedAtMediaResolvers.localBlobUrl = async (did: string, cid: string) => {
           const binding = await identityRepo?.getByAtprotoDid(did);
-          if (!binding || binding.atprotoSource === "external") return null;
+          if (!binding || isExternalAtprotoBinding(binding)) return null;
           if ((await blobLifecycle.access(did, cid)) !== "ok") return null;
           const meta = await blobStore.getBlobMetadata(did, cid);
           const cdnUrl = meta && blobStore.publicUrl ? await blobStore.publicUrl(cid, meta.mimeType) : null;
@@ -3687,9 +3661,9 @@ async function main() {
             return;
           }
 
-          const isExternal = binding.atprotoManaged === false || binding.atprotoSource === 'external';
-          if (isExternal) {
-            reply.status(403).send({ error: 'External accounts require delegated credentials' });
+          if (isExternalAtprotoBinding(binding)) {
+            // Linked outside accounts are retired; never mint for them.
+            reply.status(403).send({ error: 'Linked accounts are no longer supported; migrate the account into this server' });
             return;
           }
 
@@ -3718,7 +3692,13 @@ async function main() {
           carExporter,
           blobStore,
           blobLifecycle,
-          accountStatus: async (did: string) => (await identityRepo?.getByAtprotoDid(did))?.status ?? null,
+          accountStatus: async (did: string) => {
+            const binding = await identityRepo?.getByAtprotoDid(did);
+            // A binding still pointing at an outside PDS (retired linking, not yet
+            // detached) is not hosted here: answer as for any unknown repo.
+            if (binding && isExternalAtprotoBinding(binding)) throw XrpcErrors.repoNotFound(did);
+            return binding?.status ?? null;
+          },
           uploadBlobMaxBytes: Number(process.env["AT_BLOB_UPLOAD_MAX_BYTES"]) || 100 * 1024 * 1024,
           rejectLocationMetadata: process.env["AT_BLOB_REJECT_LOCATION_METADATA"] !== "false",
           handleResolutionReader,
@@ -3734,8 +3714,6 @@ async function main() {
           accountResolver: accountResolverForSession,
           passwordVerifier: passwordVerifierForSession,
           writeGateway,
-          externalWriteGateway,
-          externalReadGateway,
         });
 
         registerAtXrpcRoutes(app, {
@@ -3785,7 +3763,7 @@ async function main() {
               pipelineToken: process.env["MEDIA_PIPELINE_BLOB_TOKEN"] || undefined,
               setLocalBlobTakedown: async (did: string, cid: string, ref: string | null) => {
                 const binding = await identityRepo?.getByAtprotoDid(did);
-                if (!binding || binding.atprotoSource === "external") return false;
+                if (!binding || isExternalAtprotoBinding(binding)) return false;
                 await blobLifecycle.setTakedown(did, cid, ref);
                 return true;
               },

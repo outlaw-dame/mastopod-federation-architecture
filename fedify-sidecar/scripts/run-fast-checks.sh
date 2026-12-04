@@ -40,7 +40,6 @@ npm exec -- vitest run \
   src/security/tests/ActivityPubEgressPolicy.test.ts \
   src/security/tests/ActivityPubEgressPolicyPhase5Regression.test.ts \
   src/security/tests/ActivityPubPinnedDns.test.ts \
-  src/at-adapter/external/ExternalAtSessionStore.test.ts \
   src/at-adapter/blob/tests/AtBlobStore.test.ts \
   src/at-adapter/blob/tests/AtBlobLifecycle.test.ts \
   src/protocol-bridge/tests/SyncGetBlobRoute.test.ts \
