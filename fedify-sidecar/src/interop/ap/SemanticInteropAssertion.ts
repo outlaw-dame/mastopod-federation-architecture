@@ -145,7 +145,13 @@ export const SemanticInteropAssertionSchema = z.object({
   }).strict(),
   direction: z.enum(["inbound", "outbound", "round_trip", "semantic_only"]),
   evidence: EvidenceSchema,
-  semantic: SemanticIdentitySchema,
+  /**
+   * ActivityPods-normalized semantic facts. Present only when JSON-LD
+   * expansion/normalization actually ran (jsonld_semantics); a lower-layer
+   * case (e.g. rejected at structure) omits it rather than passing parser
+   * output off as normalized semantics.
+   */
+  semantic: SemanticIdentitySchema.optional(),
   visibility: VisibilitySchema,
   attachments: z.array(AttachmentFactSchema).default([]),
   extensions: z.array(ExtensionFactSchema).default([]),
@@ -280,6 +286,14 @@ export const SemanticInteropAssertionSchema = z.object({
       code: z.ZodIssueCode.custom,
       path: ["evidence", "actorAuthorityClass"],
       message: "remote implementation signer evidence is valid only for remote actor authority",
+    });
+  }
+
+  if (value.semantic !== undefined && !boundarySet.has("jsonld_semantics")) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["semantic"],
+      message: "normalized semantic facts require the jsonld_semantics boundary to execute",
     });
   }
 

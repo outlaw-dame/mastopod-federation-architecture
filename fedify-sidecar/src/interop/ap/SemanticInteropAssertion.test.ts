@@ -237,6 +237,31 @@ describe("SemanticInteropAssertion", () => {
     expect(SemanticInteropAssertionSchema.safeParse(unclassified).success).toBe(true);
   });
 
+  it("requires jsonld_semantics before asserting normalized semantic facts", () => {
+    const structuralOnly = () => {
+      const candidate = validAssertion();
+      candidate.direction = "semantic_only";
+      candidate.evidence.entryPoint = "parser_semantic_only";
+      candidate.evidence.transportAuthentication = "none";
+      candidate.evidence.actorProvenance = "self_claimed";
+      candidate.evidence.boundariesExecuted = ["activitystreams_structure"];
+      candidate.visibility = { class: "unknown", recipients: [], blindRecipientFieldsObserved: [] };
+      candidate.authorizationOutcome = "not_executed";
+      candidate.persistence = { attempted: false };
+      return candidate;
+    };
+
+    const parsed = SemanticInteropAssertionSchema.safeParse(structuralOnly());
+    expect(parsed.success).toBe(false);
+    if (!parsed.success) {
+      expect(parsed.error.issues.some((issue) => issue.message.includes("jsonld_semantics"))).toBe(true);
+    }
+
+    // A structure-layer case that never ran normalization omits semantic facts.
+    const { semantic: _omitted, ...withoutSemantic } = structuralOnly();
+    expect(SemanticInteropAssertionSchema.safeParse(withoutSemantic).success).toBe(true);
+  });
+
   it("keeps external delivery privacy separate from native/local persistence privacy", () => {
     const candidate = validAssertion();
     candidate.visibility.nativeLocalBlindFieldsPresent = false;
