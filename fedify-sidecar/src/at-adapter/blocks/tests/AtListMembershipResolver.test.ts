@@ -270,6 +270,82 @@ describe("AtListMembershipResolver", () => {
     expect(index.has(OWNER)).toBe(false);
   });
 
+  /** Makes the next listRecords read the repo now but answer only when released. */
+  function holdNextRead(repos: FakeRemoteRepos) {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started: () => void = () => undefined;
+    const readTaken = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const original = repos.listRecords.getMockImplementation()!;
+    repos.listRecords.mockImplementationOnce(async (...args) => {
+      const page = await original(...args);
+      started();
+      await gate;
+      return page;
+    });
+    return { readTaken, release };
+  }
+
+  it("a refresh never loses a live change made while it was reading (add, delete, move)", async () => {
+    const { repos, resolver, onChange } = harness();
+    const list = repos.addList(OWNER, "mod", MODLIST);
+    const other = repos.addList(OWNER, "other", MODLIST);
+    repos.addListItem(OWNER, "i1", list, ALICE);
+    repos.addListItem(OWNER, "i2", list, CAROL);
+    await resolver.resolve(list);
+    await resolver.resolve(other);
+    onChange.mockClear();
+
+    const held = holdNextRead(repos);
+    const refreshing = resolver.refresh([list]);
+    await held.readTaken; // the refresh has its snapshot: ALICE and CAROL
+    // Live, verified: BOB added, ALICE's record deleted, CAROL's record moved to the other list.
+    await resolver.applyCommit({ repoDid: OWNER, operation: "create", collection: "app.bsky.graph.listitem", rkey: "i3", record: { list, subject: BOB } });
+    await resolver.applyCommit({ repoDid: OWNER, operation: "delete", collection: "app.bsky.graph.listitem", rkey: "i1" });
+    await resolver.applyCommit({ repoDid: OWNER, operation: "update", collection: "app.bsky.graph.listitem", rkey: "i2", record: { list: other, subject: CAROL } });
+    held.release();
+    expect(await refreshing).toEqual({ refreshed: 1, failed: 0 });
+
+    expect(await resolver.isMember(list, BOB)).toEqual({ member: true, known: true });
+    expect(await resolver.isMember(list, ALICE)).toEqual({ member: false, known: true });
+    expect(await resolver.isMember(list, CAROL)).toEqual({ member: false, known: true });
+    expect(await resolver.isMember(other, CAROL)).toEqual({ member: true, known: true });
+    // Only the live commits were reported; the refresh found nothing else and took nothing back.
+    expect(onChange.mock.calls.map(([change]) => change)).toEqual([
+      { listUri: list, added: [BOB], removed: [] },
+      { listUri: list, added: [], removed: [ALICE] },
+      { listUri: list, added: [], removed: [CAROL] },
+      { listUri: other, added: [CAROL], removed: [] },
+    ]);
+    expect((resolver as any).readJournals.size).toBe(0);
+  });
+
+  it("a first read keeps a live change too, and a list deleted while read is cached as gone", async () => {
+    const { repos, resolver } = harness();
+    const list = repos.addList(OWNER, "mod", MODLIST);
+    repos.addListItem(OWNER, "i1", list, ALICE);
+
+    let held = holdNextRead(repos);
+    const reading = resolver.resolve(list);
+    await held.readTaken;
+    await resolver.applyCommit({ repoDid: OWNER, operation: "create", collection: "app.bsky.graph.listitem", rkey: "i2", record: { list, subject: BOB } });
+    held.release();
+    await reading;
+    expect(await resolver.isMember(list, BOB)).toEqual({ member: true, known: true });
+
+    held = holdNextRead(repos);
+    const refreshing = resolver.resolve(list, { fresh: true });
+    await held.readTaken;
+    await resolver.applyCommit({ repoDid: OWNER, operation: "delete", collection: "app.bsky.graph.list", rkey: "mod" });
+    held.release();
+    expect(await refreshing).toMatchObject({ exists: false, isModlist: false });
+    expect(await resolver.isMember(list, ALICE)).toEqual({ member: false, known: true });
+  });
+
   it("refresh reads subscribed lists again and reports the difference", async () => {
     const { repos, resolver, onChange } = harness();
     const list = repos.addList(OWNER, "mod", MODLIST);

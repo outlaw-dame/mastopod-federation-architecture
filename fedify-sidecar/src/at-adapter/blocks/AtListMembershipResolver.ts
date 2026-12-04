@@ -15,6 +15,12 @@
  * subscribe to (refresh), and verified firehose commits of listitem and list
  * records (applyCommit) when the firehose is on. Every change of membership is
  * reported through onChange (to drop cached answers at the Pod).
+ *
+ * A read takes a while (several pages); a verified commit that arrives during
+ * it is never lost: the commits of the owner's repo seen while one of its
+ * lists is being read are kept and applied again to what the read found
+ * before it is cached (a commit sets one record absolutely, so replaying one
+ * the read already saw changes nothing).
  */
 
 import { isValidDid } from '../identity/HandleResolutionReader.js';
@@ -83,6 +89,25 @@ export interface AtListMembershipResolverOptions {
 
 type Cached = AtListMembership | { failed: true; reason: string };
 
+/** The commits of one owner's repo seen while one of its lists is being read. */
+interface ReadJournal {
+  commits: AtListCommit[];
+  /** More commits came than are kept: the read's result cannot be brought up to date. */
+  overflowed: boolean;
+}
+
+const MAX_JOURNAL_COMMITS = 10_000;
+
+/** Where a listitem commit puts its record: the list (in the owner's own repo) and the subject. */
+function listItemTarget(commit: AtListCommit): { destination: string | null; subject: string } {
+  if (commit.operation === 'delete') return { destination: null, subject: '' };
+  const listUri = typeof commit.record?.['list'] === 'string' ? (commit.record['list'] as string) : '';
+  const subject = typeof commit.record?.['subject'] === 'string' ? (commit.record['subject'] as string) : '';
+  const parsed = parseListUri(listUri);
+  // A listitem lives in its list owner's repo: one naming another repo's list belongs to no list.
+  return { destination: parsed && parsed.ownerDid === commit.repoDid ? parsed.uri : null, subject };
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -134,6 +159,8 @@ export class AtListMembershipResolver {
    * the cache: an entry leaves this index when it leaves the cache.
    */
   private readonly listsByOwner = new Map<string, Set<string>>();
+  /** owner DID -> the journals of the reads of that owner's lists now running */
+  private readonly readJournals = new Map<string, Set<ReadJournal>>();
   private readonly maxPages: number;
   private readonly ttlMs: number;
   private readonly partialTtlMs: number;
@@ -209,6 +236,7 @@ export class AtListMembershipResolver {
   /** A verified firehose commit of a listitem or list record: update what is cached. */
   async applyCommit(commit: AtListCommit): Promise<void> {
     if (!isValidDid(commit.repoDid)) return;
+    this.recordForReads(commit);
     if (commit.collection === AT_LISTITEM_COLLECTION) {
       await this.applyListItemCommit(commit);
     } else if (commit.collection === AT_LIST_COLLECTION) {
@@ -229,15 +257,7 @@ export class AtListMembershipResolver {
   }
 
   private async applyListItemCommit(commit: AtListCommit): Promise<void> {
-    let destination: string | null = null;
-    let subject = '';
-    if (commit.operation !== 'delete') {
-      const listUri = typeof commit.record?.['list'] === 'string' ? (commit.record['list'] as string) : '';
-      subject = typeof commit.record?.['subject'] === 'string' ? (commit.record['subject'] as string) : '';
-      const parsed = parseListUri(listUri);
-      // A listitem lives in its list owner's repo: one naming another repo's list belongs to no list.
-      destination = parsed && parsed.ownerDid === commit.repoDid ? parsed.uri : null;
-    }
+    const { destination, subject } = listItemTarget(commit);
     // A record key names one record of the owner, so it is in at most one list: a delete, or an update that moved
     // it to another list (or to none), takes it out of every other cached list of that owner first.
     await this.removeItemFromOwnerLists(commit.repoDid, commit.rkey, destination);
@@ -276,6 +296,7 @@ export class AtListMembershipResolver {
   private async fetch(uri: string, ownerDid: string, rkey: string): Promise<AtListMembership | null> {
     const previous = this.cache.peek(uri);
     const fetchedAt = new Date(this.now()).toISOString();
+    const journal = this.openJournal(ownerDid);
     let membership: AtListMembership;
     try {
       const list = await this.options.reader.getRecord(ownerDid, AT_LIST_COLLECTION, rkey);
@@ -295,14 +316,88 @@ export class AtListMembershipResolver {
         if (membership.isModlist) await this.readItems(membership);
       }
     } catch (error) {
+      this.closeJournal(ownerDid, journal);
       this.options.logger?.warn('[at-blocks] could not read a moderation list', { listUri: uri, error: errorMessage(error) });
       this.cache.set(uri, { failed: true, reason: errorMessage(error) }, this.failureTtlMs);
       return null;
     }
 
+    // From here to store() nothing waits, so no commit can slip between the replay and the cached result.
+    this.closeJournal(ownerDid, journal);
+    const current = this.cache.peek(uri);
+    const live = current && !('failed' in current) ? current : null;
+    if (journal.overflowed) {
+      // Too much changed while reading to bring the result up to date: keep what live commits made of the cache.
+      this.options.logger?.warn('[at-blocks] moderation list changed too much while it was read; not cached', { listUri: uri });
+      return live;
+    }
+    this.replay(membership, journal.commits);
     this.store(membership);
-    if (previous && !('failed' in previous)) await this.emitDiff(previous, membership);
+    // Compared with the cache as live commits left it, so only what the read itself found is reported.
+    const before = live ?? (previous && !('failed' in previous) ? previous : null);
+    if (before) await this.emitDiff(before, membership);
     return membership;
+  }
+
+  private openJournal(ownerDid: string): ReadJournal {
+    const journal: ReadJournal = { commits: [], overflowed: false };
+    let journals = this.readJournals.get(ownerDid);
+    if (!journals) {
+      journals = new Set();
+      this.readJournals.set(ownerDid, journals);
+    }
+    journals.add(journal);
+    return journal;
+  }
+
+  private closeJournal(ownerDid: string, journal: ReadJournal): void {
+    const journals = this.readJournals.get(ownerDid);
+    if (!journals) return;
+    journals.delete(journal);
+    if (journals.size === 0) this.readJournals.delete(ownerDid);
+  }
+
+  /** Keep a commit for every read of the owner's lists now running. */
+  private recordForReads(commit: AtListCommit): void {
+    if (commit.collection !== AT_LISTITEM_COLLECTION && commit.collection !== AT_LIST_COLLECTION) return;
+    for (const journal of this.readJournals.get(commit.repoDid) ?? []) {
+      if (journal.commits.length >= MAX_JOURNAL_COMMITS) journal.overflowed = true;
+      else journal.commits.push({ ...commit, record: commit.record ? { ...commit.record } : null });
+    }
+  }
+
+  /** Apply, in order, the commits seen while the list was read to what the read found. */
+  private replay(membership: AtListMembership, commits: AtListCommit[]): void {
+    for (const commit of commits) {
+      if (commit.collection === AT_LIST_COLLECTION) {
+        if (`at://${commit.repoDid}/${AT_LIST_COLLECTION}/${commit.rkey}` === membership.uri) this.replayListRecord(membership, commit);
+        continue;
+      }
+      if (!membership.isModlist) continue; // a curation list's items are not kept
+      const { destination, subject } = listItemTarget(commit);
+      if (destination === membership.uri && isValidDid(subject)) addMember(membership, commit.rkey, subject);
+      else removeMember(membership, commit.rkey);
+    }
+  }
+
+  private replayListRecord(membership: AtListMembership, commit: AtListCommit): void {
+    if (commit.operation === 'delete') {
+      Object.assign(membership, emptyMembership(membership.uri, membership.ownerDid, membership.fetchedAt));
+      return;
+    }
+    const purpose = typeof commit.record?.['purpose'] === 'string' ? (commit.record['purpose'] as string) : null;
+    const wasModlist = membership.isModlist;
+    membership.exists = true;
+    membership.purpose = purpose;
+    membership.isModlist = purpose === AT_MODLIST_PURPOSE;
+    if (typeof commit.record?.['name'] === 'string') membership.name = (commit.record['name'] as string).slice(0, 640);
+    if (!membership.isModlist) {
+      membership.items.clear();
+      membership.memberCounts.clear();
+      membership.complete = true;
+    } else if (!wasModlist) {
+      membership.complete = false; // now a moderation list whose items were not read
+    }
   }
 
   private async readItems(membership: AtListMembership): Promise<void> {
