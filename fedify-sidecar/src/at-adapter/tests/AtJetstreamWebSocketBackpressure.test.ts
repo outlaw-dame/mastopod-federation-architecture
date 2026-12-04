@@ -155,4 +155,53 @@ describe("Jetstream real WebSocket backpressure and cursor recovery",()=>{
     expect((service as unknown as {lastCommittedCursor:{value:number;type:string}|null}).lastCommittedCursor).toBeNull();
     expect(JSON.stringify(logger.error.mock.calls)).not.toContain("synthetic broker outage");
   });
+  it("discards frames queued behind a failed publish so the v2 cursor cannot skip it",async()=>{
+    const path="/xrpc/network.bsky.jetstream.subscribeEvents";
+    const wss=new WebSocketServer({host:"127.0.0.1",port:0,path});
+    server=wss;
+    await new Promise<void>((resolve,reject)=>{
+      wss.once("listening",resolve);
+      wss.once("error",reject);
+    });
+    const address=wss.address();
+    if(!address||typeof address==="string")throw Error("Missing listener");
+    const url=`ws://127.0.0.1:${address.port}${path}`;
+    const v2frame=(seq:number)=>JSON.stringify({
+      "$type":"message",
+      payload:{
+        "$type":"network.bsky.jetstream.subscribeEvents#commit",
+        did:"did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",seq,
+        operation:"create",collection:"app.bsky.feed.post",rkey:`r${seq}`,
+        rev:`r${seq}`,cid:"bafyreiaa",record:{text:"hello"}
+      }
+    });
+    let failFirst:((error:Error)=>void)|undefined;
+    const publish=vi.fn(async(_topic:string,_event:unknown)=>{
+      if(publish.mock.calls.length===1){
+        await new Promise<void>((_resolve,reject)=>{failFirst=reject;});
+      }
+    });
+    const urls:string[]=[];
+    service=new AtJetstreamService({publish},{
+      url,publishTopic:UNVERIFIED_JETSTREAM_TOPIC
+    },logger);
+    wss.on("connection",(socket,request)=>{
+      urls.push(request.url??"");
+      if(urls.length===1)socket.send(v2frame(100));
+    });
+    service.start();
+    await until(()=>publish.mock.calls.length===1&&failFirst!==undefined);
+    // A second frame that ws had already decoded from the same read is
+    // queued behind the in-flight publish (ws.pause() cannot stop it).
+    const internals=service as unknown as {
+      ws:{emit:(event:string,...args:unknown[])=>boolean}|null;
+      lastCommittedCursor:{value:number;type:string}|null;
+    };
+    internals.ws?.emit("message",Buffer.from(v2frame(101)),false);
+    failFirst?.(Error("synthetic broker outage"));
+    await until(()=>urls.length>=2,5500);
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(internals.lastCommittedCursor).toBeNull();
+    expect(new URL(urls[1]!,url).searchParams.has("cursor")).toBe(false);
+  });
 });

@@ -103,6 +103,8 @@ export const PublicContentMapping = {
 
       hasMedia: { type: 'boolean' },
       mediaCount: { type: 'integer' },
+      // Media sources for the feed; stored, not indexed.
+      mediaItems: { type: 'object', enabled: false },
 
       engagement: {
         properties: {

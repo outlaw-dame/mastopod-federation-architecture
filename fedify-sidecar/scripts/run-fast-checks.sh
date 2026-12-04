@@ -40,7 +40,17 @@ npm exec -- vitest run \
   src/security/tests/ActivityPubEgressPolicy.test.ts \
   src/security/tests/ActivityPubEgressPolicyPhase5Regression.test.ts \
   src/security/tests/ActivityPubPinnedDns.test.ts \
-  src/at-adapter/external/ExternalAtSessionStore.test.ts \
+  src/security/tests/BearerToken.test.ts \
+  src/at-adapter/blob/tests/AtBlobStore.test.ts \
+  src/at-adapter/blob/tests/AtBlobLifecycle.test.ts \
+  src/protocol-bridge/tests/SyncGetBlobRoute.test.ts \
+  src/protocol-bridge/tests/CanonicalMediaIdentity.test.ts \
+  src/protocol-bridge/tests/BridgeMediaDescriptorDurability.test.ts \
+  src/feed/tests/FeedMediaLinker.test.ts \
+  src/admin/moderation/media-takedowns.test.ts \
+  src/protocol-bridge/tests/ProtocolBridgeAltTextParity.test.ts \
+  src/protocol-bridge/tests/ProtocolBridgeQuoteParity.test.ts \
+  src/protocol-bridge/tests/ProtocolBridgeVideoParity.test.ts \
   src/at-adapter/oauth/OAuthRefreshTokenStore.scalability.test.ts \
   src/atproto/repo/AtprotoRepoRegistry.scalability.test.ts \
   src/atproto/repo/AtprotoRepoRegistry.collection-index.test.ts \

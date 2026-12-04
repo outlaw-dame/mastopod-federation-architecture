@@ -8,13 +8,15 @@ import type { ActivityPodsEmojiDefinition } from "../lexicon/ActivityPodsEmojiLe
 
 export interface AtAliasRecord {
   canonicalRefId: string;
-  canonicalType: 'profile' | 'post' | 'article' | 'follow' | 'like' | 'repost' | 'emojiReaction';
+  canonicalType: 'profile' | 'post' | 'article' | 'follow' | 'block' | 'listblock' | 'like' | 'repost' | 'emojiReaction';
   did: string;
   collection:
     | 'app.bsky.actor.profile'
     | 'app.bsky.feed.post'
     | 'site.standard.document'
     | 'app.bsky.graph.follow'
+    | 'app.bsky.graph.block'
+    | 'app.bsky.graph.listblock'
     | 'app.bsky.feed.like'
     | 'app.bsky.feed.repost'
     | 'org.activitypods.emojiReaction';
@@ -81,6 +83,9 @@ export class InMemoryAtAliasStore implements AtAliasStore {
 }
 
 const ALIAS_SCAN_COUNT = 100;
+// SCAN COUNT is only a hint: one reply may hold far more keys. Each MGET is
+// capped on its own so a large reply cannot build an unbounded command.
+const ALIAS_MGET_BATCH = 100;
 
 /**
  * Redis-backed AT Alias Store.
@@ -178,11 +183,13 @@ export class RedisAtAliasStore implements AtAliasStore {
       });
       if (uniqueKeys.length === 0) continue;
 
-      const values = await this.redis.mget(...uniqueKeys);
-      for (const raw of values) {
-        // A key may expire or be deleted between SCAN and MGET.
-        if (raw == null) continue;
-        yield JSON.parse(raw) as AtAliasRecord;
+      for (let offset = 0; offset < uniqueKeys.length; offset += ALIAS_MGET_BATCH) {
+        const values = await this.redis.mget(...uniqueKeys.slice(offset, offset + ALIAS_MGET_BATCH));
+        for (const raw of values) {
+          // A key may expire or be deleted between SCAN and MGET.
+          if (raw == null) continue;
+          yield JSON.parse(raw) as AtAliasRecord;
+        }
       }
     } while (cursor !== '0');
   }

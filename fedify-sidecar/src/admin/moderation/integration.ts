@@ -13,6 +13,7 @@ import type { ModerationBridgeDeps, ModerationBridgeStore } from "./types.js";
 import type { CanonicalIntentPublisher } from "../../protocol-bridge/canonical/CanonicalIntentPublisher.js";
 import type { ActivityPubReportForwardingService } from "./ActivityPubReportForwardingService.js";
 import type { AtprotoReportForwardingService } from "./AtprotoReportForwardingService.js";
+import { InMemoryMediaTakedownStore, RedisMediaTakedownStore } from "./media-takedowns.js";
 
 interface RegisterOptions {
   app: any;
@@ -38,6 +39,12 @@ interface RegisterOptions {
   canonicalPublisher?: CanonicalIntentPublisher;
   activityPubReportForwardingService?: Pick<ActivityPubReportForwardingService, "handleCanonicalEvent">;
   atprotoReportForwardingService?: Pick<AtprotoReportForwardingService, "handleCanonicalEvent">;
+  /** Media takedowns: the media pipeline's internal API and the PDS blob takedown. */
+  mediaTakedowns?: {
+    pipelineBaseUrl?: string;
+    pipelineToken?: string;
+    setLocalBlobTakedown?: (did: string, cid: string, ref: string | null) => Promise<boolean>;
+  };
 }
 
 function parsePermissions(req: Request): Set<string> {
@@ -56,6 +63,39 @@ function sanitizeActor(raw: string | null): string {
   const trimmed = raw.trim();
   if (!trimmed) return "provider:unknown";
   return trimmed.slice(0, 256);
+}
+
+/**
+ * Stops (reason set) or restores (reason null) an account's media in the
+ * media pipeline. Resolves true once the pipeline has done it and throws when
+ * it has not, so the caller's retry runs and a failure is never recorded as
+ * a deliberate "not blocked".
+ */
+export function createAccountMediaBlocker(options: {
+  pipelineBaseUrl: string;
+  pipelineToken: string;
+  logger: Pick<Logger, "warn">;
+  fetchImpl?: typeof fetch;
+}): (accounts: string[], reason: string | null) => Promise<boolean> {
+  const fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
+  return async (accounts, reason) => {
+    const action = reason ? "block-account" : "unblock-account";
+    const response = await fetchImpl(`${options.pipelineBaseUrl.replace(/\/$/, "")}/internal/remote-media/${action}`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${options.pipelineToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ accounts, ...(reason ? { reason } : {}) }),
+      signal: AbortSignal.timeout(5_000),
+    });
+    await response.arrayBuffer().catch(() => undefined);
+    if (!response.ok) {
+      options.logger.warn({ status: response.status, action }, "Media pipeline account media update failed");
+      throw new Error(`Media pipeline ${action} failed with status ${response.status}`);
+    }
+    return true;
+  };
 }
 
 export async function registerModerationBridgeIntegration(options: RegisterOptions): Promise<{
@@ -174,6 +214,14 @@ export async function registerModerationBridgeIntegration(options: RegisterOptio
         headers: new Headers(headerPairs),
       });
     },
+    setAccountMediaBlocked:
+      options.mediaTakedowns?.pipelineBaseUrl && options.mediaTakedowns.pipelineToken
+        ? createAccountMediaBlocker({
+            pipelineBaseUrl: options.mediaTakedowns.pipelineBaseUrl,
+            pipelineToken: options.mediaTakedowns.pipelineToken,
+            logger: options.logger,
+          })
+        : undefined,
     updateAtSubjectStatus: options.atAdminXrpcBaseUrl && options.atAdminBearerToken
       ? async ({ did, reason }: { did: string; reason?: string }): Promise<boolean> => {
           const endpoint = `${options.atAdminXrpcBaseUrl!.replace(/\/$/, "")}/xrpc/com.atproto.admin.updateSubjectStatus`;
@@ -234,6 +282,16 @@ export async function registerModerationBridgeIntegration(options: RegisterOptio
     activityPubReportForwardingService: options.activityPubReportForwardingService,
     atprotoReportForwardingService: options.atprotoReportForwardingService,
     now,
+    ...(options.mediaTakedowns
+      ? {
+          mediaTakedowns: {
+            ...options.mediaTakedowns,
+            store: redisClient
+              ? new RedisMediaTakedownStore(redisClient, `${options.redisPrefix}:media-takedown`)
+              : new InMemoryMediaTakedownStore(),
+          },
+        }
+      : {}),
   });
 
   options.logger.info(

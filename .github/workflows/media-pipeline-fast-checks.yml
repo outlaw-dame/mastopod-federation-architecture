@@ -19,12 +19,10 @@ jobs:
   fast-checks:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: media-pipeline-sidecar
-
+    # Takedowns, the remote media cache and GC locks keep their state in Valkey;
+    # their tests skip without it.
     services:
-      valkey:
+      redis:
         image: valkey/valkey:9.1.4-alpine
         ports:
           - 6379:6379
@@ -33,6 +31,9 @@ jobs:
           --health-interval 3s
           --health-timeout 3s
           --health-retries 20
+    defaults:
+      run:
+        working-directory: media-pipeline-sidecar
 
     steps:
       - name: Check Out Repository
@@ -53,6 +54,9 @@ jobs:
 
       - name: Build
         run: npm run build
+
+      - name: Unit And Exposure Tests
+        run: npm test
 
       - name: Run Deterministic Local Smoke
         run: npm run smoke:runtime

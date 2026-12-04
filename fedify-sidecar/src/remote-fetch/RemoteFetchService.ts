@@ -1,0 +1,594 @@
+import { createHash } from "node:crypto";
+import type { Dispatcher } from "undici";
+import { secureActivityPubRequest, isUnsafeActivityPubTargetError } from "../security/activitypub-egress-policy.js";
+
+/**
+ * Remote reads for ActivityPods (Tier 1) through the sidecar (Tier 2).
+ *
+ * The pod used to dereference remote actors, objects and collections itself
+ * (SemApps `signature.proxy.query` and `ldp.remote.get`): a plain fetch with
+ * no SSRF guard, size cap, timeout, blocks or rate limit. Here every read:
+ *
+ *   1. is refused for blocked domains and subject-policy matches, before any
+ *      network call and again for every redirect hop;
+ *   2. is rate limited per remote domain (the limiter delivery uses);
+ *   3. is signed by ActivityPods (keys never leave Tier 1): as the pod user
+ *      when the pod asks for it, otherwise as the instance actor;
+ *   4. goes through the egress policy: validated, DNS-pinned connection,
+ *      no automatic redirects (each hop is re-checked here, at most 3);
+ *   5. is read with a size cap and an overall deadline, and must be JSON
+ *      (ActivityStreams, JSON-LD) or an RDF text type (Turtle, N-Triples,
+ *      N-Quads, TriG), which pods read from other pods;
+ *   6. must come from the origin it claims: an object whose `id` is on
+ *      another origin is fetched again from that `id`, as Mastodon does. RDF
+ *      text has no `id` to check, so it must come from the origin asked for;
+ *   7. is refused when the object's author (the actor itself, or its
+ *      `attributedTo`/`actor`) is blocked or matched by a subject rule, so a
+ *      suspended account's posts can't be read by URL either.
+ *
+ * Unsigned reads (instance actor) are cached briefly; reads signed as a user
+ * never are, since the remote server may answer per reader. A cached answer
+ * is screened again (blocks, subject rules) every time it is served.
+ */
+
+export type RemoteFetchRefusal =
+  | "invalid-url"
+  | "invalid-request"
+  | "unsafe-target"
+  | "domain-blocked"
+  | "policy"
+  | "rate-limited"
+  | "signing-failed"
+  | "remote-status"
+  | "too-many-redirects"
+  | "insecure-redirect"
+  | "unsupported-type"
+  | "too-large"
+  | "invalid-json"
+  | "origin-mismatch"
+  | "too-many-authors"
+  | "timeout"
+  | "network";
+
+export type RemoteFetchResult =
+  | {
+      ok: true;
+      status: 200;
+      contentType: string;
+      /** Parsed JSON, for JSON types. */
+      body?: unknown;
+      /** The document as text, for RDF text types (Turtle and the like). */
+      text?: string;
+      finalUrl: string;
+      cached: boolean;
+    }
+  | { ok: false; status: number; reason: RemoteFetchRefusal };
+
+export interface RemoteFetchRequest {
+  url: string;
+  /** A local actor to sign as (the pod user). Omitted: the instance actor signs. */
+  signAs?: string | null;
+  accept?: string;
+  /** SemApps' `JsonLdContext` request header (a JSON-LD context to compact with), passed through. */
+  jsonLdContext?: string;
+}
+
+export interface RemoteFetchRequestOptions {
+  method: "GET";
+  headers: Record<string, string>;
+  headersTimeout: number;
+  bodyTimeout: number;
+  /** Aborts the request, body included, at the read's overall deadline. */
+  signal: AbortSignal;
+}
+
+export interface RemoteFetchCache {
+  get(key: string): Promise<string | null>;
+  set(key: string, value: string, ttlSeconds: number): Promise<void>;
+}
+
+export interface RemoteFetchDeps {
+  sign(actorUri: string, url: string): Promise<{ date: string; signature: string } | null>;
+  isDomainBlocked(domain: string): Promise<boolean>;
+  checkDomainRateLimit(domain: string): Promise<boolean>;
+  /**
+   * Provider-managed subject rules (moderation blocks and suspensions land
+   * here); "filter" and "reject" both refuse the read. Called for every URL
+   * fetched (actorUri = that URL) and for the author of what came back.
+   */
+  subjectPolicy?(input: { url: string; actorUri: string; originHost: string }): Promise<"accept" | "filter" | "reject">;
+  cache?: RemoteFetchCache;
+  instanceActorUri: string;
+  userAgent: string;
+  /** Defaults to the sidecar's egress policy; injectable for tests. */
+  request?: (url: string, options: RemoteFetchRequestOptions) => Promise<Dispatcher.ResponseData>;
+  maxBytes?: number;
+  timeoutMs?: number;
+  cacheTtlSeconds?: number;
+}
+
+const ACCEPT_DEFAULT = 'application/activity+json, application/ld+json; profile="https://www.w3.org/ns/activitystreams", application/json;q=0.5';
+const JSON_TYPES = /^(application\/(activity\+json|ld\+json|json)|application\/[a-z0-9.+-]+\+json)$/;
+const RDF_TEXT_TYPES = new Set(["text/turtle", "application/n-triples", "application/n-quads", "application/trig"]);
+const ACTOR_TYPES = new Set(["Person", "Service", "Application", "Group", "Organization"]);
+const MAX_REDIRECTS = 3;
+/** Distinct authors and item links screened per document (a page of replies has many authors). */
+const MAX_SCREENED = 100;
+const AUTHOR_PROPERTY = /(^|[#:/])(attributedTo|actor)$/;
+const OBJECT_PROPERTY = /(^|[#:/])object$/;
+const ITEMS_PROPERTY = /(^|[#:/])(items|orderedItems)$/;
+/** How deep embedded collections are looked for (a post's replies' first page is 3 levels down). */
+const MAX_WALK_DEPTH = 8;
+const ACTIVITYSTREAMS_NAMESPACE = /www\.w3\.org\/ns\/activitystreams/i;
+const MAX_JSONLD_CONTEXT = 8192;
+
+type Fetched = Extract<RemoteFetchResult, { ok: true }>;
+
+interface HopContext {
+  signer: string;
+  signedAsUser: boolean;
+  accept: string;
+  jsonLdContext: string | undefined;
+  deadline: number;
+}
+
+export class RemoteFetchService {
+  private readonly maxBytes: number;
+  private readonly timeoutMs: number;
+  private readonly cacheTtlSeconds: number;
+
+  constructor(private readonly deps: RemoteFetchDeps) {
+    this.maxBytes = deps.maxBytes ?? 1024 * 1024;
+    this.timeoutMs = deps.timeoutMs ?? 10_000;
+    this.cacheTtlSeconds = deps.cacheTtlSeconds ?? 60;
+  }
+
+  async fetch(request: RemoteFetchRequest): Promise<RemoteFetchResult> {
+    const accept = normalizeAccept(request.accept);
+    const jsonLdContext = normalizeJsonLdContext(request.jsonLdContext);
+    if (jsonLdContext === false) return { ok: false, status: 400, reason: "invalid-request" };
+    const signer = request.signAs || this.deps.instanceActorUri;
+    const signedAsUser = Boolean(request.signAs);
+    const cacheable = !signedAsUser && Boolean(this.deps.cache);
+    const cacheKey = `ap:remote-fetch:${createHash("sha256").update(`${accept}\n${jsonLdContext ?? ""}\n${request.url}`).digest("hex")}`;
+    const deadline = Date.now() + this.timeoutMs;
+
+    if (cacheable) {
+      const hit = await this.deps.cache!.get(cacheKey).catch(() => null);
+      if (hit) {
+        let parsed: { contentType: string; body?: unknown; text?: string; finalUrl: string } | null = null;
+        try {
+          parsed = JSON.parse(hit) as { contentType: string; body?: unknown; text?: string; finalUrl: string };
+        } catch {
+          parsed = null; // ignore a corrupt entry
+        }
+        if (parsed && typeof parsed.finalUrl === "string") {
+          const cached: Fetched = { ok: true, status: 200, contentType: parsed.contentType, finalUrl: parsed.finalUrl, cached: true };
+          if (parsed.text !== undefined) cached.text = parsed.text;
+          else cached.body = parsed.body;
+          // Blocks and subject rules may have changed since this was cached.
+          const refused = (await this.screen(request.url, false)) ?? (await this.screen(cached.finalUrl, false));
+          return refused ?? (await this.screenDocument(cached));
+        }
+      }
+    }
+
+    const ctx: HopContext = { signer, signedAsUser, accept, jsonLdContext, deadline };
+    const first = await this.fetchFollowingRedirects(request.url, ctx);
+    if (!first.ok) return first;
+
+    let result: Fetched = first;
+    if (first.text !== undefined) {
+      // RDF text carries no `id` to check against: only the origin asked for may answer.
+      if (!sameOrigin(request.url, first.finalUrl)) return { ok: false, status: 502, reason: "origin-mismatch" };
+      // Its authors can't be screened without an RDF parser, so ActivityStreams
+      // content (posts, actors, activities) must be read as JSON, where they can.
+      if (ACTIVITYSTREAMS_NAMESPACE.test(first.text)) return { ok: false, status: 415, reason: "unsupported-type" };
+    } else {
+      const graph = graphNodesOf(first.body);
+      if (graph) {
+        // Expanded JSON-LD or a @graph container: every top-level node must
+        // belong to the origin that served it.
+        if (graph.some((node) => { const id = idOf(node); return id !== null && !sameOrigin(id, first.finalUrl); })) {
+          return { ok: false, status: 502, reason: "origin-mismatch" };
+        }
+      }
+      const claimedId = idOf(first.body);
+      if (claimedId && !sameOrigin(claimedId, first.finalUrl)) {
+        // The object says it lives elsewhere: only believe its home server.
+        const fromHome = await this.fetchFollowingRedirects(claimedId, ctx);
+        if (!fromHome.ok) return fromHome.reason === "remote-status" ? { ok: false, status: 502, reason: "origin-mismatch" } : fromHome;
+        const homeId = idOf(fromHome.body);
+        if (fromHome.text !== undefined || homeId !== claimedId || !sameOrigin(homeId, fromHome.finalUrl)) {
+          return { ok: false, status: 502, reason: "origin-mismatch" };
+        }
+        result = fromHome;
+      }
+    }
+
+    const screened = await this.screenDocument(result);
+    if (!screened.ok) return screened;
+
+    if (cacheable) {
+      // The unfiltered document is cached; it is screened again each time it is served.
+      const entry = result.text !== undefined
+        ? { contentType: result.contentType, text: result.text, finalUrl: result.finalUrl }
+        : { contentType: result.contentType, body: result.body, finalUrl: result.finalUrl };
+      await this.deps.cache!.set(cacheKey, JSON.stringify(entry), this.cacheTtlSeconds).catch(() => undefined);
+    }
+    return screened;
+  }
+
+  private async fetchFollowingRedirects(startUrl: string, ctx: HopContext): Promise<RemoteFetchResult> {
+    let current: URL;
+    try {
+      current = new URL(startUrl);
+    } catch {
+      return { ok: false, status: 400, reason: "invalid-url" };
+    }
+    if (current.hash) current.hash = "";
+
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+      const refused = await this.screen(current.href, true);
+      if (refused) return refused;
+
+      const remaining = ctx.deadline - Date.now();
+      if (remaining <= 0) return { ok: false, status: 504, reason: "timeout" };
+
+      const signing = await withDeadline(this.deps.sign(ctx.signer, current.href).catch(() => null), remaining);
+      if (signing === DEADLINE) return { ok: false, status: 504, reason: "timeout" };
+      const signed = signing;
+      // A read for a pod user must carry that user's signature. A system read
+      // the instance actor can't sign goes out unsigned, as the pod's own
+      // direct fetch always did.
+      if (!signed && ctx.signedAsUser) return { ok: false, status: 502, reason: "signing-failed" };
+
+      const headers: Record<string, string> = { accept: ctx.accept, "user-agent": this.deps.userAgent };
+      if (signed) {
+        headers["date"] = signed.date;
+        headers["signature"] = signed.signature;
+      }
+      if (ctx.jsonLdContext) headers["jsonldcontext"] = ctx.jsonLdContext;
+
+      const left = ctx.deadline - Date.now();
+      if (left <= 0) return { ok: false, status: 504, reason: "timeout" };
+      // undici's timeouts measure inactivity; this signal ends the whole hop
+      // (connect, headers and a slowly trickled body) at the deadline.
+      const signal = AbortSignal.timeout(left);
+      let response: Dispatcher.ResponseData;
+      try {
+        const hopTimeout = Math.max(1, Math.min(this.timeoutMs, left));
+        const pending = (this.deps.request ?? defaultRequest)(current.href, {
+          method: "GET",
+          headers,
+          headersTimeout: hopTimeout,
+          bodyTimeout: hopTimeout,
+          signal,
+        });
+        // The target check resolves DNS before the signal is in play: bound it too.
+        const settled = await withDeadline(pending, left);
+        if (settled === DEADLINE) {
+          void pending.then((late) => late.body.dump().catch(() => undefined), () => undefined);
+          return { ok: false, status: 504, reason: "timeout" };
+        }
+        response = settled;
+      } catch (error) {
+        if (isUnsafeActivityPubTargetError(error)) return { ok: false, status: 403, reason: "unsafe-target" };
+        if (isTimeout(error)) return { ok: false, status: 504, reason: "timeout" };
+        return { ok: false, status: 502, reason: "network" };
+      }
+
+      if (response.statusCode >= 300 && response.statusCode < 400 && response.statusCode !== 304) {
+        await response.body.dump().catch(() => undefined);
+        const location = headerValue(response.headers["location"]);
+        if (!location) return { ok: false, status: 502, reason: "remote-status" };
+        if (hop === MAX_REDIRECTS) return { ok: false, status: 502, reason: "too-many-redirects" };
+        let next: URL;
+        try {
+          next = new URL(location, current);
+        } catch {
+          return { ok: false, status: 502, reason: "remote-status" };
+        }
+        if (current.protocol === "https:" && next.protocol !== "https:") {
+          return { ok: false, status: 502, reason: "insecure-redirect" };
+        }
+        next.hash = "";
+        current = next;
+        continue;
+      }
+
+      if (response.statusCode !== 200) {
+        await response.body.dump().catch(() => undefined);
+        // Pass through what the app can act on; anything else is a bad gateway.
+        const status = [401, 403, 404, 410].includes(response.statusCode) ? response.statusCode : 502;
+        return { ok: false, status, reason: "remote-status" };
+      }
+
+      const contentType = (headerValue(response.headers["content-type"]) ?? "").split(";")[0]!.trim().toLowerCase();
+      const isRdfText = RDF_TEXT_TYPES.has(contentType);
+      if (!isRdfText && !JSON_TYPES.test(contentType)) {
+        await response.body.dump().catch(() => undefined);
+        return { ok: false, status: 415, reason: "unsupported-type" };
+      }
+
+      const declared = Number(headerValue(response.headers["content-length"]));
+      if (Number.isFinite(declared) && declared > this.maxBytes) {
+        await response.body.dump().catch(() => undefined);
+        return { ok: false, status: 413, reason: "too-large" };
+      }
+
+      let text: string;
+      try {
+        text = await readCapped(response.body, this.maxBytes, signal);
+      } catch (error) {
+        if ((error as Error).message === "too-large") return { ok: false, status: 413, reason: "too-large" };
+        if (isTimeout(error)) return { ok: false, status: 504, reason: "timeout" };
+        return { ok: false, status: 502, reason: "network" };
+      }
+
+      if (isRdfText) return { ok: true, status: 200, contentType, text, finalUrl: current.href, cached: false };
+
+      let body: unknown;
+      try {
+        body = JSON.parse(text);
+      } catch {
+        return { ok: false, status: 502, reason: "invalid-json" };
+      }
+      return { ok: true, status: 200, contentType, body, finalUrl: current.href, cached: false };
+    }
+    return { ok: false, status: 502, reason: "too-many-redirects" };
+  }
+
+  /** Blocks and subject rules for one URL, and the rate limit when it is about to be requested. */
+  private async screen(value: string, countRequest: boolean): Promise<Extract<RemoteFetchResult, { ok: false }> | null> {
+    let url: URL;
+    try {
+      url = new URL(value);
+    } catch {
+      return { ok: false, status: 400, reason: "invalid-url" };
+    }
+    if (url.protocol !== "https:" && url.protocol !== "http:") return { ok: false, status: 400, reason: "invalid-url" };
+    if (url.username || url.password) return { ok: false, status: 400, reason: "invalid-url" };
+    const host = url.hostname.toLowerCase();
+    if (await this.deps.isDomainBlocked(host)) return { ok: false, status: 403, reason: "domain-blocked" };
+    if (this.deps.subjectPolicy) {
+      const verdict = await this.deps.subjectPolicy({ url: url.href, actorUri: url.href, originHost: host });
+      if (verdict !== "accept") return { ok: false, status: 403, reason: "policy" };
+    }
+    if (countRequest && !(await this.deps.checkDomainRateLimit(host))) return { ok: false, status: 429, reason: "rate-limited" };
+    return null;
+  }
+
+  /** The object's author (the actor itself, or its attributedTo/actor) must not be blocked either. */
+  /**
+   * Screens who a document speaks for. The authors of the document itself
+   * (each top-level or @graph node and the `object` it embeds) must all pass,
+   * or the read is refused. Items of an embedded collection page whose author
+   * (or, for a bare link, whose URL) is blocked are left out of the page, as
+   * a timeline hides them. Every distinct author is screened; a document
+   * naming more than can be screened is refused, not checked in part.
+   */
+  private async screenDocument(result: Fetched): Promise<Fetched | Extract<RemoteFetchResult, { ok: false }>> {
+    if (result.text !== undefined) {
+      return ACTIVITYSTREAMS_NAMESPACE.test(result.text) ? { ok: false, status: 415, reason: "unsupported-type" } : result;
+    }
+    const verdicts = new Map<string, Extract<RemoteFetchResult, { ok: false }> | null>();
+    const check = async (uri: string): Promise<Extract<RemoteFetchResult, { ok: false }> | null | "too-many"> => {
+      if (!verdicts.has(uri)) {
+        if (verdicts.size >= MAX_SCREENED) return "too-many";
+        const refused = await this.screen(uri, false);
+        verdicts.set(uri, refused && refused.reason !== "invalid-url" ? refused : null);
+      }
+      return verdicts.get(uri)!;
+    };
+    const tooMany = { ok: false as const, status: 502, reason: "too-many-authors" as const };
+
+    const topNodes = graphNodesOf(result.body) ?? [result.body];
+    for (const node of topNodes) {
+      for (const author of authorsOfNode(node)) {
+        const verdict = await check(author);
+        if (verdict === "too-many") return tooMany;
+        if (verdict) return verdict;
+      }
+    }
+
+    // Collection pages, wherever they sit (the document itself, an embedded
+    // `first` page, a post's embedded `replies`): drop the items that speak
+    // for a blocked account.
+    let filtered = false;
+    const keepItem = async (item: unknown): Promise<boolean> => {
+      // A bare link is screened by its URL; an embedded item by its authors and its own id.
+      const id = typeof item === "string" ? (/^https?:\/\//.test(item) ? item : null) : idOf(item);
+      const refs = [...(typeof item === "string" ? [] : authorsOfNode(item)), ...(id ? [id] : [])];
+      for (const ref of refs) {
+        const verdict = await check(ref);
+        if (verdict === "too-many") throw TOO_MANY;
+        if (verdict) return false;
+      }
+      return true;
+    };
+    const filterItems = async (value: unknown): Promise<unknown> => {
+      if (Array.isArray(value)) {
+        const kept: unknown[] = [];
+        for (const item of value) {
+          // Expanded JSON-LD wraps an ordered list as [{ "@list": [...] }].
+          if (isListObject(item)) kept.push(await filterItems(item));
+          else if (await keepItem(item)) kept.push(item);
+          else filtered = true;
+        }
+        return kept;
+      }
+      if (isListObject(value)) return { ...value, "@list": await filterItems(value["@list"]) };
+      if (value === undefined || value === null) return value;
+      if (await keepItem(value)) return value;
+      filtered = true;
+      return [];
+    };
+    const walk = async (value: unknown, depth: number): Promise<void> => {
+      if (depth > MAX_WALK_DEPTH || !value || typeof value !== "object") return;
+      if (Array.isArray(value)) {
+        for (const entry of value) await walk(entry, depth + 1);
+        return;
+      }
+      const record = value as Record<string, unknown>;
+      for (const key of Object.keys(record)) {
+        if (ITEMS_PROPERTY.test(key)) record[key] = await filterItems(record[key]);
+        await walk(record[key], depth + 1);
+      }
+    };
+    const body = structuredCloneSafe(result.body);
+    try {
+      await walk(body, 0);
+    } catch (error) {
+      if (error === TOO_MANY) return tooMany;
+      throw error;
+    }
+    return filtered ? { ...result, body } : result;
+  }
+
+}
+
+function defaultRequest(url: string, options: RemoteFetchRequestOptions): Promise<Dispatcher.ResponseData> {
+  return secureActivityPubRequest(url, options);
+}
+
+function normalizeAccept(value: string | undefined): string {
+  if (typeof value !== "string" || value.length === 0 || value.length > 512 || /[\r\n]/.test(value)) return ACCEPT_DEFAULT;
+  return value;
+}
+
+function normalizeJsonLdContext(value: string | undefined): string | undefined | false {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (typeof value !== "string" || value.length > MAX_JSONLD_CONTEXT || /[\r\n\0]/.test(value)) return false;
+  return value;
+}
+
+function refOf(value: unknown): string | null {
+  if (typeof value === "string") return /^https?:\/\//.test(value) ? value : null;
+  return idOf(value);
+}
+
+/** Top-level nodes of expanded JSON-LD (an array) or of a @graph container; null for a single object. */
+function graphNodesOf(body: unknown): unknown[] | null {
+  if (Array.isArray(body)) {
+    return body.flatMap((node) => {
+      const inner = node && typeof node === "object" && !Array.isArray(node) ? (node as Record<string, unknown>)["@graph"] : undefined;
+      return Array.isArray(inner) ? [node, ...inner] : [node];
+    });
+  }
+  if (body && typeof body === "object") {
+    const inner = (body as Record<string, unknown>)["@graph"];
+    if (Array.isArray(inner)) return [body, ...inner];
+  }
+  return null;
+}
+
+/** The accounts one node speaks for: itself when it is an actor, else its attributedTo/actor, and those of the `object` it embeds. */
+function authorsOfNode(node: unknown): string[] {
+  const authors = new Set<string>();
+  const nodes: unknown[] = [node];
+  if (node && typeof node === "object" && !Array.isArray(node)) {
+    for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+      if (OBJECT_PROPERTY.test(key)) nodes.push(...([] as unknown[]).concat(value ?? []));
+    }
+  }
+  for (const entry of nodes) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    const types = ([] as unknown[]).concat(record["type"] ?? record["@type"] ?? []);
+    if (types.some((type) => typeof type === "string" && ACTOR_TYPES.has(type.replace(/^.*[#/:]/, "")))) {
+      const id = idOf(record);
+      if (id) authors.add(id);
+    }
+    // Compact (`attributedTo`), prefixed (`as:attributedTo`) or expanded
+    // (`https://www.w3.org/ns/activitystreams#attributedTo`): moderation must
+    // not depend on how the remote server serialized the document.
+    for (const key of Object.keys(record).filter((name) => AUTHOR_PROPERTY.test(name))) {
+      for (const value of ([] as unknown[]).concat(record[key] ?? [])) {
+        const ref = refOf(value);
+        if (ref) authors.add(ref);
+      }
+    }
+  }
+  return [...authors];
+}
+
+const TOO_MANY = Symbol("too-many");
+
+function isListObject(value: unknown): value is Record<string, unknown> & { "@list": unknown[] } {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value) && Array.isArray((value as Record<string, unknown>)["@list"]);
+}
+
+function structuredCloneSafe<T>(value: T): T {
+  return value === undefined ? value : (JSON.parse(JSON.stringify(value)) as T);
+}
+
+function headerValue(value: string | string[] | undefined): string | undefined {
+  return Array.isArray(value) ? value[0] : value;
+}
+
+function idOf(body: unknown): string | null {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+  const id = (body as Record<string, unknown>)["id"] ?? (body as Record<string, unknown>)["@id"];
+  return typeof id === "string" && /^https?:\/\//.test(id) ? id : null;
+}
+
+function sameOrigin(a: string, b: string): boolean {
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
+  }
+}
+
+function isTimeout(error: unknown): boolean {
+  const code = (error as { code?: string } | null)?.code ?? "";
+  const name = (error as Error | null)?.name;
+  return /TIMEOUT/i.test(code) || name === "TimeoutError" || name === "AbortError";
+}
+
+function timeoutError(): Error {
+  const error = new Error("remote read deadline reached");
+  error.name = "TimeoutError";
+  return error;
+}
+
+const DEADLINE = Symbol("deadline");
+
+/** The promise's value, or DEADLINE if it hasn't settled within `ms`. */
+async function withDeadline<T>(promise: Promise<T>, ms: number): Promise<T | typeof DEADLINE> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<typeof DEADLINE>((resolve) => {
+        timer = setTimeout(() => resolve(DEADLINE), Math.max(0, ms));
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function readCapped(body: Dispatcher.ResponseData["body"], maxBytes: number, signal: AbortSignal): Promise<string> {
+  // Ends a body that keeps trickling in past the deadline (undici's bodyTimeout only measures gaps).
+  const onAbort = () => body.destroy(signal.reason instanceof Error ? signal.reason : timeoutError());
+  if (signal.aborted) onAbort();
+  else signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of body) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+      total += buffer.byteLength;
+      if (total > maxBytes) {
+        body.destroy();
+        throw new Error("too-large");
+      }
+      chunks.push(buffer);
+    }
+    return Buffer.concat(chunks).toString("utf8");
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}

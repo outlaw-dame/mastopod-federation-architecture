@@ -11,6 +11,7 @@ import { Phase55AEventClassifier, type RedisClassifierClient } from "./AtIngress
 import {
   DefaultAtIngressVerifier,
   type AtCommitVerifier,
+  type AtVerifiedCommitObserver,
 } from "./AtIngressVerifier.js";
 import type { SpamEvaluator } from "../../mrf/SpamEvaluator.js";
 import { AtIngressRuntime, type AtIngressRuntimeConfig, type AtIngressRuntimeLogger } from "./AtIngressRuntime.js";
@@ -33,6 +34,7 @@ export interface AtExternalFirehoseBootstrapOptions {
   identityResolverOptions?: HttpAtIdentityResolverOptions;
   syncRebuilderOptions?: Omit<HttpAtSyncRebuilderOptions, "repoRegistry" | "identityResolver">;
   spamEvaluator?: SpamEvaluator;
+  commitObserver?: AtVerifiedCommitObserver;
 }
 
 export type AtExternalFirehoseBootstrapResult =
@@ -102,6 +104,7 @@ export function buildAtExternalFirehoseBootstrap(
     identityResolver,
     syncRebuilder,
     options.spamEvaluator,
+    options.commitObserver,
   );
   const runtime = new AtIngressRuntime({
     config: options.runtimeConfig,

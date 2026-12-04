@@ -1,3 +1,4 @@
+import { normalizeSha256Hex, sha256HexFromDigestMultibase, sha256HexToDigestMultibase } from "../../canonical/CanonicalMedia.js";
 import { z } from "zod";
 import type {
   CanonicalAttachment,
@@ -1028,7 +1029,12 @@ function toAttachment(rawAttachment: unknown, fallbackId: string): CanonicalAtta
     attachmentId: id,
     mediaType,
     url,
-    cid: asString(attachment["cid"]) ?? urlCid ?? null,
+    // An ActivityPub attachment never names an ATProto blob: a `cid` property or
+    // an ipfs:// URL is an IPFS CID of a pinned copy. The digest is the shared
+    // canonical identity both protocols can check bytes against.
+    ipfsCid: asString(attachment["cid"]) ?? urlCid ?? null,
+    sha256: normalizeSha256Hex(asString(attachment["sha256"]))
+      ?? sha256HexFromDigestMultibase(asString(attachment["digestMultibase"])),
     alt: asString(attachment["name"]) ?? asString(attachment["summary"]) ?? null,
     byteSize: asAttachmentByteSize(attachment),
     width: asOptionalNumber(attachment["width"]),
@@ -1232,13 +1238,6 @@ function asFocalPoint(value: unknown): [number, number] | null {
   return x != null && y != null ? [x, y] : null;
 }
 
-function sha256HexToDigestMultibase(value: string | null): string | null {
-  if (!value || !/^[a-fA-F0-9]{64}$/.test(value)) {
-    return null;
-  }
-
-  return `u${Buffer.from(value, "hex").toString("base64url")}`;
-}
 
 export function asObject(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)

@@ -1,3 +1,4 @@
+import { attachmentBlobCid, attachmentIpfsCid, attachmentSha256 } from "../../canonical/CanonicalMedia.js";
 import { createHash } from "node:crypto";
 import type {
   CanonicalInteractionPolicy,
@@ -171,7 +172,8 @@ export function buildImageEmbedFromAttachments(
   const imageEntries = attachments
     .filter((attachment) => attachment.mediaType.toLowerCase().startsWith("image/"))
     .map((attachment) => {
-      if (!attachment.cid || attachment.byteSize == null || attachment.byteSize < 0) {
+      const blobCid = attachmentBlobCid(attachment);
+      if (!blobCid || attachment.byteSize == null || attachment.byteSize < 0) {
         return null;
       }
 
@@ -180,7 +182,7 @@ export function buildImageEmbedFromAttachments(
         image: {
           $type: "blob",
           ref: {
-            $link: attachment.cid,
+            $link: blobCid,
           },
           mimeType: attachment.mediaType,
           size: Math.floor(attachment.byteSize),
@@ -219,7 +221,8 @@ export function buildVideoEmbedFromAttachments(
 ): Record<string, unknown> | null {
   const attachment = attachments.find((candidate) =>
     candidate.mediaType.toLowerCase().startsWith("video/"));
-  if (!attachment || !attachment.cid || attachment.byteSize == null || attachment.byteSize < 0) {
+  const blobCid = attachment ? attachmentBlobCid(attachment) : null;
+  if (!attachment || !blobCid || attachment.byteSize == null || attachment.byteSize < 0) {
     return null;
   }
 
@@ -228,7 +231,7 @@ export function buildVideoEmbedFromAttachments(
     video: {
       $type: "blob",
       ref: {
-        $link: attachment.cid,
+        $link: blobCid,
       },
       mimeType: attachment.mediaType,
       size: Math.floor(attachment.byteSize),
@@ -262,7 +265,9 @@ export function toAttachmentMediaHints(
     attachmentId: attachment.attachmentId,
     mediaType: attachment.mediaType,
     url: attachment.url ?? null,
-    cid: attachment.cid ?? null,
+    blobCid: attachmentBlobCid(attachment),
+    ipfsCid: attachmentIpfsCid(attachment),
+    sha256: attachmentSha256(attachment),
     byteSize: attachment.byteSize ?? null,
     duration: attachment.duration ?? null,
     digestMultibase: attachment.digestMultibase ?? null,

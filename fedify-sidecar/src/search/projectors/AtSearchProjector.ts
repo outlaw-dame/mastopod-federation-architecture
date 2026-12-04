@@ -9,6 +9,7 @@
 import { SearchPublicUpsertV1, SearchPublicDeleteV1 } from '../events/SearchEvents.js';
 import { IdentityAliasResolver } from '../identity/IdentityAliasResolver.js';
 import { SearchDocIdStrategy } from '../identity/SearchDocIdStrategy.js';
+import { mediaItemsFromAtprotoPost } from '../models/PublicContentMedia.js';
 import { EventPublisher } from '../../core-domain/events/CoreIdentityEvents.js';
 import { AtCommitV1 } from '../../at-adapter/events/AtRepoEvents.js';
 import { extractAtprotoTagsFromFacets, extractAtprotoTagsFromRecordTags } from '../../utils/hashtags.js';
@@ -122,7 +123,8 @@ export class AtSearchProjector {
         relations,
         media: {
           hasMedia: mediaCount > 0,
-          mediaCount
+          mediaCount,
+          items: mediaItemsFromAtprotoPost(did, record)
         },
         indexedAt: new Date().toISOString()
       };

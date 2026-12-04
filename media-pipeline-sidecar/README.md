@@ -81,15 +81,115 @@ URL priority for externally served media:
 2. `S3_PUBLIC_BASE_URL` if configured.
 3. Provider endpoint/bucket fallback.
 
-## Filebase + IPFS Notes
+## Hash-keyed bucket behind the CDN
 
-Filebase is compatible because it exposes an S3 API for object writes and can additionally expose objects through an IPFS gateway model.
+Public media is content-addressed: the key is the SHA-256 of the processed bytes, so identical media from any number
+of owners is one object, and the object never changes, so it can be cached for a year.
 
-Operational impact versus plain S3:
-- Object persistence still uses S3 semantics in this service.
-- Optional gateway links are CID-based through `IPFS_GATEWAY_BASE` (with backward compatibility for `FILEBASE_GATEWAY_BASE`).
-- Gateway-read latency and propagation can differ from direct S3 reads depending on gateway caching/availability.
-- If strict low-latency media delivery is required, prefer CDN/object URL delivery and treat IPFS gateway URLs as secondary access paths.
+- **Delivery:** `CLOUDFLARE_MEDIA_DOMAIN` (or `S3_PUBLIC_BASE_URL`) should front the S3 bucket. Objects carry
+  `Cache-Control: public, max-age=31536000, immutable`; streaming manifests carry a short policy; private and transient
+  objects carry `private, no-store`. Configure the CDN to send `X-Content-Type-Options: nosniff` for this host.
+- **IPFS links are optional.** `MEDIA_IPFS_LINKS_ENABLED` is `auto` by default: on for Filebase (the only provider that
+  returns a CID in object metadata), off elsewhere. Gateway URLs are secondary; nothing in the pipeline or the pod uses
+  them for delivery. Filebase forbids serving its IPFS gateway through a third-party CDN, so keep
+  `IPFS_GATEWAY_BASE` on Filebase's own host; the sidecar logs a warning at startup if it shares the CDN's host.
+  Every object in a Filebase bucket is published to the public IPFS DHT, which is why private media never goes there.
+- **Dedupe:** existing content-addressed objects are not rewritten (`HEAD` before `PUT`,
+  `MEDIA_SKIP_EXISTING_OBJECTS=true`). Where the provider supports it, writes are conditional (`If-None-Match: *`), so
+  two workers racing on the same hash cannot both write; `S3_CONDITIONAL_WRITES` is `auto` (on for AWS S3 and
+  Cloudflare R2), and a provider answering `501` gets one unconditional retry. Transient hand-off objects are never
+  conditional.
+
+## Private media tier
+
+Pod uploads are private until a public post attaches them. The pod submits
+uploads with `visibility: "private"` and re-submits the same source with
+`visibility: "public"` when a public post uses it. A pod upload that states no
+visibility (an older pod, or a job queued before an upgrade) uses
+`MEDIA_DEFAULT_VISIBILITY`, which defaults to `public` so existing deployments
+keep working; set it to `private` once every pod sends `visibility`.
+
+| Audience | Object keys | How it is served |
+| --- | --- | --- |
+| public | `<sha256>.webp`, `<sha256>-preview.webp`, `<sha256>-thumb.webp`, `<sha256>.<ext>`, `<sha256>-<label>.mp4`, `<sha256>/<protocol>/...` (unchanged) | CDN or public bucket, `public, max-age=31536000, immutable` |
+| private, `MEDIA_PRIVATE_STORE=none` (default) | nothing is uploaded | the pod serves the original behind its own access check; the asset's canonical URL is the pod file URL |
+| private, `MEDIA_PRIVATE_STORE=local` or `s3` | `private/<hmac-name>/original.<ext>`, `preview.webp`, `thumb.webp`, `playback-<label>.mp4`, `<protocol>/...` | only `GET /media/_s/<exp>/<sig>/private/<hmac-name>/...`, a link the pod signs after its access check |
+
+The private name is `HMAC-SHA256(MEDIA_PRIVATE_NAME_SECRET, "apods-media-name-v1\n" + sha256)`, so a private key
+cannot be found from a known file. The link signature is
+`base64url(HMAC-SHA256(MEDIA_URL_SIGNING_SECRET, "apods-media-v1\n" + exp + "\n" + "private/<hmac-name>/"))`.
+It covers the whole asset prefix and sits in the path, so HLS and DASH segment URLs resolved relative to a signed
+manifest stay signed. The pod implements the same algorithm (`pod-provider/backend/utils/media-signing.js` in
+activity-pods); both test suites pin one vector.
+
+Rules the code enforces:
+
+- Private objects and private hand-off objects are stored with `private, no-store`, never get an IPFS CID or gateway
+  URL, are never sent to the shared OpenSearch index, and are never shown to third-party safety services by URL
+  (bytes only).
+- `/media/private/...`, `/media/private-transient/...` and `/media/transient-media/...` are refused without a
+  signature. Signed responses carry `Cache-Control: private, max-age=<min(time left, MEDIA_PRIVATE_MAX_CACHE_SECONDS)>`,
+  `Referrer-Policy: no-referrer` and `X-Robots-Tag: noindex`.
+- Expiries further out than `MEDIA_SIGNED_URL_MAX_TTL_SECONDS` (7 days) are refused.
+- `MEDIA_PRIVATE_STORE=s3` refuses to start if `MEDIA_PRIVATE_S3_BUCKET` is missing, is the public bucket, or is on
+  Filebase, which publishes every object's CID to the public IPFS DHT (override: `MEDIA_PRIVATE_ALLOW_IPFS_PROVIDER=true`).
+- With no private store, the process worker re-reads a private source from the pod's internal resolver instead of
+  handing the raw upload (with its EXIF data) through the public bucket.
+- When identical bytes are both private and public, the public record wins: the bytes are already public.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `MEDIA_DEFAULT_VISIBILITY` | `public` | audience of pod uploads that don't say (pods that gate private media always say; set `private` once all do) |
+| `MEDIA_PRIVATE_STORE` | `none` | `none`, `local` or `s3` |
+| `MEDIA_PRIVATE_BASE_URL` | public base | base URL in front of `/media/` for private links (the sidecar, or a CDN that forwards `/media/_s/*` to it) |
+| `MEDIA_URL_SIGNING_SECRET` | none | 32+ characters, shared with the pod |
+| `MEDIA_PRIVATE_NAME_SECRET` | signing secret | set separately if you want to rotate the signing secret without renaming objects |
+| `MEDIA_PRIVATE_S3_BUCKET`, `MEDIA_PRIVATE_S3_ENDPOINT`, `..._REGION`, `..._ACCESS_KEY_ID`, `..._SECRET_ACCESS_KEY` | main S3 settings except the bucket | private bucket |
+| `MEDIA_SIGNED_URL_MAX_TTL_SECONDS` | `604800` | longest accepted link lifetime |
+| `MEDIA_PRIVATE_MAX_CACHE_SECONDS` | `3600` | browser cache cap for signed responses |
+
+Limitation: a public object stays on the CDN if the post that made it public is later deleted or narrowed. Removing it
+needs a reference count across owners and a CDN purge; that is follow-up work.
+
+## Internal blob API (ATProto blobs)
+
+The fedify sidecar stores ATProto blobs here so that each blob's bytes live once, in the same hash-keyed bucket as
+ActivityPub media:
+
+- `PUT /internal/blobs/<sha256>` with the exact bytes and `Content-Type` (image, video, audio or `text/vtt` captions).
+  The body is hashed and must match the path. The sniffed type wins over the declared one, as in the reference PDS, and
+  the response returns it. With `x-reject-location-metadata: 1` an image with an EXIF GPS block or a video with
+  location atoms is refused (422): ATProto blobs must stay byte-exact, so refusing is the only way to keep a location
+  out of them. Stored at `<sha256>.<ext>`. Limit: `MEDIA_BLOB_MAX_BYTES` (100 MB).
+- `GET /internal/blobs/<sha256>?mimeType=<type>` returns the bytes; `GET .../<sha256>/meta?mimeType=` returns size and
+  CDN URL.
+- `POST /internal/blobs/prepare?profile=<p>` (body = source bytes) or `POST /internal/blobs/<sha256>/prepare?profile=<p>
+  &mimeType=` stores an ATProto rendition and returns its SHA-256. Profiles follow the app.bsky lexicon limits:
+  `post-image` (image/*, 2,000,000 bytes), `external-thumb` (image/*, 1,000,000), `profile-image` (PNG or JPEG,
+  1,000,000), `post-video` (MP4, 300 MB). An image that fits is the pipeline's own canonical WebP, so ActivityPub and
+  ATProto publish the same bytes; otherwise it is downscaled with the same privacy processing. Video is remuxed (or
+  transcoded) to MP4 without container metadata.
+- `DELETE /internal/blobs/<sha256>?mimeType=` deletes the object unless a canonical media asset uses the same SHA-256.
+- `POST /internal/blobs/<sha256>/quarantine?mimeType=` and `/unquarantine` move the object to the private store
+  (`private/quarantine/...`) and back, for takedowns. The CDN may still hold a cached copy: purge it separately.
+
+Both need `Authorization: Bearer $INTERNAL_BEARER_TOKEN`. The blob CID is CIDv1, raw, SHA-256 of the same bytes, so the
+fedify sidecar derives it from the key without rehashing. Fedify settings: `MEDIA_PIPELINE_BLOB_BASE_URL`,
+`MEDIA_PIPELINE_BLOB_TOKEN` (or `AT_BLOB_STORE=redis|memory`).
+
+## Remote media proxy and cache
+
+Media from other servers (ActivityPub instances, other ATProto PDSes) is served to readers here as the
+pipeline's processed copy. See `docs/architecture/canonical-media-asset.md` section 6.
+
+- `GET /media/proxy/<sig>/<base64url(url)>[?variant=thumbnail|preview]`: 302 to the processed copy;
+  fetches it through the pipeline on a miss (first view waits up to `REMOTE_MEDIA_WAIT_MS`, default 8000);
+  410 after a takedown; 404 for a link this service did not sign.
+- `POST /internal/remote-media/links` `{"urls": [...]}` returns signed proxy links.
+- `POST /internal/remote-media/block` and `/unblock` `{"sourceUrl"?, "sha256"?, "reason"?}`.
+- `REMOTE_MEDIA_RETENTION_DAYS` (default 45): media not viewed for that long is dropped and fetched again
+  on the next view. Bytes a local account also holds are kept.
+- Settings: `MEDIA_PROXY_SECRET` (enables the proxy and the eviction timer), `MEDIA_PROXY_PUBLIC_BASE_URL`.
 
 ## Production hardening defaults
 

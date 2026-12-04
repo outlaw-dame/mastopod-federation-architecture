@@ -99,6 +99,16 @@ describe("FixtureMetadataSchema", () => {
     expect(() => FixtureMetadataSchema.parse(missingProvenance)).toThrow();
   });
 
+  it("rejects live_capture/hybrid_reduced fixtures whose captured headers were not redacted", () => {
+    for (const sourceClass of ["live_capture", "hybrid_reduced"] as const) {
+      const unredacted = {
+        ...baseFixture({ sourceClass }),
+        redaction: { ...baseFixture().redaction, capturedResponseHeadersRedacted: false },
+      };
+      expect(() => FixtureMetadataSchema.parse(unredacted)).toThrow(/capturedResponseHeadersRedacted/);
+    }
+  });
+
   it("allows a synthetic fixture without capture provenance or regression classification", () => {
     const synthetic = baseFixture({
       sourceClass: "synthetic",

@@ -1,0 +1,193 @@
+name: Federation deploy (reusable)
+
+# Called by federation-delivery.yml once per environment. Deploys in this
+# order, stopping at the first failure: media pipeline API, media pipeline
+# workers, then the fedify sidecar (the sidecar must not run ahead of the
+# pipeline it hands media to). Then runs the read-only smoke test. In
+# production a failed deploy or smoke test puts the earlier images back.
+#
+# Per GitHub environment (staging, production):
+#   secret   RAILWAY_TOKEN                   Railway project token for that environment only
+#   variable RAILWAY_ENVIRONMENT_ID          Railway environment id
+#   variable RAILWAY_SERVICE_MEDIA_PIPELINE  service id of the media pipeline API
+#   variable RAILWAY_SERVICES_MEDIA_WORKERS  comma-separated service ids of the pipeline workers (optional)
+#   variable RAILWAY_SERVICE_FEDIFY_SIDECAR  service id of the fedify sidecar
+#   variable SIDECAR_BASE_URL                https origin of the sidecar
+#   variable MEDIA_PIPELINE_BASE_URL         https origin of the media pipeline (optional)
+
+on:
+  workflow_call:
+    inputs:
+      environment: { type: string, required: true }
+      ref: { type: string, required: true }
+      sidecar_image: { type: string, required: true }
+      media_pipeline_image: { type: string, required: true }
+      rollback_on_failure: { type: boolean, required: true }
+    outputs:
+      deployed:
+        description: "'true' when the images are live and the smoke test passed"
+        value: ${{ jobs.deploy.outputs.deployed }}
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy to ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ vars.SIDECAR_BASE_URL }}
+    # One deploy per environment at a time; a newer waiting run replaces an older waiting one.
+    concurrency:
+      group: federation-${{ inputs.environment }}
+      cancel-in-progress: false
+    outputs:
+      deployed: ${{ steps.done.outputs.deployed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # Deploy tooling and environment settings come from this workflow's own
+          # commit, never from the commit being deployed: a manual run of another
+          # branch only chooses which images are built.
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - name: Load the environment's settings
+        # Ids and public URLs (not secrets) come from deploy/railway/environments/<environment>.json;
+        # a GitHub environment variable of the same name overrides the file.
+        run: |
+          set -euo pipefail
+          file="deploy/railway/environments/${TARGET}.json"
+          pick() {
+            local name="$1" override="$2" key="${3:-$1}" value=""
+            if [ -n "${override}" ]; then value="${override}"
+            elif [ -f "${file}" ]; then value="$(jq -r --arg k "${key}" '.[$k] // ""' "${file}")"; fi
+            # Only ids and https origins: nothing that could inject into later steps.
+            if [ -n "${value}" ] && ! [[ "${value}" =~ ^[0-9a-f-]{36}(,[0-9a-f-]{36})*$ || "${value}" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; then
+              echo "::error::${name} must be a Railway id or an https origin"; exit 1
+            fi
+            echo "${name}=${value}" >> "$GITHUB_ENV"
+          }
+          pick RAILWAY_ENVIRONMENT_ID "${VAR_RAILWAY_ENVIRONMENT_ID}"
+          pick SERVICE_PIPELINE "${VAR_RAILWAY_SERVICE_MEDIA_PIPELINE}" RAILWAY_SERVICE_MEDIA_PIPELINE
+          pick SERVICES_WORKERS "${VAR_RAILWAY_SERVICES_MEDIA_WORKERS}" RAILWAY_SERVICES_MEDIA_WORKERS
+          pick SERVICE_SIDECAR "${VAR_RAILWAY_SERVICE_FEDIFY_SIDECAR}" RAILWAY_SERVICE_FEDIFY_SIDECAR
+          pick SIDECAR_BASE_URL "${VAR_SIDECAR_BASE_URL}"
+          pick MEDIA_PIPELINE_BASE_URL "${VAR_MEDIA_PIPELINE_BASE_URL}"
+        env:
+          TARGET: ${{ inputs.environment }}
+          VAR_RAILWAY_ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
+          VAR_RAILWAY_SERVICE_MEDIA_PIPELINE: ${{ vars.RAILWAY_SERVICE_MEDIA_PIPELINE }}
+          VAR_RAILWAY_SERVICES_MEDIA_WORKERS: ${{ vars.RAILWAY_SERVICES_MEDIA_WORKERS }}
+          VAR_RAILWAY_SERVICE_FEDIFY_SIDECAR: ${{ vars.RAILWAY_SERVICE_FEDIFY_SIDECAR }}
+          VAR_SIDECAR_BASE_URL: ${{ vars.SIDECAR_BASE_URL }}
+          VAR_MEDIA_PIPELINE_BASE_URL: ${{ vars.MEDIA_PIPELINE_BASE_URL }}
+
+      - id: cfg
+        name: Check the environment is configured
+        run: |
+          set -euo pipefail
+          missing=()
+          [ "${HAS_TOKEN}" = true ] || missing+=(secret:RAILWAY_TOKEN)
+          [ -n "${RAILWAY_ENVIRONMENT_ID}" ] || missing+=(var:RAILWAY_ENVIRONMENT_ID)
+          [ -n "${SERVICE_PIPELINE}" ] || missing+=(var:RAILWAY_SERVICE_MEDIA_PIPELINE)
+          [ -n "${SERVICE_SIDECAR}" ] || missing+=(var:RAILWAY_SERVICE_FEDIFY_SIDECAR)
+          [ -n "${SIDECAR_BASE_URL}" ] || missing+=(var:SIDECAR_BASE_URL)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            if [ "${TARGET}" = staging ]; then
+              echo "::notice::Staging is not configured yet (${missing[*]}); images were built, nothing was deployed. See deploy/railway/README.md"
+              echo "configured=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::${TARGET} is enabled but not configured: ${missing[*]}"
+            exit 1
+          fi
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+        env:
+          TARGET: ${{ inputs.environment }}
+          HAS_TOKEN: ${{ secrets.RAILWAY_TOKEN != '' }}
+
+      - id: plan
+        if: steps.cfg.outputs.configured == 'true'
+        name: Write the deploy plan
+        run: |
+          set -euo pipefail
+          jq -n \
+            --arg env "${RAILWAY_ENVIRONMENT_ID}" \
+            --arg pipeline "${SERVICE_PIPELINE}" --arg workers "${SERVICES_WORKERS}" --arg sidecar "${SERVICE_SIDECAR}" \
+            --arg mediaImg "${MEDIA_IMAGE}" --arg sidecarImg "${SIDECAR_IMAGE}" \
+            '($workers | split(",") | map(gsub("\\s"; "")) | map(select(length > 0))) as $w
+             | {environmentId: $env, services: (
+                 [{label: "media-pipeline", serviceId: $pipeline, image: $mediaImg}]
+                 + ($w | to_entries | map({label: "media-worker-\(.key + 1)", serviceId: .value, image: $mediaImg}))
+                 + [{label: "fedify-sidecar", serviceId: $sidecar, image: $sidecarImg}])}' \
+            > "${RUNNER_TEMP}/plan.json"
+          cat "${RUNNER_TEMP}/plan.json"
+        env:
+          MEDIA_IMAGE: ${{ inputs.media_pipeline_image }}
+          SIDECAR_IMAGE: ${{ inputs.sidecar_image }}
+
+      - name: Create missing shared secrets
+        if: steps.cfg.outputs.configured == 'true'
+        # This workflow owns these environment-wide secrets; the pod provider's
+        # workflow owns SIDECAR_TOKEN, ACTIVITYPODS_TOKEN and the other pod ones.
+        # Missing ones get fresh random values made on the runner and sent straight
+        # to Railway; existing ones are never changed or read out.
+        run: node deploy/railway/railway.mjs ensure-secrets --environment "${RAILWAY_ENVIRONMENT_ID}" --names "${SECRET_NAMES}" --record DEPLOY_SECRETS_CREATED_FEDERATION
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          SECRET_NAMES: MEDIA_PIPELINE_TOKEN,MEDIA_URL_SIGNING_SECRET,MEDIA_PRIVATE_NAME_SECRET,MEDIA_PROXY_SECRET,AP_BRIDGE_SECRET
+
+      - id: deploy
+        if: steps.cfg.outputs.configured == 'true'
+        name: Deploy to Railway
+        run: node deploy/railway/railway.mjs deploy --plan "${RUNNER_TEMP}/plan.json" --out "${RUNNER_TEMP}/result.json"
+        env:
+          # The token reaches only the steps that call Railway.
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          RAILWAY_ROLLBACK_ON_FAILURE: ${{ inputs.rollback_on_failure }}
+
+      - id: smoke
+        if: steps.cfg.outputs.configured == 'true'
+        name: Smoke test
+        run: node deploy/railway/smoke-federation.mjs
+        env:
+          READY_TIMEOUT_MS: ${{ vars.SMOKE_READY_TIMEOUT_MS || '600000' }}
+
+      - name: Put the earlier images back after a failed smoke test
+        # Also runs when the job is cancelled or times out during the smoke test.
+        if: (failure() || cancelled()) && inputs.rollback_on_failure && steps.deploy.outcome == 'success' && (steps.smoke.outcome == 'failure' || steps.smoke.outcome == 'cancelled')
+        run: |
+          set -euo pipefail
+          # Reverse order: the sidecar goes back before the pipeline it depends on.
+          jq --arg env "${RAILWAY_ENVIRONMENT_ID}" \
+            '{environmentId: $env, services: ([ .[]
+               | select(.previousImage != null and .previousImage != .image
+                        and (.previousImage | test("^ghcr\\.io/outlaw-dame/[a-z0-9-]+@sha256:[0-9a-f]{64}$")))
+               | {label, serviceId, image: .previousImage} ] | reverse)}' \
+            "${RUNNER_TEMP}/result.json" > "${RUNNER_TEMP}/rollback.json"
+          if [ "$(jq '.services | length' "${RUNNER_TEMP}/rollback.json")" -eq 0 ]; then
+            echo "::error::No earlier digest-pinned images to go back to; roll back by hand in Railway."
+            exit 1
+          fi
+          node deploy/railway/railway.mjs deploy --plan "${RUNNER_TEMP}/rollback.json"
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+
+      - id: done
+        if: always()
+        run: echo "deployed=${{ steps.cfg.outputs.configured == 'true' && steps.smoke.outcome == 'success' }}" >> "$GITHUB_OUTPUT"
+
+      - if: always() && steps.deploy.outcome != 'skipped'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: deploy-${{ inputs.environment }}-${{ inputs.ref }}
+          path: ${{ runner.temp }}/result.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 30

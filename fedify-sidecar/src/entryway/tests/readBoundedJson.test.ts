@@ -21,6 +21,25 @@ describe("readBoundedJson", () => {
     });
   });
 
+  it("cancels the body when rejecting an oversized Content-Length", async () => {
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new TextEncoder().encode("{"));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const response = new Response(body, {
+      status: 200,
+      headers: { "content-length": "1000000" },
+    });
+    await expect(readBoundedJson(response, options)).rejects.toMatchObject({ code: "invalid_json" });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(cancelled).toBe(true);
+  });
+
   it("rejects a chunked response that exceeds the limit without retaining bytes", async () => {
     const body = new ReadableStream<Uint8Array>({
       start(controller) {

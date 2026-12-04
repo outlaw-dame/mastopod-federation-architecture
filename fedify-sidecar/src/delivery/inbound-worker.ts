@@ -1316,11 +1316,15 @@ export class InboundWorker {
       // events, relay webhook, replies backfill) must happen once per activity, not once per local
       // inbox that receives it. Claimed lazily, only where that work runs, so a delivery that fails
       // before reaching it leaves the claim for its retry or for another inbox's copy.
+      // A boost is also claimed by (actor, boosted object), unscoped: a remote server may send the
+      // same semantic boost under different activity ids to different local inboxes, and the
+      // per-inbox Announce claims below keep each forward, so this claim keeps the provider-wide
+      // work to one copy. It is taken only after the activity-id claim succeeds.
       let providerEffectsClaim: Promise<boolean> | undefined;
       const shouldRunProviderEffects = (): Promise<boolean> => {
         if (!providerEffectsClaim) {
           const guard = this.config.inboundIdempotencyGuard;
-          providerEffectsClaim =
+          const idClaim =
             activity.id && guard?.claimDeliveryIfNew
               ? guard.claimIfNew(String(activity.id)).catch((err: Error) => {
                   logger.warn("Provider-wide claim failed; running provider-wide work anyway", {
@@ -1330,6 +1334,23 @@ export class InboundWorker {
                   return true;
                 })
               : Promise.resolve(true);
+          const announceGuard = this.config.announceAggregator;
+          const boostedObjectId =
+            activityType === "Announce" && announceGuard ? extractAnnounceObjectId(activity) : null;
+          providerEffectsClaim =
+            announceGuard && boostedObjectId
+              ? idClaim.then(claimed =>
+                  claimed
+                    ? announceGuard.claimIfNew(verifiedActorUri, boostedObjectId).catch((err: Error) => {
+                        logger.warn("Provider-wide boost claim failed; running provider-wide work anyway", {
+                          envelopeId: envelope.envelopeId,
+                          error: err.message,
+                        });
+                        return true;
+                      })
+                    : false,
+                )
+              : idClaim;
         }
         return providerEffectsClaim;
       };

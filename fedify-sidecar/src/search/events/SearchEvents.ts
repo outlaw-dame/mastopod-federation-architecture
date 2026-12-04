@@ -1,3 +1,4 @@
+import type { PublicContentMediaItem } from '../models/PublicContentMedia.js';
 /**
  * V6.5 Phase 5.25: Unified Public Indexing Addendum
  *
@@ -54,6 +55,7 @@ export interface SearchPublicUpsertV1 {
   media?: {
     hasMedia: boolean;
     mediaCount: number;
+    items?: PublicContentMediaItem[];
   };
 
   indexedAt: string;

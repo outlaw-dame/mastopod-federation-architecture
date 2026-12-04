@@ -63,6 +63,13 @@ jobs:
           ENTRYWAY_REDIS_INTEGRATION: "1"
         run: npm exec -- vitest run src/entryway/tests/RedisAccountRouteStore.integration.test.ts
 
+      - name: Verify ATProto block-list subscription indexes stay atomic on real Valkey
+        working-directory: fedify-sidecar
+        env:
+          REDIS_URL: redis://127.0.0.1:6379
+          AT_BLOCKS_REDIS_INTEGRATION: "1"
+        run: npm exec -- vitest run src/at-adapter/blocks/tests/RedisAtListBlockSubscriptionStore.integration.test.ts
+
       - name: Prove APDM delayed outbox-intent scheduler on real Valkey
         working-directory: fedify-sidecar
         env:

@@ -48,6 +48,7 @@ export interface RedisBridgeProfileMediaStoreOptions {
 }
 
 type RedisLike = {
+  set(key: string, value: string): Promise<unknown>;
   set(key: string, value: string, mode: "EX", ttlSeconds: number): Promise<unknown>;
   get(key: string): Promise<string | null>;
   del(key: string): Promise<unknown>;
@@ -55,25 +56,31 @@ type RedisLike = {
 
 export class RedisBridgeProfileMediaStore implements BridgeProfileMediaStore {
   private readonly keyPrefix: string;
-  private readonly ttlSeconds: number;
+  /** null: no expiry; a descriptor lives until it is replaced or deleted. */
+  private readonly ttlSeconds: number | null;
 
   public constructor(
     private readonly redis: RedisLike,
     options: RedisBridgeProfileMediaStoreOptions = {},
   ) {
     this.keyPrefix = options.keyPrefix ?? "protocol-bridge:profile-media";
-    this.ttlSeconds = Number.isFinite(options.ttlSeconds)
+    this.ttlSeconds = Number.isFinite(options.ttlSeconds) && options.ttlSeconds! > 0
       ? Math.max(60, Math.trunc(options.ttlSeconds!))
-      : 60 * 60 * 24;
+      : null;
   }
 
+  /**
+   * Keeps one descriptor per account and role: a new avatar or banner
+   * replaces the previous one, so descriptors need no expiry to stay bounded.
+   */
   public async put(descriptor: BridgeProfileMediaDescriptor): Promise<void> {
-    await this.redis.set(
-      this.buildKey(descriptor.mediaId),
-      JSON.stringify(descriptor),
-      "EX",
-      this.ttlSeconds,
-    );
+    const currentKey = this.buildCurrentKey(descriptor.ownerDid, descriptor.role);
+    const previousMediaId = await this.redis.get(currentKey);
+    await this.write(this.buildKey(descriptor.mediaId), JSON.stringify(descriptor));
+    await this.write(currentKey, descriptor.mediaId);
+    if (previousMediaId && previousMediaId !== descriptor.mediaId) {
+      await this.redis.del(this.buildKey(previousMediaId));
+    }
   }
 
   public async get(mediaId: string): Promise<BridgeProfileMediaDescriptor | null> {
@@ -111,7 +118,26 @@ export class RedisBridgeProfileMediaStore implements BridgeProfileMediaStore {
   }
 
   public async delete(mediaId: string): Promise<void> {
+    const existing = await this.get(mediaId);
     await this.redis.del(this.buildKey(mediaId));
+    if (existing) {
+      const currentKey = this.buildCurrentKey(existing.ownerDid, existing.role);
+      if ((await this.redis.get(currentKey)) === mediaId) {
+        await this.redis.del(currentKey);
+      }
+    }
+  }
+
+  private buildCurrentKey(ownerDid: string, role: CanonicalAttachmentRole): string {
+    return `${this.keyPrefix}:current:${ownerDid}:${role}`;
+  }
+
+  private async write(key: string, value: string): Promise<void> {
+    if (this.ttlSeconds === null) {
+      await this.redis.set(key, value);
+    } else {
+      await this.redis.set(key, value, "EX", this.ttlSeconds);
+    }
   }
 
   private buildKey(mediaId: string): string {
@@ -154,14 +180,15 @@ export function buildProfileMediaDraft(
 export function deriveBridgeProfileMediaId(
   ownerStableId: string,
   role: CanonicalAttachmentRole,
-  attachment: Pick<CanonicalAttachment, "attachmentId" | "url" | "cid">,
+  attachment: Pick<CanonicalAttachment, "attachmentId" | "url" | "cid" | "blobCid" | "ipfsCid">,
 ): string {
   return createHash("sha256")
     .update(ownerStableId)
     .update(":")
     .update(role)
     .update(":")
-    .update(attachment.cid ?? "")
+    // Same input as before the cid split, so existing media ids stay stable.
+    .update(attachment.blobCid ?? attachment.ipfsCid ?? attachment.cid ?? "")
     .update(":")
     .update(attachment.url ?? "")
     .update(":")

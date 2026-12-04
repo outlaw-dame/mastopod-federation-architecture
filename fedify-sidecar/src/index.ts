@@ -19,6 +19,9 @@ process.env["KAFKAJS_NO_PARTITIONER_WARNING"] ??= "1";
 import { isRedisStreamCapacityError, REDIS_STREAM_RETRY_AFTER_SECONDS } from "./queue/redis-stream-retention.js";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { Redis } from "ioredis";
+import { RemoteFetchService } from "./remote-fetch/RemoteFetchService.js";
+import { registerRemoteFetchRoute } from "./remote-fetch/routes.js";
+import { evaluateActivityPubSubjectPolicy } from "./mrf/ActivityPubSubjectPolicy.js";
 import {
   RedisStreamsQueue,
   createDefaultConfig as createQueueConfig,
@@ -28,6 +31,7 @@ import {
 } from "./queue/sidecar-redis-queue.js";
 import { createSigningClient } from "./signing/signing-client.js";
 import { createRedPandaProducer } from "./streams/redpanda-producer.js";
+import { bearerTokenMatches } from "./security/bearer-token.js";
 import { createSearchIndexerService, SearchIndexerService } from "./search/service/SearchIndexerService.js";
 import {
   OpenSearchBootstrapService,
@@ -63,6 +67,7 @@ import {
 import { logger } from "./utils/logger.js";
 import { ActivityPodsClient } from "./services/activitypods-client.js";
 import { registerAtXrpcRoutes, attachSubscribeReposWebSocket } from "./at-adapter/xrpc/AtXrpcFastifyBridge.js";
+import { registerAtAdminSubjectStatusRoutes } from "./at-adapter/xrpc/AtAdminSubjectStatusRoutes.js";
 import { registerOAuthRoutes } from "./at-adapter/oauth/OAuthFastifyBridge.js";
 import { OAuthParStore, OAuthAuthorizationCodeStore, OAuthRefreshTokenStore, OAuthGrantStore, OAuthDpopNonceStore, OAuthConsentChallengeStore, OAuthRateLimitStore } from "./at-adapter/oauth/OAuthRedisStores.js";
 import { OAuthAsKeyManager } from "./at-adapter/oauth/OAuthAsKeyManager.js";
@@ -110,6 +115,9 @@ import {
   requireVerifiedExternalTopicGovernance,
 } from "./at-adapter/ingress/AtExternalIngestionPolicy.js";
 import { RedisExternalAtModeGate } from "./at-adapter/ingress/RedisExternalAtModeGate.js";
+import { isExternalAtprotoBinding } from "./at-adapter/identity/ExternalAccountMode.js";
+import { XrpcErrors } from "./at-adapter/xrpc/middleware/XrpcErrorMapper.js";
+import { ExternalAtIngestionFence } from "./at-adapter/ingress/ExternalAtIngestionFence.js";
 import { DefaultAtRepoDiffBuilder } from "./at-adapter/repo/AtRepoDiffBuilder.js";
 // AT adapter — auth / session
 import { DefaultAtSessionTokenService } from "./at-adapter/auth/DefaultAtSessionTokenService.js";
@@ -118,13 +126,10 @@ import { DefaultAtSessionService } from "./at-adapter/auth/DefaultAtSessionServi
 import { RedisSessionFamilyStateStore } from "./at-adapter/auth/SessionFamilyStateStore.js";
 import { createHttpAtPasswordVerifier } from "./at-adapter/auth/HttpAtPasswordVerifier.js";
 import { LocalAtPasswordVerifier } from "./at-adapter/auth/LocalAtPasswordVerifier.js";
-import { ExternalPdsClient } from "./at-adapter/external/ExternalPdsClient.js";
-import { RedisExternalAtSessionStore } from "./at-adapter/external/ExternalAtSessionStore.js";
-import { ExternalWriteGateway } from "./at-adapter/external/ExternalWriteGateway.js";
-import { ExternalReadGateway } from "./at-adapter/external/ExternalReadGateway.js";
-import { DefaultAtBlobStore } from "./at-adapter/blob/AtBlobStore.js";
+import { createAtBlobStoreFromEnv, MediaPipelineAtBlobStore } from "./at-adapter/blob/AtBlobStore.js";
 import { DefaultBlobReferenceMapper } from "./at-adapter/blob/BlobReferenceMapper.js";
 import { DefaultAtBlobUploadService } from "./at-adapter/blob/AtBlobUploadService.js";
+import { AtBlobLifecycle, type BlobLifecycleIndex } from "./at-adapter/blob/AtBlobLifecycle.js";
 // AT local fixture signing (dev/test only — activated by AT_LOCAL_FIXTURE=true)
 import { LocalAtSigningService } from "./signing/LocalAtSigningService.js";
 // AT adapter — projection
@@ -177,6 +182,18 @@ import {
   resolveApInteropMediaFixtureResponse,
 } from "./interop/ap/mediaFixtures.js";
 import { HttpAtIdentityResolver } from "./at-adapter/ingress/HttpAtIdentityResolver.js";
+import { AtBlockRelationService } from "./at-adapter/blocks/AtBlockRelationService.js";
+import { RedisAtBlockRelationStore } from "./at-adapter/blocks/AtBlockRelationStore.js";
+import { AtBlockWriteService } from "./at-adapter/blocks/AtBlockWriteService.js";
+import { AtBlockPodNotifier } from "./at-adapter/blocks/AtBlockPodNotifier.js";
+import { registerAtBlockInternalRoutes } from "./at-adapter/blocks/AtBlockInternalRoutes.js";
+import { RedisAtListBlockSubscriptionStore } from "./at-adapter/blocks/AtListBlockSubscriptionStore.js";
+import { AtListMembershipResolver } from "./at-adapter/blocks/AtListMembershipResolver.js";
+import { AtRemoteBlockChecker } from "./at-adapter/blocks/AtRemoteBlockChecker.js";
+import { HttpAtRemoteRepoReader } from "./at-adapter/blocks/AtRemoteRepoReader.js";
+import { AtActorPreferencesService, RedisAtActorPreferencesStore } from "./at-adapter/blocks/AtActorPreferencesService.js";
+import { AtMuteService, HttpAtPodMuteClient } from "./at-adapter/blocks/AtMuteService.js";
+import { AtPrivateStateXrpc } from "./at-adapter/blocks/AtPrivateStateXrpc.js";
 import { ProductionAtCommitVerifier } from "./at-adapter/ingress/ProductionAtCommitVerifier.js";
 import { normalizeActivityPubNoteLinkPreviewMode } from "./protocol-bridge/projectors/activitypub/ActivityPubProjectionPolicy.js";
 import {
@@ -249,6 +266,7 @@ import { QdrantFeedCandidateService } from "./search/queries/QdrantFeedCandidate
 import { FeedRegistry } from "./feed/FeedRegistry.js";
 import { DefaultPodFeedService } from "./feed/PodFeedService.js";
 import { DefaultPodHydrationService } from "./feed/PodHydrationService.js";
+import { FeedMediaLinker } from "./feed/FeedMediaLinker.js";
 import { OpenSearchFeedProvider } from "./feed/OpenSearchFeedProvider.js";
 import { OpenSearchHydrator } from "./feed/OpenSearchHydrator.js";
 import { QdrantFeedProvider } from "./feed/QdrantFeedProvider.js";
@@ -681,10 +699,6 @@ const config = {
 
   identityWarmIntervalMs: Number.parseInt(process.env["IDENTITY_WARM_INTERVAL_MS"] || "30000", 10),
   identityWarmBatchLimit: Number.parseInt(process.env["IDENTITY_WARM_BATCH_LIMIT"] || "100", 10),
-  externalAtSessionTtlSeconds: Number.parseInt(
-    process.env["EXTERNAL_AT_SESSION_TTL_SECONDS"] || `${60 * 60 * 12}`,
-    10
-  ),
   externalPdsTimeoutMs: Number.parseInt(process.env["EXTERNAL_PDS_TIMEOUT_MS"] || "8000", 10),
   externalPdsMaxAttempts: Number.parseInt(process.env["EXTERNAL_PDS_MAX_ATTEMPTS"] || "5", 10),
   didDocCacheTtlSeconds: Number.parseInt(process.env["DID_DOC_CACHE_TTL_SECONDS"] || "300", 10),
@@ -745,11 +759,11 @@ const config = {
     10,
   ),
   protocolBridgeProfileMediaTtlSec: Number.parseInt(
-    process.env["PROTOCOL_BRIDGE_PROFILE_MEDIA_TTL_SEC"] || `${60 * 60 * 24}`,
+    process.env["PROTOCOL_BRIDGE_PROFILE_MEDIA_TTL_SEC"] || "0",
     10,
   ),
   protocolBridgePostMediaTtlSec: Number.parseInt(
-    process.env["PROTOCOL_BRIDGE_POST_MEDIA_TTL_SEC"] || `${60 * 60 * 24}`,
+    process.env["PROTOCOL_BRIDGE_POST_MEDIA_TTL_SEC"] || "0",
     10,
   ),
   protocolBridgeApNoteLinkPreviewMode: normalizeActivityPubNoteLinkPreviewMode(
@@ -792,6 +806,11 @@ let spamEvaluator: SpamEvaluator | null = null;
 let moderationBridgeRedisClient: Redis | null = null;
 let moderationBridgeStore: ModerationBridgeStore | null = null;
 let identityRepo: RedisIdentityBindingRepository | null = null;
+/** Set once the ATProto side is up; the feed's media linker reads them per request. */
+const feedAtMediaResolvers: {
+  localBlobUrl?: (did: string, cid: string) => Promise<string | null>;
+  pdsEndpoint?: (did: string) => Promise<string | null>;
+} = {};
 let fedifyAdapter: FedifyFederationAdapter | null = null;
 let activityPubReportForwardingService: ActivityPubReportForwardingService | null = null;
 let canonicalActivityPubReportForwarder: CanonicalActivityPubReportForwarder | null = null;
@@ -799,6 +818,11 @@ let atprotoReportForwardingService: AtprotoReportForwardingService | null = null
 let canonicalAtprotoReportForwarder: CanonicalAtprotoReportForwarder | null = null;
 let apRelaySubscriptionService: ApRelaySubscriptionService | null = null;
 let atJetstreamService: AtJetstreamService | null = null;
+// Stops Jetstream and verified Sync intake synchronously when the fleet-mode
+// authority is lost, before graceful shutdown awaits unrelated teardown.
+const externalAtIngestionFence = new ExternalAtIngestionFence({
+  error: (message, meta) => logger.error(meta ?? {}, message),
+});
 let streamSubscriptionService: DurableStreamSubscriptionService | null = null;
 let feedStreamKafkaConsumer: FeedStreamKafkaConsumer | null = null;
 let unifiedFeedBridge: UnifiedFeedBridge | null = null;
@@ -1033,9 +1057,6 @@ async function main() {
     }
     if (!process.env["ACTIVITYPODS_TOKEN"]) {
       throw new Error("ENABLE_XRPC_SERVER requires ACTIVITYPODS_TOKEN when AT_LOCAL_FIXTURE is false");
-    }
-    if (!process.env["EXTERNAL_AT_SESSION_KEY_HEX"]) {
-      throw new Error("ENABLE_XRPC_SERVER requires EXTERNAL_AT_SESSION_KEY_HEX when AT_LOCAL_FIXTURE is false");
     }
   }
 
@@ -2119,13 +2140,27 @@ async function main() {
         maxDelayMs: 2_000,
       },
     );
+    // Feed media for both networks: ours linked directly, everyone else's
+    // through the media pipeline's proxy (processed copy, 45-day cache).
+    const feedMediaLinker = new FeedMediaLinker({
+      localOrigins: [
+        process.env["ACTIVITYPODS_URL"] || "",
+        config.atOauthResourceServerOrigin || "",
+        ...(process.env["MEDIA_PUBLIC_ORIGINS"] || "").split(","),
+      ].map((value) => value.trim()).filter(Boolean),
+      pipelineBaseUrl: process.env["MEDIA_PIPELINE_BLOB_BASE_URL"] || undefined,
+      pipelineToken: process.env["MEDIA_PIPELINE_BLOB_TOKEN"] || undefined,
+      resolveLocalBlobUrl: async (did, cid) => feedAtMediaResolvers.localBlobUrl?.(did, cid) ?? null,
+      resolvePdsEndpoint: async (did) => feedAtMediaResolvers.pdsEndpoint?.(did) ?? null,
+      logger: { warn: (meta, message) => logger.warn(meta, message) },
+    });
     const hydrationService = new DefaultPodHydrationService(
       new Map([
         [
           "default",
           config.searchBackend === "opensearch"
-            ? new OpenSearchHydrator(openSearchReader as any)
-            : new QdrantHydrator(qdrantReadConfig),
+            ? new OpenSearchHydrator(openSearchReader as any, {}, feedMediaLinker)
+            : new QdrantHydrator(qdrantReadConfig, feedMediaLinker),
         ],
       ]),
       {
@@ -2376,8 +2411,7 @@ async function main() {
       }
 
       const authHeader = (request.headers["authorization"] as string) || "";
-      const [scheme, token] = authHeader.split(" ");
-      if (scheme !== "Bearer" || token !== config.sidecarToken) {
+      if (!bearerTokenMatches(authHeader, config.sidecarToken)) {
         reply.status(401).send({
           error: "Unauthorized",
           message: translateLocale(locale, "common.unauthorized"),
@@ -2434,8 +2468,7 @@ async function main() {
 
     const isAuthorizedSidecarInternalRequest = (request: FastifyRequest): boolean => {
       const authHeader = (request.headers["authorization"] as string) || "";
-      const [scheme, token] = authHeader.split(" ");
-      return scheme === "Bearer" && token === config.sidecarToken;
+      return bearerTokenMatches(authHeader, config.sidecarToken);
     };
 
     if (config.enableApInteropMediaFixtures) {
@@ -2603,8 +2636,7 @@ async function main() {
     // OutboxIntentWorker returns before any recipient normalization or fan-out.
     app.post("/webhook/outbox-observation", async (request, reply) => {
       const authHeader = (request.headers["authorization"] as string) || "";
-      const [scheme, token] = authHeader.split(" ");
-      if (scheme !== "Bearer" || token !== config.sidecarToken) {
+      if (!bearerTokenMatches(authHeader, config.sidecarToken)) {
         reply.status(401).send({ error: "Unauthorized" });
         return;
       }
@@ -2721,12 +2753,62 @@ async function main() {
       });
     });
 
+    // Remote reads for ActivityPods: the pod's dereferences of remote actors,
+    // objects and collections (and its /proxy endpoint) come through here, so
+    // they get the egress policy, blocks, subject rules and rate limits.
+    if (config.sidecarToken) {
+      const remoteFetchQueue = queue;
+      const remoteFetchRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+      remoteFetchRedis.on("error", (err: Error) =>
+        logger.error("Remote fetch cache Redis error", { error: err.message }),
+      );
+      const remoteFetchPerDomainPerMinute = Math.max(1, Number(process.env["REMOTE_FETCH_PER_DOMAIN_PER_MINUTE"] ?? 300) || 300);
+      const remoteFetchService = new RemoteFetchService({
+        sign: async (actorUri, url) => {
+          const result = await signingClient.signOne({ actorUri, method: "GET", targetUrl: url });
+          return result.ok ? { date: result.signedHeaders.date, signature: result.signedHeaders.signature } : null;
+        },
+        isDomainBlocked: (domain) => remoteFetchQueue.isDomainBlocked(domain),
+        // Its own counter: heavy reading must not use up delivery's per-domain budget.
+        checkDomainRateLimit: (domain) => remoteFetchQueue.checkDomainRateLimit(`fetch:${domain}`, remoteFetchPerDomainPerMinute, 60),
+        subjectPolicy: async ({ url, actorUri, originHost }) => {
+          const decision = await evaluateActivityPubSubjectPolicy(mrfAdminStore, {
+            activityId: url,
+            actorUri,
+            actorWebId: actorUri,
+            originHost,
+          });
+          return decision?.appliedAction ?? "accept";
+        },
+        cache: {
+          get: (key) => remoteFetchRedis.get(key),
+          set: async (key, value, ttlSeconds) => {
+            await remoteFetchRedis.set(key, value, "EX", ttlSeconds);
+          },
+        },
+        instanceActorUri: config.apRelayLocalActorUri || `https://${config.domain}/users/relay`,
+        userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
+        maxBytes: Math.max(1024, Number(process.env["REMOTE_FETCH_MAX_BYTES"] ?? 1024 * 1024) || 1024 * 1024),
+        timeoutMs: Math.max(1000, Number(process.env["REMOTE_FETCH_TIMEOUT_MS"] ?? 10_000) || 10_000),
+      });
+      const localActorOrigins = (process.env["REMOTE_FETCH_LOCAL_ACTOR_ORIGINS"] ?? "")
+        .split(",")
+        .map((value) => value.trim())
+        .filter(Boolean);
+      registerRemoteFetchRoute(app, {
+        service: remoteFetchService,
+        token: config.sidecarToken,
+        localActorOrigins: localActorOrigins.length > 0
+          ? localActorOrigins
+          : [process.env["ACTIVITYPODS_URL"] ?? "http://localhost:3000", `https://${config.domain}`],
+      });
+    }
+
     // Outbound webhook — receives delivery work from ActivityPods
     app.post("/webhook/outbox", async (request, reply) => {
       const requestStartedAt = Date.now();
       const authHeader = (request.headers["authorization"] as string) || "";
-      const [scheme, token] = authHeader.split(" ");
-      if (scheme !== "Bearer" || token !== config.sidecarToken) {
+      if (!bearerTokenMatches(authHeader, config.sidecarToken)) {
         promMetrics.outboundWebhookRequestsTotal.inc({ status: "unauthorized" });
         reply.status(401).send({ error: "Unauthorized" });
         return;
@@ -2995,6 +3077,10 @@ async function main() {
           externalAtModeGate = new RedisExternalAtModeGate(atRedis);
           await externalAtModeGate.start(externalAtIngestionSource, () => {
             logger.error("External AT ingestion mode authority was lost");
+            // The marker is no longer renewed and expires by TTL. Stop
+            // external intake now; graceful shutdown may stall on other
+            // services well past that TTL.
+            externalAtIngestionFence.fence();
             void shutdown("external-ingestion-mode-lost");
           });
           logger.info("External AT ingestion mode admitted", {
@@ -3012,6 +3098,8 @@ async function main() {
           redisCache: atRedis,
           redisCacheTtlSeconds: config.didDocCacheTtlSeconds,
         });
+        feedAtMediaResolvers.pdsEndpoint = async (did: string) =>
+          (await observedAtIdentityResolver.resolveDocument(did).catch(() => null))?.pdsEndpoint ?? null;
         const atIdentityObservationService = new AtIdentityObservationService(
           observedAtIdentityStore,
           identityRepo,
@@ -3065,21 +3153,6 @@ async function main() {
         let passwordVerifierForSession: any = undefined;
         let oauthTokenVerifier: OAuthAccessTokenVerifier | undefined = undefined;
         let identityBindingSyncService: HttpIdentityBindingSyncService | undefined = undefined;
-        const externalPdsClient = new ExternalPdsClient({
-          timeoutMs: config.externalPdsTimeoutMs,
-          maxAttempts: config.externalPdsMaxAttempts,
-        });
-        const externalAtSessionStore = new RedisExternalAtSessionStore(
-          atRedis,
-          process.env["EXTERNAL_AT_SESSION_KEY_HEX"] ?? "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          config.externalAtSessionTtlSeconds,
-        );
-        const externalWriteGateway = new ExternalWriteGateway(
-          externalPdsClient,
-          externalAtSessionStore,
-          process.env["AT_OAUTH_CLIENT_ID"] ?? config.atOauthIssuer.replace(/\/$/, '') + '/oauth/atproto-sidecar.client.json',
-        );
-        const externalReadGateway = new ExternalReadGateway(externalPdsClient);
         if (sessionEndpointEnabled) {
           const sessionFamilyStateStore = new RedisSessionFamilyStateStore(atRedis);
           const tokenService    = new DefaultAtSessionTokenService({
@@ -3122,8 +3195,6 @@ async function main() {
             accountResolver,
             passwordVerifier,
             tokenService,
-            externalPdsClient,
-            externalAtSessionStore,
           );
         }
 
@@ -3193,9 +3264,45 @@ async function main() {
         });
 
         // ---- Projection worker ----
-        const blobStore             = new DefaultAtBlobStore();
+        // Real blob CIDs (CIDv1 raw sha2-256); bytes stored once in the media
+        // pipeline's hash-keyed bucket when it is configured, Redis otherwise.
+        const blobStoreSelection    = createAtBlobStoreFromEnv(process.env, atRedis);
+        const blobStore             = blobStoreSelection.store;
+        if (blobStoreSelection.warning) {
+          logger.warn({ atBlobStore: blobStoreSelection.kind }, blobStoreSelection.warning);
+        } else {
+          logger.info({ atBlobStore: blobStoreSelection.kind }, "AT blob store ready");
+        }
+        // Blob lifecycle per the ATProto blob spec: uploads are temporary until a
+        // record references them, unreferenced ones are dropped after a grace
+        // period, takedowns stop serving. Bytes no account or ActivityPub asset
+        // uses are deleted from the media bucket.
+        const blobLifecycle = new AtBlobLifecycle(blobStore, atRedis as unknown as BlobLifecycleIndex, {
+          temporaryTtlSeconds: Number(process.env["AT_BLOB_TEMP_TTL_SECONDS"]) || undefined,
+          ...(blobStore instanceof MediaPipelineAtBlobStore ? { janitor: blobStore } : {}),
+        });
+        const blobSweepTimer = setInterval(() => {
+          blobLifecycle.sweepExpiredTemporary().catch((error: unknown) => {
+            logger.warn({ error: error instanceof Error ? error.message : String(error) }, "AT temporary blob sweep failed");
+          });
+        }, 10 * 60_000);
+        blobSweepTimer.unref();
+        feedAtMediaResolvers.localBlobUrl = async (did: string, cid: string) => {
+          const binding = await identityRepo?.getByAtprotoDid(did);
+          if (!binding || isExternalAtprotoBinding(binding)) return null;
+          if ((await blobLifecycle.access(did, cid)) !== "ok") return null;
+          const meta = await blobStore.getBlobMetadata(did, cid);
+          const cdnUrl = meta && blobStore.publicUrl ? await blobStore.publicUrl(cid, meta.mimeType) : null;
+          if (cdnUrl) return cdnUrl;
+          const origin = config.atOauthResourceServerOrigin;
+          if (!origin) return null;
+          const url = new URL("/xrpc/com.atproto.sync.getBlob", origin);
+          url.searchParams.set("did", did);
+          url.searchParams.set("cid", cid);
+          return url.toString();
+        };
         const blobReferenceMapper   = new DefaultBlobReferenceMapper();
-        const blobUploadService     = new DefaultAtBlobUploadService(blobStore, blobReferenceMapper);
+        const blobUploadService     = new DefaultAtBlobUploadService(blobStore, blobReferenceMapper, blobLifecycle);
         const profileMediaStore     = new RedisBridgeProfileMediaStore(atRedis, {
           ttlSeconds: config.protocolBridgeProfileMediaTtlSec,
         });
@@ -3261,6 +3368,7 @@ async function main() {
             recordRefResolver,
             subjectResolver,
             targetAliasResolver,
+            blobLifecycle,
             followSerializer:    new DefaultFollowRecordSerializer(),
             likeSerializer:      new DefaultLikeRecordSerializer(),
             repostSerializer:    new DefaultRepostRecordSerializer(),
@@ -3277,6 +3385,84 @@ async function main() {
           channelPrefix: config.atWriteResultChannelPrefix,
         });
         writeResultStore = resultStore;
+        // ---- ATProto blocks (app.bsky.graph.block) ----
+        // Records which accounts block ours or are blocked by ours (our own
+        // write path + verified network commits), refuses interactions across
+        // a block at write time, and tells ActivityPods about every change.
+        // AT_BLOCK_ENFORCEMENT=false turns the write-time refusal off.
+        const atBlockLogger = {
+          info: (message: string, meta?: Record<string, unknown>) => logger.info(meta || {}, message),
+          warn: (message: string, meta?: Record<string, unknown>) => logger.warn(meta || {}, message),
+        };
+        let atBlockNotifier: AtBlockPodNotifier | undefined;
+        if (process.env["ACTIVITYPODS_URL"] && process.env["ACTIVITYPODS_TOKEN"]) {
+          try {
+            atBlockNotifier = new AtBlockPodNotifier({
+              activityPodsBaseUrl: process.env["ACTIVITYPODS_URL"],
+              bearerToken: process.env["ACTIVITYPODS_TOKEN"],
+            });
+          } catch (error) {
+            logger.warn(
+              { error: error instanceof Error ? error.message : String(error) },
+              "ATProto block notices to ActivityPods are off",
+            );
+          }
+        }
+        // Block lists (app.bsky.graph.listblock) and blocks of remote accounts read from their own repos:
+        // no AppView, the list owner's / blocker's PDS from its DID document, https only, through the shared
+        // egress policy, bounded and cached. AT_BLOCK_REMOTE_CHECK=false stops the lazy remote-repo reads.
+        const atRemoteRepoReader = new HttpAtRemoteRepoReader({
+          resolvePdsEndpoint: async (did: string) =>
+            (await observedAtIdentityResolver.resolveDocument(did)).pdsEndpoint,
+        });
+        const atListSubscriptions = new RedisAtListBlockSubscriptionStore(atRedis);
+        let onListMembershipChange: (change: import("./at-adapter/blocks/AtListMembershipResolver.js").AtListMembershipChange) => Promise<void> =
+          async () => undefined;
+        const atListMembership = new AtListMembershipResolver({
+          reader: atRemoteRepoReader,
+          onChange: (change) => onListMembershipChange(change),
+          logger: atBlockLogger,
+        });
+        const atRemoteBlockChecker = new AtRemoteBlockChecker({
+          reader: atRemoteRepoReader,
+          lists: atListMembership,
+          logger: atBlockLogger,
+        });
+        const atBlockRelations = new AtBlockRelationService({
+          store: new RedisAtBlockRelationStore(atRedis),
+          listSubscriptions: atListSubscriptions,
+          lists: atListMembership,
+          remoteChecker: atRemoteBlockChecker,
+          identityRepo,
+          ...(atBlockNotifier ? { notifier: atBlockNotifier } : {}),
+          logger: atBlockLogger,
+        });
+        onListMembershipChange = (change) => atBlockRelations.handleListMembershipChange(change);
+        // Keep the lists our accounts subscribe to fresh (the TTL is 15 minutes).
+        const atListRefreshTimer = setInterval(() => {
+          void atListSubscriptions
+            .allLists()
+            .then((lists) => atListMembership.refresh(lists))
+            .catch((error: unknown) => {
+              logger.warn(
+                { error: error instanceof Error ? error.message : String(error) },
+                "ATProto block-list refresh failed",
+              );
+            });
+        }, Math.max(60_000, Number(process.env["AT_BLOCK_LIST_REFRESH_MS"]) || 10 * 60_000));
+        atListRefreshTimer.unref?.();
+        void atBlockRelations
+          .backfillFromAliases(aliasStore)
+          .then(({ recorded }) => {
+            if (recorded > 0) logger.info({ recorded }, "ATProto block records backfilled from local repos");
+          })
+          .catch((error: unknown) => {
+            logger.warn(
+              { error: error instanceof Error ? error.message : String(error) },
+              "ATProto block backfill failed",
+            );
+          });
+
         const writeService  = new DefaultCanonicalClientWriteService({
           projectionWorker,
           aliasStore,
@@ -3284,14 +3470,73 @@ async function main() {
           identityRepo,
           profileMediaStore,
           postMediaStore,
+          blockObserver: atBlockRelations,
         });
         const writeGateway  = new DefaultAtWriteGateway({
           normalizer:  new DefaultAtWriteNormalizer(),
-          policyGate:  new DefaultAtWritePolicyGate(identityRepo, aliasStore),
+          policyGate:  new DefaultAtWritePolicyGate(identityRepo, aliasStore, {
+            blockRelations: atBlockRelations,
+            logger: atBlockLogger,
+          }),
           writeService,
           resultStore,
           identityBindingSyncService,
           logger,
+        });
+        const atBlockWriteService = new AtBlockWriteService({
+          writeGateway,
+          identityRepo,
+          aliasStore,
+          identityResolver: observedAtIdentityResolver,
+          lists: atListMembership,
+          listSubscriptions: atListSubscriptions,
+        });
+        // Preferences (app.bsky.actor.get/putPreferences) are kept here, privately, per hosted account.
+        const atPreferencesService = new AtActorPreferencesService({
+          store: new RedisAtActorPreferencesStore(atRedis),
+          identityRepo,
+          ...(atBlockNotifier ? { notifier: atBlockNotifier } : {}),
+          logger: atBlockLogger,
+        });
+        // Mutes (app.bsky.graph.muteActor & co.) are the owner's private Settings mutes at ActivityPods.
+        let atPodMuteClient: HttpAtPodMuteClient | undefined;
+        if (process.env["ACTIVITYPODS_URL"] && process.env["ACTIVITYPODS_TOKEN"]) {
+          try {
+            atPodMuteClient = new HttpAtPodMuteClient({
+              activityPodsBaseUrl: process.env["ACTIVITYPODS_URL"],
+              bearerToken: process.env["ACTIVITYPODS_TOKEN"],
+            });
+          } catch (error) {
+            logger.warn(
+              { error: error instanceof Error ? error.message : String(error) },
+              "ATProto mutes are off (no usable ActivityPods internal endpoint)",
+            );
+          }
+        }
+        const atPrivateStateXrpc = new AtPrivateStateXrpc({
+          preferences: atPreferencesService,
+          ...(atPodMuteClient
+            ? {
+                mutes: new AtMuteService({
+                  pod: atPodMuteClient,
+                  identityRepo,
+                  resolveActor: (actor) => atBlockWriteService.resolveSubjectDid(actor),
+                  handleOf: async (did) => {
+                    const handle = (await observedAtIdentityResolver.resolveDocument(did)).handle;
+                    return handle && handle !== "handle.invalid" ? handle : null;
+                  },
+                }),
+              }
+            : {}),
+          logger: atBlockLogger,
+        });
+        registerAtBlockInternalRoutes(app, {
+          bearerToken: process.env["ACTIVITYPODS_TOKEN"] || "",
+          writeService: atBlockWriteService,
+          relations: atBlockRelations,
+          identityRepo,
+          preferences: atPreferencesService,
+          logger: atBlockLogger,
         });
 
         if (
@@ -3303,6 +3548,11 @@ async function main() {
             aliasStore,
             {
               localPdsOrigin: config.atOauthResourceServerOrigin,
+              localBlobPublicUrl: async (did: string, cid: string) => {
+                if (!blobStore.publicUrl || (await blobLifecycle.access(did, cid)) !== "ok") return null;
+                const meta = await blobStore.getBlobMetadata(did, cid);
+                return meta ? blobStore.publicUrl(cid, meta.mimeType) : null;
+              },
               ...(config.enableProtocolBridgeApToAt
                 ? {
                     activityResolver: new ActivityPubBridgeActivityResolverClient({
@@ -3545,8 +3795,8 @@ async function main() {
         // AT access token for managed accounts without requiring an app password.
         app.post('/api/internal/atproto/session', async (request, reply) => {
           const authHeader = (request.headers.authorization as string | undefined) ?? '';
-          const [scheme, token] = authHeader.split(' ');
-          if (scheme !== 'Bearer' || token !== (process.env['ACTIVITYPODS_TOKEN'] || '')) {
+          // An unset ACTIVITYPODS_TOKEN must close this endpoint, not open it to `Bearer `.
+          if (!bearerTokenMatches(authHeader, process.env['ACTIVITYPODS_TOKEN'])) {
             reply.status(401).send({ error: 'Unauthorized' });
             return;
           }
@@ -3590,9 +3840,9 @@ async function main() {
             return;
           }
 
-          const isExternal = binding.atprotoManaged === false || binding.atprotoSource === 'external';
-          if (isExternal) {
-            reply.status(403).send({ error: 'External accounts require delegated credentials' });
+          if (isExternalAtprotoBinding(binding)) {
+            // Linked outside accounts are retired; never mint for them.
+            reply.status(403).send({ error: 'Linked accounts are no longer supported; migrate the account into this server' });
             return;
           }
 
@@ -3620,6 +3870,16 @@ async function main() {
           recordReader,
           carExporter,
           blobStore,
+          blobLifecycle,
+          accountStatus: async (did: string) => {
+            const binding = await identityRepo?.getByAtprotoDid(did);
+            // A binding still pointing at an outside PDS (retired linking, not yet
+            // detached) is not hosted here: answer as for any unknown repo.
+            if (binding && isExternalAtprotoBinding(binding)) throw XrpcErrors.repoNotFound(did);
+            return binding?.status ?? null;
+          },
+          uploadBlobMaxBytes: Number(process.env["AT_BLOB_UPLOAD_MAX_BYTES"]) || 100 * 1024 * 1024,
+          rejectLocationMetadata: process.env["AT_BLOB_REJECT_LOCATION_METADATA"] !== "false",
           handleResolutionReader,
           firehoseSubscriptions,
           repoRegistry,
@@ -3633,8 +3893,6 @@ async function main() {
           accountResolver: accountResolverForSession,
           passwordVerifier: passwordVerifierForSession,
           writeGateway,
-          externalWriteGateway,
-          externalReadGateway,
         });
 
         registerAtXrpcRoutes(app, {
@@ -3642,6 +3900,14 @@ async function main() {
           sessionService,
           oauthTokenVerifier,
           capabilityGate,
+          uploadBlobMaxBytes: Number(process.env["AT_BLOB_UPLOAD_MAX_BYTES"]) || 100 * 1024 * 1024,
+          ...(atPrivateStateXrpc ? { privateState: atPrivateStateXrpc } : {}),
+        });
+        // Account and blob takedowns for this PDS; disabled without a token.
+        registerAtAdminSubjectStatusRoutes(app, {
+          adminToken: process.env["AT_ADMIN_BEARER_TOKEN"] || "",
+          blobLifecycle,
+          identityRepo,
         });
         xrpcServerForWebSocket = xrpcServer;
 
@@ -3672,6 +3938,16 @@ async function main() {
             canonicalPublisher,
             activityPubReportForwardingService: activityPubReportForwardingService || undefined,
             atprotoReportForwardingService: atprotoReportForwardingService || undefined,
+            mediaTakedowns: {
+              pipelineBaseUrl: process.env["MEDIA_PIPELINE_BLOB_BASE_URL"] || undefined,
+              pipelineToken: process.env["MEDIA_PIPELINE_BLOB_TOKEN"] || undefined,
+              setLocalBlobTakedown: async (did: string, cid: string, ref: string | null) => {
+                const binding = await identityRepo?.getByAtprotoDid(did);
+                if (!binding || isExternalAtprotoBinding(binding)) return false;
+                await blobLifecycle.setTakedown(did, cid, ref);
+                return true;
+              },
+            },
           });
           moderationBridgeRedisClient = moderationRegistration.redisClient;
           moderationBridgeStore = moderationRegistration.store;
@@ -3813,22 +4089,38 @@ async function main() {
                     maxAttempts: config.externalPdsMaxAttempts,
                   },
                   ...(spamEvaluator ? { spamEvaluator } : {}),
+                  commitObserver: {
+                    observeVerifiedCommit: (commit) =>
+                      atBlockRelations.observe({
+                        repoDid: commit.did,
+                        operation: commit.operation,
+                        collection: commit.collection,
+                        rkey: commit.rkey,
+                        record: commit.record,
+                        source: "network",
+                      }),
+                  },
                 });
 
                 requireVerifiedExternalFirehoseReady(externalIngressBootstrap);
-                if (externalIngressBootstrap.kind === "ready") {
+                if (externalIngressBootstrap.kind === "ready" && externalAtIngestionFence.isFenced) {
+                  logger.warn("External AT firehose intake not started: ingestion mode authority was lost");
+                } else if (externalIngressBootstrap.kind === "ready") {
                   await externalIngressBootstrap.runtime.start();
                   atExternalFirehoseRuntime = externalIngressBootstrap.runtime;
-
-                  logger.info(
-                    {
-                      enableAtExternalFirehose: true,
-                      sourceCount: externalIngressBootstrap.sources.length,
-                      rawTopic: config.atExternalFirehoseRawTopic,
-                      consumerGroupId: config.atExternalFirehoseConsumerGroupId,
-                    },
-                    "External AT firehose intake started",
-                  );
+                  if (!externalAtIngestionFence.registerSyncIntake(atExternalFirehoseRuntime)) {
+                    logger.warn("External AT firehose intake stopped: ingestion mode authority was lost during startup");
+                  } else {
+                    logger.info(
+                      {
+                        enableAtExternalFirehose: true,
+                        sourceCount: externalIngressBootstrap.sources.length,
+                        rawTopic: config.atExternalFirehoseRawTopic,
+                        consumerGroupId: config.atExternalFirehoseConsumerGroupId,
+                      },
+                      "External AT firehose intake started",
+                    );
+                  }
                 } else {
                   logger.warn(
                     {
@@ -3894,13 +4186,17 @@ async function main() {
                 logger.info("Jetstream maxEvents reached — initiating graceful shutdown");
                 process.emit("SIGTERM");
               });
-              atJetstreamService.start();
+              if (externalAtIngestionFence.registerJetstream(atJetstreamService)) {
+                atJetstreamService.start();
 
-              logger.info("AT Jetstream intake started", {
-                endpoint: safeJetstreamEndpointLabel(config.atJetstreamUrl),
-                publishTopic: config.atJetstreamPublishTopic,
-                maxEvents: config.atJetstreamMaxEvents ?? null,
-              });
+                logger.info("AT Jetstream intake started", {
+                  endpoint: safeJetstreamEndpointLabel(config.atJetstreamUrl),
+                  publishTopic: config.atJetstreamPublishTopic,
+                  maxEvents: config.atJetstreamMaxEvents ?? null,
+                });
+              } else {
+                logger.warn("AT Jetstream intake not started: ingestion mode authority was lost");
+              }
             }
           },
         });
@@ -4093,7 +4389,8 @@ async function shutdown(signal: string): Promise<void> {
     }
 
     if (atExternalFirehoseRuntime) {
-      await atExternalFirehoseRuntime.stop();
+      // Shares the stop the fence may already have started on authority loss.
+      await externalAtIngestionFence.stopSyncIntake();
       atExternalFirehoseRuntime = null;
       logger.info("External AT firehose runtime stopped");
     }

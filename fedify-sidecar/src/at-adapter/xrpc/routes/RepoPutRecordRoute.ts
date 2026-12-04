@@ -25,14 +25,12 @@ import type {
   AtWriteGateway,
 } from '../../writes/AtWriteTypes.js';
 import type { AtSessionContext } from '../../auth/AtSessionTypes.js';
-import type { ExternalWriteGateway } from '../../external/ExternalWriteGateway.js';
-import { isExternalAtprotoBinding } from '../../external/ExternalAccountMode.js';
+import { isExternalAtprotoBinding } from '../../identity/ExternalAccountMode.js';
 
 export class RepoPutRecordRoute {
   constructor(
     private readonly writeGateway: AtWriteGateway,
-    private readonly identityRepo?: IdentityBindingRepository,
-    private readonly externalWriteGateway?: ExternalWriteGateway
+    private readonly identityRepo?: IdentityBindingRepository
   ) {}
 
   async handle(
@@ -46,16 +44,11 @@ export class RepoPutRecordRoute {
       ? await this.identityRepo.getByCanonicalAccountId(auth.canonicalAccountId)
       : null;
 
+    // A binding that still points at an outside PDS (a retired "linked"
+    // account not yet detached by the operator) is never written locally:
+    // this server is not that DID's PDS.
     if (isExternalAtprotoBinding(binding)) {
-      if (!this.externalWriteGateway || !auth.tokenId) {
-        throw XrpcErrors.authRequired('External AT session is not available');
-      }
-
-      const result = await this.externalWriteGateway.putRecord(auth.tokenId, input);
-      return {
-        headers: { 'Content-Type': 'application/json' },
-        body: result,
-      };
+      throw XrpcErrors.linkedAccountUnsupported();
     }
 
     const result = await this.writeGateway.putRecord(input, auth);

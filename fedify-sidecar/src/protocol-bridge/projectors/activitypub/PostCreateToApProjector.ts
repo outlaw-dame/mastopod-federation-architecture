@@ -1,3 +1,4 @@
+import { attachmentDigestMultibase, attachmentIpfsCid } from "../../canonical/CanonicalMedia.js";
 import type { CanonicalAttachment, CanonicalCustomEmoji, CanonicalFacet } from "../../canonical/CanonicalContent.js";
 import type { CanonicalIntent, CanonicalPostCreateIntent } from "../../canonical/CanonicalIntent.js";
 import { canonicalActorIdentityKey } from "../../canonical/CanonicalActorRef.js";
@@ -288,7 +289,10 @@ export function canonicalAttachmentsToApAttachments(
 ): Array<Record<string, unknown>> {
   return attachments.map((attachment) => {
     const primaryUrl = attachment.url ?? attachment.attachmentId;
-    const ipfsUrl = toIpfsUrl(attachment.cid);
+    // Only a pinned IPFS copy becomes an ipfs:// URL. An ATProto blob CID names
+    // bytes served by getBlob/the CDN, not by IPFS, so it is never one.
+    const ipfsUrl = toIpfsUrl(attachmentIpfsCid(attachment));
+    const digestMultibase = attachmentDigestMultibase(attachment);
 
     // FEP-1311: when both an HTTP URL and an IPFS CID are available, emit both
     // as a url array so consumers can verify content integrity and fetch via IPFS.
@@ -303,7 +307,7 @@ export function canonicalAttachmentsToApAttachments(
       name: attachment.alt ?? undefined,
       size: attachment.byteSize ?? undefined,
       duration: attachment.duration ?? undefined,
-      digestMultibase: attachment.digestMultibase ?? undefined,
+      digestMultibase: digestMultibase ?? undefined,
       width: attachment.width ?? undefined,
       height: attachment.height ?? undefined,
       focalPoint: attachment.focalPoint ?? undefined,

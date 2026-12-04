@@ -16,6 +16,19 @@
  *   5. Deletes: alias must exist and be owned by this canonical account.
  *      Deleting a record that was never projected here returns WriteNotAllowed.
  *
+ *   6. Blocks (app.bsky.graph.block): the subject must be a DID other than the
+ *      caller's own. Replies, quote posts, mentions, likes, reposts,
+ *      reactions and new follows aimed at an account that the caller blocks,
+ *      or that blocks the caller, are refused with BlockedActor /
+ *      BlockedByActor (ATProto blocks are mutual). Existing follow records
+ *      are never changed by a block. When the block
+ *      check cannot run, the write goes through and a warning is logged.
+ *      AT_BLOCK_ENFORCEMENT=false turns the refusal off.
+ *
+ *   7. Block lists (app.bsky.graph.listblock): the subject must be the at://
+ *      URI of an app.bsky.graph.list with a DID authority. Every member of
+ *      that list is then blocked by the caller (see AtBlockRelationService).
+ *
  * This gate is intentionally deny-by-default: any mutation that does not
  * match an explicit ACCEPT path is rejected with WriteNotAllowed.
  */
@@ -30,6 +43,11 @@ import type {
 } from './AtWriteTypes.js';
 import { SUPPORTED_COLLECTIONS as ALLOWED } from './AtWriteTypes.js';
 import type { AtSessionContext } from '../auth/AtSessionTypes.js';
+import { isValidDid } from '../identity/HandleResolutionReader.js';
+import { isListUri } from '../blocks/AtBlockListUris.js';
+import type { AtBlockLogger, AtBlockRelationship } from '../blocks/AtBlockRelationService.js';
+import { isAtBlockEnforcementEnabled } from '../blocks/AtBlockRelationService.js';
+import { blockRefusalMessage, extractInteractionTargets } from '../blocks/AtBlockInteractionTargets.js';
 
 // ---------------------------------------------------------------------------
 // Config
@@ -41,6 +59,11 @@ export interface DefaultAtWritePolicyGateConfig {
    * Off by default — enable only when the canonical Tier 1 supports post editing.
    */
   allowPostEditing?: boolean;
+  /** Block relationships (see AtBlockRelationService); without it no write is refused for a block. */
+  blockRelations?: { relationship(firstDid: string, secondDid: string): Promise<AtBlockRelationship> };
+  /** Read on every write; defaults to AT_BLOCK_ENFORCEMENT !== 'false'. */
+  blockEnforcementEnabled?: () => boolean;
+  logger?: AtBlockLogger;
 }
 
 // ---------------------------------------------------------------------------
@@ -49,6 +72,9 @@ export interface DefaultAtWritePolicyGateConfig {
 
 export class DefaultAtWritePolicyGate implements AtWritePolicyGate {
   private readonly allowPostEditing: boolean;
+  private readonly blockRelations?: DefaultAtWritePolicyGateConfig['blockRelations'];
+  private readonly blockEnforcementEnabled: () => boolean;
+  private readonly logger?: AtBlockLogger;
 
   constructor(
     private readonly identityRepo: IdentityBindingRepository,
@@ -56,6 +82,9 @@ export class DefaultAtWritePolicyGate implements AtWritePolicyGate {
     config: DefaultAtWritePolicyGateConfig = {}
   ) {
     this.allowPostEditing = config.allowPostEditing ?? false;
+    this.blockRelations = config.blockRelations;
+    this.blockEnforcementEnabled = config.blockEnforcementEnabled ?? (() => isAtBlockEnforcementEnabled());
+    this.logger = config.logger;
   }
 
   async evaluate(
@@ -120,6 +149,34 @@ export class DefaultAtWritePolicyGate implements AtWritePolicyGate {
           'Post editing is not supported on the canonical write path.'
         );
       }
+      return (await this.checkBlockedInteraction(mutation, binding.atprotoDid)) ?? ACCEPT;
+    }
+
+    // ------------------------------------------------------------------
+    // Rule 7: block lists — the at:// URI of an app.bsky.graph.list
+    // ------------------------------------------------------------------
+    if (mutation.mutationType === 'listblock_create') {
+      const subject = typeof mutation.payload['subject'] === 'string' ? mutation.payload['subject'].trim() : '';
+      if (!isListUri(subject)) {
+        return reject(
+          'InvalidRequest',
+          'app.bsky.graph.listblock subject must be the at:// URI of an app.bsky.graph.list (DID authority)'
+        );
+      }
+      return ACCEPT;
+    }
+
+    // ------------------------------------------------------------------
+    // Rule 6: blocks — a DID subject that is not the caller
+    // ------------------------------------------------------------------
+    if (mutation.mutationType === 'block_create') {
+      const subject = typeof mutation.payload['subject'] === 'string' ? mutation.payload['subject'].trim() : '';
+      if (!isValidDid(subject)) {
+        return reject('InvalidRequest', 'app.bsky.graph.block subject must be a DID');
+      }
+      if (binding.atprotoDid && subject === binding.atprotoDid) {
+        return reject('InvalidRequest', 'An account cannot block itself');
+      }
       return ACCEPT;
     }
 
@@ -161,9 +218,43 @@ export class DefaultAtWritePolicyGate implements AtWritePolicyGate {
     }
 
     // ------------------------------------------------------------------
-    // All other create/social mutations — policy passed
+    // All other create/social mutations — refused across a block, else passed
     // ------------------------------------------------------------------
-    return ACCEPT;
+    return (await this.checkBlockedInteraction(mutation, binding.atprotoDid)) ?? ACCEPT;
+  }
+
+  /**
+   * Refuse an interaction with an account in a block relationship with the
+   * caller (either direction). Fails open: an unavailable check lets the write
+   * through and logs a warning.
+   */
+  private async checkBlockedInteraction(
+    mutation: CanonicalMutationEnvelope,
+    actorDid: string | null | undefined,
+  ): Promise<AtWritePolicyDecision | null> {
+    if (!this.blockRelations || !actorDid || !this.blockEnforcementEnabled()) return null;
+    if (_normalizedOperation(mutation.payload) === 'delete') return null;
+    const targets = extractInteractionTargets(mutation).filter((target) => target.did !== actorDid);
+    for (const target of targets) {
+      let relationship: AtBlockRelationship;
+      try {
+        relationship = await this.blockRelations.relationship(actorDid, target.did);
+      } catch (error) {
+        this.logger?.warn('[at-blocks] block check failed, allowing the write', {
+          actorDid,
+          targetDid: target.did,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        continue;
+      }
+      if (relationship.blocking) {
+        return reject('BlockedActor', blockRefusalMessage(target, 'blocking'));
+      }
+      if (relationship.blockedBy) {
+        return reject('BlockedByActor', blockRefusalMessage(target, 'blockedBy'));
+      }
+    }
+    return null;
   }
 }
 
@@ -184,6 +275,8 @@ function _isDeleteMutation(t: CanonicalMutationEnvelope['mutationType']): boolea
   return (
     t === 'post_delete'   ||
     t === 'follow_delete' ||
+    t === 'block_delete'  ||
+    t === 'listblock_delete' ||
     t === 'like_delete'   ||
     t === 'emoji_reaction_delete' ||
     t === 'repost_delete'
