@@ -53,6 +53,33 @@ that preserves revoked access. No hosted signup attempt has completed.
   hosted application implementation. Keep credentials in the deployment
   environment and use redacted evidence in GitHub.
 
+## Parallel PDS and repository work
+
+[ActivityPods draft PR #342](https://github.com/outlaw-dame/activity-pods/pull/342)
+fixes case-sensitive collection NSID validation in the disposable public
+repository write candidate. The [signed OAuth/XRPC proof](https://github.com/outlaw-dame/activity-pods/actions/runs/47303811505)
+passed with a camel-case collection, wrong-case scope denial, and denial of
+a Space-only grant on the public repo write endpoint. The
+[signed repository proof](https://github.com/outlaw-dame/activity-pods/actions/runs/47303811369)
+and [protected Fuseki proof](https://github.com/outlaw-dame/activity-pods/actions/runs/47303811535)
+also passed.
+
+The signed store persists commit and MST blocks in PostgreSQL. The Pod adapter
+persists the owner-specific identity binding and repo head metadata inside the
+owner's dataset. Lamont requires the repository itself to live in the user's
+Pod. For the next storage change, track both bytes and authority: prove the
+PDS can recover its signed repo from that Pod's persisted blocks and head,
+then demonstrate owner isolation with two disposable accounts. Preserve exact
+commit and head semantics through retry and restart. A Pod binding does not
+satisfy this storage requirement.
+
+Space records and blobs, Space authority and membership checks, and OAuth
+permission-set resolution are separate implementation work. Until enforcement
+exists, keep unsupported privileges unavailable. Use the
+[AT Protocol permissions spec](https://atproto.com/specs/permission) and
+[Spaces spec](https://atproto.com/specs/space). The PDS lane can use pre-provisioned
+disposable identities while hosted signup is being implemented separately.
+
 ## Hosted PostgreSQL signup and recovery rehearsal
 
 Track evidence for [production gate #186](https://github.com/outlaw-dame/mastopod-federation-architecture/issues/186).
