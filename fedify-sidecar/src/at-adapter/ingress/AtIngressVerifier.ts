@@ -84,6 +84,21 @@ export interface AtIdentityResolver {
   }>;
 }
 
+/**
+ * Told about every verified commit op right after it is published to
+ * at.ingress.v1 (for instance block records, see AtBlockRelationService).
+ * Must not throw; a failure is logged and never stops ingestion.
+ */
+export interface AtVerifiedCommitObserver {
+  observeVerifiedCommit(commit: {
+    did: string;
+    operation: 'create' | 'update' | 'delete';
+    collection: string;
+    rkey: string;
+    record: Record<string, unknown> | null;
+  }): Promise<void>;
+}
+
 export interface AtSyncRebuilder {
   rebuildRepo(did: string, options?: { source?: string | null }): Promise<{
     success: boolean;
@@ -105,6 +120,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     private readonly identityResolver: AtIdentityResolver,
     private readonly syncRebuilder: AtSyncRebuilder,
     private readonly spamEvaluator?: SpamEvaluator,
+    private readonly commitObserver?: AtVerifiedCommitObserver,
   ) {}
 
   async handleRawEvent(envelope: AtFirehoseRawEnvelope): Promise<boolean> {
@@ -265,6 +281,20 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
         };
 
         await this.eventPublisher.publish(INGRESS_TOPIC, ingressEvent as any);
+
+        if (this.commitObserver) {
+          try {
+            await this.commitObserver.observeVerifiedCommit({
+              did,
+              operation: op.action,
+              collection: op.collection,
+              rkey: op.rkey,
+              record: op.record ?? null,
+            });
+          } catch (err) {
+            console.warn(`[AtIngressVerifier] Commit observer failed for ${did}/${op.collection}/${op.rkey}:`, err);
+          }
+        }
       }
     }
   }
