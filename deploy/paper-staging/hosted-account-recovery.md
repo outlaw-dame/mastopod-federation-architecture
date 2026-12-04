@@ -91,8 +91,16 @@ adds owner/DID-scoped Pod pre-staging to the disposable multi-record writer.
 The [PG18 signed-repository test](https://github.com/outlaw-dame/activity-pods/actions/runs/47306390535/job/144950369490)
 confirmed that missing or unverified Pod blocks and revocation during staging
 leave the old head current. This test uses a separate simulated block store.
-The next integration is to connect #344's real Pod handle to #346's writer
-and #343's reader in the same test before deploying the hosted components. The current
+[ActivityPods draft PR #348](https://github.com/outlaw-dame/activity-pods/pull/348)
+combines #344's real Pod handle with #346's writer and #343's exporter.
+The [live Pod-backed test](https://github.com/outlaw-dame/activity-pods/actions/runs/47307350904/job/144953618618)
+wrote two records through the signed writer and read both back from a complete
+CAR assembled using Pod block reads. It passed before and after Fuseki
+restart and checked that the other Pod lacked the signed commit. PostgreSQL
+still held the trusted head and signed-readback state. The test used fixture
+authorization and projection acknowledgments. Next, wire the candidates to
+the hosted PDS read/write routes and verify deployed storage and consent with
+two pre-provisioned users. The current
 candidate head remains PostgreSQL-backed. Hosted signed-repo assembly,
 ordinary-provider access isolation for the new block graph, and the full
 two-owner acceptance test remain open.
