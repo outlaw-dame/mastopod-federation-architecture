@@ -88,6 +88,8 @@ compose exec -T friendica-app chown -R www-data:www-data /var/www/html/view/smar
 # The installer stores system.debugging=false in the database, which the web
 # requests (where inbox handling happens) read instead of the environment.
 compose exec -T -u www-data friendica-app php bin/console.php config system debugging 1
+# Same for the log level: web requests otherwise log only notices.
+compose exec -T -u www-data friendica-app php bin/console.php config system loglevel info || true
 
 compose up -d friendica-worker
 echo "Bootstrapped Friendica federation target ${USERNAME}"
