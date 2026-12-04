@@ -110,6 +110,24 @@ describe("AtListMembershipResolver", () => {
     expect(await resolver.isMember(list, ALICE)).toEqual({ member: true, known: true });
   });
 
+  it("a failed refresh keeps the members already known (no fail-open until they expire)", async () => {
+    let now = 5_000_000;
+    const { repos, resolver } = harness({ now: () => now });
+    const list = repos.addList(OWNER, "mod", MODLIST);
+    repos.addListItem(OWNER, "i1", list, ALICE);
+    expect(await resolver.isMember(list, ALICE)).toEqual({ member: true, known: true });
+    now += 10 * 60_000; // the periodic refresh, inside the 15-minute TTL
+    repos.failing.add(OWNER); // the owner's PDS is down (or the request budget is spent) for a moment
+    expect(await resolver.refresh([list])).toEqual({ refreshed: 0, failed: 1 });
+    expect(await resolver.isMember(list, ALICE)).toEqual({ member: true, known: true });
+    // A live commit still reaches the kept entry.
+    await resolver.applyCommit({ repoDid: OWNER, operation: "create", collection: "app.bsky.graph.listitem", rkey: "i2", record: { list, subject: BOB } });
+    expect(await resolver.isMember(list, BOB)).toEqual({ member: true, known: true });
+    // It is not kept past its own TTL: then the failure answers unknown.
+    now += 6 * 60_000;
+    expect(await resolver.isMember(list, ALICE)).toEqual({ member: false, known: false });
+  });
+
   it("concurrent lookups share one read", async () => {
     const { repos, resolver } = harness();
     const list = repos.addList(OWNER, "mod", MODLIST);

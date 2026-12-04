@@ -309,7 +309,10 @@ export class AtListMembershipResolver {
     } catch (error) {
       this.readJournals.finish(ownerDid, journal);
       this.options.logger?.warn('[at-blocks] could not read a moderation list', { listUri: uri, error: errorMessage(error) });
-      this.cache.set(uri, { failed: true, reason: errorMessage(error) }, this.failureTtlMs);
+      // A failed refresh does not throw away members still known (live commits keep them current): they stand
+      // until their own TTL ends. Only with nothing live is the failure remembered.
+      const live = this.cache.get(uri);
+      if (!live || 'failed' in live) this.cache.set(uri, { failed: true, reason: errorMessage(error) }, this.failureTtlMs);
       return null;
     }
 
