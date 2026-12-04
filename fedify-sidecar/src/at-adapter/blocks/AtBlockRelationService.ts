@@ -26,9 +26,17 @@
  * firehose has not told us. Verified firehose commits of listitem, list,
  * block and listblock records keep those caches fresh.
  *
+ * A block recorded from the network (a remote repo's record) is confirmed
+ * again against that repo once it is older than AT_BLOCK_REMOTE_REVERIFY_MS
+ * (default 6 hours; 0 turns this off), when a relationship check needs it:
+ * a deletion missed in a firehose gap then does not leave the pair blocked
+ * forever. A check that cannot answer keeps the block (fails closed). Blocks
+ * made by accounts hosted here come from their own repos and never expire.
+ *
  * Recording is always on. AT_BLOCK_ENFORCEMENT=false only stops the sidecar
  * refusing writes (the Pod has its own switch, POD_BLOCK_ENFORCEMENT);
- * AT_BLOCK_REMOTE_CHECK=false stops the lazy reads of remote repos.
+ * AT_BLOCK_REMOTE_CHECK=false stops the lazy reads of remote repos (and with
+ * them the re-confirmation of recorded remote blocks, which then stand).
  */
 
 import type { IdentityBinding } from '../../core-domain/identity/IdentityBinding.js';
@@ -48,9 +56,24 @@ import {
 
 export const AT_BLOCK_COLLECTION = 'app.bsky.graph.block';
 export const AT_BLOCK_ENFORCEMENT_ENV = 'AT_BLOCK_ENFORCEMENT';
+export const AT_BLOCK_REMOTE_REVERIFY_ENV = 'AT_BLOCK_REMOTE_REVERIFY_MS';
+const DEFAULT_REMOTE_REVERIFY_MS = 6 * 60 * 60_000;
+const MIN_REMOTE_REVERIFY_MS = 60_000;
 
 export function isAtBlockEnforcementEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env[AT_BLOCK_ENFORCEMENT_ENV] !== 'false';
+}
+
+/**
+ * How old a block recorded from the network may be before a relationship check confirms it again with the
+ * remote repo: AT_BLOCK_REMOTE_REVERIFY_MS, default 6 hours, at least a minute; 0 turns re-confirmation off.
+ */
+export function atBlockRemoteReverifyMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env[AT_BLOCK_REMOTE_REVERIFY_ENV]?.trim();
+  if (!raw) return DEFAULT_REMOTE_REVERIFY_MS;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0) return DEFAULT_REMOTE_REVERIFY_MS;
+  return value === 0 ? 0 : Math.max(MIN_REMOTE_REVERIFY_MS, Math.trunc(value));
 }
 
 export interface AtBlockRecordObservation {
@@ -157,6 +180,8 @@ export interface AtBlockRelationServiceDeps {
   notifier?: AtBlockChangeNotifier;
   logger?: AtBlockLogger;
   now?: () => Date;
+  /** See atBlockRemoteReverifyMs (the default); 0 turns re-confirmation of network blocks off. */
+  remoteReverifyMs?: number;
 }
 
 const MAX_NOTICE_DIDS = 100;
@@ -182,9 +207,11 @@ export class AtBlockRelationService implements AtBlockRecordObserver {
   private readonly now: () => Date;
   /** record -> the tail of the work queued on it (removed when idle) */
   private readonly recordLocks = new Map<string, Promise<void>>();
+  private readonly remoteReverifyMs: number;
 
   public constructor(private readonly deps: AtBlockRelationServiceDeps) {
     this.now = deps.now ?? (() => new Date());
+    this.remoteReverifyMs = Math.max(0, deps.remoteReverifyMs ?? atBlockRemoteReverifyMs());
   }
 
   async observe(observation: AtBlockRecordObservation): Promise<void> {
@@ -245,6 +272,22 @@ export class AtBlockRelationService implements AtBlockRecordObserver {
       this.deps.store.isBlocking(secondDid, firstDid),
     ]);
     const result: AtBlockRelationship = { blocking, blockedBy };
+    let bindings: Promise<[IdentityBinding | null, IdentityBinding | null]> | null = null;
+    const bindingsOf = () =>
+      (bindings ??= Promise.all([
+        this.deps.identityRepo.getByAtprotoDid(firstDid),
+        this.deps.identityRepo.getByAtprotoDid(secondDid),
+      ]));
+    // A recorded block by a repo not hosted here came from the network: confirmed again once it is old.
+    if ((result.blocking || result.blockedBy) && this.deps.remoteChecker && this.remoteReverifyMs > 0) {
+      const [first, second] = await bindingsOf();
+      if (result.blocking && !isLocallyHostedBinding(first)) {
+        result.blocking = await this.reconfirmRecordedBlock(firstDid, secondDid, first);
+      }
+      if (result.blockedBy && !isLocallyHostedBinding(second)) {
+        result.blockedBy = await this.reconfirmRecordedBlock(secondDid, firstDid, second);
+      }
+    }
     if (!result.blocking) {
       const list = await this.blockingList(firstDid, secondDid);
       if (list) {
@@ -260,10 +303,7 @@ export class AtBlockRelationService implements AtBlockRecordObserver {
       }
     }
     if ((!result.blocking || !result.blockedBy) && this.deps.remoteChecker) {
-      const [first, second] = await Promise.all([
-        this.deps.identityRepo.getByAtprotoDid(firstDid),
-        this.deps.identityRepo.getByAtprotoDid(secondDid),
-      ]);
+      const [first, second] = await bindingsOf();
       // A repo not hosted here, checked only about one of our accounts.
       if (!result.blocking && second && !isLocallyHostedBinding(first)) {
         result.blocking = (await this.remoteBlocks(firstDid, secondDid)) === true;
@@ -273,6 +313,38 @@ export class AtBlockRelationService implements AtBlockRecordObserver {
       }
     }
     return result;
+  }
+
+  /**
+   * A block of `localDid` by the remote repo `remoteDid`, recorded from the network: still standing? Confirmed
+   * against the remote repo when the last confirmation is older than remoteReverifyMs. A repo that no longer
+   * blocks drops the recorded records (and the Pod is told); an answer that cannot be had keeps the block.
+   */
+  private async reconfirmRecordedBlock(
+    remoteDid: string,
+    localDid: string,
+    remote: IdentityBinding | null,
+  ): Promise<boolean> {
+    const now = this.now().getTime();
+    const verifiedAt = await this.deps.store.verifiedAt(remoteDid, localDid).catch(() => null);
+    if (verifiedAt !== null && now - verifiedAt < this.remoteReverifyMs) return true;
+    const answer = await this.remoteBlocks(remoteDid, localDid);
+    if (answer === null) return true; // unknown: the recorded block stands (fail closed)
+    if (answer) {
+      await this.deps.store.markVerified(remoteDid, localDid, now).catch(() => undefined);
+      return true;
+    }
+    // The remote repo no longer blocks this account: its block records were deleted while we were not listening.
+    // Unless a block record of the pair was seen on the network while the repo was read (it confirms the pair).
+    if ((await this.deps.store.verifiedAt(remoteDid, localDid).catch(() => verifiedAt)) !== verifiedAt) return true;
+    const rkeys = await this.deps.store.removePair(remoteDid, localDid);
+    this.deps.logger?.info?.('[at-blocks] a recorded remote block is gone from its repo; dropped', {
+      remoteDid,
+      localDid,
+      records: rkeys.length,
+    });
+    for (const rkey of rkeys) await this.notify('block.deleted', remoteDid, localDid, rkey, remote, 'network');
+    return false;
   }
 
   /** The block list through which `subscriberDid` (one of ours) blocks `targetDid`, or null. */
@@ -536,18 +608,26 @@ export class AtBlockRelationService implements AtBlockRecordObserver {
       return;
     }
 
+    // A remote repo's record, just seen on the network: the pair is confirmed now.
+    const confirm = async () => {
+      if (source === 'network' && !isLocallyHostedBinding(blocker)) {
+        await this.deps.store.markVerified(repoDid, subjectDid, this.now().getTime());
+      }
+    };
+
     if (observation.operation === 'update') {
       const previous = await this.deps.store.remove(repoDid, rkey);
       await this.deps.store.put(repoDid, rkey, subjectDid);
+      await confirm();
       if (previous === subjectDid) return;
       if (previous) await this.notify('block.deleted', repoDid, previous, rkey, blocker, source);
       await this.notify('block.created', repoDid, subjectDid, rkey, blocker, source, subject);
       return;
     }
 
-    if (await this.deps.store.put(repoDid, rkey, subjectDid)) {
-      await this.notify('block.created', repoDid, subjectDid, rkey, blocker, source, subject);
-    }
+    const created = await this.deps.store.put(repoDid, rkey, subjectDid);
+    await confirm();
+    if (created) await this.notify('block.created', repoDid, subjectDid, rkey, blocker, source, subject);
   }
 
   private async notify(

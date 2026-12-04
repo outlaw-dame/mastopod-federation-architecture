@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { AtBlockRelationService } from "../AtBlockRelationService.js";
+import { AtBlockRelationService, atBlockRemoteReverifyMs } from "../AtBlockRelationService.js";
 import { InMemoryAtBlockRelationStore } from "../AtBlockRelationStore.js";
 import { InMemoryAtAliasStore, type AtAliasRecord } from "../../repo/AtAliasStore.js";
 
@@ -18,7 +18,12 @@ function binding(canonicalAccountId: string, did: string, external = false) {
   } as any;
 }
 
-function harness(options: { notifier?: { notify: (event: any) => Promise<void> } } = {}) {
+function harness(options: {
+  notifier?: { notify: (event: any) => Promise<void> };
+  remoteChecker?: { blocks: (remoteDid: string, localDid: string) => Promise<boolean | null>; applyCommit: (commit: any) => void };
+  now?: () => Date;
+  remoteReverifyMs?: number;
+} = {}) {
   const bindings: Record<string, any> = {
     [ALICE]: binding("https://pod.example/alice", ALICE),
     [CAROL]: binding("https://pod.example/carol", CAROL, true),
@@ -32,7 +37,9 @@ function harness(options: { notifier?: { notify: (event: any) => Promise<void> }
     identityRepo,
     notifier,
     logger,
-    now: () => new Date("2026-12-04T10:00:00.000Z"),
+    now: options.now ?? (() => new Date("2026-12-04T10:00:00.000Z")),
+    ...(options.remoteChecker ? { remoteChecker: options.remoteChecker } : {}),
+    ...(options.remoteReverifyMs !== undefined ? { remoteReverifyMs: options.remoteReverifyMs } : {}),
   });
   return { service, store, notifier, logger, identityRepo };
 }
@@ -274,5 +281,100 @@ describe("AtBlockRelationService", () => {
     await Promise.all([backfill, live]);
 
     expect((await service.relationship(ALICE, MALLORY)).blocking).toBe(false);
+  });
+
+  describe("blocks recorded from the network are confirmed again once old", () => {
+    const HOUR = 60 * 60_000;
+    function reverifyHarness(answer: boolean | null, reverifyMs?: number) {
+      let now = Date.parse("2026-12-04T10:00:00.000Z");
+      const remoteChecker = { blocks: vi.fn(async (_remote: string, _local: string) => answer), applyCommit: vi.fn() };
+      const h = harness({
+        remoteChecker,
+        now: () => new Date(now),
+        ...(reverifyMs !== undefined ? { remoteReverifyMs: reverifyMs } : {}),
+      });
+      return { ...h, remoteChecker, advance: (ms: number) => (now += ms) };
+    }
+    const checkedPairs = (checker: { blocks: { mock: { calls: unknown[][] } } }) => checker.blocks.mock.calls.map(([remote, local]) => `${remote}>${local}`);
+
+    it("a block whose deletion was missed is dropped once the remote repo no longer has it (and the Pod is told)", async () => {
+      const { service, store, notifier, remoteChecker, advance } = reverifyHarness(false);
+      await service.observe(block(MALLORY, "3kb1", ALICE));
+      expect((await service.relationship(ALICE, MALLORY)).blockedBy).toBe(true);
+      advance(5 * HOUR);
+      expect((await service.relationship(ALICE, MALLORY)).blockedBy).toBe(true);
+      expect(checkedPairs(remoteChecker)).not.toContain(`${MALLORY}>${ALICE}`); // young enough: not asked
+
+      advance(2 * HOUR); // 7 hours old, past the 6-hour default
+      (notifier.notify as any).mockClear();
+      expect(await service.relationship(ALICE, MALLORY)).toEqual({ blocking: false, blockedBy: false });
+      expect(remoteChecker.blocks).toHaveBeenCalledWith(MALLORY, ALICE);
+      expect(await store.isBlocking(MALLORY, ALICE)).toBe(false);
+      expect(notifier.notify).toHaveBeenCalledWith(expect.objectContaining({
+        event: "block.deleted",
+        blockerDid: MALLORY,
+        subjectDid: ALICE,
+        rkey: "3kb1",
+        subjectCanonicalAccountId: "https://pod.example/alice",
+        source: "network",
+      }));
+    });
+
+    it("fails closed: a check that cannot answer keeps the block; a confirmed one is not asked again for a while", async () => {
+      const unknown = reverifyHarness(null);
+      await unknown.service.observe(block(MALLORY, "3kb1", ALICE));
+      unknown.advance(7 * HOUR);
+      expect((await unknown.service.relationship(ALICE, MALLORY)).blockedBy).toBe(true);
+      expect(await unknown.store.isBlocking(MALLORY, ALICE)).toBe(true);
+
+      const confirmed = reverifyHarness(true);
+      await confirmed.service.observe(block(MALLORY, "3kb1", ALICE));
+      confirmed.advance(7 * HOUR);
+      expect((await confirmed.service.relationship(ALICE, MALLORY)).blockedBy).toBe(true);
+      const asked = checkedPairs(confirmed.remoteChecker).length;
+      confirmed.advance(HOUR);
+      expect((await confirmed.service.relationship(ALICE, MALLORY)).blockedBy).toBe(true);
+      expect(checkedPairs(confirmed.remoteChecker).length).toBe(asked); // confirmed an hour ago
+    });
+
+    it("a pair recorded without a confirmation time (older data) is checked at once", async () => {
+      const { service, store, remoteChecker } = reverifyHarness(false);
+      await store.put(MALLORY, "3kold", ALICE);
+      expect((await service.relationship(ALICE, MALLORY)).blockedBy).toBe(false);
+      expect(remoteChecker.blocks).toHaveBeenCalledWith(MALLORY, ALICE);
+    });
+
+    it("a block record seen on the network while the repo was read keeps the pair", async () => {
+      const { service, store, remoteChecker, advance } = reverifyHarness(false);
+      await service.observe(block(MALLORY, "3kb1", ALICE));
+      advance(7 * HOUR);
+      remoteChecker.blocks.mockImplementationOnce(async () => {
+        await service.observe(block(MALLORY, "3kb2", ALICE)); // arrives during the read
+        return false;
+      });
+      expect((await service.relationship(ALICE, MALLORY)).blockedBy).toBe(true);
+      expect(await store.isBlocking(MALLORY, ALICE)).toBe(true);
+    });
+
+    it("never expires a block made by an account hosted here", async () => {
+      const { service, remoteChecker, advance } = reverifyHarness(false);
+      await service.observe(block(ALICE, "3kmine", MALLORY, "local-repo"));
+      advance(1_000 * HOUR);
+      expect((await service.relationship(ALICE, MALLORY)).blocking).toBe(true);
+      expect(checkedPairs(remoteChecker)).not.toContain(`${ALICE}>${MALLORY}`);
+    });
+
+    it("AT_BLOCK_REMOTE_REVERIFY_MS: 6 hours by default, at least a minute, 0 turns it off", async () => {
+      expect(atBlockRemoteReverifyMs({})).toBe(6 * HOUR);
+      expect(atBlockRemoteReverifyMs({ AT_BLOCK_REMOTE_REVERIFY_MS: "7200000" })).toBe(2 * HOUR);
+      expect(atBlockRemoteReverifyMs({ AT_BLOCK_REMOTE_REVERIFY_MS: "1000" })).toBe(60_000);
+      expect(atBlockRemoteReverifyMs({ AT_BLOCK_REMOTE_REVERIFY_MS: "nonsense" })).toBe(6 * HOUR);
+      expect(atBlockRemoteReverifyMs({ AT_BLOCK_REMOTE_REVERIFY_MS: "0" })).toBe(0);
+
+      const off = reverifyHarness(false, 0);
+      await off.service.observe(block(MALLORY, "3kb1", ALICE));
+      off.advance(1_000 * HOUR);
+      expect((await off.service.relationship(ALICE, MALLORY)).blockedBy).toBe(true);
+    });
   });
 });

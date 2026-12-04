@@ -202,6 +202,7 @@ describe("RedisAtBlockRelationStore", () => {
       sadd: vi.fn(async (key: string, member: string) => { (sets.get(key) ?? sets.set(key, new Set()).get(key)!).add(member); }),
       srem: vi.fn(async (key: string, member: string) => { sets.get(key)?.delete(member); }),
       scard: vi.fn(async (key: string) => sets.get(key)?.size ?? 0),
+      smembers: vi.fn(async (key: string) => [...(sets.get(key) ?? [])]),
     };
   }
 
@@ -222,6 +223,21 @@ describe("RedisAtBlockRelationStore", () => {
       expect(await store.put("did:plc:a", "3k3", "did:plc:c")).toBe(true);
       expect(await store.isBlocking("did:plc:a", "did:plc:b")).toBe(false);
       expect(await store.isBlocking("did:plc:a", "did:plc:c")).toBe(true);
+
+      // When the network last confirmed a pair; forgotten with the pair.
+      expect(await store.verifiedAt("did:plc:a", "did:plc:c")).toBeNull();
+      await store.markVerified("did:plc:a", "did:plc:c", 1_700_000_000_000);
+      expect(await store.verifiedAt("did:plc:a", "did:plc:c")).toBe(1_700_000_000_000);
+      await store.put("did:plc:a", "3k4", "did:plc:c");
+      expect((await store.removePair("did:plc:a", "did:plc:c")).sort()).toEqual(["3k3", "3k4"]);
+      expect(await store.isBlocking("did:plc:a", "did:plc:c")).toBe(false);
+      expect(await store.verifiedAt("did:plc:a", "did:plc:c")).toBeNull();
+      expect(await store.remove("did:plc:a", "3k3")).toBeNull();
+      expect(await store.removePair("did:plc:a", "did:plc:c")).toEqual([]);
+      await store.put("did:plc:a", "3k5", "did:plc:d");
+      await store.markVerified("did:plc:a", "did:plc:d", 1);
+      await store.remove("did:plc:a", "3k5");
+      expect(await store.verifiedAt("did:plc:a", "did:plc:d")).toBeNull();
     }
   });
 });
