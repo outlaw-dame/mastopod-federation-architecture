@@ -73,6 +73,9 @@ compose exec -T friendica-db /bin/sh -lc \
 # print receiver, signature and worker decisions when the fixture fails.
 compose exec -T friendica-app sh -c \
   'touch /var/www/html/friendica.log && chown www-data:www-data /var/www/html/friendica.log'
+# The installer stores system.debugging=false in the database, which the web
+# requests (where inbox handling happens) read instead of the environment.
+compose exec -T -u www-data friendica-app php bin/console.php config system debugging 1
 
 compose up -d friendica-worker
 echo "Bootstrapped Friendica federation target ${USERNAME}"
