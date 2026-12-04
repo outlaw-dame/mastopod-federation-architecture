@@ -185,4 +185,40 @@ describe("InboundWorker: same activity delivered to several local inboxes", () =
     expect(forwardedPaths(bridge)).toEqual(["/users/alice/inbox", "/users/bob/inbox"]);
     expect(redpanda.publishToStream2).toHaveBeenCalledTimes(1);
   });
+
+  it("publishes one semantic boost once even when each inbox gets it under a different activity id", async () => {
+    const { worker, bridge, redpanda } = makeWorker();
+    const boost = (id: string) => ({
+      "@context": "https://www.w3.org/ns/activitystreams",
+      id,
+      type: "Announce",
+      actor: REMOTE_ACTOR,
+      to: [PUBLIC],
+      cc: [`${REMOTE_ACTOR}/followers`],
+      object: "https://elsewhere.example/notes/10",
+    });
+
+    await worker.runEnvelope("m1", makeEnvelope(boost("https://remote.example/activities/6a"), "/users/alice/inbox"));
+    await worker.runEnvelope("m2", makeEnvelope(boost("https://remote.example/activities/6b"), "/users/bob/inbox"));
+
+    expect(forwardedPaths(bridge)).toEqual(["/users/alice/inbox", "/users/bob/inbox"]);
+    expect(redpanda.publishToStream2).toHaveBeenCalledTimes(1);
+  });
+
+  it("publishes a different boost of the same actor separately", async () => {
+    const { worker, redpanda } = makeWorker();
+    const boost = (id: string, object: string) => ({
+      "@context": "https://www.w3.org/ns/activitystreams",
+      id,
+      type: "Announce",
+      actor: REMOTE_ACTOR,
+      to: [PUBLIC],
+      object,
+    });
+
+    await worker.runEnvelope("m1", makeEnvelope(boost("https://remote.example/activities/7a", "https://elsewhere.example/notes/11"), "/users/alice/inbox"));
+    await worker.runEnvelope("m2", makeEnvelope(boost("https://remote.example/activities/7b", "https://elsewhere.example/notes/12"), "/users/alice/inbox"));
+
+    expect(redpanda.publishToStream2).toHaveBeenCalledTimes(2);
+  });
 });

@@ -558,7 +558,26 @@ jobs:
             akkoma) docker compose -f "${COMPOSE_FILE}" --profile akkoma logs --no-color akkoma-app 2>/dev/null || true ;;
             pixelfed) docker compose -f "${COMPOSE_FILE}" -f "${PIXELFED_OVERLAY}" logs --no-color pixelfed-app pixelfed-horizon 2>/dev/null || true ;;
             misskey) docker compose -f "${COMPOSE_FILE}" -f "${MISSKEY_OVERLAY}" logs --no-color misskey-app misskey-db 2>/dev/null || true ;;
-            friendica) docker compose -f "${COMPOSE_FILE}" -f "${FRIENDICA_OVERLAY}" logs --no-color friendica-app friendica-worker 2>/dev/null || true ;;
+            friendica)
+              docker compose -f "${COMPOSE_FILE}" -f "${FRIENDICA_OVERLAY}" logs --no-color friendica-app friendica-worker 2>/dev/null || true
+              # Friendica logs receiver, signature and worker decisions to its own
+              # file, not to container stdout.
+              echo "::group::friendica log files"
+              docker compose -f "${COMPOSE_FILE}" -f "${FRIENDICA_OVERLAY}" exec -T friendica-app \
+                sh -c 'ls -la /var/www/html /var/www/html/log 2>&1 | head -60; for f in /var/www/html/friendica.log /var/www/html/log/friendica.log; do echo "== $f"; tail -n 3000 "$f" 2>&1; done' 2>&1 || true
+              echo "::endgroup::"
+              # What Friendica stored about the inbound Follow, whatever its log says.
+              echo "::group::friendica database state"
+              docker compose -f "${COMPOSE_FILE}" -f "${FRIENDICA_OVERLAY}" exec -T friendica-db /bin/sh -lc \
+                'MYSQL_PWD="$MARIADB_PASSWORD" mariadb --table --force -u friendica friendica -e "
+                  select cat, k, v from config where cat in (\"system\") and k in (\"debugging\",\"logfile\",\"loglevel\",\"logger_config\");
+                  select * from \`inbox-entry\` order by id desc limit 20;
+                  select * from \`inbox-status\` limit 20;
+                  select id, command, left(parameter, 400) as parameter, priority, created, executed, done, retrial from workerqueue order by id desc limit 60;
+                  select url, inbox, type, updated, failed from apcontact limit 20;
+                  select id, uid, url, network, rel, pending, blocked, failed from contact limit 20;"' 2>&1 || true
+              echo "::endgroup::"
+              ;;
             castopod)
               docker compose -f "${COMPOSE_FILE}" -f "${CASTOPOD_OVERLAY}" logs --no-color castopod-app castopod-db 2>/dev/null || true
               # TEMP_DEBUG_REMOVE_BEFORE_MERGE: `docker compose logs` only

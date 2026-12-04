@@ -1,5 +1,5 @@
 import { EntrywayError } from "./errors.js";
-import { readBoundedJson } from "./readBoundedJson.js";
+import { discardResponseBody, readBoundedJson } from "./readBoundedJson.js";
 import { buildProviderIdempotencyKey } from "./providerIdempotency.js";
 import {
   isRetryableHttpStatus,
@@ -121,6 +121,10 @@ export class ActivityPodsAppBootstrapClient implements EntrywayAppBootstrapper {
             }
             return body as Record<string, unknown>;
           }
+
+          // Error and redirect bodies are never read; cancel them so the
+          // connection does not outlive the abort timer.
+          discardResponseBody(response);
 
           // A provider HTTP 428 means the user must authorize the app via
           // native Solid SAI. No upstream response bytes or redirect locations

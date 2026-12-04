@@ -38,8 +38,6 @@ export interface AtSessionContext {
 
   /**
    * Local sidecar token identifier (JWT jti).
-   * Used to correlate a local session with encrypted upstream session
-   * material for external-PDS proxy mode.
    */
   tokenId?: string;
 

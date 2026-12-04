@@ -104,13 +104,19 @@ export class AtIngressRuntime {
   }
 
   public async stop(): Promise<void> {
-    for (const sourceId of Array.from(this.startedSourceIds)) {
-      try {
-        await this.options.firehoseConsumer.stop(sourceId);
-      } finally {
-        this.startedSourceIds.delete(sourceId);
-      }
-    }
+    // Stop every source at once. Each source terminates its socket as soon as
+    // its stop() is called, so a slow checkpoint flush or lease release on one
+    // source (for example during a Redis outage) cannot keep another source
+    // ingesting while it waits its turn.
+    const sourceStops = await Promise.allSettled(
+      Array.from(this.startedSourceIds, async (sourceId) => {
+        try {
+          await this.options.firehoseConsumer.stop(sourceId);
+        } finally {
+          this.startedSourceIds.delete(sourceId);
+        }
+      }),
+    );
 
     if (this.consumer) {
       try {
@@ -125,6 +131,10 @@ export class AtIngressRuntime {
     }
 
     this.started = false;
+    const failure = sourceStops.find(
+      (result): result is PromiseRejectedResult => result.status === "rejected",
+    );
+    if (failure) throw failure.reason;
   }
 
   public async handleRawEnvelope(event: unknown): Promise<boolean> {

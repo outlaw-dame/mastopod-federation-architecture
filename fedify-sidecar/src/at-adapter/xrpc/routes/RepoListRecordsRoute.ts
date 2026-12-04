@@ -16,8 +16,7 @@ import { HandleResolutionReader } from '../../identity/HandleResolutionReader.js
 import { XrpcErrors } from '../middleware/XrpcErrorMapper.js';
 import { RepoRevLookup, withRepoRevHeader } from '../middleware/AtRepoRevHeader.js';
 import type { IdentityBindingRepository } from '../../../core-domain/identity/IdentityBindingRepository.js';
-import type { ExternalReadGateway } from '../../external/ExternalReadGateway.js';
-import { isExternalAtprotoBinding } from '../../external/ExternalAccountMode.js';
+import { isExternalAtprotoBinding } from '../../identity/ExternalAccountMode.js';
 
 const NSID_RE = /^[a-zA-Z][a-zA-Z0-9-]*(\.[a-zA-Z][a-zA-Z0-9-]*){1,}$/;
 const CURSOR_RE = /^[a-zA-Z0-9_-]{1,512}$/;
@@ -30,8 +29,7 @@ export class RepoListRecordsRoute {
     private readonly recordReader: AtRecordReader,
     private readonly handleResolver: HandleResolutionReader,
     private readonly revLookup: RepoRevLookup,
-    private readonly identityRepo?: IdentityBindingRepository,
-    private readonly externalReadGateway?: ExternalReadGateway
+    private readonly identityRepo?: IdentityBindingRepository
   ) {}
 
   async handle(
@@ -72,26 +70,11 @@ export class RepoListRecordsRoute {
       ? await this.identityRepo.getByAtprotoDid(resolved.did)
       : null;
 
+    // A binding that still points at an outside PDS (a retired "linked"
+    // account not yet detached) is not hosted here: answer exactly as for any
+    // repo this server does not host.
     if (isExternalAtprotoBinding(binding)) {
-      if (!binding?.atprotoPdsEndpoint || !this.externalReadGateway) {
-        throw XrpcErrors.repoNotFound(resolved.did);
-      }
-
-      const external = await this.externalReadGateway.listRecords(
-        binding.atprotoPdsEndpoint,
-        {
-          repo: resolved.handle ?? resolved.did,
-          collection: trimmedCollection,
-          limit: safeLimit,
-          cursor: cursor || undefined,
-          reverse: reverse === true,
-        }
-      );
-
-      return {
-        headers: externalRepoHeaders(external.headers),
-        body: external.body,
-      };
+      throw XrpcErrors.repoNotFound(resolved.did);
     }
 
     // 5. Fetch records.
@@ -118,15 +101,4 @@ export class RepoListRecordsRoute {
       }
     };
   }
-}
-
-function externalRepoHeaders(headers: Headers): Record<string, string> {
-  const responseHeaders: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-  const repoRev = headers.get('atproto-repo-rev');
-  if (repoRev) {
-    responseHeaders['Atproto-Repo-Rev'] = repoRev;
-  }
-  return responseHeaders;
 }

@@ -140,7 +140,7 @@ PostgREST is an **evaluation candidate**, not part of the activated runtime or a
   - ActivityPub signing key
   - ATProto commit-signing key
   - ATProto rotation key
-- External PDS mode is supported, but it must fail closed in managed-only code paths.
+- Linking an account hosted on an outside PDS is retired: accounts are created in the pod or migrated in. A binding still marked external fails closed everywhere (writes refused, repo reads answer as not hosted here).
 
 ## Invariants
 

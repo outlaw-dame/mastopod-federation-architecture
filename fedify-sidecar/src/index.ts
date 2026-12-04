@@ -18,6 +18,9 @@ process.env["KAFKAJS_NO_PARTITIONER_WARNING"] ??= "1";
 
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { Redis } from "ioredis";
+import { RemoteFetchService } from "./remote-fetch/RemoteFetchService.js";
+import { registerRemoteFetchRoute } from "./remote-fetch/routes.js";
+import { evaluateActivityPubSubjectPolicy } from "./mrf/ActivityPubSubjectPolicy.js";
 import {
   RedisStreamsQueue,
   createDefaultConfig as createQueueConfig,
@@ -111,6 +114,9 @@ import {
   requireVerifiedExternalTopicGovernance,
 } from "./at-adapter/ingress/AtExternalIngestionPolicy.js";
 import { RedisExternalAtModeGate } from "./at-adapter/ingress/RedisExternalAtModeGate.js";
+import { isExternalAtprotoBinding } from "./at-adapter/identity/ExternalAccountMode.js";
+import { XrpcErrors } from "./at-adapter/xrpc/middleware/XrpcErrorMapper.js";
+import { ExternalAtIngestionFence } from "./at-adapter/ingress/ExternalAtIngestionFence.js";
 import { DefaultAtRepoDiffBuilder } from "./at-adapter/repo/AtRepoDiffBuilder.js";
 // AT adapter — auth / session
 import { DefaultAtSessionTokenService } from "./at-adapter/auth/DefaultAtSessionTokenService.js";
@@ -119,10 +125,6 @@ import { DefaultAtSessionService } from "./at-adapter/auth/DefaultAtSessionServi
 import { RedisSessionFamilyStateStore } from "./at-adapter/auth/SessionFamilyStateStore.js";
 import { createHttpAtPasswordVerifier } from "./at-adapter/auth/HttpAtPasswordVerifier.js";
 import { LocalAtPasswordVerifier } from "./at-adapter/auth/LocalAtPasswordVerifier.js";
-import { ExternalPdsClient } from "./at-adapter/external/ExternalPdsClient.js";
-import { RedisExternalAtSessionStore } from "./at-adapter/external/ExternalAtSessionStore.js";
-import { ExternalWriteGateway } from "./at-adapter/external/ExternalWriteGateway.js";
-import { ExternalReadGateway } from "./at-adapter/external/ExternalReadGateway.js";
 import { createAtBlobStoreFromEnv, MediaPipelineAtBlobStore } from "./at-adapter/blob/AtBlobStore.js";
 import { DefaultBlobReferenceMapper } from "./at-adapter/blob/BlobReferenceMapper.js";
 import { DefaultAtBlobUploadService } from "./at-adapter/blob/AtBlobUploadService.js";
@@ -684,10 +686,6 @@ const config = {
 
   identityWarmIntervalMs: Number.parseInt(process.env["IDENTITY_WARM_INTERVAL_MS"] || "30000", 10),
   identityWarmBatchLimit: Number.parseInt(process.env["IDENTITY_WARM_BATCH_LIMIT"] || "100", 10),
-  externalAtSessionTtlSeconds: Number.parseInt(
-    process.env["EXTERNAL_AT_SESSION_TTL_SECONDS"] || `${60 * 60 * 12}`,
-    10
-  ),
   externalPdsTimeoutMs: Number.parseInt(process.env["EXTERNAL_PDS_TIMEOUT_MS"] || "8000", 10),
   externalPdsMaxAttempts: Number.parseInt(process.env["EXTERNAL_PDS_MAX_ATTEMPTS"] || "5", 10),
   didDocCacheTtlSeconds: Number.parseInt(process.env["DID_DOC_CACHE_TTL_SECONDS"] || "300", 10),
@@ -807,6 +805,11 @@ let atprotoReportForwardingService: AtprotoReportForwardingService | null = null
 let canonicalAtprotoReportForwarder: CanonicalAtprotoReportForwarder | null = null;
 let apRelaySubscriptionService: ApRelaySubscriptionService | null = null;
 let atJetstreamService: AtJetstreamService | null = null;
+// Stops Jetstream and verified Sync intake synchronously when the fleet-mode
+// authority is lost, before graceful shutdown awaits unrelated teardown.
+const externalAtIngestionFence = new ExternalAtIngestionFence({
+  error: (message, meta) => logger.error(meta ?? {}, message),
+});
 let streamSubscriptionService: DurableStreamSubscriptionService | null = null;
 let feedStreamKafkaConsumer: FeedStreamKafkaConsumer | null = null;
 let unifiedFeedBridge: UnifiedFeedBridge | null = null;
@@ -1024,9 +1027,6 @@ async function main() {
     }
     if (!process.env["ACTIVITYPODS_TOKEN"]) {
       throw new Error("ENABLE_XRPC_SERVER requires ACTIVITYPODS_TOKEN when AT_LOCAL_FIXTURE is false");
-    }
-    if (!process.env["EXTERNAL_AT_SESSION_KEY_HEX"]) {
-      throw new Error("ENABLE_XRPC_SERVER requires EXTERNAL_AT_SESSION_KEY_HEX when AT_LOCAL_FIXTURE is false");
     }
   }
 
@@ -2713,6 +2713,57 @@ async function main() {
       });
     });
 
+    // Remote reads for ActivityPods: the pod's dereferences of remote actors,
+    // objects and collections (and its /proxy endpoint) come through here, so
+    // they get the egress policy, blocks, subject rules and rate limits.
+    if (config.sidecarToken) {
+      const remoteFetchQueue = queue;
+      const remoteFetchRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+      remoteFetchRedis.on("error", (err: Error) =>
+        logger.error("Remote fetch cache Redis error", { error: err.message }),
+      );
+      const remoteFetchPerDomainPerMinute = Math.max(1, Number(process.env["REMOTE_FETCH_PER_DOMAIN_PER_MINUTE"] ?? 300) || 300);
+      const remoteFetchService = new RemoteFetchService({
+        sign: async (actorUri, url) => {
+          const result = await signingClient.signOne({ actorUri, method: "GET", targetUrl: url });
+          return result.ok ? { date: result.signedHeaders.date, signature: result.signedHeaders.signature } : null;
+        },
+        isDomainBlocked: (domain) => remoteFetchQueue.isDomainBlocked(domain),
+        // Its own counter: heavy reading must not use up delivery's per-domain budget.
+        checkDomainRateLimit: (domain) => remoteFetchQueue.checkDomainRateLimit(`fetch:${domain}`, remoteFetchPerDomainPerMinute, 60),
+        subjectPolicy: async ({ url, actorUri, originHost }) => {
+          const decision = await evaluateActivityPubSubjectPolicy(mrfAdminStore, {
+            activityId: url,
+            actorUri,
+            actorWebId: actorUri,
+            originHost,
+          });
+          return decision?.appliedAction ?? "accept";
+        },
+        cache: {
+          get: (key) => remoteFetchRedis.get(key),
+          set: async (key, value, ttlSeconds) => {
+            await remoteFetchRedis.set(key, value, "EX", ttlSeconds);
+          },
+        },
+        instanceActorUri: config.apRelayLocalActorUri || `https://${config.domain}/users/relay`,
+        userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
+        maxBytes: Math.max(1024, Number(process.env["REMOTE_FETCH_MAX_BYTES"] ?? 1024 * 1024) || 1024 * 1024),
+        timeoutMs: Math.max(1000, Number(process.env["REMOTE_FETCH_TIMEOUT_MS"] ?? 10_000) || 10_000),
+      });
+      const localActorOrigins = (process.env["REMOTE_FETCH_LOCAL_ACTOR_ORIGINS"] ?? "")
+        .split(",")
+        .map((value) => value.trim())
+        .filter(Boolean);
+      registerRemoteFetchRoute(app, {
+        service: remoteFetchService,
+        token: config.sidecarToken,
+        localActorOrigins: localActorOrigins.length > 0
+          ? localActorOrigins
+          : [process.env["ACTIVITYPODS_URL"] ?? "http://localhost:3000", `https://${config.domain}`],
+      });
+    }
+
     // Outbound webhook — receives delivery work from ActivityPods
     app.post("/webhook/outbox", async (request, reply) => {
       const requestStartedAt = Date.now();
@@ -2981,6 +3032,10 @@ async function main() {
           externalAtModeGate = new RedisExternalAtModeGate(atRedis);
           await externalAtModeGate.start(externalAtIngestionSource, () => {
             logger.error("External AT ingestion mode authority was lost");
+            // The marker is no longer renewed and expires by TTL. Stop
+            // external intake now; graceful shutdown may stall on other
+            // services well past that TTL.
+            externalAtIngestionFence.fence();
             void shutdown("external-ingestion-mode-lost");
           });
           logger.info("External AT ingestion mode admitted", {
@@ -3053,21 +3108,6 @@ async function main() {
         let passwordVerifierForSession: any = undefined;
         let oauthTokenVerifier: OAuthAccessTokenVerifier | undefined = undefined;
         let identityBindingSyncService: HttpIdentityBindingSyncService | undefined = undefined;
-        const externalPdsClient = new ExternalPdsClient({
-          timeoutMs: config.externalPdsTimeoutMs,
-          maxAttempts: config.externalPdsMaxAttempts,
-        });
-        const externalAtSessionStore = new RedisExternalAtSessionStore(
-          atRedis,
-          process.env["EXTERNAL_AT_SESSION_KEY_HEX"] ?? "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          config.externalAtSessionTtlSeconds,
-        );
-        const externalWriteGateway = new ExternalWriteGateway(
-          externalPdsClient,
-          externalAtSessionStore,
-          process.env["AT_OAUTH_CLIENT_ID"] ?? config.atOauthIssuer.replace(/\/$/, '') + '/oauth/atproto-sidecar.client.json',
-        );
-        const externalReadGateway = new ExternalReadGateway(externalPdsClient);
         if (sessionEndpointEnabled) {
           const sessionFamilyStateStore = new RedisSessionFamilyStateStore(atRedis);
           const tokenService    = new DefaultAtSessionTokenService({
@@ -3110,8 +3150,6 @@ async function main() {
             accountResolver,
             passwordVerifier,
             tokenService,
-            externalPdsClient,
-            externalAtSessionStore,
           );
         }
 
@@ -3206,7 +3244,7 @@ async function main() {
         blobSweepTimer.unref();
         feedAtMediaResolvers.localBlobUrl = async (did: string, cid: string) => {
           const binding = await identityRepo?.getByAtprotoDid(did);
-          if (!binding || binding.atprotoSource === "external") return null;
+          if (!binding || isExternalAtprotoBinding(binding)) return null;
           if ((await blobLifecycle.access(did, cid)) !== "ok") return null;
           const meta = await blobStore.getBlobMetadata(did, cid);
           const cdnUrl = meta && blobStore.publicUrl ? await blobStore.publicUrl(cid, meta.mimeType) : null;
@@ -3620,9 +3658,9 @@ async function main() {
             return;
           }
 
-          const isExternal = binding.atprotoManaged === false || binding.atprotoSource === 'external';
-          if (isExternal) {
-            reply.status(403).send({ error: 'External accounts require delegated credentials' });
+          if (isExternalAtprotoBinding(binding)) {
+            // Linked outside accounts are retired; never mint for them.
+            reply.status(403).send({ error: 'Linked accounts are no longer supported; migrate the account into this server' });
             return;
           }
 
@@ -3651,7 +3689,13 @@ async function main() {
           carExporter,
           blobStore,
           blobLifecycle,
-          accountStatus: async (did: string) => (await identityRepo?.getByAtprotoDid(did))?.status ?? null,
+          accountStatus: async (did: string) => {
+            const binding = await identityRepo?.getByAtprotoDid(did);
+            // A binding still pointing at an outside PDS (retired linking, not yet
+            // detached) is not hosted here: answer as for any unknown repo.
+            if (binding && isExternalAtprotoBinding(binding)) throw XrpcErrors.repoNotFound(did);
+            return binding?.status ?? null;
+          },
           uploadBlobMaxBytes: Number(process.env["AT_BLOB_UPLOAD_MAX_BYTES"]) || 100 * 1024 * 1024,
           rejectLocationMetadata: process.env["AT_BLOB_REJECT_LOCATION_METADATA"] !== "false",
           handleResolutionReader,
@@ -3667,8 +3711,6 @@ async function main() {
           accountResolver: accountResolverForSession,
           passwordVerifier: passwordVerifierForSession,
           writeGateway,
-          externalWriteGateway,
-          externalReadGateway,
         });
 
         registerAtXrpcRoutes(app, {
@@ -3718,7 +3760,7 @@ async function main() {
               pipelineToken: process.env["MEDIA_PIPELINE_BLOB_TOKEN"] || undefined,
               setLocalBlobTakedown: async (did: string, cid: string, ref: string | null) => {
                 const binding = await identityRepo?.getByAtprotoDid(did);
-                if (!binding || binding.atprotoSource === "external") return false;
+                if (!binding || isExternalAtprotoBinding(binding)) return false;
                 await blobLifecycle.setTakedown(did, cid, ref);
                 return true;
               },
@@ -3867,19 +3909,24 @@ async function main() {
                 });
 
                 requireVerifiedExternalFirehoseReady(externalIngressBootstrap);
-                if (externalIngressBootstrap.kind === "ready") {
+                if (externalIngressBootstrap.kind === "ready" && externalAtIngestionFence.isFenced) {
+                  logger.warn("External AT firehose intake not started: ingestion mode authority was lost");
+                } else if (externalIngressBootstrap.kind === "ready") {
                   await externalIngressBootstrap.runtime.start();
                   atExternalFirehoseRuntime = externalIngressBootstrap.runtime;
-
-                  logger.info(
-                    {
-                      enableAtExternalFirehose: true,
-                      sourceCount: externalIngressBootstrap.sources.length,
-                      rawTopic: config.atExternalFirehoseRawTopic,
-                      consumerGroupId: config.atExternalFirehoseConsumerGroupId,
-                    },
-                    "External AT firehose intake started",
-                  );
+                  if (!externalAtIngestionFence.registerSyncIntake(atExternalFirehoseRuntime)) {
+                    logger.warn("External AT firehose intake stopped: ingestion mode authority was lost during startup");
+                  } else {
+                    logger.info(
+                      {
+                        enableAtExternalFirehose: true,
+                        sourceCount: externalIngressBootstrap.sources.length,
+                        rawTopic: config.atExternalFirehoseRawTopic,
+                        consumerGroupId: config.atExternalFirehoseConsumerGroupId,
+                      },
+                      "External AT firehose intake started",
+                    );
+                  }
                 } else {
                   logger.warn(
                     {
@@ -3945,13 +3992,17 @@ async function main() {
                 logger.info("Jetstream maxEvents reached — initiating graceful shutdown");
                 process.emit("SIGTERM");
               });
-              atJetstreamService.start();
+              if (externalAtIngestionFence.registerJetstream(atJetstreamService)) {
+                atJetstreamService.start();
 
-              logger.info("AT Jetstream intake started", {
-                endpoint: safeJetstreamEndpointLabel(config.atJetstreamUrl),
-                publishTopic: config.atJetstreamPublishTopic,
-                maxEvents: config.atJetstreamMaxEvents ?? null,
-              });
+                logger.info("AT Jetstream intake started", {
+                  endpoint: safeJetstreamEndpointLabel(config.atJetstreamUrl),
+                  publishTopic: config.atJetstreamPublishTopic,
+                  maxEvents: config.atJetstreamMaxEvents ?? null,
+                });
+              } else {
+                logger.warn("AT Jetstream intake not started: ingestion mode authority was lost");
+              }
             }
           },
         });
@@ -4144,7 +4195,8 @@ async function shutdown(signal: string): Promise<void> {
     }
 
     if (atExternalFirehoseRuntime) {
-      await atExternalFirehoseRuntime.stop();
+      // Shares the stop the fence may already have started on authority loss.
+      await externalAtIngestionFence.stopSyncIntake();
       atExternalFirehoseRuntime = null;
       logger.info("External AT firehose runtime stopped");
     }
