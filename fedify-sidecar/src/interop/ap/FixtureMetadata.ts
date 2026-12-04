@@ -178,12 +178,23 @@ export const FixtureMetadataSchema = z.object({
         message: "synthetic fixtures must not carry live-capture provenance fields",
       });
     }
-  } else if (!value.redaction.sourceCaptureDate || !value.redaction.sourceCaptureNote) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ["redaction"],
-      message: "live_capture/hybrid_reduced fixtures require sourceCaptureDate and sourceCaptureNote",
-    });
+  } else {
+    if (!value.redaction.sourceCaptureDate || !value.redaction.sourceCaptureNote) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["redaction"],
+        message: "live_capture/hybrid_reduced fixtures require sourceCaptureDate and sourceCaptureNote",
+      });
+    }
+    // Fail closed: a captured fixture whose response headers were not pruned
+    // must not enter the corpus, even when it says so truthfully.
+    if (value.redaction.capturedResponseHeadersRedacted !== true) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["redaction", "capturedResponseHeadersRedacted"],
+        message: "live_capture/hybrid_reduced fixtures require capturedResponseHeadersRedacted: true",
+      });
+    }
   }
 
   // --- Disposition <-> expected-outcome agreement ---

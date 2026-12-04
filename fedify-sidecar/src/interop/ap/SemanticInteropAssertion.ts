@@ -145,7 +145,13 @@ export const SemanticInteropAssertionSchema = z.object({
   }).strict(),
   direction: z.enum(["inbound", "outbound", "round_trip", "semantic_only"]),
   evidence: EvidenceSchema,
-  semantic: SemanticIdentitySchema,
+  /**
+   * ActivityPods-normalized semantic facts. Present only when JSON-LD
+   * expansion/normalization actually ran (jsonld_semantics); a lower-layer
+   * case (e.g. rejected at structure) omits it rather than passing parser
+   * output off as normalized semantics.
+   */
+  semantic: SemanticIdentitySchema.optional(),
   visibility: VisibilitySchema,
   attachments: z.array(AttachmentFactSchema).default([]),
   extensions: z.array(ExtensionFactSchema).default([]),
@@ -190,6 +196,30 @@ export const SemanticInteropAssertionSchema = z.object({
       code: z.ZodIssueCode.custom,
       path: ["evidence", "transportAuthentication"],
       message: "wire_native evidence requires native HTTP-signature verification",
+    });
+  }
+
+  // The binding runs both ways: a signature value is only meaningful at its
+  // own wire entry point, never on parser-only or persistence-probe cases.
+  if (
+    value.evidence.transportAuthentication === "fedify_http_signature" &&
+    value.evidence.entryPoint !== "wire_fedify"
+  ) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["evidence", "entryPoint"],
+      message: "Fedify HTTP-signature authentication is valid only at the wire_fedify entry point",
+    });
+  }
+
+  if (
+    value.evidence.transportAuthentication === "native_http_signature" &&
+    value.evidence.entryPoint !== "wire_native"
+  ) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["evidence", "entryPoint"],
+      message: "native HTTP-signature authentication is valid only at the wire_native entry point",
     });
   }
 
@@ -283,6 +313,14 @@ export const SemanticInteropAssertionSchema = z.object({
     });
   }
 
+  if (value.semantic !== undefined && !boundarySet.has("jsonld_semantics")) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["semantic"],
+      message: "normalized semantic facts require the jsonld_semantics boundary to execute",
+    });
+  }
+
   if (value.structuralOutcome !== "not_executed" && !boundarySet.has("activitystreams_structure")) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
@@ -297,6 +335,19 @@ export const SemanticInteropAssertionSchema = z.object({
       path: ["authorizationOutcome"],
       message: "authorization outcomes require the authority_policy boundary to execute",
     });
+  }
+
+  if (
+    (value.visibility.class !== "unknown" && value.visibility.class !== "not_applicable") ||
+    value.visibility.recipients.length > 0
+  ) {
+    if (!boundarySet.has("visibility_privacy")) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["visibility"],
+        message: "a visibility classification or recipient set requires the visibility_privacy boundary to execute",
+      });
+    }
   }
 
   if (
