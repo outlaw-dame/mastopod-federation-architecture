@@ -117,6 +117,8 @@ const MAX_SCREENED = 100;
 const AUTHOR_PROPERTY = /(^|[#:/])(attributedTo|actor)$/;
 const OBJECT_PROPERTY = /(^|[#:/])object$/;
 const ITEMS_PROPERTY = /(^|[#:/])(items|orderedItems)$/;
+/** How deep embedded collections are looked for (a post's replies' first page is 3 levels down). */
+const MAX_WALK_DEPTH = 8;
 const ACTIVITYSTREAMS_NAMESPACE = /www\.w3\.org\/ns\/activitystreams/i;
 const MAX_JSONLD_CONTEXT = 8192;
 
@@ -390,52 +392,56 @@ export class RemoteFetchService {
       }
     }
 
-    // Collection pages: drop the items that speak for a blocked account.
+    // Collection pages, wherever they sit (the document itself, an embedded
+    // `first` page, a post's embedded `replies`): drop the items that speak
+    // for a blocked account.
     let filtered = false;
-    const keepItem = async (item: unknown): Promise<boolean | "too-many"> => {
+    const keepItem = async (item: unknown): Promise<boolean> => {
       // A bare link is screened by its URL; an embedded item by its authors and its own id.
       const id = typeof item === "string" ? (/^https?:\/\//.test(item) ? item : null) : idOf(item);
       const refs = [...(typeof item === "string" ? [] : authorsOfNode(item)), ...(id ? [id] : [])];
       for (const ref of refs) {
         const verdict = await check(ref);
-        if (verdict === "too-many") return "too-many";
+        if (verdict === "too-many") throw TOO_MANY;
         if (verdict) return false;
       }
       return true;
     };
-    const filterList = async (list: unknown[]): Promise<unknown[] | "too-many"> => {
-      const kept: unknown[] = [];
-      for (const item of list) {
-        const keep = await keepItem(item);
-        if (keep === "too-many") return "too-many";
-        if (keep) kept.push(item);
-        else filtered = true;
+    const filterItems = async (value: unknown): Promise<unknown> => {
+      if (Array.isArray(value)) {
+        const kept: unknown[] = [];
+        for (const item of value) {
+          // Expanded JSON-LD wraps an ordered list as [{ "@list": [...] }].
+          if (isListObject(item)) kept.push(await filterItems(item));
+          else if (await keepItem(item)) kept.push(item);
+          else filtered = true;
+        }
+        return kept;
       }
-      return kept;
+      if (isListObject(value)) return { ...value, "@list": await filterItems(value["@list"]) };
+      if (value === undefined || value === null) return value;
+      if (await keepItem(value)) return value;
+      filtered = true;
+      return [];
+    };
+    const walk = async (value: unknown, depth: number): Promise<void> => {
+      if (depth > MAX_WALK_DEPTH || !value || typeof value !== "object") return;
+      if (Array.isArray(value)) {
+        for (const entry of value) await walk(entry, depth + 1);
+        return;
+      }
+      const record = value as Record<string, unknown>;
+      for (const key of Object.keys(record)) {
+        if (ITEMS_PROPERTY.test(key)) record[key] = await filterItems(record[key]);
+        await walk(record[key], depth + 1);
+      }
     };
     const body = structuredCloneSafe(result.body);
-    for (const node of graphNodesOf(body) ?? [body]) {
-      if (!node || typeof node !== "object" || Array.isArray(node)) continue;
-      const record = node as Record<string, unknown>;
-      for (const key of Object.keys(record).filter((name) => ITEMS_PROPERTY.test(name))) {
-        const value = record[key];
-        if (Array.isArray(value)) {
-          const kept = await filterList(value);
-          if (kept === "too-many") return tooMany;
-          record[key] = kept;
-        } else if (value && typeof value === "object" && Array.isArray((value as Record<string, unknown>)["@list"])) {
-          const kept = await filterList((value as Record<string, unknown>)["@list"] as unknown[]);
-          if (kept === "too-many") return tooMany;
-          record[key] = { ...(value as Record<string, unknown>), "@list": kept };
-        } else if (value !== undefined && value !== null) {
-          const keep = await keepItem(value);
-          if (keep === "too-many") return tooMany;
-          if (!keep) {
-            filtered = true;
-            record[key] = [];
-          }
-        }
-      }
+    try {
+      await walk(body, 0);
+    } catch (error) {
+      if (error === TOO_MANY) return tooMany;
+      throw error;
     }
     return filtered ? { ...result, body } : result;
   }
@@ -505,6 +511,12 @@ function authorsOfNode(node: unknown): string[] {
     }
   }
   return [...authors];
+}
+
+const TOO_MANY = Symbol("too-many");
+
+function isListObject(value: unknown): value is Record<string, unknown> & { "@list": unknown[] } {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value) && Array.isArray((value as Record<string, unknown>)["@list"]);
 }
 
 function structuredCloneSafe<T>(value: T): T {

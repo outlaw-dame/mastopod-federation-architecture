@@ -291,6 +291,47 @@ describe("RemoteFetchService hardening", () => {
     );
     const expanded = await svc.fetch({ url: `${base}/expanded-page` });
     expect((expanded as { body: Array<Record<string, { "@list": unknown[] }>> }).body[0]!["https://www.w3.org/ns/activitystreams#orderedItems"]!["@list"]).toEqual([]);
+
+    // Standard expanded form: the list sits in an array, [{ "@list": [...] }].
+    routes.set(
+      "/expanded-page-2",
+      json(
+        [
+          {
+            "@id": `${base}/expanded-page-2`,
+            "https://www.w3.org/ns/activitystreams#orderedItems": [
+              { "@list": [{ "@id": `${base}/notes/y`, "https://www.w3.org/ns/activitystreams#attributedTo": [{ "@id": suspended }] }] },
+            ],
+          },
+        ],
+        "application/ld+json",
+      ),
+    );
+    const expanded2 = await svc.fetch({ url: `${base}/expanded-page-2` });
+    expect((expanded2 as { body: Array<Record<string, Array<{ "@list": unknown[] }>>> }).body[0]!["https://www.w3.org/ns/activitystreams#orderedItems"]![0]!["@list"]).toEqual([]);
+
+    // A collection whose first page is embedded, and a post whose replies are embedded.
+    routes.set(
+      "/outbox",
+      json({
+        id: `${base}/outbox`,
+        type: "OrderedCollection",
+        first: { type: "OrderedCollectionPage", orderedItems: [{ id: `${base}/notes/b`, type: "Note", attributedTo: suspended }] },
+      }),
+    );
+    const outbox = await svc.fetch({ url: `${base}/outbox` });
+    expect((outbox as { body: { first: { orderedItems: unknown[] } } }).body.first.orderedItems).toEqual([]);
+    routes.set(
+      "/notes/with-replies",
+      json({
+        id: `${base}/notes/with-replies`,
+        type: "Note",
+        attributedTo: `${base}/users/erin`,
+        replies: { type: "Collection", first: { type: "CollectionPage", items: [{ id: `${base}/notes/r`, attributedTo: suspended }, `${base}/notes/r2`] } },
+      }),
+    );
+    const note = await svc.fetch({ url: `${base}/notes/with-replies` });
+    expect((note as { body: { replies: { first: { items: unknown[] } } } }).body.replies.first.items).toEqual([`${base}/notes/r2`]);
   });
 
   it("refuses ActivityStreams content as RDF text, since its authors can only be screened as JSON", async () => {
