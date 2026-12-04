@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bearerTokenMatches } from "./bearer-token.js";
+import { bearerTokenMatches } from "../bearer-token.js";
 
 describe("bearerTokenMatches", () => {
   const token = "a".repeat(48);
