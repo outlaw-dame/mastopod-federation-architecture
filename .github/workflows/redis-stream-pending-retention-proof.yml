@@ -11,6 +11,8 @@ on:
       - 'fedify-sidecar/src/queue/**'
       - 'fedify-sidecar/package.json'
       - 'fedify-sidecar/package-lock.json'
+      - 'media-pipeline-sidecar/src/queue/**'
+      - 'media-pipeline-sidecar/scripts/proofStreamRetention.ts'
 
 permissions:
   contents: read
@@ -102,9 +104,13 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: fedify-sidecar/package-lock.json
+          cache-dependency-path: |
+            fedify-sidecar/package-lock.json
+            media-pipeline-sidecar/package-lock.json
       - name: Install pinned dependencies
-        run: npm ci --prefix fedify-sidecar
+        run: |
+          npm ci --prefix fedify-sidecar
+          npm ci --prefix media-pipeline-sidecar
       - name: Prove pending and unread work survives with bounded memory
         working-directory: fedify-sidecar
         env:
@@ -118,6 +124,14 @@ jobs:
         env:
           REDIS_URL: redis://127.0.0.1:6379
         run: npm exec -- tsx scripts/proof-outbox-intent-delay-scheduler.ts
+      - name: Typecheck media pipeline queue changes
+        working-directory: media-pipeline-sidecar
+        run: npm run typecheck
+      - name: Prove media queue admission, delete-on-ack and atomic retry promotion
+        working-directory: media-pipeline-sidecar
+        env:
+          REDIS_URL: redis://127.0.0.1:6379
+        run: npx tsx scripts/proofStreamRetention.ts
       - name: Upload evidence
         if: always()
         uses: actions/upload-artifact@v4
