@@ -6,6 +6,8 @@ import { buildCanonicalIntentId } from "../../idempotency/CanonicalIntentIdBuild
 import type { TranslationContext } from "../../ports/ProtocolBridgePorts.js";
 import type { ProtocolTranslator } from "../../registry/TranslatorRegistry.js";
 import { htmlToCanonicalBlocks } from "../../text/HtmlToCanonicalBlocks.js";
+import { canonicalBlocksToHtml } from "../../text/CanonicalBlocksToHtml.js";
+import type { CanonicalWarning } from "../../canonical/CanonicalWarnings.js";
 import { renderMarkdownToHtml } from "../../../utils/markdown.js";
 import { fetchOpenGraph } from "../../../utils/opengraph.js";
 import {
@@ -14,15 +16,75 @@ import {
   parseActivityPodsCustomEmojiField,
 } from "../../../at-adapter/lexicon/ActivityPodsEmojiLexicon.js";
 
-const recordSchema = z.object({
+// Existing persisted bridge records used a draft, Markdown-based shape.
+// Native Standard.site textContent is plaintext, never Markdown or HTML.
+const legacyRecordSchema = z.object({
   $type: z.literal("site.standard.document"),
+  site: z.never().optional(),
+  textContent: z.never().optional(),
   title: z.string().optional().nullable(),
   summary: z.string().optional().nullable(),
   text: z.string().max(100_000),
   publishedAt: z.string().optional(),
   url: z.string().url().optional().nullable(),
   [ACTIVITYPODS_CUSTOM_EMOJIS_FIELD]: activityPodsEmbeddedCustomEmojiFieldSchema.optional(),
-});
+}).transform(record => ({ ...record, standard: false as const, omitted: false }));
+
+const publicationRef = /^at:\/\/did:[a-z0-9]+:[A-Za-z0-9.:%_-]+\/site\.standard\.publication\/[A-Za-z0-9._~:-]{1,512}$/u;
+
+function publicationUrl(site: string, path?: string): string | null {
+  if (publicationRef.test(site)) return null; // resolve only through a verified publication adapter
+  try {
+    const base = new URL(site);
+    if (base.protocol !== "https:" || base.username || base.password || base.search || base.hash ||
+        /[\u0000-\u0020\u007f\\]/u.test(site)) return null;
+    if (path !== undefined && (!path.startsWith("/") || path.startsWith("//") ||
+        /[\u0000-\u0020\u007f\\]/u.test(path))) return null;
+    const target = new URL(base.href.replace(/\/+$/u, "") + (path ?? ""));
+    if (target.origin !== base.origin || target.username || target.password) return null;
+    return target.href;
+  } catch { return null; }
+}
+
+const standardRecordSchema = z.object({
+  $type: z.literal("site.standard.document"),
+  site: z.string().min(1).max(4096),
+  path: z.string().max(8192).optional(),
+  title: z.string().max(5000),
+  description: z.string().max(30000).optional(),
+  textContent: z.string().max(100_000).optional(),
+  publishedAt: z.string().datetime({ offset: true }),
+  // Until canonical label handling is verified, do not introduce a new
+  // unlabeled public projection for explicitly labeled native documents.
+  labels: z.never().optional(),
+  content: z.unknown().optional(),
+  coverImage: z.unknown().optional(),
+  tags: z.unknown().optional(),
+  bskyPostRef: z.unknown().optional(),
+  links: z.unknown().optional(),
+  contributors: z.unknown().optional(),
+  updatedAt: z.unknown().optional(),
+  [ACTIVITYPODS_CUSTOM_EMOJIS_FIELD]: activityPodsEmbeddedCustomEmojiFieldSchema.optional(),
+}).superRefine((record,ctx) => {
+  if (!publicationRef.test(record.site) && !publicationUrl(record.site,record.path)) {
+    ctx.addIssue({code:z.ZodIssueCode.custom,message:"Invalid Standard.site publication URL or path"});
+  }
+  if (record.path !== undefined && (!record.path.startsWith("/") ||
+      record.path.startsWith("//") || /[\u0000-\u0020\u007f\\]/u.test(record.path))) {
+    ctx.addIssue({code:z.ZodIssueCode.custom,message:"Invalid Standard.site document path"});
+  }
+}).transform(record => ({
+  $type: record.$type, standard: true as const,
+  title: record.title, summary: record.description,
+  text: record.textContent ?? "",
+  publishedAt: record.publishedAt,
+  url: publicationUrl(record.site,record.path),
+  omitted: [record.content,record.coverImage,record.tags,record.bskyPostRef,
+    record.links,record.contributors,record.updatedAt].some(value => value !== undefined),
+  [ACTIVITYPODS_CUSTOM_EMOJIS_FIELD]: record[ACTIVITYPODS_CUSTOM_EMOJIS_FIELD],
+}));
+
+const recordSchema = z.union([standardRecordSchema,legacyRecordSchema]);
 
 const bridgeSchema = z.object({
   originProtocol: z.enum(["activitypub", "atproto"]),
@@ -105,7 +167,8 @@ async function translateDirectEnvelope(
     canonicalObjectId: envelope.canonicalRefId ?? objectUri,
     atUri: objectUri,
     cid: envelope.cid ?? null,
-    canonicalUrl: envelope.record.url ?? null,
+    // A publication URL is a display link, not proof of object ownership.
+    canonicalUrl: envelope.record.standard ? null : envelope.record.url ?? null,
   });
   const provenance = toProvenance(
     envelope.bridge,
@@ -113,16 +176,33 @@ async function translateDirectEnvelope(
     sourceAccountRef.canonicalAccountId ?? null,
   );
 
-  // Long-form text is always treated as Markdown for site.standard.document.
   const rawText = envelope.record.text;
-  const renderedHtml = renderMarkdownToHtml(rawText);
-  const { blocks } = renderedHtml.trim()
-    ? htmlToCanonicalBlocks(renderedHtml)
-    : { blocks: createParagraphBlocks(rawText) };
+  const blocks = envelope.record.standard
+    ? createParagraphBlocks(rawText)
+    : htmlToCanonicalBlocks(renderMarkdownToHtml(rawText)).blocks;
+  const renderedHtml = envelope.record.standard
+    ? canonicalBlocksToHtml(blocks)
+    : renderMarkdownToHtml(rawText);
+  const warnings: CanonicalWarning[] = [];
+  if (envelope.record.standard) {
+    if (!envelope.record.url) warnings.push({
+      code: "AT_STANDARD_PUBLICATION_UNRESOLVED",
+      message: "Publication reference requires verified resolution.", lossiness: "minor"
+    });
+    if (envelope.record.omitted) warnings.push({
+      code: "AT_STANDARD_DOCUMENT_METADATA_UNMAPPED",
+      message: "Additional Standard.site metadata is not projected by this compatibility slice.", lossiness: "minor"
+    });
+    if (!rawText) warnings.push({
+      code: "AT_STANDARD_DOCUMENT_TEXT_UNAVAILABLE",
+      message: "Native document has no plaintext body; content format needs a supported adapter.", lossiness: "major"
+    });
+  }
 
   // OpenGraph live preview — use the document's canonical URL if present.
   const previewUrl = envelope.record.url ?? null;
-  const ogData = previewUrl ? await fetchOpenGraph(previewUrl) : null;
+  // Native metadata is not an authorization to fetch an unverified publication.
+  const ogData = previewUrl && !envelope.record.standard ? await fetchOpenGraph(previewUrl) : null;
   const linkPreview = ogData
       ? {
         uri: ogData.uri,
@@ -146,7 +226,7 @@ async function translateDirectEnvelope(
     observedAt: now.toISOString(),
     visibility: "public" as const,
     provenance,
-    warnings: [],
+    warnings,
     object: objectRef,
     inReplyTo: null,
     content: {
