@@ -6,6 +6,7 @@ import { randomBytes, randomUUID, createHash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { Kafka, logLevel } from "kafkajs";
 import { RedpandaEventPublisher } from "../src/core-domain/events/RedpandaEventPublisher.js";
+import { resolveConfiguredRedpandaCompression } from "../src/streams/kafka-compression.js";
 import {
   AT_SYNC_MAX_FRAME_BYTES,
   AT_SYNC_RAW_MAX_EVENT_BYTES,
@@ -14,6 +15,7 @@ import {
   AT_SYNC_RAW_FETCH_BYTES,
 } from "../src/at-adapter/ingress/AtExternalFirehosePayloadLimits.js";
 
+const codec = resolveConfiguredRedpandaCompression("none");
 const id = randomUUID().replaceAll("-", "");
 const topic = "at.firehose.raw.proof-" + id.slice(0, 12) + ".v1";
 const brokers = (process.env["REDPANDA_BROKERS"] || "127.0.0.1:19092")
@@ -57,7 +59,7 @@ try {
       configEntries:[{
         name:"max.message.bytes",
         value:String(AT_SYNC_RAW_TOPIC_MAX_MESSAGE_BYTES),
-      }],
+      },{name:"compression.type",value:"producer"}],
     }],
   });
   const configs = await admin.describeConfigs({
@@ -71,7 +73,7 @@ try {
   }
   publisher = new RedpandaEventPublisher({
     brokers,clientId:"sync-size-publisher-"+id.slice(0,12),
-    compression:"none",largeRawFirehoseTopic:topic,
+    compression:codec.name,largeRawFirehoseTopic:topic,
   });
   await publisher.publish(topic,proof as any);
   await consumer.connect();
@@ -101,6 +103,7 @@ try {
   const evidence={
     test:"disposable-real-redpanda-sync-raw-frame",
     brokerTopic:topic,
+    compression:codec.name,
     topicMaxMessageBytes:Number(actualConfig),
     syntheticFrameBytes:bytes.length,
     receivedMessageBytes:responseLength,
