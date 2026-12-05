@@ -317,8 +317,13 @@ export class AtIngressRuntime {
         }
         if (index % 100 === 99) await commitOffsetsIfNecessary();
       }
-      await Promise.all(inFlight);
+    } catch (error) {
+      failure ??= error;
     } finally {
+      // Never leave lanes running past this batch: after a rebalance the
+      // same partition is fetched again, and a second lane for one repo
+      // would break its ordering.
+      await Promise.all(inFlight);
       clearInterval(keepAlive);
     }
     if (failure !== null) throw failure;

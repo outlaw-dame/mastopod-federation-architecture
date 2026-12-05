@@ -312,8 +312,12 @@ export interface AtIngressStandardSiteBudget {
   take(did: string): Promise<boolean>;
 }
 
-/** Default cap: 60 standard.site frames per repo per hour. */
-export const STANDARD_SITE_FRAMES_PER_REPO_PER_HOUR = 60;
+/**
+ * Default cap: 180 standard.site frames per repo per hour. The cap counts
+ * frames before cross-source deduplication, so with three relays one
+ * account still gets about 60 documents an hour.
+ */
+export const STANDARD_SITE_FRAMES_PER_REPO_PER_HOUR = 180;
 
 export class InMemoryAtIngressStandardSiteBudget implements AtIngressStandardSiteBudget {
   private readonly counts = new Map<string, { hour: number; n: number }>();

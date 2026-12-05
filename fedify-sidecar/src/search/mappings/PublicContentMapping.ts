@@ -96,6 +96,8 @@ export const PublicContentMapping = {
         index: false,
         doc_values: false,
       },
+      // Lets a publication's opt-out or deletion remove its documents.
+      publicationUri: { type: 'keyword' },
 
       createdAt: {
         type: 'date',

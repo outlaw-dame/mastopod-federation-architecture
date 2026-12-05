@@ -143,6 +143,30 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     private readonly commitDedupe?: AtCrossSourceCommitDedupe,
   ) {}
 
+  /**
+   * Full repo rebuilds buffer whole CAR files. Verification of different
+   * repos runs side by side, so cap how many rebuilds run at once.
+   */
+  private rebuildsRunning = 0;
+  private readonly rebuildWaiters: Array<() => void> = [];
+  private static readonly MAX_CONCURRENT_REBUILDS = 3;
+
+  private async rebuildLimited(
+    did: string,
+    options: { source?: string | null },
+  ): ReturnType<AtSyncRebuilder['rebuildRepo']> {
+    while (this.rebuildsRunning >= DefaultAtIngressVerifier.MAX_CONCURRENT_REBUILDS) {
+      await new Promise<void>((resolve) => this.rebuildWaiters.push(resolve));
+    }
+    this.rebuildsRunning += 1;
+    try {
+      return await this.syncRebuilder.rebuildRepo(did, options);
+    } finally {
+      this.rebuildsRunning -= 1;
+      this.rebuildWaiters.shift()?.();
+    }
+  }
+
   async handleRawEvent(envelope: AtFirehoseRawEnvelope): Promise<boolean> {
     try {
       // 2. Decode full payload
@@ -298,7 +322,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     if (result.requiresSync) {
       // A full repo rebuild is only worth it for repos admitted as a whole.
       if (interactionOnly) return false;
-      const syncResult = await this.syncRebuilder.rebuildRepo(did, {
+      const syncResult = await this.rebuildLimited(did, {
         source: envelope.source,
       });
 
@@ -318,12 +342,14 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
         : result.ops;
       let publishedInteraction = false;
       for (const op of ops) {
-        // Spam evaluation: only check post creates — deletes/updates are benign.
+        // Spam evaluation: post creates and long-form document writes.
         if (
           this.spamEvaluator &&
-          op.action === 'create' &&
-          op.collection === 'app.bsky.feed.post' &&
-          op.record
+          op.record &&
+          ((op.action === 'create' && op.collection === 'app.bsky.feed.post') ||
+            // Long-form documents are taken from repos nobody here follows,
+            // so they are checked on every write, edits included.
+            ((op.action === 'create' || op.action === 'update') && op.collection === 'site.standard.document'))
         ) {
           const envelope_ = buildEnvelopeFromAT({
             did,
@@ -355,6 +381,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           eventType: '#commit',
           verifiedAt: new Date().toISOString(),
           source: envelope.source,
+          ...(decision.reason === 'standard_site_document' ? { admission: 'standard_site' as const } : {}),
           commit: {
             rev: body.rev,
             operation: op.action,
@@ -488,7 +515,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     }
 
     // Sync events trigger a full repo rebuild; they are NOT forwarded to ingress.v1
-    const result = await this.syncRebuilder.rebuildRepo(did, {
+    const result = await this.rebuildLimited(did, {
       source: envelope.source,
     });
 

@@ -293,15 +293,17 @@ export class AtSearchProjector {
   }
 
   private async projectStandardSitePublication(did: string, op: AtCommitOp): Promise<void> {
-    if (!this.publicationStore) return;
     const uri = op.uri || `at://${did}/${STANDARD_SITE_PUBLICATION}/${op.rkey}`;
-    if (op.action === 'delete') {
-      await this.publicationStore.delete(uri);
-      return;
+    const info = op.action === 'delete' ? null : readStandardSitePublication((op as any).record);
+    if (info) await this.publicationStore?.set(uri, info);
+    else await this.publicationStore?.delete(uri);
+    // Gone, unreadable or opted out of discovery: its documents leave search.
+    if (!info || !info.showInDiscover) {
+      await this.eventPublisher.publish('search.public.delete-by-publication.v1', {
+        publicationUri: uri,
+        deletedAt: new Date().toISOString(),
+      } as any);
     }
-    const info = readStandardSitePublication((op as any).record);
-    if (info) await this.publicationStore.set(uri, info);
-    else await this.publicationStore.delete(uri);
   }
 
   /**
@@ -348,10 +350,13 @@ export class AtSearchProjector {
     if (!fields) return;
 
     let url: string | null = null;
+    const ownPublication = fields.publicationUri && fields.publicationUri.startsWith(`at://${did}/`)
+      ? fields.publicationUri
+      : undefined;
     // Only the author's own publication lends a document its address, so a
     // document can't borrow someone else's site.
-    if (fields.publicationUri && fields.publicationUri.startsWith(`at://${did}/`)) {
-      const publication = await this.publicationStore?.get(fields.publicationUri) ?? null;
+    if (ownPublication) {
+      const publication = await this.publicationStore?.get(ownPublication) ?? null;
       if (publication && !publication.showInDiscover) {
         if (op.action === 'update') await remove('search_consent_revoked', 'hard');
         return;
@@ -384,6 +389,7 @@ export class AtSearchProjector {
         title: fields.title,
         ...(fields.summary ? { summary: fields.summary } : {}),
         ...(url ? { url } : {}),
+        ...(ownPublication ? { publicationUri: ownPublication } : {}),
       },
       media: { hasMedia: false, mediaCount: 0 },
       indexedAt: new Date().toISOString(),

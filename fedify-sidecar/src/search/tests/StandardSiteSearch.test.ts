@@ -34,6 +34,7 @@ function pipeline() {
   const bus = new SearchEventBus();
   bus.on('search.public.upsert.v1', async (p) => writer.onUpsert(p as any));
   bus.on('search.public.delete.v1', async (p) => writer.onDelete(p as any));
+  bus.on('search.public.delete-by-publication.v1', async (p) => writer.onDeleteByPublication(p as any));
   const projector = new AtSearchProjector(new PassThroughResolver(), bus, new InMemoryAtSearchConsentStore(),
     new InMemoryStandardSitePublicationStore());
   return { osClient, projector };
@@ -122,6 +123,17 @@ describe('standard.site documents in search', () => {
     expect(doc?.url).toBeUndefined();
   });
 
+  it("removes a publication's documents when it opts out of discovery later", async () => {
+    const { osClient, projector } = pipeline();
+    await projector.onAtIngressEvent(commit('create', 'site.standard.publication', '3mpubpubpubpu', { url: 'https://example.com', name: 'Mine' }));
+    await projector.onAtIngressEvent(commit('create', 'site.standard.document', '3mdocdocdocdo', leafletDocument('Was public', 'x')));
+    expect(await osClient.get(SearchDocIdStrategy.forRemoteAt(`at://${DID}/site.standard.document/3mdocdocdocdo`))).not.toBeNull();
+    await projector.onAtIngressEvent(commit('update', 'site.standard.publication', '3mpubpubpubpu', {
+      url: 'https://example.com', name: 'Mine', preferences: { showInDiscover: false },
+    }));
+    expect(await osClient.get(SearchDocIdStrategy.forRemoteAt(`at://${DID}/site.standard.document/3mdocdocdocdo`))).toBeNull();
+  });
+
   it('removes a deleted document', async () => {
     const { osClient, projector } = pipeline();
     await projector.onAtIngressEvent(commit('create', 'site.standard.document', '3mdocdocdocdo', leafletDocument('Gone soon', 'x')));
@@ -138,6 +150,10 @@ describe('standard.site record helpers', () => {
     expect(standardSiteDocumentUrl('https://example.com', undefined)).toBe('https://example.com/');
     expect(standardSiteDocumentUrl('https://example.com', '//evil.example/x')).toBe('https://example.com/evil.example/x');
     expect(standardSiteDocumentUrl('https://example.com', 'https://evil.example')).toBeNull();
+    // No climbing out of the publication's path, plain or percent-encoded, and https only.
+    expect(standardSiteDocumentUrl('https://host.example/writer', '../victim/x')).toBeNull();
+    expect(standardSiteDocumentUrl('https://host.example/writer', '%2e%2e/victim/x')).toBeNull();
+    expect(standardSiteDocumentUrl('http://host.example', '/x')).toBeNull();
   });
 
   it('takes textContent over the content tree, and refuses records missing required fields', () => {

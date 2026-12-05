@@ -263,6 +263,55 @@ describe("AtIngressRuntime", () => {
     await runtime.stop();
   });
 
+  it("waits for every running lane before leaving a batch that failed part way", async () => {
+    const consumer = createMockConsumer();
+    let finished = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const verifier = {
+      handleRawEvent: vi.fn(async () => { await gate; finished += 1; return true; }),
+    };
+    const runtime = new AtIngressRuntime({
+      config: {
+        brokers: ["localhost:9092"], clientId: "test", consumerGroupId: "test",
+        rawTopic: "at.firehose.raw.v1",
+        sources: [{ id: "configured", url: "wss://relay.example", sourceType: "relay" }],
+      },
+      firehoseConsumer: { start: vi.fn().mockResolvedValue(undefined), stop: vi.fn().mockResolvedValue(undefined) },
+      verifier,
+      consumerFactory: () => consumer,
+    });
+    await runtime.start();
+    const runConfig = consumer.run.mock.calls[0]?.[0] as { eachBatch: (payload: unknown) => Promise<void> };
+    const messages = Array.from({ length: 100 }, (_, i) => ({
+      offset: String(i),
+      value: Buffer.from(JSON.stringify({
+        seq: i, did: `did:plc:repo${i % 4}`, source: "wss://relay.example", eventType: "#commit",
+        receivedAt: "2026-12-05T00:00:00Z", rawCborBase64: "AQID",
+      })),
+    }));
+    // The periodic commit fails mid-batch, as it does during a rebalance.
+    const commitOffsetsIfNecessary = vi.fn(async () => { throw new Error("NOT_COORDINATOR"); });
+    const batchDone = runConfig.eachBatch({
+      batch: { topic: "at.firehose.raw.v1", partition: 0, messages },
+      resolveOffset: vi.fn(), heartbeat: vi.fn(async () => undefined), commitOffsetsIfNecessary,
+      isRunning: () => true, isStale: () => false,
+    }).then(() => "resolved", (error: Error) => error.message);
+    let left = false;
+    void batchDone.then(() => { left = true; });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(finished).toBe(0);
+    // The batch must not hand back control while lanes are still running.
+    expect(left).toBe(false);
+    release();
+    expect(await batchDone).toBe("NOT_COORDINATOR");
+    // Nothing still running once the batch has given up.
+    const settled = finished;
+    await new Promise((r) => setTimeout(r, 20));
+    expect(finished).toBe(settled);
+    await runtime.stop();
+  });
+
   it("stops retrying without resolving the offset when the consumer is stopping", async () => {
     const consumer = createMockConsumer();
     const verifier = { handleRawEvent: vi.fn().mockResolvedValue(false) };

@@ -37,6 +37,7 @@ export interface PublicContentDocument {
   title?: string;
   summary?: string;
   url?: string;
+  publicationUri?: string;
   textRaw?: string;                   // optional for debugging only
   createdAt: string;
   updatedAt?: string;

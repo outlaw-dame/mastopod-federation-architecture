@@ -203,6 +203,36 @@ export function buildEnvelopeFromAT(opts: {
 }): MRFActivityEnvelope | null {
   const { did, collection, rkey, record, requestId } = opts;
 
+  if (collection === "site.standard.document") {
+    // A long-form document: judge its title, standfirst and plain text,
+    // its tags, and the site it points at.
+    const parts = ["title", "description", "textContent"]
+      .map((key) => record[key])
+      .filter((value): value is string => typeof value === "string" && value.length > 0);
+    const site = typeof record["site"] === "string" && /^https:\/\//u.test(record["site"] as string)
+      ? [record["site"] as string]
+      : [];
+    const tags = Array.isArray(record["tags"])
+      ? (record["tags"] as unknown[]).filter((t): t is string => typeof t === "string").map((t) => t.replace(/^#+/u, "").toLowerCase())
+      : [];
+    return {
+      activityId: `at://${did}/${collection}/${rkey}`,
+      actorId: did,
+      originHost: extractOriginHost(did),
+      protocol: "at",
+      visibility: "public",
+      content: {
+        text: parts.length ? parts.join("\n").slice(0, 30_000) : null,
+        urls: site,
+        domains: extractDomainsFromUrls(site),
+        hashtags: tags.slice(0, 50),
+        mentionCount: 0,
+      },
+      actor: { publishedAtMs: null, followerCount: null, hasAvatar: false, hasBio: false },
+      requestId: requestId ?? randomUUID(),
+    };
+  }
+
   if (collection !== "app.bsky.feed.post") return null;
 
   const text = typeof record["text"] === "string" ? (record["text"] as string) : null;

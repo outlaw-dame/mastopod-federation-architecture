@@ -37,6 +37,8 @@ export interface PublicContentStore {
     did?: string;
     handle?: string;
   }): Promise<void>;
+  /** Remove every document of a standard.site publication. */
+  deleteByPublication?(publicationUri: string): Promise<void>;
 }
 
 export type OpenSearchClient = PublicContentStore;
@@ -68,6 +70,12 @@ export class PublicContentIndexWriter {
     // An upsert for the object the document already holds (same at-uri or
     // same ActivityPub id) is an edit, not a duplicate from another protocol.
     const sameObject = !!existingDoc && isSameObject(existingDoc, event);
+    // A deleted document stays deleted: a late or retried edit must not
+    // bring it back.
+    if (existingDoc && sameObject && existingDoc.isDeleted) {
+      await this.publishAliases(event, targetDocId);
+      return;
+    }
     if (existingDoc && sameObject && !existingDoc.isDeleted && sameContent(existingDoc, event)) {
       // A replay of what is already indexed: only heal the aliases.
       await this.publishAliases(event, targetDocId);
@@ -255,6 +263,10 @@ export class PublicContentIndexWriter {
     }
   }
 
+  async onDeleteByPublication(event: { publicationUri: string }): Promise<void> {
+    await this.osClient.deleteByPublication?.(event.publicationUri);
+  }
+
   async onDeleteByAuthor(event: SearchPublicDeleteByAuthorV1): Promise<void> {
     await this.osClient.deleteByAuthor(event.author);
   }
@@ -301,8 +313,8 @@ export class PublicContentIndexWriter {
       delete doc.title;
       delete doc.summary;
       delete doc.url;
+      delete doc.publicationUri;
       Object.assign(doc, articleFields(event));
-      doc.isDeleted = false;
       doc.updatedAt = new Date().toISOString();
       doc.indexedAt = doc.updatedAt;
     }
@@ -355,6 +367,11 @@ export class PublicContentIndexWriter {
  * reusing its id.
  */
 function isSameObject(existing: PublicContentDocument, event: SearchPublicUpsertV1): boolean {
+  // A document both protocols wrote (a local post published on both) keeps
+  // its first text: the two copies differ in length and markup, and letting
+  // each delivery overwrite the other would make it flip back and forth.
+  const presence = existing.protocolPresence ?? [];
+  if (presence.length !== 1 || presence[0] !== event.protocolSource) return false;
   if (event.at?.uri && existing.at?.uri === event.at.uri) {
     return !!event.at.did && existing.at.did === event.at.did && event.at.uri.startsWith(`at://${event.at.did}/`);
   }
@@ -381,6 +398,7 @@ function articleFields(event: SearchPublicUpsertV1): Partial<PublicContentDocume
     ...(c.title ? { title: c.title } : {}),
     ...(c.summary ? { summary: c.summary } : {}),
     ...(c.url ? { url: c.url } : {}),
+    ...(c.publicationUri ? { publicationUri: c.publicationUri } : {}),
   };
 }
 
@@ -392,6 +410,7 @@ function sameContent(existing: PublicContentDocument, event: SearchPublicUpsertV
     same(existing.title, c.title) &&
     same(existing.summary, c.summary) &&
     same(existing.url, c.url) &&
+    same(existing.publicationUri, c.publicationUri) &&
     same(existing.tags, c.tags) &&
     same(existing.langs, c.langs) &&
     same(existing.replyToStableId, event.relations?.replyToStableId) &&

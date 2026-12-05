@@ -286,6 +286,11 @@ export class ProtocolBridgeRuntime {
     if (!ingress?.commit) {
       return;
     }
+    // standard.site records taken from repos nobody here follows are for
+    // search only; bridging them would only look up strangers' identities.
+    if (event && typeof event === "object" && (event as Record<string, unknown>)["admission"] === "standard_site") {
+      return;
+    }
 
     await this.options.atToApWorker.process(
       {

@@ -94,6 +94,13 @@ export interface AtIngressEvent {
   /** DID of the account this event concerns. */
   did: string;
 
+  /**
+   * Set when the event was admitted only because it is a standard.site
+   * record from a repo nobody here follows. Search indexes it; the
+   * protocol bridge leaves it alone.
+   */
+  admission?: 'standard_site';
+
   /** Verified event type (never #sync or #info — those are handled separately). */
   eventType: '#commit' | '#identity' | '#account';
 

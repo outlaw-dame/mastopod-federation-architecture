@@ -187,6 +187,23 @@ describe("buildEnvelopeFromAP", () => {
 // ---------------------------------------------------------------------------
 
 describe("buildEnvelopeFromAT", () => {
+  it("builds a spam envelope for a standard.site document from its title, text, tags and site", () => {
+    const envelope = buildEnvelopeFromAT({
+      did: "did:plc:abc123",
+      collection: "site.standard.document",
+      rkey: "3mdoc",
+      record: {
+        site: "https://blog.example.com", title: "Cheap pills", description: "Buy now",
+        textContent: "Visit us", tags: ["#Deals"], publishedAt: "2026-12-05T00:00:00Z",
+      },
+    });
+    expect(envelope?.content).toMatchObject({
+      text: "Cheap pills\nBuy now\nVisit us",
+      urls: ["https://blog.example.com"],
+      hashtags: ["deals"],
+    });
+  });
+
   it("returns null for non-post collections", () => {
     expect(
       buildEnvelopeFromAT({

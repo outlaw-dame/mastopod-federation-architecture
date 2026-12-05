@@ -17,9 +17,11 @@
 export const STANDARD_SITE_DOCUMENT = 'site.standard.document';
 export const STANDARD_SITE_PUBLICATION = 'site.standard.publication';
 
-const MAX_TEXT_CHARS = 100_000;
-const MAX_TITLE_CHARS = 5_000;
-const MAX_SUMMARY_CHARS = 30_000;
+// Lexicon limits are larger (title 5,000, description 30,000 characters);
+// search keeps what a result needs, which also bounds what one record costs.
+const MAX_TEXT_CHARS = 30_000;
+const MAX_TITLE_CHARS = 500;
+const MAX_SUMMARY_CHARS = 3_000;
 const MAX_WALK_NODES = 20_000;
 const MAX_WALK_DEPTH = 16;
 
@@ -142,7 +144,7 @@ export function readStandardSiteDocument(record: unknown): StandardSiteDocumentF
   if (summary) fields.summary = summary;
   if (tags.length) fields.tags = tags;
   if (path !== undefined) fields.path = path;
-  if (/^at:\/\/[^/]+\/site\.standard\.publication\/[^/]+$/u.test(site)) {
+  if (site.length <= 512 && /^at:\/\/did:[a-z]+:[a-zA-Z0-9._:%-]+\/site\.standard\.publication\/[a-zA-Z0-9._:~-]{1,512}$/u.test(site)) {
     fields.publicationUri = site;
   } else {
     const loose = canonicalHttpUrl(site);
@@ -159,8 +161,19 @@ export function readStandardSiteDocument(record: unknown): StandardSiteDocumentF
 export function standardSiteDocumentUrl(baseUrl: string, path: string | undefined): string | null {
   const base = baseUrl.replace(/\/+$/u, '');
   if (path === undefined || path === '' || path === '/') return canonicalHttpUrl(base);
-  if (/[\u0000- \u007f\\]/u.test(path) || path.includes('://')) return null;
-  return canonicalHttpUrl(`${base}/${path.replace(/^\/+/u, '')}`);
+  if (/[\u0000-\u0020\u007f\\]/u.test(path) || path.includes('://')) return null;
+  // No climbing out of the publication's own path.
+  if (path.split('/').some((segment) => segment === '..' || segment === '.')) return null;
+  const joined = canonicalHttpUrl(`${base}/${path.replace(/^\/+/u, '')}`);
+  const root = canonicalHttpUrl(base);
+  if (!joined || !root) return null;
+  // Percent-encoded dot segments are resolved by URL parsing too: the result
+  // must still sit under the publication's own address.
+  const rootPath = new URL(root).pathname.replace(/\/+$/u, '');
+  const joinedUrl = new URL(joined);
+  if (joinedUrl.origin !== new URL(root).origin) return null;
+  if (rootPath && joinedUrl.pathname !== rootPath && !joinedUrl.pathname.startsWith(`${rootPath}/`)) return null;
+  return joined;
 }
 
 function canonicalHttpUrl(value: unknown): string | null {
@@ -171,7 +184,7 @@ function canonicalHttpUrl(value: unknown): string | null {
   } catch {
     return null;
   }
-  if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+  if (url.protocol !== 'https:') return null;
   if (url.username || url.password) return null;
   url.hash = '';
   url.search = '';

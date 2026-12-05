@@ -22,6 +22,7 @@ const DOCUMENT_FIELDS: Record<keyof PublicContentDocument, 'mapped' | 'never-wri
   title: 'mapped',
   summary: 'mapped',
   url: 'mapped',
+  publicationUri: 'mapped',
   createdAt: 'mapped',
   updatedAt: 'mapped',
   langs: 'mapped',
