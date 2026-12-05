@@ -3,10 +3,7 @@ import type { AtSessionContext } from '../auth/AtSessionTypes.js';
 import type { OAuthTokenPayload, OAuthTokenVerifyResult } from './OAuthTypes.js';
 import { OAuthAsKeyManager } from './OAuthAsKeyManager.js';
 import { DpopVerifier } from './DpopVerifier.js';
-
-function splitScope(scope: string): string[] {
-  return scope.split(/\s+/g).map((item) => item.trim()).filter(Boolean);
-}
+import { resolveOAuthPdsAccess, splitOAuthScope } from './OAuthScopePolicy.js';
 
 export interface OAuthTokenVerifierDeps {
   issuer: string;
@@ -64,9 +61,8 @@ export class OAuthTokenVerifier implements OAuthAccessTokenVerifier {
       return { session: null, errorCode: 'invalid_token' };
     }
 
-    const scope = typeof payload.scope === 'string' ? payload.scope : '';
-    const scopeList = splitScope(scope);
-    if (!scopeList.includes('atproto')) {
+    const pdsAccess = resolveOAuthPdsAccess(splitOAuthScope(payload.scope));
+    if (!pdsAccess) {
       return { session: null, errorCode: 'insufficient_scope' };
     }
 
@@ -107,7 +103,7 @@ export class OAuthTokenVerifier implements OAuthAccessTokenVerifier {
       canonicalAccountId: typeof payload.act === 'string' ? payload.act : payload.sub,
       did: payload.sub,
       handle: payload.sub,
-      scope: scopeList.includes('transition:generic') ? 'app_password_restricted' : 'full',
+      scope: pdsAccess,
       tokenId: payload.jti,
       sessionFamilyId: payload.grant_id,
     };

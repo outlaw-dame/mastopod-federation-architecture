@@ -1,0 +1,159 @@
+import { describe, expect, it, vi, afterEach } from 'vitest';
+import { exportJWK, generateKeyPair, SignJWT, type JWK } from 'jose';
+import { resolveOAuthPdsAccess, splitOAuthScope } from '../OAuthScopePolicy.js';
+import { OAuthTokenVerifier } from '../OAuthTokenVerifier.js';
+import { BackendIntrospectionTokenVerifier } from '../BackendIntrospectionTokenVerifier.js';
+import type { OAuthAsKeyManager } from '../OAuthAsKeyManager.js';
+import type { DpopVerifier } from '../DpopVerifier.js';
+
+const ISSUER = 'https://pds.example.com';
+const RESOURCE = 'https://pds.example.com';
+const DID = 'did:plc:abcdefghijklmnopqrstuvwx';
+const JKT = 'test-dpop-thumbprint';
+
+const dpopVerifier = {
+  verify: async () => ({ jkt: JKT }),
+} as unknown as DpopVerifier;
+
+describe('resolveOAuthPdsAccess (atproto OAuth spec)', () => {
+  it('grants no PDS access to the bare atproto scope', () => {
+    expect(resolveOAuthPdsAccess(['atproto'])).toBeNull();
+  });
+
+  it('maps transition:generic to app-password level, never full', () => {
+    expect(resolveOAuthPdsAccess(['atproto', 'transition:generic'])).toBe('app_password_restricted');
+  });
+
+  it('requires the atproto scope', () => {
+    expect(resolveOAuthPdsAccess(['transition:generic'])).toBeNull();
+    expect(resolveOAuthPdsAccess([])).toBeNull();
+  });
+
+  it('refuses granular-only scopes until they are implemented', () => {
+    expect(resolveOAuthPdsAccess(['atproto', 'blob:*/*'])).toBeNull();
+    expect(resolveOAuthPdsAccess(['atproto', 'repo:app.bsky.feed.post'])).toBeNull();
+  });
+
+  it('never yields full access for any scope combination', () => {
+    const combos = [
+      ['atproto'],
+      ['atproto', 'transition:generic'],
+      ['atproto', 'transition:generic', 'transition:chat.bsky'],
+      ['atproto', 'transition:generic', 'transition:email'],
+      ['atproto', 'blob:*/*'],
+    ];
+    for (const combo of combos) {
+      expect(resolveOAuthPdsAccess(combo)).not.toBe('full');
+    }
+  });
+
+  it('splits whitespace-separated scope strings and ignores non-strings', () => {
+    expect(splitOAuthScope('  atproto\ttransition:generic \n')).toEqual(['atproto', 'transition:generic']);
+    expect(splitOAuthScope(undefined)).toEqual([]);
+    expect(splitOAuthScope(42)).toEqual([]);
+  });
+});
+
+describe('OAuthTokenVerifier scope enforcement', () => {
+  async function setup() {
+    const { publicKey, privateKey } = await generateKeyPair('ES256');
+    const publicJwk = (await exportJWK(publicKey)) as JWK;
+    const keyManager = { getPublicJwk: async () => publicJwk } as unknown as OAuthAsKeyManager;
+    const verifier = new OAuthTokenVerifier({
+      issuer: ISSUER,
+      resourceServerOrigin: RESOURCE,
+      keyManager,
+      dpopVerifier,
+      nonceFactory: async () => 'nonce',
+    });
+    const mint = (scope: string) =>
+      new SignJWT({
+        scope,
+        token_use: 'access',
+        grant_id: 'grant-1',
+        client_id: 'https://client.example.com/client-metadata.json',
+        act: 'account-1',
+        cnf: { jkt: JKT },
+      })
+        .setProtectedHeader({ alg: 'ES256' })
+        .setIssuer(ISSUER)
+        .setAudience(RESOURCE)
+        .setSubject(DID)
+        .setJti('jti-1')
+        .setIssuedAt()
+        .setExpirationTime('5m')
+        .sign(privateKey);
+    return { verifier, mint };
+  }
+
+  it('rejects a token that carries only the atproto scope', async () => {
+    const { verifier, mint } = await setup();
+    const token = await mint('atproto');
+    const result = await verifier.verify(`Bearer ${token}`, 'dpop-proof', 'POST', `${RESOURCE}/xrpc/x`);
+    expect(result.session).toBeNull();
+    expect(result.errorCode).toBe('insufficient_scope');
+  });
+
+  it('gives app-password level access, not full, for transition:generic', async () => {
+    const { verifier, mint } = await setup();
+    const token = await mint('atproto transition:generic');
+    const result = await verifier.verify(`Bearer ${token}`, 'dpop-proof', 'POST', `${RESOURCE}/xrpc/x`);
+    expect(result.errorCode).toBeUndefined();
+    expect(result.session?.scope).toBe('app_password_restricted');
+    expect(result.session?.did).toBe(DID);
+  });
+});
+
+describe('BackendIntrospectionTokenVerifier scope enforcement', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function setup(scope: string) {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            active: true,
+            sub: DID,
+            scope,
+            canonical_account_id: 'account-1',
+            cnf: { jkt: JKT },
+            exp: Math.floor(Date.now() / 1000) + 300,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      ),
+    );
+    return new BackendIntrospectionTokenVerifier({
+      introspectionUrl: 'https://provider.example.com/oauth/introspect',
+      introspectionBearerToken: 'internal-token',
+      dpopVerifier,
+      nonceFactory: async () => 'nonce',
+      identityBindings: {
+        getByCanonicalAccountId: async () =>
+          ({
+            canonicalAccountId: 'account-1',
+            atprotoDid: DID,
+            atprotoHandle: 'alice.example.com',
+          }) as never,
+      },
+      maxAttempts: 1,
+    });
+  }
+
+  it('rejects an introspected token that carries only the atproto scope', async () => {
+    const verifier = setup('atproto');
+    const result = await verifier.verify('Bearer opaque', 'dpop-proof', 'POST', `${RESOURCE}/xrpc/x`);
+    expect(result.session).toBeNull();
+    expect(result.errorCode).toBe('insufficient_scope');
+  });
+
+  it('gives app-password level access for transition:generic', async () => {
+    const verifier = setup('atproto transition:generic');
+    const result = await verifier.verify('Bearer opaque', 'dpop-proof', 'POST', `${RESOURCE}/xrpc/x`);
+    expect(result.session?.scope).toBe('app_password_restricted');
+    expect(result.session?.handle).toBe('alice.example.com');
+  });
+});
