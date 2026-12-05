@@ -289,7 +289,7 @@ jobs:
           # $1 = AT_INGRESS_RELEVANCE value ("" for the default policy), $2 = log file
           cd "$GITHUB_WORKSPACE/fedify-sidecar"
           export NODE_ENV=development PORT=18080 HOST=127.0.0.1 DOMAIN=sidecar.test
-          export ACTIVITYPODS_URL=http://127.0.0.1:8793 ACTIVITYPODS_TOKEN="$AUTHORITY_TOKEN"
+          export ACTIVITYPODS_URL=http://127.0.0.1:8793 ACTIVITYPODS_TOKEN="$AUTHORITY_TOKEN" SIDECAR_TOKEN=tier23-sidecar-token
           export AT_SESSION_SECRET="tier23-ci-session-secret-$(printf '%040d' 0)"
           export ATPROTO_PASSWORD_VERIFY_TOKEN=tier23-ci-password-verify-token AT_PDS_HOSTNAME=sidecar.test
           export REDPANDA_ENFORCE_TOPIC_GOVERNANCE=false APDM_COMPLETION_MARKER_V2_CUTOVER=fresh
