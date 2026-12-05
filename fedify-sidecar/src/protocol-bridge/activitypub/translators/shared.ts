@@ -306,6 +306,7 @@ async function buildCanonicalPostIntent(
     ctx.fetchLinkPreviews !== false,
     ctx,
     objectId,
+    [sourceAccountRef.activityPubActorUri, sourceAccountRef.did],
   );
 
   const draft: Omit<CanonicalPostCreateIntent, "canonicalIntentId"> = {
@@ -396,6 +397,7 @@ async function buildCanonicalPostEditIntent(
     ctx.fetchLinkPreviews !== false,
     ctx,
     objectId,
+    [sourceAccountRef.activityPubActorUri, sourceAccountRef.did],
   );
 
   const draft: Omit<CanonicalPostEditIntent, "canonicalIntentId"> = {
@@ -460,6 +462,7 @@ async function resolvePrimaryLinkPreview(
   mayFetch: boolean,
   ctx?: TranslationContext,
   holder?: string | null,
+  accounts: ReadonlyArray<string | null | undefined> = [],
 ) {
   const attachedLinkPreview = extractPrimaryAttachedLinkPreview(rawAttachments);
   if (attachedLinkPreview?.preview) {
@@ -483,7 +486,7 @@ async function resolvePrimaryLinkPreview(
     uri: ogData.uri,
     title: ogData.title,
     description: ogData.description ?? null,
-    thumbUrl: await keepCardImage(ctx, ogData.thumbUrl, holder),
+    thumbUrl: await keepCardImage(ctx, ogData.thumbUrl, holder, accounts),
     ...(ogData.authorName ? { authorName: ogData.authorName } : {}),
     ...(ogData.authorUrl ? { authorUrl: ogData.authorUrl } : {}),
     ...(ogData.authors && ogData.authors.length > 0 ? { authors: ogData.authors } : {}),

@@ -23,10 +23,11 @@ export interface TranslationContext {
   /**
    * For a card built here from a fetched page: keeps our own copy of its
    * image while the post exists (the media pipeline pins it under `holder`,
-   * the post's id or AT-URI) and returns our link for it, or null to keep
+   * the post's id or AT-URI, linked to the posting account's actor and DID
+   * so a suspension reaches it) and returns our link for it, or null to keep
    * the page's own image URL.
    */
-  keepCardImage?(imageUrl: string, holder: string): Promise<string | null>;
+  keepCardImage?(imageUrl: string, holder: string, accounts?: readonly string[]): Promise<string | null>;
   /** The post was deleted: releases the card images it held. */
   releaseCardImages?(holder: string): Promise<void>;
   resolveActorRef(ref: CanonicalActorRef): Promise<CanonicalActorRef>;

@@ -11,7 +11,7 @@ import { objectKeyFromCanonicalMediaUrl } from '../storage/cdnUrlBuilder';
 import { deleteFromFilebase } from '../storage/filebaseClient';
 import { purgeCdnUrls } from '../storage/cdnPurge';
 import { LOCAL_BLOB_KEYS, withAssetGcLock, type AssetGcStore } from '../storage/assetGc';
-import { RemoteMediaCache, type RemoteCacheStore, signRemoteProxyPath, verifyRemoteProxyPathWithRotation } from './remoteMediaCache';
+import { normalizeRemoteAccount, RemoteMediaCache, type RemoteCacheStore, signRemoteProxyPath, verifyRemoteProxyPathWithRotation } from './remoteMediaCache';
 import { isInternalBearerAuthorized } from '../server/internalBlobs';
 
 /**
@@ -45,6 +45,15 @@ export async function remoteMediaCache(): Promise<RemoteMediaCache> {
 
 export function isRemoteOwner(ownerId: string | undefined): boolean {
   return typeof ownerId === 'string' && ownerId.startsWith(REMOTE_OWNER_PREFIX);
+}
+
+function isRemoteAccount(value: string): boolean {
+  try {
+    normalizeRemoteAccount(value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Deletes a remote asset's objects and record unless a local account also holds the bytes. */
@@ -268,7 +277,7 @@ function send(response: ServerResponse, status: number, headers: Record<string, 
  *   POST /internal/remote-media/unblock  {"sourceUrl"?, "sha256"?}
  *   POST /internal/remote-media/block-account    {"accounts": [...], "reason"}  (suspension)
  *   POST /internal/remote-media/unblock-account  {"accounts": [...]}
- *   POST /internal/remote-media/pin      {"url", "holder", "account"?} -> {"link", "fetching"}
+ *   POST /internal/remote-media/pin      {"url", "holder", "account"?, "accounts"?} -> {"link", "fetching"}
  *                                        A link-card image of one of our own posts (holder: the post's
  *                                        id). It is fetched now, so the copy is the image as it was when
  *                                        the post was made, and kept while the post exists.
@@ -343,12 +352,17 @@ export async function handleRemoteMediaInternal(request: IncomingMessage, respon
       return true;
     }
     const source = typeof body.url === 'string' ? body.url : '';
-    const account = typeof body.account === 'string' ? body.account : undefined;
+    // The posting account (its ActivityPub actor and DID): linked to the
+    // source so a suspension of either reaches the pinned copy. Up to 4;
+    // ones that aren't an account are left out.
+    const accounts = [...new Set([body.account, ...(Array.isArray(body.accounts) ? body.accounts : [])])]
+      .filter((value): value is string => typeof value === 'string' && isRemoteAccount(value))
+      .slice(0, 4);
     let link: string;
     try {
-      link = `${config.remoteMediaProxyBaseUrl.replace(/\/$/, '')}${signRemoteProxyPath(source, config.remoteMediaProxySecret, account)}`;
+      link = `${config.remoteMediaProxyBaseUrl.replace(/\/$/, '')}${signRemoteProxyPath(source, config.remoteMediaProxySecret, accounts[0])}`;
       await remote.pin(source, holder);
-      if (account) await remote.linkAccount(source, account);
+      for (const account of accounts) await remote.linkAccount(source, account);
     } catch {
       sendJson(response, 400, { error: 'invalid-url-or-holder' });
       return true;

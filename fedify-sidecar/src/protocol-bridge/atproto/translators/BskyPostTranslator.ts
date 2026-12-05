@@ -184,7 +184,10 @@ async function translateDirectEnvelope(
         uri: ogData.uri,
         title: ogData.title,
         description: ogData.description ?? null,
-        thumbUrl: await keepCardImage(ctx, ogData.thumbUrl, objectUri),
+        thumbUrl: await keepCardImage(ctx, ogData.thumbUrl, objectUri, [
+          sourceAccountRef.activityPubActorUri,
+          sourceAccountRef.did ?? envelope.repoDid,
+        ]),
         ...(ogData.authorName ? { authorName: ogData.authorName } : {}),
         ...(ogData.authorUrl ? { authorUrl: ogData.authorUrl } : {}),
         ...(ogData.authors && ogData.authors.length > 0 ? { authors: ogData.authors } : {}),

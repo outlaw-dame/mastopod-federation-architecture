@@ -337,3 +337,35 @@ test('pinning a link-card image gives a proxy link, starts the fetch now and is 
   assert.equal((await post('/internal/remote-media/pin', { url: 'file:///etc/passwd', holder })).status, 400);
   assert.equal((await post('/internal/remote-media/pin', { url: fresh, holder }, 'wrong')).status, 401);
 });
+
+test("a pinned card image is linked to the posting account, so suspending it by actor or DID reaches the copy", async (t) => {
+  if (!redisUp) return t.skip('no local Redis');
+  const post = (route: string, body: unknown) =>
+    fetch(`${baseUrl}${route}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+  const stamp = Date.now();
+  const holder = `at://did:plc:pin${stamp}/app.bsky.feed.post/3kq`;
+  const image = `https://news.example/og-account-${stamp}.jpg`;
+  const actor = `https://pod.example/pin${stamp}`;
+  const did = `did:plc:pin${stamp}`;
+
+  const pinned = await post('/internal/remote-media/pin', { url: image, holder, accounts: [actor, did, 'not an account'] });
+  assert.equal(pinned.status, 200, 'an entry that is not an account is left out, not a failure');
+  const { remoteMediaCache } = await import('../src/remote/remoteMediaProxy.ts');
+  const remote = await remoteMediaCache();
+  assert.equal(await remote.isBlocked(image), false);
+
+  try {
+    assert.equal((await post('/internal/remote-media/block-account', { accounts: [did], reason: 'suspended' })).status, 200);
+    assert.equal(await remote.isBlocked(image), true, 'suspending the DID blocks the pinned copy');
+    assert.equal((await post('/internal/remote-media/unblock-account', { accounts: [did] })).status, 200);
+    assert.equal((await post('/internal/remote-media/block-account', { accounts: [actor], reason: 'suspended' })).status, 200);
+    assert.equal(await remote.isBlocked(image), true, 'suspending the actor blocks it too');
+  } finally {
+    await post('/internal/remote-media/unblock-account', { accounts: [actor, did] });
+    await post('/internal/remote-media/unpin', { holder });
+  }
+});

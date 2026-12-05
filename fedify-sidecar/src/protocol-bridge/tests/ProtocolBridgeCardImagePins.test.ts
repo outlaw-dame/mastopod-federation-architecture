@@ -4,7 +4,7 @@ import type { CanonicalObjectRef } from "../canonical/CanonicalObjectRef.js";
 import type { TranslationContext } from "../ports/ProtocolBridgePorts.js";
 import { ActivityPubToCanonicalTranslator } from "../activitypub/ActivityPubToCanonicalTranslator.js";
 import { AtprotoToCanonicalTranslator } from "../atproto/AtprotoToCanonicalTranslator.js";
-import { CardImagePins } from "../runtime/CardImagePins.js";
+import { CardImagePins, memoryReleaseRetryStore, redisReleaseRetryStore } from "../runtime/CardImagePins.js";
 import { fetchOpenGraph } from "../../utils/opengraph.js";
 
 vi.mock("../../utils/opengraph.js", () => ({ fetchOpenGraph: vi.fn() }));
@@ -68,14 +68,20 @@ describe("card images of our own posts are our pinned copy", () => {
     const { ctx, keep } = context();
     const intent = await new ActivityPubToCanonicalTranslator().translate(apCreate, ctx);
     expect(intent && "content" in intent ? intent.content.linkPreview?.thumbUrl : undefined).toBe(OUR_LINK);
-    expect(keep).toHaveBeenCalledWith("https://news.example/og.jpg", "https://pod.example/alice/data/notes/1");
+    expect(keep).toHaveBeenCalledWith("https://news.example/og.jpg", "https://pod.example/alice/data/notes/1", [
+      "https://pod.example/alice",
+      "did:plc:alice",
+    ]);
   });
 
   it("an ATProto post's fetched card names our link, pinned under its AT-URI", async () => {
     const { ctx, keep } = context();
     const intent = await new AtprotoToCanonicalTranslator().translate(bskyPost, ctx);
     expect(intent && "content" in intent ? intent.content.linkPreview?.thumbUrl : undefined).toBe(OUR_LINK);
-    expect(keep).toHaveBeenCalledWith("https://news.example/og.jpg", "at://did:plc:alice/app.bsky.feed.post/3kq");
+    expect(keep).toHaveBeenCalledWith("https://news.example/og.jpg", "at://did:plc:alice/app.bsky.feed.post/3kq", [
+      "https://pod.example/alice",
+      "did:plc:alice",
+    ]);
   });
 
   it("without a copy the card keeps the page image; observed posts never pin or fetch", async () => {
@@ -133,5 +139,106 @@ describe("CardImagePins client", () => {
       fetchImpl: (async () => new Response(JSON.stringify({ link: "javascript:alert(1)" }), { status: 200 })) as unknown as typeof fetch,
     });
     expect(await odd.keep("https://news.example/og.jpg", "https://pod.example/alice/data/notes/1")).toBeNull();
+  });
+});
+
+describe("posting accounts and failed releases", () => {
+  const ok = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+
+  it("a pin carries the posting accounts, so a suspension reaches the copy", async () => {
+    const bodies: unknown[] = [];
+    const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return ok({ link: OUR_LINK });
+    }) as unknown as typeof fetch;
+    const pins = new CardImagePins({ pipelineBaseUrl: "http://pipeline:8090", token: "t", fetchImpl });
+    await pins.keep("https://news.example/og.jpg", "at://did:plc:alice/app.bsky.feed.post/3kq", [
+      "https://pod.example/alice",
+      "did:plc:alice",
+      "did:plc:alice",
+      "",
+    ]);
+    expect(bodies).toEqual([
+      {
+        url: "https://news.example/og.jpg",
+        holder: "at://did:plc:alice/app.bsky.feed.post/3kq",
+        accounts: ["https://pod.example/alice", "did:plc:alice"],
+      },
+    ]);
+  });
+
+  it("a release the pipeline couldn't take is retried until it lands", async () => {
+    let now = 1_000_000;
+    let down = true;
+    const unpins: string[] = [];
+    const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { holder: string };
+      unpins.push(body.holder);
+      return down ? new Response("", { status: 503 }) : ok({ released: 1 });
+    }) as unknown as typeof fetch;
+    const store = memoryReleaseRetryStore();
+    const pins = new CardImagePins({ pipelineBaseUrl: "http://pipeline:8090", token: "t", fetchImpl, retryStore: store, now: () => now });
+    const holder = "https://pod.example/alice/data/notes/9";
+
+    await pins.release(holder);
+    expect(await store.due(now + 30_000, 10)).toEqual([{ holder, since: 1_000_000 }]);
+    expect(await pins.retryDue()).toBe(0); // not due yet
+    expect(unpins).toHaveLength(1);
+
+    now += 30_000;
+    expect(await pins.retryDue()).toBe(0); // still down: rescheduled, first failure kept
+    expect(await store.due(now, 10)).toEqual([]);
+    expect(await store.due(now + 30_000, 10)).toEqual([{ holder, since: 1_000_000 }]);
+
+    down = false;
+    now += 30_000;
+    expect(await pins.retryDue()).toBe(1);
+    expect(await store.due(now + 3_600_000, 10)).toEqual([]);
+    expect(unpins).toEqual([holder, holder, holder]);
+  });
+
+  it("a new pin under the same holder cancels a queued release", async () => {
+    let down = true;
+    const fetchImpl = (async (url: string | URL | Request) =>
+      down ? new Response("", { status: 503 }) : ok(String(url).endsWith("/pin") ? { link: OUR_LINK } : { released: 1 })) as unknown as typeof fetch;
+    const store = memoryReleaseRetryStore();
+    const pins = new CardImagePins({ pipelineBaseUrl: "http://pipeline:8090", token: "t", fetchImpl, retryStore: store, now: () => 0 });
+    const holder = "at://did:plc:alice/app.bsky.feed.post/3kq";
+    await pins.release(holder);
+    down = false;
+    await pins.keep("https://news.example/og.jpg", holder);
+    expect(await store.due(Number.MAX_SAFE_INTEGER, 10)).toEqual([]);
+  });
+
+  it("the Redis store keeps the first failure and returns what is due", async () => {
+    const sets = new Map<string, Map<string, number>>();
+    const set = (key: string) => sets.get(key) ?? sets.set(key, new Map()).get(key)!;
+    const redis = {
+      async zadd(key: string, ...args: Array<string | number>) {
+        const nx = args[0] === "NX";
+        const [score, member] = nx ? [args[1], args[2]] : [args[0], args[1]];
+        if (nx && set(key).has(String(member))) return 0;
+        set(key).set(String(member), Number(score));
+        return 1;
+      },
+      async zrangebyscore(key: string, _min: string | number, max: string | number, _limit: "LIMIT", _offset: number, limit: number) {
+        return [...set(key)].filter(([, score]) => score <= Number(max)).sort((a, b) => a[1] - b[1]).slice(0, limit).map(([member]) => member);
+      },
+      async zmscore(key: string, ...members: string[]) {
+        return members.map((member) => (set(key).has(member) ? String(set(key).get(member)) : null));
+      },
+      async zrem(key: string, ...members: string[]) {
+        for (const member of members) set(key).delete(member);
+        return members.length;
+      },
+    };
+    const store = redisReleaseRetryStore(redis);
+    await store.schedule("a", 100, 10);
+    await store.schedule("a", 200, 150);
+    await store.schedule("b", 300, 20);
+    expect(await store.due(250, 10)).toEqual([{ holder: "a", since: 10 }]);
+    await store.remove("a");
+    expect(await store.due(1_000, 10)).toEqual([{ holder: "b", since: 20 }]);
+    expect([...sets.keys()].sort()).toEqual(["card-image-pins:release-due", "card-image-pins:release-since"]);
   });
 });
