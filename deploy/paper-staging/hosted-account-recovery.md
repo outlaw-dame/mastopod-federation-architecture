@@ -230,6 +230,31 @@ Use a separate recovery target and keep the current authorization authority
 reachable from it. The rehearsal may exercise these components with synthetic
 data while archive qualification proceeds separately.
 
+### Provider-side durable grant and account completion admission
+
+ActivityPods draft hosted-signup [#335](https://github.com/outlaw-dame/activity-pods/pull/335)
+initially opened only the public `unified-account-api` release gate.
+The existing `provider-capabilities.authorizeDurableAccountProvisioning`
+and `unified-account.create` coordinator-claim checks still required
+`NODE_ENV=test` plus disposable flags. [PR #378](https://github.com/outlaw-dame/activity-pods/pull/378)
+proposes to admit the **higher-assurance grant policy check** under
+a verified signed hosted-staging authorization and still requires a
+short-lived request-bound signup verification token, approved app and
+bearer, and exact origin/redirect. This does not turn on identity creation:
+`unified-account.create` and the native storage coordinator continue to
+deny hosted claims while role-isolated implementation remains incomplete.
+
+Before changing the downstream account claim gate, prove the hosted
+coordinator supplies an independently authenticated one-use claim
+with the exact owner, app and reservation scope; that any privilege
+or authorization expiry after receipt fails closed before irrevocable
+WebID/PLC/PDS side effects; and that a lost acknowledgment cannot
+cause duplicate identities. A configured HMAC challenge secret in
+the ordinary provider is **not proof of independent verifier custody**;
+that authority boundary requires a separate positive test and security
+review. Do not substitute legacy static verification tokens or trusted
+Boolean user verification.
+
 ### Hosted helper trust boundaries (required before positive signup)
 
 The present ActivityPods hosted-staging mode is **provider admission only**.
