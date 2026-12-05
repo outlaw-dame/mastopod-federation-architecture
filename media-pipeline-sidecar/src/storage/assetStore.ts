@@ -4,6 +4,7 @@ import { CanonicalAsset, type MediaAlternate } from '../contracts/CanonicalAsset
 import { config } from '../config/config';
 import { initRedis, redis } from '../queue/redisClient';
 import { mergePlaybackVariants, mergeStreamingManifests } from '../utils/playbackVariants';
+import { objectKeyFromCanonicalMediaUrl } from './cdnUrlBuilder';
 
 const redisIndexKey = `${config.assetStoreRedisPrefix}:ids`;
 const redisReadBatchSize = 128;
@@ -58,6 +59,13 @@ export function mergeCanonicalAsset(existing: CanonicalAsset, incoming: Canonica
     }, incoming);
   }
 
+  // A public record keeps public URLs only: a private ingest of the same bytes
+  // can't fill its gaps with private-tier objects, which unsigned delivery
+  // refuses, and which would then block a later public copy of that variant.
+  if (assetVisibility(existing) === 'public' && assetVisibility(incoming) === 'private') {
+    incoming = withoutPrivateTierUrls(incoming);
+  }
+
   const firstSeenAt = existing.firstSeenAt || existing.createdAt || incoming.firstSeenAt || incoming.createdAt;
   const ownerIds = [...new Set([
     ...(Array.isArray(existing.ownerIds) ? existing.ownerIds : []),
@@ -97,6 +105,44 @@ export function mergeCanonicalAsset(existing: CanonicalAsset, incoming: Canonica
     firstSeenAt,
     lastSeenAt: incoming.lastSeenAt || incoming.createdAt,
     ingestCount: (existing.ingestCount ?? 1) + 1
+  };
+}
+
+/** True for a URL of an object in the private tier (private/ or private-transient/). */
+export function isPrivateTierUrl(url: string | undefined): boolean {
+  if (!url) return false;
+  const privateBase = config.mediaPrivateBaseUrl?.replace(/\/$/, '');
+  const publicBase = config.mediaObjectPublicBaseUrl?.replace(/\/$/, '');
+  if (privateBase && privateBase !== publicBase && url.startsWith(`${privateBase}/`)) return true;
+  const key = objectKeyFromCanonicalMediaUrl(url);
+  if (key) return key.startsWith('private/') || key.startsWith('private-transient/');
+  try {
+    return /(^|\/)private(-transient)?\//.test(new URL(url).pathname);
+  } catch {
+    return false;
+  }
+}
+
+function publicUrl(url: string | undefined): string | undefined {
+  return url && !isPrivateTierUrl(url) ? url : undefined;
+}
+
+function withoutPrivateTierUrls(asset: CanonicalAsset): CanonicalAsset {
+  const { variants } = asset;
+  return {
+    ...asset,
+    gatewayUrl: publicUrl(asset.gatewayUrl),
+    variants: {
+      ...variants,
+      original: publicUrl(variants.original) ?? '',
+      preview: publicUrl(variants.preview),
+      thumbnail: publicUrl(variants.thumbnail),
+      playback: variants.playback?.filter((item) => !isPrivateTierUrl(item.url)),
+      alternates: variants.alternates?.filter((item) => !isPrivateTierUrl(item.url)),
+      streaming: variants.streaming?.filter(
+        (item) => !isPrivateTierUrl(item.url) && !(item.variants ?? []).some((variant) => isPrivateTierUrl(variant.url))
+      )
+    }
   };
 }
 
