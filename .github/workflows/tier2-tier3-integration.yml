@@ -168,7 +168,7 @@ jobs:
           ENABLE_INBOUND_WORKER=true ENABLE_OUTBOUND_WORKER=true ENABLE_OUTBOX_INTENT_WORKER=true \
           ENABLE_OPENSEARCH_INDEXER=true ENABLE_FEDIFY_RUNTIME_INTEGRATION=true \
           AP_RELAY_ACTOR_URLS=https://relay.test/actor \
-          APDM_INTEROP_PRIVATE_HOSTS=relay.test,remote.test REMOTE_FETCH_PRIVATE_HOSTS=relay.test,remote.test \
+          AP_INTEROP_ENABLE_MEDIA_FIXTURES=true APDM_INTEROP_PRIVATE_HOSTS=relay.test,remote.test REMOTE_FETCH_PRIVATE_HOSTS=relay.test,remote.test \
           ENABLE_XRPC_SERVER=false ENABLE_MEDIA_ASSET_SYNC=false ENABLE_ACCOUNT_PROVISIONING=false ENABLE_ENTRYWAY=false \
           ENABLE_MRF_ADMIN_API=false ENABLE_MODERATION_BRIDGE_API=false \
           ENABLE_AT_JETSTREAM=false ENABLE_AT_EXTERNAL_FIREHOSE=false \
@@ -179,7 +179,7 @@ jobs:
             sleep 1
           done
           curl -fsS http://127.0.0.1:18080/ready
-          curl -fsS https://sidecar.test/users/relay -H 'accept: application/activity+json' | tee "$ART/sidecar-relay-actor.json"
+          curl -fsS --cacert ../t23/certs/rootCA.crt https://sidecar.test/users/relay -H 'accept: application/activity+json' | tee "$ART/sidecar-relay-actor.json"
 
       - name: Verify relay flows end to end
         working-directory: fedify-sidecar
@@ -200,6 +200,16 @@ jobs:
             docker exec t23-redpanda rpk topic describe -p "$t" --brokers=127.0.0.1:19092 >> "$ART/topic-offsets.txt" 2>&1 || true
           done
           test -f "$ART/evidence.json" && cat "$ART/evidence.json" || true
+          # Artifacts are not always reachable from review tooling: print the
+          # parts that explain a failure straight into the job log too.
+          for f in t23-relay-server t23-relay-worker; do echo "::group::$f"; tail -80 "$ART/$f.log"; echo "::endgroup::"; done
+          echo "::group::sidecar (relay, delivery, hydration, search)"
+          grep -i -E 'relay|outbound|dlq|deliver|hydrat|signature|inbox|search index|error' "$ART/sidecar.log" | tail -200 || true
+          echo "::endgroup::"
+          echo "::group::peer"; tail -40 "$ART/peer.log"; echo "::endgroup::"
+          echo "::group::sidecar relay state"; cat "$ART/sidecar-relay-keys.txt"; for k in $(docker exec t23-redis valkey-cli KEYS 'ap:relay:state:*' 2>/dev/null); do docker exec t23-redis valkey-cli GET "$k"; done; echo "::endgroup::"
+          echo "::group::outbound DLQ"; docker exec t23-redis valkey-cli --raw XRANGE ap:queue:dlq:outbound:v1 - + COUNT 5 2>/dev/null | head -60 || true; docker exec t23-redis valkey-cli KEYS '*dlq*' 2>/dev/null || true; echo "::endgroup::"
+          echo "::group::relay redis"; cat "$ART/relay-redis-keys.txt"; echo "::endgroup::"
 
       - uses: actions/upload-artifact@v4
         if: always()
