@@ -291,6 +291,7 @@ jobs:
           export NODE_ENV=development PORT=18080 HOST=127.0.0.1 DOMAIN=sidecar.test
           export ACTIVITYPODS_URL=http://127.0.0.1:8793 ACTIVITYPODS_TOKEN="$AUTHORITY_TOKEN"
           export AT_SESSION_SECRET="tier23-ci-session-secret-$(printf '%040d' 0)"
+          export ATPROTO_PASSWORD_VERIFY_TOKEN=tier23-ci-password-verify-token AT_PDS_HOSTNAME=sidecar.test
           export REDPANDA_ENFORCE_TOPIC_GOVERNANCE=false APDM_COMPLETION_MARKER_V2_CUTOVER=fresh
           export SEARCH_BACKEND=opensearch OPENSEARCH_SSL_VERIFY=false ENABLE_OPENSEARCH_INDEXER=true
           export SEARCH_INDEXER_DLQ_TOPIC=ap.firehose.dlq.v1
@@ -355,7 +356,7 @@ jobs:
           done
           docker exec t23-redis valkey-cli INFO memory | grep -E 'used_memory_human|used_memory_peak_human' || true
           docker exec t23-redis valkey-cli DBSIZE || true
-          for f in "$ART"/evidence-*.json; do echo "::group::$f"; node -e 'const e=require(process.argv[1]);console.log(JSON.stringify({summary:e.summary,assertions:e.assertions},null,2))' "$f"; echo "::endgroup::"; done
+          for f in "$ART"/evidence-*.json; do [ -f "$f" ] || continue; echo "::group::$f"; node -e 'const e=require(process.argv[1]);console.log(JSON.stringify({summary:e.summary,assertions:e.assertions},null,2))' "$f"; echo "::endgroup::"; done
 
       - uses: actions/upload-artifact@v4
         if: always()
