@@ -286,6 +286,41 @@ traffic. A private Railway address alone is not authorization: use
 cryptographic request authentication, short-lived one-time PostgreSQL
 reservation/ticket fences, bounded request bodies and authenticated replies.
 
+#### Signed role and credential admission contract (implementation candidate)
+
+ActivityPods [PR #380](https://github.com/outlaw-dame/activity-pods/pull/380)
+adds a separate `hosted-staging-helper` authorization document and
+owner-only configuration loader for each literal role. It is stacked
+on draft #335 and does not yet start a helper listener or create a pool.
+
+- Sign each authorization offline using the existing operator key and
+  `sign-staging-authorization.cjs sign-helper`. Bind the role, exact
+  Railway project/environment/service IDs, private service domain,
+  PostgreSQL CA certificate DER SHA-256 and claim issuer public SPKI
+  DER SHA-256. Use distinct services and independently mounted
+  configurations; never sign multiple helper roles for the same service.
+- The helper process needs a reviewed environment allowlist. The
+  loader refuses ambient database, provider and other role secrets
+  rather than relying on a blacklist. Railway metadata is a scope
+  binding, not cryptographic workload attestation or proof of
+  operating-system isolation. Prove the launcher and mounts separately.
+- The new helper config requires a restricted login for its exact role,
+  the signed database host/name/port, and PostgreSQL TLS peer
+  verification using the pinned CA and a matching server certificate.
+  Do not accept `rejectUnauthorized: false` or a connection-string
+  TLS override. The older provider-only deployment-scope candidate
+  does not itself establish this stronger helper transport guarantee.
+- Recheck admission before irreversible side effects and after awaited
+  work; removal or changed content of an authorization/configuration
+  file must prevent further privileged admission. Do not treat these
+  local file checks as a substitute for current independent owner
+  consent, the immutable witness or durable PostgreSQL fencing.
+
+The actual independently credentialed pool/SQL privilege admission and
+authenticated private service adapters are the next implementation
+slice. The existing fixture-only executables must remain refused in
+hosted mode until those adapters and their integration tests exist.
+
 Acceptance must include an environment/credential inventory with only variable
 **names**, independently validated SQL role privileges, denied privilege
 inheritance, wrong-service-role and cross-account IDOR attempts, forged/replayed
