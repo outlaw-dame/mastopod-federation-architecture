@@ -14,7 +14,7 @@ import { InMemoryOpenSearchClient } from '../writer/OpenSearchClient.js';
 import { InMemorySearchDocAliasCache } from '../writer/SearchDocAliasCache.js';
 import { DefaultSearchDedupService } from '../aliases/SearchDedupService.js';
 import { SearchEventBus } from '../service/SearchEventBus.js';
-import { createSearchIndexerService } from '../service/SearchIndexerService.js';
+import { createSearchIndexerService, RedisAtSearchConsentStore } from '../service/SearchIndexerService.js';
 import type { IdentityAliasResolver, ResolvedIdentity } from '../identity/IdentityAliasResolver.js';
 import type { AtIngressEvent } from '../../at-adapter/ingress/AtIngressEvents.js';
 
@@ -126,6 +126,24 @@ describe('AtSearchProjector — verified ATProto ingress', () => {
     expect(authors.at(-1)).toMatchObject({ displayName: 'Bob', searchConsent: { publicSearchable: true } });
     await projector.onAtIngressEvent(commitEvent('create', 'app.bsky.feed.post', 'c', post('back')));
     expect(osClient.getAll().map((d) => d.text)).toEqual(['back']);
+  });
+
+  it('keeps an account opt-out until a profile change clears it, with no expiry', async () => {
+    const data = new Map<string, string>();
+    const setArgs: unknown[][] = [];
+    const redis = {
+      get: async (key: string) => data.get(key) ?? null,
+      set: async (key: string, value: string, ...args: Array<string | number>) => { setArgs.push(args); data.set(key, value); return 'OK'; },
+      del: async (key: string) => { data.delete(key); return 1; },
+    };
+    const store = new RedisAtSearchConsentStore(redis);
+    await store.setOptedOut('did:plc:optedout', true);
+    expect(await store.isOptedOut('did:plc:optedout')).toBe(true);
+    // No EX/PX: an author who never edits their profile again stays out.
+    expect(setArgs).toEqual([[]]);
+    await store.setOptedOut('did:plc:optedout', false);
+    expect(await store.isOptedOut('did:plc:optedout')).toBe(false);
+    expect(data.size).toBe(0);
   });
 
   it('removes a deleted or taken-down account, but not a deactivated one', async () => {

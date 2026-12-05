@@ -71,6 +71,7 @@ export interface SearchIndexerServiceConfig {
   redis: {
     get(key: string): Promise<string | null>;
     set(key: string, value: string, ...args: Array<string | number>): Promise<unknown>;
+    del?(key: string): Promise<unknown>;
   } | null;
   backpressureRetryDelayMs: number;
   maxProcessingAttempts: number;
@@ -605,10 +606,14 @@ export class SearchIndexerService {
 }
 
 const AT_CONSENT_KEY_PREFIX = 'search:at:no-unauthenticated:did:';
-const AT_CONSENT_TTL_SECONDS = 60 * 60 * 24 * 90;
 
-/** Profile self-label opt-outs, shared by indexer replicas, expiring after 90 days. */
-class RedisAtSearchConsentStore implements AtSearchConsentStore {
+/**
+ * Profile self-label opt-outs, shared by indexer replicas. An opt-out is kept
+ * until a verified profile change clears it: an author who never edits their
+ * profile again must not drift back into search when a timer runs out. Only
+ * opted-out authors take a key, so the set stays as small as they are.
+ */
+export class RedisAtSearchConsentStore implements AtSearchConsentStore {
   constructor(private readonly redis: NonNullable<SearchIndexerServiceConfig['redis']>) {}
 
   async isOptedOut(did: string): Promise<boolean> {
@@ -616,7 +621,14 @@ class RedisAtSearchConsentStore implements AtSearchConsentStore {
   }
 
   async setOptedOut(did: string, optedOut: boolean): Promise<void> {
-    await this.redis.set(this.key(did), optedOut ? '1' : '0', 'EX', AT_CONSENT_TTL_SECONDS);
+    if (optedOut) {
+      await this.redis.set(this.key(did), '1');
+    } else if (this.redis.del) {
+      await this.redis.del(this.key(did));
+    } else {
+      // Without DEL, a short-lived "not opted out" marker clears the key.
+      await this.redis.set(this.key(did), '0', 'EX', 60);
+    }
   }
 
   private key(did: string): string {

@@ -138,6 +138,27 @@ describe('DefaultAtIngressRelevancePolicy', () => {
     expect((await policy.classifyFrame({ eventType: '#sync', did: STRANGER, body: {} })).relevant).toBe(false);
   });
 
+  it('admits profile changes from a repo that interacted, so a consent revocation reaches search', async () => {
+    const { policy } = makePolicy();
+    const profile = {
+      blocks: blocksFor({ $type: 'app.bsky.actor.profile', labels: { values: [{ val: '!no-unauthenticated' }] } }),
+      ops: [{ action: 'update', path: 'app.bsky.actor.profile/self', cid: 'c' }],
+    };
+    expect((await policy.classifyFrame({ eventType: '#commit', did: STRANGER, body: profile })).relevant).toBe(false);
+
+    await policy.noteInteractionPublished(STRANGER);
+    const decision = await policy.classifyFrame({ eventType: '#commit', did: STRANGER, body: profile });
+    expect(decision).toMatchObject({ relevant: true, scope: 'interaction', reason: 'profile_from_interacting_repo' });
+
+    const ops = [
+      { action: 'update' as const, collection: 'app.bsky.actor.profile', rkey: 'self', cid: 'c', record: { $type: 'app.bsky.actor.profile' } },
+      { action: 'create' as const, collection: 'app.bsky.feed.post', rkey: 'p', cid: 'c', record: { text: 'unrelated' } },
+    ];
+    expect((await policy.filterVerifiedOps(STRANGER, decision, ops)).map((op) => op.rkey)).toEqual(['self']);
+    // A repo that never interacted gets no profile through either gate.
+    expect((await policy.filterVerifiedOps(OTHER, decision, ops)).map((op) => op.rkey)).toEqual([]);
+  });
+
   it('keeps only ops that reference a local account in the interaction scope', async () => {
     const { policy } = makePolicy();
     const decision = { relevant: true, scope: 'interaction' as const, reason: 'x' };

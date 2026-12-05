@@ -337,6 +337,12 @@ export class DefaultAtIngressRelevancePolicy implements AtIngressRelevancePolicy
       if (hasDeleteOp(body['ops']) && await this.interactions.hasInteracted(did)) {
         return { relevant: true, scope: 'interaction', reason: 'delete_from_interacting_repo' };
       }
+      // A profile change can carry the author's search consent
+      // (!no-unauthenticated). Once their interactions are in search, the
+      // revocation has to reach the projector too.
+      if (hasProfileOp(body['ops']) && await this.interactions.hasInteracted(did)) {
+        return { relevant: true, scope: 'interaction', reason: 'profile_from_interacting_repo' };
+      }
       return { relevant: false, scope: 'interaction', reason: 'unrelated_repo' };
     }
 
@@ -358,7 +364,7 @@ export class DefaultAtIngressRelevancePolicy implements AtIngressRelevancePolicy
     const kept: T[] = [];
     let interacted: boolean | undefined;
     for (const op of ops) {
-      if (op.action === 'delete') {
+      if (op.action === 'delete' || op.collection === PROFILE_COLLECTION) {
         interacted ??= await this.interactions.hasInteracted(did);
         if (interacted) kept.push(op);
         continue;
@@ -404,6 +410,17 @@ export class DefaultAtIngressRelevancePolicy implements AtIngressRelevancePolicy
     }
     return false;
   }
+}
+
+const PROFILE_COLLECTION = 'app.bsky.actor.profile';
+
+function hasProfileOp(ops: unknown): boolean {
+  if (!Array.isArray(ops)) return false;
+  return ops.some((op) => {
+    if (!op || typeof op !== 'object') return false;
+    const path = (op as Record<string, unknown>)['path'];
+    return typeof path === 'string' && path.startsWith(`${PROFILE_COLLECTION}/`);
+  });
 }
 
 function hasDeleteOp(ops: unknown): boolean {
