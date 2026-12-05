@@ -48,6 +48,9 @@ npm exec -- vitest run \
   src/protocol-bridge/tests/BridgeMediaDescriptorDurability.test.ts \
   src/feed/tests/FeedMediaLinker.test.ts \
   src/utils/tests/safeHttp.test.ts \
+  src/utils/tests/OutboxIntentDeduper.test.ts \
+  src/protocol-bridge/tests/ProtocolBridgeRuntime.test.ts \
+  src/at-adapter/blocks/tests/AtRemoteBlockChecker.test.ts \
   src/utils/tests/textSanitize.test.ts \
   src/protocol-bridge/tests/OpenGraphSecurity.test.ts \
   src/protocol-bridge/tests/OpenGraphAuthorAttribution.test.ts \
