@@ -252,7 +252,7 @@ export function canonicalizeUrl(input: string): CanonicalUrl | null {
   if (typeof input !== "string" || input.length > MAX_URL_LENGTH) return null;
   // As browsers do: leading and trailing C0 controls and spaces go, and so
   // does every tab, CR and LF.
-  let bytes = toByteString(input.trim())
+  let bytes = toByteString(input)
     .replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, "")
     .replace(/[\t\r\n]/g, "");
   const hash = bytes.indexOf("#");

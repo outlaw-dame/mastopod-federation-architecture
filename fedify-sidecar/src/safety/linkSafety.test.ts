@@ -91,6 +91,12 @@ describe("canonicalization", () => {
     expect(canonicalizeUrl("https://evil.example/a%3fb?x=%3f")?.url).toBe("https://evil.example/a?b?x=?");
   });
 
+  it("trims only what a browser trims, so trailing Unicode spaces stay in the path", () => {
+    expect(canonicalizeUrl("https://evil.example/login\u00a0")?.url).toBe("https://evil.example/login%C2%A0");
+    expect(canonicalizeUrl("https://evil.example/a\u2003?q=\u3000")?.url).toBe("https://evil.example/a%E2%80%83?q=%E3%80%80");
+    expect(canonicalizeUrl("  \t https://evil.example/a \n")?.url).toBe("https://evil.example/a");
+  });
+
   it("reads links as a browser does, so the host checked is the host visited", () => {
     expect(canonicalizeUrl("https://evil.example\\@good.example/")?.url).toBe("https://evil.example/@good.example/");
     expect(canonicalizeUrl("https:evil.example/x")?.url).toBe("https://evil.example/x");
