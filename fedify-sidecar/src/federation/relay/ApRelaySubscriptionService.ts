@@ -72,6 +72,11 @@ export interface ApRelaySubscriptionConfig {
    * Default: 5.
    */
   maxFetchAttempts?: number;
+  /**
+   * Relay actor URLs to follow the LitePub way (Follow{object: relay actor}).
+   * All others are followed the Mastodon way (Follow{object: as:Public}).
+   */
+  litePubRelayActorUrls?: string[];
   /** User-Agent for outbound HTTP requests to fetch relay actor documents. */
   userAgent?: string;
   /** Timeout (ms) for fetching a relay actor document. Default: 10 000. */
@@ -214,7 +219,7 @@ export function parseRelayActorUrls(raw: string | undefined): string[] {
   const seen = new Set<string>();
   const result: string[] = [];
   for (const segment of raw.split(",")) {
-    const validated = validateRelayActorUrl(segment);
+    const validated = validateRelayActorUrl(stripRelayDialect(segment));
     if (!validated) continue;
     const href = validated.href;
     if (seen.has(href)) continue;
@@ -222,6 +227,30 @@ export function parseRelayActorUrls(raw: string | undefined): string[] {
     result.push(href);
   }
   return result;
+}
+
+const LITEPUB_PREFIX = "litepub:";
+
+function stripRelayDialect(segment: string): string {
+  const trimmed = segment.trim();
+  return trimmed.toLowerCase().startsWith(LITEPUB_PREFIX) ? trimmed.slice(LITEPUB_PREFIX.length) : trimmed;
+}
+
+/**
+ * Relays listed as `litepub:<actor URL>` are followed the LitePub/Pleroma
+ * way (Follow{object: relay actor}). Every other relay gets the Mastodon
+ * relay Follow (Follow{object: as:Public}), which Activity-Relay, pub-relay,
+ * aode-relay and relay.fedi.buzz all accept; Activity-Relay v2 accepts only
+ * that form and answers 400 to a Follow of its actor.
+ */
+export function parseLitePubRelayActorUrls(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.toLowerCase().startsWith(LITEPUB_PREFIX))
+    .map((segment) => validateRelayActorUrl(segment.slice(LITEPUB_PREFIX.length))?.href)
+    .filter((href): href is string => typeof href === "string");
 }
 
 /**
@@ -258,6 +287,7 @@ export class ApRelaySubscriptionService {
   private timer: ReturnType<typeof setInterval> | null = null;
   private started = false;
   private readonly acceptedRefollowMs: number;
+  private readonly litePubRelays: Set<string>;
   private acceptedTargetsCache: { at: number; targets: AcceptedRelayTarget[] } | null = null;
 
   constructor(
@@ -276,6 +306,7 @@ export class ApRelaySubscriptionService {
     this.maxFetchAttempts = config.maxFetchAttempts ?? DEFAULT_MAX_FETCH_ATTEMPTS;
     this.userAgent = config.userAgent ?? "Fedify-Sidecar/1.0 (ActivityPods) relay-subscriber";
     this.actorFetchTimeoutMs = config.actorFetchTimeoutMs ?? DEFAULT_ACTOR_FETCH_TIMEOUT_MS;
+    this.litePubRelays = new Set(config.litePubRelayActorUrls ?? []);
     this.acceptedRefollowMs = Math.max(
       this.followStalenessMs,
       config.acceptedRefollowMs ?? DEFAULT_ACCEPTED_REFOLLOW_MS,
@@ -518,7 +549,9 @@ export class ApRelaySubscriptionService {
       id: activityId,
       type: "Follow",
       actor: this.localActorUri,
-      object: relayActorUrl,
+      object: this.litePubRelays.has(relayActorUrl)
+        ? relayActorUrl
+        : "https://www.w3.org/ns/activitystreams#Public",
       to: ["https://www.w3.org/ns/activitystreams#Public"],
     };
 

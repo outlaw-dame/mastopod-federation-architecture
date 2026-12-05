@@ -258,6 +258,7 @@ import { CanonicalAtprotoReportForwarder } from "./admin/moderation/CanonicalAtp
 import {
   ApRelaySubscriptionService,
   resolveRelayActorUrls,
+  parseLitePubRelayActorUrls,
 } from "./federation/relay/ApRelaySubscriptionService.js";
 import {
   AtJetstreamService,
@@ -1473,6 +1474,7 @@ async function main() {
         queue!,
         {
           relayActorUrls: config.apRelayActorUrls,
+          litePubRelayActorUrls: parseLitePubRelayActorUrls(process.env["AP_RELAY_ACTOR_URLS"]),
           localActorUri: relayLocalActorUri,
           domain: config.domain,
           resubscribeIntervalMs: config.apRelayResubscribeIntervalMs,

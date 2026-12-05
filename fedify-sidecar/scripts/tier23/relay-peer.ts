@@ -14,7 +14,7 @@
  *   GET  /control/received                             -> everything delivered to us
  */
 import Fastify from "fastify";
-import { signRequest } from "@fedify/fedify";
+import { signJsonLd, signRequest } from "@fedify/fedify";
 import { CryptographicKey, Person } from "@fedify/fedify/vocab";
 
 const listenHost = process.env["PEER_LISTEN_HOST"] ?? "127.0.0.1";
@@ -53,10 +53,16 @@ async function makeIdentity(username: string): Promise<Identity> {
 
 // "peer" is an ordinary account. "relay" is an ordinary account that merely
 // happens to live at /users/relay on another server (regression fixture).
+// "litepub" is a minimal LitePub-dialect relay (Pleroma style): followers
+// Follow its actor, and it shares posts as Announce{object: URL}. It lets the
+// run exercise the LitePub Follow and the Announce hydration path, which
+// Activity-Relay v2 (Mastodon dialect only) does not use.
 const identities: Record<string, Identity> = {
   peer: await makeIdentity("peer"),
   relay: await makeIdentity("relay"),
+  litepub: await makeIdentity("litepub"),
 };
+const litepubFollowers = new Map<string, string>(); // follower actor -> inbox
 
 const notes = new Map<string, Record<string, unknown>>();
 const received: Array<{ at: number; path: string; signature: string | null; body: unknown }> = [];
@@ -112,7 +118,29 @@ const recordInbox = async (request: any, reply: any) => {
   reply.status(202).send({ ok: true });
 };
 app.post("/inbox", recordInbox);
-app.post("/users/:name/inbox", recordInbox);
+app.post("/users/:name/inbox", async (request: any, reply: any) => {
+  const name = (request.params as { name: string }).name;
+  const body = request.body as Record<string, any>;
+  if (name === "litepub" && body?.type === "Follow" && typeof body.actor === "string") {
+    // Auto-accept, like an open LitePub relay.
+    const actorDoc = await fetch(body.actor, { headers: { accept: "application/activity+json" } }).then((r) => r.json()) as any;
+    const inbox = actorDoc?.endpoints?.sharedInbox ?? actorDoc?.inbox;
+    if (typeof inbox === "string") {
+      litepubFollowers.set(body.actor, inbox);
+      const litepubActor = identities["litepub"]!.actorUri;
+      const accept = {
+        "@context": "https://www.w3.org/ns/activitystreams",
+        id: `${litepubActor}/accepts/${crypto.randomUUID()}`,
+        type: "Accept",
+        actor: litepubActor,
+        object: body,
+        to: [body.actor],
+      };
+      setTimeout(() => { void signedPost("litepub", inbox, accept).catch(() => undefined); }, 200);
+    }
+  }
+  return recordInbox(request, reply);
+});
 
 app.post("/control/follow", async (request) => {
   const { inbox, object, as = "peer" } = request.body as { inbox: string; object: string; as?: string };
@@ -144,8 +172,8 @@ app.post("/control/post", async (request) => {
     url: noteId,
   };
   notes.set(noteId, note);
-  const activity = {
-    "@context": "https://www.w3.org/ns/activitystreams",
+  const unsigned = {
+    "@context": ["https://www.w3.org/ns/activitystreams", "https://w3id.org/security/v1"],
     id: `${noteId}/activity`,
     type: "Create",
     actor,
@@ -154,7 +182,49 @@ app.post("/control/post", async (request) => {
     cc: [`${actor}/followers`],
     object: note,
   };
+  // Mastodon-style relays forward the author's Create as-is to every
+  // subscriber, so it must carry a Linked Data Signature (RsaSignature2017)
+  // that the receiver can check against the author, as Mastodon does.
+  const peer = identities["peer"]!;
+  const activity = (await signJsonLd(unsigned, peer.privateKey, new URL(peer.keyId), {})) as Record<string, unknown>;
   return { noteId, activity, delivery: await signedPost("peer", inbox, activity) };
+});
+
+// Store a public note without delivering it anywhere.
+app.post("/control/note", async (request) => {
+  const { marker } = request.body as { marker: string };
+  const actor = identities["peer"]!.actorUri;
+  const noteId = `${publicOrigin}/notes/${crypto.randomUUID()}`;
+  notes.set(noteId, {
+    "@context": "https://www.w3.org/ns/activitystreams",
+    id: noteId,
+    type: "Note",
+    attributedTo: actor,
+    content: `<p>${marker} shared by a LitePub relay</p>`,
+    published: new Date().toISOString(),
+    to: [PUBLIC],
+    cc: [`${actor}/followers`],
+    url: noteId,
+  });
+  return { noteId };
+});
+
+// The LitePub relay shares a note as Announce{object: URL} to its followers.
+app.post("/control/litepub-announce", async (request) => {
+  const { noteId } = request.body as { noteId: string };
+  const litepubActor = identities["litepub"]!.actorUri;
+  const announce = {
+    "@context": "https://www.w3.org/ns/activitystreams",
+    id: `${litepubActor}/announces/${crypto.randomUUID()}`,
+    type: "Announce",
+    actor: litepubActor,
+    object: noteId,
+    to: [PUBLIC, `${litepubActor}/followers`],
+    published: new Date().toISOString(),
+  };
+  const deliveries = [];
+  for (const inbox of new Set(litepubFollowers.values())) deliveries.push(await signedPost("litepub", inbox, announce));
+  return { announce, followers: [...litepubFollowers.keys()], deliveries };
 });
 
 app.post("/control/send", async (request) => {

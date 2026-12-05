@@ -118,11 +118,25 @@ try {
   steps["ourRelayAccepted"] = ourAccept;
   assertions["sidecar relay Follow accepted by the relay"] = ourAccept.value !== null;
 
+  // 1b. The LitePub-dialect relay also accepted our LitePub-style Follow.
+  const litepubAccept = await waitFor("litepubRelayAccepted", async () => {
+    const keys = await redis.keys("ap:relay:state:*");
+    let accepted = 0;
+    for (const key of keys) {
+      const state = JSON.parse((await redis.get(key)) ?? "{}");
+      if (state.acceptedAt > 0) accepted++;
+    }
+    return accepted >= 2 ? accepted : null;
+  });
+  steps["bothRelaysAccepted"] = litepubAccept;
+  assertions["LitePub-dialect relay accepted our Follow too"] = litepubAccept.value !== null;
+
   // 2. An independent peer server subscribes to the same relay.
   const peerFollow = await json(`${peerControl}/control/follow`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ inbox: relayInbox, object: relayActor }),
+    // The Mastodon relay Follow: object is as:Public, sent to the relay inbox.
+    body: JSON.stringify({ inbox: relayInbox, object: "https://www.w3.org/ns/activitystreams#Public" }),
   });
   steps["peerFollowDelivery"] = peerFollow.body?.delivery;
   const peerAccept = await waitFor("peerAccepted", async () => {
@@ -158,6 +172,27 @@ try {
   const indexedCount = await searchCount(inboundMarker);
   steps["relayedIndexedCount"] = indexedCount;
   assertions["relayed post indexed exactly once"] = indexedCount === 1;
+
+  // 3b. LitePub relay: Announce{object: URL} is hydrated, checked and indexed.
+  const litepubMarker = `${marker}-litepub`;
+  const stored = await json(`${peerControl}/control/note`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ marker: litepubMarker }),
+  });
+  const litepubNoteId: string = stored.body?.noteId;
+  const announced = await json(`${peerControl}/control/litepub-announce`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ noteId: litepubNoteId }),
+  });
+  steps["litepubAnnounce"] = { noteId: litepubNoteId, followers: announced.body?.followers, deliveries: announced.body?.deliveries };
+  const hydratedAnnounce = await waitFor("litepubHydrated", async () =>
+    onTopic("ap.stream2.remote-public.v1", (v) => mentions(v, litepubNoteId) && mentions(v, litepubMarker))[0] ?? null);
+  assertions["LitePub relay Announce hydrated into Stream2"] = hydratedAnnounce.value !== null;
+  const litepubIndexed = await waitFor("litepubIndexed", async () => ((await searchCount(litepubMarker)) > 0 ? true : null));
+  steps["litepubIndexed"] = { ms: litepubIndexed.ms };
+  assertions["LitePub relay post searchable in OpenSearch"] = litepubIndexed.value !== null;
 
   // 4. Outbound through the relay: a local public post is published to the
   //    accepted relay, which re-shares it to the peer.

@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ApRelaySubscriptionService,
   DEFAULT_RELAY_ACTOR_URLS,
+  parseLitePubRelayActorUrls,
   parseRelayActorUrls,
   resolveRelayActorUrls,
 } from "./ApRelaySubscriptionService.js";
@@ -149,5 +150,30 @@ describe("relay acceptance tracking", () => {
     await followOnce(service);
     expect(queue.enqueueOutboxIntent).toHaveBeenCalledTimes(2);
     expect((await service.getRelayStatuses())[0]?.state).toBe("accepted");
+  });
+});
+
+describe("relay Follow dialect", () => {
+  it("follows the Mastodon way (object as:Public) by default", async () => {
+    mockRelayActor();
+    const { service, queue } = makeService();
+    await followOnce(service);
+    expect(JSON.parse(firstFollowActivity(queue)).object).toBe("https://www.w3.org/ns/activitystreams#Public");
+  });
+
+  it("follows the LitePub way (object = relay actor) for litepub: entries", async () => {
+    mockRelayActor();
+    const redis = fakeRedis();
+    const queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("1-0") };
+    const service = new ApRelaySubscriptionService(redis as any, queue as any, {
+      relayActorUrls: resolveRelayActorUrls(`litepub:${RELAY}`),
+      litePubRelayActorUrls: parseLitePubRelayActorUrls(`litepub:${RELAY}`),
+      localActorUri: LOCAL,
+      domain: "pods.test",
+    });
+    await followOnce(service);
+    const follow = JSON.parse(firstFollowActivity(queue));
+    expect(follow.object).toBe(RELAY);
+    expect(await service.handleRelayResponse(RELAY, { type: "Accept", object: follow })).toBe(true);
   });
 });
