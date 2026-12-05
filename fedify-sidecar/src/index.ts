@@ -255,7 +255,7 @@ import { AtprotoReportForwardingService } from "./admin/moderation/AtprotoReport
 import { CanonicalAtprotoReportForwarder } from "./admin/moderation/CanonicalAtprotoReportForwarder.js";
 import {
   ApRelaySubscriptionService,
-  parseRelayActorUrls,
+  resolveRelayActorUrls,
 } from "./federation/relay/ApRelaySubscriptionService.js";
 import {
   AtJetstreamService,
@@ -579,34 +579,9 @@ const config = {
   //   https://geekdom.social/relay
   //   https://blorbo.social/relay
   //   https://sunny.garden/relay
-  apRelayActorUrls: parseRelayActorUrls(
-    process.env["AP_RELAY_ACTOR_URLS"] ??
-    [
-      "https://relay.fedi.buzz/instance/mastodon.social",
-      "https://relay.fedi.buzz/instance/mastodon.online",
-      "https://relay.fedi.buzz/instance/flipboard.social",
-      "https://relay.fedi.buzz/instance/cosocial.ca",
-      "https://relay.fedi.buzz/instance/web.brid.gy",
-      "https://relay.fedi.buzz/instance/sigmoid.social",
-      "https://relay.fedi.buzz/instance/twit.social",
-      "https://relay.fedi.buzz/instance/blacktwitter.io",
-      "https://relay.fedi.buzz/instance/social.coop",
-      "https://relay.fedi.buzz/instance/mstdn.games",
-      "https://relay.fedi.buzz/instance/werd.social",
-      "https://relay.fedi.buzz/instance/Beige.party",
-      "https://relay.fedi.buzz/instance/glammr.us",
-      "https://relay.fedi.buzz/instance/dmv.community",
-      "https://relay.fedi.buzz/instance/mastodon.mit.edu",
-      "https://relay.fedi.buzz/instance/c.im",
-      "https://relay.fedi.buzz/instance/channel.org",
-      "https://relay.fedi.buzz/instance/dair-community.social",
-      "https://relay.fedi.buzz/instance/macaw.social",
-      "https://relay.fedi.buzz/instance/ursal.zone",
-      "https://relay.fedi.buzz/instance/geekdom.social",
-      "https://relay.fedi.buzz/instance/blorbo.social",
-      "https://relay.fedi.buzz/instance/sunny.garden",
-    ].join(",")
-  ),
+  // Unset or blank -> DEFAULT_RELAY_ACTOR_URLS (23 relay.fedi.buzz instance
+  // relays); "none" disables relay subscription entirely.
+  apRelayActorUrls: resolveRelayActorUrls(process.env["AP_RELAY_ACTOR_URLS"]),
   // AP_RELAY_LOCAL_ACTOR_URI: the local AP actor that sends Follow activities
   // to relay servers.  Must be an actor whose private key is held by
   // ActivityPods.  Defaults to https://${DOMAIN}/users/relay.
@@ -1558,6 +1533,12 @@ async function main() {
       outboxIntentWorker = createOutboxIntentWorker(queue, redpanda, {
         activityPubOutboundDeliveryPolicy,
         sharedInboxCache,
+        // Local public posts are also published to relays that accepted our
+        // Follow, so relays can re-share them. AP_RELAY_PUBLISH=false turns
+        // this off without dropping the relay subscription itself.
+        ...(apRelaySubscriptionService && process.env["AP_RELAY_PUBLISH"] !== "false"
+          ? { relayTargetProvider: apRelaySubscriptionService }
+          : {}),
       });
       startupTasks.push({
         name: "start outbox intent worker",
@@ -1690,6 +1671,12 @@ async function main() {
           providerActorInboxPaths: PROVIDER_ACTOR_INBOX_PATHS,
         } : {}),
         ...(providerInboxEventClient ? { providerInboxEventClient } : {}),
+        ...(apRelaySubscriptionService
+          ? {
+              relayResponseHandler: (actorUri: string, activity: Record<string, unknown>) =>
+                apRelaySubscriptionService!.handleRelayResponse(actorUri, activity),
+            }
+          : {}),
       });
       startupTasks.push({
         name: "start inbound worker",

@@ -80,6 +80,12 @@ export interface InboundWorkerConfig {
    */
   sidecarActorPaths?: Set<string>;
   /**
+   * Records a relay's Accept/Reject of our relay Follow. Invoked for
+   * activities delivered to a sidecar service-actor inbox. Returns true when
+   * the activity was recognised as such an answer.
+   */
+  relayResponseHandler?: (actorUri: string, activity: Record<string, unknown>) => Promise<boolean>;
+  /**
    * FEP-8fcf followers sync service.  When present, inbound activities with a
    * Collection-Synchronization header will trigger async digest comparison and
    * reconciliation.  Failures are swallowed — sync is optional per spec.
@@ -1518,6 +1524,22 @@ export class InboundWorker {
         const pathWithoutInbox = envelope.path.replace(/\/inbox$/, "");
         if (this.config.sidecarActorPaths.has(pathWithoutInbox)) {
           metrics.inboundActivityPubActivities.inc({ stage: "sidecar_actor", activity_type: activityType });
+          if (
+            this.config.relayResponseHandler &&
+            (activityType === "Accept" || activityType === "Reject")
+          ) {
+            try {
+              const handled = await this.config.relayResponseHandler(verifiedActorUri, activity);
+              if (handled) {
+                metrics.inboundActivityPubActivities.inc({ stage: "relay_response", activity_type: activityType });
+              }
+            } catch (err: any) {
+              logger.warn("Failed to record relay response", {
+                envelopeId: envelope.envelopeId,
+                error: err?.message ?? String(err),
+              });
+            }
+          }
           await this.queue.ack("inbound", messageId);
           const runProviderEffects = await shouldRunProviderEffects();
           if (isPublic && runProviderEffects) {

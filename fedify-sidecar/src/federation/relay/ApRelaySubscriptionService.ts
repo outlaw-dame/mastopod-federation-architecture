@@ -76,6 +76,11 @@ export interface ApRelaySubscriptionConfig {
   userAgent?: string;
   /** Timeout (ms) for fetching a relay actor document. Default: 10 000. */
   actorFetchTimeoutMs?: number;
+  /**
+   * Once a relay has Accepted our Follow, how long before we re-send it.
+   * Default: 7 days (never shorter than followStalenessMs).
+   */
+  acceptedRefollowMs?: number;
 }
 
 export interface ApRelaySubscriptionLogger {
@@ -89,6 +94,32 @@ interface RelayState {
   errorCount: number;
   lastErrorAt: number;
   nextRetryAt: number;
+  /** Inbox URL learned from the relay actor document. */
+  inboxUrl?: string;
+  /** id of the most recent Follow we sent to this relay. */
+  followId?: string;
+  /** When the relay last answered our Follow with Accept. */
+  acceptedAt?: number;
+  /** When the relay last answered our Follow with Reject. */
+  rejectedAt?: number;
+}
+
+/** A relay inbox our local public activities may be published to. */
+export interface AcceptedRelayTarget {
+  relayActorUrl: string;
+  inboxUrl: string;
+  deliveryUrl: string;
+  targetDomain: string;
+}
+
+export interface RelayStatus {
+  relayActorUrl: string;
+  state: "accepted" | "rejected" | "pending" | "never_followed";
+  lastFollowAt: number;
+  acceptedAt: number;
+  rejectedAt: number;
+  errorCount: number;
+  nextRetryAt: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -99,6 +130,23 @@ const DEFAULT_RESUBSCRIBE_INTERVAL_MS = 24 * 60 * 60 * 1_000; // 24 h
 const DEFAULT_FOLLOW_STALENESS_MS = 23 * 60 * 60 * 1_000;     // 23 h
 const DEFAULT_MAX_FETCH_ATTEMPTS = 5;
 const DEFAULT_ACTOR_FETCH_TIMEOUT_MS = 10_000;
+/** Accepted relays are re-followed weekly rather than daily. */
+const DEFAULT_ACCEPTED_REFOLLOW_MS = 7 * 24 * 60 * 60 * 1_000;
+/** How long the accepted-relay target list may be served from memory. */
+const ACCEPTED_TARGETS_CACHE_MS = 30_000;
+
+/**
+ * Default relay set used when AP_RELAY_ACTOR_URLS is unset or blank.
+ * Set AP_RELAY_ACTOR_URLS=none to subscribe to no relays.
+ */
+export const DEFAULT_RELAY_ACTOR_URLS: readonly string[] = [
+  "mastodon.social", "mastodon.online", "flipboard.social", "cosocial.ca",
+  "web.brid.gy", "sigmoid.social", "twit.social", "blacktwitter.io",
+  "social.coop", "mstdn.games", "werd.social", "Beige.party", "glammr.us",
+  "dmv.community", "mastodon.mit.edu", "c.im", "channel.org",
+  "dair-community.social", "macaw.social", "ursal.zone", "geekdom.social",
+  "blorbo.social", "sunny.garden",
+].map((host) => `https://relay.fedi.buzz/instance/${host}`);
 
 const REDIS_KEY_PREFIX = "ap:relay:state:";
 const REDIS_STATE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
@@ -161,6 +209,8 @@ export function validateRelayActorUrl(raw: string): URL | null {
  */
 export function parseRelayActorUrls(raw: string | undefined): string[] {
   if (!raw || raw.trim().length === 0) return [];
+  const lowered = raw.trim().toLowerCase();
+  if (lowered === "none" || lowered === "off" || lowered === "false") return [];
   const seen = new Set<string>();
   const result: string[] = [];
   for (const segment of raw.split(",")) {
@@ -172,6 +222,20 @@ export function parseRelayActorUrls(raw: string | undefined): string[] {
     result.push(href);
   }
   return result;
+}
+
+/**
+ * Resolve the relay list from the environment value.
+ *
+ * Unset or blank (Compose passes `${AP_RELAY_ACTOR_URLS:-}` as an empty
+ * string) means "use the default relay set" so relays are on by default.
+ * `none` / `off` / `false` is the explicit escape hatch for no relays.
+ */
+export function resolveRelayActorUrls(raw: string | undefined): string[] {
+  if (raw === undefined || raw.trim().length === 0) {
+    return parseRelayActorUrls(DEFAULT_RELAY_ACTOR_URLS.join(","));
+  }
+  return parseRelayActorUrls(raw);
 }
 
 // ---------------------------------------------------------------------------
@@ -193,6 +257,8 @@ export class ApRelaySubscriptionService {
 
   private timer: ReturnType<typeof setInterval> | null = null;
   private started = false;
+  private readonly acceptedRefollowMs: number;
+  private acceptedTargetsCache: { at: number; targets: AcceptedRelayTarget[] } | null = null;
 
   constructor(
     redis: Redis,
@@ -210,6 +276,10 @@ export class ApRelaySubscriptionService {
     this.maxFetchAttempts = config.maxFetchAttempts ?? DEFAULT_MAX_FETCH_ATTEMPTS;
     this.userAgent = config.userAgent ?? "Fedify-Sidecar/1.0 (ActivityPods) relay-subscriber";
     this.actorFetchTimeoutMs = config.actorFetchTimeoutMs ?? DEFAULT_ACTOR_FETCH_TIMEOUT_MS;
+    this.acceptedRefollowMs = Math.max(
+      this.followStalenessMs,
+      config.acceptedRefollowMs ?? DEFAULT_ACCEPTED_REFOLLOW_MS,
+    );
     this.logger = logger ?? {
       info: () => undefined,
       warn: () => undefined,
@@ -301,8 +371,12 @@ export class ApRelaySubscriptionService {
       return;
     }
 
-    // Already followed recently and not stale — skip.
-    if (state.lastFollowAt > 0 && now - state.lastFollowAt < this.followStalenessMs) {
+    // Already followed recently and not stale — skip. An Accepted relay only
+    // needs an occasional refresh; one that has not answered is retried on
+    // the shorter staleness window.
+    const accepted = isAccepted(state);
+    const staleAfter = accepted ? this.acceptedRefollowMs : this.followStalenessMs;
+    if (state.lastFollowAt > 0 && now - state.lastFollowAt < staleAfter) {
       metrics.apRelaySubscriptionAttempts.inc({ relay: relayActorUrl, status: "fresh_skip" });
       this.logger.info("[relay] Relay follow is still fresh, skipping", {
         relayActorUrl,
@@ -316,18 +390,23 @@ export class ApRelaySubscriptionService {
     if (!inboxUrl) return; // state already updated by fetchRelayInbox
 
     // Enqueue Follow activity via the outbound intent queue.
-    const enqueued = await this.enqueueFollow(relayActorUrl, inboxUrl);
-    if (!enqueued) return;
+    const followId = await this.enqueueFollow(relayActorUrl, inboxUrl);
+    if (!followId) return;
 
     metrics.apRelaySubscriptionAttempts.inc({ relay: relayActorUrl, status: "follow_enqueued" });
 
-    // Mark follow as sent.
+    // Mark follow as sent. Acceptance state is kept: a refresh Follow does not
+    // un-accept a relay that already accepted us.
     await this.saveState(relayActorUrl, {
+      ...state,
       lastFollowAt: now,
       errorCount: 0,
       lastErrorAt: state.lastErrorAt,
       nextRetryAt: 0,
+      inboxUrl,
+      followId,
     });
+    this.acceptedTargetsCache = null;
 
     this.logger.info("[relay] Enqueued Follow to relay", { relayActorUrl, inboxUrl });
   }
@@ -431,7 +510,7 @@ export class ApRelaySubscriptionService {
   // Internal: enqueue Follow
   // --------------------------------------------------------------------------
 
-  private async enqueueFollow(relayActorUrl: string, inboxUrl: string): Promise<boolean> {
+  private async enqueueFollow(relayActorUrl: string, inboxUrl: string): Promise<string | null> {
     const activityId = `https://${this.domain}/relay-subscriptions/${randomUUID()}`;
 
     const followActivity = {
@@ -463,7 +542,7 @@ export class ApRelaySubscriptionService {
 
     try {
       await this.queue.enqueueOutboxIntent(intent);
-      return true;
+      return activityId;
     } catch (err) {
       metrics.apRelaySubscriptionAttempts.inc({ relay: relayActorUrl, status: "enqueue_failed" });
       this.logger.error("[relay] Failed to enqueue Follow activity", {
@@ -471,8 +550,150 @@ export class ApRelaySubscriptionService {
         inboxUrl,
         err: String(err),
       });
+      return null;
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Relay responses (Accept / Reject of our Follow)
+  // --------------------------------------------------------------------------
+
+  /**
+   * Record a relay's answer to our Follow. Called by the inbound worker for
+   * activities delivered to the relay actor's inbox after HTTP-signature
+   * verification. Returns true when the activity was a recognised answer from
+   * one of our configured relays.
+   *
+   * Only the configured relay actor itself may answer, and only for a Follow
+   * we sent (matched by id, or by actor + object when the relay echoes a
+   * Follow without its id).
+   */
+  async handleRelayResponse(senderActorUri: string, activity: Record<string, unknown>): Promise<boolean> {
+    const type = activity["type"];
+    if (type !== "Accept" && type !== "Reject") return false;
+    const relayActorUrl = this.matchConfiguredRelay(senderActorUri);
+    if (!relayActorUrl) return false;
+
+    const state = await this.loadState(relayActorUrl);
+    if (!this.answersOurFollow(activity["object"], relayActorUrl, state)) {
+      metrics.apRelaySubscriptionAttempts.inc({ relay: relayActorUrl, status: "response_unmatched" });
+      this.logger.warn("[relay] Relay answer does not match a Follow we sent", { relayActorUrl, type });
       return false;
     }
+
+    const now = Date.now();
+    const next: RelayState = type === "Accept"
+      ? { ...state, acceptedAt: now }
+      : { ...state, rejectedAt: now };
+    await this.saveState(relayActorUrl, next);
+    this.acceptedTargetsCache = null;
+    metrics.apRelaySubscriptionAttempts.inc({
+      relay: relayActorUrl,
+      status: type === "Accept" ? "accepted" : "rejected",
+    });
+    this.logger.info(`[relay] Relay ${type === "Accept" ? "accepted" : "rejected"} our Follow`, { relayActorUrl });
+    return true;
+  }
+
+  /**
+   * Inboxes of relays that have accepted our Follow (and not rejected it
+   * since). Local public activities are published to these so the relay can
+   * re-share them. Served from a short in-memory cache.
+   */
+  async getAcceptedRelayTargets(): Promise<AcceptedRelayTarget[]> {
+    const cached = this.acceptedTargetsCache;
+    if (cached && Date.now() - cached.at < ACCEPTED_TARGETS_CACHE_MS) {
+      return cached.targets;
+    }
+    const targets: AcceptedRelayTarget[] = [];
+    for (const relayActorUrl of this.relayActorUrls) {
+      const state = await this.loadState(relayActorUrl);
+      if (!isAccepted(state) || !state.inboxUrl) continue;
+      let inbox: URL;
+      try {
+        inbox = new URL(state.inboxUrl);
+      } catch {
+        continue;
+      }
+      targets.push({
+        relayActorUrl,
+        inboxUrl: inbox.href,
+        deliveryUrl: inbox.href,
+        targetDomain: inbox.hostname,
+      });
+    }
+    this.acceptedTargetsCache = { at: Date.now(), targets };
+    return targets;
+  }
+
+  /** Per-relay subscription status, for operators and integration proofs. */
+  async getRelayStatuses(): Promise<RelayStatus[]> {
+    const out: RelayStatus[] = [];
+    for (const relayActorUrl of this.relayActorUrls) {
+      const state = await this.loadState(relayActorUrl);
+      out.push({
+        relayActorUrl,
+        state: isAccepted(state)
+          ? "accepted"
+          : (state.rejectedAt ?? 0) > 0
+            ? "rejected"
+            : state.lastFollowAt > 0
+              ? "pending"
+              : "never_followed",
+        lastFollowAt: state.lastFollowAt,
+        acceptedAt: state.acceptedAt ?? 0,
+        rejectedAt: state.rejectedAt ?? 0,
+        errorCount: state.errorCount,
+        nextRetryAt: state.nextRetryAt,
+      });
+    }
+    return out;
+  }
+
+  /** True when the actor URI is the local relay-following actor. */
+  isLocalRelayActor(actorUri: string): boolean {
+    return actorUri === this.localActorUri;
+  }
+
+  private matchConfiguredRelay(senderActorUri: string): string | null {
+    let sender: string;
+    try {
+      sender = new URL(senderActorUri).href;
+    } catch {
+      return null;
+    }
+    return this.relayActorUrls.find((url) => url === sender) ?? null;
+  }
+
+  private answersOurFollow(object: unknown, relayActorUrl: string, state: RelayState): boolean {
+    if (typeof object === "string") {
+      return typeof state.followId === "string" && object === state.followId;
+    }
+    if (!object || typeof object !== "object" || Array.isArray(object)) return false;
+    const follow = object as Record<string, unknown>;
+    if (typeof follow["id"] === "string" && typeof state.followId === "string" && follow["id"] === state.followId) {
+      return true;
+    }
+    const followObject = follow["object"];
+    const followObjectId = typeof followObject === "string"
+      ? followObject
+      : followObject && typeof followObject === "object"
+        ? (followObject as Record<string, unknown>)["id"]
+        : undefined;
+    const followActor = follow["actor"];
+    const followActorId = typeof followActor === "string"
+      ? followActor
+      : followActor && typeof followActor === "object"
+        ? (followActor as Record<string, unknown>)["id"]
+        : undefined;
+    const isOurFollowId = typeof follow["id"] === "string"
+      && (follow["id"] as string).startsWith(`https://${this.domain}/relay-subscriptions/`);
+    return (
+      (follow["type"] === undefined || follow["type"] === "Follow") &&
+      followActorId === this.localActorUri &&
+      (followObjectId === relayActorUrl || followObjectId === "https://www.w3.org/ns/activitystreams#Public") &&
+      (follow["id"] === undefined || isOurFollowId)
+    );
   }
 
   // --------------------------------------------------------------------------
@@ -494,6 +715,10 @@ export class ApRelaySubscriptionService {
         errorCount: parsed.errorCount ?? 0,
         lastErrorAt: parsed.lastErrorAt ?? 0,
         nextRetryAt: parsed.nextRetryAt ?? 0,
+        ...(typeof parsed.inboxUrl === "string" ? { inboxUrl: parsed.inboxUrl } : {}),
+        ...(typeof parsed.followId === "string" ? { followId: parsed.followId } : {}),
+        ...(typeof parsed.acceptedAt === "number" ? { acceptedAt: parsed.acceptedAt } : {}),
+        ...(typeof parsed.rejectedAt === "number" ? { rejectedAt: parsed.rejectedAt } : {}),
       };
     } catch {
       return blank;
@@ -515,4 +740,9 @@ export class ApRelaySubscriptionService {
       });
     }
   }
+}
+
+function isAccepted(state: RelayState): boolean {
+  const acceptedAt = state.acceptedAt ?? 0;
+  return acceptedAt > 0 && acceptedAt >= (state.rejectedAt ?? 0);
 }
