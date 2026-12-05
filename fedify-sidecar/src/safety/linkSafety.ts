@@ -234,7 +234,10 @@ export function canonicalizeUrl(input: string): CanonicalUrl | null {
   // before the query ("https://evil.example\@good.example/" goes to
   // evil.example). "host:port/..." without a scheme is a web link too.
   let scheme = "http";
-  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):(?!\d)/.exec(bytes);
+  // An explicit http(s) scheme counts whatever follows it ("https:123.example");
+  // any other "word:" not followed by a digit is another scheme, while
+  // "host:8080/..." is a schemeless web link with a port.
+  const schemeMatch = /^(https?):/i.exec(bytes) ?? /^([a-zA-Z][a-zA-Z0-9+.-]*):(?!\d)/.exec(bytes);
   if (schemeMatch) {
     scheme = schemeMatch[1]!.toLowerCase();
     if (scheme !== "http" && scheme !== "https") return null; // mailto:, javascript:, data: and the like

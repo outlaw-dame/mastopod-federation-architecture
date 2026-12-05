@@ -81,6 +81,8 @@ describe("canonicalization", () => {
     expect(canonicalizeUrl("HTTP:\\\\evil.example\\a\\b?c\\d")?.url).toBe("http://evil.example/a/b?c\\d");
     expect(canonicalizeUrl("https:///evil.example/")?.url).toBe("https://evil.example/");
     expect(canonicalizeUrl("evil.example:8443/x")?.url).toBe("http://evil.example/x");
+    expect(canonicalizeUrl("https:123.example/path")?.url).toBe("https://123.example/path");
+    expect(canonicalizeUrl("http:8080/x")?.url).toBe("http://0.0.31.144/x");
   });
 
   it("only checks web links", () => {
