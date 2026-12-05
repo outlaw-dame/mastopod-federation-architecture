@@ -5,6 +5,8 @@ import {
   ensureRedpandaCompressionCodec,
   hasNativeZstdSupport,
   parseZstdLevel,
+  parseZstdBatchLimit,
+  DEFAULT_ZSTD_MAX_BATCH_BYTES,
   resolveConfiguredRedpandaCompression,
   resolveRedpandaCompression,
 } from "../kafka-compression.js";
@@ -12,8 +14,11 @@ import {
 const { CompressionCodecs, CompressionTypes } = kafkaJs;
 const originalCompression = process.env["REDPANDA_COMPRESSION"];
 const originalLevel = process.env["REDPANDA_ZSTD_LEVEL"];
+const originalLimit = process.env["REDPANDA_ZSTD_MAX_BATCH_BYTES"];
 
 afterEach(() => {
+  if (originalLimit === undefined) delete process.env["REDPANDA_ZSTD_MAX_BATCH_BYTES"];
+  else process.env["REDPANDA_ZSTD_MAX_BATCH_BYTES"] = originalLimit;
   if (originalCompression === undefined) {
     delete process.env["REDPANDA_COMPRESSION"];
   } else {
@@ -129,6 +134,44 @@ describe("Redpanda Kafka compression", () => {
 
     expect(Buffer.from(decompressed).equals(activity)).toBe(true);
     expect(compressed.byteLength).toBeLessThan(activity.byteLength);
+  });
+
+  it("validates expanded batch limits independently of record and fetch limits", () => {
+    delete process.env["REDPANDA_ZSTD_MAX_BATCH_BYTES"];
+    expect(parseZstdBatchLimit()).toBe(DEFAULT_ZSTD_MAX_BATCH_BYTES);
+    expect(parseZstdBatchLimit(String(16*1024*1024))).toBe(16*1024*1024);
+    for (const invalid of ["0","Infinity","1e9","-1","32MiB","16777215","268435457","16777216.5"]) {
+      expect(()=>parseZstdBatchLimit(invalid)).toThrow(/Invalid REDPANDA_ZSTD_MAX_BATCH_BYTES/u);
+    }
+  });
+
+  it("bounds native decode expansion and refuses new unreadable batches while retaining rollback decode", async () => {
+    if (!hasNativeZstdSupport()) return;
+    const ceiling=16*1024*1024;
+    process.env["REDPANDA_ZSTD_MAX_BATCH_BYTES"]=String(2*ceiling);
+    resolveRedpandaCompression("zstd");
+    const oldWriter=CompressionCodecs[CompressionTypes.ZSTD]!();
+    const max=Buffer.alloc(ceiling,0x61);
+    const oversized=Buffer.alloc(ceiling+1,0x62);
+    const historical=await oldWriter.compress({buffer:oversized} as never);
+    expect(historical.byteLength).toBeLessThan(65536);
+    process.env["REDPANDA_ZSTD_MAX_BATCH_BYTES"]=String(ceiling);
+    resolveRedpandaCompression("zstd");
+    const bounded=CompressionCodecs[CompressionTypes.ZSTD]!();
+    const encoded=await bounded.compress({buffer:max} as never);
+    expect((await bounded.decompress(encoded)).equals(max)).toBe(true);
+    await expect(bounded.compress({buffer:oversized} as never)).rejects.toThrow(/ceiling/u);
+    await expect(bounded.decompress(historical)).rejects.toThrow();
+    await expect(bounded.decompress(Buffer.from("not a zstd frame"))).rejects.toThrow();
+    resolveRedpandaCompression("gzip");
+    const rollbackReader=CompressionCodecs[CompressionTypes.ZSTD]!();
+    expect((await rollbackReader.decompress(encoded)).equals(max)).toBe(true);
+    await expect(rollbackReader.decompress(historical)).rejects.toThrow();
+    // Re-open using the coordinated historical budget. Rejection did not
+    // mutate a stored batch or disable its subsequent authorized replay.
+    process.env["REDPANDA_ZSTD_MAX_BATCH_BYTES"]=String(2*ceiling);
+    resolveRedpandaCompression("gzip");
+    expect((await CompressionCodecs[CompressionTypes.ZSTD]!().decompress(historical)).equals(oversized)).toBe(true);
   });
 
   it("keeps the Zstd decoder registered after switching new writes to gzip on capable runtimes", () => {
