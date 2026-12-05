@@ -20,6 +20,7 @@ import { isRedisStreamCapacityError, REDIS_STREAM_RETRY_AFTER_SECONDS } from "./
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { Redis } from "ioredis";
 import { RemoteFetchService } from "./remote-fetch/RemoteFetchService.js";
+import { RelayAnnounceHydrator, RedisRelayHydrationClaims } from "./delivery/RelayAnnounceHydrator.js";
 import { registerRemoteFetchRoute } from "./remote-fetch/routes.js";
 import { evaluateActivityPubSubjectPolicy } from "./mrf/ActivityPubSubjectPolicy.js";
 import {
@@ -1115,6 +1116,55 @@ async function main() {
     const signingClient = createSigningClient();
     logger.info("Signing client initialized");
 
+    // Signed, policy-screened remote reads. One factory so ActivityPods'
+    // remote-fetch route and relay Announce hydration share the egress policy,
+    // blocks, subject rules and short read cache, each with its own per-domain
+    // rate budget (relay volume must never use up the pod's read budget).
+    let remoteFetchCacheRedis: Redis | null = null;
+    const createSidecarRemoteFetchService = (opts: {
+      rateLimitPrefix: string;
+      perDomainPerMinute: number;
+      maxBytes: number;
+      timeoutMs: number;
+    }): RemoteFetchService => {
+      const remoteFetchQueue = queue!;
+      if (!remoteFetchCacheRedis) {
+        remoteFetchCacheRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+        remoteFetchCacheRedis.on("error", (err: Error) =>
+          logger.error("Remote fetch cache Redis error", { error: err.message }),
+        );
+      }
+      const cacheRedis = remoteFetchCacheRedis;
+      return new RemoteFetchService({
+        sign: async (actorUri, url) => {
+          const result = await signingClient.signOne({ actorUri, method: "GET", targetUrl: url });
+          return result.ok ? { date: result.signedHeaders.date, signature: result.signedHeaders.signature } : null;
+        },
+        isDomainBlocked: (domain) => remoteFetchQueue.isDomainBlocked(domain),
+        checkDomainRateLimit: (domain) =>
+          remoteFetchQueue.checkDomainRateLimit(`${opts.rateLimitPrefix}:${domain}`, opts.perDomainPerMinute, 60),
+        subjectPolicy: async ({ url, actorUri, originHost }) => {
+          const decision = await evaluateActivityPubSubjectPolicy(mrfAdminStore, {
+            activityId: url,
+            actorUri,
+            actorWebId: actorUri,
+            originHost,
+          });
+          return decision?.appliedAction ?? "accept";
+        },
+        cache: {
+          get: (key) => cacheRedis.get(key),
+          set: async (key, value, ttlSeconds) => {
+            await cacheRedis.set(key, value, "EX", ttlSeconds);
+          },
+        },
+        instanceActorUri: config.apRelayLocalActorUri || `https://${config.domain}/users/relay`,
+        userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
+        maxBytes: opts.maxBytes,
+        timeoutMs: opts.timeoutMs,
+      });
+    };
+
     // FEP-8fcf Followers Sync Service (optional, feature-flagged)
     const followersSyncService: FollowersSyncService | undefined = config.enableFollowersSync
       ? new FollowersSyncService({
@@ -1640,8 +1690,54 @@ async function main() {
         ? buildProviderActorUriSet(config.domain)
         : undefined;
 
+      // Relay Announce hydration — on by default; AP_RELAY_HYDRATION=false is
+      // the escape hatch. LitePub relays send Announce{object: URL}; without
+      // this, relayed posts reach Stream2 with no content to search.
+      let relayAnnounceHydrator: RelayAnnounceHydrator | undefined;
+      if (process.env["AP_RELAY_HYDRATION"] !== "false") {
+        const relayHydrationRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+        relayHydrationRedis.on("error", (err: Error) =>
+          logger.error("Relay hydration Redis error", { error: err.message }),
+        );
+        const positiveInt = (raw: string | undefined, fallback: number): number => {
+          const value = Number.parseInt(raw ?? "", 10);
+          return Number.isFinite(value) && value > 0 ? value : fallback;
+        };
+        const relayFetchService = createSidecarRemoteFetchService({
+          rateLimitPrefix: "relay-hydrate",
+          perDomainPerMinute: positiveInt(process.env["AP_RELAY_HYDRATION_PER_DOMAIN_PER_MINUTE"], 120),
+          maxBytes: Math.max(1024, positiveInt(process.env["AP_RELAY_HYDRATION_MAX_BYTES"], 256 * 1024)),
+          timeoutMs: Math.max(1000, positiveInt(process.env["AP_RELAY_HYDRATION_TIMEOUT_MS"], 5_000)),
+        });
+        relayAnnounceHydrator = new RelayAnnounceHydrator({
+          fetch: (request) => relayFetchService.fetch(request),
+          claims: new RedisRelayHydrationClaims(
+            relayHydrationRedis,
+            positiveInt(process.env["AP_RELAY_HYDRATION_DEDUPE_TTL_SECONDS"], 24 * 3600),
+          ),
+          maxInFlight: positiveInt(process.env["AP_RELAY_HYDRATION_MAX_IN_FLIGHT"], 8),
+          onClaimError: (error) =>
+            logger.warn("Relay hydration claim store error (fetching without dedupe)", {
+              error: error instanceof Error ? error.message : String(error),
+            }),
+        });
+        logger.info("Relay Announce hydration enabled");
+      } else {
+        logger.warn("Relay Announce hydration disabled (AP_RELAY_HYDRATION=false): relayed Announce{object: URL} will not be searchable");
+      }
+      const relayActorUris = new Set<string>();
+      for (const url of config.apRelayActorUrls) {
+        try {
+          relayActorUris.add(new URL(url).href);
+        } catch {
+          // validated upstream; ignore anything unparseable
+        }
+      }
+
       inboundWorker = createInboundWorker(queue, redpanda, {
         capabilityGate,
+        ...(relayAnnounceHydrator ? { relayAnnounceHydrator } : {}),
+        ...(relayActorUris.size > 0 ? { relayActorUris } : {}),
         fedifyRuntimeIntegrationEnabled: config.enableFedifyRuntimeIntegration,
         ...(fedifyAdapter ? { adapter: fedifyAdapter } : {}),
         ...(sidecarActorPaths.size > 0 ? { sidecarActorPaths } : {}),
@@ -2762,37 +2858,11 @@ async function main() {
     // objects and collections (and its /proxy endpoint) come through here, so
     // they get the egress policy, blocks, subject rules and rate limits.
     if (config.sidecarToken) {
-      const remoteFetchQueue = queue;
-      const remoteFetchRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
-      remoteFetchRedis.on("error", (err: Error) =>
-        logger.error("Remote fetch cache Redis error", { error: err.message }),
-      );
       const remoteFetchPerDomainPerMinute = Math.max(1, Number(process.env["REMOTE_FETCH_PER_DOMAIN_PER_MINUTE"] ?? 300) || 300);
-      const remoteFetchService = new RemoteFetchService({
-        sign: async (actorUri, url) => {
-          const result = await signingClient.signOne({ actorUri, method: "GET", targetUrl: url });
-          return result.ok ? { date: result.signedHeaders.date, signature: result.signedHeaders.signature } : null;
-        },
-        isDomainBlocked: (domain) => remoteFetchQueue.isDomainBlocked(domain),
+      const remoteFetchService = createSidecarRemoteFetchService({
         // Its own counter: heavy reading must not use up delivery's per-domain budget.
-        checkDomainRateLimit: (domain) => remoteFetchQueue.checkDomainRateLimit(`fetch:${domain}`, remoteFetchPerDomainPerMinute, 60),
-        subjectPolicy: async ({ url, actorUri, originHost }) => {
-          const decision = await evaluateActivityPubSubjectPolicy(mrfAdminStore, {
-            activityId: url,
-            actorUri,
-            actorWebId: actorUri,
-            originHost,
-          });
-          return decision?.appliedAction ?? "accept";
-        },
-        cache: {
-          get: (key) => remoteFetchRedis.get(key),
-          set: async (key, value, ttlSeconds) => {
-            await remoteFetchRedis.set(key, value, "EX", ttlSeconds);
-          },
-        },
-        instanceActorUri: config.apRelayLocalActorUri || `https://${config.domain}/users/relay`,
-        userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
+        rateLimitPrefix: "fetch",
+        perDomainPerMinute: remoteFetchPerDomainPerMinute,
         maxBytes: Math.max(1024, Number(process.env["REMOTE_FETCH_MAX_BYTES"] ?? 1024 * 1024) || 1024 * 1024),
         timeoutMs: Math.max(1000, Number(process.env["REMOTE_FETCH_TIMEOUT_MS"] ?? 10_000) || 10_000),
       });

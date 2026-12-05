@@ -134,6 +134,8 @@ services:
       # Leave empty to let the runtime derive https://${DOMAIN}/users/relay.
       - AP_RELAY_LOCAL_ACTOR_URI=${AP_RELAY_LOCAL_ACTOR_URI:-}
       - AP_RELAY_RESUBSCRIBE_INTERVAL_MS=${AP_RELAY_RESUBSCRIBE_INTERVAL_MS:-86400000}
+      # Relay Announce{object: URL} hydration for search; false = escape hatch.
+      - AP_RELAY_HYDRATION=${AP_RELAY_HYDRATION:-true}
 
       # Memory API AP ingress webhook (relay content forwarding).
       # Default targets the 'api' service in memory/docker-compose.local.yml on

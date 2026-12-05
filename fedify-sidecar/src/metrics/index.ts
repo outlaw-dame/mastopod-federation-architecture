@@ -281,6 +281,13 @@ export const inboundActivityPubActivities = new Counter({
   registers: [registry],
 });
 
+export const apRelayHydration = new Counter({
+  name: "fedify_ap_relay_hydration_total",
+  help: "Relay Announce{object: URL} hydration attempts by outcome (hydrated, skipped, rejected, error) and reason",
+  labelNames: ["outcome", "reason"] as const,
+  registers: [registry],
+});
+
 // ============================================================================
 // Outbound Webhook Metrics
 // ============================================================================
@@ -577,6 +584,7 @@ export const metrics = {
   inboundSignatureFailures,
   inboundLatency,
   inboundActivityPubActivities,
+  apRelayHydration,
 
   // Outbound webhook
   outboundWebhookRequestsTotal,

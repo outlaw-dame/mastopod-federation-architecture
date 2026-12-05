@@ -25,6 +25,9 @@ import {
 } from '../../utils/searchConsent.js';
 
 export class ApSearchProjector {
+  /** Object types indexed from a Tier 2 hydrated relay Announce. */
+  static readonly ANNOUNCE_OBJECT_TYPES: ReadonlySet<string> = new Set(['Note', 'Article', 'Page']);
+
   constructor(
     private readonly identityResolver: IdentityAliasResolver,
     private readonly eventPublisher: EventPublisher
@@ -45,12 +48,36 @@ export class ApSearchProjector {
       return;
     }
 
-    if (activity.type !== 'Create') return;
+    let object: any;
+    let actorUri: string | undefined;
+    let authorDocument: unknown;
+    let fromRelay = false;
 
-    const object = activity.object;
-    if (!object || typeof object !== 'object' || object.type !== 'Note') return;
+    if (activity.type === 'Create') {
+      object = activity.object;
+      if (!object || typeof object !== 'object' || object.type !== 'Note') return;
+      actorUri = typeof activity.actor === 'string' ? activity.actor : activity.actor?.id;
+      authorDocument = activity.actor && typeof activity.actor === 'object' ? activity.actor : undefined;
+    } else if (activity.type === 'Announce') {
+      // A relay's Announce{object: URL} carries nothing to index. Tier 2
+      // dereferences it from the object's origin, verifies it and inlines it
+      // (meta.relayHydration). Only that verified form is indexed: an inline
+      // object in an arbitrary remote Announce is the booster's claim about
+      // someone else's post, so Tier 3 never trusts it on its own.
+      const hydration = event.meta?.relayHydration;
+      object = activity.object;
+      if (!hydration || event.origin === 'local') return;
+      if (!object || typeof object !== 'object' || !ApSearchProjector.ANNOUNCE_OBJECT_TYPES.has(object.type)) return;
+      if (typeof object.id !== 'string' || object.id !== hydration.objectId) return;
+      // The author is the object's (verified) attributedTo, never the relay.
+      actorUri = typeof hydration.authorUri === 'string' ? hydration.authorUri : undefined;
+      const attributedTo = Array.isArray(object.attributedTo) ? object.attributedTo[0] : object.attributedTo;
+      authorDocument = attributedTo && typeof attributedTo === 'object' ? attributedTo : undefined;
+      fromRelay = true;
+    } else {
+      return;
+    }
 
-    const actorUri = typeof activity.actor === 'string' ? activity.actor : activity.actor?.id;
     if (!actorUri) return;
 
     const objectUri = typeof object.id === 'string' ? object.id : undefined;
@@ -58,17 +85,17 @@ export class ApSearchProjector {
 
     const searchConsent =
       normalizePublicSearchConsent(event.meta?.searchConsent) ??
-      resolvePublicSearchConsent(object, {
-        attributedToActor:
-          activity.actor && typeof activity.actor === 'object' ? activity.actor : undefined,
-      });
+      resolvePublicSearchConsent(object, { attributedToActor: authorDocument as any });
 
     // Backward compatibility: when no explicit consent signal is present,
     // keep indexing public-addressed content (legacy liberal default).
-    // Explicit consent signals remain authoritative.
+    // Explicit consent signals remain authoritative. A relay Announce's own
+    // addressing says nothing about the post, so only the object counts there.
     const shouldIndex = searchConsent.explicitlySet
       ? isPublicSearchIndexable(object, { consent: searchConsent })
-      : this.isPublic(activity) || this.isPublic(object);
+      : fromRelay
+        ? this.isPublic(object)
+        : this.isPublic(activity) || this.isPublic(object);
 
     if (!shouldIndex) {
       return;

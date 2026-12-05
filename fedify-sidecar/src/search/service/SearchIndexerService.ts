@@ -253,7 +253,12 @@ export class SearchIndexerService {
     if (!raw) return false;
     try {
       const source = JSON.parse(raw) as any;
-      return source?.activity?.type === 'Create' && source?.activity?.object?.type === 'Note';
+      const activity = source?.activity;
+      if (activity?.type === 'Create') return activity?.object?.type === 'Note';
+      // Tier 2 hydrated relay Announce: projects to exactly one content upsert, like Create/Note.
+      return activity?.type === 'Announce'
+        && Boolean(source?.meta?.relayHydration)
+        && ApSearchProjector.ANNOUNCE_OBJECT_TYPES.has(activity?.object?.type);
     } catch {
       return false;
     }
@@ -304,7 +309,7 @@ export class SearchIndexerService {
           continue;
         }
         if (projected.length !== 1 || projected[0]!.topic !== 'search.public.upsert.v1') {
-          throw new Error('AP Create/Note produced a non-batchable search projection');
+          throw new Error('AP content event produced a non-batchable search projection');
         }
         plans.push({
           message,
