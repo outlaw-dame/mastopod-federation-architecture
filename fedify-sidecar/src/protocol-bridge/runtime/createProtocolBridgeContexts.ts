@@ -31,6 +31,11 @@ export interface ProtocolBridgeContextOptions {
    * are not referenced or are taken down.
    */
   localBlobPublicUrl?: (did: string, cid: string) => Promise<string | null>;
+  /** Keeps our own copy of card images this server builds (CardImagePins). */
+  cardImages?: {
+    keep(imageUrl: string, holder: string, accounts?: readonly string[]): Promise<string | null>;
+    release(holder: string): Promise<void>;
+  };
 }
 
 export function createProtocolBridgeContexts(
@@ -55,6 +60,13 @@ export function createProtocolBridgeContexts(
       };
     },
     resolveBlobUrl: async (did, cid) => resolveBlobUrl(identityRepo, did, cid, options.localPdsOrigin, options.localBlobPublicUrl),
+    ...(options.cardImages
+      ? {
+          keepCardImage: (imageUrl: string, holder: string, accounts?: readonly string[]) =>
+            options.cardImages!.keep(imageUrl, holder, accounts),
+          releaseCardImages: (holder: string) => options.cardImages!.release(holder),
+        }
+      : {}),
     resolveActivityObject: options.activityResolver
       ? async (activityId, resolutionOptions) =>
           options.activityResolver!.resolveActivityObject(activityId, resolutionOptions)

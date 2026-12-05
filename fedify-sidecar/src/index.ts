@@ -172,6 +172,7 @@ import { ActivityPubBridgeProfileMediaClient } from "./protocol-bridge/runtime/A
 import { AtprotoAttachmentMediaResolver } from "./protocol-bridge/runtime/AtprotoAttachmentMediaResolver.js";
 import { AtprotoProfileMediaResolver } from "./protocol-bridge/runtime/AtprotoProfileMediaResolver.js";
 import { AtprotoLinkPreviewThumbResolver } from "./protocol-bridge/runtime/AtprotoLinkPreviewThumbResolver.js";
+import { CardImagePins, redisReleaseRetryStore } from "./protocol-bridge/runtime/CardImagePins.js";
 import { AtIngressRuntime } from "./at-adapter/ingress/AtIngressRuntime.js";
 import { buildAtExternalFirehoseBootstrap, parseAtExternalFirehoseSources } from "./at-adapter/ingress/AtExternalFirehoseBootstrap.js";
 import {
@@ -3550,6 +3551,31 @@ async function main() {
             aliasStore,
             {
               localPdsOrigin: config.atOauthResourceServerOrigin,
+              // Card images of our own posts: our pinned copy (CardImagePins).
+              // On whenever the pipeline's internal API is configured;
+              // CARD_IMAGE_PINS=false keeps the page's own image URL instead.
+              ...(process.env["CARD_IMAGE_PINS"] !== "false" &&
+              process.env["MEDIA_PIPELINE_BLOB_BASE_URL"] &&
+              process.env["MEDIA_PIPELINE_BLOB_TOKEN"]
+                ? {
+                    cardImages: (() => {
+                      // Failed releases wait in Redis (shared by every replica)
+                      // and are retried until the pipeline takes them.
+                      const pins = new CardImagePins({
+                        pipelineBaseUrl: process.env["MEDIA_PIPELINE_BLOB_BASE_URL"],
+                        token: process.env["MEDIA_PIPELINE_BLOB_TOKEN"],
+                        retryStore: redisReleaseRetryStore(
+                          new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379"),
+                        ),
+                        logger: {
+                          warn: (message: string, meta?: Record<string, unknown>) => logger.warn(message, meta),
+                        },
+                      });
+                      pins.start();
+                      return pins;
+                    })(),
+                  }
+                : {}),
               localBlobPublicUrl: async (did: string, cid: string) => {
                 if (!blobStore.publicUrl || (await blobLifecycle.access(did, cid)) !== "ok") return null;
                 const meta = await blobStore.getBlobMetadata(did, cid);

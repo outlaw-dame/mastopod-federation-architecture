@@ -4,6 +4,7 @@ import type { CanonicalProvenance } from "../../canonical/CanonicalEnvelope.js";
 import { buildCanonicalIntentId } from "../../idempotency/CanonicalIntentIdBuilder.js";
 import type { TranslationContext } from "../../ports/ProtocolBridgePorts.js";
 import type { ProtocolTranslator } from "../../registry/TranslatorRegistry.js";
+import { releaseCardImages } from "../../runtime/CardImagePins.js";
 
 const bridgeSchema = z.object({
   originProtocol: z.enum(["activitypub", "atproto"]),
@@ -48,6 +49,7 @@ async function translateDeleteEnvelope(
   const now = (ctx.now ?? (() => new Date()))();
   const sourceAccountRef = await ctx.resolveActorRef({ did: envelope.repoDid });
   const uri = envelope.uri ?? deriveUri(envelope.repoDid, envelope.rkey);
+  if (ctx.fetchLinkPreviews !== false) releaseCardImages(ctx, uri);
   const objectRef = await ctx.resolveObjectRef({
     canonicalObjectId: envelope.canonicalRefId ?? uri,
     atUri: uri,

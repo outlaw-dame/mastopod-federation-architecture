@@ -11,7 +11,7 @@ import { objectKeyFromCanonicalMediaUrl } from '../storage/cdnUrlBuilder';
 import { deleteFromFilebase } from '../storage/filebaseClient';
 import { purgeCdnUrls } from '../storage/cdnPurge';
 import { LOCAL_BLOB_KEYS, withAssetGcLock, type AssetGcStore } from '../storage/assetGc';
-import { RemoteMediaCache, type RemoteCacheStore, signRemoteProxyPath, verifyRemoteProxyPathWithRotation } from './remoteMediaCache';
+import { normalizeRemoteAccount, RemoteMediaCache, type RemoteCacheStore, signRemoteProxyPath, verifyRemoteProxyPathWithRotation } from './remoteMediaCache';
 import { isInternalBearerAuthorized } from '../server/internalBlobs';
 
 /**
@@ -45,6 +45,15 @@ export async function remoteMediaCache(): Promise<RemoteMediaCache> {
 
 export function isRemoteOwner(ownerId: string | undefined): boolean {
   return typeof ownerId === 'string' && ownerId.startsWith(REMOTE_OWNER_PREFIX);
+}
+
+function isRemoteAccount(value: string): boolean {
+  try {
+    normalizeRemoteAccount(value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Deletes a remote asset's objects and record unless a local account also holds the bytes. */
@@ -195,6 +204,36 @@ export async function handleRemoteMediaProxy(request: IncomingMessage, response:
   return true;
 }
 
+/**
+ * Starts fetching a pinned source now unless it is cached, blocked, failed
+ * recently or already being fetched. Same limits as a view: per remote host,
+ * overall, and never crowding local uploads out of the fetch queue. When a
+ * limit says no, the first view fetches it instead. Returns whether a fetch
+ * is under way.
+ */
+async function startPinnedFetch(remote: RemoteMediaCache, sourceUrl: string): Promise<boolean> {
+  const entry = await remote.lookup(sourceUrl);
+  if (entry && (await loadAsset(entry.sha256))) return false;
+  if (await remote.isBlocked(sourceUrl, entry?.sha256)) return false;
+  if (!(await fetchQueueHasRoom())) return false;
+  const admission = await remote.admitFetch(sourceUrl, {
+    perHostPerMinute: config.remoteMediaFetchesPerHostPerMinute,
+    perMinute: config.remoteMediaFetchesPerMinute
+  });
+  if (admission !== 'ok') return false;
+  if (!(await remote.claimFetch(sourceUrl))) return true;
+  await enqueue(MediaStreams.FETCH, {
+    sourceUrl,
+    ownerId: `${REMOTE_OWNER_PREFIX}${new URL(sourceUrl).host}`,
+    visibility: 'public',
+    traceId: randomUUID(),
+    alt: '',
+    contentWarning: '',
+    isSensitive: 'false'
+  });
+  return true;
+}
+
 /** Remote fetches stop being admitted at half the stream's trim threshold. */
 async function fetchQueueHasRoom(): Promise<boolean> {
   try {
@@ -238,11 +277,16 @@ function send(response: ServerResponse, status: number, headers: Record<string, 
  *   POST /internal/remote-media/unblock  {"sourceUrl"?, "sha256"?}
  *   POST /internal/remote-media/block-account    {"accounts": [...], "reason"}  (suspension)
  *   POST /internal/remote-media/unblock-account  {"accounts": [...]}
+ *   POST /internal/remote-media/pin      {"url", "holder", "account"?, "accounts"?, "at"?} -> {"link", "fetching"}
+ *                                        A link-card image of one of our own posts (holder: the post's
+ *                                        id). It is fetched now, so the copy is the image as it was when
+ *                                        the post was made, and kept while the post exists.
+ *   POST /internal/remote-media/unpin    {"holder", "before"?} -> {"released", "kept"?}  (the post was deleted)
  * Links are only made for http(s) URLs; the proxy key never leaves this service.
  */
 export async function handleRemoteMediaInternal(request: IncomingMessage, response: ServerResponse): Promise<boolean> {
   const url = new URL(request.url || '/', 'http://localhost');
-  const action = /^\/internal\/remote-media\/(links|block|unblock|block-account|unblock-account|status)$/.exec(url.pathname)?.[1];
+  const action = /^\/internal\/remote-media\/(links|block|unblock|block-account|unblock-account|status|pin|unpin)$/.exec(url.pathname)?.[1];
   if (!action) return false;
   if (!isInternalBearerAuthorized(request.headers.authorization)) {
     sendJson(response, 401, { error: 'unauthorized' });
@@ -253,7 +297,7 @@ export async function handleRemoteMediaInternal(request: IncomingMessage, respon
     return true;
   }
   // Only minting proxy links needs the proxy configured; takedowns never do.
-  if (action === 'links' && (!config.remoteMediaProxySecret || !config.remoteMediaProxyBaseUrl)) {
+  if ((action === 'links' || action === 'pin') && (!config.remoteMediaProxySecret || !config.remoteMediaProxyBaseUrl)) {
     sendJson(response, 409, { error: 'remote-media-proxy-disabled' });
     return true;
   }
@@ -293,6 +337,42 @@ export async function handleRemoteMediaInternal(request: IncomingMessage, respon
       if (signed) links[source] = signed;
     }
     sendJson(response, 200, { links });
+    return true;
+  }
+
+  if (action === 'pin' || action === 'unpin') {
+    const holder = typeof body.holder === 'string' ? body.holder : '';
+    const remote = await remoteMediaCache();
+    if (action === 'unpin') {
+      try {
+        // `before` (epoch ms): when the post was deleted. A retried release
+        // then leaves alone a pin made later under a reused id or AT-URI.
+        const before = typeof body.before === 'number' && Number.isFinite(body.before) ? body.before : undefined;
+        const released = await remote.unpinHolder(holder, { pinnedBefore: before });
+        sendJson(response, 200, released === 'newer-pin' ? { released: 0, kept: 'newer-pin' } : { released });
+      } catch {
+        sendJson(response, 400, { error: 'invalid-holder' });
+      }
+      return true;
+    }
+    const source = typeof body.url === 'string' ? body.url : '';
+    // The posting account (its ActivityPub actor and DID): linked to the
+    // source so a suspension of either reaches the pinned copy. Up to 4;
+    // ones that aren't an account are left out.
+    const accounts = [...new Set([body.account, ...(Array.isArray(body.accounts) ? body.accounts : [])])]
+      .filter((value): value is string => typeof value === 'string' && isRemoteAccount(value))
+      .slice(0, 4);
+    let link: string;
+    try {
+      link = `${config.remoteMediaProxyBaseUrl.replace(/\/$/, '')}${signRemoteProxyPath(source, config.remoteMediaProxySecret, accounts[0])}`;
+      // `at` (epoch ms): the caller's clock, the one its dated releases use.
+      await remote.pin(source, holder, typeof body.at === 'number' ? body.at : undefined);
+      for (const account of accounts) await remote.linkAccount(source, account);
+    } catch {
+      sendJson(response, 400, { error: 'invalid-url-or-holder' });
+      return true;
+    }
+    sendJson(response, 200, { link, fetching: await startPinnedFetch(remote, source) });
     return true;
   }
 
