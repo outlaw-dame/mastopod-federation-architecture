@@ -1,6 +1,5 @@
-import { config } from '../config/config';
 import type { SafetySignal, SafetySignalAdapter } from './safetySignals';
-import { fetch } from 'undici';
+import { type LinkSafetyChecker, linkSafetyFromEnv } from './linkSafety';
 import { RetryableMediaPipelineError } from '../utils/errorHandling';
 import { retryAsync } from '../utils/retry';
 
@@ -9,51 +8,56 @@ import { retryAsync } from '../utils/retry';
  * This service MUST NOT make moderation decisions.
  * Only emits raw safety signals.
  * Policy decisions are handled by MRF.
+ *
+ * Asks whether a media source URL is a page Google lists (malware, phishing,
+ * unwanted software) by hash prefix only, through the same checker the
+ * federation sidecar uses (linkSafety.ts): Safe Browsing v5 by default, Web
+ * Risk with LINK_SAFETY_PROVIDER=web-risk. Off without an API key.
  */
 export class SafeBrowsingAdapter implements SafetySignalAdapter {
   name = 'safe-browsing';
+  private checker: LinkSafetyChecker | null | undefined;
+  private readonly retries: number;
+
+  public constructor(checker?: LinkSafetyChecker | null, options: { retries?: number } = {}) {
+    this.checker = checker;
+    this.retries = options.retries ?? 2;
+  }
 
   async execute(input: { url?: string; buffer?: Buffer; mimeType?: string }): Promise<SafetySignal | null> {
     const { url } = input;
-    if (!url || !config.safeBrowsingApiKey) return null;
+    if (!url) return null;
+    if (this.checker === undefined) this.checker = linkSafetyFromEnv(process.env);
+    if (!this.checker) return null;
 
-    const params = new URLSearchParams();
-    params.append('urls', url);
-    const endpoint = `https://safebrowsing.googleapis.com/v5alpha1/urls:search?${params.toString()}`;
-    const res = await retryAsync(async () => {
-      const response = await fetch(endpoint, {
-        headers: {
-          'x-goog-api-key': config.safeBrowsingApiKey
-        },
-        signal: AbortSignal.timeout(config.requestTimeoutMs)
-      });
-
-      if (response.status >= 500 || response.status === 429) {
-        throw new RetryableMediaPipelineError({
-          code: 'SAFE_BROWSING_TRANSIENT',
-          message: `Transient Safe Browsing API error: ${response.status}`,
-          statusCode: response.status
-        });
+    const checker = this.checker;
+    // A brief provider failure is retried here, as before: the safety-adapter
+    // runner treats a thrown error as "no signal" and the media moves on, so
+    // this is the only retry the check gets.
+    const result = await retryAsync(
+      async () => {
+        const answer = await checker.check(url);
+        if (answer.verdict === 'unknown' && answer.reason === 'provider-error') {
+          throw new RetryableMediaPipelineError({
+            code: 'SAFE_BROWSING_TRANSIENT',
+            message: 'Link safety provider did not answer'
+          });
+        }
+        return answer;
+      },
+      {
+        retries: this.retries,
+        baseDelayMs: 300,
+        maxDelayMs: 2000,
+        shouldRetry: (error) => error instanceof RetryableMediaPipelineError
       }
-
-      return response;
-    }, {
-      retries: 2,
-      baseDelayMs: 300,
-      maxDelayMs: 2000
-    });
-
-    if (!res.ok) {
-      throw new Error(`Safe Browsing error: ${await res.text()}`);
-    }
-
-    const json = await res.json() as any;
-    const threats = Array.isArray(json.threats) ? json.threats : [];
+    );
+    if (result.verdict === 'unknown') return null;
 
     return {
       source: 'safe-browsing',
-      labels: threats.length > 0 ? ['malicious-source'] : [],
-      raw: json
+      labels: result.verdict === 'unsafe' ? ['malicious-source'] : [],
+      raw: { provider: this.checker.provider, verdict: result.verdict, threats: result.threats }
     };
   }
 }

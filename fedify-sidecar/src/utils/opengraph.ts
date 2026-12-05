@@ -10,10 +10,10 @@
  * Returns null on any error (network failure, timeout, non-HTML response, etc.).
  */
 
-import { request } from "undici";
 import { getAttributionDomains, isAuthorizedAttributionDomain } from "./authorAttribution.js";
 import { isPublicHttpUrl, parsePublicHttpUrl, safeGet } from "./safeHttp.js";
 import { cleanText, decodeHtmlEntities } from "./textSanitize.js";
+import { type LinkSafetyChecker, linkSafetyFromEnv } from "../safety/linkSafety.js";
 
 export interface OGPreviewAuthorAccount {
   acct: string;
@@ -53,14 +53,11 @@ export interface OGMetadata {
 const USER_AGENT =
   "ActivityPods-FedifySidecar/1.0 (+https://activitypods.org; +bot)";
 const TIMEOUT_MS = 4_000;
-const SAFE_BROWSING_TIMEOUT_MS = 2_500;
 const AUTHOR_ATTRIBUTION_TIMEOUT_MS = 3_000;
 const MAX_READ_BYTES = 256_000; // <head> of heavy pages (inline CSS/JS) can run past 50 KB
 const MAX_JSON_BYTES = 256_000;
 const MAX_PREVIEW_AUTHORS = 4;
 const ALLOW_PRIVATE_PREVIEW_FETCHES_ENV = "ALLOW_PRIVATE_PREVIEW_FETCHES";
-const GOOGLE_SAFE_BROWSING_API_KEY_ENV = "GOOGLE_SAFE_BROWSING_API_KEY";
-const SAFE_BROWSING_API_KEY_ENV = "SAFE_BROWSING_API_KEY";
 const SAFE_BROWSING_FAIL_CLOSED_ENV = "SAFE_BROWSING_FAIL_CLOSED";
 
 /**
@@ -74,10 +71,8 @@ export async function fetchOpenGraph(url: string): Promise<OGMetadata | null> {
   if (!parsedUrl) {
     return null;
   }
-  if (!(await passesSafeBrowsing(parsedUrl.toString()))) {
-    return null;
-  }
-
+  // Every hop, the link itself and each redirect target, is checked before
+  // it is requested, so a listed page is never fetched.
   const response = await safeGet(parsedUrl.toString(), {
     headers: {
       "User-Agent": USER_AGENT,
@@ -85,15 +80,12 @@ export async function fetchOpenGraph(url: string): Promise<OGMetadata | null> {
     },
     timeoutMs: TIMEOUT_MS,
     maxBytes: MAX_READ_BYTES,
+    allowHop: (hop) => passesSafeBrowsing(hop.toString()),
   });
   if (!response || response.statusCode < 200 || response.statusCode >= 300) {
     return null;
   }
   if (!response.contentType.includes("text/html") && !response.contentType.includes("application/xhtml+xml")) {
-    return null;
-  }
-  // A redirect to another site must pass the same check as the link itself.
-  if (response.url.toString() !== parsedUrl.toString() && !(await passesSafeBrowsing(response.url.toString()))) {
     return null;
   }
 
@@ -104,54 +96,44 @@ export async function fetchOpenGraph(url: string): Promise<OGMetadata | null> {
   }
 }
 
+/**
+ * A card is never built for (and our server never fetches) a page Google
+ * lists as malware, phishing or unwanted software. Hash-prefix lookups only:
+ * the link itself never leaves this server (see LinkSafetyChecker).
+ * SAFE_BROWSING_FAIL_CLOSED=true also skips links Google couldn't answer for.
+ */
 async function passesSafeBrowsing(targetUrl: string): Promise<boolean> {
-  const apiKey = process.env[GOOGLE_SAFE_BROWSING_API_KEY_ENV]?.trim()
-    || process.env[SAFE_BROWSING_API_KEY_ENV]?.trim()
-    || "";
-  if (!apiKey) {
-    return true;
-  }
-
-  const params = new URLSearchParams();
-  params.append("urls", targetUrl);
-  const endpoint = `https://safebrowsing.googleapis.com/v5alpha1/urls:search?${params.toString()}`;
-  const failClosed = /^(1|true|yes)$/i.test(process.env[SAFE_BROWSING_FAIL_CLOSED_ENV] ?? "");
-
-  try {
-    const { statusCode, body } = await request(endpoint, {
-      method: "GET",
-      headers: {
-        "x-goog-api-key": apiKey,
-        "User-Agent": USER_AGENT,
-      },
-      headersTimeout: SAFE_BROWSING_TIMEOUT_MS,
-      bodyTimeout: SAFE_BROWSING_TIMEOUT_MS,
-    });
-
-    const payload = await body.text();
-    if (statusCode < 200 || statusCode >= 300) {
-      return !failClosed;
-    }
-
-    const parsed = parseSafeBrowsingPayload(payload);
-    if (!parsed) {
-      return !failClosed;
-    }
-
-    return parsed.threatCount === 0;
-  } catch {
-    return !failClosed;
-  }
+  const checker = linkSafetyChecker();
+  if (!checker) return true;
+  const { verdict } = await checker.check(targetUrl);
+  if (verdict === "unsafe") return false;
+  if (verdict === "unknown") return !/^(1|true|yes)$/i.test(process.env[SAFE_BROWSING_FAIL_CLOSED_ENV] ?? "");
+  return true;
 }
 
-function parseSafeBrowsingPayload(payload: string): { threatCount: number } | null {
-  try {
-    const parsed = JSON.parse(payload) as { threats?: unknown };
-    const threats = Array.isArray(parsed?.threats) ? parsed.threats : [];
-    return { threatCount: threats.length };
-  } catch {
-    return null;
-  }
+let configuredLinkSafety: LinkSafetyChecker | null | undefined;
+let envLinkSafety: { signature: string; checker: LinkSafetyChecker | null } | undefined;
+
+/**
+ * Sets the checker link previews use (index.ts gives it the shared Redis
+ * cache); undefined goes back to one built from the environment.
+ */
+export function configureLinkSafety(checker: LinkSafetyChecker | null | undefined): void {
+  configuredLinkSafety = checker;
+}
+
+function linkSafetyChecker(): LinkSafetyChecker | null {
+  if (configuredLinkSafety !== undefined) return configuredLinkSafety;
+  const env = process.env;
+  const signature = [
+    env["LINK_SAFETY"],
+    env["LINK_SAFETY_PROVIDER"],
+    env["WEB_RISK_API_KEY"],
+    env["SAFE_BROWSING_API_KEY"],
+    env["GOOGLE_SAFE_BROWSING_API_KEY"],
+  ].join("\u0000");
+  if (envLinkSafety?.signature !== signature) envLinkSafety = { signature, checker: linkSafetyFromEnv(env) };
+  return envLinkSafety.checker;
 }
 
 // ---------------------------------------------------------------------------
@@ -363,7 +345,7 @@ async function fetchJsonRecord(
   headers: Record<string, string>,
 ): Promise<Record<string, unknown> | null> {
   const parsedUrl = parsePublicHttpUrl(url);
-  if (!parsedUrl || !(await passesSafeBrowsing(parsedUrl.toString()))) {
+  if (!parsedUrl) {
     return null;
   }
 
@@ -371,6 +353,7 @@ async function fetchJsonRecord(
     headers: { "User-Agent": USER_AGENT, ...headers },
     timeoutMs: AUTHOR_ATTRIBUTION_TIMEOUT_MS,
     maxBytes: MAX_JSON_BYTES,
+    allowHop: (hop) => passesSafeBrowsing(hop.toString()),
   });
   if (!response || response.truncated || response.statusCode < 200 || response.statusCode >= 300) {
     return null;

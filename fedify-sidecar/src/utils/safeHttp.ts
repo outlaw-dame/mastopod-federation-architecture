@@ -137,6 +137,8 @@ export interface SafeGetOptions {
   timeoutMs: number;
   maxBytes: number;
   maxRedirects?: number;
+  /** Asked before each hop is requested, the first included; false stops the fetch. */
+  allowHop?: (url: URL) => Promise<boolean>;
 }
 
 export interface SafeGetResult {
@@ -155,9 +157,17 @@ export interface SafeGetResult {
  */
 export async function safeGet(rawUrl: string, options: SafeGetOptions): Promise<SafeGetResult | null> {
   let url = parsePublicHttpUrl(rawUrl);
-  const deadline = Date.now() + options.timeoutMs;
+  // The fetch budget is for fetching: time spent in allowHop (a safety
+  // lookup) is added back, so a slow but clean answer doesn't use it up.
+  let deadline = Date.now() + options.timeoutMs;
   const maxRedirects = options.maxRedirects ?? MAX_REDIRECTS;
   for (let hop = 0; url && hop <= maxRedirects; hop += 1) {
+    if (options.allowHop) {
+      const checkStarted = Date.now();
+      const allowed = await options.allowHop(url);
+      deadline += Date.now() - checkStarted;
+      if (!allowed) return null;
+    }
     const remaining = deadline - Date.now();
     if (remaining <= 0) return null;
     let response;
