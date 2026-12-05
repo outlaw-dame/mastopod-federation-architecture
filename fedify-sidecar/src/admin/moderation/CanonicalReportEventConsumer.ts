@@ -1,3 +1,4 @@
+import { MANUAL_RESOLVE_COMMIT_POLICY } from "../../streams/kafka-commit-policy.js";
 import { Kafka, logLevel, type Consumer, type EachBatchPayload } from "kafkajs";
 import type { CanonicalV1Event } from "../../streams/v6-topology.js";
 import { ensureRedpandaCompressionCodec } from "../../streams/kafka-compression.js";
@@ -60,7 +61,7 @@ export class CanonicalReportEventConsumer {
     await this.consumer.connect();
     await this.consumer.subscribe({ topic: this.config.canonicalTopic });
     await this.consumer.run({
-      autoCommit: false,
+      ...MANUAL_RESOLVE_COMMIT_POLICY,
       eachBatchAutoResolve: false,
       eachBatch: async (payload) => {
         await this.processBatch(payload);

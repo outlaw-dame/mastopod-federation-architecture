@@ -1,0 +1,892 @@
+/**
+ * Conversation backfill: bring in the rest of a thread, each post from its
+ * own server.
+ *
+ * When a public post arrives, the posts around it are fetched so the whole
+ * conversation is there, not only the parts someone happened to deliver:
+ *
+ *   1. Ancestors: the `inReplyTo` chain up to the thread's first post, one
+ *      post at a time (GoToSocial and NodeBB do the same).
+ *   2. The rest of the thread, from the first post, in this order:
+ *        a. its `context` collection of posts (FEP-7888 / FEP-f228, as
+ *           NodeBB, Discourse, WordPress, Mastodon 4.5+ and others publish);
+ *        b. when the context holds activities instead (`contextHistory`,
+ *           FEP-bad1 `history`, FEP-171b containers), the posts those
+ *           activities carry;
+ *        c. when neither gives anything, or the context's server is blocked
+ *           or unreachable, the `replies` collections, recursively (what
+ *           Mastodon does).
+ *
+ * Origin first ("origin is gospel"): a collection is only a list of
+ * addresses. Every post is fetched from its own `id`, through
+ * RemoteFetchService (DNS-pinned egress, size and time caps, per-domain rate
+ * limits, redirects re-checked, refetch from `id` when the origin
+ * disagrees), and must then pass `verifyOriginPost`: same `id` as asked,
+ * authors on the post's own host, public or unlisted. What a listing server
+ * inlines about someone else's post is never used.
+ *
+ * Blocks apply per post, never per thread:
+ *   - a blocked server is never contacted (RemoteFetchService refuses before
+ *     any request), so its posts and its collections are skipped;
+ *   - a post refused by the screen (blocked or suspended author, subject
+ *     rule, spam) is not published, but the crawl still goes through its
+ *     replies, so other people's answers in that branch still come in (the
+ *     backfill's RemoteFetchService runs with `screenAuthors: false` so it
+ *     can read that post for its pointers; the screen here decides);
+ *   - per-user blocks and mutes are the viewer's: they are applied where a
+ *     person's timeline or thread is read, not here.
+ *
+ * Counts come from the origin too: `likes`, `shares` and `replies`
+ * `totalItems` as the post's own server states them, refreshed whenever the
+ * post is fetched again.
+ *
+ * Cost bounds: one pass per thread per cooldown (Redis claim, shared by all
+ * replicas); a post fetched by any pass is not fetched again for a while,
+ * and what it pointed at (parent, context, replies) is remembered so later
+ * passes walk past it without a request; request, item, page, depth and
+ * ancestor budgets per pass; a few passes at once per process, extra ones
+ * skipped (a later post in the thread triggers again).
+ */
+
+import { createHash } from "node:crypto";
+import type { RemoteFetchRequest, RemoteFetchResult } from "../../remote-fetch/RemoteFetchService.js";
+import {
+  extractContextCollectionUri,
+  extractContextHistoryUri,
+  extractHistoryCollectionUri,
+  extractInReplyToUri,
+  extractNextUri,
+  extractRepliesUri,
+  looksLikeCollection,
+  readOriginEngagementCounts,
+  type OriginEngagementCounts,
+} from "./apRefs.js";
+
+export const CONVERSATION_POST_TYPES: ReadonlySet<string> = new Set(["Note", "Article", "Page", "Question"]);
+const AS_PUBLIC = new Set(["https://www.w3.org/ns/activitystreams#Public", "as:Public", "Public"]);
+const CARRIER_ACTIVITY_TYPES = new Set(["Create", "Update", "Add"]);
+const TRANSIENT_REFUSALS = new Set(["rate-limited", "signing-failed", "timeout", "network"]);
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+export interface ConversationBackfillLimits {
+  /** Parent posts walked up from the post that arrived. Default 40. */
+  maxAncestors: number;
+  /** Posts fetched per pass. Default 500. */
+  maxItems: number;
+  /** Requests per pass, posts and collection pages together. Default 1,000. */
+  maxRequests: number;
+  /** Pages read per collection. Default 50. */
+  maxPagesPerCollection: number;
+  /** Levels of `replies` followed below the first post. Default 10. */
+  maxDepth: number;
+  /** A thread is crawled at most once per this many seconds. Default 900. */
+  threadCooldownSeconds: number;
+  /** A post fetched by any pass is not fetched again for this long. Default 21,600. */
+  objectCooldownSeconds: number;
+  /** Passes running at once in this process; extra triggers are skipped. Default 4. */
+  maxConcurrentPasses: number;
+  /** Fetches in flight within one pass. Default 4. */
+  fetchConcurrency: number;
+  /**
+   * Passes started per minute by posts from one server. Default 10. A
+   * reply decides what a pass reads (its context and collections), so one
+   * sender can't keep every pass busy or steer them all at one host.
+   */
+  maxPassesPerSourceHostPerMinute: number;
+}
+
+export const DEFAULT_CONVERSATION_BACKFILL_LIMITS: ConversationBackfillLimits = {
+  maxAncestors: 40,
+  maxItems: 500,
+  maxRequests: 1_000,
+  maxPagesPerCollection: 50,
+  maxDepth: 10,
+  threadCooldownSeconds: 900,
+  objectCooldownSeconds: 6 * 3600,
+  maxConcurrentPasses: 4,
+  fetchConcurrency: 4,
+  maxPassesPerSourceHostPerMinute: 10,
+};
+
+/** What a pass remembers about a post it fetched, so later passes skip the request. */
+export interface KnownPost {
+  parent?: string;
+  context?: string;
+  /** `contextHistory` (FEP-f228 activities variant / FEP-171b container). */
+  history?: string;
+  replies?: string;
+  /** sha256 of the post as last read, so an unchanged post isn't published again. */
+  fp?: string;
+}
+
+export type ObjectClaim = { claimed: true } | { claimed: false; known: KnownPost | null };
+
+export interface ConversationBackfillClaims {
+  /** True when this pass may crawl the thread (no pass ran within the cooldown). */
+  claimThread(threadKey: string, ttlSeconds: number): Promise<boolean>;
+  /** Claims the right to fetch a post; when fetched recently, returns what is known about it. */
+  claimObject(objectId: string, ttlSeconds: number): Promise<ObjectClaim>;
+  /** Records what a fetched post points at (keeps the claim). */
+  rememberObject(objectId: string, known: KnownPost, ttlSeconds: number): Promise<void>;
+  /** Gives a claim back after a transient failure, so a later pass can retry. */
+  releaseObject(objectId: string): Promise<void>;
+}
+
+export interface VerifiedOriginPost {
+  objectId: string;
+  object: Record<string, unknown>;
+  authorUri: string;
+  authorHost: string;
+  visibility: "public" | "unlisted";
+  counts: OriginEngagementCounts | null;
+}
+
+export type BackfillRoute = "seed" | "ancestor" | "root" | "context" | "history" | "replies";
+
+export interface ConversationBackfillSink {
+  /**
+   * Policy check on a verified post's author (domain block, subject rule,
+   * spam). Return a short label to refuse, or null to accept.
+   */
+  screen(post: VerifiedOriginPost): Promise<string | null>;
+  /** Hands a verified, accepted post downstream. */
+  publish(post: VerifiedOriginPost, route: BackfillRoute, threadKey: string | null): Promise<void>;
+}
+
+export interface ConversationBackfillDeps {
+  /** RemoteFetchService#fetch on an instance with its own per-domain budget. */
+  fetch(request: RemoteFetchRequest): Promise<RemoteFetchResult>;
+  claims: ConversationBackfillClaims;
+  /** True for URLs this provider serves itself (never fetched here). */
+  isLocalUrl(url: string): boolean;
+  limits?: Partial<ConversationBackfillLimits>;
+  onEvent?(event: ConversationBackfillEvent): void;
+}
+
+export type ConversationBackfillEvent =
+  | { kind: "pass"; outcome: "done" | "skipped-busy" | "skipped-source-rate" | "skipped-cooldown" | "no-thread" | "error"; detail?: string }
+  | { kind: "post"; outcome: "published" | "unchanged" | "screened" | "rejected" | "fetch-failed" | "known"; route: BackfillRoute; reason?: string }
+  | { kind: "route"; route: "context" | "history" | "replies" };
+
+export interface ConversationBackfillTrigger {
+  /**
+   * A post that arrived through a verified delivery from its author. Used to
+   * find its parent and its conversation; it is not published again here.
+   */
+  deliveredPost?: Record<string, unknown>;
+  /** Only an address (an Announce of a URL, a thread a person opened): fetched first. */
+  postId?: string;
+  /**
+   * Also crawl when the post is itself the first post of its thread. Off for
+   * posts that just arrived: a new post has no conversation yet, and its
+   * replies reach us as they are written (each reply then triggers a pass).
+   * On when someone asks for the thread.
+   */
+  includeNewThreads?: boolean;
+}
+
+export interface ConversationBackfillResult {
+  threadKey: string | null;
+  published: number;
+  screened: number;
+  requests: number;
+  routes: Array<"context" | "history" | "replies">;
+  truncated: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Verification
+// ---------------------------------------------------------------------------
+
+export type OriginPostRejection =
+  | "not-object"
+  | "unsupported-type"
+  | "id-mismatch"
+  | "missing-author"
+  | "cross-origin-author"
+  | "not-public";
+
+/**
+ * Checks that a fetched document is the public post asked for, served by its
+ * own origin: same `id`, every author an https actor on the post's host,
+ * addressed to as:Public (`to`: public, `cc`: unlisted).
+ */
+export function verifyOriginPost(
+  requestedUrl: string,
+  body: unknown,
+): { ok: true; post: VerifiedOriginPost } | { ok: false; reason: OriginPostRejection } {
+  if (!isRecord(body)) return { ok: false, reason: "not-object" };
+  const types = ([] as unknown[]).concat(body["type"] ?? []);
+  if (!types.some((type) => typeof type === "string" && CONVERSATION_POST_TYPES.has(type))) {
+    return { ok: false, reason: "unsupported-type" };
+  }
+  if (body["id"] !== requestedUrl) return { ok: false, reason: "id-mismatch" };
+
+  const objectHost = httpsHostOf(requestedUrl);
+  if (!objectHost) return { ok: false, reason: "id-mismatch" };
+  const authors = ([] as unknown[]).concat(body["attributedTo"] ?? []).map(refOf);
+  if (authors.length === 0 || authors.some((author) => author === null)) return { ok: false, reason: "missing-author" };
+  for (const author of authors as string[]) {
+    if (httpsHostOf(author) !== objectHost) return { ok: false, reason: "cross-origin-author" };
+  }
+
+  const isIn = (key: string) =>
+    ([] as unknown[]).concat(body[key] ?? []).some((entry) => typeof entry === "string" && AS_PUBLIC.has(entry));
+  const visibility = isIn("to") ? "public" : isIn("cc") ? "unlisted" : null;
+  if (!visibility) return { ok: false, reason: "not-public" };
+
+  const authorUri = authors[0] as string;
+  return {
+    ok: true,
+    post: {
+      objectId: requestedUrl,
+      object: body,
+      authorUri,
+      authorHost: new URL(authorUri).hostname.toLowerCase(),
+      visibility,
+      counts: readOriginEngagementCounts(body),
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Redis claims
+// ---------------------------------------------------------------------------
+
+/** Minimal ioredis surface. */
+export interface ConversationBackfillRedis {
+  set(key: string, value: string, mode: "EX", ttlSeconds: number, nx: "NX"): Promise<string | null>;
+  set(key: string, value: string, mode: "EX", ttlSeconds: number): Promise<unknown>;
+  get(key: string): Promise<string | null>;
+  del(...keys: string[]): Promise<number>;
+}
+
+const PENDING = "?";
+
+/**
+ * Claims in Redis, keyed by sha256 of the URL (no plain URLs in key names):
+ * `ap:conv-backfill:v1:thread:<h>` and `ap:conv-backfill:v1:post:<h>`. A
+ * post's value is what it points at, as JSON, once fetched.
+ */
+export class RedisConversationBackfillClaims implements ConversationBackfillClaims {
+  constructor(private readonly redis: ConversationBackfillRedis) {}
+
+  private key(kind: "thread" | "post", url: string): string {
+    return `ap:conv-backfill:v1:${kind}:${createHash("sha256").update(url).digest("hex")}`;
+  }
+
+  async claimThread(threadKey: string, ttlSeconds: number): Promise<boolean> {
+    return (await this.redis.set(this.key("thread", threadKey), "1", "EX", ttlSeconds, "NX")) === "OK";
+  }
+
+  async claimObject(objectId: string, ttlSeconds: number): Promise<ObjectClaim> {
+    const key = this.key("post", objectId);
+    if ((await this.redis.set(key, PENDING, "EX", ttlSeconds, "NX")) === "OK") return { claimed: true };
+    const raw = await this.redis.get(key);
+    return { claimed: false, known: parseKnown(raw) };
+  }
+
+  async rememberObject(objectId: string, known: KnownPost, ttlSeconds: number): Promise<void> {
+    await this.redis.set(this.key("post", objectId), JSON.stringify(known), "EX", ttlSeconds);
+  }
+
+  async releaseObject(objectId: string): Promise<void> {
+    await this.redis.del(this.key("post", objectId));
+  }
+}
+
+function parseKnown(raw: string | null): KnownPost | null {
+  if (!raw || raw === PENDING) return null;
+  try {
+    const value = JSON.parse(raw) as unknown;
+    if (!isRecord(value)) return null;
+    const known: KnownPost = {};
+    for (const key of ["parent", "context", "history", "replies"] as const) {
+      const entry = value[key];
+      if (typeof entry === "string" && httpsHostOf(entry)) known[key] = entry;
+    }
+    if (typeof value["fp"] === "string" && /^[0-9a-f]{64}$/u.test(value["fp"])) known.fp = value["fp"];
+    return known;
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Service
+// ---------------------------------------------------------------------------
+
+interface Pass {
+  requests: number;
+  items: number;
+  seen: Set<string>;
+  /** Hosts that refused for rate limits in this pass: not asked again in it. */
+  pausedHosts: Set<string>;
+  /** Posts this pass read from their servers. */
+  fetched: Set<string>;
+  truncated: boolean;
+  published: number;
+  screened: number;
+  routes: Array<"context" | "history" | "replies">;
+}
+
+type FetchedPost =
+  | { kind: "post"; post: VerifiedOriginPost }
+  | { kind: "known"; known: KnownPost | null }
+  | { kind: "none" };
+
+export class ConversationBackfillService {
+  private readonly limits: ConversationBackfillLimits;
+  private running = 0;
+
+  constructor(private readonly deps: ConversationBackfillDeps) {
+    this.limits = { ...DEFAULT_CONVERSATION_BACKFILL_LIMITS, ...definedOnly(deps.limits ?? {}) };
+  }
+
+  /**
+   * Runs one backfill pass. Never throws; returns null when the pass was
+   * skipped (busy, cooldown, nothing to do).
+   */
+  async trigger(input: ConversationBackfillTrigger, sink: ConversationBackfillSink): Promise<ConversationBackfillResult | null> {
+    if (this.running >= this.limits.maxConcurrentPasses) {
+      this.emit({ kind: "pass", outcome: "skipped-busy" });
+      return null;
+    }
+    const sourceId = typeof input.deliveredPost?.["id"] === "string" ? (input.deliveredPost["id"] as string) : input.postId;
+    const sourceHost = sourceId ? httpsHostOf(sourceId) : null;
+    if (sourceHost && !this.takeSourceSlot(sourceHost)) {
+      this.emit({ kind: "pass", outcome: "skipped-source-rate" });
+      return null;
+    }
+    this.running++;
+    try {
+      return await this.runPass(input, sink);
+    } catch (error) {
+      this.emit({ kind: "pass", outcome: "error", detail: error instanceof Error ? error.message : String(error) });
+      return null;
+    } finally {
+      this.running--;
+    }
+  }
+
+  /** Passes started in the last minute, per sending server (in-process). */
+  private readonly sourcePasses = new Map<string, number[]>();
+
+  private takeSourceSlot(host: string): boolean {
+    const now = Date.now();
+    const recent = (this.sourcePasses.get(host) ?? []).filter((at) => now - at < 60_000);
+    if (recent.length >= this.limits.maxPassesPerSourceHostPerMinute) {
+      this.sourcePasses.set(host, recent);
+      return false;
+    }
+    recent.push(now);
+    this.sourcePasses.set(host, recent);
+    if (this.sourcePasses.size > 10_000) {
+      for (const [key, times] of this.sourcePasses) {
+        if (times.every((at) => now - at >= 60_000)) this.sourcePasses.delete(key);
+      }
+    }
+    return true;
+  }
+
+  private async runPass(input: ConversationBackfillTrigger, sink: ConversationBackfillSink): Promise<ConversationBackfillResult | null> {
+    const pass: Pass = {
+      requests: 0,
+      items: 0,
+      seen: new Set(),
+      pausedHosts: new Set(),
+      fetched: new Set(),
+      truncated: false,
+      published: 0,
+      screened: 0,
+      routes: [],
+    };
+
+    // The post that arrived (or the address we were given).
+    let seed: KnownPost & { id: string };
+    let seedIsLocal = false;
+    let seedReplies: RepliesRef | null = null;
+    let rootReplies: RepliesRef | null = null;
+    if (input.deliveredPost && typeof input.deliveredPost["id"] === "string") {
+      const delivered = input.deliveredPost;
+      seed = { id: delivered["id"] as string, ...pointersOf(delivered) };
+      seedReplies = repliesRefOf(delivered);
+      pass.seen.add(seed.id);
+    } else if (input.postId && httpsHostOf(input.postId)) {
+      if (this.deps.isLocalUrl(input.postId)) {
+        seedIsLocal = true;
+        seed = { id: input.postId };
+      } else {
+        const fetched = await this.fetchPost(input.postId, "seed", pass, sink, null);
+        if (fetched.kind === "none") {
+          this.emit({ kind: "pass", outcome: "no-thread" });
+          return null;
+        }
+        seed = { id: input.postId, ...(fetched.kind === "post" ? pointersOf(fetched.post.object) : fetched.known ?? {}) };
+        if (fetched.kind === "post") seedReplies = repliesRefOf(fetched.post.object);
+        else if (fetched.known?.replies) seedReplies = { uri: fetched.known.replies };
+      }
+    } else {
+      return null;
+    }
+
+    if (!seed.parent && !input.includeNewThreads) {
+      this.emit({ kind: "pass", outcome: "no-thread" });
+      return null;
+    }
+
+    // 1. Ancestors, up to the first post we can reach.
+    let root: KnownPost & { id: string; local: boolean } = { ...seed, local: seedIsLocal };
+    let parent = seed.parent;
+    for (let level = 0; parent && level < this.limits.maxAncestors; level++) {
+      if (pass.seen.has(parent)) break; // a loop in inReplyTo
+      if (this.deps.isLocalUrl(parent)) {
+        root = { id: parent, local: true };
+        break;
+      }
+      const fetched = await this.fetchPost(parent, "ancestor", pass, sink, null);
+      if (fetched.kind === "none") break; // private, gone or blocked: the context may still have the thread
+      const pointers = fetched.kind === "post" ? pointersOf(fetched.post.object) : fetched.known ?? {};
+      root = { id: parent, local: false, ...pointers };
+      rootReplies = fetched.kind === "post" ? repliesRefOf(fetched.post.object) : null;
+      parent = pointers.parent;
+    }
+
+    // 2. One pass per thread per cooldown. The thread is named by its first
+    // post's verified id (never by a context address a server states, which
+    // another thread's server could claim too).
+    const contextUri = root.context ?? seed.context;
+    const threadKey = root.id;
+    if (!(await this.deps.claims.claimThread(threadKey, this.limits.threadCooldownSeconds))) {
+      this.emit({ kind: "pass", outcome: "skipped-cooldown" });
+      return this.result(pass, threadKey);
+    }
+
+    // The first post again, fresh, for its counts and its collections
+    // (skipped when this pass already fetched it).
+    let rootPointers: KnownPost = root;
+    if (!root.local && !(root.id === seed.id && input.deliveredPost) && !pass.fetched.has(root.id)) {
+      const fresh = await this.fetchPost(root.id, "root", pass, sink, threadKey, { force: true });
+      if (fresh.kind === "post") {
+        rootPointers = pointersOf(fresh.post.object);
+        rootReplies = repliesRefOf(fresh.post.object);
+      }
+    } else if (root.id === seed.id) {
+      rootReplies = seedReplies;
+    }
+
+    let found = 0;
+    // 2a/2b. The conversation's context collection.
+    const contextCollection = rootPointers.context ?? contextUri;
+    if (contextCollection && !this.deps.isLocalUrl(contextCollection)) {
+      found = await this.crawlContext(contextCollection, rootPointers, pass, sink, threadKey);
+    } else if (rootPointers.history) {
+      found = await this.crawlHistory(rootPointers.history, pass, sink, threadKey);
+    }
+
+    // 2c. Fallback: the replies collections, from the first post we can read.
+    if (found === 0) {
+      const start = root.local ? seedReplies : rootReplies ?? (rootPointers.replies ? { uri: rootPointers.replies } : null);
+      if (start && !this.deps.isLocalUrl(start.uri)) {
+        pass.routes.push("replies");
+        this.emit({ kind: "route", route: "replies" });
+        await this.crawlReplies(start, pass, sink, threadKey);
+      }
+    }
+
+    this.emit({ kind: "pass", outcome: "done" });
+    return this.result(pass, threadKey);
+  }
+
+  /**
+   * Reads a context collection. Posts listed in it are fetched from their own
+   * servers. When it lists activities (or points at an activity history),
+   * the posts those activities carry are fetched instead. Returns how many
+   * posts it listed, so an empty or unreadable context falls back to replies.
+   */
+  private async crawlContext(
+    contextUri: string,
+    root: KnownPost,
+    pass: Pass,
+    sink: ConversationBackfillSink,
+    threadKey: string,
+  ): Promise<number> {
+    const doc = await this.fetchDocument(contextUri, pass);
+    if (!doc || !looksLikeCollection(doc)) {
+      // Not a collection: an activity history may still be advertised.
+      const historyUri = (doc && extractHistoryCollectionUri(doc)) ?? root.history;
+      return historyUri ? this.crawlHistory(historyUri, pass, sink, threadKey) : 0;
+    }
+
+    const refs = await this.collectItems(contextUri, doc, pass);
+    const postIds = refs.flatMap((ref) => (ref.kind === "post" || ref.kind === "uri" ? [ref.id] : []));
+    const carried = refs.flatMap((ref) => (ref.kind === "activity" ? [ref.objectId] : []));
+    if (postIds.length === 0 && carried.length === 0) {
+      const historyUri = extractHistoryCollectionUri(doc) ?? root.history;
+      return historyUri ? this.crawlHistory(historyUri, pass, sink, threadKey) : 0;
+    }
+    const route: BackfillRoute = postIds.length >= carried.length ? "context" : "history";
+    pass.routes.push(route);
+    this.emit({ kind: "route", route });
+    await this.fetchPosts([...postIds, ...carried], route, pass, sink, threadKey);
+    return postIds.length + carried.length;
+  }
+
+  private async crawlHistory(historyUri: string, pass: Pass, sink: ConversationBackfillSink, threadKey: string): Promise<number> {
+    if (this.deps.isLocalUrl(historyUri)) return 0;
+    const doc = await this.fetchDocument(historyUri, pass);
+    if (!doc || !looksLikeCollection(doc)) return 0;
+    const refs = await this.collectItems(historyUri, doc, pass);
+    const ids: string[] = [];
+    for (const ref of refs) {
+      if (ref.kind === "activity") ids.push(ref.objectId);
+      else if (ref.kind === "post") ids.push(ref.id);
+      else {
+        // A bare activity address: read the activity for the post it carries.
+        if (this.deps.isLocalUrl(ref.id)) continue;
+        const activity = await this.fetchDocument(ref.id, pass);
+        const carried = activity ? carriedPostId(activity) : null;
+        if (carried) ids.push(carried);
+      }
+    }
+    if (ids.length === 0) return 0;
+    pass.routes.push("history");
+    this.emit({ kind: "route", route: "history" });
+    await this.fetchPosts(ids, "history", pass, sink, threadKey);
+    return ids.length;
+  }
+
+  /**
+   * Breadth-first through `replies` collections, a level at a time. A
+   * collection the post's own server embedded in the post (Mastodon embeds
+   * the first page) is read as it is; one given by address is fetched.
+   */
+  private async crawlReplies(start: RepliesRef, pass: Pass, sink: ConversationBackfillSink, threadKey: string): Promise<void> {
+    let level: RepliesRef[] = [start];
+    const crawled = new Set<string>();
+    for (let depth = 0; depth <= this.limits.maxDepth && level.length > 0; depth++) {
+      const next: RepliesRef[] = [];
+      for (const ref of level) {
+        if (this.exhausted(pass)) return;
+        const collectionUri = ref.uri;
+        if (crawled.has(collectionUri) || this.deps.isLocalUrl(collectionUri)) continue;
+        crawled.add(collectionUri);
+        const doc = ref.embedded ?? (await this.fetchDocument(collectionUri, pass));
+        if (!doc || !looksLikeCollection(doc)) continue;
+        const refs = await this.collectItems(collectionUri, doc, pass);
+        const ids = refs.flatMap((item) => (item.kind === "activity" ? [item.objectId] : [item.id]));
+        const results = await this.fetchPosts(ids, "replies", pass, sink, threadKey);
+        for (const result of results) {
+          const replies =
+            result.kind === "post"
+              ? repliesRefOf(result.post.object)
+              : result.kind === "known" && result.known?.replies
+                ? { uri: result.known.replies }
+                : null;
+          if (replies) next.push(replies);
+        }
+      }
+      if (depth === this.limits.maxDepth && next.length > 0) pass.truncated = true;
+      level = next;
+    }
+  }
+
+  /** Fetches posts a few at a time, in listing order, within the pass budget. */
+  private async fetchPosts(
+    ids: string[],
+    route: BackfillRoute,
+    pass: Pass,
+    sink: ConversationBackfillSink,
+    threadKey: string,
+  ): Promise<FetchedPost[]> {
+    const unique = ids.filter((id, index) => ids.indexOf(id) === index && !pass.seen.has(id) && !this.deps.isLocalUrl(id));
+    const results: FetchedPost[] = [];
+    let index = 0;
+    const worker = async () => {
+      while (index < unique.length) {
+        if (this.exhausted(pass)) return;
+        const id = unique[index++]!;
+        try {
+          results.push(await this.fetchPost(id, route, pass, sink, threadKey));
+        } catch {
+          // one post's failure (a store or publish error) never stops the others
+          results.push({ kind: "none" });
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.max(1, this.limits.fetchConcurrency) }, worker));
+    return results;
+  }
+
+  /**
+   * Fetches one post from its own server, verifies and screens it, and
+   * publishes it when accepted. A post fetched recently by any pass is not
+   * fetched again (unless `force`): what it pointed at is reused.
+   */
+  private async fetchPost(
+    id: string,
+    route: BackfillRoute,
+    pass: Pass,
+    sink: ConversationBackfillSink,
+    threadKey: string | null,
+    options: { force?: boolean } = {},
+  ): Promise<FetchedPost> {
+    if (!httpsHostOf(id)) return { kind: "none" };
+    pass.seen.add(id);
+    const ttl = this.limits.objectCooldownSeconds;
+    const claim = await this.deps.claims.claimObject(id, ttl);
+    if (!claim.claimed && !options.force) {
+      this.emit({ kind: "post", outcome: "known", route });
+      return { kind: "known", known: claim.known };
+    }
+    // Only a claim this pass took is given back on failure.
+    const release = async () => {
+      if (claim.claimed) await this.deps.claims.releaseObject(id).catch(() => undefined);
+    };
+    const previousFp = claim.claimed ? undefined : claim.known?.fp;
+    if (this.exhausted(pass) || pass.pausedHosts.has(hostOf(id))) {
+      await release();
+      pass.truncated = true;
+      return { kind: "none" };
+    }
+
+    pass.items++;
+    pass.requests++;
+    let fetched: RemoteFetchResult;
+    try {
+      fetched = await this.deps.fetch({ url: id });
+    } catch {
+      fetched = { ok: false, status: 0, reason: "network" };
+    }
+    if (!fetched.ok) {
+      const transient =
+        TRANSIENT_REFUSALS.has(fetched.reason) ||
+        (fetched.reason === "remote-status" && (fetched.status >= 500 || fetched.status === 429));
+      if (fetched.reason === "rate-limited") pass.pausedHosts.add(hostOf(id));
+      if (transient) await release();
+      this.emit({ kind: "post", outcome: "fetch-failed", route, reason: fetched.reason });
+      return { kind: "none" };
+    }
+
+    const verdict = verifyOriginPost(id, fetched.body);
+    if (!verdict.ok) {
+      this.emit({ kind: "post", outcome: "rejected", route, reason: verdict.reason });
+      return { kind: "none" };
+    }
+    const post = verdict.post;
+    pass.fetched.add(id);
+    const fp = fingerprintOf(post.object);
+    if (previousFp === fp) {
+      // Read again (the first post, for its counts) and unchanged: nothing new to publish.
+      this.emit({ kind: "post", outcome: "unchanged", route });
+      return { kind: "post", post };
+    }
+
+    const refusal = await sink.screen(post);
+    if (refusal) {
+      await this.deps.claims.rememberObject(id, { ...pointersOf(post.object), fp }, ttl).catch(() => undefined);
+      pass.screened++;
+      this.emit({ kind: "post", outcome: "screened", route, reason: refusal });
+      // Not published, but its replies are still followed.
+      return { kind: "post", post };
+    }
+    try {
+      await sink.publish(post, route, threadKey);
+    } catch (error) {
+      // Not kept as read, so a later pass tries it again.
+      await release();
+      this.emit({ kind: "post", outcome: "fetch-failed", route, reason: "publish-failed" });
+      throw error;
+    }
+    await this.deps.claims.rememberObject(id, { ...pointersOf(post.object), fp }, ttl).catch(() => undefined);
+    pass.published++;
+    this.emit({ kind: "post", outcome: "published", route });
+    return { kind: "post", post };
+  }
+
+  /** Item references of a collection: its own items, then `first`/`next` pages. */
+  private async collectItems(collectionUri: string, doc: Record<string, unknown>, pass: Pass): Promise<ItemRef[]> {
+    const refs: ItemRef[] = [...itemRefsOf(doc)];
+    const visited = new Set<string>([collectionUri]);
+    let nextUri = extractNextUri(doc, "first") ?? extractNextUri(doc, "next");
+    // `first` may be an embedded page (Mastodon embeds the first page of replies).
+    const embeddedFirst = isRecord(doc["first"]) ? (doc["first"] as Record<string, unknown>) : null;
+    if (embeddedFirst && (Array.isArray(embeddedFirst["orderedItems"]) || Array.isArray(embeddedFirst["items"]))) {
+      refs.push(...itemRefsOf(embeddedFirst));
+      nextUri = extractNextUri(embeddedFirst, "next");
+    }
+    for (let pages = 0; nextUri && pages < this.limits.maxPagesPerCollection; pages++) {
+      if (visited.has(nextUri) || this.deps.isLocalUrl(nextUri)) break;
+      visited.add(nextUri);
+      const page = await this.fetchDocument(nextUri, pass);
+      if (!page) break;
+      refs.push(...itemRefsOf(page));
+      nextUri = extractNextUri(page, "next");
+      if (pages + 1 === this.limits.maxPagesPerCollection && nextUri) pass.truncated = true;
+    }
+    return refs;
+  }
+
+  private async fetchDocument(url: string, pass: Pass): Promise<Record<string, unknown> | null> {
+    if (!httpsHostOf(url) || this.exhausted(pass) || pass.pausedHosts.has(hostOf(url))) {
+      if (this.exhausted(pass)) pass.truncated = true;
+      return null;
+    }
+    pass.requests++;
+    let fetched: RemoteFetchResult;
+    try {
+      fetched = await this.deps.fetch({ url });
+    } catch {
+      return null;
+    }
+    if (!fetched.ok) {
+      if (fetched.reason === "rate-limited") pass.pausedHosts.add(hostOf(url));
+      return null;
+    }
+    return isRecord(fetched.body) ? fetched.body : null;
+  }
+
+  private exhausted(pass: Pass): boolean {
+    if (pass.requests >= this.limits.maxRequests || pass.items >= this.limits.maxItems) {
+      pass.truncated = true;
+      return true;
+    }
+    return false;
+  }
+
+  private result(pass: Pass, threadKey: string | null): ConversationBackfillResult {
+    return {
+      threadKey,
+      published: pass.published,
+      screened: pass.screened,
+      requests: pass.requests,
+      routes: pass.routes,
+      truncated: pass.truncated,
+    };
+  }
+
+  private emit(event: ConversationBackfillEvent): void {
+    try {
+      this.deps.onEvent?.(event);
+    } catch {
+      // metrics must never break a pass
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/** `uri`: a bare address, a post in a posts collection or an activity in a history. */
+interface RepliesRef {
+  uri: string;
+  /** The collection as the post's own server embedded it, when it did. */
+  embedded?: Record<string, unknown>;
+}
+
+function repliesRefOf(object: Record<string, unknown>): RepliesRef | null {
+  const uri = extractRepliesUri(object);
+  if (!uri || !httpsHostOf(uri)) return null;
+  const value = object["replies"];
+  return isRecord(value) && looksLikeCollection(value) ? { uri, embedded: value } : { uri };
+}
+
+type ItemRef = { kind: "uri"; id: string } | { kind: "post"; id: string } | { kind: "activity"; objectId: string };
+
+/**
+ * What a collection's items point at. Only addresses are taken: an inline
+ * post is fetched again from its own `id`. Activities (Create, Update, and
+ * FEP-171b `Add` wrapping one) give the address of the post they carry.
+ */
+function itemRefsOf(doc: Record<string, unknown>): ItemRef[] {
+  const raw = doc["orderedItems"] ?? doc["items"];
+  if (!Array.isArray(raw)) return [];
+  const refs: ItemRef[] = [];
+  for (const item of raw) {
+    if (typeof item === "string") {
+      if (httpsHostOf(item)) refs.push({ kind: "uri", id: item });
+      continue;
+    }
+    if (!isRecord(item)) continue;
+    const type = typeof item["type"] === "string" ? item["type"] : "";
+    if (CARRIER_ACTIVITY_TYPES.has(type)) {
+      const carried = carriedPostId(item);
+      if (carried) refs.push({ kind: "activity", objectId: carried });
+      continue;
+    }
+    if (CONVERSATION_POST_TYPES.has(type) || type === "") {
+      const id = item["id"];
+      if (typeof id === "string" && httpsHostOf(id)) refs.push({ kind: "post", id });
+    }
+  }
+  return refs;
+}
+
+/** The post a Create/Update carries, or the one an Add of a Create/Update carries. */
+function carriedPostId(activity: Record<string, unknown>, depth = 0): string | null {
+  const object = activity["object"];
+  // Add{object: "<activity URI>"} names an activity, not a post.
+  if (typeof object === "string") return activity["type"] !== "Add" && httpsHostOf(object) ? object : null;
+  if (!isRecord(object)) return null;
+  const type = typeof object["type"] === "string" ? object["type"] : "";
+  if (CARRIER_ACTIVITY_TYPES.has(type) && depth === 0) return carriedPostId(object, 1);
+  if (!CONVERSATION_POST_TYPES.has(type)) return null;
+  const id = object["id"];
+  return typeof id === "string" && httpsHostOf(id) ? id : null;
+}
+
+function fingerprintOf(object: Record<string, unknown>): string {
+  return createHash("sha256").update(stableStringify(object)).digest("hex");
+}
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`).join(",")}}`;
+}
+
+function pointersOf(object: Record<string, unknown>): KnownPost {
+  const known: KnownPost = {};
+  const parent = extractInReplyToUri(object);
+  const context = extractContextCollectionUri(object);
+  const replies = extractRepliesUri(object);
+  const history = extractContextHistoryUri(object);
+  if (parent && httpsHostOf(parent)) known.parent = parent;
+  if (history && httpsHostOf(history)) known.history = history;
+  if (context && httpsHostOf(context)) known.context = context;
+  if (replies && httpsHostOf(replies)) known.replies = replies;
+  return known;
+}
+
+function httpsHostOf(value: string): string | null {
+  if (value.length > 2048) return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password ? url.host.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+function hostOf(value: string): string {
+  return httpsHostOf(value) ?? "";
+}
+
+function refOf(value: unknown): string | null {
+  if (typeof value === "string") return value;
+  if (isRecord(value) && typeof value["id"] === "string") return value["id"];
+  return null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function definedOnly<T extends object>(value: T): Partial<T> {
+  return Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined && entry !== null)) as Partial<T>;
+}

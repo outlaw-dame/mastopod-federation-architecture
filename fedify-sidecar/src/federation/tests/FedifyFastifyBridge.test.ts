@@ -9,7 +9,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { registerFedifyRoutes } from "../FedifyFastifyBridge.js";
 import type { FedifyFederationAdapter } from "../FedifyFederationAdapter.js";
 
-function createAppWithBridge(fetchSpy: ReturnType<typeof vi.fn>) {
+function createAppWithBridge(
+  fetchSpy: ReturnType<typeof vi.fn>,
+  options: { publicStorageEndpoint?: string | null } = {},
+) {
   const app = Fastify({ logger: false, trustProxy: true });
   app.addContentTypeParser(
     ["application/activity+json", "application/ld+json", "application/json"],
@@ -22,9 +25,11 @@ function createAppWithBridge(fetchSpy: ReturnType<typeof vi.fn>) {
       domain: "fed.example.com",
       activityPodsUrl: "http://localhost:3000",
       activityPodsToken: "token",
+      publicStorageEndpoint: options.publicStorageEndpoint ?? null,
       remoteIp: request?.ip ?? "unknown",
       enqueueVerifiedInbox: undefined,
     })),
+    isSidecarServiceActorIdentifier: (identifier: string) => identifier === "relay",
     getFederation: () => ({
       fetch: fetchSpy,
     }),
@@ -438,7 +443,7 @@ describe("FedifyFastifyBridge", () => {
       ),
     );
 
-    const { app } = createAppWithBridge(fetchSpy);
+    const { app } = createAppWithBridge(fetchSpy, { publicStorageEndpoint: "https://pods.example.org" });
     const response = await app.inject({
       method: "GET",
       url: "/users/alice?service=storage&relativeRef=/AP/objects/567",
@@ -449,10 +454,51 @@ describe("FedifyFastifyBridge", () => {
     });
 
     expect(response.statusCode).toBe(302);
-    expect(response.headers.location).toBe("http://localhost:3000/AP/objects/567");
+    expect(response.headers.location).toBe("https://pods.example.org/AP/objects/567");
     expect(fetchSpy).toHaveBeenCalledTimes(1);
 
     await app.close();
+  });
+
+  it("never redirects storage clients to the private backend address", async () => {
+    const fetchSpy = vi.fn(async () =>
+      new Response(JSON.stringify({ id: "https://sidecar/users/alice", type: "Person", service: null }), {
+        status: 200,
+        headers: { "content-type": "application/activity+json" },
+      }),
+    );
+    const { app } = createAppWithBridge(fetchSpy);
+    const response = await app.inject({
+      method: "GET",
+      url: "/users/alice?service=storage&relativeRef=/AP/objects/567",
+      headers: { host: "sidecar", "x-forwarded-proto": "https" },
+    });
+    expect(response.statusCode).toBe(422);
+    await app.close();
+  });
+
+  it("publishes only a public storage endpoint on actor documents, and none on the relay actor", async () => {
+    const actorDoc = (id: string) => new Response(JSON.stringify({ id, type: "Person" }), {
+      status: 200,
+      headers: { "content-type": "application/activity+json" },
+    });
+    const services = async (endpoint: string | null, path: string) => {
+      const { app } = createAppWithBridge(vi.fn(async () => actorDoc(`https://sidecar${path}`)), {
+        publicStorageEndpoint: endpoint,
+      });
+      const response = await app.inject({
+        method: "GET",
+        url: path,
+        headers: { host: "sidecar", "x-forwarded-proto": "https", accept: "application/activity+json" },
+      });
+      await app.close();
+      return (JSON.parse(response.body).service ?? []) as Array<{ serviceEndpoint: string }>;
+    };
+
+    expect(await services(null, "/users/alice")).toEqual([]);
+    expect((await services("https://pods.example.org", "/users/alice")).map((s) => s.serviceEndpoint))
+      .toEqual(["https://pods.example.org"]);
+    expect(await services("https://pods.example.org", "/users/relay")).toEqual([]);
   });
 
   it("injects ActorStatus metadata from the internal ActivityPods actor document", async () => {

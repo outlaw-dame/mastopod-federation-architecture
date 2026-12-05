@@ -173,6 +173,31 @@ describe("verified Sync firehose WebSocket resource and cursor safety",()=>{
     expect(await cursor.getHotCursor("fixture")).toBe(6);
   });
 
+  it("reports a source that no longer keeps our cursor, and keeps streaming",async()=>{
+    const infoDecoder: AtFirehoseDecoder = {
+      decodeHeader(data) {
+        const text=Buffer.from(data).toString("utf8");
+        if (text==="info") return {seq:0,eventType:"#info",did:null as unknown as string};
+        return {seq:Number(text),eventType:"#commit",did:"did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"};
+      },
+      decodeFull(data) {
+        return Buffer.from(data).toString("utf8")==="info" ? {header:{t:"#info"},body:{name:"OutdatedCursor"}} : {};
+      },
+    };
+    const url=await serve(socket=>{
+      socket.send(Buffer.from("info"));
+      socket.send(Buffer.from("7"));
+    });
+    const reported:string[]=[];
+    const publish=vi.fn(async()=>undefined);
+    const consumer=new DefaultAtFirehoseConsumer(infoDecoder,new InMemoryAtFirehoseCursorManager(),publishAdapter(publish),
+      undefined,undefined,(source)=>reported.push(source.url));
+    consumers.push(consumer);
+    await consumer.start({id:"fixture",url,sourceType:"relay"});
+    await until(()=>publish.mock.calls.length===2);
+    expect(reported).toEqual([url]);
+  });
+
   it("does not treat broker backpressure as a dead upstream",async()=>{
     // Only intervals are faked: the heartbeat runs on setInterval, while
     // sockets and test polling use real I/O and setTimeout.

@@ -15,6 +15,7 @@ import {
 } from '../events/SearchEvents.js';
 import { IdentityAliasResolver } from '../identity/IdentityAliasResolver.js';
 import { SearchDocIdStrategy } from '../identity/SearchDocIdStrategy.js';
+import { readOriginEngagementCounts, type OriginEngagementCounts } from '../../federation/conversation-backfill/apRefs.js';
 import { mediaItemsFromActivityPub } from '../models/PublicContentMedia.js';
 import { EventPublisher } from '../../core-domain/events/CoreIdentityEvents.js';
 import { extractHashtagsFromActivityPubTags, extractHashtagsFromText } from '../../utils/hashtags.js';
@@ -25,6 +26,9 @@ import {
 } from '../../utils/searchConsent.js';
 
 export class ApSearchProjector {
+  /** Object types indexed from a Tier 2 hydrated relay Announce. */
+  static readonly ANNOUNCE_OBJECT_TYPES: ReadonlySet<string> = new Set(['Note', 'Article', 'Page']);
+
   constructor(
     private readonly identityResolver: IdentityAliasResolver,
     private readonly eventPublisher: EventPublisher
@@ -45,12 +49,60 @@ export class ApSearchProjector {
       return;
     }
 
-    if (activity.type !== 'Create') return;
+    let object: any;
+    let actorUri: string | undefined;
+    let authorDocument: unknown;
+    let fromRelay = false;
 
-    const object = activity.object;
-    if (!object || typeof object !== 'object' || object.type !== 'Note') return;
+    let originCounts: OriginEngagementCounts | null = null;
+    if (activity.type === 'Create' || activity.type === 'Update') {
+      object = activity.object;
+      if (!object || typeof object !== 'object' || !ApSearchProjector.ANNOUNCE_OBJECT_TYPES.has(object.type)) return;
+      actorUri = typeof activity.actor === 'string' ? activity.actor : activity.actor?.id;
+      if (activity.type === 'Update') {
+        // An edit counts only from the post's own author: the writer then
+        // replaces the text and keeps first-seen time and presence.
+        const attributedTo = Array.isArray(object.attributedTo) ? object.attributedTo[0] : object.attributedTo;
+        const authorUri = typeof attributedTo === 'string' ? attributedTo : attributedTo?.id;
+        if (!actorUri || authorUri !== actorUri) return;
+      }
+      // A remote server speaks only for posts on its own host: otherwise one
+      // server could claim another's post id and take its search document.
+      if (event.origin !== 'local' && !ApSearchProjector.sameHost(object.id, actorUri)) return;
+      authorDocument = activity.actor && typeof activity.actor === 'object' ? activity.actor : undefined;
+      const originFetch = event.meta?.originFetch;
+      if (originFetch) {
+        // A post Tier 2 read from its own server (conversation backfill):
+        // only the verified form it describes is indexed.
+        if (event.origin === 'local') return;
+        if (typeof object.id !== 'string' || object.id !== originFetch.objectId) return;
+        if (actorUri !== originFetch.authorUri) return;
+        fromRelay = true; // addressing is the post's own, as for a hydrated Announce
+        originCounts = originFetch.counts ?? null;
+      } else if (event.origin !== 'local') {
+        // Delivered by its author's server: the counts it states are the origin's.
+        originCounts = readOriginEngagementCounts(object);
+      }
+    } else if (activity.type === 'Announce') {
+      // A relay's Announce{object: URL} carries nothing to index. Tier 2
+      // dereferences it from the object's origin, verifies it and inlines it
+      // (meta.relayHydration). Only that verified form is indexed: an inline
+      // object in an arbitrary remote Announce is the booster's claim about
+      // someone else's post, so Tier 3 never trusts it on its own.
+      const hydration = event.meta?.relayHydration;
+      object = activity.object;
+      if (!hydration || event.origin === 'local') return;
+      if (!object || typeof object !== 'object' || !ApSearchProjector.ANNOUNCE_OBJECT_TYPES.has(object.type)) return;
+      if (typeof object.id !== 'string' || object.id !== hydration.objectId) return;
+      // The author is the object's (verified) attributedTo, never the relay.
+      actorUri = typeof hydration.authorUri === 'string' ? hydration.authorUri : undefined;
+      const attributedTo = Array.isArray(object.attributedTo) ? object.attributedTo[0] : object.attributedTo;
+      authorDocument = attributedTo && typeof attributedTo === 'object' ? attributedTo : undefined;
+      fromRelay = true;
+    } else {
+      return;
+    }
 
-    const actorUri = typeof activity.actor === 'string' ? activity.actor : activity.actor?.id;
     if (!actorUri) return;
 
     const objectUri = typeof object.id === 'string' ? object.id : undefined;
@@ -58,17 +110,17 @@ export class ApSearchProjector {
 
     const searchConsent =
       normalizePublicSearchConsent(event.meta?.searchConsent) ??
-      resolvePublicSearchConsent(object, {
-        attributedToActor:
-          activity.actor && typeof activity.actor === 'object' ? activity.actor : undefined,
-      });
+      resolvePublicSearchConsent(object, { attributedToActor: authorDocument as any });
 
     // Backward compatibility: when no explicit consent signal is present,
     // keep indexing public-addressed content (legacy liberal default).
-    // Explicit consent signals remain authoritative.
+    // Explicit consent signals remain authoritative. A relay Announce's own
+    // addressing says nothing about the post, so only the object counts there.
     const shouldIndex = searchConsent.explicitlySet
       ? isPublicSearchIndexable(object, { consent: searchConsent })
-      : this.isPublic(activity) || this.isPublic(object);
+      : fromRelay
+        ? this.isPublic(object)
+        : this.isPublic(activity) || this.isPublic(object);
 
     if (!shouldIndex) {
       return;
@@ -129,6 +181,7 @@ export class ApSearchProjector {
         tags: this.extractTags(object.tag, object.content)
       },
       relations,
+      ...(originCounts ? { engagement: originCounts } : {}),
       media: {
         hasMedia: mediaCount > 0,
         mediaCount,
@@ -226,8 +279,18 @@ export class ApSearchProjector {
     return hashtags.length > 0 ? hashtags : undefined;
   }
 
+  private static sameHost(objectId: unknown, actorUri: unknown): boolean {
+    if (typeof objectId !== 'string' || typeof actorUri !== 'string') return false;
+    try {
+      return new URL(objectId).host.toLowerCase() === new URL(actorUri).host.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
+
   private extractQuoteUrl(object: any): string | undefined {
-    const raw = object?.quoteUrl ?? object?.quoteUri ?? object?.quoteURI;
+    // FEP-044f `quote`, then the older forms and Misskey's.
+    const raw = object?.quote ?? object?.quoteUrl ?? object?.quoteUri ?? object?.quoteURI ?? object?._misskey_quote;
     if (typeof raw === 'string') {
       return raw;
     }

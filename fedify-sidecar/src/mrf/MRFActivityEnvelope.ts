@@ -194,6 +194,41 @@ export function buildEnvelopeFromAP(opts: {
 // AT builder
 // ---------------------------------------------------------------------------
 
+const LONG_FORM_COLLECTIONS: ReadonlySet<string> = new Set([
+  "site.standard.document",
+  "com.whtwnd.blog.entry",
+  "pub.leaflet.document",
+  "blog.pckt.post",
+]);
+
+/** Every `plaintext` string in a block tree, in order, bounded in size, nodes and depth. */
+function collectNestedPlaintext(roots: unknown[]): string {
+  const parts: string[] = [];
+  let length = 0;
+  let nodes = 0;
+  const walk = (node: unknown, depth: number): void => {
+    if (length >= 30_000 || nodes >= 20_000 || depth > 16 || !node || typeof node !== "object") return;
+    nodes += 1;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
+    }
+    for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+      if (key === "plaintext" && typeof value === "string") {
+        const text = value.trim();
+        if (text) {
+          parts.push(text);
+          length += text.length + 1;
+        }
+      } else if (value && typeof value === "object") {
+        walk(value, depth + 1);
+      }
+    }
+  };
+  for (const root of roots) walk(root, 0);
+  return parts.join("\n").slice(0, 30_000);
+}
+
 export function buildEnvelopeFromAT(opts: {
   did: string;
   collection: string;
@@ -202,6 +237,45 @@ export function buildEnvelopeFromAT(opts: {
   requestId?: string;
 }): MRFActivityEnvelope | null {
   const { did, collection, rkey, record, requestId } = opts;
+
+  if (LONG_FORM_COLLECTIONS.has(collection)) {
+    // A long-form document (standard.site, or WhiteWind, Leaflet and pckt's
+    // older formats): judge its title, standfirst and plain text, its tags,
+    // and the site it points at.
+    const parts = ["title", "subtitle", "description", "textContent", "content", "bodyPlain"]
+      .map((key) => record[key])
+      .filter((value): value is string => typeof value === "string" && value.length > 0);
+    // Leaflet keeps its body in nested blocks (pages for its older format, a
+    // content tree inside standard.site documents), pckt in blocks: judge
+    // that text too when no plain-text copy was given.
+    if (typeof record["textContent"] !== "string" && typeof record["bodyPlain"] !== "string") {
+      const nested = collectNestedPlaintext([record["pages"], record["content"], record["blocks"]]);
+      if (nested) parts.push(nested);
+    }
+    const siteValue = record["site"] ?? record["url"];
+    const site = typeof siteValue === "string" && siteValue.length <= 4096 && /^https:\/\//u.test(siteValue)
+      ? [siteValue]
+      : [];
+    const tags = Array.isArray(record["tags"])
+      ? (record["tags"] as unknown[]).filter((t): t is string => typeof t === "string").map((t) => t.replace(/^#+/u, "").toLowerCase())
+      : [];
+    return {
+      activityId: `at://${did}/${collection}/${rkey}`,
+      actorId: did,
+      originHost: extractOriginHost(did),
+      protocol: "at",
+      visibility: "public",
+      content: {
+        text: parts.length ? parts.join("\n").slice(0, 30_000) : null,
+        urls: site,
+        domains: extractDomainsFromUrls(site),
+        hashtags: tags.slice(0, 50),
+        mentionCount: 0,
+      },
+      actor: { publishedAtMs: null, followerCount: null, hasAvatar: false, hasBio: false },
+      requestId: requestId ?? randomUUID(),
+    };
+  }
 
   if (collection !== "app.bsky.feed.post") return null;
 

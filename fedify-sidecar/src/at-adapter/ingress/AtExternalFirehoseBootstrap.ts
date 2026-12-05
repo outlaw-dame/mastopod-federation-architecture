@@ -14,9 +14,25 @@ import {
   type AtVerifiedCommitObserver,
 } from "./AtIngressVerifier.js";
 import type { SpamEvaluator } from "../../mrf/SpamEvaluator.js";
+import {
+  AcceptAllAtIngressRelevancePolicy,
+  type AtIngressRelevancePolicy,
+} from "./AtIngressRelevancePolicy.js";
+import { RedisAtCrossSourceCommitDedupe } from "./AtCrossSourceCommitDedupe.js";
 import { AtIngressRuntime, type AtIngressRuntimeConfig, type AtIngressRuntimeLogger } from "./AtIngressRuntime.js";
 import { HttpAtIdentityResolver, type HttpAtIdentityResolverOptions } from "./HttpAtIdentityResolver.js";
 import { HttpAtSyncRebuilder, type HttpAtSyncRebuilderOptions } from "./HttpAtSyncRebuilder.js";
+import { AtIngressGapRecovery, type AtGapRecoveryRedis } from "./AtIngressGapRecovery.js";
+import { AtIngressHttpClient } from "./AtIngressHttpClient.js";
+import {
+  AppViewThreadIndex,
+  AtThreadBackfill,
+  ConstellationThreadIndex,
+  RedisAtThreadBackfillClaims,
+  type AtThreadBackfillEvent,
+  type AtThreadBackfillLimits,
+  type AtThreadBackfillRedis,
+} from "./AtThreadBackfill.js";
 
 type AtIngressRedisClient =
   & CheckpointRedisClient
@@ -32,9 +48,34 @@ export interface AtExternalFirehoseBootstrapOptions {
   commitVerifier?: AtCommitVerifier | null;
   logger?: AtIngressRuntimeLogger;
   identityResolverOptions?: HttpAtIdentityResolverOptions;
+  /**
+   * Share one resolver (and its cache) with the commit verifier, so an
+   * #identity event or a key rotation clears the document both use.
+   */
+  identityResolver?: HttpAtIdentityResolver;
   syncRebuilderOptions?: Omit<HttpAtSyncRebuilderOptions, "repoRegistry" | "identityResolver">;
   spamEvaluator?: SpamEvaluator;
   commitObserver?: AtVerifiedCommitObserver;
+  /**
+   * Decides which relay frames are verified at all. Production passes the
+   * "local" policy (see buildAtIngressRelevance); absent means accept all.
+   */
+  relevancePolicy?: AtIngressRelevancePolicy | null;
+  /**
+   * Conversation backfill: a verified reply brings in its parent, the
+   * thread's first post and the rest of the thread, each read from its
+   * author's PDS and proven. On unless enabled is false.
+   */
+  threadBackfill?: {
+    enabled?: boolean;
+    /** AppView used to list a thread's posts and their counts. */
+    appViewUrl?: string | null;
+    /** Constellation backlink index; when set, it lists the thread instead. */
+    constellationUrl?: string | null;
+    limits?: Partial<AtThreadBackfillLimits>;
+    isLocalDid?(did: string): Promise<boolean>;
+    onEvent?(event: AtThreadBackfillEvent): void;
+  };
 }
 
 export type AtExternalFirehoseBootstrapResult =
@@ -52,6 +93,7 @@ export type AtExternalFirehoseBootstrapResult =
       identityResolver: HttpAtIdentityResolver;
       syncRebuilder: HttpAtSyncRebuilder;
       verifier: DefaultAtIngressVerifier;
+      relevancePolicy: AtIngressRelevancePolicy;
     };
 
 export function buildAtExternalFirehoseBootstrap(
@@ -80,16 +122,21 @@ export function buildAtExternalFirehoseBootstrap(
   const decoder = new DefaultAtFirehoseDecoder();
   const checkpointStore = new RedisAtIngressCheckpointStore(options.redis);
   const cursorManager = new DefaultAtFirehoseCursorManager(options.redis, checkpointStore);
+  // Set once the verifier exists; a source reports an outdated cursor only
+  // after it is connected, which is after this function returns.
+  let gapRecovery: AtIngressGapRecovery | null = null;
   const firehoseConsumer = new DefaultAtFirehoseConsumer(
     decoder,
     cursorManager,
     options.eventPublisher,
     options.runtimeConfig.rawTopic,
     new RedisAtFirehoseSourceFence(options.redis),
+    (source) => gapRecovery?.trigger(source.url),
   );
   const classifier = new Phase55AEventClassifier(options.redis);
+  const relevancePolicy = options.relevancePolicy ?? new AcceptAllAtIngressRelevancePolicy();
   const auditPublisher = new DefaultAtIngressAuditPublisher(options.eventPublisher);
-  const identityResolver = new HttpAtIdentityResolver(options.identityResolverOptions);
+  const identityResolver = options.identityResolver ?? new HttpAtIdentityResolver(options.identityResolverOptions);
   const syncRebuilder = new HttpAtSyncRebuilder({
     repoRegistry: options.repoRegistry,
     identityResolver,
@@ -105,7 +152,43 @@ export function buildAtExternalFirehoseBootstrap(
     syncRebuilder,
     options.spamEvaluator,
     options.commitObserver,
+    relevancePolicy,
+    new RedisAtCrossSourceCommitDedupe(options.redis),
   );
+  const sweepRedis = options.redis as unknown as Partial<AtGapRecoveryRedis>;
+  if (typeof sweepRedis.scan === "function" && typeof sweepRedis.del === "function" && typeof sweepRedis.get === "function") {
+    gapRecovery = new AtIngressGapRecovery({
+      redis: sweepRedis as AtGapRecoveryRedis,
+      recoverRepo: (did, source) => verifier.recoverRepo(did, source),
+      ...(options.logger ? { logger: options.logger } : {}),
+    });
+  }
+  const threadRedis = options.redis as unknown as Partial<AtThreadBackfillRedis>;
+  if (
+    options.threadBackfill?.enabled !== false &&
+    typeof threadRedis.set === "function" &&
+    typeof threadRedis.get === "function" &&
+    typeof threadRedis.del === "function"
+  ) {
+    const settings = options.threadBackfill ?? {};
+    // Public addresses only: index URLs come from configuration, but the
+    // client is the same SSRF-safe one the PDS reads use.
+    const indexHttp = new AtIngressHttpClient({ timeoutMs: 8_000, maxAttempts: 2 });
+    const index = settings.constellationUrl
+      ? new ConstellationThreadIndex(indexHttp, settings.constellationUrl)
+      : settings.appViewUrl === null
+        ? undefined
+        : new AppViewThreadIndex(indexHttp, settings.appViewUrl ?? "https://public.api.bsky.app");
+    verifier.setThreadBackfill(new AtThreadBackfill({
+      fetchRecord: (did, collection, rkey) => syncRebuilder.fetchProvenRecord(did, collection, rkey),
+      ...(index ? { index } : {}),
+      claims: new RedisAtThreadBackfillClaims(threadRedis as AtThreadBackfillRedis),
+      publish: (post) => verifier.publishThreadPost(post),
+      ...(settings.isLocalDid ? { isLocalDid: settings.isLocalDid } : {}),
+      ...(settings.limits ? { limits: settings.limits } : {}),
+      ...(settings.onEvent ? { onEvent: settings.onEvent } : {}),
+    }));
+  }
   const runtime = new AtIngressRuntime({
     config: options.runtimeConfig,
     firehoseConsumer,
@@ -120,6 +203,7 @@ export function buildAtExternalFirehoseBootstrap(
     identityResolver,
     syncRebuilder,
     verifier,
+    relevancePolicy,
   };
 }
 

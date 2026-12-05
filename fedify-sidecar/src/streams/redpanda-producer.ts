@@ -47,6 +47,47 @@ export interface ActivityEventMeta {
   searchConsent?: PublicSearchConsentSignal;
   /** Hashtags extracted from the object content — pre-parsed to avoid re-HTML-parsing downstream. */
   hashtags?: string[];
+  /**
+   * Set only by the Tier 2 inbound worker when it dereferenced a relay's
+   * Announce{object: URL} from the object's origin and verified it (same
+   * origin id/author, public, policy-screened). Downstream consumers may
+   * treat the inline object as authentic only when this is present.
+   */
+  relayHydration?: RelayHydrationMeta;
+  /**
+   * Set only by Tier 2 when it read the post from its own server (conversation
+   * backfill, origin re-checks) and verified it: same id, authors on the
+   * post's host, public or unlisted, author screened. The activity is then a
+   * Create by that author, built by Tier 2 (id `urn:fedify-sidecar:origin-fetch:…`).
+   */
+  originFetch?: OriginFetchMeta;
+}
+
+export interface OriginFetchMeta {
+  /** The post's id (== the URL fetched). */
+  objectId: string;
+  /** The post's verified author (attributedTo, same origin as objectId). */
+  authorUri: string;
+  /** Epoch ms when the post was fetched. */
+  fetchedAt: number;
+  via: "conversation-backfill" | "origin-reconciliation";
+  /** How the post was found. */
+  route?: "seed" | "ancestor" | "root" | "context" | "history" | "replies";
+  /** The conversation it belongs to (context URI, else the first post's id). */
+  threadKey?: string;
+  /** Counts as the post's own server states them (`totalItems`). */
+  counts?: { likeCount?: number; repostCount?: number; replyCount?: number };
+}
+
+export interface RelayHydrationMeta {
+  /** The relay actor that delivered the Announce. */
+  relayActorUri: string;
+  /** The announced object's id (== the URL fetched). */
+  objectId: string;
+  /** The object's verified author (attributedTo, same origin as objectId). */
+  authorUri: string;
+  /** Epoch ms when the object was fetched. */
+  hydratedAt: number;
 }
 
 /**

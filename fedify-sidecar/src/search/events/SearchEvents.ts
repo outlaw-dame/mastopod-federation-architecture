@@ -45,11 +45,30 @@ export interface SearchPublicUpsertV1 {
     langs?: string[];
     tags?: string[];
     emojis?: string[];
+    /** 'article' for long-form documents (standard.site); posts leave it out. */
+    kind?: 'post' | 'article';
+    title?: string;
+    summary?: string;
+    /** Public web address of the document, when known. */
+    url?: string;
+    /** at-uri of the standard.site publication the document belongs to. */
+    publicationUri?: string;
   };
 
   relations?: {
     replyToStableId?: string;
     quoteOfStableId?: string;
+  };
+
+  /**
+   * Counts as the post's own server states them (ActivityPub `likes`,
+   * `shares`, `replies` totalItems). Each given count replaces the stored
+   * one; counts left out are kept.
+   */
+  engagement?: {
+    likeCount?: number;
+    repostCount?: number;
+    replyCount?: number;
   };
 
   media?: {
@@ -92,6 +111,17 @@ export interface SearchPublicDeleteV1 {
     | 'account_deactivated'
     | 'search_consent_revoked';
   deleteMode: 'soft' | 'hard';
+  deletedAt: string;
+}
+
+/**
+ * search.public.delete-by-publication.v1
+ *
+ * A standard.site publication was deleted or opted out of discovery:
+ * remove its documents.
+ */
+export interface SearchPublicDeleteByPublicationV1 {
+  publicationUri: string;
   deletedAt: string;
 }
 

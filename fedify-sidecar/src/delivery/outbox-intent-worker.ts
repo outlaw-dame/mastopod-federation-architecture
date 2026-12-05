@@ -40,7 +40,21 @@ export interface OutboxIntentWorkerConfig {
    * to the recipient's personal inbox.
    */
   sharedInboxCache?: RemoteSharedInboxCache;
+  /**
+   * Inboxes of ActivityPub relays that accepted our relay Follow. Public
+   * local posts (and their Update/Delete) are also delivered there, the way
+   * Mastodon and Pleroma publish to relays, so relays can re-share them.
+   */
+  relayTargetProvider?: RelayTargetProvider;
 }
+
+export interface RelayTargetProvider {
+  getAcceptedRelayTargets(): Promise<Array<{ inboxUrl: string; deliveryUrl: string; targetDomain: string }>>;
+  isLocalRelayActor?(actorUri: string): boolean;
+}
+
+/** Activity types a relay re-shares (or needs, to retract what it shared). */
+const RELAYABLE_ACTIVITY_TYPES = new Set(["Create", "Announce", "Update", "Delete"]);
 
 class OutboxIntentProcessingError extends Error {
   constructor(
@@ -121,6 +135,7 @@ export class OutboxIntentWorker {
   }
 
   protected async processIntent(messageId: string, intent: OutboxIntent): Promise<void> {
+    // `intent` is reassigned below once accepted relay inboxes are added.
     this.activeJobs++;
     let parkingAlreadyFutureIntent = false;
 
@@ -154,6 +169,7 @@ export class OutboxIntentWorker {
       }
 
       const activity = this.parseIntentActivity(intent);
+      intent = await this.withRelayTargets(intent, activity);
 
       // Stream1 is the provider-wide observation log for committed local public
       // ActivityPub activity. Its publication is therefore independent of
@@ -426,6 +442,46 @@ export class OutboxIntentWorker {
       outboxIntentId: intent.intentId,
       streamTimestamp: intent.createdAt,
     });
+  }
+
+  /**
+   * Add accepted relay inboxes to a federation-public local activity.
+   * Only "public" (not unlisted) posts that allow discovery are relayed; a
+   * relay failure never blocks delivery to real recipients.
+   */
+  private async withRelayTargets(
+    intent: OutboxIntent,
+    activity: Record<string, unknown>,
+  ): Promise<OutboxIntent> {
+    const provider = this.config.relayTargetProvider;
+    if (!provider) return intent;
+    const activityType = typeof activity["type"] === "string" ? activity["type"] : "";
+    if (!RELAYABLE_ACTIVITY_TYPES.has(activityType)) return intent;
+    const isPublic =
+      intent.meta?.visibility === "public" ||
+      (intent.meta?.visibility === undefined && intent.meta?.isPublicActivity === true);
+    if (!isPublic) return intent;
+    if (intent.meta?.isPublicIndexable === false) return intent;
+    if (provider.isLocalRelayActor?.(intent.actorUri)) return intent;
+
+    let relayTargets: Awaited<ReturnType<RelayTargetProvider["getAcceptedRelayTargets"]>>;
+    try {
+      relayTargets = await provider.getAcceptedRelayTargets();
+    } catch (error) {
+      logger.warn("Relay targets unavailable; delivering without relays", {
+        intentId: intent.intentId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return intent;
+    }
+    if (relayTargets.length === 0) return intent;
+    const known = new Set(intent.targets.map((t) => t.deliveryUrl ?? t.inboxUrl));
+    const added = relayTargets
+      .filter((t) => !known.has(t.deliveryUrl))
+      .map((t) => ({ inboxUrl: t.inboxUrl, deliveryUrl: t.deliveryUrl, targetDomain: t.targetDomain }));
+    if (added.length === 0) return intent;
+    metrics.queueMessagesProcessed.inc({ topic: "outbox_intent_relay_targets", status: "added" });
+    return { ...intent, targets: [...intent.targets, ...added] };
   }
 
   private buildOutboundJobs(

@@ -86,4 +86,24 @@ describe("safeGet against a local server (private fetches allowed for the test o
     expect(followed?.truncated).toBe(true);
     expect(await safeGet(`${base}/chain?hop=0`, { timeoutMs: 2000, maxBytes: 100 })).toBeNull();
   });
+
+  it("asks allowHop before each hop, and its time doesn't count against the fetch budget", async () => {
+    process.env["ALLOW_PRIVATE_PREVIEW_FETCHES"] = "1";
+    const asked: string[] = [];
+    const slowButClean = async (url: URL) => {
+      asked.push(url.toString());
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      return true;
+    };
+    const fetched = await safeGet(`${base}/chain?hop=3`, { timeoutMs: 250, maxBytes: 100, allowHop: slowButClean });
+    expect(fetched?.statusCode).toBe(200);
+    expect(asked).toEqual([`${base}/chain?hop=3`, `${base}/chain?hop=4`, `${base}/chain?hop=5`]);
+
+    const refused = await safeGet(`${base}/chain?hop=3`, {
+      timeoutMs: 2000,
+      maxBytes: 100,
+      allowHop: async (url) => !url.toString().endsWith("hop=4"),
+    });
+    expect(refused).toBeNull();
+  });
 });

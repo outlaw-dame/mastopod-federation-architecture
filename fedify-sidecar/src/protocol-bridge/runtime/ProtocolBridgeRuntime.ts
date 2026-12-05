@@ -1,3 +1,4 @@
+import { MANUAL_RESOLVE_COMMIT_POLICY } from "../../streams/kafka-commit-policy.js";
 import { Kafka, logLevel, type Consumer, type EachBatchPayload } from "kafkajs";
 import type { AtCommitV1 } from "../../at-adapter/events/AtRepoEvents.js";
 import type { ActivityPubBridgeIngressEvent, ActivityPubBridgeMetadata } from "../events/ActivityPubBridgeEvents.js";
@@ -33,6 +34,8 @@ export interface ProtocolBridgeConsumerLike {
   subscribe(subscription: { topic: string; fromBeginning?: boolean }): Promise<void>;
   run(config: {
     autoCommit?: boolean;
+    autoCommitInterval?: number | null;
+    autoCommitThreshold?: number | null;
     eachBatchAutoResolve?: boolean;
     eachBatch(payload: EachBatchPayload): Promise<void>;
   }): Promise<void>;
@@ -283,6 +286,14 @@ export class ProtocolBridgeRuntime {
     if (!ingress?.commit) {
       return;
     }
+    // standard.site records taken from repos nobody here follows, and posts
+    // read from their authors' PDSes to complete a conversation, are for
+    // search and thread views only; bridging them would deliver strangers'
+    // posts to followers who never asked for them.
+    const admission = event && typeof event === "object" ? (event as Record<string, unknown>)["admission"] : undefined;
+    if (admission === "standard_site" || admission === "thread_backfill") {
+      return;
+    }
 
     await this.options.atToApWorker.process(
       {
@@ -323,7 +334,7 @@ export class ProtocolBridgeRuntime {
     await consumer.connect();
     await consumer.subscribe({ topic });
     await consumer.run({
-      autoCommit: false,
+      ...MANUAL_RESOLVE_COMMIT_POLICY,
       eachBatchAutoResolve: false,
       eachBatch: async (payload) => {
         await this.processBatch(payload, handler, topic);
