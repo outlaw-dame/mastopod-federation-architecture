@@ -317,10 +317,13 @@ jobs:
           done
           $ok
           docker exec t23-redpanda rpk cluster config set auto_create_topics_enabled true >/dev/null
-          for topic in at.firehose.raw.v1 at.ingress.v1 at.verify-failed.v1 at.commit.v1 at.identity.v1 at.account.v1 \
+          for topic in at.ingress.v1 at.verify-failed.v1 at.commit.v1 at.identity.v1 at.account.v1 \
                        ap.stream1.local-public.v1 ap.stream2.remote-public.v1 ap.firehose.v1 ap.tombstones.v1 ap.firehose.dlq.v1; do
             docker exec t23-redpanda rpk topic create "$topic" --brokers=127.0.0.1:19092 >/dev/null
           done
+          # Three partitions, as topic governance creates it in production, so
+          # several sidecar processes can share the raw feed (keyed by DID).
+          docker exec t23-redpanda rpk topic create at.firehose.raw.v1 -p 3 --brokers=127.0.0.1:19092 >/dev/null
 
       - name: Start the pod authority stand-in
         working-directory: fedify-sidecar
@@ -338,7 +341,7 @@ jobs:
           #!/usr/bin/env bash
           # $1 = AT_INGRESS_RELEVANCE value ("" for the default policy), $2 = log file
           cd "$GITHUB_WORKSPACE/fedify-sidecar"
-          export NODE_ENV=development PORT=18080 HOST=127.0.0.1 DOMAIN=sidecar.test
+          export NODE_ENV=development PORT="${SIDECAR_PORT:-18080}" HOST=127.0.0.1 DOMAIN=sidecar.test
           export ACTIVITYPODS_URL=http://127.0.0.1:8793 ACTIVITYPODS_TOKEN="$AUTHORITY_TOKEN" SIDECAR_TOKEN=tier23-sidecar-token
           export AT_SESSION_SECRET="tier23-ci-session-secret-$(printf '%040d' 0)"
           export ATPROTO_PASSWORD_VERIFY_TOKEN=tier23-ci-password-verify-token AT_PDS_HOSTNAME=sidecar.test
@@ -430,21 +433,32 @@ jobs:
           TIER23_REQUIRED_PROVIDERS: blacksky.app,eurosky.social
           TIER23_AT_WINDOW_MS: '300000'
           TIER23_AT_OUTPUT: ${{ github.workspace }}/artifacts/tier23-at/evidence-providers.json
+          # Three sidecar processes share the work, as replicas would: each
+          # relay or PDS socket is held by one of them (Redis source lease) and
+          # the raw feed's three partitions are split between their consumers.
+          SIDECAR_URLS: http://127.0.0.1:18080,http://127.0.0.1:18081,http://127.0.0.1:18082
         run: |
           set -euo pipefail
           if [ -f "$ART/sidecar.pid" ]; then "$ART/stop-sidecar.sh"; fi
           # Pin every active repo hosted on the provider PDSes, so their
           # commits are verified whichever source delivers them first.
           npm exec -- tsx scripts/tier23/pin-provider-repos.ts
-          setsid "$ART/run-sidecar.sh" "" "$ART/sidecar-providers.log" & echo $! > "$ART/sidecar.pid"
-          for i in $(seq 1 150); do
-            curl -fsS http://127.0.0.1:18080/ready >/dev/null 2>&1 && break
-            kill -0 "$(cat "$ART/sidecar.pid")" 2>/dev/null || { tail -100 "$ART/sidecar-providers.log"; exit 1; }
-            sleep 1
+          PIDS=""
+          for n in 0 1 2; do
+            SIDECAR_PORT=$((18080 + n)) setsid "$ART/run-sidecar.sh" "" "$ART/sidecar-providers-$n.log" &
+            PIDS="$PIDS $!"
           done
-          curl -fsS http://127.0.0.1:18080/ready
-          grep -E 'firehose source|AT firehose' "$ART/sidecar-providers.log" | tail -20 || true
-          npm exec -- tsx scripts/tier23/measure-at-providers.ts
+          echo "$PIDS" > "$ART/sidecar-replicas.pids"
+          for n in 0 1 2; do
+            port=$((18080 + n))
+            for i in $(seq 1 180); do
+              curl -fsS "http://127.0.0.1:$port/ready" >/dev/null 2>&1 && break
+              sleep 1
+            done
+            curl -fsS -o /dev/null "http://127.0.0.1:$port/ready" || { tail -100 "$ART/sidecar-providers-$n.log"; exit 1; }
+          done
+          for n in 0 1 2; do grep -E 'firehose source|AT firehose' "$ART/sidecar-providers-$n.log" | tail -5 || true; done
+          SIDECAR_PIDS="$PIDS" npm exec -- tsx scripts/tier23/measure-at-providers.ts
 
       - name: Diagnostics
         if: always()

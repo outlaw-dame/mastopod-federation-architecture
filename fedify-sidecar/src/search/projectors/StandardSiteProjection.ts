@@ -35,6 +35,9 @@ export interface StandardSitePublicationStore {
   get(uri: string): Promise<StandardSitePublicationInfo | null>;
   set(uri: string, info: StandardSitePublicationInfo): Promise<void>;
   delete(uri: string): Promise<void>;
+  /** Remember for a day that the PDS has no such publication. */
+  markMissing?(uri: string): Promise<void>;
+  isMarkedMissing?(uri: string): Promise<boolean>;
 }
 
 export class InMemoryStandardSitePublicationStore implements StandardSitePublicationStore {
@@ -53,11 +56,25 @@ export class InMemoryStandardSitePublicationStore implements StandardSitePublica
   }
   async delete(uri: string): Promise<void> {
     this.entries.delete(uri);
+    this.missing.delete(uri);
+  }
+  private readonly missing = new Map<string, number>();
+  async markMissing(uri: string): Promise<void> {
+    if (this.missing.size >= this.maxEntries) {
+      const oldest = this.missing.keys().next().value;
+      if (oldest !== undefined) this.missing.delete(oldest);
+    }
+    this.missing.set(uri, Date.now() + 86_400_000);
+  }
+  async isMarkedMissing(uri: string): Promise<boolean> {
+    const until = this.missing.get(uri);
+    return until !== undefined && until > Date.now();
   }
 }
 
 const PUBLICATION_KEY_PREFIX = 'search:standard-site:publication:';
 const PUBLICATION_TTL_SECONDS = 180 * 24 * 60 * 60;
+const MISSING = '-';
 
 export class RedisStandardSitePublicationStore implements StandardSitePublicationStore {
   constructor(private readonly redis: {
@@ -68,7 +85,7 @@ export class RedisStandardSitePublicationStore implements StandardSitePublicatio
 
   async get(uri: string): Promise<StandardSitePublicationInfo | null> {
     const raw = await this.redis.get(this.key(uri));
-    if (!raw) return null;
+    if (!raw || raw === MISSING) return null;
     try {
       const parsed = JSON.parse(raw) as Partial<StandardSitePublicationInfo>;
       if (typeof parsed.url !== 'string') return null;
@@ -85,6 +102,14 @@ export class RedisStandardSitePublicationStore implements StandardSitePublicatio
   async delete(uri: string): Promise<void> {
     if (this.redis.del) await this.redis.del(this.key(uri));
     else await this.redis.set(this.key(uri), '', 'EX', 1);
+  }
+
+  async markMissing(uri: string): Promise<void> {
+    await this.redis.set(this.key(uri), MISSING, 'EX', 86_400);
+  }
+
+  async isMarkedMissing(uri: string): Promise<boolean> {
+    return (await this.redis.get(this.key(uri))) === MISSING;
   }
 
   private key(uri: string): string {
@@ -228,4 +253,76 @@ function collectPlaintext(content: unknown): string {
   };
   walk(content, 0);
   return parts.join('\n').slice(0, MAX_TEXT_CHARS);
+}
+
+/**
+ * Looks up a publication we never saw on the firehose (created before we
+ * listened, or expired from the store) at the author's own PDS.
+ *   info      the publication
+ *   'missing' the PDS says there is no such record
+ *   null      couldn't tell now (network, timeout, unexpected answer)
+ */
+export interface StandardSitePublicationFetcher {
+  fetch(uri: string): Promise<StandardSitePublicationInfo | 'missing' | null>;
+}
+
+export interface HttpStandardSitePublicationFetcherOptions {
+  /** The account's PDS base URL from its DID document, or null. */
+  resolvePds(did: string): Promise<string | null>;
+  /** GET through the public-address-only client (utils/safeHttp safeGet). */
+  get(url: string, options: { timeoutMs: number; maxBytes: number; headers: Record<string, string> }):
+    Promise<{ statusCode: number; body: Buffer; truncated: boolean } | null>;
+  timeoutMs?: number;
+}
+
+const PUBLICATION_URI = /^at:\/\/(did:[a-z]+:[a-zA-Z0-9._:%-]+)\/site\.standard\.publication\/([a-zA-Z0-9._:~-]{1,512})$/u;
+
+export class HttpStandardSitePublicationFetcher implements StandardSitePublicationFetcher {
+  /** One lookup per publication at a time: a burst of its documents shares it. */
+  private readonly inFlight = new Map<string, Promise<StandardSitePublicationInfo | 'missing' | null>>();
+
+  constructor(private readonly options: HttpStandardSitePublicationFetcherOptions) {}
+
+  fetch(uri: string): Promise<StandardSitePublicationInfo | 'missing' | null> {
+    const pending = this.inFlight.get(uri);
+    if (pending) return pending;
+    const lookup = this.lookup(uri).finally(() => this.inFlight.delete(uri));
+    this.inFlight.set(uri, lookup);
+    return lookup;
+  }
+
+  private async lookup(uri: string): Promise<StandardSitePublicationInfo | 'missing' | null> {
+    const match = PUBLICATION_URI.exec(uri);
+    if (!match) return 'missing';
+    const [, did, rkey] = match as unknown as [string, string, string];
+    let pds: string | null;
+    try {
+      pds = await this.options.resolvePds(did);
+    } catch {
+      return null;
+    }
+    if (!pds) return null;
+    const url = new URL('/xrpc/com.atproto.repo.getRecord', pds);
+    url.searchParams.set('repo', did);
+    url.searchParams.set('collection', STANDARD_SITE_PUBLICATION);
+    url.searchParams.set('rkey', rkey);
+    const response = await this.options.get(url.toString(), {
+      timeoutMs: this.options.timeoutMs ?? 5_000,
+      maxBytes: 256 * 1024,
+      headers: { accept: 'application/json' },
+    }).catch(() => null);
+    if (!response || response.truncated) return null;
+    let body: Record<string, unknown>;
+    try {
+      body = JSON.parse(response.body.toString('utf8')) as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+    if (response.statusCode === 400 && body['error'] === 'RecordNotFound') return 'missing';
+    if (response.statusCode === 404) return 'missing';
+    if (response.statusCode !== 200) return null;
+    // The PDS must answer for the record we asked about.
+    if (body['uri'] !== uri) return null;
+    return readStandardSitePublication(body['value']) ?? 'missing';
+  }
 }

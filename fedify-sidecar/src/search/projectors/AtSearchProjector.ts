@@ -26,6 +26,7 @@ import {
   readStandardSiteDocument,
   readStandardSitePublication,
   standardSiteDocumentUrl,
+  type StandardSitePublicationFetcher,
   type StandardSitePublicationStore,
 } from './StandardSiteProjection.js';
 
@@ -82,7 +83,25 @@ export class AtSearchProjector {
     private readonly eventPublisher: EventPublisher,
     private readonly consentStore?: AtSearchConsentStore,
     private readonly publicationStore?: StandardSitePublicationStore,
+    private readonly publicationFetcher?: StandardSitePublicationFetcher,
   ) {}
+
+  /**
+   * The publication's url and discovery preference: from what we saw on the
+   * firehose, else from the author's PDS (remembered either way).
+   */
+  private async lookupPublication(uri: string) {
+    const known = await this.publicationStore?.get(uri) ?? null;
+    if (known || !this.publicationFetcher || !this.publicationStore) return known;
+    if (await this.publicationStore.isMarkedMissing?.(uri)) return null;
+    const fetched = await this.publicationFetcher.fetch(uri);
+    if (fetched === 'missing') {
+      await this.publicationStore.markMissing?.(uri);
+      return null;
+    }
+    if (fetched) await this.publicationStore.set(uri, fetched);
+    return fetched;
+  }
 
   /**
    * Process a verified remote event from at.ingress.v1 (relay intake or
@@ -356,7 +375,7 @@ export class AtSearchProjector {
     // Only the author's own publication lends a document its address, so a
     // document can't borrow someone else's site.
     if (ownPublication) {
-      const publication = await this.publicationStore?.get(ownPublication) ?? null;
+      const publication = await this.lookupPublication(ownPublication);
       if (publication && !publication.showInDiscover) {
         if (op.action === 'update') await remove('search_consent_revoked', 'hard');
         return;

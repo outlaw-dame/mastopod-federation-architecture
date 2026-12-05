@@ -9,6 +9,8 @@
  */
 
 import { Kafka, Consumer, Producer, EachBatchPayload, IHeaders, logLevel } from 'kafkajs';
+import { HttpAtIdentityResolver } from '../../at-adapter/ingress/HttpAtIdentityResolver.js';
+import { parsePublicHttpUrl, safeGet } from '../../utils/safeHttp.js';
 import { Client as OpenSearchNativeClient } from '@opensearch-project/opensearch';
 import { logger } from '../../utils/logger.js';
 import { resolveSearchBackend } from '../../config/v6-config.js';
@@ -32,8 +34,10 @@ import { SearchEventBus } from './SearchEventBus.js';
 import { collectApFirehoseEvents, type CollectedSearchEvent } from './ApSearchProjectionCollector.js';
 import { collectAtIngressEvents, isBatchableAtIngressEvent } from './AtSearchProjectionCollector.js';
 import {
+  HttpStandardSitePublicationFetcher,
   InMemoryStandardSitePublicationStore,
   RedisStandardSitePublicationStore,
+  type StandardSitePublicationFetcher,
 } from '../projectors/StandardSiteProjection.js';
 import type { IdentityAliasResolver, ResolvedIdentity } from '../identity/IdentityAliasResolver.js';
 import type {
@@ -81,6 +85,14 @@ export interface SearchIndexerServiceConfig {
   maxProcessingAttempts: number;
   maxBatchSize: number;
   outboxIntentDedupTtlSec: number;
+  /**
+   * Look up a standard.site publication we never saw on the firehose at its
+   * author's PDS, so the article gets its link. On by default;
+   * SEARCH_STANDARD_SITE_PUBLICATION_FETCH=false turns it off.
+   */
+  standardSitePublicationFetch?: boolean;
+  /** Tests: replaces the PDS lookup. */
+  standardSitePublicationFetcher?: StandardSitePublicationFetcher;
 }
 
 class PassThroughIdentityAliasResolver implements IdentityAliasResolver {
@@ -198,6 +210,8 @@ export class SearchIndexerService {
       this.bus,
       this.atConsentStore,
       config.redis ? new RedisStandardSitePublicationStore(config.redis) : new InMemoryStandardSitePublicationStore(),
+      config.standardSitePublicationFetcher
+        ?? (config.standardSitePublicationFetch === false ? undefined : createStandardSitePublicationFetcher()),
     );
   }
 
@@ -653,6 +667,26 @@ function resolveOptionalTopic(enabled: boolean, value: string | undefined, fallb
   return topic.length > 0 ? topic : null;
 }
 
+/**
+ * Publication lookups at the author's PDS: the DID document names the PDS,
+ * and the GET goes through the public-address-only client, so a DID document
+ * can't point us at an internal address.
+ */
+function createStandardSitePublicationFetcher(): StandardSitePublicationFetcher {
+  const identity = new HttpAtIdentityResolver({
+    timeoutMs: 5_000,
+    didDocumentCacheTtlMs: 5 * 60_000,
+    didDocumentCacheMaxEntries: 5_000,
+  });
+  return new HttpStandardSitePublicationFetcher({
+    resolvePds: async (did) => {
+      const pds = (await identity.resolveDocument(did)).pdsEndpoint;
+      return pds && parsePublicHttpUrl(pds)?.protocol === 'https:' ? pds : null;
+    },
+    get: (url, options) => safeGet(url, { ...options, maxRedirects: 0 }),
+  });
+}
+
 function parseBoundedInteger(value: string | undefined, fallback: number, min: number, max: number): number {
   const parsed = Number.parseInt(value ?? '', 10);
   if (!Number.isFinite(parsed)) return fallback;
@@ -694,6 +728,7 @@ export function createSearchIndexerService(
     backpressureRetryDelayMs: parseBoundedInteger(process.env['SEARCH_INDEXER_BACKPRESSURE_RETRY_MS'], 10_000, 1, 600_000),
     maxProcessingAttempts: parseBoundedInteger(process.env['SEARCH_INDEXER_MAX_PROCESSING_ATTEMPTS'], 5, 1, 100),
     maxBatchSize: parseBoundedInteger(process.env['SEARCH_INDEXER_MAX_BATCH_SIZE'], 100, 1, 100),
+    standardSitePublicationFetch: process.env['SEARCH_STANDARD_SITE_PUBLICATION_FETCH'] !== 'false',
     outboxIntentDedupTtlSec: parseBoundedInteger(
       process.env['SEARCH_INDEXER_OUTBOX_INTENT_DEDUP_TTL_SEC'],
       60 * 60 * 24 * 7,

@@ -5,7 +5,9 @@
 import { describe, expect, it } from 'vitest';
 import { AtSearchProjector, InMemoryAtSearchConsentStore } from '../projectors/AtSearchProjector.js';
 import {
+  HttpStandardSitePublicationFetcher,
   InMemoryStandardSitePublicationStore,
+  type StandardSitePublicationFetcher,
   readStandardSiteDocument,
   standardSiteDocumentUrl,
 } from '../projectors/StandardSiteProjection.js';
@@ -27,7 +29,7 @@ class PassThroughResolver implements IdentityAliasResolver {
 const DID = 'did:plc:writerwriterwriterwriter';
 const PUB = `at://${DID}/site.standard.publication/3mpubpubpubpu`;
 
-function pipeline() {
+function pipeline(fetcher?: StandardSitePublicationFetcher) {
   const osClient = new InMemoryOpenSearchClient();
   const aliasCache = new InMemorySearchDocAliasCache();
   const writer = new PublicContentIndexWriter(osClient, aliasCache, new DefaultSearchDedupService(aliasCache));
@@ -36,7 +38,7 @@ function pipeline() {
   bus.on('search.public.delete.v1', async (p) => writer.onDelete(p as any));
   bus.on('search.public.delete-by-publication.v1', async (p) => writer.onDeleteByPublication(p as any));
   const projector = new AtSearchProjector(new PassThroughResolver(), bus, new InMemoryAtSearchConsentStore(),
-    new InMemoryStandardSitePublicationStore());
+    new InMemoryStandardSitePublicationStore(), fetcher);
   return { osClient, projector };
 }
 
@@ -185,5 +187,86 @@ describe('edits in search', () => {
     expect((await osClient.get(`ap:${id}`))?.text).toBe('edited');
     await writer.onUpsert(apUpsert(id, 'https://hostile.example/users/mallory', 'hijacked'));
     expect((await osClient.get(`ap:${id}`))?.text).toBe('edited');
+  });
+});
+
+describe('standard.site publications we never saw on the firehose', () => {
+  const docId = SearchDocIdStrategy.forRemoteAt(`at://${DID}/site.standard.document/3mdocdocdocdo`);
+
+  it("looks the publication up at the author's PDS once, and links the article", async () => {
+    const calls: string[] = [];
+    const fetcher: StandardSitePublicationFetcher = {
+      async fetch(uri) { calls.push(uri); return { url: 'https://writer.example/blog', showInDiscover: true }; },
+    };
+    const { osClient, projector } = pipeline(fetcher);
+    await projector.onAtIngressEvent(commit('create', 'site.standard.document', '3mdocdocdocdo', leafletDocument('One', 'x')));
+    await projector.onAtIngressEvent(commit('update', 'site.standard.document', '3mdocdocdocdo', leafletDocument('Two', 'y')));
+    expect((await osClient.get(docId))?.url).toBe('https://writer.example/blog/3mdocdocdocdo');
+    expect(calls).toEqual([PUB]);
+  });
+
+  it('honours an opt-out it finds there', async () => {
+    const { osClient, projector } = pipeline({ async fetch() { return { url: 'https://w.example', showInDiscover: false }; } });
+    await projector.onAtIngressEvent(commit('create', 'site.standard.document', '3mdocdocdocdo', leafletDocument('Hidden', 'x')));
+    expect(await osClient.get(docId)).toBeNull();
+  });
+
+  it('remembers a missing publication and indexes the article without a link', async () => {
+    let calls = 0;
+    const { osClient, projector } = pipeline({ async fetch() { calls++; return 'missing'; } });
+    await projector.onAtIngressEvent(commit('create', 'site.standard.document', '3mdocdocdocdo', leafletDocument('One', 'x')));
+    await projector.onAtIngressEvent(commit('update', 'site.standard.document', '3mdocdocdocdo', leafletDocument('Two', 'y')));
+    const doc = await osClient.get(docId);
+    expect(doc?.title).toBe('Two');
+    expect(doc?.url).toBeUndefined();
+    expect(calls).toBe(1);
+  });
+
+  it('asks again later when the PDS could not be reached', async () => {
+    let calls = 0;
+    const { osClient, projector } = pipeline({ async fetch() { calls++; return null; } });
+    await projector.onAtIngressEvent(commit('create', 'site.standard.document', '3mdocdocdocdo', leafletDocument('One', 'x')));
+    await projector.onAtIngressEvent(commit('update', 'site.standard.document', '3mdocdocdocdo', leafletDocument('Two', 'y')));
+    expect((await osClient.get(docId))?.title).toBe('Two');
+    expect(calls).toBe(2);
+  });
+});
+
+describe('HttpStandardSitePublicationFetcher', () => {
+  const body = (value: unknown, status = 200) => ({ statusCode: status, body: Buffer.from(JSON.stringify(value)), truncated: false });
+
+  it("reads the record from the PDS that the DID document names", async () => {
+    const urls: string[] = [];
+    const fetcher = new HttpStandardSitePublicationFetcher({
+      resolvePds: async () => 'https://pds.example',
+      get: async (url) => { urls.push(url); return body({ uri: PUB, value: { url: 'https://w.example', name: 'W' } }); },
+    });
+    expect(await fetcher.fetch(PUB)).toEqual({ url: 'https://w.example/', showInDiscover: true });
+    expect(urls).toEqual([`https://pds.example/xrpc/com.atproto.repo.getRecord?repo=${encodeURIComponent(DID)}&collection=site.standard.publication&rkey=3mpubpubpubpu`]);
+  });
+
+  it('shares one lookup among simultaneous asks', async () => {
+    let gets = 0;
+    const fetcher = new HttpStandardSitePublicationFetcher({
+      resolvePds: async () => 'https://pds.example',
+      get: async () => { gets++; await new Promise((r) => setTimeout(r, 5)); return body({ uri: PUB, value: { url: 'https://w.example', name: 'W' } }); },
+    });
+    await Promise.all([fetcher.fetch(PUB), fetcher.fetch(PUB), fetcher.fetch(PUB)]);
+    expect(gets).toBe(1);
+  });
+
+  it('tells a missing record from an answer it cannot trust', async () => {
+    const make = (answer: ReturnType<typeof body> | null, pds: string | null = 'https://pds.example') =>
+      new HttpStandardSitePublicationFetcher({ resolvePds: async () => pds, get: async () => answer });
+    expect(await make(body({ error: 'RecordNotFound' }, 400)).fetch(PUB)).toBe('missing');
+    expect(await make(body({}, 404)).fetch(PUB)).toBe('missing');
+    expect(await make(body({ uri: PUB, value: { name: 'no url' } })).fetch(PUB)).toBe('missing');
+    // Another record's answer, a server error, no answer, no PDS, a cut body: ask again later.
+    expect(await make(body({ uri: `at://${DID}/site.standard.publication/other`, value: { url: 'https://x.example', name: 'X' } })).fetch(PUB)).toBeNull();
+    expect(await make(body({}, 502)).fetch(PUB)).toBeNull();
+    expect(await make(null).fetch(PUB)).toBeNull();
+    expect(await make(body({}), null).fetch(PUB)).toBeNull();
+    expect(await make({ ...body({ uri: PUB, value: { url: 'https://w.example', name: 'W' } }), truncated: true }).fetch(PUB)).toBeNull();
+    expect(await make(body({})).fetch('https://not-an-at-uri')).toBe('missing');
   });
 });
