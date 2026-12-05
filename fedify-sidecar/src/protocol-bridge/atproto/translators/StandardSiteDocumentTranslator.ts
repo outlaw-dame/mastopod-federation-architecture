@@ -103,6 +103,16 @@ const directEnvelopeSchema = z.object({
   operation: z.enum(["create", "update"]).optional(),
   bridge: bridgeSchema,
   record: recordSchema,
+}).superRefine((envelope,ctx) => {
+  if (!envelope.record.standard) return;
+  const prefix = "at://" + envelope.repoDid + "/site.standard.document/";
+  const rkey = envelope.rkey ?? (envelope.uri?.startsWith(prefix)
+    ? envelope.uri.slice(prefix.length) : "");
+  if (!/^did:[a-z0-9]+:[A-Za-z0-9.:%_-]+$/u.test(envelope.repoDid) ||
+      !rkey || !/^[A-Za-z0-9._~:-]{1,512}$/u.test(rkey) || rkey === "." || rkey === ".." ||
+      (envelope.uri !== undefined && envelope.uri !== prefix + rkey)) {
+    ctx.addIssue({code:z.ZodIssueCode.custom,message:"Native document repository identity mismatch"});
+  }
 });
 
 const ingressEnvelopeSchema = z.object({
@@ -177,12 +187,11 @@ async function translateDirectEnvelope(
   );
 
   const rawText = envelope.record.text;
-  const blocks = envelope.record.standard
-    ? createParagraphBlocks(rawText)
-    : htmlToCanonicalBlocks(renderMarkdownToHtml(rawText)).blocks;
-  const renderedHtml = envelope.record.standard
-    ? canonicalBlocksToHtml(blocks)
-    : renderMarkdownToHtml(rawText);
+  const legacyHtml = envelope.record.standard ? null : renderMarkdownToHtml(rawText);
+  const blocks = legacyHtml?.trim()
+    ? htmlToCanonicalBlocks(legacyHtml).blocks
+    : createParagraphBlocks(rawText);
+  const renderedHtml = legacyHtml ?? canonicalBlocksToHtml(blocks);
   const warnings: CanonicalWarning[] = [];
   if (envelope.record.standard) {
     if (!envelope.record.url) warnings.push({
