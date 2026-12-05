@@ -70,7 +70,7 @@ export async function persistVideoRenditions(
   }));
 
   const streamingManifests = await Promise.all((renditions.streamingManifests || []).map((manifest) => {
-    return persistStreamingManifestSet(layout.streamingBase(manifest.protocol), manifest);
+    return persistStreamingManifestSet(layout.streamingBase(manifest.storageProtocol ?? manifest.protocol), manifest);
   }));
 
   return {
