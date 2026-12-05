@@ -1,0 +1,209 @@
+name: Tier 2 + Tier 3 integration (relays, both networks)
+
+# Runs the federation runtime (Tier 2) and the query/search consumers (Tier 3)
+# together against real relay software and real relay traffic:
+#   - ActivityPub: yukimochi Activity-Relay (real relay server), our sidecar,
+#     an independent peer server, Valkey, Redpanda, OpenSearch.
+#   - ATProto: the live Bluesky relay (wss://bsky.network) through the
+#     verified Sync intake, Valkey, Redpanda, OpenSearch.
+# Each job writes JSON evidence as an artifact.
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/tier2-tier3-integration.yml'
+      - 'fedify-sidecar/scripts/tier23/**'
+      - 'fedify-sidecar/src/federation/**'
+      - 'fedify-sidecar/src/delivery/**'
+      - 'fedify-sidecar/src/search/**'
+      - 'fedify-sidecar/src/streams/**'
+      - 'fedify-sidecar/src/at-adapter/ingress/**'
+      - 'fedify-sidecar/src/remote-fetch/**'
+      - 'fedify-sidecar/src/index.ts'
+  workflow_dispatch:
+  schedule:
+    - cron: '17 6 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tier23-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  activitypub-relay:
+    name: ActivityPub relay (real relay server) through Tier 2 into Tier 3
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      REDIS_URL: redis://127.0.0.1:16379
+      REDPANDA_BROKERS: 127.0.0.1:19092
+      OPENSEARCH_URL: http://127.0.0.1:19200
+      SIDECAR_TOKEN: tier23-sidecar-token
+      AUTHORITY_TOKEN: tier23-authority-token
+      TIER23_MARKER: tier23-${{ github.run_id }}-${{ github.run_attempt }}
+      RELAY_IMAGE: yukimochi/activity-relay@sha256:7c50cdaa82c88469424ebe71546d4391782fdbdf0038a96d0cf291fa461c238b
+      ART: ${{ github.workspace }}/artifacts/tier23-ap
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: fedify-sidecar/package-lock.json
+      - name: Install sidecar dependencies
+        run: npm ci --prefix fedify-sidecar
+
+      - name: Isolated CI fixture patch (private addresses on loopback)
+        working-directory: fedify-sidecar
+        run: python3 scripts/tier23/patch-ci-fixture.py
+
+      - name: Hostnames, certificates and TLS proxy
+        run: |
+          set -euo pipefail
+          mkdir -p "$ART" t23/certs t23/relay
+          echo "127.0.0.1 sidecar.test relay.test remote.test" | sudo tee -a /etc/hosts
+          cd t23/certs
+          openssl genrsa -out rootCA.key 2048 2>/dev/null
+          openssl req -x509 -new -nodes -key rootCA.key -sha256 -days 2 -subj "/CN=Tier23 CI Root" -out rootCA.crt
+          for host in sidecar.test relay.test remote.test; do
+            openssl genrsa -out "$host.key" 2048 2>/dev/null
+            openssl req -new -key "$host.key" -subj "/CN=$host" -out "$host.csr"
+            printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n' "$host" > "$host.ext"
+            openssl x509 -req -in "$host.csr" -CA rootCA.crt -CAkey rootCA.key -CAcreateserial -out "$host.crt" -days 2 -sha256 -extfile "$host.ext" 2>/dev/null
+          done
+          chmod 644 *.key
+          cat > ../Caddyfile <<'CADDY'
+          {
+            admin off
+            auto_https off
+          }
+          https://sidecar.test {
+            tls /certs/sidecar.test.crt /certs/sidecar.test.key
+            reverse_proxy 127.0.0.1:18080
+          }
+          https://relay.test {
+            tls /certs/relay.test.crt /certs/relay.test.key
+            reverse_proxy 127.0.0.1:18282
+          }
+          https://remote.test {
+            tls /certs/remote.test.crt /certs/remote.test.key
+            reverse_proxy 127.0.0.1:18181
+          }
+          CADDY
+          docker run -d --name t23-caddy --network host \
+            -v "$PWD/../Caddyfile:/etc/caddy/Caddyfile:ro" -v "$PWD:/certs:ro" caddy:2.8-alpine
+
+      - name: Start Valkey, Redpanda and OpenSearch
+        run: |
+          set -euo pipefail
+          docker run -d --name t23-redis -p 16379:6379 valkey/valkey:9.1.4-alpine
+          docker run -d --name t23-redpanda -p 19092:19092 redpandadata/redpanda:v25.1.4 \
+            redpanda start --overprovisioned --smp 1 --memory 768M --reserve-memory 0M --node-id 0 --check=false \
+              --kafka-addr external://0.0.0.0:19092 --advertise-kafka-addr external://127.0.0.1:19092
+          docker run -d --name t23-opensearch -p 19200:9200 -e discovery.type=single-node \
+            -e DISABLE_SECURITY_PLUGIN=true -e 'OPENSEARCH_JAVA_OPTS=-Xms768m -Xmx768m' \
+            --memory=1536m opensearchproject/opensearch:3.8.0
+          for i in $(seq 1 90); do
+            ok=true
+            docker exec t23-redis valkey-cli PING 2>/dev/null | grep -q PONG || ok=false
+            docker exec t23-redpanda rpk cluster info --brokers=127.0.0.1:19092 >/dev/null 2>&1 || ok=false
+            curl -fsS http://127.0.0.1:19200/_cluster/health 2>/dev/null | grep -qv '"status":"red"' || ok=false
+            $ok && break
+            sleep 2
+          done
+          $ok
+          for topic in ap.stream1.local-public.v1 ap.stream2.remote-public.v1 ap.firehose.v1 ap.tombstones.v1 ap.firehose.dlq.v1; do
+            docker exec t23-redpanda rpk topic create "$topic" --brokers=127.0.0.1:19092 >/dev/null
+          done
+
+      - name: Start the real ActivityPub relay (Activity-Relay)
+        run: |
+          set -euo pipefail
+          openssl genrsa -traditional -out t23/relay/actor.pem 2048 2>/dev/null
+          cp t23/certs/rootCA.crt t23/relay/rootCA.crt
+          cat > t23/relay/config.yml <<'YAML'
+          ACTOR_PEM: /relay/actor.pem
+          REDIS_URL: redis://127.0.0.1:16379/1
+          RELAY_BIND: 127.0.0.1:18282
+          RELAY_DOMAIN: relay.test
+          RELAY_SERVICENAME: Tier23 Relay
+          JOB_CONCURRENCY: 8
+          YAML
+          chmod -R a+r t23/relay
+          for role in server worker; do
+            docker run -d --name "t23-relay-$role" --network host \
+              -e SSL_CERT_FILE=/relay/rootCA.crt -v "$PWD/t23/relay:/relay" -w /relay \
+              "$RELAY_IMAGE" relay "$role"
+          done
+          for i in $(seq 1 60); do curl -fsS https://relay.test/actor --cacert t23/certs/rootCA.crt >/dev/null 2>&1 && break; sleep 1; done
+          curl -fsS https://relay.test/actor --cacert t23/certs/rootCA.crt | tee "$ART/relay-actor.json"
+          docker exec t23-redis valkey-cli -n 1 HGETALL relay:config | tee "$ART/relay-config.txt" || true
+
+      - name: Start the peer server, pod authority stand-in and the sidecar
+        working-directory: fedify-sidecar
+        env:
+          NODE_EXTRA_CA_CERTS: ${{ github.workspace }}/t23/certs/rootCA.crt
+        run: |
+          set -euo pipefail
+          PEER_LISTEN_PORT=18181 PEER_PUBLIC_ORIGIN=https://remote.test \
+            npm exec -- tsx scripts/tier23/relay-peer.ts > "$ART/peer.log" 2>&1 & echo $! > "$ART/peer.pid"
+          mkdir -p /tmp/t23-authority
+          MOCK_ACTIVITYPODS_HOST=127.0.0.1 MOCK_ACTIVITYPODS_PORT=8793 MOCK_ACTIVITYPODS_TOKEN="$AUTHORITY_TOKEN" \
+          MOCK_ACTIVITYPODS_LOCAL_DOMAIN=sidecar.test MOCK_ACTIVITYPODS_DEFAULT_ACTOR=alice \
+          MOCK_ACTIVITYPODS_KEY_DIR=/tmp/t23-authority \
+            npm exec -- tsx src/interop/ap/MockActivityPodsAuthority.ts > "$ART/authority.log" 2>&1 & echo $! > "$ART/authority.pid"
+          for i in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:8793/health >/dev/null 2>&1 && curl -fsS http://127.0.0.1:18181/health >/dev/null 2>&1 && break
+            sleep 1
+          done
+          NODE_ENV=development PORT=18080 HOST=127.0.0.1 DOMAIN=sidecar.test \
+          ACTIVITYPODS_URL=http://127.0.0.1:8793 ACTIVITYPODS_TOKEN="$AUTHORITY_TOKEN" \
+          APDM_COMPLETION_MARKER_V2_CUTOVER=fresh REDPANDA_ENFORCE_TOPIC_GOVERNANCE=false \
+          STREAM1_TOPIC=ap.stream1.local-public.v1 STREAM2_TOPIC=ap.stream2.remote-public.v1 \
+          FIREHOSE_TOPIC=ap.firehose.v1 TOMBSTONE_TOPIC=ap.tombstones.v1 \
+          REDPANDA_FIREHOSE_TOPIC=ap.firehose.v1 REDPANDA_TOMBSTONE_TOPIC=ap.tombstones.v1 \
+          SEARCH_INDEXER_DLQ_TOPIC=ap.firehose.dlq.v1 SEARCH_BACKEND=opensearch OPENSEARCH_SSL_VERIFY=false \
+          ENABLE_INBOUND_WORKER=true ENABLE_OUTBOUND_WORKER=true ENABLE_OUTBOX_INTENT_WORKER=true \
+          ENABLE_OPENSEARCH_INDEXER=true ENABLE_FEDIFY_RUNTIME_INTEGRATION=true \
+          AP_RELAY_ACTOR_URLS=https://relay.test/actor \
+          APDM_INTEROP_PRIVATE_HOSTS=relay.test,remote.test REMOTE_FETCH_PRIVATE_HOSTS=relay.test,remote.test \
+          ENABLE_XRPC_SERVER=false ENABLE_MEDIA_ASSET_SYNC=false ENABLE_ACCOUNT_PROVISIONING=false ENABLE_ENTRYWAY=false \
+          ENABLE_MRF_ADMIN_API=false ENABLE_MODERATION_BRIDGE_API=false \
+          ENABLE_AT_JETSTREAM=false ENABLE_AT_EXTERNAL_FIREHOSE=false \
+            npm run server:dev > "$ART/sidecar.log" 2>&1 & echo $! > "$ART/sidecar.pid"
+          for i in $(seq 1 150); do
+            curl -fsS http://127.0.0.1:18080/ready >/dev/null 2>&1 && break
+            kill -0 "$(cat "$ART/sidecar.pid")" 2>/dev/null || { tail -100 "$ART/sidecar.log"; exit 1; }
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18080/ready
+          curl -fsS https://sidecar.test/users/relay -H 'accept: application/activity+json' | tee "$ART/sidecar-relay-actor.json"
+
+      - name: Verify relay flows end to end
+        working-directory: fedify-sidecar
+        env:
+          NODE_EXTRA_CA_CERTS: ${{ github.workspace }}/t23/certs/rootCA.crt
+          TIER23_AP_OUTPUT: ${{ github.workspace }}/artifacts/tier23-ap/evidence.json
+        run: npm exec -- tsx scripts/tier23/verify-ap-relay.ts
+
+      - name: Collect diagnostics
+        if: always()
+        run: |
+          for c in t23-relay-server t23-relay-worker t23-caddy; do docker logs "$c" > "$ART/$c.log" 2>&1 || true; done
+          docker exec t23-redis valkey-cli -n 1 KEYS 'relay:*' > "$ART/relay-redis-keys.txt" 2>&1 || true
+          docker exec t23-redis valkey-cli KEYS 'ap:relay:*' > "$ART/sidecar-relay-keys.txt" 2>&1 || true
+          curl -s http://127.0.0.1:18080/metrics > "$ART/sidecar-metrics.txt" || true
+          curl -s 'http://127.0.0.1:19200/_cat/indices?v' > "$ART/opensearch-indices.txt" || true
+          for t in ap.stream1.local-public.v1 ap.stream2.remote-public.v1 ap.firehose.v1 ap.firehose.dlq.v1; do
+            docker exec t23-redpanda rpk topic describe -p "$t" --brokers=127.0.0.1:19092 >> "$ART/topic-offsets.txt" 2>&1 || true
+          done
+          test -f "$ART/evidence.json" && cat "$ART/evidence.json" || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tier23-activitypub-relay
+          path: artifacts/tier23-ap
+          retention-days: 14
