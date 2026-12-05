@@ -12,11 +12,14 @@ that preserves revoked access. No hosted signup attempt has completed.
    Work in the ActivityPods and Mastopod repositories. [Mastopod PR #236](https://github.com/outlaw-dame/mastopod-federation-architecture/pull/236)
    is merged at `2fd345a35eb3104e673c20ca0244112636bb74a5`. Its staging lock
    pins ActivityPods at `0b8bef362c5145da9413745c09ddb821edb24faf`.
-2. Use `papel-staging` on Railway in **Damon O’s Projects**. The four existing
-   services are `Postgres`, `Redis`, `fuseki`, and the empty baseline recovery
-   service `postgres-pitr-rehearsal`. Railway reported SUCCESS for the latest
-   deployment of each. Start with application wiring. The databases and Fuseki
-   already exist.
+2. Use `papel-staging` on Railway in **Damon O’s Projects**. The original
+   four-service baseline (`Postgres`, `Redis`, `fuseki`, and
+   `postgres-pitr-rehearsal`) has expanded. The verified December 5 service
+   inventory also includes `valkey`, `redpanda`, `media-workers`,
+   `media-pipeline`, `fedify-sidecar`, and `pod-backend`. No completed
+   deployment was recorded for the existing `pod-backend`, `fedify-sidecar`
+   or media services. Do not create duplicate provider services or mistake
+   service configuration for a running hosted signup.
 3. Inspect the existing staging generator (`deploy/paper-staging/provider.py`
    and `provider-start.cjs`) and the ActivityPods
    `pod-provider/backend/services/unified-account-api.service.js`.
@@ -37,11 +40,15 @@ that preserves revoked access. No hosted signup attempt has completed.
 
 ## Operational notes
 
-- Lamont asked to set PostgREST aside. Keep the disposable Storj bucket at
-  its current 30-day COMPLIANCE default for staging functional work. The
-  repository's current archive qualification checks for 400 days. The
-  restricted-reader check confirmed versioning, Object Lock and the 30-day
-  setting. It did not qualify independent custody or certify production.
+- PostgREST remains **optional, nonactivated and off the production critical
+  path**, not cancelled. [PR #238](https://github.com/outlaw-dame/mastopod-federation-architecture/pull/238)
+  merged `docs/postgrest-evaluation-roadmap.md`. It must not become a second
+  account, consent or witness authority.
+- Keep the disposable Storj bucket at its current 30-day COMPLIANCE default
+  for staging functional work. The repository's current archive qualification
+  checks for 400 days. Earlier restricted-reader evidence reported versioning,
+  Object Lock and 30-day retention, but did not certify independent custody,
+  complete authorization high-water or production readiness.
 - Local Docker builds timed out fetching `sharp`'s pinned libvips asset on both
   ARM and amd64. The same pinned provider and frontend built on GitHub's
   Linux runner in the successful staging run below. Start there for
@@ -166,6 +173,25 @@ disposable runs passed on December 3, 2026:
   recovered two PostgreSQL 18 clusters to points before and after credential disablement.
 
 ### Railway staging
+
+**December 5 live inventory update:** Railway staging contains ten services:
+`Postgres`, `Redis`, `fuseki`, `postgres-pitr-rehearsal`, `valkey`,
+`redpanda`, `media-workers`, `media-pipeline`, `fedify-sidecar`,
+and `pod-backend`. Latest deployment SUCCESS was observed for PostgreSQL,
+Redis, Fuseki, PITR rehearsal, Valkey and Redpanda. The other four services
+had no completed deployment, even though `pod-backend` has a generated domain
+and configured variable names. The provider's variable names include
+`SEMAPPS_JENA_PASSWORD` (value not retrieved); this violates the proposed
+ordinary-provider privilege separation for hosted signup. Security PRs
+[#372](https://github.com/outlaw-dame/activity-pods/pull/372) and
+[#373](https://github.com/outlaw-dame/activity-pods/pull/373) were merged
+into the still-draft hosted signup branch [#335](https://github.com/outlaw-dame/activity-pods/pull/335).
+Further listener and provider credential safeguards are in PRs
+[#374](https://github.com/outlaw-dame/activity-pods/pull/374) and
+[#375](https://github.com/outlaw-dame/activity-pods/pull/375).
+No positive hosted signup, independent custody or restored revocation proof
+was obtained by this inventory review. Refresh all states before operation.
+
 
 [The papel-staging project](https://railway.com/project/93161ec9-89dc-49a2-82a4-45220f357245)
 has a staging environment with successful PostgreSQL 18.7 and Redis 8.2
