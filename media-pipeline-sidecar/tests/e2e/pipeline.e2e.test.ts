@@ -21,6 +21,8 @@ import { SECRETS, startPipeline, waitFor, type PipelineHarness } from './harness
 import { alignedExpiry, signPrivateMediaUrl } from '../../src/storage/mediaSigning.ts';
 import { remoteSourceId } from '../../src/remote/remoteMediaCache.ts';
 import { INDEX_RETRY_KEY, redisIndexRetryStore } from '../../src/indexing/deferredIndexing.ts';
+import { decodeAssetRecord } from '../../src/storage/assetRecordCodec.ts';
+import { commandOptions } from 'redis';
 
 interface Asset {
   assetId: string;
@@ -73,9 +75,9 @@ async function uploadFromPod(name: string, file: Buffer, contentType: string, vi
 async function findAsset(sourceUrl: string): Promise<Asset | null> {
   const ids = await pipeline.redis.sMembers('media:assets:ids');
   for (const id of ids) {
-    const raw = await pipeline.redis.get(`media:assets:${id}`);
+    const raw = await pipeline.redis.get(commandOptions({ returnBuffers: true }), `media:assets:${id}`);
     if (!raw) continue;
-    const asset = JSON.parse(raw) as Asset;
+    const asset = decodeAssetRecord(raw) as Asset;
     if (asset.sourceUrls?.includes(sourceUrl)) return asset;
   }
   return null;
@@ -350,7 +352,7 @@ describe('remote media proxy and cache', { timeout: 300_000 }, () => {
     const ids = await pipeline.redis.sMembers('media:assets:ids');
     const local = [];
     for (const id of ids) {
-      const value = JSON.parse((await pipeline.redis.get(`media:assets:${id}`))!) as Asset;
+      const value = decodeAssetRecord((await pipeline.redis.get(commandOptions({ returnBuffers: true }), `media:assets:${id}`))!) as Asset;
       if (!value.ownerId.startsWith('remote:')) local.push(value);
     }
     assert.ok(local.length > 0);

@@ -96,7 +96,8 @@ npm exec -- vitest run \
   src/core-domain/identity/RedisIdentityBindingRepository.test.ts \
   src/interop/ap/FixtureMetadata.test.ts \
   src/interop/ap/FixtureBoundaryRunner.test.ts \
-  src/interop/ap/FixtureCorpus.test.ts
+  src/interop/ap/FixtureCorpus.test.ts \
+  src/search/tests/PublicContentMapping.test.ts
 
 # Exercise account route CAS, delegated signup, SAI bootstrap and recovery in
 # the protected fast lane instead of typechecking them without executing tests.

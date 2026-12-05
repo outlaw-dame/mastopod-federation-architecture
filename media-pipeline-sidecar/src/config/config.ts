@@ -16,6 +16,19 @@ function parseBoolean(value: string | undefined, fallback: boolean): boolean {
   return fallback;
 }
 
+function parseNonNegativeInt(value: string | undefined, fallback: number): number {
+  if (value === undefined || value.trim() === '') return fallback;
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+export type RedpandaCompression = 'gzip' | 'zstd' | 'none';
+
+function parseRedpandaCompression(value: string | undefined): RedpandaCompression {
+  const normalized = (value || '').trim().toLowerCase();
+  return normalized === 'none' || normalized === 'zstd' ? normalized : 'gzip';
+}
+
 function parseNonEmptyString(value: string | undefined, fallback: string): string {
   if (!value) {
     return fallback;
@@ -127,6 +140,14 @@ function loadConfigFromEnv() {
     workerRetryBaseDelayMs: parsePositiveInt(process.env.WORKER_RETRY_BASE_DELAY_MS, 1000),
     workerRetryMaxDelayMs: parsePositiveInt(process.env.WORKER_RETRY_MAX_DELAY_MS, 60000),
     imageMaxInputPixels: parsePositiveInt(process.env.IMAGE_MAX_INPUT_PIXELS, 40_000_000),
+    // Largest still image we publish, in pixels (0: no cap). Bigger images are
+    // scaled down for the published WebP/AVIF; the original is kept as is.
+    // 4096x4096 (16.8 MP) is twice Mastodon's 8.3 MP: 12 MP phone photos pass
+    // untouched, and 24/48 MP photos publish ~20%/~47% smaller (measured).
+    imageMaxOutputPixels: parseNonNegativeInt(process.env.IMAGE_MAX_OUTPUT_PIXELS, 4096 * 4096),
+    // Screenshots, charts and other flat images also try lossless WebP and keep
+    // the smaller file: a UI screenshot came out 79% smaller and pixel-exact.
+    imageLosslessFlatEnabled: parseBoolean(process.env.IMAGE_LOSSLESS_FLAT_ENABLED, true),
     mediaSniffBytes: parsePositiveInt(process.env.MEDIA_SNIFF_BYTES, 8192),
     maxSignalPayloadBytes: parsePositiveInt(process.env.MAX_SIGNAL_PAYLOAD_BYTES, 8192),
     dlqPayloadPreviewBytes: parsePositiveInt(process.env.DLQ_PAYLOAD_PREVIEW_BYTES, 1024),
@@ -158,6 +179,9 @@ function loadConfigFromEnv() {
     ),
     assetStoreBackend: process.env.ASSET_STORE_BACKEND === 'file' ? 'file' : 'redis',
     assetStoreRedisPrefix: process.env.ASSET_STORE_REDIS_PREFIX || 'media:assets',
+    // Asset records in Redis are deflated with a built-in dictionary (~75%
+    // smaller). Records written either way are always read; false writes JSON.
+    assetStoreCompression: parseBoolean(process.env.ASSET_STORE_COMPRESSION, true),
     transientObjectPrefix: process.env.TRANSIENT_OBJECT_PREFIX || 'transient-media',
     videoRenditionTimeoutMs: parsePositiveInt(process.env.VIDEO_RENDITION_TIMEOUT_MS, 120000),
     // Remote media proxy: bounds on fetches started by views.
@@ -173,20 +197,27 @@ function loadConfigFromEnv() {
     videoPreviewWidth: parsePositiveInt(process.env.VIDEO_PREVIEW_WIDTH, 960),
     videoThumbnailWidth: parsePositiveInt(process.env.VIDEO_THUMBNAIL_WIDTH, 320),
     videoPlaybackRenditionWidths: parsePositiveIntList(process.env.VIDEO_PLAYBACK_RENDITION_WIDTHS, [480, 720]),
-    videoPlaybackCrf: parsePositiveInt(process.env.VIDEO_PLAYBACK_CRF, 28),
+    // x264 medium at CRF 30 is smaller than veryfast at CRF 28 and scores
+    // higher (VMAF 87.3 vs 83.4 on a 1080p clip at 720p, measured).
+    videoPlaybackCrf: parsePositiveInt(process.env.VIDEO_PLAYBACK_CRF, 30),
     videoPlaybackAudioBitrateKbps: parsePositiveInt(process.env.VIDEO_PLAYBACK_AUDIO_BITRATE_KBPS, 96),
-    videoPlaybackPreset: process.env.VIDEO_PLAYBACK_PRESET || 'veryfast',
+    videoPlaybackPreset: process.env.VIDEO_PLAYBACK_PRESET || 'medium',
     videoStreamSegmentDurationSeconds: parsePositiveInt(process.env.VIDEO_STREAM_SEGMENT_DURATION_SECONDS, 4),
     // Royalty-free renditions for our own apps, beside the H.264/AAC, WebP and
     // MP3 that every fediverse and Bluesky client reads (federation never gets
-    // these). AV1 needs ffmpeg built with SVT-AV1; without it the AV1 step is
-    // skipped with a warning (libaom at a usable speed saves too little).
+    // these). AV1 needs ffmpeg built with SVT-AV1: when the configured ffmpeg
+    // lacks it, a system ffmpeg that has it is used for that step, and without
+    // one the step is skipped with a warning (libaom needed ~6x the CPU).
     videoAv1Enabled: parseBoolean(process.env.VIDEO_AV1_ENABLED, true),
-    videoAv1Crf: parsePositiveInt(process.env.VIDEO_AV1_CRF, 50),
+    // CRF 45 keeps the AV1 copy at least as good as the H.264 one (CRF 50
+    // scored VMAF 82 on a 720p clip); it is still ~45% smaller.
+    videoAv1Crf: parsePositiveInt(process.env.VIDEO_AV1_CRF, 45),
     videoAv1Preset: parsePositiveInt(process.env.VIDEO_AV1_PRESET, 8),
     videoAv1AudioBitrateKbps: parsePositiveInt(process.env.VIDEO_AV1_AUDIO_BITRATE_KBPS, 64),
     imageAvifEnabled: parseBoolean(process.env.IMAGE_AVIF_ENABLED, true),
-    imageAvifQuality: parsePositiveInt(process.env.IMAGE_AVIF_QUALITY, 55),
+    // Quality 64 matches the WebP q82's SSIMULACRA2 on most photos (55 fell
+    // short) and is still ~18% smaller than the WebP.
+    imageAvifQuality: parsePositiveInt(process.env.IMAGE_AVIF_QUALITY, 64),
     imageAvifEffort: parsePositiveInt(process.env.IMAGE_AVIF_EFFORT, 2),
     audioOpusEnabled: parseBoolean(process.env.AUDIO_OPUS_ENABLED, true),
     audioOpusBitrateKbps: parsePositiveInt(process.env.AUDIO_OPUS_BITRATE_KBPS, 96),
@@ -273,7 +304,10 @@ function loadConfigFromEnv() {
     },
     redpanda: {
       brokers: (process.env.REDPANDA_BROKERS || '').split(',').filter(Boolean),
-      enabled: process.env.ENABLE_EVENT_PUBLISH === 'true'
+      enabled: process.env.ENABLE_EVENT_PUBLISH === 'true',
+      // Batch compression for media events (gzip: every KafkaJS consumer
+      // reads it without a codec plugin; ~71% smaller per event).
+      compression: parseRedpandaCompression(process.env.REDPANDA_COMPRESSION)
     }
   };
 }

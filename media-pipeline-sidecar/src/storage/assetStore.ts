@@ -2,7 +2,9 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { CanonicalAsset, type MediaAlternate } from '../contracts/CanonicalAsset';
 import { config } from '../config/config';
+import { commandOptions } from 'redis';
 import { initRedis, redis } from '../queue/redisClient';
+import { decodeAssetRecord, encodeAssetRecord } from './assetRecordCodec';
 import { mergePlaybackVariants, mergeStreamingManifests } from '../utils/playbackVariants';
 import { objectKeyFromCanonicalMediaUrl } from './cdnUrlBuilder';
 
@@ -155,6 +157,10 @@ function mergeAlternates(existing?: MediaAlternate[], incoming?: MediaAlternate[
   return byType.size > 0 ? [...byType.values()] : undefined;
 }
 
+// Records are bytes: deflated (see assetRecordCodec) or, from before, JSON.
+const asBuffers = () => commandOptions({ returnBuffers: true });
+const encodeRecord = (asset: CanonicalAsset): Buffer => encodeAssetRecord(asset, config.assetStoreCompression);
+
 function redisAssetKey(assetId: string): string {
   return `${config.assetStoreRedisPrefix}:${assetId}`;
 }
@@ -175,7 +181,7 @@ async function pruneStaleRedisAssetIds(assetIds: string[]): Promise<void> {
 
 async function saveRedisAsset(asset: CanonicalAsset): Promise<CanonicalAsset> {
   const key = redisAssetKey(asset.assetId);
-  const payload = JSON.stringify(asset);
+  const payload = encodeRecord(asset);
   const setResult = await redis.set(key, payload, { NX: true });
   if (setResult === 'OK') {
     await redis.sAdd(redisIndexKey, asset.assetId);
@@ -184,7 +190,7 @@ async function saveRedisAsset(asset: CanonicalAsset): Promise<CanonicalAsset> {
 
   for (let attempt = 0; attempt < 3; attempt += 1) {
     await redis.watch(key);
-    const existingRaw = await redis.get(key);
+    const existingRaw = await redis.get(asBuffers(), key);
     if (!existingRaw) {
       await redis.unwatch();
       const retryResult = await redis.set(key, payload, { NX: true });
@@ -195,9 +201,9 @@ async function saveRedisAsset(asset: CanonicalAsset): Promise<CanonicalAsset> {
       continue;
     }
 
-    const merged = mergeCanonicalAsset(JSON.parse(existingRaw) as CanonicalAsset, asset);
+    const merged = mergeCanonicalAsset(decodeAssetRecord(existingRaw), asset);
     const transaction = redis.multi();
-    transaction.set(key, JSON.stringify(merged));
+    transaction.set(key, encodeRecord(merged));
     transaction.sAdd(redisIndexKey, asset.assetId);
     const execResult = await transaction.exec();
     if (execResult !== null) {
@@ -205,19 +211,19 @@ async function saveRedisAsset(asset: CanonicalAsset): Promise<CanonicalAsset> {
     }
   }
 
-  const existing = await redis.get(key);
+  const existing = await redis.get(asBuffers(), key);
   if (!existing) {
     return asset;
   }
 
-  const merged = mergeCanonicalAsset(JSON.parse(existing) as CanonicalAsset, asset);
-  await redis.set(key, JSON.stringify(merged));
+  const merged = mergeCanonicalAsset(decodeAssetRecord(existing), asset);
+  await redis.set(key, encodeRecord(merged));
   return merged;
 }
 
 async function replaceRedisAsset(asset: CanonicalAsset): Promise<CanonicalAsset> {
   const key = redisAssetKey(asset.assetId);
-  await redis.set(key, JSON.stringify(asset));
+  await redis.set(key, encodeRecord(asset));
   await redis.sAdd(redisIndexKey, asset.assetId);
   return asset;
 }
@@ -270,8 +276,8 @@ export async function replaceAsset(asset: CanonicalAsset): Promise<CanonicalAsse
 export async function loadAsset(assetId: string): Promise<CanonicalAsset | null> {
   if (config.assetStoreBackend === 'redis') {
     await initRedis();
-    const row = await redis.get(redisAssetKey(assetId));
-    return row ? JSON.parse(row) as CanonicalAsset : null;
+    const row = await redis.get(asBuffers(), redisAssetKey(assetId));
+    return row ? decodeAssetRecord(row) : null;
   }
 
   await ensureStore();
@@ -292,7 +298,7 @@ export async function loadAllAssets(): Promise<CanonicalAsset[]> {
       if (batch.length === 0) return;
       const ids = batch;
       batch = [];
-      const rows = await redis.mGet(ids.map(redisAssetKey));
+      const rows = await redis.mGet(asBuffers(), ids.map(redisAssetKey));
       const staleIds: string[] = [];
 
       for (let index = 0; index < ids.length; index += 1) {
@@ -301,7 +307,7 @@ export async function loadAllAssets(): Promise<CanonicalAsset[]> {
           staleIds.push(ids[index]);
           continue;
         }
-        assets.push(JSON.parse(row) as CanonicalAsset);
+        assets.push(decodeAssetRecord(row));
       }
 
       await pruneStaleRedisAssetIds(staleIds);
