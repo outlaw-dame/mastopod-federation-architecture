@@ -139,3 +139,65 @@ describe("pod-owned attachment bridge round-trip", () => {
     ]);
   });
 });
+
+describe("attachment fields from other servers", () => {
+  const translate = (attachment: Record<string, unknown>) =>
+    new ActivityPubToCanonicalTranslator().translate(
+      {
+        id: "https://remote.example/activities/1",
+        type: "Create",
+        actor: "https://remote.example/users/bob",
+        object: {
+          id: "https://remote.example/notes/1",
+          type: "Note",
+          content: "<p>photo</p>",
+          attachment: [{ type: "Image", mediaType: "image/png", url: "https://remote.example/a.png", ...attachment }],
+        },
+      },
+      translationContext,
+    );
+
+  it("drops impossible sizes, focal points, blurhashes and durations, and cleans alt text", async () => {
+    const intent = await translate({
+      name: "cat\u202E\u0007 photo",
+      width: 1e308,
+      height: -3,
+      size: -1,
+      duration: "one minute",
+      focalPoint: [5, 0],
+      blurhash: "<script>alert(1)</script>",
+    });
+    if (!intent || intent.kind !== "PostCreate") throw new Error("expected a PostCreate");
+    const [attachment] = intent.content.attachments ?? [];
+    expect(attachment).toMatchObject({
+      alt: "cat photo",
+      width: null,
+      height: null,
+      byteSize: null,
+      duration: null,
+      focalPoint: null,
+      blurhash: null,
+    });
+  });
+
+  it("caps alt text at 1,500 characters and keeps valid values", async () => {
+    const intent = await translate({
+      name: "x".repeat(3000),
+      width: "640",
+      height: 480,
+      duration: "PT3M45S",
+      focalPoint: { x: 0.5, y: -1 },
+      blurHash: "LEHV6nWB2yk8pyo0adR*.7kCMdnj",
+    });
+    if (!intent || intent.kind !== "PostCreate") throw new Error("expected a PostCreate");
+    const [attachment] = intent.content.attachments ?? [];
+    expect(attachment?.alt).toHaveLength(1500);
+    expect(attachment).toMatchObject({
+      width: 640,
+      height: 480,
+      duration: "PT3M45S",
+      focalPoint: [0.5, -1],
+      blurhash: "LEHV6nWB2yk8pyo0adR*.7kCMdnj",
+    });
+  });
+});

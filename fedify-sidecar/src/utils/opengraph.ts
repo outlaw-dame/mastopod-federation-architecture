@@ -11,8 +11,9 @@
  */
 
 import { request } from "undici";
-import { isIP } from "node:net";
 import { getAttributionDomains, isAuthorizedAttributionDomain } from "./authorAttribution.js";
+import { isPublicHttpUrl, parsePublicHttpUrl, safeGet } from "./safeHttp.js";
+import { cleanText, decodeHtmlEntities } from "./textSanitize.js";
 
 export interface OGPreviewAuthorAccount {
   acct: string;
@@ -54,7 +55,8 @@ const USER_AGENT =
 const TIMEOUT_MS = 4_000;
 const SAFE_BROWSING_TIMEOUT_MS = 2_500;
 const AUTHOR_ATTRIBUTION_TIMEOUT_MS = 3_000;
-const MAX_READ_BYTES = 50_000; // 50 KB is plenty to find <head> OG tags
+const MAX_READ_BYTES = 256_000; // <head> of heavy pages (inline CSS/JS) can run past 50 KB
+const MAX_JSON_BYTES = 256_000;
 const MAX_PREVIEW_AUTHORS = 4;
 const ALLOW_PRIVATE_PREVIEW_FETCHES_ENV = "ALLOW_PRIVATE_PREVIEW_FETCHES";
 const GOOGLE_SAFE_BROWSING_API_KEY_ENV = "GOOGLE_SAFE_BROWSING_API_KEY";
@@ -66,65 +68,37 @@ const SAFE_BROWSING_FAIL_CLOSED_ENV = "SAFE_BROWSING_FAIL_CLOSED";
  * Returns null when the URL cannot be fetched or lacks usable title text.
  */
 export async function fetchOpenGraph(url: string): Promise<OGMetadata | null> {
-  // Only allow http / https
-  let parsedUrl: URL;
-  try {
-    parsedUrl = new URL(url);
-  } catch {
-    return null;
-  }
-  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-    return null;
-  }
-  if (parsedUrl.username || parsedUrl.password) {
-    return null;
-  }
-  if (!isPreviewTargetAllowed(parsedUrl)) {
+  // http(s), no userinfo, no internal host; every redirect hop and every
+  // resolved address is checked again in safeGet.
+  const parsedUrl = parsePublicHttpUrl(url);
+  if (!parsedUrl) {
     return null;
   }
   if (!(await passesSafeBrowsing(parsedUrl.toString()))) {
     return null;
   }
 
+  const response = await safeGet(parsedUrl.toString(), {
+    headers: {
+      "User-Agent": USER_AGENT,
+      Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
+    },
+    timeoutMs: TIMEOUT_MS,
+    maxBytes: MAX_READ_BYTES,
+  });
+  if (!response || response.statusCode < 200 || response.statusCode >= 300) {
+    return null;
+  }
+  if (!response.contentType.includes("text/html") && !response.contentType.includes("application/xhtml+xml")) {
+    return null;
+  }
+  // A redirect to another site must pass the same check as the link itself.
+  if (response.url.toString() !== parsedUrl.toString() && !(await passesSafeBrowsing(response.url.toString()))) {
+    return null;
+  }
+
   try {
-    const { statusCode, headers, body } = await request(url, {
-      method: "GET",
-      headers: {
-        "User-Agent": USER_AGENT,
-        Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
-      },
-      headersTimeout: TIMEOUT_MS,
-      bodyTimeout: TIMEOUT_MS,
-    });
-
-    if (statusCode < 200 || statusCode >= 300) {
-      await body.dump();
-      return null;
-    }
-
-    const contentType =
-      typeof headers["content-type"] === "string" ? headers["content-type"] : "";
-    if (
-      !contentType.includes("text/html") &&
-      !contentType.includes("application/xhtml+xml")
-    ) {
-      await body.dump();
-      return null;
-    }
-
-    // Read up to MAX_READ_BYTES (enough to capture <head>).
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
-    for await (const chunk of body) {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as unknown as Uint8Array);
-      chunks.push(buf);
-      totalBytes += buf.length;
-      if (totalBytes >= MAX_READ_BYTES) break;
-    }
-    body.destroy();
-
-    const html = Buffer.concat(chunks).toString("utf8");
-    return await parseOpenGraph(parsedUrl, html);
+    return await parseOpenGraph(response.url, response.body.toString("utf8"));
   } catch {
     return null;
   }
@@ -180,96 +154,58 @@ function parseSafeBrowsingPayload(payload: string): { threatCount: number } | nu
   }
 }
 
-function isPrivatePreviewAllowed(): boolean {
-  return process.env["ALLOW_PRIVATE_PREVIEW_FETCHES"] === "1";
-}
-
-function isPreviewTargetAllowed(url: URL): boolean {
-  if (isPrivatePreviewAllowed()) {
-    return true;
-  }
-  return !isDisallowedPreviewHost(url.hostname);
-}
-
-function isDisallowedPreviewHost(hostname: string): boolean {
-  const normalized = hostname.trim().toLowerCase().replace(/^\[(.*)\]$/, "$1");
-  if (!normalized) {
-    return true;
-  }
-
-  if (normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1") {
-    return true;
-  }
-
-  const ipType = isIP(normalized);
-  if (ipType === 4) {
-    return isPrivateIpv4(normalized);
-  }
-  if (ipType === 6) {
-    return isPrivateIpv6(normalized);
-  }
-
-  return false;
-}
-
-function isPrivateIpv4(ip: string): boolean {
-  if (ip.startsWith("10.") || ip.startsWith("127.") || ip.startsWith("192.168.") || ip.startsWith("169.254.")) {
-    return true;
-  }
-  if (!ip.startsWith("172.")) {
-    return false;
-  }
-  const second = Number.parseInt(ip.split(".")[1] ?? "-1", 10);
-  return second >= 16 && second <= 31;
-}
-
-function isPrivateIpv6(ip: string): boolean {
-  const lower = ip.toLowerCase();
-  return (
-    lower === "::1" ||
-    lower.startsWith("fc") ||
-    lower.startsWith("fd") ||
-    lower.startsWith("fe80:")
-  );
-}
-
 // ---------------------------------------------------------------------------
 // HTML parsing
 // ---------------------------------------------------------------------------
 
-async function parseOpenGraph(originalUrl: URL, html: string): Promise<OGMetadata | null> {
+async function parseOpenGraph(pageUrl: URL, html: string): Promise<OGMetadata | null> {
   const og = extractMetaTags(html);
 
-  const title =
-    og["og:title"] ?? og["twitter:title"] ?? extractPageTitle(html);
+  const title = cleanText(og["og:title"] ?? og["twitter:title"] ?? extractPageTitle(html), 300);
   if (!title) return null;
 
-  const fallbackUri = sanitizeHttpUrl(originalUrl.toString());
+  const fallbackUri = sanitizeHttpUrl(pageUrl.toString());
   if (!fallbackUri) {
     return null;
   }
 
-  const sanitizedUri = sanitizeHttpUrl(og["og:url"]) ?? fallbackUri;
-  const sanitizedThumb = sanitizeHttpUrl(og["og:image"] ?? og["twitter:image"]);
-  const authors = await resolvePreviewAuthors(originalUrl, html);
+  // og:url may only name a page on the site we fetched: a card must not be
+  // able to claim another site's address.
+  const declaredUri = sanitizeHttpUrl(og["og:url"]);
+  const sanitizedUri = declaredUri && sameHost(declaredUri, pageUrl) ? declaredUri : fallbackUri;
+  // The image is fetched later, by the pod and the media pipeline: refuse
+  // internal addresses here too, so they are never asked to.
+  const imageCandidate = sanitizeHttpUrl(resolveRelative(og["og:image"] ?? og["twitter:image"], pageUrl));
+  const sanitizedThumb = imageCandidate && (await isPublicHttpUrl(imageCandidate)) ? imageCandidate : null;
+  const authors = await resolvePreviewAuthors(pageUrl, html);
   const primaryAuthor = authors[0];
 
   return {
     uri: sanitizedUri,
-    title: title.trim().slice(0, 300),
-    description:
-      (
-        og["og:description"] ??
-        og["twitter:description"] ??
-        og["description"]
-      )
-        ?.trim()
-        .slice(0, 1000) ?? undefined,
+    title,
+    description: cleanText(og["og:description"] ?? og["twitter:description"] ?? og["description"], 1000, { multiline: true }),
     thumbUrl: sanitizedThumb ?? undefined,
     authorName: primaryAuthor?.name,
     authorUrl: primaryAuthor?.url,
     authors: authors.length > 0 ? authors : undefined,
   };
+}
+
+function sameHost(value: string, pageUrl: URL): boolean {
+  try {
+    return new URL(value).hostname.toLowerCase() === pageUrl.hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+function resolveRelative(value: string | undefined, base: URL): string | null {
+  if (!value) return null;
+  try {
+    return new URL(value, base).toString();
+  } catch {
+    return null;
+  }
 }
 
 async function resolvePreviewAuthors(pageUrl: URL, html: string): Promise<OGPreviewAuthor[]> {
@@ -347,7 +283,7 @@ function normalizeCreatorAuthority(value: string): { domain: string; authority: 
 
 function buildAuthorResolutionBaseUrls(authority: string): string[] {
   const bases = [`https://${authority}`];
-  if (isPrivatePreviewAllowed()) {
+  if (process.env["ALLOW_PRIVATE_PREVIEW_FETCHES"] === "1") {
     bases.push(`http://${authority}`);
   }
   return bases;
@@ -372,7 +308,7 @@ async function resolvePreviewAuthor(
   for (const baseUrl of buildAuthorResolutionBaseUrls(creator.authority)) {
     const webfingerUrl = new URL("/.well-known/webfinger", baseUrl);
     webfingerUrl.searchParams.set("resource", `acct:${creator.acct}`);
-    if (!isPreviewTargetAllowed(webfingerUrl)) {
+    if (!parsePublicHttpUrl(webfingerUrl.toString())) {
       continue;
     }
     jrd = await fetchJsonRecord(webfingerUrl.toString(), {
@@ -426,35 +362,21 @@ async function fetchJsonRecord(
   url: string,
   headers: Record<string, string>,
 ): Promise<Record<string, unknown> | null> {
-  let parsedUrl: URL;
-  try {
-    parsedUrl = new URL(url);
-  } catch {
+  const parsedUrl = parsePublicHttpUrl(url);
+  if (!parsedUrl || !(await passesSafeBrowsing(parsedUrl.toString()))) {
     return null;
   }
 
-  if (!isPreviewTargetAllowed(parsedUrl) || !(await passesSafeBrowsing(parsedUrl.toString()))) {
+  const response = await safeGet(parsedUrl.toString(), {
+    headers: { "User-Agent": USER_AGENT, ...headers },
+    timeoutMs: AUTHOR_ATTRIBUTION_TIMEOUT_MS,
+    maxBytes: MAX_JSON_BYTES,
+  });
+  if (!response || response.truncated || response.statusCode < 200 || response.statusCode >= 300) {
     return null;
   }
-
   try {
-    const { statusCode, body } = await request(url, {
-      method: "GET",
-      headers: {
-        "User-Agent": USER_AGENT,
-        ...headers,
-      },
-      headersTimeout: AUTHOR_ATTRIBUTION_TIMEOUT_MS,
-      bodyTimeout: AUTHOR_ATTRIBUTION_TIMEOUT_MS,
-    });
-
-    if (statusCode < 200 || statusCode >= 300) {
-      await body.dump();
-      return null;
-    }
-
-    const payload = await body.text();
-    const parsed = JSON.parse(payload) as unknown;
+    const parsed = JSON.parse(response.body.toString("utf8")) as unknown;
     return parsed && typeof parsed === "object" && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
       : null;
@@ -519,10 +441,7 @@ function buildPreviewAuthorAccount(
     acct: creator.acct,
     uri: sanitizeHttpUrl(typeof actorDocument["id"] === "string" ? actorDocument["id"] : null),
     url,
-    displayName:
-      typeof actorDocument["name"] === "string" && actorDocument["name"].trim().length > 0
-        ? actorDocument["name"].trim().slice(0, 300)
-        : creator.handle,
+    displayName: cleanText(actorDocument["name"], 300) ?? creator.handle,
     avatarUrl: avatarUrl ?? null,
     attributionDomains,
   };
@@ -635,13 +554,5 @@ function extractPageTitle(html: string): string | undefined {
 }
 
 function unescapeHtml(val: string): string {
-  return val
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#0*39;/g, "'")
-    .replace(/&#(\d+);/g, (_: string, code: string) =>
-      String.fromCodePoint(Number(code)),
-    );
+  return decodeHtmlEntities(val);
 }

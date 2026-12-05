@@ -6,6 +6,8 @@ const { requestMock } = vi.hoisted(() => ({
 
 vi.mock("undici", () => ({
   request: requestMock,
+  // The guarded dispatcher (safeHttp.ts) is built but never dials: request is mocked.
+  Agent: class {},
 }));
 
 import { fetchOpenGraph } from "../../utils/opengraph.js";
@@ -116,8 +118,13 @@ function mockHtmlBody(html: string) {
 }
 
 function mockJsonBody(value: Record<string, unknown>) {
+  const json = JSON.stringify(value);
   return {
-    text: vi.fn(async () => JSON.stringify(value)),
+    async *[Symbol.asyncIterator]() {
+      yield Buffer.from(json, "utf8");
+    },
+    text: vi.fn(async () => json),
+    destroy: vi.fn(),
     dump: vi.fn(async () => undefined),
   };
 }
