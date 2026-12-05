@@ -65,7 +65,15 @@ export class PublicContentIndexWriter {
     const targetDocId = await this.dedupService.resolveStableDocId(event);
     const existingDoc = await this.osClient.get(targetDocId);
 
-    if (existingDoc && existingDoc.sourceKind === 'remote' && event.sourceKind === 'remote') {
+    // An upsert for the object the document already holds (same at-uri or
+    // same ActivityPub id) is an edit, not a duplicate from another protocol.
+    const sameObject = !!existingDoc && isSameObject(existingDoc, event);
+    if (existingDoc && sameObject && !existingDoc.isDeleted && sameContent(existingDoc, event)) {
+      // A replay of what is already indexed: only heal the aliases.
+      await this.publishAliases(event, targetDocId);
+      return;
+    }
+    if (existingDoc && !sameObject && existingDoc.sourceKind === 'remote' && event.sourceKind === 'remote') {
       const shouldMerge = await this.dedupService.shouldMergeRemoteDuplicate(existingDoc, event);
       if (!shouldMerge) {
         // A prior non-transactional bulk request may have persisted the document
@@ -77,7 +85,7 @@ export class PublicContentIndexWriter {
       }
     }
 
-    const doc = this.buildDocument(event, targetDocId, existingDoc);
+    const doc = this.buildDocument(event, targetDocId, existingDoc, sameObject);
     await this.osClient.upsert(targetDocId, doc);
     await this.publishAliases(event, targetDocId);
   }
@@ -255,6 +263,7 @@ export class PublicContentIndexWriter {
     event: SearchPublicUpsertV1,
     targetDocId: string,
     existingDoc: PublicContentDocument | null,
+    sameObject = false,
   ): Partial<PublicContentDocument> {
     const doc: Partial<PublicContentDocument> = existingDoc
       ? { ...existingDoc }
@@ -274,9 +283,29 @@ export class PublicContentIndexWriter {
           hasMedia: event.media?.hasMedia || false,
           mediaCount: event.media?.mediaCount || 0,
           ...(event.media?.items?.length ? { mediaItems: event.media.items } : {}),
+          ...articleFields(event),
           isDeleted: false,
           indexedAt: new Date().toISOString(),
         };
+
+    if (existingDoc && sameObject) {
+      // An edit replaces what the author can change; first-seen time,
+      // engagement and protocol presence stay.
+      doc.text = event.content.text;
+      doc.langs = event.content.langs;
+      doc.tags = event.content.tags;
+      doc.emojis = event.content.emojis;
+      doc.replyToStableId = event.relations?.replyToStableId;
+      doc.quoteOfStableId = event.relations?.quoteOfStableId;
+      delete doc.contentKind;
+      delete doc.title;
+      delete doc.summary;
+      delete doc.url;
+      Object.assign(doc, articleFields(event));
+      doc.isDeleted = false;
+      doc.updatedAt = new Date().toISOString();
+      doc.indexedAt = doc.updatedAt;
+    }
 
     delete doc.embedding;
     delete doc.sparseEmbedding;
@@ -316,4 +345,34 @@ export class PublicContentIndexWriter {
     }
     return stableDocId;
   }
+}
+
+function isSameObject(existing: PublicContentDocument, event: SearchPublicUpsertV1): boolean {
+  return (!!event.at?.uri && existing.at?.uri === event.at.uri) ||
+    (!!event.ap?.objectUri && existing.ap?.objectUri === event.ap.objectUri);
+}
+
+function articleFields(event: SearchPublicUpsertV1): Partial<PublicContentDocument> {
+  const c = event.content;
+  return {
+    ...(c.kind ? { contentKind: c.kind } : {}),
+    ...(c.title ? { title: c.title } : {}),
+    ...(c.summary ? { summary: c.summary } : {}),
+    ...(c.url ? { url: c.url } : {}),
+  };
+}
+
+/** True when an upsert carries nothing the indexed document lacks. */
+function sameContent(existing: PublicContentDocument, event: SearchPublicUpsertV1): boolean {
+  const c = event.content;
+  const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  return existing.text === c.text &&
+    same(existing.title, c.title) &&
+    same(existing.summary, c.summary) &&
+    same(existing.url, c.url) &&
+    same(existing.tags, c.tags) &&
+    same(existing.langs, c.langs) &&
+    same(existing.replyToStableId, event.relations?.replyToStableId) &&
+    same(existing.quoteOfStableId, event.relations?.quoteOfStableId) &&
+    (!event.media || (existing.hasMedia === event.media.hasMedia && existing.mediaCount === event.media.mediaCount));
 }

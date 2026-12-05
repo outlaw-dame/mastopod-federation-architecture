@@ -74,7 +74,7 @@ const partitionHighs = async (topic: string) =>
 /** Read at.ingress.v1 between two offset snapshots. */
 async function readIngress(from: Map<number, number>, to: Map<number, number>) {
   const remaining = new Map([...to].filter(([p, high]) => high > (from.get(p) ?? 0)));
-  const events: Array<{ did: string; source: string; eventType: string; rev?: string }> = [];
+  const events: Array<{ did: string; source: string; eventType: string; rev?: string; collection?: string }> = [];
   if (remaining.size === 0) return events;
   const consumer = kafka.consumer({ groupId: `tier23-at-providers-${Date.now()}` });
   await consumer.connect();
@@ -96,6 +96,7 @@ async function readIngress(from: Map<number, number>, to: Map<number, number>) {
                 source: e.source,
                 eventType: String(e.eventType),
                 ...(typeof e.commit?.rev === "string" ? { rev: e.commit.rev } : {}),
+                ...(typeof e.commit?.collection === "string" ? { collection: e.commit.collection } : {}),
               });
             }
           } catch {
@@ -250,6 +251,22 @@ for (const host of providerHosts) {
   sampleHandles[host] = samples;
 }
 
+// standard.site long-form documents come in from every repo (not only
+// pinned ones); report what arrived and what became searchable.
+const standardSiteEvents = events.filter((e) => e.collection?.startsWith("site.standard."));
+await fetch(`${opensearchUrl}/${index}/_refresh`, { method: "POST" }).catch(() => undefined);
+const articleCount = await fetch(`${opensearchUrl}/${index}/_count`, {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ query: { term: { contentKind: "article" } } }),
+}).then((r) => r.json()).then((b: { count?: number }) => b.count ?? 0).catch(() => -1);
+const standardSite = {
+  documentEvents: standardSiteEvents.filter((e) => e.collection === "site.standard.document").length,
+  publicationEvents: standardSiteEvents.filter((e) => e.collection === "site.standard.publication").length,
+  accounts: new Set(standardSiteEvents.map((e) => e.did)).size,
+  articlesSearchable: articleCount,
+};
+
 const searchableByProvider: Record<string, number> = {};
 for (const host of providerHosts) {
   searchableByProvider[host] = await providerDocs([...(verifiedByProvider[host]?.accounts ?? [])]);
@@ -268,6 +285,7 @@ const summary = {
   verifiedByProvider: Object.fromEntries(Object.entries(verifiedByProvider).map(([k, v]) => [k, { events: v.events, commits: v.commits, accounts: v.accounts.size }])),
   handleDomainsOfActiveAccounts: handleDomains,
   providerPostsSearchable: searchableByProvider,
+  standardSite,
   relevanceDecisionsSinceStart: Object.fromEntries(after.relevance.map((m) => [JSON.stringify(m.labels), m.value])),
 };
 

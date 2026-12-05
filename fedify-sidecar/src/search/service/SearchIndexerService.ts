@@ -31,6 +31,10 @@ import {
 import { SearchEventBus } from './SearchEventBus.js';
 import { collectApFirehoseEvents, type CollectedSearchEvent } from './ApSearchProjectionCollector.js';
 import { collectAtIngressEvents, isBatchableAtIngressEvent } from './AtSearchProjectionCollector.js';
+import {
+  InMemoryStandardSitePublicationStore,
+  RedisStandardSitePublicationStore,
+} from '../projectors/StandardSiteProjection.js';
 import type { IdentityAliasResolver, ResolvedIdentity } from '../identity/IdentityAliasResolver.js';
 import type {
   SearchPublicUpsertV1,
@@ -188,7 +192,12 @@ export class SearchIndexerService {
     this.atConsentStore = config.redis
       ? new RedisAtSearchConsentStore(config.redis)
       : new InMemoryAtSearchConsentStore();
-    this.atProjector = new AtSearchProjector(this.identityResolver, this.bus, this.atConsentStore);
+    this.atProjector = new AtSearchProjector(
+      this.identityResolver,
+      this.bus,
+      this.atConsentStore,
+      config.redis ? new RedisStandardSitePublicationStore(config.redis) : new InMemoryStandardSitePublicationStore(),
+    );
   }
 
   private subscribedTopics(): string[] {

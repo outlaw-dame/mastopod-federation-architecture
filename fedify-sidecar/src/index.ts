@@ -3543,8 +3543,8 @@ async function main() {
           });
 
         // Relay intake relevance: only repos local accounts follow, records
-        // that reference local accounts, and later deletes of those records
-        // are verified. AT_INGRESS_RELEVANCE=all restores verify-everything.
+        // that reference local accounts, standard.site documents, and later
+        // deletes of those records are verified. AT_INGRESS_RELEVANCE=all restores verify-everything.
         const atIngressRelevance = buildAtIngressRelevance({
           mode: resolveAtIngressRelevanceMode(process.env["AT_INGRESS_RELEVANCE"]),
           redis: atRedis as any,
@@ -3554,6 +3554,9 @@ async function main() {
             Number.parseInt(process.env["AT_INGRESS_INTERACTION_TTL_SEC"] || `${7 * 24 * 60 * 60}`, 10) ||
               7 * 24 * 60 * 60,
           ),
+          // standard.site long-form posts come in from every repo;
+          // AT_INGRESS_STANDARD_SITE=false limits them to followed repos.
+          standardSite: !/^(false|off|0|no)$/i.test(process.env["AT_INGRESS_STANDARD_SITE"] ?? ""),
           logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
         });
         if (atIngressRelevance.followAllowlist && config.enableAtExternalFirehose) {

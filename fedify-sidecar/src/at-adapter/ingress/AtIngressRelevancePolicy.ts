@@ -294,6 +294,12 @@ export interface DefaultAtIngressRelevancePolicyOptions {
   cacheMaxEntries?: number;
   maxCandidates?: number;
   now?: () => number;
+  /**
+   * Take standard.site long-form documents and publications from every repo,
+   * not only followed ones. They are rare (a few hundred thousand in total
+   * across the network) and are what people search for. Default true.
+   */
+  standardSite?: boolean;
 }
 
 export class DefaultAtIngressRelevancePolicy implements AtIngressRelevancePolicy {
@@ -304,6 +310,7 @@ export class DefaultAtIngressRelevancePolicy implements AtIngressRelevancePolicy
   private readonly authorCache: BoundedTtlCache<AuthorClass>;
   private readonly localCache: BoundedTtlCache<LocalAtDidStatus>;
   private readonly maxCandidates: number;
+  private readonly standardSite: boolean;
 
   constructor(options: DefaultAtIngressRelevancePolicyOptions) {
     this.allowlist = options.allowlist;
@@ -315,6 +322,7 @@ export class DefaultAtIngressRelevancePolicy implements AtIngressRelevancePolicy
     this.authorCache = new BoundedTtlCache(max, ttl, now);
     this.localCache = new BoundedTtlCache(max, ttl, now);
     this.maxCandidates = options.maxCandidates ?? DEFAULT_MAX_CANDIDATES;
+    this.standardSite = options.standardSite !== false;
   }
 
   async classifyFrame(input: { eventType: string; did: string; body: unknown }): Promise<AtIngressRelevanceDecision> {
@@ -333,6 +341,9 @@ export class DefaultAtIngressRelevancePolicy implements AtIngressRelevancePolicy
       candidates.delete(did);
       if (await this.anyLocal(candidates)) {
         return { relevant: true, scope: 'interaction', reason: 'references_local_account' };
+      }
+      if (this.standardSite && hasStandardSiteOp(body['ops'])) {
+        return { relevant: true, scope: 'interaction', reason: 'standard_site_document' };
       }
       if (hasDeleteOp(body['ops']) && await this.interactions.hasInteracted(did)) {
         return { relevant: true, scope: 'interaction', reason: 'delete_from_interacting_repo' };
@@ -364,6 +375,12 @@ export class DefaultAtIngressRelevancePolicy implements AtIngressRelevancePolicy
     const kept: T[] = [];
     let interacted: boolean | undefined;
     for (const op of ops) {
+      // Long-form documents and their publications, including their edits
+      // and deletes, come in from every repo.
+      if (this.standardSite && STANDARD_SITE_COLLECTIONS.has(op.collection)) {
+        kept.push(op);
+        continue;
+      }
       if (op.action === 'delete' || op.collection === PROFILE_COLLECTION) {
         interacted ??= await this.interactions.hasInteracted(did);
         if (interacted) kept.push(op);
@@ -420,6 +437,23 @@ function hasProfileOp(ops: unknown): boolean {
     if (!op || typeof op !== 'object') return false;
     const path = (op as Record<string, unknown>)['path'];
     return typeof path === 'string' && path.startsWith(`${PROFILE_COLLECTION}/`);
+  });
+}
+
+/** standard.site records worth indexing from any repo. */
+export const STANDARD_SITE_COLLECTIONS: ReadonlySet<string> = new Set([
+  'site.standard.document',
+  'site.standard.publication',
+]);
+
+function hasStandardSiteOp(ops: unknown): boolean {
+  if (!Array.isArray(ops)) return false;
+  return ops.some((op) => {
+    if (!op || typeof op !== 'object') return false;
+    const path = (op as Record<string, unknown>)['path'];
+    if (typeof path !== 'string') return false;
+    const slash = path.indexOf('/');
+    return slash > 0 && STANDARD_SITE_COLLECTIONS.has(path.slice(0, slash));
   });
 }
 
@@ -655,6 +689,8 @@ export interface BuildAtIngressRelevanceOptions {
   redis: AtIngressRelevanceRedis;
   identities: IdentityBindingLookup;
   interactionTtlSeconds?: number;
+  /** See DefaultAtIngressRelevancePolicyOptions.standardSite. */
+  standardSite?: boolean;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
 }
 
@@ -676,6 +712,7 @@ export function buildAtIngressRelevance(options: BuildAtIngressRelevanceOptions)
       options.redis,
       options.interactionTtlSeconds ?? 7 * 24 * 60 * 60,
     ),
+    ...(options.standardSite === false ? { standardSite: false } : {}),
   });
   return { policy, followAllowlist };
 }

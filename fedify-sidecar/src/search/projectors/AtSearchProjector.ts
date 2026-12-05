@@ -20,6 +20,14 @@ import { AtCommitV1 } from '../../at-adapter/events/AtRepoEvents.js';
 import type { AtIngressEvent } from '../../at-adapter/ingress/AtIngressEvents.js';
 import { extractAtprotoTagsFromFacets, extractAtprotoTagsFromRecordTags } from '../../utils/hashtags.js';
 import { extractEmojisFromText } from '../../utils/emojis.js';
+import {
+  STANDARD_SITE_DOCUMENT,
+  STANDARD_SITE_PUBLICATION,
+  readStandardSiteDocument,
+  readStandardSitePublication,
+  standardSiteDocumentUrl,
+  type StandardSitePublicationStore,
+} from './StandardSiteProjection.js';
 
 /**
  * Self-label that asks for an account's or a post's content not to be shown
@@ -73,6 +81,7 @@ export class AtSearchProjector {
     private readonly identityResolver: IdentityAliasResolver,
     private readonly eventPublisher: EventPublisher,
     private readonly consentStore?: AtSearchConsentStore,
+    private readonly publicationStore?: StandardSitePublicationStore,
   ) {}
 
   /**
@@ -148,7 +157,16 @@ export class AtSearchProjector {
         continue;
       }
 
-      // Only index app.bsky.feed.post
+      if (op.collection === STANDARD_SITE_PUBLICATION) {
+        await this.projectStandardSitePublication(did, op);
+        continue;
+      }
+      if (op.collection === STANDARD_SITE_DOCUMENT) {
+        await this.projectStandardSiteDocument(did, op, identity, sourceKind, event.emittedAt);
+        continue;
+      }
+
+      // Otherwise only index app.bsky.feed.post
       if (op.collection !== POST_COLLECTION) continue;
 
       const atUri = op.uri || `at://${did}/${op.collection}/${op.rkey}`;
@@ -272,6 +290,103 @@ export class AtSearchProjector {
 
       await this.eventPublisher.publish('search.public.upsert.v1', upsert as any);
     }
+  }
+
+  private async projectStandardSitePublication(did: string, op: AtCommitOp): Promise<void> {
+    if (!this.publicationStore) return;
+    const uri = op.uri || `at://${did}/${STANDARD_SITE_PUBLICATION}/${op.rkey}`;
+    if (op.action === 'delete') {
+      await this.publicationStore.delete(uri);
+      return;
+    }
+    const info = readStandardSitePublication((op as any).record);
+    if (info) await this.publicationStore.set(uri, info);
+    else await this.publicationStore.delete(uri);
+  }
+
+  /**
+   * A standard.site long-form document (Leaflet, Offprint, pckt, GreenGale,
+   * ...) becomes an 'article' search document with its title, standfirst,
+   * body text and, when the publication is known, its web address. A
+   * publication that opted out of discovery keeps its documents out.
+   */
+  private async projectStandardSiteDocument(
+    did: string,
+    op: AtCommitOp,
+    identity: { canonicalId?: string; apUri?: string; atHandle?: string },
+    sourceKind: 'local' | 'remote',
+    emittedAt: string | undefined,
+  ): Promise<void> {
+    const atUri = op.uri || `at://${did}/${STANDARD_SITE_DOCUMENT}/${op.rkey}`;
+    const canonicalRefId = sourceKind === 'local' && typeof op.canonicalRefId === 'string' && op.canonicalRefId
+      ? op.canonicalRefId
+      : undefined;
+    const stableDocId = canonicalRefId
+      ? SearchDocIdStrategy.forLocal(canonicalRefId)
+      : SearchDocIdStrategy.forRemoteAt(atUri);
+    const remove = async (reason: SearchPublicDeleteV1['reason'], deleteMode: 'soft' | 'hard') => {
+      const del: SearchPublicDeleteV1 = {
+        stableDocId,
+        reason,
+        deleteMode,
+        deletedAt: emittedAt || new Date().toISOString(),
+      };
+      await this.eventPublisher.publish('search.public.delete.v1', del as any);
+    };
+
+    if (op.action === 'delete') {
+      await remove('at_delete', 'soft');
+      return;
+    }
+    const record = (op as any).record;
+    if (!record || typeof record !== 'object') return;
+    if (hasAtSelfLabel(record, AT_NO_UNAUTHENTICATED_LABEL) || (await this.consentStore?.isOptedOut(did))) {
+      if (op.action === 'update') await remove('search_consent_revoked', 'hard');
+      return;
+    }
+    const fields = readStandardSiteDocument(record);
+    if (!fields) return;
+
+    let url: string | null = null;
+    if (fields.publicationUri) {
+      const publication = await this.publicationStore?.get(fields.publicationUri) ?? null;
+      if (publication && !publication.showInDiscover) {
+        if (op.action === 'update') await remove('search_consent_revoked', 'hard');
+        return;
+      }
+      if (publication) url = standardSiteDocumentUrl(publication.url, fields.path);
+    } else if (fields.looseSiteUrl) {
+      url = standardSiteDocumentUrl(fields.looseSiteUrl, fields.path);
+    }
+
+    const upsert: SearchPublicUpsertV1 = {
+      stableDocId,
+      upsertKind: 'full',
+      canonicalContentId: canonicalRefId,
+      protocolSource: 'at',
+      sourceKind,
+      at: { uri: atUri, cid: op.cid, did },
+      author: {
+        canonicalId: identity.canonicalId,
+        apUri: identity.apUri,
+        did,
+        handle: identity.atHandle,
+      },
+      content: {
+        // Search needs some body; a document with no extractable text is
+        // still found by its standfirst and title.
+        text: fields.text || fields.summary || '',
+        createdAt: fields.publishedAt,
+        tags: fields.tags,
+        kind: 'article',
+        title: fields.title,
+        ...(fields.summary ? { summary: fields.summary } : {}),
+        ...(url ? { url } : {}),
+      },
+      media: { hasMedia: false, mediaCount: 0 },
+      indexedAt: new Date().toISOString(),
+    };
+    await this.eventPublisher.publish('search.public.upsert.v1', upsert as any);
   }
 
   private async projectProfile(

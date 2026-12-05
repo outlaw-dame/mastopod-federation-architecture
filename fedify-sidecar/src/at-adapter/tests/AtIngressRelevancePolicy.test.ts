@@ -159,6 +159,34 @@ describe('DefaultAtIngressRelevancePolicy', () => {
     expect((await policy.filterVerifiedOps(OTHER, decision, ops)).map((op) => op.rkey)).toEqual([]);
   });
 
+  it('takes standard.site long-form documents from any repo, and only those ops', async () => {
+    const { policy } = makePolicy();
+    const body = {
+      blocks: blocksFor({ $type: 'site.standard.document', title: 'Essay' }),
+      ops: [
+        { action: 'create', path: 'site.standard.document/3mdoc', cid: 'c' },
+        { action: 'create', path: 'app.bsky.feed.post/3mpost', cid: 'd' },
+      ],
+    };
+    const decision = await policy.classifyFrame({ eventType: '#commit', did: STRANGER, body });
+    expect(decision).toMatchObject({ relevant: true, scope: 'interaction', reason: 'standard_site_document' });
+    const ops = [
+      { action: 'create' as const, collection: 'site.standard.document', rkey: '3mdoc', cid: 'c', record: { title: 'Essay' } },
+      { action: 'create' as const, collection: 'app.bsky.feed.post', rkey: '3mpost', cid: 'd', record: { text: 'unrelated' } },
+      { action: 'delete' as const, collection: 'site.standard.publication', rkey: '3mpub', cid: null, record: null },
+    ];
+    expect((await policy.filterVerifiedOps(STRANGER, decision, ops)).map((op) => op.rkey)).toEqual(['3mdoc', '3mpub']);
+  });
+
+  it('leaves standard.site from unrelated repos out when switched off', async () => {
+    const allowlist = new InMemoryAtIngressFollowAllowlist();
+    const policy = new DefaultAtIngressRelevancePolicy({
+      allowlist, localDirectory: directory({}), interactions: new InMemoryAtIngressInteractionStore(), standardSite: false,
+    });
+    const body = { blocks: blocksFor({ title: 'Essay' }), ops: [{ action: 'create', path: 'site.standard.document/3mdoc', cid: 'c' }] };
+    expect((await policy.classifyFrame({ eventType: '#commit', did: STRANGER, body })).relevant).toBe(false);
+  });
+
   it('keeps only ops that reference a local account in the interaction scope', async () => {
     const { policy } = makePolicy();
     const decision = { relevant: true, scope: 'interaction' as const, reason: 'x' };

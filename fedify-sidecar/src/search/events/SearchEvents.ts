@@ -45,6 +45,12 @@ export interface SearchPublicUpsertV1 {
     langs?: string[];
     tags?: string[];
     emojis?: string[];
+    /** 'article' for long-form documents (standard.site); posts leave it out. */
+    kind?: 'post' | 'article';
+    title?: string;
+    summary?: string;
+    /** Public web address of the document, when known. */
+    url?: string;
   };
 
   relations?: {

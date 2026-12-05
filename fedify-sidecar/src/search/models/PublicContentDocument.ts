@@ -33,6 +33,10 @@ export interface PublicContentDocument {
   };
 
   text: string;                       // normalized plaintext
+  contentKind?: 'post' | 'article';
+  title?: string;
+  summary?: string;
+  url?: string;
   textRaw?: string;                   // optional for debugging only
   createdAt: string;
   updatedAt?: string;
