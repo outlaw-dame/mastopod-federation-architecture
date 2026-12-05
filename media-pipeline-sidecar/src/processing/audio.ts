@@ -116,7 +116,9 @@ export async function processAudioFile(inputPath: string, scratchDir: string): P
       '-i', inputPath,
       '-map', '0:a:0', '-vn', '-sn', '-dn',
       ...codecArgs,
-      '-map_metadata', '-1', '-map_chapters', '-1',
+      // -1 drops global and per-stream tags (measured on ffmpeg 7.0.2); the
+      // stream form is spelled out too, so the guarantee doesn't rest on that.
+      '-map_metadata', '-1', '-map_metadata:s:a', '-1', '-map_chapters', '-1',
       '-fflags', '+bitexact', '-flags:a', '+bitexact',
       ...containerArgs,
       '-f', output.format,

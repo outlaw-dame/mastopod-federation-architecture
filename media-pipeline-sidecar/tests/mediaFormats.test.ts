@@ -193,6 +193,29 @@ test('audio loses its tags and cover art; MP3 and AAC are kept bit for bit, WAV 
   }
 });
 
+test('Ogg Vorbis and Opus lose their stream tags (comments, cover art) and stay Ogg', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'audio-'));
+  try {
+    for (const codec of ['libvorbis', 'libopus']) {
+      const input = path.join(dir, `${codec}.ogg`);
+      await run(FFMPEG, [
+        '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'sine', '-t', '1', '-c:a', codec,
+        '-metadata', 'title=SecretTitle',
+        '-metadata:s:a:0', 'artist=SecretArtist', '-metadata:s:a:0', 'comment=SecretComment',
+        '-metadata:s:a:0', 'METADATA_BLOCK_PICTURE=U2VjcmV0UGljdHVyZUJsb2NrVGhhdElzTG9uZ0Vub3VnaFRvTG9va1JlYWw=',
+        input
+      ]);
+      assert.match((await readFile(input)).toString('latin1'), /SecretArtist/, 'fixture carries stream tags');
+      const out = await processAudioFile(input, dir);
+      assert.equal(out.mimeType, 'audio/ogg', codec);
+      const text = (await readFile(out.filePath)).toString('latin1');
+      for (const secret of ['SecretTitle', 'SecretArtist', 'SecretComment', 'U2VjcmV0']) assert.ok(!text.includes(secret), `${codec}: ${secret} removed`);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('an MP4 holding only audio is told apart from a video', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'audio-'));
   try {
