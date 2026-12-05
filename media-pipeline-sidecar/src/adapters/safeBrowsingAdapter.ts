@@ -1,6 +1,7 @@
 import type { SafetySignal, SafetySignalAdapter } from './safetySignals';
 import { type LinkSafetyChecker, linkSafetyFromEnv } from './linkSafety';
 import { RetryableMediaPipelineError } from '../utils/errorHandling';
+import { retryAsync } from '../utils/retry';
 
 /**
  * MEDIA PIPELINE RULE:
@@ -16,9 +17,11 @@ import { RetryableMediaPipelineError } from '../utils/errorHandling';
 export class SafeBrowsingAdapter implements SafetySignalAdapter {
   name = 'safe-browsing';
   private checker: LinkSafetyChecker | null | undefined;
+  private readonly retries: number;
 
-  public constructor(checker?: LinkSafetyChecker | null) {
+  public constructor(checker?: LinkSafetyChecker | null, options: { retries?: number } = {}) {
     this.checker = checker;
+    this.retries = options.retries ?? 2;
   }
 
   async execute(input: { url?: string; buffer?: Buffer; mimeType?: string }): Promise<SafetySignal | null> {
@@ -27,13 +30,28 @@ export class SafeBrowsingAdapter implements SafetySignalAdapter {
     if (this.checker === undefined) this.checker = linkSafetyFromEnv(process.env);
     if (!this.checker) return null;
 
-    const result = await this.checker.check(url);
-    if (result.verdict === 'unknown' && result.reason === 'provider-error') {
-      throw new RetryableMediaPipelineError({
-        code: 'SAFE_BROWSING_TRANSIENT',
-        message: 'Link safety provider did not answer'
-      });
-    }
+    const checker = this.checker;
+    // A brief provider failure is retried here, as before: the safety-adapter
+    // runner treats a thrown error as "no signal" and the media moves on, so
+    // this is the only retry the check gets.
+    const result = await retryAsync(
+      async () => {
+        const answer = await checker.check(url);
+        if (answer.verdict === 'unknown' && answer.reason === 'provider-error') {
+          throw new RetryableMediaPipelineError({
+            code: 'SAFE_BROWSING_TRANSIENT',
+            message: 'Link safety provider did not answer'
+          });
+        }
+        return answer;
+      },
+      {
+        retries: this.retries,
+        baseDelayMs: 300,
+        maxDelayMs: 2000,
+        shouldRetry: (error) => error instanceof RetryableMediaPipelineError
+      }
+    );
     if (result.verdict === 'unknown') return null;
 
     return {

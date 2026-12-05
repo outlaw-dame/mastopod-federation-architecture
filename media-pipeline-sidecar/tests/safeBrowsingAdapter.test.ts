@@ -34,8 +34,23 @@ test('a listed media source is signalled, by hash prefix only', async () => {
   assert.deepEqual(clean?.labels, []);
 });
 
-test('a provider outage is retried later, as before; no key or no URL is no signal', async () => {
-  await assert.rejects(new SafeBrowsingAdapter(checker(503)).execute({ url: 'https://cdn.good.example/a.jpg' }), {
+test('a brief provider failure is retried, as before, and only a lasting one gives up', async () => {
+  let calls = 0;
+  const flaky = new LinkSafetyChecker({
+    provider: 'safe-browsing',
+    apiKey: 'k',
+    fetchImpl: (async () => {
+      calls += 1;
+      return calls === 1 ? new Response('', { status: 503 }) : new Response('{}', { status: 200 });
+    }) as unknown as typeof fetch
+  });
+  const signal = await new SafeBrowsingAdapter(flaky).execute({ url: 'https://cdn.good.example/b.jpg' });
+  assert.deepEqual(signal?.raw, { provider: 'safe-browsing', verdict: 'safe', threats: [] });
+  assert.equal(calls, 2);
+});
+
+test('a lasting outage is reported after the retries; no key or no URL is no signal', async () => {
+  await assert.rejects(new SafeBrowsingAdapter(checker(503), { retries: 1 }).execute({ url: 'https://cdn.good.example/a.jpg' }), {
     name: 'RetryableMediaPipelineError'
   });
   assert.equal(await new SafeBrowsingAdapter(null).execute({ url: 'https://x.example/' }), null);
