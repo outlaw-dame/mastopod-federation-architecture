@@ -75,6 +75,14 @@ describe("canonicalization", () => {
     expect(canonicalizeUrl("http://user:pw@exämple.com/")?.url).toBe("http://xn--exmple-cua.com/");
   });
 
+  it("converts internationalized names before normalizing dots, so Unicode dots can't dodge a listing", () => {
+    expect(canonicalizeUrl("https://evil.example\u3002/")?.url).toBe("https://evil.example/");
+    expect(canonicalizeUrl("https://evil\u3002example/")?.url).toBe("https://evil.example/");
+    expect(canonicalizeUrl("https://evil.example\uFF0E/")?.url).toBe("https://evil.example/");
+    expect(canonicalizeUrl("https://\uFF0Eevil\u3002example\u3002\u3002/")?.url).toBe("https://evil.example/");
+    expect(canonicalizeUrl("https://\uFF11\uFF12\uFF17\u3002\uFF10\u3002\uFF10\u3002\uFF11/")?.url).toBe("https://127.0.0.1/");
+  });
+
   it("reads links as a browser does, so the host checked is the host visited", () => {
     expect(canonicalizeUrl("https://evil.example\\@good.example/")?.url).toBe("https://evil.example/@good.example/");
     expect(canonicalizeUrl("https:evil.example/x")?.url).toBe("https://evil.example/x");

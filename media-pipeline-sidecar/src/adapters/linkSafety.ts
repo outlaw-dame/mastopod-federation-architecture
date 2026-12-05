@@ -189,18 +189,21 @@ function canonicalHost(rawHost: string): { host: string; isIp: boolean } | null 
     if (!ip) return null;
     return { host: ip, isIp: true };
   }
+  // An internationalized name is checked in its ASCII (Punycode) form. This
+  // comes first, as Google specifies: the conversion maps ideographic and
+  // fullwidth dots (U+3002, U+FF0E, U+FF61) and digits to ASCII, so the dot
+  // and IPv4 rules below see what a browser would.
+  if (/[\u0080-ÿ]/.test(host)) {
+    const decoded = Buffer.from(host, "latin1").toString("utf8");
+    if (!decoded.includes("�")) {
+      const ascii = domainToASCII(decoded) || domainToASCII(decoded.replace(/[.\u3002\uFF0E\uFF61]+/g, ".").replace(/^\.|\.$/g, ""));
+      if (ascii) host = ascii;
+    }
+  }
   host = host.replace(/^\.+|\.+$/g, "").replace(/\.{2,}/g, ".");
   if (!host) return null;
   const v4 = parseIpv4(host);
   if (v4) return { host: v4, isIp: true };
-  // An internationalized name is checked in its ASCII (Punycode) form.
-  if (/[\u0080-ÿ]/.test(host)) {
-    const decoded = Buffer.from(host, "latin1").toString("utf8");
-    if (!decoded.includes("�")) {
-      const ascii = domainToASCII(decoded);
-      if (ascii) host = ascii;
-    }
-  }
   // ASCII only: the host is a byte string, and lowercasing a byte >= 0x80
   // as a character would change it.
   return { host: host.replace(/[A-Z]/g, (letter) => letter.toLowerCase()), isIp: false };
