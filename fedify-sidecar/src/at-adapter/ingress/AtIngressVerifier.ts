@@ -42,6 +42,7 @@ import type {
   AtIngressRelevanceDecision,
   AtIngressRelevancePolicy,
 } from './AtIngressRelevancePolicy.js';
+import { LONG_FORM_DOCUMENT_COLLECTIONS } from './AtIngressRelevancePolicy.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -349,7 +350,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           ((op.action === 'create' && op.collection === 'app.bsky.feed.post') ||
             // Long-form documents are taken from repos nobody here follows,
             // so they are checked on every write, edits included.
-            ((op.action === 'create' || op.action === 'update') && op.collection === 'site.standard.document'))
+            ((op.action === 'create' || op.action === 'update') && LONG_FORM_DOCUMENT_COLLECTIONS.has(op.collection)))
         ) {
           const envelope_ = buildEnvelopeFromAT({
             did,

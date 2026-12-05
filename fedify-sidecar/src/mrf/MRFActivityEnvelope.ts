@@ -194,6 +194,13 @@ export function buildEnvelopeFromAP(opts: {
 // AT builder
 // ---------------------------------------------------------------------------
 
+const LONG_FORM_COLLECTIONS: ReadonlySet<string> = new Set([
+  "site.standard.document",
+  "com.whtwnd.blog.entry",
+  "pub.leaflet.document",
+  "blog.pckt.post",
+]);
+
 export function buildEnvelopeFromAT(opts: {
   did: string;
   collection: string;
@@ -203,14 +210,16 @@ export function buildEnvelopeFromAT(opts: {
 }): MRFActivityEnvelope | null {
   const { did, collection, rkey, record, requestId } = opts;
 
-  if (collection === "site.standard.document") {
-    // A long-form document: judge its title, standfirst and plain text,
-    // its tags, and the site it points at.
-    const parts = ["title", "description", "textContent"]
+  if (LONG_FORM_COLLECTIONS.has(collection)) {
+    // A long-form document (standard.site, or WhiteWind, Leaflet and pckt's
+    // older formats): judge its title, standfirst and plain text, its tags,
+    // and the site it points at.
+    const parts = ["title", "subtitle", "description", "textContent", "content", "bodyPlain"]
       .map((key) => record[key])
       .filter((value): value is string => typeof value === "string" && value.length > 0);
-    const site = typeof record["site"] === "string" && /^https:\/\//u.test(record["site"] as string)
-      ? [record["site"] as string]
+    const siteValue = record["site"] ?? record["url"];
+    const site = typeof siteValue === "string" && siteValue.length <= 4096 && /^https:\/\//u.test(siteValue)
+      ? [siteValue]
       : [];
     const tags = Array.isArray(record["tags"])
       ? (record["tags"] as unknown[]).filter((t): t is string => typeof t === "string").map((t) => t.replace(/^#+/u, "").toLowerCase())

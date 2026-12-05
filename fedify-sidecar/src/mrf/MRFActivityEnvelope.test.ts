@@ -204,6 +204,19 @@ describe("buildEnvelopeFromAT", () => {
     });
   });
 
+  it("builds a spam envelope for a WhiteWind entry and a pckt post", () => {
+    const entry = buildEnvelopeFromAT({
+      did: "did:plc:abc123", collection: "com.whtwnd.blog.entry", rkey: "3mdoc",
+      record: { title: "Cheap pills", subtitle: "Buy now", content: "# Visit us" },
+    });
+    expect(entry?.content.text).toBe("Cheap pills\nBuy now\n# Visit us");
+    const post = buildEnvelopeFromAT({
+      did: "did:plc:abc123", collection: "blog.pckt.post", rkey: "3mdoc",
+      record: { title: "Deals", bodyPlain: "Visit", url: "https://w.pckt.blog/deals" },
+    });
+    expect(post?.content).toMatchObject({ text: "Deals\nVisit", urls: ["https://w.pckt.blog/deals"] });
+  });
+
   it("returns null for non-post collections", () => {
     expect(
       buildEnvelopeFromAT({

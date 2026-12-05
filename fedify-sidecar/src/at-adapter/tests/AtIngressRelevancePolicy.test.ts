@@ -179,6 +179,17 @@ describe('DefaultAtIngressRelevancePolicy', () => {
     expect((await policy.filterVerifiedOps(STRANGER, decision, ops)).map((op) => op.rkey)).toEqual(['3mdoc', '3mpub']);
   });
 
+  it('takes WhiteWind entries and older Leaflet and pckt records from any repo too', async () => {
+    const { policy } = makePolicy();
+    for (const collection of ['com.whtwnd.blog.entry', 'pub.leaflet.document', 'pub.leaflet.publication', 'blog.pckt.post']) {
+      const body = { blocks: blocksFor({ title: 'Essay' }), ops: [{ action: 'update', path: `${collection}/3mdoc`, cid: 'c' }] };
+      const decision = await policy.classifyFrame({ eventType: '#commit', did: STRANGER, body });
+      expect(decision).toMatchObject({ relevant: true, reason: 'standard_site_document' });
+      const ops = [{ action: 'update' as const, collection, rkey: '3mdoc', cid: 'c', record: { title: 'Essay' } }];
+      expect((await policy.filterVerifiedOps(STRANGER, decision, ops)).map((op) => op.rkey)).toEqual(['3mdoc']);
+    }
+  });
+
   it('caps standard.site frames from one unfollowed repo per hour', async () => {
     let now = Date.UTC(2026, 11, 5, 10, 0, 0);
     const policy = new DefaultAtIngressRelevancePolicy({
