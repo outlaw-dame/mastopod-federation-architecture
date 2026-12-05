@@ -370,7 +370,38 @@ transport-neutral authenticated request/reply protocol:
 - The exact-head disposable PG18 TLS proof emitted positive evidence
   for real claim signing, exact app scope, response-replay denial,
   issuer authorization withdrawal and lease expiry bounded by operator
-  authorization. Full PR CI and review must still be checked before merge.
+  authorization. PR #383 subsequently passed all nine exact-head checks
+  and refreshed Codex code review and merged only into draft #335 at
+  `1dd85a90808654ab23f439081b1f90cf91e64a96`. Its combined head
+  passed all fifteen reported checks.
+
+#### Provider PostgreSQL trust anchor (nonactivated)
+
+[PR #385](https://github.com/outlaw-dame/activity-pods/pull/385) removes
+the permissive certificate-verification policy from
+`paper-deployment-scope.postgresTls()`. The same strict CA validation
+now serves provider and helper configuration. A provider V1 signed
+authorization remains usable for existing non-database policy checks
+but cannot authorize a PostgreSQL connection through this helper.
+
+For a V2 provider authorization, the offline operator signer accepts
+`sign --pg-ca-sha256 <CA certificate DER SHA-256>`. Mount the matching
+single, valid CA PEM as an owner-only regular file designated by
+`PAPER_PROVIDER_POSTGRES_CA_FILE`. Do not supply an unsigned CA pin,
+a certificate bundle, a symlink, or a permissive TLS fallback. The
+PostgreSQL server certificate must match the signed hostname. Changing
+the trust anchor requires a new signed document. The legacy scope
+helper no longer implies that helpers may run in the provider's
+credential environment.
+
+The disposable PG18 integration proof at PR #385 head
+`3a5fc956b509abb0b3ec847b9f70a15c40748795` emitted
+`providerVerifiedTls:true`, `providerWrongHostnameDenied:true`,
+and `providerLegacyTlsDenied:true`. This proves the configuration
+helper's actual handshake with a dedicated nonprivileged probe login.
+It does not establish the actual provider's runtime pool identity,
+privileges, authorization freshness, or live Railway TLS readiness.
+Full CI and review remain required before merging the candidate.
 
 The remaining work is a real authenticated private-network transport
 adapter and pinned service identity, hosted dataset-admin adapter,
