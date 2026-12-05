@@ -1911,6 +1911,15 @@ export class InboundWorker {
       return null;
     }
 
+    if (activityActorUri !== verifiedActorUri && this.isSubscribedRelayActor(verifiedActorUri)) {
+      // A Mastodon-style relay forwards other servers' activities under its
+      // own HTTP signature. The relay's word is not the author's, so the
+      // content is taken only by fetching it from its origin (Step 5.9's
+      // hydration path); the forwarded copy itself is never trusted.
+      await this.handleRelayForwardedActivity(messageId, envelope, activity, verifiedActorUri, activityActorUri);
+      return null;
+    }
+
     if (activityActorUri !== verifiedActorUri) {
       metrics.inboundActivityPubActivities.inc({ stage: "rejected", activity_type: activityType });
       await this.queue.moveToDlq(
@@ -2092,6 +2101,67 @@ export class InboundWorker {
     }
 
     return record;
+  }
+
+  /**
+   * A subscribed relay passed on someone else's public Create. Fetch the
+   * object from its origin, screen it as a relay Announce would be, and
+   * publish it to Stream2. Anything else a relay passes on (Update, Delete,
+   * Announce from others) is acknowledged and dropped: without the author's
+   * own signature it proves nothing, and the origin is the authority.
+   */
+  private async handleRelayForwardedActivity(
+    messageId: string,
+    envelope: InboundEnvelope,
+    activity: any,
+    relayActorUri: string,
+    authorUri: string,
+  ): Promise<void> {
+    const activityType = this.normalizeActivityType(activity?.type);
+    const rawObject = activity?.object;
+    const objectId = typeof rawObject === "string"
+      ? rawObject
+      : typeof rawObject?.id === "string" ? rawObject.id : null;
+
+    let hydrated: { activity: Record<string, unknown>; meta: ActivityEventMeta } | null = null;
+    if (activityType === "Create" && objectId) {
+      hydrated = await this.hydrateRelayAnnounce(
+        { type: "Announce", actor: relayActorUri, object: objectId },
+        relayActorUri,
+        envelope,
+      );
+    }
+
+    if (hydrated) {
+      try {
+        await this.redpanda.publishToStream2({
+          activity: hydrated.activity,
+          actorUri: relayActorUri,
+          receivedAt: envelope.receivedAt,
+          path: envelope.path,
+          meta: hydrated.meta,
+          delivery: { forwarding: "attempted", recipientCount: 0, localRecipientCount: 0 },
+        });
+        metrics.inboundActivityPubActivities.inc({ stage: "processed", activity_type: activityType });
+      } catch (err: any) {
+        logger.error("Failed to publish relay-forwarded post to Stream2", {
+          envelopeId: envelope.envelopeId,
+          error: err?.message ?? String(err),
+        });
+      }
+    } else {
+      metrics.inboundActivityPubActivities.inc({ stage: "skipped", activity_type: activityType });
+    }
+
+    await this.queue.ack("inbound", messageId);
+    logger.info("Relay-forwarded activity handled", {
+      envelopeId: envelope.envelopeId,
+      relayActorUri,
+      authorUri,
+      activityType,
+      objectId,
+      outcome: hydrated ? "hydrated" : "dropped",
+    });
   }
 
   private isSubscribedRelayActor(actorUri: string): boolean {

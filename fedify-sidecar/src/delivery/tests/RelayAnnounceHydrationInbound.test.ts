@@ -280,6 +280,51 @@ describe("Inbound worker — relay Announce hydration", () => {
     expect(redpanda.publishToStream2.mock.calls[0]![0].activity).toEqual(create);
   });
 
+  it("takes a Create a subscribed relay passed on under its own signature by fetching it from its origin", async () => {
+    const { worker, fetch, redpanda, queue } = setup({ relayActorUris: [RELAY] });
+    const create = { id: `${NOTE_URL}/activity`, type: "Create", actor: AUTHOR, to: [PUBLIC], object: note({ content: "<p>forged by the relay</p>" }) };
+    const forwarded = envelope(create, "/users/relay/inbox");
+    forwarded.verification = { source: "fedify-v2", actorUri: RELAY, verifiedAt: Date.now() } as any;
+
+    await worker.run(forwarded);
+
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(queue.moveToDlq).not.toHaveBeenCalled();
+    expect(queue.ack).toHaveBeenCalledTimes(1);
+    const event = redpanda.publishToStream2.mock.calls[0]![0];
+    expect(event.meta.relayHydration).toMatchObject({ relayActorUri: RELAY, objectId: NOTE_URL, authorUri: AUTHOR });
+    // The origin's copy is published, never the relay's.
+    expect(JSON.stringify(event.activity)).toContain("hello via relay");
+    expect(JSON.stringify(event.activity)).not.toContain("forged by the relay");
+  });
+
+  it("drops other activities a relay passes on without the author's signature, without dead-lettering", async () => {
+    const { worker, fetch, redpanda, queue } = setup({ relayActorUris: [RELAY] });
+    const del = { id: `${NOTE_URL}#delete`, type: "Delete", actor: AUTHOR, to: [PUBLIC], object: NOTE_URL };
+    const forwarded = envelope(del, "/users/relay/inbox");
+    forwarded.verification = { source: "fedify-v2", actorUri: RELAY, verifiedAt: Date.now() } as any;
+
+    await worker.run(forwarded);
+
+    expect(fetch).not.toHaveBeenCalled();
+    expect(redpanda.publishToStream2).not.toHaveBeenCalled();
+    expect(redpanda.publishTombstone).not.toHaveBeenCalled();
+    expect(queue.moveToDlq).not.toHaveBeenCalled();
+    expect(queue.ack).toHaveBeenCalledTimes(1);
+  });
+
+  it("still dead-letters an actor mismatch from a server that is not a subscribed relay", async () => {
+    const { worker, queue, redpanda } = setup({ relayActorUris: [RELAY] });
+    const create = { id: `${NOTE_URL}/activity`, type: "Create", actor: AUTHOR, to: [PUBLIC], object: note() };
+    const forwarded = envelope(create, "/inbox");
+    forwarded.verification = { source: "fedify-v2", actorUri: "https://other.example/actor", verifiedAt: Date.now() } as any;
+
+    await worker.run(forwarded);
+
+    expect(queue.moveToDlq).toHaveBeenCalledTimes(1);
+    expect(redpanda.publishToStream2).not.toHaveBeenCalled();
+  });
+
   it("hydrates a subscribed relay's Announce delivered to the shared inbox too", async () => {
     const { worker, fetch, redpanda, bridge } = setup({ relayActorUris: [RELAY] });
 
