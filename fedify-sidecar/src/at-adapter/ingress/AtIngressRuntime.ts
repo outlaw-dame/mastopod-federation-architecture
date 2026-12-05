@@ -1,3 +1,4 @@
+import { MANUAL_RESOLVE_COMMIT_POLICY } from "../../streams/kafka-commit-policy.js";
 import { Kafka, logLevel, type Consumer, type EachBatchPayload } from "kafkajs";
 import type { AtFirehoseRawEnvelope } from "./AtIngressEvents.js";
 import type { AtFirehoseConsumer, AtFirehoseSource } from "./AtFirehoseConsumer.js";
@@ -24,6 +25,8 @@ export interface AtIngressRuntimeConsumerLike {
   subscribe(subscription: { topic: string; fromBeginning?: boolean }): Promise<void>;
   run(config: {
     autoCommit?: boolean;
+    autoCommitInterval?: number | null;
+    autoCommitThreshold?: number | null;
     eachBatchAutoResolve?: boolean;
     eachBatch(payload: EachBatchPayload): Promise<void>;
   }): Promise<void>;
@@ -37,6 +40,12 @@ export interface AtIngressRuntimeOptions {
   verifier: AtIngressVerifier;
   logger?: AtIngressRuntimeLogger;
   consumerFactory?: (groupId: string) => AtIngressRuntimeConsumerLike;
+  /** First pause before retrying a frame the verifier could not handle. */
+  retryBaseDelayMs?: number;
+  /** Longest pause between retries of the same frame. */
+  retryMaxDelayMs?: number;
+  /** Test seam for the retry pause. */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 const NOOP_LOGGER: AtIngressRuntimeLogger = {
@@ -52,6 +61,9 @@ export class AtIngressRuntime {
   private started = false;
   private readonly startedSourceIds = new Set<string>();
   private readonly acceptedSources: ReadonlySet<string>;
+  private readonly retryBaseDelayMs: number;
+  private readonly retryMaxDelayMs: number;
+  private readonly sleep: (ms: number) => Promise<void>;
 
   public constructor(private readonly options: AtIngressRuntimeOptions) {
     // The raw Kafka topic is untrusted. Only a configured upstream URL may
@@ -59,6 +71,21 @@ export class AtIngressRuntime {
     this.acceptedSources = new Set(options.config.sources.map(s => s.url));
     this.logger = options.logger ?? NOOP_LOGGER;
     this.consumerFactory = options.consumerFactory ?? buildKafkaConsumerFactory(options.config);
+    this.retryBaseDelayMs = options.retryBaseDelayMs ?? 250;
+    this.retryMaxDelayMs = options.retryMaxDelayMs ?? 30_000;
+    this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  }
+
+  private async sleepWithHeartbeat(delayMs: number, heartbeat: () => Promise<void>): Promise<void> {
+    // Heartbeat at least every 3 s so a long pause does not cost the
+    // consumer its partition assignment.
+    let remaining = delayMs;
+    while (remaining > 0) {
+      const step = Math.min(remaining, 3_000);
+      await this.sleep(step);
+      remaining -= step;
+      await heartbeat();
+    }
   }
 
   public async start(): Promise<void> {
@@ -70,7 +97,7 @@ export class AtIngressRuntime {
     await consumer.connect();
     await consumer.subscribe({ topic: this.options.config.rawTopic });
     await consumer.run({
-      autoCommit: false,
+      ...MANUAL_RESOLVE_COMMIT_POLICY,
       eachBatchAutoResolve: false,
       eachBatch: async (payload) => {
         await this.processBatch(payload);
@@ -188,20 +215,37 @@ export class AtIngressRuntime {
         await heartbeat();
         continue;
       }
-      let handled = true;
-      try {
-        handled = await this.handleRawEnvelope(payload);
-      } catch (error) {
-        this.logger.error("AT ingress runtime failed while handling a raw firehose envelope", {
-          topic: batch.topic,
-          offset: message.offset,
-          error: asErrorMessage(error),
-        });
-        throw error;
-      }
+      // The verifier records deterministic failures on at.verify-failed.v1
+      // and reports them handled. What still comes back unhandled is a
+      // storage or broker outage that every later frame would hit too, so
+      // retry this frame in place with a growing pause. Throwing instead
+      // would restart the consumer group on every attempt.
+      for (let attempt = 1; ; attempt += 1) {
+        let handled = false;
+        let failure: unknown;
+        try {
+          handled = await this.handleRawEnvelope(payload);
+        } catch (error) {
+          failure = error;
+        }
+        if (handled) break;
 
-      if (!handled) {
-        throw new Error("AT ingress verifier requested a retry");
+        if (!isRunning() || isStale()) {
+          return;
+        }
+        const delayMs = retryDelayMs(attempt, this.retryBaseDelayMs, this.retryMaxDelayMs);
+        const meta = {
+          topic: batch.topic,
+          partition: batch.partition,
+          offset: message.offset,
+          attempt,
+          retryInMs: delayMs,
+          ...(failure !== undefined ? { error: asErrorMessage(failure) } : {}),
+        };
+        if (attempt === 1 || attempt % 10 === 0) {
+          this.logger.warn("AT ingress verifier could not handle a raw firehose envelope; retrying", meta);
+        }
+        await this.sleepWithHeartbeat(delayMs, heartbeat);
       }
 
       resolveOffset(message.offset);
@@ -241,6 +285,13 @@ function readMessageValue(value: Buffer | Uint8Array | null): string | null {
     return null;
   }
   return Buffer.from(value).toString("utf8");
+}
+
+function retryDelayMs(attempt: number, baseMs: number, maxMs: number): number {
+  const exponent = Math.min(attempt - 1, 20);
+  const capped = Math.min(maxMs, baseMs * 2 ** exponent);
+  // Up to 20% jitter so replicas do not retry in step after an outage.
+  return Math.round(capped * (0.8 + Math.random() * 0.2));
 }
 
 function asErrorMessage(error: unknown): string {

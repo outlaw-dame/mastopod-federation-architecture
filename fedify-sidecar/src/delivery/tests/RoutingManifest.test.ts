@@ -274,7 +274,7 @@ function setupFixture(
       requestTimeoutMs: 5_000,
       userAgent: "test",
       fedifyRuntimeIntegrationEnabled: false,
-      sidecarActorPaths: new Set(["/users/relay"]),
+      sidecarActorPaths: new Set(["/users/relay", "/users/provider"]),
       domain: "local.example",
       activityPodsBridge: ctx.bridge,
       atProjection: ctx.atProjection,
@@ -424,6 +424,25 @@ describe("A: remote public activities reach Stream2 and Firehose", () => {
         streams: { stream1Published: false, stream2Published: true, firehoseWritten: true },
         inbox: { forwarded: false, rejectedAsSidecarActor: true },
         projection: { attempted: false },
+      });
+    },
+  );
+
+  it.each([
+    "https://remote.example/users/relay",
+    "https://local.example.evil.test/users/relay",
+    "https://remote.example/users/provider",
+  ])(
+    "remote account at %s is NOT treated as our relay actor → forwarded to the pod",
+    async (actorUri) => {
+      const activity = makeActivity("Create", "Note", "public", { actorUri });
+      await setupFixture(activity, ctx);
+      await dispatchEvent(activity, ctx);
+      assertRouting(ctx, {
+        canonical: { published: true },
+        streams: { stream1Published: false, stream2Published: true, firehoseWritten: true },
+        inbox: { forwarded: true, targetActorPath: "/users/alice" },
+        projection: { attempted: true },
       });
     },
   );

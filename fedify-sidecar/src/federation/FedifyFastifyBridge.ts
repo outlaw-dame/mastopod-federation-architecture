@@ -142,10 +142,13 @@ async function fedifyHandler(
     const requestPath = request.url.split("?")[0] ?? request.url;
     if (request.method === "GET" && /^\/users\/[^/?]+$/.test(requestPath)) {
       const context = adapter.buildContext(request);
-      if (typeof context.activityPodsUrl === "string" && context.activityPodsUrl.length > 0) {
+      const identifier = safeDecodeURIComponent(requestPath.slice("/users/".length));
+      // Only a public storage URL is published, and never on the sidecar's
+      // own service actors, which have no pod storage.
+      if (context.publicStorageEndpoint && !adapter.isSidecarServiceActorIdentifier(identifier)) {
         try {
           const actorUrl = `${resolveExternalOrigin(adapter, request)}${requestPath}`;
-          body = withActorRelativeStorageService(actorUrl, JSON.parse(body), context.activityPodsUrl);
+          body = withActorRelativeStorageService(actorUrl, JSON.parse(body), context.publicStorageEndpoint);
         } catch (err: unknown) {
           logger.warn(
             {
@@ -315,6 +318,14 @@ async function maybeInjectActorStatus(
       "Failed to append actor status metadata",
     );
     return body;
+  }
+}
+
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
   }
 }
 
@@ -530,11 +541,8 @@ async function maybeHandleActorRelativeRedirect(
   const actorService = actorRecord ? actorRecord["service"] : undefined;
   const hasExplicitInvalidServiceDefinition = actorRecord != null && Array.isArray(actorService);
   const fallbackStorageEndpoint =
-    service === "storage" &&
-    !hasExplicitInvalidServiceDefinition &&
-    typeof context.activityPodsUrl === "string" &&
-    context.activityPodsUrl.length > 0
-      ? context.activityPodsUrl
+    service === "storage" && !hasExplicitInvalidServiceDefinition
+      ? context.publicStorageEndpoint
       : null;
 
   const effectiveStorageEndpoint = storageEndpoint ?? fallbackStorageEndpoint;

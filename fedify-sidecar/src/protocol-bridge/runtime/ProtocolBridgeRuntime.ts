@@ -1,3 +1,4 @@
+import { MANUAL_RESOLVE_COMMIT_POLICY } from "../../streams/kafka-commit-policy.js";
 import { Kafka, logLevel, type Consumer, type EachBatchPayload } from "kafkajs";
 import type { AtCommitV1 } from "../../at-adapter/events/AtRepoEvents.js";
 import type { ActivityPubBridgeIngressEvent, ActivityPubBridgeMetadata } from "../events/ActivityPubBridgeEvents.js";
@@ -33,6 +34,8 @@ export interface ProtocolBridgeConsumerLike {
   subscribe(subscription: { topic: string; fromBeginning?: boolean }): Promise<void>;
   run(config: {
     autoCommit?: boolean;
+    autoCommitInterval?: number | null;
+    autoCommitThreshold?: number | null;
     eachBatchAutoResolve?: boolean;
     eachBatch(payload: EachBatchPayload): Promise<void>;
   }): Promise<void>;
@@ -323,7 +326,7 @@ export class ProtocolBridgeRuntime {
     await consumer.connect();
     await consumer.subscribe({ topic });
     await consumer.run({
-      autoCommit: false,
+      ...MANUAL_RESOLVE_COMMIT_POLICY,
       eachBatchAutoResolve: false,
       eachBatch: async (payload) => {
         await this.processBatch(payload, handler, topic);

@@ -1,0 +1,184 @@
+vi.mock("../../utils/logger.js", () => {
+  const noop = () => undefined;
+  const logger = { info: noop, warn: noop, error: noop, debug: noop };
+  return { logger, default: logger };
+});
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  ApRelaySubscriptionService,
+  DEFAULT_RELAY_ACTOR_URLS,
+  parseLitePubRelayActorUrls,
+  parseRelayActorUrls,
+  resolveRelayActorUrls,
+} from "./ApRelaySubscriptionService.js";
+
+const RELAY = "https://relay.test/actor";
+const LOCAL = "https://pods.test/users/relay";
+
+function fakeRedis() {
+  const store = new Map<string, string>();
+  return {
+    store,
+    get: vi.fn(async (key: string) => store.get(key) ?? null),
+    set: vi.fn(async (key: string, value: string) => {
+      store.set(key, value);
+      return "OK";
+    }),
+  };
+}
+
+function makeService(redis = fakeRedis(), queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("1-0") }) {
+  const service = new ApRelaySubscriptionService(redis as any, queue as any, {
+    relayActorUrls: [RELAY],
+    localActorUri: LOCAL,
+    domain: "pods.test",
+  });
+  return { service, redis, queue };
+}
+
+function mockRelayActor() {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => new Response(JSON.stringify({ id: RELAY, type: "Application", inbox: "https://relay.test/inbox" }), {
+      status: 200,
+      headers: { "content-type": "application/activity+json" },
+    })),
+  );
+}
+
+function firstFollowActivity(queue: { enqueueOutboxIntent: { mock: { calls: unknown[][] } } }): string {
+  const intent = queue.enqueueOutboxIntent.mock.calls[0]?.[0] as { activity: string } | undefined;
+  if (!intent) throw new Error("no Follow was enqueued");
+  return intent.activity;
+}
+
+async function followOnce(service: ApRelaySubscriptionService) {
+  // runSubscriptionPass is private; start() runs it asynchronously.
+  await (service as any).runSubscriptionPass();
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("relay list resolution", () => {
+  it("uses the default relay set when unset or blank (Compose passes an empty string)", () => {
+    expect(resolveRelayActorUrls(undefined)).toHaveLength(DEFAULT_RELAY_ACTOR_URLS.length);
+    expect(resolveRelayActorUrls("")).toHaveLength(DEFAULT_RELAY_ACTOR_URLS.length);
+    expect(resolveRelayActorUrls("   ")).toHaveLength(DEFAULT_RELAY_ACTOR_URLS.length);
+  });
+
+  it("'none' is the explicit off switch", () => {
+    expect(resolveRelayActorUrls("none")).toEqual([]);
+    expect(parseRelayActorUrls("off")).toEqual([]);
+  });
+
+  it("an explicit list replaces the defaults", () => {
+    expect(resolveRelayActorUrls(`${RELAY}, http://insecure.test/actor`)).toEqual([RELAY]);
+  });
+});
+
+describe("relay acceptance tracking", () => {
+  it("records Accept of the Follow we sent and exposes the relay inbox as a target", async () => {
+    mockRelayActor();
+    const { service, queue } = makeService();
+    await followOnce(service);
+    expect(queue.enqueueOutboxIntent).toHaveBeenCalledTimes(1);
+    const follow = JSON.parse(firstFollowActivity(queue));
+
+    expect(await service.getAcceptedRelayTargets()).toEqual([]);
+    expect((await service.getRelayStatuses())[0]?.state).toBe("pending");
+
+    const handled = await service.handleRelayResponse(RELAY, { type: "Accept", actor: RELAY, object: follow });
+    expect(handled).toBe(true);
+    expect(await service.getAcceptedRelayTargets()).toEqual([
+      { relayActorUrl: RELAY, inboxUrl: "https://relay.test/inbox", deliveryUrl: "https://relay.test/inbox", targetDomain: "relay.test" },
+    ]);
+    expect((await service.getRelayStatuses())[0]?.state).toBe("accepted");
+  });
+
+  it("accepts an Accept that references our Follow by id only", async () => {
+    mockRelayActor();
+    const { service, queue } = makeService();
+    await followOnce(service);
+    const followId = JSON.parse(firstFollowActivity(queue)).id;
+    expect(await service.handleRelayResponse(RELAY, { type: "Accept", object: followId })).toBe(true);
+  });
+
+  it("ignores answers from anyone but the configured relay actor", async () => {
+    mockRelayActor();
+    const { service, queue } = makeService();
+    await followOnce(service);
+    const follow = JSON.parse(firstFollowActivity(queue));
+    expect(await service.handleRelayResponse("https://evil.test/actor", { type: "Accept", object: follow })).toBe(false);
+    expect(await service.getAcceptedRelayTargets()).toEqual([]);
+  });
+
+  it("ignores an Accept of a Follow we never sent", async () => {
+    mockRelayActor();
+    const { service } = makeService();
+    await followOnce(service);
+    const forged = { type: "Follow", id: "https://elsewhere.test/follows/1", actor: LOCAL, object: RELAY };
+    expect(await service.handleRelayResponse(RELAY, { type: "Accept", object: forged })).toBe(false);
+    expect(await service.handleRelayResponse(RELAY, { type: "Accept", object: "https://pods.test/relay-subscriptions/other" })).toBe(false);
+  });
+
+  it("a later Reject removes the relay from publish targets", async () => {
+    mockRelayActor();
+    const { service, queue } = makeService();
+    await followOnce(service);
+    const follow = JSON.parse(firstFollowActivity(queue));
+    await service.handleRelayResponse(RELAY, { type: "Accept", object: follow });
+    await new Promise((r) => setTimeout(r, 2));
+    await service.handleRelayResponse(RELAY, { type: "Reject", object: follow });
+    expect(await service.getAcceptedRelayTargets()).toEqual([]);
+    expect((await service.getRelayStatuses())[0]?.state).toBe("rejected");
+  });
+
+  it("a refresh Follow keeps an earlier acceptance", async () => {
+    mockRelayActor();
+    const redis = fakeRedis();
+    const { service, queue } = makeService(redis);
+    await followOnce(service);
+    const follow = JSON.parse(firstFollowActivity(queue));
+    await service.handleRelayResponse(RELAY, { type: "Accept", object: follow });
+    // Force the follow to look stale and run another pass.
+    const key = [...redis.store.keys()][0]!;
+    const state = JSON.parse(redis.store.get(key)!);
+    redis.store.set(key, JSON.stringify({ ...state, lastFollowAt: 1 }));
+    await followOnce(service);
+    expect(queue.enqueueOutboxIntent).toHaveBeenCalledTimes(2);
+    expect((await service.getRelayStatuses())[0]?.state).toBe("accepted");
+  });
+});
+
+describe("relay Follow dialect", () => {
+  it("follows the Mastodon way (object as:Public) by default", async () => {
+    mockRelayActor();
+    const { service, queue } = makeService();
+    await followOnce(service);
+    const follow = JSON.parse(firstFollowActivity(queue));
+    expect(follow.object).toBe("https://www.w3.org/ns/activitystreams#Public");
+    // Activity-Relay drops a Follow addressed to Public as a post to relay.
+    expect(follow.to).toBeUndefined();
+    expect(follow.cc).toBeUndefined();
+  });
+
+  it("follows the LitePub way (object = relay actor) for litepub: entries", async () => {
+    mockRelayActor();
+    const redis = fakeRedis();
+    const queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("1-0") };
+    const service = new ApRelaySubscriptionService(redis as any, queue as any, {
+      relayActorUrls: resolveRelayActorUrls(`litepub:${RELAY}`),
+      litePubRelayActorUrls: parseLitePubRelayActorUrls(`litepub:${RELAY}`),
+      localActorUri: LOCAL,
+      domain: "pods.test",
+    });
+    await followOnce(service);
+    const follow = JSON.parse(firstFollowActivity(queue));
+    expect(follow.object).toBe(RELAY);
+    expect(follow.to).toEqual([RELAY]);
+    expect(await service.handleRelayResponse(RELAY, { type: "Accept", object: follow })).toBe(true);
+  });
+});

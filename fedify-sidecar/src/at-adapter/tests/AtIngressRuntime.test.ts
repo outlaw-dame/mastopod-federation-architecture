@@ -103,6 +103,108 @@ describe("AtIngressRuntime", () => {
     await runtime.stop();
   });
 
+  it("runs with a commit policy that persists resolved offsets", async () => {
+    const consumer = createMockConsumer();
+    const runtime = new AtIngressRuntime({
+      config: {
+        brokers: ["localhost:9092"], clientId: "test", consumerGroupId: "test",
+        rawTopic: "at.firehose.raw.v1",
+        sources: [{ id: "configured", url: "wss://relay.example", sourceType: "relay" }],
+      },
+      firehoseConsumer: { start: vi.fn().mockResolvedValue(undefined), stop: vi.fn().mockResolvedValue(undefined) },
+      verifier: { handleRawEvent: vi.fn().mockResolvedValue(true) },
+      consumerFactory: () => consumer,
+    });
+    await runtime.start();
+    // Without an interval or threshold KafkaJS never commits from
+    // commitOffsetsIfNecessary() when autoCommit is false.
+    expect(consumer.run.mock.calls[0]?.[0]).toMatchObject({
+      autoCommit: false,
+      autoCommitInterval: expect.any(Number),
+      autoCommitThreshold: expect.any(Number),
+    });
+    await runtime.stop();
+  });
+
+  it("retries a frame the verifier could not handle in place, then moves on", async () => {
+    const consumer = createMockConsumer();
+    const verifier = {
+      handleRawEvent: vi.fn()
+        .mockResolvedValueOnce(false)
+        .mockRejectedValueOnce(new Error("redis down"))
+        .mockResolvedValue(true),
+    };
+    const sleeps: number[] = [];
+    const runtime = new AtIngressRuntime({
+      config: {
+        brokers: ["localhost:9092"], clientId: "test", consumerGroupId: "test",
+        rawTopic: "at.firehose.raw.v1",
+        sources: [{ id: "configured", url: "wss://relay.example", sourceType: "relay" }],
+      },
+      firehoseConsumer: { start: vi.fn().mockResolvedValue(undefined), stop: vi.fn().mockResolvedValue(undefined) },
+      verifier,
+      consumerFactory: () => consumer,
+      retryBaseDelayMs: 100,
+      retryMaxDelayMs: 1_000,
+      sleep: async (ms) => { sleeps.push(ms); },
+    });
+    await runtime.start();
+    const runConfig = consumer.run.mock.calls[0]?.[0] as { eachBatch: (payload: unknown) => Promise<void> };
+    const frame = (seq: number) => Buffer.from(JSON.stringify({
+      seq, source: "wss://relay.example", eventType: "#commit",
+      receivedAt: "2026-12-05T00:00:00Z", rawCborBase64: "AQID",
+    }));
+    const resolveOffset = vi.fn();
+    const heartbeat = vi.fn(async () => undefined);
+    await runConfig.eachBatch({
+      batch: { topic: "at.firehose.raw.v1", partition: 0, messages: [
+        { offset: "7", value: frame(7) },
+        { offset: "8", value: frame(8) },
+      ] },
+      resolveOffset, heartbeat, commitOffsetsIfNecessary: vi.fn(async () => undefined),
+      isRunning: () => true, isStale: () => false,
+    });
+    expect(verifier.handleRawEvent).toHaveBeenCalledTimes(4);
+    expect(resolveOffset.mock.calls.map((c) => c[0])).toEqual(["7", "8"]);
+    expect(sleeps).toHaveLength(2);
+    expect(sleeps[0]).toBeGreaterThanOrEqual(80);
+    expect(sleeps[0]).toBeLessThanOrEqual(100);
+    expect(sleeps[1]).toBeGreaterThanOrEqual(160);
+    expect(sleeps[1]).toBeLessThanOrEqual(200);
+    await runtime.stop();
+  });
+
+  it("stops retrying without resolving the offset when the consumer is stopping", async () => {
+    const consumer = createMockConsumer();
+    const verifier = { handleRawEvent: vi.fn().mockResolvedValue(false) };
+    let running = true;
+    const runtime = new AtIngressRuntime({
+      config: {
+        brokers: ["localhost:9092"], clientId: "test", consumerGroupId: "test",
+        rawTopic: "at.firehose.raw.v1",
+        sources: [{ id: "configured", url: "wss://relay.example", sourceType: "relay" }],
+      },
+      firehoseConsumer: { start: vi.fn().mockResolvedValue(undefined), stop: vi.fn().mockResolvedValue(undefined) },
+      verifier,
+      consumerFactory: () => consumer,
+      sleep: async () => { running = false; },
+    });
+    await runtime.start();
+    const runConfig = consumer.run.mock.calls[0]?.[0] as { eachBatch: (payload: unknown) => Promise<void> };
+    const resolveOffset = vi.fn();
+    await runConfig.eachBatch({
+      batch: { topic: "at.firehose.raw.v1", partition: 0, messages: [{ offset: "3", value: Buffer.from(JSON.stringify({
+        seq: 3, source: "wss://relay.example", eventType: "#commit",
+        receivedAt: "2026-12-05T00:00:00Z", rawCborBase64: "AQID",
+      })) }] },
+      resolveOffset, heartbeat: vi.fn(async () => undefined), commitOffsetsIfNecessary: vi.fn(async () => undefined),
+      isRunning: () => running, isStale: () => false,
+    });
+    expect(verifier.handleRawEvent).toHaveBeenCalledTimes(2);
+    expect(resolveOffset).not.toHaveBeenCalled();
+    await runtime.stop();
+  });
+
   it("returns verifier decisions for raw envelopes and drops malformed payloads safely", async () => {
     const verifier = {
       handleRawEvent: vi.fn().mockResolvedValue(false),

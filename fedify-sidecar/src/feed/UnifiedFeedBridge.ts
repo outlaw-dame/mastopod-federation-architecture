@@ -29,6 +29,7 @@
  * and both receive every message on the shared topics.
  */
 
+import { MANUAL_RESOLVE_COMMIT_POLICY } from "../streams/kafka-commit-policy.js";
 import { Kafka, logLevel, type Consumer, type EachBatchPayload } from "kafkajs";
 import { logger } from "../utils/logger.js";
 import type { DurableStreamSubscriptionService } from "./DurableStreamSubscriptionService.js";
@@ -180,7 +181,7 @@ export class UnifiedFeedBridge {
     await consumer.connect();
     await consumer.subscribe({ topic, fromBeginning: false });
     await consumer.run({
-      autoCommit: false,
+      ...MANUAL_RESOLVE_COMMIT_POLICY,
       eachBatchAutoResolve: false,
       eachBatch: (payload) => this.processBatch(payload, topic, handler),
     });

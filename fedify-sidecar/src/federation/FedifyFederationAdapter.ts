@@ -55,9 +55,11 @@ import {
 import {
   Activity,
   CryptographicKey,
+  Endpoints,
   Person,
   Service,
 } from "@fedify/fedify/vocab";
+import { resolvePublicStorageEndpoint } from "./public-storage-endpoint.js";
 import type { SidecarLocalSigningService } from "../signing/SidecarLocalSigningService.js";
 import { isIP } from "node:net";
 import { isUnsafeActivityPubTargetError, secureActivityPubRequest } from "../security/activitypub-egress-policy.js";
@@ -88,6 +90,13 @@ export interface FedifyAdapterConfig {
   activityPodsUrl: string;
   /** Bearer token for ActivityPods internal API calls. */
   activityPodsToken: string;
+  /**
+   * Public https URL of pod storage for FEP-e3e9 actor documents
+   * (ACTIVITYPODS_PUBLIC_URL). Without it, activityPodsUrl is published only
+   * when it is itself a public https URL; a private backend address is never
+   * published.
+   */
+  storagePublicUrl?: string;
   /**
    * Queue callback for verified inbound ActivityPub deliveries. When present,
    * Fedify becomes the primary inbox verifier/router and hands trusted
@@ -182,6 +191,8 @@ interface SidecarContext {
   domain: string;
   activityPodsUrl: string;
   activityPodsToken: string;
+  /** Storage endpoint safe to publish on actor documents, or null. */
+  publicStorageEndpoint: string | null;
   remoteIp: string;
   enqueueVerifiedInbox?: (delivery: VerifiedInboxDelivery) => Promise<{ envelopeId: string } | void>;
 }
@@ -411,6 +422,7 @@ export class FedifyFederationAdapter implements FederationRuntimeAdapter {
   private readonly outboundRuntimeConfig: FedifyOutboundRuntimeConfig;
   private readonly localSigningService: SidecarLocalSigningService | undefined;
   private readonly sidecarServiceActors: Set<string>;
+  private readonly publicStorageEndpoint: string | null;
   private readonly followersSyncSender: FollowersSyncHeaderBuilder | null;
 
   constructor(
@@ -422,6 +434,7 @@ export class FedifyFederationAdapter implements FederationRuntimeAdapter {
     this.outboundRuntimeConfig = resolveOutboundRuntimeConfig(config);
     this.localSigningService = config.localSigningService;
     this.sidecarServiceActors = new Set(config.sidecarServiceActors ?? ["relay"]);
+    this.publicStorageEndpoint = resolvePublicStorageEndpoint(config.activityPodsUrl, config.storagePublicUrl);
     this.followersSyncSender = createFedifyFollowersSyncSender(kv, {
       domain: config.domain,
       activityPodsUrl: config.activityPodsUrl,
@@ -450,11 +463,17 @@ export class FedifyFederationAdapter implements FederationRuntimeAdapter {
    * Build the context object passed to every Fedify handler.
    * Call this from the HTTP middleware layer.
    */
+  /** True for actors the sidecar itself owns (the relay actor), not pods. */
+  isSidecarServiceActorIdentifier(identifier: string): boolean {
+    return this.sidecarServiceActors.has(identifier);
+  }
+
   buildContext(request?: { ip?: string }): SidecarContext {
     return {
       domain: this.config.domain,
       activityPodsUrl: this.config.activityPodsUrl,
       activityPodsToken: this.config.activityPodsToken,
+      publicStorageEndpoint: this.publicStorageEndpoint,
       remoteIp: request?.ip ?? "unknown",
       enqueueVerifiedInbox: this.config.enqueueVerifiedInbox,
     };
@@ -839,6 +858,14 @@ ${responseBody}`,
               preferredUsername: identifier,
               inbox: new URL(`https://${ctx.data.domain}/users/${identifier}/inbox`),
               outbox: new URL(`https://${ctx.data.domain}/users/${identifier}/outbox`),
+              // Mastodon-dialect relays (Activity-Relay, pub-relay) register a
+              // subscriber by its endpoints.sharedInbox and deliver there; with
+              // none advertised they have nowhere to send relayed posts. Point
+              // it at this actor's own inbox so relay traffic stays on the
+              // sidecar-owned path.
+              endpoints: new Endpoints({
+                sharedInbox: new URL(`https://${ctx.data.domain}/users/${identifier}/inbox`),
+              }),
               // followers/following are user-social constructs not meaningful for
               // sidecar service actors (relay, provider). Omitting them prevents
               // advertising collection endpoints that contain no real data.

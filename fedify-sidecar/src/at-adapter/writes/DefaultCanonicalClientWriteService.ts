@@ -40,6 +40,7 @@ import type {
 } from '../events/AtRepoEvents.js';
 import type { AtProjectionWorker } from '../projection/AtProjectionWorker.js';
 import type { AtBlockRecordObserver } from '../blocks/AtBlockRelationService.js';
+import type { AtLocalFollowObserver } from '../ingress/AtIngressRelevancePolicy.js';
 import { isValidDid } from '../identity/HandleResolutionReader.js';
 import { isListUri } from '../blocks/AtBlockListUris.js';
 import type { IdentityBindingRepository } from '../../core-domain/identity/IdentityBindingRepository.js';
@@ -93,6 +94,8 @@ export interface DefaultCanonicalClientWriteServiceDeps {
   postMediaStore?: BridgePostMediaStore;
   /** Told about every block record written to or deleted from a local repo. */
   blockObserver?: AtBlockRecordObserver;
+  /** Keeps the external relay intake's followed-repo allowlist current. */
+  followObserver?: AtLocalFollowObserver;
 }
 
 // ---------------------------------------------------------------------------
@@ -107,6 +110,7 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
   private readonly profileMediaStore?: BridgeProfileMediaStore;
   private readonly postMediaStore?: BridgePostMediaStore;
   private readonly blockObserver?: AtBlockRecordObserver;
+  private readonly followObserver?: AtLocalFollowObserver;
 
   constructor(deps: DefaultCanonicalClientWriteServiceDeps) {
     this.worker      = deps.projectionWorker;
@@ -116,6 +120,7 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
     this.profileMediaStore = deps.profileMediaStore;
     this.postMediaStore = deps.postMediaStore;
     this.blockObserver = deps.blockObserver;
+    this.followObserver = deps.followObserver;
   }
 
   async applyClientMutation(
@@ -360,6 +365,7 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
     };
 
     await this.worker.onFollowCreated(event);
+    await this._observeFollow({ action: 'create', followRefId: canonicalRefId, subjectDid });
     return canonicalRefId;
   }
 
@@ -520,6 +526,18 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
         rkey: alias.rkey,
         record: null,
       });
+    }
+  }
+
+  /** The follow observer never fails the write. */
+  private async _observeFollow(
+    observation: Parameters<AtLocalFollowObserver['observeLocalFollow']>[0],
+  ): Promise<void> {
+    if (!this.followObserver) return;
+    try {
+      await this.followObserver.observeLocalFollow(observation);
+    } catch {
+      // The observer logs its own failures; the record is written either way.
     }
   }
 
@@ -695,6 +713,9 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
 
     switch (kind) {
       case 'follow': {
+        const followAlias = this.followObserver
+          ? await this.aliasStore.getByCanonicalRefId(canonicalRefId).catch(() => null)
+          : null;
         const event: CoreFollowDeletedV1 = {
           canonicalFollowId:    canonicalRefId,
           followerCanonicalId:  mutation.canonicalAccountId,
@@ -705,6 +726,11 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
           emittedAt:            now,
         };
         await this.worker.onFollowDeleted(event);
+        await this._observeFollow({
+          action: 'delete',
+          followRefId: canonicalRefId,
+          subjectDid: followAlias?.subjectDid ?? null,
+        });
         break;
       }
       case 'like': {

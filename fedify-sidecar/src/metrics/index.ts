@@ -281,6 +281,13 @@ export const inboundActivityPubActivities = new Counter({
   registers: [registry],
 });
 
+export const apRelayHydration = new Counter({
+  name: "fedify_ap_relay_hydration_total",
+  help: "Relay Announce{object: URL} hydration attempts by outcome (hydrated, skipped, rejected, error) and reason",
+  labelNames: ["outcome", "reason"] as const,
+  registers: [registry],
+});
+
 // ============================================================================
 // Outbound Webhook Metrics
 // ============================================================================
@@ -328,6 +335,13 @@ export const protocolBridgeProjectionOutcomes = new Counter({
   name: "fedify_protocol_bridge_projection_outcomes_total",
   help: "Protocol bridge projection outcomes by direction, outcome, and reason",
   labelNames: ["direction", "outcome", "reason"] as const,
+  registers: [registry],
+});
+
+export const atIngressRelevanceDecisions = new Counter({
+  name: "fedify_at_ingress_relevance_decisions_total",
+  help: "External ATProto relay frames by relevance decision, before any CAR, signature or DID work",
+  labelNames: ["relevant", "scope", "reason"] as const,
   registers: [registry],
 });
 
@@ -577,6 +591,7 @@ export const metrics = {
   inboundSignatureFailures,
   inboundLatency,
   inboundActivityPubActivities,
+  apRelayHydration,
 
   // Outbound webhook
   outboundWebhookRequestsTotal,
@@ -590,6 +605,7 @@ export const metrics = {
 
   // AP relay
   apRelaySubscriptionAttempts,
+  atIngressRelevanceDecisions,
 
   // Origin reconciliation
   originReconciliationJobsTotal,

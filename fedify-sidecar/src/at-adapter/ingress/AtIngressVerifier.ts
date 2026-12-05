@@ -25,16 +25,22 @@
  */
 
 import {
+  AtAccountStatus,
   AtFirehoseRawEnvelope,
   AtIngressEvent,
   AtVerifyFailedEvent,
 } from './AtIngressEvents.js';
 import { AtFirehoseDecoder, FirehoseDecodeError } from './AtFirehoseDecoder.js';
+import { metrics } from '../../metrics/index.js';
 import { AtIngressEventClassifier } from './AtIngressEventClassifier.js';
 import { AtIngressAuditPublisher } from './AtIngressAuditPublisher.js';
 import { EventPublisher } from '../../core-domain/events/CoreIdentityEvents.js';
 import type { SpamEvaluator } from '../../mrf/SpamEvaluator.js';
 import { buildEnvelopeFromAT } from '../../mrf/MRFActivityEnvelope.js';
+import type {
+  AtIngressRelevanceDecision,
+  AtIngressRelevancePolicy,
+} from './AtIngressRelevancePolicy.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -59,8 +65,17 @@ export interface AtIngressVerifier {
 // Dependencies (Mocked for Phase 5.5 boundary)
 // ---------------------------------------------------------------------------
 
+export interface AtCommitVerifyOptions {
+  /**
+   * Whether a verified repo head may be stored for continuity checks. False
+   * for repos the relevance policy only admits for single interaction
+   * records, so remote heads are not kept for every repo seen.
+   */
+  persistHead?: boolean;
+}
+
 export interface AtCommitVerifier {
-  verifyCommit(body: any): Promise<{
+  verifyCommit(body: any, options?: AtCommitVerifyOptions): Promise<{
     isValid: boolean;
     requiresSync?: boolean;
     failureReason?: AtVerifyFailedEvent["reason"];
@@ -121,6 +136,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     private readonly syncRebuilder: AtSyncRebuilder,
     private readonly spamEvaluator?: SpamEvaluator,
     private readonly commitObserver?: AtVerifiedCommitObserver,
+    private readonly relevancePolicy?: AtIngressRelevancePolicy,
   ) {}
 
   async handleRawEvent(envelope: AtFirehoseRawEnvelope): Promise<boolean> {
@@ -149,22 +165,34 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
       // 3. Extract DID (header takes precedence over body)
       const did = header.did ?? body?.did ?? body?.repo ?? envelope.did;
 
-      // 4. Filter by relevance (Phase 5.5A/B)
+      // 5. Route to specific verifier based on event type
+      const eventType = header.t || envelope.eventType;
+
+      // 4. Filter by relevance before any CAR, signature or DID work.
+      let decision: AtIngressRelevanceDecision = { relevant: true, scope: 'all', reason: 'no_policy' };
       if (did) {
-        const isRelevant = await this.classifier.isRelevantDid(did);
-        if (!isRelevant) {
+        if (this.relevancePolicy) {
+          decision = await this.relevancePolicy.classifyFrame({ eventType, did, body });
+        } else {
+          decision = (await this.classifier.isRelevantDid(did))
+            ? decision
+            : { relevant: false, scope: 'interaction', reason: 'classifier' };
+        }
+        metrics.atIngressRelevanceDecisions.inc({
+          relevant: decision.relevant ? 'true' : 'false',
+          scope: decision.scope,
+          reason: decision.reason,
+        });
+        if (!decision.relevant) {
           // Irrelevant DIDs are silently dropped, not logged as failures.
           await this.classifier.markProcessed(envelope.source, envelope.seq);
           return true;
         }
       }
 
-      // 5. Route to specific verifier based on event type
-      const eventType = header.t || envelope.eventType;
-
       switch (eventType) {
         case '#commit':
-          await this.handleCommit(envelope, did, body);
+          await this.handleCommit(envelope, did, body, decision);
           break;
         case '#identity':
           await this.handleIdentity(envelope, did);
@@ -173,7 +201,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           await this.handleAccount(envelope, did, body);
           break;
         case '#sync':
-          await this.handleSync(envelope, did);
+          if (decision.scope !== 'interaction') await this.handleSync(envelope, did);
           break;
         case '#info':
           // Control frames are silently ignored.
@@ -188,6 +216,26 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
       return true;
 
     } catch (err) {
+      if (isPoisonError(err)) {
+        // A deterministic failure (an unserialisable value, a malformed
+        // structure) fails the same way on every retry. Retrying it would
+        // stall every frame behind it on the partition, so record it on
+        // at.verify-failed.v1 and move on. Only a failure to record it is
+        // retried.
+        console.error(`[AtIngressVerifier] Dropping poison frame seq ${envelope.seq}:`, err);
+        try {
+          await this.publishFailure(envelope, 'processing_failed', {
+            error: err instanceof Error ? err.message.slice(0, 512) : String(err).slice(0, 512),
+            ...(typeof (err as { code?: unknown }).code === 'string'
+              ? { code: (err as { code: string }).code }
+              : {}),
+          });
+          return true;
+        } catch (publishErr) {
+          console.error(`[AtIngressVerifier] Could not record poison frame seq ${envelope.seq}:`, publishErr);
+          return false;
+        }
+      }
       console.error(`[AtIngressVerifier] Unhandled error processing seq ${envelope.seq}:`, err);
       // Return false to indicate the message should be retried by the consumer group.
       return false;
@@ -198,14 +246,25 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
   // Event Handlers
   // -------------------------------------------------------------------------
 
-  private async handleCommit(envelope: AtFirehoseRawEnvelope, did: string | null, body: any): Promise<void> {
+  private async handleCommit(
+    envelope: AtFirehoseRawEnvelope,
+    did: string | null,
+    body: any,
+    decision: AtIngressRelevanceDecision,
+  ): Promise<void> {
     if (!did) {
       await this.publishFailure(envelope, 'decode_failed', { reason: 'missing DID in commit' });
       return;
     }
 
-    // Perform cryptographic and structural verification
-    const result = await this.commitVerifier.verifyCommit(body);
+    const interactionOnly = decision.scope === 'interaction';
+
+    // Perform cryptographic and structural verification. Repo heads are kept
+    // only for repos admitted as a whole, never for one-off interactions.
+    const result = await this.commitVerifier.verifyCommit(
+      body,
+      interactionOnly ? { persistHead: false } : undefined,
+    );
 
     if (!result.isValid) {
       await this.publishFailure(
@@ -217,6 +276,8 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     }
 
     if (result.requiresSync) {
+      // A full repo rebuild is only worth it for repos admitted as a whole.
+      if (interactionOnly) return;
       const syncResult = await this.syncRebuilder.rebuildRepo(did, {
         source: envelope.source,
       });
@@ -231,7 +292,11 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
 
     // Emit a trusted event for each operation in the commit
     if (result.ops) {
-      for (const op of result.ops) {
+      const ops = this.relevancePolicy && interactionOnly
+        ? await this.relevancePolicy.filterVerifiedOps(did, decision, result.ops)
+        : result.ops;
+      let publishedInteraction = false;
+      for (const op of ops) {
         // Spam evaluation: only check post creates — deletes/updates are benign.
         if (
           this.spamEvaluator &&
@@ -281,6 +346,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
         };
 
         await this.eventPublisher.publish(INGRESS_TOPIC, ingressEvent as any);
+        if (interactionOnly) publishedInteraction = true;
 
         if (this.commitObserver) {
           try {
@@ -294,6 +360,15 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           } catch (err) {
             console.warn(`[AtIngressVerifier] Commit observer failed for ${did}/${op.collection}/${op.rkey}:`, err);
           }
+        }
+      }
+      if (publishedInteraction && this.relevancePolicy) {
+        try {
+          await this.relevancePolicy.noteInteractionPublished(did);
+        } catch (err) {
+          // Best effort: only later deletes from this repo depend on it, and
+          // the trusted events are already published.
+          console.warn(`[AtIngressVerifier] Interaction marker failed for ${did}:`, err);
         }
       }
     }
@@ -320,7 +395,8 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
       verifiedAt: new Date().toISOString(),
       source: envelope.source,
       identity: {
-        handle: result.handle,
+        // A DID document need not claim a handle; leave the field out then.
+        ...(typeof result.handle === 'string' ? { handle: result.handle } : {}),
         didDocument: result.didDocument,
       },
     };
@@ -335,7 +411,10 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     }
 
     const active = body.active === true;
-    const status = body.status;
+    // The firehose omits status for active accounts, and the lexicon lets
+    // relays add new values. Carry a short string through and leave the
+    // field out otherwise: the event publisher refuses undefined values.
+    const status = normaliseAccountStatus(body.status);
 
     const ingressEvent: AtIngressEvent = {
       seq: envelope.seq,
@@ -345,7 +424,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
       source: envelope.source,
       account: {
         active,
-        status,
+        ...(status ? { status } : {}),
       },
     };
 
@@ -390,4 +469,23 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
 
     await this.auditPublisher.publishVerifyFailed(failureEvent);
   }
+}
+
+const ACCOUNT_STATUS_PATTERN = /^[a-z][a-zA-Z0-9]{0,63}$/;
+
+function normaliseAccountStatus(value: unknown): AtAccountStatus | undefined {
+  return typeof value === 'string' && ACCOUNT_STATUS_PATTERN.test(value)
+    ? (value as AtAccountStatus)
+    : undefined;
+}
+
+/**
+ * True for errors that will repeat on every retry of the same frame: errors
+ * that say so (`transient === false`, like SafeJsonError) and JavaScript
+ * range and syntax errors. Network and storage errors are left to retry.
+ */
+export function isPoisonError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  if ((err as { transient?: unknown }).transient === false) return true;
+  return err instanceof RangeError || err instanceof SyntaxError;
 }

@@ -24,7 +24,8 @@ import {
   InboundEnvelopeVerification,
   backoffMs,
 } from "../queue/sidecar-redis-queue.js";
-import { RedPandaProducer } from "../streams/redpanda-producer.js";
+import { RedPandaProducer, type ActivityEventMeta } from "../streams/redpanda-producer.js";
+import type { RelayAnnounceHydrator, RelayObjectScreenInput } from "./RelayAnnounceHydrator.js";
 import {
   FederationRuntimeAdapter,
   NoopFederationRuntimeAdapter,
@@ -79,6 +80,12 @@ export interface InboundWorkerConfig {
    * ActivityPods (which has no record of these actors).
    */
   sidecarActorPaths?: Set<string>;
+  /**
+   * Records a relay's Accept/Reject of our relay Follow. Invoked for
+   * activities delivered to a sidecar service-actor inbox. Returns true when
+   * the activity was recognised as such an answer.
+   */
+  relayResponseHandler?: (actorUri: string, activity: Record<string, unknown>) => Promise<boolean>;
   /**
    * FEP-8fcf followers sync service.  When present, inbound activities with a
    * Collection-Synchronization header will trigger async digest comparison and
@@ -173,6 +180,20 @@ export interface InboundWorkerConfig {
   apRemoteWebhookUrl?: string;
   /** Shared secret sent as X-Bridge-Secret header on AP webhook calls. */
   apRemoteWebhookSecret?: string;
+  /**
+   * Relay Announce hydration. LitePub-style relays deliver
+   * Announce{object: "<URL>"}; when this is set, such an Announce arriving at a
+   * sidecar service-actor inbox (or from a subscribed relay actor) has its
+   * object fetched from origin, verified and policy-screened, and the hydrated
+   * Announce (object inlined, meta.relayHydration set) is what reaches Stream2.
+   * Wired by default; AP_RELAY_HYDRATION=false leaves it unset.
+   */
+  relayAnnounceHydrator?: Pick<RelayAnnounceHydrator, "hydrate">;
+  /**
+   * Remote relay actor URIs this sidecar subscribes to (AP_RELAY_ACTOR_URLS).
+   * Their Announces are hydrated whichever local inbox they reach.
+   */
+  relayActorUris?: ReadonlySet<string>;
   /**
    * Durable Redis-based idempotency guard.
    * When present, each inbound activity ID is claimed atomically in Redis
@@ -1394,14 +1415,26 @@ export class InboundWorker {
         ? countActivityRecipients(activity, this.config.domain)
         : { total: 0, local: 0 };
 
-      // Step 4.1: Detect sidecar-managed actors by actor URI path.
-      // Sidecar actors (e.g. /users/relay) take the Stream2 fast-path regardless
-      // of whether they are on the local domain; ActivityPods never manages them.
+      // Step 4.1: Detect sidecar-managed actors by actor URI.
+      // Sidecar actors (e.g. https://<domain>/users/relay) take the Stream2
+      // fast-path; ActivityPods never manages them. Only OUR origin counts:
+      // a remote account that merely lives at /users/relay or /users/provider
+      // on another server is an ordinary remote actor and must still reach
+      // the local recipients it addressed. Without a configured domain we
+      // cannot tell, so we fail safe and forward normally.
       const isSidecarActor = (() => {
         if (!this.config.sidecarActorPaths) return false;
+        const localDomain = typeof this.config.domain === "string"
+          ? this.config.domain.trim().toLowerCase()
+          : "";
+        if (localDomain.length === 0) return false;
         try {
-          const actorPath = new URL(verifiedActorUri).pathname;
-          return this.config.sidecarActorPaths.has(actorPath);
+          const actorUrl = new URL(verifiedActorUri);
+          if (actorUrl.protocol !== "https:") return false;
+          if (actorUrl.host.toLowerCase() !== localDomain && actorUrl.hostname.toLowerCase() !== localDomain) {
+            return false;
+          }
+          return this.config.sidecarActorPaths.has(actorUrl.pathname);
         } catch {
           return false;
         }
@@ -1506,16 +1539,38 @@ export class InboundWorker {
         const pathWithoutInbox = envelope.path.replace(/\/inbox$/, "");
         if (this.config.sidecarActorPaths.has(pathWithoutInbox)) {
           metrics.inboundActivityPubActivities.inc({ stage: "sidecar_actor", activity_type: activityType });
+          if (
+            this.config.relayResponseHandler &&
+            (activityType === "Accept" || activityType === "Reject")
+          ) {
+            try {
+              const handled = await this.config.relayResponseHandler(verifiedActorUri, activity);
+              if (handled) {
+                metrics.inboundActivityPubActivities.inc({ stage: "relay_response", activity_type: activityType });
+              }
+            } catch (err: any) {
+              logger.warn("Failed to record relay response", {
+                envelopeId: envelope.envelopeId,
+                error: err?.message ?? String(err),
+              });
+            }
+          }
           await this.queue.ack("inbound", messageId);
           const runProviderEffects = await shouldRunProviderEffects();
-          if (isPublic && runProviderEffects) {
+          // Relay Announce{object: URL}: publish the verified, hydrated
+          // Announce instead of the content-less original (the message is
+          // already acked, so a failed fetch costs nothing but this event).
+          const relayHydrated = runProviderEffects
+            ? await this.hydrateRelayAnnounce(activity, verifiedActorUri, envelope)
+            : null;
+          if ((isPublic || relayHydrated) && runProviderEffects) {
             try {
               await this.redpanda.publishToStream2({
-                activity,
+                activity: relayHydrated?.activity ?? activity,
                 actorUri: verifiedActorUri,
                 receivedAt: envelope.receivedAt,
                 path: envelope.path,
-                meta: searchEventMeta,
+                meta: relayHydrated?.meta ?? searchEventMeta,
                 delivery: {
                   forwarding: "bypassed",
                   recipientCount: recipientCounts.total,
@@ -1623,15 +1678,20 @@ export class InboundWorker {
 
       // Steps 6-6.9 are provider-wide: once per activity, however many local inboxes receive it.
       if (await shouldRunProviderEffects()) {
+        // Step 5.9: a subscribed relay actor may deliver to a shared or user
+        // inbox rather than the relay actor's own; hydrate its Announces too.
+        const relayHydrated = this.isSubscribedRelayActor(verifiedActorUri)
+          ? await this.hydrateRelayAnnounce(activity, verifiedActorUri, envelope)
+          : null;
         // Step 6: Publish public activities to Stream2 (remote actors only).
-        if (isPublic) {
+        if (isPublic || relayHydrated) {
           try {
             await this.redpanda.publishToStream2({
-              activity,
+              activity: relayHydrated?.activity ?? activity,
               actorUri: verifiedActorUri,
               receivedAt: envelope.receivedAt,
               path: envelope.path,
-              meta: searchEventMeta,
+              meta: relayHydrated?.meta ?? searchEventMeta,
               delivery: {
                 forwarding: "attempted",
                 recipientCount: recipientCounts.total,
@@ -1851,6 +1911,15 @@ export class InboundWorker {
       return null;
     }
 
+    if (activityActorUri !== verifiedActorUri && this.isSubscribedRelayActor(verifiedActorUri)) {
+      // A Mastodon-style relay forwards other servers' activities under its
+      // own HTTP signature. The relay's word is not the author's, so the
+      // content is taken only by fetching it from its origin (Step 5.9's
+      // hydration path); the forwarded copy itself is never trusted.
+      await this.handleRelayForwardedActivity(messageId, envelope, activity, verifiedActorUri, activityActorUri);
+      return null;
+    }
+
     if (activityActorUri !== verifiedActorUri) {
       metrics.inboundActivityPubActivities.inc({ stage: "rejected", activity_type: activityType });
       await this.queue.moveToDlq(
@@ -2032,6 +2101,185 @@ export class InboundWorker {
     }
 
     return record;
+  }
+
+  /**
+   * A subscribed relay passed on someone else's public Create. Fetch the
+   * object from its origin, screen it as a relay Announce would be, and
+   * publish it to Stream2. Anything else a relay passes on (Update, Delete,
+   * Announce from others) is acknowledged and dropped: without the author's
+   * own signature it proves nothing, and the origin is the authority.
+   */
+  private async handleRelayForwardedActivity(
+    messageId: string,
+    envelope: InboundEnvelope,
+    activity: any,
+    relayActorUri: string,
+    authorUri: string,
+  ): Promise<void> {
+    const activityType = this.normalizeActivityType(activity?.type);
+    const rawObject = activity?.object;
+    const objectId = typeof rawObject === "string"
+      ? rawObject
+      : typeof rawObject?.id === "string" ? rawObject.id : null;
+
+    let hydrated: { activity: Record<string, unknown>; meta: ActivityEventMeta } | null = null;
+    if (activityType === "Create" && objectId) {
+      hydrated = await this.hydrateRelayAnnounce(
+        { type: "Announce", actor: relayActorUri, object: objectId },
+        relayActorUri,
+        envelope,
+      );
+    }
+
+    if (hydrated) {
+      try {
+        await this.redpanda.publishToStream2({
+          activity: hydrated.activity,
+          actorUri: relayActorUri,
+          receivedAt: envelope.receivedAt,
+          path: envelope.path,
+          meta: hydrated.meta,
+          delivery: { forwarding: "attempted", recipientCount: 0, localRecipientCount: 0 },
+        });
+        metrics.inboundActivityPubActivities.inc({ stage: "processed", activity_type: activityType });
+      } catch (err: any) {
+        logger.error("Failed to publish relay-forwarded post to Stream2", {
+          envelopeId: envelope.envelopeId,
+          error: err?.message ?? String(err),
+        });
+      }
+    } else {
+      metrics.inboundActivityPubActivities.inc({ stage: "skipped", activity_type: activityType });
+    }
+
+    await this.queue.ack("inbound", messageId);
+    logger.info("Relay-forwarded activity handled", {
+      envelopeId: envelope.envelopeId,
+      relayActorUri,
+      authorUri,
+      activityType,
+      objectId,
+      outcome: hydrated ? "hydrated" : "dropped",
+    });
+  }
+
+  private isSubscribedRelayActor(actorUri: string): boolean {
+    const relays = this.config.relayActorUris;
+    if (!relays || relays.size === 0) return false;
+    if (relays.has(actorUri)) return true;
+    try {
+      return relays.has(new URL(actorUri).href);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Hydrate a relay's Announce{object: URL}. Never throws: any failure is
+   * counted and logged and the caller falls back to the original activity.
+   * Returns null when nothing was hydrated.
+   */
+  private async hydrateRelayAnnounce(
+    activity: any,
+    relayActorUri: string,
+    envelope: InboundEnvelope,
+  ): Promise<{ activity: Record<string, unknown>; meta: ActivityEventMeta } | null> {
+    const hydrator = this.config.relayAnnounceHydrator;
+    if (!hydrator || activity?.type !== "Announce" || typeof activity?.object !== "string") return null;
+
+    try {
+      const outcome = await hydrator.hydrate(activity as Record<string, unknown>, (input) =>
+        this.screenRelayHydratedObject(input, envelope),
+      );
+      if (outcome.status !== "hydrated") {
+        metrics.apRelayHydration.inc({ outcome: outcome.status, reason: outcome.reason });
+        const details = {
+          envelopeId: envelope.envelopeId,
+          relayActorUri,
+          objectId: activity.object,
+          outcome: outcome.status,
+          reason: outcome.reason,
+          ...(outcome.status === "rejected" && outcome.detail ? { detail: outcome.detail } : {}),
+        };
+        if (outcome.status === "rejected") logger.info("Relay Announce not hydrated", details);
+        else logger.debug("Relay Announce not hydrated", details);
+        return null;
+      }
+
+      const baseMeta = await this.buildPublicSearchEventMeta(outcome.object, outcome.authorUri).catch(() => undefined);
+      const meta: ActivityEventMeta = {
+        ...(baseMeta ?? { isPublicActivity: true, visibility: "public" as const }),
+        relayHydration: {
+          relayActorUri,
+          objectId: outcome.objectId,
+          authorUri: outcome.authorUri,
+          hydratedAt: Date.now(),
+        },
+      };
+      metrics.apRelayHydration.inc({ outcome: "hydrated", reason: "ok" });
+      logger.debug("Relay Announce hydrated", {
+        envelopeId: envelope.envelopeId,
+        relayActorUri,
+        objectId: outcome.objectId,
+        authorUri: outcome.authorUri,
+      });
+      return { activity: outcome.activity, meta };
+    } catch (err: any) {
+      metrics.apRelayHydration.inc({ outcome: "error", reason: "exception" });
+      logger.warn("Relay Announce hydration failed (non-fatal)", {
+        envelopeId: envelope.envelopeId,
+        relayActorUri,
+        error: err?.message ?? String(err),
+      });
+      return null;
+    }
+  }
+
+  /**
+   * The relay's Announce already passed Steps 3.5b-3.62 as the relay actor.
+   * The object it points at is someone else's, so the same domain-block,
+   * MRF subject-policy and spam checks run again for that author before the
+   * content may enter a downstream public stream.
+   */
+  private async screenRelayHydratedObject(
+    input: RelayObjectScreenInput,
+    envelope: InboundEnvelope,
+  ): Promise<string | null> {
+    if (await this.queue.isDomainBlocked(input.authorHost)) return "domain-blocked";
+
+    const subjectDecision = await evaluateActivityPubSubjectPolicy(
+      this.config.getMrfAdminStore?.() ?? null,
+      {
+        activityId: input.objectId,
+        actorUri: input.authorUri,
+        originHost: input.authorHost,
+        visibility: "public",
+      },
+      { requestId: envelope.envelopeId },
+    );
+    if (subjectDecision && (subjectDecision.appliedAction === "filter" || subjectDecision.appliedAction === "reject")) {
+      return "subject-policy";
+    }
+
+    if (this.config.spamEvaluator) {
+      const actorDocument = await this.fetchActorDocument(input.authorUri).catch(() => null);
+      const spamDecision = await this.config.spamEvaluator.evaluateAp({
+        activityId: input.objectId,
+        actorUri: input.authorUri,
+        actorDocument,
+        // Evaluation-only view of the object as its author's post; this is
+        // never published (Stream2 gets the relay's Announce).
+        activity: { type: "Create", id: input.objectId, actor: input.authorUri, object: input.object },
+        originHost: input.authorHost,
+        visibility: "public",
+        requestId: envelope.envelopeId,
+      });
+      if (spamDecision && (spamDecision.appliedAction === "filter" || spamDecision.appliedAction === "reject")) {
+        return "spam";
+      }
+    }
+    return null;
   }
 
   private async buildPublicSearchEventMeta(

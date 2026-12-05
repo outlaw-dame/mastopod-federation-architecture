@@ -47,6 +47,24 @@ export interface ActivityEventMeta {
   searchConsent?: PublicSearchConsentSignal;
   /** Hashtags extracted from the object content — pre-parsed to avoid re-HTML-parsing downstream. */
   hashtags?: string[];
+  /**
+   * Set only by the Tier 2 inbound worker when it dereferenced a relay's
+   * Announce{object: URL} from the object's origin and verified it (same
+   * origin id/author, public, policy-screened). Downstream consumers may
+   * treat the inline object as authentic only when this is present.
+   */
+  relayHydration?: RelayHydrationMeta;
+}
+
+export interface RelayHydrationMeta {
+  /** The relay actor that delivered the Announce. */
+  relayActorUri: string;
+  /** The announced object's id (== the URL fetched). */
+  objectId: string;
+  /** The object's verified author (attributedTo, same origin as objectId). */
+  authorUri: string;
+  /** Epoch ms when the object was fetched. */
+  hydratedAt: number;
 }
 
 /**

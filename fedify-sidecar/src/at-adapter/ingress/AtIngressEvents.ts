@@ -153,7 +153,7 @@ export interface AtIngressEvent {
      * Reason for inactivity when active === false.
      * Semantics are defined by the ATProto sync spec.
      */
-    status?: 'takendown' | 'suspended' | 'deleted' | 'deactivated';
+    status?: AtAccountStatus;
   };
 }
 
@@ -168,6 +168,19 @@ export interface AtIngressEvent {
  * This topic makes failures observable and replayable without polluting the
  * trusted at.ingress.v1 stream.
  */
+/**
+ * Account status from com.atproto.sync.subscribeRepos#account. The lexicon
+ * lists known values but leaves the set open, so other short strings pass.
+ */
+export type AtAccountStatus =
+  | 'takendown'
+  | 'suspended'
+  | 'deleted'
+  | 'deactivated'
+  | 'desynchronized'
+  | 'throttled'
+  | (string & {});
+
 export interface AtVerifyFailedEvent {
   /** ATProto firehose sequence number of the failing frame. */
   seq: number;
@@ -197,7 +210,8 @@ export interface AtVerifyFailedEvent {
     | 'handle_validation_failed'
     | 'account_reconciliation_failed'
     | 'sync_rebuild_failed'
-    | 'dedupe_rejected';
+    | 'dedupe_rejected'
+    | 'processing_failed';
 
   /** Optional structured details for debugging. */
   details?: Record<string, unknown>;

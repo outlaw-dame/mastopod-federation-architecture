@@ -20,6 +20,7 @@ import { isRedisStreamCapacityError, REDIS_STREAM_RETRY_AFTER_SECONDS } from "./
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { Redis } from "ioredis";
 import { RemoteFetchService } from "./remote-fetch/RemoteFetchService.js";
+import { RelayAnnounceHydrator, RedisRelayHydrationClaims } from "./delivery/RelayAnnounceHydrator.js";
 import { registerRemoteFetchRoute } from "./remote-fetch/routes.js";
 import { evaluateActivityPubSubjectPolicy } from "./mrf/ActivityPubSubjectPolicy.js";
 import {
@@ -178,6 +179,7 @@ import { redisLinkSafetyCache, registerLinkSafetyRoutes } from "./safety/LinkSaf
 import { configureLinkSafety } from "./utils/opengraph.js";
 import { AtIngressRuntime } from "./at-adapter/ingress/AtIngressRuntime.js";
 import { buildAtExternalFirehoseBootstrap, parseAtExternalFirehoseSources } from "./at-adapter/ingress/AtExternalFirehoseBootstrap.js";
+import { buildAtIngressRelevance, resolveAtIngressRelevanceMode } from "./at-adapter/ingress/AtIngressRelevancePolicy.js";
 import {
   isApInteropMediaFixtureEnabled,
   listApInteropMediaFixtureAccesses,
@@ -255,7 +257,8 @@ import { AtprotoReportForwardingService } from "./admin/moderation/AtprotoReport
 import { CanonicalAtprotoReportForwarder } from "./admin/moderation/CanonicalAtprotoReportForwarder.js";
 import {
   ApRelaySubscriptionService,
-  parseRelayActorUrls,
+  resolveRelayActorUrls,
+  parseLitePubRelayActorUrls,
 } from "./federation/relay/ApRelaySubscriptionService.js";
 import {
   AtJetstreamService,
@@ -579,34 +582,9 @@ const config = {
   //   https://geekdom.social/relay
   //   https://blorbo.social/relay
   //   https://sunny.garden/relay
-  apRelayActorUrls: parseRelayActorUrls(
-    process.env["AP_RELAY_ACTOR_URLS"] ??
-    [
-      "https://relay.fedi.buzz/instance/mastodon.social",
-      "https://relay.fedi.buzz/instance/mastodon.online",
-      "https://relay.fedi.buzz/instance/flipboard.social",
-      "https://relay.fedi.buzz/instance/cosocial.ca",
-      "https://relay.fedi.buzz/instance/web.brid.gy",
-      "https://relay.fedi.buzz/instance/sigmoid.social",
-      "https://relay.fedi.buzz/instance/twit.social",
-      "https://relay.fedi.buzz/instance/blacktwitter.io",
-      "https://relay.fedi.buzz/instance/social.coop",
-      "https://relay.fedi.buzz/instance/mstdn.games",
-      "https://relay.fedi.buzz/instance/werd.social",
-      "https://relay.fedi.buzz/instance/Beige.party",
-      "https://relay.fedi.buzz/instance/glammr.us",
-      "https://relay.fedi.buzz/instance/dmv.community",
-      "https://relay.fedi.buzz/instance/mastodon.mit.edu",
-      "https://relay.fedi.buzz/instance/c.im",
-      "https://relay.fedi.buzz/instance/channel.org",
-      "https://relay.fedi.buzz/instance/dair-community.social",
-      "https://relay.fedi.buzz/instance/macaw.social",
-      "https://relay.fedi.buzz/instance/ursal.zone",
-      "https://relay.fedi.buzz/instance/geekdom.social",
-      "https://relay.fedi.buzz/instance/blorbo.social",
-      "https://relay.fedi.buzz/instance/sunny.garden",
-    ].join(",")
-  ),
+  // Unset or blank -> DEFAULT_RELAY_ACTOR_URLS (23 relay.fedi.buzz instance
+  // relays); "none" disables relay subscription entirely.
+  apRelayActorUrls: resolveRelayActorUrls(process.env["AP_RELAY_ACTOR_URLS"]),
   // AP_RELAY_LOCAL_ACTOR_URI: the local AP actor that sends Follow activities
   // to relay servers.  Must be an actor whose private key is held by
   // ActivityPods.  Defaults to https://${DOMAIN}/users/relay.
@@ -1140,6 +1118,55 @@ async function main() {
     const signingClient = createSigningClient();
     logger.info("Signing client initialized");
 
+    // Signed, policy-screened remote reads. One factory so ActivityPods'
+    // remote-fetch route and relay Announce hydration share the egress policy,
+    // blocks, subject rules and short read cache, each with its own per-domain
+    // rate budget (relay volume must never use up the pod's read budget).
+    let remoteFetchCacheRedis: Redis | null = null;
+    const createSidecarRemoteFetchService = (opts: {
+      rateLimitPrefix: string;
+      perDomainPerMinute: number;
+      maxBytes: number;
+      timeoutMs: number;
+    }): RemoteFetchService => {
+      const remoteFetchQueue = queue!;
+      if (!remoteFetchCacheRedis) {
+        remoteFetchCacheRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+        remoteFetchCacheRedis.on("error", (err: Error) =>
+          logger.error("Remote fetch cache Redis error", { error: err.message }),
+        );
+      }
+      const cacheRedis = remoteFetchCacheRedis;
+      return new RemoteFetchService({
+        sign: async (actorUri, url) => {
+          const result = await signingClient.signOne({ actorUri, method: "GET", targetUrl: url });
+          return result.ok ? { date: result.signedHeaders.date, signature: result.signedHeaders.signature } : null;
+        },
+        isDomainBlocked: (domain) => remoteFetchQueue.isDomainBlocked(domain),
+        checkDomainRateLimit: (domain) =>
+          remoteFetchQueue.checkDomainRateLimit(`${opts.rateLimitPrefix}:${domain}`, opts.perDomainPerMinute, 60),
+        subjectPolicy: async ({ url, actorUri, originHost }) => {
+          const decision = await evaluateActivityPubSubjectPolicy(mrfAdminStore, {
+            activityId: url,
+            actorUri,
+            actorWebId: actorUri,
+            originHost,
+          });
+          return decision?.appliedAction ?? "accept";
+        },
+        cache: {
+          get: (key) => cacheRedis.get(key),
+          set: async (key, value, ttlSeconds) => {
+            await cacheRedis.set(key, value, "EX", ttlSeconds);
+          },
+        },
+        instanceActorUri: config.apRelayLocalActorUri || `https://${config.domain}/users/relay`,
+        userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
+        maxBytes: opts.maxBytes,
+        timeoutMs: opts.timeoutMs,
+      });
+    };
+
     // FEP-8fcf Followers Sync Service (optional, feature-flagged)
     const followersSyncService: FollowersSyncService | undefined = config.enableFollowersSync
       ? new FollowersSyncService({
@@ -1369,6 +1396,7 @@ async function main() {
           domain: config.domain,
           activityPodsUrl: process.env["ACTIVITYPODS_URL"] ?? "http://localhost:3000",
           activityPodsToken: process.env["ACTIVITYPODS_TOKEN"] ?? "",
+          storagePublicUrl: process.env["ACTIVITYPODS_PUBLIC_URL"],
           requestTimeoutMs: Number.parseInt(process.env["REQUEST_TIMEOUT_MS"] || "30000", 10),
           userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/1.0 (ActivityPods)",
           localSigningService,
@@ -1447,6 +1475,7 @@ async function main() {
         queue!,
         {
           relayActorUrls: config.apRelayActorUrls,
+          litePubRelayActorUrls: parseLitePubRelayActorUrls(process.env["AP_RELAY_ACTOR_URLS"]),
           localActorUri: relayLocalActorUri,
           domain: config.domain,
           resubscribeIntervalMs: config.apRelayResubscribeIntervalMs,
@@ -1558,6 +1587,12 @@ async function main() {
       outboxIntentWorker = createOutboxIntentWorker(queue, redpanda, {
         activityPubOutboundDeliveryPolicy,
         sharedInboxCache,
+        // Local public posts are also published to relays that accepted our
+        // Follow, so relays can re-share them. AP_RELAY_PUBLISH=false turns
+        // this off without dropping the relay subscription itself.
+        ...(apRelaySubscriptionService && process.env["AP_RELAY_PUBLISH"] !== "false"
+          ? { relayTargetProvider: apRelaySubscriptionService }
+          : {}),
       });
       startupTasks.push({
         name: "start outbox intent worker",
@@ -1659,8 +1694,54 @@ async function main() {
         ? buildProviderActorUriSet(config.domain)
         : undefined;
 
+      // Relay Announce hydration — on by default; AP_RELAY_HYDRATION=false is
+      // the escape hatch. LitePub relays send Announce{object: URL}; without
+      // this, relayed posts reach Stream2 with no content to search.
+      let relayAnnounceHydrator: RelayAnnounceHydrator | undefined;
+      if (process.env["AP_RELAY_HYDRATION"] !== "false") {
+        const relayHydrationRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+        relayHydrationRedis.on("error", (err: Error) =>
+          logger.error("Relay hydration Redis error", { error: err.message }),
+        );
+        const positiveInt = (raw: string | undefined, fallback: number): number => {
+          const value = Number.parseInt(raw ?? "", 10);
+          return Number.isFinite(value) && value > 0 ? value : fallback;
+        };
+        const relayFetchService = createSidecarRemoteFetchService({
+          rateLimitPrefix: "relay-hydrate",
+          perDomainPerMinute: positiveInt(process.env["AP_RELAY_HYDRATION_PER_DOMAIN_PER_MINUTE"], 120),
+          maxBytes: Math.max(1024, positiveInt(process.env["AP_RELAY_HYDRATION_MAX_BYTES"], 256 * 1024)),
+          timeoutMs: Math.max(1000, positiveInt(process.env["AP_RELAY_HYDRATION_TIMEOUT_MS"], 5_000)),
+        });
+        relayAnnounceHydrator = new RelayAnnounceHydrator({
+          fetch: (request) => relayFetchService.fetch(request),
+          claims: new RedisRelayHydrationClaims(
+            relayHydrationRedis,
+            positiveInt(process.env["AP_RELAY_HYDRATION_DEDUPE_TTL_SECONDS"], 24 * 3600),
+          ),
+          maxInFlight: positiveInt(process.env["AP_RELAY_HYDRATION_MAX_IN_FLIGHT"], 8),
+          onClaimError: (error) =>
+            logger.warn("Relay hydration claim store error (fetching without dedupe)", {
+              error: error instanceof Error ? error.message : String(error),
+            }),
+        });
+        logger.info("Relay Announce hydration enabled");
+      } else {
+        logger.warn("Relay Announce hydration disabled (AP_RELAY_HYDRATION=false): relayed Announce{object: URL} will not be searchable");
+      }
+      const relayActorUris = new Set<string>();
+      for (const url of config.apRelayActorUrls) {
+        try {
+          relayActorUris.add(new URL(url).href);
+        } catch {
+          // validated upstream; ignore anything unparseable
+        }
+      }
+
       inboundWorker = createInboundWorker(queue, redpanda, {
         capabilityGate,
+        ...(relayAnnounceHydrator ? { relayAnnounceHydrator } : {}),
+        ...(relayActorUris.size > 0 ? { relayActorUris } : {}),
         fedifyRuntimeIntegrationEnabled: config.enableFedifyRuntimeIntegration,
         ...(fedifyAdapter ? { adapter: fedifyAdapter } : {}),
         ...(sidecarActorPaths.size > 0 ? { sidecarActorPaths } : {}),
@@ -1690,6 +1771,12 @@ async function main() {
           providerActorInboxPaths: PROVIDER_ACTOR_INBOX_PATHS,
         } : {}),
         ...(providerInboxEventClient ? { providerInboxEventClient } : {}),
+        ...(apRelaySubscriptionService
+          ? {
+              relayResponseHandler: (actorUri: string, activity: Record<string, unknown>) =>
+                apRelaySubscriptionService!.handleRelayResponse(actorUri, activity),
+            }
+          : {}),
       });
       startupTasks.push({
         name: "start inbound worker",
@@ -2775,37 +2862,11 @@ async function main() {
     // objects and collections (and its /proxy endpoint) come through here, so
     // they get the egress policy, blocks, subject rules and rate limits.
     if (config.sidecarToken) {
-      const remoteFetchQueue = queue;
-      const remoteFetchRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
-      remoteFetchRedis.on("error", (err: Error) =>
-        logger.error("Remote fetch cache Redis error", { error: err.message }),
-      );
       const remoteFetchPerDomainPerMinute = Math.max(1, Number(process.env["REMOTE_FETCH_PER_DOMAIN_PER_MINUTE"] ?? 300) || 300);
-      const remoteFetchService = new RemoteFetchService({
-        sign: async (actorUri, url) => {
-          const result = await signingClient.signOne({ actorUri, method: "GET", targetUrl: url });
-          return result.ok ? { date: result.signedHeaders.date, signature: result.signedHeaders.signature } : null;
-        },
-        isDomainBlocked: (domain) => remoteFetchQueue.isDomainBlocked(domain),
+      const remoteFetchService = createSidecarRemoteFetchService({
         // Its own counter: heavy reading must not use up delivery's per-domain budget.
-        checkDomainRateLimit: (domain) => remoteFetchQueue.checkDomainRateLimit(`fetch:${domain}`, remoteFetchPerDomainPerMinute, 60),
-        subjectPolicy: async ({ url, actorUri, originHost }) => {
-          const decision = await evaluateActivityPubSubjectPolicy(mrfAdminStore, {
-            activityId: url,
-            actorUri,
-            actorWebId: actorUri,
-            originHost,
-          });
-          return decision?.appliedAction ?? "accept";
-        },
-        cache: {
-          get: (key) => remoteFetchRedis.get(key),
-          set: async (key, value, ttlSeconds) => {
-            await remoteFetchRedis.set(key, value, "EX", ttlSeconds);
-          },
-        },
-        instanceActorUri: config.apRelayLocalActorUri || `https://${config.domain}/users/relay`,
-        userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
+        rateLimitPrefix: "fetch",
+        perDomainPerMinute: remoteFetchPerDomainPerMinute,
         maxBytes: Math.max(1024, Number(process.env["REMOTE_FETCH_MAX_BYTES"] ?? 1024 * 1024) || 1024 * 1024),
         timeoutMs: Math.max(1000, Number(process.env["REMOTE_FETCH_TIMEOUT_MS"] ?? 10_000) || 10_000),
       });
@@ -3481,6 +3542,34 @@ async function main() {
             );
           });
 
+        // Relay intake relevance: only repos local accounts follow, records
+        // that reference local accounts, and later deletes of those records
+        // are verified. AT_INGRESS_RELEVANCE=all restores verify-everything.
+        const atIngressRelevance = buildAtIngressRelevance({
+          mode: resolveAtIngressRelevanceMode(process.env["AT_INGRESS_RELEVANCE"]),
+          redis: atRedis as any,
+          identities: identityRepo,
+          interactionTtlSeconds: Math.max(
+            60,
+            Number.parseInt(process.env["AT_INGRESS_INTERACTION_TTL_SEC"] || `${7 * 24 * 60 * 60}`, 10) ||
+              7 * 24 * 60 * 60,
+          ),
+          logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
+        });
+        if (atIngressRelevance.followAllowlist && config.enableAtExternalFirehose) {
+          void atIngressRelevance.followAllowlist
+            .backfillFromAliases(aliasStore)
+            .then(({ recorded }) => {
+              if (recorded > 0) logger.info({ recorded }, "AT relay intake allowlist backfilled from local follows");
+            })
+            .catch((error: unknown) => {
+              logger.warn(
+                { error: error instanceof Error ? error.message : String(error) },
+                "AT relay intake allowlist backfill failed",
+              );
+            });
+        }
+
         const writeService  = new DefaultCanonicalClientWriteService({
           projectionWorker,
           aliasStore,
@@ -3489,6 +3578,9 @@ async function main() {
           profileMediaStore,
           postMediaStore,
           blockObserver: atBlockRelations,
+          ...(atIngressRelevance.followAllowlist
+            ? { followObserver: atIngressRelevance.followAllowlist }
+            : {}),
         });
         const writeGateway  = new DefaultAtWriteGateway({
           normalizer:  new DefaultAtWriteNormalizer(),
@@ -4132,6 +4224,7 @@ async function main() {
                     maxAttempts: config.externalPdsMaxAttempts,
                   },
                   ...(spamEvaluator ? { spamEvaluator } : {}),
+                  relevancePolicy: atIngressRelevance.policy,
                   commitObserver: {
                     observeVerifiedCommit: (commit) =>
                       atBlockRelations.observe({
@@ -4160,6 +4253,7 @@ async function main() {
                         sourceCount: externalIngressBootstrap.sources.length,
                         rawTopic: config.atExternalFirehoseRawTopic,
                         consumerGroupId: config.atExternalFirehoseConsumerGroupId,
+                        relevance: externalIngressBootstrap.relevancePolicy.mode,
                       },
                       "External AT firehose intake started",
                     );

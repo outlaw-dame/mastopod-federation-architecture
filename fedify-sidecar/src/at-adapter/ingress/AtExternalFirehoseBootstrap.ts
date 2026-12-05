@@ -14,6 +14,10 @@ import {
   type AtVerifiedCommitObserver,
 } from "./AtIngressVerifier.js";
 import type { SpamEvaluator } from "../../mrf/SpamEvaluator.js";
+import {
+  AcceptAllAtIngressRelevancePolicy,
+  type AtIngressRelevancePolicy,
+} from "./AtIngressRelevancePolicy.js";
 import { AtIngressRuntime, type AtIngressRuntimeConfig, type AtIngressRuntimeLogger } from "./AtIngressRuntime.js";
 import { HttpAtIdentityResolver, type HttpAtIdentityResolverOptions } from "./HttpAtIdentityResolver.js";
 import { HttpAtSyncRebuilder, type HttpAtSyncRebuilderOptions } from "./HttpAtSyncRebuilder.js";
@@ -35,6 +39,11 @@ export interface AtExternalFirehoseBootstrapOptions {
   syncRebuilderOptions?: Omit<HttpAtSyncRebuilderOptions, "repoRegistry" | "identityResolver">;
   spamEvaluator?: SpamEvaluator;
   commitObserver?: AtVerifiedCommitObserver;
+  /**
+   * Decides which relay frames are verified at all. Production passes the
+   * "local" policy (see buildAtIngressRelevance); absent means accept all.
+   */
+  relevancePolicy?: AtIngressRelevancePolicy | null;
 }
 
 export type AtExternalFirehoseBootstrapResult =
@@ -52,6 +61,7 @@ export type AtExternalFirehoseBootstrapResult =
       identityResolver: HttpAtIdentityResolver;
       syncRebuilder: HttpAtSyncRebuilder;
       verifier: DefaultAtIngressVerifier;
+      relevancePolicy: AtIngressRelevancePolicy;
     };
 
 export function buildAtExternalFirehoseBootstrap(
@@ -88,6 +98,7 @@ export function buildAtExternalFirehoseBootstrap(
     new RedisAtFirehoseSourceFence(options.redis),
   );
   const classifier = new Phase55AEventClassifier(options.redis);
+  const relevancePolicy = options.relevancePolicy ?? new AcceptAllAtIngressRelevancePolicy();
   const auditPublisher = new DefaultAtIngressAuditPublisher(options.eventPublisher);
   const identityResolver = new HttpAtIdentityResolver(options.identityResolverOptions);
   const syncRebuilder = new HttpAtSyncRebuilder({
@@ -105,6 +116,7 @@ export function buildAtExternalFirehoseBootstrap(
     syncRebuilder,
     options.spamEvaluator,
     options.commitObserver,
+    relevancePolicy,
   );
   const runtime = new AtIngressRuntime({
     config: options.runtimeConfig,
@@ -120,6 +132,7 @@ export function buildAtExternalFirehoseBootstrap(
     identityResolver,
     syncRebuilder,
     verifier,
+    relevancePolicy,
   };
 }
 

@@ -29,7 +29,7 @@ import {
 import type { RepositoryState } from "../../atproto/repo/AtprotoRepoState.js";
 import { sanitizeJsonObject } from "../../utils/safe-json.js";
 import type { AtVerifyFailedEvent } from "./AtIngressEvents.js";
-import type { AtCommitVerifier, AtIdentityResolver } from "./AtIngressVerifier.js";
+import type { AtCommitVerifier, AtCommitVerifyOptions, AtIdentityResolver } from "./AtIngressVerifier.js";
 
 const DAG_CBOR_CODEC = dagCbor.code;
 const DID_KEY_SUFFIXES = ["#atproto", "#signing-key", "#key-1"] as const;
@@ -117,7 +117,13 @@ export class ProductionAtCommitVerifier implements AtCommitVerifier {
     this.maxRecordBytes = clampInteger(options.maxRecordBytes ?? 1_000_000, 4_096, 8_000_000);
   }
 
-  public async verifyCommit(body: any): Promise<Awaited<ReturnType<AtCommitVerifier["verifyCommit"]>>> {
+  public async verifyCommit(
+    body: any,
+    options?: AtCommitVerifyOptions,
+  ): Promise<Awaited<ReturnType<AtCommitVerifier["verifyCommit"]>>> {
+    // Repos admitted only for single interaction records keep no stored head,
+    // so continuity is neither checked against nor written to the registry.
+    const persistHead = options?.persistHead !== false;
     try {
       const parsed = parseCommitEventBody(body, {
         maxCarBytes: this.maxCarBytes,
@@ -133,7 +139,7 @@ export class ProductionAtCommitVerifier implements AtCommitVerifier {
       }
 
       if (parsed.tooBig) {
-        const continuity = await this.checkContinuity(parsed);
+        const continuity = persistHead ? await this.checkContinuity(parsed) : null;
         if (continuity) {
           return {
             isValid: true,
@@ -162,7 +168,7 @@ export class ProductionAtCommitVerifier implements AtCommitVerifier {
       }
 
       const verifiedOps = await this.verifyAdvertisedOps(parsed, commit, carBlocks);
-      const continuity = await this.checkContinuity(parsed);
+      const continuity = persistHead ? await this.checkContinuity(parsed) : null;
       if (continuity) {
         return {
           isValid: true,
@@ -172,7 +178,9 @@ export class ProductionAtCommitVerifier implements AtCommitVerifier {
         };
       }
 
-      await this.persistVerifiedHead(parsed, commit);
+      if (persistHead) {
+        await this.persistVerifiedHead(parsed, commit);
+      }
 
       return {
         isValid: true,
