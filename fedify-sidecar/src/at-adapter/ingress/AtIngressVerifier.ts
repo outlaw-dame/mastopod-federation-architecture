@@ -159,12 +159,13 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
   ) {}
 
   /**
-   * Full repo rebuilds buffer whole CAR files. Verification of different
-   * repos runs side by side, so cap how many rebuilds run at once.
+   * A rebuild re-anchors a repo's head from its PDS (two small requests).
+   * Verification of different repos runs side by side, so cap how many
+   * rebuilds run at once, to spare the PDSes and the DID directory.
    */
   private rebuildsRunning = 0;
   private readonly rebuildWaiters: Array<() => void> = [];
-  private static readonly MAX_CONCURRENT_REBUILDS = 3;
+  private static readonly MAX_CONCURRENT_REBUILDS = 16;
 
   private async rebuildLimited(
     did: string,

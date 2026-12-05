@@ -8,6 +8,19 @@ import type { RepositoryState } from "../../atproto/repo/AtprotoRepoState.js";
 import { HttpAtIdentityResolver } from "./HttpAtIdentityResolver.js";
 import { AtIngressHttpClient } from "./AtIngressHttpClient.js";
 import { isValidDid } from "../identity/HandleResolutionReader.js";
+import { readSignedCommitFromCar } from "./ProductionAtCommitVerifier.js";
+
+/**
+ * Re-anchors a repo whose firehose chain broke (a missed commit, a #sync, a
+ * tooBig commit): the PDS's latest signed commit becomes the stored head, so
+ * the next commit's prevData can be checked against its MST data root.
+ *
+ * Only the head is needed, so only the commit block is fetched
+ * (getLatestCommit, then getBlocks for that one CID, a few hundred bytes),
+ * not the whole repo: a full getRepo export ran 100 to 165 seconds for large
+ * repos and held its whole intake batch meanwhile. The commit is checked
+ * against its CID and the DID's signing key before it is stored.
+ */
 
 export interface HttpAtSyncRebuilderOptions {
   repoRegistry: AtprotoRepoRegistry;
@@ -15,6 +28,7 @@ export interface HttpAtSyncRebuilderOptions {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   maxAttempts?: number;
+  /** No longer used: rebuilds fetch only the commit block, never the whole repo. */
   maxRepoBytes?: number;
   maxJsonBytes?: number;
   didFailureCacheTtlMs?: number;
@@ -35,7 +49,6 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
   private readonly repoRegistry: AtprotoRepoRegistry;
   private readonly identityResolver: HttpAtIdentityResolver;
   private readonly httpClient: AtIngressHttpClient;
-  private readonly maxRepoBytes: number;
   private readonly maxJsonBytes: number;
   private readonly didFailureCacheTtlMs: number;
   private readonly originFailureCacheTtlMs: number;
@@ -51,7 +64,6 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
       timeoutMs: options.timeoutMs,
       maxAttempts: options.maxAttempts,
     });
-    this.maxRepoBytes = clampInteger(options.maxRepoBytes ?? 32 * 1024 * 1024, 1_048_576, 256 * 1024 * 1024);
     this.maxJsonBytes = clampInteger(options.maxJsonBytes ?? 64_000, 8_192, 1_000_000);
     this.didFailureCacheTtlMs = clampInteger(options.didFailureCacheTtlMs ?? 60_000, 0, 10 * 60_000);
     this.originFailureCacheTtlMs = clampInteger(options.originFailureCacheTtlMs ?? 30_000, 0, 10 * 60_000);
@@ -90,8 +102,9 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
     did: string,
     options: { source?: string | null },
   ): Promise<SyncRebuildResult> {
+    void options;
     try {
-      const identity = await this.identityResolver.resolveDocument(did);
+      let identity = await this.identityResolver.resolveDocument(did);
       if (!identity.pdsEndpoint) {
         return {
           success: false,
@@ -99,16 +112,18 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
         };
       }
 
-      const candidateOrigins = buildRepoOrigins(options.source, identity.pdsEndpoint);
-      const repoBytes = await this.fetchRepoCar(candidateOrigins, did);
+      // The PDS is the authority for its repo's head.
       const latestCommit = await this.fetchLatestCommit(identity.pdsEndpoint, did);
-      const rootCid = await readCarRootCid(repoBytes);
-
-      if (rootCid !== latestCommit.cid) {
-        return {
-          success: false,
-          reason: `Repo CAR root ${rootCid} did not match latest commit ${latestCommit.cid}`,
-        };
+      const carBytes = await this.fetchCommitBlock(identity.pdsEndpoint, did, latestCommit.cid);
+      let signed: { dataCid: string };
+      try {
+        signed = await readSignedCommitFromCar({ did, commitCid: latestCommit.cid, rev: latestCommit.rev, carBytes, didDocument: identity.didDocument });
+      } catch (error) {
+        // The signing key may have rotated since the DID document was cached.
+        if (!/signature/u.test(error instanceof Error ? error.message : "")) throw error;
+        await this.identityResolver.invalidate(did);
+        identity = await this.identityResolver.resolveDocument(did);
+        signed = await readSignedCommitFromCar({ did, commitCid: latestCommit.cid, rev: latestCommit.rev, carBytes, didDocument: identity.didDocument });
       }
 
       const existing = typeof this.repoRegistry.getRepoState === "function"
@@ -117,7 +132,8 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
 
       const nextState = buildRebuiltRepoState(existing, {
         did,
-        rootCid,
+        rootCid: signed.dataCid,
+        commitCid: latestCommit.cid,
         rev: latestCommit.rev,
       });
 
@@ -136,29 +152,21 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
     }
   }
 
-  private async fetchRepoCar(origins: string[], did: string): Promise<Uint8Array> {
-    let lastError: Error | null = null;
-    for (const origin of origins) {
-      const originFailure = this.getOriginFailure(origin);
-      if (originFailure) {
-        lastError = new Error(originFailure.reason);
-        continue;
-      }
-
-      try {
-        const url = new URL("/xrpc/com.atproto.sync.getRepo", origin);
-        url.searchParams.set("did", did);
-        return await this.httpClient.requestBytes(url.toString(), {
-          accept: "application/vnd.ipld.car",
-          maxBytes: this.maxRepoBytes,
-        });
-      } catch (error) {
-        lastError = error instanceof Error ? error : new Error(String(error));
-        this.maybeCacheOriginFailure(origin, error, "repo export fetch failed");
-      }
+  private async fetchCommitBlock(origin: string, did: string, commitCid: string): Promise<Uint8Array> {
+    const originFailure = this.getOriginFailure(origin);
+    if (originFailure) throw new Error(originFailure.reason);
+    const url = new URL("/xrpc/com.atproto.sync.getBlocks", origin);
+    url.searchParams.set("did", did);
+    url.searchParams.set("cids", commitCid);
+    try {
+      return await this.httpClient.requestBytes(url.toString(), {
+        accept: "application/vnd.ipld.car",
+        maxBytes: COMMIT_BLOCK_CAR_MAX_BYTES,
+      });
+    } catch (error) {
+      this.maybeCacheOriginFailure(origin, error, "commit block fetch failed");
+      throw error;
     }
-
-    throw lastError ?? new Error(`Unable to fetch repo export for ${did}`);
   }
 
   private async fetchLatestCommit(origin: string, did: string): Promise<{ cid: string; rev: string }> {
@@ -215,6 +223,7 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
     const recoveredState = buildRebuiltRepoState(latestExisting, {
       did,
       rootCid: nextState.rootCid ?? "",
+      commitCid: nextState.commits[0]?.cid ?? "",
       rev: nextState.rev,
     });
 
@@ -256,66 +265,10 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
   }
 }
 
-function buildRepoOrigins(source: string | null | undefined, pdsEndpoint: string): string[] {
-  const candidates: string[] = [];
-  const sourceOrigin = normalizeSourceOrigin(source);
-  if (sourceOrigin) {
-    candidates.push(sourceOrigin);
-  }
-  if (!candidates.includes(pdsEndpoint)) {
-    candidates.push(pdsEndpoint);
-  }
-  return candidates;
-}
-
-function normalizeSourceOrigin(source: string | null | undefined): string | null {
-  if (!source) {
-    return null;
-  }
-
-  let parsed: URL;
-  try {
-    parsed = new URL(source);
-  } catch {
-    return null;
-  }
-
-  if (parsed.protocol === "ws:") {
-    parsed.protocol = "http:";
-  } else if (parsed.protocol === "wss:") {
-    parsed.protocol = "https:";
-  } else if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return null;
-  }
-
-  parsed.username = "";
-  parsed.password = "";
-  parsed.pathname = "/";
-  parsed.search = "";
-  parsed.hash = "";
-
-  const localhostHttp = parsed.protocol === "http:" && parsed.hostname === "localhost";
-  if (parsed.protocol !== "https:" && !localhostHttp) {
-    return null;
-  }
-
-  return parsed.origin;
-}
-
-async function readCarRootCid(bytes: Uint8Array): Promise<string> {
-  const { CarReader } = await import("@ipld/car");
-  const reader = await CarReader.fromBytes(bytes);
-  const roots = await reader.getRoots();
-  const root = roots[0];
-  if (!root) {
-    throw new Error("Repo CAR export did not include a root CID");
-  }
-  return root.toString();
-}
-
 function buildRebuiltRepoState(
   existing: RepositoryState | null,
-  input: { did: string; rootCid: string; rev: string },
+  /** rootCid is the commit's MST data root; commitCid the signed commit's own CID. */
+  input: { did: string; rootCid: string; commitCid: string; rev: string },
 ): RepositoryState {
   const now = new Date().toISOString();
 
@@ -326,7 +279,7 @@ function buildRebuiltRepoState(
       rev: input.rev,
       commits: [
         {
-          cid: input.rootCid,
+          cid: input.commitCid,
           rootCid: input.rootCid,
           rev: input.rev,
           timestamp: now,
@@ -354,7 +307,7 @@ function buildRebuiltRepoState(
     updatedAt: now,
     commits: [
       {
-        cid: input.rootCid,
+        cid: input.commitCid,
         rootCid: input.rootCid,
         rev: input.rev,
         timestamp: now,
@@ -364,6 +317,8 @@ function buildRebuiltRepoState(
     ],
   };
 }
+
+const COMMIT_BLOCK_CAR_MAX_BYTES = 256 * 1024;
 
 function clampInteger(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) {
