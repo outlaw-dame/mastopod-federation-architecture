@@ -14,6 +14,7 @@ import { persistVideoRenditions } from '../storage/videoArtifactPersistence';
 import { cleanupWorkerScratchDir, createWorkerScratchDir } from '../utils/tempFiles';
 import { serializePlaybackVariants, serializeStreamingManifests } from '../utils/playbackVariants';
 import { assertVideoToolingReady } from '../utils/videoTooling';
+import { computeBlurhash } from '../processing/blurhash';
 
 /**
  * MEDIA PIPELINE RULE:
@@ -86,6 +87,8 @@ runSecureWorker({
         duration: renditions.duration || '',
         width: renditions.width ? String(renditions.width) : '',
         height: renditions.height ? String(renditions.height) : '',
+        // Placeholder from the poster frame, as Mastodon's video attachments carry.
+        blurhash: (renditions.previewPath ? await computeBlurhash(renditions.previewPath) : undefined) || '',
         signals: serializeSafetySignals([...existingSignals, ...contentSignals], config.maxSignalPayloadBytes)
       });
     } finally {

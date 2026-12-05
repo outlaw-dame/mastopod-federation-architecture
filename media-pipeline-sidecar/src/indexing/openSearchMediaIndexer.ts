@@ -8,7 +8,16 @@ import { retryAsync } from '../utils/retry';
 export interface MediaAssetIndexRequest {
   asset: CanonicalAsset;
   signals: SafetySignal[];
+  /**
+   * When the labels were computed (Redis server clock, microseconds). The
+   * index keeps the newest write per asset (external versioning), so an older
+   * write that arrives late is refused rather than overwriting newer labels.
+   */
+  version?: number;
 }
+
+/** OpenSearch's answer to a write older than the stored document. */
+const SUPERSEDED_STATUS = 409;
 
 function buildIndexDocument(asset: CanonicalAsset, signals: SafetySignal[]): Record<string, unknown> {
   return {
@@ -38,8 +47,16 @@ export async function indexMediaAssets(items: MediaAssetIndexRequest[]): Promise
   }
 
   const payload = items
-    .map(({ asset, signals }) => [
-      JSON.stringify({ index: { _index: 'media-assets', _id: asset.assetId } }),
+    .map(({ asset, signals, version }) => [
+      JSON.stringify({
+        index: {
+          _index: 'media-assets',
+          _id: asset.assetId,
+          ...(typeof version === 'number' && Number.isSafeInteger(version) && version >= 0
+            ? { version, version_type: 'external_gte' }
+            : {})
+        }
+      }),
       JSON.stringify(buildIndexDocument(asset, signals))
     ].join('\n'))
     .join('\n') + '\n';
@@ -75,7 +92,8 @@ export async function indexMediaAssets(items: MediaAssetIndexRequest[]): Promise
       const failures = (json.items || [])
         .flatMap((item) => {
           const indexError = item.index;
-          if (!indexError?.error) {
+          // A newer write for this asset is already indexed: nothing to do.
+          if (!indexError?.error || indexError.status === SUPERSEDED_STATUS) {
             return [];
           }
 
@@ -86,6 +104,7 @@ export async function indexMediaAssets(items: MediaAssetIndexRequest[]): Promise
           }];
         });
 
+      if (failures.length === 0) return;
       throw new NonRetryableMediaPipelineError({
         code: 'OPENSEARCH_BULK_PARTIAL_FAILURE',
         message: `OpenSearch bulk indexing failed for ${failures.length} document(s): ${failures.map((failure) => `${failure.id}:${failure.status}`).join(', ')}`

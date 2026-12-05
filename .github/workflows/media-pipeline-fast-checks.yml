@@ -65,3 +65,49 @@ jobs:
         env:
           REDIS_URL: redis://127.0.0.1:6379
         run: npx tsx scripts/proofStreamRetention.ts
+
+  # The real ingress and worker processes, end to end, on every queue store we
+  # run or may run: Valkey (target), Redis 8.2 (Railway today) and Redis 7.4.
+  end-to-end:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        store:
+          - { name: valkey-9.1.4, image: 'valkey/valkey:9.1.4-alpine', cli: valkey-cli }
+          - { name: redis-8.2, image: 'redis:8.2-alpine', cli: redis-cli }
+          - { name: redis-7.4, image: 'redis:7.4-alpine', cli: redis-cli }
+    name: end-to-end (${{ matrix.store.name }})
+    services:
+      redis:
+        image: ${{ matrix.store.image }}
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "${{ matrix.store.cli }} ping"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 20
+    defaults:
+      run:
+        working-directory: media-pipeline-sidecar
+
+    steps:
+      - name: Check Out Repository
+        uses: actions/checkout@v4
+
+      - name: Set Up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: media-pipeline-sidecar/package-lock.json
+
+      - name: Install Media Pipeline Dependencies
+        run: npm ci
+
+      - name: Media pipeline end to end
+        env:
+          E2E_REDIS_URL: redis://127.0.0.1:6379/14
+        run: npm run test:e2e

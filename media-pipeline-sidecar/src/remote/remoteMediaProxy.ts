@@ -162,9 +162,16 @@ export async function handleRemoteMediaProxy(request: IncomingMessage, response:
         await new Promise((resolve) => setTimeout(resolve, 250));
         entry = await remote.lookup(sourceUrl);
         asset = entry ? await loadAsset(entry.sha256) : null;
+        // The fetch failed for good (gone, refused, wrong type): answer now
+        // rather than holding the reader until the wait runs out.
+        if (!asset && (await remote.recentlyFailed(sourceUrl))) break;
       }
     } finally {
       waitingRequests -= 1;
+    }
+    if (!asset && (await remote.recentlyFailed(sourceUrl))) {
+      send(response, 404);
+      return true;
     }
     if (!asset) {
       send(response, 503, { 'retry-after': '5' });

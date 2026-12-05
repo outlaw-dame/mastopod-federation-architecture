@@ -8,6 +8,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { fetch } from 'undici';
 import {
+  isTestLoopbackHost,
   assertSafeRemoteUrl,
   createRemoteFetchDispatcher,
   createSafeLookup,
@@ -78,5 +79,16 @@ test('DNS rebinding: a name that resolves internally at connect time never reach
   } finally {
     await dispatcher.close();
     server.close();
+  }
+});
+
+test('the end-to-end loopback switch needs NODE_ENV=test, the explicit flag and a reserved .test name', () => {
+  const on = { NODE_ENV: 'test', MEDIA_SSRF_TEST_LOOPBACK: 'true' };
+  assert.equal(isTestLoopbackHost('remote.e2e.test', on), true);
+  assert.equal(isTestLoopbackHost('remote.e2e.test', { ...on, NODE_ENV: 'production' }), false);
+  assert.equal(isTestLoopbackHost('remote.e2e.test', { NODE_ENV: 'test' }), false);
+  assert.equal(isTestLoopbackHost('remote.e2e.test', { ...on, MEDIA_SSRF_TEST_LOOPBACK: '1' }), false);
+  for (const host of ['example.com', 'test', 'evil.test.example.com', 'localhost', '127.0.0.1']) {
+    assert.equal(isTestLoopbackHost(host, on), false, host);
   }
 });
