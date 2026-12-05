@@ -467,6 +467,79 @@ acceptance. Preserve noeviction for protected queues and verify actual
 memory, AOF, ACLs and replay/recovery. Do not merge old Redis 8.2-only
 retention proposals over the portable Valkey implementation.
 
+#### December 5 follow-up: resource budgets and broker migration
+
+PR #264 passed 23 applicable checks and Codex review and merged at
+`5c080aff9103a284d3fe2942c53edf94d46ebe9c`. PR #267 passed all six
+applicable checks and review and merged at
+`7c87bf519ba29baa9388c4b2d88862beee0ee13d`. The outbox completion
+fallback reuses the extracted weighted TTL cache, with 8192 entries
+and 4 MiB estimated weight per deduper, oversized-marker exclusion,
+monotonic expiry and bounded warning frequency. A confirmed Redis
+miss invalidates the local marker. The protocol bridge records
+completion after projection and shares bounded in-flight work;
+failure remains replayable. Eviction permits additional idempotent
+replay, not authoritative denial or an exactly-once guarantee.
+
+PR #268 introduces native Zstd expanded-batch/output and window bounds.
+Default candidate 64 MiB, explicit integer range 16–256 MiB via
+`REDPANDA_ZSTD_MAX_BATCH_BYTES`. The writer and decoder share the
+ceiling, and the historical Zstd reader remains available after a
+gzip/none writer rollback. Native Node 22 boundary/corrupt-frame tests
+and real Redpanda 26.2.6 proof passed at
+`7c73156cf6f6b4f66328c17b31db9d5bd7c2f319`: 5,000,000 synthetic raw
+frame bytes, 6,666,872 serialized bytes, SHA-256 matched in both none
+and Zstd arms. The Zstd arm used a 16 MiB ceiling. These are not signed
+commit or throughput proofs. Full benchmark/scale CI remains required.
+Historical expanded batches, aggregate decoder concurrency/RSS, gzip
+expansion, and all independently deployed consumers need verification
+before enabling a fleet-wide limit. Never skip an oversized retained
+batch or advance its offset without processing.
+
+Railway read-only inspection: `redpanda-data` exists; the broker
+has no recorded volume backups or backup schedule. The last 24 hours
+showed average CPU 0.001819 reported cores, average memory 0.22527 GB,
+latest disk 0.08290 GB and zero reported network traffic. None of
+these establish that the broker is empty, disposable, or unused.
+No broker image, volume or service was changed.
+
+Migration gate (nonactivated):
+1. From the authorized private operator environment, inventory actual
+   broker version and cluster feature version, health, broker identity,
+   topic metadata/configuration, partition low/high offsets, group
+   committed offsets, ACLs, credentials by reference only, tiered
+   storage and license/enterprise feature status. Identify every
+   producer and consumer and the correct Valkey/Redis bindings.
+   Preserve an owner-only manifest; do not paste secrets into logs.
+2. Quiesce writers and consumers before capturing a consistent backup
+   and prove recovery on a separate, isolated target. An image rollback
+   is not data rollback. Do not remove, remount or initialize the live
+   volume without independently verified recovery and authorization.
+3. If inventory proves a fresh replacement is appropriate and nothing
+   requires preservation, qualify a clean pinned supported broker
+   with existing topic-governance and replay proofs before routing.
+   Otherwise rehearse each feature hop in order:
+   24.1 → 24.2 → 24.3 → 25.1 → 25.2 → 25.3 → 26.1 → 26.2.
+   Select and verify exact patched image digests and release-specific
+   prerequisites before each hop; never jump feature releases.
+   Check the cluster's active feature version, health, retained
+   record digests, partition offsets, group offsets, ACLs and client
+   compatibility after every hop. Do not enable paid features by default.
+4. A finalized feature upgrade is not generally reversible by
+   downgrading the image. Recover only from the verified isolated
+   backup or explicit tested migration plan. Preserve the original
+   volume until all acceptance checks pass.
+5. Run staged traffic and the existing compression/retention/replay
+   proofs with actual producer/consumer images. Only then consider
+   enabling Brotli writers or changing memory/retention budgets.
+   Document observed resource/cost changes, not theoretical savings.
+
+Vendor sources:
+- https://docs.redpanda.com/streaming/26.2/upgrade/rolling-upgrade/
+- https://docs.redpanda.com/streaming/26.2/upgrade/deferred-finalization/
+- https://docs.redpanda.com/streaming/24.3/upgrade/rolling-upgrade/
+- https://nodejs.org/download/release/latest-jod/docs/api/zlib.html
+
 The remaining work is provider-to-coordinator authenticated transport,
 hosted dataset-admin admission and verified Fuseki TLS, canonical
 completion and actual isolated deployment. A signed
