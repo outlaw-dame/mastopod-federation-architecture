@@ -10,6 +10,8 @@ name: Tier 2 + Tier 3 integration (relays, both networks)
 
 on:
   pull_request:
+    # labeled: adding the tier23-load label runs the load phase on demand.
+    types: [opened, synchronize, reopened, labeled]
     paths:
       - '.github/workflows/tier2-tier3-integration.yml'
       - 'fedify-sidecar/scripts/tier23/**'
@@ -21,6 +23,11 @@ on:
       - 'fedify-sidecar/src/remote-fetch/**'
       - 'fedify-sidecar/src/index.ts'
   workflow_dispatch:
+    inputs:
+      load:
+        description: Also run the ActivityPub load phase (ramps traffic until a step does not hold)
+        type: boolean
+        default: false
   schedule:
     - cron: '17 6 * * *'
 
@@ -35,7 +42,7 @@ jobs:
   activitypub-relay:
     name: ActivityPub relay (real relay server) through Tier 2 into Tier 3
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 60
     env:
       REDIS_URL: redis://127.0.0.1:16379
       REDPANDA_BROKERS: 127.0.0.1:19092
@@ -216,6 +223,16 @@ jobs:
           TIER23_AP_OUTPUT: ${{ github.workspace }}/artifacts/tier23-ap/evidence.json
         run: npm exec -- tsx scripts/tier23/verify-ap-relay.ts
 
+      # On demand only (workflow_dispatch with load, or the tier23-load label).
+      # Loads nothing but this runner's own fixtures.
+      - name: "Load phase: ramp ActivityPub traffic until a step does not hold"
+        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.load) || contains(github.event.pull_request.labels.*.name, 'tier23-load') }}
+        working-directory: fedify-sidecar
+        env:
+          NODE_EXTRA_CA_CERTS: ${{ github.workspace }}/t23/certs/rootCA.crt
+          TIER23_LOAD_OUTPUT: ${{ github.workspace }}/artifacts/tier23-ap/load.json
+        run: SIDECAR_PID="$(cat "$ART/sidecar.pid")" npm exec -- tsx scripts/tier23/load-ap.ts
+
       - name: Collect diagnostics
         if: always()
         run: |
@@ -258,6 +275,8 @@ jobs:
 
   atproto-live-relay:
     name: ATProto live relay (bsky.network) through Tier 2 into Tier 3
+    # Adding the load label re-runs only the ActivityPub job.
+    if: github.event.action != 'labeled'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:

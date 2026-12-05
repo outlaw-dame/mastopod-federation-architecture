@@ -233,6 +233,65 @@ app.post("/control/send", async (request) => {
   return { delivery: await signedPost(as, inbox, activity) };
 });
 
+// Load generator: public Creates from "peer" at a fixed rate, HTTP-signed,
+// to one inbox (the sidecar's shared inbox, or the relay's). Sends are paced
+// on a schedule; a send that cannot start because `concurrency` requests are
+// already waiting is counted as shed, which means the receiver is too slow.
+app.post("/control/blast", async (request) => {
+  const { inbox, ratePerSecond, seconds, marker, concurrency = 64 } = request.body as {
+    inbox: string; ratePerSecond: number; seconds: number; marker: string; concurrency?: number;
+  };
+  const peer = identities["peer"]!;
+  const total = Math.max(1, Math.round(ratePerSecond * seconds));
+  const intervalMs = 1000 / ratePerSecond;
+  const statuses: Record<string, number> = {};
+  const latencies: number[] = [];
+  let inFlight = 0;
+  let shed = 0;
+  const pending: Promise<void>[] = [];
+  const started = Date.now();
+  const sendOne = async (i: number) => {
+    const noteId = `${publicOrigin}/notes/${crypto.randomUUID()}`;
+    const note = {
+      "@context": "https://www.w3.org/ns/activitystreams",
+      id: noteId, type: "Note", attributedTo: peer.actorUri,
+      content: `<p>${marker} load post ${i}</p>`,
+      published: new Date().toISOString(), to: [PUBLIC], cc: [`${peer.actorUri}/followers`], url: noteId,
+    };
+    notes.set(noteId, note);
+    const activity = {
+      "@context": "https://www.w3.org/ns/activitystreams",
+      id: `${noteId}/activity`, type: "Create", actor: peer.actorUri,
+      published: note.published, to: [PUBLIC], cc: [`${peer.actorUri}/followers`], object: note,
+    };
+    const t0 = performance.now();
+    try {
+      const { status } = await signedPost("peer", inbox, activity);
+      statuses[String(status)] = (statuses[String(status)] ?? 0) + 1;
+    } catch {
+      statuses["error"] = (statuses["error"] ?? 0) + 1;
+    }
+    latencies.push(performance.now() - t0);
+  };
+  for (let i = 0; i < total; i++) {
+    const due = started + i * intervalMs;
+    const wait = due - Date.now();
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    if (inFlight >= concurrency) { shed++; continue; }
+    inFlight++;
+    pending.push(sendOne(i).finally(() => { inFlight--; }));
+  }
+  await Promise.all(pending);
+  latencies.sort((a, b) => a - b);
+  const pct = (q: number) => latencies.length ? Math.round(latencies[Math.min(latencies.length - 1, Math.floor(q * latencies.length))]!) : null;
+  const ok = Object.entries(statuses).filter(([k]) => /^2\d\d$/.test(k)).reduce((n, [, v]) => n + v, 0);
+  return {
+    requested: total, sent: latencies.length, ok, shed, statuses,
+    sendMs: { p50: pct(0.5), p95: pct(0.95), p99: pct(0.99), max: pct(1) },
+    elapsedSeconds: +((Date.now() - started) / 1000).toFixed(1),
+  };
+});
+
 app.get("/control/received", async () => ({ received }));
 app.get("/control/identities", async () =>
   Object.fromEntries(Object.entries(identities).map(([name, id]) => [name, id.actorUri])),
