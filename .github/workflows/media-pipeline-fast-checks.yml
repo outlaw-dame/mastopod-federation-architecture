@@ -55,7 +55,18 @@ jobs:
       - name: Build
         run: npm run build
 
+      # ffmpeg-static (what the tests use) has no SVT-AV1; the system ffmpeg
+      # runs the AV1 rendition test, which must not be skipped here.
+      - name: Install ffmpeg with SVT-AV1 for the AV1 test
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          ffmpeg -hide_banner -encoders | grep -E ' (libsvtav1|libopus) '
+
       - name: Unit And Exposure Tests
+        env:
+          TEST_FFMPEG_SVTAV1: /usr/bin/ffmpeg
+          MEDIA_TEST_REQUIRE_AV1: 'true'
         run: npm test
 
       - name: Run Deterministic Local Smoke

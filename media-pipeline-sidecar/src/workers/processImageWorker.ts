@@ -4,7 +4,8 @@ import { parseSafetySignals, runSafetyAdapters, serializeSafetySignals } from '.
 import { config } from '../config/config';
 import { MediaStreams } from '../contracts/MediaStreams';
 import { logger } from '../logger';
-import { processImage, processImageFile, sha256 } from '../processing/image';
+import { processImage, processImageFile, sha256, type ImageProcessingOptions } from '../processing/image';
+import type { MediaAlternate } from '../contracts/CanonicalAsset';
 import { generateBlurPreview } from '../processing/blurPreview';
 import { enqueue } from '../queue/producer';
 import { runSecureWorker } from '../queue/secureWorker';
@@ -35,15 +36,18 @@ runSecureWorker({
 
     try {
       const visibility = normalizeVisibility(message.visibility);
+      // Extra formats are for our own users' media; remote media is cached
+      // for a while in one format only.
+      const options = { avif: !isRemoteOwner(message.ownerId) };
       const processed = transientKey
-        ? await processTransientImage(transientKey, (dir) => {
+        ? await processTransientImage(transientKey, options, (dir) => {
             scratchDir = dir;
           })
         : message.refetchFromPod === 'true'
-          ? await processPodSourceImage(message, (dir) => {
+          ? await processPodSourceImage(message, options, (dir) => {
               scratchDir = dir;
             })
-          : await processInlineImage(message.bytesBase64 || '');
+          : await processInlineImage(message.bytesBase64 || '', options);
       const blurPreview = await generateBlurPreview(processed.buffer);
       const fileHash = sha256(processed.buffer);
       // A takedown can name the processed bytes (assets are keyed by them):
@@ -75,7 +79,7 @@ runSecureWorker({
       }
 
       const layout = mediaObjectLayout(fileHash, visibility);
-      const [original, preview, thumbnail] = await Promise.all([
+      const [original, preview, thumbnail, avif] = await Promise.all([
         uploadToFilebase({
           key: layout.original('webp'),
           body: processed.buffer,
@@ -96,6 +100,14 @@ runSecureWorker({
               contentType: 'image/webp',
               objectClass: 'image-thumbnail'
             })
+          : Promise.resolve(null),
+        processed.avif
+          ? uploadToFilebase({
+              key: layout.alternate('avif', 'avif'),
+              body: processed.avif,
+              contentType: 'image/avif',
+              objectClass: 'canonical-original'
+            })
           : Promise.resolve(null)
       ]);
 
@@ -115,6 +127,9 @@ runSecureWorker({
         gatewayUrl: visibility === 'public' ? buildGatewayUrl(original.cid) : undefined,
         previewUrl: buildMediaObjectUrl(preview.key),
         thumbnailUrl: thumbnail ? buildMediaObjectUrl(thumbnail.key) : undefined,
+        alternates: avif
+          ? [{ url: buildMediaObjectUrl(avif.key), mimeType: 'image/avif', width: processed.width, height: processed.height }]
+          : undefined,
         size: processed.buffer.byteLength,
         width: processed.width,
         height: processed.height,
@@ -140,6 +155,7 @@ function buildFinalizeMessage(
     gatewayUrl?: string;
     previewUrl?: string;
     thumbnailUrl?: string;
+    alternates?: MediaAlternate[];
     size: number;
     width?: number;
     height?: number;
@@ -161,6 +177,7 @@ function buildFinalizeMessage(
     gatewayUrl: result.gatewayUrl || '',
     previewUrl: result.previewUrl || '',
     thumbnailUrl: result.thumbnailUrl || '',
+    alternates: result.alternates ? JSON.stringify(result.alternates) : '',
     mimeType: 'image/webp',
     size: String(result.size),
     width: String(result.width || ''),
@@ -182,6 +199,7 @@ function requirePodSourceUrl(message: Record<string, string>): string {
 
 async function processPodSourceImage(
   message: Record<string, string>,
+  options: ImageProcessingOptions,
   onScratchDir: (dirPath: string) => void
 ): Promise<Awaited<ReturnType<typeof processImageFile>>> {
   const scratchDir = await createWorkerScratchDir('process-image');
@@ -193,27 +211,28 @@ async function processPodSourceImage(
       message: 'The pod did not return the private source for processing'
     });
   }
-  return processImageFile(path.join(scratchDir, 'source.bin'));
+  return processImageFile(path.join(scratchDir, 'source.bin'), options);
 }
 
 async function processTransientImage(
   transientKey: string,
+  options: ImageProcessingOptions,
   onScratchDir: (dirPath: string) => void
 ): Promise<Awaited<ReturnType<typeof processImageFile>>> {
   const scratchDir = await createWorkerScratchDir('process-image');
   onScratchDir(scratchDir);
   const inputPath = path.join(scratchDir, 'source-image.bin');
   await downloadFromFilebaseToPath(transientKey, inputPath);
-  return processImageFile(inputPath);
+  return processImageFile(inputPath, options);
 }
 
-async function processInlineImage(base64Payload: string): Promise<Awaited<ReturnType<typeof processImage>>> {
+async function processInlineImage(base64Payload: string, options: ImageProcessingOptions): Promise<Awaited<ReturnType<typeof processImage>>> {
   const input = Buffer.from(base64Payload, 'base64');
   if (!input.byteLength) {
     throw new Error('Missing image payload for processing');
   }
 
-  return processImage(input);
+  return processImage(input, options);
 }
 
 async function deleteTransientObject(key: string, traceId: string | undefined): Promise<void> {

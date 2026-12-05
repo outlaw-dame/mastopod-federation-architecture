@@ -1,9 +1,10 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { CanonicalAsset } from '../contracts/CanonicalAsset';
+import { CanonicalAsset, type MediaAlternate } from '../contracts/CanonicalAsset';
 import { config } from '../config/config';
 import { initRedis, redis } from '../queue/redisClient';
 import { mergePlaybackVariants, mergeStreamingManifests } from '../utils/playbackVariants';
+import { objectKeyFromCanonicalMediaUrl } from './cdnUrlBuilder';
 
 const redisIndexKey = `${config.assetStoreRedisPrefix}:ids`;
 const redisReadBatchSize = 128;
@@ -58,6 +59,13 @@ export function mergeCanonicalAsset(existing: CanonicalAsset, incoming: Canonica
     }, incoming);
   }
 
+  // A public record keeps public URLs only: a private ingest of the same bytes
+  // can't fill its gaps with private-tier objects, which unsigned delivery
+  // refuses, and which would then block a later public copy of that variant.
+  if (assetVisibility(existing) === 'public' && assetVisibility(incoming) === 'private') {
+    incoming = withoutPrivateTierUrls(incoming);
+  }
+
   const firstSeenAt = existing.firstSeenAt || existing.createdAt || incoming.firstSeenAt || incoming.createdAt;
   const ownerIds = [...new Set([
     ...(Array.isArray(existing.ownerIds) ? existing.ownerIds : []),
@@ -87,6 +95,7 @@ export function mergeCanonicalAsset(existing: CanonicalAsset, incoming: Canonica
       preview: mergeOptionalString(existing.variants.preview, incoming.variants.preview),
       thumbnail: mergeOptionalString(existing.variants.thumbnail, incoming.variants.thumbnail),
       playback: mergePlaybackVariants(existing.variants.playback, incoming.variants.playback),
+      alternates: mergeAlternates(existing.variants.alternates, incoming.variants.alternates),
       streaming: mergeStreamingManifests(existing.variants.streaming, incoming.variants.streaming)
     },
     alt: mergeOptionalString(existing.alt, incoming.alt),
@@ -97,6 +106,53 @@ export function mergeCanonicalAsset(existing: CanonicalAsset, incoming: Canonica
     lastSeenAt: incoming.lastSeenAt || incoming.createdAt,
     ingestCount: (existing.ingestCount ?? 1) + 1
   };
+}
+
+/** True for a URL of an object in the private tier (private/ or private-transient/). */
+export function isPrivateTierUrl(url: string | undefined): boolean {
+  if (!url) return false;
+  const privateBase = config.mediaPrivateBaseUrl?.replace(/\/$/, '');
+  const publicBase = config.mediaObjectPublicBaseUrl?.replace(/\/$/, '');
+  if (privateBase && privateBase !== publicBase && url.startsWith(`${privateBase}/`)) return true;
+  const key = objectKeyFromCanonicalMediaUrl(url);
+  if (key) return key.startsWith('private/') || key.startsWith('private-transient/');
+  try {
+    return /(^|\/)private(-transient)?\//.test(new URL(url).pathname);
+  } catch {
+    return false;
+  }
+}
+
+function publicUrl(url: string | undefined): string | undefined {
+  return url && !isPrivateTierUrl(url) ? url : undefined;
+}
+
+function withoutPrivateTierUrls(asset: CanonicalAsset): CanonicalAsset {
+  const { variants } = asset;
+  return {
+    ...asset,
+    gatewayUrl: publicUrl(asset.gatewayUrl),
+    variants: {
+      ...variants,
+      original: publicUrl(variants.original) ?? '',
+      preview: publicUrl(variants.preview),
+      thumbnail: publicUrl(variants.thumbnail),
+      playback: variants.playback?.filter((item) => !isPrivateTierUrl(item.url)),
+      alternates: variants.alternates?.filter((item) => !isPrivateTierUrl(item.url)),
+      streaming: variants.streaming?.filter(
+        (item) => !isPrivateTierUrl(item.url) && !(item.variants ?? []).some((variant) => isPrivateTierUrl(variant.url))
+      )
+    }
+  };
+}
+
+/** One alternate per format; the first one recorded for a format stays. */
+function mergeAlternates(existing?: MediaAlternate[], incoming?: MediaAlternate[]): MediaAlternate[] | undefined {
+  const byType = new Map<string, MediaAlternate>();
+  for (const alternate of [...(existing ?? []), ...(incoming ?? [])]) {
+    if (alternate?.url && alternate.mimeType && !byType.has(alternate.mimeType)) byType.set(alternate.mimeType, alternate);
+  }
+  return byType.size > 0 ? [...byType.values()] : undefined;
 }
 
 function redisAssetKey(assetId: string): string {

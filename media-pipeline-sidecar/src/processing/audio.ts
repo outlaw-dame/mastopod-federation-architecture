@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process';
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
+import { logger } from '../logger';
+import { hasEncoders } from './encoders';
 import { promisify } from 'node:util';
 import { config } from '../config/config';
 import { NonRetryableMediaPipelineError } from '../utils/errorHandling';
@@ -40,6 +42,8 @@ export interface ProcessedAudio {
   size: number;
   sha256: string;
   duration?: string;
+  /** True when the source was encoded (lossless or uncommon codecs), not copied. */
+  reencoded: boolean;
 }
 
 /** What the streams of a file are; also tells an audio-only MP4 or WebM from a video. */
@@ -141,6 +145,36 @@ export async function processAudioFile(inputPath: string, scratchDir: string): P
     extension: output.extension,
     size: info.size,
     sha256: await sha256File(outputPath),
-    duration: typeof probe.duration === 'number' ? String(probe.duration) : undefined
+    duration: typeof probe.duration === 'number' ? String(probe.duration) : undefined,
+    reencoded: !output.copy
   };
+}
+
+/**
+ * The same sound as Opus in Ogg, for our own apps: royalty-free and about
+ * half the size of the MP3 at the same quality. Made only from sources we
+ * encode anyway (WAV, FLAC, AIFF...); re-encoding an MP3 or AAC would only
+ * lose quality. Returns undefined when it can't be made.
+ */
+export async function encodeOpusAlternate(inputPath: string, scratchDir: string): Promise<string | undefined> {
+  const ffmpeg = getFfmpegPath();
+  if (!ffmpeg || !config.audioOpusEnabled || !(await hasEncoders(['libopus'], 'audio-opus'))) return undefined;
+  const outputPath = path.join(scratchDir, 'audio-opus.ogg');
+  try {
+    await execFileAsync(ffmpeg, [
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-i', inputPath,
+      '-map', '0:a:0', '-vn', '-sn', '-dn',
+      '-c:a', 'libopus', '-b:a', `${config.audioOpusBitrateKbps}k`,
+      '-map_metadata', '-1', '-map_metadata:s:a', '-1', '-map_chapters', '-1',
+      '-fflags', '+bitexact', '-flags:a', '+bitexact',
+      '-f', 'ogg',
+      outputPath
+    ], config.videoRenditionTimeoutMs);
+    const info = await stat(outputPath);
+    return info.isFile() && info.size > 0 ? outputPath : undefined;
+  } catch (error) {
+    logger.warn({ error: error instanceof Error ? error.message.split('\n')[0] : String(error) }, 'audio-opus-encode-failed');
+    return undefined;
+  }
 }

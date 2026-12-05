@@ -41,7 +41,8 @@ export function projectToActivityPubMedia(
     gatewayUrl: asset.gatewayUrl,
     deliveryKind: preferredDelivery.deliveryKind,
     playback: asset.variants.playback,
-    streaming: asset.variants.streaming
+    streaming: asset.variants.streaming,
+    alternates: asset.variants.alternates
   };
 }
 
@@ -78,7 +79,8 @@ function buildVideoDeliveryCandidates(
   for (const preference of preferences) {
     switch (preference) {
       case 'playback': {
-        const playback = asset.variants.playback?.find((candidate) => candidate.url);
+        // Federation gets H.264/AAC MP4 only; AV1 WebM is for our own apps.
+        const playback = asset.variants.playback?.find((candidate) => candidate.url && candidate.mimeType.split(';')[0]!.trim() === 'video/mp4');
         if (playback) {
           candidates.push({
             url: playback.url,

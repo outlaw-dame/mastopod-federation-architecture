@@ -21,7 +21,9 @@ export interface MediaObjectLayout {
   original(extension: string): string;
   preview(): string;
   thumbnail(): string;
-  playback(label: string): string;
+  playback(label: string, extension?: string): string;
+  /** The same media in another format (AVIF, Opus). */
+  alternate(name: string, extension: string): string;
   streamingBase(protocol: 'hls' | 'dash'): string;
 }
 
@@ -46,7 +48,8 @@ export function mediaObjectLayout(sha256: string, visibility: MediaVisibility): 
       original: (extension) => `${sha256}.${sanitizeExtension(extension)}`,
       preview: () => `${sha256}-preview.webp`,
       thumbnail: () => `${sha256}-thumb.webp`,
-      playback: (label) => `${sha256}-${sanitizeLabel(label)}.mp4`,
+      playback: (label, extension = 'mp4') => `${sha256}-${sanitizeLabel(label)}.${sanitizeExtension(extension)}`,
+      alternate: (name, extension) => `${sha256}-${sanitizeLabel(name)}.${sanitizeExtension(extension)}`,
       streamingBase: (protocol) => `${sha256}/${protocol}`
     };
   }
@@ -57,7 +60,8 @@ export function mediaObjectLayout(sha256: string, visibility: MediaVisibility): 
     original: (extension) => `${prefix}/original.${sanitizeExtension(extension)}`,
     preview: () => `${prefix}/preview.webp`,
     thumbnail: () => `${prefix}/thumb.webp`,
-    playback: (label) => `${prefix}/playback-${sanitizeLabel(label)}.mp4`,
+    playback: (label, extension = 'mp4') => `${prefix}/playback-${sanitizeLabel(label)}.${sanitizeExtension(extension)}`,
+    alternate: (name, extension) => `${prefix}/${sanitizeLabel(name)}.${sanitizeExtension(extension)}`,
     streamingBase: (protocol) => `${prefix}/${protocol}`
   };
 }
