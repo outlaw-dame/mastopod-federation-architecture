@@ -76,20 +76,35 @@ AP_INTEROP_RESULT_PATH=/interop/runtime/conversation-backfill-follow.json \
 
 echo "=== Block mblocked@mastodon with a subject rule ==="
 compose exec -T fedify-sidecar node -e '
-const body = {
-  enabled: true,
-  mode: "enforce",
-  config: { rules: [{ id: "conversation-backfill-proof", action: "reject", actorUri: "https://mastodon/users/mblocked" }] },
-};
-fetch("http://127.0.0.1:8080/internal/admin/mrf/modules/activitypub-subject-policy", {
-  method: "PATCH",
-  headers: { authorization: "Bearer interop-mrf-admin-token", "content-type": "application/json" },
-  body: JSON.stringify(body),
-}).then(async (r) => {
+(async () => {
+  // Mastodon 4.5 names actors by number (/ap/users/<id>): ask WebFinger.
+  const wf = await fetch("https://mastodon/.well-known/webfinger?resource=acct:mblocked@mastodon", {
+    headers: { accept: "application/jrd+json" },
+  });
+  if (!wf.ok) throw new Error(`webfinger answered ${wf.status}`);
+  const links = (await wf.json()).links || [];
+  const self = links.find((l) => l.rel === "self" && /activity\+json|ld\+json/.test(l.type || ""));
+  if (!self || !self.href) throw new Error("no ActivityPub actor for mblocked@mastodon");
+  console.log("blocking", self.href);
+  const body = {
+    enabled: true,
+    mode: "enforce",
+    config: { rules: [{ id: "conversation-backfill-proof", action: "reject", actorUri: self.href }] },
+  };
+  const r = await fetch("http://127.0.0.1:8080/internal/admin/mrf/modules/activitypub-subject-policy", {
+    method: "PATCH",
+    headers: {
+      authorization: "Bearer interop-mrf-admin-token",
+      "x-provider-permissions": "provider:read,provider:write",
+      "x-provider-actor": "interop:conversation-backfill-proof",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify(body),
+  });
   const text = await r.text();
   console.log(r.status, text.slice(0, 400));
-  process.exit(r.ok ? 0 : 1);
-}).catch((e) => { console.error(e); process.exit(1); });
+  if (!r.ok) process.exit(1);
+})().catch((e) => { console.error(e); process.exit(1); });
 '
 
 seed_mastodon() {
