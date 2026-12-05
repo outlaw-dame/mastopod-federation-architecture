@@ -46,6 +46,12 @@ function mockRelayActor() {
   );
 }
 
+function firstFollowActivity(queue: { enqueueOutboxIntent: { mock: { calls: unknown[][] } } }): string {
+  const intent = queue.enqueueOutboxIntent.mock.calls[0]?.[0] as { activity: string } | undefined;
+  if (!intent) throw new Error("no Follow was enqueued");
+  return intent.activity;
+}
+
 async function followOnce(service: ApRelaySubscriptionService) {
   // runSubscriptionPass is private; start() runs it asynchronously.
   await (service as any).runSubscriptionPass();
@@ -78,7 +84,7 @@ describe("relay acceptance tracking", () => {
     const { service, queue } = makeService();
     await followOnce(service);
     expect(queue.enqueueOutboxIntent).toHaveBeenCalledTimes(1);
-    const follow = JSON.parse(queue.enqueueOutboxIntent.mock.calls[0][0].activity);
+    const follow = JSON.parse(firstFollowActivity(queue));
 
     expect(await service.getAcceptedRelayTargets()).toEqual([]);
     expect((await service.getRelayStatuses())[0]?.state).toBe("pending");
@@ -95,7 +101,7 @@ describe("relay acceptance tracking", () => {
     mockRelayActor();
     const { service, queue } = makeService();
     await followOnce(service);
-    const followId = JSON.parse(queue.enqueueOutboxIntent.mock.calls[0][0].activity).id;
+    const followId = JSON.parse(firstFollowActivity(queue)).id;
     expect(await service.handleRelayResponse(RELAY, { type: "Accept", object: followId })).toBe(true);
   });
 
@@ -103,7 +109,7 @@ describe("relay acceptance tracking", () => {
     mockRelayActor();
     const { service, queue } = makeService();
     await followOnce(service);
-    const follow = JSON.parse(queue.enqueueOutboxIntent.mock.calls[0][0].activity);
+    const follow = JSON.parse(firstFollowActivity(queue));
     expect(await service.handleRelayResponse("https://evil.test/actor", { type: "Accept", object: follow })).toBe(false);
     expect(await service.getAcceptedRelayTargets()).toEqual([]);
   });
@@ -121,7 +127,7 @@ describe("relay acceptance tracking", () => {
     mockRelayActor();
     const { service, queue } = makeService();
     await followOnce(service);
-    const follow = JSON.parse(queue.enqueueOutboxIntent.mock.calls[0][0].activity);
+    const follow = JSON.parse(firstFollowActivity(queue));
     await service.handleRelayResponse(RELAY, { type: "Accept", object: follow });
     await new Promise((r) => setTimeout(r, 2));
     await service.handleRelayResponse(RELAY, { type: "Reject", object: follow });
@@ -134,7 +140,7 @@ describe("relay acceptance tracking", () => {
     const redis = fakeRedis();
     const { service, queue } = makeService(redis);
     await followOnce(service);
-    const follow = JSON.parse(queue.enqueueOutboxIntent.mock.calls[0][0].activity);
+    const follow = JSON.parse(firstFollowActivity(queue));
     await service.handleRelayResponse(RELAY, { type: "Accept", object: follow });
     // Force the follow to look stale and run another pass.
     const key = [...redis.store.keys()][0]!;
