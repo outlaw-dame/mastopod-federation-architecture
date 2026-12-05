@@ -226,6 +226,43 @@ Use a separate recovery target and keep the current authorization authority
 reachable from it. The rehearsal may exercise these components with synthetic
 data while archive qualification proceeds separately.
 
+### Hosted helper trust boundaries (required before positive signup)
+
+The present ActivityPods hosted-staging mode is **provider admission only**.
+It must not be used as a generic capability for a privileged coordinator,
+issuer, dataset administrator or signing worker. All three privileged helpers
+currently have disposable-only fixtures and need independently reviewed
+role-specific hosted activation. A helper running on another loopback port
+inside the same container is **not** automatically credential-isolated from
+the provider process; use separate containers/OS identities, private network
+exposure, and demonstrably isolated secret injection. Never copy fixture
+passwords into Railway.
+
+| Role | May hold | Must never hold |
+| --- | --- | --- |
+| Ordinary ActivityPods provider | approved-app/owner proof, restricted provider-to-coordinator MAC | Jena dataset admin password, issuer private signing key, coordinator/attestor privileged PG login |
+| Reservation coordinator | narrow PG reservation worker login, distinct provider and issuer MAC keys | Jena admin password, issuer private signing key, provider bearer/session credentials |
+| One-time claim issuer | narrow PG issuer login and dedicated Ed25519 claim-signing key | Jena admin password, coordinator worker login, user password, provider session credentials |
+| Dataset administrator | narrow PG claim ledger login, issuer **public** key and separately scoped dataset-create/Fuseki credentials | issuer private key, provider grants/bearer, unrestricted provider SQL authority |
+| Restored provider | strictly necessary read/proof roles only | capability to lower immutable authorization high-water or mint credentials without current owner consent |
+
+Each helper must have a separate admission policy that authenticates its
+service identity, exact staging project/environment, role-specific target
+and restricted credentials; the provider-only signed authorization does not
+prove those helper identities. No privileged helper may accept Internet
+traffic. A private Railway address alone is not authorization: use
+cryptographic request authentication, short-lived one-time PostgreSQL
+reservation/ticket fences, bounded request bodies and authenticated replies.
+
+Acceptance must include an environment/credential inventory with only variable
+**names**, independently validated SQL role privileges, denied privilege
+inheritance, wrong-service-role and cross-account IDOR attempts, forged/replayed
+tickets, concurrent claims, uncertain SQL/Fuseki acknowledgments, restart,
+credential rotation, and denial after expiry or removal of staging
+authorization. All assertions must be observed in a genuinely hosted,
+two-account, multi-worker rehearsal. Do not expose or log real credential
+values, user identities, access tokens, SQL DSNs or private keys.
+
 ### Run in order
 
 | Step | Expected evidence |
