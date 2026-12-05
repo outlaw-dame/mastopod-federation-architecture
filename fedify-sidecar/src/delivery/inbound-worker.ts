@@ -1394,14 +1394,26 @@ export class InboundWorker {
         ? countActivityRecipients(activity, this.config.domain)
         : { total: 0, local: 0 };
 
-      // Step 4.1: Detect sidecar-managed actors by actor URI path.
-      // Sidecar actors (e.g. /users/relay) take the Stream2 fast-path regardless
-      // of whether they are on the local domain; ActivityPods never manages them.
+      // Step 4.1: Detect sidecar-managed actors by actor URI.
+      // Sidecar actors (e.g. https://<domain>/users/relay) take the Stream2
+      // fast-path; ActivityPods never manages them. Only OUR origin counts:
+      // a remote account that merely lives at /users/relay or /users/provider
+      // on another server is an ordinary remote actor and must still reach
+      // the local recipients it addressed. Without a configured domain we
+      // cannot tell, so we fail safe and forward normally.
       const isSidecarActor = (() => {
         if (!this.config.sidecarActorPaths) return false;
+        const localDomain = typeof this.config.domain === "string"
+          ? this.config.domain.trim().toLowerCase()
+          : "";
+        if (localDomain.length === 0) return false;
         try {
-          const actorPath = new URL(verifiedActorUri).pathname;
-          return this.config.sidecarActorPaths.has(actorPath);
+          const actorUrl = new URL(verifiedActorUri);
+          if (actorUrl.protocol !== "https:") return false;
+          if (actorUrl.host.toLowerCase() !== localDomain && actorUrl.hostname.toLowerCase() !== localDomain) {
+            return false;
+          }
+          return this.config.sidecarActorPaths.has(actorUrl.pathname);
         } catch {
           return false;
         }
