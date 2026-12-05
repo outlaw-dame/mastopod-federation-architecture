@@ -31,6 +31,7 @@ import {
   AtVerifyFailedEvent,
 } from './AtIngressEvents.js';
 import { AtFirehoseDecoder, FirehoseDecodeError } from './AtFirehoseDecoder.js';
+import type { AtCrossSourceCommitDedupe } from './AtCrossSourceCommitDedupe.js';
 import { metrics } from '../../metrics/index.js';
 import { AtIngressEventClassifier } from './AtIngressEventClassifier.js';
 import { AtIngressAuditPublisher } from './AtIngressAuditPublisher.js';
@@ -97,6 +98,8 @@ export interface AtIdentityResolver {
     didDocument?: Record<string, unknown>;
     reason?: string;
   }>;
+  /** Drop anything cached for this DID, so the next lookup asks the authority. */
+  invalidate?(did: string): Promise<void>;
 }
 
 /**
@@ -137,17 +140,35 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     private readonly spamEvaluator?: SpamEvaluator,
     private readonly commitObserver?: AtVerifiedCommitObserver,
     private readonly relevancePolicy?: AtIngressRelevancePolicy,
+    private readonly commitDedupe?: AtCrossSourceCommitDedupe,
   ) {}
+
+  /**
+   * Full repo rebuilds buffer whole CAR files. Verification of different
+   * repos runs side by side, so cap how many rebuilds run at once.
+   */
+  private rebuildsRunning = 0;
+  private readonly rebuildWaiters: Array<() => void> = [];
+  private static readonly MAX_CONCURRENT_REBUILDS = 3;
+
+  private async rebuildLimited(
+    did: string,
+    options: { source?: string | null },
+  ): ReturnType<AtSyncRebuilder['rebuildRepo']> {
+    while (this.rebuildsRunning >= DefaultAtIngressVerifier.MAX_CONCURRENT_REBUILDS) {
+      await new Promise<void>((resolve) => this.rebuildWaiters.push(resolve));
+    }
+    this.rebuildsRunning += 1;
+    try {
+      return await this.syncRebuilder.rebuildRepo(did, options);
+    } finally {
+      this.rebuildsRunning -= 1;
+      this.rebuildWaiters.shift()?.();
+    }
+  }
 
   async handleRawEvent(envelope: AtFirehoseRawEnvelope): Promise<boolean> {
     try {
-      // 1. Check deduplication
-      const isDuplicate = await this.classifier.isDuplicate(envelope.source, envelope.seq);
-      if (isDuplicate) {
-        await this.publishFailure(envelope, 'dedupe_rejected', { reason: 'already processed' });
-        return true; // Handled
-      }
-
       // 2. Decode full payload
       let decoded: any;
       try {
@@ -185,23 +206,46 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
         });
         if (!decision.relevant) {
           // Irrelevant DIDs are silently dropped, not logged as failures.
-          await this.classifier.markProcessed(envelope.source, envelope.seq);
+          // Nothing was published for them, so there is nothing a replay
+          // could repeat: skip the per-source replay bookkeeping, which
+          // would otherwise cost two Redis round trips for nearly every
+          // frame on a full relay.
           return true;
         }
       }
 
+      // Replay guard: a frame this source already delivered and we handled.
+      if (await this.classifier.isDuplicate(envelope.source, envelope.seq)) {
+        await this.publishFailure(envelope, 'dedupe_rejected', { reason: 'already processed' });
+        return true;
+      }
+
+      // The same commit arrives once per relay or PDS we take it from.
+      const commitRev = eventType === '#commit' && typeof body?.rev === 'string' ? body.rev as string : null;
+      if (commitRev && did && this.commitDedupe && await this.commitDedupe.seen(did, commitRev)) {
+        metrics.atIngressCrossSourceDuplicates.inc({ source_host: sourceHostLabel(envelope.source) });
+        await this.classifier.markProcessed(envelope.source, envelope.seq);
+        return true;
+      }
+
       switch (eventType) {
         case '#commit':
-          await this.handleCommit(envelope, did, body, decision);
+          // Only a commit that verified and was handled stops later copies:
+          // a bad or failed copy from one source must not hide a good one.
+          if (await this.handleCommit(envelope, did, body, decision) && commitRev && did && this.commitDedupe) {
+            await this.commitDedupe.remember(did, commitRev);
+          }
           break;
         case '#identity':
           await this.handleIdentity(envelope, did);
           break;
         case '#account':
-          await this.handleAccount(envelope, did, body);
+          if (await this.sourceSpeaksFor(envelope, did)) await this.handleAccount(envelope, did, body);
           break;
         case '#sync':
-          if (decision.scope !== 'interaction') await this.handleSync(envelope, did);
+          if (decision.scope !== 'interaction' && await this.sourceSpeaksFor(envelope, did)) {
+            await this.handleSync(envelope, did);
+          }
           break;
         case '#info':
           // Control frames are silently ignored.
@@ -251,10 +295,10 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     did: string | null,
     body: any,
     decision: AtIngressRelevanceDecision,
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (!did) {
       await this.publishFailure(envelope, 'decode_failed', { reason: 'missing DID in commit' });
-      return;
+      return false;
     }
 
     const interactionOnly = decision.scope === 'interaction';
@@ -272,13 +316,13 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
         result.failureReason ?? 'signature_invalid',
         { reason: result.reason },
       );
-      return;
+      return false;
     }
 
     if (result.requiresSync) {
       // A full repo rebuild is only worth it for repos admitted as a whole.
-      if (interactionOnly) return;
-      const syncResult = await this.syncRebuilder.rebuildRepo(did, {
+      if (interactionOnly) return false;
+      const syncResult = await this.rebuildLimited(did, {
         source: envelope.source,
       });
 
@@ -286,8 +330,9 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
         await this.publishFailure(envelope, 'sync_rebuild_failed', {
           reason: syncResult.reason ?? result.reason ?? 'commit verification requested repo rebuild',
         });
+        return false;
       }
-      return;
+      return true;
     }
 
     // Emit a trusted event for each operation in the commit
@@ -297,12 +342,14 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
         : result.ops;
       let publishedInteraction = false;
       for (const op of ops) {
-        // Spam evaluation: only check post creates — deletes/updates are benign.
+        // Spam evaluation: post creates and long-form document writes.
         if (
           this.spamEvaluator &&
-          op.action === 'create' &&
-          op.collection === 'app.bsky.feed.post' &&
-          op.record
+          op.record &&
+          ((op.action === 'create' && op.collection === 'app.bsky.feed.post') ||
+            // Long-form documents are taken from repos nobody here follows,
+            // so they are checked on every write, edits included.
+            ((op.action === 'create' || op.action === 'update') && op.collection === 'site.standard.document'))
         ) {
           const envelope_ = buildEnvelopeFromAT({
             did,
@@ -334,6 +381,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           eventType: '#commit',
           verifiedAt: new Date().toISOString(),
           source: envelope.source,
+          ...(decision.reason === 'standard_site_document' ? { admission: 'standard_site' as const } : {}),
           commit: {
             rev: body.rev,
             operation: op.action,
@@ -372,6 +420,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
         }
       }
     }
+    return true;
   }
 
   private async handleIdentity(envelope: AtFirehoseRawEnvelope, did: string | null): Promise<void> {
@@ -380,7 +429,9 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
       return;
     }
 
-    // Identity events are hints; we must re-resolve from authority.
+    // Identity events are hints; we must re-resolve from authority, and a
+    // cached document is exactly what the event says may be out of date.
+    await this.identityResolver.invalidate?.(did);
     const result = await this.identityResolver.resolveIdentity(did);
 
     if (!result.success || !result.didDocument) {
@@ -402,6 +453,32 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     };
 
     await this.eventPublisher.publish(INGRESS_TOPIC, ingressEvent as any);
+  }
+
+  /**
+   * A PDS speaks only for the accounts it hosts. Commits are signed by the
+   * account's key, so any source may carry them, but an #account or #sync
+   * frame is a bare claim: from a PDS it counts only when the account's DID
+   * document names that PDS. Otherwise any PDS we listen to could mark other
+   * people's accounts deleted or taken down and wipe them from search.
+   * Relays keep their current standing.
+   */
+  private async sourceSpeaksFor(envelope: AtFirehoseRawEnvelope, did: string | null): Promise<boolean> {
+    if (envelope.sourceType !== 'pds' || !did) return true;
+    const sourceHost = hostOf(envelope.source);
+    const result = await this.identityResolver.resolveIdentity(did);
+    if (!result.success || !result.didDocument) {
+      await this.publishFailure(envelope, 'did_resolution_failed', result.reason ? { reason: result.reason } : {});
+      return false;
+    }
+    const pdsHost = atprotoPdsHost(result.didDocument);
+    if (sourceHost && pdsHost && sourceHost === pdsHost) return true;
+    await this.publishFailure(envelope, 'source_not_authoritative', {
+      reason: 'PDS frame about an account the DID document hosts elsewhere',
+      sourceHost: sourceHost ?? 'unknown',
+      pdsHost: pdsHost ?? 'none',
+    });
+    return false;
   }
 
   private async handleAccount(envelope: AtFirehoseRawEnvelope, did: string | null, body: any): Promise<void> {
@@ -438,7 +515,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     }
 
     // Sync events trigger a full repo rebuild; they are NOT forwarded to ingress.v1
-    const result = await this.syncRebuilder.rebuildRepo(did, {
+    const result = await this.rebuildLimited(did, {
       source: envelope.source,
     });
 
@@ -488,4 +565,37 @@ export function isPoisonError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   if ((err as { transient?: unknown }).transient === false) return true;
   return err instanceof RangeError || err instanceof SyntaxError;
+}
+
+/** Host of a configured firehose source, for a bounded metric label. */
+function sourceHostLabel(source: string): string {
+  try {
+    return new URL(source).host || "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+function hostOf(url: string): string | null {
+  try {
+    return new URL(url).host.toLowerCase() || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Host of the #atproto_pds service in a DID document, if it has one. */
+export function atprotoPdsHost(didDocument: Record<string, unknown>): string | null {
+  const services = didDocument['service'];
+  if (!Array.isArray(services)) return null;
+  for (const service of services) {
+    if (!service || typeof service !== 'object') continue;
+    const { id, type, serviceEndpoint } = service as Record<string, unknown>;
+    const isPds = (typeof id === 'string' && (id === '#atproto_pds' || id.endsWith('#atproto_pds'))) &&
+      (type === undefined || type === 'AtprotoPersonalDataServer');
+    if (!isPds || typeof serviceEndpoint !== 'string') continue;
+    const host = hostOf(serviceEndpoint);
+    if (host) return host;
+  }
+  return null;
 }

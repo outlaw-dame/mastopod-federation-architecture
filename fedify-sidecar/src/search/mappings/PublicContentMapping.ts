@@ -80,6 +80,25 @@ export const PublicContentMapping = {
         doc_values: false,
       },
 
+      // Long-form documents (standard.site): kind, headline, standfirst and
+      // the public address of the page. Posts leave these out.
+      contentKind: { type: 'keyword' },
+      title: {
+        type: 'text',
+        analyzer: 'content_text_analyzer',
+      },
+      summary: {
+        type: 'text',
+        analyzer: 'content_text_analyzer',
+      },
+      url: {
+        type: 'keyword',
+        index: false,
+        doc_values: false,
+      },
+      // Lets a publication's opt-out or deletion remove its documents.
+      publicationUri: { type: 'keyword' },
+
       createdAt: {
         type: 'date',
         format: 'strict_date_optional_time||epoch_millis',

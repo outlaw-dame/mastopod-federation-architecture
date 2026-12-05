@@ -2,6 +2,38 @@ import { describe, expect, it, vi } from "vitest";
 import { HttpAtIdentityResolver } from "../ingress/HttpAtIdentityResolver.js";
 
 describe("HttpAtIdentityResolver", () => {
+  it("after invalidate, asks the authority again but keeps the last good document if it can't be reached", async () => {
+    let up = true;
+    let version = 1;
+    const fetchImpl = vi.fn(async () => {
+      if (!up) throw new TypeError("fetch failed");
+      return jsonResponse({ id: "did:plc:alice", alsoKnownAs: [], service: [], v: version });
+    });
+    const resolver = new HttpAtIdentityResolver({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      resolveTxtImpl: vi.fn().mockResolvedValue([]),
+      maxAttempts: 1,
+      didDocumentCacheTtlMs: 300_000,
+    });
+    expect((await resolver.resolveIdentity("did:plc:alice")).didDocument).toMatchObject({ v: 1 });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    // The authority is down when the account announces a change.
+    up = false;
+    await resolver.invalidate("did:plc:alice");
+    const during = await resolver.resolveIdentity("did:plc:alice");
+    expect(during.success).toBe(true);
+    expect(during.didDocument).toMatchObject({ v: 1 });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+
+    // Once it is back, the new document replaces the old one.
+    up = true;
+    version = 2;
+    await resolver.invalidate("did:plc:alice");
+    expect((await resolver.resolveIdentity("did:plc:alice")).didDocument).toMatchObject({ v: 2 });
+    expect((await resolver.resolveIdentity("did:plc:alice")).didDocument).toMatchObject({ v: 2 });
+  });
+
   it("resolves a did:plc document and confirms the handle via DNS TXT", async () => {
     const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
       expect(String(input)).toBe("https://plc.directory/did%3Aplc%3Aalice");

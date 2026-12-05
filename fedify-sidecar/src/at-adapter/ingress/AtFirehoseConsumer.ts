@@ -30,6 +30,7 @@ import { AtFirehoseRawEnvelope } from './AtIngressEvents.js';
 import { EventPublisher } from '../../core-domain/events/CoreIdentityEvents.js';
 import { AT_SYNC_MAX_FRAME_BYTES } from './AtExternalFirehosePayloadLimits.js';
 import { withRedisFenceDeadline } from './RedisFenceDeadline.js';
+import { metrics } from '../../metrics/index.js';
 
 // ---------------------------------------------------------------------------
 // Constants & Configuration
@@ -161,6 +162,7 @@ class FirehoseConnection {
   private leaseTimer: NodeJS.Timeout | null = null;
   private renewingLease = false;
   private leaseReleasePromise: Promise<void> | null = null;
+  private readonly sourceHost: string;
 
   constructor(
     private readonly source: AtFirehoseSource,
@@ -170,6 +172,10 @@ class FirehoseConnection {
     private readonly rawTopic: string,
     private readonly sourceFence?: FirehoseSourceFence,
   ) {
+    // Sources are a configured list of at most eight, so the label is bounded.
+    this.sourceHost = (() => {
+      try { return new URL(source.url).host; } catch { return "invalid"; }
+    })();
     this.initialConnection = new Promise<void>((resolve, reject) => {
       this.resolveInitial = resolve;
       this.rejectInitial = reject;
@@ -481,6 +487,7 @@ class FirehoseConnection {
     const envelope: AtFirehoseRawEnvelope = {
       seq: header.seq,
       source: this.source.url,
+      sourceType: this.source.sourceType,
       receivedAt: new Date().toISOString(),
       eventType: header.eventType,
       did: header.did,
@@ -490,6 +497,7 @@ class FirehoseConnection {
     // frame during broker congestion or a partial network failure.
     const lease = this.sourceFence ? this.requireLease() : null;
     await this.eventPublisher.publish(this.rawTopic, envelope as any);
+    metrics.atFirehoseFramesBySource.inc({ source_host: this.sourceHost, source_type: this.source.sourceType });
     if (!this.isRunning || this.ws !== socket ||
         socket.readyState !== WebSocket.OPEN) return;
     if (header.seq > 0) {

@@ -18,6 +18,7 @@ import {
   AcceptAllAtIngressRelevancePolicy,
   type AtIngressRelevancePolicy,
 } from "./AtIngressRelevancePolicy.js";
+import { RedisAtCrossSourceCommitDedupe } from "./AtCrossSourceCommitDedupe.js";
 import { AtIngressRuntime, type AtIngressRuntimeConfig, type AtIngressRuntimeLogger } from "./AtIngressRuntime.js";
 import { HttpAtIdentityResolver, type HttpAtIdentityResolverOptions } from "./HttpAtIdentityResolver.js";
 import { HttpAtSyncRebuilder, type HttpAtSyncRebuilderOptions } from "./HttpAtSyncRebuilder.js";
@@ -36,6 +37,11 @@ export interface AtExternalFirehoseBootstrapOptions {
   commitVerifier?: AtCommitVerifier | null;
   logger?: AtIngressRuntimeLogger;
   identityResolverOptions?: HttpAtIdentityResolverOptions;
+  /**
+   * Share one resolver (and its cache) with the commit verifier, so an
+   * #identity event or a key rotation clears the document both use.
+   */
+  identityResolver?: HttpAtIdentityResolver;
   syncRebuilderOptions?: Omit<HttpAtSyncRebuilderOptions, "repoRegistry" | "identityResolver">;
   spamEvaluator?: SpamEvaluator;
   commitObserver?: AtVerifiedCommitObserver;
@@ -100,7 +106,7 @@ export function buildAtExternalFirehoseBootstrap(
   const classifier = new Phase55AEventClassifier(options.redis);
   const relevancePolicy = options.relevancePolicy ?? new AcceptAllAtIngressRelevancePolicy();
   const auditPublisher = new DefaultAtIngressAuditPublisher(options.eventPublisher);
-  const identityResolver = new HttpAtIdentityResolver(options.identityResolverOptions);
+  const identityResolver = options.identityResolver ?? new HttpAtIdentityResolver(options.identityResolverOptions);
   const syncRebuilder = new HttpAtSyncRebuilder({
     repoRegistry: options.repoRegistry,
     identityResolver,
@@ -117,6 +123,7 @@ export function buildAtExternalFirehoseBootstrap(
     options.spamEvaluator,
     options.commitObserver,
     relevancePolicy,
+    new RedisAtCrossSourceCommitDedupe(options.redis),
   );
   const runtime = new AtIngressRuntime({
     config: options.runtimeConfig,

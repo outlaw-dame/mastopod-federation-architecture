@@ -37,6 +37,8 @@ export interface PublicContentStore {
     did?: string;
     handle?: string;
   }): Promise<void>;
+  /** Remove every document of a standard.site publication. */
+  deleteByPublication?(publicationUri: string): Promise<void>;
 }
 
 export type OpenSearchClient = PublicContentStore;
@@ -65,7 +67,21 @@ export class PublicContentIndexWriter {
     const targetDocId = await this.dedupService.resolveStableDocId(event);
     const existingDoc = await this.osClient.get(targetDocId);
 
-    if (existingDoc && existingDoc.sourceKind === 'remote' && event.sourceKind === 'remote') {
+    // An upsert for the object the document already holds (same at-uri or
+    // same ActivityPub id) is an edit, not a duplicate from another protocol.
+    const sameObject = !!existingDoc && isSameObject(existingDoc, event);
+    // A deleted document stays deleted: a late or retried edit must not
+    // bring it back.
+    if (existingDoc && sameObject && existingDoc.isDeleted) {
+      await this.publishAliases(event, targetDocId);
+      return;
+    }
+    if (existingDoc && sameObject && !existingDoc.isDeleted && sameContent(existingDoc, event)) {
+      // A replay of what is already indexed: only heal the aliases.
+      await this.publishAliases(event, targetDocId);
+      return;
+    }
+    if (existingDoc && !sameObject && existingDoc.sourceKind === 'remote' && event.sourceKind === 'remote') {
       const shouldMerge = await this.dedupService.shouldMergeRemoteDuplicate(existingDoc, event);
       if (!shouldMerge) {
         // A prior non-transactional bulk request may have persisted the document
@@ -77,7 +93,7 @@ export class PublicContentIndexWriter {
       }
     }
 
-    const doc = this.buildDocument(event, targetDocId, existingDoc);
+    const doc = this.buildDocument(event, targetDocId, existingDoc, sameObject);
     await this.osClient.upsert(targetDocId, doc);
     await this.publishAliases(event, targetDocId);
   }
@@ -247,6 +263,10 @@ export class PublicContentIndexWriter {
     }
   }
 
+  async onDeleteByPublication(event: { publicationUri: string }): Promise<void> {
+    await this.osClient.deleteByPublication?.(event.publicationUri);
+  }
+
   async onDeleteByAuthor(event: SearchPublicDeleteByAuthorV1): Promise<void> {
     await this.osClient.deleteByAuthor(event.author);
   }
@@ -255,6 +275,7 @@ export class PublicContentIndexWriter {
     event: SearchPublicUpsertV1,
     targetDocId: string,
     existingDoc: PublicContentDocument | null,
+    sameObject = false,
   ): Partial<PublicContentDocument> {
     const doc: Partial<PublicContentDocument> = existingDoc
       ? { ...existingDoc }
@@ -274,9 +295,29 @@ export class PublicContentIndexWriter {
           hasMedia: event.media?.hasMedia || false,
           mediaCount: event.media?.mediaCount || 0,
           ...(event.media?.items?.length ? { mediaItems: event.media.items } : {}),
+          ...articleFields(event),
           isDeleted: false,
           indexedAt: new Date().toISOString(),
         };
+
+    if (existingDoc && sameObject) {
+      // An edit replaces what the author can change; first-seen time,
+      // engagement and protocol presence stay.
+      doc.text = event.content.text;
+      doc.langs = event.content.langs;
+      doc.tags = event.content.tags;
+      doc.emojis = event.content.emojis;
+      doc.replyToStableId = event.relations?.replyToStableId;
+      doc.quoteOfStableId = event.relations?.quoteOfStableId;
+      delete doc.contentKind;
+      delete doc.title;
+      delete doc.summary;
+      delete doc.url;
+      delete doc.publicationUri;
+      Object.assign(doc, articleFields(event));
+      doc.updatedAt = new Date().toISOString();
+      doc.indexedAt = doc.updatedAt;
+    }
 
     delete doc.embedding;
     delete doc.sparseEmbedding;
@@ -316,4 +357,63 @@ export class PublicContentIndexWriter {
     }
     return stableDocId;
   }
+}
+
+/**
+ * Whether an upsert is the author editing the object the document holds.
+ * For ATProto the at-uri names the repo whose signature the commit carried.
+ * For ActivityPub the object must still belong to the same author, on the
+ * author's own host, so a server can't rewrite another server's post by
+ * reusing its id.
+ */
+function isSameObject(existing: PublicContentDocument, event: SearchPublicUpsertV1): boolean {
+  // A document both protocols wrote (a local post published on both) keeps
+  // its first text: the two copies differ in length and markup, and letting
+  // each delivery overwrite the other would make it flip back and forth.
+  const presence = existing.protocolPresence ?? [];
+  if (presence.length !== 1 || presence[0] !== event.protocolSource) return false;
+  if (event.at?.uri && existing.at?.uri === event.at.uri) {
+    return !!event.at.did && existing.at.did === event.at.did && event.at.uri.startsWith(`at://${event.at.did}/`);
+  }
+  if (event.ap?.objectUri && existing.ap?.objectUri === event.ap.objectUri) {
+    const author = event.author.apUri;
+    if (!author || existing.author.apUri !== author) return false;
+    return sameHost(event.ap.objectUri, author);
+  }
+  return false;
+}
+
+function sameHost(a: string, b: string): boolean {
+  try {
+    return new URL(a).host.toLowerCase() === new URL(b).host.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+function articleFields(event: SearchPublicUpsertV1): Partial<PublicContentDocument> {
+  const c = event.content;
+  return {
+    ...(c.kind ? { contentKind: c.kind } : {}),
+    ...(c.title ? { title: c.title } : {}),
+    ...(c.summary ? { summary: c.summary } : {}),
+    ...(c.url ? { url: c.url } : {}),
+    ...(c.publicationUri ? { publicationUri: c.publicationUri } : {}),
+  };
+}
+
+/** True when an upsert carries nothing the indexed document lacks. */
+function sameContent(existing: PublicContentDocument, event: SearchPublicUpsertV1): boolean {
+  const c = event.content;
+  const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  return existing.text === c.text &&
+    same(existing.title, c.title) &&
+    same(existing.summary, c.summary) &&
+    same(existing.url, c.url) &&
+    same(existing.publicationUri, c.publicationUri) &&
+    same(existing.tags, c.tags) &&
+    same(existing.langs, c.langs) &&
+    same(existing.replyToStableId, event.relations?.replyToStableId) &&
+    same(existing.quoteOfStableId, event.relations?.quoteOfStableId) &&
+    (!event.media || (existing.hasMedia === event.media.hasMedia && existing.mediaCount === event.media.mediaCount));
 }

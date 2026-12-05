@@ -51,6 +51,13 @@ export interface AtFirehoseRawEnvelope {
    */
   source: string;
 
+  /**
+   * Whether the source is a relay or a single PDS. A PDS speaks only for the
+   * accounts it hosts, so account-level frames from a PDS are checked against
+   * the account's DID document. Absent on frames written before this field.
+   */
+  sourceType?: 'relay' | 'pds';
+
   /** ISO-8601 UTC timestamp of local receipt. */
   receivedAt: string;
 
@@ -86,6 +93,13 @@ export interface AtIngressEvent {
 
   /** DID of the account this event concerns. */
   did: string;
+
+  /**
+   * Set when the event was admitted only because it is a standard.site
+   * record from a repo nobody here follows. Search indexes it; the
+   * protocol bridge leaves it alone.
+   */
+  admission?: 'standard_site';
 
   /** Verified event type (never #sync or #info — those are handled separately). */
   eventType: '#commit' | '#identity' | '#account';
@@ -211,6 +225,7 @@ export interface AtVerifyFailedEvent {
     | 'account_reconciliation_failed'
     | 'sync_rebuild_failed'
     | 'dedupe_rejected'
+    | 'source_not_authoritative'
     | 'processing_failed';
 
   /** Optional structured details for debugging. */

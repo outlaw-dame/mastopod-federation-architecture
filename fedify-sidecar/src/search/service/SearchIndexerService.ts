@@ -31,6 +31,10 @@ import {
 import { SearchEventBus } from './SearchEventBus.js';
 import { collectApFirehoseEvents, type CollectedSearchEvent } from './ApSearchProjectionCollector.js';
 import { collectAtIngressEvents, isBatchableAtIngressEvent } from './AtSearchProjectionCollector.js';
+import {
+  InMemoryStandardSitePublicationStore,
+  RedisStandardSitePublicationStore,
+} from '../projectors/StandardSiteProjection.js';
 import type { IdentityAliasResolver, ResolvedIdentity } from '../identity/IdentityAliasResolver.js';
 import type {
   SearchPublicUpsertV1,
@@ -182,13 +186,19 @@ export class SearchIndexerService {
     this.bus.on('search.public.delete.v1', async (payload) => { await this.writer.onDelete(payload as SearchPublicDeleteV1); });
     this.authorWriter = new PublicAuthorIndexWriter(this.authorStore);
     this.bus.on('search.public.delete-by-author.v1', async (payload) => { await this.writer.onDeleteByAuthor(payload as SearchPublicDeleteByAuthorV1); });
+    this.bus.on('search.public.delete-by-publication.v1', async (payload) => { await this.writer.onDeleteByPublication(payload as { publicationUri: string }); });
     this.bus.on('search.author.upsert.v1', async (payload) => { await this.authorWriter.onUpsert(payload as SearchAuthorUpsertV1); });
     this.bus.on('search.author.delete.v1', async (payload) => { await this.authorWriter.onDelete(payload as SearchAuthorDeleteV1); });
     this.projector = new ApSearchProjector(this.identityResolver, this.bus);
     this.atConsentStore = config.redis
       ? new RedisAtSearchConsentStore(config.redis)
       : new InMemoryAtSearchConsentStore();
-    this.atProjector = new AtSearchProjector(this.identityResolver, this.bus, this.atConsentStore);
+    this.atProjector = new AtSearchProjector(
+      this.identityResolver,
+      this.bus,
+      this.atConsentStore,
+      config.redis ? new RedisStandardSitePublicationStore(config.redis) : new InMemoryStandardSitePublicationStore(),
+    );
   }
 
   private subscribedTopics(): string[] {

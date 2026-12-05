@@ -294,6 +294,71 @@ export interface DefaultAtIngressRelevancePolicyOptions {
   cacheMaxEntries?: number;
   maxCandidates?: number;
   now?: () => number;
+  /**
+   * Take standard.site long-form documents and publications from every repo,
+   * not only followed ones. They are rare (a few hundred thousand in total
+   * across the network) and are what people search for. Default true.
+   */
+  standardSite?: boolean;
+  /**
+   * Per-repo cap on standard.site frames taken from repos nobody here
+   * follows, so one account can't flood search with documents.
+   */
+  standardSiteBudget?: AtIngressStandardSiteBudget;
+}
+
+/** How many standard.site frames an unfollowed repo may still send this hour. */
+export interface AtIngressStandardSiteBudget {
+  take(did: string): Promise<boolean>;
+}
+
+/**
+ * Default cap: 180 standard.site frames per repo per hour. The cap counts
+ * frames before cross-source deduplication, so with three relays one
+ * account still gets about 60 documents an hour.
+ */
+export const STANDARD_SITE_FRAMES_PER_REPO_PER_HOUR = 180;
+
+export class InMemoryAtIngressStandardSiteBudget implements AtIngressStandardSiteBudget {
+  private readonly counts = new Map<string, { hour: number; n: number }>();
+  constructor(
+    private readonly limit = STANDARD_SITE_FRAMES_PER_REPO_PER_HOUR,
+    private readonly now: () => number = Date.now,
+    private readonly maxEntries = 100_000,
+  ) {}
+  async take(did: string): Promise<boolean> {
+    const hour = Math.floor(this.now() / 3_600_000);
+    const entry = this.counts.get(did);
+    const n = entry && entry.hour === hour ? entry.n : 0;
+    if (n >= this.limit) return false;
+    this.counts.delete(did);
+    if (this.counts.size >= this.maxEntries) {
+      const oldest = this.counts.keys().next().value;
+      if (oldest !== undefined) this.counts.delete(oldest);
+    }
+    this.counts.set(did, { hour, n: n + 1 });
+    return true;
+  }
+}
+
+/**
+ * Redis-backed cap. Frames of one repo are handled one at a time (one
+ * intake lane per DID), so the read-then-write needs no transaction.
+ */
+export class RedisAtIngressStandardSiteBudget implements AtIngressStandardSiteBudget {
+  constructor(
+    private readonly redis: AtIngressRelevanceRedis,
+    private readonly limit = STANDARD_SITE_FRAMES_PER_REPO_PER_HOUR,
+    private readonly now: () => number = Date.now,
+  ) {}
+  async take(did: string): Promise<boolean> {
+    const hour = Math.floor(this.now() / 3_600_000);
+    const key = `${STANDARD_SITE_BUDGET_KEY_PREFIX}${sanitiseDid(did)}:${hour}`;
+    const n = Number.parseInt((await this.redis.get(key)) ?? '0', 10) || 0;
+    if (n >= this.limit) return false;
+    await this.redis.set(key, String(n + 1), 'EX', 3_700);
+    return true;
+  }
 }
 
 export class DefaultAtIngressRelevancePolicy implements AtIngressRelevancePolicy {
@@ -304,6 +369,8 @@ export class DefaultAtIngressRelevancePolicy implements AtIngressRelevancePolicy
   private readonly authorCache: BoundedTtlCache<AuthorClass>;
   private readonly localCache: BoundedTtlCache<LocalAtDidStatus>;
   private readonly maxCandidates: number;
+  private readonly standardSite: boolean;
+  private readonly standardSiteBudget: AtIngressStandardSiteBudget;
 
   constructor(options: DefaultAtIngressRelevancePolicyOptions) {
     this.allowlist = options.allowlist;
@@ -315,6 +382,8 @@ export class DefaultAtIngressRelevancePolicy implements AtIngressRelevancePolicy
     this.authorCache = new BoundedTtlCache(max, ttl, now);
     this.localCache = new BoundedTtlCache(max, ttl, now);
     this.maxCandidates = options.maxCandidates ?? DEFAULT_MAX_CANDIDATES;
+    this.standardSite = options.standardSite !== false;
+    this.standardSiteBudget = options.standardSiteBudget ?? new InMemoryAtIngressStandardSiteBudget();
   }
 
   async classifyFrame(input: { eventType: string; did: string; body: unknown }): Promise<AtIngressRelevanceDecision> {
@@ -333,6 +402,12 @@ export class DefaultAtIngressRelevancePolicy implements AtIngressRelevancePolicy
       candidates.delete(did);
       if (await this.anyLocal(candidates)) {
         return { relevant: true, scope: 'interaction', reason: 'references_local_account' };
+      }
+      if (this.standardSite && hasStandardSiteOp(body['ops'])) {
+        if (await this.standardSiteBudget.take(did)) {
+          return { relevant: true, scope: 'interaction', reason: 'standard_site_document' };
+        }
+        return { relevant: false, scope: 'interaction', reason: 'standard_site_over_budget' };
       }
       if (hasDeleteOp(body['ops']) && await this.interactions.hasInteracted(did)) {
         return { relevant: true, scope: 'interaction', reason: 'delete_from_interacting_repo' };
@@ -364,6 +439,12 @@ export class DefaultAtIngressRelevancePolicy implements AtIngressRelevancePolicy
     const kept: T[] = [];
     let interacted: boolean | undefined;
     for (const op of ops) {
+      // Long-form documents and their publications, including their edits
+      // and deletes, come in from every repo.
+      if (this.standardSite && STANDARD_SITE_COLLECTIONS.has(op.collection)) {
+        kept.push(op);
+        continue;
+      }
       if (op.action === 'delete' || op.collection === PROFILE_COLLECTION) {
         interacted ??= await this.interactions.hasInteracted(did);
         if (interacted) kept.push(op);
@@ -423,6 +504,23 @@ function hasProfileOp(ops: unknown): boolean {
   });
 }
 
+/** standard.site records worth indexing from any repo. */
+export const STANDARD_SITE_COLLECTIONS: ReadonlySet<string> = new Set([
+  'site.standard.document',
+  'site.standard.publication',
+]);
+
+function hasStandardSiteOp(ops: unknown): boolean {
+  if (!Array.isArray(ops)) return false;
+  return ops.some((op) => {
+    if (!op || typeof op !== 'object') return false;
+    const path = (op as Record<string, unknown>)['path'];
+    if (typeof path !== 'string') return false;
+    const slash = path.indexOf('/');
+    return slash > 0 && STANDARD_SITE_COLLECTIONS.has(path.slice(0, slash));
+  });
+}
+
 function hasDeleteOp(ops: unknown): boolean {
   if (!Array.isArray(ops)) return false;
   return ops.some((op) => op && typeof op === 'object' && (op as Record<string, unknown>)['action'] === 'delete');
@@ -455,6 +553,7 @@ export class IdentityBindingLocalAtDidDirectory implements LocalAtDidDirectory {
 
 /** Legacy Phase 5.5B allowlist key; kept as the operator "pin" key. */
 const PINNED_KEY_PREFIX = 'at:ingress:allowlist:did:';
+const STANDARD_SITE_BUDGET_KEY_PREFIX = 'at:ingress:standard-site:budget:';
 const FOLLOWED_KEY_PREFIX = 'at:ingress:relevance:followed:';
 const FOLLOW_REF_KEY_PREFIX = 'at:ingress:relevance:follow-ref:';
 const INTERACTED_KEY_PREFIX = 'at:ingress:relevance:interacted:';
@@ -655,6 +754,8 @@ export interface BuildAtIngressRelevanceOptions {
   redis: AtIngressRelevanceRedis;
   identities: IdentityBindingLookup;
   interactionTtlSeconds?: number;
+  /** See DefaultAtIngressRelevancePolicyOptions.standardSite. */
+  standardSite?: boolean;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
 }
 
@@ -676,6 +777,8 @@ export function buildAtIngressRelevance(options: BuildAtIngressRelevanceOptions)
       options.redis,
       options.interactionTtlSeconds ?? 7 * 24 * 60 * 60,
     ),
+    ...(options.standardSite === false ? { standardSite: false } : {}),
+    standardSiteBudget: new RedisAtIngressStandardSiteBudget(options.redis),
   });
   return { policy, followAllowlist };
 }

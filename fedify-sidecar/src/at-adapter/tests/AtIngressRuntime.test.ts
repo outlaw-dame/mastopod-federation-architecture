@@ -41,33 +41,59 @@ describe("AtIngressRuntime", () => {
     });
   });
 
-  it("releases previously started source sockets after a later source fails",async()=>{
-    const broker=createMockConsumer();
-    const firehoseConsumer={
-      start:vi.fn(async(source:{id:string})=>{
-        if(source.id==="second")throw new Error("second source unavailable");
+  it("keeps running the sources that connected when another is down, and retries that one", async () => {
+    const consumer = createMockConsumer();
+    let blackskyUp = false;
+    const firehoseConsumer = {
+      start: vi.fn(async (source: { id: string }) => {
+        if (source.id === "blacksky" && !blackskyUp) throw new Error("relay down");
       }),
-      stop:vi.fn(async()=>undefined),
+      stop: vi.fn().mockResolvedValue(undefined),
     };
-    const runtime=new AtIngressRuntime({
-      config:{
-        brokers:["localhost:9092"],clientId:"test",
-        consumerGroupId:"test",rawTopic:"at.firehose.raw.v1",
-        sources:[
-          {id:"first",url:"wss://one.example.test",sourceType:"relay"},
-          {id:"second",url:"wss://two.example.test",sourceType:"relay"},
+    const runtime = new AtIngressRuntime({
+      config: {
+        brokers: ["localhost:9092"], clientId: "t", consumerGroupId: "t", rawTopic: "at.firehose.raw.v1",
+        sources: [
+          { id: "bluesky", url: "wss://bsky.network", sourceType: "relay" },
+          { id: "blacksky", url: "wss://atproto.africa", sourceType: "relay" },
         ],
       },
       firehoseConsumer,
-      verifier:{handleRawEvent:vi.fn().mockResolvedValue(true)},
-      consumerFactory:()=>broker,
+      verifier: { handleRawEvent: vi.fn().mockResolvedValue(true) },
+      consumerFactory: () => consumer,
+      sourceRetryBaseDelayMs: 5,
+      sourceRetryMaxDelayMs: 5,
     });
-    await expect(runtime.start()).rejects.toThrow(/second source/);
-    expect(firehoseConsumer.stop).toHaveBeenCalledExactlyOnceWith("first");
-    expect(broker.stop).toHaveBeenCalledTimes(1);
-    expect(broker.disconnect).toHaveBeenCalledTimes(1);
+
+    await runtime.start();
+    expect(consumer.stop).not.toHaveBeenCalled();
+    blackskyUp = true;
+    await vi.waitFor(() => {
+      expect(firehoseConsumer.start.mock.calls.filter((c) => c[0].id === "blacksky").length).toBeGreaterThanOrEqual(2);
+    });
     await runtime.stop();
-    expect(firehoseConsumer.stop).toHaveBeenCalledTimes(1);
+    // Both sources were running, so both are stopped.
+    expect(firehoseConsumer.stop.mock.calls.map((c) => c[0]).sort()).toEqual(["blacksky", "bluesky"]);
+  });
+
+  it("fails startup and leaves nothing running when no source connects", async () => {
+    const consumer = createMockConsumer();
+    const firehoseConsumer = {
+      start: vi.fn().mockRejectedValue(new Error("all relays down")),
+      stop: vi.fn().mockResolvedValue(undefined),
+    };
+    const runtime = new AtIngressRuntime({
+      config: {
+        brokers: ["localhost:9092"], clientId: "t", consumerGroupId: "t", rawTopic: "at.firehose.raw.v1",
+        sources: [{ id: "only", url: "wss://bsky.network", sourceType: "relay" }],
+      },
+      firehoseConsumer,
+      verifier: { handleRawEvent: vi.fn().mockResolvedValue(true) },
+      consumerFactory: () => consumer,
+    });
+    await expect(runtime.start()).rejects.toThrow("all relays down");
+    expect(consumer.stop).toHaveBeenCalledTimes(1);
+    expect(consumer.disconnect).toHaveBeenCalledTimes(1);
   });
 
   it("commits malformed raw JSON without trapping the Kafka partition",async()=>{
@@ -150,8 +176,9 @@ describe("AtIngressRuntime", () => {
     });
     await runtime.start();
     const runConfig = consumer.run.mock.calls[0]?.[0] as { eachBatch: (payload: unknown) => Promise<void> };
+    // Both frames are from one repo, so they run in order.
     const frame = (seq: number) => Buffer.from(JSON.stringify({
-      seq, source: "wss://relay.example", eventType: "#commit",
+      seq, source: "wss://relay.example", eventType: "#commit", did: "did:plc:samerepo",
       receivedAt: "2026-12-05T00:00:00Z", rawCborBase64: "AQID",
     }));
     const resolveOffset = vi.fn();
@@ -171,6 +198,117 @@ describe("AtIngressRuntime", () => {
     expect(sleeps[0]).toBeLessThanOrEqual(100);
     expect(sleeps[1]).toBeGreaterThanOrEqual(160);
     expect(sleeps[1]).toBeLessThanOrEqual(200);
+    await runtime.stop();
+  });
+
+  it("verifies different repos side by side and keeps each repo in order", async () => {
+    const consumer = createMockConsumer();
+    const order: string[] = [];
+    let active = 0;
+    let peak = 0;
+    const releases: Array<() => void> = [];
+    const verifier = {
+      handleRawEvent: vi.fn(async (envelope: { did?: string | null; seq: number }) => {
+        active += 1;
+        peak = Math.max(peak, active);
+        order.push(`start ${envelope.did} ${envelope.seq}`);
+        await new Promise<void>((resolve) => releases.push(resolve));
+        order.push(`end ${envelope.did} ${envelope.seq}`);
+        active -= 1;
+        return true;
+      }),
+    };
+    const runtime = new AtIngressRuntime({
+      config: {
+        brokers: ["localhost:9092"], clientId: "test", consumerGroupId: "test",
+        rawTopic: "at.firehose.raw.v1",
+        sources: [{ id: "configured", url: "wss://relay.example", sourceType: "relay" }],
+        verifyConcurrency: 8,
+      },
+      firehoseConsumer: { start: vi.fn().mockResolvedValue(undefined), stop: vi.fn().mockResolvedValue(undefined) },
+      verifier,
+      consumerFactory: () => consumer,
+    });
+    await runtime.start();
+    const runConfig = consumer.run.mock.calls[0]?.[0] as { eachBatch: (payload: unknown) => Promise<void> };
+    const frame = (seq: number, did: string) => Buffer.from(JSON.stringify({
+      seq, did, source: "wss://relay.example", eventType: "#commit",
+      receivedAt: "2026-12-05T00:00:00Z", rawCborBase64: "AQID",
+    }));
+    const resolveOffset = vi.fn();
+    const batchDone = runConfig.eachBatch({
+      batch: { topic: "at.firehose.raw.v1", partition: 0, messages: [
+        { offset: "1", value: frame(1, "did:plc:a") },
+        { offset: "2", value: frame(2, "did:plc:b") },
+        { offset: "3", value: frame(3, "did:plc:a") },
+        { offset: "4", value: frame(4, "did:plc:c") },
+      ] },
+      resolveOffset, heartbeat: vi.fn(async () => undefined), commitOffsetsIfNecessary: vi.fn(async () => undefined),
+      isRunning: () => true, isStale: () => false,
+    });
+    // a, b and c start together; a's second frame waits for its first.
+    await vi.waitFor(() => expect(active).toBe(3));
+    expect(order).not.toContain("start did:plc:a 3");
+    // Finishing b and c first must not commit past a's unfinished frame.
+    releases[1]!(); releases[2]!();
+    await vi.waitFor(() => expect(active).toBe(1));
+    expect(resolveOffset).not.toHaveBeenCalled();
+    releases[0]!();
+    await vi.waitFor(() => expect(order).toContain("start did:plc:a 3"));
+    releases[3]!();
+    await batchDone;
+    expect(peak).toBe(3);
+    expect(order.indexOf("end did:plc:a 1")).toBeLessThan(order.indexOf("start did:plc:a 3"));
+    expect(resolveOffset.mock.calls.at(-1)?.[0]).toBe("4");
+    await runtime.stop();
+  });
+
+  it("waits for every running lane before leaving a batch that failed part way", async () => {
+    const consumer = createMockConsumer();
+    let finished = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const verifier = {
+      handleRawEvent: vi.fn(async () => { await gate; finished += 1; return true; }),
+    };
+    const runtime = new AtIngressRuntime({
+      config: {
+        brokers: ["localhost:9092"], clientId: "test", consumerGroupId: "test",
+        rawTopic: "at.firehose.raw.v1",
+        sources: [{ id: "configured", url: "wss://relay.example", sourceType: "relay" }],
+      },
+      firehoseConsumer: { start: vi.fn().mockResolvedValue(undefined), stop: vi.fn().mockResolvedValue(undefined) },
+      verifier,
+      consumerFactory: () => consumer,
+    });
+    await runtime.start();
+    const runConfig = consumer.run.mock.calls[0]?.[0] as { eachBatch: (payload: unknown) => Promise<void> };
+    const messages = Array.from({ length: 100 }, (_, i) => ({
+      offset: String(i),
+      value: Buffer.from(JSON.stringify({
+        seq: i, did: `did:plc:repo${i % 4}`, source: "wss://relay.example", eventType: "#commit",
+        receivedAt: "2026-12-05T00:00:00Z", rawCborBase64: "AQID",
+      })),
+    }));
+    // The periodic commit fails mid-batch, as it does during a rebalance.
+    const commitOffsetsIfNecessary = vi.fn(async () => { throw new Error("NOT_COORDINATOR"); });
+    const batchDone = runConfig.eachBatch({
+      batch: { topic: "at.firehose.raw.v1", partition: 0, messages },
+      resolveOffset: vi.fn(), heartbeat: vi.fn(async () => undefined), commitOffsetsIfNecessary,
+      isRunning: () => true, isStale: () => false,
+    }).then(() => "resolved", (error: Error) => error.message);
+    let left = false;
+    void batchDone.then(() => { left = true; });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(finished).toBe(0);
+    // The batch must not hand back control while lanes are still running.
+    expect(left).toBe(false);
+    release();
+    expect(await batchDone).toBe("NOT_COORDINATOR");
+    // Nothing still running once the batch has given up.
+    const settled = finished;
+    await new Promise((r) => setTimeout(r, 20));
+    expect(finished).toBe(settled);
     await runtime.stop();
   });
 
@@ -200,7 +338,8 @@ describe("AtIngressRuntime", () => {
       resolveOffset, heartbeat: vi.fn(async () => undefined), commitOffsetsIfNecessary: vi.fn(async () => undefined),
       isRunning: () => running, isStale: () => false,
     });
-    expect(verifier.handleRawEvent).toHaveBeenCalledTimes(2);
+    // No further attempt once the consumer is stopping.
+    expect(verifier.handleRawEvent).toHaveBeenCalledTimes(1);
     expect(resolveOffset).not.toHaveBeenCalled();
     await runtime.stop();
   });

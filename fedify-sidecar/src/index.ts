@@ -3543,8 +3543,8 @@ async function main() {
           });
 
         // Relay intake relevance: only repos local accounts follow, records
-        // that reference local accounts, and later deletes of those records
-        // are verified. AT_INGRESS_RELEVANCE=all restores verify-everything.
+        // that reference local accounts, standard.site documents, and later
+        // deletes of those records are verified. AT_INGRESS_RELEVANCE=all restores verify-everything.
         const atIngressRelevance = buildAtIngressRelevance({
           mode: resolveAtIngressRelevanceMode(process.env["AT_INGRESS_RELEVANCE"]),
           redis: atRedis as any,
@@ -3554,6 +3554,9 @@ async function main() {
             Number.parseInt(process.env["AT_INGRESS_INTERACTION_TTL_SEC"] || `${7 * 24 * 60 * 60}`, 10) ||
               7 * 24 * 60 * 60,
           ),
+          // standard.site long-form posts come in from every repo;
+          // AT_INGRESS_STANDARD_SITE=false limits them to followed repos.
+          standardSite: !/^(false|off|0|no)$/i.test(process.env["AT_INGRESS_STANDARD_SITE"] ?? ""),
           logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
         });
         if (atIngressRelevance.followAllowlist && config.enableAtExternalFirehose) {
@@ -4184,6 +4187,10 @@ async function main() {
                   timeoutMs: config.externalPdsTimeoutMs,
                   maxAttempts: config.externalPdsMaxAttempts,
                   failedResolutionCacheTtlMs: 60_000,
+                  // Documents are dropped on #identity events and refetched once
+                  // when a signature fails, so they can be kept longer than 30 s.
+                  didDocumentCacheTtlMs: 5 * 60_000,
+                  didDocumentCacheMaxEntries: 20_000,
                   ...(atRedisClient ? {
                     redisCache: atRedisClient,
                     redisCacheTtlSeconds: config.didDocCacheTtlSeconds,
@@ -4203,6 +4210,7 @@ async function main() {
                     consumerGroupId: config.atExternalFirehoseConsumerGroupId,
                     rawTopic: config.atExternalFirehoseRawTopic,
                     sources: externalFirehoseSources,
+                    verifyConcurrency: Number.parseInt(process.env["AT_INGRESS_VERIFY_CONCURRENCY"] ?? "", 10) || 32,
                   },
                   redis: atRedis as any,
                   eventPublisher: eventPublisherAdapter,
@@ -4213,11 +4221,7 @@ async function main() {
                     warn: (message, meta) => logger.warn(meta || {}, message),
                     error: (message, meta) => logger.error(meta || {}, message),
                   },
-                  identityResolverOptions: {
-                    timeoutMs: config.externalPdsTimeoutMs,
-                    maxAttempts: config.externalPdsMaxAttempts,
-                    failedResolutionCacheTtlMs: 60_000,
-                  },
+                  identityResolver: externalIdentityResolver,
                   syncRebuilderOptions: {
                     fetchImpl: fetch,
                     timeoutMs: config.externalPdsTimeoutMs,
