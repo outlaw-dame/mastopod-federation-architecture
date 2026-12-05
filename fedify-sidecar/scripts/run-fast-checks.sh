@@ -50,6 +50,8 @@ npm exec -- vitest run \
   src/utils/tests/safeHttp.test.ts \
   src/utils/tests/OutboxIntentDeduper.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeRuntime.test.ts \
+  src/protocol-bridge/tests/ProtocolBridgeArticleLinkPreview.test.ts \
+  src/protocol-bridge/tests/ProtocolBridgeArticleUpdateRoundTrip.test.ts \
   src/at-adapter/blocks/tests/AtRemoteBlockChecker.test.ts \
   src/utils/tests/textSanitize.test.ts \
   src/protocol-bridge/tests/OpenGraphSecurity.test.ts \
