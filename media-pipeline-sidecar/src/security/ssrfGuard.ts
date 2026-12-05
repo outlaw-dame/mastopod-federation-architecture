@@ -80,6 +80,16 @@ export function isPublicAddress(ip: string): boolean {
   return false;
 }
 
+/**
+ * End-to-end tests only. With NODE_ENV=test and MEDIA_SSRF_TEST_LOOPBACK=true
+ * (both are needed), names under the reserved `.test` TLD (RFC 6761, never
+ * resolvable on the internet) resolve to 127.0.0.1, so a local fixture server
+ * can stand in for a remote host. Any other environment ignores the switch.
+ */
+export function isTestLoopbackHost(host: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.NODE_ENV === 'test' && env.MEDIA_SSRF_TEST_LOOPBACK === 'true' && /^[a-z0-9-]+(\.[a-z0-9-]+)*\.test$/.test(host);
+}
+
 function assertPublicIp(ip: string): void {
   if (!isPublicAddress(ip)) throw new Error(`Blocked non-public address: ${ip}`);
 }
@@ -108,6 +118,7 @@ export async function assertSafeRemoteUrl(rawUrl: string): Promise<URL> {
   }
   const hostname = stripBrackets(url.hostname.trim().toLowerCase());
   assertAllowedHostname(hostname);
+  if (isTestLoopbackHost(hostname)) return url;
 
   if (net.isIP(hostname)) {
     assertPublicIp(hostname);
@@ -142,6 +153,11 @@ export function createSafeLookup(resolve: Resolver = (hostname) => dns.lookup(ho
       assertAllowedHostname(host);
     } catch (error) {
       callback(Object.assign(error as Error, { code: 'ESSRFBLOCKED' }), all ? [] : '', 0);
+      return;
+    }
+    if (isTestLoopbackHost(host)) {
+      if (all) callback(null, [{ address: '127.0.0.1', family: 4 }]);
+      else callback(null, '127.0.0.1', 4);
       return;
     }
     const literal = net.isIP(host);

@@ -139,9 +139,10 @@ runSecureWorker({
         }
       }
 
-      const targetStream = validatedMedia.kind === 'video'
-        ? MediaStreams.PROCESS_VIDEO
-        : MediaStreams.PROCESS_IMAGE;
+      // Audio goes to the ffmpeg workers with video.
+      const targetStream = validatedMedia.kind === 'image'
+        ? MediaStreams.PROCESS_IMAGE
+        : MediaStreams.PROCESS_VIDEO;
       const spoolPath = path.join(scratchDir!, 'source.bin');
 
       const visibility = normalizeVisibility(message.visibility);

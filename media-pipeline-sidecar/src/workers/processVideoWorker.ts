@@ -15,6 +15,8 @@ import { redis } from '../queue/redisClient';
 import { isRemoteOwner } from '../remote/remoteMediaProxy';
 import { refuseTakenDownContent } from '../remote/contentTakedown';
 import { cleanupWorkerScratchDir, createWorkerScratchDir } from '../utils/tempFiles';
+import { probeMediaStreams, processAudioFile } from '../processing/audio';
+import type { MediaVisibility } from '../config/config';
 
 /**
  * MEDIA PIPELINE RULE:
@@ -49,6 +51,12 @@ runSecureWorker({
         await rename(path.join(scratchDir, 'source.bin'), inputPath);
       } else {
         throw new Error('Missing transient video object reference');
+      }
+
+      if (await isAudioOnly(inputPath, message.mimeType)) {
+        await finalizeAudio(message, inputPath, scratchDir, visibility);
+        deleteTransientOnExit = true;
+        return;
       }
 
       // The stored original is public on the CDN for public posts, so it must
@@ -148,6 +156,78 @@ runSecureWorker({
     }
   }
 });
+
+/** Audio files, and MP4/WebM files that hold only audio (no picture stream). */
+async function isAudioOnly(inputPath: string, mimeType: string): Promise<boolean> {
+  if (mimeType.startsWith('audio/')) return true;
+  try {
+    const streams = await probeMediaStreams(inputPath);
+    return !streams.hasVideo && streams.hasAudio;
+  } catch {
+    return false; // let the video path report what is wrong with the file
+  }
+}
+
+/**
+ * Audio has no renditions: the cleaned file (tags and cover art removed, see
+ * processing/audio.ts) is the stored original, and it goes straight to
+ * finalize.
+ */
+async function finalizeAudio(
+  message: Record<string, string>,
+  inputPath: string,
+  scratchDir: string,
+  visibility: MediaVisibility
+): Promise<void> {
+  const audio = await processAudioFile(inputPath, scratchDir);
+  const base = {
+    traceId: message.traceId,
+    ownerId: message.ownerId,
+    sourceUrl: message.sourceUrl || '',
+    alt: message.alt || '',
+    contentWarning: message.contentWarning || '',
+    isSensitive: message.isSensitive || 'false',
+    visibility,
+    sha256: audio.sha256,
+    previewUrl: '',
+    thumbnailUrl: '',
+    playbackVariants: '',
+    streamingManifests: '',
+    mimeType: audio.mimeType,
+    size: String(audio.size),
+    duration: audio.duration || '',
+    signals: message.signals || '[]'
+  };
+
+  if (!shouldUploadDerivatives(visibility)) {
+    // No private store: the pod keeps serving its own copy; record metadata only.
+    if (!message.sourceUrl) {
+      throw new NonRetryableMediaPipelineError({
+        code: 'PRIVATE_SOURCE_URL_MISSING',
+        message: 'Private media without a private store needs the pod source URL as its canonical URL'
+      });
+    }
+    await enqueue(MediaStreams.FINALIZE, { ...base, cid: '', canonicalUrl: message.sourceUrl, gatewayUrl: '' });
+    return;
+  }
+
+  await refuseTakenDownContent(audio.sha256);
+  if (!isRemoteOwner(message.ownerId)) await pinAssetForWriteBestEffort(redis as unknown as AssetGcStore, audio.sha256);
+  const layout = mediaObjectLayout(audio.sha256, visibility);
+  const original = await uploadFileToFilebase({
+    key: layout.original(audio.extension),
+    filePath: audio.filePath,
+    contentType: audio.mimeType,
+    resolveCid: visibility === 'public',
+    objectClass: 'canonical-original'
+  });
+  await enqueue(MediaStreams.FINALIZE, {
+    ...base,
+    cid: original.cid || '',
+    canonicalUrl: buildMediaObjectUrl(original.key),
+    gatewayUrl: visibility === 'public' ? buildGatewayUrl(original.cid) || '' : ''
+  });
+}
 
 async function deleteTransientObject(key: string, traceId: string | undefined): Promise<void> {
   try {

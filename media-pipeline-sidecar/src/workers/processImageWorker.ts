@@ -68,6 +68,7 @@ runSecureWorker({
           size: processed.buffer.byteLength,
           width: processed.width,
           height: processed.height,
+          blurhash: processed.blurhash,
           signals: [...existingSignals, ...contentSignals]
         }));
         return;
@@ -117,6 +118,7 @@ runSecureWorker({
         size: processed.buffer.byteLength,
         width: processed.width,
         height: processed.height,
+        blurhash: processed.blurhash,
         signals: [...existingSignals, ...contentSignals]
       }));
     } finally {
@@ -141,6 +143,7 @@ function buildFinalizeMessage(
     size: number;
     width?: number;
     height?: number;
+    blurhash?: string;
     signals: ReturnType<typeof parseSafetySignals>;
   }
 ): Record<string, string> {
@@ -162,6 +165,7 @@ function buildFinalizeMessage(
     size: String(result.size),
     width: String(result.width || ''),
     height: String(result.height || ''),
+    blurhash: result.blurhash || '',
     signals: serializeSafetySignals(result.signals, config.maxSignalPayloadBytes)
   };
 }

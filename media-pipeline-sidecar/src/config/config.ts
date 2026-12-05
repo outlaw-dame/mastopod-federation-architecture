@@ -106,6 +106,8 @@ function loadConfigFromEnv() {
      * next view. One setting for every network.
      */
     remoteMediaRetentionDays: parsePositiveInt(process.env.REMOTE_MEDIA_RETENTION_DAYS, 45),
+    /** How often unviewed remote media past its retention is dropped. */
+    remoteMediaEvictionIntervalMs: parsePositiveInt(process.env.REMOTE_MEDIA_EVICTION_INTERVAL_MS, 15 * 60 * 1000),
     /** HMAC key for /media/proxy/ links; the proxy is off when empty. */
     remoteMediaProxySecret: process.env.MEDIA_PROXY_SECRET || '',
     // During a key rotation: links signed with the previous key are still accepted (never used to sign).
@@ -130,6 +132,8 @@ function loadConfigFromEnv() {
     dlqPayloadPreviewBytes: parsePositiveInt(process.env.DLQ_PAYLOAD_PREVIEW_BYTES, 1024),
     opensearchBulkIndexBatchSize: parsePositiveInt(process.env.OPENSEARCH_BULK_INDEX_BATCH_SIZE, 25),
     opensearchUrl: process.env.OPENSEARCH_URL || 'http://localhost:9200',
+    /** How often assets that could not be indexed (search down) are indexed again. */
+    mediaIndexRetryIntervalMs: parsePositiveInt(process.env.MEDIA_INDEX_RETRY_INTERVAL_MS, 30_000),
     mediaDataDir,
     mediaObjectStoreBackend,
     mediaObjectRoot: process.env.MEDIA_OBJECT_ROOT || join(mediaDataDir, 'object-store'),
@@ -163,6 +167,8 @@ function loadConfigFromEnv() {
     // Remote and local videos longer or larger than this are refused before transcoding.
     videoMaxDurationSeconds: parsePositiveInt(process.env.VIDEO_MAX_DURATION_SECONDS, 3600),
     videoMaxPixels: parsePositiveInt(process.env.VIDEO_MAX_PIXELS, 3840 * 2160),
+    // Audio longer than this is refused (podcast-length episodes fit).
+    audioMaxDurationSeconds: parsePositiveInt(process.env.AUDIO_MAX_DURATION_SECONDS, 4 * 60 * 60),
     videoPosterCaptureOffsetSeconds: parsePositiveInt(process.env.VIDEO_POSTER_CAPTURE_OFFSET_SECONDS, 1),
     videoPreviewWidth: parsePositiveInt(process.env.VIDEO_PREVIEW_WIDTH, 960),
     videoThumbnailWidth: parsePositiveInt(process.env.VIDEO_THUMBNAIL_WIDTH, 320),
