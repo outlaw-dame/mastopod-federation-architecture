@@ -41,33 +41,59 @@ describe("AtIngressRuntime", () => {
     });
   });
 
-  it("releases previously started source sockets after a later source fails",async()=>{
-    const broker=createMockConsumer();
-    const firehoseConsumer={
-      start:vi.fn(async(source:{id:string})=>{
-        if(source.id==="second")throw new Error("second source unavailable");
+  it("keeps running the sources that connected when another is down, and retries that one", async () => {
+    const consumer = createMockConsumer();
+    let blackskyUp = false;
+    const firehoseConsumer = {
+      start: vi.fn(async (source: { id: string }) => {
+        if (source.id === "blacksky" && !blackskyUp) throw new Error("relay down");
       }),
-      stop:vi.fn(async()=>undefined),
+      stop: vi.fn().mockResolvedValue(undefined),
     };
-    const runtime=new AtIngressRuntime({
-      config:{
-        brokers:["localhost:9092"],clientId:"test",
-        consumerGroupId:"test",rawTopic:"at.firehose.raw.v1",
-        sources:[
-          {id:"first",url:"wss://one.example.test",sourceType:"relay"},
-          {id:"second",url:"wss://two.example.test",sourceType:"relay"},
+    const runtime = new AtIngressRuntime({
+      config: {
+        brokers: ["localhost:9092"], clientId: "t", consumerGroupId: "t", rawTopic: "at.firehose.raw.v1",
+        sources: [
+          { id: "bluesky", url: "wss://bsky.network", sourceType: "relay" },
+          { id: "blacksky", url: "wss://atproto.africa", sourceType: "relay" },
         ],
       },
       firehoseConsumer,
-      verifier:{handleRawEvent:vi.fn().mockResolvedValue(true)},
-      consumerFactory:()=>broker,
+      verifier: { handleRawEvent: vi.fn().mockResolvedValue(true) },
+      consumerFactory: () => consumer,
+      sourceRetryBaseDelayMs: 5,
+      sourceRetryMaxDelayMs: 5,
     });
-    await expect(runtime.start()).rejects.toThrow(/second source/);
-    expect(firehoseConsumer.stop).toHaveBeenCalledExactlyOnceWith("first");
-    expect(broker.stop).toHaveBeenCalledTimes(1);
-    expect(broker.disconnect).toHaveBeenCalledTimes(1);
+
+    await runtime.start();
+    expect(consumer.stop).not.toHaveBeenCalled();
+    blackskyUp = true;
+    await vi.waitFor(() => {
+      expect(firehoseConsumer.start.mock.calls.filter((c) => c[0].id === "blacksky").length).toBeGreaterThanOrEqual(2);
+    });
     await runtime.stop();
-    expect(firehoseConsumer.stop).toHaveBeenCalledTimes(1);
+    // Both sources were running, so both are stopped.
+    expect(firehoseConsumer.stop.mock.calls.map((c) => c[0]).sort()).toEqual(["blacksky", "bluesky"]);
+  });
+
+  it("fails startup and leaves nothing running when no source connects", async () => {
+    const consumer = createMockConsumer();
+    const firehoseConsumer = {
+      start: vi.fn().mockRejectedValue(new Error("all relays down")),
+      stop: vi.fn().mockResolvedValue(undefined),
+    };
+    const runtime = new AtIngressRuntime({
+      config: {
+        brokers: ["localhost:9092"], clientId: "t", consumerGroupId: "t", rawTopic: "at.firehose.raw.v1",
+        sources: [{ id: "only", url: "wss://bsky.network", sourceType: "relay" }],
+      },
+      firehoseConsumer,
+      verifier: { handleRawEvent: vi.fn().mockResolvedValue(true) },
+      consumerFactory: () => consumer,
+    });
+    await expect(runtime.start()).rejects.toThrow("all relays down");
+    expect(consumer.stop).toHaveBeenCalledTimes(1);
+    expect(consumer.disconnect).toHaveBeenCalledTimes(1);
   });
 
   it("commits malformed raw JSON without trapping the Kafka partition",async()=>{

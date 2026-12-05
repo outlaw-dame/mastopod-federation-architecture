@@ -18,6 +18,7 @@ import {
   AcceptAllAtIngressRelevancePolicy,
   type AtIngressRelevancePolicy,
 } from "./AtIngressRelevancePolicy.js";
+import { RedisAtCrossSourceCommitDedupe } from "./AtCrossSourceCommitDedupe.js";
 import { AtIngressRuntime, type AtIngressRuntimeConfig, type AtIngressRuntimeLogger } from "./AtIngressRuntime.js";
 import { HttpAtIdentityResolver, type HttpAtIdentityResolverOptions } from "./HttpAtIdentityResolver.js";
 import { HttpAtSyncRebuilder, type HttpAtSyncRebuilderOptions } from "./HttpAtSyncRebuilder.js";
@@ -117,6 +118,7 @@ export function buildAtExternalFirehoseBootstrap(
     options.spamEvaluator,
     options.commitObserver,
     relevancePolicy,
+    new RedisAtCrossSourceCommitDedupe(options.redis),
   );
   const runtime = new AtIngressRuntime({
     config: options.runtimeConfig,

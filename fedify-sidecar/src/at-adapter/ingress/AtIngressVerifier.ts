@@ -31,6 +31,7 @@ import {
   AtVerifyFailedEvent,
 } from './AtIngressEvents.js';
 import { AtFirehoseDecoder, FirehoseDecodeError } from './AtFirehoseDecoder.js';
+import type { AtCrossSourceCommitDedupe } from './AtCrossSourceCommitDedupe.js';
 import { metrics } from '../../metrics/index.js';
 import { AtIngressEventClassifier } from './AtIngressEventClassifier.js';
 import { AtIngressAuditPublisher } from './AtIngressAuditPublisher.js';
@@ -137,6 +138,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     private readonly spamEvaluator?: SpamEvaluator,
     private readonly commitObserver?: AtVerifiedCommitObserver,
     private readonly relevancePolicy?: AtIngressRelevancePolicy,
+    private readonly commitDedupe?: AtCrossSourceCommitDedupe,
   ) {}
 
   async handleRawEvent(envelope: AtFirehoseRawEnvelope): Promise<boolean> {
@@ -190,18 +192,29 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
         }
       }
 
+      // The same commit arrives once per relay or PDS we take it from.
+      const commitRev = eventType === '#commit' && typeof body?.rev === 'string' ? body.rev as string : null;
+      if (commitRev && did && this.commitDedupe && await this.commitDedupe.seen(did, commitRev)) {
+        metrics.atIngressCrossSourceDuplicates.inc({ source_host: sourceHostLabel(envelope.source) });
+        await this.classifier.markProcessed(envelope.source, envelope.seq);
+        return true;
+      }
+
       switch (eventType) {
         case '#commit':
           await this.handleCommit(envelope, did, body, decision);
+          if (commitRev && did && this.commitDedupe) await this.commitDedupe.remember(did, commitRev);
           break;
         case '#identity':
           await this.handleIdentity(envelope, did);
           break;
         case '#account':
-          await this.handleAccount(envelope, did, body);
+          if (await this.sourceSpeaksFor(envelope, did)) await this.handleAccount(envelope, did, body);
           break;
         case '#sync':
-          if (decision.scope !== 'interaction') await this.handleSync(envelope, did);
+          if (decision.scope !== 'interaction' && await this.sourceSpeaksFor(envelope, did)) {
+            await this.handleSync(envelope, did);
+          }
           break;
         case '#info':
           // Control frames are silently ignored.
@@ -404,6 +417,32 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     await this.eventPublisher.publish(INGRESS_TOPIC, ingressEvent as any);
   }
 
+  /**
+   * A PDS speaks only for the accounts it hosts. Commits are signed by the
+   * account's key, so any source may carry them, but an #account or #sync
+   * frame is a bare claim: from a PDS it counts only when the account's DID
+   * document names that PDS. Otherwise any PDS we listen to could mark other
+   * people's accounts deleted or taken down and wipe them from search.
+   * Relays keep their current standing.
+   */
+  private async sourceSpeaksFor(envelope: AtFirehoseRawEnvelope, did: string | null): Promise<boolean> {
+    if (envelope.sourceType !== 'pds' || !did) return true;
+    const sourceHost = hostOf(envelope.source);
+    const result = await this.identityResolver.resolveIdentity(did);
+    if (!result.success || !result.didDocument) {
+      await this.publishFailure(envelope, 'did_resolution_failed', result.reason ? { reason: result.reason } : {});
+      return false;
+    }
+    const pdsHost = atprotoPdsHost(result.didDocument);
+    if (sourceHost && pdsHost && sourceHost === pdsHost) return true;
+    await this.publishFailure(envelope, 'source_not_authoritative', {
+      reason: 'PDS frame about an account the DID document hosts elsewhere',
+      sourceHost: sourceHost ?? 'unknown',
+      pdsHost: pdsHost ?? 'none',
+    });
+    return false;
+  }
+
   private async handleAccount(envelope: AtFirehoseRawEnvelope, did: string | null, body: any): Promise<void> {
     if (!did) {
       await this.publishFailure(envelope, 'decode_failed', { reason: 'missing DID in account event' });
@@ -488,4 +527,37 @@ export function isPoisonError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   if ((err as { transient?: unknown }).transient === false) return true;
   return err instanceof RangeError || err instanceof SyntaxError;
+}
+
+/** Host of a configured firehose source, for a bounded metric label. */
+function sourceHostLabel(source: string): string {
+  try {
+    return new URL(source).host || "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+function hostOf(url: string): string | null {
+  try {
+    return new URL(url).host.toLowerCase() || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Host of the #atproto_pds service in a DID document, if it has one. */
+export function atprotoPdsHost(didDocument: Record<string, unknown>): string | null {
+  const services = didDocument['service'];
+  if (!Array.isArray(services)) return null;
+  for (const service of services) {
+    if (!service || typeof service !== 'object') continue;
+    const { id, type, serviceEndpoint } = service as Record<string, unknown>;
+    const isPds = (typeof id === 'string' && (id === '#atproto_pds' || id.endsWith('#atproto_pds'))) &&
+      (type === undefined || type === 'AtprotoPersonalDataServer');
+    if (!isPds || typeof serviceEndpoint !== 'string') continue;
+    const host = hostOf(serviceEndpoint);
+    if (host) return host;
+  }
+  return null;
 }

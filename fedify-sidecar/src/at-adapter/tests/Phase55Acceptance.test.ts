@@ -26,6 +26,7 @@ import { InMemoryAtFirehoseCursorManager } from '../ingress/AtFirehoseCursorMana
 import { InMemoryAtIngressCheckpointStore } from '../ingress/AtIngressCheckpointStore.js';
 import { AtFirehoseRawEnvelope } from '../ingress/AtIngressEvents.js';
 import { SafeJsonError, sanitizeJsonValue } from '../../utils/safe-json.js';
+import { InMemoryAtCrossSourceCommitDedupe } from '../ingress/AtCrossSourceCommitDedupe.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -392,6 +393,105 @@ describe('Phase 5.5 Acceptance Tests', () => {
 
       await expect(verifier.handleRawEvent(accountEnvelope({ active: true }))).resolves.toBe(false);
       expect(auditPublisher.published).toHaveLength(0);
+    });
+  });
+
+  describe('Test 4c: one commit from several relays', () => {
+    it('verifies a repo revision once, whichever relay delivers it first', async () => {
+      const dedupe = new InMemoryAtCrossSourceCommitDedupe();
+      verifier = new DefaultAtIngressVerifier(decoder, classifier, auditPublisher, eventPublisher as any,
+        commitVerifier, identityResolver, syncRebuilder, undefined, undefined, undefined, dedupe);
+
+      const fromBluesky = buildRawEnvelope({ seq: 5001, source: 'wss://bsky.network' });
+      const fromBlacksky = buildRawEnvelope({ seq: 777, source: 'wss://atproto.africa' });
+      const nextRev = buildRawEnvelope({
+        seq: 5002,
+        source: 'wss://bsky.network',
+        rawCborBase64: encodeFirehoseFrameBase64(
+          { t: '#commit', op: 1 },
+          { seq: 5002, did: 'did:plc:testactor123', repo: 'did:plc:testactor123', rev: '3jqfcqzm3fx2k',
+            ops: [{ action: 'create', path: 'app.bsky.feed.post/3jqfcqzm3fx2k', cid: 'bafyreidtest' }] },
+        ),
+      });
+
+      expect(await verifier.handleRawEvent(fromBluesky)).toBe(true);
+      expect(await verifier.handleRawEvent(fromBlacksky)).toBe(true);
+      expect(await verifier.handleRawEvent(nextRev)).toBe(true);
+
+      expect(commitVerifier.verifyCommit).toHaveBeenCalledTimes(2);
+      expect(eventPublisher.publish.mock.calls.filter((c) => c[0] === 'at.ingress.v1')).toHaveLength(2);
+    });
+
+    it('lets the next copy try when the first one failed part way', async () => {
+      const dedupe = new InMemoryAtCrossSourceCommitDedupe();
+      const flaky = {
+        publish: vi.fn().mockRejectedValueOnce(new Error('broker unavailable')).mockResolvedValue(undefined),
+        publishBatch: vi.fn().mockResolvedValue(undefined),
+      };
+      verifier = new DefaultAtIngressVerifier(decoder, classifier, auditPublisher, flaky as any,
+        commitVerifier, identityResolver, syncRebuilder, undefined, undefined, undefined, dedupe);
+
+      expect(await verifier.handleRawEvent(buildRawEnvelope({ seq: 6001, source: 'wss://bsky.network' }))).toBe(false);
+      expect(await verifier.handleRawEvent(buildRawEnvelope({ seq: 9, source: 'wss://relay1.eurosky.network' }))).toBe(true);
+      expect(flaky.publish.mock.calls.filter((c) => c[0] === 'at.ingress.v1')).toHaveLength(2);
+    });
+  });
+
+  describe('Test 4d: a PDS speaks only for the accounts it hosts', () => {
+    const takedown = (source: string, seq: number) => buildRawEnvelope({
+      eventType: '#account',
+      source,
+      sourceType: 'pds',
+      seq,
+      rawCborBase64: encodeFirehoseFrameBase64(
+        { t: '#account', op: 1 },
+        { seq, did: 'did:plc:testactor123', active: false, status: 'deleted' },
+      ),
+    } as any);
+    const hostedOn = (endpoint: string) => ({
+      resolveIdentity: vi.fn().mockResolvedValue({
+        success: true,
+        handle: 'alice.latinsky.app',
+        didDocument: {
+          id: 'did:plc:testactor123',
+          service: [{ id: '#atproto_pds', type: 'AtprotoPersonalDataServer', serviceEndpoint: endpoint }],
+        },
+      }),
+    });
+
+    it('accepts an account frame from the PDS that hosts the account', async () => {
+      verifier = new DefaultAtIngressVerifier(decoder, classifier, auditPublisher, eventPublisher as any,
+        commitVerifier, hostedOn('https://blacksky.app'), syncRebuilder);
+      await verifier.handleRawEvent(takedown('wss://blacksky.app', 41));
+      expect(eventPublisher.publish).toHaveBeenCalledWith('at.ingress.v1',
+        expect.objectContaining({ eventType: '#account', account: { active: false, status: 'deleted' } }));
+    });
+
+    it('refuses an account frame from a PDS that does not host the account', async () => {
+      verifier = new DefaultAtIngressVerifier(decoder, classifier, auditPublisher, eventPublisher as any,
+        commitVerifier, hostedOn('https://eurosky.social'), syncRebuilder);
+      expect(await verifier.handleRawEvent(takedown('wss://blacksky.app', 42))).toBe(true);
+      expect(eventPublisher.publish.mock.calls.filter((c) => c[0] === 'at.ingress.v1')).toHaveLength(0);
+      expect(auditPublisher.published).toEqual([
+        expect.objectContaining({ reason: 'source_not_authoritative', details: expect.objectContaining({ pdsHost: 'eurosky.social' }) }),
+      ]);
+    });
+
+    it('refuses a #sync from a PDS that does not host the account', async () => {
+      verifier = new DefaultAtIngressVerifier(decoder, classifier, auditPublisher, eventPublisher as any,
+        commitVerifier, hostedOn('https://eurosky.social'), syncRebuilder);
+      await verifier.handleRawEvent(buildRawEnvelope({
+        eventType: '#sync', source: 'wss://blacksky.app', sourceType: 'pds', seq: 43,
+        rawCborBase64: encodeFirehoseFrameBase64({ t: '#sync', op: 1 }, { seq: 43, did: 'did:plc:testactor123' }),
+      } as any));
+      expect(syncRebuilder.rebuildRepo).not.toHaveBeenCalled();
+    });
+
+    it('leaves relay frames as they were', async () => {
+      verifier = new DefaultAtIngressVerifier(decoder, classifier, auditPublisher, eventPublisher as any,
+        commitVerifier, hostedOn('https://eurosky.social'), syncRebuilder);
+      await verifier.handleRawEvent({ ...takedown('wss://atproto.africa', 44), sourceType: 'relay' });
+      expect(eventPublisher.publish).toHaveBeenCalledWith('at.ingress.v1', expect.objectContaining({ eventType: '#account' }));
     });
   });
 

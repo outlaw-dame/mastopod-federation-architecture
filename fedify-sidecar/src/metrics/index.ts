@@ -338,6 +338,20 @@ export const protocolBridgeProjectionOutcomes = new Counter({
   registers: [registry],
 });
 
+export const atIngressCrossSourceDuplicates = new Counter({
+  name: "fedify_at_ingress_cross_source_duplicates_total",
+  help: "ATProto commits skipped because another relay or PDS already delivered the same repo revision",
+  labelNames: ["source_host"] as const,
+  registers: [registry],
+});
+
+export const atFirehoseFramesBySource = new Counter({
+  name: "fedify_at_firehose_frames_total",
+  help: "Frames taken from each configured ATProto relay or PDS firehose",
+  labelNames: ["source_host", "source_type"] as const,
+  registers: [registry],
+});
+
 export const atIngressRelevanceDecisions = new Counter({
   name: "fedify_at_ingress_relevance_decisions_total",
   help: "External ATProto relay frames by relevance decision, before any CAR, signature or DID work",
@@ -606,6 +620,8 @@ export const metrics = {
   // AP relay
   apRelaySubscriptionAttempts,
   atIngressRelevanceDecisions,
+  atIngressCrossSourceDuplicates,
+  atFirehoseFramesBySource,
 
   // Origin reconciliation
   originReconciliationJobsTotal,

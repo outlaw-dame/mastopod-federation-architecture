@@ -46,6 +46,10 @@ export interface AtIngressRuntimeOptions {
   retryMaxDelayMs?: number;
   /** Test seam for the retry pause. */
   sleep?: (ms: number) => Promise<void>;
+  /** First wait before retrying a source that failed to connect at startup. */
+  sourceRetryBaseDelayMs?: number;
+  /** Longest wait between retries of such a source. */
+  sourceRetryMaxDelayMs?: number;
 }
 
 const NOOP_LOGGER: AtIngressRuntimeLogger = {
@@ -64,6 +68,10 @@ export class AtIngressRuntime {
   private readonly retryBaseDelayMs: number;
   private readonly retryMaxDelayMs: number;
   private readonly sleep: (ms: number) => Promise<void>;
+  private readonly sourceRetryBaseDelayMs: number;
+  private readonly sourceRetryMaxDelayMs: number;
+  private readonly sourceRetryTimers = new Set<NodeJS.Timeout>();
+  private stopping = false;
 
   public constructor(private readonly options: AtIngressRuntimeOptions) {
     // The raw Kafka topic is untrusted. Only a configured upstream URL may
@@ -74,6 +82,8 @@ export class AtIngressRuntime {
     this.retryBaseDelayMs = options.retryBaseDelayMs ?? 250;
     this.retryMaxDelayMs = options.retryMaxDelayMs ?? 30_000;
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.sourceRetryBaseDelayMs = options.sourceRetryBaseDelayMs ?? 5_000;
+    this.sourceRetryMaxDelayMs = options.sourceRetryMaxDelayMs ?? 300_000;
   }
 
   private async sleepWithHeartbeat(delayMs: number, heartbeat: () => Promise<void>): Promise<void> {
@@ -104,22 +114,31 @@ export class AtIngressRuntime {
       },
     });
 
-    try {
-      for (const source of this.options.config.sources) {
+    // Each relay or PDS is independent: one that is down at startup must not
+    // keep the others from running. It is retried in the background. Only
+    // when no source at all connects does startup fail.
+    this.stopping = false;
+    const failed: Array<{ source: AtFirehoseSource; error: unknown }> = [];
+    for (const source of this.options.config.sources) {
+      try {
         await this.options.firehoseConsumer.start(source);
         this.startedSourceIds.add(source.id);
+      } catch (error) {
+        failed.push({ source, error });
       }
-    } catch (error) {
-      // Partially started source sockets must not survive a failed startup.
-      // Otherwise later retries run duplicate consumers for the same stream.
-      for (const sourceId of this.startedSourceIds) {
-        await this.options.firehoseConsumer.stop(sourceId).catch(() => undefined);
-      }
-      this.startedSourceIds.clear();
+    }
+    if (this.startedSourceIds.size === 0 && failed.length > 0) {
       await consumer.stop().catch(() => undefined);
       await consumer.disconnect().catch(() => undefined);
       this.consumer = null;
-      throw error;
+      throw failed[0]!.error;
+    }
+    for (const { source, error } of failed) {
+      this.logger.warn("AT firehose source failed to connect; retrying in the background", {
+        sourceId: source.id,
+        error: asErrorMessage(error),
+      });
+      this.scheduleSourceRetry(source, 1);
     }
 
     this.consumer = consumer;
@@ -130,7 +149,41 @@ export class AtIngressRuntime {
     });
   }
 
+  private scheduleSourceRetry(source: AtFirehoseSource, attempt: number): void {
+    if (this.stopping) return;
+    const delayMs = retryDelayMs(attempt, this.sourceRetryBaseDelayMs, this.sourceRetryMaxDelayMs);
+    const timer = setTimeout(() => {
+      this.sourceRetryTimers.delete(timer);
+      if (this.stopping || this.startedSourceIds.has(source.id)) return;
+      void this.options.firehoseConsumer.start(source).then(
+        () => {
+          if (this.stopping) {
+            void this.options.firehoseConsumer.stop(source.id).catch(() => undefined);
+            return;
+          }
+          this.startedSourceIds.add(source.id);
+          this.logger.info("AT firehose source connected after retry", { sourceId: source.id, attempt });
+        },
+        (error: unknown) => {
+          if (attempt === 1 || attempt % 10 === 0) {
+            this.logger.warn("AT firehose source still unreachable", {
+              sourceId: source.id,
+              attempt,
+              error: asErrorMessage(error),
+            });
+          }
+          this.scheduleSourceRetry(source, attempt + 1);
+        },
+      );
+    }, delayMs);
+    timer.unref?.();
+    this.sourceRetryTimers.add(timer);
+  }
+
   public async stop(): Promise<void> {
+    this.stopping = true;
+    for (const timer of this.sourceRetryTimers) clearTimeout(timer);
+    this.sourceRetryTimers.clear();
     // Stop every source at once. Each source terminates its socket as soon as
     // its stop() is called, so a slow checkpoint flush or lease release on one
     // source (for example during a Redis outage) cannot keep another source
@@ -316,6 +369,8 @@ function asAtFirehoseRawEnvelope(event: unknown): AtFirehoseRawEnvelope | null {
       !Number.isSafeInteger(e["seq"])) return null;
   const seq = e["seq"] as number;
   if (seq < 0 && !(e["eventType"] === "#info" && seq === -1)) return null;
+  const sourceType = e["sourceType"];
+  if (sourceType !== undefined && sourceType !== "relay" && sourceType !== "pds") return null;
   const did = e["did"];
   if (did !== undefined && did !== null &&
       (typeof did !== "string" || did.length > 2048)) return null;
