@@ -10,11 +10,31 @@ vi.mock("undici", () => ({
   Agent: class {},
 }));
 
-import { fetchOpenGraph } from "../../utils/opengraph.js";
+import { configureLinkSafety, fetchOpenGraph } from "../../utils/opengraph.js";
+import { LinkSafetyChecker, sha256 } from "../../safety/linkSafety.js";
+
+/** A Safe Browsing v5 stand-in that lists exactly one page. */
+function listingChecker(listedExpression: string) {
+  const listed = sha256(listedExpression);
+  const lookups: string[] = [];
+  const fetchImpl = (async (input: string | URL | Request) => {
+    lookups.push(String(input));
+    return new Response(
+      JSON.stringify({
+        fullHashes: [{ fullHash: listed.toString("base64"), fullHashDetails: [{ threatType: "MALWARE" }] }],
+        cacheDuration: "300s",
+      }),
+      { status: 200 },
+    );
+  }) as unknown as typeof fetch;
+  return { lookups, checker: new LinkSafetyChecker({ provider: "safe-browsing", apiKey: "test-api-key", fetchImpl }) };
+}
+
 
 describe("OpenGraph preview fetching security", () => {
   beforeEach(() => {
     requestMock.mockReset();
+    configureLinkSafety(undefined);
     delete process.env["ALLOW_PRIVATE_PREVIEW_FETCHES"];
     delete process.env["GOOGLE_SAFE_BROWSING_API_KEY"];
     delete process.env["SAFE_BROWSING_API_KEY"];
@@ -86,25 +106,15 @@ describe("OpenGraph preview fetching security", () => {
   });
 
   it("blocks malicious targets when Google Safe Browsing reports threats", async () => {
-    process.env["GOOGLE_SAFE_BROWSING_API_KEY"] = "test-api-key";
-
-    requestMock.mockImplementationOnce(async () => ({
-      statusCode: 200,
-      headers: { "content-type": "application/json" },
-      body: {
-        text: async () => JSON.stringify({
-          threats: [
-            {
-              threatType: "MALWARE",
-            },
-          ],
-        }),
-      },
-    }));
+    const { lookups, checker } = listingChecker("malicious.example/phishing");
+    configureLinkSafety(checker);
 
     await expect(fetchOpenGraph("https://malicious.example/phishing")).resolves.toBeNull();
-    expect(requestMock).toHaveBeenCalledTimes(1);
-    expect(requestMock.mock.calls[0]?.[0]).toContain("safebrowsing.googleapis.com");
+    // Only hash prefixes went to Google, and the page itself was never fetched.
+    expect(lookups).toHaveLength(1);
+    expect(lookups[0]).toContain("safebrowsing.googleapis.com/v5/hashes:search");
+    expect(lookups[0]).not.toContain("malicious");
+    expect(requestMock).not.toHaveBeenCalled();
   });
 });
 

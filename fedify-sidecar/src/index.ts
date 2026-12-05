@@ -173,6 +173,9 @@ import { AtprotoAttachmentMediaResolver } from "./protocol-bridge/runtime/Atprot
 import { AtprotoProfileMediaResolver } from "./protocol-bridge/runtime/AtprotoProfileMediaResolver.js";
 import { AtprotoLinkPreviewThumbResolver } from "./protocol-bridge/runtime/AtprotoLinkPreviewThumbResolver.js";
 import { CardImagePins, redisReleaseRetryStore } from "./protocol-bridge/runtime/CardImagePins.js";
+import { linkSafetyFromEnv } from "./safety/linkSafety.js";
+import { redisLinkSafetyCache, registerLinkSafetyRoutes } from "./safety/LinkSafetyRoutes.js";
+import { configureLinkSafety } from "./utils/opengraph.js";
 import { AtIngressRuntime } from "./at-adapter/ingress/AtIngressRuntime.js";
 import { buildAtExternalFirehoseBootstrap, parseAtExternalFirehoseSources } from "./at-adapter/ingress/AtExternalFirehoseBootstrap.js";
 import {
@@ -1761,6 +1764,18 @@ async function main() {
         done(null, body);
       }
     );
+
+    // Link safety (Google Safe Browsing, or Web Risk by setting): link
+    // previews skip listed pages, and pods and apps can ask about links.
+    // Hash prefixes only; one Redis cache for every replica.
+    {
+      const linkSafety = linkSafetyFromEnv(process.env, {
+        cache: redisLinkSafetyCache(new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379", { lazyConnect: true })),
+      });
+      configureLinkSafety(linkSafety);
+      registerLinkSafetyRoutes(app, { bearerToken: process.env["ACTIVITYPODS_TOKEN"] ?? "", checker: linkSafety });
+      logger.info("Link safety", { provider: linkSafety?.provider ?? "off (no API key)" });
+    }
 
     // Health check endpoint
     app.get("/health", async () => {
