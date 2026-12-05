@@ -81,6 +81,7 @@ async function removeUnownedLocked(sha256: string): Promise<void> {
 function assetObjectUrls(asset: CanonicalAsset): string[] {
   const urls = [asset.canonicalUrl, asset.variants.original, asset.variants.preview, asset.variants.thumbnail];
   for (const playback of asset.variants.playback ?? []) urls.push(playback.url);
+  for (const alternate of asset.variants.alternates ?? []) urls.push(alternate.url);
   // Streaming manifests point at a directory of segments; the manifest is
   // removed here and the segment prefix is left for bucket lifecycle rules.
   for (const manifest of asset.variants.streaming ?? []) urls.push(manifest.url);

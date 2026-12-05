@@ -10,7 +10,7 @@ import { runSecureWorker } from '../queue/secureWorker';
 import { publishMediaEvent } from '../events/redpandaProducer';
 import { loadAsset, saveAsset } from '../storage/assetStore';
 import { sha256HexToDigestMultibase } from '../utils/digest';
-import { parsePlaybackVariants, parseStreamingManifests } from '../utils/playbackVariants';
+import { parseMediaAlternates, parsePlaybackVariants, parseStreamingManifests } from '../utils/playbackVariants';
 import { projectToActivityPubMedia } from '../projection/activitypubMedia';
 import { isRemoteOwner, remoteMediaCache, removeRemoteAssetIfUnowned } from '../remote/remoteMediaProxy';
 
@@ -129,7 +129,8 @@ function buildAssets(messages: Array<Record<string, string>>): Array<{ asset: Ca
         preview: message.previewUrl || undefined,
         thumbnail: message.thumbnailUrl || undefined,
         playback: parsePlaybackVariants(message.playbackVariants),
-        streaming: parseStreamingManifests(message.streamingManifests)
+        streaming: parseStreamingManifests(message.streamingManifests),
+        alternates: parseMediaAlternates(message.alternates)
       },
       alt: message.alt || undefined,
       blurhash: message.blurhash || undefined,

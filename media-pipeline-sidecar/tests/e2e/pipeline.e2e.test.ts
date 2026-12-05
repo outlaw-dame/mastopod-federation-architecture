@@ -43,6 +43,7 @@ interface Asset {
     thumbnail?: string;
     playback?: Array<{ url: string; mimeType?: string; width?: number }>;
     streaming?: Array<{ url: string; protocol: string }>;
+    alternates?: Array<{ url: string; mimeType: string; width?: number; height?: number }>;
   };
 }
 
@@ -162,6 +163,15 @@ describe('local uploads', { timeout: 300_000 }, () => {
     assert.equal((await get(photo.variants.preview!)).status, 200);
     const thumb = await sharp(await bytes(photo.variants.thumbnail!)).metadata();
     assert.ok((thumb.width ?? 0) <= 320);
+
+    // Our own apps also get AVIF, under the same hash; federation keeps WebP.
+    const avif = photo.variants.alternates?.find((alternate) => alternate.mimeType === 'image/avif');
+    assert.ok(avif, 'AVIF alternate for a local photo');
+    assert.equal(avif.url, `${pipeline.baseUrl}/media/${photo.sha256}-avif.avif`);
+    const avifResponse = await get(avif.url);
+    assert.equal(avifResponse.headers.get('content-type'), 'image/avif');
+    const avifMeta = await sharp(Buffer.from(await avifResponse.arrayBuffer())).metadata();
+    assert.deepEqual([avifMeta.compression, avifMeta.width, avifMeta.exif], ['av1', 640, undefined]);
   });
 
   it('gives public images a blurhash for clients that show placeholders', async () => {
@@ -212,6 +222,16 @@ describe('local uploads', { timeout: 300_000 }, () => {
       assert.equal(probe.format.title, undefined, 'title tag must be stripped');
       assert.equal(probe.format.artist, undefined, 'artist tag must be stripped');
       assert.ok(asset.duration && Number(asset.duration) > 0, 'duration recorded');
+      // Opus only for audio we re-encode anyway; MP3 and AAC are kept as sent.
+      const opus = asset.variants.alternates?.find((alternate) => alternate.mimeType.startsWith('audio/ogg'));
+      if (key === 'wav') {
+        assert.ok(opus, 'Opus alternate for WAV');
+        const opusProbe = await probeTags(await writeTemp('tone-out.opus.ogg', await bytes(opus.url)));
+        assert.deepEqual(opusProbe.streams.map((stream) => stream.codec_name), ['opus']);
+        assert.equal(opusProbe.format.artist, undefined);
+      } else {
+        assert.equal(opus, undefined, `${label} is not re-encoded`);
+      }
     });
   }
 

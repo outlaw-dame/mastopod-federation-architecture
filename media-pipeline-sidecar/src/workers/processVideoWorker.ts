@@ -15,7 +15,7 @@ import { redis } from '../queue/redisClient';
 import { isRemoteOwner } from '../remote/remoteMediaProxy';
 import { refuseTakenDownContent } from '../remote/contentTakedown';
 import { cleanupWorkerScratchDir, createWorkerScratchDir } from '../utils/tempFiles';
-import { probeMediaStreams, processAudioFile } from '../processing/audio';
+import { encodeOpusAlternate, probeMediaStreams, processAudioFile } from '../processing/audio';
 import type { MediaVisibility } from '../config/config';
 
 /**
@@ -221,8 +221,21 @@ async function finalizeAudio(
     resolveCid: visibility === 'public',
     objectClass: 'canonical-original'
   });
+  const opusPath = !isRemoteOwner(message.ownerId) && audio.reencoded ? await encodeOpusAlternate(inputPath, scratchDir) : undefined;
+  const opus = opusPath
+    ? await uploadFileToFilebase({
+        key: layout.alternate('opus', 'ogg'),
+        filePath: opusPath,
+        contentType: 'audio/ogg',
+        objectClass: 'canonical-original'
+      }).catch((error: unknown) => {
+        logger.warn({ error: error instanceof Error ? error.message : String(error) }, 'audio-opus-upload-failed');
+        return null;
+      })
+    : null;
   await enqueue(MediaStreams.FINALIZE, {
     ...base,
+    alternates: opus ? JSON.stringify([{ url: buildMediaObjectUrl(opus.key), mimeType: 'audio/ogg; codecs=opus' }]) : '',
     cid: original.cid || '',
     canonicalUrl: buildMediaObjectUrl(original.key),
     gatewayUrl: visibility === 'public' ? buildGatewayUrl(original.cid) || '' : ''

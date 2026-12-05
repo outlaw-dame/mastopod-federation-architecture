@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { isRemoteOwner } from '../remote/remoteMediaProxy';
 import { readFile } from 'node:fs/promises';
 import { safetyAdapters } from '../adapters';
 import { parseSafetySignals, runSafetyAdapters, serializeSafetySignals } from '../adapters/safetySignals';
@@ -43,7 +44,7 @@ runSecureWorker({
 
       let renditions;
       try {
-        renditions = await renderVideoRenditions(inputPath, scratchDir, message.mimeType);
+        renditions = await renderVideoRenditions(inputPath, scratchDir, message.mimeType, { av1: !isRemoteOwner(message.ownerId) });
       } catch (error) {
         logger.warn({
           traceId: message.traceId || null,

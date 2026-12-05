@@ -42,6 +42,7 @@ const MAX_OBJECTS = 20_000;
 export function publicObjectUrls(asset: CanonicalAsset): string[] {
   const urls = [asset.canonicalUrl, asset.variants.original, asset.variants.preview, asset.variants.thumbnail];
   for (const playback of asset.variants.playback ?? []) urls.push(playback.url);
+  for (const alternate of asset.variants.alternates ?? []) urls.push(alternate.url);
   for (const manifest of asset.variants.streaming ?? []) {
     urls.push(manifest.url);
     for (const variant of manifest.variants ?? []) urls.push(variant.url);

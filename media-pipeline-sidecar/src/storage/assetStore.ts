@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { CanonicalAsset } from '../contracts/CanonicalAsset';
+import { CanonicalAsset, type MediaAlternate } from '../contracts/CanonicalAsset';
 import { config } from '../config/config';
 import { initRedis, redis } from '../queue/redisClient';
 import { mergePlaybackVariants, mergeStreamingManifests } from '../utils/playbackVariants';
@@ -87,6 +87,7 @@ export function mergeCanonicalAsset(existing: CanonicalAsset, incoming: Canonica
       preview: mergeOptionalString(existing.variants.preview, incoming.variants.preview),
       thumbnail: mergeOptionalString(existing.variants.thumbnail, incoming.variants.thumbnail),
       playback: mergePlaybackVariants(existing.variants.playback, incoming.variants.playback),
+      alternates: mergeAlternates(existing.variants.alternates, incoming.variants.alternates),
       streaming: mergeStreamingManifests(existing.variants.streaming, incoming.variants.streaming)
     },
     alt: mergeOptionalString(existing.alt, incoming.alt),
@@ -97,6 +98,15 @@ export function mergeCanonicalAsset(existing: CanonicalAsset, incoming: Canonica
     lastSeenAt: incoming.lastSeenAt || incoming.createdAt,
     ingestCount: (existing.ingestCount ?? 1) + 1
   };
+}
+
+/** One alternate per format; the first one recorded for a format stays. */
+function mergeAlternates(existing?: MediaAlternate[], incoming?: MediaAlternate[]): MediaAlternate[] | undefined {
+  const byType = new Map<string, MediaAlternate>();
+  for (const alternate of [...(existing ?? []), ...(incoming ?? [])]) {
+    if (alternate?.url && alternate.mimeType && !byType.has(alternate.mimeType)) byType.set(alternate.mimeType, alternate);
+  }
+  return byType.size > 0 ? [...byType.values()] : undefined;
 }
 
 function redisAssetKey(assetId: string): string {

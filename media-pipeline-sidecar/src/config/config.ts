@@ -177,6 +177,19 @@ function loadConfigFromEnv() {
     videoPlaybackAudioBitrateKbps: parsePositiveInt(process.env.VIDEO_PLAYBACK_AUDIO_BITRATE_KBPS, 96),
     videoPlaybackPreset: process.env.VIDEO_PLAYBACK_PRESET || 'veryfast',
     videoStreamSegmentDurationSeconds: parsePositiveInt(process.env.VIDEO_STREAM_SEGMENT_DURATION_SECONDS, 4),
+    // Royalty-free renditions for our own apps, beside the H.264/AAC, WebP and
+    // MP3 that every fediverse and Bluesky client reads (federation never gets
+    // these). AV1 needs ffmpeg built with SVT-AV1; without it the AV1 step is
+    // skipped with a warning (libaom at a usable speed saves too little).
+    videoAv1Enabled: parseBoolean(process.env.VIDEO_AV1_ENABLED, true),
+    videoAv1Crf: parsePositiveInt(process.env.VIDEO_AV1_CRF, 50),
+    videoAv1Preset: parsePositiveInt(process.env.VIDEO_AV1_PRESET, 8),
+    videoAv1AudioBitrateKbps: parsePositiveInt(process.env.VIDEO_AV1_AUDIO_BITRATE_KBPS, 64),
+    imageAvifEnabled: parseBoolean(process.env.IMAGE_AVIF_ENABLED, true),
+    imageAvifQuality: parsePositiveInt(process.env.IMAGE_AVIF_QUALITY, 55),
+    imageAvifEffort: parsePositiveInt(process.env.IMAGE_AVIF_EFFORT, 2),
+    audioOpusEnabled: parseBoolean(process.env.AUDIO_OPUS_ENABLED, true),
+    audioOpusBitrateKbps: parsePositiveInt(process.env.AUDIO_OPUS_BITRATE_KBPS, 96),
     activityPubVideoDeliveryOrder: parseVideoDeliveryOrder(
       process.env.ACTIVITYPUB_VIDEO_DELIVERY_ORDER,
       ['playback', 'original', 'stream:hls', 'stream:dash']
