@@ -41,6 +41,9 @@ export interface FeedMediaLinkerDeps {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   cacheSize?: number;
+  /** After the pipeline fails to answer, how long feeds skip asking it (remote media left out meanwhile). */
+  unavailableBackoffMs?: number;
+  now?: () => number;
   logger?: { warn(meta: Record<string, unknown>, message: string): void };
 }
 
@@ -48,6 +51,9 @@ export class FeedMediaLinker {
   private readonly localOrigins: Set<string>;
   private readonly cache = new Map<string, string>();
   private readonly fetchImpl: typeof fetch;
+  // Until when the pipeline is treated as unavailable, so a down pipeline
+  // doesn't add its timeout to every feed request.
+  private unavailableUntil = 0;
 
   constructor(private readonly deps: FeedMediaLinkerDeps) {
     this.localOrigins = new Set(deps.localOrigins.map(originOf).filter((value): value is string => Boolean(value)));
@@ -116,6 +122,11 @@ export class FeedMediaLinker {
 
   private async fetchProxyLinks(entries: Array<{ url: string; account?: string }>): Promise<void> {
     if (!this.deps.pipelineBaseUrl || !this.deps.pipelineToken) return;
+    const now = this.deps.now ?? Date.now;
+    if (now() < this.unavailableUntil) return;
+    const markUnavailable = () => {
+      this.unavailableUntil = now() + (this.deps.unavailableBackoffMs ?? 30_000);
+    };
     for (let start = 0; start < entries.length; start += 100) {
       const batch = entries.slice(start, start + 100);
       try {
@@ -127,6 +138,7 @@ export class FeedMediaLinker {
         });
         if (!response.ok) {
           await response.arrayBuffer().catch(() => undefined);
+          markUnavailable();
           this.deps.logger?.warn({ status: response.status }, "remote media links unavailable; remote media left out of the feed");
           return;
         }
@@ -136,6 +148,7 @@ export class FeedMediaLinker {
           this.remember(cacheKey(item.url, typeof item.account === "string" ? item.account : undefined), item.link);
         }
       } catch (error) {
+        markUnavailable();
         this.deps.logger?.warn(
           { error: error instanceof Error ? error.message : String(error) },
           "remote media links unavailable; remote media left out of the feed",
