@@ -55,6 +55,7 @@ import {
 import {
   Activity,
   CryptographicKey,
+  Endpoints,
   Person,
   Service,
 } from "@fedify/fedify/vocab";
@@ -839,6 +840,14 @@ ${responseBody}`,
               preferredUsername: identifier,
               inbox: new URL(`https://${ctx.data.domain}/users/${identifier}/inbox`),
               outbox: new URL(`https://${ctx.data.domain}/users/${identifier}/outbox`),
+              // Mastodon-dialect relays (Activity-Relay, pub-relay) register a
+              // subscriber by its endpoints.sharedInbox and deliver there; with
+              // none advertised they have nowhere to send relayed posts. Point
+              // it at this actor's own inbox so relay traffic stays on the
+              // sidecar-owned path.
+              endpoints: new Endpoints({
+                sharedInbox: new URL(`https://${ctx.data.domain}/users/${identifier}/inbox`),
+              }),
               // followers/following are user-social constructs not meaningful for
               // sidecar service actors (relay, provider). Omitting them prevents
               // advertising collection endpoints that contain no real data.

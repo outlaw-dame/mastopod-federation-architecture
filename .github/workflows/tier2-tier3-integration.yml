@@ -87,14 +87,26 @@ jobs:
           }
           https://sidecar.test {
             tls /certs/sidecar.test.crt /certs/sidecar.test.key
+            log {
+              output stdout
+              format json
+            }
             reverse_proxy 127.0.0.1:18080
           }
           https://relay.test {
             tls /certs/relay.test.crt /certs/relay.test.key
+            log {
+              output stdout
+              format json
+            }
             reverse_proxy 127.0.0.1:18282
           }
           https://remote.test {
             tls /certs/remote.test.crt /certs/remote.test.key
+            log {
+              output stdout
+              format json
+            }
             reverse_proxy 127.0.0.1:18181
           }
           CADDY
@@ -210,6 +222,16 @@ jobs:
           # Artifacts are not always reachable from review tooling: print the
           # parts that explain a failure straight into the job log too.
           for f in t23-relay-server t23-relay-worker; do echo "::group::$f"; tail -80 "$ART/$f.log"; echo "::endgroup::"; done
+          echo "::group::proxy access log (method host uri status user-agent)"
+          docker logs t23-caddy 2>/dev/null | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{for(const l of d.split("\n")){try{const j=JSON.parse(l);if(!j.request)continue;console.log([j.request.method,j.request.host,j.request.uri,j.status,(j.request.headers?.["User-Agent"]||[""])[0].slice(0,60)].join(" "))}catch{}}})' | tail -120 || true
+          echo "::endgroup::"
+          echo "::group::actor documents as the relay sees them"
+          for u in https://sidecar.test/users/relay https://remote.test/users/peer; do
+            docker run --rm --network host --add-host "sidecar.test:$HOST_IP" --add-host "remote.test:$HOST_IP" \
+              -v "$GITHUB_WORKSPACE/t23/certs:/c:ro" curlimages/curl:8.11.1 -sS --cacert /c/rootCA.crt \
+              -H 'accept: application/activity+json' "$u" | head -c 3000; echo
+          done
+          echo "::endgroup::"
           echo "::group::sidecar (relay, delivery, hydration, search)"
           grep -i -E 'relay|outbound|dlq|deliver|hydrat|signature|inbox|search index|error' "$ART/sidecar.log" | tail -200 || true
           echo "::endgroup::"

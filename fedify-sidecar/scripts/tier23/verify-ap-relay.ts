@@ -116,7 +116,10 @@ try {
     return null;
   });
   steps["ourRelayAccepted"] = ourAccept;
-  assertions["sidecar relay Follow accepted by the relay"] = ourAccept.value !== null;
+  const realRelayKey = `ap:relay:state:${Buffer.from(relayActor).toString("base64url")}`;
+  const realRelayState = JSON.parse((await redis.get(realRelayKey)) ?? "{}");
+  steps["realRelayState"] = realRelayState;
+  assertions["sidecar relay Follow accepted by the real relay (Activity-Relay)"] = realRelayState.acceptedAt > 0;
 
   // 1b. The LitePub-dialect relay also accepted our LitePub-style Follow.
   const litepubAccept = await waitFor("litepubRelayAccepted", async () => {
@@ -240,7 +243,9 @@ try {
   assertions["local post reached Stream1"] = inStream1.value !== null;
   const peerGotOurs = await waitFor("peerReceivedOurPostViaRelay", async () => {
     const { body } = await json(`${peerControl}/control/received`);
-    return body.received.find((r: any) => mentions(r.body, localId)) ?? null;
+    // Must arrive from the real relay (signed by relay.test), not from the
+    // LitePub fixture relay, which also receives our posts directly.
+    return body.received.find((r: any) => mentions(r.body, localId) && String(r.signature ?? "").includes("relay.test")) ?? null;
   });
   steps["peerReceivedOurPostViaRelay"] = {
     ms: peerGotOurs.ms,
