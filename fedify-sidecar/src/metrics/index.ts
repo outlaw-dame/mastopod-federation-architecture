@@ -288,6 +288,27 @@ export const apRelayHydration = new Counter({
   registers: [registry],
 });
 
+export const apConversationBackfillPosts = new Counter({
+  name: "fedify_ap_conversation_backfill_posts_total",
+  help: "Posts handled by conversation backfill, by outcome (published, screened, rejected, fetch-failed, known) and how they were found",
+  labelNames: ["outcome", "route"] as const,
+  registers: [registry],
+});
+
+export const apConversationBackfillPasses = new Counter({
+  name: "fedify_ap_conversation_backfill_passes_total",
+  help: "Conversation backfill passes by outcome (done, skipped-busy, skipped-cooldown, no-thread, error)",
+  labelNames: ["outcome"] as const,
+  registers: [registry],
+});
+
+export const apConversationBackfillRoutes = new Counter({
+  name: "fedify_ap_conversation_backfill_routes_total",
+  help: "How conversation backfill read a thread: context collection, activity history, or replies crawl",
+  labelNames: ["route"] as const,
+  registers: [registry],
+});
+
 // ============================================================================
 // Outbound Webhook Metrics
 // ============================================================================
@@ -649,6 +670,9 @@ export const metrics = {
   inboundLatency,
   inboundActivityPubActivities,
   apRelayHydration,
+  apConversationBackfillPosts,
+  apConversationBackfillPasses,
+  apConversationBackfillRoutes,
 
   // Outbound webhook
   outboundWebhookRequestsTotal,

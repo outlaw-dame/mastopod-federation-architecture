@@ -26,6 +26,7 @@ import {
 } from "../queue/sidecar-redis-queue.js";
 import { RedPandaProducer, type ActivityEventMeta } from "../streams/redpanda-producer.js";
 import type { RelayAnnounceHydrator, RelayObjectScreenInput } from "./RelayAnnounceHydrator.js";
+import type { RemoteFetchRequest, RemoteFetchResult } from "../remote-fetch/RemoteFetchService.js";
 import {
   FederationRuntimeAdapter,
   NoopFederationRuntimeAdapter,
@@ -36,7 +37,14 @@ import { CapabilityGateResult } from "../capabilities/gates.js";
 import type { SigningClient } from "../signing/signing-client.js";
 import type { FollowersSyncService } from "../federation/fep8fcf/FollowersSyncService.js";
 import { COLLECTION_SYNC_HEADER } from "../federation/fep8fcf/CollectionSyncHeader.js";
-import type { RepliesBackfillService } from "../federation/replies-backfill/RepliesBackfillService.js";
+import type {
+  BackfillRoute,
+  ConversationBackfillService,
+  ConversationBackfillSink,
+  VerifiedOriginPost,
+} from "../federation/conversation-backfill/ConversationBackfillService.js";
+import { verifyOriginPost } from "../federation/conversation-backfill/ConversationBackfillService.js";
+import type { OriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
 import type { OriginReconciliationService } from "../federation/origin-reconciliation/OriginReconciliationService.js";
 import type { MRFAdminStore } from "../admin/mrf/store.js";
 import type { ModerationBridgeStore } from "../admin/moderation/types.js";
@@ -138,13 +146,20 @@ export interface InboundWorkerConfig {
    */
   seenActivityIds?: Set<string>;
   /**
-   * Optional Mastodon-compatible replies backfill service.
-   * When present, inbound Note objects (Create/Announce/Update wrapping a Note
-   * that carries a `replies` collection URI) will trigger asynchronous
-   * recursive fetching of reply threads from origin servers.
-   * Failures are always swallowed — backfill is best-effort.
+   * Conversation backfill. When present, a public post that arrives (or an
+   * Announce of one) brings in the rest of its thread: the posts it answers,
+   * then the conversation's context collection or its replies, each post
+   * fetched from its own server, verified and screened, and published to
+   * Stream2. Fire-and-forget; failures never affect the inbound path.
    */
-  repliesBackfillService?: RepliesBackfillService;
+  conversationBackfillService?: ConversationBackfillService;
+  /**
+   * Reads a post from its own server (RemoteFetchService#fetch). Used to
+   * confirm what origin reconciliation found: its Update/Delete carries no
+   * HTTP signature, so it is accepted only once the post, as its origin
+   * serves it now, says the same. Without it those envelopes are refused.
+   */
+  originConfirmFetch?: (request: RemoteFetchRequest) => Promise<RemoteFetchResult>;
   /**
    * Optional bounded origin reconciliation scheduler.
    * When present, public conversation-shaped remote notes open a short-lived
@@ -317,6 +332,40 @@ function extractDomain(uri: string): string | null {
  *
  * Returns `null` when the activity doesn't wrap a Note with a `replies` URI.
  */
+function httpsHost(value: string): string | null {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password ? url.host.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+function refOfValue(value: unknown): string | null {
+  if (typeof value === "string" && value.length > 0) return value;
+  if (value && typeof value === "object" && typeof (value as Record<string, unknown>)["id"] === "string") {
+    return (value as Record<string, unknown>)["id"] as string;
+  }
+  return null;
+}
+
+/**
+ * The Stream2 form of a post read from its origin: a Create by its verified
+ * author, with the post's own addressing. Its id is ours (a urn), never an
+ * address on the author's server, so it can't be mistaken for one of theirs.
+ */
+function originFetchedCreate(post: VerifiedOriginPost): Record<string, unknown> {
+  return {
+    id: `urn:fedify-sidecar:origin-fetch:${createHash("sha256").update(post.objectId).digest("hex")}`,
+    type: "Create",
+    actor: post.authorUri,
+    object: post.object,
+    ...(post.object["to"] !== undefined ? { to: post.object["to"] } : {}),
+    ...(post.object["cc"] !== undefined ? { cc: post.object["cc"] } : {}),
+    ...(typeof post.object["published"] === "string" ? { published: post.object["published"] } : {}),
+  };
+}
+
 function extractNoteObject(activity: unknown): Record<string, unknown> | null {
   if (typeof activity !== "object" || activity === null) return null;
   const act = activity as Record<string, unknown>;
@@ -1093,7 +1142,28 @@ export class InboundWorker {
 
       // Step 3: Resolve the verified actor, trusting only envelopes that were
       // verified by the enabled Fedify ingress path before they entered Redis.
-      const verifiedActorUri = await this.resolveVerifiedActorUri(messageId, envelope, activity);
+      // Origin reconciliation's Update/Delete has no signature: it stands only
+      // when the post's origin, read again here, confirms it.
+      let originReconciled: { authorUri: string; counts: OriginEngagementCounts | null; objectId: string } | null = null;
+      let verifiedActorUri: string | null;
+      if (envelope.headers["x-origin-reconciliation"] === "true" && !envelope.verification) {
+        const confirmed = await this.confirmOriginReconciliation(activity);
+        if (!confirmed.ok) {
+          metrics.inboundActivityPubActivities.inc({ stage: "rejected", activity_type: activityType });
+          await this.queue.moveToDlq("inbound", envelope, `Origin reconciliation not confirmed: ${confirmed.reason}`);
+          await this.queue.ack("inbound", messageId);
+          logger.info("Origin reconciliation not confirmed by origin", {
+            envelopeId: envelope.envelopeId,
+            reason: confirmed.reason,
+          });
+          return;
+        }
+        activity = confirmed.activity;
+        originReconciled = { authorUri: confirmed.authorUri, counts: confirmed.counts, objectId: confirmed.objectId };
+        verifiedActorUri = confirmed.authorUri;
+      } else {
+        verifiedActorUri = await this.resolveVerifiedActorUri(messageId, envelope, activity);
+      }
       if (!verifiedActorUri) {
         return;
       }
@@ -1405,9 +1475,21 @@ export class InboundWorker {
 
       // Step 4: Check if activity is public
       const isPublic = this.isPublicActivity(activity);
-      const searchEventMeta = isPublic
+      const baseSearchEventMeta = isPublic
         ? await this.buildPublicSearchEventMeta(activity, verifiedActorUri)
         : undefined;
+      const searchEventMeta: ActivityEventMeta | undefined = baseSearchEventMeta && originReconciled
+        ? {
+            ...baseSearchEventMeta,
+            originFetch: {
+              objectId: originReconciled.objectId,
+              authorUri: originReconciled.authorUri,
+              fetchedAt: Date.now(),
+              via: "origin-reconciliation",
+              ...(originReconciled.counts ? { counts: originReconciled.counts } : {}),
+            },
+          }
+        : baseSearchEventMeta;
 
       // Pre-compute recipient counts once for delivery metadata on Stream2 events.
       // Only meaningful for public activities; zero-fill otherwise.
@@ -1752,21 +1834,9 @@ export class InboundWorker {
           );
         }
 
-        // Step 6.9: Mastodon-compatible replies backfill (fault-isolated).
-        // For incoming Create/Announce/Update wrapping a Note, trigger async
-        // recursive fetching of the replies collection from origin servers.
-        // This implements the same convention as Mastodon's FetchAllRepliesWorker
-        // (merged in PR #32615) to ensure conversation threads are hydrated.
-        if (this.config.repliesBackfillService && isPublic) {
-          const noteObject = extractNoteObject(activity);
-          if (noteObject) {
-            this.config.repliesBackfillService.triggerFromActivity(activity).catch((err: Error) => {
-              logger.warn("[replies-backfill] trigger error (swallowed)", {
-                envelopeId: envelope.envelopeId,
-                error: err.message,
-              });
-            });
-          }
+        // Step 6.9: Conversation backfill (fault-isolated, not awaited).
+        if (this.config.conversationBackfillService && (isPublic || relayHydrated)) {
+          this.triggerConversationBackfill(activity, verifiedActorUri, envelope.envelopeId);
         }
 
         if (this.config.originReconciliationService && isPublic) {
@@ -2176,6 +2246,149 @@ export class InboundWorker {
   }
 
   /**
+   * Confirms an origin reconciliation Update/Delete by reading the post from
+   * its own server again: an Update stands as the post now served there (by
+   * its verified author); a Delete stands when the origin serves a Tombstone
+   * or says 404/410, and the deleting actor is on the post's own host. The
+   * envelope's copy of the post is never used.
+   */
+  private async confirmOriginReconciliation(activity: any): Promise<
+    | { ok: true; activity: Record<string, unknown>; authorUri: string; objectId: string; counts: OriginEngagementCounts | null }
+    | { ok: false; reason: string }
+  > {
+    const fetch = this.config.originConfirmFetch;
+    if (!fetch) return { ok: false, reason: "no-origin-fetch" };
+    const type = activity?.type;
+    if (type !== "Update" && type !== "Delete") return { ok: false, reason: "unsupported-type" };
+    const objectId = refOfValue(activity.object);
+    const objectHost = objectId ? httpsHost(objectId) : null;
+    if (!objectId || !objectHost) return { ok: false, reason: "invalid-object" };
+
+    let fetched: RemoteFetchResult;
+    try {
+      fetched = await fetch({ url: objectId });
+    } catch {
+      return { ok: false, reason: "fetch-failed" };
+    }
+
+    if (type === "Delete") {
+      const actorUri = refOfValue(activity.actor);
+      if (!actorUri || httpsHost(actorUri) !== objectHost) return { ok: false, reason: "cross-origin-actor" };
+      const gone =
+        (!fetched.ok && fetched.reason === "remote-status" && (fetched.status === 404 || fetched.status === 410)) ||
+        (fetched.ok && fetched.body && typeof fetched.body === "object" && (fetched.body as any).type === "Tombstone" && (fetched.body as any).id === objectId);
+      if (!gone) return { ok: false, reason: "origin-still-serves-post" };
+      return {
+        ok: true,
+        authorUri: actorUri,
+        objectId,
+        counts: null,
+        activity: {
+          "@context": "https://www.w3.org/ns/activitystreams",
+          type: "Delete",
+          id: `urn:fedify-sidecar:origin-reconcile:${createHash("sha256").update(`delete:${objectId}`).digest("hex")}`,
+          actor: actorUri,
+          object: objectId,
+          to: ["https://www.w3.org/ns/activitystreams#Public"],
+        },
+      };
+    }
+
+    if (!fetched.ok) return { ok: false, reason: `fetch-${fetched.reason}` };
+    const verdict = verifyOriginPost(objectId, fetched.body);
+    if (!verdict.ok) return { ok: false, reason: verdict.reason };
+    const post = verdict.post;
+    return {
+      ok: true,
+      authorUri: post.authorUri,
+      objectId,
+      counts: post.counts,
+      activity: {
+        "@context": "https://www.w3.org/ns/activitystreams",
+        type: "Update",
+        id: `urn:fedify-sidecar:origin-reconcile:${createHash("sha256").update(`update:${objectId}:${JSON.stringify(post.object)}`).digest("hex")}`,
+        actor: post.authorUri,
+        object: post.object,
+        ...(post.object["to"] !== undefined ? { to: post.object["to"] } : {}),
+        ...(post.object["cc"] !== undefined ? { cc: post.object["cc"] } : {}),
+      },
+    };
+  }
+
+  /**
+   * Starts a conversation backfill for a public post that just arrived.
+   *
+   * - Create/Update from the post's own author: the delivered post (its
+   *   signature was verified) gives the parent, context and replies to
+   *   follow; it is not fetched again.
+   * - Announce: only the announced post's address is used; the booster's
+   *   inline copy is never trusted, so the post is fetched from its origin.
+   */
+  private triggerConversationBackfill(activity: any, verifiedActorUri: string, envelopeId: string): void {
+    const service = this.config.conversationBackfillService;
+    if (!service) return;
+    const type = activity?.type;
+    let input: { deliveredPost?: Record<string, unknown>; postId?: string } | null = null;
+    if (type === "Create" || type === "Update") {
+      const post = extractNoteObject(activity);
+      const author = post ? refOfValue(Array.isArray(post["attributedTo"]) ? post["attributedTo"][0] : post["attributedTo"]) : null;
+      // Only replies start a pass: a new first post has no conversation yet.
+      if (post && typeof post["id"] === "string" && author === verifiedActorUri && post["inReplyTo"]) {
+        input = { deliveredPost: post };
+      }
+    } else if (type === "Announce") {
+      const postId = refOfValue(activity.object);
+      if (postId) input = { postId };
+    }
+    if (!input) return;
+    service.trigger(input, this.conversationBackfillSink(envelopeId)).catch((err: unknown) => {
+      logger.warn("[conversation-backfill] pass error (swallowed)", {
+        envelopeId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+  }
+
+  /**
+   * Where backfilled posts go: the same author screen as relay hydration
+   * (domain block, MRF subject policy, spam), then Stream2 as the author's
+   * post, marked `originFetch` so downstream knows it was read from its
+   * origin rather than delivered.
+   */
+  private conversationBackfillSink(requestId: string): ConversationBackfillSink {
+    return {
+      screen: (post: VerifiedOriginPost) =>
+        this.screenOriginObject(
+          { objectId: post.objectId, object: post.object, authorUri: post.authorUri, authorHost: post.authorHost },
+          requestId,
+        ),
+      publish: async (post: VerifiedOriginPost, route: BackfillRoute, threadKey: string | null) => {
+        const baseMeta = await this.buildPublicSearchEventMeta(post.object, post.authorUri).catch(() => undefined);
+        const meta: ActivityEventMeta = {
+          ...(baseMeta ?? { isPublicActivity: true, visibility: post.visibility }),
+          originFetch: {
+            objectId: post.objectId,
+            authorUri: post.authorUri,
+            fetchedAt: Date.now(),
+            via: "conversation-backfill",
+            route,
+            ...(threadKey ? { threadKey } : {}),
+            ...(post.counts ? { counts: post.counts } : {}),
+          },
+        };
+        await this.redpanda.publishToStream2({
+          activity: originFetchedCreate(post),
+          actorUri: post.authorUri,
+          receivedAt: Date.now(),
+          path: "conversation-backfill",
+          meta,
+          delivery: { forwarding: "skipped", recipientCount: 0, localRecipientCount: 0 },
+        });
+      },
+    };
+  }
+
+  /**
    * Hydrate a relay's Announce{object: URL}. Never throws: any failure is
    * counted and logged and the caller falls back to the original activity.
    * Returns null when nothing was hydrated.
@@ -2246,6 +2459,11 @@ export class InboundWorker {
     input: RelayObjectScreenInput,
     envelope: InboundEnvelope,
   ): Promise<string | null> {
+    return this.screenOriginObject(input, envelope.envelopeId);
+  }
+
+  /** Author screen for a post read from its origin rather than delivered by its author. */
+  private async screenOriginObject(input: RelayObjectScreenInput, requestId: string): Promise<string | null> {
     if (await this.queue.isDomainBlocked(input.authorHost)) return "domain-blocked";
 
     const subjectDecision = await evaluateActivityPubSubjectPolicy(
@@ -2256,7 +2474,7 @@ export class InboundWorker {
         originHost: input.authorHost,
         visibility: "public",
       },
-      { requestId: envelope.envelopeId },
+      { requestId },
     );
     if (subjectDecision && (subjectDecision.appliedAction === "filter" || subjectDecision.appliedAction === "reject")) {
       return "subject-policy";
@@ -2273,7 +2491,7 @@ export class InboundWorker {
         activity: { type: "Create", id: input.objectId, actor: input.authorUri, object: input.object },
         originHost: input.authorHost,
         visibility: "public",
-        requestId: envelope.envelopeId,
+        requestId,
       });
       if (spamDecision && (spamDecision.appliedAction === "filter" || spamDecision.appliedAction === "reject")) {
         return "spam";

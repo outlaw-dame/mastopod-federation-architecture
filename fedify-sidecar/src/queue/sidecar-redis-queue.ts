@@ -38,7 +38,11 @@ type DelayedRedisClient = ReturnType<typeof createClient>;
  * Strip that overloaded marker before Redis. The normal inbound worker then
  * executes its native verification path. Because these non-wire producers do
  * not carry a valid remote HTTP Signature, they fail closed instead of crossing
- * the preverified ActivityPods bridge.
+ * the preverified ActivityPods bridge. Origin reconciliation's Update/Delete
+ * is the exception the worker handles itself: it re-reads the post from its
+ * origin and takes only what the origin serves (InboundWorker
+ * #confirmOriginReconciliation). Conversation backfill no longer goes through
+ * this queue at all: it publishes verified posts to Stream2 directly.
  */
 export function stripUnverifiedSyntheticVerification(envelope: InboundEnvelope): InboundEnvelope {
   const isOriginReconciliation = envelope.headers["x-origin-reconciliation"] === "true";

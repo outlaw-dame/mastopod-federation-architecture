@@ -60,6 +60,17 @@ export interface SearchPublicUpsertV1 {
     quoteOfStableId?: string;
   };
 
+  /**
+   * Counts as the post's own server states them (ActivityPub `likes`,
+   * `shares`, `replies` totalItems). Each given count replaces the stored
+   * one; counts left out are kept.
+   */
+  engagement?: {
+    likeCount?: number;
+    repostCount?: number;
+    replyCount?: number;
+  };
+
   media?: {
     hasMedia: boolean;
     mediaCount: number;

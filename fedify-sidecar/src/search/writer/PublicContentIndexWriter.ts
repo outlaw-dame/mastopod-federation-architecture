@@ -77,7 +77,12 @@ export class PublicContentIndexWriter {
       return;
     }
     if (existingDoc && sameObject && !existingDoc.isDeleted && sameContent(existingDoc, event)) {
-      // A replay of what is already indexed: only heal the aliases.
+      // A replay of what is already indexed: only heal the aliases, and take
+      // any newer counts its origin states.
+      const engagement = changedEngagement(existingDoc.engagement, event.engagement);
+      if (engagement) {
+        await this.osClient.upsert(targetDocId, { engagement, indexedAt: new Date().toISOString() });
+      }
       await this.publishAliases(event, targetDocId);
       return;
     }
@@ -338,6 +343,15 @@ export class PublicContentIndexWriter {
     if (!existingDoc) {
       doc.engagement = { likeCount: 0, repostCount: 0, replyCount: 0 };
     }
+    // The origin's own counts replace ours, count by count.
+    if (event.engagement) {
+      const current = doc.engagement ?? { likeCount: 0, repostCount: 0, replyCount: 0 };
+      doc.engagement = {
+        likeCount: event.engagement.likeCount ?? current.likeCount,
+        repostCount: event.engagement.repostCount ?? current.repostCount,
+        replyCount: event.engagement.replyCount ?? current.replyCount,
+      };
+    }
     return doc;
   }
 
@@ -403,6 +417,23 @@ function articleFields(event: SearchPublicUpsertV1): Partial<PublicContentDocume
 }
 
 /** True when an upsert carries nothing the indexed document lacks. */
+/** The counts after taking the origin's, or null when nothing changes. */
+function changedEngagement(
+  current: PublicContentDocument['engagement'] | undefined,
+  incoming: SearchPublicUpsertV1['engagement'],
+): PublicContentDocument['engagement'] | null {
+  if (!incoming) return null;
+  const base = current ?? { likeCount: 0, repostCount: 0, replyCount: 0 };
+  const next = {
+    likeCount: incoming.likeCount ?? base.likeCount,
+    repostCount: incoming.repostCount ?? base.repostCount,
+    replyCount: incoming.replyCount ?? base.replyCount,
+  };
+  return next.likeCount === base.likeCount && next.repostCount === base.repostCount && next.replyCount === base.replyCount
+    ? null
+    : next;
+}
+
 function sameContent(existing: PublicContentDocument, event: SearchPublicUpsertV1): boolean {
   const c = event.content;
   const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);

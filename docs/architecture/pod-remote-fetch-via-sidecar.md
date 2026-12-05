@@ -24,7 +24,7 @@ What `signature.proxy.query` lacks today:
 
 ## What the sidecar already has
 
-- Signed GETs with keys kept in ActivityPods: `RepliesBackfillService.fetchJson` signs each request through the ActivityPods signing API (`HttpRequestSigningPort.signOne`), refuses unsafe URLs, caps the size, sets timeouts and follows no redirects.
+- Signed GETs with keys kept in ActivityPods: `RepliesBackfillService.fetchJson` (since replaced by `ConversationBackfillService`, which reads through `RemoteFetchService`) signs each request through the ActivityPods signing API (`HttpRequestSigningPort.signOne`), refuses unsafe URLs, caps the size, sets timeouts and follows no redirects.
 - Per-domain rate limiting (`checkDomainRateLimit`, used by delivery).
 - Subject policy rules by actor, WebID and domain (`mrf/ActivityPubSubjectPolicy.ts`), domain reputation, and moderation suspensions.
 - Media linking to the pipeline proxy (`feed/FeedMediaLinker.ts`).
