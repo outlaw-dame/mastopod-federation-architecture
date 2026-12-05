@@ -477,7 +477,7 @@ jobs:
           echo "::endgroup::"
           echo "::group::slow frames (5 s or more) by event type and relevance reason"
           cat "$ART"/sidecar-*.log 2>/dev/null | grep 'Slow AT firehose frame' \
-            | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const n={};let worst=[];for(const l of d.split("\n")){try{const j=JSON.parse(l);const k=(j.eventType||"?")+" "+(j.reason||"?");n[k]=(n[k]||0)+1;worst.push([j.seconds,k,j.did]);}catch{}}worst.sort((a,b)=>b[0]-a[0]);console.log(JSON.stringify({counts:n,worst:worst.slice(0,15)},null,1))})' || true
+            | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const n={};let worst=[];for(const l of d.split("\n")){try{const j=JSON.parse(l);const k=(j.eventType||"?")+" "+(j.reason||"?");n[k]=(n[k]||0)+1;const stage=j.rebuildMs!==undefined?"rebuild":j.verifyMs!==undefined&&j.verifyMs>=j.seconds*500?"verify":"other";n["stage "+stage]=(n["stage "+stage]||0)+1;worst.push([j.seconds,k,j.did,{verifyMs:j.verifyMs,rebuildWaitMs:j.rebuildWaitMs,rebuildMs:j.rebuildMs}]);}catch{}}worst.sort((a,b)=>b[0]-a[0]);console.log(JSON.stringify({counts:n,worst:worst.slice(0,15)},null,1))})' || true
           echo "::endgroup::"
           for t in at.firehose.raw.v1 at.ingress.v1 at.verify-failed.v1; do
             docker exec t23-redpanda rpk topic describe -p "$t" --brokers=127.0.0.1:19092 2>&1 | tail -3 || true

@@ -57,6 +57,11 @@ const INGRESS_TOPIC = 'at.ingress.v1';
 export interface AtIngressFrameStats {
   relevant?: boolean;
   reason?: string;
+  /** Milliseconds spent in commit verification (CAR, signature, DID key). */
+  verifyMs?: number;
+  /** Milliseconds waiting for a repo rebuild slot, and rebuilding. */
+  rebuildWaitMs?: number;
+  rebuildMs?: number;
 }
 
 export interface AtIngressVerifier {
@@ -164,14 +169,19 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
   private async rebuildLimited(
     did: string,
     options: { source?: string | null },
+    stats?: AtIngressFrameStats,
   ): ReturnType<AtSyncRebuilder['rebuildRepo']> {
+    const waitStarted = performance.now();
     while (this.rebuildsRunning >= DefaultAtIngressVerifier.MAX_CONCURRENT_REBUILDS) {
       await new Promise<void>((resolve) => this.rebuildWaiters.push(resolve));
     }
+    const rebuildStarted = performance.now();
+    if (stats) stats.rebuildWaitMs = Math.round(rebuildStarted - waitStarted);
     this.rebuildsRunning += 1;
     try {
       return await this.syncRebuilder.rebuildRepo(did, options);
     } finally {
+      if (stats) stats.rebuildMs = Math.round(performance.now() - rebuildStarted);
       this.rebuildsRunning -= 1;
       this.rebuildWaiters.shift()?.();
     }
@@ -246,7 +256,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
         case '#commit':
           // Only a commit that verified and was handled stops later copies:
           // a bad or failed copy from one source must not hide a good one.
-          if (await this.handleCommit(envelope, did, body, decision) && commitRev && did && this.commitDedupe) {
+          if (await this.handleCommit(envelope, did, body, decision, stats) && commitRev && did && this.commitDedupe) {
             await this.commitDedupe.remember(did, commitRev);
           }
           break;
@@ -258,7 +268,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           break;
         case '#sync':
           if (decision.scope !== 'interaction' && await this.sourceSpeaksFor(envelope, did)) {
-            await this.handleSync(envelope, did);
+            await this.handleSync(envelope, did, stats);
           }
           break;
         case '#info':
@@ -309,6 +319,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     did: string | null,
     body: any,
     decision: AtIngressRelevanceDecision,
+    stats?: AtIngressFrameStats,
   ): Promise<boolean> {
     if (!did) {
       await this.publishFailure(envelope, 'decode_failed', { reason: 'missing DID in commit' });
@@ -319,10 +330,12 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
 
     // Perform cryptographic and structural verification. Repo heads are kept
     // only for repos admitted as a whole, never for one-off interactions.
+    const verifyStarted = performance.now();
     const result = await this.commitVerifier.verifyCommit(
       body,
       interactionOnly ? { persistHead: false } : undefined,
     );
+    if (stats) stats.verifyMs = Math.round(performance.now() - verifyStarted);
 
     if (!result.isValid) {
       await this.publishFailure(
@@ -338,7 +351,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
       if (interactionOnly) return false;
       const syncResult = await this.rebuildLimited(did, {
         source: envelope.source,
-      });
+      }, stats);
 
       if (!syncResult.success) {
         await this.publishFailure(envelope, 'sync_rebuild_failed', {
@@ -522,7 +535,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     await this.eventPublisher.publish(INGRESS_TOPIC, ingressEvent as any);
   }
 
-  private async handleSync(envelope: AtFirehoseRawEnvelope, did: string | null): Promise<void> {
+  private async handleSync(envelope: AtFirehoseRawEnvelope, did: string | null, stats?: AtIngressFrameStats): Promise<void> {
     if (!did) {
       await this.publishFailure(envelope, 'decode_failed', { reason: 'missing DID in sync event' });
       return;
@@ -531,7 +544,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     // Sync events trigger a full repo rebuild; they are NOT forwarded to ingress.v1
     const result = await this.rebuildLimited(did, {
       source: envelope.source,
-    });
+    }, stats);
 
     if (!result.success) {
       await this.publishFailure(envelope, 'sync_rebuild_failed', { reason: result.reason });

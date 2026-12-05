@@ -253,6 +253,9 @@ export class AtIngressRuntime {
         did: envelope.did,
         reason: stats.reason,
         seconds: Math.round(seconds * 10) / 10,
+        verifyMs: stats.verifyMs,
+        rebuildWaitMs: stats.rebuildWaitMs,
+        rebuildMs: stats.rebuildMs,
       });
     }
     return handled;
