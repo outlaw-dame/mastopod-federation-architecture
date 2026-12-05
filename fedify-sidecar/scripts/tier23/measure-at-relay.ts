@@ -85,6 +85,23 @@ async function offsets(): Promise<Record<string, number>> {
   }
   return out;
 }
+const intakeGroup = process.env["AT_EXTERNAL_FIREHOSE_CONSUMER_GROUP_ID"] ?? "fedify-sidecar-at-firehose-external";
+/** Raw frames written but not yet taken by the verified intake. */
+async function intakeLag(): Promise<number> {
+  try {
+    const [high, committed] = await Promise.all([
+      admin.fetchTopicOffsets("at.firehose.raw.v1"),
+      admin.fetchOffsets({ groupId: intakeGroup, topics: ["at.firehose.raw.v1"] }),
+    ]);
+    const done = new Map(committed[0]?.partitions.map((p) => [p.partition, Number(p.offset)]) ?? []);
+    return high.reduce((sum, p) => {
+      const at = done.get(p.partition) ?? -1;
+      return sum + Number(p.high) - (at < 0 ? Number(p.low) : at);
+    }, 0);
+  } catch {
+    return -1;
+  }
+}
 async function relevanceMetrics(): Promise<Record<string, number>> {
   const text = await fetch(`${sidecarUrl}/metrics`).then((r) => r.text()).catch(() => "");
   const out: Record<string, number> = {};
@@ -118,10 +135,10 @@ const samples: Array<Record<string, unknown>> = [];
 while (Date.now() - begin < windowMs) {
   await new Promise((r) => setTimeout(r, 30_000));
   const o = await offsets();
-  samples.push({ t: Math.round((Date.now() - begin) / 1000), offsets: o, proc: cpuAndRss(sidecarPid) });
+  samples.push({ t: Math.round((Date.now() - begin) / 1000), offsets: o, intakeLag: await intakeLag(), proc: cpuAndRss(sidecarPid) });
   console.log(JSON.stringify(samples[samples.length - 1]));
 }
-const after = { offsets: await offsets(), relevance: await relevanceMetrics(), proc: cpuAndRss(sidecarPid), docs: await atDocs() };
+const after = { offsets: await offsets(), intakeLag: await intakeLag(), relevance: await relevanceMetrics(), proc: cpuAndRss(sidecarPid), docs: await atDocs() };
 await admin.disconnect();
 
 const seconds = (Date.now() - begin) / 1000;
@@ -143,11 +160,28 @@ const summary = {
   sidecarCpuSecondsInWindow: +(after.proc.cpuSeconds - before.proc.cpuSeconds).toFixed(1),
   sidecarCpuCoresAverage: +((after.proc.cpuSeconds - before.proc.cpuSeconds) / seconds).toFixed(2),
   sidecarRssMiB: after.proc.rssMiB,
+  intakeLagAtEnd: after.intakeLag,
 };
+
+// The intake must keep moving for the whole window: a frame it cannot get
+// past would stall every frame behind it while the raw topic keeps growing.
+const lastTwo = samples.slice(-2) as Array<{ offsets: Record<string, number>; intakeLag: number }>;
+const intakeAdvancingAtEnd = lastTwo.length < 2 || phase !== "all"
+  ? true
+  : (lastTwo[1]!.offsets["at.ingress.v1"] ?? 0) + (lastTwo[1]!.offsets["at.verify-failed.v1"] ?? 0) >
+    (lastTwo[0]!.offsets["at.ingress.v1"] ?? 0) + (lastTwo[0]!.offsets["at.verify-failed.v1"] ?? 0);
 
 const assertions: Record<string, boolean> = {
   "live relay frames reached Tier 2 (at.firehose.raw.v1)": summary.framesIn > 0,
 };
+if (phase === "all") {
+  // Verifying every repo may not keep up with the whole network; that shows
+  // as lag and is reported. What must not happen is the intake stopping.
+  assertions["verified events still flowing in the last 30 s"] = intakeAdvancingAtEnd;
+} else {
+  assertions["verified intake keeps up with the live relay (lag under 10% of frames)"] =
+    after.intakeLag >= 0 && after.intakeLag <= Math.max(5_000, summary.framesIn * 0.1);
+}
 if (phase === "all") {
   assertions["verified events published to at.ingress.v1"] = summary.verifiedEventsOut > 0;
   assertions["verified ATProto posts searchable in public-content-v1"] = after.docs.count > 0;

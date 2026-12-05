@@ -1396,6 +1396,7 @@ async function main() {
           domain: config.domain,
           activityPodsUrl: process.env["ACTIVITYPODS_URL"] ?? "http://localhost:3000",
           activityPodsToken: process.env["ACTIVITYPODS_TOKEN"] ?? "",
+          storagePublicUrl: process.env["ACTIVITYPODS_PUBLIC_URL"],
           requestTimeoutMs: Number.parseInt(process.env["REQUEST_TIMEOUT_MS"] || "30000", 10),
           userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/1.0 (ActivityPods)",
           localSigningService,

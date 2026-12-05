@@ -70,6 +70,15 @@ jobs:
           test -n "$HOST_IP"
           echo "HOST_IP=$HOST_IP" >> "$GITHUB_ENV"
           echo "$HOST_IP sidecar.test relay.test remote.test" | sudo tee -a /etc/hosts
+          # Activity-Relay 2.0.14 refuses to connect to any address that is
+          # not globally routable (RFC 1918 included) and has no switch for
+          # it. Give the runner a TEST-NET-3 address (RFC 5737, routable in
+          # form but never on the internet) and point only the relay's
+          # containers at it, so the relay sees the other hosts the way it
+          # would on the public network. The proxy listens on every address.
+          RELAY_VIEW_IP=203.0.113.10
+          sudo ip addr add "$RELAY_VIEW_IP/32" dev lo
+          echo "RELAY_VIEW_IP=$RELAY_VIEW_IP" >> "$GITHUB_ENV"
           cd t23/certs
           openssl genrsa -out rootCA.key 2048 2>/dev/null
           openssl req -x509 -new -nodes -key rootCA.key -sha256 -days 2 -subj "/CN=Tier23 CI Root" -out rootCA.crt
@@ -152,7 +161,7 @@ jobs:
           chmod -R a+r t23/relay
           for role in server worker; do
             docker run -d --name "t23-relay-$role" --network host \
-              --add-host "relay.test:$HOST_IP" --add-host "sidecar.test:$HOST_IP" --add-host "remote.test:$HOST_IP" \
+              --add-host "relay.test:$RELAY_VIEW_IP" --add-host "sidecar.test:$RELAY_VIEW_IP" --add-host "remote.test:$RELAY_VIEW_IP" \
               -e SSL_CERT_FILE=/relay/rootCA.crt -v "$PWD/t23/relay:/relay" -w /relay \
               "$RELAY_IMAGE" relay "$role"
           done
@@ -227,7 +236,7 @@ jobs:
           echo "::endgroup::"
           echo "::group::actor documents as the relay sees them"
           for u in https://sidecar.test/users/relay https://remote.test/users/peer; do
-            docker run --rm --network host --add-host "sidecar.test:$HOST_IP" --add-host "remote.test:$HOST_IP" \
+            docker run --rm --network host --add-host "sidecar.test:$RELAY_VIEW_IP" --add-host "remote.test:$RELAY_VIEW_IP" \
               -v "$GITHUB_WORKSPACE/t23/certs:/c:ro" curlimages/curl:8.11.1 -sS --cacert /c/rootCA.crt \
               -H 'accept: application/activity+json' "$u" | head -c 3000; echo
           done
@@ -343,8 +352,23 @@ jobs:
           done
           curl -fsS http://127.0.0.1:18080/ready
           SIDECAR_PID="$(cat "$ART/sidecar.pid")" npm exec -- tsx scripts/tier23/measure-at-relay.ts
-          kill -TERM -- "-$(cat "$ART/sidecar.pid")" || true
-          sleep 5
+          # Stop the whole process group and wait for the port to free up, so
+          # phase 2 cannot be answered by the phase 1 process.
+          PGID="$(cat "$ART/sidecar.pid")"
+          kill -TERM -- "-$PGID" 2>/dev/null || true
+          for i in $(seq 1 45); do
+            kill -0 -- "-$PGID" 2>/dev/null || break
+            sleep 1
+          done
+          kill -KILL -- "-$PGID" 2>/dev/null || true
+          for i in $(seq 1 30); do
+            curl -fsS -o /dev/null http://127.0.0.1:18080/ready 2>/dev/null || break
+            sleep 1
+          done
+          if curl -fsS -o /dev/null http://127.0.0.1:18080/ready 2>/dev/null; then
+            echo "::error::port 18080 still answers after stopping phase 1"; ss -ltnp | grep 18080 || true; exit 1
+          fi
+          tail -20 "$ART/sidecar-all.log"
 
       - name: "Phase 2: default relevance policy with authors from phase 1 pinned"
         working-directory: fedify-sidecar
@@ -362,6 +386,13 @@ jobs:
             kill -0 "$(cat "$ART/sidecar.pid")" 2>/dev/null || { tail -100 "$ART/sidecar-default.log"; exit 1; }
             sleep 1
           done
+          curl -fsS http://127.0.0.1:18080/ready
+          # The measured process must be the one listening on the port.
+          LISTENER="$(ss -ltnpH 'sport = :18080' | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)"
+          echo "listener pid $LISTENER, launched group $(cat "$ART/sidecar.pid")"
+          if [ -n "$LISTENER" ] && [ "$(ps -o pgid= -p "$LISTENER" | tr -d ' ')" != "$(cat "$ART/sidecar.pid")" ]; then
+            echo "::error::port 18080 is held by a process outside the phase 2 group"; exit 1
+          fi
           SIDECAR_PID="$(cat "$ART/sidecar.pid")" npm exec -- tsx scripts/tier23/measure-at-relay.ts
 
       - name: Diagnostics

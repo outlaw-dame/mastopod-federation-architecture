@@ -25,6 +25,7 @@
  */
 
 import {
+  AtAccountStatus,
   AtFirehoseRawEnvelope,
   AtIngressEvent,
   AtVerifyFailedEvent,
@@ -215,6 +216,26 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
       return true;
 
     } catch (err) {
+      if (isPoisonError(err)) {
+        // A deterministic failure (an unserialisable value, a malformed
+        // structure) fails the same way on every retry. Retrying it would
+        // stall every frame behind it on the partition, so record it on
+        // at.verify-failed.v1 and move on. Only a failure to record it is
+        // retried.
+        console.error(`[AtIngressVerifier] Dropping poison frame seq ${envelope.seq}:`, err);
+        try {
+          await this.publishFailure(envelope, 'processing_failed', {
+            error: err instanceof Error ? err.message.slice(0, 512) : String(err).slice(0, 512),
+            ...(typeof (err as { code?: unknown }).code === 'string'
+              ? { code: (err as { code: string }).code }
+              : {}),
+          });
+          return true;
+        } catch (publishErr) {
+          console.error(`[AtIngressVerifier] Could not record poison frame seq ${envelope.seq}:`, publishErr);
+          return false;
+        }
+      }
       console.error(`[AtIngressVerifier] Unhandled error processing seq ${envelope.seq}:`, err);
       // Return false to indicate the message should be retried by the consumer group.
       return false;
@@ -374,7 +395,8 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
       verifiedAt: new Date().toISOString(),
       source: envelope.source,
       identity: {
-        handle: result.handle,
+        // A DID document need not claim a handle; leave the field out then.
+        ...(typeof result.handle === 'string' ? { handle: result.handle } : {}),
         didDocument: result.didDocument,
       },
     };
@@ -389,7 +411,10 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     }
 
     const active = body.active === true;
-    const status = body.status;
+    // The firehose omits status for active accounts, and the lexicon lets
+    // relays add new values. Carry a short string through and leave the
+    // field out otherwise: the event publisher refuses undefined values.
+    const status = normaliseAccountStatus(body.status);
 
     const ingressEvent: AtIngressEvent = {
       seq: envelope.seq,
@@ -399,7 +424,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
       source: envelope.source,
       account: {
         active,
-        status,
+        ...(status ? { status } : {}),
       },
     };
 
@@ -444,4 +469,23 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
 
     await this.auditPublisher.publishVerifyFailed(failureEvent);
   }
+}
+
+const ACCOUNT_STATUS_PATTERN = /^[a-z][a-zA-Z0-9]{0,63}$/;
+
+function normaliseAccountStatus(value: unknown): AtAccountStatus | undefined {
+  return typeof value === 'string' && ACCOUNT_STATUS_PATTERN.test(value)
+    ? (value as AtAccountStatus)
+    : undefined;
+}
+
+/**
+ * True for errors that will repeat on every retry of the same frame: errors
+ * that say so (`transient === false`, like SafeJsonError) and JavaScript
+ * range and syntax errors. Network and storage errors are left to retry.
+ */
+export function isPoisonError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  if ((err as { transient?: unknown }).transient === false) return true;
+  return err instanceof RangeError || err instanceof SyntaxError;
 }

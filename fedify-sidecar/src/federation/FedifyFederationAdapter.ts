@@ -59,6 +59,7 @@ import {
   Person,
   Service,
 } from "@fedify/fedify/vocab";
+import { resolvePublicStorageEndpoint } from "./public-storage-endpoint.js";
 import type { SidecarLocalSigningService } from "../signing/SidecarLocalSigningService.js";
 import { isIP } from "node:net";
 import { isUnsafeActivityPubTargetError, secureActivityPubRequest } from "../security/activitypub-egress-policy.js";
@@ -89,6 +90,13 @@ export interface FedifyAdapterConfig {
   activityPodsUrl: string;
   /** Bearer token for ActivityPods internal API calls. */
   activityPodsToken: string;
+  /**
+   * Public https URL of pod storage for FEP-e3e9 actor documents
+   * (ACTIVITYPODS_PUBLIC_URL). Without it, activityPodsUrl is published only
+   * when it is itself a public https URL; a private backend address is never
+   * published.
+   */
+  storagePublicUrl?: string;
   /**
    * Queue callback for verified inbound ActivityPub deliveries. When present,
    * Fedify becomes the primary inbox verifier/router and hands trusted
@@ -183,6 +191,8 @@ interface SidecarContext {
   domain: string;
   activityPodsUrl: string;
   activityPodsToken: string;
+  /** Storage endpoint safe to publish on actor documents, or null. */
+  publicStorageEndpoint: string | null;
   remoteIp: string;
   enqueueVerifiedInbox?: (delivery: VerifiedInboxDelivery) => Promise<{ envelopeId: string } | void>;
 }
@@ -412,6 +422,7 @@ export class FedifyFederationAdapter implements FederationRuntimeAdapter {
   private readonly outboundRuntimeConfig: FedifyOutboundRuntimeConfig;
   private readonly localSigningService: SidecarLocalSigningService | undefined;
   private readonly sidecarServiceActors: Set<string>;
+  private readonly publicStorageEndpoint: string | null;
   private readonly followersSyncSender: FollowersSyncHeaderBuilder | null;
 
   constructor(
@@ -423,6 +434,7 @@ export class FedifyFederationAdapter implements FederationRuntimeAdapter {
     this.outboundRuntimeConfig = resolveOutboundRuntimeConfig(config);
     this.localSigningService = config.localSigningService;
     this.sidecarServiceActors = new Set(config.sidecarServiceActors ?? ["relay"]);
+    this.publicStorageEndpoint = resolvePublicStorageEndpoint(config.activityPodsUrl, config.storagePublicUrl);
     this.followersSyncSender = createFedifyFollowersSyncSender(kv, {
       domain: config.domain,
       activityPodsUrl: config.activityPodsUrl,
@@ -451,11 +463,17 @@ export class FedifyFederationAdapter implements FederationRuntimeAdapter {
    * Build the context object passed to every Fedify handler.
    * Call this from the HTTP middleware layer.
    */
+  /** True for actors the sidecar itself owns (the relay actor), not pods. */
+  isSidecarServiceActorIdentifier(identifier: string): boolean {
+    return this.sidecarServiceActors.has(identifier);
+  }
+
   buildContext(request?: { ip?: string }): SidecarContext {
     return {
       domain: this.config.domain,
       activityPodsUrl: this.config.activityPodsUrl,
       activityPodsToken: this.config.activityPodsToken,
+      publicStorageEndpoint: this.publicStorageEndpoint,
       remoteIp: request?.ip ?? "unknown",
       enqueueVerifiedInbox: this.config.enqueueVerifiedInbox,
     };

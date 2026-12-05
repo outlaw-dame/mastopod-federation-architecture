@@ -25,6 +25,7 @@ import { InMemoryAtIngressAuditPublisher } from '../ingress/AtIngressAuditPublis
 import { InMemoryAtFirehoseCursorManager } from '../ingress/AtFirehoseCursorManager.js';
 import { InMemoryAtIngressCheckpointStore } from '../ingress/AtIngressCheckpointStore.js';
 import { AtFirehoseRawEnvelope } from '../ingress/AtIngressEvents.js';
+import { SafeJsonError, sanitizeJsonValue } from '../../utils/safe-json.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -322,6 +323,75 @@ describe('Phase 5.5 Acceptance Tests', () => {
           }),
         }),
       );
+    });
+  });
+
+  describe('Test 4b: Account events with no status and poison frames', () => {
+    function sanitisingPublisher() {
+      // The production publisher refuses values JSON cannot carry.
+      return {
+        publish: vi.fn(async (_topic: string, event: unknown) => { sanitizeJsonValue(event); }),
+        publishBatch: vi.fn().mockResolvedValue(undefined),
+      };
+    }
+
+    function accountEnvelope(body: Record<string, unknown>, seq = 2001) {
+      return buildRawEnvelope({
+        eventType: '#account',
+        seq,
+        rawCborBase64: encodeFirehoseFrameBase64({ t: '#account', op: 1 }, { seq, did: 'did:plc:testactor123', ...body }),
+      });
+    }
+
+    it('publishes an active account event that carries no status', async () => {
+      const publisher = sanitisingPublisher();
+      verifier = new DefaultAtIngressVerifier(decoder, classifier, auditPublisher, publisher as any,
+        commitVerifier, identityResolver, syncRebuilder);
+
+      await expect(verifier.handleRawEvent(accountEnvelope({ active: true }))).resolves.toBe(true);
+      const event = publisher.publish.mock.calls[0]?.[1] as { account: Record<string, unknown> };
+      expect(event.account).toEqual({ active: true });
+      expect(auditPublisher.published).toHaveLength(0);
+    });
+
+    it('keeps an open-set status string and drops a non-string status', async () => {
+      const publisher = sanitisingPublisher();
+      verifier = new DefaultAtIngressVerifier(decoder, classifier, auditPublisher, publisher as any,
+        commitVerifier, identityResolver, syncRebuilder);
+
+      await verifier.handleRawEvent(accountEnvelope({ active: false, status: 'desynchronized' }));
+      await verifier.handleRawEvent(accountEnvelope({ active: false, status: { evil: true } }, 2002));
+      const events = publisher.publish.mock.calls.map((c) => c[1] as { account: Record<string, unknown> });
+      expect(events[0]?.account).toEqual({ active: false, status: 'desynchronized' });
+      expect(events[1]?.account).toEqual({ active: false });
+    });
+
+    it('records a deterministic failure on at.verify-failed.v1 and reports the frame handled', async () => {
+      const publisher = {
+        publish: vi.fn().mockRejectedValue(new SafeJsonError('SAFE_JSON_INVALID_TYPE', 'Unsupported JSON value type: undefined.')),
+        publishBatch: vi.fn().mockResolvedValue(undefined),
+      };
+      verifier = new DefaultAtIngressVerifier(decoder, classifier, auditPublisher, publisher as any,
+        commitVerifier, identityResolver, syncRebuilder);
+
+      await expect(verifier.handleRawEvent(accountEnvelope({ active: true }))).resolves.toBe(true);
+      expect(auditPublisher.published).toHaveLength(1);
+      expect(auditPublisher.published[0]).toMatchObject({
+        reason: 'processing_failed',
+        details: { code: 'SAFE_JSON_INVALID_TYPE' },
+      });
+    });
+
+    it('still asks for a retry when the failure may be transient', async () => {
+      const publisher = {
+        publish: vi.fn().mockRejectedValue(new Error('broker unavailable')),
+        publishBatch: vi.fn().mockResolvedValue(undefined),
+      };
+      verifier = new DefaultAtIngressVerifier(decoder, classifier, auditPublisher, publisher as any,
+        commitVerifier, identityResolver, syncRebuilder);
+
+      await expect(verifier.handleRawEvent(accountEnvelope({ active: true }))).resolves.toBe(false);
+      expect(auditPublisher.published).toHaveLength(0);
     });
   });
 
