@@ -195,8 +195,8 @@ was obtained by this inventory review. Refresh all states before operation.
 
 [The papel-staging project](https://railway.com/project/93161ec9-89dc-49a2-82a4-45220f357245)
 has a staging environment with successful PostgreSQL 18.7 and Redis 8.2
-deployments. Both have persistent volumes and no public TCP proxies. The
-PostgreSQL database has no application tables yet. The private
+deployments. Both have persistent volumes and no public TCP proxies. An earlier inspection reported no application tables in PostgreSQL;
+that observation must be reverified against the current restricted login. The private
 [Fuseki service](https://railway.com/project/93161ec9-89dc-49a2-82a4-45220f357245/service/b80b6aa8-3cf1-4546-beb9-11b2782997a9)
 deployed the pinned SemApps image with a persistent volume at `/fuseki`.
 Provider connectivity and the separate protected consent store remain pending.
