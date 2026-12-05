@@ -129,7 +129,18 @@ jobs:
         working-directory: fedify-sidecar
         env:
           REDPANDA_BROKERS: 127.0.0.1:19092
+          REDPANDA_COMPRESSION: none
           AT_SYNC_LARGE_FRAME_PROOF_OUTPUT: ../measurements/redpanda-ap-streams/sync-large-raw-proof.json
+        run: npm exec -- tsx scripts/proof-at-external-firehose-max-frame.ts
+
+      - name: Prove near-maximum Sync raw envelope with bounded Zstd
+        working-directory: fedify-sidecar
+        env:
+          REDPANDA_BROKERS: 127.0.0.1:19092
+          REDPANDA_COMPRESSION: zstd
+          REDPANDA_ZSTD_LEVEL: '1'
+          REDPANDA_ZSTD_MAX_BATCH_BYTES: '16777216'
+          AT_SYNC_LARGE_FRAME_PROOF_OUTPUT: ../measurements/redpanda-ap-streams/sync-large-raw-zstd-proof.json
         run: npm exec -- tsx scripts/proof-at-external-firehose-max-frame.ts
 
       - name: Capture broker evidence
