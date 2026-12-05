@@ -50,7 +50,6 @@ export interface CanonicalUrl {
 }
 
 const MAX_URL_LENGTH = 8192;
-const MAX_UNESCAPE_ROUNDS = 1024;
 
 /** Each UTF-16 code unit of a "byte string" is one byte (0-255). */
 function toByteString(value: string): string {
@@ -61,28 +60,28 @@ function isHex(code: number): boolean {
   return (code >= 48 && code <= 57) || (code >= 65 && code <= 70) || (code >= 97 && code <= 102);
 }
 
-/** One round of percent-unescaping; a "%" not followed by two hex digits stays. */
-function unescapeOnce(bytes: string): string {
-  let out = "";
+/**
+ * Percent-unescapes until no escape is left, as Google's canonicalization
+ * requires, in one pass: each decoded byte is pushed onto the output, and if
+ * the last three output bytes then form "%XX" they are decoded in turn. That
+ * reaches the same fixed point as repeated rounds ("%2525" -> "%25" -> "%"),
+ * in linear time, so no input within MAX_URL_LENGTH is left half-decoded.
+ */
+function unescapeFully(bytes: string): string {
+  const out: number[] = [];
   for (let i = 0; i < bytes.length; i += 1) {
-    if (bytes[i] === "%" && i + 2 < bytes.length && isHex(bytes.charCodeAt(i + 1)) && isHex(bytes.charCodeAt(i + 2))) {
-      out += String.fromCharCode(parseInt(bytes.slice(i + 1, i + 3), 16));
-      i += 2;
-    } else {
-      out += bytes[i];
+    out.push(bytes.charCodeAt(i));
+    while (out.length >= 3) {
+      const n = out.length;
+      if (out[n - 3] !== 37 || !isHex(out[n - 2]!) || !isHex(out[n - 1]!)) break;
+      const value = parseInt(String.fromCharCode(out[n - 2]!, out[n - 1]!), 16);
+      out.length = n - 3;
+      out.push(value);
     }
   }
-  return out;
-}
-
-function unescapeFully(bytes: string): string {
-  let current = bytes;
-  for (let round = 0; round < MAX_UNESCAPE_ROUNDS; round += 1) {
-    const next = unescapeOnce(current);
-    if (next === current) return current;
-    current = next;
-  }
-  return current;
+  let result = "";
+  for (let i = 0; i < out.length; i += 4096) result += String.fromCharCode(...out.slice(i, i + 4096));
+  return result;
 }
 
 /** Escapes every byte <= 32, >= 127, "#" or "%", with uppercase hex. */

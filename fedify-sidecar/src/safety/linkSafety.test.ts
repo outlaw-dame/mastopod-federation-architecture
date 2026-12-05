@@ -97,6 +97,13 @@ describe("canonicalization", () => {
     expect(canonicalizeUrl("  \t https://evil.example/a \n")?.url).toBe("https://evil.example/a");
   });
 
+  it("unescapes until no escape is left, however deeply nested, so nesting can't dodge a listing", () => {
+    const deep = "https://evil.example/%" + "25".repeat(1100);
+    expect(canonicalizeUrl(deep)?.url).toBe("https://evil.example/%25");
+    expect(canonicalizeUrl("https://evil.example/?q=%" + "25".repeat(4000))?.url).toBe("https://evil.example/?q=%25");
+    expect(canonicalizeUrl("https://evil.example/%%32%35%2535")?.url).toBe("https://evil.example/%255");
+  });
+
   it("reads links as a browser does, so the host checked is the host visited", () => {
     expect(canonicalizeUrl("https://evil.example\\@good.example/")?.url).toBe("https://evil.example/@good.example/");
     expect(canonicalizeUrl("https:evil.example/x")?.url).toBe("https://evil.example/x");
