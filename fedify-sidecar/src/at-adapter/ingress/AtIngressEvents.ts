@@ -96,10 +96,16 @@ export interface AtIngressEvent {
 
   /**
    * Set when the event was admitted only because it is a standard.site
-   * record from a repo nobody here follows. Search indexes it; the
-   * protocol bridge leaves it alone.
+   * record from a repo nobody here follows ('standard_site'), or a post read
+   * from its author's PDS to complete a conversation ('thread_backfill').
+   * Search indexes it; the protocol bridge leaves it alone.
    */
-  admission?: 'standard_site';
+  admission?: 'standard_site' | 'thread_backfill';
+  /**
+   * Set on records found by a repo rebuild: written while we weren't
+   * listening, published late but verified like any commit.
+   */
+  recovered?: true;
 
   /** Verified event type (never #sync or #info — those are handled separately). */
   eventType: '#commit' | '#identity' | '#account';
@@ -141,6 +147,13 @@ export interface AtIngressEvent {
      * invalid signatures are routed to at.verify-failed.v1 instead.
      */
     signatureValid: true;
+
+    /**
+     * Like/repost/reply/quote counts, for posts brought in by thread backfill
+     * (from the index that aggregates them, as ATProto has no single origin
+     * for counts).
+     */
+    engagement?: { likeCount?: number; repostCount?: number; replyCount?: number; quoteCount?: number };
   };
 
   /**

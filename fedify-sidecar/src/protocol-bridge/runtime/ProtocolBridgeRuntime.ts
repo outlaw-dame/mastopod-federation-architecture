@@ -286,9 +286,12 @@ export class ProtocolBridgeRuntime {
     if (!ingress?.commit) {
       return;
     }
-    // standard.site records taken from repos nobody here follows are for
-    // search only; bridging them would only look up strangers' identities.
-    if (event && typeof event === "object" && (event as Record<string, unknown>)["admission"] === "standard_site") {
+    // standard.site records taken from repos nobody here follows, and posts
+    // read from their authors' PDSes to complete a conversation, are for
+    // search and thread views only; bridging them would deliver strangers'
+    // posts to followers who never asked for them.
+    const admission = event && typeof event === "object" ? (event as Record<string, unknown>)["admission"] : undefined;
+    if (admission === "standard_site" || admission === "thread_backfill") {
       return;
     }
 

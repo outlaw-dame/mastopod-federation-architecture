@@ -8,7 +8,13 @@ import type { RepositoryState } from "../../atproto/repo/AtprotoRepoState.js";
 import { HttpAtIdentityResolver } from "./HttpAtIdentityResolver.js";
 import { AtIngressHttpClient } from "./AtIngressHttpClient.js";
 import { isValidDid } from "../identity/HandleResolutionReader.js";
-import { readSignedCommitFromCar } from "./ProductionAtCommitVerifier.js";
+import {
+  readChangedRecordsFromDiffCar,
+  readProvenRecordFromCar,
+  readSignedCommitFromCar,
+  type ChangedRecord,
+  type ProvenRecord,
+} from "./ProductionAtCommitVerifier.js";
 
 /**
  * Re-anchors a repo whose firehose chain broke (a missed commit, a #sync, a
@@ -33,6 +39,10 @@ export interface HttpAtSyncRebuilderOptions {
   maxJsonBytes?: number;
   didFailureCacheTtlMs?: number;
   originFailureCacheTtlMs?: number;
+  /** True when a PDS host is blocked here: its records are never fetched. */
+  isBlockedHost?: (host: string) => Promise<boolean>;
+  /** Single-record reads (conversation backfill) per PDS host per minute. Default 120. */
+  recordReadsPerHostPerMinute?: number;
 }
 
 interface SyncRebuildFailureCacheEntry {
@@ -43,7 +53,23 @@ interface SyncRebuildFailureCacheEntry {
 interface SyncRebuildResult {
   success: boolean;
   reason?: string;
+  /** The repo revision the head now stands at. */
+  rev?: string;
+  /**
+   * Records written between the head we had and the new one, so posts made
+   * while we weren't listening still come in. Absent when we had no head yet.
+   */
+  recovered?: ChangedRecord[];
+  /** True when more changed than one recovery takes (MAX_RECOVERED_RECORDS). */
+  recoveryTruncated?: boolean;
+  /** recoverOnly: nothing to do, the stored head is current (or there is none). */
+  upToDate?: boolean;
 }
+
+/** Most records one recovery publishes; a longer gap keeps the newest tree walk's first ones. */
+const MAX_RECOVERED_RECORDS = 1_000;
+/** Largest getRepo?since CAR we read; a bigger gap is re-anchored without recovery. */
+const DIFF_CAR_MAX_BYTES = 16 * 1024 * 1024;
 
 export class HttpAtSyncRebuilder implements AtSyncRebuilder {
   private readonly repoRegistry: AtprotoRepoRegistry;
@@ -55,9 +81,13 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
   private readonly didFailureCache = new Map<string, SyncRebuildFailureCacheEntry>();
   private readonly originFailureCache = new Map<string, SyncRebuildFailureCacheEntry>();
   private readonly inFlightRebuilds = new Map<string, Promise<SyncRebuildResult>>();
+  private readonly isBlockedHost?: (host: string) => Promise<boolean>;
+  private readonly recordReadsPerHostPerMinute: number;
 
   public constructor(options: HttpAtSyncRebuilderOptions) {
     this.repoRegistry = options.repoRegistry;
+    this.isBlockedHost = options.isBlockedHost;
+    this.recordReadsPerHostPerMinute = clampInteger(options.recordReadsPerHostPerMinute ?? 120, 1, 10_000);
     this.identityResolver = options.identityResolver;
     this.httpClient = new AtIngressHttpClient({
       fetchImpl: options.fetchImpl,
@@ -71,7 +101,7 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
 
   public async rebuildRepo(
     did: string,
-    options: { source?: string | null } = {},
+    options: { source?: string | null; recoverOnly?: boolean } = {},
   ): Promise<SyncRebuildResult> {
     if (!isValidDid(did)) {
       return { success: false, reason: `Unsupported or invalid DID: ${did}` };
@@ -100,9 +130,8 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
 
   private async rebuildRepoInner(
     did: string,
-    options: { source?: string | null },
+    options: { source?: string | null; recoverOnly?: boolean },
   ): Promise<SyncRebuildResult> {
-    void options;
     try {
       let identity = await this.identityResolver.resolveDocument(did);
       if (!identity.pdsEndpoint) {
@@ -114,21 +143,53 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
 
       // The PDS is the authority for its repo's head.
       const latestCommit = await this.fetchLatestCommit(identity.pdsEndpoint, did);
-      const carBytes = await this.fetchCommitBlock(identity.pdsEndpoint, did, latestCommit.cid);
-      let signed: { dataCid: string };
-      try {
-        signed = await readSignedCommitFromCar({ did, commitCid: latestCommit.cid, rev: latestCommit.rev, carBytes, didDocument: identity.didDocument });
-      } catch (error) {
-        // The signing key may have rotated since the DID document was cached.
-        if (!/signature/u.test(error instanceof Error ? error.message : "")) throw error;
-        await this.identityResolver.invalidate(did);
-        identity = await this.identityResolver.resolveDocument(did);
-        signed = await readSignedCommitFromCar({ did, commitCid: latestCommit.cid, rev: latestCommit.rev, carBytes, didDocument: identity.didDocument });
-      }
-
       const existing = typeof this.repoRegistry.getRepoState === "function"
         ? await this.repoRegistry.getRepoState(did)
         : await this.repoRegistry.getByDid(did);
+      // A gap check only matters for a repo whose head we hold and that moved on.
+      if (options.recoverOnly && (!existing?.rev || existing.rev >= latestCommit.rev)) {
+        return { success: true, rev: existing?.rev ?? latestCommit.rev, upToDate: true };
+      }
+
+      // With a head we had before, ask the PDS for what changed since it:
+      // the same signed commit, plus the records written in between.
+      let recovered: ChangedRecord[] | undefined;
+      let recoveryTruncated = false;
+      let signed: { dataCid: string } | null = null;
+      const pdsEndpoint = identity.pdsEndpoint;
+      if (existing?.rev && existing.rev < latestCommit.rev) {
+        const diff = await this.fetchDiffCar(pdsEndpoint, did, existing.rev).catch(() => null);
+        if (diff) {
+          const readDiff = () => readChangedRecordsFromDiffCar({
+            did, commitCid: latestCommit.cid, rev: latestCommit.rev, carBytes: diff,
+            didDocument: identity.didDocument, maxRecords: MAX_RECOVERED_RECORDS,
+          });
+          const result = await readDiff().catch(async (error: unknown) => {
+            if (!/signature/u.test(error instanceof Error ? error.message : "")) return null;
+            await this.identityResolver.invalidate(did);
+            identity = await this.identityResolver.resolveDocument(did);
+            return readDiff().catch(() => null);
+          });
+          if (result) {
+            signed = { dataCid: result.dataCid };
+            recovered = result.records;
+            recoveryTruncated = result.truncated;
+          }
+        }
+      }
+
+      if (!signed) {
+        const carBytes = await this.fetchCommitBlock(pdsEndpoint, did, latestCommit.cid);
+        try {
+          signed = await readSignedCommitFromCar({ did, commitCid: latestCommit.cid, rev: latestCommit.rev, carBytes, didDocument: identity.didDocument });
+        } catch (error) {
+          // The signing key may have rotated since the DID document was cached.
+          if (!/signature/u.test(error instanceof Error ? error.message : "")) throw error;
+          await this.identityResolver.invalidate(did);
+          identity = await this.identityResolver.resolveDocument(did);
+          signed = await readSignedCommitFromCar({ did, commitCid: latestCommit.cid, rev: latestCommit.rev, carBytes, didDocument: identity.didDocument });
+        }
+      }
 
       const nextState = buildRebuiltRepoState(existing, {
         did,
@@ -139,7 +200,12 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
 
       await this.persistRepoState(did, nextState, existing);
       this.didFailureCache.delete(did);
-      return { success: true };
+      return {
+        success: true,
+        rev: latestCommit.rev,
+        ...(recovered ? { recovered } : {}),
+        ...(recoveryTruncated ? { recoveryTruncated } : {}),
+      };
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       if (this.didFailureCacheTtlMs > 0 && isTransientSyncFailure(error)) {
@@ -149,6 +215,96 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
         });
       }
       return { success: false, reason };
+    }
+  }
+
+  /**
+   * One record, read from its author's PDS with com.atproto.sync.getRecord
+   * and proven against the repo's signed commit (readProvenRecordFromCar).
+   * Used to bring in the posts of a conversation from their origin. Returns
+   * a failure reason instead of throwing.
+   */
+  public async fetchProvenRecord(
+    did: string,
+    collection: string,
+    rkey: string,
+  ): Promise<ProvenRecord | { status: "failed"; reason: string; pdsHost?: string }> {
+    if (!isValidDid(did)) return { status: "failed", reason: "invalid DID" };
+    try {
+      let identity = await this.identityResolver.resolveDocument(did);
+      if (!identity.pdsEndpoint) return { status: "failed", reason: "no PDS endpoint" };
+      const pdsHost = new URL(identity.pdsEndpoint).hostname.toLowerCase();
+      if (this.isBlockedHost && (await this.isBlockedHost(pdsHost).catch(() => false))) {
+        return { status: "failed", reason: "PDS host blocked", pdsHost };
+      }
+      const originFailure = this.getOriginFailure(identity.pdsEndpoint);
+      if (originFailure) return { status: "failed", reason: originFailure.reason, pdsHost };
+      if (!this.takeRecordRead(pdsHost)) return { status: "failed", reason: "rate-limited", pdsHost };
+      const url = new URL("/xrpc/com.atproto.sync.getRecord", identity.pdsEndpoint);
+      url.searchParams.set("did", did);
+      url.searchParams.set("collection", collection);
+      url.searchParams.set("rkey", rkey);
+      let carBytes: Uint8Array;
+      try {
+        carBytes = await this.httpClient.requestBytes(url.toString(), {
+          accept: "application/vnd.ipld.car",
+          maxBytes: RECORD_PROOF_CAR_MAX_BYTES,
+        });
+      } catch (error) {
+        // A record that doesn't exist is answered 400/404 RecordNotFound.
+        // RecordNotFound (400/404): the record isn't there (deleted, or the
+        // repo is gone). Not a failure to retry on every reply.
+        const status = (error as { status?: number }).status;
+        if (status === 404 || status === 400) return { status: "absent", rev: "" };
+        this.maybeCacheOriginFailure(identity.pdsEndpoint, error, "record proof fetch failed");
+        throw error;
+      }
+      const read = () => readProvenRecordFromCar({ did, collection, rkey, carBytes, didDocument: identity.didDocument });
+      try {
+        return await read();
+      } catch (error) {
+        if (!/signature/u.test(error instanceof Error ? error.message : "")) throw error;
+        await this.identityResolver.invalidate(did);
+        identity = await this.identityResolver.resolveDocument(did);
+        return await read();
+      }
+    } catch (error) {
+      return { status: "failed", reason: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  /** Record reads per PDS host in the last minute (in-process). */
+  private readonly recordReads = new Map<string, number[]>();
+
+  private takeRecordRead(host: string): boolean {
+    const now = Date.now();
+    const recent = (this.recordReads.get(host) ?? []).filter((at) => now - at < 60_000);
+    if (recent.length >= this.recordReadsPerHostPerMinute) {
+      this.recordReads.set(host, recent);
+      return false;
+    }
+    recent.push(now);
+    this.recordReads.set(host, recent);
+    if (this.recordReads.size > 10_000) {
+      for (const [key, times] of this.recordReads) if (times.every((at) => now - at >= 60_000)) this.recordReads.delete(key);
+    }
+    return true;
+  }
+
+  private async fetchDiffCar(origin: string, did: string, since: string): Promise<Uint8Array> {
+    const originFailure = this.getOriginFailure(origin);
+    if (originFailure) throw new Error(originFailure.reason);
+    const url = new URL("/xrpc/com.atproto.sync.getRepo", origin);
+    url.searchParams.set("did", did);
+    url.searchParams.set("since", since);
+    try {
+      return await this.httpClient.requestBytes(url.toString(), {
+        accept: "application/vnd.ipld.car",
+        maxBytes: DIFF_CAR_MAX_BYTES,
+      });
+    } catch (error) {
+      this.maybeCacheOriginFailure(origin, error, "repo diff fetch failed");
+      throw error;
     }
   }
 
@@ -319,6 +475,8 @@ function buildRebuiltRepoState(
 }
 
 const COMMIT_BLOCK_CAR_MAX_BYTES = 256 * 1024;
+/** A record proof: the commit, one MST path and the record (a post is a few KB). */
+const RECORD_PROOF_CAR_MAX_BYTES = 512 * 1024;
 
 function clampInteger(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) {

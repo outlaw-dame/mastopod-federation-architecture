@@ -86,6 +86,7 @@ import {
   metrics as promMetrics,
 } from "./metrics/index.js";
 import { parseOAuthRouteRateLimitsFromEnv } from "./at-adapter/oauth/OAuthRateLimitConfig.js";
+import { normalizeHeaders } from "./utils/inbound-headers.js";
 // AT adapter — identity
 import { RedisIdentityBindingRepository } from "./core-domain/identity/RedisIdentityBindingRepository.js";
 // AT adapter — repo / alias
@@ -179,7 +180,7 @@ import { redisLinkSafetyCache, registerLinkSafetyRoutes } from "./safety/LinkSaf
 import { configureLinkSafety } from "./utils/opengraph.js";
 import { AtIngressRuntime } from "./at-adapter/ingress/AtIngressRuntime.js";
 import { buildAtExternalFirehoseBootstrap, parseAtExternalFirehoseSources } from "./at-adapter/ingress/AtExternalFirehoseBootstrap.js";
-import { buildAtIngressRelevance, resolveAtIngressRelevanceMode } from "./at-adapter/ingress/AtIngressRelevancePolicy.js";
+import { buildAtIngressRelevance, IdentityBindingLocalAtDidDirectory, resolveAtIngressRelevanceMode } from "./at-adapter/ingress/AtIngressRelevancePolicy.js";
 import {
   isApInteropMediaFixtureEnabled,
   listApInteropMediaFixtureAccesses,
@@ -227,7 +228,10 @@ import { registerMutedCollectionRoutes } from "./federation/MutedCollectionFasti
 import { registerKeyPackagesRoutes } from "./federation/mls/KeyPackagesFastifyBridge.js";
 import { registerMlsMessagesRoutes } from "./federation/mls/MlsMessagesFastifyBridge.js";
 import { registerHashtagRoutes } from "./federation/HashtagFastifyBridge.js";
-import { RepliesBackfillService } from "./federation/replies-backfill/RepliesBackfillService.js";
+import {
+  ConversationBackfillService,
+  RedisConversationBackfillClaims,
+} from "./federation/conversation-backfill/ConversationBackfillService.js";
 import { OriginReconciliationService } from "./federation/origin-reconciliation/OriginReconciliationService.js";
 import { SidecarLocalSigningService } from "./signing/SidecarLocalSigningService.js";
 import {
@@ -1128,6 +1132,8 @@ async function main() {
       perDomainPerMinute: number;
       maxBytes: number;
       timeoutMs: number;
+      /** Off only for a caller that screens every post itself (see RemoteFetchDeps.screenAuthors). */
+      screenAuthors?: boolean;
     }): RemoteFetchService => {
       const remoteFetchQueue = queue!;
       if (!remoteFetchCacheRedis) {
@@ -1164,6 +1170,7 @@ async function main() {
         userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
         maxBytes: opts.maxBytes,
         timeoutMs: opts.timeoutMs,
+        ...(opts.screenAuthors === false ? { screenAuthors: false } : {}),
       });
     };
 
@@ -1195,14 +1202,69 @@ async function main() {
       logger.info("FEP-8fcf followers sync service enabled");
     }
 
-    const repliesBackfillService: RepliesBackfillService | undefined =
-      config.enableFedifyRuntimeIntegration
-        ? new RepliesBackfillService(signingClient, queue, {
-            signerActorUri: config.apRelayLocalActorUri || `https://${config.domain}/users/relay`,
-            requestTimeoutMs: Number.parseInt(process.env["REQUEST_TIMEOUT_MS"] || "30000", 10),
-            userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
-          })
-        : undefined;
+    // Conversation backfill — on by default; AP_CONVERSATION_BACKFILL=false is
+    // the escape hatch. A public post that arrives brings in the rest of its
+    // thread, each post read from its own server (own per-domain budget).
+    let conversationBackfillService: ConversationBackfillService | undefined;
+    if (process.env["AP_CONVERSATION_BACKFILL"] !== "false") {
+      const backfillInt = (name: string, fallback: number): number => {
+        const value = Number.parseInt(process.env[name] ?? "", 10);
+        return Number.isFinite(value) && value > 0 ? value : fallback;
+      };
+      const backfillRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+      backfillRedis.on("error", (err: Error) =>
+        logger.error("Conversation backfill Redis error", { error: err.message }),
+      );
+      const backfillFetchService = createSidecarRemoteFetchService({
+        rateLimitPrefix: "conversation-backfill",
+        perDomainPerMinute: backfillInt("AP_CONVERSATION_BACKFILL_PER_DOMAIN_PER_MINUTE", 60),
+        maxBytes: Math.max(1024, backfillInt("AP_CONVERSATION_BACKFILL_MAX_BYTES", 512 * 1024)),
+        timeoutMs: Math.max(1000, backfillInt("AP_CONVERSATION_BACKFILL_TIMEOUT_MS", 10_000)),
+        // Each post is screened by the backfill itself before it is published;
+        // a blocked account's post is still read so the replies under it come in.
+        screenAuthors: false,
+      });
+      const localDomain = config.domain.toLowerCase();
+      conversationBackfillService = new ConversationBackfillService({
+        fetch: (request) => backfillFetchService.fetch(request),
+        claims: new RedisConversationBackfillClaims(backfillRedis),
+        isLocalUrl: (url) => {
+          try {
+            const host = new URL(url).hostname.toLowerCase();
+            return host === localDomain || host.endsWith(`.${localDomain}`);
+          } catch {
+            return false;
+          }
+        },
+        limits: {
+          maxAncestors: backfillInt("AP_CONVERSATION_BACKFILL_MAX_ANCESTORS", 40),
+          maxItems: backfillInt("AP_CONVERSATION_BACKFILL_MAX_POSTS", 500),
+          maxRequests: backfillInt("AP_CONVERSATION_BACKFILL_MAX_REQUESTS", 1_000),
+          maxPagesPerCollection: backfillInt("AP_CONVERSATION_BACKFILL_MAX_PAGES", 50),
+          maxDepth: backfillInt("AP_CONVERSATION_BACKFILL_MAX_DEPTH", 10),
+          threadCooldownSeconds: backfillInt("AP_CONVERSATION_BACKFILL_THREAD_COOLDOWN_SECONDS", 900),
+          objectCooldownSeconds: backfillInt("AP_CONVERSATION_BACKFILL_POST_COOLDOWN_SECONDS", 6 * 3600),
+          maxConcurrentPasses: backfillInt("AP_CONVERSATION_BACKFILL_MAX_PASSES", 4),
+          fetchConcurrency: backfillInt("AP_CONVERSATION_BACKFILL_FETCH_CONCURRENCY", 4),
+        },
+        onEvent: (event) => {
+          if (event.kind === "post") promMetrics.apConversationBackfillPosts.inc({ outcome: event.outcome, route: event.route });
+          else if (event.kind === "pass") promMetrics.apConversationBackfillPasses.inc({ outcome: event.outcome });
+          else promMetrics.apConversationBackfillRoutes.inc({ route: event.route });
+        },
+      });
+      logger.info("Conversation backfill enabled");
+    } else {
+      logger.warn("Conversation backfill disabled (AP_CONVERSATION_BACKFILL=false): threads only hold the posts delivered to us");
+    }
+    // Origin reconciliation's Update/Delete is confirmed by reading the post
+    // from its origin again (it carries no signature); own per-domain budget.
+    const originConfirmFetchService = createSidecarRemoteFetchService({
+      rateLimitPrefix: "origin-confirm",
+      perDomainPerMinute: 30,
+      maxBytes: 512 * 1024,
+      timeoutMs: 10_000,
+    });
     const originReconciliationService: OriginReconciliationService | undefined =
       config.enableOriginReconciliation
         ? new OriginReconciliationService({
@@ -1222,9 +1284,6 @@ async function main() {
             ),
           })
         : undefined;
-    if (repliesBackfillService) {
-      logger.info("Mastodon-compatible replies backfill service enabled");
-    }
     if (originReconciliationService) {
       logger.info("Origin reconciliation service enabled");
     }
@@ -1764,7 +1823,8 @@ async function main() {
           followersSyncSigningClient: signingClient,
           domain: config.domain,
         } : {}),
-        ...(repliesBackfillService ? { repliesBackfillService } : {}),
+        ...(conversationBackfillService ? { conversationBackfillService } : {}),
+        originConfirmFetch: (request) => originConfirmFetchService.fetch(request),
         ...(originReconciliationService ? { originReconciliationService } : {}),
         ...(providerActorUriSet ? {
           providerActorUris: providerActorUriSet,
@@ -4182,8 +4242,9 @@ async function main() {
                 const externalFirehoseSources = parseAtExternalFirehoseSources(
                   process.env["AT_EXTERNAL_FIREHOSE_SOURCES"],
                 );
+                // No fetchImpl: the default client reaches public addresses only
+                // (a DID document can name any host as its PDS).
                 const externalIdentityResolver = new HttpAtIdentityResolver({
-                  fetchImpl: fetch,
                   timeoutMs: config.externalPdsTimeoutMs,
                   maxAttempts: config.externalPdsMaxAttempts,
                   failedResolutionCacheTtlMs: 60_000,
@@ -4223,9 +4284,33 @@ async function main() {
                   },
                   identityResolver: externalIdentityResolver,
                   syncRebuilderOptions: {
-                    fetchImpl: fetch,
                     timeoutMs: config.externalPdsTimeoutMs,
                     maxAttempts: config.externalPdsMaxAttempts,
+                    isBlockedHost: (host) => queue ? queue.isDomainBlocked(host) : Promise.resolve(false),
+                  },
+                  threadBackfill: {
+                    // With AT_INGRESS_RELEVANCE=all every post arrives anyway.
+                    enabled: process.env["AT_THREAD_BACKFILL"] !== "false"
+                      && resolveAtIngressRelevanceMode(process.env["AT_INGRESS_RELEVANCE"]) !== "all",
+                    appViewUrl: process.env["AT_THREAD_BACKFILL_APPVIEW_URL"] ?? "https://public.api.bsky.app",
+                    // Local accounts' posts reach us through our own PDS path.
+                    ...(identityRepo ? {
+                      isLocalDid: (() => {
+                        const directory = new IdentityBindingLocalAtDidDirectory(identityRepo);
+                        return async (did: string) => (await directory.localDidStatus(did)) !== null;
+                      })(),
+                    } : {}),
+                    constellationUrl: process.env["AT_THREAD_BACKFILL_CONSTELLATION_URL"] || null,
+                    limits: {
+                      maxPosts: Number.parseInt(process.env["AT_THREAD_BACKFILL_MAX_POSTS"] ?? "", 10) || undefined,
+                      threadCooldownSeconds: Number.parseInt(process.env["AT_THREAD_BACKFILL_THREAD_COOLDOWN_SECONDS"] ?? "", 10) || undefined,
+                      postCooldownSeconds: Number.parseInt(process.env["AT_THREAD_BACKFILL_POST_COOLDOWN_SECONDS"] ?? "", 10) || undefined,
+                      maxConcurrentPasses: Number.parseInt(process.env["AT_THREAD_BACKFILL_MAX_PASSES"] ?? "", 10) || undefined,
+                    },
+                    onEvent: (event) => {
+                      if (event.kind === "post") promMetrics.atThreadBackfillPosts.inc({ outcome: event.outcome, route: event.route });
+                      else promMetrics.atThreadBackfillPasses.inc({ outcome: event.outcome });
+                    },
                   },
                   ...(spamEvaluator ? { spamEvaluator } : {}),
                   relevancePolicy: atIngressRelevance.policy,
@@ -4438,18 +4523,6 @@ async function main() {
 /**
  * Normalize headers to lowercase keys
  */
-function normalizeHeaders(headers: Record<string, any>): Record<string, string> {
-  const normalized: Record<string, string> = {};
-  for (const [key, value] of Object.entries(headers)) {
-    if (typeof value === "string") {
-      normalized[key.toLowerCase()] = value;
-    } else if (Array.isArray(value)) {
-      normalized[key.toLowerCase()] = value[0];
-    }
-  }
-  return normalized;
-}
-
 /**
  * Graceful shutdown handler
  */

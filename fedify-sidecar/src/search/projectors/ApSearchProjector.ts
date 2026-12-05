@@ -15,6 +15,7 @@ import {
 } from '../events/SearchEvents.js';
 import { IdentityAliasResolver } from '../identity/IdentityAliasResolver.js';
 import { SearchDocIdStrategy } from '../identity/SearchDocIdStrategy.js';
+import { readOriginEngagementCounts, type OriginEngagementCounts } from '../../federation/conversation-backfill/apRefs.js';
 import { mediaItemsFromActivityPub } from '../models/PublicContentMedia.js';
 import { EventPublisher } from '../../core-domain/events/CoreIdentityEvents.js';
 import { extractHashtagsFromActivityPubTags, extractHashtagsFromText } from '../../utils/hashtags.js';
@@ -53,11 +54,35 @@ export class ApSearchProjector {
     let authorDocument: unknown;
     let fromRelay = false;
 
-    if (activity.type === 'Create') {
+    let originCounts: OriginEngagementCounts | null = null;
+    if (activity.type === 'Create' || activity.type === 'Update') {
       object = activity.object;
-      if (!object || typeof object !== 'object' || object.type !== 'Note') return;
+      if (!object || typeof object !== 'object' || !ApSearchProjector.ANNOUNCE_OBJECT_TYPES.has(object.type)) return;
       actorUri = typeof activity.actor === 'string' ? activity.actor : activity.actor?.id;
+      if (activity.type === 'Update') {
+        // An edit counts only from the post's own author: the writer then
+        // replaces the text and keeps first-seen time and presence.
+        const attributedTo = Array.isArray(object.attributedTo) ? object.attributedTo[0] : object.attributedTo;
+        const authorUri = typeof attributedTo === 'string' ? attributedTo : attributedTo?.id;
+        if (!actorUri || authorUri !== actorUri) return;
+      }
+      // A remote server speaks only for posts on its own host: otherwise one
+      // server could claim another's post id and take its search document.
+      if (event.origin !== 'local' && !ApSearchProjector.sameHost(object.id, actorUri)) return;
       authorDocument = activity.actor && typeof activity.actor === 'object' ? activity.actor : undefined;
+      const originFetch = event.meta?.originFetch;
+      if (originFetch) {
+        // A post Tier 2 read from its own server (conversation backfill):
+        // only the verified form it describes is indexed.
+        if (event.origin === 'local') return;
+        if (typeof object.id !== 'string' || object.id !== originFetch.objectId) return;
+        if (actorUri !== originFetch.authorUri) return;
+        fromRelay = true; // addressing is the post's own, as for a hydrated Announce
+        originCounts = originFetch.counts ?? null;
+      } else if (event.origin !== 'local') {
+        // Delivered by its author's server: the counts it states are the origin's.
+        originCounts = readOriginEngagementCounts(object);
+      }
     } else if (activity.type === 'Announce') {
       // A relay's Announce{object: URL} carries nothing to index. Tier 2
       // dereferences it from the object's origin, verifies it and inlines it
@@ -156,6 +181,7 @@ export class ApSearchProjector {
         tags: this.extractTags(object.tag, object.content)
       },
       relations,
+      ...(originCounts ? { engagement: originCounts } : {}),
       media: {
         hasMedia: mediaCount > 0,
         mediaCount,
@@ -253,8 +279,18 @@ export class ApSearchProjector {
     return hashtags.length > 0 ? hashtags : undefined;
   }
 
+  private static sameHost(objectId: unknown, actorUri: unknown): boolean {
+    if (typeof objectId !== 'string' || typeof actorUri !== 'string') return false;
+    try {
+      return new URL(objectId).host.toLowerCase() === new URL(actorUri).host.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
+
   private extractQuoteUrl(object: any): string | undefined {
-    const raw = object?.quoteUrl ?? object?.quoteUri ?? object?.quoteURI;
+    // FEP-044f `quote`, then the older forms and Misskey's.
+    const raw = object?.quote ?? object?.quoteUrl ?? object?.quoteUri ?? object?.quoteURI ?? object?._misskey_quote;
     if (typeof raw === 'string') {
       return raw;
     }

@@ -98,6 +98,12 @@ export class DefaultAtFirehoseConsumer implements AtFirehoseConsumer {
     private readonly eventPublisher: EventPublisher,
     private readonly rawTopic = RAW_FIREHOSE_TOPIC,
     private readonly sourceFence?: FirehoseSourceFence,
+    /**
+     * Called when a source says our cursor is older than what it keeps
+     * (#info OutdatedCursor): it replays from its oldest event, so whatever
+     * came before that is missing and has to be recovered another way.
+     */
+    private readonly onOutdatedCursor?: (source: AtFirehoseSource) => void,
   ) {}
 
   async start(source: AtFirehoseSource): Promise<void> {
@@ -111,7 +117,7 @@ export class DefaultAtFirehoseConsumer implements AtFirehoseConsumer {
 
     const connection = new FirehoseConnection(
       source, this.decoder, this.cursorManager, this.eventPublisher,
-      this.rawTopic, this.sourceFence,
+      this.rawTopic, this.sourceFence, this.onOutdatedCursor,
     );
     this.activeConnections.set(source.id, connection);
     void connection.startLoop().catch((error: unknown) => {
@@ -171,6 +177,7 @@ class FirehoseConnection {
     private readonly eventPublisher: EventPublisher,
     private readonly rawTopic: string,
     private readonly sourceFence?: FirehoseSourceFence,
+    private readonly onOutdatedCursor?: (source: AtFirehoseSource) => void,
   ) {
     // Sources are a configured list of at most eight, so the label is bounded.
     this.sourceHost = (() => {
@@ -475,6 +482,26 @@ class FirehoseConnection {
     });
   }
 
+  private noteInfo(frame: Uint8Array): void {
+    let name: unknown;
+    try {
+      const decoded = this.decoder.decodeFull(frame) as { body?: { name?: unknown } } | null;
+      name = decoded?.body?.name;
+    } catch {
+      return;
+    }
+    if (name !== "OutdatedCursor") return;
+    metrics.atFirehoseOutdatedCursor.inc({ source_host: this.sourceHost });
+    console.warn("[AtFirehoseConsumer] Source no longer keeps our cursor; frames before its oldest are missing", {
+      sourceHost: this.sourceHost,
+    });
+    try {
+      this.onOutdatedCursor?.(this.source);
+    } catch {
+      // Recovery is best effort and must never stop the stream.
+    }
+  }
+
   private requireLease(): FirehoseLease {
     if (!this.activeLease) throw new Error("External firehose source lease unavailable");
     return this.activeLease;
@@ -482,6 +509,7 @@ class FirehoseConnection {
 
   private async handleFrame(frame: Uint8Array, socket: WebSocket): Promise<void> {
     const header = this.decoder.decodeHeader(frame);
+    if (header.eventType === "#info") this.noteInfo(frame);
     if (header.seq > 0 && this.lastAckedSeq !== null &&
         header.seq <= this.lastAckedSeq) return;
     const envelope: AtFirehoseRawEnvelope = {

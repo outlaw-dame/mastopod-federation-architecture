@@ -552,6 +552,33 @@ describe('Phase 5.5 Acceptance Tests', () => {
       expect(eventPublisher.publish).not.toHaveBeenCalledWith('at.ingress.v1', expect.anything());
     });
 
+    it('publishes the records a rebuild found written during a gap, marked recovered', async () => {
+      syncRebuilder.rebuildRepo = vi.fn().mockResolvedValue({
+        success: true,
+        rev: '3jzfcijpj2z3c',
+        recovered: [{
+          collection: 'app.bsky.feed.post', rkey: '3jzfcijpj2z2b', cid: 'bafyrecord',
+          record: { $type: 'app.bsky.feed.post', text: 'written during the gap', createdAt: '2026-12-05T11:00:00Z' },
+        }],
+      });
+      verifier = new DefaultAtIngressVerifier(
+        decoder, classifier, auditPublisher, eventPublisher as any,
+        commitVerifier, identityResolver, syncRebuilder,
+      );
+      await verifier.handleRawEvent(buildRawEnvelope({
+        eventType: '#sync',
+        rawCborBase64: encodeFirehoseFrameBase64({ t: '#sync', op: 1 }, { seq: 1007, did: 'did:plc:testactor123' }),
+        seq: 1007,
+      }));
+      expect(eventPublisher.publish).toHaveBeenCalledWith('at.ingress.v1', expect.objectContaining({
+        did: 'did:plc:testactor123',
+        recovered: true,
+        commit: expect.objectContaining({
+          operation: 'create', collection: 'app.bsky.feed.post', rkey: '3jzfcijpj2z2b', rev: '3jzfcijpj2z3c',
+        }),
+      }));
+    });
+
     it('should emit at.verify-failed.v1 if rebuild fails', async () => {
       syncRebuilder = buildMockSyncRebuilder(false);
       verifier = new DefaultAtIngressVerifier(
@@ -737,6 +764,57 @@ describe('Phase 5.5 Acceptance Tests', () => {
       await restrictiveVerifier.handleRawEvent(envelope);
 
       expect(eventPublisher.publish).toHaveBeenCalledWith('at.ingress.v1', expect.anything());
+    });
+  });
+
+  describe('Test 4e: conversation backfill', () => {
+    const replyRecord = {
+      $type: 'app.bsky.feed.post',
+      text: 'a reply',
+      createdAt: '2026-12-05T12:00:00Z',
+      reply: {
+        parent: { uri: 'at://did:plc:bbbbbbbbbbbbbbbbbbbbbbbb/app.bsky.feed.post/3jzfcijpj2z2b', cid: 'bafyp' },
+        root: { uri: 'at://did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/app.bsky.feed.post/3jzfcijpj2z2a', cid: 'bafyr' },
+      },
+    };
+
+    it('starts a backfill from a verified reply', async () => {
+      const replyVerifier = {
+        verifyCommit: vi.fn().mockResolvedValue({
+          isValid: true,
+          ops: [{ action: 'create', collection: 'app.bsky.feed.post', rkey: '3jqfcqzm3fx2j', cid: 'bafyreidtest', record: replyRecord }],
+        }),
+      } as unknown as AtCommitVerifier;
+      verifier = new DefaultAtIngressVerifier(decoder, classifier, auditPublisher, eventPublisher as any,
+        replyVerifier, identityResolver, syncRebuilder);
+      const triggerFromReply = vi.fn().mockResolvedValue(0);
+      verifier.setThreadBackfill({ triggerFromReply } as any);
+
+      await verifier.handleRawEvent(buildRawEnvelope({ eventType: '#commit' }));
+
+      expect(triggerFromReply).toHaveBeenCalledWith({ did: 'did:plc:testactor123', rkey: '3jqfcqzm3fx2j', record: replyRecord });
+    });
+
+    it('publishes a backfilled post marked thread_backfill, with counts, without starting another pass', async () => {
+      const triggerFromReply = vi.fn().mockResolvedValue(0);
+      verifier.setThreadBackfill({ triggerFromReply } as any);
+
+      await verifier.publishThreadPost({
+        did: 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb',
+        rkey: '3jzfcijpj2z2b',
+        uri: 'at://did:plc:bbbbbbbbbbbbbbbbbbbbbbbb/app.bsky.feed.post/3jzfcijpj2z2b',
+        cid: 'bafyparent',
+        rev: '3jzfcijpj2z3c',
+        record: replyRecord,
+        counts: { likeCount: 7 },
+      });
+
+      expect(eventPublisher.publish).toHaveBeenCalledWith('at.ingress.v1', expect.objectContaining({
+        did: 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb',
+        admission: 'thread_backfill',
+        commit: expect.objectContaining({ operation: 'create', rkey: '3jzfcijpj2z2b', engagement: { likeCount: 7 } }),
+      }));
+      expect(triggerFromReply).not.toHaveBeenCalled();
     });
   });
 });

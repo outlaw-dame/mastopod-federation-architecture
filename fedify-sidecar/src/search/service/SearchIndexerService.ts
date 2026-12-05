@@ -321,7 +321,7 @@ export class SearchIndexerService {
       const source = JSON.parse(raw) as any;
       if (isAt) return isBatchableAtIngressEvent(source);
       const activity = source?.activity;
-      if (activity?.type === 'Create') return activity?.object?.type === 'Note';
+      if (activity?.type === 'Create') return ApSearchProjector.ANNOUNCE_OBJECT_TYPES.has(activity?.object?.type);
       // Tier 2 hydrated relay Announce: projects to exactly one content upsert, like Create/Note.
       return activity?.type === 'Announce'
         && Boolean(source?.meta?.relayHydration)
