@@ -24,6 +24,7 @@
  * Ref: https://atproto.com/specs/event-stream (verification rules)
  */
 
+import { POST_COLLECTION, replyRefsOf, type AtPostCounts, type AtThreadBackfill, type AtThreadPost } from './AtThreadBackfill.js';
 import {
   AtAccountStatus,
   AtFirehoseRawEnvelope,
@@ -192,6 +193,32 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
       this.rebuildsRunning -= 1;
       this.rebuildWaiters.shift()?.();
     }
+  }
+
+  private threadBackfill: AtThreadBackfill | null = null;
+
+  /** Conversation backfill, started by verified replies (see AtThreadBackfill). */
+  setThreadBackfill(threadBackfill: AtThreadBackfill | null): void {
+    this.threadBackfill = threadBackfill;
+  }
+
+  /**
+   * A post thread backfill read from its author's PDS and proved against the
+   * repo's signed commit: screened and published like a commit's create,
+   * marked thread_backfill.
+   */
+  async publishThreadPost(post: AtThreadPost): Promise<void> {
+    const envelope = { seq: 0, source: 'thread-backfill', did: post.did, eventType: '#commit' } as unknown as AtFirehoseRawEnvelope;
+    await this.publishVerifiedOps(
+      envelope,
+      post.did,
+      post.rev,
+      [{ action: 'create', collection: POST_COLLECTION, rkey: post.rkey, cid: post.cid, record: post.record }],
+      { relevant: true, scope: 'author', reason: 'thread_backfill' },
+      false,
+      false,
+      { ...(post.counts ? { engagement: post.counts } : {}) },
+    );
   }
 
   /**
@@ -428,6 +455,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     decision: AtIngressRelevanceDecision,
     interactionOnly: boolean,
     recovered: boolean,
+    backfill?: { engagement?: AtPostCounts },
   ): Promise<void> {
     {
       let publishedInteraction = false;
@@ -471,7 +499,9 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           eventType: '#commit',
           verifiedAt: new Date().toISOString(),
           source: envelope.source,
-          ...(decision.reason === 'standard_site_document' ? { admission: 'standard_site' as const } : {}),
+          ...(backfill
+            ? { admission: 'thread_backfill' as const }
+            : decision.reason === 'standard_site_document' ? { admission: 'standard_site' as const } : {}),
           ...(recovered ? { recovered: true as const } : {}),
           commit: {
             rev,
@@ -481,11 +511,25 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
             cid: op.cid,
             record: op.record,
             signatureValid: true,
+            ...(backfill?.engagement ? { engagement: backfill.engagement } : {}),
           },
         };
 
         await this.eventPublisher.publish(INGRESS_TOPIC, ingressEvent as any);
         if (interactionOnly) publishedInteraction = true;
+
+        // A reply brings in the rest of its conversation (not for posts that
+        // were themselves brought in that way).
+        if (
+          this.threadBackfill &&
+          !backfill &&
+          op.action === 'create' &&
+          op.collection === POST_COLLECTION &&
+          op.record &&
+          replyRefsOf(op.record)
+        ) {
+          void this.threadBackfill.triggerFromReply({ did, rkey: op.rkey, record: op.record });
+        }
 
         if (this.commitObserver) {
           try {

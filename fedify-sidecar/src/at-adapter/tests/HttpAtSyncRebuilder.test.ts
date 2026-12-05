@@ -303,3 +303,98 @@ async function blockOf(value: unknown): Promise<{ cid: CID; bytes: Uint8Array }>
 function bytes(text: string): Uint8Array {
   return Uint8Array.from(Buffer.from(text, "ascii"));
 }
+
+describe("HttpAtSyncRebuilder.fetchProvenRecord", () => {
+  const RECORD_URL = (rkey: string) =>
+    `https://pds.example.com/xrpc/com.atproto.sync.getRecord?did=did%3Aplc%3Aalice&collection=app.bsky.feed.post&rkey=${rkey}`;
+
+  /** A repo of two posts in one MST node (left subtree holding a third), signed, as getRecord serves it. */
+  async function provenRepo(opts: { signer?: KeyObject; tamperRecord?: boolean } = {}) {
+    const pair = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    const publicJwk = pair.publicKey.export({ format: "jwk" }) as Record<string, unknown>;
+    const early = await blockOf({ $type: "app.bsky.feed.post", text: "first", createdAt: "2026-12-05T09:00:00Z" });
+    const wanted = await blockOf({ $type: "app.bsky.feed.post", text: "the parent post", createdAt: "2026-12-05T10:00:00Z" });
+    const later = await blockOf({ $type: "app.bsky.feed.post", text: "later", createdAt: "2026-12-05T11:00:00Z" });
+    const left = await blockOf({ l: null, e: [{ p: 0, k: bytes("app.bsky.feed.post/3jzfcijpj2z2a"), v: early.cid, t: null }] });
+    const root = await blockOf({
+      l: left.cid,
+      e: [
+        { p: 0, k: bytes("app.bsky.feed.post/3jzfcijpj2z2c"), v: wanted.cid, t: null },
+        { p: 19, k: bytes("3jzfcijpj2z2e"), v: later.cid, t: null },
+      ],
+    });
+    const unsigned = { did: DID, version: 3, data: root.cid, rev: "3jzfcijpj2z3c", prev: null };
+    const commit = await blockOf({ ...unsigned, sig: signLowS(dagCbor.encode(unsigned), opts.signer ?? pair.privateKey) });
+    const recordBlock = opts.tamperRecord ? { cid: wanted.cid, bytes: later.bytes } : wanted;
+    return { publicJwk, commit, root, left, wanted, recordBlock };
+  }
+
+  function serving(publicJwk: Record<string, unknown>, cars: Record<string, Uint8Array>) {
+    return vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === PLC) return jsonResponse(didDocument(publicJwk));
+      const car = cars[url];
+      if (car) return bytesResponse(car, "application/vnd.ipld.car");
+      return new Response(JSON.stringify({ error: "RecordNotFound" }), { status: 400, headers: { "content-type": "application/json" } });
+    });
+  }
+
+  it("returns the record the author's repo holds, proven by the signed commit", async () => {
+    const repo = await provenRepo();
+    const car = await encodeCar(repo.commit.cid, [repo.commit, repo.root, repo.wanted]);
+    const rebuilder = makeRebuilder(serving(repo.publicJwk, { [RECORD_URL("3jzfcijpj2z2c")]: car }), new InMemoryAtprotoRepoRegistry());
+
+    const result = await rebuilder.fetchProvenRecord(DID, "app.bsky.feed.post", "3jzfcijpj2z2c");
+
+    expect(result).toMatchObject({ status: "found", rev: "3jzfcijpj2z3c", cid: repo.wanted.cid.toString(), record: { text: "the parent post" } });
+  });
+
+  it("proves a record is absent when the path to its key holds no entry", async () => {
+    const repo = await provenRepo();
+    // 3jzfcijpj2z2b sorts between ...2a (left subtree) and ...2c: the left node is the proof.
+    const car = await encodeCar(repo.commit.cid, [repo.commit, repo.root, repo.left]);
+    const rebuilder = makeRebuilder(serving(repo.publicJwk, { [RECORD_URL("3jzfcijpj2z2b")]: car }), new InMemoryAtprotoRepoRegistry());
+
+    expect(await rebuilder.fetchProvenRecord(DID, "app.bsky.feed.post", "3jzfcijpj2z2b")).toEqual({ status: "absent", rev: "3jzfcijpj2z3c" });
+  });
+
+  it("refuses a record block that doesn't match, a commit signed by another key, and a missing path", async () => {
+    const tampered = await provenRepo({ tamperRecord: true });
+    const tamperedCar = await encodeCar(tampered.commit.cid, [tampered.commit, tampered.root, tampered.recordBlock]);
+    const first = await makeRebuilder(serving(tampered.publicJwk, { [RECORD_URL("3jzfcijpj2z2c")]: tamperedCar }), new InMemoryAtprotoRepoRegistry())
+      .fetchProvenRecord(DID, "app.bsky.feed.post", "3jzfcijpj2z2c");
+    expect(first).toMatchObject({ status: "failed" });
+
+    const other = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    const forged = await provenRepo({ signer: other.privateKey });
+    const forgedCar = await encodeCar(forged.commit.cid, [forged.commit, forged.root, forged.wanted]);
+    const second = await makeRebuilder(serving(forged.publicJwk, { [RECORD_URL("3jzfcijpj2z2c")]: forgedCar }), new InMemoryAtprotoRepoRegistry())
+      .fetchProvenRecord(DID, "app.bsky.feed.post", "3jzfcijpj2z2c");
+    expect(second).toMatchObject({ status: "failed", reason: expect.stringMatching(/signature/) });
+
+    const repo = await provenRepo();
+    const partial = await encodeCar(repo.commit.cid, [repo.commit, repo.root]);
+    const third = await makeRebuilder(serving(repo.publicJwk, { [RECORD_URL("3jzfcijpj2z2a")]: partial }), new InMemoryAtprotoRepoRegistry())
+      .fetchProvenRecord(DID, "app.bsky.feed.post", "3jzfcijpj2z2a");
+    expect(third).toMatchObject({ status: "failed", reason: expect.stringMatching(/missing MST node/) });
+  });
+
+  it("does not contact a blocked PDS host", async () => {
+    const repo = await provenRepo();
+    const fetchImpl = serving(repo.publicJwk, {});
+    const rebuilder = new HttpAtSyncRebuilder({
+      repoRegistry: new InMemoryAtprotoRepoRegistry(),
+      identityResolver: new HttpAtIdentityResolver({ fetchImpl }),
+      fetchImpl,
+      isBlockedHost: async (host) => host === "pds.example.com",
+    });
+    expect(await rebuilder.fetchProvenRecord(DID, "app.bsky.feed.post", "3jzfcijpj2z2c")).toMatchObject({ status: "failed", reason: "PDS host blocked" });
+    expect(fetchImpl.mock.calls.map((call) => String(call[0])).some((url) => url.includes("getRecord"))).toBe(false);
+  });
+
+  it("reports a record the PDS doesn't have", async () => {
+    const repo = await provenRepo();
+    const rebuilder = makeRebuilder(serving(repo.publicJwk, {}), new InMemoryAtprotoRepoRegistry());
+    expect(await rebuilder.fetchProvenRecord(DID, "app.bsky.feed.post", "3jzfcijpj2z2z")).toMatchObject({ status: "failed", reason: "record not found" });
+  });
+});

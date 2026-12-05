@@ -1836,7 +1836,7 @@ export class InboundWorker {
 
         // Step 6.9: Conversation backfill (fault-isolated, not awaited).
         if (this.config.conversationBackfillService && (isPublic || relayHydrated)) {
-          this.triggerConversationBackfill(activity, verifiedActorUri, envelope.envelopeId);
+          this.triggerConversationBackfill(activity, verifiedActorUri, envelope.envelopeId, relayHydrated?.activity?.["object"]);
         }
 
         if (this.config.originReconciliationService && isPublic) {
@@ -2324,7 +2324,13 @@ export class InboundWorker {
    * - Announce: only the announced post's address is used; the booster's
    *   inline copy is never trusted, so the post is fetched from its origin.
    */
-  private triggerConversationBackfill(activity: any, verifiedActorUri: string, envelopeId: string): void {
+  private triggerConversationBackfill(
+    activity: any,
+    verifiedActorUri: string,
+    envelopeId: string,
+    /** The announced post as hydration read and verified it from its origin, if it did. */
+    hydratedPost?: unknown,
+  ): void {
     const service = this.config.conversationBackfillService;
     if (!service) return;
     const type = activity?.type;
@@ -2337,8 +2343,15 @@ export class InboundWorker {
         input = { deliveredPost: post };
       }
     } else if (type === "Announce") {
-      const postId = refOfValue(activity.object);
-      if (postId) input = { postId };
+      const hydrated = hydratedPost && typeof hydratedPost === "object" ? (hydratedPost as Record<string, unknown>) : null;
+      if (hydrated && typeof hydrated["id"] === "string") {
+        // Already read from its origin and verified: no second fetch, and
+        // only a reply has a conversation to bring in yet.
+        if (hydrated["inReplyTo"]) input = { deliveredPost: hydrated };
+      } else {
+        const postId = refOfValue(activity.object);
+        if (postId) input = { postId };
+      }
     }
     if (!input) return;
     service.trigger(input, this.conversationBackfillSink(envelopeId)).catch((err: unknown) => {

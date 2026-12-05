@@ -179,7 +179,7 @@ import { redisLinkSafetyCache, registerLinkSafetyRoutes } from "./safety/LinkSaf
 import { configureLinkSafety } from "./utils/opengraph.js";
 import { AtIngressRuntime } from "./at-adapter/ingress/AtIngressRuntime.js";
 import { buildAtExternalFirehoseBootstrap, parseAtExternalFirehoseSources } from "./at-adapter/ingress/AtExternalFirehoseBootstrap.js";
-import { buildAtIngressRelevance, resolveAtIngressRelevanceMode } from "./at-adapter/ingress/AtIngressRelevancePolicy.js";
+import { buildAtIngressRelevance, IdentityBindingLocalAtDidDirectory, resolveAtIngressRelevanceMode } from "./at-adapter/ingress/AtIngressRelevancePolicy.js";
 import {
   isApInteropMediaFixtureEnabled,
   listApInteropMediaFixtureAccesses,
@@ -4235,8 +4235,9 @@ async function main() {
                 const externalFirehoseSources = parseAtExternalFirehoseSources(
                   process.env["AT_EXTERNAL_FIREHOSE_SOURCES"],
                 );
+                // No fetchImpl: the default client reaches public addresses only
+                // (a DID document can name any host as its PDS).
                 const externalIdentityResolver = new HttpAtIdentityResolver({
-                  fetchImpl: fetch,
                   timeoutMs: config.externalPdsTimeoutMs,
                   maxAttempts: config.externalPdsMaxAttempts,
                   failedResolutionCacheTtlMs: 60_000,
@@ -4276,9 +4277,33 @@ async function main() {
                   },
                   identityResolver: externalIdentityResolver,
                   syncRebuilderOptions: {
-                    fetchImpl: fetch,
                     timeoutMs: config.externalPdsTimeoutMs,
                     maxAttempts: config.externalPdsMaxAttempts,
+                    isBlockedHost: (host) => queue ? queue.isDomainBlocked(host) : Promise.resolve(false),
+                  },
+                  threadBackfill: {
+                    // With AT_INGRESS_RELEVANCE=all every post arrives anyway.
+                    enabled: process.env["AT_THREAD_BACKFILL"] !== "false"
+                      && resolveAtIngressRelevanceMode(process.env["AT_INGRESS_RELEVANCE"]) !== "all",
+                    appViewUrl: process.env["AT_THREAD_BACKFILL_APPVIEW_URL"] ?? "https://public.api.bsky.app",
+                    // Local accounts' posts reach us through our own PDS path.
+                    ...(identityRepo ? {
+                      isLocalDid: (() => {
+                        const directory = new IdentityBindingLocalAtDidDirectory(identityRepo);
+                        return async (did: string) => (await directory.localDidStatus(did)) !== null;
+                      })(),
+                    } : {}),
+                    constellationUrl: process.env["AT_THREAD_BACKFILL_CONSTELLATION_URL"] || null,
+                    limits: {
+                      maxPosts: Number.parseInt(process.env["AT_THREAD_BACKFILL_MAX_POSTS"] ?? "", 10) || undefined,
+                      threadCooldownSeconds: Number.parseInt(process.env["AT_THREAD_BACKFILL_THREAD_COOLDOWN_SECONDS"] ?? "", 10) || undefined,
+                      postCooldownSeconds: Number.parseInt(process.env["AT_THREAD_BACKFILL_POST_COOLDOWN_SECONDS"] ?? "", 10) || undefined,
+                      maxConcurrentPasses: Number.parseInt(process.env["AT_THREAD_BACKFILL_MAX_PASSES"] ?? "", 10) || undefined,
+                    },
+                    onEvent: (event) => {
+                      if (event.kind === "post") promMetrics.atThreadBackfillPosts.inc({ outcome: event.outcome, route: event.route });
+                      else promMetrics.atThreadBackfillPasses.inc({ outcome: event.outcome });
+                    },
                   },
                   ...(spamEvaluator ? { spamEvaluator } : {}),
                   relevancePolicy: atIngressRelevance.policy,

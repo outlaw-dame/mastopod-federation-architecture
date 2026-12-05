@@ -309,6 +309,20 @@ export const apConversationBackfillRoutes = new Counter({
   registers: [registry],
 });
 
+export const atThreadBackfillPosts = new Counter({
+  name: "fedify_at_thread_backfill_posts_total",
+  help: "Posts handled by ATProto thread backfill, by outcome (published, absent, failed, known, hidden) and how they were found (parent, root, thread)",
+  labelNames: ["outcome", "route"] as const,
+  registers: [registry],
+});
+
+export const atThreadBackfillPasses = new Counter({
+  name: "fedify_at_thread_backfill_passes_total",
+  help: "ATProto thread backfill passes by outcome (done, skipped-busy, skipped-cooldown, no-thread, error)",
+  labelNames: ["outcome"] as const,
+  registers: [registry],
+});
+
 // ============================================================================
 // Outbound Webhook Metrics
 // ============================================================================
@@ -673,6 +687,8 @@ export const metrics = {
   apConversationBackfillPosts,
   apConversationBackfillPasses,
   apConversationBackfillRoutes,
+  atThreadBackfillPosts,
+  atThreadBackfillPasses,
 
   // Outbound webhook
   outboundWebhookRequestsTotal,

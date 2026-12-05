@@ -1805,3 +1805,76 @@ function verifySignedCommitBlock(
   if (!verifyCommitSignature(commit, key)) throw new Error("Latest commit signature did not verify against the DID signing key");
   return commit;
 }
+
+export type ProvenRecord =
+  | { status: "found"; rev: string; cid: string; record: Record<string, unknown> }
+  | { status: "absent"; rev: string };
+
+/**
+ * One record from its author's repo, proven: a com.atproto.sync.getRecord
+ * CAR holds the signed latest commit and the MST nodes on the path from its
+ * data root to the record's key (and the record block when it exists).
+ * Every block is checked against its CID, the commit against the DID's
+ * signing key, and the key is looked up through the tree, so the record is
+ * the one the author's repo holds now, or provably not there.
+ */
+export async function readProvenRecordFromCar(input: {
+  did: string;
+  collection: string;
+  rkey: string;
+  carBytes: Uint8Array;
+  didDocument: Record<string, unknown>;
+  maxRecordBytes?: number;
+}): Promise<ProvenRecord> {
+  ensureValidNsid(input.collection);
+  ensureValidRecordKey(input.rkey);
+  const target = `${input.collection}/${input.rkey}`;
+  ensureValidMstKey(target);
+
+  const reader = await CarReader.fromBytes(input.carBytes);
+  const roots = await reader.getRoots();
+  const root = roots[0];
+  if (!root) throw new Error("Record proof CAR had no root");
+  const { blocks, commitCid } = await readVerifiedCarBlocks(input.carBytes, root.toString(), 256);
+  const commitBytes = blocks.get(commitCid.toString());
+  const peeked = commitBytes ? requirePlainObject(dagCbor.decode(commitBytes), "Signed commit block was not a DAG-CBOR object") : null;
+  const rev = peeked ? requireString(peeked["rev"], "Signed commit block was missing rev") : "";
+  const commit = verifySignedCommitBlock(input.did, rev, commitCid, commitBytes, input.didDocument);
+
+  let nodeCid: CID | null = commit.data;
+  for (let depth = 0; nodeCid && depth <= 64; depth++) {
+    const bytes = blocks.get(nodeCid.toString());
+    if (!bytes) throw new Error(`Record proof was missing MST node ${nodeCid.toString()}`);
+    const node = requirePlainObject(dagCbor.decode(bytes), "MST node was not a DAG-CBOR object");
+    const entries = node["e"];
+    if (!Array.isArray(entries)) throw new Error("MST node was missing its entry array");
+    let next: CID | null = parseOptionalCid(node["l"], "mst.l");
+    let lastKey = "";
+    let found: CID | null = null;
+    for (const raw of entries) {
+      const entry = requirePlainObject(raw, "MST entry was invalid");
+      const prefix = entry["p"];
+      if (typeof prefix !== "number" || !Number.isInteger(prefix) || prefix < 0 || prefix > lastKey.length) {
+        throw new Error("MST entry had an invalid prefix");
+      }
+      const key = lastKey.slice(0, prefix) + Buffer.from(requireBytes(entry["k"], "MST entry key")).toString("ascii");
+      if (key <= lastKey && lastKey !== "") throw new Error("MST entries were not in order");
+      lastKey = key;
+      if (key === target) {
+        found = parseRequiredCid(entry["v"], "mst.v");
+        break;
+      }
+      if (key > target) break;
+      // target sorts after this key: its subtree, if any, is to the right
+      next = parseOptionalCid(entry["t"], "mst.t");
+    }
+    if (found) {
+      const recordBytes = blocks.get(found.toString());
+      if (!recordBytes) throw new Error("Record proof was missing the record block");
+      return { status: "found", rev: commit.rev, cid: found.toString(), record: parseRecordBlock(recordBytes, input.maxRecordBytes ?? 1_000_000) };
+    }
+    nodeCid = next;
+  }
+  if (nodeCid) throw new Error("Record proof MST was too deep");
+  return { status: "absent", rev: commit.rev };
+}

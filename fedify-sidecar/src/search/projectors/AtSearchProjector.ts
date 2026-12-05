@@ -133,7 +133,7 @@ export class AtSearchProjector {
           record: commit.record ?? null,
         }],
         emittedAt: event.verifiedAt,
-      }, 'remote');
+      }, 'remote', commit.engagement ? { engagement: commit.engagement } : undefined);
       return;
     }
 
@@ -168,7 +168,11 @@ export class AtSearchProjector {
   /**
    * Process an ATProto Commit event (local or remote)
    */
-  async onAtCommitEvent(event: AtCommitV1, sourceKind: 'local' | 'remote'): Promise<void> {
+  async onAtCommitEvent(
+    event: AtCommitV1,
+    sourceKind: 'local' | 'remote',
+    extra?: { engagement?: { likeCount?: number; repostCount?: number; replyCount?: number } },
+  ): Promise<void> {
     const did = event.did;
     
     // Resolve identity
@@ -307,6 +311,13 @@ export class AtSearchProjector {
           emojis: emojis.length > 0 ? emojis : undefined
         },
         relations,
+        ...(extra?.engagement ? {
+          engagement: {
+            ...(extra.engagement.likeCount !== undefined ? { likeCount: extra.engagement.likeCount } : {}),
+            ...(extra.engagement.repostCount !== undefined ? { repostCount: extra.engagement.repostCount } : {}),
+            ...(extra.engagement.replyCount !== undefined ? { replyCount: extra.engagement.replyCount } : {}),
+          },
+        } : {}),
         media: {
           hasMedia: mediaCount > 0,
           mediaCount,

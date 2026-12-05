@@ -23,6 +23,16 @@ import { AtIngressRuntime, type AtIngressRuntimeConfig, type AtIngressRuntimeLog
 import { HttpAtIdentityResolver, type HttpAtIdentityResolverOptions } from "./HttpAtIdentityResolver.js";
 import { HttpAtSyncRebuilder, type HttpAtSyncRebuilderOptions } from "./HttpAtSyncRebuilder.js";
 import { AtIngressGapRecovery, type AtGapRecoveryRedis } from "./AtIngressGapRecovery.js";
+import { AtIngressHttpClient } from "./AtIngressHttpClient.js";
+import {
+  AppViewThreadIndex,
+  AtThreadBackfill,
+  ConstellationThreadIndex,
+  RedisAtThreadBackfillClaims,
+  type AtThreadBackfillEvent,
+  type AtThreadBackfillLimits,
+  type AtThreadBackfillRedis,
+} from "./AtThreadBackfill.js";
 
 type AtIngressRedisClient =
   & CheckpointRedisClient
@@ -51,6 +61,21 @@ export interface AtExternalFirehoseBootstrapOptions {
    * "local" policy (see buildAtIngressRelevance); absent means accept all.
    */
   relevancePolicy?: AtIngressRelevancePolicy | null;
+  /**
+   * Conversation backfill: a verified reply brings in its parent, the
+   * thread's first post and the rest of the thread, each read from its
+   * author's PDS and proven. On unless enabled is false.
+   */
+  threadBackfill?: {
+    enabled?: boolean;
+    /** AppView used to list a thread's posts and their counts. */
+    appViewUrl?: string | null;
+    /** Constellation backlink index; when set, it lists the thread instead. */
+    constellationUrl?: string | null;
+    limits?: Partial<AtThreadBackfillLimits>;
+    isLocalDid?(did: string): Promise<boolean>;
+    onEvent?(event: AtThreadBackfillEvent): void;
+  };
 }
 
 export type AtExternalFirehoseBootstrapResult =
@@ -137,6 +162,31 @@ export function buildAtExternalFirehoseBootstrap(
       recoverRepo: (did, source) => verifier.recoverRepo(did, source),
       ...(options.logger ? { logger: options.logger } : {}),
     });
+  }
+  const threadRedis = options.redis as unknown as Partial<AtThreadBackfillRedis>;
+  if (
+    options.threadBackfill?.enabled !== false &&
+    typeof threadRedis.set === "function" &&
+    typeof threadRedis.del === "function"
+  ) {
+    const settings = options.threadBackfill ?? {};
+    // Public addresses only: index URLs come from configuration, but the
+    // client is the same SSRF-safe one the PDS reads use.
+    const indexHttp = new AtIngressHttpClient({ timeoutMs: 8_000, maxAttempts: 2 });
+    const index = settings.constellationUrl
+      ? new ConstellationThreadIndex(indexHttp, settings.constellationUrl)
+      : settings.appViewUrl === null
+        ? undefined
+        : new AppViewThreadIndex(indexHttp, settings.appViewUrl ?? "https://public.api.bsky.app");
+    verifier.setThreadBackfill(new AtThreadBackfill({
+      fetchRecord: (did, collection, rkey) => syncRebuilder.fetchProvenRecord(did, collection, rkey),
+      ...(index ? { index } : {}),
+      claims: new RedisAtThreadBackfillClaims(threadRedis as AtThreadBackfillRedis),
+      publish: (post) => verifier.publishThreadPost(post),
+      ...(settings.isLocalDid ? { isLocalDid: settings.isLocalDid } : {}),
+      ...(settings.limits ? { limits: settings.limits } : {}),
+      ...(settings.onEvent ? { onEvent: settings.onEvent } : {}),
+    }));
   }
   const runtime = new AtIngressRuntime({
     config: options.runtimeConfig,

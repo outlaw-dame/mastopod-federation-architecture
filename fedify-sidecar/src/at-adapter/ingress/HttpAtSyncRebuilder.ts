@@ -8,7 +8,13 @@ import type { RepositoryState } from "../../atproto/repo/AtprotoRepoState.js";
 import { HttpAtIdentityResolver } from "./HttpAtIdentityResolver.js";
 import { AtIngressHttpClient } from "./AtIngressHttpClient.js";
 import { isValidDid } from "../identity/HandleResolutionReader.js";
-import { readChangedRecordsFromDiffCar, readSignedCommitFromCar, type ChangedRecord } from "./ProductionAtCommitVerifier.js";
+import {
+  readChangedRecordsFromDiffCar,
+  readProvenRecordFromCar,
+  readSignedCommitFromCar,
+  type ChangedRecord,
+  type ProvenRecord,
+} from "./ProductionAtCommitVerifier.js";
 
 /**
  * Re-anchors a repo whose firehose chain broke (a missed commit, a #sync, a
@@ -33,6 +39,8 @@ export interface HttpAtSyncRebuilderOptions {
   maxJsonBytes?: number;
   didFailureCacheTtlMs?: number;
   originFailureCacheTtlMs?: number;
+  /** True when a PDS host is blocked here: its records are never fetched. */
+  isBlockedHost?: (host: string) => Promise<boolean>;
 }
 
 interface SyncRebuildFailureCacheEntry {
@@ -71,9 +79,11 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
   private readonly didFailureCache = new Map<string, SyncRebuildFailureCacheEntry>();
   private readonly originFailureCache = new Map<string, SyncRebuildFailureCacheEntry>();
   private readonly inFlightRebuilds = new Map<string, Promise<SyncRebuildResult>>();
+  private readonly isBlockedHost?: (host: string) => Promise<boolean>;
 
   public constructor(options: HttpAtSyncRebuilderOptions) {
     this.repoRegistry = options.repoRegistry;
+    this.isBlockedHost = options.isBlockedHost;
     this.identityResolver = options.identityResolver;
     this.httpClient = new AtIngressHttpClient({
       fetchImpl: options.fetchImpl,
@@ -201,6 +211,58 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
         });
       }
       return { success: false, reason };
+    }
+  }
+
+  /**
+   * One record, read from its author's PDS with com.atproto.sync.getRecord
+   * and proven against the repo's signed commit (readProvenRecordFromCar).
+   * Used to bring in the posts of a conversation from their origin. Returns
+   * a failure reason instead of throwing.
+   */
+  public async fetchProvenRecord(
+    did: string,
+    collection: string,
+    rkey: string,
+  ): Promise<ProvenRecord | { status: "failed"; reason: string; pdsHost?: string }> {
+    if (!isValidDid(did)) return { status: "failed", reason: "invalid DID" };
+    try {
+      let identity = await this.identityResolver.resolveDocument(did);
+      if (!identity.pdsEndpoint) return { status: "failed", reason: "no PDS endpoint" };
+      const pdsHost = new URL(identity.pdsEndpoint).hostname.toLowerCase();
+      if (this.isBlockedHost && (await this.isBlockedHost(pdsHost).catch(() => false))) {
+        return { status: "failed", reason: "PDS host blocked", pdsHost };
+      }
+      const originFailure = this.getOriginFailure(identity.pdsEndpoint);
+      if (originFailure) return { status: "failed", reason: originFailure.reason, pdsHost };
+      const url = new URL("/xrpc/com.atproto.sync.getRecord", identity.pdsEndpoint);
+      url.searchParams.set("did", did);
+      url.searchParams.set("collection", collection);
+      url.searchParams.set("rkey", rkey);
+      let carBytes: Uint8Array;
+      try {
+        carBytes = await this.httpClient.requestBytes(url.toString(), {
+          accept: "application/vnd.ipld.car",
+          maxBytes: RECORD_PROOF_CAR_MAX_BYTES,
+        });
+      } catch (error) {
+        // A record that doesn't exist is answered 400/404 RecordNotFound.
+        const status = (error as { status?: number }).status;
+        if (status === 404 || status === 400) return { status: "failed", reason: "record not found", pdsHost };
+        this.maybeCacheOriginFailure(identity.pdsEndpoint, error, "record proof fetch failed");
+        throw error;
+      }
+      const read = () => readProvenRecordFromCar({ did, collection, rkey, carBytes, didDocument: identity.didDocument });
+      try {
+        return await read();
+      } catch (error) {
+        if (!/signature/u.test(error instanceof Error ? error.message : "")) throw error;
+        await this.identityResolver.invalidate(did);
+        identity = await this.identityResolver.resolveDocument(did);
+        return await read();
+      }
+    } catch (error) {
+      return { status: "failed", reason: error instanceof Error ? error.message : String(error) };
     }
   }
 
@@ -388,6 +450,8 @@ function buildRebuiltRepoState(
 }
 
 const COMMIT_BLOCK_CAR_MAX_BYTES = 256 * 1024;
+/** A record proof: the commit, one MST path and the record (a post is a few KB). */
+const RECORD_PROOF_CAR_MAX_BYTES = 512 * 1024;
 
 function clampInteger(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) {
