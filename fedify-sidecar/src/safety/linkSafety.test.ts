@@ -83,6 +83,14 @@ describe("canonicalization", () => {
     expect(canonicalizeUrl("https://\uFF11\uFF12\uFF17\u3002\uFF10\u3002\uFF10\u3002\uFF11/")?.url).toBe("https://127.0.0.1/");
   });
 
+  it("resolves dot segments as a browser does before unescaping, so encoded delimiters can't hide the path", () => {
+    expect(canonicalizeUrl("https://evil.example/a%3fb/../c")?.url).toBe("https://evil.example/c");
+    expect(canonicalizeUrl("https://evil.example/a%2fb/../c")?.url).toBe("https://evil.example/c");
+    expect(canonicalizeUrl("https://evil.example/a/%2e%2E/c")?.url).toBe("https://evil.example/c");
+    expect(canonicalizeUrl("https://evil.example/a/./b/.")?.url).toBe("https://evil.example/a/b/");
+    expect(canonicalizeUrl("https://evil.example/a%3fb?x=%3f")?.url).toBe("https://evil.example/a?b?x=?");
+  });
+
   it("reads links as a browser does, so the host checked is the host visited", () => {
     expect(canonicalizeUrl("https://evil.example\\@good.example/")?.url).toBe("https://evil.example/@good.example/");
     expect(canonicalizeUrl("https:evil.example/x")?.url).toBe("https://evil.example/x");

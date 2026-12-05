@@ -224,6 +224,29 @@ function canonicalPath(rawPath: string): string {
   return `/${out.join("/")}${directory ? "/" : ""}`;
 }
 
+/** "." and ".." as a browser reads them in a path: "%2e" counts as a dot. */
+const BROWSER_DOT = /^(?:\.|%2e)$/i;
+const BROWSER_DOT_DOT = /^(?:\.|%2e)(?:\.|%2e)$/i;
+
+/** The path a browser requests, with its dot segments resolved as written. */
+function browserPath(rawPath: string): string {
+  if (rawPath === "") return "/";
+  const segments = rawPath.split("/").slice(1);
+  const out: string[] = [];
+  segments.forEach((segment, index) => {
+    const last = index === segments.length - 1;
+    if (BROWSER_DOT_DOT.test(segment)) {
+      out.pop();
+      if (last) out.push("");
+    } else if (BROWSER_DOT.test(segment)) {
+      if (last) out.push("");
+    } else {
+      out.push(segment);
+    }
+  });
+  return `/${out.join("/")}`;
+}
+
 /** The canonical form of an http(s) URL, or null for anything else. */
 export function canonicalizeUrl(input: string): CanonicalUrl | null {
   if (typeof input !== "string" || input.length > MAX_URL_LENGTH) return null;
@@ -261,7 +284,7 @@ export function canonicalizeUrl(input: string): CanonicalUrl | null {
   // goes to evil.example. Only then are the host and the path unescaped.
   const authorityEnd = bytes.search(/[/?]/);
   let authority = authorityEnd < 0 ? bytes : bytes.slice(0, authorityEnd);
-  const remainder = unescapeFully(authorityEnd < 0 ? "" : bytes.slice(authorityEnd));
+  const remainder = authorityEnd < 0 ? "" : bytes.slice(authorityEnd);
   const at = authority.lastIndexOf("@");
   if (at >= 0) authority = authority.slice(at + 1);
   let rawHost = authority;
@@ -279,6 +302,9 @@ export function canonicalizeUrl(input: string): CanonicalUrl | null {
   const host = canonicalHost(rawHost);
   if (!host) return null;
 
+  // Path and query also split at the "?" a browser sees, and the browser's
+  // own dot-segment rules run on the path as written, before Google's
+  // unescaping: "/a%3fb/../c" goes to "/c", so "/c" is what's checked.
   let rawPath = remainder;
   let rawQuery: string | null = null;
   const queryStart = remainder.indexOf("?");
@@ -287,8 +313,8 @@ export function canonicalizeUrl(input: string): CanonicalUrl | null {
     rawQuery = remainder.slice(queryStart + 1);
   }
   const escapedHost = escapeBytes(host.host);
-  const path = escapeBytes(canonicalPath(rawPath));
-  const query = rawQuery === null ? null : escapeBytes(rawQuery);
+  const path = escapeBytes(canonicalPath(unescapeFully(browserPath(rawPath))));
+  const query = rawQuery === null ? null : escapeBytes(unescapeFully(rawQuery));
   return {
     scheme,
     host: escapedHost,
