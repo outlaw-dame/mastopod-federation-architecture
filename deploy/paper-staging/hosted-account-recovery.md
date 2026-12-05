@@ -186,21 +186,22 @@ ordinary-provider privilege separation for hosted signup. Security PRs
 [#372](https://github.com/outlaw-dame/activity-pods/pull/372),
 [#373](https://github.com/outlaw-dame/activity-pods/pull/373),
 [#374](https://github.com/outlaw-dame/activity-pods/pull/374), and
-[#375](https://github.com/outlaw-dame/activity-pods/pull/375)
-were merged **only** into the still-draft hosted signup branch
+[#375](https://github.com/outlaw-dame/activity-pods/pull/375),
+and [#376](https://github.com/outlaw-dame/activity-pods/pull/376)
+were merged **only** into still-draft hosted signup branch
 [#335](https://github.com/outlaw-dame/activity-pods/pull/335), not
-production `master`. Follow-up
-[#376](https://github.com/outlaw-dame/activity-pods/pull/376)
-addresses overlapping `master` credential-denial changes before future
-branch reconciliation; its CI and review state must be checked live.
+production `master`. PR #376 retained newer `master` triplestore
+credential-denial rules across overlapping provider-client files.
+The rest of the `master` branch drift remains to be reconciled.
 No positive hosted signup, independent custody or restored revocation proof
 was obtained by this inventory review. Refresh all states before operation.
 
 
 [The papel-staging project](https://railway.com/project/93161ec9-89dc-49a2-82a4-45220f357245)
 has a staging environment with successful PostgreSQL 18.7 and Redis 8.2
-deployments. Both have persistent volumes and no public TCP proxies. An earlier inspection reported no application tables in PostgreSQL;
-that observation must be reverified against the current restricted login. The private
+deployments. Both have persistent volumes and no public TCP proxies.
+An earlier inspection reported no application tables in PostgreSQL; that
+observation must be reverified against the current restricted login. The private
 [Fuseki service](https://railway.com/project/93161ec9-89dc-49a2-82a4-45220f357245/service/b80b6aa8-3cf1-4546-beb9-11b2782997a9)
 deployed the pinned SemApps image with a persistent volume at `/fuseki`.
 Provider connectivity and the separate protected consent store remain pending.
@@ -237,8 +238,10 @@ initially opened only the public `unified-account-api` release gate.
 The existing `provider-capabilities.authorizeDurableAccountProvisioning`
 and `unified-account.create` coordinator-claim checks still required
 `NODE_ENV=test` plus disposable flags. [PR #378](https://github.com/outlaw-dame/activity-pods/pull/378)
-proposes to admit the **higher-assurance grant policy check** under
-a verified signed hosted-staging authorization and still requires a
+was merged **only into draft #335** after its exact-head backend,
+release-mode, credential-isolation and lint checks passed. It admits
+the **higher-assurance grant policy decision** under a verified,
+unexpired, signed hosted-staging authorization and still requires a
 short-lived request-bound signup verification token, approved app and
 bearer, and exact origin/redirect. This does not turn on identity creation:
 `unified-account.create` and the native storage coordinator continue to
