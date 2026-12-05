@@ -292,3 +292,15 @@ test('a release dated before the holder pinned again (a reused AT-URI) leaves th
   assert.equal(await cache.unpinHolder(POST, { pinnedBefore: clock.t + 1 }), 1);
   assert.equal(await cache.isPinned(URL_A), false);
 });
+
+test("a pin is dated by the pinning service's clock, capped at a minute ahead of ours", async () => {
+  const { clock, cache } = setup();
+  const POST = 'https://pod.example/alice/data/notes/clock';
+  await cache.record(URL_A, SHA, 'image/webp');
+  // The caller's clock runs 5 s behind ours: its own dated release still lands.
+  await cache.pin(URL_A, POST, clock.t - 5_000);
+  assert.equal(await cache.unpinHolder(POST, { pinnedBefore: clock.t - 4_000 }), 1);
+  // A clock far ahead can't make a pin outlive every release.
+  await cache.pin(URL_A, POST, clock.t + 365 * DAY);
+  assert.equal(await cache.unpinHolder(POST, { pinnedBefore: clock.t + 61_000 }), 1);
+});

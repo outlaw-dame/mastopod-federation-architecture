@@ -282,7 +282,12 @@ export class RemoteMediaCache {
    * of one of our own posts (holder: the post's id). Pinned sources are not
    * evicted, however long nobody views them; takedowns still drop them.
    */
-  async pin(sourceUrl: string, holder: string): Promise<void> {
+  /**
+   * `pinnedAt` (epoch ms) is the pinning service's own clock, so a dated
+   * release from that service compares two readings of one clock; it is
+   * capped at a minute ahead of ours so a wrong clock can't hold a pin forever.
+   */
+  async pin(sourceUrl: string, holder: string, pinnedAt?: number): Promise<void> {
     const id = remoteSourceId(sourceUrl);
     const holderId = holderKeyId(holder);
     await this.store.sAdd(this.key('pinned', id), holderId);
@@ -290,7 +295,8 @@ export class RemoteMediaCache {
     // When the holder last pinned: a release made before then (a post id or
     // AT-URI reused after a delete whose release was retried) must not take
     // the new post's pin.
-    await this.store.set(this.key('holder-pinned-at', holderId), String(this.now()));
+    const at = pinnedAt !== undefined && Number.isFinite(pinnedAt) ? Math.min(pinnedAt, this.now() + 60_000) : this.now();
+    await this.store.set(this.key('holder-pinned-at', holderId), String(at));
   }
 
   /**

@@ -122,7 +122,7 @@ describe("CardImagePins client", () => {
     expect(await pins.keep("https://news.example/og.jpg", "https://pod.example/alice/data/notes/1")).toBe(OUR_LINK);
     await pins.release("https://pod.example/alice/data/notes/1");
     expect(calls).toEqual([
-      { url: "http://pipeline:8090/internal/remote-media/pin", body: { url: "https://news.example/og.jpg", holder: "https://pod.example/alice/data/notes/1" }, auth: "Bearer t" },
+      { url: "http://pipeline:8090/internal/remote-media/pin", body: { url: "https://news.example/og.jpg", holder: "https://pod.example/alice/data/notes/1", at: expect.any(Number) }, auth: "Bearer t" },
       { url: "http://pipeline:8090/internal/remote-media/unpin", body: { holder: "https://pod.example/alice/data/notes/1", before: expect.any(Number) }, auth: "Bearer t" },
     ]);
 
@@ -162,6 +162,7 @@ describe("posting accounts and failed releases", () => {
       {
         url: "https://news.example/og.jpg",
         holder: "at://did:plc:alice/app.bsky.feed.post/3kq",
+        at: expect.any(Number),
         accounts: ["https://pod.example/alice", "did:plc:alice"],
       },
     ]);
@@ -241,5 +242,24 @@ describe("posting accounts and failed releases", () => {
     await store.remove("a");
     expect(await store.due(1_000, 10)).toEqual([{ holder: "b", since: 20 }]);
     expect([...sets.keys()].sort()).toEqual(["card-image-pins:release-due", "card-image-pins:release-since"]);
+  });
+
+  it("a release the pipeline refuses (not an outage) is not retried", async () => {
+    let status = 400;
+    let now = 0;
+    const fetchImpl = (async () => new Response("", { status })) as unknown as typeof fetch;
+    const store = memoryReleaseRetryStore();
+    const pins = new CardImagePins({ pipelineBaseUrl: "http://pipeline:8090", token: "t", fetchImpl, retryStore: store, now: () => now });
+    await pins.release("not-a-holder");
+    expect(await store.due(Number.MAX_SAFE_INTEGER, 10)).toEqual([]);
+
+    status = 502;
+    await pins.release("https://pod.example/alice/data/notes/10");
+    expect(await store.due(Number.MAX_SAFE_INTEGER, 10)).toHaveLength(1);
+    // Refused on retry: dropped rather than tried for ever.
+    status = 401;
+    now = 30_000;
+    expect(await pins.retryDue()).toBe(0);
+    expect(await store.due(Number.MAX_SAFE_INTEGER, 10)).toEqual([]);
   });
 });

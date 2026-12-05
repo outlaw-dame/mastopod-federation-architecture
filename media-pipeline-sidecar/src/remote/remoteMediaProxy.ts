@@ -277,7 +277,7 @@ function send(response: ServerResponse, status: number, headers: Record<string, 
  *   POST /internal/remote-media/unblock  {"sourceUrl"?, "sha256"?}
  *   POST /internal/remote-media/block-account    {"accounts": [...], "reason"}  (suspension)
  *   POST /internal/remote-media/unblock-account  {"accounts": [...]}
- *   POST /internal/remote-media/pin      {"url", "holder", "account"?, "accounts"?} -> {"link", "fetching"}
+ *   POST /internal/remote-media/pin      {"url", "holder", "account"?, "accounts"?, "at"?} -> {"link", "fetching"}
  *                                        A link-card image of one of our own posts (holder: the post's
  *                                        id). It is fetched now, so the copy is the image as it was when
  *                                        the post was made, and kept while the post exists.
@@ -365,7 +365,8 @@ export async function handleRemoteMediaInternal(request: IncomingMessage, respon
     let link: string;
     try {
       link = `${config.remoteMediaProxyBaseUrl.replace(/\/$/, '')}${signRemoteProxyPath(source, config.remoteMediaProxySecret, accounts[0])}`;
-      await remote.pin(source, holder);
+      // `at` (epoch ms): the caller's clock, the one its dated releases use.
+      await remote.pin(source, holder, typeof body.at === 'number' ? body.at : undefined);
       for (const account of accounts) await remote.linkAccount(source, account);
     } catch {
       sendJson(response, 400, { error: 'invalid-url-or-holder' });

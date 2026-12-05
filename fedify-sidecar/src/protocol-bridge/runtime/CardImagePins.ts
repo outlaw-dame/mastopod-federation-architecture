@@ -113,6 +113,22 @@ function isHttpsUrl(value: unknown): value is string {
   }
 }
 
+/** The pipeline answered, but not with success. */
+class PipelineAnswer extends Error {
+  public constructor(public readonly status: number) {
+    super(`status ${status}`);
+  }
+}
+
+/**
+ * Worth trying again: no answer, a server error or "too many". A refusal
+ * (400 invalid holder, 401) won't change by waiting, so it isn't retried.
+ */
+function retryable(error: unknown): boolean {
+  if (!(error instanceof PipelineAnswer)) return true;
+  return error.status >= 500 || error.status === 429 || error.status === 408;
+}
+
 export class CardImagePins {
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
@@ -138,7 +154,7 @@ export class CardImagePins {
         signal: AbortSignal.timeout(this.timeoutMs),
       },
     );
-    if (!response.ok) throw new Error(`status ${response.status}`);
+    if (!response.ok) throw new PipelineAnswer(response.status);
     return (await response.json()) as Record<string, unknown>;
   }
 
@@ -149,7 +165,13 @@ export class CardImagePins {
   public async keep(imageUrl: string, holder: string, accounts: readonly string[] = []): Promise<string | null> {
     try {
       const linked = [...new Set(accounts.filter((account) => typeof account === "string" && account.length > 0))].slice(0, 4);
-      const answer = await this.call("pin", { url: imageUrl, holder, ...(linked.length > 0 ? { accounts: linked } : {}) });
+      // `at`: our clock, the one our dated releases use (see release()).
+      const answer = await this.call("pin", {
+        url: imageUrl,
+        holder,
+        at: this.now(),
+        ...(linked.length > 0 ? { accounts: linked } : {}),
+      });
       // A post made again under the same id (an AT-URI's record key can be
       // reused) must not lose its new pin to an old, queued release.
       await this.retryStore.remove(holder).catch(() => undefined);
@@ -169,6 +191,13 @@ export class CardImagePins {
       // Dated: the pipeline keeps a pin made after this (a reused id or AT-URI).
       await this.call("unpin", { holder, before: now });
     } catch (error) {
+      if (!retryable(error)) {
+        this.options.logger?.warn("Card image release refused by the pipeline", {
+          holder,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return;
+      }
       this.options.logger?.warn("Card image release failed; it will be retried", {
         error: error instanceof Error ? error.message : String(error),
       });
@@ -198,8 +227,9 @@ export class CardImagePins {
           await this.call("unpin", { holder, before: since });
           await this.retryStore.remove(holder);
           landed += 1;
-        } catch {
-          await this.retryStore.schedule(holder, now + retryDelay(now - since), since);
+        } catch (error) {
+          if (retryable(error)) await this.retryStore.schedule(holder, now + retryDelay(now - since), since);
+          else await this.retryStore.remove(holder);
         }
       }
     } catch (error) {
