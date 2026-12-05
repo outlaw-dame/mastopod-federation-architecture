@@ -27,11 +27,11 @@ jobs:
 
     services:
       redis:
-        image: redis:8.2-alpine
+        image: valkey/valkey:9.1.4-alpine
         ports:
           - 6379:6379
         options: >-
-          --health-cmd "redis-cli ping"
+          --health-cmd "valkey-cli ping"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 20
@@ -56,15 +56,28 @@ jobs:
       - name: Lint Sidecar
         run: npm --prefix fedify-sidecar run lint
 
-      - name: Verify Entryway atomic CAS and index recovery on Redis 8.2
+      - name: Verify Entryway atomic CAS and index recovery on Valkey
         working-directory: fedify-sidecar
         env:
           REDIS_URL: redis://127.0.0.1:6379
           ENTRYWAY_REDIS_INTEGRATION: "1"
         run: npm exec -- vitest run src/entryway/tests/RedisAccountRouteStore.integration.test.ts
 
-      - name: Prove APDM delayed outbox-intent scheduler on real Redis
+      - name: Verify ATProto block-list subscription indexes stay atomic on real Valkey
+        working-directory: fedify-sidecar
+        env:
+          REDIS_URL: redis://127.0.0.1:6379
+          AT_BLOCKS_REDIS_INTEGRATION: "1"
+        run: npm exec -- vitest run src/at-adapter/blocks/tests/RedisAtListBlockSubscriptionStore.integration.test.ts
+
+      - name: Prove APDM delayed outbox-intent scheduler on real Valkey
         working-directory: fedify-sidecar
         env:
           REDIS_URL: redis://127.0.0.1:6379
         run: npm exec -- tsx scripts/proof-outbox-intent-delay-scheduler.ts
+
+      - name: Prove delete-on-ack queue retention on real Valkey
+        working-directory: fedify-sidecar
+        env:
+          REDIS_URL: redis://127.0.0.1:6379
+        run: npm exec -- tsx scripts/proof-stream-delete-on-ack.ts

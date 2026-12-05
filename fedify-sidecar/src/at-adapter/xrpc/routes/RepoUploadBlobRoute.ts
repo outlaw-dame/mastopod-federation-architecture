@@ -23,7 +23,10 @@ export interface RepoUploadBlobRouteDeps {
   blobLifecycle: AtBlobLifecycle;
   maxBytes: number;
   rejectLocationMetadata: boolean;
-  /** True when the account's repo is on an external PDS. */
+  /**
+   * True when the account's binding still points at an outside PDS (a retired
+   * linked account not yet detached); such uploads are refused.
+   */
   isExternalAccount?: (auth: AtSessionContext) => Promise<boolean>;
 }
 
@@ -36,7 +39,7 @@ export class RepoUploadBlobRoute {
     auth: AtSessionContext
   ): Promise<{ headers: Record<string, string>; body: unknown }> {
     if (this.deps.isExternalAccount && (await this.deps.isExternalAccount(auth))) {
-      throw XrpcErrors.invalidRequest('This account is hosted on another PDS; upload blobs there');
+      throw XrpcErrors.linkedAccountUnsupported();
     }
     if (!body || body.byteLength === 0) {
       throw XrpcErrors.invalidRequest('Request body is required');

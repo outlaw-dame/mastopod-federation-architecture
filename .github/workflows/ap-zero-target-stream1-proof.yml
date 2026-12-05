@@ -60,10 +60,10 @@ jobs:
         run: |
           set -euo pipefail
           docker rm -f ap-zero-target-redis >/dev/null 2>&1 || true
-          docker run -d --name ap-zero-target-redis -p 6379:6379 redis:7-alpine
+          docker run -d --name ap-zero-target-redis -p 6379:6379 valkey/valkey:9.1.4-alpine
           ready=false
           for attempt in $(seq 1 60); do
-            if docker exec ap-zero-target-redis redis-cli PING | grep -q PONG; then
+            if docker exec ap-zero-target-redis valkey-cli PING | grep -q PONG; then
               ready=true
               break
             fi

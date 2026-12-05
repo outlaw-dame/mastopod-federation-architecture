@@ -2,6 +2,7 @@ import { hostname } from 'node:os';
 import { config } from '../config/config';
 import { logger } from '../logger';
 import { pushToDlq } from './dlq';
+import { ackAndDelete, isStreamCapacityError } from './streamRetention';
 import { initRedis, redis } from './redisClient';
 import { assertPrivateMediaConfig } from '../storage/filebaseClient';
 import { canScheduleRetry, drainDueRetries, retryAttemptForMessage, scheduleRetry } from './retryScheduler';
@@ -39,6 +40,15 @@ export async function runSecureWorker(params: {
   // private media (shared bucket, IPFS provider, missing signing secret).
   assertPrivateMediaConfig();
   await initRedis();
+  // Blocking reads get a connection of their own. XREADGROUP BLOCK holds the
+  // connection it runs on, so on the shared client it would stall every other
+  // command, and every other worker when several run in one process
+  // (src/workers/allWorkers.ts).
+  const blockingRedis = redis.duplicate();
+  blockingRedis.on('error', (err) => {
+    logger.error({ err, stream: params.stream }, 'redis-blocking-error');
+  });
+  await blockingRedis.connect();
   const consumerId = `${params.consumer}-${hostname()}-${process.pid}`;
   let failureStreak = 0;
   const readCount = params.readCount ?? config.workerReadCount;
@@ -50,66 +60,70 @@ export async function runSecureWorker(params: {
     // group already exists
   }
 
-  while (!params.stopSignal?.aborted) {
-    try {
-      await drainDueRetries(params.stream, Math.max(readCount, config.pendingClaimBatchSize));
+  try {
+    while (!params.stopSignal?.aborted) {
+      try {
+        await drainDueRetries(params.stream, Math.max(readCount, config.pendingClaimBatchSize));
 
-      const reclaimed = await redis.xAutoClaim(
-        params.stream,
-        params.group,
-        consumerId,
-        config.pendingMinIdleMs,
-        '0-0',
-        { COUNT: Math.max(readCount, config.pendingClaimBatchSize) }
-      );
+        const reclaimed = await redis.xAutoClaim(
+          params.stream,
+          params.group,
+          consumerId,
+          config.pendingMinIdleMs,
+          '0-0',
+          { COUNT: Math.max(readCount, config.pendingClaimBatchSize) }
+        );
 
-      const reclaimedMessages = reclaimed.messages
-        .filter((message): message is WorkerEnvelope => Boolean(message))
-        .map((message) => ({ id: message.id, message: message.message }));
+        const reclaimedMessages = reclaimed.messages
+          .filter((message): message is WorkerEnvelope => Boolean(message))
+          .map((message) => ({ id: message.id, message: message.message }));
 
-      if (reclaimedMessages.length > 0) {
-        await processMessages(params, reclaimedMessages);
-      }
-
-      const result = await redis.xReadGroup(
-        params.group,
-        consumerId,
-        [{ key: params.stream, id: '>' }],
-        { COUNT: readCount, BLOCK: blockMs }
-      );
-
-      if (!result) continue;
-      if (params.stopSignal?.aborted) {
-        break;
-      }
-
-      for (const stream of result) {
-        const streamMessages = stream.messages.map((message) => ({
-          id: message.id,
-          message: message.message
-        }));
-        if (streamMessages.length > 0) {
-          await processMessages(params, streamMessages);
+        if (reclaimedMessages.length > 0) {
+          await processMessages(params, reclaimedMessages);
         }
-      }
 
-      failureStreak = 0;
-    } catch (err) {
-      if (params.stopSignal?.aborted) {
-        break;
+        const result = await blockingRedis.xReadGroup(
+          params.group,
+          consumerId,
+          [{ key: params.stream, id: '>' }],
+          { COUNT: readCount, BLOCK: blockMs }
+        );
+
+        if (!result) continue;
+        if (params.stopSignal?.aborted) {
+          break;
+        }
+
+        for (const stream of result) {
+          const streamMessages = stream.messages.map((message) => ({
+            id: message.id,
+            message: message.message
+          }));
+          if (streamMessages.length > 0) {
+            await processMessages(params, streamMessages);
+          }
+        }
+
+        failureStreak = 0;
+      } catch (err) {
+        if (params.stopSignal?.aborted) {
+          break;
+        }
+        failureStreak += 1;
+        const backoffMs = calculateBackoffMs(failureStreak);
+        logger.error({
+          stream: params.stream,
+          group: params.group,
+          consumer: consumerId,
+          backoffMs,
+          failureStreak,
+          err
+        }, 'worker-loop-error');
+        await sleep(backoffMs);
       }
-      failureStreak += 1;
-      const backoffMs = calculateBackoffMs(failureStreak);
-      logger.error({
-        stream: params.stream,
-        group: params.group,
-        consumer: consumerId,
-        backoffMs,
-        failureStreak,
-        err
-      }, 'worker-loop-error');
-      await sleep(backoffMs);
     }
+  } finally {
+    await blockingRedis.quit().catch(() => undefined);
   }
 }
 
@@ -167,6 +181,11 @@ async function processMessage(
     await handler(envelope.message);
     await ackMessageIds(stream, group, [envelope.id]);
   } catch (err) {
+    if (isStreamCapacityError(err)) {
+      // A downstream stream or the DLQ is full: backpressure, not a media
+      // failure. Leave the source pending; the loop backs off and reclaims it.
+      throw err;
+    }
     const retryable = isRetryableError(err);
     const retryAttempts = retryAttemptForMessage(envelope.message);
 
@@ -218,12 +237,8 @@ async function ackMessageIds(stream: string, group: string, messageIds: string[]
     return;
   }
 
-  if (messageIds.length === 1) {
-    await redis.xAck(stream, group, messageIds[0]);
-    return;
-  }
-
-  await redis.sendCommand(['XACK', stream, group, ...messageIds]);
+  // Single-group work streams delete acknowledged entries (no MAXLEN trim).
+  await ackAndDelete(stream, group, messageIds);
 }
 
 function calculateBackoffMs(failureStreak: number): number {

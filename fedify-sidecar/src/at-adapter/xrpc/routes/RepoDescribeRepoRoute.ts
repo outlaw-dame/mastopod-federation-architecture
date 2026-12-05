@@ -15,8 +15,7 @@ import type { AtprotoRepoRegistry } from '../../../atproto/repo/AtprotoRepoRegis
 import type { HandleResolutionReader } from '../../identity/HandleResolutionReader.js';
 import { SUPPORTED_COLLECTIONS } from '../../writes/AtWriteTypes.js';
 import type { IdentityBindingRepository } from '../../../core-domain/identity/IdentityBindingRepository.js';
-import type { ExternalReadGateway } from '../../external/ExternalReadGateway.js';
-import { isExternalAtprotoBinding } from '../../external/ExternalAccountMode.js';
+import { isExternalAtprotoBinding } from '../../identity/ExternalAccountMode.js';
 
 export interface RepoDescribeRepoResponse {
   /** DID of the repository */
@@ -35,8 +34,7 @@ export class RepoDescribeRepoRoute {
   constructor(
     private readonly repoRegistry: AtprotoRepoRegistry,
     private readonly handleResolver: HandleResolutionReader,
-    private readonly identityRepo?: IdentityBindingRepository,
-    private readonly externalReadGateway?: ExternalReadGateway,
+    private readonly identityRepo?: IdentityBindingRepository
   ) {}
 
   async handle(
@@ -60,22 +58,11 @@ export class RepoDescribeRepoRoute {
       ? await this.identityRepo.getByAtprotoDid(resolved.did)
       : null;
 
+    // A binding that still points at an outside PDS (a retired "linked"
+    // account not yet detached) is not hosted here: answer exactly as for any
+    // repo this server does not host.
     if (isExternalAtprotoBinding(binding)) {
-      if (!binding?.atprotoPdsEndpoint || !this.externalReadGateway) {
-        throw XrpcErrors.repoNotFound(resolved.did);
-      }
-
-      const external = await this.externalReadGateway.describeRepo(
-        binding.atprotoPdsEndpoint,
-        resolved.handle ?? resolved.did
-      );
-
-      return {
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: external.body as RepoDescribeRepoResponse,
-      };
+      throw XrpcErrors.repoNotFound(resolved.did);
     }
 
     const resolvedHandle = resolved.handle ?? binding?.atprotoHandle ?? '';

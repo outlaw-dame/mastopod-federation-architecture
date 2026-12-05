@@ -57,7 +57,7 @@ fi
 echo "FILE_URL: $FILE_URL"
 
 # POST internal media assets
-INTERNAL_TOKEN="test-atproto-signing-token-local"
+INTERNAL_TOKEN="${ACTIVITYPODS_TOKEN:?Set ACTIVITYPODS_TOKEN to the internal token the backend runs with}"
 echo "Sending internal media pipeline update..."
 curl -s -X POST "http://localhost:3000/api/internal/media-pipeline/assets" \
   -H "Authorization: Bearer $INTERNAL_TOKEN" \

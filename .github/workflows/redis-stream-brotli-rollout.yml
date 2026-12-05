@@ -23,11 +23,11 @@ jobs:
 
     services:
       redis:
-        image: redis:7-alpine
+        image: valkey/valkey:9.1.4-alpine
         ports:
           - 6379:6379
         options: >-
-          --health-cmd "redis-cli ping"
+          --health-cmd "valkey-cli ping"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 20
@@ -102,6 +102,10 @@ jobs:
 
       - name: Run GoToSocial federation with compressed Redis Stream writes
         shell: bash
+        # Outbound work entries are deleted once delivered (delete-on-ack), so
+        # the stream no longer holds them afterwards. The append-only file
+        # records every XADD the sidecar made, with the stored payload as one
+        # line per argument, so it is the durable evidence of what was written.
         run: |
           set -euo pipefail
           mkdir -p measurements/redis-stream-brotli-interop
@@ -114,7 +118,7 @@ jobs:
           docker compose \
             -f fedify-sidecar/interop/ap/docker-compose.ap-interop.yml \
             -f "$override" \
-            exec -T redis redis-cli --raw XRANGE ap:queue:outbound:v1 - + \
+            exec -T redis sh -c 'cat /data/appendonlydir/*.aof' \
             > measurements/redis-stream-brotli-interop/gotosocial-outbound-stream.txt
 
           grep -q '^apq1:br:' measurements/redis-stream-brotli-interop/gotosocial-outbound-stream.txt
@@ -131,7 +135,7 @@ jobs:
           docker compose \
             -f fedify-sidecar/interop/ap/docker-compose.ap-interop.yml \
             -f "$override" \
-            exec -T redis redis-cli --raw XRANGE ap:queue:outbound:v1 - + \
+            exec -T redis sh -c 'cat /data/appendonlydir/*.aof' \
             > measurements/redis-stream-brotli-interop/mastodon-outbound-stream.txt
 
           grep -q '^apq1:br:' measurements/redis-stream-brotli-interop/mastodon-outbound-stream.txt
@@ -144,9 +148,36 @@ jobs:
           const fs = require('node:fs');
           const path = require('node:path');
           const dir = 'measurements/redis-stream-brotli-interop';
+          // Parse the append-only file as RESP commands and keep only XADDs to
+          // the outbound work stream, so other streams' payloads don't count.
+          const outboundPayloads = buffer => {
+            const payloads = [];
+            let at = 0;
+            const line = () => {
+              const end = buffer.indexOf('\r\n', at, 'latin1');
+              if (end < 0) throw new Error('truncated append-only file');
+              const text = buffer.toString('latin1', at, end);
+              at = end + 2;
+              return text;
+            };
+            while (at < buffer.length) {
+              const header = line();
+              if (!header.startsWith('*')) continue;
+              const args = [];
+              for (let index = Number(header.slice(1)); index > 0; index -= 1) {
+                const size = Number(line().slice(1));
+                args.push(buffer.toString('utf8', at, at + size));
+                at += size + 2;
+              }
+              if (String(args[0]).toUpperCase() === 'XADD' && args[1] === 'ap:queue:outbound:v1') {
+                payloads.push(...args.slice(3).filter(value => value.startsWith('apq1:br:')));
+              }
+            }
+            return payloads;
+          };
           const summarize = target => {
-            const raw = fs.readFileSync(path.join(dir, `${target}-outbound-stream.txt`), 'utf8');
-            const envelopes = raw.split(/\r?\n/u).filter(line => line.startsWith('apq1:br:'));
+            const raw = fs.readFileSync(path.join(dir, `${target}-outbound-stream.txt`));
+            const envelopes = outboundPayloads(raw);
             if (envelopes.length === 0) throw new Error(`${target} did not persist a compressed outbound Activity`);
             return { target, compressedEnvelopeCount: envelopes.length };
           };

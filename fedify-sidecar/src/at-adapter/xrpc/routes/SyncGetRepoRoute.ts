@@ -19,15 +19,13 @@ import { HandleResolutionReader, isValidDid } from '../../identity/HandleResolut
 import { AtprotoRepoRegistry } from '../../../atproto/repo/AtprotoRepoRegistry.js';
 import { XrpcErrors } from '../middleware/XrpcErrorMapper.js';
 import type { IdentityBindingRepository } from '../../../core-domain/identity/IdentityBindingRepository.js';
-import type { ExternalReadGateway } from '../../external/ExternalReadGateway.js';
-import { isExternalAtprotoBinding } from '../../external/ExternalAccountMode.js';
+import { isExternalAtprotoBinding } from '../../identity/ExternalAccountMode.js';
 
 export interface SyncGetRepoRouteDeps {
   carExporter: AtCarExporter;
   handleResolutionReader: HandleResolutionReader;
   repoRegistry: AtprotoRepoRegistry;
   identityRepo?: IdentityBindingRepository;
-  externalReadGateway?: ExternalReadGateway;
 }
 
 export interface SyncGetRepoResult {
@@ -58,21 +56,11 @@ export class SyncGetRepoRoute {
       ? await this.deps.identityRepo.getByAtprotoDid(resolved.did)
       : null;
 
+    // A binding that still points at an outside PDS (a retired "linked"
+    // account not yet detached) is not hosted here: answer exactly as for any
+    // repo this server does not host.
     if (isExternalAtprotoBinding(binding)) {
-      if (!binding?.atprotoPdsEndpoint || !this.deps.externalReadGateway) {
-        throw XrpcErrors.repoNotFound(resolved.did);
-      }
-
-      const external = await this.deps.externalReadGateway.getRepo(
-        binding.atprotoPdsEndpoint,
-        resolved.did,
-        since?.trim() ? since : undefined
-      );
-
-      return {
-        headers: externalCarHeaders(external.headers),
-        body: external.body,
-      };
+      throw XrpcErrors.repoNotFound(resolved.did);
     }
 
     // 4. "since" is not supported for local repos in this version.
@@ -97,32 +85,4 @@ export class SyncGetRepoRoute {
       body: carBytes
     };
   }
-}
-
-function externalCarHeaders(headers: Headers): Record<string, string> {
-  const responseHeaders: Record<string, string> = {
-    'Content-Type': headers.get('content-type') || 'application/vnd.ipld.car',
-  };
-
-  const contentLength = headers.get('content-length');
-  if (contentLength && /^\d+$/.test(contentLength)) {
-    responseHeaders['Content-Length'] = contentLength;
-  }
-
-  const repoRev = headers.get('atproto-repo-rev');
-  if (repoRev) {
-    responseHeaders['Atproto-Repo-Rev'] = repoRev;
-  }
-
-  const etag = headers.get('etag');
-  if (etag) {
-    responseHeaders['ETag'] = etag;
-  }
-
-  const cacheControl = headers.get('cache-control');
-  if (cacheControl) {
-    responseHeaders['Cache-Control'] = cacheControl;
-  }
-
-  return responseHeaders;
 }
