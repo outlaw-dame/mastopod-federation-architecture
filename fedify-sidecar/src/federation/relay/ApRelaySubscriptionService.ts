@@ -544,15 +544,17 @@ export class ApRelaySubscriptionService {
   private async enqueueFollow(relayActorUrl: string, inboxUrl: string): Promise<string | null> {
     const activityId = `https://${this.domain}/relay-subscriptions/${randomUUID()}`;
 
+    // Mastodon form: object Public and no addressing. A Follow addressed to
+    // Public reads to Activity-Relay as a public post to pass on, and it
+    // drops it without subscribing us. LitePub form: addressed to the relay.
+    const litePub = this.litePubRelays.has(relayActorUrl);
     const followActivity = {
       "@context": "https://www.w3.org/ns/activitystreams",
       id: activityId,
       type: "Follow",
       actor: this.localActorUri,
-      object: this.litePubRelays.has(relayActorUrl)
-        ? relayActorUrl
-        : "https://www.w3.org/ns/activitystreams#Public",
-      to: ["https://www.w3.org/ns/activitystreams#Public"],
+      object: litePub ? relayActorUrl : "https://www.w3.org/ns/activitystreams#Public",
+      ...(litePub ? { to: [relayActorUrl] } : {}),
     };
 
     const inboxParsed = new URL(inboxUrl);

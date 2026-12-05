@@ -158,7 +158,11 @@ describe("relay Follow dialect", () => {
     mockRelayActor();
     const { service, queue } = makeService();
     await followOnce(service);
-    expect(JSON.parse(firstFollowActivity(queue)).object).toBe("https://www.w3.org/ns/activitystreams#Public");
+    const follow = JSON.parse(firstFollowActivity(queue));
+    expect(follow.object).toBe("https://www.w3.org/ns/activitystreams#Public");
+    // Activity-Relay drops a Follow addressed to Public as a post to relay.
+    expect(follow.to).toBeUndefined();
+    expect(follow.cc).toBeUndefined();
   });
 
   it("follows the LitePub way (object = relay actor) for litepub: entries", async () => {
@@ -174,6 +178,7 @@ describe("relay Follow dialect", () => {
     await followOnce(service);
     const follow = JSON.parse(firstFollowActivity(queue));
     expect(follow.object).toBe(RELAY);
+    expect(follow.to).toEqual([RELAY]);
     expect(await service.handleRelayResponse(RELAY, { type: "Accept", object: follow })).toBe(true);
   });
 });

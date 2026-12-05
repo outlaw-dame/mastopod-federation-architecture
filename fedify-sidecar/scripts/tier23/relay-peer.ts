@@ -151,7 +151,8 @@ app.post("/control/follow", async (request) => {
     type: "Follow",
     actor,
     object,
-    to: [object],
+    // As Mastodon does: a Follow of Public carries no addressing.
+    ...(object === "https://www.w3.org/ns/activitystreams#Public" ? {} : { to: [object] }),
   };
   return { activity, delivery: await signedPost(as, inbox, activity) };
 });
