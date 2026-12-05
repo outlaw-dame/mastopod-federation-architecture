@@ -1,0 +1,40 @@
+name: Zstd concurrent decode resource proof
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/zstd-concurrent-resource-proof.yml'
+      - 'fedify-sidecar/scripts/proof-zstd-concurrent-decode.ts'
+      - 'fedify-sidecar/src/streams/kafka-compression.ts'
+      - 'fedify-sidecar/package*.json'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: zstd-concurrent-resource-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  concurrent-decode:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: fedify-sidecar/package-lock.json
+      - run: npm ci --prefix fedify-sidecar
+      - name: Measure fresh-process 1/2/4/8 concurrent 64 MiB decode
+        working-directory: fedify-sidecar
+        env:
+          NODE_ENV: test
+          REDPANDA_COMPRESSION: zstd
+          REDPANDA_ZSTD_LEVEL: '1'
+          REDPANDA_ZSTD_MAX_BATCH_BYTES: '67108864'
+        run: |
+          set -euo pipefail
+          for concurrency in 1 2 4 8; do
+            node --expose-gc --import tsx scripts/proof-zstd-concurrent-decode.ts "$concurrency"
+          done
