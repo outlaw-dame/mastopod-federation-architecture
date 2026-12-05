@@ -8,7 +8,7 @@ import type { RepositoryState } from "../../atproto/repo/AtprotoRepoState.js";
 import { HttpAtIdentityResolver } from "./HttpAtIdentityResolver.js";
 import { AtIngressHttpClient } from "./AtIngressHttpClient.js";
 import { isValidDid } from "../identity/HandleResolutionReader.js";
-import { readSignedCommitFromCar } from "./ProductionAtCommitVerifier.js";
+import { readChangedRecordsFromDiffCar, readSignedCommitFromCar, type ChangedRecord } from "./ProductionAtCommitVerifier.js";
 
 /**
  * Re-anchors a repo whose firehose chain broke (a missed commit, a #sync, a
@@ -43,7 +43,23 @@ interface SyncRebuildFailureCacheEntry {
 interface SyncRebuildResult {
   success: boolean;
   reason?: string;
+  /** The repo revision the head now stands at. */
+  rev?: string;
+  /**
+   * Records written between the head we had and the new one, so posts made
+   * while we weren't listening still come in. Absent when we had no head yet.
+   */
+  recovered?: ChangedRecord[];
+  /** True when more changed than one recovery takes (MAX_RECOVERED_RECORDS). */
+  recoveryTruncated?: boolean;
+  /** recoverOnly: nothing to do, the stored head is current (or there is none). */
+  upToDate?: boolean;
 }
+
+/** Most records one recovery publishes; a longer gap keeps the newest tree walk's first ones. */
+const MAX_RECOVERED_RECORDS = 1_000;
+/** Largest getRepo?since CAR we read; a bigger gap is re-anchored without recovery. */
+const DIFF_CAR_MAX_BYTES = 16 * 1024 * 1024;
 
 export class HttpAtSyncRebuilder implements AtSyncRebuilder {
   private readonly repoRegistry: AtprotoRepoRegistry;
@@ -71,7 +87,7 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
 
   public async rebuildRepo(
     did: string,
-    options: { source?: string | null } = {},
+    options: { source?: string | null; recoverOnly?: boolean } = {},
   ): Promise<SyncRebuildResult> {
     if (!isValidDid(did)) {
       return { success: false, reason: `Unsupported or invalid DID: ${did}` };
@@ -100,9 +116,8 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
 
   private async rebuildRepoInner(
     did: string,
-    options: { source?: string | null },
+    options: { source?: string | null; recoverOnly?: boolean },
   ): Promise<SyncRebuildResult> {
-    void options;
     try {
       let identity = await this.identityResolver.resolveDocument(did);
       if (!identity.pdsEndpoint) {
@@ -114,21 +129,53 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
 
       // The PDS is the authority for its repo's head.
       const latestCommit = await this.fetchLatestCommit(identity.pdsEndpoint, did);
-      const carBytes = await this.fetchCommitBlock(identity.pdsEndpoint, did, latestCommit.cid);
-      let signed: { dataCid: string };
-      try {
-        signed = await readSignedCommitFromCar({ did, commitCid: latestCommit.cid, rev: latestCommit.rev, carBytes, didDocument: identity.didDocument });
-      } catch (error) {
-        // The signing key may have rotated since the DID document was cached.
-        if (!/signature/u.test(error instanceof Error ? error.message : "")) throw error;
-        await this.identityResolver.invalidate(did);
-        identity = await this.identityResolver.resolveDocument(did);
-        signed = await readSignedCommitFromCar({ did, commitCid: latestCommit.cid, rev: latestCommit.rev, carBytes, didDocument: identity.didDocument });
-      }
-
       const existing = typeof this.repoRegistry.getRepoState === "function"
         ? await this.repoRegistry.getRepoState(did)
         : await this.repoRegistry.getByDid(did);
+      // A gap check only matters for a repo whose head we hold and that moved on.
+      if (options.recoverOnly && (!existing?.rev || existing.rev >= latestCommit.rev)) {
+        return { success: true, rev: existing?.rev ?? latestCommit.rev, upToDate: true };
+      }
+
+      // With a head we had before, ask the PDS for what changed since it:
+      // the same signed commit, plus the records written in between.
+      let recovered: ChangedRecord[] | undefined;
+      let recoveryTruncated = false;
+      let signed: { dataCid: string } | null = null;
+      const pdsEndpoint = identity.pdsEndpoint;
+      if (existing?.rev && existing.rev < latestCommit.rev) {
+        const diff = await this.fetchDiffCar(pdsEndpoint, did, existing.rev).catch(() => null);
+        if (diff) {
+          const readDiff = () => readChangedRecordsFromDiffCar({
+            did, commitCid: latestCommit.cid, rev: latestCommit.rev, carBytes: diff,
+            didDocument: identity.didDocument, maxRecords: MAX_RECOVERED_RECORDS,
+          });
+          const result = await readDiff().catch(async (error: unknown) => {
+            if (!/signature/u.test(error instanceof Error ? error.message : "")) return null;
+            await this.identityResolver.invalidate(did);
+            identity = await this.identityResolver.resolveDocument(did);
+            return readDiff().catch(() => null);
+          });
+          if (result) {
+            signed = { dataCid: result.dataCid };
+            recovered = result.records;
+            recoveryTruncated = result.truncated;
+          }
+        }
+      }
+
+      if (!signed) {
+        const carBytes = await this.fetchCommitBlock(pdsEndpoint, did, latestCommit.cid);
+        try {
+          signed = await readSignedCommitFromCar({ did, commitCid: latestCommit.cid, rev: latestCommit.rev, carBytes, didDocument: identity.didDocument });
+        } catch (error) {
+          // The signing key may have rotated since the DID document was cached.
+          if (!/signature/u.test(error instanceof Error ? error.message : "")) throw error;
+          await this.identityResolver.invalidate(did);
+          identity = await this.identityResolver.resolveDocument(did);
+          signed = await readSignedCommitFromCar({ did, commitCid: latestCommit.cid, rev: latestCommit.rev, carBytes, didDocument: identity.didDocument });
+        }
+      }
 
       const nextState = buildRebuiltRepoState(existing, {
         did,
@@ -139,7 +186,12 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
 
       await this.persistRepoState(did, nextState, existing);
       this.didFailureCache.delete(did);
-      return { success: true };
+      return {
+        success: true,
+        rev: latestCommit.rev,
+        ...(recovered ? { recovered } : {}),
+        ...(recoveryTruncated ? { recoveryTruncated } : {}),
+      };
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       if (this.didFailureCacheTtlMs > 0 && isTransientSyncFailure(error)) {
@@ -149,6 +201,23 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
         });
       }
       return { success: false, reason };
+    }
+  }
+
+  private async fetchDiffCar(origin: string, did: string, since: string): Promise<Uint8Array> {
+    const originFailure = this.getOriginFailure(origin);
+    if (originFailure) throw new Error(originFailure.reason);
+    const url = new URL("/xrpc/com.atproto.sync.getRepo", origin);
+    url.searchParams.set("did", did);
+    url.searchParams.set("since", since);
+    try {
+      return await this.httpClient.requestBytes(url.toString(), {
+        accept: "application/vnd.ipld.car",
+        maxBytes: DIFF_CAR_MAX_BYTES,
+      });
+    } catch (error) {
+      this.maybeCacheOriginFailure(origin, error, "repo diff fetch failed");
+      throw error;
     }
   }
 

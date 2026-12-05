@@ -552,6 +552,33 @@ describe('Phase 5.5 Acceptance Tests', () => {
       expect(eventPublisher.publish).not.toHaveBeenCalledWith('at.ingress.v1', expect.anything());
     });
 
+    it('publishes the records a rebuild found written during a gap, marked recovered', async () => {
+      syncRebuilder.rebuildRepo = vi.fn().mockResolvedValue({
+        success: true,
+        rev: '3jzfcijpj2z3c',
+        recovered: [{
+          collection: 'app.bsky.feed.post', rkey: '3jzfcijpj2z2b', cid: 'bafyrecord',
+          record: { $type: 'app.bsky.feed.post', text: 'written during the gap', createdAt: '2026-12-05T11:00:00Z' },
+        }],
+      });
+      verifier = new DefaultAtIngressVerifier(
+        decoder, classifier, auditPublisher, eventPublisher as any,
+        commitVerifier, identityResolver, syncRebuilder,
+      );
+      await verifier.handleRawEvent(buildRawEnvelope({
+        eventType: '#sync',
+        rawCborBase64: encodeFirehoseFrameBase64({ t: '#sync', op: 1 }, { seq: 1007, did: 'did:plc:testactor123' }),
+        seq: 1007,
+      }));
+      expect(eventPublisher.publish).toHaveBeenCalledWith('at.ingress.v1', expect.objectContaining({
+        did: 'did:plc:testactor123',
+        recovered: true,
+        commit: expect.objectContaining({
+          operation: 'create', collection: 'app.bsky.feed.post', rkey: '3jzfcijpj2z2b', rev: '3jzfcijpj2z3c',
+        }),
+      }));
+    });
+
     it('should emit at.verify-failed.v1 if rebuild fails', async () => {
       syncRebuilder = buildMockSyncRebuilder(false);
       verifier = new DefaultAtIngressVerifier(

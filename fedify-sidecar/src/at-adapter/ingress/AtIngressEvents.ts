@@ -100,6 +100,11 @@ export interface AtIngressEvent {
    * protocol bridge leaves it alone.
    */
   admission?: 'standard_site';
+  /**
+   * Set on records found by a repo rebuild: written while we weren't
+   * listening, published late but verified like any commit.
+   */
+  recovered?: true;
 
   /** Verified event type (never #sync or #info — those are handled separately). */
   eventType: '#commit' | '#identity' | '#account';

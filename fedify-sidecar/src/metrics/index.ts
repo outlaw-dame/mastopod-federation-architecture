@@ -352,6 +352,26 @@ export const atFirehoseFramesBySource = new Counter({
   registers: [registry],
 });
 
+export const atFirehoseOutdatedCursor = new Counter({
+  name: "fedify_at_firehose_outdated_cursor_total",
+  help: "Times an ATProto relay or PDS said our cursor was older than it keeps, so frames were missed",
+  labelNames: ["source_host"] as const,
+  registers: [registry],
+});
+
+export const atIngressGapRecoveryRepos = new Counter({
+  name: "fedify_at_ingress_gap_recovery_repos_total",
+  help: "Followed ATProto repos checked after a missed-frames gap, by outcome",
+  labelNames: ["outcome"] as const,
+  registers: [registry],
+});
+
+export const atIngressRecoveredRecords = new Counter({
+  name: "fedify_at_ingress_recovered_records_total",
+  help: "ATProto records published late because a repo rebuild found them written while we weren't listening",
+  registers: [registry],
+});
+
 export const atIngressFrameSeconds = new Histogram({
   name: "fedify_at_ingress_frame_seconds",
   help: "Time to handle one external ATProto frame, by relevance (relevant frames include CAR, signature and DID work)",
@@ -644,6 +664,9 @@ export const metrics = {
   apRelaySubscriptionAttempts,
   atIngressRelevanceDecisions,
   atIngressFrameSeconds,
+  atIngressRecoveredRecords,
+  atFirehoseOutdatedCursor,
+  atIngressGapRecoveryRepos,
   atIngressBatchMessages,
   atIngressBatchSeconds,
   atIngressCrossSourceDuplicates,

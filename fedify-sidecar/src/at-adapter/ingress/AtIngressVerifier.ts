@@ -133,9 +133,15 @@ export interface AtVerifiedCommitObserver {
 }
 
 export interface AtSyncRebuilder {
-  rebuildRepo(did: string, options?: { source?: string | null }): Promise<{
+  rebuildRepo(did: string, options?: { source?: string | null; recoverOnly?: boolean }): Promise<{
     success: boolean;
     reason?: string;
+    /** The repo revision the head now stands at. */
+    rev?: string;
+    /** Records written while we weren't listening, to publish like a commit's ops. */
+    recovered?: Array<{ collection: string; rkey: string; cid: string; record: Record<string, unknown> }>;
+    recoveryTruncated?: boolean;
+    upToDate?: boolean;
   }>;
 }
 
@@ -169,7 +175,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
 
   private async rebuildLimited(
     did: string,
-    options: { source?: string | null },
+    options: { source?: string | null; recoverOnly?: boolean },
     stats?: AtIngressFrameStats,
   ): ReturnType<AtSyncRebuilder['rebuildRepo']> {
     const waitStarted = performance.now();
@@ -186,6 +192,19 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
       this.rebuildsRunning -= 1;
       this.rebuildWaiters.shift()?.();
     }
+  }
+
+  /**
+   * After a missed-frames gap: bring a followed repo's head up to date and
+   * publish what it wrote meanwhile. 'current' when nothing was missed.
+   */
+  async recoverRepo(did: string, source: string): Promise<'recovered' | 'current' | 'failed'> {
+    const result = await this.rebuildLimited(did, { source, recoverOnly: true });
+    if (!result.success) return 'failed';
+    if (result.upToDate) return 'current';
+    const envelope = { seq: 0, source, did, eventType: '#commit' } as unknown as AtFirehoseRawEnvelope;
+    await this.publishRecovered(envelope, did, result, { relevant: true, scope: 'author', reason: 'followed_or_local_external' });
+    return 'recovered';
   }
 
   async handleRawEvent(envelope: AtFirehoseRawEnvelope, stats?: AtIngressFrameStats): Promise<boolean> {
@@ -360,6 +379,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
         });
         return false;
       }
+      await this.publishRecovered(envelope, did, syncResult, decision);
       return true;
     }
 
@@ -368,6 +388,48 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
       const ops = this.relevancePolicy && interactionOnly
         ? await this.relevancePolicy.filterVerifiedOps(did, decision, result.ops)
         : result.ops;
+      await this.publishVerifiedOps(envelope, did, body.rev, ops, decision, interactionOnly, false);
+    }
+    return true;
+  }
+
+  /**
+   * Records a rebuild found written while we weren't listening (a dropped
+   * connection longer than the relay keeps, a commit the relay never sent):
+   * published like a commit's ops, marked recovered.
+   */
+  private async publishRecovered(
+    envelope: AtFirehoseRawEnvelope,
+    did: string,
+    rebuild: Awaited<ReturnType<AtSyncRebuilder['rebuildRepo']>>,
+    decision: AtIngressRelevanceDecision,
+  ): Promise<void> {
+    const recovered = rebuild.recovered ?? [];
+    if (recovered.length === 0) return;
+    metrics.atIngressRecoveredRecords.inc(recovered.length);
+    if (rebuild.recoveryTruncated) {
+      console.warn(`[AtIngressVerifier] Recovery for ${did} stopped at ${recovered.length} records; the rest of the gap is not filled`);
+    }
+    const ops = recovered.map((r) => ({
+      action: 'create' as const,
+      collection: r.collection,
+      rkey: r.rkey,
+      cid: r.cid,
+      record: r.record,
+    }));
+    await this.publishVerifiedOps(envelope, did, rebuild.rev ?? '', ops, decision, false, true);
+  }
+
+  private async publishVerifiedOps(
+    envelope: AtFirehoseRawEnvelope,
+    did: string,
+    rev: string,
+    ops: Array<{ action: 'create' | 'update' | 'delete'; collection: string; rkey: string; cid: string | null; record?: Record<string, unknown> | null }>,
+    decision: AtIngressRelevanceDecision,
+    interactionOnly: boolean,
+    recovered: boolean,
+  ): Promise<void> {
+    {
       let publishedInteraction = false;
       for (const op of ops) {
         // Spam evaluation: post creates and long-form document writes.
@@ -410,8 +472,9 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           verifiedAt: new Date().toISOString(),
           source: envelope.source,
           ...(decision.reason === 'standard_site_document' ? { admission: 'standard_site' as const } : {}),
+          ...(recovered ? { recovered: true as const } : {}),
           commit: {
-            rev: body.rev,
+            rev,
             operation: op.action,
             collection: op.collection,
             rkey: op.rkey,
@@ -448,7 +511,6 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
         }
       }
     }
-    return true;
   }
 
   private async handleIdentity(envelope: AtFirehoseRawEnvelope, did: string | null): Promise<void> {
@@ -551,6 +613,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
       await this.publishFailure(envelope, 'sync_rebuild_failed', { reason: result.reason });
       return;
     }
+    await this.publishRecovered(envelope, did, result, { relevant: true, scope: 'author', reason: 'followed_or_local_external' });
   }
 
   // -------------------------------------------------------------------------

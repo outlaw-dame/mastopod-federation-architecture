@@ -22,6 +22,7 @@ import { RedisAtCrossSourceCommitDedupe } from "./AtCrossSourceCommitDedupe.js";
 import { AtIngressRuntime, type AtIngressRuntimeConfig, type AtIngressRuntimeLogger } from "./AtIngressRuntime.js";
 import { HttpAtIdentityResolver, type HttpAtIdentityResolverOptions } from "./HttpAtIdentityResolver.js";
 import { HttpAtSyncRebuilder, type HttpAtSyncRebuilderOptions } from "./HttpAtSyncRebuilder.js";
+import { AtIngressGapRecovery, type AtGapRecoveryRedis } from "./AtIngressGapRecovery.js";
 
 type AtIngressRedisClient =
   & CheckpointRedisClient
@@ -96,12 +97,16 @@ export function buildAtExternalFirehoseBootstrap(
   const decoder = new DefaultAtFirehoseDecoder();
   const checkpointStore = new RedisAtIngressCheckpointStore(options.redis);
   const cursorManager = new DefaultAtFirehoseCursorManager(options.redis, checkpointStore);
+  // Set once the verifier exists; a source reports an outdated cursor only
+  // after it is connected, which is after this function returns.
+  let gapRecovery: AtIngressGapRecovery | null = null;
   const firehoseConsumer = new DefaultAtFirehoseConsumer(
     decoder,
     cursorManager,
     options.eventPublisher,
     options.runtimeConfig.rawTopic,
     new RedisAtFirehoseSourceFence(options.redis),
+    (source) => gapRecovery?.trigger(source.url),
   );
   const classifier = new Phase55AEventClassifier(options.redis);
   const relevancePolicy = options.relevancePolicy ?? new AcceptAllAtIngressRelevancePolicy();
@@ -125,6 +130,14 @@ export function buildAtExternalFirehoseBootstrap(
     relevancePolicy,
     new RedisAtCrossSourceCommitDedupe(options.redis),
   );
+  const sweepRedis = options.redis as unknown as Partial<AtGapRecoveryRedis>;
+  if (typeof sweepRedis.scan === "function" && typeof sweepRedis.del === "function" && typeof sweepRedis.get === "function") {
+    gapRecovery = new AtIngressGapRecovery({
+      redis: sweepRedis as AtGapRecoveryRedis,
+      recoverRepo: (did, source) => verifier.recoverRepo(did, source),
+      ...(options.logger ? { logger: options.logger } : {}),
+    });
+  }
   const runtime = new AtIngressRuntime({
     config: options.runtimeConfig,
     firehoseConsumer,

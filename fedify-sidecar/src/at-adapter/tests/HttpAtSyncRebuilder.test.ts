@@ -28,7 +28,7 @@ describe("HttpAtSyncRebuilder", () => {
 
     const result = await rebuilder.rebuildRepo(DID, { source: "wss://relay.example/xrpc/com.atproto.sync.subscribeRepos" });
 
-    expect(result).toEqual({ success: true });
+    expect(result).toMatchObject({ success: true });
     const state = await repoRegistry.getRepoState(DID);
     // The stored root is the MST data root, which the next commit's prevData
     // is checked against; the commit's own CID is kept beside it.
@@ -37,6 +37,46 @@ describe("HttpAtSyncRebuilder", () => {
     const urls = fetchImpl.mock.calls.map((call) => String(call[0]));
     expect(urls.some((url) => url.includes("com.atproto.sync.getRepo"))).toBe(false);
     expect(urls).toContain(blocksUrl(fixture.commitCid));
+  });
+
+  it("brings in the records written since the head we had, from the PDS's diff", async () => {
+    const pair = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    const publicJwk = pair.publicKey.export({ format: "jwk" }) as Record<string, unknown>;
+    const kept = await blockOf({ $type: "app.bsky.feed.post", text: "seen before the gap", createdAt: "2026-12-05T10:00:00Z" });
+    const missed = await blockOf({ $type: "app.bsky.feed.post", text: "written during the gap", createdAt: "2026-12-05T11:00:00Z" });
+    const node = await blockOf({
+      l: null,
+      e: [
+        { p: 0, k: bytes("app.bsky.feed.post/3jzfcijpj2z2a"), v: kept.cid, t: null },
+        { p: 19, k: bytes("3jzfcijpj2z2b"), v: missed.cid, t: null },
+      ],
+    });
+    const unsigned = { did: DID, version: 3, data: node.cid, rev: "3jzfcijpj2z3c", prev: null };
+    const commit = await blockOf({ ...unsigned, sig: signLowS(dagCbor.encode(unsigned), pair.privateKey) });
+    // Only blocks written after the old head: the commit, the changed node, the new record.
+    const diff = await encodeCar(commit.cid, [commit, node, missed]);
+    const repoRegistry = new InMemoryAtprotoRepoRegistry();
+    await repoRegistry.register({
+      did: DID, rootCid: "bafyold", rev: "3jzfcijpj2z2a", commits: [], collections: [], totalRecords: 0, sizeBytes: 0,
+      status: "active", lastCommitAt: "", snapshotAt: "", createdAt: "", updatedAt: "",
+    } as any);
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === PLC) return jsonResponse(didDocument(publicJwk));
+      if (url === LATEST) return jsonResponse({ cid: commit.cid.toString(), rev: "3jzfcijpj2z3c" });
+      if (url === "https://pds.example.com/xrpc/com.atproto.sync.getRepo?did=did%3Aplc%3Aalice&since=3jzfcijpj2z2a") {
+        return bytesResponse(diff, "application/vnd.ipld.car");
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    const result = await makeRebuilder(fetchImpl, repoRegistry).rebuildRepo(DID);
+
+    expect(result).toMatchObject({ success: true, rev: "3jzfcijpj2z3c" });
+    expect(result.recovered).toEqual([
+      expect.objectContaining({ collection: "app.bsky.feed.post", rkey: "3jzfcijpj2z2b", record: expect.objectContaining({ text: "written during the gap" }) }),
+    ]);
+    expect((await repoRegistry.getRepoState(DID))?.rootCid).toBe(node.cid.toString());
   });
 
   it("refuses a commit block that doesn't hash to its CID or isn't signed by the DID's key", async () => {
@@ -69,7 +109,7 @@ describe("HttpAtSyncRebuilder", () => {
     });
     const repoRegistry = new InMemoryAtprotoRepoRegistry();
     const result = await makeRebuilder(fetchImpl, repoRegistry).rebuildRepo(DID);
-    expect(result).toEqual({ success: true });
+    expect(result).toMatchObject({ success: true });
     expect(plcReads).toBe(2);
   });
 
@@ -99,8 +139,8 @@ describe("HttpAtSyncRebuilder", () => {
 
     const [first, second] = await Promise.all([rebuilder.rebuildRepo(DID), rebuilder.rebuildRepo(DID)]);
 
-    expect(first).toEqual({ success: true });
-    expect(second).toEqual({ success: true });
+    expect(first).toMatchObject({ success: true });
+    expect(second).toMatchObject({ success: true });
     const latestFetches = fetchImpl.mock.calls.map((call) => String(call[0])).filter((url) => url === LATEST);
     expect(latestFetches).toHaveLength(1);
   });
@@ -135,7 +175,7 @@ describe("HttpAtSyncRebuilder", () => {
 
     const result = await makeRebuilder(fetchImpl, repoRegistry).rebuildRepo(DID);
 
-    expect(result).toEqual({ success: true });
+    expect(result).toMatchObject({ success: true });
     expect(repoRegistry.register).toHaveBeenCalledTimes(1);
     expect(repoRegistry.update).toHaveBeenCalledTimes(1);
     expect(storedState.commits[0]).toEqual(expect.objectContaining({ cid: fixture.commitCid, rootCid: fixture.dataCid }));
@@ -253,4 +293,13 @@ function bytesResponse(body: Uint8Array, contentType: string): Response {
     status: 200,
     headers: { "content-type": contentType, "content-length": body.byteLength.toString() },
   });
+}
+
+async function blockOf(value: unknown): Promise<{ cid: CID; bytes: Uint8Array }> {
+  const encoded = dagCbor.encode(value);
+  return { cid: CID.createV1(dagCbor.code, await sha256.digest(encoded)), bytes: encoded };
+}
+
+function bytes(text: string): Uint8Array {
+  return Uint8Array.from(Buffer.from(text, "ascii"));
 }
