@@ -30,6 +30,7 @@ import {
   AtVerifyFailedEvent,
 } from './AtIngressEvents.js';
 import { AtFirehoseDecoder, FirehoseDecodeError } from './AtFirehoseDecoder.js';
+import { metrics } from '../../metrics/index.js';
 import { AtIngressEventClassifier } from './AtIngressEventClassifier.js';
 import { AtIngressAuditPublisher } from './AtIngressAuditPublisher.js';
 import { EventPublisher } from '../../core-domain/events/CoreIdentityEvents.js';
@@ -176,6 +177,11 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
             ? decision
             : { relevant: false, scope: 'interaction', reason: 'classifier' };
         }
+        metrics.atIngressRelevanceDecisions.inc({
+          relevant: decision.relevant ? 'true' : 'false',
+          scope: decision.scope,
+          reason: decision.reason,
+        });
         if (!decision.relevant) {
           // Irrelevant DIDs are silently dropped, not logged as failures.
           await this.classifier.markProcessed(envelope.source, envelope.seq);

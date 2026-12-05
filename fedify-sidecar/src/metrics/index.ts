@@ -338,6 +338,13 @@ export const protocolBridgeProjectionOutcomes = new Counter({
   registers: [registry],
 });
 
+export const atIngressRelevanceDecisions = new Counter({
+  name: "fedify_at_ingress_relevance_decisions_total",
+  help: "External ATProto relay frames by relevance decision, before any CAR, signature or DID work",
+  labelNames: ["relevant", "scope", "reason"] as const,
+  registers: [registry],
+});
+
 export const apRelaySubscriptionAttempts = new Counter({
   name: "fedify_ap_relay_subscription_attempts_total",
   help: "AP relay subscription outcomes by relay and status",
@@ -598,6 +605,7 @@ export const metrics = {
 
   // AP relay
   apRelaySubscriptionAttempts,
+  atIngressRelevanceDecisions,
 
   // Origin reconciliation
   originReconciliationJobsTotal,

@@ -217,3 +217,142 @@ jobs:
           name: tier23-activitypub-relay
           path: artifacts/tier23-ap
           retention-days: 14
+
+  atproto-live-relay:
+    name: ATProto live relay (bsky.network) through Tier 2 into Tier 3
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      REDIS_URL: redis://127.0.0.1:16379
+      REDPANDA_BROKERS: 127.0.0.1:19092
+      OPENSEARCH_URL: http://127.0.0.1:19200
+      AUTHORITY_TOKEN: tier23-authority-token
+      ART: ${{ github.workspace }}/artifacts/tier23-at
+      TIER23_AT_WINDOW_MS: '180000'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: fedify-sidecar/package-lock.json
+      - name: Install sidecar dependencies
+        run: npm ci --prefix fedify-sidecar
+
+      - name: Start Valkey, Redpanda and OpenSearch
+        run: |
+          set -euo pipefail
+          mkdir -p "$ART"
+          docker run -d --name t23-redis -p 16379:6379 valkey/valkey:9.1.4-alpine
+          docker run -d --name t23-redpanda -p 19092:19092 redpandadata/redpanda:v25.1.4 \
+            redpanda start --overprovisioned --smp 1 --memory 1G --reserve-memory 0M --node-id 0 --check=false \
+              --kafka-addr external://0.0.0.0:19092 --advertise-kafka-addr external://127.0.0.1:19092
+          docker run -d --name t23-opensearch -p 19200:9200 -e discovery.type=single-node \
+            -e DISABLE_SECURITY_PLUGIN=true -e 'OPENSEARCH_JAVA_OPTS=-Xms768m -Xmx768m' \
+            --memory=1536m opensearchproject/opensearch:3.8.0
+          for i in $(seq 1 90); do
+            ok=true
+            docker exec t23-redis valkey-cli PING 2>/dev/null | grep -q PONG || ok=false
+            docker exec t23-redpanda rpk cluster info --brokers=127.0.0.1:19092 >/dev/null 2>&1 || ok=false
+            curl -fsS http://127.0.0.1:19200/_cluster/health 2>/dev/null | grep -qv '"status":"red"' || ok=false
+            $ok && break
+            sleep 2
+          done
+          $ok
+          docker exec t23-redpanda rpk cluster config set auto_create_topics_enabled true >/dev/null
+          for topic in at.firehose.raw.v1 at.ingress.v1 at.verify-failed.v1 at.commit.v1 at.identity.v1 at.account.v1 \
+                       ap.stream1.local-public.v1 ap.stream2.remote-public.v1 ap.firehose.v1 ap.tombstones.v1 ap.firehose.dlq.v1; do
+            docker exec t23-redpanda rpk topic create "$topic" --brokers=127.0.0.1:19092 >/dev/null
+          done
+
+      - name: Start the pod authority stand-in
+        working-directory: fedify-sidecar
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/t23-authority
+          MOCK_ACTIVITYPODS_HOST=127.0.0.1 MOCK_ACTIVITYPODS_PORT=8793 MOCK_ACTIVITYPODS_TOKEN="$AUTHORITY_TOKEN" \
+          MOCK_ACTIVITYPODS_LOCAL_DOMAIN=sidecar.test MOCK_ACTIVITYPODS_KEY_DIR=/tmp/t23-authority \
+            npm exec -- tsx src/interop/ap/MockActivityPodsAuthority.ts > "$ART/authority.log" 2>&1 &
+          for i in $(seq 1 60); do curl -fsS http://127.0.0.1:8793/health >/dev/null 2>&1 && break; sleep 1; done
+
+      - name: Write the sidecar launcher
+        run: |
+          cat > "$ART/run-sidecar.sh" <<'SH'
+          #!/usr/bin/env bash
+          # $1 = AT_INGRESS_RELEVANCE value ("" for the default policy), $2 = log file
+          cd "$GITHUB_WORKSPACE/fedify-sidecar"
+          export NODE_ENV=development PORT=18080 HOST=127.0.0.1 DOMAIN=sidecar.test
+          export ACTIVITYPODS_URL=http://127.0.0.1:8793 ACTIVITYPODS_TOKEN="$AUTHORITY_TOKEN"
+          export AT_SESSION_SECRET="tier23-ci-session-secret-$(printf '%040d' 0)"
+          export REDPANDA_ENFORCE_TOPIC_GOVERNANCE=false APDM_COMPLETION_MARKER_V2_CUTOVER=fresh
+          export SEARCH_BACKEND=opensearch OPENSEARCH_SSL_VERIFY=false ENABLE_OPENSEARCH_INDEXER=true
+          export SEARCH_INDEXER_DLQ_TOPIC=ap.firehose.dlq.v1
+          export ENABLE_XRPC_SERVER=true ENABLE_AT_EXTERNAL_FIREHOSE=true
+          export AT_EXTERNAL_FIREHOSE_SOURCES='relay|wss://bsky.network'
+          export ENABLE_AT_JETSTREAM=false ENABLE_FEDIFY_RUNTIME_INTEGRATION=false AP_RELAY_ACTOR_URLS=none
+          export ENABLE_INBOUND_WORKER=false ENABLE_OUTBOUND_WORKER=false ENABLE_OUTBOX_INTENT_WORKER=false
+          export ENABLE_MEDIA_ASSET_SYNC=false ENABLE_ACCOUNT_PROVISIONING=false ENABLE_ENTRYWAY=false
+          export ENABLE_MRF_ADMIN_API=false ENABLE_MODERATION_BRIDGE_API=false
+          if [ -n "$1" ]; then export AT_INGRESS_RELEVANCE="$1"; fi
+          exec npm run server:dev > "$2" 2>&1
+          SH
+          chmod +x "$ART/run-sidecar.sh"
+
+      - name: "Phase 1: verify everything from the live relay (AT_INGRESS_RELEVANCE=all)"
+        working-directory: fedify-sidecar
+        env:
+          TIER23_AT_PHASE: all
+          TIER23_AT_OUTPUT: ${{ github.workspace }}/artifacts/tier23-at/evidence-all.json
+        run: |
+          set -euo pipefail
+          setsid "$ART/run-sidecar.sh" all "$ART/sidecar-all.log" & echo $! > "$ART/sidecar.pid"
+          for i in $(seq 1 150); do
+            curl -fsS http://127.0.0.1:18080/ready >/dev/null 2>&1 && break
+            kill -0 "$(cat "$ART/sidecar.pid")" 2>/dev/null || { tail -100 "$ART/sidecar-all.log"; exit 1; }
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18080/ready
+          SIDECAR_PID="$(cat "$ART/sidecar.pid")" npm exec -- tsx scripts/tier23/measure-at-relay.ts
+          kill -TERM -- "-$(cat "$ART/sidecar.pid")" || true
+          sleep 5
+
+      - name: "Phase 2: default relevance policy with authors from phase 1 pinned"
+        working-directory: fedify-sidecar
+        env:
+          TIER23_AT_PHASE: default
+          TIER23_AT_OUTPUT: ${{ github.workspace }}/artifacts/tier23-at/evidence-default.json
+        run: |
+          set -euo pipefail
+          node -e 'const e=require(process.argv[1]);for(const d of e.pinnedAuthors.slice(0,25))console.log(d)' "$ART/evidence-all.json" > "$ART/pinned.txt"
+          while read -r did; do docker exec t23-redis valkey-cli SET "at:ingress:allowlist:did:$did" 1 >/dev/null; done < "$ART/pinned.txt"
+          echo "pinned $(wc -l < "$ART/pinned.txt") authors"
+          setsid "$ART/run-sidecar.sh" "" "$ART/sidecar-default.log" & echo $! > "$ART/sidecar.pid"
+          for i in $(seq 1 150); do
+            curl -fsS http://127.0.0.1:18080/ready >/dev/null 2>&1 && break
+            kill -0 "$(cat "$ART/sidecar.pid")" 2>/dev/null || { tail -100 "$ART/sidecar-default.log"; exit 1; }
+            sleep 1
+          done
+          SIDECAR_PID="$(cat "$ART/sidecar.pid")" npm exec -- tsx scripts/tier23/measure-at-relay.ts
+
+      - name: Diagnostics
+        if: always()
+        run: |
+          for f in "$ART"/sidecar-*.log; do
+            echo "::group::$f"
+            grep -i -E 'firehose|ingress|relevan|verif|search|error|warn' "$f" | tail -120 || true
+            echo "::endgroup::"
+          done
+          curl -s http://127.0.0.1:18080/metrics | grep -E '^fedify_at_ingress|firehose' | head -60 || true
+          for t in at.firehose.raw.v1 at.ingress.v1 at.verify-failed.v1; do
+            docker exec t23-redpanda rpk topic describe -p "$t" --brokers=127.0.0.1:19092 2>&1 | tail -3 || true
+          done
+          docker exec t23-redis valkey-cli INFO memory | grep -E 'used_memory_human|used_memory_peak_human' || true
+          docker exec t23-redis valkey-cli DBSIZE || true
+          for f in "$ART"/evidence-*.json; do echo "::group::$f"; node -e 'const e=require(process.argv[1]);console.log(JSON.stringify({summary:e.summary,assertions:e.assertions},null,2))' "$f"; echo "::endgroup::"; done
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tier23-atproto-live-relay
+          path: artifacts/tier23-at
+          retention-days: 14

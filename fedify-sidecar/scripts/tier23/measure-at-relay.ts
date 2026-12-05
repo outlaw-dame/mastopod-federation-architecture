@@ -1,0 +1,167 @@
+/**
+ * Tier 2+3 integration measurement, ATProto relay half.
+ *
+ * The sidecar is consuming a LIVE relay (wss://bsky.network) through the
+ * verified Sync intake. Over a fixed window this records, from where each
+ * thing actually lands:
+ *   - frames taken in (at.firehose.raw.v1), verified events out (at.ingress.v1),
+ *     verification failures (at.verify-failed.v1)  -- Redpanda offsets
+ *   - relevance decisions before any CAR/signature/DID work -- sidecar /metrics
+ *   - ATProto documents in the shared public-content-v1 index -- OpenSearch
+ *   - CPU seconds and RSS of the sidecar process tree -- /proc
+ * and writes JSON evidence. Assertions depend on TIER23_AT_PHASE.
+ */
+import { readFileSync, readdirSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { Kafka, logLevel } from "kafkajs";
+import { ensureRedpandaCompressionCodec } from "../../src/streams/kafka-compression.js";
+
+const phase = process.env["TIER23_AT_PHASE"] ?? "all";
+const windowMs = Number(process.env["TIER23_AT_WINDOW_MS"] ?? 180_000);
+const sidecarUrl = process.env["SIDECAR_URL"] ?? "http://127.0.0.1:18080";
+const sidecarPid = Number(process.env["SIDECAR_PID"] ?? 0);
+const brokers = (process.env["REDPANDA_BROKERS"] ?? "127.0.0.1:19092").split(",");
+const opensearchUrl = process.env["OPENSEARCH_URL"] ?? "http://127.0.0.1:19200";
+const index = process.env["SEARCH_INDEX"] ?? "public-content-v1";
+const outputPath = process.env["TIER23_AT_OUTPUT"] ?? `tier23-at-${phase}.json`;
+const topics = ["at.firehose.raw.v1", "at.ingress.v1", "at.verify-failed.v1"];
+
+ensureRedpandaCompressionCodec();
+
+const CLK_TCK = 100;
+function processTree(root: number): number[] {
+  const children = new Map<number, number[]>();
+  for (const entry of readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
+      const ppid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+      const list = children.get(ppid) ?? [];
+      list.push(Number(entry));
+      children.set(ppid, list);
+    } catch {
+      // process went away
+    }
+  }
+  const out: number[] = [];
+  const stack = [root];
+  while (stack.length) {
+    const pid = stack.pop()!;
+    out.push(pid);
+    stack.push(...(children.get(pid) ?? []));
+  }
+  return out;
+}
+function cpuAndRss(root: number): { cpuSeconds: number; rssMiB: number } {
+  if (!root) return { cpuSeconds: 0, rssMiB: 0 };
+  let ticks = 0;
+  let rssKiB = 0;
+  for (const pid of processTree(root)) {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      ticks += Number(fields[11]) + Number(fields[12]);
+      const status = readFileSync(`/proc/${pid}/status`, "utf8");
+      rssKiB += Number(/VmRSS:\s+(\d+)/.exec(status)?.[1] ?? 0);
+    } catch {
+      // ignore
+    }
+  }
+  return { cpuSeconds: ticks / CLK_TCK, rssMiB: Math.round(rssKiB / 1024) };
+}
+
+const kafka = new Kafka({ clientId: `tier23-at-${phase}`, brokers, logLevel: logLevel.NOTHING });
+const admin = kafka.admin();
+await admin.connect();
+async function offsets(): Promise<Record<string, number>> {
+  const out: Record<string, number> = {};
+  for (const topic of topics) {
+    try {
+      const parts = await admin.fetchTopicOffsets(topic);
+      out[topic] = parts.reduce((sum, p) => sum + Number(p.high), 0);
+    } catch {
+      out[topic] = -1;
+    }
+  }
+  return out;
+}
+async function relevanceMetrics(): Promise<Record<string, number>> {
+  const text = await fetch(`${sidecarUrl}/metrics`).then((r) => r.text()).catch(() => "");
+  const out: Record<string, number> = {};
+  for (const line of text.split("\n")) {
+    if (!line.startsWith("fedify_at_ingress_relevance_decisions_total{")) continue;
+    const [labels, value] = line.split(/\s+/);
+    out[labels!.slice(labels!.indexOf("{"))] = Number(value);
+  }
+  return out;
+}
+async function atDocs(): Promise<{ count: number; authors: string[] }> {
+  await fetch(`${opensearchUrl}/${index}/_refresh`, { method: "POST" }).catch(() => undefined);
+  const res = await fetch(`${opensearchUrl}/${index}/_search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      size: 200,
+      track_total_hits: true,
+      _source: ["author.did", "at.did"],
+      query: { term: { protocolPresence: "at" } },
+    }),
+  }).then((r) => r.json()).catch(() => null) as any;
+  const hits = res?.hits?.hits ?? [];
+  const authors = [...new Set(hits.map((h: any) => h._source?.at?.did ?? h._source?.author?.did).filter(Boolean))] as string[];
+  return { count: res?.hits?.total?.value ?? 0, authors };
+}
+
+const before = { offsets: await offsets(), relevance: await relevanceMetrics(), proc: cpuAndRss(sidecarPid), docs: await atDocs() };
+const begin = Date.now();
+const samples: Array<Record<string, unknown>> = [];
+while (Date.now() - begin < windowMs) {
+  await new Promise((r) => setTimeout(r, 30_000));
+  const o = await offsets();
+  samples.push({ t: Math.round((Date.now() - begin) / 1000), offsets: o, proc: cpuAndRss(sidecarPid) });
+  console.log(JSON.stringify(samples[samples.length - 1]));
+}
+const after = { offsets: await offsets(), relevance: await relevanceMetrics(), proc: cpuAndRss(sidecarPid), docs: await atDocs() };
+await admin.disconnect();
+
+const seconds = (Date.now() - begin) / 1000;
+const delta = (topic: string) => (after.offsets[topic] ?? 0) - (before.offsets[topic] ?? 0);
+const relevantTotal = Object.entries(after.relevance).filter(([k]) => k.includes('relevant="true"')).reduce((s, [, v]) => s + v, 0);
+const irrelevantTotal = Object.entries(after.relevance).filter(([k]) => k.includes('relevant="false"')).reduce((s, [, v]) => s + v, 0);
+const summary = {
+  phase,
+  windowSeconds: Math.round(seconds),
+  framesIn: delta("at.firehose.raw.v1"),
+  framesInPerSecond: +(delta("at.firehose.raw.v1") / seconds).toFixed(1),
+  verifiedEventsOut: delta("at.ingress.v1"),
+  verifyFailures: delta("at.verify-failed.v1"),
+  relevanceDecisionsSinceStart: after.relevance,
+  relevantSinceStart: relevantTotal,
+  skippedSinceStart: irrelevantTotal,
+  atDocsIndexedNow: after.docs.count,
+  atDocsIndexedInWindow: after.docs.count - before.docs.count,
+  sidecarCpuSecondsInWindow: +(after.proc.cpuSeconds - before.proc.cpuSeconds).toFixed(1),
+  sidecarCpuCoresAverage: +((after.proc.cpuSeconds - before.proc.cpuSeconds) / seconds).toFixed(2),
+  sidecarRssMiB: after.proc.rssMiB,
+};
+
+const assertions: Record<string, boolean> = {
+  "live relay frames reached Tier 2 (at.firehose.raw.v1)": summary.framesIn > 0,
+};
+if (phase === "all") {
+  assertions["verified events published to at.ingress.v1"] = summary.verifiedEventsOut > 0;
+  assertions["verified ATProto posts searchable in public-content-v1"] = after.docs.count > 0;
+  assertions["verification failures under 5% of verified events"] =
+    summary.verifyFailures <= Math.max(5, summary.verifiedEventsOut * 0.05);
+} else {
+  assertions["unrelated repos skipped before verification"] = irrelevantTotal > 0;
+  assertions["only pinned/followed or local-interaction repos admitted"] = Object.keys(after.relevance)
+    .filter((k) => k.includes('relevant="true"'))
+    .every((k) => /followed_or_local_external|references_local_account|interacting_repo_state|delete_from_interacting_repo/.test(k));
+  assertions["most frames skipped (>90%)"] = irrelevantTotal > 9 * relevantTotal;
+}
+
+const evidence = { version: 1, summary, before, after, samples, pinnedAuthors: after.docs.authors.slice(0, 50), assertions, ok: Object.values(assertions).every(Boolean) };
+await writeFile(outputPath, `${JSON.stringify(evidence, null, 2)}\n`);
+console.log(JSON.stringify({ ok: evidence.ok, summary, assertions }, null, 2));
+process.exit(evidence.ok ? 0 : 1);
