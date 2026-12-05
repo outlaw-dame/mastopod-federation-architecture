@@ -123,7 +123,8 @@ export function createSafeLookup(resolve: Resolver = defaultResolve) {
 }
 
 let sharedDispatcher: Agent | null = null;
-function publicDispatcher(): Agent {
+/** The shared connection pool whose sockets only reach public addresses. */
+export function publicDispatcher(): Agent {
   sharedDispatcher ??= new Agent({
     connect: { lookup: createSafeLookup() as never, timeout: 4_000 },
     connections: 32,
