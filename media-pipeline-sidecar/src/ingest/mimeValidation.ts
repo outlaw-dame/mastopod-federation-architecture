@@ -37,6 +37,19 @@ const MIME_ALIASES: Record<string, string> = {
   'audio/mp3': 'audio/mpeg'
 };
 
+// One container, either kind: an MP4 or WebM signature says nothing about
+// whether the file holds video. A sender may call an audio-only MP4 audio/mp4
+// while its signature reads video/mp4 (and the other way round); the
+// processing worker probes the streams and decides.
+const SHARED_CONTAINERS: ReadonlyArray<ReadonlySet<string>> = [
+  new Set(['audio/mp4', 'video/mp4']),
+  new Set(['audio/webm', 'video/webm'])
+];
+
+function sameContainer(a: string, b: string): boolean {
+  return SHARED_CONTAINERS.some((pair) => pair.has(a) && pair.has(b));
+}
+
 export interface ValidatedMedia {
   kind: 'image' | 'video' | 'audio';
   mimeType: string;
@@ -72,7 +85,7 @@ export async function validateMediaPayload(params: {
 
   if (declaredMime && detectedMime && declaredMime !== detectedMime) {
     const sameFamily = declaredMime.split('/')[0] === detectedMime.split('/')[0];
-    if (!sameFamily) {
+    if (!sameFamily && !sameContainer(declaredMime, detectedMime)) {
       throw new Error(`Declared media type ${declaredMime} does not match detected media type ${detectedMime}`);
     }
   }

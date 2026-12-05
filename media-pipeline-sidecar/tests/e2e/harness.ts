@@ -33,6 +33,8 @@ export interface FixtureState {
   remoteFiles: Map<string, FixtureFile>;
   remoteHits: Map<string, number>;
   bulkRequests: string[];
+  /** Newest version indexed per asset: the stub keeps writes as OpenSearch's external_gte does. */
+  indexVersions: Map<string, number>;
   purgeRequests: unknown[];
   openSearchStatus: number;
 }
@@ -102,7 +104,20 @@ function startFixtureServer(state: FixtureState): Promise<{ server: Server; port
         response.writeHead(state.openSearchStatus, { 'content-type': 'application/json' }).end('{"error":"unavailable"}');
         return;
       }
-      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ errors: false, items: [] }));
+      const lines = body.toString('utf-8').trim().split('\n');
+      const items: Array<{ index: { _id: string; status: number; error?: { reason: string } } }> = [];
+      for (let i = 0; i < lines.length; i += 2) {
+        const action = (JSON.parse(lines[i]!) as { index: { _id: string; version?: number } }).index;
+        const current = state.indexVersions.get(action._id);
+        const version = action.version ?? (current ?? 0) + 1;
+        if (current !== undefined && action.version !== undefined && version < current) {
+          items.push({ index: { _id: action._id, status: 409, error: { reason: 'version conflict' } } });
+        } else {
+          state.indexVersions.set(action._id, version);
+          items.push({ index: { _id: action._id, status: 201 } });
+        }
+      }
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ errors: items.some((item) => item.index.error), items }));
       return;
     }
     if (request.method === 'POST' && url.pathname === '/cdn/purge') {
@@ -200,6 +215,7 @@ export async function startPipeline(extraEnv: NodeJS.ProcessEnv = {}): Promise<P
     remoteFiles: new Map(),
     remoteHits: new Map(),
     bulkRequests: [],
+    indexVersions: new Map(),
     purgeRequests: [],
     openSearchStatus: 200
   };

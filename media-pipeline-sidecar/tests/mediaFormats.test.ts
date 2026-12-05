@@ -18,6 +18,10 @@ import { processImage } from '../src/processing/image.ts';
 import { validateMediaPayload } from '../src/ingest/mimeValidation.ts';
 import { probeMediaStreams, processAudioFile } from '../src/processing/audio.ts';
 import { INDEX_RETRY_KEY, indexOrDefer, retryDeferredIndexing, type IndexRetryStore } from '../src/indexing/deferredIndexing.ts';
+import { indexMediaAssets, type MediaAssetIndexRequest } from '../src/indexing/openSearchMediaIndexer.ts';
+import { config } from '../src/config/config.ts';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import type { CanonicalAsset } from '../src/contracts/CanonicalAsset.ts';
 
 const run = promisify(execFile);
@@ -221,27 +225,54 @@ test('an MP4 holding only audio is told apart from a video', async () => {
   try {
     const file = path.join(dir, 'a.mp4');
     await run(FFMPEG, ['-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'sine', '-t', '0.5', '-c:a', 'aac', file]);
-    assert.equal((await validateMediaPayload({ buffer: await readFile(file) })).kind, 'video', 'by its bytes alone');
+    const buffer = await readFile(file);
+    assert.equal((await validateMediaPayload({ buffer })).kind, 'video', 'by its bytes alone');
+    // Served as audio (fetchWorker and the pod pass the response's type):
+    // the container is shared, so the bytes pass and the probe decides.
+    for (const declaredMimeType of ['audio/mp4', 'audio/x-m4a', 'audio/mp4; codecs="mp4a.40.2"']) {
+      assert.equal((await validateMediaPayload({ buffer, declaredMimeType })).mimeType, 'video/mp4', declaredMimeType);
+    }
+    for (const declaredMimeType of ['audio/mpeg', 'image/png']) {
+      await assert.rejects(validateMediaPayload({ buffer, declaredMimeType }), /does not match/, declaredMimeType);
+    }
     const streams = await probeMediaStreams(file);
     assert.deepEqual([streams.hasVideo, streams.hasAudio], [false, true]);
+
+    const webm = path.join(dir, 'a.webm');
+    await run(FFMPEG, ['-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'sine', '-t', '0.5', '-c:a', 'libopus', webm]);
+    const webmBytes = await readFile(webm);
+    assert.equal((await validateMediaPayload({ buffer: webmBytes, declaredMimeType: 'audio/webm' })).mimeType, 'video/webm');
+    assert.deepEqual(Object.values(await probeMediaStreams(webm)).slice(0, 2), [false, true]);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-function memoryStore(): IndexRetryStore & { data: Map<string, string> } {
+/** The retry queue's rules, in memory (the Redis version runs the same rules as Lua; tested end to end). */
+function memoryStore(clock = { now: 1000 }): IndexRetryStore & { data: Map<string, string> } {
   const data = new Map<string, string>();
+  const versionOf = (raw: string | undefined) => {
+    if (raw === undefined) return undefined;
+    try {
+      const parsed = JSON.parse(raw);
+      return typeof parsed?.version === 'number' ? parsed.version : 0;
+    } catch {
+      return 0;
+    }
+  };
   return {
     data,
-    async hSet(_key, field, value) { data.set(field, value); return 1; },
-    async hDel(_key, fields) { let n = 0; for (const f of [fields].flat()) n += data.delete(f) ? 1 : 0; return n; },
-    async hScan(_key, _cursor, options) {
-      return { cursor: 0, tuples: [...data].slice(0, options?.COUNT ?? 10).map(([field, value]) => ({ field, value })) };
+    async version() { clock.now += 1; return clock.now; },
+    async defer(id, value, version) { const current = versionOf(data.get(id)); if (current === undefined || current <= version) data.set(id, value); },
+    async settle(id, version) { const current = versionOf(data.get(id)); if (current !== undefined && current <= version) data.delete(id); },
+    async scan(_cursor, count) {
+      return { cursor: 0, tuples: [...data].slice(0, count).map(([field, value]) => ({ field, value })) };
     }
   };
 }
 
 const asset = (id: string, visibility: 'public' | 'private' = 'public') => ({ assetId: id, sha256: id, visibility, variants: {} }) as unknown as CanonicalAsset;
+const signal = (label: string) => ({ source: 's', labels: [label] }) as never;
 
 test('deferred indexing follows the scan cursor past empty pages', async () => {
   const data = new Map([['late', '[]']]);
@@ -251,24 +282,25 @@ test('deferred indexing follows the scan cursor past empty pages', async () => {
   ];
   const cursors: number[] = [];
   const store: IndexRetryStore = {
-    async hSet() { return 1; },
-    async hDel(_key, fields) { for (const f of [fields].flat()) data.delete(f); return 1; },
-    async hScan(_key, cursor) { cursors.push(cursor); return pages[cursors.length - 1] ?? { cursor: 0, tuples: [] }; }
+    async version() { return 1; },
+    async defer() {},
+    async settle(id) { data.delete(id); },
+    async scan(cursor) { cursors.push(cursor); return pages[cursors.length - 1] ?? { cursor: 0, tuples: [] }; }
   };
   const indexed: string[] = [];
   const count = await retryDeferredIndexing(store, async (id) => asset(id), async (items) => {
-    indexed.push(...items.map((item) => item.asset.assetId));
+    indexed.push(...items.map((item) => `${item.asset.assetId}@${item.version}`));
   });
   assert.deepEqual(cursors, [0, 7]);
   assert.equal(count, 1);
-  assert.deepEqual(indexed, ['late']);
+  assert.deepEqual(indexed, ['late@0'], 'an entry from before versions counts as the oldest');
   assert.equal(data.size, 0);
 });
 
 test('search indexing that fails is kept and retried, never failing the upload', async () => {
   const store = memoryStore();
   const failing = async () => { throw new Error('opensearch down'); };
-  const result = await indexOrDefer(store, [{ asset: asset('a'), signals: [{ source: 's', labels: ['x'] } as never] }, { asset: asset('b'), signals: [] }], failing);
+  const result = await indexOrDefer(store, [{ asset: asset('a'), signals: [signal('x')] }, { asset: asset('b'), signals: [] }], failing);
   assert.equal(result, 'deferred');
   assert.deepEqual([...store.data.keys()], ['a', 'b']);
   assert.equal(INDEX_RETRY_KEY, 'media:index:retry');
@@ -279,12 +311,90 @@ test('search indexing that fails is kept and retried, never failing the upload',
   const indexed: string[] = [];
   const records: Record<string, CanonicalAsset | null> = { a: asset('a'), b: asset('b', 'private') };
   const count = await retryDeferredIndexing(store, async (id) => records[id] ?? null, async (items) => {
-    indexed.push(...items.map((item) => `${item.asset.assetId}:${item.signals.length}`));
+    indexed.push(...items.map((item) => `${item.asset.assetId}:${item.signals.length}@${item.version}`));
   });
   assert.equal(count, 1);
-  assert.deepEqual(indexed, ['a:1'], 'labels kept; private or deleted assets are never indexed');
+  assert.deepEqual(indexed, ['a:1@1001'], 'labels and their version kept; private or deleted assets are never indexed');
   assert.equal(store.data.size, 0);
   assert.equal(await indexOrDefer(store, [], failing), 'none');
+});
+
+test('labels indexed fresh after an outage are never replaced by the older deferred ones', async () => {
+  const store = memoryStore();
+  // The index keeps the newest version per asset, as OpenSearch does with external_gte.
+  const index = new Map<string, { labels: string[]; version: number }>();
+  const opensearch = async (items: MediaAssetIndexRequest[]) => {
+    for (const item of items) {
+      const current = index.get(item.asset.assetId);
+      if (!current || (item.version ?? 0) >= current.version) {
+        index.set(item.asset.assetId, { labels: item.signals.flatMap((s) => s.labels), version: item.version ?? 0 });
+      }
+    }
+  };
+  const down = async () => { throw new Error('opensearch down'); };
+
+  await indexOrDefer(store, [{ asset: asset('a'), signals: [signal('old')] }], down);
+  assert.equal(store.data.size, 1);
+
+  // Same bytes again after recovery: indexed fresh, and the old entry goes.
+  assert.equal(await indexOrDefer(store, [{ asset: asset('a'), signals: [signal('new')] }], opensearch), 'indexed');
+  assert.equal(store.data.size, 0, 'superseded entry removed');
+  assert.equal(await retryDeferredIndexing(store, async (id) => asset(id), opensearch), 0);
+  assert.deepEqual(index.get('a')?.labels, ['new']);
+
+  // A retry already running when the fresh write lands: it still carries the
+  // old version, so the index refuses it whichever arrives last.
+  await indexOrDefer(store, [{ asset: asset('b'), signals: [signal('old')] }], down);
+  await retryDeferredIndexing(store, async (id) => asset(id), async (items) => {
+    await indexOrDefer(store, [{ asset: asset('b'), signals: [signal('new')] }], opensearch);
+    await opensearch(items);
+  });
+  assert.deepEqual(index.get('b')?.labels, ['new']);
+  assert.equal(store.data.size, 0);
+
+  // A newer deferral made while a retry runs is kept for the next retry.
+  await indexOrDefer(store, [{ asset: asset('c'), signals: [signal('old')] }], down);
+  await retryDeferredIndexing(store, async (id) => asset(id), async (items) => {
+    await indexOrDefer(store, [{ asset: asset('c'), signals: [signal('newer')] }], down);
+    await opensearch(items);
+  });
+  assert.equal(store.data.size, 1, 'the newer entry waits');
+  await retryDeferredIndexing(store, async (id) => asset(id), opensearch);
+  assert.deepEqual(index.get('c')?.labels, ['newer']);
+  assert.equal(store.data.size, 0);
+});
+
+test('the indexer sends versions and treats a refused older write as done, other refusals as failures', async () => {
+  const bodies: string[] = [];
+  let reply: unknown = { errors: false, items: [] };
+  const server = createServer((request, response) => {
+    let body = '';
+    request.on('data', (chunk) => { body += chunk; });
+    request.on('end', () => {
+      bodies.push(body);
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(reply));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const previous = config.opensearchUrl;
+  config.opensearchUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    await indexMediaAssets([{ asset: asset('a'), signals: [], version: 42 }, { asset: asset('b'), signals: [] }]);
+    const actions = bodies[0]!.trim().split('\n').filter((_, i) => i % 2 === 0).map((line) => JSON.parse(line).index);
+    assert.deepEqual(actions, [
+      { _index: 'media-assets', _id: 'a', version: 42, version_type: 'external_gte' },
+      { _index: 'media-assets', _id: 'b' }
+    ]);
+
+    reply = { errors: true, items: [{ index: { _id: 'a', status: 409, error: { reason: 'version conflict' } } }] };
+    await indexMediaAssets([{ asset: asset('a'), signals: [], version: 1 }]);
+
+    reply = { errors: true, items: [{ index: { _id: 'a', status: 400, error: { reason: 'mapper_parsing_exception' } } }] };
+    await assert.rejects(indexMediaAssets([{ asset: asset('a'), signals: [], version: 1 }]), /a:400/);
+  } finally {
+    config.opensearchUrl = previous;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });
 
 test('the end-to-end test only flushes a loopback database other than 0', async () => {

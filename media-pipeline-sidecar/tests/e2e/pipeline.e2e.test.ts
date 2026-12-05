@@ -20,6 +20,7 @@ import { makeFixtures, probeTags, type MediaFixtures } from './fixtures.ts';
 import { SECRETS, startPipeline, waitFor, type PipelineHarness } from './harness.ts';
 import { alignedExpiry, signPrivateMediaUrl } from '../../src/storage/mediaSigning.ts';
 import { remoteSourceId } from '../../src/remote/remoteMediaCache.ts';
+import { INDEX_RETRY_KEY, redisIndexRetryStore } from '../../src/indexing/deferredIndexing.ts';
 
 interface Asset {
   assetId: string;
@@ -457,6 +458,26 @@ describe('when parts of the pipeline are down', { timeout: 300_000 }, () => {
     await waitFor('deferred indexing', async () =>
       pipeline.state.bulkRequests.slice(indexedAt).some((request) => request.includes(asset.sha256))
       && !(await pipeline.redis.hExists('media:index:retry', asset.sha256)), 30_000);
+    const retried = pipeline.state.bulkRequests.slice(indexedAt).find((request) => request.includes(asset.sha256))!;
+    assert.match(retried, /"version_type":"external_gte"/, 'the retry carries the version of its labels');
+  });
+
+  it('keeps the newest deferred labels: older ones never replace or remove them (Lua on this server)', async () => {
+    const store = redisIndexRetryStore(pipeline.redis);
+    const id = `e2e-version-${Date.now()}`;
+    const entry = (label: string, version: number) => JSON.stringify({ signals: [{ source: 's', labels: [label] }], version });
+    const first = await store.version();
+    assert.ok((await store.version()) > first, 'server clock moves on');
+    await store.defer(id, entry('newer', 200), 200);
+    await store.defer(id, entry('older', 100), 100);
+    assert.match((await pipeline.redis.hGet(INDEX_RETRY_KEY, id))!, /newer/);
+    await store.settle(id, 150);
+    assert.ok(await pipeline.redis.hExists(INDEX_RETRY_KEY, id), 'an older write does not remove a newer entry');
+    await store.settle(id, 200);
+    assert.equal(await pipeline.redis.hExists(INDEX_RETRY_KEY, id), false);
+    await pipeline.redis.hSet(INDEX_RETRY_KEY, id, '[]'); // written before versions existed
+    await store.settle(id, 1);
+    assert.equal(await pipeline.redis.hExists(INDEX_RETRY_KEY, id), false);
   });
 
   it('answers the pod with 503 rather than hanging when a remote host is slow or gone', async () => {

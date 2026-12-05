@@ -2,7 +2,7 @@ import { MediaEvents } from '../contracts/MediaEvents';
 import { MediaStreams } from '../contracts/MediaStreams';
 import { CanonicalAsset } from '../contracts/CanonicalAsset';
 import type { MediaAssetIndexRequest } from '../indexing/openSearchMediaIndexer';
-import { indexOrDefer, startDeferredIndexing, type IndexRetryStore } from '../indexing/deferredIndexing';
+import { indexOrDefer, redisIndexRetryStore, startDeferredIndexing } from '../indexing/deferredIndexing';
 import { initRedis, redis } from '../queue/redisClient';
 import { config } from '../config/config';
 import { parseSafetySignals } from '../adapters/safetySignals';
@@ -15,7 +15,8 @@ import { projectToActivityPubMedia } from '../projection/activitypubMedia';
 import { isRemoteOwner, remoteMediaCache, removeRemoteAssetIfUnowned } from '../remote/remoteMediaProxy';
 
 await initRedis();
-startDeferredIndexing(redis as unknown as IndexRetryStore, loadAsset, config.mediaIndexRetryIntervalMs);
+const indexRetryStore = redisIndexRetryStore(redis);
+startDeferredIndexing(indexRetryStore, loadAsset, config.mediaIndexRetryIntervalMs);
 
 /**
  * MEDIA PIPELINE RULE:
@@ -59,7 +60,7 @@ runSecureWorker({
     }
 
     // Search is indexed after the records are saved, and never fails them.
-    await indexOrDefer(redis as unknown as IndexRetryStore, publicOnly(persisted));
+    await indexOrDefer(indexRetryStore, publicOnly(persisted));
 
     return {
       handledMessageIds,
@@ -85,7 +86,7 @@ async function persistAndPublish(messages: Array<Record<string, string>>): Promi
     persisted.push({ asset: persistedAsset, signals: built.signals });
   }
 
-  await indexOrDefer(redis as unknown as IndexRetryStore, publicOnly(persisted));
+  await indexOrDefer(indexRetryStore, publicOnly(persisted));
 }
 
 /** Remote media: map the source URL to the asset so views can be served and counted. */
