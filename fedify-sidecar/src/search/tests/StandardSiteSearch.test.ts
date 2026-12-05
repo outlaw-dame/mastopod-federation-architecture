@@ -325,6 +325,16 @@ describe('long-form formats from before standard.site', () => {
     expect(await second.osClient.get(id('pub.leaflet.document'))).toBeNull();
   });
 
+  it('removes an old Leaflet document that goes back to being a draft', async () => {
+    const { osClient, projector } = pipeline();
+    await projector.onAtIngressEvent(commit('update', 'pub.leaflet.document', '3mdocdocdocdo', oldLeaflet('Was published')));
+    expect(await osClient.get(id('pub.leaflet.document'))).not.toBeNull();
+    const draft: Record<string, unknown> = { ...oldLeaflet('Draft again') };
+    delete draft['publishedAt'];
+    await projector.onAtIngressEvent(commit('update', 'pub.leaflet.document', '3mdocdocdocdo', draft));
+    expect(await osClient.get(id('pub.leaflet.document'))).toBeNull();
+  });
+
   it('honours an old Leaflet publication that opted out of discovery', async () => {
     const { osClient, projector } = pipeline();
     await projector.onAtIngressEvent(commit('create', 'pub.leaflet.publication', '3mpubpubpubpu', {

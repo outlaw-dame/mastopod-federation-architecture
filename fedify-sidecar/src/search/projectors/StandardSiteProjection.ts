@@ -302,9 +302,11 @@ export function readLegacyLongForm(
 
   if (collection === LEAFLET_DOCUMENT) {
     const title = clean(r['title'], MAX_TITLE_CHARS);
-    // Leaflet itself drops documents without a publish date (drafts).
+    if (!title) return null;
+    // Leaflet treats a document without a publish date as a draft: kept out,
+    // and removed if it was indexed before it went back to being one.
     const publishedAt = date(r['publishedAt']);
-    if (!title || !publishedAt) return null;
+    if (!publishedAt) return { kind: 'hidden' };
     const summary = clean(r['description'], MAX_SUMMARY_CHARS);
     const tags = readTags(r['tags']);
     const publication = typeof r['publication'] === 'string' && r['publication'].length <= 2600 &&
