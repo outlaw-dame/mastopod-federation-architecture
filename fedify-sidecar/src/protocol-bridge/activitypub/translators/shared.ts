@@ -21,6 +21,7 @@ import type { TranslationContext } from "../../ports/ProtocolBridgePorts.js";
 import { htmlToCanonicalBlocks } from "../../text/HtmlToCanonicalBlocks.js";
 import { normalizeHashtag } from "../../../utils/hashtags.js";
 import { fetchOpenGraph } from "../../../utils/opengraph.js";
+import { cleanText } from "../../../utils/textSanitize.js";
 import { collectApCustomEmojis } from "../../../utils/apCustomEmojis.js";
 
 const actorSchema = z.union([
@@ -638,8 +639,7 @@ function normalizePreviewText(value: string | null | undefined): string | null {
     return null;
   }
 
-  const normalized = value.trim();
-  return normalized.length > 0 ? normalized.slice(0, 1000) : null;
+  return cleanText(value, 1000) ?? null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1041,14 +1041,16 @@ function toAttachment(rawAttachment: unknown, fallbackId: string): CanonicalAtta
     ipfsCid: asString(attachment["cid"]) ?? urlCid ?? null,
     sha256: normalizeSha256Hex(asString(attachment["sha256"]))
       ?? sha256HexFromDigestMultibase(asString(attachment["digestMultibase"])),
-    alt: asString(attachment["name"]) ?? asString(attachment["summary"]) ?? null,
+    alt: cleanText(attachment["name"], MAX_ALT_TEXT, { multiline: true })
+      ?? cleanText(attachment["summary"], MAX_ALT_TEXT, { multiline: true })
+      ?? null,
     byteSize: asAttachmentByteSize(attachment),
-    width: asOptionalNumber(attachment["width"]),
-    height: asOptionalNumber(attachment["height"]),
-    duration: asOptionalScalar(attachment["duration"]),
+    width: asDimension(attachment["width"]),
+    height: asDimension(attachment["height"]),
+    duration: asDuration(attachment["duration"]),
     digestMultibase: asString(attachment["digestMultibase"]) ?? sha256HexToDigestMultibase(asString(attachment["sha256"])),
     focalPoint: asFocalPoint(attachment["focalPoint"]),
-    blurhash: asString(attachment["blurhash"]) ?? asString(attachment["blurHash"]) ?? null,
+    blurhash: asBlurhash(attachment["blurhash"]) ?? asBlurhash(attachment["blurHash"]),
   };
 }
 
@@ -1216,22 +1218,44 @@ function asOptionalNumber(value: unknown): number | null {
 }
 
 function asAttachmentByteSize(value: Record<string, unknown>): number | null {
-  return asOptionalNumber(value["size"]) ?? asOptionalNumber(value["byteSize"]);
+  const size = asOptionalNumber(value["size"]) ?? asOptionalNumber(value["byteSize"]);
+  return size != null && Number.isSafeInteger(size) && size >= 0 ? size : null;
 }
 
-function asOptionalScalar(value: unknown): string | number | null {
-  if (typeof value === "string" && value.trim().length > 0) {
-    return value;
-  }
+// Values from other servers are passed on to the other protocol and to
+// clients, which size boxes and decode placeholders with them, so each is
+// kept only when it is what it claims to be.
+const MAX_ALT_TEXT = 1500; // Mastodon's limit
+const MAX_DIMENSION = 20_000;
+// BlurHash's base-83 alphabet; 1x1 components is 6 characters, 9x9 is 166.
+const BLURHASH_RE = /^[0-9A-Za-z#$%*+,\-.:;=?@[\]^_{|}~]{6,166}$/;
+const XSD_DURATION_RE = /^P(?!$)(\d+Y)?(\d+M)?(\d+W)?(\d+D)?(T(?=\d)(\d+H)?(\d+M)?(\d+(\.\d+)?S)?)?$/;
 
-  return asOptionalNumber(value);
+function asDimension(value: unknown): number | null {
+  const number = typeof value === "string" && /^\d{1,5}$/.test(value) ? Number(value) : value;
+  return typeof number === "number" && Number.isInteger(number) && number > 0 && number <= MAX_DIMENSION
+    ? number
+    : null;
+}
+
+function asDuration(value: unknown): string | number | null {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed.length <= 40 && XSD_DURATION_RE.test(trimmed) ? trimmed : null;
+  }
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function asBlurhash(value: unknown): string | null {
+  return typeof value === "string" && BLURHASH_RE.test(value) ? value : null;
 }
 
 function asFocalPoint(value: unknown): [number, number] | null {
+  // Mastodon's focal point: each coordinate from -1 to 1.
+  const point = (x: number | null, y: number | null): [number, number] | null =>
+    x != null && y != null && Math.abs(x) <= 1 && Math.abs(y) <= 1 ? [x, y] : null;
   if (Array.isArray(value) && value.length >= 2) {
-    const x = asOptionalNumber(value[0]);
-    const y = asOptionalNumber(value[1]);
-    return x != null && y != null ? [x, y] : null;
+    return point(asOptionalNumber(value[0]), asOptionalNumber(value[1]));
   }
 
   const object = asObject(value);
@@ -1239,9 +1263,7 @@ function asFocalPoint(value: unknown): [number, number] | null {
     return null;
   }
 
-  const x = asOptionalNumber(object["x"]);
-  const y = asOptionalNumber(object["y"]);
-  return x != null && y != null ? [x, y] : null;
+  return point(asOptionalNumber(object["x"]), asOptionalNumber(object["y"]));
 }
 
 
