@@ -334,12 +334,77 @@ describe("RemoteFetchService hardening", () => {
     expect((note as { body: { replies: { first: { items: unknown[] } } } }).body.replies.first.items).toEqual([`${base}/notes/r2`]);
   });
 
-  it("refuses ActivityStreams content as RDF text, since its authors can only be screened as JSON", async () => {
-    routes.set("/note.ttl", (_req, res) => {
+  it("screens the authors, actors and items named in Turtle and other RDF text", async () => {
+    const suspended = `${base}/users/mallory`;
+    const { svc } = service({ subjectPolicy: async ({ actorUri }) => (actorUri === suspended ? "reject" : "accept") });
+    const turtle = (path: string, body: string, type = "text/turtle") =>
+      routes.set(path, (_req, res) => {
+        res.setHeader("content-type", type);
+        res.end(body);
+      });
+    const AS = "@prefix as: <https://www.w3.org/ns/activitystreams#> .\n";
+    turtle("/ttl/note", `${AS}<#it> a as:Note ; as:attributedTo <${suspended}> .`);
+    expect(await svc.fetch({ url: `${base}/ttl/note`, accept: "text/turtle" })).toEqual({ ok: false, status: 403, reason: "policy" });
+    // Another prefix, or none at all, makes no difference.
+    turtle("/ttl/prefix", `@prefix x: <http://www.w3.org/ns/activitystreams#> .\n<#a> x:actor <${suspended}> .`);
+    expect(await svc.fetch({ url: `${base}/ttl/prefix`, accept: "text/turtle" })).toEqual({ ok: false, status: 403, reason: "policy" });
+    turtle("/nt/actor", `<${suspended}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/ns/activitystreams#Person> .\n`, "application/n-triples");
+    expect(await svc.fetch({ url: `${base}/nt/actor`, accept: "application/n-triples" })).toEqual({ ok: false, status: 403, reason: "policy" });
+    // A collection naming a blocked account's post among its ordered items: the whole document goes.
+    turtle("/ttl/outbox", `${AS}<#page> as:orderedItems ( <${base}/notes/ok> <${suspended}> ) .`);
+    expect(await svc.fetch({ url: `${base}/ttl/outbox`, accept: "text/turtle" })).toEqual({ ok: false, status: 403, reason: "policy" });
+    turtle("/ttl/items", `${AS}<#c> as:items <${suspended}> , <${base}/notes/ok> .`);
+    expect(await svc.fetch({ url: `${base}/ttl/items`, accept: "text/turtle" })).toEqual({ ok: false, status: 403, reason: "policy" });
+
+    // A list whose cells are named, not blank, is walked too.
+    turtle(
+      "/ttl/named-list",
+      `${AS}@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n<#page> as:orderedItems <#l1> .\n<#l1> rdf:first <${base}/notes/ok> ; rdf:rest <#l2> .\n<#l2> rdf:first <${suspended}> ; rdf:rest rdf:nil .`,
+    );
+    expect(await svc.fetch({ url: `${base}/ttl/named-list`, accept: "text/turtle" })).toEqual({ ok: false, status: 403, reason: "policy" });
+
+    // TriG: two named graphs reusing one list cell; the blocked member in the first graph still counts.
+    turtle(
+      "/trig/graphs",
+      `${AS}@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n<#g1> { <#page> as:orderedItems <#cell> . <#cell> rdf:first <${suspended}> ; rdf:rest rdf:nil . }\n<#g2> { <#cell> rdf:first <${base}/notes/ok> ; rdf:rest rdf:nil . }`,
+      "application/trig",
+    );
+    expect(await svc.fetch({ url: `${base}/trig/graphs`, accept: "application/trig" })).toEqual({ ok: false, status: 403, reason: "policy" });
+
+    // Clean ActivityStreams Turtle and unrelated pod data go through.
+    turtle("/ttl/clean", `${AS}<#it> a as:Note ; as:attributedTo <${base}/users/erin> .`);
+    expect(await svc.fetch({ url: `${base}/ttl/clean`, accept: "text/turtle" })).toMatchObject({ ok: true, contentType: "text/turtle" });
+    // A broken document is refused, not passed on unscreened.
+    turtle("/ttl/broken", `${AS}<#it> as:attributedTo <${suspended}`);
+    expect(await svc.fetch({ url: `${base}/ttl/broken`, accept: "text/turtle" })).toEqual({ ok: false, status: 502, reason: "invalid-rdf" });
+  });
+
+  it("walks lists that share a tail once, so a crafted document can't stall the sidecar", async () => {
+    const heads = 10_000;
+    let doc = "@prefix as: <https://www.w3.org/ns/activitystreams#> .\n@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n";
+    for (let i = 0; i < heads; i += 1) {
+      doc += `<#p${i}> as:orderedItems _:c${i} .\n_:c${i} rdf:first <${base}/notes/n${i % 50}> ; rdf:rest ${i + 1 < heads ? `_:c${i + 1}` : "rdf:nil"} .\n`;
+    }
+    routes.set("/ttl/shared-tails", (_req, res) => {
       res.setHeader("content-type", "text/turtle");
-      res.end(`@prefix as: <https://www.w3.org/ns/activitystreams#> .\n<${base}/note.ttl> as:attributedTo <${base}/users/mallory> .`);
+      res.end(doc);
     });
-    expect(await service().svc.fetch({ url: `${base}/note.ttl`, accept: "text/turtle" })).toEqual({ ok: false, status: 415, reason: "unsupported-type" });
+    const started = Date.now();
+    const result = await service({ maxBytes: 4 * 1024 * 1024 }).svc.fetch({ url: `${base}/ttl/shared-tails`, accept: "text/turtle" });
+    expect(result).toMatchObject({ ok: true });
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+
+  it("screens a cached Turtle answer again", async () => {
+    let blocked = false;
+    const { svc } = service({ subjectPolicy: async ({ actorUri }) => (blocked && actorUri === `${base}/users/erin` ? "reject" : "accept") });
+    routes.set("/ttl/cached", (_req, res) => {
+      res.setHeader("content-type", "text/turtle");
+      res.end(`@prefix as: <https://www.w3.org/ns/activitystreams#> .\n<#it> as:attributedTo <${base}/users/erin> .`);
+    });
+    expect((await svc.fetch({ url: `${base}/ttl/cached`, accept: "text/turtle" })).ok).toBe(true);
+    blocked = true;
+    expect(await svc.fetch({ url: `${base}/ttl/cached`, accept: "text/turtle" })).toEqual({ ok: false, status: 403, reason: "policy" });
   });
 
   it("screens a cached answer again, so a block applies at once", async () => {
