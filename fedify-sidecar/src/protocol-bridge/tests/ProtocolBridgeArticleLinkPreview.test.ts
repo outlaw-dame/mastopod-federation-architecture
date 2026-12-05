@@ -241,6 +241,12 @@ describe("article link preview parity", () => {
     expect(intent.warnings).toEqual(expect.arrayContaining([
       expect.objectContaining({code:"AT_STANDARD_DOCUMENT_METADATA_UNMAPPED"}),
     ]));
+    for (const envelope of [
+      {uri:"at://did:plc:bob/site.standard.document/3knative",rkey:"3knative"},
+      {uri:"at://did:plc:alice/site.standard.document/3kother",rkey:"3knative"},
+      {uri:"at://did:plc:alice/app.bsky.feed.post/3knative",rkey:"3knative"},
+      {rkey:undefined,uri:undefined},{rkey:"../other",uri:undefined},
+    ]) expect(await translator.translate({repoDid:"did:plc:alice",record,...envelope},translationContext)).toBeNull();
     expect(mockedFetchOpenGraph).not.toHaveBeenCalled();
     const projected=await new CanonicalToActivityPubProjector().project(intent,projectionContext);
     expect(projected.kind).toBe("success");
