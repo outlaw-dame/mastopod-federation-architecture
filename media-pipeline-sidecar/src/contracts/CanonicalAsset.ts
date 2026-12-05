@@ -65,6 +65,13 @@ export interface CanonicalAsset {
   focalPoint?: [number, number];
   canonicalUrl: string;
   /**
+   * "gif": an animated GIF published as a short silent video. Show it like a
+   * GIF: autoplay, muted, looping, no controls. ActivityPub gets a plain
+   * video/mp4 Document (Mastodon shows silent video as "gifv"); Bluesky gets a
+   * video embed with presentation "gif".
+   */
+  presentation?: 'gif';
+  /**
    * public: served from the public tier (CDN, immutable).
    * private: served only via the pod (no private store) or via signed links.
    * Records written before this field existed are public.

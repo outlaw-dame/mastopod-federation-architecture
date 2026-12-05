@@ -534,6 +534,10 @@ function buildVideoEmbed(
     embed["alt"] = alt;
   }
 
+  if (attachment.presentation === "gif") {
+    embed["presentation"] = "gif";
+  }
+
   if (
     Number.isFinite(attachment.width)
     && Number.isFinite(attachment.height)

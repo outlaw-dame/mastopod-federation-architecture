@@ -25,6 +25,9 @@ const FEP1311_ATTACHMENT_CONTEXT = {
     "@container": "@list",
   },
   blurhash: "http://joinmastodon.org/ns#blurhash",
+  // A video to show like a GIF (autoplay, muted, looping). Mastodon ignores it
+  // and shows any silent video as "gifv"; our own apps and the Bluesky side read it.
+  presentation: "http://activitypods.org/ns/core#presentation",
 };
 
 /**

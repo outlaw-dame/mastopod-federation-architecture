@@ -62,6 +62,7 @@ npm exec -- vitest run \
   src/admin/moderation/media-takedowns.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeAltTextParity.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeQuoteParity.test.ts \
+  src/protocol-bridge/tests/GifPresentation.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeVideoParity.test.ts \
   src/at-adapter/oauth/OAuthRefreshTokenStore.scalability.test.ts \
   src/atproto/repo/AtprotoRepoRegistry.scalability.test.ts \
