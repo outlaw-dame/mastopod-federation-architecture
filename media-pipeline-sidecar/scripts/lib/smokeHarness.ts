@@ -141,6 +141,7 @@ async function createSmokeHarnessEnvironment(
   const maxDownloadBytes = options.maxDownloadBytes ?? 10 * 1024 * 1024;
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'media-pipeline-smoke-'));
   const indexedDocuments: unknown[] = [];
+  const indexTemplates: unknown[] = [];
   const storedObjects = new Map<string, StoredObjectRecord>();
 
   let s3Mock: { server: http.Server; port: number } | undefined;
@@ -261,6 +262,14 @@ async function createSmokeHarnessEnvironment(
         res.statusCode = 200;
         res.setHeader('content-type', 'application/json');
         res.end(JSON.stringify({ errors: false, items }));
+        return;
+      }
+
+      if (req.method === 'PUT' && req.url?.startsWith('/_index_template/')) {
+        indexTemplates.push(JSON.parse(body));
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ acknowledged: true }));
         return;
       }
 
@@ -626,6 +635,9 @@ async function createSmokeHarnessEnvironment(
       throw new Error(`Expected 1 canonical asset, found ${store.assets.length}`);
     }
 
+    if (indexTemplates.length !== 1) {
+      throw new Error(`Expected the media-assets index template once, found ${indexTemplates.length}`);
+    }
     if (indexedDocuments.length !== 1) {
       throw new Error(`Expected 1 indexed document, found ${indexedDocuments.length}`);
     }
