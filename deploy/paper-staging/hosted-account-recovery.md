@@ -289,9 +289,9 @@ reservation/ticket fences, bounded request bodies and authenticated replies.
 #### Signed role and credential admission contract (implementation candidate)
 
 ActivityPods [PR #380](https://github.com/outlaw-dame/activity-pods/pull/380)
-adds a separate `hosted-staging-helper` authorization document and
-owner-only configuration loader for each literal role. It is stacked
-on draft #335 and does not yet start a helper listener or create a pool.
+added a separate `hosted-staging-helper` authorization document and
+owner-only configuration loader for each literal role. That change was
+merged into draft #335, not master. It does not start a helper listener.
 
 - Sign each authorization offline using the existing operator key and
   `sign-staging-authorization.cjs sign-helper`. Bind the role, exact
@@ -316,10 +316,42 @@ on draft #335 and does not yet start a helper listener or create a pool.
   local file checks as a substitute for current independent owner
   consent, the immutable witness or durable PostgreSQL fencing.
 
-The actual independently credentialed pool/SQL privilege admission and
-authenticated private service adapters are the next implementation
-slice. The existing fixture-only executables must remain refused in
-hosted mode until those adapters and their integration tests exist.
+PR #380 was subsequently merged only into draft #335 after its three
+exact-head CI checks and refreshed review passed. ActivityPods
+[PR #381](https://github.com/outlaw-dame/activity-pods/pull/381) adds the
+next nonactivated SQL and pool-admission slice:
+
+- Apply `pg-preaccount-reservations.sql` then the new
+  `pg-hosted-precompletion-role.sql` **only in a dedicated proof database**.
+  The latter refuses active fixture worker/issuer memberships and revokes
+  their former direct function grants. It does not add an account ledger.
+- Provision separate restricted logins
+  `paper_account_hosted_coordinator_login` and
+  `paper_account_hosted_issuer_login`, granting respectively
+  `paper_account_precompletion_worker` and
+  `paper_account_hosted_issuer` with INHERIT TRUE, SET FALSE, ADMIN FALSE.
+  The operator alone controls rows in `hosted_reservation_scopes`, binding
+  each login to an approved provider/app and quota. The helpers cannot
+  alter or enumerate the scope/ledger tables.
+- Only scoped reserve/start/one-use-claim and exact scoped issuer lease
+  functions are delegated. **No hosted role may execute completion**.
+  SQL scope locks serialize admitted work with operator scope withdrawal;
+  file withdrawal after dispatch requires reconciliation, not blind retry.
+- The service-local adapters verify actual database, login, TLS and
+  effective privileges on each checked operation. A real PG18 CI fixture
+  with a CA-signed server certificate passed wrong-host TLS denial,
+  direct SQL scope/privilege attacks, quota and concurrent fencing,
+  and withdrawal during a dispatched mutation without fence reissue.
+  This is disposable CI evidence, not proof of Railway service isolation.
+- The existing bounded reservation app-ID syntax excludes slash-containing
+  URL identifiers; verify and reconcile it with the actually registered
+  hosted app client ID before activation. Never truncate or silently alias
+  a security-sensitive identifier.
+
+The remaining implementation is the independently credentialed claim signer,
+authenticated private service transport, hosted dataset-admin adapter,
+verified canonical completion and the actual isolated deployment. The
+existing fixture executables are not an acceptable hosted substitute.
 
 Acceptance must include an environment/credential inventory with only variable
 **names**, independently validated SQL role privileges, denied privilege
