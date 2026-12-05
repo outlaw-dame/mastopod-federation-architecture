@@ -240,3 +240,32 @@ test('each takedown of the same bytes holds them until it is revoked', async () 
   assert.deepEqual(await cache.unblock({ sha256: SHA }, 'at-blob'), { shaLifted: true });
   assert.equal(await cache.isBlockedHash(SHA), false);
 });
+
+test('a pinned link-card image is kept past the retention period until its post is gone', async () => {
+  const { clock, cache, removed, remover } = setup();
+  const POST = 'https://pod.example/alice/data/notes/1';
+  await cache.record(URL_A, SHA, 'image/webp');
+  await cache.pin(URL_A, POST);
+  assert.equal(await cache.isPinned(URL_A), true);
+
+  clock.t += 100 * DAY;
+  assert.equal(await cache.evictUnviewed(remover), 0, 'pinned: kept however long nobody views it');
+  assert.ok(await cache.lookup(URL_A));
+
+  assert.equal(await cache.unpinHolder(POST), 1);
+  assert.equal(await cache.isPinned(URL_A), false);
+  clock.t += 44 * DAY;
+  assert.equal(await cache.evictUnviewed(remover), 0, 'the clock restarts when the post is deleted');
+  clock.t += 2 * DAY;
+  assert.equal(await cache.evictUnviewed(remover), 1);
+  assert.deepEqual(removed, [SHA]);
+});
+
+test('a takedown still drops a pinned image', async () => {
+  const { cache, removed, remover } = setup();
+  await cache.record(URL_A, SHA, 'image/webp');
+  await cache.pin(URL_A, 'https://pod.example/alice/data/notes/2');
+  await cache.block({ sourceUrl: URL_A }, 'csam', remover);
+  assert.equal(await cache.isBlocked(URL_A, SHA), true);
+  assert.deepEqual(removed, [SHA]);
+});

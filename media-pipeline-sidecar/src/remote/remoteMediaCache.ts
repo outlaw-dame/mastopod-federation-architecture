@@ -85,6 +85,12 @@ export function normalizeRemoteAccount(raw: string): string {
   return normalizeRemoteUrl(raw);
 }
 
+/** A holder of pinned media: the id (URI) of one of our own posts. */
+export function holderKeyId(holder: string): string {
+  if (typeof holder !== 'string' || holder.length === 0 || holder.length > 2048) throw new Error('Invalid holder');
+  return createHash('sha256').update(normalizeRemoteUrl(holder)).digest('hex');
+}
+
 export function remoteAccountId(account: string): string {
   return createHash('sha256').update(normalizeRemoteAccount(account)).digest('hex');
 }
@@ -268,13 +274,51 @@ export class RemoteMediaCache {
     return { shaLifted: true };
   }
 
-  /** Drops sources not viewed within the retention period. Returns how many. */
+  /**
+   * Keeps a source for as long as something here holds it: a link-card image
+   * of one of our own posts (holder: the post's id). Pinned sources are not
+   * evicted, however long nobody views them; takedowns still drop them.
+   */
+  async pin(sourceUrl: string, holder: string): Promise<void> {
+    const id = remoteSourceId(sourceUrl);
+    const holderId = holderKeyId(holder);
+    await this.store.sAdd(this.key('pinned', id), holderId);
+    await this.store.sAdd(this.key('holder', holderId), id);
+  }
+
+  /** Releases everything a holder pinned (the post was deleted); returns how many sources. */
+  async unpinHolder(holder: string): Promise<number> {
+    const holderId = holderKeyId(holder);
+    const ids = await this.store.sMembers(this.key('holder', holderId));
+    for (const id of ids) {
+      await this.store.sRem(this.key('pinned', id), holderId);
+      // Its retention clock starts now, like a fresh view.
+      await this.store.zAdd(this.key('viewed'), [{ score: this.now(), value: id }]);
+    }
+    await this.store.del(this.key('holder', holderId));
+    return ids.length;
+  }
+
+  async isPinned(sourceUrl: string): Promise<boolean> {
+    return (await this.store.sCard(this.key('pinned', remoteSourceId(sourceUrl)))) > 0;
+  }
+
+  /** Drops sources not viewed within the retention period, pinned ones aside. Returns how many. */
   async evictUnviewed(remover: RemoteAssetRemover, limit = 500): Promise<number> {
     const due = await this.store.zRangeByScore(this.key('viewed'), '-inf', this.now() - this.retentionMs, {
       LIMIT: { offset: 0, count: limit }
     });
-    for (const id of due) await this.drop(id, remover);
-    return due.length;
+    let dropped = 0;
+    for (const id of due) {
+      if ((await this.store.sCard(this.key('pinned', id))) > 0) {
+        // Kept; looked at again after another retention period.
+        await this.store.zAdd(this.key('viewed'), [{ score: this.now(), value: id }]);
+        continue;
+      }
+      await this.drop(id, remover);
+      dropped += 1;
+    }
+    return dropped;
   }
 
   private async drop(id: string, remover: RemoteAssetRemover): Promise<void> {

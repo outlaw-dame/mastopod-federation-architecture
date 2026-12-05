@@ -305,3 +305,35 @@ test('processing refuses bytes whose processed hash was taken down, whatever sou
   await call('unblock', { sha256: processed, reason: 'MOD-46' });
   await refuseTakenDownContent(processed);
 });
+
+test('pinning a link-card image gives a proxy link, starts the fetch now and is undone by unpin', async (t) => {
+  if (!redisUp) return t.skip('no local Redis');
+  const post = (route: string, body: unknown, token = TOKEN) =>
+    fetch(`${baseUrl}${route}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+  const holder = `https://pod.example/alice/data/notes/${Date.now()}`;
+  const fresh = `https://news.example/og-${Date.now()}.jpg`;
+
+  const pinned = await post('/internal/remote-media/pin', { url: fresh, holder });
+  assert.equal(pinned.status, 200);
+  const { link, fetching } = (await pinned.json()) as { link: string; fetching: boolean };
+  assert.match(link, /^https:\/\/media\.example\/media\/proxy\//);
+  assert.equal(fetching, true, 'an uncached image is fetched now');
+  const { remoteMediaCache } = await import('../src/remote/remoteMediaProxy.ts');
+  const remote = await remoteMediaCache();
+  assert.equal(await remote.isPinned(fresh), true);
+
+  // Already cached: nothing to fetch, still pinned.
+  const cached = (await (await post('/internal/remote-media/pin', { url: SOURCE, holder })).json()) as { fetching: boolean };
+  assert.equal(cached.fetching, false);
+
+  const released = (await (await post('/internal/remote-media/unpin', { holder })).json()) as { released: number };
+  assert.equal(released.released, 2);
+  assert.equal(await remote.isPinned(fresh), false);
+
+  assert.equal((await post('/internal/remote-media/pin', { url: 'file:///etc/passwd', holder })).status, 400);
+  assert.equal((await post('/internal/remote-media/pin', { url: fresh, holder }, 'wrong')).status, 401);
+});
