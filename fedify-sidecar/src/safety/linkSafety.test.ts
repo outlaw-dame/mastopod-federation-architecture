@@ -96,26 +96,35 @@ describe("expressions", () => {
       "b.c/",
       "b.c/1/",
     ]);
-    expect(expressions("http://a.b.c.d.e.f.g/1.html")).toEqual([
-      "a.b.c.d.e.f.g/1.html",
-      "a.b.c.d.e.f.g/",
-      "c.d.e.f.g/1.html",
-      "c.d.e.f.g/",
-      "d.e.f.g/1.html",
-      "d.e.f.g/",
-      "e.f.g/1.html",
-      "e.f.g/",
-      "f.g/1.html",
-      "f.g/",
-    ]);
+    // v4 stops at the last five labels; v5 (eTLD+1 plus four) also reaches
+    // b.c.d.e.f.g, which is checked too.
+    expect(expressions("http://a.b.c.d.e.f.g/1.html")).toEqual(
+      expect.arrayContaining([
+        "a.b.c.d.e.f.g/1.html",
+        "a.b.c.d.e.f.g/",
+        "b.c.d.e.f.g/1.html",
+        "c.d.e.f.g/1.html",
+        "c.d.e.f.g/",
+        "d.e.f.g/1.html",
+        "e.f.g/",
+        "f.g/1.html",
+        "f.g/",
+      ]),
+    );
     expect(expressions("http://1.2.3.4/1/")).toEqual(["1.2.3.4/1/", "1.2.3.4/"]);
   });
 
-  it("covers v5's eTLD+1 expressions and never exceeds 30", () => {
+  it("covers v5's eTLD+1-relative suffixes under multi-label public suffixes", () => {
     expect(expressions("http://example.co.uk/1")).toEqual(
       expect.arrayContaining(["example.co.uk/1", "example.co.uk/"]),
     );
-    expect(expressions("http://a.b.c.d.e.f.g/1/2/3/4/5/6.html?q=1").length).toBeLessThanOrEqual(30);
+    // eTLD+1 example.co.uk plus four labels reaches b.c.d.example.co.uk.
+    expect(expressions("https://a.b.c.d.example.co.uk/")).toEqual(
+      expect.arrayContaining(["b.c.d.example.co.uk/", "c.d.example.co.uk/", "example.co.uk/"]),
+    );
+    // Bounded: at most 10 host suffixes plus the host, 6 paths each.
+    const deep = expressions("http://l1.l2.l3.l4.l5.l6.l7.l8.l9.l10.l11.l12.example/1/2/3/4/5/6.html?q=1");
+    expect(deep.length).toBeLessThanOrEqual(11 * 6);
   });
 
   it("hashes with SHA-256 (FIPS 180-2 vector)", () => {
@@ -224,6 +233,40 @@ describe("LinkSafetyChecker (Safe Browsing v5)", () => {
 });
 
 describe("LinkSafetyChecker (Web Risk)", () => {
+  it("a prefix with a listed hash is kept no longer than the answer for the others under it", async () => {
+    let now = 0;
+    const calls: string[] = [];
+    const fetchImpl = (async (input: string | URL | Request) => {
+      calls.push(String(input));
+      const prefix = Buffer.from(new URL(String(input)).searchParams.get("hashPrefix")!, "base64url");
+      return new Response(
+        JSON.stringify(
+          prefix.equals(evilHash.subarray(0, 4))
+            ? {
+                threats: [{ threatTypes: ["MALWARE"], hash: evilHash.toString("base64"), expireTime: "1970-01-01T00:30:00Z" }],
+                negativeExpireTime: "1970-01-01T00:01:00Z",
+              }
+            : { negativeExpireTime: "1970-01-01T01:00:00Z" },
+        ),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch;
+    const checker = new LinkSafetyChecker({
+      provider: "web-risk",
+      apiKey: "k",
+      fetchImpl,
+      now: () => now,
+      cache: memoryLinkSafetyCache(100, () => now),
+    });
+    await checker.check(EVIL);
+    const first = calls.length;
+    now = 2 * 60_000; // past the negative expiry, before the match's
+    await checker.check(EVIL);
+    const asked = calls.map((url) => new URL(url).searchParams.get("hashPrefix"));
+    // Only the listed hash's prefix is asked again; the others are still fresh.
+    expect(asked.slice(first)).toEqual([evilHash.subarray(0, 4).toString("base64url")]);
+  });
+
   it("asks one prefix per request with the threat lists, and honours expiry times", async () => {
     const requests: URL[] = [];
     const fetchImpl = (async (input: string | URL | Request) => {

@@ -19,9 +19,12 @@
  * (see ADVISORY).
  *
  * Canonicalization follows https://developers.google.com/safe-browsing/reference/URLs.and.Hashing
- * (v4's test examples hold). Host suffixes use v4's rule (the last five
- * components and shorter, never the top-level domain alone), which covers
- * every eTLD+1 expression v5 forms without needing the Public Suffix List.
+ * (v4's test examples hold). v5 forms host suffixes from the eTLD+1 (by the
+ * Public Suffix List) plus up to four more labels; without carrying that
+ * list, every suffix of two labels up to MAX_SUFFIX_LABELS is checked, which
+ * covers v5's for any public suffix of up to five labels. The extra suffixes
+ * cost a few more 4-byte prefixes, never a false match: a match is on the
+ * full hash of a suffix Google lists.
  *
  * This file is self-contained (node built-ins only) and kept identical in
  * fedify-sidecar and media-pipeline-sidecar; a fast check compares the two.
@@ -278,12 +281,15 @@ export function canonicalizeUrl(input: string): CanonicalUrl | null {
 // Expressions and hashes
 // ---------------------------------------------------------------------------
 
-/** Host-suffix / path-prefix expressions (at most 30), most specific first. */
+/** Longest host suffix checked: an eTLD+1 of up to 6 labels plus 4 more (v5). */
+const MAX_SUFFIX_LABELS = 10;
+
+/** Host-suffix / path-prefix expressions, most specific first. */
 export function urlExpressions(canonical: CanonicalUrl): string[] {
   const hosts = [canonical.host];
   if (!canonical.isIp) {
     const components = canonical.host.split(".");
-    for (let count = Math.min(5, components.length - 1); count >= 2; count -= 1) {
+    for (let count = Math.min(MAX_SUFFIX_LABELS, components.length - 1); count >= 2; count -= 1) {
       const suffix = components.slice(-count).join(".");
       if (!hosts.includes(suffix)) hosts.push(suffix);
     }
@@ -571,10 +577,16 @@ export class LinkSafetyChecker {
       const expires = Date.parse(String(entry.expireTime ?? ""));
       if (Number.isFinite(expires)) positiveTtl = Math.min(positiveTtl, expires - now);
     }
-    if (found.length > 0) return { matches: found, ttlMs: Math.max(0, positiveTtl) };
+    // One cache entry answers every full hash under this prefix: the listed
+    // ones (until their expireTime) and all others (until negativeExpireTime),
+    // so it lasts only as long as the shorter of the two.
     const negativeExpires = Date.parse(String(body["negativeExpireTime"] ?? ""));
-    const ttlMs = Number.isFinite(negativeExpires) ? negativeExpires - now : DEFAULT_NEGATIVE_CACHE_MS;
-    return { matches: [], ttlMs: Math.max(0, Math.min(ttlMs, MAX_NEGATIVE_CACHE_MS)) };
+    const negativeTtl = Math.min(
+      Number.isFinite(negativeExpires) ? negativeExpires - now : DEFAULT_NEGATIVE_CACHE_MS,
+      MAX_NEGATIVE_CACHE_MS,
+    );
+    const ttlMs = found.length > 0 ? Math.min(positiveTtl, negativeTtl) : negativeTtl;
+    return { matches: found, ttlMs: Math.max(0, ttlMs) };
   }
 }
 

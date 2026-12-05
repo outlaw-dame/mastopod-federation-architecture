@@ -17,9 +17,9 @@ Links in posts are checked against Google's lists of malware, phishing
 
 ## Privacy
 
-No link is sent to Google. Each link is canonicalized and split into up to
-30 host and path expressions, as Google specifies, and only the first 4
-bytes of each expression's SHA-256 hash leave the server. Google answers
+No link is sent to Google. Each link is canonicalized and split into host
+and path expressions, as Google specifies, and only the first 4 bytes of
+each expression's SHA-256 hash leave the server. Google answers
 with the full hashes it lists under those prefixes, and the comparison is
 done here. Answers are cached in Redis and shared by every replica, so most
 links never cause a lookup. A listed page is kept for at most 30 minutes.
