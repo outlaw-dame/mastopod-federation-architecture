@@ -45,7 +45,14 @@ export function registerLinkSafetyRoutes(
 
   app.post("/internal/link-safety/check", async (req, reply) => {
     if (!authorized(req)) return reply.status(401).send({ error: "Unauthorized" });
-    const body = (req.body ?? {}) as { urls?: unknown };
+    // The sidecar reads JSON bodies as text (for signature checks); parse here.
+    let body: { urls?: unknown } = {};
+    try {
+      body = (typeof req.body === "string" ? JSON.parse(req.body) : (req.body ?? {})) as { urls?: unknown };
+    } catch {
+      return reply.status(400).send({ error: "InvalidRequest", message: "body must be JSON" });
+    }
+    if (!body || typeof body !== "object") body = {};
     const urls = Array.isArray(body.urls) ? body.urls : null;
     if (
       !urls ||

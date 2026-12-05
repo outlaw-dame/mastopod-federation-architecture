@@ -15,6 +15,8 @@ const fetchImpl = (async () =>
 
 function app(checker: LinkSafetyChecker | null) {
   const server = Fastify();
+  // As the sidecar does: JSON bodies arrive as text.
+  server.addContentTypeParser(["application/json"], { parseAs: "string" }, (_req, body, done) => done(null, body));
   registerLinkSafetyRoutes(server, { bearerToken: "t", checker });
   return server;
 }
@@ -49,6 +51,13 @@ describe("POST /internal/link-safety/check", () => {
     expect((await ask(server, { urls: [] })).statusCode).toBe(400);
     expect((await ask(server, { urls: new Array(21).fill("https://a.example/") })).statusCode).toBe(400);
     expect((await ask(server, { urls: [42] })).statusCode).toBe(400);
+    const broken = await server.inject({
+      method: "POST",
+      url: "/internal/link-safety/check",
+      headers: { authorization: "Bearer t", "content-type": "application/json" },
+      payload: "{not json",
+    });
+    expect(broken.statusCode).toBe(400);
   });
 });
 
