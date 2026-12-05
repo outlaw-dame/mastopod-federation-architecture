@@ -278,7 +278,7 @@ jobs:
     # Adding the load label re-runs only the ActivityPub job.
     if: github.event.action != 'labeled'
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 55
     env:
       REDIS_URL: redis://127.0.0.1:16379
       REDPANDA_BROKERS: 127.0.0.1:19092
@@ -346,7 +346,7 @@ jobs:
           export SEARCH_BACKEND=opensearch OPENSEARCH_SSL_VERIFY=false ENABLE_OPENSEARCH_INDEXER=true
           export SEARCH_INDEXER_DLQ_TOPIC=ap.firehose.dlq.v1
           export ENABLE_XRPC_SERVER=true ENABLE_AT_EXTERNAL_FIREHOSE=true
-          export AT_EXTERNAL_FIREHOSE_SOURCES='relay|wss://bsky.network'
+          export AT_EXTERNAL_FIREHOSE_SOURCES="${TIER23_AT_SOURCES:-relay|wss://bsky.network}"
           export ENABLE_AT_JETSTREAM=false ENABLE_FEDIFY_RUNTIME_INTEGRATION=false AP_RELAY_ACTOR_URLS=none
           export ENABLE_INBOUND_WORKER=false ENABLE_OUTBOUND_WORKER=false ENABLE_OUTBOX_INTENT_WORKER=false
           export ENABLE_MEDIA_ASSET_SYNC=false ENABLE_ACCOUNT_PROVISIONING=false ENABLE_ENTRYWAY=false
@@ -355,6 +355,19 @@ jobs:
           exec npm run server:dev > "$2" 2>&1
           SH
           chmod +x "$ART/run-sidecar.sh"
+          cat > "$ART/stop-sidecar.sh" <<'SH'
+          #!/usr/bin/env bash
+          # Stop the launched process group and wait until nothing answers on the port.
+          PGID="$(cat "$ART/sidecar.pid")"
+          kill -TERM -- "-$PGID" 2>/dev/null || true
+          for i in $(seq 1 45); do kill -0 -- "-$PGID" 2>/dev/null || break; sleep 1; done
+          kill -KILL -- "-$PGID" 2>/dev/null || true
+          for i in $(seq 1 30); do curl -fsS -o /dev/null http://127.0.0.1:18080/ready 2>/dev/null || break; sleep 1; done
+          if curl -fsS -o /dev/null http://127.0.0.1:18080/ready 2>/dev/null; then
+            echo "::error::port 18080 still answers after stopping the sidecar"; ss -ltnp | grep 18080 || true; exit 1
+          fi
+          SH
+          chmod +x "$ART/stop-sidecar.sh"
 
       - name: "Phase 1: verify everything from the live relay (AT_INGRESS_RELEVANCE=all)"
         working-directory: fedify-sidecar
@@ -371,22 +384,8 @@ jobs:
           done
           curl -fsS http://127.0.0.1:18080/ready
           SIDECAR_PID="$(cat "$ART/sidecar.pid")" npm exec -- tsx scripts/tier23/measure-at-relay.ts
-          # Stop the whole process group and wait for the port to free up, so
-          # phase 2 cannot be answered by the phase 1 process.
-          PGID="$(cat "$ART/sidecar.pid")"
-          kill -TERM -- "-$PGID" 2>/dev/null || true
-          for i in $(seq 1 45); do
-            kill -0 -- "-$PGID" 2>/dev/null || break
-            sleep 1
-          done
-          kill -KILL -- "-$PGID" 2>/dev/null || true
-          for i in $(seq 1 30); do
-            curl -fsS -o /dev/null http://127.0.0.1:18080/ready 2>/dev/null || break
-            sleep 1
-          done
-          if curl -fsS -o /dev/null http://127.0.0.1:18080/ready 2>/dev/null; then
-            echo "::error::port 18080 still answers after stopping phase 1"; ss -ltnp | grep 18080 || true; exit 1
-          fi
+          # Phase 2 must not be answered by the phase 1 process.
+          "$ART/stop-sidecar.sh"
           tail -20 "$ART/sidecar-all.log"
 
       - name: "Phase 2: default relevance policy with authors from phase 1 pinned"
@@ -413,6 +412,37 @@ jobs:
             echo "::error::port 18080 is held by a process outside the phase 2 group"; exit 1
           fi
           SIDECAR_PID="$(cat "$ART/sidecar.pid")" npm exec -- tsx scripts/tier23/measure-at-relay.ts
+
+      - name: "Phase 3: other ATProto providers (Blacksky, Eurosky, Northsky relays and PDSes)"
+        if: ${{ !cancelled() }}
+        working-directory: fedify-sidecar
+        env:
+          # Bluesky's relay, two other operators' full-network relays, and the
+          # firehoses of PDSes run by other providers. Latinsky accounts are
+          # hosted on blacksky.app (latinsky.app / afrolatinsky.app handles).
+          TIER23_AT_SOURCES: >-
+            relay|wss://bsky.network,relay|wss://atproto.africa,relay|wss://relay1.eurosky.network,pds|wss://blacksky.app,pds|wss://eurosky.social,pds|wss://northsky.social
+          TIER23_PROVIDER_PDS: blacksky.app,eurosky.social,northsky.social
+          TIER23_PROVIDER_MAP: ${{ github.workspace }}/artifacts/tier23-at/provider-repos.json
+          TIER23_REQUIRED_SOURCES: bsky.network,atproto.africa,relay1.eurosky.network,blacksky.app,eurosky.social
+          TIER23_REQUIRED_PROVIDERS: blacksky.app,eurosky.social
+          TIER23_AT_WINDOW_MS: '300000'
+          TIER23_AT_OUTPUT: ${{ github.workspace }}/artifacts/tier23-at/evidence-providers.json
+        run: |
+          set -euo pipefail
+          if [ -f "$ART/sidecar.pid" ]; then "$ART/stop-sidecar.sh"; fi
+          # Pin every active repo hosted on the provider PDSes, so their
+          # commits are verified whichever source delivers them first.
+          npm exec -- tsx scripts/tier23/pin-provider-repos.ts
+          setsid "$ART/run-sidecar.sh" "" "$ART/sidecar-providers.log" & echo $! > "$ART/sidecar.pid"
+          for i in $(seq 1 150); do
+            curl -fsS http://127.0.0.1:18080/ready >/dev/null 2>&1 && break
+            kill -0 "$(cat "$ART/sidecar.pid")" 2>/dev/null || { tail -100 "$ART/sidecar-providers.log"; exit 1; }
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18080/ready
+          grep -E 'firehose source|AT firehose' "$ART/sidecar-providers.log" | tail -20 || true
+          npm exec -- tsx scripts/tier23/measure-at-providers.ts
 
       - name: Diagnostics
         if: always()
