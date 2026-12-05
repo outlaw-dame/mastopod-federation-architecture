@@ -67,7 +67,7 @@ jobs:
               echo
               echo '| post | read from | route | likes |'
               echo '|---|---|---|---|'
-              jq -r '.backfilled[] | "| \(.role) | \(.authorUri) | \(.route) | \(.counts.likes // "n/a") |"' "${result}"
+              jq -r '.backfilled[] | "| \(.role) | \(.authorUri) | \(.route) | \(.counts.likeCount // "n/a") |"' "${result}"
               jq -r '.failures[]? | "- failure: \(.)"' "${result}"
             } >> "${GITHUB_STEP_SUMMARY}"
           fi

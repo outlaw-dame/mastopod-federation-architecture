@@ -27,7 +27,16 @@ function backfilled(role: keyof ConversationThreadManifest, parent: string | nul
     actorUri: authorOf(id),
     path: "conversation-backfill",
     activity: { type: "Create", object: { id, type: "Note", ...(parent ? { inReplyTo: parent } : {}) } },
-    meta: { originFetch: { objectId: id, authorUri: authorOf(id), via: "conversation-backfill", route: "ancestor", threadKey: manifest.root } },
+    meta: {
+      originFetch: {
+        objectId: id,
+        authorUri: authorOf(id),
+        via: "conversation-backfill",
+        route: "ancestor",
+        threadKey: manifest.root,
+        counts: role === "sibling" ? { likeCount: 1, repostCount: 0 } : { likeCount: 0 },
+      },
+    },
   };
 }
 
@@ -72,6 +81,14 @@ describe("live conversation backfill evidence", () => {
     const verdict = evaluateConversationBackfill(manifest, events, metrics);
     expect(verdict.failures.some((f) => f.startsWith("remote:"))).toBe(true);
     expect(verdict.failures.some((f) => f.includes("delivered reply"))).toBe(true);
+  });
+
+  it("fails when the origin's like count did not come through", () => {
+    const events = goodEvents();
+    const sibling = events.find((e) => (e.activity?.object as { id: string }).id === manifest.sibling)!;
+    sibling.meta!.originFetch!.counts = { likeCount: 0 };
+    const verdict = evaluateConversationBackfill(manifest, events, metrics);
+    expect(verdict.failures.some((f) => f.startsWith("sibling: expected the like count"))).toBe(true);
   });
 
   it("fails when nothing was screened (the blocked post was never read)", () => {

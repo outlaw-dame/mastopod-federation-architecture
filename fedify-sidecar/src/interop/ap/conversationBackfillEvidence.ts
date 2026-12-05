@@ -175,6 +175,13 @@ export function evaluateConversationBackfill(
     }
   }
 
+  // Counts come from the origin: the sibling was liked once on Mastodon.
+  const sibling = backfilled.find((post) => post.role === "sibling");
+  const siblingLikes = Number(sibling?.counts?.["likeCount"] ?? Number.NaN);
+  if (sibling && !(siblingLikes >= 1)) {
+    failures.push(`sibling: expected the like count its own server states (at least 1), got ${JSON.stringify(sibling.counts)}`);
+  }
+
   const deliveredEvents = byObject.get(manifest.delivered) ?? [];
   const delivered = {
     seen: deliveredEvents.some((event) => !event.meta?.originFetch),
