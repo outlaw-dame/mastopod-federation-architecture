@@ -348,7 +348,9 @@ export class AtSearchProjector {
     if (!fields) return;
 
     let url: string | null = null;
-    if (fields.publicationUri) {
+    // Only the author's own publication lends a document its address, so a
+    // document can't borrow someone else's site.
+    if (fields.publicationUri && fields.publicationUri.startsWith(`at://${did}/`)) {
       const publication = await this.publicationStore?.get(fields.publicationUri) ?? null;
       if (publication && !publication.showInDiscover) {
         if (op.action === 'update') await remove('search_consent_revoked', 'hard');

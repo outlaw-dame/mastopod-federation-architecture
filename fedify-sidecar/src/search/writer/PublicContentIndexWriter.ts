@@ -347,9 +347,31 @@ export class PublicContentIndexWriter {
   }
 }
 
+/**
+ * Whether an upsert is the author editing the object the document holds.
+ * For ATProto the at-uri names the repo whose signature the commit carried.
+ * For ActivityPub the object must still belong to the same author, on the
+ * author's own host, so a server can't rewrite another server's post by
+ * reusing its id.
+ */
 function isSameObject(existing: PublicContentDocument, event: SearchPublicUpsertV1): boolean {
-  return (!!event.at?.uri && existing.at?.uri === event.at.uri) ||
-    (!!event.ap?.objectUri && existing.ap?.objectUri === event.ap.objectUri);
+  if (event.at?.uri && existing.at?.uri === event.at.uri) {
+    return !!event.at.did && existing.at.did === event.at.did && event.at.uri.startsWith(`at://${event.at.did}/`);
+  }
+  if (event.ap?.objectUri && existing.ap?.objectUri === event.ap.objectUri) {
+    const author = event.author.apUri;
+    if (!author || existing.author.apUri !== author) return false;
+    return sameHost(event.ap.objectUri, author);
+  }
+  return false;
+}
+
+function sameHost(a: string, b: string): boolean {
+  try {
+    return new URL(a).host.toLowerCase() === new URL(b).host.toLowerCase();
+  } catch {
+    return false;
+  }
 }
 
 function articleFields(event: SearchPublicUpsertV1): Partial<PublicContentDocument> {

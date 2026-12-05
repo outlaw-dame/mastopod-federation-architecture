@@ -3,6 +3,7 @@ import { encode } from 'cborg';
 import * as dagCbor from '@ipld/dag-cbor';
 import {
   DefaultAtIngressRelevancePolicy,
+  InMemoryAtIngressStandardSiteBudget,
   IdentityBindingLocalAtDidDirectory,
   InMemoryAtIngressFollowAllowlist,
   InMemoryAtIngressInteractionStore,
@@ -176,6 +177,23 @@ describe('DefaultAtIngressRelevancePolicy', () => {
       { action: 'delete' as const, collection: 'site.standard.publication', rkey: '3mpub', cid: null, record: null },
     ];
     expect((await policy.filterVerifiedOps(STRANGER, decision, ops)).map((op) => op.rkey)).toEqual(['3mdoc', '3mpub']);
+  });
+
+  it('caps standard.site frames from one unfollowed repo per hour', async () => {
+    let now = Date.UTC(2026, 11, 5, 10, 0, 0);
+    const policy = new DefaultAtIngressRelevancePolicy({
+      allowlist: new InMemoryAtIngressFollowAllowlist(), localDirectory: directory({}),
+      interactions: new InMemoryAtIngressInteractionStore(),
+      standardSiteBudget: new InMemoryAtIngressStandardSiteBudget(2, () => now),
+    });
+    const body = { blocks: blocksFor({ title: 'Essay' }), ops: [{ action: 'create', path: 'site.standard.document/3mdoc', cid: 'c' }] };
+    const reasons = [];
+    for (let i = 0; i < 3; i++) reasons.push((await policy.classifyFrame({ eventType: '#commit', did: STRANGER, body })).reason);
+    expect(reasons).toEqual(['standard_site_document', 'standard_site_document', 'standard_site_over_budget']);
+    // Another repo has its own budget, and the next hour starts afresh.
+    expect((await policy.classifyFrame({ eventType: '#commit', did: OTHER, body })).relevant).toBe(true);
+    now += 3_600_000;
+    expect((await policy.classifyFrame({ eventType: '#commit', did: STRANGER, body })).relevant).toBe(true);
   });
 
   it('leaves standard.site from unrelated repos out when switched off', async () => {

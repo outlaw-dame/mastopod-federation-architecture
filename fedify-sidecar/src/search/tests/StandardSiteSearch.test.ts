@@ -109,6 +109,19 @@ describe('standard.site documents in search', () => {
     expect(await osClient.get(SearchDocIdStrategy.forRemoteAt(`at://${DID}/site.standard.document/3mdocdocdocdo`))).toBeNull();
   });
 
+  it("doesn't let a document borrow another account's publication address", async () => {
+    const { osClient, projector } = pipeline();
+    const otherPub = 'at://did:plc:someoneelseeeeeeeeeeeeee/site.standard.publication/3mpubpubpubpu';
+    await projector.onAtIngressEvent({ ...commit('create', 'site.standard.publication', '3mpubpubpubpu', {
+      url: 'https://trusted.example', name: 'Theirs',
+    }), did: 'did:plc:someoneelseeeeeeeeeeeeee' });
+    await projector.onAtIngressEvent(commit('create', 'site.standard.document', '3mdocdocdocdo',
+      { ...leafletDocument('Borrowed', 'x'), site: otherPub }));
+    const doc = await osClient.get(SearchDocIdStrategy.forRemoteAt(`at://${DID}/site.standard.document/3mdocdocdocdo`));
+    expect(doc?.title).toBe('Borrowed');
+    expect(doc?.url).toBeUndefined();
+  });
+
   it('removes a deleted document', async () => {
     const { osClient, projector } = pipeline();
     await projector.onAtIngressEvent(commit('create', 'site.standard.document', '3mdocdocdocdo', leafletDocument('Gone soon', 'x')));
@@ -131,5 +144,30 @@ describe('standard.site record helpers', () => {
     expect(readStandardSiteDocument({ site: 'https://a.example', title: 'T', publishedAt: '2026-01-01T00:00:00Z', textContent: 'plain' })?.text).toBe('plain');
     expect(readStandardSiteDocument({ site: 'https://a.example', title: 'T' })).toBeNull();
     expect(readStandardSiteDocument({ site: 'https://a.example', title: 'T', publishedAt: 'not a date' })).toBeNull();
+  });
+});
+
+describe('edits in search', () => {
+  const apUpsert = (objectUri: string, authorApUri: string, text: string) => ({
+    stableDocId: `ap:${objectUri}`,
+    upsertKind: 'full' as const,
+    protocolSource: 'ap' as const,
+    sourceKind: 'remote' as const,
+    ap: { objectUri },
+    author: { apUri: authorApUri },
+    content: { text, createdAt: '2026-12-05T00:00:00.000Z' },
+    indexedAt: '2026-12-05T00:00:00.000Z',
+  });
+
+  it('applies an ActivityPub edit from the author on their own host, and refuses one from another server', async () => {
+    const osClient = new InMemoryOpenSearchClient();
+    const aliasCache = new InMemorySearchDocAliasCache();
+    const writer = new PublicContentIndexWriter(osClient, aliasCache, new DefaultSearchDedupService(aliasCache));
+    const id = 'https://social.example/notes/1';
+    await writer.onUpsert(apUpsert(id, 'https://social.example/users/ann', 'original'));
+    await writer.onUpsert(apUpsert(id, 'https://social.example/users/ann', 'edited'));
+    expect((await osClient.get(`ap:${id}`))?.text).toBe('edited');
+    await writer.onUpsert(apUpsert(id, 'https://hostile.example/users/mallory', 'hijacked'));
+    expect((await osClient.get(`ap:${id}`))?.text).toBe('edited');
   });
 });
