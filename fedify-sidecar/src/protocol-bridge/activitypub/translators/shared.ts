@@ -297,6 +297,7 @@ async function buildCanonicalPostIntent(
     objectUrl,
     mergedFacets,
     activity.object["attachment"],
+    ctx.fetchLinkPreviews !== false,
   );
 
   const draft: Omit<CanonicalPostCreateIntent, "canonicalIntentId"> = {
@@ -384,6 +385,7 @@ async function buildCanonicalPostEditIntent(
     objectUrl,
     mergedFacets,
     activity.object["attachment"],
+    ctx.fetchLinkPreviews !== false,
   );
 
   const draft: Omit<CanonicalPostEditIntent, "canonicalIntentId"> = {
@@ -445,10 +447,14 @@ async function resolvePrimaryLinkPreview(
   objectUrl: string | null | undefined,
   facets: readonly CanonicalFacet[],
   rawAttachments: unknown,
+  mayFetch: boolean,
 ) {
   const attachedLinkPreview = extractPrimaryAttachedLinkPreview(rawAttachments);
   if (attachedLinkPreview?.preview) {
     return attachedLinkPreview.preview;
+  }
+  if (!mayFetch) {
+    return null;
   }
 
   const previewUrl = resolvePrimaryLinkPreviewUrl(contentKind, objectUrl, facets, rawAttachments);

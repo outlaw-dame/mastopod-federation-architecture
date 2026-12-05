@@ -195,13 +195,9 @@ describe("note link preview parity", () => {
     });
   });
 
-  it("preserves note link previews through AT commit replay", async () => {
-    mockedFetchOpenGraph.mockResolvedValue({
-      uri: "https://example.com/page",
-      title: "Example Page",
-      description: "Example description",
-      thumbUrl: "https://cdn.example.com/page-card.png",
-    });
+  it("preserves note link previews through AT commit replay, from the card the record carries", async () => {
+    mockedFetchOpenGraph.mockReset();
+    const resolveBlobUrl = vi.fn(async (did: string, cid: string) => `https://cdn.example.com/${did}/${cid}`);
 
     const translator = new AtprotoToCanonicalTranslator();
     const intent = await translator.translate(
@@ -241,10 +237,12 @@ describe("note link preview parity", () => {
           },
         },
       },
-      translationContext,
+      { ...translationContext, resolveBlobUrl },
     );
 
-    expect(mockedFetchOpenGraph).toHaveBeenCalledWith("https://example.com/page");
+    // The author's client built the card: nothing is fetched again.
+    expect(mockedFetchOpenGraph).not.toHaveBeenCalled();
+    expect(resolveBlobUrl).toHaveBeenCalledWith("did:plc:alice", "bafkrei-note-thumb");
     expect(intent?.kind).toBe("PostEdit");
     if (!intent || intent.kind !== "PostEdit") {
       return;
@@ -254,7 +252,55 @@ describe("note link preview parity", () => {
       uri: "https://example.com/page",
       title: "Example Page",
       description: "Example description",
-      thumbUrl: "https://cdn.example.com/page-card.png",
+      thumbUrl: "https://cdn.example.com/did:plc:alice/bafkrei-note-thumb",
     });
+  });
+
+  it("reads a card inside a quote with media, cleans its text, and never fetches for observed posts", async () => {
+    mockedFetchOpenGraph.mockReset();
+    const translator = new AtprotoToCanonicalTranslator();
+    const record = (embed: unknown) => ({
+      repoDid: "did:plc:alice",
+      uri: "at://did:plc:alice/app.bsky.feed.post/3kq",
+      rkey: "3kq",
+      operation: "create",
+      record: {
+        $type: "app.bsky.feed.post",
+        text: "Look https://example.com/a",
+        facets: [{ index: { byteStart: 5, byteEnd: 26 }, features: [{ $type: "app.bsky.richtext.facet#link", uri: "https://example.com/a" }] }],
+        createdAt: "2026-04-03T10:00:00.000Z",
+        ...(embed ? { embed } : {}),
+      },
+    });
+
+    const quoted = await translator.translate(record({
+      $type: "app.bsky.embed.recordWithMedia",
+      record: { $type: "app.bsky.embed.record", record: { uri: "at://did:plc:bob/app.bsky.feed.post/1", cid: "bafyquoted" } },
+      media: {
+        $type: "app.bsky.embed.external",
+        external: { uri: "javascript:alert(1)", title: "x", description: "" },
+      },
+    }), translationContext);
+    // The javascript: card is dropped; a post by our own account may then build one itself.
+    expect(quoted && "content" in quoted ? quoted.content.linkPreview : undefined).toBeNull();
+    expect(mockedFetchOpenGraph).toHaveBeenCalledWith("https://example.com/a");
+
+    mockedFetchOpenGraph.mockReset();
+    const card = await translator.translate(record({
+      $type: "app.bsky.embed.recordWithMedia",
+      record: { $type: "app.bsky.embed.record", record: { uri: "at://did:plc:bob/app.bsky.feed.post/1", cid: "bafyquoted" } },
+      media: {
+        $type: "app.bsky.embed.external",
+        external: { uri: "https://example.com/a", title: "Pay \u202Emoc.knab\u202C\u0007", description: "d" },
+      },
+    }), translationContext);
+    expect(card && "content" in card ? card.content.linkPreview : undefined).toEqual({
+      uri: "https://example.com/a", title: "Pay moc.knab", description: "d", thumbUrl: null,
+    });
+    expect(mockedFetchOpenGraph).not.toHaveBeenCalled();
+
+    const observed = await translator.translate(record(undefined), { ...translationContext, fetchLinkPreviews: false });
+    expect(observed && "content" in observed ? observed.content.linkPreview : undefined).toBeNull();
+    expect(mockedFetchOpenGraph).not.toHaveBeenCalled();
   });
 });

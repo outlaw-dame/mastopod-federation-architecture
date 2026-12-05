@@ -47,6 +47,11 @@ npm exec -- vitest run \
   src/protocol-bridge/tests/CanonicalMediaIdentity.test.ts \
   src/protocol-bridge/tests/BridgeMediaDescriptorDurability.test.ts \
   src/feed/tests/FeedMediaLinker.test.ts \
+  src/utils/tests/safeHttp.test.ts \
+  src/utils/tests/textSanitize.test.ts \
+  src/protocol-bridge/tests/OpenGraphSecurity.test.ts \
+  src/protocol-bridge/tests/OpenGraphAuthorAttribution.test.ts \
+  src/protocol-bridge/tests/ProtocolBridgeNoteLinkPreview.test.ts \
   src/admin/moderation/media-takedowns.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeAltTextParity.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeQuoteParity.test.ts \

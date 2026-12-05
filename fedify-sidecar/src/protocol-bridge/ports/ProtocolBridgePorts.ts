@@ -12,6 +12,14 @@ export interface ActivityObjectResolutionOptions {
 
 export interface TranslationContext {
   now?: () => Date;
+  /**
+   * Whether translating may fetch a linked page to build its preview card.
+   * Only the author's own server should: for posts observed from other
+   * servers (and from both networks' firehoses) the card the post carries is
+   * used, and nothing is fetched, so a remote post can't make us request
+   * pages, profiles or Safe Browsing lookups. Defaults to true.
+   */
+  fetchLinkPreviews?: boolean;
   resolveActorRef(ref: CanonicalActorRef): Promise<CanonicalActorRef>;
   resolveObjectRef(ref: CanonicalObjectRef): Promise<CanonicalObjectRef>;
   resolveBlobUrl?(did: string, cid: string): Promise<string | null>;

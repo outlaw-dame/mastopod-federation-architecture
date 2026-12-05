@@ -5,7 +5,6 @@ import type { ProtocolTranslator } from "../../registry/TranslatorRegistry.js";
 import { buildCanonicalIntentId } from "../../idempotency/CanonicalIntentIdBuilder.js";
 import { htmlToCanonicalBlocks } from "../../text/HtmlToCanonicalBlocks.js";
 import { collectApCustomEmojis } from "../../../utils/apCustomEmojis.js";
-import { fetchOpenGraph } from "../../../utils/opengraph.js";
 import {
   buildAttachments,
   buildTagFacets,
@@ -175,27 +174,10 @@ export async function translateDirectMessageActivity(
     return [facet];
   });
 
-  // Link preview: first link-type facet URL (non-blocking, silently skip on failure)
-  const firstLinkUrl = facets.find((f) => f.type === "link")?.url ?? null;
-  let linkPreview: CanonicalDirectMessageIntent["linkPreview"] = null;
-  if (firstLinkUrl) {
-    try {
-      const og = await fetchOpenGraph(firstLinkUrl);
-      if (og) {
-        linkPreview = {
-          uri: og.uri,
-          title: og.title,
-          description: og.description ?? null,
-          thumbUrl: og.thumbUrl ?? null,
-          ...(og.authorName ? { authorName: og.authorName } : {}),
-          ...(og.authorUrl ? { authorUrl: og.authorUrl } : {}),
-          ...(og.authors && og.authors.length > 0 ? { authors: og.authors } : {}),
-        };
-      }
-    } catch {
-      // Link preview is best-effort
-    }
-  }
+  // No link preview for direct messages: fetching the page (and asking Safe
+  // Browsing about it) would tell outside services that a private message
+  // contained that link. Bluesky chat shows no external cards either.
+  const linkPreview: CanonicalDirectMessageIntent["linkPreview"] = null;
 
   const inReplyTo = await resolveOptionalObjectRef(activity.object?.["inReplyTo"], ctx);
 

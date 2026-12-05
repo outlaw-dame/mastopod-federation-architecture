@@ -67,6 +67,7 @@ export interface UnifiedFeedBridgeOptions {
  */
 function buildObserveOnlyContext(): TranslationContext {
   return {
+    fetchLinkPreviews: false,
     resolveActorRef: async (ref) => ref,
     resolveObjectRef: async (ref) => ref,
   };

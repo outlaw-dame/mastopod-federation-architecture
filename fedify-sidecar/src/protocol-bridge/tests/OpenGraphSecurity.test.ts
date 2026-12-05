@@ -6,6 +6,8 @@ const { requestMock } = vi.hoisted(() => ({
 
 vi.mock("undici", () => ({
   request: requestMock,
+  // The guarded dispatcher (safeHttp.ts) is built but never dials: request is mocked.
+  Agent: class {},
 }));
 
 import { fetchOpenGraph } from "../../utils/opengraph.js";
@@ -49,6 +51,36 @@ describe("OpenGraph preview fetching security", () => {
       uri: "https://example.com/post",
       title: "Unsafe OG",
       description: undefined,
+      thumbUrl: undefined,
+    });
+  });
+
+  it("refuses 0.0.0.0, IPv4-mapped loopback and cloud metadata addresses", async () => {
+    await expect(fetchOpenGraph("http://0.0.0.0:8080/page")).resolves.toBeNull();
+    await expect(fetchOpenGraph("http://[::ffff:127.0.0.1]/page")).resolves.toBeNull();
+    await expect(fetchOpenGraph("http://169.254.169.254/latest/meta-data/")).resolves.toBeNull();
+    expect(requestMock).not.toHaveBeenCalled();
+  });
+
+  it("drops an internal image, ignores og:url on another site, and cleans the text", async () => {
+    requestMock.mockResolvedValueOnce({
+      statusCode: 200,
+      headers: { "content-type": "text/html" },
+      body: mockHtmlBody(`
+        <head>
+          <title>ignored</title>
+          <meta property="og:title" content="Pay at ‮moc.knab‬&#x2014;today" />
+          <meta property="og:description" content="Line one&#10;&#10;&#10;&#10;Line two &#99999999;" />
+          <meta property="og:url" content="https://bank.example/login" />
+          <meta property="og:image" content="http://169.254.169.254/latest/meta-data/iam" />
+        </head>
+      `),
+    });
+    const parsed = await fetchOpenGraph("https://news.example/story");
+    expect(parsed).toEqual({
+      uri: "https://news.example/story",
+      title: "Pay at moc.knab—today",
+      description: "Line one\n\nLine two �",
       thumbUrl: undefined,
     });
   });
