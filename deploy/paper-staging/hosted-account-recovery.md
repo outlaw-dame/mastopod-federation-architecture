@@ -491,17 +491,33 @@ and real Redpanda 26.2.6 proof passed at
 frame bytes, 6,666,872 serialized bytes, SHA-256 matched in both none
 and Zstd arms. The Zstd arm used a 16 MiB ceiling. These are not signed
 commit or throughput proofs. Full benchmark/scale CI remains required.
-Historical expanded batches, aggregate decoder concurrency/RSS, gzip
+PR #268's RF3 gate failed twice: Zstd-2 won both runs, although Zstd-1
+was eligible. Independent aggregate trials also favored level 2, but
+the repeated matched matrix favored level 1 and rejected level 2.
+Retain the existing default and gate; do not merge #268 on this evidence.
+Stacked proof PR #271 measured peak RSS of approximately 260, 387, 490
+and 815 MiB for 1, 2, 4 and 8 simultaneous 64 MiB decodes in fresh
+Node 22 processes, respectively. All three waves per arm verified
+SHA-256; a corrupt frame did not prevent a valid decode. This is not a
+Kafka consumer memory budget or deployed concurrency limiter.
+Historical expanded batches, aggregate consumer admission/RSS, gzip
 expansion, and all independently deployed consumers need verification
 before enabling a fleet-wide limit. Never skip an oversized retained
 batch or advance its offset without processing.
 
-Railway read-only inspection: `redpanda-data` exists; the broker
-has no recorded volume backups or backup schedule. The last 24 hours
+Railway read-only inspection: `redpanda-data` exists; initially the broker
+had no recorded volume backups or backup schedule. The last 24 hours
 showed average CPU 0.001819 reported cores, average memory 0.22527 GB,
 latest disk 0.08290 GB and zero reported network traffic. None of
 these establish that the broker is empty, disposable, or unused.
-No broker image, volume or service was changed.
+No broker image or attached volume was changed. A manual 82 MB backup,
+`453dcd2d-6919-4426-958b-a7ab0215708a`, was confirmed in Railway
+(2026-12-05T10:48:50.755Z). This is a running-volume snapshot, not a
+quiesced or restored application-consistent recovery point. A temporary
+private inventory service failed before boot on registry HTTP 429;
+it was deleted and the environment verified free of staged changes.
+Topic, ACL and offset inventory remains unavailable. Preserve the live
+v24.1.3 broker and volume until these migration gates pass.
 
 Migration gate (nonactivated):
 1. From the authorized private operator environment, inventory actual
@@ -540,8 +556,22 @@ Vendor sources:
 - https://docs.redpanda.com/streaming/24.3/upgrade/rolling-upgrade/
 - https://nodejs.org/download/release/latest-jod/docs/api/zlib.html
 
+#### Hosted dataset claim consumption
+
+ActivityPods PR #388 passed all nine exact-head checks and Codex code
+review at `02849e637fa12200053aad75389b4c9f671ed4c1` and merged only
+into draft #335 at `77b3c0711d88f567249cbac1d24aaffc1f266954`.
+It reuses the reservation and dataset claim ledgers, limits the hosted
+admin login to two scoped functions, checks current provider/coordinator/
+issuer/admin scope and exact signed claim, and serializes consumption.
+Real disposable PG18 TLS proved one admission and two reconciliation
+outcomes across concurrent pools, issuer scope withdrawal denial, and
+no completion grant. SQL trusts the isolated verifier's digest; protect
+its login and process boundary. A pending claim is not a created dataset.
+
 The remaining work is provider-to-coordinator authenticated transport,
-hosted dataset-admin admission and verified Fuseki TLS, canonical
+actual provider pool admission, authenticated dataset-admin network
+transport, verified Fuseki TLS and dataset reconciliation, canonical
 completion and actual isolated deployment. A signed
 ticket is not independent current owner consent or immutable witness
 evidence. The administrator must revalidate the current scope and
