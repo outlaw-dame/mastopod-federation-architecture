@@ -88,6 +88,12 @@ export interface ConversationBackfillLimits {
   maxConcurrentPasses: number;
   /** Fetches in flight within one pass. Default 4. */
   fetchConcurrency: number;
+  /**
+   * Passes started per minute by posts from one server. Default 10. A
+   * reply decides what a pass reads (its context and collections), so one
+   * sender can't keep every pass busy or steer them all at one host.
+   */
+  maxPassesPerSourceHostPerMinute: number;
 }
 
 export const DEFAULT_CONVERSATION_BACKFILL_LIMITS: ConversationBackfillLimits = {
@@ -100,6 +106,7 @@ export const DEFAULT_CONVERSATION_BACKFILL_LIMITS: ConversationBackfillLimits = 
   objectCooldownSeconds: 6 * 3600,
   maxConcurrentPasses: 4,
   fetchConcurrency: 4,
+  maxPassesPerSourceHostPerMinute: 10,
 };
 
 /** What a pass remembers about a post it fetched, so later passes skip the request. */
@@ -109,6 +116,8 @@ export interface KnownPost {
   /** `contextHistory` (FEP-f228 activities variant / FEP-171b container). */
   history?: string;
   replies?: string;
+  /** sha256 of the post as last read, so an unchanged post isn't published again. */
+  fp?: string;
 }
 
 export type ObjectClaim = { claimed: true } | { claimed: false; known: KnownPost | null };
@@ -156,8 +165,8 @@ export interface ConversationBackfillDeps {
 }
 
 export type ConversationBackfillEvent =
-  | { kind: "pass"; outcome: "done" | "skipped-busy" | "skipped-cooldown" | "no-thread" | "error"; detail?: string }
-  | { kind: "post"; outcome: "published" | "screened" | "rejected" | "fetch-failed" | "known"; route: BackfillRoute; reason?: string }
+  | { kind: "pass"; outcome: "done" | "skipped-busy" | "skipped-source-rate" | "skipped-cooldown" | "no-thread" | "error"; detail?: string }
+  | { kind: "post"; outcome: "published" | "unchanged" | "screened" | "rejected" | "fetch-failed" | "known"; route: BackfillRoute; reason?: string }
   | { kind: "route"; route: "context" | "history" | "replies" };
 
 export interface ConversationBackfillTrigger {
@@ -297,6 +306,7 @@ function parseKnown(raw: string | null): KnownPost | null {
       const entry = value[key];
       if (typeof entry === "string" && httpsHostOf(entry)) known[key] = entry;
     }
+    if (typeof value["fp"] === "string" && /^[0-9a-f]{64}$/u.test(value["fp"])) known.fp = value["fp"];
     return known;
   } catch {
     return null;
@@ -343,6 +353,12 @@ export class ConversationBackfillService {
       this.emit({ kind: "pass", outcome: "skipped-busy" });
       return null;
     }
+    const sourceId = typeof input.deliveredPost?.["id"] === "string" ? (input.deliveredPost["id"] as string) : input.postId;
+    const sourceHost = sourceId ? httpsHostOf(sourceId) : null;
+    if (sourceHost && !this.takeSourceSlot(sourceHost)) {
+      this.emit({ kind: "pass", outcome: "skipped-source-rate" });
+      return null;
+    }
     this.running++;
     try {
       return await this.runPass(input, sink);
@@ -352,6 +368,26 @@ export class ConversationBackfillService {
     } finally {
       this.running--;
     }
+  }
+
+  /** Passes started in the last minute, per sending server (in-process). */
+  private readonly sourcePasses = new Map<string, number[]>();
+
+  private takeSourceSlot(host: string): boolean {
+    const now = Date.now();
+    const recent = (this.sourcePasses.get(host) ?? []).filter((at) => now - at < 60_000);
+    if (recent.length >= this.limits.maxPassesPerSourceHostPerMinute) {
+      this.sourcePasses.set(host, recent);
+      return false;
+    }
+    recent.push(now);
+    this.sourcePasses.set(host, recent);
+    if (this.sourcePasses.size > 10_000) {
+      for (const [key, times] of this.sourcePasses) {
+        if (times.every((at) => now - at >= 60_000)) this.sourcePasses.delete(key);
+      }
+    }
+    return true;
   }
 
   private async runPass(input: ConversationBackfillTrigger, sink: ConversationBackfillSink): Promise<ConversationBackfillResult | null> {
@@ -417,9 +453,11 @@ export class ConversationBackfillService {
       parent = pointers.parent;
     }
 
-    // 2. One pass per thread per cooldown.
+    // 2. One pass per thread per cooldown. The thread is named by its first
+    // post's verified id (never by a context address a server states, which
+    // another thread's server could claim too).
     const contextUri = root.context ?? seed.context;
-    const threadKey = contextUri ?? root.id;
+    const threadKey = root.id;
     if (!(await this.deps.claims.claimThread(threadKey, this.limits.threadCooldownSeconds))) {
       this.emit({ kind: "pass", outcome: "skipped-cooldown" });
       return this.result(pass, threadKey);
@@ -569,7 +607,12 @@ export class ConversationBackfillService {
       while (index < unique.length) {
         if (this.exhausted(pass)) return;
         const id = unique[index++]!;
-        results.push(await this.fetchPost(id, route, pass, sink, threadKey));
+        try {
+          results.push(await this.fetchPost(id, route, pass, sink, threadKey));
+        } catch {
+          // one post's failure (a store or publish error) never stops the others
+          results.push({ kind: "none" });
+        }
       }
     };
     await Promise.all(Array.from({ length: Math.max(1, this.limits.fetchConcurrency) }, worker));
@@ -592,15 +635,18 @@ export class ConversationBackfillService {
     if (!httpsHostOf(id)) return { kind: "none" };
     pass.seen.add(id);
     const ttl = this.limits.objectCooldownSeconds;
-    if (!options.force) {
-      const claim = await this.deps.claims.claimObject(id, ttl);
-      if (!claim.claimed) {
-        this.emit({ kind: "post", outcome: "known", route });
-        return { kind: "known", known: claim.known };
-      }
+    const claim = await this.deps.claims.claimObject(id, ttl);
+    if (!claim.claimed && !options.force) {
+      this.emit({ kind: "post", outcome: "known", route });
+      return { kind: "known", known: claim.known };
     }
+    // Only a claim this pass took is given back on failure.
+    const release = async () => {
+      if (claim.claimed) await this.deps.claims.releaseObject(id).catch(() => undefined);
+    };
+    const previousFp = claim.claimed ? undefined : claim.known?.fp;
     if (this.exhausted(pass) || pass.pausedHosts.has(hostOf(id))) {
-      if (!options.force) await this.deps.claims.releaseObject(id).catch(() => undefined);
+      await release();
       pass.truncated = true;
       return { kind: "none" };
     }
@@ -618,7 +664,7 @@ export class ConversationBackfillService {
         TRANSIENT_REFUSALS.has(fetched.reason) ||
         (fetched.reason === "remote-status" && (fetched.status >= 500 || fetched.status === 429));
       if (fetched.reason === "rate-limited") pass.pausedHosts.add(hostOf(id));
-      if (transient && !options.force) await this.deps.claims.releaseObject(id).catch(() => undefined);
+      if (transient) await release();
       this.emit({ kind: "post", outcome: "fetch-failed", route, reason: fetched.reason });
       return { kind: "none" };
     }
@@ -630,16 +676,30 @@ export class ConversationBackfillService {
     }
     const post = verdict.post;
     pass.fetched.add(id);
-    await this.deps.claims.rememberObject(id, pointersOf(post.object), ttl).catch(() => undefined);
+    const fp = fingerprintOf(post.object);
+    if (previousFp === fp) {
+      // Read again (the first post, for its counts) and unchanged: nothing new to publish.
+      this.emit({ kind: "post", outcome: "unchanged", route });
+      return { kind: "post", post };
+    }
 
     const refusal = await sink.screen(post);
     if (refusal) {
+      await this.deps.claims.rememberObject(id, { ...pointersOf(post.object), fp }, ttl).catch(() => undefined);
       pass.screened++;
       this.emit({ kind: "post", outcome: "screened", route, reason: refusal });
       // Not published, but its replies are still followed.
       return { kind: "post", post };
     }
-    await sink.publish(post, route, threadKey);
+    try {
+      await sink.publish(post, route, threadKey);
+    } catch (error) {
+      // Not kept as read, so a later pass tries it again.
+      await release();
+      this.emit({ kind: "post", outcome: "fetch-failed", route, reason: "publish-failed" });
+      throw error;
+    }
+    await this.deps.claims.rememberObject(id, { ...pointersOf(post.object), fp }, ttl).catch(() => undefined);
     pass.published++;
     this.emit({ kind: "post", outcome: "published", route });
     return { kind: "post", post };
@@ -775,6 +835,17 @@ function carriedPostId(activity: Record<string, unknown>, depth = 0): string | n
   if (!CONVERSATION_POST_TYPES.has(type)) return null;
   const id = object["id"];
   return typeof id === "string" && httpsHostOf(id) ? id : null;
+}
+
+function fingerprintOf(object: Record<string, unknown>): string {
+  return createHash("sha256").update(stableStringify(object)).digest("hex");
+}
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`).join(",")}}`;
 }
 
 function pointersOf(object: Record<string, unknown>): KnownPost {

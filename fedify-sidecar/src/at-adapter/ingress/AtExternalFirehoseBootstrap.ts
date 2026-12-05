@@ -167,6 +167,7 @@ export function buildAtExternalFirehoseBootstrap(
   if (
     options.threadBackfill?.enabled !== false &&
     typeof threadRedis.set === "function" &&
+    typeof threadRedis.get === "function" &&
     typeof threadRedis.del === "function"
   ) {
     const settings = options.threadBackfill ?? {};

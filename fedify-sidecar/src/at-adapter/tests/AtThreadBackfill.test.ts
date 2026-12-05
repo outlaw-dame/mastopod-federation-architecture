@@ -30,26 +30,33 @@ function reply(parent = PARENT, root = ROOT) {
 
 class MemoryClaims implements AtThreadBackfillClaims {
   threads = new Set<string>();
-  posts = new Set<string>();
+  posts = new Map<string, string | null>();
   async claimThread(rootUri: string) {
     if (this.threads.has(rootUri)) return false;
     this.threads.add(rootUri);
     return true;
   }
   async claimPost(postUri: string) {
-    if (this.posts.has(postUri)) return false;
-    this.posts.add(postUri);
-    return true;
+    if (this.posts.has(postUri)) return { claimed: false, remembered: this.posts.get(postUri) ?? null };
+    this.posts.set(postUri, null);
+    return { claimed: true, remembered: null };
+  }
+  async rememberPost(postUri: string, value: string) {
+    this.posts.set(postUri, value);
   }
   async releasePost(postUri: string) {
     this.posts.delete(postUri);
   }
 }
 
+const postCalls = (fetchRecord: ReturnType<typeof vi.fn>) =>
+  fetchRecord.mock.calls.filter((call) => call[1] === "app.bsky.feed.post");
+
 function harness(opts: { index?: AtThreadIndex; records?: Record<string, AtRecordFetchResult>; local?: string[] } = {}) {
   const published: Array<{ post: AtThreadPost; route: string }> = [];
   const fetchRecord = vi.fn(async (did: string, collection: string, rkey: string): Promise<AtRecordFetchResult> => {
     const key = `at://${did}/${collection}/${rkey}`;
+    if (collection === "app.bsky.feed.threadgate") return opts.records?.[key] ?? { status: "absent", rev: "3jzfcijpj2z3c" };
     return opts.records?.[key] ?? { status: "found", rev: "3jzfcijpj2z3c", cid: `bafy-${rkey}`, record: { text: key } };
   });
   const claims = new MemoryClaims();
@@ -94,19 +101,24 @@ describe("AtThreadBackfill", () => {
     expect(published.map((p) => `${p.route}:${p.post.uri}`)).toEqual([`parent:${PARENT}`, `root:${ROOT}`, `thread:${other}`]);
     expect(published.find((p) => p.post.uri === ROOT)?.post.counts).toEqual({ likeCount: 12, replyCount: 3 });
     // Every post read from its own author's repo.
-    expect(fetchRecord.mock.calls.map((call) => call[0])).toEqual([BOB, ALICE, CAROL]);
+    expect(postCalls(fetchRecord).map((call) => call[0])).toEqual([BOB, ALICE, CAROL]);
   });
 
   it("leaves out replies the first post's author hid, deleted posts and local accounts' posts", async () => {
     const hidden = uri(CAROL, "3jzfcijpj2z2c");
     const deleted = uri(DAN, "3jzfcijpj2z2e");
     const local = uri("did:plc:llllllllllllllllllllllll", "3jzfcijpj2z2f");
+    // The index (Constellation, say) knows nothing about hidden replies: the
+    // first post's author's threadgate, read from their repo, does.
     const index: AtThreadIndex = {
-      listThread: async () => ({ posts: [ROOT, hidden, deleted, local], counts: new Map(), hidden: new Set([hidden]) }),
+      listThread: async () => ({ posts: [ROOT, hidden, deleted, local], counts: new Map(), hidden: new Set<string>() }),
     };
     const { backfill, published } = harness({
       index,
-      records: { [deleted]: { status: "absent", rev: "3jzfcijpj2z3c" } },
+      records: {
+        [deleted]: { status: "absent", rev: "3jzfcijpj2z3c" },
+        [`at://${ALICE}/app.bsky.feed.threadgate/3jzfcijpj2z2a`]: { status: "found", rev: "r", cid: "bafygate", record: { hiddenReplies: [hidden] } },
+      },
       local: ["did:plc:llllllllllllllllllllllll"],
     });
 
@@ -137,13 +149,53 @@ describe("AtThreadBackfill", () => {
     await backfill.triggerFromReply({ did: DAN, rkey: "3jzfcijpj2z2d", record: reply() });
     await backfill.triggerFromReply({ did: DAN, rkey: "3jzfcijpj2z2e", record: reply() });
     expect(listThread).toHaveBeenCalledTimes(1);
-    expect(fetchRecord.mock.calls.filter((call) => call[0] === ALICE)).toHaveLength(1);
+    expect(postCalls(fetchRecord).filter((call) => call[0] === ALICE)).toHaveLength(1);
 
     claims.threads.clear();
     await backfill.triggerFromReply({ did: DAN, rkey: "3jzfcijpj2z2f", record: reply() });
     expect(listThread).toHaveBeenCalledTimes(2);
-    expect(fetchRecord.mock.calls.filter((call) => call[0] === ALICE)).toHaveLength(2);
-    expect(fetchRecord.mock.calls.filter((call) => call[0] === BOB)).toHaveLength(1);
+    expect(postCalls(fetchRecord).filter((call) => call[0] === ALICE)).toHaveLength(2);
+    expect(postCalls(fetchRecord).filter((call) => call[0] === BOB)).toHaveLength(1);
+  });
+
+  it("publishes the first post again only when its record or counts moved", async () => {
+    let likes = 5;
+    const listThread = vi.fn(async () => ({ posts: [ROOT], counts: new Map([[ROOT, { likeCount: likes }]]), hidden: new Set<string>() }));
+    const { backfill, published, claims } = harness({ index: { listThread } });
+    await backfill.triggerFromReply({ did: DAN, rkey: "3jzfcijpj2z2d", record: reply() });
+    claims.threads.clear();
+    await backfill.triggerFromReply({ did: DAN, rkey: "3jzfcijpj2z2e", record: reply() });
+    expect(published.filter((p) => p.post.uri === ROOT)).toHaveLength(1);
+    likes = 6;
+    claims.threads.clear();
+    await backfill.triggerFromReply({ did: DAN, rkey: "3jzfcijpj2z2f", record: reply() });
+    expect(published.filter((p) => p.post.uri === ROOT).map((p) => p.post.counts)).toEqual([{ likeCount: 5 }, { likeCount: 6 }]);
+  });
+
+  it("a failed re-read of the first post does not drop the claim another pass holds", async () => {
+    const listThread = vi.fn(async () => ({ posts: [ROOT], counts: new Map(), hidden: new Set<string>() }));
+    const { backfill, claims } = harness({ index: { listThread }, records: { [ROOT]: { status: "failed", reason: "timeout" } } });
+    claims.posts.set(ROOT, "held-by-another-pass");
+    await backfill.triggerFromReply({ did: DAN, rkey: "3jzfcijpj2z2d", record: reply() });
+    expect(claims.posts.get(ROOT)).toBe("held-by-another-pass");
+  });
+
+  it("keeps going when publishing one post fails", async () => {
+    const other = uri(CAROL, "3jzfcijpj2z2c");
+    const index: AtThreadIndex = { listThread: async () => ({ posts: [ROOT, other], counts: new Map(), hidden: new Set() }) };
+    const published: string[] = [];
+    const backfill = new AtThreadBackfill({
+      fetchRecord: async (did, collection, rkey) =>
+        collection === "app.bsky.feed.post" ? { status: "found", rev: "r", cid: `bafy-${rkey}`, record: {} } : { status: "absent", rev: "r" },
+      index,
+      claims: new MemoryClaims(),
+      publish: async (post) => {
+        if (post.uri === PARENT) throw new Error("broker down");
+        published.push(post.uri);
+      },
+    });
+    await backfill.triggerFromReply({ did: DAN, rkey: "3jzfcijpj2z2d", record: reply() });
+    expect(published).toEqual([ROOT, other]);
   });
 
   it("does nothing for a post that is not a reply", async () => {

@@ -1148,6 +1148,14 @@ export class InboundWorker {
       let verifiedActorUri: string | null;
       if (envelope.headers["x-origin-reconciliation"] === "true" && !envelope.verification) {
         const confirmed = await this.confirmOriginReconciliation(activity);
+        if (!confirmed.ok && confirmed.transient && envelope.attempt < 4) {
+          // The origin couldn't be read just now (rate limit, timeout, 5xx):
+          // try again later rather than lose the edit or delete.
+          const nextAttempt = envelope.attempt + 1;
+          await this.queue.enqueueInbound({ ...envelope, attempt: nextAttempt, notBeforeMs: Date.now() + backoffMs(nextAttempt) });
+          await this.queue.ack("inbound", messageId);
+          return;
+        }
         if (!confirmed.ok) {
           metrics.inboundActivityPubActivities.inc({ stage: "rejected", activity_type: activityType });
           await this.queue.moveToDlq("inbound", envelope, `Origin reconciliation not confirmed: ${confirmed.reason}`);
@@ -1835,11 +1843,13 @@ export class InboundWorker {
         }
 
         // Step 6.9: Conversation backfill (fault-isolated, not awaited).
-        if (this.config.conversationBackfillService && (isPublic || relayHydrated)) {
+        // Not for what origin reconciliation re-applied: that would only
+        // start the same work again for a post we already handled.
+        if (this.config.conversationBackfillService && (isPublic || relayHydrated) && !originReconciled) {
           this.triggerConversationBackfill(activity, verifiedActorUri, envelope.envelopeId, relayHydrated?.activity?.["object"]);
         }
 
-        if (this.config.originReconciliationService && isPublic) {
+        if (this.config.originReconciliationService && isPublic && !originReconciled) {
           const noteObject = extractNoteObject(activity);
           if (noteObject) {
             this.config.originReconciliationService.scheduleFromActivity(activity).catch((err: Error) => {
@@ -2254,7 +2264,7 @@ export class InboundWorker {
    */
   private async confirmOriginReconciliation(activity: any): Promise<
     | { ok: true; activity: Record<string, unknown>; authorUri: string; objectId: string; counts: OriginEngagementCounts | null }
-    | { ok: false; reason: string }
+    | { ok: false; reason: string; transient?: boolean }
   > {
     const fetch = this.config.originConfirmFetch;
     if (!fetch) return { ok: false, reason: "no-origin-fetch" };
@@ -2268,16 +2278,26 @@ export class InboundWorker {
     try {
       fetched = await fetch({ url: objectId });
     } catch {
-      return { ok: false, reason: "fetch-failed" };
+      return { ok: false, reason: "fetch-failed", transient: true };
+    }
+    if (
+      !fetched.ok &&
+      (["rate-limited", "timeout", "network", "signing-failed"].includes(fetched.reason) ||
+        (fetched.reason === "remote-status" && (fetched.status >= 500 || fetched.status === 429)))
+    ) {
+      return { ok: false, reason: `fetch-${fetched.reason}`, transient: true };
     }
 
     if (type === "Delete") {
       const actorUri = refOfValue(activity.actor);
       if (!actorUri || httpsHost(actorUri) !== objectHost) return { ok: false, reason: "cross-origin-actor" };
+      // Only an explicit answer counts: 410 Gone or a Tombstone. A 404 may
+      // just mean the post isn't visible to the instance actor (followers-
+      // only, direct), which says nothing about whether it was deleted.
       const gone =
-        (!fetched.ok && fetched.reason === "remote-status" && (fetched.status === 404 || fetched.status === 410)) ||
+        (!fetched.ok && fetched.reason === "remote-status" && fetched.status === 410) ||
         (fetched.ok && fetched.body && typeof fetched.body === "object" && (fetched.body as any).type === "Tombstone" && (fetched.body as any).id === objectId);
-      if (!gone) return { ok: false, reason: "origin-still-serves-post" };
+      if (!gone) return { ok: false, reason: "origin-not-gone" };
       return {
         ok: true,
         authorUri: actorUri,

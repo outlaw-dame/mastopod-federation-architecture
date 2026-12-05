@@ -226,8 +226,22 @@ describe("Inbound worker — origin reconciliation is confirmed by the origin", 
     expect(alive.redpanda.publishTombstone).not.toHaveBeenCalled();
   });
 
+  it("does not take a 404 as a delete (the post may only be hidden from the instance actor)", async () => {
+    const { worker, queue, redpanda } = setup({ confirm: () => ({ ok: false, status: 404, reason: "remote-status" }) });
+    await worker.run(envelope({ type: "Delete", id: "urn:d", actor: AUTHOR, object: POST }, { trusted: false, headers }));
+    expect(queue.moveToDlq).toHaveBeenCalledWith("inbound", expect.anything(), expect.stringContaining("origin-not-gone"));
+    expect(redpanda.publishTombstone).not.toHaveBeenCalled();
+  });
+
+  it("retries later when the origin can't be read just now", async () => {
+    const { worker, queue } = setup({ confirm: () => ({ ok: false, status: 429, reason: "rate-limited" }) });
+    await worker.run(envelope({ type: "Update", id: "urn:x", actor: AUTHOR, object: note() }, { trusted: false, headers }));
+    expect(queue.moveToDlq).not.toHaveBeenCalled();
+    expect(queue.enqueueInbound).toHaveBeenCalledWith(expect.objectContaining({ attempt: 1, notBeforeMs: expect.any(Number) }));
+  });
+
   it("refuses a Delete by an actor on another server", async () => {
-    const { worker, queue } = setup({ confirm: () => ({ ok: false, status: 404, reason: "remote-status" }) });
+    const { worker, queue } = setup({ confirm: () => ({ ok: false, status: 410, reason: "remote-status" }) });
     await worker.run(envelope({ type: "Delete", id: "urn:d", actor: "https://evil.example/u/e", object: POST }, { trusted: false, headers }));
     expect(queue.moveToDlq).toHaveBeenCalledWith("inbound", expect.anything(), expect.stringContaining("cross-origin-actor"));
   });

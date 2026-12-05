@@ -290,14 +290,14 @@ export const apRelayHydration = new Counter({
 
 export const apConversationBackfillPosts = new Counter({
   name: "fedify_ap_conversation_backfill_posts_total",
-  help: "Posts handled by conversation backfill, by outcome (published, screened, rejected, fetch-failed, known) and how they were found",
+  help: "Posts handled by conversation backfill, by outcome (published, unchanged, screened, rejected, fetch-failed, known) and how they were found",
   labelNames: ["outcome", "route"] as const,
   registers: [registry],
 });
 
 export const apConversationBackfillPasses = new Counter({
   name: "fedify_ap_conversation_backfill_passes_total",
-  help: "Conversation backfill passes by outcome (done, skipped-busy, skipped-cooldown, no-thread, error)",
+  help: "Conversation backfill passes by outcome (done, skipped-busy, skipped-source-rate, skipped-cooldown, no-thread, error)",
   labelNames: ["outcome"] as const,
   registers: [registry],
 });
@@ -311,7 +311,7 @@ export const apConversationBackfillRoutes = new Counter({
 
 export const atThreadBackfillPosts = new Counter({
   name: "fedify_at_thread_backfill_posts_total",
-  help: "Posts handled by ATProto thread backfill, by outcome (published, absent, failed, known, hidden) and how they were found (parent, root, thread)",
+  help: "Posts handled by ATProto thread backfill, by outcome (published, unchanged, absent, failed, known, hidden) and how they were found (parent, root, thread)",
   labelNames: ["outcome", "route"] as const,
   registers: [registry],
 });

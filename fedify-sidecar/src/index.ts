@@ -86,6 +86,7 @@ import {
   metrics as promMetrics,
 } from "./metrics/index.js";
 import { parseOAuthRouteRateLimitsFromEnv } from "./at-adapter/oauth/OAuthRateLimitConfig.js";
+import { normalizeHeaders } from "./utils/inbound-headers.js";
 // AT adapter — identity
 import { RedisIdentityBindingRepository } from "./core-domain/identity/RedisIdentityBindingRepository.js";
 // AT adapter — repo / alias
@@ -4516,18 +4517,6 @@ async function main() {
 /**
  * Normalize headers to lowercase keys
  */
-function normalizeHeaders(headers: Record<string, any>): Record<string, string> {
-  const normalized: Record<string, string> = {};
-  for (const [key, value] of Object.entries(headers)) {
-    if (typeof value === "string") {
-      normalized[key.toLowerCase()] = value;
-    } else if (Array.isArray(value)) {
-      normalized[key.toLowerCase()] = value[0];
-    }
-  }
-  return normalized;
-}
-
 /**
  * Graceful shutdown handler
  */

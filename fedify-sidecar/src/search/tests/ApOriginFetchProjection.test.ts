@@ -131,6 +131,18 @@ describe('AP projection of posts read from their origin', () => {
     expect(osClient.getAll()[0]?.text).toBe('edited');
   });
 
+  it('refuses a remote post whose id is on another host than its author', async () => {
+    await projector.onApFirehoseEvent({
+      origin: 'remote',
+      activity: { type: 'Create', actor: 'https://evil.example/users/m', object: note({ attributedTo: 'https://evil.example/users/m' }) },
+    });
+    await projector.onApFirehoseEvent({
+      origin: 'remote',
+      activity: { type: 'Update', actor: 'https://evil.example/users/m', object: note({ attributedTo: 'https://evil.example/users/m' }) },
+    });
+    expect(osClient.getAll()).toHaveLength(0);
+  });
+
   it('indexes Articles and FEP-044f quotes', async () => {
     await projector.onApFirehoseEvent({
       origin: 'remote',

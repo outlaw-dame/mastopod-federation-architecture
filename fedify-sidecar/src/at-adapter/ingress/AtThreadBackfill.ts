@@ -23,7 +23,7 @@
  * Blocks apply per post: a PDS host blocked here is never contacted, so only
  * that author's posts are missing; the spam screen runs on each post as on
  * any verified commit; replies the first post's author hid (threadgate
- * `hiddenReplies`) are left out. Per-user blocks and mutes are the viewer's,
+ * `hiddenReplies`, read from that author's own repo) are left out. Per-user blocks and mutes are the viewer's,
  * applied where a timeline or thread is read.
  *
  * Counts: ATProto has no single origin for them (likes live in the likers'
@@ -62,9 +62,14 @@ export interface AtThreadIndex {
 
 export interface AtThreadBackfillClaims {
   claimThread(rootUri: string, ttlSeconds: number): Promise<boolean>;
-  claimPost(uri: string, ttlSeconds: number): Promise<boolean>;
+  /** Claims a post; when read recently, gives back what was remembered about it. */
+  claimPost(uri: string, ttlSeconds: number): Promise<{ claimed: boolean; remembered: string | null }>;
+  /** Records what was published (record CID and counts), keeping the claim. */
+  rememberPost(uri: string, value: string, ttlSeconds: number): Promise<void>;
   releasePost(uri: string): Promise<void>;
 }
+
+export const THREADGATE_COLLECTION = "app.bsky.feed.threadgate";
 
 export type AtRecordFetchResult = ProvenRecord | { status: "failed"; reason: string; pdsHost?: string };
 
@@ -110,7 +115,7 @@ export const DEFAULT_AT_THREAD_BACKFILL_LIMITS: AtThreadBackfillLimits = {
 
 export type AtThreadBackfillEvent =
   | { kind: "pass"; outcome: "done" | "skipped-busy" | "skipped-cooldown" | "no-thread" | "error" }
-  | { kind: "post"; outcome: "published" | "absent" | "failed" | "known" | "hidden"; route: AtThreadRoute };
+  | { kind: "post"; outcome: "published" | "unchanged" | "absent" | "failed" | "known" | "hidden"; route: AtThreadRoute };
 
 const AT_URI = /^at:\/\/(did:(?:plc:[a-z2-7]{24}|web:[a-zA-Z0-9.:-]{1,253}))\/([a-zA-Z0-9.-]{1,317})\/([a-zA-Z0-9._:~-]{1,512})$/u;
 
@@ -174,13 +179,24 @@ export class AtThreadBackfill {
       if (!thread) threadOutcome = "no-thread";
     }
 
+    // Replies the first post's author hid, read from their own repo (the
+    // threadgate shares the first post's rkey), whatever the index says.
+    const hidden = new Set<string>(thread?.hidden ?? []);
+    if (thread) {
+      for (const uri of await this.hiddenRepliesOf(refs.root)) hidden.add(uri);
+    }
+
     // 1. The parent and the first post, from their authors' repos.
     for (const [uri, route] of [[refs.parent, "parent"], [refs.root, "root"]] as const) {
       if (seen.has(uri)) continue;
       seen.add(uri);
+      if (hidden.has(uri)) {
+        this.emit({ kind: "post", outcome: "hidden", route });
+        continue;
+      }
       fetched++;
       // The first post is read again on each thread pass, for fresh counts.
-      if (await this.fetchAndPublish(uri, route, thread?.counts.get(uri), route === "root" && thread !== null)) published++;
+      if (await this.safely(() => this.fetchAndPublish(uri, route, thread?.counts.get(uri), route === "root" && thread !== null))) published++;
     }
 
     if (!thread) {
@@ -193,7 +209,7 @@ export class AtThreadBackfill {
     const queue = listing.posts.filter((uri) => {
       if (seen.has(uri)) return false;
       seen.add(uri);
-      if (listing.hidden.has(uri)) {
+      if (hidden.has(uri)) {
         this.emit({ kind: "post", outcome: "hidden", route: "thread" });
         return false;
       }
@@ -204,7 +220,7 @@ export class AtThreadBackfill {
       while (index < queue.length && fetched < this.limits.maxPosts) {
         const uri = queue[index++]!;
         fetched++;
-        if (await this.fetchAndPublish(uri, "thread", listing.counts.get(uri))) published++;
+        if (await this.safely(() => this.fetchAndPublish(uri, "thread", listing.counts.get(uri)))) published++;
       }
     };
     await Promise.all(Array.from({ length: Math.max(1, this.limits.fetchConcurrency) }, worker));
@@ -212,18 +228,40 @@ export class AtThreadBackfill {
     return published;
   }
 
+  /** One post's failure (a store or publish error) never stops the others. */
+  private async safely(run: () => Promise<boolean>): Promise<boolean> {
+    try {
+      return await run();
+    } catch {
+      return false;
+    }
+  }
+
+  private async hiddenRepliesOf(rootUri: string): Promise<string[]> {
+    const root = parseAtUri(rootUri);
+    if (!root) return [];
+    const gate = await this.deps.fetchRecord(root.did, THREADGATE_COLLECTION, root.rkey).catch(() => null);
+    if (!gate || gate.status !== "found") return [];
+    const hiddenReplies = gate.record["hiddenReplies"];
+    return Array.isArray(hiddenReplies) ? hiddenReplies.filter((entry): entry is string => typeof entry === "string").slice(0, 1_000) : [];
+  }
+
   private async fetchAndPublish(uri: string, route: AtThreadRoute, counts: AtPostCounts | undefined, force = false): Promise<boolean> {
     const parsed = parseAtUri(uri);
     if (!parsed || parsed.collection !== POST_COLLECTION) return false;
     if (this.deps.isLocalDid && (await this.deps.isLocalDid(parsed.did).catch(() => false))) return false;
-    const claimed = await this.deps.claims.claimPost(uri, this.limits.postCooldownSeconds);
-    if (!claimed && !force) {
+    const claim = await this.deps.claims.claimPost(uri, this.limits.postCooldownSeconds);
+    if (!claim.claimed && !force) {
       this.emit({ kind: "post", outcome: "known", route });
       return false;
     }
+    // Only a claim this pass took is given back on failure.
+    const release = async () => {
+      if (claim.claimed) await this.deps.claims.releasePost(uri).catch(() => undefined);
+    };
     const result = await this.deps.fetchRecord(parsed.did, parsed.collection, parsed.rkey);
     if (result.status === "failed") {
-      await this.deps.claims.releasePost(uri).catch(() => undefined);
+      await release();
       this.emit({ kind: "post", outcome: "failed", route });
       return false;
     }
@@ -231,10 +269,22 @@ export class AtThreadBackfill {
       this.emit({ kind: "post", outcome: "absent", route });
       return false;
     }
-    await this.deps.publish(
-      { did: parsed.did, rkey: parsed.rkey, uri, cid: result.cid, rev: result.rev, record: result.record, ...(counts ? { counts } : {}) },
-      route,
-    );
+    // Read again for counts: publish only when the record or its counts moved.
+    const remembered = JSON.stringify({ cid: result.cid, counts: counts ?? null });
+    if (!claim.claimed && claim.remembered === remembered) {
+      this.emit({ kind: "post", outcome: "unchanged", route });
+      return false;
+    }
+    try {
+      await this.deps.publish(
+        { did: parsed.did, rkey: parsed.rkey, uri, cid: result.cid, rev: result.rev, record: result.record, ...(counts ? { counts } : {}) },
+        route,
+      );
+    } catch (error) {
+      await release();
+      throw error;
+    }
+    await this.deps.claims.rememberPost(uri, remembered, this.limits.postCooldownSeconds).catch(() => undefined);
     this.emit({ kind: "post", outcome: "published", route });
     return true;
   }
@@ -341,6 +391,8 @@ export class ConstellationThreadIndex implements AtThreadIndex {
 
 export interface AtThreadBackfillRedis {
   set(key: string, value: string, mode: "EX", ttlSeconds: number, nx: "NX"): Promise<string | null>;
+  set(key: string, value: string, mode: "EX", ttlSeconds: number): Promise<unknown>;
+  get(key: string): Promise<string | null>;
   del(...keys: string[]): Promise<number>;
 }
 
@@ -355,8 +407,15 @@ export class RedisAtThreadBackfillClaims implements AtThreadBackfillClaims {
     return (await this.redis.set(this.key("thread", rootUri), "1", "EX", ttlSeconds, "NX")) === "OK";
   }
 
-  async claimPost(uri: string, ttlSeconds: number): Promise<boolean> {
-    return (await this.redis.set(this.key("post", uri), "1", "EX", ttlSeconds, "NX")) === "OK";
+  async claimPost(uri: string, ttlSeconds: number): Promise<{ claimed: boolean; remembered: string | null }> {
+    const key = this.key("post", uri);
+    if ((await this.redis.set(key, "1", "EX", ttlSeconds, "NX")) === "OK") return { claimed: true, remembered: null };
+    const value = await this.redis.get(key);
+    return { claimed: false, remembered: value && value !== "1" ? value : null };
+  }
+
+  async rememberPost(uri: string, value: string, ttlSeconds: number): Promise<void> {
+    await this.redis.set(this.key("post", uri), value, "EX", ttlSeconds);
   }
 
   async releasePost(uri: string): Promise<void> {

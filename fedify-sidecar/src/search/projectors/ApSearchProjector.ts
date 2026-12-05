@@ -66,6 +66,9 @@ export class ApSearchProjector {
         const authorUri = typeof attributedTo === 'string' ? attributedTo : attributedTo?.id;
         if (!actorUri || authorUri !== actorUri) return;
       }
+      // A remote server speaks only for posts on its own host: otherwise one
+      // server could claim another's post id and take its search document.
+      if (event.origin !== 'local' && !ApSearchProjector.sameHost(object.id, actorUri)) return;
       authorDocument = activity.actor && typeof activity.actor === 'object' ? activity.actor : undefined;
       const originFetch = event.meta?.originFetch;
       if (originFetch) {
@@ -274,6 +277,15 @@ export class ApSearchProjector {
     const hashtags = Array.from(new Set([...fromTags, ...fromContent]));
 
     return hashtags.length > 0 ? hashtags : undefined;
+  }
+
+  private static sameHost(objectId: unknown, actorUri: unknown): boolean {
+    if (typeof objectId !== 'string' || typeof actorUri !== 'string') return false;
+    try {
+      return new URL(objectId).host.toLowerCase() === new URL(actorUri).host.toLowerCase();
+    } catch {
+      return false;
+    }
   }
 
   private extractQuoteUrl(object: any): string | undefined {

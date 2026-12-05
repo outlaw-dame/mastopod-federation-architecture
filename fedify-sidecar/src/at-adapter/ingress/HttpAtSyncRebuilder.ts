@@ -41,6 +41,8 @@ export interface HttpAtSyncRebuilderOptions {
   originFailureCacheTtlMs?: number;
   /** True when a PDS host is blocked here: its records are never fetched. */
   isBlockedHost?: (host: string) => Promise<boolean>;
+  /** Single-record reads (conversation backfill) per PDS host per minute. Default 120. */
+  recordReadsPerHostPerMinute?: number;
 }
 
 interface SyncRebuildFailureCacheEntry {
@@ -80,10 +82,12 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
   private readonly originFailureCache = new Map<string, SyncRebuildFailureCacheEntry>();
   private readonly inFlightRebuilds = new Map<string, Promise<SyncRebuildResult>>();
   private readonly isBlockedHost?: (host: string) => Promise<boolean>;
+  private readonly recordReadsPerHostPerMinute: number;
 
   public constructor(options: HttpAtSyncRebuilderOptions) {
     this.repoRegistry = options.repoRegistry;
     this.isBlockedHost = options.isBlockedHost;
+    this.recordReadsPerHostPerMinute = clampInteger(options.recordReadsPerHostPerMinute ?? 120, 1, 10_000);
     this.identityResolver = options.identityResolver;
     this.httpClient = new AtIngressHttpClient({
       fetchImpl: options.fetchImpl,
@@ -235,6 +239,7 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
       }
       const originFailure = this.getOriginFailure(identity.pdsEndpoint);
       if (originFailure) return { status: "failed", reason: originFailure.reason, pdsHost };
+      if (!this.takeRecordRead(pdsHost)) return { status: "failed", reason: "rate-limited", pdsHost };
       const url = new URL("/xrpc/com.atproto.sync.getRecord", identity.pdsEndpoint);
       url.searchParams.set("did", did);
       url.searchParams.set("collection", collection);
@@ -247,8 +252,10 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
         });
       } catch (error) {
         // A record that doesn't exist is answered 400/404 RecordNotFound.
+        // RecordNotFound (400/404): the record isn't there (deleted, or the
+        // repo is gone). Not a failure to retry on every reply.
         const status = (error as { status?: number }).status;
-        if (status === 404 || status === 400) return { status: "failed", reason: "record not found", pdsHost };
+        if (status === 404 || status === 400) return { status: "absent", rev: "" };
         this.maybeCacheOriginFailure(identity.pdsEndpoint, error, "record proof fetch failed");
         throw error;
       }
@@ -264,6 +271,24 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
     } catch (error) {
       return { status: "failed", reason: error instanceof Error ? error.message : String(error) };
     }
+  }
+
+  /** Record reads per PDS host in the last minute (in-process). */
+  private readonly recordReads = new Map<string, number[]>();
+
+  private takeRecordRead(host: string): boolean {
+    const now = Date.now();
+    const recent = (this.recordReads.get(host) ?? []).filter((at) => now - at < 60_000);
+    if (recent.length >= this.recordReadsPerHostPerMinute) {
+      this.recordReads.set(host, recent);
+      return false;
+    }
+    recent.push(now);
+    this.recordReads.set(host, recent);
+    if (this.recordReads.size > 10_000) {
+      for (const [key, times] of this.recordReads) if (times.every((at) => now - at >= 60_000)) this.recordReads.delete(key);
+    }
+    return true;
   }
 
   private async fetchDiffCar(origin: string, did: string, since: string): Promise<Uint8Array> {

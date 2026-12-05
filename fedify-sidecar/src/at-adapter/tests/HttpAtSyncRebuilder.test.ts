@@ -392,9 +392,25 @@ describe("HttpAtSyncRebuilder.fetchProvenRecord", () => {
     expect(fetchImpl.mock.calls.map((call) => String(call[0])).some((url) => url.includes("getRecord"))).toBe(false);
   });
 
+  it("limits record reads per PDS host", async () => {
+    const repo = await provenRepo();
+    const car = await encodeCar(repo.commit.cid, [repo.commit, repo.root, repo.wanted]);
+    const fetchImpl = serving(repo.publicJwk, { [RECORD_URL("3jzfcijpj2z2c")]: car });
+    const rebuilder = new HttpAtSyncRebuilder({
+      repoRegistry: new InMemoryAtprotoRepoRegistry(),
+      identityResolver: new HttpAtIdentityResolver({ fetchImpl: fetchImpl as unknown as typeof fetch, maxAttempts: 1 }),
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      maxAttempts: 1,
+      recordReadsPerHostPerMinute: 2,
+    });
+    expect((await rebuilder.fetchProvenRecord(DID, "app.bsky.feed.post", "3jzfcijpj2z2c")).status).toBe("found");
+    expect((await rebuilder.fetchProvenRecord(DID, "app.bsky.feed.post", "3jzfcijpj2z2c")).status).toBe("found");
+    expect(await rebuilder.fetchProvenRecord(DID, "app.bsky.feed.post", "3jzfcijpj2z2c")).toMatchObject({ status: "failed", reason: "rate-limited" });
+  });
+
   it("reports a record the PDS doesn't have", async () => {
     const repo = await provenRepo();
     const rebuilder = makeRebuilder(serving(repo.publicJwk, {}), new InMemoryAtprotoRepoRegistry());
-    expect(await rebuilder.fetchProvenRecord(DID, "app.bsky.feed.post", "3jzfcijpj2z2z")).toMatchObject({ status: "failed", reason: "record not found" });
+    expect(await rebuilder.fetchProvenRecord(DID, "app.bsky.feed.post", "3jzfcijpj2z2z")).toEqual({ status: "absent", rev: "" });
   });
 });

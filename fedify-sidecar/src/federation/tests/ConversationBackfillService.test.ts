@@ -278,6 +278,53 @@ describe("ConversationBackfillService", () => {
     expect(requests).toEqual([]);
   });
 
+  it("does not publish the first post again when it hasn't changed, and does when its counts move", async () => {
+    const served: Record<string, Served> = {
+      [ROOT]: post(ROOT, "https://root.example/u/root", { context: CONTEXT, likes: { totalItems: 1 } }),
+      [CONTEXT]: { id: CONTEXT, type: "OrderedCollection", orderedItems: [] },
+    };
+    const { service, sink, published, claims } = harness(served);
+    await service.trigger({ postId: ROOT, includeNewThreads: true }, sink);
+    expect(published.filter((p) => p.id === ROOT)).toHaveLength(1);
+
+    claims.threads.clear();
+    await service.trigger({ deliveredPost: post("https://leaf.example/1", "https://leaf.example/u/l", { inReplyTo: ROOT }) }, sink);
+    expect(published.filter((p) => p.id === ROOT)).toHaveLength(1);
+
+    claims.threads.clear();
+    served[ROOT] = post(ROOT, "https://root.example/u/root", { context: CONTEXT, likes: { totalItems: 2 } });
+    await service.trigger({ deliveredPost: post("https://leaf.example/2", "https://leaf.example/u/l", { inReplyTo: ROOT }) }, sink);
+    expect(published.filter((p) => p.id === ROOT).map((p) => p.counts)).toEqual([{ likeCount: 1 }, { likeCount: 2 }]);
+  });
+
+  it("gives a post back when publishing it fails, so a later pass retries it", async () => {
+    const { service, claims } = harness({
+      [ROOT]: post(ROOT, "https://root.example/u/root", { context: CONTEXT }),
+      [CONTEXT]: { id: CONTEXT, type: "OrderedCollection", orderedItems: ["https://x.example/1"] },
+      "https://x.example/1": post("https://x.example/1", "https://x.example/u/x", { inReplyTo: ROOT }),
+    });
+    const failing: ConversationBackfillSink = {
+      screen: async () => null,
+      publish: async (p) => {
+        if (p.objectId === "https://x.example/1") throw new Error("broker down");
+      },
+    };
+    await service.trigger({ postId: ROOT, includeNewThreads: true }, failing);
+    expect(claims.posts.has("https://x.example/1")).toBe(false);
+    expect(claims.posts.has(ROOT)).toBe(true);
+  });
+
+  it("limits how many passes posts from one server can start", async () => {
+    const { service, sink } = harness({}, { limits: { maxPassesPerSourceHostPerMinute: 2 } });
+    const results = [];
+    for (let i = 0; i < 3; i++) {
+      results.push(await service.trigger({ deliveredPost: post(`https://busy.example/${i}`, "https://busy.example/u/b", { inReplyTo: `https://other.example/${i}` }) }, sink));
+    }
+    expect(results[2]).toBeNull();
+    // Another server is not held back.
+    expect(await service.trigger({ deliveredPost: post("https://calm.example/1", "https://calm.example/u/c", { inReplyTo: "https://other.example/x" }) }, sink)).not.toBeNull();
+  });
+
   it("skips extra passes beyond the concurrency limit", async () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
