@@ -183,12 +183,16 @@ had no completed deployment, even though `pod-backend` has a generated domain
 and configured variable names. The provider's variable names include
 `SEMAPPS_JENA_PASSWORD` (value not retrieved); this violates the proposed
 ordinary-provider privilege separation for hosted signup. Security PRs
-[#372](https://github.com/outlaw-dame/activity-pods/pull/372) and
-[#373](https://github.com/outlaw-dame/activity-pods/pull/373) were merged
-into the still-draft hosted signup branch [#335](https://github.com/outlaw-dame/activity-pods/pull/335).
-Further listener and provider credential safeguards are in PRs
-[#374](https://github.com/outlaw-dame/activity-pods/pull/374) and
-[#375](https://github.com/outlaw-dame/activity-pods/pull/375).
+[#372](https://github.com/outlaw-dame/activity-pods/pull/372),
+[#373](https://github.com/outlaw-dame/activity-pods/pull/373),
+[#374](https://github.com/outlaw-dame/activity-pods/pull/374), and
+[#375](https://github.com/outlaw-dame/activity-pods/pull/375)
+were merged **only** into the still-draft hosted signup branch
+[#335](https://github.com/outlaw-dame/activity-pods/pull/335), not
+production `master`. Follow-up
+[#376](https://github.com/outlaw-dame/activity-pods/pull/376)
+addresses overlapping `master` credential-denial changes before future
+branch reconciliation; its CI and review state must be checked live.
 No positive hosted signup, independent custody or restored revocation proof
 was obtained by this inventory review. Refresh all states before operation.
 
