@@ -90,6 +90,47 @@ describe("ProductionAtCommitVerifier", () => {
     });
   });
 
+  it("verifies an interaction-only commit without storing a head for the remote repo", async () => {
+    const signer = createDidSigner();
+    const repoRegistry = new InMemoryAtprotoRepoRegistry();
+    const verifier = new ProductionAtCommitVerifier({
+      identityResolver: createIdentityResolver(DID, signer.publicJwk),
+      repoRegistry,
+    });
+
+    const path = `app.bsky.feed.like/${TID.nextStr()}`;
+    const recordBlock = await createDagCborBlock({
+      $type: "app.bsky.feed.like",
+      subject: { uri: "at://did:plc:localaliceaaaaaaaaaaaaaa/app.bsky.feed.post/3k", cid: "bafy" },
+      createdAt: "2026-04-03T12:00:00.000Z",
+    });
+    const rootBlock = await createMstRoot([{ key: path, value: recordBlock.cid }]);
+    const rev = TID.nextStr();
+    const commitBlock = await createSignedCommitBlock({
+      signer: signer.privateKey,
+      did: DID,
+      rev,
+      data: rootBlock.cid,
+      prev: null,
+    });
+
+    const result = await verifier.verifyCommit({
+      repo: DID,
+      rev,
+      since: null,
+      commit: commitBlock.cid,
+      prevData: null,
+      tooBig: false,
+      blocks: await encodeCar(commitBlock.cid, [commitBlock, rootBlock, recordBlock]),
+      ops: [{ action: "create", path, cid: recordBlock.cid }],
+    }, { persistHead: false });
+
+    expect(result).toMatchObject({ isValid: true });
+    expect(result.requiresSync).toBeFalsy();
+    expect(result.ops).toHaveLength(1);
+    expect(await repoRegistry.getRepoState(DID)).toBeNull();
+  });
+
   it("rejects commits whose signature does not match the DID signing key", async () => {
     const expectedSigner = createDidSigner();
     const actualSigner = createDidSigner();

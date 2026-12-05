@@ -35,6 +35,10 @@ import { AtIngressAuditPublisher } from './AtIngressAuditPublisher.js';
 import { EventPublisher } from '../../core-domain/events/CoreIdentityEvents.js';
 import type { SpamEvaluator } from '../../mrf/SpamEvaluator.js';
 import { buildEnvelopeFromAT } from '../../mrf/MRFActivityEnvelope.js';
+import type {
+  AtIngressRelevanceDecision,
+  AtIngressRelevancePolicy,
+} from './AtIngressRelevancePolicy.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -59,8 +63,17 @@ export interface AtIngressVerifier {
 // Dependencies (Mocked for Phase 5.5 boundary)
 // ---------------------------------------------------------------------------
 
+export interface AtCommitVerifyOptions {
+  /**
+   * Whether a verified repo head may be stored for continuity checks. False
+   * for repos the relevance policy only admits for single interaction
+   * records, so remote heads are not kept for every repo seen.
+   */
+  persistHead?: boolean;
+}
+
 export interface AtCommitVerifier {
-  verifyCommit(body: any): Promise<{
+  verifyCommit(body: any, options?: AtCommitVerifyOptions): Promise<{
     isValid: boolean;
     requiresSync?: boolean;
     failureReason?: AtVerifyFailedEvent["reason"];
@@ -121,6 +134,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     private readonly syncRebuilder: AtSyncRebuilder,
     private readonly spamEvaluator?: SpamEvaluator,
     private readonly commitObserver?: AtVerifiedCommitObserver,
+    private readonly relevancePolicy?: AtIngressRelevancePolicy,
   ) {}
 
   async handleRawEvent(envelope: AtFirehoseRawEnvelope): Promise<boolean> {
@@ -149,22 +163,29 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
       // 3. Extract DID (header takes precedence over body)
       const did = header.did ?? body?.did ?? body?.repo ?? envelope.did;
 
-      // 4. Filter by relevance (Phase 5.5A/B)
+      // 5. Route to specific verifier based on event type
+      const eventType = header.t || envelope.eventType;
+
+      // 4. Filter by relevance before any CAR, signature or DID work.
+      let decision: AtIngressRelevanceDecision = { relevant: true, scope: 'all', reason: 'no_policy' };
       if (did) {
-        const isRelevant = await this.classifier.isRelevantDid(did);
-        if (!isRelevant) {
+        if (this.relevancePolicy) {
+          decision = await this.relevancePolicy.classifyFrame({ eventType, did, body });
+        } else {
+          decision = (await this.classifier.isRelevantDid(did))
+            ? decision
+            : { relevant: false, scope: 'interaction', reason: 'classifier' };
+        }
+        if (!decision.relevant) {
           // Irrelevant DIDs are silently dropped, not logged as failures.
           await this.classifier.markProcessed(envelope.source, envelope.seq);
           return true;
         }
       }
 
-      // 5. Route to specific verifier based on event type
-      const eventType = header.t || envelope.eventType;
-
       switch (eventType) {
         case '#commit':
-          await this.handleCommit(envelope, did, body);
+          await this.handleCommit(envelope, did, body, decision);
           break;
         case '#identity':
           await this.handleIdentity(envelope, did);
@@ -173,7 +194,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           await this.handleAccount(envelope, did, body);
           break;
         case '#sync':
-          await this.handleSync(envelope, did);
+          if (decision.scope !== 'interaction') await this.handleSync(envelope, did);
           break;
         case '#info':
           // Control frames are silently ignored.
@@ -198,14 +219,25 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
   // Event Handlers
   // -------------------------------------------------------------------------
 
-  private async handleCommit(envelope: AtFirehoseRawEnvelope, did: string | null, body: any): Promise<void> {
+  private async handleCommit(
+    envelope: AtFirehoseRawEnvelope,
+    did: string | null,
+    body: any,
+    decision: AtIngressRelevanceDecision,
+  ): Promise<void> {
     if (!did) {
       await this.publishFailure(envelope, 'decode_failed', { reason: 'missing DID in commit' });
       return;
     }
 
-    // Perform cryptographic and structural verification
-    const result = await this.commitVerifier.verifyCommit(body);
+    const interactionOnly = decision.scope === 'interaction';
+
+    // Perform cryptographic and structural verification. Repo heads are kept
+    // only for repos admitted as a whole, never for one-off interactions.
+    const result = await this.commitVerifier.verifyCommit(
+      body,
+      interactionOnly ? { persistHead: false } : undefined,
+    );
 
     if (!result.isValid) {
       await this.publishFailure(
@@ -217,6 +249,8 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     }
 
     if (result.requiresSync) {
+      // A full repo rebuild is only worth it for repos admitted as a whole.
+      if (interactionOnly) return;
       const syncResult = await this.syncRebuilder.rebuildRepo(did, {
         source: envelope.source,
       });
@@ -231,7 +265,11 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
 
     // Emit a trusted event for each operation in the commit
     if (result.ops) {
-      for (const op of result.ops) {
+      const ops = this.relevancePolicy && interactionOnly
+        ? await this.relevancePolicy.filterVerifiedOps(did, decision, result.ops)
+        : result.ops;
+      let publishedInteraction = false;
+      for (const op of ops) {
         // Spam evaluation: only check post creates — deletes/updates are benign.
         if (
           this.spamEvaluator &&
@@ -281,6 +319,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
         };
 
         await this.eventPublisher.publish(INGRESS_TOPIC, ingressEvent as any);
+        if (interactionOnly) publishedInteraction = true;
 
         if (this.commitObserver) {
           try {
@@ -294,6 +333,15 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           } catch (err) {
             console.warn(`[AtIngressVerifier] Commit observer failed for ${did}/${op.collection}/${op.rkey}:`, err);
           }
+        }
+      }
+      if (publishedInteraction && this.relevancePolicy) {
+        try {
+          await this.relevancePolicy.noteInteractionPublished(did);
+        } catch (err) {
+          // Best effort: only later deletes from this repo depend on it, and
+          // the trusted events are already published.
+          console.warn(`[AtIngressVerifier] Interaction marker failed for ${did}:`, err);
         }
       }
     }

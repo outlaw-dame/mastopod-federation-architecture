@@ -7,7 +7,7 @@ export interface CollectedSearchEvent {
   event: unknown;
 }
 
-class CollectingPublisher implements EventPublisher {
+export class CollectingSearchPublisher implements EventPublisher {
   readonly events: CollectedSearchEvent[] = [];
 
   async publish<T extends CoreIdentityEvent>(
@@ -34,7 +34,7 @@ export async function collectApFirehoseEvents(
   identityResolver: IdentityAliasResolver,
   sourceEvent: unknown,
 ): Promise<CollectedSearchEvent[]> {
-  const collector = new CollectingPublisher();
+  const collector = new CollectingSearchPublisher();
   const projector = new ApSearchProjector(identityResolver, collector);
   await projector.onApFirehoseEvent(sourceEvent as any);
   return collector.events;

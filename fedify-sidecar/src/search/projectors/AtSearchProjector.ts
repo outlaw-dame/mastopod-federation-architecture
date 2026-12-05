@@ -6,20 +6,132 @@
  * Outputs: search.public.upsert.v1, search.public.delete.v1
  */
 
-import { SearchPublicUpsertV1, SearchPublicDeleteV1 } from '../events/SearchEvents.js';
+import type {
+  SearchPublicUpsertV1,
+  SearchPublicDeleteV1,
+  SearchPublicDeleteByAuthorV1,
+  SearchAuthorUpsertV1,
+} from '../events/SearchEvents.js';
 import { IdentityAliasResolver } from '../identity/IdentityAliasResolver.js';
 import { SearchDocIdStrategy } from '../identity/SearchDocIdStrategy.js';
 import { mediaItemsFromAtprotoPost } from '../models/PublicContentMedia.js';
 import { EventPublisher } from '../../core-domain/events/CoreIdentityEvents.js';
 import { AtCommitV1 } from '../../at-adapter/events/AtRepoEvents.js';
+import type { AtIngressEvent } from '../../at-adapter/ingress/AtIngressEvents.js';
 import { extractAtprotoTagsFromFacets, extractAtprotoTagsFromRecordTags } from '../../utils/hashtags.js';
 import { extractEmojisFromText } from '../../utils/emojis.js';
+
+/**
+ * Self-label that asks for an account's or a post's content not to be shown
+ * to logged-out viewers. Public search is a logged-out surface, so such
+ * content is not indexed (the ATProto counterpart of the FEP-268d
+ * searchableBy/indexable consent the AP projector honours).
+ */
+export const AT_NO_UNAUTHENTICATED_LABEL = '!no-unauthenticated';
+
+const POST_COLLECTION = 'app.bsky.feed.post';
+const PROFILE_COLLECTION = 'app.bsky.actor.profile';
+
+/**
+ * Remembers which ATProto accounts opted out of logged-out visibility via a
+ * profile self-label, so their later posts are skipped as well.
+ */
+export interface AtSearchConsentStore {
+  isOptedOut(did: string): Promise<boolean>;
+  setOptedOut(did: string, optedOut: boolean): Promise<void>;
+}
+
+export class InMemoryAtSearchConsentStore implements AtSearchConsentStore {
+  private readonly optedOut = new Map<string, true>();
+  constructor(private readonly maxEntries = 100_000) {}
+  async isOptedOut(did: string): Promise<boolean> { return this.optedOut.has(did); }
+  async setOptedOut(did: string, optedOut: boolean): Promise<void> {
+    this.optedOut.delete(did);
+    if (!optedOut) return;
+    if (this.optedOut.size >= this.maxEntries) {
+      const oldest = this.optedOut.keys().next().value;
+      if (oldest !== undefined) this.optedOut.delete(oldest);
+    }
+    this.optedOut.set(did, true);
+  }
+}
+
+export function hasAtSelfLabel(record: unknown, label: string): boolean {
+  if (!record || typeof record !== 'object') return false;
+  const labels = (record as Record<string, unknown>)['labels'];
+  if (!labels || typeof labels !== 'object') return false;
+  const values = (labels as Record<string, unknown>)['values'];
+  if (!Array.isArray(values)) return false;
+  return values.some((entry) =>
+    entry && typeof entry === 'object' && (entry as Record<string, unknown>)['val'] === label);
+}
+
+type AtCommitOp = AtCommitV1['ops'][number];
 
 export class AtSearchProjector {
   constructor(
     private readonly identityResolver: IdentityAliasResolver,
-    private readonly eventPublisher: EventPublisher
+    private readonly eventPublisher: EventPublisher,
+    private readonly consentStore?: AtSearchConsentStore,
   ) {}
+
+  /**
+   * Process a verified remote event from at.ingress.v1 (relay intake or
+   * Jetstream). Commits become post/profile projections; a deleted or taken
+   * down account is removed from public search.
+   */
+  async onAtIngressEvent(event: AtIngressEvent): Promise<void> {
+    if (!event || typeof event.did !== 'string' || !event.did.startsWith('did:')) return;
+
+    if (event.eventType === '#commit' && event.commit) {
+      const commit = event.commit;
+      await this.onAtCommitEvent({
+        did: event.did,
+        canonicalAccountId: '',
+        rev: commit.rev,
+        commitCid: '',
+        prevCommitCid: null,
+        repoVersion: 3,
+        ops: [{
+          action: commit.operation,
+          collection: commit.collection,
+          rkey: commit.rkey,
+          uri: `at://${event.did}/${commit.collection}/${commit.rkey}`,
+          ...(commit.cid ? { cid: commit.cid } : {}),
+          record: commit.record ?? null,
+        }],
+        emittedAt: event.verifiedAt,
+      }, 'remote');
+      return;
+    }
+
+    if (event.eventType === '#account' && event.account && event.account.active === false &&
+        (event.account.status === 'deleted' || event.account.status === 'takendown')) {
+      const deleteByAuthor: SearchPublicDeleteByAuthorV1 = {
+        author: { did: event.did },
+        reason: event.account.status === 'deleted' ? 'account_deactivated' : 'moderation',
+        deleteMode: 'hard',
+        deletedAt: event.verifiedAt || new Date().toISOString(),
+      };
+      await this.eventPublisher.publish('search.public.delete-by-author.v1', deleteByAuthor as any);
+      return;
+    }
+
+    if (event.eventType === '#identity' && typeof event.identity?.handle === 'string' && event.identity.handle) {
+      if (await this.consentStore?.isOptedOut(event.did)) return;
+      const identity = await this.identityResolver.resolveByAtDid(event.did);
+      const upsert: SearchAuthorUpsertV1 = {
+        stableAuthorId: identity.canonicalId || SearchDocIdStrategy.forRemoteAt(event.did),
+        canonicalAccountId: identity.canonicalId,
+        protocolSource: 'at',
+        sourceKind: 'remote',
+        did: event.did,
+        handle: event.identity.handle,
+        updatedAt: event.verifiedAt || new Date().toISOString(),
+      };
+      await this.eventPublisher.publish('search.author.upsert.v1', upsert as any);
+    }
+  }
 
   /**
    * Process an ATProto Commit event (local or remote)
@@ -31,14 +143,25 @@ export class AtSearchProjector {
     const identity = await this.identityResolver.resolveByAtDid(did);
 
     for (const op of event.ops) {
+      if (op.collection === PROFILE_COLLECTION) {
+        await this.projectProfile(did, op, identity, sourceKind, event.emittedAt);
+        continue;
+      }
+
       // Only index app.bsky.feed.post
-      if (op.collection !== 'app.bsky.feed.post') continue;
+      if (op.collection !== POST_COLLECTION) continue;
 
       const atUri = op.uri || `at://${did}/${op.collection}/${op.rkey}`;
+      // Local content is keyed by its canonical id so the AT and AP copies of
+      // a dual-published post merge into one document. An rkey is not a
+      // canonical id (rkeys repeat across repos), so it is never used as one.
+      const canonicalRefId = sourceKind === 'local' && typeof op.canonicalRefId === 'string' && op.canonicalRefId
+        ? op.canonicalRefId
+        : undefined;
 
       if (op.action === 'delete') {
-        const stableDocId = sourceKind === 'local' && identity.canonicalId
-          ? SearchDocIdStrategy.forLocal(op.rkey) // Assuming rkey maps to canonical ID or we can resolve it
+        const stableDocId = canonicalRefId
+          ? SearchDocIdStrategy.forLocal(canonicalRefId)
           : SearchDocIdStrategy.forRemoteAt(atUri);
 
         const del: SearchPublicDeleteV1 = {
@@ -57,10 +180,28 @@ export class AtSearchProjector {
       // For Phase 5.25, we assume the record is attached to the op (like in AtRepoOpV1)
       // or we simulate it.
       const record: any = (op as any).record;
-      if (!record) continue;
+      if (!record || typeof record !== 'object') continue;
 
-      const stableDocId = sourceKind === 'local' && identity.canonicalId
-        ? SearchDocIdStrategy.forLocal((op as any).canonicalRefId || op.rkey)
+      // Search consent: a post or account self-labelled for logged-in viewers
+      // only stays out of public search; an edit adding the label removes it.
+      if (hasAtSelfLabel(record, AT_NO_UNAUTHENTICATED_LABEL) ||
+          (await this.consentStore?.isOptedOut(did))) {
+        if (op.action === 'update') {
+          const del: SearchPublicDeleteV1 = {
+            stableDocId: canonicalRefId
+              ? SearchDocIdStrategy.forLocal(canonicalRefId)
+              : SearchDocIdStrategy.forRemoteAt(atUri),
+            reason: 'search_consent_revoked',
+            deleteMode: 'hard',
+            deletedAt: new Date().toISOString(),
+          };
+          await this.eventPublisher.publish('search.public.delete.v1', del as any);
+        }
+        continue;
+      }
+
+      const stableDocId = canonicalRefId
+        ? SearchDocIdStrategy.forLocal(canonicalRefId)
         : SearchDocIdStrategy.forRemoteAt(atUri);
 
       // Extract media
@@ -99,7 +240,7 @@ export class AtSearchProjector {
       const upsert: SearchPublicUpsertV1 = {
         stableDocId,
         upsertKind: 'full',
-        canonicalContentId: sourceKind === 'local' ? ((op as any).canonicalRefId || op.rkey) : undefined,
+        canonicalContentId: canonicalRefId,
         protocolSource: 'at',
         sourceKind,
         at: {
@@ -130,6 +271,53 @@ export class AtSearchProjector {
       };
 
       await this.eventPublisher.publish('search.public.upsert.v1', upsert as any);
+    }
+  }
+
+  private async projectProfile(
+    did: string,
+    op: AtCommitOp,
+    identity: { canonicalId?: string; apUri?: string; atHandle?: string },
+    sourceKind: 'local' | 'remote',
+    emittedAt: string | undefined,
+  ): Promise<void> {
+    if (op.rkey !== 'self') return;
+    const now = emittedAt || new Date().toISOString();
+    const record = op.action === 'delete' ? null : (op.record ?? null);
+    const optedOut = hasAtSelfLabel(record, AT_NO_UNAUTHENTICATED_LABEL);
+    if (op.action !== 'delete' && !record) return;
+
+    await this.consentStore?.setOptedOut(did, optedOut);
+
+    const upsert: SearchAuthorUpsertV1 = {
+      stableAuthorId: identity.canonicalId || SearchDocIdStrategy.forRemoteAt(did),
+      canonicalAccountId: identity.canonicalId,
+      protocolSource: 'at',
+      sourceKind,
+      did,
+      ...(identity.apUri ? { apUri: identity.apUri } : {}),
+      ...(identity.atHandle ? { handle: identity.atHandle } : {}),
+      ...(!optedOut && typeof record?.['displayName'] === 'string' ? { displayName: record['displayName'] as string } : {}),
+      ...(!optedOut && typeof record?.['description'] === 'string' ? { summaryText: record['description'] as string } : {}),
+      searchConsent: {
+        publicSearchable: !optedOut,
+        explicitlySet: optedOut,
+        source: 'none',
+      },
+      updatedAt: now,
+    };
+    await this.eventPublisher.publish('search.author.upsert.v1', upsert as any);
+
+    if (optedOut) {
+      const deleteByAuthor: SearchPublicDeleteByAuthorV1 = {
+        // By DID only: the label speaks for the ATProto account, and must not
+        // override the consent the same person set on the ActivityPub side.
+        author: { did },
+        reason: 'search_consent_revoked',
+        deleteMode: 'hard',
+        deletedAt: now,
+      };
+      await this.eventPublisher.publish('search.public.delete-by-author.v1', deleteByAuthor as any);
     }
   }
 }

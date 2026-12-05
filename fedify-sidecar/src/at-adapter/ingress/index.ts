@@ -58,6 +58,28 @@ export type {
   AtIngressEventClassifier,
 } from './AtIngressEventClassifier.js';
 
+// Relevance policy (bounded relay intake)
+export {
+  AcceptAllAtIngressRelevancePolicy,
+  DefaultAtIngressRelevancePolicy,
+  IdentityBindingLocalAtDidDirectory,
+  RedisAtIngressFollowAllowlist,
+  RedisAtIngressInteractionStore,
+  InMemoryAtIngressFollowAllowlist,
+  InMemoryAtIngressInteractionStore,
+  buildAtIngressRelevance,
+  collectDidReferences,
+  extractDidCandidatesFromBytes,
+  resolveAtIngressRelevanceMode,
+} from './AtIngressRelevancePolicy.js';
+export type {
+  AtIngressRelevanceDecision,
+  AtIngressRelevanceMode,
+  AtIngressRelevancePolicy,
+  AtLocalFollowObserver,
+  LocalFollowObservation,
+} from './AtIngressRelevancePolicy.js';
+
 // Audit publisher
 export {
   DefaultAtIngressAuditPublisher,

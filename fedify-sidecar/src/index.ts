@@ -179,6 +179,7 @@ import { redisLinkSafetyCache, registerLinkSafetyRoutes } from "./safety/LinkSaf
 import { configureLinkSafety } from "./utils/opengraph.js";
 import { AtIngressRuntime } from "./at-adapter/ingress/AtIngressRuntime.js";
 import { buildAtExternalFirehoseBootstrap, parseAtExternalFirehoseSources } from "./at-adapter/ingress/AtExternalFirehoseBootstrap.js";
+import { buildAtIngressRelevance, resolveAtIngressRelevanceMode } from "./at-adapter/ingress/AtIngressRelevancePolicy.js";
 import {
   isApInteropMediaFixtureEnabled,
   listApInteropMediaFixtureAccesses,
@@ -3538,6 +3539,34 @@ async function main() {
             );
           });
 
+        // Relay intake relevance: only repos local accounts follow, records
+        // that reference local accounts, and later deletes of those records
+        // are verified. AT_INGRESS_RELEVANCE=all restores verify-everything.
+        const atIngressRelevance = buildAtIngressRelevance({
+          mode: resolveAtIngressRelevanceMode(process.env["AT_INGRESS_RELEVANCE"]),
+          redis: atRedis as any,
+          identities: identityRepo,
+          interactionTtlSeconds: Math.max(
+            60,
+            Number.parseInt(process.env["AT_INGRESS_INTERACTION_TTL_SEC"] || `${7 * 24 * 60 * 60}`, 10) ||
+              7 * 24 * 60 * 60,
+          ),
+          logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
+        });
+        if (atIngressRelevance.followAllowlist && config.enableAtExternalFirehose) {
+          void atIngressRelevance.followAllowlist
+            .backfillFromAliases(aliasStore)
+            .then(({ recorded }) => {
+              if (recorded > 0) logger.info({ recorded }, "AT relay intake allowlist backfilled from local follows");
+            })
+            .catch((error: unknown) => {
+              logger.warn(
+                { error: error instanceof Error ? error.message : String(error) },
+                "AT relay intake allowlist backfill failed",
+              );
+            });
+        }
+
         const writeService  = new DefaultCanonicalClientWriteService({
           projectionWorker,
           aliasStore,
@@ -3546,6 +3575,9 @@ async function main() {
           profileMediaStore,
           postMediaStore,
           blockObserver: atBlockRelations,
+          ...(atIngressRelevance.followAllowlist
+            ? { followObserver: atIngressRelevance.followAllowlist }
+            : {}),
         });
         const writeGateway  = new DefaultAtWriteGateway({
           normalizer:  new DefaultAtWriteNormalizer(),
@@ -4189,6 +4221,7 @@ async function main() {
                     maxAttempts: config.externalPdsMaxAttempts,
                   },
                   ...(spamEvaluator ? { spamEvaluator } : {}),
+                  relevancePolicy: atIngressRelevance.policy,
                   commitObserver: {
                     observeVerifiedCommit: (commit) =>
                       atBlockRelations.observe({
@@ -4217,6 +4250,7 @@ async function main() {
                         sourceCount: externalIngressBootstrap.sources.length,
                         rawTopic: config.atExternalFirehoseRawTopic,
                         consumerGroupId: config.atExternalFirehoseConsumerGroupId,
+                        relevance: externalIngressBootstrap.relevancePolicy.mode,
                       },
                       "External AT firehose intake started",
                     );

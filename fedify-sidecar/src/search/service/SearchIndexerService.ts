@@ -13,6 +13,11 @@ import { Client as OpenSearchNativeClient } from '@opensearch-project/opensearch
 import { logger } from '../../utils/logger.js';
 import { resolveSearchBackend } from '../../config/v6-config.js';
 import { ApSearchProjector } from '../projectors/ApSearchProjector.js';
+import {
+  AtSearchProjector,
+  InMemoryAtSearchConsentStore,
+  type AtSearchConsentStore,
+} from '../projectors/AtSearchProjector.js';
 import { PublicContentBatchError, PublicContentIndexWriter } from '../writer/PublicContentIndexWriter.js';
 import { PublicAuthorIndexWriter } from '../writer/PublicAuthorIndexWriter.js';
 import { DefaultOpenSearchClient, DefaultOpenSearchAuthorClient } from '../writer/OpenSearchClient.js';
@@ -24,7 +29,8 @@ import {
   type SearchDocAliasCache,
 } from '../writer/SearchDocAliasCache.js';
 import { SearchEventBus } from './SearchEventBus.js';
-import { collectApFirehoseEvents } from './ApSearchProjectionCollector.js';
+import { collectApFirehoseEvents, type CollectedSearchEvent } from './ApSearchProjectionCollector.js';
+import { collectAtIngressEvents, isBatchableAtIngressEvent } from './AtSearchProjectionCollector.js';
 import type { IdentityAliasResolver, ResolvedIdentity } from '../identity/IdentityAliasResolver.js';
 import type {
   SearchPublicUpsertV1,
@@ -43,6 +49,14 @@ export interface SearchIndexerServiceConfig {
   groupId: string;
   firehoseTopic: string;
   tombstoneTopic: string;
+  /**
+   * Verified remote ATProto events (relay intake / Jetstream). Indexed into
+   * the same public-content index as ActivityPub so both protocols are
+   * searchable; null turns AT indexing off (SEARCH_INDEXER_AT_ENABLED=false).
+   */
+  atIngressTopic?: string | null;
+  /** Local ATProto repo commits; null to skip. */
+  atCommitTopic?: string | null;
   dlqTopic: string;
   opensearchUrl: string;
   opensearchUsername?: string;
@@ -88,6 +102,8 @@ export class SearchIndexerService {
   private readonly producer: Producer;
   private readonly bus: SearchEventBus;
   private readonly projector: ApSearchProjector;
+  private readonly atProjector: AtSearchProjector;
+  private readonly atConsentStore: AtSearchConsentStore;
   private readonly identityResolver: IdentityAliasResolver;
   private readonly writer: PublicContentIndexWriter;
   private readonly authorWriter: PublicAuthorIndexWriter;
@@ -168,6 +184,26 @@ export class SearchIndexerService {
     this.bus.on('search.author.upsert.v1', async (payload) => { await this.authorWriter.onUpsert(payload as SearchAuthorUpsertV1); });
     this.bus.on('search.author.delete.v1', async (payload) => { await this.authorWriter.onDelete(payload as SearchAuthorDeleteV1); });
     this.projector = new ApSearchProjector(this.identityResolver, this.bus);
+    this.atConsentStore = config.redis
+      ? new RedisAtSearchConsentStore(config.redis)
+      : new InMemoryAtSearchConsentStore();
+    this.atProjector = new AtSearchProjector(this.identityResolver, this.bus, this.atConsentStore);
+  }
+
+  private subscribedTopics(): string[] {
+    const topics = [this.config.firehoseTopic, this.config.tombstoneTopic];
+    for (const topic of [this.config.atIngressTopic, this.config.atCommitTopic]) {
+      if (topic && !topics.includes(topic)) topics.push(topic);
+    }
+    return topics;
+  }
+
+  private isAtIngressTopic(topic: string): boolean {
+    return !!this.config.atIngressTopic && topic === this.config.atIngressTopic;
+  }
+
+  private isAtCommitTopic(topic: string): boolean {
+    return !!this.config.atCommitTopic && topic === this.config.atCommitTopic;
   }
 
   async initialize(): Promise<void> {
@@ -181,7 +217,7 @@ export class SearchIndexerService {
     this.isRunning = true;
     await this.producer.connect();
     await this.consumer.connect();
-    await this.consumer.subscribe({ topics: [this.config.firehoseTopic, this.config.tombstoneTopic], fromBeginning: false });
+    await this.consumer.subscribe({ topics: this.subscribedTopics(), fromBeginning: false });
     await this.consumer.run({
       eachBatchAutoResolve: false,
       eachBatch: async (payload: EachBatchPayload) => { await this.processBatch(payload); },
@@ -189,6 +225,8 @@ export class SearchIndexerService {
     logger.info('[SearchIndexerService] Started', {
       firehoseTopic: this.config.firehoseTopic,
       tombstoneTopic: this.config.tombstoneTopic,
+      atIngressTopic: this.config.atIngressTopic ?? null,
+      atCommitTopic: this.config.atCommitTopic ?? null,
       dlqTopic: this.config.dlqTopic,
       groupId: this.config.groupId,
       backend: this.config.searchBackend,
@@ -248,11 +286,15 @@ export class SearchIndexerService {
 
   private canUseContentBatch(topic: string, message: KafkaBatchMessage): boolean {
     if (!(this.contentStore instanceof DefaultOpenSearchClient)) return false;
-    if (this.config.maxBatchSize < 2 || topic !== this.config.firehoseTopic) return false;
+    if (this.config.maxBatchSize < 2) return false;
+    const isAp = topic === this.config.firehoseTopic;
+    const isAt = this.isAtIngressTopic(topic);
+    if (!isAp && !isAt) return false;
     const raw = message.value?.toString();
     if (!raw) return false;
     try {
       const source = JSON.parse(raw) as any;
+      if (isAt) return isBatchableAtIngressEvent(source);
       const activity = source?.activity;
       if (activity?.type === 'Create') return activity?.object?.type === 'Note';
       // Tier 2 hydrated relay Announce: projects to exactly one content upsert, like Create/Note.
@@ -262,6 +304,13 @@ export class SearchIndexerService {
     } catch {
       return false;
     }
+  }
+
+  /** Projection for one batchable message, captured before any side effect. */
+  private collectContentProjection(topic: string, event: Record<string, unknown>): Promise<CollectedSearchEvent[]> {
+    return this.isAtIngressTopic(topic)
+      ? collectAtIngressEvents(this.identityResolver, event, this.atConsentStore)
+      : collectApFirehoseEvents(this.identityResolver, event);
   }
 
   private async processContentGroup(
@@ -301,7 +350,7 @@ export class SearchIndexerService {
         }
 
         const projected = await this.runWithHeartbeat(
-          () => collectApFirehoseEvents(this.identityResolver, event),
+          () => this.collectContentProjection(payload.batch.topic, event),
           payload,
         );
         if (projected.length === 0) {
@@ -309,7 +358,7 @@ export class SearchIndexerService {
           continue;
         }
         if (projected.length !== 1 || projected[0]!.topic !== 'search.public.upsert.v1') {
-          throw new Error('AP content event produced a non-batchable search projection');
+          throw new Error('Batched content event produced a non-batchable search projection');
         }
         plans.push({
           message,
@@ -444,6 +493,10 @@ export class SearchIndexerService {
 
       if (batch.topic === this.config.tombstoneTopic) {
         await this.projector.onApTombstoneEvent(event);
+      } else if (this.isAtIngressTopic(batch.topic)) {
+        await this.atProjector.onAtIngressEvent(event as any);
+      } else if (this.isAtCommitTopic(batch.topic)) {
+        await this.atProjector.onAtCommitEvent(event as any, 'local');
       } else {
         const consent = normalizePublicSearchConsent((event['meta'] as any)?.searchConsent);
         if (consent?.isPublic === false) {
@@ -551,6 +604,33 @@ export class SearchIndexerService {
   }
 }
 
+const AT_CONSENT_KEY_PREFIX = 'search:at:no-unauthenticated:did:';
+const AT_CONSENT_TTL_SECONDS = 60 * 60 * 24 * 90;
+
+/** Profile self-label opt-outs, shared by indexer replicas, expiring after 90 days. */
+class RedisAtSearchConsentStore implements AtSearchConsentStore {
+  constructor(private readonly redis: NonNullable<SearchIndexerServiceConfig['redis']>) {}
+
+  async isOptedOut(did: string): Promise<boolean> {
+    return (await this.redis.get(this.key(did))) === '1';
+  }
+
+  async setOptedOut(did: string, optedOut: boolean): Promise<void> {
+    await this.redis.set(this.key(did), optedOut ? '1' : '0', 'EX', AT_CONSENT_TTL_SECONDS);
+  }
+
+  private key(did: string): string {
+    if (!did.startsWith('did:') || did.length > 2048) throw new Error('Invalid DID for AT search consent');
+    return AT_CONSENT_KEY_PREFIX + did.replace(/[^a-zA-Z0-9:._\-]/g, '_');
+  }
+}
+
+function resolveOptionalTopic(enabled: boolean, value: string | undefined, fallback: string): string | null {
+  if (!enabled) return null;
+  const topic = (value ?? fallback).trim();
+  return topic.length > 0 ? topic : null;
+}
+
 function parseBoundedInteger(value: string | undefined, fallback: number, min: number, max: number): number {
   const parsed = Number.parseInt(value ?? '', 10);
   if (!Number.isFinite(parsed)) return fallback;
@@ -567,6 +647,16 @@ export function createSearchIndexerService(
     groupId: process.env['SEARCH_INDEXER_CONSUMER_GROUP'] ?? 'search-indexer-v1',
     firehoseTopic: process.env['REDPANDA_FIREHOSE_TOPIC'] ?? 'ap.firehose.v1',
     tombstoneTopic: process.env['REDPANDA_TOMBSTONE_TOPIC'] ?? 'ap.tombstones.v1',
+    atIngressTopic: resolveOptionalTopic(
+      process.env['SEARCH_INDEXER_AT_ENABLED'] !== 'false',
+      process.env['SEARCH_INDEXER_AT_INGRESS_TOPIC'] ?? process.env['PROTOCOL_BRIDGE_AT_VERIFIED_INGRESS_TOPIC'],
+      'at.ingress.v1',
+    ),
+    atCommitTopic: resolveOptionalTopic(
+      process.env['SEARCH_INDEXER_AT_ENABLED'] !== 'false',
+      process.env['SEARCH_INDEXER_AT_COMMIT_TOPIC'] ?? process.env['PROTOCOL_BRIDGE_AT_COMMIT_TOPIC'],
+      'at.commit.v1',
+    ),
     dlqTopic: process.env['SEARCH_INDEXER_DLQ_TOPIC'] ?? 'ap.firehose.dlq.v1',
     opensearchUrl: process.env['OPENSEARCH_URL'] ?? 'http://localhost:9200',
     opensearchUsername: process.env['OPENSEARCH_USERNAME'],

@@ -6,9 +6,12 @@ This directory contains the full intake pipeline for federated AT Protocol conte
 
 1. **AtFirehoseConsumer**: Connects to an upstream relay (e.g. `wss://relay.bsky.network`), handles ping/pong, exponential backoff, and tracks cursors.
 2. **AtFirehoseDecoder**: Cheaply decodes CBOR headers to route events.
-3. **AtIngressEventClassifier**: Filters events by relevant DIDs (allowlist) and deduplicates them using a 24h sliding window.
-4. **AtIngressVerifier**: Cryptographically verifies commits, re-resolves identities, and rebuilds sync state.
-5. **AtIngressWebhookForwarder**: Forwards fully verified `at.ingress.v1` events to downstream consumers (like the Memory UI) via HMAC-authenticated HTTP webhooks with exponential backoff retries.
+3. **AtIngressEventClassifier**: Deduplicates events by source sequence in a bounded sliding window.
+4. **AtIngressRelevancePolicy**: Decides, before any CAR, signature or DID work, which relay frames matter here: repos local accounts follow (kept current from local follow writes, seeded from the alias store) or an operator pinned (`at:ingress:allowlist:did:<did>`), records that reference a local account (replies, mentions, quotes, likes, reposts, follows, blocks), and later deletes or account changes of a repo that interacted (marker TTL `AT_INGRESS_INTERACTION_TTL_SEC`, default 7 days). Echoes of repos this server hosts are dropped. Repo heads are stored only for repos admitted as a whole. `AT_INGRESS_RELEVANCE=all` restores verify-everything intake.
+5. **AtIngressVerifier**: Cryptographically verifies commits, re-resolves identities, and rebuilds sync state.
+6. **AtIngressWebhookForwarder**: Forwards fully verified `at.ingress.v1` events to downstream consumers (like the Memory UI) via HMAC-authenticated HTTP webhooks with exponential backoff retries.
+
+Verified `at.ingress.v1` events (and local `at.commit.v1` commits) are also indexed by the search indexer into `public-content-v1` alongside ActivityPub content (`SEARCH_INDEXER_AT_ENABLED=false` turns this off).
 
 ## Local Testing
 
