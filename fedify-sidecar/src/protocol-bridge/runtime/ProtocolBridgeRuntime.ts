@@ -87,6 +87,7 @@ export class ProtocolBridgeRuntime {
   private started = false;
   private readonly consumerFactory: (groupId: string) => ProtocolBridgeConsumerLike;
   private readonly outboxIntentDeduper: OutboxIntentDeduper;
+  private readonly inFlightApIntents = new Map<string, Promise<void>>();
 
   public constructor(private readonly options: ProtocolBridgeRuntimeOptions) {
     this.logger = options.logger ?? NOOP_LOGGER;
@@ -204,15 +205,6 @@ export class ProtocolBridgeRuntime {
     if (!parsed) {
       return;
     }
-    if (parsed.outboxIntentId) {
-      const claimed = await this.outboxIntentDeduper.claim(parsed.outboxIntentId);
-      if (!claimed) {
-        this.logger.info("Protocol bridge skipped duplicate local outbox intent replay", {
-          outboxIntentId: parsed.outboxIntentId,
-        });
-        return;
-      }
-    }
     if (
       parsed.bridge?.provenance.originProtocol === "atproto" &&
       parsed.bridge.provenance.projectionMode === "mirrored"
@@ -220,7 +212,33 @@ export class ProtocolBridgeRuntime {
       return;
     }
 
-    await this.options.apToAtWorker.process(parsed.activity, this.options.translationContext);
+    const worker = this.options.apToAtWorker;
+    const intentId = parsed.outboxIntentId;
+    if (!intentId) {
+      await worker.process(parsed.activity, this.options.translationContext);
+      return;
+    }
+
+    // Share the actual pending work, including its rejection, rather than
+    // declaring it complete before projection. Never evict in-flight work.
+    const existing = this.inFlightApIntents.get(intentId);
+    if (existing) return existing;
+    if (this.inFlightApIntents.size >= 64 || intentId.length > 1984) {
+      // Oversized identifiers bypass the optional local optimization; the
+      // downstream canonical projection ledger remains the durable authority.
+      if (intentId.length > 1984) {
+        await worker.process(parsed.activity, this.options.translationContext);
+        return;
+      }
+      throw new Error("Protocol bridge in-flight intent capacity reached");
+    }
+    const work = (async () => {
+      if (await this.outboxIntentDeduper.has(intentId)) return;
+      await worker.process(parsed.activity, this.options.translationContext);
+      await this.outboxIntentDeduper.claim(intentId);
+    })().finally(() => this.inFlightApIntents.delete(intentId));
+    this.inFlightApIntents.set(intentId, work);
+    return work;
   }
 
   public async handleAtCommitEvent(event: unknown): Promise<void> {
