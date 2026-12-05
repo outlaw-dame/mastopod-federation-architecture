@@ -82,3 +82,11 @@ test('the video is a silent H.264 MP4 at even sizes that keeps each frame\'s del
   assert.deepEqual(times.map((t) => Math.round(t * 100) / 100), [0, 0.07, 0.14, 0.21, 0.28, 0.35]);
   assert.ok((await stat(mp4)).size < (await stat(gif)).size);
 });
+
+test('asset repair counts no HLS/DASH and no smaller rendition on a GIF as healthy', async () => {
+  const { videoExpectsStreaming, videoRequiresPlaybackRendition } = await import('../src/repair/reconcileCanonicalAssets');
+  assert.equal(videoExpectsStreaming({ presentation: 'gif' }), false);
+  assert.equal(videoRequiresPlaybackRendition({ presentation: 'gif' }), false);
+  assert.equal(videoExpectsStreaming({}), true);
+  assert.equal(videoRequiresPlaybackRendition({}), true);
+});
