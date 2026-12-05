@@ -243,6 +243,10 @@ export function buildVideoEmbedFromAttachments(
     embed["alt"] = alt;
   }
 
+  if (attachment.presentation === "gif") {
+    embed["presentation"] = "gif";
+  }
+
   if (
     Number.isFinite(attachment.width)
     && Number.isFinite(attachment.height)
@@ -276,6 +280,7 @@ export function toAttachmentMediaHints(
     height: attachment.height ?? null,
     focalPoint: attachment.focalPoint ?? null,
     blurhash: attachment.blurhash ?? null,
+    presentation: attachment.presentation === "gif" ? "gif" : null,
   }));
 }
 

@@ -16,6 +16,7 @@ export interface MediaFixtures {
   jpegWithGps: Buffer;
   png: Buffer;
   animatedGif: Buffer;
+  transparentGif: Buffer;
   mp4WithAudio: Buffer;
   mp3: Buffer;
   m4a: Buffer;
@@ -49,6 +50,19 @@ export async function makeFixtures(dir: string): Promise<MediaFixtures> {
   const lavfiVideo = ['-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=15'];
   const lavfiTone = ['-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100'];
   const animatedGif = await ffmpegToBuffer(dir, 'anim.gif', ['-f', 'lavfi', '-i', 'testsrc=size=96x64:rate=5', '-t', '1.2', '-loop', '0']);
+  // A sticker-style GIF: six frames with a transparent strip on the left.
+  const stickerRaw = Buffer.alloc(64 * 48 * 6 * 4);
+  for (let frame = 0; frame < 6; frame += 1) {
+    for (let y = 0; y < 48; y += 1) {
+      for (let x = 0; x < 64; x += 1) {
+        const i = ((frame * 48 + y) * 64 + x) * 4;
+        stickerRaw.set([(x * 4 + frame * 40) & 255, (y * 5) & 255, 90, x < 8 ? 0 : 255], i);
+      }
+    }
+  }
+  const transparentGif = await sharp(stickerRaw, { raw: { width: 64, height: 48 * 6, channels: 4, pageHeight: 48 } as never })
+    .gif({ delay: Array(6).fill(100), loop: 0 })
+    .toBuffer();
   const mp4WithAudio = await ffmpegToBuffer(dir, 'clip.mp4', [
     ...lavfiVideo, ...lavfiTone, '-t', '2',
     '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac',
@@ -59,10 +73,17 @@ export async function makeFixtures(dir: string): Promise<MediaFixtures> {
   const m4a = await ffmpegToBuffer(dir, 'tone.m4a', [...lavfiTone, '-t', '2', '-c:a', 'aac', '-b:a', '96k', '-metadata', 'title=e2e tone', '-f', 'ipod']);
   const wav = await ffmpegToBuffer(dir, 'tone.wav', [...lavfiTone, '-t', '1', '-c:a', 'pcm_s16le']);
   const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><script>alert(1)</script></svg>');
-  return { jpegWithGps, png, animatedGif, mp4WithAudio, mp3, m4a, wav, svg };
+  return { jpegWithGps, png, animatedGif, transparentGif, mp4WithAudio, mp3, m4a, wav, svg };
 }
 
 /** Container-level tags ffprobe reports for a file (lower-cased keys). */
+/** Frames in a file's first video stream, counted by decoding it. */
+export async function countVideoFrames(file: string): Promise<number> {
+  const { stderr } = await run(ffmpeg(), ['-hide_banner', '-i', file, '-map', '0:v:0', '-f', 'null', '-'], { maxBuffer: 4 * 1024 * 1024 });
+  const counts = [...stderr.matchAll(/frame=\s*(\d+)/g)];
+  return Number(counts.at(-1)?.[1] ?? 0);
+}
+
 export async function probeTags(file: string): Promise<{ format: Record<string, string>; streams: Array<{ codec_type: string; codec_name: string; tags: Record<string, string> }> }> {
   const { stdout } = await run(ffmpeg(), ['-hide_banner', '-i', file, '-f', 'ffmetadata', '-'], { maxBuffer: 4 * 1024 * 1024 }).catch((error) => ({ stdout: String(error.stdout || '') }));
   const format: Record<string, string> = {};

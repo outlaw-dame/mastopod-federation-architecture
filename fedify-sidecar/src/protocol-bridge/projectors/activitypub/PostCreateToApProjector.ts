@@ -312,6 +312,9 @@ export function canonicalAttachmentsToApAttachments(
       height: attachment.height ?? undefined,
       focalPoint: attachment.focalPoint ?? undefined,
       blurhash: attachment.blurhash ?? undefined,
+      presentation: attachment.presentation === "gif" && attachment.mediaType.toLowerCase().startsWith("video/")
+        ? "gif"
+        : undefined,
     };
   });
 }

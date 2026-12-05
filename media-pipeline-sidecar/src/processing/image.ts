@@ -34,7 +34,9 @@ export async function processImageFile(inputPath: string, options: ImageProcessi
  * comments: sharp writes none unless asked). A still larger than
  * IMAGE_MAX_OUTPUT_PIXELS is scaled down; a flat one (screenshot, chart) is
  * also tried as lossless WebP and the smaller file kept. Animated GIF and WebP stay
- * animated, as animated WebP, with their frame timing and loop count. An
+ * animated, as animated WebP, with their frame timing and loop count (our own
+ * users' opaque animated GIFs never get here: they become video, see
+ * processing/gifVideo.ts). An
  * animation whose frames together exceed IMAGE_MAX_INPUT_PIXELS keeps only
  * its first frame rather than being refused.
  */
