@@ -504,10 +504,26 @@ function hasProfileOp(ops: unknown): boolean {
   });
 }
 
-/** standard.site records worth indexing from any repo. */
+/**
+ * Long-form records worth indexing from any repo: standard.site, plus the
+ * formats from before it (WhiteWind, which still writes its own; Leaflet's
+ * and pckt's older records, met when edited or deleted).
+ */
 export const STANDARD_SITE_COLLECTIONS: ReadonlySet<string> = new Set([
   'site.standard.document',
   'site.standard.publication',
+  'com.whtwnd.blog.entry',
+  'pub.leaflet.document',
+  'pub.leaflet.publication',
+  'blog.pckt.post',
+]);
+
+/** Long-form document collections (not publications): spam-checked on every write. */
+export const LONG_FORM_DOCUMENT_COLLECTIONS: ReadonlySet<string> = new Set([
+  'site.standard.document',
+  'com.whtwnd.blog.entry',
+  'pub.leaflet.document',
+  'blog.pckt.post',
 ]);
 
 function hasStandardSiteOp(ops: unknown): boolean {

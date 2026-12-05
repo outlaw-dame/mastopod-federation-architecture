@@ -14,13 +14,16 @@
  *   - provider posts searchable in public-content-v1 -- OpenSearch
  * and writes JSON evidence.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { Kafka, logLevel } from "kafkajs";
 import { ensureRedpandaCompressionCodec } from "../../src/streams/kafka-compression.js";
 
 const windowMs = Number(process.env["TIER23_AT_WINDOW_MS"] ?? 300_000);
-const sidecarUrl = process.env["SIDECAR_URL"] ?? "http://127.0.0.1:18080";
+// One or more sidecar processes; their metrics are added together.
+const sidecarUrls = (process.env["SIDECAR_URLS"] ?? process.env["SIDECAR_URL"] ?? "http://127.0.0.1:18080")
+  .split(",").map((u) => u.trim()).filter(Boolean);
+const sidecarPids = (process.env["SIDECAR_PIDS"] ?? "").split(/[\s,]+/).map(Number).filter((n) => n > 0);
 const brokers = (process.env["REDPANDA_BROKERS"] ?? "127.0.0.1:19092").split(",");
 const opensearchUrl = process.env["OPENSEARCH_URL"] ?? "http://127.0.0.1:19200";
 const index = process.env["SEARCH_INDEX"] ?? "public-content-v1";
@@ -42,7 +45,9 @@ const providerHosts = Object.keys(providerMap.perHost);
 
 type Metric = { labels: Record<string, string>; value: number };
 async function metric(name: string): Promise<Metric[]> {
-  const text = await fetch(`${sidecarUrl}/metrics`).then((r) => r.text()).catch(() => "");
+  const texts = await Promise.all(sidecarUrls.map((url) =>
+    fetch(`${url}/metrics`).then((r) => r.text()).catch(() => "")));
+  const text = texts.join("\n");
   const out: Metric[] = [];
   for (const line of text.split("\n")) {
     if (!line.startsWith(`${name}{`) && !line.startsWith(`${name} `)) continue;
@@ -148,6 +153,48 @@ async function providerDocs(dids: string[]): Promise<number> {
   return total;
 }
 
+const CLK_TCK = 100;
+function processTree(root: number): number[] {
+  const children = new Map<number, number[]>();
+  for (const entry of readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
+      const ppid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+      children.set(ppid, [...(children.get(ppid) ?? []), Number(entry)]);
+    } catch {
+      // process went away
+    }
+  }
+  const out: number[] = [];
+  const stack = [root];
+  while (stack.length) {
+    const pid = stack.pop()!;
+    out.push(pid);
+    stack.push(...(children.get(pid) ?? []));
+  }
+  return out;
+}
+/** CPU seconds and RSS of each sidecar process tree. */
+function processUsage(): Array<{ cpuSeconds: number; rssMiB: number }> {
+  return sidecarPids.map((root) => {
+    let ticks = 0;
+    let rssKiB = 0;
+    for (const pid of processTree(root)) {
+      try {
+        const rest = readFileSync(`/proc/${pid}/stat`, "utf8");
+        const fields = rest.slice(rest.lastIndexOf(")") + 2).split(" ");
+        ticks += Number(fields[11]) + Number(fields[12]);
+        rssKiB += Number(/VmRSS:\s+(\d+)/.exec(readFileSync(`/proc/${pid}/status`, "utf8"))?.[1] ?? 0);
+      } catch {
+        // ignore
+      }
+    }
+    return { cpuSeconds: ticks / CLK_TCK, rssMiB: Math.round(rssKiB / 1024) };
+  });
+}
+
+const usageBefore = processUsage();
 const before = {
   frames: byLabel(await metric("fedify_at_firehose_frames_total"), "source_host"),
   duplicates: byLabel(await metric("fedify_at_ingress_cross_source_duplicates_total"), "source_host"),
@@ -180,6 +227,11 @@ async function intakeLag(): Promise<number> {
 }
 const framesAtWindowEnd = byLabel(await metric("fedify_at_firehose_frames_total"), "source_host");
 const windowSeconds = Math.round((Date.now() - begin) / 1000);
+const usageAfter = processUsage();
+const processes = usageAfter.map((u, i) => ({
+  cpuCoresAverage: +((u.cpuSeconds - (usageBefore[i]?.cpuSeconds ?? 0)) / Math.max(1, windowSeconds)).toFixed(2),
+  rssMiB: u.rssMiB,
+}));
 const lagAtWindowEnd = await intakeLag();
 const catchUpBegin = Date.now();
 const catchUpLimitMs = Number(process.env["TIER23_CATCH_UP_MS"] ?? 180_000);
@@ -274,6 +326,8 @@ for (const host of providerHosts) {
 
 const summary = {
   windowSeconds,
+  sidecarProcesses: processes,
+  framesPerSecond: +(Object.values(minus(framesAtWindowEnd, before.frames)).reduce((a, b) => a + b, 0) / Math.max(1, windowSeconds)).toFixed(1),
   // Verified events and duplicates are counted through the catch-up as well.
   pinnedReposByProvider: providerMap.perHost,
   framesBySource: framesInWindow,
@@ -295,6 +349,13 @@ for (const source of requiredSources) {
 }
 for (const provider of requiredProviders) {
   assertions[`verified events from accounts hosted on ${provider}`] = (verifiedByProvider[provider]?.events ?? 0) > 0;
+}
+// With the work shared between processes the intake must keep pace with
+// every relay and PDS together.
+{
+  const framesInWindow = Object.values(minus(framesAtWindowEnd, before.frames)).reduce((x, y) => x + y, 0);
+  assertions["intake keeps up with all sources together (lag at window end under 10% of frames)"] =
+    lagAtWindowEnd >= 0 && lagAtWindowEnd <= Math.max(5_000, framesInWindow * 0.1);
 }
 assertions["verified events from accounts on a listed provider PDS"] =
   providerHosts.some((h) => (verifiedByProvider[h]?.events ?? 0) > 0);

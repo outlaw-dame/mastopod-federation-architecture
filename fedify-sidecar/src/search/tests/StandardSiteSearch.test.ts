@@ -5,7 +5,9 @@
 import { describe, expect, it } from 'vitest';
 import { AtSearchProjector, InMemoryAtSearchConsentStore } from '../projectors/AtSearchProjector.js';
 import {
+  HttpStandardSitePublicationFetcher,
   InMemoryStandardSitePublicationStore,
+  type StandardSitePublicationFetcher,
   readStandardSiteDocument,
   standardSiteDocumentUrl,
 } from '../projectors/StandardSiteProjection.js';
@@ -27,7 +29,7 @@ class PassThroughResolver implements IdentityAliasResolver {
 const DID = 'did:plc:writerwriterwriterwriter';
 const PUB = `at://${DID}/site.standard.publication/3mpubpubpubpu`;
 
-function pipeline() {
+function pipeline(fetcher?: StandardSitePublicationFetcher) {
   const osClient = new InMemoryOpenSearchClient();
   const aliasCache = new InMemorySearchDocAliasCache();
   const writer = new PublicContentIndexWriter(osClient, aliasCache, new DefaultSearchDedupService(aliasCache));
@@ -36,7 +38,7 @@ function pipeline() {
   bus.on('search.public.delete.v1', async (p) => writer.onDelete(p as any));
   bus.on('search.public.delete-by-publication.v1', async (p) => writer.onDeleteByPublication(p as any));
   const projector = new AtSearchProjector(new PassThroughResolver(), bus, new InMemoryAtSearchConsentStore(),
-    new InMemoryStandardSitePublicationStore());
+    new InMemoryStandardSitePublicationStore(), fetcher);
   return { osClient, projector };
 }
 
@@ -185,5 +187,179 @@ describe('edits in search', () => {
     expect((await osClient.get(`ap:${id}`))?.text).toBe('edited');
     await writer.onUpsert(apUpsert(id, 'https://hostile.example/users/mallory', 'hijacked'));
     expect((await osClient.get(`ap:${id}`))?.text).toBe('edited');
+  });
+});
+
+describe('standard.site publications we never saw on the firehose', () => {
+  const docId = SearchDocIdStrategy.forRemoteAt(`at://${DID}/site.standard.document/3mdocdocdocdo`);
+
+  it("looks the publication up at the author's PDS once, and links the article", async () => {
+    const calls: string[] = [];
+    const fetcher: StandardSitePublicationFetcher = {
+      async fetch(uri) { calls.push(uri); return { url: 'https://writer.example/blog', showInDiscover: true }; },
+    };
+    const { osClient, projector } = pipeline(fetcher);
+    await projector.onAtIngressEvent(commit('create', 'site.standard.document', '3mdocdocdocdo', leafletDocument('One', 'x')));
+    await projector.onAtIngressEvent(commit('update', 'site.standard.document', '3mdocdocdocdo', leafletDocument('Two', 'y')));
+    expect((await osClient.get(docId))?.url).toBe('https://writer.example/blog/3mdocdocdocdo');
+    expect(calls).toEqual([PUB]);
+  });
+
+  it('honours an opt-out it finds there', async () => {
+    const { osClient, projector } = pipeline({ async fetch() { return { url: 'https://w.example', showInDiscover: false }; } });
+    await projector.onAtIngressEvent(commit('create', 'site.standard.document', '3mdocdocdocdo', leafletDocument('Hidden', 'x')));
+    expect(await osClient.get(docId)).toBeNull();
+  });
+
+  it('remembers a missing publication and indexes the article without a link', async () => {
+    let calls = 0;
+    const { osClient, projector } = pipeline({ async fetch() { calls++; return 'missing'; } });
+    await projector.onAtIngressEvent(commit('create', 'site.standard.document', '3mdocdocdocdo', leafletDocument('One', 'x')));
+    await projector.onAtIngressEvent(commit('update', 'site.standard.document', '3mdocdocdocdo', leafletDocument('Two', 'y')));
+    const doc = await osClient.get(docId);
+    expect(doc?.title).toBe('Two');
+    expect(doc?.url).toBeUndefined();
+    expect(calls).toBe(1);
+  });
+
+  it('asks again later when the PDS could not be reached', async () => {
+    let calls = 0;
+    const { osClient, projector } = pipeline({ async fetch() { calls++; return null; } });
+    await projector.onAtIngressEvent(commit('create', 'site.standard.document', '3mdocdocdocdo', leafletDocument('One', 'x')));
+    await projector.onAtIngressEvent(commit('update', 'site.standard.document', '3mdocdocdocdo', leafletDocument('Two', 'y')));
+    expect((await osClient.get(docId))?.title).toBe('Two');
+    expect(calls).toBe(2);
+  });
+});
+
+describe('HttpStandardSitePublicationFetcher', () => {
+  const body = (value: unknown, status = 200) => ({ statusCode: status, body: Buffer.from(JSON.stringify(value)), truncated: false });
+
+  it("reads the record from the PDS that the DID document names", async () => {
+    const urls: string[] = [];
+    const fetcher = new HttpStandardSitePublicationFetcher({
+      resolvePds: async () => 'https://pds.example',
+      get: async (url) => { urls.push(url); return body({ uri: PUB, value: { url: 'https://w.example', name: 'W' } }); },
+    });
+    expect(await fetcher.fetch(PUB)).toEqual({ url: 'https://w.example/', showInDiscover: true });
+    expect(urls).toEqual([`https://pds.example/xrpc/com.atproto.repo.getRecord?repo=${encodeURIComponent(DID)}&collection=site.standard.publication&rkey=3mpubpubpubpu`]);
+  });
+
+  it('shares one lookup among simultaneous asks', async () => {
+    let gets = 0;
+    const fetcher = new HttpStandardSitePublicationFetcher({
+      resolvePds: async () => 'https://pds.example',
+      get: async () => { gets++; await new Promise((r) => setTimeout(r, 5)); return body({ uri: PUB, value: { url: 'https://w.example', name: 'W' } }); },
+    });
+    await Promise.all([fetcher.fetch(PUB), fetcher.fetch(PUB), fetcher.fetch(PUB)]);
+    expect(gets).toBe(1);
+  });
+
+  it('tells a missing record from an answer it cannot trust', async () => {
+    const make = (answer: ReturnType<typeof body> | null, pds: string | null = 'https://pds.example') =>
+      new HttpStandardSitePublicationFetcher({ resolvePds: async () => pds, get: async () => answer });
+    expect(await make(body({ error: 'RecordNotFound' }, 400)).fetch(PUB)).toBe('missing');
+    expect(await make(body({}, 404)).fetch(PUB)).toBe('missing');
+    expect(await make(body({ uri: PUB, value: { name: 'no url' } })).fetch(PUB)).toBe('missing');
+    // Another record's answer, a server error, no answer, no PDS, a cut body: ask again later.
+    expect(await make(body({ uri: `at://${DID}/site.standard.publication/other`, value: { url: 'https://x.example', name: 'X' } })).fetch(PUB)).toBeNull();
+    expect(await make(body({}, 502)).fetch(PUB)).toBeNull();
+    expect(await make(null).fetch(PUB)).toBeNull();
+    expect(await make(body({}), null).fetch(PUB)).toBeNull();
+    expect(await make({ ...body({ uri: PUB, value: { url: 'https://w.example', name: 'W' } }), truncated: true }).fetch(PUB)).toBeNull();
+    expect(await make(body({})).fetch('https://not-an-at-uri')).toBe('missing');
+  });
+});
+
+describe('long-form formats from before standard.site', () => {
+  const id = (collection: string, rkey = '3mdocdocdocdo') => SearchDocIdStrategy.forRemoteAt(`at://${DID}/${collection}/${rkey}`);
+  const leafletPub = `at://${DID}/pub.leaflet.publication/3mpubpubpubpu`;
+  const oldLeaflet = (title: string) => ({
+    $type: 'pub.leaflet.document', title, author: DID, publishedAt: '2025-06-01T00:00:00.000Z', publication: leafletPub,
+    description: 'Old standfirst', tags: ['notes'],
+    pages: [{ $type: 'pub.leaflet.pages.linearDocument', blocks: [
+      { block: { $type: 'pub.leaflet.blocks.text', plaintext: 'Body from before the move.' } },
+      { block: { $type: 'pub.leaflet.blocks.unorderedList', children: [{ content: { $type: 'pub.leaflet.blocks.text', plaintext: 'A list item' } }] } },
+    ] }],
+  });
+
+  it('indexes a WhiteWind entry with its own address, and keeps drafts and unlisted entries out', async () => {
+    const { osClient, projector } = pipeline();
+    await projector.onAtIngressEvent(commit('create', 'com.whtwnd.blog.entry', '3mdocdocdocdo', {
+      $type: 'com.whtwnd.blog.entry', content: '# Running a pod\n\nMarkdown body.', createdAt: '2026-02-16T00:00:00.000Z',
+    }));
+    const doc = await osClient.get(id('com.whtwnd.blog.entry'));
+    expect(doc?.title).toBe('Running a pod');
+    expect(doc?.url).toBe(`https://whtwnd.com/${DID}/3mdocdocdocdo`);
+    expect(doc?.contentKind).toBe('article');
+    // Made unlisted later: it leaves search.
+    await projector.onAtIngressEvent(commit('update', 'com.whtwnd.blog.entry', '3mdocdocdocdo', {
+      content: 'x', visibility: 'url',
+    }));
+    expect(await osClient.get(id('com.whtwnd.blog.entry'))).toBeNull();
+    await projector.onAtIngressEvent(commit('create', 'com.whtwnd.blog.entry', '3mdraftdraftd', { content: 'draft', isDraft: true }));
+    expect(await osClient.get(id('com.whtwnd.blog.entry', '3mdraftdraftd'))).toBeNull();
+  });
+
+  it('indexes an old Leaflet document at its publication address, with list text', async () => {
+    const { osClient, projector } = pipeline();
+    await projector.onAtIngressEvent(commit('create', 'pub.leaflet.publication', '3mpubpubpubpu', { name: 'Lab', base_path: 'lab.leaflet.pub' }));
+    await projector.onAtIngressEvent(commit('update', 'pub.leaflet.document', '3mdocdocdocdo', oldLeaflet('Old post')));
+    const doc = await osClient.get(id('pub.leaflet.document'));
+    expect(doc?.url).toBe('https://lab.leaflet.pub/3mdocdocdocdo');
+    expect(doc?.text).toContain('A list item');
+    expect(doc?.summary).toBe('Old standfirst');
+  });
+
+  it('keeps one copy when the same post exists in both formats, whichever arrives first', async () => {
+    const first = pipeline();
+    await first.projector.onAtIngressEvent(commit('update', 'pub.leaflet.document', '3mdocdocdocdo', oldLeaflet('Old')));
+    expect(await first.osClient.get(id('pub.leaflet.document'))).not.toBeNull();
+    await first.projector.onAtIngressEvent(commit('create', 'site.standard.document', '3mdocdocdocdo', leafletDocument('New', 'x')));
+    expect(await first.osClient.get(id('pub.leaflet.document'))).toBeNull();
+    expect(await first.osClient.get(id('site.standard.document'))).not.toBeNull();
+
+    const second = pipeline();
+    await second.projector.onAtIngressEvent(commit('create', 'site.standard.document', '3mdocdocdocdo', leafletDocument('New', 'x')));
+    await second.projector.onAtIngressEvent(commit('update', 'pub.leaflet.document', '3mdocdocdocdo', oldLeaflet('Old')));
+    expect(await second.osClient.get(id('pub.leaflet.document'))).toBeNull();
+  });
+
+  it('removes an old Leaflet document that goes back to being a draft', async () => {
+    const { osClient, projector } = pipeline();
+    await projector.onAtIngressEvent(commit('update', 'pub.leaflet.document', '3mdocdocdocdo', oldLeaflet('Was published')));
+    expect(await osClient.get(id('pub.leaflet.document'))).not.toBeNull();
+    const draft: Record<string, unknown> = { ...oldLeaflet('Draft again') };
+    delete draft['publishedAt'];
+    await projector.onAtIngressEvent(commit('update', 'pub.leaflet.document', '3mdocdocdocdo', draft));
+    expect(await osClient.get(id('pub.leaflet.document'))).toBeNull();
+  });
+
+  it('honours an old Leaflet publication that opted out of discovery', async () => {
+    const { osClient, projector } = pipeline();
+    await projector.onAtIngressEvent(commit('create', 'pub.leaflet.publication', '3mpubpubpubpu', {
+      name: 'Lab', base_path: 'lab.leaflet.pub', preferences: { showInDiscover: false },
+    }));
+    await projector.onAtIngressEvent(commit('update', 'pub.leaflet.document', '3mdocdocdocdo', oldLeaflet('Hidden')));
+    expect(await osClient.get(id('pub.leaflet.document'))).toBeNull();
+  });
+
+  it("believes a pckt post's address only on pckt's own domain", async () => {
+    const { osClient, projector } = pipeline();
+    const post = (url: string) => ({ title: 'A pckt post', url, blog: { uri: 'at://x', cid: 'y' }, blocks: [], bodyPlain: 'Plain body' });
+    await projector.onAtIngressEvent(commit('update', 'blog.pckt.post', '3mdocdocdocdo', post('https://writer.pckt.blog/a-post')));
+    expect((await osClient.get(id('blog.pckt.post')))?.url).toBe('https://writer.pckt.blog/a-post');
+    await projector.onAtIngressEvent(commit('update', 'blog.pckt.post', '3motherothero', post('https://evil.example/a-post')));
+    const other = await osClient.get(id('blog.pckt.post', '3motherothero'));
+    expect(other?.text).toBe('Plain body');
+    expect(other?.url).toBeUndefined();
+  });
+
+  it('refuses a Leaflet publication whose base path is not a host name', async () => {
+    const { readLeafletPublication } = await import('../projectors/StandardSiteProjection.js');
+    expect(readLeafletPublication({ name: 'x', base_path: 'lab.leaflet.pub' })?.url).toBe('https://lab.leaflet.pub/');
+    for (const bad of ['localhost', 'evil.example/../x', 'user@host.example', 'host.example:8080', '']) {
+      expect(readLeafletPublication({ name: 'x', base_path: bad })).toBeNull();
+    }
   });
 });

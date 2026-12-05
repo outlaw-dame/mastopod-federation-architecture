@@ -23,9 +23,14 @@ import { extractEmojisFromText } from '../../utils/emojis.js';
 import {
   STANDARD_SITE_DOCUMENT,
   STANDARD_SITE_PUBLICATION,
+  LEAFLET_PUBLICATION,
+  LEGACY_LONG_FORM_DOCUMENTS,
+  readLeafletPublication,
+  readLegacyLongForm,
   readStandardSiteDocument,
   readStandardSitePublication,
   standardSiteDocumentUrl,
+  type StandardSitePublicationFetcher,
   type StandardSitePublicationStore,
 } from './StandardSiteProjection.js';
 
@@ -82,7 +87,25 @@ export class AtSearchProjector {
     private readonly eventPublisher: EventPublisher,
     private readonly consentStore?: AtSearchConsentStore,
     private readonly publicationStore?: StandardSitePublicationStore,
+    private readonly publicationFetcher?: StandardSitePublicationFetcher,
   ) {}
+
+  /**
+   * The publication's url and discovery preference: from what we saw on the
+   * firehose, else from the author's PDS (remembered either way).
+   */
+  private async lookupPublication(uri: string) {
+    const known = await this.publicationStore?.get(uri) ?? null;
+    if (known || !this.publicationFetcher || !this.publicationStore) return known;
+    if (await this.publicationStore.isMarkedMissing?.(uri)) return null;
+    const fetched = await this.publicationFetcher.fetch(uri);
+    if (fetched === 'missing') {
+      await this.publicationStore.markMissing?.(uri);
+      return null;
+    }
+    if (fetched) await this.publicationStore.set(uri, fetched);
+    return fetched;
+  }
 
   /**
    * Process a verified remote event from at.ingress.v1 (relay intake or
@@ -157,8 +180,12 @@ export class AtSearchProjector {
         continue;
       }
 
-      if (op.collection === STANDARD_SITE_PUBLICATION) {
+      if (op.collection === STANDARD_SITE_PUBLICATION || op.collection === LEAFLET_PUBLICATION) {
         await this.projectStandardSitePublication(did, op);
+        continue;
+      }
+      if (LEGACY_LONG_FORM_DOCUMENTS.has(op.collection)) {
+        await this.projectLegacyLongForm(did, op, identity, sourceKind, event.emittedAt);
         continue;
       }
       if (op.collection === STANDARD_SITE_DOCUMENT) {
@@ -293,8 +320,9 @@ export class AtSearchProjector {
   }
 
   private async projectStandardSitePublication(did: string, op: AtCommitOp): Promise<void> {
-    const uri = op.uri || `at://${did}/${STANDARD_SITE_PUBLICATION}/${op.rkey}`;
-    const info = op.action === 'delete' ? null : readStandardSitePublication((op as any).record);
+    const uri = op.uri || `at://${did}/${op.collection}/${op.rkey}`;
+    const read = op.collection === LEAFLET_PUBLICATION ? readLeafletPublication : readStandardSitePublication;
+    const info = op.action === 'delete' ? null : read((op as any).record);
     if (info) await this.publicationStore?.set(uri, info);
     else await this.publicationStore?.delete(uri);
     // Gone, unreadable or opted out of discovery: its documents leave search.
@@ -348,6 +376,20 @@ export class AtSearchProjector {
     }
     const fields = readStandardSiteDocument(record);
     if (!fields) return;
+    // An older copy of this document (Leaflet and pckt migrated theirs under
+    // the same rkey) leaves search; this record speaks for it from now on.
+    if (sourceKind === 'remote' && this.publicationStore?.longFormAt) {
+      const before = await this.publicationStore.longFormAt(did, op.rkey);
+      if (before && before !== STANDARD_SITE_DOCUMENT && LEGACY_LONG_FORM_DOCUMENTS.has(before)) {
+        await this.eventPublisher.publish('search.public.delete.v1', {
+          stableDocId: SearchDocIdStrategy.forRemoteAt(`at://${did}/${before}/${op.rkey}`),
+          reason: 'at_delete',
+          deleteMode: 'hard',
+          deletedAt: emittedAt || new Date().toISOString(),
+        } satisfies SearchPublicDeleteV1 as any);
+      }
+      if (before !== STANDARD_SITE_DOCUMENT) await this.publicationStore.noteLongForm?.(did, op.rkey, STANDARD_SITE_DOCUMENT);
+    }
 
     let url: string | null = null;
     const ownPublication = fields.publicationUri && fields.publicationUri.startsWith(`at://${did}/`)
@@ -356,7 +398,7 @@ export class AtSearchProjector {
     // Only the author's own publication lends a document its address, so a
     // document can't borrow someone else's site.
     if (ownPublication) {
-      const publication = await this.publicationStore?.get(ownPublication) ?? null;
+      const publication = await this.lookupPublication(ownPublication);
       if (publication && !publication.showInDiscover) {
         if (op.action === 'update') await remove('search_consent_revoked', 'hard');
         return;
@@ -382,6 +424,82 @@ export class AtSearchProjector {
       content: {
         // Search needs some body; a document with no extractable text is
         // still found by its standfirst and title.
+        text: fields.text || fields.summary || '',
+        createdAt: fields.publishedAt,
+        tags: fields.tags,
+        kind: 'article',
+        title: fields.title,
+        ...(fields.summary ? { summary: fields.summary } : {}),
+        ...(url ? { url } : {}),
+        ...(ownPublication ? { publicationUri: ownPublication } : {}),
+      },
+      media: { hasMedia: false, mediaCount: 0 },
+      indexedAt: new Date().toISOString(),
+    };
+    await this.eventPublisher.publish('search.public.upsert.v1', upsert as any);
+  }
+
+  /**
+   * A WhiteWind entry, or a Leaflet or pckt record from before standard.site,
+   * becomes an 'article' like a standard.site document, unless a
+   * standard.site record stands at the same DID and rkey.
+   */
+  private async projectLegacyLongForm(
+    did: string,
+    op: AtCommitOp,
+    identity: { canonicalId?: string; apUri?: string; atHandle?: string },
+    sourceKind: 'local' | 'remote',
+    emittedAt: string | undefined,
+  ): Promise<void> {
+    const atUri = op.uri || `at://${did}/${op.collection}/${op.rkey}`;
+    const stableDocId = SearchDocIdStrategy.forRemoteAt(atUri);
+    const remove = async (reason: SearchPublicDeleteV1['reason'], deleteMode: 'soft' | 'hard') => {
+      await this.eventPublisher.publish('search.public.delete.v1', {
+        stableDocId, reason, deleteMode, deletedAt: emittedAt || new Date().toISOString(),
+      } satisfies SearchPublicDeleteV1 as any);
+    };
+    if (op.action === 'delete') {
+      await remove('at_delete', 'soft');
+      return;
+    }
+    const record = (op as any).record;
+    if (!record || typeof record !== 'object') return;
+    if (hasAtSelfLabel(record, AT_NO_UNAUTHENTICATED_LABEL) || (await this.consentStore?.isOptedOut(did))) {
+      if (op.action === 'update') await remove('search_consent_revoked', 'hard');
+      return;
+    }
+    const read = readLegacyLongForm(op.collection, record, did, op.rkey, emittedAt || new Date().toISOString());
+    if (!read) return;
+    if (read.kind === 'hidden') {
+      if (op.action === 'update') await remove('search_consent_revoked', 'hard');
+      return;
+    }
+    if ((await this.publicationStore?.longFormAt?.(did, op.rkey)) === STANDARD_SITE_DOCUMENT) return;
+
+    const fields = read.fields;
+    let url = fields.url ?? null;
+    const ownPublication = fields.publicationUri && fields.publicationUri.startsWith(`at://${did}/`)
+      ? fields.publicationUri
+      : undefined;
+    if (ownPublication) {
+      const publication = await this.lookupPublication(ownPublication);
+      if (publication && !publication.showInDiscover) {
+        if (op.action === 'update') await remove('search_consent_revoked', 'hard');
+        return;
+      }
+      // Leaflet publications serve their documents at the rkey.
+      if (publication) url = standardSiteDocumentUrl(publication.url, op.rkey);
+    }
+    await this.publicationStore?.noteLongForm?.(did, op.rkey, op.collection);
+
+    const upsert: SearchPublicUpsertV1 = {
+      stableDocId,
+      upsertKind: 'full',
+      protocolSource: 'at',
+      sourceKind,
+      at: { uri: atUri, cid: op.cid, did },
+      author: { canonicalId: identity.canonicalId, apUri: identity.apUri, did, handle: identity.atHandle },
+      content: {
         text: fields.text || fields.summary || '',
         createdAt: fields.publishedAt,
         tags: fields.tags,

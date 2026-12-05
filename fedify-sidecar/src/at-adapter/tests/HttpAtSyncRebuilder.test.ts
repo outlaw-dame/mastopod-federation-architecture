@@ -1,4 +1,9 @@
+import { createSign, generateKeyPairSync, type KeyObject } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
+import { CarWriter } from "@ipld/car";
+import * as dagCbor from "@ipld/dag-cbor";
+import { sha256 } from "multiformats/hashes/sha2";
+import { CID } from "multiformats/cid";
 import {
   InMemoryAtprotoRepoRegistry,
   RegistryError,
@@ -8,160 +13,78 @@ import {
 import { HttpAtIdentityResolver } from "../ingress/HttpAtIdentityResolver.js";
 import { HttpAtSyncRebuilder } from "../ingress/HttpAtSyncRebuilder.js";
 
+const DID = "did:plc:alice";
+const PLC = "https://plc.directory/did%3Aplc%3Aalice";
+const LATEST = "https://pds.example.com/xrpc/com.atproto.sync.getLatestCommit?did=did%3Aplc%3Aalice";
+const REV = "3jzfcijpj2z2a";
+const P256_ORDER = BigInt("0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551");
+
 describe("HttpAtSyncRebuilder", () => {
-  it("prefers the direct upstream source for repo fetch, validates the CAR root, and updates repo state", async () => {
-    const repoCid = "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
-    const repoBytes = await buildCarWithRoot(repoCid);
-    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url === "https://plc.directory/did%3Aplc%3Aalice") {
-        return jsonResponse({
-          id: "did:plc:alice",
-          alsoKnownAs: ["at://alice.example.com"],
-          service: [
-            {
-              id: "#atproto_pds",
-              type: "AtprotoPersonalDataServer",
-              serviceEndpoint: "https://pds.example.com",
-            },
-          ],
-        });
-      }
-      if (url === "https://relay.example/xrpc/com.atproto.sync.getRepo?did=did%3Aplc%3Aalice") {
-        return bytesResponse(repoBytes, "application/vnd.ipld.car");
-      }
-      if (url === "https://pds.example.com/xrpc/com.atproto.sync.getLatestCommit?did=did%3Aplc%3Aalice") {
-        return jsonResponse({
-          cid: repoCid,
-          rev: "3krev",
-        });
-      }
-      throw new Error(`Unexpected URL ${url}`);
-    });
-
-    const identityResolver = new HttpAtIdentityResolver({
-      fetchImpl: fetchImpl as unknown as typeof fetch,
-      resolveTxtImpl: vi.fn().mockResolvedValue([["did=did:plc:alice"]]),
-    });
+  it("re-anchors on the PDS's latest signed commit without downloading the repo", async () => {
+    const fixture = await signedHead();
+    const fetchImpl = pdsServing(fixture);
     const repoRegistry = new InMemoryAtprotoRepoRegistry();
-    const rebuilder = new HttpAtSyncRebuilder({
-      repoRegistry,
-      identityResolver,
-      fetchImpl: fetchImpl as unknown as typeof fetch,
-    });
+    const rebuilder = makeRebuilder(fetchImpl, repoRegistry);
 
-    const result = await rebuilder.rebuildRepo("did:plc:alice", {
-      source: "wss://relay.example/xrpc/com.atproto.sync.subscribeRepos",
-    });
+    const result = await rebuilder.rebuildRepo(DID, { source: "wss://relay.example/xrpc/com.atproto.sync.subscribeRepos" });
 
     expect(result).toEqual({ success: true });
-    const state = await repoRegistry.getRepoState("did:plc:alice");
-    expect(state).toEqual(
-      expect.objectContaining({
-        did: "did:plc:alice",
-        rootCid: repoCid,
-        rev: "3krev",
-        status: "active",
-      }),
-    );
-    expect(fetchImpl).toHaveBeenCalledWith(
-      "https://relay.example/xrpc/com.atproto.sync.getRepo?did=did%3Aplc%3Aalice",
-      expect.any(Object),
-    );
+    const state = await repoRegistry.getRepoState(DID);
+    // The stored root is the MST data root, which the next commit's prevData
+    // is checked against; the commit's own CID is kept beside it.
+    expect(state).toEqual(expect.objectContaining({ did: DID, rootCid: fixture.dataCid, rev: REV, status: "active" }));
+    expect(state?.commits[0]).toEqual(expect.objectContaining({ cid: fixture.commitCid, rootCid: fixture.dataCid }));
+    const urls = fetchImpl.mock.calls.map((call) => String(call[0]));
+    expect(urls.some((url) => url.includes("com.atproto.sync.getRepo"))).toBe(false);
+    expect(urls).toContain(blocksUrl(fixture.commitCid));
   });
 
-  it("falls back to the authoritative PDS when the direct upstream repo fetch fails", async () => {
-    const repoCid = "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
-    const repoBytes = await buildCarWithRoot(repoCid);
-    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url === "https://plc.directory/did%3Aplc%3Aalice") {
-        return jsonResponse({
-          id: "did:plc:alice",
-          service: [
-            {
-              id: "#atproto_pds",
-              type: "AtprotoPersonalDataServer",
-              serviceEndpoint: "https://pds.example.com",
-            },
-          ],
-        });
-      }
-      if (url === "https://relay.example/xrpc/com.atproto.sync.getRepo?did=did%3Aplc%3Aalice") {
-        return new Response("upstream unavailable", { status: 503 });
-      }
-      if (url === "https://pds.example.com/xrpc/com.atproto.sync.getRepo?did=did%3Aplc%3Aalice") {
-        return bytesResponse(repoBytes, "application/vnd.ipld.car");
-      }
-      if (url === "https://pds.example.com/xrpc/com.atproto.sync.getLatestCommit?did=did%3Aplc%3Aalice") {
-        return jsonResponse({
-          cid: repoCid,
-          rev: "3krev",
-        });
-      }
-      throw new Error(`Unexpected URL ${url}`);
-    });
+  it("refuses a commit block that doesn't hash to its CID or isn't signed by the DID's key", async () => {
+    const fixture = await signedHead();
+    const otherKey = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
 
-    const identityResolver = new HttpAtIdentityResolver({
-      fetchImpl: fetchImpl as unknown as typeof fetch,
-      resolveTxtImpl: vi.fn().mockResolvedValue([]),
+    const tampered = await signedHead({ signer: fixture.signer, rev: REV });
+    const swapped = pdsServing({ ...fixture, car: await encodeCar(CID.parse(fixture.commitCid), [{ cid: CID.parse(fixture.commitCid), bytes: tampered.blockBytesWithDifferentData }]) });
+    const registry1 = new InMemoryAtprotoRepoRegistry();
+    const first = await makeRebuilder(swapped, registry1).rebuildRepo(DID);
+    expect(first.success).toBe(false);
+    expect(first.reason).toMatch(/hash/);
+    expect(await registry1.getRepoState(DID)).toBeNull();
+
+    const forged = await signedHead({ signer: otherKey.privateKey });
+    const registry2 = new InMemoryAtprotoRepoRegistry();
+    const second = await makeRebuilder(pdsServing({ ...forged, publicJwk: fixture.publicJwk }), registry2).rebuildRepo(DID);
+    expect(second.success).toBe(false);
+    expect(second.reason).toMatch(/signature/);
+    expect(await registry2.getRepoState(DID)).toBeNull();
+  });
+
+  it("reads the DID document again when the signing key has rotated", async () => {
+    const fixture = await signedHead();
+    const oldKey = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    let plcReads = 0;
+    const fetchImpl = pdsServing(fixture, () => {
+      plcReads += 1;
+      return plcReads === 1 ? oldKey.publicKey.export({ format: "jwk" }) as Record<string, unknown> : fixture.publicJwk;
     });
     const repoRegistry = new InMemoryAtprotoRepoRegistry();
-    const rebuilder = new HttpAtSyncRebuilder({
-      repoRegistry,
-      identityResolver,
-      fetchImpl: fetchImpl as unknown as typeof fetch,
-      maxAttempts: 1,
-    });
-
-    const result = await rebuilder.rebuildRepo("did:plc:alice", {
-      source: "wss://relay.example/xrpc/com.atproto.sync.subscribeRepos",
-    });
-
-    expect(result.success).toBe(true);
-    expect(fetchImpl).toHaveBeenCalledWith(
-      "https://pds.example.com/xrpc/com.atproto.sync.getRepo?did=did%3Aplc%3Aalice",
-      expect.any(Object),
-    );
+    const result = await makeRebuilder(fetchImpl, repoRegistry).rebuildRepo(DID);
+    expect(result).toEqual({ success: true });
+    expect(plcReads).toBe(2);
   });
 
   it("reuses transient DID rebuild failures within cooldown TTL", async () => {
+    const fixture = await signedHead();
     const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url === "https://plc.directory/did%3Aplc%3Aalice") {
-        return jsonResponse({
-          id: "did:plc:alice",
-          service: [
-            {
-              id: "#atproto_pds",
-              type: "AtprotoPersonalDataServer",
-              serviceEndpoint: "https://pds.example.com",
-            },
-          ],
-        });
-      }
-      if (url === "https://pds.example.com/xrpc/com.atproto.sync.getRepo?did=did%3Aplc%3Aalice") {
-        throw new TypeError("fetch failed");
-      }
+      if (url === PLC) return jsonResponse(didDocument(fixture.publicJwk));
+      if (url === LATEST) throw new TypeError("fetch failed");
       throw new Error(`Unexpected URL ${url}`);
     });
+    const rebuilder = makeRebuilder(fetchImpl, new InMemoryAtprotoRepoRegistry(), { didFailureCacheTtlMs: 60_000 });
 
-    const identityResolver = new HttpAtIdentityResolver({
-      fetchImpl: fetchImpl as unknown as typeof fetch,
-      resolveTxtImpl: vi.fn().mockResolvedValue([]),
-      maxAttempts: 1,
-    });
-
-    const rebuilder = new HttpAtSyncRebuilder({
-      repoRegistry: new InMemoryAtprotoRepoRegistry(),
-      identityResolver,
-      fetchImpl: fetchImpl as unknown as typeof fetch,
-      maxAttempts: 1,
-      didFailureCacheTtlMs: 60_000,
-    });
-
-    const first = await rebuilder.rebuildRepo("did:plc:alice");
-    const second = await rebuilder.rebuildRepo("did:plc:alice");
+    const first = await rebuilder.rebuildRepo(DID);
+    const second = await rebuilder.rebuildRepo(DID);
 
     expect(first.success).toBe(false);
     expect(second.success).toBe(false);
@@ -170,103 +93,27 @@ describe("HttpAtSyncRebuilder", () => {
   });
 
   it("deduplicates concurrent rebuilds for the same DID", async () => {
-    const repoCid = "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
-    const repoBytes = await buildCarWithRoot(repoCid);
-    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url === "https://plc.directory/did%3Aplc%3Aalice") {
-        return jsonResponse({
-          id: "did:plc:alice",
-          service: [
-            {
-              id: "#atproto_pds",
-              type: "AtprotoPersonalDataServer",
-              serviceEndpoint: "https://pds.example.com",
-            },
-          ],
-        });
-      }
-      if (url === "https://pds.example.com/xrpc/com.atproto.sync.getRepo?did=did%3Aplc%3Aalice") {
-        await new Promise((resolve) => setTimeout(resolve, 25));
-        return bytesResponse(repoBytes, "application/vnd.ipld.car");
-      }
-      if (url === "https://pds.example.com/xrpc/com.atproto.sync.getLatestCommit?did=did%3Aplc%3Aalice") {
-        return jsonResponse({
-          cid: repoCid,
-          rev: "3krev",
-        });
-      }
-      throw new Error(`Unexpected URL ${url}`);
-    });
+    const fixture = await signedHead();
+    const fetchImpl = pdsServing(fixture, undefined, 25);
+    const rebuilder = makeRebuilder(fetchImpl, new InMemoryAtprotoRepoRegistry());
 
-    const identityResolver = new HttpAtIdentityResolver({
-      fetchImpl: fetchImpl as unknown as typeof fetch,
-      resolveTxtImpl: vi.fn().mockResolvedValue([]),
-      maxAttempts: 1,
-    });
-    const rebuilder = new HttpAtSyncRebuilder({
-      repoRegistry: new InMemoryAtprotoRepoRegistry(),
-      identityResolver,
-      fetchImpl: fetchImpl as unknown as typeof fetch,
-      maxAttempts: 1,
-    });
-
-    const [first, second] = await Promise.all([
-      rebuilder.rebuildRepo("did:plc:alice"),
-      rebuilder.rebuildRepo("did:plc:alice"),
-    ]);
+    const [first, second] = await Promise.all([rebuilder.rebuildRepo(DID), rebuilder.rebuildRepo(DID)]);
 
     expect(first).toEqual({ success: true });
     expect(second).toEqual({ success: true });
-    const repoFetches = fetchImpl.mock.calls
-      .map((call) => String(call[0]))
-      .filter((url) => url.includes("/xrpc/com.atproto.sync.getRepo?did=did%3Aplc%3Aalice"));
-    expect(repoFetches).toHaveLength(1);
+    const latestFetches = fetchImpl.mock.calls.map((call) => String(call[0])).filter((url) => url === LATEST);
+    expect(latestFetches).toHaveLength(1);
   });
 
   it("recovers cleanly when a concurrent rebuild wins the initial register race", async () => {
-    const repoCid = "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
-    const repoBytes = await buildCarWithRoot(repoCid);
-    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url === "https://plc.directory/did%3Aplc%3Aalice") {
-        return jsonResponse({
-          id: "did:plc:alice",
-          service: [
-            {
-              id: "#atproto_pds",
-              type: "AtprotoPersonalDataServer",
-              serviceEndpoint: "https://pds.example.com",
-            },
-          ],
-        });
-      }
-      if (url === "https://pds.example.com/xrpc/com.atproto.sync.getRepo?did=did%3Aplc%3Aalice") {
-        return bytesResponse(repoBytes, "application/vnd.ipld.car");
-      }
-      if (url === "https://pds.example.com/xrpc/com.atproto.sync.getLatestCommit?did=did%3Aplc%3Aalice") {
-        return jsonResponse({
-          cid: repoCid,
-          rev: "3krev",
-        });
-      }
-      throw new Error(`Unexpected URL ${url}`);
-    });
-
-    const identityResolver = new HttpAtIdentityResolver({
-      fetchImpl: fetchImpl as unknown as typeof fetch,
-      resolveTxtImpl: vi.fn().mockResolvedValue([]),
-    });
-
+    const fixture = await signedHead();
+    const fetchImpl = pdsServing(fixture);
     let storedState: any = null;
     let getCalls = 0;
     const repoRegistry: AtprotoRepoRegistry = {
       register: vi.fn(async (state) => {
         storedState = state;
-        throw new RegistryError(
-          RegistryErrorCode.ALREADY_EXISTS,
-          `Repository already exists: ${state.did}`,
-        );
+        throw new RegistryError(RegistryErrorCode.ALREADY_EXISTS, `Repository already exists: ${state.did}`);
       }),
       getByDid: vi.fn(async () => null),
       getRepoState: vi.fn(async () => {
@@ -286,63 +133,124 @@ describe("HttpAtSyncRebuilder", () => {
       health: vi.fn(async () => true),
     };
 
-    const rebuilder = new HttpAtSyncRebuilder({
-      repoRegistry,
-      identityResolver,
-      fetchImpl: fetchImpl as unknown as typeof fetch,
-      maxAttempts: 1,
-    });
-
-    const result = await rebuilder.rebuildRepo("did:plc:alice");
+    const result = await makeRebuilder(fetchImpl, repoRegistry).rebuildRepo(DID);
 
     expect(result).toEqual({ success: true });
     expect(repoRegistry.register).toHaveBeenCalledTimes(1);
     expect(repoRegistry.update).toHaveBeenCalledTimes(1);
+    expect(storedState.commits[0]).toEqual(expect.objectContaining({ cid: fixture.commitCid, rootCid: fixture.dataCid }));
   });
 });
 
-async function buildCarWithRoot(cidString: string): Promise<Uint8Array> {
-  const [{ CarWriter }, { CID }] = await Promise.all([
-    import("@ipld/car"),
-    import("multiformats/cid"),
-  ]);
-  const { writer, out } = CarWriter.create([CID.parse(cidString)]);
+interface Head {
+  signer: KeyObject;
+  publicJwk: Record<string, unknown>;
+  commitCid: string;
+  dataCid: string;
+  car: Uint8Array;
+  blockBytesWithDifferentData: Uint8Array;
+}
+
+async function signedHead(input: { signer?: KeyObject; rev?: string } = {}): Promise<Head> {
+  const pair = input.signer ? null : generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const signer = input.signer ?? pair!.privateKey;
+  const publicJwk = (pair?.publicKey.export({ format: "jwk" }) ?? {}) as Record<string, unknown>;
+  const data = await cidOf({ e: [], l: null });
+  const unsigned = { did: DID, version: 3, data, rev: input.rev ?? REV, prev: null };
+  const sig = signLowS(dagCbor.encode(unsigned), signer);
+  const bytes = dagCbor.encode({ ...unsigned, sig });
+  const commitCid = CID.createV1(dagCbor.code, await sha256.digest(bytes));
+  const other = dagCbor.encode({ ...unsigned, data: await cidOf({ e: [], l: null, x: 1 }), sig });
+  return {
+    signer,
+    publicJwk,
+    commitCid: commitCid.toString(),
+    dataCid: data.toString(),
+    car: await encodeCar(commitCid, [{ cid: commitCid, bytes }]),
+    blockBytesWithDifferentData: other,
+  };
+}
+
+function pdsServing(head: Head, jwkForRead?: () => Record<string, unknown>, delayMs = 0) {
+  return vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url === PLC) return jsonResponse(didDocument(jwkForRead ? jwkForRead() : head.publicJwk));
+    if (url === LATEST) {
+      if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
+      return jsonResponse({ cid: head.commitCid, rev: REV });
+    }
+    if (url === blocksUrl(head.commitCid)) return bytesResponse(head.car, "application/vnd.ipld.car");
+    throw new Error(`Unexpected URL ${url}`);
+  });
+}
+
+function blocksUrl(cid: string): string {
+  return `https://pds.example.com/xrpc/com.atproto.sync.getBlocks?did=did%3Aplc%3Aalice&cids=${cid}`;
+}
+
+function makeRebuilder(fetchImpl: ReturnType<typeof vi.fn>, repoRegistry: AtprotoRepoRegistry, extra: { didFailureCacheTtlMs?: number } = {}) {
+  const identityResolver = new HttpAtIdentityResolver({
+    fetchImpl: fetchImpl as unknown as typeof fetch,
+    resolveTxtImpl: vi.fn().mockResolvedValue([]),
+    maxAttempts: 1,
+  });
+  return new HttpAtSyncRebuilder({
+    repoRegistry,
+    identityResolver,
+    fetchImpl: fetchImpl as unknown as typeof fetch,
+    maxAttempts: 1,
+    ...extra,
+  });
+}
+
+function didDocument(publicJwk: Record<string, unknown>): Record<string, unknown> {
+  return {
+    id: DID,
+    verificationMethod: [{ id: `${DID}#atproto`, type: "JsonWebKey2020", controller: DID, publicKeyJwk: publicJwk }],
+    assertionMethod: [`${DID}#atproto`],
+    service: [{ id: "#atproto_pds", type: "AtprotoPersonalDataServer", serviceEndpoint: "https://pds.example.com" }],
+  };
+}
+
+async function cidOf(value: unknown): Promise<CID> {
+  return CID.createV1(dagCbor.code, await sha256.digest(dagCbor.encode(value)));
+}
+
+function signLowS(unsignedBytes: Uint8Array, signer: KeyObject): Uint8Array {
+  const stream = createSign("sha256");
+  stream.update(unsignedBytes);
+  stream.end();
+  const signature = stream.sign({ key: signer, dsaEncoding: "ieee-p1363" });
+  const r = BigInt(`0x${Buffer.from(signature.subarray(0, 32)).toString("hex")}`);
+  let s = BigInt(`0x${Buffer.from(signature.subarray(32)).toString("hex")}`);
+  if (s > P256_ORDER / 2n) s = P256_ORDER - s;
+  const hex = (value: bigint) => Buffer.from(value.toString(16).padStart(64, "0"), "hex");
+  return Uint8Array.from(Buffer.concat([hex(r), hex(s)]));
+}
+
+async function encodeCar(root: CID, blocks: Array<{ cid: CID; bytes: Uint8Array }>): Promise<Uint8Array> {
+  const { writer, out } = CarWriter.create([root]);
   const chunks: Uint8Array[] = [];
   const collect = (async () => {
-    for await (const chunk of out) {
-      chunks.push(chunk);
-    }
+    for await (const chunk of out) chunks.push(chunk);
   })();
+  for (const block of blocks) await writer.put(block);
   await writer.close();
   await collect;
-
-  const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
-  const combined = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.length;
-  }
-  return combined;
+  return Uint8Array.from(Buffer.concat(chunks));
 }
 
 function jsonResponse(body: Record<string, unknown>): Response {
   const encoded = JSON.stringify(body);
   return new Response(encoded, {
     status: 200,
-    headers: {
-      "content-type": "application/json",
-      "content-length": Buffer.byteLength(encoded, "utf8").toString(),
-    },
+    headers: { "content-type": "application/json", "content-length": Buffer.byteLength(encoded, "utf8").toString() },
   });
 }
 
 function bytesResponse(body: Uint8Array, contentType: string): Response {
   return new Response(Buffer.from(body), {
     status: 200,
-    headers: {
-      "content-type": contentType,
-      "content-length": body.byteLength.toString(),
-    },
+    headers: { "content-type": contentType, "content-length": body.byteLength.toString() },
   });
 }

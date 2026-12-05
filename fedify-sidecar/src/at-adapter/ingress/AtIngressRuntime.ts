@@ -2,9 +2,12 @@ import { MANUAL_RESOLVE_COMMIT_POLICY } from "../../streams/kafka-commit-policy.
 import { Kafka, logLevel, type Consumer, type EachBatchPayload } from "kafkajs";
 import type { AtFirehoseRawEnvelope } from "./AtIngressEvents.js";
 import type { AtFirehoseConsumer, AtFirehoseSource } from "./AtFirehoseConsumer.js";
-import type { AtIngressVerifier } from "./AtIngressVerifier.js";
+import type { AtIngressFrameStats, AtIngressVerifier } from "./AtIngressVerifier.js";
+import { metrics } from "../../metrics/index.js";
 import { ensureRedpandaCompressionCodec } from "../../streams/kafka-compression.js";
 import { AT_SYNC_RAW_FETCH_BYTES_PER_PARTITION, AT_SYNC_RAW_FETCH_BYTES } from "./AtExternalFirehosePayloadLimits.js";
+
+const SLOW_FRAME_SECONDS = 5;
 
 export interface AtIngressRuntimeConfig {
   brokers: string[];
@@ -238,7 +241,24 @@ export class AtIngressRuntime {
       return true;
     }
     if (envelope.eventType === "#info") return true;
-    return this.options.verifier.handleRawEvent(envelope);
+    const stats: AtIngressFrameStats = {};
+    const started = performance.now();
+    const handled = await this.options.verifier.handleRawEvent(envelope, stats);
+    const seconds = (performance.now() - started) / 1000;
+    metrics.atIngressFrameSeconds.observe({ relevant: stats.relevant === false ? "false" : "true" }, seconds);
+    if (seconds >= SLOW_FRAME_SECONDS) {
+      // A slow frame holds its whole batch: name what it was.
+      this.logger.warn("Slow AT firehose frame", {
+        eventType: envelope.eventType,
+        did: envelope.did,
+        reason: stats.reason,
+        seconds: Math.round(seconds * 10) / 10,
+        verifyMs: stats.verifyMs,
+        rebuildWaitMs: stats.rebuildWaitMs,
+        rebuildMs: stats.rebuildMs,
+      });
+    }
+    return handled;
   }
 
   /**
@@ -259,6 +279,9 @@ export class AtIngressRuntime {
       isStale,
     } = payload;
     const messages = batch.messages;
+    const batchStarted = performance.now();
+    let dispatchedAt = batchStarted;
+    metrics.atIngressBatchMessages.observe(messages.length);
     const done = new Array<boolean>(messages.length).fill(false);
     let watermark = 0;
     const advance = () => {
@@ -320,11 +343,15 @@ export class AtIngressRuntime {
     } catch (error) {
       failure ??= error;
     } finally {
+      dispatchedAt = performance.now();
       // Never leave lanes running past this batch: after a rebalance the
       // same partition is fetched again, and a second lane for one repo
       // would break its ordering.
       await Promise.all(inFlight);
       clearInterval(keepAlive);
+      const ended = performance.now();
+      metrics.atIngressBatchSeconds.observe({ phase: "total" }, (ended - batchStarted) / 1000);
+      metrics.atIngressBatchSeconds.observe({ phase: "tail" }, (ended - dispatchedAt) / 1000);
     }
     if (failure !== null) throw failure;
     await commitOffsetsIfNecessary();

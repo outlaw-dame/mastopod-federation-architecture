@@ -42,6 +42,7 @@ import type {
   AtIngressRelevanceDecision,
   AtIngressRelevancePolicy,
 } from './AtIngressRelevancePolicy.js';
+import { LONG_FORM_DOCUMENT_COLLECTIONS } from './AtIngressRelevancePolicy.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -53,13 +54,27 @@ const INGRESS_TOPIC = 'at.ingress.v1';
 // Interfaces
 // ---------------------------------------------------------------------------
 
+export interface AtIngressFrameStats {
+  relevant?: boolean;
+  reason?: string;
+  /** Milliseconds spent in commit verification (CAR, signature, DID key). */
+  verifyMs?: number;
+  /** Milliseconds waiting for a repo rebuild slot, and rebuilding. */
+  rebuildWaitMs?: number;
+  rebuildMs?: number;
+}
+
 export interface AtIngressVerifier {
   /**
    * Process a raw envelope.
    * Returns true if processing completed (either success or handled failure).
    * Returns false if the event should be retried (e.g. transient network error).
    */
-  handleRawEvent(event: AtFirehoseRawEnvelope): Promise<boolean>;
+  /**
+   * stats, when given, receives the relevance decision so the caller can
+   * time relevant and irrelevant frames apart.
+   */
+  handleRawEvent(event: AtFirehoseRawEnvelope, stats?: AtIngressFrameStats): Promise<boolean>;
 }
 
 // ---------------------------------------------------------------------------
@@ -144,30 +159,36 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
   ) {}
 
   /**
-   * Full repo rebuilds buffer whole CAR files. Verification of different
-   * repos runs side by side, so cap how many rebuilds run at once.
+   * A rebuild re-anchors a repo's head from its PDS (two small requests).
+   * Verification of different repos runs side by side, so cap how many
+   * rebuilds run at once, to spare the PDSes and the DID directory.
    */
   private rebuildsRunning = 0;
   private readonly rebuildWaiters: Array<() => void> = [];
-  private static readonly MAX_CONCURRENT_REBUILDS = 3;
+  private static readonly MAX_CONCURRENT_REBUILDS = 16;
 
   private async rebuildLimited(
     did: string,
     options: { source?: string | null },
+    stats?: AtIngressFrameStats,
   ): ReturnType<AtSyncRebuilder['rebuildRepo']> {
+    const waitStarted = performance.now();
     while (this.rebuildsRunning >= DefaultAtIngressVerifier.MAX_CONCURRENT_REBUILDS) {
       await new Promise<void>((resolve) => this.rebuildWaiters.push(resolve));
     }
+    const rebuildStarted = performance.now();
+    if (stats) stats.rebuildWaitMs = Math.round(rebuildStarted - waitStarted);
     this.rebuildsRunning += 1;
     try {
       return await this.syncRebuilder.rebuildRepo(did, options);
     } finally {
+      if (stats) stats.rebuildMs = Math.round(performance.now() - rebuildStarted);
       this.rebuildsRunning -= 1;
       this.rebuildWaiters.shift()?.();
     }
   }
 
-  async handleRawEvent(envelope: AtFirehoseRawEnvelope): Promise<boolean> {
+  async handleRawEvent(envelope: AtFirehoseRawEnvelope, stats?: AtIngressFrameStats): Promise<boolean> {
     try {
       // 2. Decode full payload
       let decoded: any;
@@ -198,6 +219,10 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           decision = (await this.classifier.isRelevantDid(did))
             ? decision
             : { relevant: false, scope: 'interaction', reason: 'classifier' };
+        }
+        if (stats) {
+          stats.relevant = decision.relevant;
+          stats.reason = decision.reason;
         }
         metrics.atIngressRelevanceDecisions.inc({
           relevant: decision.relevant ? 'true' : 'false',
@@ -232,7 +257,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
         case '#commit':
           // Only a commit that verified and was handled stops later copies:
           // a bad or failed copy from one source must not hide a good one.
-          if (await this.handleCommit(envelope, did, body, decision) && commitRev && did && this.commitDedupe) {
+          if (await this.handleCommit(envelope, did, body, decision, stats) && commitRev && did && this.commitDedupe) {
             await this.commitDedupe.remember(did, commitRev);
           }
           break;
@@ -244,7 +269,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           break;
         case '#sync':
           if (decision.scope !== 'interaction' && await this.sourceSpeaksFor(envelope, did)) {
-            await this.handleSync(envelope, did);
+            await this.handleSync(envelope, did, stats);
           }
           break;
         case '#info':
@@ -295,6 +320,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     did: string | null,
     body: any,
     decision: AtIngressRelevanceDecision,
+    stats?: AtIngressFrameStats,
   ): Promise<boolean> {
     if (!did) {
       await this.publishFailure(envelope, 'decode_failed', { reason: 'missing DID in commit' });
@@ -305,10 +331,12 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
 
     // Perform cryptographic and structural verification. Repo heads are kept
     // only for repos admitted as a whole, never for one-off interactions.
+    const verifyStarted = performance.now();
     const result = await this.commitVerifier.verifyCommit(
       body,
       interactionOnly ? { persistHead: false } : undefined,
     );
+    if (stats) stats.verifyMs = Math.round(performance.now() - verifyStarted);
 
     if (!result.isValid) {
       await this.publishFailure(
@@ -324,7 +352,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
       if (interactionOnly) return false;
       const syncResult = await this.rebuildLimited(did, {
         source: envelope.source,
-      });
+      }, stats);
 
       if (!syncResult.success) {
         await this.publishFailure(envelope, 'sync_rebuild_failed', {
@@ -349,7 +377,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           ((op.action === 'create' && op.collection === 'app.bsky.feed.post') ||
             // Long-form documents are taken from repos nobody here follows,
             // so they are checked on every write, edits included.
-            ((op.action === 'create' || op.action === 'update') && op.collection === 'site.standard.document'))
+            ((op.action === 'create' || op.action === 'update') && LONG_FORM_DOCUMENT_COLLECTIONS.has(op.collection)))
         ) {
           const envelope_ = buildEnvelopeFromAT({
             did,
@@ -508,7 +536,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     await this.eventPublisher.publish(INGRESS_TOPIC, ingressEvent as any);
   }
 
-  private async handleSync(envelope: AtFirehoseRawEnvelope, did: string | null): Promise<void> {
+  private async handleSync(envelope: AtFirehoseRawEnvelope, did: string | null, stats?: AtIngressFrameStats): Promise<void> {
     if (!did) {
       await this.publishFailure(envelope, 'decode_failed', { reason: 'missing DID in sync event' });
       return;
@@ -517,7 +545,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     // Sync events trigger a full repo rebuild; they are NOT forwarded to ingress.v1
     const result = await this.rebuildLimited(did, {
       source: envelope.source,
-    });
+    }, stats);
 
     if (!result.success) {
       await this.publishFailure(envelope, 'sync_rebuild_failed', { reason: result.reason });

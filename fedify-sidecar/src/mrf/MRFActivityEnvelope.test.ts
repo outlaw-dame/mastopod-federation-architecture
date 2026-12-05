@@ -204,6 +204,32 @@ describe("buildEnvelopeFromAT", () => {
     });
   });
 
+  it("builds a spam envelope for a WhiteWind entry and a pckt post", () => {
+    const entry = buildEnvelopeFromAT({
+      did: "did:plc:abc123", collection: "com.whtwnd.blog.entry", rkey: "3mdoc",
+      record: { title: "Cheap pills", subtitle: "Buy now", content: "# Visit us" },
+    });
+    expect(entry?.content.text).toBe("Cheap pills\nBuy now\n# Visit us");
+    const post = buildEnvelopeFromAT({
+      did: "did:plc:abc123", collection: "blog.pckt.post", rkey: "3mdoc",
+      record: { title: "Deals", bodyPlain: "Visit", url: "https://w.pckt.blog/deals" },
+    });
+    expect(post?.content).toMatchObject({ text: "Deals\nVisit", urls: ["https://w.pckt.blog/deals"] });
+  });
+
+  it("judges the body text Leaflet keeps in nested blocks", () => {
+    const old = buildEnvelopeFromAT({
+      did: "did:plc:abc123", collection: "pub.leaflet.document", rkey: "3mdoc",
+      record: { title: "Hello", pages: [{ blocks: [{ block: { plaintext: "Cheap pills here" } }] }] },
+    });
+    expect(old?.content.text).toBe("Hello\nCheap pills here");
+    const current = buildEnvelopeFromAT({
+      did: "did:plc:abc123", collection: "site.standard.document", rkey: "3mdoc",
+      record: { title: "Hello", site: "at://x", content: { pages: [{ blocks: [{ block: { plaintext: "Buy now" } }] }] } },
+    });
+    expect(current?.content.text).toBe("Hello\nBuy now");
+  });
+
   it("returns null for non-post collections", () => {
     expect(
       buildEnvelopeFromAT({

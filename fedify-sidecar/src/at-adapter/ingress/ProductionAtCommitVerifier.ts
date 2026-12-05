@@ -1639,3 +1639,62 @@ async function deserializeNodeData(
 
   return entries;
 }
+
+/**
+ * The signed commit that a repo's PDS reports as its latest, read from a
+ * com.atproto.sync.getBlocks CAR: the block must hash to the advertised CID,
+ * carry the advertised DID and rev, and be signed by the DID document's AT
+ * signing key. Returns the commit's MST data root, which is what the next
+ * commit's prevData must match. Throws when any check fails.
+ */
+export async function readSignedCommitFromCar(input: {
+  did: string;
+  commitCid: string;
+  rev: string;
+  carBytes: Uint8Array;
+  didDocument: Record<string, unknown>;
+}): Promise<{ dataCid: string }> {
+  const fail = (reason: string): never => {
+    throw new Error(reason);
+  };
+  let commitCid: CID;
+  try {
+    commitCid = CID.parse(input.commitCid);
+  } catch {
+    return fail(`Latest commit CID ${input.commitCid} is not a CID`);
+  }
+  if (commitCid.code !== dagCbor.code) fail("Latest commit CID is not DAG-CBOR");
+
+  const reader = await CarReader.fromBytes(input.carBytes);
+  let bytes: Uint8Array | null = null;
+  let count = 0;
+  for await (const block of reader.blocks()) {
+    count += 1;
+    if (count > 16) fail("Commit block CAR held more blocks than asked for");
+    if (block.cid.equals(commitCid)) bytes = block.bytes;
+  }
+  if (!bytes) return fail("Commit block CAR did not contain the latest commit");
+  // CarReader trusts the CIDs it is given: check the block really hashes to it.
+  const digest = await sha256.digest(bytes);
+  if (Buffer.compare(Buffer.from(digest.bytes), Buffer.from(commitCid.multihash.bytes)) !== 0) {
+    fail("Commit block did not hash to its CID");
+  }
+
+  let commit: CommitBlock;
+  try {
+    commit = parseCommitBlock(input.did, input.rev, commitCid, bytes);
+  } catch (error) {
+    return fail(isVerificationFailure(error) ? error.reason : String(error));
+  }
+  if (input.didDocument["id"] !== input.did) fail(`DID document did not match ${input.did}`);
+  const method = selectVerificationMethod(input.didDocument, input.did);
+  if (!method) return fail(`DID document for ${input.did} did not expose a usable AT signing key`);
+  let key: SigningKeyMaterial;
+  try {
+    key = buildSigningKeyMaterial(method, input.did);
+  } catch (error) {
+    return fail(isVerificationFailure(error) ? error.reason : String(error));
+  }
+  if (!verifyCommitSignature(commit, key)) fail("Latest commit signature did not verify against the DID signing key");
+  return { dataCid: commit.data.toString() };
+}
