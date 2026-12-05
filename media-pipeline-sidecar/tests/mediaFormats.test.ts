@@ -7,7 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -402,5 +402,33 @@ test('the end-to-end test only flushes a loopback database other than 0', async 
   assert.doesNotThrow(() => assertTestOwnedRedis('redis://127.0.0.1:6379/14'));
   for (const url of ['redis://localhost:6379', 'redis://localhost:6379/0', 'redis://127.0.0.1:6379/', 'redis://cache.internal:6379/14']) {
     assert.throws(() => assertTestOwnedRedis(url), url);
+  }
+});
+
+test('a 16:9 video gets every playback size, and streams cut at the configured segment length', { timeout: 240_000 }, async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'video-'));
+  process.env.FFPROBE_PATH ||= (await import('ffprobe-static')).default.path;
+  try {
+    const { renderVideoRenditions, segmentKeyframes } = await import('../src/processing/video.ts');
+    assert.equal(segmentKeyframes(4), 'expr:gte(t,n_forced*4)');
+    const input = path.join(dir, 'in.mp4');
+    // x264's default GOP is 250 frames: without forced keyframes a 30 fps clip
+    // cuts at ~8.3 s whatever segment length is asked for.
+    await run(FFMPEG, ['-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=30', '-f', 'lavfi', '-i', 'sine',
+      '-t', '10', '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '300', '-c:a', 'aac', '-shortest', input]);
+    const out = path.join(dir, 'out');
+    await mkdir(out);
+    const result = await renderVideoRenditions(input, out, 'video/mp4');
+    const sizes = (result.playbackVariants ?? []).map((variant) => `${variant.width}x${variant.height}`).sort();
+    assert.deepEqual(sizes, ['480x270', '720x406'], 'the 720 rendition used to fail at 720x405');
+    for (const variant of result.playbackVariants ?? []) assert.equal((variant.height ?? 1) % 2, 0);
+    const hls = result.streamingManifests?.find((manifest) => manifest.protocol === 'hls');
+    assert.ok(hls && hls.variants.length === 2, 'both sizes in the HLS ladder');
+    for (const variant of hls.variants) {
+      const segments = (await readFile(variant.filePath, 'utf8')).match(/#EXTINF:([\d.]+)/g)!.map((line) => Number(line.slice(8)));
+      assert.ok(segments.slice(0, -1).every((length) => Math.abs(length - 4) < 0.05), `${variant.label}: ${segments.join(', ')}`);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

@@ -254,7 +254,9 @@ async function transcodePlaybackVariants(options: {
 
   for (const targetWidth of candidateWidths) {
     const outputPath = path.join(options.outputDir, `video-playback-${targetWidth}.mp4`);
-    const filter = `scale=w=min(${targetWidth}\\,iw):h=-2:force_original_aspect_ratio=decrease`;
+    // Even width and height: libx264 with yuv420p refuses odd sizes (720x405 for
+    // a 16:9 source), which silently dropped the 720 rendition.
+    const filter = `scale=w=min(${targetWidth}\\,iw):h=-2:force_original_aspect_ratio=decrease:force_divisible_by=2`;
     const bitrateKbps = playbackBitrateKbps(targetWidth);
 
     try {
@@ -471,6 +473,11 @@ async function renderHlsManifest(
         String(config.videoPlaybackCrf),
         '-pix_fmt',
         'yuv420p',
+        // A keyframe at every segment boundary: without it x264 places them
+        // every ~250 frames, so segments run 8-10 s whatever is configured
+        // (slower start, coarser seeking, uneven ABR switching).
+        '-force_key_frames',
+        segmentKeyframes(),
         '-c:a',
         'aac',
         '-b:a',
@@ -586,6 +593,8 @@ async function renderDashManifest(
       String(config.videoPlaybackCrf),
       '-pix_fmt',
       'yuv420p',
+      '-force_key_frames',
+      segmentKeyframes(),
       '-c:a',
       'aac',
       '-b:a',
@@ -632,6 +641,11 @@ async function renderDashManifest(
     }],
     artifactFiles
   };
+}
+
+/** ffmpeg expression for a keyframe at each segment boundary. */
+export function segmentKeyframes(seconds = config.videoStreamSegmentDurationSeconds): string {
+  return `expr:gte(t,n_forced*${seconds})`;
 }
 
 function buildHlsMasterManifest(variants: GeneratedVideoStreamingVariant[]): string {
