@@ -153,15 +153,13 @@ export async function renderVideoRenditions(
     inputPath,
     outputDir,
     sourceMimeType,
-    sourceWidth: probed.width,
-    displayAspect: probed.displayAspect
+    sourceWidth: probed.width
   });
   result.playbackVariants = playbackVariants;
   result.streamingManifests = await renderStreamingManifests({
     inputPath,
     outputDir,
     sourceWidth: probed.width,
-    displayAspect: probed.displayAspect,
     playbackVariants
   });
   // After the streaming ladder, which is built from the H.264 renditions only.
@@ -283,16 +281,9 @@ function normalizePosterOffsetSeconds(durationSeconds?: number): number {
   return Math.max(0, Math.min(configured, Math.floor(durationSeconds / 3)));
 }
 
-interface ProbedVideo {
-  duration?: number;
-  width?: number;
-  height?: number;
-  bitrateKbps?: number;
-  /** Width over height as shown, with the sample aspect ratio applied. */
-  displayAspect?: string;
-}
-
-async function probeVideoMetadata(inputPath: string): Promise<ProbedVideo> {
+async function probeVideoMetadata(
+  inputPath: string
+): Promise<{ duration?: number; width?: number; height?: number; bitrateKbps?: number }> {
   const ffprobeBinary = getFfprobePath();
   if (!ffprobeBinary) {
     throw new NonRetryableMediaPipelineError({
@@ -309,7 +300,7 @@ async function probeVideoMetadata(inputPath: string): Promise<ProbedVideo> {
     '-select_streams',
     'v:0',
     '-show_entries',
-    'stream=width,height,sample_aspect_ratio:format=duration,bit_rate',
+    'stream=width,height:format=duration,bit_rate',
     '-of',
     'json',
     inputPath
@@ -318,7 +309,7 @@ async function probeVideoMetadata(inputPath: string): Promise<ProbedVideo> {
   });
 
   const parsed = JSON.parse(stdout) as {
-    streams?: Array<{ width?: number; height?: number; sample_aspect_ratio?: string }>;
+    streams?: Array<{ width?: number; height?: number }>;
     format?: { duration?: string; bit_rate?: string };
   };
 
@@ -332,7 +323,6 @@ async function probeVideoMetadata(inputPath: string): Promise<ProbedVideo> {
     duration: Number.isFinite(duration) ? duration : undefined,
     width,
     height,
-    displayAspect: displayAspectRatio(width, height, stream?.sample_aspect_ratio),
     bitrateKbps: typeof bitrate === 'number' && Number.isFinite(bitrate)
       ? Math.round(bitrate / 1000)
       : undefined
@@ -344,7 +334,6 @@ async function transcodePlaybackVariants(options: {
   outputDir: string;
   sourceMimeType?: string;
   sourceWidth?: number;
-  displayAspect?: string;
 }): Promise<GeneratedVideoPlaybackVariant[]> {
   const ffmpegBinary = getFfmpegPath();
   if (!ffmpegBinary) {
@@ -367,7 +356,6 @@ async function transcodePlaybackVariants(options: {
         outputPath,
         targetWidth,
         bitrateKbps,
-        displayAspect: options.displayAspect
       }), {
         timeout: config.videoRenditionTimeoutMs
       });
@@ -450,14 +438,18 @@ export function h264RenditionArgs(options: {
   outputPath: string;
   targetWidth: number;
   bitrateKbps: number;
-  displayAspect?: string;
 }): string[] {
   // Even width and height: libx264 with yuv420p refuses odd sizes (720x405 for
   // a 16:9 source), which silently dropped the 720 rendition. Rounding to even
-  // sizes changes the aspect slightly per size; setdar puts it back, so every
-  // rendition shows the same picture shape (DASH refuses mixed shapes).
-  const filters = [`scale=w=min(${options.targetWidth}\\,iw):h=-2:force_original_aspect_ratio=decrease:force_divisible_by=2`];
-  if (options.displayAspect) filters.push(`setdar=${options.displayAspect}`);
+  // sizes changes the shape slightly per size; scale corrects it through the
+  // sample aspect ratio, but only when the input has one, so an unset one is
+  // made square first. Every rendition then shows the source's shape (DASH
+  // refuses mixed shapes). The filters run after ffmpeg applies a phone's
+  // rotation, so a portrait recording stays portrait.
+  const filters = [
+    "setsar='if(gt(sar,0),sar,1)'",
+    `scale=w=min(${options.targetWidth}\\,iw):h=-2:force_original_aspect_ratio=decrease:force_divisible_by=2`
+  ];
   return [
     '-hide_banner', '-loglevel', 'error', '-y',
     '-i', options.inputPath,
@@ -478,16 +470,6 @@ export function h264RenditionArgs(options: {
   ];
 }
 
-/** Width:height as shown, from coded size and sample aspect ratio ("1280/720"). */
-export function displayAspectRatio(width?: number, height?: number, sampleAspect?: string): string | undefined {
-  if (!width || !height) return undefined;
-  const match = /^(\d+):(\d+)$/.exec(sampleAspect ?? '');
-  const sarNum = match ? Number(match[1]) : 1;
-  const sarDen = match ? Number(match[2]) : 1;
-  if (!sarNum || !sarDen) return `${width}/${height}`;
-  return `${width * sarNum}/${height * sarDen}`;
-}
-
 /**
  * HLS and DASH from one set of CMAF (fragmented MP4) segments, cut from the
  * playback MP4s by copying: one encode per size serves progressive playback,
@@ -502,7 +484,6 @@ async function renderStreamingManifests(options: {
   inputPath: string;
   outputDir: string;
   sourceWidth?: number;
-  displayAspect?: string;
   playbackVariants: GeneratedVideoPlaybackVariant[];
 }): Promise<GeneratedVideoStreamingManifest[]> {
   const ffmpegBinary = getFfmpegPath();
@@ -531,7 +512,6 @@ async function renderStreamingManifests(options: {
         outputPath: filePath,
         targetWidth: width,
         bitrateKbps: playbackBitrateKbps(width),
-        displayAspect: options.displayAspect
       }), { timeout: config.videoRenditionTimeoutMs });
       const metadata = await probeVideoMetadata(filePath);
       sources = [{ label: `mp4-${metadata.width || width}w`, filePath, width: metadata.width, height: metadata.height, bitrateKbps: metadata.bitrateKbps }];

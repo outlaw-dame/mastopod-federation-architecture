@@ -104,6 +104,32 @@ test('HLS and DASH share one set of copied segments, cut from keyframe-aligned p
   assert.doesNotMatch(await readFile(path.join(out, 'dash', 'master.m3u8'), 'utf8'), /\.\.\//);
 });
 
+test('a phone video stored rotated keeps its portrait shape in every rendition and stream', { timeout: 240_000 }, async () => {
+  const { renderVideoRenditions } = await import('../src/processing/video.ts');
+  const dir = path.join(tmpDir, 'rotated');
+  await mkdir(dir);
+  const flat = path.join(dir, 'flat.mp4');
+  const input = path.join(dir, 'rotated.mp4');
+  await run(FFMPEG, ['-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=30', '-f', 'lavfi', '-i', 'sine',
+    '-t', '6', '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'aac', '-shortest', flat]);
+  // Coded 1280x720, shown 720x1280: the rotation matrix phones write.
+  await run(FFMPEG, ['-loglevel', 'error', '-y', '-display_rotation', '90', '-i', flat, '-c', 'copy', input]);
+  const out = path.join(dir, 'out');
+  await mkdir(out);
+  const result = await renderVideoRenditions(input, out, 'video/mp4');
+  const variants = result.playbackVariants ?? [];
+  assert.ok(variants.length > 0);
+  for (const variant of variants) {
+    const { stdout } = await run(process.env.FFPROBE_PATH!, ['-v', 'error', '-select_streams', 'v:0',
+      '-show_entries', 'stream=width,height,sample_aspect_ratio', '-of', 'json', variant.filePath]);
+    const stream = JSON.parse(stdout).streams[0] as { width: number; height: number; sample_aspect_ratio?: string };
+    const [num, den] = (stream.sample_aspect_ratio && stream.sample_aspect_ratio !== '0:1' ? stream.sample_aspect_ratio : '1:1').split(':').map(Number);
+    const shown = (stream.width * num!) / (stream.height * den!);
+    assert.ok(Math.abs(shown - 720 / 1280) < 0.01, `${variant.label}: ${stream.width}x${stream.height} sar ${stream.sample_aspect_ratio} shows ${shown}`);
+  }
+  assert.ok(result.streamingManifests?.some((manifest) => manifest.protocol === 'dash'), 'packaged');
+});
+
 test('streaming files are stored under the shared folder and classed by kind', async () => {
   const { mediaObjectLayout } = await import('../src/storage/mediaObjectLayout.ts');
   const { objectClassForKey } = await import('../src/storage/assetQuarantine.ts');
