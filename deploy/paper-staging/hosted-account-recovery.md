@@ -401,11 +401,75 @@ and `providerLegacyTlsDenied:true`. This proves the configuration
 helper's actual handshake with a dedicated nonprivileged probe login.
 It does not establish the actual provider's runtime pool identity,
 privileges, authorization freshness, or live Railway TLS readiness.
-Full CI and review remain required before merging the candidate.
+PR #385 subsequently passed all nine exact-head checks and refreshed
+Codex review at `8717ab8f6b1098e5342ae6cfc08183073f0fd459` and
+merged into draft #335 at `cdc63a4b487b9169e130061276c0620f6fac7efd`.
+The prior lint-only failure was fixed and reverified.
 
-The remaining work is a real authenticated private-network transport
-adapter and pinned service identity, hosted dataset-admin adapter,
-verified canonical completion and actual isolated deployment. A signed
+#### Mutually authenticated coordinator-to-issuer transport
+
+[PR #387](https://github.com/outlaw-dame/activity-pods/pull/387) adds
+a separate signed helper V2 transport policy for the coordinator and
+issuer. Both authorizations must bind the same distinct private domains,
+distinct exact leaf certificate DER SHA-256 fingerprints, and transport
+CA fingerprint. V1 helper documents cannot authorize network transport.
+The offline signer accepts the complete peer pair through
+`--coordinator-domain`, `--issuer-domain`, `--coordinator-cert-sha256`,
+`--issuer-cert-sha256`, and `--transport-ca-sha256`. Each helper has
+its own owner-only `PAPER_HELPER_TRANSPORT_FILE` with only its CA,
+leaf certificate and private key. Never share the issuer's private
+signing or TLS key with the coordinator or ordinary provider.
+
+The issuer factory binds only its own resolved private interface on
+port 3045. The coordinator reaches the exact authorized issuer, using
+mTLS hostname/leaf pin validation plus existing request-bound MAC and
+Ed25519 verification. No redirect, wildcard bind, arbitrary URL or
+automatic retry. Request bodies, connection counts, in-flight operations
+and network deadlines are bounded. The server and SQL authority share
+one configuration snapshot, with revalidation across await boundaries.
+The current DNS resolver uses the operating-system lookup; live DNS
+latency/failure and private-interface selection remain deployment tests.
+
+At exact head `d6f7e559712bcb8d67d8d31a34e273d4e43357d7`, real PG18
+plus a separate issuer process emitted `mutualTlsIssuerNetwork:true`,
+`alternatePeerDenied:true`, `networkAuthorizationWithdrawalDenied:true`,
+and all previous proof fields true, `productionReleased:false`.
+All nine reported checks and Codex code review passed; merged only
+into draft #335 at `4ef56cb4fea8066960141ffa035b33c91c442cd1`.
+No Railway helper was created or started.
+
+#### Fedify sidecar staging efficiency checkpoint
+
+December 5 live Railway inventory: Valkey 9.1.4 matches the pinned
+staging lock image; Redpanda is still v24.1.3, unlike the newer
+repository broker qualification. The existing Fedify service has
+no deployment history. Only relevant variable names were inspected;
+no secret values were retrieved. Do not assume live compression or
+broker upgrade acceptance. Verify broker data, topics, compatibility,
+supported migration and rollback before altering the image.
+
+Sidecar PR [#264](https://github.com/outlaw-dame/mastopod-federation-architecture/pull/264)
+retains the existing Brotli quality 0, 4 KiB threshold, wire format
+and opt-in gate, reducing plaintext buffer allocation and redundant
+validated-cache scans, and bounding envelope length before parsing.
+The new 100-sample-per-arm Valkey 9.1.4 queue-path CI proof at
+`395840e59e0e841eeef08c29538c76f854fe481e` reported worst-case p95
+elapsed ratio 0.86167, p99 ratio 0.88466, CPU ratio 0.96932 and minimum
+memory reduction 2.33537x versus plaintext. All frozen guards passed.
+This is not an incremental before/after code benchmark or live SLA.
+
+Retain the existing Zstd level 1 production image setting and
+Gzip package compatibility default, and leave Brotli writes off until
+all readers are confirmed compatible. Current work queues use atomic
+bounded admission and delete-on-ack on Valkey/Redis, not the old
+unsafe count-based trim; issue #144 remains open pending full rollout
+acceptance. Preserve noeviction for protected queues and verify actual
+memory, AOF, ACLs and replay/recovery. Do not merge old Redis 8.2-only
+retention proposals over the portable Valkey implementation.
+
+The remaining work is provider-to-coordinator authenticated transport,
+hosted dataset-admin admission and verified Fuseki TLS, canonical
+completion and actual isolated deployment. A signed
 ticket is not independent current owner consent or immutable witness
 evidence. The administrator must revalidate the current scope and
 consume the exact ticket before storage effects, including after awaited
