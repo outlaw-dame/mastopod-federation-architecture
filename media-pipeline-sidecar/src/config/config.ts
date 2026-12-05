@@ -148,6 +148,13 @@ function loadConfigFromEnv() {
     // Screenshots, charts and other flat images also try lossless WebP and keep
     // the smaller file: a UI screenshot came out 79% smaller and pixel-exact.
     imageLosslessFlatEnabled: parseBoolean(process.env.IMAGE_LOSSLESS_FLAT_ENABLED, true),
+    // Animated GIFs from our own users with no transparency are published as a
+    // short silent H.264 MP4 (62-94% smaller than animated WebP, far cheaper to
+    // play); GIFs with transparency stay animated WebP. false keeps every GIF
+    // as animated WebP.
+    gifAsVideoEnabled: parseBoolean(process.env.GIF_AS_VIDEO_ENABLED, true),
+    // x264's default and Mastodon's: within a few VMAF points of the GIF.
+    gifVideoCrf: parsePositiveInt(process.env.GIF_VIDEO_CRF, 23),
     mediaSniffBytes: parsePositiveInt(process.env.MEDIA_SNIFF_BYTES, 8192),
     maxSignalPayloadBytes: parsePositiveInt(process.env.MAX_SIGNAL_PAYLOAD_BYTES, 8192),
     dlqPayloadPreviewBytes: parsePositiveInt(process.env.DLQ_PAYLOAD_PREVIEW_BYTES, 1024),

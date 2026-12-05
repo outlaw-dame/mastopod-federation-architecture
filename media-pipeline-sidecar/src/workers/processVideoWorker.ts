@@ -2,6 +2,7 @@ import path from 'node:path';
 import { MediaStreams } from '../contracts/MediaStreams';
 import { logger } from '../logger';
 import { processVideoFile, stripVideoContainerMetadata, videoExtensionForMime } from '../processing/video';
+import { convertGifToMp4 } from '../processing/gifVideo';
 import { enqueue } from '../queue/producer';
 import { runSecureWorker } from '../queue/secureWorker';
 import { rename } from 'node:fs/promises';
@@ -53,7 +54,22 @@ runSecureWorker({
         throw new Error('Missing transient video object reference');
       }
 
-      if (await isAudioOnly(inputPath, message.mimeType)) {
+      // An animated GIF routed here (presentation "gif") becomes a silent
+      // H.264 MP4 first; that MP4, written with no metadata, is the original.
+      const fromGif = message.mimeType === 'image/gif';
+      const presentation = fromGif ? 'gif' : '';
+      if (fromGif) {
+        const convertedPath = path.join(scratchDir, 'source-gif.mp4');
+        await convertGifToMp4(inputPath, convertedPath).catch((error: unknown) => {
+          throw new NonRetryableMediaPipelineError({
+            code: 'GIF_VIDEO_CONVERSION_FAILED',
+            message: `The GIF could not be converted to video: ${error instanceof Error ? error.message : String(error)}`
+          });
+        });
+        await rename(convertedPath, inputPath);
+      }
+
+      if (!fromGif && await isAudioOnly(inputPath, message.mimeType)) {
         await finalizeAudio(message, inputPath, scratchDir, visibility);
         deleteTransientOnExit = true;
         return;
@@ -64,10 +80,12 @@ runSecureWorker({
       // QuickTime sources are remuxed into a clean MP4; the asset is keyed by
       // the cleaned bytes.
       let sourcePath = inputPath;
-      let sourceMimeType = message.mimeType;
+      let sourceMimeType = fromGif ? 'video/mp4' : message.mimeType;
       const container = sourceMimeType === 'video/webm' ? 'webm' : 'mp4';
       const strippedPath = path.join(scratchDir, `source-video-clean.${container}`);
-      if (await stripVideoContainerMetadata(inputPath, strippedPath, container)) {
+      if (fromGif) {
+        // Already written without metadata.
+      } else if (await stripVideoContainerMetadata(inputPath, strippedPath, container)) {
         sourcePath = strippedPath;
         sourceMimeType = container === 'webm' ? 'video/webm' : 'video/mp4';
       } else if (visibility === 'public') {
@@ -143,6 +161,7 @@ runSecureWorker({
         canonicalUrl: buildMediaObjectUrl(original.key),
         gatewayUrl: visibility === 'public' ? buildGatewayUrl(original.cid) || '' : '',
         mimeType: processed.mimeType,
+        presentation,
         size: String(processed.size),
         signals: message.signals || '[]'
       });

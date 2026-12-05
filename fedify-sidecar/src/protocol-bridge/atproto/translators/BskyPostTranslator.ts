@@ -374,6 +374,7 @@ async function parseEmbedAttachments(
       const width = toPositiveInteger(aspectRatio?.["width"]);
       const height = toPositiveInteger(aspectRatio?.["height"]);
       const alt = normalizeAlt(entry.alt);
+      const gif = entry.presentation === "gif" && mediaType.toLowerCase().startsWith("video/");
 
       return {
         attachmentId: `${objectUri}#attachment-${index + 1}`,
@@ -384,6 +385,7 @@ async function parseEmbedAttachments(
         ...(alt ? { alt } : {}),
         ...(width != null ? { width } : {}),
         ...(height != null ? { height } : {}),
+        ...(gif ? { presentation: "gif" as const } : {}),
       };
     }),
   );
@@ -396,6 +398,7 @@ function collectMediaEmbeds(embed: unknown): Array<{
   defaultMediaType: string;
   alt: unknown;
   aspectRatio: Record<string, unknown> | null;
+  presentation?: unknown;
 }> {
   const obj = toPlainObject(embed);
   if (!obj) {
@@ -419,6 +422,7 @@ function collectMediaEmbeds(embed: unknown): Array<{
         defaultMediaType: "video/*",
         alt: obj["alt"],
         aspectRatio: toPlainObject(obj["aspectRatio"]),
+        presentation: obj["presentation"],
       },
     ];
   }

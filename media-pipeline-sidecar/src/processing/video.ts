@@ -92,6 +92,8 @@ export async function processVideoFile(inputPath: string, mimeType: string): Pro
 export interface VideoRenditionOptions {
   /** Also make an AV1/Opus WebM rendition (our own users' media). */
   av1?: boolean;
+  /** Package HLS and DASH (default true); false for GIFs published as video. */
+  streaming?: boolean;
 }
 
 export async function renderVideoRenditions(
@@ -156,12 +158,14 @@ export async function renderVideoRenditions(
     sourceWidth: probed.width
   });
   result.playbackVariants = playbackVariants;
-  result.streamingManifests = await renderStreamingManifests({
-    inputPath,
-    outputDir,
-    sourceWidth: probed.width,
-    playbackVariants
-  });
+  if (options.streaming !== false) {
+    result.streamingManifests = await renderStreamingManifests({
+      inputPath,
+      outputDir,
+      sourceWidth: probed.width,
+      playbackVariants
+    });
+  }
   // After the streaming ladder, which is built from the H.264 renditions only.
   if (options.av1 && config.videoAv1Enabled) {
     const av1 = await transcodeAv1Playback({ inputPath, outputDir, sourceWidth: probed.width, h264: playbackVariants });

@@ -121,6 +121,7 @@ function buildAssets(messages: Array<Record<string, string>>): Array<{ asset: Ca
       height: message.height ? Number(message.height) : undefined,
       focalPoint: parseFocalPoint(message.focalPoint),
       canonicalUrl: message.canonicalUrl,
+      ...(message.presentation === 'gif' ? { presentation: 'gif' as const } : {}),
       visibility: message.visibility === 'private' ? 'private' : 'public',
       gatewayUrl: message.gatewayUrl || undefined,
       sourceUrls: message.sourceUrl ? [message.sourceUrl] : undefined,
