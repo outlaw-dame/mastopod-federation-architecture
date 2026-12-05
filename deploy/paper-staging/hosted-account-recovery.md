@@ -318,7 +318,7 @@ merged into draft #335, not master. It does not start a helper listener.
 
 PR #380 was subsequently merged only into draft #335 after its three
 exact-head CI checks and refreshed review passed. ActivityPods
-[PR #381](https://github.com/outlaw-dame/activity-pods/pull/381) adds the
+[PR #381](https://github.com/outlaw-dame/activity-pods/pull/381) introduced the
 next nonactivated SQL and pool-admission slice:
 
 - Apply `pg-preaccount-reservations.sql` then the new
@@ -343,15 +343,42 @@ next nonactivated SQL and pool-admission slice:
   direct SQL scope/privilege attacks, quota and concurrent fencing,
   and withdrawal during a dispatched mutation without fence reissue.
   This is disposable CI evidence, not proof of Railway service isolation.
-- The existing bounded reservation app-ID syntax excludes slash-containing
-  URL identifiers; verify and reconcile it with the actually registered
-  hosted app client ID before activation. Never truncate or silently alias
-  a security-sensitive identifier.
+PR #381 subsequently passed all nine exact-head CI checks and refreshed
+Codex code review and merged into draft #335 at
+`09ff2f34f91231eeba221b2d502ea74d776974b6`. The combined draft head
+passed all fifteen reported checks. No production migration was performed.
 
-The remaining implementation is the independently credentialed claim signer,
-authenticated private service transport, hosted dataset-admin adapter,
-verified canonical completion and the actual isolated deployment. The
-existing fixture executables are not an acceptable hosted substitute.
+[PR #383](https://github.com/outlaw-dame/activity-pods/pull/383) extends
+the candidate with an isolated, lease-bound Ed25519 claim issuer and
+transport-neutral authenticated request/reply protocol:
+
+- The existing domain-separated approved-app mapping is authoritative:
+  SHA-256 of the UTF-8 prefix `activitypods:approved-app:v1` followed
+  by one NUL byte and the exact registered client ID. The proposed
+  hosted SQL scope constraint accepts only this lowercase hex digest.
+  Verify the actual registered ID before provisioning operator-owned
+  scope rows. Do not truncate, normalize or silently alias the ID.
+- The restricted issuer opens its own pinned-TLS SQL connection and
+  loads its signing key and MAC secret from one verified role-specific
+  configuration snapshot. Only authenticated request handling is exposed.
+  Signing derives the owner, reservation ID and expiry from the exact
+  live lease and signed provider scope; it cannot renew that lease.
+- Separate hosted issuer MAC domains authenticate bounded canonical
+  messages. Responses bind the request digest and nonce, in addition
+  to the separately verified Ed25519 ticket. Retry of the same live
+  reservation produces the same ticket, not another identity.
+- The exact-head disposable PG18 TLS proof emitted positive evidence
+  for real claim signing, exact app scope, response-replay denial,
+  issuer authorization withdrawal and lease expiry bounded by operator
+  authorization. Full PR CI and review must still be checked before merge.
+
+The remaining work is a real authenticated private-network transport
+adapter and pinned service identity, hosted dataset-admin adapter,
+verified canonical completion and actual isolated deployment. A signed
+ticket is not independent current owner consent or immutable witness
+evidence. The administrator must revalidate the current scope and
+consume the exact ticket before storage effects, including after awaited
+work. Existing fixture executables are not an acceptable hosted substitute.
 
 Acceptance must include an environment/credential inventory with only variable
 **names**, independently validated SQL role privileges, denied privilege
