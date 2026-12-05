@@ -19,6 +19,28 @@ const DEFAULT_ZSTD_LEVEL = 1;
 const MIN_ZSTD_LEVEL = -131072;
 const MAX_ZSTD_LEVEL = 22;
 
+// Bound the expanded *record batch*, not an individual message or compressed
+// fetch. Raw AT Sync events already have an 8 MiB serialized event budget.
+// 64 MiB is a conservative candidate for mixed AP/AT batches; verify retained
+// history before deployment. Both Zstd writes and reads use the same ceiling.
+export const DEFAULT_ZSTD_MAX_BATCH_BYTES = 64 * 1024 * 1024;
+const MIN_ZSTD_MAX_BATCH_BYTES = 16 * 1024 * 1024;
+const MAX_ZSTD_MAX_BATCH_BYTES = 256 * 1024 * 1024;
+
+export function parseZstdBatchLimit(raw = process.env["REDPANDA_ZSTD_MAX_BATCH_BYTES"]): number {
+  if (raw === undefined || raw === "") return DEFAULT_ZSTD_MAX_BATCH_BYTES;
+  if (!/^\d+$/u.test(raw)) throw new Error("Invalid REDPANDA_ZSTD_MAX_BATCH_BYTES");
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < MIN_ZSTD_MAX_BATCH_BYTES ||
+      value > MAX_ZSTD_MAX_BATCH_BYTES) throw new Error("Invalid REDPANDA_ZSTD_MAX_BATCH_BYTES");
+  return value;
+}
+
+function batchTooLarge(): Error {
+  return new Error("Redpanda Zstd record batch exceeds configured expanded byte ceiling");
+}
+
+
 type EncoderLike = { buffer: Buffer };
 type KafkaCodec = {
   compress(encoder: EncoderLike): Promise<Buffer>;
@@ -98,6 +120,15 @@ function registerNativeZstdCodec(level: number): void {
   }
 
   const options = zstdOptions(level);
+  const maxOutputLength = parseZstdBatchLimit();
+  const windowLogMax = (zlib.constants as unknown as Record<string, number>)["ZSTD_d_windowLogMax"];
+  if (windowLogMax === undefined) {
+    throw new Error("Node.js runtime does not expose the Zstd decompression window limit");
+  }
+  const decodeOptions = {
+    maxOutputLength,
+    params: { [windowLogMax]: Math.ceil(Math.log2(maxOutputLength)) },
+  };
   const compress = native.zstdCompress.bind(native);
   const decompress = native.zstdDecompress.bind(native);
 
@@ -105,6 +136,7 @@ function registerNativeZstdCodec(level: number): void {
     ({
       compress: async (encoder: EncoderLike): Promise<Buffer> =>
         await new Promise<Buffer>((resolve, reject) => {
+          if (encoder.buffer.byteLength > maxOutputLength) { reject(batchTooLarge()); return; }
           compress(encoder.buffer, options, (error, result) => {
             if (error) reject(error);
             else resolve(result);
@@ -112,8 +144,11 @@ function registerNativeZstdCodec(level: number): void {
         }),
       decompress: async (buffer: Buffer): Promise<Buffer> =>
         await new Promise<Buffer>((resolve, reject) => {
-          decompress(buffer, {}, (error, result) => {
+          // Native convenience API enforces expanded output size while decoding;
+          // never allocate an unbounded decompressed buffer then check its size.
+          decompress(buffer, decodeOptions, (error, result) => {
             if (error) reject(error);
+            else if (result.byteLength > maxOutputLength) reject(batchTooLarge());
             else resolve(result);
           });
         }),
