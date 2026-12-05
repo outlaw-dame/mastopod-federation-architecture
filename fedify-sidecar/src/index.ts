@@ -1132,6 +1132,8 @@ async function main() {
       perDomainPerMinute: number;
       maxBytes: number;
       timeoutMs: number;
+      /** Off only for a caller that screens every post itself (see RemoteFetchDeps.screenAuthors). */
+      screenAuthors?: boolean;
     }): RemoteFetchService => {
       const remoteFetchQueue = queue!;
       if (!remoteFetchCacheRedis) {
@@ -1168,6 +1170,7 @@ async function main() {
         userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
         maxBytes: opts.maxBytes,
         timeoutMs: opts.timeoutMs,
+        ...(opts.screenAuthors === false ? { screenAuthors: false } : {}),
       });
     };
 
@@ -1217,6 +1220,9 @@ async function main() {
         perDomainPerMinute: backfillInt("AP_CONVERSATION_BACKFILL_PER_DOMAIN_PER_MINUTE", 60),
         maxBytes: Math.max(1024, backfillInt("AP_CONVERSATION_BACKFILL_MAX_BYTES", 512 * 1024)),
         timeoutMs: Math.max(1000, backfillInt("AP_CONVERSATION_BACKFILL_TIMEOUT_MS", 10_000)),
+        // Each post is screened by the backfill itself before it is published;
+        // a blocked account's post is still read so the replies under it come in.
+        screenAuthors: false,
       });
       const localDomain = config.domain.toLowerCase();
       conversationBackfillService = new ConversationBackfillService({

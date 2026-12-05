@@ -30,7 +30,9 @@
  *     any request), so its posts and its collections are skipped;
  *   - a post refused by the screen (blocked or suspended author, subject
  *     rule, spam) is not published, but the crawl still goes through its
- *     replies, so other people's answers in that branch still come in;
+ *     replies, so other people's answers in that branch still come in (the
+ *     backfill's RemoteFetchService runs with `screenAuthors: false` so it
+ *     can read that post for its pointers; the screen here decides);
  *   - per-user blocks and mutes are the viewer's: they are applied where a
  *     person's timeline or thread is read, not here.
  *

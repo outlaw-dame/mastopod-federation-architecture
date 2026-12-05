@@ -99,6 +99,16 @@ export interface RemoteFetchDeps {
    * fetched (actorUri = that URL) and for the author of what came back.
    */
   subjectPolicy?(input: { url: string; actorUri: string; originHost: string }): Promise<"accept" | "filter" | "reject">;
+  /**
+   * Whether to screen who a document speaks for (its authors, and the items
+   * of an embedded collection page). Default true. A caller that screens
+   * every post itself before using it, and needs to read a blocked
+   * account's post only for where it points (conversation backfill follows
+   * its `replies` so other people's answers still come in), turns this off.
+   * Blocked domains and URL subject rules are still refused before any
+   * request either way.
+   */
+  screenAuthors?: boolean;
   cache?: RemoteFetchCache;
   instanceActorUri: string;
   userAgent: string;
@@ -372,6 +382,7 @@ export class RemoteFetchService {
    * naming more than can be screened is refused, not checked in part.
    */
   private async screenDocument(result: Fetched): Promise<Fetched | Extract<RemoteFetchResult, { ok: false }>> {
+    if (this.deps.screenAuthors === false) return result;
     const verdicts = new Map<string, Extract<RemoteFetchResult, { ok: false }> | null>();
     const check = async (uri: string): Promise<Extract<RemoteFetchResult, { ok: false }> | null | "too-many"> => {
       if (!verdicts.has(uri)) {
