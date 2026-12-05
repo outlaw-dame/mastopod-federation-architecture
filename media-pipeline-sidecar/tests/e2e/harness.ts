@@ -10,7 +10,8 @@ import { createClient, type RedisClientType } from 'redis';
 /**
  * Runs the real media pipeline for the end-to-end test: the ingress server and
  * the workers as separate processes, exactly as deployed, against a real
- * Redis or Valkey (REDIS_URL / E2E_REDIS_URL), with the file object store.
+ * Redis or Valkey (E2E_REDIS_URL, default database 14 on 127.0.0.1), with
+ * the file object store.
  *
  * A fixture server on 127.0.0.1 plays three outside parties:
  *  - the pod's internal resolve-source endpoint (bearer token),
@@ -171,17 +172,25 @@ export async function waitFor<T>(label: string, probe: () => Promise<T | null | 
   throw new Error(`Timed out waiting for ${label}${lastError ? `: ${String(lastError)}` : ''}`);
 }
 
-/** The test owns this database: refuse anything but a loopback Redis/Valkey. */
-function assertLocalRedis(url: string): void {
-  const host = new URL(url).hostname;
-  if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host)) {
-    throw new Error(`E2E tests flush their Redis database; refusing non-local REDIS_URL host ${host}`);
+/**
+ * The test flushes its database, so it only takes one that is plainly its
+ * own: on loopback, and a numbered database other than 0 (the default every
+ * app uses). REDIS_URL is never used, since it names the app's database.
+ */
+export function assertTestOwnedRedis(url: string): void {
+  const parsed = new URL(url);
+  if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(parsed.hostname)) {
+    throw new Error(`E2E tests flush their Redis database; refusing non-local host ${parsed.hostname}`);
+  }
+  const db = parsed.pathname.replace(/^\//, '');
+  if (!/^[1-9][0-9]*$/.test(db)) {
+    throw new Error(`E2E tests flush their Redis database; E2E_REDIS_URL must name a database other than 0 (got "${url}")`);
   }
 }
 
 export async function startPipeline(extraEnv: NodeJS.ProcessEnv = {}): Promise<PipelineHarness> {
-  const redisUrl = process.env.E2E_REDIS_URL || process.env.REDIS_URL || 'redis://127.0.0.1:6379/14';
-  assertLocalRedis(redisUrl);
+  const redisUrl = process.env.E2E_REDIS_URL || 'redis://127.0.0.1:6379/14';
+  assertTestOwnedRedis(redisUrl);
   const redis = createClient({ url: redisUrl }) as RedisClientType;
   await redis.connect();
   await redis.flushDb();

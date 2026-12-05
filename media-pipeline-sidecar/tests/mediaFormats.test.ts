@@ -220,6 +220,28 @@ function memoryStore(): IndexRetryStore & { data: Map<string, string> } {
 
 const asset = (id: string, visibility: 'public' | 'private' = 'public') => ({ assetId: id, sha256: id, visibility, variants: {} }) as unknown as CanonicalAsset;
 
+test('deferred indexing follows the scan cursor past empty pages', async () => {
+  const data = new Map([['late', '[]']]);
+  const pages = [
+    { cursor: 7, tuples: [] as Array<{ field: string; value: string }> },
+    { cursor: 0, tuples: [{ field: 'late', value: '[]' }] }
+  ];
+  const cursors: number[] = [];
+  const store: IndexRetryStore = {
+    async hSet() { return 1; },
+    async hDel(_key, fields) { for (const f of [fields].flat()) data.delete(f); return 1; },
+    async hScan(_key, cursor) { cursors.push(cursor); return pages[cursors.length - 1] ?? { cursor: 0, tuples: [] }; }
+  };
+  const indexed: string[] = [];
+  const count = await retryDeferredIndexing(store, async (id) => asset(id), async (items) => {
+    indexed.push(...items.map((item) => item.asset.assetId));
+  });
+  assert.deepEqual(cursors, [0, 7]);
+  assert.equal(count, 1);
+  assert.deepEqual(indexed, ['late']);
+  assert.equal(data.size, 0);
+});
+
 test('search indexing that fails is kept and retried, never failing the upload', async () => {
   const store = memoryStore();
   const failing = async () => { throw new Error('opensearch down'); };
@@ -240,4 +262,12 @@ test('search indexing that fails is kept and retried, never failing the upload',
   assert.deepEqual(indexed, ['a:1'], 'labels kept; private or deleted assets are never indexed');
   assert.equal(store.data.size, 0);
   assert.equal(await indexOrDefer(store, [], failing), 'none');
+});
+
+test('the end-to-end test only flushes a loopback database other than 0', async () => {
+  const { assertTestOwnedRedis } = await import('./e2e/harness.ts');
+  assert.doesNotThrow(() => assertTestOwnedRedis('redis://127.0.0.1:6379/14'));
+  for (const url of ['redis://localhost:6379', 'redis://localhost:6379/0', 'redis://127.0.0.1:6379/', 'redis://cache.internal:6379/14']) {
+    assert.throws(() => assertTestOwnedRedis(url), url);
+  }
 });

@@ -48,11 +48,24 @@ export async function retryDeferredIndexing(
   index: (items: MediaAssetIndexRequest[]) => Promise<void> = indexMediaAssets,
   pageSize = 100
 ): Promise<number> {
-  const page = await store.hScan(INDEX_RETRY_KEY, 0, { COUNT: pageSize });
-  if (page.tuples.length === 0) return 0;
+  // Follow the cursor: after deletions an HSCAN page can come back empty
+  // with more to read, so an empty page is not the end. Bounded per run.
+  const tuples: Array<{ field: string; value: string }> = [];
+  let cursor = 0;
+  for (let round = 0; round < 64 && tuples.length < pageSize; round += 1) {
+    const page = await store.hScan(INDEX_RETRY_KEY, cursor, { COUNT: pageSize });
+    tuples.push(...page.tuples);
+    cursor = Number(page.cursor);
+    if (cursor === 0) break;
+  }
+  if (tuples.length === 0) return 0;
   const items: MediaAssetIndexRequest[] = [];
   const gone: string[] = [];
-  for (const { field, value } of page.tuples.slice(0, pageSize)) {
+  const seen = new Set<string>();
+  for (const { field, value } of tuples) {
+    // HSCAN may return a field twice; take each once, up to a page.
+    if (seen.has(field) || seen.size >= pageSize) continue;
+    seen.add(field);
     const asset = await loadAsset(field);
     if (!asset || asset.visibility === 'private') {
       gone.push(field);
