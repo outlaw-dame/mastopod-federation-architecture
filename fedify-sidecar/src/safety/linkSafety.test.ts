@@ -82,6 +82,11 @@ describe("canonicalization", () => {
     expect(canonicalizeUrl("https:///evil.example/")?.url).toBe("https://evil.example/");
     expect(canonicalizeUrl("evil.example:8443/x")?.url).toBe("http://evil.example/x");
     expect(canonicalizeUrl("https:123.example/path")?.url).toBe("https://123.example/path");
+    expect(canonicalizeUrl("https://safe.example%2f@evil.example/")?.url).toBe("https://evil.example/");
+    expect(canonicalizeUrl("\u0001\u0000https://evil.example/\u0002")?.url).toBe("https://evil.example/");
+    expect(canonicalizeUrl("https://safe.example%40evil.example/")).toBeNull();
+    expect(canonicalizeUrl("https://evil.example%3a8080%2fx/")).toBeNull();
+    expect(canonicalizeUrl("https://evil.example%3a8080/")).toBeNull();
     expect(canonicalizeUrl("http:8080/x")?.url).toBe("http://0.0.31.144/x");
   });
 

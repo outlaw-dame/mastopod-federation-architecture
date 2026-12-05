@@ -224,7 +224,11 @@ function canonicalPath(rawPath: string): string {
 /** The canonical form of an http(s) URL, or null for anything else. */
 export function canonicalizeUrl(input: string): CanonicalUrl | null {
   if (typeof input !== "string" || input.length > MAX_URL_LENGTH) return null;
-  let bytes = toByteString(input.trim()).replace(/[\t\r\n]/g, "");
+  // As browsers do: leading and trailing C0 controls and spaces go, and so
+  // does every tab, CR and LF.
+  let bytes = toByteString(input.trim())
+    .replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, "")
+    .replace(/[\t\r\n]/g, "");
   const hash = bytes.indexOf("#");
   if (hash >= 0) bytes = bytes.slice(0, hash);
 
@@ -248,11 +252,13 @@ export function canonicalizeUrl(input: string): CanonicalUrl | null {
     question < 0
       ? bytes.replace(/\\/g, "/")
       : `${bytes.slice(0, question).replace(/\\/g, "/")}${bytes.slice(question)}`;
-  const rest = unescapeFully(bytes);
 
-  const authorityEnd = rest.search(/[/?]/);
-  let authority = authorityEnd < 0 ? rest : rest.slice(0, authorityEnd);
-  const remainder = authorityEnd < 0 ? "" : rest.slice(authorityEnd);
+  // The authority ends, and userinfo and port come off, at the delimiters a
+  // browser sees, before anything is unescaped: "https://safe.example%2f@evil.example/"
+  // goes to evil.example. Only then are the host and the path unescaped.
+  const authorityEnd = bytes.search(/[/?]/);
+  let authority = authorityEnd < 0 ? bytes : bytes.slice(0, authorityEnd);
+  const remainder = unescapeFully(authorityEnd < 0 ? "" : bytes.slice(authorityEnd));
   const at = authority.lastIndexOf("@");
   if (at >= 0) authority = authority.slice(at + 1);
   let rawHost = authority;
@@ -264,6 +270,9 @@ export function canonicalizeUrl(input: string): CanonicalUrl | null {
     const colon = authority.lastIndexOf(":");
     if (colon >= 0) rawHost = authority.slice(0, colon);
   }
+  rawHost = unescapeFully(rawHost);
+  // A browser refuses a host that decodes to a delimiter; so do we.
+  if (/[/?@\\]/.test(rawHost) || (!rawHost.startsWith("[") && rawHost.includes(":"))) return null;
   const host = canonicalHost(rawHost);
   if (!host) return null;
 
