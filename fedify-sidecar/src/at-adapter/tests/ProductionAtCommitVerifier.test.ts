@@ -180,6 +180,41 @@ describe("ProductionAtCommitVerifier", () => {
     expect(result.reason).toMatch(/signature did not verify/i);
   });
 
+  it("refetches the DID document once when a cached key fails, then accepts a rotated key", async () => {
+    const oldSigner = createDidSigner();
+    const newSigner = createDidSigner();
+    let rotated = false;
+    const resolver = {
+      resolveIdentity: vi.fn(async () => ({
+        success: true,
+        didDocument: buildDidDocument(DID, rotated ? newSigner.publicJwk : oldSigner.publicJwk),
+      })),
+      invalidate: vi.fn(async () => { rotated = true; }),
+    };
+    const verifier = new ProductionAtCommitVerifier({ identityResolver: resolver, repoRegistry: new InMemoryAtprotoRepoRegistry() });
+    const commitSignedBy = async (signer: ReturnType<typeof createDidSigner>) => {
+      const path = `app.bsky.feed.post/${TID.nextStr()}`;
+      const recordBlock = await createDagCborBlock({ $type: "app.bsky.feed.post", text: "after rotation", createdAt: "2026-12-05T12:00:00.000Z" });
+      const rootBlock = await createMstRoot([{ key: path, value: recordBlock.cid }]);
+      const rev = TID.nextStr();
+      const commitBlock = await createSignedCommitBlock({ signer: signer.privateKey, did: DID, rev, data: rootBlock.cid, prev: null });
+      return {
+        repo: DID, rev, since: null, commit: commitBlock.cid, prevData: null, tooBig: false,
+        blocks: await encodeCar(commitBlock.cid, [commitBlock, rootBlock, recordBlock]),
+        ops: [{ action: "create", path, cid: recordBlock.cid }],
+      };
+    };
+
+    const result = await verifier.verifyCommit(await commitSignedBy(newSigner), { persistHead: false });
+    expect(result.isValid).toBe(true);
+    expect(resolver.invalidate).toHaveBeenCalledTimes(1);
+
+    // A second bad signature within the minute does not force another refetch.
+    const forged = await verifier.verifyCommit(await commitSignedBy(createDidSigner()), { persistHead: false });
+    expect(forged.isValid).toBe(false);
+    expect(resolver.invalidate).toHaveBeenCalledTimes(1);
+  });
+
   it("rejects advertised ops that cannot be proven from the commit CAR slice", async () => {
     const signer = createDidSigner();
     const verifier = new ProductionAtCommitVerifier({

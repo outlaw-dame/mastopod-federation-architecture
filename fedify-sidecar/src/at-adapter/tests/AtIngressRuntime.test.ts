@@ -176,8 +176,9 @@ describe("AtIngressRuntime", () => {
     });
     await runtime.start();
     const runConfig = consumer.run.mock.calls[0]?.[0] as { eachBatch: (payload: unknown) => Promise<void> };
+    // Both frames are from one repo, so they run in order.
     const frame = (seq: number) => Buffer.from(JSON.stringify({
-      seq, source: "wss://relay.example", eventType: "#commit",
+      seq, source: "wss://relay.example", eventType: "#commit", did: "did:plc:samerepo",
       receivedAt: "2026-12-05T00:00:00Z", rawCborBase64: "AQID",
     }));
     const resolveOffset = vi.fn();
@@ -197,6 +198,68 @@ describe("AtIngressRuntime", () => {
     expect(sleeps[0]).toBeLessThanOrEqual(100);
     expect(sleeps[1]).toBeGreaterThanOrEqual(160);
     expect(sleeps[1]).toBeLessThanOrEqual(200);
+    await runtime.stop();
+  });
+
+  it("verifies different repos side by side and keeps each repo in order", async () => {
+    const consumer = createMockConsumer();
+    const order: string[] = [];
+    let active = 0;
+    let peak = 0;
+    const releases: Array<() => void> = [];
+    const verifier = {
+      handleRawEvent: vi.fn(async (envelope: { did?: string | null; seq: number }) => {
+        active += 1;
+        peak = Math.max(peak, active);
+        order.push(`start ${envelope.did} ${envelope.seq}`);
+        await new Promise<void>((resolve) => releases.push(resolve));
+        order.push(`end ${envelope.did} ${envelope.seq}`);
+        active -= 1;
+        return true;
+      }),
+    };
+    const runtime = new AtIngressRuntime({
+      config: {
+        brokers: ["localhost:9092"], clientId: "test", consumerGroupId: "test",
+        rawTopic: "at.firehose.raw.v1",
+        sources: [{ id: "configured", url: "wss://relay.example", sourceType: "relay" }],
+        verifyConcurrency: 8,
+      },
+      firehoseConsumer: { start: vi.fn().mockResolvedValue(undefined), stop: vi.fn().mockResolvedValue(undefined) },
+      verifier,
+      consumerFactory: () => consumer,
+    });
+    await runtime.start();
+    const runConfig = consumer.run.mock.calls[0]?.[0] as { eachBatch: (payload: unknown) => Promise<void> };
+    const frame = (seq: number, did: string) => Buffer.from(JSON.stringify({
+      seq, did, source: "wss://relay.example", eventType: "#commit",
+      receivedAt: "2026-12-05T00:00:00Z", rawCborBase64: "AQID",
+    }));
+    const resolveOffset = vi.fn();
+    const batchDone = runConfig.eachBatch({
+      batch: { topic: "at.firehose.raw.v1", partition: 0, messages: [
+        { offset: "1", value: frame(1, "did:plc:a") },
+        { offset: "2", value: frame(2, "did:plc:b") },
+        { offset: "3", value: frame(3, "did:plc:a") },
+        { offset: "4", value: frame(4, "did:plc:c") },
+      ] },
+      resolveOffset, heartbeat: vi.fn(async () => undefined), commitOffsetsIfNecessary: vi.fn(async () => undefined),
+      isRunning: () => true, isStale: () => false,
+    });
+    // a, b and c start together; a's second frame waits for its first.
+    await vi.waitFor(() => expect(active).toBe(3));
+    expect(order).not.toContain("start did:plc:a 3");
+    // Finishing b and c first must not commit past a's unfinished frame.
+    releases[1]!(); releases[2]!();
+    await vi.waitFor(() => expect(active).toBe(1));
+    expect(resolveOffset).not.toHaveBeenCalled();
+    releases[0]!();
+    await vi.waitFor(() => expect(order).toContain("start did:plc:a 3"));
+    releases[3]!();
+    await batchDone;
+    expect(peak).toBe(3);
+    expect(order.indexOf("end did:plc:a 1")).toBeLessThan(order.indexOf("start did:plc:a 3"));
+    expect(resolveOffset.mock.calls.at(-1)?.[0]).toBe("4");
     await runtime.stop();
   });
 
@@ -226,7 +289,8 @@ describe("AtIngressRuntime", () => {
       resolveOffset, heartbeat: vi.fn(async () => undefined), commitOffsetsIfNecessary: vi.fn(async () => undefined),
       isRunning: () => running, isStale: () => false,
     });
-    expect(verifier.handleRawEvent).toHaveBeenCalledTimes(2);
+    // No further attempt once the consumer is stopping.
+    expect(verifier.handleRawEvent).toHaveBeenCalledTimes(1);
     expect(resolveOffset).not.toHaveBeenCalled();
     await runtime.stop();
   });

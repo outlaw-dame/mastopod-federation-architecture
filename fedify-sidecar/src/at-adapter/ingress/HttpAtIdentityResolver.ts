@@ -7,6 +7,7 @@ import { isValidDid, isValidHandle } from "../identity/HandleResolutionReader.js
 export interface DidDocRedisCache {
   get(key: string): Promise<string | null>;
   set(key: string, value: string, exFlag: "EX", ttlSeconds: number): Promise<unknown>;
+  del?(...keys: string[]): Promise<unknown>;
 }
 
 export interface HttpAtIdentityResolverOptions {
@@ -105,6 +106,18 @@ export class HttpAtIdentityResolver implements AtIdentityResolver {
         success: false,
         reason: error instanceof Error ? error.message : String(error),
       };
+    }
+  }
+
+  public async invalidate(did: string): Promise<void> {
+    this.didDocumentCache.delete(did);
+    this.failedResolutionCache.delete(did);
+    if (this.redisCache?.del) {
+      try {
+        await this.redisCache.del(`at:did:doc:${did}`);
+      } catch {
+        // The L2 entry expires on its own; the in-process cache is already clear.
+      }
     }
   }
 

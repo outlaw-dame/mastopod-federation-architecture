@@ -98,6 +98,8 @@ export interface AtIdentityResolver {
     didDocument?: Record<string, unknown>;
     reason?: string;
   }>;
+  /** Drop anything cached for this DID, so the next lookup asks the authority. */
+  invalidate?(did: string): Promise<void>;
 }
 
 /**
@@ -143,13 +145,6 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
 
   async handleRawEvent(envelope: AtFirehoseRawEnvelope): Promise<boolean> {
     try {
-      // 1. Check deduplication
-      const isDuplicate = await this.classifier.isDuplicate(envelope.source, envelope.seq);
-      if (isDuplicate) {
-        await this.publishFailure(envelope, 'dedupe_rejected', { reason: 'already processed' });
-        return true; // Handled
-      }
-
       // 2. Decode full payload
       let decoded: any;
       try {
@@ -187,9 +182,18 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
         });
         if (!decision.relevant) {
           // Irrelevant DIDs are silently dropped, not logged as failures.
-          await this.classifier.markProcessed(envelope.source, envelope.seq);
+          // Nothing was published for them, so there is nothing a replay
+          // could repeat: skip the per-source replay bookkeeping, which
+          // would otherwise cost two Redis round trips for nearly every
+          // frame on a full relay.
           return true;
         }
+      }
+
+      // Replay guard: a frame this source already delivered and we handled.
+      if (await this.classifier.isDuplicate(envelope.source, envelope.seq)) {
+        await this.publishFailure(envelope, 'dedupe_rejected', { reason: 'already processed' });
+        return true;
       }
 
       // The same commit arrives once per relay or PDS we take it from.
@@ -398,7 +402,9 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
       return;
     }
 
-    // Identity events are hints; we must re-resolve from authority.
+    // Identity events are hints; we must re-resolve from authority, and a
+    // cached document is exactly what the event says may be out of date.
+    await this.identityResolver.invalidate?.(did);
     const result = await this.identityResolver.resolveIdentity(did);
 
     if (!result.success || !result.didDocument) {

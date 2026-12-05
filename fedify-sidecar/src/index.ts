@@ -4184,6 +4184,10 @@ async function main() {
                   timeoutMs: config.externalPdsTimeoutMs,
                   maxAttempts: config.externalPdsMaxAttempts,
                   failedResolutionCacheTtlMs: 60_000,
+                  // Documents are dropped on #identity events and refetched once
+                  // when a signature fails, so they can be kept longer than 30 s.
+                  didDocumentCacheTtlMs: 5 * 60_000,
+                  didDocumentCacheMaxEntries: 20_000,
                   ...(atRedisClient ? {
                     redisCache: atRedisClient,
                     redisCacheTtlSeconds: config.didDocCacheTtlSeconds,
@@ -4203,6 +4207,7 @@ async function main() {
                     consumerGroupId: config.atExternalFirehoseConsumerGroupId,
                     rawTopic: config.atExternalFirehoseRawTopic,
                     sources: externalFirehoseSources,
+                    verifyConcurrency: Number.parseInt(process.env["AT_INGRESS_VERIFY_CONCURRENCY"] ?? "", 10) || 32,
                   },
                   redis: atRedis as any,
                   eventPublisher: eventPublisherAdapter,
@@ -4213,11 +4218,7 @@ async function main() {
                     warn: (message, meta) => logger.warn(meta || {}, message),
                     error: (message, meta) => logger.error(meta || {}, message),
                   },
-                  identityResolverOptions: {
-                    timeoutMs: config.externalPdsTimeoutMs,
-                    maxAttempts: config.externalPdsMaxAttempts,
-                    failedResolutionCacheTtlMs: 60_000,
-                  },
+                  identityResolver: externalIdentityResolver,
                   syncRebuilderOptions: {
                     fetchImpl: fetch,
                     timeoutMs: config.externalPdsTimeoutMs,

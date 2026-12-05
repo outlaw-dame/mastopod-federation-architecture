@@ -107,6 +107,8 @@ export class ProductionAtCommitVerifier implements AtCommitVerifier {
   private readonly maxCarBlocks: number;
   private readonly maxOps: number;
   private readonly maxRecordBytes: number;
+  /** When each DID's document was last refetched after a failed signature. */
+  private readonly keyRefreshedAt = new Map<string, number>();
 
   public constructor(options: ProductionAtCommitVerifierOptions) {
     this.identityResolver = options.identityResolver;
@@ -132,8 +134,15 @@ export class ProductionAtCommitVerifier implements AtCommitVerifier {
 
       const carBlocks = await readCommitCarBlocks(parsed.commitCid, parsed.blocks, this.maxCarBlocks);
       const commit = parseCommitBlock(parsed.repo, parsed.rev, parsed.commitCid, carBlocks.getRequired(parsed.commitCid));
-      const signingKey = await this.resolveSigningKey(parsed.repo);
-      const signatureValid = verifyCommitSignature(commit, signingKey);
+      let signingKey = await this.resolveSigningKey(parsed.repo);
+      let signatureValid = verifyCommitSignature(commit, signingKey);
+      if (!signatureValid && this.mayRefreshKey(parsed.repo)) {
+        // The account may have rotated its signing key since its document
+        // was cached. Ask the authority once before calling it invalid.
+        await this.identityResolver.invalidate!(parsed.repo);
+        signingKey = await this.resolveSigningKey(parsed.repo);
+        signatureValid = verifyCommitSignature(commit, signingKey);
+      }
       if (!signatureValid) {
         return invalid("signature_invalid", "Commit signature did not verify against the DID signing key");
       }
@@ -195,6 +204,25 @@ export class ProductionAtCommitVerifier implements AtCommitVerifier {
         error instanceof Error ? error.message : String(error),
       );
     }
+  }
+
+  /**
+   * At most one forced refetch per DID a minute, so a stream of bad
+   * signatures for one account can't turn into a stream of PLC requests.
+   */
+  private mayRefreshKey(did: string): boolean {
+    if (!this.identityResolver.invalidate) return false;
+    const now = Date.now();
+    const last = this.keyRefreshedAt.get(did);
+    if (last !== undefined && now - last < 60_000) return false;
+    if (this.keyRefreshedAt.size >= 10_000) {
+      for (const [key, at] of this.keyRefreshedAt) {
+        if (now - at >= 60_000 || this.keyRefreshedAt.size >= 10_000) this.keyRefreshedAt.delete(key);
+        if (this.keyRefreshedAt.size < 9_000) break;
+      }
+    }
+    this.keyRefreshedAt.set(did, now);
+    return true;
   }
 
   private async resolveSigningKey(repoDid: string): Promise<SigningKeyMaterial> {

@@ -267,6 +267,24 @@ describe('Phase 5.5 Acceptance Tests', () => {
       );
     });
 
+    it('drops the cached DID document before re-resolving', async () => {
+      const calls: string[] = [];
+      const resolver = {
+        invalidate: vi.fn(async () => { calls.push('invalidate'); }),
+        resolveIdentity: vi.fn(async () => {
+          calls.push('resolve');
+          return { success: true, handle: 'alice.bsky.social', didDocument: { id: 'did:plc:testactor123' } };
+        }),
+      };
+      verifier = new DefaultAtIngressVerifier(decoder, classifier, auditPublisher, eventPublisher as any,
+        commitVerifier, resolver, syncRebuilder);
+      await verifier.handleRawEvent(buildRawEnvelope({
+        eventType: '#identity', seq: 1102,
+        rawCborBase64: encodeFirehoseFrameBase64({ t: '#identity', op: 1 }, { seq: 1102, did: 'did:plc:testactor123' }),
+      }));
+      expect(calls).toEqual(['invalidate', 'resolve']);
+    });
+
     it('should emit at.verify-failed.v1 if DID resolution fails', async () => {
       identityResolver = buildMockIdentityResolver(false);
       verifier = new DefaultAtIngressVerifier(

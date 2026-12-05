@@ -12,6 +12,11 @@ export interface AtIngressRuntimeConfig {
   consumerGroupId: string;
   rawTopic: string;
   sources: AtFirehoseSource[];
+  /**
+   * Frames from different repos verified at the same time. Frames of one
+   * repo always go in order. Default 32; 1 restores fully serial intake.
+   */
+  verifyConcurrency?: number;
 }
 
 export interface AtIngressRuntimeLogger {
@@ -72,6 +77,7 @@ export class AtIngressRuntime {
   private readonly sourceRetryMaxDelayMs: number;
   private readonly sourceRetryTimers = new Set<NodeJS.Timeout>();
   private stopping = false;
+  private readonly verifyConcurrency: number;
 
   public constructor(private readonly options: AtIngressRuntimeOptions) {
     // The raw Kafka topic is untrusted. Only a configured upstream URL may
@@ -84,6 +90,8 @@ export class AtIngressRuntime {
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.sourceRetryBaseDelayMs = options.sourceRetryBaseDelayMs ?? 5_000;
     this.sourceRetryMaxDelayMs = options.sourceRetryMaxDelayMs ?? 300_000;
+    const concurrency = options.config.verifyConcurrency ?? 32;
+    this.verifyConcurrency = Number.isFinite(concurrency) ? Math.min(256, Math.max(1, Math.floor(concurrency))) : 32;
   }
 
   private async sleepWithHeartbeat(delayMs: number, heartbeat: () => Promise<void>): Promise<void> {
@@ -233,6 +241,14 @@ export class AtIngressRuntime {
     return this.options.verifier.handleRawEvent(envelope);
   }
 
+  /**
+   * Verification waits on the network (DID documents, handles), so frames of
+   * different repos run side by side, up to verifyConcurrency at a time. All
+   * frames of one repo (the envelope's DID) run strictly in order, which
+   * keeps commit chains, the cross-source duplicate check and sync rebuilds
+   * per repo exactly as in a serial intake. Offsets are committed only up to
+   * the last frame below which every frame has finished.
+   */
   private async processBatch(payload: EachBatchPayload): Promise<void> {
     const {
       batch,
@@ -242,68 +258,115 @@ export class AtIngressRuntime {
       isRunning,
       isStale,
     } = payload;
-
-    for (const message of batch.messages) {
-      if (!isRunning() || isStale()) {
-        return;
+    const messages = batch.messages;
+    const done = new Array<boolean>(messages.length).fill(false);
+    let watermark = 0;
+    const advance = () => {
+      let last: string | null = null;
+      while (watermark < messages.length && done[watermark]) {
+        last = messages[watermark]!.offset;
+        watermark += 1;
       }
+      if (last !== null) resolveOffset(last);
+    };
+    const lanes = new Map<string, Promise<void>>();
+    const inFlight = new Set<Promise<void>>();
+    let failure: unknown = null;
+    // Keep the group membership alive while slow lookups run in parallel.
+    const keepAlive = setInterval(() => {
+      void heartbeat().catch(() => undefined);
+    }, 3_000);
+    keepAlive.unref?.();
 
-      const value = readMessageValue(message.value);
-      if (!value) {
-        resolveOffset(message.offset);
-        await commitOffsetsIfNecessary();
-        await heartbeat();
-        continue;
+    try {
+      for (let index = 0; index < messages.length; index += 1) {
+        if (!isRunning() || isStale() || failure !== null) break;
+        const message = messages[index]!;
+        const parsed = parseRawMessage(message.value);
+        if (parsed.kind !== "envelope") {
+          if (parsed.kind === "malformed") {
+            // Malformed raw JSON is an untrusted transport error, not a
+            // transient verifier failure. Do not strand the partition.
+            this.logger.warn("Dropping non-JSON raw AT firehose envelope");
+          }
+          done[index] = true;
+          advance();
+          continue;
+        }
+
+        const lane = laneKey(parsed.value, message.offset);
+        const previous = lanes.get(lane) ?? Promise.resolve();
+        const task = previous
+          .then(() => this.processEnvelope(parsed.value, batch, message.offset, heartbeat, isRunning, isStale))
+          .then((handled) => {
+            if (!handled) return;
+            done[index] = true;
+            advance();
+          })
+          .catch((error: unknown) => {
+            failure ??= error;
+          });
+        lanes.set(lane, task);
+        inFlight.add(task);
+        void task.finally(() => {
+          inFlight.delete(task);
+          if (lanes.get(lane) === task) lanes.delete(lane);
+        });
+        while (inFlight.size >= this.verifyConcurrency) {
+          await Promise.race(inFlight);
+        }
+        if (index % 100 === 99) await commitOffsetsIfNecessary();
       }
+      await Promise.all(inFlight);
+    } finally {
+      clearInterval(keepAlive);
+    }
+    if (failure !== null) throw failure;
+    await commitOffsetsIfNecessary();
+    await heartbeat();
+  }
 
-      let payload: unknown;
+  /**
+   * Handle one envelope, retrying in place while the verifier reports an
+   * outage. Returns false only when the consumer stopped first, so the frame
+   * stays uncommitted and is read again.
+   */
+  private async processEnvelope(
+    envelope: unknown,
+    batch: EachBatchPayload["batch"],
+    offset: string,
+    heartbeat: () => Promise<void>,
+    isRunning: () => boolean,
+    isStale: () => boolean,
+  ): Promise<boolean> {
+    // The verifier records deterministic failures on at.verify-failed.v1
+    // and reports them handled. What still comes back unhandled is a
+    // storage or broker outage that every later frame would hit too, so
+    // retry this frame in place with a growing pause. Throwing instead
+    // would restart the consumer group on every attempt.
+    for (let attempt = 1; ; attempt += 1) {
+      if (!isRunning() || isStale()) return false;
+      let handled = false;
+      let failure: unknown;
       try {
-        payload = JSON.parse(value);
-      } catch {
-        // Malformed raw JSON is an untrusted transport error, not a
-        // transient verifier failure. Do not strand the Kafka partition.
-        this.logger.warn("Dropping non-JSON raw AT firehose envelope");
-        resolveOffset(message.offset);
-        await commitOffsetsIfNecessary();
-        await heartbeat();
-        continue;
+        handled = await this.handleRawEnvelope(envelope);
+      } catch (error) {
+        failure = error;
       }
-      // The verifier records deterministic failures on at.verify-failed.v1
-      // and reports them handled. What still comes back unhandled is a
-      // storage or broker outage that every later frame would hit too, so
-      // retry this frame in place with a growing pause. Throwing instead
-      // would restart the consumer group on every attempt.
-      for (let attempt = 1; ; attempt += 1) {
-        let handled = false;
-        let failure: unknown;
-        try {
-          handled = await this.handleRawEnvelope(payload);
-        } catch (error) {
-          failure = error;
-        }
-        if (handled) break;
-
-        if (!isRunning() || isStale()) {
-          return;
-        }
-        const delayMs = retryDelayMs(attempt, this.retryBaseDelayMs, this.retryMaxDelayMs);
-        const meta = {
+      if (handled) return true;
+      if (!isRunning() || isStale()) return false;
+      const delayMs = retryDelayMs(attempt, this.retryBaseDelayMs, this.retryMaxDelayMs);
+      if (attempt === 1 || attempt % 10 === 0) {
+        this.logger.warn("AT ingress verifier could not handle a raw firehose envelope; retrying", {
           topic: batch.topic,
           partition: batch.partition,
-          offset: message.offset,
+          offset,
           attempt,
           retryInMs: delayMs,
           ...(failure !== undefined ? { error: asErrorMessage(failure) } : {}),
-        };
-        if (attempt === 1 || attempt % 10 === 0) {
-          this.logger.warn("AT ingress verifier could not handle a raw firehose envelope; retrying", meta);
-        }
-        await this.sleepWithHeartbeat(delayMs, heartbeat);
+        });
       }
-
-      resolveOffset(message.offset);
-      await commitOffsetsIfNecessary();
-      await heartbeat();
+      await this.sleepWithHeartbeat(delayMs, heartbeat);
     }
   }
 }
@@ -375,4 +438,28 @@ function asAtFirehoseRawEnvelope(event: unknown): AtFirehoseRawEnvelope | null {
   if (did !== undefined && did !== null &&
       (typeof did !== "string" || did.length > 2048)) return null;
   return event as AtFirehoseRawEnvelope;
+}
+
+type ParsedRawMessage =
+  | { kind: "empty" }
+  | { kind: "malformed" }
+  | { kind: "envelope"; value: unknown };
+
+function parseRawMessage(value: Buffer | Uint8Array | null): ParsedRawMessage {
+  const text = readMessageValue(value);
+  if (!text) return { kind: "empty" };
+  try {
+    return { kind: "envelope", value: JSON.parse(text) };
+  } catch {
+    return { kind: "malformed" };
+  }
+}
+
+/** Frames of one repo share a lane; anything without a usable DID gets its own. */
+function laneKey(envelope: unknown, offset: string): string {
+  if (envelope && typeof envelope === "object") {
+    const did = (envelope as Record<string, unknown>)["did"];
+    if (typeof did === "string" && did.startsWith("did:") && did.length <= 2048) return did;
+  }
+  return `offset:${offset}`;
 }
