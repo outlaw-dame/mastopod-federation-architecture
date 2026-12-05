@@ -422,6 +422,22 @@ describe('Phase 5.5 Acceptance Tests', () => {
       expect(eventPublisher.publish.mock.calls.filter((c) => c[0] === 'at.ingress.v1')).toHaveLength(2);
     });
 
+    it('does not let a copy that failed verification hide a good copy from another source', async () => {
+      const dedupe = new InMemoryAtCrossSourceCommitDedupe();
+      const good = buildMockCommitVerifier();
+      const verifyCommit = vi.fn()
+        .mockResolvedValueOnce({ isValid: false, reason: 'bad signature' })
+        .mockImplementation((...args: unknown[]) => (good.verifyCommit as any)(...args));
+      verifier = new DefaultAtIngressVerifier(decoder, classifier, auditPublisher, eventPublisher as any,
+        { verifyCommit } as any, identityResolver, syncRebuilder, undefined, undefined, undefined, dedupe);
+
+      await verifier.handleRawEvent(buildRawEnvelope({ seq: 31, source: 'wss://hostile-relay.example' }));
+      await verifier.handleRawEvent(buildRawEnvelope({ seq: 5003, source: 'wss://bsky.network' }));
+
+      expect(verifyCommit).toHaveBeenCalledTimes(2);
+      expect(eventPublisher.publish.mock.calls.filter((c) => c[0] === 'at.ingress.v1')).toHaveLength(1);
+    });
+
     it('lets the next copy try when the first one failed part way', async () => {
       const dedupe = new InMemoryAtCrossSourceCommitDedupe();
       const flaky = {

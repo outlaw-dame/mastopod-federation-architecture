@@ -202,8 +202,11 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
 
       switch (eventType) {
         case '#commit':
-          await this.handleCommit(envelope, did, body, decision);
-          if (commitRev && did && this.commitDedupe) await this.commitDedupe.remember(did, commitRev);
+          // Only a commit that verified and was handled stops later copies:
+          // a bad or failed copy from one source must not hide a good one.
+          if (await this.handleCommit(envelope, did, body, decision) && commitRev && did && this.commitDedupe) {
+            await this.commitDedupe.remember(did, commitRev);
+          }
           break;
         case '#identity':
           await this.handleIdentity(envelope, did);
@@ -264,10 +267,10 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     did: string | null,
     body: any,
     decision: AtIngressRelevanceDecision,
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (!did) {
       await this.publishFailure(envelope, 'decode_failed', { reason: 'missing DID in commit' });
-      return;
+      return false;
     }
 
     const interactionOnly = decision.scope === 'interaction';
@@ -285,12 +288,12 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
         result.failureReason ?? 'signature_invalid',
         { reason: result.reason },
       );
-      return;
+      return false;
     }
 
     if (result.requiresSync) {
       // A full repo rebuild is only worth it for repos admitted as a whole.
-      if (interactionOnly) return;
+      if (interactionOnly) return false;
       const syncResult = await this.syncRebuilder.rebuildRepo(did, {
         source: envelope.source,
       });
@@ -299,8 +302,9 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
         await this.publishFailure(envelope, 'sync_rebuild_failed', {
           reason: syncResult.reason ?? result.reason ?? 'commit verification requested repo rebuild',
         });
+        return false;
       }
-      return;
+      return true;
     }
 
     // Emit a trusted event for each operation in the commit
@@ -385,6 +389,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
         }
       }
     }
+    return true;
   }
 
   private async handleIdentity(envelope: AtFirehoseRawEnvelope, did: string | null): Promise<void> {

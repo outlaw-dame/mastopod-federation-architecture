@@ -74,7 +74,7 @@ const partitionHighs = async (topic: string) =>
 /** Read at.ingress.v1 between two offset snapshots. */
 async function readIngress(from: Map<number, number>, to: Map<number, number>) {
   const remaining = new Map([...to].filter(([p, high]) => high > (from.get(p) ?? 0)));
-  const events: Array<{ did: string; source: string; eventType: string; handle?: string }> = [];
+  const events: Array<{ did: string; source: string; eventType: string; rev?: string }> = [];
   if (remaining.size === 0) return events;
   const consumer = kafka.consumer({ groupId: `tier23-at-providers-${Date.now()}` });
   await consumer.connect();
@@ -91,7 +91,12 @@ async function readIngress(from: Map<number, number>, to: Map<number, number>) {
           try {
             const e = JSON.parse(message.value?.toString() ?? "{}");
             if (typeof e.did === "string" && typeof e.source === "string") {
-              events.push({ did: e.did, source: e.source, eventType: String(e.eventType), handle: e.identity?.handle });
+              events.push({
+                did: e.did,
+                source: e.source,
+                eventType: String(e.eventType),
+                ...(typeof e.commit?.rev === "string" ? { rev: e.commit.rev } : {}),
+              });
             }
           } catch {
             // not ours to judge here
@@ -194,16 +199,24 @@ const events = await readIngress(before.ingress, after.ingress);
 await admin.disconnect();
 
 const hostOf = (url: string) => { try { return new URL(url).host; } catch { return "unknown"; } };
+// A commit with several operations is several events; count each commit
+// (did, rev) once, so these numbers line up with the duplicate metric, which
+// counts commit frames.
 const firstDeliveredBySource: Record<string, number> = {};
 const verifiedByProvider: Record<string, { events: number; commits: number; accounts: Set<string> }> = {};
+const seenCommits = new Set<string>();
 for (const e of events) {
-  const source = hostOf(e.source);
-  firstDeliveredBySource[source] = (firstDeliveredBySource[source] ?? 0) + 1;
   const provider = didHost.get(e.did) ?? "other (not a listed provider PDS)";
   const bucket = verifiedByProvider[provider] ??= { events: 0, commits: 0, accounts: new Set() };
   bucket.events++;
-  if (e.eventType === "#commit") bucket.commits++;
   bucket.accounts.add(e.did);
+  if (e.eventType !== "#commit" || !e.rev) continue;
+  const key = `${e.did} ${e.rev}`;
+  if (seenCommits.has(key)) continue;
+  seenCommits.add(key);
+  bucket.commits++;
+  const source = hostOf(e.source);
+  firstDeliveredBySource[source] = (firstDeliveredBySource[source] ?? 0) + 1;
 }
 const framesInWindow = minus(framesAtWindowEnd, before.frames);
 const duplicatesInWindow = minus(after.duplicates, before.duplicates);
