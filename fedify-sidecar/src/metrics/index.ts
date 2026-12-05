@@ -352,6 +352,29 @@ export const atFirehoseFramesBySource = new Counter({
   registers: [registry],
 });
 
+export const atIngressFrameSeconds = new Histogram({
+  name: "fedify_at_ingress_frame_seconds",
+  help: "Time to handle one external ATProto frame, by relevance (relevant frames include CAR, signature and DID work)",
+  labelNames: ["relevant"] as const,
+  buckets: [0.001, 0.005, 0.02, 0.1, 0.5, 2, 5, 15, 60],
+  registers: [registry],
+});
+
+export const atIngressBatchMessages = new Histogram({
+  name: "fedify_at_ingress_batch_messages",
+  help: "Raw ATProto frames per fetched batch",
+  buckets: [1, 10, 50, 200, 500, 1000, 2000, 5000],
+  registers: [registry],
+});
+
+export const atIngressBatchSeconds = new Histogram({
+  name: "fedify_at_ingress_batch_seconds",
+  help: "Time to handle one batch of raw ATProto frames, and (phase=tail) the part spent waiting for its slowest frames after the last was started",
+  labelNames: ["phase"] as const,
+  buckets: [0.05, 0.2, 1, 2, 5, 10, 30, 60, 120],
+  registers: [registry],
+});
+
 export const atIngressRelevanceDecisions = new Counter({
   name: "fedify_at_ingress_relevance_decisions_total",
   help: "External ATProto relay frames by relevance decision, before any CAR, signature or DID work",
@@ -620,6 +643,9 @@ export const metrics = {
   // AP relay
   apRelaySubscriptionAttempts,
   atIngressRelevanceDecisions,
+  atIngressFrameSeconds,
+  atIngressBatchMessages,
+  atIngressBatchSeconds,
   atIngressCrossSourceDuplicates,
   atFirehoseFramesBySource,
 

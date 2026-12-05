@@ -54,13 +54,22 @@ const INGRESS_TOPIC = 'at.ingress.v1';
 // Interfaces
 // ---------------------------------------------------------------------------
 
+export interface AtIngressFrameStats {
+  relevant?: boolean;
+  reason?: string;
+}
+
 export interface AtIngressVerifier {
   /**
    * Process a raw envelope.
    * Returns true if processing completed (either success or handled failure).
    * Returns false if the event should be retried (e.g. transient network error).
    */
-  handleRawEvent(event: AtFirehoseRawEnvelope): Promise<boolean>;
+  /**
+   * stats, when given, receives the relevance decision so the caller can
+   * time relevant and irrelevant frames apart.
+   */
+  handleRawEvent(event: AtFirehoseRawEnvelope, stats?: AtIngressFrameStats): Promise<boolean>;
 }
 
 // ---------------------------------------------------------------------------
@@ -168,7 +177,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     }
   }
 
-  async handleRawEvent(envelope: AtFirehoseRawEnvelope): Promise<boolean> {
+  async handleRawEvent(envelope: AtFirehoseRawEnvelope, stats?: AtIngressFrameStats): Promise<boolean> {
     try {
       // 2. Decode full payload
       let decoded: any;
@@ -199,6 +208,10 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           decision = (await this.classifier.isRelevantDid(did))
             ? decision
             : { relevant: false, scope: 'interaction', reason: 'classifier' };
+        }
+        if (stats) {
+          stats.relevant = decision.relevant;
+          stats.reason = decision.reason;
         }
         metrics.atIngressRelevanceDecisions.inc({
           relevant: decision.relevant ? 'true' : 'false',
