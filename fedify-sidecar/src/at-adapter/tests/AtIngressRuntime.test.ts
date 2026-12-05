@@ -103,6 +103,29 @@ describe("AtIngressRuntime", () => {
     await runtime.stop();
   });
 
+  it("runs with a commit policy that persists resolved offsets", async () => {
+    const consumer = createMockConsumer();
+    const runtime = new AtIngressRuntime({
+      config: {
+        brokers: ["localhost:9092"], clientId: "test", consumerGroupId: "test",
+        rawTopic: "at.firehose.raw.v1",
+        sources: [{ id: "configured", url: "wss://relay.example", sourceType: "relay" }],
+      },
+      firehoseConsumer: { start: vi.fn().mockResolvedValue(undefined), stop: vi.fn().mockResolvedValue(undefined) },
+      verifier: { handleRawEvent: vi.fn().mockResolvedValue(true) },
+      consumerFactory: () => consumer,
+    });
+    await runtime.start();
+    // Without an interval or threshold KafkaJS never commits from
+    // commitOffsetsIfNecessary() when autoCommit is false.
+    expect(consumer.run.mock.calls[0]?.[0]).toMatchObject({
+      autoCommit: false,
+      autoCommitInterval: expect.any(Number),
+      autoCommitThreshold: expect.any(Number),
+    });
+    await runtime.stop();
+  });
+
   it("retries a frame the verifier could not handle in place, then moves on", async () => {
     const consumer = createMockConsumer();
     const verifier = {

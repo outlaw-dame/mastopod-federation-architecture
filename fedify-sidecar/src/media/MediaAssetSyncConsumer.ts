@@ -1,3 +1,4 @@
+import { MANUAL_RESOLVE_COMMIT_POLICY } from "../streams/kafka-commit-policy.js";
 import { Kafka, logLevel } from "kafkajs";
 import type { Consumer, EachBatchPayload } from "kafkajs";
 import { request } from "undici";
@@ -123,7 +124,7 @@ export class MediaAssetSyncConsumer {
     await this.consumer.connect();
     await this.consumer.subscribe({ topic: this.config.mediaAssetTopic });
     await this.consumer.run({
-      autoCommit: false,
+      ...MANUAL_RESOLVE_COMMIT_POLICY,
       eachBatchAutoResolve: false,
       eachBatch: async (payload) => {
         await this.processBatch(payload);

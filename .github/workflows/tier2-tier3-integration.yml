@@ -407,6 +407,11 @@ jobs:
           for t in at.firehose.raw.v1 at.ingress.v1 at.verify-failed.v1; do
             docker exec t23-redpanda rpk topic describe -p "$t" --brokers=127.0.0.1:19092 2>&1 | tail -3 || true
           done
+          echo "::group::verification failures by reason (last 200)"
+          timeout 20 docker exec t23-redpanda rpk topic consume at.verify-failed.v1 --brokers=127.0.0.1:19092 -o -200 -n 200 -f '%v\n' 2>/dev/null \
+            | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const n={};const ex={};for(const l of d.split("\n")){try{const j=JSON.parse(l);const k=j.reason+" "+(j.eventType||"");n[k]=(n[k]||0)+1;if(!ex[k])ex[k]=JSON.stringify(j.details||{}).slice(0,300)}catch{}}for(const k of Object.keys(n))console.log(n[k],k,ex[k])})' || true
+          echo "::endgroup::"
+          docker exec t23-redpanda rpk group describe fedify-sidecar-at-firehose-external --brokers=127.0.0.1:19092 2>&1 | tail -5 || true
           docker exec t23-redis valkey-cli INFO memory | grep -E 'used_memory_human|used_memory_peak_human' || true
           docker exec t23-redis valkey-cli DBSIZE || true
           for f in "$ART"/evidence-*.json; do [ -f "$f" ] || continue; echo "::group::$f"; node -e 'const e=require(process.argv[1]);console.log(JSON.stringify({summary:e.summary,assertions:e.assertions},null,2))' "$f"; echo "::endgroup::"; done
