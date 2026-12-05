@@ -75,6 +75,14 @@ describe("canonicalization", () => {
     expect(canonicalizeUrl("http://user:pw@exämple.com/")?.url).toBe("http://xn--exmple-cua.com/");
   });
 
+  it("reads links as a browser does, so the host checked is the host visited", () => {
+    expect(canonicalizeUrl("https://evil.example\\@good.example/")?.url).toBe("https://evil.example/@good.example/");
+    expect(canonicalizeUrl("https:evil.example/x")?.url).toBe("https://evil.example/x");
+    expect(canonicalizeUrl("HTTP:\\\\evil.example\\a\\b?c\\d")?.url).toBe("http://evil.example/a/b?c\\d");
+    expect(canonicalizeUrl("https:///evil.example/")?.url).toBe("https://evil.example/");
+    expect(canonicalizeUrl("evil.example:8443/x")?.url).toBe("http://evil.example/x");
+  });
+
   it("only checks web links", () => {
     for (const link of ["mailto:a@b.c", "javascript:alert(1)", "ftp://x.example/", "data:text/html,hi"]) {
       expect(canonicalizeUrl(link)).toBeNull();

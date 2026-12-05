@@ -227,18 +227,25 @@ export function canonicalizeUrl(input: string): CanonicalUrl | null {
   let bytes = toByteString(input.trim()).replace(/[\t\r\n]/g, "");
   const hash = bytes.indexOf("#");
   if (hash >= 0) bytes = bytes.slice(0, hash);
-  bytes = unescapeFully(bytes);
 
+  // Read the link as a browser would, so the host checked is the host visited.
+  // For http(s) a browser takes any run of "/" or "\" after the scheme
+  // ("https:evil.example", "https:\\evil.example") and reads "\" as "/"
+  // before the query ("https://evil.example\@good.example/" goes to
+  // evil.example). "host:port/..." without a scheme is a web link too.
   let scheme = "http";
-  let rest = bytes;
-  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//.exec(bytes);
+  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):(?!\d)/.exec(bytes);
   if (schemeMatch) {
     scheme = schemeMatch[1]!.toLowerCase();
-    rest = bytes.slice(schemeMatch[0].length);
-  } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:(?!\d)/.test(bytes)) {
-    return null; // mailto:, javascript:, data: and the like
+    if (scheme !== "http" && scheme !== "https") return null; // mailto:, javascript:, data: and the like
+    bytes = bytes.slice(schemeMatch[0].length).replace(/^[\\/]+/, "");
   }
-  if (scheme !== "http" && scheme !== "https") return null;
+  const question = bytes.indexOf("?");
+  bytes =
+    question < 0
+      ? bytes.replace(/\\/g, "/")
+      : `${bytes.slice(0, question).replace(/\\/g, "/")}${bytes.slice(question)}`;
+  const rest = unescapeFully(bytes);
 
   const authorityEnd = rest.search(/[/?]/);
   let authority = authorityEnd < 0 ? rest : rest.slice(0, authorityEnd);
@@ -259,10 +266,10 @@ export function canonicalizeUrl(input: string): CanonicalUrl | null {
 
   let rawPath = remainder;
   let rawQuery: string | null = null;
-  const question = remainder.indexOf("?");
-  if (question >= 0) {
-    rawPath = remainder.slice(0, question);
-    rawQuery = remainder.slice(question + 1);
+  const queryStart = remainder.indexOf("?");
+  if (queryStart >= 0) {
+    rawPath = remainder.slice(0, queryStart);
+    rawQuery = remainder.slice(queryStart + 1);
   }
   const escapedHost = escapeBytes(host.host);
   const path = escapeBytes(canonicalPath(rawPath));
