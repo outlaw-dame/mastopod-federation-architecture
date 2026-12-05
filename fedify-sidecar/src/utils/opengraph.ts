@@ -71,10 +71,8 @@ export async function fetchOpenGraph(url: string): Promise<OGMetadata | null> {
   if (!parsedUrl) {
     return null;
   }
-  if (!(await passesSafeBrowsing(parsedUrl.toString()))) {
-    return null;
-  }
-
+  // Every hop, the link itself and each redirect target, is checked before
+  // it is requested, so a listed page is never fetched.
   const response = await safeGet(parsedUrl.toString(), {
     headers: {
       "User-Agent": USER_AGENT,
@@ -82,15 +80,12 @@ export async function fetchOpenGraph(url: string): Promise<OGMetadata | null> {
     },
     timeoutMs: TIMEOUT_MS,
     maxBytes: MAX_READ_BYTES,
+    allowHop: (hop) => passesSafeBrowsing(hop.toString()),
   });
   if (!response || response.statusCode < 200 || response.statusCode >= 300) {
     return null;
   }
   if (!response.contentType.includes("text/html") && !response.contentType.includes("application/xhtml+xml")) {
-    return null;
-  }
-  // A redirect to another site must pass the same check as the link itself.
-  if (response.url.toString() !== parsedUrl.toString() && !(await passesSafeBrowsing(response.url.toString()))) {
     return null;
   }
 
@@ -350,7 +345,7 @@ async function fetchJsonRecord(
   headers: Record<string, string>,
 ): Promise<Record<string, unknown> | null> {
   const parsedUrl = parsePublicHttpUrl(url);
-  if (!parsedUrl || !(await passesSafeBrowsing(parsedUrl.toString()))) {
+  if (!parsedUrl) {
     return null;
   }
 
@@ -358,6 +353,7 @@ async function fetchJsonRecord(
     headers: { "User-Agent": USER_AGENT, ...headers },
     timeoutMs: AUTHOR_ATTRIBUTION_TIMEOUT_MS,
     maxBytes: MAX_JSON_BYTES,
+    allowHop: (hop) => passesSafeBrowsing(hop.toString()),
   });
   if (!response || response.truncated || response.statusCode < 200 || response.statusCode >= 300) {
     return null;

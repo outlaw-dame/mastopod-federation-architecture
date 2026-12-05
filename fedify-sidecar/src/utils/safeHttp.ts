@@ -137,6 +137,8 @@ export interface SafeGetOptions {
   timeoutMs: number;
   maxBytes: number;
   maxRedirects?: number;
+  /** Asked before each hop is requested, the first included; false stops the fetch. */
+  allowHop?: (url: URL) => Promise<boolean>;
 }
 
 export interface SafeGetResult {
@@ -158,6 +160,7 @@ export async function safeGet(rawUrl: string, options: SafeGetOptions): Promise<
   const deadline = Date.now() + options.timeoutMs;
   const maxRedirects = options.maxRedirects ?? MAX_REDIRECTS;
   for (let hop = 0; url && hop <= maxRedirects; hop += 1) {
+    if (options.allowHop && !(await options.allowHop(url))) return null;
     const remaining = deadline - Date.now();
     if (remaining <= 0) return null;
     let response;

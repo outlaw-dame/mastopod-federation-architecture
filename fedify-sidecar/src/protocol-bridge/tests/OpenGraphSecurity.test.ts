@@ -105,6 +105,20 @@ describe("OpenGraph preview fetching security", () => {
     });
   });
 
+  it("never requests a listed redirect target, even mid-chain", async () => {
+    const { checker } = listingChecker("redirect.example/listed");
+    configureLinkSafety(checker);
+    requestMock.mockResolvedValueOnce({
+      statusCode: 302,
+      headers: { location: "/listed" },
+      body: mockHtmlBody(""),
+    });
+
+    await expect(fetchOpenGraph("https://redirect.example/start")).resolves.toBeNull();
+    expect(requestMock).toHaveBeenCalledTimes(1);
+    expect(String(requestMock.mock.calls[0]?.[0])).toBe("https://redirect.example/start");
+  });
+
   it("blocks malicious targets when Google Safe Browsing reports threats", async () => {
     const { lookups, checker } = listingChecker("malicious.example/phishing");
     configureLinkSafety(checker);
