@@ -110,6 +110,32 @@ describe("protocol bridge runtime", () => {
     expect(apToAtWorker.process).toHaveBeenCalledTimes(1);
   });
 
+  it("shares in-flight projection failures without marking the intent complete", async () => {
+    let fail!: (error: Error) => void;
+    const process = vi.fn()
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { fail=reject; }))
+      .mockResolvedValue(null);
+    const runtime=new ProtocolBridgeRuntime({
+      config:{brokers:["localhost:9092"],clientId:"runtime-test",consumerGroupId:"runtime-test",
+        apSourceTopic:"ap.stream1.local-public.v1",atCommitTopic:"at.commit.v1",
+        atVerifiedIngressTopic:"at.ingress.v1",apIngressTopic:"ap.atproto-ingress.v1",
+        enableApToAt:true,enableAtToAp:false},
+      translationContext,apToAtWorker:{process} as any,
+    });
+    const event={outboxIntentId:"retry-intent",activity:{
+      id:"https://example.com/activities/retry",type:"Create",actor:"https://example.com/users/alice"}};
+    const first=runtime.handleApSourceEvent(event);
+    const second=runtime.handleApSourceEvent(event);
+    const result=Promise.allSettled([first,second]);
+    await Promise.resolve();
+    expect(process).toHaveBeenCalledTimes(1);
+    fail(new Error("projection unavailable"));
+    expect((await result).map(x=>x.status)).toEqual(["rejected","rejected"]);
+    await runtime.handleApSourceEvent(event);
+    await runtime.handleApSourceEvent(event);
+    expect(process).toHaveBeenCalledTimes(2);
+  });
+
   it("fans out persisted AT commit create and delete ops into the AT->AP worker", async () => {
     const atToApWorker = {
       process: vi.fn().mockResolvedValue(null),
