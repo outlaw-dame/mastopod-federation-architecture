@@ -63,6 +63,13 @@ export interface MediaTakedownDeps {
   /** PDS-side blob takedown for accounts hosted here; returns false when the DID is not hosted here. */
   setLocalBlobTakedown?: (did: string, cid: string, ref: string | null) => Promise<boolean>;
   fetchImpl?: typeof fetch;
+  /**
+   * Waits between attempts of a pipeline call that failed in transit or with
+   * 429/5xx (default 1 s then 3 s: three attempts). Block and unblock are
+   * idempotent on the pipeline side, so a retry after a call that did apply
+   * changes nothing.
+   */
+  retryDelaysMs?: number[];
 }
 
 const SHA256 = /^[0-9a-f]{64}$/;
@@ -104,15 +111,31 @@ export function parseMediaTakedownTarget(body: unknown): MediaTakedownTarget {
 
 async function callPipeline(deps: MediaTakedownDeps, action: "block" | "unblock", body: Record<string, unknown>): Promise<void> {
   if (!deps.pipelineBaseUrl || !deps.pipelineToken) throw internal("Media pipeline is not configured for takedowns");
-  const response = await (deps.fetchImpl ?? fetch)(`${deps.pipelineBaseUrl.replace(/\/$/, "")}/internal/remote-media/${action}`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${deps.pipelineToken}`, "content-type": "application/json" },
-    body: JSON.stringify(body),
-    // A block can move every public object of a local video (segments included) into quarantine.
-    signal: AbortSignal.timeout(action === "block" ? 60_000 : 30_000),
-  });
-  await response.arrayBuffer().catch(() => undefined);
-  if (!response.ok) throw internal(`Media pipeline ${action} failed with status ${response.status}`);
+  const delays = deps.retryDelaysMs ?? [1_000, 3_000];
+  let lastError = "";
+  for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, delays[attempt - 1]));
+    let status: number;
+    try {
+      const response = await (deps.fetchImpl ?? fetch)(`${deps.pipelineBaseUrl.replace(/\/$/, "")}/internal/remote-media/${action}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${deps.pipelineToken}`, "content-type": "application/json" },
+        body: JSON.stringify(body),
+        // A block can move every public object of a local video (segments included) into quarantine.
+        signal: AbortSignal.timeout(action === "block" ? 60_000 : 30_000),
+      });
+      await response.arrayBuffer().catch(() => undefined);
+      if (response.ok) return;
+      status = response.status;
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : String(error);
+      continue;
+    }
+    lastError = `status ${status}`;
+    // A refusal (4xx) will not change on a retry.
+    if (status !== 429 && status < 500) break;
+  }
+  throw internal(`Media pipeline ${action} failed: ${lastError}`);
 }
 
 function pipelineTarget(target: MediaTakedownTarget): Record<string, string> {

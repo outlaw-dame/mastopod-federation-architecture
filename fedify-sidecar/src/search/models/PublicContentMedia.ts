@@ -36,11 +36,14 @@ export function mediaItemsFromActivityPub(attachment: unknown): PublicContentMed
     }
     if (!entry || typeof entry !== 'object') continue;
     const record = entry as Record<string, unknown>;
-    const url = firstUrl(record['url']) ?? safeHttpUrl(record['href']);
-    if (!url) continue;
+    // Link previews (text/html), FEP-0ea0 payment links, PropertyValues and
+    // other non-media attachments are not media.
+    if (!isMediaEntry(record)) continue;
+    const picked = pickMediaLink(record['url']) ?? pickMediaLink(record['href']);
+    if (!picked) continue;
     items.push(compact({
-      url,
-      mimeType: shortText(record['mediaType'], 128),
+      url: picked.url,
+      mimeType: shortText(record['mediaType'], 128) ?? picked.mimeType,
       width: dimension(record['width']),
       height: dimension(record['height']),
       alt: shortText(record['name'], MAX_ALT_LENGTH),
@@ -100,17 +103,47 @@ function blobCid(blob: Record<string, unknown>): string | null {
   return typeof cid === 'string' && CID_PATTERN.test(cid) ? cid : null;
 }
 
-function firstUrl(value: unknown): string | null {
-  if (typeof value === 'string') return safeHttpUrl(value);
-  if (Array.isArray(value)) {
-    for (const entry of value) {
-      const url = firstUrl(entry);
-      if (url) return url;
+const MEDIA_TYPES = new Set(['Image', 'Video', 'Audio', 'Document']);
+const MEDIA_MIME = /^(image|video|audio)\//i;
+// Manifests name their segments on the remote server: the proxy can't serve them.
+const STREAM_MANIFEST_MIME = /^application\/(x-mpegurl|vnd\.apple\.mpegurl|dash\+xml)$/i;
+
+function typesOf(record: Record<string, unknown>): string[] {
+  const type = record['type'];
+  return (Array.isArray(type) ? type : [type]).filter((value): value is string => typeof value === 'string');
+}
+
+/** A media attachment: a media type, or a media MIME type; an untyped object with neither still counts. */
+function isMediaEntry(record: Record<string, unknown>): boolean {
+  const types = typesOf(record);
+  const mediaType = typeof record['mediaType'] === 'string' ? record['mediaType'] : '';
+  if (types.some((type) => MEDIA_TYPES.has(type)) || MEDIA_MIME.test(mediaType)) return true;
+  return types.length === 0 && !mediaType;
+}
+
+/**
+ * The link to index from a `url`/`href` value: among Link objects, the first
+ * with a media MIME type (an MP4 before the next), skipping page links and
+ * streaming manifests; a bare string otherwise.
+ */
+function pickMediaLink(value: unknown): { url: string; mimeType?: string } | null {
+  const entries = Array.isArray(value) ? value : value === undefined || value === null ? [] : [value];
+  let fallback: { url: string } | null = null;
+  for (const entry of entries) {
+    if (typeof entry === 'string') {
+      const url = safeHttpUrl(entry);
+      if (url && !fallback) fallback = { url };
+      continue;
     }
-    return null;
+    if (!entry || typeof entry !== 'object') continue;
+    const link = entry as Record<string, unknown>;
+    const mimeType = typeof link['mediaType'] === 'string' ? link['mediaType'] : '';
+    const url = safeHttpUrl(link['href']) ?? safeHttpUrl(link['url']);
+    if (!url || STREAM_MANIFEST_MIME.test(mimeType)) continue;
+    if (MEDIA_MIME.test(mimeType)) return { url, mimeType: shortText(mimeType, 128) };
+    if (!mimeType && !fallback) fallback = { url };
   }
-  if (value && typeof value === 'object') return safeHttpUrl((value as Record<string, unknown>)['href']);
-  return null;
+  return fallback;
 }
 
 function safeHttpUrl(value: unknown): string | null {
