@@ -123,7 +123,7 @@ describe("CardImagePins client", () => {
     await pins.release("https://pod.example/alice/data/notes/1");
     expect(calls).toEqual([
       { url: "http://pipeline:8090/internal/remote-media/pin", body: { url: "https://news.example/og.jpg", holder: "https://pod.example/alice/data/notes/1" }, auth: "Bearer t" },
-      { url: "http://pipeline:8090/internal/remote-media/unpin", body: { holder: "https://pod.example/alice/data/notes/1" }, auth: "Bearer t" },
+      { url: "http://pipeline:8090/internal/remote-media/unpin", body: { holder: "https://pod.example/alice/data/notes/1", before: expect.any(Number) }, auth: "Bearer t" },
     ]);
 
     const down = new CardImagePins({
@@ -170,10 +170,10 @@ describe("posting accounts and failed releases", () => {
   it("a release the pipeline couldn't take is retried until it lands", async () => {
     let now = 1_000_000;
     let down = true;
-    const unpins: string[] = [];
+    const unpins: Array<{ holder: string; before: number }> = [];
     const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
-      const body = JSON.parse(String(init?.body)) as { holder: string };
-      unpins.push(body.holder);
+      const body = JSON.parse(String(init?.body)) as { holder: string; before: number };
+      unpins.push(body);
       return down ? new Response("", { status: 503 }) : ok({ released: 1 });
     }) as unknown as typeof fetch;
     const store = memoryReleaseRetryStore();
@@ -194,7 +194,8 @@ describe("posting accounts and failed releases", () => {
     now += 30_000;
     expect(await pins.retryDue()).toBe(1);
     expect(await store.due(now + 3_600_000, 10)).toEqual([]);
-    expect(unpins).toEqual([holder, holder, holder]);
+    // Every try is dated by the delete, so a later pin under a reused holder survives it.
+    expect(unpins).toEqual([1, 2, 3].map(() => ({ holder, before: 1_000_000 })));
   });
 
   it("a new pin under the same holder cancels a queued release", async () => {

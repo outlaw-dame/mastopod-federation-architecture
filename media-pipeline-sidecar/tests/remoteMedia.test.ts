@@ -278,3 +278,17 @@ test('posts hold pins by ActivityPub id or AT-URI; anything else is refused', as
   await assert.rejects(cache.pin(URL_A, 'javascript:alert(1)'));
   await assert.rejects(cache.pin(URL_A, 'at://not a uri'));
 });
+
+test('a release dated before the holder pinned again (a reused AT-URI) leaves the new pin alone', async () => {
+  const { clock, cache } = setup();
+  const POST = 'at://did:plc:abc123/app.bsky.feed.post/3kreuse';
+  const deletedAt = clock.t;
+  clock.t += 60_000;
+  await cache.record(URL_A, SHA, 'image/webp');
+  await cache.pin(URL_A, POST); // the record key was reused after the delete
+  assert.equal(await cache.unpinHolder(POST, { pinnedBefore: deletedAt }), 'newer-pin');
+  assert.equal(await cache.isPinned(URL_A), true);
+  // A release made after the new pin (its own delete) still takes it.
+  assert.equal(await cache.unpinHolder(POST, { pinnedBefore: clock.t + 1 }), 1);
+  assert.equal(await cache.isPinned(URL_A), false);
+});

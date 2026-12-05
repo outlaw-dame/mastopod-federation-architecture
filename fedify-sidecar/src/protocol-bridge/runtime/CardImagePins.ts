@@ -164,10 +164,11 @@ export class CardImagePins {
 
   /** Releases holder's images; when the pipeline can't take it now, it is retried later. */
   public async release(holder: string): Promise<void> {
+    const now = this.now();
     try {
-      await this.call("unpin", { holder });
+      // Dated: the pipeline keeps a pin made after this (a reused id or AT-URI).
+      await this.call("unpin", { holder, before: now });
     } catch (error) {
-      const now = this.now();
       this.options.logger?.warn("Card image release failed; it will be retried", {
         error: error instanceof Error ? error.message : String(error),
       });
@@ -191,7 +192,10 @@ export class CardImagePins {
       const now = this.now();
       for (const { holder, since } of await this.retryStore.due(now, RETRY_BATCH)) {
         try {
-          await this.call("unpin", { holder });
+          // Dated by the delete: should the holder have been pinned again
+          // since (even while this batch was under way), the pipeline keeps
+          // that newer pin.
+          await this.call("unpin", { holder, before: since });
           await this.retryStore.remove(holder);
           landed += 1;
         } catch {

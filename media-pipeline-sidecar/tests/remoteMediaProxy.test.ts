@@ -330,6 +330,10 @@ test('pinning a link-card image gives a proxy link, starts the fetch now and is 
   const cached = (await (await post('/internal/remote-media/pin', { url: SOURCE, holder })).json()) as { fetching: boolean };
   assert.equal(cached.fetching, false);
 
+  // A release dated before the latest pin (a retried one) leaves it alone.
+  assert.deepEqual(await (await post('/internal/remote-media/unpin', { holder, before: 0 })).json(), { released: 0, kept: 'newer-pin' });
+  assert.equal(await remote.isPinned(fresh), true);
+
   const released = (await (await post('/internal/remote-media/unpin', { holder })).json()) as { released: number };
   assert.equal(released.released, 2);
   assert.equal(await remote.isPinned(fresh), false);

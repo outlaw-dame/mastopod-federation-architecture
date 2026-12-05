@@ -281,7 +281,7 @@ function send(response: ServerResponse, status: number, headers: Record<string, 
  *                                        A link-card image of one of our own posts (holder: the post's
  *                                        id). It is fetched now, so the copy is the image as it was when
  *                                        the post was made, and kept while the post exists.
- *   POST /internal/remote-media/unpin    {"holder"} -> {"released"}  (the post was deleted)
+ *   POST /internal/remote-media/unpin    {"holder", "before"?} -> {"released", "kept"?}  (the post was deleted)
  * Links are only made for http(s) URLs; the proxy key never leaves this service.
  */
 export async function handleRemoteMediaInternal(request: IncomingMessage, response: ServerResponse): Promise<boolean> {
@@ -345,7 +345,11 @@ export async function handleRemoteMediaInternal(request: IncomingMessage, respon
     const remote = await remoteMediaCache();
     if (action === 'unpin') {
       try {
-        sendJson(response, 200, { released: await remote.unpinHolder(holder) });
+        // `before` (epoch ms): when the post was deleted. A retried release
+        // then leaves alone a pin made later under a reused id or AT-URI.
+        const before = typeof body.before === 'number' && Number.isFinite(body.before) ? body.before : undefined;
+        const released = await remote.unpinHolder(holder, { pinnedBefore: before });
+        sendJson(response, 200, released === 'newer-pin' ? { released: 0, kept: 'newer-pin' } : { released });
       } catch {
         sendJson(response, 400, { error: 'invalid-holder' });
       }
