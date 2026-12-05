@@ -22,6 +22,7 @@ import { htmlToCanonicalBlocks } from "../../text/HtmlToCanonicalBlocks.js";
 import { normalizeHashtag } from "../../../utils/hashtags.js";
 import { fetchOpenGraph } from "../../../utils/opengraph.js";
 import { cleanText } from "../../../utils/textSanitize.js";
+import { keepCardImage, releaseCardImages } from "../../runtime/CardImagePins.js";
 import { collectApCustomEmojis } from "../../../utils/apCustomEmojis.js";
 
 const actorSchema = z.union([
@@ -158,6 +159,10 @@ export async function translateDeleteActivity(
   if (!targetId) {
     return null;
   }
+
+  // Our own post is gone: its card images are no longer held (a no-op for
+  // posts whose cards were never kept here).
+  if (ctx.fetchLinkPreviews !== false) releaseCardImages(ctx, targetId);
 
   const sourceAccountRef = await ctx.resolveActorRef({ activityPubActorUri: actorId });
   const objectRef = await ctx.resolveObjectRef({
@@ -299,6 +304,8 @@ async function buildCanonicalPostIntent(
     mergedFacets,
     activity.object["attachment"],
     ctx.fetchLinkPreviews !== false,
+    ctx,
+    objectId,
   );
 
   const draft: Omit<CanonicalPostCreateIntent, "canonicalIntentId"> = {
@@ -387,6 +394,8 @@ async function buildCanonicalPostEditIntent(
     mergedFacets,
     activity.object["attachment"],
     ctx.fetchLinkPreviews !== false,
+    ctx,
+    objectId,
   );
 
   const draft: Omit<CanonicalPostEditIntent, "canonicalIntentId"> = {
@@ -449,6 +458,8 @@ async function resolvePrimaryLinkPreview(
   facets: readonly CanonicalFacet[],
   rawAttachments: unknown,
   mayFetch: boolean,
+  ctx?: TranslationContext,
+  holder?: string | null,
 ) {
   const attachedLinkPreview = extractPrimaryAttachedLinkPreview(rawAttachments);
   if (attachedLinkPreview?.preview) {
@@ -472,7 +483,7 @@ async function resolvePrimaryLinkPreview(
     uri: ogData.uri,
     title: ogData.title,
     description: ogData.description ?? null,
-    thumbUrl: ogData.thumbUrl ?? null,
+    thumbUrl: await keepCardImage(ctx, ogData.thumbUrl, holder),
     ...(ogData.authorName ? { authorName: ogData.authorName } : {}),
     ...(ogData.authorUrl ? { authorUrl: ogData.authorUrl } : {}),
     ...(ogData.authors && ogData.authors.length > 0 ? { authors: ogData.authors } : {}),

@@ -269,3 +269,12 @@ test('a takedown still drops a pinned image', async () => {
   assert.equal(await cache.isBlocked(URL_A, SHA), true);
   assert.deepEqual(removed, [SHA]);
 });
+
+test('posts hold pins by ActivityPub id or AT-URI; anything else is refused', async () => {
+  const { cache } = setup();
+  await cache.pin(URL_A, 'at://did:plc:abc123/app.bsky.feed.post/3kxyz');
+  assert.equal(await cache.isPinned(URL_A), true);
+  assert.equal(await cache.unpinHolder('at://did:plc:abc123/app.bsky.feed.post/3kxyz'), 1);
+  await assert.rejects(cache.pin(URL_A, 'javascript:alert(1)'));
+  await assert.rejects(cache.pin(URL_A, 'at://not a uri'));
+});

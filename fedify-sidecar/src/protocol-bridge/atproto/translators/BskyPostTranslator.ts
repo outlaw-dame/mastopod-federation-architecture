@@ -11,6 +11,7 @@ import { atFacetsToCanonicalFacets } from "../../text/AtFacetsToCanonicalText.js
 import { htmlToCanonicalBlocks } from "../../text/HtmlToCanonicalBlocks.js";
 import { looksLikeMarkdown, renderMarkdownToHtml } from "../../../utils/markdown.js";
 import { fetchOpenGraph } from "../../../utils/opengraph.js";
+import { keepCardImage } from "../../runtime/CardImagePins.js";
 import { cleanText, truncateGraphemes } from "../../../utils/textSanitize.js";
 import {
   ACTIVITYPODS_CUSTOM_EMOJIS_FIELD,
@@ -183,7 +184,7 @@ async function translateDirectEnvelope(
         uri: ogData.uri,
         title: ogData.title,
         description: ogData.description ?? null,
-        thumbUrl: ogData.thumbUrl ?? null,
+        thumbUrl: await keepCardImage(ctx, ogData.thumbUrl, objectUri),
         ...(ogData.authorName ? { authorName: ogData.authorName } : {}),
         ...(ogData.authorUrl ? { authorUrl: ogData.authorUrl } : {}),
         ...(ogData.authors && ogData.authors.length > 0 ? { authors: ogData.authors } : {}),

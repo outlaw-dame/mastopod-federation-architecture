@@ -52,6 +52,7 @@ npm exec -- vitest run \
   src/protocol-bridge/tests/OpenGraphSecurity.test.ts \
   src/protocol-bridge/tests/OpenGraphAuthorAttribution.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeNoteLinkPreview.test.ts \
+  src/protocol-bridge/tests/ProtocolBridgeCardImagePins.test.ts \
   src/admin/moderation/media-takedowns.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeAltTextParity.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeQuoteParity.test.ts \

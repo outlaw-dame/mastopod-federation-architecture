@@ -85,10 +85,13 @@ export function normalizeRemoteAccount(raw: string): string {
   return normalizeRemoteUrl(raw);
 }
 
-/** A holder of pinned media: the id (URI) of one of our own posts. */
+/** A holder of pinned media: one of our own posts, by its ActivityPub id or its AT-URI. */
 export function holderKeyId(holder: string): string {
   if (typeof holder !== 'string' || holder.length === 0 || holder.length > 2048) throw new Error('Invalid holder');
-  return createHash('sha256').update(normalizeRemoteUrl(holder)).digest('hex');
+  const normalized = /^at:\/\/did:[a-z]+:[A-Za-z0-9._:%-]+\/[A-Za-z0-9.-]+\/[A-Za-z0-9._~:-]+$/.test(holder)
+    ? holder
+    : normalizeRemoteUrl(holder);
+  return createHash('sha256').update(normalized).digest('hex');
 }
 
 export function remoteAccountId(account: string): string {
