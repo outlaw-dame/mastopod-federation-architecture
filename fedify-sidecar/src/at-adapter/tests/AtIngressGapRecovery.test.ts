@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Redis } from "ioredis";
-import { AtIngressGapRecovery } from "../ingress/AtIngressGapRecovery.js";
+import { AtIngressGapRecovery, type AtGapRecoveryRedis } from "../ingress/AtIngressGapRecovery.js";
 
 const REDIS_URL = process.env["REDIS_URL"] ?? "redis://127.0.0.1:6379";
 const A = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
@@ -28,7 +28,7 @@ describe("AtIngressGapRecovery", () => {
     await redis.set("at:ingress:relevance:followed:not-a-did", "1");
     const asked: string[] = [];
     const recovery = new AtIngressGapRecovery({
-      redis,
+      redis: redis as unknown as AtGapRecoveryRedis,
       recoverRepo: async (did) => {
         asked.push(did);
         return did === A ? "recovered" : did === C ? "failed" : "current";
@@ -42,7 +42,7 @@ describe("AtIngressGapRecovery", () => {
 
   it("leaves the sweep to the replica that holds the lock", async () => {
     await redis.set("at:ingress:gap-recovery:lock", "other-replica", "EX", 60);
-    const recovery = new AtIngressGapRecovery({ redis, recoverRepo: async () => "current" });
+    const recovery = new AtIngressGapRecovery({ redis: redis as unknown as AtGapRecoveryRedis, recoverRepo: async () => "current" });
     expect(await recovery.sweep("wss://relay.example")).toBeNull();
     expect(await redis.get("at:ingress:gap-recovery:lock")).toBe("other-replica");
     await redis.del("at:ingress:gap-recovery:lock");
@@ -51,7 +51,7 @@ describe("AtIngressGapRecovery", () => {
   it("runs one sweep for a burst of gap reports", async () => {
     let sweeps = 0;
     const recovery = new AtIngressGapRecovery({
-      redis,
+      redis: redis as unknown as AtGapRecoveryRedis,
       recoverRepo: async () => { sweeps += 1; return "current"; },
       quietPeriodMs: 60_000,
     });

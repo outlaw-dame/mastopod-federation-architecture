@@ -79,7 +79,7 @@ const partitionHighs = async (topic: string) =>
 /** Read at.ingress.v1 between two offset snapshots. */
 async function readIngress(from: Map<number, number>, to: Map<number, number>) {
   const remaining = new Map([...to].filter(([p, high]) => high > (from.get(p) ?? 0)));
-  const events: Array<{ did: string; source: string; eventType: string; rev?: string; collection?: string }> = [];
+  const events: Array<{ did: string; source: string; eventType: string; rev?: string; collection?: string; recovered?: boolean }> = [];
   if (remaining.size === 0) return events;
   const consumer = kafka.consumer({ groupId: `tier23-at-providers-${Date.now()}` });
   await consumer.connect();
@@ -102,6 +102,7 @@ async function readIngress(from: Map<number, number>, to: Map<number, number>) {
                 eventType: String(e.eventType),
                 ...(typeof e.commit?.rev === "string" ? { rev: e.commit.rev } : {}),
                 ...(typeof e.commit?.collection === "string" ? { collection: e.commit.collection } : {}),
+                ...(e.recovered === true ? { recovered: true } : {}),
               });
             }
           } catch {
@@ -336,6 +337,10 @@ const summary = {
   intakeLagAfterCatchUp: lagAfterCatchUp,
   catchUpSeconds,
   crossSourceDuplicates: Object.values(duplicatesInWindow).reduce((a, b) => a + b, 0),
+  // Records a repo rebuild found written while we weren't listening (repos
+  // pinned in phase 2 keep posting between phases), and the events marked so.
+  recoveredRecords: (await metric("fedify_at_ingress_recovered_records_total")).reduce((sum, m) => sum + m.value, 0),
+  recoveredEventsInWindow: events.filter((e) => e.recovered === true).length,
   verifiedByProvider: Object.fromEntries(Object.entries(verifiedByProvider).map(([k, v]) => [k, { events: v.events, commits: v.commits, accounts: v.accounts.size }])),
   handleDomainsOfActiveAccounts: handleDomains,
   providerPostsSearchable: searchableByProvider,
