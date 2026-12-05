@@ -535,7 +535,7 @@ async function createSmokeHarnessEnvironment(
         };
       }));
       const streamingManifests = await Promise.all((renditions.streamingManifests || []).map(async (manifest) => {
-        const basePrefix = `${message.sha256}/${manifest.protocol}`;
+        const basePrefix = `${message.sha256}/${manifest.storageProtocol ?? manifest.protocol}`;
 
         await Promise.all(manifest.artifactFiles.map((artifact) => uploadFileToFilebase({
           key: `${basePrefix}/${artifact.relativePath}`,
