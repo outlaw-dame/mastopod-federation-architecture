@@ -1,0 +1,27 @@
+name: Disposable Fedify shutdown admission proof
+on:
+  push:
+    branches: [chore/fedify-shutdown-admission-proof]
+    paths:
+      - fedify-sidecar/src/index.ts
+      - fedify-sidecar/src/ops/ShutdownState*
+      - .github/workflows/fedify-shutdown-admission-proof.yml
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: fedify-sidecar
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=60000
+      - run: npm run typecheck
+      - run: npm exec -- vitest run src/ops/ShutdownState.test.ts
