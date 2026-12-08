@@ -43,7 +43,7 @@
     "pino": "^8.19.0",
     "redis": "^4.7.0",
     "sharp": "^0.34.4",
-    "undici": "^6.21.0",
+    "undici": "6.29.1",
     "zod": "^3.25.76"
   },
   "devDependencies": {
