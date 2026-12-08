@@ -124,20 +124,59 @@ jobs:
           docker run --rm --network none --entrypoint node fedify-candidate:proof --input-type=module -e 'await import("fastify"); await import("hono"); await import("ws"); await import("@fedify/fedify"); await import("sharp")'
           # Prove codegen removal does not remove the actual protobuf/ONNX runtime.
           docker run --rm --network none --entrypoint node fedify-candidate:proof -e 'const assert=require("node:assert/strict"),fs=require("node:fs");for(const p of ["node_modules/protobufjs/cli","node_modules/.bin/pbjs","node_modules/.bin/pbts"])assert.equal(fs.existsSync(p),false,p);const pb=require("protobufjs");const T=pb.Root.fromJSON({nested:{Probe:{fields:{value:{type:"string",id:1}}}}}).lookupType("Probe");assert.equal(T.decode(T.encode({value:"papel"}).finish()).value,"papel");const {onnx}=require("onnx-proto");const bytes=onnx.ModelProto.encode({irVersion:8,producerName:"papel-proof"}).finish();assert.equal(onnx.ModelProto.decode(bytes).producerName,"papel-proof")'
-          docker run --rm --network none --entrypoint node fedify-candidate:proof --input-type=module -e 'await import("@xenova/transformers")'
+          docker run --rm --network none --entrypoint node -v "$GITHUB_WORKSPACE/fedify-sidecar/scripts/proof-native-onnx.cjs:/app/proof-native-onnx.cjs:ro" fedify-candidate:proof /app/proof-native-onnx.cjs
+          docker run --rm --network none --entrypoint node fedify-candidate:proof -e 'const fs=require("node:fs");for(const p of ["/bin/sh","/bin/bash","/usr/bin/apt","/usr/local/bin/corepack"])if(fs.existsSync(p))throw Error("unexpected tooling "+p)'
           # Exercise the exact image HEALTHCHECK on a deliberately nondefault
           # port with a local listener, without starting federation or egress.
-          health="$(docker image inspect --format '{{index .Config.Healthcheck.Test 1}}' fedify-candidate:proof)"
+          mapfile -t health < <(docker image inspect --format '{{range .Config.Healthcheck.Test}}{{println .}}{{end}}' fedify-candidate:proof | sed '/^$/d')
+          test "${health[0]}" = CMD
           cid="$(docker run -d --network none -e PORT=18080 --entrypoint node fedify-candidate:proof -e 'require("node:http").createServer((req,res)=>{res.statusCode=req.url==="/health"?200:404;res.end()}).listen(Number(process.env.PORT),"127.0.0.1")')"
           trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
           passed=false
           for attempt in 1 2 3 4 5; do
-            if docker exec "$cid" sh -c "$health"; then passed=true; break; fi
+            if docker exec "$cid" "${health[@]:1}"; then passed=true; break; fi
             sleep "$attempt"
           done
           test "$passed" = true
           # The default port is not a successful substitute for the configured port.
-          if docker exec -e PORT=3001 "$cid" sh -c "$health"; then exit 1; fi
+          if docker exec -e PORT=3001 "$cid" "${health[@]:1}"; then exit 1; fi
+
+      - name: Real compiled sidecar startup, topic bootstrap and restart with isolated services
+        run: |
+          set -euo pipefail
+          base="$GITHUB_WORKSPACE/fedify-sidecar/interop/ap/docker-compose.ap-interop.yml"
+          override="$RUNNER_TEMP/runtime-compose.yml"
+          cat > "$override" <<'YAML'
+          services:
+            fedify-sidecar:
+              build: !reset null
+              image: fedify-candidate:proof
+              command: ["/usr/local/bin/node", "dist/index.js"]
+          networks:
+            ap-interop:
+              internal: true
+          YAML
+          compose() { docker compose -p fedify-release-runtime-proof -f "$base" -f "$override" "$@"; }
+          trap 'compose logs --no-color --tail=200 fedify-sidecar > "$RUNNER_TEMP/runtime-sidecar.log" 2>&1 || true; compose down -v --remove-orphans' EXIT
+          sh fedify-sidecar/interop/ap/scripts/generate-certs.sh
+          compose build mock-activitypods
+          compose up -d --wait --wait-timeout 180 redis redpanda mock-activitypods
+          compose run --rm --no-deps fedify-sidecar node dist/ops/bootstrap-redpanda-topics.js
+          compose up -d --no-build --no-deps fedify-sidecar
+          ready() {
+            for attempt in $(seq 1 60); do
+              if compose exec -T fedify-sidecar node -e 'fetch("http://127.0.0.1:8080/ready",{signal:AbortSignal.timeout(3000)}).then(async r=>{const b=await r.json();if(!r.ok||b.status!=="ready")throw Error("not ready");console.log(JSON.stringify({status:b.status,startup:b.startup?.phase}))}).catch(()=>{process.exitCode=1})'; then return 0; fi
+              sleep 2
+            done
+            return 1
+          }
+          ready | tee "$RUNNER_TEMP/ready-before.txt"
+          cid="$(compose ps -q fedify-sidecar)"
+          test -n "$cid"
+          compose stop -t 40 fedify-sidecar
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$cid")" = 0
+          compose start fedify-sidecar
+          ready | tee "$RUNNER_TEMP/ready-after.txt"
 
       - name: Exercise media end-to-end on actual final image
         run: |
