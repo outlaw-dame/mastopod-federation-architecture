@@ -1,42 +1,46 @@
-name: Disposable security lockfile candidate
+name: Import verified disposable security lockfile candidate
 on:
   push:
     branches: [chore/security-lockfile-candidate-dec-2026]
+    paths: [.github/workflows/security-lockfile-candidate.yml]
 
 permissions:
-  contents: read
+  contents: write
+  actions: read
 
 jobs:
-  locks:
+  import:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: '22'
-          registry-url: https://registry.npmjs.org
-      - name: Generate targeted compatible Fedify lock candidate
-        working-directory: fedify-sidecar
+      - name: Retrieve the exact reviewed lockfile artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          npm install --package-lock-only --ignore-scripts --no-audit --no-fund --save-exact --fetch-retries=2 --fetch-timeout=60000 fastify@5.12.2 hono@4.12.25 ws@8.23.0
-          npm update --package-lock-only --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=60000 fast-uri find-my-way
-      - name: Generate targeted compatible media lock candidate
-        working-directory: media-pipeline-sidecar
+          test "$GITHUB_REF" = refs/heads/chore/security-lockfile-candidate-dec-2026
+          gh run download 47977395445 --repo "$GITHUB_REPOSITORY" --name security-lockfile-candidate-f6c3bc4d05d01be412490d99e1d2c63e43a29bea --dir "$RUNNER_TEMP/reviewed-locks"
+          cd "$RUNNER_TEMP/reviewed-locks"
+          sha256sum -c <<'HASHES'
+          a56b0f40346250b3abe3b4dc0b0fcc1b5b1d3ec3c37afc9b2f6af1b5c3311f10  fedify-sidecar/package.json
+          2db50f79215914109ece39442bc71b80693c098224633b0b1a5f960f8ca3334f  fedify-sidecar/package-lock.json
+          4a356ac01439f076e2bb8310badafcd34a2c6cffe090dca8fc6f6139a471d955  media-pipeline-sidecar/package.json
+          1a0a7b6a9d64eed4e321a6783e4011ba6e68c0c64305c5e2514ba59d21b2468e  media-pipeline-sidecar/package-lock.json
+          HASHES
+      - name: Commit only verified manifests on disposable branch
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          npm install --package-lock-only --ignore-scripts --no-audit --no-fund --save-exact --fetch-retries=2 --fetch-timeout=60000 undici@6.29.1
-      - name: Save candidate manifests and lockfiles for review
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: security-lockfile-candidate-${{ github.sha }}
-          path: |
-            fedify-sidecar/package.json
-            fedify-sidecar/package-lock.json
-            media-pipeline-sidecar/package.json
-            media-pipeline-sidecar/package-lock.json
-          if-no-files-found: error
-          retention-days: 7
+          test "$GITHUB_REF" = refs/heads/chore/security-lockfile-candidate-dec-2026
+          for p in fedify-sidecar/package.json fedify-sidecar/package-lock.json media-pipeline-sidecar/package.json media-pipeline-sidecar/package-lock.json; do
+            cp "$RUNNER_TEMP/reviewed-locks/$p" "$p"
+            git add -- "$p"
+          done
+          git diff --cached --stat
+          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -m "chore: import checksum-verified security lockfile candidate"
+          gh auth setup-git
+          git push origin "HEAD:$GITHUB_REF"
