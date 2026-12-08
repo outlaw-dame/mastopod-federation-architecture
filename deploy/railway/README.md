@@ -174,3 +174,7 @@ A failed deploy, a service that stops within 90 seconds of starting, or a
 failed or timed-out smoke test puts the earlier images back in production.
 Cancelling a run by hand while a service is deploying does not: check
 `result.json` and Railway afterwards.
+
+## Staging runtime alignment and current deployment hold
+
+The December 5 delivery run 47580443585 published the exact Fedify and media images but skipped every Railway mutation because the staging GitHub environment lacked `RAILWAY_TOKEN`. A green build is not proof of a deployment. The media Dockerfile previously selected EOL Node 20 while media CI already ran Node 22. Both candidate Dockerfiles now use the same explicitly pinned Node 22 Alpine base as the reviewed ActivityPods helper candidate. PR build permission is read-only; actual loaded containers check the Node major, AV1/Opus encoders, and the image healthcheck on a nondefault private loopback port. This is isolated candidate evidence, not a live deployment or vulnerability assessment. Node's official announcement https://nodejs.org/en/blog/vulnerability/december-2026-security-releases describes unresolved HIGH-severity fixes for Node 22/24/26 on or after December 9; do not deploy these candidates until the patched digest is reviewed and exact-image scan/runtime acceptance is recorded. No live Railway changes, secret values, broker upgrade, media bucket creation or federation authority changes in this PR.

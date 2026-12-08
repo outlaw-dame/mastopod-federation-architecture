@@ -1,5 +1,7 @@
 # Build stage
-FROM node:22-alpine AS builder
+# Match the tested Node 22 LTS release line; replace the digest after the
+# announced December 9 security release is reviewed. Candidate only.
+FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS builder
 
 WORKDIR /app
 
@@ -15,7 +17,7 @@ COPY src ./src
 RUN npm run build
 
 # Production stage
-FROM node:22-alpine
+FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694
 
 WORKDIR /app
 
@@ -46,6 +48,6 @@ ENV REDPANDA_ZSTD_LEVEL=1
 EXPOSE 3001
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
-  CMD wget --no-verbose --tries=1 --spider http://localhost:3001/health || exit 1
+  CMD wget --no-verbose --tries=1 --spider "http://127.0.0.1:${PORT:-3001}/health" || exit 1
 
 CMD ["node", "dist/index.js"]
