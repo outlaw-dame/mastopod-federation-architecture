@@ -1,0 +1,55 @@
+name: Disposable federation compatible security wave 2
+on:
+  push:
+    branches: [chore/federation-compatible-security-wave2]
+    paths: [.github/workflows/federation-compatible-security-wave2.yml]
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+          registry-url: https://registry.npmjs.org
+      - name: Resolve compatible security updates without executing dependency scripts
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs=require('node:fs');
+          const targets=[['fedify-sidecar','onnx-proto','protobufjs','6.11.6'],['media-pipeline-sidecar','fast-xml-parser','fast-xml-builder','1.1.7']];
+          for(const [base,parent,name,version] of targets){
+            const path=base+'/package.json';
+            const p=JSON.parse(fs.readFileSync(path,'utf8'));
+            if(p.overrides?.[parent]) throw Error('existing parent override; review required');
+            p.overrides={...p.overrides,[parent]:{[name]:version}};
+            fs.writeFileSync(path,JSON.stringify(p,null,2)+'\n');
+          }
+          NODE
+          for base in fedify-sidecar media-pipeline-sidecar; do
+            (cd "$base" && npm install --package-lock-only --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=60000 && npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=60000)
+          done
+          node <<'NODE'
+          const fs=require('node:fs');
+          for(const [base,name,version] of [['fedify-sidecar','protobufjs','6.11.6'],['media-pipeline-sidecar','fast-xml-builder','1.1.7']]){
+            const p=JSON.parse(fs.readFileSync(base+'/package-lock.json','utf8'));
+            const entries=Object.entries(p.packages).filter(([k])=>k.endsWith('/node_modules/'+name)||k==='node_modules/'+name);
+            if(!entries.length || entries.some(([,v])=>v.version!==version)) throw Error('unexpected '+name+' version');
+            console.log(base,name,version);
+          }
+          NODE
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: federation-compatible-security-wave2-${{ github.sha }}
+          path: |
+            fedify-sidecar/package.json
+            fedify-sidecar/package-lock.json
+            media-pipeline-sidecar/package.json
+            media-pipeline-sidecar/package-lock.json
+          if-no-files-found: error
+          retention-days: 7
