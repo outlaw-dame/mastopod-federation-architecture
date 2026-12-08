@@ -1,0 +1,56 @@
+name: Disposable media runtime minimization proof
+on:
+  push:
+    branches: [chore/media-runtime-minimization-candidate]
+    paths:
+      - media-pipeline-sidecar/**
+      - fedify-sidecar/docker-compose.yml
+      - .github/workflows/media-runtime-minimization-candidate.yml
+permissions:
+  contents: read
+jobs:
+  runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build and inspect actual minimized image
+        run: |
+          set -euo pipefail
+          docker build -t media-minimized:proof media-pipeline-sidecar
+          docker image inspect --format '{{.Size}}' media-minimized:proof | tee "$RUNNER_TEMP/media-size.txt"
+          docker run --rm --network none --entrypoint node media-minimized:proof -e 'const fs=require("node:fs"); for(const p of ["/usr/local/lib/node_modules/npm","/usr/local/bin/npm","/usr/local/bin/npx","/usr/local/bin/yarn","/app/node_modules/ffmpeg-static/ffmpeg","/app/node_modules/ffprobe-static/bin"]) if(fs.existsSync(p)) throw Error("unexpected runtime payload: "+p)'
+          docker run --rm --network none --entrypoint node media-minimized:proof --import tsx --input-type=module -e 'import {getFfmpegPath,getFfprobePath,assertVideoToolingReady} from "./src/utils/videoTooling.ts"; if(getFfmpegPath()!=="/usr/bin/ffmpeg" || getFfprobePath()!=="/usr/bin/ffprobe") throw Error("wrong encoder provenance"); await assertVideoToolingReady()'
+          docker run --rm --network none --entrypoint ffmpeg media-minimized:proof -hide_banner -encoders > "$RUNNER_TEMP/media-encoders.txt"
+          grep -E ' libsvtav1 ' "$RUNNER_TEMP/media-encoders.txt"
+          grep -E ' libopus ' "$RUNNER_TEMP/media-encoders.txt"
+      - name: Run existing real media end-to-end suite inside final image
+        run: |
+          set -euo pipefail
+          docker pull valkey/valkey:9.1.4-alpine
+          docker network create --internal media-runtime-proof
+          trap 'docker rm -f media-runtime-valkey >/dev/null 2>&1 || true; docker network rm media-runtime-proof >/dev/null 2>&1 || true' EXIT
+          docker run -d --name media-runtime-valkey --network media-runtime-proof valkey/valkey:9.1.4-alpine valkey-server --save "" --appendonly no
+          ready=false
+          for delay in 1 2 4 8; do
+            if docker exec media-runtime-valkey valkey-cli ping | grep -qx PONG; then ready=true; break; fi
+            sleep "$delay"
+          done
+          test "$ready" = true
+          # Sharing the disposable Valkey network namespace preserves the
+          # existing harness's loopback-only guard for its destructive test DB.
+          docker run --rm --network container:media-runtime-valkey \
+            -v "$GITHUB_WORKSPACE/media-pipeline-sidecar/tests:/app/tests:ro" \
+            -e E2E_REDIS_URL=redis://127.0.0.1:6379/14 \
+            --entrypoint node media-minimized:proof --import tsx --experimental-test-module-mocks --test --test-concurrency=1 tests/e2e/pipeline.e2e.test.ts
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: media-runtime-proof-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/media-size.txt
+            ${{ runner.temp }}/media-encoders.txt
+          if-no-files-found: warn
+          retention-days: 7
