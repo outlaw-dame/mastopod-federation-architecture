@@ -50,5 +50,10 @@
     "@types/node": "^20.19.17",
     "tsx": "^4.20.5",
     "typescript": "^5.9.2"
+  },
+  "overrides": {
+    "fast-xml-parser": {
+      "fast-xml-builder": "1.1.7"
+    }
   }
 }
