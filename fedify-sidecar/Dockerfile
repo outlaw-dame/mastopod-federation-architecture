@@ -20,7 +20,14 @@ RUN npm run build
 FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS production-deps
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev && npm cache clean --force
+# protobufjs 6.11.6 ships a private CLI dependency tree inside its tarball.
+# It is code-generation tooling, not required by the ONNX runtime.
+# Remove only this version-checked package's CLI and its bin shims after
+# installation; keep the runtime and its license intact.
+RUN npm ci --omit=dev \
+    && node -e 'const fs=require("node:fs");const p=require("./node_modules/protobufjs/package.json");if(p.version!=="6.11.6")throw Error("review protobuf CLI pruning for changed version");for(const name of ["pbjs","pbts"]){const shim="node_modules/.bin/"+name;try{const dest=fs.readlinkSync(shim);if(dest.startsWith("../protobufjs/"))fs.unlinkSync(shim);else throw Error("unexpected protobuf bin target: "+name)}catch(e){if(e.code!=="ENOENT")throw e}}' \
+    && rm -rf node_modules/protobufjs/cli \
+    && npm cache clean --force
 
 # No package installation, compiler, or package manager is needed to execute
 # the compiled sidecar or its topic bootstrap command.
