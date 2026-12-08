@@ -18,8 +18,8 @@ jobs:
       - name: Resolve official same-version glibc image and build exact candidate
         run: |
           set -euo pipefail
-          docker pull node:22.23.5-bookworm-slim
-          base="$(docker image inspect node:22.23.5-bookworm-slim --format '{{index .RepoDigests 0}}')"
+          docker pull node:22.23.5-trixie-slim
+          base="$(docker image inspect node:22.23.5-trixie-slim --format '{{index .RepoDigests 0}}')"
           [[ "$base" =~ ^node@sha256:[a-f0-9]{64}$ ]]
           docker run --rm --network none "$base" node -e 'if(process.version!=="v22.23.5"||!process.report.getReport().header.glibcVersionRuntime)throw Error("unexpected base")'
           export BASE="$base"
@@ -32,10 +32,15 @@ jobs:
           s=s.replace(old,os.environ['BASE'])
           old='RUN addgroup -g 1001 -S nodejs && '+chr(92)+chr(10)+'    adduser -S fedify -u 1001 -G nodejs'
           assert s.count(old)==1
-          s=s.replace(old,'RUN groupadd --gid 1001 nodejs && useradd --uid 1001 --gid nodejs --no-create-home --shell /usr/sbin/nologin fedify')
+          s=s.replace(old,'RUN groupadd --gid 1001 nodejs && useradd --uid 1001 --gid nodejs --create-home --shell /usr/sbin/nologin fedify && install -d -m 0750 -o 1001 -g 1001 /var/cache/papel/embeddings')
           old='CMD wget --no-verbose --tries=1 --spider "http://127.0.0.1:${PORT:-3001}/health" || exit 1'
           assert s.count(old)==1
           s=s.replace(old,"CMD node -e 'fetch(\"http://127.0.0.1:\"+(process.env.PORT||3001)+\"/health\",{signal:AbortSignal.timeout(5000)}).then(r=>{if(!r.ok)process.exitCode=1}).catch(()=>{process.exitCode=1})'")
+          assert s.count('USER fedify')==1
+          s=s.replace('USER fedify','ENV HF_CACHE_DIR=/var/cache/papel/embeddings'+chr(10)+'USER fedify')
+          old='/usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx'
+          assert s.count(old)==1
+          s=s.replace(old,old+' /usr/local/lib/node_modules/corepack /usr/local/bin/corepack')
           p.write_text(s)
           PY
           docker build -f fedify-sidecar/Dockerfile -t fedify-glibc:proof fedify-sidecar
