@@ -1,0 +1,65 @@
+name: Disposable Fedify glibc native runtime proof
+on:
+  push:
+    branches: [chore/fedify-glibc-runtime-proof]
+    paths:
+      - .github/workflows/fedify-glibc-runtime-proof.yml
+      - fedify-sidecar/scripts/proof-native-onnx.cjs
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Resolve official same-version glibc image and build exact candidate
+        run: |
+          set -euo pipefail
+          docker pull node:22.23.5-bookworm-slim
+          base="$(docker image inspect node:22.23.5-bookworm-slim --format '{{index .RepoDigests 0}}')"
+          [[ "$base" =~ ^node@sha256:[a-f0-9]{64}$ ]]
+          docker run --rm --network none "$base" node -e 'if(process.version!=="v22.23.5"||!process.report.getReport().header.glibcVersionRuntime)throw Error("unexpected base")'
+          export BASE="$base"
+          python3 - <<'PY'
+          import os,pathlib
+          p=pathlib.Path('fedify-sidecar/Dockerfile')
+          s=p.read_text()
+          old='node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694'
+          assert s.count(old)==3
+          s=s.replace(old,os.environ['BASE'])
+          old='RUN addgroup -g 1001 -S nodejs && '+chr(92)+chr(10)+'    adduser -S fedify -u 1001 -G nodejs'
+          assert s.count(old)==1
+          s=s.replace(old,'RUN groupadd --gid 1001 nodejs && useradd --uid 1001 --gid nodejs --no-create-home --shell /usr/sbin/nologin fedify')
+          old='CMD wget --no-verbose --tries=1 --spider "http://127.0.0.1:${PORT:-3001}/health" || exit 1'
+          assert s.count(old)==1
+          s=s.replace(old,"CMD node -e 'fetch(\"http://127.0.0.1:\"+(process.env.PORT||3001)+\"/health\",{signal:AbortSignal.timeout(5000)}).then(r=>{if(!r.ok)process.exitCode=1}).catch(()=>{process.exitCode=1})'")
+          p.write_text(s)
+          PY
+          docker build -f fedify-sidecar/Dockerfile -t fedify-glibc:proof fedify-sidecar
+          docker image inspect --format '{{.Size}}' fedify-glibc:proof | tee "$RUNNER_TEMP/fedify-size.txt"
+      - name: Execute offline native inference in final container
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --entrypoint node -v "$GITHUB_WORKSPACE/fedify-sidecar/scripts/proof-native-onnx.cjs:/app/proof-native-onnx.cjs:ro" fedify-glibc:proof /app/proof-native-onnx.cjs
+      - name: Scan actual candidate
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439
+        with:
+          image: docker:fedify-glibc:proof
+          output-format: json
+          output-file: ${{ runner.temp }}/fedify-glibc-scan.json
+          severity-cutoff: high
+          only-fixed: false
+          fail-build: false
+          cache-db: false
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fedify-glibc-proof-${{ github.sha }}
+          path: |
+            fedify-sidecar/Dockerfile
+            ${{ runner.temp }}/fedify-size.txt
+            ${{ runner.temp }}/fedify-glibc-scan.json
+          if-no-files-found: error
+          retention-days: 7
