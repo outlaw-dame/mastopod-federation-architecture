@@ -11,7 +11,14 @@ RUN apk add --no-cache ffmpeg \
     && ffmpeg -hide_banner -encoders | grep -q ' libopus '
 
 COPY package*.json ./
-RUN npm ci
+# Local development can use the npm fallback tools, but the container uses
+# the explicit system FFmpeg/FFprobe paths below. Do not ship their redundant
+# binary payloads (including the obsolete ffmpeg-static 7.0.2 executable).
+# Remove within the install layer so bytes never enter the final image.
+RUN npm ci \
+    && rm -f node_modules/ffmpeg-static/ffmpeg \
+    && rm -rf node_modules/ffprobe-static/bin \
+    && npm cache clean --force
 
 COPY src ./src
 COPY scripts ./scripts

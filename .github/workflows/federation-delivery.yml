@@ -113,6 +113,9 @@ jobs:
           docker run --rm --network none --entrypoint ffmpeg media-candidate:proof -hide_banner -encoders > "$RUNNER_TEMP/media-encoders.txt"
           grep -E ' libsvtav1 ' "$RUNNER_TEMP/media-encoders.txt"
           grep -E ' libopus ' "$RUNNER_TEMP/media-encoders.txt"
+          # Verify the actual application's resolver and both system tools,
+          # not just a shell command that could choose a different binary.
+          docker run --rm --network none --entrypoint node media-candidate:proof --import tsx --input-type=module -e 'import {existsSync} from "node:fs"; import {getFfmpegPath,getFfprobePath,assertVideoToolingReady} from "./src/utils/videoTooling.ts"; if(getFfmpegPath()!=="/usr/bin/ffmpeg" || getFfprobePath()!=="/usr/bin/ffprobe" || existsSync("/app/node_modules/ffmpeg-static/ffmpeg") || existsSync("/app/node_modules/ffprobe-static/bin")) throw Error("unexpected media executable provenance"); await assertVideoToolingReady()'
           # Exercise the exact image HEALTHCHECK on a deliberately nondefault
           # port with a local listener, without starting federation or egress.
           health="$(docker image inspect --format '{{index .Config.Healthcheck.Test 1}}' fedify-candidate:proof)"
