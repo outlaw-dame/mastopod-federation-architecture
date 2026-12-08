@@ -1,0 +1,64 @@
+name: Disposable Fedify distroless runtime proof
+on:
+  push:
+    branches: [chore/fedify-distroless-runtime-proof]
+    paths:
+      - fedify-sidecar/Dockerfile.distroless-candidate
+      - fedify-sidecar/scripts/proof-native-onnx.cjs
+      - .github/workflows/fedify-distroless-runtime-proof.yml
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Resolve exact distroless base and build candidate
+        run: |
+          set -euo pipefail
+          docker pull gcr.io/distroless/cc-debian13:nonroot
+          base="$(docker image inspect gcr.io/distroless/cc-debian13:nonroot --format '{{index .RepoDigests 0}}')"
+          [[ "$base" =~ ^gcr.io/distroless/cc-debian13@sha256:[a-f0-9]{64}$ ]]
+          sed "s|FROM gcr.io/distroless/cc-debian13:nonroot|FROM $base|" fedify-sidecar/Dockerfile.distroless-candidate > "$RUNNER_TEMP/Dockerfile"
+          docker build -f "$RUNNER_TEMP/Dockerfile" -t fedify-distroless:proof fedify-sidecar
+          docker image inspect --format '{{.Size}}' fedify-distroless:proof | tee "$RUNNER_TEMP/fedify-size.txt"
+      - name: Real native execution and shell-free healthcheck
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --entrypoint node fedify-distroless:proof -e 'const fs=require("node:fs");if(process.version!=="v22.23.5"||!process.report.getReport().header.glibcVersionRuntime||process.getuid()!==65532)throw Error("unexpected runtime");for(const p of ["/bin/sh","/bin/bash","/usr/bin/apt","/usr/local/bin/npm","/usr/local/bin/corepack"])if(fs.existsSync(p))throw Error("unexpected tooling "+p)'
+          docker run --rm --network none --entrypoint node -v "$GITHUB_WORKSPACE/fedify-sidecar/scripts/proof-native-onnx.cjs:/app/proof-native-onnx.cjs:ro" fedify-distroless:proof /app/proof-native-onnx.cjs
+          docker run --rm --network none --entrypoint node fedify-distroless:proof --input-type=module -e 'await import("fastify");await import("hono");await import("ws");await import("@fedify/fedify");const {default:sharp}=await import("sharp");const b=await sharp({create:{width:1,height:1,channels:3,background:"red"}}).png().toBuffer();if((await sharp(b).metadata()).width!==1)throw Error("native image probe failed")'
+          docker run --rm --network none --entrypoint node fedify-distroless:proof -e 'const fs=require("node:fs");for(const p of ["dist/index.js","dist/ops/bootstrap-redpanda-topics.js"])if(!fs.statSync(p).isFile())throw Error("missing entrypoint "+p)'
+          mapfile -t health < <(docker image inspect --format '{{range .Config.Healthcheck.Test}}{{println .}}{{end}}' fedify-distroless:proof | sed '/^$/d')
+          test "${health[0]}" = CMD
+          cid="$(docker run -d --network none -e PORT=18080 --entrypoint node fedify-distroless:proof -e 'require("node:http").createServer((q,r)=>{r.statusCode=q.url==="/health"?200:404;r.end()}).listen(Number(process.env.PORT),"127.0.0.1")')"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          ready=false
+          for delay in 1 2 4 8; do
+            if docker exec "$cid" "${health[@]:1}"; then ready=true; break; fi
+            sleep "$delay"
+          done
+          test "$ready" = true
+          if docker exec -e PORT=3001 "$cid" "${health[@]:1}"; then exit 1; fi
+      - name: Scan actual final image
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439
+        with:
+          image: docker:fedify-distroless:proof
+          output-format: json
+          output-file: ${{ runner.temp }}/fedify-distroless-scan.json
+          severity-cutoff: high
+          only-fixed: false
+          fail-build: false
+          cache-db: false
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fedify-distroless-proof-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/Dockerfile
+            ${{ runner.temp }}/fedify-size.txt
+            ${{ runner.temp }}/fedify-distroless-scan.json
+          if-no-files-found: error
+          retention-days: 7
