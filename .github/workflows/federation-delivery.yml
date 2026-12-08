@@ -6,8 +6,8 @@ name: Federation delivery
 # only after someone approves the `production` environment in GitHub.
 #
 # Setup (variables, secrets, environments): deploy/railway/README.md
-# Until the `staging` environment is configured, the deploy steps are skipped
-# with a notice; the images are still built and published.
+# Missing configuration fails a requested deploy. Use the manual publish-only
+# option to publish candidates without requesting a Railway deployment.
 
 on:
   push:
@@ -43,6 +43,11 @@ on:
         description: 'Branch of this repository to put on staging (production only ever takes master)'
         required: false
         default: ''
+      publish_only:
+        description: 'Build and publish immutable candidates without deploying'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -211,10 +216,26 @@ jobs:
           SIDECAR_DIGEST: ${{ steps.sidecar.outputs.digest }}
           MEDIA_DIGEST: ${{ steps.media.outputs.digest }}
 
+      - name: Write immutable candidate manifest
+        run: |
+          set -euo pipefail
+          jq -n --arg sha "$SHA" --arg sidecar "$SIDECAR" --arg media "$MEDIA" \
+            '{schemaVersion:1,sourceRevision:$sha,images:{fedifySidecar:$sidecar,mediaPipeline:$media}}' > "$RUNNER_TEMP/candidate.json"
+        env:
+          SHA: ${{ steps.rev.outputs.sha }}
+          SIDECAR: ${{ steps.out.outputs.sidecar }}
+          MEDIA: ${{ steps.out.outputs.media_pipeline }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: federation-candidate-${{ steps.rev.outputs.sha }}
+          path: ${{ runner.temp }}/candidate.json
+          if-no-files-found: error
+          retention-days: 30
+
   staging:
     name: Staging
     needs: build
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.publish_only)
     uses: ./.github/workflows/federation-deploy.yml
     with:
       environment: staging
