@@ -19,10 +19,10 @@ jobs:
       - name: Resolve exact distroless base and build candidate
         run: |
           set -euo pipefail
-          docker pull gcr.io/distroless/cc-debian13:nonroot
-          base="$(docker image inspect gcr.io/distroless/cc-debian13:nonroot --format '{{index .RepoDigests 0}}')"
-          [[ "$base" =~ ^gcr.io/distroless/cc-debian13@sha256:[a-f0-9]{64}$ ]]
+          base=gcr.io/distroless/cc-debian13@sha256:46bae1955087b0be4992274c775bbc94896c664fad4a45c0ab0cbbb6d4cf47ea
+          docker pull "$base"
           sed "s|FROM gcr.io/distroless/cc-debian13:nonroot|FROM $base|" fedify-sidecar/Dockerfile.distroless-candidate > "$RUNNER_TEMP/Dockerfile"
+          echo '483b6d4e450ef801fbf7b5f1a4bcfff89f2d0fc8baa75e4fc26d1f36f983ea7e  '"$RUNNER_TEMP/Dockerfile" | sha256sum -c -
           docker build -f "$RUNNER_TEMP/Dockerfile" -t fedify-distroless:proof fedify-sidecar
           docker image inspect --format '{{.Size}}' fedify-distroless:proof | tee "$RUNNER_TEMP/fedify-size.txt"
       - name: Real native execution and shell-free healthcheck
@@ -43,6 +43,42 @@ jobs:
           done
           test "$ready" = true
           if docker exec -e PORT=3001 "$cid" "${health[@]:1}"; then exit 1; fi
+      - name: Real compiled sidecar startup, topic bootstrap and restart with isolated services
+        run: |
+          set -euo pipefail
+          base="$GITHUB_WORKSPACE/fedify-sidecar/interop/ap/docker-compose.ap-interop.yml"
+          override="$RUNNER_TEMP/runtime-compose.yml"
+          cat > "$override" <<'YAML'
+          services:
+            fedify-sidecar:
+              build: !reset null
+              image: fedify-distroless:proof
+              command: ["/usr/local/bin/node", "dist/index.js"]
+          networks:
+            ap-interop:
+              internal: true
+          YAML
+          compose() { docker compose -p fedify-distroless-runtime-proof -f "$base" -f "$override" "$@"; }
+          trap 'compose logs --no-color --tail=200 fedify-sidecar > "$RUNNER_TEMP/runtime-sidecar.log" 2>&1 || true; compose down -v --remove-orphans' EXIT
+          sh fedify-sidecar/interop/ap/scripts/generate-certs.sh
+          compose build mock-activitypods
+          compose up -d --wait --wait-timeout 180 redis redpanda mock-activitypods
+          compose run --rm --no-deps fedify-sidecar node dist/ops/bootstrap-redpanda-topics.js
+          compose up -d --no-build --no-deps fedify-sidecar
+          ready() {
+            for attempt in $(seq 1 60); do
+              if compose exec -T fedify-sidecar node -e 'fetch("http://127.0.0.1:8080/ready",{signal:AbortSignal.timeout(3000)}).then(async r=>{const b=await r.json();if(!r.ok||b.status!=="ready")throw Error("not ready");console.log(JSON.stringify({status:b.status,startup:b.startup?.phase}))}).catch(()=>{process.exitCode=1})'; then return 0; fi
+              sleep 2
+            done
+            return 1
+          }
+          ready | tee "$RUNNER_TEMP/ready-before.txt"
+          cid="$(compose ps -q fedify-sidecar)"
+          test -n "$cid"
+          compose stop -t 40 fedify-sidecar
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$cid")" = 0
+          compose start fedify-sidecar
+          ready | tee "$RUNNER_TEMP/ready-after.txt"
       - name: Scan actual final image
         uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439
         with:
@@ -60,5 +96,8 @@ jobs:
             ${{ runner.temp }}/Dockerfile
             ${{ runner.temp }}/fedify-size.txt
             ${{ runner.temp }}/fedify-distroless-scan.json
+            ${{ runner.temp }}/ready-before.txt
+            ${{ runner.temp }}/ready-after.txt
+            ${{ runner.temp }}/runtime-sidecar.log
           if-no-files-found: error
           retention-days: 7
