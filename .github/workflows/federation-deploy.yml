@@ -127,6 +127,12 @@ jobs:
           MEDIA_IMAGE: ${{ inputs.media_pipeline_image }}
           SIDECAR_IMAGE: ${{ inputs.sidecar_image }}
 
+      - name: Verify media runtime commands before any mutation
+        if: steps.cfg.outputs.configured == 'true'
+        run: node deploy/railway/media-runtime-preflight.mjs "${RUNNER_TEMP}/plan.json"
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+
       - name: Create missing shared secrets
         if: steps.cfg.outputs.configured == 'true'
         # This workflow owns these environment-wide secrets; the pod provider's

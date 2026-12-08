@@ -181,27 +181,27 @@ services:
 
   media-pipeline-ingest-worker:
     <<: *media_pipeline_sidecar_base
-    command: ["npm", "run", "worker:ingest"]
+    command: ["node", "--import", "tsx", "src/workers/ingestWorker.ts"]
 
   media-pipeline-fetch-worker:
     <<: *media_pipeline_sidecar_base
-    command: ["npm", "run", "worker:fetch"]
+    command: ["node", "--import", "tsx", "src/workers/fetchWorker.ts"]
 
   media-pipeline-process-image-worker:
     <<: *media_pipeline_sidecar_base
-    command: ["npm", "run", "worker:process:image"]
+    command: ["node", "--import", "tsx", "src/workers/processImageWorker.ts"]
 
   media-pipeline-process-video-worker:
     <<: *media_pipeline_sidecar_base
-    command: ["npm", "run", "worker:process:video"]
+    command: ["node", "--import", "tsx", "src/workers/processVideoWorker.ts"]
 
   media-pipeline-video-rendition-worker:
     <<: *media_pipeline_sidecar_base
-    command: ["npm", "run", "worker:rendition:video"]
+    command: ["node", "--import", "tsx", "src/workers/videoRenditionWorker.ts"]
 
   media-pipeline-finalize-worker:
     <<: *media_pipeline_sidecar_base
-    command: ["npm", "run", "worker:finalize"]
+    command: ["node", "--import", "tsx", "src/workers/finalizeWorker.ts"]
 
   pdq-hash:
     build:

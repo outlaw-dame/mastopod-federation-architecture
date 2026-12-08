@@ -116,6 +116,8 @@ jobs:
           # Verify the actual application's resolver and both system tools,
           # not just a shell command that could choose a different binary.
           docker run --rm --network none --entrypoint node media-candidate:proof --import tsx --input-type=module -e 'import {existsSync} from "node:fs"; import {getFfmpegPath,getFfprobePath,assertVideoToolingReady} from "./src/utils/videoTooling.ts"; if(getFfmpegPath()!=="/usr/bin/ffmpeg" || getFfprobePath()!=="/usr/bin/ffprobe" || existsSync("/app/node_modules/ffmpeg-static/ffmpeg") || existsSync("/app/node_modules/ffprobe-static/bin")) throw Error("unexpected media executable provenance"); await assertVideoToolingReady()'
+          docker image inspect --format '{{.Size}}' media-candidate:proof
+          docker run --rm --network none --entrypoint node media-candidate:proof -e 'const fs=require("node:fs"); for(const p of ["/usr/local/lib/node_modules/npm","/usr/local/bin/npm","/usr/local/bin/npx","/usr/local/bin/yarn"]) if(fs.existsSync(p)) throw Error("unexpected media runtime tool: "+p); for(const p of ["src/server/queueIngress.ts","src/workers/allWorkers.ts"]) if(!fs.statSync(p).isFile()) throw Error("missing entrypoint: "+p)'
           # The sidecar runs directly with Node, including the Railway topic
           # bootstrap; do not ship npm's vulnerable, unused dependency tree.
           docker run --rm --network none --entrypoint node fedify-candidate:proof -e 'const fs=require("node:fs"); if(process.getuid()===0 || ["/usr/local/lib/node_modules/npm","/usr/local/bin/npm","/usr/local/bin/npx","/usr/local/bin/yarn","/opt/yarn-v1.22.22"].some(p=>fs.existsSync(p))) throw Error("unexpected runtime toolchain or root user"); for(const p of ["dist/index.js","dist/ops/bootstrap-redpanda-topics.js"]) if(!fs.statSync(p).isFile()) throw Error("missing entrypoint: "+p)'
@@ -133,6 +135,24 @@ jobs:
           test "$passed" = true
           # The default port is not a successful substitute for the configured port.
           if docker exec -e PORT=3001 "$cid" sh -c "$health"; then exit 1; fi
+
+      - name: Exercise media end-to-end on actual final image
+        run: |
+          set -euo pipefail
+          docker pull valkey/valkey:9.1.4-alpine
+          docker network create --internal media-runtime-proof
+          trap 'docker rm -f media-runtime-valkey >/dev/null 2>&1 || true; docker network rm media-runtime-proof >/dev/null 2>&1 || true' EXIT
+          docker run -d --name media-runtime-valkey --network media-runtime-proof valkey/valkey:9.1.4-alpine valkey-server --save "" --appendonly no
+          ready=false
+          for delay in 1 2 4 8; do
+            if docker exec media-runtime-valkey valkey-cli ping | grep -qx PONG; then ready=true; break; fi
+            sleep "$delay"
+          done
+          test "$ready" = true
+          docker run --rm --network container:media-runtime-valkey \
+            -v "$GITHUB_WORKSPACE/media-pipeline-sidecar/tests:/app/tests:ro" \
+            -e E2E_REDIS_URL=redis://127.0.0.1:6379/14 \
+            --entrypoint node media-candidate:proof --import tsx --experimental-test-module-mocks --test --test-concurrency=1 tests/e2e/pipeline.e2e.test.ts
 
       - name: Inventory fedify candidate vulnerabilities
         if: success() || failure()
