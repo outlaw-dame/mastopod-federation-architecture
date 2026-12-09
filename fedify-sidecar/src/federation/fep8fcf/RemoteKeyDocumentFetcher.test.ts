@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { Readable } from "node:stream";
 import { secureActivityPubRequest } from "../../security/activitypub-egress-policy.js";
 import { fetchRemoteKeyDocument } from "./RemoteKeyDocumentFetcher.js";
 
@@ -133,5 +134,26 @@ describe("fetchRemoteKeyDocument", () => {
     expect(requestMock).toHaveBeenCalledTimes(2);
     expect(first.body.destroy).toHaveBeenCalledTimes(1);
     expect(second.body.destroy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("abandoned remote response stream cleanup", () => {
+  it.each([302, 404, 503])("handles asynchronous cancellation of HTTP %i without an unhandled error", async statusCode => {
+    // Real Node stream: _destroy reports the same asynchronous error shape
+    // as Undici's BodyReadable.destroy on an unread remote response.
+    const body = new Readable({
+      read() {},
+      destroy(_error, callback) {
+        queueMicrotask(() => callback(Object.assign(new Error("Request aborted"), { name: "AbortError" })));
+      },
+    });
+    // Do not attach a test error listener: the production path must do so.
+    // A close listener, unlike events.once(body, "close"), does not mask or
+    // intercept an unhandled error.
+    const closed = new Promise<void>(resolve => body.once("close", resolve));
+    requestMock.mockResolvedValueOnce({ statusCode, headers: {}, body } as any);
+    await expect(fetchRemoteKeyDocument("https://remote.example/actor", options)).resolves.toBeNull();
+    await closed;
+    expect(body.destroyed).toBe(true);
   });
 });

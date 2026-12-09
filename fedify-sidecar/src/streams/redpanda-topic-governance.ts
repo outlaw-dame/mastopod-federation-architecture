@@ -554,7 +554,7 @@ function sanitizeTopicName(value: string): string {
   if (normalized.length > 249) {
     throw new Error(`Topic name exceeds maximum length: ${normalized}`);
   }
-  if (!/^[a-zA-Z0-9._-]+$/.test(normalized)) {
+  if (normalized === "." || normalized === ".." || !/^[a-zA-Z0-9._-]+$/.test(normalized)) {
     throw new Error(`Topic name contains invalid characters: ${normalized}`);
   }
   return normalized;

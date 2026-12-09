@@ -20,7 +20,20 @@ export interface RemoteKeyDocumentResult {
   resolvedUrl: string;
 }
 
-type BoundedBody = AsyncIterable<Uint8Array> & { destroy?: () => void };
+type BoundedBody = AsyncIterable<Uint8Array> & {
+  destroy?: () => void;
+  once?: (event: "error", listener: (error: Error) => void) => unknown;
+};
+
+/** Undici emits AbortError asynchronously when an unread body is destroyed.
+ * This response is deliberately abandoned, so handle its terminal error
+ * locally rather than letting an expected cancellation kill the process.
+ */
+function discardResponseBody(body: BoundedBody): void {
+  if (!body.destroy) return;
+  body.once?.("error", () => undefined);
+  body.destroy();
+}
 
 export interface RemoteJsonDocumentResult {
   document: Record<string, unknown>;
@@ -119,7 +132,7 @@ export async function fetchRemoteActivityPubDocument(
 
     if (isRedirectStatus(response.statusCode)) {
       const location = headerValue(response.headers, "location");
-      response.body.destroy();
+      discardResponseBody(response.body);
       if (!location || redirectCount >= maxRedirects) return null;
 
       let redirected: URL;
@@ -141,7 +154,7 @@ export async function fetchRemoteActivityPubDocument(
     }
 
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      response.body.destroy();
+      discardResponseBody(response.body);
       return null;
     }
 
@@ -172,13 +185,13 @@ async function readBoundedJsonObject(
       const buffer = Buffer.from(chunk);
       totalBytes += buffer.byteLength;
       if (totalBytes > maxResponseBytes) {
-        body.destroy?.();
+        discardResponseBody(body);
         return null;
       }
       chunks.push(buffer);
     }
   } catch {
-    body.destroy?.();
+    discardResponseBody(body);
     return null;
   }
 

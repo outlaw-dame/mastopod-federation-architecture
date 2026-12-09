@@ -110,6 +110,7 @@ jobs:
           npm exec -- vitest run \
             src/streams/tests/KafkaCompression.test.ts \
             src/streams/tests/RedPandaActivityPubStreams.test.ts \
+            src/streams/tests/RedpandaTopicIsolation.test.ts \
             src/delivery/tests/StreamOriginAuthority.test.ts
 
       - name: Prove real broker stream membership with Zstd producer batches

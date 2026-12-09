@@ -4527,6 +4527,10 @@ async function main() {
  * Graceful shutdown handler
  */
 async function shutdown(signal: string): Promise<void> {
+  // Record a fatal fault even if graceful shutdown has already started.
+  if (signal === "uncaughtException" || signal === "unhandledRejection") {
+    process.exitCode = 1;
+  }
   if (isShuttingDown) {
     logger.warn("Shutdown already in progress");
     return;
@@ -4704,7 +4708,7 @@ async function shutdown(signal: string): Promise<void> {
 
     clearTimeout(shutdownTimeout);
     logger.info("Graceful shutdown completed");
-    process.exit(0);
+    process.exit(process.exitCode ?? 0);
   } catch (error: any) {
     logger.error("Error during shutdown", { error: error.message });
     clearTimeout(shutdownTimeout);
