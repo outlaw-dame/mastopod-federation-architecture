@@ -69,12 +69,12 @@ export async function bootstrapRedpandaTopics(
   reconciledTopics: string[];
   requestedTopicCount: number;
 }> {
+  const topics = buildTopicDefinitions(options.profile, options);
   const kafka = buildKafka(options);
   const admin = kafka.admin();
 
   await withExponentialBackoff(options, "connect", () => admin.connect());
   try {
-    const topics = buildTopicDefinitions(options.profile, options);
     const existingTopics = new Set(
       await withExponentialBackoff(options, "list-topics", () => admin.listTopics()),
     );
@@ -164,12 +164,12 @@ async function reconcileTopicProfiles(
 }
 
 export async function verifyRedpandaTopics(options: TopicGovernanceOptions): Promise<void> {
+  const topics = buildTopicDefinitions(options.profile, options);
   const kafka = buildKafka(options);
   const admin = kafka.admin();
 
   await withExponentialBackoff(options, "connect", () => admin.connect());
   try {
-    const topics = buildTopicDefinitions(options.profile, options);
     const existingTopics = new Set(
       await withExponentialBackoff(options, "list-topics", () => admin.listTopics()),
     );
@@ -348,11 +348,12 @@ export function buildTopicDefinitions(
   // Production prestart verifies these topics. Do not fail deployment for
   // an optional, disabled producer. When enabled, strict durability and
   // replication governance still applies to the required topic.
+  const apTopicNames = resolveApPublicTopicNames();
   const v6Topics = Object.values(V6_TOPICS).filter(topic =>
     (topic.name !== "at.jetstream.unverified.v1" || options.enableUnverifiedJetstream === true) &&
     (topic.name !== "canonical.notifications.dlq.v1" || options.enableNotificationDlq === true)
   ).map<TopicDefinition>((topic) => ({
-    topic: sanitizeTopicName(topic.name),
+    topic: sanitizeTopicName(apTopicNames.get(topic.name) ?? topic.name),
     partitions: sanitizeInt(String(topic.partitions), topic.partitions, 1, 512),
     replicationFactor: Math.min(topic.replicationFactor, profileSettings.replicationFactor),
     cleanupPolicy: topic.name === "ap.tombstones.v1" ? "compact,delete" : "delete",
@@ -452,14 +453,45 @@ export function buildTopicDefinitions(
     },
   ];
 
-  const deduped = new Map<string, TopicDefinition>();
-  for (const topic of [...v6Topics, ...atTopics, ...dlqTopics]) {
-    if (!deduped.has(topic.topic)) {
-      deduped.set(topic.topic, topic);
+  const definitions = [...v6Topics, ...atTopics, ...dlqTopics];
+  const seen = new Set<string>();
+  for (const definition of definitions) {
+    if (seen.has(definition.topic)) {
+      throw new Error(`Redpanda topic role collision: ${definition.topic}`);
     }
+    seen.add(definition.topic);
   }
+  return definitions;
+}
 
-  return [...deduped.values()];
+/**
+ * Govern the exact producer topics. Indexers currently read the legacy
+ * firehose/tombstone variables, so custom names must explicitly agree.
+ * Default-only configurations require no additional variables.
+ */
+function resolveApPublicTopicNames(): Map<string, string> {
+  const roles = [
+    { fallback: "ap.stream1.local-public.v1", canonical: "STREAM1_TOPIC", aliases: ["REDPANDA_STREAM1_TOPIC"], requiredForCustom: [] },
+    { fallback: "ap.stream2.remote-public.v1", canonical: "STREAM2_TOPIC", aliases: ["REDPANDA_STREAM2_TOPIC"], requiredForCustom: [] },
+    { fallback: "ap.firehose.v1", canonical: "FIREHOSE_TOPIC", aliases: ["REDPANDA_FIREHOSE_TOPIC"], requiredForCustom: ["REDPANDA_FIREHOSE_TOPIC"] },
+    { fallback: "ap.tombstones.v1", canonical: "TOMBSTONE_TOPIC", aliases: ["REDPANDA_TOMBSTONE_TOPIC", "TOMBSTONES_TOPIC"], requiredForCustom: ["REDPANDA_TOMBSTONE_TOPIC", "TOMBSTONES_TOPIC"] },
+  ];
+  const names = new Map<string, string>();
+  for (const { fallback, canonical, aliases, requiredForCustom } of roles) {
+    const name = process.env[canonical] || fallback;
+    if (name !== sanitizeTopicName(name)) {
+      throw new Error(`Redpanda topic ${canonical} must not contain surrounding whitespace`);
+    }
+    for (const alias of aliases) {
+      const value = process.env[alias];
+      if ((value !== undefined && value !== name) ||
+          (name !== fallback && requiredForCustom.includes(alias) && value !== name)) {
+        throw new Error(`Redpanda topic alias ${alias} must match ${canonical} (or its default)`);
+      }
+    }
+    names.set(fallback, name);
+  }
+  return names;
 }
 
 async function withExponentialBackoff<T>(
