@@ -53,6 +53,42 @@ permissions:
   contents: read
 
 jobs:
+  resolve-patched-node-base:
+    name: Verify patched Node 22 immutable base candidates (read-only)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Resolve exact registry digest and verify amd64 runtime
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/node-base-evidence"
+          # Full glibc builder for the distroless final image; Alpine for media.
+          # Candidate evidence only. Do not substitute a floating tag into a Dockerfile.
+          for variant in trixie alpine; do
+            ref="docker.io/library/node:22.24.0-${variant}"
+            descriptor="$(docker buildx imagetools inspect "$ref")"
+            printf '%s\n' "$descriptor" > "$RUNNER_TEMP/node-base-evidence/${variant}-manifest.txt"
+            digest="$(printf '%s\n' "$descriptor" | awk '/^Digest:/ {print $2; exit}')"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            pinned="docker.io/library/node@$digest"
+            docker pull --platform linux/amd64 "$pinned"
+            version="$(docker run --rm --platform linux/amd64 --network none --entrypoint node "$pinned" -p 'process.versions.node')"
+            test "$version" = 22.24.0
+            docker run --rm --platform linux/amd64 --network none --entrypoint cat "$pinned" /etc/os-release > "$RUNNER_TEMP/node-base-evidence/${variant}-os.txt"
+            printf '%s %s %s\n' "$ref" "$pinned" "$version" | tee "$RUNNER_TEMP/node-base-evidence/${variant}-digest.txt"
+          done
+      - name: Upload verified immutable base candidates
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-22.24.0-base-evidence
+          path: ${{ runner.temp }}/node-base-evidence
+          if-no-files-found: error
+          retention-days: 30
+
   deploy-tooling:
     name: Deploy tooling tests
     runs-on: ubuntu-latest
