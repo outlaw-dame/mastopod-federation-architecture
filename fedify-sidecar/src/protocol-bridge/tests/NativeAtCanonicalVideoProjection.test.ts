@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { recordingRepoWriter } from '../../at-adapter/repo/tests/recordingRepoWriter.js';
 import { DefaultAtBlobStore } from "../../at-adapter/blob/AtBlobStore.js";
 import { DefaultBlobReferenceMapper } from "../../at-adapter/blob/BlobReferenceMapper.js";
 import { DefaultAtBlobUploadService } from "../../at-adapter/blob/AtBlobUploadService.js";
@@ -23,23 +24,7 @@ describe("native canonical AT video projection", () => {
         status: "active",
       }),
     };
-    const repoRegistry = {
-      getRepoState: vi.fn().mockResolvedValue({
-        did: "did:plc:alice",
-        rev: "1",
-      }),
-      register: vi.fn().mockResolvedValue(undefined),
-      update: vi.fn().mockResolvedValue(undefined),
-    };
-    const commitBuilder = {
-      buildCommit: vi.fn().mockResolvedValue({
-        rev: "2",
-        commitCid: "bafy-commit-canonical-video",
-      }),
-    };
-    const persistenceService = {
-      persist: vi.fn().mockResolvedValue(undefined),
-    };
+    const repoWriter = recordingRepoWriter();
     const eventPublisher = {
       publish: vi.fn().mockResolvedValue(undefined),
     };
@@ -90,7 +75,7 @@ describe("native canonical AT video projection", () => {
     const worker = new DefaultAtProjectionWorker(
       new DefaultAtProjectionPolicy(),
       identityRepo as any,
-      repoRegistry as any,
+      repoWriter as any,
       {} as any,
       new DefaultPostRecordSerializer(),
       {} as any,
@@ -99,8 +84,6 @@ describe("native canonical AT video projection", () => {
         profileRkey: vi.fn(),
       } as any,
       aliasStore,
-      commitBuilder as any,
-      persistenceService as any,
       eventPublisher as any,
       {
         mediaResolver: {
@@ -117,8 +100,7 @@ describe("native canonical AT video projection", () => {
         followSerializer: {} as any,
         likeSerializer: {} as any,
         repostSerializer: {} as any,
-      },
-    );
+      });
 
     await worker.onPostCreated({
       canonicalPost: {

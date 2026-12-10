@@ -5,6 +5,7 @@
  * notices to ActivityPods.
  */
 import Fastify from "fastify";
+import { recordingRepoWriter } from '../../repo/tests/recordingRepoWriter.js';
 import { describe, expect, it, vi } from "vitest";
 import { DefaultAtWriteNormalizer } from "../../writes/DefaultAtWriteNormalizer.js";
 import { DefaultAtWritePolicyGate } from "../../writes/DefaultAtWritePolicyGate.js";
@@ -281,19 +282,16 @@ describe("app.bsky.graph.listblock on the write path", () => {
 
   function projection() {
     const aliasStore = new InMemoryAtAliasStore();
-    const commitBuilder = { buildCommit: vi.fn(async (_s: unknown, ops: unknown[]) => ({ did: ALICE, rev: "2", commitCid: "c", ops })) };
+    const repoWriter = recordingRepoWriter();
     const worker = new DefaultAtProjectionWorker(
       { canProjectSocialAction: vi.fn().mockReturnValue({ allowed: true }) } as any,
       { getByCanonicalAccountId: vi.fn().mockResolvedValue(bindings[ALICE]) } as any,
-      { getRepoState: vi.fn().mockResolvedValue({ did: ALICE, rev: "1", rootCid: "r", collections: [], status: "active" }), register: vi.fn(), update: vi.fn() } as any,
+      repoWriter as any,
       {} as any, {} as any, {} as any,
       { postRkey: vi.fn().mockReturnValue("3kgen") } as any,
       aliasStore,
-      commitBuilder as any,
-      { persist: vi.fn().mockResolvedValue(undefined) } as any,
       { publish: vi.fn().mockResolvedValue(undefined) } as any,
-      { mediaResolver: {}, facetBuilder: {}, embedBuilder: {}, recordRefResolver: {}, subjectResolver: {}, targetAliasResolver: {}, followSerializer: {}, likeSerializer: {}, repostSerializer: {} } as any,
-    );
+      { mediaResolver: {}, facetBuilder: {}, embedBuilder: {}, recordRefResolver: {}, subjectResolver: {}, targetAliasResolver: {}, followSerializer: {}, likeSerializer: {}, repostSerializer: {} } as any);
     const sys = system();
     const service = new DefaultCanonicalClientWriteService({
       projectionWorker: worker,
@@ -302,11 +300,11 @@ describe("app.bsky.graph.listblock on the write path", () => {
       identityRepo: { getByCanonicalAccountId: vi.fn().mockResolvedValue(bindings[ALICE]) } as any,
       blockObserver: sys.relations,
     });
-    return { ...sys, aliasStore, commitBuilder, service };
+    return { ...sys, aliasStore, repoWriter, service };
   }
 
   it("commits the record, keeps its alias and records the subscription; delete ends it", async () => {
-    const { aliasStore, commitBuilder, service, subscriptions } = projection();
+    const { aliasStore, repoWriter, service, subscriptions } = projection();
 
     await service.applyClientMutation(mutation("listblock_create", {
       _collection: "app.bsky.graph.listblock",
@@ -315,14 +313,16 @@ describe("app.bsky.graph.listblock on the write path", () => {
       subject: list,
       createdAt: "2026-12-04T09:00:00.000Z",
     }));
-    expect(commitBuilder.buildCommit).toHaveBeenCalledWith(expect.anything(), [
+    expect(repoWriter.commit).toHaveBeenCalledWith([
       expect.objectContaining({
         opType: "create",
         collection: "app.bsky.graph.listblock",
         rkey: "3klb",
         record: { $type: "app.bsky.graph.listblock", subject: list, createdAt: "2026-12-04T09:00:00.000Z" },
       }),
-    ]);
+    ],
+      expect.anything(),
+    );
     expect(await aliasStore.getByCanonicalRefId("lb-ref")).toMatchObject({ canonicalType: "listblock", subjectUri: list, rkey: "3klb" });
     expect(await subscriptions.listsOf(ALICE)).toEqual([list]);
 
@@ -330,14 +330,16 @@ describe("app.bsky.graph.listblock on the write path", () => {
       ...mutation("listblock_delete", { _collection: "app.bsky.graph.listblock", _rkey: "3klb", _operation: "delete" }),
       clientMutationId: "m-2",
     });
-    expect(commitBuilder.buildCommit).toHaveBeenLastCalledWith(expect.anything(), [
+    expect(repoWriter.commit).toHaveBeenLastCalledWith([
       expect.objectContaining({ opType: "delete", collection: "app.bsky.graph.listblock", rkey: "3klb" }),
-    ]);
+    ],
+      expect.anything(),
+    );
     expect(await subscriptions.listsOf(ALICE)).toEqual([]);
   });
 
   it("putRecord over a listblock record moves that subscription: one alias, the old list left (announced)", async () => {
-    const { aliasStore, commitBuilder, service, subscriptions, notifier } = projection();
+    const { aliasStore, repoWriter, service, subscriptions, notifier } = projection();
     const other = `at://${LISTER}/app.bsky.graph.list/other`;
     await service.applyClientMutation(mutation("listblock_create", {
       _collection: "app.bsky.graph.listblock",
@@ -358,9 +360,11 @@ describe("app.bsky.graph.listblock on the write path", () => {
       }),
       clientMutationId: "m-2",
     });
-    expect(commitBuilder.buildCommit).toHaveBeenLastCalledWith(expect.anything(), [
+    expect(repoWriter.commit).toHaveBeenLastCalledWith([
       expect.objectContaining({ opType: "update", collection: "app.bsky.graph.listblock", rkey: "3klb" }),
-    ]);
+    ],
+      expect.anything(),
+    );
     const live = (await aliasStore.listByDid(ALICE)).filter((alias) => !alias.deletedAt);
     expect(live).toEqual([
       expect.objectContaining({ canonicalRefId: first!.canonicalRefId, rkey: "3klb", subjectUri: other, createdAt: first!.createdAt }),

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { DefaultCanonicalClientWriteService } from "../../at-adapter/writes/DefaultCanonicalClientWriteService.js";
-import { DefaultAtCommitPersistenceService } from "../../at-adapter/repo/AtCommitPersistenceService.js";
+import { AtRepoCommitService } from "../../at-adapter/repo/AtRepoCommitService.js";
 import { InMemoryAtAliasStore } from "../../at-adapter/repo/AtAliasStore.js";
 
 describe("native AT longform write path", () => {
@@ -104,24 +104,21 @@ describe("native AT longform write path", () => {
     const eventPublisher = {
       publish: vi.fn().mockResolvedValue(undefined),
     };
-    const redis = {
-      set: vi.fn().mockResolvedValue("OK"),
+    const podRepo = {
+      applyWrites: vi.fn(async (input: { writes: Array<{ action: string; collection: string; rkey: string }> }) => ({
+        commit: { cid: "bafyreicommit", rev: "3kaaaaaaaaaaa" },
+        results: input.writes.map((write) => ({
+          action: write.action,
+          uri: `at://did:plc:alice/${write.collection}/${write.rkey}`,
+          cid: "bafyreiarticle",
+        })),
+      })),
     };
 
-    const persistence = new DefaultAtCommitPersistenceService(
-      aliasStore,
-      eventPublisher as any,
-      redis as any,
-    );
+    const commits = new AtRepoCommitService(podRepo as any, aliasStore, eventPublisher as any);
 
-    await persistence.persist({
-      did: "did:plc:alice",
-      rev: "4",
-      commitCid: "bafy-commit",
-      prevCommitCid: "bafy-prev",
-      signature: "sig",
-      unsignedCommitBytesBase64: "bytes",
-      ops: [
+    await commits.commit(
+      [
         {
           did: "did:plc:alice",
           canonicalAccountId: "acct:alice",
@@ -148,15 +145,24 @@ describe("native AT longform write path", () => {
           emittedAt: "2026-04-03T12:00:00.000Z",
         },
       ],
-    });
+      { idempotencyKey: "test-article" },
+    );
 
+    expect(podRepo.applyWrites).toHaveBeenCalledWith(expect.objectContaining({
+      did: "did:plc:alice",
+      idempotencyKey: "test-article",
+      writes: [expect.objectContaining({ action: "create", collection: "site.standard.document", rkey: "3karticle" })],
+    }));
     expect(eventPublisher.publish).toHaveBeenNthCalledWith(
       1,
       "at.commit.v1",
       expect.objectContaining({
+        commitCid: "bafyreicommit",
+        rev: "3kaaaaaaaaaaa",
         ops: [
           expect.objectContaining({
             collection: "site.standard.document",
+            cid: "bafyreiarticle",
             record: expect.objectContaining({
               $type: "site.standard.document",
             }),

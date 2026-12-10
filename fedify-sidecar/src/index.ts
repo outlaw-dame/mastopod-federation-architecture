@@ -92,13 +92,12 @@ import { RedisIdentityBindingRepository } from "./core-domain/identity/RedisIden
 // AT adapter — repo / alias
 import { RedisAtAliasStore } from "./at-adapter/repo/AtAliasStore.js";
 import { RedisAtprotoRepoRegistry } from "./atproto/repo/AtprotoRepoRegistry.js";
-import { DefaultAtRecordReader } from "./at-adapter/repo/AtRecordReader.js";
-import { DefaultAtCarExporter } from "./at-adapter/repo/AtCarExporter.js";
+import { createPodRepoClientFromEnv } from "./at-adapter/repo/PodRepoClient.js";
+import { AtprotoRepositoryReadiness } from "./at-adapter/repo/AtprotoRepositoryReadiness.js";
+import { AtRepoCommitService } from "./at-adapter/repo/AtRepoCommitService.js";
 import { DefaultAtRkeyService } from "./at-adapter/repo/AtRkeyService.js";
 import { DefaultAtRecordRefResolver } from "./at-adapter/repo/AtRecordRefResolver.js";
 import { DefaultAtTargetAliasResolver } from "./at-adapter/repo/AtTargetAliasResolver.js";
-import { DefaultAtCommitBuilder } from "./at-adapter/repo/AtCommitBuilder.js";
-import { DefaultAtCommitPersistenceService } from "./at-adapter/repo/AtCommitPersistenceService.js";
 // AT adapter — identity / handle
 import { DefaultHandleResolutionReader } from "./at-adapter/identity/HandleResolutionReader.js";
 import { DefaultAtSubjectResolver } from "./at-adapter/identity/AtSubjectResolver.js";
@@ -120,7 +119,6 @@ import { RedisExternalAtModeGate } from "./at-adapter/ingress/RedisExternalAtMod
 import { isExternalAtprotoBinding } from "./at-adapter/identity/ExternalAccountMode.js";
 import { XrpcErrors } from "./at-adapter/xrpc/middleware/XrpcErrorMapper.js";
 import { ExternalAtIngestionFence } from "./at-adapter/ingress/ExternalAtIngestionFence.js";
-import { DefaultAtRepoDiffBuilder } from "./at-adapter/repo/AtRepoDiffBuilder.js";
 // AT adapter — auth / session
 import { DefaultAtSessionTokenService } from "./at-adapter/auth/DefaultAtSessionTokenService.js";
 import { DefaultAtAccountResolver } from "./at-adapter/auth/DefaultAtAccountResolver.js";
@@ -133,7 +131,6 @@ import { DefaultBlobReferenceMapper } from "./at-adapter/blob/BlobReferenceMappe
 import { DefaultAtBlobUploadService } from "./at-adapter/blob/AtBlobUploadService.js";
 import { AtBlobLifecycle, type BlobLifecycleIndex } from "./at-adapter/blob/AtBlobLifecycle.js";
 // AT local fixture signing (dev/test only — activated by AT_LOCAL_FIXTURE=true)
-import { LocalAtSigningService } from "./signing/LocalAtSigningService.js";
 // AT adapter — projection
 import { DefaultAtProjectionPolicy } from "./at-adapter/projection/AtProjectionPolicy.js";
 import { DefaultAtProjectionWorker } from "./at-adapter/projection/AtProjectionWorker.js";
@@ -156,7 +153,6 @@ import { DefaultCanonicalClientWriteService } from "./at-adapter/writes/DefaultC
 import { RedisAtWriteResultStore } from "./at-adapter/writes/AtWriteResultStore.js";
 import type { AtWriteResultStore } from "./at-adapter/writes/AtWriteResultStore.js";
 // Signing + event contracts
-import type { SigningService } from "./core-domain/contracts/SigningContracts.js";
 import type { EventPublisher } from "./core-domain/events/CoreIdentityEvents.js";
 import { RedpandaEventPublisher } from "./core-domain/events/RedpandaEventPublisher.js";
 import { RedisProjectionLedger } from "./protocol-bridge/idempotency/ProjectionLedger.js";
@@ -778,6 +774,7 @@ let opensearchIndexer: SearchIndexerService | null = null;
 let atRedisClient: Redis | null = null;
 let externalAtModeGate: RedisExternalAtModeGate | null = null;
 let writeResultStore: AtWriteResultStore | null = null;
+let atprotoRepoReadiness: AtprotoRepositoryReadiness | null = null;
 let identityWarmupService: IdentityWarmupService | null = null;
 let atEventPublisher: RedpandaEventPublisher | null = null;
 let canonicalPublisher: CanonicalIntentPublisher | undefined;
@@ -2081,9 +2078,14 @@ async function main() {
         queue.getDlqLength("origin_reconcile"),
       ]);
 
+      // Informational: a repository shard that is down fails AT repository
+      // calls closed (503) but does not make the sidecar unready.
+      const atprotoRepo = atprotoRepoReadiness ? await atprotoRepoReadiness.check() : null;
+
       return {
         status: "ready",
         startup,
+        ...(atprotoRepo ? { atprotoRepo: { ready: atprotoRepo.ready, ...(atprotoRepo.reason ? { reason: atprotoRepo.reason } : {}) } } : {}),
         queues: {
           outbound: { pending: outboundPending },
           inbound: { pending: inboundPending },
@@ -3197,9 +3199,8 @@ async function main() {
     // Wire all /xrpc/* routes and the subscribeRepos WebSocket endpoint onto
     // the already-listening Fastify app.
     //
-    // All concrete dependencies are now wired.  The signing client (already
-    // instantiated above) is adapted to the SigningService interface so it can
-    // be consumed by DefaultAtCommitBuilder without a separate HTTP adapter.
+    // Hosted repositories live on the Pod repository shards (PodRepoClient):
+    // commits are made and signed there, never in the sidecar.
     // -----------------------------------------------------------------------
     if (config.enableXrpcServer) {
       try {
@@ -3257,18 +3258,40 @@ async function main() {
 
         // ---- Repo / alias stores ----
         const aliasStore   = new RedisAtAliasStore(atRedis);
+        // Sync state of verified *remote* repositories (external ingress) only.
+        // Hosted repositories keep no head here: it lives on their shard.
         const repoRegistry = new RedisAtprotoRepoRegistry(atRedis);
 
         // ---- Handle resolution ----
         const handleResolutionReader = new DefaultHandleResolutionReader(identityRepo);
 
-        // ---- Record reader + CAR exporter ----
-        const recordReader = new DefaultAtRecordReader(
-          handleResolutionReader,
-          aliasStore,
-          repoRegistry,
-        );
-        const carExporter = new DefaultAtCarExporter(repoRegistry);
+        // ---- Pod repository service ----
+        // Every hosted account's ATProto repository lives on its repository
+        // shard (activity-pods atproto-repo, ATPROTO_REPO_SHARDS). Commits,
+        // records and CAR exports all come from there; the sidecar keeps no
+        // repository state. The readiness gate fails repository reads and
+        // writes closed (503) while the shards are not reachable.
+        const podRepo = createPodRepoClientFromEnv(process.env, {
+          logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
+        });
+        const repoReadiness = new AtprotoRepositoryReadiness(podRepo);
+        atprotoRepoReadiness = repoReadiness;
+        startupTasks.push({
+          name: "check ATProto repository service",
+          start: async () => {
+            // Reported, not fatal: ActivityPub keeps working while a shard is
+            // down, and every repository read or write fails closed meanwhile.
+            const readiness = await repoReadiness.check();
+            if (readiness.ready) {
+              logger.info({ shards: readiness.shards.map((shard) => shard.shardId) }, "ATProto repository service ready");
+            } else {
+              logger.warn(
+                { reason: readiness.reason, shards: readiness.shards },
+                "ATProto repository service not ready; repository reads and writes answer 503 until it is",
+              );
+            }
+          },
+        });
 
         // ---- Firehose ----
         const firehoseCursorStore   = new RedisAtFirehoseCursorStore(atRedis, {
@@ -3279,7 +3302,8 @@ async function main() {
           new DefaultAtFirehoseEventEncoder(),
           firehoseCursorStore,
           firehoseSubscriptions,
-          new DefaultAtRepoDiffBuilder(),
+          // No commit-frame source until Phase 3: local #commit frames stay off.
+          null,
         );
 
         // ---- Session service ----
@@ -3304,7 +3328,6 @@ async function main() {
                 backendBaseUrl: process.env["ACTIVITYPODS_URL"]!,
                 bearerToken: process.env["ACTIVITYPODS_TOKEN"]!,
                 identityBindingRepository: identityRepo,
-                repoRegistry,
                 logger,
               });
 
@@ -3336,20 +3359,6 @@ async function main() {
             tokenService,
           );
         }
-
-        // ---- Signing adapter (SigningClient → SigningService) ----
-        // Local fixture mode: use in-process secp256k1 signing from Redis-stored keys.
-        // Production mode:    proxy signing calls to the ActivityPods signing API.
-        const signingServiceAdapter: SigningService = config.atLocalFixture
-          ? new LocalAtSigningService(atRedis)
-          : {
-              signAtprotoCommit:  (req) => signingClient.signAtprotoCommit(req),
-              signPlcOperation:   (req) => signingClient.signAtprotoPlcOp(req),
-              getAtprotoPublicKey: (req) => signingClient.getAtprotoPublicKey(req),
-              generateApSigningKey: () => { throw new Error("generateApSigningKey not available via sidecar"); },
-              generateAtSigningKey: () => { throw new Error("generateAtSigningKey not available via sidecar"); },
-              getApPublicKey:       () => { throw new Error("getApPublicKey not available via sidecar"); },
-            };
 
         // ---- Event publisher adapter ----
         // All AT-native writes and ingress audit events should hit the same
@@ -3478,24 +3487,22 @@ async function main() {
         const recordRefResolver    = new DefaultAtRecordRefResolver(aliasStore);
         const subjectResolver      = new DefaultAtSubjectResolver(identityRepo);
         const targetAliasResolver  = new DefaultAtTargetAliasResolver(aliasStore);
-        const commitBuilder        = new DefaultAtCommitBuilder(signingServiceAdapter);
-        const persistenceService   = new DefaultAtCommitPersistenceService(
+        const repoCommitService    = new AtRepoCommitService(
+          podRepo,
           aliasStore,
           eventPublisherAdapter,
-          atRedis,
+          repoReadiness,
         );
 
         const projectionWorker = new DefaultAtProjectionWorker(
           new DefaultAtProjectionPolicy(),
           identityRepo,
-          repoRegistry,
+          repoCommitService,
           new DefaultProfileRecordSerializer(),
           new DefaultPostRecordSerializer(),
           new DefaultStandardDocumentRecordSerializer(),
           rkeyService,
           aliasStore,
-          commitBuilder,
-          persistenceService,
           eventPublisherAdapter,
           {
             mediaResolver:       profileMediaResolver,
@@ -4065,8 +4072,8 @@ async function main() {
         assertAtPdsHostnameValid(config.atPdsHostname, logger);
 
         const xrpcServer = new DefaultAtXrpcServer({
-          recordReader,
-          carExporter,
+          podRepo,
+          repoReadiness,
           blobStore,
           blobLifecycle,
           accountStatus: async (did: string) => {
@@ -4080,7 +4087,6 @@ async function main() {
           rejectLocationMetadata: process.env["AT_BLOB_REJECT_LOCATION_METADATA"] !== "false",
           handleResolutionReader,
           firehoseSubscriptions,
-          repoRegistry,
           identityRepo,
           serverConfig: {
             hostname:           config.atPdsHostname,
@@ -4216,7 +4222,6 @@ async function main() {
             bearerToken: process.env["ACTIVITYPODS_TOKEN"]!,
             identityBindingRepository: identityRepo,
             cursorStore: new RedisIdentityWarmCursorStore(atRedis),
-            repoRegistry,
             logger,
             intervalMs: config.identityWarmIntervalMs,
             batchLimit: config.identityWarmBatchLimit,

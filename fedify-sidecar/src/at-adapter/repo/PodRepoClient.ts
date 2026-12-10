@@ -1,0 +1,585 @@
+/**
+ * Client for the Pod repository service (activity-pods `atproto-repo`, plan v2 §2.3 and §2.6).
+ *
+ * Every hosted account's ATProto repository is one SQLite file owned by one repository shard. The sidecar cannot open
+ * those files; it calls the owning shard's internal HTTP endpoint (activity-pods `lib/atproto-repo/repo-http.mts`):
+ *
+ *   POST /internal/atproto/repo/applyWrites   JSON {did, writes, swapCommit?, idempotencyKey?, internal?}
+ *   GET  /internal/atproto/repo/getHead       ?did
+ *   GET  /internal/atproto/repo/getRecord     ?did&collection&rkey[&cid]
+ *   GET  /internal/atproto/repo/listRecords   ?did&collection[&limit&cursor&reverse=true]
+ *   GET  /internal/atproto/repo/describeRepo  ?did
+ *   GET  /internal/atproto/repo/getRepo       ?did[&since]   streamed CAR, header Atproto-Repo-Rev
+ *
+ * with `Authorization: Bearer <ACTIVITYPODS_TOKEN>`. Errors come back as `{error, message}`.
+ *
+ * Behaviour:
+ * - The owning shard comes from ATPROTO_REPO_SHARDS (PodRepoShardMap), the same map the pod uses.
+ * - Fails closed: no owner, no address, an unreachable shard or an unexpected answer is an error, never a guess.
+ * - Retries only what is safe to retry: a 503 the shard marks as transient (RepoBusy, ShardUnavailable, WrongShard
+ *   while a shard redeploys) and connection failures, with jittered exponential backoff and a small attempt cap.
+ *   Every applyWrites carries an idempotency key (one is made when the caller gives none), so a retried write whose
+ *   first attempt did land is answered from the shard's stored receipt instead of being committed twice.
+ * - Redirects are refused, so the bearer token never follows one. Neither the token nor a shard address is put into
+ *   an error message.
+ */
+
+import { randomUUID } from 'node:crypto';
+import { Readable } from 'node:stream';
+import { parsePodRepoShardMap, vshardOf, type PodRepoShardMap } from './PodRepoShardMap.js';
+
+const PREFIX = '/internal/atproto/repo/';
+const PLC_DID_RE = /^did:plc:[a-z2-7]{24}$/;
+const WEB_DID_RE =
+  /^did:web:(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?(?:%3A[0-9]{1,5})?$/;
+/** Largest JSON answer read from a shard (a listRecords page of 100 records of up to 1 MB each stays far below). */
+const MAX_JSON_RESPONSE_BYTES = 16 * 1024 * 1024;
+/** Error names a shard answers with that may clear up on their own. */
+const RETRYABLE_ERRORS = new Set(['RepoBusy', 'ShardUnavailable', 'WrongShard']);
+
+/** One write of applyWrites, as JSON (records use `$link` / `$bytes` and blob refs as in XRPC JSON). */
+export interface PodRepoWrite {
+  action: 'create' | 'update' | 'delete';
+  collection: string;
+  rkey?: string;
+  value?: Record<string, unknown>;
+  /** For update/delete: the record CID the caller expects, or null for "must not exist". */
+  swapRecord?: string | null;
+}
+
+export interface PodRepoApplyWritesInput {
+  did: string;
+  writes: PodRepoWrite[];
+  swapCommit?: string;
+  idempotencyKey?: string;
+  /** Bridge metadata kept with the commit's outbox row for the Phase 3 `at.commit.v1` event. */
+  internal?: Record<string, unknown>;
+}
+
+export interface PodRepoWriteResult {
+  action: 'create' | 'update' | 'delete';
+  uri: string;
+  cid?: string;
+}
+
+export interface PodRepoApplyWritesResult {
+  commit: { cid: string; rev: string };
+  results: PodRepoWriteResult[];
+}
+
+export interface PodRepoHead {
+  did: string;
+  cid: string;
+  dataCid: string;
+  rev: string;
+}
+
+export interface PodRepoRecord {
+  uri: string;
+  cid: string;
+  value: Record<string, unknown>;
+}
+
+export interface PodRepoListRecordsInput {
+  did: string;
+  collection: string;
+  limit?: number;
+  cursor?: string;
+  reverse?: boolean;
+}
+
+export interface PodRepoListRecordsResult {
+  records: PodRepoRecord[];
+  cursor?: string;
+}
+
+export interface PodRepoDescription {
+  did: string;
+  rev: string;
+  collections: string[];
+}
+
+export interface PodRepoCarStream {
+  /** The head revision the CAR was cut at (Atproto-Repo-Rev). */
+  rev: string;
+  /** The CAR bytes, streamed from the shard; destroy it to stop the export. */
+  body: Readable;
+}
+
+export interface PodRepoReadiness {
+  ready: boolean;
+  /** Short, log-safe reason when not ready. */
+  reason?: string;
+  shards: Array<{ shardId: string; ready: boolean; reason?: string }>;
+}
+
+export interface PodRepoClient {
+  applyWrites(input: PodRepoApplyWritesInput): Promise<PodRepoApplyWritesResult>;
+  getHead(did: string): Promise<PodRepoHead>;
+  getRecord(did: string, collection: string, rkey: string, cid?: string): Promise<PodRepoRecord>;
+  listRecords(input: PodRepoListRecordsInput): Promise<PodRepoListRecordsResult>;
+  describeRepo(did: string): Promise<PodRepoDescription>;
+  getRepo(did: string, options?: { since?: string; signal?: AbortSignal }): Promise<PodRepoCarStream>;
+  /** Whether every shard of the map is configured, reachable and accepts our token. */
+  checkReady(): Promise<PodRepoReadiness>;
+}
+
+/** An error answered by (or about) the repository service. `error` is the XRPC error name where one exists. */
+export class PodRepoError extends Error {
+  public constructor(
+    public readonly status: number,
+    public readonly error: string,
+    message: string,
+    public readonly retryable = false,
+  ) {
+    super(message);
+    this.name = 'PodRepoError';
+    Object.setPrototypeOf(this, PodRepoError.prototype);
+  }
+}
+
+export interface HttpPodRepoClientOptions {
+  /** The shard map (ATPROTO_REPO_SHARDS, parsed). */
+  shardMap: PodRepoShardMap;
+  /** ACTIVITYPODS_TOKEN, the token the shard's internal endpoint expects. */
+  token: string;
+  /** Timeout of one read request (ms). Default 10 s. */
+  requestTimeoutMs?: number;
+  /** Timeout of one applyWrites request (ms); commits are signed by the signing service. Default 30 s. */
+  writeTimeoutMs?: number;
+  /** Time to wait for getRepo's headers (ms). Default 30 s. */
+  streamHeadersTimeoutMs?: number;
+  /** Longest getRepo stream (ms); the shard caps exports at 10 minutes. Default 11 minutes. */
+  streamMaxMs?: number;
+  /** Attempts per call, the first included. Default 3. */
+  maxAttempts?: number;
+  /** First backoff delay (ms), doubled per attempt with ±20 % jitter. Default 200 ms. */
+  backoffBaseMs?: number;
+  /** Longest backoff delay (ms). Default 2 s. */
+  backoffMaxMs?: number;
+  fetchImpl?: typeof fetch;
+  sleep?: (ms: number) => Promise<void>;
+  logger?: { warn(message: string, meta?: Record<string, unknown>): void };
+}
+
+/** Build the client from the environment: ATPROTO_REPO_SHARDS, ACTIVITYPODS_TOKEN, ATPROTO_REPO_* timeouts. */
+export function createPodRepoClientFromEnv(
+  env: NodeJS.ProcessEnv,
+  extra: Pick<HttpPodRepoClientOptions, 'logger' | 'fetchImpl'> = {},
+): HttpPodRepoClient {
+  const positive = (value: string | undefined): number | undefined => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  };
+  return new HttpPodRepoClient({
+    shardMap: parsePodRepoShardMap(env['ATPROTO_REPO_SHARDS']),
+    token: env['ACTIVITYPODS_TOKEN'] ?? '',
+    requestTimeoutMs: positive(env['ATPROTO_REPO_TIMEOUT_MS']),
+    writeTimeoutMs: positive(env['ATPROTO_REPO_WRITE_TIMEOUT_MS']),
+    maxAttempts: positive(env['ATPROTO_REPO_MAX_ATTEMPTS']),
+    ...extra,
+  });
+}
+
+export function isRepoDid(did: unknown): did is string {
+  return typeof did === 'string' && did.length <= 2048 && (PLC_DID_RE.test(did) || WEB_DID_RE.test(did));
+}
+
+function abortReason(error: unknown): boolean {
+  const name = (error as { name?: unknown } | null)?.name;
+  return name === 'AbortError' || name === 'TimeoutError';
+}
+
+export class HttpPodRepoClient implements PodRepoClient {
+  private readonly shardMap: PodRepoShardMap;
+  private readonly token: string;
+  private readonly requestTimeoutMs: number;
+  private readonly writeTimeoutMs: number;
+  private readonly streamHeadersTimeoutMs: number;
+  private readonly streamMaxMs: number;
+  private readonly maxAttempts: number;
+  private readonly backoffBaseMs: number;
+  private readonly backoffMaxMs: number;
+  private readonly fetchImpl: typeof fetch;
+  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly logger?: HttpPodRepoClientOptions['logger'];
+
+  public constructor(options: HttpPodRepoClientOptions) {
+    this.shardMap = options.shardMap;
+    this.token = options.token;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? 10_000;
+    this.writeTimeoutMs = options.writeTimeoutMs ?? 30_000;
+    this.streamHeadersTimeoutMs = options.streamHeadersTimeoutMs ?? 30_000;
+    this.streamMaxMs = options.streamMaxMs ?? 11 * 60_000;
+    this.maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? 3));
+    this.backoffBaseMs = options.backoffBaseMs ?? 200;
+    this.backoffMaxMs = options.backoffMaxMs ?? 2_000;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.logger = options.logger;
+  }
+
+  // -------------------------------------------------------------------------
+  // Writes
+  // -------------------------------------------------------------------------
+
+  public async applyWrites(input: PodRepoApplyWritesInput): Promise<PodRepoApplyWritesResult> {
+    const did = this.checkDid(input.did);
+    if (!Array.isArray(input.writes) || input.writes.length === 0) {
+      throw new PodRepoError(400, 'InvalidRequest', 'writes must be a non-empty array');
+    }
+    // The key is what makes a retry safe: the shard replays the stored result of a key it has already committed.
+    const body = JSON.stringify({
+      did,
+      writes: input.writes,
+      ...(input.swapCommit !== undefined ? { swapCommit: input.swapCommit } : {}),
+      idempotencyKey: input.idempotencyKey ?? `sidecar:${randomUUID()}`,
+      ...(input.internal !== undefined ? { internal: input.internal } : {}),
+    });
+    const result = await this.callJson<PodRepoApplyWritesResult>(did, 'applyWrites', {
+      method: 'POST',
+      body,
+      timeoutMs: this.writeTimeoutMs,
+    });
+    if (
+      !result ||
+      typeof result.commit?.cid !== 'string' ||
+      typeof result.commit?.rev !== 'string' ||
+      !Array.isArray(result.results) ||
+      result.results.length !== input.writes.length
+    ) {
+      throw new PodRepoError(502, 'InternalServerError', 'Repository service answered applyWrites with an unexpected shape');
+    }
+    return result;
+  }
+
+  // -------------------------------------------------------------------------
+  // Reads
+  // -------------------------------------------------------------------------
+
+  public async getHead(did: string): Promise<PodRepoHead> {
+    const head = await this.callJson<PodRepoHead>(this.checkDid(did), 'getHead', { query: { did } });
+    if (typeof head?.cid !== 'string' || typeof head?.rev !== 'string') {
+      throw new PodRepoError(502, 'InternalServerError', 'Repository service answered getHead with an unexpected shape');
+    }
+    return head;
+  }
+
+  public async getRecord(did: string, collection: string, rkey: string, cid?: string): Promise<PodRepoRecord> {
+    const record = await this.callJson<PodRepoRecord>(this.checkDid(did), 'getRecord', {
+      query: { did, collection, rkey, ...(cid ? { cid } : {}) },
+    });
+    if (typeof record?.uri !== 'string' || typeof record?.cid !== 'string' || !record.value || typeof record.value !== 'object') {
+      throw new PodRepoError(502, 'InternalServerError', 'Repository service answered getRecord with an unexpected shape');
+    }
+    return record;
+  }
+
+  public async listRecords(input: PodRepoListRecordsInput): Promise<PodRepoListRecordsResult> {
+    const page = await this.callJson<PodRepoListRecordsResult>(this.checkDid(input.did), 'listRecords', {
+      query: {
+        did: input.did,
+        collection: input.collection,
+        ...(input.limit !== undefined ? { limit: String(input.limit) } : {}),
+        ...(input.cursor ? { cursor: input.cursor } : {}),
+        ...(input.reverse ? { reverse: 'true' } : {}),
+      },
+    });
+    if (!page || !Array.isArray(page.records)) {
+      throw new PodRepoError(502, 'InternalServerError', 'Repository service answered listRecords with an unexpected shape');
+    }
+    return page;
+  }
+
+  public async describeRepo(did: string): Promise<PodRepoDescription> {
+    const description = await this.callJson<PodRepoDescription>(this.checkDid(did), 'describeRepo', { query: { did } });
+    if (!description || !Array.isArray(description.collections) || typeof description.rev !== 'string') {
+      throw new PodRepoError(502, 'InternalServerError', 'Repository service answered describeRepo with an unexpected shape');
+    }
+    return description;
+  }
+
+  /**
+   * The repository as a CAR, streamed from the owning shard (with `since`, only the blocks written after that rev).
+   * Nothing is buffered here: the caller pipes `body` on and destroys it to stop. Only opening the stream is retried;
+   * a stream that fails part way is destroyed with an error (its consumer sees a truncated CAR fail, never a short
+   * "valid" one).
+   */
+  public async getRepo(did: string, options: { since?: string; signal?: AbortSignal } = {}): Promise<PodRepoCarStream> {
+    const checked = this.checkDid(did);
+    // `lifetime` ends the whole export: the caller going away, or the time cap.
+    const lifetime = new AbortController();
+    const lifetimeTimer = setTimeout(() => lifetime.abort(), this.streamMaxMs);
+    lifetimeTimer.unref?.();
+    const onCallerAbort = () => lifetime.abort();
+    if (options.signal?.aborted) lifetime.abort();
+    options.signal?.addEventListener('abort', onCallerAbort, { once: true });
+    const cleanup = () => {
+      clearTimeout(lifetimeTimer);
+      options.signal?.removeEventListener('abort', onCallerAbort);
+    };
+    let response: Response;
+    try {
+      response = await this.withRetries(checked, 'getRepo', async () => {
+        // Each attempt has its own controller: the headers timeout aborts this attempt only.
+        const attempt = new AbortController();
+        const headersTimer = setTimeout(() => attempt.abort(), this.streamHeadersTimeoutMs);
+        const onLifetime = () => attempt.abort();
+        if (lifetime.signal.aborted) attempt.abort();
+        lifetime.signal.addEventListener('abort', onLifetime, { once: true });
+        try {
+          return await this.send(checked, 'getRepo', {
+            query: { did: checked, ...(options.since ? { since: options.since } : {}) },
+            signal: attempt.signal,
+            accept: 'application/vnd.ipld.car',
+          });
+        } catch (error) {
+          lifetime.signal.removeEventListener('abort', onLifetime);
+          throw error;
+        } finally {
+          clearTimeout(headersTimer);
+        }
+      });
+    } catch (error) {
+      cleanup();
+      throw error;
+    }
+    const rev = response.headers.get('atproto-repo-rev');
+    const type = (response.headers.get('content-type') ?? '').toLowerCase();
+    if (!response.body || !rev || !type.startsWith('application/vnd.ipld.car')) {
+      lifetime.abort();
+      cleanup();
+      throw new PodRepoError(502, 'InternalServerError', 'Repository service answered getRepo with an unexpected shape');
+    }
+    // Read the shard's body through a generator, so a consumer that goes away (destroy -> return()) aborts the
+    // request and the shard stops the export, while a stream read to its end only cleans up.
+    const reader = response.body.getReader();
+    let started = false;
+    async function* chunks(): AsyncGenerator<Uint8Array> {
+      started = true;
+      let finished = false;
+      try {
+        for (;;) {
+          const next = await reader.read();
+          if (next.done) {
+            finished = true;
+            return;
+          }
+          yield next.value;
+        }
+      } finally {
+        if (!finished) {
+          lifetime.abort();
+          await reader.cancel().catch(() => undefined);
+        }
+        cleanup();
+      }
+    }
+    const body = Readable.from(chunks(), { objectMode: false });
+    // Destroyed before its first read, the generator never runs its `finally`: release the shard here.
+    body.once('close', () => {
+      if (started) return;
+      lifetime.abort();
+      void reader.cancel().catch(() => undefined);
+      cleanup();
+    });
+    return { rev, body };
+  }
+
+  // -------------------------------------------------------------------------
+  // Readiness
+  // -------------------------------------------------------------------------
+
+  public async checkReady(): Promise<PodRepoReadiness> {
+    const shards: PodRepoReadiness['shards'] = [];
+    if (!this.token) {
+      return { ready: false, reason: 'ACTIVITYPODS_TOKEN is not set', shards };
+    }
+    const covered = new Set<string>();
+    for (const shard of this.shardMap.shards) {
+      for (const vshard of shard.vshards) covered.add(vshard);
+      if (!shard.url) {
+        shards.push({ shardId: shard.shardId, ready: false, reason: 'no url in ATPROTO_REPO_SHARDS' });
+        continue;
+      }
+      // An authenticated request with no DID: the shard checks the token first, then answers 400 InvalidRequest.
+      // 400 proves the shard is up and accepts our token; 401 means the tokens differ; anything else is not ready.
+      try {
+        const response = await this.fetchImpl(`${shard.url}${PREFIX}getHead`, {
+          method: 'GET',
+          headers: { authorization: `Bearer ${this.token}`, accept: 'application/json' },
+          redirect: 'error',
+          signal: AbortSignal.timeout(this.requestTimeoutMs),
+        });
+        await response.body?.cancel().catch(() => undefined);
+        if (response.status === 400) shards.push({ shardId: shard.shardId, ready: true });
+        else if (response.status === 401) shards.push({ shardId: shard.shardId, ready: false, reason: 'token refused' });
+        else shards.push({ shardId: shard.shardId, ready: false, reason: `answered ${response.status}` });
+      } catch (error) {
+        shards.push({ shardId: shard.shardId, ready: false, reason: abortReason(error) ? 'timeout' : 'unreachable' });
+      }
+    }
+    const notReady = shards.find((shard) => !shard.ready);
+    if (notReady) return { ready: false, reason: `shard ${notReady.shardId}: ${notReady.reason}`, shards };
+    if (covered.size < 256) {
+      return { ready: false, reason: `${256 - covered.size} vshards have no shard`, shards };
+    }
+    return { ready: true, shards };
+  }
+
+  // -------------------------------------------------------------------------
+  // Transport
+  // -------------------------------------------------------------------------
+
+  private checkDid(did: unknown): string {
+    if (!isRepoDid(did)) throw new PodRepoError(400, 'InvalidDid', 'Unsupported or malformed DID');
+    return did;
+  }
+
+  private shardUrlFor(did: string): { shardId: string; url: string } {
+    if (!this.token) {
+      throw new PodRepoError(503, 'ServiceUnavailable', 'Repository service token is not configured');
+    }
+    const shard = this.shardMap.ownerOf(vshardOf(did));
+    if (!shard || !shard.url) {
+      throw new PodRepoError(503, 'ShardUnavailable', 'No repository shard is configured for this account');
+    }
+    return { shardId: shard.shardId, url: shard.url };
+  }
+
+  private async callJson<T>(
+    did: string,
+    method: string,
+    request: { method?: 'GET' | 'POST'; query?: Record<string, string>; body?: string; timeoutMs?: number },
+  ): Promise<T> {
+    // Reads are always safe to repeat; so is a write, whose idempotency key is fixed before the first attempt.
+    return this.withRetries(did, method, async () => {
+      // One deadline for the whole exchange, answer body included.
+      const signal = AbortSignal.timeout(request.timeoutMs ?? this.requestTimeoutMs);
+      const response = await this.send(did, method, { ...request, signal });
+      try {
+        return (await this.readJson(response)) as T;
+      } catch (error) {
+        if (abortReason(error)) {
+          throw new PodRepoError(503, 'ShardUnavailable', 'Repository shard did not answer in time', true);
+        }
+        throw error;
+      }
+    });
+  }
+
+  private async send(
+    did: string,
+    method: string,
+    request: {
+      method?: 'GET' | 'POST';
+      query?: Record<string, string>;
+      body?: string;
+      signal: AbortSignal;
+      accept?: string;
+    },
+  ): Promise<Response> {
+    const { url: base } = this.shardUrlFor(did);
+    const url = new URL(`${base}${PREFIX}${method}`);
+    for (const [name, value] of Object.entries(request.query ?? {})) url.searchParams.set(name, value);
+    let response: Response;
+    try {
+      response = await this.fetchImpl(url, {
+        method: request.method ?? 'GET',
+        headers: {
+          authorization: `Bearer ${this.token}`,
+          accept: request.accept ?? 'application/json',
+          ...(request.body !== undefined ? { 'content-type': 'application/json' } : {}),
+        },
+        ...(request.body !== undefined ? { body: request.body } : {}),
+        redirect: 'error',
+        signal: request.signal,
+      });
+    } catch (error) {
+      throw new PodRepoError(
+        503,
+        'ShardUnavailable',
+        abortReason(error) || request.signal.aborted ? 'Repository shard did not answer in time' : 'Repository shard is unreachable',
+        true,
+      );
+    }
+    if (!response.ok) throw await this.errorFrom(response);
+    return response;
+  }
+
+  private async readJson(response: Response): Promise<unknown> {
+    const type = (response.headers.get('content-type') ?? '').toLowerCase();
+    if (!type.startsWith('application/json')) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new PodRepoError(502, 'InternalServerError', 'Repository service answered with a non-JSON body');
+    }
+    const text = await readBounded(response, MAX_JSON_RESPONSE_BYTES);
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new PodRepoError(502, 'InternalServerError', 'Repository service answered with invalid JSON');
+    }
+  }
+
+  private async errorFrom(response: Response): Promise<PodRepoError> {
+    let error = 'InternalServerError';
+    let message = 'Repository service error';
+    try {
+      const parsed = JSON.parse(await readBounded(response, 64 * 1024)) as { error?: unknown; message?: unknown };
+      if (typeof parsed.error === 'string' && /^[A-Za-z]{1,64}$/.test(parsed.error)) error = parsed.error;
+      if (typeof parsed.message === 'string') message = parsed.message.slice(0, 500);
+    } catch {
+      // Not the shard's JSON error (a proxy page, a truncated body): keep the generic one.
+    }
+    const status = response.status;
+    const retryable = status === 503 && RETRYABLE_ERRORS.has(error);
+    return new PodRepoError(status, error, message, retryable);
+  }
+
+  private async withRetries<T>(did: string, method: string, attempt: () => Promise<T>): Promise<T> {
+    let lastError: unknown;
+    for (let n = 1; n <= this.maxAttempts; n += 1) {
+      try {
+        return await attempt();
+      } catch (error) {
+        lastError = error;
+        const retryable = error instanceof PodRepoError && error.retryable;
+        if (!retryable || n === this.maxAttempts) break;
+        const delay = Math.min(this.backoffMaxMs, this.backoffBaseMs * 2 ** (n - 1));
+        const jittered = Math.round(delay * (0.8 + Math.random() * 0.4));
+        this.logger?.warn('Repository shard call failed; retrying', {
+          method,
+          attempt: n,
+          error: (error as PodRepoError).error,
+          shardId: this.shardMap.ownerOf(vshardOf(did))?.shardId ?? null,
+        });
+        await this.sleep(jittered);
+      }
+    }
+    throw lastError;
+  }
+}
+
+/** Read a response body as text, refusing more than `maxBytes`. */
+async function readBounded(response: Response, maxBytes: number): Promise<string> {
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new PodRepoError(502, 'InternalServerError', 'Repository service answer is too large');
+  }
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw new PodRepoError(502, 'InternalServerError', 'Repository service answer is too large');
+    }
+    parts.push(value);
+  }
+  return Buffer.concat(parts).toString('utf8');
+}

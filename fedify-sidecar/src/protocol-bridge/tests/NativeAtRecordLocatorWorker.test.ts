@@ -1,36 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
+import { recordingRepoWriter } from '../../at-adapter/repo/tests/recordingRepoWriter.js';
 import { DefaultAtProjectionWorker } from "../../at-adapter/projection/AtProjectionWorker.js";
 import { InMemoryAtAliasStore } from "../../at-adapter/repo/AtAliasStore.js";
 
 function createWorkerHarness() {
   const aliasStore = new InMemoryAtAliasStore();
-  const commitBuilder = {
-    buildCommit: vi.fn(async (_repoState: unknown, ops: unknown[]) => ({
-      did: "did:plc:alice",
-      rev: "2",
-      commitCid: "bafy-commit",
-      prevCommitCid: null,
-      ops,
-    })),
-  };
-  const persistenceService = {
-    persist: vi.fn().mockResolvedValue(undefined),
-  };
+  const repoWriter = recordingRepoWriter();
   const eventPublisher = {
     publish: vi.fn().mockResolvedValue(undefined),
-  };
-  const repoRegistry = {
-    getRepoState: vi.fn().mockResolvedValue({
-      did: "did:plc:alice",
-      rev: "1",
-      rootCid: "bafy-root",
-      collections: [],
-      status: "active",
-      createdAt: "2026-04-03T10:00:00.000Z",
-      updatedAt: "2026-04-03T10:00:00.000Z",
-    }),
-    register: vi.fn().mockResolvedValue(undefined),
-    update: vi.fn().mockResolvedValue(undefined),
   };
   const identityRepo = {
     getByCanonicalAccountId: vi.fn().mockResolvedValue({
@@ -67,14 +44,12 @@ function createWorkerHarness() {
   const worker = new DefaultAtProjectionWorker(
     policy as any,
     identityRepo as any,
-    repoRegistry as any,
+    repoWriter as any,
     profileSerializer as any,
     postSerializer as any,
     standardDocumentSerializer as any,
     rkeyService as any,
     aliasStore,
-    commitBuilder as any,
-    persistenceService as any,
     eventPublisher as any,
     {
       mediaResolver: {} as any,
@@ -99,21 +74,19 @@ function createWorkerHarness() {
       repostSerializer: {
         serialize: vi.fn().mockReturnValue({ $type: "app.bsky.feed.repost" }),
       },
-    } as any,
-  );
+    } as any);
 
   return {
     worker,
     aliasStore,
-    commitBuilder,
-    persistenceService,
+    repoWriter,
     rkeyService,
   };
 }
 
 describe("native AT record locator worker behavior", () => {
   it("honors explicit AT record locators for bridged post creates", async () => {
-    const { worker, aliasStore, commitBuilder, rkeyService } = createWorkerHarness();
+    const { worker, aliasStore, repoWriter, rkeyService } = createWorkerHarness();
 
     await worker.onPostCreated({
       canonicalPost: {
@@ -133,8 +106,7 @@ describe("native AT record locator worker behavior", () => {
     });
 
     expect(rkeyService.postRkey).not.toHaveBeenCalled();
-    expect(commitBuilder.buildCommit).toHaveBeenCalledWith(
-      expect.anything(),
+    expect(repoWriter.commit).toHaveBeenCalledWith(
       [
         expect.objectContaining({
           collection: "app.bsky.feed.post",
@@ -142,6 +114,7 @@ describe("native AT record locator worker behavior", () => {
           canonicalRefId: "canonical-post-1",
         }),
       ],
+      expect.anything(),
     );
     const alias = await aliasStore.getByCanonicalRefId("canonical-post-1");
     expect(alias?.rkey).toBe("fixedpost12345");
@@ -181,7 +154,7 @@ describe("native AT record locator worker behavior", () => {
   });
 
   it("rehydrates a placeholder alias from an explicit AT locator for bridged updates", async () => {
-    const { worker, aliasStore, commitBuilder } = createWorkerHarness();
+    const { worker, aliasStore, repoWriter } = createWorkerHarness();
 
     await worker.onPostUpdated({
       canonicalPost: {
@@ -200,8 +173,7 @@ describe("native AT record locator worker behavior", () => {
       emittedAt: "2026-04-03T12:05:00.000Z",
     });
 
-    expect(commitBuilder.buildCommit).toHaveBeenCalledWith(
-      expect.anything(),
+    expect(repoWriter.commit).toHaveBeenCalledWith(
       [
         expect.objectContaining({
           collection: "app.bsky.feed.post",
@@ -210,6 +182,7 @@ describe("native AT record locator worker behavior", () => {
           opType: "update",
         }),
       ],
+      expect.anything(),
     );
     const alias = await aliasStore.getByCanonicalRefId("canonical-post-1");
     expect(alias).toEqual(
@@ -223,7 +196,7 @@ describe("native AT record locator worker behavior", () => {
   });
 
   it("refreshes the stored canonical article URL on native AT article updates", async () => {
-    const { worker, aliasStore, commitBuilder } = createWorkerHarness();
+    const { worker, aliasStore, repoWriter } = createWorkerHarness();
     await aliasStore.put({
       canonicalRefId: "canonical-article-1",
       canonicalType: "article",
@@ -255,8 +228,7 @@ describe("native AT record locator worker behavior", () => {
       emittedAt: "2026-04-03T12:05:00.000Z",
     });
 
-    expect(commitBuilder.buildCommit).toHaveBeenCalledWith(
-      expect.anything(),
+    expect(repoWriter.commit).toHaveBeenCalledWith(
       [
         expect.objectContaining({
           collection: "site.standard.document",
@@ -265,13 +237,14 @@ describe("native AT record locator worker behavior", () => {
           opType: "update",
         }),
       ],
+      expect.anything(),
     );
     const alias = await aliasStore.getByCanonicalRefId("canonical-article-1");
     expect(alias?.canonicalUrl).toBe("https://example.com/articles/new");
   });
 
   it("rehydrates a placeholder teaser alias from an explicit AT locator for bridged article teaser upserts", async () => {
-    const { worker, aliasStore, commitBuilder } = createWorkerHarness();
+    const { worker, aliasStore, repoWriter } = createWorkerHarness();
 
     await worker.onPostUpdated({
       canonicalPost: {
@@ -290,8 +263,7 @@ describe("native AT record locator worker behavior", () => {
       emittedAt: "2026-04-03T12:07:00.000Z",
     });
 
-    expect(commitBuilder.buildCommit).toHaveBeenCalledWith(
-      expect.anything(),
+    expect(repoWriter.commit).toHaveBeenCalledWith(
       [
         expect.objectContaining({
           collection: "app.bsky.feed.post",
@@ -300,6 +272,7 @@ describe("native AT record locator worker behavior", () => {
           opType: "update",
         }),
       ],
+      expect.anything(),
     );
     const alias = await aliasStore.getByCanonicalRefId("canonical-article-1::teaser");
     expect(alias).toEqual(
@@ -314,7 +287,7 @@ describe("native AT record locator worker behavior", () => {
   });
 
   it("uses explicit AT locators for bridged social deletes when alias state is missing", async () => {
-    const { worker, aliasStore, commitBuilder } = createWorkerHarness();
+    const { worker, aliasStore, repoWriter } = createWorkerHarness();
 
     await worker.onLikeDeleted({
       canonicalLikeId: "canonical-like-1",
@@ -338,8 +311,7 @@ describe("native AT record locator worker behavior", () => {
       emittedAt: "2026-04-03T12:10:00.000Z",
     });
 
-    expect(commitBuilder.buildCommit).toHaveBeenCalledWith(
-      expect.anything(),
+    expect(repoWriter.commit).toHaveBeenCalledWith(
       [
         expect.objectContaining({
           collection: "app.bsky.feed.like",
@@ -351,6 +323,7 @@ describe("native AT record locator worker behavior", () => {
           }),
         }),
       ],
+      expect.anything(),
     );
     const alias = await aliasStore.getByCanonicalRefId("canonical-like-1");
     expect(alias).toEqual(
@@ -363,7 +336,7 @@ describe("native AT record locator worker behavior", () => {
   });
 
   it("uses explicit AT locators for bridged emoji reaction deletes when alias state is missing", async () => {
-    const { worker, aliasStore, commitBuilder } = createWorkerHarness();
+    const { worker, aliasStore, repoWriter } = createWorkerHarness();
 
     await worker.onEmojiReactionDeleted({
       canonicalReactionId: "canonical-emoji-reaction-1",
@@ -387,8 +360,7 @@ describe("native AT record locator worker behavior", () => {
       emittedAt: "2026-04-03T12:11:00.000Z",
     });
 
-    expect(commitBuilder.buildCommit).toHaveBeenCalledWith(
-      expect.anything(),
+    expect(repoWriter.commit).toHaveBeenCalledWith(
       [
         expect.objectContaining({
           collection: "org.activitypods.emojiReaction",
@@ -400,6 +372,7 @@ describe("native AT record locator worker behavior", () => {
           }),
         }),
       ],
+      expect.anything(),
     );
     const alias = await aliasStore.getByCanonicalRefId("canonical-emoji-reaction-1");
     expect(alias).toEqual(

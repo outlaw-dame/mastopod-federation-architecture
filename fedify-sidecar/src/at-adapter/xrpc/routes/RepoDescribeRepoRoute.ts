@@ -4,16 +4,15 @@
  * Returns basic information about a repository: DID, handle, collections
  * present, and account status.  Unauthenticated.
  *
- * This route is read-only and delegates to the existing AtprotoRepoRegistry
- * and HandleResolutionReader from Phase 4.  No new write-path dependencies.
+ * Collections are those the repository actually holds, read from its Pod
+ * repository shard. Read-only.
  *
  * Ref: https://atproto.com/lexicon/com-atproto-repo#comatprotorepoDescribeRepo
  */
 
 import { XrpcErrors } from '../middleware/XrpcErrorMapper.js';
-import type { AtprotoRepoRegistry } from '../../../atproto/repo/AtprotoRepoRegistry.js';
+import type { PodRepoClient } from '../../repo/PodRepoClient.js';
 import type { HandleResolutionReader } from '../../identity/HandleResolutionReader.js';
-import { SUPPORTED_COLLECTIONS } from '../../writes/AtWriteTypes.js';
 import type { IdentityBindingRepository } from '../../../core-domain/identity/IdentityBindingRepository.js';
 import { isExternalAtprotoBinding } from '../../identity/ExternalAccountMode.js';
 
@@ -32,7 +31,7 @@ export interface RepoDescribeRepoResponse {
 
 export class RepoDescribeRepoRoute {
   constructor(
-    private readonly repoRegistry: AtprotoRepoRegistry,
+    private readonly podRepo: PodRepoClient,
     private readonly handleResolver: HandleResolutionReader,
     private readonly identityRepo?: IdentityBindingRepository
   ) {}
@@ -50,9 +49,6 @@ export class RepoDescribeRepoRoute {
       throw XrpcErrors.repoNotFound(repo.trim());
     }
 
-    // Look up current repo state
-    const repoState = await this.repoRegistry.getRepoState(resolved.did);
-
     // Optionally enrich with identity binding data when repository wiring provides it.
     const binding = this.identityRepo
       ? await this.identityRepo.getByAtprotoDid(resolved.did)
@@ -65,33 +61,15 @@ export class RepoDescribeRepoRoute {
       throw XrpcErrors.repoNotFound(resolved.did);
     }
 
+    // The repository itself (RepoNotFound from the shard when there is none).
+    const description = await this.podRepo.describeRepo(resolved.did);
+
     const resolvedHandle = resolved.handle ?? binding?.atprotoHandle ?? '';
     const handleIsCorrect = resolvedHandle
       ? (await this.handleResolver.resolveHandle(resolvedHandle)) === resolved.did
       : false;
 
-    // Collections present are those in repository state; normalize object and
-    // string forms, then fall back to supported defaults when empty.
-    const knownCollections = Array.isArray(repoState?.collections)
-      ? repoState.collections
-          .map((collection: unknown) => {
-            if (typeof collection === 'string') return collection;
-            if (
-              collection &&
-              typeof collection === 'object' &&
-              'nsid' in collection &&
-              typeof (collection as { nsid: unknown }).nsid === 'string'
-            ) {
-              return (collection as { nsid: string }).nsid;
-            }
-            return null;
-          })
-          .filter((collection): collection is string => Boolean(collection))
-      : [];
-
-    const collections = knownCollections.length > 0
-      ? [...new Set(knownCollections)]
-      : [...SUPPORTED_COLLECTIONS];
+    const collections = [...new Set(description.collections)];
 
     // Build a compatibility DID document with optional PDS endpoint and handle alias.
     const didDoc: Record<string, unknown> = {

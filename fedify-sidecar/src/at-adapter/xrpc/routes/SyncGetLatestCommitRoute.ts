@@ -1,16 +1,16 @@
 /**
  * V6.5 Phase 4: com.atproto.sync.getLatestCommit
  *
- * Returns the current commit CID and revision for a hosted repo.
- * Includes the Atproto-Repo-Rev header as a synchronisation hint.
+ * Returns the current commit CID and revision for a hosted repo, read from the
+ * repository's head on its Pod repository shard. Includes the Atproto-Repo-Rev
+ * header as a synchronisation hint.
  *
  * Ref: https://atproto.com/lexicon/com-atproto-sync#comatprotosyncgetlatestcommit
  */
 
-import { AtprotoRepoRegistry } from '../../../atproto/repo/AtprotoRepoRegistry.js';
+import type { PodRepoClient } from '../../repo/PodRepoClient.js';
 import { HandleResolutionReader, isValidDid } from '../../identity/HandleResolutionReader.js';
 import { XrpcErrors } from '../middleware/XrpcErrorMapper.js';
-import { RepoRevLookup, withRepoRevHeader } from '../middleware/AtRepoRevHeader.js';
 import type { IdentityBindingRepository } from '../../../core-domain/identity/IdentityBindingRepository.js';
 import { isExternalAtprotoBinding } from '../../identity/ExternalAccountMode.js';
 
@@ -26,9 +26,8 @@ export interface SyncGetLatestCommitResult {
 
 export class SyncGetLatestCommitRoute {
   constructor(
-    private readonly repoRegistry: AtprotoRepoRegistry,
+    private readonly podRepo: PodRepoClient,
     private readonly handleResolver: HandleResolutionReader,
-    private readonly revLookup: RepoRevLookup,
     private readonly identityRepo?: IdentityBindingRepository
   ) {}
 
@@ -59,18 +58,12 @@ export class SyncGetLatestCommitRoute {
       throw XrpcErrors.repoNotFound(resolved.did);
     }
 
-    // 3. Load state.
-    const state = await this.repoRegistry.getByDid(resolved.did);
-    if (!state || !state.rootCid || !state.rev) {
-      throw XrpcErrors.repoNotFound(resolved.did);
-    }
-
-    // 4. Build response with rev header.
-    const headers = await withRepoRevHeader(resolved.did, this.revLookup);
+    // 3. Read the head (RepoNotFound from the shard when there is no repository).
+    const head = await this.podRepo.getHead(resolved.did);
 
     return {
-      headers,
-      body: { cid: state.rootCid, rev: state.rev }
+      headers: { 'Atproto-Repo-Rev': head.rev },
+      body: { cid: head.cid, rev: head.rev }
     };
   }
 }

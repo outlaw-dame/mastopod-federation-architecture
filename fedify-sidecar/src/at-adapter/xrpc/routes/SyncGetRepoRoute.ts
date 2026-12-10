@@ -1,36 +1,39 @@
 /**
- * V6.5 Phase 4: com.atproto.sync.getRepo
+ * com.atproto.sync.getRepo
  *
- * Returns the full CAR export of a hosted AT repository.
+ * Streams the CAR export of a hosted AT repository from its Pod repository
+ * shard: the signed head commit as the root, then MST nodes and records. With
+ * `since` (a revision), only the blocks written after that revision.
  *
  * Security:
- *   - DID is validated before any storage access.
- *   - Only active repos are served; deactivated/taken-down repos return 400.
- *   - Local repos explicitly reject the "since" parameter until incremental
- *     CAR export is implemented.
- *   - External repos proxy the request upstream and preserve an allowlisted
- *     set of response headers.
+ *   - DID and `since` are validated before any request to the shard.
+ *   - Nothing is buffered here: the shard's stream is piped through, so memory
+ *     stays bounded whatever the repository size, and a client that goes away
+ *     stops the export on the shard.
+ *   - A binding that points at an outside PDS answers RepoNotFound.
  *
  * Ref: https://atproto.com/lexicon/com-atproto-sync#comatprotosyncgetrepo
  */
 
-import { AtCarExporter } from '../../repo/AtCarExporter.js';
+import type { Readable } from 'node:stream';
+import type { PodRepoClient } from '../../repo/PodRepoClient.js';
 import { HandleResolutionReader, isValidDid } from '../../identity/HandleResolutionReader.js';
-import { AtprotoRepoRegistry } from '../../../atproto/repo/AtprotoRepoRegistry.js';
 import { XrpcErrors } from '../middleware/XrpcErrorMapper.js';
 import type { IdentityBindingRepository } from '../../../core-domain/identity/IdentityBindingRepository.js';
 import { isExternalAtprotoBinding } from '../../identity/ExternalAccountMode.js';
 
+/** A revision: a TID (13 characters of sortable base32). */
+const TID_RE = /^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$/;
+
 export interface SyncGetRepoRouteDeps {
-  carExporter: AtCarExporter;
+  podRepo: PodRepoClient;
   handleResolutionReader: HandleResolutionReader;
-  repoRegistry: AtprotoRepoRegistry;
   identityRepo?: IdentityBindingRepository;
 }
 
 export interface SyncGetRepoResult {
   headers: Record<string, string>;
-  body: Uint8Array;
+  body: Readable;
 }
 
 export class SyncGetRepoRoute {
@@ -44,6 +47,10 @@ export class SyncGetRepoRoute {
     const trimmedDid = did.trim();
     if (!isValidDid(trimmedDid)) {
       throw XrpcErrors.invalidDid(trimmedDid);
+    }
+    const trimmedSince = since?.trim() || undefined;
+    if (trimmedSince !== undefined && !TID_RE.test(trimmedSince)) {
+      throw XrpcErrors.invalidRequest('since must be a repository revision (TID)');
     }
 
     // 2. Resolve the DID.
@@ -63,26 +70,16 @@ export class SyncGetRepoRoute {
       throw XrpcErrors.repoNotFound(resolved.did);
     }
 
-    // 4. "since" is not supported for local repos in this version.
-    if (since !== undefined && since !== '') {
-      throw XrpcErrors.invalidRequest(
-        'Partial CAR export via "since" is not supported in this version. ' +
-        'Fetch the full repo and use getLatestCommit to detect staleness.'
-      );
-    }
-
-    // 5. Check repo status — only serve active repos.
-    const repoState = await this.deps.repoRegistry.getByDid(resolved.did);
-    if (!repoState) {
-      throw XrpcErrors.repoNotFound(resolved.did);
-    }
-
-    // 6. Export CAR.
-    const carBytes = await this.deps.carExporter.exportRepo(resolved.did);
+    // 3. Stream the CAR from the owning shard (RepoNotFound when there is none).
+    const car = await this.deps.podRepo.getRepo(resolved.did, trimmedSince ? { since: trimmedSince } : {});
 
     return {
-      headers: { 'Content-Type': 'application/vnd.ipld.car' },
-      body: carBytes
+      headers: {
+        'Content-Type': 'application/vnd.ipld.car',
+        'Atproto-Repo-Rev': car.rev,
+        'Cache-Control': 'no-store',
+      },
+      body: car.body
     };
   }
 }

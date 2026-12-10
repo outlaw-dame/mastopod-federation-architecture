@@ -18,8 +18,7 @@ import type { HandleResolutionReader } from '../identity/HandleResolutionReader.
 import { isExternalAtprotoBinding } from '../identity/ExternalAccountMode.js';
 import type { AtWriteGateway } from '../writes/AtWriteTypes.js';
 import type { AtRecordReader } from '../repo/AtRecordReader.js';
-import type { AtCarExporter } from '../repo/AtCarExporter.js';
-import type { AtprotoRepoRegistry } from '../../atproto/repo/AtprotoRepoRegistry.js';
+import type { PodRepoClient } from '../repo/PodRepoClient.js';
 import type { RepoRevLookup } from '../xrpc/middleware/AtRepoRevHeader.js';
 import type { AtBlobLifecycle } from '../blob/AtBlobLifecycle.js';
 import { XrpcError } from '../xrpc/middleware/XrpcErrorMapper.js';
@@ -86,11 +85,12 @@ function writeGateway() {
 }
 
 /** Local stores that would answer if the external check were skipped. */
-function repoRegistry() {
+function podRepo() {
   return {
-    getByDid: vi.fn().mockResolvedValue({ did: DID, rootCid: 'bafyroot', rev: '3', collections: [] }),
-    getRepoState: vi.fn().mockResolvedValue({ did: DID, collections: [] }),
-  } as unknown as AtprotoRepoRegistry;
+    getHead: vi.fn().mockResolvedValue({ did: DID, cid: 'bafyroot', dataCid: 'bafydata', rev: '3' }),
+    describeRepo: vi.fn().mockResolvedValue({ did: DID, rev: '3', collections: [] }),
+    getRepo: vi.fn(),
+  } as unknown as PodRepoClient & Record<string, ReturnType<typeof vi.fn>>;
 }
 
 const revLookup: RepoRevLookup = { getCurrentRev: vi.fn().mockResolvedValue('3') };
@@ -208,25 +208,28 @@ describe('reads for a still-external binding answer as a repo not hosted here', 
   });
 
   it('describeRepo', async () => {
-    const route = new RepoDescribeRepoRoute(repoRegistry(), handleResolver(), identityRepo());
+    const repo = podRepo();
+    const route = new RepoDescribeRepoRoute(repo, handleResolver(), identityRepo());
     await expectXrpcError(route.handle(DID), 404, 'RepoNotFound');
+    expect(repo.describeRepo).not.toHaveBeenCalled();
   });
 
   it('sync.getRepo', async () => {
-    const exportRepo = vi.fn();
+    const repo = podRepo();
     const route = new SyncGetRepoRoute({
-      carExporter: { exportRepo } as unknown as AtCarExporter,
+      podRepo: repo,
       handleResolutionReader: handleResolver(),
-      repoRegistry: repoRegistry(),
       identityRepo: identityRepo(),
     });
     await expectXrpcError(route.handle(DID), 404, 'RepoNotFound');
-    expect(exportRepo).not.toHaveBeenCalled();
+    expect(repo.getRepo).not.toHaveBeenCalled();
   });
 
   it('sync.getLatestCommit', async () => {
-    const route = new SyncGetLatestCommitRoute(repoRegistry(), handleResolver(), revLookup, identityRepo());
+    const repo = podRepo();
+    const route = new SyncGetLatestCommitRoute(repo, handleResolver(), identityRepo());
     await expectXrpcError(route.handle(DID), 404, 'RepoNotFound');
+    expect(repo.getHead).not.toHaveBeenCalled();
   });
 });
 
@@ -235,11 +238,10 @@ describe('the XRPC server takes no external gateways', () => {
     expect(
       () =>
         new DefaultAtXrpcServer({
+          podRepo: podRepo(),
           recordReader: recordReader(),
-          carExporter: {} as AtCarExporter,
           handleResolutionReader: handleResolver(),
           firehoseSubscriptions: {} as never,
-          repoRegistry: repoRegistry(),
           identityRepo: identityRepo(),
         })
     ).not.toThrow();
