@@ -28,21 +28,14 @@ const mockIdentityRepo = {
   getByCanonicalAccountId: vi.fn(),
 };
 
-const mockRepoRegistry = {
-  getRepoState: vi.fn(),
+const mockRepoWriter = {
+  commit: vi.fn(),
+  recordExists: vi.fn().mockResolvedValue(false),
 };
 
 const mockRkeyService = {
   postRkey: vi.fn(() => 'mockrkey'),
   profileRkey: vi.fn(() => 'self'),
-};
-
-const mockCommitBuilder = {
-  buildCommit: vi.fn(),
-};
-
-const mockPersistenceService = {
-  persist: vi.fn(),
 };
 
 const mockEventPublisher = {
@@ -90,14 +83,12 @@ describe('Phase 5 Acceptance Tests', () => {
     worker = new DefaultAtProjectionWorker(
       policy,
       mockIdentityRepo as any,
-      mockRepoRegistry as any,
+      mockRepoWriter as any,
       {} as any, // profileSerializer
       postSerializer,
       new DefaultStandardDocumentRecordSerializer(),
       mockRkeyService as any,
       aliasStore,
-      mockCommitBuilder as any,
-      mockPersistenceService as any,
       mockEventPublisher as any,
       {
         mediaResolver: mockMediaResolver,
@@ -126,8 +117,7 @@ describe('Phase 5 Acceptance Tests', () => {
       status: 'active',
       atprotoDid: 'did:plc:target'
     });
-    mockRepoRegistry.getRepoState.mockResolvedValue({ did: 'did:plc:follower', rev: '1' });
-    mockCommitBuilder.buildCommit.mockResolvedValue({ commitCid: 'c1' });
+    mockRepoWriter.commit.mockResolvedValue({ commitCid: 'c1' });
 
     await worker.onFollowCreated({
       follow: { id: 'f1', followerId: 'follower-1', followedId: 'target-1', createdAt: '2023-01-01T00:00:00Z' },
@@ -164,7 +154,6 @@ describe('Phase 5 Acceptance Tests', () => {
       status: 'active',
       atprotoDid: 'did:plc:follower'
     });
-    mockRepoRegistry.getRepoState.mockResolvedValue({ did: 'did:plc:follower', rev: '1' });
 
     await worker.onFollowDeleted({
       canonicalFollowId: 'f1',
@@ -190,7 +179,6 @@ describe('Phase 5 Acceptance Tests', () => {
       status: 'active',
       atprotoDid: 'did:plc:actor'
     });
-    mockRepoRegistry.getRepoState.mockResolvedValue({ did: 'did:plc:actor', rev: '1' });
 
     await aliasStore.put({
       canonicalRefId: 'p1',
@@ -226,7 +214,6 @@ describe('Phase 5 Acceptance Tests', () => {
       status: 'active',
       atprotoDid: 'did:plc:actor'
     });
-    mockRepoRegistry.getRepoState.mockResolvedValue({ did: 'did:plc:actor', rev: '1' });
     
     mockMediaResolver.resolveMedia.mockResolvedValue({
       mimeType: 'image/jpeg',
@@ -266,7 +253,6 @@ describe('Phase 5 Acceptance Tests', () => {
       status: 'active',
       atprotoDid: 'did:plc:actor'
     });
-    mockRepoRegistry.getRepoState.mockResolvedValue({ did: 'did:plc:actor', rev: '1' });
 
     // Root post
     await aliasStore.put({

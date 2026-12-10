@@ -5,6 +5,15 @@
  * assigns global monotonic sequence numbers, encodes them, and fans them out
  * to connected WebSocket subscribers via the subscription manager.
  *
+ * Local #commit frames are OFF until Phase 3 (plan v2 §2.5). A spec-shaped
+ * #commit needs the commit's blocks, `since` and `prevData`; the Pod
+ * repository shard writes exactly those into its per-Pod outbox in the
+ * commit's own transaction, and Phase 3 drains that outbox into a durable
+ * sequencer. Until then publishCommit drops local commits: no #commit frame
+ * reaches subscribers or relays, so nothing advertises commits whose blocks
+ * the firehose cannot carry. Phase 3 replaces this seam with a commit-frame
+ * source backed by the sequencer (see CommitFrameSource).
+ *
  * Ordering guarantee:
  *   - Sequence numbers are adapter-wide and monotonically increasing.
  *   - Per-DID ordering is preserved via a per-DID serialisation queue.
@@ -34,7 +43,15 @@ import {
 } from './AtFirehoseEventEncoder.js';
 import { AtFirehoseCursorStore } from './AtFirehoseCursorStore.js';
 import { AtFirehoseSubscriptionManager } from './AtFirehoseSubscriptionManager.js';
-import { AtRepoDiffBuilder } from '../repo/AtRepoDiffBuilder.js';
+
+/**
+ * Phase 3 seam: where #commit frames will come from (the shard outbox drained
+ * into the sequencer). Not implemented yet; with no source, local commits are
+ * not published as frames.
+ */
+export interface CommitFrameSource {
+  frameFor(evt: AtCommitV1): Promise<Omit<CommitFirehoseEvent, 'seq' | 'time' | '$type'> | null>;
+}
 
 // ---------------------------------------------------------------------------
 // Retry helper
@@ -90,7 +107,7 @@ export class DefaultAtFirehosePublisher implements AtFirehosePublisher {
     private readonly encoder: AtFirehoseEventEncoder,
     private readonly cursorStore: AtFirehoseCursorStore,
     private readonly subscriptionManager: AtFirehoseSubscriptionManager,
-    private readonly diffBuilder: AtRepoDiffBuilder
+    private readonly commitFrames: CommitFrameSource | null = null
   ) {}
 
   // ---------------------------------------------------------------------------
@@ -98,6 +115,8 @@ export class DefaultAtFirehosePublisher implements AtFirehosePublisher {
   // ---------------------------------------------------------------------------
 
   async publishCommit(evt: AtCommitV1): Promise<void> {
+    // Local #commit emission stays off until Phase 3 (see the module comment).
+    if (!this.commitFrames) return;
     await this.ensureSeqCounterInitialised();
 
     // Serialise per DID to preserve per-account ordering.
@@ -149,24 +168,16 @@ export class DefaultAtFirehosePublisher implements AtFirehosePublisher {
   // ---------------------------------------------------------------------------
 
   private async _doPublishCommit(evt: AtCommitV1): Promise<void> {
+    const frame = await this.commitFrames?.frameFor(evt);
+    if (!frame) return;
     const seq = this._nextSeq();
     const time = new Date().toISOString();
 
-    const diff = await this.diffBuilder.buildFromCommit(evt);
-
     const firehoseEvent: CommitFirehoseEvent = {
+      ...frame,
       $type: '#commit',
       seq,
       time,
-      repo: evt.did,
-      rev: evt.rev,
-      since: null,
-      commit: diff.commitCid,
-      tooBig: false,
-      blocks: diff.carSlice,
-      ops: diff.ops,
-      blobs: [],
-      prevData: diff.prevData
     };
 
     const encoded = this.encoder.encodeCommit(firehoseEvent);

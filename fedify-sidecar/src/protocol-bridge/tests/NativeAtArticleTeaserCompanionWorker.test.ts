@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { recordingRepoWriter } from '../../at-adapter/repo/tests/recordingRepoWriter.js';
 import { DefaultAtProjectionPolicy } from "../../at-adapter/projection/AtProjectionPolicy.js";
 import { DefaultAtProjectionWorker } from "../../at-adapter/projection/AtProjectionWorker.js";
 import { InMemoryAtAliasStore } from "../../at-adapter/repo/AtAliasStore.js";
@@ -14,22 +15,7 @@ describe("native AT article teaser companion worker", () => {
         status: "active",
       }),
     };
-    const repoRegistry = {
-      getRepoState: vi.fn().mockResolvedValue({
-        did: "did:plc:alice",
-        rev: "1",
-      }),
-      update: vi.fn().mockResolvedValue(undefined),
-    };
-    const commitBuilder = {
-      buildCommit: vi.fn().mockResolvedValue({
-        rev: "2",
-        commitCid: "bafy-article-teaser-create",
-      }),
-    };
-    const persistenceService = {
-      persist: vi.fn().mockResolvedValue(undefined),
-    };
+    const repoWriter = recordingRepoWriter();
     const eventPublisher = {
       publish: vi.fn().mockResolvedValue(undefined),
     };
@@ -37,7 +23,7 @@ describe("native AT article teaser companion worker", () => {
     const worker = new DefaultAtProjectionWorker(
       new DefaultAtProjectionPolicy(),
       identityRepo as any,
-      repoRegistry as any,
+      repoWriter as any,
       {} as any,
       {} as any,
       {
@@ -55,8 +41,6 @@ describe("native AT article teaser companion worker", () => {
         profileRkey: vi.fn(),
       } as any,
       aliasStore,
-      commitBuilder as any,
-      persistenceService as any,
       eventPublisher as any,
       {
         mediaResolver: {} as any,
@@ -70,8 +54,7 @@ describe("native AT article teaser companion worker", () => {
         followSerializer: {} as any,
         likeSerializer: {} as any,
         repostSerializer: {} as any,
-      },
-    );
+      });
 
     await worker.onPostCreated({
       canonicalPost: {
@@ -90,8 +73,7 @@ describe("native AT article teaser companion worker", () => {
       emittedAt: "2026-04-03T17:00:00.000Z",
     });
 
-    expect(commitBuilder.buildCommit).toHaveBeenCalledWith(
-      expect.anything(),
+    expect(repoWriter.commit).toHaveBeenCalledWith(
       expect.arrayContaining([
         expect.objectContaining({
           collection: "site.standard.document",
@@ -113,6 +95,7 @@ describe("native AT article teaser companion worker", () => {
           }),
         }),
       ]),
+      expect.anything(),
     );
     expect(eventPublisher.publish).toHaveBeenCalledTimes(2);
     await expect(aliasStore.getByCanonicalRefId("local-article-1::teaser")).resolves.toEqual(
@@ -144,22 +127,7 @@ describe("native AT article teaser companion worker", () => {
         status: "active",
       }),
     };
-    const repoRegistry = {
-      getRepoState: vi.fn().mockResolvedValue({
-        did: "did:plc:alice",
-        rev: "2",
-      }),
-      update: vi.fn().mockResolvedValue(undefined),
-    };
-    const commitBuilder = {
-      buildCommit: vi.fn().mockResolvedValue({
-        rev: "3",
-        commitCid: "bafy-article-teaser-update",
-      }),
-    };
-    const persistenceService = {
-      persist: vi.fn().mockResolvedValue(undefined),
-    };
+    const repoWriter = recordingRepoWriter();
     const eventPublisher = {
       publish: vi.fn().mockResolvedValue(undefined),
     };
@@ -167,7 +135,7 @@ describe("native AT article teaser companion worker", () => {
     const worker = new DefaultAtProjectionWorker(
       new DefaultAtProjectionPolicy(),
       identityRepo as any,
-      repoRegistry as any,
+      repoWriter as any,
       {} as any,
       {} as any,
       {
@@ -185,8 +153,6 @@ describe("native AT article teaser companion worker", () => {
         profileRkey: vi.fn(),
       } as any,
       aliasStore,
-      commitBuilder as any,
-      persistenceService as any,
       eventPublisher as any,
       {
         mediaResolver: {} as any,
@@ -200,8 +166,7 @@ describe("native AT article teaser companion worker", () => {
         followSerializer: {} as any,
         likeSerializer: {} as any,
         repostSerializer: {} as any,
-      },
-    );
+      });
 
     await worker.onPostUpdated({
       canonicalPost: {
@@ -220,8 +185,7 @@ describe("native AT article teaser companion worker", () => {
       emittedAt: "2026-04-03T18:00:00.000Z",
     });
 
-    expect(commitBuilder.buildCommit).toHaveBeenLastCalledWith(
-      expect.anything(),
+    expect(repoWriter.commit).toHaveBeenLastCalledWith(
       expect.arrayContaining([
         expect.objectContaining({
           collection: "site.standard.document",
@@ -233,6 +197,7 @@ describe("native AT article teaser companion worker", () => {
           opType: "update",
         }),
       ]),
+      expect.anything(),
     );
 
     await worker.onPostDeleted({
@@ -247,8 +212,7 @@ describe("native AT article teaser companion worker", () => {
       emittedAt: "2026-04-03T18:30:00.000Z",
     });
 
-    expect(commitBuilder.buildCommit).toHaveBeenLastCalledWith(
-      expect.anything(),
+    expect(repoWriter.commit).toHaveBeenLastCalledWith(
       expect.arrayContaining([
         expect.objectContaining({
           collection: "site.standard.document",
@@ -260,6 +224,7 @@ describe("native AT article teaser companion worker", () => {
           opType: "delete",
         }),
       ]),
+      expect.anything(),
     );
 
     await expect(aliasStore.getByCanonicalRefId("local-article-1")).resolves.toEqual(

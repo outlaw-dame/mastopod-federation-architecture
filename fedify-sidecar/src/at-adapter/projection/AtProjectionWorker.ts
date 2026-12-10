@@ -13,8 +13,7 @@ import {
   DefaultArticleTeaserRecordSerializer,
 } from './serializers/ArticleTeaserRecordSerializer.js';
 import { AtRecordRefResolver } from '../repo/AtRecordRefResolver.js';
-import { AtCommitBuilder } from '../repo/AtCommitBuilder.js';
-import { AtCommitPersistenceService } from '../repo/AtCommitPersistenceService.js';
+import type { AtRepoCommitWriter } from '../repo/AtRepoCommitService.js';
 import { AtRkeyService } from '../repo/AtRkeyService.js';
 import { AtAliasStore, type AtAliasRecord } from '../repo/AtAliasStore.js';
 import {
@@ -24,7 +23,6 @@ import {
   AtRepoOpV1,
 } from '../events/AtRepoEvents.js';
 import { IdentityBindingRepository } from '../../core-domain/identity/IdentityBindingRepository.js';
-import { AtprotoRepoRegistry } from '../../atproto/repo/AtprotoRepoRegistry.js';
 import { EventPublisher } from '../../core-domain/events/CoreIdentityEvents.js';
 import {
   ACTIVITYPODS_EMOJI_REACTION_COLLECTION,
@@ -120,14 +118,13 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
   constructor(
     private readonly policy: AtProjectionPolicy,
     private readonly identityRepo: IdentityBindingRepository,
-    private readonly repoRegistry: AtprotoRepoRegistry,
+    /** Commits to the account's real repository (its Pod repository shard). */
+    private readonly repoWriter: AtRepoCommitWriter,
     private readonly profileSerializer: ProfileRecordSerializer,
     private readonly postSerializer: PostRecordSerializer,
     private readonly standardDocumentSerializer: StandardDocumentRecordSerializer,
     private readonly rkeyService: AtRkeyService,
     private readonly aliasStore: AtAliasStore,
-    private readonly commitBuilder: AtCommitBuilder,
-    private readonly persistenceService: AtCommitPersistenceService,
     private readonly eventPublisher: EventPublisher,
     private readonly deps: {
       mediaResolver: ProfileMediaResolver;
@@ -157,65 +154,47 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
   private readonly blockSerializer: BlockRecordSerializer;
   private readonly listBlockSerializer = new DefaultListBlockRecordSerializer();
 
-  private async getOrCreateRepoState(did: string): Promise<any | null> {
-    const existing = await this.repoRegistry.getRepoState(did);
-    if (existing) return existing;
-
-    const now = new Date().toISOString();
-    const bootstrapState: any = {
-      did,
-      rootCid: null,
-      rev: '0',
-      collections: [],
-      status: 'active',
-      createdAt: now,
-      updatedAt: now,
-    };
-
-    try {
-      await this.repoRegistry.register(bootstrapState);
-    } catch {
-      // Another request may have raced us; fall through and read current state.
+  /**
+   * Commit one event's ops to the account's repository (one applyWrites), with the blob side around it.
+   *
+   * Blobs first: a record that references a blob this account does not hold, or with the wrong type or size, is
+   * refused before anything is written (as the reference PDS does). New blobs are linked before the commit; blobs that
+   * updated or deleted records stop using are released only after it landed, so a failed commit never leaves a stored
+   * record pointing at deleted bytes.
+   *
+   * The idempotency key is derived from the event (its kind, account, time and the ops' paths), so a redelivered
+   * event is answered from the shard's receipt of the first delivery instead of being committed twice.
+   */
+  private async commitOps(kind: string, emittedAt: string, requested: AtRepoOpV1[]): Promise<void> {
+    if (requested.length === 0) return;
+    // Fail closed before a blob is linked or anything is committed.
+    await this.repoWriter.assertReady?.();
+    // A delete of a record the repository never got (its alias was written, its first commit failed) has nothing to
+    // delete: the caller clears the alias, and the shard is not asked for a delete it would refuse.
+    const ops: AtRepoOpV1[] = [];
+    for (const op of requested) {
+      if (op.opType === 'delete' && !(await this.repoWriter.recordExists(op.did, op.collection, op.rkey))) continue;
+      ops.push(op);
     }
-
-    return this.repoRegistry.getRepoState(did);
-  }
-
-  private async persistAndUpdateRepoState(repoState: any, commitResult: any): Promise<void> {
-    // Blob side of the commit first: a record that references a blob this
-    // account does not hold, or with the wrong type or size, is refused before
-    // anything is written (as the reference PDS does). New blobs are linked
-    // before the commit is saved; blobs that updated or deleted records stop
-    // using are released only after it is saved, so a failed save never
-    // leaves a stored record pointing at deleted bytes.
+    if (ops.length === 0) return;
+    const did = ops[0]!.did;
     const lifecycle = this.deps.blobLifecycle;
-    const blobPlan = lifecycle && Array.isArray(commitResult?.ops)
+    const blobPlan = lifecycle
       ? await lifecycle.prepareWrites(
-          commitResult.did,
-          commitResult.ops.map((op: any) => ({
+          did,
+          ops.map((op) => ({
             action: op.opType,
-            uri: `at://${commitResult.did}/${op.collection}/${op.rkey}`,
+            uri: `at://${did}/${op.collection}/${op.rkey}`,
             collection: op.collection,
-            ...(op.record !== undefined && op.record !== null ? { record: op.record } : {}),
+            ...(op.record !== undefined && op.record !== null ? { record: op.record as Record<string, unknown> } : {}),
           }))
         )
       : null;
     if (lifecycle && blobPlan) await lifecycle.linkWrites(blobPlan);
 
-    await this.persistenceService.persist(commitResult);
-
-    const updatedState: any = {
-      ...repoState,
-      rev: commitResult.rev,
-      rootCid: commitResult.commitCid,
-      updatedAt: new Date().toISOString(),
-    };
-
-    try {
-      await this.repoRegistry.update(updatedState);
-    } catch {
-      // Repo may have been removed/recreated concurrently; best-effort update only.
-    }
+    const result = await this.repoWriter.commit(ops, {
+      idempotencyKey: projectionIdempotencyKey(kind, emittedAt, ops),
+    });
 
     if (lifecycle && blobPlan) {
       try {
@@ -224,12 +203,22 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
         // The commit is saved; failing here only keeps bytes longer than
         // needed. Do not fail (and so retry) a projection that already landed.
         console.warn('[AtProjectionWorker] releasing unreferenced blobs failed', {
-          did: commitResult.did,
-          rev: commitResult.rev,
+          did,
+          rev: result.rev,
           error: error instanceof Error ? error.message : String(error),
         });
       }
     }
+  }
+
+  /**
+   * The record key for a create: the one a pending (not yet deleted) alias of the same canonical record already
+   * holds, so a redelivered create writes the same path (and so the same request) as the first delivery.
+   */
+  private async createRkey(canonicalRefId: string, collection: string, fallback: () => string): Promise<string> {
+    const alias = await this.aliasStore.getByCanonicalRefId(canonicalRefId);
+    if (alias && !alias.deletedAt && alias.collection === collection) return alias.rkey;
+    return fallback();
   }
 
   async onProfileUpserted(event: CoreProfileUpsertedV1): Promise<void> {
@@ -239,8 +228,6 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     const decision = this.policy.canProjectProfile(event.profile, binding);
     if (!decision.allowed) return;
 
-    const repoState = await this.getOrCreateRepoState(binding.atprotoDid!);
-    if (!repoState) return;
 
     const serializedRecord = await this.profileSerializer.serialize(event.profile, binding, this.deps.mediaResolver);
     const record = event.nativeRecord && this.isNativeRecordForCollection(event.nativeRecord, 'app.bsky.actor.profile')
@@ -253,7 +240,8 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     const collection = 'app.bsky.actor.profile';
 
     const existingAlias = await this.aliasStore.getByCanonicalRefId(event.profile.id);
-    const opType = existingAlias ? 'update' : 'create';
+    // The repository, not the alias store, says whether the profile record exists (the alias may predate it).
+    const opType = await this.repoWriter.recordExists(binding.atprotoDid!, collection, rkey) ? 'update' : 'create';
 
     const op: AtRepoOpV1 = {
       did: binding.atprotoDid!,
@@ -270,7 +258,7 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
 
     await this.eventPublisher.publish('at.repo.op.v1', op as any);
 
-    const commitResult = await this.commitBuilder.buildCommit(repoState, [op]);
+    const pendingOps: AtRepoOpV1[] = [op];
 
     const now = new Date().toISOString();
     await this.aliasStore.put({
@@ -287,7 +275,7 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
       deletedAt: null,
     });
 
-    await this.persistAndUpdateRepoState(repoState, commitResult);
+    await this.commitOps('onProfileUpserted', event.emittedAt, pendingOps);
   }
 
   async onPostCreated(event: CorePostCreatedV1): Promise<void> {
@@ -297,8 +285,6 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     const decision = this.policy.canProjectPost(event.canonicalPost, binding);
     if (!decision.allowed) return;
 
-    const repoState = await this.getOrCreateRepoState(binding.atprotoDid!);
-    if (!repoState) return;
 
     const isArticle = event.canonicalPost.kind === 'article';
     const collection = isArticle ? 'site.standard.document' : 'app.bsky.feed.post';
@@ -308,7 +294,7 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
         ? await this.standardDocumentSerializer.serialize(event.canonicalPost, binding)
         : await this.postSerializer.serialize(event.canonicalPost, binding, this.deps);
     const rkey = this.getRequestedRkey(event.atRecord, collection)
-      ?? this.rkeyService.postRkey(event.canonicalPost.publishedAt);
+      ?? await this.createRkey(event.canonicalPost.id, collection, () => this.rkeyService.postRkey(event.canonicalPost.publishedAt));
 
     const op: AtRepoOpV1 = {
       did: binding.atprotoDid!,
@@ -347,7 +333,7 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
       await this.eventPublisher.publish('at.repo.op.v1', pendingOp as any);
     }
 
-    const commitResult = await this.commitBuilder.buildCommit(repoState, ops);
+    const pendingOps: AtRepoOpV1[] = ops;
     
     // Save alias before persist so it has the right URI
     await this.aliasStore.put({
@@ -377,7 +363,7 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
       });
     }
 
-    await this.persistAndUpdateRepoState(repoState, commitResult);
+    await this.commitOps('onPostCreated', event.emittedAt, pendingOps);
   }
 
   async onPostUpdated(event: CorePostUpdatedV1): Promise<void> {
@@ -387,8 +373,6 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     const decision = this.policy.canProjectPost(event.canonicalPost, binding);
     if (!decision.allowed) return;
 
-    const repoState = await this.getOrCreateRepoState(binding.atprotoDid!);
-    if (!repoState) return;
 
     const alias = await this.ensureAliasForLocator(
       event.canonicalPost.id,
@@ -447,7 +431,7 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
       await this.eventPublisher.publish('at.repo.op.v1', pendingOp as any);
     }
 
-    const commitResult = await this.commitBuilder.buildCommit(repoState, ops);
+    const pendingOps: AtRepoOpV1[] = ops;
     await this.aliasStore.put({
       ...alias,
       canonicalUrl: event.canonicalPost.canonicalUrl
@@ -461,15 +445,13 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
         updatedAt: new Date().toISOString(),
       });
     }
-    await this.persistAndUpdateRepoState(repoState, commitResult);
+    await this.commitOps('onPostUpdated', event.emittedAt, pendingOps);
   }
 
   async onPostDeleted(event: CorePostDeletedV1): Promise<void> {
     const binding = await this.identityRepo.getByCanonicalAccountId(event.canonicalAuthorId);
     if (!binding) return;
 
-    const repoState = await this.getOrCreateRepoState(binding.atprotoDid!);
-    if (!repoState) return;
 
     const alias = await this.ensureAliasForLocator(
       event.canonicalPostId,
@@ -520,8 +502,8 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
       await this.eventPublisher.publish('at.repo.op.v1', pendingOp as any);
     }
 
-    const commitResult = await this.commitBuilder.buildCommit(repoState, ops);
-    await this.persistAndUpdateRepoState(repoState, commitResult);
+    const pendingOps: AtRepoOpV1[] = ops;
+    await this.commitOps('onPostDeleted', event.emittedAt, pendingOps);
     await this.aliasStore.markDeleted(event.canonicalPostId, event.deletedAt);
     if (teaserAlias) {
       await this.aliasStore.markDeleted(teaserAlias.canonicalRefId, event.deletedAt);
@@ -542,8 +524,6 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     const subjectDid = await this.deps.subjectResolver.resolveDidForIdentity(event.followed);
     if (!subjectDid) return;
 
-    const repoState = await this.getOrCreateRepoState(binding.atprotoDid!);
-    if (!repoState) return;
 
     const record = this.deps.followSerializer.serialize({
       follow: event.follow,
@@ -552,7 +532,7 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
 
     const collection = 'app.bsky.graph.follow';
     const rkey = this.getRequestedRkey(event.atRecord, collection)
-      ?? this.rkeyService.postRkey(event.follow.createdAt);
+      ?? await this.createRkey(event.follow.id, collection, () => this.rkeyService.postRkey(event.follow.createdAt));
 
     const op: AtSocialRepoOpV1 = {
       did: binding.atprotoDid!,
@@ -568,7 +548,7 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     };
 
     await this.eventPublisher.publish('at.repo.op.v1', op as any);
-    const commitResult = await this.commitBuilder.buildCommit(repoState, [op as any]);
+    const pendingOps: AtRepoOpV1[] = [op as AtRepoOpV1];
 
     await this.aliasStore.put({
       canonicalRefId: event.follow.id,
@@ -582,15 +562,13 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
       updatedAt: new Date().toISOString()
     });
 
-    await this.persistAndUpdateRepoState(repoState, commitResult);
+    await this.commitOps('onFollowCreated', event.emittedAt, pendingOps);
   }
 
   async onFollowDeleted(event: CoreFollowDeletedV1): Promise<void> {
     const binding = await this.identityRepo.getByCanonicalAccountId(event.followerCanonicalId);
     if (!binding) return;
 
-    const repoState = await this.getOrCreateRepoState(binding.atprotoDid!);
-    if (!repoState) return;
 
     const alias = await this.ensureAliasForLocator(
       event.canonicalFollowId,
@@ -615,9 +593,9 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     };
 
     await this.eventPublisher.publish('at.repo.op.v1', op as any);
-    const commitResult = await this.commitBuilder.buildCommit(repoState, [op as any]);
+    const pendingOps: AtRepoOpV1[] = [op as AtRepoOpV1];
     
-    await this.persistAndUpdateRepoState(repoState, commitResult);
+    await this.commitOps('onFollowDeleted', event.emittedAt, pendingOps);
     await this.aliasStore.markDeleted(event.canonicalFollowId, event.deletedAt);
   }
 
@@ -633,8 +611,6 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     const decision = this.policy.canProjectSocialAction(binding);
     if (!decision.allowed) return;
 
-    const repoState = await this.getOrCreateRepoState(binding.atprotoDid);
-    if (!repoState) return;
 
     const record = this.blockSerializer.serialize({ block: event.block });
     const collection = 'app.bsky.graph.block';
@@ -643,12 +619,14 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     const rkey = replaced?.rkey
       ?? this.getRequestedRkey(event.atRecord, collection)
       ?? this.rkeyService.postRkey(event.block.createdAt);
+    // An update only when the repository holds the record: a live alias whose first commit failed has none.
+    const opType = replaced && await this.repoWriter.recordExists(binding.atprotoDid, collection, rkey) ? 'update' : 'create';
 
     const op: AtSocialRepoOpV1 = {
       did: binding.atprotoDid,
       canonicalAccountId: binding.canonicalAccountId,
       opId: `op-${Date.now()}`,
-      opType: replaced ? 'update' : 'create',
+      opType,
       collection,
       rkey,
       canonicalRefId: event.block.id,
@@ -658,7 +636,7 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     };
 
     await this.eventPublisher.publish('at.repo.op.v1', op as any);
-    const commitResult = await this.commitBuilder.buildCommit(repoState, [op as any]);
+    const pendingOps: AtRepoOpV1[] = [op as AtRepoOpV1];
 
     await this.aliasStore.put({
       canonicalRefId: event.block.id,
@@ -675,15 +653,13 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
       deletedAt: null,
     });
 
-    await this.persistAndUpdateRepoState(repoState, commitResult);
+    await this.commitOps('onBlockCreated', event.emittedAt, pendingOps);
   }
 
   async onBlockDeleted(event: CoreBlockDeletedV1): Promise<void> {
     const binding = await this.identityRepo.getByCanonicalAccountId(event.blockerCanonicalId);
     if (!binding?.atprotoDid) return;
 
-    const repoState = await this.getOrCreateRepoState(binding.atprotoDid);
-    if (!repoState) return;
 
     const alias = await this.ensureAliasForLocator(
       event.canonicalBlockId,
@@ -708,9 +684,9 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     };
 
     await this.eventPublisher.publish('at.repo.op.v1', op as any);
-    const commitResult = await this.commitBuilder.buildCommit(repoState, [op as any]);
+    const pendingOps: AtRepoOpV1[] = [op as AtRepoOpV1];
 
-    await this.persistAndUpdateRepoState(repoState, commitResult);
+    await this.commitOps('onBlockDeleted', event.emittedAt, pendingOps);
     await this.aliasStore.markDeleted(event.canonicalBlockId, event.deletedAt);
   }
 
@@ -726,8 +702,6 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     const decision = this.policy.canProjectSocialAction(binding);
     if (!decision.allowed) return;
 
-    const repoState = await this.getOrCreateRepoState(binding.atprotoDid);
-    if (!repoState) return;
 
     const record = this.listBlockSerializer.serialize({ listBlock: event.listBlock });
     const collection = 'app.bsky.graph.listblock';
@@ -736,12 +710,14 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     const rkey = replaced?.rkey
       ?? this.getRequestedRkey(event.atRecord, collection)
       ?? this.rkeyService.postRkey(event.listBlock.createdAt);
+    // An update only when the repository holds the record: a live alias whose first commit failed has none.
+    const opType = replaced && await this.repoWriter.recordExists(binding.atprotoDid, collection, rkey) ? 'update' : 'create';
 
     const op: AtSocialRepoOpV1 = {
       did: binding.atprotoDid,
       canonicalAccountId: binding.canonicalAccountId,
       opId: `op-${Date.now()}`,
-      opType: replaced ? 'update' : 'create',
+      opType,
       collection,
       rkey,
       canonicalRefId: event.listBlock.id,
@@ -751,7 +727,7 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     };
 
     await this.eventPublisher.publish('at.repo.op.v1', op as any);
-    const commitResult = await this.commitBuilder.buildCommit(repoState, [op as any]);
+    const pendingOps: AtRepoOpV1[] = [op as AtRepoOpV1];
 
     await this.aliasStore.put({
       canonicalRefId: event.listBlock.id,
@@ -768,15 +744,13 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
       deletedAt: null,
     });
 
-    await this.persistAndUpdateRepoState(repoState, commitResult);
+    await this.commitOps('onListBlockCreated', event.emittedAt, pendingOps);
   }
 
   async onListBlockDeleted(event: CoreListBlockDeletedV1): Promise<void> {
     const binding = await this.identityRepo.getByCanonicalAccountId(event.subscriberCanonicalId);
     if (!binding?.atprotoDid) return;
 
-    const repoState = await this.getOrCreateRepoState(binding.atprotoDid);
-    if (!repoState) return;
 
     const alias = await this.ensureAliasForLocator(
       event.canonicalListBlockId,
@@ -801,9 +775,9 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     };
 
     await this.eventPublisher.publish('at.repo.op.v1', op as any);
-    const commitResult = await this.commitBuilder.buildCommit(repoState, [op as any]);
+    const pendingOps: AtRepoOpV1[] = [op as AtRepoOpV1];
 
-    await this.persistAndUpdateRepoState(repoState, commitResult);
+    await this.commitOps('onListBlockDeleted', event.emittedAt, pendingOps);
     await this.aliasStore.markDeleted(event.canonicalListBlockId, event.deletedAt);
   }
 
@@ -814,8 +788,6 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     const decision = this.policy.canProjectSocialAction(binding);
     if (!decision.allowed) return;
 
-    const repoState = await this.getOrCreateRepoState(binding.atprotoDid!);
-    if (!repoState) return;
 
     const targetRecord = event.nativeRecord
       ? parseActivityPodsEmojiReactionRecord(event.nativeRecord)
@@ -835,7 +807,7 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
 
     const collection = ACTIVITYPODS_EMOJI_REACTION_COLLECTION;
     const rkey = this.getRequestedRkey(event.atRecord, collection)
-      ?? this.rkeyService.postRkey(event.reaction.createdAt);
+      ?? await this.createRkey(event.reaction.id, collection, () => this.rkeyService.postRkey(event.reaction.createdAt));
 
     const op: AtSocialRepoOpV1 = {
       did: binding.atprotoDid!,
@@ -851,7 +823,7 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     };
 
     await this.eventPublisher.publish('at.repo.op.v1', op as any);
-    const commitResult = await this.commitBuilder.buildCommit(repoState, [op as any]);
+    const pendingOps: AtRepoOpV1[] = [op as AtRepoOpV1];
 
     await this.aliasStore.put({
       canonicalRefId: event.reaction.id,
@@ -870,15 +842,13 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
       updatedAt: new Date().toISOString(),
     });
 
-    await this.persistAndUpdateRepoState(repoState, commitResult);
+    await this.commitOps('onEmojiReactionCreated', event.emittedAt, pendingOps);
   }
 
   async onEmojiReactionDeleted(event: CoreEmojiReactionDeletedV1): Promise<void> {
     const binding = await this.identityRepo.getByCanonicalAccountId(event.canonicalActorId);
     if (!binding) return;
 
-    const repoState = await this.getOrCreateRepoState(binding.atprotoDid!);
-    if (!repoState) return;
 
     const alias = await this.ensureAliasForLocator(
       event.canonicalReactionId,
@@ -903,9 +873,9 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     };
 
     await this.eventPublisher.publish('at.repo.op.v1', op as any);
-    const commitResult = await this.commitBuilder.buildCommit(repoState, [op as any]);
+    const pendingOps: AtRepoOpV1[] = [op as AtRepoOpV1];
 
-    await this.persistAndUpdateRepoState(repoState, commitResult);
+    await this.commitOps('onEmojiReactionDeleted', event.emittedAt, pendingOps);
     await this.aliasStore.markDeleted(event.canonicalReactionId, event.deletedAt);
   }
 
@@ -919,8 +889,6 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     const targetRef = await this.deps.targetAliasResolver.resolvePostStrongRef(event.targetPost.id);
     if (!targetRef) return;
 
-    const repoState = await this.getOrCreateRepoState(binding.atprotoDid!);
-    if (!repoState) return;
 
     const record = this.deps.likeSerializer.serialize({
       like: event.like,
@@ -929,7 +897,7 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
 
     const collection = 'app.bsky.feed.like';
     const rkey = this.getRequestedRkey(event.atRecord, collection)
-      ?? this.rkeyService.postRkey(event.like.createdAt);
+      ?? await this.createRkey(event.like.id, collection, () => this.rkeyService.postRkey(event.like.createdAt));
 
     const op: AtSocialRepoOpV1 = {
       did: binding.atprotoDid!,
@@ -945,7 +913,7 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     };
 
     await this.eventPublisher.publish('at.repo.op.v1', op as any);
-    const commitResult = await this.commitBuilder.buildCommit(repoState, [op as any]);
+    const pendingOps: AtRepoOpV1[] = [op as AtRepoOpV1];
 
     await this.aliasStore.put({
       canonicalRefId: event.like.id,
@@ -960,15 +928,13 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
       updatedAt: new Date().toISOString()
     });
 
-    await this.persistAndUpdateRepoState(repoState, commitResult);
+    await this.commitOps('onLikeCreated', event.emittedAt, pendingOps);
   }
 
   async onLikeDeleted(event: CoreLikeDeletedV1): Promise<void> {
     const binding = await this.identityRepo.getByCanonicalAccountId(event.canonicalActorId);
     if (!binding) return;
 
-    const repoState = await this.getOrCreateRepoState(binding.atprotoDid!);
-    if (!repoState) return;
 
     const alias = await this.ensureAliasForLocator(
       event.canonicalLikeId,
@@ -993,9 +959,9 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     };
 
     await this.eventPublisher.publish('at.repo.op.v1', op as any);
-    const commitResult = await this.commitBuilder.buildCommit(repoState, [op as any]);
+    const pendingOps: AtRepoOpV1[] = [op as AtRepoOpV1];
     
-    await this.persistAndUpdateRepoState(repoState, commitResult);
+    await this.commitOps('onLikeDeleted', event.emittedAt, pendingOps);
     await this.aliasStore.markDeleted(event.canonicalLikeId, event.deletedAt);
   }
 
@@ -1009,8 +975,6 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     const targetRef = await this.deps.targetAliasResolver.resolvePostStrongRef(event.targetPost.id);
     if (!targetRef) return;
 
-    const repoState = await this.getOrCreateRepoState(binding.atprotoDid!);
-    if (!repoState) return;
 
     const record = this.deps.repostSerializer.serialize({
       repost: event.repost,
@@ -1019,7 +983,7 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
 
     const collection = 'app.bsky.feed.repost';
     const rkey = this.getRequestedRkey(event.atRecord, collection)
-      ?? this.rkeyService.postRkey(event.repost.createdAt);
+      ?? await this.createRkey(event.repost.id, collection, () => this.rkeyService.postRkey(event.repost.createdAt));
 
     const op: AtSocialRepoOpV1 = {
       did: binding.atprotoDid!,
@@ -1035,7 +999,7 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     };
 
     await this.eventPublisher.publish('at.repo.op.v1', op as any);
-    const commitResult = await this.commitBuilder.buildCommit(repoState, [op as any]);
+    const pendingOps: AtRepoOpV1[] = [op as AtRepoOpV1];
 
     await this.aliasStore.put({
       canonicalRefId: event.repost.id,
@@ -1050,15 +1014,13 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
       updatedAt: new Date().toISOString()
     });
 
-    await this.persistAndUpdateRepoState(repoState, commitResult);
+    await this.commitOps('onRepostCreated', event.emittedAt, pendingOps);
   }
 
   async onRepostDeleted(event: CoreRepostDeletedV1): Promise<void> {
     const binding = await this.identityRepo.getByCanonicalAccountId(event.canonicalActorId);
     if (!binding) return;
 
-    const repoState = await this.getOrCreateRepoState(binding.atprotoDid!);
-    if (!repoState) return;
 
     const alias = await this.ensureAliasForLocator(
       event.canonicalRepostId,
@@ -1083,9 +1045,9 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     };
 
     await this.eventPublisher.publish('at.repo.op.v1', op as any);
-    const commitResult = await this.commitBuilder.buildCommit(repoState, [op as any]);
+    const pendingOps: AtRepoOpV1[] = [op as AtRepoOpV1];
     
-    await this.persistAndUpdateRepoState(repoState, commitResult);
+    await this.commitOps('onRepostDeleted', event.emittedAt, pendingOps);
     await this.aliasStore.markDeleted(event.canonicalRepostId, event.deletedAt);
   }
 
@@ -1231,6 +1193,19 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
       (collection === ACTIVITYPODS_EMOJI_REACTION_COLLECTION && type === ACTIVITYPODS_EMOJI_REACTION_COLLECTION)
     );
   }
+}
+
+/** Idempotency key of one projected event: same event, same key (see commitOps). At most 200 characters. */
+function projectionIdempotencyKey(kind: string, emittedAt: string, ops: AtRepoOpV1[]): string {
+  const digest = createHash('sha256')
+    .update(JSON.stringify({
+      kind,
+      emittedAt,
+      did: ops[0]?.did ?? null,
+      ops: ops.map((op) => [op.opType, op.collection, op.rkey, op.canonicalRefId]),
+    }))
+    .digest('hex');
+  return `projection:${kind}:${digest}`.slice(0, 200);
 }
 
 function cloneNativeRecord(record: Record<string, unknown>): Record<string, unknown> {

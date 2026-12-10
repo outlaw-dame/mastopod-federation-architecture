@@ -4,7 +4,6 @@ import {
   applyIdentityProjectionLocally,
   type BackendIdentityChangesResponse,
   type BackendIdentityProjection,
-  type RepoRegistryWarmTarget,
 } from './IdentityBindingSyncService.js';
 import { buildInternalIdentityChangesPath } from './InternalIdentityApi.js';
 import { traceIdentitySync, type IdentitySyncLogger } from './IdentitySyncTrace.js';
@@ -36,7 +35,6 @@ export interface IdentityWarmupServiceConfig {
   bearerToken: string;
   identityBindingRepository: IdentityBindingRepository;
   cursorStore: IdentityWarmCursorStore;
-  repoRegistry?: RepoRegistryWarmTarget;
   logger?: IdentitySyncLogger;
   intervalMs?: number;
   batchLimit?: number;
@@ -53,7 +51,6 @@ export class IdentityWarmupService {
   private readonly bearerToken: string;
   private readonly identityBindingRepository: IdentityBindingRepository;
   private readonly cursorStore: IdentityWarmCursorStore;
-  private readonly repoRegistry?: RepoRegistryWarmTarget;
   private readonly logger?: IdentitySyncLogger;
   private readonly intervalMs: number;
   private readonly batchLimit: number;
@@ -72,7 +69,6 @@ export class IdentityWarmupService {
     this.bearerToken = config.bearerToken;
     this.identityBindingRepository = config.identityBindingRepository;
     this.cursorStore = config.cursorStore;
-    this.repoRegistry = config.repoRegistry;
     this.logger = config.logger;
     this.intervalMs = clampNumber(config.intervalMs ?? 30_000, 1_000, 300_000);
     this.batchLimit = clampNumber(config.batchLimit ?? 100, 1, 500);
@@ -325,7 +321,6 @@ export class IdentityWarmupService {
         item,
         {
           identityBindingRepository: this.identityBindingRepository,
-          repoRegistry: this.repoRegistry,
           logger: this.logger,
         },
         {
