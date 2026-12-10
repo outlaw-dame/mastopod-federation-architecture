@@ -36,33 +36,47 @@ const timer=setInterval(()=>{sampledPeak=Math.max(sampledPeak,process.memoryUsag
 const cpu=process.cpuUsage();
 const start=performance.now();
 let completed=0;
+// Measure only successful decoder work (plus the minimal byte-length check).
+// Hashing 64 MiB synchronously per output would dominate main-thread CPU
+// and event-loop delay. Capture all metrics before the separate validation.
 try {
   for(let wave=0;wave<3;wave++){
-    const results=await Promise.all(Array.from({length:concurrency},async()=>{
+    await Promise.all(Array.from({length:concurrency},async()=>{
       const decoded=await codec.decompress(valid.compressed);
       assert.equal(decoded.byteLength,size);
-      assert.equal(sha(decoded),valid.digest);
       completed++;
     }));
-    assert.equal(results.length,concurrency);
   }
-  // Corrupt frames must not stall the successful work in the same wave.
-  const mixed=await Promise.allSettled([
-    codec.decompress(Buffer.from("not a zstd frame")),
-    (async()=>assert.equal(sha(await codec.decompress(valid.compressed)),valid.digest))()
-  ]);
-  assert.equal(mixed[0]?.status,"rejected");
-  assert.equal(mixed[1]?.status,"fulfilled");
 } finally {clearInterval(timer);loop.disable();}
 const elapsed=performance.now()-start;
 const used=process.cpuUsage(cpu);
 const peak=process.resourceUsage().maxRSS*1024;
+const eventLoopP99Ms=loop.percentile(99)/1e6;
 assert.equal(completed,concurrency*3);
+
+// Independently validate the same input, concurrency and wave count without
+// contaminating any of the captured timing, CPU, RSS or loop-delay metrics.
+let validated=0;
+for(let wave=0;wave<3;wave++){
+  await Promise.all(Array.from({length:concurrency},async()=>{
+    const decoded=await codec.decompress(valid.compressed);
+    assert.equal(decoded.byteLength,size);
+    assert.equal(sha(decoded),valid.digest);
+    validated++;
+  }));
+}
+assert.equal(validated,completed);
+const mixed=await Promise.allSettled([
+  codec.decompress(Buffer.from("not a zstd frame")),
+  (async()=>assert.equal(sha(await codec.decompress(valid.compressed)),valid.digest))()
+]);
+assert.equal(mixed[0]?.status,"rejected");
+assert.equal(mixed[1]?.status,"fulfilled");
 console.log("ZSTD_CONCURRENT_RESOURCE_PROOF "+JSON.stringify({
   concurrency,waves:3,expandedBytesPerBatch:size,compressedBytes:valid.compressed.byteLength,
-  completed,integrityVerified:true,mixedFailureIsolated:true,elapsedMs:elapsed,
+  completed,validated,integrityVerified:true,mixedFailureIsolated:true,elapsedMs:elapsed,
   cpuMs:(used.user+used.system)/1000,baselineRssBytes:baseline.rss,
   baselinePeakRssBytes:baselinePeak,sampledPeakRssBytes:sampledPeak,processPeakRssBytes:peak,
-  eventLoopP99Ms:loop.percentile(99)/1e6,node:process.version,
-  note:"Fresh process, exact 64MiB output per decode, no returned-buffer retention; not total Kafka consumer memory."
+  eventLoopP99Ms,node:process.version,
+  note:"Fresh process, exact 64MiB output per decode, no returned-buffer retention; measurements exclude separate integrity hashing and mixed-failure pass; process lifetime peak includes warmup; not total Kafka consumer memory."
 }));
