@@ -56,6 +56,11 @@ export interface AtBlockWriteServiceDeps {
     listByDid(did: string): Promise<AtAliasRecord[]>;
   };
   identityResolver?: AtBlockIdentityResolver;
+  /**
+   * The account's repository. A block alias whose first commit failed has no record behind it: Settings then writes
+   * the block again (same record key) instead of answering "already blocked".
+   */
+  repo?: { recordExists(did: string, collection: string, rkey: string): Promise<boolean> };
   /** Moderation lists (purpose check on subscribe, names in the listing); needed for block lists. */
   lists?: {
     resolve(listUri: string, options?: { fresh?: boolean }): Promise<AtListMembership | null>;
@@ -143,17 +148,23 @@ export class AtBlockWriteService {
 
     const derivedRefId = blockCanonicalRefId(owner.atprotoDid, subjectDid);
     const existing = await this.deps.aliasStore.getByCanonicalRefId(derivedRefId);
-    if (existing && !existing.deletedAt && existing.subjectDid === subjectDid) {
+    // A live alias whose record never reached the repository (its first commit failed) is written again below.
+    const pending = !!existing && !existing.deletedAt && !(await this.inRepo(owner.atprotoDid, existing));
+    if (existing && !existing.deletedAt && !pending && existing.subjectDid === subjectDid) {
       return { created: false, subjectDid, uri: existing.atUri, rkey: existing.rkey };
     }
     // A block record written by an ATProto app (another record key) already blocks this account. Only a direct
     // block record counts here, never a subscribed block list naming the subject.
-    const direct = (await this.directBlockRecords(owner.atprotoDid, subjectDid))[0];
-    if (direct) return { created: false, subjectDid, uri: direct.atUri, rkey: direct.rkey };
+    for (const direct of await this.directBlockRecords(owner.atprotoDid, subjectDid)) {
+      if (direct.canonicalRefId === derivedRefId) continue;
+      if (await this.inRepo(owner.atprotoDid, direct)) {
+        return { created: false, subjectDid, uri: direct.atUri, rkey: direct.rkey };
+      }
+    }
 
     // The derived record key still holds a record that an ATProto app has pointed at another account (putRecord):
     // that block stays, this one gets a record key of its own.
-    const canonicalRefId = existing && !existing.deletedAt
+    const canonicalRefId = existing && !existing.deletedAt && !pending
       ? blockCanonicalRefId(owner.atprotoDid, subjectDid, randomUUID())
       : derivedRefId;
     const rkey = blockRkey(canonicalRefId);
@@ -431,6 +442,12 @@ export class AtBlockWriteService {
   }
 
   /** The owner's live app.bsky.graph.block records naming the subject (any record key, any writer). */
+  /** Whether the repository holds the alias's record; without a repository to ask, an alias counts as written. */
+  private async inRepo(ownerDid: string, alias: AtAliasRecord): Promise<boolean> {
+    if (!this.deps.repo) return true;
+    return this.deps.repo.recordExists(ownerDid, alias.collection, alias.rkey);
+  }
+
   private async directBlockRecords(ownerDid: string, subjectDid: string): Promise<AtAliasRecord[]> {
     return (await this.deps.aliasStore.listByDid(ownerDid)).filter(
       (alias) =>

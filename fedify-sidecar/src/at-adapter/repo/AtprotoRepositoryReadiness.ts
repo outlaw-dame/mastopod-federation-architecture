@@ -4,7 +4,9 @@
  * The sidecar keeps no repository state of its own: commits, records and CAR exports come from the account's
  * repository shard (PodRepoClient). This gate fails closed: until every shard in ATPROTO_REPO_SHARDS is configured,
  * reachable and accepts our token, repository reads and writes answer a stable 503 instead of anything else, and no
- * write starts (no blob is linked, no alias or event is written).
+ * write starts: no blob is linked and nothing is committed. A projection may already have written the record's
+ * pending alias; the next write to that record reuses it (a create, as the repository holds no record), and a delete
+ * of it just clears the alias.
  *
  * A healthy answer is cached briefly, a failure for less, so a shard that comes back is used again quickly and a
  * shard that goes away is noticed by the next probe (the client also fails closed on every call by itself).

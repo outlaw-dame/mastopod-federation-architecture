@@ -165,7 +165,17 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
    * The idempotency key is derived from the event (its kind, account, time and the ops' paths), so a redelivered
    * event is answered from the shard's receipt of the first delivery instead of being committed twice.
    */
-  private async commitOps(kind: string, emittedAt: string, ops: AtRepoOpV1[]): Promise<void> {
+  private async commitOps(kind: string, emittedAt: string, requested: AtRepoOpV1[]): Promise<void> {
+    if (requested.length === 0) return;
+    // Fail closed before a blob is linked or anything is committed.
+    await this.repoWriter.assertReady?.();
+    // A delete of a record the repository never got (its alias was written, its first commit failed) has nothing to
+    // delete: the caller clears the alias, and the shard is not asked for a delete it would refuse.
+    const ops: AtRepoOpV1[] = [];
+    for (const op of requested) {
+      if (op.opType === 'delete' && !(await this.repoWriter.recordExists(op.did, op.collection, op.rkey))) continue;
+      ops.push(op);
+    }
     if (ops.length === 0) return;
     const did = ops[0]!.did;
     const lifecycle = this.deps.blobLifecycle;

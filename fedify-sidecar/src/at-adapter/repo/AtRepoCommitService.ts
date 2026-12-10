@@ -41,6 +41,8 @@ export interface AtRepoCommitWriter {
   commit(ops: AtRepoOpV1[], options: { idempotencyKey: string }): Promise<AtRepoCommitResult>;
   /** Whether the account's repository holds a record at collection/rkey. */
   recordExists(did: string, collection: string, rkey: string): Promise<boolean>;
+  /** Fail closed (AtprotoRepositoryNotReadyError) when the repository service cannot take writes. */
+  assertReady?(): Promise<void>;
 }
 
 export class AtRepoCommitService implements AtRepoCommitWriter {
@@ -50,6 +52,10 @@ export class AtRepoCommitService implements AtRepoCommitWriter {
     private readonly eventPublisher: EventPublisher,
     private readonly readiness?: Pick<AtprotoRepositoryReadiness, 'assertReady'>,
   ) {}
+
+  public async assertReady(): Promise<void> {
+    await this.readiness?.assertReady();
+  }
 
   public async recordExists(did: string, collection: string, rkey: string): Promise<boolean> {
     await this.readiness?.assertReady();

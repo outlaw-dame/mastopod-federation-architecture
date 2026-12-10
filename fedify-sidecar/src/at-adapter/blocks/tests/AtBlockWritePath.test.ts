@@ -320,6 +320,7 @@ describe("block records through the canonical write service and projection", () 
         getByAtprotoHandle: vi.fn().mockResolvedValue(null),
       },
       aliasStore: harness.aliasStore,
+      repo: harness.repoWriter,
     });
   }
 
@@ -471,6 +472,41 @@ describe("block records through the canonical write service and projection", () 
       [again.rkey, BOB],
     ]);
     expect((await settings.block(OWNER, BOB)).created).toBe(false); // idempotent from here
+  });
+
+  it("Settings: a block whose first commit failed is written again, not reported as already blocked", async () => {
+    const harness = projectionHarness();
+    const settings = settingsOver(harness);
+    const derived = blockRkey(blockCanonicalRefId(ALICE, BOB));
+    harness.repoWriter.commit.mockRejectedValueOnce(new Error("shard unavailable"));
+    await expect(settings.block(OWNER, BOB)).rejects.toThrow("shard unavailable");
+    // The alias was written before the failed commit; the repository holds no record.
+    expect((await harness.aliasStore.getByCanonicalRefId(blockCanonicalRefId(ALICE, BOB)))?.deletedAt).toBeFalsy();
+    expect(await harness.repoWriter.recordExists(ALICE, "app.bsky.graph.block", derived)).toBe(false);
+
+    expect(await settings.block(OWNER, BOB)).toMatchObject({ created: true, rkey: derived });
+    expect(harness.repoWriter.commit).toHaveBeenLastCalledWith([
+      expect.objectContaining({ opType: "create", rkey: derived }),
+    ],
+      expect.anything(),
+    );
+    expect(await harness.repoWriter.recordExists(ALICE, "app.bsky.graph.block", derived)).toBe(true);
+    expect((await settings.block(OWNER, BOB)).created).toBe(false);
+    expect(await settings.unblock(OWNER, BOB)).toEqual({ deleted: 1, subjectDid: BOB });
+    expect(await harness.repoWriter.recordExists(ALICE, "app.bsky.graph.block", derived)).toBe(false);
+  });
+
+  it("Settings: unblocking a block that never reached the repository clears it without asking the shard", async () => {
+    const harness = projectionHarness();
+    const settings = settingsOver(harness);
+    harness.repoWriter.commit.mockRejectedValueOnce(new Error("shard unavailable"));
+    await expect(settings.block(OWNER, BOB)).rejects.toThrow("shard unavailable");
+    const commits = harness.repoWriter.commit.mock.calls.length;
+
+    expect(await settings.unblock(OWNER, BOB)).toEqual({ deleted: 1, subjectDid: BOB });
+    expect(harness.repoWriter.commit.mock.calls.length).toBe(commits); // no delete sent for a record that is not there
+    expect((await harness.aliasStore.getByCanonicalRefId(blockCanonicalRefId(ALICE, BOB)))?.deletedAt).toBeTruthy();
+    expect((await settings.list(OWNER)).blocks).toEqual([]);
   });
 
   it("refuses a block record without a DID subject", async () => {

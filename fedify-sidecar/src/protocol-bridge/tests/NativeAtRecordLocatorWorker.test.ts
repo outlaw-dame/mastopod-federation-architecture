@@ -288,6 +288,8 @@ describe("native AT record locator worker behavior", () => {
 
   it("uses explicit AT locators for bridged social deletes when alias state is missing", async () => {
     const { worker, aliasStore, repoWriter } = createWorkerHarness();
+    // The records were written by an ATProto app: the repository holds them, only the alias is missing.
+    repoWriter.recordExists.mockResolvedValue(true);
 
     await worker.onLikeDeleted({
       canonicalLikeId: "canonical-like-1",
@@ -337,6 +339,8 @@ describe("native AT record locator worker behavior", () => {
 
   it("uses explicit AT locators for bridged emoji reaction deletes when alias state is missing", async () => {
     const { worker, aliasStore, repoWriter } = createWorkerHarness();
+    // The records were written by an ATProto app: the repository holds them, only the alias is missing.
+    repoWriter.recordExists.mockResolvedValue(true);
 
     await worker.onEmojiReactionDeleted({
       canonicalReactionId: "canonical-emoji-reaction-1",

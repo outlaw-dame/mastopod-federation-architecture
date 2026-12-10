@@ -3667,6 +3667,7 @@ async function main() {
           writeGateway,
           identityRepo,
           aliasStore,
+          repo: repoCommitService,
           identityResolver: observedAtIdentityResolver,
           lists: atListMembership,
           listSubscriptions: atListSubscriptions,

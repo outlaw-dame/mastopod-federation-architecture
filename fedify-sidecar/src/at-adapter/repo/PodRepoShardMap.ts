@@ -81,7 +81,9 @@ function parseUrl(value: unknown, shardId: string): string | null {
       `ATPROTO_REPO_SHARDS: shard ${shardId} url must be https, or http to a private host, with no credentials or query`
     );
   }
-  return value.replace(/\/+$/, '');
+  // Rebuilt from the parsed parts: a bare trailing `?` or `#` passes the check above but would break the paths built
+  // on this base.
+  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
 }
 
 /** Parse ATPROTO_REPO_SHARDS. Unset means one shard "0" owning every vshard, with no address. Throws on bad input. */

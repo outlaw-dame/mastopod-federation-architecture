@@ -208,7 +208,7 @@ function mapPodRepoError(err: PodRepoError): XrpcErrorResponse {
   if (err.status === 409 && err.error === 'InvalidSwap') {
     return { status: 400, body: { error: 'InvalidSwap', message: 'Repository was at a different revision' } };
   }
-  if ((err.status === 400 || err.status === 413) && CLIENT_VISIBLE_REPO_ERRORS[err.error]) {
+  if ((err.status === 400 || err.status === 413) && Object.hasOwn(CLIENT_VISIBLE_REPO_ERRORS, err.error)) {
     return {
       status: err.status,
       body: { error: CLIENT_VISIBLE_REPO_ERRORS[err.error]!, message: err.message.slice(0, 300) },
