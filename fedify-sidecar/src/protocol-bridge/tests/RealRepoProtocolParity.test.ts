@@ -233,6 +233,50 @@ describe('AP and AT parity on the real repository', () => {
     expect(verified.creates.map((op) => `${op.collection}/${op.rkey}`)).toEqual([`${PROFILE}/self`]);
   });
 
+  it('a block (or block list) whose first commit failed is created, not updated, when it is applied again', async () => {
+    const block = {
+      block: {
+        id: 'block-retried-after-a-failed-commit',
+        blockerId: TEST_CANONICAL_ID,
+        subjectDid: 'did:plc:subjectbobaaaaaaaaaaaaaa',
+        createdAt: '2026-12-10T10:00:00.000Z',
+      },
+      blocker: { id: TEST_CANONICAL_ID },
+      atRecord: { collection: 'app.bsky.graph.block', rkey: '3kretriedblk2' },
+      emittedAt: '2026-12-10T10:00:01.000Z',
+    };
+    const listBlock = {
+      listBlock: {
+        id: 'listblock-retried-after-a-failed-commit',
+        subscriberId: TEST_CANONICAL_ID,
+        listUri: 'at://did:plc:listownerbobaaaaaaaaaaaaa/app.bsky.graph.list/3kmodlist2222',
+        createdAt: '2026-12-10T10:00:00.000Z',
+      },
+      subscriber: { id: TEST_CANONICAL_ID },
+      atRecord: { collection: 'app.bsky.graph.listblock', rkey: '3kretriedlst2' },
+      emittedAt: '2026-12-10T10:00:01.000Z',
+    };
+    // The shard refuses the first commit of each (any failure: unavailable, timed out, 5xx).
+    harness.shard.faults.push({ route: 'applyWrites', status: 500, error: 'InternalServerError', times: 2 });
+    await expect(harness.projectionWorker.onBlockCreated(block as never)).rejects.toMatchObject({ status: 500 });
+    await expect(harness.projectionWorker.onListBlockCreated(listBlock as never)).rejects.toMatchObject({ status: 500 });
+    expect(harness.shard.commitCount).toBe(0);
+
+    // Applied again (a retried putRecord, a redelivery): the records do not exist yet, so they are created.
+    await harness.projectionWorker.onBlockCreated({ ...block, emittedAt: '2026-12-10T10:00:05.000Z' } as never);
+    await harness.projectionWorker.onListBlockCreated({ ...listBlock, emittedAt: '2026-12-10T10:00:05.000Z' } as never);
+    expect(harness.shard.commitCount).toBe(2);
+    expect((await harness.podRepo.getRecord(TEST_DID, 'app.bsky.graph.block', '3kretriedblk2')).value)
+      .toMatchObject({ subject: 'did:plc:subjectbobaaaaaaaaaaaaaa' });
+    expect((await harness.podRepo.getRecord(TEST_DID, 'app.bsky.graph.listblock', '3kretriedlst2')).value)
+      .toMatchObject({ subject: listBlock.listBlock.listUri });
+
+    // Once the records exist, the same block again updates them in place.
+    await harness.projectionWorker.onBlockCreated({ ...block, emittedAt: '2026-12-10T10:00:09.000Z' } as never);
+    expect(harness.shard.commitCount).toBe(3);
+    expect(harness.shard.recordCount(TEST_DID)).toBe(2);
+  });
+
   it('a redelivered event commits once', async () => {
     const event = {
       canonicalPost: {

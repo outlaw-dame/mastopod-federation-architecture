@@ -609,12 +609,14 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     const rkey = replaced?.rkey
       ?? this.getRequestedRkey(event.atRecord, collection)
       ?? this.rkeyService.postRkey(event.block.createdAt);
+    // An update only when the repository holds the record: a live alias whose first commit failed has none.
+    const opType = replaced && await this.repoWriter.recordExists(binding.atprotoDid, collection, rkey) ? 'update' : 'create';
 
     const op: AtSocialRepoOpV1 = {
       did: binding.atprotoDid,
       canonicalAccountId: binding.canonicalAccountId,
       opId: `op-${Date.now()}`,
-      opType: replaced ? 'update' : 'create',
+      opType,
       collection,
       rkey,
       canonicalRefId: event.block.id,
@@ -698,12 +700,14 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     const rkey = replaced?.rkey
       ?? this.getRequestedRkey(event.atRecord, collection)
       ?? this.rkeyService.postRkey(event.listBlock.createdAt);
+    // An update only when the repository holds the record: a live alias whose first commit failed has none.
+    const opType = replaced && await this.repoWriter.recordExists(binding.atprotoDid, collection, rkey) ? 'update' : 'create';
 
     const op: AtSocialRepoOpV1 = {
       did: binding.atprotoDid,
       canonicalAccountId: binding.canonicalAccountId,
       opId: `op-${Date.now()}`,
-      opType: replaced ? 'update' : 'create',
+      opType,
       collection,
       rkey,
       canonicalRefId: event.listBlock.id,
