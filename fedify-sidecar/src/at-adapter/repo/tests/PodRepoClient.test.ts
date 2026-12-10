@@ -246,6 +246,51 @@ describe('HttpPodRepoClient', () => {
     expect(repoShard.carStreamsClosedEarly).toBe(2);
   });
 
+  it('stops the shard export when the consumer goes away while the shard is between chunks', async () => {
+    // A shard that sends one chunk and then stalls (a slow disk, a large repository): the consumer leaving must
+    // end the request at once, not when the shard next writes or the stream's time cap runs out.
+    let shardSawClose = false;
+    const stalled = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/vnd.ipld.car', 'atproto-repo-rev': '3kaaaaaaaaaaa' });
+      res.write(Buffer.alloc(64));
+      res.on('close', () => {
+        shardSawClose = true;
+      });
+    });
+    await new Promise<void>((resolve) => stalled.listen(0, '127.0.0.1', () => resolve()));
+    servers.push({
+      close: async () => {
+        stalled.closeAllConnections();
+        await new Promise<void>((resolve) => stalled.close(() => resolve()));
+      },
+    });
+    const podRepo = client(`http://127.0.0.1:${(stalled.address() as AddressInfo).port}`);
+    const { body } = await podRepo.getRepo(DID);
+    const errors: unknown[] = [];
+    body.on('error', (error) => errors.push(error));
+    await new Promise<void>((resolve) => body.once('data', () => resolve()));
+    body.destroy();
+    for (let n = 0; n < 50 && !shardSawClose; n += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(shardSawClose).toBe(true);
+    // Going away is not an error of the stream.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(errors).toEqual([]);
+  });
+
+  it('fails the stream when the shard drops the export part way, so a truncated CAR never ends cleanly', async () => {
+    const dropping = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/vnd.ipld.car', 'atproto-repo-rev': '3kaaaaaaaaaaa' });
+      res.write(Buffer.alloc(64), () => setTimeout(() => res.destroy(), 10));
+    });
+    await new Promise<void>((resolve) => dropping.listen(0, '127.0.0.1', () => resolve()));
+    servers.push({ close: () => new Promise<void>((resolve) => dropping.close(() => resolve())) });
+    const podRepo = client(`http://127.0.0.1:${(dropping.address() as AddressInfo).port}`);
+    const { body } = await podRepo.getRepo(DID);
+    await expect(collect(body)).rejects.toThrow();
+  });
+
   it('maps shard answers to errors without echoing internal 5xx detail', async () => {
     const repoShard = await shard();
     await repoShard.createRepo(DID);

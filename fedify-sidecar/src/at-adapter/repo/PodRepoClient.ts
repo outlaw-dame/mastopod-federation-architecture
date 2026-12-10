@@ -351,37 +351,37 @@ export class HttpPodRepoClient implements PodRepoClient {
       cleanup();
       throw new PodRepoError(502, 'InternalServerError', 'Repository service answered getRepo with an unexpected shape');
     }
-    // Read the shard's body through a generator, so a consumer that goes away (destroy -> return()) aborts the
-    // request and the shard stops the export, while a stream read to its end only cleans up.
+    // Pull the shard's body chunk by chunk as the consumer reads. A consumer that goes away (destroy) aborts the
+    // request at once, even while a read waits on the shard, so the shard stops the export; a stream read to its end
+    // only cleans up; a shard that fails part way errors the stream (a truncated CAR never looks complete).
     const reader = response.body.getReader();
-    let started = false;
-    async function* chunks(): AsyncGenerator<Uint8Array> {
-      started = true;
-      let finished = false;
-      try {
-        for (;;) {
-          const next = await reader.read();
-          if (next.done) {
-            finished = true;
-            return;
-          }
-          yield next.value;
-        }
-      } finally {
+    let finished = false;
+    const body = new Readable({
+      read() {
+        reader.read().then(
+          (next) => {
+            if (next.done) {
+              finished = true;
+              cleanup();
+              this.push(null);
+            } else {
+              this.push(next.value);
+            }
+          },
+          (error: unknown) => {
+            // A read aborted because the consumer went away finds the stream already destroyed: nothing to report.
+            if (!this.destroyed) this.destroy(error instanceof Error ? error : new Error(String(error)));
+          },
+        );
+      },
+      destroy(error, callback) {
         if (!finished) {
           lifetime.abort();
-          await reader.cancel().catch(() => undefined);
+          void reader.cancel().catch(() => undefined);
         }
         cleanup();
-      }
-    }
-    const body = Readable.from(chunks(), { objectMode: false });
-    // Destroyed before its first read, the generator never runs its `finally`: release the shard here.
-    body.once('close', () => {
-      if (started) return;
-      lifetime.abort();
-      void reader.cancel().catch(() => undefined);
-      cleanup();
+        callback(error);
+      },
     });
     return { rev, body };
   }
