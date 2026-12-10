@@ -41,13 +41,14 @@ type PodAnswer = { status: number; body: Record<string, unknown> } | Error;
 
 /** ActivityPods' internal route, behind a fetch stub: records each call, answers what the test queues. */
 function server(answers: Record<string, PodAnswer> = {}) {
-  const calls: Array<{ url: string; authorization: string; body: Record<string, unknown> }> = [];
+  const calls: Array<{ url: string; authorization: string; body: Record<string, unknown>; redirect?: string }> = [];
   const fetchImpl = vi.fn(async (url: string, init: RequestInit) => {
     const method = url.split("/").pop() as string;
     calls.push({
       url,
       authorization: (init.headers as Record<string, string>)["authorization"] ?? "",
       body: JSON.parse(String(init.body)),
+      ...(init.redirect ? { redirect: init.redirect } : {}),
     });
     const answer = answers[method] ?? { status: 200, body: {} };
     if (answer instanceof Error) throw answer;
@@ -107,6 +108,8 @@ describe("com.atproto.identity PLC methods", () => {
           url: "http://activitypods:3000/api/internal/atproto-identity/plc/request-signature",
           authorization: `Bearer ${INTERNAL_TOKEN}`,
           body: { canonicalAccountId: ACCOUNT, did: DID },
+          // The internal token and the mailed code are never sent on to a redirect target.
+          redirect: "error",
         },
       ]);
       // A client that sends a JSON content type with no body is fine too.
@@ -220,6 +223,26 @@ describe("com.atproto.identity PLC methods", () => {
       expect(res.statusCode).toBe(status);
       expect(res.json().error).toBe(error);
       expect(JSON.stringify(res.json())).not.toContain(INTERNAL_TOKEN);
+    });
+
+    it("answers no internal detail of an ActivityPods failure", async () => {
+      const internal = "connect ECONNREFUSED 10.0.0.7:6379 (redis://:hunter2@redis:6379)";
+      for (const status of [500, 503]) {
+        const { app } = server({ sign: { status, body: { name: "Error", message: internal } } });
+        const res = await post(app, "signPlcOperation", "password", goatBody);
+        expect(res.statusCode).toBe(502);
+        expect(res.json().error).toBe("UpstreamFailure");
+        expect(JSON.stringify(res.json())).not.toContain("ECONNREFUSED");
+      }
+      // ActivityPods' own refusals that say what to do are passed on.
+      const { app } = server({
+        "request-signature": {
+          status: 503,
+          body: { message: "The code could not be mailed; try again later", type: "MAIL_UNAVAILABLE" },
+        },
+      });
+      const res = await post(app, "requestPlcOperationSignature", "password");
+      expect(res.json()).toEqual({ error: "UpstreamFailure", message: "The code could not be mailed; try again later" });
     });
 
     it("never logs the code or the operation", async () => {

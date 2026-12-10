@@ -102,6 +102,8 @@ export class HttpAtPodPlcIdentityClient implements AtPodPlcIdentityClient {
         authorization: `Bearer ${this.config.bearerToken}`,
       },
       body: JSON.stringify(payload),
+      // The body may carry the mailed code: neither it nor the internal token goes on to a redirect target.
+      redirect: 'error',
       signal: AbortSignal.timeout(this.timeoutMs),
     });
     const text = await response.text().catch(() => '');
@@ -120,6 +122,17 @@ const HEADERS = { 'cache-control': 'no-store' };
 
 /** Error names this PDS passes through as they are (the reference PDS's own). */
 const PASSED_THROUGH_ERRORS = new Set(['InvalidToken', 'ExpiredToken']);
+
+/**
+ * ActivityPods' own server-side refusals whose message tells the user what to do. Any other 5xx message (an
+ * unexpected exception's, which may name hosts, services or connection strings) is replaced with a generic one.
+ */
+const USER_FACING_SERVER_ERRORS = new Set([
+  'MAIL_UNAVAILABLE',
+  'ATPROTO_PLC_SUBMISSION_DISABLED',
+  'PLC_DIRECTORY_UNAVAILABLE',
+  'PLC_AUDIT_LOG_INVALID',
+]);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -253,6 +266,10 @@ export class AtPlcIdentityXrpc {
     }
     if (answer.status >= 400 && answer.status < 500) return xrpcError(400, 'InvalidRequest', message);
     this.deps.logger?.warn('[at-plc-identity] ActivityPods failed', { method, status: answer.status, type });
-    return xrpcError(502, 'UpstreamFailure', message);
+    return xrpcError(
+      502,
+      'UpstreamFailure',
+      USER_FACING_SERVER_ERRORS.has(type) ? message : 'The identity service failed; try again later',
+    );
   }
 }
