@@ -40,3 +40,8 @@ Custom AP names must agree across producer and consumers. When changing FIREHOSE
 - Public producer: redpanda-producer.ts; canonical intent types in v6-topology.ts. The producer's sendBatch plus acks=-1 is not a cross-topic atomic transaction. Partial writes must be accounted for by idempotent replay and measured recovery; transactional publication or reconciliation needs a separate proof, not an untested activation.
 - Existing signing client offers signBatch and signOne. Do not increase signing batch size to 200–500 without authorization, freshness, body binding, partial-result and load proofs.
 - No replacement schemas, topics, new dependencies, broker changes, release-fuse changes or live mutations. Production gate remains #186 and authentic same-account ActivityPub plus ATProto hosted acceptance.
+
+
+## Closeout ordering (2026-12-09)
+
+PR #277 already contains the stronger overlapping remote-response cleanup and fatal shutdown admission/state machine, with recovery and interrupted-stream tests. Remove the redundant #278 variants, retain #278 topic isolation, explicit regression wiring and external-relay fixture isolation. Integrate #277 first (patched Node image qualification required); then revalidate #278 on that exact integrated base. Do not deploy an older vulnerable runtime or interpret the prior 15/15 result as combined-head certification.
