@@ -1,6 +1,7 @@
 # Node 20 is EOL. Match the Node 22 line used by media CI and Fedify.
-# This candidate digest must be refreshed after the December security release.
-FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS dependencies
+# Node 22.24.0 security release; immutable Alpine base verified by run
+# 48447049433/job 148813337793. Candidate until exact-image qualification.
+FROM node:22.24.0-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS dependencies
 
 WORKDIR /app
 
@@ -16,7 +17,7 @@ RUN npm ci \
     && rm -rf node_modules/ffprobe-static/bin \
     && npm cache clean --force
 
-FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS runtime
+FROM node:22.24.0-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS runtime
 WORKDIR /app
 RUN apk add --no-cache ffmpeg \
     && ffmpeg -hide_banner -encoders | grep -q ' libsvtav1 ' \

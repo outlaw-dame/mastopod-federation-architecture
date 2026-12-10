@@ -1,7 +1,7 @@
 # Build stage
-# Match the tested Node 22 LTS release line; replace the digest after the
-# announced December 9 security release is reviewed. Candidate only.
-FROM node@sha256:f0960f8dc047f358e3fb428f36ccba21732194fa5f0cac849f401e63e62fb9e6 AS builder
+# Node 22.24.0 security release, immutable Trixie base verified by run
+# 48447049433/job 148813337793. Candidate until exact-image qualification.
+FROM node@sha256:d09116e794549cf944cff440eefab7edd3bc111ee53ecc9cca27dafdc22ad534 AS builder
 
 WORKDIR /app
 
@@ -17,7 +17,7 @@ COPY src ./src
 RUN npm run build
 
 # Install the exact production dependency tree outside the runtime image.
-FROM node@sha256:f0960f8dc047f358e3fb428f36ccba21732194fa5f0cac849f401e63e62fb9e6 AS production-deps
+FROM node@sha256:d09116e794549cf944cff440eefab7edd3bc111ee53ecc9cca27dafdc22ad534 AS production-deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 # protobufjs 6.11.6 ships a private CLI dependency tree inside its tarball.
