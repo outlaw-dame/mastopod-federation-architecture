@@ -1,27 +1,58 @@
 diff --git a/pod-provider/backend/middlewares/actor-main-key.js b/pod-provider/backend/middlewares/actor-main-key.js
 new file mode 100644
-index 00000000..07c7eb39
+index 00000000..a78170e2
 --- /dev/null
 +++ b/pod-provider/backend/middlewares/actor-main-key.js
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,54 @@
 +'use strict';
 +
 +const { presentMainKey } = require('../utils/activitypub-main-key');
 +
++// True for the action an HTTP route called directly: SemApps' header parser
++// gives the request context `originalHeaders`, and the route's own context
++// runs no action. Nested calls (webid.get inside ldp.api.get, keys.*, the
++// signer's actor read) have an action-running parent.
++const isHttpRouteCall = ctx =>
++  Boolean(ctx && ctx.meta && ctx.meta.originalHeaders) && Boolean(ctx.parentCtx) && !ctx.parentCtx.action;
++
++const presentResult = result => {
++  if (typeof result === 'string') {
++    if (!result.trimStart().startsWith('{')) return result;
++    let parsed;
++    try {
++      parsed = JSON.parse(result);
++    } catch {
++      return result;
++    }
++    const presented = presentMainKey(parsed);
++    return presented === parsed ? result : JSON.stringify(presented);
++  }
++  if (!result || typeof result !== 'object' || Buffer.isBuffer(result)) return result;
++  return presentMainKey(result);
++};
++
++// Harness-only trace: which route action served an actor document, and whether it was presented.
++const traceActor = (actionName, before, after) => {
++  const doc = typeof before === 'string' ? (() => { try { return JSON.parse(before); } catch { return null; } })() : before;
++  if (!doc || typeof doc !== 'object' || !doc.publicKey) return;
++  console.log(`[actor-main-key] action=${actionName} presented=${before !== after}`);
++};
++
 +/**
 + * Presents a Pod's actor document to other servers with its key at
 + * `<actor>#main-key`, as Mastodon does (see utils/activitypub-main-key.js).
-+ * Only `ldp.api.get`, the HTTP read of a resource, is rewritten: internal
-+ * callers keep seeing SemApps' own key resource.
++ * Only the result an HTTP route returns is rewritten, whichever action serves
++ * it; internal callers keep seeing SemApps' own key resource.
 + */
 +const ActorMainKeyMiddleware = () => ({
 +  name: 'ActorMainKeyMiddleware',
 +  localAction(next, action) {
-+    if (action.name !== 'ldp.api.get') return next;
 +    return async ctx => {
 +      const result = await next(ctx);
-+      if (!result || typeof result !== 'object' || Buffer.isBuffer(result)) return result;
-+      return presentMainKey(result);
++      if (!isHttpRouteCall(ctx)) return result;
++      const presented = presentResult(result);
++      traceActor(action && action.name, result, presented);
++      return presented;
 +    };
 +  }
 +});
