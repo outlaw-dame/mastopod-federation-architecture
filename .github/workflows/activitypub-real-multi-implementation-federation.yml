@@ -309,7 +309,9 @@ jobs:
             | tee "${EVIDENCE_DIR}/proof-router-hosts.json"
           readiness_uri="${TARGET_ACTOR_URI}"
           readiness_accept='application/activity+json'
-          if [[ "${TARGET}" == gotosocial || "${TARGET}" == misskey ]]; then
+          if [[ "${TARGET}" == gotosocial || "${TARGET}" == misskey || "${TARGET}" == bonfire ]]; then
+            # Bonfire 1.1.2 ships with reject_unsigned on (authorized fetch) and
+            # answered every unsigned actor GET with 401 on the hosted runner.
             # GoToSocial deliberately requires an HTTP signature on actor GETs.
             # Misskey 2026.7.0 returns a persistent 403 to every unauthenticated,
             # content-negotiated GET of /@<user> observed on this pinned image
