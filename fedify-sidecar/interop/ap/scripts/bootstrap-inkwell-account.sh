@@ -44,8 +44,10 @@ if [ "${ready}" != true ]; then
   exit 1
 fi
 
-compose exec -T -e AP_INTEROP_USERNAME="${USERNAME}" inkwell-api bin/inkwell rpc '
-username = System.fetch_env!("AP_INTEROP_USERNAME")
+# `rpc` runs inside the already running node, which can't see variables
+# passed to `exec`, so the (validated) username goes in the code itself.
+compose exec -T inkwell-api bin/inkwell rpc '
+username = "'"${USERNAME}"'"
 case Inkwell.Accounts.get_user_by_username(username) do
   nil ->
     case Inkwell.Accounts.create_user(%{username: username, email: username <> "@inkwell.test", display_name: "Interop"}) do
