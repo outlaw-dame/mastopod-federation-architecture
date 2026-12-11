@@ -399,6 +399,15 @@ jobs:
           AP_INTEROP_COMPOSE_OVERLAY="${TARGET_COMPOSE_OVERLAY}" \
             sh "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/scripts/assert-real-follow-accepted.sh" "${TARGET}" "${actor_uri}" "${TARGET_USERNAME}" \
             | tee "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-acceptance.json"
+          # Other servers must see the Pod's key at <actor>#main-key, the keyId it signs with.
+          sender="$(node -p "JSON.parse(require('fs').readFileSync('${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-origin.json','utf8')).senderUsername")"
+          curl -fsS -H 'Accept: application/activity+json' "http://127.0.0.1:3000/${sender}" > "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/actor-document.json"
+          ACTOR_URI="${actor_uri}" ACTOR_DOC="${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/actor-document.json" node - <<'NODE'
+          const doc = JSON.parse(require('fs').readFileSync(process.env.ACTOR_DOC, 'utf8'));
+          const key = doc.publicKey;
+          console.log(JSON.stringify({ id: doc.id, type: doc.type, publicKey: key && typeof key === 'object' ? { ...key, publicKeyPem: typeof key.publicKeyPem } : key }));
+          if (!key || key.id !== `${process.env.ACTOR_URI}#main-key`) throw new Error('actor document does not present its key at <actor>#main-key');
+          NODE
 
       - name: Stop native ActivityPods
         shell: bash
