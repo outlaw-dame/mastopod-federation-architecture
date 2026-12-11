@@ -44,12 +44,12 @@ if [ -n "${COMPOSE_OVERLAY}" ]; then
 fi
 
 if [ -z "${TARGET}" ] || [ -z "${ACTOR_URI}" ]; then
-  echo "usage: assert-real-follow-accepted.sh <mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|friendica|castopod> <actor-uri> [local-username]" >&2
+  echo "usage: assert-real-follow-accepted.sh <mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|friendica|castopod|inkwell> <actor-uri> [local-username]" >&2
   exit 2
 fi
 
 case "${TARGET}" in
-  mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|friendica|castopod) ;;
+  mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|friendica|castopod|inkwell) ;;
   *) fail "unsupported target '${TARGET}'" ;;
 esac
 case "${EXPECTED_COUNT}:${ATTEMPTS}:${DELAY_SECONDS}" in
@@ -119,6 +119,10 @@ query_count() {
     friendica)
       compose exec -T friendica-db /bin/sh -lc \
         "MYSQL_PWD=\"\$MARIADB_PASSWORD\" mariadb --batch --skip-column-names -u friendica friendica -e \"select count(*) from contact c join user u on u.uid=c.uid where c.url='${actor_sql}' and u.nickname='${username_sql}' and c.rel in (1,3) and c.pending=0 and c.deleted=0;\""
+      ;;
+    inkwell)
+      compose exec -T inkwell-db /bin/sh -lc \
+        "psql -U inkwell -d inkwell -v ON_ERROR_STOP=1 -tAc \"select count(*) from relationships r join remote_actors follower on follower.id=r.remote_actor_id join users target on target.id=r.following_id where follower.ap_id='${actor_sql}' and target.username='${username_sql}' and r.status='accepted';\""
       ;;
     castopod)
       compose exec -T castopod-db /bin/sh -lc \
@@ -228,6 +232,9 @@ case "${TARGET}" in
     ;;
   castopod)
     compose logs --no-color castopod-app >&2 || true
+    ;;
+  inkwell)
+    compose logs --no-color inkwell-api inkwell-web >&2 || true
     ;;
 esac
 exit 1
