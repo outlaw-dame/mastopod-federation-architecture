@@ -119,6 +119,15 @@ jobs:
           path: activitypods
           persist-credentials: false
 
+      # The pinned signing candidate predates ActivityPods master's switch to
+      # Mastodon's <actor>#main-key keyId (activity-pods branch
+      # claude/project-thread-vdlqpt). Apply the same change here so every
+      # server is proven against the key form Pods now publish; Bonfire only
+      # verifies that form. Drop this once the pin moves past that change.
+      - name: Apply ActivityPods main-key change to the pinned candidate
+        working-directory: activitypods
+        run: git apply --index --whitespace=nowarn "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/patches/activitypods-main-key.patch"
+
       - name: Checkout exact Pixelfed fixture source
         if: matrix.target == 'pixelfed'
         uses: actions/checkout@v4

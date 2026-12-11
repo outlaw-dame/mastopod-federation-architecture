@@ -91,11 +91,13 @@ if (signedDeliveryUrl.host !== requestedTarget.host) {
 }
 
 const actorUrl = parseCredentialFreeUrl(actorUri);
-if (!actorUrl || actorUrl.search) {
+if (!actorUrl || actorUrl.search || actorUrl.hash) {
   console.error('external origin actorUri cannot own a signing key');
   process.exit(1);
 }
-actorUrl.pathname = `${actorUrl.pathname.replace(/\/$/u, '')}/keys/main`;
+// Pods sign as Mastodon does, with the key inside the actor document at
+// <actor>#main-key; Bonfire only resolves that form (not SemApps' /keys/main).
+actorUrl.hash = 'main-key';
 const expectedKeyId = actorUrl.toString();
 
 const rows = fs.existsSync(evidencePath)

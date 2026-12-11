@@ -51,7 +51,7 @@ function fixture(overrides: {
       deliveryUrl
     }
   }));
-  const keyId = overrides.keyId ?? `${activity.actor}/keys/main`;
+  const keyId = overrides.keyId ?? `${activity.actor}#main-key`;
   const signedHeaders = overrides.signedHeaders ?? "(request-target) host date digest";
   const call = {
     schema: "ap.real-signing-api-call.v1",
@@ -127,7 +127,8 @@ describe("real ActivityPods signing call assertion", () => {
     [{ originMode: "native" }, "non-external origin evidence"],
     [{ requestPath: "/inbox" }, "one-recipient Follow signed for the shared inbox, which servers like Inkwell ignore"],
     [{ requestPath: "/users/mallory/inbox" }, "signed path outside the target actor's inbox"],
-    [{ keyId: "https://activitypods/users/alice#main-key" }, "legacy key fragment instead of the exact published key document"],
+    [{ keyId: "https://activitypods/users/alice/keys/main" }, "SemApps key-document keyId, which Bonfire cannot resolve to the actor"],
+    [{ keyId: "https://activitypods/users/alice#other-key" }, "a key other than the published main key"],
     [{ deliveryUrl: "https://mastodon/users/bob/inbox" }, "delivery URL inconsistent with the authoritative shared inbox"],
     [{ remoteTargetActorUri: "https://mastodon/users/mallory" }, "remote target actor drift"],
     [{ signedHeaders: "(request-target) host date" }, "digest omitted from the signed components"],
