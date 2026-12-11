@@ -37,6 +37,10 @@ services:
       FLAVOUR: social
       MIX_ENV: prod
       SSL_CERT_FILE: /interop/runtime/certs/rootCA.crt
+      # The proof's ActivityPods host resolves to a private Docker address,
+      # which Bonfire's SSRF guard refuses unless its host:port is listed
+      # (Bonfire's own public.env documents SSRF_ALLOW_HOSTS for this).
+      SSRF_ALLOW_HOSTS: activitypods.test:443
     depends_on:
       bonfire-db:
         condition: service_healthy
