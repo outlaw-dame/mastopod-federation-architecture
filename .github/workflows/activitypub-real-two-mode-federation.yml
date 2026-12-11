@@ -67,13 +67,15 @@ jobs:
           activitypods_token="$(openssl rand -hex 32)"
           sidecar_token="$(openssl rand -hex 32)"
           password_verify_token="$(openssl rand -hex 32)"
-          for value in "${activitypods_token}" "${sidecar_token}" "${password_verify_token}"; do
+          oauth_refresh_enc_key="$(openssl rand -hex 32)"
+          for value in "${activitypods_token}" "${sidecar_token}" "${password_verify_token}" "${oauth_refresh_enc_key}"; do
             echo "::add-mask::${value}"
           done
           {
             echo "ACTIVITYPODS_TOKEN=${activitypods_token}"
             echo "SIDECAR_TOKEN=${sidecar_token}"
             echo "ATPROTO_PASSWORD_VERIFY_TOKEN=${password_verify_token}"
+            echo "OAUTH_REFRESH_TOKEN_ENC_KEY_HEX=${oauth_refresh_enc_key}"
           } >> "$GITHUB_ENV"
 
       - name: Install federation sidecar dependencies

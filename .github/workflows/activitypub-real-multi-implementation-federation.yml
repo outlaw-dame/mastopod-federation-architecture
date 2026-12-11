@@ -143,6 +143,7 @@ jobs:
           activitypods_token="$(openssl rand -hex 32)"
           sidecar_token="$(openssl rand -hex 32)"
           password_verify_token="$(openssl rand -hex 32)"
+          oauth_refresh_enc_key="$(openssl rand -hex 32)"
           pixelfed_db_password="$(openssl rand -hex 32)"
           pixelfed_db_root_password="$(openssl rand -hex 32)"
           pixelfed_app_key="base64:$(openssl rand -base64 32)"
@@ -163,11 +164,12 @@ jobs:
           bonfire_release_cookie="$(openssl rand -hex 32)"
           inkwell_db_password="$(openssl rand -hex 32)"
           inkwell_secret_key_base="$(openssl rand -hex 64)"
-          for value in "${activitypods_token}" "${sidecar_token}" "${password_verify_token}" "${pixelfed_db_password}" "${pixelfed_db_root_password}" "${pixelfed_app_key}" "${misskey_db_password}" "${misskey_setup_password}" "${misskey_user_password}" "${friendica_db_password}" "${friendica_db_root_password}" "${castopod_db_password}" "${castopod_db_root_password}" "${castopod_analytics_salt}" "${castopod_admin_password}" "${castopod_redis_password}" "${bonfire_db_password}" "${bonfire_secret_key_base}" "${bonfire_signing_salt}" "${bonfire_encryption_salt}" "${bonfire_release_cookie}" "${inkwell_db_password}" "${inkwell_secret_key_base}"; do echo "::add-mask::${value}"; done
+          for value in "${activitypods_token}" "${sidecar_token}" "${password_verify_token}" "${oauth_refresh_enc_key}" "${pixelfed_db_password}" "${pixelfed_db_root_password}" "${pixelfed_app_key}" "${misskey_db_password}" "${misskey_setup_password}" "${misskey_user_password}" "${friendica_db_password}" "${friendica_db_root_password}" "${castopod_db_password}" "${castopod_db_root_password}" "${castopod_analytics_salt}" "${castopod_admin_password}" "${castopod_redis_password}" "${bonfire_db_password}" "${bonfire_secret_key_base}" "${bonfire_signing_salt}" "${bonfire_encryption_salt}" "${bonfire_release_cookie}" "${inkwell_db_password}" "${inkwell_secret_key_base}"; do echo "::add-mask::${value}"; done
           {
             echo "ACTIVITYPODS_TOKEN=${activitypods_token}"
             echo "SIDECAR_TOKEN=${sidecar_token}"
             echo "ATPROTO_PASSWORD_VERIFY_TOKEN=${password_verify_token}"
+            echo "OAUTH_REFRESH_TOKEN_ENC_KEY_HEX=${oauth_refresh_enc_key}"
             echo "PIXELFED_DB_PASSWORD=${pixelfed_db_password}"
             echo "PIXELFED_DB_ROOT_PASSWORD=${pixelfed_db_root_password}"
             echo "PIXELFED_APP_KEY=${pixelfed_app_key}"
