@@ -60,6 +60,7 @@ import { RemoteSharedInboxCache } from "./delivery/RemoteSharedInboxCache.js";
 import {
   createOutboxIntentWorker,
   OutboxIntentWorker,
+  parseSharedInboxMinRecipients,
 } from "./delivery/outbox-intent-worker.js";
 import {
   createOriginReconciliationWorker,
@@ -762,6 +763,8 @@ const config = {
 };
 
 const outboundWebhookBackpressureConfig = resolveOutboundWebhookBackpressureConfigFromEnv();
+// Same setting the outbox-intent worker reads (default 2; 1 restores the old always-shared behaviour).
+const outboundSharedInboxMinRecipients = parseSharedInboxMinRecipients(process.env["OUTBOUND_SHARED_INBOX_MIN_RECIPIENTS"]);
 
 // ============================================================================
 // Global State
@@ -2999,9 +3002,11 @@ async function main() {
       }
 
       try {
+        // Decide shared-inbox use here, while the whole recipient set is
+        // known: the durable intent keeps one target per shared inbox.
         const normalizedTargets = normalizeAndDedupeOutboundTargets(
           remoteTargets,
-          outboundWebhookBackpressureConfig,
+          { ...outboundWebhookBackpressureConfig, sharedInboxMinRecipients: outboundSharedInboxMinRecipients },
         );
         const authoritativeIntentId = validateApdmWebhookIdentity({
           normalizedTargets,

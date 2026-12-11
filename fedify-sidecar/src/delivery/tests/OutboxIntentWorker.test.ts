@@ -206,7 +206,29 @@ describe("OutboxIntentWorker", () => {
     ]);
   });
 
-  it("by default sends a one-recipient activity to that recipient's own inbox, not its shared inbox", async () => {
+  it("by default sends a one-recipient target that records no decision to that recipient's own inbox", async () => {
+    const queue = makeQueue({
+      enqueueOutboundBatchForIntent: vi.fn().mockResolvedValue({ enqueued: true, jobCount: 1 }),
+    });
+    const { sharedInboxMinRecipients: _pinned, ...defaults } = makeConfig();
+    const worker = new TestOutboxIntentWorker(queue, makeRedpanda(), defaults);
+    const intent = makeIntent({
+      targets: [
+        {
+          inboxUrl: "https://inkwell.example/users/bob/inbox",
+          sharedInboxUrl: "https://inkwell.example/inbox",
+          targetDomain: "inkwell.example",
+        } as unknown as OutboxIntent["targets"][number],
+      ],
+    });
+
+    await worker.runIntent("msg-one-recipient", intent);
+
+    const jobs = queue.enqueueOutboundBatchForIntent.mock.calls[0]?.[1] as Array<{ targetInbox: string }>;
+    expect(jobs.map((job) => job.targetInbox)).toEqual(["https://inkwell.example/users/bob/inbox"]);
+  });
+
+  it("keeps the shared inbox the webhook chose for several recipients, though the snapshot keeps one of them", async () => {
     const queue = makeQueue({
       enqueueOutboundBatchForIntent: vi.fn().mockResolvedValue({ enqueued: true, jobCount: 1 }),
     });
@@ -223,10 +245,10 @@ describe("OutboxIntentWorker", () => {
       ],
     });
 
-    await worker.runIntent("msg-one-recipient", intent);
+    await worker.runIntent("msg-shared-group", intent);
 
     const jobs = queue.enqueueOutboundBatchForIntent.mock.calls[0]?.[1] as Array<{ targetInbox: string }>;
-    expect(jobs.map((job) => job.targetInbox)).toEqual(["https://inkwell.example/users/bob/inbox"]);
+    expect(jobs.map((job) => job.targetInbox)).toEqual(["https://inkwell.example/inbox"]);
   });
 
   it("uses the personal inbox when sharedInboxUrl is absent and never invokes rediscovery", async () => {

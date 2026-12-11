@@ -219,12 +219,16 @@ export class OutboxIntentWorker {
       // inbox fallback when absent.
       // A shared inbox is used only when it saves requests (two or more
       // recipients behind it); a one-to-one activity such as a Follow goes
-      // to the recipient's own inbox, as Mastodon sends it.
+      // to the recipient's own inbox, as Mastodon sends it. The webhook
+      // boundary decides that with the whole recipient set and keeps one
+      // target per shared inbox, so a target's recorded deliveryUrl is kept
+      // here; the threshold applies only to targets that carry none.
       const normalizedTargets = normalizeAndDedupeOutboundTargets(
         intent.targets,
         {
           maxTargetsPerRequest: Math.max(intent.targets.length, 1),
           sharedInboxMinRecipients: this.config.sharedInboxMinRecipients ?? 2,
+          honorDecidedDeliveryUrl: true,
         },
       );
       if (normalizedTargets.targets.length === 0) {

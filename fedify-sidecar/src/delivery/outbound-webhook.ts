@@ -48,6 +48,15 @@ type OutboundTargetNormalizationConfig = Pick<OutboundWebhookBackpressureConfig,
      * to the recipient's own inbox for the same reason.
      */
     sharedInboxMinRecipients?: number;
+    /**
+     * Keep a target's own `deliveryUrl` when it names its personal or shared
+     * inbox, instead of re-deciding. For the durable outbox-intent snapshot:
+     * the webhook boundary made the shared-inbox decision while it still had
+     * the whole recipient set, then kept one target per shared inbox, so the
+     * snapshot alone can no longer show how many recipients share it.
+     * Never set this for raw ActivityPods targets.
+     */
+    honorDecidedDeliveryUrl?: boolean;
   };
 
 export interface OutboundWebhookQueueSnapshot {
@@ -130,7 +139,18 @@ export function normalizeAndDedupeOutboundTargets(
   let invalidTargetCount = 0;
   let duplicateTargetCount = 0;
 
-  const normalizedList: Array<NormalizedOutboundTarget | null> = remoteTargets.map(normalizeOutboundTarget);
+  const honorDecided = config.honorDecidedDeliveryUrl === true;
+  const decided = new Set<number>();
+  const normalizedList: Array<NormalizedOutboundTarget | null> = remoteTargets.map((rawTarget, index) => {
+    const target = normalizeOutboundTarget(rawTarget);
+    if (!target || !honorDecided) return target;
+    const raw = rawTarget as Record<string, unknown>;
+    const decidedUrl = normalizeFederationTargetUrl(raw["deliveryUrl"]);
+    if (!decidedUrl) return target;
+    if (decidedUrl !== target.inboxUrl && decidedUrl !== target.sharedInboxUrl) return target;
+    decided.add(index);
+    return { ...target, deliveryUrl: decidedUrl, targetDomain: new URL(decidedUrl).hostname.toLowerCase() };
+  });
   const minShared = Math.max(1, Math.floor(config.sharedInboxMinRecipients ?? 1));
   if (minShared > 1) {
     const recipientsBySharedInbox = new Map<string, Set<string>>();
@@ -142,7 +162,7 @@ export function normalizeAndDedupeOutboundTargets(
     }
     for (let index = 0; index < normalizedList.length; index++) {
       const target = normalizedList[index];
-      if (!target?.sharedInboxUrl) continue;
+      if (!target?.sharedInboxUrl || decided.has(index)) continue;
       if ((recipientsBySharedInbox.get(target.sharedInboxUrl)?.size ?? 0) >= minShared) continue;
       normalizedList[index] = {
         ...target,
