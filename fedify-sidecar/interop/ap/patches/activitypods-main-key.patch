@@ -1,9 +1,9 @@
 diff --git a/pod-provider/backend/middlewares/actor-main-key.js b/pod-provider/backend/middlewares/actor-main-key.js
 new file mode 100644
-index 00000000..35c80494
+index 00000000..ea8e732f
 --- /dev/null
 +++ b/pod-provider/backend/middlewares/actor-main-key.js
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,39 @@
 +'use strict';
 +
 +const { presentMainKey } = require('../utils/activitypub-main-key');
@@ -24,36 +24,21 @@ index 00000000..35c80494
 +  return presentMainKey(result);
 +};
 +
-+// Harness-only trace (not in activity-pods#568): which action returns an actor
-+// document under an HTTP request, in what form, and whether it was presented.
-+const looksLikeActorDoc = value => {
-+  if (typeof value === 'string') return value.includes('"publicKey"') && value.includes('publicKeyPem');
-+  return Boolean(value && typeof value === 'object' && !Buffer.isBuffer(value) && value.publicKey);
-+};
-+const trace = (ctx, actionName, before, after) => {
-+  if (!ctx || !ctx.meta || !ctx.meta.originalHeaders || !looksLikeActorDoc(before)) return;
-+  const parent = ctx.parentCtx && ctx.parentCtx.action ? ctx.parentCtx.action.name : null;
-+  console.log(
-+    `[actor-main-key] action=${actionName} parent=${parent} level=${ctx.level} form=${typeof before} presented=${before !== after}`
-+  );
-+};
++// The HTTP reads that return an actor document to other servers: SemApps'
++// ldp.api.get, and this branch's dedicated public actor route.
++const ACTOR_DOCUMENT_ACTIONS = new Set(['ldp.api.get', 'activitypub-public-keys.getActor']);
 +
 +/**
 + * Presents a Pod's actor document to other servers with its key at
 + * `<actor>#main-key`, as Mastodon does (see utils/activitypub-main-key.js).
-+ * Only `ldp.api.get`, the HTTP read of a resource, is rewritten, in object or
-+ * JSON-string form; internal callers keep seeing SemApps' own key resource.
++ * Only the HTTP reads above are rewritten, in object or JSON-string form;
++ * internal callers keep seeing SemApps' own key resource.
 + */
 +const ActorMainKeyMiddleware = () => ({
 +  name: 'ActorMainKeyMiddleware',
 +  localAction(next, action) {
-+    const rewrite = action.name === 'ldp.api.get';
-+    return async ctx => {
-+      const result = await next(ctx);
-+      const presented = rewrite ? presentResult(result) : result;
-+      trace(ctx, action.name, result, presented);
-+      return presented;
-+    };
++    if (!ACTOR_DOCUMENT_ACTIONS.has(action.name)) return next;
++    return async ctx => presentResult(await next(ctx));
 +  }
 +});
 +
