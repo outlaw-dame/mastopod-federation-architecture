@@ -19,11 +19,14 @@ compose up -d bonfire-app
 
 ready=false
 for attempt in $(seq 1 300); do
-  # The release VM accepts RPCs before its background auto-migrator has
-  # created the identity tables, and an account lookup can answer before
-  # they exist, so wait for the tables themselves.
+  # The release VM accepts RPCs while EctoSparkles.AutoMigrator is still
+  # running. The identity tables appear early, but the boundary circles that
+  # sign-up links every new user to come from later migrations, so a sign-up
+  # in between fails on bonfire_data_access_control_encircle_circle_id_fkey
+  # and leaves a half-made account. The web endpoint is started after the
+  # migrator in Bonfire's supervision tree, so wait for it too.
   if compose exec -T bonfire-app bin/bonfire rpc \
-    'case Bonfire.Common.Repo.query("select to_regclass($1) is not null and to_regclass($2) is not null", ["bonfire_data_identity_account", "bonfire_data_identity_character"]) do {:ok, %{rows: [[true]]}} -> IO.puts("AP_INTEROP_SCHEMA_READY"); _ -> :ok end' \
+    'case {is_pid(Process.whereis(Bonfire.Web.Endpoint)), Bonfire.Common.Repo.query("select to_regclass($1) is not null and to_regclass($2) is not null", ["bonfire_data_identity_account", "bonfire_data_identity_character"])} do {true, {:ok, %{rows: [[true]]}}} -> IO.puts("AP_INTEROP_SCHEMA_READY"); _ -> :ok end' \
     2>/dev/null | grep -q '^AP_INTEROP_SCHEMA_READY$'; then
     ready=true
     break

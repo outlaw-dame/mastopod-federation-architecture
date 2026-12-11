@@ -207,6 +207,9 @@ describe("real federation fixture bootstrap contracts", () => {
     const schemaProbeIndex = script.indexOf("AP_INTEROP_SCHEMA_READY");
     expect(startIndex).toBeGreaterThan(-1);
     expect(schemaProbeIndex).toBeGreaterThan(startIndex);
+    // Sign-up needs the boundary circles from later migrations; the endpoint
+    // starts only after the auto-migrator, so the probe waits for it.
+    expect(script).toContain("is_pid(Process.whereis(Bonfire.Web.Endpoint))");
   });
 
   it("resolves CI compose overlays from the repository workspace before querying persistence", () => {
