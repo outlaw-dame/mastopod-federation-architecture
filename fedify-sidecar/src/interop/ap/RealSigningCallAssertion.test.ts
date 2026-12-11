@@ -84,8 +84,8 @@ function fixture(overrides: {
 
 function run(callsPath: string, originPath: string, minRecipients?: string) {
   const env = { ...process.env };
-  delete env.OUTBOUND_SHARED_INBOX_MIN_RECIPIENTS;
-  if (minRecipients !== undefined) env.OUTBOUND_SHARED_INBOX_MIN_RECIPIENTS = minRecipients;
+  delete env["OUTBOUND_SHARED_INBOX_MIN_RECIPIENTS"];
+  if (minRecipients !== undefined) env["OUTBOUND_SHARED_INBOX_MIN_RECIPIENTS"] = minRecipients;
   return spawnSync(process.execPath, [script, callsPath, originPath, "mastodon"], { encoding: "utf8", env });
 }
 
