@@ -184,6 +184,34 @@ describe("blob routes", () => {
   });
 });
 
+describe("uploads stay private until a record references them", () => {
+  it("stores uploads as temporary and publishes the bytes when a record links them", async () => {
+    const store = new DefaultAtBlobStore();
+    const put = vi.spyOn(store, "putBlob");
+    const janitor = { deleteIfUnused: vi.fn(async () => undefined), publish: vi.fn(async (_sha: string, _mime: string) => undefined) };
+    const lifecycle = new AtBlobLifecycle(store, new MemoryBlobLifecycleIndex(), { janitor });
+    const blob = await lifecycle.putTemporary(DID, bytes("draft"), "image/jpeg");
+    expect((put.mock.calls[0] as unknown[] | undefined)?.[3]).toMatchObject({ temporary: true });
+    expect(janitor.publish).not.toHaveBeenCalled();
+
+    await lifecycle.applyWrites(DID, [{ action: "create", uri: `at://${DID}/app.bsky.feed.post/1`, collection: "app.bsky.feed.post", record: post(blob) }]);
+    expect(janitor.publish).toHaveBeenCalledTimes(1);
+    expect(janitor.publish.mock.calls[0]?.[1]).toBe("image/jpeg");
+    expect(await lifecycle.access(DID, blob.ref.$link)).toBe("ok");
+  });
+
+  it("does not link a blob whose bytes could not be published", async () => {
+    const store = new DefaultAtBlobStore();
+    const janitor = { deleteIfUnused: vi.fn(async () => undefined), publish: vi.fn(async () => { throw new Error("410"); }) };
+    const lifecycle = new AtBlobLifecycle(store, new MemoryBlobLifecycleIndex(), { janitor });
+    const blob = await lifecycle.putTemporary(DID, bytes("draft"), "image/jpeg");
+    await expect(
+      lifecycle.applyWrites(DID, [{ action: "create", uri: `at://${DID}/app.bsky.feed.post/1`, collection: "app.bsky.feed.post", record: post(blob) }]),
+    ).rejects.toThrow();
+    expect(await lifecycle.access(DID, blob.ref.$link)).toBe("not-found");
+  });
+});
+
 describe("takedowns reach the bytes", () => {
   it("a takedown quarantines the bytes; they return only when the last takedown on them is lifted", async () => {
     const store = new DefaultAtBlobStore();
@@ -312,27 +340,30 @@ describe("takedowns reach the bytes", () => {
 });
 
 describe("blob release waits for the commit", () => {
-  async function profileWorker(lifecycle: AtBlobLifecycle, persist: (commit: unknown) => Promise<void>) {
+  async function profileWorker(lifecycle: AtBlobLifecycle, persist: (ops: unknown) => Promise<void>) {
     const { DefaultAtProjectionWorker } = await import("../../projection/AtProjectionWorker.js");
     let record: Record<string, unknown> = {};
     let alias: unknown = null;
     let rev = 0;
+    let exists = false;
     const worker = new DefaultAtProjectionWorker(
       { canProjectProfile: () => ({ allowed: true }) } as never,
       { getByCanonicalAccountId: async () => ({ canonicalAccountId: "acct-1", atprotoDid: DID }) } as never,
-      { getRepoState: async () => ({ did: DID, rev: "0" }), register: async () => undefined, update: async () => undefined } as never,
+      {
+        // The repository commit (applyWrites); `persist` decides whether it lands.
+        commit: async (ops: Array<Record<string, unknown>>) => {
+          await persist(ops);
+          rev += 1;
+          exists = true;
+          return { did: DID, rev: String(rev), commitCid: `commit-${rev}`, ops };
+        },
+        recordExists: async () => exists,
+      } as never,
       { serialize: async () => record } as never,
       {} as never,
       {} as never,
       { profileRkey: () => "self" } as never,
       { getByCanonicalRefId: async () => alias, put: async (next: unknown) => { alias = next; } } as never,
-      {
-        buildCommit: async (_state: unknown, ops: Array<Record<string, unknown>>) => {
-          rev += 1;
-          return { did: DID, rev: String(rev), commitCid: `commit-${rev}`, ops };
-        },
-      } as never,
-      { persist } as never,
       { publish: async () => undefined } as never,
       { blobLifecycle: lifecycle } as never,
     );
@@ -346,7 +377,7 @@ describe("blob release waits for the commit", () => {
 
   it("keeps the old blob when saving the commit that replaces it fails, and releases it once a commit is saved", async () => {
     const { lifecycle, janitor, store } = setup();
-    const persist = vi.fn(async (_commit: unknown) => undefined);
+    const persist = vi.fn(async (_ops: unknown) => undefined);
     const { upsert } = await profileWorker(lifecycle, persist);
 
     const oldAvatar = await lifecycle.putTemporary(DID, bytes("old avatar"), "image/png");

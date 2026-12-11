@@ -162,6 +162,14 @@ async function runSample(input: {
     throw new Error(`Unexpected fanout result for ${suffix}: ${JSON.stringify(fanout)}`);
   }
 
+  // Work streams delete entries on acknowledgement, so stored size is measured
+  // at peak backlog (intent plus full fan-out queued, nothing consumed yet).
+  // The two MEMORY USAGE round trips stay inside the one timed span: they are
+  // identical in both arms, and splitting the span would double the CPU
+  // accounting granularity error on the short medium-size samples.
+  const intentBytes = await streamMemory(admin, intentStream);
+  const outboundBytes = await streamMemory(admin, outboundStream);
+
   const intentIterator = queue.consumeOutboxIntents()[Symbol.asyncIterator]();
   const intentEntry = await intentIterator.next();
   if (intentEntry.done || intentEntry.value.intent.intentId !== intent.intentId) {
@@ -189,8 +197,6 @@ async function runSample(input: {
   const elapsedMs = performance.now() - start;
   const cpu = process.cpuUsage(cpuStart);
   const cpuMicros = cpu.user + cpu.system;
-  const intentBytes = await streamMemory(admin, intentStream);
-  const outboundBytes = await streamMemory(admin, outboundStream);
 
   return { elapsedMs, cpuMicros, intentBytes, outboundBytes, completedOutbound };
 }
@@ -199,9 +205,8 @@ async function createArmQueue(caseName: string, arm: Arm, endpoints: number) {
   const token = `${process.pid}-${Date.now()}-${caseName}-${arm}`;
   const intentStream = `ap:bench:brotli-queue:${token}:intent`;
   const outboundStream = `ap:bench:brotli-queue:${token}:outbound`;
-  // Retention is deliberately independent of the percentile sample population.
-  // Keep enough entries to measure a representative steady-state Stream while
-  // preventing 100+ benchmark iterations from accumulating multi-gigabyte keys.
+  // Admission capacity: one sample's intent plus full fan-out must fit. Entries
+  // are deleted on acknowledgement, so samples never accumulate.
   const maxStreamLength = Math.max(100, endpoints * 2);
   const queue = new RedisStreamsQueue({
     redisUrl: REDIS_URL,

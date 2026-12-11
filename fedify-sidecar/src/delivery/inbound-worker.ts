@@ -24,7 +24,9 @@ import {
   InboundEnvelopeVerification,
   backoffMs,
 } from "../queue/sidecar-redis-queue.js";
-import { RedPandaProducer } from "../streams/redpanda-producer.js";
+import { RedPandaProducer, type ActivityEventMeta } from "../streams/redpanda-producer.js";
+import type { RelayAnnounceHydrator, RelayObjectScreenInput } from "./RelayAnnounceHydrator.js";
+import type { RemoteFetchRequest, RemoteFetchResult } from "../remote-fetch/RemoteFetchService.js";
 import {
   FederationRuntimeAdapter,
   NoopFederationRuntimeAdapter,
@@ -35,7 +37,14 @@ import { CapabilityGateResult } from "../capabilities/gates.js";
 import type { SigningClient } from "../signing/signing-client.js";
 import type { FollowersSyncService } from "../federation/fep8fcf/FollowersSyncService.js";
 import { COLLECTION_SYNC_HEADER } from "../federation/fep8fcf/CollectionSyncHeader.js";
-import type { RepliesBackfillService } from "../federation/replies-backfill/RepliesBackfillService.js";
+import type {
+  BackfillRoute,
+  ConversationBackfillService,
+  ConversationBackfillSink,
+  VerifiedOriginPost,
+} from "../federation/conversation-backfill/ConversationBackfillService.js";
+import { verifyOriginPost } from "../federation/conversation-backfill/ConversationBackfillService.js";
+import type { OriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
 import type { OriginReconciliationService } from "../federation/origin-reconciliation/OriginReconciliationService.js";
 import type { MRFAdminStore } from "../admin/mrf/store.js";
 import type { ModerationBridgeStore } from "../admin/moderation/types.js";
@@ -43,6 +52,7 @@ import { createCanonicalReportCreateIntent } from "../admin/moderation/reporting
 import type { ActivityPodsProviderInboxEventClient } from "../admin/moderation/ActivityPodsProviderInboxEventClient.js";
 import { evaluateActivityPubSubjectPolicy } from "../mrf/ActivityPubSubjectPolicy.js";
 import type { SpamEvaluator } from "../mrf/SpamEvaluator.js";
+import { isRedisStreamCapacityError } from "../queue/redis-stream-retention.js";
 import {
   resolvePublicSearchConsent,
   isPublicSearchIndexable,
@@ -78,6 +88,12 @@ export interface InboundWorkerConfig {
    * ActivityPods (which has no record of these actors).
    */
   sidecarActorPaths?: Set<string>;
+  /**
+   * Records a relay's Accept/Reject of our relay Follow. Invoked for
+   * activities delivered to a sidecar service-actor inbox. Returns true when
+   * the activity was recognised as such an answer.
+   */
+  relayResponseHandler?: (actorUri: string, activity: Record<string, unknown>) => Promise<boolean>;
   /**
    * FEP-8fcf followers sync service.  When present, inbound activities with a
    * Collection-Synchronization header will trigger async digest comparison and
@@ -130,13 +146,20 @@ export interface InboundWorkerConfig {
    */
   seenActivityIds?: Set<string>;
   /**
-   * Optional Mastodon-compatible replies backfill service.
-   * When present, inbound Note objects (Create/Announce/Update wrapping a Note
-   * that carries a `replies` collection URI) will trigger asynchronous
-   * recursive fetching of reply threads from origin servers.
-   * Failures are always swallowed — backfill is best-effort.
+   * Conversation backfill. When present, a public post that arrives (or an
+   * Announce of one) brings in the rest of its thread: the posts it answers,
+   * then the conversation's context collection or its replies, each post
+   * fetched from its own server, verified and screened, and published to
+   * Stream2. Fire-and-forget; failures never affect the inbound path.
    */
-  repliesBackfillService?: RepliesBackfillService;
+  conversationBackfillService?: ConversationBackfillService;
+  /**
+   * Reads a post from its own server (RemoteFetchService#fetch). Used to
+   * confirm what origin reconciliation found: its Update/Delete carries no
+   * HTTP signature, so it is accepted only once the post, as its origin
+   * serves it now, says the same. Without it those envelopes are refused.
+   */
+  originConfirmFetch?: (request: RemoteFetchRequest) => Promise<RemoteFetchResult>;
   /**
    * Optional bounded origin reconciliation scheduler.
    * When present, public conversation-shaped remote notes open a short-lived
@@ -172,6 +195,20 @@ export interface InboundWorkerConfig {
   apRemoteWebhookUrl?: string;
   /** Shared secret sent as X-Bridge-Secret header on AP webhook calls. */
   apRemoteWebhookSecret?: string;
+  /**
+   * Relay Announce hydration. LitePub-style relays deliver
+   * Announce{object: "<URL>"}; when this is set, such an Announce arriving at a
+   * sidecar service-actor inbox (or from a subscribed relay actor) has its
+   * object fetched from origin, verified and policy-screened, and the hydrated
+   * Announce (object inlined, meta.relayHydration set) is what reaches Stream2.
+   * Wired by default; AP_RELAY_HYDRATION=false leaves it unset.
+   */
+  relayAnnounceHydrator?: Pick<RelayAnnounceHydrator, "hydrate">;
+  /**
+   * Remote relay actor URIs this sidecar subscribes to (AP_RELAY_ACTOR_URLS).
+   * Their Announces are hydrated whichever local inbox they reach.
+   */
+  relayActorUris?: ReadonlySet<string>;
   /**
    * Durable Redis-based idempotency guard.
    * When present, each inbound activity ID is claimed atomically in Redis
@@ -295,6 +332,40 @@ function extractDomain(uri: string): string | null {
  *
  * Returns `null` when the activity doesn't wrap a Note with a `replies` URI.
  */
+function httpsHost(value: string): string | null {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password ? url.host.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+function refOfValue(value: unknown): string | null {
+  if (typeof value === "string" && value.length > 0) return value;
+  if (value && typeof value === "object" && typeof (value as Record<string, unknown>)["id"] === "string") {
+    return (value as Record<string, unknown>)["id"] as string;
+  }
+  return null;
+}
+
+/**
+ * The Stream2 form of a post read from its origin: a Create by its verified
+ * author, with the post's own addressing. Its id is ours (a urn), never an
+ * address on the author's server, so it can't be mistaken for one of theirs.
+ */
+function originFetchedCreate(post: VerifiedOriginPost): Record<string, unknown> {
+  return {
+    id: `urn:fedify-sidecar:origin-fetch:${createHash("sha256").update(post.objectId).digest("hex")}`,
+    type: "Create",
+    actor: post.authorUri,
+    object: post.object,
+    ...(post.object["to"] !== undefined ? { to: post.object["to"] } : {}),
+    ...(post.object["cc"] !== undefined ? { cc: post.object["cc"] } : {}),
+    ...(typeof post.object["published"] === "string" ? { published: post.object["published"] } : {}),
+  };
+}
+
 function extractNoteObject(activity: unknown): Record<string, unknown> | null {
   if (typeof activity !== "object" || activity === null) return null;
   const act = activity as Record<string, unknown>;
@@ -1035,8 +1106,8 @@ export class InboundWorker {
       if (this.config.capabilityGate) {
         const gate = this.config.capabilityGate("ap.federation.ingress");
         if (!gate.allowed) {
-          await this.queue.ack("inbound", messageId);
           await this.queue.moveToDlq("inbound", envelope, gate.message || `Capability denied: ${gate.reasonCode || "feature_disabled"}`);
+          await this.queue.ack("inbound", messageId);
           logger.warn("Inbound processing skipped by capability gate", {
             envelopeId: envelope.envelopeId,
             capabilityId: "ap.federation.ingress",
@@ -1051,8 +1122,8 @@ export class InboundWorker {
       try {
         activity = JSON.parse(envelope.body);
       } catch (err) {
-        await this.queue.ack("inbound", messageId);
         await this.queue.moveToDlq("inbound", envelope, "Invalid JSON body");
+        await this.queue.ack("inbound", messageId);
         logger.warn("Invalid JSON in inbound envelope", { envelopeId: envelope.envelopeId });
         return;
       }
@@ -1063,15 +1134,44 @@ export class InboundWorker {
 
       if (!activity.type || !activity.actor) {
         metrics.inboundActivityPubActivities.inc({ stage: "rejected", activity_type: activityType });
-        await this.queue.ack("inbound", messageId);
         await this.queue.moveToDlq("inbound", envelope, "Missing required activity fields");
+        await this.queue.ack("inbound", messageId);
         logger.warn("Invalid activity structure", { envelopeId: envelope.envelopeId });
         return;
       }
 
       // Step 3: Resolve the verified actor, trusting only envelopes that were
       // verified by the enabled Fedify ingress path before they entered Redis.
-      const verifiedActorUri = await this.resolveVerifiedActorUri(messageId, envelope, activity);
+      // Origin reconciliation's Update/Delete has no signature: it stands only
+      // when the post's origin, read again here, confirms it.
+      let originReconciled: { authorUri: string; counts: OriginEngagementCounts | null; objectId: string } | null = null;
+      let verifiedActorUri: string | null;
+      if (envelope.headers["x-origin-reconciliation"] === "true" && !envelope.verification) {
+        const confirmed = await this.confirmOriginReconciliation(activity);
+        if (!confirmed.ok && confirmed.transient && envelope.attempt < 4) {
+          // The origin couldn't be read just now (rate limit, timeout, 5xx):
+          // try again later rather than lose the edit or delete.
+          const nextAttempt = envelope.attempt + 1;
+          await this.queue.enqueueInbound({ ...envelope, attempt: nextAttempt, notBeforeMs: Date.now() + backoffMs(nextAttempt) });
+          await this.queue.ack("inbound", messageId);
+          return;
+        }
+        if (!confirmed.ok) {
+          metrics.inboundActivityPubActivities.inc({ stage: "rejected", activity_type: activityType });
+          await this.queue.moveToDlq("inbound", envelope, `Origin reconciliation not confirmed: ${confirmed.reason}`);
+          await this.queue.ack("inbound", messageId);
+          logger.info("Origin reconciliation not confirmed by origin", {
+            envelopeId: envelope.envelopeId,
+            reason: confirmed.reason,
+          });
+          return;
+        }
+        activity = confirmed.activity;
+        originReconciled = { authorUri: confirmed.authorUri, counts: confirmed.counts, objectId: confirmed.objectId };
+        verifiedActorUri = confirmed.authorUri;
+      } else {
+        verifiedActorUri = await this.resolveVerifiedActorUri(messageId, envelope, activity);
+      }
       if (!verifiedActorUri) {
         return;
       }
@@ -1315,11 +1415,15 @@ export class InboundWorker {
       // events, relay webhook, replies backfill) must happen once per activity, not once per local
       // inbox that receives it. Claimed lazily, only where that work runs, so a delivery that fails
       // before reaching it leaves the claim for its retry or for another inbox's copy.
+      // A boost is also claimed by (actor, boosted object), unscoped: a remote server may send the
+      // same semantic boost under different activity ids to different local inboxes, and the
+      // per-inbox Announce claims below keep each forward, so this claim keeps the provider-wide
+      // work to one copy. It is taken only after the activity-id claim succeeds.
       let providerEffectsClaim: Promise<boolean> | undefined;
       const shouldRunProviderEffects = (): Promise<boolean> => {
         if (!providerEffectsClaim) {
           const guard = this.config.inboundIdempotencyGuard;
-          providerEffectsClaim =
+          const idClaim =
             activity.id && guard?.claimDeliveryIfNew
               ? guard.claimIfNew(String(activity.id)).catch((err: Error) => {
                   logger.warn("Provider-wide claim failed; running provider-wide work anyway", {
@@ -1329,6 +1433,23 @@ export class InboundWorker {
                   return true;
                 })
               : Promise.resolve(true);
+          const announceGuard = this.config.announceAggregator;
+          const boostedObjectId =
+            activityType === "Announce" && announceGuard ? extractAnnounceObjectId(activity) : null;
+          providerEffectsClaim =
+            announceGuard && boostedObjectId
+              ? idClaim.then(claimed =>
+                  claimed
+                    ? announceGuard.claimIfNew(verifiedActorUri, boostedObjectId).catch((err: Error) => {
+                        logger.warn("Provider-wide boost claim failed; running provider-wide work anyway", {
+                          envelopeId: envelope.envelopeId,
+                          error: err.message,
+                        });
+                        return true;
+                      })
+                    : false,
+                )
+              : idClaim;
         }
         return providerEffectsClaim;
       };
@@ -1362,9 +1483,21 @@ export class InboundWorker {
 
       // Step 4: Check if activity is public
       const isPublic = this.isPublicActivity(activity);
-      const searchEventMeta = isPublic
+      const baseSearchEventMeta = isPublic
         ? await this.buildPublicSearchEventMeta(activity, verifiedActorUri)
         : undefined;
+      const searchEventMeta: ActivityEventMeta | undefined = baseSearchEventMeta && originReconciled
+        ? {
+            ...baseSearchEventMeta,
+            originFetch: {
+              objectId: originReconciled.objectId,
+              authorUri: originReconciled.authorUri,
+              fetchedAt: Date.now(),
+              via: "origin-reconciliation",
+              ...(originReconciled.counts ? { counts: originReconciled.counts } : {}),
+            },
+          }
+        : baseSearchEventMeta;
 
       // Pre-compute recipient counts once for delivery metadata on Stream2 events.
       // Only meaningful for public activities; zero-fill otherwise.
@@ -1372,14 +1505,26 @@ export class InboundWorker {
         ? countActivityRecipients(activity, this.config.domain)
         : { total: 0, local: 0 };
 
-      // Step 4.1: Detect sidecar-managed actors by actor URI path.
-      // Sidecar actors (e.g. /users/relay) take the Stream2 fast-path regardless
-      // of whether they are on the local domain; ActivityPods never manages them.
+      // Step 4.1: Detect sidecar-managed actors by actor URI.
+      // Sidecar actors (e.g. https://<domain>/users/relay) take the Stream2
+      // fast-path; ActivityPods never manages them. Only OUR origin counts:
+      // a remote account that merely lives at /users/relay or /users/provider
+      // on another server is an ordinary remote actor and must still reach
+      // the local recipients it addressed. Without a configured domain we
+      // cannot tell, so we fail safe and forward normally.
       const isSidecarActor = (() => {
         if (!this.config.sidecarActorPaths) return false;
+        const localDomain = typeof this.config.domain === "string"
+          ? this.config.domain.trim().toLowerCase()
+          : "";
+        if (localDomain.length === 0) return false;
         try {
-          const actorPath = new URL(verifiedActorUri).pathname;
-          return this.config.sidecarActorPaths.has(actorPath);
+          const actorUrl = new URL(verifiedActorUri);
+          if (actorUrl.protocol !== "https:") return false;
+          if (actorUrl.host.toLowerCase() !== localDomain && actorUrl.hostname.toLowerCase() !== localDomain) {
+            return false;
+          }
+          return this.config.sidecarActorPaths.has(actorUrl.pathname);
         } catch {
           return false;
         }
@@ -1484,16 +1629,38 @@ export class InboundWorker {
         const pathWithoutInbox = envelope.path.replace(/\/inbox$/, "");
         if (this.config.sidecarActorPaths.has(pathWithoutInbox)) {
           metrics.inboundActivityPubActivities.inc({ stage: "sidecar_actor", activity_type: activityType });
+          if (
+            this.config.relayResponseHandler &&
+            (activityType === "Accept" || activityType === "Reject")
+          ) {
+            try {
+              const handled = await this.config.relayResponseHandler(verifiedActorUri, activity);
+              if (handled) {
+                metrics.inboundActivityPubActivities.inc({ stage: "relay_response", activity_type: activityType });
+              }
+            } catch (err: any) {
+              logger.warn("Failed to record relay response", {
+                envelopeId: envelope.envelopeId,
+                error: err?.message ?? String(err),
+              });
+            }
+          }
           await this.queue.ack("inbound", messageId);
           const runProviderEffects = await shouldRunProviderEffects();
-          if (isPublic && runProviderEffects) {
+          // Relay Announce{object: URL}: publish the verified, hydrated
+          // Announce instead of the content-less original (the message is
+          // already acked, so a failed fetch costs nothing but this event).
+          const relayHydrated = runProviderEffects
+            ? await this.hydrateRelayAnnounce(activity, verifiedActorUri, envelope)
+            : null;
+          if ((isPublic || relayHydrated) && runProviderEffects) {
             try {
               await this.redpanda.publishToStream2({
-                activity,
+                activity: relayHydrated?.activity ?? activity,
                 actorUri: verifiedActorUri,
                 receivedAt: envelope.receivedAt,
                 path: envelope.path,
-                meta: searchEventMeta,
+                meta: relayHydrated?.meta ?? searchEventMeta,
                 delivery: {
                   forwarding: "bypassed",
                   recipientCount: recipientCounts.total,
@@ -1548,8 +1715,8 @@ export class InboundWorker {
           forwardedSuccessfully = true;
         } catch (err: any) {
           metrics.inboundActivityPubActivities.inc({ stage: "failed_forward", activity_type: activityType });
-          await this.queue.ack("inbound", messageId);
           await this.queue.moveToDlq("inbound", envelope, `Bridge forward failed: ${err.message}`);
+          await this.queue.ack("inbound", messageId);
           logger.warn("Injectable bridge forward failed", {
             envelopeId: envelope.envelopeId,
             error: err.message,
@@ -1561,8 +1728,9 @@ export class InboundWorker {
 
         if (!forwardResult.success) {
           metrics.inboundActivityPubActivities.inc({ stage: "failed_forward", activity_type: activityType });
-          await this.queue.ack("inbound", messageId);
 
+          // Persist the DLQ entry or the retry first; acknowledge (and delete)
+          // the source only after its replacement exists.
           if (forwardResult.permanent || envelope.attempt >= MAX_INBOUND_ATTEMPTS) {
             await this.queue.moveToDlq(
               "inbound",
@@ -1592,6 +1760,7 @@ export class InboundWorker {
               error: forwardResult.error,
             });
           }
+          await this.queue.ack("inbound", messageId);
           return;
         }
         forwardedSuccessfully = true;
@@ -1599,15 +1768,20 @@ export class InboundWorker {
 
       // Steps 6-6.9 are provider-wide: once per activity, however many local inboxes receive it.
       if (await shouldRunProviderEffects()) {
+        // Step 5.9: a subscribed relay actor may deliver to a shared or user
+        // inbox rather than the relay actor's own; hydrate its Announces too.
+        const relayHydrated = this.isSubscribedRelayActor(verifiedActorUri)
+          ? await this.hydrateRelayAnnounce(activity, verifiedActorUri, envelope)
+          : null;
         // Step 6: Publish public activities to Stream2 (remote actors only).
-        if (isPublic) {
+        if (isPublic || relayHydrated) {
           try {
             await this.redpanda.publishToStream2({
-              activity,
+              activity: relayHydrated?.activity ?? activity,
               actorUri: verifiedActorUri,
               receivedAt: envelope.receivedAt,
               path: envelope.path,
-              meta: searchEventMeta,
+              meta: relayHydrated?.meta ?? searchEventMeta,
               delivery: {
                 forwarding: "attempted",
                 recipientCount: recipientCounts.total,
@@ -1668,24 +1842,14 @@ export class InboundWorker {
           );
         }
 
-        // Step 6.9: Mastodon-compatible replies backfill (fault-isolated).
-        // For incoming Create/Announce/Update wrapping a Note, trigger async
-        // recursive fetching of the replies collection from origin servers.
-        // This implements the same convention as Mastodon's FetchAllRepliesWorker
-        // (merged in PR #32615) to ensure conversation threads are hydrated.
-        if (this.config.repliesBackfillService && isPublic) {
-          const noteObject = extractNoteObject(activity);
-          if (noteObject) {
-            this.config.repliesBackfillService.triggerFromActivity(activity).catch((err: Error) => {
-              logger.warn("[replies-backfill] trigger error (swallowed)", {
-                envelopeId: envelope.envelopeId,
-                error: err.message,
-              });
-            });
-          }
+        // Step 6.9: Conversation backfill (fault-isolated, not awaited).
+        // Not for what origin reconciliation re-applied: that would only
+        // start the same work again for a post we already handled.
+        if (this.config.conversationBackfillService && (isPublic || relayHydrated) && !originReconciled) {
+          this.triggerConversationBackfill(activity, verifiedActorUri, envelope.envelopeId, relayHydrated?.activity?.["object"]);
         }
 
-        if (this.config.originReconciliationService && isPublic) {
+        if (this.config.originReconciliationService && isPublic && !originReconciled) {
           const noteObject = extractNoteObject(activity);
           if (noteObject) {
             this.config.originReconciliationService.scheduleFromActivity(activity).catch((err: Error) => {
@@ -1722,11 +1886,28 @@ export class InboundWorker {
       });
 
     } catch (err: any) {
+      if (isRedisStreamCapacityError(err)) {
+        // Queue or DLQ is full: leave the source pending so it is reclaimed
+        // later, instead of acknowledging (and deleting) unfinished work.
+        logger.warn("Inbound envelope left pending: Redis stream at capacity", {
+          envelopeId: envelope.envelopeId,
+          error: err.message,
+        });
+        return;
+      }
       logger.error("Error processing inbound envelope", { 
         envelopeId: envelope.envelopeId, 
         error: err.message 
       });
-      await this.queue.ack("inbound", messageId);
+      try {
+        await this.queue.moveToDlq("inbound", envelope, `Worker processing error: ${err?.message ?? String(err)}`);
+        await this.queue.ack("inbound", messageId);
+      } catch (dlqError: any) {
+        logger.error("Inbound envelope left pending: DLQ write failed", {
+          envelopeId: envelope.envelopeId,
+          error: dlqError?.message ?? String(dlqError),
+        });
+      }
     } finally {
       this.activeJobs--;
     }
@@ -1753,12 +1934,12 @@ export class InboundWorker {
     if (!verification.valid || !verification.actorUri) {
       const activityType = this.normalizeActivityType(activity?.type);
       metrics.inboundActivityPubActivities.inc({ stage: "rejected", activity_type: activityType });
-      await this.queue.ack("inbound", messageId);
       await this.queue.moveToDlq(
         "inbound",
         envelope,
         `Signature verification failed: ${verification.error}`,
       );
+      await this.queue.ack("inbound", messageId);
       logger.warn("Signature verification failed", {
         envelopeId: envelope.envelopeId,
         error: verification.error,
@@ -1797,12 +1978,12 @@ export class InboundWorker {
 
     if (!activityActorUri) {
       metrics.inboundActivityPubActivities.inc({ stage: "rejected", activity_type: activityType });
-      await this.queue.ack("inbound", messageId);
       await this.queue.moveToDlq(
         "inbound",
         envelope,
         "Activity actor is missing a resolvable URI",
       );
+      await this.queue.ack("inbound", messageId);
       logger.warn("Inbound activity actor URI missing", {
         envelopeId: envelope.envelopeId,
         verificationSource,
@@ -1810,14 +1991,23 @@ export class InboundWorker {
       return null;
     }
 
+    if (activityActorUri !== verifiedActorUri && this.isSubscribedRelayActor(verifiedActorUri)) {
+      // A Mastodon-style relay forwards other servers' activities under its
+      // own HTTP signature. The relay's word is not the author's, so the
+      // content is taken only by fetching it from its origin (Step 5.9's
+      // hydration path); the forwarded copy itself is never trusted.
+      await this.handleRelayForwardedActivity(messageId, envelope, activity, verifiedActorUri, activityActorUri);
+      return null;
+    }
+
     if (activityActorUri !== verifiedActorUri) {
       metrics.inboundActivityPubActivities.inc({ stage: "rejected", activity_type: activityType });
-      await this.queue.ack("inbound", messageId);
       await this.queue.moveToDlq(
         "inbound",
         envelope,
         `Verified actor mismatch: envelope actor ${verifiedActorUri} != activity actor ${activityActorUri}`,
       );
+      await this.queue.ack("inbound", messageId);
       logger.warn("Inbound activity rejected due to actor mismatch", {
         envelopeId: envelope.envelopeId,
         verificationSource,
@@ -1991,6 +2181,356 @@ export class InboundWorker {
     }
 
     return record;
+  }
+
+  /**
+   * A subscribed relay passed on someone else's public Create. Fetch the
+   * object from its origin, screen it as a relay Announce would be, and
+   * publish it to Stream2. Anything else a relay passes on (Update, Delete,
+   * Announce from others) is acknowledged and dropped: without the author's
+   * own signature it proves nothing, and the origin is the authority.
+   */
+  private async handleRelayForwardedActivity(
+    messageId: string,
+    envelope: InboundEnvelope,
+    activity: any,
+    relayActorUri: string,
+    authorUri: string,
+  ): Promise<void> {
+    const activityType = this.normalizeActivityType(activity?.type);
+    const rawObject = activity?.object;
+    const objectId = typeof rawObject === "string"
+      ? rawObject
+      : typeof rawObject?.id === "string" ? rawObject.id : null;
+
+    let hydrated: { activity: Record<string, unknown>; meta: ActivityEventMeta } | null = null;
+    if (activityType === "Create" && objectId) {
+      hydrated = await this.hydrateRelayAnnounce(
+        { type: "Announce", actor: relayActorUri, object: objectId },
+        relayActorUri,
+        envelope,
+      );
+    }
+
+    if (hydrated) {
+      try {
+        await this.redpanda.publishToStream2({
+          activity: hydrated.activity,
+          actorUri: relayActorUri,
+          receivedAt: envelope.receivedAt,
+          path: envelope.path,
+          meta: hydrated.meta,
+          delivery: { forwarding: "attempted", recipientCount: 0, localRecipientCount: 0 },
+        });
+        metrics.inboundActivityPubActivities.inc({ stage: "processed", activity_type: activityType });
+      } catch (err: any) {
+        logger.error("Failed to publish relay-forwarded post to Stream2", {
+          envelopeId: envelope.envelopeId,
+          error: err?.message ?? String(err),
+        });
+      }
+    } else {
+      metrics.inboundActivityPubActivities.inc({ stage: "skipped", activity_type: activityType });
+    }
+
+    await this.queue.ack("inbound", messageId);
+    logger.info("Relay-forwarded activity handled", {
+      envelopeId: envelope.envelopeId,
+      relayActorUri,
+      authorUri,
+      activityType,
+      objectId,
+      outcome: hydrated ? "hydrated" : "dropped",
+    });
+  }
+
+  private isSubscribedRelayActor(actorUri: string): boolean {
+    const relays = this.config.relayActorUris;
+    if (!relays || relays.size === 0) return false;
+    if (relays.has(actorUri)) return true;
+    try {
+      return relays.has(new URL(actorUri).href);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Confirms an origin reconciliation Update/Delete by reading the post from
+   * its own server again: an Update stands as the post now served there (by
+   * its verified author); a Delete stands when the origin serves a Tombstone
+   * or says 404/410, and the deleting actor is on the post's own host. The
+   * envelope's copy of the post is never used.
+   */
+  private async confirmOriginReconciliation(activity: any): Promise<
+    | { ok: true; activity: Record<string, unknown>; authorUri: string; objectId: string; counts: OriginEngagementCounts | null }
+    | { ok: false; reason: string; transient?: boolean }
+  > {
+    const fetch = this.config.originConfirmFetch;
+    if (!fetch) return { ok: false, reason: "no-origin-fetch" };
+    const type = activity?.type;
+    if (type !== "Update" && type !== "Delete") return { ok: false, reason: "unsupported-type" };
+    const objectId = refOfValue(activity.object);
+    const objectHost = objectId ? httpsHost(objectId) : null;
+    if (!objectId || !objectHost) return { ok: false, reason: "invalid-object" };
+
+    let fetched: RemoteFetchResult;
+    try {
+      fetched = await fetch({ url: objectId });
+    } catch {
+      return { ok: false, reason: "fetch-failed", transient: true };
+    }
+    if (
+      !fetched.ok &&
+      (["rate-limited", "timeout", "network", "signing-failed"].includes(fetched.reason) ||
+        (fetched.reason === "remote-status" && (fetched.status >= 500 || fetched.status === 429)))
+    ) {
+      return { ok: false, reason: `fetch-${fetched.reason}`, transient: true };
+    }
+
+    if (type === "Delete") {
+      const actorUri = refOfValue(activity.actor);
+      if (!actorUri || httpsHost(actorUri) !== objectHost) return { ok: false, reason: "cross-origin-actor" };
+      // Only an explicit answer counts: 410 Gone or a Tombstone. A 404 may
+      // just mean the post isn't visible to the instance actor (followers-
+      // only, direct), which says nothing about whether it was deleted.
+      const gone =
+        (!fetched.ok && fetched.reason === "remote-status" && fetched.status === 410) ||
+        (fetched.ok && fetched.body && typeof fetched.body === "object" && (fetched.body as any).type === "Tombstone" && (fetched.body as any).id === objectId);
+      if (!gone) return { ok: false, reason: "origin-not-gone" };
+      return {
+        ok: true,
+        authorUri: actorUri,
+        objectId,
+        counts: null,
+        activity: {
+          "@context": "https://www.w3.org/ns/activitystreams",
+          type: "Delete",
+          id: `urn:fedify-sidecar:origin-reconcile:${createHash("sha256").update(`delete:${objectId}`).digest("hex")}`,
+          actor: actorUri,
+          object: objectId,
+          to: ["https://www.w3.org/ns/activitystreams#Public"],
+        },
+      };
+    }
+
+    if (!fetched.ok) return { ok: false, reason: `fetch-${fetched.reason}` };
+    const verdict = verifyOriginPost(objectId, fetched.body);
+    if (!verdict.ok) return { ok: false, reason: verdict.reason };
+    const post = verdict.post;
+    return {
+      ok: true,
+      authorUri: post.authorUri,
+      objectId,
+      counts: post.counts,
+      activity: {
+        "@context": "https://www.w3.org/ns/activitystreams",
+        type: "Update",
+        id: `urn:fedify-sidecar:origin-reconcile:${createHash("sha256").update(`update:${objectId}:${JSON.stringify(post.object)}`).digest("hex")}`,
+        actor: post.authorUri,
+        object: post.object,
+        ...(post.object["to"] !== undefined ? { to: post.object["to"] } : {}),
+        ...(post.object["cc"] !== undefined ? { cc: post.object["cc"] } : {}),
+      },
+    };
+  }
+
+  /**
+   * Starts a conversation backfill for a public post that just arrived.
+   *
+   * - Create/Update from the post's own author: the delivered post (its
+   *   signature was verified) gives the parent, context and replies to
+   *   follow; it is not fetched again.
+   * - Announce: only the announced post's address is used; the booster's
+   *   inline copy is never trusted, so the post is fetched from its origin.
+   */
+  private triggerConversationBackfill(
+    activity: any,
+    verifiedActorUri: string,
+    envelopeId: string,
+    /** The announced post as hydration read and verified it from its origin, if it did. */
+    hydratedPost?: unknown,
+  ): void {
+    const service = this.config.conversationBackfillService;
+    if (!service) return;
+    const type = activity?.type;
+    let input: { deliveredPost?: Record<string, unknown>; postId?: string } | null = null;
+    if (type === "Create" || type === "Update") {
+      const post = extractNoteObject(activity);
+      const author = post ? refOfValue(Array.isArray(post["attributedTo"]) ? post["attributedTo"][0] : post["attributedTo"]) : null;
+      // Only replies start a pass: a new first post has no conversation yet.
+      if (post && typeof post["id"] === "string" && author === verifiedActorUri && post["inReplyTo"]) {
+        input = { deliveredPost: post };
+      }
+    } else if (type === "Announce") {
+      const hydrated = hydratedPost && typeof hydratedPost === "object" ? (hydratedPost as Record<string, unknown>) : null;
+      if (hydrated && typeof hydrated["id"] === "string") {
+        // Already read from its origin and verified: no second fetch, and
+        // only a reply has a conversation to bring in yet.
+        if (hydrated["inReplyTo"]) input = { deliveredPost: hydrated };
+      } else {
+        const postId = refOfValue(activity.object);
+        if (postId) input = { postId };
+      }
+    }
+    if (!input) return;
+    service.trigger(input, this.conversationBackfillSink(envelopeId)).catch((err: unknown) => {
+      logger.warn("[conversation-backfill] pass error (swallowed)", {
+        envelopeId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+  }
+
+  /**
+   * Where backfilled posts go: the same author screen as relay hydration
+   * (domain block, MRF subject policy, spam), then Stream2 as the author's
+   * post, marked `originFetch` so downstream knows it was read from its
+   * origin rather than delivered.
+   */
+  private conversationBackfillSink(requestId: string): ConversationBackfillSink {
+    return {
+      screen: (post: VerifiedOriginPost) =>
+        this.screenOriginObject(
+          { objectId: post.objectId, object: post.object, authorUri: post.authorUri, authorHost: post.authorHost },
+          requestId,
+        ),
+      publish: async (post: VerifiedOriginPost, route: BackfillRoute, threadKey: string | null) => {
+        const baseMeta = await this.buildPublicSearchEventMeta(post.object, post.authorUri).catch(() => undefined);
+        const meta: ActivityEventMeta = {
+          ...(baseMeta ?? { isPublicActivity: true, visibility: post.visibility }),
+          originFetch: {
+            objectId: post.objectId,
+            authorUri: post.authorUri,
+            fetchedAt: Date.now(),
+            via: "conversation-backfill",
+            route,
+            ...(threadKey ? { threadKey } : {}),
+            ...(post.counts ? { counts: post.counts } : {}),
+          },
+        };
+        await this.redpanda.publishToStream2({
+          activity: originFetchedCreate(post),
+          actorUri: post.authorUri,
+          receivedAt: Date.now(),
+          path: "conversation-backfill",
+          meta,
+          delivery: { forwarding: "skipped", recipientCount: 0, localRecipientCount: 0 },
+        });
+      },
+    };
+  }
+
+  /**
+   * Hydrate a relay's Announce{object: URL}. Never throws: any failure is
+   * counted and logged and the caller falls back to the original activity.
+   * Returns null when nothing was hydrated.
+   */
+  private async hydrateRelayAnnounce(
+    activity: any,
+    relayActorUri: string,
+    envelope: InboundEnvelope,
+  ): Promise<{ activity: Record<string, unknown>; meta: ActivityEventMeta } | null> {
+    const hydrator = this.config.relayAnnounceHydrator;
+    if (!hydrator || activity?.type !== "Announce" || typeof activity?.object !== "string") return null;
+
+    try {
+      const outcome = await hydrator.hydrate(activity as Record<string, unknown>, (input) =>
+        this.screenRelayHydratedObject(input, envelope),
+      );
+      if (outcome.status !== "hydrated") {
+        metrics.apRelayHydration.inc({ outcome: outcome.status, reason: outcome.reason });
+        const details = {
+          envelopeId: envelope.envelopeId,
+          relayActorUri,
+          objectId: activity.object,
+          outcome: outcome.status,
+          reason: outcome.reason,
+          ...(outcome.status === "rejected" && outcome.detail ? { detail: outcome.detail } : {}),
+        };
+        if (outcome.status === "rejected") logger.info("Relay Announce not hydrated", details);
+        else logger.debug("Relay Announce not hydrated", details);
+        return null;
+      }
+
+      const baseMeta = await this.buildPublicSearchEventMeta(outcome.object, outcome.authorUri).catch(() => undefined);
+      const meta: ActivityEventMeta = {
+        ...(baseMeta ?? { isPublicActivity: true, visibility: "public" as const }),
+        relayHydration: {
+          relayActorUri,
+          objectId: outcome.objectId,
+          authorUri: outcome.authorUri,
+          hydratedAt: Date.now(),
+        },
+      };
+      metrics.apRelayHydration.inc({ outcome: "hydrated", reason: "ok" });
+      logger.debug("Relay Announce hydrated", {
+        envelopeId: envelope.envelopeId,
+        relayActorUri,
+        objectId: outcome.objectId,
+        authorUri: outcome.authorUri,
+      });
+      return { activity: outcome.activity, meta };
+    } catch (err: any) {
+      metrics.apRelayHydration.inc({ outcome: "error", reason: "exception" });
+      logger.warn("Relay Announce hydration failed (non-fatal)", {
+        envelopeId: envelope.envelopeId,
+        relayActorUri,
+        error: err?.message ?? String(err),
+      });
+      return null;
+    }
+  }
+
+  /**
+   * The relay's Announce already passed Steps 3.5b-3.62 as the relay actor.
+   * The object it points at is someone else's, so the same domain-block,
+   * MRF subject-policy and spam checks run again for that author before the
+   * content may enter a downstream public stream.
+   */
+  private async screenRelayHydratedObject(
+    input: RelayObjectScreenInput,
+    envelope: InboundEnvelope,
+  ): Promise<string | null> {
+    return this.screenOriginObject(input, envelope.envelopeId);
+  }
+
+  /** Author screen for a post read from its origin rather than delivered by its author. */
+  private async screenOriginObject(input: RelayObjectScreenInput, requestId: string): Promise<string | null> {
+    if (await this.queue.isDomainBlocked(input.authorHost)) return "domain-blocked";
+
+    const subjectDecision = await evaluateActivityPubSubjectPolicy(
+      this.config.getMrfAdminStore?.() ?? null,
+      {
+        activityId: input.objectId,
+        actorUri: input.authorUri,
+        originHost: input.authorHost,
+        visibility: "public",
+      },
+      { requestId },
+    );
+    if (subjectDecision && (subjectDecision.appliedAction === "filter" || subjectDecision.appliedAction === "reject")) {
+      return "subject-policy";
+    }
+
+    if (this.config.spamEvaluator) {
+      const actorDocument = await this.fetchActorDocument(input.authorUri).catch(() => null);
+      const spamDecision = await this.config.spamEvaluator.evaluateAp({
+        activityId: input.objectId,
+        actorUri: input.authorUri,
+        actorDocument,
+        // Evaluation-only view of the object as its author's post; this is
+        // never published (Stream2 gets the relay's Announce).
+        activity: { type: "Create", id: input.objectId, actor: input.authorUri, object: input.object },
+        originHost: input.authorHost,
+        visibility: "public",
+        requestId,
+      });
+      if (spamDecision && (spamDecision.appliedAction === "filter" || spamDecision.appliedAction === "reject")) {
+        return "spam";
+      }
+    }
+    return null;
   }
 
   private async buildPublicSearchEventMeta(

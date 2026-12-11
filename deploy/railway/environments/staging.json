@@ -1,0 +1,8 @@
+{
+  "RAILWAY_ENVIRONMENT_ID": "ec8fdfe3-31f3-4a77-8ef7-f9c7caa847df",
+  "RAILWAY_SERVICE_MEDIA_PIPELINE": "958c55c2-e0d2-44cf-b867-9d9823ae84ed",
+  "RAILWAY_SERVICES_MEDIA_WORKERS": "6b56360f-14c9-4369-b31e-0a2cf7f15f5d",
+  "RAILWAY_SERVICE_FEDIFY_SIDECAR": "6b9032d8-bf46-4cf6-abe5-db1f757443ce",
+  "SIDECAR_BASE_URL": "https://fedify-sidecar-staging.up.railway.app",
+  "MEDIA_PIPELINE_BASE_URL": "https://media-pipeline-staging.up.railway.app"
+}

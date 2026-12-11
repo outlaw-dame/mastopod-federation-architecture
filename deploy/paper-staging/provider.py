@@ -26,7 +26,8 @@ def add_provider(destination, checkout, lock, config, run, write):
     write(destination / "secrets/fuseki", password + "\n")
     private_env = {"SEMAPPS_JENA_PASSWORD": password}
     for name in ("SEMAPPS_COOKIE_SECRET", "ACTIVITYPODS_TOKEN", "SIDECAR_TOKEN", "SIGNING_API_TOKEN",
-                 "ATPROTO_MIGRATION_SECRET_ENC_KEY_HEX", "OAUTH_REFRESH_TOKEN_ENC_KEY_HEX"):
+                 "ATPROTO_MIGRATION_SECRET_ENC_KEY_HEX", "OAUTH_REFRESH_TOKEN_ENC_KEY_HEX",
+                 "ATPROTO_SYNC_SECRET_KEY", "OAUTH_SESSION_SECRET"):
         private_env[name] = secrets.token_hex(32)
     write(destination / "secrets/provider.json", json.dumps(private_env))
     # This physically separate Jena store is rehearsal-only. Its projection,
@@ -150,9 +151,9 @@ exec /jena-fuseki/fuseki-server
             "healthcheck": {"test": ["CMD-SHELL", "wget -q -O /dev/null 'http://localhost:3030/$$/ping'"],
                 "interval": "3s", "timeout": "3s", "retries": 40}},
         "redis": {"image": lock["redis_image"], "profiles": ["provider"], "networks": ["authority"],
-            "command": ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory-policy", "noeviction"],
+            "command": ["valkey-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory", "192mb", "--maxmemory-policy", "noeviction"],
             "volumes": ["redis:/data"], "mem_limit": "256m", "restart": "no",
-            "healthcheck": {"test": ["CMD", "redis-cli", "ping"], "interval": "3s", "timeout": "3s", "retries": 20}},
+            "healthcheck": {"test": ["CMD", "valkey-cli", "ping"], "interval": "3s", "timeout": "3s", "retries": 20}},
         "provider": {"build": {"context": "./provider-build", "dockerfile": "Backend.Dockerfile"},
             "profiles": ["provider"], "environment": env, "networks": ["authority", "provider-egress"],
             "volumes": ["./secrets/provider.json:/run/provider-secrets.json:ro", "./certificates/ca.crt:/run/staging-ca.crt:ro",

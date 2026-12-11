@@ -6,7 +6,7 @@ import {
   extractContextHistoryUri,
   extractId,
   extractRepliesUri,
-} from "../replies-backfill/RepliesBackfillService.js";
+} from "../conversation-backfill/apRefs.js";
 import { logger } from "../../utils/logger.js";
 
 const DEFAULT_INITIAL_DELAY_MS = 30_000;

@@ -7,6 +7,7 @@ import { isValidDid, isValidHandle } from "../identity/HandleResolutionReader.js
 export interface DidDocRedisCache {
   get(key: string): Promise<string | null>;
   set(key: string, value: string, exFlag: "EX", ttlSeconds: number): Promise<unknown>;
+  del?(...keys: string[]): Promise<unknown>;
 }
 
 export interface HttpAtIdentityResolverOptions {
@@ -47,6 +48,13 @@ export class HttpAtIdentityResolver implements AtIdentityResolver {
     expiresAt: number;
   }>();
   private readonly inFlightResolutions = new Map<string, Promise<ResolvedAtIdentityDocument>>();
+  /**
+   * DIDs whose cached document was set aside by invalidate(): the next
+   * lookup asks the authority, and falls back to the set-aside document if
+   * the authority can't be reached, so an outage never costs a working key.
+   */
+  private readonly setAside = new Map<string, ResolvedAtIdentityDocument | null>();
+  private readonly generation = new Map<string, number>();
   private readonly redisCache: DidDocRedisCache | null;
   private readonly redisCacheTtlSeconds: number;
 
@@ -108,6 +116,24 @@ export class HttpAtIdentityResolver implements AtIdentityResolver {
     }
   }
 
+  public async invalidate(did: string): Promise<void> {
+    const previous = this.didDocumentCache.get(did)?.resolved ?? this.setAside.get(did) ?? null;
+    if (this.setAside.size >= this.didDocumentCacheMaxEntries && !this.setAside.has(did)) {
+      const oldest = this.setAside.keys().next().value;
+      if (oldest !== undefined) {
+        this.setAside.delete(oldest);
+        this.generation.delete(oldest);
+      }
+    }
+    this.setAside.set(did, previous);
+    this.didDocumentCache.delete(did);
+    this.failedResolutionCache.delete(did);
+    // A lookup already under way may return the old document; don't let it
+    // be cached or shared with callers that asked after this point.
+    this.inFlightResolutions.delete(did);
+    this.generation.set(did, (this.generation.get(did) ?? 0) + 1);
+  }
+
   public async resolveDocument(did: string): Promise<ResolvedAtIdentityDocument> {
     if (!isValidDid(did)) {
       throw new Error(`Unsupported or invalid DID: ${did}`);
@@ -134,7 +160,8 @@ export class HttpAtIdentityResolver implements AtIdentityResolver {
       }
     }
 
-    if (this.redisCache) {
+    // After invalidate() the shared Redis copy is what is in doubt too.
+    if (this.redisCache && !this.setAside.has(did)) {
       try {
         const raw = await this.redisCache.get(`at:did:doc:${did}`);
         if (raw) {
@@ -163,6 +190,7 @@ export class HttpAtIdentityResolver implements AtIdentityResolver {
 
     private async resolveDocumentInner(did: string): Promise<ResolvedAtIdentityDocument> {
       this._fetchAttempts += 1;
+      const generation = this.generation.get(did) ?? 0;
       const didDocumentUrl = buildDidResolutionUrl(did);
     let didDocument: Record<string, unknown>;
     try {
@@ -171,6 +199,13 @@ export class HttpAtIdentityResolver implements AtIdentityResolver {
         maxBytes: this.maxJsonBytes,
       });
     } catch (error) {
+      const fallback = this.setAside.get(did);
+      if (fallback) {
+        // Keep using the last good document for a short while and ask the
+        // authority again after that.
+        this.didDocumentCache.set(did, { resolved: fallback, expiresAt: Date.now() + 30_000 });
+        return fallback;
+      }
       if (this.failedResolutionCacheTtlMs > 0) {
         this.failedResolutionCache.set(did, {
           reason: error instanceof Error ? error.message : String(error),
@@ -194,7 +229,11 @@ export class HttpAtIdentityResolver implements AtIdentityResolver {
       pdsEndpoint,
     };
 
-    this.cacheDidDocument(did, resolved);
+    if ((this.generation.get(did) ?? 0) === generation) {
+      this.setAside.delete(did);
+      this.generation.delete(did);
+      this.cacheDidDocument(did, resolved);
+    }
     return resolved;
   }
 
@@ -213,6 +252,15 @@ export class HttpAtIdentityResolver implements AtIdentityResolver {
     } catch {
       return "handle.invalid";
     }
+  }
+
+  /**
+   * The DID a handle claims (DNS TXT, then /.well-known/atproto-did), or null.
+   * One direction only: callers that act on the DID must check that the DID
+   * document names the handle back (resolveDocument(did).handle === handle).
+   */
+  public async resolveHandleToDid(handle: string): Promise<string | null> {
+    return this.resolveHandle(handle.trim().toLowerCase());
   }
 
   private async resolveHandle(handle: string): Promise<string | null> {

@@ -1,9 +1,12 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { CanonicalAsset } from '../contracts/CanonicalAsset';
+import { CanonicalAsset, type MediaAlternate } from '../contracts/CanonicalAsset';
 import { config } from '../config/config';
+import { commandOptions } from 'redis';
 import { initRedis, redis } from '../queue/redisClient';
+import { decodeAssetRecord, encodeAssetRecord } from './assetRecordCodec';
 import { mergePlaybackVariants, mergeStreamingManifests } from '../utils/playbackVariants';
+import { objectKeyFromCanonicalMediaUrl } from './cdnUrlBuilder';
 
 const redisIndexKey = `${config.assetStoreRedisPrefix}:ids`;
 const redisReadBatchSize = 128;
@@ -58,6 +61,13 @@ export function mergeCanonicalAsset(existing: CanonicalAsset, incoming: Canonica
     }, incoming);
   }
 
+  // A public record keeps public URLs only: a private ingest of the same bytes
+  // can't fill its gaps with private-tier objects, which unsigned delivery
+  // refuses, and which would then block a later public copy of that variant.
+  if (assetVisibility(existing) === 'public' && assetVisibility(incoming) === 'private') {
+    incoming = withoutPrivateTierUrls(incoming);
+  }
+
   const firstSeenAt = existing.firstSeenAt || existing.createdAt || incoming.firstSeenAt || incoming.createdAt;
   const ownerIds = [...new Set([
     ...(Array.isArray(existing.ownerIds) ? existing.ownerIds : []),
@@ -87,6 +97,7 @@ export function mergeCanonicalAsset(existing: CanonicalAsset, incoming: Canonica
       preview: mergeOptionalString(existing.variants.preview, incoming.variants.preview),
       thumbnail: mergeOptionalString(existing.variants.thumbnail, incoming.variants.thumbnail),
       playback: mergePlaybackVariants(existing.variants.playback, incoming.variants.playback),
+      alternates: mergeAlternates(existing.variants.alternates, incoming.variants.alternates),
       streaming: mergeStreamingManifests(existing.variants.streaming, incoming.variants.streaming)
     },
     alt: mergeOptionalString(existing.alt, incoming.alt),
@@ -98,6 +109,57 @@ export function mergeCanonicalAsset(existing: CanonicalAsset, incoming: Canonica
     ingestCount: (existing.ingestCount ?? 1) + 1
   };
 }
+
+/** True for a URL of an object in the private tier (private/ or private-transient/). */
+export function isPrivateTierUrl(url: string | undefined): boolean {
+  if (!url) return false;
+  const privateBase = config.mediaPrivateBaseUrl?.replace(/\/$/, '');
+  const publicBase = config.mediaObjectPublicBaseUrl?.replace(/\/$/, '');
+  if (privateBase && privateBase !== publicBase && url.startsWith(`${privateBase}/`)) return true;
+  const key = objectKeyFromCanonicalMediaUrl(url);
+  if (key) return key.startsWith('private/') || key.startsWith('private-transient/');
+  try {
+    return /(^|\/)private(-transient)?\//.test(new URL(url).pathname);
+  } catch {
+    return false;
+  }
+}
+
+function publicUrl(url: string | undefined): string | undefined {
+  return url && !isPrivateTierUrl(url) ? url : undefined;
+}
+
+function withoutPrivateTierUrls(asset: CanonicalAsset): CanonicalAsset {
+  const { variants } = asset;
+  return {
+    ...asset,
+    gatewayUrl: publicUrl(asset.gatewayUrl),
+    variants: {
+      ...variants,
+      original: publicUrl(variants.original) ?? '',
+      preview: publicUrl(variants.preview),
+      thumbnail: publicUrl(variants.thumbnail),
+      playback: variants.playback?.filter((item) => !isPrivateTierUrl(item.url)),
+      alternates: variants.alternates?.filter((item) => !isPrivateTierUrl(item.url)),
+      streaming: variants.streaming?.filter(
+        (item) => !isPrivateTierUrl(item.url) && !(item.variants ?? []).some((variant) => isPrivateTierUrl(variant.url))
+      )
+    }
+  };
+}
+
+/** One alternate per format; the first one recorded for a format stays. */
+function mergeAlternates(existing?: MediaAlternate[], incoming?: MediaAlternate[]): MediaAlternate[] | undefined {
+  const byType = new Map<string, MediaAlternate>();
+  for (const alternate of [...(existing ?? []), ...(incoming ?? [])]) {
+    if (alternate?.url && alternate.mimeType && !byType.has(alternate.mimeType)) byType.set(alternate.mimeType, alternate);
+  }
+  return byType.size > 0 ? [...byType.values()] : undefined;
+}
+
+// Records are bytes: deflated (see assetRecordCodec) or, from before, JSON.
+const asBuffers = () => commandOptions({ returnBuffers: true });
+const encodeRecord = (asset: CanonicalAsset): Buffer => encodeAssetRecord(asset, config.assetStoreCompression);
 
 function redisAssetKey(assetId: string): string {
   return `${config.assetStoreRedisPrefix}:${assetId}`;
@@ -119,7 +181,7 @@ async function pruneStaleRedisAssetIds(assetIds: string[]): Promise<void> {
 
 async function saveRedisAsset(asset: CanonicalAsset): Promise<CanonicalAsset> {
   const key = redisAssetKey(asset.assetId);
-  const payload = JSON.stringify(asset);
+  const payload = encodeRecord(asset);
   const setResult = await redis.set(key, payload, { NX: true });
   if (setResult === 'OK') {
     await redis.sAdd(redisIndexKey, asset.assetId);
@@ -128,7 +190,7 @@ async function saveRedisAsset(asset: CanonicalAsset): Promise<CanonicalAsset> {
 
   for (let attempt = 0; attempt < 3; attempt += 1) {
     await redis.watch(key);
-    const existingRaw = await redis.get(key);
+    const existingRaw = await redis.get(asBuffers(), key);
     if (!existingRaw) {
       await redis.unwatch();
       const retryResult = await redis.set(key, payload, { NX: true });
@@ -139,9 +201,9 @@ async function saveRedisAsset(asset: CanonicalAsset): Promise<CanonicalAsset> {
       continue;
     }
 
-    const merged = mergeCanonicalAsset(JSON.parse(existingRaw) as CanonicalAsset, asset);
+    const merged = mergeCanonicalAsset(decodeAssetRecord(existingRaw), asset);
     const transaction = redis.multi();
-    transaction.set(key, JSON.stringify(merged));
+    transaction.set(key, encodeRecord(merged));
     transaction.sAdd(redisIndexKey, asset.assetId);
     const execResult = await transaction.exec();
     if (execResult !== null) {
@@ -149,19 +211,19 @@ async function saveRedisAsset(asset: CanonicalAsset): Promise<CanonicalAsset> {
     }
   }
 
-  const existing = await redis.get(key);
+  const existing = await redis.get(asBuffers(), key);
   if (!existing) {
     return asset;
   }
 
-  const merged = mergeCanonicalAsset(JSON.parse(existing) as CanonicalAsset, asset);
-  await redis.set(key, JSON.stringify(merged));
+  const merged = mergeCanonicalAsset(decodeAssetRecord(existing), asset);
+  await redis.set(key, encodeRecord(merged));
   return merged;
 }
 
 async function replaceRedisAsset(asset: CanonicalAsset): Promise<CanonicalAsset> {
   const key = redisAssetKey(asset.assetId);
-  await redis.set(key, JSON.stringify(asset));
+  await redis.set(key, encodeRecord(asset));
   await redis.sAdd(redisIndexKey, asset.assetId);
   return asset;
 }
@@ -214,8 +276,8 @@ export async function replaceAsset(asset: CanonicalAsset): Promise<CanonicalAsse
 export async function loadAsset(assetId: string): Promise<CanonicalAsset | null> {
   if (config.assetStoreBackend === 'redis') {
     await initRedis();
-    const row = await redis.get(redisAssetKey(assetId));
-    return row ? JSON.parse(row) as CanonicalAsset : null;
+    const row = await redis.get(asBuffers(), redisAssetKey(assetId));
+    return row ? decodeAssetRecord(row) : null;
   }
 
   await ensureStore();
@@ -236,7 +298,7 @@ export async function loadAllAssets(): Promise<CanonicalAsset[]> {
       if (batch.length === 0) return;
       const ids = batch;
       batch = [];
-      const rows = await redis.mGet(ids.map(redisAssetKey));
+      const rows = await redis.mGet(asBuffers(), ids.map(redisAssetKey));
       const staleIds: string[] = [];
 
       for (let index = 0; index < ids.length; index += 1) {
@@ -245,7 +307,7 @@ export async function loadAllAssets(): Promise<CanonicalAsset[]> {
           staleIds.push(ids[index]);
           continue;
         }
-        assets.push(JSON.parse(row) as CanonicalAsset);
+        assets.push(decodeAssetRecord(row));
       }
 
       await pruneStaleRedisAssetIds(staleIds);

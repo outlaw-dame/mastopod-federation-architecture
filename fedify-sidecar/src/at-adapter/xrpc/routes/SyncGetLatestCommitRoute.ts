@@ -1,19 +1,18 @@
 /**
  * V6.5 Phase 4: com.atproto.sync.getLatestCommit
  *
- * Returns the current commit CID and revision for a hosted repo.
- * Includes the Atproto-Repo-Rev header as a synchronisation hint.
+ * Returns the current commit CID and revision for a hosted repo, read from the
+ * repository's head on its Pod repository shard. Includes the Atproto-Repo-Rev
+ * header as a synchronisation hint.
  *
  * Ref: https://atproto.com/lexicon/com-atproto-sync#comatprotosyncgetlatestcommit
  */
 
-import { AtprotoRepoRegistry } from '../../../atproto/repo/AtprotoRepoRegistry.js';
+import type { PodRepoClient } from '../../repo/PodRepoClient.js';
 import { HandleResolutionReader, isValidDid } from '../../identity/HandleResolutionReader.js';
 import { XrpcErrors } from '../middleware/XrpcErrorMapper.js';
-import { RepoRevLookup, withRepoRevHeader } from '../middleware/AtRepoRevHeader.js';
 import type { IdentityBindingRepository } from '../../../core-domain/identity/IdentityBindingRepository.js';
-import type { ExternalReadGateway } from '../../external/ExternalReadGateway.js';
-import { isExternalAtprotoBinding } from '../../external/ExternalAccountMode.js';
+import { isExternalAtprotoBinding } from '../../identity/ExternalAccountMode.js';
 
 export interface GetLatestCommitResponse {
   cid: string;
@@ -27,11 +26,9 @@ export interface SyncGetLatestCommitResult {
 
 export class SyncGetLatestCommitRoute {
   constructor(
-    private readonly repoRegistry: AtprotoRepoRegistry,
+    private readonly podRepo: PodRepoClient,
     private readonly handleResolver: HandleResolutionReader,
-    private readonly revLookup: RepoRevLookup,
-    private readonly identityRepo?: IdentityBindingRepository,
-    private readonly externalReadGateway?: ExternalReadGateway
+    private readonly identityRepo?: IdentityBindingRepository
   ) {}
 
   async handle(did: string | undefined): Promise<SyncGetLatestCommitResult> {
@@ -54,45 +51,19 @@ export class SyncGetLatestCommitRoute {
       ? await this.identityRepo.getByAtprotoDid(resolved.did)
       : null;
 
+    // A binding that still points at an outside PDS (a retired "linked"
+    // account not yet detached) is not hosted here: answer exactly as for any
+    // repo this server does not host.
     if (isExternalAtprotoBinding(binding)) {
-      if (!binding?.atprotoPdsEndpoint || !this.externalReadGateway) {
-        throw XrpcErrors.repoNotFound(resolved.did);
-      }
-
-      const external = await this.externalReadGateway.getLatestCommit(
-        binding.atprotoPdsEndpoint,
-        resolved.did
-      );
-
-      return {
-        headers: externalRepoHeaders(external.headers),
-        body: external.body as GetLatestCommitResponse,
-      };
-    }
-
-    // 3. Load state.
-    const state = await this.repoRegistry.getByDid(resolved.did);
-    if (!state || !state.rootCid || !state.rev) {
       throw XrpcErrors.repoNotFound(resolved.did);
     }
 
-    // 4. Build response with rev header.
-    const headers = await withRepoRevHeader(resolved.did, this.revLookup);
+    // 3. Read the head (RepoNotFound from the shard when there is no repository).
+    const head = await this.podRepo.getHead(resolved.did);
 
     return {
-      headers,
-      body: { cid: state.rootCid, rev: state.rev }
+      headers: { 'Atproto-Repo-Rev': head.rev },
+      body: { cid: head.cid, rev: head.rev }
     };
   }
-}
-
-function externalRepoHeaders(headers: Headers): Record<string, string> {
-  const responseHeaders: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-  const repoRev = headers.get('atproto-repo-rev');
-  if (repoRev) {
-    responseHeaders['Atproto-Repo-Rev'] = repoRev;
-  }
-  return responseHeaders;
 }

@@ -51,6 +51,13 @@ export interface AtFirehoseRawEnvelope {
    */
   source: string;
 
+  /**
+   * Whether the source is a relay or a single PDS. A PDS speaks only for the
+   * accounts it hosts, so account-level frames from a PDS are checked against
+   * the account's DID document. Absent on frames written before this field.
+   */
+  sourceType?: 'relay' | 'pds';
+
   /** ISO-8601 UTC timestamp of local receipt. */
   receivedAt: string;
 
@@ -86,6 +93,19 @@ export interface AtIngressEvent {
 
   /** DID of the account this event concerns. */
   did: string;
+
+  /**
+   * Set when the event was admitted only because it is a standard.site
+   * record from a repo nobody here follows ('standard_site'), or a post read
+   * from its author's PDS to complete a conversation ('thread_backfill').
+   * Search indexes it; the protocol bridge leaves it alone.
+   */
+  admission?: 'standard_site' | 'thread_backfill';
+  /**
+   * Set on records found by a repo rebuild: written while we weren't
+   * listening, published late but verified like any commit.
+   */
+  recovered?: true;
 
   /** Verified event type (never #sync or #info — those are handled separately). */
   eventType: '#commit' | '#identity' | '#account';
@@ -127,6 +147,13 @@ export interface AtIngressEvent {
      * invalid signatures are routed to at.verify-failed.v1 instead.
      */
     signatureValid: true;
+
+    /**
+     * Like/repost/reply/quote counts, for posts brought in by thread backfill
+     * (from the index that aggregates them, as ATProto has no single origin
+     * for counts).
+     */
+    engagement?: { likeCount?: number; repostCount?: number; replyCount?: number; quoteCount?: number };
   };
 
   /**
@@ -153,7 +180,7 @@ export interface AtIngressEvent {
      * Reason for inactivity when active === false.
      * Semantics are defined by the ATProto sync spec.
      */
-    status?: 'takendown' | 'suspended' | 'deleted' | 'deactivated';
+    status?: AtAccountStatus;
   };
 }
 
@@ -168,6 +195,19 @@ export interface AtIngressEvent {
  * This topic makes failures observable and replayable without polluting the
  * trusted at.ingress.v1 stream.
  */
+/**
+ * Account status from com.atproto.sync.subscribeRepos#account. The lexicon
+ * lists known values but leaves the set open, so other short strings pass.
+ */
+export type AtAccountStatus =
+  | 'takendown'
+  | 'suspended'
+  | 'deleted'
+  | 'deactivated'
+  | 'desynchronized'
+  | 'throttled'
+  | (string & {});
+
 export interface AtVerifyFailedEvent {
   /** ATProto firehose sequence number of the failing frame. */
   seq: number;
@@ -197,7 +237,9 @@ export interface AtVerifyFailedEvent {
     | 'handle_validation_failed'
     | 'account_reconciliation_failed'
     | 'sync_rebuild_failed'
-    | 'dedupe_rejected';
+    | 'dedupe_rejected'
+    | 'source_not_authoritative'
+    | 'processing_failed';
 
   /** Optional structured details for debugging. */
   details?: Record<string, unknown>;

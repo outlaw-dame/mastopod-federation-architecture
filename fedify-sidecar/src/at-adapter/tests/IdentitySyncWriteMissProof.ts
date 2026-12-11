@@ -1,5 +1,6 @@
 import { Redis } from 'ioredis';
 import { buildInternalIdentityProjectionPathsByCanonicalAccountId } from '../identity/InternalIdentityApi.js';
+import { requireInternalToken } from './requireInternalToken.js';
 
 type Json = Record<string, unknown>;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
@@ -167,10 +168,7 @@ async function main() {
   const backendBase = env('UNIFIED_BACKEND_BASE', 'http://localhost:3000');
   const sidecarBase = env('UNIFIED_SIDECAR_BASE', 'http://localhost:8085');
   const redisUrl = env('REDIS_URL', 'redis://localhost:6379');
-  const internalToken =
-    process.env['INTERNAL_IDENTITY_BEARER_TOKEN'] ??
-    process.env['ACTIVITYPODS_TOKEN'] ??
-    'test-atproto-signing-token-local';
+  const internalToken = requireInternalToken('INTERNAL_IDENTITY_BEARER_TOKEN', 'ACTIVITYPODS_TOKEN');
 
   const username = process.env['UNIFIED_TEST_USERNAME'] ?? `write-miss-${Date.now()}`;
   const password = process.env['UNIFIED_TEST_PASSWORD'] ?? 'Phase7LivePass123';

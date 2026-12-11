@@ -28,10 +28,9 @@ type RedisClient = ReturnType<typeof createClient>;
 /**
  * Durable delayed-work store for APDM outbox intents.
  *
- * Redis Streams are the ready queue and are intentionally MAXLEN-trimmed, so a
- * future-dated retry cannot safely live there: a hot consumer would repeatedly
- * re-read a replacement, while a pending entry can be trimmed underneath the
- * PEL. Delayed intents therefore live in a non-trimmed ZSET + payload hash and
+ * Redis Streams are the ready queue, bounded by admission and deleted on
+ * acknowledgement, so a future-dated retry should not live there: a hot
+ * consumer would repeatedly re-read a replacement. Delayed intents therefore live in a non-trimmed ZSET + payload hash and
  * are promoted to the ready Stream only when due.
  *
  * The source transition is atomic: delayed payload/schedule are persisted
@@ -124,6 +123,7 @@ export class RedisOutboxIntentDelayScheduler implements OutboxIntentDelaySchedul
         redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
       end
       redis.call('XACK', KEYS[3], ARGV[5], ARGV[6])
+      redis.call('XDEL', KEYS[3], ARGV[6])
       return replace and 1 or 0
     `;
 
@@ -145,7 +145,13 @@ export class RedisOutboxIntentDelayScheduler implements OutboxIntentDelaySchedul
     this.promotionRunning = true;
     try {
       const script = `
-        local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, ARGV[2])
+        -- Bounded admission: promote only while the ready stream has room.
+        local room = tonumber(ARGV[3]) - redis.call('XLEN', KEYS[3])
+        if room <= 0 then return 0 end
+        local limit = tonumber(ARGV[2])
+        if room < limit then limit = room end
+        local dlqRoom = tonumber(ARGV[4]) - redis.call('XLEN', KEYS[4])
+        local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, limit)
         local promoted = 0
         for _, id in ipairs(ids) do
           local payload = redis.call('HGET', KEYS[2], id)
@@ -168,7 +174,7 @@ export class RedisOutboxIntentDelayScheduler implements OutboxIntentDelaySchedul
             local bridgeHints = ''
             if intent.bridgeHints ~= nil then bridgeHints = cjson.encode(intent.bridgeHints) end
             redis.call(
-              'XADD', KEYS[3], 'MAXLEN', '~', ARGV[3], '*',
+              'XADD', KEYS[3], '*',
               'intentId', intent.intentId,
               'activityId', intent.activityId,
               'actorUri', intent.actorUri,
@@ -183,7 +189,7 @@ export class RedisOutboxIntentDelayScheduler implements OutboxIntentDelaySchedul
               'bridgeHints', bridgeHints
             )
             promoted = promoted + 1
-          else
+          elseif dlqRoom > 0 then
             local reason = payload and 'Corrupt delayed outbox-intent payload' or 'Orphaned delayed outbox-intent schedule entry'
             local diagnostic = cjson.encode({
               intentId = id,
@@ -191,16 +197,23 @@ export class RedisOutboxIntentDelayScheduler implements OutboxIntentDelaySchedul
               scheduler = 'outbox-intent-delayed-v1'
             })
             redis.call(
-              'XADD', KEYS[4], 'MAXLEN', '~', ARGV[4], '*',
+              'XADD', KEYS[4], '*',
               'type', 'outbox_intent',
               'id', id,
               'reason', reason,
               'timestamp', ARGV[1],
               'data', diagnostic
             )
+            dlqRoom = dlqRoom - 1
+          else
+            -- Full DLQ: keep the bad entry in the delayed store for review
+            -- instead of trimming older dead letters.
+            valid = nil
           end
-          redis.call('ZREM', KEYS[1], id)
-          redis.call('HDEL', KEYS[2], id)
+          if valid ~= nil then
+            redis.call('ZREM', KEYS[1], id)
+            redis.call('HDEL', KEYS[2], id)
+          end
         end
         return promoted
       `;
@@ -228,7 +241,7 @@ export function createRedisOutboxIntentDelaySchedulerFromEnv(): RedisOutboxInten
     dlqStreamKey: process.env["DLQ_OUTBOX_INTENT_STREAM_KEY"] ?? "ap:queue:dlq:outbox-intent:v1",
     consumerGroup: process.env["CONSUMER_GROUP"] ?? "sidecar-workers",
     maxStreamLength: parsePositiveInt(process.env["MAX_STREAM_LENGTH"], 500_000),
-    maxDlqLength: parsePositiveInt(process.env["MAX_DLQ_LENGTH"], 10_000),
+    maxDlqLength: parsePositiveInt(process.env["MAX_DLQ_LENGTH"], 100_000),
   });
 }
 

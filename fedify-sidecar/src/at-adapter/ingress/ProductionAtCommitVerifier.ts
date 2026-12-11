@@ -29,7 +29,7 @@ import {
 import type { RepositoryState } from "../../atproto/repo/AtprotoRepoState.js";
 import { sanitizeJsonObject } from "../../utils/safe-json.js";
 import type { AtVerifyFailedEvent } from "./AtIngressEvents.js";
-import type { AtCommitVerifier, AtIdentityResolver } from "./AtIngressVerifier.js";
+import type { AtCommitVerifier, AtCommitVerifyOptions, AtIdentityResolver } from "./AtIngressVerifier.js";
 
 const DAG_CBOR_CODEC = dagCbor.code;
 const DID_KEY_SUFFIXES = ["#atproto", "#signing-key", "#key-1"] as const;
@@ -107,6 +107,8 @@ export class ProductionAtCommitVerifier implements AtCommitVerifier {
   private readonly maxCarBlocks: number;
   private readonly maxOps: number;
   private readonly maxRecordBytes: number;
+  /** When each DID's document was last refetched after a failed signature. */
+  private readonly keyRefreshedAt = new Map<string, number>();
 
   public constructor(options: ProductionAtCommitVerifierOptions) {
     this.identityResolver = options.identityResolver;
@@ -117,7 +119,13 @@ export class ProductionAtCommitVerifier implements AtCommitVerifier {
     this.maxRecordBytes = clampInteger(options.maxRecordBytes ?? 1_000_000, 4_096, 8_000_000);
   }
 
-  public async verifyCommit(body: any): Promise<Awaited<ReturnType<AtCommitVerifier["verifyCommit"]>>> {
+  public async verifyCommit(
+    body: any,
+    options?: AtCommitVerifyOptions,
+  ): Promise<Awaited<ReturnType<AtCommitVerifier["verifyCommit"]>>> {
+    // Repos admitted only for single interaction records keep no stored head,
+    // so continuity is neither checked against nor written to the registry.
+    const persistHead = options?.persistHead !== false;
     try {
       const parsed = parseCommitEventBody(body, {
         maxCarBytes: this.maxCarBytes,
@@ -126,14 +134,21 @@ export class ProductionAtCommitVerifier implements AtCommitVerifier {
 
       const carBlocks = await readCommitCarBlocks(parsed.commitCid, parsed.blocks, this.maxCarBlocks);
       const commit = parseCommitBlock(parsed.repo, parsed.rev, parsed.commitCid, carBlocks.getRequired(parsed.commitCid));
-      const signingKey = await this.resolveSigningKey(parsed.repo);
-      const signatureValid = verifyCommitSignature(commit, signingKey);
+      let signingKey = await this.resolveSigningKey(parsed.repo);
+      let signatureValid = verifyCommitSignature(commit, signingKey);
+      if (!signatureValid && this.mayRefreshKey(parsed.repo)) {
+        // The account may have rotated its signing key since its document
+        // was cached. Ask the authority once before calling it invalid.
+        await this.identityResolver.invalidate!(parsed.repo);
+        signingKey = await this.resolveSigningKey(parsed.repo);
+        signatureValid = verifyCommitSignature(commit, signingKey);
+      }
       if (!signatureValid) {
         return invalid("signature_invalid", "Commit signature did not verify against the DID signing key");
       }
 
       if (parsed.tooBig) {
-        const continuity = await this.checkContinuity(parsed);
+        const continuity = persistHead ? await this.checkContinuity(parsed) : null;
         if (continuity) {
           return {
             isValid: true,
@@ -162,7 +177,7 @@ export class ProductionAtCommitVerifier implements AtCommitVerifier {
       }
 
       const verifiedOps = await this.verifyAdvertisedOps(parsed, commit, carBlocks);
-      const continuity = await this.checkContinuity(parsed);
+      const continuity = persistHead ? await this.checkContinuity(parsed) : null;
       if (continuity) {
         return {
           isValid: true,
@@ -172,7 +187,9 @@ export class ProductionAtCommitVerifier implements AtCommitVerifier {
         };
       }
 
-      await this.persistVerifiedHead(parsed, commit);
+      if (persistHead) {
+        await this.persistVerifiedHead(parsed, commit);
+      }
 
       return {
         isValid: true,
@@ -187,6 +204,25 @@ export class ProductionAtCommitVerifier implements AtCommitVerifier {
         error instanceof Error ? error.message : String(error),
       );
     }
+  }
+
+  /**
+   * At most one forced refetch per DID a minute, so a stream of bad
+   * signatures for one account can't turn into a stream of PLC requests.
+   */
+  private mayRefreshKey(did: string): boolean {
+    if (!this.identityResolver.invalidate) return false;
+    const now = Date.now();
+    const last = this.keyRefreshedAt.get(did);
+    if (last !== undefined && now - last < 60_000) return false;
+    if (this.keyRefreshedAt.size >= 10_000) {
+      for (const [key, at] of this.keyRefreshedAt) {
+        if (now - at >= 60_000 || this.keyRefreshedAt.size >= 10_000) this.keyRefreshedAt.delete(key);
+        if (this.keyRefreshedAt.size < 9_000) break;
+      }
+    }
+    this.keyRefreshedAt.set(did, now);
+    return true;
   }
 
   private async resolveSigningKey(repoDid: string): Promise<SigningKeyMaterial> {
@@ -1602,4 +1638,243 @@ async function deserializeNodeData(
   }
 
   return entries;
+}
+
+/**
+ * The signed commit that a repo's PDS reports as its latest, read from a
+ * com.atproto.sync.getBlocks CAR: the block must hash to the advertised CID,
+ * carry the advertised DID and rev, and be signed by the DID document's AT
+ * signing key. Returns the commit's MST data root, which is what the next
+ * commit's prevData must match. Throws when any check fails.
+ */
+export async function readSignedCommitFromCar(input: {
+  did: string;
+  commitCid: string;
+  rev: string;
+  carBytes: Uint8Array;
+  didDocument: Record<string, unknown>;
+}): Promise<{ dataCid: string }> {
+  const { blocks, commitCid } = await readVerifiedCarBlocks(input.carBytes, input.commitCid, 16);
+  const commit = verifySignedCommitBlock(input.did, input.rev, commitCid, blocks.get(commitCid.toString()), input.didDocument);
+  return { dataCid: commit.data.toString() };
+}
+
+export interface ChangedRecord {
+  collection: string;
+  rkey: string;
+  cid: string;
+  record: Record<string, unknown>;
+}
+
+/**
+ * Records created or changed since a revision, from a
+ * com.atproto.sync.getRepo?since=<rev> CAR. The PDS puts in that CAR only
+ * blocks written after the revision: the latest commit, the MST nodes that
+ * changed and the records that changed. So walking the tree from the signed
+ * commit's data root, through the nodes present, every leaf whose record
+ * block is present is a record written since then. Every block used is
+ * checked against its CID, and the commit against the DID's signing key.
+ * Deletions can't be seen this way (a deleted key just isn't there).
+ */
+export async function readChangedRecordsFromDiffCar(input: {
+  did: string;
+  commitCid: string;
+  rev: string;
+  carBytes: Uint8Array;
+  didDocument: Record<string, unknown>;
+  maxRecords: number;
+  maxRecordBytes?: number;
+}): Promise<{ dataCid: string; records: ChangedRecord[]; truncated: boolean }> {
+  const { blocks, commitCid } = await readVerifiedCarBlocks(input.carBytes, input.commitCid, 200_000);
+  const commit = verifySignedCommitBlock(input.did, input.rev, commitCid, blocks.get(commitCid.toString()), input.didDocument);
+  const maxRecordBytes = input.maxRecordBytes ?? 1_000_000;
+  const records: ChangedRecord[] = [];
+  let truncated = false;
+  let nodes = 0;
+
+  const walk = (nodeCid: CID, depth: number): void => {
+    if (truncated) return;
+    const bytes = blocks.get(nodeCid.toString());
+    if (!bytes) return; // unchanged subtree
+    if (depth > 64 || ++nodes > 50_000) {
+      truncated = true;
+      return;
+    }
+    const node = requirePlainObject(dagCbor.decode(bytes), "MST node was not a DAG-CBOR object");
+    const left = parseOptionalCid(node["l"], "mst.l");
+    if (left) walk(left, depth + 1);
+    const entries = node["e"];
+    if (!Array.isArray(entries)) throw new Error("MST node was missing its entry array");
+    let lastKey = "";
+    for (const raw of entries) {
+      if (truncated) return;
+      const entry = requirePlainObject(raw, "MST entry was invalid");
+      const prefix = entry["p"];
+      if (typeof prefix !== "number" || !Number.isInteger(prefix) || prefix < 0 || prefix > lastKey.length) {
+        throw new Error("MST entry had an invalid prefix");
+      }
+      const key = lastKey.slice(0, prefix) + Buffer.from(requireBytes(entry["k"], "MST entry key")).toString("ascii");
+      lastKey = key;
+      const value = parseRequiredCid(entry["v"], "mst.v");
+      const recordBytes = blocks.get(value.toString());
+      if (recordBytes) {
+        const slash = key.indexOf("/");
+        const collection = key.slice(0, slash);
+        const rkey = key.slice(slash + 1);
+        let valid = slash > 0;
+        try {
+          if (valid) {
+            ensureValidNsid(collection);
+            ensureValidRecordKey(rkey);
+          }
+        } catch {
+          valid = false;
+        }
+        if (valid) {
+          if (records.length >= input.maxRecords) {
+            truncated = true;
+            return;
+          }
+          try {
+            records.push({ collection, rkey, cid: value.toString(), record: parseRecordBlock(recordBytes, maxRecordBytes) });
+          } catch {
+            // An oversized or undecodable record is skipped, not fatal.
+          }
+        }
+      }
+      const right = parseOptionalCid(entry["t"], "mst.t");
+      if (right) walk(right, depth + 1);
+    }
+  };
+  walk(commit.data, 0);
+  return { dataCid: commit.data.toString(), records, truncated };
+}
+
+/** CAR blocks keyed by CID, each checked to hash to its CID (SHA-256 only). */
+async function readVerifiedCarBlocks(
+  carBytes: Uint8Array,
+  commitCidString: string,
+  maxBlocks: number,
+): Promise<{ blocks: Map<string, Uint8Array>; commitCid: CID }> {
+  let commitCid: CID;
+  try {
+    commitCid = CID.parse(commitCidString);
+  } catch {
+    throw new Error(`Latest commit CID ${commitCidString} is not a CID`);
+  }
+  if (commitCid.code !== dagCbor.code) throw new Error("Latest commit CID is not DAG-CBOR");
+  const reader = await CarReader.fromBytes(carBytes);
+  const blocks = new Map<string, Uint8Array>();
+  for await (const block of reader.blocks()) {
+    if (blocks.size >= maxBlocks) throw new Error(`CAR held more than ${maxBlocks} blocks`);
+    // CarReader trusts the CIDs it is given: check each block hashes to it.
+    if (block.cid.multihash.code !== sha256.code) continue;
+    const digest = await sha256.digest(block.bytes);
+    if (Buffer.compare(Buffer.from(digest.bytes), Buffer.from(block.cid.multihash.bytes)) !== 0) {
+      throw new Error(`Block ${block.cid.toString()} did not hash to its CID`);
+    }
+    blocks.set(block.cid.toString(), block.bytes);
+  }
+  if (!blocks.has(commitCid.toString())) throw new Error("CAR did not contain the latest commit");
+  return { blocks, commitCid };
+}
+
+function verifySignedCommitBlock(
+  did: string,
+  rev: string,
+  commitCid: CID,
+  bytes: Uint8Array | undefined,
+  didDocument: Record<string, unknown>,
+): CommitBlock {
+  if (!bytes) throw new Error("CAR did not contain the latest commit");
+  let commit: CommitBlock;
+  try {
+    commit = parseCommitBlock(did, rev, commitCid, bytes);
+  } catch (error) {
+    throw new Error(isVerificationFailure(error) ? error.reason : String(error));
+  }
+  if (didDocument["id"] !== did) throw new Error(`DID document did not match ${did}`);
+  const method = selectVerificationMethod(didDocument, did);
+  if (!method) throw new Error(`DID document for ${did} did not expose a usable AT signing key`);
+  let key: SigningKeyMaterial;
+  try {
+    key = buildSigningKeyMaterial(method, did);
+  } catch (error) {
+    throw new Error(isVerificationFailure(error) ? error.reason : String(error));
+  }
+  if (!verifyCommitSignature(commit, key)) throw new Error("Latest commit signature did not verify against the DID signing key");
+  return commit;
+}
+
+export type ProvenRecord =
+  | { status: "found"; rev: string; cid: string; record: Record<string, unknown> }
+  | { status: "absent"; rev: string };
+
+/**
+ * One record from its author's repo, proven: a com.atproto.sync.getRecord
+ * CAR holds the signed latest commit and the MST nodes on the path from its
+ * data root to the record's key (and the record block when it exists).
+ * Every block is checked against its CID, the commit against the DID's
+ * signing key, and the key is looked up through the tree, so the record is
+ * the one the author's repo holds now, or provably not there.
+ */
+export async function readProvenRecordFromCar(input: {
+  did: string;
+  collection: string;
+  rkey: string;
+  carBytes: Uint8Array;
+  didDocument: Record<string, unknown>;
+  maxRecordBytes?: number;
+}): Promise<ProvenRecord> {
+  ensureValidNsid(input.collection);
+  ensureValidRecordKey(input.rkey);
+  const target = `${input.collection}/${input.rkey}`;
+  ensureValidMstKey(target);
+
+  const reader = await CarReader.fromBytes(input.carBytes);
+  const roots = await reader.getRoots();
+  const root = roots[0];
+  if (!root) throw new Error("Record proof CAR had no root");
+  const { blocks, commitCid } = await readVerifiedCarBlocks(input.carBytes, root.toString(), 256);
+  const commitBytes = blocks.get(commitCid.toString());
+  const peeked = commitBytes ? requirePlainObject(dagCbor.decode(commitBytes), "Signed commit block was not a DAG-CBOR object") : null;
+  const rev = peeked ? requireString(peeked["rev"], "Signed commit block was missing rev") : "";
+  const commit = verifySignedCommitBlock(input.did, rev, commitCid, commitBytes, input.didDocument);
+
+  let nodeCid: CID | null = commit.data;
+  for (let depth = 0; nodeCid && depth <= 64; depth++) {
+    const bytes = blocks.get(nodeCid.toString());
+    if (!bytes) throw new Error(`Record proof was missing MST node ${nodeCid.toString()}`);
+    const node = requirePlainObject(dagCbor.decode(bytes), "MST node was not a DAG-CBOR object");
+    const entries = node["e"];
+    if (!Array.isArray(entries)) throw new Error("MST node was missing its entry array");
+    let next: CID | null = parseOptionalCid(node["l"], "mst.l");
+    let lastKey = "";
+    let found: CID | null = null;
+    for (const raw of entries) {
+      const entry = requirePlainObject(raw, "MST entry was invalid");
+      const prefix = entry["p"];
+      if (typeof prefix !== "number" || !Number.isInteger(prefix) || prefix < 0 || prefix > lastKey.length) {
+        throw new Error("MST entry had an invalid prefix");
+      }
+      const key = lastKey.slice(0, prefix) + Buffer.from(requireBytes(entry["k"], "MST entry key")).toString("ascii");
+      if (key <= lastKey && lastKey !== "") throw new Error("MST entries were not in order");
+      lastKey = key;
+      if (key === target) {
+        found = parseRequiredCid(entry["v"], "mst.v");
+        break;
+      }
+      if (key > target) break;
+      // target sorts after this key: its subtree, if any, is to the right
+      next = parseOptionalCid(entry["t"], "mst.t");
+    }
+    if (found) {
+      const recordBytes = blocks.get(found.toString());
+      if (!recordBytes) throw new Error("Record proof was missing the record block");
+      return { status: "found", rev: commit.rev, cid: found.toString(), record: parseRecordBlock(recordBytes, input.maxRecordBytes ?? 1_000_000) };
+    }
+    nodeCid = next;
+  }
+  if (nodeCid) throw new Error("Record proof MST was too deep");
+  return { status: "absent", rev: commit.rev };
 }

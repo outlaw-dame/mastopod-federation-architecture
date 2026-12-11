@@ -16,6 +16,7 @@
 import { BlobLifecycleError } from '../../blob/AtBlobLifecycle.js';
 import { BlobRejectedError } from '../../blob/AtBlobStore.js';
 import { AtprotoRepositoryNotReadyError } from '../../repo/AtprotoRepositoryReadiness.js';
+import { PodRepoError } from '../../repo/PodRepoClient.js';
 
 // ---------------------------------------------------------------------------
 // Typed XRPC error
@@ -46,11 +47,15 @@ export type XrpcErrorName =
   | 'ServiceUnavailable'
   // Phase 7: auth + write errors
   | 'AuthRequired'
+  | 'ExpiredToken'
   | 'Forbidden'
   | 'UnsupportedCollection'
   | 'WriteNotAllowed'
   | 'WriteTimeout'
-  | 'InvalidSwap';
+  | 'InvalidSwap'
+  // Block enforcement (names as in app.bsky.feed.getAuthorFeed's errors)
+  | 'BlockedActor'
+  | 'BlockedByActor';
 
 export class XrpcError extends Error {
   constructor(
@@ -94,6 +99,28 @@ export const XrpcErrors = {
   writeNotAllowed: (msg: string) => new XrpcError(403, 'WriteNotAllowed', msg),
   writeTimeout: () => new XrpcError(503, 'WriteTimeout', 'Write result not available; retry the request'),
   invalidSwap: (msg: string) => new XrpcError(400, 'InvalidSwap', msg),
+  /** The author blocked the account being interacted with. */
+  blockedActor: (msg: string) => new XrpcError(400, 'BlockedActor', msg),
+  /** The account being interacted with blocked the author. */
+  blockedByActor: (msg: string) => new XrpcError(400, 'BlockedByActor', msg),
+  /**
+   * Linking outside ATProto accounts (repo kept on another PDS, writes proxied
+   * through this server) is retired. A binding that is still external at
+   * runtime is refused until the operator detaches or migrates it.
+   */
+  linkedAccountUnsupported: () =>
+    new XrpcError(
+      400,
+      'InvalidRequest',
+      'Linked accounts are no longer supported; migrate the account into this server'
+    ),
+  /** Refresh of a session left over from retired linking: ExpiredToken makes clients drop it. */
+  linkedAccountSessionEnded: () =>
+    new XrpcError(
+      400,
+      'ExpiredToken',
+      'Linked accounts are no longer supported; migrate the account into this server'
+    ),
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -124,10 +151,14 @@ export function mapToXrpcError(err: unknown): XrpcErrorResponse {
     return { status: 400, body: { error: 'InvalidRequest', message: err.message } };
   }
 
-  // Only the specific production mock-repository fence maps to this
-  // stable 503. Do NOT trust an arbitrary object's statusCode/code fields:
-  // other internal errors must still fail closed as generic 500s.
-  // The wire response never exposes the legacy mock's storage details.
+  // The repository service's own answers (and the client's view of it).
+  if (err instanceof PodRepoError) {
+    return mapPodRepoError(err);
+  }
+
+  // Only the repository readiness gate maps to this stable 503. Do NOT trust
+  // an arbitrary object's statusCode/code fields: other internal errors must
+  // still fail closed as generic 500s.
   if (err instanceof AtprotoRepositoryNotReadyError) {
     return {
       status: 503,
@@ -147,5 +178,58 @@ export function mapToXrpcError(err: unknown): XrpcErrorResponse {
   return {
     status: 500,
     body: { error: 'InternalServerError', message: 'An unexpected error occurred' }
+  };
+}
+
+/** Shard error names that are safe to show a client as they are, for 4xx answers. */
+const CLIENT_VISIBLE_REPO_ERRORS: Record<string, XrpcErrorName> = {
+  InvalidRequest: 'InvalidRequest',
+  InvalidSwap: 'InvalidSwap',
+  InvalidDid: 'InvalidDid',
+  RecordNotFound: 'RecordNotFound',
+  RepoNotFound: 'RepoNotFound',
+  RecordTooLarge: 'InvalidRequest',
+  CommitTooLarge: 'InvalidRequest',
+  PayloadTooLarge: 'PayloadTooLarge',
+};
+
+/**
+ * A repository-service error as an XRPC answer. Validation refusals (4xx) keep their name and message, which describe
+ * the caller's own input. Anything else (the shard's auth, its internal errors, an unexpected answer) becomes a
+ * generic 503 or 500: no shard address, token or internal detail reaches the client.
+ */
+function mapPodRepoError(err: PodRepoError): XrpcErrorResponse {
+  if (err.status === 404 && (err.error === 'RepoNotFound' || err.error === 'RecordNotFound')) {
+    return {
+      status: 404,
+      body: { error: err.error, message: err.error === 'RepoNotFound' ? 'Repo not found' : 'Record not found' },
+    };
+  }
+  if (err.status === 409 && err.error === 'InvalidSwap') {
+    return { status: 400, body: { error: 'InvalidSwap', message: 'Repository was at a different revision' } };
+  }
+  if ((err.status === 400 || err.status === 413) && Object.hasOwn(CLIENT_VISIBLE_REPO_ERRORS, err.error)) {
+    return {
+      status: err.status,
+      body: { error: CLIENT_VISIBLE_REPO_ERRORS[err.error]!, message: err.message.slice(0, 300) },
+    };
+  }
+  if (err.status === 503 || err.status === 401) {
+    return {
+      status: 503,
+      body: {
+        error: 'ServiceUnavailable',
+        message: err.retryable
+          ? 'Repository is temporarily unavailable; retry the request'
+          : 'Signed repository storage is not available',
+      },
+    };
+  }
+  if (process.env['NODE_ENV'] !== 'test') {
+    console.error('[XrpcErrorMapper] Repository service error:', { status: err.status, error: err.error });
+  }
+  return {
+    status: 500,
+    body: { error: 'InternalServerError', message: 'An unexpected error occurred' },
   };
 }

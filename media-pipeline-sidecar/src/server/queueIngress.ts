@@ -227,7 +227,7 @@ async function main(): Promise<void> {
     logger.warn({ warning }, 'media-delivery-config-warning');
   }
   await initRedis();
-  if (config.remoteMediaProxySecret) startRemoteMediaEviction();
+  if (config.remoteMediaProxySecret) startRemoteMediaEviction(config.remoteMediaEvictionIntervalMs);
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(config.port, config.host, () => resolve());

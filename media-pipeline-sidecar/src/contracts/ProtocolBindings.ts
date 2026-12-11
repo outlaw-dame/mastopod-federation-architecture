@@ -1,4 +1,4 @@
-import type { VideoPlaybackVariant, VideoStreamingManifest } from './CanonicalAsset';
+import type { MediaAlternate, VideoPlaybackVariant, VideoStreamingManifest } from './CanonicalAsset';
 
 export interface ActivityPubMediaBinding {
   type: 'Image' | 'Document' | 'Video' | 'Audio';
@@ -20,6 +20,7 @@ export interface ActivityPubMediaBinding {
   deliveryKind?: 'original' | 'playback' | 'streaming';
   playback?: VideoPlaybackVariant[];
   streaming?: VideoStreamingManifest[];
+  alternates?: MediaAlternate[];
 }
 
 export interface ATProtoMediaBinding {

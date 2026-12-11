@@ -41,6 +41,7 @@ function setup(overrides: Partial<MediaTakedownDeps> = {}) {
       return did === LOCAL_DID;
     },
     fetchImpl: fetchImpl as unknown as typeof fetch,
+    retryDelaysMs: [0, 0],
     ...overrides,
   };
   return { deps, pipelineCalls, pdsCalls };
@@ -119,6 +120,25 @@ describe("media takedowns from the moderation dashboard", () => {
     const { deps } = setup({ fetchImpl: (async () => new Response("down", { status: 503 })) as unknown as typeof fetch });
     const error = await handleCreateMediaTakedown(request("POST", { target: { sourceUrl: REMOTE_URL } }), deps).catch((e) => e);
     expect(errorToResponse(error).status).toBe(500);
+  });
+
+  it("a pipeline call that fails in transit or with 5xx is tried again; a refusal is not", async () => {
+    let calls = 0;
+    const flaky = vi.fn(async () => (++calls === 1 ? new Response("busy", { status: 503 }) : new Response("{}", { status: 200 })));
+    const { deps } = setup({ fetchImpl: flaky as unknown as typeof fetch });
+    const created = await handleCreateMediaTakedown(request("POST", { target: { sourceUrl: REMOTE_URL } }), deps);
+    expect(created.status).toBe(201);
+    expect(flaky).toHaveBeenCalledTimes(2);
+
+    const refused = vi.fn(async () => new Response("bad", { status: 400 }));
+    const second = setup({ fetchImpl: refused as unknown as typeof fetch });
+    await expect(handleCreateMediaTakedown(request("POST", { target: { sourceUrl: REMOTE_URL } }), second.deps)).rejects.toThrow();
+    expect(refused).toHaveBeenCalledTimes(1);
+
+    const down = vi.fn(async () => { throw new Error("ECONNREFUSED"); });
+    const third = setup({ fetchImpl: down as unknown as typeof fetch });
+    await expect(handleCreateMediaTakedown(request("POST", { target: { sourceUrl: REMOTE_URL } }), third.deps)).rejects.toThrow(/ECONNREFUSED/);
+    expect(down).toHaveBeenCalledTimes(3);
   });
 
   it("is reachable through the moderation routes", async () => {

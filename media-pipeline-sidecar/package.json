@@ -26,8 +26,10 @@
     "worker:process:video": "tsx src/workers/processVideoWorker.ts",
     "worker:rendition:video": "tsx src/workers/videoRenditionWorker.ts",
     "worker:finalize": "tsx src/workers/finalizeWorker.ts",
+    "worker:all": "tsx src/workers/allWorkers.ts",
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --experimental-test-module-mocks --test tests/*.test.ts"
+    "test": "node --import tsx --experimental-test-module-mocks --test tests/*.test.ts",
+    "test:e2e": "node --import tsx --experimental-test-module-mocks --test --test-concurrency=1 tests/e2e/*.e2e.test.ts"
   },
   "engines": {
     "node": ">=20.0.0"

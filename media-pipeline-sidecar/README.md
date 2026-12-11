@@ -64,8 +64,15 @@ Environment controls:
 - `WORKER_MAX_SCHEDULED_RETRIES`, `WORKER_RETRY_BASE_DELAY_MS`, `WORKER_RETRY_MAX_DELAY_MS`: bounded Redis-backed worker retry scheduling before DLQ.
 - `WORKER_SCRATCH_MAX_AGE_MS`, `WORKER_SCRATCH_CLEANUP_INTERVAL_MS`: stale scratch directory self-healing.
 - `FFMPEG_PATH` and `FFPROBE_PATH`: optional overrides for video tooling.
-- `VIDEO_PLAYBACK_RENDITION_WIDTHS`, `VIDEO_PLAYBACK_CRF`, `VIDEO_PLAYBACK_AUDIO_BITRATE_KBPS`, `VIDEO_PLAYBACK_PRESET`: MP4 playback rendition ladder controls.
-- `VIDEO_STREAM_SEGMENT_DURATION_SECONDS`: shared segment duration for HLS and DASH delivery manifests.
+- `VIDEO_PLAYBACK_RENDITION_WIDTHS`, `VIDEO_PLAYBACK_CRF` (30), `VIDEO_PLAYBACK_AUDIO_BITRATE_KBPS`, `VIDEO_PLAYBACK_PRESET` (`medium`): MP4 playback rendition ladder controls. Each MP4 has a keyframe at every segment boundary.
+- `VIDEO_STREAM_SEGMENT_DURATION_SECONDS`: shared segment duration for HLS and DASH delivery manifests. HLS and DASH share one set of CMAF (fragmented MP4) segments, cut from the playback MP4s by copying, under `<sha256>/dash/` (`stream.mpd`, `master.m3u8`, `media_<n>.m3u8`); nothing is encoded twice.
+- `VIDEO_AV1_CRF` (45), `VIDEO_AV1_PRESET` (8): the AV1/Opus copy for our own apps. When `FFMPEG_PATH` has no SVT-AV1, `FFMPEG_AV1_PATH` or a system ffmpeg that has it is used for that step.
+- `IMAGE_MAX_OUTPUT_PIXELS` (16,777,216, i.e. 4096x4096; `0` for no cap): the largest still image published, in pixels; bigger ones are scaled down for the WebP/AVIF, and the original is kept as uploaded. Mastodon publishes at most 8,294,400.
+- `IMAGE_LOSSLESS_FLAT_ENABLED` (true): screenshots, charts and other flat images also try lossless WebP and keep the smaller file.
+- `GIF_AS_VIDEO_ENABLED` (true), `GIF_VIDEO_CRF` (23): our own users' animated GIFs with no transparency are published as a short silent H.264 MP4 (plus the AV1 copy for our apps, no HLS/DASH), marked `presentation: "gif"` so clients autoplay it muted and looping. It is 62–94% smaller than animated WebP and far cheaper to play. GIFs with any transparent pixel, still GIFs and remote GIFs stay animated WebP. Mastodon shows the silent MP4 as "gifv"; Bluesky gets a video embed with `presentation: "gif"`. Misskey and Sharkey show it as an ordinary video.
+- `IMAGE_AVIF_QUALITY` (64), `IMAGE_AVIF_EFFORT` (2): the AVIF copy for our own apps.
+- `ASSET_STORE_COMPRESSION` (true): asset records in Redis are deflated with a built-in dictionary (~75% smaller). Records of either kind are read; `false` writes JSON.
+- `REDPANDA_COMPRESSION` (`gzip`; `zstd`, `none`): compression for media events. Every KafkaJS consumer reads gzip; `zstd` needs Node's built-in zstd and a zstd codec on every consumer.
 - `PDQ_HASH_SERVICE_BASE_URL`: optional PieFed-compatible PDQ hashing service base URL. When set, image jobs call `GET /pdq-hash?image_url=...` and emit raw PDQ hash signals for downstream MRF policy.
 - `PDQ_HASH_SERVICE_BEARER_TOKEN`: optional bearer token sent to the PDQ hash service.
 
@@ -197,7 +204,7 @@ pipeline's processed copy. See `docs/architecture/canonical-media-asset.md` sect
 - Fetch workers spool remote media to local scratch disk and upload transient objects by stream instead of buffering large payloads wholly in memory.
 - Retryable worker failures are rescheduled through Redis with bounded exponential backoff before falling through to DLQ.
 - Worker scratch directories are pruned opportunistically so stale crash leftovers do not accumulate forever on disk.
-- Redis Streams are trimmed with bounded retention (`STREAM_MAX_LEN`, `DLQ_MAX_LEN`).
+- Work streams are bounded by admission, not trimming (`STREAM_MAX_LEN`, `DLQ_MAX_LEN`): a full stream refuses new work, and acknowledged entries are deleted, so pending or unread jobs are never dropped.
 - Workers reclaim stale pending entries (`PENDING_MIN_IDLE_MS`, `PENDING_CLAIM_BATCH_SIZE`).
 - Canonical assets persist to Redis by default (`ASSET_STORE_BACKEND=redis`) for multi-instance consistency.
 - Legacy in-flight messages with `bytesBase64` are still accepted for safe migration.

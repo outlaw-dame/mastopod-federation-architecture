@@ -9,7 +9,7 @@
  * Ref: https://atproto.com/specs/repository#commit-objects
  */
 
-import { AtprotoRepoRegistry } from '../../../atproto/repo/AtprotoRepoRegistry.js';
+import type { PodRepoClient } from '../../repo/PodRepoClient.js';
 
 // ---------------------------------------------------------------------------
 // Interface
@@ -23,13 +23,14 @@ export interface RepoRevLookup {
 // Implementation
 // ---------------------------------------------------------------------------
 
-export class DefaultRepoRevLookup implements RepoRevLookup {
-  constructor(private readonly repoRegistry: AtprotoRepoRegistry) {}
+/** The head revision of the account's repository, read from its Pod repository shard. */
+export class PodRepoRevLookup implements RepoRevLookup {
+  constructor(private readonly podRepo: PodRepoClient) {}
 
   async getCurrentRev(did: string): Promise<string | null> {
     try {
-      const state = await this.repoRegistry.getByDid(did);
-      return state?.rev ?? null;
+      const head = await this.podRepo.getHead(did);
+      return head.rev;
     } catch {
       // Rev header is advisory; never fail a request because of it.
       return null;

@@ -258,7 +258,9 @@ async function reconcileVideoAsset(
     const originalPath = path.join(scratchDir, 'canonical-video.bin');
     await downloadFromFilebaseToPath(originalKey, originalPath);
 
-    const renditions = await renderVideoRenditions(originalPath, scratchDir, asset.mimeType);
+    const renditions = await renderVideoRenditions(originalPath, scratchDir, asset.mimeType, {
+      streaming: videoExpectsStreaming(asset)
+    });
     const persistedRenditions = await persistVideoRenditions(asset.sha256, renditions);
 
     const updatedAsset: CanonicalAsset = {
@@ -291,17 +293,30 @@ async function reconcileVideoAsset(
   }
 }
 
+/**
+ * A GIF published as video (presentation "gif") is a few looping seconds:
+ * it has no HLS/DASH on purpose, and its own MP4 plays everywhere, so it may
+ * have no smaller playback rendition either. Neither counts as damage.
+ */
+export function videoExpectsStreaming(asset: Pick<CanonicalAsset, 'presentation'>): boolean {
+  return asset.presentation !== 'gif';
+}
+
+export function videoRequiresPlaybackRendition(asset: Pick<CanonicalAsset, 'presentation'>): boolean {
+  return asset.presentation !== 'gif';
+}
+
 async function identifyMissingVideoArtifacts(asset: CanonicalAsset): Promise<MissingVideoArtifacts> {
   const playbackVariants = asset.variants.playback || [];
   const streamingManifests = asset.variants.streaming || [];
 
-  const playbackMissing = playbackVariants.length === 0
+  const playbackMissing = (videoRequiresPlaybackRendition(asset) && playbackVariants.length === 0)
     || !(await allUrlsExist(playbackVariants.map((variant) => variant.url)));
-  const streamingMissing = streamingManifests.length < 2
+  const streamingMissing = videoExpectsStreaming(asset) && (streamingManifests.length < 2
     || !(await allUrlsExist([
       ...streamingManifests.map((manifest) => manifest.url),
       ...streamingManifests.flatMap((manifest) => manifest.variants.map((variant) => variant.url))
-    ]));
+    ])));
 
   return {
     preview: !(await objectExistsForUrl(asset.variants.preview)),

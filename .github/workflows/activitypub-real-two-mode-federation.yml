@@ -357,8 +357,12 @@ jobs:
         run: |
           set -euo pipefail
           activity_id="$(node -p "JSON.parse(require('fs').readFileSync('${EVIDENCE_DIR}/external-origin.json','utf8')).activityId")"
+          # Delivered work entries are deleted on acknowledgement, so the
+          # append-only file is passed in as the record of what was stored.
           docker compose -f "${COMPOSE_FILE}" -f "${REAL_OVERLAY}" --profile real-activitypods \
-            exec -T fedify-sidecar npx tsx scripts/assert-real-redis-stream-compression.ts "${activity_id}" \
+            exec -T redis sh -c 'cat /data/appendonlydir/*.aof' \
+            | docker compose -f "${COMPOSE_FILE}" -f "${REAL_OVERLAY}" --profile real-activitypods \
+            exec -T -e REDIS_AOF_STDIN=1 fedify-sidecar npx tsx scripts/assert-real-redis-stream-compression.ts "${activity_id}" \
             > "${EVIDENCE_DIR}/external-redis-compression.json"
           cat "${EVIDENCE_DIR}/external-redis-compression.json"
 

@@ -305,3 +305,71 @@ test('processing refuses bytes whose processed hash was taken down, whatever sou
   await call('unblock', { sha256: processed, reason: 'MOD-46' });
   await refuseTakenDownContent(processed);
 });
+
+test('pinning a link-card image gives a proxy link, starts the fetch now and is undone by unpin', async (t) => {
+  if (!redisUp) return t.skip('no local Redis');
+  const post = (route: string, body: unknown, token = TOKEN) =>
+    fetch(`${baseUrl}${route}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+  const holder = `https://pod.example/alice/data/notes/${Date.now()}`;
+  const fresh = `https://news.example/og-${Date.now()}.jpg`;
+
+  const pinned = await post('/internal/remote-media/pin', { url: fresh, holder });
+  assert.equal(pinned.status, 200);
+  const { link, fetching } = (await pinned.json()) as { link: string; fetching: boolean };
+  assert.match(link, /^https:\/\/media\.example\/media\/proxy\//);
+  assert.equal(fetching, true, 'an uncached image is fetched now');
+  const { remoteMediaCache } = await import('../src/remote/remoteMediaProxy.ts');
+  const remote = await remoteMediaCache();
+  assert.equal(await remote.isPinned(fresh), true);
+
+  // Already cached: nothing to fetch, still pinned.
+  const cached = (await (await post('/internal/remote-media/pin', { url: SOURCE, holder })).json()) as { fetching: boolean };
+  assert.equal(cached.fetching, false);
+
+  // A release dated before the latest pin (a retried one) leaves it alone.
+  assert.deepEqual(await (await post('/internal/remote-media/unpin', { holder, before: 0 })).json(), { released: 0, kept: 'newer-pin' });
+  assert.equal(await remote.isPinned(fresh), true);
+
+  const released = (await (await post('/internal/remote-media/unpin', { holder })).json()) as { released: number };
+  assert.equal(released.released, 2);
+  assert.equal(await remote.isPinned(fresh), false);
+
+  assert.equal((await post('/internal/remote-media/pin', { url: 'file:///etc/passwd', holder })).status, 400);
+  assert.equal((await post('/internal/remote-media/pin', { url: fresh, holder }, 'wrong')).status, 401);
+});
+
+test("a pinned card image is linked to the posting account, so suspending it by actor or DID reaches the copy", async (t) => {
+  if (!redisUp) return t.skip('no local Redis');
+  const post = (route: string, body: unknown) =>
+    fetch(`${baseUrl}${route}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+  const stamp = Date.now();
+  const holder = `at://did:plc:pin${stamp}/app.bsky.feed.post/3kq`;
+  const image = `https://news.example/og-account-${stamp}.jpg`;
+  const actor = `https://pod.example/pin${stamp}`;
+  const did = `did:plc:pin${stamp}`;
+
+  const pinned = await post('/internal/remote-media/pin', { url: image, holder, accounts: [actor, did, 'not an account'] });
+  assert.equal(pinned.status, 200, 'an entry that is not an account is left out, not a failure');
+  const { remoteMediaCache } = await import('../src/remote/remoteMediaProxy.ts');
+  const remote = await remoteMediaCache();
+  assert.equal(await remote.isBlocked(image), false);
+
+  try {
+    assert.equal((await post('/internal/remote-media/block-account', { accounts: [did], reason: 'suspended' })).status, 200);
+    assert.equal(await remote.isBlocked(image), true, 'suspending the DID blocks the pinned copy');
+    assert.equal((await post('/internal/remote-media/unblock-account', { accounts: [did] })).status, 200);
+    assert.equal((await post('/internal/remote-media/block-account', { accounts: [actor], reason: 'suspended' })).status, 200);
+    assert.equal(await remote.isBlocked(image), true, 'suspending the actor blocks it too');
+  } finally {
+    await post('/internal/remote-media/unblock-account', { accounts: [actor, did] });
+    await post('/internal/remote-media/unpin', { holder });
+  }
+});

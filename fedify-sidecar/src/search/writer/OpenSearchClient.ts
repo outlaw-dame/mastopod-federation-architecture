@@ -101,6 +101,13 @@ export class DefaultOpenSearchClient implements IOpenSearchClient {
     });
   }
 
+  async deleteByPublication(publicationUri: string): Promise<void> {
+    await this.client.deleteByQuery({
+      index: this.indexName,
+      body: { query: { term: { publicationUri } } },
+    });
+  }
+
   async initializeIndex(): Promise<void> {
     const exists = await this.client.indices.exists({ index: this.indexName });
     if (!exists.body) {
@@ -159,6 +166,12 @@ export class InMemoryOpenSearchClient implements IOpenSearchClient {
         (author.did && doc.author?.did === author.did) ||
         (author.handle && doc.author?.handle === author.handle)
       ) this.docs.delete(id);
+    }
+  }
+
+  async deleteByPublication(publicationUri: string): Promise<void> {
+    for (const [id, doc] of this.docs.entries()) {
+      if (doc.publicationUri === publicationUri) this.docs.delete(id);
     }
   }
 

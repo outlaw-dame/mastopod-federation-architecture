@@ -240,3 +240,67 @@ test('each takedown of the same bytes holds them until it is revoked', async () 
   assert.deepEqual(await cache.unblock({ sha256: SHA }, 'at-blob'), { shaLifted: true });
   assert.equal(await cache.isBlockedHash(SHA), false);
 });
+
+test('a pinned link-card image is kept past the retention period until its post is gone', async () => {
+  const { clock, cache, removed, remover } = setup();
+  const POST = 'https://pod.example/alice/data/notes/1';
+  await cache.record(URL_A, SHA, 'image/webp');
+  await cache.pin(URL_A, POST);
+  assert.equal(await cache.isPinned(URL_A), true);
+
+  clock.t += 100 * DAY;
+  assert.equal(await cache.evictUnviewed(remover), 0, 'pinned: kept however long nobody views it');
+  assert.ok(await cache.lookup(URL_A));
+
+  assert.equal(await cache.unpinHolder(POST), 1);
+  assert.equal(await cache.isPinned(URL_A), false);
+  clock.t += 44 * DAY;
+  assert.equal(await cache.evictUnviewed(remover), 0, 'the clock restarts when the post is deleted');
+  clock.t += 2 * DAY;
+  assert.equal(await cache.evictUnviewed(remover), 1);
+  assert.deepEqual(removed, [SHA]);
+});
+
+test('a takedown still drops a pinned image', async () => {
+  const { cache, removed, remover } = setup();
+  await cache.record(URL_A, SHA, 'image/webp');
+  await cache.pin(URL_A, 'https://pod.example/alice/data/notes/2');
+  await cache.block({ sourceUrl: URL_A }, 'csam', remover);
+  assert.equal(await cache.isBlocked(URL_A, SHA), true);
+  assert.deepEqual(removed, [SHA]);
+});
+
+test('posts hold pins by ActivityPub id or AT-URI; anything else is refused', async () => {
+  const { cache } = setup();
+  await cache.pin(URL_A, 'at://did:plc:abc123/app.bsky.feed.post/3kxyz');
+  assert.equal(await cache.isPinned(URL_A), true);
+  assert.equal(await cache.unpinHolder('at://did:plc:abc123/app.bsky.feed.post/3kxyz'), 1);
+  await assert.rejects(cache.pin(URL_A, 'javascript:alert(1)'));
+  await assert.rejects(cache.pin(URL_A, 'at://not a uri'));
+});
+
+test('a release dated before the holder pinned again (a reused AT-URI) leaves the new pin alone', async () => {
+  const { clock, cache } = setup();
+  const POST = 'at://did:plc:abc123/app.bsky.feed.post/3kreuse';
+  const deletedAt = clock.t;
+  clock.t += 60_000;
+  await cache.record(URL_A, SHA, 'image/webp');
+  await cache.pin(URL_A, POST); // the record key was reused after the delete
+  assert.equal(await cache.unpinHolder(POST, { pinnedBefore: deletedAt }), 'newer-pin');
+  assert.equal(await cache.isPinned(URL_A), true);
+  // A release made after the new pin (its own delete) still takes it.
+  assert.equal(await cache.unpinHolder(POST, { pinnedBefore: clock.t + 1 }), 1);
+  assert.equal(await cache.isPinned(URL_A), false);
+});
+
+test("a pin is dated by the pinning service's clock, capped at a minute ahead of ours", async () => {
+  const { clock, cache } = setup();
+  const POST = 'https://pod.example/alice/data/notes/clock';
+  await cache.record(URL_A, SHA, 'image/webp');
+  // The caller's clock runs 5 s behind ours: its own dated release still lands.
+  await cache.pin(URL_A, POST, clock.t - 5_000);
+  assert.equal(await cache.unpinHolder(POST, { pinnedBefore: clock.t - 4_000 }), 1);
+  // A clock far ahead can't make a pin outlive every release.
+  await cache.pin(URL_A, POST, clock.t + 365 * DAY);
+  assert.equal(await cache.unpinHolder(POST, { pinnedBefore: clock.t + 61_000 }), 1);
+});

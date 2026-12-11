@@ -1,0 +1,16 @@
+import { logger } from '../logger';
+import { WORKER_MODULES, selectWorkers } from './workerSelection';
+
+/**
+ * Runs several media workers in one process: MEDIA_WORKERS=all (default) or a
+ * comma-separated list such as "ingest,fetch,process-image,finalize".
+ * Each worker keeps its own Redis connection for blocking reads, so they don't
+ * wait on each other. A worker that fails to start ends the process, so the
+ * platform restarts it rather than leaving some queues silently unserved.
+ */
+const workers = selectWorkers(process.env.MEDIA_WORKERS);
+logger.info({ workers }, 'media-workers-starting');
+for (const name of workers) {
+  // Each module starts its worker loop when imported.
+  await import(WORKER_MODULES[name]);
+}

@@ -101,6 +101,7 @@ async function main(): Promise<void> {
     reply.send({ results });
   });
 
+  const receipts: Array<Record<string, unknown>> = [];
   const receiveInbox = async (request: any, reply: any) => {
     if (!authenticate(request.headers.authorization)) {
       reply.status(401).send({ error: "Unauthorized" });
@@ -121,6 +122,16 @@ async function main(): Promise<void> {
       return;
     }
 
+    const receiptActivity = body.activity as Record<string, unknown>;
+    receipts.push({
+      at: Date.now(),
+      targetInbox: body.targetInbox,
+      verifiedActorUri: body.verifiedActorUri,
+      activityId: typeof receiptActivity["id"] === "string" ? receiptActivity["id"] : null,
+      activityType: typeof receiptActivity["type"] === "string" ? receiptActivity["type"] : null,
+    });
+    if (receipts.length > 1000) receipts.shift();
+
     reply.status(202).send({
       accepted: true,
       targetInbox: body.targetInbox,
@@ -133,6 +144,14 @@ async function main(): Promise<void> {
   // historical shorter route as an interop-harness compatibility alias so
   // existing AP smoke fixtures remain valid while OS4b exercises the real path.
   app.post("/api/internal/activitypub-bridge/inbox/receive", receiveInbox);
+  // Harness-only evidence: what the sidecar forwarded to the pod authority.
+  app.get("/api/internal/test/receipts", async (request: any, reply: any) => {
+    if (!authenticate(request.headers.authorization)) {
+      reply.status(401).send({ error: "Unauthorized" });
+      return;
+    }
+    return { receipts };
+  });
   app.post("/api/internal/inbox/receive", receiveInbox);
 
   await app.listen({ host: HOST, port: PORT });

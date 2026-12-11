@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { isRemoteOwner } from '../remote/remoteMediaProxy';
 import { readFile } from 'node:fs/promises';
 import { safetyAdapters } from '../adapters';
 import { parseSafetySignals, runSafetyAdapters, serializeSafetySignals } from '../adapters/safetySignals';
@@ -14,6 +15,7 @@ import { persistVideoRenditions } from '../storage/videoArtifactPersistence';
 import { cleanupWorkerScratchDir, createWorkerScratchDir } from '../utils/tempFiles';
 import { serializePlaybackVariants, serializeStreamingManifests } from '../utils/playbackVariants';
 import { assertVideoToolingReady } from '../utils/videoTooling';
+import { computeBlurhash } from '../processing/blurhash';
 
 /**
  * MEDIA PIPELINE RULE:
@@ -42,7 +44,12 @@ runSecureWorker({
 
       let renditions;
       try {
-        renditions = await renderVideoRenditions(inputPath, scratchDir, message.mimeType);
+        const presentation = message.presentation === 'gif' ? 'gif' : undefined;
+        renditions = await renderVideoRenditions(inputPath, scratchDir, message.mimeType, {
+          av1: !isRemoteOwner(message.ownerId),
+          // A GIF is a few seconds that loop: progressive MP4 only, no HLS/DASH.
+          streaming: presentation !== 'gif'
+        });
       } catch (error) {
         logger.warn({
           traceId: message.traceId || null,
@@ -82,10 +89,13 @@ runSecureWorker({
         playbackVariants: serializePlaybackVariants(persistedRenditions.playbackVariants),
         streamingManifests: serializeStreamingManifests(persistedRenditions.streamingManifests),
         mimeType: message.mimeType,
+        presentation: message.presentation === 'gif' ? 'gif' : '',
         size: message.size,
         duration: renditions.duration || '',
         width: renditions.width ? String(renditions.width) : '',
         height: renditions.height ? String(renditions.height) : '',
+        // Placeholder from the poster frame, as Mastodon's video attachments carry.
+        blurhash: (renditions.previewPath ? await computeBlurhash(renditions.previewPath) : undefined) || '',
         signals: serializeSafetySignals([...existingSignals, ...contentSignals], config.maxSignalPayloadBytes)
       });
     } finally {

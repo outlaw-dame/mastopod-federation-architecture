@@ -26,6 +26,14 @@ import {
   createRedisStreamPayloadCodecFromEnv,
   type RedisStreamPayloadCodecConfig,
 } from "./redis-stream-payload-codec.js";
+import {
+  REDIS_STREAM_AT_CAPACITY,
+  REDIS_STREAM_GROUP_CARDINALITY,
+  ackAndDelete,
+  appendOneWithAdmission,
+  appendWithAdmission,
+  reclaimAcknowledgedHistory,
+} from "./redis-stream-retention.js";
 
 // ============================================================================
 // Configuration
@@ -155,6 +163,8 @@ export interface DLQEntry {
 // Redis Streams Queue Implementation
 // ============================================================================
 
+const HISTORY_SWEEP_INTERVAL_MS = 60_000;
+
 /**
  * Redis XAUTOCLAIM returns a SCAN-like cursor (`nextId` in node-redis).
  * Keep the cursor process-local: a restart must re-scan old pending work.
@@ -196,6 +206,7 @@ export class RedisStreamsQueue {
   private readonly payloadCodec: RedisStreamPayloadCodec;
 
   private isConnected = false;
+  private historySweepTimer: NodeJS.Timeout | null = null;
 
   constructor(config: QueueConfig = {}) {
     const redisUrl = config.redisUrl ?? process.env["REDIS_URL"] ?? "redis://localhost:6379";
@@ -217,7 +228,7 @@ export class RedisStreamsQueue {
     this.outboundDlqStreamKey = config.outboundDlqStreamKey ?? "ap:queue:dlq:outbound:v1";
     this.outboxIntentDlqStreamKey = config.outboxIntentDlqStreamKey ?? "ap:queue:dlq:outbox-intent:v1";
     this.originReconcileDlqStreamKey = config.originReconcileDlqStreamKey ?? "ap:queue:dlq:origin-reconcile:v1";
-    this.maxDlqLength = config.maxDlqLength ?? 10000;
+    this.maxDlqLength = config.maxDlqLength ?? 100000;
     this.consumerGroup = config.consumerGroup ?? "sidecar-workers";
     this.consumerId = config.consumerId ?? `worker-${process.pid}-${Date.now()}`;
     this.blockTimeoutMs = config.blockTimeoutMs ?? 5000;
@@ -262,9 +273,25 @@ export class RedisStreamsQueue {
       this.originReconcileConsumerRedis.connect(),
     ]);
 
-    await this.ensureConsumerGroups();
+    try {
+      await this.ensureConsumerGroups();
+    } catch (error) {
+      await Promise.allSettled([
+        this.redis.quit(),
+        this.inboundConsumerRedis.quit(),
+        this.outboundConsumerRedis.quit(),
+        this.outboxIntentConsumerRedis.quit(),
+        this.originReconcileConsumerRedis.quit(),
+      ]);
+      throw error;
+    }
 
     this.isConnected = true;
+    await this.reclaimAcknowledgedHistory();
+    this.historySweepTimer = setInterval(() => {
+      void this.reclaimAcknowledgedHistory();
+    }, HISTORY_SWEEP_INTERVAL_MS);
+    this.historySweepTimer.unref?.();
     logger.info("Redis Streams Queue connected", {
       inboundStream: this.inboundStreamKey,
       outboundStream: this.outboundStreamKey,
@@ -277,6 +304,10 @@ export class RedisStreamsQueue {
   async disconnect(): Promise<void> {
     if (!this.isConnected) return;
 
+    if (this.historySweepTimer) {
+      clearInterval(this.historySweepTimer);
+      this.historySweepTimer = null;
+    }
     await Promise.all([
       this.redis.quit(),
       this.inboundConsumerRedis.quit(),
@@ -295,9 +326,7 @@ export class RedisStreamsQueue {
   async enqueueInbound(envelope: InboundEnvelope): Promise<void> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
-    const messageId = await this.redis.xAdd(
-      this.inboundStreamKey,
-      "*",
+    const messageId = await appendOneWithAdmission(this.redis as any, this.inboundStreamKey, [
       {
         envelopeId: envelope.envelopeId,
         method: envelope.method,
@@ -310,8 +339,7 @@ export class RedisStreamsQueue {
         notBeforeMs: envelope.notBeforeMs.toString(),
         verification: envelope.verification ? JSON.stringify(envelope.verification) : "",
       },
-      { TRIM: { strategy: "MAXLEN", strategyModifier: "~", threshold: this.maxStreamLength } }
-    );
+    ], this.maxStreamLength);
 
     logger.debug("Enqueued inbound envelope", { envelopeId: envelope.envelopeId, messageId });
   }
@@ -334,6 +362,7 @@ export class RedisStreamsQueue {
         // XAUTOCLAIM returns a SCAN-like continuation. Reusing 0-0 on
         // every poll repeatedly scans the same PEL prefix at scale.
         claimCursor = nextAutoClaimCursor(pending);
+        this.noteDeletedPending(this.inboundStreamKey, pending);
 
         for (const [messageId, fields] of this.normalizeClaimedMessages(pending?.messages)) {
           const envelope = this.deserializeInboundEnvelope(messageId, fields);
@@ -429,28 +458,17 @@ export class RedisStreamsQueue {
 
     for (let index = 0; index < jobs.length; index += chunkSize) {
       const chunk = jobs.slice(index, index + chunkSize);
-      const multi = this.redis.multi();
-
-      for (const job of chunk) {
-        multi.xAdd(
-          this.outboundStreamKey,
-          "*",
+      // Each chunk is admitted atomically: either every job fits under the
+      // stream capacity or none is written (REDIS_STREAM_AT_CAPACITY).
+      const ids = await appendWithAdmission(
+        this.redis as any,
+        this.outboundStreamKey,
+        chunk.map((job) =>
           this.serializeOutboundJob(job, this.encodeActivityCached(job.activity, encodedActivityCache)),
-          { TRIM: { strategy: "MAXLEN", strategyModifier: "~", threshold: this.maxStreamLength } },
-        );
-      }
-
-      const execResults = await multi.exec();
-      if (!Array.isArray(execResults)) {
-        throw new Error("Redis multi enqueue returned no results");
-      }
-
-      for (const result of execResults) {
-        if (typeof result !== "string") {
-          throw new Error("Redis multi enqueue returned a non-string message id");
-        }
-        messageIds.push(result);
-      }
+        ),
+        this.maxStreamLength,
+      );
+      messageIds.push(...ids);
     }
 
     logger.debug("Enqueued outbound jobs", {
@@ -480,6 +498,7 @@ export class RedisStreamsQueue {
         // XAUTOCLAIM returns a SCAN-like continuation. Reusing 0-0 on
         // every poll repeatedly scans the same PEL prefix at scale.
         claimCursor = nextAutoClaimCursor(pending);
+        this.noteDeletedPending(this.outboundStreamKey, pending);
 
         for (const [messageId, fields] of this.normalizeClaimedMessages(pending?.messages)) {
           try {
@@ -531,11 +550,11 @@ export class RedisStreamsQueue {
   async enqueueOutboxIntent(intent: OutboxIntent): Promise<string> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
-    const messageId = await this.redis.xAdd(
+    const messageId = await appendOneWithAdmission(
+      this.redis as any,
       this.outboxIntentStreamKey,
-      "*",
-      this.serializeOutboxIntent(intent),
-      { TRIM: { strategy: "MAXLEN", strategyModifier: "~", threshold: this.maxStreamLength } },
+      [this.serializeOutboxIntent(intent)],
+      this.maxStreamLength,
     );
 
     logger.debug("Enqueued outbox intent", {
@@ -565,6 +584,7 @@ export class RedisStreamsQueue {
         // XAUTOCLAIM returns a SCAN-like continuation. Reusing 0-0 on
         // every poll repeatedly scans the same PEL prefix at scale.
         claimCursor = nextAutoClaimCursor(pending);
+        this.noteDeletedPending(this.outboxIntentStreamKey, pending);
 
         for (const [messageId, fields] of this.normalizeClaimedMessages(pending?.messages)) {
           try {
@@ -615,11 +635,11 @@ export class RedisStreamsQueue {
   async enqueueOriginReconciliation(job: OriginReconciliationJob): Promise<string> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
-    const messageId = await this.redis.xAdd(
+    const messageId = await appendOneWithAdmission(
+      this.redis as any,
       this.originReconcileStreamKey,
-      "*",
-      this.serializeOriginReconciliationJob(job),
-      { TRIM: { strategy: "MAXLEN", strategyModifier: "~", threshold: this.maxStreamLength } },
+      [this.serializeOriginReconciliationJob(job)],
+      this.maxStreamLength,
     );
 
     logger.debug("Enqueued origin reconciliation job", {
@@ -648,6 +668,7 @@ export class RedisStreamsQueue {
         // XAUTOCLAIM returns a SCAN-like continuation. Reusing 0-0 on
         // every poll repeatedly scans the same PEL prefix at scale.
         claimCursor = nextAutoClaimCursor(pending);
+        this.noteDeletedPending(this.originReconcileStreamKey, pending);
 
         for (const [messageId, fields] of this.normalizeClaimedMessages(pending?.messages)) {
           const job = this.deserializeOriginReconciliationJob(messageId, fields);
@@ -840,8 +861,10 @@ export class RedisStreamsQueue {
           : type === "outbox_intent"
             ? this.outboxIntentStreamKey
             : this.originReconcileStreamKey;
-    await this.redis.xAck(streamKey, this.consumerGroup, messageId);
-    logger.debug("Message acknowledged", { type, messageId });
+    // Single-group work streams: an acknowledged entry is needed by no one,
+    // so delete it in the same atomic step (no count-based trimming needed).
+    await ackAndDelete(this.redis as any, streamKey, this.consumerGroup, messageId);
+    logger.debug("Message acknowledged and deleted", { type, messageId });
   }
 
   // ==========================================================================
@@ -1059,9 +1082,10 @@ export class RedisStreamsQueue {
             ? this.outboxIntentDlqStreamKey
             : this.originReconcileDlqStreamKey;
 
-    await this.redis.xAdd(
-      dlqKey,
-      "*",
+    // Dead letters are kept for review and never trimmed silently. A full DLQ
+    // refuses the write (REDIS_STREAM_AT_CAPACITY); callers write the DLQ entry
+    // before acknowledging the source, so the source stays pending instead.
+    await appendWithAdmission(this.redis as any, dlqKey, [
       {
         type,
         id: entry.id,
@@ -1069,8 +1093,7 @@ export class RedisStreamsQueue {
         timestamp: entry.timestamp.toString(),
         data: JSON.stringify(entry.data),
       },
-      { TRIM: { strategy: "MAXLEN", strategyModifier: "~", threshold: this.maxDlqLength } }
-    );
+    ], this.maxDlqLength);
 
     logger.warn("Message moved to DLQ", { type, id: entry.id, reason });
   }
@@ -1130,7 +1153,63 @@ export class RedisStreamsQueue {
       this.originReconcileStreamKey,
     ]) {
       await this.ensureConsumerGroup(streamKey);
+      await this.assertSingleConsumerGroup(streamKey);
     }
+  }
+
+  /**
+   * Delete-on-ack is only safe when no other consumer group still needs an
+   * entry. Refuse to start rather than silently deleting another group's work.
+   */
+  private async assertSingleConsumerGroup(streamKey: string): Promise<void> {
+    const groups = await (this.redis as any).xInfoGroups(streamKey);
+    const count = Array.isArray(groups) ? groups.length : 0;
+    if (count !== 1) {
+      throw new Error(
+        `${REDIS_STREAM_GROUP_CARDINALITY}: ${streamKey} has ${count} consumer groups; ` +
+        "delete-on-ack work streams require exactly one",
+      );
+    }
+  }
+
+  /** XAUTOCLAIM reports pending IDs whose entries no longer exist. */
+  private noteDeletedPending(streamKey: string, reply: unknown): void {
+    const deleted = (reply as { deletedMessages?: unknown } | null)?.deletedMessages;
+    if (Array.isArray(deleted) && deleted.length > 0) {
+      logger.warn("Pending stream entries were deleted before acknowledgement", {
+        stream: streamKey,
+        count: deleted.length,
+        sample: deleted.slice(0, 5),
+      });
+    }
+  }
+
+  /**
+   * Removes entries that every group has already passed and acknowledged,
+   * e.g. history acknowledged by builds that used XACK without XDEL.
+   */
+  async reclaimAcknowledgedHistory(): Promise<number> {
+    let total = 0;
+    for (const streamKey of [
+      this.inboundStreamKey,
+      this.outboundStreamKey,
+      this.outboxIntentStreamKey,
+      this.originReconcileStreamKey,
+    ]) {
+      try {
+        const { trimmed } = await reclaimAcknowledgedHistory(this.redis as any, streamKey);
+        total += trimmed;
+        if (trimmed > 0) {
+          logger.info("Reclaimed acknowledged stream history", { stream: streamKey, trimmed });
+        }
+      } catch (error) {
+        logger.warn("Acknowledged stream history sweep failed", {
+          stream: streamKey,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    return total;
   }
 
   private async ensureConsumerGroup(streamKey: string): Promise<void> {
@@ -1248,19 +1327,24 @@ export class RedisStreamsQueue {
     const script = `
       local stateKey = KEYS[1]
       local outboundStreamKey = KEYS[2]
-      local maxLen = ARGV[1]
+      local capacity = tonumber(ARGV[1])
       local outboundEnqueuedAt = ARGV[2]
       local jobCount = tonumber(ARGV[3])
       if redis.call('HGET', stateKey, 'outboundEnqueuedAt') then
         local existingCount = redis.call('HGET', stateKey, 'jobCount')
         return { '0', existingCount or tostring(jobCount) }
       end
+      -- Bounded admission: refuse the whole fan-out rather than trimming
+      -- pending or unread outbound work to make room.
+      local length = redis.call('XLEN', outboundStreamKey)
+      if length + jobCount > capacity then
+        return redis.error_reply('${REDIS_STREAM_AT_CAPACITY} length=' .. length .. ' adding=' .. jobCount .. ' capacity=' .. capacity)
+      end
       local index = 4
       for i = 1, jobCount do
         redis.call(
           'XADD',
           outboundStreamKey,
-          'MAXLEN', '~', maxLen,
           '*',
           'jobId', ARGV[index],
           'activityId', ARGV[index + 1],
@@ -1355,7 +1439,7 @@ export function createDefaultConfig(): QueueConfig {
     outboxIntentDlqStreamKey: process.env["DLQ_OUTBOX_INTENT_STREAM_KEY"] || "ap:queue:dlq:outbox-intent:v1",
     originReconcileDlqStreamKey:
       process.env["DLQ_ORIGIN_RECONCILE_STREAM_KEY"] || "ap:queue:dlq:origin-reconcile:v1",
-    maxDlqLength: parseInt(process.env["MAX_DLQ_LENGTH"] || "10000", 10),
+    maxDlqLength: parseInt(process.env["MAX_DLQ_LENGTH"] || "100000", 10),
     consumerGroup: process.env["CONSUMER_GROUP"] || "sidecar-workers",
     blockTimeoutMs: parseInt(process.env["BLOCK_TIMEOUT_MS"] || "5000", 10),
     claimIdleTimeMs: parseInt(process.env["CLAIM_IDLE_TIME_MS"] || "60000", 10),

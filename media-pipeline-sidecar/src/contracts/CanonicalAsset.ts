@@ -24,12 +24,30 @@ export interface VideoStreamingManifest {
   variants: VideoStreamingVariant[];
 }
 
+/**
+ * The same picture or sound in another format, for clients that can use it
+ * (our own apps pick by mimeType: AVIF beside WebP, Opus beside MP3).
+ * Federation keeps the main URL.
+ */
+export interface MediaAlternate {
+  url: string;
+  mimeType: string;
+  width?: number;
+  height?: number;
+}
+
 export interface AssetVariant {
   original: string;
   thumbnail?: string;
   preview?: string;
+  /**
+   * Progressive renditions. H.264/AAC MP4 come first and are what federation
+   * gets; AV1/Opus WebM (mimeType video/webm with a codecs parameter) is for
+   * our own apps, which offer it as a <source> the browser can decline.
+   */
   playback?: VideoPlaybackVariant[];
   streaming?: VideoStreamingManifest[];
+  alternates?: MediaAlternate[];
 }
 
 export interface CanonicalAsset {
@@ -46,6 +64,13 @@ export interface CanonicalAsset {
   height?: number;
   focalPoint?: [number, number];
   canonicalUrl: string;
+  /**
+   * "gif": an animated GIF published as a short silent video. Show it like a
+   * GIF: autoplay, muted, looping, no controls. ActivityPub gets a plain
+   * video/mp4 Document (Mastodon shows silent video as "gifv"); Bluesky gets a
+   * video embed with presentation "gif".
+   */
+  presentation?: 'gif';
   /**
    * public: served from the public tier (CDN, immutable).
    * private: served only via the pod (no private store) or via signed links.

@@ -19,16 +19,16 @@ jobs:
   fast-checks:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # Takedowns, the remote media cache and GC locks keep their state in Redis;
+    # Takedowns, the remote media cache and GC locks keep their state in Valkey;
     # their tests skip without it.
     services:
       redis:
-        image: redis:7-alpine
+        image: valkey/valkey:9.1.4-alpine
         ports:
           - 6379:6379
         options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
+          --health-cmd "valkey-cli ping"
+          --health-interval 3s
           --health-timeout 3s
           --health-retries 20
     defaults:
@@ -55,8 +55,70 @@ jobs:
       - name: Build
         run: npm run build
 
+      # ffmpeg-static (what the tests use) has no SVT-AV1; the system ffmpeg
+      # runs the AV1 rendition test, which must not be skipped here.
+      - name: Install ffmpeg with SVT-AV1 for the AV1 test
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          ffmpeg -hide_banner -encoders | grep -E ' (libsvtav1|libopus) '
+
       - name: Unit And Exposure Tests
+        env:
+          TEST_FFMPEG_SVTAV1: /usr/bin/ffmpeg
+          MEDIA_TEST_REQUIRE_AV1: 'true'
         run: npm test
 
       - name: Run Deterministic Local Smoke
         run: npm run smoke:runtime
+
+      - name: Prove bounded media queue retention on real Valkey
+        env:
+          REDIS_URL: redis://127.0.0.1:6379
+        run: npx tsx scripts/proofStreamRetention.ts
+
+  # The real ingress and worker processes, end to end, on every queue store we
+  # run or may run: Valkey (target), Redis 8.2 (Railway today) and Redis 7.4.
+  end-to-end:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        store:
+          - { name: valkey-9.1.4, image: 'valkey/valkey:9.1.4-alpine', cli: valkey-cli }
+          - { name: redis-8.2, image: 'redis:8.2-alpine', cli: redis-cli }
+          - { name: redis-7.4, image: 'redis:7.4-alpine', cli: redis-cli }
+    name: end-to-end (${{ matrix.store.name }})
+    services:
+      redis:
+        image: ${{ matrix.store.image }}
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "${{ matrix.store.cli }} ping"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 20
+    defaults:
+      run:
+        working-directory: media-pipeline-sidecar
+
+    steps:
+      - name: Check Out Repository
+        uses: actions/checkout@v4
+
+      - name: Set Up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: media-pipeline-sidecar/package-lock.json
+
+      - name: Install Media Pipeline Dependencies
+        run: npm ci
+
+      - name: Media pipeline end to end
+        env:
+          E2E_REDIS_URL: redis://127.0.0.1:6379/14
+        run: npm run test:e2e

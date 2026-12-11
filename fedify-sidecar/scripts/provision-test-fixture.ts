@@ -10,10 +10,12 @@
  *   identity:idx:did:{did}                      — DID → canonicalAccountId
  *   identity:idx:handle:{handle}                — handle → canonicalAccountId
  *   identity:all                                — Set of all canonicalAccountIds
- *   atproto:repo:{did}                          — RepositoryState JSON (genesis)
- *   atproto:repos                               — Set of all DIDs
  *   fixture:signing:key:{canonicalAccountId}:commit   — secp256k1 key material
  *   fixture:signing:key:{canonicalAccountId}:rotation — secp256k1 key material
+ *
+ * The ATProto repository itself is not seeded here: it lives on a Pod
+ * repository shard (activity-pods atproto-repo, reached through
+ * ATPROTO_REPO_SHARDS) and is created there with its signed genesis commit.
  *
  * Idempotent: running twice with the same config is safe.
  * Pass --force to overwrite existing fixture state (re-generates keys).
@@ -53,19 +55,13 @@ const CONTEXT_ID          = process.env['PHASE7_CONTEXT_ID'] ?? 'localhost';
 const PASSWORD            = process.env['PHASE7_PASSWORD'] ?? 'Phase7LivePass123';
 const FORCE               = process.argv.includes('--force');
 
-// Redis key constants (must match RedisIdentityBindingRepository + RedisAtprotoRepoRegistry)
+// Redis key constants (must match RedisIdentityBindingRepository)
 const BINDING_PREFIX     = 'identity:binding:';
 const IDX_DID            = 'identity:idx:did:';
 const IDX_HANDLE         = 'identity:idx:handle:';
 const ALL_SET            = 'identity:all';
-const REPO_PREFIX        = 'atproto:repo:';
-const REPO_INDEX         = 'atproto:repos';
 const FIXTURE_KEY_PREFIX = 'fixture:signing:key:';
-const REPO_TTL_SECONDS   = 86400 * 30; // 30 days
 
-// Genesis CID — a placeholder non-null CID so getLatestCommit works before any write.
-// Must match CIDv1 base32 shape (bafy prefix + ≥10 alphanumeric chars).
-const GENESIS_ROOT_CID   = 'bafyreigenesisplaceholder0000000000000000000000000000000';
 
 // ---------------------------------------------------------------------------
 // Key generation helpers
@@ -213,42 +209,6 @@ async function provisionIdentityBinding(
   process.stderr.write(`[provision] Identity binding ${exists ? 'replaced' : 'created'} for ${canonicalAccountId}\n`);
 }
 
-async function provisionRepoState(
-  redis: Redis,
-  did: string,
-  force: boolean,
-): Promise<void> {
-  const repoKey = `${REPO_PREFIX}${did}`;
-  const exists = await checkExists(redis, repoKey);
-
-  if (exists && !force) {
-    process.stderr.write('[provision] Repository state already exists — skipping (use --force to overwrite)\n');
-    return;
-  }
-
-  const now = new Date().toISOString();
-  const repoState = {
-    did,
-    rootCid:      GENESIS_ROOT_CID, // Non-null so getLatestCommit works before first write
-    rev:          '0',
-    commits:      [],
-    collections:  [],
-    totalRecords: 0,
-    sizeBytes:    0,
-    lastCommitAt: now,
-    snapshotAt:   now,
-    // Extra fields used by the projection worker's simplified shape
-    status:    'active',
-    createdAt: now,
-    updatedAt: now,
-  };
-
-  await redis.set(repoKey, JSON.stringify(repoState), 'EX', REPO_TTL_SECONDS);
-  await redis.sadd(REPO_INDEX, did);
-
-  process.stderr.write(`[provision] Repository state ${exists ? 'replaced' : 'created'} for ${did}\n`);
-}
-
 // ---------------------------------------------------------------------------
 // Summary output
 // ---------------------------------------------------------------------------
@@ -322,7 +282,6 @@ async function main(): Promise<void> {
       FORCE,
     );
 
-    await provisionRepoState(redis, DID, FORCE);
 
     process.stderr.write('[provision] Fixture provisioning complete\n');
     printSummary(commitKey, rotationKey);

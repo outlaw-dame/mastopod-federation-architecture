@@ -61,7 +61,8 @@ export class OAuthTokenVerifier implements OAuthAccessTokenVerifier {
       return { session: null, errorCode: 'invalid_token' };
     }
 
-    const pdsAccess = resolveOAuthPdsAccess(splitOAuthScope(payload.scope));
+    const scopeList = splitOAuthScope(payload.scope);
+    const pdsAccess = resolveOAuthPdsAccess(scopeList);
     if (!pdsAccess) {
       return { session: null, errorCode: 'insufficient_scope' };
     }
@@ -104,6 +105,7 @@ export class OAuthTokenVerifier implements OAuthAccessTokenVerifier {
       did: payload.sub,
       handle: payload.sub,
       scope: pdsAccess,
+      oauthScopes: scopeList,
       tokenId: payload.jti,
       sessionFamilyId: payload.grant_id,
     };

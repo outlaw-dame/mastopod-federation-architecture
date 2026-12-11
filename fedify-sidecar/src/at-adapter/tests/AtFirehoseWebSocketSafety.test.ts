@@ -6,6 +6,7 @@ import type { AtFirehoseDecoder } from "../ingress/AtFirehoseDecoder.js";
 import { DefaultAtFirehoseConsumer } from "../ingress/AtFirehoseConsumer.js";
 import { AT_SYNC_MAX_FRAME_BYTES } from "../ingress/AtExternalFirehosePayloadLimits.js";
 import { InMemoryAtFirehoseCursorManager } from "../ingress/AtFirehoseCursorManager.js";
+import type { FirehoseLease, FirehoseSourceFence } from "../ingress/RedisAtFirehoseSourceFence.js";
 
 const path="/xrpc/com.atproto.sync.subscribeRepos";
 const decoder: AtFirehoseDecoder = {
@@ -134,6 +135,155 @@ describe("verified Sync firehose WebSocket resource and cursor safety",()=>{
     expect(await cursor.getHotCursor("fixture")).toBe(3);
     await consumer.stop("fixture");
     expect(await cursor.getCommittedCursor("fixture")).toBe(3);
+  });
+
+  it("keeps forward progress when one socket read delivers several frames",async()=>{
+    let connections=0;
+    const url=await serve(socket=>{
+      connections++;
+      // Six unmasked binary frames in a single TCP write, so they arrive in
+      // one read and are all parsed even though the client pauses reads.
+      const frames=[1,2,3,4,5,6].map(seq=>{
+        const payload=Buffer.from(String(seq));
+        return Buffer.concat([Buffer.from([0x82,payload.byteLength]),payload]);
+      });
+      (socket as unknown as {_socket:net.Socket})._socket.write(Buffer.concat(frames));
+    });
+    const cursor=new InMemoryAtFirehoseCursorManager();
+    const processed:number[]=[];
+    let unblock: (()=>void)|undefined;
+    const blocked=new Promise<void>(resolve=>{unblock=resolve;});
+    const publish=vi.fn(async(_topic:string,event:{seq:number})=>{
+      if(event.seq===1)await blocked;
+      processed.push(event.seq);
+    });
+    const consumer=new DefaultAtFirehoseConsumer(decoder,cursor,publishAdapter(publish));
+    consumers.push(consumer);
+    await consumer.start({id:"fixture",url,sourceType:"relay"});
+    await until(()=>publish.mock.calls.length===1);
+    await new Promise(resolve=>setTimeout(resolve,60));
+    unblock?.();
+    await until(()=>processed.length===6);
+    expect(processed).toEqual([1,2,3,4,5,6]);
+    expect(connections).toBe(1);
+    const deadline=Date.now()+2000;
+    while(await cursor.getHotCursor("fixture")!==6 && Date.now()<deadline) {
+      await new Promise(resolve=>setTimeout(resolve,10));
+    }
+    expect(await cursor.getHotCursor("fixture")).toBe(6);
+  });
+
+  it("reports a source that no longer keeps our cursor, and keeps streaming",async()=>{
+    const infoDecoder: AtFirehoseDecoder = {
+      decodeHeader(data) {
+        const text=Buffer.from(data).toString("utf8");
+        if (text==="info") return {seq:0,eventType:"#info",did:null as unknown as string};
+        return {seq:Number(text),eventType:"#commit",did:"did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"};
+      },
+      decodeFull(data) {
+        return Buffer.from(data).toString("utf8")==="info" ? {header:{t:"#info"},body:{name:"OutdatedCursor"}} : {};
+      },
+    };
+    const url=await serve(socket=>{
+      socket.send(Buffer.from("info"));
+      socket.send(Buffer.from("7"));
+    });
+    const reported:string[]=[];
+    const publish=vi.fn(async()=>undefined);
+    const consumer=new DefaultAtFirehoseConsumer(infoDecoder,new InMemoryAtFirehoseCursorManager(),publishAdapter(publish),
+      undefined,undefined,(source)=>reported.push(source.url));
+    consumers.push(consumer);
+    await consumer.start({id:"fixture",url,sourceType:"relay"});
+    await until(()=>publish.mock.calls.length===2);
+    expect(reported).toEqual([url]);
+  });
+
+  it("does not treat broker backpressure as a dead upstream",async()=>{
+    // Only intervals are faked: the heartbeat runs on setInterval, while
+    // sockets and test polling use real I/O and setTimeout.
+    vi.useFakeTimers({toFake:["setInterval","clearInterval"]});
+    try {
+      let connections=0;
+      let closed=0;
+      const url=await serve(socket=>{
+        connections++;
+        socket.once("close",()=>{closed++;});
+        socket.send(Buffer.from("1"));
+      });
+      const cursor=new InMemoryAtFirehoseCursorManager();
+      let unblock: (()=>void)|undefined;
+      const blocked=new Promise<void>(resolve=>{unblock=resolve;});
+      const publish=vi.fn(async()=>{await blocked;});
+      const consumer=new DefaultAtFirehoseConsumer(decoder,cursor,publishAdapter(publish));
+      consumers.push(consumer);
+      await consumer.start({id:"fixture",url,sourceType:"relay"});
+      await until(()=>publish.mock.calls.length===1);
+      // Several heartbeat periods pass while the publish is stalled and
+      // reads are paused, so no pong can be processed.
+      for(let i=0;i<4;i++){
+        vi.advanceTimersByTime(30_000);
+        await new Promise(resolve=>setTimeout(resolve,20));
+      }
+      expect(closed).toBe(0);
+      expect(connections).toBe(1);
+      unblock?.();
+      const deadline=Date.now()+2000;
+      while(await cursor.getHotCursor("fixture")!==1 && Date.now()<deadline) {
+        await new Promise(resolve=>setTimeout(resolve,10));
+      }
+      expect(await cursor.getHotCursor("fixture")).toBe(1);
+      expect(connections).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("resumes a fenced source from its pre-fence checkpoint instead of a cold live tail",async()=>{
+    const requested:string[]=[];
+    const url=await serve(()=>undefined);
+    sockets[sockets.length-1]!.on("connection",(_socket,request)=>{requested.push(request.url ?? "");});
+    let fencedHot:number|null=null;
+    const lease:FirehoseLease={token:"owner:1"};
+    const fence:FirehoseSourceFence={
+      tryAcquire:async()=>lease,
+      renew:async()=>true,
+      release:async()=>undefined,
+      getResumeCursor:async()=>fencedHot,
+      markAcknowledged:async(_id,_lease,seq)=>{fencedHot=seq;},
+      commit:async()=>undefined,
+    };
+    // Checkpoint written by the pre-fence cursor manager.
+    const legacy=new InMemoryAtFirehoseCursorManager();
+    await legacy.commitCursor("fixture",41);
+    const consumer=new DefaultAtFirehoseConsumer(decoder,legacy,
+      publishAdapter(async()=>undefined),"at.firehose.raw.v1",fence);
+    consumers.push(consumer);
+    await consumer.start({id:"fixture",url,sourceType:"relay"});
+    await until(()=>requested.length===1);
+    expect(new URL(requested[0]!,"ws://x").searchParams.get("cursor")).toBe("41");
+  });
+
+  it("prefers the fenced checkpoint over a pre-fence one",async()=>{
+    const requested:string[]=[];
+    const url=await serve(()=>undefined);
+    sockets[sockets.length-1]!.on("connection",(_socket,request)=>{requested.push(request.url ?? "");});
+    const lease:FirehoseLease={token:"owner:1"};
+    const fence:FirehoseSourceFence={
+      tryAcquire:async()=>lease,
+      renew:async()=>true,
+      release:async()=>undefined,
+      getResumeCursor:async()=>77,
+      markAcknowledged:async()=>undefined,
+      commit:async()=>undefined,
+    };
+    const legacy=new InMemoryAtFirehoseCursorManager();
+    await legacy.commitCursor("fixture",41);
+    const consumer=new DefaultAtFirehoseConsumer(decoder,legacy,
+      publishAdapter(async()=>undefined),"at.firehose.raw.v1",fence);
+    consumers.push(consumer);
+    await consumer.start({id:"fixture",url,sourceType:"relay"});
+    await until(()=>requested.length===1);
+    expect(new URL(requested[0]!,"ws://x").searchParams.get("cursor")).toBe("77");
   });
 
   it("replays unacknowledged frames after broker failure without cursor advancement",async()=>{

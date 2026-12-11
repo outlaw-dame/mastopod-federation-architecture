@@ -43,23 +43,16 @@ export interface IdentityBindingSyncService {
   syncByHandle(handle: string): Promise<boolean>;
 }
 
-export interface RepoRegistryWarmTarget {
-  getRepoState?(did: string): Promise<unknown | null>;
-  register?(state: unknown): Promise<void>;
-}
-
 export interface IdentityBindingSyncServiceConfig {
   backendBaseUrl: string;
   bearerToken: string;
   identityBindingRepository: IdentityBindingRepository;
-  repoRegistry?: RepoRegistryWarmTarget;
   logger?: IdentitySyncLogger;
   timeoutMs?: number;
 }
 
 interface ApplyIdentityProjectionDeps {
   identityBindingRepository: IdentityBindingRepository;
-  repoRegistry?: RepoRegistryWarmTarget;
   logger?: IdentitySyncLogger;
 }
 
@@ -102,15 +95,14 @@ export async function applyIdentityProjectionLocally(
     did: payload.atprotoDid,
     handle: payload.atprotoHandle,
   });
-
-  await maybeWarmRepoRegistry(payload, deps.repoRegistry, deps.logger, meta);
+  // The repository's head is not copied anywhere: it is read from the account's
+  // Pod repository shard when needed (the old local registry warm-up is gone).
 }
 
 export class HttpIdentityBindingSyncService implements IdentityBindingSyncService {
   private readonly backendBaseUrl: string;
   private readonly bearerToken: string;
   private readonly identityBindingRepository: IdentityBindingRepository;
-  private readonly repoRegistry?: RepoRegistryWarmTarget;
   private readonly logger?: IdentitySyncLogger;
   private readonly timeoutMs: number;
 
@@ -118,7 +110,6 @@ export class HttpIdentityBindingSyncService implements IdentityBindingSyncServic
     this.backendBaseUrl = config.backendBaseUrl.replace(/\/$/, '');
     this.bearerToken = config.bearerToken;
     this.identityBindingRepository = config.identityBindingRepository;
-    this.repoRegistry = config.repoRegistry;
     this.logger = config.logger;
     this.timeoutMs = config.timeoutMs ?? 10_000;
   }
@@ -161,7 +152,6 @@ export class HttpIdentityBindingSyncService implements IdentityBindingSyncServic
       payload,
       {
         identityBindingRepository: this.identityBindingRepository,
-        repoRegistry: this.repoRegistry,
         logger: this.logger,
       },
       meta
@@ -291,120 +281,3 @@ function toLocalStatus(status: BackendIdentityProjection['status']): IdentityBin
   return 'suspended';
 }
 
-async function maybeWarmRepoRegistry(
-  payload: BackendIdentityProjection,
-  repoRegistry: RepoRegistryWarmTarget | undefined,
-  logger: IdentitySyncLogger | undefined,
-  meta: Record<string, unknown>
-): Promise<void> {
-  if (!repoRegistry) {
-    traceIdentitySync(logger, 'debug', 'repo-warm:skipped-no-registry', meta);
-    return;
-  }
-
-  if (payload.atprotoSource === 'external' || payload.atprotoManaged === false) {
-    traceIdentitySync(logger, 'debug', 'repo-warm:skipped-external-account', {
-      ...meta,
-      did: payload.atprotoDid,
-      pdsUrl: payload.atprotoPdsUrl ?? null,
-    });
-    return;
-  }
-
-  if (!payload.repo?.initialized) {
-    traceIdentitySync(logger, 'debug', 'repo-warm:skipped-not-initialized', {
-      ...meta,
-      did: payload.atprotoDid,
-    });
-    return;
-  }
-
-  if (!payload.repo.rootCid || !payload.repo.rev) {
-    traceIdentitySync(logger, 'warn', 'repo-warm:skipped-missing-bootstrap', {
-      ...meta,
-      did: payload.atprotoDid,
-    });
-    return;
-  }
-
-  const existing = typeof repoRegistry.getRepoState === 'function'
-    ? await repoRegistry.getRepoState(payload.atprotoDid)
-    : null;
-
-  if (existing) {
-    traceIdentitySync(logger, 'debug', 'repo-warm:skipped-existing', {
-      ...meta,
-      did: payload.atprotoDid,
-    });
-    return;
-  }
-
-  if (typeof repoRegistry.register !== 'function') {
-    traceIdentitySync(logger, 'warn', 'repo-warm:skipped-no-register', {
-      ...meta,
-      did: payload.atprotoDid,
-    });
-    return;
-  }
-
-  const state = buildBootstrapRepoState(payload.atprotoDid, payload.repo.rootCid, payload.repo.rev);
-
-  try {
-    await repoRegistry.register(state);
-    traceIdentitySync(logger, 'info', 'repo-warm:register-success', {
-      ...meta,
-      did: payload.atprotoDid,
-      rootCid: payload.repo.rootCid,
-      rev: payload.repo.rev,
-    });
-  } catch (error) {
-    if (isAlreadyExistsError(error)) {
-      traceIdentitySync(logger, 'debug', 'repo-warm:already-exists', {
-        ...meta,
-        did: payload.atprotoDid,
-      });
-      return;
-    }
-
-    traceIdentitySync(logger, 'warn', 'repo-warm:register-failed', {
-      ...meta,
-      did: payload.atprotoDid,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    throw error;
-  }
-}
-
-function buildBootstrapRepoState(did: string, rootCid: string, rev: string) {
-  const now = new Date().toISOString();
-
-  return {
-    did,
-    rootCid,
-    rev,
-    commits: [
-      {
-        cid: rootCid,
-        rootCid,
-        rev,
-        timestamp: now,
-        signature: '',
-      },
-    ],
-    collections: [],
-    totalRecords: 0,
-    sizeBytes: 0,
-    lastCommitAt: now,
-    snapshotAt: now,
-  };
-}
-
-function isAlreadyExistsError(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false;
-
-  const candidate = error as { code?: string; message?: string };
-  return (
-    candidate.code === 'ALREADY_EXISTS' ||
-    String(candidate.message ?? '').includes('already exists')
-  );
-}

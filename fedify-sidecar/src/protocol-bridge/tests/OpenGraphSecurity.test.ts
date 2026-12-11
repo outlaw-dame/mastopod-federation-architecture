@@ -6,13 +6,35 @@ const { requestMock } = vi.hoisted(() => ({
 
 vi.mock("undici", () => ({
   request: requestMock,
+  // The guarded dispatcher (safeHttp.ts) is built but never dials: request is mocked.
+  Agent: class {},
 }));
 
-import { fetchOpenGraph } from "../../utils/opengraph.js";
+import { configureLinkSafety, fetchOpenGraph } from "../../utils/opengraph.js";
+import { LinkSafetyChecker, sha256 } from "../../safety/linkSafety.js";
+
+/** A Safe Browsing v5 stand-in that lists exactly one page. */
+function listingChecker(listedExpression: string) {
+  const listed = sha256(listedExpression);
+  const lookups: string[] = [];
+  const fetchImpl = (async (input: string | URL | Request) => {
+    lookups.push(String(input));
+    return new Response(
+      JSON.stringify({
+        fullHashes: [{ fullHash: listed.toString("base64"), fullHashDetails: [{ threatType: "MALWARE" }] }],
+        cacheDuration: "300s",
+      }),
+      { status: 200 },
+    );
+  }) as unknown as typeof fetch;
+  return { lookups, checker: new LinkSafetyChecker({ provider: "safe-browsing", apiKey: "test-api-key", fetchImpl }) };
+}
+
 
 describe("OpenGraph preview fetching security", () => {
   beforeEach(() => {
     requestMock.mockReset();
+    configureLinkSafety(undefined);
     delete process.env["ALLOW_PRIVATE_PREVIEW_FETCHES"];
     delete process.env["GOOGLE_SAFE_BROWSING_API_KEY"];
     delete process.env["SAFE_BROWSING_API_KEY"];
@@ -53,26 +75,60 @@ describe("OpenGraph preview fetching security", () => {
     });
   });
 
-  it("blocks malicious targets when Google Safe Browsing reports threats", async () => {
-    process.env["GOOGLE_SAFE_BROWSING_API_KEY"] = "test-api-key";
+  it("refuses 0.0.0.0, IPv4-mapped loopback and cloud metadata addresses", async () => {
+    await expect(fetchOpenGraph("http://0.0.0.0:8080/page")).resolves.toBeNull();
+    await expect(fetchOpenGraph("http://[::ffff:127.0.0.1]/page")).resolves.toBeNull();
+    await expect(fetchOpenGraph("http://169.254.169.254/latest/meta-data/")).resolves.toBeNull();
+    expect(requestMock).not.toHaveBeenCalled();
+  });
 
-    requestMock.mockImplementationOnce(async () => ({
+  it("drops an internal image, ignores og:url on another site, and cleans the text", async () => {
+    requestMock.mockResolvedValueOnce({
       statusCode: 200,
-      headers: { "content-type": "application/json" },
-      body: {
-        text: async () => JSON.stringify({
-          threats: [
-            {
-              threatType: "MALWARE",
-            },
-          ],
-        }),
-      },
-    }));
+      headers: { "content-type": "text/html" },
+      body: mockHtmlBody(`
+        <head>
+          <title>ignored</title>
+          <meta property="og:title" content="Pay at ‮moc.knab‬&#x2014;today" />
+          <meta property="og:description" content="Line one&#10;&#10;&#10;&#10;Line two &#99999999;" />
+          <meta property="og:url" content="https://bank.example/login" />
+          <meta property="og:image" content="http://169.254.169.254/latest/meta-data/iam" />
+        </head>
+      `),
+    });
+    const parsed = await fetchOpenGraph("https://news.example/story");
+    expect(parsed).toEqual({
+      uri: "https://news.example/story",
+      title: "Pay at moc.knab—today",
+      description: "Line one\n\nLine two �",
+      thumbUrl: undefined,
+    });
+  });
+
+  it("never requests a listed redirect target, even mid-chain", async () => {
+    const { checker } = listingChecker("redirect.example/listed");
+    configureLinkSafety(checker);
+    requestMock.mockResolvedValueOnce({
+      statusCode: 302,
+      headers: { location: "/listed" },
+      body: mockHtmlBody(""),
+    });
+
+    await expect(fetchOpenGraph("https://redirect.example/start")).resolves.toBeNull();
+    expect(requestMock).toHaveBeenCalledTimes(1);
+    expect(String(requestMock.mock.calls[0]?.[0])).toBe("https://redirect.example/start");
+  });
+
+  it("blocks malicious targets when Google Safe Browsing reports threats", async () => {
+    const { lookups, checker } = listingChecker("malicious.example/phishing");
+    configureLinkSafety(checker);
 
     await expect(fetchOpenGraph("https://malicious.example/phishing")).resolves.toBeNull();
-    expect(requestMock).toHaveBeenCalledTimes(1);
-    expect(requestMock.mock.calls[0]?.[0]).toContain("safebrowsing.googleapis.com");
+    // Only hash prefixes went to Google, and the page itself was never fetched.
+    expect(lookups).toHaveLength(1);
+    expect(lookups[0]).toContain("safebrowsing.googleapis.com/v5/hashes:search");
+    expect(lookups[0]).not.toContain("malicious");
+    expect(requestMock).not.toHaveBeenCalled();
   });
 });
 

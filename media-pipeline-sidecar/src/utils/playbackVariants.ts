@@ -1,4 +1,4 @@
-import { VideoPlaybackVariant, VideoStreamingManifest, VideoStreamingVariant } from '../contracts/CanonicalAsset';
+import { MediaAlternate, VideoPlaybackVariant, VideoStreamingManifest, VideoStreamingVariant } from '../contracts/CanonicalAsset';
 
 export function parsePlaybackVariants(value: unknown): VideoPlaybackVariant[] {
   const parsed = parseJsonValue(value);
@@ -25,6 +25,25 @@ export function parsePlaybackVariants(value: unknown): VideoPlaybackVariant[] {
       bitrateKbps: normalizeOptionalNumber(candidate.bitrateKbps)
     }];
   });
+}
+
+/** Alternates as the workers send them; anything malformed is dropped. */
+export function parseMediaAlternates(value: unknown): MediaAlternate[] | undefined {
+  const parsed = parseJsonValue(value);
+  if (!Array.isArray(parsed)) return undefined;
+  const alternates = parsed.flatMap((entry) => {
+    if (!entry || typeof entry !== 'object') return [];
+    const candidate = entry as Record<string, unknown>;
+    if (typeof candidate.url !== 'string' || typeof candidate.mimeType !== 'string') return [];
+    if (!/^(image|audio|video)\/[a-z0-9.+-]+(;[ -~]{0,120})?$/i.test(candidate.mimeType)) return [];
+    return [{
+      url: candidate.url,
+      mimeType: candidate.mimeType,
+      width: normalizeOptionalNumber(candidate.width),
+      height: normalizeOptionalNumber(candidate.height)
+    }];
+  });
+  return alternates.length > 0 ? alternates : undefined;
 }
 
 export function serializePlaybackVariants(variants: VideoPlaybackVariant[]): string {

@@ -2,6 +2,7 @@ import type { IdentityBinding } from "../../core-domain/identity/IdentityBinding
 import type { IdentityBindingRepository } from "../../core-domain/identity/IdentityBindingRepository.js";
 import type { AtAliasRecord, AtAliasStore } from "../../at-adapter/repo/AtAliasStore.js";
 import { buildCanonicalIntentId } from "../idempotency/CanonicalIntentIdBuilder.js";
+import { isExternalAtprotoBinding } from "../../at-adapter/identity/ExternalAccountMode.js";
 import type {
   ActivityObjectResolutionOptions,
   ProjectionContext,
@@ -30,6 +31,11 @@ export interface ProtocolBridgeContextOptions {
    * are not referenced or are taken down.
    */
   localBlobPublicUrl?: (did: string, cid: string) => Promise<string | null>;
+  /** Keeps our own copy of card images this server builds (CardImagePins). */
+  cardImages?: {
+    keep(imageUrl: string, holder: string, accounts?: readonly string[]): Promise<string | null>;
+    release(holder: string): Promise<void>;
+  };
 }
 
 export function createProtocolBridgeContexts(
@@ -54,6 +60,13 @@ export function createProtocolBridgeContexts(
       };
     },
     resolveBlobUrl: async (did, cid) => resolveBlobUrl(identityRepo, did, cid, options.localPdsOrigin, options.localBlobPublicUrl),
+    ...(options.cardImages
+      ? {
+          keepCardImage: (imageUrl: string, holder: string, accounts?: readonly string[]) =>
+            options.cardImages!.keep(imageUrl, holder, accounts),
+          releaseCardImages: (holder: string) => options.cardImages!.release(holder),
+        }
+      : {}),
     resolveActivityObject: options.activityResolver
       ? async (activityId, resolutionOptions) =>
           options.activityResolver!.resolveActivityObject(activityId, resolutionOptions)
@@ -169,13 +182,13 @@ async function resolveBlobUrl(
   }
 
   const binding = await identityRepo.getByAtprotoDid(did.trim());
-  if (binding && binding.atprotoSource !== "external" && localBlobPublicUrl) {
+  if (binding && !isExternalAtprotoBinding(binding) && localBlobPublicUrl) {
     const cdnUrl = await localBlobPublicUrl(did.trim(), cid.trim()).catch(() => null);
     if (cdnUrl && normalizePublicOrigin(cdnUrl)) {
       return cdnUrl;
     }
   }
-  const baseOrigin = binding?.atprotoSource === "external"
+  const baseOrigin = binding && isExternalAtprotoBinding(binding)
     ? normalizePublicOrigin(binding.atprotoPdsEndpoint)
     : normalizePublicOrigin(localPdsOrigin ?? binding?.atprotoPdsEndpoint ?? null);
   if (!baseOrigin) {

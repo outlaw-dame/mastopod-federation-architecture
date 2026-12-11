@@ -118,6 +118,46 @@ describe("RedisStreamPayloadCodec", () => {
     expect(() => codec.encode("x".repeat(129))).toThrow(/maximum uncompressed size/u);
   });
 
+  it("preserves exact UTF-8 byte accounting on plaintext and compressed paths", () => {
+    const source = JSON.stringify({ content: "日本語🌍é".repeat(1000) });
+    for (const writeEnabled of [false, true]) {
+      const codec = new RedisStreamPayloadCodec({ writeEnabled, minBytes: 64 });
+      const encoded = codec.encode(source);
+      expect(encoded.sourceBytes).toBe(Buffer.byteLength(source));
+      expect(encoded.storedBytes).toBe(Buffer.byteLength(encoded.value));
+      expect(codec.decode(encoded.value)).toBe(source);
+    }
+  });
+
+  it("rejects oversized envelopes before parsing their encoded body", () => {
+    const codec = new RedisStreamPayloadCodec({ maxCompressedBytes: 64 });
+    const oversized = REDIS_STREAM_PAYLOAD_ENVELOPE_PREFIX + "a".repeat(64) + ":" + "%".repeat(1000);
+    expect(() => codec.decode(oversized)).toThrow(/maximum size/u);
+  });
+
+  it("does not turn fractional sub-byte limits into an accidental zero", () => {
+    const codec = new RedisStreamPayloadCodec({
+      writeEnabled: true, minBytes: 1, maxCompressedBytes: 0.5, maxDecompressedBytes: 0.5,
+    });
+    const source = "activitypub ".repeat(1000);
+    const encoded = codec.encode(source);
+    expect(encoded.compressed).toBe(true);
+    expect(codec.decode(encoded.value)).toBe(source);
+  });
+
+  it("retains mixed-format reads and exact cache validation after repeated hits", () => {
+    const writer = new RedisStreamPayloadCodec({ writeEnabled: true, minBytes: 1 });
+    const reader = new RedisStreamPayloadCodec({ writeEnabled: false });
+    const source = JSON.stringify({ content: "repeat ".repeat(3000) });
+    const encoded = writer.encode(source);
+    expect(encoded.compressed).toBe(true);
+    for (let i = 0; i < 5; i++) {
+      expect(reader.decode(encoded.value)).toBe(source);
+      expect(reader.decode(source)).toBe(source);
+    }
+    expect(() => reader.decode(encoded.value + "%")).toThrow(/base64url/u);
+  });
+
   it("does not keep a compressed envelope when it is larger than plaintext", () => {
     const codec = new RedisStreamPayloadCodec({ writeEnabled: true, minBytes: 1 });
     const source = "0123456789abcdef";

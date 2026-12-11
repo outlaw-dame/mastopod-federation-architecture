@@ -53,9 +53,9 @@ export async function persistVideoRenditions(
 
   const playbackVariants = await Promise.all((renditions.playbackVariants || []).map(async (variant) => {
     const uploaded = await uploadFileToFilebase({
-      key: layout.playback(variant.label),
+      key: layout.playback(variant.label, variant.mimeType.startsWith('video/webm') ? 'webm' : 'mp4'),
       filePath: variant.filePath,
-      contentType: variant.mimeType,
+      contentType: variant.mimeType.split(';')[0]!.trim(),
       objectClass: 'video-playback'
     });
 
@@ -70,7 +70,7 @@ export async function persistVideoRenditions(
   }));
 
   const streamingManifests = await Promise.all((renditions.streamingManifests || []).map((manifest) => {
-    return persistStreamingManifestSet(layout.streamingBase(manifest.protocol), manifest);
+    return persistStreamingManifestSet(layout.streamingBase(manifest.storageProtocol ?? manifest.protocol), manifest);
   }));
 
   return {

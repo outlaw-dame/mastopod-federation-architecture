@@ -16,6 +16,7 @@ import { retryAsync } from '../utils/retry';
 import { normalizeVisibility, privateStoreEnabled } from '../storage/mediaObjectLayout';
 import { isRemoteOwner, remoteMediaCache } from '../remote/remoteMediaProxy';
 import { sha256File } from '../utils/digest';
+import { inspectGif } from '../processing/gifVideo';
 import {
   normalizeSourceUrl,
   parseContentLength,
@@ -139,9 +140,6 @@ runSecureWorker({
         }
       }
 
-      const targetStream = validatedMedia.kind === 'video'
-        ? MediaStreams.PROCESS_VIDEO
-        : MediaStreams.PROCESS_IMAGE;
       const spoolPath = path.join(scratchDir!, 'source.bin');
 
       const visibility = normalizeVisibility(message.visibility);
@@ -157,6 +155,19 @@ runSecureWorker({
       // public bucket: they use the private store when one is configured, and
       // otherwise the process worker re-reads them from the pod.
       const refetchFromPod = visibility === 'private' && !privateStoreEnabled();
+
+      // Our own users' animated GIFs with no transparency are published as a
+      // short silent video (presentation "gif"). Remote GIFs keep the image
+      // path: the remote post names them as images. So does private media
+      // with no private store, which the pod keeps serving as uploaded.
+      const gifAsVideo = validatedMedia.kind === 'image'
+        && !isRemoteOwner(message.ownerId)
+        && !refetchFromPod
+        && (await inspectGif(spoolPath, validatedMedia.mimeType)).publishAs === 'video';
+      // Audio goes to the ffmpeg workers with video.
+      const targetStream = validatedMedia.kind === 'image' && !gifAsVideo
+        ? MediaStreams.PROCESS_IMAGE
+        : MediaStreams.PROCESS_VIDEO;
       if (!refetchFromPod) {
         transientObjectKey = (await uploadTransientToFilebase({
           filePath: spoolPath,
@@ -177,6 +188,7 @@ runSecureWorker({
         sourceUrl: resolvedSourceUrl,
         sourceResolver: message.sourceResolver || '',
         mimeType: validatedMedia.mimeType,
+        presentation: gifAsVideo ? 'gif' : '',
         sourceObjectKey: transientObjectKey || '',
         signals: serializedSignals
       });

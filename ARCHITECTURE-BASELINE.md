@@ -1,6 +1,6 @@
 # Mastopod Federation Architecture Baseline
 
-This document is the single authoritative architecture baseline for this repository as of April 4, 2026.
+This document is the single authoritative architecture baseline for this repository (established April 4, 2026; protocol-service boundaries clarified December 9, 2026).
 
 If another document disagrees with this one, treat this document as current and treat the older document as historical context unless it is brought back into sync.
 
@@ -38,7 +38,7 @@ The architecture is a three-tier model.
 - The `fedify-sidecar` is the standalone non-Moleculer protocol runtime.
 - Redis Streams are used for transient work queues only.
 - RedPanda is used for append-only event logs only.
-- MRF runs in Tier 2 before accepted remote public content enters downstream public streams.
+- ActivityPub MRF runs in Tier 2 before accepted remote AP public content enters downstream public streams. ATProto uses independently verified native records, labelers and service-specific hosting/admission policy, not AP MRF rewriting.
 - The ATProto network/runtime surface is also Tier 2. Current `master` additionally contains transitional managed-repository implementation code here; target ownership is defined in `docs/atproto-authority-convergence.md`.
 
 3. Tier 3: Query And Application Services
@@ -75,7 +75,7 @@ The current repo should be understood this way:
 - Enforces queueing, retry, rate limiting, idempotency, and shared-inbox optimization.
 - Publishes public events to RedPanda and supplies downstream public-stream consumers.
 - Serves ATProto XRPC and firehose functionality for managed identities.
-- Applies MRF before public remote content is admitted to downstream streams.
+- Applies AP MRF before public remote AP content is admitted to downstream streams. ATProto moderation uses native labelers and distinct service policy; the shared administration layer may route authorized decisions to either protocol.
 - May maintain reconstructable identity/repository caches and operational correlation state, but target convergence does not make those caches the durable managed-repository authority.
 
 ### Protocol Bridge
@@ -85,6 +85,15 @@ The current repo should be understood this way:
 - Routes projected results into native ActivityPub or native ATProto write paths.
 - Prevents projection loops with explicit ledgering and provenance markers.
 - After AT authority convergence, AP→AT projection should use the same Tier-1 native AT write primitive as locally managed XRPC writes rather than a second sidecar-only repository path.
+
+## Protocol-native moderation and feed services
+
+- Shared provider moderation cases, safety signals and audit do not make ActivityPub MRF an ATProto moderation protocol. Native AT labelers publish labels and negations; AppViews and supporting clients apply selected labeler subscriptions and viewer policies. Hosting enforcement remains independent.
+- Paper and applications using this architecture support native Paper feeds combining eligible AP and AT content, alongside independently published ATProto custom feeds. Reuse FeedRegistry, PodFeedService, hydration, canonical events, search providers and Durable Streams. Native AT Feed Generators return valid AT post URIs only; AP-only items remain native AP items in the Paper feed.
+- AP has no equivalent standardized algorithm-service contract. A public AS2 OrderedCollection/Page representation and explicitly opted-in Paper-aware discovery or delivery are possible complementary extensions, not universal client compatibility.
+- Media processing remains a separately scalable service; raw safety signals may inform AP MRF or AT labeler decisions without modifying signed AT records or changing original blob CIDs.
+
+See [protocol-native moderation plan](docs/architecture/paper-protocol-moderation-plan.md) and [dual-protocol feeds plan](docs/architecture/paper-dual-protocol-feeds-plan.md). These are design and implementation plans, not activated capabilities. [Unified-account release closeout](docs/architecture/paper-unified-account-closeout.md) governs priority.
 
 ## Canonical Data And Control Planes
 
@@ -140,14 +149,14 @@ PostgREST is an **evaluation candidate**, not part of the activated runtime or a
   - ActivityPub signing key
   - ATProto commit-signing key
   - ATProto rotation key
-- External PDS mode is supported, but it must fail closed in managed-only code paths.
+- Linking an account hosted on an outside PDS is retired: accounts are created in the pod or migrated in. A binding still marked external fails closed everywhere (writes refused, repo reads answer as not hosted here).
 
 ## Invariants
 
 - ActivityPods remains the signing authority. Keys never leave it.
 - Redis Streams are work queues. RedPanda is the event log.
 - Redis-only state must be disposable/reconstructable unless explicitly designated durable operational state; it must not become the sole authority for a managed user repository.
-- MRF runs before accepted remote public content enters public downstream streams.
+- AP MRF runs before accepted remote AP public content enters public downstream streams. Native AT labels remain separate signed annotations; never rewrite a verified AT record and represent it as the original.
 - Public firehose/search consumers only consume content that has already crossed the Tier 2 trust boundary.
 - The sidecar is pluggable at the ActivityPods core layer, not tied to any one app.
 - The protocol bridge is internal parity infrastructure, not permission authority.

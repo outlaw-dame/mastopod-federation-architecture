@@ -25,17 +25,15 @@ describe("DefaultAtFirehosePublisher", () => {
         broadcast,
       },
       {
-        buildFromCommit: vi.fn().mockResolvedValue({
-          commitCid: "bafy-commit",
-          prevData: null,
-          ops: [
-            {
-              action: "create",
-              path: "app.bsky.feed.post/3k1",
-              cid: "bafy-record",
-            },
-          ],
-          carSlice: new Uint8Array([1, 2, 3]),
+        frameFor: vi.fn().mockResolvedValue({
+          repo: "did:plc:alice",
+          rev: "3krev",
+          since: null,
+          commit: "bafy-commit",
+          tooBig: false,
+          blocks: new Uint8Array([1, 2, 3]),
+          ops: [{ action: "create", path: "app.bsky.feed.post/3k1", cid: "bafy-record" }],
+          blobs: [],
         }),
       },
     );
@@ -87,16 +85,44 @@ describe("DefaultAtFirehosePublisher", () => {
         broadcast: vi.fn().mockResolvedValue(undefined),
       },
       {
-        buildFromCommit: vi.fn().mockResolvedValue({
-          commitCid: "bafy-commit",
-          prevData: null,
+        frameFor: vi.fn().mockResolvedValue({
+          repo: "did:plc:alice",
+          rev: "3krev",
+          since: null,
+          commit: "bafy-commit",
+          tooBig: false,
+          blocks: new Uint8Array([]),
           ops: [],
-          carSlice: new Uint8Array([]),
+          blobs: [],
         }),
       },
     );
 
     await expect(publisher.publishCommit(buildCommitEvent())).rejects.toThrow("append failed");
+  });
+});
+
+describe("local #commit frames stay off until Phase 3", () => {
+  it("publishes no #commit frame for local commits when no commit-frame source is configured", async () => {
+    const append = vi.fn().mockResolvedValue(undefined);
+    const broadcast = vi.fn().mockResolvedValue(undefined);
+    const encodeCommit = vi.fn().mockReturnValue(new Uint8Array([1]));
+    const publisher = new DefaultAtFirehosePublisher(
+      {
+        encodeCommit,
+        encodeIdentity: vi.fn().mockImplementation((event) => new Uint8Array([event.seq])),
+        encodeAccount: vi.fn().mockReturnValue(new Uint8Array([3])),
+      },
+      { append, readFrom: vi.fn().mockResolvedValue([]), latestSeq: vi.fn().mockResolvedValue(7) },
+      { attach: vi.fn(), detach: vi.fn(), broadcast },
+      null,
+    );
+
+    await publisher.publishCommit(buildCommitEvent());
+
+    expect(encodeCommit).not.toHaveBeenCalled();
+    expect(append).not.toHaveBeenCalled();
+    expect(broadcast).not.toHaveBeenCalled();
   });
 });
 

@@ -159,7 +159,20 @@ describe('SearchIndexerService pipeline — basic indexing', () => {
     expect(osClient.getAll()).toHaveLength(0);
   });
 
-  it('does NOT index non-Create activity types (e.g. Announce)', async () => {
+  it('does NOT index non-content activity types (e.g. Like)', async () => {
+    const { osClient, projector } = buildPipeline();
+
+    const event = makeCreateNote();
+    (event.activity as any).type = 'Like';
+
+    await projector.onApFirehoseEvent(event);
+
+    expect(osClient.getAll()).toHaveLength(0);
+  });
+
+  it('does NOT index an Announce carrying an inline object without Tier 2 relay hydration', async () => {
+    // A remote booster's inline copy of someone else's post is only its claim:
+    // Tier 3 must not index it (it could overwrite the real post's document).
     const { osClient, projector } = buildPipeline();
 
     const event = makeCreateNote();
@@ -306,5 +319,192 @@ describe('SearchEventBus — publishBatch', () => {
     ]);
 
     expect(received).toEqual([1, 2, 3]);
+  });
+});
+
+// ─── Relay-hydrated Announce (Tier 2 verified) ───────────────────────────────
+
+const AS_PUBLIC = 'https://www.w3.org/ns/activitystreams#Public';
+const RELAYED_NOTE_ID = 'https://origin.example/users/carol/statuses/42';
+const RELAYED_AUTHOR = 'https://origin.example/users/carol';
+
+function makeRelayedNote(overrides: Record<string, unknown> = {}) {
+  return {
+    id: RELAYED_NOTE_ID,
+    type: 'Note',
+    attributedTo: RELAYED_AUTHOR,
+    content: '<p>Relayed #fediverse post</p>',
+    to: [AS_PUBLIC],
+    cc: [`${RELAYED_AUTHOR}/followers`],
+    published: '2026-12-01T10:00:00Z',
+    ...overrides,
+  };
+}
+
+/** The Stream2 event the inbound worker publishes after hydrating a relay Announce. */
+function makeHydratedRelayAnnounce(objectOverrides: Record<string, unknown> = {}, metaOverrides: Record<string, unknown> = {}): any {
+  return {
+    origin: 'remote',
+    actorUri: 'https://relay.example/actor',
+    receivedAt: Date.now(),
+    meta: {
+      isPublicActivity: true,
+      visibility: 'public',
+      relayHydration: {
+        relayActorUri: 'https://relay.example/actor',
+        objectId: RELAYED_NOTE_ID,
+        authorUri: RELAYED_AUTHOR,
+        hydratedAt: Date.now(),
+      },
+      ...metaOverrides,
+    } as Record<string, unknown>,
+    activity: {
+      id: 'https://relay.example/activities/1',
+      type: 'Announce',
+      actor: 'https://relay.example/actor',
+      to: ['https://relay.example/actor/followers'],
+      object: makeRelayedNote(objectOverrides),
+    } as Record<string, any>,
+  };
+}
+
+describe('SearchIndexerService pipeline — relay-hydrated Announce', () => {
+  it('indexes the hydrated object under its own id, authored by attributedTo (not the relay)', async () => {
+    const { osClient, projector } = buildPipeline();
+
+    await projector.onApFirehoseEvent(makeHydratedRelayAnnounce());
+
+    const docs = osClient.getAll();
+    expect(docs).toHaveLength(1);
+    expect(docs[0]!.ap?.objectUri).toBe(RELAYED_NOTE_ID);
+    expect(docs[0]!.author.apUri).toBe(RELAYED_AUTHOR);
+    expect(docs[0]!.text).toBe('Relayed #fediverse post');
+    expect(docs[0]!.sourceKind).toBe('remote');
+  });
+
+  it('indexes Article and Page objects from a hydrated Announce', async () => {
+    for (const type of ['Article', 'Page']) {
+      const { osClient, projector } = buildPipeline();
+      await projector.onApFirehoseEvent(makeHydratedRelayAnnounce({ type, name: 'Title' }));
+      expect(osClient.getAll()).toHaveLength(1);
+    }
+  });
+
+  it('collapses a hydrated relay Announce and the origin Create of the same post into one document', async () => {
+    const { osClient, projector } = buildPipeline();
+
+    await projector.onApFirehoseEvent(makeHydratedRelayAnnounce());
+    await projector.onApFirehoseEvent({
+      origin: 'remote',
+      actorUri: RELAYED_AUTHOR,
+      receivedAt: Date.now(),
+      meta: undefined,
+      activity: {
+        id: `${RELAYED_NOTE_ID}/activity`,
+        type: 'Create',
+        actor: RELAYED_AUTHOR,
+        to: [AS_PUBLIC],
+        object: makeRelayedNote(),
+      },
+    });
+
+    expect(osClient.getAll()).toHaveLength(1);
+  });
+
+  it('still indexes a relayed Create (Mastodon-style relay) exactly as before', async () => {
+    const { osClient, projector } = buildPipeline();
+
+    await projector.onApFirehoseEvent({
+      origin: 'remote',
+      actorUri: RELAYED_AUTHOR,
+      receivedAt: Date.now(),
+      activity: {
+        id: `${RELAYED_NOTE_ID}/activity`,
+        type: 'Create',
+        actor: RELAYED_AUTHOR,
+        to: [AS_PUBLIC],
+        object: makeRelayedNote(),
+      },
+    });
+
+    const docs = osClient.getAll();
+    expect(docs).toHaveLength(1);
+    expect(docs[0]!.author.apUri).toBe(RELAYED_AUTHOR);
+  });
+
+  it('does NOT index a relay Announce whose object is still a bare URL', async () => {
+    const { osClient, projector } = buildPipeline();
+    const event = makeHydratedRelayAnnounce();
+    event.activity.object = RELAYED_NOTE_ID;
+
+    await projector.onApFirehoseEvent(event);
+
+    expect(osClient.getAll()).toHaveLength(0);
+  });
+
+  it('does NOT index when the inline object is not the one Tier 2 verified', async () => {
+    const { osClient, projector } = buildPipeline();
+
+    await projector.onApFirehoseEvent(makeHydratedRelayAnnounce({ id: 'https://origin.example/users/carol/statuses/43' }));
+
+    expect(osClient.getAll()).toHaveLength(0);
+  });
+
+  it('does NOT index a hydrated object that is not public (the relay Announce addressing does not count)', async () => {
+    const { osClient, projector } = buildPipeline();
+    const event = makeHydratedRelayAnnounce({ to: [`${RELAYED_AUTHOR}/followers`], cc: [] });
+    event.activity.to = [AS_PUBLIC];
+
+    await projector.onApFirehoseEvent(event);
+
+    expect(osClient.getAll()).toHaveLength(0);
+  });
+
+  it('honours an explicit opt-out consent signal on the hydrated event', async () => {
+    const { osClient, projector } = buildPipeline();
+
+    await projector.onApFirehoseEvent(makeHydratedRelayAnnounce({}, {
+      searchConsent: {
+        raw: [],
+        isPublic: false,
+        explicitlySet: true,
+        source: 'actor_indexable',
+        objectSearchableBy: [],
+        actorSearchableBy: [],
+        actorIndexable: false,
+        actorIndexableExplicit: true,
+      },
+    }));
+
+    expect(osClient.getAll()).toHaveLength(0);
+  });
+
+  it('does NOT index a local-origin Announce even when marked hydrated', async () => {
+    const { osClient, projector } = buildPipeline();
+    const event = makeHydratedRelayAnnounce();
+    event.origin = 'local';
+
+    await projector.onApFirehoseEvent(event);
+
+    expect(osClient.getAll()).toHaveLength(0);
+  });
+});
+
+describe('SearchIndexerService OS4b batching — relay-hydrated Announce', () => {
+  it('batches a hydrated relay Announce like Create/Note, but not a bare-URL or unverified Announce', async () => {
+    const { createSearchIndexerService } = await import('../service/SearchIndexerService.js');
+    const service = createSearchIndexerService({ maxBatchSize: 100 }) as any;
+    const msg = (event: unknown) => ({ offset: '0', value: Buffer.from(JSON.stringify(event)), headers: {} });
+
+    expect(service.canUseContentBatch('ap.firehose.v1', msg(makeCreateNote()))).toBe(true);
+    expect(service.canUseContentBatch('ap.firehose.v1', msg(makeHydratedRelayAnnounce()))).toBe(true);
+
+    const bare = makeHydratedRelayAnnounce();
+    bare.activity.object = RELAYED_NOTE_ID;
+    expect(service.canUseContentBatch('ap.firehose.v1', msg(bare))).toBe(false);
+
+    const unverified = makeHydratedRelayAnnounce();
+    delete (unverified.meta as any).relayHydration;
+    expect(service.canUseContentBatch('ap.firehose.v1', msg(unverified))).toBe(false);
   });
 });

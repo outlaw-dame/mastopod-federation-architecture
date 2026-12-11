@@ -239,6 +239,12 @@ export class DefaultAtWriteGateway implements AtWriteGateway {
         throw XrpcErrors.forbidden(msg);
       case 'WriteNotAllowed':
         throw XrpcErrors.writeNotAllowed(msg);
+      case 'BlockedActor':
+        throw XrpcErrors.blockedActor(msg);
+      case 'BlockedByActor':
+        throw XrpcErrors.blockedByActor(msg);
+      case 'InvalidRequest':
+        throw XrpcErrors.invalidRequest(msg);
       default:
         throw XrpcErrors.writeNotAllowed(msg);
     }

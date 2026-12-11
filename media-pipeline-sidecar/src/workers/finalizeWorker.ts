@@ -1,16 +1,22 @@
 import { MediaEvents } from '../contracts/MediaEvents';
 import { MediaStreams } from '../contracts/MediaStreams';
 import { CanonicalAsset } from '../contracts/CanonicalAsset';
-import { indexMediaAssets } from '../indexing/openSearchMediaIndexer';
+import type { MediaAssetIndexRequest } from '../indexing/openSearchMediaIndexer';
+import { indexOrDefer, redisIndexRetryStore, startDeferredIndexing } from '../indexing/deferredIndexing';
+import { initRedis, redis } from '../queue/redisClient';
 import { config } from '../config/config';
 import { parseSafetySignals } from '../adapters/safetySignals';
 import { runSecureWorker } from '../queue/secureWorker';
 import { publishMediaEvent } from '../events/redpandaProducer';
-import { saveAsset } from '../storage/assetStore';
+import { loadAsset, saveAsset } from '../storage/assetStore';
 import { sha256HexToDigestMultibase } from '../utils/digest';
-import { parsePlaybackVariants, parseStreamingManifests } from '../utils/playbackVariants';
+import { parseMediaAlternates, parsePlaybackVariants, parseStreamingManifests } from '../utils/playbackVariants';
 import { projectToActivityPubMedia } from '../projection/activitypubMedia';
 import { isRemoteOwner, remoteMediaCache, removeRemoteAssetIfUnowned } from '../remote/remoteMediaProxy';
+
+await initRedis();
+const indexRetryStore = redisIndexRetryStore(redis);
+startDeferredIndexing(indexRetryStore, loadAsset, config.mediaIndexRetryIntervalMs);
 
 /**
  * MEDIA PIPELINE RULE:
@@ -28,29 +34,33 @@ runSecureWorker({
   },
   batchHandler: async (messages) => {
     const rawMessages = messages.map((message) => message.message);
-    const indexedAssets = buildAssets(rawMessages);
-    await indexMediaAssets(publicOnly(indexedAssets));
+    const builtAssets = buildAssets(rawMessages);
 
     const handledMessageIds: string[] = [];
     const failedMessages: typeof messages = [];
+    const persisted: MediaAssetIndexRequest[] = [];
 
     for (let index = 0; index < messages.length; index += 1) {
-      const indexedAsset = indexedAssets[index];
+      const built = builtAssets[index];
       try {
-        const persistedAsset = await saveAsset(indexedAsset.asset);
+        const persistedAsset = await saveAsset(built.asset);
         await recordRemoteSource(rawMessages[index], persistedAsset);
         await publishMediaEvent(MediaEvents.ASSET_CREATED, {
           asset: persistedAsset,
-          signals: indexedAsset.signals,
+          signals: built.signals,
           bindings: {
             activitypub: projectToActivityPubMedia(persistedAsset),
           },
         });
+        persisted.push({ asset: persistedAsset, signals: built.signals });
         handledMessageIds.push(messages[index].id);
       } catch {
         failedMessages.push(messages[index]);
       }
     }
+
+    // Search is indexed after the records are saved, and never fails them.
+    await indexOrDefer(indexRetryStore, publicOnly(persisted));
 
     return {
       handledMessageIds,
@@ -60,21 +70,23 @@ runSecureWorker({
 });
 
 async function persistAndPublish(messages: Array<Record<string, string>>): Promise<void> {
-  const indexedAssets = buildAssets(messages);
-  await indexMediaAssets(publicOnly(indexedAssets));
+  const builtAssets = buildAssets(messages);
+  const persisted: MediaAssetIndexRequest[] = [];
 
-  for (let index = 0; index < indexedAssets.length; index += 1) {
-    const indexedAsset = indexedAssets[index];
-    const persistedAsset = await saveAsset(indexedAsset.asset);
-    await recordRemoteSource(messages[index], persistedAsset);
+  for (const built of builtAssets) {
+    const persistedAsset = await saveAsset(built.asset);
+    await recordRemoteSource(messages[persisted.length], persistedAsset);
     await publishMediaEvent(MediaEvents.ASSET_CREATED, {
       asset: persistedAsset,
-      signals: indexedAsset.signals,
+      signals: built.signals,
       bindings: {
         activitypub: projectToActivityPubMedia(persistedAsset),
       },
     });
+    persisted.push({ asset: persistedAsset, signals: built.signals });
   }
+
+  await indexOrDefer(indexRetryStore, publicOnly(persisted));
 }
 
 /** Remote media: map the source URL to the asset so views can be served and counted. */
@@ -109,6 +121,7 @@ function buildAssets(messages: Array<Record<string, string>>): Array<{ asset: Ca
       height: message.height ? Number(message.height) : undefined,
       focalPoint: parseFocalPoint(message.focalPoint),
       canonicalUrl: message.canonicalUrl,
+      ...(message.presentation === 'gif' ? { presentation: 'gif' as const } : {}),
       visibility: message.visibility === 'private' ? 'private' : 'public',
       gatewayUrl: message.gatewayUrl || undefined,
       sourceUrls: message.sourceUrl ? [message.sourceUrl] : undefined,
@@ -117,7 +130,8 @@ function buildAssets(messages: Array<Record<string, string>>): Array<{ asset: Ca
         preview: message.previewUrl || undefined,
         thumbnail: message.thumbnailUrl || undefined,
         playback: parsePlaybackVariants(message.playbackVariants),
-        streaming: parseStreamingManifests(message.streamingManifests)
+        streaming: parseStreamingManifests(message.streamingManifests),
+        alternates: parseMediaAlternates(message.alternates)
       },
       alt: message.alt || undefined,
       blurhash: message.blurhash || undefined,

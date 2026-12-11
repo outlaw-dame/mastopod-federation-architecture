@@ -11,6 +11,8 @@ import { atFacetsToCanonicalFacets } from "../../text/AtFacetsToCanonicalText.js
 import { htmlToCanonicalBlocks } from "../../text/HtmlToCanonicalBlocks.js";
 import { looksLikeMarkdown, renderMarkdownToHtml } from "../../../utils/markdown.js";
 import { fetchOpenGraph } from "../../../utils/opengraph.js";
+import { keepCardImage } from "../../runtime/CardImagePins.js";
+import { cleanText, truncateGraphemes } from "../../../utils/textSanitize.js";
 import {
   ACTIVITYPODS_CUSTOM_EMOJIS_FIELD,
   activityPodsEmbeddedCustomEmojiFieldSchema,
@@ -167,21 +169,30 @@ async function translateDirectEnvelope(
     ? htmlToCanonicalBlocks(renderedHtml)
     : { blocks: createParagraphBlocks(rawText) };
 
-  // OpenGraph live preview — fetch from the first link facet URL.
+  // The card the post carries (app.bsky.embed.external, also inside a quote
+  // with media) is the author's: use it, with its thumbnail blob. Only when
+  // there is none, and this server may fetch (posts by our own accounts),
+  // build one from the first link.
+  const embeddedPreview = await parseExternalEmbed(envelope.record.embed, envelope.repoDid, ctx);
   const firstLinkUrl =
     (facets.find((f) => f.type === "link") as { url: string } | undefined)?.url ?? null;
-  const ogData = firstLinkUrl ? await fetchOpenGraph(firstLinkUrl) : null;
-  const linkPreview = ogData
+  const ogData = !embeddedPreview && firstLinkUrl && ctx.fetchLinkPreviews !== false
+    ? await fetchOpenGraph(firstLinkUrl)
+    : null;
+  const linkPreview = embeddedPreview ?? (ogData
       ? {
         uri: ogData.uri,
         title: ogData.title,
         description: ogData.description ?? null,
-        thumbUrl: ogData.thumbUrl ?? null,
+        thumbUrl: await keepCardImage(ctx, ogData.thumbUrl, objectUri, [
+          sourceAccountRef.activityPubActorUri,
+          sourceAccountRef.did ?? envelope.repoDid,
+        ]),
         ...(ogData.authorName ? { authorName: ogData.authorName } : {}),
         ...(ogData.authorUrl ? { authorUrl: ogData.authorUrl } : {}),
         ...(ogData.authors && ogData.authors.length > 0 ? { authors: ogData.authors } : {}),
       }
-      : null;
+      : null);
 
   const provenance = toProvenance(
     envelope.bridge,
@@ -363,6 +374,7 @@ async function parseEmbedAttachments(
       const width = toPositiveInteger(aspectRatio?.["width"]);
       const height = toPositiveInteger(aspectRatio?.["height"]);
       const alt = normalizeAlt(entry.alt);
+      const gif = entry.presentation === "gif" && mediaType.toLowerCase().startsWith("video/");
 
       return {
         attachmentId: `${objectUri}#attachment-${index + 1}`,
@@ -373,6 +385,7 @@ async function parseEmbedAttachments(
         ...(alt ? { alt } : {}),
         ...(width != null ? { width } : {}),
         ...(height != null ? { height } : {}),
+        ...(gif ? { presentation: "gif" as const } : {}),
       };
     }),
   );
@@ -385,6 +398,7 @@ function collectMediaEmbeds(embed: unknown): Array<{
   defaultMediaType: string;
   alt: unknown;
   aspectRatio: Record<string, unknown> | null;
+  presentation?: unknown;
 }> {
   const obj = toPlainObject(embed);
   if (!obj) {
@@ -408,6 +422,7 @@ function collectMediaEmbeds(embed: unknown): Array<{
         defaultMediaType: "video/*",
         alt: obj["alt"],
         aspectRatio: toPlainObject(obj["aspectRatio"]),
+        presentation: obj["presentation"],
       },
     ];
   }
@@ -427,6 +442,44 @@ function toObjectArray(value: unknown): Record<string, unknown>[] {
     return [];
   }
   return value.filter((entry): entry is Record<string, unknown> => Boolean(toPlainObject(entry)));
+}
+
+/**
+ * The link card a Bluesky post carries. Its text is the author's claim, so it
+ * is cleaned and capped (the lexicon sets no limits); its link must be
+ * http(s); its thumbnail is the repo's blob, served like the post's images.
+ */
+async function parseExternalEmbed(
+  embed: unknown,
+  repoDid: string,
+  ctx: TranslationContext,
+): Promise<CanonicalPostCreateIntent["content"]["linkPreview"]> {
+  const root = toPlainObject(embed);
+  const container = root?.["$type"] === "app.bsky.embed.recordWithMedia" ? toPlainObject(root["media"]) : root;
+  if (container?.["$type"] !== "app.bsky.embed.external") return null;
+  const external = toPlainObject(container["external"]);
+  const uri = typeof external?.["uri"] === "string" ? sanitizeCardUri(external["uri"]) : null;
+  if (!external || !uri) return null;
+  const title = cleanText(external["title"], 300) ?? new URL(uri).hostname;
+  const description = cleanText(external["description"], 1000, { multiline: true }) ?? null;
+  const thumbBlob = toPlainObject(external["thumb"]);
+  const thumbCid = extractCid(thumbBlob);
+  const thumbMime = typeof thumbBlob?.["mimeType"] === "string" ? thumbBlob["mimeType"] : "";
+  const thumbUrl = thumbCid && thumbMime.startsWith("image/") && ctx.resolveBlobUrl
+    ? await ctx.resolveBlobUrl(repoDid, thumbCid).catch(() => null)
+    : null;
+  return { uri, title, description, thumbUrl: thumbUrl ?? null };
+}
+
+function sanitizeCardUri(value: string): string | null {
+  if (value.length > 2048) return null;
+  try {
+    const url = new URL(value);
+    if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password) return null;
+    return url.toString();
+  } catch {
+    return null;
+  }
 }
 
 function toPlainObject(value: unknown): Record<string, unknown> | null {
@@ -454,12 +507,9 @@ function toPositiveInteger(value: unknown): number | null {
 }
 
 function normalizeAlt(value: unknown): string | null {
-  if (typeof value !== "string") {
+  const cleaned = cleanText(value, 1000, { multiline: true });
+  if (!cleaned) {
     return null;
   }
-  const normalized = value.trim();
-  if (!normalized) {
-    return null;
-  }
-  return normalized.length > 1000 ? `${normalized.slice(0, 999)}…` : normalized;
+  return cleaned.length >= 1000 ? `${truncateGraphemes(cleaned, 999)}…` : cleaned;
 }

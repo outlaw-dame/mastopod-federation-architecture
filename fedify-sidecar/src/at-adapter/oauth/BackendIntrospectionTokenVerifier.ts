@@ -102,7 +102,8 @@ export class BackendIntrospectionTokenVerifier implements OAuthAccessTokenVerifi
       return { session: null, errorCode: 'invalid_token' };
     }
 
-    const pdsAccess = resolveOAuthPdsAccess(splitOAuthScope(introspection.scope));
+    const scopeList = splitOAuthScope(introspection.scope);
+    const pdsAccess = resolveOAuthPdsAccess(scopeList);
     if (!pdsAccess) {
       return { session: null, errorCode: 'insufficient_scope' };
     }
@@ -117,6 +118,7 @@ export class BackendIntrospectionTokenVerifier implements OAuthAccessTokenVerifi
       did: binding.atprotoDid,
       handle: binding.atprotoHandle,
       scope: pdsAccess,
+      oauthScopes: scopeList,
     };
 
     return { session };

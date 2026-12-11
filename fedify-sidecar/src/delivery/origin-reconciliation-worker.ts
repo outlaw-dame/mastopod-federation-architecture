@@ -8,7 +8,7 @@ import {
 import type { SigningClient } from "../signing/signing-client.js";
 import { metrics } from "../metrics/index.js";
 import { logger } from "../utils/logger.js";
-import { extractAttributedTo } from "../federation/replies-backfill/RepliesBackfillService.js";
+import { extractAttributedTo } from "../federation/conversation-backfill/apRefs.js";
 
 const TRANSIENT_HTTP_STATUS_CODES = new Set([408, 425, 429, 500, 502, 503, 504]);
 const MAX_JSON_RESPONSE_BYTES = 2_000_000;
@@ -90,8 +90,9 @@ export class OriginReconciliationWorker {
       originHost = new URL(job.originObjectUrl).host;
 
       if (job.notBeforeMs > 0 && Date.now() < job.notBeforeMs) {
-        await this.queue.ack("origin_reconcile", messageId);
+        // Write the replacement before acknowledging (and deleting) the source.
         await this.queue.enqueueOriginReconciliation(job);
+        await this.queue.ack("origin_reconcile", messageId);
         metrics.queueMessagesProcessed.inc({ topic: "origin_reconcile", status: "deferred" });
         return;
       }
@@ -230,12 +231,12 @@ export class OriginReconciliationWorker {
       return;
     }
 
-    await this.queue.ack("origin_reconcile", messageId);
     await this.queue.moveToDlq("origin_reconcile", {
       ...job,
       attempt: job.attempt + 1,
       lastError: result.error ?? result.classification,
     }, result.error ?? result.classification);
+    await this.queue.ack("origin_reconcile", messageId);
     metrics.queueMessagesProcessed.inc({ topic: "origin_reconcile", status: "dlq" });
     metrics.originReconciliationJobsTotal.inc({ result: "dlq", reason: job.reason });
     metrics.originReconciliationHostBackoffTotal.inc({ origin_host: originHost, reason: result.classification });
@@ -302,8 +303,8 @@ export class OriginReconciliationWorker {
     job: OriginReconciliationJob,
     status: "retry" | "deferred" = "retry",
   ): Promise<void> {
-    await this.queue.ack("origin_reconcile", messageId);
     await this.queue.enqueueOriginReconciliation(job);
+    await this.queue.ack("origin_reconcile", messageId);
     metrics.queueMessagesProcessed.inc({ topic: "origin_reconcile", status });
   }
 

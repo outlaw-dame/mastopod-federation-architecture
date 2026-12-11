@@ -1,9 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { config } from '../config/config';
-import { logger } from '../logger';
 import { errorCode, errorMessage } from '../utils/errorHandling';
 import { calculateExponentialBackoffDelayMs } from '../utils/retry';
-import { enqueue } from './producer';
+import { promoteDueRetries } from './streamRetention';
 import { redis } from './redisClient';
 
 const RETRY_ATTEMPT_FIELD = '_retryAttempt';
@@ -66,63 +65,15 @@ export async function drainDueRetries(stream: string, limit: number): Promise<nu
   if (limit <= 0) {
     return 0;
   }
-
-  const retrySet = retrySetKey(stream);
-  let drained = 0;
-
-  while (drained < limit) {
-    const popped = await redis.sendCommand<string[]>(['ZPOPMIN', retrySet, '1']);
-    if (popped.length < 2) {
-      break;
-    }
-
-    const entryValue = popped[0];
-    const entryScore = Number(popped[1]);
-    if (!Number.isFinite(entryScore)) {
-      logger.warn({ stream }, 'worker-retry-discarded-invalid-score');
-      continue;
-    }
-
-    if (entryScore > Date.now()) {
-      await redis.zAdd(retrySet, [{ score: entryScore, value: entryValue }]);
-      break;
-    }
-
-    const parsed = parseScheduledRetryMember(entryValue);
-    if (!parsed) {
-      logger.warn({ stream }, 'worker-retry-discarded-invalid-payload');
-      continue;
-    }
-
-    await enqueue(stream, parsed.message);
-    drained += 1;
-  }
-
-  return drained;
+  // Atomic promotion (ZREM + XADD in one script) under stream admission, so a
+  // crash or a full stream can no longer lose a popped retry.
+  return promoteDueRetries(retrySetKey(stream), stream, config.streamMaxLen, limit);
 }
 
 function retrySetKey(stream: string): string {
   return `${stream}:retry`;
 }
 
-function parseScheduledRetryMember(value: string): ScheduledRetryMember | null {
-  try {
-    const parsed = JSON.parse(value) as Partial<ScheduledRetryMember>;
-    if (!parsed || typeof parsed !== 'object' || typeof parsed.id !== 'string' || !parsed.message || typeof parsed.message !== 'object') {
-      return null;
-    }
-
-    const messageEntries = Object.entries(parsed.message)
-      .filter((entry): entry is [string, string] => typeof entry[0] === 'string' && typeof entry[1] === 'string');
-
-    return {
-      id: parsed.id,
-      message: Object.fromEntries(messageEntries)
-    };
-  } catch {
-    return null;
-  }
-}
 
 function truncateRetryErrorMessage(message: string): string {
   if (message.length <= MAX_RETRY_ERROR_MESSAGE_LENGTH) {

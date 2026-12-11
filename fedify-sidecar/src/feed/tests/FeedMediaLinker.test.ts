@@ -49,6 +49,26 @@ describe("feed media sources", () => {
     ]);
   });
 
+  it("skips link previews and other non-media attachments, and picks the media link of a url array", () => {
+    expect(mediaItemsFromActivityPub([
+      { type: "Link", mediaType: "text/html", href: "https://news.example/story" },
+      { type: "PropertyValue", name: "Site", value: "https://news.example" },
+      {
+        type: "Video",
+        url: [
+          { type: "Link", mediaType: "text/html", href: "https://peertube.example/w/abc" },
+          { type: "Link", mediaType: "application/x-mpegURL", href: "https://peertube.example/hls/abc.m3u8" },
+          { type: "Link", mediaType: "video/mp4", href: "https://peertube.example/abc-720.mp4" },
+        ],
+      },
+      { type: "Audio", url: { type: "Link", href: "https://audio.example/1.mp3", mediaType: "audio/mpeg" } },
+      { type: "Video", url: [{ type: "Link", mediaType: "application/dash+xml", href: "https://v.example/x.mpd" }] },
+    ])).toEqual([
+      { url: "https://peertube.example/abc-720.mp4", mimeType: "video/mp4" },
+      { url: "https://audio.example/1.mp3", mimeType: "audio/mpeg" },
+    ]);
+  });
+
   it("reads ATProto image, video and quote-with-media embeds, JSON or CBOR blob refs", () => {
     const images = mediaItemsFromAtprotoPost(REMOTE_DID, {
       embed: {
@@ -101,6 +121,26 @@ describe("FeedMediaLinker", () => {
       { url: "https://mastodon.example/a.jpg" },
     ] }]);
     expect(post).toEqual([{ url: "https://pod.example/alice/data/file/photo.png" }]);
+  });
+
+  it("doesn't ask a down pipeline on every feed request", async () => {
+    let now = 0;
+    const failing = vi.fn(async () => new Response("down", { status: 503 }));
+    const subject = new FeedMediaLinker({
+      localOrigins: ["https://pod.example"],
+      pipelineBaseUrl: "http://media-pipeline:8090",
+      pipelineToken: "token",
+      fetchImpl: failing as unknown as typeof fetch,
+      unavailableBackoffMs: 30_000,
+      now: () => now,
+    });
+    const post = { items: [{ url: "https://mastodon.example/a.jpg" }] };
+    expect(await subject.link([post])).toEqual([[]]);
+    expect(await subject.link([post])).toEqual([[]]);
+    expect(failing).toHaveBeenCalledTimes(1);
+    now = 30_001;
+    await subject.link([post]);
+    expect(failing).toHaveBeenCalledTimes(2);
   });
 
   it("feed hydration returns linked media that passes the feed contract", async () => {

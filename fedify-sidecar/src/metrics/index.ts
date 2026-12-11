@@ -281,6 +281,48 @@ export const inboundActivityPubActivities = new Counter({
   registers: [registry],
 });
 
+export const apRelayHydration = new Counter({
+  name: "fedify_ap_relay_hydration_total",
+  help: "Relay Announce{object: URL} hydration attempts by outcome (hydrated, skipped, rejected, error) and reason",
+  labelNames: ["outcome", "reason"] as const,
+  registers: [registry],
+});
+
+export const apConversationBackfillPosts = new Counter({
+  name: "fedify_ap_conversation_backfill_posts_total",
+  help: "Posts handled by conversation backfill, by outcome (published, unchanged, screened, rejected, fetch-failed, known) and how they were found",
+  labelNames: ["outcome", "route"] as const,
+  registers: [registry],
+});
+
+export const apConversationBackfillPasses = new Counter({
+  name: "fedify_ap_conversation_backfill_passes_total",
+  help: "Conversation backfill passes by outcome (done, skipped-busy, skipped-source-rate, skipped-cooldown, no-thread, error)",
+  labelNames: ["outcome"] as const,
+  registers: [registry],
+});
+
+export const apConversationBackfillRoutes = new Counter({
+  name: "fedify_ap_conversation_backfill_routes_total",
+  help: "How conversation backfill read a thread: context collection, activity history, or replies crawl",
+  labelNames: ["route"] as const,
+  registers: [registry],
+});
+
+export const atThreadBackfillPosts = new Counter({
+  name: "fedify_at_thread_backfill_posts_total",
+  help: "Posts handled by ATProto thread backfill, by outcome (published, unchanged, absent, failed, known, hidden) and how they were found (parent, root, thread)",
+  labelNames: ["outcome", "route"] as const,
+  registers: [registry],
+});
+
+export const atThreadBackfillPasses = new Counter({
+  name: "fedify_at_thread_backfill_passes_total",
+  help: "ATProto thread backfill passes by outcome (done, skipped-busy, skipped-cooldown, no-thread, error)",
+  labelNames: ["outcome"] as const,
+  registers: [registry],
+});
+
 // ============================================================================
 // Outbound Webhook Metrics
 // ============================================================================
@@ -328,6 +370,70 @@ export const protocolBridgeProjectionOutcomes = new Counter({
   name: "fedify_protocol_bridge_projection_outcomes_total",
   help: "Protocol bridge projection outcomes by direction, outcome, and reason",
   labelNames: ["direction", "outcome", "reason"] as const,
+  registers: [registry],
+});
+
+export const atIngressCrossSourceDuplicates = new Counter({
+  name: "fedify_at_ingress_cross_source_duplicates_total",
+  help: "ATProto commits skipped because another relay or PDS already delivered the same repo revision",
+  labelNames: ["source_host"] as const,
+  registers: [registry],
+});
+
+export const atFirehoseFramesBySource = new Counter({
+  name: "fedify_at_firehose_frames_total",
+  help: "Frames taken from each configured ATProto relay or PDS firehose",
+  labelNames: ["source_host", "source_type"] as const,
+  registers: [registry],
+});
+
+export const atFirehoseOutdatedCursor = new Counter({
+  name: "fedify_at_firehose_outdated_cursor_total",
+  help: "Times an ATProto relay or PDS said our cursor was older than it keeps, so frames were missed",
+  labelNames: ["source_host"] as const,
+  registers: [registry],
+});
+
+export const atIngressGapRecoveryRepos = new Counter({
+  name: "fedify_at_ingress_gap_recovery_repos_total",
+  help: "Followed ATProto repos checked after a missed-frames gap, by outcome",
+  labelNames: ["outcome"] as const,
+  registers: [registry],
+});
+
+export const atIngressRecoveredRecords = new Counter({
+  name: "fedify_at_ingress_recovered_records_total",
+  help: "ATProto records published late because a repo rebuild found them written while we weren't listening",
+  registers: [registry],
+});
+
+export const atIngressFrameSeconds = new Histogram({
+  name: "fedify_at_ingress_frame_seconds",
+  help: "Time to handle one external ATProto frame, by relevance (relevant frames include CAR, signature and DID work)",
+  labelNames: ["relevant"] as const,
+  buckets: [0.001, 0.005, 0.02, 0.1, 0.5, 2, 5, 15, 60],
+  registers: [registry],
+});
+
+export const atIngressBatchMessages = new Histogram({
+  name: "fedify_at_ingress_batch_messages",
+  help: "Raw ATProto frames per fetched batch",
+  buckets: [1, 10, 50, 200, 500, 1000, 2000, 5000],
+  registers: [registry],
+});
+
+export const atIngressBatchSeconds = new Histogram({
+  name: "fedify_at_ingress_batch_seconds",
+  help: "Time to handle one batch of raw ATProto frames, and (phase=tail) the part spent waiting for its slowest frames after the last was started",
+  labelNames: ["phase"] as const,
+  buckets: [0.05, 0.2, 1, 2, 5, 10, 30, 60, 120],
+  registers: [registry],
+});
+
+export const atIngressRelevanceDecisions = new Counter({
+  name: "fedify_at_ingress_relevance_decisions_total",
+  help: "External ATProto relay frames by relevance decision, before any CAR, signature or DID work",
+  labelNames: ["relevant", "scope", "reason"] as const,
   registers: [registry],
 });
 
@@ -577,6 +683,12 @@ export const metrics = {
   inboundSignatureFailures,
   inboundLatency,
   inboundActivityPubActivities,
+  apRelayHydration,
+  apConversationBackfillPosts,
+  apConversationBackfillPasses,
+  apConversationBackfillRoutes,
+  atThreadBackfillPosts,
+  atThreadBackfillPasses,
 
   // Outbound webhook
   outboundWebhookRequestsTotal,
@@ -590,6 +702,15 @@ export const metrics = {
 
   // AP relay
   apRelaySubscriptionAttempts,
+  atIngressRelevanceDecisions,
+  atIngressFrameSeconds,
+  atIngressRecoveredRecords,
+  atFirehoseOutdatedCursor,
+  atIngressGapRecoveryRepos,
+  atIngressBatchMessages,
+  atIngressBatchSeconds,
+  atIngressCrossSourceDuplicates,
+  atFirehoseFramesBySource,
 
   // Origin reconciliation
   originReconciliationJobsTotal,

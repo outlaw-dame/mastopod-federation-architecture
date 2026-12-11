@@ -335,7 +335,16 @@ export class EntrywayProvisioningService {
       // until the actual Solid-OIDC browser continuation is verified.
       return { route: activated, replayed: true };
     } catch (error) {
-      const failed = await this.markFailed(claimed.accountId, fenceToken, error);
+      // A transient provider outage must not strand a password-free signup:
+      // a failed route can only be resumed by replaying the original
+      // credential-bearing create request. Return it to the fenced
+      // awaiting_consent state so a later owner-authenticated resume can
+      // finish. That resume still needs a fresh owner proof and re-verifies
+      // the bundle and current Pod consent.
+      const restored = await this.restoreAwaitingConsentAfterTransientError(
+        claimed.accountId, fenceToken, appClientId, error,
+      );
+      const failed = restored ? null : await this.markFailed(claimed.accountId, fenceToken, error);
       if (error instanceof EntrywayError) {
         if (error.code === "app_consent_required") {
           await this.raiseNativeSaiConsent(claimed.accountId, fenceToken);
@@ -785,6 +794,47 @@ export class EntrywayProvisioningService {
       });
     }
     return updated;
+  }
+
+  private async restoreAwaitingConsentAfterTransientError(
+    accountId: string,
+    fenceToken: string,
+    appClientId: string,
+    error: unknown,
+  ): Promise<AccountRoute | null> {
+    if (!(error instanceof EntrywayError) || !error.retryable ||
+        error.code === "route_fence_lost") {
+      return null;
+    }
+    const current = await this.store.getByAccountId(accountId);
+    if (!current || current.status !== "provisioning" ||
+        current.provisioning.fenceToken !== fenceToken ||
+        !current.webId || !current.actorId || !current.podStorageUrl) {
+      return null;
+    }
+    const message = sanitizeErrorMessage(error);
+    try {
+      return await this.updateRoute(accountId, fenceToken, {
+        status: "awaiting_consent",
+        appBootstrap: {
+          status: "awaiting_consent",
+          appClientId,
+          accessGrantUris: [],
+          lastErrorCode: error.code,
+          lastErrorMessage: message,
+        },
+        provisioning: {
+          ...current.provisioning,
+          phase: "AWAITING_APP_CONSENT",
+          lastErrorCode: error.code,
+          lastErrorMessage: message,
+        },
+      });
+    } catch {
+      // Ownership was lost or the store failed; fall back to markFailed,
+      // which is itself fenced.
+      return null;
+    }
   }
 
   private async markFailed(accountId: string, fenceToken: string, error: unknown): Promise<AccountRoute | null> {

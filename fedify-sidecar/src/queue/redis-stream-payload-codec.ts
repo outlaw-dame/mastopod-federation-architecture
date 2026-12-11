@@ -27,7 +27,7 @@ export interface EncodedRedisStreamPayload {
 type DecodeCacheEntry = { value: string; bytes: number };
 
 function finitePositiveInteger(value: number | undefined, fallback: number): number {
-  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return fallback;
+  if (typeof value !== "number" || !Number.isSafeInteger(Math.floor(value)) || value < 1) return fallback;
   return Math.floor(value);
 }
 
@@ -72,8 +72,8 @@ export class RedisStreamPayloadCodec {
   }
 
   encode(value: string): EncodedRedisStreamPayload {
-    const source = Buffer.from(value);
-    const sourceBytes = source.byteLength;
+    // Avoid allocating a full UTF-8 copy for disabled or below-threshold writes.
+    const sourceBytes = Buffer.byteLength(value);
     if (!this.writeEnabled || sourceBytes < this.minBytes) {
       return { value, compressed: false, sourceBytes, storedBytes: sourceBytes };
     }
@@ -83,6 +83,7 @@ export class RedisStreamPayloadCodec {
       );
     }
 
+    const source = Buffer.from(value);
     const compressed = brotliCompressSync(source, {
       params: {
         [constants.BROTLI_PARAM_QUALITY]: this.brotliQuality,
@@ -110,6 +111,26 @@ export class RedisStreamPayloadCodec {
       throw new Error("Redis Stream payload uses an unknown compression envelope");
     }
 
+    // Bound total envelope length before scanning or slicing an untrusted
+    // encoded body. The exact validated cache key needs no repeat regex scan.
+    const maxEncodedLength = Math.ceil((this.maxCompressedBytes * 4) / 3) + 2;
+    if (value.length > REDIS_STREAM_PAYLOAD_ENVELOPE_PREFIX.length + 65 + maxEncodedLength) {
+      throw new Error(
+        `Redis Stream compressed payload exceeds maximum size of ${this.maxCompressedBytes} bytes`,
+      );
+    }
+
+    // An exact envelope that reached the cache has already passed canonical
+    // base64url, Brotli, size, and SHA-256 validation. Exact-string lookup
+    // avoids repeated decode/hash/decompression for fan-out copies while never
+    // allowing different compressed bytes to inherit a prior validation.
+    const cached = this.decodeCache.get(value);
+    if (cached !== undefined) {
+      this.decodeCache.delete(value);
+      this.decodeCache.set(value, cached);
+      return cached.value;
+    }
+
     const envelope = value.slice(REDIS_STREAM_PAYLOAD_ENVELOPE_PREFIX.length);
     const separator = envelope.indexOf(":");
     if (separator <= 0 || separator === envelope.length - 1) {
@@ -125,22 +146,10 @@ export class RedisStreamPayloadCodec {
       throw new Error("Redis Stream Brotli payload is not valid base64url");
     }
 
-    const maxEncodedLength = Math.ceil((this.maxCompressedBytes * 4) / 3) + 2;
     if (encoded.length > maxEncodedLength) {
       throw new Error(
         `Redis Stream compressed payload exceeds maximum size of ${this.maxCompressedBytes} bytes`,
       );
-    }
-
-    // An exact envelope that reached the cache has already passed canonical
-    // base64url, Brotli, size, and SHA-256 validation. Exact-string lookup
-    // avoids repeated decode/hash/decompression for fan-out copies while never
-    // allowing different compressed bytes to inherit a prior validation.
-    const cached = this.decodeCache.get(value);
-    if (cached !== undefined) {
-      this.decodeCache.delete(value);
-      this.decodeCache.set(value, cached);
-      return cached.value;
     }
 
     const compressed = Buffer.from(encoded, "base64url");

@@ -304,6 +304,43 @@ describe('public tier and promotion', () => {
     const legacy = assetStore.mergeCanonicalAsset({ ...publicAsset, visibility: undefined }, privateAsset);
     assert.equal(legacy.visibility, 'public', 'records without visibility are public');
   });
+
+  test('a public record takes no private-tier URLs from a private ingest of the same bytes', () => {
+    const base = {
+      assetId: 'sha', ownerId: 'a', sha256: 'sha', mimeType: 'image/webp', size: 1,
+      createdAt: '2026-12-03T00:00:00.000Z'
+    };
+    const privateBase = `${baseUrl}/media/private/${'0'.repeat(64)}`;
+    const publicAsset = {
+      ...base,
+      visibility: 'public' as const,
+      canonicalUrl: `${baseUrl}/media/sha.webp`,
+      variants: { original: `${baseUrl}/media/sha.webp` }
+    };
+    const privateAsset = {
+      ...base,
+      ownerId: 'b',
+      visibility: 'private' as const,
+      canonicalUrl: `${privateBase}/original.webp`,
+      variants: {
+        original: `${privateBase}/original.webp`,
+        preview: `${privateBase}/preview.webp`,
+        alternates: [{ url: `${privateBase}/avif.avif`, mimeType: 'image/avif' }]
+      }
+    };
+    const merged = assetStore.mergeCanonicalAsset(publicAsset, privateAsset);
+    assert.equal(merged.visibility, 'public');
+    assert.equal(merged.variants.preview, undefined);
+    assert.equal(merged.variants.alternates, undefined);
+    assert.equal(assetStore.isPrivateTierUrl(`${privateBase}/avif.avif`), true);
+    assert.equal(assetStore.isPrivateTierUrl(`${baseUrl}/media/sha-avif.avif`), false);
+
+    const later = assetStore.mergeCanonicalAsset(merged, {
+      ...publicAsset,
+      variants: { ...publicAsset.variants, alternates: [{ url: `${baseUrl}/media/sha-avif.avif`, mimeType: 'image/avif' }] }
+    });
+    assert.deepEqual(later.variants.alternates?.map((item) => item.url), [`${baseUrl}/media/sha-avif.avif`]);
+  });
 });
 
 describe('no private store (default)', () => {

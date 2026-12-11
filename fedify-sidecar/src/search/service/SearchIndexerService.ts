@@ -9,10 +9,17 @@
  */
 
 import { Kafka, Consumer, Producer, EachBatchPayload, IHeaders, logLevel } from 'kafkajs';
+import { HttpAtIdentityResolver } from '../../at-adapter/ingress/HttpAtIdentityResolver.js';
+import { parsePublicHttpUrl, safeGet } from '../../utils/safeHttp.js';
 import { Client as OpenSearchNativeClient } from '@opensearch-project/opensearch';
 import { logger } from '../../utils/logger.js';
 import { resolveSearchBackend } from '../../config/v6-config.js';
 import { ApSearchProjector } from '../projectors/ApSearchProjector.js';
+import {
+  AtSearchProjector,
+  InMemoryAtSearchConsentStore,
+  type AtSearchConsentStore,
+} from '../projectors/AtSearchProjector.js';
 import { PublicContentBatchError, PublicContentIndexWriter } from '../writer/PublicContentIndexWriter.js';
 import { PublicAuthorIndexWriter } from '../writer/PublicAuthorIndexWriter.js';
 import { DefaultOpenSearchClient, DefaultOpenSearchAuthorClient } from '../writer/OpenSearchClient.js';
@@ -24,7 +31,14 @@ import {
   type SearchDocAliasCache,
 } from '../writer/SearchDocAliasCache.js';
 import { SearchEventBus } from './SearchEventBus.js';
-import { collectApFirehoseEvents } from './ApSearchProjectionCollector.js';
+import { collectApFirehoseEvents, type CollectedSearchEvent } from './ApSearchProjectionCollector.js';
+import { collectAtIngressEvents, isBatchableAtIngressEvent } from './AtSearchProjectionCollector.js';
+import {
+  HttpStandardSitePublicationFetcher,
+  InMemoryStandardSitePublicationStore,
+  RedisStandardSitePublicationStore,
+  type StandardSitePublicationFetcher,
+} from '../projectors/StandardSiteProjection.js';
 import type { IdentityAliasResolver, ResolvedIdentity } from '../identity/IdentityAliasResolver.js';
 import type {
   SearchPublicUpsertV1,
@@ -43,6 +57,14 @@ export interface SearchIndexerServiceConfig {
   groupId: string;
   firehoseTopic: string;
   tombstoneTopic: string;
+  /**
+   * Verified remote ATProto events (relay intake / Jetstream). Indexed into
+   * the same public-content index as ActivityPub so both protocols are
+   * searchable; null turns AT indexing off (SEARCH_INDEXER_AT_ENABLED=false).
+   */
+  atIngressTopic?: string | null;
+  /** Local ATProto repo commits; null to skip. */
+  atCommitTopic?: string | null;
   dlqTopic: string;
   opensearchUrl: string;
   opensearchUsername?: string;
@@ -57,11 +79,20 @@ export interface SearchIndexerServiceConfig {
   redis: {
     get(key: string): Promise<string | null>;
     set(key: string, value: string, ...args: Array<string | number>): Promise<unknown>;
+    del?(key: string): Promise<unknown>;
   } | null;
   backpressureRetryDelayMs: number;
   maxProcessingAttempts: number;
   maxBatchSize: number;
   outboxIntentDedupTtlSec: number;
+  /**
+   * Look up a standard.site publication we never saw on the firehose at its
+   * author's PDS, so the article gets its link. On by default;
+   * SEARCH_STANDARD_SITE_PUBLICATION_FETCH=false turns it off.
+   */
+  standardSitePublicationFetch?: boolean;
+  /** Tests: replaces the PDS lookup. */
+  standardSitePublicationFetcher?: StandardSitePublicationFetcher;
 }
 
 class PassThroughIdentityAliasResolver implements IdentityAliasResolver {
@@ -88,12 +119,24 @@ export class SearchIndexerService {
   private readonly producer: Producer;
   private readonly bus: SearchEventBus;
   private readonly projector: ApSearchProjector;
+  private readonly atProjector: AtSearchProjector;
+  private readonly atConsentStore: AtSearchConsentStore;
   private readonly identityResolver: IdentityAliasResolver;
   private readonly writer: PublicContentIndexWriter;
   private readonly authorWriter: PublicAuthorIndexWriter;
   private readonly contentStore: DefaultOpenSearchClient | DefaultQdrantContentClient;
   private readonly authorStore: DefaultOpenSearchAuthorClient | NoopPublicAuthorStore;
+  /**
+   * Completion markers are scoped per source topic. The outbox intent worker
+   * publishes a public lifecycle Delete to both the firehose and the tombstone
+   * topic under the same outboxIntentId, and the firehose copy is a projection
+   * no-op. A marker shared across topics would let a firehose completion
+   * suppress the paired tombstone and leave deleted content searchable.
+   * The firehose keeps the original key prefix so markers written before this
+   * split remain valid; tombstones use their own prefix.
+   */
   private readonly outboxIntentDeduper: OutboxIntentDeduper;
+  private readonly tombstoneOutboxIntentDeduper: OutboxIntentDeduper;
   private readonly processingAttempts = new Map<string, number>();
   private isRunning = false;
   private backpressureActive = false;
@@ -143,6 +186,11 @@ export class SearchIndexerService {
       ttlSeconds: config.outboxIntentDedupTtlSec,
       store: config.redis,
     });
+    this.tombstoneOutboxIntentDeduper = new OutboxIntentDeduper({
+      prefix: 'search:completed-outbox-intent:tombstone:v1',
+      ttlSeconds: config.outboxIntentDedupTtlSec,
+      store: config.redis,
+    });
 
     this.bus = new SearchEventBus();
     this.writer = new PublicContentIndexWriter(this.contentStore, aliasCache, dedupService);
@@ -150,9 +198,37 @@ export class SearchIndexerService {
     this.bus.on('search.public.delete.v1', async (payload) => { await this.writer.onDelete(payload as SearchPublicDeleteV1); });
     this.authorWriter = new PublicAuthorIndexWriter(this.authorStore);
     this.bus.on('search.public.delete-by-author.v1', async (payload) => { await this.writer.onDeleteByAuthor(payload as SearchPublicDeleteByAuthorV1); });
+    this.bus.on('search.public.delete-by-publication.v1', async (payload) => { await this.writer.onDeleteByPublication(payload as { publicationUri: string }); });
     this.bus.on('search.author.upsert.v1', async (payload) => { await this.authorWriter.onUpsert(payload as SearchAuthorUpsertV1); });
     this.bus.on('search.author.delete.v1', async (payload) => { await this.authorWriter.onDelete(payload as SearchAuthorDeleteV1); });
     this.projector = new ApSearchProjector(this.identityResolver, this.bus);
+    this.atConsentStore = config.redis
+      ? new RedisAtSearchConsentStore(config.redis)
+      : new InMemoryAtSearchConsentStore();
+    this.atProjector = new AtSearchProjector(
+      this.identityResolver,
+      this.bus,
+      this.atConsentStore,
+      config.redis ? new RedisStandardSitePublicationStore(config.redis) : new InMemoryStandardSitePublicationStore(),
+      config.standardSitePublicationFetcher
+        ?? (config.standardSitePublicationFetch === false ? undefined : createStandardSitePublicationFetcher()),
+    );
+  }
+
+  private subscribedTopics(): string[] {
+    const topics = [this.config.firehoseTopic, this.config.tombstoneTopic];
+    for (const topic of [this.config.atIngressTopic, this.config.atCommitTopic]) {
+      if (topic && !topics.includes(topic)) topics.push(topic);
+    }
+    return topics;
+  }
+
+  private isAtIngressTopic(topic: string): boolean {
+    return !!this.config.atIngressTopic && topic === this.config.atIngressTopic;
+  }
+
+  private isAtCommitTopic(topic: string): boolean {
+    return !!this.config.atCommitTopic && topic === this.config.atCommitTopic;
   }
 
   async initialize(): Promise<void> {
@@ -166,7 +242,7 @@ export class SearchIndexerService {
     this.isRunning = true;
     await this.producer.connect();
     await this.consumer.connect();
-    await this.consumer.subscribe({ topics: [this.config.firehoseTopic, this.config.tombstoneTopic], fromBeginning: false });
+    await this.consumer.subscribe({ topics: this.subscribedTopics(), fromBeginning: false });
     await this.consumer.run({
       eachBatchAutoResolve: false,
       eachBatch: async (payload: EachBatchPayload) => { await this.processBatch(payload); },
@@ -174,6 +250,8 @@ export class SearchIndexerService {
     logger.info('[SearchIndexerService] Started', {
       firehoseTopic: this.config.firehoseTopic,
       tombstoneTopic: this.config.tombstoneTopic,
+      atIngressTopic: this.config.atIngressTopic ?? null,
+      atCommitTopic: this.config.atCommitTopic ?? null,
       dlqTopic: this.config.dlqTopic,
       groupId: this.config.groupId,
       backend: this.config.searchBackend,
@@ -190,9 +268,15 @@ export class SearchIndexerService {
     logger.info('[SearchIndexerService] Stopped');
   }
 
-  private async markCompleted(outboxIntentId: string | undefined): Promise<void> {
+  private completionDeduperFor(topic: string): OutboxIntentDeduper {
+    return topic === this.config.tombstoneTopic
+      ? this.tombstoneOutboxIntentDeduper
+      : this.outboxIntentDeduper;
+  }
+
+  private async markCompleted(topic: string, outboxIntentId: string | undefined): Promise<void> {
     if (!outboxIntentId) return;
-    await this.outboxIntentDeduper.claim(outboxIntentId);
+    await this.completionDeduperFor(topic).claim(outboxIntentId);
   }
 
   private async processBatch(payload: EachBatchPayload): Promise<void> {
@@ -227,15 +311,31 @@ export class SearchIndexerService {
 
   private canUseContentBatch(topic: string, message: KafkaBatchMessage): boolean {
     if (!(this.contentStore instanceof DefaultOpenSearchClient)) return false;
-    if (this.config.maxBatchSize < 2 || topic !== this.config.firehoseTopic) return false;
+    if (this.config.maxBatchSize < 2) return false;
+    const isAp = topic === this.config.firehoseTopic;
+    const isAt = this.isAtIngressTopic(topic);
+    if (!isAp && !isAt) return false;
     const raw = message.value?.toString();
     if (!raw) return false;
     try {
       const source = JSON.parse(raw) as any;
-      return source?.activity?.type === 'Create' && source?.activity?.object?.type === 'Note';
+      if (isAt) return isBatchableAtIngressEvent(source);
+      const activity = source?.activity;
+      if (activity?.type === 'Create') return ApSearchProjector.ANNOUNCE_OBJECT_TYPES.has(activity?.object?.type);
+      // Tier 2 hydrated relay Announce: projects to exactly one content upsert, like Create/Note.
+      return activity?.type === 'Announce'
+        && Boolean(source?.meta?.relayHydration)
+        && ApSearchProjector.ANNOUNCE_OBJECT_TYPES.has(activity?.object?.type);
     } catch {
       return false;
     }
+  }
+
+  /** Projection for one batchable message, captured before any side effect. */
+  private collectContentProjection(topic: string, event: Record<string, unknown>): Promise<CollectedSearchEvent[]> {
+    return this.isAtIngressTopic(topic)
+      ? collectAtIngressEvents(this.identityResolver, event, this.atConsentStore)
+      : collectApFirehoseEvents(this.identityResolver, event);
   }
 
   private async processContentGroup(
@@ -259,7 +359,7 @@ export class SearchIndexerService {
         if (
           outboxIntentId
           && await this.runWithHeartbeat(
-            () => this.outboxIntentDeduper.has(outboxIntentId),
+            () => this.completionDeduperFor(payload.batch.topic).has(outboxIntentId),
             payload,
           )
         ) {
@@ -275,7 +375,7 @@ export class SearchIndexerService {
         }
 
         const projected = await this.runWithHeartbeat(
-          () => collectApFirehoseEvents(this.identityResolver, event),
+          () => this.collectContentProjection(payload.batch.topic, event),
           payload,
         );
         if (projected.length === 0) {
@@ -283,7 +383,7 @@ export class SearchIndexerService {
           continue;
         }
         if (projected.length !== 1 || projected[0]!.topic !== 'search.public.upsert.v1') {
-          throw new Error('AP Create/Note produced a non-batchable search projection');
+          throw new Error('Batched content event produced a non-batchable search projection');
         }
         plans.push({
           message,
@@ -380,7 +480,7 @@ export class SearchIndexerService {
   }
 
   private async finalizePlan(plan: ContentPlan, payload: EachBatchPayload): Promise<void> {
-    if (!plan.alreadyCompleted) await this.markCompleted(plan.outboxIntentId);
+    if (!plan.alreadyCompleted) await this.markCompleted(payload.batch.topic, plan.outboxIntentId);
     payload.resolveOffset(plan.message.offset);
     this.processingAttempts.delete(plan.retryKey);
     await payload.heartbeat();
@@ -406,7 +506,7 @@ export class SearchIndexerService {
         message.headers as Record<string, Buffer | string | undefined> | undefined,
       );
 
-      if (outboxIntentId && await this.outboxIntentDeduper.has(outboxIntentId)) {
+      if (outboxIntentId && await this.completionDeduperFor(batch.topic).has(outboxIntentId)) {
         logger.debug('[SearchIndexerService] Skipping completed local outbox intent replay', {
           outboxIntentId, topic: batch.topic, partition: batch.partition, offset: message.offset,
         });
@@ -418,13 +518,17 @@ export class SearchIndexerService {
 
       if (batch.topic === this.config.tombstoneTopic) {
         await this.projector.onApTombstoneEvent(event);
+      } else if (this.isAtIngressTopic(batch.topic)) {
+        await this.atProjector.onAtIngressEvent(event as any);
+      } else if (this.isAtCommitTopic(batch.topic)) {
+        await this.atProjector.onAtCommitEvent(event as any, 'local');
       } else {
         const consent = normalizePublicSearchConsent((event['meta'] as any)?.searchConsent);
         if (consent?.isPublic === false) {
           logger.debug('[SearchIndexerService] Skipping non-searchable activity (FEP-268d)', {
             activityId: (event['activity'] as any)?.id, source: consent.source,
           });
-          await this.markCompleted(outboxIntentId);
+          await this.markCompleted(batch.topic, outboxIntentId);
           resolveOffset(message.offset);
           this.processingAttempts.delete(retryKey);
           await heartbeat();
@@ -433,7 +537,7 @@ export class SearchIndexerService {
         await this.projector.onApFirehoseEvent(event);
       }
 
-      await this.markCompleted(outboxIntentId);
+      await this.markCompleted(batch.topic, outboxIntentId);
       resolveOffset(message.offset);
       this.processingAttempts.delete(retryKey);
       await heartbeat();
@@ -525,6 +629,64 @@ export class SearchIndexerService {
   }
 }
 
+const AT_CONSENT_KEY_PREFIX = 'search:at:no-unauthenticated:did:';
+
+/**
+ * Profile self-label opt-outs, shared by indexer replicas. An opt-out is kept
+ * until a verified profile change clears it: an author who never edits their
+ * profile again must not drift back into search when a timer runs out. Only
+ * opted-out authors take a key, so the set stays as small as they are.
+ */
+export class RedisAtSearchConsentStore implements AtSearchConsentStore {
+  constructor(private readonly redis: NonNullable<SearchIndexerServiceConfig['redis']>) {}
+
+  async isOptedOut(did: string): Promise<boolean> {
+    return (await this.redis.get(this.key(did))) === '1';
+  }
+
+  async setOptedOut(did: string, optedOut: boolean): Promise<void> {
+    if (optedOut) {
+      await this.redis.set(this.key(did), '1');
+    } else if (this.redis.del) {
+      await this.redis.del(this.key(did));
+    } else {
+      // Without DEL, a short-lived "not opted out" marker clears the key.
+      await this.redis.set(this.key(did), '0', 'EX', 60);
+    }
+  }
+
+  private key(did: string): string {
+    if (!did.startsWith('did:') || did.length > 2048) throw new Error('Invalid DID for AT search consent');
+    return AT_CONSENT_KEY_PREFIX + did.replace(/[^a-zA-Z0-9:._\-]/g, '_');
+  }
+}
+
+function resolveOptionalTopic(enabled: boolean, value: string | undefined, fallback: string): string | null {
+  if (!enabled) return null;
+  const topic = (value ?? fallback).trim();
+  return topic.length > 0 ? topic : null;
+}
+
+/**
+ * Publication lookups at the author's PDS: the DID document names the PDS,
+ * and the GET goes through the public-address-only client, so a DID document
+ * can't point us at an internal address.
+ */
+function createStandardSitePublicationFetcher(): StandardSitePublicationFetcher {
+  const identity = new HttpAtIdentityResolver({
+    timeoutMs: 5_000,
+    didDocumentCacheTtlMs: 5 * 60_000,
+    didDocumentCacheMaxEntries: 5_000,
+  });
+  return new HttpStandardSitePublicationFetcher({
+    resolvePds: async (did) => {
+      const pds = (await identity.resolveDocument(did)).pdsEndpoint;
+      return pds && parsePublicHttpUrl(pds)?.protocol === 'https:' ? pds : null;
+    },
+    get: (url, options) => safeGet(url, { ...options, maxRedirects: 0 }),
+  });
+}
+
 function parseBoundedInteger(value: string | undefined, fallback: number, min: number, max: number): number {
   const parsed = Number.parseInt(value ?? '', 10);
   if (!Number.isFinite(parsed)) return fallback;
@@ -541,6 +703,16 @@ export function createSearchIndexerService(
     groupId: process.env['SEARCH_INDEXER_CONSUMER_GROUP'] ?? 'search-indexer-v1',
     firehoseTopic: process.env['REDPANDA_FIREHOSE_TOPIC'] ?? 'ap.firehose.v1',
     tombstoneTopic: process.env['REDPANDA_TOMBSTONE_TOPIC'] ?? 'ap.tombstones.v1',
+    atIngressTopic: resolveOptionalTopic(
+      process.env['SEARCH_INDEXER_AT_ENABLED'] !== 'false',
+      process.env['SEARCH_INDEXER_AT_INGRESS_TOPIC'] ?? process.env['PROTOCOL_BRIDGE_AT_VERIFIED_INGRESS_TOPIC'],
+      'at.ingress.v1',
+    ),
+    atCommitTopic: resolveOptionalTopic(
+      process.env['SEARCH_INDEXER_AT_ENABLED'] !== 'false',
+      process.env['SEARCH_INDEXER_AT_COMMIT_TOPIC'] ?? process.env['PROTOCOL_BRIDGE_AT_COMMIT_TOPIC'],
+      'at.commit.v1',
+    ),
     dlqTopic: process.env['SEARCH_INDEXER_DLQ_TOPIC'] ?? 'ap.firehose.dlq.v1',
     opensearchUrl: process.env['OPENSEARCH_URL'] ?? 'http://localhost:9200',
     opensearchUsername: process.env['OPENSEARCH_USERNAME'],
@@ -556,6 +728,7 @@ export function createSearchIndexerService(
     backpressureRetryDelayMs: parseBoundedInteger(process.env['SEARCH_INDEXER_BACKPRESSURE_RETRY_MS'], 10_000, 1, 600_000),
     maxProcessingAttempts: parseBoundedInteger(process.env['SEARCH_INDEXER_MAX_PROCESSING_ATTEMPTS'], 5, 1, 100),
     maxBatchSize: parseBoundedInteger(process.env['SEARCH_INDEXER_MAX_BATCH_SIZE'], 100, 1, 100),
+    standardSitePublicationFetch: process.env['SEARCH_STANDARD_SITE_PUBLICATION_FETCH'] !== 'false',
     outboxIntentDedupTtlSec: parseBoundedInteger(
       process.env['SEARCH_INDEXER_OUTBOX_INTENT_DEDUP_TTL_SEC'],
       60 * 60 * 24 * 7,

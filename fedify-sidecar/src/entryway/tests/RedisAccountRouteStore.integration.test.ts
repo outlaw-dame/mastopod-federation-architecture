@@ -62,11 +62,14 @@ describe.skipIf(!run)("RedisAccountRouteStore real Lua fencing and pending-index
     });
     await redis.connect();
     const server = await redis.info("server");
+    // Valkey reports redis_version:7.2.4 for client compatibility and its
+    // real version as valkey_version. Accept Valkey >= 9 or Redis >= 8.2.
+    const valkey = server.match(/valkey_version:(\d+)\.(\d+)/);
     const version = server.match(/redis_version:(\d+)\.(\d+)/);
-    expect(version).not.toBeNull();
-    const major = Number(version?.[1]);
-    const minor = Number(version?.[2]);
-    expect(major > 8 || (major === 8 && minor >= 2)).toBe(true);
+    expect(valkey ?? version).not.toBeNull();
+    const major = Number((valkey ?? version)?.[1]);
+    const minor = Number((valkey ?? version)?.[2]);
+    expect(valkey ? major >= 9 : major > 8 || (major === 8 && minor >= 2)).toBe(true);
     prefix = `entryway:integration:${randomUUID()}`;
     store = new RedisAccountRouteStore(redis, prefix);
     cleanup.add(`${prefix}:index`);

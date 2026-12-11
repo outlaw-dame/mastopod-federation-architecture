@@ -85,6 +85,15 @@ export function normalizeRemoteAccount(raw: string): string {
   return normalizeRemoteUrl(raw);
 }
 
+/** A holder of pinned media: one of our own posts, by its ActivityPub id or its AT-URI. */
+export function holderKeyId(holder: string): string {
+  if (typeof holder !== 'string' || holder.length === 0 || holder.length > 2048) throw new Error('Invalid holder');
+  const normalized = /^at:\/\/did:[a-z]+:[A-Za-z0-9._:%-]+\/[A-Za-z0-9.-]+\/[A-Za-z0-9._~:-]+$/.test(holder)
+    ? holder
+    : normalizeRemoteUrl(holder);
+  return createHash('sha256').update(normalized).digest('hex');
+}
+
 export function remoteAccountId(account: string): string {
   return createHash('sha256').update(normalizeRemoteAccount(account)).digest('hex');
 }
@@ -268,13 +277,69 @@ export class RemoteMediaCache {
     return { shaLifted: true };
   }
 
-  /** Drops sources not viewed within the retention period. Returns how many. */
+  /**
+   * Keeps a source for as long as something here holds it: a link-card image
+   * of one of our own posts (holder: the post's id). Pinned sources are not
+   * evicted, however long nobody views them; takedowns still drop them.
+   */
+  /**
+   * `pinnedAt` (epoch ms) is the pinning service's own clock, so a dated
+   * release from that service compares two readings of one clock; it is
+   * capped at a minute ahead of ours so a wrong clock can't hold a pin forever.
+   */
+  async pin(sourceUrl: string, holder: string, pinnedAt?: number): Promise<void> {
+    const id = remoteSourceId(sourceUrl);
+    const holderId = holderKeyId(holder);
+    await this.store.sAdd(this.key('pinned', id), holderId);
+    await this.store.sAdd(this.key('holder', holderId), id);
+    // When the holder last pinned: a release made before then (a post id or
+    // AT-URI reused after a delete whose release was retried) must not take
+    // the new post's pin.
+    const at = pinnedAt !== undefined && Number.isFinite(pinnedAt) ? Math.min(pinnedAt, this.now() + 60_000) : this.now();
+    await this.store.set(this.key('holder-pinned-at', holderId), String(at));
+  }
+
+  /**
+   * Releases everything a holder pinned (the post was deleted); returns how
+   * many sources, or 'newer-pin' when `pinnedBefore` (epoch ms, when the
+   * post was deleted) is older than the holder's latest pin, which is then kept.
+   */
+  async unpinHolder(holder: string, options: { pinnedBefore?: number } = {}): Promise<number | 'newer-pin'> {
+    const holderId = holderKeyId(holder);
+    if (options.pinnedBefore !== undefined) {
+      const pinnedAt = Number(await this.store.get(this.key('holder-pinned-at', holderId)));
+      if (Number.isFinite(pinnedAt) && pinnedAt > options.pinnedBefore) return 'newer-pin';
+    }
+    const ids = await this.store.sMembers(this.key('holder', holderId));
+    for (const id of ids) {
+      await this.store.sRem(this.key('pinned', id), holderId);
+      // Its retention clock starts now, like a fresh view.
+      await this.store.zAdd(this.key('viewed'), [{ score: this.now(), value: id }]);
+    }
+    await this.store.del([this.key('holder', holderId), this.key('holder-pinned-at', holderId)]);
+    return ids.length;
+  }
+
+  async isPinned(sourceUrl: string): Promise<boolean> {
+    return (await this.store.sCard(this.key('pinned', remoteSourceId(sourceUrl)))) > 0;
+  }
+
+  /** Drops sources not viewed within the retention period, pinned ones aside. Returns how many. */
   async evictUnviewed(remover: RemoteAssetRemover, limit = 500): Promise<number> {
     const due = await this.store.zRangeByScore(this.key('viewed'), '-inf', this.now() - this.retentionMs, {
       LIMIT: { offset: 0, count: limit }
     });
-    for (const id of due) await this.drop(id, remover);
-    return due.length;
+    let dropped = 0;
+    for (const id of due) {
+      if ((await this.store.sCard(this.key('pinned', id))) > 0) {
+        // Kept; looked at again after another retention period.
+        await this.store.zAdd(this.key('viewed'), [{ score: this.now(), value: id }]);
+        continue;
+      }
+      await this.drop(id, remover);
+      dropped += 1;
+    }
+    return dropped;
   }
 
   private async drop(id: string, remover: RemoteAssetRemover): Promise<void> {

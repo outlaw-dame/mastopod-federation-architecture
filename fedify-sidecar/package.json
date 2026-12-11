@@ -22,7 +22,6 @@
     "proof:identity-sync": "tsx src/at-adapter/tests/UnifiedAccountIdentitySyncProof.ts",
     "proof:identity-sync:write-miss": "tsx src/at-adapter/tests/IdentitySyncWriteMissProof.ts",
     "proof:identity-warmup": "tsx src/at-adapter/tests/IdentityWarmupProof.ts",
-    "proof:external-pds-mode": "tsx src/at-adapter/tests/ExternalPdsModeProof.ts",
     "proof:oauth:protected-resource": "tsx src/at-adapter/tests/OAuthProtectedResourceProof.ts",
     "proof:oauth:managed-xrpc": "tsx src/at-adapter/tests/OAuthManagedXrpcProof.ts",
     "proof:session-family:durable": "tsx src/at-adapter/tests/SessionFamilyDurabilityProof.ts",
@@ -46,6 +45,7 @@
     "smoke:mrf-admin:ci": "sh ./scripts/run-mrf-admin-smoke.sh",
     "interop:ap:authority": "tsx src/interop/ap/MockActivityPodsAuthority.ts",
     "provision:relay-actor": "tsx scripts/provision-relay-actor.ts",
+    "maintenance:purge-external-at-sessions": "tsx scripts/purge-external-at-sessions.ts",
     "provision:test:fixture": "tsx scripts/provision-test-fixture.ts",
     "smoke:phase7:full": "npm run provision:test:fixture && npm run smoke:phase7:primary",
     "loadtest:k6:inbox": "k6 run loadtest/sidecar-loadtest.js -e SCENARIO=inbox",
@@ -80,6 +80,7 @@
     "kafkajs": "^2.2.4",
     "marked": "^14.0.0",
     "multiformats": "^13.4.2",
+    "n3": "2.13.12",
     "p-limit": "^5.0.0",
     "pg": "8.23.1",
     "pino": "^8.19.0",
@@ -92,6 +93,13 @@
     "zod": "^3.22.4"
   },
   "devDependencies": {
+    "@atproto/car": "^0.1.1",
+    "@atproto/crypto": "^0.5.9",
+    "@atproto/lex-cbor": "^0.1.12",
+    "@atproto/lex-data": "^0.1.12",
+    "@atproto/lex-json": "^0.2.0",
+    "@atproto/repo": "~0.12.1",
+    "@types/n3": "1.26.6",
     "@types/node": "^20.11.0",
     "@types/pg": "8.15.6",
     "@types/ws": "^8.18.1",
@@ -105,7 +113,7 @@
     "vitest": "^4.1.3"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.0.0"
   },
   "repository": {
     "type": "git",

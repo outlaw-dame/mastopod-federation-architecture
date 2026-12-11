@@ -22,7 +22,9 @@ x-media-pipeline-sidecar-base: &media_pipeline_sidecar_base
     - S3_SECRET_ACCESS_KEY=${MEDIA_PIPELINE_S3_SECRET_ACCESS_KEY:-}
     - S3_PUBLIC_BASE_URL=${MEDIA_PIPELINE_S3_PUBLIC_BASE_URL:-}
     - CLOUDFLARE_MEDIA_DOMAIN=${MEDIA_PIPELINE_CLOUDFLARE_MEDIA_DOMAIN:-}
+    - LINK_SAFETY_PROVIDER=${LINK_SAFETY_PROVIDER:-safe-browsing}
     - SAFE_BROWSING_API_KEY=${SAFE_BROWSING_API_KEY:-}
+    - WEB_RISK_API_KEY=${WEB_RISK_API_KEY:-}
     - GOOGLE_VISION_API_KEY=${GOOGLE_VISION_API_KEY:-}
     - GOOGLE_VIDEO_ACCESS_TOKEN=${GOOGLE_VIDEO_ACCESS_TOKEN:-}
     - PDQ_HASH_SERVICE_BASE_URL=${PDQ_HASH_SERVICE_BASE_URL:-http://pdq-hash:7050}
@@ -42,18 +44,18 @@ services:
   # Redis - Work queues (inbound/outbound), idempotency, rate limiting
   # ==========================================================================
   redis:
-    image: redis:7-alpine
+    image: valkey/valkey:9.1.4-alpine
     container_name: redis
     restart: unless-stopped
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis-data:/data
-    command: redis-server --appendonly yes
+    command: valkey-server --appendonly yes --appendfsync everysec --maxmemory 1gb --maxmemory-policy noeviction
     networks:
       - activitypods-network
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD", "valkey-cli", "ping"]
       interval: 10s
       timeout: 3s
       retries: 3
@@ -77,6 +79,10 @@ services:
       - DOMAIN=${DOMAIN:-localhost}
       - BASE_URL=${BASE_URL:-http://localhost:8080}
       - SIDECAR_TRUSTED_PROXY_IPS=${SIDECAR_TRUSTED_PROXY_IPS:-}
+      # Link safety (docs/LINK-SAFETY.md); off without a key.
+      - LINK_SAFETY_PROVIDER=${LINK_SAFETY_PROVIDER:-safe-browsing}
+      - SAFE_BROWSING_API_KEY=${SAFE_BROWSING_API_KEY:-}
+      - WEB_RISK_API_KEY=${WEB_RISK_API_KEY:-}
       
       # Redis - work queues and control data
       - REDIS_URL=redis://redis:6379
@@ -133,6 +139,8 @@ services:
       # Leave empty to let the runtime derive https://${DOMAIN}/users/relay.
       - AP_RELAY_LOCAL_ACTOR_URI=${AP_RELAY_LOCAL_ACTOR_URI:-}
       - AP_RELAY_RESUBSCRIBE_INTERVAL_MS=${AP_RELAY_RESUBSCRIBE_INTERVAL_MS:-86400000}
+      # Relay Announce{object: URL} hydration for search; false = escape hatch.
+      - AP_RELAY_HYDRATION=${AP_RELAY_HYDRATION:-true}
 
       # Memory API AP ingress webhook (relay content forwarding).
       # Default targets the 'api' service in memory/docker-compose.local.yml on

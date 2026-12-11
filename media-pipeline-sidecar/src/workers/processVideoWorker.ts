@@ -2,6 +2,7 @@ import path from 'node:path';
 import { MediaStreams } from '../contracts/MediaStreams';
 import { logger } from '../logger';
 import { processVideoFile, stripVideoContainerMetadata, videoExtensionForMime } from '../processing/video';
+import { convertGifToMp4 } from '../processing/gifVideo';
 import { enqueue } from '../queue/producer';
 import { runSecureWorker } from '../queue/secureWorker';
 import { rename } from 'node:fs/promises';
@@ -15,6 +16,8 @@ import { redis } from '../queue/redisClient';
 import { isRemoteOwner } from '../remote/remoteMediaProxy';
 import { refuseTakenDownContent } from '../remote/contentTakedown';
 import { cleanupWorkerScratchDir, createWorkerScratchDir } from '../utils/tempFiles';
+import { encodeOpusAlternate, probeMediaStreams, processAudioFile } from '../processing/audio';
+import type { MediaVisibility } from '../config/config';
 
 /**
  * MEDIA PIPELINE RULE:
@@ -51,15 +54,38 @@ runSecureWorker({
         throw new Error('Missing transient video object reference');
       }
 
+      // An animated GIF routed here (presentation "gif") becomes a silent
+      // H.264 MP4 first; that MP4, written with no metadata, is the original.
+      const fromGif = message.mimeType === 'image/gif';
+      const presentation = fromGif ? 'gif' : '';
+      if (fromGif) {
+        const convertedPath = path.join(scratchDir, 'source-gif.mp4');
+        await convertGifToMp4(inputPath, convertedPath).catch((error: unknown) => {
+          throw new NonRetryableMediaPipelineError({
+            code: 'GIF_VIDEO_CONVERSION_FAILED',
+            message: `The GIF could not be converted to video: ${error instanceof Error ? error.message : String(error)}`
+          });
+        });
+        await rename(convertedPath, inputPath);
+      }
+
+      if (!fromGif && await isAudioOnly(inputPath, message.mimeType)) {
+        await finalizeAudio(message, inputPath, scratchDir, visibility);
+        deleteTransientOnExit = true;
+        return;
+      }
+
       // The stored original is public on the CDN for public posts, so it must
       // not carry the location and device tags the camera wrote. MP4 and
       // QuickTime sources are remuxed into a clean MP4; the asset is keyed by
       // the cleaned bytes.
       let sourcePath = inputPath;
-      let sourceMimeType = message.mimeType;
+      let sourceMimeType = fromGif ? 'video/mp4' : message.mimeType;
       const container = sourceMimeType === 'video/webm' ? 'webm' : 'mp4';
       const strippedPath = path.join(scratchDir, `source-video-clean.${container}`);
-      if (await stripVideoContainerMetadata(inputPath, strippedPath, container)) {
+      if (fromGif) {
+        // Already written without metadata.
+      } else if (await stripVideoContainerMetadata(inputPath, strippedPath, container)) {
         sourcePath = strippedPath;
         sourceMimeType = container === 'webm' ? 'video/webm' : 'video/mp4';
       } else if (visibility === 'public') {
@@ -135,6 +161,7 @@ runSecureWorker({
         canonicalUrl: buildMediaObjectUrl(original.key),
         gatewayUrl: visibility === 'public' ? buildGatewayUrl(original.cid) || '' : '',
         mimeType: processed.mimeType,
+        presentation,
         size: String(processed.size),
         signals: message.signals || '[]'
       });
@@ -148,6 +175,91 @@ runSecureWorker({
     }
   }
 });
+
+/** Audio files, and MP4/WebM files that hold only audio (no picture stream). */
+async function isAudioOnly(inputPath: string, mimeType: string): Promise<boolean> {
+  if (mimeType.startsWith('audio/')) return true;
+  try {
+    const streams = await probeMediaStreams(inputPath);
+    return !streams.hasVideo && streams.hasAudio;
+  } catch {
+    return false; // let the video path report what is wrong with the file
+  }
+}
+
+/**
+ * Audio has no renditions: the cleaned file (tags and cover art removed, see
+ * processing/audio.ts) is the stored original, and it goes straight to
+ * finalize.
+ */
+async function finalizeAudio(
+  message: Record<string, string>,
+  inputPath: string,
+  scratchDir: string,
+  visibility: MediaVisibility
+): Promise<void> {
+  const audio = await processAudioFile(inputPath, scratchDir);
+  const base = {
+    traceId: message.traceId,
+    ownerId: message.ownerId,
+    sourceUrl: message.sourceUrl || '',
+    alt: message.alt || '',
+    contentWarning: message.contentWarning || '',
+    isSensitive: message.isSensitive || 'false',
+    visibility,
+    sha256: audio.sha256,
+    previewUrl: '',
+    thumbnailUrl: '',
+    playbackVariants: '',
+    streamingManifests: '',
+    mimeType: audio.mimeType,
+    size: String(audio.size),
+    duration: audio.duration || '',
+    signals: message.signals || '[]'
+  };
+
+  if (!shouldUploadDerivatives(visibility)) {
+    // No private store: the pod keeps serving its own copy; record metadata only.
+    if (!message.sourceUrl) {
+      throw new NonRetryableMediaPipelineError({
+        code: 'PRIVATE_SOURCE_URL_MISSING',
+        message: 'Private media without a private store needs the pod source URL as its canonical URL'
+      });
+    }
+    await enqueue(MediaStreams.FINALIZE, { ...base, cid: '', canonicalUrl: message.sourceUrl, gatewayUrl: '' });
+    return;
+  }
+
+  await refuseTakenDownContent(audio.sha256);
+  if (!isRemoteOwner(message.ownerId)) await pinAssetForWriteBestEffort(redis as unknown as AssetGcStore, audio.sha256);
+  const layout = mediaObjectLayout(audio.sha256, visibility);
+  const original = await uploadFileToFilebase({
+    key: layout.original(audio.extension),
+    filePath: audio.filePath,
+    contentType: audio.mimeType,
+    resolveCid: visibility === 'public',
+    objectClass: 'canonical-original'
+  });
+  const opusPath = !isRemoteOwner(message.ownerId) && audio.reencoded ? await encodeOpusAlternate(inputPath, scratchDir) : undefined;
+  const opus = opusPath
+    ? await uploadFileToFilebase({
+        key: layout.alternate('opus', 'ogg'),
+        filePath: opusPath,
+        contentType: 'audio/ogg',
+        objectClass: 'canonical-original'
+      }).catch((error: unknown) => {
+        logger.warn({ error: error instanceof Error ? error.message : String(error) }, 'audio-opus-upload-failed');
+        return null;
+      })
+    : null;
+  await enqueue(MediaStreams.FINALIZE, {
+    ...base,
+    alternates: opus ? JSON.stringify([{ url: buildMediaObjectUrl(opus.key), mimeType: 'audio/ogg; codecs=opus' }]) : '',
+    cid: original.cid || '',
+    canonicalUrl: buildMediaObjectUrl(original.key),
+    gatewayUrl: visibility === 'public' ? buildGatewayUrl(original.cid) || '' : ''
+  });
+}
 
 async function deleteTransientObject(key: string, traceId: string | undefined): Promise<void> {
   try {

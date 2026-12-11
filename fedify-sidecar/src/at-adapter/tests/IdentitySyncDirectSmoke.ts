@@ -2,7 +2,7 @@ import { Redis } from 'ioredis';
 import { HttpIdentityBindingSyncService } from '../identity/IdentityBindingSyncService.js';
 import { buildInternalIdentityProjectionPathsByCanonicalAccountId } from '../identity/InternalIdentityApi.js';
 import { RedisIdentityBindingRepository } from '../../core-domain/identity/RedisIdentityBindingRepository.js';
-import { RedisAtprotoRepoRegistry } from '../../atproto/repo/AtprotoRepoRegistry.js';
+import { requireInternalToken } from './requireInternalToken.js';
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -25,7 +25,7 @@ async function asJson(res: Response): Promise<unknown> {
 
 async function main() {
   const backendBase = env('ACTIVITYPODS_URL', 'http://localhost:3000');
-  const token = env('ACTIVITYPODS_TOKEN', 'test-atproto-signing-token-local');
+  const token = requireInternalToken('ACTIVITYPODS_TOKEN');
   const redisUrl = env('REDIS_URL', 'redis://localhost:6379');
   const canonicalAccountId = env(
     'IDENTITY_SYNC_CANONICAL_ACCOUNT_ID',
@@ -34,12 +34,10 @@ async function main() {
 
   const redis = new Redis(redisUrl);
   const repo = new RedisIdentityBindingRepository(redis);
-  const repoRegistry = new RedisAtprotoRepoRegistry(redis);
   const sync = new HttpIdentityBindingSyncService({
     backendBaseUrl: backendBase,
     bearerToken: token,
     identityBindingRepository: repo,
-    repoRegistry,
   });
 
   try {
@@ -100,11 +98,7 @@ async function main() {
     assert(byHandle, 'local repo missing handle index');
     assert(byHandle.canonicalAccountId === canonicalAccountId, 'handle index canonicalAccountId mismatch');
 
-    let repoState: unknown = null;
-    if (backendProjection.repo?.initialized) {
-      repoState = await repoRegistry.getRepoState(byCanonical.atprotoDid);
-      assert(repoState, 'local repo registry missing warmed bootstrap state');
-    }
+    // The repository head is not copied into Redis: it lives on the account's Pod repository shard.
 
     const report = {
       ok: true,
@@ -119,7 +113,6 @@ async function main() {
         atprotoHandle: byCanonical.atprotoHandle,
         status: byCanonical.status,
       },
-      repoState,
     };
 
     console.log(JSON.stringify(report, null, 2));

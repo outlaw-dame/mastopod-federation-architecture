@@ -3,10 +3,12 @@ FROM node:22-alpine AS builder
 
 WORKDIR /app
 
-RUN corepack enable
-
-COPY package.json pnpm-lock.yaml* ./
-RUN pnpm install --frozen-lockfile || npm install
+# npm ci installs exactly what package-lock.json records and fails if it is
+# out of date, so every image build gets the same dependency tree. (The earlier
+# `pnpm install --frozen-lockfile || npm install` had no pnpm lockfile to use and
+# always fell through to an unpinned `npm install`.)
+COPY package.json package-lock.json ./
+RUN npm ci
 
 COPY tsconfig.json ./
 COPY src ./src
@@ -17,10 +19,8 @@ FROM node:22-alpine
 
 WORKDIR /app
 
-RUN corepack enable
-
-COPY package.json pnpm-lock.yaml* ./
-RUN pnpm install --frozen-lockfile --prod || npm install --production
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev && npm cache clean --force
 
 COPY --from=builder /app/dist ./dist
 

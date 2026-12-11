@@ -110,6 +110,32 @@ describe("protocol bridge runtime", () => {
     expect(apToAtWorker.process).toHaveBeenCalledTimes(1);
   });
 
+  it("shares in-flight projection failures without marking the intent complete", async () => {
+    let fail!: (error: Error) => void;
+    const process = vi.fn()
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { fail=reject; }))
+      .mockResolvedValue(null);
+    const runtime=new ProtocolBridgeRuntime({
+      config:{brokers:["localhost:9092"],clientId:"runtime-test",consumerGroupId:"runtime-test",
+        apSourceTopic:"ap.stream1.local-public.v1",atCommitTopic:"at.commit.v1",
+        atVerifiedIngressTopic:"at.ingress.v1",apIngressTopic:"ap.atproto-ingress.v1",
+        enableApToAt:true,enableAtToAp:false},
+      translationContext,apToAtWorker:{process} as any,
+    });
+    const event={outboxIntentId:"retry-intent",activity:{
+      id:"https://example.com/activities/retry",type:"Create",actor:"https://example.com/users/alice"}};
+    const first=runtime.handleApSourceEvent(event);
+    const second=runtime.handleApSourceEvent(event);
+    const result=Promise.allSettled([first,second]);
+    await Promise.resolve();
+    expect(process).toHaveBeenCalledTimes(1);
+    fail(new Error("projection unavailable"));
+    expect((await result).map(x=>x.status)).toEqual(["rejected","rejected"]);
+    await runtime.handleApSourceEvent(event);
+    await runtime.handleApSourceEvent(event);
+    expect(process).toHaveBeenCalledTimes(2);
+  });
+
   it("fans out persisted AT commit create and delete ops into the AT->AP worker", async () => {
     const atToApWorker = {
       process: vi.fn().mockResolvedValue(null),
@@ -203,6 +229,54 @@ describe("protocol bridge runtime", () => {
       }),
       translationContext,
     );
+  });
+
+  it("leaves standard.site records taken only for search out of the bridge", async () => {
+    const atToApWorker = { process: vi.fn().mockResolvedValue(null) };
+    const runtime = new ProtocolBridgeRuntime({
+      config: {
+        brokers: ["localhost:9092"], clientId: "runtime-test", consumerGroupId: "runtime-test",
+        apSourceTopic: "ap.stream1.local-public.v1", atCommitTopic: "at.commit.v1",
+        atVerifiedIngressTopic: "at.ingress.v1", apIngressTopic: "ap.atproto-ingress.v1",
+        enableApToAt: false, enableAtToAp: true,
+      },
+      translationContext,
+      atToApWorker: atToApWorker as any,
+    });
+    await runtime.handleAtVerifiedIngressEvent({
+      seq: 7, did: "did:plc:stranger", eventType: "#commit", verifiedAt: "2026-12-05T00:00:00.000Z",
+      source: "wss://relay.example", admission: "standard_site",
+      commit: {
+        rev: "3krev", operation: "create", collection: "site.standard.document", rkey: "3mdoc",
+        cid: "bafy-doc", signatureValid: true,
+        record: { $type: "site.standard.document", site: "https://a.example", title: "T", publishedAt: "2026-12-05T00:00:00Z" },
+      },
+    });
+    expect(atToApWorker.process).not.toHaveBeenCalled();
+  });
+
+  it("does not bridge posts read only to complete a conversation", async () => {
+    const atToApWorker = { process: vi.fn().mockResolvedValue(null) };
+    const runtime = new ProtocolBridgeRuntime({
+      config: {
+        brokers: ["localhost:9092"], clientId: "runtime-test", consumerGroupId: "runtime-test",
+        apSourceTopic: "ap.stream1.local-public.v1", atCommitTopic: "at.commit.v1",
+        atVerifiedIngressTopic: "at.ingress.v1", apIngressTopic: "ap.atproto-ingress.v1",
+        enableApToAt: false, enableAtToAp: true,
+      },
+      translationContext,
+      atToApWorker: atToApWorker as any,
+    });
+    await runtime.handleAtVerifiedIngressEvent({
+      seq: 0, did: "did:plc:stranger", eventType: "#commit", verifiedAt: "2026-12-05T00:00:00.000Z",
+      source: "thread-backfill", admission: "thread_backfill",
+      commit: {
+        rev: "3krev", operation: "create", collection: "app.bsky.feed.post", rkey: "3mpost",
+        cid: "bafy-post", signatureValid: true,
+        record: { $type: "app.bsky.feed.post", text: "a reply in someone else's thread", createdAt: "2026-12-05T00:00:00Z" },
+      },
+    });
+    expect(atToApWorker.process).not.toHaveBeenCalled();
   });
 
   it("maps verified AT ingress commit events into the AT->AP worker shape", async () => {
