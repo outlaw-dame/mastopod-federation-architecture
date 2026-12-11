@@ -210,6 +210,9 @@ describe("real federation fixture bootstrap contracts", () => {
     // Sign-up needs the boundary circles from later migrations; the endpoint
     // starts only after the auto-migrator, so the probe waits for it.
     expect(script).toContain("is_pid(Process.whereis(Bonfire.Web.Endpoint))");
+    // Prod config ships with federation off; the fixture turns the instance setting on and checks it.
+    expect(script).toContain("Bonfire.Federate.ActivityPub.set_federating(:instance, true)");
+    expect(script).toContain("ActivityPub.Config.federating?() == true");
   });
 
   it("resolves CI compose overlays from the repository workspace before querying persistence", () => {

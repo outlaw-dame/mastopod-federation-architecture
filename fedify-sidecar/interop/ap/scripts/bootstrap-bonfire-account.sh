@@ -70,3 +70,16 @@ if [ "${exists}" != "1" ]; then
     exit 1
   fi
 fi
+
+# Bonfire's prod config ships with federation off (config/prod.exs sets
+# :activity_pub, :instance, federating: false; FEDERATE only applies to dev
+# and test). An admin turns it on as an instance setting, which is what
+# Bonfire.Federate.ActivityPub.set_federating(:instance, true) stores. Without
+# it every inbound Follow is dropped with "Federation is disabled".
+if ! compose exec -T bonfire-app bin/bonfire rpc \
+  'Bonfire.Federate.ActivityPub.set_federating(:instance, true); if ActivityPub.Config.federating?() == true, do: IO.puts("AP_INTEROP_FEDERATING"), else: raise "federation still off"' \
+  | grep -q '^AP_INTEROP_FEDERATING$'; then
+  echo "Bonfire did not turn instance federation on" >&2
+  compose logs --no-color --tail=200 bonfire-app >&2 || true
+  exit 1
+fi
