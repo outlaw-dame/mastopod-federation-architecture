@@ -11,19 +11,19 @@ compose() {
 }
 
 # Bonfire 1.1.2's deployment guide (docs/DEPLOY.md at v1.1.2) runs the
-# migrations on the app's first start. Running `Bonfire.Common.Repo.migrate()`
-# as a separate eval before that fails on 1.1.2: its AddFiles migration
-# creates an index CONCURRENTLY inside a transaction (Postgres 25001).
+# migrations on the app's first start (EctoSparkles.AutoMigrator), with
+# DB_MIGRATE_INDEXES_CONCURRENTLY=false as its public.env template sets
+# (see docker-compose.bonfire.yml).
 compose up -d bonfire-db
 compose up -d bonfire-app
 
 ready=false
 for attempt in $(seq 1 300); do
   # The release VM accepts RPCs before its background auto-migrator has
-  # created the identity tables. Probe the actual account read used below so
-  # a live BEAM alone cannot be mistaken for a ready Bonfire database.
+  # created the identity tables, and an account lookup can answer before
+  # they exist, so wait for the tables themselves.
   if compose exec -T bonfire-app bin/bonfire rpc \
-    "case Bonfire.Me.Users.by_username(\"${USERNAME}\") do _ -> IO.puts(\"AP_INTEROP_SCHEMA_READY\") end" \
+    'case Bonfire.Common.Repo.query("select to_regclass($1) is not null and to_regclass($2) is not null", ["bonfire_data_identity_account", "bonfire_data_identity_character"]) do {:ok, %{rows: [[true]]}} -> IO.puts("AP_INTEROP_SCHEMA_READY"); _ -> :ok end' \
     2>/dev/null | grep -q '^AP_INTEROP_SCHEMA_READY$'; then
     ready=true
     break
@@ -51,7 +51,19 @@ exists=$(compose exec -T bonfire-app bin/bonfire rpc \
   "case Bonfire.Me.Users.by_username(\"${USERNAME}\") do {:ok, _} -> IO.puts(\"1\"); _ -> IO.puts(\"0\") end" \
   | awk '/^[01]$/{value=$0} END{print value}')
 if [ "${exists}" != "1" ]; then
-  compose exec -T bonfire-app bin/bonfire rpc \
-    "case Bonfire.Me.make_account_and_user(\"${USERNAME}\", \"${USERNAME}@bonfire.test\", \"Interop-Proof-Only-2026\") do {:ok, _} -> IO.puts(\"AP_INTEROP_USER_CREATED\"); other -> raise inspect(other) end" \
-    | grep -q '^AP_INTEROP_USER_CREATED$'
+  # Later migrations may still be running: retry the sign-up for a while.
+  created=false
+  for attempt in $(seq 1 30); do
+    if compose exec -T bonfire-app bin/bonfire rpc \
+      "case Bonfire.Me.make_account_and_user(\"${USERNAME}\", \"${USERNAME}@bonfire.test\", \"Interop-Proof-Only-2026\") do {:ok, _} -> IO.puts(\"AP_INTEROP_USER_CREATED\"); other -> raise inspect(other) end" \
+      | grep -q '^AP_INTEROP_USER_CREATED$'; then
+      created=true
+      break
+    fi
+    sleep 5
+  done
+  if [ "${created}" != true ]; then
+    compose logs --no-color bonfire-app >&2 || true
+    exit 1
+  fi
 fi

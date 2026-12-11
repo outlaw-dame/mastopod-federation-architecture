@@ -30,6 +30,9 @@ services:
       ENCRYPTION_SALT: ${BONFIRE_ENCRYPTION_SALT:?BONFIRE_ENCRYPTION_SALT is required}
       RELEASE_COOKIE: ${BONFIRE_RELEASE_COOKIE:?BONFIRE_RELEASE_COOKIE is required}
       MAIL_BACKEND: none
+      # As Bonfire's own config/templates/public.env sets it: its migrations
+      # create indexes inside transactions, which CONCURRENTLY can't do.
+      DB_MIGRATE_INDEXES_CONCURRENTLY: "false"
       SEARCH_ADAPTER: none
       FLAVOUR: social
       MIX_ENV: prod
