@@ -76,10 +76,10 @@ index 506c151e..d7e6e5b2 100644
      },
 diff --git a/pod-provider/backend/utils/activitypub-main-key.js b/pod-provider/backend/utils/activitypub-main-key.js
 new file mode 100644
-index 00000000..1e859a4d
+index 00000000..ee7a22fa
 --- /dev/null
 +++ b/pod-provider/backend/utils/activitypub-main-key.js
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,95 @@
 +'use strict';
 +
 +/**
@@ -169,8 +169,9 @@ index 00000000..1e859a4d
 +  if (idOf(keyRecord.owner) !== actorUri) return actor;
 +  if (idOf(keyRecord) === mainKeyId) return actor;
 +
-+  const { '@id': _ignoredId, ...rest } = keyRecord;
-+  return { ...record, publicKey: { ...rest, id: mainKeyId, owner: actorUri } };
++  const presentedKey = { ...keyRecord, id: mainKeyId, owner: actorUri };
++  delete presentedKey['@id'];
++  return { ...record, publicKey: presentedKey };
 +};
 +
 +module.exports = { MAIN_KEY_FRAGMENT, mainKeyIdFor, presentMainKey };
