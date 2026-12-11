@@ -195,18 +195,18 @@ describe("real federation fixture bootstrap contracts", () => {
     expect(script).not.toMatch(/EMAIL=.*@(example\.(?:com|net|org)|localhost)/);
   });
 
-  it("migrates Bonfire with its documented release task before app startup", () => {
+  it("lets Bonfire migrate on first start, as its 1.1.2 guide says, and waits for the schema", () => {
     const script = readFileSync(
       resolve(process.cwd(), "interop/ap/scripts/bootstrap-bonfire-account.sh"),
       "utf8",
     );
-    const migrateIndex = script.indexOf(
-      "compose run --rm bonfire-app bin/bonfire eval 'Bonfire.Common.Repo.migrate()'",
-    );
+    // A separate migrate eval before start fails on 1.1.2 (CREATE INDEX
+    // CONCURRENTLY inside a transaction).
+    expect(script).not.toContain("compose run --rm bonfire-app bin/bonfire eval 'Bonfire.Common.Repo.migrate()'");
     const startIndex = script.indexOf("compose up -d bonfire-app");
-
-    expect(migrateIndex).toBeGreaterThan(-1);
-    expect(startIndex).toBeGreaterThan(migrateIndex);
+    const schemaProbeIndex = script.indexOf("AP_INTEROP_SCHEMA_READY");
+    expect(startIndex).toBeGreaterThan(-1);
+    expect(schemaProbeIndex).toBeGreaterThan(startIndex);
   });
 
   it("resolves CI compose overlays from the repository workspace before querying persistence", () => {

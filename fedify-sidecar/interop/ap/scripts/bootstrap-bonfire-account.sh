@@ -10,16 +10,15 @@ compose() {
   docker compose -f "${COMPOSE_FILE}" -f "${BONFIRE_OVERLAY}" "$@"
 }
 
-# The pinned Bonfire deployment guide requires setup/migration before the app
-# starts and documents this exact release task. Running the app first invokes
-# its background one-by-one auto-migrator, whose concurrent-index migrations
-# can race inside transactions on an empty database.
+# Bonfire 1.1.2's deployment guide (docs/DEPLOY.md at v1.1.2) runs the
+# migrations on the app's first start. Running `Bonfire.Common.Repo.migrate()`
+# as a separate eval before that fails on 1.1.2: its AddFiles migration
+# creates an index CONCURRENTLY inside a transaction (Postgres 25001).
 compose up -d bonfire-db
-compose run --rm bonfire-app bin/bonfire eval 'Bonfire.Common.Repo.migrate()'
 compose up -d bonfire-app
 
 ready=false
-for attempt in $(seq 1 150); do
+for attempt in $(seq 1 300); do
   # The release VM accepts RPCs before its background auto-migrator has
   # created the identity tables. Probe the actual account read used below so
   # a live BEAM alone cannot be mistaken for a ready Bonfire database.
@@ -36,7 +35,7 @@ if [ "${ready}" != true ]; then
   exit 1
 fi
 
-# Bonfire v1.0.6 configures its outbound Erlang TLS client with certifi's
+# Bonfire configures its outbound Erlang TLS client with certifi's
 # bundled CA file. Add only the ephemeral harness CA to that container-local
 # bundle so actor/key dereferencing uses normal certificate verification.
 certifi_path=$(compose exec -T bonfire-app bin/bonfire rpc ':certifi.cacertfile() |> IO.puts()' \
