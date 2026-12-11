@@ -400,3 +400,33 @@ describe("resolveOutboundWebhookBackpressureConfigFromEnv", () => {
     else process.env["OUTBOUND_WEBHOOK_MAX_QUEUE_DEPTH"] = previous;
   });
 });
+
+describe("shared inbox only when it saves requests", () => {
+  const bob = { inboxUrl: "https://inkwell.example/users/bob/inbox", sharedInboxUrl: "https://inkwell.example/inbox" };
+  const carol = { inboxUrl: "https://inkwell.example/users/carol/inbox", sharedInboxUrl: "https://inkwell.example/inbox" };
+  const dan = { inboxUrl: "https://mastodon.example/users/dan/inbox", sharedInboxUrl: "https://mastodon.example/inbox" };
+
+  it("sends a one-to-one activity (a Follow) to the recipient's own inbox", () => {
+    const result = normalizeAndDedupeOutboundTargets([bob], { maxTargetsPerRequest: 10, sharedInboxMinRecipients: 2 });
+    expect(result.targets).toEqual([
+      { inboxUrl: bob.inboxUrl, sharedInboxUrl: bob.sharedInboxUrl, deliveryUrl: bob.inboxUrl, targetDomain: "inkwell.example" },
+    ]);
+  });
+
+  it("uses a shared inbox once two recipients share it, and own inboxes elsewhere", () => {
+    const result = normalizeAndDedupeOutboundTargets([bob, carol, dan], { maxTargetsPerRequest: 10, sharedInboxMinRecipients: 2 });
+    expect(result.targets.map((t) => t.deliveryUrl)).toEqual(["https://inkwell.example/inbox", dan.inboxUrl]);
+    expect(result.duplicateTargetCount).toBe(1);
+  });
+
+  it("counts a recipient listed twice once", () => {
+    const result = normalizeAndDedupeOutboundTargets([bob, { ...bob }], { maxTargetsPerRequest: 10, sharedInboxMinRecipients: 2 });
+    expect(result.targets.map((t) => t.deliveryUrl)).toEqual([bob.inboxUrl]);
+  });
+
+  it("keeps the old behaviour at 1 (and by default for other callers)", () => {
+    expect(normalizeAndDedupeOutboundTargets([bob], { maxTargetsPerRequest: 10, sharedInboxMinRecipients: 1 }).targets[0]?.deliveryUrl)
+      .toBe(bob.sharedInboxUrl);
+    expect(normalizeAndDedupeOutboundTargets([bob], { maxTargetsPerRequest: 10 }).targets[0]?.deliveryUrl).toBe(bob.sharedInboxUrl);
+  });
+});

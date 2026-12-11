@@ -92,6 +92,9 @@ function makeConfig(overrides: Partial<OutboxIntentWorkerConfig> = {}): OutboxIn
     concurrency: 1,
     outboundJobMaxAttempts: 10,
     activityPubOutboundDeliveryPolicy: DEFAULT_ACTIVITYPUB_OUTBOUND_DELIVERY_POLICY,
+    // These tests pin delivery to the advertised shared inbox even for one
+    // recipient; the default (shared only for 2+ recipients) has its own tests.
+    sharedInboxMinRecipients: 1,
     ...overrides,
   };
 }
@@ -201,6 +204,29 @@ describe("OutboxIntentWorker", () => {
       "https://remote.example/inbox/team-a",
       "https://remote.example/inbox/team-b",
     ]);
+  });
+
+  it("by default sends a one-recipient activity to that recipient's own inbox, not its shared inbox", async () => {
+    const queue = makeQueue({
+      enqueueOutboundBatchForIntent: vi.fn().mockResolvedValue({ enqueued: true, jobCount: 1 }),
+    });
+    const { sharedInboxMinRecipients: _pinned, ...defaults } = makeConfig();
+    const worker = new TestOutboxIntentWorker(queue, makeRedpanda(), defaults);
+    const intent = makeIntent({
+      targets: [
+        {
+          inboxUrl: "https://inkwell.example/users/bob/inbox",
+          sharedInboxUrl: "https://inkwell.example/inbox",
+          deliveryUrl: "https://inkwell.example/inbox",
+          targetDomain: "inkwell.example",
+        },
+      ],
+    });
+
+    await worker.runIntent("msg-one-recipient", intent);
+
+    const jobs = queue.enqueueOutboundBatchForIntent.mock.calls[0]?.[1] as Array<{ targetInbox: string }>;
+    expect(jobs.map((job) => job.targetInbox)).toEqual(["https://inkwell.example/users/bob/inbox"]);
   });
 
   it("uses the personal inbox when sharedInboxUrl is absent and never invokes rediscovery", async () => {
@@ -478,5 +504,16 @@ describe("OutboxIntentWorker relay publishing", () => {
       activity: JSON.stringify({ id: "https://example.com/a/3", type: "Delete", actor: "https://example.com/users/alice", object: "https://example.com/objects/1" }),
     }));
     expect(inboxesOf(queue)).toContain("https://relay.test/inbox");
+  });
+});
+
+describe("OUTBOUND_SHARED_INBOX_MIN_RECIPIENTS", () => {
+  it("defaults to 2 and accepts whole numbers from 1", async () => {
+    const { parseSharedInboxMinRecipients } = await import("../outbox-intent-worker.js");
+    expect(parseSharedInboxMinRecipients(undefined)).toBe(2);
+    expect(parseSharedInboxMinRecipients("1")).toBe(1);
+    expect(parseSharedInboxMinRecipients("5")).toBe(5);
+    expect(parseSharedInboxMinRecipients("0")).toBe(2);
+    expect(parseSharedInboxMinRecipients("abc")).toBe(2);
   });
 });

@@ -34,7 +34,21 @@ export interface OutboundWebhookBackpressureConfig {
 }
 
 type OutboundTargetNormalizationConfig = Pick<OutboundWebhookBackpressureConfig, "maxTargetsPerRequest"> &
-  Partial<Pick<OutboundWebhookBackpressureConfig, "maxPending" | "maxQueueDepth" | "retryAfterSeconds">>;
+  Partial<Pick<OutboundWebhookBackpressureConfig, "maxPending" | "maxQueueDepth" | "retryAfterSeconds">> & {
+    /**
+     * A shared inbox is used only when at least this many distinct
+     * recipients in the set share it; otherwise each recipient's own inbox is
+     * used. Default 1: any advertised shared inbox is used.
+     *
+     * A shared inbox only saves requests when several recipients share it,
+     * while some servers handle a one-to-one activity only at the
+     * recipient's own inbox (Inkwell drops a Follow sent to its shared
+     * inbox, because it never works out the target from the activity).
+     * Mastodon delivers Follow, Accept, Reject, Block, Like and their Undos
+     * to the recipient's own inbox for the same reason.
+     */
+    sharedInboxMinRecipients?: number;
+  };
 
 export interface OutboundWebhookQueueSnapshot {
   pendingCount: number;
@@ -116,8 +130,29 @@ export function normalizeAndDedupeOutboundTargets(
   let invalidTargetCount = 0;
   let duplicateTargetCount = 0;
 
-  for (const rawTarget of remoteTargets) {
-    const normalized = normalizeOutboundTarget(rawTarget);
+  const normalizedList: Array<NormalizedOutboundTarget | null> = remoteTargets.map(normalizeOutboundTarget);
+  const minShared = Math.max(1, Math.floor(config.sharedInboxMinRecipients ?? 1));
+  if (minShared > 1) {
+    const recipientsBySharedInbox = new Map<string, Set<string>>();
+    for (const target of normalizedList) {
+      if (!target?.sharedInboxUrl) continue;
+      const recipients = recipientsBySharedInbox.get(target.sharedInboxUrl) ?? new Set<string>();
+      recipients.add(target.inboxUrl);
+      recipientsBySharedInbox.set(target.sharedInboxUrl, recipients);
+    }
+    for (let index = 0; index < normalizedList.length; index++) {
+      const target = normalizedList[index];
+      if (!target?.sharedInboxUrl) continue;
+      if ((recipientsBySharedInbox.get(target.sharedInboxUrl)?.size ?? 0) >= minShared) continue;
+      normalizedList[index] = {
+        ...target,
+        deliveryUrl: target.inboxUrl,
+        targetDomain: new URL(target.inboxUrl).hostname.toLowerCase(),
+      };
+    }
+  }
+
+  for (const normalized of normalizedList) {
     if (!normalized) {
       invalidTargetCount++;
       continue;
