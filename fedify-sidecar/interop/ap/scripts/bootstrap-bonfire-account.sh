@@ -50,6 +50,30 @@ esac
 compose exec -T -u 0 bonfire-app /bin/sh -c \
   'cat /interop/runtime/certs/rootCA.crt >> "$1"' sh "${certifi_path}"
 
+# Its federation client (Finch/Mint) doesn't read certifi: Mint verifies with
+# the OTP trust store (:public_key.cacerts_get/0, loaded from the OS bundle)
+# and otherwise CAStore. Without the harness CA there, every fetch of the
+# follower's actor and key failed with {:tls_alert, {:unknown_ca, _}}. Add it
+# to the OS bundle and CAStore's file, then have OTP reload its store.
+castore_path=$(compose exec -T bonfire-app bin/bonfire rpc \
+  'if Code.ensure_loaded?(CAStore), do: IO.puts(CAStore.file_path()), else: IO.puts("none")' \
+  | awk '/^\//{value=$0} /^none$/{value="none"} END{print value}')
+case "${castore_path}" in
+  none) ;;
+  /opt/app/*|/opt/bonfire/*)
+    compose exec -T -u 0 bonfire-app /bin/sh -c \
+      'cat /interop/runtime/certs/rootCA.crt >> "$1"' sh "${castore_path}" ;;
+  *) echo "Unexpected Bonfire CAStore path: ${castore_path}" >&2; exit 1 ;;
+esac
+compose exec -T -u 0 bonfire-app /bin/sh -c \
+  'for f in /etc/ssl/certs/ca-certificates.crt /etc/ssl/cert.pem; do [ -f "$f" ] && cat /interop/runtime/certs/rootCA.crt >> "$f"; done; true'
+if ! compose exec -T bonfire-app bin/bonfire rpc \
+  ':ok = :public_key.cacerts_load(); IO.puts("AP_INTEROP_CACERTS_RELOADED")' \
+  | grep -q '^AP_INTEROP_CACERTS_RELOADED$'; then
+  echo "Bonfire did not reload its OTP trust store" >&2
+  exit 1
+fi
+
 exists=$(compose exec -T bonfire-app bin/bonfire rpc \
   "case Bonfire.Me.Users.by_username(\"${USERNAME}\") do {:ok, _} -> IO.puts(\"1\"); _ -> IO.puts(\"0\") end" \
   | awk '/^[01]$/{value=$0} END{print value}')

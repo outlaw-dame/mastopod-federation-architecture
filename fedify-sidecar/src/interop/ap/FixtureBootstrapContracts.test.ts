@@ -213,6 +213,8 @@ describe("real federation fixture bootstrap contracts", () => {
     // Prod config ships with federation off; the fixture turns the instance setting on and checks it.
     expect(script).toContain("Bonfire.Federate.ActivityPub.set_federating(:instance, true)");
     expect(script).toContain("ActivityPub.Config.federating?() == true");
+    // Mint verifies with the OTP trust store, not certifi, so the harness CA goes there too.
+    expect(script).toContain(":public_key.cacerts_load()");
   });
 
   it("resolves CI compose overlays from the repository workspace before querying persistence", () => {
