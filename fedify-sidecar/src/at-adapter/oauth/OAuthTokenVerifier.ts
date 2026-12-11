@@ -108,6 +108,7 @@ export class OAuthTokenVerifier implements OAuthAccessTokenVerifier {
       did: payload.sub,
       handle: payload.sub,
       scope: scopeList.includes('transition:generic') ? 'app_password_restricted' : 'full',
+      oauthScopes: scopeList,
       tokenId: payload.jti,
       sessionFamilyId: payload.grant_id,
     };

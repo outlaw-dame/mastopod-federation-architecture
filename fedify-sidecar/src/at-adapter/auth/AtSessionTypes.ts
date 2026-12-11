@@ -47,6 +47,15 @@ export interface AtSessionContext {
    * - 'app_password_restricted': app-password credential (limited write access)
    */
   scope: 'full' | 'app_password_restricted';
+
+  /**
+   * The granted OAuth scopes, for a session from an ATProto OAuth (DPoP)
+   * access token; absent for a legacy password session. Methods that need an
+   * OAuth permission (com.atproto.identity PLC methods need `identity:*`)
+   * read it, since `scope` maps any OAuth token without transition:generic
+   * to 'full'.
+   */
+  oauthScopes?: string[];
 }
 
 // ---------------------------------------------------------------------------

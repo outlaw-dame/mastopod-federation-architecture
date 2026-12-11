@@ -197,6 +197,7 @@ import { HttpAtRemoteRepoReader } from "./at-adapter/blocks/AtRemoteRepoReader.j
 import { AtActorPreferencesService, RedisAtActorPreferencesStore } from "./at-adapter/blocks/AtActorPreferencesService.js";
 import { AtMuteService, HttpAtPodMuteClient } from "./at-adapter/blocks/AtMuteService.js";
 import { AtPrivateStateXrpc } from "./at-adapter/blocks/AtPrivateStateXrpc.js";
+import { AtPlcIdentityXrpc, HttpAtPodPlcIdentityClient } from "./at-adapter/identity/AtPlcIdentityXrpc.js";
 import { ProductionAtCommitVerifier } from "./at-adapter/ingress/ProductionAtCommitVerifier.js";
 import { normalizeActivityPubNoteLinkPreviewMode } from "./protocol-bridge/projectors/activitypub/ActivityPubProjectionPolicy.js";
 import {
@@ -3694,6 +3695,25 @@ async function main() {
             );
           }
         }
+        // com.atproto.identity PLC methods (goat account plc ...): ActivityPods holds the rotation key, mails the
+        // code, signs only allowlisted changes and submits them; without its internal endpoint they are not served.
+        let atPlcIdentityXrpc: AtPlcIdentityXrpc | undefined;
+        if (process.env["ACTIVITYPODS_URL"] && process.env["ACTIVITYPODS_TOKEN"]) {
+          try {
+            atPlcIdentityXrpc = new AtPlcIdentityXrpc({
+              pod: new HttpAtPodPlcIdentityClient({
+                activityPodsBaseUrl: process.env["ACTIVITYPODS_URL"],
+                bearerToken: process.env["ACTIVITYPODS_TOKEN"],
+              }),
+              logger: atBlockLogger,
+            });
+          } catch (error) {
+            logger.warn(
+              { error: error instanceof Error ? error.message : String(error) },
+              "ATProto PLC identity methods are off (no usable ActivityPods internal endpoint)",
+            );
+          }
+        }
         const atPrivateStateXrpc = new AtPrivateStateXrpc({
           preferences: atPreferencesService,
           ...(atPodMuteClient
@@ -4107,6 +4127,7 @@ async function main() {
           capabilityGate,
           uploadBlobMaxBytes: Number(process.env["AT_BLOB_UPLOAD_MAX_BYTES"]) || 100 * 1024 * 1024,
           ...(atPrivateStateXrpc ? { privateState: atPrivateStateXrpc } : {}),
+          ...(atPlcIdentityXrpc ? { plcIdentity: atPlcIdentityXrpc } : {}),
         });
         // Account and blob takedowns for this PDS; disabled without a token.
         registerAtAdminSubjectStatusRoutes(app, {

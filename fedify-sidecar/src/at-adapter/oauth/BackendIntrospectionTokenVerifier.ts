@@ -121,6 +121,7 @@ export class BackendIntrospectionTokenVerifier implements OAuthAccessTokenVerifi
       did: binding.atprotoDid,
       handle: binding.atprotoHandle,
       scope: scopeList.includes('transition:generic') ? 'app_password_restricted' : 'full',
+      oauthScopes: scopeList,
     };
 
     return { session };

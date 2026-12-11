@@ -53,6 +53,7 @@ npm exec -- vitest run \
   src/protocol-bridge/tests/ProtocolBridgeArticleLinkPreview.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeArticleUpdateRoundTrip.test.ts \
   src/at-adapter/blocks/tests/AtRemoteBlockChecker.test.ts \
+  src/at-adapter/identity/AtPlcIdentityXrpc.test.ts \
   src/utils/tests/textSanitize.test.ts \
   src/protocol-bridge/tests/OpenGraphSecurity.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeQuoteSafeBrowsingFlow.test.ts \
