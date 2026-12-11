@@ -400,3 +400,72 @@ describe("resolveOutboundWebhookBackpressureConfigFromEnv", () => {
     else process.env["OUTBOUND_WEBHOOK_MAX_QUEUE_DEPTH"] = previous;
   });
 });
+
+describe("shared inbox only when it saves requests", () => {
+  const bob = { inboxUrl: "https://inkwell.example/users/bob/inbox", sharedInboxUrl: "https://inkwell.example/inbox" };
+  const carol = { inboxUrl: "https://inkwell.example/users/carol/inbox", sharedInboxUrl: "https://inkwell.example/inbox" };
+  const dan = { inboxUrl: "https://mastodon.example/users/dan/inbox", sharedInboxUrl: "https://mastodon.example/inbox" };
+
+  it("sends a one-to-one activity (a Follow) to the recipient's own inbox", () => {
+    const result = normalizeAndDedupeOutboundTargets([bob], { maxTargetsPerRequest: 10, sharedInboxMinRecipients: 2 });
+    expect(result.targets).toEqual([
+      { inboxUrl: bob.inboxUrl, sharedInboxUrl: bob.sharedInboxUrl, deliveryUrl: bob.inboxUrl, targetDomain: "inkwell.example" },
+    ]);
+  });
+
+  it("uses a shared inbox once two recipients share it, and own inboxes elsewhere", () => {
+    const result = normalizeAndDedupeOutboundTargets([bob, carol, dan], { maxTargetsPerRequest: 10, sharedInboxMinRecipients: 2 });
+    expect(result.targets.map((t) => t.deliveryUrl)).toEqual(["https://inkwell.example/inbox", dan.inboxUrl]);
+    expect(result.duplicateTargetCount).toBe(1);
+  });
+
+  it("counts a recipient listed twice once", () => {
+    const result = normalizeAndDedupeOutboundTargets([bob, { ...bob }], { maxTargetsPerRequest: 10, sharedInboxMinRecipients: 2 });
+    expect(result.targets.map((t) => t.deliveryUrl)).toEqual([bob.inboxUrl]);
+  });
+
+  it("keeps a shared-inbox decision made upstream with the whole recipient set (Bob and Carol both still reached)", () => {
+    // The webhook boundary sees Bob and Carol, picks the shared inbox, and keeps one target for it.
+    const boundary = normalizeAndDedupeOutboundTargets([bob, carol], { maxTargetsPerRequest: 10, sharedInboxMinRecipients: 2 });
+    expect(boundary.targets.map((t) => t.deliveryUrl)).toEqual(["https://inkwell.example/inbox"]);
+    // The worker re-normalizes that durable snapshot, which now shows one recipient behind /inbox.
+    const worker = normalizeAndDedupeOutboundTargets(boundary.targets, {
+      maxTargetsPerRequest: 10,
+      sharedInboxMinRecipients: 2,
+      honorDecidedDeliveryUrl: true,
+    });
+    expect(worker.targets.map((t) => t.deliveryUrl)).toEqual(["https://inkwell.example/inbox"]);
+  });
+
+  it("keeps a personal-inbox decision too, and re-decides only targets without one", () => {
+    const worker = normalizeAndDedupeOutboundTargets(
+      [{ ...bob, deliveryUrl: bob.inboxUrl }, carol],
+      { maxTargetsPerRequest: 10, sharedInboxMinRecipients: 2, honorDecidedDeliveryUrl: true },
+    );
+    expect(worker.targets.map((t) => t.deliveryUrl)).toEqual([bob.inboxUrl, "https://inkwell.example/inbox"]);
+  });
+
+  it("ignores a recorded deliveryUrl that names neither of the target's inboxes", () => {
+    const worker = normalizeAndDedupeOutboundTargets(
+      [{ ...bob, deliveryUrl: "https://elsewhere.example/inbox" }],
+      { maxTargetsPerRequest: 10, sharedInboxMinRecipients: 2, honorDecidedDeliveryUrl: true },
+    );
+    expect(worker.targets).toEqual([
+      { inboxUrl: bob.inboxUrl, sharedInboxUrl: bob.sharedInboxUrl, deliveryUrl: bob.inboxUrl, targetDomain: "inkwell.example" },
+    ]);
+  });
+
+  it("never honours a raw target's deliveryUrl unless asked (raw ActivityPods targets)", () => {
+    const result = normalizeAndDedupeOutboundTargets(
+      [{ ...bob, deliveryUrl: bob.sharedInboxUrl }],
+      { maxTargetsPerRequest: 10, sharedInboxMinRecipients: 2 },
+    );
+    expect(result.targets[0]?.deliveryUrl).toBe(bob.inboxUrl);
+  });
+
+  it("keeps the old behaviour at 1 (and by default for other callers)", () => {
+    expect(normalizeAndDedupeOutboundTargets([bob], { maxTargetsPerRequest: 10, sharedInboxMinRecipients: 1 }).targets[0]?.deliveryUrl)
+      .toBe(bob.sharedInboxUrl);
+    expect(normalizeAndDedupeOutboundTargets([bob], { maxTargetsPerRequest: 10 }).targets[0]?.deliveryUrl).toBe(bob.sharedInboxUrl);
+  });
+});

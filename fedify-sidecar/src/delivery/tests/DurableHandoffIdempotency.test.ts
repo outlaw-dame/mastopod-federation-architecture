@@ -115,6 +115,9 @@ function intentWorkerConfig(): OutboxIntentWorkerConfig {
     concurrency: 1,
     outboundJobMaxAttempts: 10,
     activityPubOutboundDeliveryPolicy: DEFAULT_ACTIVITYPUB_OUTBOUND_DELIVERY_POLICY,
+    // These tests pin delivery to the advertised shared inbox even for one
+    // recipient; the default (shared only for 2+ recipients) has its own tests.
+    sharedInboxMinRecipients: 1,
   };
 }
 

@@ -71,6 +71,18 @@ jobs:
             compose_overlay: fedify-sidecar/interop/ap/docker-compose.castopod.yml
             actor_uri: https://castopod.test/@interop
             remote_version: Castopod 1.9.0@sha256:3ad8970f1decc9c9009502be3efedcf2f5d9fda5c7c9fd85a4408edc84a0bbb9
+          - target: bonfire
+            target_host: bonfire.test
+            activitypods_host: activitypods.test
+            compose_overlay: fedify-sidecar/interop/ap/docker-compose.bonfire.yml
+            actor_uri: https://bonfire.test/pub/actors/interop
+            remote_version: Bonfire Social 1.1.2@sha256:d78bf7143fb67399071f4773aae2ef804c9c0200eb60d085877990277d558006
+          - target: inkwell
+            target_host: inkwell.test
+            activitypods_host: activitypods.test
+            compose_overlay: fedify-sidecar/interop/ap/docker-compose.inkwell.yml
+            actor_uri: https://inkwell.test/users/interop
+            remote_version: Inkwell d9ce161c1e5632fc73bd1befbcda150061c8669a (api sha256:cc69ec6e89a269a49425f22eaf0beb8b803dc3eb8df398b0dada338a85d11be8, web sha256:88daba886d592b9725d2a1f3d1f0687547a6614de10e4c0f863579be17bda588)
     env:
       FEDERATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       ACTIVITYPODS_SHA: '5dbc74e66ae05dd9a78843b8d9c9f73bc4ee84d7'
@@ -83,6 +95,7 @@ jobs:
       FRIENDICA_OVERLAY: fedify-sidecar/interop/ap/docker-compose.friendica.yml
       CASTOPOD_OVERLAY: fedify-sidecar/interop/ap/docker-compose.castopod.yml
       BONFIRE_OVERLAY: fedify-sidecar/interop/ap/docker-compose.bonfire.yml
+      INKWELL_OVERLAY: fedify-sidecar/interop/ap/docker-compose.inkwell.yml
       TARGET: ${{ matrix.target }}
       TARGET_HOST: ${{ matrix.target_host }}
       ACTIVITYPODS_HOST: ${{ matrix.activitypods_host }}
@@ -105,6 +118,15 @@ jobs:
           ref: ${{ env.ACTIVITYPODS_SHA }}
           path: activitypods
           persist-credentials: false
+
+      # The pinned signing candidate predates ActivityPods master's switch to
+      # Mastodon's <actor>#main-key keyId (activity-pods branch
+      # claude/project-thread-vdlqpt). Apply the same change here so every
+      # server is proven against the key form Pods now publish; Bonfire only
+      # verifies that form. Drop this once the pin moves past that change.
+      - name: Apply ActivityPods main-key change to the pinned candidate
+        working-directory: activitypods
+        run: git apply --index --whitespace=nowarn "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/patches/activitypods-main-key.patch"
 
       - name: Checkout exact Pixelfed fixture source
         if: matrix.target == 'pixelfed'
@@ -148,7 +170,9 @@ jobs:
           bonfire_signing_salt="$(openssl rand -hex 32)"
           bonfire_encryption_salt="$(openssl rand -hex 32)"
           bonfire_release_cookie="$(openssl rand -hex 32)"
-          for value in "${activitypods_token}" "${sidecar_token}" "${password_verify_token}" "${pixelfed_db_password}" "${pixelfed_db_root_password}" "${pixelfed_app_key}" "${misskey_db_password}" "${misskey_setup_password}" "${misskey_user_password}" "${friendica_db_password}" "${friendica_db_root_password}" "${castopod_db_password}" "${castopod_db_root_password}" "${castopod_analytics_salt}" "${castopod_admin_password}" "${castopod_redis_password}" "${bonfire_db_password}" "${bonfire_secret_key_base}" "${bonfire_signing_salt}" "${bonfire_encryption_salt}" "${bonfire_release_cookie}"; do echo "::add-mask::${value}"; done
+          inkwell_db_password="$(openssl rand -hex 32)"
+          inkwell_secret_key_base="$(openssl rand -hex 64)"
+          for value in "${activitypods_token}" "${sidecar_token}" "${password_verify_token}" "${pixelfed_db_password}" "${pixelfed_db_root_password}" "${pixelfed_app_key}" "${misskey_db_password}" "${misskey_setup_password}" "${misskey_user_password}" "${friendica_db_password}" "${friendica_db_root_password}" "${castopod_db_password}" "${castopod_db_root_password}" "${castopod_analytics_salt}" "${castopod_admin_password}" "${castopod_redis_password}" "${bonfire_db_password}" "${bonfire_secret_key_base}" "${bonfire_signing_salt}" "${bonfire_encryption_salt}" "${bonfire_release_cookie}" "${inkwell_db_password}" "${inkwell_secret_key_base}"; do echo "::add-mask::${value}"; done
           {
             echo "ACTIVITYPODS_TOKEN=${activitypods_token}"
             echo "SIDECAR_TOKEN=${sidecar_token}"
@@ -171,6 +195,8 @@ jobs:
             echo "BONFIRE_SIGNING_SALT=${bonfire_signing_salt}"
             echo "BONFIRE_ENCRYPTION_SALT=${bonfire_encryption_salt}"
             echo "BONFIRE_RELEASE_COOKIE=${bonfire_release_cookie}"
+            echo "INKWELL_DB_PASSWORD=${inkwell_db_password}"
+            echo "INKWELL_SECRET_KEY_BASE=${inkwell_secret_key_base}"
           } >> "$GITHUB_ENV"
           printf '{"schema":"activitypods.activitypub.real-multi-run.v1","target":"%s","activityPodsSha":"%s","federationSha":"%s"}\n' \
             "${TARGET}" "${ACTIVITYPODS_SHA}" "${FEDERATION_SHA}" > "${EVIDENCE_DIR}/run-started.json"
@@ -279,6 +305,11 @@ jobs:
               AP_INTEROP_BONFIRE_USERNAME="${TARGET_USERNAME}" \
                 fedify-sidecar/interop/ap/scripts/bootstrap-bonfire-account.sh
               ;;
+            inkwell)
+              AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_INKWELL_OVERLAY="${INKWELL_OVERLAY}" \
+              AP_INTEROP_INKWELL_USERNAME="${TARGET_USERNAME}" \
+                fedify-sidecar/interop/ap/scripts/bootstrap-inkwell-account.sh
+              ;;
             *) exit 2 ;;
           esac
           docker compose -f "${COMPOSE_FILE}" -f "${REAL_OVERLAY}" --profile real-activitypods up -d ap-proof-router
@@ -287,7 +318,9 @@ jobs:
             | tee "${EVIDENCE_DIR}/proof-router-hosts.json"
           readiness_uri="${TARGET_ACTOR_URI}"
           readiness_accept='application/activity+json'
-          if [[ "${TARGET}" == gotosocial || "${TARGET}" == misskey ]]; then
+          if [[ "${TARGET}" == gotosocial || "${TARGET}" == misskey || "${TARGET}" == bonfire ]]; then
+            # Bonfire 1.1.2 ships with reject_unsigned on (authorized fetch) and
+            # answered every unsigned actor GET with 401 on the hosted runner.
             # GoToSocial deliberately requires an HTTP signature on actor GETs.
             # Misskey 2026.7.0 returns a persistent 403 to every unauthenticated,
             # content-negotiated GET of /@<user> observed on this pinned image
@@ -366,6 +399,15 @@ jobs:
           AP_INTEROP_COMPOSE_OVERLAY="${TARGET_COMPOSE_OVERLAY}" \
             sh "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/scripts/assert-real-follow-accepted.sh" "${TARGET}" "${actor_uri}" "${TARGET_USERNAME}" \
             | tee "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-acceptance.json"
+          # Other servers must see the Pod's key at <actor>#main-key, the keyId it signs with.
+          sender="$(node -p "JSON.parse(require('fs').readFileSync('${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-origin.json','utf8')).senderUsername")"
+          curl -fsS -H 'Accept: application/activity+json' "http://127.0.0.1:3000/${sender}" > "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/actor-document.json"
+          ACTOR_URI="${actor_uri}" ACTOR_DOC="${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/actor-document.json" node - <<'NODE'
+          const doc = JSON.parse(require('fs').readFileSync(process.env.ACTOR_DOC, 'utf8'));
+          const key = doc.publicKey;
+          console.log(JSON.stringify({ id: doc.id, type: doc.type, publicKey: key && typeof key === 'object' ? { ...key, publicKeyPem: typeof key.publicKeyPem } : key }));
+          if (!key || key.id !== `${process.env.ACTOR_URI}#main-key`) throw new Error('actor document does not present its key at <actor>#main-key');
+          NODE
 
       - name: Stop native ActivityPods
         shell: bash
@@ -592,6 +634,7 @@ jobs:
               echo "::endgroup::"
               ;;
             bonfire) docker compose -f "${COMPOSE_FILE}" -f "${BONFIRE_OVERLAY}" logs --no-color bonfire-app 2>/dev/null || true ;;
+            inkwell) docker compose -f "${COMPOSE_FILE}" -f "${INKWELL_OVERLAY}" logs --no-color inkwell-api inkwell-web 2>/dev/null || true ;;
           esac
 
       - name: Stop isolated fixture
@@ -618,6 +661,9 @@ jobs:
           fi
           if [[ "${TARGET}" == bonfire ]]; then
             docker compose -f "${COMPOSE_FILE}" -f "${BONFIRE_OVERLAY}" down -v || true
+          fi
+          if [[ "${TARGET}" == inkwell ]]; then
+            docker compose -f "${COMPOSE_FILE}" -f "${INKWELL_OVERLAY}" down -v || true
           fi
           docker compose -f "${COMPOSE_FILE}" --profile mastodon --profile akkoma down -v || true
           cd activitypods/pod-provider

@@ -1,0 +1,70 @@
+# Inkwell (https://github.com/stantondev/inkwell, AGPL-3.0), pinned to the
+# images its CI published for commit d9ce161c1e5632fc73bd1befbcda150061c8669a
+# and run the way its own docker-compose.selfhosted.yml runs it: Postgres, the
+# Phoenix API, and the Next.js web app that serves every federation path.
+# Caddy (the proof router) terminates TLS for inkwell.test and keeps the Host
+# header, which Inkwell's signatures depend on.
+services:
+  inkwell-db:
+    image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
+    environment:
+      POSTGRES_USER: inkwell
+      POSTGRES_PASSWORD: ${INKWELL_DB_PASSWORD:?INKWELL_DB_PASSWORD is required}
+      POSTGRES_DB: inkwell
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U inkwell -d inkwell"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - ap_interop_inkwell_db:/var/lib/postgresql/data
+    networks:
+      - ap-interop
+
+  inkwell-api:
+    image: ghcr.io/stantondev/inkwell-api:d9ce161c1e5632fc73bd1befbcda150061c8669a@sha256:cc69ec6e89a269a49425f22eaf0beb8b803dc3eb8df398b0dada338a85d11be8
+    depends_on:
+      inkwell-db:
+        condition: service_healthy
+    environment:
+      SITE_URL: https://inkwell.test
+      INSTANCE_NAME: Inkwell Interop
+      CONTACT_EMAIL: interop-admin@inkwell.test
+      INKWELL_SELF_HOSTED: "true"
+      DATABASE_URL: ecto://inkwell:${INKWELL_DB_PASSWORD:?INKWELL_DB_PASSWORD is required}@inkwell-db/inkwell
+      SECRET_KEY_BASE: ${INKWELL_SECRET_KEY_BASE:?INKWELL_SECRET_KEY_BASE is required}
+      PORT: "4000"
+      ADMIN_EMAILS: interop-admin@inkwell.test
+      HOSTNAME: inkwell.test
+    volumes:
+      # Inkwell's Erlang HTTP client trusts the OS CA bundle. This one is the
+      # image's own bundle plus the ephemeral harness CA (written by
+      # bootstrap-inkwell-account.sh), so certificate checks stay on.
+      - ./runtime/inkwell-ca-bundle.crt:/etc/ssl/certs/ca-certificates.crt:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -o /dev/null http://127.0.0.1:4000/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
+    networks:
+      - ap-interop
+
+  inkwell-web:
+    image: ghcr.io/stantondev/inkwell-web:d9ce161c1e5632fc73bd1befbcda150061c8669a@sha256:88daba886d592b9725d2a1f3d1f0687547a6614de10e4c0f863579be17bda588
+    depends_on:
+      inkwell-api:
+        condition: service_healthy
+    environment:
+      SITE_URL: https://inkwell.test
+      INSTANCE_NAME: Inkwell Interop
+      CONTACT_EMAIL: interop-admin@inkwell.test
+      INKWELL_SELF_HOSTED: "true"
+      API_URL: http://inkwell-api:4000
+      PORT: "3000"
+      HOSTNAME: 0.0.0.0
+    networks:
+      - ap-interop
+
+volumes:
+  ap_interop_inkwell_db:

@@ -195,18 +195,26 @@ describe("real federation fixture bootstrap contracts", () => {
     expect(script).not.toMatch(/EMAIL=.*@(example\.(?:com|net|org)|localhost)/);
   });
 
-  it("migrates Bonfire with its documented release task before app startup", () => {
+  it("lets Bonfire migrate on first start, as its 1.1.2 guide says, and waits for the schema", () => {
     const script = readFileSync(
       resolve(process.cwd(), "interop/ap/scripts/bootstrap-bonfire-account.sh"),
       "utf8",
     );
-    const migrateIndex = script.indexOf(
-      "compose run --rm bonfire-app bin/bonfire eval 'Bonfire.Common.Repo.migrate()'",
-    );
+    // A separate migrate eval before start fails on 1.1.2 (CREATE INDEX
+    // CONCURRENTLY inside a transaction).
+    expect(script).not.toContain("compose run --rm bonfire-app bin/bonfire eval 'Bonfire.Common.Repo.migrate()'");
     const startIndex = script.indexOf("compose up -d bonfire-app");
-
-    expect(migrateIndex).toBeGreaterThan(-1);
-    expect(startIndex).toBeGreaterThan(migrateIndex);
+    const schemaProbeIndex = script.indexOf("AP_INTEROP_SCHEMA_READY");
+    expect(startIndex).toBeGreaterThan(-1);
+    expect(schemaProbeIndex).toBeGreaterThan(startIndex);
+    // Sign-up needs the boundary circles from later migrations; the endpoint
+    // starts only after the auto-migrator, so the probe waits for it.
+    expect(script).toContain("is_pid(Process.whereis(Bonfire.Web.Endpoint))");
+    // Prod config ships with federation off; the fixture turns the instance setting on and checks it.
+    expect(script).toContain("Bonfire.Federate.ActivityPub.set_federating(:instance, true)");
+    expect(script).toContain("ActivityPub.Config.federating?() == true");
+    // Mint verifies with the OTP trust store, not certifi, so the harness CA goes there too.
+    expect(script).toContain(":public_key.cacerts_load()");
   });
 
   it("resolves CI compose overlays from the repository workspace before querying persistence", () => {

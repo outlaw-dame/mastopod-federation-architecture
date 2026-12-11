@@ -44,12 +44,12 @@ if [ -n "${COMPOSE_OVERLAY}" ]; then
 fi
 
 if [ -z "${TARGET}" ] || [ -z "${ACTOR_URI}" ]; then
-  echo "usage: assert-real-follow-accepted.sh <mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|friendica|castopod> <actor-uri> [local-username]" >&2
+  echo "usage: assert-real-follow-accepted.sh <mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|friendica|castopod|inkwell> <actor-uri> [local-username]" >&2
   exit 2
 fi
 
 case "${TARGET}" in
-  mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|friendica|castopod) ;;
+  mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|friendica|castopod|inkwell) ;;
   *) fail "unsupported target '${TARGET}'" ;;
 esac
 case "${EXPECTED_COUNT}:${ATTEMPTS}:${DELAY_SECONDS}" in
@@ -105,9 +105,12 @@ query_count() {
         "MYSQL_PWD=\"\$MYSQL_PASSWORD\" mysql --batch --skip-column-names -u pixelfed pixelfed -e \"select count(*) from followers f join profiles follower on follower.id=f.profile_id join profiles target on target.id=f.following_id where follower.remote_url='${actor_sql}' and target.username='${username_sql}' and target.domain is null;\""
       ;;
     bonfire)
-      output=$(compose exec -T -e AP_INTEROP_ACTOR_URI="${ACTOR_URI}" -e AP_INTEROP_TARGET_USERNAME="${LOCAL_USERNAME}" \
-        bonfire-app bin/bonfire rpc \
-        'with {:ok, follower} <- Bonfire.Federate.ActivityPub.AdapterUtils.get_or_fetch_character_by_ap_id(System.fetch_env!("AP_INTEROP_ACTOR_URI")), {:ok, target} <- Bonfire.Me.Users.by_username(System.fetch_env!("AP_INTEROP_TARGET_USERNAME")) do IO.puts(if Bonfire.Social.Graph.Follows.following?(follower, target), do: "1", else: "0") else _ -> IO.puts("0") end')
+      # `rpc` runs inside the running node, which can't see variables passed
+      # to `exec`: the values go in as base64 literals instead.
+      actor_b64=$(printf '%s' "${ACTOR_URI}" | base64 | tr -d '\n')
+      username_b64=$(printf '%s' "${LOCAL_USERNAME}" | base64 | tr -d '\n')
+      output=$(compose exec -T bonfire-app bin/bonfire rpc \
+        "with {:ok, follower} <- Bonfire.Federate.ActivityPub.AdapterUtils.get_or_fetch_character_by_ap_id(Base.decode64!(\"${actor_b64}\")), {:ok, target} <- Bonfire.Me.Users.by_username(Base.decode64!(\"${username_b64}\")) do IO.puts(if Bonfire.Social.Graph.Follows.following?(follower, target), do: \"1\", else: \"0\") else _ -> IO.puts(\"0\") end")
       value=$(printf '%s\n' "${output}" | awk '/^[01]$/{value=$0} END{print value}')
       [ -n "${value}" ] || return 1
       printf '%s\n' "${value}"
@@ -120,6 +123,10 @@ query_count() {
       compose exec -T friendica-db /bin/sh -lc \
         "MYSQL_PWD=\"\$MARIADB_PASSWORD\" mariadb --batch --skip-column-names -u friendica friendica -e \"select count(*) from contact c join user u on u.uid=c.uid where c.url='${actor_sql}' and u.nickname='${username_sql}' and c.rel in (1,3) and c.pending=0 and c.deleted=0;\""
       ;;
+    inkwell)
+      compose exec -T inkwell-db /bin/sh -lc \
+        "psql -U inkwell -d inkwell -v ON_ERROR_STOP=1 -tAc \"select count(*) from relationships r join remote_actors follower on follower.id=r.remote_actor_id join users target on target.id=r.following_id where follower.ap_id='${actor_sql}' and target.username='${username_sql}' and r.status='accepted';\""
+      ;;
     castopod)
       compose exec -T castopod-db /bin/sh -lc \
         "MYSQL_PWD=\"\$MARIADB_PASSWORD\" mariadb --batch --skip-column-names -u castopod castopod -e \"select count(*) from cp_fediverse_follows f join cp_fediverse_actors follower on follower.id=f.actor_id join cp_fediverse_actors target on target.id=f.target_actor_id where follower.uri='${actor_sql}' and target.username='${username_sql}' and target.domain='castopod.test';\""
@@ -131,7 +138,7 @@ pixelfed_diagnostics() {
   echo "Pixelfed fail-closed persistence diagnostics:" >&2
   compose exec -T pixelfed-db /bin/sh -lc \
     "MYSQL_PWD=\"\$MYSQL_PASSWORD\" mysql --batch --skip-column-names -u pixelfed pixelfed -e \"
-      select concat('remote_profile_count=', count(*), ',key_id_matches=', coalesce(sum(key_id=concat(remote_url, '/keys/main')),0), ',public_key_count=', coalesce(sum(public_key is not null),0)) from profiles where remote_url='${actor_sql}';
+      select concat('remote_profile_count=', count(*), ',key_id_matches=', coalesce(sum(key_id=concat(remote_url, '#main-key')),0), ',public_key_count=', coalesce(sum(public_key is not null),0)) from profiles where remote_url='${actor_sql}';
       select concat('local_target_count=', count(*), ',private_count=', coalesce(sum(is_private=1),0)) from profiles where username='${username_sql}' and domain is null;
       select concat('follow_request_count=', count(*)) from follow_requests fr join profiles follower on follower.id=fr.follower_id join profiles target on target.id=fr.following_id where follower.remote_url='${actor_sql}' and target.username='${username_sql}' and target.domain is null;
       select concat('failed_job_count=', count(*)) from failed_jobs;\"" >&2 || echo "Pixelfed database diagnostics unavailable" >&2
@@ -228,6 +235,9 @@ case "${TARGET}" in
     ;;
   castopod)
     compose logs --no-color castopod-app >&2 || true
+    ;;
+  inkwell)
+    compose logs --no-color inkwell-api inkwell-web >&2 || true
     ;;
 esac
 exit 1

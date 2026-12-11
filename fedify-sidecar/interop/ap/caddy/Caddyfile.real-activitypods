@@ -48,6 +48,12 @@ https://castopod.test {
   reverse_proxy castopod-app:8000
 }
 
+# Inkwell's web app serves every federation path and proxies it to the API.
+https://inkwell.test {
+  tls /certs/inkwell.test.crt /certs/inkwell.test.key
+  reverse_proxy inkwell-web:3000
+}
+
 # Canonical public ActivityPods actor/key surface for the live federation proof.
 # The backend remains a host process so the exact PR checkout is exercised;
 # Caddy supplies the local trusted TLS name that remote implementations can
