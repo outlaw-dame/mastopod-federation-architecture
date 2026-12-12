@@ -1,0 +1,21 @@
+name: TMP WAFRN source probe
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/tmp-wafrn-source-probe.yml'
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Print WAFRN Accept handling
+        run: |
+          set -eu
+          img=codeberg.org/wafrn/wafrn-backend:main@sha256:696c14a03c891afca465e9a7801fa7c5bb89b3a588f49f0c126d60b03793d7e4
+          docker pull -q "$img"
+          docker run --rm --entrypoint /bin/sh "$img" -c '
+            cd /app/packages/backend
+            grep -rlnE "Accept" activitypub queueProcessors --include=*.ts | grep -v spec | head
+            for f in $(grep -rlE "case .Accept.|AcceptActivity|acceptActivity" activitypub queueProcessors --include=*.ts | grep -v spec | head -4); do echo "=== $f"; cat "$f"; done
+          '
