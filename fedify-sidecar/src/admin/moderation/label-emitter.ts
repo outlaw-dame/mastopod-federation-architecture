@@ -1,6 +1,7 @@
 import type { AtLabel, AtLabelEmitter, ModerationBridgeStore } from "./types.js";
 import { createECDH, createPrivateKey, createSign, KeyObject } from "node:crypto";
 import * as dagCbor from "@ipld/dag-cbor";
+import { K256_ORDER, toCanonicalLabelObject } from "./label-signature.js";
 
 type NodeJsonWebKey = import("node:crypto").JsonWebKey;
 
@@ -14,17 +15,6 @@ type NodeJsonWebKey = import("node:crypto").JsonWebKey;
 //   SHA-256, serialized as IEEE P1363 64-byte signatures (r || s), matching
 //   AT Protocol expectations for byte signatures.
 // ---------------------------------------------------------------------------
-
-function toCanonicalLabelObject(label: Omit<AtLabel, "sig">): Record<string, unknown> {
-  if (label.ver !== 1) throw new Error("Label signature requires protocol version 1");
-  const sortedKeys: (keyof typeof label)[] = ["ver", "src", "uri", "cid", "val", "neg", "cts", "exp"];
-  const out: Record<string, unknown> = {};
-  for (const key of sortedKeys) {
-    const value = label[key];
-    if (value !== undefined) out[key as string] = value;
-  }
-  return out;
-}
 
 function normalizePrivateKeyHex(raw: string): Buffer {
   const cleaned = raw.trim().replace(/^0x/i, "");
@@ -71,7 +61,6 @@ function createSecp256k1KeyObject(privateKeyHex: string): KeyObject {
 // The native OpenSSL ECDSA signer may emit a high-S signature. ATProto's
 // compact k256 signatures require the canonical low-S form. Normalize only
 // the S scalar of the native signature, never rehash or mutate signed fields.
-const K256_ORDER = BigInt("0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141");
 function canonicalCompactSignature(signature: Buffer): Uint8Array {
   if (signature.length !== 64) throw new Error("Invalid native label signature length");
   const r = BigInt("0x" + signature.subarray(0,32).toString("hex"));

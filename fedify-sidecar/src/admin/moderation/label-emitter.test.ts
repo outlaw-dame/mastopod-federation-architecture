@@ -1,4 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { generateKeyPairSync } from "node:crypto";
+import { decodeFirst } from "cborg";
+import { encodeVerifiedLabelFrame } from "./label-stream-frame.js";
 import { Secp256k1Keypair, verifySignature } from "@atproto/crypto";
 import * as dagCbor from "@ipld/dag-cbor";
 import { createAtLabelEmitter } from "./label-emitter.js";
@@ -44,5 +47,35 @@ describe("native versioned label signatures",()=>{
     }
     expect((await store.listAtLabels()).labels).toHaveLength(1);
     expect(()=>createAtLabelEmitter(store,{labelerDid,signingKeyHex:"00".repeat(32),now})).toThrow();
+  });
+});
+
+describe("verified binary label stream frame",()=>{
+  it("encodes two concatenated DAG-CBOR maps and refuses unauthorized or corrupted evidence",async()=>{
+    const {privateKey,publicKey}=generateKeyPairSync("ec",{namedCurve:"secp256k1"});
+    const d=privateKey.export({format:"jwk"}).d!;
+    const emitter=createAtLabelEmitter(new InMemoryModerationBridgeStore(),{
+      labelerDid,signingKeyHex:Buffer.from(d,"base64url").toString("hex"),now});
+    const row=await emitter.negate(uri,"spam");
+    const authority={did:labelerDid,key:publicKey};
+    const frame=encodeVerifiedLabelFrame(42,row,authority);
+    const [header,rest]=decodeFirst(frame);
+    const [body,trailing]=decodeFirst(rest);
+    expect(header).toEqual({op:1,t:"#labels"});
+    expect(trailing.length).toBe(0);
+    expect(body).toEqual({seq:42,labels:[row]});
+    const stored=Buffer.from(row.sig as Uint8Array);
+    for(const sig of [stored.toString("base64"),stored.toString("base64url")]){
+      expect(encodeVerifiedLabelFrame(42,{...row,sig},authority)).toEqual(frame);
+    }
+    expect(()=>encodeVerifiedLabelFrame(42,{...row,val:"changed"},authority)).toThrow("Unverified");
+    expect(()=>encodeVerifiedLabelFrame(42,{...row,src:"did:plc:other"},authority)).toThrow();
+    expect(()=>encodeVerifiedLabelFrame(42,{...row,sig:undefined},authority)).toThrow();
+    expect(()=>encodeVerifiedLabelFrame(42,row,{...authority,key:generateKeyPairSync("ec",{namedCurve:"secp256k1"}).publicKey})).toThrow("Unverified");
+    const high=Buffer.from(stored);
+    const s=BigInt("0x"+high.subarray(32).toString("hex"));
+    Buffer.from((order-s).toString(16).padStart(64,"0"),"hex").copy(high,32);
+    expect(()=>encodeVerifiedLabelFrame(42,{...row,sig:high},authority)).toThrow("Noncanonical");
+    for(const seq of [0,-1,1.5,Number.MAX_SAFE_INTEGER+1])expect(()=>encodeVerifiedLabelFrame(seq,row,authority)).toThrow();
   });
 });
