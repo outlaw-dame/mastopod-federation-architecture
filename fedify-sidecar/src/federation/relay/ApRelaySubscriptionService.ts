@@ -147,10 +147,15 @@ const ACCEPTED_TARGETS_CACHE_MS = 30_000;
 export const DEFAULT_RELAY_ACTOR_URLS: readonly string[] = [
   "mastodon.social", "mastodon.online", "flipboard.social", "cosocial.ca",
   "web.brid.gy", "sigmoid.social", "twit.social", "blacktwitter.io",
-  "social.coop", "mstdn.games", "werd.social", "Beige.party", "glammr.us",
+  "social.coop", "mstdn.games", "werd.social", "beige.party", "glammr.us",
   "dmv.community", "mastodon.mit.edu", "c.im", "channel.org",
   "dair-community.social", "macaw.social", "ursal.zone", "geekdom.social",
   "blorbo.social", "sunny.garden",
+  // Added Dec 12, 2026.
+  "inkwell.social", "pixelfed.social", "social.vivaldi.net", "fedizen.net",
+  "mastodon.world", "app.wafrn.net", "texasobserver.social", "expressional.social",
+  "social.lol", "mstdn.social", "iosdev.space", "mastodon.gamedev.place",
+  "indieweb.social", "masto.art", "catodon.rocks", "ani.work", "masto.ai",
 ].map((host) => `https://relay.fedi.buzz/instance/${host}`);
 
 const REDIS_KEY_PREFIX = "ap:relay:state:";
