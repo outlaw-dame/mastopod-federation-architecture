@@ -56,6 +56,7 @@ import { SpamEvaluator } from "./mrf/SpamEvaluator.js";
 import { registerSpamDomainAdminRoutes } from "./admin/spam/fastify-routes.js";
 import { registerKeywordRulesAdminRoutes } from "./admin/spam/keyword-rules-routes.js";
 import { prewarmEmbeddingModel } from "./mrf/embedding/EmbeddingModel.js";
+import { ShutdownState, installShutdownAdmission, type ShutdownReason } from "./ops/ShutdownState.js";
 import { RemoteSharedInboxCache } from "./delivery/RemoteSharedInboxCache.js";
 import {
   createOutboxIntentWorker,
@@ -817,7 +818,7 @@ let unifiedFeedBridge: UnifiedFeedBridge | null = null;
 let fep3ab2Runtime: Fep3ab2Runtime | null = null;
 let entrywayPostgres: Awaited<ReturnType<typeof openEntrywayPostgres>> | null = null;
 let entrywayRecoveryWorker: EntrywayRecoveryWorker | null = null;
-let isShuttingDown = false;
+const shutdownState = new ShutdownState();
 const startupState: StartupState = {
   mode: config.startupMode,
   phase: "starting",
@@ -874,6 +875,7 @@ async function runStartupTasks(tasks: StartupTask[]): Promise<void> {
 }
 
 function markStartupReady(): void {
+  if (shutdownState.active) return;
   startupState.phase = "ready";
   startupState.readyAtMs = Date.now();
   startupState.currentStep = null;
@@ -1903,6 +1905,8 @@ async function main() {
       const locale = resolveLocale(request.headers["accept-language"]);
       applyLocaleHeaders(reply, locale);
     });
+
+    installShutdownAdmission(app, shutdownState);
 
     // Raw body parser for signature verification
     app.addContentTypeParser(
@@ -4558,13 +4562,12 @@ async function main() {
 /**
  * Graceful shutdown handler
  */
-async function shutdown(signal: string): Promise<void> {
-  if (isShuttingDown) {
+async function shutdown(signal: ShutdownReason): Promise<void> {
+  if (!shutdownState.begin(signal)) {
     logger.warn("Shutdown already in progress");
     return;
   }
 
-  isShuttingDown = true;
   logger.info(`Received ${signal}, starting graceful shutdown...`);
 
   const shutdownTimeout = setTimeout(() => {
@@ -4736,7 +4739,7 @@ async function shutdown(signal: string): Promise<void> {
 
     clearTimeout(shutdownTimeout);
     logger.info("Graceful shutdown completed");
-    process.exit(0);
+    process.exit(shutdownState.exitCode);
   } catch (error: any) {
     logger.error("Error during shutdown", { error: error.message });
     clearTimeout(shutdownTimeout);

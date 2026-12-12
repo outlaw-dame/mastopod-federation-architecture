@@ -73,8 +73,8 @@
     "@xenova/transformers": "^2.17.2",
     "cborg": "^4.5.8",
     "fast-json-stable-stringify": "^2.1.0",
-    "fastify": "^5.8.4",
-    "hono": "^4.12.12",
+    "fastify": "5.12.2",
+    "hono": "4.12.25",
     "ioredis": "^5.3.2",
     "jose": "^5.10.0",
     "kafkajs": "^2.2.4",
@@ -89,7 +89,7 @@
     "redis": "^5.11.0",
     "ulid": "^2.3.0",
     "undici": "^6.6.2",
-    "ws": "^8.20.0",
+    "ws": "8.23.0",
     "zod": "^3.22.4"
   },
   "devDependencies": {
@@ -124,7 +124,10 @@
     "minimatch@10.2.4": {
       "brace-expansion": "^5.0.5"
     },
-    "picomatch": "^4.0.4"
+    "picomatch": "^4.0.4",
+    "onnx-proto": {
+      "protobufjs": "6.11.6"
+    }
   },
   "keywords": [
     "activitypub",

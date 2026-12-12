@@ -99,11 +99,6 @@ jobs:
           [ -n "${SERVICE_SIDECAR}" ] || missing+=(var:RAILWAY_SERVICE_FEDIFY_SIDECAR)
           [ -n "${SIDECAR_BASE_URL}" ] || missing+=(var:SIDECAR_BASE_URL)
           if [ "${#missing[@]}" -gt 0 ]; then
-            if [ "${TARGET}" = staging ]; then
-              echo "::notice::Staging is not configured yet (${missing[*]}); images were built, nothing was deployed. See deploy/railway/README.md"
-              echo "configured=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
             echo "::error::${TARGET} is enabled but not configured: ${missing[*]}"
             exit 1
           fi
@@ -131,6 +126,12 @@ jobs:
         env:
           MEDIA_IMAGE: ${{ inputs.media_pipeline_image }}
           SIDECAR_IMAGE: ${{ inputs.sidecar_image }}
+
+      - name: Verify media runtime commands before any mutation
+        if: steps.cfg.outputs.configured == 'true'
+        run: node deploy/railway/media-runtime-preflight.mjs "${RUNNER_TEMP}/plan.json"
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
 
       - name: Create missing shared secrets
         if: steps.cfg.outputs.configured == 'true'

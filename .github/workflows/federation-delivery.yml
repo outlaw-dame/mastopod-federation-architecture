@@ -6,8 +6,8 @@ name: Federation delivery
 # only after someone approves the `production` environment in GitHub.
 #
 # Setup (variables, secrets, environments): deploy/railway/README.md
-# Until the `staging` environment is configured, the deploy steps are skipped
-# with a notice; the images are still built and published.
+# Missing configuration fails a requested deploy. Use the manual publish-only
+# option to publish candidates without requesting a Railway deployment.
 
 on:
   push:
@@ -43,11 +43,52 @@ on:
         description: 'Branch of this repository to put on staging (production only ever takes master)'
         required: false
         default: ''
+      publish_only:
+        description: 'Build and publish immutable candidates without deploying'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  resolve-patched-node-base:
+    name: Verify patched Node 22 immutable base candidates (read-only)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Resolve exact registry digest and verify amd64 runtime
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/node-base-evidence"
+          # Full glibc builder for the distroless final image; Alpine for media.
+          # Candidate evidence only. Do not substitute a floating tag into a Dockerfile.
+          for variant in trixie alpine; do
+            ref="docker.io/library/node:22.24.0-${variant}"
+            descriptor="$(docker buildx imagetools inspect "$ref")"
+            printf '%s\n' "$descriptor" > "$RUNNER_TEMP/node-base-evidence/${variant}-manifest.txt"
+            digest="$(printf '%s\n' "$descriptor" | awk '/^Digest:/ {print $2; exit}')"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            pinned="docker.io/library/node@$digest"
+            docker pull --platform linux/amd64 "$pinned"
+            version="$(docker run --rm --platform linux/amd64 --network none --entrypoint node "$pinned" -p 'process.versions.node')"
+            test "$version" = 22.24.0
+            docker run --rm --platform linux/amd64 --network none --entrypoint cat "$pinned" /etc/os-release > "$RUNNER_TEMP/node-base-evidence/${variant}-os.txt"
+            printf '%s %s %s\n' "$ref" "$pinned" "$version" | tee "$RUNNER_TEMP/node-base-evidence/${variant}-digest.txt"
+          done
+      - name: Upload verified immutable base candidates
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-22.24.0-base-evidence
+          path: ${{ runner.temp }}/node-base-evidence
+          if-no-files-found: error
+          retention-days: 30
+
   deploy-tooling:
     name: Deploy tooling tests
     runs-on: ubuntu-latest
@@ -63,8 +104,168 @@ jobs:
           node-version: 22
       - run: node --test deploy/railway/*.test.mjs
 
+  build-pr:
+    name: Build and inspect candidate images (read-only PR)
+    if: github.event_name == 'pull_request'
+    needs: deploy-tooling
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build Fedify candidate
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: fedify-sidecar
+          file: fedify-sidecar/Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: fedify-candidate:proof
+          provenance: false
+          cache-from: type=gha,scope=fedify-sidecar
+      - name: Build media candidate
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: media-pipeline-sidecar
+          file: media-pipeline-sidecar/Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: media-candidate:proof
+          provenance: false
+          cache-from: type=gha,scope=media-pipeline
+      - name: Inspect actual runtime, encoder and healthcheck behavior
+        run: |
+          set -euo pipefail
+          for image in fedify-candidate:proof media-candidate:proof; do
+            docker run --rm --network none --entrypoint node "$image" -e 'if (process.versions.node !== "22.24.0") process.exit(1); console.log(process.versions.node)'
+          done
+          docker run --rm --network none --entrypoint ffmpeg media-candidate:proof -hide_banner -encoders > "$RUNNER_TEMP/media-encoders.txt"
+          grep -E ' libsvtav1 ' "$RUNNER_TEMP/media-encoders.txt"
+          grep -E ' libopus ' "$RUNNER_TEMP/media-encoders.txt"
+          # Verify the actual application's resolver and both system tools,
+          # not just a shell command that could choose a different binary.
+          docker run --rm --network none --entrypoint node media-candidate:proof --import tsx --input-type=module -e 'import {existsSync} from "node:fs"; import {getFfmpegPath,getFfprobePath,assertVideoToolingReady} from "./src/utils/videoTooling.ts"; if(getFfmpegPath()!=="/usr/bin/ffmpeg" || getFfprobePath()!=="/usr/bin/ffprobe" || existsSync("/app/node_modules/ffmpeg-static/ffmpeg") || existsSync("/app/node_modules/ffprobe-static/bin")) throw Error("unexpected media executable provenance"); await assertVideoToolingReady()'
+          docker image inspect --format '{{.Size}}' media-candidate:proof
+          docker run --rm --network none --entrypoint node media-candidate:proof -e 'const fs=require("node:fs"); for(const p of ["/usr/local/lib/node_modules/npm","/usr/local/bin/npm","/usr/local/bin/npx","/usr/local/bin/yarn"]) if(fs.existsSync(p)) throw Error("unexpected media runtime tool: "+p); for(const p of ["src/server/queueIngress.ts","src/workers/allWorkers.ts"]) if(!fs.statSync(p).isFile()) throw Error("missing entrypoint: "+p)'
+          # The sidecar runs directly with Node, including the Railway topic
+          # bootstrap; do not ship npm's vulnerable, unused dependency tree.
+          docker run --rm --network none --entrypoint node fedify-candidate:proof -e 'const fs=require("node:fs"); if(process.getuid()===0 || ["/usr/local/lib/node_modules/npm","/usr/local/bin/npm","/usr/local/bin/npx","/usr/local/bin/yarn","/opt/yarn-v1.22.22"].some(p=>fs.existsSync(p))) throw Error("unexpected runtime toolchain or root user"); for(const p of ["dist/index.js","dist/ops/bootstrap-redpanda-topics.js"]) if(!fs.statSync(p).isFile()) throw Error("missing entrypoint: "+p)'
+          docker run --rm --network none --entrypoint node fedify-candidate:proof --input-type=module -e 'await import("fastify"); await import("hono"); await import("ws"); await import("@fedify/fedify"); await import("sharp")'
+          # Prove codegen removal does not remove the actual protobuf/ONNX runtime.
+          docker run --rm --network none --entrypoint node fedify-candidate:proof -e 'const assert=require("node:assert/strict"),fs=require("node:fs");for(const p of ["node_modules/protobufjs/cli","node_modules/.bin/pbjs","node_modules/.bin/pbts"])assert.equal(fs.existsSync(p),false,p);const pb=require("protobufjs");const T=pb.Root.fromJSON({nested:{Probe:{fields:{value:{type:"string",id:1}}}}}).lookupType("Probe");assert.equal(T.decode(T.encode({value:"papel"}).finish()).value,"papel");const {onnx}=require("onnx-proto");const bytes=onnx.ModelProto.encode({irVersion:8,producerName:"papel-proof"}).finish();assert.equal(onnx.ModelProto.decode(bytes).producerName,"papel-proof")'
+          docker run --rm --network none --entrypoint node -v "$GITHUB_WORKSPACE/fedify-sidecar/scripts/proof-native-onnx.cjs:/app/proof-native-onnx.cjs:ro" fedify-candidate:proof /app/proof-native-onnx.cjs
+          docker run --rm --network none --entrypoint node fedify-candidate:proof -e 'const fs=require("node:fs");for(const p of ["/bin/sh","/bin/bash","/usr/bin/apt","/usr/local/bin/corepack"])if(fs.existsSync(p))throw Error("unexpected tooling "+p)'
+          # Exercise the exact image HEALTHCHECK on a deliberately nondefault
+          # port with a local listener, without starting federation or egress.
+          mapfile -t health < <(docker image inspect --format '{{range .Config.Healthcheck.Test}}{{println .}}{{end}}' fedify-candidate:proof | sed '/^$/d')
+          test "${health[0]}" = CMD
+          cid="$(docker run -d --network none -e PORT=18080 --entrypoint node fedify-candidate:proof -e 'require("node:http").createServer((req,res)=>{res.statusCode=req.url==="/health"?200:404;res.end()}).listen(Number(process.env.PORT),"127.0.0.1")')"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          passed=false
+          for attempt in 1 2 3 4 5; do
+            if docker exec "$cid" "${health[@]:1}"; then passed=true; break; fi
+            sleep "$attempt"
+          done
+          test "$passed" = true
+          # The default port is not a successful substitute for the configured port.
+          if docker exec -e PORT=3001 "$cid" "${health[@]:1}"; then exit 1; fi
+
+      - name: Real compiled sidecar startup, topic bootstrap and restart with isolated services
+        run: |
+          set -euo pipefail
+          base="$GITHUB_WORKSPACE/fedify-sidecar/interop/ap/docker-compose.ap-interop.yml"
+          override="$RUNNER_TEMP/runtime-compose.yml"
+          cat > "$override" <<'YAML'
+          services:
+            fedify-sidecar:
+              build: !reset null
+              image: fedify-candidate:proof
+              command: ["/usr/local/bin/node", "dist/index.js"]
+          networks:
+            ap-interop:
+              internal: true
+          YAML
+          compose() { docker compose -p fedify-release-runtime-proof -f "$base" -f "$override" "$@"; }
+          trap 'compose logs --no-color --tail=200 fedify-sidecar > "$RUNNER_TEMP/runtime-sidecar.log" 2>&1 || true; compose down -v --remove-orphans' EXIT
+          sh fedify-sidecar/interop/ap/scripts/generate-certs.sh
+          compose build mock-activitypods
+          compose up -d --wait --wait-timeout 180 redis redpanda mock-activitypods
+          compose run --rm --no-deps fedify-sidecar node dist/ops/bootstrap-redpanda-topics.js
+          compose up -d --no-build --no-deps fedify-sidecar
+          ready() {
+            for attempt in $(seq 1 60); do
+              if compose exec -T fedify-sidecar node -e 'fetch("http://127.0.0.1:8080/ready",{signal:AbortSignal.timeout(3000)}).then(async r=>{const b=await r.json();if(!r.ok||b.status!=="ready")throw Error("not ready");console.log(JSON.stringify({status:b.status,startup:b.startup?.phase}))}).catch(()=>{process.exitCode=1})'; then return 0; fi
+              sleep 2
+            done
+            return 1
+          }
+          ready | tee "$RUNNER_TEMP/ready-before.txt"
+          cid="$(compose ps -q fedify-sidecar)"
+          test -n "$cid"
+          compose stop -t 40 fedify-sidecar
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$cid")" = 0
+          compose start fedify-sidecar
+          ready | tee "$RUNNER_TEMP/ready-after.txt"
+
+      - name: Exercise media end-to-end on actual final image
+        run: |
+          set -euo pipefail
+          docker pull valkey/valkey:9.1.4-alpine
+          docker network create --internal media-runtime-proof
+          trap 'docker rm -f media-runtime-valkey >/dev/null 2>&1 || true; docker network rm media-runtime-proof >/dev/null 2>&1 || true' EXIT
+          docker run -d --name media-runtime-valkey --network media-runtime-proof valkey/valkey:9.1.4-alpine valkey-server --save "" --appendonly no
+          ready=false
+          for delay in 1 2 4 8; do
+            if docker exec media-runtime-valkey valkey-cli ping | grep -qx PONG; then ready=true; break; fi
+            sleep "$delay"
+          done
+          test "$ready" = true
+          docker run --rm --network container:media-runtime-valkey \
+            -v "$GITHUB_WORKSPACE/media-pipeline-sidecar/tests:/app/tests:ro" \
+            -e E2E_REDIS_URL=redis://127.0.0.1:6379/14 \
+            --entrypoint node media-candidate:proof --import tsx --experimental-test-module-mocks --test --test-concurrency=1 tests/e2e/pipeline.e2e.test.ts
+
+      - name: Inventory fedify candidate vulnerabilities
+        if: success() || failure()
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          image: docker:fedify-candidate:proof
+          output-format: json
+          output-file: ${{ runner.temp }}/fedify-scan.json
+          severity-cutoff: high
+          only-fixed: false
+          fail-build: false
+          cache-db: false
+      - name: Inventory media candidate vulnerabilities
+        if: success() || failure()
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          image: docker:media-candidate:proof
+          output-format: json
+          output-file: ${{ runner.temp }}/media-scan.json
+          severity-cutoff: high
+          only-fixed: false
+          fail-build: false
+          cache-db: false
+      - name: Retain candidate scan reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: federation-pr-vulnerability-inventory
+          path: ${{ runner.temp }}/*-scan.json
+          if-no-files-found: error
+          retention-days: 30
+
   build:
-    name: Build images
+    name: Build and publish images
+    if: github.event_name != 'pull_request'
     needs: deploy-tooling
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -151,10 +352,74 @@ jobs:
           SIDECAR_DIGEST: ${{ steps.sidecar.outputs.digest }}
           MEDIA_DIGEST: ${{ steps.media.outputs.digest }}
 
-  staging:
-    name: Staging
+      - name: Write immutable candidate manifest
+        run: |
+          set -euo pipefail
+          jq -n --arg sha "$SHA" --arg sidecar "$SIDECAR" --arg media "$MEDIA" \
+            '{schemaVersion:1,sourceRevision:$sha,images:{fedifySidecar:$sidecar,mediaPipeline:$media}}' > "$RUNNER_TEMP/candidate.json"
+        env:
+          SHA: ${{ steps.rev.outputs.sha }}
+          SIDECAR: ${{ steps.out.outputs.sidecar }}
+          MEDIA: ${{ steps.out.outputs.media_pipeline }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: federation-candidate-${{ steps.rev.outputs.sha }}
+          path: ${{ runner.temp }}/candidate.json
+          if-no-files-found: error
+          retention-days: 30
+
+  qualify:
+    name: Qualify published ${{ matrix.component }} digest
     needs: build
     if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: fedify
+            image: ${{ needs.build.outputs.sidecar }}
+          - component: media
+            image: ${{ needs.build.outputs.media_pipeline }}
+    steps:
+      - name: Pull exact candidate digest
+        env:
+          IMAGE: ${{ matrix.image }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE" =~ ^ghcr\.io/outlaw-dame/[a-z0-9-]+@sha256:[0-9a-f]{64}$ ]]
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker pull --platform linux/amd64 "$IMAGE"
+          docker image inspect --format '{{.Id}} {{.RepoDigests}}' "$IMAGE"
+      - name: Block high or critical findings on the published artifact
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          image: docker:${{ matrix.image }}
+          output-format: json
+          output-file: ${{ runner.temp }}/qualified-scan.json
+          severity-cutoff: high
+          only-fixed: false
+          fail-build: true
+          cache-db: false
+      - name: Retain exact-digest vulnerability report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: federation-qualification-${{ matrix.component }}-${{ needs.build.outputs.sha }}
+          path: ${{ runner.temp }}/qualified-scan.json
+          if-no-files-found: error
+          retention-days: 30
+
+  staging:
+    name: Staging
+    needs: [build, qualify]
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.publish_only)
     uses: ./.github/workflows/federation-deploy.yml
     with:
       environment: staging
