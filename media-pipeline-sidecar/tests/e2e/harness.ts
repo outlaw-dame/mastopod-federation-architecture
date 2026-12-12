@@ -228,6 +228,9 @@ export async function startPipeline(extraEnv: NodeJS.ProcessEnv = {}): Promise<P
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH,
     HOME: process.env.HOME,
+    // The minimized runtime deliberately does not ship npm fallback binaries.
+    FFMPEG_PATH: process.env.FFMPEG_PATH,
+    FFPROBE_PATH: process.env.FFPROBE_PATH,
     NODE_ENV: 'test',
     MEDIA_SSRF_TEST_LOOPBACK: 'true',
     LOG_LEVEL: process.env.E2E_LOG_LEVEL || 'warn',

@@ -63,6 +63,31 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       expect(lost).toBe(true);
       expect(await redis.get(p+":label:seq")).toBe("5");
       expect((await one.readAtLabelEvents(4,1)).events[0]?.label.val).toBe("lost-response");
+      // Replay is one authoritative Redis command, not a head read followed
+      // by independently timed record/index reads. No partial page on damage.
+      let commands=0;
+      const snapshotClient=new Proxy(peer,{get(target,key){
+        if(key==="eval")return async (...args:Parameters<Redis["eval"]>)=>{commands++;return target.eval(...args);};
+        if(key==="mget"||key==="zmscore"||key==="get")return ()=>{throw Error("split replay read");};
+        const value=Reflect.get(target,key,target);
+        return typeof value==="function"?value.bind(target):value;
+      }});
+      const snapshotStore=new RedisModerationBridgeStore(snapshotClient,{prefix:p});
+      const snapshot=await snapshotStore.readAtLabelEvents(0,250);
+      expect(commands).toBe(1);
+      expect(snapshot.events.map(e=>e.seq)).toEqual([1,2,3,4,5]);
+      expect(snapshot.head).toBe(5);
+      expect(await snapshotStore.readAtLabelEvents(5,250)).toEqual({events:[],cursor:5,head:5});
+      const saved=await redis.get(p+":label:5");
+      try {
+        await redis.set(p+":label:5","x".repeat(8193));
+        await expect(snapshotStore.readAtLabelEvents(4,1)).rejects.toThrow("Oversized stored label");
+      } finally {await redis.set(p+":label:5",saved!);}
+      const originalScore=await redis.zscore(p+":label:index","5");
+      try{
+        await redis.zadd(p+":label:index",Number(originalScore)+1,"5");
+        await expect(snapshotStore.readAtLabelEvents(4,1)).rejects.toThrow("Contradictory label replay index");
+      }finally{await redis.zadd(p+":label:index",Number(originalScore),"5");}
       // Missing counter cannot cause a fresh sequence to overwrite history.
       await redis.del(p+":label:seq");
       await expect(two.addAtLabel(newer)).rejects.toThrow("reconciliation");

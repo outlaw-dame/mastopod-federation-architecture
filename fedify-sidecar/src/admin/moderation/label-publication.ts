@@ -125,6 +125,26 @@ export async function readCommittedLabelHead(redis:Redis,keys:Pick<ReplayKeys,"c
   return sequence(raw);
 }
 
+// Read the committed head, exact records and their index links in one
+// server-side snapshot. The explicit record keys avoid dynamic key access
+// inside Lua; this remains a single-authority, not a cross-shard contract.
+const REPLAY = HEAD_CHECK + `
+local current=committedHead(KEYS[1],KEYS[2])
+local cursor=tonumber(ARGV[1])
+if cursor>tonumber(current) then return redis.error_reply('Label replay cursor ahead of committed sequence') end
+local count=math.min(#KEYS-2,tonumber(current)-cursor)
+local result={current}
+for i=1,count do
+  local raw=redis.call('GET',KEYS[i+2])
+  local score=redis.call('ZSCORE',KEYS[2],ARGV[i+1])
+  if not raw or not score then return redis.error_reply('Label replay gap requires reconciliation') end
+  if string.len(raw)>8192 then return redis.error_reply('Oversized stored label') end
+  result[#result+1]=raw
+  result[#result+1]=score
+end
+return result
+`;
+
 /** Read a bounded contiguous committed sequence without timestamp offsets.
  * Existing legacy counter gaps or index corruption are visible failures.
  * No public subscription is enabled by this primitive.
@@ -132,19 +152,19 @@ export async function readCommittedLabelHead(redis:Redis,keys:Pick<ReplayKeys,"c
 export async function readLabelPublications(redis:Redis,keys:ReplayKeys,cursor:number,limit:number){
   if(!Number.isSafeInteger(cursor)||cursor<0||!Number.isSafeInteger(limit)||limit<1||limit>250)
     throw new Error("Invalid label replay cursor or limit");
-  const head=await readCommittedLabelHead(redis,keys);
+  const seqs=Array.from({length:Math.min(limit,MAX_SEQUENCE-cursor)},(_,i)=>cursor+i+1);
+  const rows:unknown=await redis.eval(REPLAY,2+seqs.length,keys.counter,keys.index,...seqs.map(keys.record),
+    String(cursor),...seqs.map(String));
+  if(!Array.isArray(rows)||typeof rows[0]!=="string")throw new Error("Invalid label replay response");
+  const head=sequence(rows[0]);
   if(cursor>head)throw new Error("Label replay cursor ahead of committed sequence");
   const count=Math.min(limit,head-cursor);
-  if(!count)return {events:[],cursor,head};
-  const seqs=Array.from({length:count},(_,i)=>cursor+i+1);
-  const [rows,scores]=await Promise.all([redis.mget(...seqs.map(keys.record)),
-    redis.zmscore(keys.index,...seqs.map(String))]);
-  if(rows.length!==count||scores.length!==count)throw new Error("Incomplete label replay response");
-  const events=seqs.map((seq,i)=>{
-    const raw=rows[i],score=scores[i];
-    if(typeof raw!=="string"||score===null||score===undefined)throw new Error("Label replay gap requires reconciliation");
+  if(rows.length!==1+count*2)throw new Error("Incomplete label replay response");
+  const events=seqs.slice(0,count).map((seq,i)=>{
+    const raw=rows[1+i*2],score=rows[2+i*2];
+    if(typeof raw!=="string"||typeof score!=="string")throw new Error("Label replay gap requires reconciliation");
     const label=parseStoredLabel(raw);
-    if(Number(score)!==Date.parse(label.cts))throw new Error("Contradictory label replay index");
+    if(!Number.isFinite(Number(score))||Number(score)!==Date.parse(label.cts))throw new Error("Contradictory label replay index");
     return {seq,label};
   });
   return {events,cursor:cursor+count,head};
