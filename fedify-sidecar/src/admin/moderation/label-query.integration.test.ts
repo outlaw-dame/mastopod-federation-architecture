@@ -3,6 +3,7 @@ import { Redis } from "ioredis";
 import {randomUUID,generateKeyPairSync} from "node:crypto";
 import {createAtLabelEmitter} from "./label-emitter.js";
 import {projectLabelNegationPage,readIndexedLabelBackfill,readLabelNegationCheckpoint} from "./label-negation-index.js";
+import {LabelReplaySession} from "./label-replay-session.js";
 import {RedisModerationBridgeStore} from "./store.redis.js";
 import {queryNativeLabels} from "./label-query.js";
 const enabled=process.env["LABEL_QUERY_REDIS_INTEGRATION"]==="1";
@@ -162,6 +163,69 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       await redis.hdel(keys.projection,field);
       await expect(readLabelNegationCheckpoint(peer,keys,authority)).rejects.toThrow("STATE_CORRUPT");
       await expect(readIndexedLabelBackfill(peer,keys,authority,0,5)).rejects.toThrow("STATE_CORRUPT");
+    }finally{
+      await peer.quit();
+      await redis.del(keys.counter,keys.index,keys.projection,...[1,2,3,4,5,6].map(keys.record),p+":label:by-subject:"+uri);
+    }
+  });
+  it("captures history/live boundary and refuses skipped or ambiguous delivery",async()=>{
+    const p=prefix+":handoff",store=new RedisModerationBridgeStore(redis,{prefix:p});
+    const peer=redis.duplicate({lazyConnect:true,maxRetriesPerRequest:1,enableOfflineQueue:false});
+    const keys={counter:p+":label:seq",index:p+":label:index",projection:p+":label:negation:v1",record:(seq:number)=>p+":label:"+seq};
+    const uri="did:plc:alice",did="did:plc:labeler";
+    const {privateKey,publicKey}=generateKeyPairSync("ec",{namedCurve:"secp256k1"});
+    let tick=0;
+    const emitter=createAtLabelEmitter(store,{labelerDid:did,
+      signingKeyHex:Buffer.from(privateKey.export({format:"jwk"}).d!,"base64url").toString("hex"),
+      now:()=>new Date(Date.UTC(2026,11,12)+tick).toISOString()});
+    const authority={did,key:publicKey};
+    try{
+      await peer.connect();
+      await emitter.emit({uri,val:"spam"});tick++;
+      await emitter.negate(uri,"spam");tick++;
+      await emitter.emit({uri,val:"other"});tick++;
+      await expect(LabelReplaySession.open(redis,keys,authority,{cursor:0})).rejects.toThrow("not current");
+      await projectLabelNegationPage(redis,keys,authority,0);
+      await expect(LabelReplaySession.open(redis,keys,authority,{cursor:4})).rejects.toThrow("ahead");
+      const session=await LabelReplaySession.open(redis,keys,authority,{cursor:0});
+      expect(session.boundary).toBe(3);
+      const first=await session.next(1);
+      expect(first.phase).toBe("history");expect(first.cursor).toBe(1);expect(first.events).toEqual([]);
+      expect(session.cursor).toBe(0);
+      await expect(session.next()).rejects.toThrow("outstanding");
+      session.acknowledge(first);expect(session.cursor).toBe(1);
+      // Publication crosses the captured history boundary during replay.
+      await emitter.emit({uri,val:"new"});tick++;
+      await emitter.negate(uri,"new");tick++;
+      await projectLabelNegationPage(peer,keys,authority,3);
+      const remaining=await session.next(64);
+      expect(remaining.phase).toBe("history");expect(remaining.events.map(e=>e.seq)).toEqual([2,3]);
+      expect(remaining.cursor).toBe(3);
+      session.acknowledge(remaining);
+      const live=await session.next(64);
+      expect(live.phase).toBe("live");
+      // Even a positive subsequently negated within a live page is sent:
+      // historical suppression cannot consume live events.
+      expect(live.events.map(e=>e.seq)).toEqual([4,5]);
+      expect(session.cursor).toBe(3);
+      session.close();expect(session.cursor).toBe(3);
+      expect(()=>session.acknowledge(live)).toThrow("closed");
+      const resumed=await LabelReplaySession.open(peer,keys,authority,{cursor:4});
+      expect((await resumed.next()).events.map(e=>e.seq)).toEqual([5]);
+      const noCursor=await LabelReplaySession.open(peer,keys,authority);
+      expect(noCursor.cursor).toBe(5);
+      const empty=await noCursor.next();expect(empty.events).toEqual([]);
+      expect(()=>noCursor.acknowledge({...empty})).toThrow("Unknown");
+      const lagged=await LabelReplaySession.open(peer,keys,authority);
+      await emitter.emit({uri,val:"later"});
+      await expect(lagged.next()).rejects.toThrow("NOT_CURRENT");
+      expect(lagged.cursor).toBe(5);
+      await expect(lagged.next()).rejects.toThrow("closed");
+      await projectLabelNegationPage(redis,keys,authority,5);
+      const signal=new AbortController();
+      const abortable=await LabelReplaySession.open(peer,keys,authority,{signal:signal.signal});
+      signal.abort();
+      await expect(abortable.next()).rejects.toThrow("closed");
     }finally{
       await peer.quit();
       await redis.del(keys.counter,keys.index,keys.projection,...[1,2,3,4,5,6].map(keys.record),p+":label:by-subject:"+uri);
