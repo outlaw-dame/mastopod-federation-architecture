@@ -10,6 +10,12 @@ function makeRedisStub() {
       hashes.set(key, { ...value });
       return 1;
     }),
+    // CREATE_KEY_PAIR_IF_ABSENT: set both fields only if the hash is absent.
+    eval: vi.fn(async (_script: string, _keys: number, key: string, publicKeyPem: string, privateKeyPem: string) => {
+      if (hashes.has(key)) return 0;
+      hashes.set(key, { publicKeyPem, privateKeyPem });
+      return 1;
+    }),
     hashes,
   };
 }
@@ -46,8 +52,22 @@ describe("SidecarLocalSigningService", () => {
     ]);
 
     expect(secondKey).toEqual(firstKey);
-    expect(redis.hset).toHaveBeenCalledTimes(1);
+    expect(redis.eval).toHaveBeenCalledTimes(1);
     expect(redis.hashes.get("sidecar:local:keypair:relay-concurrent")).toEqual(firstKey);
+  });
+
+  it("signs with the key another replica stored first, not its own new one", async () => {
+    const redis = makeRedisStub();
+    const other = { publicKeyPem: "other-public", privateKeyPem: "other-private" };
+    // This replica sees no key, then another replica stores its pair before ours lands.
+    redis.hgetall.mockImplementationOnce(async () => ({})).mockImplementationOnce(async () => {
+      redis.hashes.set("sidecar:local:keypair:relay-race", other);
+      return {};
+    });
+    const service = new SidecarLocalSigningService(redis as any);
+
+    await expect(service.getOrCreateKeyPair("relay-race")).resolves.toEqual(other);
+    expect(redis.hashes.get("sidecar:local:keypair:relay-race")).toEqual(other);
   });
 
   it("keeps the alias actor URI in the HTTP Signature keyId", async () => {

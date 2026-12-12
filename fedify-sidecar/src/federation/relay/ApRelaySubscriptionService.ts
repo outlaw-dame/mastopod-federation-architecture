@@ -154,38 +154,73 @@ export const DEFAULT_RELAY_ACTOR_URLS: readonly string[] = [
 ].map((host) => `https://relay.fedi.buzz/instance/${host}`);
 
 const REDIS_KEY_PREFIX = "ap:relay:state:";
+/** Set of every relay actor URL we have sent a Follow to. */
+const KNOWN_RELAYS_KEY = "ap:relay:known";
 const REDIS_STATE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
 /** Base delay for backoff: 5 min → 10 → 20 → 40 → 80 → max 4 h */
 const BACKOFF_BASE_MS = 5 * 60 * 1_000;
+/** Largest relay actor document read. */
+const MAX_RELAY_ACTOR_DOCUMENT_BYTES = 256 * 1024;
 const BACKOFF_MAX_MS = 4 * 60 * 60 * 1_000;
 
 // ---------------------------------------------------------------------------
 // Input validation
 // ---------------------------------------------------------------------------
 
-function isPrivateLiteralIp(hostname: string): boolean {
+function isPrivateLiteralIp(rawHostname: string): boolean {
+  // URL.hostname keeps the brackets of an IPv6 literal ("[::1]").
+  const hostname = rawHostname.replace(/^\[(.*)\]$/, "$1").toLowerCase();
   const version = isIP(hostname);
-  if (version === 4) {
-    const octets = hostname.split(".").map(Number);
-    if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-      return false;
-    }
-    const a = octets[0] as number;
-    const b = octets[1] as number;
+  if (version === 4) return isPrivateIpv4(hostname);
+  if (version === 6) {
+    // An IPv4-mapped or -compatible address is the IPv4 address it carries.
+    const mapped = /^(?:0*:)*(?:ffff:)?(\d+\.\d+\.\d+\.\d+)$/.exec(hostname);
+    if (mapped?.[1]) return isPrivateIpv4(mapped[1]);
     return (
-      a === 10 ||
-      a === 127 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168)
+      hostname === "::" ||
+      hostname === "::1" ||
+      hostname.startsWith("fc") ||
+      hostname.startsWith("fd") ||
+      /^fe[89ab]/.test(hostname) ||
+      hostname.startsWith("::ffff:")
     );
   }
-  if (version === 6) {
-    const n = hostname.toLowerCase();
-    return n === "::1" || n.startsWith("fc") || n.startsWith("fd") || n.startsWith("fe80:");
-  }
   return false;
+}
+
+function isPrivateIpv4(address: string): boolean {
+  const octets = address.split(".").map(Number);
+  if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return false;
+  }
+  const a = octets[0] as number;
+  const b = octets[1] as number;
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    a >= 224
+  );
+}
+
+/**
+ * Relays that only send. buzzrelay (relay.fedi.buzz) describes itself as "a follow-only ActivityPub
+ * relay that connects to Mastodon's Streaming API": it streams the instances and hashtags it is
+ * asked for and does not pass on posts its subscribers send it.
+ */
+const FOLLOW_ONLY_RELAY_HOSTS: ReadonlySet<string> = new Set(["relay.fedi.buzz"]);
+
+export function isFollowOnlyRelay(relayActorUrl: string): boolean {
+  try {
+    return FOLLOW_ONLY_RELAY_HOSTS.has(new URL(relayActorUrl).hostname.toLowerCase());
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -202,7 +237,7 @@ export function validateRelayActorUrl(raw: string): URL | null {
   if (u.protocol !== "https:") return null;
   if (u.username || u.password) return null;
   const host = u.hostname.toLowerCase();
-  if (host === "localhost" || host === "::1") return null;
+  if (host === "localhost" || host.endsWith(".localhost") || host === "[::1]") return null;
   if (isPrivateLiteralIp(host)) return null;
   u.hash = "";
   return u;
@@ -376,6 +411,7 @@ export class ApRelaySubscriptionService {
    */
   private async runSubscriptionPass(): Promise<void> {
     const now = Date.now();
+    await this.unsubscribeRemovedRelays();
     for (const relayActorUrl of this.relayActorUrls) {
       try {
         await this.maybeSubscribe(relayActorUrl, now);
@@ -469,7 +505,12 @@ export class ApRelaySubscriptionService {
         throw new Error(`HTTP ${resp.status}`);
       }
 
-      doc = (await resp.json()) as Record<string, unknown>;
+      // An actor document is a few kilobytes; refuse anything far larger.
+      const text = await resp.text();
+      if (text.length > MAX_RELAY_ACTOR_DOCUMENT_BYTES) {
+        throw new Error(`actor document over ${MAX_RELAY_ACTOR_DOCUMENT_BYTES} bytes`);
+      }
+      doc = JSON.parse(text) as Record<string, unknown>;
     } catch (err) {
       const newErrorCount = state.errorCount + 1;
       const backoffMs = Math.min(
@@ -569,14 +610,16 @@ export class ApRelaySubscriptionService {
           targetDomain: inboxParsed.hostname,
         },
       ],
+      // A subscription is not a post: keep it out of the public event stream.
       meta: {
-        visibility: "public",
+        visibility: "direct",
         isPublicIndexable: false,
       },
     });
 
     try {
       await this.queue.enqueueOutboxIntent(intent);
+      await this.rememberRelay(relayActorUrl);
       return activityId;
     } catch (err) {
       metrics.apRelaySubscriptionAttempts.inc({ relay: relayActorUrl, status: "enqueue_failed" });
@@ -642,6 +685,9 @@ export class ApRelaySubscriptionService {
     }
     const targets: AcceptedRelayTarget[] = [];
     for (const relayActorUrl of this.relayActorUrls) {
+      // A follow-only relay never passes on what is sent to it: posting there would only cost a
+      // signed request per post.
+      if (isFollowOnlyRelay(relayActorUrl)) continue;
       const state = await this.loadState(relayActorUrl);
       if (!isAccepted(state) || !state.inboxUrl) continue;
       let inbox: URL;
@@ -737,6 +783,80 @@ export class ApRelaySubscriptionService {
 
   private redisKey(relayActorUrl: string): string {
     return `${REDIS_KEY_PREFIX}${Buffer.from(relayActorUrl).toString("base64url")}`;
+  }
+
+  /** Remember every relay we followed, so one later dropped from the config can be unfollowed. */
+  private async rememberRelay(relayActorUrl: string): Promise<void> {
+    try {
+      await this.redis.sadd(KNOWN_RELAYS_KEY, relayActorUrl);
+    } catch (err) {
+      this.logger.warn("[relay] Failed to record followed relay", { relayActorUrl, err: String(err) });
+    }
+  }
+
+  /**
+   * Send Undo{Follow} to each relay we once followed that is no longer configured, so it stops
+   * sending to us, then forget it. Without this a removed relay keeps delivering.
+   */
+  private async unsubscribeRemovedRelays(): Promise<void> {
+    let known: string[];
+    try {
+      known = await this.redis.smembers(KNOWN_RELAYS_KEY);
+    } catch (err) {
+      this.logger.warn("[relay] Failed to read followed relays", { err: String(err) });
+      return;
+    }
+    const configured = new Set(this.relayActorUrls);
+    for (const relayActorUrl of known) {
+      if (configured.has(relayActorUrl)) continue;
+      try {
+        const state = await this.loadState(relayActorUrl);
+        if (state.inboxUrl && state.followId && (state.lastFollowAt > 0 || isAccepted(state))) {
+          const undone = await this.enqueueUndoFollow(relayActorUrl, state.inboxUrl, state.followId);
+          if (!undone) continue; // try again on the next pass
+        }
+        await this.redis.del(this.redisKey(relayActorUrl));
+        await this.redis.srem(KNOWN_RELAYS_KEY, relayActorUrl);
+        this.acceptedTargetsCache = null;
+        metrics.apRelaySubscriptionAttempts.inc({ relay: relayActorUrl, status: "unsubscribed" });
+        this.logger.info("[relay] Unfollowed relay removed from configuration", { relayActorUrl });
+      } catch (err) {
+        this.logger.error("[relay] Failed to unfollow removed relay", { relayActorUrl, err: String(err) });
+      }
+    }
+  }
+
+  private async enqueueUndoFollow(relayActorUrl: string, inboxUrl: string, followId: string): Promise<boolean> {
+    const litePub = this.litePubRelays.has(relayActorUrl);
+    const activityId = `https://${this.domain}/relay-subscriptions/${randomUUID()}`;
+    const undo = {
+      "@context": "https://www.w3.org/ns/activitystreams",
+      id: activityId,
+      type: "Undo",
+      actor: this.localActorUri,
+      object: {
+        id: followId,
+        type: "Follow",
+        actor: this.localActorUri,
+        object: litePub ? relayActorUrl : "https://www.w3.org/ns/activitystreams#Public",
+      },
+      ...(litePub ? { to: [relayActorUrl] } : {}),
+    };
+    try {
+      await this.queue.enqueueOutboxIntent(
+        createOutboxIntent({
+          activityId,
+          actorUri: this.localActorUri,
+          activity: JSON.stringify(undo),
+          targets: [{ inboxUrl, deliveryUrl: inboxUrl, targetDomain: new URL(inboxUrl).hostname }],
+          meta: { visibility: "direct", isPublicIndexable: false },
+        }),
+      );
+      return true;
+    } catch (err) {
+      this.logger.error("[relay] Failed to enqueue Undo Follow", { relayActorUrl, err: String(err) });
+      return false;
+    }
   }
 
   private async loadState(relayActorUrl: string): Promise<RelayState> {

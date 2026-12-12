@@ -104,7 +104,8 @@ jobs:
             remote_version: WAFRN 2026.12.02 (codeberg.org/wafrn/wafrn-backend sha256:a298da38c887aabf7a375d57ac87ad8365827a888864b7b7989329081332aa10)
     env:
       FEDERATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      ACTIVITYPODS_SHA: '092dce13be030b80a955bda3f5b2c0afcc0863d3'
+      # activity-pods #600 (shared inbox); repin to master once it merges.
+      ACTIVITYPODS_SHA: '35d1208f009f85c279dfedcf13e130d85018c0b1'
       PIXELFED_SHA: 'e33026a9e5334d2c124a7321f8b15d4329b8961f'
       PIXELFED_IMAGE: ap-pixelfed:e33026a9e5334d2c124a7321f8b15d4329b8961f
       COMPOSE_FILE: fedify-sidecar/interop/ap/docker-compose.ap-interop.yml
