@@ -4,7 +4,7 @@
 // activitypods/pod-provider/backend so moleculer resolves from its node_modules:
 //
 //   node pod-exchange.cjs followers <webId>
-//   node pod-exchange.cjs await-inbox <webId> <remoteActorUri[,...]> <marker> <timeoutSeconds> <readyFile>
+//   node pod-exchange.cjs await-inbox <webId> <remoteActorUri[,...]> <marker> <timeoutSeconds> <readyFile> [matchFile]
 //   node pod-exchange.cjs post <webId> <dataset> <content> [inReplyTo] [extraRecipient...]
 //
 // Each command prints one JSON line and exits non-zero when its proof fails.
@@ -110,7 +110,7 @@ async function followers(webId) {
 // into the inbox of <webId>: SemApps emits activitypub.inbox.received once the
 // inbox has stored and processed it. The listener is up before <readyFile> is
 // written, so the caller triggers the remote post only after that.
-async function awaitInbox(webId, remoteActorUri, marker, timeoutSeconds, readyFile) {
+async function awaitInbox(webId, remoteActorUri, marker, timeoutSeconds, readyFile, matchFile) {
   // One actor, or several separated by commas (PeerTube sends a channel's videos as its account or its channel).
   const remoteActors = remoteActorUri.split(',').map(value => httpsUrl(value, 'remote actor'));
   if (!marker || marker.length < 8) throw new Error('marker must be at least 8 characters');
@@ -122,6 +122,7 @@ async function awaitInbox(webId, remoteActorUri, marker, timeoutSeconds, readyFi
     retryPolicy: { enabled: false }
   });
   const seen = [];
+  const seenActivities = [];
   let resolveMatch;
   const matched = new Promise(resolve => { resolveMatch = resolve; });
   broker.createService({
@@ -133,21 +134,42 @@ async function awaitInbox(webId, remoteActorUri, marker, timeoutSeconds, readyFi
         const actor = idOf(activity?.actor);
         if (!remoteActors.includes(actor)) return;
         seen.push({ id: idOf(activity), type: activity?.type, object: idOf(activity?.object), recipients });
-        if (!recipients.includes(webId) || !JSON.stringify(activity).includes(marker)) return;
-        const object = activity.object;
-        resolveMatch({
-          ok: true,
+        seenActivities.push({ activity, recipients });
+        tryMatch();
+      }
+    }
+  });
+  // An activity matches when it carries the marker, or when it is about the object the remote action
+  // created (PeerTube shares a new video with channel followers as an Announce of its URL).
+  function expectedObjectUrl() {
+    if (!matchFile) return null;
+    try {
+      const url = JSON.parse(require('fs').readFileSync(matchFile, 'utf8')).url;
+      return typeof url === 'string' ? url : null;
+    } catch {
+      return null;
+    }
+  }
+  function tryMatch() {
+    const objectUrl = expectedObjectUrl();
+    for (const { activity, recipients } of seenActivities) {
+      if (!recipients.includes(webId)) continue;
+      const aboutObject = objectUrl !== null && idOf(activity.object) === objectUrl;
+      if (!aboutObject && !JSON.stringify(activity).includes(marker)) continue;
+      const object = activity.object;
+      resolveMatch({
+        ok: true,
           recipient: webId,
           activityId: idOf(activity),
           activityType: activity.type,
-          actor,
+          actor: idOf(activity.actor),
           objectId: idOf(object),
           objectType: object && typeof object === 'object' ? object.type : undefined,
           objectUrl: object && typeof object === 'object' ? object.url : undefined
         });
-      }
+      return;
     }
-  });
+  }
   await broker.start();
   try {
     await broker.waitForServices(['activitypub.inbox'], TIMEOUT_MS);
@@ -161,7 +183,9 @@ async function awaitInbox(webId, remoteActorUri, marker, timeoutSeconds, readyFi
         timeoutSeconds * 1000
       );
     });
+    const poll = setInterval(tryMatch, 1000);
     const result = await Promise.race([matched, timeout]);
+    clearInterval(poll);
     clearTimeout(timer);
     return result;
   } finally {
@@ -209,10 +233,10 @@ async function main(argv) {
   let result;
   if (command === 'followers' && args.length === 1) {
     result = await followers(httpsUrl(args[0], 'webId'));
-  } else if (command === 'await-inbox' && args.length === 5) {
+  } else if (command === 'await-inbox' && (args.length === 5 || args.length === 6)) {
     const timeout = Number(args[3]);
     if (!Number.isInteger(timeout) || timeout <= 0 || timeout > 900) throw new Error('timeout must be 1 to 900 seconds');
-    result = await awaitInbox(httpsUrl(args[0], 'webId'), args[1], args[2], timeout, args[4]);
+    result = await awaitInbox(httpsUrl(args[0], 'webId'), args[1], args[2], timeout, args[4], args[5]);
   } else if (command === 'post' && args.length >= 3) {
     const [webId, dataset, content, inReplyTo, ...extra] = args;
     if (!/^[A-Za-z0-9_.-]{1,64}$/.test(dataset)) throw new Error('dataset has unsupported characters');

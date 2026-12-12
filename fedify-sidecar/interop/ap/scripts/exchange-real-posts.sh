@@ -4,7 +4,8 @@
 #
 #   wafrn        a WAFRN post reaches the Pod; WAFRN's user follows the Pod and
 #                the Pod accepts; a Pod post reaches WAFRN.
-#   peertube     a new video on the followed channel reaches the Pod; a Pod reply
+#   peertube     a new video on the followed channel reaches the Pod (PeerTube shares
+#                it with channel followers as an Announce); a Pod reply
 #                to it is stored as a PeerTube comment. (PeerTube users can only
 #                follow channels, so they can't follow a Pod.)
 #   writefreely  a new blog post reaches the Pod. (WriteFreely blogs can't follow
@@ -60,7 +61,7 @@ await_count() {
 pod_receives() {
   remote_actors="$1"; marker_value="$2"; shift 2
   ready="$(mktemp -u)"; out="$(mktemp)"
-  node "${EXCHANGE}" await-inbox "${POD_ACTOR}" "${remote_actors}" "${marker_value}" "${WAIT_SECONDS}" "${ready}" > "${out}" &
+  node "${EXCHANGE}" await-inbox "${POD_ACTOR}" "${remote_actors}" "${marker_value}" "${WAIT_SECONDS}" "${ready}" "${out}.action" > "${out}" &
   listener=$!
   i=0
   while [ ! -f "${ready}" ] && kill -0 "${listener}" 2>/dev/null && [ "${i}" -lt 120 ]; do sleep 1; i=$((i + 1)); done
