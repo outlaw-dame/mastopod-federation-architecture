@@ -51,8 +51,11 @@ export class BridgedAccountChecker {
 
   async isBlueskyAccountBridged(did: string): Promise<boolean> {
     const cached = this.cache.get(did);
-    if (cached !== undefined) return cached;
+    if (cached === true) return true;
+    // A cached "no" only spares asking Bridgy again: a copy indexed since then (search marks the
+    // account in the shared store) still wins, so the shared marker is read every time.
     let bridged = await this.deps.store.isAccountMarkedBridged({ protocol: "at", id: did }).catch(() => false);
+    if (!bridged && cached === false) return false;
     if (!bridged) {
       try {
         bridged = await this.askBridgy(did);
@@ -115,3 +118,35 @@ export function createBridgedTargetResolver(deps: {
   };
 }
 
+
+/**
+ * A post's reply and quote targets, with each one's missing side filled from a bridge's copy, so a
+ * reply to Dave's bridged fediverse post threads under Bridgy's at:// copy on Bluesky, and a reply
+ * or quote of Erin's bridged Bluesky post points at Bridgy's copy on the fediverse. A ref whose
+ * lookup fails stays as it was.
+ */
+export async function withBridgedPostRefs<
+  T extends { inReplyTo?: CanonicalObjectRef | null; replyRoot?: CanonicalObjectRef | null; quoteOf?: CanonicalObjectRef | null },
+>(intent: T, ctx: { resolveBridgedObjectRef?(ref: CanonicalObjectRef): Promise<CanonicalObjectRef> }): Promise<T> {
+  const resolve = ctx.resolveBridgedObjectRef;
+  if (!resolve || (!intent.inReplyTo && !intent.replyRoot && !intent.quoteOf)) return intent;
+  const fill = async (ref: CanonicalObjectRef | null | undefined) => {
+    if (!ref) return ref;
+    try {
+      return await resolve(ref);
+    } catch {
+      return ref;
+    }
+  };
+  const [inReplyTo, replyRoot, quoteOf] = await Promise.all([
+    fill(intent.inReplyTo),
+    fill(intent.replyRoot),
+    fill(intent.quoteOf),
+  ]);
+  return {
+    ...intent,
+    ...(intent.inReplyTo !== undefined ? { inReplyTo } : {}),
+    ...(intent.replyRoot !== undefined ? { replyRoot } : {}),
+    ...(intent.quoteOf !== undefined ? { quoteOf } : {}),
+  };
+}

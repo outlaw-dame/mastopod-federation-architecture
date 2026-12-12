@@ -24,6 +24,7 @@ import {
   selectPreferredAtMediaAttachments,
   toAttachmentMediaHints,
 } from "./post-shared.js";
+import { withBridgedPostRefs } from "../../runtime/BridgedTargetResolver.js";
 
 export class PostCreateToAtProjector implements CanonicalProjector<AtProjectionCommand> {
   public supports(intent: CanonicalIntent): boolean {
@@ -31,9 +32,11 @@ export class PostCreateToAtProjector implements CanonicalProjector<AtProjectionC
   }
 
   public async project(
-    intent: CanonicalPostCreateIntent,
+    incomingIntent: CanonicalPostCreateIntent,
     ctx: ProjectionContext,
   ): Promise<ProjectionResult<AtProjectionCommand>> {
+    // Reply and quote targets, with a bridged post's copy filled in for this network.
+    const intent = await withBridgedPostRefs(incomingIntent, ctx);
     const actor = await ctx.resolveActorRef(intent.sourceAccountRef);
     if (!actor.did) {
       return {

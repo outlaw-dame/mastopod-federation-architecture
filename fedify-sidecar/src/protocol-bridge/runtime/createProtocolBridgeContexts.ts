@@ -86,6 +86,7 @@ export function createProtocolBridgeContexts(
         ? {
             resolveObjectRef: async (ref: CanonicalObjectRef) =>
               options.bridgedTargets!(await translationContext.resolveObjectRef(ref)),
+            resolveBridgedObjectRef: options.bridgedTargets,
           }
         : {}),
       buildIntentId: buildCanonicalIntentId,

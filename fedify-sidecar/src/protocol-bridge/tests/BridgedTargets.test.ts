@@ -5,7 +5,8 @@
  */
 
 import { describe, expect, it, vi } from "vitest";
-import { BridgedAccountChecker, createBridgedTargetResolver } from "../runtime/BridgedTargetResolver.js";
+import { BridgedAccountChecker, createBridgedTargetResolver, withBridgedPostRefs } from "../runtime/BridgedTargetResolver.js";
+import { PostCreateToAtProjector } from "../projectors/atproto/PostCreateToAtProjector.js";
 import { InMemoryBridgedCopyStore } from "../../search/aliases/BridgedCopyStore.js";
 import { ShareAddToApProjector } from "../projectors/activitypub/ShareAddToApProjector.js";
 import { ShareAddToAtProjector } from "../projectors/atproto/ShareAddToAtProjector.js";
@@ -135,5 +136,82 @@ describe("projecting a repost by one of our users", () => {
     const resolve = async (ref: CanonicalObjectRef) => ({ ...ref, onlyOnAtproto: true });
     const result = await new ShareAddToApProjector().project(intent({ canonicalObjectId: FAY_POST, atUri: FAY_POST }) as any, ctx(resolve));
     expect(result).toMatchObject({ kind: "error", code: "AP_TARGET_ONLY_ON_ATPROTO" });
+  });
+});
+
+describe("bridge evidence that arrives later", () => {
+  it("a copy indexed after a negative WebFinger answer makes the account bridged at once", async () => {
+    const store = new InMemoryBridgedCopyStore();
+    const { checker: accounts, getJson } = checker(store);
+    await expect(accounts.isBlueskyAccountBridged(ERIN_DID)).resolves.toBe(false);
+    expect(getJson).toHaveBeenCalledTimes(1);
+
+    // Search indexes Bridgy's fediverse copy of one of Erin's posts.
+    await store.markAccountBridged({ protocol: "at", id: ERIN_DID });
+    await expect(accounts.isBlueskyAccountBridged(ERIN_DID)).resolves.toBe(true);
+    // Bridgy was not asked again.
+    expect(getJson).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("replies and quotes of bridged posts", () => {
+  it("fills each reply and quote target from the bridge's copy, and keeps a ref whose lookup fails", async () => {
+    const store = new InMemoryBridgedCopyStore();
+    await store.setCopy({ protocol: "ap", id: DAVE_POST }, { protocol: "at", uri: DAVE_COPY, cid: "bafydave" });
+    const resolve = createBridgedTargetResolver({ store, isLocalDid: async () => false });
+    const intent = {
+      inReplyTo: { canonicalObjectId: DAVE_POST, activityPubObjectId: DAVE_POST },
+      replyRoot: { canonicalObjectId: DAVE_POST, activityPubObjectId: DAVE_POST },
+      quoteOf: null,
+      other: 1,
+    };
+    const filled = await withBridgedPostRefs(intent, { resolveBridgedObjectRef: resolve });
+    expect(filled.inReplyTo).toMatchObject({ atUri: DAVE_COPY, cid: "bafydave" });
+    expect(filled.replyRoot).toMatchObject({ atUri: DAVE_COPY, cid: "bafydave" });
+    expect(filled.quoteOf).toBeNull();
+    expect(filled.other).toBe(1);
+
+    const failing = await withBridgedPostRefs(intent, {
+      resolveBridgedObjectRef: async () => {
+        throw new Error("down");
+      },
+    });
+    expect(failing.inReplyTo).toEqual(intent.inReplyTo);
+    // Without the bridge lookup nothing changes.
+    expect(await withBridgedPostRefs(intent, {})).toBe(intent);
+  });
+
+  it("threads a Bluesky reply to Dave's bridged post under Bridgy's at:// copy", async () => {
+    const store = new InMemoryBridgedCopyStore();
+    await store.setCopy({ protocol: "ap", id: DAVE_POST }, { protocol: "at", uri: DAVE_COPY, cid: "bafydave" });
+    const resolve = createBridgedTargetResolver({ store, isLocalDid: async () => false });
+    const intent = {
+      kind: "PostCreate",
+      canonicalIntentId: "intent-2",
+      sourceProtocol: "activitypub",
+      sourceEventId: "evt-2",
+      sourceAccountRef: { canonicalAccountId: "alice" },
+      createdAt: "2026-12-12T18:00:00.000Z",
+      observedAt: "2026-12-12T18:00:00.000Z",
+      visibility: "public",
+      provenance: { originProtocol: "activitypub", originEventId: "evt-2", projectionMode: "native" },
+      warnings: [],
+      object: { canonicalObjectId: "reply-1" },
+      content: { kind: "note", plaintext: "nice", blocks: [], facets: [], attachments: [], externalUrl: null, title: null, summary: null },
+      inReplyTo: { canonicalObjectId: DAVE_POST, activityPubObjectId: DAVE_POST },
+    } as any;
+    const ctx = {
+      now: () => new Date("2026-12-12T18:00:00.000Z"),
+      resolveActorRef: async () => ({ canonicalAccountId: "alice", did: ALICE_DID, activityPubActorUri: "https://pods.example/alice" }),
+      resolveObjectRef: async (ref: CanonicalObjectRef) => ref,
+      resolveBridgedObjectRef: resolve,
+      buildIntentId: () => "id",
+    } as unknown as ProjectionContext;
+    const result = await new PostCreateToAtProjector().project(intent, ctx);
+    expect(result.kind).toBe("success");
+    if (result.kind !== "success") return;
+    expect(result.commands[0]).toMatchObject({
+      record: { reply: { parent: { uri: DAVE_COPY, cid: "bafydave" }, root: { uri: DAVE_COPY, cid: "bafydave" } } },
+    });
   });
 });

@@ -41,6 +41,11 @@ export interface TranslationContext {
 
 export interface ProjectionContext extends TranslationContext {
   buildIntentId(intent: Omit<CanonicalIntent, "canonicalIntentId"> | CanonicalIntent): string;
+  /**
+   * Fill a reference's missing side from a bridge's copy (Bridgy Fed): the at:// copy of a fediverse
+   * post, or the fediverse copy of a Bluesky post. Absent when bridged content is not handled.
+   */
+  resolveBridgedObjectRef?(ref: CanonicalObjectRef): Promise<CanonicalObjectRef>;
 }
 
 export type ProjectionResult<TCommand> =

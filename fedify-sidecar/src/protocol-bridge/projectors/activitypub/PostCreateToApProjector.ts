@@ -28,6 +28,7 @@ import {
   resolveApObjectId,
   resolveOptionalApObjectId,
 } from "./post-shared.js";
+import { withBridgedPostRefs } from "../../runtime/BridgedTargetResolver.js";
 
 const AP_OBJECT_LINK_MEDIA_TYPE = "application/ld+json; profile=\"https://www.w3.org/ns/activitystreams\"";
 
@@ -86,9 +87,11 @@ export class PostCreateToApProjector implements CanonicalProjector<ActivityPubPr
   }
 
   public async project(
-    intent: CanonicalPostCreateIntent,
+    incomingIntent: CanonicalPostCreateIntent,
     ctx: ProjectionContext,
   ): Promise<ProjectionResult<ActivityPubProjectionCommand>> {
+    // Reply and quote targets, with a bridged post's copy filled in for this network.
+    const intent = await withBridgedPostRefs(incomingIntent, ctx);
     const actor = await ctx.resolveActorRef(intent.sourceAccountRef);
     const actorId = actor.activityPubActorUri;
     if (!actorId) {
