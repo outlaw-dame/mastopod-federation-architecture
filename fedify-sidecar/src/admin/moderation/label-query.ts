@@ -47,7 +47,7 @@ function wire(label: AtLabel): Record<string,unknown> {
   // Do not copy internal record properties into a public XRPC response.
   if (!label || typeof label!=="object" || typeof label.src!=="string" || !did.test(label.src) ||
       typeof label.uri!=="string" || !label.uri || Buffer.byteLength(label.uri)>MAX_PATTERN_BYTES ||
-      typeof label.val!=="string" || !label.val || label.val.length>128 ||
+      typeof label.val!=="string" || !label.val || Buffer.byteLength(label.val)>128 ||
       typeof label.cts!=="string" || !Number.isFinite(Date.parse(label.cts)) ||
       (label.cid!==undefined && typeof label.cid!=="string") ||
       (label.neg!==undefined && typeof label.neg!=="boolean") ||
@@ -72,7 +72,7 @@ function wire(label: AtLabel): Record<string,unknown> {
     out["sig"]={"$bytes":bytes.toString("base64")};
   }
   // Versioned signature emission and key provenance are a separate gate.
-  const ver=(label as AtLabel & {ver?:unknown}).ver;
+  const ver=label.ver;
   if(ver!==undefined){
     if(!Number.isSafeInteger(ver)||Number(ver)<1)throw new Error("Invalid label version");
     out["ver"]=ver;

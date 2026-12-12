@@ -16,7 +16,8 @@ type NodeJsonWebKey = import("node:crypto").JsonWebKey;
 // ---------------------------------------------------------------------------
 
 function toCanonicalLabelObject(label: Omit<AtLabel, "sig">): Record<string, unknown> {
-  const sortedKeys: (keyof typeof label)[] = ["src", "uri", "cid", "val", "neg", "cts", "exp"];
+  if (label.ver !== 1) throw new Error("Label signature requires protocol version 1");
+  const sortedKeys: (keyof typeof label)[] = ["ver", "src", "uri", "cid", "val", "neg", "cts", "exp"];
   const out: Record<string, unknown> = {};
   for (const key of sortedKeys) {
     const value = label[key];
@@ -59,8 +60,27 @@ function createSecp256k1Jwk(privateKey: Buffer): NodeJsonWebKey {
 
 function createSecp256k1KeyObject(privateKeyHex: string): KeyObject {
   const privateKey = normalizePrivateKeyHex(privateKeyHex);
-  const jwk = createSecp256k1Jwk(privateKey);
-  return createPrivateKey({ key: jwk, format: "jwk" });
+  try {
+    const jwk = createSecp256k1Jwk(privateKey);
+    return createPrivateKey({ key: jwk, format: "jwk" });
+  } finally {
+    privateKey.fill(0);
+  }
+}
+
+// The native OpenSSL ECDSA signer may emit a high-S signature. ATProto's
+// compact k256 signatures require the canonical low-S form. Normalize only
+// the S scalar of the native signature, never rehash or mutate signed fields.
+const K256_ORDER = BigInt("0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141");
+function canonicalCompactSignature(signature: Buffer): Uint8Array {
+  if (signature.length !== 64) throw new Error("Invalid native label signature length");
+  const r = BigInt("0x" + signature.subarray(0,32).toString("hex"));
+  const s = BigInt("0x" + signature.subarray(32).toString("hex"));
+  if (r <= 0n || r >= K256_ORDER || s <= 0n || s >= K256_ORDER) throw new Error("Invalid native label signature scalar");
+  if (s > K256_ORDER / 2n) {
+    Buffer.from((K256_ORDER-s).toString(16).padStart(64,"0"),"hex").copy(signature,32);
+  }
+  return new Uint8Array(signature);
 }
 
 function signLabel(label: Omit<AtLabel, "sig">, keyObject: KeyObject): Uint8Array {
@@ -69,7 +89,7 @@ function signLabel(label: Omit<AtLabel, "sig">, keyObject: KeyObject): Uint8Arra
   signer.update(Buffer.from(payload));
   signer.end();
   const signature = signer.sign({ key: keyObject, dsaEncoding: "ieee-p1363" });
-  return new Uint8Array(signature);
+  return canonicalCompactSignature(signature);
 }
 
 // ---------------------------------------------------------------------------
@@ -91,6 +111,7 @@ export function createAtLabelEmitter(
     params: { uri: string; cid?: string; val: string; neg?: boolean; exp?: string },
   ): Promise<AtLabel> {
     const base: Omit<AtLabel, "sig"> = {
+      ver: 1,
       src: opts.labelerDid,
       uri: params.uri,
       ...(params.cid ? { cid: params.cid } : {}),
@@ -100,6 +121,16 @@ export function createAtLabelEmitter(
       ...(params.exp ? { exp: params.exp } : {}),
     };
 
+    // Never sign malformed/unbounded protocol objects. A local unsigned
+    // label remains internal candidate evidence, not a transferable signature.
+    if (!/^did:[a-z0-9]+:[a-zA-Z0-9._:%-]+$/u.test(base.src) ||
+        typeof base.uri !== "string" || !/^[a-z][a-z0-9+.-]*:[^\\s\\x00-\\x1f\\x7f]+$/iu.test(base.uri) ||
+        Buffer.byteLength(base.uri)>2048 || typeof base.val!=="string" || !base.val || Buffer.byteLength(base.val)>128 ||
+        typeof base.cts!=="string" || !Number.isFinite(Date.parse(base.cts)) ||
+        (base.exp!==undefined && (typeof base.exp!=="string" || !Number.isFinite(Date.parse(base.exp)))) ||
+        (base.cid!==undefined && (typeof base.cid!=="string" || !base.cid || Buffer.byteLength(base.cid)>256))) {
+      throw new Error("Invalid label protocol fields");
+    }
     let sig: Uint8Array | undefined;
     if (signingKeyObject) {
       sig = signLabel(base, signingKeyObject);
