@@ -1,4 +1,5 @@
 import { secureActivityPubRequest } from "../../security/activitypub-egress-policy.js";
+import { releaseUndiciBody } from "../../utils/releaseUndiciBody.js";
 
 const DEFAULT_MAX_RESPONSE_BYTES = 512 * 1024;
 const DEFAULT_MAX_REDIRECTS = 2;
@@ -119,7 +120,7 @@ export async function fetchRemoteActivityPubDocument(
 
     if (isRedirectStatus(response.statusCode)) {
       const location = headerValue(response.headers, "location");
-      response.body.destroy();
+      releaseUndiciBody(response.body);
       if (!location || redirectCount >= maxRedirects) return null;
 
       let redirected: URL;
@@ -141,7 +142,7 @@ export async function fetchRemoteActivityPubDocument(
     }
 
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      response.body.destroy();
+      releaseUndiciBody(response.body);
       return null;
     }
 

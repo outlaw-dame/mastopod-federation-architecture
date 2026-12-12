@@ -32,6 +32,7 @@ npm exec -- vitest run \
   src/delivery/tests/OutboundDeliveryClaimRetention.test.ts \
   src/delivery/tests/OutboundNotBeforeScheduling.test.ts \
   src/delivery/tests/OutboxIntentWorker.test.ts \
+  src/utils/releaseUndiciBody.test.ts \
   src/delivery/tests/RemoteSharedInboxCacheRetired.test.ts \
   src/delivery/tests/InboundPerRecipientDelivery.test.ts \
   src/delivery/tests/ProviderInboxEventInbound.test.ts \

@@ -1,5 +1,6 @@
 import { isIP } from "node:net";
 import { request } from "undici";
+import { releaseUndiciBody } from "../utils/releaseUndiciBody.js";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024;
@@ -194,7 +195,7 @@ export class AdspRemoteFixtureHandoffClient {
     });
 
     if (response.statusCode !== 202) {
-      response.body.destroy();
+      releaseUndiciBody(response.body);
       throw new Error(`sidecar handoff expected durable HTTP 202, received ${response.statusCode}`);
     }
     const acknowledgement = parseAdspRemoteFixtureHandoffAcceptance(
