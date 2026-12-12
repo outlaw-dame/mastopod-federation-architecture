@@ -1,4 +1,7 @@
-import {describe,expect,it} from "vitest";
+import {describe,expect,it,vi} from "vitest";
+import {Readable} from "node:stream";
+import type {Dispatcher} from "undici";
+import {labelerDidDocumentUrl,resolveFreshLabelerAuthority} from "./labeler-did-resolution.js";
 import {ECDH,generateKeyPairSync,sign,verify} from "node:crypto";
 import {base58btc} from "multiformats/bases/base58";
 import {selectLabelerAuthority} from "./labeler-authority.js";
@@ -46,5 +49,54 @@ describe("exact labeler authority selection",()=>{
         "https://labeler.example/../","https://labeler.example "].map(serviceEndpoint=>({...doc,service:[{...service,serviceEndpoint}]}))
     ];
     for(const bad of mutations)expect(()=>selectLabelerAuthority(did,bad)).toThrow();
+  });
+});
+
+describe("fresh labeler DID authority resolution",()=>{
+  function response(doc:unknown,status=200,headers:Record<string,string>={"content-type":"application/did+json"}){
+    const body=Readable.from([Buffer.from(JSON.stringify(doc))]);
+    const destroy=vi.spyOn(body,"destroy");
+    return {body,destroy,value:{statusCode:status,headers,body} as unknown as Dispatcher.ResponseData};
+  }
+  it("uses only canonical method-specific HTTPS URLs and refuses local/path/port/unsupported identifiers",()=>{
+    expect(labelerDidDocumentUrl(did)).toBe("https://plc.directory/"+did);
+    expect(labelerDidDocumentUrl("did:web:labeler.example.com")).toBe("https://labeler.example.com/.well-known/did.json");
+    for(const invalid of ["did:plc:short","did:plc:ABCDEFGHIJKLMNOPQRSTUVWX","did:web:localhost","did:web:127.0.0.1",
+      "did:web:labeler.example.com%3A8443","did:web:labeler.example.com:actor","did:web:Labeler.example.com",
+      "did:web:labeler.local","did:web:user@labeler.example.com","did:key:zabc"])
+      expect(()=>labelerDidDocumentUrl(invalid)).toThrow();
+  });
+  it("performs a fresh request every time and refuses identity mismatch, redirects and malformed response bounds",async()=>{
+    const {doc,publicKey}=fixture();
+    const request=vi.fn(async()=>response(doc).value);
+    expect((await resolveFreshLabelerAuthority(did,{request})).key.equals(publicKey)).toBe(true);
+    expect((await resolveFreshLabelerAuthority(did,{request})).key.equals(publicKey)).toBe(true);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls.length).toBe(2);
+    const redirect=response(doc,302,{"location":"https://other.example.com/did.json"});
+    await expect(resolveFreshLabelerAuthority(did,{request:async()=>redirect.value})).rejects.toThrow("HTTP status 302");
+    expect(redirect.destroy).toHaveBeenCalled();
+    const bad=response(doc,200,{"content-type":"application/json","content-length":"65537"});
+    await expect(resolveFreshLabelerAuthority(did,{request:async()=>bad.value})).rejects.toThrow("byte limit");
+    expect(bad.destroy).toHaveBeenCalled();
+    await expect(resolveFreshLabelerAuthority(did,{request:async()=>response({...doc,id:"did:web:other.example.com"}).value})).rejects.toThrow();
+    await expect(resolveFreshLabelerAuthority(did,{request:async()=>response({oversized:"x".repeat(65537)}).value})).rejects.toThrow("byte limit");
+    await expect(resolveFreshLabelerAuthority(did,{request:async()=>response(doc,200,{"content-type":"text/html"}).value})).rejects.toThrow("response type");
+  });
+  it("bounds a stalled DNS/headers transport and destroys a response that arrives after timeout",async()=>{
+    const {doc}=fixture(),late=response(doc);
+    let complete:((value:Dispatcher.ResponseData)=>void)|undefined;
+    const request=vi.fn(()=>new Promise<Dispatcher.ResponseData>(resolve=>{complete=resolve;}));
+    await expect(resolveFreshLabelerAuthority(did,{request,timeoutMs:10})).rejects.toThrow("deadline exceeded");
+    complete!(late.value);
+    await new Promise<void>(resolve=>setImmediate(resolve));
+    expect(late.destroy).toHaveBeenCalled();
+  });
+  it("bounds a response body which never completes",async()=>{
+    const body=new Readable({read(){}});
+    const destroy=vi.spyOn(body,"destroy");
+    const value={statusCode:200,headers:{"content-type":"application/did+json"},body} as unknown as Dispatcher.ResponseData;
+    await expect(resolveFreshLabelerAuthority(did,{request:async()=>value,timeoutMs:10})).rejects.toThrow("deadline exceeded");
+    expect(destroy).toHaveBeenCalled();
   });
 });
