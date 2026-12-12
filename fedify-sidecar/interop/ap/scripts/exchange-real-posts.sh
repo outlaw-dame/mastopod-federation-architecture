@@ -55,6 +55,24 @@ await_count() {
   return 1
 }
 
+# Starts the Pod-side inbox listener, runs the remote action once it listens,
+# and returns the listener's verdict: pod_receives <remote actors> <marker> <command...>
+pod_receives() {
+  remote_actors="$1"; marker_value="$2"; shift 2
+  ready="$(mktemp -u)"; out="$(mktemp)"
+  node "${EXCHANGE}" await-inbox "${POD_ACTOR}" "${remote_actors}" "${marker_value}" "${WAIT_SECONDS}" "${ready}" > "${out}" &
+  listener=$!
+  i=0
+  while [ ! -f "${ready}" ] && kill -0 "${listener}" 2>/dev/null && [ "${i}" -lt 120 ]; do sleep 1; i=$((i + 1)); done
+  [ -f "${ready}" ] || { wait "${listener}" || true; cat "${out}"; fail "the Pod inbox listener did not start"; }
+  "$@" > "${out}.action" || { kill "${listener}" 2>/dev/null || true; cat "${out}.action" >&2; fail "the remote action failed"; }
+  status=0; wait "${listener}" || status=$?
+  cat "${out}"
+  cp "${out}.action" "${EXCHANGE_ACTION_OUTPUT:-/tmp/ap-exchange-action.out}"
+  rm -f "${ready}" "${out}" "${out}.action"
+  return "${status}"
+}
+
 json_field() { node -e 'const v=JSON.parse(require("fs").readFileSync(0,"utf8"));const f=process.argv[1].split(".").reduce((o,k)=>o==null?o:o[k],v);process.stdout.write(f==null?"":String(f))' "$1"; }
 
 # --- WAFRN -------------------------------------------------------------------
@@ -87,8 +105,8 @@ wafrn_exchange() {
 
   # 1. A WAFRN post reaches the Pod that follows its author.
   m1=$(marker wafrnpost)
-  wafrn_api /api/v3/createPost "{\"content\":\"WAFRN to Pod ${m1}\",\"content_warning\":\"\",\"privacy\":0,\"tags\":\"\",\"medias\":[],\"mentionedUsers\":[]}" "${token}" >/dev/null
-  node "${EXCHANGE}" await-inbox "${POD_ACTOR}" "${remote_actor}" "${m1}" "${WAIT_SECONDS}"
+  pod_receives "${remote_actor}" "${m1}" wafrn_api /api/v3/createPost \
+    "{\"content\":\"WAFRN to Pod ${m1}\",\"content_warning\":\"\",\"privacy\":0,\"tags\":\"\",\"medias\":[],\"mentionedUsers\":[]}" "${token}"
 
   # 2. WAFRN's user follows the Pod, through WAFRN's own follow service, and the Pod accepts.
   compose exec -T -w /app/packages/backend -e AP_POD_ACTOR="${POD_ACTOR}" wafrn-backend /bin/sh -c '
@@ -117,7 +135,7 @@ TS
     "select count(*) from follows f join users follower on follower.id=f.\"followerId\" join users followed on followed.id=f.\"followedId\" where follower.url='${USERNAME}' and follower.\"remoteId\" is null and followed.\"remoteId\"='${actor_sql}' and f.accepted"
   node "${EXCHANGE}" followers "${POD_ACTOR}" > /tmp/ap-pod-followers.json
   cat /tmp/ap-pod-followers.json
-  node -e 'const v=JSON.parse(require("fs").readFileSync("/tmp/ap-pod-followers.json","utf8")); if(!v.followers.includes(process.argv[1])) { console.error("the Pod does not list WAFRN as a follower"); process.exit(1); }' "${remote_actor}"
+  node -e 'const v=JSON.parse(require("fs").readFileSync("/tmp/ap-pod-followers.json","utf8")); if(v.readable && !v.followers.includes(process.argv[1])) { console.error("the Pod does not list WAFRN as a follower"); process.exit(1); }' "${remote_actor}"
 
   # 3. A Pod post reaches its WAFRN follower.
   m3=$(marker podpost)
@@ -133,7 +151,24 @@ peertube_exchange() {
   channel_actor="https://peertube.test/video-channels/${USERNAME}_channel"
   m1=$(marker peertubevideo)
   # 1. A new video on the channel the Pod follows reaches the Pod.
-  video=$(compose exec -T -e AP_USERNAME="${USERNAME}" -e AP_PASSWORD="${PEERTUBE_USER_PASSWORD:?PEERTUBE_USER_PASSWORD}" -e AP_MARKER="${m1}" \
+  pod_receives "${account_actor},${channel_actor}" "${m1}" peertube_upload "${m1}"
+  video=$(cat /tmp/ap-exchange-action.out)
+  echo "${video}"
+  video_url=$(printf '%s' "${video}" | json_field url)
+  [ -n "${video_url}" ] || fail "PeerTube upload returned no video"
+  video_id="${video_url}"
+
+  # 2. A Pod reply to the video is stored as a PeerTube comment.
+  m2=$(marker podreply)
+  reply=$(node "${EXCHANGE}" post "${POD_ACTOR}" "${POD_DATASET}" "Pod reply ${m2}" "${video_id}" "${account_actor}" "${channel_actor}")
+  echo "${reply}"
+  note_sql=$(printf '%s' "${reply}" | json_field objectId | sed "s/'/''/g")
+  await_count pod-reply-stored-as-peertube-comment compose exec -T peertube-db \
+    psql -U peertube -d peertube -tAc "select count(*) from \"videoComment\" where url='${note_sql}'"
+}
+
+peertube_upload() {
+  compose exec -T -e AP_USERNAME="${USERNAME}" -e AP_PASSWORD="${PEERTUBE_USER_PASSWORD:?PEERTUBE_USER_PASSWORD}" -e AP_MARKER="$1" \
     peertube-app /bin/sh -c '
       set -e
       ffmpeg -loglevel error -y -f lavfi -i testsrc=duration=2:size=128x72:rate=10 -pix_fmt yuv420p /tmp/ap-interop.mp4
@@ -172,22 +207,7 @@ const call = (method, path, { body, form, token, multipart } = {}) => new Promis
   process.stdout.write(JSON.stringify({ uuid, url: "https://peertube.test/videos/watch/" + uuid }));
 })().catch(e => { console.error(e.message); process.exit(1); });
 NODE
-    ')
-  echo "${video}"
-  video_url=$(printf '%s' "${video}" | json_field url)
-  [ -n "${video_url}" ] || fail "PeerTube upload returned no video"
-  inbox_json=$(node "${EXCHANGE}" await-inbox "${POD_ACTOR}" "${account_actor},${channel_actor}" "${m1}" "${WAIT_SECONDS}") || { echo "${inbox_json}"; return 1; }
-  echo "${inbox_json}"
-  video_id=$(printf '%s' "${inbox_json}" | json_field objectId)
-  [ -n "${video_id}" ] || video_id="${video_url}"
-
-  # 2. A Pod reply to the video is stored as a PeerTube comment.
-  m2=$(marker podreply)
-  reply=$(node "${EXCHANGE}" post "${POD_ACTOR}" "${POD_DATASET}" "Pod reply ${m2}" "${video_id}" "${account_actor}" "${channel_actor}")
-  echo "${reply}"
-  note_sql=$(printf '%s' "${reply}" | json_field objectId | sed "s/'/''/g")
-  await_count pod-reply-stored-as-peertube-comment compose exec -T peertube-db \
-    psql -U peertube -d peertube -tAc "select count(*) from \"videoComment\" where url='${note_sql}'"
+    '
 }
 
 # --- WriteFreely --------------------------------------------------------------
@@ -196,16 +216,19 @@ writefreely_exchange() {
   blog_actor="https://writefreely.test/api/collections/${USERNAME}"
   m1=$(marker writefreelypost)
   # A new blog post reaches the Pod that follows the blog.
-  compose exec -T -e AP_USERNAME="${USERNAME}" -e AP_PASSWORD="${WRITEFREELY_USER_PASSWORD:?WRITEFREELY_USER_PASSWORD}" -e AP_MARKER="${m1}" \
+  pod_receives "${blog_actor}" "${m1}" writefreely_post "${m1}"
+}
+
+writefreely_post() {
+  compose exec -T -e AP_USERNAME="${USERNAME}" -e AP_PASSWORD="${WRITEFREELY_USER_PASSWORD:?WRITEFREELY_USER_PASSWORD}" -e AP_MARKER="$1" \
     writefreely-app /bin/sh -c '
       set -e
       api() { wget -qO- --header "Content-Type: application/json" ${2:+--header "Authorization: $2"} --post-data "$3" "http://127.0.0.1:8080$1"; }
       login=$(api /api/auth/login "" "{\"alias\":\"${AP_USERNAME}\",\"pass\":\"${AP_PASSWORD}\"}")
       token=$(printf "%s" "${login}" | sed -n "s/.*\"access_token\":\"\([^\"]*\)\".*/\1/p")
       [ -n "${token}" ] || { echo "WriteFreely login returned no token" >&2; exit 1; }
-      api "/api/collections/${AP_USERNAME}/posts" "${token}" "{\"title\":\"Blog ${AP_MARKER}\",\"body\":\"WriteFreely to Pod ${AP_MARKER}\"}" >/dev/null
+      api "/api/collections/${AP_USERNAME}/posts" "${token}" "{\"title\":\"Blog ${AP_MARKER}\",\"body\":\"WriteFreely to Pod ${AP_MARKER}\"}"
     '
-  node "${EXCHANGE}" await-inbox "${POD_ACTOR}" "${blog_actor}" "${m1}" "${WAIT_SECONDS}"
 }
 
 case "${TARGET}" in

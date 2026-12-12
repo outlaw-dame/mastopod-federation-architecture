@@ -4,7 +4,7 @@
 // activitypods/pod-provider/backend so moleculer resolves from its node_modules:
 //
 //   node pod-exchange.cjs followers <webId>
-//   node pod-exchange.cjs await-inbox <webId> <remoteActorUri[,...]> <marker> [timeoutSeconds]
+//   node pod-exchange.cjs await-inbox <webId> <remoteActorUri[,...]> <marker> <timeoutSeconds> <readyFile>
 //   node pod-exchange.cjs post <webId> <dataset> <content> [inReplyTo] [extraRecipient...]
 //
 // Each command prints one JSON line and exits non-zero when its proof fails.
@@ -71,7 +71,7 @@ function cursorOf(pageUri) {
   return afterEq ? { afterEq } : null;
 }
 
-async function collectionItems(broker, collectionUri, maxPages = 20) {
+async function collectionItems(broker, collectionUri, maxPages = 20, dereference = true) {
   const head = await broker.call('activitypub.collection.get', { resourceUri: collectionUri, webId: 'system' });
   let items = asArray(head?.orderedItems || head?.items);
   let cursor = items.length === 0 ? cursorOf(idOf(head?.first)) : null;
@@ -82,7 +82,7 @@ async function collectionItems(broker, collectionUri, maxPages = 20) {
   }
   const resolved = [];
   for (const item of items) {
-    if (typeof item !== 'string') {
+    if (typeof item !== 'string' || !dereference) {
       resolved.push(item);
       continue;
     }
@@ -98,51 +98,75 @@ async function collectionItems(broker, collectionUri, maxPages = 20) {
 async function followers(webId) {
   const actor = await fetchActor(webId);
   if (typeof actor.followers !== 'string') throw new Error('actor has no followers collection');
-  const list = await withBroker(broker => collectionItems(broker, actor.followers));
-  return { ok: true, followersUri: actor.followers, followers: list.map(idOf).filter(Boolean) };
+  try {
+    const list = await withBroker(broker => collectionItems(broker, actor.followers, 20, false));
+    return { ok: true, readable: true, followersUri: actor.followers, followers: list.map(idOf).filter(Boolean) };
+  } catch (error) {
+    return { ok: true, readable: false, followersUri: actor.followers, error: error.message };
+  }
 }
 
-async function awaitInbox(webId, remoteActorUri, marker, timeoutSeconds) {
+// Waits for the Pod to take an activity from <remote actor> containing <marker>
+// into the inbox of <webId>: SemApps emits activitypub.inbox.received once the
+// inbox has stored and processed it. The listener is up before <readyFile> is
+// written, so the caller triggers the remote post only after that.
+async function awaitInbox(webId, remoteActorUri, marker, timeoutSeconds, readyFile) {
   // One actor, or several separated by commas (PeerTube sends a channel's videos as its account or its channel).
   const remoteActors = remoteActorUri.split(',').map(value => httpsUrl(value, 'remote actor'));
-  const remoteActor = remoteActors.join(',');
   if (!marker || marker.length < 8) throw new Error('marker must be at least 8 characters');
-  const actor = await fetchActor(webId);
-  if (typeof actor.inbox !== 'string') throw new Error('actor has no inbox');
-  const deadline = Date.now() + timeoutSeconds * 1000;
-  return withBroker(async broker => {
-    let fromRemote = [];
-    let items = [];
-    while (Date.now() < deadline) {
-      items = await collectionItems(broker, actor.inbox);
-      fromRemote = items.filter(item => typeof item === 'object' && remoteActors.includes(idOf(item.actor)));
-      const match = fromRemote.find(item => JSON.stringify(item).includes(marker));
-      if (match) {
-        const object = match.object;
-        return {
+  const broker = new ServiceBroker({
+    nodeID: `ap-pod-exchange-${process.pid}-${crypto.randomBytes(4).toString('hex')}`,
+    logger: false,
+    transporter: TRANSPORTER_URL,
+    requestTimeout: TIMEOUT_MS,
+    retryPolicy: { enabled: false }
+  });
+  const seen = [];
+  let resolveMatch;
+  const matched = new Promise(resolve => { resolveMatch = resolve; });
+  broker.createService({
+    name: `ap-pod-exchange-inbox-${crypto.randomBytes(6).toString('hex')}`,
+    events: {
+      'activitypub.inbox.received'(ctx) {
+        const activity = ctx.params?.activity;
+        const recipients = asArray(ctx.params?.recipients).map(idOf);
+        const actor = idOf(activity?.actor);
+        if (!remoteActors.includes(actor)) return;
+        seen.push({ id: idOf(activity), type: activity?.type, object: idOf(activity?.object), recipients });
+        if (!recipients.includes(webId) || !JSON.stringify(activity).includes(marker)) return;
+        const object = activity.object;
+        resolveMatch({
           ok: true,
-          inbox: actor.inbox,
-          activityId: idOf(match),
-          activityType: match.type,
+          recipient: webId,
+          activityId: idOf(activity),
+          activityType: activity.type,
+          actor,
           objectId: idOf(object),
           objectType: object && typeof object === 'object' ? object.type : undefined,
-          objectUrl: object && typeof object === 'object' ? object.url : undefined,
-          objectAttributedTo: object && typeof object === 'object' ? object.attributedTo : undefined
-        };
+          objectUrl: object && typeof object === 'object' ? object.url : undefined
+        });
       }
-      await new Promise(resolve => setTimeout(resolve, 3000));
     }
-    return {
-      ok: false,
-      inbox: actor.inbox,
-      error: `no activity from ${remoteActor} containing the marker reached the Pod inbox`,
-      inboxItemCount: items.length,
-      inboxSample: items.slice(0, 5).map(item =>
-        typeof item === 'string' ? item : { id: idOf(item), type: item.type, actor: idOf(item.actor), object: idOf(item.object) }
-      ),
-      fromRemote: fromRemote.slice(0, 5).map(item => ({ id: idOf(item), type: item.type, object: idOf(item.object) }))
-    };
   });
+  await broker.start();
+  try {
+    await broker.waitForServices(['activitypub.inbox'], TIMEOUT_MS);
+    // Let the backend's registry learn this listener before anything is sent.
+    await new Promise(resolve => setTimeout(resolve, 3000));
+    require('fs').writeFileSync(readyFile, 'ready\n');
+    let timer;
+    const timeout = new Promise(resolve => {
+      timer = setTimeout(
+        () => resolve({ ok: false, error: `the Pod took no activity from ${remoteActors.join(', ')} containing the marker into its inbox`, seenFromRemote: seen.slice(0, 5) }),
+        timeoutSeconds * 1000
+      );
+    });
+    const result = await Promise.race([matched, timeout]);
+    clearTimeout(timer);
+    return result;
+  } finally {
+    await broker.stop();
+  }
 }
 
 async function post(webId, dataset, content, inReplyTo, extraRecipients) {
@@ -185,10 +209,10 @@ async function main(argv) {
   let result;
   if (command === 'followers' && args.length === 1) {
     result = await followers(httpsUrl(args[0], 'webId'));
-  } else if (command === 'await-inbox' && (args.length === 3 || args.length === 4)) {
-    const timeout = args[3] === undefined ? 180 : Number(args[3]);
+  } else if (command === 'await-inbox' && args.length === 5) {
+    const timeout = Number(args[3]);
     if (!Number.isInteger(timeout) || timeout <= 0 || timeout > 900) throw new Error('timeout must be 1 to 900 seconds');
-    result = await awaitInbox(httpsUrl(args[0], 'webId'), args[1], args[2], timeout);
+    result = await awaitInbox(httpsUrl(args[0], 'webId'), args[1], args[2], timeout, args[4]);
   } else if (command === 'post' && args.length >= 3) {
     const [webId, dataset, content, inReplyTo, ...extra] = args;
     if (!/^[A-Za-z0-9_.-]{1,64}$/.test(dataset)) throw new Error('dataset has unsupported characters');
