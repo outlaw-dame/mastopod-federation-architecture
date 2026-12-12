@@ -21,6 +21,43 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
         "label:by-subject:did:plc:alice","label:by-subject:did:plc:bob"].map(key=>prefix+":"+key));
     }finally{await redis.quit();}
   });
+  it("atomically admits concurrent publishers and replays by sequence, not timestamp",async()=>{
+    const p=prefix+":atomic",peer=redis.duplicate({lazyConnect:true,maxRetriesPerRequest:1,enableOfflineQueue:false});
+    const one=new RedisModerationBridgeStore(redis,{prefix:p}),two=new RedisModerationBridgeStore(peer,{prefix:p});
+    const uri="did:plc:alice",src="did:plc:labeler";
+    const newer={uri,src,val:"newer",cts:"2026-12-12T00:00:01.000Z"};
+    const older={uri,src,val:"older",cts:"2026-12-12T00:00:00.000Z"};
+    try{
+      await peer.connect();
+      await one.addAtLabel(newer);
+      await two.addAtLabel(older);
+      await Promise.all([one.addAtLabel({...newer,val:"third"}),two.addAtLabel({...older,val:"fourth"})]);
+      const page=await one.readAtLabelEvents(0,2);
+      expect(page.head).toBe(4);expect(page.cursor).toBe(2);
+      expect(page.events.map(e=>e.label.val)).toEqual(["newer","older"]);
+      const next=await two.readAtLabelEvents(page.cursor,250);
+      expect(next.events.map(e=>e.seq)).toEqual([3,4]);
+      expect(next.events.map(e=>e.label.val).sort()).toEqual(["fourth","third"]);
+      expect(next.events.every(e=>!("_publicationId" in e.label))).toBe(true);
+      expect(await redis.zcard(p+":label:index")).toBe(4);
+      expect(await redis.zcard(p+":label:by-subject:"+uri)).toBe(4);
+      // Wrong-type subject must fail before any record or counter write.
+      const foreign="did:plc:wrong";
+      await redis.set(p+":label:by-subject:"+foreign,"wrong-type");
+      await expect(two.addAtLabel({...newer,uri:foreign})).rejects.toThrow("reconciliation");
+      expect(await redis.get(p+":label:seq")).toBe("4");
+      expect(await redis.exists(p+":label:5")).toBe(0);
+      expect(await redis.zcard(p+":label:index")).toBe(4);
+      // A historic missing record is never treated as an empty successful page.
+      await redis.del(p+":label:2");
+      await expect(one.readAtLabelEvents(0,4)).rejects.toThrow("gap");
+      await expect(one.readAtLabelEvents(5,1)).rejects.toThrow("ahead");
+    }finally{
+      await peer.quit();
+      await redis.del(...["label:seq","label:index","label:1","label:2","label:3","label:4","label:5",
+        "label:by-subject:"+uri,"label:by-subject:did:plc:wrong"].map(k=>p+":"+k));
+    }
+  });
   it("filters multiple patterns and source across pages and refuses a missing indexed row",async()=>{
     const store=new RedisModerationBridgeStore(redis,{prefix});
     const a="did:plc:alice",b="did:plc:bob",src="did:plc:labeler";
