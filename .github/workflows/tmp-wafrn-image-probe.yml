@@ -1,0 +1,22 @@
+name: TMP WAFRN image probe
+on:
+  push:
+    branches: [claude/federation-inbound-follows]
+    paths: ['.github/workflows/tmp-wafrn-image-probe.yml']
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Resolve WAFRN tags to digests and versions
+        run: |
+          set -u
+          token=$(curl -fsS "https://codeberg.org/v2/token?scope=repository:wafrn/wafrn-backend:pull&service=container_registry" | jq -r .token)
+          for tag in main preproduction sha-6912f55 sha-7112ed4 sha-f6d4e9f sha-fcd28ce; do
+            digest=$(curl -fsSI -H "Authorization: Bearer ${token}" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+              "https://codeberg.org/v2/wafrn/wafrn-backend/manifests/${tag}" | tr -d '\r' | awk 'tolower($1)=="docker-content-digest:"{print $2}')
+            version=$(docker run --rm --entrypoint sh "codeberg.org/wafrn/wafrn-backend@${digest}" -c 'node -p "require(\"./package.json\").version" 2>/dev/null; git log -1 --format=%cI 2>/dev/null; ls -la --time-style=full-iso package.json 2>/dev/null' 2>&1 | tr '\n' ' ')
+            echo "TAG ${tag} ${digest} ${version}"
+          done
