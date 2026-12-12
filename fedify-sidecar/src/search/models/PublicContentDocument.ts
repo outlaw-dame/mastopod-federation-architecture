@@ -87,8 +87,23 @@ export interface PublicContentDocument {
 }
 
 export interface PublicContentBridge {
-  /** cid: an ATProto copy's current CID, which a repost or like of it must name. */
-  copies?: Array<{ protocol: 'ap' | 'at'; uri: string; cid?: string }>;
+  /**
+   * cid: an ATProto copy's current CID, which a repost or like of it must name.
+   * likeCount, repostCount, replyCount: the copy's own counts on its network, as last read.
+   */
+  copies?: Array<{
+    protocol: 'ap' | 'at';
+    uri: string;
+    cid?: string;
+    likeCount?: number;
+    repostCount?: number;
+    replyCount?: number;
+  }>;
+  /**
+   * The origin server's own counts. With copies, `engagement` shows these plus the likes and
+   * reposts each copy collected on the other network (design pick 3, "origin plus copy totals").
+   */
+  originEngagement?: { likeCount?: number; repostCount?: number; replyCount?: number };
   standIn?: boolean;
   /** For a stand-in the bridge could not trace yet: the original's web address. */
   originalUrl?: string;

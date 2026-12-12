@@ -150,6 +150,16 @@ export const PublicContentMapping = {
               protocol: { type: 'keyword' },
               uri: { type: 'keyword' },
               cid: { type: 'keyword', index: false },
+              likeCount: { type: 'integer', index: false },
+              repostCount: { type: 'integer', index: false },
+              replyCount: { type: 'integer', index: false },
+            },
+          },
+          originEngagement: {
+            properties: {
+              likeCount: { type: 'integer', index: false },
+              repostCount: { type: 'integer', index: false },
+              replyCount: { type: 'integer', index: false },
             },
           },
           standIn: { type: 'boolean' },
