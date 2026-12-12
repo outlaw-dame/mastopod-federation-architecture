@@ -176,12 +176,6 @@ wafrn_diagnostics() {
       console.error("actor fetch failed:", e.code || "", e.message, e.response?.status || "");
     }
   ' >&2 || echo "WAFRN in-container actor fetch unavailable" >&2
-  # WAFRN's source as the pinned image ships it, kept with the run's evidence for reading.
-  evidence="${GITHUB_WORKSPACE:-.}/${EVIDENCE_DIR:-.}"
-  if [ -d "${evidence}" ] && [ ! -f "${evidence}/wafrn-backend-src.tgz" ]; then
-    compose exec -T wafrn-backend tar -C /app/packages -czf - --exclude=node_modules backend \
-      > "${evidence}/wafrn-backend-src.tgz" 2>/dev/null || echo "WAFRN source export unavailable" >&2
-  fi
   # WAFRN's own signed actor fetch, the step that fills its key cache, run once with its result shown.
   compose exec -T -w /app/packages/backend -e AP_INTEROP_ACTOR_URI="${ACTOR_URI}" wafrn-backend /bin/sh -c '
     pick() { find /app/packages/backend -name "$1" -not -path "*/node_modules/*" 2>/dev/null | grep "$2" | head -n 1 | sed "s/\.ts\$/.js/"; }
@@ -202,6 +196,10 @@ try {
 }
 process.exit(0)
 TS
+    echo "== ${petition%.js}.ts"; cat "${petition%.js}.ts"
+    echo "== outbound fetch guards"
+    grep -rnE "isPrivate|privateIp|private_ip|ssrf|SSRF|lookup|blockedIps|ipaddr|safeFetch|dispatcher" \
+      /app/packages/backend --include=*.ts --exclude-dir=node_modules 2>/dev/null | head -n 40
     timeout 90 /app/node_modules/.bin/tsx ap-interop-signed-fetch.ts 2>&1 | tail -n 40
     rm -f /app/packages/backend/ap-interop-signed-fetch.ts
   ' >&2 || echo "WAFRN signed actor fetch diagnostic unavailable" >&2
