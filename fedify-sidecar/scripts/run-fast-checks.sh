@@ -78,7 +78,17 @@ npm exec -- vitest run \
   src/at-adapter/repo/tests/PodRepoClient.test.ts \
   src/at-adapter/xrpc/tests/RepoXrpcRealRepo.test.ts \
   src/at-adapter/tests/Phase7Regression.test.ts \
-  src/at-adapter/tests/AtFirehosePublisher.test.ts \
+  src/at-adapter/firehose/tests/PodSequencerClient.test.ts \
+  src/at-adapter/firehose/tests/SequencerFirehoseSubscriptionManager.test.ts \
+  src/at-adapter/xrpc/tests/SubscribeReposSequencer.test.ts \
+  src/at-adapter/xrpc/tests/SyncReadsMultiShard.test.ts \
+  src/at-adapter/xrpc/tests/SyncListReposMerge.test.ts \
+  src/at-adapter/xrpc/tests/FirehoseClientIp.test.ts \
+  src/at-adapter/xrpc/tests/Phase3SmallFixes.test.ts \
+  src/at-adapter/relay/RelayCrawlRequester.test.ts \
+  src/at-adapter/auth/AtSessionSecret.test.ts \
+  src/at-adapter/tests/AtFirehoseWireFormat.test.ts \
+  src/utils/tests/internalAuthority.test.ts \
   src/protocol-bridge/tests/RealRepoProtocolParity.test.ts \
   src/protocol-bridge/identity/ObservedAtIdentityStore.scalability.test.ts \
   src/protocol-bridge/notifications/tests/CanonicalNotificationConsumerReliability.test.ts \

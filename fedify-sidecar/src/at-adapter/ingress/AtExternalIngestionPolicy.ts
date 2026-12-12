@@ -1,7 +1,7 @@
 /**
  * The verified Sync v1.1 firehose and unsigned Jetstream are alternative
  * external ingestion sources. They must never run together in one sidecar.
- * Keep local PDS publication (AtFirehoseRuntime) independent of this choice.
+ * Keep local PDS publication (the Pod sequencer tail) independent of this choice.
  */
 export type ExternalAtIngestionSource = "disabled" | "verified" | "jetstream-unverified";
 
