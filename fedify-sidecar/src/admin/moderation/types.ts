@@ -76,6 +76,8 @@ export const ACTION_TO_AT_LABEL: Record<ModerationAction, string> = {
  * Spec: https://atproto.com/specs/label
  */
 export interface AtLabel {
+  /** Version 1 for new protocol labels; older local candidates may lack it. */
+  ver?: number;
   /**
    * DID of the labeler service that created this label.
    * Must match the authenticated labeler DID.
