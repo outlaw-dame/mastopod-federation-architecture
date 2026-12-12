@@ -191,10 +191,6 @@ export class DefaultAtSessionTokenService implements AtSessionTokenService {
       return null;
     }
 
-    if (await this._isSignedOut(claims)) {
-      return null;
-    }
-
     const sessionFamilyId = _normalizeOptionalString(claims.sid)!;
     const previousRefreshTokenId = claims.jti;
     const nextRefreshTokenId = randomUUID();
@@ -206,6 +202,13 @@ export class DefaultAtSessionTokenService implements AtSessionTokenService {
     );
 
     if (rotation.kind !== 'rotated') {
+      return null;
+    }
+
+    // Checked after the rotation, against the family's sign-in time, so a
+    // sign-out recorded while this refresh was in flight still ends it; the
+    // tokens minted here carry the same family and are refused from then on.
+    if (await this._isSignedOut(rotation.family.canonicalAccountId, rotation.family.credential, _familySignInSeconds(rotation.family))) {
       return null;
     }
 
@@ -332,10 +335,6 @@ export class DefaultAtSessionTokenService implements AtSessionTokenService {
       return null;
     }
 
-    if (await this._isSignedOut(claims)) {
-      return null;
-    }
-
     const sessionFamilyId = _normalizeOptionalString(claims.sid);
     if (expectedScope === 'com.atproto.refresh') {
       if (!sessionFamilyId) {
@@ -367,6 +366,10 @@ export class DefaultAtSessionTokenService implements AtSessionTokenService {
         return null;
       }
 
+      if (await this._isSignedOut(family.canonicalAccountId, family.credential, _familySignInSeconds(family))) {
+        return null;
+      }
+
       return this._toSessionContext(claims, sessionFamilyId, family.handle);
     }
 
@@ -376,7 +379,17 @@ export class DefaultAtSessionTokenService implements AtSessionTokenService {
         return null;
       }
 
+      if (await this._isSignedOut(family.canonicalAccountId, family.credential, _familySignInSeconds(family))) {
+        return null;
+      }
+
       return this._toSessionContext(claims, sessionFamilyId, family.handle);
+    }
+
+    // A token outside any session family (the internal mint path) is judged
+    // by its own issue time.
+    if (await this._isSignedOut(claims.canonicalAccountId, claims.cred, claims.iat)) {
+      return null;
     }
 
     return this._toSessionContext(claims);
@@ -414,16 +427,24 @@ export class DefaultAtSessionTokenService implements AtSessionTokenService {
   }
 
   /**
-   * True when the owner signed this token's sessions out after it was issued
-   * (password reset or change, or its app password removed). A token issued in
-   * the same second as the sign-out is refused too.
+   * True when the owner signed the session out after it signed in (password
+   * reset or change, or its app password removed). For a session family the
+   * sign-in time is when the family was created, which refreshes never move,
+   * so no refresh can carry a session past a sign-out. A session that signed
+   * in during the same second as the sign-out is refused too.
    */
-  private async _isSignedOut(claims: JwtClaims): Promise<boolean> {
+  private async _isSignedOut(
+    canonicalAccountId: string,
+    credential: unknown,
+    signedInAtSeconds: number
+  ): Promise<boolean> {
     const cutoff = await this.revocationStore.cutoffFor(
-      claims.canonicalAccountId,
-      isSessionCredential(claims.cred) ? claims.cred : undefined
+      canonicalAccountId,
+      isSessionCredential(credential) ? credential : undefined
     );
-    return cutoff > 0 && claims.iat <= cutoff;
+    // An unreadable sign-in time cannot be shown to be after the cutoff.
+    if (!Number.isFinite(signedInAtSeconds)) return cutoff > 0;
+    return cutoff > 0 && signedInAtSeconds <= cutoff;
   }
 
   private _hasMatchingActiveFamily(
@@ -478,6 +499,11 @@ function _timingSafeEqual(a: Buffer, b: Buffer): boolean {
     diff |= left ^ right;
   }
   return diff === 0;
+}
+
+/** When the session family signed in, in UNIX seconds (NaN if the record is unreadable). */
+function _familySignInSeconds(family: SessionFamilyRecord): number {
+  return Math.floor(Date.parse(family.createdAt) / 1000);
 }
 
 function _normalizeOptionalString(value: unknown): string | undefined {

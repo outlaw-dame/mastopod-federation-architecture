@@ -6,6 +6,7 @@ import {
   RedisSessionRevocationStore,
   isSessionCredential,
 } from "./SessionRevocationStore.js";
+import { InMemorySessionFamilyStateStore } from "./SessionFamilyStateStore.js";
 import type { AtAccountResolver, AtPasswordVerifier, AtSessionContext } from "./AtSessionTypes.js";
 
 const ALICE = "https://pods.example.org/alice";
@@ -67,6 +68,45 @@ describe("ATProto password sessions after the owner signs them out", () => {
     await expect(tokens.rotateRefreshSession(rotatedA!.refreshJwt)).resolves.toBeNull();
     await expect(tokens.verifyAccessToken(byPassword.accessJwt)).resolves.toMatchObject({ scope: "full" });
     await expect(tokens.verifyAccessToken(byAppB.accessJwt)).resolves.toMatchObject({ credential: APP_B });
+  });
+
+  it("a refresh already in flight when the owner signs out cannot carry the session past it", async () => {
+    const families = new InMemorySessionFamilyStateStore();
+    const rotate = families.rotateFamily.bind(families);
+    let signOutDuringRotation = false;
+    families.rotateFamily = async (...args) => {
+      const result = await rotate(...args);
+      if (signOutDuringRotation) {
+        // The sign-out lands mid-refresh, and the refresh finishes in a later second.
+        await revocations.revoke(ALICE);
+        vi.advanceTimersByTime(2_000);
+      }
+      return result;
+    };
+    tokens = new DefaultAtSessionTokenService({ secret: SECRET, revocationStore: revocations, sessionStateStore: families });
+
+    const pair = await tokens.mintSessionPair(ctx(APP_A));
+    vi.advanceTimersByTime(5_000);
+    const first = await tokens.rotateRefreshSession(pair.refreshJwt);
+    expect(first).not.toBeNull();
+
+    vi.advanceTimersByTime(5_000);
+    signOutDuringRotation = true;
+    const second = await tokens.rotateRefreshSession(first!.refreshJwt);
+    signOutDuringRotation = false;
+    expect(second).toBeNull();
+    await expect(tokens.verifyAccessToken(first!.accessJwt)).resolves.toBeNull();
+    await expect(tokens.verifyRefreshToken(first!.refreshJwt)).resolves.toBeNull();
+  });
+
+  it("tokens minted by a refresh that finished just before the sign-out are refused too", async () => {
+    const pair = await tokens.mintSessionPair(ctx("password"));
+    vi.advanceTimersByTime(60_000);
+    const rotated = await tokens.rotateRefreshSession(pair.refreshJwt);
+    await revocations.revoke(ALICE);
+    vi.advanceTimersByTime(10_000);
+    await expect(tokens.verifyAccessToken(rotated!.accessJwt)).resolves.toBeNull();
+    await expect(tokens.rotateRefreshSession(rotated!.refreshJwt)).resolves.toBeNull();
   });
 
   it("another account's sign-out leaves these sessions alone", async () => {
