@@ -67,6 +67,12 @@ const REDIS_KEY_PREFIX = "sidecar:local:keypair:";
  */
 const inFlightKeyPairCreations = new Map<string, Promise<LocalKeyPair>>();
 
+
+/** Sets both halves of a key pair only when the hash does not exist yet. */
+const CREATE_KEY_PAIR_IF_ABSENT =
+  "if redis.call('exists', KEYS[1]) == 0 then " +
+  "redis.call('hset', KEYS[1], 'publicKeyPem', ARGV[1], 'privateKeyPem', ARGV[2]) return 1 end return 0";
+
 export class SidecarLocalSigningService {
   private readonly keyAliases: Map<string, string>;
 
@@ -118,12 +124,15 @@ export class SidecarLocalSigningService {
         privateKeyEncoding: { type: "pkcs8", format: "pem" },
       });
 
-      await this.redis.hset(redisKey, {
-        publicKeyPem: publicKey,
-        privateKeyPem: privateKey,
-      });
-
-      return { publicKeyPem: publicKey, privateKeyPem: privateKey };
+      // Store the pair only if no other replica stored one first, in one atomic step, and then
+      // use whatever is stored: two replicas starting together must end up signing with the same
+      // key, the one the actor document publishes.
+      await this.redis.eval(CREATE_KEY_PAIR_IF_ABSENT, 1, redisKey, publicKey, privateKey);
+      const stored = await this.redis.hgetall(redisKey);
+      if (!isStoredKeyPair(stored)) {
+        throw new Error(`Local signing key pair for ${keyIdentifier} could not be stored`);
+      }
+      return { publicKeyPem: stored["publicKeyPem"], privateKeyPem: stored["privateKeyPem"] };
     })();
 
     inFlightKeyPairCreations.set(keyIdentifier, creation);
