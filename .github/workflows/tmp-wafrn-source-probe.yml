@@ -16,6 +16,7 @@ jobs:
           docker pull -q "$img"
           docker run --rm --entrypoint /bin/sh "$img" -c '
             cd /app/packages/backend
-            grep -rlnE "Accept" activitypub queueProcessors --include=*.ts | grep -v spec | head
-            for f in $(grep -rlE "case .Accept.|AcceptActivity|acceptActivity" activitypub queueProcessors --include=*.ts | grep -v spec | head -4); do echo "=== $f"; cat "$f"; done
+            files=$(find activitypub queueProcessors -name "*.ts" ! -name "*.spec.ts")
+            grep -lE "Accept" $files | head -20
+            for f in $(grep -lE "case .Accept.|Accept.:|acceptActivity|AcceptActivity" $files | head -4); do echo "=== $f"; cat "$f"; done
           '
