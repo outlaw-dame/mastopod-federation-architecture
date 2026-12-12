@@ -54,6 +54,23 @@ https://inkwell.test {
   reverse_proxy inkwell-web:3000
 }
 
+https://peertube.test {
+  tls /certs/peertube.test.crt /certs/peertube.test.key
+  reverse_proxy peertube-app:9000
+}
+
+# WAFRN's backend serves WebFinger and /fediverse/* itself; its frontend isn't needed.
+https://wafrn.test {
+  tls /certs/wafrn.test.crt /certs/wafrn.test.key
+  reverse_proxy wafrn-backend:9000
+}
+
+# Reached only on WriteFreely's own network (docker-compose.writefreely.yml).
+https://writefreely.test {
+  tls /certs/writefreely.test.crt /certs/writefreely.test.key
+  reverse_proxy writefreely-app:8080
+}
+
 # Canonical public ActivityPods actor/key surface for the live federation proof.
 # The backend remains a host process so the exact PR checkout is exercised;
 # Caddy supplies the local trusted TLS name that remote implementations can
@@ -65,5 +82,13 @@ https://activitypods {
 
 https://activitypods.test {
   tls /certs/activitypods.test.crt /certs/activitypods.test.key
+  reverse_proxy host.docker.internal:3000
+}
+
+# The WAFRN lane's name for the Pods: WAFRN 2026.12 refuses to fetch any
+# .test, .local, .localhost, .invalid or .example host (its SSRF guard), and
+# .internal is the TLD ICANN reserved for private use.
+https://activitypods.internal {
+  tls /certs/activitypods.internal.crt /certs/activitypods.internal.key
   reverse_proxy host.docker.internal:3000
 }

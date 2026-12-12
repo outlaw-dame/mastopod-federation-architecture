@@ -1,0 +1,37 @@
+# WriteFreely (https://github.com/writefreely/writefreely, AGPL-3.0) v0.17.3,
+# the image its release workflow publishes, with SQLite. A blog is the actor
+# Pods follow (WriteFreely blogs can't follow anyone).
+#
+# WriteFreely refuses every federation fetch and delivery to a loopback,
+# private, link-local or CGNAT address, with no setting to allow one
+# (safeDialContext / isPublicIRI). So it sits alone on its own network in
+# 198.18.0.0/24, the RFC 2544 benchmarking range, which Go does not count as
+# private, and the proof router joins that network too
+# (docker-compose.writefreely-router.yml), answering there for activitypods.test
+# and writefreely.test. Nothing else is on that network, and the router keeps
+# its RFC1918 address on ap-interop for the host and the sidecar.
+services:
+  writefreely-app:
+    image: ghcr.io/writefreely/writefreely:v0.17.3@sha256:cf82aaddd1de1618c3a6c6804810b88d7799977f763671ac877b67e47502c784
+    command: ["-c", "/data/config.ini"]
+    environment:
+      # Go's TLS client reads the CA bundle from SSL_CERT_FILE: only the
+      # ephemeral harness CA, so certificate checks stay on.
+      SSL_CERT_FILE: /certs/rootCA.crt
+    volumes:
+      - ./runtime/writefreely:/data
+      - ./runtime/certs/rootCA.crt:/certs/rootCA.crt:ro
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 5s
+    networks:
+      - ap-writefreely-public
+
+networks:
+  ap-writefreely-public:
+    ipam:
+      config:
+        - subnet: 198.18.0.0/24

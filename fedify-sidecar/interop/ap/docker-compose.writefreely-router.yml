@@ -1,0 +1,11 @@
+# Used with docker-compose.real-activitypods.yml and docker-compose.writefreely.yml
+# when the proof router starts for the WriteFreely lane: the router joins
+# WriteFreely's own network (see docker-compose.writefreely.yml) and answers
+# there for the two hosts WriteFreely federates with.
+services:
+  ap-proof-router:
+    networks:
+      ap-writefreely-public:
+        aliases:
+          - activitypods.test
+          - writefreely.test

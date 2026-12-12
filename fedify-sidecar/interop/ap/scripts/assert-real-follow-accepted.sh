@@ -44,12 +44,12 @@ if [ -n "${COMPOSE_OVERLAY}" ]; then
 fi
 
 if [ -z "${TARGET}" ] || [ -z "${ACTOR_URI}" ]; then
-  echo "usage: assert-real-follow-accepted.sh <mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|friendica|castopod|inkwell> <actor-uri> [local-username]" >&2
+  echo "usage: assert-real-follow-accepted.sh <mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|friendica|castopod|inkwell|peertube|writefreely|wafrn> <actor-uri> [local-username]" >&2
   exit 2
 fi
 
 case "${TARGET}" in
-  mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|friendica|castopod|inkwell) ;;
+  mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|friendica|castopod|inkwell|peertube|writefreely|wafrn) ;;
   *) fail "unsupported target '${TARGET}'" ;;
 esac
 case "${EXPECTED_COUNT}:${ATTEMPTS}:${DELAY_SECONDS}" in
@@ -127,11 +127,88 @@ query_count() {
       compose exec -T inkwell-db /bin/sh -lc \
         "psql -U inkwell -d inkwell -v ON_ERROR_STOP=1 -tAc \"select count(*) from relationships r join remote_actors follower on follower.id=r.remote_actor_id join users target on target.id=r.following_id where follower.ap_id='${actor_sql}' and target.username='${username_sql}' and r.status='accepted';\""
       ;;
+    peertube)
+      # The Pod follows the user's default channel, <username>_channel.
+      compose exec -T peertube-db /bin/sh -lc \
+        "psql -U peertube -d peertube -v ON_ERROR_STOP=1 -tAc \"select count(*) from \\\"actorFollow\\\" af join actor follower on follower.id=af.\\\"actorId\\\" join actor target on target.id=af.\\\"targetActorId\\\" where follower.url='${actor_sql}' and target.\\\"preferredUsername\\\"='${username_sql}_channel' and target.\\\"serverId\\\" is null and af.state='accepted';\""
+      ;;
+    writefreely)
+      db_file="${SCRIPT_DIR}/../runtime/writefreely/writefreely.db"
+      if [ ! -f "${db_file}" ]; then
+        echo "WriteFreely persistence database is missing: ${db_file}" >&2
+        return 1
+      fi
+      sqlite3 "${db_file}" \
+        "PRAGMA busy_timeout=30000; select count(*) from remotefollows rf join remoteusers ru on ru.id=rf.remote_user_id join collections c on c.id=rf.collection_id where ru.actor_id='${actor_sql}' and c.alias='${username_sql}';"
+      ;;
+    wafrn)
+      compose exec -T wafrn-db /bin/sh -lc \
+        "psql -U wafrn -d wafrn -v ON_ERROR_STOP=1 -tAc \"select count(*) from follows f join users follower on follower.id=f.\\\"followerId\\\" join users target on target.id=f.\\\"followedId\\\" where follower.\\\"remoteId\\\"='${actor_sql}' and target.url='${username_sql}' and target.\\\"remoteId\\\" is null and f.accepted;\""
+      ;;
     castopod)
       compose exec -T castopod-db /bin/sh -lc \
         "MYSQL_PWD=\"\$MARIADB_PASSWORD\" mariadb --batch --skip-column-names -u castopod castopod -e \"select count(*) from cp_fediverse_follows f join cp_fediverse_actors follower on follower.id=f.actor_id join cp_fediverse_actors target on target.id=f.target_actor_id where follower.uri='${actor_sql}' and target.username='${username_sql}' and target.domain='castopod.test';\""
       ;;
   esac
+}
+
+wafrn_diagnostics() {
+  echo "WAFRN fail-closed persistence diagnostics:" >&2
+  compose exec -T wafrn-db /bin/sh -lc \
+    "psql -U wafrn -d wafrn -tAc \"
+      select 'remote_user_rows=' || count(*) || ',with_public_key=' || count(\\\"publicKey\\\") from users where \\\"remoteId\\\"='${actor_sql}';
+      select 'federated_hosts=' || coalesce(string_agg(\\\"displayName\\\" || ':blocked=' || blocked::text, ' '), 'none') from \\\"federatedHosts\\\";
+      select 'admin_has_key=' || (\\\"privateKey\\\" is not null)::text from users where url='${username_sql}';\"" >&2 \
+    || echo "WAFRN database diagnostics unavailable" >&2
+  for queue in getRemoteActorId inbox; do
+    counts=$(compose exec -T wafrn-redis /bin/sh -c \
+      "printf 'wait=%s active=%s failed=%s completed=%s' \$(redis-cli LLEN bull:${queue}:wait) \$(redis-cli LLEN bull:${queue}:active) \$(redis-cli ZCARD bull:${queue}:failed) \$(redis-cli ZCARD bull:${queue}:completed)" 2>/dev/null || printf 'unknown')
+    printf 'bullmq queue=%s %s\n' "${queue}" "${counts}" >&2
+  done
+  # A plain fetch of the Pod actor from inside WAFRN's container, without its SSRF guard.
+  compose exec -T -w /app/packages/backend -e AP_INTEROP_ACTOR_URI="${ACTOR_URI}" wafrn-backend node --input-type=module -e '
+    const { default: axios } = await import("axios");
+    try {
+      const r = await axios.get(process.env.AP_INTEROP_ACTOR_URI, { headers: { Accept: "application/activity+json,application/json" } });
+      const d = r.data;
+      console.error(JSON.stringify({ status: r.status, contentType: r.headers["content-type"], type: d?.type, preferredUsername: d?.preferredUsername, inbox: d?.inbox, sharedInbox: d?.endpoints?.sharedInbox, publicKeyIsArray: Array.isArray(d?.publicKey), publicKeyId: d?.publicKey?.id, hasPem: typeof d?.publicKey?.publicKeyPem === "string" }));
+    } catch (e) {
+      console.error("actor fetch failed:", e.code || "", e.message, e.response?.status || "");
+    }
+  ' >&2 || echo "WAFRN in-container actor fetch unavailable" >&2
+  # WAFRN's own signed actor fetch (through its SSRF guard), the step that fills its
+  # key cache, run once with its result shown.
+  compose exec -T -w /app/packages/backend -e AP_INTEROP_ACTOR_URI="${ACTOR_URI}" wafrn-backend /bin/sh -c '
+    pick() { find /app/packages/backend -name "$1" -not -path "*/node_modules/*" 2>/dev/null | grep "$2" | head -n 1 | sed "s/\.ts\$/.js/"; }
+    models=$(pick index.ts /models/)
+    options=$(pick backendOptions.ts /)
+    petition=$(pick getPetitionSigned.ts /)
+    ssrf=$(pick ssrfUtils.ts /utils/)
+    echo "modules: models=${models} options=${options} petition=${petition} ssrf=${ssrf}"
+    getent hosts "$(echo "${AP_INTEROP_ACTOR_URI}" | cut -d/ -f3)" || echo "actor host does not resolve"
+    cat > /app/packages/backend/ap-interop-signed-fetch.ts <<TS
+import { User } from "${models}"
+import { completeEnvironment } from "${options}"
+import { getPetitionSigned } from "${petition}"
+import { safeAxios } from "${ssrf}"
+try {
+  const r = await safeAxios.get(process.env.AP_INTEROP_ACTOR_URI as string, { headers: { Accept: "application/activity+json" }, validateStatus: () => true })
+  console.log("guarded fetch status:", r.status)
+} catch (error: any) {
+  console.log("guarded fetch failed:", error?.name ?? "", error?.code ?? "", error?.message ?? error, error?.cause?.message ?? "")
+}
+const admin = await User.findOne({ where: { url: completeEnvironment.adminUser } })
+try {
+  const result = await getPetitionSigned(admin, process.env.AP_INTEROP_ACTOR_URI as string)
+  console.log("signed fetch result:", JSON.stringify(result)?.slice(0, 400) ?? String(result))
+} catch (error: any) {
+  console.log("signed fetch threw:", error?.code ?? "", error?.message ?? error)
+}
+process.exit(0)
+TS
+    timeout 90 /app/node_modules/.bin/tsx ap-interop-signed-fetch.ts 2>&1 | tail -n 40
+    rm -f /app/packages/backend/ap-interop-signed-fetch.ts
+  ' >&2 || echo "WAFRN signed actor fetch diagnostic unavailable" >&2
 }
 
 pixelfed_diagnostics() {
@@ -238,6 +315,16 @@ case "${TARGET}" in
     ;;
   inkwell)
     compose logs --no-color inkwell-api inkwell-web >&2 || true
+    ;;
+  peertube)
+    compose logs --no-color peertube-app >&2 || true
+    ;;
+  writefreely)
+    compose logs --no-color writefreely-app >&2 || true
+    ;;
+  wafrn)
+    wafrn_diagnostics
+    compose logs --no-color wafrn-backend >&2 || true
     ;;
 esac
 exit 1
