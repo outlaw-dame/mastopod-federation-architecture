@@ -2750,14 +2750,15 @@ async function main() {
       });
     }
 
-    // /sharedInbox is an explicit per-pod shared inbox URL that actor documents
-    // may advertise.  It normalises to "/inbox" before queuing so ActivityPods
-    // always receives the canonical shared-inbox path for recipient resolution.
-    // This route is unconditional — when Fedify is active it handles "/inbox"
-    // directly; "/sharedInbox" goes through the sidecar-native raw path whose
-    // inbound worker performs its own signature verification (fail-closed).
+    // /sharedInbox is another name for the provider's shared inbox. It is queued
+    // under its own path because the sender signed "(request-target): post
+    // /sharedInbox"; verifying it as "/inbox" would refuse every copy. The
+    // inbound worker passes it to ActivityPods as the shared inbox (/inbox),
+    // which works out which Pods it is for. This route is unconditional: when
+    // Fedify is active it handles "/inbox" directly; "/sharedInbox" goes through
+    // the sidecar-native raw path, which verifies the signature itself.
     app.post("/sharedInbox", async (request, reply) => {
-      await enqueueRawInboundRequest(request, reply, "/inbox");
+      await enqueueRawInboundRequest(request, reply, "/sharedInbox");
     });
 
     app.post("/users/:username/inbox", async (request, reply) => {

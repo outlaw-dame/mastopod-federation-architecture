@@ -2615,8 +2615,10 @@ export class InboundWorker {
   ): Promise<{ success: boolean; permanent?: boolean; error?: string }> {
     try {
       // Determine target inbox from path
-      // Path format: /users/{username}/inbox or /{username}/inbox
-      const targetInbox = `${this.config.activityPodsUrl}${envelope.path}`;
+      // Path format: /users/{username}/inbox or /{username}/inbox, or the
+      // shared inbox (/inbox, also taken at /sharedInbox), which ActivityPods
+      // resolves to the Pods the activity is for.
+      const targetInbox = `${this.config.activityPodsUrl}${toActivityPodsInboxPath(envelope.path)}`;
       const isBenchmark = envelope.headers?.["x-sidecar-benchmark"] === "1";
 
       const response = await request(
@@ -2723,4 +2725,9 @@ function sameOrigin(a: string, b: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** The shared inbox is taken at /inbox and /sharedInbox; ActivityPods serves it at /inbox. */
+export function toActivityPodsInboxPath(path: string): string {
+  return path === "/sharedInbox" ? "/inbox" : path;
 }
