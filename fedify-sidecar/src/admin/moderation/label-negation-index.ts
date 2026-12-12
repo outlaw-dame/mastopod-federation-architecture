@@ -4,7 +4,8 @@ import {readLabelPublicationSnapshot,type ReplayKeys} from "./label-publication.
 import {encodeVerifiedLabelFrame} from "./label-stream-frame.js";
 import {labelNegationIdentity} from "./label-negation-backfill.js";
 
-type Authority={did:string;key:KeyObject};
+export type LabelReplayAuthority={did:string;key:KeyObject};
+type Authority=LabelReplayAuthority;
 const MAX_PAGE=64;
 const digest=(value:string)=>createHash("sha256").update(value).digest("hex");
 function generation(authority:Authority){
@@ -94,13 +95,34 @@ for i=1,count do
 end
 return result
 `;
+// Live events are never retrospectively suppressed. Their exact signed
+// source records and generation still must have reached the projection.
+const LIVE=COMMON+`
+local cursor=integer(ARGV[2])
+local watermark=state()
+local source=head()
+local count=#KEYS-3
+if cursor<0 or cursor>source or watermark>source or count>64 or cursor+count>source then
+  error('LABEL_NEGATION_PAGE')
+end
+if watermark<cursor+count then error('LABEL_NEGATION_INDEX_NOT_CURRENT') end
+for i=1,count do
+  local field,neg,cts=validateRow(i,cursor)
+  local previous=redis.call('HGET',KEYS[3],field)
+  if not previous then error('LABEL_NEGATION_MISSING_TUPLE') end
+  local old=checkedValue(previous)
+  if neg=='1' and (not old or old<cts) then error('LABEL_NEGATION_INCONSISTENT_TUPLE') end
+end
+return string.format('%.0f',source)
+`;
 const CHECKPOINT=COMMON+`
 local cursor=state()
 local source=head()
 if cursor>source then error('LABEL_NEGATION_WATERMARK_AHEAD') end
 return {string.format('%.0f',cursor),string.format('%.0f',source)}
 `;
-type IndexKeys=ReplayKeys&{projection:string};
+export type LabelNegationIndexKeys=ReplayKeys&{projection:string};
+type IndexKeys=LabelNegationIndexKeys;
 
 /** Recover a durable checkpoint independently after restart or an uncertain
  * projection acknowledgement. No writes or history scan; generation and
@@ -156,4 +178,17 @@ export async function readIndexedLabelBackfill(redis:Redis,keys:IndexKeys,author
   if(!Array.isArray(result)||result.length!==p.rows.length||result.some(v=>v!==0&&v!==1))
     throw new Error("Invalid label negation replay response");
   return {head:p.page.head,cursor:p.page.cursor,events:p.rows.filter((_,i)=>result[i]===1).map(({seq,frame})=>({seq,frame}))};
+}
+
+/** Read exact signed live events without historical filtering. Publication
+ * may advance after the initial bounded read; never skip the unread suffix.
+ * A generation change, lagging checkpoint or damaged source refuses output.
+ */
+export async function readVerifiedLabelLivePage(redis:Redis,keys:IndexKeys,authority:Authority,cursor:number,limit=MAX_PAGE){
+  const gen=generation(authority);
+  const p=await prepare(redis,keys,authority,cursor,limit);
+  const result=await redis.eval(LIVE,p.keys.length,...p.keys,gen,String(cursor),String(p.page.head),...p.args);
+  if(typeof result!=="string"||!/^\d+$/u.test(result)||!Number.isSafeInteger(Number(result))||Number(result)<p.page.head)
+    throw new Error("Invalid verified live label page");
+  return {head:Number(result),cursor:p.page.cursor,events:p.rows.map(({seq,frame})=>({seq,frame}))};
 }
