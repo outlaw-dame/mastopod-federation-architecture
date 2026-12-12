@@ -145,7 +145,15 @@ export class PublicContentIndexWriter {
    * including suffixes hidden behind an earlier source-index failure.
    */
   async onUpsertBatch(events: SearchPublicUpsertV1[]): Promise<void> {
-    if (events.length <= 1 || !this.osClient.getMany || !this.osClient.upsertMany) {
+    // A bridged copy can create or move the document another event in the same
+    // batch writes to, which the existence lookup below cannot see. Such
+    // batches are rare: write them in order.
+    if (
+      events.length <= 1 ||
+      !this.osClient.getMany ||
+      !this.osClient.upsertMany ||
+      events.some((event) => detectBridgedCopy(event) !== null)
+    ) {
       for (let i = 0; i < events.length; i++) {
         try {
           await this.onUpsert(events[i]!);
@@ -303,6 +311,12 @@ export class PublicContentIndexWriter {
             indexedAt: new Date().toISOString(),
           });
         }
+        // Point the copy's alias back at its own (empty) id, so a replayed or
+        // retried delete of the same copy finds nothing and leaves the original.
+        await this.publishCopyAlias(
+          { protocol: event.stableDocId.startsWith('at:') ? 'at' : 'ap', uri: copyUri },
+          event.stableDocId,
+        );
         return;
       }
     }
@@ -364,6 +378,8 @@ export class PublicContentIndexWriter {
     // The original may itself be merged into another document (our own users' posts).
     const targetDocId = await this.resolveDeleteStableDocId(originalDocId);
     const existing = await this.osClient.get(targetDocId);
+    // An earlier delivery that could not be traced left the copy under its own id.
+    await this.dropUntracedStandIn(event.stableDocId, copy, targetDocId);
 
     if (existing && !existing.bridge?.standIn) {
       // The original is indexed: only remember the copy.
@@ -398,6 +414,27 @@ export class PublicContentIndexWriter {
     await this.osClient.upsert(targetDocId, doc);
     await this.publishCopyAlias(copy, targetDocId);
     if (!existing) this.bridged.onStandIn?.(claim, targetDocId);
+  }
+
+  /**
+   * Remove the stand-in an untraced copy left under its own id, once the copy
+   * is traced to its original. The copy's alias still pointing at its own id is
+   * what marks it, so a traced copy costs one alias read and no extra search
+   * request.
+   */
+  private async dropUntracedStandIn(
+    ownId: string,
+    copy: { protocol: 'ap' | 'at'; uri: string },
+    targetDocId: string,
+  ): Promise<void> {
+    if (ownId === targetDocId) return;
+    const aliased =
+      copy.protocol === 'ap' ? await this.aliasCache.getByApUri(copy.uri) : await this.aliasCache.getByAtUri(copy.uri);
+    if (aliased !== ownId) return;
+    const stray = await this.osClient.get(ownId);
+    if (stray?.bridge?.standIn && (stray.bridge.copies ?? []).every((entry) => entry.uri === copy.uri)) {
+      await this.osClient.delete(ownId);
+    }
   }
 
   private async publishCopyAlias(copy: { protocol: 'ap' | 'at'; uri: string }, targetDocId: string): Promise<void> {
