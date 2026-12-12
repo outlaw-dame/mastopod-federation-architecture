@@ -11,6 +11,7 @@ import {
   parseLitePubRelayActorUrls,
   parseRelayActorUrls,
   validateRelayActorUrl,
+  isFollowOnlyRelay,
   resolveRelayActorUrls,
 } from "./ApRelaySubscriptionService.js";
 
@@ -206,6 +207,36 @@ describe("validateRelayActorUrl", () => {
       "https://relay.fedi.buzz/instance/mastodon.social",
     );
     expect(validateRelayActorUrl("https://[2001:db8::1]/actor")).not.toBeNull();
+  });
+});
+
+describe("follow-only relays", () => {
+  it("recognises relay.fedi.buzz feeds and no others", () => {
+    expect(isFollowOnlyRelay("https://relay.fedi.buzz/instance/mastodon.social")).toBe(true);
+    expect(isFollowOnlyRelay("https://relay.fedi.buzz/tag/fediverse")).toBe(true);
+    expect(isFollowOnlyRelay("https://relay.example/actor")).toBe(false);
+  });
+
+  it("gets no copies of our posts even once it has accepted us", async () => {
+    const buzz = "https://relay.fedi.buzz/instance/mastodon.social";
+    const redis = fakeRedis();
+    const service = new ApRelaySubscriptionService(redis as any, { enqueueOutboxIntent: vi.fn() } as any, {
+      relayActorUrls: [buzz, RELAY],
+      localActorUri: LOCAL,
+      domain: "pods.test",
+    });
+    for (const url of [buzz, RELAY]) {
+      await (service as any).saveState(url, {
+        lastFollowAt: Date.now(),
+        acceptedAt: Date.now(),
+        errorCount: 0,
+        inboxUrl: url === buzz ? "https://relay.fedi.buzz/instance/mastodon.social/inbox" : "https://relay.test/inbox",
+      });
+    }
+
+    const targets = await service.getAcceptedRelayTargets();
+
+    expect(targets.map((t) => t.relayActorUrl)).toEqual([RELAY]);
   });
 });
 

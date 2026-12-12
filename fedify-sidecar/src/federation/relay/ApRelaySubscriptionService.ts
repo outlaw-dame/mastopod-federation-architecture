@@ -207,6 +207,21 @@ function isPrivateIpv4(address: string): boolean {
 }
 
 /**
+ * Relays that only send. buzzrelay (relay.fedi.buzz) describes itself as "a follow-only ActivityPub
+ * relay that connects to Mastodon's Streaming API": it streams the instances and hashtags it is
+ * asked for and does not pass on posts its subscribers send it.
+ */
+const FOLLOW_ONLY_RELAY_HOSTS: ReadonlySet<string> = new Set(["relay.fedi.buzz"]);
+
+export function isFollowOnlyRelay(relayActorUrl: string): boolean {
+  try {
+    return FOLLOW_ONLY_RELAY_HOSTS.has(new URL(relayActorUrl).hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Validate and normalise a relay actor URL.
  * Returns null if the URL is invalid or unsafe.
  */
@@ -665,6 +680,9 @@ export class ApRelaySubscriptionService {
     }
     const targets: AcceptedRelayTarget[] = [];
     for (const relayActorUrl of this.relayActorUrls) {
+      // A follow-only relay never passes on what is sent to it: posting there would only cost a
+      // signed request per post.
+      if (isFollowOnlyRelay(relayActorUrl)) continue;
       const state = await this.loadState(relayActorUrl);
       if (!isAccepted(state) || !state.inboxUrl) continue;
       let inbox: URL;
