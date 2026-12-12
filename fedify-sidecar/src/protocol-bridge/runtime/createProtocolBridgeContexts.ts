@@ -36,6 +36,11 @@ export interface ProtocolBridgeContextOptions {
     keep(imageUrl: string, holder: string, accounts?: readonly string[]): Promise<string | null>;
     release(holder: string): Promise<void>;
   };
+  /**
+   * Projection only: points an interaction at the bridge's copy of a post on
+   * the network it wasn't written on (BridgedTargetResolver).
+   */
+  bridgedTargets?: (ref: CanonicalObjectRef) => Promise<CanonicalObjectRef>;
 }
 
 export function createProtocolBridgeContexts(
@@ -77,6 +82,13 @@ export function createProtocolBridgeContexts(
     translationContext,
     projectionContext: {
       ...translationContext,
+      ...(options.bridgedTargets
+        ? {
+            resolveObjectRef: async (ref: CanonicalObjectRef) =>
+              options.bridgedTargets!(await translationContext.resolveObjectRef(ref)),
+            resolveBridgedObjectRef: options.bridgedTargets,
+          }
+        : {}),
       buildIntentId: buildCanonicalIntentId,
     },
   };

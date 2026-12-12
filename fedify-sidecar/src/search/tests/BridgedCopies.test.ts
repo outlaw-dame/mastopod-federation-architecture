@@ -13,6 +13,7 @@ import { DefaultSearchDedupService } from '../aliases/SearchDedupService.js';
 import { detectBridgedCopy, type BridgedCopyClaim, type BridgedOriginLocator } from '../aliases/BridgedCopy.js';
 import { HttpBridgedOriginLocator } from '../aliases/BridgedOriginLocator.js';
 import { BridgedOriginPuller } from '../aliases/BridgedOriginPull.js';
+import { InMemoryBridgedCopyStore } from '../aliases/BridgedCopyStore.js';
 import type { IdentityAliasResolver, ResolvedIdentity } from '../identity/IdentityAliasResolver.js';
 import type { EventPublisher } from '../../core-domain/events/CoreIdentityEvents.js';
 import type { SearchPublicDeleteV1, SearchPublicUpsertV1 } from '../events/SearchEvents.js';
@@ -121,12 +122,15 @@ describe('indexing bridged copies', () => {
   let ap: ApSearchProjector;
   let at: AtSearchProjector;
   let standIns: Array<{ claim: BridgedCopyClaim; docId: string }>;
+  let copyStore: InMemoryBridgedCopyStore;
 
   function build(locator?: BridgedOriginLocator) {
     store = new InMemoryOpenSearchClient();
     aliases = new InMemorySearchDocAliasCache();
     standIns = [];
+    copyStore = new InMemoryBridgedCopyStore();
     const writer = new PublicContentIndexWriter(store, aliases, new DefaultSearchDedupService(aliases), {
+      copyStore,
       ...(locator ? { locator } : {}),
       onStandIn: (claim, docId) => standIns.push({ claim, docId }),
     });
@@ -282,6 +286,19 @@ describe('indexing bridged copies', () => {
     expect(docs).toHaveLength(1);
     expect(docs[0]).toMatchObject({ text: 'native', bridge: { copies: [{ protocol: 'at', uri: DAVE_COPY }] } });
     expect(await aliases.getByAtUri(DAVE_COPY)).toBe(`ap:${DAVE_POST}`);
+  });
+
+  it('records each copy, with its CID, for interactions sent to the other network', async () => {
+    build({ locate: async () => ({ docId: `ap:${DAVE_POST}` }) });
+    await ap.onApFirehoseEvent(erinCopy());
+    expect(await copyStore.getCopy({ protocol: 'at', id: ERIN_POST })).toEqual({ protocol: 'ap', uri: ERIN_COPY });
+    expect(await copyStore.isAccountMarkedBridged({ protocol: 'at', id: ERIN_DID })).toBe(true);
+
+    await at.onAtCommitEvent(
+      atCreate(DAVE_BRIDGED_DID, DAVE_COPY, { $type: 'app.bsky.feed.post', text: 'copy', createdAt: '2026-12-12T18:00:00Z', bridgyOriginalUrl: DAVE_POST_URL }),
+      'remote',
+    );
+    expect(await copyStore.getCopy({ protocol: 'ap', id: DAVE_POST })).toEqual({ protocol: 'at', uri: DAVE_COPY, cid: 'bafycid' });
   });
 
   it('keeps an untraced ATProto copy under its own id, marked as a bridged stand-in', async () => {

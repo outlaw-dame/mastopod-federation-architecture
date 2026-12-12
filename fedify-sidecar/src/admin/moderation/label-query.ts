@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { decodeCompactLabelSignature } from "./label-signature.js";
 import type { AtLabel, ModerationBridgeStore } from "./types.js";
 
 const MAX_FILTERS = 20;
@@ -61,14 +62,7 @@ function wire(label: AtLabel): Record<string,unknown> {
   if(label.sig!==undefined) {
     // The legacy store writes canonical base64; the old in-memory HTTP
     // path wrote base64url. Decode both strictly, publish Lexicon bytes.
-    let bytes: Buffer;
-    if(label.sig instanceof Uint8Array)bytes=Buffer.from(label.sig);
-    else if(typeof label.sig==="string" && label.sig.length<=88 && /^[A-Za-z0-9+/_-]+={0,2}$/u.test(label.sig)){
-      bytes=Buffer.from(label.sig,"base64");
-      const plain=label.sig.replace(/=+$/u,"").replace(/-/gu,"+").replace(/_/gu,"/");
-      if(bytes.toString("base64").replace(/=+$/u,"")!==plain)throw new Error("Invalid label signature encoding");
-    } else throw new Error("Invalid label signature");
-    if(bytes.length!==64)throw new Error("Invalid label signature length");
+    const bytes=decodeCompactLabelSignature(label.sig);
     out["sig"]={"$bytes":bytes.toString("base64")};
   }
   // Versioned signature emission and key provenance are a separate gate.
