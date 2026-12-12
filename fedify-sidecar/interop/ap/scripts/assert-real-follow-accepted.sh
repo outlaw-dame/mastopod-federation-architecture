@@ -177,25 +177,32 @@ wafrn_diagnostics() {
     }
   ' >&2 || echo "WAFRN in-container actor fetch unavailable" >&2
   # WAFRN's own signed actor fetch, the step that fills its key cache, run once with its result shown.
-  compose exec -T -w /app/packages/backend -e AP_INTEROP_ACTOR_URI="${ACTOR_URI}" wafrn-backend /bin/sh -c '
+  compose exec -T -e AP_INTEROP_ACTOR_URI="${ACTOR_URI}" wafrn-backend /bin/sh -c '
+    root=$(dirname "$(find / -xdev -name getPetitionSigned.ts -not -path "*/node_modules/*" 2>/dev/null | head -n 1)")
+    root=${root%/utils/activitypub}
+    echo "WAFRN backend root: ${root:-not found}"
+    [ -n "${root}" ] || exit 0
+    cd "${root}"
     for f in utils/activitypub/getPetitionSigned.ts utils/queueProcessors/getRemoteActorIdProcessor.ts; do
       echo "== ${f}"; sed -n "1,120p" "${f}"
     done
-    cat > /tmp/ap-interop-signed-fetch.ts <<"TS"
-import { User } from "/app/packages/backend/models/index.js"
-import { completeEnvironment } from "/app/packages/backend/utils/backendOptions.js"
-import { getPetitionSigned } from "/app/packages/backend/utils/activitypub/getPetitionSigned.js"
+    tsx=$(find "${root}" / -xdev -path "*/node_modules/.bin/tsx" 2>/dev/null | head -n 1)
+    echo "tsx: ${tsx:-not found}"
+    cat > "${root}/ap-interop-signed-fetch.ts" <<"TS"
+import { User } from "./models/index.js"
+import { completeEnvironment } from "./utils/backendOptions.js"
+import { getPetitionSigned } from "./utils/activitypub/getPetitionSigned.js"
 const admin = await User.findOne({ where: { url: completeEnvironment.adminUser } })
-const origError = console.error
 try {
   const result = await getPetitionSigned(admin, process.env.AP_INTEROP_ACTOR_URI as string)
   console.log("signed fetch result:", JSON.stringify(result)?.slice(0, 400) ?? String(result))
 } catch (error: any) {
-  origError("signed fetch threw:", error?.code ?? "", error?.message ?? error)
+  console.log("signed fetch threw:", error?.code ?? "", error?.message ?? error)
 }
 process.exit(0)
 TS
-    timeout 60 ./node_modules/.bin/tsx /tmp/ap-interop-signed-fetch.ts 2>&1 | tail -n 40
+    [ -n "${tsx}" ] && timeout 90 "${tsx}" ap-interop-signed-fetch.ts 2>&1 | tail -n 40
+    rm -f "${root}/ap-interop-signed-fetch.ts"
   ' >&2 || echo "WAFRN signed actor fetch diagnostic unavailable" >&2
 }
 
