@@ -1,0 +1,63 @@
+# WAFRN (https://codeberg.org/wafrn/wafrn, AGPL-3.0), the backend image its
+# release publishes on Codeberg's registry, run the way its own
+# docker-compose.default.yml runs it: PostgreSQL 17, Redis and the backend
+# listening on 9000, with the queue workers in the same process
+# (USE_WORKERS=true). The Angular frontend isn't needed for federation: the
+# proof router sends wafrn.test straight to the backend, which serves
+# WebFinger and /fediverse/*. bootstrap-wafrn-account.sh writes
+# runtime/wafrn.env (secrets, and every Redis host variable the pinned image
+# reads, pointed at wafrn-redis).
+services:
+  wafrn-db:
+    image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+    environment:
+      POSTGRES_USER: wafrn
+      POSTGRES_PASSWORD: ${WAFRN_DB_PASSWORD:?WAFRN_DB_PASSWORD is required}
+      POSTGRES_DB: wafrn
+    shm_size: 256mb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wafrn -d wafrn"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - ap_interop_wafrn_db:/var/lib/postgresql/data
+    networks:
+      - ap-interop
+
+  wafrn-redis:
+    image: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      - ap-interop
+
+  wafrn-backend:
+    image: ${WAFRN_IMAGE:-codeberg.org/wafrn/wafrn-backend:2026.12.01}
+    depends_on:
+      wafrn-db:
+        condition: service_healthy
+      wafrn-redis:
+        condition: service_healthy
+    env_file:
+      - ./runtime/wafrn.env
+    environment:
+      # WAFRN's HTTP client is Node's: trust the ephemeral harness CA, keep certificate checks on.
+      NODE_EXTRA_CA_CERTS: /certs/rootCA.crt
+    volumes:
+      - ./runtime/certs/rootCA.crt:/certs/rootCA.crt:ro
+      - ./runtime/wafrn-frontend:/app/packages/frontend:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get({host:'127.0.0.1',port:9000,path:'/.well-known/host-meta',headers:{host:'wafrn.test'}}, r => process.exit(r.statusCode < 500 ? 0 : 1)).on('error', () => process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 90
+      start_period: 30s
+    networks:
+      - ap-interop
+
+volumes:
+  ap_interop_wafrn_db:

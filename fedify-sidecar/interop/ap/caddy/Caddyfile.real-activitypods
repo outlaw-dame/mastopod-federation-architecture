@@ -59,6 +59,12 @@ https://peertube.test {
   reverse_proxy peertube-app:9000
 }
 
+# WAFRN's backend serves WebFinger and /fediverse/* itself; its frontend isn't needed.
+https://wafrn.test {
+  tls /certs/wafrn.test.crt /certs/wafrn.test.key
+  reverse_proxy wafrn-backend:9000
+}
+
 # Reached only on WriteFreely's own network (docker-compose.writefreely.yml).
 https://writefreely.test {
   tls /certs/writefreely.test.crt /certs/writefreely.test.key

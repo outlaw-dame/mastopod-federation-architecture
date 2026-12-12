@@ -44,12 +44,12 @@ if [ -n "${COMPOSE_OVERLAY}" ]; then
 fi
 
 if [ -z "${TARGET}" ] || [ -z "${ACTOR_URI}" ]; then
-  echo "usage: assert-real-follow-accepted.sh <mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|friendica|castopod|inkwell|peertube|writefreely> <actor-uri> [local-username]" >&2
+  echo "usage: assert-real-follow-accepted.sh <mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|friendica|castopod|inkwell|peertube|writefreely|wafrn> <actor-uri> [local-username]" >&2
   exit 2
 fi
 
 case "${TARGET}" in
-  mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|friendica|castopod|inkwell|peertube|writefreely) ;;
+  mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|friendica|castopod|inkwell|peertube|writefreely|wafrn) ;;
   *) fail "unsupported target '${TARGET}'" ;;
 esac
 case "${EXPECTED_COUNT}:${ATTEMPTS}:${DELAY_SECONDS}" in
@@ -140,6 +140,10 @@ query_count() {
       fi
       sqlite3 "${db_file}" \
         "PRAGMA busy_timeout=30000; select count(*) from remotefollows rf join remoteusers ru on ru.id=rf.remote_user_id join collections c on c.id=rf.collection_id where ru.actor_id='${actor_sql}' and c.alias='${username_sql}';"
+      ;;
+    wafrn)
+      compose exec -T wafrn-db /bin/sh -lc \
+        "psql -U wafrn -d wafrn -v ON_ERROR_STOP=1 -tAc \"select count(*) from follows f join users follower on follower.id=f.\\\"followerId\\\" join users target on target.id=f.\\\"followedId\\\" where follower.\\\"remoteId\\\"='${actor_sql}' and target.url='${username_sql}' and target.\\\"remoteId\\\" is null and f.accepted;\""
       ;;
     castopod)
       compose exec -T castopod-db /bin/sh -lc \
@@ -258,6 +262,9 @@ case "${TARGET}" in
     ;;
   writefreely)
     compose logs --no-color writefreely-app >&2 || true
+    ;;
+  wafrn)
+    compose logs --no-color wafrn-backend >&2 || true
     ;;
 esac
 exit 1

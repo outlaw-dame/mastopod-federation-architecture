@@ -24,6 +24,7 @@ services:
           - inkwell.test
           - peertube.test
           - writefreely.test
+          - wafrn.test
           - activitypods.test
 
   # Containerized real-ActivityPods sidecar proof. Keeping this service on the

@@ -95,6 +95,12 @@ jobs:
             compose_overlay: fedify-sidecar/interop/ap/docker-compose.writefreely.yml
             actor_uri: https://writefreely.test/api/collections/interop
             remote_version: WriteFreely v0.17.3 (sha256:cf82aaddd1de1618c3a6c6804810b88d7799977f763671ac877b67e47502c784)
+          - target: wafrn
+            target_host: wafrn.test
+            activitypods_host: activitypods.test
+            compose_overlay: fedify-sidecar/interop/ap/docker-compose.wafrn.yml
+            actor_uri: https://wafrn.test/fediverse/blog/interop
+            remote_version: WAFRN 2026.12.01 (codeberg.org/wafrn/wafrn-backend)
     env:
       FEDERATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       ACTIVITYPODS_SHA: '719c81e8143d7675325a882655c6b708ea527542'
@@ -111,6 +117,7 @@ jobs:
       PEERTUBE_OVERLAY: fedify-sidecar/interop/ap/docker-compose.peertube.yml
       WRITEFREELY_OVERLAY: fedify-sidecar/interop/ap/docker-compose.writefreely.yml
       WRITEFREELY_ROUTER_OVERLAY: fedify-sidecar/interop/ap/docker-compose.writefreely-router.yml
+      WAFRN_OVERLAY: fedify-sidecar/interop/ap/docker-compose.wafrn.yml
       TARGET: ${{ matrix.target }}
       TARGET_HOST: ${{ matrix.target_host }}
       ACTIVITYPODS_HOST: ${{ matrix.activitypods_host }}
@@ -181,10 +188,13 @@ jobs:
           inkwell_secret_key_base="$(openssl rand -hex 64)"
           peertube_db_password="$(openssl rand -hex 32)"
           peertube_secret="$(openssl rand -hex 32)"
-          peertube_root_password="$(openssl rand -hex 32)"
-          peertube_user_password="$(openssl rand -hex 32)"
-          writefreely_user_password="$(openssl rand -hex 32)"
-          for value in "${activitypods_token}" "${sidecar_token}" "${password_verify_token}" "${oauth_refresh_enc_key}" "${pixelfed_db_password}" "${pixelfed_db_root_password}" "${pixelfed_app_key}" "${misskey_db_password}" "${misskey_setup_password}" "${misskey_user_password}" "${friendica_db_password}" "${friendica_db_root_password}" "${castopod_db_password}" "${castopod_db_root_password}" "${castopod_analytics_salt}" "${castopod_admin_password}" "${castopod_redis_password}" "${bonfire_db_password}" "${bonfire_secret_key_base}" "${bonfire_signing_salt}" "${bonfire_encryption_salt}" "${bonfire_release_cookie}" "${inkwell_db_password}" "${inkwell_secret_key_base}" "${peertube_db_password}" "${peertube_secret}" "${peertube_root_password}" "${peertube_user_password}" "${writefreely_user_password}"; do echo "::add-mask::${value}"; done
+          peertube_root_password="$(openssl rand -hex 16)"
+          peertube_user_password="$(openssl rand -hex 16)"
+          writefreely_user_password="$(openssl rand -hex 16)"
+          wafrn_db_password="$(openssl rand -hex 32)"
+          wafrn_admin_password="$(openssl rand -hex 16)"
+          wafrn_jwt_secret="$(openssl rand -base64 48 | tr -d '\n')"
+          for value in "${activitypods_token}" "${sidecar_token}" "${password_verify_token}" "${oauth_refresh_enc_key}" "${pixelfed_db_password}" "${pixelfed_db_root_password}" "${pixelfed_app_key}" "${misskey_db_password}" "${misskey_setup_password}" "${misskey_user_password}" "${friendica_db_password}" "${friendica_db_root_password}" "${castopod_db_password}" "${castopod_db_root_password}" "${castopod_analytics_salt}" "${castopod_admin_password}" "${castopod_redis_password}" "${bonfire_db_password}" "${bonfire_secret_key_base}" "${bonfire_signing_salt}" "${bonfire_encryption_salt}" "${bonfire_release_cookie}" "${inkwell_db_password}" "${inkwell_secret_key_base}" "${peertube_db_password}" "${peertube_secret}" "${peertube_root_password}" "${peertube_user_password}" "${writefreely_user_password}" "${wafrn_db_password}" "${wafrn_admin_password}" "${wafrn_jwt_secret}"; do echo "::add-mask::${value}"; done
           {
             echo "ACTIVITYPODS_TOKEN=${activitypods_token}"
             echo "SIDECAR_TOKEN=${sidecar_token}"
@@ -215,6 +225,9 @@ jobs:
             echo "PEERTUBE_ROOT_PASSWORD=${peertube_root_password}"
             echo "PEERTUBE_USER_PASSWORD=${peertube_user_password}"
             echo "WRITEFREELY_USER_PASSWORD=${writefreely_user_password}"
+            echo "WAFRN_DB_PASSWORD=${wafrn_db_password}"
+            echo "WAFRN_ADMIN_PASSWORD=${wafrn_admin_password}"
+            echo "WAFRN_JWT_SECRET=${wafrn_jwt_secret}"
           } >> "$GITHUB_ENV"
           printf '{"schema":"activitypods.activitypub.real-multi-run.v1","target":"%s","activityPodsSha":"%s","federationSha":"%s"}\n' \
             "${TARGET}" "${ACTIVITYPODS_SHA}" "${FEDERATION_SHA}" > "${EVIDENCE_DIR}/run-started.json"
@@ -337,6 +350,11 @@ jobs:
               AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_WRITEFREELY_OVERLAY="${WRITEFREELY_OVERLAY}" \
               AP_INTEROP_WRITEFREELY_USERNAME="${TARGET_USERNAME}" \
                 fedify-sidecar/interop/ap/scripts/bootstrap-writefreely-account.sh
+              ;;
+            wafrn)
+              AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_WAFRN_OVERLAY="${WAFRN_OVERLAY}" \
+              AP_INTEROP_WAFRN_USERNAME="${TARGET_USERNAME}" \
+                fedify-sidecar/interop/ap/scripts/bootstrap-wafrn-account.sh
               ;;
             *) exit 2 ;;
           esac
@@ -686,6 +704,7 @@ jobs:
             inkwell) docker compose -f "${COMPOSE_FILE}" -f "${INKWELL_OVERLAY}" logs --no-color inkwell-api inkwell-web 2>/dev/null || true ;;
             peertube) docker compose -f "${COMPOSE_FILE}" -f "${PEERTUBE_OVERLAY}" logs --no-color peertube-app 2>/dev/null || true ;;
             writefreely) docker compose -f "${COMPOSE_FILE}" -f "${WRITEFREELY_OVERLAY}" logs --no-color writefreely-app 2>/dev/null || true ;;
+            wafrn) docker compose -f "${COMPOSE_FILE}" -f "${WAFRN_OVERLAY}" logs --no-color wafrn-backend 2>/dev/null || true ;;
           esac
 
       - name: Stop isolated fixture
@@ -721,6 +740,9 @@ jobs:
           fi
           if [[ "${TARGET}" == writefreely ]]; then
             docker compose -f "${COMPOSE_FILE}" -f "${WRITEFREELY_OVERLAY}" down -v || true
+          fi
+          if [[ "${TARGET}" == wafrn ]]; then
+            docker compose -f "${COMPOSE_FILE}" -f "${WAFRN_OVERLAY}" down -v || true
           fi
           docker compose -f "${COMPOSE_FILE}" --profile mastodon --profile akkoma down -v || true
           cd activitypods/pod-provider
