@@ -6,6 +6,8 @@ on:
       - 'fedify-sidecar/src/search/**'
       - 'fedify-sidecar/src/delivery/**'
       - 'fedify-sidecar/src/federation/**'
+      - 'fedify-sidecar/package.json'
+      - 'fedify-sidecar/package-lock.json'
       - 'fedify-sidecar/src/streams/**'
       - 'fedify-sidecar/scripts/os4b-live-federation-*.ts'
       - '.github/workflows/opensearch-os4b-live-federation.yml'
