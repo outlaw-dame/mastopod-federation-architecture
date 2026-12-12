@@ -1,0 +1,32 @@
+name: TMP WAFRN source probe
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/tmp-wafrn-source-probe.yml'
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Print WAFRN follow, post and login routes
+        run: |
+          set -eu
+          img=codeberg.org/wafrn/wafrn-backend:main@sha256:696c14a03c891afca465e9a7801fa7c5bb89b3a588f49f0c126d60b03793d7e4
+          docker pull -q "$img"
+          docker run --rm --entrypoint /bin/sh "$img" -c '
+            cd /app/packages/backend
+            ls; ls routes
+            echo "=== route registrations"
+            grep -rnE "app\.(post|get)\(\s*[\x27\"]/api/(login|follow|v[0-9]+/createPost|createPost|user/follow)" routes | head -40
+            grep -rnE "(post|get)\([^,]*(login|follow|createPost)" routes | head -60
+            for f in $(grep -rlE "createPost|/follow" routes | head -6); do echo "=== $f"; sed -n "1,400p" "$f"; done
+            echo "=== login"
+            grep -rn "login" routes/users.ts | head
+            grep -n "/api/login" -A60 routes/users.ts | head -90
+            echo "=== follow util"
+            ls utils/activitypub | head -80
+            for f in $(find . -path ./node_modules -prune -o -name "*ollow*.ts" -print | grep -v node_modules | head -10); do echo "=== $f"; sed -n "1,200p" "$f"; done
+            echo "=== inbox create note"
+            ls activitypub 2>/dev/null | head -80
+          '
