@@ -3,6 +3,9 @@ import {performance} from "node:perf_hooks";
 import {readLabelNegationCheckpoint,readIndexedLabelBackfill,readVerifiedLabelLivePage,
   type LabelNegationIndexKeys,type LabelReplayAuthority} from "./label-negation-index.js";
 
+export class LabelReplayCursorAheadError extends Error {
+  constructor(){super('Label replay cursor ahead');this.name='LabelReplayCursorAheadError';}
+}
 const MAX_PAGE=64;
 const MAX_LEASE_MS=60_000;
 type Event={readonly seq:number;readonly frame:Uint8Array};
@@ -41,7 +44,7 @@ export class LabelReplaySession {
     const checkpoint=await readLabelNegationCheckpoint(redis,keys,stable,true);
     if(checkpoint.cursor!==checkpoint.head)throw new Error("Label replay projection is not current");
     const cursor=options.cursor??checkpoint.head;
-    if(cursor>checkpoint.head)throw new Error("Label replay cursor ahead");
+    if(cursor>checkpoint.head)throw new LabelReplayCursorAheadError();
     const session=new LabelReplaySession(redis,keys,stable,cursor,checkpoint.head,deadline,options.signal);
     session.assertOpen();
     return session;
