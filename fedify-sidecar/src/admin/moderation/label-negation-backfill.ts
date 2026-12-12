@@ -10,6 +10,13 @@ const MAX_PROOF_EVENTS=2048;
 const MAX_FRAME_BYTES=4*1024*1024;
 const PAGE=128;
 
+/** Shared local canonical timestamp and negation tuple for proof and index. */
+export function labelNegationIdentity(label:AtLabel){
+  const cts=Date.parse(label.cts);
+  if(!Number.isFinite(cts)||new Date(cts).toISOString()!==label.cts)throw new Error("Unsupported label timestamp precision");
+  return {cts,key:JSON.stringify([label.src,label.uri,label.val]),neg:label.neg===true};
+}
+
 /**
  * Bounded, offline qualification of historical negation semantics. Not a
  * subscription implementation, not a per-client full-history scan.
@@ -41,12 +48,7 @@ export async function proveVerifiedLabelBackfill(
       if(event.seq!==position+1)throw new Error("Noncontiguous label backfill");
       const label=event.label;
       const frame=encodeVerifiedLabelFrame(event.seq,label,authority);
-      const cts=Date.parse(label.cts);
-      // Local emitter uses canonical UTC milliseconds. Refuse unsupported
-      // precision/offsets instead of conflating timestamps in this proof.
-      if(new Date(cts).toISOString()!==label.cts)throw new Error("Unsupported label timestamp precision");
-      const key=JSON.stringify([label.src,label.uri,label.val]);
-      const neg=label.neg===true;
+      const {cts,key,neg}=labelNegationIdentity(label);
       if(neg)negatedAt.set(key,Math.max(negatedAt.get(key)??-Infinity,cts));
       if(event.seq>cursor){
         totalBytes+=frame.byteLength;

@@ -3,7 +3,7 @@ import { randomUUID, randomInt } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { AtLabel } from "./types.js";
 
-interface ReplayKeys { counter:string; index:string; record:(seq:number)=>string }
+export interface ReplayKeys { counter:string; index:string; record:(seq:number)=>string }
 interface AppendKeys extends ReplayKeys { subject:string }
 const MAX_SEQUENCE=Number.MAX_SAFE_INTEGER;
 const MAX_RECORD_BYTES=8192;
@@ -149,7 +149,7 @@ return result
  * Existing legacy counter gaps or index corruption are visible failures.
  * No public subscription is enabled by this primitive.
  */
-export async function readLabelPublications(redis:Redis,keys:ReplayKeys,cursor:number,limit:number){
+export async function readLabelPublicationSnapshot(redis:Redis,keys:ReplayKeys,cursor:number,limit:number){
   if(!Number.isSafeInteger(cursor)||cursor<0||!Number.isSafeInteger(limit)||limit<1||limit>250)
     throw new Error("Invalid label replay cursor or limit");
   const seqs=Array.from({length:Math.min(limit,MAX_SEQUENCE-cursor)},(_,i)=>cursor+i+1);
@@ -165,7 +165,13 @@ export async function readLabelPublications(redis:Redis,keys:ReplayKeys,cursor:n
     if(typeof raw!=="string"||typeof score!=="string")throw new Error("Label replay gap requires reconciliation");
     const label=parseStoredLabel(raw);
     if(!Number.isFinite(Number(score))||Number(score)!==Date.parse(label.cts))throw new Error("Contradictory label replay index");
-    return {seq,label};
+    return {seq,label,raw,score};
   });
   return {events,cursor:cursor+count,head};
+}
+
+/** Public internal replay shape never exposes the private publication record. */
+export async function readLabelPublications(redis:Redis,keys:ReplayKeys,cursor:number,limit:number){
+  const page=await readLabelPublicationSnapshot(redis,keys,cursor,limit);
+  return {...page,events:page.events.map(({seq,label})=>({seq,label}))};
 }
