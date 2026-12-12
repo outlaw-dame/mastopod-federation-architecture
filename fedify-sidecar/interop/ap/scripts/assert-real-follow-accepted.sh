@@ -183,11 +183,20 @@ wafrn_diagnostics() {
     models=$(pick index.ts /models/)
     options=$(pick backendOptions.ts /)
     petition=$(pick getPetitionSigned.ts /)
-    echo "modules: models=${models} options=${options} petition=${petition}"
+    ssrf=$(pick ssrfUtils.ts /utils/)
+    echo "modules: models=${models} options=${options} petition=${petition} ssrf=${ssrf}"
+    getent hosts "$(echo "${AP_INTEROP_ACTOR_URI}" | cut -d/ -f3)" || echo "actor host does not resolve"
     cat > /app/packages/backend/ap-interop-signed-fetch.ts <<TS
 import { User } from "${models}"
 import { completeEnvironment } from "${options}"
 import { getPetitionSigned } from "${petition}"
+import { safeAxios } from "${ssrf}"
+try {
+  const r = await safeAxios.get(process.env.AP_INTEROP_ACTOR_URI as string, { headers: { Accept: "application/activity+json" }, validateStatus: () => true })
+  console.log("guarded fetch status:", r.status)
+} catch (error: any) {
+  console.log("guarded fetch failed:", error?.name ?? "", error?.code ?? "", error?.message ?? error, error?.cause?.message ?? "")
+}
 const admin = await User.findOne({ where: { url: completeEnvironment.adminUser } })
 try {
   const result = await getPetitionSigned(admin, process.env.AP_INTEROP_ACTOR_URI as string)
