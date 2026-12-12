@@ -181,6 +181,21 @@ export const AP_INTEROP_TARGETS: readonly InteropTargetDefinition[] = [
     capabilities: ["actor", "podcast", "audio", "article", "media", "follow"],
   },
   {
+    id: "inkwell",
+    family: "Inkwell",
+    aliases: ["inkwell.social"],
+    sourceRepository: "stantondev/inkwell",
+    executionModes: ["local_container", "recorded_fixture"],
+    ciTier: "extended",
+    status: "planned",
+    versionPolicy: "pin_before_enable",
+    capabilities: ["actor", "article", "follow", "quote", "emoji-reaction"],
+    notes: [
+      "Self-hosted from its own published images; inkwell.social itself is never contacted by CI.",
+      "Journal entries are FEP-b2b8 Articles with name, summary, preview and image.",
+    ],
+  },
+  {
     id: "emissary-bandwagon",
     family: "Emissary/Bandwagon",
     aliases: ["bandwagon", "emissary"],

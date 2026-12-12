@@ -26,6 +26,7 @@ const REQUESTED_ADDITIONS = [
   "emissary-bandwagon",
   "friendica",
   "funkwhale",
+  "inkwell",
   "ghost",
   "loops",
   "owncast",

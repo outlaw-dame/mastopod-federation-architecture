@@ -8,6 +8,9 @@
  *   GET  /xrpc/com.atproto.sync.getRepo
  *   GET  /xrpc/com.atproto.sync.getLatestCommit
  *   GET  /xrpc/com.atproto.sync.getBlob
+ *   GET  /xrpc/com.atproto.sync.listRepos
+ *   GET  /xrpc/com.atproto.sync.getRepoStatus
+ *   GET  /xrpc/com.atproto.sync.getRecord
  *   GET  /xrpc/com.atproto.repo.getRecord
  *   GET  /xrpc/com.atproto.repo.listRecords
  *   GET  /xrpc/com.atproto.identity.resolveHandle
@@ -44,6 +47,9 @@ import type { IdentityBindingRepository } from '../../core-domain/identity/Ident
 import { SyncGetRepoRoute } from './routes/SyncGetRepoRoute.js';
 import { SyncGetLatestCommitRoute } from './routes/SyncGetLatestCommitRoute.js';
 import { SyncGetBlobRoute } from './routes/SyncGetBlobRoute.js';
+import { SyncListReposRoute } from './routes/SyncListReposRoute.js';
+import { SyncGetRepoStatusRoute } from './routes/SyncGetRepoStatusRoute.js';
+import { SyncGetRecordRoute } from './routes/SyncGetRecordRoute.js';
 import { RepoGetRecordRoute } from './routes/RepoGetRecordRoute.js';
 import { RepoListRecordsRoute } from './routes/RepoListRecordsRoute.js';
 import { IdentityResolveHandleRoute } from './routes/IdentityResolveHandleRoute.js';
@@ -60,7 +66,7 @@ import { ServerRefreshSessionRoute } from './routes/ServerRefreshSessionRoute.js
 import { RepoCreateRecordRoute } from './routes/RepoCreateRecordRoute.js';
 import { RepoPutRecordRoute } from './routes/RepoPutRecordRoute.js';
 import { RepoDeleteRecordRoute } from './routes/RepoDeleteRecordRoute.js';
-import { RepoDescribeRepoRoute } from './routes/RepoDescribeRepoRoute.js';
+import { RepoDescribeRepoRoute, type DidDocumentLookup } from './routes/RepoDescribeRepoRoute.js';
 import type { AtSessionService, AtAccountResolver, AtPasswordVerifier } from '../auth/AtSessionTypes.js';
 import type { AtWriteGateway } from '../writes/AtWriteTypes.js';
 import type { AtSessionContext } from '../auth/AtSessionTypes.js';
@@ -89,6 +95,8 @@ export interface AtXrpcServerDeps {
   firehoseSubscriptions: AtFirehoseSubscriptionManager;
   /** Optional: enables handleIsCorrect round-trip in describeRepo */
   identityRepo?: IdentityBindingRepository;
+  /** Optional: the account's resolved DID document, for describeRepo's didDoc (verificationMethod, service). */
+  didDocumentLookup?: DidDocumentLookup;
   // Phase 7: write + session deps (optional — omit to disable write endpoints)
   serverConfig?: ServerDescribeServerConfig;
   sessionService?: AtSessionService;
@@ -117,6 +125,9 @@ const REPO_READ_ROUTES = new Set([
   '/xrpc/com.atproto.repo.getRecord',
   '/xrpc/com.atproto.repo.listRecords',
   '/xrpc/com.atproto.repo.describeRepo',
+  '/xrpc/com.atproto.sync.listRepos',
+  '/xrpc/com.atproto.sync.getRepoStatus',
+  '/xrpc/com.atproto.sync.getRecord',
 ]);
 
 const SECURITY_HEADERS: Record<string, string> = {
@@ -134,6 +145,9 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
   private readonly getRepoRoute: SyncGetRepoRoute;
   private readonly getLatestCommitRoute: SyncGetLatestCommitRoute;
   private readonly getBlobRoute: SyncGetBlobRoute | null;
+  private readonly listReposRoute: SyncListReposRoute;
+  private readonly getRepoStatusRoute: SyncGetRepoStatusRoute;
+  private readonly syncGetRecordRoute: SyncGetRecordRoute;
   private readonly listBlobsRoute: SyncListBlobsRoute | null;
   private readonly uploadBlobRoute: RepoUploadBlobRoute | null;
   private readonly listMissingBlobsRoute: RepoListMissingBlobsRoute | null;
@@ -165,6 +179,10 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
       deps.handleResolutionReader,
       deps.identityRepo
     );
+
+    this.listReposRoute = new SyncListReposRoute(deps.podRepo);
+    this.getRepoStatusRoute = new SyncGetRepoStatusRoute(deps.podRepo, deps.identityRepo);
+    this.syncGetRecordRoute = new SyncGetRecordRoute(deps.podRepo, deps.identityRepo);
 
     this.getBlobRoute = deps.blobStore
       ? new SyncGetBlobRoute({
@@ -260,7 +278,8 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
     this.describeRepoRoute = new RepoDescribeRepoRoute(
       deps.podRepo,
       deps.handleResolutionReader,
-      deps.identityRepo
+      deps.identityRepo,
+      deps.didDocumentLookup
     );
   }
 
@@ -310,6 +329,15 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
 
       } else if (method === 'GET' && path === '/xrpc/com.atproto.sync.getLatestCommit') {
         result = await this.getLatestCommitRoute.handle(did as string);
+
+      } else if (method === 'GET' && path === '/xrpc/com.atproto.sync.listRepos') {
+        result = await this.listReposRoute.handle(limitValue, cursor);
+
+      } else if (method === 'GET' && path === '/xrpc/com.atproto.sync.getRepoStatus') {
+        result = await this.getRepoStatusRoute.handle(did);
+
+      } else if (method === 'GET' && path === '/xrpc/com.atproto.sync.getRecord') {
+        result = await this.syncGetRecordRoute.handle(did, collection, rkey);
 
       } else if (method === 'GET' && path === '/xrpc/com.atproto.sync.getBlob') {
         if (!this.getBlobRoute) {
@@ -536,13 +564,15 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
     connectionId: string,
     rawCursor: string | undefined,
     sendFn: (data: Uint8Array) => Promise<void>,
-    closeFn: (code?: number, reason?: string) => Promise<void>
+    closeFn: (code?: number, reason?: string) => Promise<void>,
+    bufferedAmountFn?: () => number
   ): Promise<void> {
     await this.subscribeReposRoute.handleConnection(
       connectionId,
       rawCursor,
       sendFn,
-      closeFn
+      closeFn,
+      bufferedAmountFn
     );
   }
 

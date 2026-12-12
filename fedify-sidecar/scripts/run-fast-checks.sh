@@ -63,6 +63,9 @@ npm exec -- vitest run \
   src/protocol-bridge/tests/ProtocolBridgeNoteLinkPreview.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeCardImagePins.test.ts \
   src/admin/moderation/media-takedowns.test.ts \
+  src/admin/moderation/label-query.test.ts \
+  src/admin/moderation/label-emitter.test.ts \
+  src/admin/moderation/store.redis.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeAltTextParity.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeQuoteParity.test.ts \
   src/protocol-bridge/tests/GifPresentation.test.ts \
@@ -75,7 +78,17 @@ npm exec -- vitest run \
   src/at-adapter/repo/tests/PodRepoClient.test.ts \
   src/at-adapter/xrpc/tests/RepoXrpcRealRepo.test.ts \
   src/at-adapter/tests/Phase7Regression.test.ts \
-  src/at-adapter/tests/AtFirehosePublisher.test.ts \
+  src/at-adapter/firehose/tests/PodSequencerClient.test.ts \
+  src/at-adapter/firehose/tests/SequencerFirehoseSubscriptionManager.test.ts \
+  src/at-adapter/xrpc/tests/SubscribeReposSequencer.test.ts \
+  src/at-adapter/xrpc/tests/SyncReadsMultiShard.test.ts \
+  src/at-adapter/xrpc/tests/SyncListReposMerge.test.ts \
+  src/at-adapter/xrpc/tests/FirehoseClientIp.test.ts \
+  src/at-adapter/xrpc/tests/Phase3SmallFixes.test.ts \
+  src/at-adapter/relay/RelayCrawlRequester.test.ts \
+  src/at-adapter/auth/AtSessionSecret.test.ts \
+  src/at-adapter/tests/AtFirehoseWireFormat.test.ts \
+  src/utils/tests/internalAuthority.test.ts \
   src/protocol-bridge/tests/RealRepoProtocolParity.test.ts \
   src/protocol-bridge/identity/ObservedAtIdentityStore.scalability.test.ts \
   src/protocol-bridge/notifications/tests/CanonicalNotificationConsumerReliability.test.ts \
@@ -94,6 +107,7 @@ npm exec -- vitest run \
   src/at-adapter/tests/AtJetstreamSecurity.test.ts \
   src/at-adapter/tests/AtJetstreamWebSocketBackpressure.test.ts \
   src/streams/tests/RedpandaOptionalTopicGovernance.test.ts \
+  src/streams/tests/RedpandaTopicIsolation.test.ts \
   src/at-adapter/tests/AtIngressWebhookForwarder.test.ts \
   src/admin/mrf/routes.registry.test.ts \
   src/fep3ab2/tests/Fep3ab2ClientIpBoundary.test.ts \

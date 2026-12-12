@@ -1,0 +1,100 @@
+import {afterAll,beforeAll,describe,expect,it} from "vitest";
+import { Redis } from "ioredis";
+import {randomUUID} from "node:crypto";
+import {RedisModerationBridgeStore} from "./store.redis.js";
+import {queryNativeLabels} from "./label-query.js";
+const enabled=process.env["LABEL_QUERY_REDIS_INTEGRATION"]==="1";
+describe.runIf(enabled)("native label query on real Valkey",()=>{
+  const prefix="label-query-proof:"+randomUUID();
+  let redis:Redis;
+  beforeAll(async()=>{
+    const url=process.env["REDIS_URL"];
+    if(url!=="redis://127.0.0.1:6379")throw Error("Disposable loopback Valkey required");
+    redis=new Redis(url,{lazyConnect:true,maxRetriesPerRequest:1,enableOfflineQueue:false,connectTimeout:3000});
+    await redis.connect();
+    await redis.ping();
+  });
+  afterAll(async()=>{
+    if(!redis)return;
+    try{
+      await redis.del(...["label:seq","label:index","label:1","label:2","label:3",
+        "label:by-subject:did:plc:alice","label:by-subject:did:plc:bob"].map(key=>prefix+":"+key));
+    }finally{await redis.quit();}
+  });
+  it("atomically admits concurrent publishers and replays by sequence, not timestamp",async()=>{
+    const p=prefix+":atomic",peer=redis.duplicate({lazyConnect:true,maxRetriesPerRequest:1,enableOfflineQueue:false});
+    const one=new RedisModerationBridgeStore(redis,{prefix:p}),two=new RedisModerationBridgeStore(peer,{prefix:p});
+    const uri="did:plc:alice",src="did:plc:labeler";
+    const newer={uri,src,val:"newer",cts:"2026-12-12T00:00:01.000Z"};
+    const older={uri,src,val:"older",cts:"2026-12-12T00:00:00.000Z"};
+    try{
+      await peer.connect();
+      await one.addAtLabel(newer);
+      await two.addAtLabel(older);
+      await Promise.all([one.addAtLabel({...newer,val:"third"}),two.addAtLabel({...older,val:"fourth"})]);
+      const page=await one.readAtLabelEvents(0,2);
+      expect(page.head).toBe(4);expect(page.cursor).toBe(2);
+      expect(page.events.map(e=>e.label.val)).toEqual(["newer","older"]);
+      const next=await two.readAtLabelEvents(page.cursor,250);
+      expect(next.events.map(e=>e.seq)).toEqual([3,4]);
+      expect(next.events.map(e=>e.label.val).sort()).toEqual(["fourth","third"]);
+      expect(next.events.every(e=>!("_publicationId" in e.label))).toBe(true);
+      expect(await redis.zcard(p+":label:index")).toBe(4);
+      expect(await redis.zcard(p+":label:by-subject:"+uri)).toBe(4);
+      // Wrong-type subject must fail before any record or counter write.
+      const foreign="did:plc:wrong";
+      await redis.set(p+":label:by-subject:"+foreign,"wrong-type");
+      await expect(two.addAtLabel({...newer,uri:foreign})).rejects.toThrow("reconciliation");
+      expect(await redis.get(p+":label:seq")).toBe("4");
+      expect(await redis.exists(p+":label:5")).toBe(0);
+      expect(await redis.zcard(p+":label:index")).toBe(4);
+      // Simulate a lost response only AFTER a real authoritative commit.
+      let lost=false;
+      const uncertain=new Proxy(peer,{get(target,key){
+        if(key==="eval")return async (...args: Parameters<Redis["eval"]>)=>{
+          const result=await target.eval(...args);
+          if(!lost&&args.at(-1)==="append"){lost=true;throw Error("lost committed response");}
+          return result;
+        };
+        const value=Reflect.get(target,key,target);
+        return typeof value==="function"?value.bind(target):value;
+      }});
+      await new RedisModerationBridgeStore(uncertain,{prefix:p}).addAtLabel({...older,val:"lost-response"});
+      expect(lost).toBe(true);
+      expect(await redis.get(p+":label:seq")).toBe("5");
+      expect((await one.readAtLabelEvents(4,1)).events[0]?.label.val).toBe("lost-response");
+      // Missing counter cannot cause a fresh sequence to overwrite history.
+      await redis.del(p+":label:seq");
+      await expect(two.addAtLabel(newer)).rejects.toThrow("reconciliation");
+      expect(await redis.exists(p+":label:seq")).toBe(0);
+      await expect(one.readAtLabelEvents(0,1)).rejects.toThrow("SEQUENCE_INDEX_MISMATCH");
+      expect((await queryNativeLabels(new Request("https://labeler.example/?uriPatterns=*"),one)).status).toBe(503);
+      await redis.set(p+":label:seq","5");
+      // A historic missing record is never treated as an empty successful page.
+      await redis.del(p+":label:2");
+      await expect(one.readAtLabelEvents(0,4)).rejects.toThrow("gap");
+      await expect(one.readAtLabelEvents(6,1)).rejects.toThrow("ahead");
+    }finally{
+      await peer.quit();
+      await redis.del(...["label:seq","label:index","label:1","label:2","label:3","label:4","label:5",
+        "label:by-subject:"+uri,"label:by-subject:did:plc:wrong"].map(k=>p+":"+k));
+    }
+  });
+  it("filters multiple patterns and source across pages and refuses a missing indexed row",async()=>{
+    const store=new RedisModerationBridgeStore(redis,{prefix});
+    const a="did:plc:alice",b="did:plc:bob",src="did:plc:labeler";
+    for(const [uri,val,source] of [[a,"a",src],[b,"b",src],[a,"c","did:plc:other"]]){
+      await store.addAtLabel({uri:uri!,val:val!,src:source!,cts:"2026-12-12T00:00:00.000Z"});
+    }
+    const url=new URL("https://labeler.example/?uriPatterns="+a+"&uriPatterns="+b+"&sources="+src+"&limit=1");
+    const first=await (await queryNativeLabels(new Request(url),store)).json();
+    expect(first.labels.map((l:{val:string})=>l.val)).toEqual(["a"]);
+    url.searchParams.set("cursor",first.cursor);
+    const next=await (await queryNativeLabels(new Request(url),store)).json();
+    expect(next.labels.map((l:{val:string})=>l.val)).toEqual(["b"]);
+    await redis.del(prefix+":label:2");
+    url.searchParams.delete("cursor");
+    const broken=await queryNativeLabels(new Request(url),store);
+    expect(broken.status).toBe(503);
+  });
+});

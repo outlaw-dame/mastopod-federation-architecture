@@ -71,9 +71,40 @@ jobs:
             compose_overlay: fedify-sidecar/interop/ap/docker-compose.castopod.yml
             actor_uri: https://castopod.test/@interop
             remote_version: Castopod 1.9.0@sha256:3ad8970f1decc9c9009502be3efedcf2f5d9fda5c7c9fd85a4408edc84a0bbb9
+          - target: bonfire
+            target_host: bonfire.test
+            activitypods_host: activitypods.test
+            compose_overlay: fedify-sidecar/interop/ap/docker-compose.bonfire.yml
+            actor_uri: https://bonfire.test/pub/actors/interop
+            remote_version: Bonfire Social 1.1.2@sha256:d78bf7143fb67399071f4773aae2ef804c9c0200eb60d085877990277d558006
+          - target: inkwell
+            target_host: inkwell.test
+            activitypods_host: activitypods.test
+            compose_overlay: fedify-sidecar/interop/ap/docker-compose.inkwell.yml
+            actor_uri: https://inkwell.test/users/interop
+            remote_version: Inkwell d9ce161c1e5632fc73bd1befbcda150061c8669a (api sha256:cc69ec6e89a269a49425f22eaf0beb8b803dc3eb8df398b0dada338a85d11be8, web sha256:88daba886d592b9725d2a1f3d1f0687547a6614de10e4c0f863579be17bda588)
+          - target: peertube
+            target_host: peertube.test
+            activitypods_host: activitypods.test
+            compose_overlay: fedify-sidecar/interop/ap/docker-compose.peertube.yml
+            actor_uri: https://peertube.test/video-channels/interop_channel
+            remote_version: PeerTube v9.0.0 (sha256:dfe4cfa6604ff73ccbf1ed1c20cbf18e9eb997881f906f350ad9b820b0a5e45b)
+          - target: writefreely
+            target_host: writefreely.test
+            activitypods_host: activitypods.test
+            compose_overlay: fedify-sidecar/interop/ap/docker-compose.writefreely.yml
+            actor_uri: https://writefreely.test/api/collections/interop
+            remote_version: WriteFreely v0.17.3 (sha256:cf82aaddd1de1618c3a6c6804810b88d7799977f763671ac877b67e47502c784)
+          - target: wafrn
+            target_host: wafrn.test
+            # WAFRN refuses to fetch .test hosts (see docker-compose.wafrn.yml).
+            activitypods_host: activitypods.internal
+            compose_overlay: fedify-sidecar/interop/ap/docker-compose.wafrn.yml
+            actor_uri: https://wafrn.test/fediverse/blog/interop
+            remote_version: WAFRN 2026.12.01 (codeberg.org/wafrn/wafrn-backend sha256:696c14a03c891afca465e9a7801fa7c5bb89b3a588f49f0c126d60b03793d7e4)
     env:
       FEDERATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      ACTIVITYPODS_SHA: '5dbc74e66ae05dd9a78843b8d9c9f73bc4ee84d7'
+      ACTIVITYPODS_SHA: '719c81e8143d7675325a882655c6b708ea527542'
       PIXELFED_SHA: 'e33026a9e5334d2c124a7321f8b15d4329b8961f'
       PIXELFED_IMAGE: ap-pixelfed:e33026a9e5334d2c124a7321f8b15d4329b8961f
       COMPOSE_FILE: fedify-sidecar/interop/ap/docker-compose.ap-interop.yml
@@ -83,6 +114,12 @@ jobs:
       FRIENDICA_OVERLAY: fedify-sidecar/interop/ap/docker-compose.friendica.yml
       CASTOPOD_OVERLAY: fedify-sidecar/interop/ap/docker-compose.castopod.yml
       BONFIRE_OVERLAY: fedify-sidecar/interop/ap/docker-compose.bonfire.yml
+      INKWELL_OVERLAY: fedify-sidecar/interop/ap/docker-compose.inkwell.yml
+      PEERTUBE_OVERLAY: fedify-sidecar/interop/ap/docker-compose.peertube.yml
+      WRITEFREELY_OVERLAY: fedify-sidecar/interop/ap/docker-compose.writefreely.yml
+      WRITEFREELY_ROUTER_OVERLAY: fedify-sidecar/interop/ap/docker-compose.writefreely-router.yml
+      WAFRN_ROUTER_OVERLAY: fedify-sidecar/interop/ap/docker-compose.wafrn-router.yml
+      WAFRN_OVERLAY: fedify-sidecar/interop/ap/docker-compose.wafrn.yml
       TARGET: ${{ matrix.target }}
       TARGET_HOST: ${{ matrix.target_host }}
       ACTIVITYPODS_HOST: ${{ matrix.activitypods_host }}
@@ -98,7 +135,7 @@ jobs:
           ref: ${{ env.FEDERATION_SHA }}
           persist-credentials: false
 
-      - name: Checkout exact ActivityPods signing candidate
+      - name: Checkout exact ActivityPods commit
         uses: actions/checkout@v4
         with:
           repository: outlaw-dame/activity-pods
@@ -130,6 +167,7 @@ jobs:
           activitypods_token="$(openssl rand -hex 32)"
           sidecar_token="$(openssl rand -hex 32)"
           password_verify_token="$(openssl rand -hex 32)"
+          oauth_refresh_enc_key="$(openssl rand -hex 32)"
           pixelfed_db_password="$(openssl rand -hex 32)"
           pixelfed_db_root_password="$(openssl rand -hex 32)"
           pixelfed_app_key="base64:$(openssl rand -base64 32)"
@@ -148,11 +186,22 @@ jobs:
           bonfire_signing_salt="$(openssl rand -hex 32)"
           bonfire_encryption_salt="$(openssl rand -hex 32)"
           bonfire_release_cookie="$(openssl rand -hex 32)"
-          for value in "${activitypods_token}" "${sidecar_token}" "${password_verify_token}" "${pixelfed_db_password}" "${pixelfed_db_root_password}" "${pixelfed_app_key}" "${misskey_db_password}" "${misskey_setup_password}" "${misskey_user_password}" "${friendica_db_password}" "${friendica_db_root_password}" "${castopod_db_password}" "${castopod_db_root_password}" "${castopod_analytics_salt}" "${castopod_admin_password}" "${castopod_redis_password}" "${bonfire_db_password}" "${bonfire_secret_key_base}" "${bonfire_signing_salt}" "${bonfire_encryption_salt}" "${bonfire_release_cookie}"; do echo "::add-mask::${value}"; done
+          inkwell_db_password="$(openssl rand -hex 32)"
+          inkwell_secret_key_base="$(openssl rand -hex 64)"
+          peertube_db_password="$(openssl rand -hex 32)"
+          peertube_secret="$(openssl rand -hex 32)"
+          peertube_root_password="$(openssl rand -hex 16)"
+          peertube_user_password="$(openssl rand -hex 16)"
+          writefreely_user_password="$(openssl rand -hex 16)"
+          wafrn_db_password="$(openssl rand -hex 32)"
+          wafrn_admin_password="$(openssl rand -hex 16)"
+          wafrn_jwt_secret="$(openssl rand -base64 48 | tr -d '\n')"
+          for value in "${activitypods_token}" "${sidecar_token}" "${password_verify_token}" "${oauth_refresh_enc_key}" "${pixelfed_db_password}" "${pixelfed_db_root_password}" "${pixelfed_app_key}" "${misskey_db_password}" "${misskey_setup_password}" "${misskey_user_password}" "${friendica_db_password}" "${friendica_db_root_password}" "${castopod_db_password}" "${castopod_db_root_password}" "${castopod_analytics_salt}" "${castopod_admin_password}" "${castopod_redis_password}" "${bonfire_db_password}" "${bonfire_secret_key_base}" "${bonfire_signing_salt}" "${bonfire_encryption_salt}" "${bonfire_release_cookie}" "${inkwell_db_password}" "${inkwell_secret_key_base}" "${peertube_db_password}" "${peertube_secret}" "${peertube_root_password}" "${peertube_user_password}" "${writefreely_user_password}" "${wafrn_db_password}" "${wafrn_admin_password}" "${wafrn_jwt_secret}"; do echo "::add-mask::${value}"; done
           {
             echo "ACTIVITYPODS_TOKEN=${activitypods_token}"
             echo "SIDECAR_TOKEN=${sidecar_token}"
             echo "ATPROTO_PASSWORD_VERIFY_TOKEN=${password_verify_token}"
+            echo "OAUTH_REFRESH_TOKEN_ENC_KEY_HEX=${oauth_refresh_enc_key}"
             echo "PIXELFED_DB_PASSWORD=${pixelfed_db_password}"
             echo "PIXELFED_DB_ROOT_PASSWORD=${pixelfed_db_root_password}"
             echo "PIXELFED_APP_KEY=${pixelfed_app_key}"
@@ -171,6 +220,16 @@ jobs:
             echo "BONFIRE_SIGNING_SALT=${bonfire_signing_salt}"
             echo "BONFIRE_ENCRYPTION_SALT=${bonfire_encryption_salt}"
             echo "BONFIRE_RELEASE_COOKIE=${bonfire_release_cookie}"
+            echo "INKWELL_DB_PASSWORD=${inkwell_db_password}"
+            echo "INKWELL_SECRET_KEY_BASE=${inkwell_secret_key_base}"
+            echo "PEERTUBE_DB_PASSWORD=${peertube_db_password}"
+            echo "PEERTUBE_SECRET=${peertube_secret}"
+            echo "PEERTUBE_ROOT_PASSWORD=${peertube_root_password}"
+            echo "PEERTUBE_USER_PASSWORD=${peertube_user_password}"
+            echo "WRITEFREELY_USER_PASSWORD=${writefreely_user_password}"
+            echo "WAFRN_DB_PASSWORD=${wafrn_db_password}"
+            echo "WAFRN_ADMIN_PASSWORD=${wafrn_admin_password}"
+            echo "WAFRN_JWT_SECRET=${wafrn_jwt_secret}"
           } >> "$GITHUB_ENV"
           printf '{"schema":"activitypods.activitypub.real-multi-run.v1","target":"%s","activityPodsSha":"%s","federationSha":"%s"}\n' \
             "${TARGET}" "${ACTIVITYPODS_SHA}" "${FEDERATION_SHA}" > "${EVIDENCE_DIR}/run-started.json"
@@ -279,15 +338,47 @@ jobs:
               AP_INTEROP_BONFIRE_USERNAME="${TARGET_USERNAME}" \
                 fedify-sidecar/interop/ap/scripts/bootstrap-bonfire-account.sh
               ;;
+            inkwell)
+              AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_INKWELL_OVERLAY="${INKWELL_OVERLAY}" \
+              AP_INTEROP_INKWELL_USERNAME="${TARGET_USERNAME}" \
+                fedify-sidecar/interop/ap/scripts/bootstrap-inkwell-account.sh
+              ;;
+            peertube)
+              AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_PEERTUBE_OVERLAY="${PEERTUBE_OVERLAY}" \
+              AP_INTEROP_PEERTUBE_USERNAME="${TARGET_USERNAME}" \
+                fedify-sidecar/interop/ap/scripts/bootstrap-peertube-account.sh
+              ;;
+            writefreely)
+              AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_WRITEFREELY_OVERLAY="${WRITEFREELY_OVERLAY}" \
+              AP_INTEROP_WRITEFREELY_USERNAME="${TARGET_USERNAME}" \
+                fedify-sidecar/interop/ap/scripts/bootstrap-writefreely-account.sh
+              ;;
+            wafrn)
+              AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_WAFRN_OVERLAY="${WAFRN_OVERLAY}" \
+              AP_INTEROP_WAFRN_USERNAME="${TARGET_USERNAME}" \
+                fedify-sidecar/interop/ap/scripts/bootstrap-wafrn-account.sh
+              ;;
             *) exit 2 ;;
           esac
-          docker compose -f "${COMPOSE_FILE}" -f "${REAL_OVERLAY}" --profile real-activitypods up -d ap-proof-router
+          router_overlays=(-f "${COMPOSE_FILE}" -f "${REAL_OVERLAY}")
+          if [[ "${TARGET}" == writefreely ]]; then
+            # WriteFreely only federates with non-private addresses: the router
+            # also joins WriteFreely's own network (docker-compose.writefreely.yml).
+            router_overlays+=(-f "${WRITEFREELY_OVERLAY}" -f "${WRITEFREELY_ROUTER_OVERLAY}")
+          elif [[ "${TARGET}" == wafrn ]]; then
+            # WAFRN only fetches from public unicast addresses: same arrangement
+            # on WAFRN's own network (docker-compose.wafrn.yml).
+            router_overlays+=(-f "${WAFRN_OVERLAY}" -f "${WAFRN_ROUTER_OVERLAY}")
+          fi
+          docker compose "${router_overlays[@]}" --profile real-activitypods up -d ap-proof-router
           AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_REAL_OVERLAY="${REAL_OVERLAY}" \
             fedify-sidecar/interop/ap/scripts/configure-proof-router-hosts.sh "${TARGET_HOST}" "${ACTIVITYPODS_HOST}" \
             | tee "${EVIDENCE_DIR}/proof-router-hosts.json"
           readiness_uri="${TARGET_ACTOR_URI}"
           readiness_accept='application/activity+json'
-          if [[ "${TARGET}" == gotosocial || "${TARGET}" == misskey ]]; then
+          if [[ "${TARGET}" == gotosocial || "${TARGET}" == misskey || "${TARGET}" == bonfire ]]; then
+            # Bonfire 1.1.2 ships with reject_unsigned on (authorized fetch) and
+            # answered every unsigned actor GET with 401 on the hosted runner.
             # GoToSocial deliberately requires an HTTP signature on actor GETs.
             # Misskey 2026.7.0 returns a persistent 403 to every unauthenticated,
             # content-negotiated GET of /@<user> observed on this pinned image
@@ -366,6 +457,15 @@ jobs:
           AP_INTEROP_COMPOSE_OVERLAY="${TARGET_COMPOSE_OVERLAY}" \
             sh "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/scripts/assert-real-follow-accepted.sh" "${TARGET}" "${actor_uri}" "${TARGET_USERNAME}" \
             | tee "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-acceptance.json"
+          # Other servers must see the Pod's key at <actor>#main-key, the keyId it signs with.
+          sender="$(node -p "JSON.parse(require('fs').readFileSync('${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-origin.json','utf8')).senderUsername")"
+          curl -fsS -H 'Accept: application/activity+json' "http://127.0.0.1:3000/${sender}" > "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/actor-document.json"
+          ACTOR_URI="${actor_uri}" ACTOR_DOC="${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/actor-document.json" node - <<'NODE'
+          const doc = JSON.parse(require('fs').readFileSync(process.env.ACTOR_DOC, 'utf8'));
+          const key = doc.publicKey;
+          console.log(JSON.stringify({ id: doc.id, type: doc.type, publicKey: key && typeof key === 'object' ? { ...key, publicKeyPem: typeof key.publicKeyPem } : key }));
+          if (!key || key.id !== `${process.env.ACTOR_URI}#main-key`) throw new Error('actor document does not present its key at <actor>#main-key');
+          NODE
 
       - name: Stop native ActivityPods
         shell: bash
@@ -485,6 +585,21 @@ jobs:
             "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/signing-api.jsonl" "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-origin.json" "${TARGET_HOST}" \
             "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-signing.json"
 
+      - name: Show how the sidecar proof's sender key is linked
+        if: steps.external-proof.outcome == 'failure'
+        continue-on-error: true
+        working-directory: activitypods/pod-provider/backend
+        shell: bash
+        env:
+          SEMAPPS_REDIS_TRANSPORTER_URL: redis://127.0.0.1:6379/12
+        run: |
+          set -euo pipefail
+          origin="${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-origin.json"
+          [[ -s "${origin}" ]] || { echo "no external origin evidence"; exit 0; }
+          actor_uri="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).actorUri")"
+          dataset="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).senderUsername")"
+          node "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/scripts/activitypods-signing-key-diagnostics.cjs" "${actor_uri}" "${dataset}"
+
       - name: Build exact implementation evidence summary
         if: always()
         shell: bash
@@ -592,6 +707,10 @@ jobs:
               echo "::endgroup::"
               ;;
             bonfire) docker compose -f "${COMPOSE_FILE}" -f "${BONFIRE_OVERLAY}" logs --no-color bonfire-app 2>/dev/null || true ;;
+            inkwell) docker compose -f "${COMPOSE_FILE}" -f "${INKWELL_OVERLAY}" logs --no-color inkwell-api inkwell-web 2>/dev/null || true ;;
+            peertube) docker compose -f "${COMPOSE_FILE}" -f "${PEERTUBE_OVERLAY}" logs --no-color peertube-app 2>/dev/null || true ;;
+            writefreely) docker compose -f "${COMPOSE_FILE}" -f "${WRITEFREELY_OVERLAY}" logs --no-color writefreely-app 2>/dev/null || true ;;
+            wafrn) docker compose -f "${COMPOSE_FILE}" -f "${WAFRN_OVERLAY}" logs --no-color wafrn-backend 2>/dev/null || true ;;
           esac
 
       - name: Stop isolated fixture
@@ -618,6 +737,18 @@ jobs:
           fi
           if [[ "${TARGET}" == bonfire ]]; then
             docker compose -f "${COMPOSE_FILE}" -f "${BONFIRE_OVERLAY}" down -v || true
+          fi
+          if [[ "${TARGET}" == inkwell ]]; then
+            docker compose -f "${COMPOSE_FILE}" -f "${INKWELL_OVERLAY}" down -v || true
+          fi
+          if [[ "${TARGET}" == peertube ]]; then
+            docker compose -f "${COMPOSE_FILE}" -f "${PEERTUBE_OVERLAY}" down -v || true
+          fi
+          if [[ "${TARGET}" == writefreely ]]; then
+            docker compose -f "${COMPOSE_FILE}" -f "${WRITEFREELY_OVERLAY}" down -v || true
+          fi
+          if [[ "${TARGET}" == wafrn ]]; then
+            docker compose -f "${COMPOSE_FILE}" -f "${WAFRN_OVERLAY}" down -v || true
           fi
           docker compose -f "${COMPOSE_FILE}" --profile mastodon --profile akkoma down -v || true
           cd activitypods/pod-provider

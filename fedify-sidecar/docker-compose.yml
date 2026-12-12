@@ -104,6 +104,8 @@ services:
       # ActivityPods - sidecar -> ActivityPods authority (keys never leave)
       - ACTIVITYPODS_URL=${ACTIVITYPODS_URL:-http://activitypods:3000}
       - ACTIVITYPODS_TOKEN=${ACTIVITYPODS_TOKEN:-}
+      # Required with NODE_ENV=production while the XRPC server is on (>= 32 characters).
+      - AT_SESSION_SECRET=${AT_SESSION_SECRET:-}
       - ATPROTO_PASSWORD_VERIFY_TOKEN=${ATPROTO_PASSWORD_VERIFY_TOKEN:-}
 
       # ATProto (Bluesky app) sessions. Required while ENABLE_XRPC_SERVER is on

@@ -16,8 +16,11 @@ if [ -z "${router_id}" ]; then
   exit 1
 fi
 
+# The router can sit on more than one network (the WriteFreely and WAFRN lanes
+# each add one);
+# the host reaches it on its RFC1918 address.
 router_ip=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{if .IPAddress}}{{println .IPAddress}}{{end}}{{end}}' "${router_id}" \
-  | awk 'NF { print; exit }')
+  | awk -F. 'NF == 4 && ($1 == 10 || ($1 == 172 && $2 >= 16 && $2 <= 31) || ($1 == 192 && $2 == 168)) { print; exit }')
 
 # This route is intentionally limited to a Docker RFC1918 address. Loopback,
 # link-local, public, and malformed addresses remain rejected so the production

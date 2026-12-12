@@ -16,7 +16,7 @@ services:
       - ap-interop
 
   bonfire-app:
-    image: bonfirenetworks/bonfire:1.0.6-social-amd64@sha256:55084069242e4e09619081ca4f05102a8805325371003f79a5bc50d2e91dae05
+    image: bonfirenetworks/bonfire:1.1.2-social-amd64@sha256:d78bf7143fb67399071f4773aae2ef804c9c0200eb60d085877990277d558006
     environment:
       HOSTNAME: bonfire.test
       SERVER_PORT: "4000"
@@ -30,10 +30,17 @@ services:
       ENCRYPTION_SALT: ${BONFIRE_ENCRYPTION_SALT:?BONFIRE_ENCRYPTION_SALT is required}
       RELEASE_COOKIE: ${BONFIRE_RELEASE_COOKIE:?BONFIRE_RELEASE_COOKIE is required}
       MAIL_BACKEND: none
+      # As Bonfire's own config/templates/public.env sets it: its migrations
+      # create indexes inside transactions, which CONCURRENTLY can't do.
+      DB_MIGRATE_INDEXES_CONCURRENTLY: "false"
       SEARCH_ADAPTER: none
       FLAVOUR: social
       MIX_ENV: prod
       SSL_CERT_FILE: /interop/runtime/certs/rootCA.crt
+      # The proof's ActivityPods host resolves to a private Docker address,
+      # which Bonfire's SSRF guard refuses unless its host:port is listed
+      # (Bonfire's own public.env documents SSRF_ALLOW_HOSTS for this).
+      SSRF_ALLOW_HOSTS: activitypods.test:443
     depends_on:
       bonfire-db:
         condition: service_healthy

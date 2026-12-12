@@ -1,0 +1,74 @@
+# PeerTube (https://github.com/Chocobozzz/PeerTube, AGPL-3.0) v9.0.0, run the
+# way its support/docker/production/docker-compose.yml runs it: PostgreSQL,
+# Redis and the PeerTube image listening on 9000. Caddy (the proof router)
+# terminates TLS for peertube.test; PeerTube trusts it as a private-range proxy.
+# SSRF prevention is off only because every federation peer in this harness is
+# on the private Docker network.
+services:
+  peertube-db:
+    image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+    environment:
+      POSTGRES_USER: peertube
+      POSTGRES_PASSWORD: ${PEERTUBE_DB_PASSWORD:?PEERTUBE_DB_PASSWORD is required}
+      POSTGRES_DB: peertube
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U peertube -d peertube"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - ap_interop_peertube_db:/var/lib/postgresql/data
+    networks:
+      - ap-interop
+
+  peertube-redis:
+    image: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      - ap-interop
+
+  peertube-app:
+    image: chocobozzz/peertube:v9.0.0@sha256:dfe4cfa6604ff73ccbf1ed1c20cbf18e9eb997881f906f350ad9b820b0a5e45b
+    depends_on:
+      peertube-db:
+        condition: service_healthy
+      peertube-redis:
+        condition: service_healthy
+    environment:
+      PEERTUBE_WEBSERVER_HOSTNAME: peertube.test
+      PEERTUBE_WEBSERVER_PORT: "443"
+      PEERTUBE_WEBSERVER_HTTPS: "true"
+      PEERTUBE_LISTEN_HOSTNAME: 0.0.0.0
+      PEERTUBE_LISTEN_PORT: "9000"
+      PEERTUBE_SECRET: ${PEERTUBE_SECRET:?PEERTUBE_SECRET is required}
+      PEERTUBE_DB_HOSTNAME: peertube-db
+      PEERTUBE_DB_USERNAME: peertube
+      PEERTUBE_DB_PASSWORD: ${PEERTUBE_DB_PASSWORD:?PEERTUBE_DB_PASSWORD is required}
+      PEERTUBE_DB_SSL: "false"
+      PEERTUBE_REDIS_HOSTNAME: peertube-redis
+      PEERTUBE_ADMIN_EMAIL: interop-admin@peertube.test
+      PEERTUBE_FEDERATION_PREVENT_SSRF: "false"
+      PT_INITIAL_ROOT_PASSWORD: ${PEERTUBE_ROOT_PASSWORD:?PEERTUBE_ROOT_PASSWORD is required}
+      # PeerTube's HTTP client is Node's: trust the ephemeral harness CA, keep certificate checks on.
+      NODE_EXTRA_CA_CERTS: /certs/rootCA.crt
+    volumes:
+      - ./runtime/certs/rootCA.crt:/certs/rootCA.crt:ro
+      - ap_interop_peertube_data:/data
+      - ap_interop_peertube_config:/config
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:9000/api/v1/ping', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
+    networks:
+      - ap-interop
+
+volumes:
+  ap_interop_peertube_db:
+  ap_interop_peertube_data:
+  ap_interop_peertube_config:

@@ -51,7 +51,7 @@ function fixture(overrides: {
       deliveryUrl
     }
   }));
-  const keyId = overrides.keyId ?? `${activity.actor}/keys/main`;
+  const keyId = overrides.keyId ?? `${activity.actor}#main-key`;
   const signedHeaders = overrides.signedHeaders ?? "(request-target) host date digest";
   const call = {
     schema: "ap.real-signing-api-call.v1",
@@ -62,7 +62,7 @@ function fixture(overrides: {
       actorUri: activity.actor,
       method: "POST",
       profile: overrides.profile ?? "ap_post_v1",
-      target: { host: "mastodon", path: overrides.requestPath ?? "/inbox", query: "" },
+      target: { host: "mastodon", path: overrides.requestPath ?? "/users/bob/inbox", query: "" },
       body: { bytes, encoding: "utf8" }
     }] },
     response: { results: [{
@@ -82,8 +82,11 @@ function fixture(overrides: {
   return { callsPath, originPath };
 }
 
-function run(callsPath: string, originPath: string) {
-  return spawnSync(process.execPath, [script, callsPath, originPath, "mastodon"], { encoding: "utf8" });
+function run(callsPath: string, originPath: string, minRecipients?: string) {
+  const env = { ...process.env };
+  delete env["OUTBOUND_SHARED_INBOX_MIN_RECIPIENTS"];
+  if (minRecipients !== undefined) env["OUTBOUND_SHARED_INBOX_MIN_RECIPIENTS"] = minRecipients;
+  return spawnSync(process.execPath, [script, callsPath, originPath, "mastodon"], { encoding: "utf8", env });
 }
 
 afterEach(() => {
@@ -98,17 +101,34 @@ describe("real ActivityPods signing call assertion", () => {
     expect(JSON.parse(result.stdout)).toMatchObject({
       ok: true,
       activityId: "https://activitypods/outbox/follow-1",
-      deliveredInboxPaths: ["/inbox"],
+      deliveredInboxPaths: ["/users/bob/inbox"],
       successfulSigningCalls: 1
     });
+  });
+
+  it("expects the shared inbox when the escape hatch sends one-recipient activities there", () => {
+    const shared = fixture({ requestPath: "/inbox" });
+    const sharedResult = run(shared.callsPath, shared.originPath, "1");
+    expect(sharedResult.status).toBe(0);
+    expect(JSON.parse(sharedResult.stdout)).toMatchObject({ deliveredInboxPaths: ["/inbox"] });
+    const personal = fixture();
+    expect(run(personal.callsPath, personal.originPath, "1").status).not.toBe(0);
+  });
+
+  it("rejects a malformed minimum recipient count", () => {
+    const paths = fixture();
+    expect(run(paths.callsPath, paths.originPath, "0").status).not.toBe(0);
+    expect(run(paths.callsPath, paths.originPath, "two").status).not.toBe(0);
   });
 
   it.each([
     [{ profile: "ap_get_v1" }, "GET-profile substitution"],
     [{ digest: "SHA-256=wrong" }, "body digest mismatch"],
     [{ originMode: "native" }, "non-external origin evidence"],
-    [{ requestPath: "/users/bob/inbox" }, "signed path outside the selected shared inbox"],
-    [{ keyId: "https://activitypods/users/alice#main-key" }, "legacy key fragment instead of the exact published key document"],
+    [{ requestPath: "/inbox" }, "one-recipient Follow signed for the shared inbox, which servers like Inkwell ignore"],
+    [{ requestPath: "/users/mallory/inbox" }, "signed path outside the target actor's inbox"],
+    [{ keyId: "https://activitypods/users/alice/keys/main" }, "SemApps key-document keyId, which Bonfire cannot resolve to the actor"],
+    [{ keyId: "https://activitypods/users/alice#other-key" }, "a key other than the published main key"],
     [{ deliveryUrl: "https://mastodon/users/bob/inbox" }, "delivery URL inconsistent with the authoritative shared inbox"],
     [{ remoteTargetActorUri: "https://mastodon/users/mallory" }, "remote target actor drift"],
     [{ signedHeaders: "(request-target) host date" }, "digest omitted from the signed components"],
