@@ -196,10 +196,10 @@ try {
 }
 process.exit(0)
 TS
-    echo "== ${petition%.js}.ts"; cat "${petition%.js}.ts"
-    echo "== outbound fetch guards"
-    grep -rnE "isPrivate|privateIp|private_ip|ssrf|SSRF|lookup|blockedIps|ipaddr|safeFetch|dispatcher" \
-      /app/packages/backend --include=*.ts --exclude-dir=node_modules 2>/dev/null | head -n 40
+    # WAFRN 2026.12 sends its fetches through utils/ssrfUtils.ts (safeAxios).
+    for f in utils/ssrfUtils.ts environment.ts; do
+      echo "== ${f}"; [ "${f}" = environment.ts ] && grep -n -i -E "ssrf|private|allow|ignore|block" "${f}" || cat "${f}"
+    done
     timeout 90 /app/node_modules/.bin/tsx ap-interop-signed-fetch.ts 2>&1 | tail -n 40
     rm -f /app/packages/backend/ap-interop-signed-fetch.ts
   ' >&2 || echo "WAFRN signed actor fetch diagnostic unavailable" >&2
