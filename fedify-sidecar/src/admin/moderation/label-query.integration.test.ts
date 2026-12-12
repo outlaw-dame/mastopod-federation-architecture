@@ -1,5 +1,5 @@
 import {afterAll,beforeAll,describe,expect,it} from "vitest";
-import Redis from "ioredis";
+import { Redis } from "ioredis";
 import {randomUUID} from "node:crypto";
 import {RedisModerationBridgeStore} from "./store.redis.js";
 import {queryNativeLabels} from "./label-query.js";
@@ -10,14 +10,15 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
   beforeAll(async()=>{
     const url=process.env["REDIS_URL"];
     if(url!=="redis://127.0.0.1:6379")throw Error("Disposable loopback Valkey required");
-    redis=new Redis(url,{maxRetriesPerRequest:1});
+    redis=new Redis(url,{lazyConnect:true,maxRetriesPerRequest:1,enableOfflineQueue:false,connectTimeout:3000});
+    await redis.connect();
     await redis.ping();
   });
   afterAll(async()=>{
     if(!redis)return;
     try{
-      const keys=await redis.keys(prefix+":*");
-      if(keys.length)await redis.del(...keys);
+      await redis.del(...["label:seq","label:index","label:1","label:2","label:3",
+        "label:by-subject:did:plc:alice","label:by-subject:did:plc:bob"].map(key=>prefix+":"+key));
     }finally{await redis.quit();}
   });
   it("filters multiple patterns and source across pages and refuses a missing indexed row",async()=>{
