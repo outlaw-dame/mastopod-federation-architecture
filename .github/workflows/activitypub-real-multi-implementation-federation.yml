@@ -466,6 +466,14 @@ jobs:
           console.log(JSON.stringify({ id: doc.id, type: doc.type, publicKey: key && typeof key === 'object' ? { ...key, publicKeyPem: typeof key.publicKeyPem } : key }));
           if (!key || key.id !== `${process.env.ACTOR_URI}#main-key`) throw new Error('actor document does not present its key at <actor>#main-key');
           NODE
+          # The other direction: their posts reach the Pod, their users follow it, its posts reach them.
+          case "${TARGET}" in
+            wafrn|peertube|writefreely)
+              sh "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/scripts/exchange-real-posts.sh" "${TARGET}" native "${actor_uri}" "${sender}" "${TARGET_USERNAME}" \
+                | tee "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-exchange.log"
+              tail -n 1 "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-exchange.log" > "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-exchange.json"
+              ;;
+          esac
 
       - name: Stop native ActivityPods
         shell: bash
@@ -584,6 +592,14 @@ jobs:
           node "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/scripts/assert-real-signing-call.mjs" \
             "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/signing-api.jsonl" "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-origin.json" "${TARGET_HOST}" \
             "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-signing.json"
+          case "${TARGET}" in
+            wafrn|peertube|writefreely)
+              sender="$(node -p "JSON.parse(require('fs').readFileSync('${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-origin.json','utf8')).senderUsername")"
+              sh "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/scripts/exchange-real-posts.sh" "${TARGET}" external "${actor_uri}" "${sender}" "${TARGET_USERNAME}" \
+                | tee "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-exchange.log"
+              tail -n 1 "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-exchange.log" > "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-exchange.json"
+              ;;
+          esac
 
       - name: Show how the sidecar proof's sender key is linked
         if: steps.external-proof.outcome == 'failure'
@@ -628,7 +644,14 @@ jobs:
             externalOrigin?.durableHandoffQueued === true && externalOrigin?.nativeRemotePostSuppressed === true &&
             externalAcceptance?.ok === true && signing?.ok === true &&
             signing?.activityId === externalOrigin?.activityId && signing?.actorUri === externalOrigin?.actorUri;
-          const complete = nativeComplete && externalComplete;
+          // WAFRN, PeerTube and WriteFreely also prove the other direction in both modes.
+          const exchangeRequired = ['wafrn', 'peertube', 'writefreely'].includes(process.env.TARGET);
+          const nativeExchange = readJson('native-exchange.json');
+          const externalExchange = readJson('external-exchange.json');
+          const exchangeComplete = !exchangeRequired ||
+            (nativeExchange?.ok === true && nativeExchange?.mode === 'native' &&
+             externalExchange?.ok === true && externalExchange?.mode === 'external');
+          const complete = nativeComplete && externalComplete && exchangeComplete;
           const summary = {
             schema: 'activitypods.activitypub.real-multi-implementation.v1',
             complete,
@@ -641,7 +664,8 @@ jobs:
               : { complete: false, stepOutcome: process.env.NATIVE_PROOF_OUTCOME },
             external: externalComplete
               ? { complete: true, actorUri: externalOrigin.actorUri, activityId: externalOrigin.activityId, persistedFollowCount: externalAcceptance.persistedFollowCount, durableHandoffQueued: externalOrigin.durableHandoffQueued, nativeRemotePostSuppressed: externalOrigin.nativeRemotePostSuppressed, successfulActivityPodsSigningCalls: signing.successfulSigningCalls, signerKeyIds: signing.signerKeyIds, deliveredInboxPaths: signing.deliveredInboxPaths, bodySha256Base64: signing.bodySha256Base64 }
-              : { complete: false, stepOutcome: process.env.EXTERNAL_PROOF_OUTCOME }
+              : { complete: false, stepOutcome: process.env.EXTERNAL_PROOF_OUTCOME },
+            ...(exchangeRequired ? { otherDirection: { complete: exchangeComplete, native: nativeExchange, external: externalExchange } } : {})
           };
           fs.writeFileSync(`${root}/summary.json`, JSON.stringify(summary, null, 2) + '\n');
           console.log(JSON.stringify(summary, null, 2));
