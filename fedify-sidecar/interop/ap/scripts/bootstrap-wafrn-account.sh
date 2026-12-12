@@ -66,7 +66,7 @@ umask 077
   for name in ${redis_vars}; do echo "${name}=wafrn-redis"; done
   echo "USE_WORKERS=true"
   echo "LOG_DESTINATION=1"
-  echo "LOG_LEVEL=info"
+  echo "LOG_LEVEL=trace"
   echo "ENABLE_BSKY=false"
   echo "ENABLE_BLUESKY_FALLBACK_DASHBOARD=false"
   echo "ENABLE_BLUESKY_FALLBACK_NOTIFICATIONS=false"

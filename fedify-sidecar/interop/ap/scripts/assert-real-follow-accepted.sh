@@ -152,6 +152,32 @@ query_count() {
   esac
 }
 
+wafrn_diagnostics() {
+  echo "WAFRN fail-closed persistence diagnostics:" >&2
+  compose exec -T wafrn-db /bin/sh -lc \
+    "psql -U wafrn -d wafrn -tAc \"
+      select 'remote_user_rows=' || count(*) || ',with_public_key=' || count(\\\"publicKey\\\") from users where \\\"remoteId\\\"='${actor_sql}';
+      select 'federated_hosts=' || coalesce(string_agg(\\\"displayName\\\" || ':blocked=' || blocked::text, ' '), 'none') from \\\"federatedHosts\\\";
+      select 'admin_has_key=' || (\\\"privateKey\\\" is not null)::text from users where url='${username_sql}';\"" >&2 \
+    || echo "WAFRN database diagnostics unavailable" >&2
+  for queue in getRemoteActorId inbox; do
+    counts=$(compose exec -T wafrn-redis /bin/sh -c \
+      "printf 'wait=%s active=%s failed=%s completed=%s' \$(redis-cli LLEN bull:${queue}:wait) \$(redis-cli LLEN bull:${queue}:active) \$(redis-cli ZCARD bull:${queue}:failed) \$(redis-cli ZCARD bull:${queue}:completed)" 2>/dev/null || printf 'unknown')
+    printf 'bullmq queue=%s %s\n' "${queue}" "${counts}" >&2
+  done
+  # The same request WAFRN's actor fetch makes (axios, Accept application/activity+json), from inside its container.
+  compose exec -T -w /app/packages/backend -e AP_INTEROP_ACTOR_URI="${ACTOR_URI}" wafrn-backend node --input-type=module -e '
+    const { default: axios } = await import("axios");
+    try {
+      const r = await axios.get(process.env.AP_INTEROP_ACTOR_URI, { headers: { Accept: "application/activity+json,application/json" } });
+      const d = r.data;
+      console.error(JSON.stringify({ status: r.status, contentType: r.headers["content-type"], type: d?.type, preferredUsername: d?.preferredUsername, inbox: d?.inbox, sharedInbox: d?.endpoints?.sharedInbox, publicKeyIsArray: Array.isArray(d?.publicKey), publicKeyId: d?.publicKey?.id, hasPem: typeof d?.publicKey?.publicKeyPem === "string" }));
+    } catch (e) {
+      console.error("actor fetch failed:", e.code || "", e.message, e.response?.status || "");
+    }
+  ' >&2 || echo "WAFRN in-container actor fetch unavailable" >&2
+}
+
 pixelfed_diagnostics() {
   echo "Pixelfed fail-closed persistence diagnostics:" >&2
   compose exec -T pixelfed-db /bin/sh -lc \
@@ -264,6 +290,7 @@ case "${TARGET}" in
     compose logs --no-color writefreely-app >&2 || true
     ;;
   wafrn)
+    wafrn_diagnostics
     compose logs --no-color wafrn-backend >&2 || true
     ;;
 esac
