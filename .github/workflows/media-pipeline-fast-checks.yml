@@ -122,3 +122,43 @@ jobs:
         env:
           E2E_REDIS_URL: redis://127.0.0.1:6379/14
         run: npm run test:e2e
+
+  # Qualify the actual shipped Alpine image rather than only the host toolchain.
+  final-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build exact candidate without publishing
+        run: docker build --platform linux/amd64 -t media-runtime-candidate:proof media-pipeline-sidecar
+      - name: Inspect runtime and encoder provenance
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --entrypoint node media-runtime-candidate:proof -e 'if(process.versions.node!=="22.24.0")throw Error("unexpected Node version");console.log(process.versions.node)'
+          docker run --rm --network none --entrypoint npm media-runtime-candidate:proof --version
+          docker run --rm --network none --entrypoint ffmpeg media-runtime-candidate:proof -hide_banner -encoders > "$RUNNER_TEMP/media-encoders.txt"
+          grep -E ' libsvtav1 ' "$RUNNER_TEMP/media-encoders.txt"
+          grep -E ' libopus ' "$RUNNER_TEMP/media-encoders.txt"
+          docker run --rm --network none --entrypoint node media-runtime-candidate:proof --import tsx --input-type=module -e 'import {existsSync} from "node:fs"; import {getFfmpegPath,getFfprobePath,assertVideoToolingReady} from "./src/utils/videoTooling.ts"; if(getFfmpegPath()!=="/usr/bin/ffmpeg" || getFfprobePath()!=="/usr/bin/ffprobe" || existsSync("/app/node_modules/ffmpeg-static/ffmpeg") || existsSync("/app/node_modules/ffprobe-static/bin")) throw Error("unexpected media executable provenance"); await assertVideoToolingReady()'
+          docker image inspect --format '{{.Size}}' media-runtime-candidate:proof
+      - name: Run real ingress and workers on candidate image
+        run: |
+          set -euo pipefail
+          docker pull valkey/valkey:9.1.4-alpine
+          docker network create --internal media-runtime-proof
+          trap 'docker rm -f media-runtime-valkey >/dev/null 2>&1 || true; docker network rm media-runtime-proof >/dev/null 2>&1 || true' EXIT
+          docker run -d --name media-runtime-valkey --network media-runtime-proof valkey/valkey:9.1.4-alpine valkey-server --save "" --appendonly no
+          ready=false
+          for delay in 1 2 4 8; do
+            if docker exec media-runtime-valkey valkey-cli ping | grep -qx PONG; then ready=true; break; fi
+            sleep "$delay"
+          done
+          test "$ready" = true
+          docker run --rm --network container:media-runtime-valkey \
+            -v "$GITHUB_WORKSPACE/media-pipeline-sidecar/tests:/app/tests:ro" \
+            -e E2E_REDIS_URL=redis://127.0.0.1:6379/14 \
+            --entrypoint node media-runtime-candidate:proof --import tsx --experimental-test-module-mocks --test --test-concurrency=1 tests/e2e/pipeline.e2e.test.ts

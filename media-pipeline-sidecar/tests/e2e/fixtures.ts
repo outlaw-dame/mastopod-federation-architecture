@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import ffmpegPath from 'ffmpeg-static';
+import { getFfmpegPath } from '../../src/utils/videoTooling';
 import sharp from 'sharp';
 
 const run = promisify(execFile);
@@ -25,8 +25,9 @@ export interface MediaFixtures {
 }
 
 function ffmpeg(): string {
-  if (!ffmpegPath) throw new Error('ffmpeg-static has no binary for this platform');
-  return ffmpegPath as unknown as string;
+  const executable = getFfmpegPath();
+  if (!executable) throw new Error('no FFmpeg executable available');
+  return executable;
 }
 
 async function ffmpegToBuffer(dir: string, name: string, args: string[]): Promise<Buffer> {
