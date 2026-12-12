@@ -27,6 +27,7 @@ import { WebSocketServer } from 'ws';
 import type { DefaultAtXrpcServer } from './AtXrpcServer.js';
 import type { AtSessionContext, AtSessionService } from '../auth/AtSessionTypes.js';
 import type { OAuthAccessTokenVerifier } from '../oauth/OAuthTokenVerifier.js';
+import { OAUTH_IDENTITY_ROUTES, oauthScopesAllowRoute } from '../oauth/OAuthScopePolicy.js';
 import type { CapabilityGateResult } from '../../capabilities/gates.js';
 import {
   AT_PRIVATE_STATE_GET_ROUTES,
@@ -143,7 +144,32 @@ export function registerAtXrpcRoutes(
         reply.status(401).send({ error: 'AuthRequired', message: 'DPoP nonce required' });
         return null;
       }
-      if (oauthResult.session) sessionCtx = oauthResult.session;
+      // A verified OAuth token whose scope grants no PDS access must be
+      // refused here, never retried as a password-session token.
+      if (oauthResult.errorCode === 'insufficient_scope') {
+        reply.header('WWW-Authenticate', 'DPoP error="insufficient_scope"');
+        reply.status(403).send({
+          error: 'InsufficientScope',
+          message: 'Access token scope does not grant this PDS operation',
+        });
+        return null;
+      }
+      if (oauthResult.session) {
+        // An identity-only token (identity:*, no transition:generic) reaches the PLC identity methods and
+        // nothing else; a broader route is refused, never retried as a password-session token. The PLC
+        // identity methods check identity:* themselves and answer ScopeMissingError, as the reference PDS does.
+        const path = req.url.split('?', 1)[0] ?? '';
+        const scopes = oauthResult.session.oauthScopes;
+        if (scopes && !OAUTH_IDENTITY_ROUTES.has(path) && !oauthScopesAllowRoute(scopes, path)) {
+          reply.header('WWW-Authenticate', 'DPoP error="insufficient_scope"');
+          reply.status(403).send({
+            error: 'InsufficientScope',
+            message: 'Access token scope does not grant this PDS operation',
+          });
+          return null;
+        }
+        sessionCtx = oauthResult.session;
+      }
     }
 
     if (!sessionCtx && !sessionService) {

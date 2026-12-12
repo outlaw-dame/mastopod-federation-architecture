@@ -1,41 +1,61 @@
 /**
- * The secret the sidecar signs AT session tokens (accessJwt / refreshJwt) with.
+ * Resolves the HS256 secret that signs local ATProto session JWTs
+ * (com.atproto.server.createSession / refreshSession).
  *
- * In production it must come from AT_SESSION_SECRET and be at least 32 characters: the development fallback is a
- * public string, and tokens signed with it could be forged by anyone. Outside production the fallback is still
- * allowed, so local runs and tests start without configuration.
+ * Anyone who knows this secret can mint access tokens for any account, so a
+ * public default must never sign tokens on a reachable server. The only
+ * accepted fallback is the isolated local fixture outside production.
  */
 
-export const AT_SESSION_SECRET_MIN_LENGTH = 32;
+/** Public development value. Never accepted outside the local fixture. */
 export const DEV_AT_SESSION_SECRET = 'dev-session-secret-at-least-32-characters';
 
-export interface AtSessionSecretResolution {
-  secret: string;
-  /** True when the public development fallback is in use. */
-  usingDevFallback: boolean;
+/** Minimum secret size: 32 bytes, matching the HS256 key-length guidance. */
+export const MIN_AT_SESSION_SECRET_BYTES = 32;
+
+export interface ResolveAtSessionSecretInput {
+  /** Raw AT_SESSION_SECRET value (may be undefined or empty). */
+  secret: string | undefined;
+  /** Effective NODE_ENV. */
+  nodeEnv: string;
+  /** AT_LOCAL_FIXTURE=true: in-process fixture with no real accounts. */
+  localFixture: boolean;
 }
 
-export function resolveAtSessionSecret(input: {
-  secret: string | undefined;
-  nodeEnv: string | undefined;
-}): AtSessionSecretResolution {
-  const secret = (input.secret ?? '').trim();
-  const production = (input.nodeEnv ?? 'development').trim().toLowerCase() === 'production';
-  if (secret.length >= AT_SESSION_SECRET_MIN_LENGTH) {
-    if (production && secret === DEV_AT_SESSION_SECRET) {
-      throw new Error('AT_SESSION_SECRET is the public development value; set a real secret to start in production.');
-    }
-    return { secret, usingDevFallback: false };
+export class AtSessionSecretError extends Error {
+  public readonly code = 'AT_SESSION_SECRET_INVALID';
+
+  public constructor(message: string) {
+    super(message);
+    this.name = 'AtSessionSecretError';
   }
-  if (production) {
-    throw new Error(
-      secret
-        ? `AT_SESSION_SECRET must be at least ${AT_SESSION_SECRET_MIN_LENGTH} characters in production.`
-        : 'AT_SESSION_SECRET is not set; refusing to start the XRPC server in production with the development secret.',
+}
+
+export function resolveAtSessionSecret(input: ResolveAtSessionSecretInput): string {
+  const secret = typeof input.secret === 'string' ? input.secret : '';
+  const fallbackAllowed = input.localFixture && input.nodeEnv !== 'production';
+
+  if (secret.length === 0) {
+    if (fallbackAllowed) {
+      return DEV_AT_SESSION_SECRET;
+    }
+    throw new AtSessionSecretError(
+      'ENABLE_XRPC_SERVER requires AT_SESSION_SECRET (at least 32 random bytes); ' +
+        'the development default is only allowed with AT_LOCAL_FIXTURE=true outside production',
     );
   }
-  if (secret) {
-    throw new Error(`AT_SESSION_SECRET must be at least ${AT_SESSION_SECRET_MIN_LENGTH} characters.`);
+
+  if (secret === DEV_AT_SESSION_SECRET && !fallbackAllowed) {
+    throw new AtSessionSecretError(
+      'AT_SESSION_SECRET is set to the public development value; generate a private secret',
+    );
   }
-  return { secret: DEV_AT_SESSION_SECRET, usingDevFallback: true };
+
+  if (Buffer.byteLength(secret, 'utf8') < MIN_AT_SESSION_SECRET_BYTES) {
+    throw new AtSessionSecretError(
+      `AT_SESSION_SECRET must be at least ${MIN_AT_SESSION_SECRET_BYTES} bytes`,
+    );
+  }
+
+  return secret;
 }
