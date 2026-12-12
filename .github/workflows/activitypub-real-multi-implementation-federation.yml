@@ -12,6 +12,8 @@ on:
       - 'fedify-sidecar/src/queue/**'
       - 'fedify-sidecar/src/signing/**'
       - 'fedify-sidecar/src/federation/**'
+      - 'fedify-sidecar/package.json'
+      - 'fedify-sidecar/package-lock.json'
 
 permissions:
   contents: read
