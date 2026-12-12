@@ -149,6 +149,7 @@ export const PublicContentMapping = {
             properties: {
               protocol: { type: 'keyword' },
               uri: { type: 'keyword' },
+              cid: { type: 'keyword', index: false },
             },
           },
           standIn: { type: 'boolean' },

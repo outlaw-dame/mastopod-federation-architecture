@@ -27,6 +27,7 @@ import { DefaultQdrantContentClient, NoopPublicAuthorStore } from '../writer/Qdr
 import { DefaultSearchDedupService } from '../aliases/SearchDedupService.js';
 import { HttpBridgedOriginLocator } from '../aliases/BridgedOriginLocator.js';
 import { BridgedOriginPuller } from '../aliases/BridgedOriginPull.js';
+import { InMemoryBridgedCopyStore, RedisBridgedCopyStore } from '../aliases/BridgedCopyStore.js';
 import { fetchRemoteActivityPubDocument } from '../../federation/fep8fcf/RemoteKeyDocumentFetcher.js';
 import {
   InMemorySearchDocAliasCache,
@@ -224,7 +225,8 @@ export class SearchIndexerService {
         });
       },
     }));
-    this.writer = new PublicContentIndexWriter(this.contentStore, aliasCache, dedupService, bridged ?? {});
+    const copyStore = config.redis ? new RedisBridgedCopyStore(config.redis) : new InMemoryBridgedCopyStore();
+    this.writer = new PublicContentIndexWriter(this.contentStore, aliasCache, dedupService, { ...(bridged ?? {}), copyStore });
     this.bus.on('search.public.upsert.v1', async (payload) => { await this.writer.onUpsert(payload as SearchPublicUpsertV1); });
     this.bus.on('search.public.delete.v1', async (payload) => { await this.writer.onDelete(payload as SearchPublicDeleteV1); });
     this.authorWriter = new PublicAuthorIndexWriter(this.authorStore);
