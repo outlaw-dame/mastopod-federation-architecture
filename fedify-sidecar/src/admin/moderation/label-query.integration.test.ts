@@ -1,6 +1,8 @@
 import {afterAll,beforeAll,describe,expect,it} from "vitest";
 import { Redis } from "ioredis";
-import {randomUUID,generateKeyPairSync} from "node:crypto";
+import {randomUUID,generateKeyPairSync,sign as cryptoSign} from "node:crypto";
+import {createFencedLabelEmitter} from "./label-fenced-emitter.js";
+import {K256_ORDER} from "./label-signature.js";
 import {createAtLabelEmitter} from "./label-emitter.js";
 import {projectLabelNegationPage,readIndexedLabelBackfill,readLabelNegationCheckpoint} from "./label-negation-index.js";
 import {LabelReplaySession} from "./label-replay-session.js";
@@ -229,6 +231,54 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
     }finally{
       await peer.quit();
       await redis.del(keys.counter,keys.index,keys.projection,...[1,2,3,4,5,6].map(keys.record),p+":label:by-subject:"+uri);
+    }
+  });
+  it("fences signed publication against legacy writers and irreversible generation closure",async()=>{
+    const p=prefix+":fence",one=new RedisModerationBridgeStore(redis,{prefix:p});
+    const peer=redis.duplicate({lazyConnect:true,maxRetriesPerRequest:1,enableOfflineQueue:false});
+    const two=new RedisModerationBridgeStore(peer,{prefix:p});
+    const uri="did:plc:alice",did="did:plc:labeler";
+    const {privateKey,publicKey}=generateKeyPairSync("ec",{namedCurve:"secp256k1"});
+    const authority={did,key:publicKey};
+    const signer=async(payload:Uint8Array)=>{
+      const sig=cryptoSign("sha256",payload,{key:privateKey,dsaEncoding:"ieee-p1363"});
+      const s=BigInt("0x"+sig.subarray(32).toString("hex"));
+      if(s>K256_ORDER/2n)Buffer.from((K256_ORDER-s).toString(16).padStart(64,"0"),"hex").copy(sig,32);
+      return sig;
+    };
+    const now=()=>"2026-12-12T00:00:00.000Z";
+    const emitter=createFencedLabelEmitter(one,authority,signer,now);
+    const legacy={uri,src:did,val:"legacy",cts:now()};
+    const wrong={did,key:generateKeyPairSync("ec",{namedCurve:"secp256k1"}).publicKey};
+    try{
+      await peer.connect();
+      await expect(emitter.emit({uri,val:"before-arm"})).rejects.toThrow("reconciliation");
+      await Promise.all([one.armVerifiedLabelPublication(authority),two.armVerifiedLabelPublication(authority)]);
+      await expect(two.armVerifiedLabelPublication(wrong)).rejects.toThrow("MIGRATION_REQUIRED");
+      await expect(two.addAtLabel(legacy)).rejects.toThrow("reconciliation");
+      expect(await redis.exists(p+":label:seq")).toBe(0);
+      const bad=createFencedLabelEmitter(one,authority,async()=>new Uint8Array(64),now);
+      await expect(bad.emit({uri,val:"bad-signature"})).rejects.toThrow();
+      expect(await redis.exists(p+":label:seq")).toBe(0);
+      const row=await emitter.emit({uri,val:"verified"});
+      expect((await two.readAtLabelEvents(0)).events.map(e=>e.label.val)).toEqual(["verified"]);
+      await expect(two.addVerifiedAtLabel(row,wrong)).rejects.toThrow();
+      await expect(two.addAtLabel(row)).rejects.toThrow("reconciliation");
+      await two.closeVerifiedLabelPublication(authority);
+      await two.closeVerifiedLabelPublication(authority);
+      await expect(emitter.negate(uri,"verified")).rejects.toThrow("reconciliation");
+      await expect(one.armVerifiedLabelPublication(authority)).rejects.toThrow("MIGRATION_REQUIRED");
+      await expect(one.armVerifiedLabelPublication(wrong)).rejects.toThrow("MIGRATION_REQUIRED");
+      expect(await redis.get(p+":label:seq")).toBe("1");
+      const historical=prefix+":fence-history",old=new RedisModerationBridgeStore(redis,{prefix:historical});
+      try{
+        await old.addAtLabel(legacy);
+        await expect(old.armVerifiedLabelPublication(authority)).rejects.toThrow("MIGRATION_REQUIRED");
+        expect(await redis.exists(historical+":label:publication-fence:v1")).toBe(0);
+      }finally{await redis.del(...["seq","index","1","by-subject:"+uri].map(k=>historical+":label:"+k));}
+    }finally{
+      await peer.quit();
+      await redis.del(...["seq","index","1","publication-fence:v1","by-subject:"+uri].map(k=>p+":label:"+k));
     }
   });
   it("filters multiple patterns and source across pages and refuses a missing indexed row",async()=>{

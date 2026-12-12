@@ -3,18 +3,13 @@ import type {Redis} from "ioredis";
 import {readLabelPublicationSnapshot,type ReplayKeys} from "./label-publication.js";
 import {encodeVerifiedLabelFrame} from "./label-stream-frame.js";
 import {labelNegationIdentity} from "./label-negation-backfill.js";
+import {labelAuthorityGeneration} from "./label-authority-generation.js";
 
 export type LabelReplayAuthority={did:string;key:KeyObject};
 type Authority=LabelReplayAuthority;
 const MAX_PAGE=64;
 const digest=(value:string)=>createHash("sha256").update(value).digest("hex");
-function generation(authority:Authority){
-  if(authority.key.type!=="public"||authority.key.asymmetricKeyDetails?.namedCurve!=="secp256k1")
-    throw new Error("Unsupported negation index authority");
-  const {x,y}=authority.key.export({format:"jwk"});
-  if(!x||!y)throw new Error("Missing negation authority coordinates");
-  return digest(JSON.stringify([authority.did,x,y]));
-}
+const generation=labelAuthorityGeneration;
 const COMMON=`
 local function integer(s)
   if not s or not string.match(s,'^%-?%d+$') or not tonumber(s)

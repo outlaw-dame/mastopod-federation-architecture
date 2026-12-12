@@ -86,13 +86,16 @@ function signLabel(label: Omit<AtLabel, "sig">, keyObject: KeyObject): Uint8Arra
 // ---------------------------------------------------------------------------
 
 export function createAtLabelEmitter(
-  store: ModerationBridgeStore,
+  store: Pick<ModerationBridgeStore,"addAtLabel">,
   opts: {
     labelerDid: string;
     signingKeyHex?: string;
+    /** Internal signer adapter; must return canonical compact signature. */
+    signPayload?: (payload:Uint8Array)=>Promise<Uint8Array>;
     now?: () => string;
   },
 ): AtLabelEmitter {
+  if(opts.signingKeyHex&&opts.signPayload)throw new Error("Ambiguous label signing authority");
   const now = opts.now ?? (() => new Date().toISOString());
   const signingKeyObject = opts.signingKeyHex ? createSecp256k1KeyObject(opts.signingKeyHex) : null;
 
@@ -123,6 +126,10 @@ export function createAtLabelEmitter(
     let sig: Uint8Array | undefined;
     if (signingKeyObject) {
       sig = signLabel(base, signingKeyObject);
+    } else if(opts.signPayload){
+      const signed=await opts.signPayload(dagCbor.encode(toCanonicalLabelObject(base)));
+      if(!(signed instanceof Uint8Array)||signed.byteLength!==64)throw new Error("Invalid external label signature");
+      sig=new Uint8Array(signed);
     }
 
     return sig ? { ...base, sig } : base;
