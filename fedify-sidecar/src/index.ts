@@ -1072,6 +1072,16 @@ async function main() {
     }
   }
 
+  // Fail closed before any listener starts: a public default secret would let
+  // anyone mint session tokens for any account.
+  const atSessionSecret = config.enableXrpcServer
+    ? resolveAtSessionSecret({
+        secret: config.atSessionSecret,
+        nodeEnv: config.nodeEnv,
+        localFixture: config.atLocalFixture,
+      })
+    : "";
+
   if (config.enableEntryway) {
     if (!config.enableAccountProvisioning) {
       throw new Error("ENABLE_ENTRYWAY requires ENABLE_ACCOUNT_PROVISIONING=true");
@@ -3231,15 +3241,7 @@ async function main() {
     // Hosted repositories live on the Pod repository shards (PodRepoClient):
     // commits are made and signed there, never in the sidecar.
     // -----------------------------------------------------------------------
-    // Fatal, outside the XRPC try below: production never signs session tokens
-    // with the public development secret.
-    const atSessionSecretResolution = config.enableXrpcServer
-      ? resolveAtSessionSecret({ secret: config.atSessionSecret, nodeEnv: process.env["NODE_ENV"] })
-      : null;
-    if (atSessionSecretResolution?.usingDevFallback) {
-      logger.warn("AT_SESSION_SECRET is not set; AT session tokens use the public development secret (refused in production)");
-    }
-    const atSessionSecret = atSessionSecretResolution?.secret ?? "";
+    // atSessionSecret was resolved (fail closed) before any listener started.
 
     if (config.enableXrpcServer) {
       try {
