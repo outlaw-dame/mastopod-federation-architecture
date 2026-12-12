@@ -176,6 +176,27 @@ wafrn_diagnostics() {
       console.error("actor fetch failed:", e.code || "", e.message, e.response?.status || "");
     }
   ' >&2 || echo "WAFRN in-container actor fetch unavailable" >&2
+  # WAFRN's own signed actor fetch, the step that fills its key cache, run once with its result shown.
+  compose exec -T -w /app/packages/backend -e AP_INTEROP_ACTOR_URI="${ACTOR_URI}" wafrn-backend /bin/sh -c '
+    for f in utils/activitypub/getPetitionSigned.ts utils/queueProcessors/getRemoteActorIdProcessor.ts; do
+      echo "== ${f}"; sed -n "1,120p" "${f}"
+    done
+    cat > /tmp/ap-interop-signed-fetch.ts <<"TS"
+import { User } from "/app/packages/backend/models/index.js"
+import { completeEnvironment } from "/app/packages/backend/utils/backendOptions.js"
+import { getPetitionSigned } from "/app/packages/backend/utils/activitypub/getPetitionSigned.js"
+const admin = await User.findOne({ where: { url: completeEnvironment.adminUser } })
+const origError = console.error
+try {
+  const result = await getPetitionSigned(admin, process.env.AP_INTEROP_ACTOR_URI as string)
+  console.log("signed fetch result:", JSON.stringify(result)?.slice(0, 400) ?? String(result))
+} catch (error: any) {
+  origError("signed fetch threw:", error?.code ?? "", error?.message ?? error)
+}
+process.exit(0)
+TS
+    timeout 60 ./node_modules/.bin/tsx /tmp/ap-interop-signed-fetch.ts 2>&1 | tail -n 40
+  ' >&2 || echo "WAFRN signed actor fetch diagnostic unavailable" >&2
 }
 
 pixelfed_diagnostics() {
