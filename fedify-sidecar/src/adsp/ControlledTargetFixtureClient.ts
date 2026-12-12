@@ -4,6 +4,7 @@ import {
   normalizeControlledTargetStatsUrl,
 } from "./ControlledTargetSnapshotClient.js";
 import type { ControlledTargetSnapshot } from "./ControlledActivityPubTarget.js";
+import { releaseUndiciBody } from "../utils/releaseUndiciBody.js";
 
 const DEFAULT_TIMEOUT_MS = 5_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024;
@@ -74,7 +75,7 @@ export class HttpControlledTargetFixtureClient implements AdspControlledTargetFi
       maxRedirections: 0,
     });
     if (response.statusCode !== 200) {
-      response.body.destroy();
+      releaseUndiciBody(response.body);
       throw new Error(`controlled target reset returned HTTP ${response.statusCode}`);
     }
     const text = await readBoundedText(response.body, this.maxResponseBytes);

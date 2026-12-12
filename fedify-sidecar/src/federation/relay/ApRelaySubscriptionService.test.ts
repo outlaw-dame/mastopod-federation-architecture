@@ -10,6 +10,8 @@ import {
   DEFAULT_RELAY_ACTOR_URLS,
   parseLitePubRelayActorUrls,
   parseRelayActorUrls,
+  validateRelayActorUrl,
+  isFollowOnlyRelay,
   resolveRelayActorUrls,
 } from "./ApRelaySubscriptionService.js";
 
@@ -18,13 +20,25 @@ const LOCAL = "https://pods.test/users/relay";
 
 function fakeRedis() {
   const store = new Map<string, string>();
+  const sets = new Map<string, Set<string>>();
   return {
     store,
+    sets,
     get: vi.fn(async (key: string) => store.get(key) ?? null),
     set: vi.fn(async (key: string, value: string) => {
       store.set(key, value);
       return "OK";
     }),
+    del: vi.fn(async (key: string) => (store.delete(key) ? 1 : 0)),
+    sadd: vi.fn(async (key: string, member: string) => {
+      const set = sets.get(key) ?? new Set<string>();
+      sets.set(key, set);
+      const had = set.has(member);
+      set.add(member);
+      return had ? 0 : 1;
+    }),
+    smembers: vi.fn(async (key: string) => [...(sets.get(key) ?? [])]),
+    srem: vi.fn(async (key: string, member: string) => (sets.get(key)?.delete(member) ? 1 : 0)),
   };
 }
 
@@ -180,5 +194,171 @@ describe("relay Follow dialect", () => {
     expect(follow.object).toBe(RELAY);
     expect(follow.to).toEqual([RELAY]);
     expect(await service.handleRelayResponse(RELAY, { type: "Accept", object: follow })).toBe(true);
+  });
+});
+
+describe("validateRelayActorUrl", () => {
+  it("refuses private, loopback and mapped addresses, bracketed IPv6 included", () => {
+    for (const url of [
+      "https://[::1]/actor",
+      "https://[fd00::1]/actor",
+      "https://[fe80::1]/actor",
+      "https://[::ffff:10.0.0.1]/actor",
+      "https://[::ffff:7f00:1]/actor",
+      "https://0.0.0.0/actor",
+      "https://100.64.0.1/actor",
+      "https://10.1.2.3/actor",
+      "https://app.localhost/actor",
+    ]) {
+      expect(validateRelayActorUrl(url), url).toBeNull();
+    }
+  });
+
+  it("accepts a public relay", () => {
+    expect(validateRelayActorUrl("https://relay.fedi.buzz/instance/mastodon.social")?.href).toBe(
+      "https://relay.fedi.buzz/instance/mastodon.social",
+    );
+    expect(validateRelayActorUrl("https://[2001:db8::1]/actor")).not.toBeNull();
+  });
+});
+
+describe("follow-only relays", () => {
+  it("recognises relay.fedi.buzz feeds and no others", () => {
+    expect(isFollowOnlyRelay("https://relay.fedi.buzz/instance/mastodon.social")).toBe(true);
+    expect(isFollowOnlyRelay("https://relay.fedi.buzz/tag/fediverse")).toBe(true);
+    expect(isFollowOnlyRelay("https://relay.example/actor")).toBe(false);
+  });
+
+  it("gets no copies of our posts even once it has accepted us", async () => {
+    const buzz = "https://relay.fedi.buzz/instance/mastodon.social";
+    const redis = fakeRedis();
+    const service = new ApRelaySubscriptionService(redis as any, { enqueueOutboxIntent: vi.fn() } as any, {
+      relayActorUrls: [buzz, RELAY],
+      localActorUri: LOCAL,
+      domain: "pods.test",
+    });
+    for (const url of [buzz, RELAY]) {
+      await (service as any).saveState(url, {
+        lastFollowAt: Date.now(),
+        acceptedAt: Date.now(),
+        errorCount: 0,
+        inboxUrl: url === buzz ? "https://relay.fedi.buzz/instance/mastodon.social/inbox" : "https://relay.test/inbox",
+      });
+    }
+
+    const targets = await service.getAcceptedRelayTargets();
+
+    expect(targets.map((t) => t.relayActorUrl)).toEqual([RELAY]);
+  });
+});
+
+describe("relays dropped from the configuration", () => {
+  it("sends Undo Follow to a relay we followed that is no longer configured, and forgets it", async () => {
+    mockRelayActor();
+    const redis = fakeRedis();
+    const queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("1-0") };
+    const { service: first } = makeService(redis, queue);
+    await followOnce(first);
+    const followId = JSON.parse(firstFollowActivity(queue)).id;
+    queue.enqueueOutboxIntent.mockClear();
+
+    const later = new ApRelaySubscriptionService(redis as any, queue as any, {
+      relayActorUrls: [],
+      localActorUri: LOCAL,
+      domain: "pods.test",
+    });
+    await (later as any).runSubscriptionPass();
+
+    expect(queue.enqueueOutboxIntent).toHaveBeenCalledTimes(1);
+    const intent = queue.enqueueOutboxIntent.mock.calls[0]![0] as { activity: string; targets: { inboxUrl: string }[] };
+    const undo = JSON.parse(intent.activity);
+    expect(undo).toMatchObject({ type: "Undo", actor: LOCAL, object: { id: followId, type: "Follow" } });
+    expect(intent.targets[0]!.inboxUrl).toBe("https://relay.test/inbox");
+    expect(await redis.smembers("ap:relay:known")).toEqual([]);
+
+    queue.enqueueOutboxIntent.mockClear();
+    await (later as any).runSubscriptionPass();
+    expect(queue.enqueueOutboxIntent).not.toHaveBeenCalled();
+  });
+
+  it("an emptied list still starts the passes, so old relays are unfollowed", async () => {
+    mockRelayActor();
+    const redis = fakeRedis();
+    const queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("1-0") };
+    const { service: first } = makeService(redis, queue);
+    await followOnce(first);
+    queue.enqueueOutboxIntent.mockClear();
+
+    const emptied = new ApRelaySubscriptionService(redis as any, queue as any, {
+      relayActorUrls: [],
+      localActorUri: LOCAL,
+      domain: "pods.test",
+    });
+    await emptied.start();
+    await vi.waitFor(() => expect(queue.enqueueOutboxIntent).toHaveBeenCalledTimes(1));
+    emptied.shutdown();
+    const undo = JSON.parse((queue.enqueueOutboxIntent.mock.calls[0]![0] as { activity: string }).activity);
+    expect(undo.type).toBe("Undo");
+    expect(await redis.smembers("ap:relay:known")).toEqual([]);
+  });
+
+  it("undoes a LitePub Follow the LitePub way even after the litepub: prefix is dropped", async () => {
+    mockRelayActor();
+    const redis = fakeRedis();
+    const queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("1-0") };
+    const litePub = new ApRelaySubscriptionService(redis as any, queue as any, {
+      relayActorUrls: resolveRelayActorUrls(`litepub:${RELAY}`),
+      litePubRelayActorUrls: parseLitePubRelayActorUrls(`litepub:${RELAY}`),
+      localActorUri: LOCAL,
+      domain: "pods.test",
+    });
+    await followOnce(litePub);
+    const follow = JSON.parse(firstFollowActivity(queue));
+    queue.enqueueOutboxIntent.mockClear();
+
+    // The relay is removed and nothing marks it LitePub any more.
+    const later = new ApRelaySubscriptionService(redis as any, queue as any, {
+      relayActorUrls: [],
+      localActorUri: LOCAL,
+      domain: "pods.test",
+    });
+    await (later as any).runSubscriptionPass();
+    const undo = JSON.parse((queue.enqueueOutboxIntent.mock.calls[0]![0] as { activity: string }).activity);
+    expect(undo.object).toMatchObject({ id: follow.id, type: "Follow", object: RELAY });
+    expect(undo.to).toEqual([RELAY]);
+  });
+
+  it("leaves a relay that is still configured alone", async () => {
+    mockRelayActor();
+    const redis = fakeRedis();
+    const queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("1-0") };
+    const { service } = makeService(redis, queue);
+    await followOnce(service);
+    queue.enqueueOutboxIntent.mockClear();
+
+    await (service as any).runSubscriptionPass();
+
+    expect(queue.enqueueOutboxIntent).not.toHaveBeenCalled();
+  });
+
+  it("keeps a subscription out of the public event stream", async () => {
+    mockRelayActor();
+    const { service, queue } = makeService();
+    await followOnce(service);
+    const intent = queue.enqueueOutboxIntent.mock.calls[0]![0] as { meta: { visibility: string } };
+    expect(intent.meta.visibility).toBe("direct");
+  });
+});
+
+
+describe("DEFAULT_RELAY_ACTOR_URLS", () => {
+  it("lists 40 distinct lowercase relay.fedi.buzz instance feeds that pass validation", () => {
+    expect(DEFAULT_RELAY_ACTOR_URLS).toHaveLength(40);
+    expect(new Set(DEFAULT_RELAY_ACTOR_URLS).size).toBe(40);
+    for (const url of DEFAULT_RELAY_ACTOR_URLS) {
+      expect(url).toBe(url.toLowerCase());
+      expect(url.startsWith("https://relay.fedi.buzz/instance/")).toBe(true);
+      expect(validateRelayActorUrl(url)?.href).toBe(url);
+    }
   });
 });
