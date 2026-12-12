@@ -113,7 +113,7 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
   it("resumes a signed negation projection, fences lag and refuses missing tuples",async()=>{
     const p=prefix+":negation",store=new RedisModerationBridgeStore(redis,{prefix:p});
     const peer=redis.duplicate({lazyConnect:true,maxRetriesPerRequest:1,enableOfflineQueue:false});
-    const keys={counter:p+":label:seq",index:p+":label:index",projection:p+":label:negation:v1",record:(seq:number)=>p+":label:"+seq};
+    const keys={counter:p+":label:seq",index:p+":label:index",projection:p+":label:negation:v1",fence:p+":label:publication-fence:v1",record:(seq:number)=>p+":label:"+seq};
     const uri="did:plc:alice",did="did:plc:labeler";
     const {privateKey,publicKey}=generateKeyPairSync("ec",{namedCurve:"secp256k1"});
     let tick=0;
@@ -167,22 +167,28 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       await expect(readIndexedLabelBackfill(peer,keys,authority,0,5)).rejects.toThrow("STATE_CORRUPT");
     }finally{
       await peer.quit();
-      await redis.del(keys.counter,keys.index,keys.projection,...[1,2,3,4,5,6].map(keys.record),p+":label:by-subject:"+uri);
+      await redis.del(keys.counter,keys.index,keys.projection,keys.fence,...[1,2,3,4,5,6].map(keys.record),p+":label:by-subject:"+uri);
     }
   });
   it("captures history/live boundary and refuses skipped or ambiguous delivery",async()=>{
     const p=prefix+":handoff",store=new RedisModerationBridgeStore(redis,{prefix:p});
     const peer=redis.duplicate({lazyConnect:true,maxRetriesPerRequest:1,enableOfflineQueue:false});
-    const keys={counter:p+":label:seq",index:p+":label:index",projection:p+":label:negation:v1",record:(seq:number)=>p+":label:"+seq};
+    const keys={counter:p+":label:seq",index:p+":label:index",projection:p+":label:negation:v1",fence:p+":label:publication-fence:v1",record:(seq:number)=>p+":label:"+seq};
     const uri="did:plc:alice",did="did:plc:labeler";
     const {privateKey,publicKey}=generateKeyPairSync("ec",{namedCurve:"secp256k1"});
     let tick=0;
-    const emitter=createAtLabelEmitter(store,{labelerDid:did,
-      signingKeyHex:Buffer.from(privateKey.export({format:"jwk"}).d!,"base64url").toString("hex"),
-      now:()=>new Date(Date.UTC(2026,11,12)+tick).toISOString()});
     const authority={did,key:publicKey};
+    const signer=async(payload:Uint8Array)=>{
+      const sig=cryptoSign("sha256",payload,{key:privateKey,dsaEncoding:"ieee-p1363"});
+      const s=BigInt("0x"+sig.subarray(32).toString("hex"));
+      if(s>K256_ORDER/2n)Buffer.from((K256_ORDER-s).toString(16).padStart(64,"0"),"hex").copy(sig,32);
+      return sig;
+    };
+    const emitter=createFencedLabelEmitter(store,authority,signer,()=>new Date(Date.UTC(2026,11,12)+tick).toISOString());
     try{
       await peer.connect();
+      await expect(LabelReplaySession.open(redis,keys,authority,{cursor:0})).rejects.toThrow("GENERATION_FENCE");
+      await store.armVerifiedLabelPublication(authority);
       await emitter.emit({uri,val:"spam"});tick++;
       await emitter.negate(uri,"spam");tick++;
       await emitter.emit({uri,val:"other"});tick++;
@@ -228,9 +234,13 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       const abortable=await LabelReplaySession.open(peer,keys,authority,{signal:signal.signal});
       signal.abort();
       await expect(abortable.next()).rejects.toThrow("closed");
+      const active=await LabelReplaySession.open(peer,keys,authority,{cursor:5});
+      await store.closeVerifiedLabelPublication(authority);
+      await expect(active.next()).rejects.toThrow("GENERATION_FENCE");
+      await expect(LabelReplaySession.open(redis,keys,authority)).rejects.toThrow("GENERATION_FENCE");
     }finally{
       await peer.quit();
-      await redis.del(keys.counter,keys.index,keys.projection,...[1,2,3,4,5,6].map(keys.record),p+":label:by-subject:"+uri);
+      await redis.del(keys.counter,keys.index,keys.projection,keys.fence,...[1,2,3,4,5,6].map(keys.record),p+":label:by-subject:"+uri);
     }
   });
   it("fences signed publication against legacy writers and irreversible generation closure",async()=>{
