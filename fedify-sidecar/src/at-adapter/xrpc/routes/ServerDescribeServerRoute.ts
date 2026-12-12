@@ -15,6 +15,11 @@ export interface ServerDescribeServerConfig {
   hostname: string;
   /** DID of the server itself (optional, if registered) */
   did?: string;
+  /**
+   * Handle domains users can register under, each with a leading dot (e.g. `.staging.memorysns.social`).
+   * Default: `.` + hostname.
+   */
+  availableUserDomains?: string[];
   /** Whether new accounts can be created via this PDS */
   inviteCodeRequired: boolean;
   /** Whether the server accepts account creation at all */
@@ -53,7 +58,10 @@ export class ServerDescribeServerRoute {
 
   async handle(): Promise<{ headers: Record<string, string>; body: ServerDescribeServerResponse }> {
     const body: ServerDescribeServerResponse = {
-      availableUserDomains: [this.config.hostname],
+      availableUserDomains:
+        this.config.availableUserDomains && this.config.availableUserDomains.length > 0
+          ? [...this.config.availableUserDomains]
+          : [`.${this.config.hostname}`],
       inviteCodeRequired: this.config.inviteCodeRequired,
       // Phone verification is not used in this deployment
       phoneVerificationRequired: false,
@@ -69,4 +77,35 @@ export class ServerDescribeServerRoute {
       body,
     };
   }
+}
+
+/** Handle domain syntax after the leading dot: hostname labels, a TLD that does not start with a digit. */
+const HANDLE_DOMAIN_RE = /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z]([a-z0-9-]{0,61}[a-z0-9])?$/;
+
+/**
+ * AT_HANDLE_DOMAINS (comma list, each with a leading dot, e.g. `.staging.memorysns.social`); unset or empty means
+ * `.` + AT_PDS_HOSTNAME. A missing leading dot is added; an entry that is not a domain fails startup.
+ */
+export function parseAvailableUserDomains(raw: string | undefined, pdsHostname: string): string[] {
+  const entries = (raw ?? '')
+    .split(',')
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean);
+  const source = entries.length > 0 ? entries : [pdsHostname.trim().toLowerCase()];
+  const out: string[] = [];
+  for (const entry of source) {
+    const bare = entry.replace(/^\./, '');
+    if (!bare || bare.length > 253 || !HANDLE_DOMAIN_RE.test(bare)) {
+      throw new Error(`AT_HANDLE_DOMAINS: "${entry}" is not a domain`);
+    }
+    const domain = `.${bare}`;
+    if (!out.includes(domain)) out.push(domain);
+  }
+  return out;
+}
+
+/** AT_INVITE_CODE_REQUIRED: "true" or "1" means invite codes are required; anything else (or unset) means not. */
+export function parseInviteCodeRequired(raw: string | undefined): boolean {
+  const value = (raw ?? '').trim().toLowerCase();
+  return value === 'true' || value === '1';
 }

@@ -291,6 +291,9 @@ export function registerAtXrpcRoutes(
  const getRoutes: string[] = [
     '/xrpc/com.atproto.sync.getRepo',
     '/xrpc/com.atproto.sync.getLatestCommit',
+    '/xrpc/com.atproto.sync.listRepos',
+    '/xrpc/com.atproto.sync.getRepoStatus',
+    '/xrpc/com.atproto.sync.getRecord',
     // Public immutable blob reads used by profile/avatar and media projection.
     '/xrpc/com.atproto.sync.getBlob',
     '/xrpc/com.atproto.sync.listBlobs',
@@ -513,16 +516,22 @@ export function attachSubscribeReposWebSocket(
         .handleWebSocketConnection(
           connectionId,
           rawCursor,
-          async (data) => {
-            if (ws.readyState === ws.OPEN) {
-              ws.send(data);
-            }
-          },
+          // Resolves once ws has handed the message to the socket: the subscription manager uses that as the
+          // backpressure signal while it backfills, and bufferedAmount to spot a live consumer that falls behind.
+          (data) =>
+            new Promise<void>((resolve, reject) => {
+              if (ws.readyState !== ws.OPEN) {
+                resolve();
+                return;
+              }
+              ws.send(data, { binary: true }, (error?: Error) => (error ? reject(error) : resolve()));
+            }),
           async (code, reason) => {
             if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) {
               ws.close(code ?? 1000, reason);
             }
-          }
+          },
+          () => ws.bufferedAmount
         )
         .catch((err: unknown) => {
           console.error('[subscribeRepos] Connection handler error:', err);
