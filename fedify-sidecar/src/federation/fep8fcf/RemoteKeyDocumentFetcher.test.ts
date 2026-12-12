@@ -1,6 +1,7 @@
+import { Readable } from "node:stream";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { secureActivityPubRequest } from "../../security/activitypub-egress-policy.js";
-import { fetchRemoteKeyDocument } from "./RemoteKeyDocumentFetcher.js";
+import { fetchRemoteKeyDocument, fetchRemoteActivityPubDocument } from "./RemoteKeyDocumentFetcher.js";
 
 vi.mock("../../security/activitypub-egress-policy.js", () => ({
   secureActivityPubRequest: vi.fn(),
@@ -133,5 +134,41 @@ describe("fetchRemoteKeyDocument", () => {
     expect(requestMock).toHaveBeenCalledTimes(2);
     expect(first.body.destroy).toHaveBeenCalledTimes(1);
     expect(second.body.destroy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("discarded remote response streams", () => {
+  // Match Undici's asynchronous abort emission on an unread response body.
+  class AbortOnDestroyBody extends Readable {
+    override _read(): void {}
+    override _destroy(_error: Error | null, callback: (error?: Error | null) => void): void {
+      queueMicrotask(() => callback(Object.assign(new Error("Request aborted"), { code: "UND_ERR_ABORTED" })));
+    }
+  }
+
+  it.each([404, 503, 302])("contains asynchronous abort after rejecting HTTP %i and can fetch again", async (statusCode) => {
+    const body = new AbortOnDestroyBody();
+    // Observe close without events.once(), which itself installs an error listener
+    // and would mask the original unhandled-error regression.
+    const closed = new Promise<void>(resolve => body.once("close", resolve));
+    requestMock.mockResolvedValueOnce({ statusCode, headers: {}, body } as any);
+    requestMock.mockResolvedValueOnce(response(200, { publicKeyPem: PEM }));
+
+    await expect(fetchRemoteActivityPubDocument("https://remote.example/key", options)).resolves.toBeNull();
+    await closed;
+    expect(body.destroyed).toBe(true);
+    await expect(fetchRemoteKeyDocument("https://remote.example/key", options)).resolves.toMatchObject({ publicKeyPem: PEM });
+  });
+
+  it("contains a real stream error while reading and never returns partial JSON", async () => {
+    const body = new Readable({
+      read() {
+        this.push(Buffer.from('{"publicKeyPem":'));
+        this.destroy(new Error("response interrupted"));
+      },
+    });
+    requestMock.mockResolvedValueOnce({ statusCode: 200, headers: {}, body } as any);
+    await expect(fetchRemoteActivityPubDocument("https://remote.example/key", options)).resolves.toBeNull();
+    expect(body.destroyed).toBe(true);
   });
 });

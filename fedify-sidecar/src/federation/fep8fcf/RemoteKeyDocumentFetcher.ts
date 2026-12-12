@@ -173,13 +173,13 @@ async function readBoundedJsonObject(
       const buffer = Buffer.from(chunk);
       totalBytes += buffer.byteLength;
       if (totalBytes > maxResponseBytes) {
-        body.destroy?.();
+        releaseUndiciBody(body);
         return null;
       }
       chunks.push(buffer);
     }
   } catch {
-    body.destroy?.();
+    releaseUndiciBody(body);
     return null;
   }
 
