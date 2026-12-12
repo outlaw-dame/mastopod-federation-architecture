@@ -376,6 +376,8 @@ export interface AtLabelQuery {
   limit?: number;
   cursor?: number;
   subject?: string;
+  /** Public scans must not silently skip a missing or corrupt indexed row. */
+  strict?: boolean;
 }
 
 export interface AtLabelPage {

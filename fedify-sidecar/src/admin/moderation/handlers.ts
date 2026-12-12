@@ -1,4 +1,5 @@
 import { assertAdminBearer } from "../mrf/auth.js";
+import { queryNativeLabels } from "./label-query.js";
 import { badRequest, internal, notFound } from "../mrf/errors.js";
 import { json, parseJson } from "../mrf/utils.js";
 import {
@@ -11,7 +12,6 @@ import {
   AT_GLOBAL_LABELS,
 } from "./types.js";
 import type {
-  AtLabel,
   AtLabelPage,
   ModerationAction,
   ModerationBridgeDeps,
@@ -691,31 +691,7 @@ export async function handleXrpcQueryLabels(
   // This endpoint is public (no bearer auth) — Bluesky clients call it directly.
   // Rate limiting is applied at the Fastify route level.
 
-  const params = parseQuery(req.url);
-  const uriPatterns = params["uriPatterns"] ? params["uriPatterns"].split(",").slice(0, 20) : undefined;
-  const sources = params["sources"] ? params["sources"].split(",").slice(0, 20) : undefined;
-  const limit = Math.min(Number(params["limit"]) || 50, 250);
-  const cursor = params["cursor"] ? Number(params["cursor"]) : 0;
-
-  // If uriPatterns provided, query each subject individually and merge
-  const sub = uriPatterns?.[0];
-  const page: AtLabelPage = await deps.store.listAtLabels({
-    limit,
-    cursor,
-    subject: sub,
-  });
-
-  // Filter by sources if provided (our labeler DID must be in sources)
-  // In practice we only serve our own labels here
-  const labels = sources && sources.length > 0
-    ? page.labels.filter(l => sources.includes(l.src))
-    : page.labels;
-
-  // AT XRPC response format
-  return json({
-    cursor: page.cursor > 0 ? String(page.cursor) : undefined,
-    labels: labels.map(normaliseAtLabel),
-  });
+  return queryNativeLabels(req, deps.store);
 }
 
 // ---------------------------------------------------------------------------
@@ -803,13 +779,4 @@ function extractHandleFromTarget(
     }
   }
   return undefined;
-}
-
-/** Serialise an AtLabel for XRPC response — convert sig buffer to base64url string. */
-function normaliseAtLabel(label: AtLabel): Record<string, unknown> {
-  const out: Record<string, unknown> = { ...label };
-  if (label["sig"] instanceof Uint8Array) {
-    out["sig"] = Buffer.from(label["sig"]).toString("base64url");
-  }
-  return out;
 }

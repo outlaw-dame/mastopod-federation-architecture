@@ -70,6 +70,13 @@ jobs:
           AT_BLOCKS_REDIS_INTEGRATION: "1"
         run: npm exec -- vitest run src/at-adapter/blocks/tests/RedisAtListBlockSubscriptionStore.integration.test.ts
 
+      - name: Verify native label query pagination and corrupt index refusal on real Valkey
+        working-directory: fedify-sidecar
+        env:
+          REDIS_URL: redis://127.0.0.1:6379
+          LABEL_QUERY_REDIS_INTEGRATION: '1'
+        run: npm exec -- vitest run src/admin/moderation/label-query.integration.test.ts
+
       - name: Prove APDM delayed outbox-intent scheduler on real Valkey
         working-directory: fedify-sidecar
         env:
