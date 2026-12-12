@@ -107,7 +107,14 @@ interface RelayState {
   acceptedAt?: number;
   /** When the relay last answered our Follow with Reject. */
   rejectedAt?: number;
+  /**
+   * The Follow form we sent: "litepub" (object: relay actor) or "mastodon" (object: Public).
+   * The Undo must repeat it, even after the relay's `litepub:` prefix is removed from the list.
+   */
+  dialect?: RelayDialect;
 }
+
+type RelayDialect = "litepub" | "mastodon";
 
 /** A relay inbox our local public activities may be published to. */
 export interface AcceptedRelayTarget {
@@ -369,8 +376,8 @@ export class ApRelaySubscriptionService {
     this.started = true;
 
     if (this.relayActorUrls.length === 0) {
-      this.logger.info("[relay] No relay actor URLs configured — relay subscription inactive");
-      return;
+      // Still run the passes: they unfollow every relay we followed before the list was emptied.
+      this.logger.info("[relay] No relays configured; unfollowing any relays followed before");
     }
 
     this.logger.info("[relay] Starting relay subscription service", {
@@ -477,6 +484,7 @@ export class ApRelaySubscriptionService {
       nextRetryAt: 0,
       inboxUrl,
       followId,
+      dialect: this.litePubRelays.has(relayActorUrl) ? "litepub" : "mastodon",
     });
     this.acceptedTargetsCache = null;
 
@@ -817,7 +825,12 @@ export class ApRelaySubscriptionService {
       try {
         const state = await this.loadState(relayActorUrl);
         if (state.inboxUrl && state.followId && (state.lastFollowAt > 0 || isAccepted(state))) {
-          const undone = await this.enqueueUndoFollow(relayActorUrl, state.inboxUrl, state.followId);
+          const undone = await this.enqueueUndoFollow(
+            relayActorUrl,
+            state.inboxUrl,
+            state.followId,
+            state.dialect,
+          );
           if (!undone) continue; // try again on the next pass
         }
         await this.redis.del(this.redisKey(relayActorUrl));
@@ -831,8 +844,15 @@ export class ApRelaySubscriptionService {
     }
   }
 
-  private async enqueueUndoFollow(relayActorUrl: string, inboxUrl: string, followId: string): Promise<boolean> {
-    const litePub = this.litePubRelays.has(relayActorUrl);
+  private async enqueueUndoFollow(
+    relayActorUrl: string,
+    inboxUrl: string,
+    followId: string,
+    dialect?: RelayDialect,
+  ): Promise<boolean> {
+    // Repeat the form of the Follow we sent. State saved before the dialect was recorded falls back
+    // to the current list.
+    const litePub = dialect ? dialect === "litepub" : this.litePubRelays.has(relayActorUrl);
     const activityId = `https://${this.domain}/relay-subscriptions/${randomUUID()}`;
     const undo = {
       "@context": "https://www.w3.org/ns/activitystreams",
@@ -879,6 +899,7 @@ export class ApRelaySubscriptionService {
         ...(typeof parsed.followId === "string" ? { followId: parsed.followId } : {}),
         ...(typeof parsed.acceptedAt === "number" ? { acceptedAt: parsed.acceptedAt } : {}),
         ...(typeof parsed.rejectedAt === "number" ? { rejectedAt: parsed.rejectedAt } : {}),
+        ...(parsed.dialect === "litepub" || parsed.dialect === "mastodon" ? { dialect: parsed.dialect } : {}),
       };
     } catch {
       return blank;

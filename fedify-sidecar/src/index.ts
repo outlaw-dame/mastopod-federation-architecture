@@ -1506,11 +1506,9 @@ async function main() {
 
     // Initialize AP relay subscription service (requires Fedify + outbox intent worker)
     let relayLocalActorPath: string | null = null;
-    if (
-      config.enableFedifyRuntimeIntegration &&
-      config.enableOutboxIntentWorker &&
-      config.apRelayActorUrls.length > 0
-    ) {
+    // Built even with no relays configured: its passes then unfollow every relay followed before
+    // the list was emptied (AP_RELAY_ACTOR_URLS=none), so those relays stop sending to us.
+    if (config.enableFedifyRuntimeIntegration && config.enableOutboxIntentWorker) {
       const relayLocalActorUri =
         config.apRelayLocalActorUri || `https://${config.domain}/users/relay`;
       // Derive the path portion (e.g. "/users/relay") for the inbound bypass.

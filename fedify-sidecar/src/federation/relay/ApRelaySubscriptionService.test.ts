@@ -281,6 +281,53 @@ describe("relays dropped from the configuration", () => {
     expect(queue.enqueueOutboxIntent).not.toHaveBeenCalled();
   });
 
+  it("an emptied list still starts the passes, so old relays are unfollowed", async () => {
+    mockRelayActor();
+    const redis = fakeRedis();
+    const queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("1-0") };
+    const { service: first } = makeService(redis, queue);
+    await followOnce(first);
+    queue.enqueueOutboxIntent.mockClear();
+
+    const emptied = new ApRelaySubscriptionService(redis as any, queue as any, {
+      relayActorUrls: [],
+      localActorUri: LOCAL,
+      domain: "pods.test",
+    });
+    await emptied.start();
+    await vi.waitFor(() => expect(queue.enqueueOutboxIntent).toHaveBeenCalledTimes(1));
+    emptied.shutdown();
+    const undo = JSON.parse((queue.enqueueOutboxIntent.mock.calls[0]![0] as { activity: string }).activity);
+    expect(undo.type).toBe("Undo");
+    expect(await redis.smembers("ap:relay:known")).toEqual([]);
+  });
+
+  it("undoes a LitePub Follow the LitePub way even after the litepub: prefix is dropped", async () => {
+    mockRelayActor();
+    const redis = fakeRedis();
+    const queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("1-0") };
+    const litePub = new ApRelaySubscriptionService(redis as any, queue as any, {
+      relayActorUrls: resolveRelayActorUrls(`litepub:${RELAY}`),
+      litePubRelayActorUrls: parseLitePubRelayActorUrls(`litepub:${RELAY}`),
+      localActorUri: LOCAL,
+      domain: "pods.test",
+    });
+    await followOnce(litePub);
+    const follow = JSON.parse(firstFollowActivity(queue));
+    queue.enqueueOutboxIntent.mockClear();
+
+    // The relay is removed and nothing marks it LitePub any more.
+    const later = new ApRelaySubscriptionService(redis as any, queue as any, {
+      relayActorUrls: [],
+      localActorUri: LOCAL,
+      domain: "pods.test",
+    });
+    await (later as any).runSubscriptionPass();
+    const undo = JSON.parse((queue.enqueueOutboxIntent.mock.calls[0]![0] as { activity: string }).activity);
+    expect(undo.object).toMatchObject({ id: follow.id, type: "Follow", object: RELAY });
+    expect(undo.to).toEqual([RELAY]);
+  });
+
   it("leaves a relay that is still configured alone", async () => {
     mockRelayActor();
     const redis = fakeRedis();
