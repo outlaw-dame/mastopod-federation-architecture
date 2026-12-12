@@ -26,7 +26,12 @@ esac
 : "${WAFRN_ADMIN_PASSWORD:?WAFRN_ADMIN_PASSWORD is required}"
 : "${WAFRN_JWT_SECRET:?WAFRN_JWT_SECRET is required}"
 
-docker pull "${IMAGE}"
+if ! docker pull "${IMAGE}"; then
+  # Show which tags the registry has, so the pin can be corrected.
+  token=$(curl -fsS "https://codeberg.org/v2/token?scope=repository:wafrn/wafrn-backend:pull&service=container_registry" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).token||""))' || true)
+  curl -fsS -H "Authorization: Bearer ${token}" "https://codeberg.org/v2/wafrn/wafrn-backend/tags/list?n=200" >&2 || true
+  exit 1
+fi
 # Record exactly which image ran.
 docker image inspect --format '{{index .RepoDigests 0}}' "${IMAGE}"
 
