@@ -12,7 +12,7 @@ USERNAME="${AP_INTEROP_WAFRN_USERNAME:-interop}"
 ROOT_CA="${AP_DIR}/runtime/certs/rootCA.crt"
 ENV_FILE="${AP_DIR}/runtime/wafrn.env"
 FRONTEND_DIR="${AP_DIR}/runtime/wafrn-frontend"
-IMAGE="${WAFRN_IMAGE:-codeberg.org/wafrn/wafrn-backend:main}"
+IMAGE="${WAFRN_IMAGE:-codeberg.org/wafrn/wafrn-backend:main@sha256:696c14a03c891afca465e9a7801fa7c5bb89b3a588f49f0c126d60b03793d7e4}"
 
 compose() {
   docker compose -f "${COMPOSE_FILE}" -f "${WAFRN_OVERLAY}" "$@"
@@ -40,8 +40,16 @@ docker image inspect --format '{{index .RepoDigests 0}}' "${IMAGE}"
 redis_vars=$(docker run --rm --entrypoint sh "${IMAGE}" -c "grep -oE 'process\\.env\\.REDIS[A-Z_]*HOST' environment.ts | sed 's/process\\.env\\.//' | sort -u")
 [ -n "${redis_vars}" ] || { echo "No Redis host variable found in the WAFRN image's environment.ts" >&2; exit 1; }
 
+# WAFRN won't start without Web Push (VAPID) settings: a fresh P-256 key pair.
+vapid=$(node -e 'const j=require("crypto").generateKeyPairSync("ec",{namedCurve:"prime256v1"}).privateKey.export({format:"jwk"});console.log(Buffer.concat([Buffer.from([4]),Buffer.from(j.x,"base64url"),Buffer.from(j.y,"base64url")]).toString("base64url")+" "+j.d)')
+vapid_public=${vapid% *}
+vapid_private=${vapid#* }
+
 umask 077
 {
+  echo "WEBPUSH_EMAIL=mailto:${USERNAME}@wafrn.test"
+  echo "WEBPUSH_PUBLIC=${vapid_public}"
+  echo "WEBPUSH_PRIVATE=${vapid_private}"
   echo "DOMAIN_NAME=wafrn.test"
   echo "FRONTEND_FQDN_URL=https://wafrn.test"
   echo "FRONTEND_MEDIA_URL=https://wafrn.test/api/uploads"
