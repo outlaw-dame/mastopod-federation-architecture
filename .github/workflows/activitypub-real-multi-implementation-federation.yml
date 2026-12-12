@@ -85,7 +85,7 @@ jobs:
             remote_version: Inkwell d9ce161c1e5632fc73bd1befbcda150061c8669a (api sha256:cc69ec6e89a269a49425f22eaf0beb8b803dc3eb8df398b0dada338a85d11be8, web sha256:88daba886d592b9725d2a1f3d1f0687547a6614de10e4c0f863579be17bda588)
     env:
       FEDERATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      ACTIVITYPODS_SHA: 'd632c4ee0305d39058a7297e447d7d9379bf2d7f'
+      ACTIVITYPODS_SHA: 'bd2238409dbe508501e52704d77ada06cafab154'
       PIXELFED_SHA: 'e33026a9e5334d2c124a7321f8b15d4329b8961f'
       PIXELFED_IMAGE: ap-pixelfed:e33026a9e5334d2c124a7321f8b15d4329b8961f
       COMPOSE_FILE: fedify-sidecar/interop/ap/docker-compose.ap-interop.yml
@@ -519,6 +519,21 @@ jobs:
           node "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/scripts/assert-real-signing-call.mjs" \
             "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/signing-api.jsonl" "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-origin.json" "${TARGET_HOST}" \
             "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-signing.json"
+
+      - name: Show how the sidecar proof's sender key is linked
+        if: steps.external-proof.outcome == 'failure'
+        continue-on-error: true
+        working-directory: activitypods/pod-provider/backend
+        shell: bash
+        env:
+          SEMAPPS_REDIS_TRANSPORTER_URL: redis://127.0.0.1:6379/12
+        run: |
+          set -euo pipefail
+          origin="${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-origin.json"
+          [[ -s "${origin}" ]] || { echo "no external origin evidence"; exit 0; }
+          actor_uri="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).actorUri")"
+          dataset="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).senderUsername")"
+          node "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/scripts/activitypods-signing-key-diagnostics.cjs" "${actor_uri}" "${dataset}"
 
       - name: Build exact implementation evidence summary
         if: always()
