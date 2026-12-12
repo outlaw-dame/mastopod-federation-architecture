@@ -158,34 +158,52 @@ const REDIS_STATE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
 /** Base delay for backoff: 5 min → 10 → 20 → 40 → 80 → max 4 h */
 const BACKOFF_BASE_MS = 5 * 60 * 1_000;
+/** Largest relay actor document read. */
+const MAX_RELAY_ACTOR_DOCUMENT_BYTES = 256 * 1024;
 const BACKOFF_MAX_MS = 4 * 60 * 60 * 1_000;
 
 // ---------------------------------------------------------------------------
 // Input validation
 // ---------------------------------------------------------------------------
 
-function isPrivateLiteralIp(hostname: string): boolean {
+function isPrivateLiteralIp(rawHostname: string): boolean {
+  // URL.hostname keeps the brackets of an IPv6 literal ("[::1]").
+  const hostname = rawHostname.replace(/^\[(.*)\]$/, "$1").toLowerCase();
   const version = isIP(hostname);
-  if (version === 4) {
-    const octets = hostname.split(".").map(Number);
-    if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-      return false;
-    }
-    const a = octets[0] as number;
-    const b = octets[1] as number;
+  if (version === 4) return isPrivateIpv4(hostname);
+  if (version === 6) {
+    // An IPv4-mapped or -compatible address is the IPv4 address it carries.
+    const mapped = /^(?:0*:)*(?:ffff:)?(\d+\.\d+\.\d+\.\d+)$/.exec(hostname);
+    if (mapped?.[1]) return isPrivateIpv4(mapped[1]);
     return (
-      a === 10 ||
-      a === 127 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168)
+      hostname === "::" ||
+      hostname === "::1" ||
+      hostname.startsWith("fc") ||
+      hostname.startsWith("fd") ||
+      /^fe[89ab]/.test(hostname) ||
+      hostname.startsWith("::ffff:")
     );
   }
-  if (version === 6) {
-    const n = hostname.toLowerCase();
-    return n === "::1" || n.startsWith("fc") || n.startsWith("fd") || n.startsWith("fe80:");
-  }
   return false;
+}
+
+function isPrivateIpv4(address: string): boolean {
+  const octets = address.split(".").map(Number);
+  if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return false;
+  }
+  const a = octets[0] as number;
+  const b = octets[1] as number;
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    a >= 224
+  );
 }
 
 /**
@@ -202,7 +220,7 @@ export function validateRelayActorUrl(raw: string): URL | null {
   if (u.protocol !== "https:") return null;
   if (u.username || u.password) return null;
   const host = u.hostname.toLowerCase();
-  if (host === "localhost" || host === "::1") return null;
+  if (host === "localhost" || host.endsWith(".localhost") || host === "[::1]") return null;
   if (isPrivateLiteralIp(host)) return null;
   u.hash = "";
   return u;
@@ -469,7 +487,12 @@ export class ApRelaySubscriptionService {
         throw new Error(`HTTP ${resp.status}`);
       }
 
-      doc = (await resp.json()) as Record<string, unknown>;
+      // An actor document is a few kilobytes; refuse anything far larger.
+      const text = await resp.text();
+      if (text.length > MAX_RELAY_ACTOR_DOCUMENT_BYTES) {
+        throw new Error(`actor document over ${MAX_RELAY_ACTOR_DOCUMENT_BYTES} bytes`);
+      }
+      doc = JSON.parse(text) as Record<string, unknown>;
     } catch (err) {
       const newErrorCount = state.errorCount + 1;
       const backoffMs = Math.min(

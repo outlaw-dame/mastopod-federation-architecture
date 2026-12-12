@@ -10,6 +10,7 @@ import {
   DEFAULT_RELAY_ACTOR_URLS,
   parseLitePubRelayActorUrls,
   parseRelayActorUrls,
+  validateRelayActorUrl,
   resolveRelayActorUrls,
 } from "./ApRelaySubscriptionService.js";
 
@@ -182,3 +183,29 @@ describe("relay Follow dialect", () => {
     expect(await service.handleRelayResponse(RELAY, { type: "Accept", object: follow })).toBe(true);
   });
 });
+
+describe("validateRelayActorUrl", () => {
+  it("refuses private, loopback and mapped addresses, bracketed IPv6 included", () => {
+    for (const url of [
+      "https://[::1]/actor",
+      "https://[fd00::1]/actor",
+      "https://[fe80::1]/actor",
+      "https://[::ffff:10.0.0.1]/actor",
+      "https://[::ffff:7f00:1]/actor",
+      "https://0.0.0.0/actor",
+      "https://100.64.0.1/actor",
+      "https://10.1.2.3/actor",
+      "https://app.localhost/actor",
+    ]) {
+      expect(validateRelayActorUrl(url), url).toBeNull();
+    }
+  });
+
+  it("accepts a public relay", () => {
+    expect(validateRelayActorUrl("https://relay.fedi.buzz/instance/mastodon.social")?.href).toBe(
+      "https://relay.fedi.buzz/instance/mastodon.social",
+    );
+    expect(validateRelayActorUrl("https://[2001:db8::1]/actor")).not.toBeNull();
+  });
+});
+
