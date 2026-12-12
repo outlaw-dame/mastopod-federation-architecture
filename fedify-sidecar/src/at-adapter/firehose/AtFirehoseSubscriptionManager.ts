@@ -7,7 +7,7 @@
  *
  * Per subscriber:
  *   - No cursor: live frames from now on.
- *   - Cursor: backfill from the sequencer page by page (honouring Atproto-Outdated-Cursor by first sending the
+ *   - Cursor: backfill from the sequencer page by page (honouring Atproto-Outdated-Cursor, on whichever page it comes, by sending the
  *     `#info {name: "OutdatedCursor"}` frame) until the sequencer's head as it was at the start (Atproto-Seq-Head of
  *     the first page; a page may hold fewer frames than asked, as the sequencer caps pages by bytes), then the live
  *     frames that arrived meanwhile (buffered, de-duplicated by seq), then live. At most maxConcurrentBackfills
@@ -91,6 +91,8 @@ class SubscriberGone extends Error {}
 interface BackfillTicket {
   subscriber: FirehoseSubscriber;
   closed: boolean;
+  /** Set while the ticket waits in the backfill queue: settles its wait (true: the slot is handed over). */
+  wake?: (acquired: boolean) => void;
 }
 
 export const DEFAULT_MAX_CONCURRENT_BACKFILLS = 4;
@@ -108,7 +110,7 @@ export class SequencerFirehoseSubscriptionManager implements AtFirehoseSubscript
   private readonly logger?: SequencerFirehoseLogger;
   private readonly maxConcurrentBackfills: number;
   private runningBackfills = 0;
-  private readonly backfillQueue: Array<() => void> = [];
+  private readonly backfillQueue: BackfillTicket[] = [];
   private readonly tickets = new Map<string, BackfillTicket>();
 
   public constructor(
@@ -164,11 +166,14 @@ export class SequencerFirehoseSubscriptionManager implements AtFirehoseSubscript
     // not registered yet, so it queues nothing; it is registered when its turn comes, right before its backfill.
     const ticket: BackfillTicket = { subscriber, closed: false };
     this.tickets.set(subscriber.id, ticket);
+    let acquired: boolean;
     try {
-      await this.acquireBackfillSlot();
+      acquired = await this.acquireBackfillSlot(ticket);
     } finally {
       if (this.tickets.get(subscriber.id) === ticket) this.tickets.delete(subscriber.id);
     }
+    // Disconnected while waiting: its queue entry was removed and no slot was taken.
+    if (!acquired) return;
     try {
       if (ticket.closed) return;
       const state = this.newState(subscriber, false, cursor);
@@ -195,6 +200,7 @@ export class SequencerFirehoseSubscriptionManager implements AtFirehoseSubscript
     if (ticket) {
       ticket.closed = true;
       this.tickets.delete(subscriberId);
+      this.cancelWait(ticket);
     }
     const state = this.subscribers.get(subscriberId);
     if (state) state.closed = true;
@@ -242,7 +248,10 @@ export class SequencerFirehoseSubscriptionManager implements AtFirehoseSubscript
   public async closeAll(): Promise<void> {
     const waiting = [...this.tickets.values()];
     this.tickets.clear();
-    for (const ticket of waiting) ticket.closed = true;
+    for (const ticket of waiting) {
+      ticket.closed = true;
+      this.cancelWait(ticket);
+    }
     await Promise.allSettled([
       ...[...this.subscribers.values()].map((state) => this.drop(state, 1001, 'Server shutting down')),
       ...waiting.map((ticket) => ticket.subscriber.close(1001, 'Server shutting down').catch(() => undefined)),
@@ -255,25 +264,46 @@ export class SequencerFirehoseSubscriptionManager implements AtFirehoseSubscript
     return { subscriber, live, lastSeq, pending: [], pendingBytes: 0, closed: false };
   }
 
-  /** Resolves once a backfill slot is free (first come, first served). */
-  private acquireBackfillSlot(): Promise<void> {
+  /**
+   * Resolves true once a backfill slot is the ticket's (first come, first served), or false when the ticket is
+   * cancelled while it waits (its subscriber disconnected): a waiting ticket holds only its queue entry.
+   */
+  private acquireBackfillSlot(ticket: BackfillTicket): Promise<boolean> {
     if (this.runningBackfills < this.maxConcurrentBackfills) {
       this.runningBackfills += 1;
-      return Promise.resolve();
+      return Promise.resolve(true);
     }
     // The slot is handed over by releaseBackfillSlot without being freed in between.
-    return new Promise((resolve) => this.backfillQueue.push(resolve));
+    return new Promise((resolve) => {
+      ticket.wake = resolve;
+      this.backfillQueue.push(ticket);
+    });
+  }
+
+  /** Take a waiting ticket out of the queue and settle its wait without a slot. */
+  private cancelWait(ticket: BackfillTicket): void {
+    const index = this.backfillQueue.indexOf(ticket);
+    if (index === -1) return;
+    this.backfillQueue.splice(index, 1);
+    const wake = ticket.wake;
+    ticket.wake = undefined;
+    wake?.(false);
   }
 
   private releaseBackfillSlot(): void {
     const next = this.backfillQueue.shift();
-    if (next) next();
-    else this.runningBackfills -= 1;
+    if (next) {
+      const wake = next.wake;
+      next.wake = undefined;
+      wake?.(true);
+    } else {
+      this.runningBackfills -= 1;
+    }
   }
 
   private async backfill(state: SubscriberState, cursor: number): Promise<void> {
     let position = cursor;
-    let first = true;
+    let outdatedSent = false;
     // The sequencer's head when the backfill started (Atproto-Seq-Head of the first page). Every frame after it reaches
     // this subscriber through the live queue (it was registered before that page was read), so the backfill must reach
     // it. A page can stop early for reasons of its own (the sequencer caps a page at about 8 MiB), so a short page is
@@ -288,13 +318,15 @@ export class SequencerFirehoseSubscriptionManager implements AtFirehoseSubscript
           const page = await this.source.openEvents({ cursor: position, limit: this.backfillPageLimit, waitMs: 0 });
           try {
             if (state.closed) throw new SubscriberGone();
-            if (first && page.outdated) {
+            // Retention can pass the position on any page, not only the first (a long backfill races the sweep):
+            // frames were skipped either way, so the subscriber hears it (once).
+            if (page.outdated && !outdatedSent) {
+              outdatedSent = true;
               await this.sendBackfill(
                 state,
                 encodeInfoFrame('OutdatedCursor', 'Requested cursor exceeded limit. Possibly missing events'),
               );
             }
-            first = false;
             if (target === null) target = page.head;
             for await (const frame of page.frames()) {
               returned += 1;

@@ -171,18 +171,67 @@ describe('SequencerFirehoseSubscriptionManager', () => {
     expect(sub.closed).toBeNull();
   });
 
-  it('ends a backfill that finds nothing more retained, and goes live', async () => {
+  it('ends a backfill that finds nothing more retained, tells the subscriber it missed frames, and goes live', async () => {
     const source = new ScriptedSource(3);
     const manager = new SequencerFirehoseSubscriptionManager(source, { backfillPageLimit: 2 });
-    // After the first page, everything up to the start head is swept.
+    // After the first page, everything up to the start head is swept: frame 3 is never sent.
     source.beforePage = (request) => {
       if (request.cursor === 2) source.oldest = 4;
     };
     const sub = new RecordingSubscriber('s', 0);
     await manager.attach(sub);
-    expect(sub.seqs()).toEqual([1, 2]);
+    expect(sub.messages.map((m) => decode(m).header['t'])).toEqual(['#identity', '#identity', '#info']);
+    expect(decode(sub.messages[2]!).body['name']).toBe('OutdatedCursor');
     manager.publish(source.append());
-    expect(sub.seqs()).toEqual([1, 2, 4]);
+    expect(decode(sub.messages[3]!).body['seq']).toBe(4);
+    expect(sub.closed).toBeNull();
+  });
+
+  it('sends OutdatedCursor when retention passes the position on a later page, once, and keeps going', async () => {
+    const source = new ScriptedSource(8);
+    const manager = new SequencerFirehoseSubscriptionManager(source, { backfillPageLimit: 2 });
+    // The first page is in the window; before the second, the sweep removes 3..4; before the third, 7.
+    source.beforePage = (request) => {
+      if (request.cursor === 2) source.oldest = 5;
+      if (request.cursor === 6) source.oldest = 8;
+    };
+    const sub = new RecordingSubscriber('s', 0);
+    await manager.attach(sub);
+    const kinds = sub.messages.map((m) => decode(m));
+    expect(kinds.filter((k) => k.header['t'] === '#info').map((k) => k.body['name'])).toEqual(['OutdatedCursor']);
+    // The info frame comes before the first frame after the gap.
+    expect(kinds.map((k) => (k.header['t'] === '#info' ? 'info' : k.body['seq']))).toEqual([1, 2, 'info', 5, 6, 8]);
+    expect(sub.closed).toBeNull();
+  });
+
+  it('a subscriber that disconnects while waiting for a backfill slot leaves the queue at once', async () => {
+    const source = new ScriptedSource(2);
+    const manager = new SequencerFirehoseSubscriptionManager(source, { maxConcurrentBackfills: 1 });
+    let open!: () => void;
+    source.beforePage = () => new Promise<void>((resolve) => (open = resolve));
+    const running = new RecordingSubscriber('running', 0);
+    const runningAttach = manager.attach(running);
+    await new Promise((resolve) => setImmediate(resolve));
+    // Many connect and disconnect while the one slot is busy: each wait settles on detach, none stays queued.
+    const waits: Promise<void>[] = [];
+    for (let i = 0; i < 50; i += 1) {
+      const id = `w${i}`;
+      waits.push(manager.attach(new RecordingSubscriber(id, 0)));
+      await manager.detach(id);
+    }
+    await Promise.all(waits);
+    expect(manager.backfillsWaiting).toBe(0);
+    expect(manager.backfillsRunning).toBe(1);
+    source.beforePage = null;
+    open();
+    await runningAttach;
+    expect(running.seqs()).toEqual([1, 2]);
+    // The slot was released normally, not handed to a cancelled waiter.
+    expect(manager.backfillsRunning).toBe(0);
+    const later = new RecordingSubscriber('later', 0);
+    await manager.attach(later);
+    expect(later.seqs()).toEqual([1, 2]);
+    expect(source.requests).toHaveLength(2);
   });
 
   it('runs at most maxConcurrentBackfills backfills; the others wait their turn, queueing nothing meanwhile', async () => {
