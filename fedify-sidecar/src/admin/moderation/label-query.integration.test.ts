@@ -339,7 +339,7 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       });
       await two;expect(received).toEqual([2,3]);
       const blocked=open("?cursor=0",{"x-forwarded-for":"203.0.113.10"});
-      const [response]=await once(blocked,"unexpected-response");
+      const [,response]=await once(blocked,"unexpected-response");
       expect(response.statusCode).toBe(429);response.resume();blocked.on('error',()=>{});blocked.terminate();
       // Client records 3 and reconnects; no duplicate historical labels.
       const closed=once(ws,"close");ws.close();await closed;

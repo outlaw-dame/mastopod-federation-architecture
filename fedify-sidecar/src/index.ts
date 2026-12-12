@@ -18,6 +18,7 @@ process.env["KAFKAJS_NO_PARTITIONER_WARNING"] ??= "1";
 
 import { isRedisStreamCapacityError, REDIS_STREAM_RETRY_AFTER_SECONDS } from "./queue/redis-stream-retention.js";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
+import { ShutdownState, installShutdownAdmission, type ShutdownReason } from "./ops/ShutdownState.js";
 import { Redis } from "ioredis";
 import { RemoteFetchService } from "./remote-fetch/RemoteFetchService.js";
 import { RelayAnnounceHydrator, RedisRelayHydrationClaims } from "./delivery/RelayAnnounceHydrator.js";
@@ -813,7 +814,7 @@ let unifiedFeedBridge: UnifiedFeedBridge | null = null;
 let fep3ab2Runtime: Fep3ab2Runtime | null = null;
 let entrywayPostgres: Awaited<ReturnType<typeof openEntrywayPostgres>> | null = null;
 let entrywayRecoveryWorker: EntrywayRecoveryWorker | null = null;
-let isShuttingDown = false;
+const shutdownState = new ShutdownState();
 const startupState: StartupState = {
   mode: config.startupMode,
   phase: "starting",
@@ -850,6 +851,7 @@ function snapshotStartupState() {
 
 async function runStartupTasks(tasks: StartupTask[]): Promise<void> {
   for (const task of tasks) {
+    if (shutdownState.active) return;
     startupState.currentStep = task.name;
     logger.info("Startup task started", {
       task: task.name,
@@ -870,6 +872,7 @@ async function runStartupTasks(tasks: StartupTask[]): Promise<void> {
 }
 
 function markStartupReady(): void {
+  if (shutdownState.active) return;
   startupState.phase = "ready";
   startupState.readyAtMs = Date.now();
   startupState.currentStep = null;
@@ -1907,6 +1910,8 @@ async function main() {
       const locale = resolveLocale(request.headers["accept-language"]);
       applyLocaleHeaders(reply, locale);
     });
+
+    installShutdownAdmission(app, shutdownState);
 
     // Raw body parser for signature verification
     app.addContentTypeParser(
@@ -4562,7 +4567,9 @@ async function main() {
       await runStartupTasks(startupTasks);
     }
 
+    if (shutdownState.active) return;
     await app.listen({ port: config.port, host: config.host });
+    if (shutdownState.active) return;
 
     // XRPC is listening: relays may be asked to crawl once the sequencer answers.
     startRelayCrawl?.();
@@ -4588,6 +4595,7 @@ async function main() {
       void (async () => {
         try {
           await runStartupTasks(startupTasks);
+          if (shutdownState.active) return;
           markStartupReady();
           populateCapabilityHealthGauges(providerCapabilitiesDocument);
           logger.info("Background startup completed", {
@@ -4607,6 +4615,7 @@ async function main() {
         }
       })();
     } else {
+      if (shutdownState.active) return;
       markStartupReady();
       populateCapabilityHealthGauges(providerCapabilitiesDocument);
       logger.info("Startup completed", {
@@ -4626,13 +4635,11 @@ async function main() {
 /**
  * Graceful shutdown handler
  */
-async function shutdown(signal: string): Promise<void> {
-  if (isShuttingDown) {
+async function shutdown(signal: ShutdownReason): Promise<void> {
+  if (!shutdownState.begin(signal)) {
     logger.warn("Shutdown already in progress");
     return;
   }
-
-  isShuttingDown = true;
   logger.info(`Received ${signal}, starting graceful shutdown...`);
 
   const shutdownTimeout = setTimeout(() => {
@@ -4813,8 +4820,8 @@ async function shutdown(signal: string): Promise<void> {
     }
 
     clearTimeout(shutdownTimeout);
-    logger.info("Graceful shutdown completed");
-    process.exit(0);
+    logger.info("Graceful shutdown completed", { exitCode: shutdownState.exitCode });
+    process.exit(shutdownState.exitCode);
   } catch (error: any) {
     logger.error("Error during shutdown", { error: error.message });
     clearTimeout(shutdownTimeout);
