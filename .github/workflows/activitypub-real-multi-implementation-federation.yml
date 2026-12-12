@@ -85,7 +85,7 @@ jobs:
             remote_version: Inkwell d9ce161c1e5632fc73bd1befbcda150061c8669a (api sha256:cc69ec6e89a269a49425f22eaf0beb8b803dc3eb8df398b0dada338a85d11be8, web sha256:88daba886d592b9725d2a1f3d1f0687547a6614de10e4c0f863579be17bda588)
     env:
       FEDERATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      ACTIVITYPODS_SHA: '5dbc74e66ae05dd9a78843b8d9c9f73bc4ee84d7'
+      ACTIVITYPODS_SHA: '719c81e8143d7675325a882655c6b708ea527542'
       PIXELFED_SHA: 'e33026a9e5334d2c124a7321f8b15d4329b8961f'
       PIXELFED_IMAGE: ap-pixelfed:e33026a9e5334d2c124a7321f8b15d4329b8961f
       COMPOSE_FILE: fedify-sidecar/interop/ap/docker-compose.ap-interop.yml
@@ -111,22 +111,13 @@ jobs:
           ref: ${{ env.FEDERATION_SHA }}
           persist-credentials: false
 
-      - name: Checkout exact ActivityPods signing candidate
+      - name: Checkout exact ActivityPods commit
         uses: actions/checkout@v4
         with:
           repository: outlaw-dame/activity-pods
           ref: ${{ env.ACTIVITYPODS_SHA }}
           path: activitypods
           persist-credentials: false
-
-      # The pinned signing candidate predates ActivityPods master's switch to
-      # Mastodon's <actor>#main-key keyId (activity-pods branch
-      # claude/project-thread-vdlqpt). Apply the same change here so every
-      # server is proven against the key form Pods now publish; Bonfire only
-      # verifies that form. Drop this once the pin moves past that change.
-      - name: Apply ActivityPods main-key change to the pinned candidate
-        working-directory: activitypods
-        run: git apply --index --whitespace=nowarn "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/patches/activitypods-main-key.patch"
 
       - name: Checkout exact Pixelfed fixture source
         if: matrix.target == 'pixelfed'
@@ -152,6 +143,7 @@ jobs:
           activitypods_token="$(openssl rand -hex 32)"
           sidecar_token="$(openssl rand -hex 32)"
           password_verify_token="$(openssl rand -hex 32)"
+          oauth_refresh_enc_key="$(openssl rand -hex 32)"
           pixelfed_db_password="$(openssl rand -hex 32)"
           pixelfed_db_root_password="$(openssl rand -hex 32)"
           pixelfed_app_key="base64:$(openssl rand -base64 32)"
@@ -172,11 +164,12 @@ jobs:
           bonfire_release_cookie="$(openssl rand -hex 32)"
           inkwell_db_password="$(openssl rand -hex 32)"
           inkwell_secret_key_base="$(openssl rand -hex 64)"
-          for value in "${activitypods_token}" "${sidecar_token}" "${password_verify_token}" "${pixelfed_db_password}" "${pixelfed_db_root_password}" "${pixelfed_app_key}" "${misskey_db_password}" "${misskey_setup_password}" "${misskey_user_password}" "${friendica_db_password}" "${friendica_db_root_password}" "${castopod_db_password}" "${castopod_db_root_password}" "${castopod_analytics_salt}" "${castopod_admin_password}" "${castopod_redis_password}" "${bonfire_db_password}" "${bonfire_secret_key_base}" "${bonfire_signing_salt}" "${bonfire_encryption_salt}" "${bonfire_release_cookie}" "${inkwell_db_password}" "${inkwell_secret_key_base}"; do echo "::add-mask::${value}"; done
+          for value in "${activitypods_token}" "${sidecar_token}" "${password_verify_token}" "${oauth_refresh_enc_key}" "${pixelfed_db_password}" "${pixelfed_db_root_password}" "${pixelfed_app_key}" "${misskey_db_password}" "${misskey_setup_password}" "${misskey_user_password}" "${friendica_db_password}" "${friendica_db_root_password}" "${castopod_db_password}" "${castopod_db_root_password}" "${castopod_analytics_salt}" "${castopod_admin_password}" "${castopod_redis_password}" "${bonfire_db_password}" "${bonfire_secret_key_base}" "${bonfire_signing_salt}" "${bonfire_encryption_salt}" "${bonfire_release_cookie}" "${inkwell_db_password}" "${inkwell_secret_key_base}"; do echo "::add-mask::${value}"; done
           {
             echo "ACTIVITYPODS_TOKEN=${activitypods_token}"
             echo "SIDECAR_TOKEN=${sidecar_token}"
             echo "ATPROTO_PASSWORD_VERIFY_TOKEN=${password_verify_token}"
+            echo "OAUTH_REFRESH_TOKEN_ENC_KEY_HEX=${oauth_refresh_enc_key}"
             echo "PIXELFED_DB_PASSWORD=${pixelfed_db_password}"
             echo "PIXELFED_DB_ROOT_PASSWORD=${pixelfed_db_root_password}"
             echo "PIXELFED_APP_KEY=${pixelfed_app_key}"
@@ -526,6 +519,21 @@ jobs:
           node "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/scripts/assert-real-signing-call.mjs" \
             "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/signing-api.jsonl" "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-origin.json" "${TARGET_HOST}" \
             "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-signing.json"
+
+      - name: Show how the sidecar proof's sender key is linked
+        if: steps.external-proof.outcome == 'failure'
+        continue-on-error: true
+        working-directory: activitypods/pod-provider/backend
+        shell: bash
+        env:
+          SEMAPPS_REDIS_TRANSPORTER_URL: redis://127.0.0.1:6379/12
+        run: |
+          set -euo pipefail
+          origin="${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-origin.json"
+          [[ -s "${origin}" ]] || { echo "no external origin evidence"; exit 0; }
+          actor_uri="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).actorUri")"
+          dataset="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).senderUsername")"
+          node "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/scripts/activitypods-signing-key-diagnostics.cjs" "${actor_uri}" "${dataset}"
 
       - name: Build exact implementation evidence summary
         if: always()

@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# The real federation proof intentionally reuses ActivityPods' non-secret
-# .env.test fixture values for isolated infrastructure, but it must not run
-# SemApps with NODE_ENV=test: SemApps 1.1.4 deliberately suppresses remote
-# ActivityPub delivery in test mode for every non-localhost recipient.
+# The real federation proof runs ActivityPods against isolated infrastructure
+# with the harness's non-secret baseline (fixtures/activitypods-backend.env),
+# but it must not run SemApps with NODE_ENV=test: SemApps deliberately
+# suppresses remote ActivityPub delivery in test mode for every non-localhost
+# recipient.
 #
 # Preserve variables explicitly supplied by the workflow and fill only missing
-# baseline values from .env.test, then select development runtime semantics so
+# baseline values from the fixture, then select development runtime semantics so
 # the production remotePost queue path is exercised against the real fixture.
-fixture="${AP_REAL_ACTIVITYPODS_ENV_FIXTURE:-.env.test}"
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fixture="${AP_REAL_ACTIVITYPODS_ENV_FIXTURE:-${script_dir}/../fixtures/activitypods-backend.env}"
 if [[ ! -f "${fixture}" ]]; then
   echo "ActivityPods fixture env not found: ${fixture}" >&2
   exit 1

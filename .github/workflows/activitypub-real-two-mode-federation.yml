@@ -28,7 +28,7 @@ jobs:
     timeout-minutes: 120
     env:
       FEDERATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      ACTIVITYPODS_SHA: '5dbc74e66ae05dd9a78843b8d9c9f73bc4ee84d7'
+      ACTIVITYPODS_SHA: '719c81e8143d7675325a882655c6b708ea527542'
       COMPOSE_FILE: fedify-sidecar/interop/ap/docker-compose.ap-interop.yml
       REAL_OVERLAY: fedify-sidecar/interop/ap/docker-compose.real-activitypods.yml
       MASTODON_USERNAME: interop
@@ -42,22 +42,13 @@ jobs:
           ref: ${{ env.FEDERATION_SHA }}
           persist-credentials: false
 
-      - name: Checkout exact ActivityPods signing candidate
+      - name: Checkout exact ActivityPods commit
         uses: actions/checkout@v4
         with:
           repository: outlaw-dame/activity-pods
           ref: ${{ env.ACTIVITYPODS_SHA }}
           path: activitypods
           persist-credentials: false
-
-      # The pinned signing candidate predates ActivityPods master's switch to
-      # Mastodon's <actor>#main-key keyId (activity-pods branch
-      # claude/project-thread-vdlqpt). Apply the same change here so every
-      # server is proven against the key form Pods now publish; Bonfire only
-      # verifies that form. Drop this once the pin moves past that change.
-      - name: Apply ActivityPods main-key change to the pinned candidate
-        working-directory: activitypods
-        run: git apply --index --whitespace=nowarn "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/patches/activitypods-main-key.patch"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -76,13 +67,15 @@ jobs:
           activitypods_token="$(openssl rand -hex 32)"
           sidecar_token="$(openssl rand -hex 32)"
           password_verify_token="$(openssl rand -hex 32)"
-          for value in "${activitypods_token}" "${sidecar_token}" "${password_verify_token}"; do
+          oauth_refresh_enc_key="$(openssl rand -hex 32)"
+          for value in "${activitypods_token}" "${sidecar_token}" "${password_verify_token}" "${oauth_refresh_enc_key}"; do
             echo "::add-mask::${value}"
           done
           {
             echo "ACTIVITYPODS_TOKEN=${activitypods_token}"
             echo "SIDECAR_TOKEN=${sidecar_token}"
             echo "ATPROTO_PASSWORD_VERIFY_TOKEN=${password_verify_token}"
+            echo "OAUTH_REFRESH_TOKEN_ENC_KEY_HEX=${oauth_refresh_enc_key}"
           } >> "$GITHUB_ENV"
 
       - name: Install federation sidecar dependencies
