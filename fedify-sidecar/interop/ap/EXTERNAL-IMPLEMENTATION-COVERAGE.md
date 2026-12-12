@@ -15,9 +15,9 @@ The lanes run ActivityPods itself at the commit pinned in `ACTIVITYPODS_SHA` in 
 | Castopod | official `1.9.0` image index digest `sha256:3ad8970f1decc9c9009502be3efedcf2f5d9fda5c7c9fd85a4408edc84a0bbb9` | `fediverse_follows` row joining the exact remote actor and production-created podcast actor | Covered: native and sidecar |
 | Bonfire Social | `bonfirenetworks/bonfire:1.1.2-social-amd64` image digest `sha256:d78bf7143fb67399071f4773aae2ef804c9c0200eb60d085877990277d558006` | `Bonfire.Social.Graph.Follows.following?/2` for the exact remote actor and local user | Covered: native and sidecar |
 | Inkwell | images published by Inkwell's CI for commit `d9ce161c1e5632fc73bd1befbcda150061c8669a` (`inkwell-api` `sha256:cc69ec6e89a269a49425f22eaf0beb8b803dc3eb8df398b0dada338a85d11be8`, `inkwell-web` `sha256:88daba886d592b9725d2a1f3d1f0687547a6614de10e4c0f863579be17bda588`) | accepted `relationships` row joining the exact remote actor and local user | Covered: native and sidecar |
-| PeerTube | `chocobozzz/peertube:v9.0.0` image index digest `sha256:dfe4cfa6604ff73ccbf1ed1c20cbf18e9eb997881f906f350ad9b820b0a5e45b` | accepted `actorFollow` row from the exact remote actor to the local channel `interop_channel` | Executable lane; not covered until CI proves both modes |
-| WriteFreely | `ghcr.io/writefreely/writefreely:v0.17.3` image index digest `sha256:cf82aaddd1de1618c3a6c6804810b88d7799977f763671ac877b67e47502c784` (SQLite) | `remotefollows` row joining the exact remote actor and the local blog `interop` | Executable lane; not covered until CI proves both modes. Local WriteFreely coverage, never write.as coverage |
-| WAFRN | release 2026.12.01: `codeberg.org/wafrn/wafrn-backend:main` image digest `sha256:696c14a03c891afca465e9a7801fa7c5bb89b3a588f49f0c126d60b03793d7e4` (Codeberg publishes no version tags) | accepted `follows` row joining the exact remote actor and the local user `interop` | Executable lane; not covered until CI proves both modes |
+| PeerTube | `chocobozzz/peertube:v9.0.0` image index digest `sha256:dfe4cfa6604ff73ccbf1ed1c20cbf18e9eb997881f906f350ad9b820b0a5e45b` | accepted `actorFollow` row from the exact remote actor to the local channel `interop_channel` | Covered: native and sidecar |
+| WriteFreely | `ghcr.io/writefreely/writefreely:v0.17.3` image index digest `sha256:cf82aaddd1de1618c3a6c6804810b88d7799977f763671ac877b67e47502c784` (SQLite) | `remotefollows` row joining the exact remote actor and the local blog `interop` | Covered: native and sidecar. Local WriteFreely coverage, never write.as coverage |
+| WAFRN | release 2026.12.01: `codeberg.org/wafrn/wafrn-backend:main` image digest `sha256:696c14a03c891afca465e9a7801fa7c5bb89b3a588f49f0c126d60b03793d7e4` (Codeberg publishes no version tags) | accepted `follows` row joining the exact remote actor and the local user `interop` | Covered: native and sidecar |
 | Micro.blog | hosted service | None available to this repository | Externally blocked; requires an isolated paid hosted microblog, ActivityPub identity, credentials, and a durable inbound-follower verification surface |
 | write.as | hosted service | None available to this repository | Externally blocked; requires an isolated federated blog and a durable inbound-follower verification surface |
 | Bandwagon | package commit `2ae1237360e9aaa28adc21ece59f727fdac1af75`; Emissary `v0.7.0` commit `c775bb854763f9c7dfb9a8cc966567aeee4bf7b3` | None | Externally blocked; not reported as federation coverage |
@@ -25,6 +25,21 @@ The lanes run ActivityPods itself at the commit pinned in `ACTIVITYPODS_SHA` in 
 ## What the lanes needed from ActivityPods master
 
 Running the lanes against `master` instead of the August candidate first failed for all nine targets. activity-pods#569 fixed, among other things: unsigned remote actor fetches with `Accept: application/json` (GoToSocial and Bonfire refuse unsigned fetches; Misskey, Castopod and Inkwell answer HTML), `Content-Type: application/json` on native delivery (Friendica answers 415), a keyId that did not match the presented `#main-key` (Akkoma), the signing service reading the actor over HTTP and missing its key (every sidecar delivery), `hs2019` signatures (GoToSocial), Misskey's `Key`-typed keys, and the actor document's type array and missing security context (Akkoma, Friendica, Misskey, Bonfire).
+
+## WAFRN and WriteFreely run like public servers
+
+WriteFreely v0.17.3 and WAFRN 2026.12 both refuse to fetch from a private
+address, with no setting to allow one, so on the shared private Docker network
+neither could fetch a Pod's key. WAFRN then answers every signed delivery with
+429 Retry-After (it waits for the actor fetch that never succeeds); WriteFreely
+drops it. Each runs alone on its own network, which the proof router joins:
+WriteFreely in 198.18.0.0/24 (not private to Go), WAFRN in 11.0.0.0/27 (public
+unicast to ipaddr.js, on an internal network so nothing is routed anywhere).
+WAFRN's guard (`@atproto-labs/fetch-node`) also refuses `.test`, `.local`,
+`.localhost`, `.invalid` and `.example` names, so in the WAFRN lane the Pods are
+served at `activitypods.internal` (ICANN's TLD reserved for private use). None
+of this changes WAFRN or WriteFreely; it makes the test network look like
+the public one they're built for. Neither needed a change in ActivityPods.
 
 ## Bonfire Social history
 
