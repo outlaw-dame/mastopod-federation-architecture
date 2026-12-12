@@ -49,6 +49,13 @@ export interface AtSessionContext {
   scope: 'full' | 'app_password_restricted';
 
   /**
+   * What the session was signed in with, as ActivityPods' password check
+   * reported it: "password", or "app:<id>" for an app password. Lets removing
+   * one app password sign out only the sessions made with it.
+   */
+  credential?: string;
+
+  /**
    * The granted OAuth scopes, for a session from an ATProto OAuth (DPoP)
    * access token; absent for a legacy password session. Methods that need an
    * OAuth permission (com.atproto.identity PLC methods need `identity:*`)
@@ -161,16 +168,22 @@ export interface AtAccountResolver {
 // Password verifier interface (canonical account auth)
 // ---------------------------------------------------------------------------
 
+export interface AtPasswordVerification {
+  scope: AtSessionContext['scope'];
+  /** "password" or "app:<id>"; absent when the verifier does not say. */
+  credential?: string;
+}
+
 export interface AtPasswordVerifier {
   /**
    * Verify a password or app-password against the canonical account store.
-   * Returns the scope granted by this credential.
-   * Throws on wrong password.
+   * Returns the scope granted by this credential (and, where known, which
+   * credential it was). Throws on wrong password.
    */
   verify(
     canonicalAccountId: string,
     password: string
-  ): Promise<AtSessionContext['scope']>;
+  ): Promise<AtSessionContext['scope'] | AtPasswordVerification>;
 }
 
 // ---------------------------------------------------------------------------

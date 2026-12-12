@@ -23,7 +23,8 @@
  */
 
 import { request } from 'undici';
-import type { AtPasswordVerifier, AtSessionContext } from './AtSessionTypes.js';
+import type { AtPasswordVerification, AtPasswordVerifier, AtSessionContext } from './AtSessionTypes.js';
+import { isSessionCredential } from './SessionRevocationStore.js';
 
 export interface HttpAtPasswordVerifierConfig {
   /** Base URL of the ActivityPods instance, e.g. http://activitypods:3000 */
@@ -48,7 +49,7 @@ export class HttpAtPasswordVerifier implements AtPasswordVerifier {
   async verify(
     canonicalAccountId: string,
     password: string
-  ): Promise<AtSessionContext['scope']> {
+  ): Promise<AtPasswordVerification> {
     const url = `${this.baseUrl}/api/internal/auth/verify`;
 
     const res = await request(url, {
@@ -67,7 +68,7 @@ export class HttpAtPasswordVerifier implements AtPasswordVerifier {
     if (res.statusCode === 200 && body?.ok === true) {
       const scope = body.scope;
       if (scope === 'full' || scope === 'app_password_restricted') {
-        return scope;
+        return isSessionCredential(body.credential) ? { scope, credential: body.credential } : { scope };
       }
       throw new Error(`Auth verify: unexpected scope "${scope}"`);
     }

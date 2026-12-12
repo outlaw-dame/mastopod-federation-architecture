@@ -7,6 +7,8 @@ export interface SessionFamilyRecord {
   did: string;
   handle: string;
   scope: AtSessionContext['scope'];
+  /** What the session was signed in with ("password" or "app:<id>"), for per-credential sign-out. */
+  credential?: string;
   status: 'active' | 'revoked' | 'compromised';
   currentRefreshTokenId: string;
   previousRefreshTokenId?: string;

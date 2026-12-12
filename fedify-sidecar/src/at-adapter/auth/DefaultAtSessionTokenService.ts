@@ -32,6 +32,11 @@ import {
   type SessionFamilyRecord,
   type SessionFamilyStateStore,
 } from './SessionFamilyStateStore.js';
+import {
+  InMemorySessionRevocationStore,
+  isSessionCredential,
+  type SessionRevocationStore,
+} from './SessionRevocationStore.js';
 
 // ---------------------------------------------------------------------------
 // Config
@@ -56,6 +61,13 @@ export interface AtSessionTokenServiceConfig {
    * development.
    */
   sessionStateStore?: SessionFamilyStateStore;
+
+  /**
+   * Account-wide and per-credential sign-out cutoffs (password reset or
+   * change, app password removed). Defaults to an in-memory store for tests
+   * and single-process development.
+   */
+  revocationStore?: SessionRevocationStore;
 }
 
 // ---------------------------------------------------------------------------
@@ -81,6 +93,8 @@ interface JwtClaims {
   jti: string;
   /** Stable session family identifier for durable refresh rotation */
   sid?: string;
+  /** What the session was signed in with: "password" or "app:<id>" */
+  cred?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -92,6 +106,7 @@ export class DefaultAtSessionTokenService implements AtSessionTokenService {
   private readonly accessExpiry: number;
   private readonly refreshExpiry: number;
   private readonly sessionStateStore: SessionFamilyStateStore;
+  private readonly revocationStore: SessionRevocationStore;
 
   constructor(config: AtSessionTokenServiceConfig) {
     if (!config.secret || config.secret.length < 32) {
@@ -104,6 +119,8 @@ export class DefaultAtSessionTokenService implements AtSessionTokenService {
     this.refreshExpiry = config.refreshExpirySeconds ?? 2_592_000;
     this.sessionStateStore =
       config.sessionStateStore ?? new InMemorySessionFamilyStateStore();
+    this.revocationStore =
+      config.revocationStore ?? new InMemorySessionRevocationStore(this.refreshExpiry);
   }
 
   async mintSessionPair(
@@ -124,6 +141,7 @@ export class DefaultAtSessionTokenService implements AtSessionTokenService {
       did: ctx.did,
       handle: ctx.handle,
       scope: ctx.scope,
+      ...(isSessionCredential(ctx.credential) ? { credential: ctx.credential } : {}),
       status: 'active',
       currentRefreshTokenId: refreshTokenId,
       createdAt: now,
@@ -173,6 +191,10 @@ export class DefaultAtSessionTokenService implements AtSessionTokenService {
       return null;
     }
 
+    if (await this._isSignedOut(claims)) {
+      return null;
+    }
+
     const sessionFamilyId = _normalizeOptionalString(claims.sid)!;
     const previousRefreshTokenId = claims.jti;
     const nextRefreshTokenId = randomUUID();
@@ -194,6 +216,7 @@ export class DefaultAtSessionTokenService implements AtSessionTokenService {
       did: family.did,
       handle: family.handle,
       scope: family.scope,
+      ...(isSessionCredential(family.credential) ? { credential: family.credential } : {}),
       sessionFamilyId: family.familyId,
     };
 
@@ -285,6 +308,7 @@ export class DefaultAtSessionTokenService implements AtSessionTokenService {
       exp:               now + expirySeconds,
       jti:               tokenId,
       ...(sessionFamilyId ? { sid: sessionFamilyId } : {}),
+      ...(isSessionCredential(ctx.credential) ? { cred: ctx.credential } : {}),
     } satisfies Omit<JwtClaims, never>));
 
     const signingInput = `${header}.${payload}`;
@@ -305,6 +329,10 @@ export class DefaultAtSessionTokenService implements AtSessionTokenService {
       !_normalizeOptionalString(claims.jti) ||
       !isPermScope(claims.permScope)
     ) {
+      return null;
+    }
+
+    if (await this._isSignedOut(claims)) {
       return null;
     }
 
@@ -385,6 +413,19 @@ export class DefaultAtSessionTokenService implements AtSessionTokenService {
     }
   }
 
+  /**
+   * True when the owner signed this token's sessions out after it was issued
+   * (password reset or change, or its app password removed). A token issued in
+   * the same second as the sign-out is refused too.
+   */
+  private async _isSignedOut(claims: JwtClaims): Promise<boolean> {
+    const cutoff = await this.revocationStore.cutoffFor(
+      claims.canonicalAccountId,
+      isSessionCredential(claims.cred) ? claims.cred : undefined
+    );
+    return cutoff > 0 && claims.iat <= cutoff;
+  }
+
   private _hasMatchingActiveFamily(
     family: SessionFamilyRecord,
     claims: JwtClaims
@@ -406,6 +447,7 @@ export class DefaultAtSessionTokenService implements AtSessionTokenService {
       did: claims.sub,
       handle: claims.handle || fallbackHandle || '',
       scope: claims.permScope,
+      ...(isSessionCredential(claims.cred) ? { credential: claims.cred } : {}),
       tokenId: claims.jti,
       ...(sessionFamilyId ? { sessionFamilyId } : {}),
     };
