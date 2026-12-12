@@ -111,6 +111,7 @@ npm exec -- vitest run \
   src/delivery/tests/LegacyHttpSignatureVerifier.test.ts \
   src/federation/tests/FedifyInboxSenderForgery.test.ts \
   src/federation/fep8fcf/RemoteKeyDocumentFetcher.test.ts \
+  src/ops/ShutdownState.test.ts \
   src/signing/tests/ActivityPubHttpSignatureGoldenVectors.test.ts \
   src/core-domain/identity/RedisIdentityBindingRepository.test.ts \
   src/interop/ap/FixtureMetadata.test.ts \
