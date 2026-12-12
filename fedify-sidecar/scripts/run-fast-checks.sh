@@ -79,6 +79,8 @@ npm exec -- vitest run \
   src/at-adapter/firehose/tests/SequencerFirehoseSubscriptionManager.test.ts \
   src/at-adapter/xrpc/tests/SubscribeReposSequencer.test.ts \
   src/at-adapter/xrpc/tests/SyncReadsMultiShard.test.ts \
+  src/at-adapter/xrpc/tests/SyncListReposMerge.test.ts \
+  src/at-adapter/xrpc/tests/FirehoseClientIp.test.ts \
   src/at-adapter/xrpc/tests/Phase3SmallFixes.test.ts \
   src/at-adapter/relay/RelayCrawlRequester.test.ts \
   src/at-adapter/auth/AtSessionSecret.test.ts \

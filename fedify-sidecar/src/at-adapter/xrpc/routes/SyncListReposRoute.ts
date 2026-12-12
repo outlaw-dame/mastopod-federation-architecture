@@ -2,8 +2,13 @@
  * com.atproto.sync.listRepos
  *
  * Every hosted repository, from the repository shards' indexes, merged here (plan v2 §2.6). Each shard pages its own
- * index by DID ascending; the sidecar asks every shard for one page after the cursor, merges them by DID, and answers
- * the first `limit`. The cursor is the last DID answered, so the next call resumes exactly there on every shard.
+ * index by DID ascending; the sidecar asks every shard for one page after the cursor and merges them by DID.
+ *
+ * A shard that answers a cursor has listed everything up to that DID and nothing after it, even when its page holds
+ * fewer than `limit` repositories (it skips index entries with no repository). So the merged list is cut at the
+ * smallest cursor among the shards that answered one: past it, that shard has not been read yet. The answer is the
+ * first `limit` of what is left, and its cursor the last DID answered (or the cut, when fewer were left), so the next
+ * call resumes there on every shard without skipping a DID.
  *
  * Fails closed: a shard that is not configured or does not answer fails the whole call (503), never a partial list
  * that would look complete.
@@ -56,15 +61,27 @@ export class SyncListReposRoute {
         if (!byDid.has(repo.did)) byDid.set(repo.did, repo);
       }
     }
-    const merged = [...byDid.values()].sort((a, b) => (a.did < b.did ? -1 : a.did > b.did ? 1 : 0));
+    // Everything up to the smallest shard cursor is complete on every shard; nothing past it is.
+    let cut: string | undefined;
+    for (const page of pages) {
+      if (page.cursor === undefined) continue;
+      if (after !== undefined && page.cursor <= after) {
+        // A shard whose cursor does not advance would page forever.
+        throw XrpcErrors.internal();
+      }
+      if (cut === undefined || page.cursor < cut) cut = page.cursor;
+    }
+    const merged = [...byDid.values()]
+      .filter((repo) => cut === undefined || repo.did <= cut)
+      .sort((a, b) => (a.did < b.did ? -1 : a.did > b.did ? 1 : 0));
     const repos = merged.slice(0, limit);
-    const more = merged.length > limit || pages.some((page) => page.cursor !== undefined);
     const last = repos[repos.length - 1];
+    const next = merged.length > limit ? last?.did : cut;
 
     return {
       headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
       body: {
-        ...(more && last ? { cursor: last.did } : {}),
+        ...(next ? { cursor: next } : {}),
         repos: repos.map((repo) => ({
           did: repo.did,
           head: repo.head,

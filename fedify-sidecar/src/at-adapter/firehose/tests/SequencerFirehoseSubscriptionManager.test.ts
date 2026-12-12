@@ -13,8 +13,9 @@ import {
   type SequencerFrame,
 } from '../PodSequencerClient.js';
 
-function frame(seq: number): SequencerFrame {
-  return { seq, bytes: Buffer.concat([encode({ op: 1, t: '#identity' }), encode({ seq, did: 'did:plc:x', time: 't' })]) };
+function frame(seq: number, padding = 0): SequencerFrame {
+  const body = { seq, did: 'did:plc:x', time: 't', ...(padding > 0 ? { handle: 'h'.repeat(padding) } : {}) };
+  return { seq, bytes: Buffer.concat([encode({ op: 1, t: '#identity' }), encode(body)]) };
 }
 
 function decode(bytes: Uint8Array): { header: Record<string, unknown>; body: Record<string, unknown> } {
@@ -29,6 +30,8 @@ class ScriptedSource implements SequencerEventSource {
   public oldest = 1;
   public requests: SequencerEventsRequest[] = [];
   public failures = 0;
+  /** Bytes per page, about (at least one frame), as the Pod sequencer caps a page at ~8 MiB. */
+  public maxPageBytes = Infinity;
   public beforePage: ((request: SequencerEventsRequest) => Promise<void> | void) | null = null;
 
   public constructor(head: number) {
@@ -39,8 +42,8 @@ class ScriptedSource implements SequencerEventSource {
     return this.frames.length === 0 ? 0 : this.frames[this.frames.length - 1]!.seq;
   }
 
-  public append(): SequencerFrame {
-    const next = frame(this.head + 1);
+  public append(padding = 0): SequencerFrame {
+    const next = frame(this.head + 1, padding);
     this.frames.push(next);
     return next;
   }
@@ -56,7 +59,13 @@ class ScriptedSource implements SequencerEventSource {
     if (cursor > this.head) throw new FutureCursorError();
     const outdated = cursor < this.oldest - 1;
     const after = outdated ? this.oldest - 1 : cursor;
-    const selected = this.frames.filter((f) => f.seq > after && f.seq >= this.oldest).slice(0, request.limit ?? 1000);
+    const selected: SequencerFrame[] = [];
+    let bytes = 0;
+    for (const f of this.frames.filter((f) => f.seq > after && f.seq >= this.oldest).slice(0, request.limit ?? 1000)) {
+      if (selected.length > 0 && bytes + f.bytes.byteLength > this.maxPageBytes) break;
+      selected.push(f);
+      bytes += f.bytes.byteLength;
+    }
     return {
       head: this.head,
       oldest: this.oldest,
@@ -128,16 +137,85 @@ describe('SequencerFirehoseSubscriptionManager', () => {
     const sub = new RecordingSubscriber('s', 2);
     await manager.attach(sub);
     expect(sub.seqs()).toEqual([3, 4, 5, 6, 7, 8]);
+    // Done once the head of the first page (7) is reached; 8 came through the live queue as well.
     expect(source.requests.map((r) => [r.cursor, r.limit, r.waitMs])).toEqual([
       [2, 2, 0],
       [4, 2, 0],
       [6, 2, 0],
-      [8, 2, 0],
     ]);
     manager.publish(frame(8)); // a late duplicate is skipped
     manager.publish(frame(9));
     expect(sub.seqs()).toEqual([3, 4, 5, 6, 7, 8, 9]);
     expect(sub.closed).toBeNull();
+  });
+
+  it('keeps paging past pages cut short by the byte cap until the head it started from (large frames)', async () => {
+    const source = new ScriptedSource(0);
+    for (let i = 0; i < 10; i += 1) source.append(100_000);
+    source.maxPageBytes = 250_000; // two of these frames per page
+    const manager = new SequencerFirehoseSubscriptionManager(source);
+    // Live frames arrive while the backfill runs.
+    source.beforePage = (request) => {
+      if (request.cursor === 4) {
+        manager.publish(source.append(100_000));
+        manager.publish(source.append(100_000));
+      }
+    };
+    const sub = new RecordingSubscriber('s', 0);
+    await manager.attach(sub);
+    expect(sub.seqs()).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    // Pages of two frames although 1000 were asked for; it stopped once it passed 10, the head at the start.
+    expect(source.requests.map((r) => r.cursor)).toEqual([0, 2, 4, 6, 8]);
+    manager.publish(source.append());
+    expect(sub.seqs().slice(-1)).toEqual([13]);
+    expect(sub.closed).toBeNull();
+  });
+
+  it('ends a backfill that finds nothing more retained, and goes live', async () => {
+    const source = new ScriptedSource(3);
+    const manager = new SequencerFirehoseSubscriptionManager(source, { backfillPageLimit: 2 });
+    // After the first page, everything up to the start head is swept.
+    source.beforePage = (request) => {
+      if (request.cursor === 2) source.oldest = 4;
+    };
+    const sub = new RecordingSubscriber('s', 0);
+    await manager.attach(sub);
+    expect(sub.seqs()).toEqual([1, 2]);
+    manager.publish(source.append());
+    expect(sub.seqs()).toEqual([1, 2, 4]);
+  });
+
+  it('runs at most maxConcurrentBackfills backfills; the others wait their turn, queueing nothing meanwhile', async () => {
+    const source = new ScriptedSource(4);
+    const manager = new SequencerFirehoseSubscriptionManager(source, { maxConcurrentBackfills: 2, maxPendingFrames: 3 });
+    const gates: Array<() => void> = [];
+    source.beforePage = () => new Promise<void>((resolve) => gates.push(resolve));
+    const subs = ['a', 'b', 'c', 'd'].map((id) => new RecordingSubscriber(id, 0));
+    const attached = subs.map((sub) => manager.attach(sub));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(manager.backfillsRunning).toBe(2);
+    expect(manager.backfillsWaiting).toBe(2);
+    expect(source.requests).toHaveLength(2);
+    // A waiting subscriber is not registered: live frames do not pile up for it (maxPendingFrames is 3).
+    for (let i = 0; i < 4; i += 1) manager.publish(source.append());
+    // One of the waiting ones goes away before its turn.
+    await manager.detach('d');
+    expect(manager.backfillsWaiting).toBe(1);
+    source.beforePage = null;
+    while (gates.length > 0) gates.shift()!();
+    await Promise.all(attached);
+    // a and b queued the four live frames while backfilling (more than maxPendingFrames: too slow); c, which waited,
+    // backfilled everything from the sequencer and is live; d never started.
+    expect(subs[0]!.closed?.reason).toBe('ConsumerTooSlow');
+    expect(subs[2]!.seqs()).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(subs[2]!.closed).toBeNull();
+    expect(subs[3]!.messages).toEqual([]);
+    expect(manager.backfillsRunning).toBe(0);
+    expect(manager.backfillsWaiting).toBe(0);
+    expect(source.requests.every((r) => r.cursor !== undefined)).toBe(true);
+    expect(source.requests).toHaveLength(3);
+    manager.publish(source.append());
+    expect(subs[2]!.seqs().slice(-1)).toEqual([9]);
   });
 
   it('sends #info OutdatedCursor first for a cursor older than the window, then the oldest retained frames', async () => {

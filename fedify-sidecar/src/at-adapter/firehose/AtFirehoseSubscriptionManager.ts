@@ -8,8 +8,10 @@
  * Per subscriber:
  *   - No cursor: live frames from now on.
  *   - Cursor: backfill from the sequencer page by page (honouring Atproto-Outdated-Cursor by first sending the
- *     `#info {name: "OutdatedCursor"}` frame), then the live frames that arrived meanwhile (buffered, de-duplicated
- *     by seq), then live. A cursor ahead of the head gets the `FutureCursor` error frame and is closed.
+ *     `#info {name: "OutdatedCursor"}` frame) until the sequencer's head as it was at the start (Atproto-Seq-Head of
+ *     the first page; a page may hold fewer frames than asked, as the sequencer caps pages by bytes), then the live
+ *     frames that arrived meanwhile (buffered, de-duplicated by seq), then live. At most maxConcurrentBackfills
+ *     backfills run at once; the others wait their turn before they start (and before their live queue starts). A cursor ahead of the head gets the `FutureCursor` error frame and is closed.
  *   - A consumer that cannot keep up (its socket buffer or its backfill-time queue grows past the caps, or one send
  *     does not complete in time) gets the `ConsumerTooSlow` error frame and is closed. One slow subscriber never
  *     holds up the others: live sends are queued on each socket, not awaited.
@@ -60,6 +62,11 @@ export interface SequencerFirehoseOptions {
   backfillAttempts?: number;
   /** First retry delay of a backfill read (ms), doubled per attempt. Default 500 ms. */
   backfillRetryBaseMs?: number;
+  /**
+   * Backfills (subscribers with a cursor) running at once; the others wait their turn, in order, before they start.
+   * Default 4 (AT_FIREHOSE_MAX_CONCURRENT_BACKFILLS).
+   */
+  maxConcurrentBackfills?: number;
   sleep?: (ms: number) => Promise<void>;
   logger?: SequencerFirehoseLogger;
 }
@@ -80,6 +87,14 @@ interface SubscriberState {
 
 class SubscriberGone extends Error {}
 
+/** A subscriber with a cursor that waits for a backfill slot (not registered for live frames yet). */
+interface BackfillTicket {
+  subscriber: FirehoseSubscriber;
+  closed: boolean;
+}
+
+export const DEFAULT_MAX_CONCURRENT_BACKFILLS = 4;
+
 export class SequencerFirehoseSubscriptionManager implements AtFirehoseSubscriptionManager {
   private readonly subscribers = new Map<string, SubscriberState>();
   private readonly backfillPageLimit: number;
@@ -91,6 +106,10 @@ export class SequencerFirehoseSubscriptionManager implements AtFirehoseSubscript
   private readonly backfillRetryBaseMs: number;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly logger?: SequencerFirehoseLogger;
+  private readonly maxConcurrentBackfills: number;
+  private runningBackfills = 0;
+  private readonly backfillQueue: Array<() => void> = [];
+  private readonly tickets = new Map<string, BackfillTicket>();
 
   public constructor(
     private readonly source: SequencerEventSource,
@@ -105,10 +124,25 @@ export class SequencerFirehoseSubscriptionManager implements AtFirehoseSubscript
     this.backfillRetryBaseMs = options.backfillRetryBaseMs ?? 500;
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.logger = options.logger;
+    this.maxConcurrentBackfills = Math.max(
+      1,
+      Math.trunc(options.maxConcurrentBackfills ?? DEFAULT_MAX_CONCURRENT_BACKFILLS) || DEFAULT_MAX_CONCURRENT_BACKFILLS,
+    );
   }
 
+  /** Subscribers registered for frames (live, or backfilling). */
   public get size(): number {
     return this.subscribers.size;
+  }
+
+  /** Backfills running now. */
+  public get backfillsRunning(): number {
+    return this.runningBackfills;
+  }
+
+  /** Subscribers with a cursor waiting for a backfill slot. */
+  public get backfillsWaiting(): number {
+    return this.tickets.size;
   }
 
   public async attach(subscriber: FirehoseSubscriber): Promise<void> {
@@ -121,32 +155,47 @@ export class SequencerFirehoseSubscriptionManager implements AtFirehoseSubscript
       return;
     }
 
-    const state: SubscriberState = {
-      subscriber,
-      live: cursor === undefined,
-      lastSeq: cursor ?? 0,
-      pending: [],
-      pendingBytes: 0,
-      closed: false,
-    };
-    // Registered before the backfill starts, so every live frame from here on is either in the backfill or queued.
-    this.subscribers.set(subscriber.id, state);
-    if (cursor === undefined) return;
+    if (cursor === undefined) {
+      this.subscribers.set(subscriber.id, this.newState(subscriber, true, 0));
+      return;
+    }
 
+    // A backfill reads the sequencer and queues live frames meanwhile: only a few run at once. A waiting subscriber is
+    // not registered yet, so it queues nothing; it is registered when its turn comes, right before its backfill.
+    const ticket: BackfillTicket = { subscriber, closed: false };
+    this.tickets.set(subscriber.id, ticket);
     try {
-      await this.backfill(state, cursor);
-      await this.goLive(state);
-    } catch (error) {
-      if (error instanceof SubscriberGone) return;
-      this.logger?.warn('subscribeRepos backfill failed; closing the subscriber', {
-        subscriber: subscriber.id,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      await this.drop(state, WS_CLOSE_INTERNAL_ERROR, 'Event stream temporarily unavailable; reconnect with your cursor');
+      await this.acquireBackfillSlot();
+    } finally {
+      if (this.tickets.get(subscriber.id) === ticket) this.tickets.delete(subscriber.id);
+    }
+    try {
+      if (ticket.closed) return;
+      const state = this.newState(subscriber, false, cursor);
+      // Registered before the backfill starts, so every live frame from here on is either in the backfill or queued.
+      this.subscribers.set(subscriber.id, state);
+      try {
+        await this.backfill(state, cursor);
+        await this.goLive(state);
+      } catch (error) {
+        if (error instanceof SubscriberGone) return;
+        this.logger?.warn('subscribeRepos backfill failed; closing the subscriber', {
+          subscriber: subscriber.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        await this.drop(state, WS_CLOSE_INTERNAL_ERROR, 'Event stream temporarily unavailable; reconnect with your cursor');
+      }
+    } finally {
+      this.releaseBackfillSlot();
     }
   }
 
   public async detach(subscriberId: string): Promise<void> {
+    const ticket = this.tickets.get(subscriberId);
+    if (ticket) {
+      ticket.closed = true;
+      this.tickets.delete(subscriberId);
+    }
     const state = this.subscribers.get(subscriberId);
     if (state) state.closed = true;
     this.subscribers.delete(subscriberId);
@@ -189,18 +238,47 @@ export class SequencerFirehoseSubscriptionManager implements AtFirehoseSubscript
     }
   }
 
-  /** Close every subscriber (shutdown). */
+  /** Close every subscriber (shutdown), and those still waiting for a backfill slot. */
   public async closeAll(): Promise<void> {
-    await Promise.allSettled(
-      [...this.subscribers.values()].map((state) => this.drop(state, 1001, 'Server shutting down')),
-    );
+    const waiting = [...this.tickets.values()];
+    this.tickets.clear();
+    for (const ticket of waiting) ticket.closed = true;
+    await Promise.allSettled([
+      ...[...this.subscribers.values()].map((state) => this.drop(state, 1001, 'Server shutting down')),
+      ...waiting.map((ticket) => ticket.subscriber.close(1001, 'Server shutting down').catch(() => undefined)),
+    ]);
   }
 
   // ---------------------------------------------------------------------------
 
+  private newState(subscriber: FirehoseSubscriber, live: boolean, lastSeq: number): SubscriberState {
+    return { subscriber, live, lastSeq, pending: [], pendingBytes: 0, closed: false };
+  }
+
+  /** Resolves once a backfill slot is free (first come, first served). */
+  private acquireBackfillSlot(): Promise<void> {
+    if (this.runningBackfills < this.maxConcurrentBackfills) {
+      this.runningBackfills += 1;
+      return Promise.resolve();
+    }
+    // The slot is handed over by releaseBackfillSlot without being freed in between.
+    return new Promise((resolve) => this.backfillQueue.push(resolve));
+  }
+
+  private releaseBackfillSlot(): void {
+    const next = this.backfillQueue.shift();
+    if (next) next();
+    else this.runningBackfills -= 1;
+  }
+
   private async backfill(state: SubscriberState, cursor: number): Promise<void> {
     let position = cursor;
     let first = true;
+    // The sequencer's head when the backfill started (Atproto-Seq-Head of the first page). Every frame after it reaches
+    // this subscriber through the live queue (it was registered before that page was read), so the backfill must reach
+    // it. A page can stop early for reasons of its own (the sequencer caps a page at about 8 MiB), so a short page is
+    // not "caught up": only reaching this head is.
+    let target: number | null = null;
     for (;;) {
       let returned = 0;
       for (let attempt = 1; ; attempt += 1) {
@@ -217,6 +295,7 @@ export class SequencerFirehoseSubscriptionManager implements AtFirehoseSubscript
               );
             }
             first = false;
+            if (target === null) target = page.head;
             for await (const frame of page.frames()) {
               returned += 1;
               if (frame.seq <= state.lastSeq) continue;
@@ -241,8 +320,9 @@ export class SequencerFirehoseSubscriptionManager implements AtFirehoseSubscript
           await this.sleep(this.backfillRetryBaseMs * 2 ** (attempt - 1));
         }
       }
-      // A short page means the backfill reached the head as it was when the page was read.
-      if (returned < this.backfillPageLimit) return;
+      // Done once the start head is reached. An empty page also ends it: nothing after the position is retained (the
+      // frames up to the start head were swept meanwhile), and the live queue carries everything newer.
+      if (position >= (target ?? 0) || returned === 0) return;
     }
   }
 

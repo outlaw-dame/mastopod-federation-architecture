@@ -31,7 +31,13 @@ afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()!();
 });
 
-async function startStack(options: { backfillPageLimit?: number } = {}): Promise<Stack> {
+async function startStack(
+  options: {
+    backfillPageLimit?: number;
+    maxConcurrentBackfills?: number;
+    bridge?: { maxConnectionsPerIp?: number; trustProxy?: boolean | number };
+  } = {},
+): Promise<Stack> {
   const sequencer = await FakePodSequencer.start(TOKEN);
   cleanups.push(() => sequencer.close());
   const podRepo = new HttpPodRepoClient({
@@ -43,6 +49,7 @@ async function startStack(options: { backfillPageLimit?: number } = {}): Promise
   const manager = new SequencerFirehoseSubscriptionManager(client, {
     backfillPageLimit: options.backfillPageLimit ?? 1000,
     backfillRetryBaseMs: 5,
+    ...(options.maxConcurrentBackfills ? { maxConcurrentBackfills: options.maxConcurrentBackfills } : {}),
   });
   const tail = new PodSequencerTail({
     source: client,
@@ -59,7 +66,7 @@ async function startStack(options: { backfillPageLimit?: number } = {}): Promise
   });
   const app = Fastify({ logger: false });
   await app.listen({ port: 0, host: '127.0.0.1' });
-  attachSubscribeReposWebSocket(app, xrpcServer, { heartbeatIntervalMs: 60_000 });
+  attachSubscribeReposWebSocket(app, xrpcServer, { heartbeatIntervalMs: 60_000, ...(options.bridge ?? {}) });
   cleanups.push(() => app.close());
   tail.start();
   cleanups.push(() => tail.stop());
@@ -74,8 +81,15 @@ class Client {
   public readonly opened: Promise<void>;
   private readonly ws: WebSocket;
 
-  public constructor(url: string) {
-    this.ws = new WebSocket(url);
+  public rejectedStatus: number | null = null;
+
+  public constructor(url: string, headers: Record<string, string> = {}) {
+    this.ws = new WebSocket(url, { headers });
+    this.ws.on('unexpected-response', (_req, res) => {
+      this.rejectedStatus = res.statusCode ?? null;
+      res.resume();
+      this.ws.terminate();
+    });
     this.ws.on('message', (data: Buffer) => this.messages.push(Buffer.from(data)));
     this.ws.on('close', (code, reason) => {
       this.closed = { code, reason: reason.toString() };
@@ -84,6 +98,7 @@ class Client {
       this.ws.once('open', () => resolve());
       this.ws.once('error', reject);
     });
+    this.opened.catch(() => undefined);
     cleanups.push(() => {
       this.ws.terminate();
     });
@@ -97,6 +112,10 @@ class Client {
 
   public seqs(): number[] {
     return this.messages.map((_m, index) => this.decoded(index).body['seq'] as number);
+  }
+
+  public close(): void {
+    this.ws.close();
   }
 }
 
@@ -152,6 +171,39 @@ describe('subscribeRepos from the Pod sequencer', () => {
     // Backfill reads never long-poll.
     const backfillReads = stack.sequencer.requests.filter((r) => r.query['wait'] === '0' && r.query['limit'] === '2');
     expect(backfillReads.map((r) => r.query['cursor'])).toEqual(['2', '4']);
+  });
+
+  it('replays a backlog of large frames whose pages the sequencer cuts by bytes, with no gap', async () => {
+    const stack = await startStack();
+    for (let n = 0; n < 8; n += 1) stack.sequencer.append(DID, '#identity', 50_000);
+    stack.sequencer.maxPageBytes = 120_000; // two frames per answer
+    await tailFollowing(stack);
+    const client = new Client(`${stack.url}?cursor=0`);
+    await until(() => client.messages.length === 8);
+    await until(() => stack.manager.size === 1);
+    stack.sequencer.append(DID);
+    await until(() => client.messages.length === 9);
+    expect(client.seqs()).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  });
+
+  it('caps sockets per client address (X-Forwarded-For through the trusted proxy) with 429', async () => {
+    const stack = await startStack({ bridge: { maxConnectionsPerIp: 2, trustProxy: 1 } });
+    await tailFollowing(stack);
+    // With one trusted hop the client is the address the proxy appended, whatever the client claimed before it.
+    const from = (ip: string, claimed = '203.0.113.99') => new Client(stack.url, { 'x-forwarded-for': `${claimed}, ${ip}` });
+    const a = from('198.51.100.1');
+    const b = from('198.51.100.1', '192.0.2.1');
+    await Promise.all([a.opened, b.opened]);
+    const c = from('198.51.100.1', '192.0.2.2');
+    await until(() => c.rejectedStatus !== null);
+    expect(c.rejectedStatus).toBe(429);
+    const other = from('198.51.100.2');
+    await other.opened;
+    a.close();
+    await until(() => stack.manager.size === 2);
+    const d = from('198.51.100.1');
+    await d.opened;
+    expect(d.rejectedStatus).toBeNull();
   });
 
   it('sends #info OutdatedCursor before replaying from the oldest retained frame', async () => {

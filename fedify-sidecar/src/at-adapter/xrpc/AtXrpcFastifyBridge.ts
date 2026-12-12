@@ -20,6 +20,7 @@
  * project uses the plain `ws` package.
  */
 
+import type { IncomingMessage } from 'node:http';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { WebSocket } from 'ws';
 import { WebSocketServer } from 'ws';
@@ -434,6 +435,11 @@ export function registerAtXrpcRoutes(
  *
  * The subscribeRepos path is `/xrpc/com.atproto.sync.subscribeRepos`.
  * The optional `cursor` query parameter is extracted and forwarded.
+ *
+ * Limits: `maxConnections` sockets in all (default 5000) and `maxConnectionsPerIp` per client address (default 20;
+ * answered 429). The client address follows `trustProxy`, with Fastify's meaning: `true` trusts every
+ * X-Forwarded-For hop (the left-most address is the client), a number trusts that many hops counted from this
+ * server, `false` uses the socket's peer. The Pod backend forwards subscribeRepos with X-Forwarded-For.
  */
 export function attachSubscribeReposWebSocket(
   app: FastifyInstance,
@@ -441,12 +447,17 @@ export function attachSubscribeReposWebSocket(
   options?: {
     capabilityGate?: (capabilityId: string) => CapabilityGateResult;
     maxConnections?: number;
+    maxConnectionsPerIp?: number;
+    trustProxy?: boolean | number;
     idleTimeoutMs?: number;
     heartbeatIntervalMs?: number;
   }
 ): void {
   const SUBSCRIBE_REPOS_PATH = '/xrpc/com.atproto.sync.subscribeRepos';
   const maxConnections = options?.maxConnections ?? 5000;
+  const maxConnectionsPerIp = Math.max(1, options?.maxConnectionsPerIp ?? DEFAULT_FIREHOSE_MAX_CONNECTIONS_PER_IP);
+  const trustProxy = options?.trustProxy ?? true;
+  const connectionsByIp = new Map<string, number>();
   const idleTimeoutMs = options?.idleTimeoutMs ?? 120000;
   const heartbeatIntervalMs = options?.heartbeatIntervalMs ?? 30000;
 
@@ -489,6 +500,27 @@ export function attachSubscribeReposWebSocket(
       return;
     }
 
+    const clientIp = firehoseClientIp(req, trustProxy);
+    if ((connectionsByIp.get(clientIp) ?? 0) >= maxConnectionsPerIp) {
+      socket.write(
+        'HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n' +
+        JSON.stringify({ error: 'RateLimitExceeded', message: 'Too many subscribeRepos connections from this address' })
+      );
+      socket.destroy();
+      return;
+    }
+    // Counted from here (the handshake may take a moment), released once when the socket ends or the upgrade fails.
+    connectionsByIp.set(clientIp, (connectionsByIp.get(clientIp) ?? 0) + 1);
+    let counted = true;
+    const releaseIp = () => {
+      if (!counted) return;
+      counted = false;
+      const left = (connectionsByIp.get(clientIp) ?? 1) - 1;
+      if (left <= 0) connectionsByIp.delete(clientIp);
+      else connectionsByIp.set(clientIp, left);
+    };
+    socket.once('close', releaseIp);
+
     // Capability gate: deny the upgrade before the WebSocket handshake
     if (options?.capabilityGate) {
       const gate = options.capabilityGate('at.xrpc.server');
@@ -497,6 +529,7 @@ export function attachSubscribeReposWebSocket(
           'HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n' +
           JSON.stringify({ error: gate.reasonCode ?? 'feature_disabled', capabilityId: 'at.xrpc.server', retryable: gate.retryable ?? false })
         );
+        releaseIp();
         socket.destroy();
         return;
       }
@@ -540,6 +573,7 @@ export function attachSubscribeReposWebSocket(
 
       ws.on('close', () => {
         activeSockets.delete(ws);
+        releaseIp();
         xrpcServer.handleWebSocketDisconnection(connectionId).catch((err: unknown) => {
           console.error('[subscribeRepos] Disconnection handler error:', err);
         });
@@ -550,4 +584,29 @@ export function attachSubscribeReposWebSocket(
       });
     });
   });
+}
+
+export const DEFAULT_FIREHOSE_MAX_CONNECTIONS_PER_IP = 20;
+
+/** The client address of an upgrade request, with Fastify's `trustProxy` meaning (see attachSubscribeReposWebSocket). */
+export function firehoseClientIp(req: Pick<IncomingMessage, 'headers' | 'socket'>, trustProxy: boolean | number): string {
+  const peer = normalizeIp(req.socket?.remoteAddress ?? '') || 'unknown';
+  if (trustProxy === false || trustProxy === 0) return peer;
+  const header = req.headers['x-forwarded-for'];
+  const forwarded = (Array.isArray(header) ? header.join(',') : header ?? '')
+    .split(',')
+    .map(normalizeIp)
+    .filter((entry) => entry !== '');
+  // Nearest last: [client, proxy 1, ..., proxy n, peer].
+  const chain = [...forwarded, peer];
+  if (trustProxy === true) return chain[0]!;
+  const hops = Math.max(0, Math.trunc(trustProxy));
+  return chain[Math.max(0, chain.length - 1 - hops)]!;
+}
+
+function normalizeIp(value: string): string {
+  let ip = value.trim().toLowerCase().slice(0, 100);
+  if (ip.startsWith('[') && ip.includes(']')) ip = ip.slice(1, ip.indexOf(']'));
+  if (ip.startsWith('::ffff:') && ip.includes('.')) ip = ip.slice('::ffff:'.length);
+  return ip;
 }

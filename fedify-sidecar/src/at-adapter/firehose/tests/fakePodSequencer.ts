@@ -32,6 +32,8 @@ export class FakePodSequencer {
   public chunkBytes = 7;
   /** Requests currently long-polling. */
   public waiting = 0;
+  /** Bytes per answer, about (at least one frame), as the Pod sequencer caps a page at ~8 MiB. */
+  public maxPageBytes = Infinity;
   public url = '';
   private nextSeq = 1;
   private oldest = 1;
@@ -68,7 +70,7 @@ export class FakePodSequencer {
   }
 
   /** Sequence one frame (a `#identity` event for `did`, or `#commit` when `kind` says so) and wake long-polls. */
-  public append(did: string, kind: '#identity' | '#account' | '#commit' = '#identity'): FakeSequencedFrame {
+  public append(did: string, kind: '#identity' | '#account' | '#commit' = '#identity', padding = 0): FakeSequencedFrame {
     const seq = this.nextSeq++;
     const time = new Date(Date.UTC(2026, 11, 12, 12, 0, seq % 60)).toISOString();
     const body =
@@ -76,7 +78,7 @@ export class FakePodSequencer {
         ? { seq, rebase: false, tooBig: false, repo: did, rev: `3kaaaaaaaa${String(seq).padStart(3, 'a')}`, since: null, blocks: new Uint8Array([seq % 256, 1, 2, 3]), ops: [], blobs: [], time }
         : kind === '#account'
           ? { seq, did, time, active: true }
-          : { seq, did, time, handle: `user${seq}.test` };
+          : { seq, did, time, handle: `${'u'.repeat(padding)}user${seq}.test` };
     const header = encode({ op: 1, t: kind });
     const payload = encode(body);
     const bytes = new Uint8Array(header.length + payload.length);
@@ -127,7 +129,17 @@ export class FakePodSequencer {
       after = this.head;
     }
 
-    let selected = this.frames.filter((frame) => frame.seq > after).slice(0, limit);
+    const page = (): FakeSequencedFrame[] => {
+      const out: FakeSequencedFrame[] = [];
+      let bytes = 0;
+      for (const frame of this.frames.filter((f) => f.seq > after).slice(0, limit)) {
+        if (out.length > 0 && bytes + frame.bytes.length > this.maxPageBytes) break;
+        out.push(frame);
+        bytes += frame.bytes.length;
+      }
+      return out;
+    };
+    let selected = page();
     if (selected.length === 0 && wait > 0) {
       this.waiting += 1;
       await new Promise<void>((resolve) => {
@@ -144,7 +156,7 @@ export class FakePodSequencer {
       });
       this.waiting -= 1;
       if (res.destroyed) return;
-      selected = this.frames.filter((frame) => frame.seq > after).slice(0, limit);
+      selected = page();
     }
 
     res.writeHead(200, {

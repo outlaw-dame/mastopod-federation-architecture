@@ -343,6 +343,22 @@ interface StartupState {
   error: string | null;
 }
 
+/** A positive integer from the environment, or the fallback when unset; a malformed value refuses to start. */
+function envPositiveInt(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  if (!/^\d{1,9}$/.test(raw) || Number(raw) < 1) throw new Error(`${name} must be a positive integer`);
+  return Number(raw);
+}
+
+/** X-Forwarded-For hops to trust (0 or more), or undefined when unset; a malformed value refuses to start. */
+function envTrustedProxyHops(name: string): number | undefined {
+  const raw = process.env[name]?.trim();
+  if (!raw) return undefined;
+  if (!/^\d{1,2}$/.test(raw)) throw new Error(`${name} must be a whole number of proxy hops (0-99)`);
+  return Number(raw);
+}
+
 function resolveStartupMode(raw: string | undefined, nodeEnv: string): StartupMode {
   if (raw === "blocking" || raw === "background") {
     return raw;
@@ -705,6 +721,11 @@ const config = {
     process.env["PROTOCOL_BRIDGE_AP_INGRESS_TOPIC"] || "ap.atproto-ingress.v1",
   // Phase 3: the shard (of ATPROTO_REPO_SHARDS) whose sequencer numbers every subscribeRepos frame.
   atSequencerShard: process.env["ATPROTO_SEQUENCER_SHARD"]?.trim() || "0",
+  // subscribeRepos limits: backfills (cursor replays) running at once, sockets per client address, and the
+  // X-Forwarded-For hops trusted for that address (unset: every hop, as the Fastify app's trustProxy: true).
+  atFirehoseMaxConcurrentBackfills: envPositiveInt("AT_FIREHOSE_MAX_CONCURRENT_BACKFILLS", 4),
+  atFirehoseMaxConnectionsPerIp: envPositiveInt("AT_FIREHOSE_MAX_CONNECTIONS_PER_IP", 20),
+  atFirehoseTrustedProxyHops: envTrustedProxyHops("AT_FIREHOSE_TRUSTED_PROXY_HOPS"),
   atExternalFirehoseConsumerGroupId:
     process.env["AT_EXTERNAL_FIREHOSE_CONSUMER_GROUP_ID"] || "fedify-sidecar-at-firehose-external",
   atExternalFirehoseRawTopic:
@@ -3322,6 +3343,7 @@ async function main() {
           shardId: config.atSequencerShard,
         });
         const firehoseSubscriptions = new SequencerFirehoseSubscriptionManager(sequencerClient, {
+          maxConcurrentBackfills: config.atFirehoseMaxConcurrentBackfills,
           logger: {
             info: (message, meta) => logger.info(meta || {}, message),
             warn: (message, meta) => logger.warn(meta || {}, message),
@@ -4516,7 +4538,10 @@ async function main() {
     }
 
     if (xrpcServerForWebSocket) {
-      attachSubscribeReposWebSocket(app, xrpcServerForWebSocket);
+      attachSubscribeReposWebSocket(app, xrpcServerForWebSocket, {
+        maxConnectionsPerIp: config.atFirehoseMaxConnectionsPerIp,
+        trustProxy: config.atFirehoseTrustedProxyHops ?? true,
+      });
     }
     attachFeedStreamWebSocket(app, streamSubscriptionService, {
       capabilityGate,
