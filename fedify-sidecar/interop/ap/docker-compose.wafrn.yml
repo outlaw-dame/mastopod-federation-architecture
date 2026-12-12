@@ -36,7 +36,7 @@ services:
       - ap-interop
 
   wafrn-backend:
-    image: ${WAFRN_IMAGE:-codeberg.org/wafrn/wafrn-backend:2026.12.01}
+    image: ${WAFRN_IMAGE:-codeberg.org/wafrn/wafrn-backend:main}
     depends_on:
       wafrn-db:
         condition: service_healthy
