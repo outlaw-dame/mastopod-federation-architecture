@@ -24,12 +24,15 @@ import {
   type BridgedCopyClaim,
   type BridgedOriginLocator,
 } from '../aliases/BridgedCopy.js';
+import { originalRefOfDocId, type BridgedCopyStore } from '../aliases/BridgedCopyStore.js';
 
 export interface BridgedCopyOptions {
   /** Checks ATProto copies of fediverse posts and finds the original. Without it they stay stand-ins. */
   locator?: BridgedOriginLocator;
   /** Told when a copy arrived before its original, so the original can be pulled from its own server. */
   onStandIn?: (claim: BridgedCopyClaim, originalDocId: string) => void;
+  /** Shared with the protocol bridge, which sends our users' interactions to the copy. */
+  copyStore?: BridgedCopyStore;
 }
 
 export interface BulkUpsertResult {
@@ -302,6 +305,8 @@ export class PublicContentIndexWriter {
       const copies = holder?.bridge?.copies ?? [];
       if (holder && copies.some((copy) => copy.uri === copyUri)) {
         const remaining = copies.filter((copy) => copy.uri !== copyUri);
+        const originalRef = originalRefOfDocId(resolvedId);
+        if (this.bridged.copyStore && originalRef) await this.bridged.copyStore.removeCopy(originalRef, copyUri);
         if (holder.bridge?.standIn && remaining.length === 0) {
           if (event.deleteMode === 'hard') await this.osClient.delete(resolvedId);
           else await this.osClient.upsert(resolvedId, { isDeleted: true, indexedAt: new Date().toISOString() });
@@ -348,7 +353,11 @@ export class PublicContentIndexWriter {
    * document, or stands in for the original until that arrives.
    */
   private async onBridgedCopy(event: SearchPublicUpsertV1, claim: BridgedCopyClaim): Promise<void> {
-    const copy = { protocol: claim.copy.protocol, uri: claim.copy.uri };
+    const copy = {
+      protocol: claim.copy.protocol,
+      uri: claim.copy.uri,
+      ...(claim.copy.protocol === 'at' && event.at?.cid ? { cid: event.at.cid } : {}),
+    };
     let originalDocId = originalDocIdOf(claim);
     if (!originalDocId && !claim.verified && this.bridged.locator) {
       originalDocId = (await this.bridged.locator.locate(claim))?.docId ?? null;
@@ -381,10 +390,18 @@ export class PublicContentIndexWriter {
     // An earlier delivery that could not be traced left the copy under its own id.
     await this.dropUntracedStandIn(event.stableDocId, copy, targetDocId);
 
+    const originalRef = originalRefOfDocId(originalDocId);
+    if (this.bridged.copyStore && originalRef) {
+      await this.bridged.copyStore.setCopy(originalRef, copy);
+      if (claim.original.protocol === 'at') {
+        await this.bridged.copyStore.markAccountBridged({ protocol: 'at', id: claim.original.did });
+      }
+    }
+
     if (existing && !existing.bridge?.standIn) {
       // The original is indexed: only remember the copy.
       const copies = addCopy(existing.bridge?.copies, copy);
-      if (copies.length !== (existing.bridge?.copies?.length ?? 0)) {
+      if (copies !== (existing.bridge?.copies ?? [])) {
         await this.osClient.upsert(targetDocId, {
           bridge: { ...existing.bridge, copies },
           indexedAt: new Date().toISOString(),
@@ -437,7 +454,7 @@ export class PublicContentIndexWriter {
     }
   }
 
-  private async publishCopyAlias(copy: { protocol: 'ap' | 'at'; uri: string }, targetDocId: string): Promise<void> {
+  private async publishCopyAlias(copy: CopyEntry, targetDocId: string): Promise<void> {
     if (copy.protocol === 'ap') await this.aliasCache.setApUri(copy.uri, targetDocId);
     else await this.aliasCache.setAtUri(copy.uri, targetDocId);
   }
@@ -615,12 +632,15 @@ function sameContent(existing: PublicContentDocument, event: SearchPublicUpsertV
     (!event.media || (existing.hasMedia === event.media.hasMedia && existing.mediaCount === event.media.mediaCount));
 }
 
-function addCopy(
-  copies: Array<{ protocol: 'ap' | 'at'; uri: string }> | undefined,
-  copy: { protocol: 'ap' | 'at'; uri: string },
-): Array<{ protocol: 'ap' | 'at'; uri: string }> {
+type CopyEntry = { protocol: 'ap' | 'at'; uri: string; cid?: string };
+
+function addCopy(copies: CopyEntry[] | undefined, copy: CopyEntry): CopyEntry[] {
   const list = copies ?? [];
-  return list.some((existing) => existing.uri === copy.uri) ? list : [...list, copy];
+  const index = list.findIndex((existing) => existing.uri === copy.uri);
+  if (index === -1) return [...list, copy];
+  // An edited copy has a new CID; a repost must name the current one.
+  if (copy.cid && list[index]!.cid !== copy.cid) return list.map((entry, i) => (i === index ? copy : entry));
+  return list;
 }
 
 function withoutStandIn(bridge: PublicContentDocument['bridge']): PublicContentDocument['bridge'] {

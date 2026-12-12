@@ -189,6 +189,7 @@ import {
   resolveApInteropMediaFixtureResponse,
 } from "./interop/ap/mediaFixtures.js";
 import { HttpAtIdentityResolver } from "./at-adapter/ingress/HttpAtIdentityResolver.js";
+import { safeGet } from "./utils/safeHttp.js";
 import { AtBlockRelationService } from "./at-adapter/blocks/AtBlockRelationService.js";
 import { RedisAtBlockRelationStore } from "./at-adapter/blocks/AtBlockRelationStore.js";
 import { AtBlockWriteService } from "./at-adapter/blocks/AtBlockWriteService.js";
@@ -209,6 +210,8 @@ import {
 } from "./protocol-bridge/projectors/activitypub/ActivityPubDeliveryPolicy.js";
 import { ProtocolBridgeRuntime } from "./protocol-bridge/runtime/ProtocolBridgeRuntime.js";
 import { createProtocolBridgeContexts } from "./protocol-bridge/runtime/createProtocolBridgeContexts.js";
+import { BridgedAccountChecker, createBridgedTargetResolver } from "./protocol-bridge/runtime/BridgedTargetResolver.js";
+import { RedisBridgedCopyStore } from "./search/aliases/BridgedCopyStore.js";
 import { RedisBridgeProfileMediaStore } from "./protocol-bridge/profile/BridgeProfileMedia.js";
 import { RedisBridgePostMediaStore } from "./protocol-bridge/post/BridgePostMedia.js";
 import { RedisObservedAtIdentityStore } from "./protocol-bridge/identity/ObservedAtIdentityStore.js";
@@ -3787,6 +3790,37 @@ async function main() {
                 const meta = await blobStore.getBlobMetadata(did, cid);
                 return meta ? blobStore.publicUrl(cid, meta.mimeType) : null;
               },
+              // Interactions with a bridged post go to the bridge's copy on
+              // the network the post wasn't written on (Bridgy Fed).
+              bridgedTargets: (() => {
+                const bridgedCopies = new RedisBridgedCopyStore(
+                  atRedis as unknown as ConstructorParameters<typeof RedisBridgedCopyStore>[0],
+                );
+                return createBridgedTargetResolver({
+                  store: bridgedCopies,
+                  isLocalDid: async (did: string) => !!(await identityRepo?.getByAtprotoDid(did)),
+                  checker: new BridgedAccountChecker({
+                    store: bridgedCopies,
+                    resolveHandle: async (did: string) =>
+                      (await observedAtIdentityResolver.resolveDocument(did).catch(() => null))?.handle ?? null,
+                    getJson: async (url: string) => {
+                      const response = await safeGet(url, {
+                        headers: { accept: "application/jrd+json, application/json" },
+                        timeoutMs: 3_000,
+                        maxBytes: 64 * 1024,
+                        maxRedirects: 0,
+                      });
+                      if (!response || response.statusCode !== 200 || response.truncated) return null;
+                      try {
+                        const parsed = JSON.parse(response.body.toString("utf8"));
+                        return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+                      } catch {
+                        return null;
+                      }
+                    },
+                  }),
+                });
+              })(),
               ...(config.enableProtocolBridgeApToAt
                 ? {
                     activityResolver: new ActivityPubBridgeActivityResolverClient({

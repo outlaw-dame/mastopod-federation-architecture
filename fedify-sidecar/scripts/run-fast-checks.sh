@@ -133,7 +133,8 @@ npm exec -- vitest run \
   src/interop/ap/FixtureBoundaryRunner.test.ts \
   src/interop/ap/FixtureCorpus.test.ts \
   src/search/tests/PublicContentMapping.test.ts \
-  src/search/tests/BridgedCopies.test.ts
+  src/search/tests/BridgedCopies.test.ts \
+  src/protocol-bridge/tests/BridgedTargets.test.ts
 
 # Exercise account route CAS, delegated signup, SAI bootstrap and recovery in
 # the protected fast lane instead of typechecking them without executing tests.
