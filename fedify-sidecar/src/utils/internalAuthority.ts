@@ -25,6 +25,13 @@ export function isTrustedInternalHostname(hostname: string): boolean {
     return isPrivateIpv6(normalized);
   }
 
+  // `.internal` is reserved by ICANN (2024) for private use and never
+  // delegated in the public DNS; Railway's private network uses
+  // `*.railway.internal`.
+  if (normalized.endsWith(".internal")) {
+    return true;
+  }
+
   // Docker Compose and same-namespace service discovery commonly use
   // single-label hostnames like `activitypods` or `mock-activitypods`.
   return !normalized.includes(".");

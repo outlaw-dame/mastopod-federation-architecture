@@ -34,7 +34,7 @@ import {
   type LegacyDocumentFetcher,
   type LegacySignatureEnvelope,
 } from "../legacy-http-signature-verifier.js";
-import { InboundWorker } from "../inbound-worker.js";
+import { InboundWorker, toActivityPodsInboxPath } from "../inbound-worker.js";
 import { fetchRemoteActivityPubDocument } from "../../federation/fep8fcf/RemoteKeyDocumentFetcher.js";
 import type { InboundEnvelope } from "../../queue/sidecar-redis-queue.js";
 
@@ -104,13 +104,15 @@ interface SignOptions {
   /** Mutate headers after signing (to simulate tampering). */
   afterSign?: (headers: Record<string, string>) => void;
   bodyAfterSign?: string;
+  /** Inbox path the sender signed; defaults to a personal inbox. */
+  path?: string;
 }
 
 /** Produce a Mastodon-shaped draft-cavage signed envelope. */
 function signedEnvelope(options: SignOptions): LegacySignatureEnvelope {
   const receivedAt = options.receivedAt ?? Date.now();
   const body = options.body ?? JSON.stringify(activityFrom(VICTIM));
-  const path = "/users/bob/inbox";
+  const path = options.path ?? "/users/bob/inbox";
   const headers: Record<string, string> = {
     host: "local.example",
     "content-type": "application/activity+json",
@@ -642,5 +644,57 @@ describe("InboundWorker legacy path", () => {
 
     expect(queue.moveToDlq).not.toHaveBeenCalled();
     expect(worker.forwarded).toEqual([VICTIM]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Shared inbox: /sharedInbox keeps its own signed path, ActivityPods gets /inbox
+// ---------------------------------------------------------------------------
+
+class ForwardingWorker extends InboundWorker {
+  forward(envelope: InboundEnvelope, activity: unknown, actorUri: string) {
+    return this.forwardToActivityPods(envelope, activity, actorUri);
+  }
+}
+
+describe("shared inbox paths", () => {
+  it("verifies a copy signed for /sharedInbox against /sharedInbox, not /inbox", async () => {
+    const envelope = signedEnvelope({ keyId: VICTIM_KEY, privateKey: victim.privateKey, path: "/sharedInbox" });
+    expect(await verify(envelope)).toMatchObject({ valid: true, actorUri: VICTIM });
+    // What the sidecar used to do: queue it as /inbox, which no longer matches what was signed.
+    expect(await verify({ ...envelope, path: "/inbox" })).toMatchObject({ valid: false });
+  });
+
+  it("maps both shared inbox paths to ActivityPods' /inbox and leaves personal inboxes alone", () => {
+    expect(toActivityPodsInboxPath("/sharedInbox")).toBe("/inbox");
+    expect(toActivityPodsInboxPath("/inbox")).toBe("/inbox");
+    expect(toActivityPodsInboxPath("/users/bob/inbox")).toBe("/users/bob/inbox");
+  });
+
+  it("forwards a /sharedInbox copy to the bridge with ActivityPods' shared inbox as the target", async () => {
+    vi.mocked(undiciRequest).mockResolvedValueOnce({
+      statusCode: 202,
+      body: { text: async () => "{}" },
+    } as any);
+    const worker = new ForwardingWorker(
+      makeQueue(),
+      { publishToStream1: vi.fn(), publishToStream2: vi.fn() } as any,
+      {
+        concurrency: 1,
+        activityPodsUrl: "http://localhost:3000",
+        activityPodsToken: "token",
+        requestTimeoutMs: 5_000,
+        userAgent: "test-agent",
+        fedifyRuntimeIntegrationEnabled: false,
+      },
+    );
+    const envelope = asInboundEnvelope(
+      signedEnvelope({ keyId: VICTIM_KEY, privateKey: victim.privateKey, path: "/sharedInbox" }),
+    );
+    const result = await worker.forward(envelope, activityFrom(VICTIM), VICTIM);
+    expect(result).toEqual({ success: true });
+    const [url, options] = vi.mocked(undiciRequest).mock.calls.at(-1)!;
+    expect(url).toBe("http://localhost:3000/api/internal/activitypub-bridge/inbox/receive");
+    expect(JSON.parse(String((options as any).body)).targetInbox).toBe("http://localhost:3000/inbox");
   });
 });

@@ -16,7 +16,7 @@ import http from 'node:http';
 import { createHash } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { Secp256k1Keypair } from '@atproto/crypto';
-import { MemoryBlockstore, Repo, WriteOpAction, writeCarStream, type RecordWriteOp } from '@atproto/repo';
+import { MemoryBlockstore, Repo, WriteOpAction, getRecords, writeCarStream, type RecordWriteOp } from '@atproto/repo';
 import { encode } from '@atproto/lex-cbor';
 import { cidForCbor, parseCid, type LexMap, type LexValue } from '@atproto/lex-data';
 import { jsonToLex, lexToJson } from '@atproto/lex-json';
@@ -42,6 +42,8 @@ interface StoredRepo {
   /** uri -> record CID. */
   records: Map<string, { cid: string; collection: string; rkey: string }>;
   receipts: Map<string, { hash: string; result: unknown }>;
+  /** Hosting status (getRepoStatus / listRepos); active when unset. */
+  status?: string;
 }
 
 export interface FakeShardRequest {
@@ -137,6 +139,13 @@ export class FakePodRepoShard {
     return this.repos.get(did)?.head ?? null;
   }
 
+  /** Mark a repository inactive (`deactivated`, `takendown`, ...) or active again (undefined). */
+  public setStatus(did: string, status: string | undefined): void {
+    const repo = this.repos.get(did);
+    if (!repo) throw new Error(`no repo for ${did}`);
+    repo.status = status;
+  }
+
   public recordCount(did: string): number {
     return this.repos.get(did)?.records.size ?? 0;
   }
@@ -188,6 +197,29 @@ export class FakePodRepoShard {
         return;
       }
       if (req.method !== 'GET') throw new ShardError(405, 'MethodNotAllowed', 'Method not allowed');
+      if (route === 'listRepos') {
+        // Keyset by DID ascending over this shard's index (contract §4).
+        const limit = Math.min(1000, Math.max(1, Math.floor(Number(url.searchParams.get('limit') ?? 500)) || 500));
+        const cursor = url.searchParams.get('cursor') || undefined;
+        if (cursor !== undefined && !PLC_DID_RE.test(cursor)) throw new ShardError(400, 'InvalidRequest', 'Invalid cursor');
+        const all = [...this.repos.values()]
+          .filter((repo) => this.ownsDid(repo.did))
+          .filter((repo) => cursor === undefined || repo.did > cursor)
+          .sort((a, b) => (a.did < b.did ? -1 : a.did > b.did ? 1 : 0));
+        const page = all.slice(0, limit);
+        const last = page[page.length - 1];
+        sendJson(res, 200, {
+          repos: page.map((repo) => ({
+            did: repo.did,
+            head: repo.head.cid,
+            rev: repo.head.rev,
+            active: repo.status === undefined,
+            ...(repo.status ? { status: repo.status } : {}),
+          })),
+          ...(all.length > limit && last ? { cursor: last.did } : {}),
+        });
+        return;
+      }
       const did = requireParam(url, 'did');
       const repo = this.repoFor(did);
       switch (route) {
@@ -231,6 +263,37 @@ export class FakePodRepoShard {
         case 'describeRepo': {
           const collections = [...new Set([...repo.records.values()].map((row) => row.collection))].sort();
           sendJson(res, 200, { did, rev: repo.head.rev, collections });
+          return;
+        }
+        case 'getRepoStatus':
+          sendJson(res, 200, {
+            did,
+            active: repo.status === undefined,
+            ...(repo.status ? { status: repo.status } : {}),
+            rev: repo.head.rev,
+          });
+          return;
+        case 'getRecordProof': {
+          const collection = requireParam(url, 'collection');
+          const rkey = requireParam(url, 'rkey');
+          if (!isValidNsid(collection) || !isValidRecordKey(rkey)) {
+            throw new ShardError(400, 'InvalidRequest', 'Invalid collection or record key');
+          }
+          // The reference PDS's sync.getRecord: signed commit (root), MST path, and the record block if it exists.
+          this.carStreamsOpened += 1;
+          res.writeHead(200, {
+            'Content-Type': 'application/vnd.ipld.car',
+            'Cache-Control': 'no-store',
+            'Atproto-Repo-Rev': repo.head.rev,
+          });
+          for await (const chunk of getRecords(repo.storage, parseCid(repo.head.cid), [{ collection, rkey }])) {
+            for (let offset = 0; offset < chunk.length; offset += this.carChunkBytes) {
+              if (res.destroyed) return;
+              if (this.carChunkDelayMs) await new Promise((resolve) => setTimeout(resolve, this.carChunkDelayMs));
+              res.write(chunk.subarray(offset, offset + this.carChunkBytes));
+            }
+          }
+          res.end();
           return;
         }
         case 'getRepo': {

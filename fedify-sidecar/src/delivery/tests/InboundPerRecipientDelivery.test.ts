@@ -33,16 +33,17 @@ class TestWorker extends InboundWorker {
   }
 }
 
-/** Minimal Redis stand-in: only `SET key value EX ttl NX`, which both guards use. */
+/** Minimal Redis stand-in: `SET key value EX ttl NX` and `GET`, which the guards use. */
 function makeFakeRedis() {
-  const keys = new Set<string>();
+  const values = new Map<string, string>();
   return {
-    keys,
-    set: vi.fn(async (key: string, _value: string, ..._args: unknown[]) => {
-      if (keys.has(key)) return null;
-      keys.add(key);
+    keys: values,
+    set: vi.fn(async (key: string, value: string, ..._args: unknown[]) => {
+      if (values.has(key)) return null;
+      values.set(key, value);
       return "OK";
     }),
+    get: vi.fn(async (key: string) => values.get(key) ?? null),
   };
 }
 
@@ -150,6 +151,19 @@ describe("InboundWorker: same activity delivered to several local inboxes", () =
     await worker.runEnvelope("m1", makeEnvelope(activity, "/users/alice/inbox", 0));
     // A requeued envelope (attempt > 0) comes only from this worker's own backoff path.
     await worker.runEnvelope("m2", makeEnvelope(activity, "/users/alice/inbox", 1));
+
+    expect(forwardedPaths(bridge)).toEqual(["/users/alice/inbox", "/users/alice/inbox"]);
+  });
+
+  it("forwards a delivery the queue hands out again after a crash between the claim and the forward", async () => {
+    const { worker, bridge } = makeWorker();
+    const activity = followersPost("https://remote.example/activities/crash");
+    const envelope = makeEnvelope(activity, "/users/alice/inbox", 0);
+    bridge.forwardInboundActivity.mockRejectedValueOnce(new Error("worker died"));
+
+    await worker.runEnvelope("m1", envelope).catch(() => undefined);
+    // XAUTOCLAIM redelivers the same envelope, still at attempt 0.
+    await worker.runEnvelope("m1", envelope);
 
     expect(forwardedPaths(bridge)).toEqual(["/users/alice/inbox", "/users/alice/inbox"]);
   });

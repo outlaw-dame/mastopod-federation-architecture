@@ -16,6 +16,8 @@ on:
       - '.github/workflows/tier2-tier3-integration.yml'
       - 'fedify-sidecar/scripts/tier23/**'
       - 'fedify-sidecar/src/federation/**'
+      - 'fedify-sidecar/package.json'
+      - 'fedify-sidecar/package-lock.json'
       - 'fedify-sidecar/src/delivery/**'
       - 'fedify-sidecar/src/search/**'
       - 'fedify-sidecar/src/streams/**'
