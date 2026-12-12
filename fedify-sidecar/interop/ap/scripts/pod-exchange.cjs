@@ -62,12 +62,23 @@ async function fetchActor(webId) {
   return res.json();
 }
 
-async function collectionItems(broker, collectionUri) {
-  const first = await broker.call('activitypub.collection.get', { resourceUri: collectionUri, webId: 'system' });
-  let items = asArray(first?.orderedItems || first?.items);
-  if (items.length === 0 && first?.first) {
-    const page = await broker.call('activitypub.collection.get', { resourceUri: collectionUri, page: 1, webId: 'system' });
-    items = asArray(page?.orderedItems || page?.items);
+// SemApps paginates with cursors: the collection itself only links to `first`
+// (<collection>?afterEq=<item>), and each page links to `next`.
+function cursorOf(pageUri) {
+  if (typeof pageUri !== 'string') return null;
+  const url = new URL(pageUri);
+  const afterEq = url.searchParams.get('afterEq');
+  return afterEq ? { afterEq } : null;
+}
+
+async function collectionItems(broker, collectionUri, maxPages = 20) {
+  const head = await broker.call('activitypub.collection.get', { resourceUri: collectionUri, webId: 'system' });
+  let items = asArray(head?.orderedItems || head?.items);
+  let cursor = items.length === 0 ? cursorOf(idOf(head?.first)) : null;
+  for (let page = 0; cursor && page < maxPages; page += 1) {
+    const body = await broker.call('activitypub.collection.get', { resourceUri: collectionUri, ...cursor, webId: 'system' });
+    items = items.concat(asArray(body?.orderedItems || body?.items));
+    cursor = cursorOf(idOf(body?.next));
   }
   const resolved = [];
   for (const item of items) {
@@ -101,8 +112,9 @@ async function awaitInbox(webId, remoteActorUri, marker, timeoutSeconds) {
   const deadline = Date.now() + timeoutSeconds * 1000;
   return withBroker(async broker => {
     let fromRemote = [];
+    let items = [];
     while (Date.now() < deadline) {
-      const items = await collectionItems(broker, actor.inbox);
+      items = await collectionItems(broker, actor.inbox);
       fromRemote = items.filter(item => typeof item === 'object' && remoteActors.includes(idOf(item.actor)));
       const match = fromRemote.find(item => JSON.stringify(item).includes(marker));
       if (match) {
@@ -124,6 +136,10 @@ async function awaitInbox(webId, remoteActorUri, marker, timeoutSeconds) {
       ok: false,
       inbox: actor.inbox,
       error: `no activity from ${remoteActor} containing the marker reached the Pod inbox`,
+      inboxItemCount: items.length,
+      inboxSample: items.slice(0, 5).map(item =>
+        typeof item === 'string' ? item : { id: idOf(item), type: item.type, actor: idOf(item.actor), object: idOf(item.object) }
+      ),
       fromRemote: fromRemote.slice(0, 5).map(item => ({ id: idOf(item), type: item.type, object: idOf(item.object) }))
     };
   });
