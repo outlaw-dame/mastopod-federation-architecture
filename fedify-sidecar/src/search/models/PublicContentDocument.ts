@@ -87,7 +87,8 @@ export interface PublicContentDocument {
 }
 
 export interface PublicContentBridge {
-  copies?: Array<{ protocol: 'ap' | 'at'; uri: string }>;
+  /** cid: an ATProto copy's current CID, which a repost or like of it must name. */
+  copies?: Array<{ protocol: 'ap' | 'at'; uri: string; cid?: string }>;
   standIn?: boolean;
   /** For a stand-in the bridge could not trace yet: the original's web address. */
   originalUrl?: string;

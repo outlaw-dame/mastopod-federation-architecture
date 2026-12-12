@@ -40,6 +40,14 @@ export class ReactionRemoveToApProjector implements CanonicalProjector<ActivityP
     }
 
     const target = await ctx.resolveObjectRef(intent.object);
+    if (target.onlyOnAtproto) {
+      // A Bluesky post whose author is not bridged has no ActivityPub copy to point at.
+      return {
+        kind: "error",
+        code: "AP_TARGET_ONLY_ON_ATPROTO",
+        message: "The target post exists only on ATProto; nothing is sent to ActivityPub.",
+      };
+    }
     const targetIri = toApIri(target.activityPubObjectId ?? target.canonicalUrl ?? target.atUri ?? target.canonicalObjectId);
     const activityId = buildSocialActivityId(
       actor.activityPubActorUri,
