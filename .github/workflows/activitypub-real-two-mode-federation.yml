@@ -28,7 +28,8 @@ jobs:
     timeout-minutes: 120
     env:
       FEDERATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      ACTIVITYPODS_SHA: '092dce13be030b80a955bda3f5b2c0afcc0863d3'
+      # activity-pods #600 (shared inbox); repin to master once it merges.
+      ACTIVITYPODS_SHA: '957576d8713bb37f6f8b1b26ad3c485eb9d91447'
       COMPOSE_FILE: fedify-sidecar/interop/ap/docker-compose.ap-interop.yml
       REAL_OVERLAY: fedify-sidecar/interop/ap/docker-compose.real-activitypods.yml
       MASTODON_USERNAME: interop

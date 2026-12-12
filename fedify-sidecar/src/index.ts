@@ -574,40 +574,10 @@ const config = {
   ),
 
   // AP relay subscription
-  // AP_RELAY_ACTOR_URLS: comma-separated list of relay actor URLs to follow.
-  // Each URL must use https and follow the ActivityRelay / LitePub relay
-  // protocol (actor document served at the URL, inbox URL embedded within).
-  //
-  // Common relay actor URL formats:
-  //   https://relay.example.com/actor       (ActivityRelay standard)
-  //   https://mastodon.social/relay          (Mastodon built-in relay)
-  //
-  // Pre-configured relay targets (set AP_RELAY_ACTOR_URLS to override):
-  //   https://mastodon.social/relay
-  //   https://mastodon.online/relay
-  //   https://flipboard.social/relay
-  //   https://cosocial.ca/relay
-  //   https://web.brid.gy/relay
-  //   https://sigmoid.social/relay
-  //   https://twit.social/relay
-  //   https://blacktwitter.io/relay
-  //   https://social.coop/relay
-  //   https://mstdn.games/relay
-  //   https://werd.social/relay
-  //   https://Beige.party/relay
-  //   https://glammr.us/relay
-  //   https://dmv.community/relay
-  //   https://mastodon.mit.edu/relay
-  //   https://c.im/relay
-  //   https://channel.org/relay
-  //   https://dair-community.social/relay
-  //   https://macaw.social/relay
-  //   https://ursal.zone/relay
-  //   https://geekdom.social/relay
-  //   https://blorbo.social/relay
-  //   https://sunny.garden/relay
-  // Unset or blank -> DEFAULT_RELAY_ACTOR_URLS (23 relay.fedi.buzz instance
-  // relays); "none" disables relay subscription entirely.
+  // AP_RELAY_ACTOR_URLS: comma-separated relay actor URLs to follow.
+  // Unset or blank -> DEFAULT_RELAY_ACTOR_URLS (40 relay.fedi.buzz instance
+  // feeds, listed in ApRelaySubscriptionService.ts); "none" disables relay
+  // subscription entirely. Feeds dropped from the list are unfollowed.
   apRelayActorUrls: resolveRelayActorUrls(process.env["AP_RELAY_ACTOR_URLS"]),
   // AP_RELAY_LOCAL_ACTOR_URI: the local AP actor that sends Follow activities
   // to relay servers.  Must be an actor whose private key is held by
@@ -1549,11 +1519,9 @@ async function main() {
 
     // Initialize AP relay subscription service (requires Fedify + outbox intent worker)
     let relayLocalActorPath: string | null = null;
-    if (
-      config.enableFedifyRuntimeIntegration &&
-      config.enableOutboxIntentWorker &&
-      config.apRelayActorUrls.length > 0
-    ) {
+    // Built even with no relays configured: its passes then unfollow every relay followed before
+    // the list was emptied (AP_RELAY_ACTOR_URLS=none), so those relays stop sending to us.
+    if (config.enableFedifyRuntimeIntegration && config.enableOutboxIntentWorker) {
       const relayLocalActorUri =
         config.apRelayLocalActorUri || `https://${config.domain}/users/relay`;
       // Derive the path portion (e.g. "/users/relay") for the inbound bypass.
@@ -2763,14 +2731,15 @@ async function main() {
       });
     }
 
-    // /sharedInbox is an explicit per-pod shared inbox URL that actor documents
-    // may advertise.  It normalises to "/inbox" before queuing so ActivityPods
-    // always receives the canonical shared-inbox path for recipient resolution.
-    // This route is unconditional — when Fedify is active it handles "/inbox"
-    // directly; "/sharedInbox" goes through the sidecar-native raw path whose
-    // inbound worker performs its own signature verification (fail-closed).
+    // /sharedInbox is another name for the provider's shared inbox. It is queued
+    // under its own path because the sender signed "(request-target): post
+    // /sharedInbox"; verifying it as "/inbox" would refuse every copy. The
+    // inbound worker passes it to ActivityPods as the shared inbox (/inbox),
+    // which works out which Pods it is for. This route is unconditional: when
+    // Fedify is active it handles "/inbox" directly; "/sharedInbox" goes through
+    // the sidecar-native raw path, which verifies the signature itself.
     app.post("/sharedInbox", async (request, reply) => {
-      await enqueueRawInboundRequest(request, reply, "/inbox");
+      await enqueueRawInboundRequest(request, reply, "/sharedInbox");
     });
 
     app.post("/users/:username/inbox", async (request, reply) => {

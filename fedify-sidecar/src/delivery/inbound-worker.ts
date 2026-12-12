@@ -223,7 +223,7 @@ export interface InboundWorkerConfig {
      * sharedInbox, so remote servers deliver the same activity once per local recipient inbox;
      * each of those deliveries must be forwarded. Guards without it fall back to claimIfNew.
      */
-    claimDeliveryIfNew?(activityId: string, targetPath: string): Promise<boolean>;
+    claimDeliveryIfNew?(activityId: string, targetPath: string, envelopeId?: string): Promise<boolean>;
   };
   /**
    * Optional provider-level Announce (boost) aggregator.
@@ -624,6 +624,14 @@ function collectPossibleActorUris(value: unknown, depth = 0): string[] {
   });
 }
 
+
+
+/** What became of a relay Announce: hydrated, refused (publish nothing), or left as it came (null). */
+type RelayHydrationResult =
+  | { activity: Record<string, unknown>; meta: ActivityEventMeta; suppressed?: false }
+  | { suppressed: true }
+  | null;
+const RELAY_HYDRATION_SUPPRESSED = { suppressed: true } as const;
 
 export class InboundWorker {
   private queue: RedisStreamsQueue;
@@ -1384,7 +1392,7 @@ export class InboundWorker {
         if (this.config.inboundIdempotencyGuard && envelope.attempt === 0) {
           const guard = this.config.inboundIdempotencyGuard;
           const isNew = guard.claimDeliveryIfNew
-            ? await guard.claimDeliveryIfNew(activityId, envelope.path)
+            ? await guard.claimDeliveryIfNew(activityId, envelope.path, envelope.envelopeId)
             : await guard.claimIfNew(activityId);
           if (!isNew) {
             metrics.inboundActivityPubActivities.inc({ stage: "duplicate", activity_type: activityType });
@@ -1650,10 +1658,15 @@ export class InboundWorker {
           // Relay Announce{object: URL}: publish the verified, hydrated
           // Announce instead of the content-less original (the message is
           // already acked, so a failed fetch costs nothing but this event).
-          const relayHydrated = runProviderEffects
+          // Only a relay we subscribed to may have its Announces fetched and
+          // published as relayed posts; anyone else posting to the relay
+          // inbox gets no fetch on their behalf.
+          const relayResult = runProviderEffects && this.isSubscribedRelayActor(verifiedActorUri)
             ? await this.hydrateRelayAnnounce(activity, verifiedActorUri, envelope)
             : null;
-          if ((isPublic || relayHydrated) && runProviderEffects) {
+          const relayHydrated = relayResult && !relayResult.suppressed ? relayResult : null;
+          const relaySuppressed = relayResult?.suppressed === true;
+          if (!relaySuppressed && (isPublic || relayHydrated) && runProviderEffects) {
             try {
               await this.redpanda.publishToStream2({
                 activity: relayHydrated?.activity ?? activity,
@@ -1679,7 +1692,7 @@ export class InboundWorker {
             path: envelope.path,
             activityType,
           });
-          if (this.config.apRemoteWebhookUrl && isPublic && runProviderEffects) {
+          if (this.config.apRemoteWebhookUrl && !relaySuppressed && (isPublic || relayHydrated) && runProviderEffects) {
             try {
               await request(this.config.apRemoteWebhookUrl, {
                 method: "POST",
@@ -1688,7 +1701,7 @@ export class InboundWorker {
                   "x-bridge-secret": this.config.apRemoteWebhookSecret ?? "",
                   "x-source-relay": verifiedActorUri,
                 },
-                body: JSON.stringify(activity),
+                body: JSON.stringify(relayHydrated?.activity ?? activity),
                 bodyTimeout: 5000,
                 headersTimeout: 5000,
               });
@@ -1770,11 +1783,12 @@ export class InboundWorker {
       if (await shouldRunProviderEffects()) {
         // Step 5.9: a subscribed relay actor may deliver to a shared or user
         // inbox rather than the relay actor's own; hydrate its Announces too.
-        const relayHydrated = this.isSubscribedRelayActor(verifiedActorUri)
+        const relayResult = this.isSubscribedRelayActor(verifiedActorUri)
           ? await this.hydrateRelayAnnounce(activity, verifiedActorUri, envelope)
           : null;
+        const relayHydrated = relayResult && !relayResult.suppressed ? relayResult : null;
         // Step 6: Publish public activities to Stream2 (remote actors only).
-        if (isPublic || relayHydrated) {
+        if (relayResult?.suppressed !== true && (isPublic || relayHydrated)) {
           try {
             await this.redpanda.publishToStream2({
               activity: relayHydrated?.activity ?? activity,
@@ -2017,6 +2031,28 @@ export class InboundWorker {
       return null;
     }
 
+    // An actor may only name activities on its own server: otherwise a
+    // verified actor elsewhere could claim another server's activity id first
+    // and have the real delivery dropped as a duplicate. Fedify already
+    // refuses this on its own path; the raw path now does too.
+    const activityId = typeof activity?.id === "string" ? activity.id : null;
+    if (activityId && !sameOrigin(activityId, verifiedActorUri)) {
+      metrics.inboundActivityPubActivities.inc({ stage: "rejected", activity_type: activityType });
+      await this.queue.moveToDlq(
+        "inbound",
+        envelope,
+        `Activity id ${activityId} is not on the actor's server ${verifiedActorUri}`,
+      );
+      await this.queue.ack("inbound", messageId);
+      logger.warn("Inbound activity rejected: activity id on another server than its actor", {
+        envelopeId: envelope.envelopeId,
+        verificationSource,
+        verifiedActorUri,
+        activityId,
+      });
+      return null;
+    }
+
     return verifiedActorUri;
   }
 
@@ -2205,11 +2241,12 @@ export class InboundWorker {
 
     let hydrated: { activity: Record<string, unknown>; meta: ActivityEventMeta } | null = null;
     if (activityType === "Create" && objectId) {
-      hydrated = await this.hydrateRelayAnnounce(
+      const result = await this.hydrateRelayAnnounce(
         { type: "Announce", actor: relayActorUri, object: objectId },
         relayActorUri,
         envelope,
       );
+      hydrated = result && !result.suppressed ? result : null;
     }
 
     if (hydrated) {
@@ -2430,7 +2467,7 @@ export class InboundWorker {
     activity: any,
     relayActorUri: string,
     envelope: InboundEnvelope,
-  ): Promise<{ activity: Record<string, unknown>; meta: ActivityEventMeta } | null> {
+  ): Promise<RelayHydrationResult> {
     const hydrator = this.config.relayAnnounceHydrator;
     if (!hydrator || activity?.type !== "Announce" || typeof activity?.object !== "string") return null;
 
@@ -2450,7 +2487,14 @@ export class InboundWorker {
         };
         if (outcome.status === "rejected") logger.info("Relay Announce not hydrated", details);
         else logger.debug("Relay Announce not hydrated", details);
-        return null;
+        // The post was looked at and refused (blocked author, not public, not
+        // the post it claims to be), or another relay already brought it: the
+        // raw Announce must not reach a public stream in its place. Only a
+        // failed or skipped fetch leaves the raw Announce to go through.
+        const suppress =
+          (outcome.status === "rejected" && outcome.reason !== "fetch-failed") ||
+          (outcome.status === "skipped" && outcome.reason === "duplicate");
+        return suppress ? RELAY_HYDRATION_SUPPRESSED : null;
       }
 
       const baseMeta = await this.buildPublicSearchEventMeta(outcome.object, outcome.authorUri).catch(() => undefined);
@@ -2571,8 +2615,10 @@ export class InboundWorker {
   ): Promise<{ success: boolean; permanent?: boolean; error?: string }> {
     try {
       // Determine target inbox from path
-      // Path format: /users/{username}/inbox or /{username}/inbox
-      const targetInbox = `${this.config.activityPodsUrl}${envelope.path}`;
+      // Path format: /users/{username}/inbox or /{username}/inbox, or the
+      // shared inbox (/inbox, also taken at /sharedInbox), which ActivityPods
+      // resolves to the Pods the activity is for.
+      const targetInbox = `${this.config.activityPodsUrl}${toActivityPodsInboxPath(envelope.path)}`;
       const isBenchmark = envelope.headers?.["x-sidecar-benchmark"] === "1";
 
       const response = await request(
@@ -2670,4 +2716,18 @@ export function createInboundWorker(
   }
 
   return new InboundWorker(queue, redpanda, config);
+}
+
+/** Whether two URLs share scheme, host and port. A URL that does not parse matches nothing. */
+function sameOrigin(a: string, b: string): boolean {
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
+  }
+}
+
+/** The shared inbox is taken at /inbox and /sharedInbox; ActivityPods serves it at /inbox. */
+export function toActivityPodsInboxPath(path: string): string {
+  return path === "/sharedInbox" ? "/inbox" : path;
 }
