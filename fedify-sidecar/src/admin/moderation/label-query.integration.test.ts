@@ -160,7 +160,8 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       expect(await readLabelNegationCheckpoint(redis,keys,authority)).toEqual({cursor:5,head:6});
       const field=(await redis.hkeys(keys.projection)).find(k=>k.startsWith("t:"))!;
       await redis.hdel(keys.projection,field);
-      await expect(readIndexedLabelBackfill(peer,keys,authority,0)).rejects.toThrow("STATE_CORRUPT");
+      await expect(readLabelNegationCheckpoint(peer,keys,authority)).rejects.toThrow("STATE_CORRUPT");
+      await expect(readIndexedLabelBackfill(peer,keys,authority,0,5)).rejects.toThrow("STATE_CORRUPT");
     }finally{
       await peer.quit();
       await redis.del(keys.counter,keys.index,keys.projection,...[1,2,3,4,5,6].map(keys.record),p+":label:by-subject:"+uri);
