@@ -105,7 +105,7 @@ jobs:
     env:
       FEDERATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       # activity-pods #600 (shared inbox); repin to master once it merges.
-      ACTIVITYPODS_SHA: '549d0a84fb9491b80d83fea970f82e0e68af5591'
+      ACTIVITYPODS_SHA: '957576d8713bb37f6f8b1b26ad3c485eb9d91447'
       PIXELFED_SHA: 'e33026a9e5334d2c124a7321f8b15d4329b8961f'
       PIXELFED_IMAGE: ap-pixelfed:e33026a9e5334d2c124a7321f8b15d4329b8961f
       COMPOSE_FILE: fedify-sidecar/interop/ap/docker-compose.ap-interop.yml
