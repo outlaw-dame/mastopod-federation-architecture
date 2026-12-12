@@ -1,6 +1,8 @@
 import {afterAll,beforeAll,describe,expect,it} from "vitest";
 import { Redis } from "ioredis";
-import {randomUUID} from "node:crypto";
+import {randomUUID,generateKeyPairSync} from "node:crypto";
+import {createAtLabelEmitter} from "./label-emitter.js";
+import {projectLabelNegationPage,readIndexedLabelBackfill,readLabelNegationCheckpoint} from "./label-negation-index.js";
 import {RedisModerationBridgeStore} from "./store.redis.js";
 import {queryNativeLabels} from "./label-query.js";
 const enabled=process.env["LABEL_QUERY_REDIS_INTEGRATION"]==="1";
@@ -103,6 +105,66 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       await peer.quit();
       await redis.del(...["label:seq","label:index","label:1","label:2","label:3","label:4","label:5",
         "label:by-subject:"+uri,"label:by-subject:did:plc:wrong"].map(k=>p+":"+k));
+    }
+  });
+  it("resumes a signed negation projection, fences lag and refuses missing tuples",async()=>{
+    const p=prefix+":negation",store=new RedisModerationBridgeStore(redis,{prefix:p});
+    const peer=redis.duplicate({lazyConnect:true,maxRetriesPerRequest:1,enableOfflineQueue:false});
+    const keys={counter:p+":label:seq",index:p+":label:index",projection:p+":label:negation:v1",record:(seq:number)=>p+":label:"+seq};
+    const uri="did:plc:alice",did="did:plc:labeler";
+    const {privateKey,publicKey}=generateKeyPairSync("ec",{namedCurve:"secp256k1"});
+    let tick=0;
+    const emitter=createAtLabelEmitter(store,{labelerDid:did,
+      signingKeyHex:Buffer.from(privateKey.export({format:"jwk"}).d!,"base64url").toString("hex"),
+      now:()=>new Date(Date.UTC(2026,11,12)+tick).toISOString()});
+    const authority={did,key:publicKey};
+    try{
+      await peer.connect();
+      await emitter.emit({uri,val:"spam"});tick++;
+      await emitter.emit({uri,val:"other"});tick++;
+      await emitter.negate(uri,"spam");tick++;
+      await emitter.emit({uri,val:"spam"});
+      await expect(readIndexedLabelBackfill(redis,keys,authority,0)).rejects.toThrow("NOT_CURRENT");
+      const competing=await Promise.all([projectLabelNegationPage(redis,keys,authority,0,2),projectLabelNegationPage(peer,keys,authority,0,2)]);
+      expect(competing.map(x=>x.status).sort()).toEqual(["committed","raced"]);
+      expect(competing.every(x=>x.cursor===2)).toBe(true);
+      await expect(readIndexedLabelBackfill(peer,keys,authority,0)).rejects.toThrow("NOT_CURRENT");
+      let lost=false;
+      const uncertain=new Proxy(peer,{get(target,key){
+        if(key==="eval")return async(...args:Parameters<Redis["eval"]>)=>{
+          const result=await target.eval(...args);
+          if(Array.isArray(result)&&result[0]==="committed"&&!lost){lost=true;throw Error("lost projection acknowledgement");}
+          return result;
+        };
+        const value=Reflect.get(target,key,target);
+        return typeof value==="function"?value.bind(target):value;
+      }});
+      await expect(projectLabelNegationPage(uncertain,keys,authority,2,2)).rejects.toThrow("lost projection acknowledgement");
+      expect(lost).toBe(true);
+      expect(await readLabelNegationCheckpoint(redis,keys,authority)).toEqual({cursor:4,head:4});
+      expect(await projectLabelNegationPage(peer,keys,authority,2,2)).toMatchObject({cursor:4,head:4,status:"raced"});
+      const first=await readIndexedLabelBackfill(redis,keys,authority,0,2);
+      expect(first.events.map(x=>x.seq)).toEqual([2]);expect(first.cursor).toBe(2);
+      expect((await readIndexedLabelBackfill(peer,keys,authority,2,2)).events.map(x=>x.seq)).toEqual([3,4]);
+      const otherKey=generateKeyPairSync("ec",{namedCurve:"secp256k1"}).publicKey;
+      await expect(projectLabelNegationPage(peer,keys,{did,key:otherKey},4)).rejects.toThrow("GENERATION");
+      tick++;
+      await emitter.negate(uri,"other");
+      await expect(readIndexedLabelBackfill(redis,keys,authority,0)).rejects.toThrow("NOT_CURRENT");
+      expect(await projectLabelNegationPage(peer,keys,authority,4)).toMatchObject({cursor:5,head:5});
+      expect((await readIndexedLabelBackfill(redis,keys,authority,0)).events.map(x=>x.seq)).toEqual([3,4,5]);
+      // A signed-only migration must refuse unsigned legacy data before
+      // advancing the checkpoint, never treat it as a non-negating label.
+      await store.addAtLabel({uri,src:did,val:"legacy",cts:new Date(Date.UTC(2026,11,12)+tick).toISOString()});
+      await expect(projectLabelNegationPage(peer,keys,authority,5)).rejects.toThrow();
+      expect(await readLabelNegationCheckpoint(redis,keys,authority)).toEqual({cursor:5,head:6});
+      const field=(await redis.hkeys(keys.projection)).find(k=>k.startsWith("t:"))!;
+      await redis.hdel(keys.projection,field);
+      await expect(readLabelNegationCheckpoint(peer,keys,authority)).rejects.toThrow("STATE_CORRUPT");
+      await expect(readIndexedLabelBackfill(peer,keys,authority,0,5)).rejects.toThrow("STATE_CORRUPT");
+    }finally{
+      await peer.quit();
+      await redis.del(keys.counter,keys.index,keys.projection,...[1,2,3,4,5,6].map(keys.record),p+":label:by-subject:"+uri);
     }
   });
   it("filters multiple patterns and source across pages and refuses a missing indexed row",async()=>{

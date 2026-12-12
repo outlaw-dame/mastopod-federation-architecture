@@ -261,3 +261,16 @@ export async function secureActivityPubRequest(
     maxRedirections: 0,
   });
 }
+
+/** Strict public HTTPS profile for fresh identity authority reads. No
+ * development/interop private address exceptions, redirect or HTTP fallback.
+ * The caller owns the total deadline (including DNS and response body).
+ */
+export async function securePublicHttpsRequest(
+  value:string|URL,options:UrlRequestOptions,signal:AbortSignal
+):Promise<Dispatcher.ResponseData>{
+  signal.throwIfAborted();
+  const target=await validateActivityPubTarget(value);
+  signal.throwIfAborted(); // Never start a network request after late DNS.
+  return request(target.url,{...options,signal,dispatcher:getPinnedDispatcher(target),maxRedirections:0});
+}

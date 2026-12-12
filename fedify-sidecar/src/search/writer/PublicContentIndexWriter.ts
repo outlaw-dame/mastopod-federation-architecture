@@ -94,7 +94,9 @@ export class PublicContentIndexWriter {
     // original's own content replaces the copy's, and the copy stays linked.
     if (existingDoc?.bridge?.standIn && !existingDoc.isDeleted) {
       const doc = replacingStandIn(this.buildDocument(event, targetDocId, null), event);
-      doc.bridge = withoutStandIn(existingDoc.bridge);
+      const origin = withIncomingCounts(ZERO_COUNTS, event.engagement);
+      doc.bridge = { ...withoutStandIn(existingDoc.bridge), originEngagement: origin };
+      doc.engagement = withCopyCounts(origin, doc.bridge);
       await this.osClient.upsert(targetDocId, doc);
       await this.publishAliases(event, targetDocId);
       return;
@@ -112,9 +114,22 @@ export class PublicContentIndexWriter {
     if (existingDoc && sameObject && !existingDoc.isDeleted && sameContent(existingDoc, event)) {
       // A replay of what is already indexed: only heal the aliases, and take
       // any newer counts its origin states.
-      const engagement = changedEngagement(existingDoc.engagement, event.engagement);
-      if (engagement) {
-        await this.osClient.upsert(targetDocId, { engagement, indexedAt: new Date().toISOString() });
+      if (hasCopies(existingDoc)) {
+        // Bridged: the origin's new counts plus what each copy collected.
+        const origin = withIncomingCounts(originCountsOf(existingDoc), event.engagement);
+        const engagement = withCopyCounts(origin, existingDoc.bridge);
+        if (!sameCounts(origin, originCountsOf(existingDoc)) || !sameCounts(engagement, existingDoc.engagement)) {
+          await this.osClient.upsert(targetDocId, {
+            engagement,
+            bridge: { ...existingDoc.bridge, originEngagement: origin },
+            indexedAt: new Date().toISOString(),
+          });
+        }
+      } else {
+        const engagement = changedEngagement(existingDoc.engagement, event.engagement);
+        if (engagement) {
+          await this.osClient.upsert(targetDocId, { engagement, indexedAt: new Date().toISOString() });
+        }
       }
       await this.publishAliases(event, targetDocId);
       return;
@@ -132,6 +147,12 @@ export class PublicContentIndexWriter {
     }
 
     const doc = this.buildDocument(event, targetDocId, existingDoc, sameObject);
+    if (existingDoc && hasCopies(existingDoc)) {
+      // The stored engagement holds the copies' counts too: rebuild it from the origin's.
+      const origin = withIncomingCounts(originCountsOf(existingDoc), event.engagement);
+      doc.bridge = { ...existingDoc.bridge, originEngagement: origin };
+      doc.engagement = withCopyCounts(origin, doc.bridge);
+    }
     await this.osClient.upsert(targetDocId, doc);
     await this.publishAliases(event, targetDocId);
   }
@@ -273,6 +294,14 @@ export class PublicContentIndexWriter {
         if (params.likeDelta != null) ctx._source.engagement.likeCount += params.likeDelta;
         if (params.repostDelta != null) ctx._source.engagement.repostCount += params.repostDelta;
         if (params.replyDelta != null) ctx._source.engagement.replyCount += params.replyDelta;
+        // A bridged post's engagement is the origin's counts plus its copies': a delta is the
+        // origin's, so its own part moves too, or the next delivery would rebuild without it.
+        if (ctx._source.bridge != null && ctx._source.bridge.originEngagement != null) {
+          def origin = ctx._source.bridge.originEngagement;
+          if (params.likeDelta != null) origin.likeCount = (origin.likeCount == null ? 0 : origin.likeCount) + params.likeDelta;
+          if (params.repostDelta != null) origin.repostCount = (origin.repostCount == null ? 0 : origin.repostCount) + params.repostDelta;
+          if (params.replyDelta != null) origin.replyCount = (origin.replyCount == null ? 0 : origin.replyCount) + params.replyDelta;
+        }
         ctx._source.indexedAt = params.indexedAt;
       `;
 
@@ -311,8 +340,10 @@ export class PublicContentIndexWriter {
           if (event.deleteMode === 'hard') await this.osClient.delete(resolvedId);
           else await this.osClient.upsert(resolvedId, { isDeleted: true, indexedAt: new Date().toISOString() });
         } else {
+          const bridge = { ...holder.bridge, copies: remaining, originEngagement: originCountsOf(holder) };
           await this.osClient.upsert(resolvedId, {
-            bridge: { ...holder.bridge, copies: remaining },
+            bridge,
+            engagement: withCopyCounts(bridge.originEngagement, bridge),
             indexedAt: new Date().toISOString(),
           });
         }
@@ -353,10 +384,11 @@ export class PublicContentIndexWriter {
    * document, or stands in for the original until that arrives.
    */
   private async onBridgedCopy(event: SearchPublicUpsertV1, claim: BridgedCopyClaim): Promise<void> {
-    const copy = {
+    const copy: CopyEntry = {
       protocol: claim.copy.protocol,
       uri: claim.copy.uri,
       ...(claim.copy.protocol === 'at' && event.at?.cid ? { cid: event.at.cid } : {}),
+      ...countFields(event.engagement),
     };
     let originalDocId = originalDocIdOf(claim);
     if (!originalDocId && !claim.verified && this.bridged.locator) {
@@ -399,13 +431,16 @@ export class PublicContentIndexWriter {
     }
 
     if (existing && !existing.bridge?.standIn) {
-      // The original is indexed: only remember the copy.
-      const copies = addCopy(existing.bridge?.copies, copy);
-      if (copies !== (existing.bridge?.copies ?? [])) {
-        await this.osClient.upsert(targetDocId, {
-          bridge: { ...existing.bridge, copies },
-          indexedAt: new Date().toISOString(),
-        });
+      // The original is indexed: remember the copy and add what it collected to the counts.
+      const origin = originCountsOf(existing);
+      const bridge = { ...existing.bridge, copies: addCopy(existing.bridge?.copies, copy), originEngagement: origin };
+      const engagement = withCopyCounts(origin, bridge);
+      if (
+        JSON.stringify(bridge.copies) !== JSON.stringify(existing.bridge?.copies ?? []) ||
+        !sameCounts(engagement, existing.engagement) ||
+        !existing.bridge?.originEngagement
+      ) {
+        await this.osClient.upsert(targetDocId, { bridge, engagement, indexedAt: new Date().toISOString() });
       }
       await this.publishCopyAlias(copy, targetDocId);
       return;
@@ -427,7 +462,13 @@ export class PublicContentIndexWriter {
     } else {
       doc.author = { ...event.author };
     }
-    doc.bridge = { ...existing?.bridge, standIn: true, copies: addCopy(existing?.bridge?.copies, copy) };
+    doc.bridge = {
+      ...existing?.bridge,
+      standIn: true,
+      copies: addCopy(existing?.bridge?.copies, copy),
+      originEngagement: ZERO_COUNTS,
+    };
+    doc.engagement = withCopyCounts(ZERO_COUNTS, doc.bridge);
     await this.osClient.upsert(targetDocId, doc);
     await this.publishCopyAlias(copy, targetDocId);
     if (!existing) this.bridged.onStandIn?.(claim, targetDocId);
@@ -632,15 +673,76 @@ function sameContent(existing: PublicContentDocument, event: SearchPublicUpsertV
     (!event.media || (existing.hasMedia === event.media.hasMedia && existing.mediaCount === event.media.mediaCount));
 }
 
-type CopyEntry = { protocol: 'ap' | 'at'; uri: string; cid?: string };
+type CopyEntry = NonNullable<NonNullable<PublicContentDocument['bridge']>['copies']>[number];
+type Counts = { likeCount: number; repostCount: number; replyCount: number };
+
+const ZERO_COUNTS: Counts = { likeCount: 0, repostCount: 0, replyCount: 0 };
 
 function addCopy(copies: CopyEntry[] | undefined, copy: CopyEntry): CopyEntry[] {
   const list = copies ?? [];
   const index = list.findIndex((existing) => existing.uri === copy.uri);
   if (index === -1) return [...list, copy];
-  // An edited copy has a new CID; a repost must name the current one.
-  if (copy.cid && list[index]!.cid !== copy.cid) return list.map((entry, i) => (i === index ? copy : entry));
-  return list;
+  // An edited copy has a new CID, which a repost must name; newer counts replace older ones. A
+  // delivery that states no counts keeps the last ones read.
+  const merged: CopyEntry = { ...list[index]!, ...copy };
+  return JSON.stringify(merged) === JSON.stringify(list[index]) ? list : list.map((entry, i) => (i === index ? merged : entry));
+}
+
+function count(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+}
+
+/** The counts a delivery states, as fields of a copy entry (absent when it states none). */
+function countFields(engagement: SearchPublicUpsertV1['engagement']): Partial<Counts> {
+  if (!engagement) return {};
+  return {
+    ...(engagement.likeCount !== undefined ? { likeCount: count(engagement.likeCount) } : {}),
+    ...(engagement.repostCount !== undefined ? { repostCount: count(engagement.repostCount) } : {}),
+    ...(engagement.replyCount !== undefined ? { replyCount: count(engagement.replyCount) } : {}),
+  };
+}
+
+function hasCopies(doc: PublicContentDocument): boolean {
+  return (doc.bridge?.copies?.length ?? 0) > 0 || !!doc.bridge?.originEngagement;
+}
+
+/**
+ * The origin server's own counts for a document. Until a copy's counts were first added, the
+ * document's engagement is the origin's.
+ */
+function originCountsOf(doc: PublicContentDocument): Counts {
+  const source = doc.bridge?.originEngagement ?? doc.engagement;
+  return {
+    likeCount: count(source?.likeCount),
+    repostCount: count(source?.repostCount),
+    replyCount: count(source?.replyCount),
+  };
+}
+
+function withIncomingCounts(base: Counts, incoming: SearchPublicUpsertV1['engagement']): Counts {
+  return { ...base, ...countFields(incoming) };
+}
+
+/**
+ * Shown counts: the origin's, plus the likes and reposts each copy collected from people on the
+ * other network, whom the origin never hears of. Replies are posts of their own and keep the
+ * origin's count, except while a copy stands in and the origin is not read yet.
+ */
+function withCopyCounts(origin: Counts, bridge: PublicContentDocument['bridge'] | undefined): Counts {
+  const copies = bridge?.copies ?? [];
+  return {
+    likeCount: origin.likeCount + copies.reduce((sum, copy) => sum + count(copy.likeCount), 0),
+    repostCount: origin.repostCount + copies.reduce((sum, copy) => sum + count(copy.repostCount), 0),
+    replyCount: bridge?.standIn
+      ? Math.max(origin.replyCount, ...copies.map((copy) => count(copy.replyCount)))
+      : origin.replyCount,
+  };
+}
+
+function sameCounts(a: Partial<Counts> | undefined, b: Partial<Counts> | undefined): boolean {
+  return count(a?.likeCount) === count(b?.likeCount) &&
+    count(a?.repostCount) === count(b?.repostCount) &&
+    count(a?.replyCount) === count(b?.replyCount);
 }
 
 function withoutStandIn(bridge: PublicContentDocument['bridge']): PublicContentDocument['bridge'] {

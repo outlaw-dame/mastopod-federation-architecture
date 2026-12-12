@@ -333,6 +333,99 @@ describe('indexing bridged copies', () => {
   });
 });
 
+describe('counts of a bridged post: the origin plus what each copy collected', () => {
+  const daveOriginal = (engagement: { likeCount?: number; repostCount?: number; replyCount?: number }): SearchPublicUpsertV1 => ({
+    upsertKind: 'full',
+    stableDocId: `ap:${DAVE_POST}`,
+    protocolSource: 'ap',
+    sourceKind: 'remote',
+    ap: { objectUri: DAVE_POST },
+    author: { apUri: DAVE },
+    content: { text: 'native', createdAt: '2026-12-12T18:00:00Z' },
+    engagement,
+    indexedAt: '2026-12-12T18:00:00Z',
+  });
+  const daveCopy = (engagement: { likeCount?: number; repostCount?: number; replyCount?: number }) => ({
+    commit: atCreate(DAVE_BRIDGED_DID, DAVE_COPY, {
+      $type: 'app.bsky.feed.post',
+      text: 'copy',
+      createdAt: '2026-12-12T18:00:00Z',
+      bridgyOriginalUrl: DAVE_POST_URL,
+    }),
+    engagement,
+  });
+
+  function setup() {
+    const store = new InMemoryOpenSearchClient();
+    const aliases = new InMemorySearchDocAliasCache();
+    const writer = new PublicContentIndexWriter(store, aliases, new DefaultSearchDedupService(aliases), {
+      locator: { locate: async () => ({ docId: `ap:${DAVE_POST}` }) },
+    });
+    const at = new AtSearchProjector(new Resolver(), new Direct(writer));
+    const deliverCopy = (engagement: Parameters<typeof daveCopy>[0]) => {
+      const { commit } = daveCopy(engagement);
+      return at.onAtCommitEvent(commit, 'remote', { engagement });
+    };
+    const doc = () => store.getAll().find((d) => d.stableDocId === `ap:${DAVE_POST}`)!;
+    return { store, writer, deliverCopy, doc };
+  }
+
+  it('adds the likes and reposts the copy collected to the origin\'s, and keeps the origin\'s replies', async () => {
+    const { writer, deliverCopy, doc } = setup();
+    await writer.onUpsert(daveOriginal({ likeCount: 5, repostCount: 1, replyCount: 2 }));
+    await deliverCopy({ likeCount: 3, repostCount: 2, replyCount: 7 });
+    expect(doc().engagement).toEqual({ likeCount: 8, repostCount: 3, replyCount: 2 });
+    expect(doc().bridge?.originEngagement).toEqual({ likeCount: 5, repostCount: 1, replyCount: 2 });
+
+    // The origin's newer counts and the copy's newer counts each replace their own part.
+    await writer.onUpsert(daveOriginal({ likeCount: 6, repostCount: 1, replyCount: 2 }));
+    expect(doc().engagement).toEqual({ likeCount: 9, repostCount: 3, replyCount: 2 });
+    await deliverCopy({ likeCount: 4, repostCount: 2 });
+    expect(doc().engagement).toEqual({ likeCount: 10, repostCount: 3, replyCount: 2 });
+    // The same copy again adds nothing twice.
+    await deliverCopy({ likeCount: 4, repostCount: 2 });
+    expect(doc().engagement).toEqual({ likeCount: 10, repostCount: 3, replyCount: 2 });
+
+    // The copy deleted: back to the origin's own counts.
+    await writer.onDelete({ stableDocId: `at:${DAVE_COPY}`, reason: 'at_delete', deleteMode: 'soft', deletedAt: 'x' });
+    expect(doc().engagement).toEqual({ likeCount: 6, repostCount: 1, replyCount: 2 });
+  });
+
+  it('keeps an engagement delta through the next delivery that states no counts', async () => {
+    const { writer, deliverCopy, doc } = setup();
+    await writer.onUpsert(daveOriginal({ likeCount: 5, repostCount: 1, replyCount: 2 }));
+    await deliverCopy({ likeCount: 3, repostCount: 2 });
+    await writer.onPartialUpdate({
+      stableDocId: `ap:${DAVE_POST}`,
+      updateKind: 'engagement_delta',
+      deltas: { likeCount: 1 },
+      indexedAt: '2026-12-12T18:01:00Z',
+    });
+    expect(doc().engagement).toMatchObject({ likeCount: 9 });
+    const { engagement: _none, ...countFree } = daveOriginal({});
+    await writer.onUpsert(countFree);
+    expect(doc().engagement).toEqual({ likeCount: 9, repostCount: 3, replyCount: 2 });
+  });
+
+  it('a copy that stands in shows its own counts, and the origin adds its own when it arrives', async () => {
+    const { writer, deliverCopy, doc } = setup();
+    await deliverCopy({ likeCount: 3, repostCount: 2, replyCount: 7 });
+    expect(doc()).toMatchObject({ bridge: { standIn: true }, engagement: { likeCount: 3, repostCount: 2, replyCount: 7 } });
+
+    await writer.onUpsert(daveOriginal({ likeCount: 5, repostCount: 1, replyCount: 2 }));
+    expect(doc()).toMatchObject({ text: 'native', bridge: { standIn: false } });
+    expect(doc().engagement).toEqual({ likeCount: 8, repostCount: 3, replyCount: 2 });
+  });
+
+  it('leaves the counts of a post without copies as the origin states them', async () => {
+    const { writer, doc } = setup();
+    await writer.onUpsert(daveOriginal({ likeCount: 5, repostCount: 1, replyCount: 2 }));
+    await writer.onUpsert(daveOriginal({ likeCount: 7 }));
+    expect(doc().engagement).toEqual({ likeCount: 7, repostCount: 1, replyCount: 2 });
+    expect(doc().bridge).toBeUndefined();
+  });
+});
+
 describe('tracing an ATProto copy to its fediverse original', () => {
   const claim = {
     bridge: 'bridgy' as const,
