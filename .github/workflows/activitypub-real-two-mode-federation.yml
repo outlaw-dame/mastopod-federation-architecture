@@ -29,7 +29,7 @@ jobs:
     env:
       FEDERATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       # activity-pods #600 (shared inbox); repin to master once it merges.
-      ACTIVITYPODS_SHA: '35d1208f009f85c279dfedcf13e130d85018c0b1'
+      ACTIVITYPODS_SHA: 'fc1ab419adf7ee90fe49b992e3a4f05206d42ca6'
       COMPOSE_FILE: fedify-sidecar/interop/ap/docker-compose.ap-interop.yml
       REAL_OVERLAY: fedify-sidecar/interop/ap/docker-compose.real-activitypods.yml
       MASTODON_USERNAME: interop
