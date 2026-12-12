@@ -41,7 +41,7 @@ local fence=redis.call('GET',KEYS[5])
 local expected=ARGV[5]
 -- Once armed, legacy writers in this code version cannot append, and a
 -- stale/closed generation cannot commit. Check on every CAS and readback.
-if (expected=='' and fence) or (expected~='' and fence~='active:'+expected) then
+if (expected=='' and fence) or (expected~='' and fence~='active:'..expected) then
   return redis.error_reply('LABEL_PUBLICATION_GENERATION_FENCE')
 end
 local record=redis.call('GET',KEYS[4])
