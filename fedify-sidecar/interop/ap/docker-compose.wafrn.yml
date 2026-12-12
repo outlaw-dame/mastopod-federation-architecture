@@ -7,6 +7,16 @@
 # WebFinger and /fediverse/*. bootstrap-wafrn-account.sh writes
 # runtime/wafrn.env (secrets, and every Redis host variable the pinned image
 # reads, pointed at wafrn-redis).
+#
+# WAFRN 2026.12 sends every federation fetch through utils/ssrfUtils.ts
+# (safeAxios / safeFetch with @atproto-labs/fetch-node's unicastLookup), which
+# refuses any address that ipaddr.js doesn't class as public unicast, with no
+# setting to allow one. Without a public address WAFRN can never fetch a Pod's
+# key, and answers every signed delivery with 429 Retry-After. So WAFRN and its
+# database and Redis sit alone on an internal network in 11.0.0.0/27 (public
+# unicast to ipaddr.js; internal, so nothing on it is routed anywhere), and the
+# proof router joins that network too (docker-compose.wafrn-router.yml),
+# answering there for activitypods.test and wafrn.test, as for WriteFreely.
 services:
   wafrn-db:
     image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
@@ -23,7 +33,7 @@ services:
     volumes:
       - ap_interop_wafrn_db:/var/lib/postgresql/data
     networks:
-      - ap-interop
+      - ap-wafrn-public
 
   wafrn-redis:
     image: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
@@ -33,7 +43,7 @@ services:
       timeout: 5s
       retries: 20
     networks:
-      - ap-interop
+      - ap-wafrn-public
 
   wafrn-backend:
     # main is WAFRN's release channel (Codeberg has no version tags); this digest is release 2026.12.01.
@@ -58,7 +68,14 @@ services:
       retries: 90
       start_period: 30s
     networks:
-      - ap-interop
+      - ap-wafrn-public
+
+networks:
+  ap-wafrn-public:
+    internal: true
+    ipam:
+      config:
+        - subnet: 11.0.0.0/27
 
 volumes:
   ap_interop_wafrn_db:

@@ -1,0 +1,11 @@
+# Used with docker-compose.real-activitypods.yml and docker-compose.wafrn.yml
+# when the proof router starts for the WAFRN lane: the router joins WAFRN's own
+# network (see docker-compose.wafrn.yml) and answers there for the two hosts
+# WAFRN federates with.
+services:
+  ap-proof-router:
+    networks:
+      ap-wafrn-public:
+        aliases:
+          - activitypods.test
+          - wafrn.test

@@ -117,6 +117,7 @@ jobs:
       PEERTUBE_OVERLAY: fedify-sidecar/interop/ap/docker-compose.peertube.yml
       WRITEFREELY_OVERLAY: fedify-sidecar/interop/ap/docker-compose.writefreely.yml
       WRITEFREELY_ROUTER_OVERLAY: fedify-sidecar/interop/ap/docker-compose.writefreely-router.yml
+      WAFRN_ROUTER_OVERLAY: fedify-sidecar/interop/ap/docker-compose.wafrn-router.yml
       WAFRN_OVERLAY: fedify-sidecar/interop/ap/docker-compose.wafrn.yml
       TARGET: ${{ matrix.target }}
       TARGET_HOST: ${{ matrix.target_host }}
@@ -363,6 +364,10 @@ jobs:
             # WriteFreely only federates with non-private addresses: the router
             # also joins WriteFreely's own network (docker-compose.writefreely.yml).
             router_overlays+=(-f "${WRITEFREELY_OVERLAY}" -f "${WRITEFREELY_ROUTER_OVERLAY}")
+          elif [[ "${TARGET}" == wafrn ]]; then
+            # WAFRN only fetches from public unicast addresses: same arrangement
+            # on WAFRN's own network (docker-compose.wafrn.yml).
+            router_overlays+=(-f "${WAFRN_OVERLAY}" -f "${WAFRN_ROUTER_OVERLAY}")
           fi
           docker compose "${router_overlays[@]}" --profile real-activitypods up -d ap-proof-router
           AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_REAL_OVERLAY="${REAL_OVERLAY}" \

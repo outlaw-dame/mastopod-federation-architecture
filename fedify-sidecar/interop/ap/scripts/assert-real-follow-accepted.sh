@@ -165,7 +165,7 @@ wafrn_diagnostics() {
       "printf 'wait=%s active=%s failed=%s completed=%s' \$(redis-cli LLEN bull:${queue}:wait) \$(redis-cli LLEN bull:${queue}:active) \$(redis-cli ZCARD bull:${queue}:failed) \$(redis-cli ZCARD bull:${queue}:completed)" 2>/dev/null || printf 'unknown')
     printf 'bullmq queue=%s %s\n' "${queue}" "${counts}" >&2
   done
-  # The same request WAFRN's actor fetch makes (axios, Accept application/activity+json), from inside its container.
+  # A plain fetch of the Pod actor from inside WAFRN's container, without its SSRF guard.
   compose exec -T -w /app/packages/backend -e AP_INTEROP_ACTOR_URI="${ACTOR_URI}" wafrn-backend node --input-type=module -e '
     const { default: axios } = await import("axios");
     try {
@@ -176,7 +176,8 @@ wafrn_diagnostics() {
       console.error("actor fetch failed:", e.code || "", e.message, e.response?.status || "");
     }
   ' >&2 || echo "WAFRN in-container actor fetch unavailable" >&2
-  # WAFRN's own signed actor fetch, the step that fills its key cache, run once with its result shown.
+  # WAFRN's own signed actor fetch (through its SSRF guard), the step that fills its
+  # key cache, run once with its result shown.
   compose exec -T -w /app/packages/backend -e AP_INTEROP_ACTOR_URI="${ACTOR_URI}" wafrn-backend /bin/sh -c '
     pick() { find /app/packages/backend -name "$1" -not -path "*/node_modules/*" 2>/dev/null | grep "$2" | head -n 1 | sed "s/\.ts\$/.js/"; }
     models=$(pick index.ts /models/)
@@ -196,10 +197,6 @@ try {
 }
 process.exit(0)
 TS
-    # WAFRN 2026.12 sends its fetches through utils/ssrfUtils.ts (safeAxios).
-    for f in utils/ssrfUtils.ts environment.ts; do
-      echo "== ${f}"; [ "${f}" = environment.ts ] && grep -n -i -E "ssrf|private|allow|ignore|block" "${f}" || cat "${f}"
-    done
     timeout 90 /app/node_modules/.bin/tsx ap-interop-signed-fetch.ts 2>&1 | tail -n 40
     rm -f /app/packages/backend/ap-interop-signed-fetch.ts
   ' >&2 || echo "WAFRN signed actor fetch diagnostic unavailable" >&2
