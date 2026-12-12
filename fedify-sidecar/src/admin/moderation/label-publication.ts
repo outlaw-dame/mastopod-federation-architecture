@@ -24,6 +24,11 @@ if not valid(KEYS[1],'string') or not valid(KEYS[2],'zset')
   return redis.error_reply('LABEL_PUBLICATION_KEY_TYPE')
 end
 local current=redis.call('GET',KEYS[1]) or '0'
+if (current~='0' and not string.match(current,'^[1-9]%d*$'))
+  or not tonumber(current) or tonumber(current)>9007199254740991
+  or redis.call('ZCARD',KEYS[2])~=tonumber(current) then
+  return redis.error_reply('LABEL_PUBLICATION_SEQUENCE_INDEX_MISMATCH')
+end
 local record=redis.call('GET',KEYS[4])
 local member=ARGV[2]
 local score=tonumber(ARGV[3])

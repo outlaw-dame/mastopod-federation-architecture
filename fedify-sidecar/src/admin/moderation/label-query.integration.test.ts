@@ -48,10 +48,30 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       expect(await redis.get(p+":label:seq")).toBe("4");
       expect(await redis.exists(p+":label:5")).toBe(0);
       expect(await redis.zcard(p+":label:index")).toBe(4);
+      // Simulate a lost response only AFTER a real authoritative commit.
+      let lost=false;
+      const uncertain=new Proxy(peer,{get(target,key){
+        if(key==="eval")return async (...args: Parameters<Redis["eval"]>)=>{
+          const result=await target.eval(...args);
+          if(!lost&&args.at(-1)==="append"){lost=true;throw Error("lost committed response");}
+          return result;
+        };
+        const value=Reflect.get(target,key,target);
+        return typeof value==="function"?value.bind(target):value;
+      }});
+      await new RedisModerationBridgeStore(uncertain,{prefix:p}).addAtLabel({...older,val:"lost-response"});
+      expect(lost).toBe(true);
+      expect(await redis.get(p+":label:seq")).toBe("5");
+      expect((await one.readAtLabelEvents(4,1)).events[0]?.label.val).toBe("lost-response");
+      // Missing counter cannot cause a fresh sequence to overwrite history.
+      await redis.del(p+":label:seq");
+      await expect(two.addAtLabel(newer)).rejects.toThrow("reconciliation");
+      expect(await redis.exists(p+":label:seq")).toBe(0);
+      await redis.set(p+":label:seq","5");
       // A historic missing record is never treated as an empty successful page.
       await redis.del(p+":label:2");
       await expect(one.readAtLabelEvents(0,4)).rejects.toThrow("gap");
-      await expect(one.readAtLabelEvents(5,1)).rejects.toThrow("ahead");
+      await expect(one.readAtLabelEvents(6,1)).rejects.toThrow("ahead");
     }finally{
       await peer.quit();
       await redis.del(...["label:seq","label:index","label:1","label:2","label:3","label:4","label:5",
