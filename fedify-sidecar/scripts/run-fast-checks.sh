@@ -37,6 +37,7 @@ npm exec -- vitest run \
   src/delivery/tests/RelayAnnounceHydrationInbound.test.ts \
   src/signing/signing-client-relay-authority.test.ts \
   src/signing/SidecarLocalSigningService.test.ts \
+  src/utils/releaseUndiciBody.test.ts \
   src/delivery/tests/RemoteSharedInboxCacheRetired.test.ts \
   src/delivery/tests/InboundPerRecipientDelivery.test.ts \
   src/delivery/tests/ProviderInboxEventInbound.test.ts \

@@ -37,6 +37,7 @@ import {
   FollowersSyncActivityPodsClient,
   type LocalActorFollowerRecord,
 } from "./FollowersSyncActivityPodsClient.js";
+import { releaseUndiciBody } from "../../utils/releaseUndiciBody.js";
 
 const DEFAULT_MAX_REMOTE_COLLECTION_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_REMOTE_COLLECTION_ITEMS = 10_000;
@@ -436,7 +437,7 @@ export class FollowersSyncService {
       });
 
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
-        resp.body.destroy();
+        releaseUndiciBody(resp.body);
         logger.warn("[fep8fcf] fetchRemotePartialCollection: non-OK response", {
           url,
           status: resp.statusCode,
