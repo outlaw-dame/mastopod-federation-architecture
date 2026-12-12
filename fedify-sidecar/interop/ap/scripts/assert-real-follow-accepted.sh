@@ -176,22 +176,23 @@ wafrn_diagnostics() {
       console.error("actor fetch failed:", e.code || "", e.message, e.response?.status || "");
     }
   ' >&2 || echo "WAFRN in-container actor fetch unavailable" >&2
+  # WAFRN's source as the pinned image ships it, kept with the run's evidence for reading.
+  evidence="${GITHUB_WORKSPACE:-.}/${EVIDENCE_DIR:-.}"
+  if [ -d "${evidence}" ] && [ ! -f "${evidence}/wafrn-backend-src.tgz" ]; then
+    compose exec -T wafrn-backend tar -C /app/packages -czf - --exclude=node_modules backend \
+      > "${evidence}/wafrn-backend-src.tgz" 2>/dev/null || echo "WAFRN source export unavailable" >&2
+  fi
   # WAFRN's own signed actor fetch, the step that fills its key cache, run once with its result shown.
-  compose exec -T -e AP_INTEROP_ACTOR_URI="${ACTOR_URI}" wafrn-backend /bin/sh -c '
-    root=$(dirname "$(find / -xdev -name getPetitionSigned.ts -not -path "*/node_modules/*" 2>/dev/null | head -n 1)")
-    root=${root%/utils/activitypub}
-    echo "WAFRN backend root: ${root:-not found}"
-    [ -n "${root}" ] || exit 0
-    cd "${root}"
-    for f in utils/activitypub/getPetitionSigned.ts utils/queueProcessors/getRemoteActorIdProcessor.ts; do
-      echo "== ${f}"; sed -n "1,120p" "${f}"
-    done
-    tsx=$(find "${root}" / -xdev -path "*/node_modules/.bin/tsx" 2>/dev/null | head -n 1)
-    echo "tsx: ${tsx:-not found}"
-    cat > "${root}/ap-interop-signed-fetch.ts" <<"TS"
-import { User } from "./models/index.js"
-import { completeEnvironment } from "./utils/backendOptions.js"
-import { getPetitionSigned } from "./utils/activitypub/getPetitionSigned.js"
+  compose exec -T -w /app/packages/backend -e AP_INTEROP_ACTOR_URI="${ACTOR_URI}" wafrn-backend /bin/sh -c '
+    pick() { find /app/packages/backend -name "$1" -not -path "*/node_modules/*" 2>/dev/null | grep "$2" | head -n 1 | sed "s/\.ts\$/.js/"; }
+    models=$(pick index.ts /models/)
+    options=$(pick backendOptions.ts /)
+    petition=$(pick getPetitionSigned.ts /)
+    echo "modules: models=${models} options=${options} petition=${petition}"
+    cat > /app/packages/backend/ap-interop-signed-fetch.ts <<TS
+import { User } from "${models}"
+import { completeEnvironment } from "${options}"
+import { getPetitionSigned } from "${petition}"
 const admin = await User.findOne({ where: { url: completeEnvironment.adminUser } })
 try {
   const result = await getPetitionSigned(admin, process.env.AP_INTEROP_ACTOR_URI as string)
@@ -201,8 +202,8 @@ try {
 }
 process.exit(0)
 TS
-    [ -n "${tsx}" ] && timeout 90 "${tsx}" ap-interop-signed-fetch.ts 2>&1 | tail -n 40
-    rm -f "${root}/ap-interop-signed-fetch.ts"
+    timeout 90 /app/node_modules/.bin/tsx ap-interop-signed-fetch.ts 2>&1 | tail -n 40
+    rm -f /app/packages/backend/ap-interop-signed-fetch.ts
   ' >&2 || echo "WAFRN signed actor fetch diagnostic unavailable" >&2
 }
 
