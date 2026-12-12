@@ -1,3 +1,4 @@
+import { MANUAL_RESOLVE_COMMIT_POLICY } from "../../streams/kafka-commit-policy.js";
 import { Kafka, logLevel, type Consumer, type EachBatchPayload } from "kafkajs";
 import type { AtCommitV1 } from "../../at-adapter/events/AtRepoEvents.js";
 import type { ActivityPubBridgeIngressEvent, ActivityPubBridgeMetadata } from "../events/ActivityPubBridgeEvents.js";
@@ -33,6 +34,8 @@ export interface ProtocolBridgeConsumerLike {
   subscribe(subscription: { topic: string; fromBeginning?: boolean }): Promise<void>;
   run(config: {
     autoCommit?: boolean;
+    autoCommitInterval?: number | null;
+    autoCommitThreshold?: number | null;
     eachBatchAutoResolve?: boolean;
     eachBatch(payload: EachBatchPayload): Promise<void>;
   }): Promise<void>;
@@ -87,6 +90,7 @@ export class ProtocolBridgeRuntime {
   private started = false;
   private readonly consumerFactory: (groupId: string) => ProtocolBridgeConsumerLike;
   private readonly outboxIntentDeduper: OutboxIntentDeduper;
+  private readonly inFlightApIntents = new Map<string, Promise<void>>();
 
   public constructor(private readonly options: ProtocolBridgeRuntimeOptions) {
     this.logger = options.logger ?? NOOP_LOGGER;
@@ -204,15 +208,6 @@ export class ProtocolBridgeRuntime {
     if (!parsed) {
       return;
     }
-    if (parsed.outboxIntentId) {
-      const claimed = await this.outboxIntentDeduper.claim(parsed.outboxIntentId);
-      if (!claimed) {
-        this.logger.info("Protocol bridge skipped duplicate local outbox intent replay", {
-          outboxIntentId: parsed.outboxIntentId,
-        });
-        return;
-      }
-    }
     if (
       parsed.bridge?.provenance.originProtocol === "atproto" &&
       parsed.bridge.provenance.projectionMode === "mirrored"
@@ -220,7 +215,33 @@ export class ProtocolBridgeRuntime {
       return;
     }
 
-    await this.options.apToAtWorker.process(parsed.activity, this.options.translationContext);
+    const worker = this.options.apToAtWorker;
+    const intentId = parsed.outboxIntentId;
+    if (!intentId) {
+      await worker.process(parsed.activity, this.options.translationContext);
+      return;
+    }
+
+    // Share the actual pending work, including its rejection, rather than
+    // declaring it complete before projection. Never evict in-flight work.
+    const existing = this.inFlightApIntents.get(intentId);
+    if (existing) return existing;
+    if (this.inFlightApIntents.size >= 64 || intentId.length > 1984) {
+      // Oversized identifiers bypass the optional local optimization; the
+      // downstream canonical projection ledger remains the durable authority.
+      if (intentId.length > 1984) {
+        await worker.process(parsed.activity, this.options.translationContext);
+        return;
+      }
+      throw new Error("Protocol bridge in-flight intent capacity reached");
+    }
+    const work = (async () => {
+      if (await this.outboxIntentDeduper.has(intentId)) return;
+      await worker.process(parsed.activity, this.options.translationContext);
+      await this.outboxIntentDeduper.claim(intentId);
+    })().finally(() => this.inFlightApIntents.delete(intentId));
+    this.inFlightApIntents.set(intentId, work);
+    return work;
   }
 
   public async handleAtCommitEvent(event: unknown): Promise<void> {
@@ -265,6 +286,14 @@ export class ProtocolBridgeRuntime {
     if (!ingress?.commit) {
       return;
     }
+    // standard.site records taken from repos nobody here follows, and posts
+    // read from their authors' PDSes to complete a conversation, are for
+    // search and thread views only; bridging them would deliver strangers'
+    // posts to followers who never asked for them.
+    const admission = event && typeof event === "object" ? (event as Record<string, unknown>)["admission"] : undefined;
+    if (admission === "standard_site" || admission === "thread_backfill") {
+      return;
+    }
 
     await this.options.atToApWorker.process(
       {
@@ -305,7 +334,7 @@ export class ProtocolBridgeRuntime {
     await consumer.connect();
     await consumer.subscribe({ topic });
     await consumer.run({
-      autoCommit: false,
+      ...MANUAL_RESOLVE_COMMIT_POLICY,
       eachBatchAutoResolve: false,
       eachBatch: async (payload) => {
         await this.processBatch(payload, handler, topic);

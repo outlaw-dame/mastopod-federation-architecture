@@ -1,4 +1,16 @@
+import { fetch as undiciFetch } from "undici";
 import { sanitizeJsonObject } from "../../utils/safe-json.js";
+import { parsePublicHttpUrl, publicDispatcher } from "../../utils/safeHttp.js";
+
+/**
+ * DID documents, handles and repo heads are fetched from addresses that a
+ * firehose frame names (a did:web host, a PDS endpoint). Without an injected
+ * fetch, requests go only to public addresses: the name is checked before
+ * each request, every resolved address is checked when the socket connects,
+ * and redirects are followed by hand so each hop is checked too.
+ * ALLOW_PRIVATE_PREVIEW_FETCHES=1 lifts this for local development.
+ */
+const MAX_REDIRECTS = 3;
 
 export interface AtIngressHttpClientOptions {
   fetchImpl?: typeof fetch;
@@ -52,12 +64,14 @@ export class AtIngressHttpError extends Error {
 
 export class AtIngressHttpClient {
   private readonly fetchImpl: typeof fetch;
+  private readonly publicOnly: boolean;
   private readonly timeoutMs: number;
   private readonly maxAttempts: number;
   private readonly baseBackoffMs: number;
   private readonly maxBackoffMs: number;
 
   public constructor(options: AtIngressHttpClientOptions = {}) {
+    this.publicOnly = options.fetchImpl === undefined;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.timeoutMs = clampInteger(options.timeoutMs ?? 8_000, 1_000, 30_000);
     this.maxAttempts = clampInteger(options.maxAttempts ?? 3, 1, 6);
@@ -115,14 +129,16 @@ export class AtIngressHttpClient {
       const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
 
       try {
-        const response = await this.fetchImpl(url, {
-          method: "GET",
-          headers: {
-            accept,
-          },
-          redirect: "follow",
-          signal: controller.signal,
-        });
+        const response = this.publicOnly
+          ? await this.fetchPublic(url, accept, controller.signal)
+          : await this.fetchImpl(url, {
+            method: "GET",
+            headers: {
+              accept,
+            },
+            redirect: "follow",
+            signal: controller.signal,
+          });
 
         if (!response.ok) {
           const retryable = isRetryableStatus(response.status);
@@ -152,6 +168,36 @@ export class AtIngressHttpClient {
     }
 
     throw lastError ?? new AtIngressHttpError("HTTP request failed");
+  }
+
+  private async fetchPublic(url: string, accept: string, signal: AbortSignal): Promise<Response> {
+    const privateAllowed = process.env["ALLOW_PRIVATE_PREVIEW_FETCHES"] === "1";
+    let current = url;
+    for (let hop = 0; ; hop += 1) {
+      if (!parsePublicHttpUrl(current)) {
+        throw new AtIngressHttpError(`Refused a non-public address: ${redactUrl(current)}`, {
+          retryable: false,
+          code: "BLOCKED_ADDRESS",
+        });
+      }
+      const response = await undiciFetch(current, {
+        method: "GET",
+        headers: { accept },
+        redirect: "manual",
+        signal,
+        ...(privateAllowed ? {} : { dispatcher: publicDispatcher() }),
+      }) as unknown as Response;
+      const location = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null;
+      if (!location) return response;
+      await response.body?.cancel().catch(() => undefined);
+      if (hop >= MAX_REDIRECTS) {
+        throw new AtIngressHttpError(`Too many redirects while requesting ${redactUrl(url)}`, {
+          retryable: false,
+          code: "TOO_MANY_REDIRECTS",
+        });
+      }
+      current = new URL(location, current).toString();
+    }
   }
 }
 
@@ -215,6 +261,12 @@ function normalizeHttpError(error: unknown, url: string): AtIngressHttpError {
 
   if (error instanceof Error) {
     const causeCode = (error.cause as { code?: string } | null)?.code ?? "";
+    if (causeCode === "ESSRFBLOCKED") {
+      return new AtIngressHttpError(
+        `Refused a non-public address while requesting ${redactUrl(url)}`,
+        { retryable: false, code: "BLOCKED_ADDRESS", cause: error },
+      );
+    }
     if (
       causeCode.startsWith("ERR_TLS") ||
       causeCode.startsWith("ERR_SSL") ||

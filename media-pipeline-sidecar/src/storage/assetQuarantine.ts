@@ -60,11 +60,11 @@ export async function publicObjectKeys(asset: CanonicalAsset): Promise<string[]>
   for (const manifest of asset.variants.streaming ?? []) {
     const key = objectKeyFromCanonicalMediaUrl(manifest.url);
     if (!key || key.startsWith('private/')) continue;
-    // Segments sit under the protocol's base (`<sha>/hls/...`), next to the manifest.
-    const marker = `/${manifest.protocol}/`;
-    const at = key.indexOf(marker);
-    if (at <= 0) continue;
-    for (const segment of await listFilebaseKeys(key.slice(0, at + marker.length - 1), MAX_OBJECTS)) keys.add(segment);
+    // Segments sit under a protocol folder (`<sha>/dash/...`), next to the
+    // manifest; HLS shares DASH's segments and folder.
+    const match = /\/(hls|dash)\//.exec(key);
+    if (!match || match.index <= 0) continue;
+    for (const segment of await listFilebaseKeys(key.slice(0, match.index + match[0].length - 1), MAX_OBJECTS)) keys.add(segment);
   }
   return [...keys].slice(0, MAX_OBJECTS);
 }

@@ -90,6 +90,47 @@ describe("ProductionAtCommitVerifier", () => {
     });
   });
 
+  it("verifies an interaction-only commit without storing a head for the remote repo", async () => {
+    const signer = createDidSigner();
+    const repoRegistry = new InMemoryAtprotoRepoRegistry();
+    const verifier = new ProductionAtCommitVerifier({
+      identityResolver: createIdentityResolver(DID, signer.publicJwk),
+      repoRegistry,
+    });
+
+    const path = `app.bsky.feed.like/${TID.nextStr()}`;
+    const recordBlock = await createDagCborBlock({
+      $type: "app.bsky.feed.like",
+      subject: { uri: "at://did:plc:localaliceaaaaaaaaaaaaaa/app.bsky.feed.post/3k", cid: "bafy" },
+      createdAt: "2026-04-03T12:00:00.000Z",
+    });
+    const rootBlock = await createMstRoot([{ key: path, value: recordBlock.cid }]);
+    const rev = TID.nextStr();
+    const commitBlock = await createSignedCommitBlock({
+      signer: signer.privateKey,
+      did: DID,
+      rev,
+      data: rootBlock.cid,
+      prev: null,
+    });
+
+    const result = await verifier.verifyCommit({
+      repo: DID,
+      rev,
+      since: null,
+      commit: commitBlock.cid,
+      prevData: null,
+      tooBig: false,
+      blocks: await encodeCar(commitBlock.cid, [commitBlock, rootBlock, recordBlock]),
+      ops: [{ action: "create", path, cid: recordBlock.cid }],
+    }, { persistHead: false });
+
+    expect(result).toMatchObject({ isValid: true });
+    expect(result.requiresSync).toBeFalsy();
+    expect(result.ops).toHaveLength(1);
+    expect(await repoRegistry.getRepoState(DID)).toBeNull();
+  });
+
   it("rejects commits whose signature does not match the DID signing key", async () => {
     const expectedSigner = createDidSigner();
     const actualSigner = createDidSigner();
@@ -137,6 +178,41 @@ describe("ProductionAtCommitVerifier", () => {
     }
     expect(result.failureReason).toBe("signature_invalid");
     expect(result.reason).toMatch(/signature did not verify/i);
+  });
+
+  it("refetches the DID document once when a cached key fails, then accepts a rotated key", async () => {
+    const oldSigner = createDidSigner();
+    const newSigner = createDidSigner();
+    let rotated = false;
+    const resolver = {
+      resolveIdentity: vi.fn(async () => ({
+        success: true,
+        didDocument: buildDidDocument(DID, rotated ? newSigner.publicJwk : oldSigner.publicJwk),
+      })),
+      invalidate: vi.fn(async () => { rotated = true; }),
+    };
+    const verifier = new ProductionAtCommitVerifier({ identityResolver: resolver, repoRegistry: new InMemoryAtprotoRepoRegistry() });
+    const commitSignedBy = async (signer: ReturnType<typeof createDidSigner>) => {
+      const path = `app.bsky.feed.post/${TID.nextStr()}`;
+      const recordBlock = await createDagCborBlock({ $type: "app.bsky.feed.post", text: "after rotation", createdAt: "2026-12-05T12:00:00.000Z" });
+      const rootBlock = await createMstRoot([{ key: path, value: recordBlock.cid }]);
+      const rev = TID.nextStr();
+      const commitBlock = await createSignedCommitBlock({ signer: signer.privateKey, did: DID, rev, data: rootBlock.cid, prev: null });
+      return {
+        repo: DID, rev, since: null, commit: commitBlock.cid, prevData: null, tooBig: false,
+        blocks: await encodeCar(commitBlock.cid, [commitBlock, rootBlock, recordBlock]),
+        ops: [{ action: "create", path, cid: recordBlock.cid }],
+      };
+    };
+
+    const result = await verifier.verifyCommit(await commitSignedBy(newSigner), { persistHead: false });
+    expect(result.isValid).toBe(true);
+    expect(resolver.invalidate).toHaveBeenCalledTimes(1);
+
+    // A second bad signature within the minute does not force another refetch.
+    const forged = await verifier.verifyCommit(await commitSignedBy(createDidSigner()), { persistHead: false });
+    expect(forged.isValid).toBe(false);
+    expect(resolver.invalidate).toHaveBeenCalledTimes(1);
   });
 
   it("rejects advertised ops that cannot be proven from the commit CAR slice", async () => {

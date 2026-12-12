@@ -48,20 +48,35 @@ npm exec -- vitest run \
   src/protocol-bridge/tests/BridgeMediaDescriptorDurability.test.ts \
   src/feed/tests/FeedMediaLinker.test.ts \
   src/utils/tests/safeHttp.test.ts \
+  src/utils/tests/OutboxIntentDeduper.test.ts \
+  src/protocol-bridge/tests/ProtocolBridgeRuntime.test.ts \
+  src/protocol-bridge/tests/ProtocolBridgeArticleLinkPreview.test.ts \
+  src/protocol-bridge/tests/ProtocolBridgeArticleUpdateRoundTrip.test.ts \
+  src/at-adapter/blocks/tests/AtRemoteBlockChecker.test.ts \
+  src/at-adapter/identity/AtPlcIdentityXrpc.test.ts \
   src/utils/tests/textSanitize.test.ts \
   src/protocol-bridge/tests/OpenGraphSecurity.test.ts \
+  src/protocol-bridge/tests/ProtocolBridgeQuoteSafeBrowsingFlow.test.ts \
+  src/safety/linkSafety.test.ts \
+  src/safety/LinkSafetyRoutes.test.ts \
   src/protocol-bridge/tests/OpenGraphAuthorAttribution.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeNoteLinkPreview.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeCardImagePins.test.ts \
   src/admin/moderation/media-takedowns.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeAltTextParity.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeQuoteParity.test.ts \
+  src/protocol-bridge/tests/GifPresentation.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeVideoParity.test.ts \
   src/at-adapter/oauth/OAuthRefreshTokenStore.scalability.test.ts \
   src/atproto/repo/AtprotoRepoRegistry.scalability.test.ts \
   src/atproto/repo/AtprotoRepoRegistry.collection-index.test.ts \
   src/atproto/repo/AtprotoRepoRegistry.exec-errors.test.ts \
   src/at-adapter/repo/AtprotoRepositoryReadiness.test.ts \
+  src/at-adapter/repo/tests/PodRepoClient.test.ts \
+  src/at-adapter/xrpc/tests/RepoXrpcRealRepo.test.ts \
+  src/at-adapter/tests/Phase7Regression.test.ts \
+  src/at-adapter/tests/AtFirehosePublisher.test.ts \
+  src/protocol-bridge/tests/RealRepoProtocolParity.test.ts \
   src/protocol-bridge/identity/ObservedAtIdentityStore.scalability.test.ts \
   src/protocol-bridge/notifications/tests/CanonicalNotificationConsumerReliability.test.ts \
   src/protocol-bridge/notifications/tests/CanonicalNotificationConsumerHttpGate.test.ts \
@@ -96,7 +111,8 @@ npm exec -- vitest run \
   src/core-domain/identity/RedisIdentityBindingRepository.test.ts \
   src/interop/ap/FixtureMetadata.test.ts \
   src/interop/ap/FixtureBoundaryRunner.test.ts \
-  src/interop/ap/FixtureCorpus.test.ts
+  src/interop/ap/FixtureCorpus.test.ts \
+  src/search/tests/PublicContentMapping.test.ts
 
 # Exercise account route CAS, delegated signup, SAI bootstrap and recovery in
 # the protected fast lane instead of typechecking them without executing tests.

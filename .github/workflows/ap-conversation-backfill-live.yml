@@ -1,0 +1,92 @@
+name: AP Conversation Backfill Live
+
+# A real thread on real servers (Mastodon, with a reply from Akkoma and one
+# from an account the sidecar blocks). Only the last reply is delivered to
+# the sidecar; the proof checks that the sidecar brings in the rest of the
+# conversation, each post read from its own server, leaves out the blocked
+# account's post and still brings in the reply under it.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/ap-conversation-backfill-live.yml'
+      - 'fedify-sidecar/Dockerfile.interop'
+      - 'fedify-sidecar/interop/ap/**'
+      - 'fedify-sidecar/src/federation/conversation-backfill/**'
+      - 'fedify-sidecar/src/remote-fetch/**'
+      - 'fedify-sidecar/src/delivery/inbound-worker.ts'
+      - 'fedify-sidecar/src/interop/ap/ApConversationBackfillProof.ts'
+      - 'fedify-sidecar/src/interop/ap/conversationBackfillEvidence.ts'
+      - 'fedify-sidecar/src/index.ts'
+
+concurrency:
+  group: ap-conversation-backfill-live-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  live-backfill:
+    name: Mastodon + Akkoma thread backfilled by the sidecar
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      COMPOSE_DOCKER_CLI_BUILD: '1'
+      DOCKER_BUILDKIT: '1'
+      AP_BACKFILL_MARKER: backfill-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run the live conversation backfill proof
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/ap-backfill-logs
+          sh fedify-sidecar/interop/ap/scripts/run-conversation-backfill-proof.sh 2>&1 | tee /tmp/ap-backfill-logs/proof.log
+
+      - name: Summarize
+        if: always()
+        shell: bash
+        run: |
+          result=fedify-sidecar/interop/ap/runtime/conversation-backfill-result.json
+          if [[ -f "${result}" ]]; then
+            {
+              echo '### Live conversation backfill'
+              echo
+              jq -r '"- ok: \(.ok)", "- Stream2 events for this thread: \(.eventsSeen)", "- metrics: \(.metrics | tojson)", "- delivered reply seen: \(.delivered.seen)", "- blocked post published: \(.blockedPublished)"' "${result}"
+              echo
+              echo '| post | read from | route | likes |'
+              echo '|---|---|---|---|'
+              jq -r '.backfilled[] | "| \(.role) | \(.authorUri) | \(.route) | \(.counts.likeCount // "n/a") |"' "${result}"
+              jq -r '.failures[]? | "- failure: \(.)"' "${result}"
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      - name: Collect logs
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p /tmp/ap-backfill-logs
+          cp fedify-sidecar/interop/ap/runtime/conversation-*.json fedify-sidecar/interop/ap/runtime/conversation-*.log /tmp/ap-backfill-logs/ 2>/dev/null || true
+          files=(-f fedify-sidecar/interop/ap/docker-compose.ap-interop.yml -f fedify-sidecar/interop/ap/docker-compose.conversation-backfill.yml)
+          docker compose "${files[@]}" --profile mastodon --profile akkoma ps > /tmp/ap-backfill-logs/compose-ps.txt 2>&1 || true
+          for service in fedify-sidecar mastodon-web-app mastodon-sidekiq akkoma-app ap-proxy mock-activitypods; do
+            docker compose "${files[@]}" --profile mastodon --profile akkoma logs --no-color "${service}" > "/tmp/ap-backfill-logs/${service}.log" 2>&1 || true
+          done
+          grep -E 'onversation backfill|backfill' /tmp/ap-backfill-logs/fedify-sidecar.log | tail -n 200 || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ap-conversation-backfill-live-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/ap-backfill-logs

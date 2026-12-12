@@ -16,11 +16,13 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import sharp from 'sharp';
-import { makeFixtures, probeTags, type MediaFixtures } from './fixtures.ts';
+import { countVideoFrames, makeFixtures, probeTags, type MediaFixtures } from './fixtures.ts';
 import { SECRETS, startPipeline, waitFor, type PipelineHarness } from './harness.ts';
 import { alignedExpiry, signPrivateMediaUrl } from '../../src/storage/mediaSigning.ts';
 import { remoteSourceId } from '../../src/remote/remoteMediaCache.ts';
 import { INDEX_RETRY_KEY, redisIndexRetryStore } from '../../src/indexing/deferredIndexing.ts';
+import { decodeAssetRecord } from '../../src/storage/assetRecordCodec.ts';
+import { commandOptions } from 'redis';
 
 interface Asset {
   assetId: string;
@@ -73,9 +75,9 @@ async function uploadFromPod(name: string, file: Buffer, contentType: string, vi
 async function findAsset(sourceUrl: string): Promise<Asset | null> {
   const ids = await pipeline.redis.sMembers('media:assets:ids');
   for (const id of ids) {
-    const raw = await pipeline.redis.get(`media:assets:${id}`);
+    const raw = await pipeline.redis.get(commandOptions({ returnBuffers: true }), `media:assets:${id}`);
     if (!raw) continue;
-    const asset = JSON.parse(raw) as Asset;
+    const asset = decodeAssetRecord(raw) as Asset;
     if (asset.sourceUrls?.includes(sourceUrl)) return asset;
   }
   return null;
@@ -182,13 +184,30 @@ describe('local uploads', { timeout: 300_000 }, () => {
     assert.ok(pipeline.state.bulkRequests.some((body) => body.includes(photo.sha256)));
   });
 
-  it('keeps animation in animated GIFs', async () => {
+  it('publishes an animated GIF as a silent looping video, every frame kept', async () => {
     const { sourceUrl, traceId } = await uploadFromPod('anim.gif', media.animatedGif, 'image/gif', 'public');
-    const asset = await assetOrFailure(sourceUrl, traceId);
+    const asset = await assetOrFailure(sourceUrl, traceId, 180_000);
     const input = await sharp(media.animatedGif, { animated: true }).metadata();
     assert.ok((input.pages ?? 1) > 1, 'fixture must be animated');
+    assert.equal(asset.mimeType, 'video/mp4');
+    assert.equal(asset.presentation, 'gif');
+    assert.equal(asset.canonicalUrl, `${pipeline.baseUrl}/media/${asset.sha256}.mp4`);
+    assert.ok(asset.variants.thumbnail, 'poster thumbnail');
+    assert.equal(asset.variants.streaming?.length ?? 0, 0, 'no HLS or DASH for a GIF');
+    const original = await writeTemp('anim-original.mp4', await bytes(asset.canonicalUrl));
+    const probed = await probeTags(original);
+    assert.deepEqual(probed.streams.map((stream) => stream.codec_type), ['video'], 'no audio track');
+    assert.equal(await countVideoFrames(original), input.pages, 'every frame survives');
+  });
+
+  it('keeps a GIF with transparency as animated WebP', async () => {
+    const { sourceUrl, traceId } = await uploadFromPod('sticker.gif', media.transparentGif, 'image/gif', 'public');
+    const asset = await assetOrFailure(sourceUrl, traceId);
+    assert.equal(asset.mimeType, 'image/webp');
+    assert.equal(asset.presentation, undefined);
     const output = await sharp(await bytes(asset.canonicalUrl), { animated: true }).metadata();
-    assert.equal(output.pages, input.pages, 'every frame must survive re-encoding');
+    assert.equal(output.pages, 6, 'every frame must survive re-encoding');
+    assert.equal(output.hasAlpha, true, 'transparency kept');
   });
 
   it('transcodes video, keeps the audio and strips location and title tags', async () => {
@@ -350,7 +369,7 @@ describe('remote media proxy and cache', { timeout: 300_000 }, () => {
     const ids = await pipeline.redis.sMembers('media:assets:ids');
     const local = [];
     for (const id of ids) {
-      const value = JSON.parse((await pipeline.redis.get(`media:assets:${id}`))!) as Asset;
+      const value = decodeAssetRecord((await pipeline.redis.get(commandOptions({ returnBuffers: true }), `media:assets:${id}`))!) as Asset;
       if (!value.ownerId.startsWith('remote:')) local.push(value);
     }
     assert.ok(local.length > 0);

@@ -245,6 +245,21 @@ describe("RemoteFetchService hardening", () => {
     expect((await service().svc.fetch({ url: `${base}/hundred` })).ok).toBe(true);
   });
 
+  it("with screenAuthors off, reads a blocked account's post (its caller screens it), but still never contacts a blocked domain", async () => {
+    routes.set("/notes/by-mallory-2", json({ id: `${base}/notes/by-mallory-2`, type: "Note", attributedTo: `${base}/users/mallory`, replies: `${base}/notes/by-mallory-2/replies` }));
+    const suspended = `${base}/users/mallory`;
+    const subjectPolicy = async ({ actorUri }: { actorUri: string }) => (actorUri === suspended ? "reject" as const : "accept" as const);
+    const { svc } = service({ subjectPolicy, screenAuthors: false });
+    const read = await svc.fetch({ url: `${base}/notes/by-mallory-2` });
+    expect(read).toMatchObject({ ok: true, body: { replies: `${base}/notes/by-mallory-2/replies` } });
+    // A rule on the URL itself, and a blocked domain, still refuse before any request.
+    expect(await svc.fetch({ url: suspended })).toEqual({ ok: false, status: 403, reason: "policy" });
+    const before = requests.length;
+    const { svc: blockedDomain } = service({ screenAuthors: false, isDomainBlocked: async () => true });
+    expect(await blockedDomain.fetch({ url: `${base}/notes/by-mallory-2` })).toEqual({ ok: false, status: 403, reason: "domain-blocked" });
+    expect(requests.length).toBe(before);
+  });
+
   it("leaves blocked accounts' posts out of a collection page, and keeps the rest", async () => {
     const suspended = `${base}/users/mallory`;
     const { svc } = service({

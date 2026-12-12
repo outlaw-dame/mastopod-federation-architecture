@@ -366,11 +366,17 @@ test('labels indexed fresh after an outage are never replaced by the older defer
 
 test('the indexer sends versions and treats a refused older write as done, other refusals as failures', async () => {
   const bodies: string[] = [];
+  const templates: string[] = [];
   let reply: unknown = { errors: false, items: [] };
   const server = createServer((request, response) => {
     let body = '';
     request.on('data', (chunk) => { body += chunk; });
     request.on('end', () => {
+      if (request.method === 'PUT' && request.url === '/_index_template/media-assets') {
+        templates.push(body);
+        response.writeHead(200, { 'content-type': 'application/json' }).end('{"acknowledged":true}');
+        return;
+      }
       bodies.push(body);
       response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(reply));
     });
@@ -385,6 +391,14 @@ test('the indexer sends versions and treats a refused older write as done, other
       { _index: 'media-assets', _id: 'a', version: 42, version_type: 'external_gte' },
       { _index: 'media-assets', _id: 'b' }
     ]);
+
+    // Exact field types, put once before the first write.
+    assert.equal(templates.length, 1);
+    const template = JSON.parse(templates[0]!) as { index_patterns: string[]; template: { mappings: { properties: Record<string, { type: string }> } } };
+    assert.deepEqual(template.index_patterns, ['media-assets']);
+    const indexed = JSON.parse(bodies[0]!.trim().split('\n')[1]!) as Record<string, unknown>;
+    for (const field of Object.keys(indexed)) assert.ok(template.template.mappings.properties[field], `${field} has a type`);
+    assert.equal(template.template.mappings.properties.mimeType?.type, 'keyword');
 
     reply = { errors: true, items: [{ index: { _id: 'a', status: 409, error: { reason: 'version conflict' } } }] };
     await indexMediaAssets([{ asset: asset('a'), signals: [], version: 1 }]);

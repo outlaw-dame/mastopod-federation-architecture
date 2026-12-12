@@ -259,16 +259,10 @@ async function waitForServerReady(config: SmokeConfig): Promise<void> {
 const AT_URI_RE = /^at:\/\/did:[a-z]+:[a-zA-Z0-9._:%-]{1,512}\/[a-zA-Z0-9.]+\/[a-zA-Z0-9._~:@!$&'()*+,;=%-]+$/;
 
 /**
- * CIDv1 base32 (bafy...) or base58btc (z...).
- *
- * Minimum length is intentionally short (10 chars after the prefix) to accept
- * the current mock CID format used by DefaultAtCommitPersistenceService
- * ("bafyreimockrecordcid" + timestamp ≈ 33 chars total).
- *
- * Once DefaultAtCommitPersistenceService generates real DAG-CBOR CIDs, tighten
- * to {50,} for bafy and {44,} for z to enforce full CIDv1 format.
+ * CIDv1 base32 (bafy...) or base58btc (z...), full length: records are real
+ * DAG-CBOR blocks committed by the Pod repository shard.
  */
-const CID_RE = /^(bafy[a-zA-Z0-9]{10,}|z[a-km-zA-HJ-NP-Z1-9]{10,})$/;
+const CID_RE = /^(bafy[a-z2-7]{50,}|z[a-km-zA-HJ-NP-Z1-9]{44,})$/;
 
 function assertUri(
   value: unknown,

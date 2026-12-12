@@ -66,21 +66,38 @@ export const PublicContentMapping = {
         },
       },
 
+      // Searched only. A `text.raw` keyword copy used to sit here: no code read
+      // it, it made the index ~29% bigger (measured, 300k posts), and its
+      // 32766-character limit let through CJK posts over Lucene's 32766-byte
+      // term limit, which OpenSearch then refused.
       text: {
         type: 'text',
         analyzer: 'content_text_analyzer',
-        fields: {
-          raw: {
-            type: 'keyword',
-            ignore_above: 32766,
-          },
-        },
       },
       textRaw: {
         type: 'keyword',
         index: false,
         doc_values: false,
       },
+
+      // Long-form documents (standard.site): kind, headline, standfirst and
+      // the public address of the page. Posts leave these out.
+      contentKind: { type: 'keyword' },
+      title: {
+        type: 'text',
+        analyzer: 'content_text_analyzer',
+      },
+      summary: {
+        type: 'text',
+        analyzer: 'content_text_analyzer',
+      },
+      url: {
+        type: 'keyword',
+        index: false,
+        doc_values: false,
+      },
+      // Lets a publication's opt-out or deletion remove its documents.
+      publicationUri: { type: 'keyword' },
 
       createdAt: {
         type: 'date',
@@ -97,6 +114,9 @@ export const PublicContentMapping = {
 
       langs: { type: 'keyword' },
       tags: { type: 'keyword' },
+      // Written for ATProto posts; without it the strict mapping refused
+      // every post with an emoji.
+      emojis: { type: 'keyword' },
 
       replyToStableId: { type: 'keyword' },
       quoteOfStableId: { type: 'keyword' },

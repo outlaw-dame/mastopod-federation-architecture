@@ -40,7 +40,27 @@ export interface OutboxIntentWorkerConfig {
    * to the recipient's personal inbox.
    */
   sharedInboxCache?: RemoteSharedInboxCache;
+  /**
+   * Inboxes of ActivityPub relays that accepted our relay Follow. Public
+   * local posts (and their Update/Delete) are also delivered there, the way
+   * Mastodon and Pleroma publish to relays, so relays can re-share them.
+   */
+  relayTargetProvider?: RelayTargetProvider;
+  /**
+   * Fewest distinct recipients behind a shared inbox before it is used
+   * (default 2). 1 sends to any advertised shared inbox, the old behaviour
+   * (escape hatch: OUTBOUND_SHARED_INBOX_MIN_RECIPIENTS=1).
+   */
+  sharedInboxMinRecipients?: number;
 }
+
+export interface RelayTargetProvider {
+  getAcceptedRelayTargets(): Promise<Array<{ inboxUrl: string; deliveryUrl: string; targetDomain: string }>>;
+  isLocalRelayActor?(actorUri: string): boolean;
+}
+
+/** Activity types a relay re-shares (or needs, to retract what it shared). */
+const RELAYABLE_ACTIVITY_TYPES = new Set(["Create", "Announce", "Update", "Delete"]);
 
 class OutboxIntentProcessingError extends Error {
   constructor(
@@ -121,6 +141,7 @@ export class OutboxIntentWorker {
   }
 
   protected async processIntent(messageId: string, intent: OutboxIntent): Promise<void> {
+    // `intent` is reassigned below once accepted relay inboxes are added.
     this.activeJobs++;
     let parkingAlreadyFutureIntent = false;
 
@@ -154,6 +175,7 @@ export class OutboxIntentWorker {
       }
 
       const activity = this.parseIntentActivity(intent);
+      intent = await this.withRelayTargets(intent, activity);
 
       // Stream1 is the provider-wide observation log for committed local public
       // ActivityPub activity. Its publication is therefore independent of
@@ -195,9 +217,19 @@ export class OutboxIntentWorker {
       // remote actor again here merely to discover a shared inbox. This keeps
       // shared-inbox use optional: supplied exact endpoint when known, personal
       // inbox fallback when absent.
+      // A shared inbox is used only when it saves requests (two or more
+      // recipients behind it); a one-to-one activity such as a Follow goes
+      // to the recipient's own inbox, as Mastodon sends it. The webhook
+      // boundary decides that with the whole recipient set and keeps one
+      // target per shared inbox, so a target's recorded deliveryUrl is kept
+      // here; the threshold applies only to targets that carry none.
       const normalizedTargets = normalizeAndDedupeOutboundTargets(
         intent.targets,
-        { maxTargetsPerRequest: Math.max(intent.targets.length, 1) },
+        {
+          maxTargetsPerRequest: Math.max(intent.targets.length, 1),
+          sharedInboxMinRecipients: this.config.sharedInboxMinRecipients ?? 2,
+          honorDecidedDeliveryUrl: true,
+        },
       );
       if (normalizedTargets.targets.length === 0) {
         throw new OutboxIntentProcessingError(
@@ -428,6 +460,46 @@ export class OutboxIntentWorker {
     });
   }
 
+  /**
+   * Add accepted relay inboxes to a federation-public local activity.
+   * Only "public" (not unlisted) posts that allow discovery are relayed; a
+   * relay failure never blocks delivery to real recipients.
+   */
+  private async withRelayTargets(
+    intent: OutboxIntent,
+    activity: Record<string, unknown>,
+  ): Promise<OutboxIntent> {
+    const provider = this.config.relayTargetProvider;
+    if (!provider) return intent;
+    const activityType = typeof activity["type"] === "string" ? activity["type"] : "";
+    if (!RELAYABLE_ACTIVITY_TYPES.has(activityType)) return intent;
+    const isPublic =
+      intent.meta?.visibility === "public" ||
+      (intent.meta?.visibility === undefined && intent.meta?.isPublicActivity === true);
+    if (!isPublic) return intent;
+    if (intent.meta?.isPublicIndexable === false) return intent;
+    if (provider.isLocalRelayActor?.(intent.actorUri)) return intent;
+
+    let relayTargets: Awaited<ReturnType<RelayTargetProvider["getAcceptedRelayTargets"]>>;
+    try {
+      relayTargets = await provider.getAcceptedRelayTargets();
+    } catch (error) {
+      logger.warn("Relay targets unavailable; delivering without relays", {
+        intentId: intent.intentId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return intent;
+    }
+    if (relayTargets.length === 0) return intent;
+    const known = new Set(intent.targets.map((t) => t.deliveryUrl ?? t.inboxUrl));
+    const added = relayTargets
+      .filter((t) => !known.has(t.deliveryUrl))
+      .map((t) => ({ inboxUrl: t.inboxUrl, deliveryUrl: t.deliveryUrl, targetDomain: t.targetDomain }));
+    if (added.length === 0) return intent;
+    metrics.queueMessagesProcessed.inc({ topic: "outbox_intent_relay_targets", status: "added" });
+    return { ...intent, targets: [...intent.targets, ...added] };
+  }
+
   private buildOutboundJobs(
     intent: OutboxIntent,
     activity: Record<string, unknown>,
@@ -507,8 +579,14 @@ export function createOutboxIntentWorker(
     concurrency: parseInt(process.env["OUTBOX_INTENT_CONCURRENCY"] || "8", 10),
     outboundJobMaxAttempts: parseInt(process.env["OUTBOUND_MAX_ATTEMPTS"] || "10", 10),
     delayScheduler: createRedisOutboxIntentDelaySchedulerFromEnv(),
+    sharedInboxMinRecipients: parseSharedInboxMinRecipients(process.env["OUTBOUND_SHARED_INBOX_MIN_RECIPIENTS"]),
     ...overrides,
   };
 
   return new OutboxIntentWorker(queue, redpanda, config);
+}
+/** OUTBOUND_SHARED_INBOX_MIN_RECIPIENTS: a whole number from 1; default 2. */
+export function parseSharedInboxMinRecipients(raw: string | undefined): number {
+  const value = Number.parseInt(String(raw ?? "").trim(), 10);
+  return Number.isInteger(value) && value >= 1 && value <= 1_000_000 ? value : 2;
 }

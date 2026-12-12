@@ -3,6 +3,26 @@ import { InMemoryAtAliasStore } from "../../at-adapter/repo/AtAliasStore.js";
 import { createProtocolBridgeContexts } from "../runtime/createProtocolBridgeContexts.js";
 import { ActivityPubToCanonicalTranslator } from "../activitypub/ActivityPubToCanonicalTranslator.js";
 import { CanonicalToAtprotoProjector } from "../projectors/CanonicalToAtprotoProjector.js";
+import { configureLinkSafety } from "../../utils/opengraph.js";
+import { LinkSafetyChecker, sha256 } from "../../safety/linkSafety.js";
+
+/** A Safe Browsing v5 stand-in that lists exactly one page. */
+function listingChecker(listedExpression: string) {
+  const listed = sha256(listedExpression);
+  const lookups: string[] = [];
+  const fetchImpl = (async (input: string | URL | Request) => {
+    lookups.push(String(input));
+    return new Response(
+      JSON.stringify({
+        fullHashes: [{ fullHash: listed.toString("base64"), fullHashDetails: [{ threatType: "MALWARE" }] }],
+        cacheDuration: "300s",
+      }),
+      { status: 200 },
+    );
+  }) as unknown as typeof fetch;
+  return { lookups, checker: new LinkSafetyChecker({ provider: "safe-browsing", apiKey: "test-api-key", fetchImpl }) };
+}
+
 
 const { requestMock } = vi.hoisted(() => ({
   requestMock: vi.fn(),
@@ -45,18 +65,15 @@ describe("quote + Safe Browsing integration flow", () => {
   });
 
   afterEach(() => {
+    configureLinkSafety(undefined);
     delete process.env["GOOGLE_SAFE_BROWSING_API_KEY"];
     delete process.env["SAFE_BROWSING_API_KEY"];
     delete process.env["SAFE_BROWSING_FAIL_CLOSED"];
   });
 
   it("projects quote posts while suppressing link preview when Safe Browsing flags the URL", async () => {
-    requestMock.mockResolvedValueOnce({
-      statusCode: 200,
-      body: {
-        text: async () => JSON.stringify({ threats: [{ threatType: "MALWARE" }] }),
-      },
-    });
+    const { lookups, checker } = listingChecker("malware.example/phish");
+    configureLinkSafety(checker);
 
     const aliasStore = new InMemoryAtAliasStore();
     await aliasStore.put({
@@ -119,8 +136,9 @@ describe("quote + Safe Browsing integration flow", () => {
       }),
     );
 
-    // Only Safe Browsing request should be made; no OpenGraph page fetch.
-    expect(requestMock).toHaveBeenCalledTimes(1);
-    expect(requestMock.mock.calls[0]?.[0]).toContain("safebrowsing.googleapis.com");
+    // Only the Safe Browsing lookup was made; the page was never fetched.
+    expect(lookups).toHaveLength(1);
+    expect(lookups[0]).toContain("safebrowsing.googleapis.com");
+    expect(requestMock).not.toHaveBeenCalled();
   });
 });

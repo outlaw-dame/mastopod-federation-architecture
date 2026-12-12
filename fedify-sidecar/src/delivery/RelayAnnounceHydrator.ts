@@ -1,0 +1,291 @@
+/**
+ * RelayAnnounceHydrator
+ *
+ * LitePub-style ActivityPub relays (yukimochi Activity-Relay, buzzrelay /
+ * relay.fedi.buzz, Pleroma relays) deliver `Announce{ object: "<URL>" }` to
+ * the sidecar's relay actor. The Announce carries no content, so without
+ * dereferencing the URL nothing downstream (Stream2, the Tier 3 search
+ * projector) has anything to index. Mastodon-style relays forward the
+ * original signed Create instead; that path needs no hydration.
+ *
+ * This Tier 2 step fetches the announced object from its origin and returns a
+ * hydrated Announce (same id, same relay actor, the verified object inlined).
+ * It never forges a Create on the author's behalf.
+ *
+ * Trust rules (all must hold, or nothing is published):
+ *   - the object is fetched through RemoteFetchService: SSRF-safe egress,
+ *     size cap, deadline, redirect re-checks, blocked domains and subject
+ *     policy on the URL and on the document's authors, signed as the relay
+ *     (instance) actor;
+ *   - the fetched object's `id` is exactly the announced URL;
+ *   - every `attributedTo` is an https URI on the object's own host;
+ *   - the object is a Note / Article / Page addressed to as:Public in `to`;
+ *   - the caller's `screen` hook (domain block, MRF subject policy, spam) on
+ *     the object's author accepts it.
+ *
+ * Efficiency:
+ *   - one fetch per object id per TTL however many relays announce it
+ *     (Redis SET NX claim); the claim is released after a transient failure
+ *     so a later relay copy can retry;
+ *   - a bounded number of fetches in flight per process; overflow is skipped
+ *     rather than queued, so relay volume can never starve inbox delivery.
+ */
+
+import { createHash } from "node:crypto";
+import type { RemoteFetchRefusal, RemoteFetchRequest, RemoteFetchResult } from "../remote-fetch/RemoteFetchService.js";
+
+export const RELAY_HYDRATABLE_OBJECT_TYPES: ReadonlySet<string> = new Set(["Note", "Article", "Page"]);
+
+const AS_PUBLIC = new Set(["https://www.w3.org/ns/activitystreams#Public", "as:Public", "Public"]);
+
+/** Fetch refusals worth retrying on a later relay copy of the same object. */
+const TRANSIENT_FETCH_REFUSALS: ReadonlySet<RemoteFetchRefusal> = new Set<RemoteFetchRefusal>([
+  "rate-limited",
+  "signing-failed",
+  "timeout",
+  "network",
+]);
+
+export interface RelayHydrationClaims {
+  /** True when this process won the right to fetch `objectId`. */
+  claim(objectId: string): Promise<boolean>;
+  /** Give the claim back (after a transient failure). */
+  release(objectId: string): Promise<void>;
+}
+
+/** Minimal Redis surface the claim store needs (ioredis compatible). */
+export interface RelayHydrationRedis {
+  set(key: string, value: string, mode: "EX", ttlSeconds: number, nx: "NX"): Promise<string | null>;
+  del(key: string): Promise<number>;
+}
+
+/**
+ * Redis-backed claim: `ap:relay-hydrate:v1:<sha256(objectId)>` with SET NX EX.
+ * Hashing keeps plain URLs out of Redis keys (same convention as
+ * ProviderAnnounceGuard / InboundIdempotencyGuard).
+ */
+export class RedisRelayHydrationClaims implements RelayHydrationClaims {
+  constructor(
+    private readonly redis: RelayHydrationRedis,
+    private readonly ttlSeconds = 24 * 3600,
+  ) {}
+
+  private key(objectId: string): string {
+    return `ap:relay-hydrate:v1:${createHash("sha256").update(objectId).digest("hex")}`;
+  }
+
+  async claim(objectId: string): Promise<boolean> {
+    return (await this.redis.set(this.key(objectId), "1", "EX", this.ttlSeconds, "NX")) === "OK";
+  }
+
+  async release(objectId: string): Promise<void> {
+    await this.redis.del(this.key(objectId));
+  }
+}
+
+export type RelayHydrationSkipReason =
+  | "not-announce"
+  | "inline-object"
+  | "not-url"
+  | "duplicate"
+  | "saturated";
+
+export type RelayHydrationRejectReason =
+  | "fetch-failed"
+  | "not-object"
+  | "unsupported-type"
+  | "id-mismatch"
+  | "missing-author"
+  | "cross-origin-author"
+  | "not-public"
+  | "policy";
+
+export type RelayHydrationOutcome =
+  | {
+      status: "hydrated";
+      activity: Record<string, unknown>;
+      object: Record<string, unknown>;
+      objectId: string;
+      authorUri: string;
+    }
+  | { status: "skipped"; reason: RelayHydrationSkipReason }
+  | { status: "rejected"; reason: RelayHydrationRejectReason; detail?: string };
+
+export interface RelayObjectScreenInput {
+  objectId: string;
+  object: Record<string, unknown>;
+  authorUri: string;
+  authorHost: string;
+}
+
+export interface RelayAnnounceHydratorDeps {
+  /** Normally RemoteFetchService#fetch bound to a relay-specific instance. */
+  fetch(request: RemoteFetchRequest): Promise<RemoteFetchResult>;
+  claims?: RelayHydrationClaims;
+  /** Fetches allowed in flight at once in this process. Default 8. */
+  maxInFlight?: number;
+  onClaimError?(error: unknown): void;
+}
+
+export class RelayAnnounceHydrator {
+  private inFlight = 0;
+  private readonly maxInFlight: number;
+
+  constructor(private readonly deps: RelayAnnounceHydratorDeps) {
+    this.maxInFlight = Math.max(1, deps.maxInFlight ?? 8);
+  }
+
+  /**
+   * `screen` is the policy check for the fetched object's author (domain
+   * block, MRF subject policy, spam). Return a short label such as
+   * "domain-blocked" to refuse, or null to accept.
+   */
+  async hydrate(
+    activity: Record<string, unknown>,
+    screen?: (input: RelayObjectScreenInput) => Promise<string | null>,
+  ): Promise<RelayHydrationOutcome> {
+    if (activity["type"] !== "Announce") return { status: "skipped", reason: "not-announce" };
+    const rawObject = activity["object"];
+    if (typeof rawObject !== "string") return { status: "skipped", reason: "inline-object" };
+    const objectUrl = parseHttpsUrl(rawObject.trim());
+    if (!objectUrl) return { status: "skipped", reason: "not-url" };
+
+    if (this.inFlight >= this.maxInFlight) return { status: "skipped", reason: "saturated" };
+    // Reserve the slot before any await so concurrent calls can't overshoot.
+    this.inFlight++;
+    let holdsClaim = false;
+    let keepClaim = true;
+    try {
+      if (this.deps.claims) {
+        let claimed: boolean;
+        try {
+          claimed = await this.deps.claims.claim(objectUrl);
+        } catch (error) {
+          // Dedupe is an optimisation: without Redis, fetch anyway.
+          this.deps.onClaimError?.(error);
+          claimed = true;
+        }
+        if (!claimed) return { status: "skipped", reason: "duplicate" };
+        holdsClaim = true;
+      }
+
+      let fetched: RemoteFetchResult;
+      try {
+        fetched = await this.deps.fetch({ url: objectUrl });
+      } catch (error) {
+        keepClaim = false;
+        return { status: "rejected", reason: "fetch-failed", detail: errorMessage(error) };
+      }
+
+      if (!fetched.ok) {
+        if (
+          TRANSIENT_FETCH_REFUSALS.has(fetched.reason) ||
+          (fetched.reason === "remote-status" && (fetched.status >= 500 || fetched.status === 429))
+        ) {
+          keepClaim = false;
+        }
+        return { status: "rejected", reason: "fetch-failed", detail: fetched.reason };
+      }
+
+      const verdict = await this.verify(objectUrl, fetched.body, screen);
+      if ("status" in verdict) return verdict;
+      return {
+        status: "hydrated",
+        activity: { ...activity, object: verdict.object },
+        object: verdict.object,
+        objectId: objectUrl,
+        authorUri: verdict.authorUri,
+      };
+    } catch (error) {
+      keepClaim = false;
+      throw error;
+    } finally {
+      this.inFlight--;
+      if (holdsClaim && !keepClaim && this.deps.claims) {
+        await this.deps.claims.release(objectUrl).catch((error: unknown) => this.deps.onClaimError?.(error));
+      }
+    }
+  }
+
+  private async verify(
+    objectUrl: string,
+    body: unknown,
+    screen: ((input: RelayObjectScreenInput) => Promise<string | null>) | undefined,
+  ): Promise<Extract<RelayHydrationOutcome, { status: "rejected" }> | { object: Record<string, unknown>; authorUri: string }> {
+    if (!isRecord(body)) return { status: "rejected", reason: "not-object" };
+    const object = body;
+
+    const types = ([] as unknown[]).concat(object["type"] ?? []);
+    if (!types.some((type) => typeof type === "string" && RELAY_HYDRATABLE_OBJECT_TYPES.has(type))) {
+      return { status: "rejected", reason: "unsupported-type" };
+    }
+
+    // Exact id match: the object must be the one the relay announced, served
+    // by its own origin (RemoteFetchService already refetches from `id` when
+    // the origin disagrees, so anything else here is a mismatch).
+    if (object["id"] !== objectUrl) return { status: "rejected", reason: "id-mismatch" };
+
+    const objectHost = new URL(objectUrl).host.toLowerCase();
+    const authors = ([] as unknown[]).concat(object["attributedTo"] ?? []).map(refOf);
+    if (authors.length === 0 || authors.some((author) => author === null)) {
+      return { status: "rejected", reason: "missing-author" };
+    }
+    for (const author of authors as string[]) {
+      if (httpsHostOf(author) !== objectHost) {
+        return { status: "rejected", reason: "cross-origin-author" };
+      }
+    }
+    const authorUri = authors[0] as string;
+
+    const to = ([] as unknown[]).concat(object["to"] ?? []);
+    if (!to.some((entry) => typeof entry === "string" && AS_PUBLIC.has(entry))) {
+      return { status: "rejected", reason: "not-public" };
+    }
+
+    if (screen) {
+      const refusal = await screen({
+        objectId: objectUrl,
+        object,
+        authorUri,
+        authorHost: new URL(authorUri).hostname.toLowerCase(),
+      });
+      if (refusal) return { status: "rejected", reason: "policy", detail: refusal };
+    }
+
+    return { object, authorUri };
+  }
+}
+
+function parseHttpsUrl(value: string): string | null {
+  if (value.length === 0 || value.length > 2048) return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password || url.hash) return null;
+    return url.href === value ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function httpsHostOf(value: string): string | null {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password ? url.host.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+function refOf(value: unknown): string | null {
+  if (typeof value === "string") return value;
+  if (isRecord(value) && typeof value["id"] === "string") return value["id"];
+  return null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

@@ -10,7 +10,7 @@ import { logger } from '../logger';
 import { NonRetryableMediaPipelineError } from '../utils/errorHandling';
 import { sha256File } from '../utils/digest';
 import { assertVideoToolingReady, getFfmpegPath, getFfprobePath } from '../utils/videoTooling';
-import { hasEncoders } from './encoders';
+import { ffmpegWithEncoders } from './encoders';
 
 const rawExecFileAsync = promisify(execFile);
 // Every ffmpeg/ffprobe run here reads local files only and is killed at its timeout.
@@ -57,6 +57,8 @@ export interface GeneratedVideoStreamingVariant extends Omit<VideoStreamingVaria
 export interface GeneratedVideoStreamingManifest extends Omit<VideoStreamingManifest, 'url' | 'variants'> {
   filePath: string;
   relativePath: string;
+  /** Folder the files are stored under when not the protocol's own (HLS shares DASH's segments). */
+  storageProtocol?: 'hls' | 'dash';
   variants: GeneratedVideoStreamingVariant[];
   artifactFiles: GeneratedVideoStreamingArtifact[];
 }
@@ -90,6 +92,8 @@ export async function processVideoFile(inputPath: string, mimeType: string): Pro
 export interface VideoRenditionOptions {
   /** Also make an AV1/Opus WebM rendition (our own users' media). */
   av1?: boolean;
+  /** Package HLS and DASH (default true); false for GIFs published as video. */
+  streaming?: boolean;
 }
 
 export async function renderVideoRenditions(
@@ -154,14 +158,14 @@ export async function renderVideoRenditions(
     sourceWidth: probed.width
   });
   result.playbackVariants = playbackVariants;
-  result.streamingManifests = await renderStreamingManifests({
-    inputPath,
-    outputDir,
-    sourceMimeType,
-    sourceWidth: probed.width,
-    sourceHeight: probed.height,
-    playbackVariants
-  });
+  if (options.streaming !== false) {
+    result.streamingManifests = await renderStreamingManifests({
+      inputPath,
+      outputDir,
+      sourceWidth: probed.width,
+      playbackVariants
+    });
+  }
   // After the streaming ladder, which is built from the H.264 renditions only.
   if (options.av1 && config.videoAv1Enabled) {
     const av1 = await transcodeAv1Playback({ inputPath, outputDir, sourceWidth: probed.width, h264: playbackVariants });
@@ -183,8 +187,8 @@ async function transcodeAv1Playback(options: {
   sourceWidth?: number;
   h264: GeneratedVideoPlaybackVariant[];
 }): Promise<GeneratedVideoPlaybackVariant | undefined> {
-  const ffmpegBinary = getFfmpegPath();
-  if (!ffmpegBinary || !(await hasEncoders(['libsvtav1', 'libopus'], 'video-av1'))) return undefined;
+  const ffmpegBinary = await ffmpegWithEncoders(['libsvtav1', 'libopus'], 'video-av1');
+  if (!ffmpegBinary) return undefined;
   const widths = buildPlaybackCandidateWidths('video/mp4', options.sourceWidth);
   const targetWidth = Math.max(...(options.h264.length > 0 ? options.h264.map((variant) => variant.width ?? 0) : widths));
   if (!Number.isFinite(targetWidth) || targetWidth <= 0) return undefined;
@@ -348,47 +352,15 @@ async function transcodePlaybackVariants(options: {
 
   for (const targetWidth of candidateWidths) {
     const outputPath = path.join(options.outputDir, `video-playback-${targetWidth}.mp4`);
-    // Even width and height: libx264 with yuv420p refuses odd sizes (720x405 for
-    // a 16:9 source), which silently dropped the 720 rendition.
-    const filter = `scale=w=min(${targetWidth}\\,iw):h=-2:force_original_aspect_ratio=decrease:force_divisible_by=2`;
     const bitrateKbps = playbackBitrateKbps(targetWidth);
 
     try {
-      await execFileAsync(ffmpegBinary, [
-        '-hide_banner',
-        '-loglevel',
-        'error',
-        '-y',
-        '-i',
-        options.inputPath,
-        '-map_metadata',
-        '-1',
-        '-map',
-        '0:v:0',
-        '-map',
-        '0:a:0?',
-        '-c:v',
-        'libx264',
-        '-preset',
-        config.videoPlaybackPreset,
-        '-crf',
-        String(config.videoPlaybackCrf),
-        '-pix_fmt',
-        'yuv420p',
-        '-movflags',
-        '+faststart',
-        '-vf',
-        filter,
-        '-c:a',
-        'aac',
-        '-b:a',
-        `${config.videoPlaybackAudioBitrateKbps}k`,
-        '-maxrate',
-        `${bitrateKbps}k`,
-        '-bufsize',
-        `${bitrateKbps * 2}k`,
-        outputPath
-      ], {
+      await execFileAsync(ffmpegBinary, h264RenditionArgs({
+        inputPath: options.inputPath,
+        outputPath,
+        targetWidth,
+        bitrateKbps,
+      }), {
         timeout: config.videoRenditionTimeoutMs
       });
 
@@ -459,304 +431,195 @@ function playbackBitrateKbps(width: number): number {
   return 3000;
 }
 
+/**
+ * The H.264/AAC ffmpeg arguments for one playback rendition. Every rendition
+ * gets a keyframe at each segment boundary and the source's display aspect,
+ * so the MP4s can be cut into HLS and DASH segments by copying, with no
+ * second encode, and players can switch between them mid-stream.
+ */
+export function h264RenditionArgs(options: {
+  inputPath: string;
+  outputPath: string;
+  targetWidth: number;
+  bitrateKbps: number;
+}): string[] {
+  // Even width and height: libx264 with yuv420p refuses odd sizes (720x405 for
+  // a 16:9 source), which silently dropped the 720 rendition. Rounding to even
+  // sizes changes the shape slightly per size; scale corrects it through the
+  // sample aspect ratio, but only when the input has one, so an unset one is
+  // made square first. Every rendition then shows the source's shape (DASH
+  // refuses mixed shapes). The filters run after ffmpeg applies a phone's
+  // rotation, so a portrait recording stays portrait.
+  const filters = [
+    "setsar='if(gt(sar,0),sar,1)'",
+    `scale=w=min(${options.targetWidth}\\,iw):h=-2:force_original_aspect_ratio=decrease:force_divisible_by=2`
+  ];
+  return [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-i', options.inputPath,
+    '-map_metadata', '-1', '-map_chapters', '-1',
+    '-map', '0:v:0', '-map', '0:a:0?',
+    '-c:v', 'libx264',
+    '-preset', config.videoPlaybackPreset,
+    '-crf', String(config.videoPlaybackCrf),
+    '-pix_fmt', 'yuv420p',
+    '-force_key_frames', segmentKeyframes(),
+    '-movflags', '+faststart',
+    '-vf', filters.join(','),
+    '-c:a', 'aac',
+    '-b:a', `${config.videoPlaybackAudioBitrateKbps}k`,
+    '-maxrate', `${options.bitrateKbps}k`,
+    '-bufsize', `${options.bitrateKbps * 2}k`,
+    options.outputPath
+  ];
+}
+
+/**
+ * HLS and DASH from one set of CMAF (fragmented MP4) segments, cut from the
+ * playback MP4s by copying: one encode per size serves progressive playback,
+ * HLS and DASH. Before, HLS and DASH each re-encoded the playback MP4
+ * (generation loss, ~25% more CPU, a second copy of every segment on disk).
+ * fMP4 HLS needs iOS 10 / Safari 10 or newer.
+ *
+ * Both manifests live in the protocol's `dash` folder beside the segments
+ * they share; the HLS manifest records that folder as its storage base.
+ */
 async function renderStreamingManifests(options: {
   inputPath: string;
   outputDir: string;
-  sourceMimeType?: string;
   sourceWidth?: number;
-  sourceHeight?: number;
   playbackVariants: GeneratedVideoPlaybackVariant[];
 }): Promise<GeneratedVideoStreamingManifest[]> {
-  const sources = buildStreamingSources(options);
-  if (sources.length === 0) {
-    return [];
-  }
-
-  const manifests: GeneratedVideoStreamingManifest[] = [];
-  const hlsManifest = await renderHlsManifest(options.outputDir, sources);
-  if (hlsManifest) {
-    manifests.push(hlsManifest);
-  }
-
-  const dashManifest = await renderDashManifest(options.outputDir, sources);
-  if (dashManifest) {
-    manifests.push(dashManifest);
-  }
-
-  return manifests;
-}
-
-function buildStreamingSources(options: {
-  inputPath: string;
-  sourceMimeType?: string;
-  sourceWidth?: number;
-  sourceHeight?: number;
-  playbackVariants: GeneratedVideoPlaybackVariant[];
-}): StreamingSource[] {
-  if (options.playbackVariants.length > 0) {
-    return options.playbackVariants.map((variant) => ({
-      label: variant.label,
-      filePath: variant.filePath,
-      width: variant.width,
-      height: variant.height,
-      bitrateKbps: variant.bitrateKbps
-    }));
-  }
-
-  if (options.sourceMimeType === 'video/mp4') {
-    return [{
-      label: `source-${normalizePlaybackWidth(options.sourceWidth || 720)}w`,
-      filePath: options.inputPath,
-      width: options.sourceWidth,
-      height: options.sourceHeight,
-      bitrateKbps: typeof options.sourceWidth === 'number'
-        ? playbackBitrateKbps(options.sourceWidth)
-        : undefined
-    }];
-  }
-
-  return [];
-}
-
-async function renderHlsManifest(
-  outputDir: string,
-  sources: StreamingSource[]
-): Promise<GeneratedVideoStreamingManifest | undefined> {
   const ffmpegBinary = getFfmpegPath();
   if (!ffmpegBinary) {
     throw new NonRetryableMediaPipelineError({
       code: 'VIDEO_TOOLING_UNAVAILABLE',
-      message: 'ffmpeg is required for HLS manifest generation'
+      message: 'ffmpeg is required for HLS and DASH packaging'
     });
   }
 
-  const hlsRootDir = path.join(outputDir, 'hls');
-  await mkdir(hlsRootDir, { recursive: true });
-
-  const variants: GeneratedVideoStreamingVariant[] = [];
-  const artifactFiles: GeneratedVideoStreamingArtifact[] = [];
-
-  for (const source of sources) {
-    const slug = toVariantSlug(source.label);
-    const variantDir = path.join(hlsRootDir, slug);
-    await mkdir(variantDir, { recursive: true });
-
-    const playlistPath = path.join(variantDir, 'playlist.m3u8');
-    const playlistRelativePath = path.posix.join(slug, 'playlist.m3u8');
-    const segmentPattern = path.join(variantDir, 'segment-%03d.ts');
-
+  let sources: StreamingSource[] = options.playbackVariants.map((variant) => ({
+    label: variant.label,
+    filePath: variant.filePath,
+    width: variant.width,
+    height: variant.height,
+    bitrateKbps: variant.bitrateKbps
+  }));
+  if (sources.length === 0) {
+    // A source no wider than the smallest playback size keeps no playback
+    // rendition of its own; streaming still needs one aligned H.264 encode.
+    const width = normalizePlaybackWidth(options.sourceWidth || config.videoPlaybackRenditionWidths[0] || 480);
+    const filePath = path.join(options.outputDir, `video-stream-${width}.mp4`);
     try {
-      await execFileAsync(ffmpegBinary, [
-        '-hide_banner',
-        '-loglevel',
-        'error',
-        '-y',
-        '-i',
-        source.filePath,
-        '-map_metadata',
-        '-1',
-        '-map',
-        '0:v:0',
-        '-map',
-        '0:a:0?',
-        '-c:v',
-        'libx264',
-        '-preset',
-        config.videoPlaybackPreset,
-        '-crf',
-        String(config.videoPlaybackCrf),
-        '-pix_fmt',
-        'yuv420p',
-        // A keyframe at every segment boundary: without it x264 places them
-        // every ~250 frames, so segments run 8-10 s whatever is configured
-        // (slower start, coarser seeking, uneven ABR switching).
-        '-force_key_frames',
-        segmentKeyframes(),
-        '-c:a',
-        'aac',
-        '-b:a',
-        `${config.videoPlaybackAudioBitrateKbps}k`,
-        '-maxrate',
-        `${source.bitrateKbps || playbackBitrateKbps(source.width || 720)}k`,
-        '-bufsize',
-        `${(source.bitrateKbps || playbackBitrateKbps(source.width || 720)) * 2}k`,
-        '-f',
-        'hls',
-        '-hls_time',
-        String(config.videoStreamSegmentDurationSeconds),
-        '-hls_playlist_type',
-        'vod',
-        '-hls_flags',
-        'independent_segments',
-        '-hls_segment_filename',
-        segmentPattern,
-        playlistPath
-      ], {
-        timeout: config.videoRenditionTimeoutMs
-      });
+      await execFileAsync(ffmpegBinary, h264RenditionArgs({
+        inputPath: options.inputPath,
+        outputPath: filePath,
+        targetWidth: width,
+        bitrateKbps: playbackBitrateKbps(width),
+      }), { timeout: config.videoRenditionTimeoutMs });
+      const metadata = await probeVideoMetadata(filePath);
+      sources = [{ label: `mp4-${metadata.width || width}w`, filePath, width: metadata.width, height: metadata.height, bitrateKbps: metadata.bitrateKbps }];
+    } catch (error) {
+      logger.warn({ error: error instanceof Error ? error.message : String(error) }, 'video-streaming-source-encode-failed');
+      return [];
+    }
+  }
 
-      variants.push({
+  const sorted = sortStreamingVariants(sources);
+  const top = sorted[sorted.length - 1]!;
+  const dashRootDir = path.join(options.outputDir, 'dash');
+  await mkdir(dashRootDir, { recursive: true });
+  const manifestPath = path.join(dashRootDir, 'stream.mpd');
+  const withAudio = await hasAudioStream(top.filePath);
+
+  try {
+    await execFileAsync(ffmpegBinary, [
+      '-hide_banner', '-loglevel', 'error', '-y',
+      ...sorted.flatMap((source) => ['-i', source.filePath]),
+      ...sorted.flatMap((_, index) => ['-map', `${index}:v:0`]),
+      // One audio track, from the largest rendition, shared by every size.
+      ...(withAudio ? ['-map', `${sorted.length - 1}:a:0`] : []),
+      '-c', 'copy',
+      '-map_metadata', '-1', '-map_chapters', '-1',
+      '-f', 'dash',
+      '-seg_duration', String(config.videoStreamSegmentDurationSeconds),
+      '-use_template', '1',
+      '-use_timeline', '1',
+      '-hls_playlist', '1',
+      '-adaptation_sets', withAudio ? 'id=0,streams=v id=1,streams=a' : 'id=0,streams=v',
+      '-init_seg_name', 'init-$RepresentationID$.m4s',
+      '-media_seg_name', 'chunk-$RepresentationID$-$Number%05d$.m4s',
+      manifestPath
+    ], { timeout: config.videoRenditionTimeoutMs });
+  } catch (error) {
+    logger.warn({ label: top.label, error: error instanceof Error ? error.message : String(error) }, 'video-streaming-package-failed');
+    return [];
+  }
+
+  const artifactFiles = await collectStreamingArtifacts(dashRootDir, dashRootDir, contentTypeForStreamingArtifact);
+  const names = new Set(artifactFiles.map((artifact) => artifact.relativePath));
+  const manifests: GeneratedVideoStreamingManifest[] = [];
+
+  // ffmpeg writes master.m3u8 plus media_<n>.m3u8 per output stream, in map order.
+  if (names.has('master.m3u8') && sorted.every((_, index) => names.has(`media_${index}.m3u8`))) {
+    manifests.push({
+      protocol: 'hls',
+      storageProtocol: 'dash',
+      mimeType: 'application/vnd.apple.mpegurl',
+      filePath: path.join(dashRootDir, 'master.m3u8'),
+      relativePath: 'master.m3u8',
+      defaultVariantLabel: top.label,
+      variants: sorted.map((source, index) => ({
         label: source.label,
-        filePath: playlistPath,
-        relativePath: playlistRelativePath,
+        filePath: path.join(dashRootDir, `media_${index}.m3u8`),
+        relativePath: `media_${index}.m3u8`,
         mimeType: 'application/vnd.apple.mpegurl',
         width: source.width,
         height: source.height,
         bitrateKbps: source.bitrateKbps
-      });
-
-      const variantArtifacts = await collectStreamingArtifacts(variantDir, hlsRootDir, contentTypeForStreamingArtifact);
-      artifactFiles.push(...variantArtifacts);
-    } catch (error) {
-      logger.warn({
-        label: source.label,
-        error: error instanceof Error ? error.message : String(error)
-      }, 'video-streaming-hls-variant-render-failed');
-    }
-  }
-
-  if (variants.length === 0) {
-    return undefined;
-  }
-
-  const sortedVariants = sortStreamingVariants(variants);
-  const defaultVariant = sortedVariants[sortedVariants.length - 1];
-  const masterManifestPath = path.join(hlsRootDir, 'master.m3u8');
-  const masterManifestRelativePath = 'master.m3u8';
-  await writeFile(masterManifestPath, buildHlsMasterManifest(sortedVariants), 'utf-8');
-  artifactFiles.push({
-    relativePath: masterManifestRelativePath,
-    filePath: masterManifestPath,
-    contentType: 'application/vnd.apple.mpegurl'
-  });
-
-  return {
-    protocol: 'hls',
-    mimeType: 'application/vnd.apple.mpegurl',
-    filePath: masterManifestPath,
-    relativePath: masterManifestRelativePath,
-    defaultVariantLabel: defaultVariant.label,
-    variants: sortedVariants,
-    artifactFiles
-  };
-}
-
-async function renderDashManifest(
-  outputDir: string,
-  sources: StreamingSource[]
-): Promise<GeneratedVideoStreamingManifest | undefined> {
-  const ffmpegBinary = getFfmpegPath();
-  if (!ffmpegBinary) {
-    throw new NonRetryableMediaPipelineError({
-      code: 'VIDEO_TOOLING_UNAVAILABLE',
-      message: 'ffmpeg is required for DASH manifest generation'
+      })),
+      // Uploaded once, with the DASH set below.
+      artifactFiles: []
     });
+  } else {
+    logger.warn({ label: top.label }, 'video-streaming-hls-playlists-missing');
   }
 
-  if (sources.length === 0) {
-    return undefined;
-  }
-
-  const dashRootDir = path.join(outputDir, 'dash');
-  await mkdir(dashRootDir, { recursive: true });
-
-  const sortedSources = sortStreamingVariants(sources);
-  const defaultSource = sortedSources[sortedSources.length - 1];
-  const manifestPath = path.join(dashRootDir, 'stream.mpd');
-  const manifestRelativePath = 'stream.mpd';
-
-  try {
-    await execFileAsync(ffmpegBinary, [
-      '-hide_banner',
-      '-loglevel',
-      'error',
-      '-y',
-      '-i',
-      defaultSource.filePath,
-      '-map_metadata',
-      '-1',
-      '-map',
-      '0:v:0',
-      '-map',
-      '0:a:0?',
-      '-c:v',
-      'libx264',
-      '-preset',
-      config.videoPlaybackPreset,
-      '-crf',
-      String(config.videoPlaybackCrf),
-      '-pix_fmt',
-      'yuv420p',
-      '-force_key_frames',
-      segmentKeyframes(),
-      '-c:a',
-      'aac',
-      '-b:a',
-      `${config.videoPlaybackAudioBitrateKbps}k`,
-      '-seg_duration',
-      String(config.videoStreamSegmentDurationSeconds),
-      '-use_template',
-      '1',
-      '-use_timeline',
-      '1',
-      '-init_seg_name',
-      'init-$RepresentationID$.m4s',
-      '-media_seg_name',
-      'chunk-$RepresentationID$-$Number%05d$.m4s',
-      '-f',
-      'dash',
-      manifestPath
-    ], {
-      timeout: config.videoRenditionTimeoutMs
-    });
-  } catch (error) {
-    logger.warn({
-      label: defaultSource.label,
-      error: error instanceof Error ? error.message : String(error)
-    }, 'video-streaming-dash-render-failed');
-    return undefined;
-  }
-
-  const artifactFiles = await collectStreamingArtifacts(dashRootDir, dashRootDir, contentTypeForDashArtifact);
-  return {
+  manifests.push({
     protocol: 'dash',
     mimeType: 'application/dash+xml',
     filePath: manifestPath,
-    relativePath: manifestRelativePath,
-    defaultVariantLabel: defaultSource.label,
+    relativePath: 'stream.mpd',
+    defaultVariantLabel: top.label,
     variants: [{
-      label: defaultSource.label,
+      label: top.label,
       filePath: manifestPath,
-      relativePath: manifestRelativePath,
+      relativePath: 'stream.mpd',
       mimeType: 'application/dash+xml',
-      width: defaultSource.width,
-      height: defaultSource.height,
-      bitrateKbps: defaultSource.bitrateKbps
+      width: top.width,
+      height: top.height,
+      bitrateKbps: top.bitrateKbps
     }],
     artifactFiles
-  };
+  });
+  return manifests;
+}
+
+async function hasAudioStream(filePath: string): Promise<boolean> {
+  try {
+    const { stdout } = await execFileAsync(getFfprobePath()!, [
+      '-protocol_whitelist', 'file', '-v', 'error',
+      '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', filePath
+    ], { timeout: 30_000 });
+    return stdout.trim().length > 0;
+  } catch {
+    return false;
+  }
 }
 
 /** ffmpeg expression for a keyframe at each segment boundary. */
 export function segmentKeyframes(seconds = config.videoStreamSegmentDurationSeconds): string {
   return `expr:gte(t,n_forced*${seconds})`;
-}
-
-function buildHlsMasterManifest(variants: GeneratedVideoStreamingVariant[]): string {
-  const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-INDEPENDENT-SEGMENTS'];
-
-  for (const variant of variants) {
-    const bandwidthKbps = variant.bitrateKbps || playbackBitrateKbps(variant.width || 720);
-    const attributes = [`BANDWIDTH=${bandwidthKbps * 1000}`, `AVERAGE-BANDWIDTH=${bandwidthKbps * 1000}`];
-    if (variant.width && variant.height) {
-      attributes.push(`RESOLUTION=${variant.width}x${variant.height}`);
-    }
-
-    lines.push(`#EXT-X-STREAM-INF:${attributes.join(',')}`);
-    lines.push(variant.relativePath);
-  }
-
-  return `${lines.join('\n')}\n`;
 }
 
 async function collectStreamingArtifacts(
@@ -786,22 +649,10 @@ async function collectStreamingArtifacts(
 }
 
 function contentTypeForStreamingArtifact(fileName: string): string {
-  if (fileName.endsWith('.m3u8')) {
-    return 'application/vnd.apple.mpegurl';
-  }
-
-  return 'video/mp2t';
-}
-
-function contentTypeForDashArtifact(fileName: string): string {
-  if (fileName.endsWith('.mpd')) {
-    return 'application/dash+xml';
-  }
-
-  if (fileName.endsWith('.m4s')) {
-    return 'video/iso.segment';
-  }
-
+  if (fileName.endsWith('.m3u8')) return 'application/vnd.apple.mpegurl';
+  if (fileName.endsWith('.mpd')) return 'application/dash+xml';
+  if (fileName.endsWith('.m4s')) return 'video/iso.segment';
+  if (fileName.endsWith('.ts')) return 'video/mp2t';
   return 'application/octet-stream';
 }
 

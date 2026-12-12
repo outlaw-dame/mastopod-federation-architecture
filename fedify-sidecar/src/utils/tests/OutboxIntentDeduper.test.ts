@@ -62,6 +62,64 @@ describe("OutboxIntentDeduper", () => {
     await expect(deduper.claim("intent-3")).resolves.toBe(true);
     await expect(deduper.has("intent-3")).resolves.toBe(true);
   });
+  it("evicts only optional local completion markers at the bounded entry budget", async () => {
+    let now = 1000;
+    const deduper = new OutboxIntentDeduper({prefix:"test",ttlSeconds:60,
+      memoryMaxEntries:2,now:()=>now});
+    await deduper.claim("a");
+    await deduper.claim("b");
+    expect(await deduper.has("a")).toBe(true);
+    await deduper.claim("c");
+    expect(await deduper.has("b")).toBe(false);
+    expect(await deduper.has("a")).toBe(true);
+    expect(await deduper.has("c")).toBe(true);
+    now += 60000;
+    expect(await deduper.has("a")).toBe(false);
+    expect(await deduper.claim("a")).toBe(true);
+  });
+
+  it("bounds key weight and never aliases or retains oversized identifiers", async () => {
+    const deduper = new OutboxIntentDeduper({prefix:"test",ttlSeconds:60,
+      memoryMaxEntries:10,memoryMaxWeight:300});
+    const a="a".repeat(50), b="b".repeat(50);
+    expect(await deduper.claim(a)).toBe(true);
+    expect(await deduper.claim(b)).toBe(true);
+    expect(await deduper.has(a)).toBe(false);
+    expect(await deduper.has(b)).toBe(true);
+    const oversized="🌍".repeat(3000);
+    expect(await deduper.claim(oversized)).toBe(true);
+    expect(await deduper.has(oversized)).toBe(false);
+    expect(await deduper.has(b)).toBe(true);
+  });
+
+  it("never lets a fallback marker override a confirmed shared miss after recovery", async () => {
+    const store={get:vi.fn().mockRejectedValue(new Error("offline")),
+      set:vi.fn().mockRejectedValue(new Error("offline"))};
+    const deduper=new OutboxIntentDeduper({prefix:"test",ttlSeconds:60,store});
+    expect(await deduper.claim("a")).toBe(true);
+    expect(await deduper.has("a")).toBe(true);
+    store.get.mockResolvedValueOnce(null);
+    expect(await deduper.has("a")).toBe(false);
+    expect(await deduper.has("a")).toBe(false);
+    store.set.mockResolvedValueOnce("OK");
+    expect(await deduper.claim("a")).toBe(true);
+    expect(await deduper.has("a")).toBe(false);
+  });
+
+  it("bounds repeated outage work across many more distinct keys than the cache budget", async () => {
+    const deduper=new OutboxIntentDeduper({prefix:"test",ttlSeconds:60,memoryMaxEntries:32});
+    for(let i=0;i<10000;i++) expect(await deduper.claim("intent-"+i)).toBe(true);
+    expect(await deduper.has("intent-0")).toBe(false);
+    for(let i=9968;i<10000;i++) expect(await deduper.has("intent-"+i)).toBe(true);
+  });
+
+  it("rejects nonfinite or zero configuration rather than making unbounded caches", () => {
+    for(const ttlSeconds of [NaN,Infinity,0,-1,1.5]) {
+      expect(()=>new OutboxIntentDeduper({prefix:"test",ttlSeconds})).toThrow();
+    }
+    expect(()=>new OutboxIntentDeduper({prefix:"test",ttlSeconds:1,memoryMaxEntries:Infinity})).toThrow();
+  });
+
 });
 
 describe("extractOutboxIntentId", () => {

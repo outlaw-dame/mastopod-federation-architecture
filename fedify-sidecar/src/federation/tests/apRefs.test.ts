@@ -1,16 +1,9 @@
 /**
- * Tests for RepliesBackfillService and its pure helper functions.
+ * Tests for the ActivityPub conversation reference helpers.
  */
 
-vi.mock("../../utils/logger.js", () => {
-  const noop = () => undefined;
-  const logger = { info: noop, warn: noop, error: noop, debug: noop };
-  return { logger, default: logger };
-});
-
-import { describe, expect, it, vi, beforeEach } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
-  RepliesBackfillService,
   extractRepliesUri,
   extractContextCollectionUri,
   extractContextHistoryUri,
@@ -19,11 +12,10 @@ import {
   extractNextUri,
   extractId,
   extractAttributedTo,
-} from "../replies-backfill/RepliesBackfillService.js";
-
-// ============================================================================
-// Pure helper tests
-// ============================================================================
+  extractInReplyToUri,
+  extractQuoteUri,
+  readOriginEngagementCounts,
+} from "../conversation-backfill/apRefs.js";
 
 describe("extractRepliesUri", () => {
   it("returns string URI directly", () => {
@@ -197,54 +189,36 @@ describe("extractAttributedTo", () => {
 // Service integration tests (with mocked signing and queue)
 // ============================================================================
 
-describe("RepliesBackfillService", () => {
-  let mockSigningClient: any;
-  let mockQueue: any;
-  let service: RepliesBackfillService;
+describe("extractInReplyToUri", () => {
+  it("reads string and {id} forms, http(s) only", () => {
+    expect(extractInReplyToUri({ inReplyTo: "https://a.example/1" })).toBe("https://a.example/1");
+    expect(extractInReplyToUri({ inReplyTo: { id: "https://a.example/2" } })).toBe("https://a.example/2");
+    expect(extractInReplyToUri({ inReplyTo: "tag:a.example,2026:1" })).toBeNull();
+    expect(extractInReplyToUri({})).toBeNull();
+  });
+});
 
-  const makeSignResult = () => ({
-    ok: true,
-    signedHeaders: { date: "Thu, 01 Jan 2025 00:00:00 GMT", signature: "sig=mock" },
+describe("extractQuoteUri", () => {
+  it("prefers FEP-044f quote, then older forms and Misskey's", () => {
+    expect(extractQuoteUri({ quote: "https://a.example/q", quoteUrl: "https://a.example/old" })).toBe("https://a.example/q");
+    expect(extractQuoteUri({ quoteUri: "https://a.example/u" })).toBe("https://a.example/u");
+    expect(extractQuoteUri({ _misskey_quote: "https://m.example/notes/1" })).toBe("https://m.example/notes/1");
+    expect(extractQuoteUri({})).toBeNull();
+  });
+});
+
+describe("readOriginEngagementCounts", () => {
+  it("reads totalItems of likes, shares and replies", () => {
+    expect(readOriginEngagementCounts({
+      likes: { id: "https://a.example/1/likes", type: "Collection", totalItems: 12 },
+      shares: { type: "Collection", totalItems: 3 },
+      replies: { type: "Collection", totalItems: 0, first: {} },
+    })).toEqual({ likeCount: 12, repostCount: 3, replyCount: 0 });
   });
 
-  beforeEach(() => {
-    mockSigningClient = {
-      signOne: vi.fn().mockResolvedValue(makeSignResult()),
-    };
-    mockQueue = {
-      enqueueInbound: vi.fn().mockResolvedValue(undefined),
-    };
-    service = new RepliesBackfillService(mockSigningClient, mockQueue, {
-      signerActorUri: "https://social.example.com/users/relay",
-      maxPagesPerCollection: 2,
-      maxRepliesPerThread: 5,
-      maxDepth: 1,
-      cooldownSeconds: 60,
-    });
-  });
-
-  it("skips notes without replies property", async () => {
-    await service.triggerFromNote({ type: "Note", id: "https://a.com/1" });
-    expect(mockSigningClient.signOne).not.toHaveBeenCalled();
-    expect(mockQueue.enqueueInbound).not.toHaveBeenCalled();
-  });
-
-  it("skips null input", async () => {
-    await service.triggerFromNote(null);
-    expect(mockSigningClient.signOne).not.toHaveBeenCalled();
-  });
-
-  it("does not throw on signing failure", async () => {
-    mockSigningClient.signOne.mockResolvedValue({ ok: false, error: { message: "fail" } });
-
-    // Won't throw — errors are swallowed
-    await service.triggerFromNote({
-      type: "Note",
-      id: "https://a.com/1",
-      replies: "https://a.com/1/replies",
-    });
-
-    expect(mockSigningClient.signOne).toHaveBeenCalled();
-    expect(mockQueue.enqueueInbound).not.toHaveBeenCalled();
+  it("leaves out counts that are missing or not whole non-negative numbers", () => {
+    expect(readOriginEngagementCounts({ likes: "https://a.example/1/likes", shares: { totalItems: -1 }, replies: { totalItems: 1.5 } })).toBeNull();
+    expect(readOriginEngagementCounts({ likes: { totalItems: "7" } })).toBeNull();
+    expect(readOriginEngagementCounts({ likes: { totalItems: 7 } })).toEqual({ likeCount: 7 });
   });
 });

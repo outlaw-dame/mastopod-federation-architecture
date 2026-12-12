@@ -44,7 +44,12 @@ runSecureWorker({
 
       let renditions;
       try {
-        renditions = await renderVideoRenditions(inputPath, scratchDir, message.mimeType, { av1: !isRemoteOwner(message.ownerId) });
+        const presentation = message.presentation === 'gif' ? 'gif' : undefined;
+        renditions = await renderVideoRenditions(inputPath, scratchDir, message.mimeType, {
+          av1: !isRemoteOwner(message.ownerId),
+          // A GIF is a few seconds that loop: progressive MP4 only, no HLS/DASH.
+          streaming: presentation !== 'gif'
+        });
       } catch (error) {
         logger.warn({
           traceId: message.traceId || null,
@@ -84,6 +89,7 @@ runSecureWorker({
         playbackVariants: serializePlaybackVariants(persistedRenditions.playbackVariants),
         streamingManifests: serializeStreamingManifests(persistedRenditions.streamingManifests),
         mimeType: message.mimeType,
+        presentation: message.presentation === 'gif' ? 'gif' : '',
         size: message.size,
         duration: renditions.duration || '',
         width: renditions.width ? String(renditions.width) : '',

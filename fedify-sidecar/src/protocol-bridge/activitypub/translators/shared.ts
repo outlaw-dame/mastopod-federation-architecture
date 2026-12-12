@@ -1065,7 +1065,15 @@ function toAttachment(rawAttachment: unknown, fallbackId: string): CanonicalAtta
     digestMultibase: asString(attachment["digestMultibase"]) ?? sha256HexToDigestMultibase(asString(attachment["sha256"])),
     focalPoint: asFocalPoint(attachment["focalPoint"]),
     blurhash: asBlurhash(attachment["blurhash"]) ?? asBlurhash(attachment["blurHash"]),
+    ...(isGifPresentation(mediaType, attachment["presentation"] ?? attachment["apods:presentation"])
+      ? { presentation: "gif" as const }
+      : {}),
   };
+}
+
+/** Only a video can be shown as a GIF; any other value is ignored. */
+function isGifPresentation(mediaType: string, value: unknown): boolean {
+  return value === "gif" && mediaType.toLowerCase().startsWith("video/");
 }
 
 function sanitizeAttachmentUrl(value: string | null | undefined): string | null {

@@ -17,7 +17,7 @@ export class HybridQueryBuilder {
             {
               multi_match: {
                 query,
-                fields: ['text^3', 'author.displayName^1.5', 'tags^2']
+                fields: ['title^4', 'text^3', 'summary^2', 'author.displayName^1.5', 'tags^2']
               }
             }
           ],
@@ -71,7 +71,7 @@ export class HybridQueryBuilder {
                   {
                     multi_match: {
                       query,
-                      fields: ['text^3', 'author.displayName^1.5', 'tags^2']
+                      fields: ['title^4', 'text^3', 'summary^2', 'author.displayName^1.5', 'tags^2']
                     }
                   }
                 ],

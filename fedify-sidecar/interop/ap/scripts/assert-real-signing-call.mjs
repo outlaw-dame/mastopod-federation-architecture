@@ -52,8 +52,20 @@ const inboxUrl = parseCredentialFreeUrl(remoteDeliveryTarget.inboxUrl);
 const sharedInboxUrl = remoteDeliveryTarget.sharedInboxUrl === undefined
   ? null
   : parseCredentialFreeUrl(remoteDeliveryTarget.sharedInboxUrl);
+// The Pod's plan names the endpoint it would pick (shared inbox when advertised).
 const deliveryUrl = parseCredentialFreeUrl(remoteDeliveryTarget.deliveryUrl);
 const expectedDeliveryUrl = sharedInboxUrl || inboxUrl;
+// The sidecar makes the final choice: like Mastodon, it only uses a shared inbox
+// when at least OUTBOUND_SHARED_INBOX_MIN_RECIPIENTS (default 2) recipients share
+// it. This proof is one Follow to one actor, so by default the signed POST goes
+// to the actor's own inbox. Some servers (Inkwell) ignore Follows at the shared inbox.
+const rawMinRecipients = process.env.OUTBOUND_SHARED_INBOX_MIN_RECIPIENTS ?? '2';
+if (!/^[1-9][0-9]{0,6}$/u.test(rawMinRecipients)) {
+  console.error('OUTBOUND_SHARED_INBOX_MIN_RECIPIENTS must be a whole number of at least 1');
+  process.exit(2);
+}
+const sharedInboxMinRecipients = Number(rawMinRecipients);
+const PLAN_RECIPIENT_COUNT = 1;
 const requestedTarget = parseCredentialFreeUrl(`https://${targetHost}`);
 if (
   !inboxUrl ||
@@ -70,13 +82,22 @@ if (
   console.error('external origin remote delivery target is invalid or does not match the requested host');
   process.exit(1);
 }
+const signedDeliveryUrl = sharedInboxUrl && PLAN_RECIPIENT_COUNT >= sharedInboxMinRecipients
+  ? sharedInboxUrl
+  : inboxUrl;
+if (signedDeliveryUrl.host !== requestedTarget.host) {
+  console.error('external origin actor inbox is not on the requested host');
+  process.exit(1);
+}
 
 const actorUrl = parseCredentialFreeUrl(actorUri);
-if (!actorUrl || actorUrl.search) {
+if (!actorUrl || actorUrl.search || actorUrl.hash) {
   console.error('external origin actorUri cannot own a signing key');
   process.exit(1);
 }
-actorUrl.pathname = `${actorUrl.pathname.replace(/\/$/u, '')}/keys/main`;
+// Pods sign as Mastodon does, with the key inside the actor document at
+// <actor>#main-key; Bonfire only resolves that form (not SemApps' /keys/main).
+actorUrl.hash = 'main-key';
 const expectedKeyId = actorUrl.toString();
 
 const rows = fs.existsSync(evidencePath)
@@ -113,9 +134,9 @@ for (const row of rows) {
     }
     if (requestItem.actorUri !== actorUri) return;
     if (requestItem.method !== 'POST' || requestItem.profile !== 'ap_post_v1') return;
-    if (requestItem.target?.host !== deliveryUrl.host) return;
-    if (requestItem.target?.path !== deliveryUrl.pathname) return;
-    if ((requestItem.target?.query || '') !== deliveryUrl.search.replace(/^\?/u, '')) return;
+    if (requestItem.target?.host !== signedDeliveryUrl.host) return;
+    if (requestItem.target?.path !== signedDeliveryUrl.pathname) return;
+    if ((requestItem.target?.query || '') !== signedDeliveryUrl.search.replace(/^\?/u, '')) return;
     if (requestItem.body?.encoding !== 'utf8' || typeof requestItem.body?.bytes !== 'string') return;
     let activity;
     try { activity = JSON.parse(requestItem.body.bytes); } catch { return; }

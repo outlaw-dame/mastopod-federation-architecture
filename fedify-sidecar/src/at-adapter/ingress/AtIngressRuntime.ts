@@ -1,9 +1,13 @@
+import { MANUAL_RESOLVE_COMMIT_POLICY } from "../../streams/kafka-commit-policy.js";
 import { Kafka, logLevel, type Consumer, type EachBatchPayload } from "kafkajs";
 import type { AtFirehoseRawEnvelope } from "./AtIngressEvents.js";
 import type { AtFirehoseConsumer, AtFirehoseSource } from "./AtFirehoseConsumer.js";
-import type { AtIngressVerifier } from "./AtIngressVerifier.js";
+import type { AtIngressFrameStats, AtIngressVerifier } from "./AtIngressVerifier.js";
+import { metrics } from "../../metrics/index.js";
 import { ensureRedpandaCompressionCodec } from "../../streams/kafka-compression.js";
 import { AT_SYNC_RAW_FETCH_BYTES_PER_PARTITION, AT_SYNC_RAW_FETCH_BYTES } from "./AtExternalFirehosePayloadLimits.js";
+
+const SLOW_FRAME_SECONDS = 5;
 
 export interface AtIngressRuntimeConfig {
   brokers: string[];
@@ -11,6 +15,11 @@ export interface AtIngressRuntimeConfig {
   consumerGroupId: string;
   rawTopic: string;
   sources: AtFirehoseSource[];
+  /**
+   * Frames from different repos verified at the same time. Frames of one
+   * repo always go in order. Default 32; 1 restores fully serial intake.
+   */
+  verifyConcurrency?: number;
 }
 
 export interface AtIngressRuntimeLogger {
@@ -24,6 +33,8 @@ export interface AtIngressRuntimeConsumerLike {
   subscribe(subscription: { topic: string; fromBeginning?: boolean }): Promise<void>;
   run(config: {
     autoCommit?: boolean;
+    autoCommitInterval?: number | null;
+    autoCommitThreshold?: number | null;
     eachBatchAutoResolve?: boolean;
     eachBatch(payload: EachBatchPayload): Promise<void>;
   }): Promise<void>;
@@ -37,6 +48,16 @@ export interface AtIngressRuntimeOptions {
   verifier: AtIngressVerifier;
   logger?: AtIngressRuntimeLogger;
   consumerFactory?: (groupId: string) => AtIngressRuntimeConsumerLike;
+  /** First pause before retrying a frame the verifier could not handle. */
+  retryBaseDelayMs?: number;
+  /** Longest pause between retries of the same frame. */
+  retryMaxDelayMs?: number;
+  /** Test seam for the retry pause. */
+  sleep?: (ms: number) => Promise<void>;
+  /** First wait before retrying a source that failed to connect at startup. */
+  sourceRetryBaseDelayMs?: number;
+  /** Longest wait between retries of such a source. */
+  sourceRetryMaxDelayMs?: number;
 }
 
 const NOOP_LOGGER: AtIngressRuntimeLogger = {
@@ -52,6 +73,14 @@ export class AtIngressRuntime {
   private started = false;
   private readonly startedSourceIds = new Set<string>();
   private readonly acceptedSources: ReadonlySet<string>;
+  private readonly retryBaseDelayMs: number;
+  private readonly retryMaxDelayMs: number;
+  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly sourceRetryBaseDelayMs: number;
+  private readonly sourceRetryMaxDelayMs: number;
+  private readonly sourceRetryTimers = new Set<NodeJS.Timeout>();
+  private stopping = false;
+  private readonly verifyConcurrency: number;
 
   public constructor(private readonly options: AtIngressRuntimeOptions) {
     // The raw Kafka topic is untrusted. Only a configured upstream URL may
@@ -59,6 +88,25 @@ export class AtIngressRuntime {
     this.acceptedSources = new Set(options.config.sources.map(s => s.url));
     this.logger = options.logger ?? NOOP_LOGGER;
     this.consumerFactory = options.consumerFactory ?? buildKafkaConsumerFactory(options.config);
+    this.retryBaseDelayMs = options.retryBaseDelayMs ?? 250;
+    this.retryMaxDelayMs = options.retryMaxDelayMs ?? 30_000;
+    this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.sourceRetryBaseDelayMs = options.sourceRetryBaseDelayMs ?? 5_000;
+    this.sourceRetryMaxDelayMs = options.sourceRetryMaxDelayMs ?? 300_000;
+    const concurrency = options.config.verifyConcurrency ?? 32;
+    this.verifyConcurrency = Number.isFinite(concurrency) ? Math.min(256, Math.max(1, Math.floor(concurrency))) : 32;
+  }
+
+  private async sleepWithHeartbeat(delayMs: number, heartbeat: () => Promise<void>): Promise<void> {
+    // Heartbeat at least every 3 s so a long pause does not cost the
+    // consumer its partition assignment.
+    let remaining = delayMs;
+    while (remaining > 0) {
+      const step = Math.min(remaining, 3_000);
+      await this.sleep(step);
+      remaining -= step;
+      await heartbeat();
+    }
   }
 
   public async start(): Promise<void> {
@@ -70,29 +118,38 @@ export class AtIngressRuntime {
     await consumer.connect();
     await consumer.subscribe({ topic: this.options.config.rawTopic });
     await consumer.run({
-      autoCommit: false,
+      ...MANUAL_RESOLVE_COMMIT_POLICY,
       eachBatchAutoResolve: false,
       eachBatch: async (payload) => {
         await this.processBatch(payload);
       },
     });
 
-    try {
-      for (const source of this.options.config.sources) {
+    // Each relay or PDS is independent: one that is down at startup must not
+    // keep the others from running. It is retried in the background. Only
+    // when no source at all connects does startup fail.
+    this.stopping = false;
+    const failed: Array<{ source: AtFirehoseSource; error: unknown }> = [];
+    for (const source of this.options.config.sources) {
+      try {
         await this.options.firehoseConsumer.start(source);
         this.startedSourceIds.add(source.id);
+      } catch (error) {
+        failed.push({ source, error });
       }
-    } catch (error) {
-      // Partially started source sockets must not survive a failed startup.
-      // Otherwise later retries run duplicate consumers for the same stream.
-      for (const sourceId of this.startedSourceIds) {
-        await this.options.firehoseConsumer.stop(sourceId).catch(() => undefined);
-      }
-      this.startedSourceIds.clear();
+    }
+    if (this.startedSourceIds.size === 0 && failed.length > 0) {
       await consumer.stop().catch(() => undefined);
       await consumer.disconnect().catch(() => undefined);
       this.consumer = null;
-      throw error;
+      throw failed[0]!.error;
+    }
+    for (const { source, error } of failed) {
+      this.logger.warn("AT firehose source failed to connect; retrying in the background", {
+        sourceId: source.id,
+        error: asErrorMessage(error),
+      });
+      this.scheduleSourceRetry(source, 1);
     }
 
     this.consumer = consumer;
@@ -103,7 +160,41 @@ export class AtIngressRuntime {
     });
   }
 
+  private scheduleSourceRetry(source: AtFirehoseSource, attempt: number): void {
+    if (this.stopping) return;
+    const delayMs = retryDelayMs(attempt, this.sourceRetryBaseDelayMs, this.sourceRetryMaxDelayMs);
+    const timer = setTimeout(() => {
+      this.sourceRetryTimers.delete(timer);
+      if (this.stopping || this.startedSourceIds.has(source.id)) return;
+      void this.options.firehoseConsumer.start(source).then(
+        () => {
+          if (this.stopping) {
+            void this.options.firehoseConsumer.stop(source.id).catch(() => undefined);
+            return;
+          }
+          this.startedSourceIds.add(source.id);
+          this.logger.info("AT firehose source connected after retry", { sourceId: source.id, attempt });
+        },
+        (error: unknown) => {
+          if (attempt === 1 || attempt % 10 === 0) {
+            this.logger.warn("AT firehose source still unreachable", {
+              sourceId: source.id,
+              attempt,
+              error: asErrorMessage(error),
+            });
+          }
+          this.scheduleSourceRetry(source, attempt + 1);
+        },
+      );
+    }, delayMs);
+    timer.unref?.();
+    this.sourceRetryTimers.add(timer);
+  }
+
   public async stop(): Promise<void> {
+    this.stopping = true;
+    for (const timer of this.sourceRetryTimers) clearTimeout(timer);
+    this.sourceRetryTimers.clear();
     // Stop every source at once. Each source terminates its socket as soon as
     // its stop() is called, so a slow checkpoint flush or lease release on one
     // source (for example during a Redis outage) cannot keep another source
@@ -150,9 +241,34 @@ export class AtIngressRuntime {
       return true;
     }
     if (envelope.eventType === "#info") return true;
-    return this.options.verifier.handleRawEvent(envelope);
+    const stats: AtIngressFrameStats = {};
+    const started = performance.now();
+    const handled = await this.options.verifier.handleRawEvent(envelope, stats);
+    const seconds = (performance.now() - started) / 1000;
+    metrics.atIngressFrameSeconds.observe({ relevant: stats.relevant === false ? "false" : "true" }, seconds);
+    if (seconds >= SLOW_FRAME_SECONDS) {
+      // A slow frame holds its whole batch: name what it was.
+      this.logger.warn("Slow AT firehose frame", {
+        eventType: envelope.eventType,
+        did: envelope.did,
+        reason: stats.reason,
+        seconds: Math.round(seconds * 10) / 10,
+        verifyMs: stats.verifyMs,
+        rebuildWaitMs: stats.rebuildWaitMs,
+        rebuildMs: stats.rebuildMs,
+      });
+    }
+    return handled;
   }
 
+  /**
+   * Verification waits on the network (DID documents, handles), so frames of
+   * different repos run side by side, up to verifyConcurrency at a time. All
+   * frames of one repo (the envelope's DID) run strictly in order, which
+   * keeps commit chains, the cross-source duplicate check and sync rebuilds
+   * per repo exactly as in a serial intake. Offsets are committed only up to
+   * the last frame below which every frame has finished.
+   */
   private async processBatch(payload: EachBatchPayload): Promise<void> {
     const {
       batch,
@@ -162,51 +278,127 @@ export class AtIngressRuntime {
       isRunning,
       isStale,
     } = payload;
-
-    for (const message of batch.messages) {
-      if (!isRunning() || isStale()) {
-        return;
+    const messages = batch.messages;
+    const batchStarted = performance.now();
+    let dispatchedAt = batchStarted;
+    metrics.atIngressBatchMessages.observe(messages.length);
+    const done = new Array<boolean>(messages.length).fill(false);
+    let watermark = 0;
+    const advance = () => {
+      let last: string | null = null;
+      while (watermark < messages.length && done[watermark]) {
+        last = messages[watermark]!.offset;
+        watermark += 1;
       }
+      if (last !== null) resolveOffset(last);
+    };
+    const lanes = new Map<string, Promise<void>>();
+    const inFlight = new Set<Promise<void>>();
+    let failure: unknown = null;
+    // Keep the group membership alive while slow lookups run in parallel.
+    const keepAlive = setInterval(() => {
+      void heartbeat().catch(() => undefined);
+    }, 3_000);
+    keepAlive.unref?.();
 
-      const value = readMessageValue(message.value);
-      if (!value) {
-        resolveOffset(message.offset);
-        await commitOffsetsIfNecessary();
-        await heartbeat();
-        continue;
-      }
+    try {
+      for (let index = 0; index < messages.length; index += 1) {
+        if (!isRunning() || isStale() || failure !== null) break;
+        const message = messages[index]!;
+        const parsed = parseRawMessage(message.value);
+        if (parsed.kind !== "envelope") {
+          if (parsed.kind === "malformed") {
+            // Malformed raw JSON is an untrusted transport error, not a
+            // transient verifier failure. Do not strand the partition.
+            this.logger.warn("Dropping non-JSON raw AT firehose envelope");
+          }
+          done[index] = true;
+          advance();
+          continue;
+        }
 
-      let payload: unknown;
-      try {
-        payload = JSON.parse(value);
-      } catch {
-        // Malformed raw JSON is an untrusted transport error, not a
-        // transient verifier failure. Do not strand the Kafka partition.
-        this.logger.warn("Dropping non-JSON raw AT firehose envelope");
-        resolveOffset(message.offset);
-        await commitOffsetsIfNecessary();
-        await heartbeat();
-        continue;
-      }
-      let handled = true;
-      try {
-        handled = await this.handleRawEnvelope(payload);
-      } catch (error) {
-        this.logger.error("AT ingress runtime failed while handling a raw firehose envelope", {
-          topic: batch.topic,
-          offset: message.offset,
-          error: asErrorMessage(error),
+        const lane = laneKey(parsed.value, message.offset);
+        const previous = lanes.get(lane) ?? Promise.resolve();
+        const task = previous
+          .then(() => this.processEnvelope(parsed.value, batch, message.offset, heartbeat, isRunning, isStale))
+          .then((handled) => {
+            if (!handled) return;
+            done[index] = true;
+            advance();
+          })
+          .catch((error: unknown) => {
+            failure ??= error;
+          });
+        lanes.set(lane, task);
+        inFlight.add(task);
+        void task.finally(() => {
+          inFlight.delete(task);
+          if (lanes.get(lane) === task) lanes.delete(lane);
         });
-        throw error;
+        while (inFlight.size >= this.verifyConcurrency) {
+          await Promise.race(inFlight);
+        }
+        if (index % 100 === 99) await commitOffsetsIfNecessary();
       }
+    } catch (error) {
+      failure ??= error;
+    } finally {
+      dispatchedAt = performance.now();
+      // Never leave lanes running past this batch: after a rebalance the
+      // same partition is fetched again, and a second lane for one repo
+      // would break its ordering.
+      await Promise.all(inFlight);
+      clearInterval(keepAlive);
+      const ended = performance.now();
+      metrics.atIngressBatchSeconds.observe({ phase: "total" }, (ended - batchStarted) / 1000);
+      metrics.atIngressBatchSeconds.observe({ phase: "tail" }, (ended - dispatchedAt) / 1000);
+    }
+    if (failure !== null) throw failure;
+    await commitOffsetsIfNecessary();
+    await heartbeat();
+  }
 
-      if (!handled) {
-        throw new Error("AT ingress verifier requested a retry");
+  /**
+   * Handle one envelope, retrying in place while the verifier reports an
+   * outage. Returns false only when the consumer stopped first, so the frame
+   * stays uncommitted and is read again.
+   */
+  private async processEnvelope(
+    envelope: unknown,
+    batch: EachBatchPayload["batch"],
+    offset: string,
+    heartbeat: () => Promise<void>,
+    isRunning: () => boolean,
+    isStale: () => boolean,
+  ): Promise<boolean> {
+    // The verifier records deterministic failures on at.verify-failed.v1
+    // and reports them handled. What still comes back unhandled is a
+    // storage or broker outage that every later frame would hit too, so
+    // retry this frame in place with a growing pause. Throwing instead
+    // would restart the consumer group on every attempt.
+    for (let attempt = 1; ; attempt += 1) {
+      if (!isRunning() || isStale()) return false;
+      let handled = false;
+      let failure: unknown;
+      try {
+        handled = await this.handleRawEnvelope(envelope);
+      } catch (error) {
+        failure = error;
       }
-
-      resolveOffset(message.offset);
-      await commitOffsetsIfNecessary();
-      await heartbeat();
+      if (handled) return true;
+      if (!isRunning() || isStale()) return false;
+      const delayMs = retryDelayMs(attempt, this.retryBaseDelayMs, this.retryMaxDelayMs);
+      if (attempt === 1 || attempt % 10 === 0) {
+        this.logger.warn("AT ingress verifier could not handle a raw firehose envelope; retrying", {
+          topic: batch.topic,
+          partition: batch.partition,
+          offset,
+          attempt,
+          retryInMs: delayMs,
+          ...(failure !== undefined ? { error: asErrorMessage(failure) } : {}),
+        });
+      }
+      await this.sleepWithHeartbeat(delayMs, heartbeat);
     }
   }
 }
@@ -243,6 +435,13 @@ function readMessageValue(value: Buffer | Uint8Array | null): string | null {
   return Buffer.from(value).toString("utf8");
 }
 
+function retryDelayMs(attempt: number, baseMs: number, maxMs: number): number {
+  const exponent = Math.min(attempt - 1, 20);
+  const capped = Math.min(maxMs, baseMs * 2 ** exponent);
+  // Up to 20% jitter so replicas do not retry in step after an outage.
+  return Math.round(capped * (0.8 + Math.random() * 0.2));
+}
+
 function asErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -265,8 +464,34 @@ function asAtFirehoseRawEnvelope(event: unknown): AtFirehoseRawEnvelope | null {
       !Number.isSafeInteger(e["seq"])) return null;
   const seq = e["seq"] as number;
   if (seq < 0 && !(e["eventType"] === "#info" && seq === -1)) return null;
+  const sourceType = e["sourceType"];
+  if (sourceType !== undefined && sourceType !== "relay" && sourceType !== "pds") return null;
   const did = e["did"];
   if (did !== undefined && did !== null &&
       (typeof did !== "string" || did.length > 2048)) return null;
   return event as AtFirehoseRawEnvelope;
+}
+
+type ParsedRawMessage =
+  | { kind: "empty" }
+  | { kind: "malformed" }
+  | { kind: "envelope"; value: unknown };
+
+function parseRawMessage(value: Buffer | Uint8Array | null): ParsedRawMessage {
+  const text = readMessageValue(value);
+  if (!text) return { kind: "empty" };
+  try {
+    return { kind: "envelope", value: JSON.parse(text) };
+  } catch {
+    return { kind: "malformed" };
+  }
+}
+
+/** Frames of one repo share a lane; anything without a usable DID gets its own. */
+function laneKey(envelope: unknown, offset: string): string {
+  if (envelope && typeof envelope === "object") {
+    const did = (envelope as Record<string, unknown>)["did"];
+    if (typeof did === "string" && did.startsWith("did:") && did.length <= 2048) return did;
+  }
+  return `offset:${offset}`;
 }

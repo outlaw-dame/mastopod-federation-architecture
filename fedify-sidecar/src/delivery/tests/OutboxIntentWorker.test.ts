@@ -92,6 +92,9 @@ function makeConfig(overrides: Partial<OutboxIntentWorkerConfig> = {}): OutboxIn
     concurrency: 1,
     outboundJobMaxAttempts: 10,
     activityPubOutboundDeliveryPolicy: DEFAULT_ACTIVITYPUB_OUTBOUND_DELIVERY_POLICY,
+    // These tests pin delivery to the advertised shared inbox even for one
+    // recipient; the default (shared only for 2+ recipients) has its own tests.
+    sharedInboxMinRecipients: 1,
     ...overrides,
   };
 }
@@ -201,6 +204,51 @@ describe("OutboxIntentWorker", () => {
       "https://remote.example/inbox/team-a",
       "https://remote.example/inbox/team-b",
     ]);
+  });
+
+  it("by default sends a one-recipient target that records no decision to that recipient's own inbox", async () => {
+    const queue = makeQueue({
+      enqueueOutboundBatchForIntent: vi.fn().mockResolvedValue({ enqueued: true, jobCount: 1 }),
+    });
+    const { sharedInboxMinRecipients: _pinned, ...defaults } = makeConfig();
+    const worker = new TestOutboxIntentWorker(queue, makeRedpanda(), defaults);
+    const intent = makeIntent({
+      targets: [
+        {
+          inboxUrl: "https://inkwell.example/users/bob/inbox",
+          sharedInboxUrl: "https://inkwell.example/inbox",
+          targetDomain: "inkwell.example",
+        } as unknown as OutboxIntent["targets"][number],
+      ],
+    });
+
+    await worker.runIntent("msg-one-recipient", intent);
+
+    const jobs = queue.enqueueOutboundBatchForIntent.mock.calls[0]?.[1] as Array<{ targetInbox: string }>;
+    expect(jobs.map((job) => job.targetInbox)).toEqual(["https://inkwell.example/users/bob/inbox"]);
+  });
+
+  it("keeps the shared inbox the webhook chose for several recipients, though the snapshot keeps one of them", async () => {
+    const queue = makeQueue({
+      enqueueOutboundBatchForIntent: vi.fn().mockResolvedValue({ enqueued: true, jobCount: 1 }),
+    });
+    const { sharedInboxMinRecipients: _pinned, ...defaults } = makeConfig();
+    const worker = new TestOutboxIntentWorker(queue, makeRedpanda(), defaults);
+    const intent = makeIntent({
+      targets: [
+        {
+          inboxUrl: "https://inkwell.example/users/bob/inbox",
+          sharedInboxUrl: "https://inkwell.example/inbox",
+          deliveryUrl: "https://inkwell.example/inbox",
+          targetDomain: "inkwell.example",
+        },
+      ],
+    });
+
+    await worker.runIntent("msg-shared-group", intent);
+
+    const jobs = queue.enqueueOutboundBatchForIntent.mock.calls[0]?.[1] as Array<{ targetInbox: string }>;
+    expect(jobs.map((job) => job.targetInbox)).toEqual(["https://inkwell.example/inbox"]);
   });
 
   it("uses the personal inbox when sharedInboxUrl is absent and never invokes rediscovery", async () => {
@@ -407,5 +455,87 @@ describe("OutboxIntentWorker", () => {
 
     expect(redpanda.publishToStream1).toHaveBeenCalledTimes(1);
     expect(queue.enqueueOutboundBatchForIntent).toHaveBeenCalledTimes(1);
+  });
+});
+describe("OutboxIntentWorker relay publishing", () => {
+  const relayTarget = {
+    inboxUrl: "https://relay.test/inbox",
+    deliveryUrl: "https://relay.test/inbox",
+    targetDomain: "relay.test",
+  };
+  const provider = () => ({
+    getAcceptedRelayTargets: vi.fn().mockResolvedValue([relayTarget]),
+    isLocalRelayActor: (uri: string) => uri === "https://example.com/users/relay",
+  });
+  const inboxesOf = (queue: any) =>
+    (queue.enqueueOutboundBatchForIntent.mock.calls[0][1] as Array<{ targetInbox: string }>).map((j) => j.targetInbox);
+
+  it("adds accepted relay inboxes to a public local post", async () => {
+    const queue = makeQueue();
+    const worker = new TestOutboxIntentWorker(queue, makeRedpanda(), makeConfig({ relayTargetProvider: provider() }));
+    await worker.runIntent("msg-r1", makeIntent());
+    expect(inboxesOf(queue)).toEqual(["https://remote.example/inbox", "https://relay.test/inbox"]);
+  });
+
+  it("reaches relays even when the post has no remote followers", async () => {
+    const queue = makeQueue();
+    const worker = new TestOutboxIntentWorker(queue, makeRedpanda(), makeConfig({ relayTargetProvider: provider() }));
+    await worker.runIntent("msg-r2", makeIntent({ targets: [] }));
+    expect(inboxesOf(queue)).toEqual(["https://relay.test/inbox"]);
+  });
+
+  it.each([
+    ["unlisted", { isPublicActivity: true, isPublicIndexable: true, visibility: "unlisted" }],
+    ["followers-only", { isPublicActivity: false, isPublicIndexable: false, visibility: "followers" }],
+    ["public but not discoverable", { isPublicActivity: true, isPublicIndexable: false, visibility: "public" }],
+  ] as const)("does not relay a %s post", async (_label, meta) => {
+    const queue = makeQueue();
+    const relayTargetProvider = provider();
+    const worker = new TestOutboxIntentWorker(queue, makeRedpanda(), makeConfig({ relayTargetProvider }));
+    await worker.runIntent("msg-r3", makeIntent({ meta: meta as any }));
+    expect(inboxesOf(queue)).toEqual(["https://remote.example/inbox"]);
+  });
+
+  it("does not relay Follow/Like and never relays the relay actor's own Follow", async () => {
+    const queue = makeQueue();
+    const worker = new TestOutboxIntentWorker(queue, makeRedpanda(), makeConfig({ relayTargetProvider: provider() }));
+    await worker.runIntent("msg-r4", makeIntent({
+      activity: JSON.stringify({ id: "https://example.com/a/2", type: "Like", actor: "https://example.com/users/alice", object: "https://remote.example/n/1" }),
+    }));
+    expect(inboxesOf(queue)).toEqual(["https://remote.example/inbox"]);
+
+    const queue2 = makeQueue();
+    const worker2 = new TestOutboxIntentWorker(queue2, makeRedpanda(), makeConfig({ relayTargetProvider: provider() }));
+    await worker2.runIntent("msg-r5", makeIntent({ actorUri: "https://example.com/users/relay" }));
+    expect(inboxesOf(queue2)).toEqual(["https://remote.example/inbox"]);
+  });
+
+  it("delivers to real recipients when the relay list cannot be read", async () => {
+    const queue = makeQueue();
+    const worker = new TestOutboxIntentWorker(queue, makeRedpanda(), makeConfig({
+      relayTargetProvider: { getAcceptedRelayTargets: vi.fn().mockRejectedValue(new Error("redis down")) },
+    }));
+    await worker.runIntent("msg-r6", makeIntent());
+    expect(inboxesOf(queue)).toEqual(["https://remote.example/inbox"]);
+  });
+
+  it("relays a Delete of a public post so relays can retract it", async () => {
+    const queue = makeQueue();
+    const worker = new TestOutboxIntentWorker(queue, makeRedpanda(), makeConfig({ relayTargetProvider: provider() }));
+    await worker.runIntent("msg-r7", makeIntent({
+      activity: JSON.stringify({ id: "https://example.com/a/3", type: "Delete", actor: "https://example.com/users/alice", object: "https://example.com/objects/1" }),
+    }));
+    expect(inboxesOf(queue)).toContain("https://relay.test/inbox");
+  });
+});
+
+describe("OUTBOUND_SHARED_INBOX_MIN_RECIPIENTS", () => {
+  it("defaults to 2 and accepts whole numbers from 1", async () => {
+    const { parseSharedInboxMinRecipients } = await import("../outbox-intent-worker.js");
+    expect(parseSharedInboxMinRecipients(undefined)).toBe(2);
+    expect(parseSharedInboxMinRecipients("1")).toBe(1);
+    expect(parseSharedInboxMinRecipients("5")).toBe(5);
+    expect(parseSharedInboxMinRecipients("0")).toBe(2);
+    expect(parseSharedInboxMinRecipients("abc")).toBe(2);
   });
 });

@@ -8,7 +8,7 @@ import {
 import type { SigningClient } from "../signing/signing-client.js";
 import { metrics } from "../metrics/index.js";
 import { logger } from "../utils/logger.js";
-import { extractAttributedTo } from "../federation/replies-backfill/RepliesBackfillService.js";
+import { extractAttributedTo } from "../federation/conversation-backfill/apRefs.js";
 
 const TRANSIENT_HTTP_STATUS_CODES = new Set([408, 425, 429, 500, 502, 503, 504]);
 const MAX_JSON_RESPONSE_BYTES = 2_000_000;

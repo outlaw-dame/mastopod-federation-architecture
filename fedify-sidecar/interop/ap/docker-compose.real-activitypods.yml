@@ -21,7 +21,12 @@ services:
           - misskey.test
           - friendica.test
           - castopod.test
+          - inkwell.test
+          - peertube.test
+          - writefreely.test
+          - wafrn.test
           - activitypods.test
+          - activitypods.internal
 
   # Containerized real-ActivityPods sidecar proof. Keeping this service on the
   # interop network lets the existing development-only private-host allowlist

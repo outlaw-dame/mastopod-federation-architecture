@@ -217,6 +217,82 @@ describe("article link preview parity", () => {
     });
   });
 
+  it("accepts native Standard.site records and keeps plaintext literal and identity distinct from website URLs", async () => {
+    const translator = new AtprotoToCanonicalTranslator();
+    const uri = "at://did:plc:alice/site.standard.document/3knative";
+    const record = {
+      $type: "site.standard.document", site: "https://example.com/publication/",
+      path: "/posts/native", title: "Native article", description: "An excerpt",
+      textContent: "# Literal title\n\n<script>alert(1)</script>\n\n**not bold**",
+      publishedAt: "2026-04-03T10:00:00.000Z", tags: ["example"],
+    };
+    const intent = await translator.translate({repoDid:"did:plc:alice",uri,
+      rkey:"3knative",operation:"create",record},translationContext);
+    expect(intent?.kind).toBe("PostCreate");
+    if (intent?.kind !== "PostCreate") throw Error("Expected native article");
+    expect(intent.content).toMatchObject({kind:"article", title:record.title,
+      summary:record.description,plaintext:record.textContent,
+      externalUrl:"https://example.com/publication/posts/native"});
+    expect(intent.object.canonicalObjectId).toBe(uri);
+    expect(intent.object.canonicalUrl).toBeNull();
+    expect(intent.content.html).toContain("&lt;script&gt;");
+    expect(intent.content.html).not.toContain("<strong>");
+    expect(intent.content.html).not.toContain("<h1>");
+    expect(intent.warnings).toEqual(expect.arrayContaining([
+      expect.objectContaining({code:"AT_STANDARD_DOCUMENT_METADATA_UNMAPPED"}),
+    ]));
+    for (const envelope of [
+      {uri:"at://did:plc:bob/site.standard.document/3knative",rkey:"3knative"},
+      {uri:"at://did:plc:alice/site.standard.document/3kother",rkey:"3knative"},
+      {uri:"at://did:plc:alice/app.bsky.feed.post/3knative",rkey:"3knative"},
+      {rkey:undefined,uri:undefined},{rkey:"../other",uri:undefined},
+    ]) expect(await translator.translate({repoDid:"did:plc:alice",record,...envelope},translationContext)).toBeNull();
+    expect(mockedFetchOpenGraph).not.toHaveBeenCalled();
+    const projected=await new CanonicalToActivityPubProjector().project(intent,projectionContext);
+    expect(projected.kind).toBe("success");
+    if(projected.kind!=="success") throw Error("Expected article projection");
+    expect(projected.commands[0]?.activity["object"]).toMatchObject({
+      type:"Article", name:record.title, summary:record.description,
+      url:"https://example.com/publication/posts/native",
+    });
+    expect((projected.commands[0]?.activity["object"] as Record<string,unknown>)["id"])
+      .not.toBe("https://example.com/publication/posts/native");
+    const edited=await translator.translate({did:"did:plc:alice",eventType:"#commit",
+      commit:{collection:"site.standard.document",rkey:"3knative",operation:"update",
+        record:{...record,textContent:"New body"}}},translationContext);
+    expect(edited?.kind).toBe("PostEdit");
+    if(edited?.kind!=="PostEdit") throw Error("Expected edit");
+    expect(edited.object.canonicalObjectId).toBe(uri);
+    expect(edited.content.plaintext).toBe("New body");
+  });
+
+  it("does not fetch or invent publication ownership and refuses unsafe or labeled native records", async () => {
+    const translator=new AtprotoToCanonicalTranslator();
+    const record={$type:"site.standard.document",
+      site:"at://did:plc:alice/site.standard.publication/3kpublication",
+      title:"Publication document",publishedAt:"2026-04-03T10:00:00Z",
+      path:"/entry",textContent:"Body"};
+    const translate=(overrides:Record<string,unknown>)=>translator.translate({
+      repoDid:"did:plc:alice",rkey:"3knative",record:{...record,...overrides}
+    },translationContext);
+    const unresolved=await translate({});
+    expect(unresolved?.kind).toBe("PostCreate");
+    if(unresolved?.kind!=="PostCreate") throw Error("Expected unresolved publication");
+    expect(unresolved.content.externalUrl).toBeNull();
+    expect(unresolved.warnings).toEqual(expect.arrayContaining([
+      expect.objectContaining({code:"AT_STANDARD_PUBLICATION_UNRESOLVED"}),
+    ]));
+    for(const overrides of [
+      {site:"http://example.com"},{site:"https://user:secret@example.com"},
+      {site:"https://example.com",path:"//attacker.example"},
+      {site:"https://example.com",path:"/\\attacker.example"},
+      {site:"https://example.com?redirect=other"},
+      {publishedAt:"not a date"},{labels:{$type:"com.atproto.label.defs#selfLabels",values:[{val:"porn"}]}},
+      {site:"https://example.com",text:"legacy fallback",publishedAt:undefined},
+    ]) expect(await translate(overrides)).toBeNull();
+    expect(mockedFetchOpenGraph).not.toHaveBeenCalled();
+  });
+
   it("projects AT article previews to ActivityPub Article icons", async () => {
     mockedFetchOpenGraph.mockResolvedValue({
       uri: "https://example.com/articles/1",

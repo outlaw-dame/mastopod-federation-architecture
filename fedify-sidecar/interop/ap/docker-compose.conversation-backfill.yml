@@ -1,0 +1,10 @@
+# Overlay for the live conversation backfill proof
+# (scripts/run-conversation-backfill-proof.sh). It turns on the sidecar's MRF
+# admin API so the proof can block one real Mastodon account with a subject
+# rule, as an operator would.
+services:
+  fedify-sidecar:
+    environment:
+      ENABLE_MRF_ADMIN_API: "true"
+      MRF_ADMIN_TOKEN: interop-mrf-admin-token
+      MRF_ADMIN_STORE: redis

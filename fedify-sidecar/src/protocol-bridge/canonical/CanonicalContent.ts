@@ -59,6 +59,13 @@ export interface CanonicalAttachment {
   height?: number | null;
   focalPoint?: [number, number] | null;
   blurhash?: string | null;
+  /**
+   * "gif": a short silent video to show like a GIF (autoplay, muted, looping,
+   * no controls). Bluesky: app.bsky.embed.video `presentation: "gif"`.
+   * ActivityPub: `presentation` (http://activitypods.org/ns/core#presentation)
+   * on a video attachment; Mastodon shows any silent video as "gifv".
+   */
+  presentation?: "gif" | null;
 }
 
 export interface CanonicalLinkPreview {
