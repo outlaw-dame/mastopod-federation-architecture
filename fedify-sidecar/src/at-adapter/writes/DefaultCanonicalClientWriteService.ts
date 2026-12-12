@@ -9,10 +9,10 @@
  *   applyClientMutation → build canonical event → call projection worker →
  *   read alias back from store → publishResult → return
  *
- * This is intentionally synchronous within the process.  The existing
- * AtProjectionWorker handles the commit builder + persistence service
- * internally, so by the time each onXxx() method returns the alias store
- * contains the committed URI and CID.
+ * This is intentionally synchronous within the process.  The
+ * AtProjectionWorker commits through the account's repository shard
+ * (applyWrites), so by the time each onXxx() method returns the alias store
+ * holds the committed record's URI and CID and the commit's CID and revision.
  *
  * For multi-replica deployments: replace the direct projectionWorker calls
  * with canonical event publication to RedPanda, and wire the projection
@@ -189,7 +189,8 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
         await this.resultStore.publishResult(mutation.clientMutationId, {
           uri:  alias.atUri,
           cid:  alias.cid  ?? '',
-          commit: alias.lastRev ? { cid: alias.cid ?? '', rev: alias.lastRev } : undefined,
+          // The commit that wrote the record (its CID and revision, from the repository shard).
+          commit: alias.lastRev && alias.lastCommitCid ? { cid: alias.lastCommitCid, rev: alias.lastRev } : undefined,
         });
       }
     }

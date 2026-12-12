@@ -12,6 +12,8 @@
  *   Authenticated writes    → extract Bearer token
  *                             → sessionService.verifyAccessToken()
  *                             → xrpcServer.handleAuthenticatedRequest()
+ *   PLC identity methods    → same authentication → AtPlcIdentityXrpc
+ *                             (ActivityPods signs and submits)
  *
  * WebSocket (subscribeRepos) is handled via raw 'upgrade' events on the
  * underlying Node HTTP server, not via @fastify/websocket, since the
@@ -30,6 +32,11 @@ import {
   AT_PRIVATE_STATE_POST_ROUTES,
   type AtPrivateStateXrpc,
 } from '../blocks/AtPrivateStateXrpc.js';
+import {
+  AT_PLC_IDENTITY_GET_ROUTES,
+  AT_PLC_IDENTITY_POST_ROUTES,
+  type AtPlcIdentityXrpc,
+} from '../identity/AtPlcIdentityXrpc.js';
 
 // ---------------------------------------------------------------------------
 // Bridge options
@@ -73,6 +80,14 @@ export interface AtXrpcFastifyBridgeOptions {
    * behind the same authentication as repo writes. Omitted: not registered.
    */
   privateState?: AtPrivateStateXrpc;
+
+  /**
+   * com.atproto.identity PLC methods (requestPlcOperationSignature,
+   * signPlcOperation, submitPlcOperation, getRecommendedDidCredentials),
+   * behind the same authentication; each method checks the session's access
+   * itself. Omitted: not registered.
+   */
+  plcIdentity?: AtPlcIdentityXrpc;
 }
 
 // ---------------------------------------------------------------------------
@@ -226,6 +241,49 @@ export function registerAtXrpcRoutes(
         return reply.status(result.status).headers(privateState.headers).send(result.body);
       });
     }
+  }
+
+  // ---- com.atproto.identity PLC methods ----------------------------------
+
+  if (opts.plcIdentity) {
+    const plcIdentity = opts.plcIdentity;
+    app.register(async (scope) => {
+      // requestPlcOperationSignature has no input: some clients still send a
+      // JSON content type with an empty body, which is no input here.
+      scope.removeContentTypeParser('application/json');
+      scope.addContentTypeParser(
+        'application/json',
+        { parseAs: 'string', bodyLimit: 64 * 1024 },
+        (_req, body, done) => {
+          const text = typeof body === 'string' ? body : body.toString('utf8');
+          if (!text.trim()) return done(null, undefined);
+          try {
+            done(null, JSON.parse(text));
+          } catch {
+            const error = Object.assign(new Error('Body must be JSON'), { statusCode: 400 });
+            done(error, undefined);
+          }
+        }
+      );
+      for (const route of AT_PLC_IDENTITY_POST_ROUTES) {
+        scope.post(route, async (req: FastifyRequest, reply: FastifyReply) => {
+          const sessionCtx = await authenticate(req, reply, 'POST');
+          if (!sessionCtx) return reply;
+          const result = await plcIdentity.handle(route, req.body, sessionCtx);
+          reply.status(result.status).headers(plcIdentity.headers);
+          return result.body === undefined ? reply.send() : reply.send(result.body);
+        });
+      }
+      for (const route of AT_PLC_IDENTITY_GET_ROUTES) {
+        scope.get(route, async (req: FastifyRequest, reply: FastifyReply) => {
+          const sessionCtx = await authenticate(req, reply, 'GET');
+          if (!sessionCtx) return reply;
+          const result = await plcIdentity.handle(route, undefined, sessionCtx);
+          reply.status(result.status).headers(plcIdentity.headers);
+          return result.body === undefined ? reply.send() : reply.send(result.body);
+        });
+      }
+    });
   }
 
   // ---- Unauthenticated GET routes ----------------------------------------

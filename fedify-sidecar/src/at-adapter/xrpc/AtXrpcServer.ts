@@ -34,12 +34,12 @@ import { RepoUploadBlobRoute } from './routes/RepoUploadBlobRoute.js';
 import { RepoListMissingBlobsRoute } from './routes/RepoListMissingBlobsRoute.js';
 import type { AtAccountStatus } from './routes/SyncGetBlobRoute.js';
 import { isExternalAtprotoBinding } from '../identity/ExternalAccountMode.js';
-import { AtRecordReader } from '../repo/AtRecordReader.js';
-import { AtCarExporter } from '../repo/AtCarExporter.js';
+import { PodRepoRecordReader, type AtRecordReader } from '../repo/AtRecordReader.js';
+import type { PodRepoClient } from '../repo/PodRepoClient.js';
+import type { AtprotoRepositoryReadiness } from '../repo/AtprotoRepositoryReadiness.js';
 import type { AtBlobStore } from '../blob/AtBlobStore.js';
 import { HandleResolutionReader } from '../identity/HandleResolutionReader.js';
 import { AtFirehoseSubscriptionManager } from '../firehose/AtFirehoseSubscriptionManager.js';
-import { AtprotoRepoRegistry } from '../../atproto/repo/AtprotoRepoRegistry.js';
 import type { IdentityBindingRepository } from '../../core-domain/identity/IdentityBindingRepository.js';
 import { SyncGetRepoRoute } from './routes/SyncGetRepoRoute.js';
 import { SyncGetLatestCommitRoute } from './routes/SyncGetLatestCommitRoute.js';
@@ -48,7 +48,7 @@ import { RepoGetRecordRoute } from './routes/RepoGetRecordRoute.js';
 import { RepoListRecordsRoute } from './routes/RepoListRecordsRoute.js';
 import { IdentityResolveHandleRoute } from './routes/IdentityResolveHandleRoute.js';
 import { SubscribeReposRoute } from './routes/SubscribeReposRoute.js';
-import { DefaultRepoRevLookup } from './middleware/AtRepoRevHeader.js';
+import { PodRepoRevLookup } from './middleware/AtRepoRevHeader.js';
 import { mapToXrpcError, XrpcErrors } from './middleware/XrpcErrorMapper.js';
 // Phase 7: authenticated write + session routes
 import {
@@ -70,8 +70,12 @@ import type { AtSessionContext } from '../auth/AtSessionTypes.js';
 // ---------------------------------------------------------------------------
 
 export interface AtXrpcServerDeps {
-  recordReader: AtRecordReader;
-  carExporter: AtCarExporter;
+  /** The Pod repository service: every hosted repository's records, head and CAR come from it. */
+  podRepo: PodRepoClient;
+  /** Fails repository reads closed (503) while the repository service is not ready. */
+  repoReadiness?: Pick<AtprotoRepositoryReadiness, 'assertReady'>;
+  /** Override of the record reader (default: read from podRepo). */
+  recordReader?: AtRecordReader;
   blobStore?: AtBlobStore;
   /** Blob lifecycle (temporary vs referenced, takedowns); enables uploadBlob and the blob listing routes. */
   blobLifecycle?: AtBlobLifecycle;
@@ -83,7 +87,6 @@ export interface AtXrpcServerDeps {
   rejectLocationMetadata?: boolean;
   handleResolutionReader: HandleResolutionReader;
   firehoseSubscriptions: AtFirehoseSubscriptionManager;
-  repoRegistry: AtprotoRepoRegistry;
   /** Optional: enables handleIsCorrect round-trip in describeRepo */
   identityRepo?: IdentityBindingRepository;
   // Phase 7: write + session deps (optional — omit to disable write endpoints)
@@ -106,6 +109,15 @@ export interface AtXrpcServer {
 // ---------------------------------------------------------------------------
 // Security headers applied to every HTTP response
 // ---------------------------------------------------------------------------
+
+/** Routes answered from the Pod repository service. */
+const REPO_READ_ROUTES = new Set([
+  '/xrpc/com.atproto.sync.getRepo',
+  '/xrpc/com.atproto.sync.getLatestCommit',
+  '/xrpc/com.atproto.repo.getRecord',
+  '/xrpc/com.atproto.repo.listRecords',
+  '/xrpc/com.atproto.repo.describeRepo',
+]);
 
 const SECURITY_HEADERS: Record<string, string> = {
   'X-Content-Type-Options': 'nosniff',
@@ -139,19 +151,18 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
   private readonly describeRepoRoute: RepoDescribeRepoRoute | null;
 
   constructor(private readonly deps: AtXrpcServerDeps) {
-    const revLookup = new DefaultRepoRevLookup(deps.repoRegistry);
+    const revLookup = new PodRepoRevLookup(deps.podRepo);
+    const recordReader = deps.recordReader ?? new PodRepoRecordReader(deps.handleResolutionReader, deps.podRepo);
 
     this.getRepoRoute = new SyncGetRepoRoute({
-      carExporter: deps.carExporter,
+      podRepo: deps.podRepo,
       handleResolutionReader: deps.handleResolutionReader,
-      repoRegistry: deps.repoRegistry,
       identityRepo: deps.identityRepo,
     });
 
     this.getLatestCommitRoute = new SyncGetLatestCommitRoute(
-      deps.repoRegistry,
+      deps.podRepo,
       deps.handleResolutionReader,
-      revLookup,
       deps.identityRepo
     );
 
@@ -189,14 +200,14 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
       : null;
 
     this.getRecordRoute = new RepoGetRecordRoute(
-      deps.recordReader,
+      recordReader,
       deps.handleResolutionReader,
       revLookup,
       deps.identityRepo
     );
 
     this.listRecordsRoute = new RepoListRecordsRoute(
-      deps.recordReader,
+      recordReader,
       deps.handleResolutionReader,
       revLookup,
       deps.identityRepo
@@ -247,7 +258,7 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
       : null;
 
     this.describeRepoRoute = new RepoDescribeRepoRoute(
-      deps.repoRegistry,
+      deps.podRepo,
       deps.handleResolutionReader,
       deps.identityRepo
     );
@@ -288,6 +299,11 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
       const reverse = query["reverse"] as string | undefined;
       const handle = query["handle"] as string | undefined;
       const limitValue = query["limit"] as string | undefined;
+
+      if (method === 'GET' && REPO_READ_ROUTES.has(path)) {
+        // Fail closed while the repository service is not ready.
+        await this.deps.repoReadiness?.assertReady();
+      }
 
       if (method === 'GET' && path === '/xrpc/com.atproto.sync.getRepo') {
         result = await this.getRepoRoute.handle(did as string, since);

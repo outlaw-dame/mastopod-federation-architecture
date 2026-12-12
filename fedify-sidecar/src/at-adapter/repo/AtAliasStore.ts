@@ -24,6 +24,8 @@ export interface AtAliasRecord {
   atUri: string;
   cid?: string | null;
   lastRev?: string | null;
+  /** CID of the commit that last wrote this record (its revision is lastRev). */
+  lastCommitCid?: string | null;
   createdAt: string;
   updatedAt: string;
   deletedAt?: string | null;
@@ -40,7 +42,7 @@ export interface AtAliasStore {
   getByCanonicalRefId(canonicalRefId: string): Promise<AtAliasRecord | null>;
   put(alias: AtAliasRecord): Promise<void>;
   markDeleted(canonicalRefId: string, deletedAt: string): Promise<void>;
-  updateCidAndRev(canonicalRefId: string, cid: string, rev: string): Promise<void>;
+  updateCidAndRev(canonicalRefId: string, cid: string, rev: string, commitCid?: string): Promise<void>;
   listByDid(did: string): Promise<AtAliasRecord[]>;
   listActive(): Promise<AtAliasRecord[]>;
 }
@@ -64,11 +66,12 @@ export class InMemoryAtAliasStore implements AtAliasStore {
     }
   }
 
-  async updateCidAndRev(canonicalRefId: string, cid: string, rev: string): Promise<void> {
+  async updateCidAndRev(canonicalRefId: string, cid: string, rev: string, commitCid?: string): Promise<void> {
     const alias = this.aliases.get(canonicalRefId);
     if (alias) {
       alias.cid = cid;
       alias.lastRev = rev;
+      if (commitCid !== undefined) alias.lastCommitCid = commitCid;
       alias.updatedAt = new Date().toISOString();
     }
   }
@@ -129,11 +132,12 @@ export class RedisAtAliasStore implements AtAliasStore {
     }
   }
 
-  async updateCidAndRev(canonicalRefId: string, cid: string, rev: string): Promise<void> {
+  async updateCidAndRev(canonicalRefId: string, cid: string, rev: string, commitCid?: string): Promise<void> {
     const alias = await this.getByCanonicalRefId(canonicalRefId);
     if (alias) {
       alias.cid = cid;
       alias.lastRev = rev;
+      if (commitCid !== undefined) alias.lastCommitCid = commitCid;
       alias.updatedAt = new Date().toISOString();
       await this.put(alias);
     }

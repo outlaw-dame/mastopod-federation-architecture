@@ -46,6 +46,12 @@ export interface OutboxIntentWorkerConfig {
    * Mastodon and Pleroma publish to relays, so relays can re-share them.
    */
   relayTargetProvider?: RelayTargetProvider;
+  /**
+   * Fewest distinct recipients behind a shared inbox before it is used
+   * (default 2). 1 sends to any advertised shared inbox, the old behaviour
+   * (escape hatch: OUTBOUND_SHARED_INBOX_MIN_RECIPIENTS=1).
+   */
+  sharedInboxMinRecipients?: number;
 }
 
 export interface RelayTargetProvider {
@@ -211,9 +217,19 @@ export class OutboxIntentWorker {
       // remote actor again here merely to discover a shared inbox. This keeps
       // shared-inbox use optional: supplied exact endpoint when known, personal
       // inbox fallback when absent.
+      // A shared inbox is used only when it saves requests (two or more
+      // recipients behind it); a one-to-one activity such as a Follow goes
+      // to the recipient's own inbox, as Mastodon sends it. The webhook
+      // boundary decides that with the whole recipient set and keeps one
+      // target per shared inbox, so a target's recorded deliveryUrl is kept
+      // here; the threshold applies only to targets that carry none.
       const normalizedTargets = normalizeAndDedupeOutboundTargets(
         intent.targets,
-        { maxTargetsPerRequest: Math.max(intent.targets.length, 1) },
+        {
+          maxTargetsPerRequest: Math.max(intent.targets.length, 1),
+          sharedInboxMinRecipients: this.config.sharedInboxMinRecipients ?? 2,
+          honorDecidedDeliveryUrl: true,
+        },
       );
       if (normalizedTargets.targets.length === 0) {
         throw new OutboxIntentProcessingError(
@@ -563,8 +579,14 @@ export function createOutboxIntentWorker(
     concurrency: parseInt(process.env["OUTBOX_INTENT_CONCURRENCY"] || "8", 10),
     outboundJobMaxAttempts: parseInt(process.env["OUTBOUND_MAX_ATTEMPTS"] || "10", 10),
     delayScheduler: createRedisOutboxIntentDelaySchedulerFromEnv(),
+    sharedInboxMinRecipients: parseSharedInboxMinRecipients(process.env["OUTBOUND_SHARED_INBOX_MIN_RECIPIENTS"]),
     ...overrides,
   };
 
   return new OutboxIntentWorker(queue, redpanda, config);
+}
+/** OUTBOUND_SHARED_INBOX_MIN_RECIPIENTS: a whole number from 1; default 2. */
+export function parseSharedInboxMinRecipients(raw: string | undefined): number {
+  const value = Number.parseInt(String(raw ?? "").trim(), 10);
+  return Number.isInteger(value) && value >= 1 && value <= 1_000_000 ? value : 2;
 }

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { recordingRepoWriter } from '../../at-adapter/repo/tests/recordingRepoWriter.js';
 import { DefaultAtProjectionPolicy } from "../../at-adapter/projection/AtProjectionPolicy.js";
 import { DefaultAtProjectionWorker } from "../../at-adapter/projection/AtProjectionWorker.js";
 import { InMemoryAtAliasStore } from "../../at-adapter/repo/AtAliasStore.js";
@@ -15,35 +16,20 @@ describe("native AT video write path", () => {
         status: "active",
       }),
     };
-    const repoRegistry = {
-      getRepoState: vi.fn().mockResolvedValue({
-        did: "did:plc:alice",
-        rev: "1",
-      }),
-      update: vi.fn().mockResolvedValue(undefined),
-    };
     const postSerializer = {
       serialize: vi.fn().mockResolvedValue({
         $type: "app.bsky.feed.post",
         text: "should not be used",
       }),
     };
-    const commitBuilder = {
-      buildCommit: vi.fn().mockResolvedValue({
-        rev: "2",
-        commitCid: "bafy-commit-video",
-      }),
-    };
-    const persistenceService = {
-      persist: vi.fn().mockResolvedValue(undefined),
-    };
+    const repoWriter = recordingRepoWriter();
     const eventPublisher = {
       publish: vi.fn().mockResolvedValue(undefined),
     };
     const projectionWorker = new DefaultAtProjectionWorker(
       new DefaultAtProjectionPolicy(),
       identityRepo as any,
-      repoRegistry as any,
+      repoWriter as any,
       {} as any,
       postSerializer as any,
       {} as any,
@@ -52,8 +38,6 @@ describe("native AT video write path", () => {
         profileRkey: vi.fn(),
       } as any,
       aliasStore,
-      commitBuilder as any,
-      persistenceService as any,
       eventPublisher as any,
       {
         mediaResolver: {} as any,
@@ -65,8 +49,7 @@ describe("native AT video write path", () => {
         followSerializer: {} as any,
         likeSerializer: {} as any,
         repostSerializer: {} as any,
-      },
-    );
+      });
     const resultStore = {
       publishResult: vi.fn().mockResolvedValue(undefined),
     };

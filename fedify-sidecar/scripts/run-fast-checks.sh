@@ -53,6 +53,7 @@ npm exec -- vitest run \
   src/protocol-bridge/tests/ProtocolBridgeArticleLinkPreview.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeArticleUpdateRoundTrip.test.ts \
   src/at-adapter/blocks/tests/AtRemoteBlockChecker.test.ts \
+  src/at-adapter/identity/AtPlcIdentityXrpc.test.ts \
   src/utils/tests/textSanitize.test.ts \
   src/protocol-bridge/tests/OpenGraphSecurity.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeQuoteSafeBrowsingFlow.test.ts \
@@ -71,6 +72,11 @@ npm exec -- vitest run \
   src/atproto/repo/AtprotoRepoRegistry.collection-index.test.ts \
   src/atproto/repo/AtprotoRepoRegistry.exec-errors.test.ts \
   src/at-adapter/repo/AtprotoRepositoryReadiness.test.ts \
+  src/at-adapter/repo/tests/PodRepoClient.test.ts \
+  src/at-adapter/xrpc/tests/RepoXrpcRealRepo.test.ts \
+  src/at-adapter/tests/Phase7Regression.test.ts \
+  src/at-adapter/tests/AtFirehosePublisher.test.ts \
+  src/protocol-bridge/tests/RealRepoProtocolParity.test.ts \
   src/protocol-bridge/identity/ObservedAtIdentityStore.scalability.test.ts \
   src/protocol-bridge/notifications/tests/CanonicalNotificationConsumerReliability.test.ts \
   src/protocol-bridge/notifications/tests/CanonicalNotificationConsumerHttpGate.test.ts \

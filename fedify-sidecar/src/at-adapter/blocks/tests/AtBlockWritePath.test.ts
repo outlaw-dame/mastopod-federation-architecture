@@ -4,6 +4,7 @@
  * block at write time.
  */
 import { describe, expect, it, vi } from "vitest";
+import { recordingRepoWriter } from '../../repo/tests/recordingRepoWriter.js';
 import { DefaultAtWriteNormalizer } from "../../writes/DefaultAtWriteNormalizer.js";
 import { DefaultAtWritePolicyGate } from "../../writes/DefaultAtWritePolicyGate.js";
 import { DefaultAtWriteGateway } from "../../writes/DefaultAtWriteGateway.js";
@@ -259,25 +260,17 @@ describe("app.bsky.graph.block on the write path", () => {
 describe("block records through the canonical write service and projection", () => {
   function projectionHarness() {
     const aliasStore = new InMemoryAtAliasStore();
-    const commitBuilder = {
-      buildCommit: vi.fn(async (_state: unknown, ops: unknown[]) => ({ did: ALICE, rev: "2", commitCid: "bafy-commit", ops })),
-    };
+    const repoWriter = recordingRepoWriter();
     const identityRepo = { getByCanonicalAccountId: vi.fn().mockResolvedValue(activeBinding) };
     const worker = new DefaultAtProjectionWorker(
       { canProjectSocialAction: vi.fn().mockReturnValue({ allowed: true }) } as any,
       identityRepo as any,
-      {
-        getRepoState: vi.fn().mockResolvedValue({ did: ALICE, rev: "1", rootCid: "bafy-root", collections: [], status: "active" }),
-        register: vi.fn(),
-        update: vi.fn(),
-      } as any,
+      repoWriter as any,
       {} as any,
       {} as any,
       {} as any,
       { postRkey: vi.fn().mockReturnValue("3kgenerated") } as any,
       aliasStore,
-      commitBuilder as any,
-      { persist: vi.fn().mockResolvedValue(undefined) } as any,
       { publish: vi.fn().mockResolvedValue(undefined) } as any,
       {
         mediaResolver: {} as any,
@@ -289,8 +282,7 @@ describe("block records through the canonical write service and projection", () 
         followSerializer: {} as any,
         likeSerializer: {} as any,
         repostSerializer: {} as any,
-      },
-    );
+      });
     const notifier = { notify: vi.fn(async (_event: any) => undefined) };
     const relations = new AtBlockRelationService({
       store: new InMemoryAtBlockRelationStore(),
@@ -305,7 +297,7 @@ describe("block records through the canonical write service and projection", () 
       identityRepo: identityRepo as any,
       blockObserver: relations,
     });
-    return { service, aliasStore, commitBuilder, relations, resultStore, notifier };
+    return { service, aliasStore, repoWriter, relations, resultStore, notifier };
   }
 
   /** Settings blocks (AtBlockWriteService) through the real normalizer and canonical write service. */
@@ -328,6 +320,7 @@ describe("block records through the canonical write service and projection", () 
         getByAtprotoHandle: vi.fn().mockResolvedValue(null),
       },
       aliasStore: harness.aliasStore,
+      repo: harness.repoWriter,
     });
   }
 
@@ -344,7 +337,7 @@ describe("block records through the canonical write service and projection", () 
   });
 
   it("commits an app.bsky.graph.block record, keeps its alias and records the block", async () => {
-    const { service, aliasStore, commitBuilder, relations, resultStore } = projectionHarness();
+    const { service, aliasStore, repoWriter, relations, resultStore } = projectionHarness();
 
     await service.applyClientMutation(
       mutation("block_create", {
@@ -357,14 +350,16 @@ describe("block records through the canonical write service and projection", () 
       }),
     );
 
-    expect(commitBuilder.buildCommit).toHaveBeenCalledWith(expect.anything(), [
+    expect(repoWriter.commit).toHaveBeenCalledWith([
       expect.objectContaining({
         opType: "create",
         collection: "app.bsky.graph.block",
         rkey: "3kblock",
         record: { $type: "app.bsky.graph.block", subject: BOB, createdAt: "2026-12-04T09:00:00.000Z" },
       }),
-    ]);
+    ],
+      expect.anything(),
+    );
     expect(await aliasStore.getByCanonicalRefId("block-ref-1")).toMatchObject({
       canonicalType: "block",
       collection: "app.bsky.graph.block",
@@ -381,16 +376,18 @@ describe("block records through the canonical write service and projection", () 
       clientMutationId: "m-2",
     });
 
-    expect(commitBuilder.buildCommit).toHaveBeenLastCalledWith(expect.anything(), [
+    expect(repoWriter.commit).toHaveBeenLastCalledWith([
       expect.objectContaining({ opType: "delete", collection: "app.bsky.graph.block", rkey: "3kblock" }),
-    ]);
+    ],
+      expect.anything(),
+    );
     expect((await aliasStore.getByCanonicalRefId("block-ref-1"))?.deletedAt).toBeTruthy();
     expect(await relations.relationship(ALICE, BOB)).toEqual({ blocking: false, blockedBy: false });
   });
 
   it("putRecord over a block record replaces it: one alias, the old block ends (announced), the new one begins", async () => {
     const harness = projectionHarness();
-    const { service, aliasStore, commitBuilder, relations, notifier, resultStore } = harness;
+    const { service, aliasStore, repoWriter, relations, notifier, resultStore } = harness;
     await service.applyClientMutation(
       mutation("block_create", { _collection: "app.bsky.graph.block", _rkey: "3kblock", subject: BOB, createdAt: "2026-12-04T09:00:00.000Z" }),
     );
@@ -399,14 +396,16 @@ describe("block records through the canonical write service and projection", () 
 
     await service.applyClientMutation(put("3kblock", CAROL, "m-2"));
 
-    expect(commitBuilder.buildCommit).toHaveBeenLastCalledWith(expect.anything(), [
+    expect(repoWriter.commit).toHaveBeenLastCalledWith([
       expect.objectContaining({
         opType: "update",
         collection: "app.bsky.graph.block",
         rkey: "3kblock",
         record: { $type: "app.bsky.graph.block", subject: CAROL, createdAt: "2026-12-04T09:30:00.000Z" },
       }),
-    ]);
+    ],
+      expect.anything(),
+    );
     const live = (await aliasStore.listByDid(ALICE)).filter((alias) => !alias.deletedAt);
     expect(live).toEqual([
       expect.objectContaining({ canonicalRefId: first!.canonicalRefId, rkey: "3kblock", subjectDid: CAROL, createdAt: first!.createdAt }),
@@ -426,17 +425,21 @@ describe("block records through the canonical write service and projection", () 
     expect(await relations.relationship(ALICE, CAROL)).toEqual({ blocking: true, blockedBy: false });
     expect(await settings.unblock(OWNER, CAROL)).toEqual({ deleted: 1, subjectDid: CAROL });
     expect(await relations.relationship(ALICE, CAROL)).toEqual({ blocking: false, blockedBy: false });
-    expect(commitBuilder.buildCommit).toHaveBeenLastCalledWith(expect.anything(), [
+    expect(repoWriter.commit).toHaveBeenLastCalledWith([
       expect.objectContaining({ opType: "delete", collection: "app.bsky.graph.block", rkey: "3kblock" }),
-    ]);
+    ],
+      expect.anything(),
+    );
   });
 
   it("a putRecord to a record key with no record yet is a create; a create never takes over another record", async () => {
-    const { service, aliasStore, commitBuilder, relations } = projectionHarness();
+    const { service, aliasStore, repoWriter, relations } = projectionHarness();
     await service.applyClientMutation(put("3knew", BOB, "m-1"));
-    expect(commitBuilder.buildCommit).toHaveBeenLastCalledWith(expect.anything(), [
+    expect(repoWriter.commit).toHaveBeenLastCalledWith([
       expect.objectContaining({ opType: "create", rkey: "3knew" }),
-    ]);
+    ],
+      expect.anything(),
+    );
     await service.applyClientMutation({
       ...mutation("block_create", { _collection: "app.bsky.graph.block", _rkey: "3kother", subject: CAROL }),
       clientMutationId: "m-2",
@@ -469,6 +472,41 @@ describe("block records through the canonical write service and projection", () 
       [again.rkey, BOB],
     ]);
     expect((await settings.block(OWNER, BOB)).created).toBe(false); // idempotent from here
+  });
+
+  it("Settings: a block whose first commit failed is written again, not reported as already blocked", async () => {
+    const harness = projectionHarness();
+    const settings = settingsOver(harness);
+    const derived = blockRkey(blockCanonicalRefId(ALICE, BOB));
+    harness.repoWriter.commit.mockRejectedValueOnce(new Error("shard unavailable"));
+    await expect(settings.block(OWNER, BOB)).rejects.toThrow("shard unavailable");
+    // The alias was written before the failed commit; the repository holds no record.
+    expect((await harness.aliasStore.getByCanonicalRefId(blockCanonicalRefId(ALICE, BOB)))?.deletedAt).toBeFalsy();
+    expect(await harness.repoWriter.recordExists(ALICE, "app.bsky.graph.block", derived)).toBe(false);
+
+    expect(await settings.block(OWNER, BOB)).toMatchObject({ created: true, rkey: derived });
+    expect(harness.repoWriter.commit).toHaveBeenLastCalledWith([
+      expect.objectContaining({ opType: "create", rkey: derived }),
+    ],
+      expect.anything(),
+    );
+    expect(await harness.repoWriter.recordExists(ALICE, "app.bsky.graph.block", derived)).toBe(true);
+    expect((await settings.block(OWNER, BOB)).created).toBe(false);
+    expect(await settings.unblock(OWNER, BOB)).toEqual({ deleted: 1, subjectDid: BOB });
+    expect(await harness.repoWriter.recordExists(ALICE, "app.bsky.graph.block", derived)).toBe(false);
+  });
+
+  it("Settings: unblocking a block that never reached the repository clears it without asking the shard", async () => {
+    const harness = projectionHarness();
+    const settings = settingsOver(harness);
+    harness.repoWriter.commit.mockRejectedValueOnce(new Error("shard unavailable"));
+    await expect(settings.block(OWNER, BOB)).rejects.toThrow("shard unavailable");
+    const commits = harness.repoWriter.commit.mock.calls.length;
+
+    expect(await settings.unblock(OWNER, BOB)).toEqual({ deleted: 1, subjectDid: BOB });
+    expect(harness.repoWriter.commit.mock.calls.length).toBe(commits); // no delete sent for a record that is not there
+    expect((await harness.aliasStore.getByCanonicalRefId(blockCanonicalRefId(ALICE, BOB)))?.deletedAt).toBeTruthy();
+    expect((await settings.list(OWNER)).blocks).toEqual([]);
   });
 
   it("refuses a block record without a DID subject", async () => {

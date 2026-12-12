@@ -165,22 +165,33 @@ describe("real federation fixture bootstrap contracts", () => {
     expect(command).not.toContain("public_key' =>");
   });
 
-  it("does not mislabel hosted-service blockers or unproven candidates as coverage", () => {
+  it("labels a target covered only when the real-server lane runs it, and keeps hosted blockers blocked", () => {
     const coverage = readFileSync(
       resolve(process.cwd(), "interop/ap/EXTERNAL-IMPLEMENTATION-COVERAGE.md"),
       "utf8",
     );
+    const workflow = readFileSync(
+      resolve(process.cwd(), "../.github/workflows/activitypub-real-multi-implementation-federation.yml"),
+      "utf8",
+    );
+    const lanes = new Set([...workflow.matchAll(/^\s*- target: ([a-z]+)\s*$/gmu)].map(match => match[1]));
+    const rows = coverage.split("\n").filter(line => line.startsWith("| ") && !line.startsWith("| Target") && !line.startsWith("| ---"));
+    const covered = rows.filter(row => row.includes("| Covered: native and sidecar"));
 
-    expect(coverage).toContain("Pixelfed's MySQL database | Executable lane, but federation persistence is not yet proven");
-    expect(coverage).toContain("Exact-head candidate lane; not covered until CI proves both modes");
+    expect(covered.length).toBeGreaterThan(0);
+    for (const row of covered) {
+      const target = (row.split("|")[1] ?? "").trim().split(" ")[0]?.toLowerCase() ?? "";
+      expect(lanes.has(target), `${target} is labelled covered but has no real-server lane`).toBe(true);
+    }
+    for (const target of ["Micro.blog", "write.as", "Bandwagon"]) {
+      const row = rows.find(line => line.startsWith(`| ${target} |`));
+      expect(row).toBeDefined();
+      expect(row).toContain("Externally blocked");
+    }
     expect(coverage).toContain("Hosted Micro.blog blocker");
     expect(coverage).toContain("Hosted write.as blocker");
     expect(coverage).toContain("must not be reported as write.as coverage");
-    for (const target of ["Pixelfed", "Misskey", "Friendica", "Castopod", "Micro.blog", "write.as"]) {
-      const row = coverage.split("\n").find(line => line.startsWith(`| ${target} |`));
-      expect(row).toBeDefined();
-      expect(row).not.toMatch(/\| Covered\s*\|$/);
-    }
+    expect(coverage).toContain("`ACTIVITYPODS_SHA`");
   });
 
   it("uses an MX-reachable default for Mastodon CLI account validation", () => {
@@ -195,18 +206,26 @@ describe("real federation fixture bootstrap contracts", () => {
     expect(script).not.toMatch(/EMAIL=.*@(example\.(?:com|net|org)|localhost)/);
   });
 
-  it("migrates Bonfire with its documented release task before app startup", () => {
+  it("lets Bonfire migrate on first start, as its 1.1.2 guide says, and waits for the schema", () => {
     const script = readFileSync(
       resolve(process.cwd(), "interop/ap/scripts/bootstrap-bonfire-account.sh"),
       "utf8",
     );
-    const migrateIndex = script.indexOf(
-      "compose run --rm bonfire-app bin/bonfire eval 'Bonfire.Common.Repo.migrate()'",
-    );
+    // A separate migrate eval before start fails on 1.1.2 (CREATE INDEX
+    // CONCURRENTLY inside a transaction).
+    expect(script).not.toContain("compose run --rm bonfire-app bin/bonfire eval 'Bonfire.Common.Repo.migrate()'");
     const startIndex = script.indexOf("compose up -d bonfire-app");
-
-    expect(migrateIndex).toBeGreaterThan(-1);
-    expect(startIndex).toBeGreaterThan(migrateIndex);
+    const schemaProbeIndex = script.indexOf("AP_INTEROP_SCHEMA_READY");
+    expect(startIndex).toBeGreaterThan(-1);
+    expect(schemaProbeIndex).toBeGreaterThan(startIndex);
+    // Sign-up needs the boundary circles from later migrations; the endpoint
+    // starts only after the auto-migrator, so the probe waits for it.
+    expect(script).toContain("is_pid(Process.whereis(Bonfire.Web.Endpoint))");
+    // Prod config ships with federation off; the fixture turns the instance setting on and checks it.
+    expect(script).toContain("Bonfire.Federate.ActivityPub.set_federating(:instance, true)");
+    expect(script).toContain("ActivityPub.Config.federating?() == true");
+    // Mint verifies with the OTP trust store, not certifi, so the harness CA goes there too.
+    expect(script).toContain(":public_key.cacerts_load()");
   });
 
   it("resolves CI compose overlays from the repository workspace before querying persistence", () => {

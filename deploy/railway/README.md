@@ -102,9 +102,14 @@ without a code change.
 Not in staging at first: OpenSearch (`ENABLE_OPENSEARCH_INDEXER=false`,
 search is not exercised), PDQ hashing (`PDQ_HASH_SERVICE_BASE_URL` empty).
 
-Redis: the existing `Redis` service, with the sidecar on database 4 and the
-media pipeline on database 5 (the pod uses 0–3). It moves to Valkey when the
-Valkey change merges.
+Valkey (set up Dec 5): the `valkey` service, `valkey/valkey:9.1.4-alpine`
+pinned by digest, AOF `everysec` on a volume, `maxmemory` 512 MB
+(`VALKEY_MAXMEMORY`) with `noeviction`, 1 GB container limit, a password
+Railway generated, private network only. The sidecar uses database 4, the
+media pipeline and its workers database 5, the pod 0–3, all as
+`${{valkey.VALKEY_URL}}/N`. It started empty (Redis 8.2 data can't be loaded
+into Valkey; staging has no real accounts). The old `Redis` service stays
+until the first deploys on Valkey pass, then it is removed.
 
 ### Secrets
 
@@ -140,7 +145,7 @@ together. The ActivityPods backend runs the same check.
 ### Key variables
 
 Sidecar: `NODE_ENV=production`, `PORT=8080`, `HOST=0.0.0.0`, `DOMAIN` and
-`BASE_URL` (its public domain), `REDIS_URL=redis://…redis.railway.internal:6379/4`,
+`BASE_URL` (its public domain), `REDIS_URL=${{valkey.VALKEY_URL}}/4`,
 `REDPANDA_BROKERS=redpanda.railway.internal:9092`,
 `ACTIVITYPODS_URL=http://pod-backend.railway.internal:3000`,
 `SIGNING_API_URL=…/api/internal/signatures/batch`, the tokens above,
@@ -148,7 +153,7 @@ Sidecar: `NODE_ENV=production`, `PORT=8080`, `HOST=0.0.0.0`, `DOMAIN` and
 public origin), `LOG_FORMAT=json`.
 
 Media pipeline (API and workers): `NODE_ENV=production`, `PORT=8090`,
-`REDIS_URL=…/5`, `INTERNAL_BEARER_TOKEN`, `S3_*` from `media-public`,
+`REDIS_URL=${{valkey.VALKEY_URL}}/5`, `INTERNAL_BEARER_TOKEN`, `S3_*` from `media-public`,
 `MEDIA_PRIVATE_STORE=s3` with `MEDIA_PRIVATE_S3_*` from `media-private`,
 `MEDIA_PRIVATE_BASE_URL`, `MEDIA_URL_SIGNING_SECRET`,
 `ACTIVITYPODS_MEDIA_SOURCE_BASE_URL=http://pod-backend.railway.internal:3000`,
@@ -161,6 +166,8 @@ month. Measured on Dec 4, the services already there (Fuseki, Postgres, Redis, t
 restore rehearsal) use about 0.4 GB together. The lean layout adds an
 estimated 1.8 GB (pod backend, sidecar, media pipeline API, one worker
 process, Redpanda at 512 MB): about $24 a month for the whole of staging.
+Valkey replaces Redis at about the same cost (tens of MB idle, well under $1 a
+month); until the old `Redis` service is removed, both run.
 
 ## Rolling back by hand
 

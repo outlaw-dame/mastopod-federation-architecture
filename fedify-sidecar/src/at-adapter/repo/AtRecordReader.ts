@@ -1,18 +1,17 @@
 /**
- * V6.5 Phase 4: AT Record Reader
+ * AT Record Reader: getRecord and listRecords for hosted repositories.
  *
- * Shared read abstraction for getRecord, listRecords, and firehose backfill.
- * All reads are sourced from the durable alias/record store, not from Redis.
+ * Records are read from the account's real repository on its Pod repository shard (PodRepoClient): the full record
+ * value and its CID as committed, never the alias store's bookkeeping.
  *
  * Security:
- *   - All input parameters are validated before any storage access.
- *   - Internal errors are caught and re-thrown as typed errors to prevent
- *     information leakage.
+ *   - Inputs are validated by the routes and again by the client (DID grammar) before any request.
+ *   - A missing record answers null (RecordNotFound at the route); every other shard error propagates to the XRPC
+ *     error mapper, which never exposes internal detail.
  */
 
 import { HandleResolutionReader } from '../identity/HandleResolutionReader.js';
-import { AtAliasStore } from './AtAliasStore.js';
-import { AtprotoRepoRegistry } from '../../atproto/repo/AtprotoRepoRegistry.js';
+import { PodRepoError, type PodRepoClient } from './PodRepoClient.js';
 
 export interface AtStoredRecord {
   did: string;
@@ -43,11 +42,10 @@ export interface AtRecordReader {
   listRecords(input: ListRecordsInput): Promise<ListRecordsResult>;
 }
 
-export class DefaultAtRecordReader implements AtRecordReader {
+export class PodRepoRecordReader implements AtRecordReader {
   constructor(
     private readonly handleResolver: HandleResolutionReader,
-    private readonly aliasStore: AtAliasStore,
-    private readonly repoRegistry: AtprotoRepoRegistry
+    private readonly podRepo: PodRepoClient
   ) {}
 
   async getRecord(
@@ -58,76 +56,50 @@ export class DefaultAtRecordReader implements AtRecordReader {
   ): Promise<AtStoredRecord | null> {
     const resolved = await this.handleResolver.resolveRepoInput(repo);
     if (!resolved) return null;
-
-    const aliases = await this.aliasStore.listByDid(resolved.did);
-    const alias = aliases.find(
-      a => a.collection === collection && a.rkey === rkey && !a.deletedAt
-    );
-
-    if (!alias || !alias.cid) return null;
-
-    // CID pinning: if a specific CID was requested, verify it matches.
-    if (cid && alias.cid !== cid) return null;
-
-    return {
-      did: resolved.did,
-      collection,
-      rkey,
-      uri: alias.atUri,
-      cid: alias.cid,
-      value: { $type: collection },
-      indexedAt: alias.updatedAt
-    };
+    try {
+      const record = await this.podRepo.getRecord(resolved.did, collection, rkey, cid);
+      return {
+        did: resolved.did,
+        collection,
+        rkey,
+        uri: record.uri,
+        cid: record.cid,
+        value: record.value,
+        indexedAt: new Date().toISOString(),
+      };
+    } catch (error) {
+      if (error instanceof PodRepoError && error.status === 404 && error.error === 'RecordNotFound') return null;
+      throw error;
+    }
   }
 
   async listRecords(input: ListRecordsInput): Promise<ListRecordsResult> {
     const resolved = await this.handleResolver.resolveRepoInput(input.repo);
     if (!resolved) {
-      throw new Error(`Repo not found: ${input.repo}`);
+      throw new PodRepoError(404, 'RepoNotFound', 'Repository not found');
     }
-
-    const repoState = await this.repoRegistry.getByDid(resolved.did);
-
-    const aliases = await this.aliasStore.listByDid(resolved.did);
-    let filtered = aliases.filter(
-      a => a.collection === input.collection && !a.deletedAt
-    );
-
-    // Deterministic sort by rkey for stable pagination.
-    filtered.sort((a, b) => {
-      const cmp = a.rkey.localeCompare(b.rkey);
-      return input.reverse ? -cmp : cmp;
-    });
-
-    // Apply cursor (exclusive).
-    if (input.cursor) {
-      const idx = filtered.findIndex(a => a.rkey === input.cursor);
-      if (idx >= 0) filtered = filtered.slice(idx + 1);
-    }
-
-    const limit = input.limit ?? 50;
-    const paginated = filtered.slice(0, limit);
-
-    const lastRecord = paginated[paginated.length - 1];
-    const nextCursor =
-      paginated.length === limit && filtered.length > limit && lastRecord
-        ? lastRecord.rkey
-        : undefined;
-
-    const records: AtStoredRecord[] = paginated.map(alias => ({
+    const page = await this.podRepo.listRecords({
       did: resolved.did,
-      collection: alias.collection,
-      rkey: alias.rkey,
-      uri: alias.atUri,
-      cid: alias.cid ?? 'mock-cid',
-      value: { $type: alias.collection },
-      indexedAt: alias.updatedAt
-    }));
-
+      collection: input.collection,
+      ...(input.limit !== undefined ? { limit: input.limit } : {}),
+      ...(input.cursor ? { cursor: input.cursor } : {}),
+      ...(input.reverse ? { reverse: true } : {}),
+    });
+    const now = new Date().toISOString();
     return {
-      records,
-      cursor: nextCursor,
-      repoRev: repoState?.rev
+      records: page.records.map((record) => {
+        const rkey = record.uri.slice(record.uri.lastIndexOf('/') + 1);
+        return {
+          did: resolved.did,
+          collection: input.collection,
+          rkey,
+          uri: record.uri,
+          cid: record.cid,
+          value: record.value,
+          indexedAt: now,
+        };
+      }),
+      ...(page.cursor ? { cursor: page.cursor } : {}),
     };
   }
 }
