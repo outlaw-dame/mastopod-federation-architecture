@@ -17,6 +17,11 @@ function cursor(updatedAt: string, canonicalAccountId: string): string {
   return Buffer.from(JSON.stringify({ updatedAt, canonicalAccountId }), 'utf8').toString('base64url');
 }
 
+/** A replay base rewound by the overlap, as the service makes it: version 2, before every account id. */
+function rewound(updatedAt: string): string {
+  return Buffer.from(JSON.stringify({ v: 2, updatedAt, canonicalAccountId: '!' }), 'utf8').toString('base64url');
+}
+
 function projection(name: string, updatedAt: string): BackendIdentityProjection {
   return {
     canonicalAccountId: `https://pod.example/${name}/profile/card#me`,
@@ -74,7 +79,7 @@ type MutableWarmup = {
 describe('IdentityWarmupService durable replay pass proof', () => {
   it('persists a post-horizon pass start across pages and clears after that full pass completes', async () => {
     const target = cursor('2026-08-14T20:00:00.000Z', 'https://pod.example/z/profile/card#me');
-    const base = cursor('2026-08-14T19:59:00.000Z', '\u0000');
+    const base = rewound('2026-08-14T19:59:00.000Z');
     const page1 = cursor('2026-08-14T19:59:30.000Z', 'https://pod.example/m/profile/card#me');
     const store = makeCursorStore(target, {
       cursor: base,
@@ -133,7 +138,7 @@ describe('IdentityWarmupService durable replay pass proof', () => {
   it('invalidates the pass-start proof when forward progress extends the replay target', async () => {
     const target = cursor('2026-08-14T20:00:00.000Z', 'https://pod.example/z/profile/card#me');
     const forward = cursor('2026-08-14T20:00:02.000Z', 'https://pod.example/new/profile/card#me');
-    const base = cursor('2026-08-14T19:59:00.000Z', '\u0000');
+    const base = rewound('2026-08-14T19:59:00.000Z');
     const page1 = cursor('2026-08-14T19:59:30.000Z', 'https://pod.example/m/profile/card#me');
     const store = makeCursorStore(target, {
       cursor: page1,
@@ -198,7 +203,7 @@ describe('RedisIdentityWarmCursorStore replay pass persistence', () => {
       }),
     };
     const store = new RedisIdentityWarmCursorStore(redis);
-    const base = cursor('2026-08-14T19:59:00.000Z', '\u0000');
+    const base = rewound('2026-08-14T19:59:00.000Z');
     const target = cursor('2026-08-14T20:00:00.000Z', 'https://pod.example/z/profile/card#me');
 
     await store.setReplayState({

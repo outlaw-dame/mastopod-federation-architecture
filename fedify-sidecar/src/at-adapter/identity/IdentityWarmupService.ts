@@ -418,15 +418,17 @@ function sanitizeReplayState(
   const targetCursor = sanitizeCursor(state.targetCursor);
   if (!targetCursor) return null;
 
-  const cursor = state.cursor === null ? null : sanitizeCursor(state.cursor);
+  const rawCursor = state.cursor === null ? null : sanitizeCursor(state.cursor);
+  const cursor = rawCursor ? upgradeLegacyRewoundCursor(rawCursor) : rawCursor;
   if (state.cursor !== null && !cursor) return null;
 
   const hasBaseCursor = Object.prototype.hasOwnProperty.call(state, 'baseCursor');
-  const baseCursor = hasBaseCursor
+  const rawBase = hasBaseCursor
     ? state.baseCursor === null
       ? null
       : sanitizeCursor(state.baseCursor)
     : cursor;
+  const baseCursor = rawBase ? upgradeLegacyRewoundCursor(rawBase) : rawBase;
   if (hasBaseCursor && state.baseCursor !== null && !baseCursor) return null;
 
   const settleUntilMs =
@@ -457,10 +459,30 @@ function rewindCursor(cursor: string | null, overlapMs: number): string | null {
   if (!Number.isFinite(updatedAtMs)) return cursor;
 
   const rewoundUpdatedAt = new Date(Math.max(0, updatedAtMs - overlapMs)).toISOString();
-  return encodeCursor({
-    updatedAt: rewoundUpdatedAt,
-    canonicalAccountId: '\u0000',
-  });
+  return encodeRewoundCursor(rewoundUpdatedAt);
+}
+
+/**
+ * A lower bound made by rewinding: every change at or after `updatedAt`. It is a version 2 cursor of the backend's
+ * change feed (internal-identity-changes), whose keyset compares the account id as a plain string: `!` sorts before
+ * every WebID. The backend sends an unversioned cursor to identitybindings.list, which only takes a real WebID there,
+ * so the former `\u0000` placeholder without a version was refused (INVALID_CURSOR) on every replay poll.
+ */
+const REWOUND_ACCOUNT_ID = '!';
+const BACKEND_CURSOR_VERSION = 2;
+
+function encodeRewoundCursor(updatedAt: string): string {
+  return Buffer.from(
+    JSON.stringify({ v: BACKEND_CURSOR_VERSION, updatedAt, canonicalAccountId: REWOUND_ACCOUNT_ID }),
+    'utf8',
+  ).toString('base64url');
+}
+
+/** A rewound cursor stored before the fix (`\u0000`, no version), made valid; any other cursor unchanged. */
+function upgradeLegacyRewoundCursor(cursor: string): string {
+  const parsed = parseCursor(cursor);
+  if (!parsed || parsed.canonicalAccountId !== '\u0000') return cursor;
+  return encodeRewoundCursor(parsed.updatedAt);
 }
 
 function selectNewestCursor(current: string | null, candidate: string | null): string | null {
@@ -514,9 +536,6 @@ function parseCursor(
   }
 }
 
-function encodeCursor(cursor: { updatedAt: string; canonicalAccountId: string }): string {
-  return Buffer.from(JSON.stringify(cursor), 'utf8').toString('base64url');
-}
 
 function createFetchError(statusCode: number, body: string) {
   const error = new Error(`Identity warmup failed (${statusCode}): ${body}`);

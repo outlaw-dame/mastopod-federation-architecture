@@ -13,6 +13,11 @@ function cursor(updatedAt: string, canonicalAccountId: string): string {
   return Buffer.from(JSON.stringify({ updatedAt, canonicalAccountId }), 'utf8').toString('base64url');
 }
 
+/** A replay base rewound by the overlap, as the service makes it: version 2, before every account id. */
+function rewound(updatedAt: string): string {
+  return Buffer.from(JSON.stringify({ v: 2, updatedAt, canonicalAccountId: '!' }), 'utf8').toString('base64url');
+}
+
 function projection(name: string, updatedAt: string): BackendIdentityProjection {
   return {
     canonicalAccountId: `https://pod.example/${name}/profile/card#me`,
@@ -297,7 +302,7 @@ describe('IdentityWarmupService forward progress', () => {
 
   it('re-sweeps the replay base until the late-arrival horizon has elapsed', async () => {
     const highWater = cursor('2026-08-14T20:00:00.000Z', 'https://pod.example/z/profile/card#me');
-    const base = cursor('2026-08-14T19:59:00.000Z', '\u0000');
+    const base = rewound('2026-08-14T19:59:00.000Z');
     const nearTarget = cursor('2026-08-14T19:59:50.000Z', 'https://pod.example/y/profile/card#me');
     const store = makeCursorStore(highWater);
     store.replay = {
