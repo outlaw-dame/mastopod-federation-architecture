@@ -16,17 +16,9 @@ jobs:
           docker pull -q "$img"
           docker run --rm --entrypoint /bin/sh "$img" -c '
             cd /app/packages/backend
-            ls; ls routes
-            echo "=== route registrations"
-            grep -rnE "app\.(post|get)\(\s*[\x27\"]/api/(login|follow|v[0-9]+/createPost|createPost|user/follow)" routes | head -40
-            grep -rnE "(post|get)\([^,]*(login|follow|createPost)" routes | head -60
-            for f in $(grep -rlE "createPost|/follow" routes | head -6); do echo "=== $f"; sed -n "1,400p" "$f"; done
-            echo "=== login"
-            grep -rn "login" routes/users.ts | head
-            grep -n "/api/login" -A60 routes/users.ts | head -90
-            echo "=== follow util"
-            ls utils/activitypub | head -80
-            for f in $(find . -path ./node_modules -prune -o -name "*ollow*.ts" -print | grep -v node_modules | head -10); do echo "=== $f"; sed -n "1,200p" "$f"; done
-            echo "=== inbox create note"
-            ls activitypub 2>/dev/null | head -80
+            echo "=== authenticateToken"; cat utils/authenticateToken.ts
+            echo "=== login route"; grep -rn "/api/login" routes | head
+            f=$(grep -rln "/api/login" routes | head -1); grep -n "/api/login" -A70 "$f" | head -90
+            echo "=== createPost route"; grep -rn "v3/createPost" routes | grep -v spec | head
+            echo "=== follow service"; sed -n "1,140p" services/follow.ts
           '
