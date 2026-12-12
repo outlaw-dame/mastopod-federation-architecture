@@ -11,8 +11,8 @@ import { DefaultAtAccountResolver } from '../../auth/DefaultAtAccountResolver.js
 import { DefaultAtSessionService } from '../../auth/DefaultAtSessionService.js';
 import { DefaultAtSessionTokenService } from '../../auth/DefaultAtSessionTokenService.js';
 import type { AtPasswordVerifier } from '../../auth/AtSessionTypes.js';
-import { DefaultAtFirehoseSubscriptionManager } from '../../firehose/AtFirehoseSubscriptionManager.js';
-import { InMemoryAtFirehoseCursorStore } from '../../firehose/AtFirehoseCursorStore.js';
+import { SequencerFirehoseSubscriptionManager } from '../../firehose/AtFirehoseSubscriptionManager.js';
+import { PodSequencerClient } from '../../firehose/PodSequencerClient.js';
 import { DefaultHandleResolutionReader } from '../../identity/HandleResolutionReader.js';
 import { DefaultAtProjectionWorker } from '../../projection/AtProjectionWorker.js';
 import { DefaultAtProjectionPolicy } from '../../projection/AtProjectionPolicy.js';
@@ -311,7 +311,7 @@ export async function buildPodRepoHarness(options: { createRepo?: boolean; shard
     podRepo,
     repoReadiness: readiness,
     handleResolutionReader,
-    firehoseSubscriptions: new DefaultAtFirehoseSubscriptionManager(new InMemoryAtFirehoseCursorStore()),
+    firehoseSubscriptions: new SequencerFirehoseSubscriptionManager(new PodSequencerClient({ podRepo, shardId: '0' })),
     identityRepo,
     serverConfig: { hostname: 'localhost', inviteCodeRequired: false, acceptsNewAccounts: false },
     sessionService,

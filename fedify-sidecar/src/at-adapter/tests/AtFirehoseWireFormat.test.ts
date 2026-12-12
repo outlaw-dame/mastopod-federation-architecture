@@ -3,48 +3,28 @@ import { decodeFirst, encode } from "cborg";
 import * as dagCbor from "@ipld/dag-cbor";
 import { sha256 } from "multiformats/hashes/sha2";
 import { CID } from "multiformats/cid";
-import { DefaultAtFirehoseEventEncoder } from "../firehose/AtFirehoseEventEncoder.js";
+import { encodeErrorFrame, encodeInfoFrame } from "../firehose/FirehoseControlFrames.js";
 import { DefaultAtFirehoseDecoder, FirehoseDecodeError } from "../ingress/AtFirehoseDecoder.js";
 
 describe("AT firehose wire format", () => {
-  it("encodes subscribeRepos events as concatenated CBOR header and payload maps", () => {
-    const encoder = new DefaultAtFirehoseEventEncoder();
+  it("encodes the sidecar's own #info and error frames as concatenated CBOR header and payload maps", () => {
+    const [infoHeader, infoRest] = decodeFirst(encodeInfoFrame("OutdatedCursor", "Requested cursor exceeded limit"));
+    const [infoBody, infoTrailing] = decodeFirst(infoRest);
+    expect(infoHeader).toEqual({ op: 1, t: "#info" });
+    expect(infoBody).toEqual({ name: "OutdatedCursor", message: "Requested cursor exceeded limit" });
+    expect(infoTrailing).toHaveLength(0);
 
-    const frame = encoder.encodeCommit({
-      $type: "#commit",
-      seq: 44,
-      time: "2026-04-03T12:00:00.000Z",
-      repo: "did:plc:alice",
-      rev: "3krev",
-      since: null,
-      commit: "bafy-commit",
-      tooBig: false,
-      blocks: new Uint8Array([1, 2, 3]),
-      ops: [
-        {
-          action: "create",
-          path: "app.bsky.feed.post/3kpost",
-          cid: "bafy-record",
-        },
-      ],
-      blobs: [],
-      prevData: null,
+    const [errorHeader, errorRest] = decodeFirst(encodeErrorFrame("FutureCursor"));
+    const [errorBody, errorTrailing] = decodeFirst(errorRest);
+    expect(errorHeader).toEqual({ op: -1 });
+    expect(errorBody).toEqual({ error: "FutureCursor" });
+    expect(errorTrailing).toHaveLength(0);
+
+    // The strict ingress decoder accepts the #info frame as a control frame.
+    expect(new DefaultAtFirehoseDecoder().decodeFull(encodeInfoFrame("OutdatedCursor"))).toEqual({
+      header: { op: 1, t: "#info" },
+      body: { name: "OutdatedCursor" },
     });
-
-    const [header, remaining] = decodeFirst(frame);
-    const [body, trailing] = decodeFirst(remaining);
-
-    expect(header).toEqual({ op: 1, t: "#commit" });
-    expect(body).toEqual(
-      expect.objectContaining({
-        seq: 44,
-        repo: "did:plc:alice",
-        rev: "3krev",
-        commit: "bafy-commit",
-      }),
-    );
-    expect((body as Record<string, unknown>)["$type"]).toBeUndefined();
-    expect(trailing).toHaveLength(0);
   });
 
   it("round-trips valid concatenated firehose frames through the strict decoder", () => {

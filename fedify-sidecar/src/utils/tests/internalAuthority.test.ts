@@ -22,4 +22,14 @@ describe("internal authority helpers", () => {
     expect(isTrustedInternalHostname("mock-activitypods")).toBe(true);
     expect(isTrustedInternalHostname("api.example.com")).toBe(false);
   });
+
+  it("trusts plain http to hosts under the private-use .internal TLD", () => {
+    expect(isTrustedInternalHostname("activitypods.railway.internal")).toBe(true);
+    expect(isTrustedInternalHostname("ATPROTO-REPO-0.Railway.Internal")).toBe(true);
+    expect(isSecureOrTrustedInternalUrl(new URL("http://activitypods.railway.internal:3000"))).toBe(true);
+    // Only the TLD counts, not a label that merely contains the word.
+    expect(isTrustedInternalHostname("internal.example.com")).toBe(false);
+    expect(isTrustedInternalHostname("example.internalz")).toBe(false);
+    expect(isSecureOrTrustedInternalUrl(new URL("http://railway.internal.example.com"))).toBe(false);
+  });
 });

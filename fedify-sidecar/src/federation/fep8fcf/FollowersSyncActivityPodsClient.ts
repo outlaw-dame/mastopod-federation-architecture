@@ -23,6 +23,7 @@
 
 import { request } from "undici";
 import { logger } from "../../utils/logger.js";
+import { releaseUndiciBody } from "../../utils/releaseUndiciBody.js";
 
 const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_COLLECTION_ITEMS = 10_000;
@@ -197,7 +198,7 @@ export class FollowersSyncActivityPodsClient {
       );
 
       const ok = resp.statusCode >= 200 && resp.statusCode < 300;
-      resp.body.destroy();
+      releaseUndiciBody(resp.body);
       return ok;
     } catch (err) {
       logger.warn("[fep8fcf] removeLocalFollow: request error", {
@@ -227,7 +228,7 @@ export class FollowersSyncActivityPodsClient {
     }
 
     if (resp.statusCode < 200 || resp.statusCode >= 300) {
-      resp.body.destroy();
+      releaseUndiciBody(resp.body);
       const code = resp.statusCode === 404 || resp.statusCode === 501
         ? "authority_unavailable"
         : "authority_http_error";

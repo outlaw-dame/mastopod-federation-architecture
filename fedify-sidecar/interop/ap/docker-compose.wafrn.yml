@@ -1,4 +1,4 @@
-# WAFRN (https://codeberg.org/wafrn/wafrn, AGPL-3.0) 2026.12.01, the backend
+# WAFRN (https://codeberg.org/wafrn/wafrn, AGPL-3.0) 2026.12.02, the backend
 # image its release publishes on Codeberg's registry, run the way its own
 # docker-compose.default.yml runs it: PostgreSQL 17, Redis and the backend
 # listening on 9000, with the queue workers in the same process
@@ -49,8 +49,9 @@ services:
       - ap-wafrn-public
 
   wafrn-backend:
-    # main is WAFRN's release channel (Codeberg has no version tags); this digest is release 2026.12.01.
-    image: ${WAFRN_IMAGE:-codeberg.org/wafrn/wafrn-backend:main@sha256:696c14a03c891afca465e9a7801fa7c5bb89b3a588f49f0c126d60b03793d7e4}
+    # Codeberg has no version tags and deletes an image once main moves on; sha-6912f55 (main on Dec 12) is
+    # release 2026.12.02, and its sha- tag keeps it longer than main does.
+    image: ${WAFRN_IMAGE:-codeberg.org/wafrn/wafrn-backend:sha-6912f55@sha256:a298da38c887aabf7a375d57ac87ad8365827a888864b7b7989329081332aa10}
     depends_on:
       wafrn-db:
         condition: service_healthy

@@ -7,10 +7,12 @@
  * Protocol:
  *   1. Client connects via WebSocket to /xrpc/com.atproto.sync.subscribeRepos.
  *   2. Optional query param: cursor=<seq> for replay from that point.
- *   3. Server replays events after cursor (if supplied), then switches to
- *      live delivery.
- *   4. If cursor is too old, server closes with code 1008 and a message
- *      directing the client to rebootstrap via getRepo.
+ *   3. Server replays the Pod sequencer's frames after cursor (if supplied),
+ *      then switches to live delivery. Frames are forwarded byte for byte.
+ *   4. A cursor older than the sequencer's window gets `#info OutdatedCursor`
+ *      first and replay from the oldest retained frame; a cursor ahead of the
+ *      head gets the `FutureCursor` error frame (see
+ *      SequencerFirehoseSubscriptionManager).
  *
  * Security:
  *   - cursor is validated to be a non-negative integer before use.
@@ -21,7 +23,6 @@
  */
 
 import { AtFirehoseSubscriptionManager, FirehoseSubscriber } from '../../firehose/AtFirehoseSubscriptionManager.js';
-import { XrpcErrors } from '../middleware/XrpcErrorMapper.js';
 
 export class SubscribeReposRoute {
   constructor(private readonly subscriptionManager: AtFirehoseSubscriptionManager) {}
@@ -30,7 +31,8 @@ export class SubscribeReposRoute {
     connectionId: string,
     rawCursor: string | undefined,
     sendFn: (data: Uint8Array) => Promise<void>,
-    closeFn: (code?: number, reason?: string) => Promise<void>
+    closeFn: (code?: number, reason?: string) => Promise<void>,
+    bufferedAmountFn?: () => number
   ): Promise<void> {
     // Validate and parse cursor.
     let cursor: number | undefined;
@@ -47,7 +49,8 @@ export class SubscribeReposRoute {
       id: connectionId,
       cursor,
       send: sendFn,
-      close: closeFn
+      close: closeFn,
+      ...(bufferedAmountFn ? { bufferedAmount: bufferedAmountFn } : {})
     };
 
     await this.subscriptionManager.attach(subscriber);

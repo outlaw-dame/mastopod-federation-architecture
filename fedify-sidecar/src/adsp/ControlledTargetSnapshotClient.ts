@@ -6,6 +6,7 @@ import type {
   ControlledTargetSnapshot,
 } from "./ControlledActivityPubTarget.js";
 import type { AdspRemoteTargetSnapshotPort } from "./RemoteFixtureSettlement.js";
+import { releaseUndiciBody } from "../utils/releaseUndiciBody.js";
 
 const DEFAULT_TIMEOUT_MS = 5_000;
 const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
@@ -208,7 +209,7 @@ export class HttpControlledTargetSnapshotClient implements AdspRemoteTargetSnaps
       maxRedirections: 0,
     });
     if (response.statusCode !== 200) {
-      response.body.destroy();
+      releaseUndiciBody(response.body);
       throw new Error(`controlled target stats returned HTTP ${response.statusCode}`);
     }
     const parsed = await readBoundedJsonBody(response.body, this.maxBodyBytes);

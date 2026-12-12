@@ -10,6 +10,10 @@
  *   GET  /internal/atproto/repo/listRecords   ?did&collection[&limit&cursor&reverse=true]
  *   GET  /internal/atproto/repo/describeRepo  ?did
  *   GET  /internal/atproto/repo/getRepo       ?did[&since]   streamed CAR, header Atproto-Repo-Rev
+ *   GET  /internal/atproto/repo/getRepoStatus ?did           {did, active, status?, rev?}
+ *   GET  /internal/atproto/repo/getRecordProof ?did&collection&rkey   streamed proof CAR, header Atproto-Repo-Rev
+ *   GET  /internal/atproto/repo/listRepos     [?limit&cursor] per shard, keyset by DID: {repos, cursor?}
+ *   GET  /internal/atproto/repo/events        the sequencer shard's frames (PodSequencerClient, Phase 3 contract §4)
  *
  * with `Authorization: Bearer <ACTIVITYPODS_TOKEN>`. Errors come back as `{error, message}`.
  *
@@ -106,6 +110,29 @@ export interface PodRepoCarStream {
   body: Readable;
 }
 
+/** One repository of a shard's index (listRepos). */
+export interface PodRepoListedRepo {
+  did: string;
+  /** CID of the head commit. */
+  head: string;
+  rev: string;
+  active: boolean;
+  status?: string;
+}
+
+export interface PodRepoListReposPage {
+  repos: PodRepoListedRepo[];
+  /** The last DID of the page when the shard has more. */
+  cursor?: string;
+}
+
+export interface PodRepoStatus {
+  did: string;
+  active: boolean;
+  status?: string;
+  rev?: string;
+}
+
 export interface PodRepoReadiness {
   ready: boolean;
   /** Short, log-safe reason when not ready. */
@@ -120,6 +147,23 @@ export interface PodRepoClient {
   listRecords(input: PodRepoListRecordsInput): Promise<PodRepoListRecordsResult>;
   describeRepo(did: string): Promise<PodRepoDescription>;
   getRepo(did: string, options?: { since?: string; signal?: AbortSignal }): Promise<PodRepoCarStream>;
+  /** Account status as the owning shard knows it (RepoNotFound when there is no repository). */
+  getRepoStatus(did: string): Promise<PodRepoStatus>;
+  /** The record's inclusion (or absence) proof as a CAR: signed commit, MST path, record block. */
+  getRecordProof(did: string, collection: string, rkey: string, options?: { signal?: AbortSignal }): Promise<PodRepoCarStream>;
+  /** Ids of the shards of the map, in map order. */
+  shardIds(): string[];
+  /** One page of one shard's repository index, keyset by DID ascending. */
+  listRepos(shardId: string, input?: { limit?: number; cursor?: string }): Promise<PodRepoListReposPage>;
+  /**
+   * An authenticated GET to one shard by id, with no retries; the caller reads (or cancels) the body. Non-2xx answers
+   * throw PodRepoError like every other call. Used by the sequencer tail.
+   */
+  openShardRequest(
+    shardId: string,
+    method: string,
+    request: { query?: Record<string, string>; signal: AbortSignal; accept?: string },
+  ): Promise<Response>;
   /** Whether every shard of the map is configured, reachable and accepts our token. */
   checkReady(): Promise<PodRepoReadiness>;
 }
@@ -307,20 +351,123 @@ export class HttpPodRepoClient implements PodRepoClient {
    */
   public async getRepo(did: string, options: { since?: string; signal?: AbortSignal } = {}): Promise<PodRepoCarStream> {
     const checked = this.checkDid(did);
+    return this.openCarStream(checked, 'getRepo', { did: checked, ...(options.since ? { since: options.since } : {}) }, options.signal);
+  }
+
+  public async getRepoStatus(did: string): Promise<PodRepoStatus> {
+    const checked = this.checkDid(did);
+    const status = await this.callJson<PodRepoStatus>(checked, 'getRepoStatus', { query: { did: checked } });
+    if (
+      !status ||
+      status.did !== checked ||
+      typeof status.active !== 'boolean' ||
+      !isOptionalStatus(status.status) ||
+      (status.rev !== undefined && typeof status.rev !== 'string')
+    ) {
+      throw new PodRepoError(502, 'InternalServerError', 'Repository service answered getRepoStatus with an unexpected shape');
+    }
+    return {
+      did: status.did,
+      active: status.active,
+      ...(status.status ? { status: status.status } : {}),
+      ...(status.rev ? { rev: status.rev } : {}),
+    };
+  }
+
+  /** The record's proof CAR from the owning shard, streamed like getRepo. */
+  public async getRecordProof(
+    did: string,
+    collection: string,
+    rkey: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<PodRepoCarStream> {
+    const checked = this.checkDid(did);
+    return this.openCarStream(checked, 'getRecordProof', { did: checked, collection, rkey }, options.signal);
+  }
+
+  public shardIds(): string[] {
+    return this.shardMap.shards.map((shard) => shard.shardId);
+  }
+
+  public async listRepos(shardId: string, input: { limit?: number; cursor?: string } = {}): Promise<PodRepoListReposPage> {
+    if (input.cursor !== undefined && !isRepoDid(input.cursor)) {
+      throw new PodRepoError(400, 'InvalidRequest', 'cursor must be a DID');
+    }
+    const base = this.shardUrlById(shardId);
+    const page = await this.withRetries(shardId, 'listRepos', async () => {
+      const signal = AbortSignal.timeout(this.requestTimeoutMs);
+      const response = await this.sendTo(base, 'listRepos', {
+        query: {
+          ...(input.limit !== undefined ? { limit: String(input.limit) } : {}),
+          ...(input.cursor ? { cursor: input.cursor } : {}),
+        },
+        signal,
+      });
+      try {
+        return (await this.readJson(response)) as PodRepoListReposPage;
+      } catch (error) {
+        if (abortReason(error)) throw new PodRepoError(503, 'ShardUnavailable', 'Repository shard did not answer in time', true);
+        throw error;
+      }
+    });
+    if (!page || !Array.isArray(page.repos) || (page.cursor !== undefined && !isRepoDid(page.cursor))) {
+      throw new PodRepoError(502, 'InternalServerError', 'Repository service answered listRepos with an unexpected shape');
+    }
+    const repos: PodRepoListedRepo[] = [];
+    for (const entry of page.repos) {
+      if (
+        !entry ||
+        !isRepoDid(entry.did) ||
+        typeof entry.head !== 'string' ||
+        typeof entry.rev !== 'string' ||
+        typeof entry.active !== 'boolean' ||
+        !isOptionalStatus(entry.status)
+      ) {
+        throw new PodRepoError(502, 'InternalServerError', 'Repository service answered listRepos with an unexpected entry');
+      }
+      repos.push({
+        did: entry.did,
+        head: entry.head,
+        rev: entry.rev,
+        active: entry.active,
+        ...(entry.status ? { status: entry.status } : {}),
+      });
+    }
+    return { repos, ...(page.cursor ? { cursor: page.cursor } : {}) };
+  }
+
+  public async openShardRequest(
+    shardId: string,
+    method: string,
+    request: { query?: Record<string, string>; signal: AbortSignal; accept?: string },
+  ): Promise<Response> {
+    return this.sendTo(this.shardUrlById(shardId), method, request);
+  }
+
+  /**
+   * Open a streamed CAR answer. Only opening the stream is retried; the returned body pulls from the shard as the
+   * consumer reads, and destroying it aborts the request (the shard stops at once).
+   */
+  private async openCarStream(
+    did: string,
+    method: string,
+    query: Record<string, string>,
+    signal: AbortSignal | undefined,
+  ): Promise<PodRepoCarStream> {
     // `lifetime` ends the whole export: the caller going away, or the time cap.
     const lifetime = new AbortController();
     const lifetimeTimer = setTimeout(() => lifetime.abort(), this.streamMaxMs);
     lifetimeTimer.unref?.();
     const onCallerAbort = () => lifetime.abort();
-    if (options.signal?.aborted) lifetime.abort();
-    options.signal?.addEventListener('abort', onCallerAbort, { once: true });
+    if (signal?.aborted) lifetime.abort();
+    signal?.addEventListener('abort', onCallerAbort, { once: true });
     const cleanup = () => {
       clearTimeout(lifetimeTimer);
-      options.signal?.removeEventListener('abort', onCallerAbort);
+      signal?.removeEventListener('abort', onCallerAbort);
     };
     let response: Response;
     try {
-      response = await this.withRetries(checked, 'getRepo', async () => {
+      response = await this.withRetries(did, method, async () => {
         // Each attempt has its own controller: the headers timeout aborts this attempt only.
         const attempt = new AbortController();
         const headersTimer = setTimeout(() => attempt.abort(), this.streamHeadersTimeoutMs);
@@ -328,8 +475,8 @@ export class HttpPodRepoClient implements PodRepoClient {
         if (lifetime.signal.aborted) attempt.abort();
         lifetime.signal.addEventListener('abort', onLifetime, { once: true });
         try {
-          return await this.send(checked, 'getRepo', {
-            query: { did: checked, ...(options.since ? { since: options.since } : {}) },
+          return await this.send(did, method, {
+            query,
             signal: attempt.signal,
             accept: 'application/vnd.ipld.car',
           });
@@ -349,7 +496,7 @@ export class HttpPodRepoClient implements PodRepoClient {
     if (!response.body || !rev || !type.startsWith('application/vnd.ipld.car')) {
       lifetime.abort();
       cleanup();
-      throw new PodRepoError(502, 'InternalServerError', 'Repository service answered getRepo with an unexpected shape');
+      throw new PodRepoError(502, 'InternalServerError', `Repository service answered ${method} with an unexpected shape`);
     }
     // Pull the shard's body chunk by chunk as the consumer reads. A consumer that goes away (destroy) aborts the
     // request at once, even while a read waits on the shard, so the shard stops the export; a stream read to its end
@@ -447,6 +594,17 @@ export class HttpPodRepoClient implements PodRepoClient {
     return { shardId: shard.shardId, url: shard.url };
   }
 
+  private shardUrlById(shardId: string): string {
+    if (!this.token) {
+      throw new PodRepoError(503, 'ServiceUnavailable', 'Repository service token is not configured');
+    }
+    const shard = this.shardMap.shards.find((candidate) => candidate.shardId === shardId);
+    if (!shard || !shard.url) {
+      throw new PodRepoError(503, 'ShardUnavailable', 'Repository shard is not configured');
+    }
+    return shard.url;
+  }
+
   private async callJson<T>(
     did: string,
     method: string,
@@ -479,7 +637,20 @@ export class HttpPodRepoClient implements PodRepoClient {
       accept?: string;
     },
   ): Promise<Response> {
-    const { url: base } = this.shardUrlFor(did);
+    return this.sendTo(this.shardUrlFor(did).url, method, request);
+  }
+
+  private async sendTo(
+    base: string,
+    method: string,
+    request: {
+      method?: 'GET' | 'POST';
+      query?: Record<string, string>;
+      body?: string;
+      signal: AbortSignal;
+      accept?: string;
+    },
+  ): Promise<Response> {
     const url = new URL(`${base}${PREFIX}${method}`);
     for (const [name, value] of Object.entries(request.query ?? {})) url.searchParams.set(name, value);
     let response: Response;
@@ -536,7 +707,8 @@ export class HttpPodRepoClient implements PodRepoClient {
     return new PodRepoError(status, error, message, retryable);
   }
 
-  private async withRetries<T>(did: string, method: string, attempt: () => Promise<T>): Promise<T> {
+  /** `target` is the DID the call is for, or a shard id for calls addressed to one shard. */
+  private async withRetries<T>(target: string, method: string, attempt: () => Promise<T>): Promise<T> {
     let lastError: unknown;
     for (let n = 1; n <= this.maxAttempts; n += 1) {
       try {
@@ -551,13 +723,18 @@ export class HttpPodRepoClient implements PodRepoClient {
           method,
           attempt: n,
           error: (error as PodRepoError).error,
-          shardId: this.shardMap.ownerOf(vshardOf(did))?.shardId ?? null,
+          shardId: target.startsWith('did:') ? (this.shardMap.ownerOf(vshardOf(target))?.shardId ?? null) : target,
         });
         await this.sleep(jittered);
       }
     }
     throw lastError;
   }
+}
+
+/** Account status values of com.atproto.sync.getRepoStatus / listRepos (open set, but plain lower-case words). */
+function isOptionalStatus(value: unknown): value is string | null | undefined {
+  return value === undefined || value === null || (typeof value === 'string' && /^[a-z]{1,32}$/.test(value));
 }
 
 /** Read a response body as text, refusing more than `maxBytes`. */
