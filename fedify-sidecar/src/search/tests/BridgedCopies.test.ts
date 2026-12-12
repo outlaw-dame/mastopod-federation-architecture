@@ -200,6 +200,68 @@ describe('indexing bridged copies', () => {
     expect(doc.isDeleted).toBe(true);
   });
 
+  it('a repeated delete of a copy leaves the original alone', async () => {
+    for (const deleteMode of ['soft', 'hard'] as const) {
+      const writer = build();
+      await at.onAtCommitEvent(erinOriginal('native text'), 'remote');
+      await ap.onApFirehoseEvent(erinCopy());
+      const del = { stableDocId: `ap:${ERIN_COPY}`, reason: 'ap_tombstone' as const, deleteMode, deletedAt: 'x' };
+      await writer.onDelete(del);
+      await writer.onDelete(del);
+      const docs = store.getAll();
+      expect(docs).toHaveLength(1);
+      expect(docs[0]).toMatchObject({ stableDocId: `at:${ERIN_POST}`, text: 'native text', isDeleted: false });
+    }
+  });
+
+  it('drops the stand-in an untraced copy left once a later delivery traces it', async () => {
+    let traced = false;
+    build({ locate: async () => (traced ? { docId: `ap:${DAVE_POST}` } : null) });
+    const copy = () =>
+      at.onAtCommitEvent(
+        atCreate(DAVE_BRIDGED_DID, DAVE_COPY, { $type: 'app.bsky.feed.post', text: 'copy', createdAt: '2026-12-12T18:00:00Z', bridgyOriginalUrl: DAVE_POST_URL }),
+        'remote',
+      );
+    await copy();
+    expect(store.getAll().map((d) => d.stableDocId)).toEqual([`at:${DAVE_COPY}`]);
+
+    await ap.onApFirehoseEvent(apCreate({ id: DAVE_POST, type: 'Note', attributedTo: DAVE, content: '<p>native</p>', to: [PUBLIC] }, DAVE));
+    traced = true;
+    await copy();
+    const docs = store.getAll();
+    expect(docs.map((d) => d.stableDocId)).toEqual([`ap:${DAVE_POST}`]);
+    expect(docs[0]).toMatchObject({ text: 'native', bridge: { copies: [{ protocol: 'at', uri: DAVE_COPY }] } });
+    expect(await aliases.getByAtUri(DAVE_COPY)).toBe(`ap:${DAVE_POST}`);
+  });
+
+  it('a batch with a new copy and then its original ends with the original, not the stand-in', async () => {
+    const writer = build();
+    const copyUpsert: SearchPublicUpsertV1 = {
+      upsertKind: 'full',
+      stableDocId: `ap:${ERIN_COPY}`,
+      protocolSource: 'ap',
+      sourceKind: 'remote',
+      ap: { objectUri: ERIN_COPY },
+      author: { apUri: ERIN_BRIDGED_ACTOR },
+      content: { text: 'copy text', createdAt: '2026-12-12T18:00:00Z' },
+      indexedAt: '2026-12-12T18:00:00Z',
+    };
+    const original: SearchPublicUpsertV1 = {
+      upsertKind: 'full',
+      stableDocId: `at:${ERIN_POST}`,
+      protocolSource: 'at',
+      sourceKind: 'remote',
+      at: { uri: ERIN_POST, did: ERIN_DID, cid: 'bafycid' },
+      author: { did: ERIN_DID },
+      content: { text: 'native text', createdAt: '2026-12-12T18:00:00Z' },
+      indexedAt: '2026-12-12T18:00:01Z',
+    };
+    await writer.onUpsertBatch([copyUpsert, original]);
+    const docs = store.getAll();
+    expect(docs).toHaveLength(1);
+    expect(docs[0]).toMatchObject({ text: 'native text', bridge: { standIn: false } });
+  });
+
   it('indexes a look-alike on another server as an ordinary post', async () => {
     const fake = `https://evil.example/convert/ap/${ERIN_POST}`;
     await at.onAtCommitEvent(erinOriginal('native text'), 'remote');
