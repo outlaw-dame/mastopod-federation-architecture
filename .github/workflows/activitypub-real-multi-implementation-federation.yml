@@ -97,7 +97,8 @@ jobs:
             remote_version: WriteFreely v0.17.3 (sha256:cf82aaddd1de1618c3a6c6804810b88d7799977f763671ac877b67e47502c784)
           - target: wafrn
             target_host: wafrn.test
-            activitypods_host: activitypods.test
+            # WAFRN refuses to fetch .test hosts (see docker-compose.wafrn.yml).
+            activitypods_host: activitypods.internal
             compose_overlay: fedify-sidecar/interop/ap/docker-compose.wafrn.yml
             actor_uri: https://wafrn.test/fediverse/blog/interop
             remote_version: WAFRN 2026.12.01 (codeberg.org/wafrn/wafrn-backend sha256:696c14a03c891afca465e9a7801fa7c5bb89b3a588f49f0c126d60b03793d7e4)

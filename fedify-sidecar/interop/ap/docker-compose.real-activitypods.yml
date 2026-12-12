@@ -26,6 +26,7 @@ services:
           - writefreely.test
           - wafrn.test
           - activitypods.test
+          - activitypods.internal
 
   # Containerized real-ActivityPods sidecar proof. Keeping this service on the
   # interop network lets the existing development-only private-host allowlist

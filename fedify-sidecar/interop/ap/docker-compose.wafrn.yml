@@ -16,7 +16,10 @@
 # database and Redis sit alone on an internal network in 11.0.0.0/27 (public
 # unicast to ipaddr.js; internal, so nothing on it is routed anywhere), and the
 # proof router joins that network too (docker-compose.wafrn-router.yml),
-# answering there for activitypods.test and wafrn.test, as for WriteFreely.
+# answering there for activitypods.internal and wafrn.test, as for WriteFreely.
+# The same guard refuses any .test, .local, .localhost, .invalid or .example
+# host name, so in this lane the Pods live at activitypods.internal (.internal
+# is ICANN's TLD reserved for private use).
 services:
   wafrn-db:
     image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9

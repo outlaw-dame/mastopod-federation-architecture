@@ -7,5 +7,5 @@ services:
     networks:
       ap-wafrn-public:
         aliases:
-          - activitypods.test
+          - activitypods.internal
           - wafrn.test
