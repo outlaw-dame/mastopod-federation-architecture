@@ -223,7 +223,7 @@ export interface InboundWorkerConfig {
      * sharedInbox, so remote servers deliver the same activity once per local recipient inbox;
      * each of those deliveries must be forwarded. Guards without it fall back to claimIfNew.
      */
-    claimDeliveryIfNew?(activityId: string, targetPath: string): Promise<boolean>;
+    claimDeliveryIfNew?(activityId: string, targetPath: string, envelopeId?: string): Promise<boolean>;
   };
   /**
    * Optional provider-level Announce (boost) aggregator.
@@ -1392,7 +1392,7 @@ export class InboundWorker {
         if (this.config.inboundIdempotencyGuard && envelope.attempt === 0) {
           const guard = this.config.inboundIdempotencyGuard;
           const isNew = guard.claimDeliveryIfNew
-            ? await guard.claimDeliveryIfNew(activityId, envelope.path)
+            ? await guard.claimDeliveryIfNew(activityId, envelope.path, envelope.envelopeId)
             : await guard.claimIfNew(activityId);
           if (!isNew) {
             metrics.inboundActivityPubActivities.inc({ stage: "duplicate", activity_type: activityType });

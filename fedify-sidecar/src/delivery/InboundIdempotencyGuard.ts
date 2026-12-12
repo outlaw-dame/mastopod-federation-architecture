@@ -50,10 +50,17 @@ export class InboundIdempotencyGuard {
    * each local recipient's inbox. Each of those is a separate delivery that must be forwarded;
    * only a repeat of the same activity to the same inbox is a duplicate.
    */
-  async claimDeliveryIfNew(activityId: string, targetPath: string): Promise<boolean> {
+  async claimDeliveryIfNew(activityId: string, targetPath: string, envelopeId?: string): Promise<boolean> {
     const digest = createHash("sha256").update(activityId).update("\u0000").update(targetPath).digest("hex");
-    const result = await this.redis.set(`ap:ingress:delivery:v1:${digest}`, "1", "EX", this.ttlSeconds, "NX");
-    return result === "OK";
+    const key = `ap:ingress:delivery:v1:${digest}`;
+    // The claim records which envelope took it. If a worker dies after the claim and before the
+    // forward, the queue hands the same envelope out again; finding its own id here, it carries on
+    // instead of dropping the delivery as a duplicate. A copy the remote server sent again arrives
+    // as a new envelope and is still a duplicate.
+    const result = await this.redis.set(key, envelopeId ?? "1", "EX", this.ttlSeconds, "NX");
+    if (result === "OK") return true;
+    if (!envelopeId) return false;
+    return (await this.redis.get(key)) === envelopeId;
   }
 
   async claimIfNew(activityId: string): Promise<boolean> {
