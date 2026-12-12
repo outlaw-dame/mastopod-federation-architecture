@@ -2241,11 +2241,12 @@ export class InboundWorker {
 
     let hydrated: { activity: Record<string, unknown>; meta: ActivityEventMeta } | null = null;
     if (activityType === "Create" && objectId) {
-      hydrated = await this.hydrateRelayAnnounce(
+      const result = await this.hydrateRelayAnnounce(
         { type: "Announce", actor: relayActorUri, object: objectId },
         relayActorUri,
         envelope,
       );
+      hydrated = result && !result.suppressed ? result : null;
     }
 
     if (hydrated) {
