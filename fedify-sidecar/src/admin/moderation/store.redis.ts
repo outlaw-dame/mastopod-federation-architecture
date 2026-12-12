@@ -1,5 +1,6 @@
 import type { Redis } from "ioredis";
 import { createHash } from "node:crypto";
+import { appendLabelPublication, readLabelPublications, parseStoredLabel, readCommittedLabelHead } from "./label-publication.js";
 import type {
   AtLabel,
   AtLabelPage,
@@ -22,7 +23,7 @@ import type {
 //   {prefix}:case:index             → Sorted Set (score = epoch ms, member = id)
 //   {prefix}:case:dedupe:{sha256}   → id
 //   {prefix}:label:{seq}            → JSON(AtLabel)   (seq = auto-increment int)
-//   {prefix}:label:seq              → integer counter (INCR)
+//   {prefix}:label:seq              → last committed sequence (atomic append)
 //   {prefix}:label:index            → Sorted Set (score = epoch ms, member = seq)
 //   {prefix}:label:by-subject:{uri} → Sorted Set (score = epoch ms, member = seq)
 // ---------------------------------------------------------------------------
@@ -259,36 +260,51 @@ export class RedisModerationBridgeStore implements ModerationBridgeStore {
   // ── AT Label store ────────────────────────────────────────────────────────
 
   async addAtLabel(label: AtLabel): Promise<void> {
-    const seq = await this.redis.incr(this.labelSeqKey());
-    const score = new Date(label.cts).getTime();
+    await appendLabelPublication(this.redis, {
+      counter:this.labelSeqKey(), index:this.labelIndexKey(),
+      subject:this.labelSubjectKey(label.uri), record:seq=>this.labelKey(seq)
+    },label);
+  }
 
-    const serializable = {
-      ...label,
-      sig: label.sig instanceof Uint8Array ? Buffer.from(label.sig).toString("base64") : label.sig,
-    };
-
-    const pipeline = this.redis.pipeline();
-    pipeline.set(this.labelKey(seq), JSON.stringify(serializable));
-    pipeline.zadd(this.labelIndexKey(), score, String(seq));
-    pipeline.zadd(this.labelSubjectKey(label.uri), score, String(seq));
-    await pipeline.exec();
+  /** Internal replay prerequisite, not a public subscription or signed-only
+   * release gate. Old gaps require explicit reconciliation, never skipping. */
+  async readAtLabelEvents(cursor:number,limit=100) {
+    return readLabelPublications(this.redis,{
+      counter:this.labelSeqKey(),index:this.labelIndexKey(),record:seq=>this.labelKey(seq)
+    },cursor,limit);
   }
 
   async listAtLabels(query: AtLabelQuery = {}): Promise<AtLabelPage> {
-    const { limit = 100, cursor = 0, subject } = query;
+    const { limit = 100, cursor = 0, subject, strict = false } = query;
 
     const indexKey = subject ? this.labelSubjectKey(subject) : this.labelIndexKey();
     const start = Math.max(0, Number.isFinite(cursor) ? Math.trunc(cursor) : 0);
     const seqStrings = await this.redis.zrange(indexKey, start, start + limit - 1);
 
     const labels: AtLabel[] = [];
-    for (const seqStr of seqStrings) {
-      const raw = await this.redis.get(this.labelKey(Number(seqStr)));
-      const label = safeParse<AtLabel & { sig?: string }>(raw);
-      if (!label) continue;
-
-      // Re-materialise sig as base64 string (clients decode as needed)
-      labels.push(label as AtLabel);
+    const committedHead = strict ? await readCommittedLabelHead(this.redis,{counter:this.labelSeqKey(),index:this.labelIndexKey()}) : undefined;
+    // One bounded pipelined hydration for the public query, not a network
+    // round trip per indexed label. The internal administrative path is unchanged.
+    if (strict && seqStrings.length) {
+      const pipeline = this.redis.pipeline();
+      for (const seqStr of seqStrings) {
+        if (!/^[1-9][0-9]*$/.test(seqStr) || !Number.isSafeInteger(Number(seqStr)) || Number(seqStr)>committedHead!) {
+          throw new Error("Invalid label index member");
+        }
+        pipeline.get(this.labelKey(Number(seqStr)));
+      }
+      const results = await pipeline.exec();
+      if (!results || results.length !== seqStrings.length) throw new Error("Incomplete label hydration");
+      for (const [error, raw] of results) {
+        if (error || typeof raw !== "string") throw new Error("Unavailable indexed label");
+        labels.push(parseStoredLabel(raw));
+      }
+    } else {
+      for (const seqStr of seqStrings) {
+        const raw = await this.redis.get(this.labelKey(Number(seqStr)));
+        if (!raw) continue;
+        try { labels.push(parseStoredLabel(raw)); } catch { /* Legacy admin path skips malformed records. */ }
+      }
     }
 
     const nextCursor =

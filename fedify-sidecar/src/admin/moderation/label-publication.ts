@@ -1,0 +1,151 @@
+import type { Redis } from "ioredis";
+import { randomUUID, randomInt } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import type { AtLabel } from "./types.js";
+
+interface ReplayKeys { counter:string; index:string; record:(seq:number)=>string }
+interface AppendKeys extends ReplayKeys { subject:string }
+const MAX_SEQUENCE=Number.MAX_SAFE_INTEGER;
+const MAX_RECORD_BYTES=8192;
+const MAX_ATTEMPTS=8;
+
+// All keys are explicitly declared, including the prospective sequence key.
+// Redis scripts serialize concurrent writers but do not roll back arbitrary
+// runtime errors. Validate key types and collisions before any mutation. If
+// an unexpected partial write occurs, refuse future conflicting appends.
+const HEAD_CHECK = `
+local function committedHead(counter,index)
+  local current=redis.call('GET',counter) or '0'
+  if (current~='0' and not string.match(current,'^[1-9]%d*$'))
+    or not tonumber(current) or tonumber(current)>9007199254740991
+    or redis.call('ZCARD',index)~=tonumber(current) then
+    error('LABEL_PUBLICATION_SEQUENCE_INDEX_MISMATCH')
+  end
+  return current
+end
+`;
+const APPEND = HEAD_CHECK + `
+local function kind(key) return redis.call('TYPE',key).ok end
+local function valid(key,expected)
+  local t=kind(key)
+  return t=='none' or t==expected
+end
+if not valid(KEYS[1],'string') or not valid(KEYS[2],'zset')
+  or not valid(KEYS[3],'zset') or not valid(KEYS[4],'string') then
+  return redis.error_reply('LABEL_PUBLICATION_KEY_TYPE')
+end
+local current=committedHead(KEYS[1],KEYS[2])
+local record=redis.call('GET',KEYS[4])
+local member=ARGV[2]
+local score=tonumber(ARGV[3])
+local a=redis.call('ZSCORE',KEYS[2],member)
+local b=redis.call('ZSCORE',KEYS[3],member)
+-- Exact publication UUID is included in the record. A reconnect retry
+-- cannot be mistaken for another publisher's identical signed label.
+if record==ARGV[4] then
+  if tonumber(current)>=tonumber(member) and a and b and tonumber(a)==score and tonumber(b)==score then
+    return 1
+  end
+  return redis.error_reply('LABEL_PUBLICATION_INCOMPLETE')
+end
+if ARGV[5]=='check' then return 0 end
+if current~=ARGV[1] then return 0 end
+if record or a or b then return redis.error_reply('LABEL_PUBLICATION_COLLISION') end
+redis.call('SET',KEYS[4],ARGV[4])
+redis.call('ZADD',KEYS[2],score,member)
+redis.call('ZADD',KEYS[3],score,member)
+redis.call('SET',KEYS[1],member)
+return 1
+`;
+
+function sequence(raw:string|null):number {
+  if(raw===null)return 0;
+  if(!/^(0|[1-9][0-9]*)$/u.test(raw)||!Number.isSafeInteger(Number(raw))||Number(raw)<0)
+    throw new Error("Invalid label publication sequence");
+  return Number(raw);
+}
+function assertLabel(label:AtLabel) {
+  if(!label||typeof label!=="object"||typeof label.uri!=="string"||!label.uri||
+    Buffer.byteLength(label.uri)>2048||typeof label.src!=="string"||!label.src||
+    typeof label.val!=="string"||!label.val||typeof label.cts!=="string"||
+    !Number.isSafeInteger(Date.parse(label.cts)))throw new Error("Invalid stored label");
+}
+/** Hide internal append identity from existing admin and protocol callers. */
+export function parseStoredLabel(raw:string):AtLabel {
+  if(Buffer.byteLength(raw)>MAX_RECORD_BYTES)throw new Error("Oversized stored label");
+  const row=JSON.parse(raw);
+  if(!row||typeof row!=="object"||Array.isArray(row))throw new Error("Invalid stored label");
+  const {_publicationId,...label}=row;
+  if(_publicationId!==undefined&&(typeof _publicationId!=="string"||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(_publicationId)))
+    throw new Error("Invalid publication identity");
+  assertLabel(label);
+  return label;
+}
+
+/** One atomic logical append, with bounded CAS contention and exact
+ * uncertain-response readback. No retry on an unknown commit outcome.
+ * This is a single Redis/Valkey authority contract, not cross-shard
+ * atomicity or a guarantee of disk/replication durability.
+ */
+export async function appendLabelPublication(redis:Redis,keys:AppendKeys,label:AtLabel):Promise<void> {
+  assertLabel(label);
+  const score=Date.parse(label.cts);
+  const raw=JSON.stringify({...label,sig:label.sig instanceof Uint8Array?Buffer.from(label.sig).toString("base64"):label.sig,
+    _publicationId:randomUUID()});
+  if(Buffer.byteLength(raw)>MAX_RECORD_BYTES)throw new Error("Oversized label publication");
+  for(let attempt=0;attempt<MAX_ATTEMPTS;attempt++){
+    const before=sequence(await redis.get(keys.counter));
+    if(before>=MAX_SEQUENCE)throw new Error("Label publication sequence exhausted");
+    const next=before+1;
+    const args=[keys.counter,keys.index,keys.subject,keys.record(next),String(before),String(next),String(score),raw];
+    let outcome:unknown;
+    try{
+      outcome=await redis.eval(APPEND,4,...args,"append");
+    }catch{
+      // The same exact record plus both index links and committed counter
+      // prove this invocation, not merely that a similar label exists.
+      try{
+        if(await redis.eval(APPEND,4,...args,"check")===1)return;
+      }catch{ /* No authoritative confirmation. */ }
+      throw new Error("Label publication outcome requires reconciliation");
+    }
+    if(outcome===1)return;
+    if(outcome!==0)throw new Error("Unexpected label publication outcome");
+    if(attempt+1<MAX_ATTEMPTS)await delay(Math.min(100,5*2**attempt)+randomInt(0,10));
+  }
+  throw new Error("Label publication contention limit exceeded");
+}
+
+/** A single store snapshot detects absent/malformed counter and index
+ * cardinality drift without racing a concurrent successful append. */
+export async function readCommittedLabelHead(redis:Redis,keys:Pick<ReplayKeys,"counter"|"index">):Promise<number> {
+  const raw=await redis.eval(HEAD_CHECK+"return committedHead(KEYS[1],KEYS[2])",2,keys.counter,keys.index);
+  if(typeof raw!=="string")throw new Error("Invalid committed label head");
+  return sequence(raw);
+}
+
+/** Read a bounded contiguous committed sequence without timestamp offsets.
+ * Existing legacy counter gaps or index corruption are visible failures.
+ * No public subscription is enabled by this primitive.
+ */
+export async function readLabelPublications(redis:Redis,keys:ReplayKeys,cursor:number,limit:number){
+  if(!Number.isSafeInteger(cursor)||cursor<0||!Number.isSafeInteger(limit)||limit<1||limit>250)
+    throw new Error("Invalid label replay cursor or limit");
+  const head=await readCommittedLabelHead(redis,keys);
+  if(cursor>head)throw new Error("Label replay cursor ahead of committed sequence");
+  const count=Math.min(limit,head-cursor);
+  if(!count)return {events:[],cursor,head};
+  const seqs=Array.from({length:count},(_,i)=>cursor+i+1);
+  const [rows,scores]=await Promise.all([redis.mget(...seqs.map(keys.record)),
+    redis.zmscore(keys.index,...seqs.map(String))]);
+  if(rows.length!==count||scores.length!==count)throw new Error("Incomplete label replay response");
+  const events=seqs.map((seq,i)=>{
+    const raw=rows[i],score=scores[i];
+    if(typeof raw!=="string"||score===null||score===undefined)throw new Error("Label replay gap requires reconciliation");
+    const label=parseStoredLabel(raw);
+    if(Number(score)!==Date.parse(label.cts))throw new Error("Contradictory label replay index");
+    return {seq,label};
+  });
+  return {events,cursor:cursor+count,head};
+}

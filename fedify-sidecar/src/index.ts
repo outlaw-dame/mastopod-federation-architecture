@@ -105,12 +105,15 @@ import { DefaultAtSubjectResolver } from "./at-adapter/identity/AtSubjectResolve
 import { HttpIdentityBindingSyncService } from "./at-adapter/identity/IdentityBindingSyncService.js";
 import { IdentityWarmupService } from "./at-adapter/identity/IdentityWarmupService.js";
 import { RedisIdentityWarmCursorStore } from "./at-adapter/identity/RedisIdentityWarmCursorStore.js";
-// AT adapter — firehose
-import { DefaultAtFirehoseSubscriptionManager } from "./at-adapter/firehose/AtFirehoseSubscriptionManager.js";
-import { RedisAtFirehoseCursorStore } from "./at-adapter/firehose/AtFirehoseCursorStore.js";
-import { DefaultAtFirehoseEventEncoder } from "./at-adapter/firehose/AtFirehoseEventEncoder.js";
-import { DefaultAtFirehosePublisher } from "./at-adapter/firehose/AtFirehosePublisher.js";
-import { AtFirehoseRuntime } from "./at-adapter/firehose/AtFirehoseRuntime.js";
+// AT adapter — firehose (frames come from the Pod sequencer, Phase 3)
+import { SequencerFirehoseSubscriptionManager } from "./at-adapter/firehose/AtFirehoseSubscriptionManager.js";
+import { PodSequencerClient, PodSequencerTail } from "./at-adapter/firehose/PodSequencerClient.js";
+import { RelayCrawlRequester, resolveRelayCrawlConfig } from "./at-adapter/relay/RelayCrawlRequester.js";
+import { resolveAtSessionSecret } from "./at-adapter/auth/AtSessionSecret.js";
+import {
+  parseAvailableUserDomains,
+  parseInviteCodeRequired,
+} from "./at-adapter/xrpc/routes/ServerDescribeServerRoute.js";
 import {
   selectExternalAtIngestionSource,
   requireVerifiedExternalFirehoseReady,
@@ -338,6 +341,22 @@ interface StartupState {
   completedSteps: string[];
   failedStep: string | null;
   error: string | null;
+}
+
+/** A positive integer from the environment, or the fallback when unset; a malformed value refuses to start. */
+function envPositiveInt(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  if (!/^\d{1,9}$/.test(raw) || Number(raw) < 1) throw new Error(`${name} must be a positive integer`);
+  return Number(raw);
+}
+
+/** X-Forwarded-For hops to trust (0 or more), or undefined when unset; a malformed value refuses to start. */
+function envTrustedProxyHops(name: string): number | undefined {
+  const raw = process.env[name]?.trim();
+  if (!raw) return undefined;
+  if (!/^\d{1,2}$/.test(raw)) throw new Error(`${name} must be a whole number of proxy hops (0-99)`);
+  return Number(raw);
 }
 
 function resolveStartupMode(raw: string | undefined, nodeEnv: string): StartupMode {
@@ -631,8 +650,8 @@ const config = {
     ? Number.parseInt(process.env["JETSTREAM_MAX_EVENTS"], 10)
     : undefined,
 
-  // Phase 7: AT session token secret (min 32 chars).
-  // Required when ENABLE_XRPC_SERVER is true.
+  // Phase 7: AT session token secret (min 32 chars). Required in production
+  // when ENABLE_XRPC_SERVER is true: startup is refused without it.
   atSessionSecret: process.env["AT_SESSION_SECRET"] || "",
 
   // Phase 7: PDS hostname advertised in server.describeServer
@@ -700,12 +719,13 @@ const config = {
     process.env["PROTOCOL_BRIDGE_AT_VERIFIED_INGRESS_TOPIC"] || "at.ingress.v1",
   protocolBridgeApIngressTopic:
     process.env["PROTOCOL_BRIDGE_AP_INGRESS_TOPIC"] || "ap.atproto-ingress.v1",
-  atFirehoseConsumerGroupId:
-    process.env["AT_FIREHOSE_CONSUMER_GROUP_ID"] || "fedify-sidecar-at-firehose",
-  atFirehoseCursorMaxEvents: Number.parseInt(
-    process.env["AT_FIREHOSE_CURSOR_MAX_EVENTS"] || "10000",
-    10,
-  ),
+  // Phase 3: the shard (of ATPROTO_REPO_SHARDS) whose sequencer numbers every subscribeRepos frame.
+  atSequencerShard: process.env["ATPROTO_SEQUENCER_SHARD"]?.trim() || "0",
+  // subscribeRepos limits: backfills (cursor replays) running at once, sockets per client address, and the
+  // X-Forwarded-For hops trusted for that address (unset: every hop, as the Fastify app's trustProxy: true).
+  atFirehoseMaxConcurrentBackfills: envPositiveInt("AT_FIREHOSE_MAX_CONCURRENT_BACKFILLS", 4),
+  atFirehoseMaxConnectionsPerIp: envPositiveInt("AT_FIREHOSE_MAX_CONNECTIONS_PER_IP", 20),
+  atFirehoseTrustedProxyHops: envTrustedProxyHops("AT_FIREHOSE_TRUSTED_PROXY_HOPS"),
   atExternalFirehoseConsumerGroupId:
     process.env["AT_EXTERNAL_FIREHOSE_CONSUMER_GROUP_ID"] || "fedify-sidecar-at-firehose-external",
   atExternalFirehoseRawTopic:
@@ -782,7 +802,10 @@ let atprotoRepoReadiness: AtprotoRepositoryReadiness | null = null;
 let identityWarmupService: IdentityWarmupService | null = null;
 let atEventPublisher: RedpandaEventPublisher | null = null;
 let canonicalPublisher: CanonicalIntentPublisher | undefined;
-let atFirehoseRuntime: AtFirehoseRuntime | null = null;
+let atSequencerTail: PodSequencerTail | null = null;
+let atFirehoseSubscriptions: SequencerFirehoseSubscriptionManager | null = null;
+let relayCrawlRequester: RelayCrawlRequester | null = null;
+let startRelayCrawl: (() => void) | null = null;
 let atExternalFirehoseRuntime: AtIngressRuntime | null = null;
 let protocolBridgeRuntime: ProtocolBridgeRuntime | null = null;
 let mediaAssetSyncConsumer: MediaAssetSyncConsumer | null = null;
@@ -3208,6 +3231,16 @@ async function main() {
     // Hosted repositories live on the Pod repository shards (PodRepoClient):
     // commits are made and signed there, never in the sidecar.
     // -----------------------------------------------------------------------
+    // Fatal, outside the XRPC try below: production never signs session tokens
+    // with the public development secret.
+    const atSessionSecretResolution = config.enableXrpcServer
+      ? resolveAtSessionSecret({ secret: config.atSessionSecret, nodeEnv: process.env["NODE_ENV"] })
+      : null;
+    if (atSessionSecretResolution?.usingDevFallback) {
+      logger.warn("AT_SESSION_SECRET is not set; AT session tokens use the public development secret (refused in production)");
+    }
+    const atSessionSecret = atSessionSecretResolution?.secret ?? "";
+
     if (config.enableXrpcServer) {
       try {
         const { DefaultAtXrpcServer } = await import("./at-adapter/xrpc/AtXrpcServer.js");
@@ -3299,23 +3332,42 @@ async function main() {
           },
         });
 
-        // ---- Firehose ----
-        const firehoseCursorStore   = new RedisAtFirehoseCursorStore(atRedis, {
-          maxEvents: config.atFirehoseCursorMaxEvents,
+        // ---- Firehose (Phase 3) ----
+        // Every subscribeRepos frame is made and numbered by the Pod sequencer
+        // (ATPROTO_SEQUENCER_SHARD) and forwarded byte for byte. One tail loop
+        // per process follows it and fans out to every subscriber; a cursor is
+        // backfilled from the sequencer itself. While the sequencer is not
+        // reachable subscribers wait (fail closed) and startup goes on.
+        const sequencerClient = new PodSequencerClient({
+          podRepo,
+          shardId: config.atSequencerShard,
         });
-        const firehoseSubscriptions = new DefaultAtFirehoseSubscriptionManager(firehoseCursorStore);
-        const firehosePublisher     = new DefaultAtFirehosePublisher(
-          new DefaultAtFirehoseEventEncoder(),
-          firehoseCursorStore,
-          firehoseSubscriptions,
-          // No commit-frame source until Phase 3: local #commit frames stay off.
-          null,
-        );
+        const firehoseSubscriptions = new SequencerFirehoseSubscriptionManager(sequencerClient, {
+          maxConcurrentBackfills: config.atFirehoseMaxConcurrentBackfills,
+          logger: {
+            info: (message, meta) => logger.info(meta || {}, message),
+            warn: (message, meta) => logger.warn(meta || {}, message),
+          },
+        });
+        atFirehoseSubscriptions = firehoseSubscriptions;
+        const sequencerTail = new PodSequencerTail({
+          source: sequencerClient,
+          onFrame: (frame) => {
+            firehoseSubscriptions.publish(frame);
+            // As the reference PDS: each sequenced write may ask the relays to crawl (at most every 20 minutes).
+            relayCrawlRequester?.notifyOfUpdate();
+          },
+          onReset: (reason) => firehoseSubscriptions.reset(reason),
+          logger: {
+            info: (message, meta) => logger.info(meta || {}, message),
+            warn: (message, meta) => logger.warn(meta || {}, message),
+            error: (message, meta) => logger.error(meta || {}, message),
+          },
+        });
+        atSequencerTail = sequencerTail;
 
         // ---- Session service ----
-        const sessionSecret =
-          config.atSessionSecret ||
-          "dev-session-secret-at-least-32-characters";
+        const sessionSecret = atSessionSecret;
         const sessionEndpointEnabled = true;
         let sessionService: any = undefined;
         let accountResolverForSession: any = undefined;
@@ -3396,26 +3448,6 @@ async function main() {
           } : {}),
         });
         const eventPublisherAdapter: EventPublisher = atEventPublisher;
-
-        atFirehoseRuntime = new AtFirehoseRuntime({
-          config: {
-            brokers: (process.env["REDPANDA_BROKERS"] || "localhost:9092")
-              .split(",")
-              .map((broker) => broker.trim())
-              .filter(Boolean),
-            clientId: process.env["REDPANDA_CLIENT_ID"] || "fedify-sidecar",
-            consumerGroupId: config.atFirehoseConsumerGroupId,
-            commitTopic: "at.commit.v1",
-            identityTopic: "at.identity.v1",
-            accountTopic: "at.account.v1",
-          },
-          publisher: firehosePublisher,
-          logger: {
-            info: (message, meta) => logger.info(meta || {}, message),
-            warn: (message, meta) => logger.warn(meta || {}, message),
-            error: (message, meta) => logger.error(meta || {}, message),
-          },
-        });
 
         // ---- Projection worker ----
         // Real blob CIDs (CIDv1 raw sha2-256); bytes stored once in the media
@@ -4115,10 +4147,13 @@ async function main() {
           firehoseSubscriptions,
           identityRepo,
           serverConfig: {
-            hostname:           config.atPdsHostname,
-            inviteCodeRequired: false,
-            acceptsNewAccounts: false,
+            hostname:             config.atPdsHostname,
+            availableUserDomains: parseAvailableUserDomains(process.env["AT_HANDLE_DOMAINS"], config.atPdsHostname),
+            inviteCodeRequired:   parseInviteCodeRequired(process.env["AT_INVITE_CODE_REQUIRED"]),
+            acceptsNewAccounts:   false,
           },
+          didDocumentLookup: async (did: string) =>
+            (await observedAtIdentityResolver.resolveDocument(did).catch(() => null))?.didDocument ?? null,
           sessionService,
           accountResolver: accountResolverForSession,
           passwordVerifier: passwordVerifierForSession,
@@ -4141,6 +4176,37 @@ async function main() {
           identityRepo,
         });
         xrpcServerForWebSocket = xrpcServer;
+
+        // The XRPC routes exist: follow the sequencer (non-blocking; an
+        // unreachable sequencer only delays frames) and plan relay crawls.
+        sequencerTail.start();
+        logger.info({ sequencerShard: config.atSequencerShard }, "ATProto firehose follows the Pod sequencer");
+
+        // ---- Relay crawl (com.atproto.sync.requestCrawl) ----
+        const crawlConfig = resolveRelayCrawlConfig({
+          env: process.env,
+          hostname: config.atPdsHostname,
+          localFixture: config.atLocalFixture,
+        });
+        if (crawlConfig.ignoredRelays.length > 0) {
+          logger.warn({ ignoredRelays: crawlConfig.ignoredRelays }, "ATPROTO_CRAWL_RELAYS entries that are not public hostnames were ignored");
+        }
+        if (crawlConfig.enabled) {
+          const requester = new RelayCrawlRequester({
+            hostname: crawlConfig.hostname,
+            relays: crawlConfig.relays,
+            logger: {
+              info: (message, meta) => logger.info(meta || {}, message),
+              warn: (message, meta) => logger.warn(meta || {}, message),
+            },
+          });
+          relayCrawlRequester = requester;
+          // Started once the HTTP server listens; the first round waits for the sequencer to answer.
+          startRelayCrawl = () => requester.start(() => sequencerTail.whenReady());
+          logger.info({ relays: crawlConfig.relays, hostname: crawlConfig.hostname }, "Relay crawl requests enabled");
+        } else {
+          logger.info({ reason: crawlConfig.disabledReason }, "Relay crawl requests disabled");
+        }
 
         if (config.enableModerationBridgeApi) {
           const moderationRegistration = await registerModerationBridgeIntegration({
@@ -4259,15 +4325,6 @@ async function main() {
           name: "start AT runtime backplane",
           start: async () => {
             await atEventPublisher!.connect();
-            await atFirehoseRuntime!.start();
-
-            logger.info("AT firehose runtime enabled", {
-              consumerGroupId: config.atFirehoseConsumerGroupId,
-              commitTopic: "at.commit.v1",
-              identityTopic: "at.identity.v1",
-              accountTopic: "at.account.v1",
-              cursorMaxEvents: config.atFirehoseCursorMaxEvents,
-            });
 
             if (config.enableAtExternalFirehose) {
               try {
@@ -4485,7 +4542,10 @@ async function main() {
     }
 
     if (xrpcServerForWebSocket) {
-      attachSubscribeReposWebSocket(app, xrpcServerForWebSocket);
+      attachSubscribeReposWebSocket(app, xrpcServerForWebSocket, {
+        maxConnectionsPerIp: config.atFirehoseMaxConnectionsPerIp,
+        trustProxy: config.atFirehoseTrustedProxyHops ?? true,
+      });
     }
     attachFeedStreamWebSocket(app, streamSubscriptionService, {
       capabilityGate,
@@ -4498,6 +4558,9 @@ async function main() {
     }
 
     await app.listen({ port: config.port, host: config.host });
+
+    // XRPC is listening: relays may be asked to crawl once the sequencer answers.
+    startRelayCrawl?.();
 
     logger.info(`Fedify Sidecar listening on ${config.host}:${config.port}`);
     logger.info(`Metrics available at http://${config.host}:${config.port}/metrics`);
@@ -4628,10 +4691,20 @@ async function shutdown(signal: string): Promise<void> {
       logger.info("Canonical ATProto report forwarder stopped");
     }
 
-    if (atFirehoseRuntime) {
-      await atFirehoseRuntime.stop();
-      atFirehoseRuntime = null;
-      logger.info("AT firehose runtime stopped");
+    if (relayCrawlRequester) {
+      relayCrawlRequester.stop();
+      relayCrawlRequester = null;
+    }
+
+    if (atSequencerTail) {
+      await atSequencerTail.stop();
+      atSequencerTail = null;
+      logger.info("ATProto sequencer tail stopped");
+    }
+
+    if (atFirehoseSubscriptions) {
+      await atFirehoseSubscriptions.closeAll();
+      atFirehoseSubscriptions = null;
     }
 
     if (atExternalFirehoseRuntime) {
