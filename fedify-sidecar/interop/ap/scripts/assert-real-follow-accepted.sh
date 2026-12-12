@@ -44,12 +44,12 @@ if [ -n "${COMPOSE_OVERLAY}" ]; then
 fi
 
 if [ -z "${TARGET}" ] || [ -z "${ACTOR_URI}" ]; then
-  echo "usage: assert-real-follow-accepted.sh <mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|friendica|castopod|inkwell> <actor-uri> [local-username]" >&2
+  echo "usage: assert-real-follow-accepted.sh <mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|friendica|castopod|inkwell|peertube|writefreely> <actor-uri> [local-username]" >&2
   exit 2
 fi
 
 case "${TARGET}" in
-  mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|friendica|castopod|inkwell) ;;
+  mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|friendica|castopod|inkwell|peertube|writefreely) ;;
   *) fail "unsupported target '${TARGET}'" ;;
 esac
 case "${EXPECTED_COUNT}:${ATTEMPTS}:${DELAY_SECONDS}" in
@@ -126,6 +126,20 @@ query_count() {
     inkwell)
       compose exec -T inkwell-db /bin/sh -lc \
         "psql -U inkwell -d inkwell -v ON_ERROR_STOP=1 -tAc \"select count(*) from relationships r join remote_actors follower on follower.id=r.remote_actor_id join users target on target.id=r.following_id where follower.ap_id='${actor_sql}' and target.username='${username_sql}' and r.status='accepted';\""
+      ;;
+    peertube)
+      # The Pod follows the user's default channel, <username>_channel.
+      compose exec -T peertube-db /bin/sh -lc \
+        "psql -U peertube -d peertube -v ON_ERROR_STOP=1 -tAc \"select count(*) from \\\"actorFollow\\\" af join actor follower on follower.id=af.\\\"actorId\\\" join actor target on target.id=af.\\\"targetActorId\\\" where follower.url='${actor_sql}' and target.\\\"preferredUsername\\\"='${username_sql}_channel' and target.\\\"serverId\\\" is null and af.state='accepted';\""
+      ;;
+    writefreely)
+      db_file="${SCRIPT_DIR}/../runtime/writefreely/writefreely.db"
+      if [ ! -f "${db_file}" ]; then
+        echo "WriteFreely persistence database is missing: ${db_file}" >&2
+        return 1
+      fi
+      sqlite3 "${db_file}" \
+        "PRAGMA busy_timeout=30000; select count(*) from remotefollows rf join remoteusers ru on ru.id=rf.remote_user_id join collections c on c.id=rf.collection_id where ru.actor_id='${actor_sql}' and c.alias='${username_sql}';"
       ;;
     castopod)
       compose exec -T castopod-db /bin/sh -lc \
@@ -238,6 +252,12 @@ case "${TARGET}" in
     ;;
   inkwell)
     compose logs --no-color inkwell-api inkwell-web >&2 || true
+    ;;
+  peertube)
+    compose logs --no-color peertube-app >&2 || true
+    ;;
+  writefreely)
+    compose logs --no-color writefreely-app >&2 || true
     ;;
 esac
 exit 1

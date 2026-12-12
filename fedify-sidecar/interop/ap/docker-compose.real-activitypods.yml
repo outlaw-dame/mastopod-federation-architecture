@@ -22,6 +22,8 @@ services:
           - friendica.test
           - castopod.test
           - inkwell.test
+          - peertube.test
+          - writefreely.test
           - activitypods.test
 
   # Containerized real-ActivityPods sidecar proof. Keeping this service on the
