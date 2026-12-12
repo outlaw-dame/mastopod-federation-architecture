@@ -137,7 +137,8 @@ function setup(opts: {
     activityPodsBridge: bridge,
     seenActivityIds: new Set<string>(),
     ...(hydrator ? { relayAnnounceHydrator: hydrator } : {}),
-    ...(opts.relayActorUris ? { relayActorUris: new Set(opts.relayActorUris) } : {}),
+    // The relay inbox only hydrates Announces from relays we subscribed to.
+    relayActorUris: new Set(opts.relayActorUris ?? [RELAY, "https://relay-two.example/actor"]),
     ...(opts.spamEvaluator ? { spamEvaluator: opts.spamEvaluator } : {}),
   });
   return { worker, queue, redpanda, bridge, fetch };
@@ -239,6 +240,36 @@ describe("Inbound worker — relay Announce hydration", () => {
     expect(event.activity.object).toBe(NOTE_URL);
     expect(event.meta?.relayHydration).toBeUndefined();
     expect(await hydrationCount("rejected", "fetch-failed")).toBe(before + 1);
+  });
+
+  it("publishes nothing when a public relay Announce points at a post that fails the author checks", async () => {
+    const { worker, queue, redpanda } = setup({ blockedDomains: ["origin.example"] });
+
+    await worker.run(envelope(relayAnnounce({ to: [PUBLIC] })));
+
+    expect(queue.ack).toHaveBeenCalled();
+    expect(queue.moveToDlq).not.toHaveBeenCalled();
+    expect(redpanda.publishToStream2).not.toHaveBeenCalled();
+  });
+
+  it("publishes a post once when a second relay announces it publicly", async () => {
+    const { worker, redpanda } = setup();
+
+    await worker.run(envelope(relayAnnounce({ to: [PUBLIC] })));
+    await worker.run(envelope(relayAnnounce({ to: [PUBLIC], actor: "https://relay-two.example/actor" })));
+
+    expect(redpanda.publishToStream2).toHaveBeenCalledTimes(1);
+    expect(redpanda.publishToStream2.mock.calls[0]![0].meta.relayHydration).toBeDefined();
+  });
+
+  it("does not fetch for an Announce at the relay inbox from a server we did not subscribe to", async () => {
+    const { worker, queue, fetch, redpanda } = setup({ relayActorUris: ["https://other-relay.example/actor"] });
+
+    await worker.run(envelope(relayAnnounce()));
+
+    expect(queue.ack).toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(redpanda.publishToStream2).not.toHaveBeenCalled();
   });
 
   it("acks without DLQ even when the hydrator itself throws", async () => {

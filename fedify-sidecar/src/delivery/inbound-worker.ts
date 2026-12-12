@@ -625,6 +625,14 @@ function collectPossibleActorUris(value: unknown, depth = 0): string[] {
 }
 
 
+
+/** What became of a relay Announce: hydrated, refused (publish nothing), or left as it came (null). */
+type RelayHydrationResult =
+  | { activity: Record<string, unknown>; meta: ActivityEventMeta; suppressed?: false }
+  | { suppressed: true }
+  | null;
+const RELAY_HYDRATION_SUPPRESSED = { suppressed: true } as const;
+
 export class InboundWorker {
   private queue: RedisStreamsQueue;
   private redpanda: RedPandaProducer;
@@ -1650,10 +1658,15 @@ export class InboundWorker {
           // Relay Announce{object: URL}: publish the verified, hydrated
           // Announce instead of the content-less original (the message is
           // already acked, so a failed fetch costs nothing but this event).
-          const relayHydrated = runProviderEffects
+          // Only a relay we subscribed to may have its Announces fetched and
+          // published as relayed posts; anyone else posting to the relay
+          // inbox gets no fetch on their behalf.
+          const relayResult = runProviderEffects && this.isSubscribedRelayActor(verifiedActorUri)
             ? await this.hydrateRelayAnnounce(activity, verifiedActorUri, envelope)
             : null;
-          if ((isPublic || relayHydrated) && runProviderEffects) {
+          const relayHydrated = relayResult && !relayResult.suppressed ? relayResult : null;
+          const relaySuppressed = relayResult?.suppressed === true;
+          if (!relaySuppressed && (isPublic || relayHydrated) && runProviderEffects) {
             try {
               await this.redpanda.publishToStream2({
                 activity: relayHydrated?.activity ?? activity,
@@ -1679,7 +1692,7 @@ export class InboundWorker {
             path: envelope.path,
             activityType,
           });
-          if (this.config.apRemoteWebhookUrl && isPublic && runProviderEffects) {
+          if (this.config.apRemoteWebhookUrl && !relaySuppressed && (isPublic || relayHydrated) && runProviderEffects) {
             try {
               await request(this.config.apRemoteWebhookUrl, {
                 method: "POST",
@@ -1688,7 +1701,7 @@ export class InboundWorker {
                   "x-bridge-secret": this.config.apRemoteWebhookSecret ?? "",
                   "x-source-relay": verifiedActorUri,
                 },
-                body: JSON.stringify(activity),
+                body: JSON.stringify(relayHydrated?.activity ?? activity),
                 bodyTimeout: 5000,
                 headersTimeout: 5000,
               });
@@ -1770,11 +1783,12 @@ export class InboundWorker {
       if (await shouldRunProviderEffects()) {
         // Step 5.9: a subscribed relay actor may deliver to a shared or user
         // inbox rather than the relay actor's own; hydrate its Announces too.
-        const relayHydrated = this.isSubscribedRelayActor(verifiedActorUri)
+        const relayResult = this.isSubscribedRelayActor(verifiedActorUri)
           ? await this.hydrateRelayAnnounce(activity, verifiedActorUri, envelope)
           : null;
+        const relayHydrated = relayResult && !relayResult.suppressed ? relayResult : null;
         // Step 6: Publish public activities to Stream2 (remote actors only).
-        if (isPublic || relayHydrated) {
+        if (relayResult?.suppressed !== true && (isPublic || relayHydrated)) {
           try {
             await this.redpanda.publishToStream2({
               activity: relayHydrated?.activity ?? activity,
@@ -2430,7 +2444,7 @@ export class InboundWorker {
     activity: any,
     relayActorUri: string,
     envelope: InboundEnvelope,
-  ): Promise<{ activity: Record<string, unknown>; meta: ActivityEventMeta } | null> {
+  ): Promise<RelayHydrationResult> {
     const hydrator = this.config.relayAnnounceHydrator;
     if (!hydrator || activity?.type !== "Announce" || typeof activity?.object !== "string") return null;
 
@@ -2450,7 +2464,14 @@ export class InboundWorker {
         };
         if (outcome.status === "rejected") logger.info("Relay Announce not hydrated", details);
         else logger.debug("Relay Announce not hydrated", details);
-        return null;
+        // The post was looked at and refused (blocked author, not public, not
+        // the post it claims to be), or another relay already brought it: the
+        // raw Announce must not reach a public stream in its place. Only a
+        // failed or skipped fetch leaves the raw Announce to go through.
+        const suppress =
+          (outcome.status === "rejected" && outcome.reason !== "fetch-failed") ||
+          (outcome.status === "skipped" && outcome.reason === "duplicate");
+        return suppress ? RELAY_HYDRATION_SUPPRESSED : null;
       }
 
       const baseMeta = await this.buildPublicSearchEventMeta(outcome.object, outcome.authorUri).catch(() => undefined);
