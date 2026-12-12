@@ -391,6 +391,22 @@ describe('counts of a bridged post: the origin plus what each copy collected', (
     expect(doc().engagement).toEqual({ likeCount: 6, repostCount: 1, replyCount: 2 });
   });
 
+  it('keeps an engagement delta through the next delivery that states no counts', async () => {
+    const { writer, deliverCopy, doc } = setup();
+    await writer.onUpsert(daveOriginal({ likeCount: 5, repostCount: 1, replyCount: 2 }));
+    await deliverCopy({ likeCount: 3, repostCount: 2 });
+    await writer.onPartialUpdate({
+      stableDocId: `ap:${DAVE_POST}`,
+      updateKind: 'engagement_delta',
+      deltas: { likeCount: 1 },
+      indexedAt: '2026-12-12T18:01:00Z',
+    });
+    expect(doc().engagement).toMatchObject({ likeCount: 9 });
+    const { engagement: _none, ...countFree } = daveOriginal({});
+    await writer.onUpsert(countFree);
+    expect(doc().engagement).toEqual({ likeCount: 9, repostCount: 3, replyCount: 2 });
+  });
+
   it('a copy that stands in shows its own counts, and the origin adds its own when it arrives', async () => {
     const { writer, deliverCopy, doc } = setup();
     await deliverCopy({ likeCount: 3, repostCount: 2, replyCount: 7 });

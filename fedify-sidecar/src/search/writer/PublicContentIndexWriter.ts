@@ -294,6 +294,14 @@ export class PublicContentIndexWriter {
         if (params.likeDelta != null) ctx._source.engagement.likeCount += params.likeDelta;
         if (params.repostDelta != null) ctx._source.engagement.repostCount += params.repostDelta;
         if (params.replyDelta != null) ctx._source.engagement.replyCount += params.replyDelta;
+        // A bridged post's engagement is the origin's counts plus its copies': a delta is the
+        // origin's, so its own part moves too, or the next delivery would rebuild without it.
+        if (ctx._source.bridge != null && ctx._source.bridge.originEngagement != null) {
+          def origin = ctx._source.bridge.originEngagement;
+          if (params.likeDelta != null) origin.likeCount = (origin.likeCount == null ? 0 : origin.likeCount) + params.likeDelta;
+          if (params.repostDelta != null) origin.repostCount = (origin.repostCount == null ? 0 : origin.repostCount) + params.repostDelta;
+          if (params.replyDelta != null) origin.replyCount = (origin.replyCount == null ? 0 : origin.replyCount) + params.replyDelta;
+        }
         ctx._source.indexedAt = params.indexedAt;
       `;
 

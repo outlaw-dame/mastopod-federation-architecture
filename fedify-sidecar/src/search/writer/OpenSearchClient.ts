@@ -147,6 +147,12 @@ export class InMemoryOpenSearchClient implements IOpenSearchClient {
     if (params['likeDelta']) existing.engagement.likeCount += params['likeDelta'];
     if (params['repostDelta']) existing.engagement.repostCount += params['repostDelta'];
     if (params['replyDelta']) existing.engagement.replyCount += params['replyDelta'];
+    const origin = existing.bridge?.originEngagement;
+    if (origin) {
+      if (params['likeDelta']) origin.likeCount = (origin.likeCount ?? 0) + params['likeDelta'];
+      if (params['repostDelta']) origin.repostCount = (origin.repostCount ?? 0) + params['repostDelta'];
+      if (params['replyDelta']) origin.replyCount = (origin.replyCount ?? 0) + params['replyDelta'];
+    }
     if (params['indexedAt']) existing.indexedAt = params['indexedAt'];
     this.docs.set(id, existing);
   }
