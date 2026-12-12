@@ -12,7 +12,7 @@ USERNAME="${AP_INTEROP_WAFRN_USERNAME:-interop}"
 ROOT_CA="${AP_DIR}/runtime/certs/rootCA.crt"
 ENV_FILE="${AP_DIR}/runtime/wafrn.env"
 FRONTEND_DIR="${AP_DIR}/runtime/wafrn-frontend"
-IMAGE="${WAFRN_IMAGE:-codeberg.org/wafrn/wafrn-backend:main@sha256:696c14a03c891afca465e9a7801fa7c5bb89b3a588f49f0c126d60b03793d7e4}"
+IMAGE="${WAFRN_IMAGE:-codeberg.org/wafrn/wafrn-backend:sha-6912f55@sha256:a298da38c887aabf7a375d57ac87ad8365827a888864b7b7989329081332aa10}"
 
 compose() {
   docker compose -f "${COMPOSE_FILE}" -f "${WAFRN_OVERLAY}" "$@"

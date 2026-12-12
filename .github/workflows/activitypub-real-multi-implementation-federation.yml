@@ -101,7 +101,7 @@ jobs:
             activitypods_host: activitypods.internal
             compose_overlay: fedify-sidecar/interop/ap/docker-compose.wafrn.yml
             actor_uri: https://wafrn.test/fediverse/blog/interop
-            remote_version: WAFRN 2026.12.01 (codeberg.org/wafrn/wafrn-backend sha256:696c14a03c891afca465e9a7801fa7c5bb89b3a588f49f0c126d60b03793d7e4)
+            remote_version: WAFRN 2026.12.02 (codeberg.org/wafrn/wafrn-backend sha256:a298da38c887aabf7a375d57ac87ad8365827a888864b7b7989329081332aa10)
     env:
       FEDERATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       ACTIVITYPODS_SHA: '092dce13be030b80a955bda3f5b2c0afcc0863d3'
