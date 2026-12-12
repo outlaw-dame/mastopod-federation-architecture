@@ -19,11 +19,21 @@ function okFetch() {
 describe('resolveRelayCrawlConfig', () => {
   const base = { hostname: 'pds.example.social', localFixture: false };
 
-  it('defaults to bsky.network and is on for a public hostname', () => {
+  it('defaults to Bluesky and the public community relays and is on for a public hostname', () => {
     expect(resolveRelayCrawlConfig({ ...base, env: {} })).toEqual({
       enabled: true,
       hostname: 'pds.example.social',
-      relays: ['bsky.network'],
+      relays: [
+        'bsky.network',
+        'atproto.africa',
+        'relay1.eurosky.network',
+        'relay.fire.hose.cam',
+        'relay3.fr.hose.cam',
+        'northamerica.firehose.network',
+        'europe.firehose.network',
+        'asia.firehose.network',
+        'relay.waow.tech',
+      ],
       ignoredRelays: [],
     });
   });

@@ -10,8 +10,8 @@
  * 12 hours as a backstop: a relay that turned a request away (Bluesky's caps new hosts per day) hears again even when
  * no one writes.
  *
- * Config: ATPROTO_CRAWL_RELAYS (comma list of relay hosts, default `bsky.network`: Bluesky's, which forwards the
- * request to its sibling relays), off switch
+ * Config: ATPROTO_CRAWL_RELAYS (comma list of relay hosts, default DEFAULT_CRAWL_RELAYS: Bluesky's and the public
+ * community relays), off switch
  * ATPROTO_REQUEST_CRAWL=false. Never in local fixture mode, and never for a hostname that is not a public name
  * (localhost, IP literals, single labels, reserved or private-use TLDs): a relay could not reach it anyway.
  *
@@ -21,7 +21,25 @@
 
 import { isIP } from 'node:net';
 
-export const DEFAULT_CRAWL_RELAYS = ['bsky.network'];
+/**
+ * Public full-network relays that take requestCrawl from any PDS (December 2026):
+ *   bsky.network (Bluesky; forwards to its relay1.us-east / relay1.us-west siblings),
+ *   atproto.africa (Blacksky, rsky-relay), relay1.eurosky.network (Eurosky, EU),
+ *   relay.fire.hose.cam and relay3.fr.hose.cam (microcosm, Montreal and France),
+ *   northamerica / europe / asia.firehose.network (firehose.network), relay.waow.tech (experimental).
+ * Each one that follows us holds one subscribeRepos socket and gets a copy of every frame.
+ */
+export const DEFAULT_CRAWL_RELAYS = [
+  'bsky.network',
+  'atproto.africa',
+  'relay1.eurosky.network',
+  'relay.fire.hose.cam',
+  'relay3.fr.hose.cam',
+  'northamerica.firehose.network',
+  'europe.firehose.network',
+  'asia.firehose.network',
+  'relay.waow.tech',
+];
 export const DEFAULT_CRAWL_INTERVAL_MS = 12 * 60 * 60 * 1000;
 /** Shortest time between two rounds: the reference PDS's NOTIFY_THRESHOLD (and rsky-pds's). */
 export const DEFAULT_MIN_ROUND_INTERVAL_MS = 20 * 60 * 1000;
