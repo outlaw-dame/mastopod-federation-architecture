@@ -275,20 +275,38 @@ export class RedisModerationBridgeStore implements ModerationBridgeStore {
   }
 
   async listAtLabels(query: AtLabelQuery = {}): Promise<AtLabelPage> {
-    const { limit = 100, cursor = 0, subject } = query;
+    const { limit = 100, cursor = 0, subject, strict = false } = query;
 
     const indexKey = subject ? this.labelSubjectKey(subject) : this.labelIndexKey();
     const start = Math.max(0, Number.isFinite(cursor) ? Math.trunc(cursor) : 0);
     const seqStrings = await this.redis.zrange(indexKey, start, start + limit - 1);
 
     const labels: AtLabel[] = [];
-    for (const seqStr of seqStrings) {
-      const raw = await this.redis.get(this.labelKey(Number(seqStr)));
-      const label = safeParse<AtLabel & { sig?: string }>(raw);
-      if (!label) continue;
-
-      // Re-materialise sig as base64 string (clients decode as needed)
-      labels.push(label as AtLabel);
+    // One bounded pipelined hydration for the public query, not a network
+    // round trip per indexed label. The internal administrative path is unchanged.
+    if (strict && seqStrings.length) {
+      const pipeline = this.redis.pipeline();
+      for (const seqStr of seqStrings) {
+        if (!/^[1-9][0-9]*$/.test(seqStr) || !Number.isSafeInteger(Number(seqStr))) {
+          throw new Error("Invalid label index member");
+        }
+        pipeline.get(this.labelKey(Number(seqStr)));
+      }
+      const results = await pipeline.exec();
+      if (!results || results.length !== seqStrings.length) throw new Error("Incomplete label hydration");
+      for (const [error, raw] of results) {
+        if (error || typeof raw !== "string") throw new Error("Unavailable indexed label");
+        const label = safeParse<AtLabel>(raw);
+        if (!label || typeof label !== "object" || Array.isArray(label)) throw new Error("Invalid indexed label");
+        labels.push(label);
+      }
+    } else {
+      for (const seqStr of seqStrings) {
+        const raw = await this.redis.get(this.labelKey(Number(seqStr)));
+        const label = safeParse<AtLabel & { sig?: string }>(raw);
+        if (!label) continue;
+        labels.push(label as AtLabel);
+      }
     }
 
     const nextCursor =
