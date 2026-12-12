@@ -4,10 +4,14 @@
  *
  *   POST https://<relay>/xrpc/com.atproto.sync.requestCrawl   {"hostname": AT_PDS_HOSTNAME}
  *
- * once at startup, after the XRPC routes are listening and the Pod sequencer has answered (a relay that connects
- * earlier would find a stream with nothing behind it), then every 12 hours.
+ * after repository writes, as Bluesky's reference PDS and Blacksky's rsky-pds do (each sequenced frame calls
+ * `notifyOfUpdate()`, at most one round per 20 minutes), plus once at startup, after the XRPC routes are listening and
+ * the Pod sequencer has answered (a relay that connects earlier would find a stream with nothing behind it), and every
+ * 12 hours as a backstop: a relay that turned a request away (Bluesky's caps new hosts per day) hears again even when
+ * no one writes.
  *
- * Config: ATPROTO_CRAWL_RELAYS (comma list of relay hosts, default `bsky.network`), off switch
+ * Config: ATPROTO_CRAWL_RELAYS (comma list of relay hosts, default `bsky.network`: Bluesky's, which forwards the
+ * request to its sibling relays), off switch
  * ATPROTO_REQUEST_CRAWL=false. Never in local fixture mode, and never for a hostname that is not a public name
  * (localhost, IP literals, single labels, reserved or private-use TLDs): a relay could not reach it anyway.
  *
@@ -19,6 +23,8 @@ import { isIP } from 'node:net';
 
 export const DEFAULT_CRAWL_RELAYS = ['bsky.network'];
 export const DEFAULT_CRAWL_INTERVAL_MS = 12 * 60 * 60 * 1000;
+/** Shortest time between two rounds: the reference PDS's NOTIFY_THRESHOLD (and rsky-pds's). */
+export const DEFAULT_MIN_ROUND_INTERVAL_MS = 20 * 60 * 1000;
 
 /** TLDs that are never publicly resolvable (RFC 2606 / 6761 / 6762 / 7686, ICANN's `.internal`, home.arpa). */
 const NON_PUBLIC_TLDS = new Set([
@@ -120,7 +126,7 @@ export interface RelayCrawlRequesterOptions {
   hostname: string;
   relays: string[];
   intervalMs?: number;
-  /** Shortest time between two rounds, whatever triggers them (ms). Default 10 minutes. */
+  /** Shortest time between two rounds, whatever triggers them (ms). Default 20 minutes. */
   minRoundIntervalMs?: number;
   /** Timeout of one request (ms). Default 15 s. */
   requestTimeoutMs?: number;
@@ -147,7 +153,7 @@ export class RelayCrawlRequester {
 
   public constructor(private readonly options: RelayCrawlRequesterOptions) {
     this.intervalMs = options.intervalMs ?? DEFAULT_CRAWL_INTERVAL_MS;
-    this.minRoundIntervalMs = options.minRoundIntervalMs ?? 10 * 60 * 1000;
+    this.minRoundIntervalMs = options.minRoundIntervalMs ?? DEFAULT_MIN_ROUND_INTERVAL_MS;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 15_000;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.now = options.now ?? Date.now;
@@ -173,6 +179,17 @@ export class RelayCrawlRequester {
         return undefined;
       })
       .catch(() => undefined);
+  }
+
+  /**
+   * A repository write was sequenced: request a crawl unless a round ran within the minimum interval (then the
+   * update is covered by the relays already following the stream, or by the next write or the backstop). Cheap and
+   * synchronous for the caller: called for every frame. Nothing before the sequencer has answered.
+   */
+  public notifyOfUpdate(): void {
+    if (!this.ready || this.stopped || this.round) return;
+    if (this.lastRoundAt !== null && this.now() - this.lastRoundAt < this.minRoundIntervalMs) return;
+    void this.requestCrawlRound();
   }
 
   public stop(): void {

@@ -6,6 +6,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_CRAWL_INTERVAL_MS,
+  DEFAULT_MIN_ROUND_INTERVAL_MS,
   RelayCrawlRequester,
   isPublicHostname,
   resolveRelayCrawlConfig,
@@ -148,6 +149,52 @@ describe('RelayCrawlRequester', () => {
     expect(warn).toHaveBeenCalledTimes(2);
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it('asks after writes as the reference PDS does: at most one round per 20 minutes, none before the sequencer answers', async () => {
+    const fetchImpl = okFetch();
+    let now = 0;
+    let release: () => void = () => undefined;
+    const requester = new RelayCrawlRequester({
+      hostname: 'pds.example.social',
+      relays: ['bsky.network', 'atproto.africa'],
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      now: () => now,
+      setIntervalImpl: () => ({ unref: () => undefined }),
+      clearIntervalImpl: () => undefined,
+    });
+    // Writes before the sequencer has answered ask nothing.
+    requester.notifyOfUpdate();
+    requester.start(() => new Promise<void>((resolve) => (release = resolve)));
+    requester.notifyOfUpdate();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(fetchImpl).not.toHaveBeenCalled();
+    // The startup round: one request per relay.
+    release();
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(2));
+    expect(fetchImpl.mock.calls.map(([url]) => String(url))).toEqual([
+      'https://bsky.network/xrpc/com.atproto.sync.requestCrawl',
+      'https://atproto.africa/xrpc/com.atproto.sync.requestCrawl',
+    ]);
+    // Writes within 20 minutes of it ask nothing.
+    now += DEFAULT_MIN_ROUND_INTERVAL_MS - 1;
+    for (let i = 0; i < 50; i += 1) requester.notifyOfUpdate();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    // The first write after that asks once; the writes right behind it do not.
+    now += 1;
+    requester.notifyOfUpdate();
+    requester.notifyOfUpdate();
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(4));
+    requester.notifyOfUpdate();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
+    // Nothing once stopped.
+    requester.stop();
+    now += DEFAULT_MIN_ROUND_INTERVAL_MS;
+    requester.notifyOfUpdate();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
   });
 
   it('never starts a round while the sequencer has not answered, even when the interval fires', async () => {

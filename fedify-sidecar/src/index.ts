@@ -3352,7 +3352,11 @@ async function main() {
         atFirehoseSubscriptions = firehoseSubscriptions;
         const sequencerTail = new PodSequencerTail({
           source: sequencerClient,
-          onFrame: (frame) => firehoseSubscriptions.publish(frame),
+          onFrame: (frame) => {
+            firehoseSubscriptions.publish(frame);
+            // As the reference PDS: each sequenced write may ask the relays to crawl (at most every 20 minutes).
+            relayCrawlRequester?.notifyOfUpdate();
+          },
           onReset: (reason) => firehoseSubscriptions.reset(reason),
           logger: {
             info: (message, meta) => logger.info(meta || {}, message),
