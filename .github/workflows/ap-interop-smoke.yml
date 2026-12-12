@@ -155,6 +155,10 @@ jobs:
           mkdir -p /tmp/ap-interop-logs
           docker compose -f fedify-sidecar/interop/ap/docker-compose.ap-interop.yml ps > /tmp/ap-interop-logs/compose-ps.txt || true
           docker compose -f fedify-sidecar/interop/ap/docker-compose.ap-interop.yml logs --no-color > /tmp/ap-interop-logs/compose.log || true
+          # The sidecar's own last lines in the job log, so a failed start is readable without the artifact.
+          echo "::group::fedify-sidecar log (last 200 lines)"
+          docker compose -f fedify-sidecar/interop/ap/docker-compose.ap-interop.yml logs --no-color --tail 200 fedify-sidecar || true
+          echo "::endgroup::"
 
       - name: Upload Interop Logs
         if: failure() && env.SHOULD_RUN_SMOKE == 'true'
