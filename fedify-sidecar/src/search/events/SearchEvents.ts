@@ -60,6 +60,11 @@ export interface SearchPublicUpsertV1 {
     quoteOfStableId?: string;
   };
 
+  /** What a bridge wrote into the record about the content's origin (Bridgy Fed's bridgyOriginalUrl). */
+  bridge?: {
+    originalUrl?: string;
+  };
+
   /**
    * Counts as the post's own server states them (ActivityPub `likes`,
    * `shares`, `replies` totalItems). Each given count replaces the stored

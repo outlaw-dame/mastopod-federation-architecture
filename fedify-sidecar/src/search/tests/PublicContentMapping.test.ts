@@ -40,6 +40,7 @@ const DOCUMENT_FIELDS: Record<keyof PublicContentDocument, 'mapped' | 'never-wri
   sparseEmbedding: 'never-written',
   embeddingStatus: 'never-written',
   embeddingUpdatedAt: 'never-written',
+  bridge: 'mapped',
   isDeleted: 'mapped',
   indexedAt: 'mapped',
 };
