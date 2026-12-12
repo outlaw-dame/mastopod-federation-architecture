@@ -180,7 +180,7 @@ describe("real federation fixture bootstrap contracts", () => {
 
     expect(covered.length).toBeGreaterThan(0);
     for (const row of covered) {
-      const target = row.split("|")[1].trim().split(" ")[0].toLowerCase();
+      const target = (row.split("|")[1] ?? "").trim().split(" ")[0]?.toLowerCase() ?? "";
       expect(lanes.has(target), `${target} is labelled covered but has no real-server lane`).toBe(true);
     }
     for (const target of ["Micro.blog", "write.as", "Bandwagon"]) {
