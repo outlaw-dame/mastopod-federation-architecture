@@ -31,13 +31,15 @@ function backendAccepts(value: string | null): boolean {
   if (value === null) return true;
   if (!/^[A-Za-z0-9_-]+$/u.test(value)) return false;
   const parsed = decode(value)!;
-  if (typeof parsed.updatedAt !== 'string' || !parsed.updatedAt) return false;
-  if (typeof parsed.canonicalAccountId !== 'string' || !parsed.canonicalAccountId) return false;
-  if (parsed.v === 2) return true;
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(parsed.updatedAt)) return false;
+  const updatedAt = parsed['updatedAt'];
+  const account = parsed['canonicalAccountId'];
+  if (typeof updatedAt !== 'string' || !updatedAt) return false;
+  if (typeof account !== 'string' || !account) return false;
+  if (parsed['v'] === 2) return true;
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(updatedAt)) return false;
   try {
-    const uri = new URL(parsed.canonicalAccountId);
-    return (uri.protocol === 'https:' || uri.protocol === 'http:') && uri.href === parsed.canonicalAccountId;
+    const uri = new URL(account);
+    return (uri.protocol === 'https:' || uri.protocol === 'http:') && uri.href === account;
   } catch {
     return false;
   }
