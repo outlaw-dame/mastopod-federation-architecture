@@ -154,6 +154,8 @@ export const DEFAULT_RELAY_ACTOR_URLS: readonly string[] = [
 ].map((host) => `https://relay.fedi.buzz/instance/${host}`);
 
 const REDIS_KEY_PREFIX = "ap:relay:state:";
+/** Set of every relay actor URL we have sent a Follow to. */
+const KNOWN_RELAYS_KEY = "ap:relay:known";
 const REDIS_STATE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
 /** Base delay for backoff: 5 min → 10 → 20 → 40 → 80 → max 4 h */
@@ -409,6 +411,7 @@ export class ApRelaySubscriptionService {
    */
   private async runSubscriptionPass(): Promise<void> {
     const now = Date.now();
+    await this.unsubscribeRemovedRelays();
     for (const relayActorUrl of this.relayActorUrls) {
       try {
         await this.maybeSubscribe(relayActorUrl, now);
@@ -607,14 +610,16 @@ export class ApRelaySubscriptionService {
           targetDomain: inboxParsed.hostname,
         },
       ],
+      // A subscription is not a post: keep it out of the public event stream.
       meta: {
-        visibility: "public",
+        visibility: "direct",
         isPublicIndexable: false,
       },
     });
 
     try {
       await this.queue.enqueueOutboxIntent(intent);
+      await this.rememberRelay(relayActorUrl);
       return activityId;
     } catch (err) {
       metrics.apRelaySubscriptionAttempts.inc({ relay: relayActorUrl, status: "enqueue_failed" });
@@ -778,6 +783,80 @@ export class ApRelaySubscriptionService {
 
   private redisKey(relayActorUrl: string): string {
     return `${REDIS_KEY_PREFIX}${Buffer.from(relayActorUrl).toString("base64url")}`;
+  }
+
+  /** Remember every relay we followed, so one later dropped from the config can be unfollowed. */
+  private async rememberRelay(relayActorUrl: string): Promise<void> {
+    try {
+      await this.redis.sadd(KNOWN_RELAYS_KEY, relayActorUrl);
+    } catch (err) {
+      this.logger.warn("[relay] Failed to record followed relay", { relayActorUrl, err: String(err) });
+    }
+  }
+
+  /**
+   * Send Undo{Follow} to each relay we once followed that is no longer configured, so it stops
+   * sending to us, then forget it. Without this a removed relay keeps delivering.
+   */
+  private async unsubscribeRemovedRelays(): Promise<void> {
+    let known: string[];
+    try {
+      known = await this.redis.smembers(KNOWN_RELAYS_KEY);
+    } catch (err) {
+      this.logger.warn("[relay] Failed to read followed relays", { err: String(err) });
+      return;
+    }
+    const configured = new Set(this.relayActorUrls);
+    for (const relayActorUrl of known) {
+      if (configured.has(relayActorUrl)) continue;
+      try {
+        const state = await this.loadState(relayActorUrl);
+        if (state.inboxUrl && state.followId && (state.lastFollowAt > 0 || isAccepted(state))) {
+          const undone = await this.enqueueUndoFollow(relayActorUrl, state.inboxUrl, state.followId);
+          if (!undone) continue; // try again on the next pass
+        }
+        await this.redis.del(this.redisKey(relayActorUrl));
+        await this.redis.srem(KNOWN_RELAYS_KEY, relayActorUrl);
+        this.acceptedTargetsCache = null;
+        metrics.apRelaySubscriptionAttempts.inc({ relay: relayActorUrl, status: "unsubscribed" });
+        this.logger.info("[relay] Unfollowed relay removed from configuration", { relayActorUrl });
+      } catch (err) {
+        this.logger.error("[relay] Failed to unfollow removed relay", { relayActorUrl, err: String(err) });
+      }
+    }
+  }
+
+  private async enqueueUndoFollow(relayActorUrl: string, inboxUrl: string, followId: string): Promise<boolean> {
+    const litePub = this.litePubRelays.has(relayActorUrl);
+    const activityId = `https://${this.domain}/relay-subscriptions/${randomUUID()}`;
+    const undo = {
+      "@context": "https://www.w3.org/ns/activitystreams",
+      id: activityId,
+      type: "Undo",
+      actor: this.localActorUri,
+      object: {
+        id: followId,
+        type: "Follow",
+        actor: this.localActorUri,
+        object: litePub ? relayActorUrl : "https://www.w3.org/ns/activitystreams#Public",
+      },
+      ...(litePub ? { to: [relayActorUrl] } : {}),
+    };
+    try {
+      await this.queue.enqueueOutboxIntent(
+        createOutboxIntent({
+          activityId,
+          actorUri: this.localActorUri,
+          activity: JSON.stringify(undo),
+          targets: [{ inboxUrl, deliveryUrl: inboxUrl, targetDomain: new URL(inboxUrl).hostname }],
+          meta: { visibility: "direct", isPublicIndexable: false },
+        }),
+      );
+      return true;
+    } catch (err) {
+      this.logger.error("[relay] Failed to enqueue Undo Follow", { relayActorUrl, err: String(err) });
+      return false;
+    }
   }
 
   private async loadState(relayActorUrl: string): Promise<RelayState> {

@@ -20,13 +20,25 @@ const LOCAL = "https://pods.test/users/relay";
 
 function fakeRedis() {
   const store = new Map<string, string>();
+  const sets = new Map<string, Set<string>>();
   return {
     store,
+    sets,
     get: vi.fn(async (key: string) => store.get(key) ?? null),
     set: vi.fn(async (key: string, value: string) => {
       store.set(key, value);
       return "OK";
     }),
+    del: vi.fn(async (key: string) => (store.delete(key) ? 1 : 0)),
+    sadd: vi.fn(async (key: string, member: string) => {
+      const set = sets.get(key) ?? new Set<string>();
+      sets.set(key, set);
+      const had = set.has(member);
+      set.add(member);
+      return had ? 0 : 1;
+    }),
+    smembers: vi.fn(async (key: string) => [...(sets.get(key) ?? [])]),
+    srem: vi.fn(async (key: string, member: string) => (sets.get(key)?.delete(member) ? 1 : 0)),
   };
 }
 
@@ -237,6 +249,57 @@ describe("follow-only relays", () => {
     const targets = await service.getAcceptedRelayTargets();
 
     expect(targets.map((t) => t.relayActorUrl)).toEqual([RELAY]);
+  });
+});
+
+describe("relays dropped from the configuration", () => {
+  it("sends Undo Follow to a relay we followed that is no longer configured, and forgets it", async () => {
+    mockRelayActor();
+    const redis = fakeRedis();
+    const queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("1-0") };
+    const { service: first } = makeService(redis, queue);
+    await followOnce(first);
+    const followId = JSON.parse(firstFollowActivity(queue)).id;
+    queue.enqueueOutboxIntent.mockClear();
+
+    const later = new ApRelaySubscriptionService(redis as any, queue as any, {
+      relayActorUrls: [],
+      localActorUri: LOCAL,
+      domain: "pods.test",
+    });
+    await (later as any).runSubscriptionPass();
+
+    expect(queue.enqueueOutboxIntent).toHaveBeenCalledTimes(1);
+    const intent = queue.enqueueOutboxIntent.mock.calls[0]![0] as { activity: string; targets: { inboxUrl: string }[] };
+    const undo = JSON.parse(intent.activity);
+    expect(undo).toMatchObject({ type: "Undo", actor: LOCAL, object: { id: followId, type: "Follow" } });
+    expect(intent.targets[0]!.inboxUrl).toBe("https://relay.test/inbox");
+    expect(await redis.smembers("ap:relay:known")).toEqual([]);
+
+    queue.enqueueOutboxIntent.mockClear();
+    await (later as any).runSubscriptionPass();
+    expect(queue.enqueueOutboxIntent).not.toHaveBeenCalled();
+  });
+
+  it("leaves a relay that is still configured alone", async () => {
+    mockRelayActor();
+    const redis = fakeRedis();
+    const queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("1-0") };
+    const { service } = makeService(redis, queue);
+    await followOnce(service);
+    queue.enqueueOutboxIntent.mockClear();
+
+    await (service as any).runSubscriptionPass();
+
+    expect(queue.enqueueOutboxIntent).not.toHaveBeenCalled();
+  });
+
+  it("keeps a subscription out of the public event stream", async () => {
+    mockRelayActor();
+    const { service, queue } = makeService();
+    await followOnce(service);
+    const intent = queue.enqueueOutboxIntent.mock.calls[0]![0] as { meta: { visibility: string } };
+    expect(intent.meta.visibility).toBe("direct");
   });
 });
 
