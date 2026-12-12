@@ -18,6 +18,19 @@ import {
 import { PublicContentDocument } from '../models/PublicContentDocument.js';
 import { SearchDocAliasCache } from './SearchDocAliasCache.js';
 import { SearchDedupService } from '../aliases/SearchDedupService.js';
+import {
+  detectBridgedCopy,
+  originalDocIdOf,
+  type BridgedCopyClaim,
+  type BridgedOriginLocator,
+} from '../aliases/BridgedCopy.js';
+
+export interface BridgedCopyOptions {
+  /** Checks ATProto copies of fediverse posts and finds the original. Without it they stay stand-ins. */
+  locator?: BridgedOriginLocator;
+  /** Told when a copy arrived before its original, so the original can be pulled from its own server. */
+  onStandIn?: (claim: BridgedCopyClaim, originalDocId: string) => void;
+}
 
 export interface BulkUpsertResult {
   ok: boolean;
@@ -59,13 +72,30 @@ export class PublicContentIndexWriter {
     private readonly osClient: PublicContentStore,
     private readonly aliasCache: SearchDocAliasCache,
     private readonly dedupService: SearchDedupService,
+    private readonly bridged: BridgedCopyOptions = {},
   ) {}
 
   async onUpsert(event: SearchPublicUpsertV1): Promise<void> {
     if (event.upsertKind === 'partial') return;
 
+    const claim = detectBridgedCopy(event);
+    if (claim) {
+      await this.onBridgedCopy(event, claim);
+      return;
+    }
+
     const targetDocId = await this.dedupService.resolveStableDocId(event);
     const existingDoc = await this.osClient.get(targetDocId);
+
+    // The original arrived where a bridged copy was standing in for it: the
+    // original's own content replaces the copy's, and the copy stays linked.
+    if (existingDoc?.bridge?.standIn && !existingDoc.isDeleted) {
+      const doc = replacingStandIn(this.buildDocument(event, targetDocId, null), event);
+      doc.bridge = withoutStandIn(existingDoc.bridge);
+      await this.osClient.upsert(targetDocId, doc);
+      await this.publishAliases(event, targetDocId);
+      return;
+    }
 
     // An upsert for the object the document already holds (same at-uri or
     // same ActivityPub id) is an edit, not a duplicate from another protocol.
@@ -152,6 +182,7 @@ export class PublicContentIndexWriter {
       const targetId = targetIds[i]!;
       const mustStaySequential =
         event.upsertKind === 'partial' ||
+        detectBridgedCopy(event) !== null ||
         (counts.get(targetId) ?? 0) > 1 ||
         existingById.get(targetId) != null;
 
@@ -172,6 +203,7 @@ export class PublicContentIndexWriter {
         const candidateId = targetIds[i]!;
         if (
           candidate.upsertKind === 'partial' ||
+          detectBridgedCopy(candidate) !== null ||
           (counts.get(candidateId) ?? 0) > 1 ||
           existingById.get(candidateId) != null
         ) break;
@@ -255,6 +287,26 @@ export class PublicContentIndexWriter {
   async onDelete(event: SearchPublicDeleteV1): Promise<void> {
     const resolvedId = await this.resolveDeleteStableDocId(event.stableDocId);
 
+    // A bridged copy going away removes only that copy; the original stays.
+    const copyUri = event.stableDocId.replace(/^(ap|at):/, '');
+    if (resolvedId !== event.stableDocId) {
+      const holder = await this.osClient.get(resolvedId);
+      const copies = holder?.bridge?.copies ?? [];
+      if (holder && copies.some((copy) => copy.uri === copyUri)) {
+        const remaining = copies.filter((copy) => copy.uri !== copyUri);
+        if (holder.bridge?.standIn && remaining.length === 0) {
+          if (event.deleteMode === 'hard') await this.osClient.delete(resolvedId);
+          else await this.osClient.upsert(resolvedId, { isDeleted: true, indexedAt: new Date().toISOString() });
+        } else {
+          await this.osClient.upsert(resolvedId, {
+            bridge: { ...holder.bridge, copies: remaining },
+            indexedAt: new Date().toISOString(),
+          });
+        }
+        return;
+      }
+    }
+
     if (event.deleteMode === 'hard') {
       await this.osClient.delete(resolvedId);
     } else {
@@ -274,6 +326,83 @@ export class PublicContentIndexWriter {
 
   async onDeleteByAuthor(event: SearchPublicDeleteByAuthorV1): Promise<void> {
     await this.osClient.deleteByAuthor(event.author);
+  }
+
+  /**
+   * A bridge's copy of content that lives on the other network. It is never
+   * indexed as a post of its own: it becomes an alias of the original's
+   * document, or stands in for the original until that arrives.
+   */
+  private async onBridgedCopy(event: SearchPublicUpsertV1, claim: BridgedCopyClaim): Promise<void> {
+    const copy = { protocol: claim.copy.protocol, uri: claim.copy.uri };
+    let originalDocId = originalDocIdOf(claim);
+    if (!originalDocId && !claim.verified && this.bridged.locator) {
+      originalDocId = (await this.bridged.locator.locate(claim))?.docId ?? null;
+    }
+
+    if (!originalDocId) {
+      // Not traced to its original (yet): keep it under its own id, marked as
+      // a bridged stand-in, rather than lose it or show it as native.
+      const ownId = event.stableDocId;
+      const existing = await this.osClient.get(ownId);
+      if (existing?.isDeleted) {
+        await this.publishAliases(event, ownId);
+        return;
+      }
+      const doc = this.buildDocument(event, ownId, existing, !!existing && isSameObject(existing, event));
+      doc.bridge = {
+        ...existing?.bridge,
+        standIn: true,
+        copies: addCopy(existing?.bridge?.copies, copy),
+        ...(claim.original.protocol === 'ap' ? { originalUrl: claim.original.url } : {}),
+      };
+      await this.osClient.upsert(ownId, doc);
+      await this.publishAliases(event, ownId);
+      return;
+    }
+
+    // The original may itself be merged into another document (our own users' posts).
+    const targetDocId = await this.resolveDeleteStableDocId(originalDocId);
+    const existing = await this.osClient.get(targetDocId);
+
+    if (existing && !existing.bridge?.standIn) {
+      // The original is indexed: only remember the copy.
+      const copies = addCopy(existing.bridge?.copies, copy);
+      if (copies.length !== (existing.bridge?.copies?.length ?? 0)) {
+        await this.osClient.upsert(targetDocId, {
+          bridge: { ...existing.bridge, copies },
+          indexedAt: new Date().toISOString(),
+        });
+      }
+      await this.publishCopyAlias(copy, targetDocId);
+      return;
+    }
+    if (existing?.isDeleted) {
+      await this.publishCopyAlias(copy, targetDocId);
+      return;
+    }
+
+    // The copy came first: it stands in, under the original's id, until the
+    // original arrives from its own server and replaces it.
+    const doc = this.buildDocument(event, targetDocId, null);
+    delete doc.ap;
+    delete doc.at;
+    doc.protocolPresence = [claim.original.protocol];
+    if (claim.original.protocol === 'at') {
+      doc.at = { uri: claim.original.uri, did: claim.original.did };
+      doc.author = { did: claim.original.did };
+    } else {
+      doc.author = { ...event.author };
+    }
+    doc.bridge = { ...existing?.bridge, standIn: true, copies: addCopy(existing?.bridge?.copies, copy) };
+    await this.osClient.upsert(targetDocId, doc);
+    await this.publishCopyAlias(copy, targetDocId);
+    if (!existing) this.bridged.onStandIn?.(claim, targetDocId);
+  }
+
+  private async publishCopyAlias(copy: { protocol: 'ap' | 'at'; uri: string }, targetDocId: string): Promise<void> {
+    if (copy.protocol === 'ap') await this.aliasCache.setApUri(copy.uri, targetDocId);
+    else await this.aliasCache.setAtUri(copy.uri, targetDocId);
   }
 
   private buildDocument(
@@ -447,4 +576,43 @@ function sameContent(existing: PublicContentDocument, event: SearchPublicUpsertV
     same(existing.replyToStableId, event.relations?.replyToStableId) &&
     same(existing.quoteOfStableId, event.relations?.quoteOfStableId) &&
     (!event.media || (existing.hasMedia === event.media.hasMedia && existing.mediaCount === event.media.mediaCount));
+}
+
+function addCopy(
+  copies: Array<{ protocol: 'ap' | 'at'; uri: string }> | undefined,
+  copy: { protocol: 'ap' | 'at'; uri: string },
+): Array<{ protocol: 'ap' | 'at'; uri: string }> {
+  const list = copies ?? [];
+  return list.some((existing) => existing.uri === copy.uri) ? list : [...list, copy];
+}
+
+function withoutStandIn(bridge: PublicContentDocument['bridge']): PublicContentDocument['bridge'] {
+  const { standIn: _standIn, originalUrl: _originalUrl, ...rest } = bridge ?? {};
+  return { ...rest, standIn: false };
+}
+
+/**
+ * The store merges a written document into the stored one field by field, so
+ * the original replacing a stand-in clears every field the copy set and the
+ * original leaves out, the author included.
+ */
+function replacingStandIn(
+  doc: Partial<PublicContentDocument>,
+  event: SearchPublicUpsertV1,
+): Partial<PublicContentDocument> {
+  const cleared = doc as Record<string, unknown>;
+  for (const key of [
+    'contentKind', 'title', 'summary', 'url', 'publicationUri', 'langs', 'tags', 'emojis',
+    'replyToStableId', 'quoteOfStableId', 'canonicalContentId',
+  ]) {
+    if (cleared[key] === undefined) cleared[key] = null;
+  }
+  cleared['mediaItems'] = event.media?.items ?? [];
+  cleared['author'] = {
+    canonicalId: event.author.canonicalId ?? null,
+    apUri: event.author.apUri ?? null,
+    did: event.author.did ?? null,
+    handle: event.author.handle ?? null,
+  };
+  return doc;
 }

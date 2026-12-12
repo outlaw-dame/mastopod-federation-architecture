@@ -143,6 +143,19 @@ export const PublicContentMapping = {
         },
       },
 
+      bridge: {
+        properties: {
+          copies: {
+            properties: {
+              protocol: { type: 'keyword' },
+              uri: { type: 'keyword' },
+            },
+          },
+          standIn: { type: 'boolean' },
+          originalUrl: { type: 'keyword', index: false },
+        },
+      },
+
       isDeleted: { type: 'boolean' },
     },
   },
