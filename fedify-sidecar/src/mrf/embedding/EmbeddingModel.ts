@@ -15,14 +15,21 @@
  *                   (default: node_modules/.cache/huggingface)
  */
 
-import { pipeline, env, type FeatureExtractionPipeline } from "@xenova/transformers";
+// Type-only: the library itself is imported when the model is first loaded. Its native ONNX runtime
+// can fail to load on a given host, and that must cost only semantic matching (fail-open), never the
+// sidecar's startup.
+import type { FeatureExtractionPipeline } from "@xenova/transformers";
 
 const MODEL_ID = "Xenova/all-MiniLM-L6-v2";
 export const EMBEDDING_DIM = 384;
 
-// Respect a custom cache directory so Docker images can pre-bake the model.
-if (process.env["HF_CACHE_DIR"]) {
-  env.cacheDir = process.env["HF_CACHE_DIR"];
+async function loadPipeline(): Promise<FeatureExtractionPipeline> {
+  const { pipeline, env } = await import("@xenova/transformers");
+  // Respect a custom cache directory so Docker images can pre-bake the model.
+  if (process.env["HF_CACHE_DIR"]) {
+    env.cacheDir = process.env["HF_CACHE_DIR"];
+  }
+  return (await pipeline("feature-extraction", MODEL_ID, { quantized: true })) as FeatureExtractionPipeline;
 }
 
 // ---------------------------------------------------------------------------
@@ -33,9 +40,7 @@ let loadPromise: Promise<FeatureExtractionPipeline> | null = null;
 
 function getOrLoad(): Promise<FeatureExtractionPipeline> {
   if (!loadPromise) {
-    loadPromise = (
-      pipeline("feature-extraction", MODEL_ID, { quantized: true }) as Promise<FeatureExtractionPipeline>
-    ).catch((err: unknown) => {
+    loadPromise = loadPipeline().catch((err: unknown) => {
       // Allow a retry on the next call — don't cache the failure permanently.
       loadPromise = null;
       throw err;

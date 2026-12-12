@@ -1,5 +1,8 @@
 # Build stage
-FROM node:22-alpine AS builder
+# Debian (glibc), not Alpine (musl): onnxruntime-node, which @xenova/transformers loads for the
+# keyword-policy embeddings, ships glibc binaries only, and on Alpine the process died at startup
+# ("Error loading shared library ld-linux-x86-64.so.2"). The interop image already runs on bookworm.
+FROM node:22-bookworm-slim AS builder
 
 WORKDIR /app
 
@@ -15,7 +18,7 @@ COPY src ./src
 RUN npm run build
 
 # Production stage
-FROM node:22-alpine
+FROM node:22-bookworm-slim
 
 WORKDIR /app
 
@@ -24,8 +27,8 @@ RUN npm ci --omit=dev && npm cache clean --force
 
 COPY --from=builder /app/dist ./dist
 
-RUN addgroup -g 1001 -S nodejs && \
-    adduser -S fedify -u 1001 -G nodejs
+RUN groupadd --system --gid 1001 nodejs && \
+    useradd --system --uid 1001 --gid nodejs --no-create-home --shell /usr/sbin/nologin fedify
 
 USER fedify
 
@@ -46,6 +49,6 @@ ENV REDPANDA_ZSTD_LEVEL=1
 EXPOSE 3001
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
-  CMD wget --no-verbose --tries=1 --spider http://localhost:3001/health || exit 1
+  CMD ["node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || 3001) + '/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
 
 CMD ["node", "dist/index.js"]
