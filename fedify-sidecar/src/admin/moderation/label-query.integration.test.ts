@@ -2,7 +2,7 @@ import {afterAll,beforeAll,describe,expect,it} from "vitest";
 import { Redis } from "ioredis";
 import {randomUUID,generateKeyPairSync} from "node:crypto";
 import {createAtLabelEmitter} from "./label-emitter.js";
-import {projectLabelNegationPage,readIndexedLabelBackfill} from "./label-negation-index.js";
+import {projectLabelNegationPage,readIndexedLabelBackfill,readLabelNegationCheckpoint} from "./label-negation-index.js";
 import {RedisModerationBridgeStore} from "./store.redis.js";
 import {queryNativeLabels} from "./label-query.js";
 const enabled=process.env["LABEL_QUERY_REDIS_INTEGRATION"]==="1";
@@ -129,7 +129,20 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       expect(competing.map(x=>x.status).sort()).toEqual(["committed","raced"]);
       expect(competing.every(x=>x.cursor===2)).toBe(true);
       await expect(readIndexedLabelBackfill(peer,keys,authority,0)).rejects.toThrow("NOT_CURRENT");
-      expect(await projectLabelNegationPage(peer,keys,authority,2,2)).toMatchObject({cursor:4,head:4,status:"committed"});
+      let lost=false;
+      const uncertain=new Proxy(peer,{get(target,key){
+        if(key==="eval")return async(...args:Parameters<Redis["eval"]>)=>{
+          const result=await target.eval(...args);
+          if(Array.isArray(result)&&result[0]==="committed"&&!lost){lost=true;throw Error("lost projection acknowledgement");}
+          return result;
+        };
+        const value=Reflect.get(target,key,target);
+        return typeof value==="function"?value.bind(target):value;
+      }});
+      await expect(projectLabelNegationPage(uncertain,keys,authority,2,2)).rejects.toThrow("lost projection acknowledgement");
+      expect(lost).toBe(true);
+      expect(await readLabelNegationCheckpoint(redis,keys,authority)).toEqual({cursor:4,head:4});
+      expect(await projectLabelNegationPage(peer,keys,authority,2,2)).toMatchObject({cursor:4,head:4,status:"raced"});
       const first=await readIndexedLabelBackfill(redis,keys,authority,0,2);
       expect(first.events.map(x=>x.seq)).toEqual([2]);expect(first.cursor).toBe(2);
       expect((await readIndexedLabelBackfill(peer,keys,authority,2,2)).events.map(x=>x.seq)).toEqual([3,4]);
@@ -140,12 +153,17 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       await expect(readIndexedLabelBackfill(redis,keys,authority,0)).rejects.toThrow("NOT_CURRENT");
       expect(await projectLabelNegationPage(peer,keys,authority,4)).toMatchObject({cursor:5,head:5});
       expect((await readIndexedLabelBackfill(redis,keys,authority,0)).events.map(x=>x.seq)).toEqual([3,4,5]);
+      // A signed-only migration must refuse unsigned legacy data before
+      // advancing the checkpoint, never treat it as a non-negating label.
+      await store.addAtLabel({uri,src:did,val:"legacy",cts:new Date(Date.UTC(2026,11,12)+tick).toISOString()});
+      await expect(projectLabelNegationPage(peer,keys,authority,5)).rejects.toThrow();
+      expect(await readLabelNegationCheckpoint(redis,keys,authority)).toEqual({cursor:5,head:6});
       const field=(await redis.hkeys(keys.projection)).find(k=>k.startsWith("t:"))!;
       await redis.hdel(keys.projection,field);
       await expect(readIndexedLabelBackfill(peer,keys,authority,0)).rejects.toThrow("STATE_CORRUPT");
     }finally{
       await peer.quit();
-      await redis.del(keys.counter,keys.index,keys.projection,...[1,2,3,4,5].map(keys.record),p+":label:by-subject:"+uri);
+      await redis.del(keys.counter,keys.index,keys.projection,...[1,2,3,4,5,6].map(keys.record),p+":label:by-subject:"+uri);
     }
   });
   it("filters multiple patterns and source across pages and refuses a missing indexed row",async()=>{
