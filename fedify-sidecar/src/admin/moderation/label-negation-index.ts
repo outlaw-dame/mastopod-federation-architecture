@@ -3,18 +3,13 @@ import type {Redis} from "ioredis";
 import {readLabelPublicationSnapshot,type ReplayKeys} from "./label-publication.js";
 import {encodeVerifiedLabelFrame} from "./label-stream-frame.js";
 import {labelNegationIdentity} from "./label-negation-backfill.js";
+import {labelAuthorityGeneration} from "./label-authority-generation.js";
 
 export type LabelReplayAuthority={did:string;key:KeyObject};
 type Authority=LabelReplayAuthority;
 const MAX_PAGE=64;
 const digest=(value:string)=>createHash("sha256").update(value).digest("hex");
-function generation(authority:Authority){
-  if(authority.key.type!=="public"||authority.key.asymmetricKeyDetails?.namedCurve!=="secp256k1")
-    throw new Error("Unsupported negation index authority");
-  const {x,y}=authority.key.export({format:"jwk"});
-  if(!x||!y)throw new Error("Missing negation authority coordinates");
-  return digest(JSON.stringify([authority.did,x,y]));
-}
+const generation=labelAuthorityGeneration;
 const COMMON=`
 local function integer(s)
   if not s or not string.match(s,'^%-?%d+$') or not tonumber(s)
@@ -25,6 +20,12 @@ local function head()
   local n=integer(redis.call('GET',KEYS[1]) or '0')
   if n<0 or redis.call('ZCARD',KEYS[2])~=n then error('LABEL_NEGATION_SOURCE_HEAD') end
   return n
+end
+local function checkFence(required)
+  local fence=redis.call('GET',KEYS[4])
+  if (fence and fence~='active:'..ARGV[1]) or (required and not fence) then
+    error('LABEL_NEGATION_GENERATION_FENCE')
+  end
 end
 local function state()
   local meta=redis.call('HMGET',KEYS[3],'generation','cursor','tuples')
@@ -39,7 +40,7 @@ end
 local function validateRow(i,cursor)
   local base=3+(i-1)*5
   local raw,score,field,neg,seq=ARGV[base+1],ARGV[base+2],ARGV[base+3],ARGV[base+4],ARGV[base+5]
-  if integer(seq)~=cursor+i or redis.call('GET',KEYS[3+i])~=raw
+  if integer(seq)~=cursor+i or redis.call('GET',KEYS[4+i])~=raw
     or redis.call('ZSCORE',KEYS[2],seq)~=score then error('LABEL_NEGATION_SOURCE_CHANGED') end
   if not string.match(field,'^t:[0-9a-f]+$') or string.len(field)~=66 then error('LABEL_NEGATION_TUPLE') end
   if neg~='0' and neg~='1' then error('LABEL_NEGATION_FLAG') end
@@ -55,12 +56,13 @@ end
 // label is allowed to alter the derived state. No arbitrary script rollback
 // or multi-key write is assumed.
 const PROJECT=COMMON+`
+checkFence(false)
 local cursor,tuples=state()
 local expected=integer(ARGV[2])
 local source=head()
 if cursor>source then error('LABEL_NEGATION_WATERMARK_AHEAD') end
 if cursor~=expected then return {'raced',tostring(cursor)} end
-local count=#KEYS-3
+local count=#KEYS-4
 if count>64 or count~=integer(ARGV[3]) or cursor+count>source then error('LABEL_NEGATION_PAGE') end
 local changed={}
 for i=1,count do
@@ -78,11 +80,12 @@ redis.call('HSET',KEYS[3],unpack(args))
 return {'committed',args[4]}
 `;
 const FILTER=COMMON+`
+checkFence(ARGV[#ARGV]=='strict')
 local cursor=integer(ARGV[2])
 local watermark=state()
 local source=head()
 if watermark~=source or source~=integer(ARGV[3]) then error('LABEL_NEGATION_INDEX_NOT_CURRENT') end
-local count=#KEYS-3
+local count=#KEYS-4
 if count>64 or cursor+count>source then error('LABEL_NEGATION_PAGE') end
 local result={}
 for i=1,count do
@@ -98,10 +101,11 @@ return result
 // Live events are never retrospectively suppressed. Their exact signed
 // source records and generation still must have reached the projection.
 const LIVE=COMMON+`
+checkFence(ARGV[#ARGV]=='strict')
 local cursor=integer(ARGV[2])
 local watermark=state()
 local source=head()
-local count=#KEYS-3
+local count=#KEYS-4
 if cursor<0 or cursor>source or watermark>source or count>64 or cursor+count>source then
   error('LABEL_NEGATION_PAGE')
 end
@@ -116,19 +120,20 @@ end
 return string.format('%.0f',source)
 `;
 const CHECKPOINT=COMMON+`
+checkFence(ARGV[2]=='strict')
 local cursor=state()
 local source=head()
 if cursor>source then error('LABEL_NEGATION_WATERMARK_AHEAD') end
 return {string.format('%.0f',cursor),string.format('%.0f',source)}
 `;
-export type LabelNegationIndexKeys=ReplayKeys&{projection:string};
+export type LabelNegationIndexKeys=ReplayKeys&{projection:string;fence:string};
 type IndexKeys=LabelNegationIndexKeys;
 
 /** Recover a durable checkpoint independently after restart or an uncertain
  * projection acknowledgement. No writes or history scan; generation and
  * source-head validation run in the same server-side snapshot. */
-export async function readLabelNegationCheckpoint(redis:Redis,keys:IndexKeys,authority:Authority){
-  const result=await redis.eval(CHECKPOINT,3,keys.counter,keys.index,keys.projection,generation(authority));
+export async function readLabelNegationCheckpoint(redis:Redis,keys:IndexKeys,authority:Authority,requireActiveFence=false){
+  const result=await redis.eval(CHECKPOINT,4,keys.counter,keys.index,keys.projection,keys.fence,generation(authority),requireActiveFence?'strict':'internal');
   if(!Array.isArray(result)||result.length!==2||result.some(v=>typeof v!=="string"||
     !/^(0|[1-9][0-9]*)$/u.test(v)||!Number.isSafeInteger(Number(v))))throw new Error("Invalid negation checkpoint");
   const [cursor,head]=result.map(Number);
@@ -147,7 +152,7 @@ async function prepare(redis:Redis,keys:IndexKeys,authority:Authority,cursor:num
     const identity=labelNegationIdentity(e.label);
     return {...e,frame,field:"t:"+digest(identity.key),neg:identity.neg?"1":"0"};
   });
-  return {page,rows,keys:[keys.counter,keys.index,keys.projection,...rows.map(e=>keys.record(e.seq))],
+  return {page,rows,keys:[keys.counter,keys.index,keys.projection,keys.fence,...rows.map(e=>keys.record(e.seq))],
     args:rows.flatMap(e=>[e.raw,e.score,e.field,e.neg,String(e.seq)])};
 }
 /** Resumable internal migration/projection step; only exact, signed rows
@@ -171,10 +176,10 @@ export async function projectLabelNegationPage(redis:Redis,keys:IndexKeys,author
  * existing publication authority; adversarial store mutation and external
  * key rotation still require independent integrity/rotation qualification.
  */
-export async function readIndexedLabelBackfill(redis:Redis,keys:IndexKeys,authority:Authority,cursor:number,limit=MAX_PAGE){
+export async function readIndexedLabelBackfill(redis:Redis,keys:IndexKeys,authority:Authority,cursor:number,limit=MAX_PAGE,requireActiveFence=false){
   const gen=generation(authority);
   const p=await prepare(redis,keys,authority,cursor,limit);
-  const result=await redis.eval(FILTER,p.keys.length,...p.keys,gen,String(cursor),String(p.page.head),...p.args);
+  const result=await redis.eval(FILTER,p.keys.length,...p.keys,gen,String(cursor),String(p.page.head),...p.args,requireActiveFence?'strict':'internal');
   if(!Array.isArray(result)||result.length!==p.rows.length||result.some(v=>v!==0&&v!==1))
     throw new Error("Invalid label negation replay response");
   return {head:p.page.head,cursor:p.page.cursor,events:p.rows.filter((_,i)=>result[i]===1).map(({seq,frame})=>({seq,frame}))};
@@ -184,10 +189,10 @@ export async function readIndexedLabelBackfill(redis:Redis,keys:IndexKeys,author
  * may advance after the initial bounded read; never skip the unread suffix.
  * A generation change, lagging checkpoint or damaged source refuses output.
  */
-export async function readVerifiedLabelLivePage(redis:Redis,keys:IndexKeys,authority:Authority,cursor:number,limit=MAX_PAGE){
+export async function readVerifiedLabelLivePage(redis:Redis,keys:IndexKeys,authority:Authority,cursor:number,limit=MAX_PAGE,requireActiveFence=false){
   const gen=generation(authority);
   const p=await prepare(redis,keys,authority,cursor,limit);
-  const result=await redis.eval(LIVE,p.keys.length,...p.keys,gen,String(cursor),String(p.page.head),...p.args);
+  const result=await redis.eval(LIVE,p.keys.length,...p.keys,gen,String(cursor),String(p.page.head),...p.args,requireActiveFence?'strict':'internal');
   if(typeof result!=="string"||!/^\d+$/u.test(result)||!Number.isSafeInteger(Number(result))||Number(result)<p.page.head)
     throw new Error("Invalid verified live label page");
   return {head:Number(result),cursor:p.page.cursor,events:p.rows.map(({seq,frame})=>({seq,frame}))};

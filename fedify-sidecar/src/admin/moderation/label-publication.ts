@@ -2,9 +2,11 @@ import type { Redis } from "ioredis";
 import { randomUUID, randomInt } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { AtLabel } from "./types.js";
+import {encodeVerifiedLabelFrame} from "./label-stream-frame.js";
+import {labelAuthorityGeneration,type LabelAuthorityKey} from "./label-authority-generation.js";
 
 export interface ReplayKeys { counter:string; index:string; record:(seq:number)=>string }
-interface AppendKeys extends ReplayKeys { subject:string }
+interface AppendKeys extends ReplayKeys { subject:string; fence:string }
 const MAX_SEQUENCE=Number.MAX_SAFE_INTEGER;
 const MAX_RECORD_BYTES=8192;
 const MAX_ATTEMPTS=8;
@@ -31,10 +33,17 @@ local function valid(key,expected)
   return t=='none' or t==expected
 end
 if not valid(KEYS[1],'string') or not valid(KEYS[2],'zset')
-  or not valid(KEYS[3],'zset') or not valid(KEYS[4],'string') then
+  or not valid(KEYS[3],'zset') or not valid(KEYS[4],'string') or not valid(KEYS[5],'string') then
   return redis.error_reply('LABEL_PUBLICATION_KEY_TYPE')
 end
 local current=committedHead(KEYS[1],KEYS[2])
+local fence=redis.call('GET',KEYS[5])
+local expected=ARGV[5]
+-- Once armed, legacy writers in this code version cannot append, and a
+-- stale/closed generation cannot commit. Check on every CAS and readback.
+if (expected=='' and fence) or (expected~='' and fence~='active:'..expected) then
+  return redis.error_reply('LABEL_PUBLICATION_GENERATION_FENCE')
+end
 local record=redis.call('GET',KEYS[4])
 local member=ARGV[2]
 local score=tonumber(ARGV[3])
@@ -48,7 +57,7 @@ if record==ARGV[4] then
   end
   return redis.error_reply('LABEL_PUBLICATION_INCOMPLETE')
 end
-if ARGV[5]=='check' then return 0 end
+if ARGV[6]=='check' then return 0 end
 if current~=ARGV[1] then return 0 end
 if record or a or b then return redis.error_reply('LABEL_PUBLICATION_COLLISION') end
 redis.call('SET',KEYS[4],ARGV[4])
@@ -57,6 +66,33 @@ redis.call('ZADD',KEYS[3],score,member)
 redis.call('SET',KEYS[1],member)
 return 1
 `;
+
+// One-way arming of an empty namespace. No rotation/reopening or migration
+// from existing history is allowed by this primitive. All writers must
+// already be running fence-aware code before any namespace is armed.
+const ARM=HEAD_CHECK+`
+local current=committedHead(KEYS[1],KEYS[2])
+local existing=redis.call('GET',KEYS[3])
+if existing=='active:'..ARGV[1] then return 1 end
+if existing or current~='0' then return redis.error_reply('LABEL_PUBLICATION_FENCE_MIGRATION_REQUIRED') end
+redis.call('SET',KEYS[3],'active:'..ARGV[1])
+return 1
+`;
+const CLOSE=`
+local existing=redis.call('GET',KEYS[1])
+if existing=='closed:'..ARGV[1] then return 1 end
+if existing~='active:'..ARGV[1] then return redis.error_reply('LABEL_PUBLICATION_GENERATION_FENCE') end
+redis.call('SET',KEYS[1],'closed:'..ARGV[1])
+return 1
+`;
+export async function armLabelPublicationFence(redis:Redis,keys:Pick<AppendKeys,"counter"|"index"|"fence">,authority:LabelAuthorityKey){
+  if(await redis.eval(ARM,3,keys.counter,keys.index,keys.fence,labelAuthorityGeneration(authority))!==1)
+    throw new Error("Label publication fence not confirmed");
+}
+export async function closeLabelPublicationFence(redis:Redis,fence:string,authority:LabelAuthorityKey){
+  if(await redis.eval(CLOSE,1,fence,labelAuthorityGeneration(authority))!==1)
+    throw new Error("Label publication fence closure not confirmed");
+}
 
 function sequence(raw:string|null):number {
   if(raw===null)return 0;
@@ -88,8 +124,10 @@ export function parseStoredLabel(raw:string):AtLabel {
  * This is a single Redis/Valkey authority contract, not cross-shard
  * atomicity or a guarantee of disk/replication durability.
  */
-export async function appendLabelPublication(redis:Redis,keys:AppendKeys,label:AtLabel):Promise<void> {
+export async function appendLabelPublication(redis:Redis,keys:AppendKeys,label:AtLabel,authority?:LabelAuthorityKey):Promise<void> {
   assertLabel(label);
+  const gen=authority?labelAuthorityGeneration(authority):'';
+  if(authority)encodeVerifiedLabelFrame(1,label,authority); // Verify once; the sequence is not part of the signed label.
   const score=Date.parse(label.cts);
   const raw=JSON.stringify({...label,sig:label.sig instanceof Uint8Array?Buffer.from(label.sig).toString("base64"):label.sig,
     _publicationId:randomUUID()});
@@ -98,15 +136,15 @@ export async function appendLabelPublication(redis:Redis,keys:AppendKeys,label:A
     const before=sequence(await redis.get(keys.counter));
     if(before>=MAX_SEQUENCE)throw new Error("Label publication sequence exhausted");
     const next=before+1;
-    const args=[keys.counter,keys.index,keys.subject,keys.record(next),String(before),String(next),String(score),raw];
+    const args=[keys.counter,keys.index,keys.subject,keys.record(next),keys.fence,String(before),String(next),String(score),raw];
     let outcome:unknown;
     try{
-      outcome=await redis.eval(APPEND,4,...args,"append");
+      outcome=await redis.eval(APPEND,5,...args,gen,"append");
     }catch{
       // The same exact record plus both index links and committed counter
       // prove this invocation, not merely that a similar label exists.
       try{
-        if(await redis.eval(APPEND,4,...args,"check")===1)return;
+        if(await redis.eval(APPEND,5,...args,gen,"check")===1)return;
       }catch{ /* No authoritative confirmation. */ }
       throw new Error("Label publication outcome requires reconciliation");
     }

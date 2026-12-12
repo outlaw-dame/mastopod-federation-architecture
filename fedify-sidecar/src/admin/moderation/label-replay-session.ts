@@ -38,7 +38,7 @@ export class LabelReplaySession {
     options.signal?.throwIfAborted();
     const deadline=performance.now()+lease;
     const stable=Object.freeze({did:authority.did,key:authority.key});
-    const checkpoint=await readLabelNegationCheckpoint(redis,keys,stable);
+    const checkpoint=await readLabelNegationCheckpoint(redis,keys,stable,true);
     if(checkpoint.cursor!==checkpoint.head)throw new Error("Label replay projection is not current");
     const cursor=options.cursor??checkpoint.head;
     if(cursor>checkpoint.head)throw new Error("Label replay cursor ahead");
@@ -63,8 +63,8 @@ export class LabelReplaySession {
       const phase=from<this.boundary?"history":"live";
       const size=phase==="history"?Math.min(limit,this.boundary-from):limit;
       const page=phase==="history"?
-        await readIndexedLabelBackfill(this.redis,this.keys,this.authority,from,size):
-        await readVerifiedLabelLivePage(this.redis,this.keys,this.authority,from,size);
+        await readIndexedLabelBackfill(this.redis,this.keys,this.authority,from,size,true):
+        await readVerifiedLabelLivePage(this.redis,this.keys,this.authority,from,size,true);
       this.assertOpen();
       if(page.cursor<from||page.cursor>from+size||page.head<this.boundary||
         (phase==="history"&&page.cursor!==from+size)||

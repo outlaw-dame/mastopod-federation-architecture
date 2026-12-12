@@ -1,6 +1,7 @@
 import type { Redis } from "ioredis";
 import { createHash } from "node:crypto";
-import { appendLabelPublication, readLabelPublications, parseStoredLabel, readCommittedLabelHead } from "./label-publication.js";
+import { appendLabelPublication, readLabelPublications, parseStoredLabel, readCommittedLabelHead, armLabelPublicationFence, closeLabelPublicationFence } from "./label-publication.js";
+import type {LabelAuthorityKey} from "./label-authority-generation.js";
 import type {
   AtLabel,
   AtLabelPage,
@@ -259,11 +260,23 @@ export class RedisModerationBridgeStore implements ModerationBridgeStore {
 
   // ── AT Label store ────────────────────────────────────────────────────────
 
+  private publicationKeys(){
+    return {counter:this.labelSeqKey(),index:this.labelIndexKey(),fence:this.prefix+":label:publication-fence:v1",
+      record:(seq:number)=>this.labelKey(seq)};
+  }
   async addAtLabel(label: AtLabel): Promise<void> {
-    await appendLabelPublication(this.redis, {
-      counter:this.labelSeqKey(), index:this.labelIndexKey(),
-      subject:this.labelSubjectKey(label.uri), record:seq=>this.labelKey(seq)
-    },label);
+    await appendLabelPublication(this.redis, {...this.publicationKeys(),subject:this.labelSubjectKey(label.uri)},label);
+  }
+  /** Operator-internal only. Must be admitted with fresh DID evidence and
+   * deployment-wide writer exclusion; cannot arm an existing legacy history. */
+  async armVerifiedLabelPublication(authority:LabelAuthorityKey){
+    await armLabelPublicationFence(this.redis,this.publicationKeys(),authority);
+  }
+  async closeVerifiedLabelPublication(authority:LabelAuthorityKey){
+    await closeLabelPublicationFence(this.redis,this.publicationKeys().fence,authority);
+  }
+  async addVerifiedAtLabel(label:AtLabel,authority:LabelAuthorityKey){
+    await appendLabelPublication(this.redis,{...this.publicationKeys(),subject:this.labelSubjectKey(label.uri)},label,authority);
   }
 
   /** Internal replay prerequisite, not a public subscription or signed-only
