@@ -143,7 +143,14 @@ export class RedPandaProducer {
   private isConnected = false;
 
   constructor(config: RedPandaConfig) {
-    this.config = config;
+    const names = [config.stream1Topic, config.stream2Topic, config.firehoseTopic, config.tombstoneTopic];
+    if (names.some(name => !/^[a-zA-Z0-9._-]{1,249}$/u.test(name) || name === "." || name === "..")) {
+      throw new Error("Invalid ActivityPub event topic name");
+    }
+    if (new Set(names).size !== names.length) {
+      throw new Error("ActivityPub event topic roles must be distinct");
+    }
+    this.config = { ...config };
     
     this.kafka = new Kafka({
       clientId: config.clientId,
@@ -221,8 +228,8 @@ export class RedPandaProducer {
       },
     };
 
-    // Publish to Stream1 and Firehose atomically via a single send call to
-    // avoid partial writes if the broker rejects one of the two topics.
+    // Batch the two publications, but this is NOT a cross-topic transaction.
+    // A partial broker acknowledgement is possible; replay must be idempotent.
     await this.producer.sendBatch({
       topicMessages: [
         { topic: this.config.stream1Topic, messages: [message] },
