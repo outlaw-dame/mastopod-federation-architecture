@@ -60,4 +60,36 @@ describe('XRPC write routes: OAuth scope denial', () => {
     );
     await app.close();
   });
+
+  it('refuses an identity-only OAuth session on a repo write', async () => {
+    const session = {
+      canonicalAccountId: 'account-1',
+      did: 'did:plc:abc',
+      handle: 'alice.example.com',
+      scope: 'app_password_restricted' as const,
+      oauthScopes: ['atproto', 'identity:*'],
+    };
+    const { app, handleAuthenticatedRequest, verifyAccessToken } = buildApp({ session });
+    const res = await app.inject(request);
+    expect(res.statusCode).toBe(403);
+    expect(res.json()).toMatchObject({ error: 'InsufficientScope' });
+    expect(verifyAccessToken).not.toHaveBeenCalled();
+    expect(handleAuthenticatedRequest).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it('passes a transition:generic OAuth session to the write handler', async () => {
+    const session = {
+      canonicalAccountId: 'account-1',
+      did: 'did:plc:abc',
+      handle: 'alice.example.com',
+      scope: 'app_password_restricted' as const,
+      oauthScopes: ['atproto', 'transition:generic'],
+    };
+    const { app, handleAuthenticatedRequest } = buildApp({ session });
+    const res = await app.inject(request);
+    expect(res.statusCode).toBe(200);
+    expect(handleAuthenticatedRequest).toHaveBeenCalled();
+    await app.close();
+  });
 });

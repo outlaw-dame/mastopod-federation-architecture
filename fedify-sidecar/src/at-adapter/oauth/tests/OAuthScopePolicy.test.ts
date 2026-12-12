@@ -1,6 +1,6 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { exportJWK, generateKeyPair, SignJWT, type JWK } from 'jose';
-import { resolveOAuthPdsAccess, splitOAuthScope } from '../OAuthScopePolicy.js';
+import { oauthScopesAllowRoute, resolveOAuthPdsAccess, splitOAuthScope } from '../OAuthScopePolicy.js';
 import { OAuthTokenVerifier } from '../OAuthTokenVerifier.js';
 import { BackendIntrospectionTokenVerifier } from '../BackendIntrospectionTokenVerifier.js';
 import type { OAuthAsKeyManager } from '../OAuthAsKeyManager.js';
@@ -51,6 +51,38 @@ describe('resolveOAuthPdsAccess (atproto OAuth spec)', () => {
     expect(splitOAuthScope('  atproto\ttransition:generic \n')).toEqual(['atproto', 'transition:generic']);
     expect(splitOAuthScope(undefined)).toEqual([]);
     expect(splitOAuthScope(42)).toEqual([]);
+  });
+});
+
+describe('identity-scoped OAuth tokens (identity:*)', () => {
+  const plc = '/xrpc/com.atproto.identity.submitPlcOperation';
+
+  it('keeps a session for identity:* and identity?attr=* tokens', () => {
+    expect(resolveOAuthPdsAccess(['atproto', 'identity:*'])).toBe('app_password_restricted');
+    expect(resolveOAuthPdsAccess(['atproto', 'identity?attr=*'])).toBe('app_password_restricted');
+    expect(resolveOAuthPdsAccess(['identity:*'])).toBeNull();
+  });
+
+  it('lets an identity-only token reach the PLC identity methods and nothing else', () => {
+    const scopes = ['atproto', 'identity:*'];
+    for (const route of [
+      '/xrpc/com.atproto.identity.requestPlcOperationSignature',
+      '/xrpc/com.atproto.identity.signPlcOperation',
+      plc,
+      '/xrpc/com.atproto.identity.getRecommendedDidCredentials',
+    ]) {
+      expect(oauthScopesAllowRoute(scopes, route)).toBe(true);
+    }
+    expect(oauthScopesAllowRoute(scopes, '/xrpc/com.atproto.repo.createRecord')).toBe(false);
+    expect(oauthScopesAllowRoute(scopes, '/xrpc/com.atproto.repo.uploadBlob')).toBe(false);
+    expect(oauthScopesAllowRoute(scopes, '/xrpc/com.atproto.identity.updateHandle')).toBe(false);
+  });
+
+  it('lets transition:generic reach every route and refuses the bare atproto scope everywhere', () => {
+    expect(oauthScopesAllowRoute(['atproto', 'transition:generic'], '/xrpc/com.atproto.repo.createRecord')).toBe(true);
+    expect(oauthScopesAllowRoute(['atproto', 'transition:generic', 'identity:*'], plc)).toBe(true);
+    expect(oauthScopesAllowRoute(['atproto'], plc)).toBe(false);
+    expect(oauthScopesAllowRoute(['atproto', 'repo:app.bsky.feed.post'], '/xrpc/com.atproto.repo.createRecord')).toBe(false);
   });
 });
 
