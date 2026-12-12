@@ -74,6 +74,21 @@ export interface PublicContentDocument {
   embeddingStatus?: 'pending' | 'complete' | 'failed';
   embeddingUpdatedAt?: string;
 
+  /**
+   * Bridged copies of this content (Bridgy Fed) on the other network. They
+   * are never shown as posts of their own: they are where our users'
+   * interactions go on that network. standIn marks a document holding a
+   * copy's content until the original arrives from its own server.
+   */
+  bridge?: PublicContentBridge;
+
   isDeleted: boolean;
   indexedAt: string;
+}
+
+export interface PublicContentBridge {
+  copies?: Array<{ protocol: 'ap' | 'at'; uri: string }>;
+  standIn?: boolean;
+  /** For a stand-in the bridge could not trace yet: the original's web address. */
+  originalUrl?: string;
 }

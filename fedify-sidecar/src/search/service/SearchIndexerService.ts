@@ -25,6 +25,9 @@ import { PublicAuthorIndexWriter } from '../writer/PublicAuthorIndexWriter.js';
 import { DefaultOpenSearchClient, DefaultOpenSearchAuthorClient } from '../writer/OpenSearchClient.js';
 import { DefaultQdrantContentClient, NoopPublicAuthorStore } from '../writer/QdrantClient.js';
 import { DefaultSearchDedupService } from '../aliases/SearchDedupService.js';
+import { HttpBridgedOriginLocator } from '../aliases/BridgedOriginLocator.js';
+import { BridgedOriginPuller } from '../aliases/BridgedOriginPull.js';
+import { fetchRemoteActivityPubDocument } from '../../federation/fep8fcf/RemoteKeyDocumentFetcher.js';
 import {
   InMemorySearchDocAliasCache,
   RedisSearchDocAliasCache,
@@ -91,6 +94,13 @@ export interface SearchIndexerServiceConfig {
    * SEARCH_STANDARD_SITE_PUBLICATION_FETCH=false turns it off.
    */
   standardSitePublicationFetch?: boolean;
+  /**
+   * Trace Bridgy Fed copies to their originals over the network (DID documents,
+   * the original's own server) and pull an original that a copy beat here.
+   * On by default; false keeps copies folding only where the copy names its
+   * original outright (Bluesky posts bridged to the fediverse).
+   */
+  bridgedCopyTracing?: boolean;
   /** Tests: replaces the PDS lookup. */
   standardSitePublicationFetcher?: StandardSitePublicationFetcher;
 }
@@ -193,7 +203,28 @@ export class SearchIndexerService {
     });
 
     this.bus = new SearchEventBus();
-    this.writer = new PublicContentIndexWriter(this.contentStore, aliasCache, dedupService);
+    const bridged = config.bridgedCopyTracing === false ? null : createBridgedCopyTracing(() => ({
+      projectAtPost: async ({ did, uri, rkey, cid, record }) => {
+        await this.atProjector.onAtCommitEvent({
+          did,
+          canonicalAccountId: '',
+          rev: '',
+          commitCid: '',
+          prevCommitCid: null,
+          repoVersion: 3,
+          ops: [{ action: 'create', collection: 'app.bsky.feed.post', rkey, uri, ...(cid ? { cid } : {}), record }],
+          emittedAt: new Date().toISOString(),
+        }, 'remote');
+      },
+      projectApOriginRead: async ({ object, objectId, authorUri }) => {
+        await this.projector.onApFirehoseEvent({
+          origin: 'remote',
+          activity: { id: 'urn:fedify-sidecar:origin-fetch:bridged-copy', type: 'Create', actor: authorUri, object },
+          meta: { originFetch: { objectId, authorUri, fetchedAt: Date.now(), via: 'bridged-copy' } },
+        });
+      },
+    }));
+    this.writer = new PublicContentIndexWriter(this.contentStore, aliasCache, dedupService, bridged ?? {});
     this.bus.on('search.public.upsert.v1', async (payload) => { await this.writer.onUpsert(payload as SearchPublicUpsertV1); });
     this.bus.on('search.public.delete.v1', async (payload) => { await this.writer.onDelete(payload as SearchPublicDeleteV1); });
     this.authorWriter = new PublicAuthorIndexWriter(this.authorStore);
@@ -729,6 +760,7 @@ export function createSearchIndexerService(
     maxProcessingAttempts: parseBoundedInteger(process.env['SEARCH_INDEXER_MAX_PROCESSING_ATTEMPTS'], 5, 1, 100),
     maxBatchSize: parseBoundedInteger(process.env['SEARCH_INDEXER_MAX_BATCH_SIZE'], 100, 1, 100),
     standardSitePublicationFetch: process.env['SEARCH_STANDARD_SITE_PUBLICATION_FETCH'] !== 'false',
+    bridgedCopyTracing: process.env['SEARCH_BRIDGED_COPY_TRACE'] !== 'false',
     outboxIntentDedupTtlSec: parseBoundedInteger(
       process.env['SEARCH_INDEXER_OUTBOX_INTENT_DEDUP_TTL_SEC'],
       60 * 60 * 24 * 7,
@@ -738,4 +770,65 @@ export function createSearchIndexerService(
     ...overrides,
   };
   return new SearchIndexerService(config, identityResolver);
+}
+
+/**
+ * Bridged-copy tracing for the content writer: the locator that checks an
+ * ATProto copy's claim and finds its fediverse original, and the puller that
+ * reads an original from its own server when its copy arrived first.
+ */
+function createBridgedCopyTracing(
+  projectors: () => {
+    projectAtPost: ConstructorParameters<typeof BridgedOriginPuller>[0]['projectAtPost'];
+    projectApOriginRead: ConstructorParameters<typeof BridgedOriginPuller>[0]['projectApOriginRead'];
+  },
+) {
+  const identity = new HttpAtIdentityResolver({
+    timeoutMs: 5_000,
+    didDocumentCacheTtlMs: 10 * 60_000,
+    didDocumentCacheMaxEntries: 5_000,
+  });
+  const fetchActivityPubObject = async (url: string) =>
+    (await fetchRemoteActivityPubDocument(url, { userAgent: 'fedify-sidecar/search', timeoutMs: 5_000 }))?.document ?? null;
+  const resolvePds = async (did: string) => {
+    const pds = (await identity.resolveDocument(did)).pdsEndpoint;
+    return pds && parsePublicHttpUrl(pds)?.protocol === 'https:' ? pds : null;
+  };
+  const locator = new HttpBridgedOriginLocator({
+    resolveDidDocument: (did) => identity.resolveDocument(did),
+    fetchActivityPubObject,
+  });
+  let puller: BridgedOriginPuller | null = null;
+  const getPuller = () => {
+    puller ??= new BridgedOriginPuller({
+      resolvePds,
+      getJson: async (url) => {
+        const response = await safeGet(url, {
+          headers: { accept: 'application/json' },
+          timeoutMs: 5_000,
+          maxBytes: 512 * 1024,
+          maxRedirects: 0,
+        });
+        if (!response || response.statusCode !== 200 || response.truncated) return null;
+        try {
+          const parsed = JSON.parse(response.body.toString('utf8'));
+          return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+        } catch {
+          return null;
+        }
+      },
+      fetchActivityPubObject,
+      ...projectors(),
+      onError: (error) => logger.warn('[search] Could not pull the original of a bridged copy', {
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    });
+    return puller;
+  };
+  return {
+    locator,
+    onStandIn: (claim: Parameters<BridgedOriginPuller['request']>[0], docId: string) => {
+      getPuller().request(claim, docId);
+    },
+  };
 }

@@ -20,6 +20,7 @@ import { AtCommitV1 } from '../../at-adapter/events/AtRepoEvents.js';
 import type { AtIngressEvent } from '../../at-adapter/ingress/AtIngressEvents.js';
 import { extractAtprotoTagsFromFacets, extractAtprotoTagsFromRecordTags } from '../../utils/hashtags.js';
 import { extractEmojisFromText } from '../../utils/emojis.js';
+import { bridgyOriginalUrlOf } from '../aliases/BridgedCopy.js';
 import {
   STANDARD_SITE_DOCUMENT,
   STANDARD_SITE_PUBLICATION,
@@ -311,6 +312,7 @@ export class AtSearchProjector {
           emojis: emojis.length > 0 ? emojis : undefined
         },
         relations,
+        ...(bridgyOriginalUrlOf(record) ? { bridge: { originalUrl: bridgyOriginalUrlOf(record) } } : {}),
         ...(extra?.engagement ? {
           engagement: {
             ...(extra.engagement.likeCount !== undefined ? { likeCount: extra.engagement.likeCount } : {}),
