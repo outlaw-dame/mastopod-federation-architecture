@@ -2,46 +2,30 @@
 
 This inventory distinguishes executable federation proof from deployment research. A target is only marked covered when the CI lane runs both the native ActivityPods delivery path and the external Fedify-sidecar path, observes a durable remote follow, and (for the external path) records the successful ActivityPods signing API result.
 
+The lanes run ActivityPods itself at the commit pinned in `ACTIVITYPODS_SHA` in `activitypub-real-multi-implementation-federation.yml` and `activitypub-real-two-mode-federation.yml`, with no patch applied on top. That pin follows ActivityPods `master` (activity-pods#569 and later); the earlier lanes ran a fixed August candidate with a key patch, so a result from before December 2026 says nothing about `master`.
+
 | Target | Fixture authority | Durable proof | Status |
 | --- | --- | --- | --- |
-| Mastodon | `ghcr.io/mastodon/mastodon:v4.5.8` | `follows` row in Mastodon's PostgreSQL database | Executable in `activitypub-real-multi-implementation-federation.yml` |
-| Akkoma | source tag `v3.18.1`, commit `792385f4ac1e258c21a3a900342c4ded14db1727` | accepted `following_relationships` row in Akkoma's PostgreSQL database | Executable in `activitypub-real-multi-implementation-federation.yml` |
-| GoToSocial | `superseriousbusiness/gotosocial:0.21.3` | `follows` row in GoToSocial's SQLite database | Executable in `activitypub-real-multi-implementation-federation.yml` |
-| Pixelfed | source release `v0.12.7`, commit `e33026a9e5334d2c124a7321f8b15d4329b8961f`; MySQL 8.4 LTS index digest `sha256:b3b90af2a6552ae30c266fdb7d5dd55f3afb72404bb78d37fe8a23eb857fd3fb` | `followers` row in Pixelfed's MySQL database | Executable lane, but federation persistence is not yet proven; do not report as covered |
-| Misskey | official `2026.7.0` image index digest `sha256:2fd5c68fb02a354979caeb37560e0dea50d8a84b78a7b0d769e4e9cf426a4b68` | `following` row joining the exact remote actor and local user | Exact-head candidate lane; not covered until CI proves both modes |
-| Friendica | official `2026.05` image index digest `sha256:e496eeb34fc2c9eb24eae94d2835c39e9a715966f625db769b188427b61ece6d` | accepted `contact` row for the exact remote actor and local user | Exact-head candidate lane; not covered until CI proves both modes |
-| Castopod | official `1.9.0` image index digest `sha256:3ad8970f1decc9c9009502be3efedcf2f5d9fda5c7c9fd85a4408edc84a0bbb9` | `fediverse_follows` row joining the exact remote actor and production-created podcast actor | Exact-head candidate lane; not covered until CI proves both modes |
+| Mastodon | `ghcr.io/mastodon/mastodon:v4.5.8` | `follows` row in Mastodon's PostgreSQL database | Covered: native and sidecar |
+| Akkoma | source tag `v3.18.1`, commit `792385f4ac1e258c21a3a900342c4ded14db1727` | accepted `following_relationships` row in Akkoma's PostgreSQL database | Covered: native and sidecar |
+| GoToSocial | `superseriousbusiness/gotosocial:0.21.3` | `follows` row in GoToSocial's SQLite database | Covered: native and sidecar (GoToSocial signs with `hs2019` and requires signed actor fetches) |
+| Pixelfed | source release `v0.12.7`, commit `e33026a9e5334d2c124a7321f8b15d4329b8961f`; MySQL 8.4 LTS index digest `sha256:b3b90af2a6552ae30c266fdb7d5dd55f3afb72404bb78d37fe8a23eb857fd3fb` | `followers` row in Pixelfed's MySQL database | Covered: native and sidecar |
+| Misskey | official `2026.7.0` image index digest `sha256:2fd5c68fb02a354979caeb37560e0dea50d8a84b78a7b0d769e4e9cf426a4b68` | `following` row joining the exact remote actor and local user | Covered: native and sidecar |
+| Friendica | official `2026.05` image index digest `sha256:e496eeb34fc2c9eb24eae94d2835c39e9a715966f625db769b188427b61ece6d` | accepted `contact` row for the exact remote actor and local user | Covered: native and sidecar |
+| Castopod | official `1.9.0` image index digest `sha256:3ad8970f1decc9c9009502be3efedcf2f5d9fda5c7c9fd85a4408edc84a0bbb9` | `fediverse_follows` row joining the exact remote actor and production-created podcast actor | Covered: native and sidecar |
+| Bonfire Social | `bonfirenetworks/bonfire:1.1.2-social-amd64` image digest `sha256:d78bf7143fb67399071f4773aae2ef804c9c0200eb60d085877990277d558006` | `Bonfire.Social.Graph.Follows.following?/2` for the exact remote actor and local user | Covered: native and sidecar |
+| Inkwell | images published by Inkwell's CI for commit `d9ce161c1e5632fc73bd1befbcda150061c8669a` (`inkwell-api` `sha256:cc69ec6e89a269a49425f22eaf0beb8b803dc3eb8df398b0dada338a85d11be8`, `inkwell-web` `sha256:88daba886d592b9725d2a1f3d1f0687547a6614de10e4c0f863579be17bda588`) | accepted `relationships` row joining the exact remote actor and local user | Covered: native and sidecar |
 | Micro.blog | hosted service | None available to this repository | Externally blocked; requires an isolated paid hosted microblog, ActivityPub identity, credentials, and a durable inbound-follower verification surface |
 | write.as | hosted service | None available to this repository | Externally blocked; requires an isolated federated blog and a durable inbound-follower verification surface |
-| Bonfire Social | release `v1.0.6`, commit `53f5c428d94a84c0d442f6c842edd47d87321d88`; image digest `sha256:55084069242e4e09619081ca4f05102a8805325371003f79a5bc50d2e91dae05` | None; the pinned release cannot complete a clean database bootstrap | Externally blocked; reproducible fixture retained, not reported as federation coverage |
 | Bandwagon | package commit `2ae1237360e9aaa28adc21ece59f727fdac1af75`; Emissary `v0.7.0` commit `c775bb854763f9c7dfb9a8cc966567aeee4bf7b3` | None | Externally blocked; not reported as federation coverage |
 
-## Bonfire Social blocker
+## What the lanes needed from ActivityPods master
 
-The reproducible Bonfire fixture pins release `v1.0.6` by image digest and runs
-the release guide's documented `Bonfire.Common.Repo.migrate()` task before app
-startup. On a clean PostgreSQL database, that exact release applies migrations
-out of order and cannot reach schema readiness. The captured failures include:
+Running the lanes against `master` instead of the August candidate first failed for all nine targets. activity-pods#569 fixed, among other things: unsigned remote actor fetches with `Accept: application/json` (GoToSocial and Bonfire refuse unsigned fetches; Misskey, Castopod and Inkwell answer HTML), `Content-Type: application/json` on native delivery (Friendica answers 415), a keyId that did not match the presented `#main-key` (Akkoma), the signing service reading the actor over HTTP and missing its key (every sidecar delivery), `hs2019` signatures (GoToSocial), Misskey's `Key`-typed keys, and the actor document's type array and missing security context (Akkoma, Friendica, Misskey, Bonfire).
 
-- migration `20260426000000` querying the absent
-  `bonfire_data_identity_character` table (`42P01`);
-- migration `20260629000001` violating the
-  `bonfire_data_access_control_grant_subject_id_fkey` constraint (`23503`); and
-- migrations older than already-applied `20260716000001`, followed by aborted
-  transactions (`25P02`).
+## Bonfire Social history
 
-The lane therefore cannot create a target actor or reach either delivery mode.
-Treating an HTTP process or a partially migrated database as Bonfire federation
-coverage would be synthetic evidence. The fixture and durable-follow query stay
-in-tree so the lane can be restored when upstream publishes a clean-bootstrap
-release or a supported migration repair.
-
-Evidence:
-
-- upstream deployment procedure: <https://github.com/bonfire-networks/bonfire-app/blob/53f5c428d94a84c0d442f6c842edd47d87321d88/docs/DEPLOY.md>
-- exact failed fixture job: <https://github.com/outlaw-dame/mastopod-federation-architecture/actions/runs/32443884717/job/96659747504>
-- reproducible bootstrap: [`bootstrap-bonfire-account.sh`](./scripts/bootstrap-bonfire-account.sh)
-- pinned fixture: [`docker-compose.bonfire.yml`](./docker-compose.bonfire.yml)
+Bonfire `v1.0.6` could not bootstrap a clean database (its migrations ran out of order), so the lane was blocked until it moved to `1.1.2`, which bootstraps with the migration task its release guide documents. The fixture is [`docker-compose.bonfire.yml`](./docker-compose.bonfire.yml) and the bootstrap is [`bootstrap-bonfire-account.sh`](./scripts/bootstrap-bonfire-account.sh).
 
 ## Bandwagon blocker
 
