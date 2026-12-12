@@ -13,7 +13,18 @@ const MAX_ATTEMPTS=8;
 // Redis scripts serialize concurrent writers but do not roll back arbitrary
 // runtime errors. Validate key types and collisions before any mutation. If
 // an unexpected partial write occurs, refuse future conflicting appends.
-const APPEND = `
+const HEAD_CHECK = `
+local function committedHead(counter,index)
+  local current=redis.call('GET',counter) or '0'
+  if (current~='0' and not string.match(current,'^[1-9]%d*$'))
+    or not tonumber(current) or tonumber(current)>9007199254740991
+    or redis.call('ZCARD',index)~=tonumber(current) then
+    error('LABEL_PUBLICATION_SEQUENCE_INDEX_MISMATCH')
+  end
+  return current
+end
+`;
+const APPEND = HEAD_CHECK + `
 local function kind(key) return redis.call('TYPE',key).ok end
 local function valid(key,expected)
   local t=kind(key)
@@ -23,12 +34,7 @@ if not valid(KEYS[1],'string') or not valid(KEYS[2],'zset')
   or not valid(KEYS[3],'zset') or not valid(KEYS[4],'string') then
   return redis.error_reply('LABEL_PUBLICATION_KEY_TYPE')
 end
-local current=redis.call('GET',KEYS[1]) or '0'
-if (current~='0' and not string.match(current,'^[1-9]%d*$'))
-  or not tonumber(current) or tonumber(current)>9007199254740991
-  or redis.call('ZCARD',KEYS[2])~=tonumber(current) then
-  return redis.error_reply('LABEL_PUBLICATION_SEQUENCE_INDEX_MISMATCH')
-end
+local current=committedHead(KEYS[1],KEYS[2])
 local record=redis.call('GET',KEYS[4])
 local member=ARGV[2]
 local score=tonumber(ARGV[3])
@@ -111,6 +117,14 @@ export async function appendLabelPublication(redis:Redis,keys:AppendKeys,label:A
   throw new Error("Label publication contention limit exceeded");
 }
 
+/** A single store snapshot detects absent/malformed counter and index
+ * cardinality drift without racing a concurrent successful append. */
+export async function readCommittedLabelHead(redis:Redis,keys:Pick<ReplayKeys,"counter"|"index">):Promise<number> {
+  const raw=await redis.eval(HEAD_CHECK+"return committedHead(KEYS[1],KEYS[2])",2,keys.counter,keys.index);
+  if(typeof raw!=="string")throw new Error("Invalid committed label head");
+  return sequence(raw);
+}
+
 /** Read a bounded contiguous committed sequence without timestamp offsets.
  * Existing legacy counter gaps or index corruption are visible failures.
  * No public subscription is enabled by this primitive.
@@ -118,7 +132,7 @@ export async function appendLabelPublication(redis:Redis,keys:AppendKeys,label:A
 export async function readLabelPublications(redis:Redis,keys:ReplayKeys,cursor:number,limit:number){
   if(!Number.isSafeInteger(cursor)||cursor<0||!Number.isSafeInteger(limit)||limit<1||limit>250)
     throw new Error("Invalid label replay cursor or limit");
-  const head=sequence(await redis.get(keys.counter));
+  const head=await readCommittedLabelHead(redis,keys);
   if(cursor>head)throw new Error("Label replay cursor ahead of committed sequence");
   const count=Math.min(limit,head-cursor);
   if(!count)return {events:[],cursor,head};

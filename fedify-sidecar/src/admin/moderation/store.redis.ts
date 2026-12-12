@@ -1,6 +1,6 @@
 import type { Redis } from "ioredis";
 import { createHash } from "node:crypto";
-import { appendLabelPublication, readLabelPublications, parseStoredLabel } from "./label-publication.js";
+import { appendLabelPublication, readLabelPublications, parseStoredLabel, readCommittedLabelHead } from "./label-publication.js";
 import type {
   AtLabel,
   AtLabelPage,
@@ -282,12 +282,13 @@ export class RedisModerationBridgeStore implements ModerationBridgeStore {
     const seqStrings = await this.redis.zrange(indexKey, start, start + limit - 1);
 
     const labels: AtLabel[] = [];
+    const committedHead = strict ? await readCommittedLabelHead(this.redis,{counter:this.labelSeqKey(),index:this.labelIndexKey()}) : undefined;
     // One bounded pipelined hydration for the public query, not a network
     // round trip per indexed label. The internal administrative path is unchanged.
     if (strict && seqStrings.length) {
       const pipeline = this.redis.pipeline();
       for (const seqStr of seqStrings) {
-        if (!/^[1-9][0-9]*$/.test(seqStr) || !Number.isSafeInteger(Number(seqStr))) {
+        if (!/^[1-9][0-9]*$/.test(seqStr) || !Number.isSafeInteger(Number(seqStr)) || Number(seqStr)>committedHead!) {
           throw new Error("Invalid label index member");
         }
         pipeline.get(this.labelKey(Number(seqStr)));

@@ -67,6 +67,8 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       await redis.del(p+":label:seq");
       await expect(two.addAtLabel(newer)).rejects.toThrow("reconciliation");
       expect(await redis.exists(p+":label:seq")).toBe(0);
+      await expect(one.readAtLabelEvents(0,1)).rejects.toThrow("SEQUENCE_INDEX_MISMATCH");
+      expect((await queryNativeLabels(new Request("https://labeler.example/?uriPatterns=*"),one)).status).toBe(503);
       await redis.set(p+":label:seq","5");
       // A historic missing record is never treated as an empty successful page.
       await redis.del(p+":label:2");
