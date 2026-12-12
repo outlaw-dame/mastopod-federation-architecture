@@ -14,7 +14,7 @@ describe("native versioned label signatures",()=>{
     const store=new InMemoryModerationBridgeStore();
     const emitter=createAtLabelEmitter(store,{labelerDid,signingKeyHex:Buffer.from(await key.export()).toString("hex"),now});
     for(let n=0;n<12;n++){
-      const row=n===11?await emitter.negate(uri,"spam"):await emitter.emit({uri,val:"spam",cid:"bafyreigfixture"});
+      const row=n===11?await emitter.negate(uri,"spam"):await emitter.emit({uri,val:"spam",cid:"bafyreidfayvfuwqa7qlnopdjiqrxzs6blmoeu4rujcjtnci5beludirz2a"});
       const {sig,...payload}=row;
       expect(payload.ver).toBe(1);
       expect(sig).toBeInstanceOf(Uint8Array);
@@ -38,7 +38,7 @@ describe("native versioned label signatures",()=>{
     const emitter=createAtLabelEmitter(store,{labelerDid,now});
     expect(await emitter.emit({uri,val:"spam"})).toMatchObject({ver:1,src:labelerDid});
     expect((await store.listAtLabels()).labels[0]?.sig).toBeUndefined();
-    for(const value of [{uri:"not-a-uri",val:"spam"},{uri,val:""},
+    for(const value of [{uri:"not-a-uri",val:"spam"},{uri:"at://did:plc:alice/has space",val:"spam"},{uri,val:""},
       {uri,val:"é".repeat(65)},{uri,val:"spam",exp:"not-a-date"}]){
       await expect(emitter.emit(value)).rejects.toThrow("Invalid label protocol fields");
     }

@@ -124,7 +124,7 @@ export function createAtLabelEmitter(
     // Never sign malformed/unbounded protocol objects. A local unsigned
     // label remains internal candidate evidence, not a transferable signature.
     if (!/^did:[a-z0-9]+:[a-zA-Z0-9._:%-]+$/u.test(base.src) ||
-        typeof base.uri !== "string" || !/^[a-z][a-z0-9+.-]*:[^\\s\\x00-\\x1f\\x7f]+$/iu.test(base.uri) ||
+        typeof base.uri !== "string" || !/^[a-z][a-z0-9+.-]*:[^\s\x00-\x1f\x7f]+$/iu.test(base.uri) ||
         Buffer.byteLength(base.uri)>2048 || typeof base.val!=="string" || !base.val || Buffer.byteLength(base.val)>128 ||
         typeof base.cts!=="string" || !Number.isFinite(Date.parse(base.cts)) ||
         (base.exp!==undefined && (typeof base.exp!=="string" || !Number.isFinite(Date.parse(base.exp)))) ||
