@@ -2031,6 +2031,28 @@ export class InboundWorker {
       return null;
     }
 
+    // An actor may only name activities on its own server: otherwise a
+    // verified actor elsewhere could claim another server's activity id first
+    // and have the real delivery dropped as a duplicate. Fedify already
+    // refuses this on its own path; the raw path now does too.
+    const activityId = typeof activity?.id === "string" ? activity.id : null;
+    if (activityId && !sameOrigin(activityId, verifiedActorUri)) {
+      metrics.inboundActivityPubActivities.inc({ stage: "rejected", activity_type: activityType });
+      await this.queue.moveToDlq(
+        "inbound",
+        envelope,
+        `Activity id ${activityId} is not on the actor's server ${verifiedActorUri}`,
+      );
+      await this.queue.ack("inbound", messageId);
+      logger.warn("Inbound activity rejected: activity id on another server than its actor", {
+        envelopeId: envelope.envelopeId,
+        verificationSource,
+        verifiedActorUri,
+        activityId,
+      });
+      return null;
+    }
+
     return verifiedActorUri;
   }
 
@@ -2691,4 +2713,13 @@ export function createInboundWorker(
   }
 
   return new InboundWorker(queue, redpanda, config);
+}
+
+/** Whether two URLs share scheme, host and port. A URL that does not parse matches nothing. */
+function sameOrigin(a: string, b: string): boolean {
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
+  }
 }

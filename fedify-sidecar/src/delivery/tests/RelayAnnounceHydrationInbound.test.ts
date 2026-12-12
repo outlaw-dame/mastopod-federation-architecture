@@ -256,7 +256,7 @@ describe("Inbound worker — relay Announce hydration", () => {
     const { worker, redpanda } = setup();
 
     await worker.run(envelope(relayAnnounce({ to: [PUBLIC] })));
-    await worker.run(envelope(relayAnnounce({ to: [PUBLIC], actor: "https://relay-two.example/actor" })));
+    await worker.run(envelope(relayAnnounce({ to: [PUBLIC], id: "https://relay-two.example/activities/2", actor: "https://relay-two.example/actor" })));
 
     expect(redpanda.publishToStream2).toHaveBeenCalledTimes(1);
     expect(redpanda.publishToStream2.mock.calls[0]![0].meta.relayHydration).toBeDefined();
@@ -288,7 +288,7 @@ describe("Inbound worker — relay Announce hydration", () => {
     const { worker, fetch, redpanda } = setup();
 
     await worker.run(envelope(relayAnnounce()));
-    await worker.run(envelope(relayAnnounce({ actor: "https://relay-two.example/actor" })));
+    await worker.run(envelope(relayAnnounce({ id: "https://relay-two.example/activities/2", actor: "https://relay-two.example/actor" })));
 
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(redpanda.publishToStream2).toHaveBeenCalledTimes(1);
@@ -371,7 +371,7 @@ describe("Inbound worker — relay Announce hydration", () => {
   it("does not fetch for an ordinary remote user's boost at a user inbox", async () => {
     const { worker, fetch, redpanda } = setup({ relayActorUris: [RELAY] });
 
-    await worker.run(envelope(relayAnnounce({ actor: "https://social.example/users/bob", to: [PUBLIC] }), "/users/alice/inbox"));
+    await worker.run(envelope(relayAnnounce({ id: "https://social.example/users/bob/statuses/1/activity", actor: "https://social.example/users/bob", to: [PUBLIC] }), "/users/alice/inbox"));
 
     expect(fetch).not.toHaveBeenCalled();
     expect(redpanda.publishToStream2.mock.calls[0]![0].activity.object).toBe(NOTE_URL);
