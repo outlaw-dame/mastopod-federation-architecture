@@ -97,7 +97,7 @@ jobs:
           cp "$fixture/tls/node.pem" "$fixture/tls/node-key.pem" "$fixture/tls/root-ca.pem" "$fixture/node-tls/"
           sudo chown -R 1000:1000 "$fixture/node-tls" "$fixture/security"
           sudo chmod 0700 "$fixture/node-tls"
-          sudo chmod 0640 "$fixture/node-tls/"*.pem
+          sudo chmod 0640 "$fixture/node-tls/node.pem" "$fixture/node-tls/node-key.pem" "$fixture/node-tls/root-ca.pem"
           chmod 0644 "$fixture/opensearch.yml"
           printf 'NODE_EXTRA_CA_CERTS=%s\n' "$fixture/tls/root-ca.pem" >> "$GITHUB_ENV"
       - name: Start real authenticated OpenSearch 3.10.1
