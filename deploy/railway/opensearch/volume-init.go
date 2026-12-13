@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"syscall"
 )
 
@@ -25,6 +26,8 @@ func main() {
 }
 
 func run() error {
+	// Keep the prctl and exec on the same OS thread.
+	runtime.LockOSThread()
 	if os.Geteuid() != 0 {
 		return errors.New("initializer requires uid 0")
 	}
