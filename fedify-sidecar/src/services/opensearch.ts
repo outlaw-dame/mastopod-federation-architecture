@@ -6,6 +6,7 @@
  */
 
 import { Client } from "@opensearch-project/opensearch";
+import { openSearchClientOptions, readOpenSearchTransportConfig } from "../search/service/OpenSearchTransport.js";
 import { logger } from "../utils/logger.js";
 import { config } from "../config/index.js";
 import { metrics } from "../metrics/index.js";
@@ -91,19 +92,7 @@ export class OpenSearchService {
   private isInitialized = false;
 
   constructor() {
-    const clientConfig: any = {
-      node: config.opensearch.node,
-      ssl: config.opensearch.ssl ? { rejectUnauthorized: false } : undefined,
-    };
-
-    if (config.opensearch.username && config.opensearch.password) {
-      clientConfig.auth = {
-        username: config.opensearch.username,
-        password: config.opensearch.password,
-      };
-    }
-
-    this.client = new Client(clientConfig);
+    this.client = new Client(openSearchClientOptions(readOpenSearchTransportConfig('writer')));
     this.indexName = `${config.opensearch.indexPrefix}-activities`;
   }
 
