@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { decodeCompactLabelSignature } from "./label-signature.js";
 import type { AtLabel, ModerationBridgeStore } from "./types.js";
+import type { PublicLabelAdmission } from "./public-label-admission.js";
 
 const MAX_FILTERS = 20;
 const MAX_PATTERN_BYTES = 2048;
@@ -82,13 +83,25 @@ function response(body:unknown,status=200){
  * remains an offset-based read, not a durable subscribeLabels sequence or
  * a transactional snapshot under concurrent backdated insertions.
  */
-export async function queryNativeLabels(req:Request,store:Pick<ModerationBridgeStore,"listAtLabels">):Promise<Response>{
+export async function queryNativeLabels(req:Request,store:Pick<ModerationBridgeStore,"listAtLabels">,admit?:PublicLabelAdmission):Promise<Response>{
   try{
     const q=parse(req), start=q.anchor?q.offset-1:q.offset;
     const window=Math.min(SCAN_WINDOW+(q.anchor?1:0),MAX_OFFSET-start+1);
     const page=await store.listAtLabels({limit:window,cursor:start,subject:q.subject,strict:true});
     if(!Array.isArray(page.labels)||page.labels.length>window||
       (page.cursor!==0&&(page.labels.length!==window||page.cursor!==start+window)))throw new Error("Invalid label index page");
+    // Public composition must admit every row used for a result OR a
+    // continuation anchor. Never derive a public cursor from private rows.
+    // The provider supplies a separate qualified public publication store;
+    // a mixed or damaged namespace is an unavailable service, not a filter.
+    if(admit){
+      const signal=AbortSignal.any([req.signal,AbortSignal.timeout(5000)]);
+      for(const label of page.labels){
+        signal.throwIfAborted();
+        if(await admit.label(label,signal)!==true)throw Error("Public label namespace not admitted");
+      }
+      signal.throwIfAborted();
+    }
     const rows=page.labels.map(wire);
     if(q.anchor && (!rows[0]||sha(rows[0])!==q.anchor))throw new QueryError("OutdatedCursor","Label index changed; restart query");
     const output:Record<string,unknown>[]=[];
@@ -108,4 +121,15 @@ export async function queryNativeLabels(req:Request,store:Pick<ModerationBridgeS
     // No backend detail, partial successful response or misleading empty result.
     return response({error:"InternalServerError",message:"Label query unavailable"},503);
   }
+}
+
+/** Public route only. No implicit reuse of the internal moderation store.
+ * No public namespace authority means the capability is unavailable.
+ */
+export async function queryPublicLabels(req:Request,publication?:{
+  store:Pick<ModerationBridgeStore,"listAtLabels">;admission:PublicLabelAdmission
+}):Promise<Response>{
+  if(!publication?.store||!publication.admission)
+    return response({error:"ServiceUnavailable",message:"Public label publication unavailable"},503);
+  return queryNativeLabels(req,publication.store,publication.admission);
 }

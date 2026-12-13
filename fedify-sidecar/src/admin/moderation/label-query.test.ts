@@ -1,5 +1,9 @@
 import {describe,expect,it,vi} from "vitest";
-import {queryNativeLabels} from "./label-query.js";
+import {queryNativeLabels,queryPublicLabels} from "./label-query.js";
+import {createPublicLabelAdmission,publicLabelIdentity} from "./public-label-admission.js";
+import {createAtLabelEmitter} from "./label-emitter.js";
+import {encodeVerifiedLabelFrame} from "./label-stream-frame.js";
+import {generateKeyPairSync} from "node:crypto";
 import {InMemoryModerationBridgeStore} from "./store.memory.js";
 import type {AtLabel} from "./types.js";
 const src="did:plc:labeler",other="did:plc:other";
@@ -52,5 +56,50 @@ describe("native AT label queries",()=>{
     const broken={listAtLabels:async()=>{throw Error("private backend detail");}};
     const error=await queryNativeLabels(request(["*"]),broken);
     expect(error.status).toBe(503);expect(await error.text()).not.toContain("private backend detail");
+  });
+});
+
+describe("public label publication boundary",()=>{
+  it("fails closed without a distinct public namespace and refuses any unadmitted continuation row",async()=>{
+    const req=request(["*"]);
+    const missing=await queryPublicLabels(req);
+    expect(missing.status).toBe(503);expect(await missing.json()).not.toHaveProperty("labels");
+    const store=new InMemoryModerationBridgeStore();
+    await store.addAtLabel(label("did:plc:a","public"));
+    await store.addAtLabel(label("did:plc:b","restricted"));
+    const admission={label:vi.fn(async(row:AtLabel)=>row.val==="public"),frame:vi.fn(async()=>false)};
+    const result=await queryPublicLabels(request(["*"],[],1),{store,admission});
+    expect(result.status).toBe(503);
+    const body=await result.json();expect(body).not.toHaveProperty("labels");expect(body).not.toHaveProperty("cursor");
+    expect(admission.label).toHaveBeenCalledTimes(2);
+  });
+  it("binds exact signed content and subject to independent public evidence in query and stream",async()=>{
+    const store=new InMemoryModerationBridgeStore();
+    const {privateKey,publicKey}=generateKeyPairSync("ec",{namedCurve:"secp256k1"});
+    const authority={did:src,key:publicKey};
+    const emitter=createAtLabelEmitter(store,{labelerDid:src,
+      signingKeyHex:Buffer.from(privateKey.export({format:"jwk"}).d!,"base64url").toString("hex"),
+      now:()=>"2026-12-12T00:00:00.000Z"});
+    const row=await emitter.emit({uri:"did:plc:a",val:"warn"});
+    let evidence={...publicLabelIdentity(row),audience:"public" as const,current:true};
+    const read=vi.fn(async()=>evidence);
+    const admission=createPublicLabelAdmission(authority,read);
+    const signal=new AbortController().signal;
+    const frame=encodeVerifiedLabelFrame(1,row,authority);
+    expect(await admission.label(row,signal)).toBe(true);
+    expect(await admission.frame({seq:1,frame},signal)).toBe(true);
+    expect((await queryPublicLabels(request(["*"]),{store,admission})).status).toBe(200);
+    evidence={...evidence,current:false};
+    expect(await admission.label(row,signal)).toBe(false);
+    expect(await admission.frame({seq:1,frame},signal)).toBe(false);
+    evidence={...evidence,current:true,digest:"0".repeat(64)};
+    expect(await admission.label(row,signal)).toBe(false);
+    expect(await admission.frame({seq:2,frame},signal)).toBe(false);
+    expect(await admission.label({...row,val:"different"},signal)).toBe(false);
+    const record=await emitter.emit({uri:"at://did:plc:a/app.bsky.feed.post/a",val:"warn"});
+    expect(await admission.label(record,signal)).toBe(false); // no version CID
+    const stalled=createPublicLabelAdmission(authority,async()=>new Promise(()=>{}),{maxPending:1,timeoutMs:5});
+    expect(await stalled.label(row,signal)).toBe(false);
+    expect(await stalled.label(row,signal)).toBe(false);
   });
 });
