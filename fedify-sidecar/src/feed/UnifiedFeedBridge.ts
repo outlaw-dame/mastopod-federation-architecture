@@ -2,7 +2,8 @@
  * UnifiedFeedBridge
  *
  * Produces the "unified" durable stream: a fully-normalized, canonical-schema
- * view of ALL public social content regardless of origin protocol.
+ * observation of admitted canonical and remote AP events. Source coverage
+ * and current disclosure authorization remain independently qualified.
  *
  * Sources consumed:
  *   canonical.v1             — shared AP/AT canonical intents, including private events.
@@ -33,7 +34,8 @@ import { MANUAL_RESOLVE_COMMIT_POLICY } from "../streams/kafka-commit-policy.js"
 import { Kafka, logLevel, type Consumer, type EachBatchPayload } from "kafkajs";
 import { logger } from "../utils/logger.js";
 import type { DurableStreamSubscriptionService } from "./DurableStreamSubscriptionService.js";
-import { StreamEnvelopeSchema, type StreamEnvelope } from "./DurableStreamContracts.js";
+import type { StreamEnvelope } from "./DurableStreamContracts.js";
+import { buildPublicCanonicalEnvelope, publicObservationRecord as record } from "./PublicCanonicalObservation.js";
 import type { TranslationContext } from "../protocol-bridge/ports/ProtocolBridgePorts.js";
 import { ActivityPubToCanonicalTranslator } from "../protocol-bridge/activitypub/ActivityPubToCanonicalTranslator.js";
 import { serializeCanonicalIntent } from "../protocol-bridge/canonical/CanonicalIntentPublisher.js";
@@ -81,36 +83,8 @@ function encodeCursor(partition: number, offset: string): string {
   return Buffer.from(JSON.stringify({ p: partition, o: offset })).toString("base64url");
 }
 
-const PUBLIC_CONTENT_KINDS = new Set([
-  "PostCreate", "PostEdit", "PostDelete", "PostInteractionPolicyUpdate",
-  "PollCreate", "PollEdit", "PollDelete", "ReactionAdd", "ReactionRemove",
-  "ShareAdd", "ShareRemove", "ProfileUpdate",
-]);
-const PUBLIC_EVENT_FIELDS = new Set([
-  "canonicalIntentId", "kind", "sourceProtocol", "sourceEventId", "visibility",
-  "actor", "object", "mentions", "content", "createdAt", "observedAt", "timestamp",
-]);
-function record(input: unknown): Record<string, unknown> | null {
-  return input !== null && typeof input === "object" && !Array.isArray(input)
-    ? input as Record<string, unknown> : null;
-}
-
-/** Public observation is not the internal canonical log. Require explicit
- * public content, not private reports, DMs, votes or unknown audiences.
- * Current origin freshness, viewer policy and durable replay remain gates. */
 export function buildPublicUnifiedEnvelope(input: unknown, partition: number, offset: string): StreamEnvelope | null {
-  const event = record(input);
-  if (!event || event["visibility"] !== "public" || typeof event["kind"] !== "string" ||
-      !PUBLIC_CONTENT_KINDS.has(event["kind"]) ||
-      typeof event["sourceProtocol"] !== "string" ||
-      !["activitypub", "atproto", "activitypods"].includes(event["sourceProtocol"]) ||
-      typeof event["sourceEventId"] !== "string" || !event["sourceEventId"] || !record(event["actor"]) ||
-      Object.keys(event).some(key => !PUBLIC_EVENT_FIELDS.has(key))) return null;
-  const envelope = StreamEnvelopeSchema.safeParse({
-    stream: "unified", eventId: event["canonicalIntentId"], cursor: encodeCursor(partition, offset),
-    occurredAt: event["createdAt"], schema: "canonical.intent.v1", payload: input,
-  });
-  return envelope.success ? envelope.data : null;
+  return buildPublicCanonicalEnvelope(input, "unified", encodeCursor(partition, offset));
 }
 
 /** Respect source exclusions before translation. Legacy missing metadata

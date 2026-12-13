@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { buildCanonicalEnvelope } from "../FeedStreamKafkaConsumer.js";
+import { Fep3ab2TopicRouter } from "../../fep3ab2/Fep3ab2TopicRouter.js";
 import { buildPublicUnifiedEnvelope, translatePublicStream2Envelope } from "../UnifiedFeedBridge.js";
 import { ActivityPubToCanonicalTranslator } from "../../protocol-bridge/activitypub/ActivityPubToCanonicalTranslator.js";
 import type { TranslationContext } from "../../protocol-bridge/ports/ProtocolBridgePorts.js";
@@ -55,5 +57,43 @@ describe("unified public feed admission", () => {
       { activity: activity([publicAudience]), meta: { isPublicActivity: false } },
       { activity: activity([publicAudience]), meta: { isPublicIndexable: false } },
     ]) expect(await translate(event)).toBeNull();
+  });
+});
+
+describe("canonical aggregation client projection", () => {
+  it("reuses one admission policy for canonical and unified public observation", () => {
+    expect(buildCanonicalEnvelope(0, "1", base)).toMatchObject({
+      stream: "canonical", eventId: base.canonicalIntentId, payload: base,
+    });
+    for (const event of [{ ...base, visibility: "direct" }, { ...base, visibility: "followers" },
+      { ...base, visibility: "unlisted" }, { ...base, visibility: undefined },
+      { ...base, kind: "ReportCreate" }, { ...base, kind: "DirectMessage" },
+      { ...base, sourceProtocol: "unknown" }, null, []]) {
+      expect(buildCanonicalEnvelope(0, "1", event)).toBeNull();
+      expect(buildPublicUnifiedEnvelope(event, 0, "1")).toBeNull();
+    }
+  });
+
+  it("preserves public canonical aliases and prevents restricted events at the public router boundary", () => {
+    const publish = vi.fn();
+    const router = new Fep3ab2TopicRouter({ publish });
+    const publicEvent = { ...base, sourceProtocol: "activitypub",
+      actor: { apUri: actor }, object: { apUri: objectId } };
+    const envelope = buildCanonicalEnvelope(0, "1", publicEvent)!;
+    router.handleStreamEnvelope(envelope);
+    expect(publish).toHaveBeenCalledWith(expect.objectContaining({ topic: "feeds/public/canonical" }));
+    publish.mockClear();
+    for (const stream of ["canonical", "unified"] as const) {
+      for (const payload of [{ ...publicEvent, visibility: "followers" },
+        { ...publicEvent, visibility: "direct" }, { ...publicEvent, kind: "ReportCreate" },
+        { ...publicEvent, canonicalIntentId: "wrong-event" }]) {
+        router.handleStreamEnvelope({ ...envelope, stream, payload });
+      }
+    }
+    expect(publish).not.toHaveBeenCalled();
+    const unified = buildPublicUnifiedEnvelope(publicEvent, 0, "2")!;
+    router.handleStreamEnvelope(unified);
+    expect(publish).toHaveBeenCalledWith(expect.objectContaining({ topic: "feeds/public/unified" }));
+    expect(publish).toHaveBeenCalledWith(expect.objectContaining({ topic: "feeds/global" }));
   });
 });
