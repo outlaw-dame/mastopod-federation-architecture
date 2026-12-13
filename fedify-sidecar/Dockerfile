@@ -36,9 +36,8 @@ ENV NODE_ENV=production
 ENV PORT=3001
 
 # OS3: current Tier-3 public-query architecture is OpenSearch lexical/faceted.
-# Explicit deployments can still override this environment variable for an
-# isolated future-vector experiment, but the production image no longer falls
-# into the historical dual/Qdrant topology when SEARCH_BACKEND is omitted.
+# The sidecar runtime has one public search owner. Vector experiments run
+# separately; obsolete dual/Qdrant runtime overrides are rejected.
 ENV SEARCH_BACKEND=opensearch
 
 # Node 22 provides native Zstandard support. Existing Redpanda evidence selected

@@ -4,20 +4,18 @@
  * Canonical environment-driven configuration for the V6 architecture.
  */
 
-export type SearchBackend = 'opensearch' | 'qdrant' | 'dual';
+export type SearchBackend = 'opensearch';
 
+/** One active public read projection. The historical dual mode was not a
+ * mirror: it routed content to Qdrant and authors to OpenSearch. Refuse
+ * obsolete or misspelled modes instead of silently switching the data store.
+ * Qdrant remains available to isolated benchmark harnesses, not runtime. */
 export function resolveSearchBackend(raw: string | undefined): SearchBackend {
-  if (raw === 'opensearch' || raw === 'qdrant' || raw === 'dual') return raw;
-  return 'opensearch';
+  if (raw === undefined || raw === 'opensearch') return 'opensearch';
+  throw new Error('Unsupported SEARCH_BACKEND: the active runtime requires opensearch; use the isolated vector experiment for Qdrant');
 }
 
-/**
- * Normalize the process-level value as soon as canonical V6 configuration is
- * loaded. `src/index.ts` still has a legacy inline parser; static imports run
- * before that entrypoint constructs its config object, so this keeps bare-node,
- * systemd, Docker and compose startup on one OpenSearch-first policy without
- * silently treating an unset/invalid value as the historical dual backend.
- */
+/** Normalize only a validated runtime selection. */
 export function normalizeSearchBackendEnvironment(): SearchBackend {
   const backend = resolveSearchBackend(process.env['SEARCH_BACKEND']);
   process.env['SEARCH_BACKEND'] = backend;
@@ -116,9 +114,6 @@ export const opensearchConfig = {
 
 export const searchBackendConfig = {
   backend: normalizedSearchBackend,
-  qdrantUrl: process.env['QDRANT_URL'] || 'http://localhost:6333',
-  qdrantCollectionName: process.env['QDRANT_COLLECTION_NAME'] || 'public-content-v1',
-  qdrantVectorSize: parseInt(process.env['QDRANT_VECTOR_SIZE'] || '1024', 10),
 };
 
 export const loggingConfig = {

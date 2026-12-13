@@ -4,6 +4,7 @@
  */
 
 import { z } from 'zod';
+import { resolveSearchBackend } from './v6-config.js';
 
 const configSchema = z.object({
   port: z.number().default(3001),
@@ -35,10 +36,7 @@ const configSchema = z.object({
   }),
 
   search: z.object({
-    backend: z.enum(['opensearch', 'qdrant', 'dual']).default('opensearch'),
-    qdrantUrl: z.string().url().default('http://localhost:6333'),
-    qdrantCollectionName: z.string().default('public-content-v1'),
-    qdrantVectorSize: z.number().int().positive().default(1024),
+    backend: z.literal('opensearch').default('opensearch'),
   }),
 
   metrics: z.object({
@@ -70,11 +68,7 @@ const configSchema = z.object({
 type Config = z.infer<typeof configSchema>;
 
 function loadConfig(): Config {
-  const rawBackend = process.env['SEARCH_BACKEND'];
-  const searchBackend =
-    rawBackend === 'qdrant' || rawBackend === 'dual' || rawBackend === 'opensearch'
-      ? rawBackend
-      : 'opensearch';
+  const searchBackend = resolveSearchBackend(process.env['SEARCH_BACKEND']);
 
   const rawConfig = {
     port: parseInt(process.env['PORT'] ?? '3001', 10),
@@ -111,9 +105,6 @@ function loadConfig(): Config {
 
     search: {
       backend: searchBackend,
-      qdrantUrl: process.env['QDRANT_URL'] ?? 'http://localhost:6333',
-      qdrantCollectionName: process.env['QDRANT_COLLECTION_NAME'] ?? 'public-content-v1',
-      qdrantVectorSize: parseInt(process.env['QDRANT_VECTOR_SIZE'] ?? '1024', 10),
     },
 
     metrics: {
