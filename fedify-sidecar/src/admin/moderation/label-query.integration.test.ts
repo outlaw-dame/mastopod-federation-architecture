@@ -556,6 +556,53 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       await redis.del(key,...[privatePrefix,publicPrefix].flatMap(p=>["seq","index","1","negation:v1","publication-fence:v1","public-identity:v1","by-subject:"+uri].map(k=>p+":label:"+k)));
     }
   });
+  it("qualifies separate read-only and restricted decision credentials on disposable Valkey",async()=>{
+    const namespace=prefix+":credential-proof",key="label-disclosure-authority:v1:"+namespace;
+    const unrelated=prefix+":unrelated-moderation";
+    const readerName="label-reader-"+randomUUID(),writerName="label-writer-"+randomUUID();
+    const readerPassword=randomUUID()+randomUUID(),writerPassword=randomUUID()+randomUUID();
+    const connection=(username:string,password:string)=>new Redis("redis://127.0.0.1:6379",{
+      username,password,lazyConnect:true,enableReadyCheck:false,enableOfflineQueue:false,
+      maxRetriesPerRequest:1,connectTimeout:3000,commandTimeout:3000
+    });
+    let readerConnection:Redis|undefined,writerConnection:Redis|undefined;
+    try{
+      // Ephemeral test-only users. No changes to the default user,
+      // deployed credentials, server configuration, or persistence.
+      await redis.call("ACL","SETUSER",readerName,"reset","on",">"+readerPassword,"~"+key,"+hmget","+ping","+quit");
+      await redis.call("ACL","SETUSER",writerName,"reset","on",">"+writerPassword,"~"+key,
+        "+hmget","+hexists","+hset","+eval","+ping","+quit");
+      readerConnection=connection(readerName,readerPassword);
+      writerConnection=connection(writerName,writerPassword);
+      await Promise.all([readerConnection.connect(),writerConnection.connect()]);
+      await Promise.all([readerConnection.ping(),writerConnection.ping()]);
+      await redis.hset(unrelated,"sentinel","preserve");
+      const identity={uri:"did:plc:alice",src:"did:plc:labeler",digest:"c".repeat(64)};
+      const readSubject=async()=>({uri:identity.uri,authority:"origin-policy",epoch:"e1",audience:"public" as const,current:true});
+      const options={namespace,sourceAuthority:"origin-policy",readSubject};
+      const reader=createRedisLabelDisclosureReader({...options,redis:readerConnection});
+      const writer=createRedisLabelDisclosureWriter({...options,redis:writerConnection});
+      const signal=new AbortController().signal;
+      expect(await reader(identity,signal)).toBeNull();
+      expect(await writer.applyDecision({identity,operationId:randomUUID(),expectedRevision:0,decision:"allow",subjectEpoch:"e1"},signal)).toBe("committed-current");
+      expect(await reader(identity,signal)).toMatchObject({...identity,audience:"public",current:true});
+      const original=await redis.hget(key,identity.digest+":1");
+      // Server-enforced denial, not merely a missing TS method.
+      await expect(readerConnection.hset(key,identity.digest+":1","altered")).rejects.toThrow(/NOPERM/i);
+      await expect(readerConnection.hmget(unrelated,"sentinel")).rejects.toThrow(/NOPERM/i);
+      await expect(writerConnection.hmget(unrelated,"sentinel")).rejects.toThrow(/NOPERM/i);
+      await expect(writerConnection.hset(unrelated,"sentinel","altered")).rejects.toThrow(/NOPERM/i);
+      await expect(writerConnection.del(key)).rejects.toThrow(/NOPERM/i);
+      expect(await writer.applyDecision({identity,operationId:randomUUID(),expectedRevision:1,decision:"revoke"},signal)).toBe("committed-current");
+      expect(await reader(identity,signal)).toBeNull();
+      expect(await redis.hget(key,identity.digest+":1")).toBe(original);
+      expect(await redis.hget(unrelated,"sentinel")).toBe("preserve");
+    }finally{
+      readerConnection?.disconnect();writerConnection?.disconnect();
+      await redis.call("ACL","DELUSER",readerName,writerName);
+      await redis.del(key,unrelated);
+    }
+  });
   it("filters multiple patterns and source across pages and refuses a missing indexed row",async()=>{
     const store=new RedisModerationBridgeStore(redis,{prefix});
     const a="did:plc:alice",b="did:plc:bob",src="did:plc:labeler";
