@@ -87,3 +87,71 @@ The remaining guarded gaps are intentional:
 1. `ap.outbound.v1` now resolves recipients through a trusted internal ActivityPods endpoint and publishes one delivery-readiness event per target domain so the downstream outbound worker can apply per-domain rate limits safely.
 2. ActivityPub `Undo` resolution now also stays on authenticated internal routes by using a dedicated companion ActivityPods resolver service, rather than letting the sidecar fetch arbitrary remote activity IDs directly.
 3. The trusted AT->AP receiver and outbound resolver both depend on the companion ActivityPods integration services under `activitypods-integration/` so mirrored activities stay on authenticated internal routes instead of public write surfaces.
+
+
+## Lexicon conformance roadmap (Bridgy Fed / Granary reference)
+
+Keep the canonical intent, provenance, authorization policy and native write
+gateway as the authority. Granary's AS1 intermediate representation is useful
+comparative evidence, not a new dependency or a substitute for signed commit
+verification, owner consent, or projection policy.
+
+Reference snapshot:
+- [Bridgy Fed supported networks and types](https://fed.brid.gy/docs)
+- [Granary Bluesky conversion at b821d50](https://github.com/snarfed/granary/blob/b821d50e24ae43cc50b8bd0f1d3aa5732cb8d994/granary/bluesky.py)
+- [Standard.site](https://standard.site/)
+- [Community lexicons](https://github.com/lexicon-community/lexicon)
+- [ActivityStreams 2 vocabulary](https://www.w3.org/TR/activitystreams-vocabulary/)
+- [ActivityPub](https://www.w3.org/TR/activitypub/)
+
+| Source / target | Canonical mapping | Implementation status |
+| --- | --- | --- |
+| app.bsky.feed.post / Note | post content, facets, attachments, replies | existing; extend differential fixtures |
+| site.standard.document / Article | article content and stable identity | PR #269 adds native inbound format; outbound and metadata gaps remain |
+| site.standard.publication | verified publication metadata, separate from document identity | pending |
+| so.sprk.feed.post / media.video / media.images | existing canonical post and media descriptors | dedicated Spark adapter pending |
+| community.lexicon.calendar.event / Event | dedicated event intent and lifecycle | pending |
+| community.lexicon.calendar.rsvp / Accept, TentativeAccept, Reject | dedicated attendance intent | pending |
+
+### Next conformance slices
+
+1. Standard.site: align the outbound create/edit projectors, native serializer,
+   native write service and persisted commit events together. Use the published
+   site/path/title/publishedAt, description and plaintext textContent fields;
+   preserve legacy record reads. Do not reinterpret textContent as Markdown.
+   Validate lexicon sizes and dates. Resolve publication references through
+   verified repository records; never equate a claimed external URL to actor or
+   article identity. Preserve cover-image blob, labels, tags, links,
+   contributors, content-union data and updatedAt, or explicitly report loss.
+   Suppress labeled documents until moderation semantics are mapped safely.
+   Emit a bskyPostRef only when the teaser's persisted strong reference is known.
+   Retain deterministic teaser identity, create/update/delete and alias lifecycle.
+   PR #269 is inbound compatibility, not outbound schema completion.
+2. Event/RSVP: model event separately from Note, with stable owner-bound object
+   identity, validated start/end instants, location types and privacy, links,
+   mode and media. Map public Event create/update/delete without broadening
+   audience. RSVP going/notgoing map to Accept/Reject; interested is a distinct
+   status and any TentativeAccept mapping is lossy, requiring an explicit
+   warning/policy. Never default unknown status to acceptance. Validate event
+   subject strong reference and actor ownership; cover update/delete/Undo,
+   concurrent revisions and cancellation. Do not map attendance to Follow.
+3. Spark: implement opt-in source and target capability checks for the actual
+   caption/facet and media unions, not a blind Bluesky record clone. Reuse the
+   existing canonical media identity, blob verification, descriptor cleanup,
+   upload and deduplication paths. Preserve supported accessibility metadata,
+   dimensions and captions; report unsupported mixed attachments explicitly.
+   Maintain one logical post identity across Bluesky/Spark aliases to prevent
+   duplicate delivery or mirroring loops. Grain photo records are a related
+   later adapter, not evidence of Spark or current Grain support.
+4. Acceptance: pinned lexicon fixtures, positive and negative AS2 round trips,
+   immutable source identity and strong-reference checks, wrong-owner and
+   wrong-collection denial, private audience and label retention, malformed
+   records, oversized media, replay, update/delete/Undo, alias loss, revision
+   ordering and restart. Verify in disposable independent repositories and
+   ActivityPub receivers before enabling any new hosted write capability.
+   Keep existing transient-only retry and idempotent completion boundaries.
+   Benchmark serialization and attachment deduplication; no unbounded fetches
+   or shared unverified preview cache.
+
+This roadmap is nonactivating. Bridgy Fed feature support does not establish
+our own hosted interoperability or permission to bridge a user's content.

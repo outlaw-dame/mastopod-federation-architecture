@@ -148,10 +148,10 @@ const DEFAULT_ACCEPTED_REFOLLOW_MS = 7 * 24 * 60 * 60 * 1_000;
 const ACCEPTED_TARGETS_CACHE_MS = 30_000;
 
 /**
- * Default relay set used when AP_RELAY_ACTOR_URLS is unset or blank.
- * Set AP_RELAY_ACTOR_URLS=none to subscribe to no relays.
+ * relay.fedi.buzz instance feeds: follow-only, so they bring posts in but
+ * never pass ours on (see isFollowOnlyRelay).
  */
-export const DEFAULT_RELAY_ACTOR_URLS: readonly string[] = [
+export const DEFAULT_FEED_RELAY_ACTOR_URLS: readonly string[] = [
   "mastodon.social", "mastodon.online", "flipboard.social", "cosocial.ca",
   "web.brid.gy", "sigmoid.social", "twit.social", "blacktwitter.io",
   "social.coop", "mstdn.games", "werd.social", "beige.party", "glammr.us",
@@ -164,6 +164,25 @@ export const DEFAULT_RELAY_ACTOR_URLS: readonly string[] = [
   "social.lol", "mstdn.social", "iosdev.space", "mastodon.gamedev.place",
   "indieweb.social", "masto.art", "catodon.rocks", "ani.work", "masto.ai",
 ].map((host) => `https://relay.fedi.buzz/instance/${host}`);
+
+/**
+ * Open relays that pass our public posts on to their subscribers.
+ * relay.toot.io runs yukimochi Activity-Relay (the relay software our Tier 2/3
+ * CI lane runs), auto-accepts subscriptions and is followed the Mastodon way.
+ * Added Dec 13, 2026.
+ */
+export const DEFAULT_PUBLISHING_RELAY_ACTOR_URLS: readonly string[] = [
+  "https://relay.toot.io/actor",
+];
+
+/**
+ * Default relay set used when AP_RELAY_ACTOR_URLS is unset or blank.
+ * Set AP_RELAY_ACTOR_URLS=none to subscribe to no relays.
+ */
+export const DEFAULT_RELAY_ACTOR_URLS: readonly string[] = [
+  ...DEFAULT_FEED_RELAY_ACTOR_URLS,
+  ...DEFAULT_PUBLISHING_RELAY_ACTOR_URLS,
+];
 
 const REDIS_KEY_PREFIX = "ap:relay:state:";
 /** Set of every relay actor URL we have sent a Follow to. */

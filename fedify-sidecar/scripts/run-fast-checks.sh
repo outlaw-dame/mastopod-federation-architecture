@@ -32,6 +32,7 @@ npm exec -- vitest run \
   src/delivery/tests/OutboundDeliveryClaimRetention.test.ts \
   src/delivery/tests/OutboundNotBeforeScheduling.test.ts \
   src/delivery/tests/OutboxIntentWorker.test.ts \
+  src/delivery/tests/RelayLdSignatureInterop.test.ts \
   src/federation/relay/ApRelaySubscriptionService.test.ts \
   src/delivery/tests/RelayAnnounceHydrator.test.ts \
   src/delivery/tests/RelayAnnounceHydrationInbound.test.ts \

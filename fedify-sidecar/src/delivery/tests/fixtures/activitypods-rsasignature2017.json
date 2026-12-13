@@ -1,0 +1,35 @@
+{
+  "_comment": "Signed by activity-pods pod-provider/backend/lib/ld-signature.mts (RsaSignature2017) with a throwaway key generated for this fixture.",
+  "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvTqETDlR5+pcUtSLmf9I\n5coWiqcyDdtNYSH5j1hNTWFQlD6pxOYwEbznogizWzDHGbMb+ilw1IOTwd/qyU1u\n2YX05gjRwuaDjwBiVQmYbjiFIYEBvSCaFOC7pAmyuMPygvFqI3UA43aL4P6Eak8L\nifAeLWrC5cBRAn3W+s2yjmZsrtO+8WnOo9WEjGXO2MMSKvX5ckzqxTnXuMmh7WLT\n3RqOMDJUIVHxMItV8f1Sx8CXzAuPq2llyBwqx0lkF66N45GGzdj1J6ygek3MM+p9\nC9KP/KN8r+zn7r6OvpmleCLHFRLPP//RITbwQhrEI5ptkm1OrlIT4vTAEDeDPlq1\n3QIDAQAB\n-----END PUBLIC KEY-----\n",
+  "activity": {
+    "@context": [
+      "https://www.w3.org/ns/activitystreams",
+      "https://w3id.org/security/v1"
+    ],
+    "id": "https://pod.example/alice/activities/1",
+    "type": "Create",
+    "actor": "https://pod.example/alice",
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://pod.example/alice/followers"
+    ],
+    "object": {
+      "id": "https://pod.example/alice/notes/1",
+      "type": "Note",
+      "attributedTo": "https://pod.example/alice",
+      "content": "<p>Hello relays</p>",
+      "to": [
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "published": "2026-12-13T00:00:00Z"
+    },
+    "signature": {
+      "type": "RsaSignature2017",
+      "creator": "https://pod.example/alice#main-key",
+      "created": "2026-12-13T00:05:53Z",
+      "signatureValue": "R8qk29n331uUPTzjQ056O2HxwJRGGGitZoJhlfLKsJw7Ndk3gYpjNdtTgGaIh+yylzooTKrhThWkSYR4D7W/aNqKeyv5sERf4pgPHuS+o+QHW1n8bw5A/xA3Ayqfjce2IzujqC/wXwvVAn/1tagos62D6qg8bgC4n9chdqM+EEeKGIcbVfIGwLBzwdeikqcKiZhoa4zL/y1ozLE+0cdJojU0tzgT51WaXbCHgA6yf8Vvpde6lTiqtSPHSQSXmENFT3NJEhPgGQRSVeh2VxkdKXInzJJ8Et2ivur6clJTIxoKXyiPHMHBs7GD2CudQRSHKiN/mbUzjX0KjWyH6btRZw=="
+    }
+  }
+}

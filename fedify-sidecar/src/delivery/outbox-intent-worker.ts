@@ -47,6 +47,14 @@ export interface OutboxIntentWorkerConfig {
    */
   relayTargetProvider?: RelayTargetProvider;
   /**
+   * Embeds a Linked Data signature (RsaSignature2017) in what is published to
+   * relays, so the servers a relay passes it to can verify it is the actor's
+   * without fetching it again. Returns null to send it unsigned.
+   */
+  relayActivitySigner?: RelayActivitySigner;
+  /** Longest a relay signature may hold up fan-out before the relay gets the activity unsigned (default 5 s). */
+  relaySignatureDeadlineMs?: number;
+  /**
    * Fewest distinct recipients behind a shared inbox before it is used
    * (default 2). 1 sends to any advertised shared inbox, the old behaviour
    * (escape hatch: OUTBOUND_SHARED_INBOX_MIN_RECIPIENTS=1).
@@ -57,6 +65,12 @@ export interface OutboxIntentWorkerConfig {
 export interface RelayTargetProvider {
   getAcceptedRelayTargets(): Promise<Array<{ inboxUrl: string; deliveryUrl: string; targetDomain: string }>>;
   isLocalRelayActor?(actorUri: string): boolean;
+}
+
+const DEFAULT_RELAY_SIGNATURE_DEADLINE_MS = 5_000;
+
+export interface RelayActivitySigner {
+  signActivityLd(actorUri: string, activity: Record<string, unknown>): Promise<Record<string, unknown> | null>;
 }
 
 /** Activity types a relay re-shares (or needs, to retract what it shared). */
@@ -175,7 +189,9 @@ export class OutboxIntentWorker {
       }
 
       const activity = this.parseIntentActivity(intent);
-      intent = await this.withRelayTargets(intent, activity);
+      const relayed = await this.withRelayTargets(intent, activity);
+      intent = relayed.intent;
+      const relayDeliveryUrls = relayed.relayDeliveryUrls;
 
       // Stream1 is the provider-wide observation log for committed local public
       // ActivityPub activity. Its publication is therefore independent of
@@ -246,10 +262,11 @@ export class OutboxIntentWorker {
         });
       }
 
-      const outboundJobs = this.buildOutboundJobs(
+      const outboundJobs = await this.buildOutboundJobs(
         intent,
         activity,
         normalizedTargets.targets,
+        relayDeliveryUrls,
       );
 
       this.assertIntentWithinReplayHorizon(intent, "outbound fan-out");
@@ -465,20 +482,30 @@ export class OutboxIntentWorker {
    * Only "public" (not unlisted) posts that allow discovery are relayed; a
    * relay failure never blocks delivery to real recipients.
    */
+  /**
+   * The intent with accepted relay inboxes added, and the delivery URLs that
+   * are relays. Every accepted relay in the target list counts, including one
+   * an earlier attempt already added, so a retried intent is still signed.
+   */
   private async withRelayTargets(
     intent: OutboxIntent,
     activity: Record<string, unknown>,
-  ): Promise<OutboxIntent> {
+  ): Promise<{ intent: OutboxIntent; relayDeliveryUrls: Set<string> }> {
+    const none = { intent, relayDeliveryUrls: new Set<string>() };
     const provider = this.config.relayTargetProvider;
-    if (!provider) return intent;
+    if (!provider) return none;
     const activityType = typeof activity["type"] === "string" ? activity["type"] : "";
-    if (!RELAYABLE_ACTIVITY_TYPES.has(activityType)) return intent;
+    if (!RELAYABLE_ACTIVITY_TYPES.has(activityType)) return none;
     const isPublic =
       intent.meta?.visibility === "public" ||
       (intent.meta?.visibility === undefined && intent.meta?.isPublicActivity === true);
-    if (!isPublic) return intent;
-    if (intent.meta?.isPublicIndexable === false) return intent;
-    if (provider.isLocalRelayActor?.(intent.actorUri)) return intent;
+    if (!isPublic) return none;
+    // Relays put a post in front of servers its author never addressed, so it
+    // takes the author's explicit public discovery consent: indexable (or a
+    // public searchableBy) and not discoverable: false. Unknown consent stays off.
+    if (intent.meta?.isPublicIndexable !== true) return none;
+    if (intent.meta?.searchConsent?.actorDiscoverable === false) return none;
+    if (provider.isLocalRelayActor?.(intent.actorUri)) return none;
 
     let relayTargets: Awaited<ReturnType<RelayTargetProvider["getAcceptedRelayTargets"]>>;
     try {
@@ -488,44 +515,114 @@ export class OutboxIntentWorker {
         intentId: intent.intentId,
         error: error instanceof Error ? error.message : String(error),
       });
-      return intent;
+      return none;
     }
-    if (relayTargets.length === 0) return intent;
+    if (relayTargets.length === 0) return none;
+    const relayDeliveryUrls = new Set(relayTargets.map((t) => t.deliveryUrl));
     const known = new Set(intent.targets.map((t) => t.deliveryUrl ?? t.inboxUrl));
     const added = relayTargets
       .filter((t) => !known.has(t.deliveryUrl))
       .map((t) => ({ inboxUrl: t.inboxUrl, deliveryUrl: t.deliveryUrl, targetDomain: t.targetDomain }));
-    if (added.length === 0) return intent;
+    if (added.length === 0) return { intent, relayDeliveryUrls };
     metrics.queueMessagesProcessed.inc({ topic: "outbox_intent_relay_targets", status: "added" });
-    return { ...intent, targets: [...intent.targets, ...added] };
+    return { intent: { ...intent, targets: [...intent.targets, ...added] }, relayDeliveryUrls };
   }
 
-  private buildOutboundJobs(
+  private async buildOutboundJobs(
     intent: OutboxIntent,
     activity: Record<string, unknown>,
     normalizedTargets: Array<{ deliveryUrl: string; targetDomain: string }>,
-  ): OutboundJob[] {
+    relayDeliveryUrls: ReadonlySet<string> = new Set(),
+  ): Promise<OutboundJob[]> {
     const bridgeHints = this.normalizeBridgeHints(intent.bridgeHints);
+    const bodies = normalizedTargets.map((target) =>
+      applyActivityPubOutboundDeliveryPolicy(
+        activity,
+        target.targetDomain,
+        bridgeHints,
+        this.config.activityPubOutboundDeliveryPolicy,
+      ),
+    );
 
-    return normalizedTargets.map((target) => ({
+    // One signing request per distinct relay body, all at once, under one
+    // deadline: a slow signer delays fan-out by at most that, never more.
+    const signed = new Map<string, Promise<Record<string, unknown>>>();
+    const relayBodyKeys = normalizedTargets.map((target, i) => {
+      if (!relayDeliveryUrls.has(target.deliveryUrl)) return null;
+      const key = JSON.stringify(bodies[i]);
+      if (!signed.has(key)) signed.set(key, this.signForRelay(intent, bodies[i]!));
+      return key;
+    });
+    const signedByKey = new Map<string, Record<string, unknown>>();
+    await Promise.all(
+      [...signed].map(async ([key, pending]) => signedByKey.set(key, await pending)),
+    );
+
+    return normalizedTargets.map((target, i) => {
+      const key = relayBodyKeys[i];
+      const body = (key !== null && key !== undefined ? signedByKey.get(key) : undefined) ?? bodies[i]!;
+      return this.outboundJob(intent, target, body);
+    });
+  }
+
+  /**
+   * What a relay passes on reaches servers that never got it from us, so it
+   * carries a Linked Data signature they can verify. Signing never blocks
+   * publication: on any failure the relay gets the activity unsigned, as before.
+   */
+  private async signForRelay(
+    intent: OutboxIntent,
+    activity: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const signer = this.config.relayActivitySigner;
+    if (!signer || "signature" in activity) return activity;
+    const deadlineMs = this.config.relaySignatureDeadlineMs ?? DEFAULT_RELAY_SIGNATURE_DEADLINE_MS;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const signed = await Promise.race([
+        signer.signActivityLd(intent.actorUri, activity),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => {
+            metrics.queueMessagesProcessed.inc({ topic: "outbox_intent_relay_ld_signature", status: "timeout" });
+            resolve(null);
+          }, deadlineMs);
+          timer.unref?.();
+        }),
+      ]);
+      if (signed && signed["id"] === activity["id"] && signed["signature"]) {
+        metrics.queueMessagesProcessed.inc({ topic: "outbox_intent_relay_ld_signature", status: "signed" });
+        return signed;
+      }
+      metrics.queueMessagesProcessed.inc({ topic: "outbox_intent_relay_ld_signature", status: "declined" });
+    } catch (error) {
+      metrics.queueMessagesProcessed.inc({ topic: "outbox_intent_relay_ld_signature", status: "failed" });
+      logger.warn("Relay LD signature unavailable; publishing unsigned", {
+        intentId: intent.intentId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    return activity;
+  }
+
+  private outboundJob(
+    intent: OutboxIntent,
+    target: { deliveryUrl: string; targetDomain: string },
+    body: Record<string, unknown>,
+  ): OutboundJob {
+    return {
       jobId: `${intent.activityId}::${target.deliveryUrl}`,
       activityId: intent.activityId,
       actorUri: intent.actorUri,
-      activity: JSON.stringify(
-        applyActivityPubOutboundDeliveryPolicy(
-          activity,
-          target.targetDomain,
-          bridgeHints,
-          this.config.activityPubOutboundDeliveryPolicy,
-        ),
-      ),
+      activity: JSON.stringify(body),
       targetInbox: target.deliveryUrl,
       targetDomain: target.targetDomain,
       attempt: 0,
       maxAttempts: this.config.outboundJobMaxAttempts,
       notBeforeMs: 0,
       meta: intent.meta,
-    }));
+    };
   }
 
   private normalizeBridgeHints(
