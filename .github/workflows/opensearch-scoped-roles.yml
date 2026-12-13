@@ -1,0 +1,133 @@
+name: OpenSearch scoped hosted roles
+on:
+  pull_request:
+    paths:
+      - 'deploy/railway/opensearch/roles-candidate.yml'
+      - 'deploy/railway/opensearch/roles-mapping-candidate.yml'
+      - 'fedify-sidecar/scripts/proof-opensearch-scoped-roles.ts'
+      - '.github/workflows/opensearch-scoped-roles.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verified-https-roles:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.0'
+          cache: npm
+          cache-dependency-path: fedify-sidecar/package-lock.json
+      - run: npm ci
+        working-directory: fedify-sidecar
+      - name: Prepare disposable private CA and scoped security configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/papel-role-ci"
+          mkdir -p "$fixture/tls"
+          umask 077
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Papel disposable role CA' -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -keyout "$fixture/ca.key" -out "$fixture/tls/root-ca.pem" 2>/dev/null
+          for type in node admin; do
+            openssl req -new -newkey rsa:2048 -nodes -subj "/CN=papel-role-ci-$type" -keyout "$fixture/tls/$type-key.pem" -out "$fixture/$type.csr" 2>/dev/null
+            if [ "$type" = node ]; then
+              printf 'basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:papel-role-ci,IP:127.0.0.1\nextendedKeyUsage=serverAuth,clientAuth\n' > "$fixture/$type.ext"
+            else
+              printf 'basicConstraints=critical,CA:FALSE\nextendedKeyUsage=clientAuth\n' > "$fixture/$type.ext"
+            fi
+            openssl x509 -req -in "$fixture/$type.csr" -CA "$fixture/tls/root-ca.pem" -CAkey "$fixture/ca.key" -CAcreateserial -days 1 -extfile "$fixture/$type.ext" -out "$fixture/tls/$type.pem" 2>/dev/null
+          done
+          docker create --name papel-role-config opensearchproject/opensearch:3.10.1 >/dev/null
+          docker cp papel-role-config:/usr/share/opensearch/config/opensearch-security "$fixture/security"
+          docker rm papel-role-config >/dev/null
+          cp deploy/railway/opensearch/roles-candidate.yml "$fixture/security/roles.yml"
+          cp deploy/railway/opensearch/roles-mapping-candidate.yml "$fixture/security/roles_mapping.yml"
+          cat > "$fixture/security/internal_users.yml" <<'YAML'
+          _meta:
+            type: "internalusers"
+            config_version: 2
+          YAML
+          for role in reader writer bootstrap; do
+            secret="$(openssl rand -hex 32)"
+            echo "::add-mask::$secret"
+            hash="$(docker run --rm --entrypoint /usr/share/opensearch/plugins/opensearch-security/tools/hash.sh opensearchproject/opensearch:3.10.1 -p "$secret" 2>/dev/null | grep -E '^\$2[aby]\$' | tail -1)"
+            test -n "$hash"
+            printf 'papel-%s:\n  hash: "%s"\n  reserved: false\n' "$role" "$hash" >> "$fixture/security/internal_users.yml"
+            printf 'FIXTURE_%s_PASSWORD=%s\n' "${role^^}" "$secret" >> "$GITHUB_ENV"
+          done
+          cat > "$fixture/security/config.yml" <<'YAML'
+          _meta:
+            type: "config"
+            config_version: 2
+          config:
+            dynamic:
+              http:
+                anonymous_auth_enabled: false
+              authc:
+                basic_internal_auth_domain:
+                  http_enabled: true
+                  transport_enabled: true
+                  order: 0
+                  http_authenticator:
+                    type: basic
+                    challenge: true
+                  authentication_backend:
+                    type: intern
+          YAML
+          cat > "$fixture/opensearch.yml" <<'YAML'
+          cluster.name: papel-role-ci
+          node.name: papel-role-ci
+          discovery.type: single-node
+          network.host: 0.0.0.0
+          plugins.security.ssl.transport.pemcert_filepath: papel-tls/node.pem
+          plugins.security.ssl.transport.pemkey_filepath: papel-tls/node-key.pem
+          plugins.security.ssl.transport.pemtrustedcas_filepath: papel-tls/root-ca.pem
+          plugins.security.ssl.http.enabled: true
+          plugins.security.ssl.http.pemcert_filepath: papel-tls/node.pem
+          plugins.security.ssl.http.pemkey_filepath: papel-tls/node-key.pem
+          plugins.security.ssl.http.pemtrustedcas_filepath: papel-tls/root-ca.pem
+          plugins.security.nodes_dn: ["CN=papel-role-ci-node"]
+          plugins.security.authcz.admin_dn: ["CN=papel-role-ci-admin"]
+          plugins.security.allow_default_init_securityindex: true
+          YAML
+          # Admin and CA private keys never enter the node container.
+          mkdir "$fixture/node-tls"
+          cp "$fixture/tls/node.pem" "$fixture/tls/node-key.pem" "$fixture/tls/root-ca.pem" "$fixture/node-tls/"
+          sudo chown -R 1000:1000 "$fixture/node-tls" "$fixture/security"
+          sudo chmod 0700 "$fixture/node-tls"
+          sudo chmod 0640 "$fixture/node-tls/"*.pem
+          chmod 0644 "$fixture/opensearch.yml"
+          printf 'NODE_EXTRA_CA_CERTS=%s\n' "$fixture/tls/root-ca.pem" >> "$GITHUB_ENV"
+      - name: Start real authenticated OpenSearch 3.10.1
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/papel-role-ci"
+          sudo sysctl -w vm.max_map_count=262144
+          docker run -d --name papel-role-ci --hostname papel-role-ci \
+            -p 127.0.0.1:19206:9200 \
+            -e DISABLE_INSTALL_DEMO_CONFIG=true \
+            -e 'OPENSEARCH_JAVA_OPTS=-Xms768m -Xmx768m' \
+            -v "$fixture/opensearch.yml:/usr/share/opensearch/config/opensearch.yml:ro" \
+            -v "$fixture/security:/usr/share/opensearch/config/opensearch-security:ro" \
+            -v "$fixture/node-tls:/usr/share/opensearch/config/papel-tls:ro" \
+            opensearchproject/opensearch:3.10.1
+          for attempt in $(seq 1 90); do
+            if curl -fsS --cacert "$NODE_EXTRA_CA_CERTS" -u "papel-bootstrap:$FIXTURE_BOOTSTRAP_PASSWORD" https://127.0.0.1:19206/ >/dev/null; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+      - name: Verify scoped roles against repository operations
+        working-directory: fedify-sidecar
+        env:
+          PAPEL_ROLE_PROOF: confirmed
+        run: npx tsx scripts/proof-opensearch-scoped-roles.ts
+      - name: Diagnostics
+        if: failure()
+        run: docker logs --tail 150 papel-role-ci || true
+      - name: Cleanup
+        if: always()
+        run: |
+          docker rm -f papel-role-ci papel-role-config 2>/dev/null || true
+          sudo rm -rf "$RUNNER_TEMP/papel-role-ci"
