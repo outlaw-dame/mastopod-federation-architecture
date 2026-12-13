@@ -1,0 +1,59 @@
+name: OpenSearch codec cost qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/opensearch-codec-cost.yml'
+      - 'fedify-sidecar/scripts/proof-opensearch-codec-cost.ts'
+      - 'fedify-sidecar/src/search/mappings/**'
+      - 'fedify-sidecar/package-lock.json'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  codec-cost:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.0'
+          cache: npm
+          cache-dependency-path: fedify-sidecar/package-lock.json
+      - name: Install locked dependencies
+        working-directory: fedify-sidecar
+        run: npm ci
+      - name: Start disposable exact-version OpenSearch
+        run: |
+          set -euo pipefail
+          sudo sysctl -w vm.max_map_count=262144
+          docker run -d --name papel-codec-proof -p 127.0.0.1:19202:9200 \
+            -e discovery.type=single-node -e DISABLE_SECURITY_PLUGIN=true \
+            -e DISABLE_INSTALL_DEMO_CONFIG=true -e 'OPENSEARCH_JAVA_OPTS=-Xms768m -Xmx768m' \
+            --memory=1536m --cpus=2 opensearchproject/opensearch:3.10.1
+          for attempt in $(seq 1 90); do
+            if curl -fsS 'http://127.0.0.1:19202/_cluster/health?wait_for_status=yellow&timeout=2s' |
+              jq -e '.timed_out == false and (.status == "green" or .status == "yellow")' >/dev/null; then
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+      - name: Compare stored-field codecs and lexical result parity
+        working-directory: fedify-sidecar
+        env:
+          PAPEL_CODEC_PROOF: confirmed
+        run: |
+          set -euo pipefail
+          npx --no-install tsx scripts/proof-opensearch-codec-cost.ts | tee codec-cost.jsonl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opensearch-codec-cost
+          path: fedify-sidecar/codec-cost.jsonl
+          if-no-files-found: error
+      - name: Diagnostics
+        if: failure()
+        run: docker logs --tail=150 papel-codec-proof || true
+      - name: Cleanup
+        if: always()
+        run: docker rm -f papel-codec-proof || true
