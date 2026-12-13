@@ -5,6 +5,9 @@ on:
       - 'deploy/railway/opensearch/roles-candidate.yml'
       - 'deploy/railway/opensearch/roles-mapping-candidate.yml'
       - 'fedify-sidecar/scripts/proof-opensearch-scoped-roles.ts'
+      - 'fedify-sidecar/src/search/service/OpenSearchTransport.ts'
+      - 'fedify-sidecar/src/search/service/OpenSearchBootstrapService.ts'
+      - 'fedify-sidecar/src/search/writer/OpenSearchClient.ts'
       - '.github/workflows/opensearch-scoped-roles.yml'
   workflow_dispatch:
 permissions:
