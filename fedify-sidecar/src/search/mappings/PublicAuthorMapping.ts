@@ -15,7 +15,7 @@ export const PublicAuthorMapping = {
         author_text_analyzer: {
           type: "custom",
           tokenizer: "standard",
-          filter: ["lowercase"]
+          filter: Array.of('lowercase')
         }
       }
     }
@@ -61,4 +61,4 @@ export const PublicAuthorMapping = {
       }
     }
   }
-};
+} as const;
