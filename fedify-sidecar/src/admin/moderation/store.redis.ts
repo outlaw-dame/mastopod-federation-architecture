@@ -38,6 +38,11 @@ function safeParse<T>(raw: string | null): T | null {
   }
 }
 
+/** Single key layout for label publication, projection and replay. */
+export function labelPublicationKeys(prefix:string){
+  return {counter:prefix+":label:seq",index:prefix+":label:index",fence:prefix+":label:publication-fence:v1",
+    projection:prefix+":label:negation:v1",record:(seq:number)=>prefix+":label:"+seq};
+}
 export class RedisModerationBridgeStore implements ModerationBridgeStore {
   private readonly redis: Redis;
   private readonly prefix: string;
@@ -261,8 +266,7 @@ export class RedisModerationBridgeStore implements ModerationBridgeStore {
   // ── AT Label store ────────────────────────────────────────────────────────
 
   private publicationKeys(){
-    return {counter:this.labelSeqKey(),index:this.labelIndexKey(),fence:this.prefix+":label:publication-fence:v1",
-      record:(seq:number)=>this.labelKey(seq)};
+    return labelPublicationKeys(this.prefix);
   }
   async addAtLabel(label: AtLabel): Promise<void> {
     await appendLabelPublication(this.redis, {...this.publicationKeys(),subject:this.labelSubjectKey(label.uri)},label);
