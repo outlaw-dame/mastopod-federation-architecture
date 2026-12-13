@@ -1657,8 +1657,10 @@ async function main() {
         // Local public posts are also published to relays that accepted our
         // Follow, so relays can re-share them. AP_RELAY_PUBLISH=false turns
         // this off without dropping the relay subscription itself.
+        // What goes to relays carries a Linked Data signature made by the
+        // Pod (APDM_RELAY_LD_SIGNATURES=false on the backend sends it unsigned).
         ...(apRelaySubscriptionService && process.env["AP_RELAY_PUBLISH"] !== "false"
-          ? { relayTargetProvider: apRelaySubscriptionService }
+          ? { relayTargetProvider: apRelaySubscriptionService, relayActivitySigner: signingClient }
           : {}),
       });
       startupTasks.push({

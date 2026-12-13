@@ -47,6 +47,12 @@ export interface OutboxIntentWorkerConfig {
    */
   relayTargetProvider?: RelayTargetProvider;
   /**
+   * Embeds a Linked Data signature (RsaSignature2017) in what is published to
+   * relays, so the servers a relay passes it to can verify it is the actor's
+   * without fetching it again. Returns null to send it unsigned.
+   */
+  relayActivitySigner?: RelayActivitySigner;
+  /**
    * Fewest distinct recipients behind a shared inbox before it is used
    * (default 2). 1 sends to any advertised shared inbox, the old behaviour
    * (escape hatch: OUTBOUND_SHARED_INBOX_MIN_RECIPIENTS=1).
@@ -57,6 +63,10 @@ export interface OutboxIntentWorkerConfig {
 export interface RelayTargetProvider {
   getAcceptedRelayTargets(): Promise<Array<{ inboxUrl: string; deliveryUrl: string; targetDomain: string }>>;
   isLocalRelayActor?(actorUri: string): boolean;
+}
+
+export interface RelayActivitySigner {
+  signActivityLd(actorUri: string, activity: Record<string, unknown>): Promise<Record<string, unknown> | null>;
 }
 
 /** Activity types a relay re-shares (or needs, to retract what it shared). */
@@ -175,7 +185,13 @@ export class OutboxIntentWorker {
       }
 
       const activity = this.parseIntentActivity(intent);
+      const originalTargetUrls = new Set(intent.targets.map((t) => t.deliveryUrl ?? t.inboxUrl));
       intent = await this.withRelayTargets(intent, activity);
+      const relayDeliveryUrls = new Set(
+        intent.targets
+          .map((t) => t.deliveryUrl ?? t.inboxUrl)
+          .filter((url) => !originalTargetUrls.has(url)),
+      );
 
       // Stream1 is the provider-wide observation log for committed local public
       // ActivityPub activity. Its publication is therefore independent of
@@ -246,10 +262,11 @@ export class OutboxIntentWorker {
         });
       }
 
-      const outboundJobs = this.buildOutboundJobs(
+      const outboundJobs = await this.buildOutboundJobs(
         intent,
         activity,
         normalizedTargets.targets,
+        relayDeliveryUrls,
       );
 
       this.assertIntentWithinReplayHorizon(intent, "outbound fan-out");
@@ -500,32 +517,75 @@ export class OutboxIntentWorker {
     return { ...intent, targets: [...intent.targets, ...added] };
   }
 
-  private buildOutboundJobs(
+  private async buildOutboundJobs(
     intent: OutboxIntent,
     activity: Record<string, unknown>,
     normalizedTargets: Array<{ deliveryUrl: string; targetDomain: string }>,
-  ): OutboundJob[] {
+    relayDeliveryUrls: ReadonlySet<string> = new Set(),
+  ): Promise<OutboundJob[]> {
     const bridgeHints = this.normalizeBridgeHints(intent.bridgeHints);
+    const jobs: OutboundJob[] = [];
 
-    return normalizedTargets.map((target) => ({
+    for (const target of normalizedTargets) {
+      const delivered = applyActivityPubOutboundDeliveryPolicy(
+        activity,
+        target.targetDomain,
+        bridgeHints,
+        this.config.activityPubOutboundDeliveryPolicy,
+      );
+      const body = relayDeliveryUrls.has(target.deliveryUrl)
+        ? await this.signForRelay(intent, delivered)
+        : delivered;
+      jobs.push(this.outboundJob(intent, target, body));
+    }
+    return jobs;
+  }
+
+  /**
+   * What a relay passes on reaches servers that never got it from us, so it
+   * carries a Linked Data signature they can verify. Signing never blocks
+   * publication: on any failure the relay gets the activity unsigned, as before.
+   */
+  private async signForRelay(
+    intent: OutboxIntent,
+    activity: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const signer = this.config.relayActivitySigner;
+    if (!signer || "signature" in activity) return activity;
+    try {
+      const signed = await signer.signActivityLd(intent.actorUri, activity);
+      if (signed && signed["id"] === activity["id"] && signed["signature"]) {
+        metrics.queueMessagesProcessed.inc({ topic: "outbox_intent_relay_ld_signature", status: "signed" });
+        return signed;
+      }
+      metrics.queueMessagesProcessed.inc({ topic: "outbox_intent_relay_ld_signature", status: "declined" });
+    } catch (error) {
+      metrics.queueMessagesProcessed.inc({ topic: "outbox_intent_relay_ld_signature", status: "failed" });
+      logger.warn("Relay LD signature unavailable; publishing unsigned", {
+        intentId: intent.intentId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return activity;
+  }
+
+  private outboundJob(
+    intent: OutboxIntent,
+    target: { deliveryUrl: string; targetDomain: string },
+    body: Record<string, unknown>,
+  ): OutboundJob {
+    return {
       jobId: `${intent.activityId}::${target.deliveryUrl}`,
       activityId: intent.activityId,
       actorUri: intent.actorUri,
-      activity: JSON.stringify(
-        applyActivityPubOutboundDeliveryPolicy(
-          activity,
-          target.targetDomain,
-          bridgeHints,
-          this.config.activityPubOutboundDeliveryPolicy,
-        ),
-      ),
+      activity: JSON.stringify(body),
       targetInbox: target.deliveryUrl,
       targetDomain: target.targetDomain,
       attempt: 0,
       maxAttempts: this.config.outboundJobMaxAttempts,
       notBeforeMs: 0,
       meta: intent.meta,
-    }));
+    };
   }
 
   private normalizeBridgeHints(

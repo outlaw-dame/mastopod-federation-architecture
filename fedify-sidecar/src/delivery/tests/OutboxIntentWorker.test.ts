@@ -527,6 +527,59 @@ describe("OutboxIntentWorker relay publishing", () => {
     }));
     expect(inboxesOf(queue)).toContain("https://relay.test/inbox");
   });
+
+  const jobsOf = (queue: any) =>
+    queue.enqueueOutboundBatchForIntent.mock.calls[0][1] as Array<{ targetInbox: string; activity: string }>;
+
+  it("sends relays the LD-signed activity and real recipients the plain one", async () => {
+    const queue = makeQueue();
+    const relayActivitySigner = {
+      signActivityLd: vi.fn(async (_actor: string, activity: Record<string, unknown>) => ({
+        ...activity,
+        signature: { type: "RsaSignature2017", creator: "https://example.com/users/alice#main-key", signatureValue: "sig" },
+      })),
+    };
+    const worker = new TestOutboxIntentWorker(queue, makeRedpanda(), makeConfig({
+      relayTargetProvider: provider(),
+      relayActivitySigner,
+    }));
+    await worker.runIntent("msg-r8", makeIntent());
+    const jobs = jobsOf(queue);
+    const relayJob = jobs.find((j) => j.targetInbox === "https://relay.test/inbox")!;
+    const directJob = jobs.find((j) => j.targetInbox === "https://remote.example/inbox")!;
+    expect(JSON.parse(relayJob.activity).signature).toMatchObject({ type: "RsaSignature2017" });
+    expect(JSON.parse(directJob.activity).signature).toBeUndefined();
+    expect(relayActivitySigner.signActivityLd).toHaveBeenCalledTimes(1);
+    expect(relayActivitySigner.signActivityLd.mock.calls[0][0]).toBe("https://example.com/users/alice");
+  });
+
+  it.each([
+    ["declines", vi.fn().mockResolvedValue(null)],
+    ["fails", vi.fn().mockRejectedValue(new Error("backend down"))],
+    ["returns another activity", vi.fn().mockResolvedValue({ id: "https://evil.example/a/1", signature: {} })],
+  ])("still relays the activity unsigned when the signer %s", async (_label, signActivityLd) => {
+    const queue = makeQueue();
+    const worker = new TestOutboxIntentWorker(queue, makeRedpanda(), makeConfig({
+      relayTargetProvider: provider(),
+      relayActivitySigner: { signActivityLd },
+    }));
+    await worker.runIntent("msg-r9", makeIntent());
+    const relayJob = jobsOf(queue).find((j) => j.targetInbox === "https://relay.test/inbox")!;
+    const sent = JSON.parse(relayJob.activity);
+    expect(sent.signature).toBeUndefined();
+    expect(sent.id).toBe(JSON.parse(makeIntent().activity).id);
+  });
+
+  it("does not ask for a signature when nothing goes to a relay", async () => {
+    const queue = makeQueue();
+    const signActivityLd = vi.fn();
+    const worker = new TestOutboxIntentWorker(queue, makeRedpanda(), makeConfig({
+      relayTargetProvider: provider(),
+      relayActivitySigner: { signActivityLd },
+    }));
+    await worker.runIntent("msg-r10", makeIntent({ meta: { isPublicActivity: false, isPublicIndexable: false, visibility: "followers" } as any }));
+    expect(signActivityLd).not.toHaveBeenCalled();
+  });
 });
 
 describe("OUTBOUND_SHARED_INBOX_MIN_RECIPIENTS", () => {
