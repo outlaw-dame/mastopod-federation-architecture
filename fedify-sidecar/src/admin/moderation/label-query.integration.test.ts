@@ -16,6 +16,7 @@ import {RedisModerationBridgeStore} from "./store.redis.js";
 import {queryNativeLabels,queryPublicLabels} from "./label-query.js";
 import {createIsolatedPublicLabelPublication} from "./isolated-public-label-publication.js";
 import {publicLabelIdentity} from "./public-label-admission.js";
+import {createRedisLabelDisclosureReader,createRedisLabelDisclosureWriter,type SubjectDisclosureState} from "./label-disclosure-authority.js";
 const enabled=process.env["LABEL_QUERY_REDIS_INTEGRATION"]==="1";
 describe.runIf(enabled)("native label query on real Valkey",()=>{
   const prefix="label-query-proof:"+randomUUID();
@@ -472,6 +473,87 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
     }finally{
       for(const p of [privatePrefix,publicPrefix])
         await redis.del(...["seq","index","1","2","3","negation:v1","publication-fence:v1","public-identity:v1","by-subject:"+uri].map(k=>p+":label:"+k));
+    }
+  });
+  it("uses independent durable disclosure receipts and live subject visibility for public admission",async()=>{
+    const namespace=prefix+":disclosure",privatePrefix=prefix+":disclosure-runtime";
+    const key="label-disclosure-authority:v1:"+namespace,publicPrefix=privatePrefix+":public-labels:v1";
+    const privateStore=new RedisModerationBridgeStore(redis,{prefix:privatePrefix});
+    const {privateKey,publicKey}=generateKeyPairSync("ec",{namedCurve:"secp256k1"});
+    const did="did:plc:labeler",uri="did:plc:alice",authority={did,key:publicKey};
+    const emitter=createAtLabelEmitter(privateStore,{labelerDid:did,
+      signingKeyHex:Buffer.from(privateKey.export({format:"jwk"}).d!,"base64url").toString("hex"),
+      now:()=>"2026-12-12T00:00:00.000Z"});
+    const row=await emitter.emit({uri,val:"warn"}),identity=publicLabelIdentity(row);
+    let subject:SubjectDisclosureState={uri,authority:"origin-policy",epoch:"visibility-1",audience:"public",current:true};
+    const signal=new AbortController().signal;
+    let pendingRead:((state:SubjectDisclosureState)=>void)|undefined;
+    let notifyRead:(()=>void)|undefined;
+    let block=false;
+    const readSubject=async()=>{
+      if(block){notifyRead?.();return new Promise<SubjectDisclosureState>(resolve=>{pendingRead=resolve;});}
+      return {...subject};
+    };
+    const options={namespace,sourceAuthority:"origin-policy",readSubject};
+    const reader=createRedisLabelDisclosureReader({...options,redis:{hmget:redis.hmget.bind(redis)}});
+    const policy=createRedisLabelDisclosureWriter({...options,redis});
+    const runtime=createIsolatedPublicLabelPublication({redis,privatePrefix,authority,readEvidence:reader});
+    const req=()=>new Request("https://labeler.example/?uriPatterns=*");
+    const allow={identity,decision:"allow" as const,operationId:randomUUID(),expectedRevision:0 as const,subjectEpoch:"visibility-1"};
+    try{
+      await runtime.arm();
+      await expect(runtime.publish(row,signal)).rejects.toThrow("publication refused");
+      expect(await policy.applyDecision({...allow,subjectEpoch:"wrong"},signal)).toBe("conflict");
+      expect(await policy.applyDecision(allow,signal)).toBe("committed-current");
+      const restarted=createRedisLabelDisclosureWriter({...options,redis});
+      const restartedReader=createRedisLabelDisclosureReader({...options,redis:{hmget:redis.hmget.bind(redis)}});
+      const originalReceipt=await redis.hget(key,identity.digest+":1");
+      expect(await restarted.applyDecision(allow,signal)).toBe("committed-current");
+      expect(await runtime.publish(row,signal)).toEqual({seq:1});
+      await runtime.advanceProjection();
+      expect((await queryPublicLabels(req(),runtime.publication)).status).toBe(200);
+      subject={...subject,audience:"restricted",epoch:"visibility-2"};
+      expect((await queryPublicLabels(req(),runtime.publication)).status).toBe(503);
+      subject={...subject,audience:"public",epoch:"visibility-3"};
+      expect((await queryPublicLabels(req(),runtime.publication)).status).toBe(503);
+      subject={...subject,epoch:"visibility-1"};
+      // The test restores the fixture epoch only to isolate receipt
+      // revocation during I/O; production origin epochs must never regress.
+      const entered=new Promise<void>(resolve=>{notifyRead=resolve;});
+      block=true;
+      const checking=restartedReader(identity,signal);
+      await entered;
+      const revoke={identity,decision:"revoke" as const,operationId:randomUUID(),expectedRevision:1 as const};
+      expect(await policy.applyDecision(revoke,signal)).toBe("committed-current");
+      block=false;pendingRead?.({...subject});
+      expect(await checking).toBeNull();
+      expect(await restarted.applyDecision(revoke,signal)).toBe("committed-current");
+      expect(await restarted.applyDecision(allow,signal)).toBe("conflict");
+      expect(await restartedReader(identity,signal)).toBeNull();
+      expect((await queryPublicLabels(req(),runtime.publication)).status).toBe(503);
+      expect(await redis.hget(key,identity.digest+":1")).toBe(originalReceipt);
+      const stored=JSON.parse((await redis.hget(key,identity.digest+":2"))!);
+      expect(stored).toMatchObject({decision:"revoke",revision:2,subjectEpoch:null});
+      expect(stored).not.toHaveProperty("label");
+      const absent={...identity,digest:"a".repeat(64)};
+      expect(await policy.applyDecision({identity:absent,decision:"revoke",operationId:randomUUID(),expectedRevision:0},signal)).toBe("committed-current");
+      expect(await policy.applyDecision({...allow,identity:absent},signal)).toBe("conflict");
+      const lostIdentity={...identity,digest:"b".repeat(64)};
+      const lostWriter=createRedisLabelDisclosureWriter({...options,redis:{
+        hmget:redis.hmget.bind(redis),
+        eval:async(script,numKeys,...args)=>{await redis.eval(script,numKeys,...args);throw Error("lost reply");}
+      }});
+      const lost={...allow,identity:lostIdentity,operationId:randomUUID()};
+      expect(await lostWriter.applyDecision(lost,signal)).toBe("committed-current");
+      expect(await restarted.applyDecision(lost,signal)).toBe("committed-current");
+      expect(await restartedReader(lostIdentity,signal)).toMatchObject({digest:lostIdentity.digest,current:true});
+      await redis.hset(key,lostIdentity.digest+":1",JSON.stringify({...JSON.parse((await redis.hget(key,lostIdentity.digest+":1"))!),privateReason:"corrupt"}));
+      expect(await restartedReader(lostIdentity,signal)).toBeNull();
+      await redis.hdel(key,identity.digest+":1");
+      expect(await restartedReader(identity,signal)).toBeNull();
+    }finally{
+      block=false;pendingRead?.({...subject});
+      await redis.del(key,...[privatePrefix,publicPrefix].flatMap(p=>["seq","index","1","negation:v1","publication-fence:v1","public-identity:v1","by-subject:"+uri].map(k=>p+":label:"+k)));
     }
   });
   it("filters multiple patterns and source across pages and refuses a missing indexed row",async()=>{
