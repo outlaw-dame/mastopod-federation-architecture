@@ -2,6 +2,7 @@ import type {Redis} from "ioredis";
 import {labelPublicationKeys,RedisModerationBridgeStore} from "./store.redis.js";
 import {createPublicLabelAdmission,type PublicLabelEvidenceReader} from "./public-label-admission.js";
 import {LabelProjectionCoordinator} from "./label-projection-coordinator.js";
+import {readCommittedLabelHead} from "./label-publication.js";
 import {readLabelNegationCheckpoint} from "./label-negation-index.js";
 import {LabelReplaySession} from "./label-replay-session.js";
 import type {LabelAuthorityKey} from "./label-authority-generation.js";
@@ -31,7 +32,9 @@ export function createIsolatedPublicLabelPublication(options:{
   const admission=createPublicLabelAdmission(authority,options.readEvidence);
   const coordinator=new LabelProjectionCoordinator(options.redis,keys,authority);
   async function checkpoint(){
-    return readLabelNegationCheckpoint(options.redis,keys,authority,true);
+    const state=await readLabelNegationCheckpoint(options.redis,keys,authority,true);
+    if(await readCommittedLabelHead(options.redis,keys)!==state.head)throw Error("Public label head changed");
+    return state;
   }
   async function validateCurrent(){
     const state=await checkpoint();
@@ -67,11 +70,16 @@ export function createIsolatedPublicLabelPublication(options:{
       signal.throwIfAborted();
       // Existing atomic append checks the generation at the write boundary.
       // A subsequent visibility change still requires read-side re-admission.
-      await store.addVerifiedAtLabel(candidate,authority);
+      const seq=await store.addIdempotentPublicLabel(candidate,authority);
+      return Object.freeze({seq});
     },
-    advanceProjection:()=>coordinator.advance(),
+    async advanceProjection(){
+      await checkpoint();
+      return coordinator.advance();
+    },
     publication:Object.freeze({store:queryStore,admission,validateCurrent}),
     async openSubscription(cursor:number|undefined,signal:AbortSignal){
+      await checkpoint();
       const session=await LabelReplaySession.open(options.redis,keys,authority,{cursor,signal});
       return {session,mayDeliver:admission.frame};
     }

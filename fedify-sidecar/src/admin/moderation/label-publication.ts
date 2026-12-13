@@ -4,9 +4,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { AtLabel } from "./types.js";
 import {encodeVerifiedLabelFrame} from "./label-stream-frame.js";
 import {labelAuthorityGeneration,type LabelAuthorityKey} from "./label-authority-generation.js";
+import {publicLabelIdentity} from "./public-label-admission.js";
+import {decodeCompactLabelSignature,toCanonicalLabelObject} from "./label-signature.js";
 
 export interface ReplayKeys { counter:string; index:string; record:(seq:number)=>string }
-interface AppendKeys extends ReplayKeys { subject:string; fence:string }
+interface AppendKeys extends ReplayKeys { subject:string; fence:string; identityIndex?:string }
 const MAX_SEQUENCE=Number.MAX_SAFE_INTEGER;
 const MAX_RECORD_BYTES=8192;
 const MAX_ATTEMPTS=8;
@@ -44,6 +46,15 @@ local expected=ARGV[5]
 if (expected=='' and fence) or (expected~='' and fence~='active:'..expected) then
   return redis.error_reply('LABEL_PUBLICATION_GENERATION_FENCE')
 end
+local identityIndex=KEYS[6]
+if identityIndex then
+  if not valid(identityIndex,'hash') or redis.call('HLEN',identityIndex)~=tonumber(current) then
+    return redis.error_reply('LABEL_PUBLICATION_IDENTITY_INDEX_MISMATCH')
+  end
+  if expected=='' or not ARGV[7] or string.len(ARGV[7])~=64 or not string.match(ARGV[7],'^[0-9a-f]+$') then
+    return redis.error_reply('LABEL_PUBLICATION_INVALID_IDENTITY')
+  end
+end
 local record=redis.call('GET',KEYS[4])
 local member=ARGV[2]
 local score=tonumber(ARGV[3])
@@ -51,18 +62,28 @@ local a=redis.call('ZSCORE',KEYS[2],member)
 local b=redis.call('ZSCORE',KEYS[3],member)
 -- Exact publication UUID is included in the record. A reconnect retry
 -- cannot be mistaken for another publisher's identical signed label.
-if record==ARGV[4] then
+if identityIndex then
+  local existing=redis.call('HGET',identityIndex,ARGV[7])
+  if existing then
+    if existing~=member then return 0 end
+    if record~=ARGV[4] or tonumber(current)<tonumber(member) or not a or not b or tonumber(a)~=score or tonumber(b)~=score then
+      return redis.error_reply('LABEL_PUBLICATION_IDENTITY_CONTRADICTION')
+    end
+    return 1
+  end
+elseif record==ARGV[4] then
   if tonumber(current)>=tonumber(member) and a and b and tonumber(a)==score and tonumber(b)==score then
     return 1
   end
   return redis.error_reply('LABEL_PUBLICATION_INCOMPLETE')
 end
 if ARGV[6]=='check' then return 0 end
-if current~=ARGV[1] then return 0 end
+if current~=ARGV[1] or tonumber(member)~=tonumber(current)+1 then return 0 end
 if record or a or b then return redis.error_reply('LABEL_PUBLICATION_COLLISION') end
 redis.call('SET',KEYS[4],ARGV[4])
 redis.call('ZADD',KEYS[2],score,member)
 redis.call('ZADD',KEYS[3],score,member)
+if identityIndex then redis.call('HSET',identityIndex,ARGV[7],member) end
 redis.call('SET',KEYS[1],member)
 return 1
 `;
@@ -124,31 +145,48 @@ export function parseStoredLabel(raw:string):AtLabel {
  * This is a single Redis/Valkey authority contract, not cross-shard
  * atomicity or a guarantee of disk/replication durability.
  */
-export async function appendLabelPublication(redis:Redis,keys:AppendKeys,label:AtLabel,authority?:LabelAuthorityKey):Promise<void> {
+export async function appendLabelPublication(redis:Redis,keys:AppendKeys,label:AtLabel,authority?:LabelAuthorityKey):Promise<number> {
   assertLabel(label);
   const gen=authority?labelAuthorityGeneration(authority):'';
   if(authority)encodeVerifiedLabelFrame(1,label,authority); // Verify once; the sequence is not part of the signed label.
   const score=Date.parse(label.cts);
-  const raw=JSON.stringify({...label,sig:label.sig instanceof Uint8Array?Buffer.from(label.sig).toString("base64"):label.sig,
-    _publicationId:randomUUID()});
+  if(keys.identityIndex&&!authority)throw Error("Public label identity requires signed authority");
+  const identity=keys.identityIndex?publicLabelIdentity(label):undefined;
+  // Public-only exact canonical signed identity; legacy moderation keeps
+  // its invocation UUID and independent append semantics.
+  const raw=identity?JSON.stringify({...toCanonicalLabelObject(label),sig:decodeCompactLabelSignature(label.sig).toString("base64")}):
+    JSON.stringify({...label,sig:label.sig instanceof Uint8Array?Buffer.from(label.sig).toString("base64"):label.sig,
+      _publicationId:randomUUID()});
   if(Buffer.byteLength(raw)>MAX_RECORD_BYTES)throw new Error("Oversized label publication");
+  const findExisting=async()=>{
+    if(!identity||!keys.identityIndex)return null;
+    const stored=await redis.hget(keys.identityIndex,identity.digest);
+    if(stored===null)return null;
+    const n=sequence(stored);
+    if(n<1)throw Error("Invalid label publication identity sequence");
+    return n;
+  };
+  const evaluate=(before:number,member:number,mode:"append"|"check")=>{
+    const all=[keys.counter,keys.index,keys.subject,keys.record(member),keys.fence,...(keys.identityIndex?[keys.identityIndex]:[])];
+    return redis.eval(APPEND,all.length,...all,String(before),String(member),String(score),raw,gen,mode,...(identity?[identity.digest]:[]));
+  };
   for(let attempt=0;attempt<MAX_ATTEMPTS;attempt++){
-    const before=sequence(await redis.get(keys.counter));
-    if(before>=MAX_SEQUENCE)throw new Error("Label publication sequence exhausted");
-    const next=before+1;
-    const args=[keys.counter,keys.index,keys.subject,keys.record(next),keys.fence,String(before),String(next),String(score),raw];
+    const existing=await findExisting(),before=sequence(await redis.get(keys.counter));
+    if(existing===null&&before>=MAX_SEQUENCE)throw new Error("Label publication sequence exhausted");
+    const next=existing??before+1;
     let outcome:unknown;
     try{
-      outcome=await redis.eval(APPEND,5,...args,gen,"append");
+      outcome=await evaluate(before,next,"append");
     }catch{
-      // The same exact record plus both index links and committed counter
-      // prove this invocation, not merely that a similar label exists.
+      // Reconcile the exact committed identity only; never append again
+      // after an unknown commit outcome.
       try{
-        if(await redis.eval(APPEND,5,...args,gen,"check")===1)return;
+        const observed=identity?await findExisting():next;
+        if(observed!==null&&await evaluate(before,observed,"check")===1)return observed;
       }catch{ /* No authoritative confirmation. */ }
       throw new Error("Label publication outcome requires reconciliation");
     }
-    if(outcome===1)return;
+    if(outcome===1)return next;
     if(outcome!==0)throw new Error("Unexpected label publication outcome");
     if(attempt+1<MAX_ATTEMPTS)await delay(Math.min(100,5*2**attempt)+randomInt(0,10));
   }
@@ -157,8 +195,14 @@ export async function appendLabelPublication(redis:Redis,keys:AppendKeys,label:A
 
 /** A single store snapshot detects absent/malformed counter and index
  * cardinality drift without racing a concurrent successful append. */
-export async function readCommittedLabelHead(redis:Redis,keys:Pick<ReplayKeys,"counter"|"index">):Promise<number> {
-  const raw=await redis.eval(HEAD_CHECK+"return committedHead(KEYS[1],KEYS[2])",2,keys.counter,keys.index);
+export async function readCommittedLabelHead(redis:Redis,keys:Pick<ReplayKeys,"counter"|"index">&{identityIndex?:string}):Promise<number> {
+  const all=[keys.counter,keys.index,...(keys.identityIndex?[keys.identityIndex]:[])];
+  const raw=await redis.eval(HEAD_CHECK+`
+    local current=committedHead(KEYS[1],KEYS[2])
+    if KEYS[3] and redis.call('HLEN',KEYS[3])~=tonumber(current) then
+      error('LABEL_PUBLICATION_IDENTITY_INDEX_MISMATCH')
+    end
+    return current`,all.length,...all);
   if(typeof raw!=="string")throw new Error("Invalid committed label head");
   return sequence(raw);
 }

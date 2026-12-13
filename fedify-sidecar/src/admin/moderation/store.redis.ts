@@ -41,7 +41,7 @@ function safeParse<T>(raw: string | null): T | null {
 /** Single key layout for label publication, projection and replay. */
 export function labelPublicationKeys(prefix:string){
   return {counter:prefix+":label:seq",index:prefix+":label:index",fence:prefix+":label:publication-fence:v1",
-    projection:prefix+":label:negation:v1",record:(seq:number)=>prefix+":label:"+seq};
+    projection:prefix+":label:negation:v1",identityIndex:prefix+":label:public-identity:v1",record:(seq:number)=>prefix+":label:"+seq};
 }
 export class RedisModerationBridgeStore implements ModerationBridgeStore {
   private readonly redis: Redis;
@@ -266,7 +266,8 @@ export class RedisModerationBridgeStore implements ModerationBridgeStore {
   // ── AT Label store ────────────────────────────────────────────────────────
 
   private publicationKeys(){
-    return labelPublicationKeys(this.prefix);
+    const {identityIndex:_,...keys}=labelPublicationKeys(this.prefix);
+    return keys;
   }
   async addAtLabel(label: AtLabel): Promise<void> {
     await appendLabelPublication(this.redis, {...this.publicationKeys(),subject:this.labelSubjectKey(label.uri)},label);
@@ -281,6 +282,13 @@ export class RedisModerationBridgeStore implements ModerationBridgeStore {
   }
   async addVerifiedAtLabel(label:AtLabel,authority:LabelAuthorityKey){
     await appendLabelPublication(this.redis,{...this.publicationKeys(),subject:this.labelSubjectKey(label.uri)},label,authority);
+  }
+
+  /** Public-only exact signed identity. Existing unindexed history requires
+   * explicit reconciliation; never silently create a second sequence. */
+  async addIdempotentPublicLabel(label:AtLabel,authority:LabelAuthorityKey){
+    if(!this.prefix.endsWith(":public-labels:v1"))throw Error("Public label namespace required");
+    return appendLabelPublication(this.redis,{...labelPublicationKeys(this.prefix),subject:this.labelSubjectKey(label.uri)},label,authority);
   }
 
   /** Internal replay prerequisite, not a public subscription or signed-only
