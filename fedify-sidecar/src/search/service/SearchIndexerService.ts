@@ -556,17 +556,8 @@ export class SearchIndexerService {
       } else if (this.isAtCommitTopic(batch.topic)) {
         await this.atProjector.onAtCommitEvent(event as any, 'local');
       } else {
-        const consent = normalizePublicSearchConsent((event['meta'] as any)?.searchConsent);
-        if (consent?.isPublic === false) {
-          logger.debug('[SearchIndexerService] Skipping non-searchable activity (FEP-268d)', {
-            activityId: (event['activity'] as any)?.id, source: consent.source,
-          });
-          await this.markCompleted(batch.topic, outboxIntentId);
-          resolveOffset(message.offset);
-          this.processingAttempts.delete(retryKey);
-          await heartbeat();
-          return false;
-        }
+        // Actor consent updates must reach the projector even when the
+        // event is not indexable: they may remove prior public documents.
         await this.projector.onApFirehoseEvent(event);
       }
 

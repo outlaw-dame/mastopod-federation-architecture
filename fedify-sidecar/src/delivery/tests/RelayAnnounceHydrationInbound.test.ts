@@ -100,6 +100,8 @@ function setup(opts: {
   hydrator?: InboundWorkerConfig["relayAnnounceHydrator"] | null;
   relayActorUris?: string[];
   spamEvaluator?: InboundWorkerConfig["spamEvaluator"];
+  authorIndexable?: boolean;
+  authorSummary?: string;
 } = {}) {
   const blocked = new Set(opts.blockedDomains ?? []);
   const queue = {
@@ -108,7 +110,7 @@ function setup(opts: {
     enqueueInbound: vi.fn(async () => undefined),
     isDomainBlocked: vi.fn(async (domain: string) => blocked.has(domain)),
     // A cached actor document keeps the worker off the network.
-    getCachedActorDoc: vi.fn(async (url: string) => ({ id: url, type: "Person" })),
+    getCachedActorDoc: vi.fn(async (url: string) => ({ id: url, type: "Person", ...(url === AUTHOR ? { indexable: opts.authorIndexable ?? true, summary: opts.authorSummary ?? "" } : {}) })),
     cacheActorDoc: vi.fn(async () => undefined),
     getClaimIdleTimeMs: () => 60_000,
   } as any;
@@ -198,6 +200,28 @@ describe("Inbound worker — relay Announce hydration", () => {
     expect(docs[0]!.ap?.objectUri).toBe(NOTE_URL);
     expect(docs[0]!.author.apUri).toBe(AUTHOR);
     expect(docs[0]!.text).toBe("hello via relay");
+  });
+
+  it("excludes opted-out authors from search without preventing ordinary federation ingestion", async () => {
+    for (const options of [{ authorIndexable: false }, { authorSummary: "<p>#NoSearch</p>" }]) {
+      const { worker, redpanda } = setup(options);
+      await worker.run(envelope(relayAnnounce()));
+      expect(redpanda.publishToStream2).toHaveBeenCalledTimes(1);
+      const wire = JSON.parse(JSON.stringify({ ...redpanda.publishToStream2.mock.calls[0]![0], origin: "remote" }));
+      expect(wire.meta.searchConsent.isPublic).toBe(false);
+      const osClient = new InMemoryOpenSearchClient();
+      const aliases = new InMemorySearchDocAliasCache();
+      const writer = new PublicContentIndexWriter(osClient, aliases, new DefaultSearchDedupService(aliases));
+      const bus = new SearchEventBus();
+      bus.on("search.public.upsert.v1", async (p) => writer.onUpsert(p as SearchPublicUpsertV1));
+      const projector = new ApSearchProjector({
+        resolveByCanonicalId: async (id: string) => ({ canonicalId: id }),
+        resolveByApUri: async (uri: string) => ({ apUri: uri }),
+        resolveByAtDid: async (did: string) => ({ atDid: did }),
+      }, bus);
+      await projector.onApFirehoseEvent(wire);
+      expect(osClient.getAll()).toHaveLength(0);
+    }
   });
 
   it("drops the object when its author's domain is blocked (and still acks)", async () => {

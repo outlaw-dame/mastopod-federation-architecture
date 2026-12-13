@@ -20,6 +20,7 @@ import { mediaItemsFromActivityPub } from '../models/PublicContentMedia.js';
 import { EventPublisher } from '../../core-domain/events/CoreIdentityEvents.js';
 import { extractHashtagsFromActivityPubTags, extractHashtagsFromText } from '../../utils/hashtags.js';
 import {
+  hasPublicSearchOptOut,
   isPublicSearchIndexable,
   normalizePublicSearchConsent,
   resolvePublicSearchConsent,
@@ -52,7 +53,6 @@ export class ApSearchProjector {
     let object: any;
     let actorUri: string | undefined;
     let authorDocument: unknown;
-    let fromRelay = false;
 
     let originCounts: OriginEngagementCounts | null = null;
     if (activity.type === 'Create' || activity.type === 'Update') {
@@ -77,7 +77,6 @@ export class ApSearchProjector {
         if (event.origin === 'local') return;
         if (typeof object.id !== 'string' || object.id !== originFetch.objectId) return;
         if (actorUri !== originFetch.authorUri) return;
-        fromRelay = true; // addressing is the post's own, as for a hydrated Announce
         originCounts = originFetch.counts ?? null;
       } else if (event.origin !== 'local') {
         // Delivered by its author's server: the counts it states are the origin's.
@@ -98,7 +97,6 @@ export class ApSearchProjector {
       actorUri = typeof hydration.authorUri === 'string' ? hydration.authorUri : undefined;
       const attributedTo = Array.isArray(object.attributedTo) ? object.attributedTo[0] : object.attributedTo;
       authorDocument = attributedTo && typeof attributedTo === 'object' ? attributedTo : undefined;
-      fromRelay = true;
     } else {
       return;
     }
@@ -112,15 +110,12 @@ export class ApSearchProjector {
       normalizePublicSearchConsent(event.meta?.searchConsent) ??
       resolvePublicSearchConsent(object, { attributedToActor: authorDocument as any });
 
-    // Backward compatibility: when no explicit consent signal is present,
-    // keep indexing public-addressed content (legacy liberal default).
-    // Explicit consent signals remain authoritative. A relay Announce's own
-    // addressing says nothing about the post, so only the object counts there.
-    const shouldIndex = searchConsent.explicitlySet
-      ? isPublicSearchIndexable(object, { consent: searchConsent })
-      : fromRelay
-        ? this.isPublic(object)
-        : this.isPublic(activity) || this.isPublic(object);
+    // The object's own public addressing and explicit consent are required.
+    // Provider exclusions and account opt-outs are independent vetoes.
+    const shouldIndex = event.meta?.isPublicIndexable !== false &&
+      (!event.meta?.visibility || event.meta.visibility === 'public') &&
+      !hasPublicSearchOptOut(authorDocument) &&
+      isPublicSearchIndexable(object, { consent: searchConsent });
 
     if (!shouldIndex) {
       return;
@@ -303,16 +298,4 @@ export class ApSearchProjector {
     return undefined;
   }
 
-  private isPublic(obj: any): boolean {
-    const publicUris = [
-      'https://www.w3.org/ns/activitystreams#Public',
-      'as:Public',
-      'Public'
-    ];
-
-    const to = Array.isArray(obj?.to) ? obj.to : (obj?.to ? [obj.to] : []);
-    const cc = Array.isArray(obj?.cc) ? obj.cc : (obj?.cc ? [obj.cc] : []);
-
-    return to.some((uri: any) => publicUris.includes(uri)) || cc.some((uri: any) => publicUris.includes(uri));
-  }
 }

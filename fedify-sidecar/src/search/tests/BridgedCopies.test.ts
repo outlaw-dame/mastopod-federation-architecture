@@ -57,7 +57,7 @@ class Direct implements EventPublisher {
 function apCreate(object: Record<string, unknown>, actor: string) {
   return {
     origin: 'remote',
-    activity: { id: `${object['id']}/activity`, type: 'Create', actor, object, to: [PUBLIC] },
+    activity: { id: `${object['id']}/activity`, type: 'Create', actor: { id: actor, indexable: true }, object, to: [PUBLIC] },
   };
 }
 

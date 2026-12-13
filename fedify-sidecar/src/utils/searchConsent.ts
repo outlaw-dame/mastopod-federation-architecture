@@ -1,3 +1,5 @@
+import { extractHashtagsFromActivityPubTags, extractHashtagsFromText } from "./hashtags.js";
+
 export const AS_PUBLIC = "https://www.w3.org/ns/activitystreams#Public";
 export const FEP_268D_CONTEXT = "https://w3id.org/fep/268d";
 export const SEARCHABLE_BY_IRI = "http://fedibird.com/ns#searchableBy";
@@ -28,6 +30,7 @@ export interface PublicSearchConsentSignal {
    * supplies it. false keeps the author's posts off relays.
    */
   actorDiscoverable?: boolean | null;
+  policyOptOut?: boolean;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -124,6 +127,26 @@ export function getIndexableValue(actor: unknown): boolean | null {
   return null;
 }
 
+const SEARCH_OPTOUT_TAGS = new Set(["noindex", "nosearch", "nobot", "nobots", "noscrape"]);
+
+function booleanFlag(value: unknown): boolean | null {
+  return value === true || value === "true" ? true : value === false || value === "false" ? false : null;
+}
+
+/** Local public discovery exclusion; these community tags are not FEP terms. */
+export function hasPublicSearchOptOut(value: unknown): boolean {
+  const record = asRecord(value);
+  if (!record) return false;
+  if (booleanFlag(record["noindex"]) === true ||
+      INDEXABLE_KEYS.some(key => booleanFlag(record[key]) === false)) return true;
+  const tags = extractHashtagsFromActivityPubTags(record["tag"]);
+  for (const field of ["summary", "content", "name"]) {
+    const text = record[field];
+    if (typeof text === "string") tags.push(...extractHashtagsFromText(text.replace(/<[^>]*>/gu, " ")));
+  }
+  return tags.some(tag => SEARCH_OPTOUT_TAGS.has(tag));
+}
+
 export function normalizeSearchableByForOutput(
   value: string[] | string | null | undefined,
 ): string | string[] | undefined {
@@ -157,6 +180,15 @@ export function resolvePublicSearchConsent(
   options: { attributedToActor?: unknown } = {},
 ): PublicSearchConsentSignal {
   const objectSearchableBy = getSearchableBy(object);
+  const actor = asRecord(options.attributedToActor);
+  const actorDiscoverable = booleanFlag(actor?.["discoverable"] ?? actor?.["http://joinmastodon.org/ns#discoverable"]);
+  const actorSearchableBy = getSearchableBy(actor);
+  const actorIndexable = getIndexableValue(actor);
+  if (hasPublicSearchOptOut(actor) || hasPublicSearchOptOut(object)) {
+    return { raw: [], isPublic: false, explicitlySet: true, source: "none",
+      objectSearchableBy, actorSearchableBy, actorIndexable,
+      actorIndexableExplicit: actorIndexable !== null, actorDiscoverable, policyOptOut: true };
+  }
   if (objectSearchableBy.length > 0) {
     return {
       raw: objectSearchableBy,
@@ -164,13 +196,13 @@ export function resolvePublicSearchConsent(
       explicitlySet: true,
       source: "object_searchableBy",
       objectSearchableBy,
-      actorSearchableBy: [],
-      actorIndexable: null,
-      actorIndexableExplicit: false,
+      actorSearchableBy,
+      actorIndexable,
+      actorIndexableExplicit: actorIndexable !== null,
+      actorDiscoverable,
     };
   }
 
-  const actorSearchableBy = getSearchableBy(options.attributedToActor);
   if (actorSearchableBy.length > 0) {
     return {
       raw: actorSearchableBy,
@@ -179,12 +211,12 @@ export function resolvePublicSearchConsent(
       source: "actor_searchableBy",
       objectSearchableBy: [],
       actorSearchableBy,
-      actorIndexable: null,
-      actorIndexableExplicit: false,
+      actorIndexable,
+      actorIndexableExplicit: actorIndexable !== null,
+      actorDiscoverable,
     };
   }
 
-  const actorIndexable = getIndexableValue(options.attributedToActor);
   if (actorIndexable !== null) {
     return {
       raw: [],
@@ -195,6 +227,7 @@ export function resolvePublicSearchConsent(
       actorSearchableBy: [],
       actorIndexable,
       actorIndexableExplicit: true,
+      actorDiscoverable,
     };
   }
 
@@ -207,6 +240,7 @@ export function resolvePublicSearchConsent(
     actorSearchableBy: [],
     actorIndexable: null,
     actorIndexableExplicit: false,
+    actorDiscoverable,
   };
 }
 
@@ -257,7 +291,7 @@ export function normalizePublicSearchConsent(value: unknown): PublicSearchConsen
 
   return {
     raw: derivedRaw,
-    isPublic: typeof record["isPublic"] === "boolean" ? record["isPublic"] : derivedIsPublic,
+    isPublic: record["policyOptOut"] !== true && actorIndexable !== false && record["isPublic"] !== false && derivedIsPublic,
     explicitlySet:
       typeof record["explicitlySet"] === "boolean" ? record["explicitlySet"] : source !== "none",
     source,
@@ -265,6 +299,8 @@ export function normalizePublicSearchConsent(value: unknown): PublicSearchConsen
     actorSearchableBy,
     actorIndexable,
     actorIndexableExplicit,
+    actorDiscoverable: booleanFlag(record["actorDiscoverable"]),
+    ...(record["policyOptOut"] === true ? { policyOptOut: true } : {}),
   };
 }
 
@@ -275,5 +311,9 @@ export function isPublicSearchIndexable(
   const consent =
     options.consent ?? resolvePublicSearchConsent(object, { attributedToActor: options.attributedToActor });
 
-  return isPublicAddressed(object) && consent.isPublic;
+  const record = asRecord(object);
+  const publicInTo = toArray(record?.["to"]).some(entry => extractUriFromNode(entry) === AS_PUBLIC);
+  return publicInTo && consent.isPublic && consent.explicitlySet &&
+    consent.policyOptOut !== true && consent.actorIndexable !== false &&
+    !hasPublicSearchOptOut(object) && !hasPublicSearchOptOut(options.attributedToActor);
 }
