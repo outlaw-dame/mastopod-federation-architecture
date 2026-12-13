@@ -1,4 +1,4 @@
-import {createCipheriv,createDecipheriv,randomBytes} from "node:crypto";
+import {sealOpaqueCursor,openOpaqueCursor} from "../utils/opaqueCursor.js";
 import {CID} from "multiformats/cid";
 import {isValidDid} from "../at-adapter/identity/HandleResolutionReader.js";
 import {isNativeAtRecordUri, isNativeAtPostUri} from "./NativeFeedReferences.js";
@@ -50,29 +50,12 @@ const CURSOR_TTL=10*60*1000;
 function scope(r:NativeFeedRegistration){
   return Buffer.from(JSON.stringify(["paper-native-feed-v1",r.uri,r.cid,r.serviceDid,r.feedId,r.generation]));
 }
+const CURSOR_LIMITS={ttlMs:CURSOR_TTL,maxInnerChars:512,maxTokenChars:2048};
 function seal(key:Buffer,reg:NativeFeedRegistration,inner:string,now:number){
-  if(!inner||inner.length>512)throw unavailable();
-  const nonce=randomBytes(12),cipher=createCipheriv("aes-256-gcm",key,nonce);
-  cipher.setAAD(scope(reg));
-  const encrypted=Buffer.concat([cipher.update(JSON.stringify({inner,expires:now+CURSOR_TTL}),"utf8"),cipher.final()]);
-  const token=Buffer.concat([nonce,cipher.getAuthTag(),encrypted]).toString("base64url");
-  if(!CURSOR.test(token))throw unavailable();
-  return token;
+  try{return sealOpaqueCursor(key,scope(reg),inner,now,CURSOR_LIMITS);}catch{throw unavailable();}
 }
 function unseal(key:Buffer,reg:NativeFeedRegistration,value:string,now:number){
-  try{
-    if(!CURSOR.test(value))throw invalid();
-    const bytes=Buffer.from(value,"base64url");
-    if(bytes.length<29||bytes.toString("base64url")!==value)throw invalid();
-    const decipher=createDecipheriv("aes-256-gcm",key,bytes.subarray(0,12));
-    decipher.setAAD(scope(reg));decipher.setAuthTag(bytes.subarray(12,28));
-    const text=Buffer.concat([decipher.update(bytes.subarray(28)),decipher.final()]).toString("utf8");
-    const parsed=JSON.parse(text) as {inner:unknown;expires:unknown};
-    if(typeof parsed.inner!=="string"||!parsed.inner.length||parsed.inner.length>512||
-      typeof parsed.expires!=="number"||!Number.isSafeInteger(parsed.expires)||parsed.expires<=now||
-      parsed.expires>now+CURSOR_TTL)throw invalid();
-    return parsed.inner;
-  }catch{throw invalid();}
+  try{return openOpaqueCursor(key,scope(reg),value,now,CURSOR_LIMITS);}catch{throw invalid();}
 }
 /** Initial native AT feed projection: public, nonpersonalized and unmounted.
  * Existing Paper registry/ranking service is authoritative for candidates.
