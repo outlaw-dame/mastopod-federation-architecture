@@ -20,6 +20,8 @@ import { mediaItemsFromActivityPub } from '../models/PublicContentMedia.js';
 import { EventPublisher } from '../../core-domain/events/CoreIdentityEvents.js';
 import { extractHashtagsFromActivityPubTags, extractHashtagsFromText } from '../../utils/hashtags.js';
 import {
+  AS_PUBLIC,
+  getSearchableBy,
   hasPublicSearchOptOut,
   isPublicSearchIndexable,
   normalizePublicSearchConsent,
@@ -112,8 +114,13 @@ export class ApSearchProjector {
 
     // The object's own public addressing and explicit consent are required.
     // Provider exclusions and account opt-outs are independent vetoes.
+    const objectSearchableBy = getSearchableBy(object);
+    const metadataRestrictsObject = searchConsent.objectSearchableBy.length > 0 &&
+      !searchConsent.objectSearchableBy.includes(AS_PUBLIC);
+    const directObjectRestriction = objectSearchableBy.length > 0 && !objectSearchableBy.includes(AS_PUBLIC);
     const shouldIndex = event.meta?.isPublicIndexable !== false &&
       (!event.meta?.visibility || event.meta.visibility === 'public') &&
+      !metadataRestrictsObject && !directObjectRestriction &&
       !hasPublicSearchOptOut(authorDocument) &&
       isPublicSearchIndexable(object, { consent: searchConsent });
 
@@ -254,7 +261,17 @@ export class ApSearchProjector {
       updatedAt: new Date().toISOString()
     };
 
-    await this.eventPublisher.publish('search.author.upsert.v1', upsert as any);
+    // Account discovery and full-text post eligibility are separate. The
+    // local opt-out convention is also a veto on indexing the profile itself.
+    if (actorConsent.policyOptOut === true || actorConsent.actorDiscoverable === false) {
+      const deletion: SearchAuthorDeleteV1 = {
+        stableAuthorId: upsert.stableAuthorId, reason: 'search_consent_revoked',
+        deleteMode: 'hard', deletedAt: new Date().toISOString(),
+      };
+      await this.eventPublisher.publish('search.author.delete.v1', deletion as any);
+    } else {
+      await this.eventPublisher.publish('search.author.upsert.v1', upsert as any);
+    }
 
     if (!actorConsent.isPublic) {
       const deleteByAuthor: SearchPublicDeleteByAuthorV1 = {

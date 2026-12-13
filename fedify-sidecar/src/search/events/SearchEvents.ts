@@ -174,7 +174,7 @@ export interface SearchAuthorUpsertV1 {
  */
 export interface SearchAuthorDeleteV1 {
   stableAuthorId: string;
-  reason: 'ap_tombstone' | 'at_delete' | 'moderation' | 'account_deactivated';
+  reason: 'ap_tombstone' | 'at_delete' | 'moderation' | 'account_deactivated' | 'search_consent_revoked';
   deleteMode: 'soft' | 'hard';
   deletedAt: string;
 }
