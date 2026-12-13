@@ -137,6 +137,28 @@ describe("ATProto password sessions after the owner signs them out", () => {
     expect(session).toMatchObject({ scope: "full" });
     expect(session).not.toHaveProperty("credential");
   });
+
+  it("a sign-out that lands while the password check is still running covers the new session", async () => {
+    const resolver: AtAccountResolver = {
+      resolveByIdentifier: async () => ({
+        canonicalAccountId: ALICE,
+        did: "did:plc:alice",
+        handle: "alice.pods.example.org",
+      }) as never,
+    } as AtAccountResolver;
+    const slow: AtPasswordVerifier = {
+      verify: async () => {
+        // The reset is recorded mid-check, and the answer comes back in a later second.
+        await revocations.revoke(ALICE);
+        vi.advanceTimersByTime(2_000);
+        return { scope: "full", credential: "password" };
+      },
+    };
+    const late = await new DefaultAtSessionService(resolver, slow, tokens).createSession("alice", "old password");
+    await expect(tokens.verifyAccessToken(late.accessJwt)).resolves.toBeNull();
+    await expect(tokens.verifyRefreshToken(late.refreshJwt)).resolves.toBeNull();
+    await expect(tokens.rotateRefreshSession(late.refreshJwt)).resolves.toBeNull();
+  });
 });
 
 describe("RedisSessionRevocationStore", () => {

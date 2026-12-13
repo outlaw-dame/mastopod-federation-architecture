@@ -56,6 +56,13 @@ export interface AtSessionContext {
   credential?: string;
 
   /**
+   * When the password check for this sign-in began (ISO time). Kept as the
+   * session's sign-in time, so a reset or removal that lands while the check is
+   * still in flight signs this session out too.
+   */
+  authenticatedAt?: string;
+
+  /**
    * The granted OAuth scopes, for a session from an ATProto OAuth (DPoP)
    * access token; absent for a legacy password session. Methods that need an
    * OAuth permission (com.atproto.identity PLC methods need `identity:*`)

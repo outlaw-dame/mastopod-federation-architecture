@@ -58,6 +58,8 @@ export class DefaultAtSessionService implements AtSessionService {
 
     let scope: AtSessionContext['scope'];
     let credential: string | undefined;
+    // Taken before the check: a sign-out that lands while it is in flight must still cover this session.
+    const authenticatedAt = new Date().toISOString();
     try {
       const verified = await this.passwordVerifier.verify(account.canonicalAccountId, password);
       scope = typeof verified === 'string' ? verified : verified.scope;
@@ -80,6 +82,7 @@ export class DefaultAtSessionService implements AtSessionService {
       handle: account.handle,
       scope,
       ...(credential ? { credential } : {}),
+      authenticatedAt,
     });
 
     return {

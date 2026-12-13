@@ -134,6 +134,12 @@ export class DefaultAtSessionTokenService implements AtSessionTokenService {
     const accessTokenId = randomUUID();
     const refreshTokenId = randomUUID();
     const now = new Date().toISOString();
+    // The family's sign-in time, which sign-outs are judged by, is when the password check began, never later.
+    const authenticatedMs = Date.parse(ctx.authenticatedAt ?? '');
+    const signedInAt =
+      Number.isFinite(authenticatedMs) && authenticatedMs <= Date.parse(now)
+        ? new Date(authenticatedMs).toISOString()
+        : now;
 
     const family: SessionFamilyRecord = {
       familyId: sessionFamilyId,
@@ -144,7 +150,7 @@ export class DefaultAtSessionTokenService implements AtSessionTokenService {
       ...(isSessionCredential(ctx.credential) ? { credential: ctx.credential } : {}),
       status: 'active',
       currentRefreshTokenId: refreshTokenId,
-      createdAt: now,
+      createdAt: signedInAt,
       updatedAt: now,
     };
 
