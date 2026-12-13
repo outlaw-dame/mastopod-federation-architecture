@@ -119,7 +119,10 @@ describe("mixed Paper feed native identifiers", () => {
     try {
       await new QdrantDocumentStore({ baseUrl: "http://qdrant.test", collectionName: "public-content-v1", requestTimeoutMs: 1000 }).fetchByIdentifiers(lookup);
       expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining("/points/scroll"), expect.objectContaining({
-        body: expect.stringContaining('"key":"at.uri"'),
+        body: JSON.stringify({
+          filter: { must: [{ key: "isDeleted", match: { value: false } }], should: [{ key: "at.uri", match: { any: [native("one")] } }] },
+          limit: 100, with_payload: true, with_vector: false,
+        }),
       }));
     } finally { vi.unstubAllGlobals(); }
   });
