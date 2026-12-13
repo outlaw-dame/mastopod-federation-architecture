@@ -279,6 +279,7 @@ import {
   UNVERIFIED_JETSTREAM_TOPIC,
 } from "./at-adapter/jetstream/AtJetstreamService.js";
 import { Client as OpenSearchNativeClient } from "@opensearch-project/opensearch";
+import { openSearchClientOptions, readOpenSearchTransportConfig } from "./search/service/OpenSearchTransport.js";
 import { DefaultFeedCandidateService } from "./search/queries/FeedCandidateService.js";
 import { FeedRegistry } from "./feed/FeedRegistry.js";
 import { DefaultPodFeedService } from "./feed/PodFeedService.js";
@@ -2189,21 +2190,7 @@ async function main() {
       ].filter((line) => line.length > 0).join("\n") + "\n";
     });
 
-    const openSearchReader = new OpenSearchNativeClient(
-      process.env["OPENSEARCH_USERNAME"]
-        ? {
-            node: process.env["OPENSEARCH_URL"] ?? "http://localhost:9200",
-            auth: {
-              username: process.env["OPENSEARCH_USERNAME"],
-              password: process.env["OPENSEARCH_PASSWORD"] ?? "",
-            },
-            ssl: { rejectUnauthorized: process.env["OPENSEARCH_SSL_VERIFY"] !== "false" },
-          }
-        : {
-            node: process.env["OPENSEARCH_URL"] ?? "http://localhost:9200",
-            ssl: { rejectUnauthorized: process.env["OPENSEARCH_SSL_VERIFY"] !== "false" },
-          },
-    );
+    const openSearchReader = new OpenSearchNativeClient(openSearchClientOptions(readOpenSearchTransportConfig('reader')));
 
     const feedDefinitions: FeedDefinition[] = [
       {
