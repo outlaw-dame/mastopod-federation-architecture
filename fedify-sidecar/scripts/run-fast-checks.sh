@@ -54,6 +54,7 @@ npm exec -- vitest run \
   src/protocol-bridge/tests/CanonicalMediaIdentity.test.ts \
   src/protocol-bridge/tests/BridgeMediaDescriptorDurability.test.ts \
   src/feed/tests/FeedMediaLinker.test.ts \
+  src/feed/tests/NativeAtFeedProjection.test.ts \
   src/utils/tests/safeHttp.test.ts \
   src/utils/tests/OutboxIntentDeduper.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeRuntime.test.ts \
