@@ -8,7 +8,7 @@ CREATE ROLE papel_search_consent_purger NOLOGIN;
 CREATE SCHEMA papel_search_consent AUTHORIZATION papel_search_consent_owner;
 SET LOCAL ROLE papel_search_consent_owner;
 REVOKE ALL ON SCHEMA papel_search_consent FROM PUBLIC;
-ALTER DEFAULT PRIVILEGES IN SCHEMA papel_search_consent REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
 
 CREATE TABLE papel_search_consent.at_profile (
   did text COLLATE "C" PRIMARY KEY CHECK (octet_length(did) <= 2048 AND did ~ '^did:[a-z]+:[A-Za-z0-9._:%-]+$'),
@@ -75,6 +75,7 @@ BEGIN
 END
 $$;
 
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA papel_search_consent FROM PUBLIC;
 GRANT USAGE ON SCHEMA papel_search_consent TO papel_search_consent_observer,papel_search_consent_reader,papel_search_consent_purger;
 GRANT EXECUTE ON FUNCTION papel_search_consent.observe_profile(text,text,text) TO papel_search_consent_observer;
 GRANT EXECUTE ON FUNCTION papel_search_consent.read_profile(text) TO papel_search_consent_reader,papel_search_consent_observer,papel_search_consent_purger;
