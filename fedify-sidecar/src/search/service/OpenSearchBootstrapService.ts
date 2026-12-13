@@ -25,6 +25,8 @@ export interface OpenSearchBootstrapConfig {
   freshIndexCodec?: 'default' | 'zstd';
 }
 
+type CanonicalIndexMapping = typeof PublicContentMapping | typeof PublicAuthorMapping;
+
 const CONTENT_INDEX = 'public-content-v1';
 const AUTHOR_INDEX = 'public-author-v1';
 
@@ -110,7 +112,7 @@ export class OpenSearchBootstrapService {
 
   private async ensureIndex(
     indexName: string,
-    mapping: typeof PublicContentMapping | typeof PublicAuthorMapping,
+    mapping: CanonicalIndexMapping,
     deadline: number,
   ): Promise<void> {
     await this.retryableOperation(`ensureIndex(${indexName})`, deadline, async () => {
@@ -166,11 +168,11 @@ export class OpenSearchBootstrapService {
 
   private async updateRequiredMappings(
     indexName: string,
-    mappings: Record<string, unknown>,
+    mappings: CanonicalIndexMapping['mappings'],
   ): Promise<void> {
     // A rejected required mapping is not a compatible query projection.
     // Let the bounded bootstrap retry/deadline handling report failure.
-    const properties = (mappings as { properties?: Record<string, unknown> }).properties;
+    const properties = mappings.properties;
     if (!properties) throw new Error('[OpenSearchBootstrap] Required mapping missing');
     const updated = await this.client.indices.putMapping({
       index: indexName,
