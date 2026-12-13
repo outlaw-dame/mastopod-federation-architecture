@@ -1,0 +1,86 @@
+name: OpenSearch persisted upgrade and snapshot rollback
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/opensearch-persisted-upgrade.yml'
+      - 'fedify-sidecar/scripts/proof-opensearch-persisted-upgrade.ts'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: opensearch-persisted-upgrade-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  upgrade-rollback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.0'
+          cache: npm
+          cache-dependency-path: fedify-sidecar/package-lock.json
+      - name: Install locked dependencies
+        working-directory: fedify-sidecar
+        run: npm ci
+      - name: Prove persisted upgrade and independent snapshot rollback
+        working-directory: fedify-sidecar
+        env:
+          OPENSEARCH_UPGRADE_PROOF: confirmed
+        run: |
+          set -euo pipefail
+          sudo sysctl -w vm.max_map_count=262144
+          docker volume create os-upgrade-data
+          docker volume create os-upgrade-snapshot
+          docker volume create os-rollback-data
+          docker run --rm --user 0 --entrypoint sh \
+            -v os-upgrade-snapshot:/mnt/snapshots \
+            opensearchproject/opensearch:3.8.0 -c 'chown 1000:1000 /mnt/snapshots'
+          start() {
+            local version="$1" data="$2" snapshot_mode="$3"
+            docker run -d --name os-upgrade-proof \
+              -p 127.0.0.1:19201:9200 \
+              -e discovery.type=single-node -e cluster.name=papel-upgrade-proof \
+              -e node.name=papel-upgrade-node -e path.repo=/mnt/snapshots \
+              -e DISABLE_SECURITY_PLUGIN=true -e DISABLE_INSTALL_DEMO_CONFIG=true \
+              -e 'OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m' \
+              --ulimit nofile=65536:65536 \
+              -v "$data:/usr/share/opensearch/data" \
+              -v "os-upgrade-snapshot:/mnt/snapshots:$snapshot_mode" \
+              "opensearchproject/opensearch:$version"
+            for attempt in $(seq 1 90); do
+              if curl -fsS 'http://127.0.0.1:19201/_cluster/health?wait_for_status=yellow&timeout=2s' \
+                | jq -e '.timed_out == false and (.status == "yellow" or .status == "green")' >/dev/null; then
+                return 0
+              fi
+              sleep 2
+            done
+            return 1
+          }
+          stop() {
+            docker stop -t 45 os-upgrade-proof
+            docker rm os-upgrade-proof
+          }
+          start 3.8.0 os-upgrade-data rw
+          npx --no-install tsx scripts/proof-opensearch-persisted-upgrade.ts seed
+          stop
+          start 3.10.1 os-upgrade-data ro
+          npx --no-install tsx scripts/proof-opensearch-persisted-upgrade.ts upgrade
+          stop
+          # Never downgrade the upgraded data volume. Restore the original
+          # snapshot into independently initialized storage instead.
+          start 3.8.0 os-rollback-data ro
+          npx --no-install tsx scripts/proof-opensearch-persisted-upgrade.ts restore
+      - name: Diagnostics
+        if: failure()
+        run: docker logs --tail=250 os-upgrade-proof || true
+      - name: Cleanup disposable containers and volumes
+        if: always()
+        run: |
+          docker rm -f os-upgrade-proof 2>/dev/null || true
+          docker volume rm os-upgrade-data os-upgrade-snapshot os-rollback-data 2>/dev/null || true
