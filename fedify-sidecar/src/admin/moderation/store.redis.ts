@@ -270,6 +270,7 @@ export class RedisModerationBridgeStore implements ModerationBridgeStore {
     return keys;
   }
   async addAtLabel(label: AtLabel): Promise<void> {
+    if(this.prefix.endsWith(":public-labels:v1"))throw Error("Public label namespace requires signed identity publication");
     await appendLabelPublication(this.redis, {...this.publicationKeys(),subject:this.labelSubjectKey(label.uri)},label);
   }
   /** Operator-internal only. Must be admitted with fresh DID evidence and
@@ -281,6 +282,7 @@ export class RedisModerationBridgeStore implements ModerationBridgeStore {
     await closeLabelPublicationFence(this.redis,this.publicationKeys().fence,authority);
   }
   async addVerifiedAtLabel(label:AtLabel,authority:LabelAuthorityKey){
+    if(this.prefix.endsWith(":public-labels:v1"))throw Error("Public label namespace requires signed identity publication");
     await appendLabelPublication(this.redis,{...this.publicationKeys(),subject:this.labelSubjectKey(label.uri)},label,authority);
   }
 

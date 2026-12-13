@@ -127,17 +127,19 @@ const CHECKPOINT=COMMON+`
 checkFence(ARGV[2]=='strict')
 local cursor=state()
 local source=head()
+if KEYS[5] and redis.call('HLEN',KEYS[5])~=source then error('LABEL_PUBLICATION_IDENTITY_INDEX_MISMATCH') end
 if cursor>source then error('LABEL_NEGATION_WATERMARK_AHEAD') end
 return {string.format('%.0f',cursor),string.format('%.0f',source)}
 `;
-export type LabelNegationIndexKeys=ReplayKeys&{projection:string;fence:string};
+export type LabelNegationIndexKeys=ReplayKeys&{projection:string;fence:string;identityIndex?:string};
 type IndexKeys=LabelNegationIndexKeys;
 
 /** Recover a durable checkpoint independently after restart or an uncertain
  * projection acknowledgement. No writes or history scan; generation and
  * source-head validation run in the same server-side snapshot. */
 export async function readLabelNegationCheckpoint(redis:Redis,keys:IndexKeys,authority:Authority,requireActiveFence=false){
-  const result=await redis.eval(CHECKPOINT,4,keys.counter,keys.index,keys.projection,keys.fence,generation(authority),requireActiveFence?'strict':'internal');
+  const all=[keys.counter,keys.index,keys.projection,keys.fence,...(keys.identityIndex?[keys.identityIndex]:[])];
+  const result=await redis.eval(CHECKPOINT,all.length,...all,generation(authority),requireActiveFence?'strict':'internal');
   if(!Array.isArray(result)||result.length!==2||result.some(v=>typeof v!=="string"||
     !/^(0|[1-9][0-9]*)$/u.test(v)||!Number.isSafeInteger(Number(v))))throw new Error("Invalid negation checkpoint");
   const [cursor,head]=result.map(Number);

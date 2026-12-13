@@ -2,7 +2,6 @@ import type {Redis} from "ioredis";
 import {labelPublicationKeys,RedisModerationBridgeStore} from "./store.redis.js";
 import {createPublicLabelAdmission,type PublicLabelEvidenceReader} from "./public-label-admission.js";
 import {LabelProjectionCoordinator} from "./label-projection-coordinator.js";
-import {readCommittedLabelHead} from "./label-publication.js";
 import {readLabelNegationCheckpoint} from "./label-negation-index.js";
 import {LabelReplaySession} from "./label-replay-session.js";
 import type {LabelAuthorityKey} from "./label-authority-generation.js";
@@ -32,9 +31,7 @@ export function createIsolatedPublicLabelPublication(options:{
   const admission=createPublicLabelAdmission(authority,options.readEvidence);
   const coordinator=new LabelProjectionCoordinator(options.redis,keys,authority);
   async function checkpoint(){
-    const state=await readLabelNegationCheckpoint(options.redis,keys,authority,true);
-    if(await readCommittedLabelHead(options.redis,keys)!==state.head)throw Error("Public label head changed");
-    return state;
+    return readLabelNegationCheckpoint(options.redis,keys,authority,true);
   }
   async function validateCurrent(){
     const state=await checkpoint();

@@ -424,6 +424,9 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
         readEvidence:async identity=>identity.digest===allowed.digest?{...allowed,audience:"public",current:true}:null});
       expect(await restarted.publish(publicRow,signal)).toEqual({seq:1});
       expect(await redis.hget(publicPrefix+":label:public-identity:v1",allowed.digest)).toBe("1");
+      const rawPublicStore=new RedisModerationBridgeStore(redis,{prefix:publicPrefix});
+      await expect(rawPublicStore.addAtLabel(publicRow)).rejects.toThrow("requires signed identity");
+      await expect(rawPublicStore.addVerifiedAtLabel(publicRow,authority)).rejects.toThrow("requires signed identity");
       expect((await queryPublicLabels(request(),publicRuntime.publication)).status).toBe(503);
       expect(await publicRuntime.advanceProjection()).toMatchObject({head:1,cursor:1,caughtUp:true});
       const published=await queryPublicLabels(request(),publicRuntime.publication);

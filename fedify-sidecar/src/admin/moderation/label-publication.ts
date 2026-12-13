@@ -195,14 +195,8 @@ export async function appendLabelPublication(redis:Redis,keys:AppendKeys,label:A
 
 /** A single store snapshot detects absent/malformed counter and index
  * cardinality drift without racing a concurrent successful append. */
-export async function readCommittedLabelHead(redis:Redis,keys:Pick<ReplayKeys,"counter"|"index">&{identityIndex?:string}):Promise<number> {
-  const all=[keys.counter,keys.index,...(keys.identityIndex?[keys.identityIndex]:[])];
-  const raw=await redis.eval(HEAD_CHECK+`
-    local current=committedHead(KEYS[1],KEYS[2])
-    if KEYS[3] and redis.call('HLEN',KEYS[3])~=tonumber(current) then
-      error('LABEL_PUBLICATION_IDENTITY_INDEX_MISMATCH')
-    end
-    return current`,all.length,...all);
+export async function readCommittedLabelHead(redis:Redis,keys:Pick<ReplayKeys,"counter"|"index">):Promise<number> {
+  const raw=await redis.eval(HEAD_CHECK+"return committedHead(KEYS[1],KEYS[2])",2,keys.counter,keys.index);
   if(typeof raw!=="string")throw new Error("Invalid committed label head");
   return sequence(raw);
 }
