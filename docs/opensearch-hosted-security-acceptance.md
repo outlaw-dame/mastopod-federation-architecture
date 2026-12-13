@@ -9,7 +9,7 @@ Status: integration gate, not production activation. 2026-12-13.
 - #334: compressed generation storage and lifecycle reconciliation rehearsal, not a live cutover.
 - #336: persistent staging subdirectory with existing mount contents preserved and non-root database execution.
 - #338, exact head 524a607fa67ce2f5eba11dfcc82735798ef2a9ba, run 49171134463: real security-enabled cluster, verified TLS, scoped bootstrap, bulk and lifecycle writer, reader, role separation. Candidate role configuration is not installed in the hosted security index by merging.
-- #337: shared client trust and distinct reader/writer/bootstrap credentials; exact-head integration pending at time of writing. Require its qualified revision and a combined real-server proof before configuring hosted consumers.
+- #337: shared client trust and distinct reader/writer/bootstrap credentials; exact head 9dd3287be89af6a2b1f511de0898513d6d1c555c passed 13/13 workflows; merged at 189bd8e81dcaf8264c353716822347d8385a44a3. #341 is the combined real-server proof, pending qualification. Require the combined evidence before configuring hosted consumers.
 
 ## Existing staging service
 
