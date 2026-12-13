@@ -9,3 +9,9 @@ Keep the current shard topology until actual volume and latency justify adjustme
 Codec changes do not rewrite existing segments automatically. Use a separately qualified projection generation, catch up retained stream offsets, reconcile current origin consent and lifecycle events before serving, and retain a compatible snapshot and tested rollback path. Never resurrect withdrawn content from a snapshot. No production migration or availability claim in this PR.
 
 Sources: https://docs.opensearch.org/latest/im-plugin/index-codecs/ ; https://docs.opensearch.org/latest/tuning-your-cluster/performance-tuning/indexing-speed/ ; https://docs.opensearch.org/latest/api-reference/document-apis/bulk/ ; https://docs.opensearch.org/latest/im-plugin/index-maintenance/ ; https://docs.opensearch.org/latest/intro/ .
+
+## Initial measured results and fresh-index candidate
+
+Run 49152649334 on exact 3.10.1: Zstd level 1 measured 476838 vs 632996 bytes for 3600 content documents (24.67% reduction) and 186375 vs 276107 bytes for 3600 author documents (32.50% reduction). Both rounds produced identical store sizes and all tested ordered hit/source parity assertions passed. Warm-up and small repetitive fixtures prevent a reliable production throughput or latency conclusion.
+
+The candidate `OPENSEARCH_FRESH_INDEX_CODEC=zstd` selects Zstd level 1 for newly created canonical content/author indexes only. Default remains `default` (LZ4) until representative workload qualification and staging acceptance. Invalid values fail configuration; the existing-index bootstrap branch never changes codecs. Do not delete or force-merge a live index to apply this setting. Existing data must be migrated only through a separately qualified projection generation and consent reconciliation. No extra runtime service or change to shard/replica settings.
