@@ -1,0 +1,38 @@
+_meta:
+  type: "roles"
+  config_version: 2
+papel_search_reader:
+  cluster_permissions:
+    - "cluster:monitor/main"
+    - "cluster_composite_ops_ro"
+  index_permissions:
+    - index_patterns: ["public-content-v1", "public-author-v1"]
+      allowed_actions: ["read"]
+papel_search_writer:
+  cluster_permissions:
+    - "cluster:monitor/main"
+    - "cluster:monitor/health"
+    - "cluster_composite_ops_ro"
+    - "indices:data/write/bulk"
+  index_permissions:
+    - index_patterns: ["public-content-v1", "public-author-v1"]
+      allowed_actions:
+        - "read"
+        - "indices:data/write/index*"
+        - "indices:data/write/update*"
+        - "indices:data/write/delete*"
+        - "indices:data/write/bulk*"
+        - "indices:admin/refresh*"
+papel_search_bootstrap:
+  cluster_permissions:
+    - "cluster:monitor/main"
+    - "cluster:monitor/health"
+  index_permissions:
+    - index_patterns: ["public-content-v1", "public-author-v1"]
+      allowed_actions:
+        - "indices:admin/get"
+        - "indices:admin/exists"
+        - "indices:admin/create"
+        - "indices:admin/mapping/put"
+        - "indices:admin/settings/update"
+        - "indices:monitor/settings/get"
