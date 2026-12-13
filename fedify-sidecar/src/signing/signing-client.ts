@@ -224,6 +224,7 @@ export class SigningClient {
       "POST",
       "/api/internal/signatures/ld",
       { actorUri, activity },
+      1,
     );
     if (response && response.ok === true && response.activity && typeof response.activity === "object") {
       return response.activity;
@@ -273,12 +274,13 @@ export class SigningClient {
   private async _callAtprotoEndpoint<T>(
     method: "GET" | "POST",
     path: string,
-    body: unknown
+    body: unknown,
+    attempts: number = this.config.maxRetries,
   ): Promise<T> {
     const url = `${this.config.baseUrl}${path}`;
     let lastErr: Error | null = null;
 
-    for (let attempt = 0; attempt < this.config.maxRetries; attempt++) {
+    for (let attempt = 0; attempt < attempts; attempt++) {
       if (attempt > 0) {
         const base = this.config.retryDelayMs * Math.pow(2, attempt - 1);
         const jitter = base * (Math.random() * 0.2 - 0.1);
@@ -340,7 +342,7 @@ export class SigningClient {
     }
 
     throw new Error(
-      `ATProto signing API unavailable after ${this.config.maxRetries} attempts — ${path}: ${this._getErrorMessage(lastErr, "Unknown error")}`
+      `ATProto signing API unavailable after ${attempts} attempts — ${path}: ${this._getErrorMessage(lastErr, "Unknown error")}`
     );
   }
 
