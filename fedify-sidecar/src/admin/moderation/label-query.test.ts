@@ -59,6 +59,9 @@ describe("native AT label queries",()=>{
   });
 });
 
+const testPublication=(store:Pick<InMemoryModerationBridgeStore,"listAtLabels">,admission:import("./public-label-admission.js").PublicLabelAdmission,head=1)=>({
+  admission,openQuerySnapshot:async()=>({head,store,validateCurrent:async()=>{}})
+});
 describe("public label publication boundary",()=>{
   it("fails closed without a distinct public namespace and refuses any unadmitted continuation row",async()=>{
     const req=request(["*"]);
@@ -68,10 +71,34 @@ describe("public label publication boundary",()=>{
     await store.addAtLabel(label("did:plc:a","public"));
     await store.addAtLabel(label("did:plc:b","restricted"));
     const admission={label:vi.fn(async(row:AtLabel)=>row.val==="public"),frame:vi.fn(async()=>false)};
-    const result=await queryPublicLabels(request(["*"],[],1),{store,admission});
+    const result=await queryPublicLabels(request(["*"],[],1),testPublication(store,admission,2));
     expect(result.status).toBe(503);
     const body=await result.json();expect(body).not.toHaveProperty("labels");expect(body).not.toHaveProperty("cursor");
     expect(admission.label).toHaveBeenCalledTimes(2);
+  });
+  it("binds cursors to the exact head and renders only detached admitted values",async()=>{
+    const store=new InMemoryModerationBridgeStore();
+    const row=label("did:plc:a","original");
+    const second=label("did:plc:b","second");
+    const source={listAtLabels:async()=>({labels:[row,second],cursor:0})};
+    let head=2;
+    const admission={label:vi.fn(async(candidate:AtLabel)=>{row.val="changed";return candidate.val!=="changed";}),frame:vi.fn(async()=>false)};
+    const publication={admission,openQuerySnapshot:async()=>{
+      const captured=head;return {head:captured,store:source,validateCurrent:async()=>{
+        if(head!==captured)throw Error("changed head");
+      }};
+    }};
+    const first=await queryPublicLabels(request(["*"],[],1),publication);
+    expect(first.status).toBe(200);
+    const body=await first.json();expect(body.labels[0].val).toBe("original");expect(body.cursor).toMatch(/^v2\./);
+    head=3;admission.label.mockClear();
+    expect((await queryPublicLabels(request(["*"],[],1,body.cursor),publication)).status).toBe(400);
+    expect(admission.label).not.toHaveBeenCalled();
+    row.val="original";head=2;
+    admission.label.mockImplementationOnce(async()=>{head=3;return true;});
+    const raced=await queryPublicLabels(request(["*"]),publication);
+    expect(raced.status).toBe(503);expect(await raced.json()).not.toHaveProperty("labels");
+    expect((await queryPublicLabels(request(["*"]),{store,admission} as never)).status).toBe(503);
   });
   it("binds exact signed content and subject to independent public evidence in query and stream",async()=>{
     const store=new InMemoryModerationBridgeStore();
@@ -88,7 +115,7 @@ describe("public label publication boundary",()=>{
     const frame=encodeVerifiedLabelFrame(1,row,authority);
     expect(await admission.label(row,signal)).toBe(true);
     expect(await admission.frame({seq:1,frame},signal)).toBe(true);
-    expect((await queryPublicLabels(request(["*"]),{store,admission})).status).toBe(200);
+    expect((await queryPublicLabels(request(["*"]),testPublication(store,admission,2))).status).toBe(200);
     evidence={...evidence,current:false};
     expect(await admission.label(row,signal)).toBe(false);
     expect(await admission.frame({seq:1,frame},signal)).toBe(false);

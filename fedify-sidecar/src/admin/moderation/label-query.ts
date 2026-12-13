@@ -26,7 +26,16 @@ function list(params: URLSearchParams, key: string): string[] {
     Buffer.byteLength(value) > MAX_PATTERN_BYTES || /[\s\x00-\x1f\x7f]/u.test(value))) invalid("Invalid label filter");
   return [...new Set(values)].sort();
 }
-function parse(req: Request) {
+export interface PublicLabelQuerySnapshot {
+  readonly head:number;
+  readonly store:Pick<ModerationBridgeStore,"listAtLabels">;
+  validateCurrent():Promise<void>;
+}
+export interface PublicLabelQueryPublication {
+  readonly admission:PublicLabelAdmission;
+  openQuerySnapshot():Promise<PublicLabelQuerySnapshot>;
+}
+function parse(req: Request,publicQuery=false) {
   const params = new URL(req.url).searchParams;
   const patterns = list(params,"uriPatterns"), sources = list(params,"sources");
   if (!patterns.length || patterns.some(p => p.slice(0,-1).includes("*"))) invalid("Invalid uriPatterns");
@@ -36,13 +45,21 @@ function parse(req: Request) {
   const limit = Number(raw);
   const scope = sha([patterns,sources]);
   const cursor = single(params,"cursor");
-  let offset=0, anchor: string|undefined;
+  let offset=0, anchor: string|undefined, head:number|undefined;
   if (cursor !== undefined) {
-    const match = /^v1\.([a-f0-9]{64})\.([1-9][0-9]{0,7})\.([a-f0-9]{64})$/u.exec(cursor);
+    // Internal cursors preserve v1; public cursors additionally bind the
+    // complete immutable publication head, not just the previous row.
+    const match=publicQuery?
+      /^v2\.([a-f0-9]{64})\.([1-9][0-9]{0,7})\.([a-f0-9]{64})\.(0|[1-9][0-9]{0,15})$/u.exec(cursor):
+      /^v1\.([a-f0-9]{64})\.([1-9][0-9]{0,7})\.([a-f0-9]{64})$/u.exec(cursor);
     if (!match || match[1]!==scope || Number(match[2])>MAX_OFFSET) invalid("Invalid or mismatched label cursor");
     offset=Number(match![2]); anchor=match![3];
+    if(publicQuery){
+      head=Number(match![4]);
+      if(!Number.isSafeInteger(head)||head<1)invalid("Invalid publication head");
+    }
   }
-  return {patterns,sources,limit,scope,offset,anchor,
+  return {patterns,sources,limit,scope,offset,anchor,head,
     subject:patterns.length===1&&!patterns[0]!.endsWith("*")?patterns[0]:undefined};
 }
 function wire(label: AtLabel): Record<string,unknown> {
@@ -83,27 +100,44 @@ function response(body:unknown,status=200){
  * remains an offset-based read, not a durable subscribeLabels sequence or
  * a transactional snapshot under concurrent backdated insertions.
  */
-export async function queryNativeLabels(req:Request,store:Pick<ModerationBridgeStore,"listAtLabels">,admit?:PublicLabelAdmission,
-  validateCurrent?:()=>Promise<void>):Promise<Response>{
+export async function queryNativeLabels(req:Request,store:Pick<ModerationBridgeStore,"listAtLabels">):Promise<Response>{
+  return queryLabels(req,store);
+}
+async function queryLabels(req:Request,store?:Pick<ModerationBridgeStore,"listAtLabels">,
+  publication?:PublicLabelQueryPublication):Promise<Response>{
   try{
-    const q=parse(req), start=q.anchor?q.offset-1:q.offset;
+    const q=parse(req,Boolean(publication)), start=q.anchor?q.offset-1:q.offset;
     const window=Math.min(SCAN_WINDOW+(q.anchor?1:0),MAX_OFFSET-start+1);
-    const page=await store.listAtLabels({limit:window,cursor:start,subject:q.subject,strict:true});
+    req.signal.throwIfAborted();
+    const snapshot=publication?await publication.openQuerySnapshot():undefined;
+    if(publication&&(!snapshot||!Number.isSafeInteger(snapshot.head)||snapshot.head<0))
+      throw Error("Invalid public query snapshot");
+    if(snapshot&&q.head!==undefined&&q.head!==snapshot.head)
+      throw new QueryError("OutdatedCursor","Label publication changed; restart query");
+    const source=snapshot?.store??store;
+    if(!source)throw Error("Label query source unavailable");
+    const page=await source.listAtLabels({limit:window,cursor:start,subject:q.subject,strict:true});
     if(!Array.isArray(page.labels)||page.labels.length>window||
       (page.cursor!==0&&(page.labels.length!==window||page.cursor!==start+window)))throw new Error("Invalid label index page");
     // Public composition must admit every row used for a result OR a
     // continuation anchor. Never derive a public cursor from private rows.
     // The provider supplies a separate qualified public publication store;
     // a mixed or damaged namespace is an unavailable service, not a filter.
-    if(admit){
+    // Render protocol fields before asynchronous admission. Check a
+    // detached canonical copy, and never render a mutable store object
+    // after awaiting a dependency.
+    const rows=page.labels.map(wire);
+    if(publication){
       const signal=AbortSignal.any([req.signal,AbortSignal.timeout(5000)]);
-      for(const label of page.labels){
+      for(const row of rows){
         signal.throwIfAborted();
-        if(await admit.label(label,signal)!==true)throw Error("Public label namespace not admitted");
+        const {sig,...fields}=row;
+        const candidate={...fields,...(sig!==undefined?{sig:(sig as {$bytes:string}).$bytes}:{})} as AtLabel;
+        if(await publication.admission.label(Object.freeze(candidate),signal)!==true)
+          throw Error("Public label namespace not admitted");
       }
       signal.throwIfAborted();
     }
-    const rows=page.labels.map(wire);
     if(q.anchor && (!rows[0]||sha(rows[0])!==q.anchor))throw new QueryError("OutdatedCursor","Label index changed; restart query");
     const output:Record<string,unknown>[]=[];
     let position=q.anchor?1:0;
@@ -116,9 +150,11 @@ export async function queryNativeLabels(req:Request,store:Pick<ModerationBridgeS
     const more=position<rows.length||page.cursor!==0;
     const offset=start+position;
     if(more&&(!position||offset>MAX_OFFSET))throw new QueryError("OutdatedCursor","Label index scan limit reached");
-    if(validateCurrent)await validateCurrent();
+    if(snapshot)await snapshot.validateCurrent();
     req.signal.throwIfAborted();
-    return response({labels:output,...(more?{cursor:"v1."+q.scope+"."+offset+"."+sha(rows[position-1])}:{})});
+    const cursor=more?(snapshot?"v2.":"v1.")+q.scope+"."+offset+"."+sha(rows[position-1])+
+      (snapshot?"."+snapshot.head:""):undefined;
+    return response({labels:output,...(cursor?{cursor}:{})});
   }catch(error){
     if(error instanceof QueryError)return response({error:error.code,message:error.message},400);
     // No backend detail, partial successful response or misleading empty result.
@@ -129,10 +165,8 @@ export async function queryNativeLabels(req:Request,store:Pick<ModerationBridgeS
 /** Public route only. No implicit reuse of the internal moderation store.
  * No public namespace authority means the capability is unavailable.
  */
-export async function queryPublicLabels(req:Request,publication?:{
-  store:Pick<ModerationBridgeStore,"listAtLabels">;admission:PublicLabelAdmission;validateCurrent?:()=>Promise<void>
-}):Promise<Response>{
-  if(!publication?.store||!publication.admission)
+export async function queryPublicLabels(req:Request,publication?:PublicLabelQueryPublication):Promise<Response>{
+  if(!publication?.openQuerySnapshot||!publication.admission)
     return response({error:"ServiceUnavailable",message:"Public label publication unavailable"},503);
-  return queryNativeLabels(req,publication.store,publication.admission,publication.validateCurrent);
+  return queryLabels(req,undefined,publication);
 }

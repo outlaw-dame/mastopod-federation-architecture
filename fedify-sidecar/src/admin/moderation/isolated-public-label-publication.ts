@@ -35,20 +35,24 @@ export function createIsolatedPublicLabelPublication(options:{
   async function checkpoint(){
     return readLabelNegationCheckpoint(options.redis,keys,authority,true);
   }
-  async function validateCurrent(){
-    const state=await checkpoint();
-    if(state.cursor!==state.head)throw Error("Public label projection not current");
-  }
-  const queryStore=Object.freeze({
-    async listAtLabels(query:AtLabelQuery={}){
-      const before=await checkpoint();
-      if(before.cursor!==before.head)throw Error("Public label projection not current");
-      const page=await store.listAtLabels({...query,strict:true});
-      const after=await checkpoint();
-      if(before.head!==after.head||after.cursor!==after.head)throw Error("Public label query changed during read");
-      return page;
+  async function openQuerySnapshot(){
+    const before=await checkpoint();
+    if(before.cursor!==before.head)throw Error("Public label projection not current");
+    const head=before.head;
+    async function validateCurrent(){
+      const current=await checkpoint();
+      if(current.head!==head||current.cursor!==head)throw Error("Public label query snapshot changed");
     }
-  });
+    const queryStore=Object.freeze({
+      async listAtLabels(query:AtLabelQuery={}){
+        await validateCurrent();
+        const page=await store.listAtLabels({...query,strict:true});
+        await validateCurrent();
+        return page;
+      }
+    });
+    return Object.freeze({head,store:queryStore,validateCurrent});
+  }
   // Copy only protocol fields before awaiting external authority. Never
   // store a mutable caller object or internal moderation annotations.
   function snapshot(label:AtLabel):AtLabel{
@@ -89,7 +93,7 @@ export function createIsolatedPublicLabelPublication(options:{
       void task.then(release,release);
       return task;
     },
-    publication:Object.freeze({store:queryStore,admission,validateCurrent}),
+    publication:Object.freeze({admission,openQuerySnapshot}),
     async openSubscription(cursor:number|undefined,signal:AbortSignal){
       await checkpoint();
       const session=await LabelReplaySession.open(options.redis,keys,authority,{cursor,signal});
