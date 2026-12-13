@@ -6,6 +6,11 @@ import {K256_ORDER} from "./label-signature.js";
 import {createAtLabelEmitter} from "./label-emitter.js";
 import {projectLabelNegationPage,readIndexedLabelBackfill,readLabelNegationCheckpoint} from "./label-negation-index.js";
 import {LabelReplaySession} from "./label-replay-session.js";
+import {attachVerifiedLabelTransport,LABEL_SUBSCRIPTION_PATH} from "./label-stream-transport.js";
+import {createServer} from "node:http";
+import {once} from "node:events";
+import {WebSocket} from "ws";
+import * as dagCbor from "@ipld/dag-cbor";
 import {RedisModerationBridgeStore} from "./store.redis.js";
 import {queryNativeLabels} from "./label-query.js";
 const enabled=process.env["LABEL_QUERY_REDIS_INTEGRATION"]==="1";
@@ -291,6 +296,75 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       await redis.del(...["seq","index","1","publication-fence:v1","by-subject:"+uri].map(k=>p+":label:"+k));
     }
   });
+  it("transmits verified binary history through a real bounded WebSocket transport",async()=>{
+    const p=prefix+":socket",store=new RedisModerationBridgeStore(redis,{prefix:p});
+    const keys={counter:p+":label:seq",index:p+":label:index",projection:p+":label:negation:v1",fence:p+":label:publication-fence:v1",record:(seq:number)=>p+":label:"+seq};
+    const uri="did:plc:alice",did="did:plc:labeler";
+    const {privateKey,publicKey}=generateKeyPairSync("ec",{namedCurve:"secp256k1"});
+    const authority={did,key:publicKey};
+    const signer=async(payload:Uint8Array)=>{
+      const sig=cryptoSign("sha256",payload,{key:privateKey,dsaEncoding:"ieee-p1363"});
+      const s=BigInt("0x"+sig.subarray(32).toString("hex"));
+      if(s>K256_ORDER/2n)Buffer.from((K256_ORDER-s).toString(16).padStart(64,"0"),"hex").copy(sig,32);
+      return sig;
+    };
+    let tick=0,admissions=0,allow=true;
+    const emitter=createFencedLabelEmitter(store,authority,signer,()=>new Date(Date.UTC(2026,11,12)+tick++).toISOString());
+    const server=createServer((_req,res)=>{res.writeHead(426);res.end();});
+    const transport=attachVerifiedLabelTransport(server,{maxConnections:2,maxPerPeer:1,leaseMs:5000,idlePollMs:100,
+      async admit(_req,cursor,signal){
+        admissions++;
+        const session=await LabelReplaySession.open(redis,keys,authority,{cursor,signal});
+        return {session,mayDeliver:async()=>allow};
+      }});
+    const clients:WebSocket[]=[];
+    const header=dagCbor.encode({op:1,t:"#labels"});
+    try{
+      await store.armVerifiedLabelPublication(authority);
+      await emitter.emit({uri,val:"old"});await emitter.negate(uri,"old");await emitter.emit({uri,val:"new"});
+      await projectLabelNegationPage(redis,keys,authority,0);
+      server.listen(0,"127.0.0.1");await once(server,"listening");
+      const url="ws://127.0.0.1:"+ (server.address() as {port:number}).port+LABEL_SUBSCRIPTION_PATH;
+      const open=(suffix:string,headers?:Record<string,string>)=>{const ws=new WebSocket(url+suffix,{headers});clients.push(ws);return ws;};
+      const ws=open("?cursor=0");
+      const received:number[]=[];
+      let done!:()=>void;
+      const two=new Promise<void>(resolve=>{done=resolve;});
+      ws.on("message",(raw,binary)=>{
+        expect(binary).toBe(true);
+        const frame=Buffer.from(raw as Buffer);
+        expect(frame.subarray(0,header.length)).toEqual(Buffer.from(header));
+        const body=dagCbor.decode(frame.subarray(header.length)) as {seq:number};
+        received.push(body.seq);if(received.length===2)done();
+      });
+      await two;expect(received).toEqual([2,3]);
+      const blocked=open("?cursor=0",{"x-forwarded-for":"203.0.113.10"});
+      const [,response]=await once(blocked,"unexpected-response");
+      expect(response.statusCode).toBe(429);response.resume();blocked.on('error',()=>{});blocked.terminate();
+      // Client records 3 and reconnects; no duplicate historical labels.
+      const closed=once(ws,"close");ws.close();await closed;
+      for(let i=0;i<50&&transport.connections;i++)await new Promise(resolve=>setTimeout(resolve,10));
+      expect(transport.connections).toBe(0);
+      const future=open("?cursor=99");
+      const errorFrame=once(future,"message");
+      const futureClosed=once(future,"close");
+      const [raw]=await errorFrame;
+      const errorHeader=dagCbor.encode({op:-1});
+      expect(dagCbor.decode(Buffer.from(raw as Buffer).subarray(errorHeader.length))).toEqual({error:"FutureCursor"});
+      await futureClosed;
+      for(let i=0;i<50&&transport.connections;i++)await new Promise(resolve=>setTimeout(resolve,10));
+      allow=false;
+      const denied=open("?cursor=2");
+      let leaked=0;denied.on("message",()=>leaked++);
+      await once(denied,"close");expect(leaked).toBe(0);
+      expect(admissions).toBe(3);
+    }finally{
+      for(const ws of clients){ws.on("error",()=>{});ws.terminate();}
+      transport.close();
+      await new Promise<void>(resolve=>server.close(()=>resolve()));
+      await redis.del(keys.counter,keys.index,keys.projection,keys.fence,...[1,2,3].map(keys.record),p+":label:by-subject:"+uri);
+    }
+  },10000);
   it("filters multiple patterns and source across pages and refuses a missing indexed row",async()=>{
     const store=new RedisModerationBridgeStore(redis,{prefix});
     const a="did:plc:alice",b="did:plc:bob",src="did:plc:labeler";
