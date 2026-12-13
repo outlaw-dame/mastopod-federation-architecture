@@ -58,7 +58,7 @@ const ACTIVITY_INDEX_MAPPING = {
     refresh_interval: "5s",
     "index.mapping.total_fields.limit": 2000,
   },
-};
+} as const;
 
 export interface ActivityDocument {
   id: string;
