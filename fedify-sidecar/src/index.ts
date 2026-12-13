@@ -129,6 +129,11 @@ import { DefaultAtSessionTokenService } from "./at-adapter/auth/DefaultAtSession
 import { DefaultAtAccountResolver } from "./at-adapter/auth/DefaultAtAccountResolver.js";
 import { DefaultAtSessionService } from "./at-adapter/auth/DefaultAtSessionService.js";
 import { RedisSessionFamilyStateStore } from "./at-adapter/auth/SessionFamilyStateStore.js";
+import {
+  RedisSessionRevocationStore,
+  isSessionCredential,
+  type SessionRevocationStore,
+} from "./at-adapter/auth/SessionRevocationStore.js";
 import { createHttpAtPasswordVerifier } from "./at-adapter/auth/HttpAtPasswordVerifier.js";
 import { LocalAtPasswordVerifier } from "./at-adapter/auth/LocalAtPasswordVerifier.js";
 import { createAtBlobStoreFromEnv, MediaPipelineAtBlobStore } from "./at-adapter/blob/AtBlobStore.js";
@@ -3351,13 +3356,16 @@ async function main() {
         let sessionService: any = undefined;
         let accountResolverForSession: any = undefined;
         let passwordVerifierForSession: any = undefined;
+        let sessionRevocationStore: SessionRevocationStore | undefined = undefined;
         let oauthTokenVerifier: OAuthAccessTokenVerifier | undefined = undefined;
         let identityBindingSyncService: HttpIdentityBindingSyncService | undefined = undefined;
         if (sessionEndpointEnabled) {
           const sessionFamilyStateStore = new RedisSessionFamilyStateStore(atRedis);
+          sessionRevocationStore = new RedisSessionRevocationStore(atRedis);
           const tokenService    = new DefaultAtSessionTokenService({
             secret: sessionSecret,
             sessionStateStore: sessionFamilyStateStore,
+            revocationStore: sessionRevocationStore,
           });
           identityBindingSyncService = config.atLocalFixture
             ? undefined
@@ -4062,6 +4070,62 @@ async function main() {
             routeRateLimits: config.atOauthRouteRateLimits,
           });
         }
+
+        // ---- Internal ATProto sign-out (trusted backend-only path) ----
+        // ActivityPods calls this when the owner resets or changes their
+        // password (every session of the account) or removes an app password
+        // (only the sessions made with it). Every ATProto password session
+        // issued up to now for that account or credential stops working,
+        // access and refresh tokens alike.
+        app.post('/api/internal/atproto/sessions/revoke', async (request, reply) => {
+          const authHeader = (request.headers.authorization as string | undefined) ?? '';
+          // An unset ACTIVITYPODS_TOKEN must close this endpoint, not open it to `Bearer `.
+          if (!bearerTokenMatches(authHeader, process.env['ACTIVITYPODS_TOKEN'])) {
+            reply.status(401).send({ error: 'Unauthorized' });
+            return;
+          }
+
+          if (!sessionRevocationStore) {
+            reply.status(503).send({ error: 'Session service unavailable' });
+            return;
+          }
+
+          let rawBody: Record<string, unknown> | undefined;
+          if (typeof request.body === 'string') {
+            try {
+              const parsed = JSON.parse(request.body);
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                rawBody = parsed as Record<string, unknown>;
+              }
+            } catch {
+              rawBody = undefined;
+            }
+          } else if (request.body && typeof request.body === 'object' && !Array.isArray(request.body)) {
+            rawBody = request.body as Record<string, unknown>;
+          }
+
+          const canonicalAccountId = typeof rawBody?.['canonicalAccountId'] === 'string'
+            ? rawBody['canonicalAccountId'].trim()
+            : '';
+          const credential = rawBody?.['credential'];
+          if (!canonicalAccountId || canonicalAccountId.length > 2048) {
+            reply.status(400).send({ error: 'canonicalAccountId is required' });
+            return;
+          }
+          if (credential !== undefined && !isSessionCredential(credential)) {
+            reply.status(400).send({ error: 'credential must be "password" or "app:<id>"' });
+            return;
+          }
+
+          try {
+            await sessionRevocationStore.revoke(canonicalAccountId, credential);
+          } catch (err) {
+            logger.error('AT session sign-out failed', { error: (err as Error)?.message });
+            reply.status(503).send({ error: 'Session sign-out unavailable' });
+            return;
+          }
+          reply.status(200).send({ ok: true });
+        });
 
         // ---- Internal AT session mint (trusted backend-only path) ----
         // Used by ActivityPods dashboard/services to obtain a short-lived

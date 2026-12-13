@@ -57,8 +57,13 @@ export class DefaultAtSessionService implements AtSessionService {
     }
 
     let scope: AtSessionContext['scope'];
+    let credential: string | undefined;
+    // Taken before the check: a sign-out that lands while it is in flight must still cover this session.
+    const authenticatedAt = new Date().toISOString();
     try {
-      scope = await this.passwordVerifier.verify(account.canonicalAccountId, password);
+      const verified = await this.passwordVerifier.verify(account.canonicalAccountId, password);
+      scope = typeof verified === 'string' ? verified : verified.scope;
+      credential = typeof verified === 'string' ? undefined : verified.credential;
     } catch {
       throw XrpcErrors.authRequired('Invalid identifier or password');
     }
@@ -76,6 +81,8 @@ export class DefaultAtSessionService implements AtSessionService {
       did:    account.did,
       handle: account.handle,
       scope,
+      ...(credential ? { credential } : {}),
+      authenticatedAt,
     });
 
     return {
