@@ -179,7 +179,7 @@ async function exerciseRepositoryWriterAndClients(): Promise<void> {
 async function exerciseLexicalSearchBoundary(): Promise<void> {
   const now = new Date().toISOString();
   const ids = ['os3-boundary-a', 'os3-boundary-b', 'os3-boundary-c', 'os3-boundary-deleted', 'os3-boundary-other-language'];
-  const allowed = new Set([ids[0]!, ids[2]!]);
+  const allowed = new Set<string>();
   const observed: string[][] = [];
   const service = new DefaultPublicSearchService(
     { search: params => native.search(params as any) },
@@ -212,16 +212,34 @@ async function exerciseLexicalSearchBoundary(): Promise<void> {
     });
     await native.indices.refresh({ index: 'public-content-v1' });
     const query = { query: 'papelboundarysentinel', langs: ['en'], tags: ['boundary'], limit: 2 };
+    // BM25 scores can differ across shards even for identical fixture text.
+    // Establish the real backend's sorted reference page rather than assuming
+    // equal scores or forcing all documents onto one shard.
+    const reference = await native.search({
+      index: 'public-content-v1', allow_partial_search_results: false,
+      body: {
+        ...new HybridQueryBuilder().buildLexicalQuery(query.query, [
+          { terms: { langs: query.langs } }, { terms: { tags: query.tags } },
+        ]),
+        size: 3, _source: false, track_total_hits: false, timeout: '2s',
+        sort: [{ _score: 'desc' }, { createdAt: 'desc' }, { stableDocId: 'asc' }],
+      },
+    });
+    const ordered = reference.body.hits.hits.map((hit: any) => String(hit._id));
+    assert(ordered.length === 3 && new Set(ordered).size === 3 &&
+      ids.slice(0, 3).every(id => ordered.includes(id)), 'unexpected real lexical reference set');
+    const first = ordered[0]!, rejected = ordered[1]!, last = ordered[2]!;
+    allowed.add(first); allowed.add(last);
     const page = await service.search(query);
-    assert(page.results.length === 1 && page.results[0]?.stableDocId === ids[0], 'first lexical page leaked or missed a candidate');
+    assert(page.results.length === 1 && page.results[0]?.stableDocId === first, 'first lexical page leaked or missed a candidate');
     assert(page.cursor, 'first page lacks continuation after filtering');
-    assert(JSON.stringify(observed[0]) === JSON.stringify(ids.slice(0, 2)), 'real candidate order/filter contract changed');
-    assert(!Buffer.from(page.cursor, 'base64url').toString('utf8').includes(ids[1]!), 'cursor disclosed rejected ID');
+    assert(JSON.stringify(observed[0]) === JSON.stringify(ordered.slice(0, 2)), 'real candidate order/filter contract changed');
+    assert(!Buffer.from(page.cursor, 'base64url').toString('utf8').includes(rejected), 'cursor disclosed rejected ID');
     const second = await service.search({ ...query, cursor: page.cursor });
-    assert(second.results.length === 1 && second.results[0]?.stableDocId === ids[2] && !second.cursor,
+    assert(second.results.length === 1 && second.results[0]?.stableDocId === last && !second.cursor,
       'real search_after did not terminate at the expected eligible candidate');
     // A subsequent decision must be applied even before index deletion catches up.
-    allowed.delete(ids[0]!);
+    allowed.delete(first);
     const withdrawn = await service.search(query);
     assert(withdrawn.results.length === 0 && Boolean(withdrawn.cursor), 'withdrawn candidate escaped current eligibility');
     assert(observed.every(pageIds => !pageIds.includes(ids[3]!) && !pageIds.includes(ids[4]!)),
