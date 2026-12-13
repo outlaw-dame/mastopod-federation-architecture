@@ -1,0 +1,60 @@
+name: OpenSearch Railway volume ownership
+on:
+  pull_request:
+    paths:
+      - 'deploy/railway/opensearch/**'
+      - '.github/workflows/opensearch-railway-volume.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  root-owned-volume:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build exact-version wrapper
+        run: docker build -t papel-opensearch-volume-ci deploy/railway/opensearch
+      - name: Verify empty root-owned mount and non-root Java startup
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/os-volume"
+          sudo chown 0:0 "$RUNNER_TEMP/os-volume"
+          sudo chmod 0700 "$RUNNER_TEMP/os-volume"
+          docker run -d --name os-volume-proof --memory=2g --cpus=2 \
+            -e discovery.type=single-node -e cluster.name=papel-volume-ci \
+            -e DISABLE_INSTALL_DEMO_CONFIG=true -e DISABLE_SECURITY_PLUGIN=true \
+            -e 'OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m' \
+            -p 127.0.0.1:19205:9200 \
+            -v "$RUNNER_TEMP/os-volume:/usr/share/opensearch/data" papel-opensearch-volume-ci
+          for i in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:19205/ > "$RUNNER_TEMP/os-version.json"; then break; fi
+            sleep 2
+          done
+          jq -e '.version.number == "3.10.1"' "$RUNNER_TEMP/os-version.json"
+          test "$(stat -c '%u:%g' "$RUNNER_TEMP/os-volume")" = '1000:1000'
+          docker exec os-volume-proof sh -c 'test "$(awk "/^Uid:/{print \$2}" /proc/1/status)" = 1000'
+          curl -fsS -X PUT http://127.0.0.1:19205/papel-volume-proof -H 'Content-Type: application/json' -d '{"settings":{"number_of_shards":1,"number_of_replicas":0}}' | jq -e '.acknowledged'
+          curl -fsS -X PUT 'http://127.0.0.1:19205/papel-volume-proof/_doc/fixture?refresh=true' -H 'Content-Type: application/json' -d '{"value":"volume-proof"}' | jq -e '.result == "created"'
+          docker restart os-volume-proof
+          for i in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:19205/papel-volume-proof/_doc/fixture > "$RUNNER_TEMP/os-record.json"; then break; fi
+            sleep 2
+          done
+          jq -e '._source.value == "volume-proof"' "$RUNNER_TEMP/os-record.json"
+          echo '{"proof":"papel-railway-volume","nonRoot":true,"persisted":true}'
+      - name: Reject nonempty unexpected ownership without mutation
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/os-rejected"
+          printf 'retain' > "$RUNNER_TEMP/os-rejected/sentinel"
+          sudo chown 0:0 "$RUNNER_TEMP/os-rejected"
+          if docker run --rm -v "$RUNNER_TEMP/os-rejected:/usr/share/opensearch/data" papel-opensearch-volume-ci; then exit 1; fi
+          test "$(stat -c '%u:%g' "$RUNNER_TEMP/os-rejected")" = '0:0'
+          test "$(cat "$RUNNER_TEMP/os-rejected/sentinel")" = retain
+      - name: Diagnostics
+        if: failure()
+        run: docker logs --tail 100 os-volume-proof || true
+      - name: Cleanup
+        if: always()
+        run: docker rm -f os-volume-proof || true
