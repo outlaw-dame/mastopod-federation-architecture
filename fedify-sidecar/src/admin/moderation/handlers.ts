@@ -1,5 +1,5 @@
 import { assertAdminBearer } from "../mrf/auth.js";
-import { queryNativeLabels } from "./label-query.js";
+import { queryPublicLabels } from "./label-query.js";
 import { badRequest, internal, notFound } from "../mrf/errors.js";
 import { json, parseJson } from "../mrf/utils.js";
 import {
@@ -691,7 +691,7 @@ export async function handleXrpcQueryLabels(
   // This endpoint is public (no bearer auth) — Bluesky clients call it directly.
   // Rate limiting is applied at the Fastify route level.
 
-  return queryNativeLabels(req, deps.store);
+  return queryPublicLabels(req, deps.publicLabelPublication);
 }
 
 // ---------------------------------------------------------------------------
