@@ -541,7 +541,7 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       const lostIdentity={...identity,digest:"b".repeat(64)};
       const lostWriter=createRedisLabelDisclosureWriter({...options,redis:{
         hmget:redis.hmget.bind(redis),
-        eval:(async(...args:Parameters<Redis["eval"]>)=>{await redis.eval(...args);throw Error("lost reply");}) as Redis["eval"]
+        eval:async(script,numKeys,...args)=>{await redis.eval(script,numKeys,...args);throw Error("lost reply");}
       }});
       const lost={...allow,identity:lostIdentity,operationId:randomUUID()};
       expect(await lostWriter.applyDecision(lost,signal)).toBe("committed-current");

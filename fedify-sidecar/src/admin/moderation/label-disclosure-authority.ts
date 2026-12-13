@@ -1,4 +1,3 @@
-import type {Redis} from "ioredis";
 import {CID} from "multiformats/cid";
 import type {PublicLabelEvidenceReader} from "./public-label-admission.js";
 
@@ -72,6 +71,12 @@ if redis.call('HEXISTS',KEYS[1],field)==1 then return redis.error_reply('LABEL_D
 redis.call('HSET',KEYS[1],field,ARGV[6])
 return 1
 `;
+interface ReceiptReader {
+  hmget(key:string,...fields:string[]):Promise<(string|null)[]>;
+}
+interface ReceiptWriter extends ReceiptReader {
+  eval(script:string,numKeys:number,...args:string[]):Promise<unknown>;
+}
 interface AuthorityOptions {
   namespace:string;sourceAuthority:string;readSubject:CurrentSubjectDisclosureReader;
 }
@@ -88,7 +93,7 @@ function authorityContext(options:AuthorityOptions){
       current.audience==="public"&&current.uri===identity.uri&&current.cid===identity.cid;
   }
   const fields=(identity:Identity)=>[identity.digest+":1",identity.digest+":2"] as const;
-  async function receipts(redis:Pick<Redis,"hmget">,identity:Identity){
+  async function receipts(redis:ReceiptReader,identity:Identity){
     const rows=await redis.hmget(key,...fields(identity));
     if(!Array.isArray(rows)||rows.length!==2||rows.some(row=>row!==null&&typeof row!=="string"))refuse();
     const [first,second]=rows;
@@ -107,7 +112,7 @@ const samePair=(a:ReceiptPair,b:ReceiptPair)=>a.first===b.first&&a.second===b.se
  * independent receipt namespace's HMGET permission. No label store or
  * decision writer is needed by public query/subscription processes.
  */
-export function createRedisLabelDisclosureReader(options:AuthorityOptions&{redis:Pick<Redis,"hmget">}):PublicLabelEvidenceReader{
+export function createRedisLabelDisclosureReader(options:AuthorityOptions&{redis:ReceiptReader}):PublicLabelEvidenceReader{
   const {receipts,sourceCurrent}=authorityContext(options),redis=options.redis;
   return async(input,signal)=>{
     try{
@@ -132,7 +137,7 @@ export function createRedisLabelDisclosureReader(options:AuthorityOptions&{redis
  * "committed-current" confirms the receipt, not ongoing source visibility;
  * every disclosure uses the separate reader and fresh origin evidence.
  */
-export function createRedisLabelDisclosureWriter(options:AuthorityOptions&{redis:Pick<Redis,"hmget"|"eval">}){
+export function createRedisLabelDisclosureWriter(options:AuthorityOptions&{redis:ReceiptWriter}){
   const {key,authority,fields,receipts,sourceCurrent}=authorityContext(options),redis=options.redis;
   async function applyDecision(input:DisclosureDecision,signal:AbortSignal):Promise<"committed-current"|"conflict"|"reconciliation-required">{
     signal.throwIfAborted();
