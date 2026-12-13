@@ -2,6 +2,8 @@ import { createHash, createPrivateKey, generateKeyPairSync, sign } from "node:cr
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import Fastify from "fastify";
+import { signJsonLd } from "@fedify/fedify";
+import { getDocumentLoader } from "@fedify/vocab-runtime";
 
 const HOST = process.env["MOCK_ACTIVITYPODS_HOST"] || "0.0.0.0";
 const PORT = Number.parseInt(process.env["MOCK_ACTIVITYPODS_PORT"] || "8793", 10);
@@ -99,6 +101,45 @@ async function main(): Promise<void> {
 
     const results = body.requests.map((item) => signOne(item as SigningRequestItem, keyPair.privateKeyPem));
     reply.send({ results });
+  });
+
+  // Stand-in for ActivityPods' relay signing (POST /api/internal/signatures/ld):
+  // signs a local actor's public activity with an RsaSignature2017 LD signature.
+  const ldPrivateKey = await crypto.subtle.importKey(
+    "pkcs8",
+    createPrivateKey(keyPair.privateKeyPem).export({ type: "pkcs8", format: "der" }),
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    true, // Fedify's signJsonLd reads the key's algorithm details by exporting it.
+    ["sign"],
+  );
+  const contextLoader = getDocumentLoader();
+  app.post("/api/internal/signatures/ld", async (request, reply) => {
+    if (!authenticate(request.headers.authorization)) {
+      reply.status(401).send({ error: "Unauthorized" });
+      return;
+    }
+    const body = (request.body ?? {}) as { actorUri?: unknown; activity?: unknown };
+    const activity = body.activity as Record<string, unknown> | undefined;
+    const refuse = (code: string, message: string) =>
+      reply.send({ ok: false, error: { code, message, retryable: false } });
+    if (typeof body.actorUri !== "string" || !isLocalActor(body.actorUri)) {
+      return refuse("ACTOR_NOT_LOCAL", "actorUri is not a local actor");
+    }
+    if (!activity || typeof activity !== "object" || Array.isArray(activity)) {
+      return refuse("INVALID_REQUEST", "activity must be an object");
+    }
+    if (activity["actor"] !== body.actorUri) return refuse("ACTOR_MISMATCH", "activity actor does not match");
+    if (!["Create", "Update", "Delete", "Announce"].includes(String(activity["type"]))) {
+      return refuse("NOT_SIGNABLE", "only Create, Update, Delete and Announce are signed");
+    }
+    if (activity["signature"] !== undefined) return refuse("NOT_SIGNABLE", "activity is already signed");
+    try {
+      const signed = await signJsonLd(activity, ldPrivateKey, new URL(`${body.actorUri}#main-key`), { contextLoader });
+      return reply.send({ ok: true, activity: signed });
+    } catch (error) {
+      // Like ActivityPods, an activity that can't be canonicalized is sent unsigned rather than failing delivery.
+      return refuse("SIGNING_FAILED", error instanceof Error ? error.message : String(error));
+    }
   });
 
   const receipts: Array<Record<string, unknown>> = [];

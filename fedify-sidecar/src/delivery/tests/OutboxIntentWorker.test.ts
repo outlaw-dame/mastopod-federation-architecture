@@ -487,7 +487,14 @@ describe("OutboxIntentWorker relay publishing", () => {
   it.each([
     ["unlisted", { isPublicActivity: true, isPublicIndexable: true, visibility: "unlisted" }],
     ["followers-only", { isPublicActivity: false, isPublicIndexable: false, visibility: "followers" }],
-    ["public but not discoverable", { isPublicActivity: true, isPublicIndexable: false, visibility: "public" }],
+    ["public but not indexable", { isPublicActivity: true, isPublicIndexable: false, visibility: "public" }],
+    ["public with no indexable consent", { isPublicActivity: true, visibility: "public" }],
+    ["public from a discoverable: false author", {
+      isPublicActivity: true,
+      isPublicIndexable: true,
+      visibility: "public",
+      searchConsent: { actorDiscoverable: false },
+    }],
   ] as const)("does not relay a %s post", async (_label, meta) => {
     const queue = makeQueue();
     const relayTargetProvider = provider();

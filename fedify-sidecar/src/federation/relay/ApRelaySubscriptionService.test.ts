@@ -7,6 +7,8 @@ vi.mock("../../utils/logger.js", () => {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ApRelaySubscriptionService,
+  DEFAULT_FEED_RELAY_ACTOR_URLS,
+  DEFAULT_PUBLISHING_RELAY_ACTOR_URLS,
   DEFAULT_RELAY_ACTOR_URLS,
   parseLitePubRelayActorUrls,
   parseRelayActorUrls,
@@ -353,12 +355,26 @@ describe("relays dropped from the configuration", () => {
 
 describe("DEFAULT_RELAY_ACTOR_URLS", () => {
   it("lists 40 distinct lowercase relay.fedi.buzz instance feeds that pass validation", () => {
-    expect(DEFAULT_RELAY_ACTOR_URLS).toHaveLength(40);
-    expect(new Set(DEFAULT_RELAY_ACTOR_URLS).size).toBe(40);
-    for (const url of DEFAULT_RELAY_ACTOR_URLS) {
+    expect(DEFAULT_FEED_RELAY_ACTOR_URLS).toHaveLength(40);
+    expect(new Set(DEFAULT_FEED_RELAY_ACTOR_URLS).size).toBe(40);
+    for (const url of DEFAULT_FEED_RELAY_ACTOR_URLS) {
       expect(url).toBe(url.toLowerCase());
       expect(url.startsWith("https://relay.fedi.buzz/instance/")).toBe(true);
       expect(validateRelayActorUrl(url)?.href).toBe(url);
+      expect(isFollowOnlyRelay(url)).toBe(true);
     }
+  });
+
+  it("adds relay.toot.io as a relay that passes our posts on", () => {
+    expect(DEFAULT_PUBLISHING_RELAY_ACTOR_URLS).toEqual(["https://relay.toot.io/actor"]);
+    for (const url of DEFAULT_PUBLISHING_RELAY_ACTOR_URLS) {
+      expect(validateRelayActorUrl(url)?.href).toBe(url);
+      expect(isFollowOnlyRelay(url)).toBe(false);
+    }
+    expect(DEFAULT_RELAY_ACTOR_URLS).toEqual([
+      ...DEFAULT_FEED_RELAY_ACTOR_URLS,
+      ...DEFAULT_PUBLISHING_RELAY_ACTOR_URLS,
+    ]);
+    expect(new Set(DEFAULT_RELAY_ACTOR_URLS).size).toBe(41);
   });
 });

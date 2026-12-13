@@ -23,6 +23,11 @@ export interface PublicSearchConsentSignal {
   actorSearchableBy: string[];
   actorIndexable: boolean | null;
   actorIndexableExplicit: boolean;
+  /**
+   * The author's toot:discoverable, when ActivityPods' delivery handoff
+   * supplies it. false keeps the author's posts off relays.
+   */
+  actorDiscoverable?: boolean | null;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {

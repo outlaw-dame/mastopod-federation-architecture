@@ -11,6 +11,8 @@
 import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import Redis from "ioredis";
+import { verifyJsonLd } from "@fedify/fedify";
+import { getDocumentLoader } from "@fedify/vocab-runtime";
 import { Kafka, logLevel } from "kafkajs";
 import { ensureRedpandaCompressionCodec } from "../../src/streams/kafka-compression.js";
 
@@ -253,6 +255,44 @@ try {
     actor: peerGotOurs.value?.body?.actor ?? null,
   };
   assertions["peer received our local post through the relay"] = peerGotOurs.value !== null;
+  // The post must reach the peer through the relay still carrying the author's
+  // RsaSignature2017, and that signature must verify with Fedify's
+  // Mastodon-compatible verifier against the author's public key.
+  const relayedBody = peerGotOurs.value?.body as Record<string, any> | undefined;
+  const ldSignature = relayedBody?.["signature"] as Record<string, unknown> | undefined;
+  const aliceUri = `${sidecarOrigin}/users/alice`;
+  let ldVerified: boolean | string = false;
+  if (relayedBody && ldSignature) {
+    try {
+      const { body: aliceDoc } = await json(`${authorityUrl}/api/internal/actors/alice`, {
+        headers: { authorization: `Bearer ${authorityToken}` },
+      });
+      const actorDoc = {
+        "@context": ["https://www.w3.org/ns/activitystreams", "https://w3id.org/security/v1"],
+        id: aliceUri,
+        type: "Person",
+        inbox: `${aliceUri}/inbox`,
+        publicKey: { id: `${aliceUri}#main-key`, owner: aliceUri, publicKeyPem: aliceDoc.publicKeyPem },
+      };
+      const documentLoader = async (url: string) => {
+        if (url === aliceUri || url.startsWith(`${aliceUri}#`)) {
+          return { contextUrl: null, documentUrl: url, document: actorDoc };
+        }
+        throw new Error(`unexpected key fetch: ${url}`);
+      };
+      ldVerified = await verifyJsonLd(relayedBody, { documentLoader, contextLoader: getDocumentLoader() });
+    } catch (error) {
+      ldVerified = error instanceof Error ? error.message : String(error);
+    }
+  }
+  steps["relayedLdSignature"] = {
+    type: ldSignature?.["type"] ?? null,
+    creator: ldSignature?.["creator"] ?? null,
+    verified: ldVerified,
+  };
+  assertions["relayed post carries the author's RsaSignature2017"] =
+    ldSignature?.["type"] === "RsaSignature2017" && ldSignature?.["creator"] === `${aliceUri}#main-key`;
+  assertions["relayed post's LD signature verifies with Fedify"] = ldVerified === true;
   const localIndexed = await waitFor("localIndexed", async () => ((await searchCount(outboundMarker)) > 0 ? true : null));
   assertions["local post searchable in OpenSearch"] = localIndexed.value !== null;
 

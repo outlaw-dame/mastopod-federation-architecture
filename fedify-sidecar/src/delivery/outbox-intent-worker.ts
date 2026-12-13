@@ -500,7 +500,11 @@ export class OutboxIntentWorker {
       intent.meta?.visibility === "public" ||
       (intent.meta?.visibility === undefined && intent.meta?.isPublicActivity === true);
     if (!isPublic) return none;
-    if (intent.meta?.isPublicIndexable === false) return none;
+    // Relays put a post in front of servers its author never addressed, so it
+    // takes the author's explicit public discovery consent: indexable (or a
+    // public searchableBy) and not discoverable: false. Unknown consent stays off.
+    if (intent.meta?.isPublicIndexable !== true) return none;
+    if (intent.meta?.searchConsent?.actorDiscoverable === false) return none;
     if (provider.isLocalRelayActor?.(intent.actorUri)) return none;
 
     let relayTargets: Awaited<ReturnType<RelayTargetProvider["getAcceptedRelayTargets"]>>;
