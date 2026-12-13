@@ -129,7 +129,7 @@ export class OpenSearchBootstrapService {
           mappings: mapping.mappings,
         },
       });
-      if (created.body?.acknowledged !== true) {
+      if (created.body?.['acknowledged'] !== true) {
         throw new Error('[OpenSearchBootstrap] Index creation not acknowledged');
       }
       logger.info('[OpenSearchBootstrap] Index created', { index: indexName });
@@ -152,7 +152,7 @@ export class OpenSearchBootstrapService {
         },
       },
     });
-    if (updated.body?.acknowledged !== true) {
+    if (updated.body?.['acknowledged'] !== true) {
       throw new Error('[OpenSearchBootstrap] Pipeline setting not acknowledged');
     }
     logger.info('[OpenSearchBootstrap] Cleared legacy default ingest pipeline', {
@@ -172,7 +172,7 @@ export class OpenSearchBootstrapService {
       index: indexName,
       body: { properties },
     });
-    if (updated.body?.acknowledged !== true) {
+    if (updated.body?.['acknowledged'] !== true) {
       throw new Error('[OpenSearchBootstrap] Required mapping not acknowledged');
     }
     logger.debug('[OpenSearchBootstrap] Required mappings updated', { indexName });
