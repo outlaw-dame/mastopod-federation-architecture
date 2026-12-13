@@ -1,0 +1,62 @@
+name: Durable AT profile search consent
+on:
+  pull_request:
+    paths:
+      - 'fedify-sidecar/src/search/service/PostgresAtProfileConsentFence.ts'
+      - 'fedify-sidecar/src/search/tests/PostgresAtProfileConsentFence.integration.test.ts'
+      - 'fedify-sidecar/sql/search-consent-at-profile-v1.sql'
+      - '.github/workflows/search-consent-postgres.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  restricted-consent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: consent_fixture_admin
+          POSTGRES_PASSWORD: disposable_admin
+          POSTGRES_DB: consent_fixture
+        ports:
+          - 5551:5432
+        options: >-
+          --health-cmd "pg_isready -U consent_fixture_admin -d consent_fixture"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      PAPEL_CONSENT_PG_PROOF: confirmed
+      PAPEL_CONSENT_OBSERVER_TEST_URL: postgres://consent_observer:disposable_observer@127.0.0.1:5551/consent_fixture
+      PAPEL_CONSENT_READER_TEST_URL: postgres://consent_reader:disposable_reader@127.0.0.1:5551/consent_fixture
+      PAPEL_CONSENT_PURGER_TEST_URL: postgres://consent_purger:disposable_purger@127.0.0.1:5551/consent_fixture
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.0'
+      - run: npm ci --prefix fedify-sidecar --ignore-scripts --no-audit --no-fund
+      - name: Apply isolated candidate schema and restricted fixture roles
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker exec -i "$PG_CONTAINER" psql -U consent_fixture_admin -d consent_fixture -v ON_ERROR_STOP=1 < fedify-sidecar/sql/search-consent-at-profile-v1.sql
+          docker exec "$PG_CONTAINER" psql -U consent_fixture_admin -d consent_fixture -v ON_ERROR_STOP=1 -c "CREATE ROLE consent_observer LOGIN PASSWORD 'disposable_observer'; GRANT papel_search_consent_observer TO consent_observer; CREATE ROLE consent_reader LOGIN PASSWORD 'disposable_reader'; GRANT papel_search_consent_reader TO consent_reader; CREATE ROLE consent_purger LOGIN PASSWORD 'disposable_purger'; GRANT papel_search_consent_purger TO consent_purger;"
+      - name: Verify durable monotonic decisions and exact receipt fence
+        working-directory: fedify-sidecar
+        run: npx vitest run src/search/tests/PostgresAtProfileConsentFence.integration.test.ts
+      - name: Restart isolated PostgreSQL
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker restart "$PG_CONTAINER"
+          for attempt in $(seq 1 30); do
+            if docker exec "$PG_CONTAINER" pg_isready -U consent_fixture_admin -d consent_fixture; then exit 0; fi
+            sleep 1
+          done
+          exit 1
+      - name: Verify persisted withdrawal after restart
+        working-directory: fedify-sidecar
+        env:
+          PAPEL_CONSENT_PG_RESTART: confirmed
+        run: npx vitest run src/search/tests/PostgresAtProfileConsentFence.integration.test.ts
