@@ -1,8 +1,10 @@
 /**
  * OpenSearch client implementations for the canonical public read projection.
  *
- * OS3 deliberately relies on the index refresh interval rather than forcing a
- * refresh on every mutation. OS4b adds bounded `_mget` + `_bulk` capabilities
+ * Ordinary writes and single-document deletions rely on the index refresh
+ * interval. Exceptional author/publication lifecycle purges require a
+ * searchable snapshot and complete deletion receipt. OS4b adds bounded
+ * `_mget` + `_bulk` capabilities
  * used only by the conservative fresh-document batch path.
  */
 
@@ -95,17 +97,38 @@ export class DefaultOpenSearchClient implements IOpenSearchClient {
       author.handle ? { term: { 'author.handle': author.handle } } : null,
     ].filter(Boolean);
     if (should.length === 0) return;
-    await this.client.deleteByQuery({
-      index: this.indexName,
-      body: { query: { bool: { should, minimum_should_match: 1 } } },
-    });
+    await this.deleteLifecycleProjection({ bool: { should, minimum_should_match: 1 } });
   }
 
   async deleteByPublication(publicationUri: string): Promise<void> {
-    await this.client.deleteByQuery({
+    await this.deleteLifecycleProjection({ term: { publicationUri } });
+  }
+
+  /** Exceptional consent/lifecycle purge, not the normal mutation path.
+   * Refresh the searchable snapshot before the query, then require a
+   * synchronous, complete deletion acknowledgement and refreshed results.
+   * This is not a revision fence against a concurrent/replayed upsert. */
+  private async deleteLifecycleProjection(query: Record<string, unknown>): Promise<void> {
+    const refreshed = await this.client.indices.refresh({ index: this.indexName });
+    const shards = refreshed.body?._shards;
+    if (!shards || shards.failed !== 0 ||
+        !Number.isSafeInteger(shards.successful) || shards.successful < 1) {
+      throw new Error('OpenSearch lifecycle pre-refresh incomplete');
+    }
+    const response = await this.client.deleteByQuery({
       index: this.indexName,
-      body: { query: { term: { publicationUri } } },
+      conflicts: 'abort',
+      wait_for_completion: true,
+      refresh: true,
+      body: { query },
     });
+    const body = response.body;
+    if (!body || body.timed_out !== false || body.version_conflicts !== 0 ||
+        !Array.isArray(body.failures) || body.failures.length !== 0 ||
+        !Number.isSafeInteger(body.total) || body.total < 0 ||
+        !Number.isSafeInteger(body.deleted) || body.deleted !== body.total) {
+      throw new Error('OpenSearch lifecycle deletion incomplete');
+    }
   }
 
   async initializeIndex(): Promise<void> {

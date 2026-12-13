@@ -46,6 +46,7 @@ try {
   await assertFreshLexicalMapping();
   await exerciseRepositoryWriterAndClients();
   await exerciseLexicalSearchBoundary();
+  await exerciseLifecycleDeletionReceipt();
   await assertLegacyPipelineMigration();
 
   console.log(JSON.stringify({
@@ -53,6 +54,7 @@ try {
     realContentWriter: 'passed',
     lexicalQuery: 'passed',
     lexicalBoundaryWithFixtureEligibility: 'passed',
+    lifecycleDeletionReceipt: 'passed',
     contentCrud: 'passed',
     authorCrud: 'passed',
     scriptedUpdate: 'passed',
@@ -250,6 +252,36 @@ async function exerciseLexicalSearchBoundary(): Promise<void> {
         stableDocId: id, reason: 'moderation', deleteMode: 'hard', deletedAt: new Date().toISOString(),
       });
     }
+    await native.indices.refresh({ index: 'public-content-v1' });
+  }
+}
+
+/** Verify a recently indexed document is included in a lifecycle purge
+ * without relying on the periodic refresh interval or an explicit caller refresh. */
+async function exerciseLifecycleDeletionReceipt(): Promise<void> {
+  const now = new Date().toISOString();
+  const ids = ['os3-purge-author', 'os3-purge-publication', 'os3-purge-retained'];
+  try {
+    for (const id of ids) {
+      await contentStore.upsert(id, {
+        stableDocId: id, text: 'papellifecyclepurgesentinel',
+        author: { canonicalId: id === ids[0] ? 'os3-purge-owner' : 'os3-retained-owner' },
+        ...(id === ids[1] ? { publicationUri: 'at://did:plc:example/site.standard.publication/one' } : {}),
+        createdAt: now, indexedAt: now, isDeleted: false,
+      });
+    }
+    await contentStore.deleteByAuthor({ canonicalId: 'os3-purge-owner' });
+    await contentStore.deleteByPublication('at://did:plc:example/site.standard.publication/one');
+    // Repeat an already completed purge; a valid zero-match receipt is success.
+    await contentStore.deleteByAuthor({ canonicalId: 'os3-purge-owner' });
+    const visible = await native.search({
+      index: 'public-content-v1',
+      body: { size: 10, query: { match: { text: 'papellifecyclepurgesentinel' } }, _source: false },
+    });
+    const found = visible.body.hits.hits.map((hit: any) => String(hit._id));
+    assert(found.length === 1 && found[0] === ids[2], 'lifecycle purge did not remove only its qualified scope');
+  } finally {
+    for (const id of ids) await contentStore.delete(id);
     await native.indices.refresh({ index: 'public-content-v1' });
   }
 }
