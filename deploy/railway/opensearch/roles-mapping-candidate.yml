@@ -1,0 +1,9 @@
+_meta:
+  type: "rolesmapping"
+  config_version: 2
+papel_search_reader:
+  users: ["papel-reader"]
+papel_search_writer:
+  users: ["papel-writer"]
+papel_search_bootstrap:
+  users: ["papel-bootstrap"]
