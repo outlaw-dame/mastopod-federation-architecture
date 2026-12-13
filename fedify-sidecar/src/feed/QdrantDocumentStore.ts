@@ -95,6 +95,9 @@ export class QdrantDocumentStore implements SearchDocumentStore {
     for (const canonicalUri of input.canonicalUris) {
       should.push({ key: "canonicalContentId", match: { value: canonicalUri } });
     }
+    for (const atUri of input.atUris ?? []) {
+      should.push({ key: "at.uri", match: { value: atUri } });
+    }
     for (const apObjectId of input.activityPubObjectIds) {
       should.push({ key: "ap.objectUri", match: { value: apObjectId } });
     }

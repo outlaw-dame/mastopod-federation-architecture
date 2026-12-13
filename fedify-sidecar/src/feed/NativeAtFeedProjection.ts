@@ -1,7 +1,7 @@
 import {createCipheriv,createDecipheriv,randomBytes} from "node:crypto";
 import {CID} from "multiformats/cid";
 import {isValidDid} from "../at-adapter/identity/HandleResolutionReader.js";
-import {isValidRkey} from "../at-adapter/blocks/AtBlockListUris.js";
+import {isNativeAtRecordUri, isNativeAtPostUri} from "./NativeFeedReferences.js";
 import type {FeedRegistry} from "./FeedRegistry.js";
 import type {DefaultPodFeedService} from "./PodFeedService.js";
 
@@ -32,11 +32,6 @@ const unavailable=()=>new NativeFeedError("ServiceUnavailable",503);
 const unknown=()=>new NativeFeedError("UnknownFeed",404);
 const TOKEN=/^[a-zA-Z0-9:._-]{1,200}$/u;
 const CURSOR=/^[A-Za-z0-9_-]{1,2048}$/u;
-function recordUri(value:unknown,collection:string):value is string{
-  if(typeof value!=="string"||value.length>2048||!value.startsWith("at://"))return false;
-  const parts=value.slice(5).split("/");
-  return parts.length===3&&isValidDid(parts[0]!)&&parts[1]===collection&&isValidRkey(parts[2]);
-}
 function canonicalCid(value:unknown){
   if(typeof value!=="string"||value.length>256)return false;
   try{return CID.parse(value).toString()===value;}catch{return false;}
@@ -96,7 +91,7 @@ export function createNativeAtFeedProjection(options:NativeFeedDependencies){
   async function project(input:{feed:string;limit?:number;cursor?:string},signal:AbortSignal){
     if(!input||typeof input!=="object"||Array.isArray(input))throw invalid();
     const {feed,cursor}=input,limit=input.limit===undefined?50:input.limit;
-    if(!recordUri(feed,"app.bsky.feed.generator")||!Number.isSafeInteger(limit)||limit<1||limit>100||
+    if(!isNativeAtRecordUri(feed,"app.bsky.feed.generator")||!Number.isSafeInteger(limit)||limit<1||limit>100||
       (cursor!==undefined&&(typeof cursor!=="string"||!CURSOR.test(cursor)))||
       Object.keys(input).some(k=>!["feed","limit","cursor"].includes(k)))throw invalid();
     if(signal.aborted||pending>=max)throw unavailable();
@@ -119,8 +114,11 @@ export function createNativeAtFeedProjection(options:NativeFeedDependencies){
       if(!Array.isArray(page.items)||page.items.length>limit||
         (page.cursor!==undefined&&(typeof page.cursor!=="string"||!page.cursor.length||page.cursor.length>512||page.cursor===inner)))
         throw unavailable();
-      const uris=[...new Set(page.items.flatMap(item=>
-        recordUri(item.canonicalUri,"app.bsky.feed.post")?[item.canonicalUri]:[]))];
+      const uris=[...new Set(page.items.flatMap(item=>{
+        const uri=item.atUri??item.canonicalUri;
+        if(item.atUri&&isNativeAtPostUri(item.canonicalUri)&&item.atUri!==item.canonicalUri)throw unavailable();
+        return isNativeAtPostUri(uri)?[uri]:[];
+      }))];
       const next=page.cursor;
       const evidence=uris.length?await readPosts(Object.freeze(uris.slice()),combined):[];
       combined.throwIfAborted();

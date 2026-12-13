@@ -3,6 +3,7 @@ import type { PublicContentDocument } from "../search/models/PublicContentDocume
 export interface SearchDocumentLookupInput {
   stableIds: Set<string>;
   canonicalUris: Set<string>;
+  atUris?: Set<string>;
   activityPubObjectIds: Set<string>;
 }
 

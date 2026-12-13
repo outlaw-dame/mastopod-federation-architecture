@@ -44,7 +44,7 @@ function isRetryableError(error: unknown): boolean {
 }
 
 function itemKey(item: HydrationItemInput): string {
-  return item.stableId ?? item.canonicalUri ?? item.activityPubObjectId ?? JSON.stringify(item);
+  return item.stableId ?? item.canonicalUri ?? item.atUri ?? item.activityPubObjectId ?? JSON.stringify(item);
 }
 
 export class DefaultPodHydrationService {
