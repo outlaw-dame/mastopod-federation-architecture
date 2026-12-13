@@ -1,4 +1,5 @@
 import type { StreamEnvelope } from "../feed/DurableStreamContracts.js";
+import { isPublicCanonicalObservation } from "../feed/PublicCanonicalObservation.js";
 import type { FepDispatchEvent, FepPrivateRealtimeMessage, FepPublishedTopic } from "./contracts.js";
 import {
   GLOBAL_FEED_TOPIC,
@@ -21,6 +22,11 @@ export class Fep3ab2TopicRouter {
   public constructor(private readonly publisher: FepPublisher) {}
 
   public handleStreamEnvelope(envelope: StreamEnvelope): void {
+    // Public aliases and URI-derived topics must not carry restricted
+    // canonical intents. The internal canonical log and principal-bound
+    // private delivery remain separate and unchanged.
+    if ((envelope.stream === "canonical" || envelope.stream === "unified") &&
+        !isPublicCanonicalObservation(envelope)) return;
     const eventName = envelope.schema.startsWith("canonical.") ? "canonical" : "activitypub";
     const basePayload = {
       stream: envelope.stream,
