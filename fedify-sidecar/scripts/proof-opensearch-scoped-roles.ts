@@ -1,19 +1,25 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { openSearchClientOptions, readOpenSearchTransportConfig } from '../src/search/service/OpenSearchTransport.js';
 import { Client } from '@opensearch-project/opensearch';
 import { OpenSearchBootstrapService } from '../src/search/service/OpenSearchBootstrapService.js';
 import { DefaultOpenSearchClient, DefaultOpenSearchAuthorClient } from '../src/search/writer/OpenSearchClient.js';
 
 if(process.env.CI!=='true'||process.env.PAPEL_ROLE_PROOF!=='confirmed')throw Error('Disposable CI role proof only');
 const url='https://127.0.0.1:19206';
-const make=(role:string)=> {
-  const password=process.env['FIXTURE_'+role.toUpperCase()+'_PASSWORD'];
-  assert(password,'Missing disposable role secret');
-  return new Client({node:url,auth:{username:'papel-'+role,password},ssl:{rejectUnauthorized:true},maxRetries:0,requestTimeout:30000});
+const caPath=process.env['NODE_EXTRA_CA_CERTS'];
+assert(caPath,'Missing disposable CA path');
+const env:NodeJS.ProcessEnv={
+  OPENSEARCH_URL:url,OPENSEARCH_REQUIRE_TLS:'true',OPENSEARCH_SSL_VERIFY:'true',
+  OPENSEARCH_CA_PEM:readFileSync(caPath,'utf8'),
+  OPENSEARCH_USERNAME:'papel-writer',OPENSEARCH_PASSWORD:process.env['FIXTURE_WRITER_PASSWORD'],
+  OPENSEARCH_READER_USERNAME:'papel-reader',OPENSEARCH_READER_PASSWORD:process.env['FIXTURE_READER_PASSWORD'],
+  OPENSEARCH_BOOTSTRAP_USERNAME:'papel-bootstrap',OPENSEARCH_BOOTSTRAP_PASSWORD:process.env['FIXTURE_BOOTSTRAP_PASSWORD'],
 };
+const make=(role:'reader'|'writer'|'bootstrap')=>new Client({...openSearchClientOptions(readOpenSearchTransportConfig(role,env)),maxRetries:0,requestTimeout:30000});
 const reader=make('reader'),writer=make('writer'),bootstrapClient=make('bootstrap');
 const bootstrap=new OpenSearchBootstrapService({
-  opensearchUrl:url,opensearchUsername:'papel-bootstrap',opensearchPassword:process.env.FIXTURE_BOOTSTRAP_PASSWORD,
-  opensearchSslVerify:true,freshIndexCodec:'zstd',maxRetries:5,baseRetryDelayMs:250,maxRetryDelayMs:2000,bootstrapTimeoutMs:60000
+  ...readOpenSearchTransportConfig('bootstrap',env),freshIndexCodec:'zstd',maxRetries:5,baseRetryDelayMs:250,maxRetryDelayMs:2000,bootstrapTimeoutMs:60000
 });
 const content=new DefaultOpenSearchClient(writer),authors=new DefaultOpenSearchAuthorClient(writer);
 const index='public-content-v1',authorIndex='public-author-v1';
@@ -51,5 +57,5 @@ try {
   await denied(()=>bootstrapClient.indices.delete({index}));
   await denied(()=>reader.search({index:'papel-unrelated-fixture',body:{query:{match_all:{}}}}));
   assert.equal((await q()).body.hits.hits.length,2);
-  console.log(JSON.stringify({proof:'papel-opensearch-scoped-roles',verifiedTls:true,bootstrap:true,writerBulkAndLifecycle:true,reader:true,roleSeparation:true}));
+  console.log(JSON.stringify({proof:'papel-opensearch-scoped-roles',verifiedTls:true,bootstrap:true,writerBulkAndLifecycle:true,reader:true,roleSeparation:true,combinedTransportPolicy:true}));
 }finally{await Promise.all([reader.close(),writer.close(),bootstrapClient.close(),bootstrap.close()]);}
