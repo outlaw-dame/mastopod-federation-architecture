@@ -141,6 +141,7 @@ npm exec -- vitest run \
   src/interop/ap/FixtureBoundaryRunner.test.ts \
   src/interop/ap/FixtureCorpus.test.ts \
   src/search/tests/PublicContentMapping.test.ts \
+  src/utils/tests/searchConsent.test.ts \
   src/search/tests/BridgedCopies.test.ts \
   src/protocol-bridge/tests/BridgedTargets.test.ts
 
