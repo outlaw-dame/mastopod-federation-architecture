@@ -13,7 +13,7 @@ import { HttpAtIdentityResolver } from '../../at-adapter/ingress/HttpAtIdentityR
 import { parsePublicHttpUrl, safeGet } from '../../utils/safeHttp.js';
 import { Client as OpenSearchNativeClient } from '@opensearch-project/opensearch';
 import { logger } from '../../utils/logger.js';
-import { resolveSearchBackend } from '../../config/v6-config.js';
+import { resolveSearchBackend, type SearchBackend } from '../../config/v6-config.js';
 import { ApSearchProjector } from '../projectors/ApSearchProjector.js';
 import {
   AtSearchProjector,
@@ -23,7 +23,6 @@ import {
 import { PublicContentBatchError, PublicContentIndexWriter } from '../writer/PublicContentIndexWriter.js';
 import { PublicAuthorIndexWriter } from '../writer/PublicAuthorIndexWriter.js';
 import { DefaultOpenSearchClient, DefaultOpenSearchAuthorClient } from '../writer/OpenSearchClient.js';
-import { DefaultQdrantContentClient, NoopPublicAuthorStore } from '../writer/QdrantClient.js';
 import { DefaultSearchDedupService } from '../aliases/SearchDedupService.js';
 import { HttpBridgedOriginLocator } from '../aliases/BridgedOriginLocator.js';
 import { BridgedOriginPuller } from '../aliases/BridgedOriginPull.js';
@@ -74,7 +73,7 @@ export interface SearchIndexerServiceConfig {
   opensearchUsername?: string;
   opensearchPassword?: string;
   opensearchSslVerify: boolean;
-  searchBackend: 'opensearch' | 'qdrant' | 'dual';
+  searchBackend: SearchBackend;
   qdrantUrl: string;
   qdrantApiKey?: string;
   qdrantCollectionName: string;
@@ -135,8 +134,8 @@ export class SearchIndexerService {
   private readonly identityResolver: IdentityAliasResolver;
   private readonly writer: PublicContentIndexWriter;
   private readonly authorWriter: PublicAuthorIndexWriter;
-  private readonly contentStore: DefaultOpenSearchClient | DefaultQdrantContentClient;
-  private readonly authorStore: DefaultOpenSearchAuthorClient | NoopPublicAuthorStore;
+  private readonly contentStore: DefaultOpenSearchClient;
+  private readonly authorStore: DefaultOpenSearchAuthorClient;
   /**
    * Completion markers are scoped per source topic. The outbox intent worker
    * publishes a public lifecycle Delete to both the firehose and the tombstone
@@ -153,6 +152,8 @@ export class SearchIndexerService {
   private backpressureActive = false;
 
   constructor(config: SearchIndexerServiceConfig, identityResolver?: IdentityAliasResolver) {
+    // Validate programmatic callers as well as the environment entry point.
+    if (config.searchBackend !== 'opensearch') throw new Error('Search indexer requires the OpenSearch runtime');
     this.config = config;
     this.identityResolver = identityResolver ?? new PassThroughIdentityAliasResolver();
     ensureRedpandaCompressionCodec();
@@ -160,33 +161,13 @@ export class SearchIndexerService {
     this.consumer = this.kafka.consumer({ groupId: config.groupId });
     this.producer = this.kafka.producer();
 
-    const enableOpenSearch = config.searchBackend === 'opensearch' || config.searchBackend === 'dual';
-    const enableQdrant = config.searchBackend === 'qdrant' || config.searchBackend === 'dual';
-    let openSearchClient: DefaultOpenSearchClient | undefined;
-    let authorClient: DefaultOpenSearchAuthorClient | undefined;
-
-    if (enableOpenSearch) {
-      const osNative = new OpenSearchNativeClient(
-        config.opensearchUsername
-          ? { node: config.opensearchUrl, auth: { username: config.opensearchUsername, password: config.opensearchPassword ?? '' }, ssl: { rejectUnauthorized: config.opensearchSslVerify } }
-          : { node: config.opensearchUrl, ssl: { rejectUnauthorized: config.opensearchSslVerify } },
-      );
-      openSearchClient = new DefaultOpenSearchClient(osNative);
-      authorClient = new DefaultOpenSearchAuthorClient(osNative);
-    }
-
-    const qdrantClient = enableQdrant
-      ? new DefaultQdrantContentClient({
-          baseUrl: config.qdrantUrl,
-          apiKey: config.qdrantApiKey,
-          collectionName: config.qdrantCollectionName,
-          vectorSize: config.qdrantVectorSize,
-          requestTimeoutMs: config.qdrantRequestTimeoutMs,
-        })
-      : undefined;
-
-    this.contentStore = qdrantClient ?? openSearchClient!;
-    this.authorStore = authorClient ?? new NoopPublicAuthorStore();
+    const osNative = new OpenSearchNativeClient(
+      config.opensearchUsername
+        ? { node: config.opensearchUrl, auth: { username: config.opensearchUsername, password: config.opensearchPassword ?? '' }, ssl: { rejectUnauthorized: config.opensearchSslVerify } }
+        : { node: config.opensearchUrl, ssl: { rejectUnauthorized: config.opensearchSslVerify } },
+    );
+    this.contentStore = new DefaultOpenSearchClient(osNative);
+    this.authorStore = new DefaultOpenSearchAuthorClient(osNative);
 
     const aliasCache: SearchDocAliasCache = config.redis
       ? new RedisSearchDocAliasCache(config.redis)
@@ -265,8 +246,8 @@ export class SearchIndexerService {
   }
 
   async initialize(): Promise<void> {
-    if (this.contentStore instanceof DefaultOpenSearchClient) await this.contentStore.initializeIndex();
-    if (this.authorStore instanceof DefaultOpenSearchAuthorClient) await this.authorStore.initializeIndex();
+    await this.contentStore.initializeIndex();
+    await this.authorStore.initializeIndex();
     logger.info('[SearchIndexerService] Search backend initialized', { backend: this.config.searchBackend });
   }
 
@@ -343,7 +324,6 @@ export class SearchIndexerService {
   }
 
   private canUseContentBatch(topic: string, message: KafkaBatchMessage): boolean {
-    if (!(this.contentStore instanceof DefaultOpenSearchClient)) return false;
     if (this.config.maxBatchSize < 2) return false;
     const isAp = topic === this.config.firehoseTopic;
     const isAt = this.isAtIngressTopic(topic);

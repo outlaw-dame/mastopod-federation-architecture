@@ -81,3 +81,11 @@ OS3 intentionally does not select:
 - embedding model or semantic-ranking policy.
 
 Those are measured in subsequent OpenSearch phases after the 3.8 lexical runtime is proven stable.
+
+## Runtime ownership follow-up
+
+The historical `dual` selector was not mirroring: it wrote content to Qdrant, wrote authors to OpenSearch, and read feed candidates and hydration from Qdrant. `qdrant` also omitted the public-author store. These modes are rejected by the active sidecar; one canonical projection now uses OpenSearch for content, authors, feed candidates and hydration. An unset selector still defaults to OpenSearch, but an explicitly invalid/obsolete selector fails startup. Isolated Qdrant benchmark and adapter code remain available; starting the optional compose service does not activate it as a public runtime.
+
+Do not change an existing deployment from Qdrant/dual to OpenSearch merely by replacing an environment variable. Consumer offsets, shared completion markers and aliases may describe earlier Qdrant writes, and an OpenSearch index may be incomplete or stale. Before cutover, keep public serving disabled; inventory both stores and retained source history; rebuild into a separately qualified OpenSearch generation with independent replay state and current origin consent; verify deletions, aliases, coverage, restart and rollback behavior; then switch the read/write boundary together. Do not expose or restore the old Qdrant store as a fallback. This change does not delete data, alter hosting, or perform that migration.
+
+Future semantic retrieval must justify its own model and quality/cost SLO. A secondary vector index, if selected, is a rebuildable derived projection, never an independent authorization authority or a competing primary content index.

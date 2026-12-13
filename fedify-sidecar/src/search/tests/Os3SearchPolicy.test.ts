@@ -6,28 +6,25 @@ import {
 import { DefaultOpenSearchAuthorClient, DefaultOpenSearchClient } from '../writer/OpenSearchClient.js';
 
 describe('OS3 search runtime policy', () => {
-  it('defaults to OpenSearch and preserves explicit experimental overrides', () => {
+  it('defaults to OpenSearch and rejects obsolete or invalid runtime modes', () => {
     expect(resolveSearchBackend(undefined)).toBe('opensearch');
-    expect(resolveSearchBackend('garbage')).toBe('opensearch');
     expect(resolveSearchBackend('opensearch')).toBe('opensearch');
-    expect(resolveSearchBackend('qdrant')).toBe('qdrant');
-    expect(resolveSearchBackend('dual')).toBe('dual');
+    for (const value of ['garbage', '', 'qdrant', 'dual', ' OpenSearch '])
+      expect(() => resolveSearchBackend(value)).toThrow('Unsupported SEARCH_BACKEND');
   });
 
-  it('normalizes the process environment before the legacy entrypoint parser reads it', () => {
+  it('normalizes only the supported runtime and never silently changes a legacy override', () => {
     const original = process.env['SEARCH_BACKEND'];
     try {
       delete process.env['SEARCH_BACKEND'];
       expect(normalizeSearchBackendEnvironment()).toBe('opensearch');
       expect(process.env['SEARCH_BACKEND']).toBe('opensearch');
 
-      process.env['SEARCH_BACKEND'] = 'invalid';
-      expect(normalizeSearchBackendEnvironment()).toBe('opensearch');
-      expect(process.env['SEARCH_BACKEND']).toBe('opensearch');
-
-      process.env['SEARCH_BACKEND'] = 'qdrant';
-      expect(normalizeSearchBackendEnvironment()).toBe('qdrant');
-      expect(process.env['SEARCH_BACKEND']).toBe('qdrant');
+      for (const value of ['invalid', 'qdrant', 'dual']) {
+        process.env['SEARCH_BACKEND'] = value;
+        expect(() => normalizeSearchBackendEnvironment()).toThrow('Unsupported SEARCH_BACKEND');
+        expect(process.env['SEARCH_BACKEND']).toBe(value);
+      }
     } finally {
       if (original === undefined) delete process.env['SEARCH_BACKEND'];
       else process.env['SEARCH_BACKEND'] = original;

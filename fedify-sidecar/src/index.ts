@@ -39,10 +39,7 @@ import {
   OpenSearchBootstrapService,
   createOpenSearchBootstrapConfig,
 } from "./search/service/OpenSearchBootstrapService.js";
-import {
-  QdrantBootstrapService,
-  createQdrantBootstrapConfig,
-} from "./search/service/QdrantBootstrapService.js";
+import { resolveSearchBackend } from "./config/v6-config.js";
 import {
   resolveTopicGovernanceOptionsFromEnv,
   verifyRedpandaTopics,
@@ -283,16 +280,12 @@ import {
 } from "./at-adapter/jetstream/AtJetstreamService.js";
 import { Client as OpenSearchNativeClient } from "@opensearch-project/opensearch";
 import { DefaultFeedCandidateService } from "./search/queries/FeedCandidateService.js";
-import { QdrantFeedCandidateService } from "./search/queries/QdrantFeedCandidateService.js";
 import { FeedRegistry } from "./feed/FeedRegistry.js";
 import { DefaultPodFeedService } from "./feed/PodFeedService.js";
 import { DefaultPodHydrationService } from "./feed/PodHydrationService.js";
 import { FeedMediaLinker } from "./feed/FeedMediaLinker.js";
 import { OpenSearchFeedProvider } from "./feed/OpenSearchFeedProvider.js";
 import { OpenSearchHydrator } from "./feed/OpenSearchHydrator.js";
-import { QdrantFeedProvider } from "./feed/QdrantFeedProvider.js";
-import { QdrantHydrator } from "./feed/QdrantHydrator.js";
-import { QdrantDocumentStore } from "./feed/QdrantDocumentStore.js";
 import type { FeedDefinition } from "./feed/contracts.js";
 import { registerFeedFastifyRoutes, attachFeedStreamWebSocket } from "./feed/fastify-routes.js";
 import { DurableStreamSubscriptionService, buildCapabilityLookup } from "./feed/DurableStreamSubscriptionService.js";
@@ -528,12 +521,7 @@ const config = {
     process.env["ENABLE_ORIGIN_RECONCILIATION"] !== "false" &&
     process.env["ENABLE_FEDIFY_RUNTIME_INTEGRATION"] === "true",
   enableOpenSearchIndexer: process.env["ENABLE_OPENSEARCH_INDEXER"] !== "false",
-  searchBackend:
-    process.env["SEARCH_BACKEND"] === "opensearch" ||
-    process.env["SEARCH_BACKEND"] === "qdrant" ||
-    process.env["SEARCH_BACKEND"] === "dual"
-      ? process.env["SEARCH_BACKEND"]
-      : "dual",
+  searchBackend: resolveSearchBackend(process.env["SEARCH_BACKEND"]),
   enableXrpcServer: process.env["ENABLE_XRPC_SERVER"] !== "false",
   enableFedifyRuntimeIntegration:
     process.env["ENABLE_FEDIFY_RUNTIME_INTEGRATION"] === "true",
@@ -1580,31 +1568,20 @@ async function main() {
       );
       opensearchIndexer = createSearchIndexerService({
         redis: searchIndexerRedis as any,
-        searchBackend: config.searchBackend as 'opensearch' | 'qdrant' | 'dual',
+        searchBackend: config.searchBackend,
       });
-      if (config.searchBackend === "opensearch" || config.searchBackend === "dual") {
-        startupTasks.push({
-          name: "bootstrap OpenSearch indices and pipelines",
-          start: async () => {
-            const bootstrapConfig = createOpenSearchBootstrapConfig();
-            const bootstrap = new OpenSearchBootstrapService(bootstrapConfig);
-            try {
-              await bootstrap.bootstrap();
-            } finally {
-              await bootstrap.close();
-            }
-          },
-        });
-      }
-      if (config.searchBackend === "qdrant" || config.searchBackend === "dual") {
-        startupTasks.push({
-          name: "bootstrap Qdrant collection and payload indexes",
-          start: async () => {
-            const bootstrap = new QdrantBootstrapService(createQdrantBootstrapConfig());
+      startupTasks.push({
+        name: "bootstrap OpenSearch indices and pipelines",
+        start: async () => {
+          const bootstrapConfig = createOpenSearchBootstrapConfig();
+          const bootstrap = new OpenSearchBootstrapService(bootstrapConfig);
+          try {
             await bootstrap.bootstrap();
-          },
-        });
-      }
+          } finally {
+            await bootstrap.close();
+          }
+        },
+      });
       startupTasks.push({
         name: "start search indexer",
         start: async () => {
@@ -2212,35 +2189,21 @@ async function main() {
       ].filter((line) => line.length > 0).join("\n") + "\n";
     });
 
-    const openSearchReader =
-      config.searchBackend === "opensearch"
-        ? new OpenSearchNativeClient(
-            process.env["OPENSEARCH_USERNAME"]
-              ? {
-                  node: process.env["OPENSEARCH_URL"] ?? "http://localhost:9200",
-                  auth: {
-                    username: process.env["OPENSEARCH_USERNAME"],
-                    password: process.env["OPENSEARCH_PASSWORD"] ?? "",
-                  },
-                  ssl: {
-                    rejectUnauthorized: process.env["OPENSEARCH_SSL_VERIFY"] !== "false",
-                  },
-                }
-              : {
-                  node: process.env["OPENSEARCH_URL"] ?? "http://localhost:9200",
-                  ssl: {
-                    rejectUnauthorized: process.env["OPENSEARCH_SSL_VERIFY"] !== "false",
-                  },
-                },
-          )
-        : null;
-
-    const qdrantReadConfig = {
-      baseUrl: process.env["QDRANT_URL"] ?? "http://localhost:6333",
-      apiKey: process.env["QDRANT_API_KEY"],
-      collectionName: process.env["QDRANT_COLLECTION_NAME"] ?? "public-content-v1",
-      requestTimeoutMs: parseInt(process.env["QDRANT_REQUEST_TIMEOUT_MS"] ?? "5000", 10),
-    };
+    const openSearchReader = new OpenSearchNativeClient(
+      process.env["OPENSEARCH_USERNAME"]
+        ? {
+            node: process.env["OPENSEARCH_URL"] ?? "http://localhost:9200",
+            auth: {
+              username: process.env["OPENSEARCH_USERNAME"],
+              password: process.env["OPENSEARCH_PASSWORD"] ?? "",
+            },
+            ssl: { rejectUnauthorized: process.env["OPENSEARCH_SSL_VERIFY"] !== "false" },
+          }
+        : {
+            node: process.env["OPENSEARCH_URL"] ?? "http://localhost:9200",
+            ssl: { rejectUnauthorized: process.env["OPENSEARCH_SSL_VERIFY"] !== "false" },
+          },
+    );
 
     const feedDefinitions: FeedDefinition[] = [
       {
@@ -2309,16 +2272,10 @@ async function main() {
     ];
 
     const feedRegistry = new FeedRegistry(feedDefinitions);
-    const feedProvider =
-      config.searchBackend === "opensearch"
-        ? new OpenSearchFeedProvider(
-            openSearchReader as any,
-            new DefaultFeedCandidateService(openSearchReader as any),
-          )
-        : new QdrantFeedProvider(
-            qdrantReadConfig,
-            new QdrantFeedCandidateService(new QdrantDocumentStore(qdrantReadConfig)),
-          );
+    const feedProvider = new OpenSearchFeedProvider(
+      openSearchReader as any,
+      new DefaultFeedCandidateService(openSearchReader as any),
+    );
     const feedService = new DefaultPodFeedService(
       feedRegistry,
       new Map([["search.candidates.v1", feedProvider]]),
@@ -2346,9 +2303,7 @@ async function main() {
       new Map([
         [
           "default",
-          config.searchBackend === "opensearch"
-            ? new OpenSearchHydrator(openSearchReader as any, {}, feedMediaLinker)
-            : new QdrantHydrator(qdrantReadConfig, feedMediaLinker),
+          new OpenSearchHydrator(openSearchReader as any, {}, feedMediaLinker),
         ],
       ]),
       {

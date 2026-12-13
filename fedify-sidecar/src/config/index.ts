@@ -4,6 +4,7 @@
  */
 
 import { z } from 'zod';
+import { resolveSearchBackend } from './v6-config.js';
 
 const configSchema = z.object({
   port: z.number().default(3001),
@@ -35,7 +36,7 @@ const configSchema = z.object({
   }),
 
   search: z.object({
-    backend: z.enum(['opensearch', 'qdrant', 'dual']).default('opensearch'),
+    backend: z.literal('opensearch').default('opensearch'),
     qdrantUrl: z.string().url().default('http://localhost:6333'),
     qdrantCollectionName: z.string().default('public-content-v1'),
     qdrantVectorSize: z.number().int().positive().default(1024),
@@ -70,11 +71,7 @@ const configSchema = z.object({
 type Config = z.infer<typeof configSchema>;
 
 function loadConfig(): Config {
-  const rawBackend = process.env['SEARCH_BACKEND'];
-  const searchBackend =
-    rawBackend === 'qdrant' || rawBackend === 'dual' || rawBackend === 'opensearch'
-      ? rawBackend
-      : 'opensearch';
+  const searchBackend = resolveSearchBackend(process.env['SEARCH_BACKEND']);
 
   const rawConfig = {
     port: parseInt(process.env['PORT'] ?? '3001', 10),
