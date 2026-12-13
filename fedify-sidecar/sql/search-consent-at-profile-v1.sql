@@ -43,8 +43,18 @@ BEGIN
     ON CONFLICT(did) DO NOTHING;
   SELECT * INTO STRICT s FROM papel_search_consent.at_profile AS t WHERE t.did=p_did FOR UPDATE;
   -- TIDs are fixed-length sortable ASCII. Never order by receipt time.
-  IF p_rev COLLATE "C" < s.revision OR
-    (p_rev=s.revision AND (p_decision=s.decision OR s.decision='conflict')) THEN
+  IF p_rev COLLATE "C" < s.revision THEN
+    -- Historical withdrawals remain relevant to projection reconciliation.
+    -- Preserve the latest profile decision, but retain the greatest observed
+    -- withdrawal barrier and require a fresh deletion receipt when it advances.
+    IF p_decision='deny' AND (s.blocked_through IS NULL OR p_rev COLLATE "C" > s.blocked_through) THEN
+      UPDATE papel_search_consent.at_profile AS t SET
+        blocked_through=p_rev, purge_pending=true, generation=s.generation+1
+        WHERE t.did=p_did RETURNING * INTO STRICT s;
+    END IF;
+    RETURN papel_search_consent.state_json(s);
+  END IF;
+  IF p_rev=s.revision AND (p_decision=s.decision OR s.decision='conflict') THEN
     RETURN papel_search_consent.state_json(s);
   END IF;
   next_decision := CASE WHEN p_rev=s.revision THEN 'conflict' ELSE p_decision END;
