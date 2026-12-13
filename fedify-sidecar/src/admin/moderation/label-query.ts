@@ -83,7 +83,8 @@ function response(body:unknown,status=200){
  * remains an offset-based read, not a durable subscribeLabels sequence or
  * a transactional snapshot under concurrent backdated insertions.
  */
-export async function queryNativeLabels(req:Request,store:Pick<ModerationBridgeStore,"listAtLabels">,admit?:PublicLabelAdmission):Promise<Response>{
+export async function queryNativeLabels(req:Request,store:Pick<ModerationBridgeStore,"listAtLabels">,admit?:PublicLabelAdmission,
+  validateCurrent?:()=>Promise<void>):Promise<Response>{
   try{
     const q=parse(req), start=q.anchor?q.offset-1:q.offset;
     const window=Math.min(SCAN_WINDOW+(q.anchor?1:0),MAX_OFFSET-start+1);
@@ -115,6 +116,8 @@ export async function queryNativeLabels(req:Request,store:Pick<ModerationBridgeS
     const more=position<rows.length||page.cursor!==0;
     const offset=start+position;
     if(more&&(!position||offset>MAX_OFFSET))throw new QueryError("OutdatedCursor","Label index scan limit reached");
+    if(validateCurrent)await validateCurrent();
+    req.signal.throwIfAborted();
     return response({labels:output,...(more?{cursor:"v1."+q.scope+"."+offset+"."+sha(rows[position-1])}:{})});
   }catch(error){
     if(error instanceof QueryError)return response({error:error.code,message:error.message},400);
@@ -127,9 +130,9 @@ export async function queryNativeLabels(req:Request,store:Pick<ModerationBridgeS
  * No public namespace authority means the capability is unavailable.
  */
 export async function queryPublicLabels(req:Request,publication?:{
-  store:Pick<ModerationBridgeStore,"listAtLabels">;admission:PublicLabelAdmission
+  store:Pick<ModerationBridgeStore,"listAtLabels">;admission:PublicLabelAdmission;validateCurrent?:()=>Promise<void>
 }):Promise<Response>{
   if(!publication?.store||!publication.admission)
     return response({error:"ServiceUnavailable",message:"Public label publication unavailable"},503);
-  return queryNativeLabels(req,publication.store,publication.admission);
+  return queryNativeLabels(req,publication.store,publication.admission,publication.validateCurrent);
 }

@@ -17,7 +17,7 @@ export interface PublicLabelEvidence {
   audience:"public"|"restricted"|"unknown";
   current:boolean;
 }
-type EvidenceReader=(identity:Readonly<{uri:string;cid?:string;src:string;digest:string}>,signal:AbortSignal)=>Promise<PublicLabelEvidence|null>;
+export type PublicLabelEvidenceReader=(identity:Readonly<{uri:string;cid?:string;src:string;digest:string}>,signal:AbortSignal)=>Promise<PublicLabelEvidence|null>;
 const HEADER=Buffer.from(dagCbor.encode({op:1,t:"#labels"}));
 export function publicLabelIdentity(label:AtLabel){
   const signed={...toCanonicalLabelObject(label),sig:new Uint8Array(decodeCompactLabelSignature(label.sig))};
@@ -30,7 +30,7 @@ export function publicLabelIdentity(label:AtLabel){
  * publication and current eligibility; no production reader is supplied
  * here. No cached allow. Bounded concurrency even if a reader ignores abort.
  */
-export function createPublicLabelAdmission(authority:LabelAuthorityKey,read:EvidenceReader,
+export function createPublicLabelAdmission(authority:LabelAuthorityKey,read:PublicLabelEvidenceReader,
   options:{maxPending?:number;timeoutMs?:number}={}):PublicLabelAdmission{
   const stable=Object.freeze({did:authority.did,key:authority.key});
   const max=options.maxPending??16,ms=options.timeoutMs??1500;
@@ -57,15 +57,22 @@ export function createPublicLabelAdmission(authority:LabelAuthorityKey,read:Evid
     const work=Promise.resolve().then(()=>{combined.throwIfAborted();return read(identity,combined);});
     // Retain the capacity slot until the actual dependency settles.
     void work.then(()=>{pending--;},()=>{pending--;});
+    let stopWait:()=>void=()=>{};
     try{
       const stop=new Promise<null>(resolve=>{
-        timer=setTimeout(()=>{control.abort();resolve(null);},ms);
+        stopWait=()=>resolve(null);
+        combined.addEventListener("abort",stopWait,{once:true});
+        timer=setTimeout(()=>control.abort(),ms);
+        if(combined.aborted)stopWait();
       });
       const evidence=await Promise.race([work,stop]);
       return !combined.aborted&&evidence!==null&&evidence.audience==="public"&&evidence.current===true&&
         evidence.uri===identity.uri&&evidence.cid===identity.cid&&evidence.src===identity.src&&evidence.digest===identity.digest;
     }catch{return false;}
-    finally{if(timer!==undefined)clearTimeout(timer);}
+    finally{
+      if(timer!==undefined)clearTimeout(timer);
+      combined.removeEventListener("abort",stopWait);
+    }
   }
   async function frame(event:Event,signal:AbortSignal){
     try{

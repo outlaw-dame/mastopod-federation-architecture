@@ -13,7 +13,9 @@ import {once} from "node:events";
 import {WebSocket} from "ws";
 import * as dagCbor from "@ipld/dag-cbor";
 import {RedisModerationBridgeStore} from "./store.redis.js";
-import {queryNativeLabels} from "./label-query.js";
+import {queryNativeLabels,queryPublicLabels} from "./label-query.js";
+import {createIsolatedPublicLabelPublication} from "./isolated-public-label-publication.js";
+import {publicLabelIdentity} from "./public-label-admission.js";
 const enabled=process.env["LABEL_QUERY_REDIS_INTEGRATION"]==="1";
 describe.runIf(enabled)("native label query on real Valkey",()=>{
   const prefix="label-query-proof:"+randomUUID();
@@ -388,6 +390,60 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       await redis.del(keys.counter,keys.index,keys.projection,keys.fence,...[1,2,3,4].map(keys.record),p+":label:by-subject:"+uri);
     }
   },10000);
+  it("isolates public publication and fences both query and subscription reads",async()=>{
+    const privatePrefix=prefix+":isolated",publicPrefix=privatePrefix+":public-labels:v1";
+    const privateStore=new RedisModerationBridgeStore(redis,{prefix:privatePrefix});
+    const {privateKey,publicKey}=generateKeyPairSync("ec",{namedCurve:"secp256k1"});
+    const did="did:plc:labeler",uri="did:plc:alice",authority={did,key:publicKey};
+    const emitter=createAtLabelEmitter(privateStore,{labelerDid:did,
+      signingKeyHex:Buffer.from(privateKey.export({format:"jwk"}).d!,"base64url").toString("hex"),
+      now:()=>"2026-12-12T00:00:00.000Z"});
+    const privateRow=await emitter.emit({uri,val:"private"}),publicRow=await emitter.emit({uri,val:"public"});
+    const allowed=publicLabelIdentity(publicRow);
+    let current=true,closeDuringRead=false;
+    const publicRuntime=createIsolatedPublicLabelPublication({redis,privatePrefix,authority,
+      readEvidence:async identity=>{
+        if(closeDuringRead){closeDuringRead=false;await publicRuntime.close();}
+        return identity.digest===allowed.digest?{...allowed,audience:"public",current}:null;
+      }});
+    const request=()=>new Request("https://labeler.example/?uriPatterns=*");
+    const signal=new AbortController().signal;
+    try{
+      expect((await queryPublicLabels(request(),publicRuntime.publication)).status).toBe(503);
+      await expect(publicRuntime.publish(publicRow,signal)).rejects.toThrow("GENERATION_FENCE");
+      await publicRuntime.arm();
+      expect((await (await queryPublicLabels(request(),publicRuntime.publication)).json()).labels).toEqual([]);
+      await expect(publicRuntime.publish(privateRow,signal)).rejects.toThrow("publication refused");
+      await publicRuntime.publish({...publicRow,privateReason:"never public"} as typeof publicRow,signal);
+      expect((await queryPublicLabels(request(),publicRuntime.publication)).status).toBe(503);
+      expect(await publicRuntime.advanceProjection()).toMatchObject({head:1,cursor:1,caughtUp:true});
+      const published=await queryPublicLabels(request(),publicRuntime.publication);
+      expect(published.status).toBe(200);
+      const labels=(await published.json()).labels;
+      expect(labels.map((x:{val:string})=>x.val)).toEqual(["public"]);
+      expect(labels[0]).not.toHaveProperty("privateReason");
+      expect((await privateStore.listAtLabels()).labels.map(x=>x.val).sort()).toEqual(["private","public"]);
+      const stored=JSON.parse((await redis.get(publicPrefix+":label:1"))!);
+      expect(stored).not.toHaveProperty("privateReason");
+      const subscriber=await publicRuntime.openSubscription(0,signal);
+      const page=await subscriber.session.next();
+      expect(page.events).toHaveLength(1);
+      expect(await subscriber.mayDeliver(page.events[0]!,signal)).toBe(true);
+      current=false;
+      expect(await subscriber.mayDeliver(page.events[0]!,signal)).toBe(false);
+      expect((await queryPublicLabels(request(),publicRuntime.publication)).status).toBe(503);
+      current=true;closeDuringRead=true;
+      // Close generation while independently checking the row. Even a true
+      // visibility response cannot turn a closed generation into a 200.
+      expect((await queryPublicLabels(request(),publicRuntime.publication)).status).toBe(503);
+      await expect(subscriber.session.validatePending(page)).rejects.toThrow("GENERATION_FENCE");
+      await expect(publicRuntime.openSubscription(0,signal)).rejects.toThrow("GENERATION_FENCE");
+      await expect(publicRuntime.publish(publicRow,signal)).rejects.toThrow("GENERATION_FENCE");
+    }finally{
+      for(const p of [privatePrefix,publicPrefix])
+        await redis.del(...["seq","index","1","2","negation:v1","publication-fence:v1","by-subject:"+uri].map(k=>p+":label:"+k));
+    }
+  });
   it("filters multiple patterns and source across pages and refuses a missing indexed row",async()=>{
     const store=new RedisModerationBridgeStore(redis,{prefix});
     const a="did:plc:alice",b="did:plc:bob",src="did:plc:labeler";
