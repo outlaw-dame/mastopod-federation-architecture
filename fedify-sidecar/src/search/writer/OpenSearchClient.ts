@@ -15,6 +15,34 @@ import { PublicAuthorMapping } from '../mappings/PublicAuthorMapping.js';
 import { OpenSearchClient as IOpenSearchClient, type BulkUpsertResult } from './PublicContentIndexWriter.js';
 import { OpenSearchAuthorClient as IOpenSearchAuthorClient } from './PublicAuthorIndexWriter.js';
 
+/** Exceptional consent/lifecycle purge, not the normal mutation path.
+ * Refresh the searchable snapshot before the query, then require a
+ * synchronous, complete deletion acknowledgement and refreshed results.
+ * This is not a revision fence against a concurrent/replayed upsert. */
+async function deleteLifecycleProjection(client: any, index: string, query: Record<string, unknown>): Promise<void> {
+  const refreshed = await client.indices.refresh({ index: index });
+  const shards = refreshed.body?._shards;
+  if (!shards || shards.failed !== 0 ||
+      !Number.isSafeInteger(shards.successful) || shards.successful < 1) {
+    throw new Error('OpenSearch lifecycle pre-refresh incomplete');
+  }
+  const response = await client.deleteByQuery({
+    index: index,
+    conflicts: 'abort',
+    wait_for_completion: true,
+    refresh: true,
+    body: { query },
+  });
+  const body = response.body;
+  if (!body || body.timed_out !== false || body.version_conflicts !== 0 ||
+      !Array.isArray(body.failures) || body.failures.length !== 0 ||
+      !Number.isSafeInteger(body.total) || body.total < 0 ||
+      !Number.isSafeInteger(body.deleted) || body.deleted !== body.total) {
+    throw new Error('OpenSearch lifecycle deletion incomplete');
+  }
+}
+
+
 export class DefaultOpenSearchClient implements IOpenSearchClient {
   private readonly indexName = 'public-content-v1';
 
@@ -97,38 +125,11 @@ export class DefaultOpenSearchClient implements IOpenSearchClient {
       author.handle ? { term: { 'author.handle': author.handle } } : null,
     ].filter(Boolean);
     if (should.length === 0) return;
-    await this.deleteLifecycleProjection({ bool: { should, minimum_should_match: 1 } });
+    await deleteLifecycleProjection(this.client, this.indexName, { bool: { should, minimum_should_match: 1 } });
   }
 
   async deleteByPublication(publicationUri: string): Promise<void> {
-    await this.deleteLifecycleProjection({ term: { publicationUri } });
-  }
-
-  /** Exceptional consent/lifecycle purge, not the normal mutation path.
-   * Refresh the searchable snapshot before the query, then require a
-   * synchronous, complete deletion acknowledgement and refreshed results.
-   * This is not a revision fence against a concurrent/replayed upsert. */
-  private async deleteLifecycleProjection(query: Record<string, unknown>): Promise<void> {
-    const refreshed = await this.client.indices.refresh({ index: this.indexName });
-    const shards = refreshed.body?._shards;
-    if (!shards || shards.failed !== 0 ||
-        !Number.isSafeInteger(shards.successful) || shards.successful < 1) {
-      throw new Error('OpenSearch lifecycle pre-refresh incomplete');
-    }
-    const response = await this.client.deleteByQuery({
-      index: this.indexName,
-      conflicts: 'abort',
-      wait_for_completion: true,
-      refresh: true,
-      body: { query },
-    });
-    const body = response.body;
-    if (!body || body.timed_out !== false || body.version_conflicts !== 0 ||
-        !Array.isArray(body.failures) || body.failures.length !== 0 ||
-        !Number.isSafeInteger(body.total) || body.total < 0 ||
-        !Number.isSafeInteger(body.deleted) || body.deleted !== body.total) {
-      throw new Error('OpenSearch lifecycle deletion incomplete');
-    }
+    await deleteLifecycleProjection(this.client, this.indexName, { term: { publicationUri } });
   }
 
   async initializeIndex(): Promise<void> {
@@ -228,6 +229,14 @@ export class DefaultOpenSearchAuthorClient implements IOpenSearchAuthorClient {
   async delete(id: string): Promise<void> {
     try { await this.client.delete({ index: this.indexName, id }); }
     catch (error: any) { if (error.meta?.statusCode !== 404) throw error; }
+  }
+
+  /** Candidate profile reconciliation: exact immutable DID only. */
+  async deleteByDid(did: string): Promise<void> {
+    if (typeof did !== 'string' || Buffer.byteLength(did) > 2048 || !/^did:[a-z]+:[A-Za-z0-9._:%-]+$/u.test(did)) {
+      throw new Error('Invalid profile reconciliation identity');
+    }
+    await deleteLifecycleProjection(this.client, this.indexName, { term: { did } });
   }
 
   async initializeIndex(): Promise<void> {
