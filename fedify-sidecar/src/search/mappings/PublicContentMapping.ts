@@ -18,7 +18,7 @@ export const PublicContentMapping = {
         content_text_analyzer: {
           type: 'custom',
           tokenizer: 'standard',
-          filter: ['lowercase'],
+          filter: Array.of('lowercase'),
         },
       },
     },
