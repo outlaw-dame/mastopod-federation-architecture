@@ -19,17 +19,17 @@ function credentials(env: Env, role: Role) {
   if (username !== undefined || password !== undefined) return {username,password};
   // Existing disposable/local installations use one credential pair. In strict
   // hosted mode separate role credentials must be explicitly configured.
-  if (env.OPENSEARCH_REQUIRE_TLS === 'true' && role !== 'writer') {
+  if (env['OPENSEARCH_REQUIRE_TLS'] === 'true' && role !== 'writer') {
     throw new Error('OpenSearch hosted role credentials are missing');
   }
-  return {username:env.OPENSEARCH_USERNAME,password:env.OPENSEARCH_PASSWORD};
+  return {username:env['OPENSEARCH_USERNAME'],password:env['OPENSEARCH_PASSWORD']};
 }
 
 export function readOpenSearchTransportConfig(role: Role = 'writer', env: Env = process.env): OpenSearchTransportConfig {
-  if (env.OPENSEARCH_REQUIRE_TLS !== undefined && !['true','false'].includes(env.OPENSEARCH_REQUIRE_TLS)) {
+  if (env['OPENSEARCH_REQUIRE_TLS'] !== undefined && !['true','false'].includes(env['OPENSEARCH_REQUIRE_TLS'])) {
     throw new Error('Invalid OpenSearch hosted TLS setting');
   }
-  if (env.OPENSEARCH_REQUIRE_TLS === 'true') {
+  if (env['OPENSEARCH_REQUIRE_TLS'] === 'true') {
     const roles = (['writer','reader','bootstrap'] as const).map(r => credentials(env,r));
     if (roles.some(r => !r.username || !r.password) || new Set(roles.map(r=>r.username)).size !== roles.length ||
         new Set(roles.map(r=>r.password)).size !== roles.length) {
@@ -38,12 +38,12 @@ export function readOpenSearchTransportConfig(role: Role = 'writer', env: Env = 
   }
   const {username,password} = credentials(env,role);
   return {
-    opensearchUrl: env.OPENSEARCH_URL ?? env.OPENSEARCH_NODE ?? 'http://localhost:9200',
+    opensearchUrl: env['OPENSEARCH_URL'] ?? env['OPENSEARCH_NODE'] ?? 'http://localhost:9200',
     opensearchUsername: username,
     opensearchPassword: password,
-    opensearchSslVerify: env.OPENSEARCH_SSL_VERIFY !== 'false',
-    opensearchCaPem: env.OPENSEARCH_CA_PEM,
-    opensearchRequireTls: env.OPENSEARCH_REQUIRE_TLS === 'true',
+    opensearchSslVerify: env['OPENSEARCH_SSL_VERIFY'] !== 'false',
+    opensearchCaPem: env['OPENSEARCH_CA_PEM'],
+    opensearchRequireTls: env['OPENSEARCH_REQUIRE_TLS'] === 'true',
   };
 }
 
