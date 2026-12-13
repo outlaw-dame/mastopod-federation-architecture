@@ -11,6 +11,7 @@
  */
 
 import { Client } from "@opensearch-project/opensearch";
+import { openSearchClientOptions, readOpenSearchTransportConfig } from "../search/service/OpenSearchTransport.js";
 import { Kafka, Consumer, EachBatchPayload } from "kafkajs";
 import { logger } from "../utils/logger.js";
 import { normalizePublicSearchConsent } from "../utils/searchConsent.js";
@@ -102,9 +103,7 @@ export class OpenSearchIndexer {
   constructor(config: OpenSearchIndexerConfig) {
     this.config = config;
     
-    this.opensearch = new Client({
-      node: config.opensearchUrl,
-    });
+    this.opensearch = new Client(openSearchClientOptions({ ...readOpenSearchTransportConfig('writer'), opensearchUrl: config.opensearchUrl }));
     
     this.kafka = new Kafka({
       clientId: config.clientId,
