@@ -7,6 +7,7 @@ import {createAtLabelEmitter} from "./label-emitter.js";
 import {projectLabelNegationPage,readIndexedLabelBackfill,readLabelNegationCheckpoint} from "./label-negation-index.js";
 import {LabelReplaySession} from "./label-replay-session.js";
 import {attachVerifiedLabelTransport,LABEL_SUBSCRIPTION_PATH} from "./label-stream-transport.js";
+import {LabelProjectionCoordinator} from "./label-projection-coordinator.js";
 import {createServer} from "node:http";
 import {once} from "node:events";
 import {WebSocket} from "ws";
@@ -233,8 +234,11 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       await emitter.emit({uri,val:"later"});
       await expect(lagged.next()).rejects.toThrow("NOT_CURRENT");
       expect(lagged.cursor).toBe(5);
-      await expect(lagged.next()).rejects.toThrow("closed");
+      await expect(lagged.next()).rejects.toThrow("NOT_CURRENT");
+      expect(lagged.cursor).toBe(5);
       await projectLabelNegationPage(redis,keys,authority,5);
+      const recovered=await lagged.next();expect(recovered.events.map(e=>e.seq)).toEqual([6]);
+      await lagged.validatePending(recovered);lagged.acknowledge(recovered);
       const signal=new AbortController();
       const abortable=await LabelReplaySession.open(peer,keys,authority,{signal:signal.signal});
       signal.abort();
@@ -338,6 +342,17 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
         received.push(body.seq);if(received.length===2)done();
       });
       await two;expect(received).toEqual([2,3]);
+      // A published but not projected live event must not disconnect or
+      // advance the subscriber. A shared bounded tick catches up.
+      await emitter.emit({uri,val:"live"});
+      await new Promise(resolve=>setTimeout(resolve,150));
+      expect(received).toEqual([2,3]);expect(ws.readyState).toBe(WebSocket.OPEN);
+      const coordinator=new LabelProjectionCoordinator(redis,keys,authority,1);
+      const one=coordinator.advance(),same=coordinator.advance();expect(same).toBe(one);
+      expect(await one).toMatchObject({cursor:4,head:4,caughtUp:true,pages:1});
+      for(let i=0;i<50&&received.length<3;i++)await new Promise(resolve=>setTimeout(resolve,10));
+      expect(received).toEqual([2,3,4]);
+      expect(await coordinator.advance()).toMatchObject({pages:0,caughtUp:true});
       const blocked=open("?cursor=0",{"x-forwarded-for":"203.0.113.10"});
       const [,response]=await once(blocked,"unexpected-response");
       expect(response.statusCode).toBe(429);response.resume();blocked.on('error',()=>{});blocked.terminate();
@@ -358,11 +373,19 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       let leaked=0;denied.on("message",()=>leaked++);
       await once(denied,"close");expect(leaked).toBe(0);
       expect(admissions).toBe(3);
+      // Close the authority after a page has been verified, before any
+      // subsequent socket send could consume it.
+      const pending=await LabelReplaySession.open(redis,keys,authority,{cursor:3});
+      const page=await pending.next();
+      await store.closeVerifiedLabelPublication(authority);
+      await expect(pending.validatePending(page)).rejects.toThrow("GENERATION_FENCE");
+      expect(pending.cursor).toBe(3);
+      await expect(coordinator.advance()).rejects.toThrow("GENERATION_FENCE");
     }finally{
       for(const ws of clients){ws.on("error",()=>{});ws.terminate();}
       transport.close();
       await new Promise<void>(resolve=>server.close(()=>resolve()));
-      await redis.del(keys.counter,keys.index,keys.projection,keys.fence,...[1,2,3].map(keys.record),p+":label:by-subject:"+uri);
+      await redis.del(keys.counter,keys.index,keys.projection,keys.fence,...[1,2,3,4].map(keys.record),p+":label:by-subject:"+uri);
     }
   },10000);
   it("filters multiple patterns and source across pages and refuses a missing indexed row",async()=>{

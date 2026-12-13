@@ -4,6 +4,7 @@ import {setTimeout as delay} from "node:timers/promises";
 import {WebSocket,WebSocketServer} from "ws";
 import * as dagCbor from "@ipld/dag-cbor";
 import {LabelReplayCursorAheadError,type LabelReplaySession,type LabelReplayDelivery} from "./label-replay-session.js";
+import {LabelProjectionLagError} from "./label-negation-index.js";
 
 export const LABEL_SUBSCRIPTION_PATH="/xrpc/com.atproto.label.subscribeLabels";
 type DeliveryEvent=LabelReplayDelivery["events"][number];
@@ -129,12 +130,21 @@ export function attachVerifiedLabelTransport(server:Server,options:Options){
         for(;;){
           signal.throwIfAborted();
           const before=admission.session.cursor;
-          const page=await admission.session.next(32);
-          signal.throwIfAborted();
-          // Validate the complete page before transmitting any of it.
-          for(const event of page.events){
-            if(await admission.mayDeliver(event,signal)!==true)throw Error("Label visibility not admitted");
+          let page:LabelReplayDelivery;
+          try{
+            page=await admission.session.next(32);
             signal.throwIfAborted();
+            // Validate the complete page before transmitting any of it.
+            for(const event of page.events){
+              if(await admission.mayDeliver(event,signal)!==true)throw Error("Label visibility not admitted");
+              signal.throwIfAborted();
+            }
+            await admission.session.validatePending(page);
+          }catch(error){
+            if(!(error instanceof LabelProjectionLagError))throw error;
+            // Same cursor, bounded lease, no busy retry or partial output.
+            await delay(poll,undefined,{signal});
+            continue;
           }
           for(const event of page.events)await send(ws,event.frame,signal,sendMs);
           signal.throwIfAborted();
