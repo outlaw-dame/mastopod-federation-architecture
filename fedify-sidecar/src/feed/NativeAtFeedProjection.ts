@@ -60,7 +60,9 @@ function seal(key:Buffer,reg:NativeFeedRegistration,inner:string,now:number){
   const nonce=randomBytes(12),cipher=createCipheriv("aes-256-gcm",key,nonce);
   cipher.setAAD(scope(reg));
   const encrypted=Buffer.concat([cipher.update(JSON.stringify({inner,expires:now+CURSOR_TTL}),"utf8"),cipher.final()]);
-  return Buffer.concat([nonce,cipher.getAuthTag(),encrypted]).toString("base64url");
+  const token=Buffer.concat([nonce,cipher.getAuthTag(),encrypted]).toString("base64url");
+  if(!CURSOR.test(token))throw unavailable();
+  return token;
 }
 function unseal(key:Buffer,reg:NativeFeedRegistration,value:string,now:number){
   try{
@@ -92,7 +94,8 @@ export function createNativeAtFeedProjection(options:NativeFeedDependencies){
     !Number.isSafeInteger(timeout)||timeout<100||timeout>15000)throw Error("Invalid native feed projection configuration");
   let pending=0;
   async function project(input:{feed:string;limit?:number;cursor?:string},signal:AbortSignal){
-    const {feed,cursor}=input,limit=input.limit??50;
+    if(!input||typeof input!=="object"||Array.isArray(input))throw invalid();
+    const {feed,cursor}=input,limit=input.limit===undefined?50:input.limit;
     if(!recordUri(feed,"app.bsky.feed.generator")||!Number.isSafeInteger(limit)||limit<1||limit>100||
       (cursor!==undefined&&(typeof cursor!=="string"||!CURSOR.test(cursor)))||
       Object.keys(input).some(k=>!["feed","limit","cursor"].includes(k)))throw invalid();
@@ -108,7 +111,7 @@ export function createNativeAtFeedProjection(options:NativeFeedDependencies){
       if(!definition||definition.visibility!=="public"||definition.experimental)throw unknown();
       const definitionSnapshot=JSON.stringify(definition);
       const clock=now();
-      if(!Number.isSafeInteger(clock)||clock<0)throw unavailable();
+      if(!Number.isSafeInteger(clock)||clock<0||clock>Number.MAX_SAFE_INTEGER-CURSOR_TTL)throw unavailable();
       const inner=cursor===undefined?undefined:unseal(key,reg,cursor,clock);
       // One existing provider page, no silent overfetch after filtering.
       const page=await service.getFeed({feedId:reg.feedId,limit,...(inner!==undefined?{cursor:inner}:{})});
