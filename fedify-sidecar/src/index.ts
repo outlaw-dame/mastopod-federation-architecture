@@ -582,7 +582,8 @@ const config = {
   // AP relay subscription
   // AP_RELAY_ACTOR_URLS: comma-separated relay actor URLs to follow.
   // Unset or blank -> DEFAULT_RELAY_ACTOR_URLS (40 relay.fedi.buzz instance
-  // feeds, listed in ApRelaySubscriptionService.ts); "none" disables relay
+  // feeds plus relay.toot.io, which passes our public posts on; listed in
+  // ApRelaySubscriptionService.ts); "none" disables relay
   // subscription entirely. Feeds dropped from the list are unfollowed.
   apRelayActorUrls: resolveRelayActorUrls(process.env["AP_RELAY_ACTOR_URLS"]),
   // AP_RELAY_LOCAL_ACTOR_URI: the local AP actor that sends Follow activities
@@ -1662,8 +1663,10 @@ async function main() {
         // Local public posts are also published to relays that accepted our
         // Follow, so relays can re-share them. AP_RELAY_PUBLISH=false turns
         // this off without dropping the relay subscription itself.
+        // What goes to relays carries a Linked Data signature made by the
+        // Pod (APDM_RELAY_LD_SIGNATURES=false on the backend sends it unsigned).
         ...(apRelaySubscriptionService && process.env["AP_RELAY_PUBLISH"] !== "false"
-          ? { relayTargetProvider: apRelaySubscriptionService }
+          ? { relayTargetProvider: apRelaySubscriptionService, relayActivitySigner: signingClient }
           : {}),
       });
       startupTasks.push({

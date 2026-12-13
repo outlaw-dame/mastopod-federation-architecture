@@ -90,6 +90,10 @@ export interface SignSuccessResult {
   };
 }
 
+export type SignActivityLdResponse =
+  | { ok: true; activity: Record<string, unknown> }
+  | { ok: false; error?: { code?: string; message?: string; retryable?: boolean } };
+
 export interface SignErrorResult {
   requestId: string;
   ok: false;
@@ -210,6 +214,28 @@ export class SigningClient {
     return first;
   }
 
+  /**
+   * Ask ActivityPods to embed an RsaSignature2017 Linked Data signature in a public activity, for publishing
+   * through a relay. Returns the signed activity, or null when ActivityPods declines (not public, unsupported
+   * context, signing off...) so the caller sends it unsigned. Network failures throw.
+   */
+  async signActivityLd(actorUri: string, activity: Record<string, unknown>): Promise<Record<string, unknown> | null> {
+    const response = await this._callAtprotoEndpoint<SignActivityLdResponse>(
+      "POST",
+      "/api/internal/signatures/ld",
+      { actorUri, activity },
+      1,
+    );
+    if (response && response.ok === true && response.activity && typeof response.activity === "object") {
+      return response.activity;
+    }
+    logger.debug("ActivityPods declined to LD-sign an activity", {
+      actorUri,
+      code: response && response.ok === false ? response.error?.code : undefined,
+    });
+    return null;
+  }
+
   static isPermanentError(result: SignErrorResult): boolean {
     return !result.error.retryable;
   }
@@ -248,12 +274,13 @@ export class SigningClient {
   private async _callAtprotoEndpoint<T>(
     method: "GET" | "POST",
     path: string,
-    body: unknown
+    body: unknown,
+    attempts: number = this.config.maxRetries,
   ): Promise<T> {
     const url = `${this.config.baseUrl}${path}`;
     let lastErr: Error | null = null;
 
-    for (let attempt = 0; attempt < this.config.maxRetries; attempt++) {
+    for (let attempt = 0; attempt < attempts; attempt++) {
       if (attempt > 0) {
         const base = this.config.retryDelayMs * Math.pow(2, attempt - 1);
         const jitter = base * (Math.random() * 0.2 - 0.1);
@@ -315,7 +342,7 @@ export class SigningClient {
     }
 
     throw new Error(
-      `ATProto signing API unavailable after ${this.config.maxRetries} attempts — ${path}: ${this._getErrorMessage(lastErr, "Unknown error")}`
+      `ATProto signing API unavailable after ${attempts} attempts — ${path}: ${this._getErrorMessage(lastErr, "Unknown error")}`
     );
   }
 
