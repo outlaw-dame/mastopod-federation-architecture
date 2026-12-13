@@ -20,6 +20,8 @@ import { mediaItemsFromActivityPub } from '../models/PublicContentMedia.js';
 import { EventPublisher } from '../../core-domain/events/CoreIdentityEvents.js';
 import { extractHashtagsFromActivityPubTags, extractHashtagsFromText } from '../../utils/hashtags.js';
 import {
+  AS_PUBLIC,
+  getSearchableBy,
   hasPublicSearchOptOut,
   isPublicSearchIndexable,
   normalizePublicSearchConsent,
@@ -42,10 +44,10 @@ export class ApSearchProjector {
     const activity = event.activity;
     if (!activity) return;
 
-    if (activity.type === 'Create' && activity.object?.type === 'Person') {
-      await this.projectActor(activity.object, event.origin === 'local');
-      return;
-    } else if (activity.type === 'Update' && activity.object?.type === 'Person') {
+    if ((activity.type === 'Create' || activity.type === 'Update') && activity.object?.type === 'Person') {
+      const actorUri = typeof activity.actor === 'string' ? activity.actor : activity.actor?.id;
+      if (typeof actorUri !== 'string' || actorUri !== activity.object.id ||
+          (event.actorUri !== undefined && event.actorUri !== actorUri)) return;
       await this.projectActor(activity.object, event.origin === 'local');
       return;
     }
@@ -112,12 +114,31 @@ export class ApSearchProjector {
 
     // The object's own public addressing and explicit consent are required.
     // Provider exclusions and account opt-outs are independent vetoes.
+    const objectSearchableBy = getSearchableBy(object);
+    const metadataRestrictsObject = searchConsent.objectSearchableBy.length > 0 &&
+      !searchConsent.objectSearchableBy.includes(AS_PUBLIC);
+    const directObjectRestriction = objectSearchableBy.length > 0 && !objectSearchableBy.includes(AS_PUBLIC);
     const shouldIndex = event.meta?.isPublicIndexable !== false &&
       (!event.meta?.visibility || event.meta.visibility === 'public') &&
+      !metadataRestrictsObject && !directObjectRestriction &&
       !hasPublicSearchOptOut(authorDocument) &&
       isPublicSearchIndexable(object, { consent: searchConsent });
 
     if (!shouldIndex) {
+      // An authenticated author's edit may withdraw search consent or public
+      // visibility. An ignored edit would leave the previous text searchable.
+      // Creates and relay copies remain no-ops when they lack consent.
+      if (activity.type === 'Update' &&
+          (event.actorUri === undefined || event.actorUri === actorUri)) {
+        const withdrawal: SearchPublicDeleteV1 = {
+          stableDocId: SearchDocIdStrategy.forRemoteAp(objectUri),
+          reason: 'search_consent_revoked',
+          deleteMode: 'hard',
+          deletedAt: new Date().toISOString(),
+          apOwner: { objectUri, actorUri },
+        };
+        await this.eventPublisher.publish('search.public.delete.v1', withdrawal as any);
+      }
       return;
     }
 
@@ -240,7 +261,17 @@ export class ApSearchProjector {
       updatedAt: new Date().toISOString()
     };
 
-    await this.eventPublisher.publish('search.author.upsert.v1', upsert as any);
+    // Account discovery and full-text post eligibility are separate. The
+    // local opt-out convention is also a veto on indexing the profile itself.
+    if (actorConsent.policyOptOut === true || actorConsent.actorDiscoverable === false) {
+      const deletion: SearchAuthorDeleteV1 = {
+        stableAuthorId: upsert.stableAuthorId, reason: 'search_consent_revoked',
+        deleteMode: 'hard', deletedAt: new Date().toISOString(),
+      };
+      await this.eventPublisher.publish('search.author.delete.v1', deletion as any);
+    } else {
+      await this.eventPublisher.publish('search.author.upsert.v1', upsert as any);
+    }
 
     if (!actorConsent.isPublic) {
       const deleteByAuthor: SearchPublicDeleteByAuthorV1 = {
@@ -248,7 +279,7 @@ export class ApSearchProjector {
           canonicalId: identity.canonicalId,
           apUri,
           did: identity.atDid,
-          handle: identity.atHandle,
+          // A mutable display handle is not an authority for bulk removal.
         },
         reason: 'search_consent_revoked',
         deleteMode: 'hard',

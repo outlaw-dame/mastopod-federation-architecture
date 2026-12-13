@@ -109,6 +109,8 @@ export interface SearchPublicPartialUpdateV1 {
  */
 export interface SearchPublicDeleteV1 {
   stableDocId: string;
+  /** Exact AP ownership guard for a consent-withdrawing edit. */
+  apOwner?: { objectUri: string; actorUri: string };
   reason:
     | 'ap_tombstone'
     | 'at_delete'
@@ -172,7 +174,7 @@ export interface SearchAuthorUpsertV1 {
  */
 export interface SearchAuthorDeleteV1 {
   stableAuthorId: string;
-  reason: 'ap_tombstone' | 'at_delete' | 'moderation' | 'account_deactivated';
+  reason: 'ap_tombstone' | 'at_delete' | 'moderation' | 'account_deactivated' | 'search_consent_revoked';
   deleteMode: 'soft' | 'hard';
   deletedAt: string;
 }

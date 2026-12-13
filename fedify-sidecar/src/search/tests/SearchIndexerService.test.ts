@@ -11,11 +11,12 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { ApSearchProjector } from '../projectors/ApSearchProjector.js';
 import { PublicContentIndexWriter } from '../writer/PublicContentIndexWriter.js';
-import { InMemoryOpenSearchClient } from '../writer/OpenSearchClient.js';
+import { InMemoryOpenSearchClient, InMemoryOpenSearchAuthorClient } from '../writer/OpenSearchClient.js';
+import { PublicAuthorIndexWriter } from '../writer/PublicAuthorIndexWriter.js';
 import { InMemorySearchDocAliasCache } from '../writer/SearchDocAliasCache.js';
 import { DefaultSearchDedupService } from '../aliases/SearchDedupService.js';
 import { SearchEventBus } from '../service/SearchEventBus.js';
-import type { SearchPublicUpsertV1, SearchPublicDeleteV1 } from '../events/SearchEvents.js';
+import type { SearchPublicUpsertV1, SearchPublicDeleteV1, SearchAuthorUpsertV1, SearchAuthorDeleteV1 } from '../events/SearchEvents.js';
 import type { IdentityAliasResolver, ResolvedIdentity } from '../identity/IdentityAliasResolver.js';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -33,12 +34,16 @@ function buildPipeline() {
   const writer = new PublicContentIndexWriter(osClient, aliasCache, dedupService);
   const bus = new SearchEventBus();
   const projector = new ApSearchProjector(new NoopIdentityResolver(), bus);
+  const authorStore = new InMemoryOpenSearchAuthorClient();
+  const authorWriter = new PublicAuthorIndexWriter(authorStore);
+  bus.on('search.author.upsert.v1', async p => authorWriter.onUpsert(p as SearchAuthorUpsertV1));
+  bus.on('search.author.delete.v1', async p => authorWriter.onDelete(p as SearchAuthorDeleteV1));
 
   bus.on('search.public.upsert.v1', async (p) => writer.onUpsert(p as SearchPublicUpsertV1));
   bus.on('search.public.delete.v1', async (p) => writer.onDelete(p as SearchPublicDeleteV1));
   bus.on('search.public.delete-by-author.v1', async (p: any) => writer.onDeleteByAuthor(p));
 
-  return { osClient, bus, projector };
+  return { osClient, bus, projector, authorStore };
 }
 
 /** Minimal public Create/Note firehose event */
@@ -248,6 +253,70 @@ describe('SearchIndexerService pipeline — FEP-268d consent gate', () => {
     Object.assign(event.activity.object, { content: '#NoSearch' });
     await projector.onApFirehoseEvent(event);
     expect(osClient.getAll()).toHaveLength(0);
+  });
+
+  it('refuses object search restrictions even if older metadata says public', async () => {
+    const { osClient, projector } = buildPipeline();
+    const event = makeCreateNote();
+    Object.assign(event.activity.object, { searchableBy: 'https://pod.example/alice' });
+    await projector.onApFirehoseEvent(event);
+    expect(osClient.getAll()).toHaveLength(0);
+    const contradictory = makeCreateNote();
+    Object.assign(contradictory.meta.searchConsent, { objectSearchableBy: ['https://pod.example/alice'] });
+    await projector.onApFirehoseEvent(contradictory);
+    expect(osClient.getAll()).toHaveLength(0);
+  });
+
+  it('removes opted-out profiles and distinguishes profile discovery from post consent', async () => {
+    const { osClient, projector, authorStore } = buildPipeline();
+    const profile = (fields: Record<string, unknown>) => ({
+      origin: 'local', actorUri: 'https://pod.example/alice',
+      activity: { type: 'Update', actor: 'https://pod.example/alice',
+        object: { type: 'Person', id: 'https://pod.example/alice', indexable: true, summary: 'profile', ...fields } },
+    });
+    await projector.onApFirehoseEvent(profile({ discoverable: true }));
+    await projector.onApFirehoseEvent(makeCreateNote());
+    expect(authorStore.getAll()).toHaveLength(1);
+    expect(osClient.getAll()).toHaveLength(1);
+    await projector.onApFirehoseEvent(profile({ discoverable: false }));
+    expect(authorStore.getAll()).toHaveLength(0);
+    expect(osClient.getAll()).toHaveLength(1);
+    await projector.onApFirehoseEvent(profile({ discoverable: true }));
+    await projector.onApFirehoseEvent(profile({ summary: '#NoSearch' }));
+    expect(authorStore.getAll()).toHaveLength(0);
+    expect(osClient.getAll()).toHaveLength(0);
+  });
+
+  it('removes previously indexed text when its author edits away public consent', async () => {
+    for (const change of [
+      { content: '#NoSearch' },
+      { to: ['https://pod.example/alice/followers'], cc: ['https://www.w3.org/ns/activitystreams#Public'] },
+      { searchableBy: 'https://pod.example/alice' },
+    ]) {
+      const { osClient, projector } = buildPipeline();
+      await projector.onApFirehoseEvent(makeCreateNote());
+      const edit = makeCreateNote({ meta: undefined });
+      Object.assign(edit.activity, { type: 'Update', actor: { id: 'https://pod.example/alice', indexable: true } });
+      Object.assign(edit.activity.object, { attributedTo: 'https://pod.example/alice' }, change);
+      await projector.onApFirehoseEvent(edit);
+      expect(osClient.getAll()).toHaveLength(0);
+    }
+  });
+
+  it('does not let an unrelated profile or post update purge indexed content', async () => {
+    const { osClient, projector } = buildPipeline();
+    await projector.onApFirehoseEvent(makeCreateNote());
+    await projector.onApFirehoseEvent({
+      origin: 'remote', actorUri: 'https://pod.example/bob',
+      activity: { type: 'Update', actor: 'https://pod.example/bob',
+        object: { type: 'Person', id: 'https://pod.example/alice', indexable: false } },
+    });
+    const edit = makeCreateNote({ origin: 'remote', actorUri: 'https://pod.example/bob', meta: undefined });
+    Object.assign(edit.activity, { type: 'Update', actor: { id: 'https://pod.example/bob', indexable: false } });
+    Object.assign(edit.activity.object, { attributedTo: 'https://pod.example/bob', content: '#NoSearch' });
+    await projector.onApFirehoseEvent(edit);
+    expect(osClient.getAll()).toHaveLength(1);
+    expect(osClient.getAll()[0]!.text).toBe('Hello world');
   });
 
   it('removes existing documents when an actor revokes public search consent', async () => {
