@@ -33,7 +33,7 @@ async function fixture(){
   const readRegistration=vi.fn(async()=>reg);
   const readPosts=vi.fn(async(uris:readonly string[])=>uris.map(uri=>({uri,cid,state:uri===post("restricted")?"restricted":"public",current:true}) as NativePostEvidence));
   const key=randomBytes(32);
-  const create=()=>createNativeAtFeedProjection({serviceDid,registry,service,readRegistration,readPosts,cursorKey:key,now:()=>clock});
+  const create=(overrides: {maxPending?:number;timeoutMs?:number}={})=>createNativeAtFeedProjection({serviceDid,registry,service,readRegistration,readPosts,cursorKey:key,now:()=>clock,...overrides});
   return {create,registry,definition,items,getFeed,readRegistration,readPosts,setReg:(value:NativeFeedRegistration|null)=>{reg=value;},
     reg:()=>reg!,setClock:(value:number)=>{clock=value;},cid};
 }
@@ -87,5 +87,33 @@ describe("native public AT feed projection over Paper ranking",()=>{
       return uris.map(uri=>({uri,cid:f.cid,state:"public",current:true}));
     });
     await expect(adapter.project({feed},signal)).rejects.toMatchObject({statusCode:503});
+  });
+  it("validates runtime inputs and never emits an unusable cursor",async()=>{
+    const f=await fixture(),adapter=f.create();
+    for(const input of [null,[],{feed,limit:null}]){
+      await expect(adapter.project(input as unknown as {feed:string},signal)).rejects.toMatchObject({statusCode:400});
+    }
+    expect(f.readRegistration).not.toHaveBeenCalled();
+    f.getFeed.mockResolvedValueOnce({items:[],cursor:"界".repeat(512),capabilities});
+    await expect(adapter.project({feed},signal)).rejects.toMatchObject({statusCode:503});
+    f.setClock(Number.MAX_SAFE_INTEGER);
+    await expect(adapter.project({feed},signal)).rejects.toMatchObject({statusCode:503});
+  });
+  it("retains admission until cancelled provider work actually settles",async()=>{
+    const f=await fixture(),adapter=f.create({maxPending:1});
+    let release!: (value:NativeFeedRegistration)=>void;
+    let entered!: ()=>void;
+    const started=new Promise<void>(resolve=>{entered=resolve;});
+    f.readRegistration.mockImplementationOnce(()=>new Promise(resolve=>{release=resolve;entered();}));
+    const controller=new AbortController();
+    const first=adapter.project({feed},controller.signal);
+    await started;
+    controller.abort();
+    await expect(first).rejects.toMatchObject({statusCode:503});
+    await expect(adapter.project({feed},signal)).rejects.toMatchObject({statusCode:503});
+    release(f.reg());
+    // Allow the provider continuation and its admission cleanup to settle.
+    await new Promise<void>(resolve=>setImmediate(resolve));
+    await expect(adapter.project({feed},signal)).resolves.toMatchObject({feed:[{post:post("one")},{post:post("two")}]});
   });
 });
