@@ -550,7 +550,7 @@ describe("OutboxIntentWorker relay publishing", () => {
     expect(JSON.parse(relayJob.activity).signature).toMatchObject({ type: "RsaSignature2017" });
     expect(JSON.parse(directJob.activity).signature).toBeUndefined();
     expect(relayActivitySigner.signActivityLd).toHaveBeenCalledTimes(1);
-    expect(relayActivitySigner.signActivityLd.mock.calls[0][0]).toBe("https://example.com/users/alice");
+    expect(relayActivitySigner.signActivityLd.mock.calls[0]?.[0]).toBe("https://example.com/users/alice");
   });
 
   it.each([

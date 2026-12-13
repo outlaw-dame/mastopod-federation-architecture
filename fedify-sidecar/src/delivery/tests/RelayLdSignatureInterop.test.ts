@@ -28,14 +28,14 @@ const documentLoader = async (url: string) => {
 
 describe("RsaSignature2017 made by ActivityPods", () => {
   it("verifies with Fedify", async () => {
-    expect(fixture.activity.signature?.type).toBe("RsaSignature2017");
+    expect(fixture.activity["signature"]?.type).toBe("RsaSignature2017");
     await expect(verifyJsonLd(fixture.activity, { documentLoader, contextLoader })).resolves.toBe(true);
   });
 
   it("fails once the post is changed", async () => {
     const changed = {
       ...fixture.activity,
-      object: { ...fixture.activity.object, content: "<p>Something else</p>" },
+      object: { ...fixture.activity["object"], content: "<p>Something else</p>" },
     };
     await expect(verifyJsonLd(changed, { documentLoader, contextLoader })).resolves.toBe(false);
   });
