@@ -56,6 +56,6 @@ describe('OS4 canonical search ingestion policy', () => {
     );
     expect(overlay).toContain('/redpanda-connect/streams/*.yaml');
     expect(overlay).not.toContain('/redpanda-connect/archive/*.yaml');
-    expect(overlay).toContain('opensearchproject/opensearch:3.8.0');
+    expect(overlay).toContain('opensearchproject/opensearch:3.10.1');
   });
 });

@@ -42,7 +42,7 @@ jobs:
         working-directory: fedify-sidecar
         run: |
           docker compose -f docker-compose.v6.yml config > /tmp/os3-compose.yml
-          grep -F "opensearchproject/opensearch:3.8.0" /tmp/os3-compose.yml
+          grep -F "opensearchproject/opensearch:3.10.1" /tmp/os3-compose.yml
           grep -A8 -F "SEARCH_BACKEND: opensearch" /tmp/os3-compose.yml >/dev/null || grep -F "SEARCH_BACKEND: opensearch" /tmp/os3-compose.yml
           if docker compose -f docker-compose.v6.yml config --services | grep -qx qdrant; then
             echo "Qdrant must not be part of the default compose profile" >&2
@@ -50,18 +50,18 @@ jobs:
           fi
           docker compose -f docker-compose.v6.yml --profile vector-experimental config --services | grep -qx qdrant
 
-      - name: Start OpenSearch 3.8
+      - name: Start OpenSearch 3.10.1
         run: |
           sudo sysctl -w vm.max_map_count=262144
           docker run -d --name os3-opensearch \
-            -p 19200:9200 \
+            -p 127.0.0.1:19200:9200 \
             -e discovery.type=single-node \
             -e DISABLE_SECURITY_PLUGIN=true \
             -e DISABLE_INSTALL_DEMO_CONFIG=true \
             -e OPENSEARCH_JAVA_OPTS='-Xms512m -Xmx512m' \
             --ulimit memlock=-1:-1 \
             --ulimit nofile=65536:65536 \
-            opensearchproject/opensearch:3.8.0
+            opensearchproject/opensearch:3.10.1
           for attempt in $(seq 1 60); do
             if curl -fsS 'http://127.0.0.1:19200/_cluster/health?wait_for_status=yellow&timeout=2s' >/dev/null; then
               exit 0

@@ -141,7 +141,7 @@ function pareto<T extends { docsPerSec: number; clientCpuMs: number; openSearchC
 
 try {
   const version: any = await client.info();
-  if (!String(version.body?.version?.number ?? '').startsWith('3.8.')) throw new Error('OS4b requires OpenSearch 3.8.x');
+  if (String(version.body?.version?.number ?? '') !== '3.10.1') throw new Error('OS4b requires OpenSearch 3.10.1');
   await warmup();
   const raw: any[] = [];
   for (let r = 1; r <= repeats; r++) for (const arm of armOrder(r)) raw.push(await runArm(arm, r));

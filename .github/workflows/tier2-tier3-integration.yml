@@ -140,7 +140,7 @@ jobs:
               --kafka-addr external://0.0.0.0:19092 --advertise-kafka-addr external://127.0.0.1:19092
           docker run -d --name t23-opensearch -p 19200:9200 -e discovery.type=single-node \
             -e DISABLE_SECURITY_PLUGIN=true -e 'OPENSEARCH_JAVA_OPTS=-Xms768m -Xmx768m' \
-            --memory=1536m opensearchproject/opensearch:3.8.0
+            --memory=1536m opensearchproject/opensearch:3.10.1
           for i in $(seq 1 90); do
             ok=true
             docker exec t23-redis valkey-cli PING 2>/dev/null | grep -q PONG || ok=false
@@ -308,7 +308,7 @@ jobs:
               --kafka-addr external://0.0.0.0:19092 --advertise-kafka-addr external://127.0.0.1:19092
           docker run -d --name t23-opensearch -p 19200:9200 -e discovery.type=single-node \
             -e DISABLE_SECURITY_PLUGIN=true -e 'OPENSEARCH_JAVA_OPTS=-Xms768m -Xmx768m' \
-            --memory=1536m opensearchproject/opensearch:3.8.0
+            --memory=1536m opensearchproject/opensearch:3.10.1
           for i in $(seq 1 90); do
             ok=true
             docker exec t23-redis valkey-cli PING 2>/dev/null | grep -q PONG || ok=false

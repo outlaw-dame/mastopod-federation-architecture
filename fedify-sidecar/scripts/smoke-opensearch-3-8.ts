@@ -40,7 +40,7 @@ const contentWriter = new PublicContentIndexWriter(
 try {
   const info = await native.info();
   const version = String(info.body?.version?.number ?? '');
-  assert(version.startsWith('3.8.'), `expected OpenSearch 3.8.x, got ${version}`);
+  assert(version === '3.10.1', `expected OpenSearch 3.10.1, got ${version}`);
 
   await bootstrap.bootstrap();
   await assertFreshLexicalMapping();
@@ -117,7 +117,7 @@ async function exerciseRepositoryWriterAndClients(): Promise<void> {
     apUri: 'https://example.test/users/os3-author-1',
     handle: 'os3-author@example.test',
     displayName: 'OS3 Search Author',
-    summaryText: 'OpenSearch 3.8 smoke fixture',
+    summaryText: 'OpenSearch 3.10.1 smoke fixture',
     labels: [],
     langs: ['en'],
     searchConsentPublic: true,

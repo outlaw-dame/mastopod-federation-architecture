@@ -22,10 +22,10 @@ function buildHealthyClusterStub(calls: StubCallRecord[]) {
       }),
       create: vi.fn(async ({ index, body }: { index: string; body: any }) => {
         calls.push({ method: 'indices.create', args: [index, body] });
-        return { body: {} };
+        return { body: { acknowledged: true } };
       }),
-      putMapping: vi.fn(async () => ({ body: {} })),
-      putSettings: vi.fn(async () => ({ body: {} })),
+      putMapping: vi.fn(async () => ({ body: { acknowledged: true } })),
+      putSettings: vi.fn(async () => ({ body: { acknowledged: true } })),
     },
     close: vi.fn(async () => {}),
   };
@@ -40,15 +40,15 @@ function buildAlreadyExistsStub(calls: StubCallRecord[]) {
       exists: vi.fn(async () => ({ body: true })),
       create: vi.fn(async () => {
         calls.push({ method: 'indices.create', args: ['SHOULD_NOT_CREATE'] });
-        return { body: {} };
+        return { body: { acknowledged: true } };
       }),
       putMapping: vi.fn(async () => {
         calls.push({ method: 'indices.putMapping', args: [] });
-        return { body: {} };
+        return { body: { acknowledged: true } };
       }),
       putSettings: vi.fn(async (args: Record<string, unknown>) => {
         calls.push({ method: 'indices.putSettings', args: [args] });
-        return { body: {} };
+        return { body: { acknowledged: true } };
       }),
     },
     close: vi.fn(async () => {}),
@@ -128,9 +128,9 @@ describe('OpenSearchBootstrapService', () => {
       },
       indices: {
         exists: vi.fn(async () => ({ body: false })),
-        create: vi.fn(async () => ({ body: {} })),
-        putMapping: vi.fn(async () => ({ body: {} })),
-        putSettings: vi.fn(async () => ({ body: {} })),
+        create: vi.fn(async () => ({ body: { acknowledged: true } })),
+        putMapping: vi.fn(async () => ({ body: { acknowledged: true } })),
+        putSettings: vi.fn(async () => ({ body: { acknowledged: true } })),
       },
       close: vi.fn(async () => {}),
     };
@@ -157,14 +157,14 @@ describe('OpenSearchBootstrapService', () => {
     await expect(service.bootstrap()).rejects.toThrow(/not reachable after/);
   });
 
-  it('does not fail startup when an additive mapping update is rejected', async () => {
+  it('fails startup when a required mapping update is rejected', async () => {
     const service = new OpenSearchBootstrapService(FAST_CONFIG);
     (service as any).client = {
       cluster: { health: vi.fn(async () => ({ body: { status: 'yellow' } })) },
       indices: {
         exists: vi.fn(async () => ({ body: true })),
-        create: vi.fn(async () => ({ body: {} })),
-        putSettings: vi.fn(async () => ({ body: {} })),
+        create: vi.fn(async () => ({ body: { acknowledged: true } })),
+        putSettings: vi.fn(async () => ({ body: { acknowledged: true } })),
         putMapping: vi.fn(async () => {
           throw new Error('mapper [text] cannot be changed');
         }),
@@ -172,7 +172,7 @@ describe('OpenSearchBootstrapService', () => {
       close: vi.fn(async () => {}),
     };
 
-    await expect(service.bootstrap()).resolves.toBeUndefined();
+    await expect(service.bootstrap()).rejects.toThrow(/mapper \[text\] cannot be changed/);
   });
 
   it('fails closed if the legacy content default pipeline cannot be disabled', async () => {
@@ -187,12 +187,22 @@ describe('OpenSearchBootstrapService', () => {
         putSettings: vi.fn(async () => {
           throw new Error('put settings rejected');
         }),
-        putMapping: vi.fn(async () => ({ body: {} })),
+        putMapping: vi.fn(async () => ({ body: { acknowledged: true } })),
       },
       close: vi.fn(async () => {}),
     };
 
     await expect(service.bootstrap()).rejects.toThrow(/put settings rejected/);
+  });
+
+  it('requires acknowledged creation, pipeline configuration and mappings', async () => {
+    for (const method of ['create', 'putSettings', 'putMapping'] as const) {
+      const service = new OpenSearchBootstrapService({ ...FAST_CONFIG, maxRetries: 1 });
+      const stub = method === 'create' ? buildHealthyClusterStub([]) : buildAlreadyExistsStub([]);
+      stub.indices[method].mockResolvedValueOnce({ body: { acknowledged: false } } as any);
+      (service as any).client = stub;
+      await expect(service.bootstrap()).rejects.toThrow(/not acknowledged/);
+    }
   });
 
   it('enforces the bootstrap deadline', async () => {
