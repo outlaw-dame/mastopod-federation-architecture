@@ -30,15 +30,14 @@ jobs:
           cache: npm
           cache-dependency-path: fedify-sidecar/package-lock.json
 
-      - name: Generate candidate lockfile with npm
+      - name: Install committed candidate lockfile with npm
         working-directory: fedify-sidecar
         run: |
           set -euo pipefail
-          npm install --package-lock-only --ignore-scripts --save-exact @opensearch-project/opensearch@3.10.0
           node -e 'const p=require("./package.json"), l=require("./package-lock.json"); if(p.dependencies["@opensearch-project/opensearch"]!=="3.10.0" || l.packages["node_modules/@opensearch-project/opensearch"].version!=="3.10.0") process.exit(1)'
           npm ci
           npm ls @opensearch-project/opensearch
-      - name: Retain generated candidate manifest and lockfile
+      - name: Retain qualified committed manifest and lockfile
         uses: actions/upload-artifact@v4
         with:
           name: opensearch-js-candidate-lock
