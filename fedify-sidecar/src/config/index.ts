@@ -37,9 +37,6 @@ const configSchema = z.object({
 
   search: z.object({
     backend: z.literal('opensearch').default('opensearch'),
-    qdrantUrl: z.string().url().default('http://localhost:6333'),
-    qdrantCollectionName: z.string().default('public-content-v1'),
-    qdrantVectorSize: z.number().int().positive().default(1024),
   }),
 
   metrics: z.object({
@@ -108,9 +105,6 @@ function loadConfig(): Config {
 
     search: {
       backend: searchBackend,
-      qdrantUrl: process.env['QDRANT_URL'] ?? 'http://localhost:6333',
-      qdrantCollectionName: process.env['QDRANT_COLLECTION_NAME'] ?? 'public-content-v1',
-      qdrantVectorSize: parseInt(process.env['QDRANT_VECTOR_SIZE'] ?? '1024', 10),
     },
 
     metrics: {

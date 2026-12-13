@@ -114,9 +114,6 @@ export const opensearchConfig = {
 
 export const searchBackendConfig = {
   backend: normalizedSearchBackend,
-  qdrantUrl: process.env['QDRANT_URL'] || 'http://localhost:6333',
-  qdrantCollectionName: process.env['QDRANT_COLLECTION_NAME'] || 'public-content-v1',
-  qdrantVectorSize: parseInt(process.env['QDRANT_VECTOR_SIZE'] || '1024', 10),
 };
 
 export const loggingConfig = {

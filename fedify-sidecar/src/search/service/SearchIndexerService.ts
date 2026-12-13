@@ -74,11 +74,6 @@ export interface SearchIndexerServiceConfig {
   opensearchPassword?: string;
   opensearchSslVerify: boolean;
   searchBackend: SearchBackend;
-  qdrantUrl: string;
-  qdrantApiKey?: string;
-  qdrantCollectionName: string;
-  qdrantVectorSize: number;
-  qdrantRequestTimeoutMs: number;
   redis: {
     get(key: string): Promise<string | null>;
     set(key: string, value: string, ...args: Array<string | number>): Promise<unknown>;
@@ -723,11 +718,6 @@ export function createSearchIndexerService(
     opensearchPassword: process.env['OPENSEARCH_PASSWORD'],
     opensearchSslVerify: process.env['OPENSEARCH_SSL_VERIFY'] !== 'false',
     searchBackend: resolveSearchBackend(process.env['SEARCH_BACKEND']),
-    qdrantUrl: process.env['QDRANT_URL'] ?? 'http://localhost:6333',
-    qdrantApiKey: process.env['QDRANT_API_KEY'],
-    qdrantCollectionName: process.env['QDRANT_COLLECTION_NAME'] ?? 'public-content-v1',
-    qdrantVectorSize: parseBoundedInteger(process.env['QDRANT_VECTOR_SIZE'], 1024, 1, 65_536),
-    qdrantRequestTimeoutMs: parseBoundedInteger(process.env['QDRANT_REQUEST_TIMEOUT_MS'], 5_000, 1, 600_000),
     redis: null,
     backpressureRetryDelayMs: parseBoundedInteger(process.env['SEARCH_INDEXER_BACKPRESSURE_RETRY_MS'], 10_000, 1, 600_000),
     maxProcessingAttempts: parseBoundedInteger(process.env['SEARCH_INDEXER_MAX_PROCESSING_ATTEMPTS'], 5, 1, 100),
