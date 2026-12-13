@@ -218,45 +218,35 @@ describe('SearchIndexerService pipeline — basic indexing', () => {
 });
 
 describe('SearchIndexerService pipeline — FEP-268d consent gate', () => {
-  /**
-   * The consumer-level gate in SearchIndexerService.processBatch() skips events
-   * before they reach the projector.  We simulate the same logic here.
-   */
-  function applyConsumerConsentGate(
-    event: ReturnType<typeof makeCreateNote>,
-  ): boolean {
-    const consent = (event.meta as any)?.searchConsent;
-    if (consent?.isPublic === false) {
-      return false; // blocked
-    }
-    return true;
-  }
-
-  it('passes through events with no explicit consent signal (liberal default)', () => {
-    const event = makeCreateNote();
-    expect(applyConsumerConsentGate(event)).toBe(true);
-  });
-
-  it('passes through events where searchableBy is explicitly Public', () => {
-    const event = makeCreateNote({ meta: { searchConsent: { explicitlySet: true, isPublic: true } } });
-    expect(applyConsumerConsentGate(event)).toBe(true);
-  });
-
-  it('blocks events where actor has explicitly opted out of search (FEP-268d)', () => {
-    const event = makeCreateNote({ meta: { searchConsent: { explicitlySet: true, isPublic: false } } });
-    expect(applyConsumerConsentGate(event)).toBe(false);
-  });
-
-  it('does not index a consented-no event end-to-end', async () => {
+  it('refuses a public-addressed post without an explicit consent signal', async () => {
     const { osClient, projector } = buildPipeline();
+    await projector.onApFirehoseEvent(makeCreateNote({ meta: undefined }));
+    expect(osClient.getAll()).toHaveLength(0);
+  });
 
-    const event = makeCreateNote({ meta: { searchConsent: { explicitlySet: true, isPublic: false } } });
+  it('accepts explicit object-level public search consent', async () => {
+    const { osClient, projector } = buildPipeline();
+    const event = makeCreateNote({ meta: undefined });
+    Object.assign(event.activity.object, { searchableBy: 'https://www.w3.org/ns/activitystreams#Public' });
+    await projector.onApFirehoseEvent(event);
+    expect(osClient.getAll()).toHaveLength(1);
+  });
 
-    // Gate fires before calling projector — simulate full pipeline
-    if (applyConsumerConsentGate(event)) {
+  it('refuses explicit account and object opt-outs even with positive metadata', async () => {
+    for (const change of [
+      { actor: { id: 'https://pod.example/alice', indexable: false } },
+      { actor: { id: 'https://pod.example/alice', indexable: true, summary: '#NoIndex' } },
+    ]) {
+      const { osClient, projector } = buildPipeline();
+      const event = makeCreateNote();
+      Object.assign(event.activity, change);
       await projector.onApFirehoseEvent(event);
+      expect(osClient.getAll()).toHaveLength(0);
     }
-
+    const { osClient, projector } = buildPipeline();
+    const event = makeCreateNote();
+    Object.assign(event.activity.object, { content: '#NoSearch' });
+    await projector.onApFirehoseEvent(event);
     expect(osClient.getAll()).toHaveLength(0);
   });
 
@@ -334,6 +324,7 @@ function makeRelayedNote(overrides: Record<string, unknown> = {}) {
     type: 'Note',
     attributedTo: RELAYED_AUTHOR,
     content: '<p>Relayed #fediverse post</p>',
+    searchableBy: AS_PUBLIC,
     to: [AS_PUBLIC],
     cc: [`${RELAYED_AUTHOR}/followers`],
     published: '2026-12-01T10:00:00Z',

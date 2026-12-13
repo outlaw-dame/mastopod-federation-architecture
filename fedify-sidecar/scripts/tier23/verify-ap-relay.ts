@@ -233,6 +233,12 @@ try {
         visibility: "public",
         isPublicActivity: true,
         isPublicIndexable: true,
+        // The trusted local provider handoff supplies explicit actor consent.
+        searchConsent: {
+          raw: [], isPublic: true, explicitlySet: true, source: "actor_indexable",
+          objectSearchableBy: [], actorSearchableBy: [], actorIndexable: true,
+          actorIndexableExplicit: true,
+        },
         deliveryPlanIntentId: intentId,
         deliveryPlanSchema: "ap.delivery-plan.v1",
       },
