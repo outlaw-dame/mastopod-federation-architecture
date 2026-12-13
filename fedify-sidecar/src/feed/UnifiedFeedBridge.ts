@@ -5,8 +5,8 @@
  * view of ALL public social content regardless of origin protocol.
  *
  * Sources consumed:
- *   canonical.v1             — local AP (→AT projected) + AT (→AP projected) intents
- *                              These arrive already serialized as CanonicalV1Event JSON.
+ *   canonical.v1             — shared AP/AT canonical intents, including private events.
+ *                              Only explicitly public content/lifecycle events are admitted.
  *   ap.stream2.remote-public.v1 — remote AP activities federated from external servers
  *                              (Mastodon, Pixelfed, etc.) that were never AT-projected.
  *                              These arrive as ActivityEvent JSON and are translated
@@ -33,12 +33,11 @@ import { MANUAL_RESOLVE_COMMIT_POLICY } from "../streams/kafka-commit-policy.js"
 import { Kafka, logLevel, type Consumer, type EachBatchPayload } from "kafkajs";
 import { logger } from "../utils/logger.js";
 import type { DurableStreamSubscriptionService } from "./DurableStreamSubscriptionService.js";
-import type { StreamEnvelope } from "./DurableStreamContracts.js";
+import { StreamEnvelopeSchema, type StreamEnvelope } from "./DurableStreamContracts.js";
 import type { TranslationContext } from "../protocol-bridge/ports/ProtocolBridgePorts.js";
 import { ActivityPubToCanonicalTranslator } from "../protocol-bridge/activitypub/ActivityPubToCanonicalTranslator.js";
 import { serializeCanonicalIntent } from "../protocol-bridge/canonical/CanonicalIntentPublisher.js";
 import { DefaultRetryClassifier } from "../protocol-bridge/workers/Retry.js";
-import type { ActivityEvent } from "../streams/redpanda-producer.js";
 import { ensureRedpandaCompressionCodec } from "../streams/kafka-compression.js";
 
 // ---------------------------------------------------------------------------
@@ -80,6 +79,54 @@ function buildObserveOnlyContext(): TranslationContext {
 
 function encodeCursor(partition: number, offset: string): string {
   return Buffer.from(JSON.stringify({ p: partition, o: offset })).toString("base64url");
+}
+
+const PUBLIC_CONTENT_KINDS = new Set([
+  "PostCreate", "PostEdit", "PostDelete", "PostInteractionPolicyUpdate",
+  "PollCreate", "PollEdit", "PollDelete", "ReactionAdd", "ReactionRemove",
+  "ShareAdd", "ShareRemove", "ProfileUpdate",
+]);
+const PUBLIC_EVENT_FIELDS = new Set([
+  "canonicalIntentId", "kind", "sourceProtocol", "sourceEventId", "visibility",
+  "actor", "object", "mentions", "content", "createdAt", "observedAt", "timestamp",
+]);
+function record(input: unknown): Record<string, unknown> | null {
+  return input !== null && typeof input === "object" && !Array.isArray(input)
+    ? input as Record<string, unknown> : null;
+}
+
+/** Public observation is not the internal canonical log. Require explicit
+ * public content, not private reports, DMs, votes or unknown audiences.
+ * Current origin freshness, viewer policy and durable replay remain gates. */
+export function buildPublicUnifiedEnvelope(input: unknown, partition: number, offset: string): StreamEnvelope | null {
+  const event = record(input);
+  if (!event || event["visibility"] !== "public" || typeof event["kind"] !== "string" ||
+      !PUBLIC_CONTENT_KINDS.has(event["kind"]) ||
+      typeof event["sourceProtocol"] !== "string" ||
+      !["activitypub", "atproto", "activitypods"].includes(event["sourceProtocol"]) ||
+      typeof event["sourceEventId"] !== "string" || !event["sourceEventId"] || !record(event["actor"]) ||
+      Object.keys(event).some(key => !PUBLIC_EVENT_FIELDS.has(key))) return null;
+  const envelope = StreamEnvelopeSchema.safeParse({
+    stream: "unified", eventId: event["canonicalIntentId"], cursor: encodeCursor(partition, offset),
+    occurredAt: event["createdAt"], schema: "canonical.intent.v1", payload: input,
+  });
+  return envelope.success ? envelope.data : null;
+}
+
+/** Respect source exclusions before translation. Legacy missing metadata
+ * still requires an explicitly public translated audience. */
+export async function translatePublicStream2Envelope(input: unknown, partition: number, offset: string,
+  translator: Pick<ActivityPubToCanonicalTranslator, "translate">,
+  context: TranslationContext): Promise<StreamEnvelope | null> {
+  const event = record(input);
+  const activity = record(event?.["activity"]);
+  const meta = record(event?.["meta"]);
+  if (!activity || (event?.["meta"] !== undefined && !meta) ||
+      (meta?.["visibility"] !== undefined && meta["visibility"] !== "public") ||
+      meta?.["isPublicActivity"] === false || meta?.["isPublicIndexable"] === false) return null;
+  const intent = await translator.translate(activity, context);
+  if (!intent || intent.visibility !== "public") return null;
+  return buildPublicUnifiedEnvelope(serializeCanonicalIntent(intent), partition, offset);
 }
 
 // ---------------------------------------------------------------------------
@@ -247,71 +294,14 @@ export class UnifiedFeedBridge {
   // Internal: event handlers
   // -------------------------------------------------------------------------
 
-  /**
-   * canonical.v1 events are already CanonicalV1Event — forward as-is to
-   * the unified stream.
-   */
-  private async handleCanonicalEvent(
-    parsed: unknown,
-    partition: number,
-    offset: string,
-  ): Promise<void> {
-    const event = parsed as Partial<{ canonicalIntentId: string; createdAt: string }>;
-    if (!event.canonicalIntentId || !event.createdAt) {
-      logger.warn("UnifiedFeedBridge: canonical event missing required fields, skipping", {
-        canonicalIntentId: event.canonicalIntentId,
-      });
-      return;
-    }
-
-    const envelope: StreamEnvelope = {
-      stream: "unified",
-      eventId: event.canonicalIntentId,
-      cursor: encodeCursor(partition, offset),
-      occurredAt: event.createdAt,
-      schema: "canonical.intent.v1",
-      payload: parsed,
-    };
-
-    this.service.publish(envelope);
+  /** Keep the canonical log intact; fan out only its public subset. */
+  private async handleCanonicalEvent(parsed: unknown, partition: number, offset: string): Promise<void> {
+    const envelope = buildPublicUnifiedEnvelope(parsed, partition, offset);
+    if (envelope) this.service.publish(envelope);
   }
 
-  /**
-   * stream2 events are ActivityEvent (raw AP). We translate the nested
-   * `activity` object to CanonicalV1Event shape using the observe-only
-   * TranslationContext (no AT writes, no network calls).
-   */
-  private async handleStream2Event(
-    parsed: unknown,
-    partition: number,
-    offset: string,
-  ): Promise<void> {
-    const ev = parsed as Partial<ActivityEvent>;
-    const activity = ev.activity;
-
-    if (!activity || typeof activity !== "object") {
-      return;
-    }
-
-    // Translate the raw AP activity object into a CanonicalIntent.
-    const intent = await this.translator.translate(activity, this.observeCtx);
-    if (!intent) {
-      // Untranslatable activity type (e.g. Reject, Block, Move) — silently skip.
-      return;
-    }
-
-    // Produce the same CanonicalV1Event wire format as CanonicalIntentPublisher.
-    const v1Event = serializeCanonicalIntent(intent);
-
-    const envelope: StreamEnvelope = {
-      stream: "unified",
-      eventId: intent.canonicalIntentId,
-      cursor: encodeCursor(partition, offset),
-      occurredAt: intent.createdAt,
-      schema: "canonical.intent.v1",
-      payload: v1Event,
-    };
-
-    this.service.publish(envelope);
+  private async handleStream2Event(parsed: unknown, partition: number, offset: string): Promise<void> {
+    const envelope = await translatePublicStream2Envelope(parsed, partition, offset, this.translator, this.observeCtx);
+    if (envelope) this.service.publish(envelope);
   }
 }
