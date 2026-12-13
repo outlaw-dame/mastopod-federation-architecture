@@ -26,6 +26,16 @@ function credentials(env: Env, role: Role) {
 }
 
 export function readOpenSearchTransportConfig(role: Role = 'writer', env: Env = process.env): OpenSearchTransportConfig {
+  if (env.OPENSEARCH_REQUIRE_TLS !== undefined && !['true','false'].includes(env.OPENSEARCH_REQUIRE_TLS)) {
+    throw new Error('Invalid OpenSearch hosted TLS setting');
+  }
+  if (env.OPENSEARCH_REQUIRE_TLS === 'true') {
+    const roles = (['writer','reader','bootstrap'] as const).map(r => credentials(env,r));
+    if (roles.some(r => !r.username || !r.password) || new Set(roles.map(r=>r.username)).size !== roles.length ||
+        new Set(roles.map(r=>r.password)).size !== roles.length) {
+      throw new Error('OpenSearch hosted roles require distinct credentials');
+    }
+  }
   const {username,password} = credentials(env,role);
   return {
     opensearchUrl: env.OPENSEARCH_URL ?? env.OPENSEARCH_NODE ?? 'http://localhost:9200',
