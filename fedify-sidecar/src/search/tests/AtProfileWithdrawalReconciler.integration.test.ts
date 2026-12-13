@@ -1,0 +1,75 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import pg from 'pg';
+import { Client } from '@opensearch-project/opensearch';
+import { randomUUID } from 'node:crypto';
+import { PostgresAtProfileConsentFence, passesAtProfileConsentFence } from '../service/PostgresAtProfileConsentFence.js';
+import { reconcileAtProfileWithdrawal } from '../service/AtProfileWithdrawalReconciler.js';
+import { DefaultOpenSearchClient, DefaultOpenSearchAuthorClient } from '../writer/OpenSearchClient.js';
+import { OpenSearchBootstrapService } from '../service/OpenSearchBootstrapService.js';
+
+const enabled=process.env['CI']==='true'&&process.env['PAPEL_CONSENT_PROJECTION_PROOF']==='confirmed';
+const a='3jzfcijpj2z2a',b='3jzfcijpj2z2b',c='3jzfcijpj2z2c',d='3jzfcijpj2z2d';
+const date='2026-12-13T00:00:00.000Z';
+const url='http://127.0.0.1:19207';
+const poolFor=(role:string)=>new pg.Pool({connectionString:process.env['PAPEL_CONSENT_'+role.toUpperCase()+'_TEST_URL'],max:2,connectionTimeoutMillis:3000,statement_timeout:5000,lock_timeout:2000});
+const did=()=> 'did:plc:'+randomUUID();
+
+describe.skipIf(!enabled)('durable withdrawal and real projection reconciliation',()=>{
+  const observerPool=poolFor('observer'),purgerPool=poolFor('purger');
+  const observer=new PostgresAtProfileConsentFence(observerPool);
+  const store=new PostgresAtProfileConsentFence(purgerPool);
+  const client=new Client({node:url,maxRetries:0,requestTimeout:30000});
+  const content=new DefaultOpenSearchClient(client),authors=new DefaultOpenSearchAuthorClient(client);
+  const purge={content,authors};
+  beforeAll(async()=>{
+    const info=await client.info();
+    expect(info.body.cluster_name).toBe('papel-consent-projection-ci');
+    expect(info.body.version.number).toBe('3.10.1');
+    const bootstrap=new OpenSearchBootstrapService({opensearchUrl:url,opensearchSslVerify:true,freshIndexCodec:'zstd',maxRetries:5,baseRetryDelayMs:100,maxRetryDelayMs:2000,bootstrapTimeoutMs:60000});
+    try{await bootstrap.bootstrap();}finally{await bootstrap.close();}
+  },70000);
+  afterAll(async()=>{await Promise.all([observerPool.end(),purgerPool.end(),client.close()]);});
+  async function seed(id:string){
+    await content.upsert(id,{stableDocId:id,protocolPresence:['at'],sourceKind:'remote',author:{did:id},text:'Synthetic consent fixture',createdAt:date,indexedAt:date,isDeleted:false});
+    await authors.upsert(id,{stableAuthorId:id,did:id,protocolPresence:['at'],sourceKind:'remote',displayName:'Synthetic fixture',updatedAt:date,searchConsentPublic:true});
+  }
+  it('reconciles exact content and author projections and leaves unrelated fixtures intact',async()=>{
+    const id=did(),other=did();
+    await observer.observe(id,a,'allow');
+    await seed(id);
+    await seed(other);
+    const denied=await observer.observe(id,b,'deny');
+    expect(denied.purge_pending).toBe(true);
+    expect(await reconcileAtProfileWithdrawal(id,store,purge)).toBe('acknowledged');
+    expect(await content.get(id)).toBeNull();
+    expect(await authors.get(id)).toBeNull();
+    expect(await content.get(other)).not.toBeNull();
+    expect(await authors.get(other)).not.toBeNull();
+    expect(await reconcileAtProfileWithdrawal(id,store,purge)).toBe('no_pending');
+    expect(passesAtProfileConsentFence(await store.read(id),c)).toBe(false);
+  },30000);
+  it('retains pending state when the second projection has not completed',async()=>{
+    const id=did();
+    await seed(id);
+    const denied=await observer.observe(id,b,'deny');
+    await expect(reconcileAtProfileWithdrawal(id,store,{content,authors:{async deleteByDid(){throw new Error('fixture author store unavailable');}}})).rejects.toThrow('fixture author store unavailable');
+    expect(await store.read(id)).toEqual(denied);
+    expect(await content.get(id)).toBeNull();
+    expect(await authors.get(id)).not.toBeNull();
+    expect(await reconcileAtProfileWithdrawal(id,store,purge)).toBe('acknowledged');
+    expect(await authors.get(id)).toBeNull();
+  },30000);
+  it('does not acknowledge a superseded generation and reconciles the latest receipt',async()=>{
+    const id=did();
+    await seed(id);
+    await observer.observe(id,b,'deny');
+    expect(await reconcileAtProfileWithdrawal(id,store,{content,authors:{async deleteByDid(target){
+      await authors.deleteByDid(target);
+      await observer.observe(id,c,'allow');
+      await observer.observe(id,d,'deny');
+    }}})).toBe('superseded');
+    expect(await store.read(id)).toMatchObject({revision:d,decision:'deny',purge_pending:true});
+    expect(await reconcileAtProfileWithdrawal(id,store,purge)).toBe('acknowledged');
+    expect(await store.read(id)).toMatchObject({revision:d,decision:'deny',purge_pending:false});
+  },30000);
+});
