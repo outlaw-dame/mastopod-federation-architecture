@@ -23,6 +23,8 @@ papel_search_writer:
         - "indices:data/write/delete*"
         - "indices:data/write/bulk*"
         - "indices:admin/refresh*"
+        - "indices:admin/get"
+        - "indices:admin/exists"
 papel_search_bootstrap:
   cluster_permissions:
     - "cluster:monitor/main"
