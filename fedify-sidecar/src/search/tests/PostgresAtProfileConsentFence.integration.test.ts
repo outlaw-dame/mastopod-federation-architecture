@@ -43,6 +43,21 @@ describe.skipIf(!enabled || restarting)('restricted durable profile consent stor
     expect(passesAtProfileConsentFence(current,a)).toBe(false);
     expect(passesAtProfileConsentFence(current,c)).toBe(true);
   });
+  it('reconciles historical withdrawals without rolling back the current decision',async()=>{
+    const id=did();
+    await observe.observe(id,d,'allow');
+    const first=await observe.observe(id,a,'deny');
+    expect(first).toMatchObject({revision:d,decision:'allow',blocked_through:a,purge_pending:true});
+    const next=await observe.observe(id,b,'deny');
+    expect(next).toMatchObject({revision:d,decision:'allow',blocked_through:b,purge_pending:true});
+    expect(await purge.acknowledgePurge(first)).toBe(false);
+    expect(await purge.acknowledgePurge(next)).toBe(true);
+    const current=await reader.read(id);
+    expect(await observe.observe(id,a,'deny')).toEqual(current);
+    expect(await observe.observe(id,b,'deny')).toEqual(current);
+    expect(passesAtProfileConsentFence(current,b)).toBe(false);
+    expect(passesAtProfileConsentFence(current,d)).toBe(true);
+  });
   it('quarantines inconsistent observations at the same verified revision',async()=>{
     const id=did();
     await observe.observe(id,b,'allow');
