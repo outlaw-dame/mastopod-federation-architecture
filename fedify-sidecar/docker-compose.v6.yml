@@ -47,7 +47,7 @@ services:
   # Tier-3 rebuildable public-query projection. OS2 selected lexical/faceted
   # OpenSearch as the current runtime; vector search is not an active requirement.
   opensearch:
-    image: opensearchproject/opensearch:3.8.0
+    image: opensearchproject/opensearch:3.10.1
     container_name: fedify-opensearch
     environment:
       discovery.type: single-node
@@ -64,8 +64,8 @@ services:
         soft: 65536
         hard: 65536
     ports:
-      - '9200:9200'
-      - '9600:9600'
+      - '127.0.0.1:9200:9200'
+      - '127.0.0.1:9600:9600'
     volumes:
       - opensearch_data:/usr/share/opensearch/data
     healthcheck:

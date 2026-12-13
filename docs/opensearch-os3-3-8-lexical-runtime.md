@@ -89,3 +89,7 @@ The historical `dual` selector was not mirroring: it wrote content to Qdrant, wr
 Do not change an existing deployment from Qdrant/dual to OpenSearch merely by replacing an environment variable. Consumer offsets, shared completion markers and aliases may describe earlier Qdrant writes, and an OpenSearch index may be incomplete or stale. Before cutover, keep public serving disabled; inventory both stores and retained source history; rebuild into a separately qualified OpenSearch generation with independent replay state and current origin consent; verify deletions, aliases, coverage, restart and rollback behavior; then switch the read/write boundary together. Do not expose or restore the old Qdrant store as a fallback. This change does not delete data, alter hosting, or perform that migration.
 
 Future semantic retrieval must justify its own model and quality/cost SLO. A secondary vector index, if selected, is a rebuildable derived projection, never an independent authorization authority or a competing primary content index.
+
+## December 2026 superseding candidate
+
+OpenSearch 3.10.1 replaces 3.8.0 as the candidate V6 version; the previous measurements and original OS3 evidence above remain historical. The 3.10.1 qualification retains the existing lexical-only mapping, writer, retrieval and lifecycle proof, exact-version assertion and current locked JS client 2.13.0. A client upgrade is a distinct compatibility change; do not substitute an untested lockfile. See [upgrade gate](opensearch-3-10-1-upgrade-gate.md).

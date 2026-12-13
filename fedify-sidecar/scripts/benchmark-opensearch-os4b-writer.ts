@@ -98,7 +98,7 @@ const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.len
 
 try {
   const info: any = await native.info();
-  if (!String(info.body?.version?.number ?? '').startsWith('3.8.')) throw new Error('requires OpenSearch 3.8.x');
+  if (String(info.body?.version?.number ?? '') !== '3.10.1') throw new Error('requires OpenSearch 3.10.1');
   const raw: any[] = [];
   for (let repeat = 1; repeat <= repeats; repeat++) {
     const order: Array<'individual' | 'batch'> = repeat % 2 === 0 ? ['batch', 'individual'] : ['individual', 'batch'];

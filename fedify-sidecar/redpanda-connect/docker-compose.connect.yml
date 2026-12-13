@@ -20,7 +20,7 @@ services:
   # OpenSearch (shared auxiliary search/audit dependency)
   # ============================================================================
   opensearch:
-    image: opensearchproject/opensearch:3.8.0
+    image: opensearchproject/opensearch:3.10.1
     container_name: fedify-opensearch
     environment:
       - discovery.type=single-node
@@ -28,7 +28,7 @@ services:
       - DISABLE_INSTALL_DEMO_CONFIG=true
       - "OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m"
     ports:
-      - "9200:9200"
+      - "127.0.0.1:9200:9200"
     volumes:
       - opensearch_data:/usr/share/opensearch/data
     healthcheck:

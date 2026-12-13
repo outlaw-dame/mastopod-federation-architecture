@@ -111,7 +111,7 @@ jobs:
             -e DISABLE_SECURITY_PLUGIN=true \
             -e 'OPENSEARCH_JAVA_OPTS=-Xms768m -Xmx768m' \
             --memory=1536m --cpus=2 \
-            opensearchproject/opensearch:3.8.0
+            opensearchproject/opensearch:3.10.1
 
           ready=false
           for i in $(seq 1 90); do

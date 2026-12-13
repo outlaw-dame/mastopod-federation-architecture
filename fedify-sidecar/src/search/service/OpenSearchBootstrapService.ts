@@ -118,17 +118,20 @@ export class OpenSearchBootstrapService {
         if (indexName === CONTENT_INDEX) {
           await this.clearLegacyDefaultPipeline(indexName);
         }
-        await this.safeUpdateMappings(indexName, mapping.mappings);
+        await this.updateRequiredMappings(indexName, mapping.mappings);
         return;
       }
 
-      await this.client.indices.create({
+      const created = await this.client.indices.create({
         index: indexName,
         body: {
           settings: mapping.settings,
           mappings: mapping.mappings,
         },
       });
+      if (created.body?.['acknowledged'] !== true) {
+        throw new Error('[OpenSearchBootstrap] Index creation not acknowledged');
+      }
       logger.info('[OpenSearchBootstrap] Index created', { index: indexName });
     });
   }
@@ -141,7 +144,7 @@ export class OpenSearchBootstrapService {
    * lexical-only documents.
    */
   private async clearLegacyDefaultPipeline(indexName: string): Promise<void> {
-    await this.client.indices.putSettings({
+    const updated = await this.client.indices.putSettings({
       index: indexName,
       body: {
         index: {
@@ -149,29 +152,30 @@ export class OpenSearchBootstrapService {
         },
       },
     });
+    if (updated.body?.['acknowledged'] !== true) {
+      throw new Error('[OpenSearchBootstrap] Pipeline setting not acknowledged');
+    }
     logger.info('[OpenSearchBootstrap] Cleared legacy default ingest pipeline', {
       index: indexName,
     });
   }
 
-  private async safeUpdateMappings(
+  private async updateRequiredMappings(
     indexName: string,
     mappings: Record<string, unknown>,
   ): Promise<void> {
-    try {
-      const properties = (mappings as { properties?: Record<string, unknown> }).properties;
-      if (!properties) return;
-      await this.client.indices.putMapping({
-        index: indexName,
-        body: { properties },
-      });
-      logger.debug('[OpenSearchBootstrap] Mappings updated (additive)', { index: indexName });
-    } catch (error: unknown) {
-      logger.warn('[OpenSearchBootstrap] Additive mapping update rejected', {
-        index: indexName,
-        error: error instanceof Error ? error.message : String(error),
-      });
+    // A rejected required mapping is not a compatible query projection.
+    // Let the bounded bootstrap retry/deadline handling report failure.
+    const properties = (mappings as { properties?: Record<string, unknown> }).properties;
+    if (!properties) throw new Error('[OpenSearchBootstrap] Required mapping missing');
+    const updated = await this.client.indices.putMapping({
+      index: indexName,
+      body: { properties },
+    });
+    if (updated.body?.['acknowledged'] !== true) {
+      throw new Error('[OpenSearchBootstrap] Required mapping not acknowledged');
     }
+    logger.debug('[OpenSearchBootstrap] Required mappings updated', { indexName });
   }
 
   private async retryableOperation(

@@ -34,7 +34,7 @@ jobs:
             -e DISABLE_SECURITY_PLUGIN=true \
             -e 'OPENSEARCH_JAVA_OPTS=-Xms768m -Xmx768m' \
             --memory=1536m --cpus=2 \
-            opensearchproject/opensearch:3.8.0
+            opensearchproject/opensearch:3.10.1
           for i in $(seq 1 90); do
             if curl -fsS http://127.0.0.1:19200/_cluster/health | grep -qv '"status":"red"'; then exit 0; fi
             sleep 2
