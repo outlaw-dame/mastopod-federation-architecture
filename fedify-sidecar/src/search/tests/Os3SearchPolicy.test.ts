@@ -57,24 +57,61 @@ describe('OS3 search runtime policy', () => {
   it('does not force an OpenSearch refresh for normal content mutations', async () => {
     const update = vi.fn(async (_args: Record<string, unknown>) => ({ body: {} }));
     const deleteDocument = vi.fn(async (_args: Record<string, unknown>) => ({ body: {} }));
-    const deleteByQuery = vi.fn(async (_args: Record<string, unknown>) => ({ body: {} }));
+    const deleteByQuery = vi.fn();
+    const refresh = vi.fn();
     const client = {
       update,
       delete: deleteDocument,
       deleteByQuery,
+      indices: { refresh },
     };
     const store = new DefaultOpenSearchClient(client as any);
 
     await store.upsert('doc-1', { stableDocId: 'doc-1' } as any);
     await store.updateScripted('doc-1', 'ctx._source.x += params.delta', { delta: 1 });
     await store.delete('doc-1');
-    await store.deleteByAuthor({ canonicalId: 'actor-1' });
-
+ 
     for (const [args] of update.mock.calls) {
       expect(args).not.toHaveProperty('refresh');
     }
     expect(deleteDocument.mock.calls[0]?.[0]).not.toHaveProperty('refresh');
-    expect(deleteByQuery.mock.calls[0]?.[0]).not.toHaveProperty('refresh');
+    expect(deleteByQuery).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it('requires a refreshed snapshot and complete synchronous author/publication deletion receipt', async () => {
+    const refresh = vi.fn(async (_args: Record<string, unknown>) => ({ body: { _shards: { successful: 1, failed: 0 } } }));
+    const deleteByQuery = vi.fn(async (_args: Record<string, unknown>) => ({
+      body: { timed_out: false, version_conflicts: 0, failures: [], total: 2, deleted: 2 },
+    }));
+    const store = new DefaultOpenSearchClient({ indices: { refresh }, deleteByQuery });
+    await store.deleteByAuthor({ canonicalId: 'actor-1' });
+    await store.deleteByPublication('at://did:plc:example/site.standard.publication/one');
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(deleteByQuery).toHaveBeenCalledTimes(2);
+    expect(refresh.mock.invocationCallOrder[0]).toBeLessThan(deleteByQuery.mock.invocationCallOrder[0]!);
+    for (const [args] of deleteByQuery.mock.calls) {
+      expect(args).toMatchObject({ index: 'public-content-v1', conflicts: 'abort', wait_for_completion: true, refresh: true });
+    }
+    expect(deleteByQuery.mock.calls[0]?.[0]).toMatchObject({ body: { query: { bool: { should: [{ term: { 'author.canonicalId': 'actor-1' } }], minimum_should_match: 1 } } } });
+    expect(deleteByQuery.mock.calls[1]?.[0]).toMatchObject({ body: { query: { term: { publicationUri: 'at://did:plc:example/site.standard.publication/one' } } } });
+  });
+
+  it('refuses incomplete purge receipts without claiming lifecycle completion', async () => {
+    const ok = { timed_out: false, version_conflicts: 0, failures: [], total: 2, deleted: 2 };
+    const refresh = vi.fn().mockResolvedValue({ body: { _shards: { successful: 1, failed: 0 } } });
+    const deleteByQuery = vi.fn();
+    const store = new DefaultOpenSearchClient({ indices: { refresh }, deleteByQuery });
+    for (const body of [undefined, {}, { ...ok, timed_out: true },
+      { ...ok, version_conflicts: 1 }, { ...ok, failures: [{}] }, { ...ok, deleted: 1 },
+      { ...ok, total: -1, deleted: -1 }]) {
+      deleteByQuery.mockResolvedValueOnce({ body });
+      await expect(store.deleteByAuthor({ canonicalId: 'actor-1' })).rejects.toThrow('lifecycle deletion incomplete');
+    }
+    deleteByQuery.mockClear();
+    refresh.mockResolvedValueOnce({ body: { _shards: { successful: 1, failed: 1 } } });
+    await expect(store.deleteByPublication('publication-1')).rejects.toThrow('pre-refresh incomplete');
+    expect(deleteByQuery).not.toHaveBeenCalled();
   });
 
   it('does not force an OpenSearch refresh for author mutations', async () => {
