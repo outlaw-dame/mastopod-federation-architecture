@@ -21,6 +21,8 @@ export interface OpenSearchBootstrapConfig {
   baseRetryDelayMs: number;
   maxRetryDelayMs: number;
   bootstrapTimeoutMs: number;
+  /** Fresh-index codec candidate only; never changes existing index settings. */
+  freshIndexCodec?: 'default' | 'zstd';
 }
 
 type CanonicalIndexMapping = typeof PublicContentMapping | typeof PublicAuthorMapping;
@@ -127,7 +129,9 @@ export class OpenSearchBootstrapService {
       const created = await this.client.indices.create({
         index: indexName,
         body: {
-          settings: mapping.settings,
+          settings: this.config.freshIndexCodec === 'zstd'
+            ? { ...mapping.settings, index: { ...mapping.settings.index, codec: 'zstd', 'codec.compression_level': 1 } }
+            : mapping.settings,
           mappings: mapping.mappings,
         },
       });
@@ -229,7 +233,10 @@ export class OpenSearchBootstrapService {
 }
 
 export function createOpenSearchBootstrapConfig(): OpenSearchBootstrapConfig {
+  const codec = process.env['OPENSEARCH_FRESH_INDEX_CODEC'] ?? 'default';
+  if (codec !== 'default' && codec !== 'zstd') throw new Error('Invalid OPENSEARCH_FRESH_INDEX_CODEC');
   return {
+    freshIndexCodec: codec,
     opensearchUrl: process.env['OPENSEARCH_URL'] ?? 'http://localhost:9200',
     opensearchUsername: process.env['OPENSEARCH_USERNAME'],
     opensearchPassword: process.env['OPENSEARCH_PASSWORD'],

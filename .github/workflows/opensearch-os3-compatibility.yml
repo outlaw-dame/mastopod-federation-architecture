@@ -75,6 +75,7 @@ jobs:
         working-directory: fedify-sidecar
         env:
           OPENSEARCH_URL: http://127.0.0.1:19200
+          OPENSEARCH_FRESH_INDEX_CODEC: zstd
         run: npx tsx scripts/smoke-opensearch-3-8.ts
 
       - name: Run focused OS3 unit tests

@@ -88,6 +88,31 @@ describe('OpenSearchBootstrapService', () => {
     expect(contentBody.mappings?.properties?.embeddingUpdatedAt).toBeUndefined();
   });
 
+  it('creates fresh content and author indices with explicitly selected Zstd level 1', async () => {
+    const calls: StubCallRecord[] = [];
+    const stub = buildHealthyClusterStub(calls);
+    const service = new OpenSearchBootstrapService({ ...FAST_CONFIG, freshIndexCodec: 'zstd' });
+    (service as any).client = stub;
+    await service.bootstrap();
+    expect(stub.indices.create).toHaveBeenCalledTimes(2);
+    for (const call of calls.filter(call => call.method === 'indices.create')) {
+      expect(call.args[1]).toMatchObject({ settings: { index: { codec: 'zstd', 'codec.compression_level': 1 } } });
+    }
+    expect(stub.indices.putSettings).not.toHaveBeenCalled();
+  });
+
+  it('does not change existing index codecs even when fresh Zstd is selected', async () => {
+    const stub = buildAlreadyExistsStub([]);
+    const service = new OpenSearchBootstrapService({ ...FAST_CONFIG, freshIndexCodec: 'zstd' });
+    (service as any).client = stub;
+    await service.bootstrap();
+    expect(stub.indices.create).not.toHaveBeenCalled();
+    expect(stub.indices.putSettings).toHaveBeenCalledTimes(1);
+    expect(stub.indices.putSettings).toHaveBeenCalledWith({
+      index: 'public-content-v1', body: { index: { default_pipeline: '_none' } },
+    });
+  });
+
   it('checks cluster health before writes', async () => {
     const calls: StubCallRecord[] = [];
     const stub = buildHealthyClusterStub(calls);

@@ -25,6 +25,7 @@ const bootstrapConfig: OpenSearchBootstrapConfig = {
   baseRetryDelayMs: 250,
   maxRetryDelayMs: 2_000,
   bootstrapTimeoutMs: 60_000,
+  freshIndexCodec: process.env['OPENSEARCH_FRESH_INDEX_CODEC'] === 'zstd' ? 'zstd' : 'default',
 };
 
 const bootstrap = new OpenSearchBootstrapService(bootstrapConfig);
@@ -44,6 +45,14 @@ try {
 
   await bootstrap.bootstrap();
   await assertFreshLexicalMapping();
+  if (bootstrapConfig.freshIndexCodec === 'zstd') {
+    for (const index of ['public-content-v1', 'public-author-v1']) {
+      const settings = await native.indices.getSettings({ index, flat_settings: true });
+      const actual = settings.body?.[index]?.settings as Record<string, unknown> | undefined;
+      assert(actual?.['index.codec'] === 'zstd', 'fresh index codec must be zstd');
+      assert(String(actual?.['index.codec.compression_level']) === '1', 'fresh index compression level must be 1');
+    }
+  }
   await exerciseRepositoryWriterAndClients();
   await exerciseLexicalSearchBoundary();
   await exerciseLifecycleDeletionReceipt();
