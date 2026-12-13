@@ -327,6 +327,14 @@ export class PublicContentIndexWriter {
   async onDelete(event: SearchPublicDeleteV1): Promise<void> {
     const resolvedId = await this.resolveDeleteStableDocId(event.stableDocId);
 
+    if (event.apOwner) {
+      // An alias alone does not establish authority to remove another
+      // author's indexed document, especially a cross-protocol stand-in.
+      const existing = await this.osClient.get(resolvedId);
+      if (existing?.ap?.objectUri !== event.apOwner.objectUri ||
+          existing.author?.apUri !== event.apOwner.actorUri) return;
+    }
+
     // A bridged copy going away removes only that copy; the original stays.
     const copyUri = event.stableDocId.replace(/^(ap|at):/, '');
     if (resolvedId !== event.stableDocId) {
