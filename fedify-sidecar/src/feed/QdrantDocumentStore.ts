@@ -92,11 +92,16 @@ export class QdrantDocumentStore implements SearchDocumentStore {
     }
 
     const should: Array<Record<string, unknown>> = [];
-    for (const canonicalUri of input.canonicalUris) {
-      should.push({ key: "canonicalContentId", match: { value: canonicalUri } });
+    // Qdrant "should" already requires at least one match. Group exact
+    // values by field rather than emitting one condition per identifier.
+    if (input.canonicalUris.size) {
+      should.push({ key: "canonicalContentId", match: { any: [...input.canonicalUris] } });
     }
-    for (const apObjectId of input.activityPubObjectIds) {
-      should.push({ key: "ap.objectUri", match: { value: apObjectId } });
+    if (input.atUris?.size) {
+      should.push({ key: "at.uri", match: { any: [...input.atUris] } });
+    }
+    if (input.activityPubObjectIds.size) {
+      should.push({ key: "ap.objectUri", match: { any: [...input.activityPubObjectIds] } });
     }
 
     if (should.length > 0) {
@@ -104,7 +109,6 @@ export class QdrantDocumentStore implements SearchDocumentStore {
         filter: {
           must: [{ key: "isDeleted", match: { value: false } }],
           should,
-          min_should: 1,
         },
         limit: Math.min(should.length * 100, 500),
       });

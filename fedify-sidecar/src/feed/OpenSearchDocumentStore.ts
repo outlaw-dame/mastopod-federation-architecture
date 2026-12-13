@@ -87,6 +87,9 @@ export class OpenSearchDocumentStore implements SearchDocumentStore {
     if (input.canonicalUris.size > 0) {
       shouldClauses.push({ terms: { canonicalContentId: [...input.canonicalUris] } });
     }
+    if (input.atUris?.size) {
+      shouldClauses.push({ terms: { "at.uri": [...input.atUris] } });
+    }
     if (input.activityPubObjectIds.size > 0) {
       shouldClauses.push({ terms: { "ap.objectUri": [...input.activityPubObjectIds] } });
     }

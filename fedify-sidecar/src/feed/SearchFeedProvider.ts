@@ -3,6 +3,7 @@ import type { PublicContentDocument } from "../search/models/PublicContentDocume
 import type { PodFeedProvider, ResolvedFeedRequest } from "./PodFeedService.js";
 import type { FeedResponse, FeedSource } from "./contracts.js";
 import type { SearchDocumentStore } from "./SearchDocumentStore.js";
+import { indexedNativeAtPostUri } from "./NativeFeedReferences.js";
 
 export class SearchFeedProvider implements PodFeedProvider {
   constructor(
@@ -35,14 +36,15 @@ export class SearchFeedProvider implements PodFeedProvider {
     const items = candidateResult.candidates
       .map((candidate) => {
         const doc = documentsById.get(candidate.stableDocId);
-        if (!doc) {
+        if (!doc || doc.isDeleted !== false) {
           return null;
         }
         if (!matchesLangFilter(doc, filterLangSet)) {
           return null;
         }
 
-        const canonicalUri = selectCanonicalUri(doc);
+        const atUri = indexedNativeAtPostUri(doc);
+        const canonicalUri = selectCanonicalUri(doc, atUri);
         const activityPubObjectId = selectActivityPubObjectId(doc);
         if (!canonicalUri && !activityPubObjectId) {
           return null;
@@ -57,6 +59,7 @@ export class SearchFeedProvider implements PodFeedProvider {
           stableId: doc.stableDocId,
           canonicalUri: canonicalUri ?? undefined,
           activityPubObjectId: activityPubObjectId ?? undefined,
+          ...(atUri ? { atUri } : {}),
           source,
           score: Number.isFinite(candidate.score) ? candidate.score : undefined,
           publishedAt: normalizeIso(doc.createdAt) ?? undefined,
@@ -158,17 +161,14 @@ function isSafeDid(value: string | undefined): value is string {
   return Boolean(value && value.startsWith("did:") && !/[\u0000-\u001F\u007F]/.test(value));
 }
 
-function selectCanonicalUri(doc: PublicContentDocument): string | null {
+function selectCanonicalUri(doc: PublicContentDocument, atUri: string | undefined): string | null {
   if (isSafeUrl(doc.canonicalContentId)) {
     return doc.canonicalContentId;
   }
   if (isSafeUrl(doc.ap?.objectUri)) {
     return doc.ap.objectUri;
   }
-  if (isSafeUrl(doc.at?.uri)) {
-    return doc.at.uri;
-  }
-  return null;
+  return atUri ?? null;
 }
 
 function selectActivityPubObjectId(doc: PublicContentDocument): string | null {
