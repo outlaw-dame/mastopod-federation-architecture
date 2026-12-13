@@ -12,6 +12,7 @@ import { Kafka, Consumer, Producer, EachBatchPayload, IHeaders, logLevel } from 
 import { HttpAtIdentityResolver } from '../../at-adapter/ingress/HttpAtIdentityResolver.js';
 import { parsePublicHttpUrl, safeGet } from '../../utils/safeHttp.js';
 import { Client as OpenSearchNativeClient } from '@opensearch-project/opensearch';
+import { openSearchClientOptions, readOpenSearchTransportConfig, type OpenSearchTransportConfig } from './OpenSearchTransport.js';
 import { logger } from '../../utils/logger.js';
 import { resolveSearchBackend, type SearchBackend } from '../../config/v6-config.js';
 import { ApSearchProjector } from '../projectors/ApSearchProjector.js';
@@ -54,7 +55,7 @@ import { OutboxIntentDeduper, extractOutboxIntentId } from '../../utils/OutboxIn
 import { normalizePublicSearchConsent } from '../../utils/searchConsent.js';
 import { ensureRedpandaCompressionCodec } from '../../streams/kafka-compression.js';
 
-export interface SearchIndexerServiceConfig {
+export interface SearchIndexerServiceConfig extends OpenSearchTransportConfig {
   brokers: string[];
   clientId: string;
   groupId: string;
@@ -69,10 +70,6 @@ export interface SearchIndexerServiceConfig {
   /** Local ATProto repo commits; null to skip. */
   atCommitTopic?: string | null;
   dlqTopic: string;
-  opensearchUrl: string;
-  opensearchUsername?: string;
-  opensearchPassword?: string;
-  opensearchSslVerify: boolean;
   searchBackend: SearchBackend;
   redis: {
     get(key: string): Promise<string | null>;
@@ -156,11 +153,7 @@ export class SearchIndexerService {
     this.consumer = this.kafka.consumer({ groupId: config.groupId });
     this.producer = this.kafka.producer();
 
-    const osNative = new OpenSearchNativeClient(
-      config.opensearchUsername
-        ? { node: config.opensearchUrl, auth: { username: config.opensearchUsername, password: config.opensearchPassword ?? '' }, ssl: { rejectUnauthorized: config.opensearchSslVerify } }
-        : { node: config.opensearchUrl, ssl: { rejectUnauthorized: config.opensearchSslVerify } },
-    );
+    const osNative = new OpenSearchNativeClient(openSearchClientOptions(config));
     this.contentStore = new DefaultOpenSearchClient(osNative);
     this.authorStore = new DefaultOpenSearchAuthorClient(osNative);
 
@@ -713,10 +706,7 @@ export function createSearchIndexerService(
       'at.commit.v1',
     ),
     dlqTopic: process.env['SEARCH_INDEXER_DLQ_TOPIC'] ?? 'ap.firehose.dlq.v1',
-    opensearchUrl: process.env['OPENSEARCH_URL'] ?? 'http://localhost:9200',
-    opensearchUsername: process.env['OPENSEARCH_USERNAME'],
-    opensearchPassword: process.env['OPENSEARCH_PASSWORD'],
-    opensearchSslVerify: process.env['OPENSEARCH_SSL_VERIFY'] !== 'false',
+    ...readOpenSearchTransportConfig('writer'),
     searchBackend: resolveSearchBackend(process.env['SEARCH_BACKEND']),
     redis: null,
     backpressureRetryDelayMs: parseBoundedInteger(process.env['SEARCH_INDEXER_BACKPRESSURE_RETRY_MS'], 10_000, 1, 600_000),
