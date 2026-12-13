@@ -42,10 +42,10 @@ export class ApSearchProjector {
     const activity = event.activity;
     if (!activity) return;
 
-    if (activity.type === 'Create' && activity.object?.type === 'Person') {
-      await this.projectActor(activity.object, event.origin === 'local');
-      return;
-    } else if (activity.type === 'Update' && activity.object?.type === 'Person') {
+    if ((activity.type === 'Create' || activity.type === 'Update') && activity.object?.type === 'Person') {
+      const actorUri = typeof activity.actor === 'string' ? activity.actor : activity.actor?.id;
+      if (typeof actorUri !== 'string' || actorUri !== activity.object.id ||
+          (event.actorUri !== undefined && event.actorUri !== actorUri)) return;
       await this.projectActor(activity.object, event.origin === 'local');
       return;
     }
@@ -118,6 +118,20 @@ export class ApSearchProjector {
       isPublicSearchIndexable(object, { consent: searchConsent });
 
     if (!shouldIndex) {
+      // An authenticated author's edit may withdraw search consent or public
+      // visibility. An ignored edit would leave the previous text searchable.
+      // Creates and relay copies remain no-ops when they lack consent.
+      if (activity.type === 'Update' &&
+          (event.actorUri === undefined || event.actorUri === actorUri)) {
+        const withdrawal: SearchPublicDeleteV1 = {
+          stableDocId: SearchDocIdStrategy.forRemoteAp(objectUri),
+          reason: 'search_consent_revoked',
+          deleteMode: 'hard',
+          deletedAt: new Date().toISOString(),
+          apOwner: { objectUri, actorUri },
+        };
+        await this.eventPublisher.publish('search.public.delete.v1', withdrawal as any);
+      }
       return;
     }
 
@@ -248,7 +262,7 @@ export class ApSearchProjector {
           canonicalId: identity.canonicalId,
           apUri,
           did: identity.atDid,
-          handle: identity.atHandle,
+          // A mutable display handle is not an authority for bulk removal.
         },
         reason: 'search_consent_revoked',
         deleteMode: 'hard',

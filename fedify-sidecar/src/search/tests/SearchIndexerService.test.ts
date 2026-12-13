@@ -250,6 +250,38 @@ describe('SearchIndexerService pipeline — FEP-268d consent gate', () => {
     expect(osClient.getAll()).toHaveLength(0);
   });
 
+  it('removes previously indexed text when its author edits away public consent', async () => {
+    for (const change of [
+      { content: '#NoSearch' },
+      { to: ['https://pod.example/alice/followers'], cc: ['https://www.w3.org/ns/activitystreams#Public'] },
+      { searchableBy: 'https://pod.example/alice' },
+    ]) {
+      const { osClient, projector } = buildPipeline();
+      await projector.onApFirehoseEvent(makeCreateNote());
+      const edit = makeCreateNote({ meta: undefined });
+      Object.assign(edit.activity, { type: 'Update', actor: { id: 'https://pod.example/alice', indexable: true } });
+      Object.assign(edit.activity.object, { attributedTo: 'https://pod.example/alice' }, change);
+      await projector.onApFirehoseEvent(edit);
+      expect(osClient.getAll()).toHaveLength(0);
+    }
+  });
+
+  it('does not let an unrelated profile or post update purge indexed content', async () => {
+    const { osClient, projector } = buildPipeline();
+    await projector.onApFirehoseEvent(makeCreateNote());
+    await projector.onApFirehoseEvent({
+      origin: 'remote', actorUri: 'https://pod.example/bob',
+      activity: { type: 'Update', actor: 'https://pod.example/bob',
+        object: { type: 'Person', id: 'https://pod.example/alice', indexable: false } },
+    });
+    const edit = makeCreateNote({ origin: 'remote', actorUri: 'https://pod.example/bob', meta: undefined });
+    Object.assign(edit.activity, { type: 'Update', actor: { id: 'https://pod.example/bob', indexable: false } });
+    Object.assign(edit.activity.object, { attributedTo: 'https://pod.example/bob', content: '#NoSearch' });
+    await projector.onApFirehoseEvent(edit);
+    expect(osClient.getAll()).toHaveLength(1);
+    expect(osClient.getAll()[0]!.text).toBe('Hello world');
+  });
+
   it('removes existing documents when an actor revokes public search consent', async () => {
     const { osClient, projector } = buildPipeline();
 

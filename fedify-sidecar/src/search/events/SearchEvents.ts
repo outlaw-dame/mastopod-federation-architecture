@@ -109,6 +109,8 @@ export interface SearchPublicPartialUpdateV1 {
  */
 export interface SearchPublicDeleteV1 {
   stableDocId: string;
+  /** Exact AP ownership guard for a consent-withdrawing edit. */
+  apOwner?: { objectUri: string; actorUri: string };
   reason:
     | 'ap_tombstone'
     | 'at_delete'
