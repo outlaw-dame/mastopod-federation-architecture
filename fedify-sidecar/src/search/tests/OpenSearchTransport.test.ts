@@ -1,8 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { createServer } from 'node:https';
+import type { AddressInfo } from 'node:net';
+import { Client } from '@opensearch-project/opensearch';
 import { openSearchClientOptions, readOpenSearchTransportConfig } from '../service/OpenSearchTransport.js';
 
 const local = { opensearchUrl:'http://127.0.0.1:9200',opensearchSslVerify:false };
@@ -25,6 +28,11 @@ beforeAll(()=>{
   }
   ca=readFileSync(join(dir,'ca.pem'),'utf8');
   leaf=readFileSync(join(dir,'leaf.pem'),'utf8');
+  execFileSync('openssl',['req','-new','-newkey','rsa:2048','-nodes','-subj','/CN=Disposable server','-keyout',join(dir,'server.key'),'-out',join(dir,'server.csr')],{stdio:'ignore'});
+  for(const [name,ip] of [['valid','127.0.0.1'],['other','192.0.2.1']]){
+    writeFileSync(join(dir,name+'.ext'),'basicConstraints=critical,CA:FALSE\nsubjectAltName=IP:'+ip+'\nextendedKeyUsage=serverAuth\n');
+    execFileSync('openssl',['x509','-req','-in',join(dir,'server.csr'),'-CA',join(dir,'ca.pem'),'-CAkey',join(dir,'ca.key'),'-CAcreateserial','-days','1','-extfile',join(dir,name+'.ext'),'-out',join(dir,name+'.pem')],{stdio:'ignore'});
+  }
 });
 afterAll(()=>{ if(dir)rmSync(dir,{recursive:true,force:true}); });
 describe('OpenSearch transport policy',()=>{
@@ -58,6 +66,25 @@ describe('OpenSearch transport policy',()=>{
     expect(()=>readOpenSearchTransportConfig('writer',{...hosted,OPENSEARCH_READER_USERNAME:hosted.OPENSEARCH_USERNAME})).toThrow();
     expect(()=>readOpenSearchTransportConfig('writer',{...hosted,OPENSEARCH_BOOTSTRAP_PASSWORD:hosted.OPENSEARCH_PASSWORD})).toThrow();
   });
+  it('uses the real client TLS stack with explicit trust and hostname verification',async()=>{
+    for(const fixture of ['valid','other']){
+      const server=createServer({key:readFileSync(join(dir,'server.key')),cert:readFileSync(join(dir,fixture+'.pem'))},(_req,res)=>{
+        res.writeHead(200,{'content-type':'application/json'});
+        res.end(JSON.stringify({name:'disposable',version:{number:'3.10.1'}}));
+      });
+      await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
+      try {
+        const url='https://127.0.0.1:'+(server.address() as AddressInfo).port;
+        for(const trust of [undefined,ca]){
+          const client=new Client({...openSearchClientOptions({opensearchUrl:url,opensearchSslVerify:true,opensearchCaPem:trust}),maxRetries:0,requestTimeout:2000});
+          try {
+            if(fixture==='valid' && trust) expect((await client.info()).body.version.number).toBe('3.10.1');
+            else await expect(client.info()).rejects.toThrow();
+          }finally{await client.close();}
+        }
+      }finally{await new Promise<void>(resolve=>server.close(()=>resolve()));}
+    }
+  },15000);
   it('retains non-hosted single-credential compatibility over HTTPS',()=>{
     expect(readOpenSearchTransportConfig('reader',{OPENSEARCH_URL:tls.opensearchUrl,OPENSEARCH_USERNAME:'fixture',OPENSEARCH_PASSWORD:'fixture'})).toMatchObject({opensearchUsername:'fixture',opensearchSslVerify:true});
   });
