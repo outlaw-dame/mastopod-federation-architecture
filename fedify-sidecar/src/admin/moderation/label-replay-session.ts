@@ -1,6 +1,6 @@
 import type {Redis} from "ioredis";
 import {performance} from "node:perf_hooks";
-import {readLabelNegationCheckpoint,readIndexedLabelBackfill,readVerifiedLabelLivePage,
+import {readLabelNegationCheckpoint,readIndexedLabelBackfill,readVerifiedLabelLivePage,LabelProjectionLagError,
   type LabelNegationIndexKeys,type LabelReplayAuthority} from "./label-negation-index.js";
 
 export class LabelReplayCursorAheadError extends Error {
@@ -83,7 +83,33 @@ export class LabelReplaySession {
         events:Object.freeze(page.events.map(e=>Object.freeze({seq:e.seq,frame:e.frame})))});
       this.pending=delivery;
       return delivery;
-    }catch(error){this.close();throw error;}
+    }catch(error){
+      // Ordinary projection lag is not a broken stream: retain the exact
+      // position but never emit unverified or stale frames. All other
+      // failures, including authority closure, remain terminal.
+      if(!(error instanceof LabelProjectionLagError))this.close();
+      throw error;
+    }finally{this.busy=false;}
+  }
+  /** Recheck active generation and history head after asynchronous
+   * visibility admission, before the page's first socket send. A newly
+   * published retraction invalidates an unsent history page; reread from
+   * the same position. No atomic guarantee across the network send itself.
+   */
+  async validatePending(delivery:LabelReplayDelivery){
+    this.assertOpen();
+    if(this.busy||!this.pending||delivery!==this.pending){this.close();throw Error("Unknown label delivery");}
+    this.busy=true;
+    try{
+      const checkpoint=await readLabelNegationCheckpoint(this.redis,this.keys,this.authority,true);
+      this.assertOpen();
+      if(checkpoint.head<delivery.head||checkpoint.cursor<delivery.cursor)
+        throw Error("Label projection regressed after verified read");
+      if(delivery.phase==="history"&&(checkpoint.head!==delivery.head||checkpoint.cursor!==checkpoint.head)){
+        this.pending=null;
+        throw new LabelProjectionLagError();
+      }
+    }catch(error){if(!(error instanceof LabelProjectionLagError))this.close();throw error;}
     finally{this.busy=false;}
   }
   acknowledge(delivery:LabelReplayDelivery){

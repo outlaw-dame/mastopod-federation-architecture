@@ -7,6 +7,9 @@ import {labelAuthorityGeneration} from "./label-authority-generation.js";
 
 export type LabelReplayAuthority={did:string;key:KeyObject};
 type Authority=LabelReplayAuthority;
+export class LabelProjectionLagError extends Error {
+  constructor(){super('LABEL_NEGATION_INDEX_NOT_CURRENT');this.name='LabelProjectionLagError';}
+}
 const MAX_PAGE=64;
 const digest=(value:string)=>createHash("sha256").update(value).digest("hex");
 const generation=labelAuthorityGeneration;
@@ -84,7 +87,8 @@ checkFence(ARGV[#ARGV]=='strict')
 local cursor=integer(ARGV[2])
 local watermark=state()
 local source=head()
-if watermark~=source or source~=integer(ARGV[3]) then error('LABEL_NEGATION_INDEX_NOT_CURRENT') end
+if watermark>source then error('LABEL_NEGATION_WATERMARK_AHEAD') end
+if watermark~=source or source~=integer(ARGV[3]) then return {'lag'} end
 local count=#KEYS-4
 if count>64 or cursor+count>source then error('LABEL_NEGATION_PAGE') end
 local result={}
@@ -109,7 +113,7 @@ local count=#KEYS-4
 if cursor<0 or cursor>source or watermark>source or count>64 or cursor+count>source then
   error('LABEL_NEGATION_PAGE')
 end
-if watermark<cursor+count then error('LABEL_NEGATION_INDEX_NOT_CURRENT') end
+if watermark<cursor+count then return {'lag'} end
 for i=1,count do
   local field,neg,cts=validateRow(i,cursor)
   local previous=redis.call('HGET',KEYS[3],field)
@@ -180,6 +184,7 @@ export async function readIndexedLabelBackfill(redis:Redis,keys:IndexKeys,author
   const gen=generation(authority);
   const p=await prepare(redis,keys,authority,cursor,limit);
   const result=await redis.eval(FILTER,p.keys.length,...p.keys,gen,String(cursor),String(p.page.head),...p.args,requireActiveFence?'strict':'internal');
+  if(Array.isArray(result)&&result.length===1&&result[0]==="lag")throw new LabelProjectionLagError();
   if(!Array.isArray(result)||result.length!==p.rows.length||result.some(v=>v!==0&&v!==1))
     throw new Error("Invalid label negation replay response");
   return {head:p.page.head,cursor:p.page.cursor,events:p.rows.filter((_,i)=>result[i]===1).map(({seq,frame})=>({seq,frame}))};
@@ -193,6 +198,7 @@ export async function readVerifiedLabelLivePage(redis:Redis,keys:IndexKeys,autho
   const gen=generation(authority);
   const p=await prepare(redis,keys,authority,cursor,limit);
   const result=await redis.eval(LIVE,p.keys.length,...p.keys,gen,String(cursor),String(p.page.head),...p.args,requireActiveFence?'strict':'internal');
+  if(Array.isArray(result)&&result.length===1&&result[0]==="lag")throw new LabelProjectionLagError();
   if(typeof result!=="string"||!/^\d+$/u.test(result)||!Number.isSafeInteger(Number(result))||Number(result)<p.page.head)
     throw new Error("Invalid verified live label page");
   return {head:Number(result),cursor:p.page.cursor,events:p.rows.map(({seq,frame})=>({seq,frame}))};
