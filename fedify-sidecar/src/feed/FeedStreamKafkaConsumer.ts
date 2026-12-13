@@ -8,7 +8,7 @@
  * Topic → DurableStreamName mapping:
  *   ap.stream1.local-public.v1   → "stream1"
  *   ap.stream2.remote-public.v1  → "stream2"
- *   canonical.v1                 → "canonical"
+ *   canonical.v1                 → "canonical" (admitted public subset only)
  *
  * Firehose is intentionally excluded from the default set because it contains
  * the same messages as Stream1 + Stream2 combined.
@@ -19,7 +19,7 @@ import { logger } from "../utils/logger.js";
 import type { DurableStreamSubscriptionService } from "./DurableStreamSubscriptionService.js";
 import type { DurableStreamName, StreamEnvelope } from "./DurableStreamContracts.js";
 import type { ActivityEvent } from "../streams/redpanda-producer.js";
-import type { CanonicalV1Event } from "../streams/v6-topology.js";
+import { buildPublicCanonicalEnvelope } from "./PublicCanonicalObservation.js";
 import { ensureRedpandaCompressionCodec } from "../streams/kafka-compression.js";
 
 export interface FeedStreamKafkaConsumerOptions {
@@ -66,22 +66,12 @@ function buildActivityEnvelope(
   };
 }
 
-function buildCanonicalEnvelope(
+export function buildCanonicalEnvelope(
   partition: number,
   offset: string,
   parsed: unknown,
 ): StreamEnvelope | null {
-  const ev = parsed as Partial<CanonicalV1Event>;
-  if (!ev.canonicalIntentId || !ev.createdAt) return null;
-
-  return {
-    stream: "canonical",
-    eventId: ev.canonicalIntentId,
-    cursor: encodeCursor(partition, offset),
-    occurredAt: ev.createdAt,
-    schema: "canonical.intent.v1",
-    payload: parsed,
-  };
+  return buildPublicCanonicalEnvelope(parsed, "canonical", encodeCursor(partition, offset));
 }
 
 export class FeedStreamKafkaConsumer {

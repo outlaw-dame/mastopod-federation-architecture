@@ -39,6 +39,28 @@ Initial combined search: independent per-source pages and grouped results. Only 
 
 Acceptance: private/public/authorized app datasets with overlapping text; unrelated user/app excluded; own public opt-out searchable personally but absent globally; explicit shared selected resource visible only under exact grant; revoke between pages, app uninstall, origin delete/opt-out, duplicate/reordered source events, restart, partial backend outage, stale index and alias collision; absence of private content in public index, streams, logs, cursors and caches. Run against real storage and configured provider sessions. Do not activate new public routes or mark production complete before all relevant evidence qualifies.
 
+## Existing aggregation streams are the ingestion backbone (clarification)
+
+Papel created provider-wide aggregation because native ActivityPods outboxes and inboxes do not, by themselves, furnish a complete local/remote network-wide search and feed projection. Search adds a query/disclosure boundary, not a new collector. Retain the existing APDM and verified external AT ingestion authority. No new broker, independently crawling search indexer, or duplicate public content writer.
+
+| Existing source | Role and search consequence |
+| --- | --- |
+| ap.stream1.local-public.v1 | Committed local federation-public observations, including zero-recipient activities and unlisted. Local observation is not global search consent. |
+| ap.stream2.remote-public.v1 | Verified admitted remote federation-public AP activities; includes relevant relay observations. |
+| ap.firehose.v1 | Union of Stream1 and Stream2. Canonical AP content indexer reads this once; do not also index the constituent streams. |
+| ap.tombstones.v1 | Dedicated lifecycle/deletion events, separate from AP firehose. Must reconcile with content updates, including replay. |
+| at.firehose.raw.v1 / at.jetstream.unverified.v1 | Raw or low-trust intake, not index authority. |
+| at.ingress.v1 / at.commit.v1 | Verified external AT intake and native commits. SearchIndexerService consumes the qualified AT paths in addition to AP firehose and tombstones. |
+| canonical.v1 | Protocol-neutral internal intent log. May include restricted events; not a blanket public index or feed. |
+| unified | Observe-only realtime view of admitted canonical and remote AP content; current bridge coverage is not a claim of complete AP+AT aggregation or historical replay. |
+| SSE/WS and FEP-3ab2 adapters | Downstream delivery views, not authoritative record stores or a new ingestion pipeline. Public canonical fan-out uses shared admission; principal-bound private notifications remain separate. |
+
+The existing SearchIndexerService is the sole canonical AP public projection writer. It must retain stable semantic identity, source revision, deduplication and lifecycle gates, including cross-protocol alias proof. Raw topics must never serve as a substitute for an authorized search result. Federation-public observation and discovery eligibility are different; do not delete valid unlisted events from internal observation streams merely because they are excluded from search. The current public canonical admission checks event classification and shape only, not current native visibility, revision, author opt-out or viewer authorization. Those remain separate production gates.
+
+The existing real-time fan-out service is in-process and advertises no replay; retained broker topics are not evidence that every application subscription has durable replay. Inventory any external Durable Streams deployment/producer separately. The local/remote streams are seven-day default retention and AP firehose/tombstones/canonical are thirty-day default retention in V6 topology. This is not an indefinite archival guarantee; historical reindex needs an independently verified source/snapshot and current consent. Verify actual operator retention and topic aliases before rollout. Reuse provider-side inbox/outbox notifications and SAI-authorized read paths for personal/app data, not the public network aggregation streams.
+
+References: docs/activitypub-delivery-migration/STREAM1-LOCAL-OBSERVATION-AUTHORITY.md, docs/architecture/atproto-sync11-firehose-ordered-ingest.md, fedify-sidecar/src/streams/v6-topology.ts, fedify-sidecar/src/search/service/SearchIndexerService.ts, fedify-sidecar/src/feed/FeedStreamKafkaConsumer.ts, fedify-sidecar/src/feed/UnifiedFeedBridge.ts.
+
 ### Lifecycle purge receipt
 
 Author/publication deletion by query must not report successful application of a lifecycle event unless the searchable pre-refresh and synchronous deletion receipt both qualify. A normal content write does not force refresh; the exceptional purge refreshes before and after the deletion query. Retry incomplete outcomes through the existing ingestion retry/DLQ path, without calling them completed. This closes a projection acknowledgement gap, not cross-partition replay or concurrent source-version fencing. Current origin eligibility remains mandatory before result disclosure. Actual purge latency and cost must be measured under representative load.
