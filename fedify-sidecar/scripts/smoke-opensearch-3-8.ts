@@ -1,4 +1,7 @@
 import { Client as OpenSearchNativeClient } from '@opensearch-project/opensearch';
+import { randomBytes } from 'node:crypto';
+import { DefaultPublicSearchService } from '../src/search/queries/PublicSearchService.js';
+import { HybridQueryBuilder } from '../src/search/queries/HybridQueryBuilder.js';
 import {
   OpenSearchBootstrapService,
   type OpenSearchBootstrapConfig,
@@ -42,12 +45,14 @@ try {
   await bootstrap.bootstrap();
   await assertFreshLexicalMapping();
   await exerciseRepositoryWriterAndClients();
+  await exerciseLexicalSearchBoundary();
   await assertLegacyPipelineMigration();
 
   console.log(JSON.stringify({
     openSearchVersion: version,
     realContentWriter: 'passed',
     lexicalQuery: 'passed',
+    lexicalBoundaryWithFixtureEligibility: 'passed',
     contentCrud: 'passed',
     authorCrud: 'passed',
     scriptedUpdate: 'passed',
@@ -166,6 +171,87 @@ async function exerciseRepositoryWriterAndClients(): Promise<void> {
   await native.indices.refresh({ index: 'public-content-v1,public-author-v1' });
   assert((await contentStore.get('os3-doc-1')) === null, 'writer content delete failed');
   assert((await authorStore.get('os3-author-1')) === null, 'author delete failed');
+}
+
+/** Real OpenSearch client, writer, mapping and search_after contract. The
+ * eligibility authority is a controlled fixture, NOT a production authority.
+ * Run only in this existing disposable-cluster compatibility smoke. */
+async function exerciseLexicalSearchBoundary(): Promise<void> {
+  const now = new Date().toISOString();
+  const ids = ['os3-boundary-a', 'os3-boundary-b', 'os3-boundary-c', 'os3-boundary-deleted', 'os3-boundary-other-language'];
+  const allowed = new Set<string>();
+  const observed: string[][] = [];
+  const service = new DefaultPublicSearchService(
+    { search: params => native.search(params as any) },
+    new HybridQueryBuilder(),
+    {
+      cursorKey: randomBytes(32),
+      readEligibility: async (candidates, signal) => {
+        signal.throwIfAborted();
+        observed.push([...candidates]);
+        return new Map(candidates.map(id => [id, allowed.has(id)]));
+      },
+    },
+  );
+  try {
+    for (const id of ids) {
+      await contentWriter.onUpsert({
+        upsertKind: 'full', stableDocId: id, canonicalContentId: id,
+        protocolSource: 'ap', sourceKind: 'remote',
+        ap: { objectUri: `https://example.test/posts/${id}` },
+        author: { apUri: 'https://example.test/users/boundary' },
+        content: {
+          text: 'papelboundarysentinel', createdAt: now,
+          langs: [id.endsWith('other-language') ? 'fr' : 'en'], tags: ['boundary'],
+        },
+        indexedAt: now,
+      });
+    }
+    await contentWriter.onDelete({
+      stableDocId: ids[3]!, reason: 'ap_tombstone', deleteMode: 'soft', deletedAt: now,
+    });
+    await native.indices.refresh({ index: 'public-content-v1' });
+    const query = { query: 'papelboundarysentinel', langs: ['en'], tags: ['boundary'], limit: 2 };
+    // BM25 scores can differ across shards even for identical fixture text.
+    // Establish the real backend's sorted reference page rather than assuming
+    // equal scores or forcing all documents onto one shard.
+    const reference = await native.search({
+      index: 'public-content-v1', allow_partial_search_results: false,
+      body: {
+        ...new HybridQueryBuilder().buildLexicalQuery(query.query, [
+          { terms: { langs: query.langs } }, { terms: { tags: query.tags } },
+        ]),
+        size: 3, _source: false, track_total_hits: false, timeout: '2s',
+        sort: [{ _score: 'desc' }, { createdAt: 'desc' }, { stableDocId: 'asc' }],
+      },
+    });
+    const ordered = reference.body.hits.hits.map((hit: any) => String(hit._id));
+    assert(ordered.length === 3 && new Set(ordered).size === 3 &&
+      ids.slice(0, 3).every(id => ordered.includes(id)), 'unexpected real lexical reference set');
+    const first = ordered[0]!, rejected = ordered[1]!, last = ordered[2]!;
+    allowed.add(first); allowed.add(last);
+    const page = await service.search(query);
+    assert(page.results.length === 1 && page.results[0]?.stableDocId === first, 'first lexical page leaked or missed a candidate');
+    assert(page.cursor, 'first page lacks continuation after filtering');
+    assert(JSON.stringify(observed[0]) === JSON.stringify(ordered.slice(0, 2)), 'real candidate order/filter contract changed');
+    assert(!Buffer.from(page.cursor, 'base64url').toString('utf8').includes(rejected), 'cursor disclosed rejected ID');
+    const second = await service.search({ ...query, cursor: page.cursor });
+    assert(second.results.length === 1 && second.results[0]?.stableDocId === last && !second.cursor,
+      'real search_after did not terminate at the expected eligible candidate');
+    // A subsequent decision must be applied even before index deletion catches up.
+    allowed.delete(first);
+    const withdrawn = await service.search(query);
+    assert(withdrawn.results.length === 0 && Boolean(withdrawn.cursor), 'withdrawn candidate escaped current eligibility');
+    assert(observed.every(pageIds => !pageIds.includes(ids[3]!) && !pageIds.includes(ids[4]!)),
+      'deleted or wrong-language record reached eligibility check');
+  } finally {
+    for (const id of ids) {
+      await contentWriter.onDelete({
+        stableDocId: id, reason: 'moderation', deleteMode: 'hard', deletedAt: new Date().toISOString(),
+      });
+    }
+    await native.indices.refresh({ index: 'public-content-v1' });
+  }
 }
 
 async function assertLegacyPipelineMigration(): Promise<void> {
