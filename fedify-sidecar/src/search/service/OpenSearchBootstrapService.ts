@@ -10,13 +10,10 @@
 import { Client as OpenSearchNativeClient } from '@opensearch-project/opensearch';
 import { PublicContentMapping } from '../mappings/PublicContentMapping.js';
 import { PublicAuthorMapping } from '../mappings/PublicAuthorMapping.js';
+import { openSearchClientOptions, readOpenSearchTransportConfig, type OpenSearchTransportConfig } from './OpenSearchTransport.js';
 import { logger } from '../../utils/logger.js';
 
-export interface OpenSearchBootstrapConfig {
-  opensearchUrl: string;
-  opensearchUsername?: string;
-  opensearchPassword?: string;
-  opensearchSslVerify: boolean;
+export interface OpenSearchBootstrapConfig extends OpenSearchTransportConfig {
   maxRetries: number;
   baseRetryDelayMs: number;
   maxRetryDelayMs: number;
@@ -34,21 +31,9 @@ export class OpenSearchBootstrapService {
   private client: OpenSearchNativeClient;
 
   constructor(private readonly config: OpenSearchBootstrapConfig) {
-    const clientOpts: Record<string, unknown> = {
-      node: config.opensearchUrl,
-      ssl: { rejectUnauthorized: config.opensearchSslVerify },
-      requestTimeout: 30_000,
-      maxRetries: 0,
-    };
-
-    if (config.opensearchUsername) {
-      clientOpts['auth'] = {
-        username: config.opensearchUsername,
-        password: config.opensearchPassword ?? '',
-      };
-    }
-
-    this.client = new OpenSearchNativeClient(clientOpts);
+    this.client = new OpenSearchNativeClient({
+      ...openSearchClientOptions(config), requestTimeout: 30_000, maxRetries: 0,
+    });
   }
 
   async bootstrap(): Promise<void> {
@@ -237,10 +222,7 @@ export function createOpenSearchBootstrapConfig(): OpenSearchBootstrapConfig {
   if (codec !== 'default' && codec !== 'zstd') throw new Error('Invalid OPENSEARCH_FRESH_INDEX_CODEC');
   return {
     freshIndexCodec: codec,
-    opensearchUrl: process.env['OPENSEARCH_URL'] ?? 'http://localhost:9200',
-    opensearchUsername: process.env['OPENSEARCH_USERNAME'],
-    opensearchPassword: process.env['OPENSEARCH_PASSWORD'],
-    opensearchSslVerify: process.env['OPENSEARCH_SSL_VERIFY'] !== 'false',
+    ...readOpenSearchTransportConfig('bootstrap'),
     maxRetries: Number.parseInt(process.env['OPENSEARCH_BOOTSTRAP_MAX_RETRIES'] ?? '8', 10),
     baseRetryDelayMs: Number.parseInt(process.env['OPENSEARCH_BOOTSTRAP_RETRY_BASE_MS'] ?? '500', 10),
     maxRetryDelayMs: Number.parseInt(process.env['OPENSEARCH_BOOTSTRAP_RETRY_MAX_MS'] ?? '8000', 10),
