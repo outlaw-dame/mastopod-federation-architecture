@@ -100,15 +100,15 @@ function record(input: unknown): Record<string, unknown> | null {
  * Current origin freshness, viewer policy and durable replay remain gates. */
 export function buildPublicUnifiedEnvelope(input: unknown, partition: number, offset: string): StreamEnvelope | null {
   const event = record(input);
-  if (!event || event.visibility !== "public" || typeof event.kind !== "string" ||
-      !PUBLIC_CONTENT_KINDS.has(event.kind) ||
-      typeof event.sourceProtocol !== "string" ||
-      !["activitypub", "atproto", "activitypods"].includes(event.sourceProtocol) ||
-      typeof event.sourceEventId !== "string" || !event.sourceEventId || !record(event.actor) ||
+  if (!event || event["visibility"] !== "public" || typeof event["kind"] !== "string" ||
+      !PUBLIC_CONTENT_KINDS.has(event["kind"]) ||
+      typeof event["sourceProtocol"] !== "string" ||
+      !["activitypub", "atproto", "activitypods"].includes(event["sourceProtocol"]) ||
+      typeof event["sourceEventId"] !== "string" || !event["sourceEventId"] || !record(event["actor"]) ||
       Object.keys(event).some(key => !PUBLIC_EVENT_FIELDS.has(key))) return null;
   const envelope = StreamEnvelopeSchema.safeParse({
-    stream: "unified", eventId: event.canonicalIntentId, cursor: encodeCursor(partition, offset),
-    occurredAt: event.createdAt, schema: "canonical.intent.v1", payload: input,
+    stream: "unified", eventId: event["canonicalIntentId"], cursor: encodeCursor(partition, offset),
+    occurredAt: event["createdAt"], schema: "canonical.intent.v1", payload: input,
   });
   return envelope.success ? envelope.data : null;
 }
@@ -119,11 +119,11 @@ export async function translatePublicStream2Envelope(input: unknown, partition: 
   translator: Pick<ActivityPubToCanonicalTranslator, "translate">,
   context: TranslationContext): Promise<StreamEnvelope | null> {
   const event = record(input);
-  const activity = record(event?.activity);
-  const meta = record(event?.meta);
-  if (!activity || (event?.meta !== undefined && !meta) ||
-      (meta?.visibility !== undefined && meta.visibility !== "public") ||
-      meta?.isPublicActivity === false || meta?.isPublicIndexable === false) return null;
+  const activity = record(event?.["activity"]);
+  const meta = record(event?.["meta"]);
+  if (!activity || (event?.["meta"] !== undefined && !meta) ||
+      (meta?.["visibility"] !== undefined && meta["visibility"] !== "public") ||
+      meta?.["isPublicActivity"] === false || meta?.["isPublicIndexable"] === false) return null;
   const intent = await translator.translate(activity, context);
   if (!intent || intent.visibility !== "public") return null;
   return buildPublicUnifiedEnvelope(serializeCanonicalIntent(intent), partition, offset);
