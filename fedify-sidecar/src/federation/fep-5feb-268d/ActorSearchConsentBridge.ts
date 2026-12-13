@@ -53,6 +53,39 @@ function contextIncludesTootIndexable(value: unknown): boolean {
   );
 }
 
+const TOOT_DISCOVERABLE_IRI = "http://joinmastodon.org/ns#discoverable";
+const TOOT_DISCOVERABLE_SHORT = "toot:discoverable";
+const TOOT_DISCOVERABLE_CONTEXT = {
+  toot: "http://joinmastodon.org/ns#",
+  discoverable: TOOT_DISCOVERABLE_SHORT,
+} as const;
+
+function contextDefinesDiscoverable(value: unknown): boolean {
+  if (Array.isArray(value)) {
+    return value.some((entry) => contextDefinesDiscoverable(entry));
+  }
+  const record = asRecord(value);
+  if (!record || !("discoverable" in record)) {
+    return false;
+  }
+  const term = record["discoverable"];
+  const id = asRecord(term)?.["@id"] ?? term;
+  return id === TOOT_DISCOVERABLE_SHORT || id === TOOT_DISCOVERABLE_IRI;
+}
+
+/** The actor's toot:discoverable as ActivityPods states it, or null when it does not say. */
+export function getDiscoverableValue(actor: unknown): boolean | null {
+  const record = asRecord(actor);
+  if (!record) {
+    return null;
+  }
+  const raw = record["discoverable"] ?? record[TOOT_DISCOVERABLE_IRI] ?? record[TOOT_DISCOVERABLE_SHORT] ?? null;
+  if (typeof raw === "boolean") return raw;
+  if (raw === "true") return true;
+  if (raw === "false") return false;
+  return null;
+}
+
 function withContextEntry(record: Record<string, unknown>, entry: unknown): Record<string, unknown> {
   const existingContext = record["@context"];
   if (Array.isArray(existingContext)) {
@@ -100,7 +133,19 @@ export function withActorSearchConsentProperties(
     delete nextRecord["indexable"];
   }
 
+  // ActivityPods states discoverable for its own accounts (on unless the owner turned the Discoverable setting
+  // off), so servers like Mastodon can feature the profile or leave it out.
+  const discoverable = getDiscoverableValue(sourceRecord);
+  delete nextRecord[TOOT_DISCOVERABLE_IRI];
+  delete nextRecord[TOOT_DISCOVERABLE_SHORT];
+  if (discoverable !== null) {
+    nextRecord["discoverable"] = discoverable;
+  }
+
   let enriched = nextRecord;
+  if (typeof enriched["discoverable"] === "boolean" && !contextDefinesDiscoverable(enriched["@context"])) {
+    enriched = withContextEntry(enriched, TOOT_DISCOVERABLE_CONTEXT);
+  }
   if (searchableBy.length > 0 && !contextIncludesFep268d(enriched["@context"])) {
     enriched = withContextEntry(enriched, FEP_268D_CONTEXT);
   }
