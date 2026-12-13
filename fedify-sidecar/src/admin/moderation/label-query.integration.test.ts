@@ -414,7 +414,19 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       await publicRuntime.arm();
       expect((await (await queryPublicLabels(request(),publicRuntime.publication)).json()).labels).toEqual([]);
       await expect(publicRuntime.publish(privateRow,signal)).rejects.toThrow("publication refused");
-      await publicRuntime.publish({...publicRow,privateReason:"never public"} as typeof publicRow,signal);
+      const copies=await Promise.all([
+        publicRuntime.publish({...publicRow,privateReason:"never public"} as typeof publicRow,signal),
+        publicRuntime.publish({...publicRow,sig:Buffer.from(publicRow.sig as Uint8Array).toString("base64url")},signal),
+        publicRuntime.publish(publicRow,signal)
+      ]);
+      expect(copies).toEqual([{seq:1},{seq:1},{seq:1}]);
+      const restarted=createIsolatedPublicLabelPublication({redis,privatePrefix,authority,
+        readEvidence:async identity=>identity.digest===allowed.digest?{...allowed,audience:"public",current:true}:null});
+      expect(await restarted.publish(publicRow,signal)).toEqual({seq:1});
+      expect(await redis.hget(publicPrefix+":label:public-identity:v1",allowed.digest)).toBe("1");
+      const rawPublicStore=new RedisModerationBridgeStore(redis,{prefix:publicPrefix});
+      await expect(rawPublicStore.addAtLabel(publicRow)).rejects.toThrow("requires signed identity");
+      await expect(rawPublicStore.addVerifiedAtLabel(publicRow,authority)).rejects.toThrow("requires signed identity");
       expect((await queryPublicLabels(request(),publicRuntime.publication)).status).toBe(503);
       expect(await publicRuntime.advanceProjection()).toMatchObject({head:1,cursor:1,caughtUp:true});
       const published=await queryPublicLabels(request(),publicRuntime.publication);
@@ -432,7 +444,13 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       current=false;
       expect(await subscriber.mayDeliver(page.events[0]!,signal)).toBe(false);
       expect((await queryPublicLabels(request(),publicRuntime.publication)).status).toBe(503);
-      current=true;closeDuringRead=true;
+      current=true;
+      const identityKey=publicPrefix+":label:public-identity:v1";
+      await redis.hdel(identityKey,allowed.digest);
+      expect((await queryPublicLabels(request(),publicRuntime.publication)).status).toBe(503);
+      await expect(publicRuntime.publish(publicRow,signal)).rejects.toThrow("IDENTITY_INDEX_MISMATCH");
+      await redis.hset(identityKey,allowed.digest,"1");
+      closeDuringRead=true;
       // Close generation while independently checking the row. Even a true
       // visibility response cannot turn a closed generation into a 200.
       expect((await queryPublicLabels(request(),publicRuntime.publication)).status).toBe(503);
@@ -441,7 +459,7 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       await expect(publicRuntime.publish(publicRow,signal)).rejects.toThrow("GENERATION_FENCE");
     }finally{
       for(const p of [privatePrefix,publicPrefix])
-        await redis.del(...["seq","index","1","2","negation:v1","publication-fence:v1","by-subject:"+uri].map(k=>p+":label:"+k));
+        await redis.del(...["seq","index","1","2","negation:v1","publication-fence:v1","public-identity:v1","by-subject:"+uri].map(k=>p+":label:"+k));
     }
   });
   it("filters multiple patterns and source across pages and refuses a missing indexed row",async()=>{

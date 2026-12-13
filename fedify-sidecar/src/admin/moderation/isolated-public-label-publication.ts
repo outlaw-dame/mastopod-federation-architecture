@@ -67,11 +67,16 @@ export function createIsolatedPublicLabelPublication(options:{
       signal.throwIfAborted();
       // Existing atomic append checks the generation at the write boundary.
       // A subsequent visibility change still requires read-side re-admission.
-      await store.addVerifiedAtLabel(candidate,authority);
+      const seq=await store.addIdempotentPublicLabel(candidate,authority);
+      return Object.freeze({seq});
     },
-    advanceProjection:()=>coordinator.advance(),
+    async advanceProjection(){
+      await checkpoint();
+      return coordinator.advance();
+    },
     publication:Object.freeze({store:queryStore,admission,validateCurrent}),
     async openSubscription(cursor:number|undefined,signal:AbortSignal){
+      await checkpoint();
       const session=await LabelReplaySession.open(options.redis,keys,authority,{cursor,signal});
       return {session,mayDeliver:admission.frame};
     }
