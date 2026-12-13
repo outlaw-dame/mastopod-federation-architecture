@@ -467,10 +467,7 @@ export interface ModerationBridgeDeps {
   }): Promise<Response>;
 
   /** Explicit public-only store and independently qualified admission. Never default to internal decisions. */
-  publicLabelPublication?: {
-    store:Pick<ModerationBridgeStore,"listAtLabels">;
-    admission:import("./public-label-admission.js").PublicLabelAdmission;
-  };
+  publicLabelPublication?:import("./label-query.js").PublicLabelQueryPublication;
 
   /** AT label emitter with signing support */
   labelEmitter: AtLabelEmitter;

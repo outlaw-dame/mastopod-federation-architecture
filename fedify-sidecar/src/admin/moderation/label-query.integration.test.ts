@@ -400,11 +400,19 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       now:()=>"2026-12-12T00:00:00.000Z"});
     const privateRow=await emitter.emit({uri,val:"private"}),publicRow=await emitter.emit({uri,val:"public"});
     const allowed=publicLabelIdentity(publicRow);
-    let current=true,closeDuringRead=false;
+    let current=true,closeDuringRead=false,advanceDuringRead=false;
+    const another=await emitter.emit({uri,val:"other-public"});
+    const otherAllowed=publicLabelIdentity(another);
     const publicRuntime=createIsolatedPublicLabelPublication({redis,privatePrefix,authority,
       readEvidence:async identity=>{
         if(closeDuringRead){closeDuringRead=false;await publicRuntime.close();}
-        return identity.digest===allowed.digest?{...allowed,audience:"public",current}:null;
+        if(advanceDuringRead){
+          advanceDuringRead=false;
+          await publicRuntime.publish(another,new AbortController().signal);
+          await publicRuntime.advanceProjection();
+        }
+        const matched=identity.digest===allowed.digest?allowed:identity.digest===otherAllowed.digest?otherAllowed:null;
+        return matched?{...matched,audience:"public",current}:null;
       }});
     const request=()=>new Request("https://labeler.example/?uriPatterns=*");
     const signal=new AbortController().signal;
@@ -434,7 +442,7 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       const labels=(await published.json()).labels;
       expect(labels.map((x:{val:string})=>x.val)).toEqual(["public"]);
       expect(labels[0]).not.toHaveProperty("privateReason");
-      expect((await privateStore.listAtLabels()).labels.map(x=>x.val).sort()).toEqual(["private","public"]);
+      expect((await privateStore.listAtLabels()).labels.map(x=>x.val).sort()).toEqual(["other-public","private","public"]);
       const stored=JSON.parse((await redis.get(publicPrefix+":label:1"))!);
       expect(stored).not.toHaveProperty("privateReason");
       const subscriber=await publicRuntime.openSubscription(0,signal);
@@ -450,6 +458,10 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       expect((await queryPublicLabels(request(),publicRuntime.publication)).status).toBe(503);
       await expect(publicRuntime.publish(publicRow,signal)).rejects.toThrow("IDENTITY_INDEX_MISMATCH");
       await redis.hset(identityKey,allowed.digest,"1");
+      advanceDuringRead=true;
+      expect((await queryPublicLabels(request(),publicRuntime.publication)).status).toBe(503);
+      expect(await publicRuntime.advanceProjection()).toMatchObject({head:2,cursor:2,caughtUp:true});
+      expect((await queryPublicLabels(request(),publicRuntime.publication)).status).toBe(200);
       closeDuringRead=true;
       // Close generation while independently checking the row. Even a true
       // visibility response cannot turn a closed generation into a 200.
@@ -459,7 +471,7 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       await expect(publicRuntime.publish(publicRow,signal)).rejects.toThrow("GENERATION_FENCE");
     }finally{
       for(const p of [privatePrefix,publicPrefix])
-        await redis.del(...["seq","index","1","2","negation:v1","publication-fence:v1","public-identity:v1","by-subject:"+uri].map(k=>p+":label:"+k));
+        await redis.del(...["seq","index","1","2","3","negation:v1","publication-fence:v1","public-identity:v1","by-subject:"+uri].map(k=>p+":label:"+k));
     }
   });
   it("filters multiple patterns and source across pages and refuses a missing indexed row",async()=>{
