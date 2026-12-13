@@ -16,7 +16,7 @@ import {RedisModerationBridgeStore} from "./store.redis.js";
 import {queryNativeLabels,queryPublicLabels} from "./label-query.js";
 import {createIsolatedPublicLabelPublication} from "./isolated-public-label-publication.js";
 import {publicLabelIdentity} from "./public-label-admission.js";
-import {createRedisLabelDisclosureAuthority,type SubjectDisclosureState} from "./label-disclosure-authority.js";
+import {createRedisLabelDisclosureReader,createRedisLabelDisclosureWriter,type SubjectDisclosureState} from "./label-disclosure-authority.js";
 const enabled=process.env["LABEL_QUERY_REDIS_INTEGRATION"]==="1";
 describe.runIf(enabled)("native label query on real Valkey",()=>{
   const prefix="label-query-proof:"+randomUUID();
@@ -494,8 +494,10 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       if(block){notifyRead?.();return new Promise<SubjectDisclosureState>(resolve=>{pendingRead=resolve;});}
       return {...subject};
     };
-    const policy=createRedisLabelDisclosureAuthority({redis,namespace,sourceAuthority:"origin-policy",readSubject});
-    const runtime=createIsolatedPublicLabelPublication({redis,privatePrefix,authority,readEvidence:policy.readEvidence});
+    const options={namespace,sourceAuthority:"origin-policy",readSubject};
+    const reader=createRedisLabelDisclosureReader({...options,redis:{hmget:redis.hmget.bind(redis)}});
+    const policy=createRedisLabelDisclosureWriter({...options,redis});
+    const runtime=createIsolatedPublicLabelPublication({redis,privatePrefix,authority,readEvidence:reader});
     const req=()=>new Request("https://labeler.example/?uriPatterns=*");
     const allow={identity,decision:"allow" as const,operationId:randomUUID(),expectedRevision:0 as const,subjectEpoch:"visibility-1"};
     try{
@@ -503,7 +505,9 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       await expect(runtime.publish(row,signal)).rejects.toThrow("publication refused");
       expect(await policy.applyDecision({...allow,subjectEpoch:"wrong"},signal)).toBe("conflict");
       expect(await policy.applyDecision(allow,signal)).toBe("committed-current");
-      const restarted=createRedisLabelDisclosureAuthority({redis,namespace,sourceAuthority:"origin-policy",readSubject});
+      const restarted=createRedisLabelDisclosureWriter({...options,redis});
+      const restartedReader=createRedisLabelDisclosureReader({...options,redis:{hmget:redis.hmget.bind(redis)}});
+      const originalReceipt=await redis.hget(key,identity.digest+":1");
       expect(await restarted.applyDecision(allow,signal)).toBe("committed-current");
       expect(await runtime.publish(row,signal)).toEqual({seq:1});
       await runtime.advanceProjection();
@@ -517,7 +521,7 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       // revocation during I/O; production origin epochs must never regress.
       const entered=new Promise<void>(resolve=>{notifyRead=resolve;});
       block=true;
-      const checking=restarted.readEvidence(identity,signal);
+      const checking=restartedReader(identity,signal);
       await entered;
       const revoke={identity,decision:"revoke" as const,operationId:randomUUID(),expectedRevision:1 as const};
       expect(await policy.applyDecision(revoke,signal)).toBe("committed-current");
@@ -525,16 +529,28 @@ describe.runIf(enabled)("native label query on real Valkey",()=>{
       expect(await checking).toBeNull();
       expect(await restarted.applyDecision(revoke,signal)).toBe("committed-current");
       expect(await restarted.applyDecision(allow,signal)).toBe("conflict");
-      expect(await restarted.readEvidence(identity,signal)).toBeNull();
+      expect(await restartedReader(identity,signal)).toBeNull();
       expect((await queryPublicLabels(req(),runtime.publication)).status).toBe(503);
-      const stored=JSON.parse((await redis.hget(key,identity.digest))!);
+      expect(await redis.hget(key,identity.digest+":1")).toBe(originalReceipt);
+      const stored=JSON.parse((await redis.hget(key,identity.digest+":2"))!);
       expect(stored).toMatchObject({decision:"revoke",revision:2,subjectEpoch:null});
       expect(stored).not.toHaveProperty("label");
       const absent={...identity,digest:"a".repeat(64)};
       expect(await policy.applyDecision({identity:absent,decision:"revoke",operationId:randomUUID(),expectedRevision:0},signal)).toBe("committed-current");
       expect(await policy.applyDecision({...allow,identity:absent},signal)).toBe("conflict");
-      await redis.hset(key,identity.digest,JSON.stringify({...stored,privateReason:"corrupt"}));
-      expect(await policy.readEvidence(identity,signal)).toBeNull();
+      const lostIdentity={...identity,digest:"b".repeat(64)};
+      const lostWriter=createRedisLabelDisclosureWriter({...options,redis:{
+        hmget:redis.hmget.bind(redis),
+        eval:(async(...args:Parameters<Redis["eval"]>)=>{await redis.eval(...args);throw Error("lost reply");}) as Redis["eval"]
+      }});
+      const lost={...allow,identity:lostIdentity,operationId:randomUUID()};
+      expect(await lostWriter.applyDecision(lost,signal)).toBe("committed-current");
+      expect(await restarted.applyDecision(lost,signal)).toBe("committed-current");
+      expect(await restartedReader(lostIdentity,signal)).toMatchObject({digest:lostIdentity.digest,current:true});
+      await redis.hset(key,lostIdentity.digest+":1",JSON.stringify({...JSON.parse((await redis.hget(key,lostIdentity.digest+":1"))!),privateReason:"corrupt"}));
+      expect(await restartedReader(lostIdentity,signal)).toBeNull();
+      await redis.hdel(key,identity.digest+":1");
+      expect(await restartedReader(identity,signal)).toBeNull();
     }finally{
       block=false;pendingRead?.({...subject});
       await redis.del(key,...[privatePrefix,publicPrefix].flatMap(p=>["seq","index","1","negation:v1","publication-fence:v1","public-identity:v1","by-subject:"+uri].map(k=>p+":label:"+k)));

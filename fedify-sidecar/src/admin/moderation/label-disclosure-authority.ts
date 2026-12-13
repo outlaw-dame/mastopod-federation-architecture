@@ -60,37 +60,26 @@ function decode(raw:string):Receipt{
   if(JSON.stringify(receipt)!==raw)refuse(); // exact canonical stored schema, no extra fields
   return receipt;
 }
-// One exact compare-and-set on the independent decision store. Revocation
-// is terminal for this immutable signed digest. A stale allow can never
-// overwrite a tombstone, even following restart or a lost acknowledgement.
+// Each digest has at most two immutable receipt fields. There is no
+// duplicate mutable head: current = rev2 ?? rev1, read in one HMGET.
+// Exact pair CAS prevents changing either historical or current receipt.
 const CAS=`
-local before=redis.call('HGET',KEYS[1],ARGV[1])
-if before==ARGV[3] then return 1 end
-if (before or '')~=ARGV[2] then return 0 end
-redis.call('HSET',KEYS[1],ARGV[1],ARGV[3])
+local rows=redis.call('HMGET',KEYS[1],ARGV[1],ARGV[2])
+if (rows[1] or '')~=ARGV[3] or (rows[2] or '')~=ARGV[4] then return 0 end
+local field=ARGV[5]
+if field~=ARGV[1] and field~=ARGV[2] then return redis.error_reply('LABEL_DISCLOSURE_RECEIPT_FIELD') end
+if redis.call('HEXISTS',KEYS[1],field)==1 then return redis.error_reply('LABEL_DISCLOSURE_RECEIPT_OCCUPIED') end
+redis.call('HSET',KEYS[1],field,ARGV[6])
 return 1
 `;
-/** Explicit independent disclosure authority. Only provider policy code
- * may hold the decision writer; it must authorize the operator and exact
- * public release before calling applyDecision. A label signature, content
- * being indexed, or anonymous reachability never mints an allow receipt.
- *
- * This stores disclosure decisions, NOT copies of content, private report
- * reasons, moderation actions or origin visibility state. Reader checks
- * the authoritative origin's current visibility epoch on EVERY admission
- * and rereads the exact receipt after external I/O. No cached allow.
- *
- * Use a separately authorized durable connection and namespace; this
- * candidate is not a route, production credential provisioning, or an
- * implementation of the origin visibility authority itself.
- */
-export function createRedisLabelDisclosureAuthority(options:{
-  redis:Redis;namespace:string;sourceAuthority:string;readSubject:CurrentSubjectDisclosureReader
-}){
+interface AuthorityOptions {
+  namespace:string;sourceAuthority:string;readSubject:CurrentSubjectDisclosureReader;
+}
+function authorityContext(options:AuthorityOptions){
   if(typeof options.namespace!=="string"||!/^[a-zA-Z0-9:_-]{1,120}$/u.test(options.namespace)||
     typeof options.sourceAuthority!=="string"||!TOKEN.test(options.sourceAuthority))refuse();
   const key="label-disclosure-authority:v1:"+options.namespace;
-  const authority=options.sourceAuthority,redis=options.redis,readSubject=options.readSubject;
+  const authority=options.sourceAuthority,readSubject=options.readSubject;
   async function sourceCurrent(identity:Identity,epoch:string,signal:AbortSignal){
     signal.throwIfAborted();
     const current=await readSubject(Object.freeze({uri:identity.uri,...(identity.cid!==undefined?{cid:identity.cid}:{})}),signal);
@@ -98,21 +87,53 @@ export function createRedisLabelDisclosureAuthority(options:{
     return current!==null&&current.authority===authority&&current.epoch===epoch&&current.current===true&&
       current.audience==="public"&&current.uri===identity.uri&&current.cid===identity.cid;
   }
-  const readEvidence:PublicLabelEvidenceReader=async(input,signal)=>{
+  const fields=(identity:Identity)=>[identity.digest+":1",identity.digest+":2"] as const;
+  async function receipts(redis:Pick<Redis,"hmget">,identity:Identity){
+    const rows=await redis.hmget(key,...fields(identity));
+    if(!Array.isArray(rows)||rows.length!==2||rows.some(row=>row!==null&&typeof row!=="string"))refuse();
+    const [first,second]=rows;
+    const initial=first===null?null:decode(first!);
+    const final=second===null?null:decode(second!);
+    if(initial&&(initial.revision!==1||initial.authority!==authority||!sameIdentity(initial.identity,identity)))refuse();
+    if(final&&(!initial||initial.decision!=="allow"||final.revision!==2||final.decision!=="revoke"||
+      final.authority!==authority||!sameIdentity(final.identity,identity)||initial.operationId===final.operationId))refuse();
+    return {first:first??null,second:second??null,current:final??initial};
+  }
+  return {key,authority,sourceCurrent,fields,receipts};
+}
+type ReceiptPair={first:string|null;second:string|null};
+const samePair=(a:ReceiptPair,b:ReceiptPair)=>a.first===b.first&&a.second===b.second;
+/** Read-only capability. Production connection must have only the exact
+ * independent receipt namespace's HMGET permission. No label store or
+ * decision writer is needed by public query/subscription processes.
+ */
+export function createRedisLabelDisclosureReader(options:AuthorityOptions&{redis:Pick<Redis,"hmget">}):PublicLabelEvidenceReader{
+  const {receipts,sourceCurrent}=authorityContext(options),redis=options.redis;
+  return async(input,signal)=>{
     try{
       signal.throwIfAborted();
-      const identity=canonicalIdentity(input),before=await redis.hget(key,identity.digest);
-      if(before===null)return null;
-      const receipt=decode(before);
-      if(receipt.authority!==authority||!sameIdentity(receipt.identity,identity)||receipt.decision!=="allow"||!receipt.subjectEpoch)
-        return null;
+      const identity=canonicalIdentity(input),before=await receipts(redis,identity),receipt=before.current;
+      if(!receipt||receipt.decision!=="allow"||!receipt.subjectEpoch)return null;
       if(!await sourceCurrent(identity,receipt.subjectEpoch,signal))return null;
-      const after=await redis.hget(key,identity.digest);
+      const after=await receipts(redis,identity);
       signal.throwIfAborted();
-      if(after!==before)return null;
+      if(!samePair(before,after))return null;
       return Object.freeze({...identity,audience:"public",current:true});
     }catch{return null;}
   };
+}
+/** Separate write capability. Only independently authenticated provider
+ * policy code may hold it; the caller must authorize the operator and
+ * exact disclosure before calling. Never infer allow from a label
+ * signature, index result, or anonymous reachability.
+ *
+ * Two immutable receipts maximum per exact signed digest. No raw label,
+ * report details, duplicate subject visibility state, or cached allow.
+ * "committed-current" confirms the receipt, not ongoing source visibility;
+ * every disclosure uses the separate reader and fresh origin evidence.
+ */
+export function createRedisLabelDisclosureWriter(options:AuthorityOptions&{redis:Pick<Redis,"hmget"|"eval">}){
+  const {key,authority,fields,receipts,sourceCurrent}=authorityContext(options),redis=options.redis;
   async function applyDecision(input:DisclosureDecision,signal:AbortSignal):Promise<"committed-current"|"conflict"|"reconciliation-required">{
     signal.throwIfAborted();
     const identity=canonicalIdentity(input.identity);
@@ -123,29 +144,30 @@ export function createRedisLabelDisclosureAuthority(options:{
       (decision==="revoke"&&subjectEpoch!==undefined))refuse();
     const next=canonicalReceipt({identity,authority,operationId,revision:expectedRevision===0?1:2,decision,
       subjectEpoch:decision==="allow"?subjectEpoch!:null});
-    const raw=JSON.stringify(next),before=await redis.hget(key,identity.digest);
-    const current=before===null?null:decode(before);
-    if(current&&(current.authority!==authority||!sameIdentity(current.identity,identity)))refuse();
-    if(before===raw){
+    const raw=JSON.stringify(next),before=await receipts(redis,identity),current=before.current;
+    const target=expectedRevision===0?"first":"second";
+    if(before[target]===raw&&current?.revision===next.revision){
       if(decision==="allow"&&!await sourceCurrent(identity,subjectEpoch!,signal))return "conflict";
-      const confirmed=await redis.hget(key,identity.digest);
+      const confirmed=await receipts(redis,identity);
       signal.throwIfAborted();
-      return confirmed===raw?"committed-current":"conflict";
+      return samePair(before,confirmed)?"committed-current":"conflict";
     }
-    if((current?.revision??0)!==expectedRevision||current?.decision==="revoke")return "conflict";
+    if((current?.revision??0)!==expectedRevision||current?.decision==="revoke"||current?.operationId===operationId)
+      return "conflict";
     if(decision==="allow"&&!await sourceCurrent(identity,subjectEpoch!,signal))return "conflict";
     signal.throwIfAborted();
+    const [first,second]=fields(identity);
     try{
-      const result=await redis.eval(CAS,1,key,identity.digest,before??"",raw);
+      const result=await redis.eval(CAS,1,key,first,second,before.first??"",before.second??"",target==="first"?first:second,raw);
       if(result===0)return "conflict";
       if(result!==1)return "reconciliation-required";
-    }catch{ /* Verify only the exact operation receipt; never blindly repeat. */ }
+    }catch{ /* Verify only the exact committed operation; never blindly repeat. */ }
     try{
-      const confirmed=await redis.hget(key,identity.digest);
+      const confirmed=await receipts(redis,identity);
       // A cancellation after a possible write must not claim rollback.
-      if(signal.aborted||confirmed!==raw)return "reconciliation-required";
+      if(signal.aborted||!samePair(confirmed,{...before,[target]:raw}))return "reconciliation-required";
       return "committed-current";
     }catch{return "reconciliation-required";}
   }
-  return Object.freeze({readEvidence,applyDecision});
+  return Object.freeze({applyDecision});
 }
