@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { isNativeAtPostUri } from "./NativeFeedReferences.js";
+import { isNativeAtPostUri, isNativeAtDocumentUri } from "./NativeFeedReferences.js";
 
 const CONTROL_CHARACTERS = /[\u0000-\u001F\u007F]/;
 const AT_URI_PREFIX = "at://";
@@ -151,11 +151,14 @@ export const FeedHintsSchema = z.object({
 
 export const NativeAtPostUriSchema = z.string().refine(isNativeAtPostUri, "Expected a DID-addressed native AT post URI");
 
+export const NativeAtDocumentUriSchema = z.string().refine(isNativeAtDocumentUri, "Expected a DID-addressed Standard.site document URI");
+
 export const FeedSkeletonSchema = z.object({
   stableId: OpaqueIdentifierSchema,
   canonicalUri: SafeResourceUriSchema.optional(),
   activityPubObjectId: SafeHttpUrlSchema.optional(),
   atUri: NativeAtPostUriSchema.optional(),
+  atDocumentUri: NativeAtDocumentUriSchema.optional(),
   source: FeedSourceSchema,
   score: z.number().finite().min(0).max(1_000_000).optional(),
   publishedAt: IsoDateTimeSchema.optional(),
@@ -187,9 +190,10 @@ export const HydrationItemInputSchema = z.object({
   canonicalUri: SafeResourceUriSchema.optional(),
   activityPubObjectId: SafeHttpUrlSchema.optional(),
   atUri: NativeAtPostUriSchema.optional(),
+  atDocumentUri: NativeAtDocumentUriSchema.optional(),
   source: FeedSourceSchema.optional(),
 }).superRefine((value, ctx) => {
-  if (!value.stableId && !value.canonicalUri && !value.activityPubObjectId && !value.atUri) {
+  if (!value.stableId && !value.canonicalUri && !value.activityPubObjectId && !value.atUri && !value.atDocumentUri) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       message: "hydration item must include at least one identifier",
@@ -224,7 +228,11 @@ export const HydratedMediaSchema = z.object({
 export const HydratedObjectSchema = z.object({
   id: SafeResourceUriSchema,
   atUri: NativeAtPostUriSchema.optional(),
+  atDocumentUri: NativeAtDocumentUriSchema.optional(),
   type: nonControlTrimmedString(128, "type"),
+  title: z.string().trim().min(1).max(500).optional(),
+  contentCompleteness: z.enum(["preview", "full"]).optional(),
+  mediaAvailability: z.enum(["none", "available", "partial", "unavailable"]).optional(),
   publishedAt: IsoDateTimeSchema.optional(),
   url: SafeHttpUrlSchema.optional(),
   content: z
@@ -261,6 +269,7 @@ export const HydrationOmittedReasonSchema = z.enum([
   "viewer_not_allowed",
   "invalid_request",
   "unsupported_source",
+  "full_content_unavailable",
   "temporarily_unavailable",
 ]);
 
