@@ -181,7 +181,7 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
 
     try {
       const authorization = await options.authorityClient.authorizeTopics(principal, parsed.data.topics);
-      if (authorization.deniedTopics.length > 0 || authorization.allowedTopics.length !== parsed.data.topics.length) {
+      if (!isExactTopicGrant(parsed.data.topics, authorization)) {
         metrics.fepStreamingControlRequestsTotal.inc({ endpoint: "subscriptions_add", outcome: "forbidden" });
         reply.code(403).send({
           error: "topic_forbidden",
@@ -282,6 +282,31 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
         outcome: error instanceof FepSessionStoreError ? error.code : "internal_error",
       });
       handleSessionStoreError(reply, error);
+      return;
+    }
+
+    // Re-check previously granted topics at connection time; a ticket is
+    // not a durable authorization grant. Bound requests to the existing
+    // subscription mutation batch size and require exact set equality.
+    try {
+      for (let offset = 0; offset < session.topics.length; offset += 32) {
+        const requested = session.topics.slice(offset, offset + 32);
+        const authorization = await options.authorityClient.authorizeTopics(principal, requested);
+        if (!isExactTopicGrant(requested, authorization)) {
+          reply.code(403).send({ error: "topic_forbidden" });
+          return;
+        }
+      }
+      const current = await options.sessionStore.loadControlSession(ticket, principal);
+      if (current.sessionId !== session.sessionId ||
+          !sameTopics(current.topics, session.topics)) {
+        reply.code(409).send({ error: "subscriptions_changed" });
+        return;
+      }
+      session = current;
+    } catch (error) {
+      if (error instanceof FepSessionStoreError) handleSessionStoreError(reply, error);
+      else handleAuthorityError(reply, error);
       return;
     }
 
@@ -456,18 +481,28 @@ function readTicketCookie(cookieHeader: string | undefined, cookieName: string):
   return ticket;
 }
 
+function sameTopics(left: readonly string[], right: readonly string[]): boolean {
+  const unique = new Set(left);
+  return unique.size === left.length && left.length === right.length &&
+    new Set(right).size === right.length && right.every(topic => unique.has(topic));
+}
+
+function isExactTopicGrant(
+  requested: readonly string[],
+  authorization: { allowedTopics: readonly string[]; deniedTopics: readonly unknown[] },
+): boolean {
+  return authorization.deniedTopics.length === 0 && sameTopics(requested, authorization.allowedTopics);
+}
+
 function getLastEventId(request: FastifyRequest): string | undefined {
   const headerValue = request.headers["last-event-id"];
   if (typeof headerValue !== "string") {
-    return undefined;
+    return headerValue === undefined ? undefined : "invalid";
   }
 
-  const normalized = headerValue.trim();
-  if (!normalized || normalized.length > 512) {
-    return undefined;
-  }
-
-  return normalized;
+  // An invalid supplied cursor must never become a fresh subscription.
+  if (!headerValue || headerValue.length > 512) return "invalid";
+  return headerValue;
 }
 
 function acceptsEventStream(request: FastifyRequest): boolean {
