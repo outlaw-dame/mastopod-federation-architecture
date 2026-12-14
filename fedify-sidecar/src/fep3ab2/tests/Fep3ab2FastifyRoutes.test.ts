@@ -178,6 +178,7 @@ describe("Fep3ab2FastifyRoutes", () => {
     const ticket = cookie.split("=")[1] ?? "";
     const session = await runtime.sessionStore.loadControlSession(ticket, PRINCIPAL);
 
+    const registered = vi.spyOn(runtime.eventHub, "registerConnection");
     const streamPromise = runtime.app.inject({
       method: "GET",
       url: "/streaming/stream",
@@ -188,7 +189,8 @@ describe("Fep3ab2FastifyRoutes", () => {
       },
     });
 
-    setTimeout(() => {
+    try {
+      await vi.waitFor(() => expect(registered).toHaveBeenCalledTimes(1));
       runtime.eventHub.publish({
         topic: "feeds/public/local",
         event: "activitypub",
@@ -198,8 +200,9 @@ describe("Fep3ab2FastifyRoutes", () => {
           payload: { id: "https://example.com/activities/1", type: "Create" },
         },
       });
+    } finally {
       runtime.eventHub.closeSession(session.sessionId, "test-complete");
-    }, 25);
+    }
 
     const streamResponse = await streamPromise;
     expect(streamResponse.statusCode).toBe(200);
@@ -233,6 +236,7 @@ describe("Fep3ab2FastifyRoutes", () => {
     const ticket = cookie.split("=")[1] ?? "";
     const session = await runtime.sessionStore.loadControlSession(ticket, PRINCIPAL);
 
+    const registered = vi.spyOn(runtime.eventHub, "registerConnection");
     const streamPromise = runtime.app.inject({
       method: "GET",
       url: "/streaming/stream",
@@ -243,7 +247,8 @@ describe("Fep3ab2FastifyRoutes", () => {
       },
     });
 
-    setTimeout(() => {
+    try {
+      await vi.waitFor(() => expect(registered).toHaveBeenCalledTimes(1));
       runtime.eventHub.publish({
         topic: "server.example/note/123",
         event: "activitypub",
@@ -253,8 +258,9 @@ describe("Fep3ab2FastifyRoutes", () => {
           payload: { id: "https://server.example/note/123", type: "Note" },
         },
       });
+    } finally {
       runtime.eventHub.closeSession(session.sessionId, "test-complete");
-    }, 25);
+    }
 
     const streamResponse = await streamPromise;
     expect(streamResponse.statusCode).toBe(200);
@@ -329,10 +335,6 @@ describe("Fep3ab2FastifyRoutes", () => {
       },
     });
 
-    setTimeout(() => {
-      runtime.eventHub.closeSession(session.sessionId, "test-complete");
-    }, 25);
-
     const streamResponse = await streamPromise;
     expect(streamResponse.statusCode).toBe(200);
     expect(streamResponse.payload).toContain('"cause":"current_authority_required"');
@@ -357,11 +359,16 @@ describe("Fep3ab2FastifyRoutes", () => {
       topic: "feeds/global", event: "feed", data: { reason: "refresh_required", payload: { text: "old source data" } },
     });
     const session = await runtime.sessionStore.loadControlSession(cookie.split("=")[1]!, PRINCIPAL);
+    const replayDelivery = vi.spyOn(runtime.eventHub, "sendReplay");
     const pending = runtime.app.inject({
       method: "GET", url: "/streaming/stream",
       headers: { authorization: USER_AUTH_HEADER, cookie, accept: "text/event-stream", "last-event-id": first!.wireId },
     });
-    setTimeout(() => runtime.eventHub.closeSession(session.sessionId, "test-complete"), 50);
+    try {
+      await vi.waitFor(() => expect(replayDelivery).toHaveBeenCalledTimes(1));
+    } finally {
+      runtime.eventHub.closeSession(session.sessionId, "test-complete");
+    }
     const response = await pending;
     expect(response.statusCode).toBe(200);
     expect(response.payload).toContain(`id: ${next!.wireId}`);
