@@ -1,9 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   Fep3ab2ReplayStore,
   buildReplayEventId,
   parseReplayEventId,
 } from "../Fep3ab2ReplayStore.js";
+import { Fep3ab2EventHub } from "../Fep3ab2EventHub.js";
 import { MemoryRedis } from "./MemoryRedis.js";
 
 describe("Fep3ab2ReplayStore", () => {
@@ -105,5 +106,48 @@ describe("shared replay continuity", () => {
     expect(await store.replayAfter(first!.wireId, [topic])).toEqual([last]);
     expect(await store.replayAfter(last!.wireId, [topic])).toEqual([]);
     await expect(store.replayAfter(buildReplayEventId(999), [topic])).rejects.toMatchObject({ reason: "retention_gap" });
+  });
+});
+
+describe("session-bound replay handoff", () => {
+  function fixture() {
+    const hub = new Fep3ab2EventHub();
+    const send = vi.fn(() => true);
+    const close = vi.fn();
+    const cleanup = hub.registerConnection({
+      sessionId: "session", principal: "https://example.com/alice",
+      topics: ["feeds/public/unified"], expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      paused: true, send, close,
+    });
+    return { hub, send, close, cleanup };
+  }
+  it("deduplicates replayed frames at live handoff", () => {
+    const { hub, send } = fixture();
+    const topic = "feeds/public/unified";
+    hub.publish({ topic, event: "canonical", data: { n: 1 }, id: "replay-1" });
+    hub.publish({ topic, event: "canonical", data: { n: 2 }, id: "replay-2" });
+    expect(hub.sendReplay("session", topic, "canonical", '{"n":1}', "replay-1")).toBe(true);
+    hub.resumeSession("session", new Set(["replay-1"]));
+    expect(send.mock.calls).toEqual([
+      ["canonical", '{"n":1}', "replay-1"], ["canonical", '{"n":2}', "replay-2"],
+    ]);
+    hub.shutdown();
+  });
+  it("cancels historical and buffered delivery when subscriptions change during replay", () => {
+    const { hub, send, close } = fixture();
+    const topic = "feeds/public/unified";
+    hub.publish({ topic, event: "canonical", data: { n: 1 } });
+    hub.updateSessionTopics("session", ["feeds/public/local"]);
+    expect(hub.sendReplay("session", topic, "canonical", "{}", "replay-1")).toBe(false);
+    hub.resumeSession("session");
+    expect(send).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledWith("replay_subscriptions_changed");
+  });
+  it("does not release history after revocation or expiry", () => {
+    const { hub, send } = fixture();
+    hub.closeSession("session", "revoked");
+    expect(hub.sendReplay("session", "feeds/public/unified", "canonical", "{}", "replay-1")).toBe(false);
+    hub.resumeSession("session");
+    expect(send).not.toHaveBeenCalled();
   });
 });
