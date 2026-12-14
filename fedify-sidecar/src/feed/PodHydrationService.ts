@@ -125,7 +125,9 @@ function dedupeItems(items: HydrationRequest["items"]): HydrationRequest["items"
   const seen = new Set<string>();
   const deduped: HydrationRequest["items"] = [];
   for (const item of items) {
-    const key = itemKey(item);
+    // Deduplicate identical claims only. Distinct aliases must each reach
+    // the resolver for identity validation, even when a stableId is shared.
+    const key = JSON.stringify([item.stableId, item.canonicalUri, item.activityPubObjectId, item.atUri, item.atDocumentUri, item.source]);
     if (seen.has(key)) {
       continue;
     }
