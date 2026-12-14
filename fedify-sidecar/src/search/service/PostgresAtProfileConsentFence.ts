@@ -36,6 +36,25 @@ export class PostgresAtProfileConsentFence {
       'SELECT papel_search_consent.read_profile($1) AS state',[did]);
     return result.rows[0]?.state ?? null;
   }
+  /** Reader-only batch snapshot. Missing identities are explicitly null.
+   * A snapshot is neither an origin-authority decision nor a disclosure lease. */
+  async readMany(dids: readonly string[]): Promise<ReadonlyMap<string,AtProfileConsentState|null>> {
+    if (!Array.isArray(dids) || dids.length>100 ||
+        dids.some(id=>typeof id!=='string' || Buffer.byteLength(id)>2048 || !/^did:[a-z]+:[A-Za-z0-9._:%-]+$/u.test(id)) ||
+        new Set(dids).size!==dids.length) throw new Error('Invalid profile consent batch');
+    if (!dids.length) return new Map();
+    const requested=[...dids];
+    const result=await this.pool.query<{did:string,state:AtProfileConsentState|null}>(
+      'SELECT did,state FROM papel_search_consent.read_profiles($1::text[])',[requested]);
+    if (result.rows.length!==requested.length) throw new Error('Incomplete profile consent batch');
+    const states=new Map<string,AtProfileConsentState|null>();
+    for (const [i,row] of result.rows.entries()) {
+      if (row.did!==requested[i] || (row.state!==null &&
+        (!row.state || row.state.did!==row.did))) throw new Error('Invalid profile consent batch result');
+      states.set(row.did,row.state);
+    }
+    return states;
+  }
   /** Purger-only recovery page. The caller must start subsequent sweeps from
    * the beginning: newly pending identities can sort before a previous cursor.
    * Listing is not a lease and does not authorize projection disclosure. */
