@@ -6,6 +6,7 @@ import { FepAuthorityClientError } from "./Fep3ab2ActivityPodsClient.js";
 import type { Fep3ab2EventHub } from "./Fep3ab2EventHub.js";
 import {
   Fep3ab2ReplayStore,
+  FepReplayGapError,
   parseReplayEventId,
 } from "./Fep3ab2ReplayStore.js";
 import {
@@ -302,7 +303,7 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
       }
 
       try {
-        if (id) {
+        if (id !== undefined) {
           reply.raw.write(`id: ${id}\n`);
         }
         reply.raw.write(`event: ${event}\n`);
@@ -343,7 +344,14 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
     request.raw.on("close", onClose);
     request.raw.on("error", onClose);
 
+    const requireRefresh = (reason: string): void => {
+      // The existing feed invalidation event carries no historical content.
+      // An empty SSE ID resets the browser's Last-Event-ID on reconnect.
+      send("feed", JSON.stringify({ reason: "refresh_required", replayStatus: "resync_required", cause: reason }), "");
+      options.eventHub.closeSession(session.sessionId, "replay_resync_required");
+    };
     if (shouldReplay) {
+      const deliveredIds = new Set<string>();
       try {
         const replayedEvents = await options.replayStore.replayAfter(lastEventId, session.topics);
         metrics.fepStreamingReplayRequestsTotal.inc({
@@ -355,16 +363,18 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
             options.eventHub.closeSession(session.sessionId, "replay_send_failed");
             break;
           }
+          deliveredIds.add(event.wireId);
           metrics.fepStreamingReplayEventsTotal.inc({ action: "replayed" });
         }
       } catch (error) {
         metrics.fepStreamingReplayRequestsTotal.inc({ outcome: "error" });
-        options.eventHub.closeSession(session.sessionId, "replay_failed");
+        requireRefresh(error instanceof FepReplayGapError ? error.reason : "replay_unavailable");
       } finally {
-        options.eventHub.resumeSession(session.sessionId);
+        options.eventHub.resumeSession(session.sessionId, deliveredIds);
       }
     } else if (lastEventId) {
-      metrics.fepStreamingReplayRequestsTotal.inc({ outcome: "ignored_nonreplay_id" });
+      metrics.fepStreamingReplayRequestsTotal.inc({ outcome: "invalid_replay_id" });
+      requireRefresh("cursor_invalid");
     }
 
     await closePromise;
