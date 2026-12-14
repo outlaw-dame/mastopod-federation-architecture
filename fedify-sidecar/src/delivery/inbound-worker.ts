@@ -2375,6 +2375,7 @@ export class InboundWorker {
         if (author && author === refOfValue(activity.actor) && new URL(author).origin === new URL(objectId).origin) {
           await postMemoryProjection(this.config.apRemoteWebhookUrl, this.config.apRemoteWebhookSecret,
             { schema: "memory.ap.v1", kind: "Withdraw", actor: author, subject: objectId,
+              ...(typeof doc["published"] === "string" ? { published: doc["published"] } : {}),
               ...(typeof doc["updated"] === "string" ? { updated: doc["updated"] } : {}) }, author)
             .catch(() => logger.warn("Memory withdrawal delivery failed"));
         }

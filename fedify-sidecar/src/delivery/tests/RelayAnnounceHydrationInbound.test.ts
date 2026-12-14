@@ -23,7 +23,7 @@ import { describe, expect, it, vi } from "vitest";
 import { InboundWorker, type InboundWorkerConfig } from "../inbound-worker.js";
 import { RelayAnnounceHydrator, type RelayHydrationClaims } from "../RelayAnnounceHydrator.js";
 import type { RemoteFetchResult } from "../../remote-fetch/RemoteFetchService.js";
-import type { InboundEnvelope } from "../../queue/sidecar-redis-queue.js";
+import { stripUnverifiedSyntheticVerification, type InboundEnvelope } from "../../queue/sidecar-redis-queue.js";
 import { metrics } from "../../metrics/index.js";
 import { ApSearchProjector } from "../../search/projectors/ApSearchProjector.js";
 import { PublicContentIndexWriter } from "../../search/writer/PublicContentIndexWriter.js";
@@ -450,4 +450,38 @@ describe("Memory projection ownership", () => {
       schema: "memory.ap.v1", kind: "Delete", actor: AUTHOR, subject: NOTE_URL,
     });
   });
+});
+
+it("projects the confirmed shared-inbox revision after the queue removes synthetic verification", async () => {
+  const send = vi.mocked(postMemoryProjection).mockClear();
+  const attachment = [{ type: "Image", url: "https://origin.example/media/image.webp" }];
+  const { worker, fetch } = setup({ memory: true, fetch: async () => ({
+    ok: true, status: 200, contentType: "application/activity+json",
+    body: note({ content: "current", updated: "2026-12-02T00:00:00Z", attachment, sensitive: true }),
+    finalUrl: NOTE_URL, cached: false,
+  }) });
+  const input = envelope({ type: "Update", id: "urn:origin-reconcile:test", actor: AUTHOR,
+    object: note({ content: "outdated" }) }, "/inbox");
+  input.headers["x-origin-reconciliation"] = "true";
+  const queued = stripUnverifiedSyntheticVerification(input);
+  expect(queued.verification).toBeUndefined();
+  await worker.run(queued);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(send.mock.calls[0]?.[2]).toMatchObject({ kind: "Update", actor: AUTHOR, subject: NOTE_URL,
+    post: { content: "current", attachment, sensitive: true } });
+});
+
+it("redacts an origin withdrawal before notifying Memory", async () => {
+  const send = vi.mocked(postMemoryProjection).mockClear();
+  const { worker } = setup({ memory: true, fetch: async () => ({
+    ok: true, status: 200, contentType: "application/activity+json",
+    body: note({ to: [AUTHOR], cc: [], content: "never forward", updated: "2026-12-02T00:00:00Z" }),
+    finalUrl: NOTE_URL, cached: false,
+  }) });
+  const input = envelope({ type: "Update", actor: AUTHOR, object: NOTE_URL }, "/inbox");
+  input.headers["x-origin-reconciliation"] = "true";
+  await worker.run(stripUnverifiedSyntheticVerification(input));
+  expect(send.mock.calls[0]?.[2]).toEqual({ schema: "memory.ap.v1", kind: "Withdraw", actor: AUTHOR,
+    subject: NOTE_URL, updated: "2026-12-02T00:00:00Z", published: "2026-12-01T00:00:00Z" });
 });

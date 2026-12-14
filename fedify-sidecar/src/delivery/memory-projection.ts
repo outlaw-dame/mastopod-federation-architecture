@@ -22,6 +22,7 @@ function ref(value: unknown): string | undefined {
     const url = new URL(raw);
     if (url.protocol === "https:" && !url.username && !url.password) return raw;
   } catch { /* Not an ActivityPub resource. */ }
+  return undefined;
 }
 
 // Relay transport is not a user boost. Only the already screened, hydrated
@@ -51,7 +52,7 @@ export function memoryProjection(
   if (new URL(authorUri).origin !== new URL(subject).origin) return null;
   const post: Doc = { id: subject, attributedTo: authorUri, to: [PUBLIC] };
   for (const field of ["type", "published", "updated", "content", "name", "summary", "url", "tag",
-    "inReplyTo", "quote", "quoteUrl", "quoteUri", "_misskey_quote"]) {
+    "attachment", "sensitive", "inReplyTo", "quote", "quoteUrl", "quoteUri", "_misskey_quote"]) {
     if (object[field] !== undefined) post[field] = object[field];
   }
   return { ...base, actor: authorUri, kind: type === "Update" ? "Update" : "Create", post };
