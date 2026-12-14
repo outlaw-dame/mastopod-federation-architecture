@@ -198,12 +198,10 @@ export function parseReplayEventId(eventId: string | undefined): number | null {
     return null;
   }
 
-  const normalized = eventId.trim();
-  if (!normalized.startsWith(REPLAY_EVENT_ID_PREFIX)) {
-    return null;
-  }
-
-  const sequence = Number.parseInt(normalized.slice(REPLAY_EVENT_ID_PREFIX.length), 10);
+  if (!eventId.startsWith(REPLAY_EVENT_ID_PREFIX)) return null;
+  const raw = eventId.slice(REPLAY_EVENT_ID_PREFIX.length);
+  if (!/^[1-9][0-9]{0,15}$/u.test(raw)) return null;
+  const sequence = Number(raw);
   return Number.isSafeInteger(sequence) && sequence > 0 ? sequence : null;
 }
 
