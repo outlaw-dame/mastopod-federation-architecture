@@ -1,0 +1,89 @@
+# Memory and other applications: use the existing unified content plane
+
+Decision: do not introduce a Memory-specific federation envelope, topic, webhook,
+resolver, broker or index. This is an implementation direction and qualification
+plan, not a production acceptance claim. Applies to Memory, Paper and subsequent
+ActivityPods applications.
+
+## Existing source responsibilities
+
+- canonical.v1: durable internal AP/AT intent log, including restricted events.
+  Never expose the raw log to browsers or treat every intent as a feed item.
+- ap.stream1.local-public.v1 and ap.stream2.remote-public.v1: local and remote
+  ActivityPub observation; ap.firehose.v1 is their combined representation.
+- at.ingress.v1 and at.commit.v1: verified external/native AT intake. Do not use
+  unverified Jetstream as authority. Verify which records enter canonical.v1.
+- UnifiedFeedBridge: existing observe-only projection over canonical.v1 and
+  Stream2, emitting canonical.intent.v1. No protocol writes or network hydration.
+- FeedRegistry / PodFeedService / PodHydrationService: feed definitions, ordered
+  skeletons and authorized current content. SearchIndexerService and shared
+  OpenSearch provide eligible public candidates; Pod data remains authoritative.
+- Durable Streams / existing client delivery: incremental updates, not a source
+  of authority. Current SSE/WS capability is explicitly replayCapable:false;
+  a cursor is an observation position, not a durable replay token.
+
+The canonical publisher truncates summary/plaintext at 1,000 characters; the
+wire record is not a full post, does not include full attachments or native
+revision proof. Use shared hydration, not another normalization of raw AP in
+Memory. Application-specific UI state is allowed; duplicating public content
+stores and resolver queues is not the default architecture.
+
+## Implementation sequence and cutover gates
+
+1. Retire proposed memory.ap.v1 work without activating either side of it. Keep
+   current live legacy paths intact until replacement acceptance.
+2. Fix relay transport vs user share in existing UnifiedFeedBridge; normalize
+   screened origin objects for observation only, never forge or federate Create.
+   Prove real user ShareAdd/ShareRemove, paired/native alias dedupe and ordering.
+3. Qualify complete shared coverage: AP-only Stream2, local AP, verified external
+   AT commits, local AT, mirrored aliases, updates, deletes, visibility
+   withdrawals, blocks and takedowns. Where a public item becomes restricted,
+   emit only the redacted invalidation needed by previously entitled consumers;
+   do not widen the audience or expose private replacement content. Use shared
+   tombstones and authoritative revisions; no wall-clock last-write-wins.
+4. Use existing provider feed query/hydration from a server-side application
+   boundary with properly scoped authorization. Do not distribute internal
+   sidecar service credentials to clients. Derive viewer identity from the
+   authenticated provider session, not caller-supplied identity. Public
+   discovery consent is distinct from federation-public status. Preserve
+   following, Pod-private reads, user-specific moderation and opt-in feeds.
+5. Use existing Durable Streams for incremental updates after snapshot load.
+   Until real replay is qualified, reconnect triggers authorized snapshot
+   reconciliation, not a false resume claim. Qualify race-free snapshot/live
+   handoff or broker checkpoint replay per source/partition, with bounded work,
+   expired retention fallback and crash/rebalance recovery. No additional
+   webhook/retry queue. Deduplicate by verified semantic identity and event ID.
+6. Preserve full media, content warnings, native revision/CID, reply/quote
+   context and long-form content through shared hydration and existing media
+   services. Extend shared contracts if missing, not application-specific
+   ingestion schemas. No public disclosure based on stale summaries.
+7. Route writes to ActivityPods and existing canonical AT writer. Verify the
+   native interaction lifecycle independently from the read path. Test actual
+   authorized app access and revocation; no signup/PDS gate modifications.
+8. After mixed-source integration, outage/recovery, two-viewer isolation,
+   performance and exact-head CI/Codex acceptance, disable Memory legacy AP
+   webhook/resolver and direct AT ingestion where redundant. Drain existing
+   work safely, preserve rollback and migration evidence, remove obsolete
+   stores only after data ownership/retention audit. No live switch in this PR.
+
+## Existing implementation references
+
+- fedify-sidecar/src/feed/UnifiedFeedBridge.ts
+- fedify-sidecar/src/feed/PublicCanonicalObservation.ts
+- fedify-sidecar/src/feed/FeedRegistry.ts
+- fedify-sidecar/src/feed/PodFeedService.ts
+- fedify-sidecar/src/feed/PodHydrationService.ts
+- fedify-sidecar/src/feed/fastify-routes.ts
+- fedify-sidecar/src/feed/DurableStreamSubscriptionService.ts
+- fedify-sidecar/src/protocol-bridge/canonical/CanonicalIntentPublisher.ts
+- docs/architecture/paper-dual-protocol-feeds-plan.md
+- docs/architecture/papel-distributed-search-plan.md
+
+## Acceptance evidence (not yet claimed)
+
+Mixed-source fixture against real shared feed services; current revision and
+authorization checked on hydration; no invented relay boosts; no stale visible
+content after delete/withdrawal; no duplicate alias copies; restart/reconnect
+recovers changes or explicitly refreshes snapshot; native interaction routing;
+media and warning parity; bounded query/hydration load; no separate Memory
+event delivery or federation resolver after coordinated cutover.
