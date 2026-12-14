@@ -141,6 +141,7 @@ function toHydratedObject(doc: PublicContentDocument, source: FeedSource): Hydra
     ...(atDocumentUri ? { atDocumentUri } : {}),
     type: doc.contentKind === "article" ? "Article" : "Note",
     ...(title ? { title } : {}),
+    ...(doc.sourceSafety ? { sourceSafety: doc.sourceSafety } : {}),
     ...(doc.contentKind === "article" ? { contentCompleteness: "preview" as const } : {}),
     ...(isSafeUrl(doc.url) ? { url: doc.url } : {}),
     publishedAt: normalizeIso(doc.createdAt) ?? undefined,
