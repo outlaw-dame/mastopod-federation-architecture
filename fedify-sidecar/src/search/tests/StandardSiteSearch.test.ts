@@ -397,7 +397,7 @@ describe('shared source metadata edits', () => {
     const pub = 'https://www.w3.org/ns/activitystreams#Public';
     const object = { id, type: 'Article', attributedTo: actor, to: [pub],
       content: '<p>Body</p>', name: 'Title', summary: 'Content warning', sensitive: true,
-      indexable: true, published: '2026-12-05T00:00:00Z' };
+      searchableBy: [pub], published: '2026-12-05T00:00:00Z' };
     const send = (type: string, obj: object) => projector.onApFirehoseEvent({
       origin: 'remote', actorUri: actor, activity: { id: id + '/' + type, type, actor, object: obj },
     });
