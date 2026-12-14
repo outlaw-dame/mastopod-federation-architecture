@@ -1,4 +1,4 @@
-import type { AtProfileConsentState } from './PostgresAtProfileConsentFence.js';
+import { isAtProfileConsentState, type AtProfileConsentState } from './PostgresAtProfileConsentFence.js';
 
 export interface AtProfileWithdrawalStore {
   read(did: string): Promise<AtProfileConsentState | null>;
@@ -27,9 +27,7 @@ export async function reconcileAtProfileWithdrawal(
   }
   const state=await store.read(did);
   if (state === null) return 'no_pending';
-  if (state.did !== did || typeof state.purge_pending !== 'boolean' ||
-      !/^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$/u.test(state.revision) ||
-      !/^[1-9][0-9]{0,18}$/u.test(state.generation)) {
+  if (!isAtProfileConsentState(state,did)) {
     throw new Error('Invalid profile reconciliation state');
   }
   if (!state.purge_pending) return 'no_pending';
