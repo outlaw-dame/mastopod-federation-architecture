@@ -90,6 +90,21 @@ export function mediaItemsFromAtprotoPost(did: string, record: Record<string, un
   return items;
 }
 
+/** Native Standard.site cover image; arbitrary app-specific body unions
+ * require their own supported reader adapter, not generic recursive blob
+ * extraction (which would risk mistaking non-media references for images).
+ */
+export function mediaItemsFromStandardSiteDocument(did: string, record: Record<string, unknown>): PublicContentMediaItem[] {
+  if (!DID_PATTERN.test(did)) return [];
+  const cover = record['coverImage'];
+  if (!cover || typeof cover !== 'object' || Array.isArray(cover)) return [];
+  const blob = cover as Record<string, unknown>;
+  const cid = blobCid(blob);
+  const mimeType = shortText(blob['mimeType'], 128);
+  if (!cid || !mimeType?.startsWith('image/')) return [];
+  return [{ atDid: did, atCid: cid, mimeType }];
+}
+
 /** A blob ref's CID, whether decoded as `{ $link }` (JSON) or as a CID object (CBOR). */
 function blobCid(blob: Record<string, unknown>): string | null {
   const ref = blob['ref'];

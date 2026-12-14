@@ -16,6 +16,7 @@ import {
 import { IdentityAliasResolver } from '../identity/IdentityAliasResolver.js';
 import { SearchDocIdStrategy } from '../identity/SearchDocIdStrategy.js';
 import { readOriginEngagementCounts, type OriginEngagementCounts } from '../../federation/conversation-backfill/apRefs.js';
+import { apContentSafety } from '../models/PublicContentSafety.js';
 import { mediaItemsFromActivityPub } from '../models/PublicContentMedia.js';
 import { EventPublisher } from '../../core-domain/events/CoreIdentityEvents.js';
 import { extractHashtagsFromActivityPubTags, extractHashtagsFromText } from '../../utils/hashtags.js';
@@ -192,6 +193,11 @@ export class ApSearchProjector {
       },
       content: {
         text,
+        ...(object.type === 'Article' || object.type === 'Page' ? { kind: 'article' as const } : {}),
+        ...(typeof object.name === 'string' && object.name.trim() ? { title: this.stripHtml(object.name).slice(0, 500) } : {}),
+        ...(typeof object.summary === 'string' && object.summary.trim() ? { summary: this.stripHtml(object.summary).slice(0, 2048) } : {}),
+        ...(typeof object.url === 'string' ? { url: object.url } : {}),
+        sourceSafety: apContentSafety(object),
         createdAt: object.published || activity.published || new Date().toISOString(),
         langs: object.contentMap ? Object.keys(object.contentMap) : undefined,
         tags: this.extractTags(object.tag, object.content)

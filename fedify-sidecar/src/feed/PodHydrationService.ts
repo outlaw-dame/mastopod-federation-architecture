@@ -44,7 +44,7 @@ function isRetryableError(error: unknown): boolean {
 }
 
 function itemKey(item: HydrationItemInput): string {
-  return item.stableId ?? item.canonicalUri ?? item.atUri ?? item.activityPubObjectId ?? JSON.stringify(item);
+  return item.stableId ?? item.canonicalUri ?? item.atUri ?? item.atDocumentUri ?? item.activityPubObjectId ?? JSON.stringify(item);
 }
 
 export class DefaultPodHydrationService {
@@ -125,7 +125,9 @@ function dedupeItems(items: HydrationRequest["items"]): HydrationRequest["items"
   const seen = new Set<string>();
   const deduped: HydrationRequest["items"] = [];
   for (const item of items) {
-    const key = itemKey(item);
+    // Deduplicate identical claims only. Distinct aliases must each reach
+    // the resolver for identity validation, even when a stableId is shared.
+    const key = JSON.stringify([item.stableId, item.canonicalUri, item.activityPubObjectId, item.atUri, item.atDocumentUri, item.source]);
     if (seen.has(key)) {
       continue;
     }

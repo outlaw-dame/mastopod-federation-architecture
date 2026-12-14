@@ -19,6 +19,7 @@ const DOCUMENT_FIELDS: Record<keyof PublicContentDocument, 'mapped' | 'never-wri
   text: 'mapped',
   textRaw: 'mapped',
   contentKind: 'mapped',
+  sourceSafety: 'mapped',
   title: 'mapped',
   summary: 'mapped',
   url: 'mapped',

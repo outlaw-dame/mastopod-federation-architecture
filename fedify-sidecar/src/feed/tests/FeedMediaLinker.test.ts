@@ -3,7 +3,7 @@ import { CID } from "multiformats/cid";
 import { FeedMediaLinker } from "../FeedMediaLinker.js";
 import { OpenSearchHydrator } from "../OpenSearchHydrator.js";
 import { HydrationResultSchema } from "../contracts.js";
-import { mediaItemsFromActivityPub, mediaItemsFromAtprotoPost } from "../../search/models/PublicContentMedia.js";
+import { mediaItemsFromActivityPub, mediaItemsFromAtprotoPost, mediaItemsFromStandardSiteDocument } from "../../search/models/PublicContentMedia.js";
 
 const CID_A = "bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy";
 const CID_B = "bafkreidivzimqfqtoqxkrpge6bjyhlvxqs3rhe73owtmdulaxr5do5in7u";
@@ -178,5 +178,20 @@ describe("FeedMediaLinker", () => {
     expect(HydrationResultSchema.parse(result).items[0]!.media).toEqual([
       expect.objectContaining({ url: expect.stringMatching(/^https:\/\/media\.example\/media\/proxy\//), alt: "Harbour", mimeType: "image/jpeg" }),
     ]);
+  });
+});
+
+describe("Standard.site cover media", () => {
+  it("uses the same DID/CID media pipeline source as native post embeds", async () => {
+    const items = mediaItemsFromStandardSiteDocument(REMOTE_DID, {
+      coverImage: { $type: "blob", ref: { $link: CID_A }, mimeType: "image/jpeg" },
+    });
+    expect(items).toEqual([{ atDid: REMOTE_DID, atCid: CID_A, mimeType: "image/jpeg" }]);
+    const { linker: subject } = linker();
+    const [media] = await subject.link([{ items, account: REMOTE_DID }]);
+    expect(media?.[0]?.url).toMatch(/^https:\/\/media\.example\/media\/proxy\//);
+    expect(mediaItemsFromStandardSiteDocument(REMOTE_DID, {
+      coverImage: { $type: "blob", ref: { $link: CID_A }, mimeType: "application/json" },
+    })).toEqual([]);
   });
 });
