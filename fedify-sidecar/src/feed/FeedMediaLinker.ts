@@ -66,6 +66,12 @@ export class FeedMediaLinker {
    * the account stops all of its media.
    */
   async link(posts: Array<{ items: PublicContentMediaItem[]; account?: string }>): Promise<HydratedMediaLink[][]> {
+    return (await this.linkSlots(posts)).map(slots =>
+      slots.filter((slot): slot is HydratedMediaLink => slot !== null));
+  }
+
+  /** For inline article media, missing links must not shift later positions. */
+  async linkSlots(posts: Array<{ items: PublicContentMediaItem[]; account?: string }>): Promise<Array<Array<HydratedMediaLink | null>>> {
     const sources = await Promise.all(posts.map((post) => Promise.all(post.items.map((item) => this.source(item)))));
     const remote = new Map<string, { url: string; account?: string }>();
     posts.forEach((post, postIndex) => {
@@ -78,34 +84,34 @@ export class FeedMediaLinker {
     if (remote.size > 0) await this.fetchProxyLinks([...remote.values()]);
 
     return posts.map((post, postIndex) =>
-      post.items.flatMap((item, itemIndex) => {
+      post.items.map((item, itemIndex) => {
         const source = sources[postIndex]![itemIndex];
-        if (!source) return [];
+        if (!source) return null;
         const local = source.local;
         const url = local ? source.url : this.cache.get(cacheKey(source.url, post.account));
-        if (!url) return [];
+        if (!url) return null;
         const isImage = (item.mimeType ?? "").startsWith("image/");
-        return [compact({
+        return compact({
           url,
           previewUrl: !local && isImage ? `${url}?variant=thumbnail` : undefined,
           mimeType: item.mimeType,
           width: item.width,
           height: item.height,
           alt: item.alt,
-        })];
+        });
       }),
     );
   }
 
   private async source(item: PublicContentMediaItem): Promise<{ url: string; local: boolean } | null> {
-    if (item.url) return { url: item.url, local: this.isLocal(item.url) };
+    if (item.url) return originOf(item.url) ? { url: item.url, local: this.isLocal(item.url) } : null;
     if (!item.atDid || !item.atCid) return null;
     try {
       // Accounts hosted here: the resolver answers with our CDN or our PDS.
       const local = await this.deps.resolveLocalBlobUrl?.(item.atDid, item.atCid);
-      if (local) return { url: local, local: true };
+      if (local && this.isLocal(local)) return { url: local, local: true };
       const pds = await this.deps.resolvePdsEndpoint?.(item.atDid);
-      if (!pds) return null;
+      if (!pds || !originOf(pds)) return null;
       const url = new URL("/xrpc/com.atproto.sync.getBlob", pds);
       url.searchParams.set("did", item.atDid);
       url.searchParams.set("cid", item.atCid);
@@ -143,9 +149,11 @@ export class FeedMediaLinker {
           return;
         }
         const body = (await response.json()) as { items?: Array<{ url?: unknown; account?: unknown; link?: unknown }> };
+        const requested = new Set(batch.map(item => cacheKey(item.url, item.account)));
         for (const item of body.items ?? []) {
-          if (typeof item.url !== "string" || typeof item.link !== "string" || !/^https:\/\//.test(item.link)) continue;
-          this.remember(cacheKey(item.url, typeof item.account === "string" ? item.account : undefined), item.link);
+          if (typeof item.url !== "string" || typeof item.link !== "string" || !item.link.startsWith("https://") || !originOf(item.link)) continue;
+          const key = cacheKey(item.url, typeof item.account === "string" ? item.account : undefined);
+          if (requested.has(key)) this.remember(key, item.link);
         }
       } catch (error) {
         markUnavailable();
@@ -174,7 +182,8 @@ function cacheKey(url: string, account?: string): string {
 
 function originOf(value: string): string | null {
   try {
-    return new URL(value).origin;
+    const url = new URL(value);
+    return (url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password ? url.origin : null;
   } catch {
     return null;
   }
