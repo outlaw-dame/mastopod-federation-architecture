@@ -4,6 +4,7 @@ import {
   buildReplayEventId,
   parseReplayEventId,
 } from "../Fep3ab2ReplayStore.js";
+import { Fep3ab2Dispatcher } from "../Fep3ab2Dispatcher.js";
 import { Fep3ab2EventHub } from "../Fep3ab2EventHub.js";
 import { MemoryRedis } from "./MemoryRedis.js";
 
@@ -149,5 +150,49 @@ describe("session-bound replay handoff", () => {
     expect(hub.sendReplay("session", "feeds/public/unified", "canonical", "{}", "replay-1")).toBe(false);
     hub.resumeSession("session");
     expect(send).not.toHaveBeenCalled();
+  });
+});
+
+describe("dispatcher continuity", () => {
+  const topic = "feeds/public/unified";
+  function setup() {
+    const redis = new MemoryRedis();
+    const store = new Fep3ab2ReplayStore(redis as any);
+    const hub = new Fep3ab2EventHub();
+    const send = vi.fn(() => true);
+    const close = vi.fn();
+    hub.registerConnection({ sessionId: "public", principal: "alice", topics: [topic],
+      expiresAt: new Date(Date.now() + 60_000).toISOString(), send, close });
+    return { redis, store, hub, send, close };
+  }
+  it("records an explicit gap even when the dropped event has no payload in Redis", async () => {
+    const { store } = setup();
+    const first = await store.append({ topic, event: "canonical", data: { n: 1 } });
+    await store.markGap();
+    await store.append({ topic, event: "canonical", data: { n: 3 } });
+    await expect(store.replayAfter(first!.wireId, [topic])).rejects.toMatchObject({ reason: "retention_gap" });
+  });
+  it("does not bypass persistence when Redis rejects an append and records discontinuity on recovery", async () => {
+    const { store, hub, send, close } = setup();
+    const first = await store.append({ topic, event: "canonical", data: { n: 1 } });
+    const spy = vi.spyOn(store, "append").mockRejectedValueOnce(new Error("unavailable"));
+    const dispatcher = new Fep3ab2Dispatcher(hub, store);
+    dispatcher.publish({ topic, event: "canonical", data: { n: 2 } });
+    await vi.waitFor(() => expect(close).toHaveBeenCalledWith("replay_resync_required"));
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]).toEqual(["feed", expect.stringContaining("publication_gap"), ""]);
+    dispatcher.publish({ topic, event: "canonical", data: { n: 3 } });
+    await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(2));
+    await vi.waitFor(async () => {
+      await expect(store.replayAfter(first!.wireId, [topic])).rejects.toMatchObject({ reason: "retention_gap" });
+    });
+  });
+  it("keeps private live messages from overwriting the public cursor", () => {
+    const { store, hub, send } = setup();
+    hub.updateSessionTopics("public", [topic, "notifications"]);
+    const dispatcher = new Fep3ab2Dispatcher(hub, store);
+    dispatcher.publish({ topic: "notifications", event: "notification", principal: "alice", id: "private-id", data: { n: 1 } });
+    expect(send).toHaveBeenCalledWith("notification", '{"n":1}', undefined);
+    hub.shutdown();
   });
 });
