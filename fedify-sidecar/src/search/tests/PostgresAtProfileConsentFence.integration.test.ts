@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import pg, { type Pool } from 'pg';
 import { randomUUID } from 'node:crypto';
+import { PostgresAtProjectionWriteReservations } from '../service/PostgresAtProjectionWriteReservations.js';
 import { PostgresAtProfileConsentFence, passesAtProfileConsentFence } from '../service/PostgresAtProfileConsentFence.js';
 const enabled=process.env['PAPEL_CONSENT_PG_PROOF']==='confirmed';
 const restarting=process.env['PAPEL_CONSENT_PG_RESTART']==='confirmed';
@@ -166,5 +167,85 @@ describe('durable response contract',()=>{
     const pending={...state,purge_pending:true};
     await expect(store([{state:pending},{state:pending}]).listPending(null,2)).rejects.toThrow('Invalid withdrawal recovery response');
     await expect(store([{state:pending}]).listPending(marker,1)).rejects.toThrow('Invalid withdrawal recovery response');
+  });
+});
+
+
+describe.skipIf(!enabled || restarting)('durable projection write receipt fence',()=>{
+  const op=poolFor('observer'),rp=poolFor('reader'),pp=poolFor('purger'),wp=poolFor('writer');
+  const observer=new PostgresAtProfileConsentFence(op);
+  const reader=new PostgresAtProfileConsentFence(rp);
+  const purger=new PostgresAtProfileConsentFence(pp);
+  const writer=new PostgresAtProjectionWriteReservations(wp);
+  afterAll(()=>Promise.all([op.end(),rp.end(),pp.end(),wp.end()]));
+  it('does not acknowledge a purge with an outstanding write or a stale receipt',async()=>{
+    const id=did();
+    expect(await writer.reserve(id,a,randomUUID())).toBeNull();
+    await observer.observe(id,a,'allow');
+    const reservation=await writer.reserve(id,a,randomUUID());
+    expect(reservation).not.toBeNull();
+    expect(await writer.reserve(id,a,reservation!.writeId)).toBeNull();
+    const denied=await observer.observe(id,b,'deny');
+    expect(await writer.reserve(id,c,randomUUID())).toBeNull();
+    expect(await purger.acknowledgePurge(denied)).toBe(false);
+    expect(await writer.settleConfirmed({...reservation!,generation:'9223372036854775807'})).toBe(false);
+    expect(await writer.settleConfirmed(reservation!)).toBe(true);
+    expect(await writer.settleConfirmed(reservation!)).toBe(false);
+    expect(await purger.acknowledgePurge(denied)).toBe(false);
+    const fresh=await reader.read(id);
+    expect(fresh?.purge_pending).toBe(true);
+    expect(await purger.acknowledgePurge(fresh!)).toBe(true);
+    await observer.observe(id,c,'allow');
+    expect(await writer.reserve(id,b,randomUUID())).toBeNull();
+    const next=await writer.reserve(id,c,randomUUID());
+    expect(next).not.toBeNull();
+    expect(await writer.settleConfirmed(next!)).toBe(true);
+  });
+  it('serializes racing withdrawal and reservation; the purge cannot acknowledge an active write',async()=>{
+    const id=did();
+    await observer.observe(id,a,'allow');
+    const [reservation]=await Promise.all([writer.reserve(id,a,randomUUID()),observer.observe(id,b,'deny')]);
+    const current=await reader.read(id);
+    expect(current?.decision).toBe('deny');
+    if(reservation){
+      expect(await purger.acknowledgePurge(current!)).toBe(false);
+      expect(await writer.settleConfirmed(reservation)).toBe(true);
+      expect(await purger.acknowledgePurge(current!)).toBe(false);
+    }
+    expect(await purger.acknowledgePurge((await reader.read(id))!)).toBe(true);
+  });
+  it('restricts writer privileges and per-profile outstanding capacity',async()=>{
+    const id=did();
+    await observer.observe(id,a,'allow');
+    await expect(new PostgresAtProjectionWriteReservations(rp).reserve(id,a,randomUUID())).rejects.toMatchObject({code:'42501'});
+    await expect(new PostgresAtProjectionWriteReservations(pp).reserve(id,a,randomUUID())).rejects.toMatchObject({code:'42501'});
+    await expect(new PostgresAtProfileConsentFence(wp).read(id)).rejects.toMatchObject({code:'42501'});
+    await expect(new PostgresAtProfileConsentFence(wp).observe(id,a,'allow')).rejects.toMatchObject({code:'42501'});
+    await expect(wp.query('SELECT * FROM papel_search_consent.at_projection_write')).rejects.toMatchObject({code:'42501'});
+    const active=await Promise.all(Array.from({length:32},()=>writer.reserve(id,a,randomUUID())));
+    expect(active.every(Boolean)).toBe(true);
+    expect(await writer.reserve(id,a,randomUUID())).toBeNull();
+    for(const row of active)expect(await writer.settleConfirmed(row!)).toBe(true);
+  });
+  it('persists unresolved writer receipt across the separate database restart phase',async()=>{
+    const id='did:plc:papel-durable-write-restart';
+    await observer.observe(id,a,'allow');
+    expect(await writer.reserve(id,a,'12345678-1234-4234-8234-123456789abc')).toMatchObject({generation:'2'});
+    expect(await observer.observe(id,b,'deny')).toMatchObject({purge_pending:true,generation:'3'});
+  });
+});
+describe.skipIf(!enabled||!restarting)('write reservation after PostgreSQL restart',()=>{
+  it('retains unresolved writes; settlement invalidates a prior purge receipt',async()=>{
+    const p=poolFor('purger'),w=poolFor('writer');
+    try{
+      const purger=new PostgresAtProfileConsentFence(p),writer=new PostgresAtProjectionWriteReservations(w);
+      const id='did:plc:papel-durable-write-restart';
+      const state=await purger.read(id);
+      expect(state).toMatchObject({purge_pending:true,generation:'3'});
+      expect(await purger.acknowledgePurge(state!)).toBe(false);
+      expect(await writer.settleConfirmed({did:id,writeId:'12345678-1234-4234-8234-123456789abc',generation:'2'})).toBe(true);
+      expect(await purger.acknowledgePurge(state!)).toBe(false);
+      expect(await purger.acknowledgePurge((await purger.read(id))!)).toBe(true);
+    }finally{await Promise.all([p.end(),w.end()]);}
   });
 });
