@@ -8,6 +8,8 @@ import { DefaultOpenSearchClient, DefaultOpenSearchAuthorClient } from '../write
 import { OpenSearchBootstrapService } from '../service/OpenSearchBootstrapService.js';
 
 const enabled=process.env['CI']==='true'&&process.env['PAPEL_CONSENT_PROJECTION_PROOF']==='confirmed';
+const restarting=process.env['PAPEL_CONSENT_PG_RESTART']==='confirmed';
+const recoveryDid='did:plc:papel-projection-restart-fixture';
 const a='3jzfcijpj2z2a',b='3jzfcijpj2z2b',c='3jzfcijpj2z2c',d='3jzfcijpj2z2d';
 const date='2026-12-13T00:00:00.000Z';
 const url='http://127.0.0.1:19207';
@@ -33,7 +35,7 @@ describe.skipIf(!enabled)('durable withdrawal and real projection reconciliation
     await content.upsert(id,{stableDocId:id,protocolPresence:['at'],sourceKind:'remote',author:{did:id},text:'Synthetic consent fixture',createdAt:date,indexedAt:date,isDeleted:false});
     await authors.upsert(id,{stableAuthorId:id,did:id,protocolPresence:['at'],sourceKind:'remote',displayName:'Synthetic fixture',updatedAt:date,searchConsentPublic:true});
   }
-  it('reconciles exact content and author projections and leaves unrelated fixtures intact',async()=>{
+  it.skipIf(restarting)('reconciles exact content and author projections and leaves unrelated fixtures intact',async()=>{
     const id=did(),other=did();
     await observer.observe(id,a,'allow');
     await seed(id);
@@ -48,7 +50,7 @@ describe.skipIf(!enabled)('durable withdrawal and real projection reconciliation
     expect(await reconcileAtProfileWithdrawal(id,store,purge)).toBe('no_pending');
     expect(passesAtProfileConsentFence(await store.read(id),c)).toBe(false);
   },30000);
-  it('retains pending state when the second projection has not completed',async()=>{
+  it.skipIf(restarting)('retains pending state when the second projection has not completed',async()=>{
     const id=did();
     await seed(id);
     const denied=await observer.observe(id,b,'deny');
@@ -59,7 +61,7 @@ describe.skipIf(!enabled)('durable withdrawal and real projection reconciliation
     expect(await reconcileAtProfileWithdrawal(id,store,purge)).toBe('acknowledged');
     expect(await authors.get(id)).toBeNull();
   },30000);
-  it('does not acknowledge a superseded generation and reconciles the latest receipt',async()=>{
+  it.skipIf(restarting)('does not acknowledge a superseded generation and reconciles the latest receipt',async()=>{
     const id=did();
     await seed(id);
     await observer.observe(id,b,'deny');
@@ -71,5 +73,21 @@ describe.skipIf(!enabled)('durable withdrawal and real projection reconciliation
     expect(await store.read(id)).toMatchObject({revision:d,decision:'deny',purge_pending:true});
     expect(await reconcileAtProfileWithdrawal(id,store,purge)).toBe('acknowledged');
     expect(await store.read(id)).toMatchObject({revision:d,decision:'deny',purge_pending:false});
+  },30000);
+  it.skipIf(restarting)('persists a pending withdrawal for the separate recovery process',async()=>{
+    await observer.observe(recoveryDid,a,'allow');
+    await seed(recoveryDid);
+    expect(await observer.observe(recoveryDid,b,'deny')).toMatchObject({purge_pending:true});
+  },30000);
+  it.skipIf(!restarting)('rediscovers and reconciles the persisted withdrawal without a replayed event',async()=>{
+    const pending=await store.listPending(null,100);
+    expect(pending.find(row=>row.did===recoveryDid)).toMatchObject({decision:'deny',revision:b,purge_pending:true});
+    expect(await content.get(recoveryDid)).not.toBeNull();
+    expect(await authors.get(recoveryDid)).not.toBeNull();
+    expect(await reconcileAtProfileWithdrawal(recoveryDid,store,purge)).toBe('acknowledged');
+    expect(await content.get(recoveryDid)).toBeNull();
+    expect(await authors.get(recoveryDid)).toBeNull();
+    expect(await store.read(recoveryDid)).toMatchObject({decision:'deny',revision:b,purge_pending:false});
+    expect((await store.listPending(null,100)).some(row=>row.did===recoveryDid)).toBe(false);
   },30000);
 });

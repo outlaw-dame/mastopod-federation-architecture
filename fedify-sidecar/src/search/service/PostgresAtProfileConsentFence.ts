@@ -36,6 +36,18 @@ export class PostgresAtProfileConsentFence {
       'SELECT papel_search_consent.read_profile($1) AS state',[did]);
     return result.rows[0]?.state ?? null;
   }
+  /** Purger-only recovery page. The caller must start subsequent sweeps from
+   * the beginning: newly pending identities can sort before a previous cursor.
+   * Listing is not a lease and does not authorize projection disclosure. */
+  async listPending(after: string|null, limit: number): Promise<AtProfileConsentState[]> {
+    if (!Number.isSafeInteger(limit) || limit<1 || limit>100 ||
+        (after!==null && (typeof after!=='string' || Buffer.byteLength(after)>2048 || !/^did:[a-z]+:[A-Za-z0-9._:%-]+$/u.test(after)))) {
+      throw new Error('Invalid withdrawal recovery page');
+    }
+    const result=await this.pool.query<{state:AtProfileConsentState}>(
+      'SELECT papel_search_consent.list_pending_profiles($1,$2) AS state',[after,limit]);
+    return result.rows.map(row=>row.state);
+  }
   // Internal worker only, after exact authoritative lifecycle receipt.
   async acknowledgePurge(state:AtProfileConsentState):Promise<boolean>{
     const result=await this.pool.query<{changed:boolean}>(

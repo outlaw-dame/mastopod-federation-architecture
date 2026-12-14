@@ -75,6 +75,26 @@ describe.skipIf(!enabled || restarting)('restricted durable profile consent stor
     expect(s).toMatchObject({revision:d,decision:'deny',purge_pending:true,blocked_through:d});
     expect(await reader.read(did())).toBeNull();
   });
+  it('discovers bounded pending withdrawals with exact keyset order and scoped access',async()=>{
+    const prefix='did:plc:recovery-'+randomUUID()+'-';
+    const ids=[prefix+'a',prefix+'b',prefix+'c',prefix+'d'];
+    for(const id of ids) await observe.observe(id,b,'deny');
+    const completed=await reader.read(ids[1]!);
+    expect(completed).not.toBeNull();
+    expect(await purge.acknowledgePurge(completed!)).toBe(true);
+    const first=await purge.listPending(prefix,2);
+    expect(first.map(s=>s.did)).toEqual([ids[0],ids[2]]);
+    const second=await purge.listPending(first[1]!.did,1);
+    expect(second.map(s=>s.did)).toEqual([ids[3]]);
+    // A new earlier identity is found in the next fresh sweep.
+    const earlier=prefix+'0';
+    await observe.observe(earlier,c,'deny');
+    expect((await purge.listPending(prefix,2)).map(s=>s.did)).toEqual([earlier,ids[0]]);
+    await expect(reader.listPending(null,1)).rejects.toMatchObject({code:'42501'});
+    await expect(observe.listPending(null,1)).rejects.toMatchObject({code:'42501'});
+    await expect(purge.listPending(null,101)).rejects.toThrow('Invalid withdrawal recovery page');
+    await expect(purgerPool.query('SELECT papel_search_consent.list_pending_profiles(NULL,101)')).rejects.toMatchObject({code:'22023'});
+  });
   it('enforces distinct restricted database roles and bounded inputs',async()=>{
     await expect(reader.observe(did(),a,'allow')).rejects.toMatchObject({code:'42501'});
     const s=await observe.observe(did(),b,'deny');
@@ -88,12 +108,14 @@ describe.skipIf(!enabled || restarting)('restricted durable profile consent stor
 });
 describe.skipIf(!enabled || !restarting)('durable profile consent after database restart',()=>{
   it('retains the exact pending withdrawal',async()=>{
-    const pool=poolFor('reader');
+    const pool=poolFor('purger');
     try {
       const store=new PostgresAtProfileConsentFence(pool);
       const s=await store.read(marker);
       expect(s).toMatchObject({revision:b,decision:'deny',blocked_through:b,purge_pending:true,generation:'1'});
       expect(passesAtProfileConsentFence(s,c)).toBe(false);
+      const page=await store.listPending(null,100);
+      expect(page.some(row=>row.did===marker && row.purge_pending===true)).toBe(true);
     }finally{await pool.end();}
   });
 });

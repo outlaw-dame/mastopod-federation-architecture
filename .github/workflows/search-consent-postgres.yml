@@ -8,6 +8,7 @@ on:
       - 'fedify-sidecar/src/search/writer/OpenSearchClient.ts'
       - 'fedify-sidecar/src/search/tests/PostgresAtProfileConsentFence.integration.test.ts'
       - 'fedify-sidecar/sql/search-consent-at-profile-v1.sql'
+      - 'fedify-sidecar/sql/search-consent-at-profile-recovery-v1.sql'
       - '.github/workflows/search-consent-postgres.yml'
   workflow_dispatch:
 permissions:
@@ -44,6 +45,7 @@ jobs:
           PG_CONTAINER: ${{ job.services.postgres.id }}
         run: |
           docker exec -i "$PG_CONTAINER" psql -U consent_fixture_admin -d consent_fixture -v ON_ERROR_STOP=1 < fedify-sidecar/sql/search-consent-at-profile-v1.sql
+          docker exec -i "$PG_CONTAINER" psql -U consent_fixture_admin -d consent_fixture -v ON_ERROR_STOP=1 < fedify-sidecar/sql/search-consent-at-profile-recovery-v1.sql
           docker exec "$PG_CONTAINER" psql -U consent_fixture_admin -d consent_fixture -v ON_ERROR_STOP=1 -c "CREATE ROLE consent_observer LOGIN PASSWORD 'disposable_observer'; GRANT papel_search_consent_observer TO consent_observer; CREATE ROLE consent_reader LOGIN PASSWORD 'disposable_reader'; GRANT papel_search_consent_reader TO consent_reader; CREATE ROLE consent_purger LOGIN PASSWORD 'disposable_purger'; GRANT papel_search_consent_purger TO consent_purger;"
       - name: Verify durable monotonic decisions and exact receipt fence
         working-directory: fedify-sidecar
@@ -80,6 +82,12 @@ jobs:
         env:
           PAPEL_CONSENT_PG_RESTART: confirmed
         run: npx vitest run src/search/tests/PostgresAtProfileConsentFence.integration.test.ts
+      - name: Rediscover pending withdrawal and reconcile both projections after restart
+        working-directory: fedify-sidecar
+        env:
+          PAPEL_CONSENT_PG_RESTART: confirmed
+          PAPEL_CONSENT_PROJECTION_PROOF: confirmed
+        run: npx vitest run src/search/tests/AtProfileWithdrawalReconciler.integration.test.ts
       - name: Projection diagnostics
         if: failure()
         run: docker logs --tail 100 papel-consent-projection-ci || true
