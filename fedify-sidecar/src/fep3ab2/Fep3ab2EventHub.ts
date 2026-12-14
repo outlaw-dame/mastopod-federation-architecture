@@ -142,7 +142,7 @@ export class Fep3ab2EventHub {
     connection.topics = new Set(topics);
   }
 
-  public resumeSession(sessionId: string): void {
+  public resumeSession(sessionId: string, replayedIds: ReadonlySet<string> = new Set()): void {
     const connection = this.connections.get(sessionId);
     if (!connection) {
       return;
@@ -151,6 +151,7 @@ export class Fep3ab2EventHub {
     connection.paused = false;
     const buffered = connection.bufferedEvents.splice(0, connection.bufferedEvents.length);
     for (const event of buffered) {
+      if (event.id !== undefined && replayedIds.has(event.id)) continue;
       const sent = connection.send(event.event, event.data, event.id);
       if (!sent) {
         this.closeSession(sessionId, "stream_send_failed");
