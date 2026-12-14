@@ -150,3 +150,39 @@ describe("mixed feed article identity and completeness", () => {
     expect(conflict.omitted).toEqual([{ id: "ap", reason: "invalid_request" }]);
   });
 });
+
+describe("shared hydration reference consistency", () => {
+  it("checks every supplied alias without falling back to another object", async () => {
+    const { hydrator } = fixture();
+    const results = await hydrator.hydrate({ shape: "card", items: [
+      { stableId: "ap", canonicalUri: ap("paired") },
+      { stableId: "ap", activityPubObjectId: ap("alias") },
+      { stableId: "missing", canonicalUri: ap("one") },
+      { canonicalUri: ap("one"), activityPubObjectId: ap("paired") },
+      { stableId: "ap", canonicalUri: ap("one") },
+    ] });
+    expect(results.items.map(item => item.id)).toEqual([ap("one")]);
+    expect(results.omitted).toEqual([
+      { id: "ap", reason: "invalid_request" },
+      { id: "ap", reason: "invalid_request" },
+      { id: "missing", reason: "invalid_request" },
+      { id: ap("one"), reason: "invalid_request" },
+    ]);
+  });
+  it("does not choose an arbitrary document when an AP reference is ambiguous", async () => {
+    const { hydrator } = fixture([...docs, document("ambiguous", {
+      protocolPresence: ["ap"], ap: { objectUri: ap("one") },
+    })]);
+    expect(await hydrator.hydrate({ shape: "card", items: [
+      { canonicalUri: ap("one") }, { stableId: "ap", activityPubObjectId: ap("one") },
+    ] })).toEqual({ items: [], omitted: [
+      { id: ap("one"), reason: "invalid_request" }, { id: "ap", reason: "invalid_request" },
+    ] });
+  });
+  it("reports a missing long native identifier without invalidating the entire batch", async () => {
+    const uri = "https://remote.example/" + "a".repeat(600);
+    const { hydrator } = fixture();
+    expect(await hydrator.hydrate({ shape: "card", items: [{ canonicalUri: uri }] }))
+      .toEqual({ items: [], omitted: [{ id: uri, reason: "not_found" }] });
+  });
+});
