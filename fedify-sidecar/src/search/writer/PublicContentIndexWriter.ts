@@ -567,8 +567,9 @@ export class PublicContentIndexWriter {
     if (existingDoc && event.media) {
       doc.hasMedia = event.media.hasMedia;
       doc.mediaCount = event.media.mediaCount;
-      if (event.media.items?.length) doc.mediaItems = event.media.items;
-      else delete doc.mediaItems;
+      // OpenSearch merges partial documents; omission does not remove a field.
+      // An explicit empty array clears previously indexed attachments.
+      doc.mediaItems = event.media.items ?? [];
     }
     if (event.ap) doc.ap = { ...doc.ap, ...event.ap };
     if (event.at) doc.at = { ...doc.at, ...event.at };
