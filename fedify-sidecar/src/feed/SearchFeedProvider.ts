@@ -3,7 +3,7 @@ import type { PublicContentDocument } from "../search/models/PublicContentDocume
 import type { PodFeedProvider, ResolvedFeedRequest } from "./PodFeedService.js";
 import type { FeedResponse, FeedSource } from "./contracts.js";
 import type { SearchDocumentStore } from "./SearchDocumentStore.js";
-import { indexedNativeAtPostUri } from "./NativeFeedReferences.js";
+import { indexedNativeAtPostUri, indexedNativeAtDocumentUri } from "./NativeFeedReferences.js";
 
 export class SearchFeedProvider implements PodFeedProvider {
   constructor(
@@ -44,7 +44,8 @@ export class SearchFeedProvider implements PodFeedProvider {
         }
 
         const atUri = indexedNativeAtPostUri(doc);
-        const canonicalUri = selectCanonicalUri(doc, atUri);
+        const atDocumentUri = indexedNativeAtDocumentUri(doc);
+        const canonicalUri = selectCanonicalUri(doc, atUri ?? atDocumentUri);
         const activityPubObjectId = selectActivityPubObjectId(doc);
         if (!canonicalUri && !activityPubObjectId) {
           return null;
@@ -60,6 +61,7 @@ export class SearchFeedProvider implements PodFeedProvider {
           canonicalUri: canonicalUri ?? undefined,
           activityPubObjectId: activityPubObjectId ?? undefined,
           ...(atUri ? { atUri } : {}),
+          ...(atDocumentUri ? { atDocumentUri } : {}),
           source,
           score: Number.isFinite(candidate.score) ? candidate.score : undefined,
           publishedAt: normalizeIso(doc.createdAt) ?? undefined,

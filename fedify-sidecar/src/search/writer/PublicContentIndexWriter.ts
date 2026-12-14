@@ -567,8 +567,9 @@ export class PublicContentIndexWriter {
     if (existingDoc && event.media) {
       doc.hasMedia = event.media.hasMedia;
       doc.mediaCount = event.media.mediaCount;
-      if (event.media.items?.length) doc.mediaItems = event.media.items;
-      else delete doc.mediaItems;
+      // OpenSearch merges partial documents; omission does not remove a field.
+      // An explicit empty array clears previously indexed attachments.
+      doc.mediaItems = event.media.items ?? [];
     }
     if (event.ap) doc.ap = { ...doc.ap, ...event.ap };
     if (event.at) doc.at = { ...doc.at, ...event.at };
@@ -641,6 +642,7 @@ function articleFields(event: SearchPublicUpsertV1): Partial<PublicContentDocume
   const c = event.content;
   return {
     ...(c.kind ? { contentKind: c.kind } : {}),
+    ...(c.sourceSafety ? { sourceSafety: c.sourceSafety } : {}),
     ...(c.title ? { title: c.title } : {}),
     ...(c.summary ? { summary: c.summary } : {}),
     ...(c.url ? { url: c.url } : {}),
@@ -670,6 +672,9 @@ function sameContent(existing: PublicContentDocument, event: SearchPublicUpsertV
   const c = event.content;
   const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
   return existing.text === c.text &&
+    same(existing.contentKind, c.kind) &&
+    (c.sourceSafety === undefined || same(existing.sourceSafety, c.sourceSafety)) &&
+    (event.at?.cid === undefined || existing.at?.cid === event.at.cid) &&
     same(existing.title, c.title) &&
     same(existing.summary, c.summary) &&
     same(existing.url, c.url) &&
@@ -678,7 +683,7 @@ function sameContent(existing: PublicContentDocument, event: SearchPublicUpsertV
     same(existing.langs, c.langs) &&
     same(existing.replyToStableId, event.relations?.replyToStableId) &&
     same(existing.quoteOfStableId, event.relations?.quoteOfStableId) &&
-    (!event.media || (existing.hasMedia === event.media.hasMedia && existing.mediaCount === event.media.mediaCount));
+    (!event.media || (existing.hasMedia === event.media.hasMedia && existing.mediaCount === event.media.mediaCount && same(existing.mediaItems ?? [], event.media.items ?? [])));
 }
 
 type CopyEntry = NonNullable<NonNullable<PublicContentDocument['bridge']>['copies']>[number];
@@ -775,6 +780,7 @@ function replacingStandIn(
     if (cleared[key] === undefined) cleared[key] = null;
   }
   cleared['mediaItems'] = event.media?.items ?? [];
+  cleared['sourceSafety'] = event.content.sourceSafety ?? null;
   cleared['author'] = {
     canonicalId: event.author.canonicalId ?? null,
     apUri: event.author.apUri ?? null,
