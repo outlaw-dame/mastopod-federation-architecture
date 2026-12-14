@@ -149,6 +149,15 @@ describe("shared unified relay observation", () => {
     expect(duplicate?.eventId).toBe(result?.eventId);
   });
 
+  it("observes native Article and Page subjects as long-form without mutating relay input", async () => {
+    for (const type of ["Article", "Page", ["Document", "Article"]]) {
+      const body = { ...post, type, name: "Long-form fixture" };
+      const result = await translate({ ...frame, activity: { ...transport, actor: { id: relay }, object: body } });
+      expect(result).toMatchObject({ payload: { kind: "PostCreate", content: { kind: "article", title: "Long-form fixture" } } });
+      expect(body.type).toEqual(type);
+    }
+  });
+
   it("keeps a genuine public user Announce on the native share path", async () => {
     const booster = "https://remote.example/users/bob";
     const result = await translate({ activity: { ...transport, actor: booster, object: objectId },
