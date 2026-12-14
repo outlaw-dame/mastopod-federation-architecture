@@ -10,7 +10,7 @@ import {
   type FepSseEventName,
   type FepSubscriptionTopic,
 } from "./contracts.js";
-import { isReplayableTopic, topicMatches } from "./topics.js";
+import { isPrivateStaticTopic, isReplayableTopic, topicMatches } from "./topics.js";
 
 const REPLAY_EVENT_ID_PREFIX = "fep3ab2-replay-";
 
@@ -32,6 +32,13 @@ export interface Fep3ab2ReplayStoreOptions {
   maxPayloadBytes?: number;
   scanBatchSize?: number;
   maxScanEvents?: number;
+}
+
+export class FepReplayGapError extends Error {
+  constructor(public readonly reason: "cursor_invalid" | "retention_gap" | "replay_budget" | "record_missing") {
+    super("Replay requires snapshot reconciliation");
+    this.name = "FepReplayGapError";
+  }
 }
 
 export class Fep3ab2ReplayStore {
@@ -92,13 +99,16 @@ export class Fep3ab2ReplayStore {
       return null;
     }
 
-    await this.redis
+    const committed = await this.redis
       .multi()
       .set(this.eventKey(sequence), serialized, "EX", this.ttlSec)
       .zadd(this.indexKey(), sequence, String(sequence))
       .zremrangebyrank(this.indexKey(), 0, -(this.maxIndexSize + 1))
       .expire(this.indexKey(), this.ttlSec)
       .exec();
+    if (!committed || committed.some(entry => Array.isArray(entry) && entry[0] instanceof Error)) {
+      throw new Error("Replay persistence transaction failed");
+    }
 
     metrics.fepStreamingReplayEventsTotal.inc({ action: "stored" });
     return record;
@@ -108,69 +118,41 @@ export class Fep3ab2ReplayStore {
     lastEventId: string | undefined,
     subscriptions: readonly FepSubscriptionTopic[],
   ): Promise<FepStoredReplayEvent[]> {
+    if (!subscriptions.some(topic => !isPrivateStaticTopic(topic))) return [];
     const lastSequence = parseReplayEventId(lastEventId);
-    if (lastSequence === null || subscriptions.length === 0) {
-      return [];
+    if (lastSequence === null) throw new FepReplayGapError("cursor_invalid");
+
+    // Pin a high-water boundary before reading. Live delivery is paused by
+    // the caller; new events belong to its bounded live buffer.
+    const rawHigh = await this.redis.get(this.sequenceKey());
+    const high = rawHigh === null ? 0 : Number(rawHigh);
+    if (!Number.isSafeInteger(high) || high < lastSequence) {
+      throw new FepReplayGapError("retention_gap");
     }
+    if (high - lastSequence > this.maxScanEvents) throw new FepReplayGapError("replay_budget");
 
     const results: FepStoredReplayEvent[] = [];
-    const staleMembers = new Set<string>();
-    let offset = 0;
-    let scanned = 0;
-
-    while (results.length < this.maxReplayEventsValue && scanned < this.maxScanEvents) {
-      const remainingScanBudget = Math.max(0, this.maxScanEvents - scanned);
-      const batchSize = Math.min(this.scanBatchSize, remainingScanBudget);
-      if (batchSize === 0) {
-        break;
-      }
-
+    let through = lastSequence;
+    while (through < high) {
       const members = await this.redis.zrangebyscore(
-        this.indexKey(),
-        `(${lastSequence}`,
-        "+inf",
-        "LIMIT",
-        offset,
-        batchSize,
+        this.indexKey(), `(${through}`, String(high), "LIMIT", 0, this.scanBatchSize,
       );
-
-      if (members.length === 0) {
-        break;
-      }
-
-      offset += members.length;
-      scanned += members.length;
-
+      if (!members.length) throw new FepReplayGapError("retention_gap");
       for (const member of members) {
-        const sequence = Number.parseInt(member, 10);
-        if (!Number.isSafeInteger(sequence) || sequence <= lastSequence) {
-          staleMembers.add(member);
-          continue;
+        const sequence = Number(member);
+        // Do not skip gaps even when the next surviving record is on a
+        // different topic: the missing event's topic is no longer known.
+        if (!Number.isSafeInteger(sequence) || String(sequence) !== member || sequence !== through + 1) {
+          throw new FepReplayGapError("retention_gap");
         }
-
-        const record = await this.readPersistedRecord(sequence);
-        if (!record) {
-          staleMembers.add(member);
-          metrics.fepStreamingReplayEventsTotal.inc({ action: "missing" });
-          continue;
-        }
-
-        if (!subscriptions.some((subscription) => topicMatches(subscription, record.topic))) {
-          continue;
-        }
-
-        results.push(record);
-        if (results.length >= this.maxReplayEventsValue) {
-          break;
-        }
+        const stored = await this.readPersistedRecord(sequence);
+        if (!stored) throw new FepReplayGapError("record_missing");
+        through = sequence;
+        if (!subscriptions.some(subscription => topicMatches(subscription, stored.topic))) continue;
+        if (results.length >= this.maxReplayEventsValue) throw new FepReplayGapError("replay_budget");
+        results.push(stored);
       }
     }
-
-    if (staleMembers.size > 0) {
-      await this.redis.zrem(this.indexKey(), ...staleMembers);
-      metrics.fepStreamingReplayEventsTotal.inc({ action: "pruned" });
-    }
-
     return results;
   }
 
@@ -181,7 +163,9 @@ export class Fep3ab2ReplayStore {
     }
 
     try {
-      return PersistedReplayEventSchema.parse(JSON.parse(raw));
+      const record = PersistedReplayEventSchema.parse(JSON.parse(raw));
+      return record.sequence === sequence && record.wireId === buildReplayEventId(sequence) &&
+        isReplayableTopic(record.topic) ? record : null;
     } catch (error) {
       logger.warn("FEP-3ab2 replay record parse failed", {
         sequence,
