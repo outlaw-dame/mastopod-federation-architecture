@@ -95,6 +95,25 @@ describe.skipIf(!enabled || restarting)('restricted durable profile consent stor
     await expect(purge.listPending(null,101)).rejects.toThrow('Invalid withdrawal recovery page');
     await expect(purgerPool.query('SELECT papel_search_consent.list_pending_profiles(NULL,101)')).rejects.toMatchObject({code:'22023'});
   });
+  it('reads a bounded batch with exact missing and present identities',async()=>{
+    const allowed=did(),denied=did(),unknown=did();
+    await observe.observe(allowed,a,'allow');
+    await observe.observe(denied,b,'deny');
+    const states=await reader.readMany([unknown,denied,allowed]);
+    expect([...states.keys()]).toEqual([unknown,denied,allowed]);
+    expect(states.get(unknown)).toBeNull();
+    expect(states.get(denied)).toEqual(await reader.read(denied));
+    expect(states.get(allowed)).toEqual(await reader.read(allowed));
+    expect(passesAtProfileConsentFence(states.get(unknown)??null,c)).toBe(false);
+    expect(passesAtProfileConsentFence(states.get(denied)??null,c)).toBe(false);
+    expect(passesAtProfileConsentFence(states.get(allowed)??null,c)).toBe(true);
+    expect((await reader.readMany([])).size).toBe(0);
+    await expect(reader.readMany([allowed,allowed])).rejects.toThrow('Invalid profile consent batch');
+    await expect(reader.readMany(Array.from({length:101},()=>did()))).rejects.toThrow('Invalid profile consent batch');
+    await expect(readerPool.query('SELECT * FROM papel_search_consent.read_profiles($1::text[])',[[allowed,allowed]])).rejects.toMatchObject({code:'22023'});
+    await expect(observe.readMany([allowed])).rejects.toMatchObject({code:'42501'});
+    await expect(purge.readMany([allowed])).rejects.toMatchObject({code:'42501'});
+  });
   it('enforces distinct restricted database roles and bounded inputs',async()=>{
     await expect(reader.observe(did(),a,'allow')).rejects.toMatchObject({code:'42501'});
     const s=await observe.observe(did(),b,'deny');
