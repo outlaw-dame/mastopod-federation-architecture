@@ -779,6 +779,7 @@ function replacingStandIn(
     if (cleared[key] === undefined) cleared[key] = null;
   }
   cleared['mediaItems'] = event.media?.items ?? [];
+  cleared['sourceSafety'] = event.content.sourceSafety ?? null;
   cleared['author'] = {
     canonicalId: event.author.canonicalId ?? null,
     apUri: event.author.apUri ?? null,
