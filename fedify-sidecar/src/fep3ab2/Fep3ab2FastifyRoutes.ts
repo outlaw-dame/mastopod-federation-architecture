@@ -358,7 +358,7 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
           outcome: replayedEvents.length > 0 ? "replayed" : "empty",
         });
         for (const event of replayedEvents) {
-          const delivered = send(event.event, JSON.stringify(event.data), event.wireId);
+          const delivered = options.eventHub.sendReplay(session.sessionId, event.topic, event.event, JSON.stringify(event.data), event.wireId);
           if (!delivered) {
             options.eventHub.closeSession(session.sessionId, "replay_send_failed");
             break;
