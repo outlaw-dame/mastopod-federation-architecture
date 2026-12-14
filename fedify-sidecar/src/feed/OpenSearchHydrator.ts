@@ -30,8 +30,8 @@ export class SearchHydrator implements PodHydrator {
 
     const docs = await this.documentStore.fetchByIdentifiers({ stableIds, canonicalUris, activityPubObjectIds, atUris });
     const docsByStableId = new Map<string, PublicContentDocument>();
-    const docsByCanonicalUri = new Map<string, PublicContentDocument>();
-    const docsByApObjectId = new Map<string, PublicContentDocument>();
+    const docsByCanonicalUri = new Map<string, PublicContentDocument | null>();
+    const docsByApObjectId = new Map<string, PublicContentDocument | null>();
     const docsByAtUri = new Map<string, PublicContentDocument | null>();
 
     for (const doc of docs) {
@@ -39,12 +39,13 @@ export class SearchHydrator implements PodHydrator {
       docsByStableId.set(doc.stableDocId, doc);
       const atUri = indexedNativeAtPostUri(doc) ?? indexedNativeAtDocumentUri(doc);
       if (atUri) {
-        const prior = docsByAtUri.get(atUri);
-        if (!docsByAtUri.has(atUri)) docsByAtUri.set(atUri, doc);
-        else if (!prior || prior.stableDocId !== doc.stableDocId) docsByAtUri.set(atUri, null);
+        addUniqueReference(docsByAtUri, atUri, doc);
       }
-      if (isSafeUrl(doc.canonicalContentId)) docsByCanonicalUri.set(doc.canonicalContentId, doc);
-      if (isSafeUrl(doc.ap?.objectUri)) docsByApObjectId.set(doc.ap.objectUri, doc);
+      if (isSafeUrl(doc.canonicalContentId)) addUniqueReference(docsByCanonicalUri, doc.canonicalContentId, doc);
+      if (isSafeUrl(doc.ap?.objectUri)) {
+        addUniqueReference(docsByCanonicalUri, doc.ap.objectUri, doc);
+        addUniqueReference(docsByApObjectId, doc.ap.objectUri, doc);
+      }
     }
 
     const hydrated: HydratedObject[] = [];
@@ -55,23 +56,26 @@ export class SearchHydrator implements PodHydrator {
       const lookupId = item.stableId ?? item.canonicalUri ?? item.atUri ?? item.atDocumentUri ?? item.activityPubObjectId ?? "unknown";
       const canonicalAt = isNativeAtPostUri(item.canonicalUri) || isNativeAtDocumentUri(item.canonicalUri) ? item.canonicalUri : undefined;
       const requestedAt = item.atUri ?? item.atDocumentUri ?? canonicalAt;
-      // Never resolve a caller-supplied native identifier through an unrelated
-      // stable ID or AP alias. Ambiguous native index matches fail closed.
-      const doc = requestedAt
-        ? docsByAtUri.get(requestedAt)
-        : (item.stableId ? docsByStableId.get(item.stableId) : undefined)
-          ?? (item.canonicalUri ? docsByCanonicalUri.get(item.canonicalUri) ?? docsByApObjectId.get(item.canonicalUri) : undefined)
-          ?? (item.activityPubObjectId ? docsByApObjectId.get(item.activityPubObjectId) : undefined);
-      if (requestedAt && ((!isNativeAtPostUri(requestedAt) && !isNativeAtDocumentUri(requestedAt)) ||
+      // All supplied identifiers must refer to the same indexed object.
+      // Do not fall back from a missing or ambiguous identifier to another.
+      if ((item.atUri !== undefined && !isNativeAtPostUri(item.atUri)) ||
+          (item.atDocumentUri !== undefined && !isNativeAtDocumentUri(item.atDocumentUri)) ||
           (item.atUri !== undefined && item.atDocumentUri !== undefined) ||
-          (canonicalAt !== undefined && canonicalAt !== requestedAt) ||
-          doc === null || (doc && ((item.stableId !== undefined && item.stableId !== doc.stableDocId) ||
-          (isSafeUrl(item.canonicalUri) && item.canonicalUri !== doc.canonicalContentId && item.canonicalUri !== doc.ap?.objectUri) ||
-          (item.activityPubObjectId !== undefined && item.activityPubObjectId !== doc.ap?.objectUri))))) {
+          (item.canonicalUri !== undefined && !canonicalAt && !isSafeUrl(item.canonicalUri)) ||
+          (canonicalAt !== undefined && canonicalAt !== requestedAt)) {
         omitted.push({ id: lookupId, reason: "invalid_request" });
         continue;
       }
-
+      const matches: Array<PublicContentDocument | null | undefined> = [];
+      if (item.stableId !== undefined) matches.push(docsByStableId.get(item.stableId));
+      if (requestedAt !== undefined) matches.push(docsByAtUri.get(requestedAt));
+      if (isSafeUrl(item.canonicalUri)) matches.push(docsByCanonicalUri.get(item.canonicalUri));
+      if (item.activityPubObjectId !== undefined) matches.push(docsByApObjectId.get(item.activityPubObjectId));
+      const doc = matches.find((match): match is PublicContentDocument => Boolean(match));
+      if (matches.includes(null) || (doc && matches.some(match => !match || match.stableDocId !== doc.stableDocId))) {
+        omitted.push({ id: lookupId, reason: "invalid_request" });
+        continue;
+      }
       if (!doc) {
         omitted.push({ id: lookupId, reason: "not_found" });
         continue;
@@ -115,6 +119,12 @@ export class OpenSearchHydrator extends SearchHydrator {
   ) {
     super(new OpenSearchDocumentStore(osClient, options), mediaLinker);
   }
+}
+
+function addUniqueReference(map: Map<string, PublicContentDocument | null>, key: string, doc: PublicContentDocument): void {
+  const prior = map.get(key);
+  if (!map.has(key)) map.set(key, doc);
+  else if (!prior || prior.stableDocId !== doc.stableDocId) map.set(key, null);
 }
 
 function toHydratedObject(doc: PublicContentDocument, source: FeedSource): HydratedObject | null {
