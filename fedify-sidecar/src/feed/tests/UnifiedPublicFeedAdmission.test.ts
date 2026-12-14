@@ -97,3 +97,29 @@ describe("canonical aggregation client projection", () => {
     expect(publish).toHaveBeenCalledWith(expect.objectContaining({ topic: "feeds/global" }));
   });
 });
+
+
+describe("unified observation source positions", () => {
+  it("preserves source provenance at identical partition and offset", async () => {
+    const translator = new ActivityPubToCanonicalTranslator();
+    const canonical = buildPublicUnifiedEnvelope(base, 1, "42")!;
+    const stream2 = await translatePublicStream2Envelope(
+      { activity: activity([publicAudience]), meta: { visibility: "public", isPublicActivity: true } },
+      1, "42", translator, context);
+    expect(stream2).not.toBeNull();
+    expect(canonical.cursor).not.toBe(stream2!.cursor);
+    const decode = (cursor: string) => JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+    expect(decode(canonical.cursor)).toEqual({ v: 2, s: "canonical", p: 1, o: "42" });
+    expect(decode(stream2!.cursor)).toEqual({ v: 2, s: "stream2", p: 1, o: "42" });
+    expect(buildPublicUnifiedEnvelope(base, 1, "42")?.cursor).toBe(canonical.cursor);
+    expect(buildPublicUnifiedEnvelope(base, 1, "9223372036854775807")).not.toBeNull();
+  });
+  it("rejects invalid position metadata before remote translation", async () => {
+    const translator = { translate: vi.fn() };
+    for (const [partition, offset] of [[-1, "0"], [0.5, "0"], [0, "-1"], [0, "01"], [0, "9223372036854775808"], [0, "invalid"]] as const) {
+      expect(buildPublicUnifiedEnvelope(base, partition, offset)).toBeNull();
+      expect(await translatePublicStream2Envelope({ activity: activity([publicAudience]) }, partition, offset, translator, context)).toBeNull();
+    }
+    expect(translator.translate).not.toHaveBeenCalled();
+  });
+});

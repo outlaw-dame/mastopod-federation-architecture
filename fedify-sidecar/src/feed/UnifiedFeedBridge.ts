@@ -79,12 +79,19 @@ function buildObserveOnlyContext(): TranslationContext {
 // Cursor helpers
 // ---------------------------------------------------------------------------
 
-function encodeCursor(partition: number, offset: string): string {
-  return Buffer.from(JSON.stringify({ p: partition, o: offset })).toString("base64url");
+// Observation position only, not a resume token or a total ordering of the
+// two sources. Kafka offsets are decimal signed-64-bit nonnegative integers.
+// Keep the source discriminator even when partitions and offsets coincide.
+function encodeCursor(source: "canonical" | "stream2", partition: number, offset: string): string | null {
+  if (!Number.isSafeInteger(partition) || partition < 0 || partition > 2147483647 ||
+      typeof offset !== "string" || !/^(0|[1-9][0-9]{0,18})$/u.test(offset) ||
+      (offset.length === 19 && offset > "9223372036854775807")) return null;
+  return Buffer.from(JSON.stringify({ v: 2, s: source, p: partition, o: offset })).toString("base64url");
 }
 
 export function buildPublicUnifiedEnvelope(input: unknown, partition: number, offset: string): StreamEnvelope | null {
-  return buildPublicCanonicalEnvelope(input, "unified", encodeCursor(partition, offset));
+  const cursor = encodeCursor("canonical", partition, offset);
+  return cursor === null ? null : buildPublicCanonicalEnvelope(input, "unified", cursor);
 }
 
 /** Respect source exclusions before translation. Legacy missing metadata
@@ -92,6 +99,8 @@ export function buildPublicUnifiedEnvelope(input: unknown, partition: number, of
 export async function translatePublicStream2Envelope(input: unknown, partition: number, offset: string,
   translator: Pick<ActivityPubToCanonicalTranslator, "translate">,
   context: TranslationContext): Promise<StreamEnvelope | null> {
+  const cursor = encodeCursor("stream2", partition, offset);
+  if (cursor === null) return null;
   const event = record(input);
   const activity = record(event?.["activity"]);
   const meta = record(event?.["meta"]);
@@ -100,7 +109,7 @@ export async function translatePublicStream2Envelope(input: unknown, partition: 
       meta?.["isPublicActivity"] === false || meta?.["isPublicIndexable"] === false) return null;
   const intent = await translator.translate(activity, context);
   if (!intent || intent.visibility !== "public") return null;
-  return buildPublicUnifiedEnvelope(serializeCanonicalIntent(intent), partition, offset);
+  return buildPublicCanonicalEnvelope(serializeCanonicalIntent(intent), "unified", cursor);
 }
 
 // ---------------------------------------------------------------------------
@@ -119,6 +128,10 @@ export class UnifiedFeedBridge {
     private readonly options: UnifiedFeedBridgeOptions,
     private readonly service: DurableStreamSubscriptionService,
   ) {
+    if (!options.canonicalTopic.trim() || !options.stream2Topic.trim() ||
+        options.canonicalTopic === options.stream2Topic) {
+      throw new Error("UnifiedFeedBridge requires distinct canonical and stream2 topics");
+    }
     // KafkaJS compression codecs are process-global, but this bridge can run
     // independently of the other feed consumers. Register the configured
     // decoder before constructing the client so Zstd batches never depend on
