@@ -5,6 +5,7 @@ import { FepAuthorityClientError } from "../Fep3ab2ActivityPodsClient.js";
 import { Fep3ab2EventHub } from "../Fep3ab2EventHub.js";
 import { Fep3ab2ReplayStore, buildReplayEventId } from "../Fep3ab2ReplayStore.js";
 import { Fep3ab2SessionStore } from "../Fep3ab2SessionStore.js";
+import type { FepAuthorizeTopicsResponse } from "../contracts.js";
 import { MemoryRedis } from "./MemoryRedis.js";
 
 const PRINCIPAL = "https://example.com/users/alice";
@@ -18,7 +19,7 @@ function createAuthorityClient() {
       }
       throw new FepAuthorityClientError("login required", "login_required", 401);
     }),
-    authorizeTopics: vi.fn(async (_principal: string, topics: string[]) => {
+    authorizeTopics: vi.fn(async (_principal: string, topics: string[]): Promise<FepAuthorizeTopicsResponse> => {
       const deniedTopics = topics
         .filter((topic) => topic === "notifications")
         .map((topic) => ({ topic, reasonCode: "private_topic_not_enabled" }));
@@ -54,7 +55,7 @@ async function buildApp() {
   });
 
   await app.ready();
-  return { app, sessionStore, eventHub, replayStore, authorityClient };
+  return { app, sessionStore, eventHub, replayStore, authorityClient, redis };
 }
 
 function getCookie(response: { headers: Record<string, string | string[] | number | undefined> }): string {
@@ -177,6 +178,7 @@ describe("Fep3ab2FastifyRoutes", () => {
     const ticket = cookie.split("=")[1] ?? "";
     const session = await runtime.sessionStore.loadControlSession(ticket, PRINCIPAL);
 
+    const registered = vi.spyOn(runtime.eventHub, "registerConnection");
     const streamPromise = runtime.app.inject({
       method: "GET",
       url: "/streaming/stream",
@@ -187,7 +189,8 @@ describe("Fep3ab2FastifyRoutes", () => {
       },
     });
 
-    setTimeout(() => {
+    try {
+      await vi.waitFor(() => expect(registered).toHaveBeenCalledTimes(1));
       runtime.eventHub.publish({
         topic: "feeds/public/local",
         event: "activitypub",
@@ -197,8 +200,9 @@ describe("Fep3ab2FastifyRoutes", () => {
           payload: { id: "https://example.com/activities/1", type: "Create" },
         },
       });
+    } finally {
       runtime.eventHub.closeSession(session.sessionId, "test-complete");
-    }, 25);
+    }
 
     const streamResponse = await streamPromise;
     expect(streamResponse.statusCode).toBe(200);
@@ -232,6 +236,7 @@ describe("Fep3ab2FastifyRoutes", () => {
     const ticket = cookie.split("=")[1] ?? "";
     const session = await runtime.sessionStore.loadControlSession(ticket, PRINCIPAL);
 
+    const registered = vi.spyOn(runtime.eventHub, "registerConnection");
     const streamPromise = runtime.app.inject({
       method: "GET",
       url: "/streaming/stream",
@@ -242,7 +247,8 @@ describe("Fep3ab2FastifyRoutes", () => {
       },
     });
 
-    setTimeout(() => {
+    try {
+      await vi.waitFor(() => expect(registered).toHaveBeenCalledTimes(1));
       runtime.eventHub.publish({
         topic: "server.example/note/123",
         event: "activitypub",
@@ -252,8 +258,9 @@ describe("Fep3ab2FastifyRoutes", () => {
           payload: { id: "https://server.example/note/123", type: "Note" },
         },
       });
+    } finally {
       runtime.eventHub.closeSession(session.sessionId, "test-complete");
-    }, 25);
+    }
 
     const streamResponse = await streamPromise;
     expect(streamResponse.statusCode).toBe(200);
@@ -271,7 +278,7 @@ describe("Fep3ab2FastifyRoutes", () => {
     expect(secondAttempt.statusCode).toBe(409);
   });
 
-  it("replays stored public events for Last-Event-ID reconnects", async () => {
+  it("requires current object authority before replaying historical content", async () => {
     const runtime = await buildApp();
     apps.push(runtime.app);
 
@@ -328,13 +335,131 @@ describe("Fep3ab2FastifyRoutes", () => {
       },
     });
 
-    setTimeout(() => {
-      runtime.eventHub.closeSession(session.sessionId, "test-complete");
-    }, 25);
-
     const streamResponse = await streamPromise;
     expect(streamResponse.statusCode).toBe(200);
-    expect(streamResponse.payload).toContain(`id: ${buildReplayEventId(replayed?.sequence ?? 0)}`);
-    expect(streamResponse.payload).toContain("https://example.com/activities/newer");
+    expect(streamResponse.payload).toContain('"cause":"current_authority_required"');
+    expect(streamResponse.payload).not.toContain("https://example.com/activities/newer");
+    expect(streamResponse.payload).not.toContain("event: activitypub");
+    expect(streamResponse.payload).not.toContain(`id: ${buildReplayEventId(replayed?.sequence ?? 0)}`);
   });
+  it("replays only reconstructed static invalidations, not retained source payloads", async () => {
+    const runtime = await buildApp();
+    apps.push(runtime.app);
+    const created = await runtime.app.inject({
+      method: "POST", url: "/streaming/control", headers: { authorization: USER_AUTH_HEADER },
+    });
+    const cookie = getCookie(created);
+    const added = await runtime.app.inject({
+      method: "POST", url: "/streaming/control/subscriptions",
+      headers: { authorization: USER_AUTH_HEADER, cookie }, payload: { topics: ["feeds/global"] },
+    });
+    expect(added.statusCode).toBe(200);
+    const first = await runtime.replayStore.append({ topic: "feeds/global", event: "feed", data: { reason: "refresh_required" } });
+    const next = await runtime.replayStore.append({
+      topic: "feeds/global", event: "feed", data: { reason: "refresh_required", payload: { text: "old source data" } },
+    });
+    const session = await runtime.sessionStore.loadControlSession(cookie.split("=")[1]!, PRINCIPAL);
+    const replayDelivery = vi.spyOn(runtime.eventHub, "sendReplay");
+    const pending = runtime.app.inject({
+      method: "GET", url: "/streaming/stream",
+      headers: { authorization: USER_AUTH_HEADER, cookie, accept: "text/event-stream", "last-event-id": first!.wireId },
+    });
+    try {
+      await vi.waitFor(() => expect(replayDelivery).toHaveBeenCalledTimes(1));
+    } finally {
+      runtime.eventHub.closeSession(session.sessionId, "test-complete");
+    }
+    const response = await pending;
+    expect(response.statusCode).toBe(200);
+    expect(response.payload).toContain(`id: ${next!.wireId}`);
+    expect(response.payload).toContain('"topic":"feeds/global","reason":"refresh_required"');
+    expect(response.payload).not.toContain("old source data");
+  });
+
+  it("signals explicit reconciliation when a retained replay record is missing", async () => {
+    const runtime = await buildApp();
+    apps.push(runtime.app);
+    const sessionResponse = await runtime.app.inject({
+      method: "POST", url: "/streaming/control", headers: { authorization: USER_AUTH_HEADER },
+    });
+    const cookie = getCookie(sessionResponse);
+    const add = await runtime.app.inject({
+      method: "POST", url: "/streaming/control/subscriptions",
+      headers: { authorization: USER_AUTH_HEADER, cookie }, payload: { topics: ["feeds/public/unified"] },
+    });
+    expect(add.statusCode).toBe(200);
+    const first = await runtime.replayStore.append({ topic: "feeds/public/unified", event: "canonical", data: { n: 1 } });
+    await runtime.replayStore.append({ topic: "feeds/public/unified", event: "canonical", data: { n: 2 } });
+    await runtime.redis.del("test-fep:replay:event:2");
+    const result = await runtime.app.inject({
+      method: "GET", url: "/streaming/stream", headers: {
+        accept: "text/event-stream", authorization: USER_AUTH_HEADER, cookie, "last-event-id": first!.wireId,
+      },
+    });
+    expect(result.statusCode).toBe(200);
+    expect(result.payload).toContain("event: feed");
+    expect(result.payload).toContain('"replayStatus":"resync_required"');
+    expect(result.payload).toContain('"cause":"record_missing"');
+    expect(result.payload).not.toContain("event: canonical");
+  });
+  it("rejects a same-length substituted authorization grant", async () => {
+    const runtime = await buildApp();
+    apps.push(runtime.app);
+    const created = await runtime.app.inject({
+      method: "POST", url: "/streaming/control", headers: { authorization: USER_AUTH_HEADER },
+    });
+    const cookie = getCookie(created);
+    runtime.authorityClient.authorizeTopics.mockResolvedValueOnce({
+      allowedTopics: ["feeds/public/remote"], deniedTopics: [],
+    });
+    const result = await runtime.app.inject({
+      method: "POST", url: "/streaming/control/subscriptions",
+      headers: { authorization: USER_AUTH_HEADER, cookie },
+      payload: { topics: ["feeds/public/local"] },
+    });
+    expect(result.statusCode).toBe(403);
+    const session = await runtime.sessionStore.loadControlSession(cookie.split("=")[1]!, PRINCIPAL);
+    expect(session.topics).toEqual([]);
+  });
+
+  it("denies a previously permitted subscription when authority changes before connection", async () => {
+    const runtime = await buildApp();
+    apps.push(runtime.app);
+    const created = await runtime.app.inject({
+      method: "POST", url: "/streaming/control", headers: { authorization: USER_AUTH_HEADER },
+    });
+    const cookie = getCookie(created);
+    const added = await runtime.app.inject({
+      method: "POST", url: "/streaming/control/subscriptions",
+      headers: { authorization: USER_AUTH_HEADER, cookie },
+      payload: { topics: ["feeds/public/local"] },
+    });
+    expect(added.statusCode).toBe(200);
+    runtime.authorityClient.authorizeTopics.mockResolvedValueOnce({
+      allowedTopics: [], deniedTopics: [{ topic: "feeds/public/local", reasonCode: "revoked" }],
+    });
+    const result = await runtime.app.inject({
+      method: "GET", url: "/streaming/stream",
+      headers: { authorization: USER_AUTH_HEADER, cookie, accept: "text/event-stream" },
+    });
+    expect(result.statusCode).toBe(403);
+    expect(result.headers["content-type"]).not.toContain("text/event-stream");
+  });
+
+  it("does not silently treat an oversized resume cursor as a fresh stream", async () => {
+    const runtime = await buildApp();
+    apps.push(runtime.app);
+    const created = await runtime.app.inject({
+      method: "POST", url: "/streaming/control", headers: { authorization: USER_AUTH_HEADER },
+    });
+    const cookie = getCookie(created);
+    const result = await runtime.app.inject({
+      method: "GET", url: "/streaming/stream",
+      headers: { authorization: USER_AUTH_HEADER, cookie, accept: "text/event-stream", "last-event-id": "x".repeat(513) },
+    });
+    expect(result.statusCode).toBe(200);
+    expect(result.payload).toContain('"replayStatus":"resync_required"');
+    expect(result.payload).toContain('"cause":"cursor_invalid"');
+  });
+
 });

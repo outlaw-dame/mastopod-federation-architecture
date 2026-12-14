@@ -1,11 +1,13 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { metrics } from "../metrics/index.js";
+import { isPrivateStaticTopic, LOCAL_FEED_TOPIC, GLOBAL_FEED_TOPIC } from "./topics.js";
 import { parseCookieHeader, serializeCookie } from "./cookies.js";
 import type { Fep3ab2ActivityPodsClient } from "./Fep3ab2ActivityPodsClient.js";
 import { FepAuthorityClientError } from "./Fep3ab2ActivityPodsClient.js";
 import type { Fep3ab2EventHub } from "./Fep3ab2EventHub.js";
 import {
   Fep3ab2ReplayStore,
+  FepReplayGapError,
   parseReplayEventId,
 } from "./Fep3ab2ReplayStore.js";
 import {
@@ -180,7 +182,7 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
 
     try {
       const authorization = await options.authorityClient.authorizeTopics(principal, parsed.data.topics);
-      if (authorization.deniedTopics.length > 0 || authorization.allowedTopics.length !== parsed.data.topics.length) {
+      if (!isExactTopicGrant(parsed.data.topics, authorization)) {
         metrics.fepStreamingControlRequestsTotal.inc({ endpoint: "subscriptions_add", outcome: "forbidden" });
         reply.code(403).send({
           error: "topic_forbidden",
@@ -284,6 +286,31 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
       return;
     }
 
+    // Re-check previously granted topics at connection time; a ticket is
+    // not a durable authorization grant. Bound requests to the existing
+    // subscription mutation batch size and require exact set equality.
+    try {
+      for (let offset = 0; offset < session.topics.length; offset += 32) {
+        const requested = session.topics.slice(offset, offset + 32);
+        const authorization = await options.authorityClient.authorizeTopics(principal, requested);
+        if (!isExactTopicGrant(requested, authorization)) {
+          reply.code(403).send({ error: "topic_forbidden" });
+          return;
+        }
+      }
+      const current = await options.sessionStore.loadControlSession(ticket, principal);
+      if (current.sessionId !== session.sessionId ||
+          !sameTopics(current.topics, session.topics)) {
+        reply.code(409).send({ error: "subscriptions_changed" });
+        return;
+      }
+      session = current;
+    } catch (error) {
+      if (error instanceof FepSessionStoreError) handleSessionStoreError(reply, error);
+      else handleAuthorityError(reply, error);
+      return;
+    }
+
     const lastEventId = getLastEventId(request);
     const shouldReplay = parseReplayEventId(lastEventId) !== null;
 
@@ -302,7 +329,7 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
       }
 
       try {
-        if (id) {
+        if (id !== undefined) {
           reply.raw.write(`id: ${id}\n`);
         }
         reply.raw.write(`event: ${event}\n`);
@@ -343,28 +370,53 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
     request.raw.on("close", onClose);
     request.raw.on("error", onClose);
 
+    const requireRefresh = (reason: string): void => {
+      // The existing feed invalidation event carries no historical content.
+      // An empty SSE ID resets the browser's Last-Event-ID on reconnect.
+      send("feed", JSON.stringify({ reason: "refresh_required", replayStatus: "resync_required", cause: reason }), "");
+      options.eventHub.closeSession(session.sessionId, "replay_resync_required");
+    };
     if (shouldReplay) {
+      const deliveredIds = new Set<string>();
       try {
+        if (session.topics.some(isPrivateStaticTopic)) {
+          // Private messages are deliberately not retained in this public log.
+          requireRefresh("private_replay_unavailable");
+          return;
+        }
         const replayedEvents = await options.replayStore.replayAfter(lastEventId, session.topics);
+        // Historical visibility and viewer policy cannot be inferred from a
+        // previously public event or its topic authorization. Until current
+        // object admission is available here, only static feed invalidations
+        // can be replayed. Preflight the whole batch before emitting anything.
+        if (replayedEvents.some(event => event.event !== "feed" ||
+            (event.topic !== LOCAL_FEED_TOPIC && event.topic !== GLOBAL_FEED_TOPIC) ||
+            event.data["reason"] !== "refresh_required")) {
+          metrics.fepStreamingReplayRequestsTotal.inc({ outcome: "current_authority_required" });
+          requireRefresh("current_authority_required");
+          return;
+        }
         metrics.fepStreamingReplayRequestsTotal.inc({
           outcome: replayedEvents.length > 0 ? "replayed" : "empty",
         });
         for (const event of replayedEvents) {
-          const delivered = send(event.event, JSON.stringify(event.data), event.wireId);
+          const delivered = options.eventHub.sendReplay(session.sessionId, event.topic, event.event, JSON.stringify({ topic: event.topic, reason: "refresh_required" }), event.wireId);
           if (!delivered) {
             options.eventHub.closeSession(session.sessionId, "replay_send_failed");
             break;
           }
+          deliveredIds.add(event.wireId);
           metrics.fepStreamingReplayEventsTotal.inc({ action: "replayed" });
         }
       } catch (error) {
         metrics.fepStreamingReplayRequestsTotal.inc({ outcome: "error" });
-        options.eventHub.closeSession(session.sessionId, "replay_failed");
+        requireRefresh(error instanceof FepReplayGapError ? error.reason : "replay_unavailable");
       } finally {
-        options.eventHub.resumeSession(session.sessionId);
+        options.eventHub.resumeSession(session.sessionId, deliveredIds);
       }
     } else if (lastEventId) {
-      metrics.fepStreamingReplayRequestsTotal.inc({ outcome: "ignored_nonreplay_id" });
+      metrics.fepStreamingReplayRequestsTotal.inc({ outcome: "invalid_replay_id" });
+      requireRefresh("cursor_invalid");
     }
 
     await closePromise;
@@ -446,18 +498,28 @@ function readTicketCookie(cookieHeader: string | undefined, cookieName: string):
   return ticket;
 }
 
+function sameTopics(left: readonly string[], right: readonly string[]): boolean {
+  const unique = new Set(left);
+  return unique.size === left.length && left.length === right.length &&
+    new Set(right).size === right.length && right.every(topic => unique.has(topic));
+}
+
+function isExactTopicGrant(
+  requested: readonly string[],
+  authorization: { allowedTopics: readonly string[]; deniedTopics: readonly unknown[] },
+): boolean {
+  return authorization.deniedTopics.length === 0 && sameTopics(requested, authorization.allowedTopics);
+}
+
 function getLastEventId(request: FastifyRequest): string | undefined {
   const headerValue = request.headers["last-event-id"];
   if (typeof headerValue !== "string") {
-    return undefined;
+    return headerValue === undefined ? undefined : "invalid";
   }
 
-  const normalized = headerValue.trim();
-  if (!normalized || normalized.length > 512) {
-    return undefined;
-  }
-
-  return normalized;
+  // An invalid supplied cursor must never become a fresh subscription.
+  if (!headerValue || headerValue.length > 512) return "invalid";
+  return headerValue;
 }
 
 function acceptsEventStream(request: FastifyRequest): boolean {

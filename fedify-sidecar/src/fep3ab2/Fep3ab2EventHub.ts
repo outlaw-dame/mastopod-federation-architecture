@@ -4,7 +4,7 @@ import {
   type FepSseEventName,
   type FepSubscriptionTopic,
 } from "./contracts.js";
-import { classifyTopicForMetrics, topicMatches } from "./topics.js";
+import { classifyTopicForMetrics, isPrivateStaticTopic, topicMatches } from "./topics.js";
 
 export interface FepRegisterConnectionInput {
   sessionId: string;
@@ -22,6 +22,7 @@ interface BufferedDispatchEvent {
   data: string;
   id?: string;
   topicGroup: string;
+  topic: string;
 }
 
 interface FepConnectionHandle {
@@ -81,6 +82,11 @@ export class Fep3ab2EventHub {
 
   public registerConnection(input: FepRegisterConnectionInput): () => void {
     const expiresAtMs = Date.parse(input.expiresAt);
+    if (!Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) {
+      input.close("expired");
+      return () => undefined;
+    }
+    this.closeSession(input.sessionId, "replaced");
     const handle: FepConnectionHandle = {
       sessionId: input.sessionId,
       principal: input.principal,
@@ -95,7 +101,7 @@ export class Fep3ab2EventHub {
     this.connections.set(input.sessionId, handle);
     metrics.fepStreamingActiveConnections.inc();
     return () => {
-      this.unregisterConnection(input.sessionId);
+      if (this.connections.get(input.sessionId) === handle) this.unregisterConnection(input.sessionId);
     };
   }
 
@@ -103,6 +109,10 @@ export class Fep3ab2EventHub {
     const payload = JSON.stringify(event.data);
 
     for (const [sessionId, connection] of this.connections) {
+      if (connection.expiresAtMs <= Date.now()) {
+        this.closeSession(sessionId, "expired");
+        continue;
+      }
       if (event.principal && connection.principal !== event.principal) {
         continue;
       }
@@ -121,6 +131,7 @@ export class Fep3ab2EventHub {
           data: payload,
           id: event.id,
           topicGroup,
+          topic: event.topic,
         });
         continue;
       }
@@ -134,23 +145,58 @@ export class Fep3ab2EventHub {
     }
   }
 
+  public requirePublicResync(): void {
+    for (const [sessionId, connection] of this.connections) {
+      if (![...connection.topics].some(topic => !isPrivateStaticTopic(topic))) continue;
+      // No historical payload or cursor is sent on a known discontinuity.
+      connection.send("feed", JSON.stringify({ reason: "refresh_required", replayStatus: "resync_required", cause: "publication_gap" }), "");
+      this.closeSession(sessionId, "replay_resync_required");
+    }
+  }
+
   public updateSessionTopics(sessionId: string, topics: readonly FepSubscriptionTopic[]): void {
     const connection = this.connections.get(sessionId);
     if (!connection) {
       return;
     }
-    connection.topics = new Set(topics);
+    const next = new Set(topics);
+    if (connection.topics.size === next.size && [...connection.topics].every(topic => next.has(topic))) return;
+    // A replay batch belongs to the subscription set at its start. Cancel
+    // an in-progress batch when that set changes instead of releasing stale frames.
+    if (connection.paused) {
+      this.closeSession(sessionId, "replay_subscriptions_changed");
+      return;
+    }
+    connection.topics = next;
   }
 
-  public resumeSession(sessionId: string): void {
+  /** Route historical frames through the same live session boundary. */
+  public sendReplay(sessionId: string, topic: string, event: FepSseEventName, data: string, id: string): boolean {
+    const connection = this.connections.get(sessionId);
+    if (!connection?.paused) return false;
+    if (connection.expiresAtMs <= Date.now()) {
+      this.closeSession(sessionId, "expired");
+      return false;
+    }
+    if (![...connection.topics].some(subscription => topicMatches(subscription, topic))) return false;
+    return connection.send(event, data, id);
+  }
+
+  public resumeSession(sessionId: string, replayedIds: ReadonlySet<string> = new Set()): void {
     const connection = this.connections.get(sessionId);
     if (!connection) {
       return;
     }
 
+    if (connection.expiresAtMs <= Date.now()) {
+      this.closeSession(sessionId, "expired");
+      return;
+    }
     connection.paused = false;
     const buffered = connection.bufferedEvents.splice(0, connection.bufferedEvents.length);
     for (const event of buffered) {
+      if (event.id !== undefined && replayedIds.has(event.id)) continue;
+      if (![...connection.topics].some(subscription => topicMatches(subscription, event.topic))) continue;
       const sent = connection.send(event.event, event.data, event.id);
       if (!sent) {
         this.closeSession(sessionId, "stream_send_failed");

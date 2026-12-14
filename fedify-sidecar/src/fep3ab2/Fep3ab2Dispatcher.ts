@@ -12,6 +12,7 @@ export class Fep3ab2Dispatcher {
   private readonly maxPendingReplayPublishes: number;
   private replayTail: Promise<void> = Promise.resolve();
   private pendingReplayPublishes = 0;
+  private gapPending = false;
 
   public constructor(
     private readonly eventHub: Fep3ab2EventHub,
@@ -26,38 +27,60 @@ export class Fep3ab2Dispatcher {
 
   public publish(event: FepDispatchEvent): void {
     if (!this.replayStore.shouldPersist(event)) {
-      this.eventHub.publish(event);
+      // Private live-only events must not replace a public replay cursor.
+      this.eventHub.publish({ ...event, id: undefined });
       return;
     }
 
     if (this.pendingReplayPublishes >= this.maxPendingReplayPublishes) {
-      logger.warn("FEP-3ab2 replay queue saturated; bypassing durable replay persistence", {
+      logger.warn("FEP-3ab2 replay queue saturated; requiring reconciliation", {
         topic: event.topic,
         event: event.event,
         pendingReplayPublishes: this.pendingReplayPublishes,
       });
-      metrics.fepStreamingReplayRequestsTotal.inc({ outcome: "bypassed_queue_saturated" });
-      this.eventHub.publish(event);
+      metrics.fepStreamingReplayRequestsTotal.inc({ outcome: "queue_saturated" });
+      this.gapPending = true;
+      this.eventHub.requirePublicResync();
       return;
     }
 
     this.pendingReplayPublishes += 1;
     this.replayTail = this.replayTail
       .then(async () => {
+        if (this.gapPending) {
+          // Keep a coalesced discontinuity in the existing Redis sequence.
+          // Never advance a live cursor past a known unrecorded publication.
+          this.gapPending = false;
+          try {
+            await this.replayStore.markGap();
+          } catch (error) {
+            this.gapPending = true;
+            throw error;
+          }
+        }
         const stored = await this.replayStore.append(event);
-        this.eventHub.publish({
-          ...event,
-          id: stored?.wireId ?? event.id,
-        });
+        if (!stored) {
+          this.gapPending = true;
+          this.eventHub.requirePublicResync();
+          return;
+        }
+        // A concurrent queue overflow while Redis was writing invalidates
+        // this live handoff as well. The next queued append records the gap.
+        if (this.gapPending) {
+          this.eventHub.requirePublicResync();
+          return;
+        }
+        this.eventHub.publish({ ...event, id: stored.wireId });
       })
       .catch((error: unknown) => {
-        logger.error("FEP-3ab2 replay persistence failed; continuing with live delivery only", {
+        logger.error("FEP-3ab2 replay persistence failed; requiring reconciliation", {
           topic: event.topic,
           event: event.event,
           error: error instanceof Error ? error.message : String(error),
         });
         metrics.fepStreamingReplayRequestsTotal.inc({ outcome: "persist_failed" });
-        this.eventHub.publish(event);
+        this.gapPending = true;
+        this.eventHub.requirePublicResync();
       })
       .finally(() => {
         this.pendingReplayPublishes = Math.max(0, this.pendingReplayPublishes - 1);
