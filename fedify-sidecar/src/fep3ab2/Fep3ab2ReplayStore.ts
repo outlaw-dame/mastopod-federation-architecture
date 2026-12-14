@@ -74,6 +74,12 @@ export class Fep3ab2ReplayStore {
     return !event.principal && isReplayableTopic(event.topic);
   }
 
+  /** Reserve a missing sequence position so older cursors require reconciliation. */
+  public async markGap(): Promise<void> {
+    const sequence = await this.redis.incr(this.sequenceKey());
+    if (!Number.isSafeInteger(sequence) || sequence < 1) throw new Error("Invalid replay sequence");
+  }
+
   public async append(event: FepDispatchEvent): Promise<FepStoredReplayEvent | null> {
     if (!this.shouldPersist(event)) {
       return null;
