@@ -279,7 +279,8 @@ export const HydrationOmittedReasonSchema = z.enum([
 ]);
 
 export const HydrationOmittedSchema = z.object({
-  id: OpaqueIdentifierSchema,
+  // An omitted reference may be a native URI, not just a stable index ID.
+  id: nonControlTrimmedString(2048, "omitted identifier"),
   reason: HydrationOmittedReasonSchema,
 });
 
