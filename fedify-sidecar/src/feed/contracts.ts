@@ -232,6 +232,11 @@ export const HydratedObjectSchema = z.object({
   type: nonControlTrimmedString(128, "type"),
   title: z.string().trim().min(1).max(500).optional(),
   contentCompleteness: z.enum(["preview", "full"]).optional(),
+  sourceSafety: z.object({
+    sensitive: z.boolean().nullable(),
+    contentWarning: z.string().max(2048).nullable(),
+    selfLabels: z.array(z.string().min(1).max(128)).max(32).nullable(),
+  }).strict().optional(),
   mediaAvailability: z.enum(["none", "available", "partial", "unavailable"]).optional(),
   publishedAt: IsoDateTimeSchema.optional(),
   url: SafeHttpUrlSchema.optional(),
