@@ -10,6 +10,8 @@ on:
       - 'fedify-sidecar/src/search/writer/OpenSearchClient.ts'
       - 'fedify-sidecar/src/search/tests/PostgresAtProfileConsentFence.integration.test.ts'
       - 'fedify-sidecar/sql/search-consent-at-profile-v1.sql'
+      - 'fedify-sidecar/sql/search-consent-at-profile-writes-v1.sql'
+      - 'fedify-sidecar/src/search/service/PostgresAtProjectionWriteReservations.ts'
       - 'fedify-sidecar/sql/search-consent-at-profile-recovery-v1.sql'
       - 'fedify-sidecar/sql/search-consent-at-profile-batch-v1.sql'
       - '.github/workflows/search-consent-postgres.yml'
@@ -36,6 +38,7 @@ jobs:
       PAPEL_CONSENT_PG_PROOF: confirmed
       PAPEL_CONSENT_OBSERVER_TEST_URL: postgres://consent_observer:disposable_observer@127.0.0.1:5551/consent_fixture
       PAPEL_CONSENT_READER_TEST_URL: postgres://consent_reader:disposable_reader@127.0.0.1:5551/consent_fixture
+      PAPEL_CONSENT_WRITER_TEST_URL: postgres://consent_writer:disposable_writer@127.0.0.1:5551/consent_fixture
       PAPEL_CONSENT_PURGER_TEST_URL: postgres://consent_purger:disposable_purger@127.0.0.1:5551/consent_fixture
     steps:
       - uses: actions/checkout@v4
@@ -50,7 +53,8 @@ jobs:
           docker exec -i "$PG_CONTAINER" psql -U consent_fixture_admin -d consent_fixture -v ON_ERROR_STOP=1 < fedify-sidecar/sql/search-consent-at-profile-v1.sql
           docker exec -i "$PG_CONTAINER" psql -U consent_fixture_admin -d consent_fixture -v ON_ERROR_STOP=1 < fedify-sidecar/sql/search-consent-at-profile-recovery-v1.sql
           docker exec -i "$PG_CONTAINER" psql -U consent_fixture_admin -d consent_fixture -v ON_ERROR_STOP=1 < fedify-sidecar/sql/search-consent-at-profile-batch-v1.sql
-          docker exec "$PG_CONTAINER" psql -U consent_fixture_admin -d consent_fixture -v ON_ERROR_STOP=1 -c "CREATE ROLE consent_observer LOGIN PASSWORD 'disposable_observer'; GRANT papel_search_consent_observer TO consent_observer; CREATE ROLE consent_reader LOGIN PASSWORD 'disposable_reader'; GRANT papel_search_consent_reader TO consent_reader; CREATE ROLE consent_purger LOGIN PASSWORD 'disposable_purger'; GRANT papel_search_consent_purger TO consent_purger;"
+          docker exec -i "$PG_CONTAINER" psql -U consent_fixture_admin -d consent_fixture -v ON_ERROR_STOP=1 < fedify-sidecar/sql/search-consent-at-profile-writes-v1.sql
+          docker exec "$PG_CONTAINER" psql -U consent_fixture_admin -d consent_fixture -v ON_ERROR_STOP=1 -c "CREATE ROLE consent_writer LOGIN PASSWORD 'disposable_writer'; GRANT papel_search_consent_writer TO consent_writer; CREATE ROLE consent_observer LOGIN PASSWORD 'disposable_observer'; GRANT papel_search_consent_observer TO consent_observer; CREATE ROLE consent_reader LOGIN PASSWORD 'disposable_reader'; GRANT papel_search_consent_reader TO consent_reader; CREATE ROLE consent_purger LOGIN PASSWORD 'disposable_purger'; GRANT papel_search_consent_purger TO consent_purger;"
       - name: Verify durable monotonic decisions and exact receipt fence
         working-directory: fedify-sidecar
         run: npx vitest run src/search/tests/PostgresAtProfileConsentFence.integration.test.ts src/search/tests/AtProfileWithdrawalRecovery.test.ts
