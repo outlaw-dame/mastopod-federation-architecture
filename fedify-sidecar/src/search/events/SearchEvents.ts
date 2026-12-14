@@ -1,3 +1,4 @@
+import type { PublicContentSafety } from '../models/PublicContentSafety.js';
 import type { PublicContentMediaItem } from '../models/PublicContentMedia.js';
 /**
  * V6.5 Phase 5.25: Unified Public Indexing Addendum
@@ -49,6 +50,7 @@ export interface SearchPublicUpsertV1 {
     kind?: 'post' | 'article';
     title?: string;
     summary?: string;
+    sourceSafety?: PublicContentSafety;
     /** Public web address of the document, when known. */
     url?: string;
     /** at-uri of the standard.site publication the document belongs to. */
