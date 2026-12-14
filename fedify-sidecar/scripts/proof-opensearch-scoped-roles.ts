@@ -32,6 +32,26 @@ try {
   const info=await bootstrapClient.info();
   assert.equal(info.body.version.number,'3.10.1');
   assert.equal(info.body.cluster_name,'papel-role-ci');
+  if(process.env['PAPEL_ROLE_RESTART']==='confirmed'){
+    // Read persisted state BEFORE any bootstrap or write can recreate it.
+    const retained=await reader.get({index,id:'retained'});
+    assert.equal(retained.body._source.stableDocId,'retained');
+    const other=await reader.get({index,id:'other'});
+    assert.equal(other.body._source.stableDocId,'other');
+    assert.equal((await reader.get({index:authorIndex,id:'retained-author'})).body.found,true);
+    assert.equal(await content.get('withdrawn'),null);
+    const hits=await reader.search({index,allow_partial_search_results:false,body:{query:{match:{text:'fixture'}},size:10,_source:false}});
+    assert.deepEqual(hits.body.hits.hits.map((hit:any)=>hit._id).sort(),['other','retained']);
+    await denied(()=>reader.index({index,id:'reader-cannot-write',body:doc('reader-cannot-write','fixture')}));
+    await denied(()=>writer.indices.delete({index}));
+    await denied(()=>bootstrapClient.index({index,id:'bootstrap-cannot-write',body:doc('bootstrap-cannot-write','fixture')}));
+    const unauthenticated=new Client({node:url,ssl:{ca:readFileSync(caPath),rejectUnauthorized:true},maxRetries:0,requestTimeout:5000});
+    try{
+      await assert.rejects(unauthenticated.search({index,body:{query:{match_all:{}}}}),(e:any)=>e.statusCode===401||e.meta?.statusCode===401);
+    }finally{await unauthenticated.close();}
+    await bootstrap.bootstrap();
+    console.log(JSON.stringify({proof:'papel-opensearch-secured-recreation',verifiedTls:true,persistedRoles:true,retainedRecords:true,withdrawalRetained:true,anonymousDenied:true,bootstrapExisting:true}));
+  }else{
   await bootstrap.bootstrap();
   await bootstrap.bootstrap();
   await content.initializeIndex();
@@ -58,4 +78,5 @@ try {
   await denied(()=>reader.search({index:'papel-unrelated-fixture',body:{query:{match_all:{}}}}));
   assert.equal((await q()).body.hits.hits.length,2);
   console.log(JSON.stringify({proof:'papel-opensearch-scoped-roles',verifiedTls:true,bootstrap:true,writerBulkAndLifecycle:true,reader:true,roleSeparation:true,combinedTransportPolicy:true}));
+  }
 }finally{await Promise.all([reader.close(),writer.close(),bootstrapClient.close(),bootstrap.close()]);}
