@@ -57,6 +57,8 @@ npm exec -- vitest run \
   src/feed/tests/NativeAtFeedProjection.test.ts \
   src/feed/tests/MixedFeedNativeReferences.test.ts \
   src/feed/tests/UnifiedPublicFeedAdmission.test.ts \
+  src/feed/tests/DurableStreamSubscriptionService.test.ts \
+  src/feed/tests/FeedFastifyRoutes.test.ts \
   src/feed/tests/OpenSearchFeedProvider.test.ts \
   src/feed/tests/OpenSearchHydrator.test.ts \
   src/feed/tests/QdrantFeedRead.test.ts \
