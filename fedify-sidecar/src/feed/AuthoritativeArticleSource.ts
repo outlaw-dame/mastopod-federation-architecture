@@ -64,6 +64,13 @@ export class AuthoritativeArticleSource {
     this.maxSourceBytes = Math.max(1024, Math.min(2 * 1024 * 1024, Math.floor(deps.maxSourceBytes ?? 1024 * 1024)));
   }
 
+  /** Recheck provider admission after any media or presentation work. */
+  async confirmAdmission(candidate: PublicContentDocument, viewerId?: string): Promise<boolean> {
+    try {
+      return await this.deps.authorize(candidate, viewerId) === true;
+    } catch { return false; }
+  }
+
   async read(candidate: PublicContentDocument, viewerId?: string): Promise<AuthoritativeArticleResult> {
     // Local resources belong to the provider's authorized local read path.
     // Bridge stand-ins and dual-protocol candidates need explicit origin
@@ -74,12 +81,12 @@ export class AuthoritativeArticleSource {
     if (this.active >= this.maxConcurrentReads) return { status: "unavailable" };
     this.active += 1;
     try {
-      if (!(await this.deps.authorize(candidate, viewerId))) return { status: "not_allowed" };
+      if (!(await this.confirmAdmission(candidate, viewerId))) return { status: "not_allowed" };
       const result = candidate.protocolPresence[0] === "ap" ? await this.readAp(candidate)
         : candidate.protocolPresence[0] === "at" ? await this.readAt(candidate) : { status: "unsupported" } as const;
       if (result.status !== "found") return result;
       // Policy can change while the source read is in flight.
-      if (!(await this.deps.authorize(candidate, viewerId))) return { status: "not_allowed" };
+      if (!(await this.confirmAdmission(candidate, viewerId))) return { status: "not_allowed" };
       if (Buffer.byteLength(JSON.stringify(result.record), "utf8") > this.maxSourceBytes) return { status: "unavailable" };
       return result;
     } catch {
