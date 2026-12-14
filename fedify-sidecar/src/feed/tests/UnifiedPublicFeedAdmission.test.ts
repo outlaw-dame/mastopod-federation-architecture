@@ -123,3 +123,56 @@ describe("unified observation source positions", () => {
     expect(translator.translate).not.toHaveBeenCalled();
   });
 });
+
+describe("shared unified relay observation", () => {
+  const relay = "https://relay.example/actor";
+  const post = activity([publicAudience]).object;
+  const transport = { type: "Announce", id: "https://relay.example/activities/1",
+    actor: relay, object: post, to: [publicAudience] };
+  const evidence = { relayActorUri: relay, objectId, authorUri: actor, hydratedAt: Date.parse(time) };
+  const frame = { activity: transport, actorUri: relay,
+    meta: { visibility: "public", isPublicActivity: true, relayHydration: evidence } };
+  const translate = (event: unknown) => translatePublicStream2Envelope(event, 0, "1",
+    new ActivityPubToCanonicalTranslator(), context);
+
+  it("observes the verified author post instead of counting relay transport as a share", async () => {
+    const result = await translate(frame);
+    expect(result).toMatchObject({ stream: "unified", schema: "canonical.intent.v1",
+      payload: { kind: "PostCreate", sourceProtocol: "activitypub", visibility: "public",
+        actor: { activityPubActorUri: actor }, object: { activityPubObjectId: objectId },
+        content: { plaintext: "public fixture" } } });
+    expect(transport.type).toBe("Announce");
+    const secondRelay = "https://another-relay.example/actor";
+    const duplicate = await translate({ ...frame, actorUri: secondRelay,
+      activity: { ...transport, id: "https://another-relay.example/activities/2", actor: secondRelay },
+      meta: { ...frame.meta, relayHydration: { ...evidence, relayActorUri: secondRelay } } });
+    expect(duplicate?.eventId).toBe(result?.eventId);
+  });
+
+  it("observes native Article and Page subjects as long-form without mutating relay input", async () => {
+    for (const type of ["Article", "Page", ["Document", "Article"]]) {
+      const body = { ...post, type, name: "Long-form fixture" };
+      const result = await translate({ ...frame, activity: { ...transport, actor: { id: relay }, object: body } });
+      expect(result).toMatchObject({ payload: { kind: "PostCreate", content: { kind: "article", title: "Long-form fixture" } } });
+      expect(body.type).toEqual(type);
+    }
+  });
+
+  it("keeps a genuine public user Announce on the native share path", async () => {
+    const booster = "https://remote.example/users/bob";
+    const result = await translate({ activity: { ...transport, actor: booster, object: objectId },
+      actorUri: booster, meta: { visibility: "public", isPublicActivity: true } });
+    expect(result).toMatchObject({ payload: { kind: "ShareAdd", actor: { activityPubActorUri: booster } } });
+  });
+
+  it("rejects inconsistent relay evidence and nonpublic subjects without a fallback share", async () => {
+    for (const event of [
+      { ...frame, actorUri: actor },
+      { ...frame, meta: { ...frame.meta, relayHydration: { ...evidence, authorUri: relay } } },
+      { ...frame, meta: { ...frame.meta, relayHydration: { ...evidence, objectId: objectId + "/other" } } },
+      { ...frame, activity: { ...transport, object: { ...post, to: [actor], cc: [] } } },
+      { ...frame, activity: { ...transport, object: { ...post, to: [actor], cc: [publicAudience] } } },
+      { ...frame, meta: { ...frame.meta, relayHydration: null } },
+    ]) expect(await translate(event)).toBeNull();
+  });
+});

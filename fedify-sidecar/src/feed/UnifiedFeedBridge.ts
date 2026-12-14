@@ -30,6 +30,8 @@
  * and both receive every message on the shared topics.
  */
 
+import { createHash } from "node:crypto";
+import { verifyOriginPost } from "../federation/conversation-backfill/ConversationBackfillService.js";
 import { MANUAL_RESOLVE_COMMIT_POLICY } from "../streams/kafka-commit-policy.js";
 import { Kafka, logLevel, type Consumer, type EachBatchPayload } from "kafkajs";
 import { logger } from "../utils/logger.js";
@@ -107,7 +109,37 @@ export async function translatePublicStream2Envelope(input: unknown, partition: 
   if (!activity || (event?.["meta"] !== undefined && !meta) ||
       (meta?.["visibility"] !== undefined && meta["visibility"] !== "public") ||
       meta?.["isPublicActivity"] === false || meta?.["isPublicIndexable"] === false) return null;
-  const intent = await translator.translate(activity, context);
+  // A screened relay transports an origin post; it is not a social boost.
+  // Reuse the producer's relay hydration evidence and the shared origin
+  // verifier. This is an observe-only translation input, never an AP delivery.
+  let inputActivity = activity;
+  if (meta?.["relayHydration"] !== undefined) {
+    const evidence = record(meta["relayHydration"]);
+    const object = record(activity["object"]);
+    const subject = evidence?.["objectId"];
+    const transportActor = typeof activity["actor"] === "string" ? activity["actor"] : record(activity["actor"])?.["id"];
+    if (!evidence || !object || typeof subject !== "string" ||
+        typeof evidence["relayActorUri"] !== "string" ||
+        activity["type"] !== "Announce" || transportActor !== evidence["relayActorUri"] ||
+        event?.["actorUri"] !== evidence["relayActorUri"] ||
+        typeof evidence["hydratedAt"] !== "number" || !Number.isFinite(evidence["hydratedAt"])) return null;
+    const verified = verifyOriginPost(subject, object);
+    if (!verified.ok || verified.post.visibility !== "public" ||
+        verified.post.authorUri !== evidence["authorUri"]) return null;
+    // Page is a supported origin document but the canonical translator uses
+    // Article for long-form content. Normalize only the observed copy.
+    const types = Array.isArray(object["type"]) ? object["type"] : [object["type"]];
+    const type = types.includes("Article") || types.includes("Page") ? "Article" : types.includes("Note") ? "Note" : null;
+    if (!type) return null;
+    const id = createHash("sha256").update(subject).digest("hex");
+    inputActivity = {
+      type: "Create", id: `urn:fedify-sidecar:relay-observation:${id}`,
+      actor: verified.post.authorUri,
+      object: { ...verified.post.object, type },
+      ...(typeof object["published"] === "string" ? { published: object["published"] } : {}),
+    };
+  }
+  const intent = await translator.translate(inputActivity, context);
   if (!intent || intent.visibility !== "public") return null;
   return buildPublicCanonicalEnvelope(serializeCanonicalIntent(intent), "unified", cursor);
 }
