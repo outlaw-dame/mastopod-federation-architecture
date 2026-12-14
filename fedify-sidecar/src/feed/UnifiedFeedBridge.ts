@@ -117,18 +117,25 @@ export async function translatePublicStream2Envelope(input: unknown, partition: 
     const evidence = record(meta["relayHydration"]);
     const object = record(activity["object"]);
     const subject = evidence?.["objectId"];
+    const transportActor = typeof activity["actor"] === "string" ? activity["actor"] : record(activity["actor"])?.["id"];
     if (!evidence || !object || typeof subject !== "string" ||
-        activity["type"] !== "Announce" || activity["actor"] !== evidence["relayActorUri"] ||
+        typeof evidence["relayActorUri"] !== "string" ||
+        activity["type"] !== "Announce" || transportActor !== evidence["relayActorUri"] ||
         event?.["actorUri"] !== evidence["relayActorUri"] ||
         typeof evidence["hydratedAt"] !== "number" || !Number.isFinite(evidence["hydratedAt"])) return null;
     const verified = verifyOriginPost(subject, object);
     if (!verified.ok || verified.post.visibility !== "public" ||
         verified.post.authorUri !== evidence["authorUri"]) return null;
+    // Page is a supported origin document but the canonical translator uses
+    // Article for long-form content. Normalize only the observed copy.
+    const types = Array.isArray(object["type"]) ? object["type"] : [object["type"]];
+    const type = types.includes("Article") || types.includes("Page") ? "Article" : types.includes("Note") ? "Note" : null;
+    if (!type) return null;
     const id = createHash("sha256").update(subject).digest("hex");
     inputActivity = {
       type: "Create", id: `urn:fedify-sidecar:relay-observation:${id}`,
       actor: verified.post.authorUri,
-      object: verified.post.object,
+      object: { ...verified.post.object, type },
       ...(typeof object["published"] === "string" ? { published: object["published"] } : {}),
     };
   }
