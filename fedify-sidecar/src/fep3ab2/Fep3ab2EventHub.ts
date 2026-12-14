@@ -4,7 +4,7 @@ import {
   type FepSseEventName,
   type FepSubscriptionTopic,
 } from "./contracts.js";
-import { classifyTopicForMetrics, topicMatches } from "./topics.js";
+import { classifyTopicForMetrics, isPrivateStaticTopic, topicMatches } from "./topics.js";
 
 export interface FepRegisterConnectionInput {
   sessionId: string;
@@ -142,6 +142,15 @@ export class Fep3ab2EventHub {
         continue;
       }
       metrics.fepStreamingEventsPublished.inc({ topic_group: topicGroup, event: event.event });
+    }
+  }
+
+  public requirePublicResync(): void {
+    for (const [sessionId, connection] of this.connections) {
+      if (![...connection.topics].some(topic => !isPrivateStaticTopic(topic))) continue;
+      // No historical payload or cursor is sent on a known discontinuity.
+      connection.send("feed", JSON.stringify({ reason: "refresh_required", replayStatus: "resync_required", cause: "publication_gap" }), "");
+      this.closeSession(sessionId, "replay_resync_required");
     }
   }
 
