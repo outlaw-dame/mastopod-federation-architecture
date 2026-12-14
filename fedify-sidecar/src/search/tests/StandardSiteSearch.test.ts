@@ -382,6 +382,8 @@ describe('shared source metadata edits', () => {
       ...original, coverImage: cover2, labels: { $type: 'com.atproto.label.defs#selfLabels', values: [] },
     }));
     expect(await osClient.get(id)).toMatchObject({ sourceSafety: { selfLabels: [] }, mediaItems: [{ atCid: cover2.ref.$link }] });
+    await projector.onAtIngressEvent(commit('update', 'site.standard.document', rkey, original));
+    expect(await osClient.get(id)).toMatchObject({ hasMedia: false, mediaCount: 0, mediaItems: [], sourceSafety: { selfLabels: null } });
   });
   it('preserves AP article identity and sensitive summary through an edit', async () => {
     const osClient = new InMemoryOpenSearchClient();
