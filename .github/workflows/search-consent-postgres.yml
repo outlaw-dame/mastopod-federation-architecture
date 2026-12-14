@@ -9,6 +9,7 @@ on:
       - 'fedify-sidecar/src/search/tests/PostgresAtProfileConsentFence.integration.test.ts'
       - 'fedify-sidecar/sql/search-consent-at-profile-v1.sql'
       - 'fedify-sidecar/sql/search-consent-at-profile-recovery-v1.sql'
+      - 'fedify-sidecar/sql/search-consent-at-profile-batch-v1.sql'
       - '.github/workflows/search-consent-postgres.yml'
   workflow_dispatch:
 permissions:
@@ -46,6 +47,7 @@ jobs:
         run: |
           docker exec -i "$PG_CONTAINER" psql -U consent_fixture_admin -d consent_fixture -v ON_ERROR_STOP=1 < fedify-sidecar/sql/search-consent-at-profile-v1.sql
           docker exec -i "$PG_CONTAINER" psql -U consent_fixture_admin -d consent_fixture -v ON_ERROR_STOP=1 < fedify-sidecar/sql/search-consent-at-profile-recovery-v1.sql
+          docker exec -i "$PG_CONTAINER" psql -U consent_fixture_admin -d consent_fixture -v ON_ERROR_STOP=1 < fedify-sidecar/sql/search-consent-at-profile-batch-v1.sql
           docker exec "$PG_CONTAINER" psql -U consent_fixture_admin -d consent_fixture -v ON_ERROR_STOP=1 -c "CREATE ROLE consent_observer LOGIN PASSWORD 'disposable_observer'; GRANT papel_search_consent_observer TO consent_observer; CREATE ROLE consent_reader LOGIN PASSWORD 'disposable_reader'; GRANT papel_search_consent_reader TO consent_reader; CREATE ROLE consent_purger LOGIN PASSWORD 'disposable_purger'; GRANT papel_search_consent_purger TO consent_purger;"
       - name: Verify durable monotonic decisions and exact receipt fence
         working-directory: fedify-sidecar
