@@ -108,10 +108,12 @@ jobs:
           set -euo pipefail
           fixture="$RUNNER_TEMP/papel-role-ci"
           sudo sysctl -w vm.max_map_count=262144
+          docker volume create papel-role-ci-data >/dev/null
           docker run -d --name papel-role-ci --hostname papel-role-ci \
             -p 127.0.0.1:19206:9200 \
             -e DISABLE_INSTALL_DEMO_CONFIG=true \
             -e 'OPENSEARCH_JAVA_OPTS=-Xms768m -Xmx768m' \
+            -v papel-role-ci-data:/usr/share/opensearch/data \
             -v "$fixture/opensearch.yml:/usr/share/opensearch/config/opensearch.yml:ro" \
             -v "$fixture/security:/usr/share/opensearch/config/opensearch-security:ro" \
             -v "$fixture/node-tls:/usr/share/opensearch/config/papel-tls:ro" \
@@ -126,6 +128,33 @@ jobs:
         env:
           PAPEL_ROLE_PROOF: confirmed
         run: npx tsx scripts/proof-opensearch-scoped-roles.ts
+      - name: Recreate secured node without security-index initialization
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/papel-role-ci"
+          docker stop -t 60 papel-role-ci >/dev/null
+          docker rm papel-role-ci >/dev/null
+          sed -i 's/plugins.security.allow_default_init_securityindex: true/plugins.security.allow_default_init_securityindex: false/' "$fixture/opensearch.yml"
+          docker run -d --name papel-role-ci --hostname papel-role-ci \
+            -p 127.0.0.1:19206:9200 \
+            -e DISABLE_INSTALL_DEMO_CONFIG=true \
+            -e 'OPENSEARCH_JAVA_OPTS=-Xms768m -Xmx768m' \
+            -v papel-role-ci-data:/usr/share/opensearch/data \
+            -v "$fixture/opensearch.yml:/usr/share/opensearch/config/opensearch.yml:ro" \
+            -v "$fixture/security:/usr/share/opensearch/config/opensearch-security:ro" \
+            -v "$fixture/node-tls:/usr/share/opensearch/config/papel-tls:ro" \
+            opensearchproject/opensearch:3.10.1
+          for attempt in $(seq 1 90); do
+            if curl -fsS --cacert "$NODE_EXTRA_CA_CERTS" -u "papel-bootstrap:$FIXTURE_BOOTSTRAP_PASSWORD" 'https://127.0.0.1:19206/_cluster/health?wait_for_status=yellow&timeout=2s' >/dev/null; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+      - name: Verify persisted policy, retained records and withdrawal after recreation
+        working-directory: fedify-sidecar
+        env:
+          PAPEL_ROLE_PROOF: confirmed
+          PAPEL_ROLE_RESTART: confirmed
+        run: npx tsx scripts/proof-opensearch-scoped-roles.ts
       - name: Diagnostics
         if: failure()
         run: docker logs --tail 150 papel-role-ci || true
@@ -133,4 +162,5 @@ jobs:
         if: always()
         run: |
           docker rm -f papel-role-ci papel-role-config 2>/dev/null || true
+          docker volume rm papel-role-ci-data 2>/dev/null || true
           sudo rm -rf "$RUNNER_TEMP/papel-role-ci"
