@@ -4,7 +4,7 @@
  * Manages in-process fan-out of stream envelopes to SSE and WebSocket consumers.
  * Responsibilities:
  *  - Auth scope enforcement per stream + transport combination
- *  - Per-connection cursor tracking (in-memory, v1)
+ *  - Live-only subscriptions; reconnects require snapshot reconciliation until replay is implemented
  *  - Fan-out: publish envelopes to all matching active connections
  *  - Heartbeat to keep connections alive (SSE comment / WS ping)
  *  - Graceful cleanup on connection close / server shutdown
@@ -18,7 +18,6 @@
  */
 
 import { timingSafeEqual, randomUUID } from "node:crypto";
-import { z } from "zod";
 import type { WebSocket } from "ws";
 import {
   StreamSubscriptionRequestSchema,
@@ -42,32 +41,6 @@ interface CursorState {
 
 function encodeCursor(state: CursorState): string {
   return Buffer.from(JSON.stringify(state), "utf8").toString("base64url");
-}
-
-function decodeCursor(raw: string): CursorState | null {
-  try {
-    const json = Buffer.from(raw, "base64url").toString("utf8");
-    const parsed: unknown = JSON.parse(json);
-    if (
-      parsed !== null &&
-      typeof parsed === "object" &&
-      "eventId" in parsed &&
-      "occurredAt" in parsed &&
-      "streams" in parsed
-    ) {
-      const p = parsed as { eventId: unknown; occurredAt: unknown; streams: unknown };
-      if (
-        typeof p.eventId === "string" &&
-        typeof p.occurredAt === "string" &&
-        Array.isArray(p.streams)
-      ) {
-        return { eventId: p.eventId, occurredAt: p.occurredAt, streams: p.streams as DurableStreamName[] };
-      }
-    }
-    return null;
-  } catch {
-    return null;
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -212,6 +185,7 @@ export class DurableStreamSubscriptionService {
     rawRequest: unknown,
     authorizationHeader: string | undefined,
     permissionsHeader: string | undefined,
+    lastEventId?: string | string[],
   ): SubscriptionContext {
     // Token check (timing-safe)
     if (!isAuthorized(authorizationHeader, this.sidecarToken)) {
@@ -263,14 +237,22 @@ export class DurableStreamSubscriptionService {
       }
     }
 
-    const resumeCursor = req.cursor ? decodeCursor(req.cursor) : null;
+    // A cursor is an observation, not a replay checkpoint. Never accept a resume
+    // request as live-only delivery, even if capability metadata is misconfigured.
+    if (req.cursor !== undefined || lastEventId !== undefined) {
+      throw new DurableStreamError("Refresh the feed snapshot before reconnecting", "replay_unavailable", 409);
+    }
+    // The in-process fan-out does not apply subscription filters.
+    if (req.filters !== undefined) {
+      throw new DurableStreamError("Stream filters are not supported", "filters_not_supported", 422);
+    }
 
     return {
       connectionId: randomUUID(),
       transport: req.transport,
       streams: new Set(req.streams),
       viewerId: req.viewerId,
-      resumeCursor,
+      resumeCursor: null,
     };
   }
 
@@ -367,8 +349,7 @@ export class DurableStreamSubscriptionService {
   }
 
   /**
-   * Build and return the current cursor string for a connection (for SSE
-   * Last-Event-ID handshake). Returns undefined if no events have been sent yet.
+   * Build an observation cursor. This is not a replay checkpoint.
    */
   buildCursor(streams: ReadonlySet<DurableStreamName>, lastEnvelope: StreamEnvelope): string {
     return encodeCursor({
@@ -437,7 +418,7 @@ export class DurableStreamSubscriptionService {
 function isAuthorized(header: string | undefined, token: string): boolean {
   if (!token || typeof header !== "string") return false;
   const [scheme, supplied] = header.split(" ");
-  if (scheme !== "Bearer" || typeof supplied !== "string") return false;
+  if (scheme !== "Bearer" || typeof supplied !== "string" || header.split(" ").length !== 2) return false;
   const left = Buffer.from(supplied, "utf8");
   const right = Buffer.from(token, "utf8");
   if (left.length !== right.length) return false;

@@ -176,26 +176,38 @@ describe("DurableStreamSubscriptionService — cursor", () => {
     expect(ctx.resumeCursor).toBeNull();
   });
 
-  it("round-trips cursor through buildCursor and authoriseRequest", () => {
+  it("requires reconciliation for observation cursors even when capability metadata claims replay", () => {
     const svc = makeService();
     const ctx = authorise(svc);
-    const envelope = sampleEnvelope();
-    const cursorStr = svc.buildCursor(ctx.streams, envelope);
-    expect(typeof cursorStr).toBe("string");
-    expect(cursorStr.length).toBeGreaterThan(0);
-
-    // Resume from the cursor
-    const ctx2 = authorise(svc, { cursor: cursorStr });
-    expect(ctx2.resumeCursor).not.toBeNull();
-    expect(ctx2.resumeCursor?.eventId).toBe(envelope.eventId);
-    expect(ctx2.resumeCursor?.occurredAt).toBe(envelope.occurredAt);
+    const cursor = svc.buildCursor(ctx.streams, sampleEnvelope());
+    expect(() => authorise(svc, { cursor })).toThrow(expect.objectContaining({
+      code: "replay_unavailable", statusCode: 409, retryable: false,
+    }));
   });
 
-  it("treats corrupted cursor as null (graceful degradation)", () => {
+  it("does not silently restart on a malformed cursor", () => {
     const svc = makeService();
-    const ctx = authorise(svc, { cursor: "not-valid-base64url-json" });
-    // Should not throw — corrupted cursor just resets to beginning
-    expect(ctx.resumeCursor).toBeNull();
+    expect(() => authorise(svc, { cursor: "not-valid-base64url-json" })).toThrow(
+      expect.objectContaining({ code: "replay_unavailable" }),
+    );
+  });
+
+  it("rejects unsupported filters rather than delivering unfiltered events", () => {
+    const svc = makeService();
+    expect(() => svc.authoriseRequest({
+      transport: "sse", streams: ["stream1"], filters: { authors: ["https://example.com/alice"] },
+    }, validAuthHeaders.authorization, validAuthHeaders.permissions)).toThrow(
+      expect.objectContaining({ code: "filters_not_supported", statusCode: 422 }),
+    );
+  });
+
+  it("authenticates before disclosing replay availability", () => {
+    const svc = makeService();
+    expect(() => svc.authoriseRequest({
+      transport: "sse", streams: ["stream1"], cursor: "old",
+    }, "Bearer invalid", validAuthHeaders.permissions)).toThrow(
+      expect.objectContaining({ code: "unauthorized", statusCode: 401 }),
+    );
   });
 });
 
