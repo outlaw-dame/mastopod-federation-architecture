@@ -5,6 +5,7 @@ import {
   buildCapabilityLookup,
   type SubscriptionContext,
 } from "../DurableStreamSubscriptionService.js";
+import type { WebSocket } from "ws";
 import type { StreamEnvelope } from "../DurableStreamContracts.js";
 
 // ---------------------------------------------------------------------------
@@ -356,5 +357,61 @@ describe("buildCapabilityLookup", () => {
     // Should not throw even with corrupt entries
     const lookup = buildCapabilityLookup([{ stream: "NOT_VALID" } as any]);
     expect(lookup("stream1")).toBeUndefined();
+  });
+});
+
+describe("bounded stream lifecycle", () => {
+  it("enforces capacity at registration and rejects duplicate or mismatched registration", () => {
+    const svc = new DurableStreamSubscriptionService({ sidecarToken: TOKEN, capabilityLookup, maxConnections: 1 });
+    const ctx = authorise(svc);
+    const send = vi.fn().mockReturnValue(true);
+    const close = vi.fn();
+    const cleanup = svc.registerSseConnection(ctx, send, close);
+    expect(() => svc.registerSseConnection(ctx, send, close)).toThrow(DurableStreamError);
+    expect(() => svc.registerSseConnection(authorise(svc), send, close)).toThrow(expect.objectContaining({ code: "capacity_exceeded" }));
+    cleanup();
+    expect(() => svc.registerSseConnection(authorise(svc, { transport: "websocket" }), send, close)).toThrow(DurableStreamError);
+    expect(svc.connectionCount).toBe(0);
+  });
+
+  it("closes backpressured SSE connections and continues serving healthy subscribers", () => {
+    const svc = makeService();
+    const close = vi.fn();
+    const healthy = vi.fn().mockReturnValue(true);
+    svc.registerSseConnection(authorise(svc), vi.fn().mockReturnValue(false), close);
+    svc.registerSseConnection(authorise(svc), healthy, vi.fn());
+    svc.publish(sampleEnvelope());
+    expect(close).toHaveBeenCalledOnce();
+    expect(healthy).toHaveBeenCalledOnce();
+    expect(svc.connectionCount).toBe(1);
+  });
+
+  it("disconnects buffered WebSockets and handles asynchronous write failure", () => {
+    const svc = makeService();
+    const slow = { OPEN: 1, readyState: 1, bufferedAmount: 1024 * 1024, send: vi.fn(), terminate: vi.fn() };
+    const failed = { OPEN: 1, readyState: 1, bufferedAmount: 0,
+      send: vi.fn((_data: string, callback: (error?: Error) => void) => callback(new Error("write failed"))),
+      terminate: vi.fn() };
+    const healthy = { OPEN: 1, readyState: 1, bufferedAmount: 0, send: vi.fn(), terminate: vi.fn() };
+    for (const socket of [slow, failed, healthy]) {
+      svc.registerWsConnection(authorise(svc, { transport: "websocket" }), socket as unknown as WebSocket);
+    }
+    svc.publish(sampleEnvelope());
+    expect(slow.send).not.toHaveBeenCalled();
+    expect(slow.terminate).toHaveBeenCalledOnce();
+    expect(failed.terminate).toHaveBeenCalledOnce();
+    expect(healthy.send).toHaveBeenCalledOnce();
+    expect(svc.connectionCount).toBe(1);
+  });
+
+  it("requires reconciliation after an oversized frame without retaining it in a socket queue", () => {
+    const svc = makeService();
+    const send = vi.fn().mockReturnValue(true);
+    const close = vi.fn();
+    svc.registerSseConnection(authorise(svc), send, close);
+    svc.publish({ ...sampleEnvelope(), payload: { text: "界".repeat(400_000) } });
+    expect(send).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledOnce();
+    expect(svc.connectionCount).toBe(0);
   });
 });

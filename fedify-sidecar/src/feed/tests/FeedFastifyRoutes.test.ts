@@ -406,3 +406,50 @@ describe("SSE /internal/feed/stream route", () => {
     await app.close();
   });
 });
+
+describe("SSE transport lifecycle", () => {
+  it("checks the actual transport", async () => {
+    const svc = new DurableStreamSubscriptionService({ sidecarToken: "test-token", capabilityLookup: makeSseCapabilityLookup() });
+    const app = await createSseApp(svc);
+    try {
+      const response = await app.inject({
+        method: "GET", url: "/internal/feed/stream",
+        query: { transport: "websocket", streams: "stream1" }, headers: authHeaders,
+      });
+      expect(response.statusCode).toBe(422);
+      expect(response.json().error).toBe("transport_mismatch");
+      expect(svc.connectionCount).toBe(0);
+    } finally { await app.close(); }
+  });
+
+  it("keeps a real SSE response alive through event delivery and releases it on disconnect", async () => {
+    const svc = new DurableStreamSubscriptionService({ sidecarToken: "test-token", capabilityLookup: makeSseCapabilityLookup() });
+    const app = await createSseApp(svc);
+    const abort = new AbortController();
+    try {
+      const url = await app.listen({ host: "127.0.0.1", port: 0 });
+      const response = await fetch(url + "/internal/feed/stream?transport=sse&streams=stream1", {
+        headers: authHeaders, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(4000)]),
+      });
+      expect(response.status).toBe(200);
+      expect(svc.connectionCount).toBe(1);
+      const reader = response.body!.getReader();
+      svc.publish({ stream: "stream1", eventId: "test-event", cursor: "observation",
+        occurredAt: new Date().toISOString(), schema: "test", payload: { text: "hello" } });
+      const decoder = new TextDecoder();
+      let received = "";
+      while (!received.includes("event: envelope")) {
+        const part = await reader.read();
+        if (part.done) throw new Error("stream ended before envelope");
+        received += decoder.decode(part.value, { stream: true });
+      }
+      expect(received).toContain("id: test-event");
+      await reader.cancel();
+      await vi.waitFor(() => expect(svc.connectionCount).toBe(0), { timeout: 2000 });
+    } finally {
+      abort.abort();
+      svc.shutdown();
+      await app.close();
+    }
+  });
+});
