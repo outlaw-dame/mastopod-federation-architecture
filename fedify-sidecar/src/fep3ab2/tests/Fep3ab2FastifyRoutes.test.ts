@@ -363,4 +363,64 @@ describe("Fep3ab2FastifyRoutes", () => {
     expect(result.payload).toContain('"cause":"record_missing"');
     expect(result.payload).not.toContain("event: canonical");
   });
+  it("rejects a same-length substituted authorization grant", async () => {
+    const runtime = await buildApp();
+    apps.push(runtime.app);
+    const created = await runtime.app.inject({
+      method: "POST", url: "/streaming/control", headers: { authorization: USER_AUTH_HEADER },
+    });
+    const cookie = getCookie(created);
+    runtime.authorityClient.authorizeTopics.mockResolvedValueOnce({
+      allowedTopics: ["feeds/public/remote"], deniedTopics: [],
+    });
+    const result = await runtime.app.inject({
+      method: "POST", url: "/streaming/control/subscriptions",
+      headers: { authorization: USER_AUTH_HEADER, cookie },
+      payload: { topics: ["feeds/public/local"] },
+    });
+    expect(result.statusCode).toBe(403);
+    const session = await runtime.sessionStore.loadControlSession(cookie.split("=")[1]!, PRINCIPAL);
+    expect(session.topics).toEqual([]);
+  });
+
+  it("denies a previously permitted subscription when authority changes before connection", async () => {
+    const runtime = await buildApp();
+    apps.push(runtime.app);
+    const created = await runtime.app.inject({
+      method: "POST", url: "/streaming/control", headers: { authorization: USER_AUTH_HEADER },
+    });
+    const cookie = getCookie(created);
+    const added = await runtime.app.inject({
+      method: "POST", url: "/streaming/control/subscriptions",
+      headers: { authorization: USER_AUTH_HEADER, cookie },
+      payload: { topics: ["feeds/public/local"] },
+    });
+    expect(added.statusCode).toBe(200);
+    runtime.authorityClient.authorizeTopics.mockResolvedValueOnce({
+      allowedTopics: [], deniedTopics: [{ topic: "feeds/public/local", reasonCode: "revoked" }],
+    });
+    const result = await runtime.app.inject({
+      method: "GET", url: "/streaming/stream",
+      headers: { authorization: USER_AUTH_HEADER, cookie, accept: "text/event-stream" },
+    });
+    expect(result.statusCode).toBe(403);
+    expect(result.headers["content-type"]).not.toContain("text/event-stream");
+  });
+
+  it("does not silently treat an oversized resume cursor as a fresh stream", async () => {
+    const runtime = await buildApp();
+    apps.push(runtime.app);
+    const created = await runtime.app.inject({
+      method: "POST", url: "/streaming/control", headers: { authorization: USER_AUTH_HEADER },
+    });
+    const cookie = getCookie(created);
+    const result = await runtime.app.inject({
+      method: "GET", url: "/streaming/stream",
+      headers: { authorization: USER_AUTH_HEADER, cookie, accept: "text/event-stream", "last-event-id": "x".repeat(513) },
+    });
+    expect(result.statusCode).toBe(200);
+    expect(result.payload).toContain('"replayStatus":"resync_required"');
+    expect(result.payload).toContain('"cause":"cursor_invalid"');
+  });
+
 });
