@@ -142,6 +142,8 @@ npm exec -- vitest run \
   src/interop/ap/FixtureBoundaryRunner.test.ts \
   src/interop/ap/FixtureCorpus.test.ts \
   src/search/tests/PublicContentMapping.test.ts \
+  src/search/tests/StandardSiteSearch.test.ts \
+  src/feed/tests/PodHydrationService.test.ts \
   src/search/tests/Os3SearchPolicy.test.ts \
   src/search/tests/PublicLexicalSearchBoundary.test.ts \
   src/utils/tests/searchConsent.test.ts \
