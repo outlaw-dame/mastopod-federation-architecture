@@ -368,6 +368,27 @@ describe("SSE /internal/feed/stream route", () => {
     await app.close();
   });
 
+  it.each(["header", "query"])("requires snapshot refresh for a reconnect via %s", async (mode) => {
+    const svc = new DurableStreamSubscriptionService({
+      sidecarToken: "test-token",
+      capabilityLookup: makeSseCapabilityLookup(),
+    });
+    const app = await createSseApp(svc);
+    try {
+      const response = await app.inject({
+        method: "GET",
+        url: "/internal/feed/stream",
+        query: { transport: "sse", streams: "stream1", ...(mode === "query" ? { cursor: "old" } : {}) },
+        headers: { ...authHeaders, ...(mode === "header" ? { "last-event-id": "old" } : {}) },
+      });
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toMatchObject({ error: "replay_unavailable", retryable: false });
+      expect(svc.connectionCount).toBe(0);
+    } finally {
+      await app.close();
+    }
+  });
+
   it("returns 503 when at connection capacity", async () => {
     const svc = new DurableStreamSubscriptionService({
       sidecarToken: "test-token",
