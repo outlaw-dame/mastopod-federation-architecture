@@ -2,6 +2,12 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import pg from 'pg';
 import { Client } from '@opensearch-project/opensearch';
 import { randomUUID } from 'node:crypto';
+import { FencedAtContentWriter } from '../service/FencedAtContentWriter.js';
+import { PostgresAtProjectionWriteReservations } from '../service/PostgresAtProjectionWriteReservations.js';
+import { PublicContentIndexWriter } from '../writer/PublicContentIndexWriter.js';
+import { InMemorySearchDocAliasCache } from '../writer/SearchDocAliasCache.js';
+import { DefaultSearchDedupService } from '../aliases/SearchDedupService.js';
+import type { SearchPublicUpsertV1 } from '../events/SearchEvents.js';
 import { PostgresAtProfileConsentFence, passesAtProfileConsentFence } from '../service/PostgresAtProfileConsentFence.js';
 import { recoverAtProfileWithdrawalPage } from '../service/AtProfileWithdrawalRecovery.js';
 import { reconcileAtProfileWithdrawal } from '../service/AtProfileWithdrawalReconciler.js';
@@ -18,7 +24,7 @@ const poolFor=(role:string)=>new pg.Pool({connectionString:process.env['PAPEL_CO
 const did=()=> 'did:plc:'+randomUUID();
 
 describe.skipIf(!enabled)('durable withdrawal and real projection reconciliation',()=>{
-  const observerPool=poolFor('observer'),purgerPool=poolFor('purger');
+  const observerPool=poolFor('observer'),purgerPool=poolFor('purger'),writerPool=poolFor('writer');
   const observer=new PostgresAtProfileConsentFence(observerPool);
   const store=new PostgresAtProfileConsentFence(purgerPool);
   const client=new Client({node:url,maxRetries:0,requestTimeout:30000});
@@ -31,7 +37,7 @@ describe.skipIf(!enabled)('durable withdrawal and real projection reconciliation
     const bootstrap=new OpenSearchBootstrapService({opensearchUrl:url,opensearchSslVerify:true,freshIndexCodec:'zstd',maxRetries:5,baseRetryDelayMs:100,maxRetryDelayMs:2000,bootstrapTimeoutMs:60000});
     try{await bootstrap.bootstrap();}finally{await bootstrap.close();}
   },70000);
-  afterAll(async()=>{await Promise.all([observerPool.end(),purgerPool.end(),client.close()]);});
+  afterAll(async()=>{await Promise.all([observerPool.end(),purgerPool.end(),writerPool.end(),client.close()]);});
   async function seed(id:string){
     await content.upsert(id,{stableDocId:id,protocolPresence:['at'],sourceKind:'remote',author:{did:id},text:'Synthetic consent fixture',createdAt:date,indexedAt:date,isDeleted:false});
     await authors.upsert(id,{stableAuthorId:id,did:id,protocolPresence:['at'],sourceKind:'remote',displayName:'Synthetic fixture',updatedAt:date,searchConsentPublic:true});
@@ -74,6 +80,63 @@ describe.skipIf(!enabled)('durable withdrawal and real projection reconciliation
     expect(await store.read(id)).toMatchObject({revision:d,decision:'deny',purge_pending:true});
     expect(await reconcileAtProfileWithdrawal(id,store,purge)).toBe('acknowledged');
     expect(await store.read(id)).toMatchObject({revision:d,decision:'deny',purge_pending:false});
+  },30000);
+  it.skipIf(restarting)('fences actual content writes across withdrawal and purges late confirmed writes',async()=>{
+    const id=did(),uri='at://'+id+'/app.bsky.feed.post/fixture',docId='at:'+uri;
+    const evidence={did:id,revision:a,uri,cid:'fixture-cid'};
+    const event:SearchPublicUpsertV1={stableDocId:docId,upsertKind:'full',protocolSource:'at',sourceKind:'remote',
+      at:{uri,did:id,cid:evidence.cid},author:{did:id},content:{text:'Synthetic fenced writer fixture',createdAt:date},indexedAt:date};
+    const alias=new InMemorySearchDocAliasCache();
+    const actual=new PublicContentIndexWriter(content,alias,new DefaultSearchDedupService(alias));
+    const reservations=new PostgresAtProjectionWriteReservations(writerPool);
+    const signal=new AbortController().signal;
+    let enter!:()=>void,release!:()=>void;
+    const entered=new Promise<void>(resolve=>{enter=resolve;});
+    const barrier=new Promise<void>(resolve=>{release=resolve;});
+    const gate=new FencedAtContentWriter(reservations,{async onUpsert(row){
+      enter();
+      await barrier;
+      await actual.onUpsert(row);
+    }},async()=>true);
+    await observer.observe(id,a,'allow');
+    const writing=gate.onUpsert(event,evidence,signal);
+    // Wait for actual writer admission, without leaving a hung test on error.
+    try{
+      await Promise.race([entered,writing.then(()=>{throw Error('Writer completed before barrier');})]);
+      await observer.observe(id,b,'deny');
+      expect(await reconcileAtProfileWithdrawal(id,store,purge)).toBe('superseded');
+      expect(await content.get(docId)).toBeNull();
+    }finally{release();await writing;}
+    expect(await content.get(docId)).not.toBeNull();
+    expect((await store.read(id))?.purge_pending).toBe(true);
+    expect(await reconcileAtProfileWithdrawal(id,store,purge)).toBe('acknowledged');
+    expect(await content.get(docId)).toBeNull();
+    await expect(gate.onUpsert(event,evidence,signal)).rejects.toThrow('AT content projection admission unavailable');
+    expect(await content.get(docId)).toBeNull();
+  },30000);
+  it.skipIf(restarting)('does not write on current authority refusal and retains an ambiguous write',async()=>{
+    const id=did(),uri='at://'+id+'/app.bsky.feed.post/fixture',docId='at:'+uri;
+    const evidence={did:id,revision:a,uri,cid:'fixture-cid'};
+    const event:SearchPublicUpsertV1={stableDocId:docId,upsertKind:'full',protocolSource:'at',sourceKind:'remote',
+      at:{uri,did:id,cid:evidence.cid},author:{did:id},content:{text:'Synthetic uncertain write',createdAt:date},indexedAt:date};
+    const reservations=new PostgresAtProjectionWriteReservations(writerPool);
+    const alias=new InMemorySearchDocAliasCache();
+    const actual=new PublicContentIndexWriter(content,alias,new DefaultSearchDedupService(alias));
+    const signal=new AbortController().signal;
+    await observer.observe(id,a,'allow');
+    let checks=0;
+    const refused=new FencedAtContentWriter(reservations,actual,async()=>++checks===1);
+    await expect(refused.onUpsert(event,evidence,signal)).rejects.toThrow('AT content projection admission unavailable');
+    expect(await content.get(docId)).toBeNull();
+    const uncertain=new FencedAtContentWriter(reservations,{async onUpsert(row){await actual.onUpsert(row);throw Error('fixture lost receipt');}},async()=>true);
+    await expect(uncertain.onUpsert(event,evidence,signal)).rejects.toThrow('fixture lost receipt');
+    expect(await content.get(docId)).not.toBeNull();
+    await observer.observe(id,b,'deny');
+    expect(await reconcileAtProfileWithdrawal(id,store,purge)).toBe('superseded');
+    expect(await content.get(docId)).toBeNull();
+    expect((await store.read(id))?.purge_pending).toBe(true);
+    // The disposable unresolved reservation deliberately survives; never
+    // auto-settle it. Existing restart proof expects no failures, not zero pending.
   },30000);
   it.skipIf(restarting)('persists a pending withdrawal for the separate recovery process',async()=>{
     await observer.observe(recoveryDid,a,'allow');

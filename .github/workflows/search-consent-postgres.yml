@@ -12,6 +12,7 @@ on:
       - 'fedify-sidecar/sql/search-consent-at-profile-v1.sql'
       - 'fedify-sidecar/sql/search-consent-at-profile-writes-v1.sql'
       - 'fedify-sidecar/src/search/service/PostgresAtProjectionWriteReservations.ts'
+      - 'fedify-sidecar/src/search/service/FencedAtContentWriter.ts'
       - 'fedify-sidecar/sql/search-consent-at-profile-recovery-v1.sql'
       - 'fedify-sidecar/sql/search-consent-at-profile-batch-v1.sql'
       - '.github/workflows/search-consent-postgres.yml'
