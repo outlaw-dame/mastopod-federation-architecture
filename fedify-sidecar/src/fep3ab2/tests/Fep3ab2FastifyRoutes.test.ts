@@ -54,7 +54,7 @@ async function buildApp() {
   });
 
   await app.ready();
-  return { app, sessionStore, eventHub, replayStore, authorityClient };
+  return { app, sessionStore, eventHub, replayStore, authorityClient, redis };
 }
 
 function getCookie(response: { headers: Record<string, string | string[] | number | undefined> }): string {
@@ -336,5 +336,31 @@ describe("Fep3ab2FastifyRoutes", () => {
     expect(streamResponse.statusCode).toBe(200);
     expect(streamResponse.payload).toContain(`id: ${buildReplayEventId(replayed?.sequence ?? 0)}`);
     expect(streamResponse.payload).toContain("https://example.com/activities/newer");
+  });
+  it("signals explicit reconciliation when a retained replay record is missing", async () => {
+    const runtime = await buildApp();
+    apps.push(runtime.app);
+    const sessionResponse = await runtime.app.inject({
+      method: "POST", url: "/streaming/control", headers: { authorization: USER_AUTH_HEADER },
+    });
+    const cookie = getCookie(sessionResponse);
+    const add = await runtime.app.inject({
+      method: "POST", url: "/streaming/control/subscriptions",
+      headers: { authorization: USER_AUTH_HEADER, cookie }, payload: { topics: ["feeds/public/unified"] },
+    });
+    expect(add.statusCode).toBe(200);
+    const first = await runtime.replayStore.append({ topic: "feeds/public/unified", event: "canonical", data: { n: 1 } });
+    await runtime.replayStore.append({ topic: "feeds/public/unified", event: "canonical", data: { n: 2 } });
+    await runtime.redis.del("test-fep:replay:event:2");
+    const result = await runtime.app.inject({
+      method: "GET", url: "/streaming/stream", headers: {
+        accept: "text/event-stream", authorization: USER_AUTH_HEADER, cookie, "last-event-id": first!.wireId,
+      },
+    });
+    expect(result.statusCode).toBe(200);
+    expect(result.payload).toContain("event: feed");
+    expect(result.payload).toContain('"replayStatus":"resync_required"');
+    expect(result.payload).toContain('"cause":"record_missing"');
+    expect(result.payload).not.toContain("event: canonical");
   });
 });
