@@ -14,7 +14,8 @@ import type {
 } from '../events/SearchEvents.js';
 import { IdentityAliasResolver } from '../identity/IdentityAliasResolver.js';
 import { SearchDocIdStrategy } from '../identity/SearchDocIdStrategy.js';
-import { mediaItemsFromAtprotoPost } from '../models/PublicContentMedia.js';
+import { atContentSafety } from '../models/PublicContentSafety.js';
+import { mediaItemsFromAtprotoPost, mediaItemsFromStandardSiteDocument } from '../models/PublicContentMedia.js';
 import { EventPublisher } from '../../core-domain/events/CoreIdentityEvents.js';
 import { AtCommitV1 } from '../../at-adapter/events/AtRepoEvents.js';
 import type { AtIngressEvent } from '../../at-adapter/ingress/AtIngressEvents.js';
@@ -306,6 +307,7 @@ export class AtSearchProjector {
         },
         content: {
           text: record.text || '',
+          sourceSafety: atContentSafety(record),
           createdAt: record.createdAt || event.emittedAt || new Date().toISOString(),
           langs: record.langs,
           tags: tags.length > 0 ? tags : undefined,
@@ -438,6 +440,7 @@ export class AtSearchProjector {
         // Search needs some body; a document with no extractable text is
         // still found by its standfirst and title.
         text: fields.text || fields.summary || '',
+        sourceSafety: atContentSafety(record),
         createdAt: fields.publishedAt,
         tags: fields.tags,
         kind: 'article',
@@ -446,7 +449,10 @@ export class AtSearchProjector {
         ...(url ? { url } : {}),
         ...(ownPublication ? { publicationUri: ownPublication } : {}),
       },
-      media: { hasMedia: false, mediaCount: 0 },
+      media: (() => {
+        const items = mediaItemsFromStandardSiteDocument(did, record);
+        return { hasMedia: items.length > 0, mediaCount: items.length, items };
+      })(),
       indexedAt: new Date().toISOString(),
     };
     await this.eventPublisher.publish('search.public.upsert.v1', upsert as any);
@@ -514,6 +520,7 @@ export class AtSearchProjector {
       author: { canonicalId: identity.canonicalId, apUri: identity.apUri, did, handle: identity.atHandle },
       content: {
         text: fields.text || fields.summary || '',
+        sourceSafety: atContentSafety(record),
         createdAt: fields.publishedAt,
         tags: fields.tags,
         kind: 'article',

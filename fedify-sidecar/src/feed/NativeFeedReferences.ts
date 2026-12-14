@@ -22,3 +22,17 @@ export function indexedNativeAtPostUri(doc: PublicContentDocument): string | und
       !doc.protocolPresence.includes("at") || doc.at?.did !== uri.slice(5).split("/")[0]) return undefined;
   return uri;
 }
+
+/** Standard.site documents are native AT records, not Bluesky feed posts.
+ * Keep this identity separate so native AT feed generators never emit it. */
+export function isNativeAtDocumentUri(value: unknown): value is string {
+  return isNativeAtRecordUri(value, "site.standard.document");
+}
+
+export function indexedNativeAtDocumentUri(doc: PublicContentDocument): string | undefined {
+  const uri = doc.at?.uri;
+  if (doc.contentKind !== "article" || !isNativeAtDocumentUri(uri) ||
+      !Array.isArray(doc.protocolPresence) || !doc.protocolPresence.includes("at") ||
+      doc.at?.did !== uri.slice(5).split("/")[0]) return undefined;
+  return uri;
+}

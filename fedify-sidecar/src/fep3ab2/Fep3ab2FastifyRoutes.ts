@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { metrics } from "../metrics/index.js";
+import { isPrivateStaticTopic, LOCAL_FEED_TOPIC, GLOBAL_FEED_TOPIC } from "./topics.js";
 import { parseCookieHeader, serializeCookie } from "./cookies.js";
 import type { Fep3ab2ActivityPodsClient } from "./Fep3ab2ActivityPodsClient.js";
 import { FepAuthorityClientError } from "./Fep3ab2ActivityPodsClient.js";
@@ -378,12 +379,28 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
     if (shouldReplay) {
       const deliveredIds = new Set<string>();
       try {
+        if (session.topics.some(isPrivateStaticTopic)) {
+          // Private messages are deliberately not retained in this public log.
+          requireRefresh("private_replay_unavailable");
+          return;
+        }
         const replayedEvents = await options.replayStore.replayAfter(lastEventId, session.topics);
+        // Historical visibility and viewer policy cannot be inferred from a
+        // previously public event or its topic authorization. Until current
+        // object admission is available here, only static feed invalidations
+        // can be replayed. Preflight the whole batch before emitting anything.
+        if (replayedEvents.some(event => event.event !== "feed" ||
+            (event.topic !== LOCAL_FEED_TOPIC && event.topic !== GLOBAL_FEED_TOPIC) ||
+            event.data["reason"] !== "refresh_required")) {
+          metrics.fepStreamingReplayRequestsTotal.inc({ outcome: "current_authority_required" });
+          requireRefresh("current_authority_required");
+          return;
+        }
         metrics.fepStreamingReplayRequestsTotal.inc({
           outcome: replayedEvents.length > 0 ? "replayed" : "empty",
         });
         for (const event of replayedEvents) {
-          const delivered = options.eventHub.sendReplay(session.sessionId, event.topic, event.event, JSON.stringify(event.data), event.wireId);
+          const delivered = options.eventHub.sendReplay(session.sessionId, event.topic, event.event, JSON.stringify({ topic: event.topic, reason: "refresh_required" }), event.wireId);
           if (!delivered) {
             options.eventHub.closeSession(session.sessionId, "replay_send_failed");
             break;

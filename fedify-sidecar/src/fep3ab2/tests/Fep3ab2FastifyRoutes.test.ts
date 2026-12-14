@@ -272,7 +272,7 @@ describe("Fep3ab2FastifyRoutes", () => {
     expect(secondAttempt.statusCode).toBe(409);
   });
 
-  it("replays stored public events for Last-Event-ID reconnects", async () => {
+  it("requires current object authority before replaying historical content", async () => {
     const runtime = await buildApp();
     apps.push(runtime.app);
 
@@ -335,9 +335,40 @@ describe("Fep3ab2FastifyRoutes", () => {
 
     const streamResponse = await streamPromise;
     expect(streamResponse.statusCode).toBe(200);
-    expect(streamResponse.payload).toContain(`id: ${buildReplayEventId(replayed?.sequence ?? 0)}`);
-    expect(streamResponse.payload).toContain("https://example.com/activities/newer");
+    expect(streamResponse.payload).toContain('"cause":"current_authority_required"');
+    expect(streamResponse.payload).not.toContain("https://example.com/activities/newer");
+    expect(streamResponse.payload).not.toContain("event: activitypub");
+    expect(streamResponse.payload).not.toContain(`id: ${buildReplayEventId(replayed?.sequence ?? 0)}`);
   });
+  it("replays only reconstructed static invalidations, not retained source payloads", async () => {
+    const runtime = await buildApp();
+    apps.push(runtime.app);
+    const created = await runtime.app.inject({
+      method: "POST", url: "/streaming/control", headers: { authorization: USER_AUTH_HEADER },
+    });
+    const cookie = getCookie(created);
+    const added = await runtime.app.inject({
+      method: "POST", url: "/streaming/control/subscriptions",
+      headers: { authorization: USER_AUTH_HEADER, cookie }, payload: { topics: ["feeds/global"] },
+    });
+    expect(added.statusCode).toBe(200);
+    const first = await runtime.replayStore.append({ topic: "feeds/global", event: "feed", data: { reason: "refresh_required" } });
+    const next = await runtime.replayStore.append({
+      topic: "feeds/global", event: "feed", data: { reason: "refresh_required", payload: { text: "old source data" } },
+    });
+    const session = await runtime.sessionStore.loadControlSession(cookie.split("=")[1]!, PRINCIPAL);
+    const pending = runtime.app.inject({
+      method: "GET", url: "/streaming/stream",
+      headers: { authorization: USER_AUTH_HEADER, cookie, accept: "text/event-stream", "last-event-id": first!.wireId },
+    });
+    setTimeout(() => runtime.eventHub.closeSession(session.sessionId, "test-complete"), 50);
+    const response = await pending;
+    expect(response.statusCode).toBe(200);
+    expect(response.payload).toContain(`id: ${next!.wireId}`);
+    expect(response.payload).toContain('"topic":"feeds/global","reason":"refresh_required"');
+    expect(response.payload).not.toContain("old source data");
+  });
+
   it("signals explicit reconciliation when a retained replay record is missing", async () => {
     const runtime = await buildApp();
     apps.push(runtime.app);

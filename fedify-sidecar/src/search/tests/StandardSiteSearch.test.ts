@@ -3,6 +3,7 @@
  * arriving on at.ingress.v1 become searchable 'article' documents.
  */
 import { describe, expect, it } from 'vitest';
+import { ApSearchProjector } from '../projectors/ApSearchProjector.js';
 import { AtSearchProjector, InMemoryAtSearchConsentStore } from '../projectors/AtSearchProjector.js';
 import {
   HttpStandardSitePublicationFetcher,
@@ -361,5 +362,49 @@ describe('long-form formats from before standard.site', () => {
     for (const bad of ['localhost', 'evil.example/../x', 'user@host.example', 'host.example:8080', '']) {
       expect(readLeafletPublication({ name: 'x', base_path: bad })).toBeNull();
     }
+  });
+});
+
+describe('shared source metadata edits', () => {
+  it('preserves Standard.site self-label and cover-only revisions', async () => {
+    const { osClient, projector } = pipeline();
+    const rkey = '3mdocdocdocdo';
+    const uri = `at://${DID}/site.standard.document/${rkey}`;
+    const original = leafletDocument('Title', 'Body');
+    const cover = { $type: 'blob', ref: { $link: 'bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy' }, mimeType: 'image/jpeg' };
+    await projector.onAtIngressEvent(commit('create', 'site.standard.document', rkey, {
+      ...original, coverImage: cover, labels: { $type: 'com.atproto.label.defs#selfLabels', values: [{ val: 'sexual' }] },
+    }));
+    const id = SearchDocIdStrategy.forRemoteAt(uri);
+    expect(await osClient.get(id)).toMatchObject({ sourceSafety: { sensitive: null, contentWarning: null, selfLabels: ['sexual'] }, hasMedia: true, mediaCount: 1 });
+    const cover2 = { ...cover, ref: { $link: 'bafkreidivzimqfqtoqxkrpge6bjyhlvxqs3rhe73owtmdulaxr5do5in7u' } };
+    await projector.onAtIngressEvent(commit('update', 'site.standard.document', rkey, {
+      ...original, coverImage: cover2, labels: { $type: 'com.atproto.label.defs#selfLabels', values: [] },
+    }));
+    expect(await osClient.get(id)).toMatchObject({ sourceSafety: { selfLabels: [] }, mediaItems: [{ atCid: cover2.ref.$link }] });
+    await projector.onAtIngressEvent(commit('update', 'site.standard.document', rkey, original));
+    expect(await osClient.get(id)).toMatchObject({ hasMedia: false, mediaCount: 0, mediaItems: [], sourceSafety: { selfLabels: null } });
+  });
+  it('preserves AP article identity and sensitive summary through an edit', async () => {
+    const osClient = new InMemoryOpenSearchClient();
+    const aliasCache = new InMemorySearchDocAliasCache();
+    const writer = new PublicContentIndexWriter(osClient, aliasCache, new DefaultSearchDedupService(aliasCache));
+    const bus = new SearchEventBus();
+    bus.on('search.public.upsert.v1', async p => writer.onUpsert(p as any));
+    const projector = new ApSearchProjector(new PassThroughResolver(), bus);
+    const actor = 'https://social.example/users/ann';
+    const id = 'https://social.example/articles/one';
+    const pub = 'https://www.w3.org/ns/activitystreams#Public';
+    const object = { id, type: 'Article', attributedTo: actor, to: [pub],
+      content: '<p>Body</p>', name: 'Title', summary: 'Content warning', sensitive: true,
+      searchableBy: [pub], published: '2026-12-05T00:00:00Z' };
+    const send = (type: string, obj: object) => projector.onApFirehoseEvent({
+      origin: 'remote', actorUri: actor, activity: { id: id + '/' + type, type, actor, object: obj },
+    });
+    await send('Create', object);
+    const key = SearchDocIdStrategy.forRemoteAp(id);
+    expect(await osClient.get(key)).toMatchObject({ contentKind: 'article', title: 'Title', sourceSafety: { sensitive: true, contentWarning: 'Content warning' } });
+    await send('Update', { ...object, sensitive: false, summary: 'Standfirst' });
+    expect(await osClient.get(key)).toMatchObject({ sourceSafety: { sensitive: false, contentWarning: null }, summary: 'Standfirst' });
   });
 });

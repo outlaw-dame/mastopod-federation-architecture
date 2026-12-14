@@ -47,7 +47,7 @@ function fixture(records = docs) {
     fetchByIdentifiers: vi.fn(async () => records),
   };
   const candidate = { getCandidates: vi.fn(async () => ({
-    candidates: ["ap", "at", "paired", "paired", "mismatch", "alias-only", "deleted"].map(stableDocId => ({ stableDocId, score: 1, bucket: "trending" })),
+    candidates: ["ap", "at", "paired", "paired", "mismatch", "alias-only", "deleted", "article"].map(stableDocId => ({ stableDocId, score: 1, bucket: "trending" })),
   })) };
   const registry = new FeedRegistry([def]);
   const provider = new SearchFeedProvider(store, candidate);
@@ -125,5 +125,64 @@ describe("mixed Paper feed native identifiers", () => {
         }),
       }));
     } finally { vi.unstubAllGlobals(); }
+  });
+});
+
+describe("mixed feed article identity and completeness", () => {
+  it("keeps Standard.site documents distinct from native Bluesky posts", async () => {
+    const articleUri = `at://${did}/site.standard.document/article`;
+    const { service, hydrator } = fixture([...docs, document("article", {
+      contentKind: "article", protocolPresence: ["at"], at: { uri: articleUri, did },
+      title: "Article title", summary: "Standfirst", url: "https://writer.example/article",
+      text: "Indexed body", sourceSafety: { sensitive: null, contentWarning: null, selfLabels: ["sexual"] },
+    })]);
+    const page = await service.getFeed({ feedId: def.id, limit: 10 });
+    const article = page.items.find(item => item.stableId === "article");
+    expect(article).toMatchObject({ canonicalUri: articleUri, atDocumentUri: articleUri });
+    expect(article?.atUri).toBeUndefined();
+    const result = await hydrator.hydrate({ shape: "card", items: [article!] });
+    expect(result.items[0]).toMatchObject({ id: articleUri, atDocumentUri: articleUri, type: "Article",
+      title: "Article title", contentCompleteness: "preview", content: { text: "Indexed body", summary: "Standfirst" },
+      sourceSafety: { sensitive: null, contentWarning: null, selfLabels: ["sexual"] } });
+    const full = await hydrator.hydrate({ shape: "full", items: [article!] });
+    expect(full).toEqual({ items: [], omitted: [{ id: "article", reason: "full_content_unavailable" }] });
+    const conflict = await hydrator.hydrate({ shape: "card", items: [{ stableId: "ap", atDocumentUri: articleUri }] });
+    expect(conflict.omitted).toEqual([{ id: "ap", reason: "invalid_request" }]);
+  });
+});
+
+describe("shared hydration reference consistency", () => {
+  it("checks every supplied alias without falling back to another object", async () => {
+    const { hydrator } = fixture();
+    const results = await hydrator.hydrate({ shape: "card", items: [
+      { stableId: "ap", canonicalUri: ap("paired") },
+      { stableId: "ap", activityPubObjectId: ap("alias") },
+      { stableId: "missing", canonicalUri: ap("one") },
+      { canonicalUri: ap("one"), activityPubObjectId: ap("paired") },
+      { stableId: "ap", canonicalUri: ap("one") },
+    ] });
+    expect(results.items.map(item => item.id)).toEqual([ap("one")]);
+    expect(results.omitted).toEqual([
+      { id: "ap", reason: "invalid_request" },
+      { id: "ap", reason: "invalid_request" },
+      { id: "missing", reason: "invalid_request" },
+      { id: ap("one"), reason: "invalid_request" },
+    ]);
+  });
+  it("does not choose an arbitrary document when an AP reference is ambiguous", async () => {
+    const { hydrator } = fixture([...docs, document("ambiguous", {
+      protocolPresence: ["ap"], ap: { objectUri: ap("one") },
+    })]);
+    expect(await hydrator.hydrate({ shape: "card", items: [
+      { canonicalUri: ap("one") }, { stableId: "ap", activityPubObjectId: ap("one") },
+    ] })).toEqual({ items: [], omitted: [
+      { id: ap("one"), reason: "invalid_request" }, { id: "ap", reason: "invalid_request" },
+    ] });
+  });
+  it("reports a missing long native identifier without invalidating the entire batch", async () => {
+    const uri = "https://remote.example/" + "a".repeat(600);
+    const { hydrator } = fixture();
+    expect(await hydrator.hydrate({ shape: "card", items: [{ canonicalUri: uri }] }))
+      .toEqual({ items: [], omitted: [{ id: uri, reason: "not_found" }] });
   });
 });
