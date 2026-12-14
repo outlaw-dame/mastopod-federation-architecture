@@ -331,12 +331,13 @@ export function registerFeedFastifyRoutes(app: FastifyInstance, deps: FeedFastif
         normalizeStreamQuery(req.query as Record<string, unknown>),
         req.headers.authorization,
         req.headers["x-provider-permissions"] as string | undefined,
+        req.headers["last-event-id"],
       );
     } catch (error) {
       applyInternalResponseHeaders(reply);
       if (error instanceof DurableStreamError) {
         promMetrics.feedStreamConnectionsTotal.inc({ transport: "sse", outcome: error.code });
-        reply.code(error.statusCode).send({ error: error.code, message: error.message });
+        reply.code(error.statusCode).send({ error: error.code, message: error.message, retryable: error.retryable });
       } else {
         promMetrics.feedStreamConnectionsTotal.inc({ transport: "sse", outcome: "error" });
         reply.code(500).send({ error: "internal_error" });
@@ -529,9 +530,10 @@ export function attachFeedStreamWebSocket(
       let ctx;
       try {
         ctx = svc.authoriseRequest(
-          queryParams,
+          normalizeStreamQuery(queryParams),
           req.headers.authorization,
           req.headers["x-provider-permissions"] as string | undefined,
+          req.headers["last-event-id"],
         );
       } catch (error) {
         if (error instanceof DurableStreamError) {
