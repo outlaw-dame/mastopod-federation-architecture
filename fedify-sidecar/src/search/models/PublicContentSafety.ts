@@ -21,22 +21,22 @@ function text(value: unknown, max: number): string | null {
 
 export function apContentSafety(value: unknown): PublicContentSafety {
   const object = record(value);
-  const sensitive = typeof object?.sensitive === 'boolean' ? object.sensitive : null;
+  const sensitive = typeof object?.['sensitive'] === 'boolean' ? object['sensitive'] : null;
   // Note summary is conventionally a content warning; Article summary can
   // be an abstract. Preserve it independently, without guessing that a
   // non-sensitive article's standfirst is a warning.
-  const contentWarning = object?.type === 'Note' || sensitive === true
-    ? text(object?.summary, 2048) : null;
+  const contentWarning = object?.['type'] === 'Note' || sensitive === true
+    ? text(object?.['summary'], 2048) : null;
   return { sensitive, contentWarning, selfLabels: null };
 }
 
 export function atContentSafety(value: unknown): PublicContentSafety {
-  const labels = record(record(value)?.labels);
-  const values = labels?.values;
-  if (!Array.isArray(values) || (labels?.$type !== undefined && labels.$type !== 'com.atproto.label.defs#selfLabels')) {
+  const labels = record(record(value)?.['labels']);
+  const values = labels?.['values'];
+  if (!Array.isArray(values) || (labels?.['$type'] !== undefined && labels['$type'] !== 'com.atproto.label.defs#selfLabels')) {
     return { sensitive: null, contentWarning: null, selfLabels: null };
   }
-  const selfLabels = [...new Set(values.map(entry => text(record(entry)?.val, 128))
+  const selfLabels = [...new Set(values.map(entry => text(record(entry)?.['val'], 128))
     .filter((label): label is string => label !== null))].slice(0, 32);
   return { sensitive: null, contentWarning: null, selfLabels };
 }
