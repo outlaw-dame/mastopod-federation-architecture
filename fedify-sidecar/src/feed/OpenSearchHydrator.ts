@@ -5,7 +5,7 @@ import { OpenSearchDocumentStore, type OpenSearchSearchClient } from "./OpenSear
 import type { SearchDocumentStore } from "./SearchDocumentStore.js";
 import type { SearchReadRetryPolicy } from "./OpenSearchRetry.js";
 import type { FeedMediaLinker } from "./FeedMediaLinker.js";
-import { indexedNativeAtPostUri, isNativeAtPostUri } from "./NativeFeedReferences.js";
+import { indexedNativeAtPostUri, isNativeAtPostUri, indexedNativeAtDocumentUri, isNativeAtDocumentUri } from "./NativeFeedReferences.js";
 
 export class SearchHydrator implements PodHydrator {
   constructor(
@@ -22,7 +22,8 @@ export class SearchHydrator implements PodHydrator {
     for (const item of input.items) {
       if (item.stableId) stableIds.add(item.stableId);
       if (isSafeUrl(item.canonicalUri)) canonicalUris.add(item.canonicalUri);
-      if (isNativeAtPostUri(item.canonicalUri)) atUris.add(item.canonicalUri);
+      if (isNativeAtPostUri(item.canonicalUri) || isNativeAtDocumentUri(item.canonicalUri)) atUris.add(item.canonicalUri);
+      if (isNativeAtDocumentUri(item.atDocumentUri)) atUris.add(item.atDocumentUri);
       if (isNativeAtPostUri(item.atUri)) atUris.add(item.atUri);
       if (item.activityPubObjectId && isSafeUrl(item.activityPubObjectId)) activityPubObjectIds.add(item.activityPubObjectId);
     }
@@ -36,7 +37,7 @@ export class SearchHydrator implements PodHydrator {
     for (const doc of docs) {
       if (doc.isDeleted !== false) continue;
       docsByStableId.set(doc.stableDocId, doc);
-      const atUri = indexedNativeAtPostUri(doc);
+      const atUri = indexedNativeAtPostUri(doc) ?? indexedNativeAtDocumentUri(doc);
       if (atUri) {
         const prior = docsByAtUri.get(atUri);
         if (!docsByAtUri.has(atUri)) docsByAtUri.set(atUri, doc);
@@ -47,12 +48,13 @@ export class SearchHydrator implements PodHydrator {
     }
 
     const hydrated: HydratedObject[] = [];
-    const hydratedMedia: Array<{ items: NonNullable<PublicContentDocument["mediaItems"]>; account?: string }> = [];
-    const omitted: Array<{ id: string; reason: "not_found" | "invalid_request" }> = [];
+    const hydratedMedia: Array<{ items: NonNullable<PublicContentDocument["mediaItems"]>; account?: string; expected: number }> = [];
+    const omitted: Array<{ id: string; reason: "not_found" | "invalid_request" | "full_content_unavailable" }> = [];
 
     for (const item of input.items) {
-      const lookupId = item.stableId ?? item.canonicalUri ?? item.atUri ?? item.activityPubObjectId ?? "unknown";
-      const requestedAt = item.atUri ?? (isNativeAtPostUri(item.canonicalUri) ? item.canonicalUri : undefined);
+      const lookupId = item.stableId ?? item.canonicalUri ?? item.atUri ?? item.atDocumentUri ?? item.activityPubObjectId ?? "unknown";
+      const canonicalAt = isNativeAtPostUri(item.canonicalUri) || isNativeAtDocumentUri(item.canonicalUri) ? item.canonicalUri : undefined;
+      const requestedAt = item.atUri ?? item.atDocumentUri ?? canonicalAt;
       // Never resolve a caller-supplied native identifier through an unrelated
       // stable ID or AP alias. Ambiguous native index matches fail closed.
       const doc = requestedAt
@@ -60,8 +62,9 @@ export class SearchHydrator implements PodHydrator {
         : (item.stableId ? docsByStableId.get(item.stableId) : undefined)
           ?? (item.canonicalUri ? docsByCanonicalUri.get(item.canonicalUri) ?? docsByApObjectId.get(item.canonicalUri) : undefined)
           ?? (item.activityPubObjectId ? docsByApObjectId.get(item.activityPubObjectId) : undefined);
-      if (requestedAt && (!isNativeAtPostUri(requestedAt) ||
-          (isNativeAtPostUri(item.canonicalUri) && item.canonicalUri !== requestedAt) ||
+      if (requestedAt && ((!isNativeAtPostUri(requestedAt) && !isNativeAtDocumentUri(requestedAt)) ||
+          (item.atUri !== undefined && item.atDocumentUri !== undefined) ||
+          (canonicalAt !== undefined && canonicalAt !== requestedAt) ||
           doc === null || (doc && ((item.stableId !== undefined && item.stableId !== doc.stableDocId) ||
           (isSafeUrl(item.canonicalUri) && item.canonicalUri !== doc.canonicalContentId && item.canonicalUri !== doc.ap?.objectUri) ||
           (item.activityPubObjectId !== undefined && item.activityPubObjectId !== doc.ap?.objectUri))))) {
@@ -74,6 +77,11 @@ export class SearchHydrator implements PodHydrator {
         continue;
       }
 
+      // Search text is a bounded projection, never evidence of a full article.
+      if (doc.contentKind === "article" && input.request.shape === "full") {
+        omitted.push({ id: lookupId, reason: "full_content_unavailable" });
+        continue;
+      }
       const hydratedItem = toHydratedObject(doc, item.source ?? guessSource(doc));
       if (!hydratedItem) {
         omitted.push({ id: lookupId, reason: "invalid_request" });
@@ -82,15 +90,17 @@ export class SearchHydrator implements PodHydrator {
 
       hydrated.push(hydratedItem);
       const account = isSafeUrl(doc.author.apUri) ? doc.author.apUri : isSafeDid(doc.author.did) ? doc.author.did : undefined;
-      hydratedMedia.push({ items: doc.mediaItems ?? [], ...(account ? { account } : {}) });
+      hydratedMedia.push({ items: doc.mediaItems ?? [], expected: Math.max(doc.mediaCount ?? 0, doc.mediaItems?.length ?? 0, doc.hasMedia ? 1 : 0), ...(account ? { account } : {}) });
     }
 
-    if (this.mediaLinker && hydratedMedia.some((post) => post.items.length > 0)) {
-      const links = await this.mediaLinker.link(hydratedMedia);
-      links.forEach((media, index) => {
-        if (media.length > 0) hydrated[index] = { ...hydrated[index]!, media };
-      });
-    }
+    const links = this.mediaLinker && hydratedMedia.some((post) => post.items.length > 0)
+      ? await this.mediaLinker.link(hydratedMedia) : [];
+    hydratedMedia.forEach((entry, index) => {
+      const media = links[index] ?? [];
+      const mediaAvailability = entry.expected === 0 ? "none" : media.length === 0 ? "unavailable"
+        : media.length < entry.expected ? "partial" : "available";
+      hydrated[index] = { ...hydrated[index]!, mediaAvailability, ...(media.length ? { media } : {}) };
+    });
 
     return omitted.length > 0 ? { items: hydrated, omitted } : { items: hydrated };
   }
@@ -109,9 +119,10 @@ export class OpenSearchHydrator extends SearchHydrator {
 
 function toHydratedObject(doc: PublicContentDocument, source: FeedSource): HydratedObject | null {
   const atUri = indexedNativeAtPostUri(doc);
+  const atDocumentUri = indexedNativeAtDocumentUri(doc);
   const id = isSafeUrl(doc.ap?.objectUri)
     ? doc.ap.objectUri
-    : atUri ?? (isSafeUrl(doc.canonicalContentId) ? doc.canonicalContentId : null);
+    : atUri ?? atDocumentUri ?? (isSafeUrl(doc.canonicalContentId) ? doc.canonicalContentId : null);
   if (!id) return null;
 
   const authorId = isSafeUrl(doc.author.apUri)
@@ -121,12 +132,17 @@ function toHydratedObject(doc: PublicContentDocument, source: FeedSource): Hydra
       : null;
 
   const text = sanitizeText(doc.text);
-  const summary = text.length > 280 ? `${text.slice(0, 279)}…` : text;
+  const summary = doc.summary ? sanitizeText(doc.summary).slice(0, 2048) : text.length > 280 ? `${text.slice(0, 279)}…` : text;
+  const title = doc.title ? sanitizeText(doc.title).slice(0, 500) : undefined;
 
   return {
     id,
     ...(atUri ? { atUri } : {}),
-    type: "Note",
+    ...(atDocumentUri ? { atDocumentUri } : {}),
+    type: doc.contentKind === "article" ? "Article" : "Note",
+    ...(title ? { title } : {}),
+    ...(doc.contentKind === "article" ? { contentCompleteness: "preview" as const } : {}),
+    ...(isSafeUrl(doc.url) ? { url: doc.url } : {}),
     publishedAt: normalizeIso(doc.createdAt) ?? undefined,
     content: { text, summary },
     author: authorId
