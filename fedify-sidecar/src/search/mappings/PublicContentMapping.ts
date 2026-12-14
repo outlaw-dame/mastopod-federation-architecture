@@ -83,6 +83,8 @@ export const PublicContentMapping = {
       // Long-form documents (standard.site): kind, headline, standfirst and
       // the public address of the page. Posts leave these out.
       contentKind: { type: 'keyword' },
+      // Display metadata only; not a searchable field or moderation verdict.
+      sourceSafety: { type: 'object', enabled: false },
       title: {
         type: 'text',
         analyzer: 'content_text_analyzer',
