@@ -5,6 +5,7 @@ import { FepAuthorityClientError } from "../Fep3ab2ActivityPodsClient.js";
 import { Fep3ab2EventHub } from "../Fep3ab2EventHub.js";
 import { Fep3ab2ReplayStore, buildReplayEventId } from "../Fep3ab2ReplayStore.js";
 import { Fep3ab2SessionStore } from "../Fep3ab2SessionStore.js";
+import type { FepAuthorizeTopicsResponse } from "../contracts.js";
 import { MemoryRedis } from "./MemoryRedis.js";
 
 const PRINCIPAL = "https://example.com/users/alice";
@@ -18,7 +19,7 @@ function createAuthorityClient() {
       }
       throw new FepAuthorityClientError("login required", "login_required", 401);
     }),
-    authorizeTopics: vi.fn(async (_principal: string, topics: string[]) => {
+    authorizeTopics: vi.fn(async (_principal: string, topics: string[]): Promise<FepAuthorizeTopicsResponse> => {
       const deniedTopics = topics
         .filter((topic) => topic === "notifications")
         .map((topic) => ({ topic, reasonCode: "private_topic_not_enabled" }));
