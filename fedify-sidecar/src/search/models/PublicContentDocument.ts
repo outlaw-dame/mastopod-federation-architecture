@@ -1,3 +1,4 @@
+import type { PublicContentSafety } from './PublicContentSafety.js';
 import type { PublicContentMediaItem } from './PublicContentMedia.js';
 
 /**
@@ -38,6 +39,8 @@ export interface PublicContentDocument {
   summary?: string;
   url?: string;
   publicationUri?: string;
+  /** Source-authored warning/labels, not a viewer moderation decision. */
+  sourceSafety?: PublicContentSafety;
   textRaw?: string;                   // optional for debugging only
   createdAt: string;
   updatedAt?: string;
