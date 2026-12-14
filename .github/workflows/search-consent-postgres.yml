@@ -4,6 +4,8 @@ on:
     paths:
       - 'fedify-sidecar/src/search/service/PostgresAtProfileConsentFence.ts'
       - 'fedify-sidecar/src/search/service/AtProfileWithdrawalReconciler.ts'
+      - 'fedify-sidecar/src/search/service/AtProfileWithdrawalRecovery.ts'
+      - 'fedify-sidecar/src/search/tests/AtProfileWithdrawalRecovery.test.ts'
       - 'fedify-sidecar/src/search/tests/AtProfileWithdrawalReconciler.integration.test.ts'
       - 'fedify-sidecar/src/search/writer/OpenSearchClient.ts'
       - 'fedify-sidecar/src/search/tests/PostgresAtProfileConsentFence.integration.test.ts'
@@ -51,7 +53,7 @@ jobs:
           docker exec "$PG_CONTAINER" psql -U consent_fixture_admin -d consent_fixture -v ON_ERROR_STOP=1 -c "CREATE ROLE consent_observer LOGIN PASSWORD 'disposable_observer'; GRANT papel_search_consent_observer TO consent_observer; CREATE ROLE consent_reader LOGIN PASSWORD 'disposable_reader'; GRANT papel_search_consent_reader TO consent_reader; CREATE ROLE consent_purger LOGIN PASSWORD 'disposable_purger'; GRANT papel_search_consent_purger TO consent_purger;"
       - name: Verify durable monotonic decisions and exact receipt fence
         working-directory: fedify-sidecar
-        run: npx vitest run src/search/tests/PostgresAtProfileConsentFence.integration.test.ts
+        run: npx vitest run src/search/tests/PostgresAtProfileConsentFence.integration.test.ts src/search/tests/AtProfileWithdrawalRecovery.test.ts
       - name: Start isolated OpenSearch projection
         run: |
           sudo sysctl -w vm.max_map_count=262144

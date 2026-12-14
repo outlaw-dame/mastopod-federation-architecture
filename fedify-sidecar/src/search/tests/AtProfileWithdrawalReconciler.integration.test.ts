@@ -3,6 +3,7 @@ import pg from 'pg';
 import { Client } from '@opensearch-project/opensearch';
 import { randomUUID } from 'node:crypto';
 import { PostgresAtProfileConsentFence, passesAtProfileConsentFence } from '../service/PostgresAtProfileConsentFence.js';
+import { recoverAtProfileWithdrawalPage } from '../service/AtProfileWithdrawalRecovery.js';
 import { reconcileAtProfileWithdrawal } from '../service/AtProfileWithdrawalReconciler.js';
 import { DefaultOpenSearchClient, DefaultOpenSearchAuthorClient } from '../writer/OpenSearchClient.js';
 import { OpenSearchBootstrapService } from '../service/OpenSearchBootstrapService.js';
@@ -84,7 +85,9 @@ describe.skipIf(!enabled)('durable withdrawal and real projection reconciliation
     expect(pending.find(row=>row.did===recoveryDid)).toMatchObject({decision:'deny',revision:b,purge_pending:true});
     expect(await content.get(recoveryDid)).not.toBeNull();
     expect(await authors.get(recoveryDid)).not.toBeNull();
-    expect(await reconcileAtProfileWithdrawal(recoveryDid,store,purge)).toBe('acknowledged');
+    const recovered=await recoverAtProfileWithdrawalPage(store,purge,{after:null,limit:100});
+    expect(recovered.failed).toBe(0);
+    expect(recovered.acknowledged).toBeGreaterThan(0);
     expect(await content.get(recoveryDid)).toBeNull();
     expect(await authors.get(recoveryDid)).toBeNull();
     expect(await store.read(recoveryDid)).toMatchObject({decision:'deny',revision:b,purge_pending:false});
