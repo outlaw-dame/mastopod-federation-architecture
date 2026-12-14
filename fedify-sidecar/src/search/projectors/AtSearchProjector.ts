@@ -15,7 +15,7 @@ import type {
 import { IdentityAliasResolver } from '../identity/IdentityAliasResolver.js';
 import { SearchDocIdStrategy } from '../identity/SearchDocIdStrategy.js';
 import { atContentSafety } from '../models/PublicContentSafety.js';
-import { mediaItemsFromAtprotoPost } from '../models/PublicContentMedia.js';
+import { mediaItemsFromAtprotoPost, mediaItemsFromStandardSiteDocument } from '../models/PublicContentMedia.js';
 import { EventPublisher } from '../../core-domain/events/CoreIdentityEvents.js';
 import { AtCommitV1 } from '../../at-adapter/events/AtRepoEvents.js';
 import type { AtIngressEvent } from '../../at-adapter/ingress/AtIngressEvents.js';
@@ -449,7 +449,10 @@ export class AtSearchProjector {
         ...(url ? { url } : {}),
         ...(ownPublication ? { publicationUri: ownPublication } : {}),
       },
-      media: { hasMedia: false, mediaCount: 0 },
+      media: (() => {
+        const items = mediaItemsFromStandardSiteDocument(did, record);
+        return { hasMedia: items.length > 0, mediaCount: items.length, items };
+      })(),
       indexedAt: new Date().toISOString(),
     };
     await this.eventPublisher.publish('search.public.upsert.v1', upsert as any);
