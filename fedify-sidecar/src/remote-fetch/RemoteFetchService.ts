@@ -71,6 +71,8 @@ export interface RemoteFetchRequest {
   /** A local actor to sign as (the pod user). Omitted: the instance actor signs. */
   signAs?: string | null;
   accept?: string;
+  /** Internal callers requiring current visibility/consent can bypass the shared cache. */
+  bypassCache?: boolean;
   /** SemApps' `JsonLdContext` request header (a JSON-LD context to compact with), passed through. */
   jsonLdContext?: string;
 }
@@ -165,7 +167,7 @@ export class RemoteFetchService {
     if (jsonLdContext === false) return { ok: false, status: 400, reason: "invalid-request" };
     const signer = request.signAs || this.deps.instanceActorUri;
     const signedAsUser = Boolean(request.signAs);
-    const cacheable = !signedAsUser && Boolean(this.deps.cache);
+    const cacheable = !request.bypassCache && !signedAsUser && Boolean(this.deps.cache);
     const cacheKey = `ap:remote-fetch:${createHash("sha256").update(`${accept}\n${jsonLdContext ?? ""}\n${request.url}`).digest("hex")}`;
     const deadline = Date.now() + this.timeoutMs;
 
