@@ -14,6 +14,11 @@ vi.mock("../../utils/logger.js", () => {
   return { logger, default: logger };
 });
 
+vi.mock("../memory-projection.js", async importOriginal => ({
+  ...await importOriginal<typeof import("../memory-projection.js")>(),
+  postMemoryProjection: vi.fn(async () => undefined),
+}));
+import { memoryProjection, postMemoryProjection } from "../memory-projection.js";
 import { describe, expect, it, vi } from "vitest";
 import { InboundWorker, type InboundWorkerConfig } from "../inbound-worker.js";
 import { RelayAnnounceHydrator, type RelayHydrationClaims } from "../RelayAnnounceHydrator.js";
@@ -102,6 +107,7 @@ function setup(opts: {
   spamEvaluator?: InboundWorkerConfig["spamEvaluator"];
   authorIndexable?: boolean;
   authorSummary?: string;
+  memory?: boolean;
 } = {}) {
   const blocked = new Set(opts.blockedDomains ?? []);
   const queue = {
@@ -129,6 +135,8 @@ function setup(opts: {
 
   const worker = new TestWorker(queue, redpanda, {
     concurrency: 1,
+    ...(opts.memory ? { apRemoteWebhookUrl: "https://memory.example/ap/webhook/ingress",
+      apRemoteWebhookSecret: "fixture", originConfirmFetch: fetch } : {}),
     activityPodsUrl: "http://localhost:3000",
     activityPodsToken: "t",
     requestTimeoutMs: 5_000,
@@ -408,5 +416,38 @@ describe("Inbound worker — relay Announce hydration", () => {
 
     expect(redpanda.publishToStream2).toHaveBeenCalledTimes(1);
     expect(redpanda.publishToStream2.mock.calls[0]![0].activity.object).toBe(NOTE_URL);
+  });
+});
+
+describe("Memory projection ownership", () => {
+  it("delivers a screened subject once without manufacturing a boost by the relay", async () => {
+    const send = vi.mocked(postMemoryProjection).mockClear();
+    const { worker, fetch } = setup({ memory: true });
+    await worker.run(envelope(relayAnnounce()));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]?.[2]).toMatchObject({
+      schema: "memory.ap.v1", kind: "Create", actor: AUTHOR, subject: NOTE_URL,
+      post: { id: NOTE_URL, attributedTo: AUTHOR, content: "<p>hello via relay</p>" },
+    });
+  });
+
+  it("does not hand failed relay fetches off to Memory for a second attempt", async () => {
+    const send = vi.mocked(postMemoryProjection).mockClear();
+    const { worker } = setup({ memory: true, fetch: async () => { throw new Error("offline"); } });
+    await worker.run(envelope(relayAnnounce({ to: [PUBLIC] })));
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("only sends confirmed lifecycle changes and projects no private body", () => {
+    const activity = { type: "Update", object: note(), actor: AUTHOR };
+    expect(memoryProjection(activity, AUTHOR, "author")).toBeNull();
+    expect(memoryProjection(activity, AUTHOR, "confirmed")?.kind).toBe("Update");
+    expect(memoryProjection({ ...activity, object: note({ to: [AUTHOR], cc: [] }) }, AUTHOR, "confirmed")).toBeNull();
+    const deletion = { type: "Delete", object: NOTE_URL, actor: AUTHOR };
+    expect(memoryProjection(deletion, AUTHOR, "author")).toBeNull();
+    expect(memoryProjection(deletion, AUTHOR, "confirmed")).toEqual({
+      schema: "memory.ap.v1", kind: "Delete", actor: AUTHOR, subject: NOTE_URL,
+    });
   });
 });

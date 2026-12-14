@@ -15,6 +15,7 @@
  */
 
 import { request } from "undici";
+import { memoryProjection, postMemoryProjection } from "./memory-projection.js";
 import { createHash, randomUUID } from "node:crypto";
 import { verifyLegacyHttpSignature } from "./legacy-http-signature-verifier.js";
 import { fetchRemoteActivityPubDocument } from "../federation/fep8fcf/RemoteKeyDocumentFetcher.js";
@@ -1692,25 +1693,9 @@ export class InboundWorker {
             path: envelope.path,
             activityType,
           });
-          if (this.config.apRemoteWebhookUrl && !relaySuppressed && (isPublic || relayHydrated) && runProviderEffects) {
-            try {
-              await request(this.config.apRemoteWebhookUrl, {
-                method: "POST",
-                headers: {
-                  "content-type": "application/json",
-                  "x-bridge-secret": this.config.apRemoteWebhookSecret ?? "",
-                  "x-source-relay": verifiedActorUri,
-                },
-                body: JSON.stringify(relayHydrated?.activity ?? activity),
-                bodyTimeout: 5000,
-                headersTimeout: 5000,
-              });
-            } catch (err: any) {
-              logger.warn("Failed to forward relay activity to memory AP webhook", {
-                envelopeId: envelope.envelopeId,
-                error: err.message,
-              });
-            }
+          if (runProviderEffects && !relaySuppressed && (isPublic || relayHydrated)) {
+            await this.projectToMemory(relayHydrated?.activity ?? activity, verifiedActorUri,
+              relayHydrated ? "relay" : originReconciled ? "confirmed" : "author");
           }
           return;
         }
@@ -1812,6 +1797,11 @@ export class InboundWorker {
               envelopeId: envelope.envelopeId,
               error: err.message,
             });
+          }
+
+          if (relayHydrated || originReconciled) {
+            await this.projectToMemory(relayHydrated?.activity ?? activity, verifiedActorUri,
+              relayHydrated ? "relay" : "confirmed");
           }
 
           // Step 6.1: Tombstone lifecycle activities that remove content.
@@ -2250,6 +2240,7 @@ export class InboundWorker {
     }
 
     if (hydrated) {
+      await this.projectToMemory(hydrated.activity, relayActorUri, "relay");
       try {
         await this.redpanda.publishToStream2({
           activity: hydrated.activity,
@@ -2292,11 +2283,33 @@ export class InboundWorker {
     }
   }
 
+  private async projectToMemory(
+    activity: Record<string, unknown>, actor: string, source: "relay" | "author" | "confirmed",
+  ): Promise<void> {
+    const { apRemoteWebhookUrl: url, apRemoteWebhookSecret: secret } = this.config;
+    if (!url || !secret) return;
+    try {
+      if (source === "author") {
+        if (activity["type"] === "Announce" && this.isSubscribedRelayActor(actor)) return;
+        if (activity["type"] === "Delete" || activity["type"] === "Update") {
+          const confirmed = await this.confirmOriginReconciliation(activity);
+          if (!confirmed.ok || confirmed.authorUri !== actor) return;
+          activity = confirmed.activity;
+          source = "confirmed";
+        }
+      }
+      const result = memoryProjection(activity, actor, source);
+      if (result) await postMemoryProjection(url, secret, result, actor);
+    } catch {
+      logger.warn("Memory projection delivery failed", { source });
+    }
+  }
+
   /**
    * Confirms an origin reconciliation Update/Delete by reading the post from
    * its own server again: an Update stands as the post now served there (by
    * its verified author); a Delete stands when the origin serves a Tombstone
-   * or says 404/410, and the deleting actor is on the post's own host. The
+   * or says 410, and the deleting actor is on the post's own host. The
    * envelope's copy of the post is never used.
    */
   private async confirmOriginReconciliation(activity: any): Promise<
@@ -2353,7 +2366,21 @@ export class InboundWorker {
 
     if (!fetched.ok) return { ok: false, reason: `fetch-${fetched.reason}` };
     const verdict = verifyOriginPost(objectId, fetched.body);
-    if (!verdict.ok) return { ok: false, reason: verdict.reason };
+    if (!verdict.ok) {
+      // A verified origin may have withdrawn public visibility. Never send
+      // the new audience, contents, or a private object to a public stream.
+      if (verdict.reason === "not-public" && this.config.apRemoteWebhookUrl && this.config.apRemoteWebhookSecret) {
+        const doc = fetched.body as Record<string, unknown>;
+        const author = refOfValue(Array.isArray(doc["attributedTo"]) ? doc["attributedTo"][0] : doc["attributedTo"]);
+        if (author && author === refOfValue(activity.actor) && new URL(author).origin === new URL(objectId).origin) {
+          await postMemoryProjection(this.config.apRemoteWebhookUrl, this.config.apRemoteWebhookSecret,
+            { schema: "memory.ap.v1", kind: "Withdraw", actor: author, subject: objectId,
+              ...(typeof doc["updated"] === "string" ? { updated: doc["updated"] } : {}) }, author)
+            .catch(() => logger.warn("Memory withdrawal delivery failed"));
+        }
+      }
+      return { ok: false, reason: verdict.reason };
+    }
     const post = verdict.post;
     return {
       ok: true,
