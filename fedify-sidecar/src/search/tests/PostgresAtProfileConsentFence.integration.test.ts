@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, it } from 'vitest';
-import pg from 'pg';
+import pg, { type Pool } from 'pg';
 import { randomUUID } from 'node:crypto';
 import { PostgresAtProfileConsentFence, passesAtProfileConsentFence } from '../service/PostgresAtProfileConsentFence.js';
 const enabled=process.env['PAPEL_CONSENT_PG_PROOF']==='confirmed';
@@ -17,6 +17,10 @@ describe('AT profile consent predicate',()=>{
     expect(passesAtProfileConsentFence(state,'invalid')).toBe(false);
     expect(passesAtProfileConsentFence({...state,purge_pending:true},c)).toBe(false);
     expect(passesAtProfileConsentFence({...state,decision:'conflict'},c)).toBe(false);
+    expect(passesAtProfileConsentFence({...state,revision:'invalid'},c)).toBe(false);
+    expect(passesAtProfileConsentFence({...state,blocked_through:d},c)).toBe(false);
+    expect(passesAtProfileConsentFence({...state,generation:'9223372036854775808'},c)).toBe(false);
+    expect(passesAtProfileConsentFence({...state,did:'not a did'},c)).toBe(false);
   });
 });
 describe.skipIf(!enabled || restarting)('restricted durable profile consent store',()=>{
@@ -136,5 +140,31 @@ describe.skipIf(!enabled || !restarting)('durable profile consent after database
       const page=await store.listPending(null,100);
       expect(page.some(row=>row.did===marker && row.purge_pending===true)).toBe(true);
     }finally{await pool.end();}
+  });
+});
+
+
+describe('durable response contract',()=>{
+  const state={did:marker,revision:b,decision:'allow' as const,blocked_through:a,purge_pending:false,generation:'2'};
+  const store=(rows:unknown[])=>new PostgresAtProfileConsentFence({query:async()=>({rows})} as unknown as Pool);
+  it('distinguishes an explicit missing identity from incomplete or mismatched evidence',async()=>{
+    expect(await store([{state:null}]).read(marker)).toBeNull();
+    await expect(store([]).read(marker)).rejects.toThrow('Incomplete profile consent read');
+    await expect(store([{state:{...state,did:'did:plc:other'}}]).read(marker)).rejects.toThrow('Invalid durable profile consent evidence');
+    await expect(store([{state:{...state,generation:2}}]).observe(marker,b,'allow')).rejects.toThrow('Invalid durable profile consent evidence');
+    await expect(store([{state:{...state,blocked_through:d}}]).read(marker)).rejects.toThrow('Invalid durable profile consent evidence');
+  });
+  it('requires complete batch states and exact receipt types',async()=>{
+    await expect(store([{did:marker,state:{...state,purge_pending:'false'}}]).readMany([marker])).rejects.toThrow('Invalid durable profile consent evidence');
+    expect(await store([{did:marker,state:null}]).readMany([marker])).toEqual(new Map([[marker,null]]));
+    await expect(store([{changed:'true'}]).acknowledgePurge(state)).rejects.toThrow('Incomplete profile withdrawal receipt');
+    await expect(store([]).acknowledgePurge(state)).rejects.toThrow('Incomplete profile withdrawal receipt');
+    expect(await store([{changed:false}]).acknowledgePurge(state)).toBe(false);
+  });
+  it('rejects inconsistent recovery responses before mutation',async()=>{
+    await expect(store([{state}]).listPending(null,1)).rejects.toThrow('Invalid withdrawal recovery response');
+    const pending={...state,purge_pending:true};
+    await expect(store([{state:pending},{state:pending}]).listPending(null,2)).rejects.toThrow('Invalid withdrawal recovery response');
+    await expect(store([{state:pending}]).listPending(marker,1)).rejects.toThrow('Invalid withdrawal recovery response');
   });
 });
