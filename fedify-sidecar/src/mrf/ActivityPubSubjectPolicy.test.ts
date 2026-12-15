@@ -135,7 +135,7 @@ describe("current AP subject policy on read candidates", () => {
   const actor = "https://remote.example/users/alice";
   async function fixture() {
     const store = new InMemoryMRFAdminStore();
-    await ensureDefaultModuleConfigs(store);
+    await ensureDefaultModuleConfigs(store, () => "2026-12-14T00:00:00.000Z");
     const config = (await store.getModuleConfig("activitypub-subject-policy"))!;
     const blocked = new Set<string>();
     const deps = { store, isDomainBlocked: async (host: string) => blocked.has(host) };
