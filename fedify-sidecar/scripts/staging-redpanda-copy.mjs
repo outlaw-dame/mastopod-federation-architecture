@@ -9,7 +9,8 @@ const { ensureRedpandaCompressionCodec } = await import(pathToFileURL(resolve("d
 const compression = ensureRedpandaCompressionCodec("zstd");
 const SRC = "redpanda.railway.internal:9092";
 const DST = "redpanda-modern.railway.internal:9092";
-const VERIFY_ONLY = process.env.MIGRATION_VERIFY_ONLY === "1";
+const POST_FENCE = process.env.MIGRATION_POST_FENCE === "1";
+const VERIFY_ONLY = POST_FENCE || process.env.MIGRATION_VERIFY_ONLY === "1";
 const MAX_RECORDS = 5000;
 const MAX_BYTES = 48 * 1024 * 1024;
 const id = "staging-migration-" + randomUUID();
@@ -95,11 +96,32 @@ async function readCommitted(a, groups, topics) {
   }
   return results.sort((a,b)=>a.group.localeCompare(b.group)||a.topic.localeCompare(b.topic));
 }
+async function verifyFence(topics) {
+  const res=await fetch("http://redpanda.railway.internal:9644/v1/cluster_config",{signal:AbortSignal.timeout(5000)});
+  check(res.ok,"legacy fence configuration unavailable");
+  const conf=await res.json();
+  check(conf.auto_create_topics_enabled===false && Array.isArray(conf.kafka_noproduce_topics) && topics.every(t=>conf.kafka_noproduce_topics.includes(t)),"legacy write fence missing");
+}
+function verifyDestinationPrefix(before, after) {
+  check(before.length===after.length,"destination partition inventory mismatch");
+  for(let i=0;i<before.length;i++){
+    const a=before[i], b=after[i];
+    check(a.topic===b.topic && a.partition===b.partition && b.high>=a.high,"destination missing source offset range");
+  }
+}
+function verifyCheckpointFloor(expected, actual, highs) {
+  for(const entry of expected) for(const p of entry.partitions){
+    const found=actual.find(x=>x.group===entry.group&&x.topic===entry.topic)?.partitions.find(x=>x.partition===p.partition);
+    const high=highs.find(x=>x.topic===entry.topic&&x.partition===p.partition)?.high;
+    check(found && /^\d+$/.test(found.offset) && BigInt(found.offset)>=BigInt(p.offset) && high!==undefined && BigInt(found.offset)<=BigInt(high),"destination checkpoint missing, regressed or beyond log");
+  }
+}
 async function main(){
   await sa.connect(); await ta.connect();
   try {
     const topics=await userTopics(sa);
     check(topics.length>0&&topics.length<=64,"unexpected source topic count");
+    if(POST_FENCE)await verifyFence(topics);
     const targetTopics=await userTopics(ta);
     check(VERIFY_ONLY?equal(topics,targetTopics):targetTopics.length===0,"destination topic inventory incompatible with requested mode");
     const before=await snapshot(sa,topics);
@@ -139,14 +161,18 @@ async function main(){
       }
     } finally { await producer.disconnect(); }
     }
-    check(equal(before,await snapshot(ta,topics)),"destination high watermark mismatch");
+    const destinationHighs=await snapshot(ta,topics);
+    if(POST_FENCE)verifyDestinationPrefix(before,destinationHighs);
+    else check(equal(before,destinationHighs),"destination high watermark mismatch");
     const newRecords=await capture(target,before,"destination");
     const sourceDigest=digest(oldRecords,before),targetDigest=digest(newRecords,before);
     check(sourceDigest===targetDigest,"record digest mismatch");
     check(equal(before,await snapshot(sa,topics))&&equal(topics,await userTopics(sa)),"source advanced during copy; do not cut over");
     check(equal(checkpoints,await readCommitted(sa,groups,topics)),"source checkpoints advanced; do not cut over");
     if(!VERIFY_ONLY)for(const entry of checkpoints)await ta.setOffsets({groupId:entry.group,topic:entry.topic,partitions:entry.partitions});
-    check(equal(checkpoints,await readCommitted(ta,groups,topics)),"destination committed offsets mismatch");
+    const destinationCheckpoints=await readCommitted(ta,groups,topics);
+    if(POST_FENCE)verifyCheckpointFloor(checkpoints,destinationCheckpoints,await snapshot(ta,topics));
+    else check(equal(checkpoints,destinationCheckpoints),"destination committed offsets mismatch");
     check(equal(before,await snapshot(sa,topics))&&equal(checkpoints,await readCommitted(sa,groups,topics)),"source changed after checkpoint copy; do not cut over");
     const actual=await ta.describeConfigs({resources:plans.map(p=>({type:2,name:p.topic,configNames:[...p.configEntries.map(c=>c.name),"write.caching"]}))});
     const metadata=await ta.fetchTopicMetadata({topics});
@@ -166,7 +192,8 @@ async function main(){
       }
       check(["disabled","false"].includes(observed.get("write.caching")),"destination topic write cache not disabled: "+plan.topic);
     }
-    console.log("MIGRATION_VERIFIED "+JSON.stringify({verifyOnly:VERIFY_ONLY,topics:topics.length,partitions:before.length,records:count(before),groups:groups.length,committedPartitions:checkpoints.reduce((n,c)=>n+c.partitions.length,0),sourceDigest,targetDigest,watermarks:before,checkpoints}));
+    if(POST_FENCE){await verifyFence(topics); check(equal(before,await snapshot(sa,topics))&&equal(checkpoints,await readCommitted(sa,groups,topics)),"fenced source changed");}
+    console.log("MIGRATION_VERIFIED "+JSON.stringify({postFence:POST_FENCE,destinationRecords:count(destinationHighs),verifyOnly:VERIFY_ONLY,topics:topics.length,partitions:before.length,records:count(before),groups:groups.length,committedPartitions:checkpoints.reduce((n,c)=>n+c.partitions.length,0),sourceDigest,targetDigest,watermarks:before,checkpoints}));
   } finally { await Promise.allSettled([sa.disconnect(),ta.disconnect()]); }
 }
 try { await main(); } catch(e) { console.error("MIGRATION_FAILED "+e.message); process.exitCode=1; }
