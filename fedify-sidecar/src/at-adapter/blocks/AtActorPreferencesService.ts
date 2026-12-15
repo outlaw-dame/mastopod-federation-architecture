@@ -98,6 +98,8 @@ export interface AtActorPreferencesServiceDeps {
   notifier?: AtBlockChangeNotifier;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
   now?: () => Date;
+  /** Defaults only for a previously uninitialized account preference record. */
+  defaultLabelers?: readonly string[];
 }
 
 function errorMessage(error: unknown): string {
@@ -167,15 +169,21 @@ export function labelerDidsOf(preferences: AtPreferences): string[] {
 
 export class AtActorPreferencesService {
   private readonly now: () => Date;
+  private readonly defaultLabelers: readonly string[];
 
   public constructor(private readonly deps: AtActorPreferencesServiceDeps) {
     this.now = deps.now ?? (() => new Date());
+    const defaults = deps.defaultLabelers ?? [];
+    if (defaults.length > MAX_LABELERS || defaults.some(did => !isValidDid(did)) || new Set(defaults).size !== defaults.length) {
+      throw Error("Invalid default labeler set");
+    }
+    this.defaultLabelers = [...defaults];
   }
 
   /** app.bsky.actor.getPreferences for the caller (an account hosted here). */
   async getPreferences(caller: AtPreferencesCaller): Promise<{ preferences: AtPreferences }> {
     const binding = await this.requireCaller(caller);
-    const stored = (await this.deps.store.get(binding.atprotoDid)) ?? [];
+    const stored = await this.readEffectivePreferences(binding.atprotoDid);
     return { preferences: stored.filter((pref) => visibleTo(caller.scope, pref)) };
   }
 
@@ -196,7 +204,7 @@ export class AtActorPreferencesService {
   /** Internal (ActivityPods): the full preferences of an account. */
   async getForAccount(canonicalAccountId: string): Promise<{ did: string; preferences: AtPreferences; labelers: string[] }> {
     const binding = await this.requireHostedAccount(canonicalAccountId);
-    const preferences = (await this.deps.store.get(binding.atprotoDid)) ?? [];
+    const preferences = await this.readEffectivePreferences(binding.atprotoDid);
     return { did: binding.atprotoDid, preferences, labelers: labelerDidsOf(preferences) };
   }
 
@@ -210,17 +218,26 @@ export class AtActorPreferencesService {
       throw new AtPreferencesError(400, 'InvalidRequest', `labelers must be an array of at most ${MAX_LABELERS} DIDs`);
     }
     const labelers = [...new Set(dids as string[])];
-    const current = (await this.deps.store.get(binding.atprotoDid)) ?? [];
+    const current = await this.readEffectivePreferences(binding.atprotoDid);
     const before = labelerDidsOf(current);
     const changed = before.length !== labelers.length || before.some((did) => !labelers.includes(did));
     if (changed) {
       const others = current.filter((pref) => prefType(pref) !== LABELERS_PREF);
-      const next = labelers.length > 0
-        ? [...others, { $type: LABELERS_PREF, labelers: labelers.map((did) => ({ did })) }]
-        : others;
+      // Persist an explicit empty selection rather than silently reapplying defaults.
+      const next = [...others, { $type: LABELERS_PREF, labelers: labelers.map((did) => ({ did })) }];
       await this.deps.store.put(binding.atprotoDid, next);
     }
     return { did: binding.atprotoDid, labelers, changed };
+  }
+
+  private async readEffectivePreferences(did: string): Promise<AtPreferences> {
+    const stored = await this.deps.store.get(did);
+    // A stored empty list or an existing preference record without a labeler
+    // field may represent an opt-out in older clients. Do not migrate it.
+    if (stored !== null) return stored;
+    return this.defaultLabelers.length
+      ? [{ $type: LABELERS_PREF, labelers: this.defaultLabelers.map(did => ({ did })) }]
+      : [];
   }
 
   private async announce(binding: IdentityBinding & { atprotoDid: string }): Promise<void> {

@@ -85,3 +85,40 @@ Policy changes must invalidate previously returned candidates without exposing
 restricted replacement payloads. Native AT signed source bytes remain
 unchanged; do not translate an AP MRF rule into an AT label or vice versa
 without an explicit authorized protocol-specific decision.
+
+## Operator default configuration — community safety profile
+
+Default external sources (not our signing DID):
+- Bluesky Moderation `did:plc:ar7c4by46qjdydhdevvrndac` (official API directory:
+  https://github.com/bluesky-social/bsky-docs/blob/main/docs/advanced-guides/api-directory.mdx).
+- Blacksky Moderation `did:plc:d2mkddsbmnrgr3domzg5qexf`, @moderation.blacksky.app
+  (https://docs.blacksky.community/frequently-asked-questions; service directory:
+  https://bluesky.bot/en-us/tools/label-inspector/labelers/did:plc:d2mkddsbmnrgr3domzg5qexf).
+
+Configure `AT_DEFAULT_LABELER_DIDS` as those two comma-separated DIDs (unset
+also uses both; explicit `none` disables the defaults). Preserve all
+existing stored preference records, including legacy empty preferences and
+explicit opt-outs. The preference read path is not proof of subscription,
+external label freshness, signature authority, or viewer enforcement.
+
+For a new MRF store, set `ENABLE_MRF_POLICY_RUNTIME=true`,
+`MRF_ADMIN_STORE=redis`, `MRF_BOOTSTRAP_PROFILE=community-safety-v1`.
+This initializes the existing policy store independently of the admin API;
+no new credentials or public routes are required. Existing operator configs
+are never overwritten. It seeds AP-only, review-only keyword signals for
+harassment, anti-Black rhetoric, misogynoir, threats, doxxing, sexual abuse,
+ableism, fatphobia, fraud, impersonation and synthetic media. Literal hits
+are not violations (e.g. news, counterspeech and reclaimed language), so
+no hard action is applied. The standard subject and domain policies retain
+their existing enforcement. Media classification and trusted evidence
+mapping, verified external label ingestion and viewer decision integration
+are separate gates. No protected-identity inference or copying private
+external blocklists. No new local public labeler publication is enabled.
+
+Bluesky community guidelines: https://bsky.social/about/support/community-guidelines
+Protocol label signing and lifecycle: https://atproto.com/specs/label
+
+Stage exact qualified image plus these variables; prove startup log, Redis
+configuration persistence, no public admin or unqualified publishing routes,
+native default preference selection and subsequent end-to-end evidence.
+Do not deploy an older pinned image expecting these new flags to work.
