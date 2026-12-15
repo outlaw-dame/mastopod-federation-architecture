@@ -146,14 +146,15 @@ export class RedisOutboxIntentDelayScheduler implements OutboxIntentDelaySchedul
     try {
       const script = `
         -- Bounded admission: promote only while the ready stream has room.
+        local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, tonumber(ARGV[2]))
+        if #ids == 0 then return 0 end
         local room = tonumber(ARGV[3]) - redis.call('XLEN', KEYS[3])
         if room <= 0 then return 0 end
-        local limit = tonumber(ARGV[2])
-        if room < limit then limit = room end
-        local dlqRoom = tonumber(ARGV[4]) - redis.call('XLEN', KEYS[4])
-        local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, limit)
+        local limit = math.min(room, #ids)
+        local dlqRoom = nil
         local promoted = 0
-        for _, id in ipairs(ids) do
+        for i = 1, limit do
+          local id = ids[i]
           local payload = redis.call('HGET', KEYS[2], id)
           local valid = false
           local intent = nil
@@ -189,7 +190,12 @@ export class RedisOutboxIntentDelayScheduler implements OutboxIntentDelaySchedul
               'bridgeHints', bridgeHints
             )
             promoted = promoted + 1
-          elseif dlqRoom > 0 then
+          else
+            -- Healthy promotions never need to inspect the DLQ.
+            if dlqRoom == nil then
+              dlqRoom = tonumber(ARGV[4]) - redis.call('XLEN', KEYS[4])
+            end
+            if dlqRoom > 0 then
             local reason = payload and 'Corrupt delayed outbox-intent payload' or 'Orphaned delayed outbox-intent schedule entry'
             local diagnostic = cjson.encode({
               intentId = id,
@@ -205,10 +211,11 @@ export class RedisOutboxIntentDelayScheduler implements OutboxIntentDelaySchedul
               'data', diagnostic
             )
             dlqRoom = dlqRoom - 1
-          else
-            -- Full DLQ: keep the bad entry in the delayed store for review
-            -- instead of trimming older dead letters.
-            valid = nil
+            else
+              -- Full DLQ: keep the bad entry in the delayed store for review
+              -- instead of trimming older dead letters.
+              valid = nil
+            end
           end
           if valid ~= nil then
             redis.call('ZREM', KEYS[1], id)
