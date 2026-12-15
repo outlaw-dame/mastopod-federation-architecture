@@ -4,7 +4,7 @@ import { runSmokeHarness } from './lib/smokeHarness';
 import { closeFixtureServer, createStaticFixtureServer } from './lib/staticFixtureServer';
 
 const pngBytes = Buffer.from(
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAASsJTYQAAAAASUVORK5CYII=',
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==',
   'base64'
 );
 
