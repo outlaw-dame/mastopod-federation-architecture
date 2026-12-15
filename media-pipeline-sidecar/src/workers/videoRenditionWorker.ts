@@ -62,11 +62,12 @@ runSecureWorker({
       const visibility = normalizeVisibility(message.visibility);
       const persistedRenditions = await persistVideoRenditions(message.sha256, renditions, visibility);
 
-      const existingSignals = parseSafetySignals(message.signals);
+      const existingSignals = visibility === 'public' ? parseSafetySignals(message.signals) : [];
       const previewBuffer = renditions.previewPath ? await readFile(renditions.previewPath) : undefined;
       const canonicalUrl = message.canonicalUrl || buildMediaObjectUrl(originalObjectKey);
       const contentSignals = await runSafetyAdapters(safetyAdapters, {
-        // Only public URLs are shown to third-party safety services.
+        visibility,
+        // Only public URLs and bytes are shown to third-party safety services.
         url: visibility === 'public' ? canonicalUrl : undefined,
         buffer: previewBuffer,
         mimeType: previewBuffer ? 'image/webp' : message.mimeType

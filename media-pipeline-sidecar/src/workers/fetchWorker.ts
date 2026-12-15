@@ -65,7 +65,7 @@ runSecureWorker({
 
       if (!download || !validatedMedia) {
         const safeUrl = await assertSafeRemoteUrl(message.sourceUrl);
-        const urlSignals = await runSafetyAdapters(safetyAdapters, { url: safeUrl.toString() });
+        const urlSignals = await runSafetyAdapters(safetyAdapters, { visibility: normalizeVisibility(message.visibility), url: safeUrl.toString() });
         const res = await retryAsync(async () => {
           const response = await fetchWithValidatedRedirects(safeUrl, {
             timeoutMs: config.requestTimeoutMs,

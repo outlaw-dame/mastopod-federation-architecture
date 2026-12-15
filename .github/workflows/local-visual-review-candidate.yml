@@ -1,0 +1,45 @@
+name: Local visual review candidate
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - 'media-pipeline-sidecar/src/processing/localVisualReview.ts'
+      - 'media-pipeline-sidecar/scripts/qualifyLocalVisualReview.ts'
+      - 'media-pipeline-sidecar/package*.json'
+      - '.github/workflows/local-visual-review-candidate.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Resolve isolated candidate dependency tree
+        working-directory: media-pipeline-sidecar
+        run: |
+          set -euo pipefail
+          cp package-lock.json "$RUNNER_TEMP/prior-lock.json"
+          npm install --package-lock-only --ignore-scripts --save-exact onnxruntime-web@1.31.1 pdq-wasm@0.1.0
+          node -e 'const fs=require("node:fs");const a=JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP+"/prior-lock.json"));const b=require("./package-lock.json");const changed=Object.fromEntries(Object.entries(b.packages).filter(([k,v])=>JSON.stringify(v)!==JSON.stringify(a.packages[k])));console.log("CANDIDATE_LOCK_DELTA="+JSON.stringify({changed,removed:Object.keys(a.packages).filter(k=>!(k in b.packages))}));'
+          npm ci --ignore-scripts
+      - name: Verify pinned model bytes
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 2 --max-time 90 --proto '=https' --proto-redir '=https' -o "$RUNNER_TEMP/visual-review.onnx" 'https://huggingface.co/OwenElliott/image-safety-classifier-xs/resolve/606ad3dfd6a023215e3ab0797040437cc365977b/onnx/image-safety-classifier-xs.onnx'
+          printf '%s  %s\n' '8c28c49d9075f3ad15ebdc2961f02d5b3f99be944815b848b49c9f0e6f3fb689' "$RUNNER_TEMP/visual-review.onnx" | sha256sum --check
+      - name: Real CPU inference and sampled video smoke
+        working-directory: media-pipeline-sidecar
+        run: |
+          set -euo pipefail
+          export FFMPEG_PATH="$(command -v ffmpeg)" FFPROBE_PATH="$(command -v ffprobe)"
+          export MEDIA_LOCAL_VISUAL_REVIEW_MODEL_PATH="$RUNNER_TEMP/visual-review.onnx"
+          npm run typecheck
+          node --import tsx --test tests/localVisualReview.test.ts
+          node --import tsx scripts/qualifyLocalVisualReview.ts

@@ -1,0 +1,45 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { rgbToTensorValues, parseVisualScores, videoSampleSeconds, summarizeVisualReview, reviewPublicImage } from '../src/processing/localVisualReview';
+import { runSafetyAdapters, serializeSafetySignals, parseSafetySignals } from '../src/adapters/safetySignals';
+
+test('private and unspecified visibility cannot call external safety adapters', async () => {
+  let calls = 0;
+  const adapter = { name: 'test', async execute() { calls++; return null; } };
+  assert.deepEqual(await runSafetyAdapters([adapter], { visibility: 'private', url: 'https://example.test/private', buffer: Buffer.from('secret') }), []);
+  assert.deepEqual(await runSafetyAdapters([adapter], { buffer: Buffer.from('secret') }), []);
+  assert.equal(calls, 0);
+  await runSafetyAdapters([adapter], { visibility: 'public', url: 'https://example.test/public' });
+  assert.equal(calls, 1);
+});
+test('RGB preprocessing, bounded samples and probability validation', () => {
+  const rgb = Buffer.alloc(224 * 224 * 3);
+  rgb[0] = 17; rgb[1] = 91; rgb[2] = 221;
+  const tensor = rgbToTensorValues(rgb);
+  assert.equal(tensor[0], 17); assert.equal(tensor[224 * 224], 91); assert.equal(tensor[2 * 224 * 224], 221);
+  assert.throws(() => rgbToTensorValues(Buffer.alloc(1)));
+  assert.deepEqual(parseVisualScores([.1, .2, .7]), { nsfl: .1, nsfw: .2, sfw: .7 });
+  assert.throws(() => parseVisualScores([0, 0, 0]));
+  assert.throws(() => parseVisualScores([NaN, 0, 1]));
+  assert.equal(videoSampleSeconds(100).length, 8);
+  assert.ok(videoSampleSeconds(100).every(x => x > 0 && x < 100));
+  assert.throws(() => videoSampleSeconds(Infinity));
+});
+test('incomplete visual coverage is unavailable, candidate hashes retain provenance', () => {
+  const frame = { at: 1, scores: { nsfl: .02, nsfw: .93, sfw: .05 }, fingerprint: { hash: 'a'.repeat(64), quality: 88 } };
+  assert.deepEqual(summarizeVisualReview([frame], 2)[0].labels, ['review-unavailable']);
+  const review = summarizeVisualReview([frame], 1);
+  assert.deepEqual(review[0].labels, ['review-nsfw']);
+  assert.equal(review[1].source, 'local-pdq-candidate-v1');
+  assert.deepEqual(parseSafetySignals(serializeSafetySignals(review)), review);
+});
+test('private images never enter the experimental model even when a path is configured', async () => {
+  const old = process.env.MEDIA_LOCAL_VISUAL_REVIEW_MODEL_PATH;
+  try {
+    process.env.MEDIA_LOCAL_VISUAL_REVIEW_MODEL_PATH = '/invalid';
+    assert.deepEqual(await reviewPublicImage(Buffer.from('private'), 'private'), []);
+  } finally {
+    if (old === undefined) delete process.env.MEDIA_LOCAL_VISUAL_REVIEW_MODEL_PATH;
+    else process.env.MEDIA_LOCAL_VISUAL_REVIEW_MODEL_PATH = old;
+  }
+});

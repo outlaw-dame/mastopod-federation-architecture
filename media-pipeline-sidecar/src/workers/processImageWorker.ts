@@ -2,6 +2,7 @@ import path from 'node:path';
 import { safetyAdapters } from '../adapters';
 import { parseSafetySignals, runSafetyAdapters, serializeSafetySignals } from '../adapters/safetySignals';
 import { config } from '../config/config';
+import { reviewPublicImage } from '../processing/localVisualReview';
 import { MediaStreams } from '../contracts/MediaStreams';
 import { logger } from '../logger';
 import { processImage, processImageFile, sha256, type ImageProcessingOptions } from '../processing/image';
@@ -55,13 +56,15 @@ runSecureWorker({
       await refuseTakenDownContent(fileHash);
       // Same bytes may be under removal as unviewed remote media: wait it out.
       if (!isRemoteOwner(message.ownerId)) await pinAssetForWriteBestEffort(redis as unknown as AssetGcStore, fileHash);
-      const existingSignals = parseSafetySignals(message.signals);
+      const existingSignals = visibility === 'public' ? parseSafetySignals(message.signals) : [];
+      const localSignals = await reviewPublicImage(processed.buffer, visibility);
 
       if (!shouldUploadDerivatives(visibility)) {
         // No private store: private media never leaves the pod. The pipeline
         // still extracts metadata and safety signals; the pod keeps serving
         // the original behind its own access check.
         const contentSignals = await runSafetyAdapters(safetyAdapters, {
+          visibility,
           buffer: processed.buffer,
           mimeType: 'image/webp'
         });
@@ -73,7 +76,7 @@ runSecureWorker({
           width: processed.width,
           height: processed.height,
           blurhash: processed.blurhash,
-          signals: [...existingSignals, ...contentSignals]
+          signals: [...localSignals, ...existingSignals, ...contentSignals]
         }));
         return;
       }
@@ -113,7 +116,8 @@ runSecureWorker({
 
       const canonicalUrl = buildMediaObjectUrl(original.key);
       const contentSignals = await runSafetyAdapters(safetyAdapters, {
-        // Only public URLs are shown to third-party safety services.
+        visibility,
+        // Only public URLs and bytes are shown to third-party safety services.
         url: visibility === 'public' ? canonicalUrl : undefined,
         buffer: processed.buffer,
         mimeType: 'image/webp'
@@ -134,7 +138,7 @@ runSecureWorker({
         width: processed.width,
         height: processed.height,
         blurhash: processed.blurhash,
-        signals: [...existingSignals, ...contentSignals]
+        signals: [...localSignals, ...existingSignals, ...contentSignals]
       }));
     } finally {
       if (transientKey) {
