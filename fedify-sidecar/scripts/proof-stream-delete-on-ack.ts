@@ -204,6 +204,25 @@ try {
   // distinct consumer IDs, disjoint fixture keys; no production data, network
   // federation, global cache flush, or artificial processing sleep.
   if (process.env["CI"] === "true" && redisUrl === "redis://127.0.0.1:6379") {
+  // This proof also runs on revisions before the lifecycle fence in #375.
+  // A timed-out iterator may retry forever on a closed socket. Bound every
+  // new cleanup wait, and fail the disposable CI process rather than wait
+  // behind an unresolved next() or report a successful drain.
+  async function cleanupWithin(label: string, work: Promise<unknown>[]): Promise<void> {
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const results = await Promise.race([
+        Promise.allSettled(work),
+        new Promise<never>((_, reject) => {
+          deadline = setTimeout(() => reject(new Error(label + " cleanup deadline exceeded")), 3_000);
+        }),
+      ]);
+      const failed = results.find(result => result.status === "rejected");
+      if (failed?.status === "rejected") throw failed.reason;
+    } finally {
+      if (deadline) clearTimeout(deadline);
+    }
+  }
   const count = 180;
   const percentile = (values: number[], p: number) =>
     [...values].sort((a, b) => a - b)[Math.ceil(values.length * p) - 1] ?? 0;
@@ -291,8 +310,9 @@ try {
       };
     } finally {
       if (timer) clearTimeout(timer);
-      await Promise.allSettled(all.map(worker => worker.disconnect()));
-      await Promise.allSettled(tasks);
+      // Start disconnects and observe the tasks in the same bounded wait.
+      // An old generator can remain pending even after the socket is closed.
+      await cleanupWithin("replica drain", [...all.map(worker => worker.disconnect()), ...tasks]);
     }
   }
   const replicaSamples = [];
@@ -336,14 +356,16 @@ try {
       await replacement.ack("inbound", recovered.value.messageId);
     } finally {
       if (recoveryTimer) clearTimeout(recoveryTimer);
-      await replacement.disconnect();
-      await after.return?.();
+      await cleanupWithin("replacement consumer", [
+        replacement.disconnect(),
+        after.return?.() ?? Promise.resolve(),
+      ]);
     }
     assert(await admin.xLen(recoveryKey) === 0, "recovered entry not deleted on ack");
     assert(Number((await admin.xPending(recoveryKey, group)).pending) === 0, "recovered entry left pending");
     evidence["replicaRecovery"] = { sameMessageId: true, pendingPreserved: true, acknowledgedAndDeleted: true };
   } finally {
-    await Promise.allSettled([departed.disconnect(), replacement.disconnect()]);
+    await cleanupWithin("recovery clients", [departed.disconnect(), replacement.disconnect()]);
   }
 
   }
