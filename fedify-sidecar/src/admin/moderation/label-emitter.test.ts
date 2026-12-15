@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { generateKeyPairSync } from "node:crypto";
 import { decodeFirst } from "cborg";
-import { encodeVerifiedLabelFrame } from "./label-stream-frame.js";
+import { decodeVerifiedExternalLabelFrame, encodeVerifiedLabelFrame, MAX_EXTERNAL_LABEL_FRAME_BYTES, MAX_EXTERNAL_LABELS_PER_FRAME } from "./label-stream-frame.js";
 import { proveVerifiedLabelBackfill } from "./label-negation-backfill.js";
 import { Secp256k1Keypair, verifySignature } from "@atproto/crypto";
 import * as dagCbor from "@ipld/dag-cbor";
@@ -121,5 +121,41 @@ describe("bounded verified label history proof",()=>{
       return {...p,events:p.events.map(e=>e.seq===3?{...e,seq:4}:e)};
     },authority)).rejects.toThrow("Noncontiguous");
     expect(await proveVerifiedLabelBackfill(async()=>({head:0,cursor:0,events:[]}),authority)).toEqual({head:0,events:[]});
+  });
+});
+
+describe("external subscription frame admission", () => {
+  it("verifies every label before admitting the remote sequence", async () => {
+    const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "secp256k1" });
+    const emitter = createAtLabelEmitter(new InMemoryModerationBridgeStore(), {
+      labelerDid, signingKeyHex: Buffer.from(privateKey.export({ format: "jwk" }).d!, "base64url").toString("hex"), now });
+    const positive = await emitter.emit({ uri, val: "spam" });
+    const negative = await emitter.negate(uri, "spam");
+    const authority = { did: labelerDid, key: publicKey };
+    const header = { op: 1, t: "#labels" };
+    const frame = (body: unknown, h: unknown = header) =>
+      Buffer.concat([dagCbor.encode(h), dagCbor.encode(body)]);
+    expect(decodeVerifiedExternalLabelFrame(encodeVerifiedLabelFrame(7, positive, authority), authority))
+      .toEqual({ seq: 7, labels: [positive] });
+    expect(decodeVerifiedExternalLabelFrame(frame({ seq: 19, labels: [positive, negative] }), authority))
+      .toEqual({ seq: 19, labels: [positive, negative] });
+    for (const body of [
+      { seq: 19, labels: [positive, { ...negative, val: "changed" }] },
+      { seq: 19, labels: [{ ...positive, src: "did:plc:other" }] },
+      { seq: 19, labels: [{ ...positive, sig: Buffer.from(positive.sig as Uint8Array).toString("base64") }] },
+      { seq: 19, labels: [{ ...positive, extra: true }] },
+      { seq: 19, labels: [positive], extra: true },
+      { seq: 0, labels: [positive] },
+      { seq: Number.MAX_SAFE_INTEGER + 1, labels: [positive] },
+      { seq: 19, labels: [] },
+      { seq: 19, labels: Array.from({length: MAX_EXTERNAL_LABELS_PER_FRAME + 1}, () => positive) },
+    ]) expect(() => decodeVerifiedExternalLabelFrame(frame(body), authority)).toThrow();
+    expect(() => decodeVerifiedExternalLabelFrame(frame({ name: "OutdatedCursor" }, { op: 1, t: "#info" }), authority)).toThrow();
+    expect(() => decodeVerifiedExternalLabelFrame(frame({ error: "FutureCursor" }, { op: -1 }), authority)).toThrow();
+    expect(() => decodeVerifiedExternalLabelFrame(Buffer.concat([frame({ seq: 19, labels: [positive] }), Buffer.from([0])]), authority)).toThrow();
+    expect(() => decodeVerifiedExternalLabelFrame(new Uint8Array(MAX_EXTERNAL_LABEL_FRAME_BYTES + 1), authority)).toThrow();
+    expect(() => decodeVerifiedExternalLabelFrame(frame({ seq: 19, labels: [positive] }), {
+      ...authority, key: generateKeyPairSync("ec", { namedCurve: "secp256k1" }).publicKey,
+    })).toThrow();
   });
 });
