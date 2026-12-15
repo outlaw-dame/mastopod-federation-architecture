@@ -1,4 +1,5 @@
 import { createVerify, type KeyObject } from "node:crypto";
+import { decodeFirst } from "cborg";
 import * as dagCbor from "@ipld/dag-cbor";
 import { CID } from "multiformats/cid";
 import { K256_ORDER, decodeCompactLabelSignature, toCanonicalLabelObject } from "./label-signature.js";
@@ -49,4 +50,50 @@ export function encodeVerifiedLabelFrame(seq:number,label:AtLabel,authority:{did
   const header=dagCbor.encode({op:1,t:"#labels"});
   const body=dagCbor.encode({seq,labels:[{...payload,sig:signature}]});
   return Buffer.concat([header,body]);
+}
+
+export const MAX_EXTERNAL_LABEL_FRAME_BYTES = 256 * 1024;
+export const MAX_EXTERNAL_LABELS_PER_FRAME = 128;
+const LABEL_FIELDS = new Set(["ver","src","uri","cid","val","neg","cts","exp","sig"]);
+const DECODE_OPTIONS = { strict: true, allowUndefined: false, allowIndefinite: false,
+  allowNaN: false, allowInfinity: false, allowBigInt: false, rejectDuplicateMapKeys: true };
+function exactMap(value: unknown, keys: ReadonlySet<string>): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value) || value instanceof Uint8Array ||
+      (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)) {
+    throw Error("Invalid label frame map");
+  }
+  const row = value as Record<string, unknown>;
+  if (Object.keys(row).some(key => !keys.has(key))) throw Error("Unexpected label frame field");
+  return row;
+}
+
+/** Admit an entire external subscription batch or none of it. The source
+ * authority must have been authenticated independently. Sequence is a remote
+ * cursor, NOT signed by individual labels and NOT proof of gap-free history.
+ * Control/error frames require an explicit recovery path, never a cursor write.
+ */
+export function decodeVerifiedExternalLabelFrame(
+  bytes: Uint8Array, authority: { did: string; key: KeyObject },
+): { seq: number; labels: AtLabel[] } {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 ||
+      bytes.byteLength > MAX_EXTERNAL_LABEL_FRAME_BYTES) throw Error("External label frame byte bound");
+  const [rawHeader, rest] = decodeFirst(bytes, DECODE_OPTIONS);
+  const header = exactMap(rawHeader, new Set(["op", "t"]));
+  if (header["op"] !== 1 || header["t"] !== "#labels" || !rest.byteLength)
+    throw Error("External label frame is not a labels message");
+  const [rawBody, trailing] = decodeFirst(rest, DECODE_OPTIONS);
+  const body = exactMap(rawBody, new Set(["seq","labels"]));
+  const seq = body["seq"], rows = body["labels"];
+  if (trailing.byteLength || typeof seq !== "number" || !Number.isSafeInteger(seq) || seq <= 0 ||
+      !Array.isArray(rows) || rows.length === 0 || rows.length > MAX_EXTERNAL_LABELS_PER_FRAME)
+    throw Error("Invalid external label frame batch");
+  const labels = rows.map(value => {
+    const row = exactMap(value, LABEL_FIELDS);
+    if (!(row["sig"] instanceof Uint8Array)) throw Error("External label signature must be bytes");
+    // The shared verifier checks every signed field and exact source DID.
+    // Reconstruct from the verified canonical payload; retain no untrusted extras.
+    const { payload, signature } = verifySignedLabel(row as unknown as AtLabel, authority);
+    return { ...payload, sig: signature } as unknown as AtLabel;
+  });
+  return { seq, labels };
 }

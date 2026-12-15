@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { randomUUID } from "node:crypto";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { ExternalLabelReceiptJournal } from "../src/admin/moderation/external-label-receipt-journal.js";
+import { encodeVerifiedLabelFrame } from "../src/admin/moderation/label-stream-frame.js";
+import { createAtLabelEmitter } from "../src/admin/moderation/label-emitter.js";
+import { InMemoryModerationBridgeStore } from "../src/admin/moderation/store.memory.js";
 import { Kafka, logLevel } from "kafkajs";
 import Redis from "ioredis";
 import { ensureDefaultModuleConfigs } from "../src/admin/mrf/bootstrap.js";
@@ -82,6 +86,31 @@ try {
   const otherRedis = redis.duplicate();
   otherRedis.on("error", () => undefined);
   try {
+    // Isolated signed inbound label receipts and checkpoint recovery.
+    const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "secp256k1" });
+    const did = "did:plc:abcdefghijklmnopqrstuvwx";
+    const authority = { did, key: publicKey, keyId: did + "#atproto_label",
+      endpoint: "https://labeler.fixture.invalid", publicKeyMultibase: "fixture-only" };
+    const emitter = createAtLabelEmitter(new InMemoryModerationBridgeStore(), {
+      labelerDid: did, signingKeyHex: Buffer.from(privateKey.export({ format: "jwk" }).d!, "base64url").toString("hex"),
+      now: () => "2026-12-12T00:00:00.000Z" });
+    const label = await emitter.emit({ uri: "did:plc:alice", val: "spam" });
+    const neg = await emitter.negate("did:plc:alice", "spam");
+    const journal = new ExternalLabelReceiptJournal(redis, prefix);
+    const restarted = new ExternalLabelReceiptJournal(otherRedis, prefix);
+    const firstFrame = encodeVerifiedLabelFrame(7, label, authority);
+    const nextFrame = encodeVerifiedLabelFrame(19, neg, authority);
+    assert.equal(await journal.cursor(did), 0);
+    assert.equal(await journal.append(0, firstFrame, authority), "appended");
+    assert.equal(await restarted.cursor(did), 7);
+    assert.equal(await restarted.append(0, firstFrame, authority), "duplicate");
+    assert.equal(await restarted.append(7, encodeVerifiedLabelFrame(7, neg, authority), authority), "conflict");
+    assert.equal(await restarted.append(0, nextFrame, authority), "stale");
+    assert.equal(await restarted.append(7, nextFrame, { ...authority, endpoint: "https://changed.fixture.invalid" }), "authority-changed");
+    const concurrent = await Promise.all([journal.append(7, nextFrame, authority), restarted.append(7, nextFrame, authority)]);
+    assert.deepEqual(concurrent.sort(), ["appended", "duplicate"]);
+    assert.equal(await restarted.cursor(did), 19);
+    console.log("EXTERNAL_LABEL_RECEIPT_PROOF=" + JSON.stringify({ atomicReceipt: true, reconnectCursor: 19, duplicate: true, conflict: true, stale: true, authorityChange: true }));
     const migrationPrefix = prefix + ":migration";
     const first = new RedisMRFAdminStore(redis, { prefix: migrationPrefix });
     const second = new RedisMRFAdminStore(otherRedis, { prefix: migrationPrefix });
