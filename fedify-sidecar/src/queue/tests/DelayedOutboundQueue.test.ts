@@ -33,8 +33,11 @@ vi.mock("redis", () => ({
 
 vi.mock("../sidecar-redis-queue-core.js", () => {
   class CoreRedisStreamsQueue {
-    async connect(): Promise<void> {}
-    async disconnect(): Promise<void> {}
+    protected isConnected = false;
+    connect(): Promise<void> { return this.connectClients(); }
+    disconnect(): Promise<void> { return this.disconnectClients(); }
+    protected async connectClients(): Promise<void> { this.isConnected = true; }
+    protected async disconnectClients(): Promise<void> { this.isConnected = false; }
     async enqueueOutboundBatch(jobs: Record<string, unknown>[]): Promise<string[]> {
       return state.coreEnqueueBatch(jobs);
     }
