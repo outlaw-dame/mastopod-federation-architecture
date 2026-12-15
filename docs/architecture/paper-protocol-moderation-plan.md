@@ -35,3 +35,53 @@ Acceptance: AP MRF unaffected; AT source records byte-identical; valid signed la
 - https://github.com/bluesky-social/atproto/blob/main/lexicons/com/atproto/label/queryLabels.json
 - https://github.com/bluesky-social/ozone
 - https://www.w3.org/TR/activitypub/
+
+## Protocol moderation acceptance tracker — December 14, 2026
+
+This extends the existing plan for Memory, Paper and other ActivityPods apps.
+It does not alter the fixed 14-milestone shared-content-plane tracker or assign
+signup/PDS work to this track. Completion means qualified runtime behavior,
+not a source file or a passing isolated unit test.
+
+| ID | Acceptance requirement | Source evidence / outstanding gate |
+| --- | --- | --- |
+| PM01 | AP ingress and relay MRF subject/content policy | Existing runtime and policy modules; current live configuration and all ingress paths need acceptance |
+| PM02 | AP current account/object subject policy at search, hydration and replay | Read-only subject-policy candidate; full current visibility and provider admission still required |
+| PM03 | AP egress policy, rewrites and account/domain blocks | Existing policy machinery; end-to-end route matrix needed |
+| PM04 | AP personalized filters, trust sources and ranking | Provider/app wiring and viewer isolation to qualify |
+| PM05 | AT native labeler DID identity, key custody and signed emission | Existing designated-key resolver and verified emission; independent deployment/key rotation to qualify |
+| PM06 | AT public queryLabels/subscribeLabels, negation and durable sequence | Existing isolated publication/query and replay implementations supersede the older gap assessment; live capability gate remains |
+| PM07 | AT external labeler discovery, subscription and current source snapshots | Fresh resolver exists; complete bounded reader and durable per-source recovery not qualified |
+| PM08 | AT account- and record-level label verification, CID/expiry/negation | #360 integrated record evaluator; account-only scope candidate; full source authority still required |
+| PM09 | AT selected labeler preferences, native definitions and viewer show/warn/hide policy | Existing private preference service; runtime integration and source-scoped policy semantics needed |
+| PM10 | Independent mandatory hosting/access rules, media takedowns and reporting | Existing provider moderation and media machinery; current authority and revocation proof needed |
+| PM11 | Shared search/feed/hydration and replay admission | No stale content or account disclosure; redacted invalidations and per-viewer policy; no label-based grant of access |
+| PM12 | Two-viewer, two-protocol live acceptance and operational recovery | Pending; include app UI warnings, hiding, labeler outage, policy changes, cache isolation and rollback |
+
+No overall percentage is assigned until the evidence for each full acceptance
+requirement is qualified. The earlier source audit is historical: native
+query/subscribe and independent public-disclosure gates now exist in code.
+Do not activate a public label service or bypass its separate publication gate.
+
+### Current subject checks versus full admission
+
+An AP subject-policy read uses the same exact-match MRF configuration and
+domain block reader as ingress. A denied or unavailable contribution cannot
+be treated as an allow. An allow contribution is not a current public object,
+account status or viewer ACL proof. Use authoritative actor/WebID bindings;
+never infer an AP identity from an AT DID or an untrusted alias. No new policy
+store or per-feed trace writes.
+
+AT account discovery evaluates exact DID-subject labels without inventing a
+record URI or CID. Record hydration also evaluates author labels, plus labels
+for the exact record and CID. Both use complete selected-source evidence and
+retain source provenance. A successful empty result is not permission to
+disclose anything. Mandatory hosting and ACL decisions are independent.
+
+All curation applies before final presentation, including account cards,
+search snippets, quoted objects, article bodies, media and replay. Shared
+caches must not persist one viewer's moderation decisions as public truth.
+Policy changes must invalidate previously returned candidates without exposing
+restricted replacement payloads. Native AT signed source bytes remain
+unchanged; do not translate an AP MRF rule into an AT label or vice versa
+without an explicit authorized protocol-specific decision.

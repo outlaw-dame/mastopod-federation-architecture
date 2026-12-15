@@ -42,23 +42,41 @@ export type SubjectLabelResult =
  * self-labels, mandatory hosting restrictions or viewer preferences
  * are folded into this result.
  */
-export function evaluateVerifiedSubjectLabels(input: {
+interface LabelEvaluationInput {
   authorDid: string;
-  recordUri: string;
-  recordCid: string;
   expectedSources: readonly string[];
   snapshots: readonly SubjectLabelSnapshot[];
   nowMs: number;
+}
+
+export function evaluateVerifiedSubjectLabels(input: LabelEvaluationInput & {
+  recordUri: string;
+  recordCid: string;
 }): SubjectLabelResult {
+  return evaluateLabels(input, { uri: input.recordUri, cid: input.recordCid });
+}
+
+/** Account discovery must not invent a post or CID to evaluate actor labels.
+ * Accept only exact account-subject evidence, never record labels. */
+export function evaluateVerifiedAccountLabels(input: LabelEvaluationInput): SubjectLabelResult {
+  return evaluateLabels(input);
+}
+
+function evaluateLabels(input: LabelEvaluationInput, record?: { uri: string; cid: string }): SubjectLabelResult {
   const unavailable = { status: "unavailable" } as const;
   try {
-    const { authorDid, recordUri, recordCid, expectedSources, snapshots, nowMs } = input;
+    const { authorDid, expectedSources, snapshots, nowMs } = input;
+    const recordUri = record?.uri;
+    const recordCid = record?.cid;
     if (!Number.isSafeInteger(nowMs) || nowMs < 0 ||
-        !isValidDid(authorDid) ||
-        !(isNativeAtDocumentUri(recordUri) || isNativeAtPostUri(recordUri)) ||
-        !recordUri.startsWith(`at://${authorDid}/`) ||
-        typeof recordCid !== "string" || recordCid.length > 256) return unavailable;
-    CID.parse(recordCid);
+        !isValidDid(authorDid)) return unavailable;
+    if (record) {
+      if (typeof recordUri !== "string" ||
+          !(isNativeAtDocumentUri(recordUri) || isNativeAtPostUri(recordUri)) ||
+          !recordUri.startsWith(`at://${authorDid}/`) ||
+          typeof recordCid !== "string" || recordCid.length > 256) return unavailable;
+      CID.parse(recordCid);
+    }
     if (!Array.isArray(expectedSources) || !Array.isArray(snapshots) ||
         expectedSources.length > MAX_SOURCES || snapshots.length !== expectedSources.length ||
         expectedSources.some(did => !isValidDid(did)) ||
