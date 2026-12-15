@@ -14,13 +14,13 @@ cleanup() {
     docker volume rm "$n" >/dev/null 2>&1 || true
   done
 }
-trap cleanup EXIT
 for n in "$src" "$dst"; do
   if docker volume inspect "$n" >/dev/null 2>&1 || docker inspect "$n" >/dev/null 2>&1; then
     echo "Unexpected existing fixture $n" >&2
     exit 1
   fi
 done
+trap cleanup EXIT
 docker volume create "$src"
 docker volume create "$dst"
 copy_volume() {
