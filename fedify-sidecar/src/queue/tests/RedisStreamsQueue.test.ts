@@ -6,8 +6,16 @@ vi.mock("../../utils/logger.js", () => {
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+vi.mock("../../delivery/outbound-delivery-claims.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../delivery/outbound-delivery-claims.js")>()),
+  migrateLegacyCompletedDeliveryMarkers: vi.fn().mockResolvedValue(0),
+}));
+import { migrateLegacyCompletedDeliveryMarkers } from "../../delivery/outbound-delivery-claims.js";
+
 type FakeRedisClient = {
   connect: ReturnType<typeof vi.fn>;
+  destroy: ReturnType<typeof vi.fn>;
+  isOpen: boolean;
   quit: ReturnType<typeof vi.fn>;
   on: ReturnType<typeof vi.fn>;
   xGroupCreate: ReturnType<typeof vi.fn>;
@@ -46,6 +54,8 @@ function fakeEval(): ReturnType<typeof vi.fn> {
 function makeClient(overrides: Partial<FakeRedisClient> = {}): FakeRedisClient {
   return {
     connect: vi.fn().mockResolvedValue(undefined),
+    destroy: vi.fn(),
+    isOpen: true,
     quit: vi.fn().mockResolvedValue(undefined),
     on: vi.fn(),
     xGroupCreate: vi.fn().mockResolvedValue("OK"),
@@ -61,6 +71,224 @@ function makeClient(overrides: Partial<FakeRedisClient> = {}): FakeRedisClient {
 describe("RedisStreamsQueue", () => {
   beforeEach(() => {
     fakeClients.length = 0;
+  });
+
+  it("serializes the complete six-client production lifecycle and migration", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    const migration = vi.mocked(migrateLegacyCompletedDeliveryMarkers);
+    migration.mockClear();
+    let release!: () => void;
+    let entered!: () => void;
+    const quitting = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const core = Array.from({ length: 5 }, () => makeClient());
+    const delayed = makeClient({ isOpen: false });
+    delayed.connect.mockImplementation(async () => { delayed.isOpen = true; });
+    delayed.quit.mockImplementationOnce(async () => {
+      delayed.isOpen = false;
+      entered();
+      await gate;
+    }).mockImplementation(async () => { delayed.isOpen = false; });
+    fakeClients.push(...core, delayed);
+    const queue = new RedisStreamsQueue();
+    try {
+      const start = queue.connect();
+      expect(queue.connect()).toBe(start);
+      await start;
+      await queue.connect();
+      expect(migration).toHaveBeenCalledTimes(1);
+      expect(delayed.connect).toHaveBeenCalledTimes(1);
+      const close = queue.disconnect();
+      await quitting;
+      const reopen = queue.connect();
+      expect(queue.connect()).toBe(reopen);
+      await Promise.resolve();
+      expect(delayed.connect).toHaveBeenCalledTimes(1);
+      for (const client of core) expect(client.connect).toHaveBeenCalledTimes(1);
+      release();
+      await Promise.all([close, reopen]);
+      expect(migration).toHaveBeenCalledTimes(2);
+      expect(delayed.connect).toHaveBeenCalledTimes(2);
+      for (const client of core) expect(client.connect).toHaveBeenCalledTimes(2);
+    } finally {
+      release();
+      await queue.disconnect();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("still closes the core sockets if the delayed-client QUIT fails", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    const core = Array.from({ length: 5 }, () => makeClient());
+    const delayed = makeClient({ isOpen: false });
+    delayed.connect.mockImplementation(async () => { delayed.isOpen = true; });
+    const failure = Error("delayed quit failed");
+    delayed.quit.mockRejectedValueOnce(failure);
+    delayed.destroy.mockImplementation(() => { delayed.isOpen = false; });
+    fakeClients.push(...core, delayed);
+    const queue = new RedisStreamsQueue();
+    try {
+      await queue.connect();
+      await expect(queue.disconnect()).rejects.toBe(failure);
+      for (const client of core) expect(client.quit).toHaveBeenCalledTimes(1);
+      expect(delayed.destroy).toHaveBeenCalledTimes(1);
+      await expect(queue.consumeInbound()[Symbol.asyncIterator]().next()).rejects.toThrow("Queue not connected");
+    } finally {
+      await queue.disconnect();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("coalesces concurrent connects before touching shared sockets", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const clients = [makeClient({ connect: vi.fn(() => gate) }), makeClient(), makeClient(), makeClient(), makeClient()];
+    fakeClients.push(...clients);
+    const queue = new RedisStreamsQueue();
+    const first = queue.connect();
+    const second = queue.connect();
+    expect(second).toBe(first);
+    await Promise.resolve();
+    for (const client of clients) expect(client.connect).toHaveBeenCalledTimes(1);
+    release();
+    await Promise.all([first, second]);
+    for (const client of clients) expect(client.destroy).not.toHaveBeenCalled();
+    await queue.disconnect();
+  });
+
+  it("does not reopen sockets until all earlier QUIT replies settle", async () => {
+    let release!: () => void;
+    let entered!: () => void;
+    const quitting = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const clients = [makeClient({ quit: vi.fn(() => { entered(); return gate; }) }), makeClient(), makeClient(), makeClient(), makeClient()];
+    fakeClients.push(...clients);
+    const queue = new RedisStreamsQueue();
+    await queue.connect();
+    const close = queue.disconnect();
+    expect(queue.disconnect()).toBe(close);
+    await quitting;
+    const reopen = queue.connect();
+    expect(queue.connect()).toBe(reopen);
+    await Promise.resolve();
+    for (const client of clients) expect(client.connect).toHaveBeenCalledTimes(1);
+    release();
+    await Promise.all([close, reopen]);
+    for (const client of clients) expect(client.connect).toHaveBeenCalledTimes(2);
+    await queue.disconnect();
+  });
+
+  it("serializes shutdown during initial history sweep without leaving a timer", async () => {
+    let release!: (value: number) => void;
+    let entered!: () => void;
+    const sweeping = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<number>(resolve => { release = resolve; });
+    const clients = Array.from({ length: 5 }, () => makeClient());
+    fakeClients.push(...clients);
+    const queue = new RedisStreamsQueue();
+    const sweep = vi.spyOn(queue, "reclaimAcknowledgedHistory").mockImplementationOnce(() => { entered(); return gate; });
+    vi.useFakeTimers();
+    try {
+      const start = queue.connect();
+      await sweeping;
+      const close = queue.disconnect();
+      await Promise.resolve();
+      for (const client of clients) expect(client.quit).not.toHaveBeenCalled();
+      release(0);
+      await Promise.all([start, close]);
+      for (const client of clients) expect(client.quit).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(sweep).toHaveBeenCalledTimes(1);
+    } finally {
+      release(0);
+      await queue.disconnect();
+      vi.useRealTimers();
+      sweep.mockRestore();
+    }
+  });
+
+  it("allows a fresh connect after a failed coalesced transition", async () => {
+    const failure = Error("first connection failed");
+    const clients = [makeClient({ connect: vi.fn().mockRejectedValueOnce(failure).mockResolvedValue(undefined) }), makeClient(), makeClient(), makeClient(), makeClient()];
+    fakeClients.push(...clients);
+    const queue = new RedisStreamsQueue();
+    const first = queue.connect();
+    expect(queue.connect()).toBe(first);
+    await expect(first).rejects.toBe(failure);
+    await queue.connect();
+    for (const client of clients) expect(client.connect).toHaveBeenCalledTimes(2);
+    await queue.disconnect();
+  });
+
+  it("closes every open or connecting socket after partial connection failure", async () => {
+    const failure = new Error("connect failed");
+    const admin = makeClient();
+    const closed = makeClient({isOpen: false});
+    const clients = [admin, makeClient({connect: vi.fn().mockRejectedValue(failure)}),
+      makeClient(), makeClient(), closed];
+    fakeClients.push(...clients);
+    const queue = new RedisStreamsQueue();
+    await expect(queue.connect()).rejects.toBe(failure);
+    for (const client of clients.slice(0, 4)) expect(client.destroy).toHaveBeenCalledTimes(1);
+    expect(closed.destroy).not.toHaveBeenCalled();
+    expect(admin.xGroupCreate).not.toHaveBeenCalled();
+  });
+
+  it("closes all clients and releases a failed graceful socket", async () => {
+    const failure = Error("quit failed");
+    const failed = makeClient({quit: vi.fn().mockRejectedValue(failure)});
+    const clients = [makeClient(), failed, makeClient(), makeClient(), makeClient()];
+    fakeClients.push(...clients);
+    const queue = new RedisStreamsQueue();
+    await queue.connect();
+    await expect(queue.disconnect()).rejects.toBe(failure);
+    for (const client of clients) expect(client.quit).toHaveBeenCalledTimes(1);
+    expect(failed.destroy).toHaveBeenCalledTimes(1);
+    await expect(queue.consumeInbound()[Symbol.asyncIterator]().next()).rejects.toThrow("Queue not connected");
+  });
+
+  it("fences a suspended consumer after disconnect and reopen without acknowledging pending work", async () => {
+    const admin = makeClient();
+    const fields = {
+      envelopeId:"fixture",method:"POST",path:"/inbox",headers:"{}",body:"{}",
+      remoteIp:"127.0.0.1",receivedAt:"1",attempt:"0",notBeforeMs:"0",verification:"",
+    };
+    const inbound = makeClient({xAutoClaim: vi.fn().mockResolvedValue({
+      nextId:"0-0",messages:[["1-0",fields],["2-0",fields]],
+    })});
+    fakeClients.push(admin,inbound,makeClient(),makeClient(),makeClient());
+    const queue = new RedisStreamsQueue();
+    await queue.connect();
+    const iterator = queue.consumeInbound()[Symbol.asyncIterator]();
+    expect((await iterator.next()).value?.messageId).toBe("1-0");
+    await queue.disconnect();
+    await queue.connect();
+    expect((await iterator.next()).done).toBe(true);
+    expect(inbound.xAutoClaim).toHaveBeenCalledTimes(1);
+    expect(inbound.xReadGroup).not.toHaveBeenCalled();
+    await queue.disconnect();
+  });
+
+  it("ends a blocked consumer on shutdown without recreating a group or retrying", async () => {
+    const admin = makeClient();
+    let release!: (value: unknown) => void;
+    let reading!: () => void;
+    const entered = new Promise<void>(resolve => { reading = resolve; });
+    const inbound = makeClient({xReadGroup: vi.fn(() => {
+      reading();
+      return new Promise(resolve => { release = resolve; });
+    })});
+    fakeClients.push(admin,inbound,makeClient(),makeClient(),makeClient());
+    const queue = new RedisStreamsQueue();
+    await queue.connect();
+    const iterator = queue.consumeInbound()[Symbol.asyncIterator]();
+    const result = iterator.next();
+    await entered;
+    await queue.disconnect();
+    release([]);
+    expect((await result).done).toBe(true);
+    expect(inbound.xReadGroup).toHaveBeenCalledTimes(1);
+    expect(inbound.xAutoClaim).toHaveBeenCalledTimes(1);
   });
 
   it("validates XAUTOCLAIM continuation rather than trusting an invalid cursor",()=>{

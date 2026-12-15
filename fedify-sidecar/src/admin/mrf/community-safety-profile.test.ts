@@ -2,7 +2,7 @@ import Fastify from "fastify";
 import { pino } from "pino";
 import { describe, expect, it } from "vitest";
 import { registerMrfAdminIntegration } from "./integration.js";
-import { ensureDefaultModuleConfigs } from "./bootstrap.js";
+import { ensureDefaultModuleConfigs, readEffectiveCommunityProfile } from "./bootstrap.js";
 import { InMemoryMRFAdminStore } from "./store.memory.js";
 import { evaluateKeywordFilter } from "../../mrf/KeywordFilterPolicy.js";
 import { COMMUNITY_SAFETY_PROFILE, COMMUNITY_SEMANTIC_PROFILE, resolveMrfBootstrapProfile } from "./community-safety-profile.js";
@@ -63,6 +63,23 @@ describe("community moderation bootstrap", () => {
     };
     await ensureDefaultModuleConfigs(store, now, COMMUNITY_SEMANTIC_PROFILE);
     expect(await store.getModuleConfig("keyword-filter")).toMatchObject({ enabled: false, revision: 1, updatedBy: "operator" });
+  });
+  it("reports persisted profile without confusing requested and active settings", async () => {
+    const store = new InMemoryMRFAdminStore(now);
+    expect(await readEffectiveCommunityProfile(store)).toBe("missing");
+    await ensureDefaultModuleConfigs(store, now, COMMUNITY_SAFETY_PROFILE);
+    expect(await readEffectiveCommunityProfile(store)).toBe(COMMUNITY_SAFETY_PROFILE);
+    await ensureDefaultModuleConfigs(store, now, COMMUNITY_SEMANTIC_PROFILE);
+    expect(await readEffectiveCommunityProfile(store)).toBe(COMMUNITY_SEMANTIC_PROFILE);
+    const v2 = (await store.getModuleConfig("keyword-filter"))!;
+    await store.setModuleConfig("keyword-filter", { ...v2, enabled: false });
+    expect(await readEffectiveCommunityProfile(store)).toBe("custom-or-disabled");
+    await store.setModuleConfig("keyword-filter", { ...v2, mode: "enforce" });
+    expect(await readEffectiveCommunityProfile(store)).toBe("custom-or-disabled");
+    await store.setModuleConfig("keyword-filter", { ...v2, config: { ...v2.config, rules: [] } });
+    expect(await readEffectiveCommunityProfile(store)).toBe("custom-or-disabled");
+    await ensureDefaultModuleConfigs(store, now, COMMUNITY_SEMANTIC_PROFILE);
+    expect(await readEffectiveCommunityProfile(store)).toBe("custom-or-disabled");
   });
   it("initializes policy without registering admin or public label endpoints", async () => {
     const app = Fastify();
