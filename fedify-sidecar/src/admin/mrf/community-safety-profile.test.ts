@@ -5,7 +5,7 @@ import { registerMrfAdminIntegration } from "./integration.js";
 import { ensureDefaultModuleConfigs } from "./bootstrap.js";
 import { InMemoryMRFAdminStore } from "./store.memory.js";
 import { evaluateKeywordFilter } from "../../mrf/KeywordFilterPolicy.js";
-import { COMMUNITY_SAFETY_PROFILE, resolveMrfBootstrapProfile } from "./community-safety-profile.js";
+import { COMMUNITY_SAFETY_PROFILE, COMMUNITY_SEMANTIC_PROFILE, resolveMrfBootstrapProfile } from "./community-safety-profile.js";
 
 const now = () => "2026-12-14T00:00:00.000Z";
 describe("community moderation bootstrap", () => {
@@ -26,6 +26,43 @@ describe("community moderation bootstrap", () => {
     await ensureDefaultModuleConfigs(store, now, COMMUNITY_SAFETY_PROFILE);
     expect(await store.getModuleConfig("keyword-filter")).toEqual(before);
     expect(() => resolveMrfBootstrapProfile("typo")).toThrow();
+  });
+  it("migrates untouched v1 exactly once into AP-only review mode", async () => {
+    const store = new InMemoryMRFAdminStore(now);
+    await ensureDefaultModuleConfigs(store, now, COMMUNITY_SAFETY_PROFILE);
+    const v1 = (await store.getModuleConfig("keyword-filter"))!;
+    await ensureDefaultModuleConfigs(store, now, COMMUNITY_SEMANTIC_PROFILE);
+    const v2 = (await store.getModuleConfig("keyword-filter"))!;
+    expect(v2).toMatchObject({ revision: 1, updatedBy: "system:community-safety-v2", mode: "dry-run", config: { action: "label", matchStrategy: "best" } });
+    expect(v2.config.rules).not.toEqual(v1.config.rules);
+    expect((v2.config.rules as Array<{ protocol: string }>).every(rule => rule.protocol === "ap")).toBe(true);
+    await ensureDefaultModuleConfigs(store, now, COMMUNITY_SEMANTIC_PROFILE);
+    await ensureDefaultModuleConfigs(store, now, COMMUNITY_SAFETY_PROFILE);
+    expect(await store.getModuleConfig("keyword-filter")).toEqual(v2);
+  });
+  it("preserves changed revision, mode, enablement, and rules", async () => {
+    for (const edit of [
+      { revision: 1 }, { mode: "enforce" as const }, { enabled: false }, { updatedBy: "operator" },
+      { priority: 99 }, { stopOnMatch: true }, { config: { rules: [], action: "label" } },
+    ]) {
+      const store = new InMemoryMRFAdminStore(now);
+      await ensureDefaultModuleConfigs(store, now, COMMUNITY_SAFETY_PROFILE);
+      const before = { ...(await store.getModuleConfig("keyword-filter"))!, ...edit };
+      await store.setModuleConfig("keyword-filter", before);
+      await ensureDefaultModuleConfigs(store, now, COMMUNITY_SEMANTIC_PROFILE);
+      expect(await store.getModuleConfig("keyword-filter")).toEqual(before);
+    }
+  });
+  it("does not overwrite a concurrent configuration change", async () => {
+    const store = new InMemoryMRFAdminStore(now);
+    await ensureDefaultModuleConfigs(store, now, COMMUNITY_SAFETY_PROFILE);
+    const cas = store.compareAndSetModuleConfig.bind(store);
+    store.compareAndSetModuleConfig = async (moduleId, expected, next) => {
+      await store.setModuleConfig(moduleId, { ...expected, enabled: false, revision: 1, updatedBy: "operator" });
+      return cas(moduleId, expected, next);
+    };
+    await ensureDefaultModuleConfigs(store, now, COMMUNITY_SEMANTIC_PROFILE);
+    expect(await store.getModuleConfig("keyword-filter")).toMatchObject({ enabled: false, revision: 1, updatedBy: "operator" });
   });
   it("initializes policy without registering admin or public label endpoints", async () => {
     const app = Fastify();
