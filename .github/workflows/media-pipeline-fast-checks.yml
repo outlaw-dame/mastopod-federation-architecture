@@ -49,6 +49,9 @@ jobs:
       - name: Install Media Pipeline Dependencies
         run: npm ci
 
+      - name: Audit locked runtime dependencies
+        run: npm audit --omit=dev --audit-level=high
+
       - name: Typecheck
         run: npm run typecheck
 
@@ -144,6 +147,7 @@ jobs:
           grep -E ' libsvtav1 ' "$RUNNER_TEMP/media-encoders.txt"
           grep -E ' libopus ' "$RUNNER_TEMP/media-encoders.txt"
           docker run --rm --network none --entrypoint node media-runtime-candidate:proof --import tsx --input-type=module -e 'import {existsSync} from "node:fs"; import {getFfmpegPath,getFfprobePath,assertVideoToolingReady} from "./src/utils/videoTooling.ts"; if(getFfmpegPath()!=="/usr/bin/ffmpeg" || getFfprobePath()!=="/usr/bin/ffprobe" || existsSync("/app/node_modules/ffmpeg-static/ffmpeg") || existsSync("/app/node_modules/ffprobe-static/bin")) throw Error("unexpected media executable provenance"); await assertVideoToolingReady()'
+          docker run --rm --network none --entrypoint node media-runtime-candidate:proof -e 'const sharp=require("sharp"); sharp({create:{width:16,height:16,channels:3,background:"#fff"}}).webp().toBuffer().then(b=>{if(!b.length)throw Error("empty output");console.log("ALPINE_SHARP_WEBP="+b.length)}).catch(e=>{console.error(e);process.exitCode=1})'
           docker image inspect --format '{{.Size}}' media-runtime-candidate:proof
       - name: Run real ingress and workers on candidate image
         run: |
