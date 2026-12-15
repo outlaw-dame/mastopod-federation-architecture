@@ -1,3 +1,4 @@
+import { cachedQueueLua } from "./cached-queue-lua.js";
 import { createClient } from "redis";
 import { logger } from "../utils/logger.js";
 import { migrateLegacyCompletedDeliveryMarkers } from "../delivery/outbound-delivery-claims.js";
@@ -20,6 +21,50 @@ export const DELAYED_OUTBOUND_MIN_DELAY_MS = 2_000;
 export const DELAYED_OUTBOUND_PROMOTION_BATCH_SIZE = 100;
 export const DELAYED_OUTBOUND_PARK_RETRY_MS = 1_000;
 export const DELAYED_OUTBOUND_PARK_MAX_RETRY_MS = 30_000;
+
+export const OUTBOUND_PROMOTION_LUA = `
+        -- Bounded admission: promote only while the ready stream has room.
+        -- Due jobs beyond capacity stay in the durable delayed store.
+        -- Check due work before inspecting stream capacity. Do not fetch
+        -- scheduled payloads when the ready stream has no admission room.
+        if redis.call('ZCOUNT', KEYS[1], '-inf', ARGV[1]) == 0 then return 0 end
+        local room = tonumber(ARGV[3]) - redis.call('XLEN', KEYS[3])
+        if room <= 0 then return 0 end
+        local limit = math.min(room, tonumber(ARGV[2]))
+        local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, limit)
+        local promoted = 0
+        for _, id in ipairs(ids) do
+          local payload = redis.call('HGET', KEYS[2], id)
+          if payload then
+            local ok, job = pcall(cjson.decode, payload)
+            if not ok or not job then
+              return redis.error_reply('invalid delayed outbound payload for ' .. id)
+            end
+            local meta = ''
+            if job.meta ~= nil then meta = cjson.encode(job.meta) end
+            redis.call(
+              'XADD', KEYS[3], '*',
+              'jobId', job.jobId,
+              'activityId', job.activityId,
+              'actorUri', job.actorUri,
+              'activity', job.activity,
+              'targetInbox', job.targetInbox,
+              'targetDomain', job.targetDomain,
+              'attempt', tostring(job.attempt or 0),
+              'maxAttempts', tostring(job.maxAttempts or 0),
+              'notBeforeMs', tostring(job.notBeforeMs or 0),
+              'deferCount', tostring(job.deferCount or 0),
+              'lastError', job.lastError or '',
+              'meta', meta
+            )
+            promoted = promoted + 1
+          end
+          redis.call('ZREM', KEYS[1], id)
+          redis.call('HDEL', KEYS[2], id)
+        end
+        return promoted
+      `;
+const runPromotion = cachedQueueLua(OUTBOUND_PROMOTION_LUA);
 
 type DelayedRedisClient = ReturnType<typeof createClient>;
 
@@ -419,50 +464,9 @@ export class RedisStreamsQueue extends CoreRedisStreamsQueue {
     if (!this.delayedRedis?.isOpen || this.delayedPromotionRunning) return 0;
     this.delayedPromotionRunning = true;
     try {
-      const script = `
-        -- Bounded admission: promote only while the ready stream has room.
-        -- Due jobs beyond capacity stay in the durable delayed store.
-        -- Check due work before inspecting stream capacity. Do not fetch
-        -- scheduled payloads when the ready stream has no admission room.
-        if redis.call('ZCOUNT', KEYS[1], '-inf', ARGV[1]) == 0 then return 0 end
-        local room = tonumber(ARGV[3]) - redis.call('XLEN', KEYS[3])
-        if room <= 0 then return 0 end
-        local limit = math.min(room, tonumber(ARGV[2]))
-        local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, limit)
-        local promoted = 0
-        for _, id in ipairs(ids) do
-          local payload = redis.call('HGET', KEYS[2], id)
-          if payload then
-            local ok, job = pcall(cjson.decode, payload)
-            if not ok or not job then
-              return redis.error_reply('invalid delayed outbound payload for ' .. id)
-            end
-            local meta = ''
-            if job.meta ~= nil then meta = cjson.encode(job.meta) end
-            redis.call(
-              'XADD', KEYS[3], '*',
-              'jobId', job.jobId,
-              'activityId', job.activityId,
-              'actorUri', job.actorUri,
-              'activity', job.activity,
-              'targetInbox', job.targetInbox,
-              'targetDomain', job.targetDomain,
-              'attempt', tostring(job.attempt or 0),
-              'maxAttempts', tostring(job.maxAttempts or 0),
-              'notBeforeMs', tostring(job.notBeforeMs or 0),
-              'deferCount', tostring(job.deferCount or 0),
-              'lastError', job.lastError or '',
-              'meta', meta
-            )
-            promoted = promoted + 1
-          end
-          redis.call('ZREM', KEYS[1], id)
-          redis.call('HDEL', KEYS[2], id)
-        end
-        return promoted
-      `;
 
-      const promoted = await this.delayedRedis.eval(script, {
+
+      const promoted = await runPromotion(this.delayedRedis, {
         keys: [this.delayedScheduleKey, this.delayedPayloadKey, this.outboundStreamKeyForDelay],
         arguments: [
           String(nowMs),
