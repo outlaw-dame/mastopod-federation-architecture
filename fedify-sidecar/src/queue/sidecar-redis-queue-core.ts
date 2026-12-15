@@ -206,6 +206,7 @@ export class RedisStreamsQueue {
   private readonly payloadCodec: RedisStreamPayloadCodec;
 
   private isConnected = false;
+  private consumerEpoch = 0;
   private historySweepTimer: NodeJS.Timeout | null = null;
 
   constructor(config: QueueConfig = {}) {
@@ -262,27 +263,33 @@ export class RedisStreamsQueue {
   // Connection Management
   // ============================================================================
 
+  private queueClients(): RedisClientType[] {
+    return [this.redis, this.inboundConsumerRedis, this.outboundConsumerRedis,
+      this.outboxIntentConsumerRedis, this.originReconcileConsumerRedis];
+  }
+
+  private consumerActive(epoch: number): boolean {
+    return this.isConnected && this.consumerEpoch === epoch;
+  }
+
   async connect(): Promise<void> {
     if (this.isConnected) return;
 
-    await Promise.all([
-      this.redis.connect(),
-      this.inboundConsumerRedis.connect(),
-      this.outboundConsumerRedis.connect(),
-      this.outboxIntentConsumerRedis.connect(),
-      this.originReconcileConsumerRedis.connect(),
-    ]);
-
+    const clients = this.queueClients();
     try {
+      await Promise.all(clients.map(client => client.connect()));
       await this.ensureConsumerGroups();
     } catch (error) {
-      await Promise.allSettled([
-        this.redis.quit(),
-        this.inboundConsumerRedis.quit(),
-        this.outboundConsumerRedis.quit(),
-        this.outboxIntentConsumerRedis.quit(),
-        this.originReconcileConsumerRedis.quit(),
-      ]);
+      // A sibling connect can still be retrying when Promise.all rejects.
+      // Destroy open/connecting sockets instead of enqueueing QUIT behind
+      // an offline queue. No delivery worker is running at this point.
+      for (const client of clients) {
+        try {
+          if (client.isOpen) client.destroy();
+        } catch {
+          // Preserve the original startup failure and close other sockets.
+        }
+      }
       throw error;
     }
 
@@ -308,14 +315,13 @@ export class RedisStreamsQueue {
       clearInterval(this.historySweepTimer);
       this.historySweepTimer = null;
     }
-    await Promise.all([
-      this.redis.quit(),
-      this.inboundConsumerRedis.quit(),
-      this.outboundConsumerRedis.quit(),
-      this.outboxIntentConsumerRedis.quit(),
-      this.originReconcileConsumerRedis.quit(),
-    ]);
+    // Fence old iterators before closing their blocking sockets, including
+    // iterators suspended at a yield when the queue is subsequently reopened.
     this.isConnected = false;
+    this.consumerEpoch += 1;
+    const results = await Promise.allSettled(this.queueClients().map(client => client.quit()));
+    const failed = results.find(result => result.status === "rejected");
+    if (failed?.status === "rejected") throw failed.reason;
     logger.info("Redis Streams Queue disconnected");
   }
 
@@ -347,8 +353,9 @@ export class RedisStreamsQueue {
   async *consumeInbound(): AsyncIterable<{ messageId: string; envelope: InboundEnvelope }> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
+    const epoch = this.consumerEpoch;
     let claimCursor = "0-0";
-    while (true) {
+    while (this.consumerActive(epoch)) {
       try {
         // Read pending messages first (crash recovery)
         const pending = await (this.inboundConsumerRedis as any).xAutoClaim(
@@ -361,15 +368,18 @@ export class RedisStreamsQueue {
         );
         // XAUTOCLAIM returns a SCAN-like continuation. Reusing 0-0 on
         // every poll repeatedly scans the same PEL prefix at scale.
+        if (!this.consumerActive(epoch)) return;
         claimCursor = nextAutoClaimCursor(pending);
         this.noteDeletedPending(this.inboundStreamKey, pending);
 
         for (const [messageId, fields] of this.normalizeClaimedMessages(pending?.messages)) {
+          if (!this.consumerActive(epoch)) return;
           const envelope = this.deserializeInboundEnvelope(messageId, fields);
           yield { messageId, envelope };
         }
 
         // Read new messages
+        if (!this.consumerActive(epoch)) return;
         const messages = await (this.inboundConsumerRedis as any).xReadGroup(
           this.consumerGroup,
           this.consumerId,
@@ -377,17 +387,20 @@ export class RedisStreamsQueue {
           { COUNT: this.readBatchCount, BLOCK: this.blockTimeoutMs }
         );
 
+        if (!this.consumerActive(epoch)) return;
         if (!messages || messages.length === 0) {
           continue;
         }
 
         for (const [, streamMessages] of this.normalizeStreamRead(messages)) {
           for (const [messageId, fields] of streamMessages) {
+            if (!this.consumerActive(epoch)) return;
             const envelope = this.deserializeInboundEnvelope(messageId, fields);
             yield { messageId, envelope };
           }
         }
       } catch (err: any) {
+        if (!this.consumerActive(epoch)) return;
         // A re-created group or failed scan invalidates the local cursor.
         claimCursor = "0-0";
         if (this.isMissingConsumerGroupError(err)) {
@@ -483,8 +496,9 @@ export class RedisStreamsQueue {
   async *consumeOutbound(): AsyncIterable<{ messageId: string; job: OutboundJob }> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
+    const epoch = this.consumerEpoch;
     let claimCursor = "0-0";
-    while (true) {
+    while (this.consumerActive(epoch)) {
       try {
         // Read pending messages first (crash recovery)
         const pending = await (this.outboundConsumerRedis as any).xAutoClaim(
@@ -497,10 +511,12 @@ export class RedisStreamsQueue {
         );
         // XAUTOCLAIM returns a SCAN-like continuation. Reusing 0-0 on
         // every poll repeatedly scans the same PEL prefix at scale.
+        if (!this.consumerActive(epoch)) return;
         claimCursor = nextAutoClaimCursor(pending);
         this.noteDeletedPending(this.outboundStreamKey, pending);
 
         for (const [messageId, fields] of this.normalizeClaimedMessages(pending?.messages)) {
+          if (!this.consumerActive(epoch)) return;
           try {
             const job = this.deserializeOutboundJob(messageId, fields);
             yield { messageId, job };
@@ -510,6 +526,7 @@ export class RedisStreamsQueue {
         }
 
         // Read new messages
+        if (!this.consumerActive(epoch)) return;
         const messages = await (this.outboundConsumerRedis as any).xReadGroup(
           this.consumerGroup,
           this.consumerId,
@@ -517,12 +534,14 @@ export class RedisStreamsQueue {
           { COUNT: this.readBatchCount, BLOCK: this.blockTimeoutMs }
         );
 
+        if (!this.consumerActive(epoch)) return;
         if (!messages || messages.length === 0) {
           continue;
         }
 
         for (const [, streamMessages] of this.normalizeStreamRead(messages)) {
           for (const [messageId, fields] of streamMessages) {
+            if (!this.consumerActive(epoch)) return;
             try {
               const job = this.deserializeOutboundJob(messageId, fields);
               yield { messageId, job };
@@ -532,6 +551,7 @@ export class RedisStreamsQueue {
           }
         }
       } catch (err: any) {
+        if (!this.consumerActive(epoch)) return;
         // A re-created group or failed scan invalidates the local cursor.
         claimCursor = "0-0";
         if (this.isMissingConsumerGroupError(err)) {
@@ -570,8 +590,9 @@ export class RedisStreamsQueue {
   async *consumeOutboxIntents(): AsyncIterable<{ messageId: string; intent: OutboxIntent }> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
+    const epoch = this.consumerEpoch;
     let claimCursor = "0-0";
-    while (true) {
+    while (this.consumerActive(epoch)) {
       try {
         const pending = await (this.outboxIntentConsumerRedis as any).xAutoClaim(
           this.outboxIntentStreamKey,
@@ -583,10 +604,12 @@ export class RedisStreamsQueue {
         );
         // XAUTOCLAIM returns a SCAN-like continuation. Reusing 0-0 on
         // every poll repeatedly scans the same PEL prefix at scale.
+        if (!this.consumerActive(epoch)) return;
         claimCursor = nextAutoClaimCursor(pending);
         this.noteDeletedPending(this.outboxIntentStreamKey, pending);
 
         for (const [messageId, fields] of this.normalizeClaimedMessages(pending?.messages)) {
+          if (!this.consumerActive(epoch)) return;
           try {
             const intent = this.deserializeOutboxIntent(messageId, fields);
             yield { messageId, intent };
@@ -595,6 +618,7 @@ export class RedisStreamsQueue {
           }
         }
 
+        if (!this.consumerActive(epoch)) return;
         const messages = await (this.outboxIntentConsumerRedis as any).xReadGroup(
           this.consumerGroup,
           this.consumerId,
@@ -602,12 +626,14 @@ export class RedisStreamsQueue {
           { COUNT: this.readBatchCount, BLOCK: this.blockTimeoutMs },
         );
 
+        if (!this.consumerActive(epoch)) return;
         if (!messages || messages.length === 0) {
           continue;
         }
 
         for (const [, streamMessages] of this.normalizeStreamRead(messages)) {
           for (const [messageId, fields] of streamMessages) {
+            if (!this.consumerActive(epoch)) return;
             try {
               const intent = this.deserializeOutboxIntent(messageId, fields);
               yield { messageId, intent };
@@ -617,6 +643,7 @@ export class RedisStreamsQueue {
           }
         }
       } catch (err: any) {
+        if (!this.consumerActive(epoch)) return;
         // A re-created group or failed scan invalidates the local cursor.
         claimCursor = "0-0";
         if (this.isMissingConsumerGroupError(err)) {
@@ -654,8 +681,9 @@ export class RedisStreamsQueue {
   async *consumeOriginReconciliation(): AsyncIterable<{ messageId: string; job: OriginReconciliationJob }> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
+    const epoch = this.consumerEpoch;
     let claimCursor = "0-0";
-    while (true) {
+    while (this.consumerActive(epoch)) {
       try {
         const pending = await (this.originReconcileConsumerRedis as any).xAutoClaim(
           this.originReconcileStreamKey,
@@ -667,14 +695,17 @@ export class RedisStreamsQueue {
         );
         // XAUTOCLAIM returns a SCAN-like continuation. Reusing 0-0 on
         // every poll repeatedly scans the same PEL prefix at scale.
+        if (!this.consumerActive(epoch)) return;
         claimCursor = nextAutoClaimCursor(pending);
         this.noteDeletedPending(this.originReconcileStreamKey, pending);
 
         for (const [messageId, fields] of this.normalizeClaimedMessages(pending?.messages)) {
+          if (!this.consumerActive(epoch)) return;
           const job = this.deserializeOriginReconciliationJob(messageId, fields);
           yield { messageId, job };
         }
 
+        if (!this.consumerActive(epoch)) return;
         const messages = await (this.originReconcileConsumerRedis as any).xReadGroup(
           this.consumerGroup,
           this.consumerId,
@@ -682,17 +713,20 @@ export class RedisStreamsQueue {
           { COUNT: this.readBatchCount, BLOCK: this.blockTimeoutMs },
         );
 
+        if (!this.consumerActive(epoch)) return;
         if (!messages || messages.length === 0) {
           continue;
         }
 
         for (const [, streamMessages] of this.normalizeStreamRead(messages)) {
           for (const [messageId, fields] of streamMessages) {
+            if (!this.consumerActive(epoch)) return;
             const job = this.deserializeOriginReconciliationJob(messageId, fields);
             yield { messageId, job };
           }
         }
       } catch (err: any) {
+        if (!this.consumerActive(epoch)) return;
         // A re-created group or failed scan invalidates the local cursor.
         claimCursor = "0-0";
         if (this.isMissingConsumerGroupError(err)) {
