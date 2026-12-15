@@ -1,0 +1,32 @@
+name: Isolated durable volume recovery
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/isolated-durable-volume-recovery.yml'
+      - 'scripts/proof-isolated-durable-volume-recovery.sh'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [valkey, redpanda]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore disposable volume into separate service
+        env:
+          PAPEL_ISOLATED_RECOVERY: confirmed
+        run: bash scripts/proof-isolated-durable-volume-recovery.sh "${{ matrix.engine }}"
+      - name: Upload recovery evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: isolated-recovery-${{ matrix.engine }}
+          path: measurements/isolated-recovery/
+          if-no-files-found: error
+          retention-days: 30
