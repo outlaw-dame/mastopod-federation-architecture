@@ -422,14 +422,15 @@ export class RedisStreamsQueue extends CoreRedisStreamsQueue {
       const script = `
         -- Bounded admission: promote only while the ready stream has room.
         -- Due jobs beyond capacity stay in the durable delayed store.
-        local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, tonumber(ARGV[2]))
-        if #ids == 0 then return 0 end
+        -- Check due work before inspecting stream capacity. Do not fetch
+        -- scheduled payloads when the ready stream has no admission room.
+        if redis.call('ZCOUNT', KEYS[1], '-inf', ARGV[1]) == 0 then return 0 end
         local room = tonumber(ARGV[3]) - redis.call('XLEN', KEYS[3])
         if room <= 0 then return 0 end
-        local limit = math.min(room, #ids)
+        local limit = math.min(room, tonumber(ARGV[2]))
+        local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, limit)
         local promoted = 0
-        for i = 1, limit do
-          local id = ids[i]
+        for _, id in ipairs(ids) do
           local payload = redis.call('HGET', KEYS[2], id)
           if payload then
             local ok, job = pcall(cjson.decode, payload)
