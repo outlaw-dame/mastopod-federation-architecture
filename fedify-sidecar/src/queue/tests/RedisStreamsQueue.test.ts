@@ -81,6 +81,19 @@ describe("RedisStreamsQueue", () => {
     expect(admin.xGroupCreate).not.toHaveBeenCalled();
   });
 
+  it("closes all clients and releases a failed graceful socket", async () => {
+    const failure = Error("quit failed");
+    const failed = makeClient({quit: vi.fn().mockRejectedValue(failure)});
+    const clients = [makeClient(), failed, makeClient(), makeClient(), makeClient()];
+    fakeClients.push(...clients);
+    const queue = new RedisStreamsQueue();
+    await queue.connect();
+    await expect(queue.disconnect()).rejects.toBe(failure);
+    for (const client of clients) expect(client.quit).toHaveBeenCalledTimes(1);
+    expect(failed.destroy).toHaveBeenCalledTimes(1);
+    await expect(queue.consumeInbound()[Symbol.asyncIterator]().next()).rejects.toThrow("Queue not connected");
+  });
+
   it("fences a suspended consumer after disconnect and reopen without acknowledging pending work", async () => {
     const admin = makeClient();
     const fields = {
