@@ -196,3 +196,59 @@ describe("dispatcher continuity", () => {
     hub.shutdown();
   });
 });
+
+describe("publication discontinuity fencing", () => {
+  const topic = "feeds/public/unified";
+  const event = { topic, event: "canonical" as const, data: { n: 1 } };
+
+  it("blocks local replay during an unfenced gap, even without a later publication", async () => {
+    const store = new Fep3ab2ReplayStore(new MemoryRedis() as any);
+    const first = await store.append(event);
+    store.invalidateReplay();
+    await expect(store.replayAfter(first!.wireId, [topic])).rejects.toMatchObject({ reason: "retention_gap" });
+    await store.markGap();
+    await expect(store.replayAfter(first!.wireId, [topic])).rejects.toMatchObject({ reason: "retention_gap" });
+  });
+
+  it("fences the old sequence on restart and allows new cursors after reconciliation", async () => {
+    const redis = new MemoryRedis();
+    const old = new Fep3ab2ReplayStore(redis as any);
+    const cursor = await old.append(event);
+    const restarted = new Fep3ab2ReplayStore(redis as any);
+    await restarted.markGap();
+    await expect(restarted.replayAfter(cursor!.wireId, [topic])).rejects.toMatchObject({ reason: "retention_gap" });
+    const first = await restarted.append(event);
+    const second = await restarted.append(event);
+    expect(await restarted.replayAfter(first!.wireId, [topic])).toEqual([second]);
+  });
+
+  it("records the discontinuity immediately after the last append fails", async () => {
+    const redis = new MemoryRedis();
+    const store = new Fep3ab2ReplayStore(redis as any);
+    const cursor = await store.append(event);
+    const hub = new Fep3ab2EventHub();
+    vi.spyOn(store, "append").mockRejectedValueOnce(new Error("temporary failure"));
+    const mark = vi.spyOn(store, "markGap");
+    const dispatcher = new Fep3ab2Dispatcher(hub, store);
+    dispatcher.publish(event);
+    await vi.waitFor(async () => {
+      expect(mark).toHaveBeenCalledOnce();
+      const restarted = new Fep3ab2ReplayStore(redis as any);
+      await expect(restarted.replayAfter(cursor!.wireId, [topic])).rejects.toMatchObject({ reason: "retention_gap" });
+    });
+    hub.shutdown();
+  });
+
+  it("does not clear a newer discontinuity while an earlier fence is in progress", async () => {
+    const redis = new MemoryRedis();
+    const store = new Fep3ab2ReplayStore(redis as any);
+    const first = await store.append(event);
+    let release!: (value: number) => void;
+    vi.spyOn(redis, "incr").mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    const fence = store.markGap();
+    store.invalidateReplay();
+    release(2);
+    await fence;
+    await expect(store.replayAfter(first!.wireId, [topic])).rejects.toMatchObject({ reason: "retention_gap" });
+  });
+});

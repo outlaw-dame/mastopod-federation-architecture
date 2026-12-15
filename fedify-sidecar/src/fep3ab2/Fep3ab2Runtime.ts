@@ -48,7 +48,7 @@ export class Fep3ab2Runtime {
   private readonly topicRouter: Fep3ab2TopicRouter;
   private readonly mutationSubscriber: Fep3ab2SessionMutationSubscriber;
   private readonly privateRealtimeSubscriber: Fep3ab2PrivateRealtimeSubscriber;
-  private readonly unregisterObserver: () => void;
+  private unregisterObserver?: () => void;
 
   public constructor(private readonly options: Fep3ab2RuntimeOptions) {
     this.redis = new Redis(options.redisUrl);
@@ -94,9 +94,7 @@ export class Fep3ab2Runtime {
         this.topicRouter.handlePrivateRealtimeMessage(message);
       },
     );
-    this.unregisterObserver = options.streamSubscriptionService.registerEnvelopeObserver((envelope) => {
-      this.topicRouter.handleStreamEnvelope(envelope);
-    });
+    // Register the public observer only after startup fences the old replay generation.
 
     // FEP principal resolution forwards request metadata across an internal
     // authority boundary. Normalize the client address from the direct socket
@@ -120,6 +118,14 @@ export class Fep3ab2Runtime {
   }
 
   public async start(): Promise<void> {
+    if (this.unregisterObserver) return;
+    // A process restart cannot prove that all previous in-memory publications
+    // reached Redis. Fence old cursors before accepting HTTP connections.
+    // This is conservative reconciliation, not broker-backed recovery.
+    await this.replayStore.markGap();
+    this.unregisterObserver = this.options.streamSubscriptionService.registerEnvelopeObserver((envelope) => {
+      this.topicRouter.handleStreamEnvelope(envelope);
+    });
     this.eventHub.start();
     await this.mutationSubscriber.start();
     await this.privateRealtimeSubscriber.start();
@@ -127,7 +133,8 @@ export class Fep3ab2Runtime {
   }
 
   public async shutdown(): Promise<void> {
-    this.unregisterObserver();
+    this.unregisterObserver?.();
+    this.unregisterObserver = undefined;
     this.eventHub.shutdown();
     await Promise.allSettled([
       this.mutationSubscriber.close(),
