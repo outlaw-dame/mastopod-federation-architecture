@@ -207,6 +207,7 @@ export class RedisStreamsQueue {
 
   private isConnected = false;
   private consumerEpoch = 0;
+  private lifecycle: { kind: "connect" | "disconnect"; promise: Promise<void> } | null = null;
   private historySweepTimer: NodeJS.Timeout | null = null;
 
   constructor(config: QueueConfig = {}) {
@@ -272,7 +273,25 @@ export class RedisStreamsQueue {
     return this.isConnected && this.consumerEpoch === epoch;
   }
 
-  async connect(): Promise<void> {
+  // Coalesce adjacent identical requests and serialize opposite transitions.
+  // Keep the original rejection visible to callers without poisoning the next
+  // transition. An earlier QUIT must never close a subsequently opened socket.
+  private transition(kind: "connect" | "disconnect", work: () => Promise<void>): Promise<void> {
+    const previous = this.lifecycle;
+    if (previous?.kind === kind) return previous.promise;
+    const ready = previous ? previous.promise.catch(() => undefined) : Promise.resolve();
+    const operation = { kind, promise: ready.then(work) };
+    this.lifecycle = operation;
+    const clear = () => { if (this.lifecycle === operation) this.lifecycle = null; };
+    void operation.promise.then(clear, clear);
+    return operation.promise;
+  }
+
+  connect(): Promise<void> {
+    return this.transition("connect", () => this.connectClients());
+  }
+
+  private async connectClients(): Promise<void> {
     if (this.isConnected) return;
 
     const clients = this.queueClients();
@@ -293,8 +312,8 @@ export class RedisStreamsQueue {
       throw error;
     }
 
-    this.isConnected = true;
     await this.reclaimAcknowledgedHistory();
+    this.isConnected = true;
     this.historySweepTimer = setInterval(() => {
       void this.reclaimAcknowledgedHistory();
     }, HISTORY_SWEEP_INTERVAL_MS);
@@ -308,7 +327,11 @@ export class RedisStreamsQueue {
     });
   }
 
-  async disconnect(): Promise<void> {
+  disconnect(): Promise<void> {
+    return this.transition("disconnect", () => this.disconnectClients());
+  }
+
+  private async disconnectClients(): Promise<void> {
     if (!this.isConnected) return;
 
     if (this.historySweepTimer) {
