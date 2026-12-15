@@ -49,6 +49,8 @@ export class Fep3ab2ReplayStore {
   private readonly maxPayloadBytes: number;
   private readonly scanBatchSize: number;
   private readonly maxScanEvents: number;
+  private gapGeneration = 0;
+  private fencedGeneration = 0;
 
   public constructor(
     private readonly redis: Redis,
@@ -74,10 +76,26 @@ export class Fep3ab2ReplayStore {
     return !event.principal && isReplayableTopic(event.topic);
   }
 
+  /** Block local resume while a known publication discontinuity is not
+   * recorded. Redis sequence fencing is shared; this in-memory guard is not
+   * a distributed availability guarantee. */
+  public invalidateReplay(): void {
+    this.gapGeneration += 1;
+  }
+
   /** Reserve a missing sequence position so older cursors require reconciliation. */
   public async markGap(): Promise<void> {
+    this.invalidateReplay();
+    const generation = this.gapGeneration;
     const sequence = await this.redis.incr(this.sequenceKey());
     if (!Number.isSafeInteger(sequence) || sequence < 1) throw new Error("Invalid replay sequence");
+    this.fencedGeneration = Math.max(this.fencedGeneration, generation);
+  }
+
+  private assertReplayReady(): void {
+    if (this.fencedGeneration !== this.gapGeneration) {
+      throw new FepReplayGapError("retention_gap");
+    }
   }
 
   public async append(event: FepDispatchEvent): Promise<FepStoredReplayEvent | null> {
@@ -125,6 +143,8 @@ export class Fep3ab2ReplayStore {
     subscriptions: readonly FepSubscriptionTopic[],
   ): Promise<FepStoredReplayEvent[]> {
     if (!subscriptions.some(topic => !isPrivateStaticTopic(topic))) return [];
+    this.assertReplayReady();
+    const generation = this.gapGeneration;
     const lastSequence = parseReplayEventId(lastEventId);
     if (lastSequence === null) throw new FepReplayGapError("cursor_invalid");
 
@@ -159,6 +179,8 @@ export class Fep3ab2ReplayStore {
         results.push(stored);
       }
     }
+    this.assertReplayReady();
+    if (generation !== this.gapGeneration) throw new FepReplayGapError("retention_gap");
     return results;
   }
 

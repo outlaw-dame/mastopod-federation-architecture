@@ -39,29 +39,18 @@ export class Fep3ab2Dispatcher {
         pendingReplayPublishes: this.pendingReplayPublishes,
       });
       metrics.fepStreamingReplayRequestsTotal.inc({ outcome: "queue_saturated" });
-      this.gapPending = true;
-      this.eventHub.requirePublicResync();
+      this.invalidateReplay();
       return;
     }
 
     this.pendingReplayPublishes += 1;
     this.replayTail = this.replayTail
       .then(async () => {
-        if (this.gapPending) {
-          // Keep a coalesced discontinuity in the existing Redis sequence.
-          // Never advance a live cursor past a known unrecorded publication.
-          this.gapPending = false;
-          try {
-            await this.replayStore.markGap();
-          } catch (error) {
-            this.gapPending = true;
-            throw error;
-          }
-        }
+        await this.flushGap();
         const stored = await this.replayStore.append(event);
         if (!stored) {
-          this.gapPending = true;
-          this.eventHub.requirePublicResync();
+          this.invalidateReplay();
+          await this.flushGap();
           return;
         }
         // A concurrent queue overflow while Redis was writing invalidates
@@ -72,18 +61,37 @@ export class Fep3ab2Dispatcher {
         }
         this.eventHub.publish({ ...event, id: stored.wireId });
       })
-      .catch((error: unknown) => {
+      .catch(async (error: unknown) => {
         logger.error("FEP-3ab2 replay persistence failed; requiring reconciliation", {
           topic: event.topic,
           event: event.event,
           error: error instanceof Error ? error.message : String(error),
         });
         metrics.fepStreamingReplayRequestsTotal.inc({ outcome: "persist_failed" });
-        this.gapPending = true;
-        this.eventHub.requirePublicResync();
+        this.invalidateReplay();
+        // Attempt the fence even if this was the final publication. If Redis
+        // is unavailable, local resume stays closed and the next write retries.
+        try { await this.flushGap(); } catch { /* retain pending discontinuity */ }
       })
       .finally(() => {
         this.pendingReplayPublishes = Math.max(0, this.pendingReplayPublishes - 1);
       });
+  }
+
+  private invalidateReplay(): void {
+    this.gapPending = true;
+    this.replayStore.invalidateReplay();
+    this.eventHub.requirePublicResync();
+  }
+
+  private async flushGap(): Promise<void> {
+    if (!this.gapPending) return;
+    this.gapPending = false;
+    try {
+      await this.replayStore.markGap();
+    } catch (error) {
+      this.gapPending = true;
+      throw error;
+    }
   }
 }
