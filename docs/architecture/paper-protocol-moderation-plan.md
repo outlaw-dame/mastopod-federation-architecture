@@ -126,8 +126,12 @@ Do not deploy an older pinned image expecting these new flags to work.
 ## Community safety v2 — hashtag and semantic review
 
 A new uninitialized MRF store can select `MRF_BOOTSTRAP_PROFILE=community-safety-v2`.
-Existing configurations are preserved, including v1. Upgrade an existing
-operator configuration through a reviewed settings change, not blind overwrite.
+An explicit v2 request upgrades only the untouched system v1 dry-run default
+through atomic compare-and-set. Customized or disabled policies are preserved.
+Startup evidence distinguishes the requested profile from the persisted keyword
+profile without logging rules or content. A v2 request alone is not evidence of
+activation. Upgrade custom operator configurations through a reviewed settings
+change, not blind overwrite.
 AP-only concepts have literal, normalized exact-hashtag and semantic variants.
 Ranked semantic matching is limited to label action and 32 concepts; exact
 literal evidence wins, otherwise the highest threshold-qualified score across

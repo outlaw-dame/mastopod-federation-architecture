@@ -1,7 +1,7 @@
 import { Redis } from "ioredis";
 import { ulid } from "ulid";
 import type { Logger } from "pino";
-import { ensureDefaultModuleConfigs } from "./bootstrap.js";
+import { ensureDefaultModuleConfigs, readEffectiveCommunityProfile } from "./bootstrap.js";
 import { resolveMrfBootstrapProfile } from "./community-safety-profile.js";
 import { LoggerMRFAuditSink } from "./audit-sinks.js";
 import {
@@ -79,6 +79,13 @@ export async function registerMrfAdminIntegration(options: RegisterOptions): Pro
     async () => ensureDefaultModuleConfigs(store, now, options.bootstrapProfile),
     { retries: 4, baseMs: 100, maxMs: 2000 },
   );
+
+  const effectiveCommunityProfile = await withRetry(
+    () => readEffectiveCommunityProfile(store),
+    { retries: 4, baseMs: 100, maxMs: 2000 },
+  );
+  options.logger.info({ requestedProfile: options.bootstrapProfile ?? "standard", effectiveCommunityProfile },
+    "MRF persisted keyword profile verified");
 
   if (!registerAdminRoutes) {
     options.logger.info({ storeMode: options.storeMode, profile: options.bootstrapProfile ?? "standard" },

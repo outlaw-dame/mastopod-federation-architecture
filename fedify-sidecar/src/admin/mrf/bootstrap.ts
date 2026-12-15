@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { listRegistrations } from "./registry/index.js";
+import { getRegistration, listRegistrations } from "./registry/index.js";
 import type { MRFAdminStore } from "./store.js";
 import { COMMUNITY_SAFETY_PROFILE, COMMUNITY_SEMANTIC_PROFILE, communitySafetyKeywordDefaults, resolveMrfBootstrapProfile } from "./community-safety-profile.js";
 
@@ -49,4 +49,25 @@ export async function ensureDefaultModuleConfigs(
       revision: 0,
     });
   }
+}
+
+/** Read persisted policy rather than treating a requested profile as active.
+ * Return only a fixed classification; never log operator rules or content.
+ */
+export async function readEffectiveCommunityProfile(store: MRFAdminStore):
+  Promise<typeof COMMUNITY_SAFETY_PROFILE | typeof COMMUNITY_SEMANTIC_PROFILE | "custom-or-disabled" | "missing"> {
+  const current = await store.getModuleConfig("keyword-filter");
+  if (!current) return "missing";
+  const registration = getRegistration("keyword-filter");
+  if (!registration || current.enabled !== true || current.mode !== "dry-run" ||
+      current.priority !== registration.manifest.defaultPriority || current.stopOnMatch !== false) {
+    return "custom-or-disabled";
+  }
+  for (const semantic of [false, true]) {
+    const expected = registration.validateAndNormalizeConfig(communitySafetyKeywordDefaults(semantic)).config;
+    if (isDeepStrictEqual(current.config, expected)) {
+      return semantic ? COMMUNITY_SEMANTIC_PROFILE : COMMUNITY_SAFETY_PROFILE;
+    }
+  }
+  return "custom-or-disabled";
 }
