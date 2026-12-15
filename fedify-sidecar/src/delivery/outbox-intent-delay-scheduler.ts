@@ -196,21 +196,21 @@ export class RedisOutboxIntentDelayScheduler implements OutboxIntentDelaySchedul
               dlqRoom = tonumber(ARGV[4]) - redis.call('XLEN', KEYS[4])
             end
             if dlqRoom > 0 then
-            local reason = payload and 'Corrupt delayed outbox-intent payload' or 'Orphaned delayed outbox-intent schedule entry'
-            local diagnostic = cjson.encode({
-              intentId = id,
-              delayedPayload = payload or cjson.null,
-              scheduler = 'outbox-intent-delayed-v1'
-            })
-            redis.call(
-              'XADD', KEYS[4], '*',
-              'type', 'outbox_intent',
-              'id', id,
-              'reason', reason,
-              'timestamp', ARGV[1],
-              'data', diagnostic
-            )
-            dlqRoom = dlqRoom - 1
+              local reason = payload and 'Corrupt delayed outbox-intent payload' or 'Orphaned delayed outbox-intent schedule entry'
+              local diagnostic = cjson.encode({
+                intentId = id,
+                delayedPayload = payload or cjson.null,
+                scheduler = 'outbox-intent-delayed-v1'
+              })
+              redis.call(
+                'XADD', KEYS[4], '*',
+                'type', 'outbox_intent',
+                'id', id,
+                'reason', reason,
+                'timestamp', ARGV[1],
+                'data', diagnostic
+              )
+              dlqRoom = dlqRoom - 1
             else
               -- Full DLQ: keep the bad entry in the delayed store for review
               -- instead of trimming older dead letters.
