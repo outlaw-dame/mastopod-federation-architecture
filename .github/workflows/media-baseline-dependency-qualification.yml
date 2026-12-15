@@ -1,0 +1,88 @@
+name: Media baseline dependency qualification
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/media-baseline-dependency-qualification.yml'
+      - 'media-pipeline-sidecar/package*.json'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      redis:
+        image: valkey/valkey:9.1.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 20
+    defaults:
+      run:
+        working-directory: media-pipeline-sidecar
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Resolve compatible dependency repairs without force
+        run: |
+          set -euo pipefail
+          cp package.json "$RUNNER_TEMP/media-prior-package.json"
+          cp package-lock.json "$RUNNER_TEMP/media-prior-lock.json"
+          audit_snapshot() {
+            local target="$1"
+            shift
+            local status=0
+            npm audit --json "$@" > "$target" || status=$?
+            if [ "$status" -gt 1 ]; then return "$status"; fi
+            node -e 'const a=require(process.argv[1]);if(a.error || !a.metadata?.vulnerabilities || !a.vulnerabilities)throw Error("Invalid audit result")' "$target"
+          }
+          audit_snapshot "$RUNNER_TEMP/media-baseline.json"
+          status=0
+          npm audit fix --package-lock-only --ignore-scripts --no-fund || status=$?
+          if [ "$status" -gt 1 ]; then exit "$status"; fi
+          audit_snapshot "$RUNNER_TEMP/media-candidate.json"
+          audit_snapshot "$RUNNER_TEMP/media-candidate-production.json" --omit=dev
+          node <<'NODE'
+          const fs = require('node:fs');
+          const crypto = require('node:crypto');
+          const dir = process.env.RUNNER_TEMP;
+          const priorBytes = fs.readFileSync(dir + '/media-prior-lock.json');
+          const prior = JSON.parse(priorBytes), next = require('./package-lock.json');
+          const changed = Object.fromEntries(Object.entries(next.packages).filter(([k,v]) => JSON.stringify(v) !== JSON.stringify(prior.packages[k])));
+          const removed = Object.keys(prior.packages).filter(k => !(k in next.packages));
+          const baseline = require(dir + '/media-baseline.json');
+          const candidate = require(dir + '/media-candidate.json');
+          const production = require(dir + '/media-candidate-production.json');
+          const summarize = a => Object.fromEntries(Object.entries(a.vulnerabilities).map(([k,v]) => [k,{severity:v.severity,fixAvailable:v.fixAvailable}]));
+          console.log('MEDIA_AUDIT_RESULT=' + JSON.stringify({ baseline:baseline.metadata.vulnerabilities, candidate:candidate.metadata.vulnerabilities, production:production.metadata.vulnerabilities, remaining:summarize(candidate) }));
+          console.log('MEDIA_LOCK_BASE_SHA256=' + crypto.createHash('sha256').update(priorBytes).digest('hex'));
+          console.log('MEDIA_MANIFEST=' + JSON.stringify(require('./package.json')));
+          console.log('MEDIA_LOCK_REMOVED=' + JSON.stringify(removed));
+          for (const [key,value] of Object.entries(changed)) console.log('MEDIA_LOCK_ENTRY=' + JSON.stringify([key,value]));
+          if (production.metadata.vulnerabilities.high || production.metadata.vulnerabilities.critical) console.log('::warning::Production dependency admission remains blocked by high or critical findings');
+          NODE
+      - name: Install system FFmpeg and verify required encoders
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          ffmpeg -hide_banner -encoders | grep -E ' (libsvtav1|libopus) '
+      - name: Install locked candidate and run regression checks
+        env:
+          TEST_FFMPEG_SVTAV1: /usr/bin/ffmpeg
+          MEDIA_TEST_REQUIRE_AV1: 'true'
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build

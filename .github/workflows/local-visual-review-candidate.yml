@@ -1,0 +1,83 @@
+name: Local visual review candidate
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - 'media-pipeline-sidecar/src/processing/localVisualReview.ts'
+      - 'media-pipeline-sidecar/scripts/qualifyLocalVisualReview.ts'
+      - 'media-pipeline-sidecar/tests/localVisualReview.test.ts'
+      - 'media-pipeline-sidecar/package*.json'
+      - '.github/workflows/local-visual-review-candidate.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Resolve isolated candidate dependency tree
+        working-directory: media-pipeline-sidecar
+        run: |
+          set -euo pipefail
+          audit_snapshot() {
+            local target="$1"
+            shift
+            local status=0
+            npm audit --json "$@" > "$target" || status=$?
+            if [ "$status" -gt 1 ]; then return "$status"; fi
+            node -e 'const a=require(process.argv[1]);if(a.error || !a.metadata?.vulnerabilities || !a.vulnerabilities)throw Error("Invalid or unavailable dependency audit")' "$target"
+          }
+          audit_snapshot "$RUNNER_TEMP/baseline-audit.json"
+          audit_snapshot "$RUNNER_TEMP/baseline-production-audit.json" --omit=dev
+          cp package-lock.json "$RUNNER_TEMP/prior-lock.json"
+          npm install --package-lock-only --ignore-scripts --save-exact onnxruntime-web@1.31.1 pdq-wasm@0.1.0
+          node -e 'const fs=require("node:fs");const a=JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP+"/prior-lock.json"));const b=require("./package-lock.json");const changed=Object.fromEntries(Object.entries(b.packages).filter(([k,v])=>JSON.stringify(v)!==JSON.stringify(a.packages[k])));console.log("CANDIDATE_LOCK_DELTA="+JSON.stringify({changed,removed:Object.keys(a.packages).filter(k=>!(k in b.packages))}));'
+          npm ci --ignore-scripts
+          audit_snapshot "$RUNNER_TEMP/candidate-audit.json"
+          audit_snapshot "$RUNNER_TEMP/candidate-production-audit.json" --omit=dev
+          node <<'NODE'
+          const path = require('node:path');
+          const dir = process.env.RUNNER_TEMP;
+          const read = name => require(path.join(dir, name + '-audit.json'));
+          const summarize = audit => Object.fromEntries(Object.entries(audit.vulnerabilities).map(([name, item]) => [name, {
+            severity: item.severity,
+            direct: item.isDirect,
+            nodes: item.nodes,
+            fixAvailable: Boolean(item.fixAvailable),
+          }]));
+          for (const suffix of ['', '-production']) {
+            const baseline = read('baseline' + suffix), candidate = read('candidate' + suffix);
+            const prior = summarize(baseline), next = summarize(candidate);
+            const changed = Object.fromEntries(Object.entries(next).filter(([name, value]) => JSON.stringify(value) !== JSON.stringify(prior[name])));
+            const resolved = Object.keys(prior).filter(name => !(name in next));
+            console.log('AUDIT_COMPARISON=' + JSON.stringify({ scope: suffix ? 'production' : 'all', baseline: baseline.metadata.vulnerabilities, candidate: candidate.metadata.vulnerabilities, baselinePackages: prior, candidatePackages: next, changed, resolved }));
+            if (candidate.metadata.vulnerabilities.high || candidate.metadata.vulnerabilities.critical) {
+              console.log('::warning::Candidate remains ineligible for production dependency admission pending remediation and fresh qualification.');
+            }
+          }
+          NODE
+      - name: Verify pinned model bytes
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 2 --max-time 90 --proto '=https' --proto-redir '=https' -o "$RUNNER_TEMP/visual-review.onnx" 'https://huggingface.co/OwenElliott/image-safety-classifier-xs/resolve/606ad3dfd6a023215e3ab0797040437cc365977b/onnx/image-safety-classifier-xs.onnx'
+          printf '%s  %s\n' '8c28c49d9075f3ad15ebdc2961f02d5b3f99be944815b848b49c9f0e6f3fb689' "$RUNNER_TEMP/visual-review.onnx" | sha256sum --check
+      - name: Real CPU inference and sampled video smoke
+        working-directory: media-pipeline-sidecar
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          export FFMPEG_PATH=/usr/bin/ffmpeg FFPROBE_PATH=/usr/bin/ffprobe
+          "$FFMPEG_PATH" -version
+          "$FFPROBE_PATH" -version
+          export MEDIA_LOCAL_VISUAL_REVIEW_MODEL_PATH="$RUNNER_TEMP/visual-review.onnx"
+          npm run typecheck
+          node --import tsx --test tests/localVisualReview.test.ts
+          node --import tsx scripts/qualifyLocalVisualReview.ts

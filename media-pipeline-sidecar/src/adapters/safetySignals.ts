@@ -12,6 +12,8 @@ const SAFETY_SOURCES = new Set([
   'safe-browsing',
   'cloudflare-csam',
   'pdq-hash',
+  'local-visual-review-v1',
+  'local-pdq-candidate-v1',
 ] as const);
 
 const MAX_SIGNAL_COUNT = 8;
@@ -19,7 +21,7 @@ const MAX_LABEL_COUNT = 16;
 const MAX_LABEL_LENGTH = 64;
 
 export interface SafetySignal {
-  source: 'google-vision' | 'google-video' | 'safe-browsing' | 'cloudflare-csam' | 'pdq-hash';
+  source: 'google-vision' | 'google-video' | 'safe-browsing' | 'cloudflare-csam' | 'pdq-hash' | 'local-visual-review-v1' | 'local-pdq-candidate-v1';
   labels: string[];
   confidence?: number;
   raw?: unknown;
@@ -37,12 +39,16 @@ export interface SafetySignalAdapter {
 export async function runSafetyAdapters(
   adapters: SafetySignalAdapter[],
   input: {
+    /** External adapters must never see private URLs or bytes. Missing visibility is not public. */
+    visibility?: 'public' | 'private';
     url?: string;
     buffer?: Buffer;
     mimeType?: string;
   }
 ): Promise<SafetySignal[]> {
-  const settled = await Promise.allSettled(adapters.map((adapter) => adapter.execute(input)));
+  if (input.visibility !== 'public') return [];
+  const { visibility: _visibility, ...publicInput } = input;
+  const settled = await Promise.allSettled(adapters.map((adapter) => adapter.execute(publicInput)));
   const results: SafetySignal[] = [];
   for (let i = 0; i < settled.length; i += 1) {
     const outcome = settled[i];

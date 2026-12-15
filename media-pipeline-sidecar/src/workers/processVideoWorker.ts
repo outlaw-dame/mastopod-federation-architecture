@@ -1,6 +1,9 @@
 import path from 'node:path';
 import { MediaStreams } from '../contracts/MediaStreams';
 import { logger } from '../logger';
+import { reviewPublicVideo } from '../processing/localVisualReview';
+import { parseSafetySignals, serializeSafetySignals } from '../adapters/safetySignals';
+import { config } from '../config/config';
 import { processVideoFile, stripVideoContainerMetadata, videoExtensionForMime } from '../processing/video';
 import { convertGifToMp4 } from '../processing/gifVideo';
 import { enqueue } from '../queue/producer';
@@ -99,6 +102,8 @@ runSecureWorker({
       }
 
       const processed = await processVideoFile(sourcePath, sourceMimeType);
+      const localSignals = await reviewPublicVideo(sourcePath, message.visibility === 'public' ? 'public' : 'private');
+      const publicSignals = message.visibility === 'public' ? serializeSafetySignals([...localSignals, ...parseSafetySignals(message.signals)], config.maxSignalPayloadBytes) : '[]';
 
       if (!shouldUploadDerivatives(visibility)) {
         // No private store: private video never leaves the pod; skip
@@ -128,7 +133,7 @@ runSecureWorker({
           streamingManifests: '',
           mimeType: processed.mimeType,
           size: String(processed.size),
-          signals: message.signals || '[]'
+          signals: publicSignals
         });
         deleteTransientOnExit = true;
         return;
@@ -163,7 +168,7 @@ runSecureWorker({
         mimeType: processed.mimeType,
         presentation,
         size: String(processed.size),
-        signals: message.signals || '[]'
+        signals: publicSignals
       });
 
       deleteTransientOnExit = true;
@@ -215,7 +220,7 @@ async function finalizeAudio(
     mimeType: audio.mimeType,
     size: String(audio.size),
     duration: audio.duration || '',
-    signals: message.signals || '[]'
+    signals: visibility === 'public' ? message.signals || '[]' : '[]'
   };
 
   if (!shouldUploadDerivatives(visibility)) {

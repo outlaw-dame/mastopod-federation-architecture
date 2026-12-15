@@ -76,6 +76,27 @@ describe("FedifyFederationAdapter outbound delivery", () => {
     vi.clearAllMocks();
   });
 
+  it("exposes only a stable HTTP facade rather than native queue or direct-send APIs", () => {
+    const adapter = makeAdapter();
+    const http = adapter.getFederation();
+    expect(Object.keys(http)).toEqual(["fetch"]);
+    expect(Object.isFrozen(http)).toBe(true);
+    expect(adapter.getFederation()).toBe(http);
+    expect(http.fetch).toBeTypeOf("function");
+  });
+
+  it("returns one transient delivery failure without internal retry orchestration", async () => {
+    vi.mocked(request).mockResolvedValue({
+      statusCode: 503, headers: { "retry-after": "3" }, body: makeBody("unavailable"),
+    } as never);
+    const adapter = makeAdapter();
+    const input = makeDeliveryInput();
+    const result = await adapter.deliverOutbound(input);
+    expect(result).toMatchObject({success:false, permanent:false,statusCode:503,retryAfterMs:3000});
+    expect(input.signHttpRequest).toHaveBeenCalledTimes(1);
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
   it("delivers through the Fedify adapter using ActivityPods signing headers", async () => {
     vi.mocked(request).mockResolvedValue({
       statusCode: 202,

@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { Kafka, logLevel } from "kafkajs";
 import Redis from "ioredis";
 import { ensureDefaultModuleConfigs } from "../src/admin/mrf/bootstrap.js";
+import { COMMUNITY_SAFETY_PROFILE, COMMUNITY_SEMANTIC_PROFILE } from "../src/admin/mrf/community-safety-profile.js";
 import { RedisMRFAdminStore } from "../src/admin/mrf/store.redis.js";
 import { evaluateActivityPubSubjectPolicy } from "../src/mrf/ActivityPubSubjectPolicy.js";
 import { evaluateMediaSignalPolicy } from "../src/media/MediaSignalPolicy.js";
@@ -77,6 +78,34 @@ try {
   await admin.connect();
   assert.equal(await admin.createTopics({ waitForLeaders: true, topics: [{ topic, numPartitions: 1, replicationFactor: 1 }] }), true);
   await ensureDefaultModuleConfigs(store, () => new Date().toISOString());
+  // Prove v2 migration against actual Valkey with two independent connections.
+  const otherRedis = redis.duplicate();
+  otherRedis.on("error", () => undefined);
+  try {
+    const migrationPrefix = prefix + ":migration";
+    const first = new RedisMRFAdminStore(redis, { prefix: migrationPrefix });
+    const second = new RedisMRFAdminStore(otherRedis, { prefix: migrationPrefix });
+    const now = () => new Date().toISOString();
+    await ensureDefaultModuleConfigs(first, now, COMMUNITY_SAFETY_PROFILE);
+    const v1 = await first.getModuleConfig("keyword-filter");
+    assert(v1);
+    await Promise.all([ensureDefaultModuleConfigs(first, now, COMMUNITY_SEMANTIC_PROFILE),
+      ensureDefaultModuleConfigs(second, now, COMMUNITY_SEMANTIC_PROFILE)]);
+    const v2 = await second.getModuleConfig("keyword-filter");
+    assert(v2);
+    assert.equal(v2.revision, 1);
+    assert.equal(v2.mode, "dry-run");
+    assert.equal(v2.config.action, "label");
+    assert.equal(v2.config.matchStrategy, "best");
+    assert.deepEqual(await first.getModuleConfig("keyword-filter"), v2);
+    assert.equal(await first.compareAndSetModuleConfig("keyword-filter", v1, v2), false);
+    const edited = { ...v2, enabled: false, revision: 2, updatedBy: "fixture-operator" };
+    await second.setModuleConfig("keyword-filter", edited);
+    assert.equal(await first.compareAndSetModuleConfig("keyword-filter", v2, { ...v2, revision: 2 }), false);
+    await ensureDefaultModuleConfigs(first, now, COMMUNITY_SEMANTIC_PROFILE);
+    assert.deepEqual(await second.getModuleConfig("keyword-filter"), edited);
+    console.log("MRF_PROFILE_MIGRATION_PROOF=" + JSON.stringify({ concurrentReplicas: true, staleWriteRejected: true, operatorEditPreserved: true, revision: v2.revision, mode: v2.mode }));
+  } finally { otherRedis.disconnect(); }
   const ap = await store.getModuleConfig("activitypub-subject-policy");
   assert(ap);
   await store.setModuleConfig("activitypub-subject-policy", { ...ap, enabled: true, mode: "enforce",

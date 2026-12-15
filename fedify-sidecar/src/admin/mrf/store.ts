@@ -12,6 +12,8 @@ export interface MRFAdminStore {
 
   getModuleConfig(moduleId: string): Promise<MRFModuleConfig | null>;
   setModuleConfig(moduleId: string, config: MRFModuleConfig): Promise<void>;
+  /** Atomically replace only the exact observed configuration. Unsupported stores must skip migrations. */
+  compareAndSetModuleConfig?(moduleId: string, expected: MRFModuleConfig, next: MRFModuleConfig): Promise<boolean>;
 
   getChainConfig(): Promise<MRFChainConfig>;
   setChainConfig(config: MRFChainConfig): Promise<void>;

@@ -71,6 +71,14 @@ export class RedisMRFAdminStore implements MRFAdminStore {
     await this.withStoreRetry(() => this.redis.set(this.moduleConfigKey(moduleId), JSON.stringify(config)));
   }
 
+  async compareAndSetModuleConfig(moduleId: string, expected: MRFModuleConfig, next: MRFModuleConfig): Promise<boolean> {
+    // Compare exact persisted bytes in the same Redis operation as the write.
+    // Unexpected serialization or a concurrent change safely prevents migration.
+    const script = "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end; redis.call('SET', KEYS[1], ARGV[2]); return 1";
+    const result = await this.withStoreRetry(() => this.redis.eval(script, 1, this.moduleConfigKey(moduleId), JSON.stringify(expected), JSON.stringify(next)));
+    return result === 1;
+  }
+
   async getChainConfig(): Promise<MRFChainConfig> {
     const key = this.chainConfigKey();
     const existing = safeParse<MRFChainConfig>(await this.withStoreRetry(() => this.redis.get(key)));

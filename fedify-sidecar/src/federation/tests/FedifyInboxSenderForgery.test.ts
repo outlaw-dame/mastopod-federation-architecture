@@ -168,6 +168,49 @@ describe("Fedify inbox: sender forgery is rejected (GHSA-q9f8-5hc7-898f)", () =>
     expect(enqueue.mock.calls[0]?.[0]).toMatchObject({ verifiedActorUri: VICTIM, path: "/inbox" });
   });
 
+  it("does not acknowledge a verified inbox request until the durable handoff resolves", async () => {
+    let release!: () => void;
+    let entered!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const enqueue = vi.fn(async () => {
+      entered();
+      await new Promise<void>(resolve => { release = resolve; });
+      return { envelopeId: "durable" };
+    });
+    const app = buildApp(enqueue);
+    try {
+      let finished = false;
+      const response = deliver(app, createActivity(VICTIM), victimKeys.privateKey, VICTIM_KEY)
+        .then(result => { finished = true; return result; });
+      await started;
+      await Promise.resolve();
+      expect(finished).toBe(false);
+      release();
+      expect((await response).statusCode).toBeLessThan(300);
+      expect(enqueue).toHaveBeenCalledTimes(1);
+    } finally {
+      release?.();
+      await app.close();
+    }
+  });
+
+  it("returns an unsuccessful response when durable handoff fails and accepts a subsequent retry", async () => {
+    const enqueue = vi.fn().mockRejectedValueOnce(Error("fixture queue unavailable"))
+      .mockResolvedValue({ envelopeId: "retried" });
+    const app = buildApp(enqueue);
+    try {
+      const activity = createActivity(VICTIM);
+      const failed = await deliver(app, activity, victimKeys.privateKey, VICTIM_KEY);
+      expect(failed.statusCode).toBeGreaterThanOrEqual(500);
+      expect(enqueue).toHaveBeenCalledTimes(1);
+      const retried = await deliver(app, activity, victimKeys.privateKey, VICTIM_KEY);
+      expect(retried.statusCode).toBeLessThan(300);
+      expect(enqueue).toHaveBeenCalledTimes(2);
+    } finally {
+      await app.close();
+    }
+  });
+
   it("rejects a key document that claims the victim as owner but is not listed by the victim", async () => {
     const enqueue = vi.fn().mockResolvedValue({ envelopeId: "env-2" });
     const app = buildApp(enqueue);
