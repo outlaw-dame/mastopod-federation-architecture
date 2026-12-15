@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Redis } from "ioredis";
 import type { LabelerAuthority } from "./labeler-authority.js";
-import { decodeVerifiedExternalLabelFrame } from "./label-stream-frame.js";
+import { decodeVerifiedExternalLabelFrame, MAX_EXTERNAL_LABEL_FRAME_BYTES } from "./label-stream-frame.js";
 import { labelerDidDocumentUrl } from "./labeler-did-resolution.js";
 
 // Qualification journal only: a bounded, reconstructable receipt buffer on
@@ -56,6 +56,8 @@ export class ExternalLabelReceiptJournal {
   }
   async append(expected: number, bytes: Uint8Array, authority: Readonly<LabelerAuthority>): Promise<ExternalLabelAppendResult> {
     if (!Number.isSafeInteger(expected) || expected < 0) throw Error("Invalid expected external label cursor");
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength > MAX_EXTERNAL_LABEL_FRAME_BYTES)
+      throw Error("External label receipt byte bound");
     const frame = Buffer.from(bytes);
     const { seq } = decodeVerifiedExternalLabelFrame(frame, authority);
     if (seq < expected) throw Error("External label sequence regressed");
