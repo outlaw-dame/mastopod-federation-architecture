@@ -412,3 +412,35 @@ describe("evaluateKeywordFilter — minContentLength", () => {
     expect(await evaluateKeywordFilter(mrf, { ...BASE_INPUT, text: "spam" }, { now: NOW })).toBeNull();
   });
 });
+
+describe("structured hashtags and review-only semantic ranking", () => {
+  it("matches explicit metadata tags even without body text; never matches a longer tag", async () => {
+    const store = await makeStore({ rules: [rule({ pattern: "#misogynoir" })], action: "label" });
+    expect(await evaluateKeywordFilter(store, { ...BASE_INPUT, text: null, hashtags: ["#MISOGYNOIR"] })).toMatchObject({ matchedField: "hashtag" });
+    expect(await evaluateKeywordFilter(store, { ...BASE_INPUT, text: "#misogynoirawareness" })).toBeNull();
+    expect(await evaluateKeywordFilter(store, { ...BASE_INPUT, text: "#misogynoir" })).toMatchObject({ matchedField: "hashtag" });
+  });
+  it("matches Unicode word boundaries without matching a substring of a word", async () => {
+    const store = await makeStore({ rules: [rule({ pattern: "猫", wholeWord: true })] });
+    expect(await evaluateKeywordFilter(store, { ...BASE_INPUT, text: "猫" })).not.toBeNull();
+    expect(await evaluateKeywordFilter(store, { ...BASE_INPUT, text: "小猫咪" })).toBeNull();
+  });
+  it("ranks the strongest semantic match across bounded article windows", async () => {
+    const tail = "unique-final-sentence-for-ranking";
+    tryEmbedMock.mockImplementation(async (value) => {
+      if (value === "rank candidate one") return new Float32Array([0.8, 0.6, 0, 0]);
+      if (value === "rank candidate two") return VEC_A;
+      return value.includes(tail) ? VEC_A : new Float32Array([0, 0, 1, 0]);
+    });
+    const store = await makeStore({ matchStrategy: "best", action: "label", rules: [
+      rule({ pattern: "rank candidate one", semantic: true }),
+      rule({ pattern: "rank candidate two", semantic: true }),
+    ] }, "dry-run");
+    expect(await evaluateKeywordFilter(store, { ...BASE_INPUT, text: "ordinary sentence. ".repeat(100) + tail }))
+      .toMatchObject({ matchedPattern: "rank candidate two", similarity: 1, appliedAction: "accept" });
+  });
+  it("does not turn review-only semantic ranking into automatic rejection", async () => {
+    const store = await makeStore({ matchStrategy: "best", action: "reject", rules: [rule({ pattern: "spam", semantic: true })] });
+    await expect(evaluateKeywordFilter(store, { ...BASE_INPUT, text: "spam" })).rejects.toThrow("requires label action");
+  });
+});

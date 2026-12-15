@@ -56,15 +56,15 @@ runSecureWorker({
       await refuseTakenDownContent(fileHash);
       // Same bytes may be under removal as unviewed remote media: wait it out.
       if (!isRemoteOwner(message.ownerId)) await pinAssetForWriteBestEffort(redis as unknown as AssetGcStore, fileHash);
-      const existingSignals = visibility === 'public' ? parseSafetySignals(message.signals) : [];
-      const localSignals = await reviewPublicImage(processed.buffer, visibility);
+      const existingSignals = message.visibility === 'public' ? parseSafetySignals(message.signals) : [];
+      const localSignals = await reviewPublicImage(processed.buffer, message.visibility === 'public' ? 'public' : 'private');
 
       if (!shouldUploadDerivatives(visibility)) {
         // No private store: private media never leaves the pod. The pipeline
         // still extracts metadata and safety signals; the pod keeps serving
         // the original behind its own access check.
         const contentSignals = await runSafetyAdapters(safetyAdapters, {
-          visibility,
+          visibility: message.visibility === 'public' ? 'public' : 'private',
           buffer: processed.buffer,
           mimeType: 'image/webp'
         });
@@ -116,7 +116,7 @@ runSecureWorker({
 
       const canonicalUrl = buildMediaObjectUrl(original.key);
       const contentSignals = await runSafetyAdapters(safetyAdapters, {
-        visibility,
+        visibility: message.visibility === 'public' ? 'public' : 'private',
         // Only public URLs and bytes are shown to third-party safety services.
         url: visibility === 'public' ? canonicalUrl : undefined,
         buffer: processed.buffer,

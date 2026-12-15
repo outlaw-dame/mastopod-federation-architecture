@@ -102,8 +102,8 @@ runSecureWorker({
       }
 
       const processed = await processVideoFile(sourcePath, sourceMimeType);
-      const localSignals = await reviewPublicVideo(sourcePath, visibility);
-      const publicSignals = visibility === 'public' ? serializeSafetySignals([...localSignals, ...parseSafetySignals(message.signals)], config.maxSignalPayloadBytes) : '[]';
+      const localSignals = await reviewPublicVideo(sourcePath, message.visibility === 'public' ? 'public' : 'private');
+      const publicSignals = message.visibility === 'public' ? serializeSafetySignals([...localSignals, ...parseSafetySignals(message.signals)], config.maxSignalPayloadBytes) : '[]';
 
       if (!shouldUploadDerivatives(visibility)) {
         // No private store: private video never leaves the pod; skip
