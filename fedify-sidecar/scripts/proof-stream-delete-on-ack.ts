@@ -199,6 +199,155 @@ try {
   assert(refused, "queue started on a stream with two consumer groups");
   evidence["groupCardinalityGuard"] = { refused };
 
+
+  // 9. Real-server multi-consumer qualification. Same single consumer group,
+  // distinct consumer IDs, disjoint fixture keys; no production data, network
+  // federation, global cache flush, or artificial processing sleep.
+  if (process.env["CI"] === "true" && redisUrl === "redis://127.0.0.1:6379") {
+  const count = 180;
+  const percentile = (values: number[], p: number) =>
+    [...values].sort((a, b) => a - b)[Math.ceil(values.length * p) - 1] ?? 0;
+  async function qualifyReplicas(replicas: 1 | 3, sample: number) {
+    const stem = key(`replicas:${replicas}:${sample}`);
+    const config = {
+      ...queueConfig,
+      inboundStreamKey: stem + ":inbound", outboundStreamKey: stem + ":outbound",
+      outboxIntentStreamKey: stem + ":intent", originReconcileStreamKey: stem + ":origin",
+      inboundDlqStreamKey: stem + ":dlq-in", outboundDlqStreamKey: stem + ":dlq-out",
+      outboxIntentDlqStreamKey: stem + ":dlq-intent", originReconcileDlqStreamKey: stem + ":dlq-origin",
+      consumerGroup: stem + ":group", maxStreamLength: count,
+      // Single-entry reads isolate worker concurrency from prefetch tuning.
+      readBatchCount: 1, claimBatchCount: 1, claimIdleTimeMs: 60_000,
+    };
+    keys.push(...Object.entries(config).filter(([k]) => k.endsWith("StreamKey")).map(([, v]) => String(v)));
+    const producer = new RedisStreamsQueue({ ...config, consumerId: stem + ":producer" });
+    const workers = Array.from({ length: replicas }, (_, i) =>
+      new RedisStreamsQueue({ ...config, consumerId: stem + ":worker:" + i }));
+    const all = [producer, ...workers];
+    const inbound = new Set<string>(), outbound = new Set<string>();
+    const inboundMs: number[] = [], outboundMs: number[] = [];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let tasks: Promise<void>[] = [];
+    try {
+      await producer.connect();
+      await Promise.all(workers.map(worker => worker.connect()));
+      for (let i = 0; i < count; i++) await producer.enqueueInbound(envelope(i));
+      await producer.enqueueOutboundBatch(Array.from({ length: count }, (_, i) => outboundJob(i)));
+      assert(await admin.xLen(config.inboundStreamKey) === count, "inbound fixture not fully admitted");
+      assert(await admin.xLen(config.outboundStreamKey) === count, "outbound fixture not fully admitted");
+      const budget = count / replicas;
+      const start = performance.now(), cpuStart = process.cpuUsage();
+      tasks = workers.flatMap(worker => [
+        (async () => {
+          const iterator = worker.consumeInbound()[Symbol.asyncIterator]();
+          try {
+            for (let i = 0; i < budget; i++) {
+              const begin = performance.now(), entry = await iterator.next();
+              assert(!entry.done, "inbound consumer stopped early");
+              const id = entry.value.envelope.envelopeId;
+              assert(!inbound.has(id), "duplicate inbound fixture delivery");
+              inbound.add(id);
+              await worker.ack("inbound", entry.value.messageId);
+              inboundMs.push(performance.now() - begin);
+            }
+          } finally { await iterator.return?.(); }
+        })(),
+        (async () => {
+          const iterator = worker.consumeOutbound()[Symbol.asyncIterator]();
+          try {
+            for (let i = 0; i < budget; i++) {
+              const begin = performance.now(), entry = await iterator.next();
+              assert(!entry.done, "outbound consumer stopped early");
+              const id = entry.value.job.jobId;
+              assert(!outbound.has(id), "duplicate outbound fixture delivery");
+              outbound.add(id);
+              await worker.ack("outbound", entry.value.messageId);
+              outboundMs.push(performance.now() - begin);
+            }
+          } finally { await iterator.return?.(); }
+        })(),
+      ]);
+      await Promise.race([
+        Promise.all(tasks),
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("Replica drain deadline exceeded")), 15_000); }),
+      ]);
+      const elapsedMs = performance.now() - start;
+      const cpu = process.cpuUsage(cpuStart);
+      assert(inbound.size === count && outbound.size === count, "incomplete replica drain");
+      for (let i = 0; i < count; i++) {
+        assert(inbound.has(`env-${i}`) && outbound.has(`job-${i}`), "fixture identity missing");
+      }
+      for (const stream of [config.inboundStreamKey, config.outboundStreamKey]) {
+        assert(await admin.xLen(stream) === 0, "drain left a ready entry");
+        assert(Number((await admin.xPending(stream, config.consumerGroup)).pending) === 0, "drain left pending entries");
+        assert((await admin.xInfoGroups(stream)).length === 1, "replicas created competing consumer groups");
+      }
+      return {
+        replicas, sample, completed: count * 2, elapsedMs,
+        jobsPerSecond: count * 2 * 1000 / elapsedMs,
+        processCpuMicros: cpu.user + cpu.system,
+        inboundReadAckP95Ms: percentile(inboundMs, .95),
+        outboundReadAckP95Ms: percentile(outboundMs, .95),
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+      await Promise.allSettled(all.map(worker => worker.disconnect()));
+      await Promise.allSettled(tasks);
+    }
+  }
+  const replicaSamples = [];
+  for (const [sample, replicas] of ([1, 3, 3, 1] as const).entries()) {
+    replicaSamples.push(await qualifyReplicas(replicas, sample));
+  }
+  evidence["replicaDrain"] = {
+    samples: replicaSamples,
+    scope: "same-process real Redis queue clients, pre-admitted fixture; not hosted service or HTTP capacity",
+  };
+
+  // 10. A departed worker's unacknowledged entry must stay recoverable by
+  // another consumer in the SAME group. A short fixture-only reclaim age is
+  // not a change to the production reclaim policy.
+  const recoveryKey = key("replica-recovery");
+  keys.push(recoveryKey);
+  const recoveryConfig = { ...queueConfig, inboundStreamKey: recoveryKey, claimIdleTimeMs: 150 };
+  const departed = new RedisStreamsQueue({ ...recoveryConfig, consumerId: key("departed") });
+  const replacement = new RedisStreamsQueue({ ...recoveryConfig, consumerId: key("replacement") });
+  let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await departed.connect();
+    await departed.enqueueInbound(envelope(999));
+    const before = departed.consumeInbound()[Symbol.asyncIterator]();
+    const abandoned = await before.next();
+    assert(!abandoned.done, "no abandoned entry");
+    await before.return?.();
+    await departed.disconnect();
+    assert(await admin.xLen(recoveryKey) === 1, "departed consumer deleted unacknowledged entry");
+    assert(Number((await admin.xPending(recoveryKey, group)).pending) === 1, "abandoned entry not pending");
+    await replacement.connect();
+    const after = replacement.consumeInbound()[Symbol.asyncIterator]();
+    try {
+      const recovered = await Promise.race([
+        after.next(),
+        new Promise<never>((_, reject) => { recoveryTimer = setTimeout(() => reject(new Error("Pending recovery deadline exceeded")), 5_000); }),
+      ]);
+      assert(!recovered.done, "replacement ended before recovery");
+      assert(recovered.value.messageId === abandoned.value.messageId, "reclaimed different Stream entry");
+      assert(recovered.value.envelope.envelopeId === "env-999", "recovered payload changed");
+      await replacement.ack("inbound", recovered.value.messageId);
+    } finally {
+      if (recoveryTimer) clearTimeout(recoveryTimer);
+      await replacement.disconnect();
+      await after.return?.();
+    }
+    assert(await admin.xLen(recoveryKey) === 0, "recovered entry not deleted on ack");
+    assert(Number((await admin.xPending(recoveryKey, group)).pending) === 0, "recovered entry left pending");
+    evidence["replicaRecovery"] = { sameMessageId: true, pendingPreserved: true, acknowledgedAndDeleted: true };
+  } finally {
+    await Promise.allSettled([departed.disconnect(), replacement.disconnect()]);
+  }
+
+  }
+
   const result = { ok: true, ...evidence };
   console.log(JSON.stringify(result, null, 2));
   if (output) await writeFile(output, JSON.stringify(result, null, 2));
