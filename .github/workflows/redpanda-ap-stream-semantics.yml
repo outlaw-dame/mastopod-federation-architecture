@@ -65,21 +65,25 @@ jobs:
           mkdir -p measurements/redpanda-ap-streams
           docker rm -f ap-stream-proof-redpanda >/dev/null 2>&1 || true
           docker run -d --name ap-stream-proof-redpanda \
-            -p 19092:19092 -p 19644:9644 \
-            redpandadata/redpanda:v26.2.6 \
-            redpanda start \
+            -p 127.0.0.1:19092:19092 -p 127.0.0.1:19644:9644 \
+            --entrypoint /bin/sh \
+            docker.redpanda.com/redpandadata/redpanda:v26.3.2@sha256:ba4172f2ca0b196344b96a41e0ce557ddd3fab46523b0724df313ab87886ecdd \
+            -ec 'rpk redpanda mode production; exec rpk redpanda start "$@"' sh \
               --overprovisioned \
               --smp 1 \
-              --memory 768M \
+              --memory 2G \
               --reserve-memory 0M \
               --node-id 0 \
               --check=false \
+              --set redpanda.write_caching_default=disabled \
+              --set redpanda.auto_create_topics_enabled=false \
+              --set redpanda.default_topic_replications=1 \
               --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092 \
               --advertise-kafka-addr internal://127.0.0.1:9092,external://127.0.0.1:19092
 
           ready=false
           for attempt in $(seq 1 60); do
-            if docker exec ap-stream-proof-redpanda rpk cluster health --exit-when-healthy >/dev/null 2>&1; then
+            if timeout 5 docker exec ap-stream-proof-redpanda rpk cluster health --exit-when-healthy >/dev/null 2>&1; then
               ready=true
               break
             fi
@@ -89,6 +93,177 @@ jobs:
             docker logs ap-stream-proof-redpanda
             exit 1
           fi
+
+          docker exec ap-stream-proof-redpanda rpk cluster config get write_caching_default | tee measurements/redpanda-ap-streams/write-caching.txt
+          grep -Eq '^"?disabled"?[[:space:]]*            ap.stream1.local-public.v1
+            ap.stream2.remote-public.v1
+            ap.firehose.v1
+            ap.tombstones.v1
+          )
+          for topic in "${topics[@]}"; do
+            docker exec ap-stream-proof-redpanda rpk topic create "${topic}" --config compression.type=producer
+          done
+          docker exec ap-stream-proof-redpanda rpk topic list > measurements/redpanda-ap-streams/topics-before.txt
+
+      - name: Run routing producer and compression contracts
+        working-directory: fedify-sidecar
+        env:
+          REDPANDA_COMPRESSION: zstd
+          REDPANDA_ZSTD_LEVEL: '1'
+        run: |
+          npm exec -- vitest run \
+            src/streams/tests/KafkaCompression.test.ts \
+            src/streams/tests/RedPandaActivityPubStreams.test.ts \
+            src/streams/tests/RedpandaTopicIsolation.test.ts \
+            src/delivery/tests/StreamOriginAuthority.test.ts
+
+      - name: Prove real broker stream membership with Zstd producer batches
+        working-directory: fedify-sidecar
+        env:
+          REDPANDA_BROKERS: 127.0.0.1:19092
+          REDPANDA_COMPRESSION: zstd
+          REDPANDA_ZSTD_LEVEL: '1'
+          STREAM1_TOPIC: ap.stream1.local-public.v1
+          STREAM2_TOPIC: ap.stream2.remote-public.v1
+          FIREHOSE_TOPIC: ap.firehose.v1
+          TOMBSTONE_TOPIC: ap.tombstones.v1
+          AP_REDPANDA_STREAM_PROOF_OUTPUT: ../measurements/redpanda-ap-streams/proof.json
+        run: npm exec -- tsx scripts/proof-ap-redpanda-stream-semantics.ts
+
+      - name: Prove near-maximum Sync raw envelope through real Redpanda
+        working-directory: fedify-sidecar
+        env:
+          REDPANDA_BROKERS: 127.0.0.1:19092
+          REDPANDA_COMPRESSION: none
+          AT_SYNC_LARGE_FRAME_PROOF_OUTPUT: ../measurements/redpanda-ap-streams/sync-large-raw-proof.json
+        run: npm exec -- tsx scripts/proof-at-external-firehose-max-frame.ts
+
+      - name: Prove near-maximum Sync raw envelope with bounded Zstd
+        working-directory: fedify-sidecar
+        env:
+          REDPANDA_BROKERS: 127.0.0.1:19092
+          REDPANDA_COMPRESSION: zstd
+          REDPANDA_ZSTD_LEVEL: '1'
+          REDPANDA_ZSTD_MAX_BATCH_BYTES: '16777216'
+          AT_SYNC_LARGE_FRAME_PROOF_OUTPUT: ../measurements/redpanda-ap-streams/sync-large-raw-zstd-proof.json
+        run: npm exec -- tsx scripts/proof-at-external-firehose-max-frame.ts
+
+      - name: Capture broker evidence
+        if: always()
+        run: |
+          set +e
+          mkdir -p measurements/redpanda-ap-streams
+          topics=(
+            ap.stream1.local-public.v1
+            ap.stream2.remote-public.v1
+            ap.firehose.v1
+            ap.tombstones.v1
+          )
+          for topic in "${topics[@]}"; do
+            {
+              echo "=== ${topic} ==="
+              docker exec ap-stream-proof-redpanda rpk topic describe "${topic}" -c
+            } >> measurements/redpanda-ap-streams/topics-after.txt 2>&1
+          done
+          docker logs ap-stream-proof-redpanda > measurements/redpanda-ap-streams/redpanda.log 2>&1
+
+      - name: Upload RedPanda AP stream proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: redpanda-ap-stream-semantics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: measurements/redpanda-ap-streams
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Stop isolated RedPanda
+        if: always()
+        run: docker rm -f ap-stream-proof-redpanda >/dev/null 2>&1 || true measurements/redpanda-ap-streams/write-caching.txt
+          docker exec ap-stream-proof-redpanda rpk cluster config get auto_create_topics_enabled | tee measurements/redpanda-ap-streams/auto-create.txt
+          grep -Eq '^false[[:space:]]*            ap.stream1.local-public.v1
+            ap.stream2.remote-public.v1
+            ap.firehose.v1
+            ap.tombstones.v1
+          )
+          for topic in "${topics[@]}"; do
+            docker exec ap-stream-proof-redpanda rpk topic create "${topic}" --config compression.type=producer
+          done
+          docker exec ap-stream-proof-redpanda rpk topic list > measurements/redpanda-ap-streams/topics-before.txt
+
+      - name: Run routing producer and compression contracts
+        working-directory: fedify-sidecar
+        env:
+          REDPANDA_COMPRESSION: zstd
+          REDPANDA_ZSTD_LEVEL: '1'
+        run: |
+          npm exec -- vitest run \
+            src/streams/tests/KafkaCompression.test.ts \
+            src/streams/tests/RedPandaActivityPubStreams.test.ts \
+            src/streams/tests/RedpandaTopicIsolation.test.ts \
+            src/delivery/tests/StreamOriginAuthority.test.ts
+
+      - name: Prove real broker stream membership with Zstd producer batches
+        working-directory: fedify-sidecar
+        env:
+          REDPANDA_BROKERS: 127.0.0.1:19092
+          REDPANDA_COMPRESSION: zstd
+          REDPANDA_ZSTD_LEVEL: '1'
+          STREAM1_TOPIC: ap.stream1.local-public.v1
+          STREAM2_TOPIC: ap.stream2.remote-public.v1
+          FIREHOSE_TOPIC: ap.firehose.v1
+          TOMBSTONE_TOPIC: ap.tombstones.v1
+          AP_REDPANDA_STREAM_PROOF_OUTPUT: ../measurements/redpanda-ap-streams/proof.json
+        run: npm exec -- tsx scripts/proof-ap-redpanda-stream-semantics.ts
+
+      - name: Prove near-maximum Sync raw envelope through real Redpanda
+        working-directory: fedify-sidecar
+        env:
+          REDPANDA_BROKERS: 127.0.0.1:19092
+          REDPANDA_COMPRESSION: none
+          AT_SYNC_LARGE_FRAME_PROOF_OUTPUT: ../measurements/redpanda-ap-streams/sync-large-raw-proof.json
+        run: npm exec -- tsx scripts/proof-at-external-firehose-max-frame.ts
+
+      - name: Prove near-maximum Sync raw envelope with bounded Zstd
+        working-directory: fedify-sidecar
+        env:
+          REDPANDA_BROKERS: 127.0.0.1:19092
+          REDPANDA_COMPRESSION: zstd
+          REDPANDA_ZSTD_LEVEL: '1'
+          REDPANDA_ZSTD_MAX_BATCH_BYTES: '16777216'
+          AT_SYNC_LARGE_FRAME_PROOF_OUTPUT: ../measurements/redpanda-ap-streams/sync-large-raw-zstd-proof.json
+        run: npm exec -- tsx scripts/proof-at-external-firehose-max-frame.ts
+
+      - name: Capture broker evidence
+        if: always()
+        run: |
+          set +e
+          mkdir -p measurements/redpanda-ap-streams
+          topics=(
+            ap.stream1.local-public.v1
+            ap.stream2.remote-public.v1
+            ap.firehose.v1
+            ap.tombstones.v1
+          )
+          for topic in "${topics[@]}"; do
+            {
+              echo "=== ${topic} ==="
+              docker exec ap-stream-proof-redpanda rpk topic describe "${topic}" -c
+            } >> measurements/redpanda-ap-streams/topics-after.txt 2>&1
+          done
+          docker logs ap-stream-proof-redpanda > measurements/redpanda-ap-streams/redpanda.log 2>&1
+
+      - name: Upload RedPanda AP stream proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: redpanda-ap-stream-semantics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: measurements/redpanda-ap-streams
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Stop isolated RedPanda
+        if: always()
+        run: docker rm -f ap-stream-proof-redpanda >/dev/null 2>&1 || true measurements/redpanda-ap-streams/auto-create.txt
 
           topics=(
             ap.stream1.local-public.v1
