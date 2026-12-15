@@ -1,0 +1,115 @@
+import { generateKeyPairSync } from "node:crypto";
+import { Readable } from "node:stream";
+import type { Dispatcher } from "undici";
+import { describe, expect, it, vi } from "vitest";
+import { ExternalLabelSnapshotReader } from "./external-label-snapshot.js";
+import { createAtLabelEmitter } from "./label-emitter.js";
+import { InMemoryModerationBridgeStore } from "./store.memory.js";
+import type { LabelerAuthority } from "./labeler-authority.js";
+import type { AtLabel } from "./types.js";
+
+const SOURCE = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+const OTHER = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+const AUTHOR = "did:plc:abcdefghijklmnopqrstuvwx";
+const URI = `at://${AUTHOR}/site.standard.document/article`;
+const CID = "bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy";
+const NOW = Date.parse("2026-12-14T00:00:10.000Z");
+const subject = { authorDid: AUTHOR, record: { uri: URI, cid: CID } };
+
+function fixture(did = SOURCE, now = () => new Date(NOW - 1000).toISOString()) {
+  const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "secp256k1" });
+  const emitter = createAtLabelEmitter(new InMemoryModerationBridgeStore(), {
+    labelerDid: did, signingKeyHex: Buffer.from(privateKey.export({ format: "jwk" }).d!, "base64url").toString("hex"),
+    now,
+  });
+  const authority: LabelerAuthority = { did, keyId: did + "#atproto_label", key: publicKey,
+    publicKeyMultibase: "fixture-key", endpoint: "https://labeler.example" };
+  return { emitter, authority };
+}
+function wire(label: AtLabel) {
+  return { ...label, sig: { $bytes: Buffer.from(label.sig as string, "base64").toString("base64") } };
+}
+function response(value: unknown) {
+  const body = Readable.from([Buffer.from(JSON.stringify(value))]);
+  return { statusCode: 200, headers: { "content-type": "application/json" }, body } as unknown as Dispatcher.ResponseData;
+}
+
+describe("current external native label snapshots", () => {
+  it("queries exact public author and record without viewer credentials and verifies independent signed evidence", async () => {
+    const a = fixture(), b = fixture(OTHER);
+    const one = wire(await a.emitter.emit({ uri: URI, cid: CID, val: "spam" }));
+    const two = wire(await b.emitter.emit({ uri: AUTHOR, val: "!warn" }));
+    const resolve = vi.fn(async (did: string) => did === SOURCE ? a.authority : b.authority);
+    const request = vi.fn(async (url: string | URL) => response({ labels: [
+      new URL(url).searchParams.get("sources") === SOURCE ? one : two,
+    ] }));
+    const confirmPublic = vi.fn(async () => true);
+    const reader = new ExternalLabelSnapshotReader({ resolve, request, confirmPublic, now: () => NOW });
+    expect(await reader.read(subject, [SOURCE, OTHER])).toMatchObject({ status: "verified", sources: [SOURCE, OTHER],
+      labels: expect.arrayContaining([expect.objectContaining({ src: SOURCE, uri: URI, val: "spam" }),
+        expect.objectContaining({ src: OTHER, uri: AUTHOR, val: "!warn" })]) });
+    expect(resolve).toHaveBeenCalledTimes(4);
+    expect(confirmPublic).toHaveBeenCalledTimes(2);
+    for (const [url] of request.mock.calls) {
+      const parsed = new URL(url);
+      expect(parsed.searchParams.getAll("uriPatterns")).toEqual([AUTHOR, URI]);
+      expect(parsed.pathname).toBe("/xrpc/com.atproto.label.queryLabels");
+    }
+  });
+  it("accepts unpadded Lexicon bytes and preserves submillisecond negation order", async () => {
+    let instant = "2026-12-14T00:00:09.000001Z";
+    const a = fixture(SOURCE, () => instant);
+    const negative = await a.emitter.negate(AUTHOR, "!warn");
+    instant = "2026-12-13T19:00:09.000002-05:00";
+    const positive = wire(await a.emitter.emit({ uri: AUTHOR, val: "!warn", exp: "2026-12-14T00:00:10.000001Z" }));
+    positive.sig.$bytes = positive.sig.$bytes.replace(/=+$/u, "");
+    const reader = new ExternalLabelSnapshotReader({ resolve: async () => a.authority,
+      request: async () => response({ labels: [wire(negative), positive] }), confirmPublic: async () => true, now: () => NOW });
+    expect(await reader.read({ authorDid: AUTHOR }, [SOURCE])).toMatchObject({
+      status: "verified", labels: [{ val: "!warn", cts: instant }],
+    });
+  });
+  it("never contacts a source for a nonpublic or mismatched subject", async () => {
+    const resolve = vi.fn(async () => fixture().authority);
+    const request = vi.fn(async () => response({ labels: [] }));
+    const reader = new ExternalLabelSnapshotReader({ resolve, request, confirmPublic: async () => false });
+    expect(await reader.read(subject, [SOURCE])).toEqual({ status: "unavailable" });
+    expect(await reader.read({ ...subject, record: { uri: URI.replace(AUTHOR, OTHER), cid: CID } }, [SOURCE])).toEqual({ status: "unavailable" });
+    expect(resolve).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+  });
+  it("rejects incomplete, unsigned, unrelated or altered pages instead of returning a clean result", async () => {
+    const a = fixture();
+    const label = wire(await a.emitter.emit({ uri: URI, cid: CID, val: "spam" }));
+    const unrelated = wire(await a.emitter.emit({ uri: OTHER, val: "spam" }));
+    for (const page of [{ labels: [], cursor: "next" }, { labels: [{ ...label, sig: undefined }] },
+      { labels: [{ ...label, val: "!hide" }] }, { labels: [unrelated] },
+      { labels: Array.from({ length: 250 }, () => label) }]) {
+      const reader = new ExternalLabelSnapshotReader({ resolve: async () => a.authority,
+        request: async () => response(page), confirmPublic: async () => true, now: () => NOW });
+      expect(await reader.read(subject, [SOURCE])).toEqual({ status: "unavailable" });
+    }
+  });
+  it("fails closed on rotation, revocation or a missing selected source", async () => {
+    const a = fixture(), rotated = fixture();
+    const resolve = vi.fn(async () => a.authority).mockResolvedValueOnce(a.authority).mockResolvedValueOnce(rotated.authority);
+    const request = vi.fn(async () => response({ labels: [] }));
+    const reader = new ExternalLabelSnapshotReader({ resolve, request, confirmPublic: async () => true, now: () => NOW });
+    expect(await reader.read(subject, [SOURCE])).toEqual({ status: "unavailable" });
+    const revoked = new ExternalLabelSnapshotReader({ resolve: async () => a.authority, request,
+      confirmPublic: vi.fn(async () => false).mockResolvedValueOnce(true), now: () => NOW });
+    expect(await revoked.read(subject, [SOURCE])).toEqual({ status: "unavailable" });
+    const missing = new ExternalLabelSnapshotReader({ resolve: async did => {
+      if (did === OTHER) throw Error("unavailable"); return a.authority;
+    }, request, confirmPublic: async () => true, now: () => NOW });
+    expect(await missing.read(subject, [SOURCE, OTHER])).toEqual({ status: "unavailable" });
+  });
+  it("evaluates account-only evidence and an explicitly empty source set independently", async () => {
+    const a = fixture();
+    const label = wire(await a.emitter.emit({ uri: AUTHOR, val: "!warn" }));
+    const reader = new ExternalLabelSnapshotReader({ resolve: async () => a.authority,
+      request: async () => response({ labels: [label] }), confirmPublic: async () => true, now: () => NOW });
+    expect(await reader.read({ authorDid: AUTHOR }, [SOURCE])).toMatchObject({ status: "verified", labels: [{ uri: AUTHOR, val: "!warn" }] });
+    expect(await reader.read({ authorDid: AUTHOR }, [])).toEqual({ status: "verified", sources: [], labels: [] });
+  });
+});

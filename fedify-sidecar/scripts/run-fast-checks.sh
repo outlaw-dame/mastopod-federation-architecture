@@ -83,6 +83,7 @@ npm exec -- vitest run \
   src/admin/moderation/label-query.test.ts \
   src/admin/moderation/label-emitter.test.ts \
   src/admin/moderation/verified-subject-labels.test.ts \
+  src/admin/moderation/external-label-snapshot.test.ts \
   src/mrf/ActivityPubSubjectPolicy.test.ts \
   src/admin/mrf/community-safety-profile.test.ts \
   src/at-adapter/blocks/tests/AtPreferencesAndMutes.test.ts \
