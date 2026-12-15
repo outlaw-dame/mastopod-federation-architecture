@@ -139,3 +139,54 @@ export async function evaluateActivityPubSubjectPolicy(
     reason: config.traceReasons ? reason : undefined,
   };
 }
+
+
+/** Current AP subject-policy contribution for an already verified account or
+ * object. This is not an object visibility/ACL or complete hosting decision.
+ * The caller establishes actor and WebID binding; never infer identity from
+ * a client assertion or apply this AP policy to a native AT record.
+ * Reuses the existing rule matcher, with no per-item trace writes or new store.
+ */
+export async function checkCurrentActivityPubSubjectAdmission(
+  deps: {
+    store: Pick<MRFAdminStore, "getModuleConfig">;
+    isDomainBlocked(host: string): Promise<boolean>;
+  },
+  subject: { actorUri: string; actorWebId?: string; objectUri?: string },
+): Promise<"allow" | "deny" | "unavailable"> {
+  try {
+    const normalize = (value: string, allowFragment: boolean): URL => {
+      if (typeof value !== "string" || value.length > 2048 || /[\s\x00-\x1f\x7f]/u.test(value)) {
+        throw Error("Invalid verified subject identifier");
+      }
+      const url = new URL(value);
+      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password ||
+          (!allowFragment && url.hash)) throw Error("Invalid verified subject URI");
+      return url;
+    };
+    const actor = normalize(subject.actorUri, false);
+    const webId = subject.actorWebId === undefined ? undefined : normalize(subject.actorWebId, true);
+    const object = subject.objectUri === undefined ? undefined : normalize(subject.objectUri, true);
+    const hosts = new Set([actor.hostname, ...(webId ? [webId.hostname] : []), ...(object ? [object.hostname] : [])]);
+    for (const host of hosts) {
+      const blocked = await deps.isDomainBlocked(host);
+      if (blocked === true) return "deny";
+      if (blocked !== false) return "unavailable";
+    }
+    const config = await deps.store.getModuleConfig("activitypub-subject-policy");
+    if (!config || typeof config.enabled !== "boolean" ||
+        !["disabled", "dry-run", "enforce"].includes(config.mode)) return "unavailable";
+    const parsed = activityPubSubjectPolicyRegistration.validateAndNormalizeConfig(config.config);
+    if (!config.enabled || config.mode !== "enforce") return "allow";
+    for (const host of hosts) {
+      const match = findMatch(parsed.config, {
+        activityId: object?.href ?? actor.href,
+        actorUri: actor.href, actorWebId: webId?.href, originHost: host,
+      });
+      if (match) return "deny";
+    }
+    return "allow";
+  } catch {
+    return "unavailable";
+  }
+}
