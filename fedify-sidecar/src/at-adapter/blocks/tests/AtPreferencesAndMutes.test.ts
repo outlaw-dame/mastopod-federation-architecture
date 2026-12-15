@@ -3,6 +3,7 @@
  * served by this PDS for accounts hosted here (private, never repo records).
  */
 import Fastify from "fastify";
+import { DEFAULT_AT_LABELER_DIDS, resolveDefaultAtLabelers } from "../../../admin/moderation/default-labelers.js";
 import { describe, expect, it, vi } from "vitest";
 import { registerAtXrpcRoutes } from "../../xrpc/AtXrpcFastifyBridge.js";
 import {
@@ -275,5 +276,29 @@ describe("XRPC routes", () => {
     expect(muted.json().mutes).toEqual([{ did: MALLORY, handle: "mallory.example.com", viewer: { muted: true } }]);
     expect((await app.inject({ method: "POST", url: "/xrpc/app.bsky.graph.unmuteActor", headers: alice, payload: { actor: MALLORY } })).statusCode).toBe(200);
     expect((await app.inject({ method: "GET", url: "/xrpc/app.bsky.graph.getMutes", headers: alice })).json()).toEqual({ mutes: [] });
+  });
+});
+
+describe("provider default native labelers", () => {
+  it("defaults only uninitialized accounts and preserves explicit empty or custom choices", async () => {
+    const store = new InMemoryAtActorPreferencesStore();
+    const service = new AtActorPreferencesService({ store, identityRepo, defaultLabelers: resolveDefaultAtLabelers(undefined) });
+    expect((await service.getForAccount("https://pod.example/alice")).labelers).toEqual([...DEFAULT_AT_LABELER_DIDS]);
+    expect(labelerDidsOf((await service.getPreferences(session(ALICE))).preferences)).toEqual([...DEFAULT_AT_LABELER_DIDS]);
+    expect(await store.get(ALICE)).toBeNull();
+    await service.setLabelers("https://pod.example/alice", []);
+    expect((await service.getForAccount("https://pod.example/alice")).labelers).toEqual([]);
+    expect((await service.getForAccount("https://pod.example/bob")).labelers).toEqual([...DEFAULT_AT_LABELER_DIDS]);
+    await service.putPreferences(session(BOB), [{ $type: "app.bsky.actor.defs#labelersPref", labelers: [{ did: LABELER }] }]);
+    expect((await service.getForAccount("https://pod.example/bob")).labelers).toEqual([LABELER]);
+  });
+  it("retains legacy opt-outs and validates configured defaults", async () => {
+    const store = new InMemoryAtActorPreferencesStore();
+    await store.put(ALICE, []);
+    const service = new AtActorPreferencesService({ store, identityRepo, defaultLabelers: DEFAULT_AT_LABELER_DIDS });
+    expect((await service.getPreferences(session(ALICE))).preferences).toEqual([]);
+    expect(resolveDefaultAtLabelers("none")).toEqual([]);
+    expect(() => resolveDefaultAtLabelers("")).toThrow();
+    expect(() => resolveDefaultAtLabelers(DEFAULT_AT_LABELER_DIDS.join(",") + "," + DEFAULT_AT_LABELER_DIDS[0])).toThrow();
   });
 });

@@ -249,6 +249,8 @@ import {
   validateApdmWebhookIdentity,
 } from "./delivery/outbound-webhook.js";
 import { registerMrfAdminIntegration } from "./admin/mrf/integration.js";
+import { resolveMrfBootstrapProfile } from "./admin/mrf/community-safety-profile.js";
+import { resolveDefaultAtLabelers } from "./admin/moderation/default-labelers.js";
 import { registerModerationBridgeIntegration } from "./admin/moderation/integration.js";
 import type { ModerationBridgeStore } from "./admin/moderation/types.js";
 import { ActivityPodsModerationCaseStore } from "./admin/moderation/activitypods-case-store.js";
@@ -533,6 +535,8 @@ const config = {
   enableProtocolBridgeAtToAp:
     isTrustedAtToApBridgeExplicitlyEnabled(process.env),
   enableMrfAdminApi: process.env["ENABLE_MRF_ADMIN_API"] === "true",
+  enableMrfPolicyRuntime: process.env["ENABLE_MRF_POLICY_RUNTIME"] === "true",
+  mrfBootstrapProfile: resolveMrfBootstrapProfile(process.env["MRF_BOOTSTRAP_PROFILE"]),
   enableApInteropMediaFixtures: isApInteropMediaFixtureEnabled(),
   mrfAdminToken: process.env["MRF_ADMIN_TOKEN"] || "",
   mrfAdminStore: normalizeMrfAdminStoreMode(process.env["MRF_ADMIN_STORE"]),
@@ -2449,11 +2453,13 @@ async function main() {
       }
     }
 
-    if (config.enableMrfAdminApi) {
+    if (config.enableMrfAdminApi || config.enableMrfPolicyRuntime) {
       const registration = await registerMrfAdminIntegration({
         app,
         logger,
-        enabled: config.enableMrfAdminApi,
+        enabled: true,
+        registerAdminRoutes: config.enableMrfAdminApi,
+        bootstrapProfile: config.mrfBootstrapProfile,
         adminToken: config.mrfAdminToken,
         storeMode: config.mrfAdminStore,
         redisUrl: process.env["REDIS_URL"] ?? "redis://localhost:6379",
@@ -3645,6 +3651,7 @@ async function main() {
         // Preferences (app.bsky.actor.get/putPreferences) are kept here, privately, per hosted account.
         const atPreferencesService = new AtActorPreferencesService({
           store: new RedisAtActorPreferencesStore(atRedis),
+          defaultLabelers: resolveDefaultAtLabelers(process.env["AT_DEFAULT_LABELER_DIDS"]),
           identityRepo,
           ...(atBlockNotifier ? { notifier: atBlockNotifier } : {}),
           logger: atBlockLogger,
