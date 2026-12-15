@@ -82,7 +82,7 @@ umask 022
 mkdir -p "${FRONTEND_DIR}"
 printf '<!doctype html><title>WAFRN interop</title>\n' > "${FRONTEND_DIR}/index.html"
 
-compose up -d wafrn-db wafrn-redis
+compose up -d --wait --wait-timeout 150 wafrn-db wafrn-redis
 compose run --rm --no-deps wafrn-backend npm exec tsx migrate.ts init-container
 compose up -d wafrn-backend
 
