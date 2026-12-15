@@ -62,6 +62,7 @@ npm exec -- vitest run \
   src/feed/tests/OpenSearchFeedProvider.test.ts \
   src/feed/tests/OpenSearchHydrator.test.ts \
   src/feed/tests/AuthoritativeArticleSource.test.ts \
+  src/feed/tests/StructuredArticleHydration.test.ts \
   src/feed/tests/QdrantFeedRead.test.ts \
   src/utils/tests/safeHttp.test.ts \
   src/utils/tests/OutboxIntentDeduper.test.ts \

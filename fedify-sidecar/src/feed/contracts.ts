@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ArticleFormatSchema, ArticleNodesSchema, MAX_ARTICLE_MEDIA, withinArticleNodeBudget } from "./ArticleBodyContract.js";
 import { isNativeAtPostUri, isNativeAtDocumentUri } from "./NativeFeedReferences.js";
 
 const CONTROL_CHARACTERS = /[\u0000-\u001F\u007F]/;
@@ -225,6 +226,25 @@ export const HydratedMediaSchema = z.object({
   height: z.number().int().min(1).max(20_000).optional(),
 });
 
+export const HydratedArticleBodySchema = z.object({
+  representation: z.literal("structured-v1"),
+  format: ArticleFormatSchema,
+  revision: z.string().max(512).nullable(),
+  nodes: ArticleNodesSchema,
+  // Slot order is stable, including unavailable media. Never compact here.
+  mediaSlots: z.array(HydratedMediaSchema.nullable()).max(MAX_ARTICLE_MEDIA),
+  coverMediaIndex: z.number().int().min(0).max(MAX_ARTICLE_MEDIA - 1).optional(),
+  attachmentMediaIndices: z.array(z.number().int().min(0).max(MAX_ARTICLE_MEDIA - 1)).max(MAX_ARTICLE_MEDIA),
+}).strict().superRefine((body, ctx) => {
+  if (!withinArticleNodeBudget(body.nodes, body.mediaSlots.length) ||
+      body.attachmentMediaIndices.some(index => index >= body.mediaSlots.length) ||
+      (body.coverMediaIndex !== undefined && body.coverMediaIndex >= body.mediaSlots.length)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Invalid article body budget or media reference" });
+  }
+});
+
+export type HydratedArticleBody = z.infer<typeof HydratedArticleBodySchema>;
+
 export const HydratedObjectSchema = z.object({
   id: SafeResourceUriSchema,
   atUri: NativeAtPostUriSchema.optional(),
@@ -232,6 +252,7 @@ export const HydratedObjectSchema = z.object({
   type: nonControlTrimmedString(128, "type"),
   title: z.string().trim().min(1).max(500).optional(),
   contentCompleteness: z.enum(["preview", "full"]).optional(),
+  articleBody: HydratedArticleBodySchema.optional(),
   sourceSafety: z.object({
     sensitive: z.boolean().nullable(),
     contentWarning: z.string().max(2048).nullable(),

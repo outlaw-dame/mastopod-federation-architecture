@@ -1,6 +1,7 @@
 import type { PublicContentDocument } from "../search/models/PublicContentDocument.js";
 import type { PodHydrator, HydrationSourceRequest } from "./PodHydrationService.js";
-import type { FeedSource, HydratedObject, HydrationResult } from "./contracts.js";
+import type { FeedSource, HydratedObject, HydrationOmittedReason, HydrationResult } from "./contracts.js";
+import { hydrateFullArticle, type FullArticleReader, type FullArticleHydrationResult } from "./FullArticleHydration.js";
 import { OpenSearchDocumentStore, type OpenSearchSearchClient } from "./OpenSearchDocumentStore.js";
 import type { SearchDocumentStore } from "./SearchDocumentStore.js";
 import type { SearchReadRetryPolicy } from "./OpenSearchRetry.js";
@@ -11,6 +12,7 @@ export class SearchHydrator implements PodHydrator {
   constructor(
     private readonly documentStore: SearchDocumentStore,
     private readonly mediaLinker?: FeedMediaLinker,
+    private readonly articleReader?: FullArticleReader,
   ) {}
 
   async hydrate(input: HydrationSourceRequest): Promise<HydrationResult> {
@@ -49,8 +51,11 @@ export class SearchHydrator implements PodHydrator {
     }
 
     const hydrated: HydratedObject[] = [];
-    const hydratedMedia: Array<{ items: NonNullable<PublicContentDocument["mediaItems"]>; account?: string; expected: number }> = [];
-    const omitted: Array<{ id: string; reason: "not_found" | "invalid_request" | "full_content_unavailable" }> = [];
+    const hydratedMedia: Array<{ items: NonNullable<PublicContentDocument["mediaItems"]>; account?: string; expected: number; fullArticle?: boolean }> = [];
+    const omitted: Array<{ id: string; reason: HydrationOmittedReason }> = [];
+    const fullJobs: Array<{ index: number; id: string; result: Promise<FullArticleHydrationResult> }> = [];
+    const maxFullArticles = 4;
+    const maxFullResponseBytes = 4 * 1024 * 1024;
 
     for (const item of input.items) {
       const lookupId = item.stableId ?? item.canonicalUri ?? item.atUri ?? item.atDocumentUri ?? item.activityPubObjectId ?? "unknown";
@@ -81,32 +86,67 @@ export class SearchHydrator implements PodHydrator {
         continue;
       }
 
-      // Search text is a bounded projection, never evidence of a full article.
-      if (doc.contentKind === "article" && input.request.shape === "full") {
-        omitted.push({ id: lookupId, reason: "full_content_unavailable" });
-        continue;
-      }
       const hydratedItem = toHydratedObject(doc, item.source ?? guessSource(doc));
       if (!hydratedItem) {
         omitted.push({ id: lookupId, reason: "invalid_request" });
         continue;
       }
 
+      if (doc.contentKind === "article" && input.request.shape === "full") {
+        // An unbound runtime must continue failing closed. Only an admitted
+        // native source can supply a full article, never the search index.
+        if (!this.articleReader) {
+          omitted.push({ id: lookupId, reason: "full_content_unavailable" });
+          continue;
+        }
+        if (fullJobs.length >= maxFullArticles) {
+          omitted.push({ id: lookupId, reason: "temporarily_unavailable" });
+          continue;
+        }
+        fullJobs.push({
+          index: hydrated.length, id: lookupId,
+          result: hydrateFullArticle(doc, hydratedItem, input.request.viewerId, this.articleReader, this.mediaLinker),
+        });
+        hydrated.push(hydratedItem);
+        hydratedMedia.push({ items: [], expected: 0, fullArticle: true });
+        continue;
+      }
       hydrated.push(hydratedItem);
       const account = isSafeUrl(doc.author.apUri) ? doc.author.apUri : isSafeDid(doc.author.did) ? doc.author.did : undefined;
       hydratedMedia.push({ items: doc.mediaItems ?? [], expected: Math.max(doc.mediaCount ?? 0, doc.mediaItems?.length ?? 0, doc.hasMedia ? 1 : 0), ...(account ? { account } : {}) });
     }
 
+    const fullResults = await Promise.all(fullJobs.map(job => job.result));
+    const rejected = new Set<number>();
+    let articleBytes = 0;
+    fullResults.forEach((result, offset) => {
+      const job = fullJobs[offset]!;
+      if (result.status === "omitted") {
+        rejected.add(job.index);
+        omitted.push({ id: job.id, reason: result.reason });
+        return;
+      }
+      const bytes = Buffer.byteLength(JSON.stringify(result.item), "utf8");
+      if (articleBytes + bytes > maxFullResponseBytes) {
+        rejected.add(job.index);
+        omitted.push({ id: job.id, reason: "temporarily_unavailable" });
+        return;
+      }
+      articleBytes += bytes;
+      hydrated[job.index] = result.item;
+    });
     const links = this.mediaLinker && hydratedMedia.some((post) => post.items.length > 0)
       ? await this.mediaLinker.link(hydratedMedia) : [];
     hydratedMedia.forEach((entry, index) => {
+      if (entry.fullArticle) return;
       const media = links[index] ?? [];
       const mediaAvailability = entry.expected === 0 ? "none" : media.length === 0 ? "unavailable"
         : media.length < entry.expected ? "partial" : "available";
       hydrated[index] = { ...hydrated[index]!, mediaAvailability, ...(media.length ? { media } : {}) };
     });
 
-    return omitted.length > 0 ? { items: hydrated, omitted } : { items: hydrated };
+    const items = hydrated.filter((_item, index) => !rejected.has(index));
+    return omitted.length > 0 ? { items, omitted } : { items };
   }
 }
 
@@ -116,8 +156,9 @@ export class OpenSearchHydrator extends SearchHydrator {
     osClient: OpenSearchSearchClient,
     options: { indexName?: string; retryPolicy?: Partial<SearchReadRetryPolicy>; requestTimeoutMs?: number } = {},
     mediaLinker?: FeedMediaLinker,
+    articleReader?: FullArticleReader,
   ) {
-    super(new OpenSearchDocumentStore(osClient, options), mediaLinker);
+    super(new OpenSearchDocumentStore(osClient, options), mediaLinker, articleReader);
   }
 }
 
