@@ -81,3 +81,14 @@ jobs:
           npm run typecheck
           node --import tsx --test tests/localVisualReview.test.ts
           node --import tsx scripts/qualifyLocalVisualReview.ts
+      - name: Exercise the isolated candidate in the Alpine media runtime
+        working-directory: media-pipeline-sidecar
+        run: |
+          set -euo pipefail
+          docker build --platform linux/amd64 -t visual-alpine:proof .
+          docker run --rm --network none --read-only --user node --cap-drop ALL \
+            --security-opt no-new-privileges --cpus 2 --memory 768m --pids-limit 128 \
+            --tmpfs /tmp:rw,nosuid,nodev,size=64m \
+            -v "$RUNNER_TEMP/visual-review.onnx:/model.onnx:ro" \
+            -e MEDIA_LOCAL_VISUAL_REVIEW_MODEL_PATH=/model.onnx \
+            --entrypoint node visual-alpine:proof --import tsx scripts/qualifyLocalVisualReview.ts
