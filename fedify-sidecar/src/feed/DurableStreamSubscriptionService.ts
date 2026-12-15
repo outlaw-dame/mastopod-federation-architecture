@@ -55,7 +55,7 @@ type SseConnectionHandle = {
   kind: "sse";
   id: string;
   streams: ReadonlySet<DurableStreamName>;
-  /** Write a formatted SSE event line block. Returns false when the response is closed. */
+  /** Write one SSE event. False means closed or backpressured; disconnect and reconcile. */
   send(event: string, data: string, id?: string): boolean;
   /** Terminate the connection from the server side. */
   close(): void;
@@ -120,6 +120,7 @@ export class DurableStreamSubscriptionService {
   private readonly capabilityLookup: StreamCapabilityLookup;
   private readonly maxConnections: number;
   private readonly heartbeatIntervalMs: number;
+  private readonly maxBufferedBytes = 1024 * 1024;
 
   /** All active connections keyed by connectionId. */
   private readonly connections = new Map<string, ConnectionHandle>();
@@ -133,8 +134,8 @@ export class DurableStreamSubscriptionService {
     }
     this.sidecarToken = options.sidecarToken;
     this.capabilityLookup = options.capabilityLookup;
-    this.maxConnections = Math.min(Math.max(0, options.maxConnections ?? 10_000), 50_000);
-    this.heartbeatIntervalMs = Math.min(Math.max(5_000, options.heartbeatIntervalMs ?? 30_000), 120_000);
+    this.maxConnections = boundedInteger(options.maxConnections, 10_000, 0, 50_000);
+    this.heartbeatIntervalMs = boundedInteger(options.heartbeatIntervalMs, 30_000, 5_000, 120_000);
   }
 
   /**
@@ -186,6 +187,7 @@ export class DurableStreamSubscriptionService {
     authorizationHeader: string | undefined,
     permissionsHeader: string | undefined,
     lastEventId?: string | string[],
+    expectedTransport?: DurableTransport,
   ): SubscriptionContext {
     // Token check (timing-safe)
     if (!isAuthorized(authorizationHeader, this.sidecarToken)) {
@@ -210,6 +212,9 @@ export class DurableStreamSubscriptionService {
     }
 
     const req: StreamSubscriptionRequest = parse.data;
+    if (expectedTransport !== undefined && req.transport !== expectedTransport) {
+      throw new DurableStreamError("Transport does not match connection", "transport_mismatch", 422);
+    }
 
     // Per-stream capability checks
     for (const streamName of req.streams) {
@@ -284,6 +289,7 @@ export class DurableStreamSubscriptionService {
     send: SseConnectionHandle["send"],
     close: SseConnectionHandle["close"],
   ): () => void {
+    this.assertRegistration(ctx, "sse");
     const handle: SseConnectionHandle = {
       kind: "sse",
       id: ctx.connectionId,
@@ -293,7 +299,7 @@ export class DurableStreamSubscriptionService {
     };
     this.connections.set(ctx.connectionId, handle);
     return () => {
-      this.connections.delete(ctx.connectionId);
+      if (this.connections.get(ctx.connectionId) === handle) this.connections.delete(ctx.connectionId);
     };
   }
 
@@ -301,6 +307,7 @@ export class DurableStreamSubscriptionService {
    * Register a WebSocket connection. Returns a cleanup function.
    */
   registerWsConnection(ctx: SubscriptionContext, socket: WebSocket): () => void {
+    this.assertRegistration(ctx, "websocket");
     const handle: WsConnectionHandle = {
       kind: "websocket",
       id: ctx.connectionId,
@@ -309,8 +316,28 @@ export class DurableStreamSubscriptionService {
     };
     this.connections.set(ctx.connectionId, handle);
     return () => {
-      this.connections.delete(ctx.connectionId);
+      if (this.connections.get(ctx.connectionId) === handle) this.connections.delete(ctx.connectionId);
     };
+  }
+
+  private assertRegistration(ctx: SubscriptionContext, transport: DurableTransport): void {
+    if (ctx.transport !== transport || this.connections.has(ctx.connectionId)) {
+      throw new DurableStreamError("Invalid connection registration", "invalid_request", 400);
+    }
+    if (!this.canAcceptConnection()) {
+      throw new DurableStreamError("Stream connection limit reached", "capacity_exceeded", 503, true);
+    }
+  }
+
+  private disconnect(conn: ConnectionHandle): void {
+    if (this.connections.get(conn.id) !== conn) return;
+    this.connections.delete(conn.id);
+    try {
+      if (conn.kind === "sse") conn.close();
+      else conn.socket.terminate();
+    } catch {
+      // Best-effort transport cleanup; registry has already been released.
+    }
   }
 
   /**
@@ -332,18 +359,38 @@ export class DurableStreamSubscriptionService {
       }
     }
 
+    // Serialize once per transport, not once per subscriber. Reject data
+    // that cannot be serialized and avoid accumulating unbounded socket buffers.
+    let data: string;
+    let wsData: string;
+    try {
+      data = JSON.stringify(envelope);
+      wsData = JSON.stringify({ type: "envelope", data: envelope });
+    } catch {
+      for (const conn of this.connections.values()) {
+        if (conn.streams.has(envelope.stream)) this.disconnect(conn);
+      }
+      return;
+    }
+    const wsBytes = Buffer.byteLength(wsData);
+    const sseBytes = Buffer.byteLength(data) + Buffer.byteLength(envelope.eventId) + 32;
+
     for (const conn of this.connections.values()) {
       if (!conn.streams.has(envelope.stream)) continue;
 
       try {
         if (conn.kind === "sse") {
-          this.sendSseEnvelope(conn, envelope);
+          if (sseBytes > this.maxBufferedBytes || !conn.send("envelope", data, envelope.eventId)) this.disconnect(conn);
+        } else if (conn.socket.readyState !== conn.socket.OPEN ||
+            wsBytes + conn.socket.bufferedAmount > this.maxBufferedBytes) {
+          this.disconnect(conn);
         } else {
-          this.sendWsEnvelope(conn, envelope);
+          conn.socket.send(wsData, (error) => {
+            if (error) this.disconnect(conn);
+          });
         }
       } catch {
-        // best effort — individual send failures must not block the fan-out loop
-        this.connections.delete(conn.id);
+        this.disconnect(conn);
       }
     }
   }
@@ -374,39 +421,22 @@ export class DurableStreamSubscriptionService {
   // -------------------------------------------------------------------------
   // Private helpers
   // -------------------------------------------------------------------------
-  private sendSseEnvelope(conn: SseConnectionHandle, envelope: StreamEnvelope): void {
-    const data = JSON.stringify(envelope);
-    const alive = conn.send("envelope", data, envelope.eventId);
-    if (!alive) {
-      this.connections.delete(conn.id);
-    }
-  }
-
-  private sendWsEnvelope(conn: WsConnectionHandle, envelope: StreamEnvelope): void {
-    if (conn.socket.readyState !== conn.socket.OPEN) {
-      this.connections.delete(conn.id);
-      return;
-    }
-    conn.socket.send(JSON.stringify({ type: "envelope", data: envelope }));
-  }
-
   private sendHeartbeats(): void {
     for (const conn of this.connections.values()) {
       try {
         if (conn.kind === "sse") {
           const alive = conn.send("heartbeat", "{}");
-          if (!alive) {
-            this.connections.delete(conn.id);
-          }
+          if (!alive) this.disconnect(conn);
         } else {
-          if (conn.socket.readyState === conn.socket.OPEN) {
+          if (conn.socket.readyState === conn.socket.OPEN &&
+              conn.socket.bufferedAmount < this.maxBufferedBytes) {
             conn.socket.ping();
           } else {
-            this.connections.delete(conn.id);
+            this.disconnect(conn);
           }
         }
       } catch {
-        this.connections.delete(conn.id);
+        this.disconnect(conn);
       }
     }
   }
@@ -415,6 +445,10 @@ export class DurableStreamSubscriptionService {
 // ---------------------------------------------------------------------------
 // Auth helpers (same semantics as fastify-routes.ts)
 // ---------------------------------------------------------------------------
+function boundedInteger(value: number | undefined, fallback: number, min: number, max: number): number {
+  return Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value!))) : fallback;
+}
+
 function isAuthorized(header: string | undefined, token: string): boolean {
   if (!token || typeof header !== "string") return false;
   const [scheme, supplied] = header.split(" ");

@@ -332,6 +332,7 @@ export function registerFeedFastifyRoutes(app: FastifyInstance, deps: FeedFastif
         req.headers.authorization,
         req.headers["x-provider-permissions"] as string | undefined,
         req.headers["last-event-id"],
+        "sse",
       );
     } catch (error) {
       applyInternalResponseHeaders(reply);
@@ -355,56 +356,48 @@ export function registerFeedFastifyRoutes(app: FastifyInstance, deps: FeedFastif
     promMetrics.feedStreamConnectionsTotal.inc({ transport: "sse", outcome: "accepted" });
     promMetrics.feedStreamActiveConnections.inc({ transport: "sse" });
 
-    // Switch to SSE mode
-    reply.raw.writeHead(200, {
-      "content-type": "text/event-stream",
-      "cache-control": "no-store, private",
-      "pragma": "no-cache",
-      "x-content-type-options": "nosniff",
-      "x-accel-buffering": "no",
-      "connection": "keep-alive",
-    });
-
-    // Emit opening comment so client knows streaming started
-    reply.raw.write(": stream connected\n\n");
+    // The HTTP response owns the lifetime of the SSE connection, not the
+    // incoming request (which can finish as soon as its headers are read).
+    reply.hijack();
+    let finished = false;
+    let cleanup: (() => void) | undefined;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      cleanup?.();
+      promMetrics.feedStreamActiveConnections.dec({ transport: "sse" });
+    };
+    reply.raw.once("close", finish);
+    reply.raw.once("finish", finish);
+    reply.raw.once("error", () => { finish(); reply.raw.destroy(); });
 
     const send = (event: string, data: string, id?: string): boolean => {
-      if (reply.raw.destroyed) return false;
+      if (reply.raw.destroyed || reply.raw.writableEnded || reply.raw.writableNeedDrain) return false;
       try {
-        if (id !== undefined) {
-          reply.raw.write(`id: ${id}\n`);
-        }
-        reply.raw.write(`event: ${event}\n`);
-        reply.raw.write(`data: ${data}\n\n`);
-        return true;
+        return reply.raw.write((id === undefined ? "" : `id: ${id}\n`) +
+          `event: ${event}\ndata: ${data}\n\n`);
       } catch {
         return false;
       }
     };
-
     const close = (): void => {
-      if (!reply.raw.destroyed) {
-        reply.raw.end();
-      }
+      finish();
+      if (!reply.raw.destroyed) reply.raw.destroy();
     };
-
-    const cleanup = svc.registerSseConnection(ctx, send, close);
-
-    req.raw.on("close", () => {
-      cleanup();
-      promMetrics.feedStreamActiveConnections.dec({ transport: "sse" });
-    });
-
-    req.raw.on("error", () => {
-      cleanup();
-      promMetrics.feedStreamActiveConnections.dec({ transport: "sse" });
-    });
-
-    // Keep the Fastify reply open (do not call reply.send)
-    await new Promise<void>((resolve) => {
-      req.raw.on("close", resolve);
-      req.raw.on("error", resolve);
-    });
+    try {
+      cleanup = svc.registerSseConnection(ctx, send, close);
+      reply.raw.writeHead(200, {
+        "content-type": "text/event-stream",
+        "cache-control": "no-store, private",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-accel-buffering": "no",
+        "connection": "keep-alive",
+      });
+      if (!reply.raw.write(": stream connected\n\n")) close();
+    } catch {
+      close();
+    }
   });
 }
 
@@ -433,7 +426,7 @@ export function attachFeedStreamWebSocket(
     120_000,
   );
 
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
   const lastActivity = new WeakMap<WebSocket, number>();
 
   const heartbeatTimer = setInterval(() => {
@@ -453,7 +446,9 @@ export function attachFeedStreamWebSocket(
   heartbeatTimer.unref?.();
 
   app.server.on("upgrade", (req, socket, head) => {
-    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    let url: URL;
+    try { url = new URL(req.url ?? "/", "http://localhost"); }
+    catch { return; }
     if (url.pathname !== FEED_STREAM_PATH) return;
 
     // Capability gate: reject if ap.feeds.realtime is disabled
@@ -515,7 +510,7 @@ export function attachFeedStreamWebSocket(
       lastActivity.set(ws, Date.now());
 
       // Build query params from URL for authorisation
-      const queryParams: Record<string, string | string[]> = {};
+      const queryParams: Record<string, string | string[]> = Object.create(null);
       for (const [key, value] of url.searchParams.entries()) {
         const existing = queryParams[key];
         if (existing === undefined) {
@@ -534,11 +529,12 @@ export function attachFeedStreamWebSocket(
           req.headers.authorization,
           req.headers["x-provider-permissions"] as string | undefined,
           req.headers["last-event-id"],
+          "websocket",
         );
       } catch (error) {
         if (error instanceof DurableStreamError) {
           promMetrics.feedStreamConnectionsTotal.inc({ transport: "websocket", outcome: error.code });
-          ws.close(1008, JSON.stringify({ error: error.code, message: error.message }));
+          ws.close(1008, JSON.stringify({ error: error.code }));
         } else {
           promMetrics.feedStreamConnectionsTotal.inc({ transport: "websocket", outcome: "error" });
           ws.close(1011, JSON.stringify({ error: "internal_error" }));
@@ -549,7 +545,23 @@ export function attachFeedStreamWebSocket(
       promMetrics.feedStreamConnectionsTotal.inc({ transport: "websocket", outcome: "accepted" });
       promMetrics.feedStreamActiveConnections.inc({ transport: "websocket" });
 
-      const cleanup = svc.registerWsConnection(ctx, ws);
+      let cleanup: (() => void) | undefined;
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        cleanup?.();
+        promMetrics.feedStreamActiveConnections.dec({ transport: "websocket" });
+      };
+      ws.once("close", finish);
+      ws.once("error", () => { finish(); ws.terminate(); });
+      try {
+        cleanup = svc.registerWsConnection(ctx, ws);
+      } catch {
+        finish();
+        ws.terminate();
+        return;
+      }
 
       ws.on("message", () => {
         lastActivity.set(ws, Date.now());
@@ -559,15 +571,7 @@ export function attachFeedStreamWebSocket(
         lastActivity.set(ws, Date.now());
       });
 
-      ws.on("close", () => {
-        cleanup();
-        promMetrics.feedStreamActiveConnections.dec({ transport: "websocket" });
-      });
 
-      ws.on("error", () => {
-        cleanup();
-        promMetrics.feedStreamActiveConnections.dec({ transport: "websocket" });
-      });
     });
   });
 }
@@ -595,8 +599,8 @@ function isAuthorized(req: FastifyRequest, token: string): boolean {
   if (typeof header !== "string") {
     return false;
   }
-  const [scheme, suppliedToken] = header.split(" ");
-  if (scheme !== "Bearer" || typeof suppliedToken !== "string") {
+  const [scheme, suppliedToken, ...extra] = header.split(" ");
+  if (scheme !== "Bearer" || typeof suppliedToken !== "string" || extra.length > 0) {
     return false;
   }
 
