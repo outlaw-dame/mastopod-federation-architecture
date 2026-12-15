@@ -418,6 +418,7 @@ export class FedifyFederationAdapter implements FederationRuntimeAdapter {
   readonly enabled = true;
 
   private readonly federation: Federation<SidecarContext>;
+  private readonly httpFederation: Pick<Federation<SidecarContext>, "fetch">;
   private readonly logger: FedifyAdapterLogger;
   private readonly outboundRuntimeConfig: FedifyOutboundRuntimeConfig;
   private readonly localSigningService: SidecarLocalSigningService | undefined;
@@ -443,6 +444,7 @@ export class FedifyFederationAdapter implements FederationRuntimeAdapter {
       userAgent: config.userAgent,
     });
     this.federation = this.buildFederation(kv);
+    this.httpFederation = Object.freeze({ fetch: this.federation.fetch.bind(this.federation) });
   }
 
   // --------------------------------------------------------------------------
@@ -455,8 +457,10 @@ export class FedifyFederationAdapter implements FederationRuntimeAdapter {
    *
    *   registerFedifyRoutes(app, fedifyAdapter);
    */
-  getFederation(): Federation<SidecarContext> {
-    return this.federation;
+  getFederation(): Pick<Federation<SidecarContext>, "fetch"> {
+    // HTTP routing must not obtain queue startup or direct-send capabilities.
+    // Keep the bound method: Fedify's fetch implementation uses its receiver.
+    return this.httpFederation;
   }
 
   /**
@@ -789,6 +793,9 @@ ${responseBody}`,
   private buildFederation(kv: KvStore): Federation<SidecarContext> {
     const federation = createFederation<SidecarContext>({
       kv,
+      // Queue authority belongs to the sidecar. Do not configure Fedify's
+      // inbox/outbox/fanout queue or start a second retry consumer.
+      manuallyStartQueue: true,
       ...(this.config.documentLoaderFactory
         ? { documentLoaderFactory: this.config.documentLoaderFactory }
         : {}),
