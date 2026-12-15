@@ -52,6 +52,13 @@ export class InMemoryMRFAdminStore implements MRFAdminStore {
     this.moduleConfigs.set(moduleId, config);
   }
 
+  async compareAndSetModuleConfig(moduleId: string, expected: MRFModuleConfig, next: MRFModuleConfig): Promise<boolean> {
+    const current = this.moduleConfigs.get(moduleId);
+    if (!current || JSON.stringify(current) !== JSON.stringify(expected)) return false;
+    this.moduleConfigs.set(moduleId, next);
+    return true;
+  }
+
   async getChainConfig(): Promise<MRFChainConfig> {
     return this.chainConfig;
   }
