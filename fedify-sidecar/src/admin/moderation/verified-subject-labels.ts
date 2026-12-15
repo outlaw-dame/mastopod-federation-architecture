@@ -9,6 +9,7 @@ function preciseInstant(value: string): bigint {
   const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,43}))?(Z|[+-]\d{2}:\d{2})$/u.exec(value);
   if (!match || value.length > 64) throw Error("Invalid label timestamp");
   const [, base, fraction = "", zone] = match;
+  if (base === undefined || zone === undefined) throw Error("Invalid label timestamp");
   const local = Date.parse(base + "Z");
   const epoch = Date.parse(base + zone);
   if (!Number.isFinite(local) || !Number.isFinite(epoch) ||
