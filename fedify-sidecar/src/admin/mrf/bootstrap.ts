@@ -38,7 +38,7 @@ export async function ensureDefaultModuleConfigs(
     const config = communityKeyword
       ? registration.validateAndNormalizeConfig(communitySafetyKeywordDefaults(profile === COMMUNITY_SEMANTIC_PROFILE)).config
       : registration.getDefaultConfig();
-    await store.setModuleConfig(registration.manifest.id, {
+    await store.initializeModuleConfig(registration.manifest.id, {
       enabled: registration.manifest.defaultMode !== "disabled",
       mode: communityKeyword ? "dry-run" : registration.manifest.defaultMode,
       priority: registration.manifest.defaultPriority,

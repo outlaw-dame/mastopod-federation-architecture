@@ -11,6 +11,8 @@ export interface MRFAdminStore {
   getModuleManifest(moduleId: string): Promise<MRFModuleManifest | null>;
 
   getModuleConfig(moduleId: string): Promise<MRFModuleConfig | null>;
+  /** Create defaults only if no writer has already supplied a policy. */
+  initializeModuleConfig(moduleId: string, config: MRFModuleConfig): Promise<void>;
   setModuleConfig(moduleId: string, config: MRFModuleConfig): Promise<void>;
   /** Atomically replace only the exact observed configuration. Unsupported stores must skip migrations. */
   compareAndSetModuleConfig?(moduleId: string, expected: MRFModuleConfig, next: MRFModuleConfig): Promise<boolean>;
