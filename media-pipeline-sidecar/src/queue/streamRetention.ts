@@ -73,10 +73,12 @@ export async function ackAndDelete(stream: string, group: string, ids: string[])
  * do not fit stay in the retry set. Malformed members are discarded (as before).
  */
 const PROMOTE_DUE_RETRIES = `
+-- Check due work before inspecting stream capacity. Do not fetch
+-- scheduled payloads when the ready stream has no admission room.
+if redis.call('ZCOUNT', KEYS[1], '-inf', ARGV[1]) == 0 then return 0 end
 local room = tonumber(ARGV[2]) - redis.call('XLEN', KEYS[2])
 if room <= 0 then return 0 end
-local limit = tonumber(ARGV[3])
-if room < limit then limit = room end
+local limit = math.min(room, tonumber(ARGV[3]))
 local members = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, limit)
 local promoted = 0
 for _, member in ipairs(members) do

@@ -87,6 +87,19 @@ try {
   assert(readyLenAfterPark === 0, `Parking left the source or created a ready replacement: XLEN=${readyLenAfterPark}`);
   assert(Array.isArray(pendingAfterPark) && Number(pendingAfterPark[0]) === 0, "Source message was not acknowledged atomically");
 
+  // Dedicated CI database: inspect command deltas, not wall-clock microbenchmarks.
+  const capacityCalls = async (): Promise<number> => {
+    const info = String(await client.sendCommand(["INFO", "commandstats"]));
+    return Number(/(?:^|\n)cmdstat_xlen:calls=(\d+)/.exec(info)?.[1] ?? 0);
+  };
+  const beforeIdle = await capacityCalls();
+  for (let i = 0; i < 100; i++) {
+    assert(await scheduler.promoteDue(dueAt - 1) === 0, "future work promoted early");
+  }
+  const idleCapacityChecks = await capacityCalls() - beforeIdle;
+  assert(idleCapacityChecks === 0, "idle promotion performed stream capacity checks");
+  console.log(JSON.stringify({ idlePromotionCalls: 100, idleCapacityChecks }));
+
   const early = await scheduler.promoteDue(dueAt - 1);
   assert(early === 0, `Future work promoted early: ${early}`);
   assert(Number(await client.sendCommand(["XLEN", readyStreamKey])) === 0, "Future work appeared in ready Stream early");

@@ -52,6 +52,24 @@ try {
   await ackAndDelete(stream, group, [pendingId]);
   assert(await redis.xLen(stream) === 2, 'ack did not delete the entry');
 
+  const future = Date.now() + 60_000;
+  const futureMember = JSON.stringify({ id: 'future', message: { n: 'future' } });
+  await redis.zAdd(retrySet, [{ score: future, value: futureMember }]);
+  // Dedicated CI database: inspect command deltas, not wall-clock microbenchmarks.
+  const capacityCalls = async (): Promise<number> => {
+    const info = String(await redis.sendCommand(["INFO", "commandstats"]));
+    return Number(/(?:^|\n)cmdstat_xlen:calls=(\d+)/.exec(info)?.[1] ?? 0);
+  };
+  const beforeIdle = await capacityCalls();
+  for (let i = 0; i < 100; i++) {
+    assert(await promoteDueRetries(retrySet, stream, 3, 10, future - 1) === 0, "future work promoted early");
+  }
+  const idleCapacityChecks = await capacityCalls() - beforeIdle;
+  assert(idleCapacityChecks === 0, "idle promotion performed stream capacity checks");
+  console.log(JSON.stringify({ idlePromotionCalls: 100, idleCapacityChecks }));
+  assert(await redis.zScore(retrySet, futureMember) === future, 'future retry changed');
+  await redis.zRem(retrySet, futureMember);
+
   const due = Date.now() - 1;
   await redis.zAdd(retrySet, [
     { score: due, value: JSON.stringify({ id: 'r1', message: { n: 'retry-1' } }) },
