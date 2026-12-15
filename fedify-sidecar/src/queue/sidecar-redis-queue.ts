@@ -103,12 +103,16 @@ export class RedisStreamsQueue extends CoreRedisStreamsQueue {
     return client;
   }
 
-  override async connect(): Promise<void> {
+  // The inherited public lifecycle serializes these hooks as one transition,
+  // including migration, the sixth client and the delayed promotion timer.
+  // Calling super.connect()/disconnect() here would queue behind ourselves.
+  protected override async connectClients(): Promise<void> {
+    if (this.isConnected) return;
     if (process.env["NODE_ENV"] !== "test") {
       await migrateLegacyCompletedDeliveryMarkers(this.redisUrl);
     }
 
-    await super.connect();
+    await super.connectClients();
     if (!this.delayedRedis) return;
 
     try {
@@ -116,23 +120,39 @@ export class RedisStreamsQueue extends CoreRedisStreamsQueue {
       await this.promoteDueOutbound();
       this.startDelayedPromotionTimer();
     } catch (error) {
-      await super.disconnect().catch(() => undefined);
-      if (this.delayedRedis.isOpen) {
-        await this.delayedRedis.quit().catch(() => undefined);
+      await this.disconnectClients().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private async closeDelayedClient(): Promise<void> {
+    const client = this.delayedRedis;
+    if (!client?.isOpen) return;
+    try {
+      await client.quit();
+    } catch (error) {
+      try {
+        if (client.isOpen) client.destroy();
+      } catch {
+        // Preserve the original shutdown error.
       }
       throw error;
     }
   }
 
-  override async disconnect(): Promise<void> {
+  protected override async disconnectClients(): Promise<void> {
     if (this.delayedPromotionTimer) {
       clearInterval(this.delayedPromotionTimer);
       this.delayedPromotionTimer = null;
     }
-    if (this.delayedRedis?.isOpen) {
-      await this.delayedRedis.quit();
-    }
-    await super.disconnect();
+    // A failed delayed-client shutdown must not prevent the core consumer
+    // fence or cleanup of the other sockets. Await both before reopening.
+    const results = await Promise.allSettled([
+      super.disconnectClients(),
+      this.closeDelayedClient(),
+    ]);
+    const failed = results.find(result => result.status === "rejected");
+    if (failed?.status === "rejected") throw failed.reason;
   }
 
   override async enqueueInbound(envelope: InboundEnvelope): Promise<void> {

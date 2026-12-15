@@ -205,7 +205,7 @@ export class RedisStreamsQueue {
   private readonly claimBatchCount: number;
   private readonly payloadCodec: RedisStreamPayloadCodec;
 
-  private isConnected = false;
+  protected isConnected = false;
   private consumerEpoch = 0;
   private lifecycle: { kind: "connect" | "disconnect"; promise: Promise<void> } | null = null;
   private historySweepTimer: NodeJS.Timeout | null = null;
@@ -291,7 +291,7 @@ export class RedisStreamsQueue {
     return this.transition("connect", () => this.connectClients());
   }
 
-  private async connectClients(): Promise<void> {
+  protected async connectClients(): Promise<void> {
     if (this.isConnected) return;
 
     const clients = this.queueClients();
@@ -331,7 +331,7 @@ export class RedisStreamsQueue {
     return this.transition("disconnect", () => this.disconnectClients());
   }
 
-  private async disconnectClients(): Promise<void> {
+  protected async disconnectClients(): Promise<void> {
     if (!this.isConnected) return;
 
     if (this.historySweepTimer) {

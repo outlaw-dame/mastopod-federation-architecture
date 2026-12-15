@@ -6,6 +6,12 @@ vi.mock("../../utils/logger.js", () => {
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+vi.mock("../../delivery/outbound-delivery-claims.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../delivery/outbound-delivery-claims.js")>()),
+  migrateLegacyCompletedDeliveryMarkers: vi.fn().mockResolvedValue(0),
+}));
+import { migrateLegacyCompletedDeliveryMarkers } from "../../delivery/outbound-delivery-claims.js";
+
 type FakeRedisClient = {
   connect: ReturnType<typeof vi.fn>;
   destroy: ReturnType<typeof vi.fn>;
@@ -65,6 +71,72 @@ function makeClient(overrides: Partial<FakeRedisClient> = {}): FakeRedisClient {
 describe("RedisStreamsQueue", () => {
   beforeEach(() => {
     fakeClients.length = 0;
+  });
+
+  it("serializes the complete six-client production lifecycle and migration", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    const migration = vi.mocked(migrateLegacyCompletedDeliveryMarkers);
+    migration.mockClear();
+    let release!: () => void;
+    let entered!: () => void;
+    const quitting = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const core = Array.from({ length: 5 }, () => makeClient());
+    const delayed = makeClient({ isOpen: false });
+    delayed.connect.mockImplementation(async () => { delayed.isOpen = true; });
+    delayed.quit.mockImplementationOnce(async () => {
+      delayed.isOpen = false;
+      entered();
+      await gate;
+    }).mockImplementation(async () => { delayed.isOpen = false; });
+    fakeClients.push(...core, delayed);
+    const queue = new RedisStreamsQueue();
+    try {
+      const start = queue.connect();
+      expect(queue.connect()).toBe(start);
+      await start;
+      await queue.connect();
+      expect(migration).toHaveBeenCalledTimes(1);
+      expect(delayed.connect).toHaveBeenCalledTimes(1);
+      const close = queue.disconnect();
+      await quitting;
+      const reopen = queue.connect();
+      expect(queue.connect()).toBe(reopen);
+      await Promise.resolve();
+      expect(delayed.connect).toHaveBeenCalledTimes(1);
+      for (const client of core) expect(client.connect).toHaveBeenCalledTimes(1);
+      release();
+      await Promise.all([close, reopen]);
+      expect(migration).toHaveBeenCalledTimes(2);
+      expect(delayed.connect).toHaveBeenCalledTimes(2);
+      for (const client of core) expect(client.connect).toHaveBeenCalledTimes(2);
+    } finally {
+      release();
+      await queue.disconnect();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("still closes the core sockets if the delayed-client QUIT fails", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    const core = Array.from({ length: 5 }, () => makeClient());
+    const delayed = makeClient({ isOpen: false });
+    delayed.connect.mockImplementation(async () => { delayed.isOpen = true; });
+    const failure = Error("delayed quit failed");
+    delayed.quit.mockRejectedValueOnce(failure);
+    delayed.destroy.mockImplementation(() => { delayed.isOpen = false; });
+    fakeClients.push(...core, delayed);
+    const queue = new RedisStreamsQueue();
+    try {
+      await queue.connect();
+      await expect(queue.disconnect()).rejects.toBe(failure);
+      for (const client of core) expect(client.quit).toHaveBeenCalledTimes(1);
+      expect(delayed.destroy).toHaveBeenCalledTimes(1);
+      await expect(queue.consumeInbound()[Symbol.asyncIterator]().next()).rejects.toThrow("Queue not connected");
+    } finally {
+      await queue.disconnect();
+      vi.unstubAllEnvs();
+    }
   });
 
   it("coalesces concurrent connects before touching shared sockets", async () => {
