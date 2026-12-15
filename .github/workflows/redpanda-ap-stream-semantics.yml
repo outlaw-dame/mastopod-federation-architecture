@@ -65,21 +65,25 @@ jobs:
           mkdir -p measurements/redpanda-ap-streams
           docker rm -f ap-stream-proof-redpanda >/dev/null 2>&1 || true
           docker run -d --name ap-stream-proof-redpanda \
-            -p 19092:19092 -p 19644:9644 \
-            redpandadata/redpanda:v26.2.6 \
-            redpanda start \
+            -p 127.0.0.1:19092:19092 -p 127.0.0.1:19644:9644 \
+            --entrypoint /bin/sh \
+            docker.redpanda.com/redpandadata/redpanda:v26.3.2@sha256:ba4172f2ca0b196344b96a41e0ce557ddd3fab46523b0724df313ab87886ecdd \
+            -ec 'rpk redpanda mode production; exec rpk redpanda start "$@"' sh \
               --overprovisioned \
               --smp 1 \
-              --memory 768M \
+              --memory 2G \
               --reserve-memory 0M \
               --node-id 0 \
               --check=false \
+              --set redpanda.write_caching_default=disabled \
+              --set redpanda.auto_create_topics_enabled=false \
+              --set redpanda.default_topic_replications=1 \
               --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092 \
               --advertise-kafka-addr internal://127.0.0.1:9092,external://127.0.0.1:19092
 
           ready=false
           for attempt in $(seq 1 60); do
-            if docker exec ap-stream-proof-redpanda rpk cluster health --exit-when-healthy >/dev/null 2>&1; then
+            if timeout 5 docker exec ap-stream-proof-redpanda rpk cluster health --exit-when-healthy >/dev/null 2>&1; then
               ready=true
               break
             fi
@@ -89,6 +93,11 @@ jobs:
             docker logs ap-stream-proof-redpanda
             exit 1
           fi
+
+          docker exec ap-stream-proof-redpanda rpk cluster config get write_caching_default | tee measurements/redpanda-ap-streams/write-caching.txt
+          grep -Eq '^"?disabled"?[[:space:]]*$' measurements/redpanda-ap-streams/write-caching.txt
+          docker exec ap-stream-proof-redpanda rpk cluster config get auto_create_topics_enabled | tee measurements/redpanda-ap-streams/auto-create.txt
+          grep -Eq '^false[[:space:]]*$' measurements/redpanda-ap-streams/auto-create.txt
 
           topics=(
             ap.stream1.local-public.v1
