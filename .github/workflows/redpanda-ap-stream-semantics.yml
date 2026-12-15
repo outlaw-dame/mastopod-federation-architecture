@@ -13,6 +13,12 @@ on:
       - 'fedify-sidecar/src/delivery/tests/StreamOriginAuthority.test.ts'
       - 'fedify-sidecar/scripts/proof-ap-redpanda-stream-semantics.ts'
       - 'fedify-sidecar/scripts/proof-at-external-firehose-max-frame.ts'
+      - 'fedify-sidecar/scripts/proof-media-mrf-broker.ts'
+      - 'fedify-sidecar/src/media/**'
+      - 'fedify-sidecar/src/mrf/**'
+      - 'fedify-sidecar/src/admin/mrf/**'
+      - 'media-pipeline-sidecar/src/events/**'
+      - 'media-pipeline-sidecar/package-lock.json'
       - 'fedify-sidecar/src/at-adapter/ingress/AtExternalFirehosePayloadLimits.ts'
       - 'fedify-sidecar/src/core-domain/events/RedpandaEventPublisher.ts'
       - 'fedify-sidecar/package.json'
@@ -27,6 +33,12 @@ on:
       - 'fedify-sidecar/src/delivery/tests/StreamOriginAuthority.test.ts'
       - 'fedify-sidecar/scripts/proof-ap-redpanda-stream-semantics.ts'
       - 'fedify-sidecar/scripts/proof-at-external-firehose-max-frame.ts'
+      - 'fedify-sidecar/scripts/proof-media-mrf-broker.ts'
+      - 'fedify-sidecar/src/media/**'
+      - 'fedify-sidecar/src/mrf/**'
+      - 'fedify-sidecar/src/admin/mrf/**'
+      - 'media-pipeline-sidecar/src/events/**'
+      - 'media-pipeline-sidecar/package-lock.json'
       - 'fedify-sidecar/src/at-adapter/ingress/AtExternalFirehosePayloadLimits.ts'
       - 'fedify-sidecar/src/core-domain/events/RedpandaEventPublisher.ts'
       - 'fedify-sidecar/package.json'
@@ -57,7 +69,9 @@ jobs:
           cache-dependency-path: fedify-sidecar/package-lock.json
 
       - name: Install dependencies
-        run: npm ci --prefix fedify-sidecar
+        run: |
+          npm ci --prefix fedify-sidecar
+          npm ci --prefix media-pipeline-sidecar
 
       - name: Start isolated RedPanda
         run: |
@@ -153,6 +167,26 @@ jobs:
           AT_SYNC_LARGE_FRAME_PROOF_OUTPUT: ../measurements/redpanda-ap-streams/sync-large-raw-zstd-proof.json
         run: npm exec -- tsx scripts/proof-at-external-firehose-max-frame.ts
 
+      - name: Start isolated Valkey for current MRF decision traces
+        run: |
+          set -euo pipefail
+          docker run -d --name ap-stream-proof-valkey -p 127.0.0.1:6379:6379 valkey/valkey:9.1.4-alpine
+          for attempt in $(seq 1 30); do
+            if docker exec ap-stream-proof-valkey valkey-cli ping | grep -qx PONG; then exit 0; fi
+            sleep 1
+          done
+          exit 1
+
+      - name: Prove media producer, MRF trace persistence, downstream retry and reconnect
+        working-directory: fedify-sidecar
+        env:
+          PAPEL_MEDIA_BROKER_PROOF: confirmed
+          REDPANDA_BROKERS: 127.0.0.1:19092
+          REDIS_URL: redis://127.0.0.1:6379
+          ENABLE_EVENT_PUBLISH: 'true'
+          REDPANDA_COMPRESSION: gzip
+        run: npm exec -- tsx scripts/proof-media-mrf-broker.ts
+
       - name: Capture broker evidence
         if: always()
         run: |
@@ -183,4 +217,4 @@ jobs:
 
       - name: Stop isolated RedPanda
         if: always()
-        run: docker rm -f ap-stream-proof-redpanda >/dev/null 2>&1 || true
+        run: docker rm -fv ap-stream-proof-redpanda ap-stream-proof-valkey >/dev/null 2>&1 || true

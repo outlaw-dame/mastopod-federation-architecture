@@ -1,0 +1,145 @@
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { randomUUID } from "node:crypto";
+import { Kafka, logLevel } from "kafkajs";
+import Redis from "ioredis";
+import { ensureDefaultModuleConfigs } from "../src/admin/mrf/bootstrap.js";
+import { RedisMRFAdminStore } from "../src/admin/mrf/store.redis.js";
+import { evaluateActivityPubSubjectPolicy } from "../src/mrf/ActivityPubSubjectPolicy.js";
+import { evaluateMediaSignalPolicy } from "../src/media/MediaSignalPolicy.js";
+import { MediaAssetSyncConsumer } from "../src/media/MediaAssetSyncConsumer.js";
+
+if (process.env.CI !== "true" || process.env.PAPEL_MEDIA_BROKER_PROOF !== "confirmed" ||
+    process.env.REDPANDA_BROKERS !== "127.0.0.1:19092" || process.env.REDIS_URL !== "redis://127.0.0.1:6379" ||
+    process.env.ENABLE_EVENT_PUBLISH !== "true") throw Error("Disposable local CI only");
+const { publishMediaEvent } = await import("../../media-pipeline-sidecar/src/events/redpandaProducer.ts");
+const token = randomUUID(), suffix = randomUUID();
+const topic = "proof.media.asset." + suffix, group = "proof-media-" + suffix;
+const prefix = "proof:mrf:" + suffix;
+const kafka = new Kafka({ brokers: ["127.0.0.1:19092"], logLevel: logLevel.NOTHING, requestTimeout: 10000, retry: { retries: 2 } });
+const admin = kafka.admin();
+const redis = new Redis("redis://127.0.0.1:6379", { maxRetriesPerRequest: 1, connectTimeout: 5000 });
+redis.on("error", () => undefined);
+const store = new RedisMRFAdminStore(redis, { prefix });
+const received = new Map<string, any>();
+const attempts = new Map<string, number>();
+let callbackError: Error | null = null;
+const server = createServer(async (req, res) => {
+  try {
+    assert.equal(req.method, "POST");
+    assert.equal(req.url, "/api/internal/media-pipeline/assets");
+    assert.equal(req.headers.authorization, "Bearer " + token);
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of req) {
+      size += chunk.length;
+      assert(size <= 65536, "fixture exceeds request limit");
+      chunks.push(chunk);
+    }
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const id = body.asset.assetId;
+    assert(["fixture-one", "fixture-two"].includes(id));
+    const n = (attempts.get(id) ?? 0) + 1;
+    attempts.set(id, n);
+    assert.equal(body.sourceTopic, topic);
+    assert.equal(body.sourcePartition, 0);
+    assert.equal(body.sourceOffset, id === "fixture-one" ? "0" : "1");
+    assert.equal(body.moderation.appliedAction, "reject");
+    assert.deepEqual(body.moderation.matchedLabels, ["fixture-blocked"]);
+    const trace = await store.getTrace(body.moderation.traceId);
+    assert.equal(trace?.action, "reject");
+    assert.equal(trace?.activityId, id);
+    if (id === "fixture-one" && n === 1) {
+      res.writeHead(503).end("fixture retry");
+      return;
+    }
+    received.set(id, body);
+    res.writeHead(200).end("{}");
+  } catch (error) {
+    callbackError = error instanceof Error ? error : Error("callback failure");
+    res.writeHead(500).end("fixture assertion failed");
+  }
+});
+async function waitFor(check: () => Promise<boolean>, label: string, ms = 30000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (callbackError) throw callbackError;
+    if (await check()) return;
+    await new Promise(r => setTimeout(r, 100));
+  }
+  throw Error("Timed out: " + label);
+}
+let consumer: MediaAssetSyncConsumer | undefined;
+let failure: unknown;
+const timeout = setTimeout(() => { console.error("MEDIA_MRF_PROOF_DEADLINE"); process.exit(1); }, 100000);
+try {
+  await admin.connect();
+  assert.equal(await admin.createTopics({ waitForLeaders: true, topics: [{ topic, numPartitions: 1, replicationFactor: 1 }] }), true);
+  await ensureDefaultModuleConfigs(store, () => new Date().toISOString());
+  const ap = await store.getModuleConfig("activitypub-subject-policy");
+  assert(ap);
+  await store.setModuleConfig("activitypub-subject-policy", { ...ap, enabled: true, mode: "enforce",
+    config: { ...ap.config, rules: [{ id: "fixture-rule", action: "reject", actorUri: "https://fixture.invalid/actor" }] } });
+  const reject = await evaluateActivityPubSubjectPolicy(store, { activityId: "https://fixture.invalid/activity", actorUri: "https://fixture.invalid/actor", visibility: "public" });
+  assert.equal(reject?.appliedAction, "reject");
+  assert.equal((await store.getTrace(reject!.traceId))?.action, "reject");
+  const media = await store.getModuleConfig("media-policy");
+  assert(media);
+  await store.setModuleConfig("media-policy", { ...media, enabled: true, mode: "enforce", config: {
+    ...media.config, blockedLabels: ["fixture-blocked"], sensitiveLabels: [], trustedSources: ["fixture-model"],
+    minBlockedConfidence: 0.8, blockedAction: "reject"
+  } });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert(address && typeof address === "object");
+  const newConsumer = () => new MediaAssetSyncConsumer({
+    brokers: ["127.0.0.1:19092"], clientId: "fixture", consumerGroupId: group, mediaAssetTopic: topic,
+    activityPodsBaseUrl: "http://127.0.0.1:" + address.port, activityPodsBearerToken: token,
+    requestTimeoutMs: 3000, retryPolicy: { maxAttempts: 4, baseDelayMs: 50, maxDelayMs: 200, jitter: "full" }
+  }, undefined, async (event) => evaluateMediaSignalPolicy(store, {
+    activityId: event.asset.assetId, actorId: event.asset.ownerId, signals: event.signals
+  }));
+  consumer = newConsumer();
+  await consumer.start();
+  await waitFor(async () => (await admin.describeGroups([group])).groups[0]?.state === "Stable", "group join");
+  const event = (id: string) => ({ asset: { assetId: id, ownerId: "fixture-owner",
+    canonicalUrl: "https://fixture.invalid/" + id, mimeType: "image/webp" },
+    signals: [{ source: "fixture-model", labels: ["fixture-blocked"], confidence: 0.95 }] });
+  // Give the consumer its initial offset before publication; no live data or queue is touched.
+  await new Promise(r => setTimeout(r, 6000));
+  await publishMediaEvent(topic, event("fixture-one"));
+  await waitFor(async () => received.has("fixture-one"), "retry and sync receipt");
+  assert.equal(attempts.get("fixture-one"), 2);
+  const committed = async (expected: string) => {
+    const offsets = await admin.fetchOffsets({ groupId: group, topics: [topic], resolveOffsets: false });
+    return offsets[0]?.partitions[0]?.offset === expected;
+  };
+  await waitFor(() => committed("1"), "first durable offset");
+  await consumer.stop();
+  // An event published during consumer downtime must survive its restart.
+  await publishMediaEvent(topic, event("fixture-two"));
+  consumer = newConsumer();
+  await consumer.start();
+  await waitFor(async () => received.has("fixture-two"), "reconnect and consume missed event");
+  // The consumer commits at a time/record threshold, so this second message
+  // may not immediately commit. Acknowledgment and source offset are verified.
+  assert.equal(attempts.get("fixture-two"), 1);
+  assert.equal(received.size, 2);
+  assert.equal(attempts.get("fixture-one"), 2, "committed event was replayed");
+  console.log(JSON.stringify({ ok:true, actualApPolicyTrace:true, mediaPolicyTraces:2, retry503:true,
+    committedFirstOffset:true, restartDeliveredSecond:true, committedFirstNotReplayed:true,
+    compression:process.env.REDPANDA_COMPRESSION ?? "gzip" }));
+} catch (error) { failure = error; }
+finally {
+  clearTimeout(timeout);
+  await consumer?.stop().catch(() => undefined);
+  server.closeAllConnections();
+  if (server.listening) await new Promise<void>(r => server.close(() => r()));
+  await admin.disconnect().catch(() => undefined);
+  // Only the disposable broker and Valkey are used; the workflow removes both.
+  redis.disconnect();
+}
+if (failure) { console.error(failure); process.exit(1); }
+process.exit(0); // The existing media publisher owns its process-lifetime connection.
