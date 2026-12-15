@@ -29,7 +29,7 @@ services:
       POSTGRES_DB: wafrn
     shm_size: 256mb
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U wafrn -d wafrn"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U wafrn -d wafrn"]
       interval: 5s
       timeout: 5s
       retries: 20
