@@ -87,3 +87,46 @@ content after delete/withdrawal; no duplicate alias copies; restart/reconnect
 recovers changes or explicitly refreshes snapshot; native interaction routing;
 media and warning parity; bounded query/hydration load; no separate Memory
 event delivery or federation resolver after coordinated cutover.
+
+## Stable development tracker (14 milestones)
+
+Use this fixed denominator for implementation integration; production
+acceptance is independently gated. A merged implementation may be deliberately
+unbound or conservative. A passing branch is not a merged capability.
+Update evidence as PRs qualify; do not infer production readiness from CI.
+
+| ID | Milestone | Evidence at 2026-12-14 baseline |
+| --- | --- | --- |
+| M01 | Shared canonical AP and AT content observation | Integrated #353; complete upstream coverage remains an acceptance gate |
+| M02 | Native article identity and discovery | Integrated #354 |
+| M03 | Authoritative article source retrieval | Integrated #356; runtime authority unbound |
+| M04 | Content warnings and sensitivity metadata | Integrated #354 |
+| M05 | Media attachment and cover-image hydration | Integrated #354; inline body media in #358 |
+| M06 | Media-only revision handling | Integrated #354 |
+| M07 | Explicit gateway reconnect contract | Integrated #357 |
+| M08 | Replay continuity and authorization safeguards | Integrated #355; restart fence candidate #361 |
+| M09 | Stream transport reliability | Integrated #359 |
+| M10 | Structured full-article hydration | #358 qualified prior revision; combined head requires qualification |
+| M11 | Independent ATProto label evaluation | #360 qualified prior revision; combined head requires qualification |
+| M12 | Current-object authorization during historical replay | Outstanding; topic grants are not object grants |
+| M13 | Redpanda-backed durable recovery | Outstanding; shared observation-position contract is groundwork only |
+| M14 | Memory and Paper end-to-end acceptance | Outstanding; no legacy cutover |
+
+## Recovery acceptance boundary
+
+- Existing logical broker source, partition and decimal offset are observation
+  metadata. The v2 encoding is shared across both feed bridges. Older
+  partition/offset-only observation cursors do not identify a source. Neither
+  form is a replay token.
+- A recoverable checkpoint must additionally bind configured broker cluster,
+  topic identity/generation, full selected partition vector and authorization
+  scope. Never turn a client observation offset into a trusted seek.
+- Persist approved delivery or a redacted invalidation before acknowledging
+  durable source progress. Prove crash between broker receipt, durable
+  publication, acknowledgment and reconnect, including duplicate handling.
+- Reconcile expired retention, partition changes and gaps from an authorized
+  snapshot; current source revisions and viewer/hosting policy are checked
+  independently before any retained content is disclosed.
+- Qualify multi-instance fanout and startup/rebalance with the actual existing
+  Durable Streams deployment. Redis replay fencing is a conservative fallback,
+  not a substitute for this proof. No new broker, queue or app-specific store.

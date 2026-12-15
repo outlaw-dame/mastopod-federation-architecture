@@ -17,8 +17,8 @@
 import { Kafka, logLevel, type Consumer } from "kafkajs";
 import { logger } from "../utils/logger.js";
 import type { DurableStreamSubscriptionService } from "./DurableStreamSubscriptionService.js";
-import type { DurableStreamName, StreamEnvelope } from "./DurableStreamContracts.js";
-import type { ActivityEvent } from "../streams/redpanda-producer.js";
+import { StreamEnvelopeSchema, type DurableStreamName, type StreamEnvelope } from "./DurableStreamContracts.js";
+import { encodeBrokerObservationPosition, type BrokerObservationSource } from "./BrokerObservationPosition.js";
 import { buildPublicCanonicalEnvelope } from "./PublicCanonicalObservation.js";
 import { ensureRedpandaCompressionCodec } from "../streams/kafka-compression.js";
 
@@ -33,37 +33,26 @@ export interface FeedStreamKafkaConsumerOptions {
   enabledStreams?: ReadonlyArray<DurableStreamName>;
 }
 
-function encodeCursor(partition: number, offset: string): string {
-  return Buffer.from(JSON.stringify({ p: partition, o: offset })).toString("base64url");
-}
-
-function buildActivityEnvelope(
-  stream: DurableStreamName,
+export function buildActivityEnvelope(
+  stream: Exclude<BrokerObservationSource, "canonical">,
   partition: number,
   offset: string,
   parsed: unknown,
 ): StreamEnvelope | null {
-  const ev = parsed as Partial<ActivityEvent>;
-  const activity = ev.activity as Partial<{ id: string; type: string }> | undefined;
-  if (!activity?.id) return null;
-
-  const tsMs =
-    typeof ev.streamTimestamp === "number"
-      ? ev.streamTimestamp
-      : typeof ev.receivedAt === "number"
-        ? ev.receivedAt
-        : typeof ev.publishedAt === "number"
-          ? ev.publishedAt
-          : Date.now();
-
-  return {
-    stream,
-    eventId: activity.id,
-    cursor: encodeCursor(partition, offset),
-    occurredAt: new Date(tsMs).toISOString(),
-    schema: "ap.activity.v1",
-    payload: parsed,
-  };
+  const cursor = encodeBrokerObservationPosition(stream, partition, offset);
+  if (cursor === null || !parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const ev = parsed as Record<string, unknown>;
+  const activity = ev["activity"];
+  if (!activity || typeof activity !== "object" || Array.isArray(activity)) return null;
+  const eventId = (activity as Record<string, unknown>)["id"];
+  // Never fabricate an observation timestamp from the consumer's clock.
+  // A missing or invalid producer timestamp is not evidence of freshness.
+  const ts = ev["streamTimestamp"] ?? ev["receivedAt"] ?? ev["publishedAt"];
+  if (typeof ts !== "number" || !Number.isFinite(ts) || Math.abs(ts) > 8.64e15) return null;
+  const envelope = StreamEnvelopeSchema.safeParse({
+    stream, eventId, cursor, occurredAt: new Date(ts).toISOString(), schema: "ap.activity.v1", payload: parsed,
+  });
+  return envelope.success ? envelope.data : null;
 }
 
 export function buildCanonicalEnvelope(
@@ -71,13 +60,14 @@ export function buildCanonicalEnvelope(
   offset: string,
   parsed: unknown,
 ): StreamEnvelope | null {
-  return buildPublicCanonicalEnvelope(parsed, "canonical", encodeCursor(partition, offset));
+  const cursor = encodeBrokerObservationPosition("canonical", partition, offset);
+  return cursor === null ? null : buildPublicCanonicalEnvelope(parsed, "canonical", cursor);
 }
 
 export class FeedStreamKafkaConsumer {
   private readonly consumer: Consumer;
   private readonly service: DurableStreamSubscriptionService;
-  private readonly topicToStream: ReadonlyMap<string, DurableStreamName>;
+  private readonly topicToStream: ReadonlyMap<string, BrokerObservationSource>;
   private readonly groupId: string;
   private running = false;
 
@@ -112,7 +102,7 @@ export class FeedStreamKafkaConsumer {
     const enabled: ReadonlyArray<DurableStreamName> =
       options.enabledStreams ?? ["stream1", "stream2", "canonical"];
 
-    const topicToStream = new Map<string, DurableStreamName>();
+    const topicToStream = new Map<string, BrokerObservationSource>();
     if (enabled.includes("stream1")) topicToStream.set(options.stream1Topic, "stream1");
     if (enabled.includes("stream2")) topicToStream.set(options.stream2Topic, "stream2");
     if (enabled.includes("canonical")) topicToStream.set(options.canonicalTopic, "canonical");

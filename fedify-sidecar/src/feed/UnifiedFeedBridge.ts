@@ -42,6 +42,7 @@ import type { TranslationContext } from "../protocol-bridge/ports/ProtocolBridge
 import { ActivityPubToCanonicalTranslator } from "../protocol-bridge/activitypub/ActivityPubToCanonicalTranslator.js";
 import { serializeCanonicalIntent } from "../protocol-bridge/canonical/CanonicalIntentPublisher.js";
 import { DefaultRetryClassifier } from "../protocol-bridge/workers/Retry.js";
+import { encodeBrokerObservationPosition } from "./BrokerObservationPosition.js";
 import { ensureRedpandaCompressionCodec } from "../streams/kafka-compression.js";
 
 // ---------------------------------------------------------------------------
@@ -84,15 +85,9 @@ function buildObserveOnlyContext(): TranslationContext {
 // Observation position only, not a resume token or a total ordering of the
 // two sources. Kafka offsets are decimal signed-64-bit nonnegative integers.
 // Keep the source discriminator even when partitions and offsets coincide.
-function encodeCursor(source: "canonical" | "stream2", partition: number, offset: string): string | null {
-  if (!Number.isSafeInteger(partition) || partition < 0 || partition > 2147483647 ||
-      typeof offset !== "string" || !/^(0|[1-9][0-9]{0,18})$/u.test(offset) ||
-      (offset.length === 19 && offset > "9223372036854775807")) return null;
-  return Buffer.from(JSON.stringify({ v: 2, s: source, p: partition, o: offset })).toString("base64url");
-}
 
 export function buildPublicUnifiedEnvelope(input: unknown, partition: number, offset: string): StreamEnvelope | null {
-  const cursor = encodeCursor("canonical", partition, offset);
+  const cursor = encodeBrokerObservationPosition("canonical", partition, offset);
   return cursor === null ? null : buildPublicCanonicalEnvelope(input, "unified", cursor);
 }
 
@@ -101,7 +96,7 @@ export function buildPublicUnifiedEnvelope(input: unknown, partition: number, of
 export async function translatePublicStream2Envelope(input: unknown, partition: number, offset: string,
   translator: Pick<ActivityPubToCanonicalTranslator, "translate">,
   context: TranslationContext): Promise<StreamEnvelope | null> {
-  const cursor = encodeCursor("stream2", partition, offset);
+  const cursor = encodeBrokerObservationPosition("stream2", partition, offset);
   if (cursor === null) return null;
   const event = record(input);
   const activity = record(event?.["activity"]);
