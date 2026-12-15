@@ -11,7 +11,7 @@ permissions:
 jobs:
   matched-heap:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -78,13 +78,29 @@ jobs:
             wait "$sampler" 2>/dev/null || true
             jq -s -e 'length == 8 and all(.[]; .sourceAndStableQueryParity == true)' "$root/$arm/workload.jsonl"
             test -s "$root/$arm/container-stats.jsonl"
+            python3 - "$root/$arm/container-stats.jsonl" "$arm" <<'PY'
+          import json, re, statistics, sys
+          units = {"B":1, "KiB":1024, "MiB":1024**2, "GiB":1024**3, "kB":1000, "MB":1000**2, "GB":1000**3}
+          rows = [json.loads(line[line.index("{"):]) for line in open(sys.argv[1]) if "{" in line]
+          def memory(s):
+              m = re.fullmatch(r"([0-9.]+)\s*([A-Za-z]+)", s.split("/")[0].strip())
+              if not m or m[2] not in units: raise ValueError("invalid memory sample")
+              return float(m[1])*units[m[2]]/1024**2
+          mem = [memory(r["MemUsage"]) for r in rows]
+          cpu = [float(r["CPUPerc"].rstrip("%")) for r in rows]
+          if len(mem)<3: raise ValueError("insufficient container samples")
+          print(json.dumps({"arm":sys.argv[2],"samples":len(mem),"memoryMeanMiB":statistics.mean(mem),"memoryPeakMiB":max(mem),"cpuMeanPercent":statistics.mean(cpu)}))
+          PY
             curl --max-time 15 -fsS 'http://127.0.0.1:19203/_nodes/stats/jvm,process,breaker,thread_pool' > "$root/$arm/final-node-stats.json"
             docker inspect -f '{{json .State}}' "$name" > "$root/$arm/state.json"
             jq -e '.Running == true and .OOMKilled == false' "$root/$arm/state.json"
+            jq -c --arg arm "$arm" '{arm:$arm,nodes:[.nodes[] | {gc:.jvm.gc.collectors,breakers:(.breakers|map_values({tripped})),threadPool:(.thread_pool|map_values({rejected}))}]}' "$root/$arm/final-node-stats.json"
             cleanup
           }
           run_arm baseline-768 768
           run_arm candidate-512 512
+          run_arm candidate-512-repeat 512
+          run_arm baseline-768-repeat 768
       - name: Upload measured evidence
         if: always()
         uses: actions/upload-artifact@v4
