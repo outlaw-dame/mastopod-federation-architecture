@@ -236,7 +236,15 @@ export async function evaluateMediaSignalPolicy(
   const now = options?.now ?? (() => new Date().toISOString());
   const requestId = options?.requestId ?? randomUUID();
   const traceId = randomUUID();
-  const signals = filterSignalsBySource(normalizeSignals(input.signals), config.trustedSources);
+  const normalized = normalizeSignals(input.signals);
+  // Candidate inference is never authority for an automated action, even if
+  // an operator accidentally includes these labels in a blocking list.
+  const candidates = normalized.filter(signal => signal.source === 'local-visual-review-v1');
+  const reviewLabels = [...new Set(candidates.flatMap(signal => signal.labels))].filter(label => ['review-nsfw', 'review-graphic-media', 'review-unavailable'].includes(label));
+  if (reviewLabels.length) await appendTrace(store, { traceId: randomUUID(), requestId, activityId: input.activityId,
+    actorId: input.actorId, originHost: input.originHost, visibility: input.visibility, moduleId: 'media-policy',
+    mode: 'dry-run', action: 'label', labels: reviewLabels, reason: 'Unqualified local visual review candidate', createdAt: now(), redacted: false });
+  const signals = filterSignalsBySource(normalized.filter(signal => signal.source !== 'local-visual-review-v1' && signal.source !== 'local-pdq-candidate-v1'), config.trustedSources);
 
   const blocked = pickMatch(signals, config.blockedLabels, config.minBlockedConfidence);
   const sensitive = pickMatch(signals, config.sensitiveLabels, config.minSensitiveConfidence);
