@@ -187,17 +187,21 @@ describe.skipIf(!enabled)('durable withdrawal and real projection reconciliation
       return {event,evidence};
     };
     const rows=await Promise.all([make(),make()]);
+    const admittedBeforeRefusal=await make();
     let dispatches=0;
     const gate=new FencedAtContentWriter(reservations,{onUpsert:row=>actual.onUpsert(row),
       async onUpsertBatch(batch){dispatches++;await actual.onUpsertBatch(batch);throw Error('fixture uncertain bulk receipt');}},
       async()=>true);
     const denied=await make();
     await observer.observe(denied.evidence.did,b,'deny');
-    await expect(gate.onUpsertBatch([rows[0]!,denied],signal)).rejects.toThrow('AT content projection admission unavailable');
+    await expect(gate.onUpsertBatch([admittedBeforeRefusal,denied],signal)).rejects.toThrow('AT content projection admission unavailable');
     expect(dispatches).toBe(0);
-    expect(await content.get(rows[0]!.event.stableDocId)).toBeNull();
-    // Successful subsequent admission demonstrates the earlier known receipt
-    // was not left outstanding. The second batch's ambiguity is retained.
+    expect(await content.get(admittedBeforeRefusal.event.stableDocId)).toBeNull();
+    // Exact withdrawal acknowledgement demonstrates that pre-dispatch cleanup
+    // did not leave any known receipt outstanding.
+    await observer.observe(admittedBeforeRefusal.evidence.did,b,'deny');
+    expect(await reconcileAtProfileWithdrawal(admittedBeforeRefusal.evidence.did,store,purge)).toBe('acknowledged');
+    // The second batch's ambiguity is retained.
     await expect(gate.onUpsertBatch(rows,signal)).rejects.toThrow('fixture uncertain bulk receipt');
     expect(dispatches).toBe(1);
     for(const row of rows){
