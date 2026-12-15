@@ -2,6 +2,7 @@ import { Redis } from "ioredis";
 import { ulid } from "ulid";
 import type { Logger } from "pino";
 import { ensureDefaultModuleConfigs } from "./bootstrap.js";
+import { resolveMrfBootstrapProfile } from "./community-safety-profile.js";
 import { LoggerMRFAuditSink } from "./audit-sinks.js";
 import {
   MRF_EFFECTIVE_CLIENT_IP_HEADER,
@@ -19,6 +20,8 @@ interface RegisterOptions {
   app: any;
   logger: Logger;
   enabled: boolean;
+  registerAdminRoutes?: boolean;
+  bootstrapProfile?: ReturnType<typeof resolveMrfBootstrapProfile>;
   adminToken: string;
   storeMode: "memory" | "redis";
   redisUrl: string;
@@ -52,7 +55,8 @@ export async function registerMrfAdminIntegration(options: RegisterOptions): Pro
     throw new Error("MRF admin integration requested while disabled");
   }
 
-  if (!options.adminToken) {
+  const registerAdminRoutes = options.registerAdminRoutes !== false;
+  if (registerAdminRoutes && !options.adminToken) {
     throw new Error("ENABLE_MRF_ADMIN_API=true requires MRF_ADMIN_TOKEN");
   }
 
@@ -72,9 +76,15 @@ export async function registerMrfAdminIntegration(options: RegisterOptions): Pro
     : new InMemoryMRFAdminStore(now);
 
   await withRetry(
-    async () => ensureDefaultModuleConfigs(store, now),
+    async () => ensureDefaultModuleConfigs(store, now, options.bootstrapProfile),
     { retries: 4, baseMs: 100, maxMs: 2000 },
   );
+
+  if (!registerAdminRoutes) {
+    options.logger.info({ storeMode: options.storeMode, profile: options.bootstrapProfile ?? "standard" },
+      "MRF policy runtime initialized without admin routes");
+    return { redisClient, store };
+  }
 
   const deps = {} as MRFAdminDeps;
   Object.assign(deps, {

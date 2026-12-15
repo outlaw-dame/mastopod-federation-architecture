@@ -5,6 +5,8 @@ import { rejectUnknownKeys } from "../common.js";
 export interface KeywordRule {
   /** The literal text or concept phrase to match. Must not be empty. */
   pattern: string;
+  /** Existing operator rules without a scope retain shared spam-signal behavior. */
+  protocol?: "ap" | "at";
   /**
    * When true, use semantic (embedding-based) similarity instead of literal
    * regex matching. The content is embedded with all-MiniLM-L6-v2 and
@@ -36,6 +38,7 @@ export interface KeywordFilterConfig {
 const keywordRuleSchema = z
   .object({
     pattern: z.string().min(1).max(500),
+    protocol: z.enum(["ap", "at"]).optional(),
     semantic: z.boolean().default(false),
     similarityThreshold: z.number().min(0).max(1).default(0.75),
     wholeWord: z.boolean().default(false),
@@ -64,6 +67,7 @@ const defaultConfig: KeywordFilterConfig = {
 function normalizeRule(r: Partial<KeywordRule> & Pick<KeywordRule, "pattern">): KeywordRule {
   return {
     pattern: r.pattern,
+    ...(r.protocol ? { protocol: r.protocol } : {}),
     semantic: r.semantic ?? false,
     similarityThreshold: Math.max(0, Math.min(1, r.similarityThreshold ?? 0.75)),
     wholeWord: r.wholeWord ?? false,

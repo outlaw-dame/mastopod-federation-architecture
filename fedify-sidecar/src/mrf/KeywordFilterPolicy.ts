@@ -16,6 +16,7 @@ import {
 export interface KeywordFilterInput {
   activityId: string;
   actorUri: string;
+  protocol?: "ap" | "at";
   /** Plain text (HTML stripped). Null when the activity carries no content body. */
   text: string | null;
   originHost?: string;
@@ -122,7 +123,8 @@ export async function evaluateKeywordFilter(
   if (config.rules.length === 0) return null;
   if (input.text.length < config.minContentLength) return null;
 
-  const match = await findFirstMatch(config.rules, input.text);
+  const rules = config.rules.filter(rule => !rule.protocol || rule.protocol === (input.protocol ?? "ap"));
+  const match = await findFirstMatch(rules, input.text);
   if (!match) return null;
 
   const nowFn = options?.now ?? (() => new Date().toISOString());
