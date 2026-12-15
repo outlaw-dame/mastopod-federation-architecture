@@ -1,6 +1,90 @@
+import { cachedQueueLua } from "../queue/cached-queue-lua.js";
 import { createClient } from "redis";
 import type { OutboxIntent } from "../queue/sidecar-redis-queue.js";
 import { logger } from "../utils/logger.js";
+
+export const OUTBOX_INTENT_PROMOTION_LUA = `
+        -- Bounded admission: promote only while the ready stream has room.
+        -- Check due work before inspecting stream capacity. Do not fetch
+        -- scheduled payloads when the ready stream has no admission room.
+        if redis.call('ZCOUNT', KEYS[1], '-inf', ARGV[1]) == 0 then return 0 end
+        local room = tonumber(ARGV[3]) - redis.call('XLEN', KEYS[3])
+        if room <= 0 then return 0 end
+        local limit = math.min(room, tonumber(ARGV[2]))
+        local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, limit)
+        local dlqRoom = nil
+        local promoted = 0
+        for _, id in ipairs(ids) do
+          local payload = redis.call('HGET', KEYS[2], id)
+          local valid = false
+          local intent = nil
+          if payload then
+            local ok, decoded = pcall(cjson.decode, payload)
+            if ok and decoded and decoded.intentId == id and type(decoded.activityId) == 'string' and
+              type(decoded.actorUri) == 'string' and type(decoded.activity) == 'string' and
+              type(decoded.targets) == 'table' and tonumber(decoded.createdAt) and
+              tonumber(decoded.attempt) and tonumber(decoded.maxAttempts) and tonumber(decoded.notBeforeMs) then
+              valid = true
+              intent = decoded
+            end
+          end
+
+          if valid then
+            local meta = ''
+            if intent.meta ~= nil then meta = cjson.encode(intent.meta) end
+            local bridgeHints = ''
+            if intent.bridgeHints ~= nil then bridgeHints = cjson.encode(intent.bridgeHints) end
+            redis.call(
+              'XADD', KEYS[3], '*',
+              'intentId', intent.intentId,
+              'activityId', intent.activityId,
+              'actorUri', intent.actorUri,
+              'activity', intent.activity,
+              'targets', cjson.encode(intent.targets),
+              'createdAt', tostring(intent.createdAt),
+              'attempt', tostring(intent.attempt),
+              'maxAttempts', tostring(intent.maxAttempts),
+              'notBeforeMs', tostring(intent.notBeforeMs),
+              'lastError', intent.lastError or '',
+              'meta', meta,
+              'bridgeHints', bridgeHints
+            )
+            promoted = promoted + 1
+          else
+            -- Healthy promotions never need to inspect the DLQ.
+            if dlqRoom == nil then
+              dlqRoom = tonumber(ARGV[4]) - redis.call('XLEN', KEYS[4])
+            end
+            if dlqRoom > 0 then
+              local reason = payload and 'Corrupt delayed outbox-intent payload' or 'Orphaned delayed outbox-intent schedule entry'
+              local diagnostic = cjson.encode({
+                intentId = id,
+                delayedPayload = payload or cjson.null,
+                scheduler = 'outbox-intent-delayed-v1'
+              })
+              redis.call(
+                'XADD', KEYS[4], '*',
+                'type', 'outbox_intent',
+                'id', id,
+                'reason', reason,
+                'timestamp', ARGV[1],
+                'data', diagnostic
+              )
+              dlqRoom = dlqRoom - 1
+            else
+              -- Full DLQ: keep the bad entry in the delayed store for review
+              -- instead of trimming older dead letters.
+              valid = nil
+            end
+          end
+          if valid ~= nil then
+            redis.call('ZREM', KEYS[1], id)
+            redis.call('HDEL', KEYS[2], id)
+          end
+        end
+        return promoted
+      `;
+const runPromotion = cachedQueueLua(OUTBOX_INTENT_PROMOTION_LUA);
 
 export const OUTBOX_INTENT_DELAY_PROMOTION_INTERVAL_MS = 250;
 export const OUTBOX_INTENT_DELAY_PROMOTION_BATCH_SIZE = 100;
@@ -144,89 +228,9 @@ export class RedisOutboxIntentDelayScheduler implements OutboxIntentDelaySchedul
     if (!this.redis.isOpen || this.promotionRunning) return 0;
     this.promotionRunning = true;
     try {
-      const script = `
-        -- Bounded admission: promote only while the ready stream has room.
-        -- Check due work before inspecting stream capacity. Do not fetch
-        -- scheduled payloads when the ready stream has no admission room.
-        if redis.call('ZCOUNT', KEYS[1], '-inf', ARGV[1]) == 0 then return 0 end
-        local room = tonumber(ARGV[3]) - redis.call('XLEN', KEYS[3])
-        if room <= 0 then return 0 end
-        local limit = math.min(room, tonumber(ARGV[2]))
-        local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, limit)
-        local dlqRoom = nil
-        local promoted = 0
-        for _, id in ipairs(ids) do
-          local payload = redis.call('HGET', KEYS[2], id)
-          local valid = false
-          local intent = nil
-          if payload then
-            local ok, decoded = pcall(cjson.decode, payload)
-            if ok and decoded and decoded.intentId == id and type(decoded.activityId) == 'string' and
-              type(decoded.actorUri) == 'string' and type(decoded.activity) == 'string' and
-              type(decoded.targets) == 'table' and tonumber(decoded.createdAt) and
-              tonumber(decoded.attempt) and tonumber(decoded.maxAttempts) and tonumber(decoded.notBeforeMs) then
-              valid = true
-              intent = decoded
-            end
-          end
 
-          if valid then
-            local meta = ''
-            if intent.meta ~= nil then meta = cjson.encode(intent.meta) end
-            local bridgeHints = ''
-            if intent.bridgeHints ~= nil then bridgeHints = cjson.encode(intent.bridgeHints) end
-            redis.call(
-              'XADD', KEYS[3], '*',
-              'intentId', intent.intentId,
-              'activityId', intent.activityId,
-              'actorUri', intent.actorUri,
-              'activity', intent.activity,
-              'targets', cjson.encode(intent.targets),
-              'createdAt', tostring(intent.createdAt),
-              'attempt', tostring(intent.attempt),
-              'maxAttempts', tostring(intent.maxAttempts),
-              'notBeforeMs', tostring(intent.notBeforeMs),
-              'lastError', intent.lastError or '',
-              'meta', meta,
-              'bridgeHints', bridgeHints
-            )
-            promoted = promoted + 1
-          else
-            -- Healthy promotions never need to inspect the DLQ.
-            if dlqRoom == nil then
-              dlqRoom = tonumber(ARGV[4]) - redis.call('XLEN', KEYS[4])
-            end
-            if dlqRoom > 0 then
-              local reason = payload and 'Corrupt delayed outbox-intent payload' or 'Orphaned delayed outbox-intent schedule entry'
-              local diagnostic = cjson.encode({
-                intentId = id,
-                delayedPayload = payload or cjson.null,
-                scheduler = 'outbox-intent-delayed-v1'
-              })
-              redis.call(
-                'XADD', KEYS[4], '*',
-                'type', 'outbox_intent',
-                'id', id,
-                'reason', reason,
-                'timestamp', ARGV[1],
-                'data', diagnostic
-              )
-              dlqRoom = dlqRoom - 1
-            else
-              -- Full DLQ: keep the bad entry in the delayed store for review
-              -- instead of trimming older dead letters.
-              valid = nil
-            end
-          end
-          if valid ~= nil then
-            redis.call('ZREM', KEYS[1], id)
-            redis.call('HDEL', KEYS[2], id)
-          end
-        end
-        return promoted
-      `;
 
-      const result = await this.redis.eval(script, {
+      const result = await runPromotion(this.redis, {
         keys: [this.scheduleKey, this.payloadKey, this.readyStreamKey, this.dlqStreamKey],
         arguments: [
           String(nowMs),
