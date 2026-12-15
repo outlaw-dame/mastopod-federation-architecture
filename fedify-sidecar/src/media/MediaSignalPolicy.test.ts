@@ -214,4 +214,20 @@ describe("evaluateMediaSignalPolicy", () => {
     expect(decision?.desiredAction).toBe("accept");
     expect(decision?.appliedAction).toBe("accept");
   });
+  it("never enforces unqualified visual or resized fingerprint candidates", async () => {
+    const now = () => "2026-04-17T12:00:00.000Z";
+    const store = new InMemoryMRFAdminStore(now);
+    await ensureDefaultModuleConfigs(store, now);
+    const current = await store.getModuleConfig("media-policy");
+    if (!current) throw new Error("media-policy config missing");
+    await store.setModuleConfig("media-policy", { ...current, mode: "enforce", config: {
+      ...current.config, blockedLabels: ["review-nsfw", "review-pdq-candidate"], blockedPdqHashes: ["1".repeat(256)], blockedAction: "reject",
+    } });
+    const decision = await evaluateMediaSignalPolicy(store, { activityId: "https://example.com/media/candidate", visibility: "public", signals: [
+      { source: "local-visual-review-v1", labels: ["review-nsfw"], confidence: 1 },
+      { source: "local-pdq-candidate-v1", labels: ["review-pdq-candidate"], raw: { pdqHashBinary: "1".repeat(256), quality: 100 } },
+    ] }, { now, requestId: "req-candidate" });
+    expect(decision?.appliedAction).toBe("accept");
+    expect(decision?.markSensitive).toBe(false);
+  });
 });

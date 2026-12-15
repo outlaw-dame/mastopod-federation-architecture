@@ -77,7 +77,7 @@ async function loadModel(options: ReviewConfig): Promise<Model> {
     await session.release();
     throw Error('Review model input/output mismatch');
   }
-  await PDQ.init();
+  try { await PDQ.init(); } catch (error) { await session.release(); throw error; }
   return {
     async classify(rgb) {
       const input = new ort.Tensor('float32', rgbToTensorValues(rgb), [1, 3, SIDE, SIDE]);
@@ -172,7 +172,7 @@ export async function reviewPublicVideo(inputPath: string, visibility: string): 
     for (const at of offsets) {
       const frame = await exec(ffmpeg, withLocalInputsOnly(['-hide_banner', '-loglevel', 'error', '-nostdin',
         '-threads', '1', '-ss', at.toFixed(6), '-i', inputPath, '-map', '0:v:0', '-an', '-sn', '-dn',
-        '-frames:v', '1', '-vf', `scale=${SIDE}:${SIDE}:flags=bilinear`, '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1']),
+        '-frames:v', '1', '-vf', `scale=${SIDE}:${SIDE}:flags=bilinear`, '-pix_fmt', 'rgb24', '-threads', '1', '-f', 'rawvideo', 'pipe:1']),
         { encoding: 'buffer', timeout: 3000, killSignal: 'SIGKILL', maxBuffer: FRAME_BYTES + 16_384 });
       if (frame.stdout.byteLength !== FRAME_BYTES) throw Error('Incomplete sampled video frame');
       yield { at, rgb: frame.stdout };

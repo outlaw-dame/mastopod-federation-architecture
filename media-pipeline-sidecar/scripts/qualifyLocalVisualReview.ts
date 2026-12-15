@@ -26,7 +26,7 @@ try {
   assert.ok(!image[0].labels.includes('review-unavailable'));
   assert.equal(image[1].source, 'local-pdq-candidate-v1');
   const imageMs = performance.now() - start;
-  const ffmpeg = getFfmpegPath();
+  const ffmpeg = process.env.FFMPEG_PATH || getFfmpegPath();
   assert.ok(ffmpeg);
   const videoPath = join(dir, 'fixture.mp4');
   await promisify(execFile)(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=12',
