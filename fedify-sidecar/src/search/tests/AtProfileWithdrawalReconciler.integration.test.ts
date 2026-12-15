@@ -138,6 +138,80 @@ describe.skipIf(!enabled)('durable withdrawal and real projection reconciliation
     // The disposable unresolved reservation deliberately survives; never
     // auto-settle it. Existing restart proof expects no failures, not zero pending.
   },30000);
+  it.skipIf(restarting)('uses the real bulk writer with durable receipts and a concurrent withdrawal',async()=>{
+    const alias=new InMemorySearchDocAliasCache();
+    const actual=new PublicContentIndexWriter(content,alias,new DefaultSearchDedupService(alias));
+    const reservations=new PostgresAtProjectionWriteReservations(writerPool);
+    const signal=new AbortController().signal;
+    const make=async()=>{
+      const id=did(),uri='at://'+id+'/app.bsky.feed.post/fixture';
+      await observer.observe(id,a,'allow');
+      const evidence={did:id,revision:a,uri,cid:'fixture-cid'};
+      const event:SearchPublicUpsertV1={stableDocId:'at:'+uri,upsertKind:'full',protocolSource:'at',sourceKind:'remote',
+        at:{uri,did:id,cid:evidence.cid},author:{did:id},content:{text:'Synthetic fenced bulk fixture',createdAt:date},indexedAt:date};
+      return {event,evidence};
+    };
+    const rows=await Promise.all([make(),make(),make()]);
+    let enter!:()=>void,release!:()=>void;
+    const entered=new Promise<void>(resolve=>{enter=resolve;});
+    const barrier=new Promise<void>(resolve=>{release=resolve;});
+    const gate=new FencedAtContentWriter(reservations,{
+      onUpsert:row=>actual.onUpsert(row),
+      async onUpsertBatch(batch){enter();await barrier;await actual.onUpsertBatch(batch);}
+    },async()=>true);
+    const denied=rows[0]!;
+    const writing=gate.onUpsertBatch(rows,signal);
+    try{
+      await Promise.race([entered,writing.then(()=>{throw Error('Bulk completed before barrier');})]);
+      await observer.observe(denied.evidence.did,b,'deny');
+      expect(await reconcileAtProfileWithdrawal(denied.evidence.did,store,purge)).toBe('superseded');
+    }finally{release();await writing;}
+    for(const row of rows)expect(await content.get(row.event.stableDocId)).not.toBeNull();
+    expect(await reconcileAtProfileWithdrawal(denied.evidence.did,store,purge)).toBe('acknowledged');
+    expect(await content.get(denied.event.stableDocId)).toBeNull();
+    for(const row of rows.slice(1))expect(await content.get(row.event.stableDocId)).not.toBeNull();
+    await expect(gate.onUpsertBatch(rows,signal)).rejects.toThrow('AT content projection admission unavailable');
+    expect(await content.get(denied.event.stableDocId)).toBeNull();
+  },30000);
+  it.skipIf(restarting)('does not dispatch partial admission and retains all ambiguous bulk receipts',async()=>{
+    const alias=new InMemorySearchDocAliasCache();
+    const actual=new PublicContentIndexWriter(content,alias,new DefaultSearchDedupService(alias));
+    const reservations=new PostgresAtProjectionWriteReservations(writerPool);
+    const signal=new AbortController().signal;
+    const make=async()=>{
+      const id=did(),uri='at://'+id+'/app.bsky.feed.post/fixture';
+      await observer.observe(id,a,'allow');
+      const evidence={did:id,revision:a,uri,cid:'fixture-cid'};
+      const event:SearchPublicUpsertV1={stableDocId:'at:'+uri,upsertKind:'full',protocolSource:'at',sourceKind:'remote',
+        at:{uri,did:id,cid:evidence.cid},author:{did:id},content:{text:'Synthetic uncertain bulk',createdAt:date},indexedAt:date};
+      return {event,evidence};
+    };
+    const rows=await Promise.all([make(),make()]);
+    const admittedBeforeRefusal=await make();
+    let dispatches=0;
+    const gate=new FencedAtContentWriter(reservations,{onUpsert:row=>actual.onUpsert(row),
+      async onUpsertBatch(batch){dispatches++;await actual.onUpsertBatch(batch);throw Error('fixture uncertain bulk receipt');}},
+      async()=>true);
+    const denied=await make();
+    await observer.observe(denied.evidence.did,b,'deny');
+    await expect(gate.onUpsertBatch([admittedBeforeRefusal,denied],signal)).rejects.toThrow('AT content projection admission unavailable');
+    expect(dispatches).toBe(0);
+    expect(await content.get(admittedBeforeRefusal.event.stableDocId)).toBeNull();
+    // Exact withdrawal acknowledgement demonstrates that pre-dispatch cleanup
+    // did not leave any known receipt outstanding.
+    await observer.observe(admittedBeforeRefusal.evidence.did,b,'deny');
+    expect(await reconcileAtProfileWithdrawal(admittedBeforeRefusal.evidence.did,store,purge)).toBe('acknowledged');
+    // The second batch's ambiguity is retained.
+    await expect(gate.onUpsertBatch(rows,signal)).rejects.toThrow('fixture uncertain bulk receipt');
+    expect(dispatches).toBe(1);
+    for(const row of rows){
+      expect(await content.get(row.event.stableDocId)).not.toBeNull();
+      await observer.observe(row.evidence.did,b,'deny');
+      expect(await reconcileAtProfileWithdrawal(row.evidence.did,store,purge)).toBe('superseded');
+      expect((await store.read(row.evidence.did))?.purge_pending).toBe(true);
+      expect(await content.get(row.event.stableDocId)).toBeNull();
+    }
+  },30000);
   it.skipIf(restarting)('persists a pending withdrawal for the separate recovery process',async()=>{
     await observer.observe(recoveryDid,a,'allow');
     await seed(recoveryDid);
