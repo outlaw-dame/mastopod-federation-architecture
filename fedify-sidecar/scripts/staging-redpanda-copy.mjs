@@ -11,6 +11,7 @@ const SRC = "redpanda.railway.internal:9092";
 const DST = "redpanda-modern.railway.internal:9092";
 const POST_FENCE = process.env.MIGRATION_POST_FENCE === "1";
 const VERIFY_ONLY = POST_FENCE || process.env.MIGRATION_VERIFY_ONLY === "1";
+const ENABLE_VERIFIED_RAW = process.env.MIGRATION_ENABLE_VERIFIED_EXTERNAL_FIREHOSE === "1";
 const MAX_RECORDS = 5000;
 const MAX_BYTES = 48 * 1024 * 1024;
 const id = "staging-migration-" + randomUUID();
@@ -135,7 +136,7 @@ async function main(){
       values.set("min.insync.replicas","1");
       // Retain all original settings except durability (destination cluster default
       // disabled) and the existing verified external AT Sync raw-frame contract.
-      if(topic==="at.firehose.raw.v1") values.set("max.message.bytes",String(Math.max(Number(values.get("max.message.bytes")),9*1024*1024)));
+      if(topic==="at.firehose.raw.v1" && ENABLE_VERIFIED_RAW) values.set("max.message.bytes",String(Math.max(Number(values.get("max.message.bytes")),9*1024*1024)));
       return {topic,numPartitions:before.filter(o=>o.topic===topic).length,replicationFactor:1,configEntries:[...values].map(([name,value])=>({name,value}))};
     });
     const oldRecords=await capture(source,before,"source");
@@ -181,6 +182,7 @@ async function main(){
     check(res.ok,"destination cluster config unavailable");
     const clusterConfig=await res.json();
     check(clusterConfig.write_caching_default==="disabled"&&clusterConfig.auto_create_topics_enabled===false,"destination durability or topic governance config mismatch");
+    let rawTopicMaxMessageBytes;
     for(const plan of plans){
       const observed=new Map(actual.resources.find(r=>r.resourceName===plan.topic)?.configEntries.map(c=>[c.configName,c.configValue])??[]);
       // Redpanda acknowledges a majority for acks=all; min.insync.replicas
@@ -188,12 +190,18 @@ async function main(){
       // Require the actual RF1 metadata and disabled write cache instead.
       for(const c of plan.configEntries){
         if(c.name==="min.insync.replicas"&&c.value==="1"&&!observed.get(c.name))continue;
+        if(POST_FENCE && plan.topic==="at.firehose.raw.v1" && c.name==="max.message.bytes"){
+          const actual=Number(observed.get(c.name)), minimum=Number(c.value);
+          check(Number.isSafeInteger(actual)&&actual>=minimum&&actual<=Math.max(minimum,9*1024*1024),"unexpected raw topic message limit");
+          rawTopicMaxMessageBytes=actual;
+          continue;
+        }
         check(observed.get(c.name)===c.value,"destination config mismatch: "+plan.topic+"/"+c.name);
       }
       check(["disabled","false"].includes(observed.get("write.caching")),"destination topic write cache not disabled: "+plan.topic);
     }
     if(POST_FENCE){await verifyFence(topics); check(equal(before,await snapshot(sa,topics))&&equal(checkpoints,await readCommitted(sa,groups,topics)),"fenced source changed");}
-    console.log("MIGRATION_VERIFIED "+JSON.stringify({postFence:POST_FENCE,destinationRecords:count(destinationHighs),verifyOnly:VERIFY_ONLY,topics:topics.length,partitions:before.length,records:count(before),groups:groups.length,committedPartitions:checkpoints.reduce((n,c)=>n+c.partitions.length,0),sourceDigest,targetDigest,watermarks:before,checkpoints}));
+    console.log("MIGRATION_VERIFIED "+JSON.stringify({postFence:POST_FENCE,rawTopicMaxMessageBytes,destinationRecords:count(destinationHighs),verifyOnly:VERIFY_ONLY,topics:topics.length,partitions:before.length,records:count(before),groups:groups.length,committedPartitions:checkpoints.reduce((n,c)=>n+c.partitions.length,0),sourceDigest,targetDigest,watermarks:before,checkpoints}));
   } finally { await Promise.allSettled([sa.disconnect(),ta.disconnect()]); }
 }
 try { await main(); } catch(e) { console.error("MIGRATION_FAILED "+e.message); process.exitCode=1; }
