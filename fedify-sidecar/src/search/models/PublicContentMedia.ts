@@ -73,18 +73,9 @@ export function mediaItemsFromAtprotoPost(did: string, record: Record<string, un
     }
   };
   const pushBlob = (blob: unknown, alt: unknown, aspectRatio: unknown): void => {
-    if (items.length >= MAX_INDEXED_MEDIA_ITEMS || !blob || typeof blob !== 'object') return;
-    const ref = blobCid(blob as Record<string, unknown>);
-    if (!ref) return;
-    const ratio = aspectRatio && typeof aspectRatio === 'object' ? (aspectRatio as Record<string, unknown>) : {};
-    items.push(compact({
-      atDid: did,
-      atCid: ref,
-      mimeType: shortText((blob as Record<string, unknown>)['mimeType'], 128),
-      width: dimension(ratio['width']),
-      height: dimension(ratio['height']),
-      alt: shortText(alt, MAX_ALT_LENGTH),
-    }));
+    if (items.length >= MAX_INDEXED_MEDIA_ITEMS) return;
+    const item = mediaItemFromAtBlob(did, blob, alt, aspectRatio);
+    if (item) items.push(item);
   };
   visit(record['embed']);
   return items;
@@ -95,14 +86,25 @@ export function mediaItemsFromAtprotoPost(did: string, record: Record<string, un
  * extraction (which would risk mistaking non-media references for images).
  */
 export function mediaItemsFromStandardSiteDocument(did: string, record: Record<string, unknown>): PublicContentMediaItem[] {
-  if (!DID_PATTERN.test(did)) return [];
-  const cover = record['coverImage'];
-  if (!cover || typeof cover !== 'object' || Array.isArray(cover)) return [];
-  const blob = cover as Record<string, unknown>;
-  const cid = blobCid(blob);
-  const mimeType = shortText(blob['mimeType'], 128);
-  if (!cid || !mimeType?.startsWith('image/')) return [];
-  return [{ atDid: did, atCid: cid, mimeType }];
+  const item = mediaItemFromAtBlob(did, record['coverImage']);
+  return item?.mimeType?.startsWith('image/') ? [item] : [];
+}
+
+/** Shared AT blob reference projection for posts, covers and native article bodies. */
+export function mediaItemFromAtBlob(
+  did: string, blob: unknown, alt?: unknown, aspectRatio?: unknown,
+): PublicContentMediaItem | null {
+  if (!DID_PATTERN.test(did) || !blob || typeof blob !== 'object' || Array.isArray(blob)) return null;
+  const record = blob as Record<string, unknown>;
+  const cid = blobCid(record);
+  if (!cid) return null;
+  const ratio = aspectRatio && typeof aspectRatio === 'object' ? aspectRatio as Record<string, unknown> : {};
+  return compact({
+    atDid: did, atCid: cid,
+    mimeType: shortText(record['mimeType'], 128),
+    width: dimension(ratio['width']), height: dimension(ratio['height']),
+    alt: shortText(alt, MAX_ALT_LENGTH),
+  });
 }
 
 /** A blob ref's CID, whether decoded as `{ $link }` (JSON) or as a CID object (CBOR). */
