@@ -69,14 +69,16 @@ describe("RedisStreamsQueue", () => {
 
   it("closes every open or connecting socket after partial connection failure", async () => {
     const failure = new Error("connect failed");
-    const clients = [makeClient(), makeClient({connect: vi.fn().mockRejectedValue(failure)}),
-      makeClient(), makeClient(), makeClient({isOpen: false})];
+    const admin = makeClient();
+    const closed = makeClient({isOpen: false});
+    const clients = [admin, makeClient({connect: vi.fn().mockRejectedValue(failure)}),
+      makeClient(), makeClient(), closed];
     fakeClients.push(...clients);
     const queue = new RedisStreamsQueue();
     await expect(queue.connect()).rejects.toBe(failure);
     for (const client of clients.slice(0, 4)) expect(client.destroy).toHaveBeenCalledTimes(1);
-    expect(clients[4].destroy).not.toHaveBeenCalled();
-    expect(clients[0].xGroupCreate).not.toHaveBeenCalled();
+    expect(closed.destroy).not.toHaveBeenCalled();
+    expect(admin.xGroupCreate).not.toHaveBeenCalled();
   });
 
   it("fences a suspended consumer after disconnect and reopen without acknowledging pending work", async () => {
