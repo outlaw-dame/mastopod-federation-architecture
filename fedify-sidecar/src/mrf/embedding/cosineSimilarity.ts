@@ -20,11 +20,16 @@ export function cosineSimilarity(a: Float32Array, b: Float32Array): number {
 // Keyed by pattern text. Populated lazily on first evaluation, retained for
 // the process lifetime. Embeddings are deterministic — no invalidation needed.
 const cache = new Map<string, Float32Array>();
+const MAX_PATTERNS = 1024;
 
 export function getCachedPatternEmbedding(pattern: string): Float32Array | undefined {
   return cache.get(pattern);
 }
 
 export function setCachedPatternEmbedding(pattern: string, embedding: Float32Array): void {
+  if (!cache.has(pattern) && cache.size >= MAX_PATTERNS) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
   cache.set(pattern, embedding);
 }

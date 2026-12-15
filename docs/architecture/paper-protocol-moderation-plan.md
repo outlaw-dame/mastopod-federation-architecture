@@ -122,3 +122,20 @@ Stage exact qualified image plus these variables; prove startup log, Redis
 configuration persistence, no public admin or unqualified publishing routes,
 native default preference selection and subsequent end-to-end evidence.
 Do not deploy an older pinned image expecting these new flags to work.
+
+## Community safety v2 — hashtag and semantic review
+
+A new uninitialized MRF store can select `MRF_BOOTSTRAP_PROFILE=community-safety-v2`.
+Existing configurations are preserved, including v1. Upgrade an existing
+operator configuration through a reviewed settings change, not blind overwrite.
+AP-only concepts have literal, normalized exact-hashtag and semantic variants.
+Ranked semantic matching is limited to label action and 32 concepts; exact
+literal evidence wins, otherwise the highest threshold-qualified score across
+12 bounded sentence-aware windows wins. Existing first-match operator rules
+retain their ordering. No private text is sent to a classifier endpoint.
+Sampling, model errors, and language coverage are not proof of safety.
+The existing quantized MiniLM model is a retrieval model, not a calibrated
+toxicity classifier; score thresholds remain provisional pending real model
+fixtures. Evaluate multilingual E5-small and a trained toxicity classifier
+against counterspeech, reclaimed language, harassment and long-form examples.
+No public model download or new dependency is introduced by the ranking code.

@@ -85,6 +85,9 @@ npm exec -- vitest run \
   src/admin/moderation/verified-subject-labels.test.ts \
   src/mrf/ActivityPubSubjectPolicy.test.ts \
   src/admin/mrf/community-safety-profile.test.ts \
+  src/mrf/KeywordFilterPolicy.test.ts \
+  src/mrf/MRFActivityEnvelope.test.ts \
+  src/mrf/SpamEvaluator.test.ts \
   src/at-adapter/blocks/tests/AtPreferencesAndMutes.test.ts \
   src/admin/moderation/labeler-authority.test.ts \
   src/admin/moderation/store.redis.test.ts \

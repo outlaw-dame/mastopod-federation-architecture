@@ -147,7 +147,7 @@ export class SpamEvaluator {
     // 3. Keyword filter
     const kwDecision = await evaluateKeywordFilter(
       mrfStore,
-      { activityId, actorUri, protocol: "ap", text: envelope.content.text, ...inputMeta },
+      { activityId, actorUri, protocol: "ap", text: envelope.content.text, hashtags: envelope.content.hashtags, ...inputMeta },
       sharedOpts,
     );
     if (kwDecision && isBlocking(kwDecision.appliedAction)) {
@@ -222,6 +222,7 @@ export class SpamEvaluator {
         actorUri: envelope.actorId,
         protocol: "at",
         text: envelope.content.text,
+        hashtags: envelope.content.hashtags,
         ...inputMeta,
       },
       sharedOpts,

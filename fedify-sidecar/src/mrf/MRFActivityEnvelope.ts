@@ -133,12 +133,13 @@ export function buildEnvelopeFromAP(opts: {
 
   const hashtags: string[] = [];
   if (objRec) {
-    const tags = objRec["tag"];
-    if (Array.isArray(tags)) {
-      for (const t of tags) {
+    const rawTags = objRec["tag"];
+    const tags = Array.isArray(rawTags) ? rawTags : [rawTags];
+    if (rawTags !== undefined) {
+      for (const t of tags.slice(0, 128)) {
         if (t === null || typeof t !== "object" || Array.isArray(t)) continue;
         const tag = t as Record<string, unknown>;
-        if (tag["type"] === "Hashtag" && typeof tag["name"] === "string") {
+        if (["Hashtag", "as:Hashtag", "https://www.w3.org/ns/activitystreams#Hashtag"].includes(String(tag["type"])) && typeof tag["name"] === "string" && tag["name"].length <= 129) {
           hashtags.push((tag["name"] as string).replace(/^#/, "").toLowerCase());
         }
       }
