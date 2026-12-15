@@ -34,8 +34,8 @@ describe("community moderation bootstrap", () => {
     await ensureDefaultModuleConfigs(store, now, COMMUNITY_SEMANTIC_PROFILE);
     const v2 = (await store.getModuleConfig("keyword-filter"))!;
     expect(v2).toMatchObject({ revision: 1, updatedBy: "system:community-safety-v2", mode: "dry-run", config: { action: "label", matchStrategy: "best" } });
-    expect(v2.config.rules).not.toEqual(v1.config.rules);
-    expect((v2.config.rules as Array<{ protocol: string }>).every(rule => rule.protocol === "ap")).toBe(true);
+    expect(v2.config["rules"]).not.toEqual(v1.config["rules"]);
+    expect((v2.config["rules"] as Array<{ protocol: string }>).every(rule => rule.protocol === "ap")).toBe(true);
     await ensureDefaultModuleConfigs(store, now, COMMUNITY_SEMANTIC_PROFILE);
     await ensureDefaultModuleConfigs(store, now, COMMUNITY_SAFETY_PROFILE);
     expect(await store.getModuleConfig("keyword-filter")).toEqual(v2);
