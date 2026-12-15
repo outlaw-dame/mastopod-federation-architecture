@@ -12,6 +12,16 @@ jobs:
   candidate:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    services:
+      redis:
+        image: valkey/valkey:9.1.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 20
     defaults:
       run:
         working-directory: media-pipeline-sidecar
@@ -60,7 +70,16 @@ jobs:
           for (const [key,value] of Object.entries(changed)) console.log('MEDIA_LOCK_ENTRY=' + JSON.stringify([key,value]));
           if (production.metadata.vulnerabilities.high || production.metadata.vulnerabilities.critical) console.log('::warning::Production dependency admission remains blocked by high or critical findings');
           NODE
+      - name: Install system FFmpeg and verify required encoders
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          ffmpeg -hide_banner -encoders | grep -E ' (libsvtav1|libopus) '
       - name: Install locked candidate and run regression checks
+        env:
+          TEST_FFMPEG_SVTAV1: /usr/bin/ffmpeg
+          MEDIA_TEST_REQUIRE_AV1: 'true'
         run: |
           set -euo pipefail
           npm ci
