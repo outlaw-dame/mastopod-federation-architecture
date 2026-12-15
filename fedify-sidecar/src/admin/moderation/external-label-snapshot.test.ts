@@ -16,11 +16,11 @@ const CID = "bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy";
 const NOW = Date.parse("2026-12-14T00:00:10.000Z");
 const subject = { authorDid: AUTHOR, record: { uri: URI, cid: CID } };
 
-function fixture(did = SOURCE) {
+function fixture(did = SOURCE, now = () => new Date(NOW - 1000).toISOString()) {
   const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "secp256k1" });
   const emitter = createAtLabelEmitter(new InMemoryModerationBridgeStore(), {
     labelerDid: did, signingKeyHex: Buffer.from(privateKey.export({ format: "jwk" }).d!, "base64url").toString("hex"),
-    now: () => new Date(NOW - 1000).toISOString(),
+    now,
   });
   const authority: LabelerAuthority = { did, keyId: did + "#atproto_label", key: publicKey,
     publicKeyMultibase: "fixture-key", endpoint: "https://labeler.example" };
@@ -55,6 +55,19 @@ describe("current external native label snapshots", () => {
       expect(parsed.searchParams.getAll("uriPatterns")).toEqual([AUTHOR, URI]);
       expect(parsed.pathname).toBe("/xrpc/com.atproto.label.queryLabels");
     }
+  });
+  it("accepts unpadded Lexicon bytes and preserves submillisecond negation order", async () => {
+    let instant = "2026-12-14T00:00:09.000001Z";
+    const a = fixture(SOURCE, () => instant);
+    const negative = await a.emitter.negate(AUTHOR, "!warn");
+    instant = "2026-12-13T19:00:09.000002-05:00";
+    const positive = wire(await a.emitter.emit({ uri: AUTHOR, val: "!warn", exp: "2026-12-14T00:00:10.000001Z" }));
+    positive.sig.$bytes = positive.sig.$bytes.replace(/=+$/u, "");
+    const reader = new ExternalLabelSnapshotReader({ resolve: async () => a.authority,
+      request: async () => response({ labels: [wire(negative), positive] }), confirmPublic: async () => true, now: () => NOW });
+    expect(await reader.read({ authorDid: AUTHOR }, [SOURCE])).toMatchObject({
+      status: "verified", labels: [{ val: "!warn", cts: instant }],
+    });
   });
   it("never contacts a source for a nonpublic or mismatched subject", async () => {
     const resolve = vi.fn(async () => fixture().authority);

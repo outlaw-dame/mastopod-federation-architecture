@@ -49,8 +49,8 @@ function parseWireLabel(input: unknown): AtLabel {
   const sig = row["sig"];
   if (!sig || typeof sig !== "object" || Array.isArray(sig) || Object.keys(sig).length !== 1) throw Error("Missing label signature");
   const bytes = (sig as Record<string, unknown>)["$bytes"];
-  if (typeof bytes !== "string" || !/^[A-Za-z0-9+/]{86}==$/u.test(bytes) ||
-      Buffer.from(bytes, "base64").toString("base64") !== bytes) throw Error("Noncanonical label signature bytes");
+  if (typeof bytes !== "string" || !/^[A-Za-z0-9+/]{86}(?:==)?$/u.test(bytes) ||
+      Buffer.from(bytes, "base64").toString("base64").replace(/=+$/u, "") !== bytes.replace(/=+$/u, "")) throw Error("Noncanonical label signature bytes");
   return { ver: 1, src: row["src"], uri: row["uri"], val: row["val"], cts: row["cts"], sig: bytes,
     ...(typeof row["cid"] === "string" ? { cid: row["cid"] } : {}),
     ...(typeof row["neg"] === "boolean" ? { neg: row["neg"] } : {}),
@@ -130,7 +130,12 @@ export class ExternalLabelSnapshotReader {
     const work = async (): Promise<SubjectLabelResult> => {
       if (await this.deps.confirmPublic(target, signal) !== true) return unavailable;
       signal.throwIfAborted();
-      const snapshots = await Promise.all(selected.map(did => this.readSource(target, did, signal)));
+      const settled = await Promise.allSettled(selected.map(async did => {
+        try { return await this.readSource(target, did, signal); }
+        catch (error) { controller.abort(); throw error; }
+      }));
+      if (settled.some(result => result.status === "rejected")) return unavailable;
+      const snapshots = settled.flatMap(result => result.status === "fulfilled" ? [result.value] : []);
       signal.throwIfAborted();
       if (await this.deps.confirmPublic(target, signal) !== true) return unavailable;
       signal.throwIfAborted();

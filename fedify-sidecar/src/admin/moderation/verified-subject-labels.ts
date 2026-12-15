@@ -2,7 +2,19 @@ import type { KeyObject } from "node:crypto";
 import { CID } from "multiformats/cid";
 import { isValidDid } from "../../at-adapter/identity/HandleResolutionReader.js";
 import { isNativeAtDocumentUri, isNativeAtPostUri } from "../../feed/NativeFeedReferences.js";
-import { labelNegationIdentity } from "./label-negation-backfill.js";
+// External timestamps may carry sub-millisecond precision or an offset.
+const SECOND = 10n ** 44n;
+const MILLISECOND = SECOND / 1000n;
+function preciseInstant(value: string): bigint {
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,43}))?(Z|[+-]\d{2}:\d{2})$/u.exec(value);
+  if (!match || value.length > 64) throw Error("Invalid label timestamp");
+  const [, base, fraction = "", zone] = match;
+  const local = Date.parse(base + "Z");
+  const epoch = Date.parse(base + zone);
+  if (!Number.isFinite(local) || !Number.isFinite(epoch) ||
+      new Date(local).toISOString().slice(0, 19) !== base) throw Error("Invalid label timestamp");
+  return BigInt(epoch) * MILLISECOND + BigInt(fraction.padEnd(44, "0"));
+}
 import { verifySignedLabel } from "./label-stream-frame.js";
 import type { AtLabel } from "./types.js";
 
@@ -83,8 +95,8 @@ function evaluateLabels(input: LabelEvaluationInput, record?: { uri: string; cid
         new Set(expectedSources).size !== expectedSources.length) return unavailable;
 
     const remaining = new Set(expectedSources);
-    const negatedAt = new Map<string, number>();
-    const positive = new Map<string, { key: string; cts: number; exp: number; label: EffectiveSubjectLabel }>();
+    const negatedAt = new Map<string, bigint>();
+    const positive = new Map<string, { key: string; cts: bigint; exp: bigint | null; label: EffectiveSubjectLabel }>();
     let count = 0;
     for (const snapshot of snapshots) {
       const { authority, observedAt, complete, labels } = snapshot;
@@ -99,14 +111,15 @@ function evaluateLabels(input: LabelEvaluationInput, record?: { uri: string; cid
         if (!label || (label.uri !== authorDid && label.uri !== recordUri) ||
             (label.uri === authorDid && label.cid !== undefined)) return unavailable;
         verifySignedLabel(label, authority);
-        const { key, cts, neg } = labelNegationIdentity(label);
-        const exp = label.exp === undefined ? Infinity : Date.parse(label.exp);
-        if (cts > observedAt || (label.exp !== undefined &&
-            (new Date(exp).toISOString() !== label.exp || exp <= cts))) return unavailable;
-        if (neg) {
+        const key = JSON.stringify([label.src, label.uri, label.val]);
+        const cts = preciseInstant(label.cts);
+        const exp = label.exp === undefined ? null : preciseInstant(label.exp);
+        if (cts > BigInt(observedAt) * MILLISECOND || (exp !== null && exp <= cts)) return unavailable;
+        if (label.neg === true) {
           // Negations invalidate earlier positives for this exact tuple,
           // independently of record CID; never affect another source.
-          negatedAt.set(key, Math.max(negatedAt.get(key) ?? -Infinity, cts));
+          const previousNegation = negatedAt.get(key);
+          if (previousNegation === undefined || cts > previousNegation) negatedAt.set(key, cts);
           continue;
         }
         if (label.cid !== undefined && label.cid !== recordCid) continue;
@@ -126,7 +139,11 @@ function evaluateLabels(input: LabelEvaluationInput, record?: { uri: string; cid
     }
     if (remaining.size !== 0) return unavailable;
     const labels = [...positive.values()]
-      .filter(entry => entry.cts > (negatedAt.get(entry.key) ?? -Infinity) && entry.exp > nowMs)
+      .filter(entry => {
+        const negation = negatedAt.get(entry.key);
+        return (negation === undefined || entry.cts > negation) &&
+          (entry.exp === null || entry.exp > BigInt(nowMs) * MILLISECOND);
+      })
       .map(entry => entry.label)
       .sort((a, b) => JSON.stringify([a.src, a.uri, a.val, a.cid ?? ""])
         .localeCompare(JSON.stringify([b.src, b.uri, b.val, b.cid ?? ""])));
