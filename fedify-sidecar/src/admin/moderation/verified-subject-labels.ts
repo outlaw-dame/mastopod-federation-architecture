@@ -1,0 +1,119 @@
+import type { KeyObject } from "node:crypto";
+import { CID } from "multiformats/cid";
+import { isValidDid } from "../../at-adapter/identity/HandleResolutionReader.js";
+import { isNativeAtDocumentUri, isNativeAtPostUri } from "../../feed/NativeFeedReferences.js";
+import { labelNegationIdentity } from "./label-negation-backfill.js";
+import { verifySignedLabel } from "./label-stream-frame.js";
+import type { AtLabel } from "./types.js";
+
+const MAX_SOURCES = 100;
+const MAX_LABELS = 2048;
+const MAX_AGE_MS = 60_000;
+
+export interface SubjectLabelSnapshot {
+  // These fields must come from an admitted, current source reader, not
+  // from a feed client or an unverified labeler response.
+  authority: { did: string; key: KeyObject };
+  observedAt: number;
+  complete: boolean;
+  labels: readonly AtLabel[];
+}
+
+export interface EffectiveSubjectLabel {
+  src: string;
+  uri: string;
+  val: string;
+  cid?: string;
+  cts: string;
+  exp?: string;
+}
+
+export type SubjectLabelResult =
+  | { status: "verified"; sources: string[]; labels: EffectiveSubjectLabel[] }
+  | { status: "unavailable" };
+
+/**
+ * Evaluate bounded, complete per-subject snapshots from the selected
+ * native AT labelers. Does not fetch, establish DID/key provenance,
+ * establish completeness or grant permission to disclose content.
+ * The caller must supply those authority guarantees independently.
+ * Empty verified results mean no active labels in these snapshots,
+ * not proof that a record is public or safe. No AP MRF decisions,
+ * self-labels, mandatory hosting restrictions or viewer preferences
+ * are folded into this result.
+ */
+export function evaluateVerifiedSubjectLabels(input: {
+  authorDid: string;
+  recordUri: string;
+  recordCid: string;
+  expectedSources: readonly string[];
+  snapshots: readonly SubjectLabelSnapshot[];
+  nowMs: number;
+}): SubjectLabelResult {
+  const unavailable = { status: "unavailable" } as const;
+  try {
+    const { authorDid, recordUri, recordCid, expectedSources, snapshots, nowMs } = input;
+    if (!Number.isSafeInteger(nowMs) || nowMs < 0 ||
+        !isValidDid(authorDid) ||
+        !(isNativeAtDocumentUri(recordUri) || isNativeAtPostUri(recordUri)) ||
+        !recordUri.startsWith(`at://${authorDid}/`) ||
+        typeof recordCid !== "string" || recordCid.length > 256) return unavailable;
+    CID.parse(recordCid);
+    if (!Array.isArray(expectedSources) || !Array.isArray(snapshots) ||
+        expectedSources.length > MAX_SOURCES || snapshots.length !== expectedSources.length ||
+        expectedSources.some(did => !isValidDid(did)) ||
+        new Set(expectedSources).size !== expectedSources.length) return unavailable;
+
+    const remaining = new Set(expectedSources);
+    const negatedAt = new Map<string, number>();
+    const positive = new Map<string, { key: string; cts: number; exp: number; label: EffectiveSubjectLabel }>();
+    let count = 0;
+    for (const snapshot of snapshots) {
+      const { authority, observedAt, complete, labels } = snapshot;
+      if (!authority || !remaining.delete(authority.did) || complete !== true ||
+          !Number.isSafeInteger(observedAt) || observedAt > nowMs ||
+          nowMs - observedAt > MAX_AGE_MS ||
+          !Array.isArray(labels) || count + labels.length > MAX_LABELS) return unavailable;
+      count += labels.length;
+      for (const label of labels) {
+        // Exact source and exact subject scope, including author-level
+        // labels. Do not silently ignore invalid entries in a snapshot.
+        if (!label || (label.uri !== authorDid && label.uri !== recordUri) ||
+            (label.uri === authorDid && label.cid !== undefined)) return unavailable;
+        verifySignedLabel(label, authority);
+        const { key, cts, neg } = labelNegationIdentity(label);
+        const exp = label.exp === undefined ? Infinity : Date.parse(label.exp);
+        if (cts > observedAt || (label.exp !== undefined &&
+            (new Date(exp).toISOString() !== label.exp || exp <= cts))) return unavailable;
+        if (neg) {
+          // Negations invalidate earlier positives for this exact tuple,
+          // independently of record CID; never affect another source.
+          negatedAt.set(key, Math.max(negatedAt.get(key) ?? -Infinity, cts));
+          continue;
+        }
+        if (label.cid !== undefined && label.cid !== recordCid) continue;
+        const scopedKey = JSON.stringify([key, label.cid ?? null]);
+        const previous = positive.get(scopedKey);
+        // A newer positive supersedes the earlier one. Equal timestamps
+        // with conflicting expiration cannot establish an unambiguous state.
+        if (previous && previous.cts === cts && previous.exp !== exp) return unavailable;
+        if (!previous || previous.cts < cts) {
+          positive.set(scopedKey, { key, cts, exp, label: {
+            src: label.src, uri: label.uri, val: label.val, cts: label.cts,
+            ...(label.cid !== undefined ? { cid: label.cid } : {}),
+            ...(label.exp !== undefined ? { exp: label.exp } : {}),
+          } });
+        }
+      }
+    }
+    if (remaining.size !== 0) return unavailable;
+    const labels = [...positive.values()]
+      .filter(entry => entry.cts > (negatedAt.get(entry.key) ?? -Infinity) && entry.exp > nowMs)
+      .map(entry => entry.label)
+      .sort((a, b) => JSON.stringify([a.src, a.uri, a.val, a.cid ?? ""])
+        .localeCompare(JSON.stringify([b.src, b.uri, b.val, b.cid ?? ""])));
+    return { status: "verified", sources: [...expectedSources].sort(), labels };
+  } catch {
+    return unavailable;
+  }
+}
