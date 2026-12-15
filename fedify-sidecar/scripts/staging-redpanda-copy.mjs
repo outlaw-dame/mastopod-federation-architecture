@@ -9,6 +9,7 @@ const { ensureRedpandaCompressionCodec } = await import(pathToFileURL(resolve("d
 const compression = ensureRedpandaCompressionCodec("zstd");
 const SRC = "redpanda.railway.internal:9092";
 const DST = "redpanda-modern.railway.internal:9092";
+const VERIFY_ONLY = process.env.MIGRATION_VERIFY_ONLY === "1";
 const MAX_RECORDS = 5000;
 const MAX_BYTES = 48 * 1024 * 1024;
 const id = "staging-migration-" + randomUUID();
@@ -99,7 +100,8 @@ async function main(){
   try {
     const topics=await userTopics(sa);
     check(topics.length>0&&topics.length<=64,"unexpected source topic count");
-    check((await userTopics(ta)).length===0,"destination already has user topics; refuse partial-copy retry");
+    const targetTopics=await userTopics(ta);
+    check(VERIFY_ONLY?equal(topics,targetTopics):targetTopics.length===0,"destination topic inventory incompatible with requested mode");
     const before=await snapshot(sa,topics);
     check(count(before)<=MAX_RECORDS,"source exceeds bounded migration envelope");
     const groups=(await sa.listGroups()).groups.map(g=>g.groupId).filter(g=>!g.startsWith("staging-migration-")).sort();
@@ -121,6 +123,7 @@ async function main(){
       const high=before.find(o=>o.topic===entry.topic&&o.partition===p.partition)?.high;
       check(/^\d+$/.test(p.offset)&&high!==undefined&&Number(p.offset)<=high,"source checkpoint outside copied log");
     }
+    if(!VERIFY_ONLY){
     await ta.createTopics({waitForLeaders:true,topics:plans});
     check(equal(topics,await userTopics(ta)),"destination topic inventory mismatch");
     const producer=target.producer({allowAutoTopicCreation:false,idempotent:true,maxInFlightRequests:1,retry:{retries:5}});
@@ -135,21 +138,35 @@ async function main(){
         }
       }
     } finally { await producer.disconnect(); }
+    }
     check(equal(before,await snapshot(ta,topics)),"destination high watermark mismatch");
     const newRecords=await capture(target,before,"destination");
     const sourceDigest=digest(oldRecords,before),targetDigest=digest(newRecords,before);
     check(sourceDigest===targetDigest,"record digest mismatch");
     check(equal(before,await snapshot(sa,topics))&&equal(topics,await userTopics(sa)),"source advanced during copy; do not cut over");
     check(equal(checkpoints,await readCommitted(sa,groups,topics)),"source checkpoints advanced; do not cut over");
-    for(const entry of checkpoints)await ta.setOffsets({groupId:entry.group,topic:entry.topic,partitions:entry.partitions});
+    if(!VERIFY_ONLY)for(const entry of checkpoints)await ta.setOffsets({groupId:entry.group,topic:entry.topic,partitions:entry.partitions});
     check(equal(checkpoints,await readCommitted(ta,groups,topics)),"destination committed offsets mismatch");
     check(equal(before,await snapshot(sa,topics))&&equal(checkpoints,await readCommitted(sa,groups,topics)),"source changed after checkpoint copy; do not cut over");
-    const actual=await ta.describeConfigs({resources:plans.map(p=>({type:2,name:p.topic,configNames:p.configEntries.map(c=>c.name)}))});
+    const actual=await ta.describeConfigs({resources:plans.map(p=>({type:2,name:p.topic,configNames:[...p.configEntries.map(c=>c.name),"write.caching"]}))});
+    const metadata=await ta.fetchTopicMetadata({topics});
+    for(const t of metadata.topics)check(t.partitions.every(p=>p.replicas.length===1),"unexpected destination replica count");
+    const res=await fetch("http://redpanda-modern.railway.internal:9644/v1/cluster_config",{signal:AbortSignal.timeout(5000)});
+    check(res.ok,"destination cluster config unavailable");
+    const clusterConfig=await res.json();
+    check(clusterConfig.write_caching_default==="disabled"&&clusterConfig.auto_create_topics_enabled===false,"destination durability or topic governance config mismatch");
     for(const plan of plans){
       const observed=new Map(actual.resources.find(r=>r.resourceName===plan.topic)?.configEntries.map(c=>[c.configName,c.configValue])??[]);
-      for(const c of plan.configEntries)check(observed.get(c.name)===c.value,"destination config mismatch: "+plan.topic+"/"+c.name);
+      // Redpanda acknowledges a majority for acks=all; min.insync.replicas
+      // is not an enforced Redpanda setting and can be omitted from DescribeConfigs.
+      // Require the actual RF1 metadata and disabled write cache instead.
+      for(const c of plan.configEntries){
+        if(c.name==="min.insync.replicas"&&c.value==="1"&&!observed.get(c.name))continue;
+        check(observed.get(c.name)===c.value,"destination config mismatch: "+plan.topic+"/"+c.name);
+      }
+      check(["disabled","false"].includes(observed.get("write.caching")),"destination topic write cache not disabled: "+plan.topic);
     }
-    console.log("MIGRATION_VERIFIED "+JSON.stringify({topics:topics.length,partitions:before.length,records:count(before),groups:groups.length,committedPartitions:checkpoints.reduce((n,c)=>n+c.partitions.length,0),sourceDigest,targetDigest,watermarks:before,checkpoints}));
+    console.log("MIGRATION_VERIFIED "+JSON.stringify({verifyOnly:VERIFY_ONLY,topics:topics.length,partitions:before.length,records:count(before),groups:groups.length,committedPartitions:checkpoints.reduce((n,c)=>n+c.partitions.length,0),sourceDigest,targetDigest,watermarks:before,checkpoints}));
   } finally { await Promise.allSettled([sa.disconnect(),ta.disconnect()]); }
 }
 try { await main(); } catch(e) { console.error("MIGRATION_FAILED "+e.message); process.exitCode=1; }
