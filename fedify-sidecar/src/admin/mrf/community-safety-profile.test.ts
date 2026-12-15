@@ -1,5 +1,5 @@
 import Fastify from "fastify";
-import pino from "pino";
+import { pino } from "pino";
 import { describe, expect, it } from "vitest";
 import { registerMrfAdminIntegration } from "./integration.js";
 import { ensureDefaultModuleConfigs } from "./bootstrap.js";
