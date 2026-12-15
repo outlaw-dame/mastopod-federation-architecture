@@ -73,6 +73,37 @@ describe("RedisStreamsQueue", () => {
     fakeClients.length = 0;
   });
 
+  it("gives simultaneous queue instances unique consumer identities and respects explicit IDs", async () => {
+    const fields = {
+      envelopeId:"fixture",method:"POST",path:"/inbox",headers:"{}",body:"{}",
+      remoteIp:"127.0.0.1",receivedAt:"1",attempt:"0",notBeforeMs:"0",verification:"",
+    };
+    const inboundClients = Array.from({ length: 3 }, () => makeClient({
+      xAutoClaim: vi.fn().mockResolvedValue({ nextId: "0-0", messages: [["1-0", fields]] }),
+    }));
+    for (const inbound of inboundClients) fakeClients.push(makeClient(), inbound, makeClient(), makeClient(), makeClient());
+    const clock = vi.spyOn(Date, "now").mockReturnValue(123456);
+    let queues: RedisStreamsQueue[];
+    try {
+      queues = [new RedisStreamsQueue(), new RedisStreamsQueue(), new RedisStreamsQueue({ consumerId: "explicit-worker" })];
+    } finally { clock.mockRestore(); }
+    try {
+      await Promise.all(queues.map(queue => queue.connect()));
+      for (const queue of queues) {
+        const iterator = queue.consumeInbound()[Symbol.asyncIterator]();
+        try { expect((await iterator.next()).value?.messageId).toBe("1-0"); }
+        finally { await iterator.return?.(); }
+      }
+      const ids = inboundClients.map(client => client.xAutoClaim.mock.calls[0]?.[2]);
+      expect(ids[0]).toMatch(/^worker-\d+-[a-f0-9-]{36}$/);
+      expect(ids[1]).toMatch(/^worker-\d+-[a-f0-9-]{36}$/);
+      expect(ids[0]).not.toBe(ids[1]);
+      expect(ids[2]).toBe("explicit-worker");
+    } finally {
+      await Promise.all(queues.map(queue => queue.disconnect()));
+    }
+  });
+
   it("serializes the complete six-client production lifecycle and migration", async () => {
     vi.stubEnv("NODE_ENV", "production");
     const migration = vi.mocked(migrateLegacyCompletedDeliveryMarkers);

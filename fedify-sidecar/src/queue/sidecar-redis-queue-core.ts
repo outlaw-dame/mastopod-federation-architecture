@@ -232,7 +232,8 @@ export class RedisStreamsQueue {
     this.originReconcileDlqStreamKey = config.originReconcileDlqStreamKey ?? "ap:queue:dlq:origin-reconcile:v1";
     this.maxDlqLength = config.maxDlqLength ?? 100000;
     this.consumerGroup = config.consumerGroup ?? "sidecar-workers";
-    this.consumerId = config.consumerId ?? `worker-${process.pid}-${Date.now()}`;
+    // Container replicas can share a PID and start in the same millisecond.
+    this.consumerId = config.consumerId ?? `worker-${process.pid}-${crypto.randomUUID()}`;
     this.blockTimeoutMs = config.blockTimeoutMs ?? 5000;
     this.claimIdleTimeMs = config.claimIdleTimeMs ?? 60000;
     this.maxStreamLength = config.maxStreamLength ?? 100000;
