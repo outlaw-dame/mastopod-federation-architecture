@@ -71,21 +71,33 @@ describe("multi-worker verified Sync source ownership", () => {
         events.push(event.seq);
       }), publishBatch: vi.fn(async () => undefined),
     }) as unknown as EventPublisher;
+    const fenceA = new RedisAtFirehoseSourceFence(redis, 1200);
+    const fenceB = new RedisAtFirehoseSourceFence(redis, 1200);
+    // Observe the real Redis acknowledgment operation, not a mocked result.
+    // The publisher records an event before the consumer's awaited fence
+    // acknowledgment completes. Stopping at that earlier observation may
+    // legitimately leave the preceding replay-safe cursor in place.
+    const ackA = vi.spyOn(fenceA, "markAcknowledged");
+    const ackB = vi.spyOn(fenceB, "markAcknowledged");
     const a = new DefaultAtFirehoseConsumer(decoder,
       new InMemoryAtFirehoseCursorManager(), publisher(eventsA),
-      "at.firehose.raw.v1", new RedisAtFirehoseSourceFence(redis, 1200));
+      "at.firehose.raw.v1", fenceA);
     const b = new DefaultAtFirehoseConsumer(decoder,
       new InMemoryAtFirehoseCursorManager(), publisher(eventsB),
-      "at.firehose.raw.v1", new RedisAtFirehoseSourceFence(redis, 1200));
+      "at.firehose.raw.v1", fenceB);
     running.push(a, b);
     await a.start(source);
-    await until(() => eventsA.length === 1);
+    await until(() => eventsA.length === 1 && ackA.mock.results.length === 1);
+    expect(ackA).toHaveBeenCalledWith(sourceId, expect.anything(), 11);
+    await ackA.mock.results[0]!.value;
     await b.start(source); // standby must not open a second socket
     await new Promise(resolve => setTimeout(resolve, 160));
     expect(connections.length - startConnections).toBe(1);
     expect(eventsB).toEqual([]);
     await a.stop(sourceId);
-    await until(() => eventsB.length === 1);
+    await until(() => eventsB.length === 1 && ackB.mock.results.length === 1);
+    expect(ackB).toHaveBeenCalledWith(sourceId, expect.anything(), 12);
+    await ackB.mock.results[0]!.value;
     expect(eventsB).toEqual([12]);
     expect(connections.length - startConnections).toBe(2);
     await b.stop(sourceId);
