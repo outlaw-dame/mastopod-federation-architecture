@@ -2,7 +2,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { createAtLabelEmitter } from "./label-emitter.js";
 import { InMemoryModerationBridgeStore } from "./store.memory.js";
-import { evaluateVerifiedSubjectLabels, type SubjectLabelSnapshot } from "./verified-subject-labels.js";
+import { evaluateVerifiedAccountLabels, evaluateVerifiedSubjectLabels, type SubjectLabelSnapshot } from "./verified-subject-labels.js";
 import type { AtLabel } from "./types.js";
 
 const AUTHOR = "did:plc:abcdefghijklmnopqrstuvwx";
@@ -87,5 +87,28 @@ describe("verified native label snapshots", () => {
       .toEqual({ status: "unavailable" });
     expect(evaluateVerifiedSubjectLabels({ ...base, recordUri: URI.replace(AUTHOR, B), expectedSources: [], snapshots: [] }))
       .toEqual({ status: "unavailable" });
+  });
+});
+
+describe("verified account moderation independent of records", () => {
+  it("evaluates account labels without constructing a fake record reference", async () => {
+    const a = labeler(A), b = labeler(B);
+    const hide = await a.emitter.emit({ uri: AUTHOR, val: "!hide" });
+    const warn = await b.emitter.emit({ uri: AUTHOR, val: "!warn" });
+    const neg = await a.emitter.negate(AUTHOR, "!hide");
+    expect(evaluateVerifiedAccountLabels({ authorDid: AUTHOR, nowMs: NOW,
+      expectedSources: [A, B], snapshots: [a.snapshot([hide, neg]), b.snapshot([warn])],
+    })).toEqual({ status: "verified", sources: [A, B],
+      labels: [{ src: B, uri: AUTHOR, val: "!warn", cts: warn.cts }] });
+  });
+  it("rejects record-scoped or other-account evidence rather than returning clean account status", async () => {
+    const a = labeler(A);
+    for (const label of [await a.emitter.emit({ uri: URI, val: "!hide", cid: CID }),
+      await a.emitter.emit({ uri: B, val: "!hide" }),
+      await a.emitter.emit({ uri: AUTHOR, val: "!hide", cid: CID })]) {
+      expect(evaluateVerifiedAccountLabels({ authorDid: AUTHOR, nowMs: NOW,
+        expectedSources: [A], snapshots: [a.snapshot([label])],
+      })).toEqual({ status: "unavailable" });
+    }
   });
 });

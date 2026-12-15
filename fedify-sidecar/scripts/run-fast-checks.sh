@@ -82,6 +82,7 @@ npm exec -- vitest run \
   src/admin/moderation/label-query.test.ts \
   src/admin/moderation/label-emitter.test.ts \
   src/admin/moderation/verified-subject-labels.test.ts \
+  src/mrf/ActivityPubSubjectPolicy.test.ts \
   src/admin/moderation/labeler-authority.test.ts \
   src/admin/moderation/store.redis.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeAltTextParity.test.ts \
