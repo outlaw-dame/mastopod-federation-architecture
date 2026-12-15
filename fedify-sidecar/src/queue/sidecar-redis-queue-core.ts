@@ -319,7 +319,19 @@ export class RedisStreamsQueue {
     // iterators suspended at a yield when the queue is subsequently reopened.
     this.isConnected = false;
     this.consumerEpoch += 1;
-    const results = await Promise.allSettled(this.queueClients().map(client => client.quit()));
+    const results = await Promise.allSettled(this.queueClients().map(async client => {
+      try {
+        await client.quit();
+      } catch (error) {
+        // A failed graceful close must not retain a reconnecting socket.
+        try {
+          if (client.isOpen) client.destroy();
+        } catch {
+          // Keep the original close error.
+        }
+        throw error;
+      }
+    }));
     const failed = results.find(result => result.status === "rejected");
     if (failed?.status === "rejected") throw failed.reason;
     logger.info("Redis Streams Queue disconnected");
