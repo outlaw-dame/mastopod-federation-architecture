@@ -29,6 +29,8 @@ export interface KeywordRule {
 export interface KeywordFilterConfig {
   /** Ordered list of keyword rules. First matching rule triggers the action. */
   rules: KeywordRule[];
+  /** Opt-in review-only ranking; literal hits first, then strongest semantic hit. */
+  matchStrategy?: "best";
   /** Minimum content length in chars (HTML-stripped) before any matching. 0 = check all. */
   minContentLength: number;
   action: "label" | "filter" | "reject";
@@ -49,6 +51,7 @@ const keywordRuleSchema = z
 const fullSchema = z
   .object({
     rules: z.array(keywordRuleSchema).max(1_000),
+    matchStrategy: z.literal("best").optional(),
     minContentLength: z.number().int().min(0).max(10_000),
     action: z.enum(["label", "filter", "reject"]),
     traceReasons: z.boolean(),
@@ -81,7 +84,12 @@ function normalizeConfig(
 ): KeywordFilterConfig {
   const baseline = existing ?? defaultConfig;
   const rawRules = raw.rules ?? baseline.rules;
+  const strategy = raw.matchStrategy ?? baseline.matchStrategy;
+  const action = raw.action ?? baseline.action;
+  if (strategy === "best" && (action !== "label" || rawRules.filter(rule => rule.semantic).length > 32))
+    throw Error("Best-match strategy requires label action and at most 32 semantic rules");
   return {
+    ...(strategy ? { matchStrategy: strategy } : {}),
     rules: rawRules.map(normalizeRule),
     minContentLength: Math.max(0, Math.min(10_000, raw.minContentLength ?? baseline.minContentLength)),
     action: raw.action ?? baseline.action,
@@ -108,7 +116,7 @@ export const keywordFilterRegistration: ModuleRegistration<KeywordFilterConfig> 
   },
 
   validateAndNormalizeConfig(raw, opts = {}) {
-    rejectUnknownKeys(raw, Object.keys(defaultConfig));
+    rejectUnknownKeys(raw, [...Object.keys(defaultConfig), "matchStrategy"]);
     const parsed = opts.partial ? patchSchema.parse(raw) : fullSchema.parse(raw);
     return { config: normalizeConfig(parsed as Partial<KeywordFilterConfig>, opts.existingConfig) };
   },
@@ -131,7 +139,7 @@ export const keywordFilterRegistration: ModuleRegistration<KeywordFilterConfig> 
         "Literal rules with common short words can produce many false positives — use whole-word matching and review dry-run traces before enforcing.",
         "Semantic rules embed every inbound post; the first semantic rule incurs a ~2–5 s model load on cold start. Use prewarmEmbeddingModel() at sidecar startup.",
         "Keyword rules are instance-level moderation, not per-user filtering. All inbound content is evaluated against all active rules.",
-        "Whole-word boundary matching uses ASCII \\b anchors and may not handle non-Latin scripts correctly.",
+        "Hashtag rules beginning with # match whole normalized tags. Best-match semantic ranking is review-only; similarity is not a violation probability.",
         "Semantic matching degrades gracefully to no-match if the model is unavailable (fail-open).",
       ],
       invariants: [],
