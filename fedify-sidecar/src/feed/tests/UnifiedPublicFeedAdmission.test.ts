@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { buildCanonicalEnvelope } from "../FeedStreamKafkaConsumer.js";
+import { buildActivityEnvelope, buildCanonicalEnvelope } from "../FeedStreamKafkaConsumer.js";
+import { decodeBrokerObservationPosition, encodeBrokerObservationPosition } from "../BrokerObservationPosition.js";
 import { Fep3ab2TopicRouter } from "../../fep3ab2/Fep3ab2TopicRouter.js";
 import { buildPublicUnifiedEnvelope, translatePublicStream2Envelope } from "../UnifiedFeedBridge.js";
 import { ActivityPubToCanonicalTranslator } from "../../protocol-bridge/activitypub/ActivityPubToCanonicalTranslator.js";
@@ -174,5 +175,39 @@ describe("shared unified relay observation", () => {
       { ...frame, activity: { ...transport, object: { ...post, to: [actor], cc: [publicAudience] } } },
       { ...frame, meta: { ...frame.meta, relayHydration: null } },
     ]) expect(await translate(event)).toBeNull();
+  });
+});
+
+describe("shared broker observation positions", () => {
+  it("uses identical source-qualified positions in both bridge paths", () => {
+    const canonical = buildCanonicalEnvelope(1, "9223372036854775807", base)!;
+    const unified = buildPublicUnifiedEnvelope(base, 1, "9223372036854775807")!;
+    expect(canonical.cursor).toBe(unified.cursor);
+    expect(decodeBrokerObservationPosition(canonical.cursor)).toEqual({
+      v: 2, s: "canonical", p: 1, o: "9223372036854775807",
+    });
+    const ap = buildActivityEnvelope("stream2", 1, "9223372036854775807",
+      { activity: activity([publicAudience]), receivedAt: Date.parse(time) })!;
+    expect(decodeBrokerObservationPosition(ap.cursor)).toEqual({ v: 2, s: "stream2", p: 1, o: "9223372036854775807" });
+    expect(ap.cursor).not.toBe(canonical.cursor);
+  });
+
+  it("rejects malformed, legacy and noncanonical observation positions", () => {
+    const valid = encodeBrokerObservationPosition("stream1", 0, "0")!;
+    for (const raw of [valid + "=", "", "not-json", Buffer.from(JSON.stringify({p:0,o:"0"})).toString("base64url"),
+      Buffer.from(JSON.stringify({v:2,s:"stream1",p:0,o:"0",extra:true})).toString("base64url")]) {
+      expect(decodeBrokerObservationPosition(raw)).toBeNull();
+    }
+    expect(buildCanonicalEnvelope(0, "9223372036854775808", base)).toBeNull();
+  });
+
+  it("does not create observations with invented timestamps or malformed upstream data", () => {
+    const valid = { activity: activity([publicAudience]), receivedAt: Date.parse(time) };
+    expect(buildActivityEnvelope("stream1", 0, "1", valid)?.occurredAt).toBe(time);
+    for (const raw of [null, [], {}, { activity: null }, { activity: { id: objectId } },
+      { ...valid, streamTimestamp: Infinity }, { ...valid, streamTimestamp: "invalid" },
+      { ...valid, activity: { id: "" } }]) {
+      expect(buildActivityEnvelope("stream1", 0, "1", raw)).toBeNull();
+    }
   });
 });
