@@ -10,12 +10,12 @@ It records demonstrated implementation scope separately from live behavior.
 | --- | --- | --- |
 | AP MRF v2 | Prior staging deployment 0d91bc8f-d04c-417e-84d2-e2c3e3f51ba3, effective requested and persisted profile v2 | Dry-run only; no new production enforcement |
 | External AT receipts | PR #393, exact head 079feb446cdf75777de4eab28f3431498e32739e, broker run 49707319819 | Merged; isolated AOF restart at cursor 128 and capacity refusal verified; hosted durability and subscription activation remain separate |
-| Verified receipt pages | PR #406 original head df9c117, run 49708408209 | Four prior workflows successful; reconciled head requires fresh checks. Sparse pages cannot establish completeness; no projection or enforcement enabled |
+| Verified receipt pages | PR #406 original head df9c117, run 49708408209 | Merged after all four reconciled-head workflows passed, including real broker run 49744000433. Sparse pages cannot establish completeness; no projection or enforcement enabled |
 | Visual PDQ | PR #391 merged | Three native reference RGB vectors verified; resized fingerprints remain review evidence; vPDQ/TMK and independent accuracy outstanding |
 | Visual warm qualification | PR #407 original head 079ecde, run 49708556236 | Two 24-sample synthetic measurements. Host p50 83.96 ms/p95 86.56 ms; Alpine p50 84.63 ms/p95 89.56 ms. One admitted request, three busy, recovery confirmed. Reconciled head needs CI. Not a throughput SLA |
-| Link safety | PR #405 original head 4b5fda8, four prior workflows successful | Revised candidate keeps exact URL hashes local, reports list misses unknown, bounds file reads and refuses changing same-generation snapshots. Reconciled head needs CI; no feed activation |
-| Fedify audit | PR #403, run 49707229490 | Merged inventory; full 55 findings, production 33 (24 high, one critical, eight moderate). Successful inventory is not remediation. PR #409 tests a compatible lock-only candidate |
-| Independent classifier accuracy | Offline image evaluator and metric tests | Harness only; no independently annotated corpus run or activation proof |
+| Link safety | PR #405 original head 4b5fda8, four prior workflows successful | Revised candidate keeps exact URL hashes local, reports list misses unknown, bounds file reads and refuses changing same-generation snapshots. Distinct review-only media attribution prevents automatic MRF enforcement. Final head 7cd11a9 requires CI; no feed activation |
+| Fedify audit | PR #403, run 49707229490 | Merged inventory; full 55 findings, production 33 (24 high, one critical, eight moderate). Successful inventory is not remediation. PR #409 initial non-forced candidate passed checks but left all counts unchanged; targeted compatible update qualification pending |
+| Independent classifier accuracy | Offline image evaluator and metric tests | Three local synthetic unit tests and synthetic control-flow qualification passed; CI pending. No independently annotated corpus run or activation proof |
 
 ## Boundaries
 
