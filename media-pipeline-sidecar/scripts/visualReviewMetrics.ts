@@ -3,8 +3,18 @@ export type ReviewTruth = Readonly<{nsfw:boolean; nsfl:boolean}>;
 type Counts = {tp:number; fp:number; tn:number; fn:number};
 const empty = (): Counts => ({tp:0,fp:0,tn:0,fn:0});
 const ratio = (n:number,d:number):number|null => d > 0 ? n/d : null;
+// Two-sided Wilson score interval for a binomial proportion. Undefined
+// denominators stay null; perfect scores on small samples are not certainty.
+function wilson95(n:number,d:number):{lower:number;upper:number}|null {
+  if(d===0)return null;
+  const z=1.959963984540054,p=n/d,z2=z*z,scale=1+z2/d;
+  const center=(p+z2/(2*d))/scale;
+  const width=z*Math.sqrt((p*(1-p)+z2/(4*d))/d)/scale;
+  return {lower:n===0?0:Math.max(0,center-width),upper:n===d?1:Math.min(1,center+width)};
+}
 export class VisualReviewMetrics {
   private readonly counts = {nsfw:empty(),nsfl:empty()};
+  private readonly unavailableTruth = {nsfw:{positive:0,negative:0},nsfl:{positive:0,negative:0}};
   private total = 0;
   private missing = 0;
   add(truth:ReviewTruth, decision:ReviewTruth|null):void {
@@ -12,19 +22,27 @@ export class VisualReviewMetrics {
         (decision !== null && (!decision || typeof decision.nsfw !== 'boolean' || typeof decision.nsfl !== 'boolean')))
       throw Error('Invalid visual review observation');
     this.total++;
-    if (decision === null) { this.missing++; return; }
+    if (decision === null) {
+      this.missing++;
+      for (const key of ['nsfw','nsfl'] as const) this.unavailableTruth[key][truth[key]?'positive':'negative']++;
+      return;
+    }
     for (const key of ['nsfw','nsfl'] as const) {
       const t=truth[key], p=decision[key];
       this.counts[key][t ? (p?'tp':'fn') : (p?'fp':'tn')]++;
     }
   }
   result() {
-    const summarize=(c:Counts)=>({...c, positives:c.tp+c.fn, negatives:c.tn+c.fp,
+    const summarize=(c:Counts,missing:{positive:number;negative:number})=>({...c, positives:c.tp+c.fn, negatives:c.tn+c.fp,
+      truthPositives:c.tp+c.fn+missing.positive, truthNegatives:c.tn+c.fp+missing.negative,
+      unavailablePositives:missing.positive, unavailableNegatives:missing.negative,
       precision:ratio(c.tp,c.tp+c.fp), recall:ratio(c.tp,c.tp+c.fn),
       falsePositiveRate:ratio(c.fp,c.fp+c.tn), specificity:ratio(c.tn,c.tn+c.fp),
-      f1:ratio(2*c.tp,2*c.tp+c.fp+c.fn)});
+      f1:ratio(2*c.tp,2*c.tp+c.fp+c.fn),
+      wilson95:{precision:wilson95(c.tp,c.tp+c.fp),recall:wilson95(c.tp,c.tp+c.fn),
+        falsePositiveRate:wilson95(c.fp,c.fp+c.tn),specificity:wilson95(c.tn,c.tn+c.fp)}});
     return {samples:this.total, reviewed:this.total-this.missing, unavailable:this.missing,
-      complete:this.total>0 && this.missing===0, nsfw:summarize(this.counts.nsfw), nsfl:summarize(this.counts.nsfl)};
+      complete:this.total>0 && this.missing===0, nsfw:summarize(this.counts.nsfw,this.unavailableTruth.nsfw), nsfl:summarize(this.counts.nsfl,this.unavailableTruth.nsfl)};
   }
 }
 
