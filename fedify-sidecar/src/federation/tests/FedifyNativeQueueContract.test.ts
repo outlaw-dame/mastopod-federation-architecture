@@ -28,8 +28,9 @@ class RecordingQueue implements MessageQueue {
   listen(_handler: (message: Message) => Promise<void> | void, options?: MessageQueueListenOptions): Promise<void> {
     const signal = options?.signal;
     this.signals.push(signal);
-    if (signal?.aborted) return Promise.resolve();
-    return new Promise(resolve => signal?.addEventListener("abort", () => resolve(), { once: true }));
+    if (!signal) throw new Error("fixture listener requires cancellation signal");
+    if (signal.aborted) return Promise.resolve();
+    return new Promise(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
   }
 }
 
@@ -66,8 +67,37 @@ describe("installed Fedify native queue contract (isolated)", () => {
     }
     // 2.4.6 remembers previously started queue instances after cancellation.
     // A future version changing this behavior needs a reviewed lifecycle plan.
-    await federation.startQueue(undefined, { queue: "task", signal: taskController.signal });
+    // A fresh, non-aborted signal distinguishes retained queue identity
+    // from an early return caused only by an already cancelled signal.
+    const restartController = new AbortController();
+    const restart = federation.startQueue(undefined, { queue: "task", signal: restartController.signal });
+    try {
+      expect(restartController.signal.aborted).toBe(false);
+      expect(shared.signals).toHaveLength(1);
+    } finally {
+      restartController.abort();
+      await restart;
+    }
     expect(shared.signals).toHaveLength(1);
+
+    // A new runtime with a fresh queue instance can start normally.
+    const replacementQueue = new RecordingQueue();
+    const replacementRuntime = createFederation<void>({
+      kv: new MemoryKvStore(),
+      queue: { task: replacementQueue },
+      manuallyStartQueue: true,
+    });
+    const replacementController = new AbortController();
+    const replacement = replacementRuntime.startQueue(undefined, {
+      queue: "task", signal: replacementController.signal,
+    });
+    try {
+      expect(replacementQueue.signals).toEqual([replacementController.signal]);
+      expect(shared.signals).toHaveLength(1);
+    } finally {
+      replacementController.abort();
+      await replacement;
+    }
   });
 
   it.each([false, true])("delegates synthetic task retry ownership according to nativeRetrial=%s", async nativeRetrial => {

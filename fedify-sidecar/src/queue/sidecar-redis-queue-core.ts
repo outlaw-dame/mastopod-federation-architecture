@@ -1175,11 +1175,16 @@ export class RedisStreamsQueue {
   async getMetrics(): Promise<Record<string, number>> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
-    const inboundLen = await this.redis.xLen(this.inboundStreamKey);
-    const outboundLen = await this.redis.xLen(this.outboundStreamKey);
-    const outboxIntentLen = await this.redis.xLen(this.outboxIntentStreamKey);
-    const originReconcileLen = await this.redis.xLen(this.originReconcileStreamKey);
-    const [dlqInboundLen, dlqOutboundLen, dlqOutboxIntentLen, dlqOriginReconcileLen] = await Promise.all([
+    // Independent read-only commands can share node-redis auto-pipelining.
+    // These gauges remain observations, not an atomic backlog snapshot.
+    const [
+      inboundLen, outboundLen, outboxIntentLen, originReconcileLen,
+      dlqInboundLen, dlqOutboundLen, dlqOutboxIntentLen, dlqOriginReconcileLen,
+    ] = await Promise.all([
+      this.redis.xLen(this.inboundStreamKey),
+      this.redis.xLen(this.outboundStreamKey),
+      this.redis.xLen(this.outboxIntentStreamKey),
+      this.redis.xLen(this.originReconcileStreamKey),
       this.redis.xLen(this.inboundDlqStreamKey),
       this.redis.xLen(this.outboundDlqStreamKey),
       this.redis.xLen(this.outboxIntentDlqStreamKey),
