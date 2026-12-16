@@ -15,6 +15,7 @@ on:
       - 'fedify-sidecar/scripts/proof-at-external-firehose-max-frame.ts'
       - 'fedify-sidecar/scripts/proof-media-mrf-broker.ts'
       - 'fedify-sidecar/scripts/proof-label-restart.ts'
+      - 'fedify-sidecar/tsconfig.label-recovery-proof.json'
       - 'fedify-sidecar/src/admin/moderation/external-label-receipt-journal.ts'
       - 'fedify-sidecar/src/admin/moderation/label-stream-frame.ts'
       - 'fedify-sidecar/src/media/**'
@@ -38,6 +39,7 @@ on:
       - 'fedify-sidecar/scripts/proof-at-external-firehose-max-frame.ts'
       - 'fedify-sidecar/scripts/proof-media-mrf-broker.ts'
       - 'fedify-sidecar/scripts/proof-label-restart.ts'
+      - 'fedify-sidecar/tsconfig.label-recovery-proof.json'
       - 'fedify-sidecar/src/admin/moderation/external-label-receipt-journal.ts'
       - 'fedify-sidecar/src/admin/moderation/label-stream-frame.ts'
       - 'fedify-sidecar/src/media/**'
@@ -78,6 +80,10 @@ jobs:
         run: |
           npm ci --prefix fedify-sidecar
           npm ci --prefix media-pipeline-sidecar
+
+      - name: Typecheck the label recovery proof and its journal API
+        working-directory: fedify-sidecar
+        run: npm exec -- tsc -p tsconfig.label-recovery-proof.json
 
       - name: Start isolated RedPanda
         run: |
