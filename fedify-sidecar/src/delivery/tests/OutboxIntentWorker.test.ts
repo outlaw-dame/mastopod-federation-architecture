@@ -652,3 +652,112 @@ describe("OUTBOUND_SHARED_INBOX_MIN_RECIPIENTS", () => {
     expect(parseSharedInboxMinRecipients("abc")).toBe(2);
   });
 });
+
+describe("OutboxIntentWorker lifecycle", () => {
+  it("does not reopen intake when stop races scheduler startup", async () => {
+    let finishStartup!: () => void;
+    const gate = new Promise<void>(resolve => { finishStartup = resolve; });
+    const scheduler = makeDelayScheduler({ start: vi.fn(() => gate) });
+    const consumeOutboxIntents = vi.fn(async function* () {});
+    const worker = new OutboxIntentWorker(makeQueue({ consumeOutboxIntents }), null, makeConfig({ delayScheduler: scheduler }));
+    const running = worker.start();
+    await Promise.resolve();
+    expect(scheduler.start).toHaveBeenCalledTimes(1);
+    const stopping = worker.stop();
+    try {
+      expect(worker.stop()).toBe(stopping);
+      expect(scheduler.stop).not.toHaveBeenCalled();
+      finishStartup();
+      await Promise.all([running, stopping]);
+      expect(consumeOutboxIntents).not.toHaveBeenCalled();
+      expect(scheduler.stop).toHaveBeenCalledTimes(1);
+      await worker.stop();
+      expect(scheduler.stop).toHaveBeenCalledTimes(1);
+    } finally {
+      finishStartup();
+      await Promise.allSettled([running, stopping]);
+    }
+  });
+
+  it("cleans up partially started scheduler without swallowing startup failure", async () => {
+    const scheduler = makeDelayScheduler({ start: vi.fn().mockRejectedValue(new Error("fixture connection failure")) });
+    const consumeOutboxIntents = vi.fn(async function* () {});
+    const worker = new OutboxIntentWorker(makeQueue({ consumeOutboxIntents }), null, makeConfig({ delayScheduler: scheduler }));
+    await expect(worker.start()).rejects.toThrow("fixture connection failure");
+    await worker.stop();
+    expect(consumeOutboxIntents).not.toHaveBeenCalled();
+    expect(scheduler.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("stop before start cannot launch the scheduler or consume a queue entry", async () => {
+    const scheduler = makeDelayScheduler();
+    const consumeOutboxIntents = vi.fn(async function* () {});
+    const worker = new OutboxIntentWorker(makeQueue({ consumeOutboxIntents }), null, makeConfig({ delayScheduler: scheduler }));
+    await worker.stop();
+    await worker.start();
+    expect(scheduler.start).not.toHaveBeenCalled();
+    expect(scheduler.stop).not.toHaveBeenCalled();
+    expect(consumeOutboxIntents).not.toHaveBeenCalled();
+  });
+
+  it("drains a real intent retry before scheduler teardown and leaves the prefetched entry pending", async () => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    let prefetched!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const secondPulled = new Promise<void>(resolve => { prefetched = resolve; });
+    const intent = makeIntent();
+    let open = false;
+    const scheduler = makeDelayScheduler({
+      start: vi.fn(async () => { open = true; }),
+      stop: vi.fn(async () => { open = false; }),
+      persistReplacementAndAck: vi.fn(async () => {
+        if (!open) throw new Error("fixture scheduler was closed");
+      }),
+    });
+    const queue = makeQueue({
+      consumeOutboxIntents: async function* () {
+        yield { messageId: "first", intent };
+        prefetched();
+        yield { messageId: "second", intent: makeIntent({ intentId: "second" }) };
+      },
+      getOutboxIntentState: vi.fn(async () => {
+        await gate;
+        throw new Error("fixture broker unavailable");
+      }),
+    });
+    const worker = new OutboxIntentWorker(queue, null, makeConfig({ delayScheduler: scheduler }));
+    const running = worker.start();
+    let stopping: Promise<void> | undefined;
+    try {
+      await secondPulled;
+      stopping = worker.stop();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(scheduler.stop).not.toHaveBeenCalled();
+      release();
+      await vi.advanceTimersByTimeAsync(200);
+      await Promise.all([running, stopping]);
+      expect(queue.getOutboxIntentState).toHaveBeenCalledExactlyOnceWith(intent.intentId);
+      expect(scheduler.persistReplacementAndAck).toHaveBeenCalledExactlyOnceWith(
+        "first", expect.objectContaining({
+          intentId: intent.intentId, attempt: 1, lastError: "fixture broker unavailable",
+          notBeforeMs: expect.any(Number),
+        }),
+      );
+      const [, retry] = scheduler.persistReplacementAndAck.mock.calls[0] as [string, OutboxIntent];
+      expect(retry.notBeforeMs).toBeGreaterThan(intent.createdAt);
+      expectCalledBefore(scheduler.persistReplacementAndAck, scheduler.stop);
+      expect(scheduler.stop).toHaveBeenCalledTimes(1);
+      expect(queue.ack).not.toHaveBeenCalled(); // only the durable retry transition owns ACK
+      expect(queue.moveToDlq).not.toHaveBeenCalled();
+      await worker.stop();
+      expect(scheduler.stop).toHaveBeenCalledTimes(1);
+    } finally {
+      release();
+      stopping ??= worker.stop();
+      await vi.advanceTimersByTimeAsync(30_100);
+      await Promise.allSettled([running, stopping]);
+      vi.useRealTimers();
+    }
+  });
+});

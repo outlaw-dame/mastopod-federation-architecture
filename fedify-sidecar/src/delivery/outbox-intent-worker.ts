@@ -93,6 +93,9 @@ export class OutboxIntentWorker {
   private readonly delayScheduler: OutboxIntentDelayScheduler | null;
   private isRunning = false;
   private activeJobs = 0;
+  private schedulerStartup: Promise<void> | null = null;
+  // This process owns one worker lifetime. Retain the settled stop promise
+  // so a later loop exit or repeated signal cannot close the scheduler twice.
   private stopInFlight: Promise<void> | null = null;
 
   constructor(
@@ -110,14 +113,21 @@ export class OutboxIntentWorker {
     if (!this.delayScheduler) {
       throw new Error("Outbox intent worker requires a durable delay scheduler before queue consumption");
     }
-    await this.delayScheduler.start();
-    this.isRunning = true;
-    logger.info("Outbox intent worker started", {
-      concurrency: this.config.concurrency,
-      outboundJobMaxAttempts: this.config.outboundJobMaxAttempts,
-    });
+    if (this.stopInFlight) return;
+    if (this.schedulerStartup) throw new Error("Outbox intent worker already started");
+    const scheduler = this.delayScheduler;
+    this.schedulerStartup = Promise.resolve().then(() => scheduler.start());
 
     try {
+      await this.schedulerStartup;
+      // Shutdown may have begun while the scheduler connected or promoted
+      // due work. Never reopen admission or read the queue in that case.
+      if (this.stopInFlight) return;
+      this.isRunning = true;
+      logger.info("Outbox intent worker started", {
+        concurrency: this.config.concurrency,
+        outboundJobMaxAttempts: this.config.outboundJobMaxAttempts,
+      });
       for await (const { messageId, intent } of this.queue.consumeOutboxIntents()) {
         if (!this.isRunning) break;
 
@@ -151,22 +161,21 @@ export class OutboxIntentWorker {
   stop(): Promise<void> {
     this.isRunning = false;
     if (this.stopInFlight) return this.stopInFlight;
-    const operation = this.drainAndStop();
-    this.stopInFlight = operation;
-    const clear = () => {
-      if (this.stopInFlight === operation) this.stopInFlight = null;
-    };
-    void operation.then(clear, clear);
-    return operation;
+    this.stopInFlight = Promise.resolve().then(() => this.drainAndStop());
+    return this.stopInFlight;
   }
 
   private async drainAndStop(): Promise<void> {
+    // Startup may have opened a connection before rejecting. Await its
+    // settlement (the process-wide shutdown deadline still applies), then
+    // close any resources it acquired. The start caller retains the error.
+    if (this.schedulerStartup) await this.schedulerStartup.catch(() => {});
     const timeoutAt = Date.now() + 30_000;
     while (this.activeJobs > 0 && Date.now() < timeoutAt) {
       await this.sleep(100);
     }
 
-    if (this.delayScheduler) await this.delayScheduler.stop();
+    if (this.schedulerStartup && this.delayScheduler) await this.delayScheduler.stop();
     logger.info("Outbox intent worker stopped", { remainingJobs: this.activeJobs });
   }
 
