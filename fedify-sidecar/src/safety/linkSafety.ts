@@ -30,6 +30,7 @@
  * fedify-sidecar and media-pipeline-sidecar; a fast check compares the two.
  */
 import { createHash } from "node:crypto";
+import { open } from "node:fs/promises";
 import { domainToASCII } from "node:url";
 
 // ---------------------------------------------------------------------------
@@ -366,13 +367,13 @@ export function sha256(expression: string): Buffer {
 // ---------------------------------------------------------------------------
 
 export type LinkThreat = "MALWARE" | "SOCIAL_ENGINEERING" | "UNWANTED_SOFTWARE" | "POTENTIALLY_HARMFUL_APPLICATION";
-export type LinkSafetyProvider = "safe-browsing" | "web-risk";
+export type LinkSafetyProvider = "safe-browsing" | "web-risk" | "local-phishing";
 
 export interface LinkVerdict {
   /** "unknown": not an http(s) link, no key, or the provider couldn't answer. */
   verdict: "safe" | "unsafe" | "unknown";
   threats: LinkThreat[];
-  reason?: "not-http" | "no-key" | "provider-error";
+  reason?: "not-http" | "no-key" | "provider-error" | "snapshot-unavailable";
 }
 
 /** What a warning shown to people must carry (Safe Browsing's user-warning rules). */
@@ -380,6 +381,82 @@ export const ADVISORY = {
   text: "Advisory provided by Google",
   url: "https://developers.google.com/safe-browsing/v4/advisory",
 } as const;
+
+export const LOCAL_PHISHING_ADVISORY = {
+  text: "Advisory based on Phishing.Database",
+  url: "https://github.com/Phishing-Database/Phishing.Database",
+} as const;
+
+const MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
+const MAX_SNAPSHOT_ENTRIES = 100_000;
+const MAX_SNAPSHOT_AGE_MS = 24 * 60 * 60_000;
+const SNAPSHOT_RELOAD_MS = 60_000;
+
+// Exact browser URL identity, not Google's host/path suffix expressions.
+// No domain-wide inference, URL fetching, DNS or transmission of user URLs.
+export function localPhishingUrlHash(input: string): string | null {
+  if (typeof input !== "string" || input.length > MAX_URL_LENGTH) return null;
+  try {
+    const url = new URL(input);
+    if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password) return null;
+    url.hash = "";
+    return createHash("sha256").update(url.href, "utf8").digest("hex");
+  } catch { return null; }
+}
+
+type PhishingSnapshot = { createdAt: number; expiresAt: number; hashes: Set<string> };
+
+/** A bounded, operator-supplied offline snapshot. Retain a fresh verified
+ * snapshot on reload error, never use it past its explicit expiry. */
+class LocalPhishingSnapshot {
+  private current: PhishingSnapshot | undefined;
+  private nextRead = -Infinity;
+  private loading: Promise<void> | undefined;
+  constructor(private readonly path: string, private readonly now: () => number) {}
+
+  async check(input: string): Promise<LinkVerdict> {
+    const hash = localPhishingUrlHash(input);
+    if (!hash) return { verdict: "unknown", threats: [], reason: "not-http" };
+    if (!this.loading && this.now() >= this.nextRead) {
+      this.nextRead = this.now() + SNAPSHOT_RELOAD_MS;
+      this.loading = this.reload().catch(() => undefined).finally(() => { this.loading = undefined; });
+    }
+    if (this.loading) await this.loading;
+    const snapshot = this.current;
+    if (!snapshot || this.now() >= snapshot.expiresAt || this.now() < snapshot.createdAt)
+      return { verdict: "unknown", threats: [], reason: "snapshot-unavailable" };
+    return snapshot.hashes.has(hash)
+      ? { verdict: "unsafe", threats: ["SOCIAL_ENGINEERING"] }
+      : { verdict: "safe", threats: [] };
+  }
+  private async reload(): Promise<void> {
+    const handle = await open(this.path, "r");
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size < 1 || stat.size > MAX_SNAPSHOT_BYTES) throw Error("Invalid phishing snapshot size");
+      const bytes = Buffer.alloc(stat.size + 1);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+        if (!bytesRead) break;
+        offset += bytesRead;
+      }
+      if (offset !== stat.size) throw Error("Phishing snapshot changed during read");
+      const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, offset))) as Record<string, unknown>;
+      const createdAt = parsed["createdAt"], expiresAt = parsed["expiresAt"], hashes = parsed["hashes"];
+      if (parsed["version"] !== 1 || parsed["source"] !== "Phishing.Database" ||
+          typeof createdAt !== "number" || !Number.isSafeInteger(createdAt) ||
+          typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt) ||
+          createdAt > this.now() || expiresAt <= this.now() || expiresAt <= createdAt ||
+          expiresAt - createdAt > MAX_SNAPSHOT_AGE_MS ||
+          (this.current && createdAt < this.current.createdAt) ||
+          !Array.isArray(hashes) || hashes.length === 0 || hashes.length > MAX_SNAPSHOT_ENTRIES ||
+          hashes.some(hash => typeof hash !== "string" || !/^[0-9a-f]{64}$/u.test(hash)))
+        throw Error("Invalid phishing snapshot");
+      this.current = { createdAt, expiresAt, hashes: new Set(hashes as string[]) };
+    } finally { await handle.close(); }
+  }
+}
 
 const KNOWN_THREATS = new Set<LinkThreat>(["MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE", "POTENTIALLY_HARMFUL_APPLICATION"]);
 const WEB_RISK_THREATS: LinkThreat[] = ["MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE"];
@@ -426,6 +503,7 @@ export function memoryLinkSafetyCache(maxEntries = 50_000, now: () => number = D
 export interface LinkSafetyCheckerOptions {
   provider: LinkSafetyProvider;
   apiKey: string;
+  localSnapshotPath?: string;
   cache?: LinkSafetyCache;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
@@ -451,6 +529,7 @@ function durationMs(value: unknown): number | null {
 
 export class LinkSafetyChecker {
   public readonly provider: LinkSafetyProvider;
+  private readonly localSnapshot: LocalPhishingSnapshot | undefined;
   private readonly cache: LinkSafetyCache;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
@@ -460,6 +539,8 @@ export class LinkSafetyChecker {
   public constructor(private readonly options: LinkSafetyCheckerOptions) {
     this.provider = options.provider;
     this.now = options.now ?? Date.now;
+    this.localSnapshot = options.provider === "local-phishing" && options.localSnapshotPath
+      ? new LocalPhishingSnapshot(options.localSnapshotPath, this.now) : undefined;
     this.cache = options.cache ?? memoryLinkSafetyCache(50_000, this.now);
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.timeoutMs = options.timeoutMs ?? 2_500;
@@ -467,6 +548,8 @@ export class LinkSafetyChecker {
   }
 
   public async check(url: string): Promise<LinkVerdict> {
+    if (this.provider === "local-phishing") return this.localSnapshot
+      ? this.localSnapshot.check(url) : { verdict: "unknown", threats: [], reason: "snapshot-unavailable" };
     const canonical = canonicalizeUrl(url);
     if (!canonical) return { verdict: "unknown", threats: [], reason: "not-http" };
     if (!this.options.apiKey) return { verdict: "unknown", threats: [], reason: "no-key" };
@@ -647,7 +730,14 @@ export function linkSafetyFromEnv(
   env: Record<string, string | undefined>,
   options: Omit<LinkSafetyCheckerOptions, "provider" | "apiKey"> = {},
 ): LinkSafetyChecker | null {
-  const provider: LinkSafetyProvider = env["LINK_SAFETY_PROVIDER"]?.trim() === "web-risk" ? "web-risk" : "safe-browsing";
+  if (env["LINK_SAFETY"]?.trim() === "false") return null;
+  const selected = env["LINK_SAFETY_PROVIDER"]?.trim();
+  if (selected === "local-phishing") {
+    return new LinkSafetyChecker({ ...options, provider: selected, apiKey: "",
+      localSnapshotPath: env["LINK_SAFETY_SNAPSHOT_PATH"]?.trim() });
+  }
+  if (selected && selected !== "safe-browsing" && selected !== "web-risk") return null;
+  const provider: LinkSafetyProvider = selected === "web-risk" ? "web-risk" : "safe-browsing";
   const apiKey =
     (provider === "web-risk" ? env["WEB_RISK_API_KEY"]?.trim() : "") ||
     env["SAFE_BROWSING_API_KEY"]?.trim() ||
