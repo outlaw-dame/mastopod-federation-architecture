@@ -100,3 +100,19 @@ to Google. URLhaus commercial usage requires separate terms review.
 Do not enable until a bounded feed updater, independent accuracy checks,
 and downstream provider-specific attribution are qualified. No private
 URL content is sent to a threat-intelligence service.
+
+The offline compiler is available from the fedify-sidecar directory:
+```sh
+node --import tsx scripts/build-local-phishing-snapshot.ts \
+  /trusted/active-urls.txt /trusted/phishing-snapshot.json \
+  "$VERIFIED_SHA256" "$UPSTREAM_PUBLICATION_ISO_UTC"
+```
+The checksum must come from independently authenticated source metadata,
+not be calculated from an unverified download and treated as authenticity.
+Publication must use canonical ISO UTC including milliseconds. The compiler
+rejects an expired publication, unsupported URLs, an empty list, oversized
+inputs, and capacity overflow without replacing the previous snapshot.
+It never downloads URLs or prints entries. Run as a dedicated trusted
+updater with the snapshot mounted read-only for the application processes.
+The current 100,000-entry bound requires a fresh active subset that fits;
+historical full lists are not supported or silently truncated.
