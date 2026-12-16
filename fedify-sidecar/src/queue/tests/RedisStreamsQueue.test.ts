@@ -116,6 +116,43 @@ describe("RedisStreamsQueue", () => {
     }
   });
 
+  it.each(["inbound", "outbound", "outboxIntent", "originReconciliation"] as const)("reports the actual %s blocking reader and fences late poll settlement", async lane => {
+    let entered!: () => void;
+    let release!: () => void;
+    const reading = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const clients = Array.from({ length: 5 }, () => makeClient());
+    const index = ["inbound", "outbound", "outboxIntent", "originReconciliation"].indexOf(lane) + 1;
+    clients[index]!.xReadGroup.mockImplementation(async () => {
+      entered();
+      await gate;
+      return [];
+    });
+    fakeClients.push(...clients);
+    const queue = new RedisStreamsQueue();
+    await queue.connect();
+    const consume = {
+      inbound: () => queue.consumeInbound(), outbound: () => queue.consumeOutbound(),
+      outboxIntent: () => queue.consumeOutboxIntents(), originReconciliation: () => queue.consumeOriginReconciliation(),
+    }[lane]();
+    const iterator = consume[Symbol.asyncIterator]();
+    const next = iterator.next();
+    try {
+      await reading;
+      expect(queue.getConsumerProgress()[lane]).toMatchObject({ phase: "polling", operation: "read", stalledPoll: false });
+      await queue.disconnect();
+      expect(queue.getConsumerProgress()[lane].phase).toBe("stopped");
+      release();
+      expect((await next).done).toBe(true);
+      expect(queue.getConsumerProgress()[lane]).toMatchObject({ phase: "stopped", lastSuccessfulPollAgeMs: null });
+    } finally {
+      release();
+      await queue.disconnect();
+      await next;
+      await iterator.return?.();
+    }
+  });
+
   it("issues all eight queue gauges together and preserves their individual values", async () => {
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });

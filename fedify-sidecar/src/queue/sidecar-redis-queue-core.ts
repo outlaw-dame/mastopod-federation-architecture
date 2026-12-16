@@ -20,6 +20,7 @@
 
 import { createClient, RedisClientType } from "redis";
 import { logger } from "../utils/logger.js";
+import { ConsumerPollProgress, renderConsumerPollProgressMetrics, type QueueConsumerLane } from "./consumer-poll-progress.js";
 import type { OutboundDeliveryMeta } from "../core-domain/contracts/SigningContracts.js";
 import {
   RedisStreamPayloadCodec,
@@ -39,7 +40,7 @@ import {
 // Configuration
 // ============================================================================
 
-export type QueueConsumerLane = "inbound" | "outbound" | "outboxIntent" | "originReconciliation";
+export type { QueueConsumerLane } from "./consumer-poll-progress.js";
 
 export interface QueueConfig {
   /** Blocking readers needed by this process. Omit to retain all four.
@@ -193,6 +194,7 @@ export class RedisStreamsQueue {
   private outboundConsumerRedis: RedisClientType;
   private outboxIntentConsumerRedis: RedisClientType;
   private originReconcileConsumerRedis: RedisClientType;
+  private readonly pollProgress: ConsumerPollProgress;
   private readonly consumerLanes: Readonly<Record<QueueConsumerLane, boolean>>;
   private readonly inboundStreamKey: string;
   private readonly outboundStreamKey: string;
@@ -245,6 +247,7 @@ export class RedisStreamsQueue {
     // Container replicas can share a PID and start in the same millisecond.
     this.consumerId = config.consumerId ?? `worker-${process.pid}-${crypto.randomUUID()}`;
     this.blockTimeoutMs = config.blockTimeoutMs ?? 5000;
+    this.pollProgress = new ConsumerPollProgress(this.consumerLanes, this.blockTimeoutMs);
     this.claimIdleTimeMs = config.claimIdleTimeMs ?? 60000;
     this.maxStreamLength = config.maxStreamLength ?? 100000;
     this.readBatchCount = normalizeQueueBatchCount(config.readBatchCount, process.env["QUEUE_READ_BATCH_COUNT"], 10);
@@ -282,6 +285,22 @@ export class RedisStreamsQueue {
     if (this.consumerLanes.outboxIntent) clients.push(this.outboxIntentConsumerRedis);
     if (this.consumerLanes.originReconciliation) clients.push(this.originReconcileConsumerRedis);
     return clients;
+  }
+
+  markConsumerLaunching(lane: QueueConsumerLane): void {
+    this.pollProgress.markLaunching(lane);
+  }
+
+  markConsumerStopped(lane: QueueConsumerLane): void {
+    this.pollProgress.markStopped(lane);
+  }
+
+  getConsumerProgress() {
+    return this.pollProgress.snapshot();
+  }
+
+  renderConsumerProgressMetrics(): string[] {
+    return renderConsumerPollProgressMetrics(this.getConsumerProgress());
   }
 
   private assertConsumerEnabled(lane: QueueConsumerLane): void {
@@ -333,6 +352,7 @@ export class RedisStreamsQueue {
 
     await this.reclaimAcknowledgedHistory();
     this.isConnected = true;
+    this.pollProgress.reset("not-started");
     this.historySweepTimer = setInterval(() => {
       void this.reclaimAcknowledgedHistory();
     }, HISTORY_SWEEP_INTERVAL_MS);
@@ -361,6 +381,7 @@ export class RedisStreamsQueue {
     // iterators suspended at a yield when the queue is subsequently reopened.
     this.isConnected = false;
     this.consumerEpoch += 1;
+    this.pollProgress.reset("stopped");
     const results = await Promise.allSettled(this.queueClients().map(async client => {
       try {
         await client.quit();
@@ -413,14 +434,14 @@ export class RedisStreamsQueue {
     while (this.consumerActive(epoch)) {
       try {
         // Read pending messages first (crash recovery)
-        const pending = await (this.inboundConsumerRedis as any).xAutoClaim(
+        const pending = await this.pollProgress.observe<{ messages?: unknown } | null>("inbound", "claim", () => (this.inboundConsumerRedis as any).xAutoClaim(
           this.inboundStreamKey,
           this.consumerGroup,
           this.consumerId,
           this.claimIdleTimeMs,
           claimCursor,
           { COUNT: this.claimBatchCount }
-        );
+        ));
         // XAUTOCLAIM returns a SCAN-like continuation. Reusing 0-0 on
         // every poll repeatedly scans the same PEL prefix at scale.
         if (!this.consumerActive(epoch)) return;
@@ -435,12 +456,12 @@ export class RedisStreamsQueue {
 
         // Read new messages
         if (!this.consumerActive(epoch)) return;
-        const messages = await (this.inboundConsumerRedis as any).xReadGroup(
+        const messages = await this.pollProgress.observe<unknown[] | null>("inbound", "read", () => (this.inboundConsumerRedis as any).xReadGroup(
           this.consumerGroup,
           this.consumerId,
           { key: this.inboundStreamKey, id: ">" },
           { COUNT: this.readBatchCount, BLOCK: this.blockTimeoutMs }
-        );
+        ));
 
         if (!this.consumerActive(epoch)) return;
         if (!messages || messages.length === 0) {
@@ -557,14 +578,14 @@ export class RedisStreamsQueue {
     while (this.consumerActive(epoch)) {
       try {
         // Read pending messages first (crash recovery)
-        const pending = await (this.outboundConsumerRedis as any).xAutoClaim(
+        const pending = await this.pollProgress.observe<{ messages?: unknown } | null>("outbound", "claim", () => (this.outboundConsumerRedis as any).xAutoClaim(
           this.outboundStreamKey,
           this.consumerGroup,
           this.consumerId,
           this.claimIdleTimeMs,
           claimCursor,
           { COUNT: this.claimBatchCount }
-        );
+        ));
         // XAUTOCLAIM returns a SCAN-like continuation. Reusing 0-0 on
         // every poll repeatedly scans the same PEL prefix at scale.
         if (!this.consumerActive(epoch)) return;
@@ -583,12 +604,12 @@ export class RedisStreamsQueue {
 
         // Read new messages
         if (!this.consumerActive(epoch)) return;
-        const messages = await (this.outboundConsumerRedis as any).xReadGroup(
+        const messages = await this.pollProgress.observe<unknown[] | null>("outbound", "read", () => (this.outboundConsumerRedis as any).xReadGroup(
           this.consumerGroup,
           this.consumerId,
           { key: this.outboundStreamKey, id: ">" },
           { COUNT: this.readBatchCount, BLOCK: this.blockTimeoutMs }
-        );
+        ));
 
         if (!this.consumerActive(epoch)) return;
         if (!messages || messages.length === 0) {
@@ -651,14 +672,14 @@ export class RedisStreamsQueue {
     let claimCursor = "0-0";
     while (this.consumerActive(epoch)) {
       try {
-        const pending = await (this.outboxIntentConsumerRedis as any).xAutoClaim(
+        const pending = await this.pollProgress.observe<{ messages?: unknown } | null>("outboxIntent", "claim", () => (this.outboxIntentConsumerRedis as any).xAutoClaim(
           this.outboxIntentStreamKey,
           this.consumerGroup,
           this.consumerId,
           this.claimIdleTimeMs,
           claimCursor,
           { COUNT: this.claimBatchCount },
-        );
+        ));
         // XAUTOCLAIM returns a SCAN-like continuation. Reusing 0-0 on
         // every poll repeatedly scans the same PEL prefix at scale.
         if (!this.consumerActive(epoch)) return;
@@ -676,12 +697,12 @@ export class RedisStreamsQueue {
         }
 
         if (!this.consumerActive(epoch)) return;
-        const messages = await (this.outboxIntentConsumerRedis as any).xReadGroup(
+        const messages = await this.pollProgress.observe<unknown[] | null>("outboxIntent", "read", () => (this.outboxIntentConsumerRedis as any).xReadGroup(
           this.consumerGroup,
           this.consumerId,
           { key: this.outboxIntentStreamKey, id: ">" },
           { COUNT: this.readBatchCount, BLOCK: this.blockTimeoutMs },
-        );
+        ));
 
         if (!this.consumerActive(epoch)) return;
         if (!messages || messages.length === 0) {
@@ -743,14 +764,14 @@ export class RedisStreamsQueue {
     let claimCursor = "0-0";
     while (this.consumerActive(epoch)) {
       try {
-        const pending = await (this.originReconcileConsumerRedis as any).xAutoClaim(
+        const pending = await this.pollProgress.observe<{ messages?: unknown } | null>("originReconciliation", "claim", () => (this.originReconcileConsumerRedis as any).xAutoClaim(
           this.originReconcileStreamKey,
           this.consumerGroup,
           this.consumerId,
           this.claimIdleTimeMs,
           claimCursor,
           { COUNT: this.claimBatchCount },
-        );
+        ));
         // XAUTOCLAIM returns a SCAN-like continuation. Reusing 0-0 on
         // every poll repeatedly scans the same PEL prefix at scale.
         if (!this.consumerActive(epoch)) return;
@@ -764,12 +785,12 @@ export class RedisStreamsQueue {
         }
 
         if (!this.consumerActive(epoch)) return;
-        const messages = await (this.originReconcileConsumerRedis as any).xReadGroup(
+        const messages = await this.pollProgress.observe<unknown[] | null>("originReconciliation", "read", () => (this.originReconcileConsumerRedis as any).xReadGroup(
           this.consumerGroup,
           this.consumerId,
           { key: this.originReconcileStreamKey, id: ">" },
           { COUNT: this.readBatchCount, BLOCK: this.blockTimeoutMs },
-        );
+        ));
 
         if (!this.consumerActive(epoch)) return;
         if (!messages || messages.length === 0) {
