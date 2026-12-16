@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, resolve, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { SafeBrowsingAdapter } from '../src/adapters/safeBrowsingAdapter.ts';
-import { LinkSafetyChecker, sha256 } from '../src/adapters/linkSafety.ts';
+import { LinkSafetyChecker, sha256, localPhishingUrlHash } from '../src/adapters/linkSafety.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -61,4 +63,17 @@ test('the link checker is the same file as the federation sidecar uses', () => {
   const ours = readFileSync(resolve(here, '../src/adapters/linkSafety.ts'), 'utf8');
   const theirs = readFileSync(resolve(here, '../../fedify-sidecar/src/safety/linkSafety.ts'), 'utf8');
   assert.equal(ours, theirs, 'copy fedify-sidecar/src/safety/linkSafety.ts over media-pipeline-sidecar/src/adapters/linkSafety.ts');
+});
+
+test('offline reputation emits distinct review evidence, with no clean claim for a miss', async () => {
+  const dir=await mkdtemp(join(tmpdir(),'reputation-adapter-'));
+  try {
+    const path=join(dir,'snapshot.json'), now=Date.now(), url='https://listed.fixture.invalid/';
+    await writeFile(path,JSON.stringify({version:1,source:'Phishing.Database',createdAt:now,expiresAt:now+60000,hashes:[localPhishingUrlHash(url)]}));
+    const adapter=new SafeBrowsingAdapter(new LinkSafetyChecker({provider:'local-phishing',apiKey:'',localSnapshotPath:path,now:()=>now,
+      fetchImpl:(async()=>{throw Error('Unexpected network request');}) as typeof fetch}));
+    assert.deepEqual(await adapter.execute({url}),{source:'local-phishing-review-v1',labels:['review-phishing-source'],
+      raw:{provider:'local-phishing',verdict:'unsafe',threats:['SOCIAL_ENGINEERING']}});
+    assert.equal(await adapter.execute({url:'https://other.fixture.invalid/'}),null);
+  } finally { await rm(dir,{recursive:true,force:true}); }
 });

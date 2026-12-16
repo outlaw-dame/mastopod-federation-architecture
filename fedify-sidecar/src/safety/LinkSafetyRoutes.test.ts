@@ -40,6 +40,16 @@ describe("POST /internal/link-safety/check", () => {
     });
   });
 
+  it("attributes local reputation separately and preserves unknown", async () => {
+    const server = app(new LinkSafetyChecker({ provider: "local-phishing", apiKey: "" }));
+    try {
+      const response = await ask(server, { urls: ["https://listed.example/"] });
+      expect(response.json()).toEqual({ provider: "local-phishing",
+        results: [{ url: "https://listed.example/", verdict: "unknown", threats: [], reason: "snapshot-unavailable" }],
+        advisory: { text: "Advisory based on Phishing.Database", url: "https://github.com/Phishing-Database/Phishing.Database" } });
+    } finally { await server.close(); }
+  });
+
   it("without a key every link is unknown, never safe", async () => {
     const response = await ask(app(null), { urls: ["https://evil.example/login"] });
     expect(response.json().results).toEqual([{ url: "https://evil.example/login", verdict: "unknown", threats: [], reason: "no-key" }]);

@@ -14,6 +14,7 @@ const SAFETY_SOURCES = new Set([
   'pdq-hash',
   'local-visual-review-v1',
   'local-pdq-candidate-v1',
+  'local-phishing-review-v1',
 ] as const);
 
 const MAX_SIGNAL_COUNT = 8;
@@ -21,7 +22,7 @@ const MAX_LABEL_COUNT = 16;
 const MAX_LABEL_LENGTH = 64;
 
 export interface SafetySignal {
-  source: 'google-vision' | 'google-video' | 'safe-browsing' | 'cloudflare-csam' | 'pdq-hash' | 'local-visual-review-v1' | 'local-pdq-candidate-v1';
+  source: 'google-vision' | 'google-video' | 'safe-browsing' | 'cloudflare-csam' | 'pdq-hash' | 'local-visual-review-v1' | 'local-pdq-candidate-v1' | 'local-phishing-review-v1';
   labels: string[];
   confidence?: number;
   raw?: unknown;
