@@ -8,6 +8,7 @@ on:
     paths:
       - '.github/workflows/ap-zero-target-stream1-proof.yml'
       - 'fedify-sidecar/scripts/proof-zero-target-stream1.ts'
+      - 'fedify-sidecar/src/index.ts'
       - 'fedify-sidecar/src/delivery/**'
       - 'fedify-sidecar/src/queue/**'
       - 'fedify-sidecar/src/streams/**'
@@ -17,6 +18,7 @@ on:
     paths:
       - '.github/workflows/ap-zero-target-stream1-proof.yml'
       - 'fedify-sidecar/scripts/proof-zero-target-stream1.ts'
+      - 'fedify-sidecar/src/index.ts'
       - 'fedify-sidecar/src/delivery/**'
       - 'fedify-sidecar/src/queue/**'
       - 'fedify-sidecar/src/streams/**'
@@ -33,6 +35,10 @@ jobs:
     name: real Redis to RedPanda zero-target observation
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        topology: [combined, split]
 
     steps:
       - name: Checkout repository
@@ -112,60 +118,84 @@ jobs:
 
       - name: Start sidecar observation path
         working-directory: fedify-sidecar
+        env:
+          TOPOLOGY: ${{ matrix.topology }}
         run: |
           set -euo pipefail
-          NODE_ENV=development \
-          PORT=8080 \
-          HOST=127.0.0.1 \
-          DOMAIN=local.example \
-          SIDECAR_STARTUP_MODE=blocking \
-          REDIS_URL=redis://127.0.0.1:6379 \
-          APDM_COMPLETION_MARKER_V2_CUTOVER=fresh \
-          REDPANDA_BROKERS=127.0.0.1:19092 \
-          REDPANDA_ENFORCE_TOPIC_GOVERNANCE=false \
-          STREAM1_TOPIC=ap.stream1.local-public.v1 \
-          STREAM2_TOPIC=ap.stream2.remote-public.v1 \
-          FIREHOSE_TOPIC=ap.firehose.v1 \
-          TOMBSTONE_TOPIC=ap.tombstones.v1 \
-          SIDECAR_TOKEN="$SIDECAR_TOKEN" \
-          ENABLE_OUTBOUND_WORKER=false \
-          ENABLE_OUTBOX_INTENT_WORKER=true \
-          ENABLE_INBOUND_WORKER=false \
-          ENABLE_ORIGIN_RECONCILIATION=false \
-          ENABLE_FEDIFY_RUNTIME_INTEGRATION=false \
-          ENABLE_OPENSEARCH_INDEXER=false \
-          ENABLE_XRPC_SERVER=false \
-          ENABLE_MEDIA_ASSET_SYNC=false \
-          ENABLE_ACCOUNT_PROVISIONING=false \
-          ENABLE_ENTRYWAY=false \
-          ENABLE_FOLLOWERS_SYNC=false \
-          ENABLE_MRF_ADMIN_API=false \
-          ENABLE_MODERATION_BRIDGE_API=false \
-          ENABLE_CANONICAL_EVENT_LOG=false \
-          ENABLE_CANONICAL_NOTIFICATIONS=false \
-          ENABLE_AT_JETSTREAM=false \
-          ENABLE_AT_EXTERNAL_FIREHOSE=false \
-          OUTBOUND_STREAM_KEY=ap:queue:outbound:v1 \
-          OUTBOX_INTENT_STREAM_KEY=ap:queue:outbox-intent:v1 \
-            npm run server:dev > ../measurements/ap-zero-target-stream1/sidecar.log 2>&1 &
-          echo "$!" > ../measurements/ap-zero-target-stream1/sidecar.pid
-          pid="$(cat ../measurements/ap-zero-target-stream1/sidecar.pid)"
-          ready=false
-          for attempt in $(seq 1 120); do
-            if curl -fsS --max-time 2 http://127.0.0.1:8080/health >/dev/null; then
-              ready=true
-              break
+          start_sidecar() (
+            role="$1"
+            port="$2"
+            local_worker="$3"
+            admission="$4"
+            if [[ "$admission" == inherit ]]; then
+              unset ENABLE_OUTBOX_WEBHOOK_ADMISSION
+            else
+              export ENABLE_OUTBOX_WEBHOOK_ADMISSION="$admission"
             fi
-            if ! kill -0 "${pid}" 2>/dev/null; then
-              cat ../measurements/ap-zero-target-stream1/sidecar.log
-              exit 1
-            fi
-            sleep 1
-          done
-          if [[ "${ready}" != true ]]; then
-            cat ../measurements/ap-zero-target-stream1/sidecar.log
-            exit 1
+            NODE_ENV=development \
+            PORT="$port" \
+            HOST=127.0.0.1 \
+            DOMAIN=local.example \
+            SIDECAR_STARTUP_MODE=blocking \
+            REDIS_URL=redis://127.0.0.1:6379 \
+            APDM_COMPLETION_MARKER_V2_CUTOVER=fresh \
+            REDPANDA_BROKERS=127.0.0.1:19092 \
+            REDPANDA_ENFORCE_TOPIC_GOVERNANCE=false \
+            STREAM1_TOPIC=ap.stream1.local-public.v1 \
+            STREAM2_TOPIC=ap.stream2.remote-public.v1 \
+            FIREHOSE_TOPIC=ap.firehose.v1 \
+            TOMBSTONE_TOPIC=ap.tombstones.v1 \
+            SIDECAR_TOKEN="$SIDECAR_TOKEN" \
+            ENABLE_OUTBOUND_WORKER=false \
+            ENABLE_OUTBOX_INTENT_WORKER="$local_worker" \
+            ENABLE_INBOUND_WORKER=false \
+            ENABLE_ORIGIN_RECONCILIATION=false \
+            ENABLE_FEDIFY_RUNTIME_INTEGRATION=false \
+            ENABLE_OPENSEARCH_INDEXER=false \
+            ENABLE_XRPC_SERVER=false \
+            ENABLE_MEDIA_ASSET_SYNC=false \
+            ENABLE_ACCOUNT_PROVISIONING=false \
+            ENABLE_ENTRYWAY=false \
+            ENABLE_FOLLOWERS_SYNC=false \
+            ENABLE_MRF_ADMIN_API=false \
+            ENABLE_MODERATION_BRIDGE_API=false \
+            ENABLE_CANONICAL_EVENT_LOG=false \
+            ENABLE_CANONICAL_NOTIFICATIONS=false \
+            ENABLE_AT_JETSTREAM=false \
+            ENABLE_AT_EXTERNAL_FIREHOSE=false \
+            OUTBOUND_STREAM_KEY=ap:queue:outbound:v1 \
+            OUTBOX_INTENT_STREAM_KEY=ap:queue:outbox-intent:v1 \
+              exec node --import tsx src/index.ts
+          )
+          wait_ready() {
+            local role="$1" port="$2" pid="$3"
+            for attempt in $(seq 1 120); do
+              if curl -fsS --max-time 2 "http://127.0.0.1:$port/ready" >/dev/null; then
+                return 0
+              fi
+              if ! kill -0 "$pid" 2>/dev/null; then
+                cat "../measurements/ap-zero-target-stream1/$role.log"
+                return 1
+              fi
+              sleep 1
+            done
+            cat "../measurements/ap-zero-target-stream1/$role.log"
+            return 1
+          }
+
+          if [[ "$TOPOLOGY" == split ]]; then
+            start_sidecar worker 8081 true false > ../measurements/ap-zero-target-stream1/worker.log 2>&1 &
+            worker_pid=$!
+            echo "$worker_pid" > ../measurements/ap-zero-target-stream1/worker.pid
+            wait_ready worker 8081 "$worker_pid"
+            start_sidecar sidecar 8080 false true > ../measurements/ap-zero-target-stream1/sidecar.log 2>&1 &
+            echo "ZERO_TARGET_WORKER_URL=http://127.0.0.1:8081" >> "$GITHUB_ENV"
+          else
+            start_sidecar sidecar 8080 true inherit > ../measurements/ap-zero-target-stream1/sidecar.log 2>&1 &
           fi
+          pid=$!
+          echo "$pid" > ../measurements/ap-zero-target-stream1/sidecar.pid
+          wait_ready sidecar 8080 "$pid"
 
       - name: Prove zero-target durable observation
         working-directory: fedify-sidecar
@@ -182,17 +212,34 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ap-zero-target-stream1-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ap-zero-target-stream1-proof-${{ matrix.topology }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             measurements/ap-zero-target-stream1/proof.json
             measurements/ap-zero-target-stream1/sidecar.log
+            measurements/ap-zero-target-stream1/worker.log
           if-no-files-found: warn
           retention-days: 14
 
       - name: Stop fixture
         if: always()
         run: |
-          if [[ -f measurements/ap-zero-target-stream1/sidecar.pid ]]; then
-            kill "$(cat measurements/ap-zero-target-stream1/sidecar.pid)" >/dev/null 2>&1 || true
-          fi
+          for role in sidecar worker; do
+            file="measurements/ap-zero-target-stream1/$role.pid"
+            if [[ -f "$file" ]]; then
+              kill "$(cat "$file")" >/dev/null 2>&1 || true
+            fi
+          done
+          for attempt in $(seq 1 15); do
+            remaining=false
+            for role in sidecar worker; do
+              file="measurements/ap-zero-target-stream1/$role.pid"
+              if [[ -f "$file" ]] && kill -0 "$(cat "$file")" 2>/dev/null; then remaining=true; fi
+            done
+            [[ "$remaining" == false ]] && break
+            sleep 1
+          done
+          for role in sidecar worker; do
+            file="measurements/ap-zero-target-stream1/$role.pid"
+            if [[ -f "$file" ]]; then kill -KILL "$(cat "$file")" >/dev/null 2>&1 || true; fi
+          done
           docker rm -f ap-zero-target-redis ap-zero-target-redpanda >/dev/null 2>&1 || true

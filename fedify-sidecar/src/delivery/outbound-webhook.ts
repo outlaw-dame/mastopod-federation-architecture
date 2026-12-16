@@ -449,3 +449,19 @@ function parseNonNegativeIntEnv(name: string, fallback: number): number {
   if (!Number.isFinite(parsed) || parsed < 0) return fallback;
   return parsed;
 }
+
+/**
+ * Separate authenticated webhook admission from the local outbox consumer.
+ * Preserve the legacy worker-coupled behavior unless an operator explicitly
+ * configures this capability. A remote worker must use the same durable queue.
+ * This option does not establish remote worker liveness or enable other routes.
+ */
+export function resolveOutboxWebhookAdmission(
+  localOutboxWorker: boolean,
+  explicit: string | undefined,
+): boolean {
+  if (explicit === undefined) return localOutboxWorker;
+  if (explicit === "true") return true;
+  if (explicit === "false") return false;
+  throw new Error("ENABLE_OUTBOX_WEBHOOK_ADMISSION must be true or false");
+}
