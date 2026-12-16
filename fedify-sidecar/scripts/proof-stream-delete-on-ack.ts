@@ -342,6 +342,144 @@ try {
       scope: "same-process real Redis queue clients, pre-admitted fixture; not hosted service or HTTP capacity",
     };
 
+    // Refill and drain concurrently, rather than measuring only a
+    // pre-admitted backlog. This is a finite CI fixture, not a load generator
+    // for a hosted broker or a production throughput benchmark.
+    async function qualifyConcurrentRefill() {
+      const stem = key("concurrent-refill");
+      const capacity = 12, totalPerLane = 96, replicas = 3;
+      const config = {
+        ...queueConfig,
+        inboundStreamKey: stem + ":in", outboundStreamKey: stem + ":out",
+        outboxIntentStreamKey: stem + ":intent", originReconcileStreamKey: stem + ":origin",
+        inboundDlqStreamKey: stem + ":dlq-in", outboundDlqStreamKey: stem + ":dlq-out",
+        outboxIntentDlqStreamKey: stem + ":dlq-intent", originReconcileDlqStreamKey: stem + ":dlq-origin",
+        consumerGroup: stem + ":group", maxStreamLength: capacity,
+      };
+      keys.push(...Object.entries(config).filter(([k]) => k.endsWith("StreamKey")).map(([, v]) => String(v)));
+      const producers = Array.from({ length: 2 }, (_, i) => new RedisStreamsQueue({
+        ...config, consumerId: stem + ":producer:" + i,
+        consumerLanes: { inbound: false, outbound: false, outboxIntent: false, originReconciliation: false },
+      }));
+      const workers = Array.from({ length: replicas }, (_, i) => new RedisStreamsQueue({
+        ...config, consumerId: stem + ":worker:" + i,
+        consumerLanes: { inbound: true, outbound: true, outboxIntent: false, originReconciliation: false },
+      }));
+      const all = [...producers, ...workers];
+      const inbound = Array.from({ length: totalPerLane }, (_, i) => ({ ...envelope(i), verification: undefined }));
+      const outbound = Array.from({ length: totalPerLane }, (_, i) =>
+        ({ ...outboundJob(i), deferCount: 0, lastError: undefined, meta: undefined }));
+      const expectedInbound = new Map(inbound.map(item => [item.envelopeId, item]));
+      const expectedOutbound = new Map(outbound.map(item => [item.jobId, item]));
+      const seenInbound = new Set<string>(), seenOutbound = new Set<string>();
+      const admitted = { inbound: 0, outbound: 0 };
+      const refusals = { inbound: 0, outbound: 0 };
+      const maxObserved = { inbound: 0, outbound: 0 };
+      const streams = { inbound: config.inboundStreamKey, outbound: config.outboundStreamKey };
+      const budget = totalPerLane / replicas;
+      const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+      let tasks: Promise<void>[] = [], deadline: ReturnType<typeof setTimeout> | undefined;
+      let stopping = false;
+      async function sample(lane: "inbound" | "outbound") {
+        const length = await admin.xLen(streams[lane]);
+        maxObserved[lane] = Math.max(maxObserved[lane], length);
+        assert(length <= capacity, "concurrent refill exceeded configured capacity");
+      }
+      async function admit(lane: "inbound" | "outbound", producer: RedisStreamsQueue, i: number) {
+        while (!stopping) {
+          try {
+            if (lane === "inbound") await producer.enqueueInbound(inbound[i]!);
+            else await producer.enqueueOutbound(outbound[i]!);
+            admitted[lane] += 1;
+            await sample(lane);
+            return;
+          } catch (error) {
+            // Retry only explicit capacity refusals. An uncertain transport
+            // outcome fails the fixture instead of blindly duplicating work.
+            if (!isRedisStreamCapacityError(error)) throw error;
+            refusals[lane] += 1;
+            await sleep(5);
+          }
+        }
+      }
+      try {
+        await Promise.all(all.map(client => client.connect()));
+        for (let i = 0; i < capacity; i++) {
+          await admit("inbound", producers[0]!, i);
+          await admit("outbound", producers[1]!, i);
+        }
+        assert(await admin.xLen(streams.inbound) === capacity && await admin.xLen(streams.outbound) === capacity,
+          "precondition: both lanes should be full");
+        // Deterministic refusal before concurrent readers start, leaving
+        // the next intended ID eligible for admission during refill.
+        await expectCapacity(() => producers[0]!.enqueueInbound(inbound[capacity]!), "refill inbound capacity");
+        await expectCapacity(() => producers[1]!.enqueueOutbound(outbound[capacity]!), "refill outbound capacity");
+        const start = performance.now();
+        tasks = [
+          ...producers.flatMap((producer, index) => (["inbound", "outbound"] as const).map(async lane => {
+            for (let i = capacity + index; i < totalPerLane && !stopping; i += producers.length) {
+              await admit(lane, producer, i);
+            }
+          })),
+          ...workers.flatMap(worker => [
+            (async () => {
+              const iterator = worker.consumeInbound()[Symbol.asyncIterator]();
+              try {
+                for (let i = 0; i < budget && !stopping; i++) {
+                  const entry = await iterator.next();
+                  assert(!entry.done, "refill inbound worker stopped early");
+                  const item = entry.value.envelope;
+                  assert(!seenInbound.has(item.envelopeId) && isDeepStrictEqual(item, expectedInbound.get(item.envelopeId)),
+                    "refill inbound duplicate or payload mismatch");
+                  seenInbound.add(item.envelopeId);
+                  await sleep(10); // controlled fixture-only consumer service time
+                  await worker.ack("inbound", entry.value.messageId);
+                }
+              } finally { await iterator.return?.(); }
+            })(),
+            (async () => {
+              const iterator = worker.consumeOutbound()[Symbol.asyncIterator]();
+              try {
+                for (let i = 0; i < budget && !stopping; i++) {
+                  const entry = await iterator.next();
+                  assert(!entry.done, "refill outbound worker stopped early");
+                  const item = entry.value.job;
+                  assert(!seenOutbound.has(item.jobId) && isDeepStrictEqual(item, expectedOutbound.get(item.jobId)),
+                    "refill outbound duplicate or payload mismatch");
+                  seenOutbound.add(item.jobId);
+                  await sleep(10);
+                  await worker.ack("outbound", entry.value.messageId);
+                }
+              } finally { await iterator.return?.(); }
+            })(),
+          ]),
+        ];
+        await Promise.race([
+          Promise.all(tasks),
+          new Promise<never>((_, reject) => { deadline = setTimeout(() => reject(new Error("Concurrent refill deadline exceeded")), 15_000); }),
+        ]);
+        assert(admitted.inbound === totalPerLane && admitted.outbound === totalPerLane, "refill incomplete admission");
+        assert(seenInbound.size === totalPerLane && seenOutbound.size === totalPerLane, "refill incomplete consumption");
+        for (const stream of Object.values(streams)) {
+          assert(await admin.xLen(stream) === 0, "refill left stream entries");
+          assert(Number((await admin.xPending(stream, config.consumerGroup)).pending) === 0, "refill left pending entries");
+          assert((await admin.xInfoGroups(stream)).length === 1, "refill created competing consumer groups");
+        }
+        return {
+          capacityPerLane: capacity, totalPerLane, producerClients: producers.length, workerClients: replicas,
+          admitted, consumed: { inbound: seenInbound.size, outbound: seenOutbound.size },
+          initialCapacityRefusalPerLane: true, concurrentRefusals: refusals, maxObserved,
+          elapsedMs: performance.now() - start, fullPayloadVerified: true, zeroResidualReadyAndPending: true,
+          scope: "bounded concurrent refill/drain; same-process queue clients on disposable CI broker; artificial consumer service time; not hosted throughput",
+        };
+      } finally {
+        stopping = true;
+        if (deadline) clearTimeout(deadline);
+        await cleanupWithin("concurrent refill", [...all.map(client => client.disconnect()), ...tasks]);
+      }
+    }
+    evidence["concurrentRefill"] = await qualifyConcurrentRefill();
+
     // 10. A departed worker's unacknowledged entry must stay recoverable by
     // another consumer in the SAME group. A short fixture-only reclaim age is
     // not a change to the production reclaim policy.
