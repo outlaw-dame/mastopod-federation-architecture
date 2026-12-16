@@ -133,6 +133,9 @@ jobs:
         working-directory: fedify-sidecar
         env:
           NODE_ENV: production
+          # The matrix service is newly provisioned and disposable. Keep the
+          # production migration guard enabled instead of bypassing it.
+          APDM_COMPLETION_MARKER_V2_CUTOVER: fresh
           REDIS_URL: redis://127.0.0.1:6379
           DELAYED_ROLE_PROOF_OUTPUT: ../measurements/redis-stream-retention/delayed-role-${{ matrix.evidence }}.json
         run: npm exec -- tsx scripts/proof-delayed-promotion-role.ts
