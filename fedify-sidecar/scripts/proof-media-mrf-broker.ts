@@ -135,6 +135,16 @@ try {
     }, aborted.signal), { name: "AbortError" });
     assert.equal(await restarted.cursor(authority), 27);
 
+    const fence = await restarted.cursor(authority);
+    const page1 = await restarted.readPage(authority, 0, fence, 2);
+    assert.deepEqual(page1.map(row => row.seq), [7, 19]);
+    const page2 = await journal.readPage(authority, page1.at(-1)!.seq, fence, 2);
+    assert.deepEqual(page2.map(row => row.seq), [23, 27]);
+    assert.deepEqual(await journal.readPage(authority, fence, fence), []);
+    await assert.rejects(journal.readPage(authority, 0, fence, 9), /page/);
+    await assert.rejects(journal.readPage({ ...authority, endpoint: "https://changed.fixture.invalid" }, 0, fence), /authority/);
+    // A fence excludes later entries; sparse sequence gaps are not completeness.
+    assert.deepEqual((await journal.readPage(authority, 0, 19)).map(row => row.seq), [7, 19]);
     // Simulate a damaged checkpoint only in the unique, disposable fixture stream.
     const receiptKey = prefix + ":external-label-receipts:{" + createHash("sha256").update(did).digest("hex") + "}";
     const [, fields] = (await redis.xrevrange(receiptKey, "+", "-", "COUNT", 1))[0]!;
@@ -143,6 +153,8 @@ try {
     fields[3] = "0".repeat(64);
     await redis.xadd(receiptKey, "29-0", ...fields);
     await assert.rejects(restarted.cursor(authority), /Corrupt/);
+    await assert.rejects(restarted.readPage(authority, 27, 29), /cursor|Corrupt/);
+    console.log("EXTERNAL_LABEL_REPLAY_PAGE_PROOF=" + JSON.stringify({ ordered: [7, 19, 23, 27], fenced: true, changedAuthorityRejected: true, damagedBatchRejected: true }));
     console.log("EXTERNAL_LABEL_RECEIPT_PROOF=" + JSON.stringify({ atomicReceipt: true, reconnectCursor: 27, duplicate: true, conflict: true, stale: true, authorityChange: true }));
     const migrationPrefix = prefix + ":migration";
     const first = new RedisMRFAdminStore(redis, { prefix: migrationPrefix });
