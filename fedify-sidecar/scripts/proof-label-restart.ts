@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, createPublicKey, generateKeyPairSync } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
-import Redis from "ioredis";
+import { Redis } from "ioredis";
 import { ExternalLabelReceiptJournal } from "../src/admin/moderation/external-label-receipt-journal.js";
 import { createAtLabelEmitter } from "../src/admin/moderation/label-emitter.js";
 import { encodeVerifiedLabelFrame } from "../src/admin/moderation/label-stream-frame.js";
@@ -10,7 +10,7 @@ import { InMemoryModerationBridgeStore } from "../src/admin/moderation/store.mem
 // This proof uses only the disposable loopback store in the broker job.
 // Carry only the public key across processes, never the cursor or a signing key.
 const [phase, path] = process.argv.slice(2);
-assert(process.env.GITHUB_ACTIONS === "true" && path && (phase === "seed" || phase === "recover"));
+assert(process.env["GITHUB_ACTIONS"] === "true" && path && (phase === "seed" || phase === "recover"));
 const did = "did:plc:abcdefghijklmnopqrstuvwx";
 const identity = { did, keyId: did + "#atproto_label", endpoint: "https://fixture.invalid", publicKeyMultibase: "fixture" };
 const redis = new Redis("redis://127.0.0.1:6379/13", { maxRetriesPerRequest: 1, commandTimeout: 5000 });
