@@ -123,9 +123,13 @@ export class RedisStreamsQueue extends CoreRedisStreamsQueue {
   private readonly delayedPayloadKey: string;
   private delayedPromotionTimer: NodeJS.Timeout | null = null;
   private delayedPromotionRunning = false;
+  private readonly ownsDelayedPromotion: boolean;
 
   constructor(config: QueueConfig = {}) {
     super(config);
+    // Keep legacy callers promoting. Only explicitly role-scoped processes
+    // without the outbound reader omit automatic delayed promotion.
+    this.ownsDelayedPromotion = config.consumerLanes?.outbound !== false;
     this.redisUrl = config.redisUrl ?? process.env["REDIS_URL"] ?? "redis://localhost:6379";
     this.outboundStreamKeyForDelay = config.outboundStreamKey ?? "ap:queue:outbound:v1";
     this.consumerGroupForDelay = config.consumerGroup ?? "sidecar-workers";
@@ -162,8 +166,10 @@ export class RedisStreamsQueue extends CoreRedisStreamsQueue {
 
     try {
       if (!this.delayedRedis.isOpen) await this.delayedRedis.connect();
-      await this.promoteDueOutbound();
-      this.startDelayedPromotionTimer();
+      if (this.ownsDelayedPromotion) {
+        await this.promoteDueOutbound();
+        this.startDelayedPromotionTimer();
+      }
     } catch (error) {
       await this.disconnectClients().catch(() => undefined);
       throw error;

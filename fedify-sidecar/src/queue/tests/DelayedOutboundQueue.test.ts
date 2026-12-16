@@ -107,6 +107,46 @@ describe("durable delayed outbound queue", () => {
     vi.unstubAllEnvs();
   });
 
+  it("retains delayed admission without automatic promotion on an admission-only role", async () => {
+    vi.useFakeTimers();
+    const queue = new RedisStreamsQueue({
+      redisUrl: "redis://test",
+      consumerLanes: { inbound: false, outbound: false, outboxIntent: false, originReconciliation: false },
+    });
+    state.evalMock.mockResolvedValue(0);
+    await queue.connect();
+    try {
+      expect(state.client.connect).toHaveBeenCalledTimes(1);
+      expect(state.evalMock).not.toHaveBeenCalled();
+      await queue.enqueueOutbound(outboundJob(Date.now() + 60_000));
+      expect(state.evalMock).toHaveBeenCalledTimes(1);
+      expect(state.coreEnqueueBatch).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(state.evalMock).toHaveBeenCalledTimes(1);
+      await queue.disconnect();
+      await queue.connect();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(state.evalMock).toHaveBeenCalledTimes(1);
+    } finally { await queue.disconnect(); }
+  });
+
+  it("retains initial and periodic promotion for an outbound role", async () => {
+    vi.useFakeTimers();
+    const queue = new RedisStreamsQueue({
+      redisUrl: "redis://test",
+      consumerLanes: { inbound: false, outbound: true, outboxIntent: false, originReconciliation: false },
+    });
+    state.evalMock.mockResolvedValue(0);
+    await queue.connect();
+    try {
+      expect(state.evalMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(state.evalMock).toHaveBeenCalledTimes(5);
+    } finally { await queue.disconnect(); }
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(state.evalMock).toHaveBeenCalledTimes(5);
+  });
+
   it("writes future replacements directly to delayed storage before the ready Stream", async () => {
     const queue = new RedisStreamsQueue({ redisUrl: "redis://test" } as any);
     state.evalMock.mockResolvedValue(0);
