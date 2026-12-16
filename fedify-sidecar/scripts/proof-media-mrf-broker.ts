@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { ExternalLabelReceiptJournal } from "../src/admin/moderation/external-label-receipt-journal.js";
 import { encodeVerifiedLabelFrame } from "../src/admin/moderation/label-stream-frame.js";
 import { createAtLabelEmitter } from "../src/admin/moderation/label-emitter.js";
@@ -100,17 +100,50 @@ try {
     const restarted = new ExternalLabelReceiptJournal(otherRedis, prefix);
     const firstFrame = encodeVerifiedLabelFrame(7, label, authority);
     const nextFrame = encodeVerifiedLabelFrame(19, neg, authority);
-    assert.equal(await journal.cursor(did), 0);
+    assert.equal(await journal.cursor(authority), 0);
     assert.equal(await journal.append(0, firstFrame, authority), "appended");
-    assert.equal(await restarted.cursor(did), 7);
+    assert.equal(await restarted.cursor(authority), 7);
+    await assert.rejects(restarted.cursor({ ...authority, endpoint: "https://changed.fixture.invalid" }), /authority/);
     assert.equal(await restarted.append(0, firstFrame, authority), "duplicate");
     assert.equal(await restarted.append(7, encodeVerifiedLabelFrame(7, neg, authority), authority), "conflict");
     assert.equal(await restarted.append(0, nextFrame, authority), "stale");
     assert.equal(await restarted.append(7, nextFrame, { ...authority, endpoint: "https://changed.fixture.invalid" }), "authority-changed");
     const concurrent = await Promise.all([journal.append(7, nextFrame, authority), restarted.append(7, nextFrame, authority)]);
     assert.deepEqual(concurrent.sort(), ["appended", "duplicate"]);
-    assert.equal(await restarted.cursor(did), 19);
-    console.log("EXTERNAL_LABEL_RECEIPT_PROOF=" + JSON.stringify({ atomicReceipt: true, reconnectCursor: 19, duplicate: true, conflict: true, stale: true, authorityChange: true }));
+    assert.equal(await restarted.cursor(authority), 19);
+    const signal = new AbortController().signal;
+    const third = encodeVerifiedLabelFrame(23, label, authority);
+    await assert.rejects(restarted.receive(authority, async function* (cursor) {
+      assert.equal(cursor, 19);
+      yield nextFrame;
+      yield third;
+      throw Error("fixture disconnect");
+    }, signal), /fixture disconnect/);
+    assert.equal(await journal.receive(authority, async function* (cursor) {
+      assert.equal(cursor, 23);
+      yield encodeVerifiedLabelFrame(27, neg, authority);
+    }, signal), 27);
+    await assert.rejects(journal.receive(authority, async function* () {
+      yield encodeVerifiedLabelFrame(27, label, authority);
+      yield encodeVerifiedLabelFrame(28, label, authority);
+    }, signal), /conflict/);
+    assert.equal(await restarted.cursor(authority), 27);
+    const aborted = new AbortController();
+    await assert.rejects(journal.receive(authority, async function* () {
+      aborted.abort();
+      yield encodeVerifiedLabelFrame(28, label, authority);
+    }, aborted.signal), { name: "AbortError" });
+    assert.equal(await restarted.cursor(authority), 27);
+
+    // Simulate a damaged checkpoint only in the unique, disposable fixture stream.
+    const receiptKey = prefix + ":external-label-receipts:{" + createHash("sha256").update(did).digest("hex") + "}";
+    const [, fields] = (await redis.xrevrange(receiptKey, "+", "-", "COUNT", 1))[0]!;
+    await redis.xadd(receiptKey, "28-0", ...fields);
+    await assert.rejects(restarted.cursor(authority), /cursor/);
+    fields[3] = "0".repeat(64);
+    await redis.xadd(receiptKey, "29-0", ...fields);
+    await assert.rejects(restarted.cursor(authority), /Corrupt/);
+    console.log("EXTERNAL_LABEL_RECEIPT_PROOF=" + JSON.stringify({ atomicReceipt: true, reconnectCursor: 27, duplicate: true, conflict: true, stale: true, authorityChange: true }));
     const migrationPrefix = prefix + ":migration";
     const first = new RedisMRFAdminStore(redis, { prefix: migrationPrefix });
     const second = new RedisMRFAdminStore(otherRedis, { prefix: migrationPrefix });
@@ -130,6 +163,8 @@ try {
     assert.equal(await first.compareAndSetModuleConfig("keyword-filter", v1, v2), false);
     const edited = { ...v2, enabled: false, revision: 2, updatedBy: "fixture-operator" };
     await second.setModuleConfig("keyword-filter", edited);
+    await first.initializeModuleConfig("keyword-filter", v1);
+    assert.deepEqual(await second.getModuleConfig("keyword-filter"), edited);
     assert.equal(await first.compareAndSetModuleConfig("keyword-filter", v2, { ...v2, revision: 2 }), false);
     await ensureDefaultModuleConfigs(first, now, COMMUNITY_SEMANTIC_PROFILE);
     assert.deepEqual(await second.getModuleConfig("keyword-filter"), edited);

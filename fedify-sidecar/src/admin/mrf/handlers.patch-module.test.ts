@@ -30,6 +30,7 @@ function makeDeps(config: MRFModuleConfig): MRFAdminDeps {
     listModuleManifests: vi.fn().mockResolvedValue([manifest]),
     getModuleManifest: vi.fn().mockResolvedValue(manifest),
     getModuleConfig: vi.fn().mockResolvedValue(config),
+    initializeModuleConfig: vi.fn().mockResolvedValue(undefined),
     setModuleConfig: vi.fn().mockResolvedValue(undefined),
     getChainConfig: vi.fn(),
     setChainConfig: vi.fn(),

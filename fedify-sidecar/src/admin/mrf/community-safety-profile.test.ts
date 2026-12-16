@@ -53,6 +53,18 @@ describe("community moderation bootstrap", () => {
       expect(await store.getModuleConfig("keyword-filter")).toEqual(before);
     }
   });
+  it("preserves an operator edit between a missing read and first boot", async () => {
+    const store = new InMemoryMRFAdminStore(now);
+    const initialize = store.initializeModuleConfig.bind(store);
+    store.initializeModuleConfig = async (id, config) => {
+      if (id === "keyword-filter") {
+        await store.setModuleConfig(id, { ...config, enabled: false, revision: 2, updatedBy: "operator" });
+      }
+      await initialize(id, config);
+    };
+    await ensureDefaultModuleConfigs(store, now, COMMUNITY_SEMANTIC_PROFILE);
+    expect(await store.getModuleConfig("keyword-filter")).toMatchObject({ enabled: false, revision: 2, updatedBy: "operator" });
+  });
   it("does not overwrite a concurrent configuration change", async () => {
     const store = new InMemoryMRFAdminStore(now);
     await ensureDefaultModuleConfigs(store, now, COMMUNITY_SAFETY_PROFILE);

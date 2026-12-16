@@ -67,6 +67,10 @@ export class RedisMRFAdminStore implements MRFAdminStore {
     return safeParse<MRFModuleConfig>(raw);
   }
 
+  async initializeModuleConfig(moduleId: string, config: MRFModuleConfig): Promise<void> {
+    await this.withStoreRetry(() => this.redis.set(this.moduleConfigKey(moduleId), JSON.stringify(config), "NX"));
+  }
+
   async setModuleConfig(moduleId: string, config: MRFModuleConfig): Promise<void> {
     await this.withStoreRetry(() => this.redis.set(this.moduleConfigKey(moduleId), JSON.stringify(config)));
   }
