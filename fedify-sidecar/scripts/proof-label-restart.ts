@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createPublicKey, generateKeyPairSync } from "node:crypto";
+import { createHash, createPublicKey, generateKeyPairSync } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import Redis from "ioredis";
 import { ExternalLabelReceiptJournal } from "../src/admin/moderation/external-label-receipt-journal.js";
@@ -33,10 +33,22 @@ try {
     // #389 integrates the authority-bound cursor API. Refusal must leave
     // the verified checkpoint unchanged before crossing the process boundary.
     assert.equal(await journal.cursor(authority), 128);
+    for (let cursor = 0; cursor < 64; cursor += 8) {
+      assert.deepEqual(await journal.projectPage(authority, cursor, 64), { status: "advanced", cursor: cursor + 8 });
+    }
+    assert.equal(await journal.projectedCursor(authority), 64);
     await writeFile(path, publicKey.export({ type: "spki", format: "pem" }), { flag: "wx" });
   } else {
     const authority = { ...identity, key: createPublicKey(await readFile(path)) };
     assert.equal(await journal.cursor(authority), 128);
+    assert.equal(await journal.projectedCursor(authority), 64);
+    for (let cursor = 64; cursor < 128; cursor += 8) {
+      assert.deepEqual(await journal.projectPage(authority, cursor, 128), { status: "advanced", cursor: cursor + 8 });
+    }
+    assert.equal(await journal.projectedCursor(authority), 128);
+    const projectionKey = "proof:label-restart:external-label-projection:{" + createHash("sha256").update(did).digest("hex") + "}";
+    assert.equal(await redis.hlen(projectionKey), 258);
     console.log("LABEL_AOF_RECOVERY_OK cursor=128 capacityStop=true");
+    console.log("LABEL_PROJECTION_AOF_OK recovered=64 projected=128 references=128");
   }
 } finally { redis.disconnect(); }
