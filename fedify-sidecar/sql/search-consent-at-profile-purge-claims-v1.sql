@@ -6,7 +6,10 @@ SET LOCAL ROLE papel_search_consent_owner;
 CREATE TABLE papel_search_consent.at_purge_claim (
   did text COLLATE "C" PRIMARY KEY REFERENCES papel_search_consent.at_profile(did),
   claim_id uuid NOT NULL,
-  generation bigint NOT NULL CHECK (generation > 0)
+  generation bigint NOT NULL CHECK (generation > 0),
+  content_confirmed boolean NOT NULL DEFAULT false,
+  authors_confirmed boolean NOT NULL DEFAULT false,
+  CHECK (NOT authors_confirmed OR content_confirmed)
 );
 REVOKE ALL ON papel_search_consent.at_purge_claim FROM PUBLIC;
 
@@ -30,6 +33,47 @@ BEGIN
 END
 $$;
 
+-- Record only definitive completion from the existing trusted deletion
+-- adapter. A lost receipt is not proof; no replay of unknown deletion work.
+CREATE FUNCTION papel_search_consent.record_profile_purge_step(
+  p_did text,p_claim_id uuid,p_generation bigint,p_step text
+) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $receipt$
+BEGIN
+  IF p_did IS NULL OR p_claim_id IS NULL OR p_generation IS NULL OR p_generation<=0 OR
+     p_step IS NULL OR p_step NOT IN ('content','authors') THEN
+    RAISE EXCEPTION 'Invalid purge step receipt' USING ERRCODE='22023';
+  END IF;
+  PERFORM 1 FROM papel_search_consent.at_profile t WHERE t.did=p_did FOR UPDATE;
+  IF NOT FOUND THEN RETURN false; END IF;
+  UPDATE papel_search_consent.at_purge_claim c SET
+    content_confirmed=c.content_confirmed OR p_step='content',
+    authors_confirmed=c.authors_confirmed OR p_step='authors'
+    WHERE c.did=p_did AND c.claim_id=p_claim_id AND c.generation=p_generation
+      AND (p_step='content' OR c.content_confirmed);
+  RETURN FOUND;
+END
+$receipt$;
+
+-- Restricted recovery inventory: bounded keyset page of fully recorded
+-- completions only. Never return unknown work for automatic dispatch.
+CREATE FUNCTION papel_search_consent.list_confirmed_profile_purges(p_after text,p_limit integer)
+RETURNS TABLE(did text,claim_id text,generation text)
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $inventory$
+BEGIN
+  IF p_limit IS NULL OR p_limit<1 OR p_limit>100 OR
+     (p_after IS NOT NULL AND (octet_length(p_after)>2048 OR p_after !~ '^did:[a-z]+:[A-Za-z0-9._:%-]+$')) THEN
+    RAISE EXCEPTION 'Invalid confirmed purge page' USING ERRCODE='22023';
+  END IF;
+  RETURN QUERY SELECT c.did,c.claim_id::text,c.generation::text
+    FROM papel_search_consent.at_purge_claim c
+    WHERE c.content_confirmed AND c.authors_confirmed
+      AND (p_after IS NULL OR c.did>p_after COLLATE "C")
+    ORDER BY c.did LIMIT p_limit;
+END
+$inventory$;
+CREATE INDEX at_purge_claim_confirmed_did ON papel_search_consent.at_purge_claim(did)
+  WHERE content_confirmed AND authors_confirmed;
+
 -- Trusted purger calls only after both deletion operations have definitive
 -- completion receipts (or a separately qualified no-dispatch proof).
 -- Unknown or partial outcomes do not release the claim. A superseded
@@ -47,9 +91,14 @@ BEGIN
   END IF;
   SELECT * INTO s FROM papel_search_consent.at_profile t WHERE t.did=p_did FOR UPDATE;
   IF NOT FOUND THEN RETURN 'not_claimed'; END IF;
+  IF NOT EXISTS(SELECT 1 FROM papel_search_consent.at_purge_claim c
+    WHERE c.did=p_did AND c.claim_id=p_claim_id AND c.generation=p_generation) THEN RETURN 'not_claimed'; END IF;
+  -- A negative or incomplete receipt never releases a potentially active claim.
+  IF NOT p_completed THEN RETURN 'pending'; END IF;
   DELETE FROM papel_search_consent.at_purge_claim c
-    WHERE c.did=p_did AND c.claim_id=p_claim_id AND c.generation=p_generation;
-  IF NOT FOUND THEN RETURN 'not_claimed'; END IF;
+    WHERE c.did=p_did AND c.claim_id=p_claim_id AND c.generation=p_generation
+      AND c.content_confirmed AND c.authors_confirmed;
+  IF NOT FOUND THEN RETURN 'pending'; END IF;
   acknowledged := p_completed AND s.purge_pending AND s.generation=p_generation
     AND NOT EXISTS(SELECT 1 FROM papel_search_consent.at_projection_write w WHERE w.did=p_did);
   UPDATE papel_search_consent.at_profile t SET
@@ -66,4 +115,8 @@ REVOKE ALL ON FUNCTION papel_search_consent.claim_profile_purge(text,uuid) FROM 
 REVOKE ALL ON FUNCTION papel_search_consent.finish_profile_purge(text,uuid,bigint,boolean) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION papel_search_consent.claim_profile_purge(text,uuid) TO papel_search_consent_purger;
 GRANT EXECUTE ON FUNCTION papel_search_consent.finish_profile_purge(text,uuid,bigint,boolean) TO papel_search_consent_purger;
+REVOKE ALL ON FUNCTION papel_search_consent.record_profile_purge_step(text,uuid,bigint,text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION papel_search_consent.list_confirmed_profile_purges(text,integer) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION papel_search_consent.record_profile_purge_step(text,uuid,bigint,text) TO papel_search_consent_purger;
+GRANT EXECUTE ON FUNCTION papel_search_consent.list_confirmed_profile_purges(text,integer) TO papel_search_consent_purger;
 COMMIT;
