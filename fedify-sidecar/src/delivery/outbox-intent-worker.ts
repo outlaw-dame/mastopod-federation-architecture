@@ -93,6 +93,7 @@ export class OutboxIntentWorker {
   private readonly delayScheduler: OutboxIntentDelayScheduler | null;
   private isRunning = false;
   private activeJobs = 0;
+  private stopInFlight: Promise<void> | null = null;
 
   constructor(
     queue: RedisStreamsQueue,
@@ -135,8 +136,10 @@ export class OutboxIntentWorker {
         });
       }
     } finally {
-      this.isRunning = false;
-      await this.delayScheduler.stop().catch(error => {
+      // Loop exit and external shutdown share one drain. A prefetched
+      // entry can be abandoned while an earlier active intent still needs
+      // the scheduler to persist a retry before acknowledging its source.
+      await this.stop().catch(error => {
         logger.error(
           { error: error instanceof Error ? error.message : String(error) },
           "Failed to stop outbox-intent delay scheduler",
@@ -145,9 +148,19 @@ export class OutboxIntentWorker {
     }
   }
 
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
     this.isRunning = false;
+    if (this.stopInFlight) return this.stopInFlight;
+    const operation = this.drainAndStop();
+    this.stopInFlight = operation;
+    const clear = () => {
+      if (this.stopInFlight === operation) this.stopInFlight = null;
+    };
+    void operation.then(clear, clear);
+    return operation;
+  }
 
+  private async drainAndStop(): Promise<void> {
     const timeoutAt = Date.now() + 30_000;
     while (this.activeJobs > 0 && Date.now() < timeoutAt) {
       await this.sleep(100);

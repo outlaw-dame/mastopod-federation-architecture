@@ -57,7 +57,7 @@ function fixture(lane: Lane) {
       await ack(lane, id);
     } finally { internals.activeJobs--; }
   });
-  return { worker, firstActive, secondPulled, release, dispatched, ack };
+  return { worker, firstActive, secondPulled, release, dispatched, ack, scheduler };
 }
 
 describe.each(["inbound", "outbound", "outbox", "origin"] as const)("%s worker concurrency fence", lane => {
@@ -76,11 +76,16 @@ describe.each(["inbound", "outbound", "outbox", "origin"] as const)("%s worker c
       await vi.advanceTimersByTimeAsync(100);
       expect(f.dispatched).toEqual(["first"]);
       expect(f.ack).not.toHaveBeenCalled();
+      if (lane === "outbox") expect(f.scheduler.stop).not.toHaveBeenCalled();
       f.release.resolve();
       await vi.advanceTimersByTimeAsync(200);
       await Promise.all([running, stopping]);
       expect(f.dispatched).toEqual(["first"]);
       expect(f.ack.mock.calls).toEqual([[lane, "first"]]);
+      if (lane === "outbox") {
+        expect(f.scheduler.stop).toHaveBeenCalledTimes(1);
+        expect(f.scheduler.stop.mock.invocationCallOrder[0]!).toBeGreaterThan(f.ack.mock.invocationCallOrder[0]!);
+      }
     } finally {
       f.release.resolve();
       stopping ??= f.worker.stop();
