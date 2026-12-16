@@ -522,6 +522,22 @@ describe("RedisStreamsQueue", () => {
     await queue.disconnect();
   });
 
+  it("does not repair a missing consumer group on a read-only pending observation", async () => {
+    const error = new Error("NOGROUP fixture");
+    const admin = makeClient({ xPending: vi.fn().mockRejectedValueOnce(error) });
+    fakeClients.push(admin, makeClient(), makeClient(), makeClient(), makeClient());
+    const queue = new RedisStreamsQueue();
+    try {
+      await queue.connect();
+      admin.xGroupCreate.mockClear();
+      await expect(queue.getPendingCount("outbound", { repairMissingGroup: false })).rejects.toBe(error);
+      expect(admin.xGroupCreate).not.toHaveBeenCalled();
+      expect(admin.xPending).toHaveBeenCalledTimes(1);
+    } finally {
+      await queue.disconnect();
+    }
+  });
+
   it("recreates a missing consumer group when checking pending counts", async () => {
     const adminClient = makeClient({
       xPending: vi.fn()

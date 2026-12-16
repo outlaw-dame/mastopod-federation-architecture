@@ -1041,7 +1041,10 @@ export class RedisStreamsQueue {
     return raw ? JSON.parse(raw) : null;
   }
 
-  async getPendingCount(type: "inbound" | "outbound" | "outbox_intent" | "origin_reconcile"): Promise<number> {
+  async getPendingCount(
+    type: "inbound" | "outbound" | "outbox_intent" | "origin_reconcile",
+    options: { repairMissingGroup?: boolean } = {},
+  ): Promise<number> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
     const streamKey =
@@ -1056,7 +1059,8 @@ export class RedisStreamsQueue {
     try {
       pending = await (this.redis as any).xPending(streamKey, this.consumerGroup);
     } catch (error) {
-      if (!this.isMissingConsumerGroupError(error)) {
+      // A metrics scrape is read-only; consumers retain their existing repair path.
+      if (options.repairMissingGroup === false || !this.isMissingConsumerGroupError(error)) {
         throw error;
       }
       await this.ensureConsumerGroup(streamKey);

@@ -82,6 +82,7 @@ import { CompositeOAuthTokenVerifier } from "./at-adapter/oauth/CompositeOAuthTo
 import { BackendIntrospectionTokenVerifier } from "./at-adapter/oauth/BackendIntrospectionTokenVerifier.js";
 import { OAuthExternalDiscoveryBroker } from "./at-adapter/oauth/OAuthExternalDiscoveryBroker.js";
 import { renderOAuthSecurityMetricsLines } from "./at-adapter/oauth/OAuthSecurityMetrics.js";
+import { readQueueScrapeSnapshot } from "./metrics/queue-scrape-snapshot.js";
 import {
   getMetrics as renderPrometheusMetrics,
   metrics as promMetrics,
@@ -2140,7 +2141,7 @@ async function main() {
         return "# Queue not initialized\n";
       }
       
-      const [
+      const {
         outboundPending,
         inboundPending,
         outboxIntentPending,
@@ -2149,22 +2150,11 @@ async function main() {
         inboundLength,
         outboxIntentLength,
         originReconcileLength,
-      ] = await Promise.all([
-        queue.getPendingCount("outbound"),
-        queue.getPendingCount("inbound"),
-        queue.getPendingCount("outbox_intent"),
-        queue.getPendingCount("origin_reconcile"),
-        queue.getStreamLength("outbound"),
-        queue.getStreamLength("inbound"),
-        queue.getStreamLength("outbox_intent"),
-        queue.getStreamLength("origin_reconcile"),
-      ]);
-      const [dlqInboundLength, dlqOutboundLength, dlqOutboxIntentLength, dlqOriginReconcileLength] = await Promise.all([
-        queue.getDlqLength("inbound"),
-        queue.getDlqLength("outbound"),
-        queue.getDlqLength("outbox_intent"),
-        queue.getDlqLength("origin_reconcile"),
-      ]);
+        dlqInboundLength,
+        dlqOutboundLength,
+        dlqOutboxIntentLength,
+        dlqOriginReconcileLength,
+      } = await readQueueScrapeSnapshot(queue);
 
       promMetrics.queueDepth.set({ topic: "outbound" }, outboundLength);
       promMetrics.queueDepth.set({ topic: "inbound" }, inboundLength);
