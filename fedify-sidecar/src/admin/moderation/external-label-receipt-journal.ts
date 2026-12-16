@@ -72,6 +72,30 @@ if size + #updates/2 - (cursor and 2 or 0) > 16514 then return 'full' end
 redis.call('HSET', KEYS[2], unpack(updates))
 return 'advanced'
 `;
+// No write or repair: check each expected receipt/subject reference against
+// the same bounded journal page under an unchanged projection checkpoint.
+const AUDIT_PROJECTED_PAGE = `
+local current = redis.call('HGET', KEYS[2], 'cursor')
+if not current or current ~= ARGV[1] or redis.call('HGET', KEYS[2], 'authority') ~= ARGV[2] then return 'stale' end
+local count = tonumber(ARGV[5])
+if not count or count < 1 or count > 8 or #ARGV ~= 5 + count * 3 then return 'corrupt' end
+local rows = redis.call('XRANGE', KEYS[1], '(' .. ARGV[3], ARGV[4], 'COUNT', count)
+if #rows ~= count then return 'corrupt' end
+for i = 1,count do
+  local offset = 6 + (i-1)*3
+  local id, fields = rows[i][1], rows[i][2]
+  if id ~= ARGV[offset] or #fields ~= 6 or fields[1] ~= 'authority' or fields[2] ~= ARGV[2] or
+    fields[3] ~= 'digest' or fields[4] ~= ARGV[offset+1] or fields[5] ~= 'frame' or
+    redis.call('HGET', KEYS[2], 'receipt:' .. id) ~= fields[4] then return 'corrupt' end
+  local subjects = cjson.decode(ARGV[offset+2])
+  if type(subjects) ~= 'table' or #subjects < 1 or #subjects > 128 then return 'corrupt' end
+  for _, subject in ipairs(subjects) do
+    if type(subject) ~= 'string' or #subject ~= 64 or not string.match(subject, '^[0-9a-f]+$') or
+      redis.call('HGET', KEYS[2], 'subject:' .. subject .. ':' .. id) ~= fields[4] then return 'corrupt' end
+  end
+end
+return 'verified'
+`;
 const digest = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 
 function authorityDigest(authority: Readonly<LabelerAuthority>): string {
@@ -150,6 +174,34 @@ export class ExternalLabelReceiptJournal {
     if (result === "advanced") return { status: "advanced", cursor: prior };
     if (result === "stale") return { status: "stale", cursor: await this.projectedCursor(authority) };
     throw Error("External label projection halted: " + String(result));
+  }
+
+  /** Verify expected projection references for one retained signed page.
+   * A successful audit proves neither absence of unrelated/orphan entries
+   * nor complete source history, current label state or viewer permission.
+   * Never automatically repair, trim, reset, or skip damaged references. */
+  async auditProjectedPage(authority: Readonly<LabelerAuthority>, after: number, through: number, limit = 8):
+    Promise<{ cursor: number; receipts: number; references: number }> {
+    if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(through) || through < after ||
+        !Number.isSafeInteger(limit) || limit < 1 || limit > 8) throw Error("Invalid label projection audit page");
+    const checkpoint = await this.projectedCursor(authority);
+    if (through > checkpoint) throw Error("Invalid label projection audit fence");
+    if (after === through) return { cursor: after, receipts: 0, references: 0 };
+    const rows = await this.redis.xrange(this.key(authority.did), "(" + after + "-0", through + "-0", "COUNT", limit);
+    if (!rows.length || rows.length > limit) throw Error("Invalid label projection audit page");
+    const args = [checkpoint + "-0", authorityDigest(authority), after + "-0", through + "-0", String(rows.length)];
+    let prior = after, references = 0;
+    for (const row of rows) {
+      const receipt = this.verifyReceipt(row, authority);
+      if (receipt.seq <= prior || receipt.seq > through) throw Error("Invalid label projection audit order");
+      prior = receipt.seq;
+      const subjects = [...new Set(receipt.labels.map(label => digest(label.uri)))].sort();
+      references += subjects.length;
+      args.push(row[0], row[1][3]!, JSON.stringify(subjects));
+    }
+    const result = await this.redis.eval(AUDIT_PROJECTED_PAGE, 2, this.key(authority.did), this.projectionKey(authority.did), ...args);
+    if (result !== "verified") throw Error("External label projection audit refused");
+    return { cursor: prior, receipts: rows.length, references };
   }
 
   async cursor(authority: Readonly<LabelerAuthority>): Promise<number> {

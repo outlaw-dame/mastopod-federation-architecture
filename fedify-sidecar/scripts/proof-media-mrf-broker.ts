@@ -167,6 +167,22 @@ try {
       assert.match(referenced ?? "", /^[a-f0-9]{64}$/);
       assert.equal(await redis.hget(projectionKey, "subject:" + subject + ":" + seq + "-0"), referenced);
     }
+    assert.deepEqual(await journal.auditProjectedPage(authority, 0, fence, 2),
+      { cursor: 19, receipts: 2, references: 2 });
+    assert.deepEqual(await restarted.auditProjectedPage(authority, 19, fence, 2),
+      { cursor: 27, receipts: 2, references: 2 });
+    await assert.rejects(journal.auditProjectedPage(authority, 0, 28), /fence/);
+    await assert.rejects(journal.auditProjectedPage({ ...authority, endpoint: "https://changed.fixture.invalid" }, 0, fence), /authority/);
+    const expectedReference = "subject:" + subject + ":7-0";
+    const originalReference = await redis.hget(projectionKey, expectedReference);
+    assert(originalReference);
+    await redis.hdel(projectionKey, expectedReference);
+    await assert.rejects(journal.auditProjectedPage(authority, 0, fence, 2), /audit refused/);
+    assert.equal(await journal.projectedCursor(authority), 27);
+    assert.equal(await redis.hget(projectionKey, expectedReference), null); // no automatic repair
+    await redis.hset(projectionKey, expectedReference, originalReference);
+    assert.deepEqual(await journal.auditProjectedPage(authority, 0, fence, 2), { cursor: 19, receipts: 2, references: 2 });
+    console.log("EXTERNAL_LABEL_PROJECTION_AUDIT_OK checked=4 missingReferenceRefused=true unchangedCursor=true");
     console.log("EXTERNAL_LABEL_PROJECTION_PROOF=" + JSON.stringify({ ordered: [7, 19, 23, 27], cursor: 27, concurrentCas: true, fenced: true, sourceScoped: true, referencesOnly: true }));
     // Simulate a damaged checkpoint only in the unique, disposable fixture stream.
     const receiptKey = prefix + ":external-label-receipts:{" + createHash("sha256").update(did).digest("hex") + "}";
