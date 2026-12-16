@@ -1,0 +1,54 @@
+name: Fedify dependency audit baseline
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/fedify-dependency-audit-baseline.yml'
+      - 'fedify-sidecar/package.json'
+      - 'fedify-sidecar/package-lock.json'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: fedify-sidecar
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Inventory exact locked dependency findings
+        run: |
+          set -euo pipefail
+          sha256sum package-lock.json
+          for scope in full production; do
+            opts=()
+            if [ "$scope" = production ]; then opts+=(--omit=dev); fi
+            rc=0
+            npm audit --package-lock-only --json "${opts[@]}" > "$RUNNER_TEMP/fedify-audit-$scope.json" || rc=$?
+            if [ "$rc" -gt 1 ]; then exit "$rc"; fi
+            node - "$RUNNER_TEMP/fedify-audit-$scope.json" "$scope" <<'NODE'
+          const fs = require('node:fs');
+          const [file, scope] = process.argv.slice(2);
+          const audit = JSON.parse(fs.readFileSync(file, 'utf8'));
+          if (audit.error || !audit.metadata?.vulnerabilities || !audit.vulnerabilities) throw Error('Invalid npm audit evidence');
+          const findings = Object.entries(audit.vulnerabilities).map(([name, v]) => ({
+            name, severity: v.severity, direct: v.isDirect, fixAvailable: v.fixAvailable
+          }));
+          console.log('FEDIFY_AUDIT=' + JSON.stringify({scope, counts: audit.metadata.vulnerabilities, findings}));
+          NODE
+          done
+          git diff --exit-code -- package.json package-lock.json
+      - name: Retain audit evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fedify-audit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fedify-audit-*.json
+          if-no-files-found: error
+          retention-days: 14
