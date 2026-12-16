@@ -1,3 +1,4 @@
+import { HandlerProgress } from "./handler-progress.js";
 import {
   RedisStreamsQueue,
   type OutboxIntent,
@@ -93,6 +94,9 @@ export class OutboxIntentWorker {
   private readonly delayScheduler: OutboxIntentDelayScheduler | null;
   private isRunning = false;
   private activeJobs = 0;
+  private readonly handlerProgress = new HandlerProgress();
+
+  getHandlerProgress() { return this.handlerProgress.snapshot(); }
   private schedulerStartup: Promise<void> | null = null;
   // This process owns one worker lifetime. Retain the settled stop promise
   // so a later loop exit or repeated signal cannot close the scheduler twice.
@@ -138,7 +142,7 @@ export class OutboxIntentWorker {
         // for recovery rather than dispatching new work during shutdown.
         if (!this.isRunning) break;
 
-        this.processIntent(messageId, intent).catch((error: Error) => {
+        this.handlerProgress.observe(() => this.processIntent(messageId, intent)).catch((error: Error) => {
           logger.error("Unhandled error in outbox intent processing", {
             intentId: intent.intentId,
             error: error.message,

@@ -71,6 +71,7 @@ describe.each(["inbound", "outbound", "outbox", "origin"] as const)("%s worker c
       await f.secondPulled.promise;
       await vi.advanceTimersByTimeAsync(0);
       expect(f.dispatched).toEqual(["first"]);
+      expect(f.worker.getHandlerProgress()).toMatchObject({ active: 1, fulfilled: 0, rejected: 0 });
       stopping = f.worker.stop();
       // Shutdown must close the capacity wait even while the first job is held.
       await vi.advanceTimersByTimeAsync(100);
@@ -82,6 +83,7 @@ describe.each(["inbound", "outbound", "outbox", "origin"] as const)("%s worker c
       await Promise.all([running, stopping]);
       expect(f.dispatched).toEqual(["first"]);
       expect(f.ack.mock.calls).toEqual([[lane, "first"]]);
+      expect(f.worker.getHandlerProgress()).toMatchObject({ active: 0, fulfilled: 1, rejected: 0 });
       if (lane === "outbox") {
         expect(f.scheduler.stop).toHaveBeenCalledTimes(1);
         expect(f.scheduler.stop.mock.invocationCallOrder[0]!).toBeGreaterThan(f.ack.mock.invocationCallOrder[0]!);
@@ -109,6 +111,7 @@ describe.each(["inbound", "outbound", "outbox", "origin"] as const)("%s worker c
       await running;
       expect(f.dispatched).toEqual(["first", "second"]);
       expect(f.ack.mock.calls).toEqual([[lane, "first"], [lane, "second"]]);
+      expect(f.worker.getHandlerProgress()).toMatchObject({ active: 0, fulfilled: 2, rejected: 0 });
     } finally {
       f.release.resolve();
       const stopping = f.worker.stop();

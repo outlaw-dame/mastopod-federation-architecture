@@ -12,6 +12,7 @@
  * - Shared inbox optimization
  */
 
+import { HandlerProgress } from "./handler-progress.js";
 import { isRedisStreamCapacityError } from "../queue/redis-stream-retention.js";
 import { randomUUID } from "node:crypto";
 import { isIP } from "node:net";
@@ -240,6 +241,9 @@ export class OutboundWorker {
   private ownsDeliveryClaimStore: boolean;
   private isRunning = false;
   private activeJobs = 0;
+  private readonly handlerProgress = new HandlerProgress();
+
+  getHandlerProgress() { return this.handlerProgress.snapshot(); }
   private telemetryTimer: NodeJS.Timeout | null = null;
 
   constructor(
@@ -318,7 +322,7 @@ export class OutboundWorker {
       // for recovery rather than dispatching new work during shutdown.
       if (!this.isRunning) break;
 
-      this.processJob(messageId, job).catch(err => {
+      this.handlerProgress.observe(() => this.processJob(messageId, job)).catch(err => {
         logger.error("Unhandled error in job processing", { jobId: job.jobId, error: err.message });
       });
     }

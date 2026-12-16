@@ -47,6 +47,7 @@ import {
   verifyRedpandaTopics,
 } from "./streams/redpanda-topic-governance.js";
 import { createOutboundWorker, OutboundWorker } from "./delivery/outbound-worker.js";
+import { renderHandlerProgressMetrics } from "./delivery/handler-progress.js";
 import { createInboundWorker, InboundWorker } from "./delivery/inbound-worker.js";
 import { InboundIdempotencyGuard } from "./delivery/InboundIdempotencyGuard.js";
 import { ProviderAnnounceGuard } from "./delivery/ProviderAnnounceGuard.js";
@@ -852,6 +853,15 @@ function snapshotStartupState() {
     durationMs: (startupState.readyAtMs ?? now) - startupState.startedAtMs,
     startedAt: new Date(startupState.startedAtMs).toISOString(),
     readyAt: startupState.readyAtMs ? new Date(startupState.readyAtMs).toISOString() : null,
+  };
+}
+
+function snapshotLocalHandlerProgress() {
+  return {
+    inbound: inboundWorker?.getHandlerProgress() ?? null,
+    outbound: outboundWorker?.getHandlerProgress() ?? null,
+    outboxIntent: outboxIntentWorker?.getHandlerProgress() ?? null,
+    originReconciliation: originReconciliationWorker?.getHandlerProgress() ?? null,
   };
 }
 
@@ -1953,6 +1963,7 @@ async function main() {
         uptime: process.uptime(),
         startup: snapshotStartupState(),
         ...(queue ? { localQueueConsumerProgress: queue.getConsumerProgress() } : {}),
+        localWorkerHandlerProgress: snapshotLocalHandlerProgress(),
         capabilities: providerCapabilitiesDocument.capabilities.map((cap) => ({
           id: cap.id,
           status: cap.status,
@@ -2214,6 +2225,7 @@ async function main() {
         `# TYPE fedify_uptime_seconds gauge`,
         `fedify_uptime_seconds ${Math.floor(process.uptime())}`,
         ...queue.renderConsumerProgressMetrics(),
+        ...renderHandlerProgressMetrics(snapshotLocalHandlerProgress()),
         ...renderOAuthSecurityMetricsLines(),
       ].filter((line) => line.length > 0).join("\n") + "\n";
     });

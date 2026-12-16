@@ -1,3 +1,4 @@
+import { HandlerProgress } from "./handler-progress.js";
 import { createHash, randomUUID } from "node:crypto";
 import { request } from "undici";
 import {
@@ -38,6 +39,9 @@ export class OriginReconciliationWorker {
   private readonly config: OriginReconciliationWorkerConfig;
   private isRunning = false;
   private activeJobs = 0;
+  private readonly handlerProgress = new HandlerProgress();
+
+  getHandlerProgress() { return this.handlerProgress.snapshot(); }
 
   constructor(
     queue: RedisStreamsQueue,
@@ -66,7 +70,7 @@ export class OriginReconciliationWorker {
       // for recovery rather than dispatching new work during shutdown.
       if (!this.isRunning) break;
 
-      this.processJob(messageId, job).catch((error: Error) => {
+      this.handlerProgress.observe(() => this.processJob(messageId, job)).catch((error: Error) => {
         logger.error("Unhandled error in origin reconciliation processing", {
           jobId: job.jobId,
           error: error.message,
