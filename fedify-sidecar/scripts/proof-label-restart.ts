@@ -48,6 +48,14 @@ try {
     assert.equal(await journal.projectedCursor(authority), 128);
     const projectionKey = "proof:label-restart:external-label-projection:{" + createHash("sha256").update(did).digest("hex") + "}";
     assert.equal(await redis.hlen(projectionKey), 258);
+    let audited=0;
+    for (let cursor=0;cursor<128;cursor+=8) {
+      const page=await journal.auditProjectedPage(authority,cursor,128);
+      assert.deepEqual(page,{cursor:cursor+8,receipts:8,references:8});
+      audited+=page.references;
+    }
+    assert.equal(audited,128);
+    console.log("LABEL_PROJECTION_AUDIT_AOF_OK references=128");
     console.log("LABEL_AOF_RECOVERY_OK cursor=128 capacityStop=true");
     console.log("LABEL_PROJECTION_AOF_OK recovered=64 projected=128 references=128");
   }
