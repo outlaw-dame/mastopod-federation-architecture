@@ -1,0 +1,118 @@
+name: Fedify protobuf compatibility qualification
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/fedify-protobuf-compatible-qualification.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      redis:
+        image: valkey/valkey:9.1.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    defaults:
+      run:
+        working-directory: fedify-sidecar
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Qualify an in-range transitive security update
+        run: |
+          set -euo pipefail
+          cp package-lock.json "$RUNNER_TEMP/protobuf-before-lock.json"
+          audit() {
+            local phase="$1" scope="$2" rc=0
+            local opts=()
+            if [ "$scope" = production ]; then opts+=(--omit=dev); fi
+            npm audit --package-lock-only --json "${opts[@]}" > "$RUNNER_TEMP/protobuf-$phase-$scope.json" || rc=$?
+            if [ "$rc" -gt 1 ]; then return "$rc"; fi
+          }
+          audit before full
+          audit before production
+          npm update protobufjs --package-lock-only --ignore-scripts --no-fund --no-force
+          git diff --exit-code -- package.json
+          audit after full
+          audit after production
+          node --input-type=commonjs - "$RUNNER_TEMP" <<'NODE'
+          const fs = require('node:fs');
+          const assert = require('node:assert/strict');
+          const dir = process.argv[2];
+          const read = name => JSON.parse(fs.readFileSync(dir + '/' + name + '.json','utf8'));
+          const before = read('protobuf-before-lock');
+          const after = JSON.parse(fs.readFileSync('package-lock.json','utf8'));
+          const root = before.packages[''];
+          assert.deepEqual(after.packages[''],root);
+          assert.equal(before.packages['node_modules/protobufjs'].version,'6.11.5');
+          assert.equal(after.packages['node_modules/protobufjs'].version,'6.11.6');
+          assert.equal(after.packages['node_modules/onnx-proto'].dependencies.protobufjs,'^6.8.8');
+          const paths = new Set([...Object.keys(before.packages),...Object.keys(after.packages)]);
+          const delta = [];
+          for (const path of paths) {
+            const from = before.packages[path], to = after.packages[path];
+            if (JSON.stringify(from) === JSON.stringify(to)) continue;
+            assert.ok(/^node_modules\/(?:protobufjs|@protobufjs\/[^/]+)$/.test(path),'Unrelated lock change: '+path);
+            delta.push({path,from:from?.version,to:to?.version});
+          }
+          console.log('PROTOBUF_LOCK_DELTA='+JSON.stringify(delta));
+          for (const scope of ['full','production']) {
+            const b=read('protobuf-before-'+scope), a=read('protobuf-after-'+scope);
+            for (const audit of [b,a]) {
+              assert.ok(!audit.error && audit.vulnerabilities && audit.metadata?.vulnerabilities);
+              for (const k of ['info','low','moderate','high','critical','total'])
+                assert.ok(Number.isSafeInteger(audit.metadata.vulnerabilities[k]) && audit.metadata.vulnerabilities[k]>=0);
+            }
+            const counts=b.metadata.vulnerabilities, next=a.metadata.vulnerabilities;
+            for (const k of ['critical','high','moderate','low','total']) assert.ok(next[k]<=counts[k],scope+' audit regression '+k);
+            assert.notEqual(a.vulnerabilities.protobufjs?.severity,'critical');
+            assert.equal(next.critical,0);
+            console.log('PROTOBUF_COMPATIBLE_AUDIT='+JSON.stringify({scope,before:counts,after:next}));
+          }
+          NODE
+          sha256sum "$RUNNER_TEMP/protobuf-before-lock.json" package-lock.json
+          cp package-lock.json "$RUNNER_TEMP/protobuf-candidate-lock.json"
+      - name: Verify generated ONNX model encoding with the patched dependency
+        run: |
+          set -euo pipefail
+          npm ci
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import pkg from 'onnx-proto';
+          const {ModelProto}=pkg.onnx;
+          const valueInfo=name=>({name,type:{tensorType:{elemType:1,shape:{dim:[{dimValue:2}]}}}});
+          const model=ModelProto.fromObject({irVersion:8,opsetImport:[{domain:'',version:13}],graph:{
+            name:'identity',node:[{opType:'Identity',input:['x'],output:['y']}],input:[valueInfo('x')],output:[valueInfo('y')]}});
+          assert.equal(ModelProto.verify(model),null);
+          const bytes=ModelProto.encode(model).finish();
+          const result=ModelProto.decode(bytes);
+          assert.deepEqual(result.graph.node[0].input,['x']);
+          assert.deepEqual(result.graph.node[0].output,['y']);
+          assert.deepEqual(ModelProto.encode(result).finish(),bytes);
+          console.log('PROTOBUF_ONNX_MODEL_ROUNDTRIP_OK bytes='+bytes.length);
+          NODE
+          npm run check:fast
+          npm run lint
+          cmp package-lock.json "$RUNNER_TEMP/protobuf-candidate-lock.json"
+          git diff --exit-code -- package.json
+      - name: Retain qualified lockfile and audit evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fedify-protobuf-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/protobuf-*.json
+          if-no-files-found: error
+          retention-days: 14
