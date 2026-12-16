@@ -16,6 +16,13 @@ const brokers = (process.env["REDPANDA_BROKERS"] ?? "127.0.0.1:19092")
 const stream1Topic = process.env["STREAM1_TOPIC"] ?? "ap.stream1.local-public.v1";
 const firehoseTopic = process.env["FIREHOSE_TOPIC"] ?? "ap.firehose.v1";
 const outputPath = process.env["ZERO_TARGET_STREAM1_PROOF_OUTPUT"] ?? "zero-target-stream1-proof.json";
+const fanout = process.env["OUTBOX_FANOUT_FIXTURE"] === "true";
+const outboxIntentStreamKey = process.env["OUTBOX_INTENT_STREAM_KEY"] ?? "ap:queue:outbox-intent:v1";
+if (fanout && (process.env["CI"] !== "true" || redisUrl !== "redis://127.0.0.1:6379"
+  || sidecarUrl !== "http://127.0.0.1:8080" || (workerUrl && workerUrl !== "http://127.0.0.1:8081")
+  || brokers.length !== 1 || brokers[0] !== "127.0.0.1:19092")) {
+  throw new Error("Nonzero fanout proof requires the disposable CI loopback stack");
+}
 
 if (!sidecarToken) throw new Error("SIDECAR_TOKEN is required");
 if (brokers.length === 0) throw new Error("REDPANDA_BROKERS must contain at least one broker");
@@ -25,11 +32,20 @@ if (brokers.length === 0) throw new Error("REDPANDA_BROKERS must contain at leas
 // rather than depending on an unrelated import side effect in the producer.
 ensureRedpandaCompressionCodec();
 
-const proofId = `zero-target-${randomUUID()}`;
+const proofId = `${fanout ? "fanout" : "zero-target"}-${randomUUID()}`;
 const intentId = `apdm-v1-${proofId}`;
 const activityId = `urn:${proofId}:activity`;
 const actorUri = `https://local.example/users/${proofId}`;
 const createdAt = new Date().toISOString();
+const sharedInbox = "https://shared.example/inbox";
+const personalInbox = "https://personal.example/users/carol/inbox";
+const expectedInboxes = fanout ? [personalInbox, sharedInbox] : [];
+const authority = { schema: "ap.delivery-plan.v1", intentId };
+const targets = fanout ? [
+  { inboxUrl: "https://shared.example/users/alice/inbox", sharedInboxUrl: sharedInbox, apdmAuthority: authority },
+  { inboxUrl: "https://shared.example/users/bob/inbox", sharedInboxUrl: sharedInbox, apdmAuthority: authority },
+  { inboxUrl: personalInbox, sharedInboxUrl: "https://personal.example/inbox", apdmAuthority: authority },
+] : [];
 
 const redis = new Redis(redisUrl, {
   lazyConnect: true,
@@ -56,11 +72,11 @@ const outboundRequest = {
       object: {
         id: `urn:${proofId}:note`,
         type: "Note",
-        content: "ADSP zero-target local public Stream1 proof",
+        content: fanout ? "ADSP synthetic fanout queue proof" : "ADSP zero-target local public Stream1 proof",
         published: createdAt,
       },
     },
-    remoteTargets: [],
+    remoteTargets: targets,
     meta: {
       visibility: "public",
       isPublicActivity: true,
@@ -81,8 +97,8 @@ async function postOutbox(url: string, token: string) {
 async function readRole(url: string, expectedWorker: boolean, expectedAdmission: boolean) {
   const reply = await fetch(`${url.replace(/\/$/u, "")}/ready`, { signal: AbortSignal.timeout(5000) });
   if (!reply.ok) throw new Error("fixture role not ready: " + reply.status);
-  const state = await reply.json() as { workers?: { outboxIntent?: boolean }; admission?: { outboxWebhook?: boolean } };
-  if (state.workers?.outboxIntent !== expectedWorker || state.admission?.outboxWebhook !== expectedAdmission) {
+  const state = await reply.json() as { workers?: { outboxIntent?: boolean; outbound?: boolean }; admission?: { outboxWebhook?: boolean } };
+  if (state.workers?.outboxIntent !== expectedWorker || state.workers?.outbound !== false || state.admission?.outboxWebhook !== expectedAdmission) {
     throw new Error("fixture role does not match expected worker/admission configuration");
   }
 }
@@ -176,14 +192,44 @@ await consumer.run({
 
 const deadline = Date.now() + 20_000;
 while (Date.now() < deadline) {
-  if ((observed.get(stream1Topic) ?? 0) >= 1 && (observed.get(firehoseTopic) ?? 0) >= 1) break;
+  if ((observed.get(stream1Topic) ?? 0) >= 1 && (observed.get(firehoseTopic) ?? 0) >= 1
+      && await redis.xlen(outboxIntentStreamKey) === 0
+      && await redis.xlen(outboundStreamKey) === outboundLengthBefore + expectedInboxes.length) break;
   await new Promise(resolve => setTimeout(resolve, 100));
 }
 
-await consumer.disconnect();
-
+// Verify the acknowledged durable intent and actual ready jobs. These
+// reserved .example targets are never sent HTTP: every fixture role declares
+// outbound=false above. The proof stops at the durable fanout boundary.
+let replayAccepted = false;
+if (fanout && await redis.xlen(outboxIntentStreamKey) === 0 && await redis.xlen(outboundStreamKey) === outboundLengthBefore + expectedInboxes.length) {
+  const replay = await postOutbox(sidecarUrl, sidecarToken);
+  replayAccepted = replay.status === 202;
+  await replay.text();
+  const replayDeadline = Date.now() + 10_000;
+  while (Date.now() < replayDeadline && await redis.xlen(outboxIntentStreamKey) !== 0) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+}
 await new Promise(resolve => setTimeout(resolve, 500));
+await consumer.disconnect();
 const outboundLengthAfter = await redis.xlen(outboundStreamKey);
+const remainingIntentEntries = await redis.xlen(outboxIntentStreamKey);
+const jobs = fanout ? (await redis.xrange(outboundStreamKey, "-", "+", "COUNT", 10)).map(([id, pairs]) => {
+  const fields: Record<string, string> = {};
+  for (let n = 0; n < pairs.length; n += 2) fields[pairs[n]!] = pairs[n + 1]!;
+  return { id, fields };
+}).filter(job => job.fields["activityId"] === activityId) : [];
+const exactJobs = jobs.length === expectedInboxes.length &&
+  JSON.stringify(jobs.map(job => job.fields["targetInbox"]).sort()) === JSON.stringify(expectedInboxes) &&
+  jobs.every(({ fields }) => {
+    const inbox = fields["targetInbox"]!;
+    const body = JSON.parse(fields["activity"]!);
+    const meta = JSON.parse(fields["meta"]!);
+    return fields["actorUri"] === actorUri && fields["targetDomain"] === new URL(inbox).hostname &&
+      fields["jobId"] === `${activityId}::${inbox}` && fields["attempt"] === "0" &&
+      body.id === activityId && body.actor === actorUri && meta.deliveryPlanIntentId === intentId;
+  });
 await redis.quit();
 
 const assertions = {
@@ -191,7 +237,13 @@ const assertions = {
   acceptedDurably: response.status === 202,
   stream1ExactlyOnceInHealthyRun: (observed.get(stream1Topic) ?? 0) === 1,
   firehoseExactlyOnceInHealthyRun: (observed.get(firehoseTopic) ?? 0) === 1,
-  noOutboundJobCreated: outboundLengthAfter === outboundLengthBefore,
+  ...(fanout ? {
+    normalizedThreeRecipientsToTwoJobs: (acknowledgement as Record<string, unknown>)["jobCount"] === 2 &&
+      (acknowledgement as Record<string, unknown>)["inputTargetCount"] === 3,
+    durableJobsMatchAuthoritativeFanout: exactJobs && outboundLengthAfter === outboundLengthBefore + 2,
+    replayAcceptedWithoutAdditionalFanout: replayAccepted && outboundLengthAfter === outboundLengthBefore + 2,
+    sourceIntentsDrained: remainingIntentEntries === 0,
+  } : { noOutboundJobCreated: outboundLengthAfter === outboundLengthBefore }),
 };
 const ok = Object.values(assertions).every(Boolean);
 const evidence = {
@@ -201,6 +253,10 @@ const evidence = {
   activityId,
   topology: workerUrl ? "split" : "combined",
   splitRoleVerified,
+  workload: fanout ? "nonzero-fanout" : "zero-target",
+  ...(fanout ? { replayAccepted, sourceIntentEntries: remainingIntentEntries, jobs: jobs.map(({ id, fields }) => ({
+    streamId: id, jobId: fields["jobId"], targetInbox: fields["targetInbox"], targetDomain: fields["targetDomain"],
+  })) } : {}),
   topics: { stream1: stream1Topic, firehose: firehoseTopic },
   acknowledgement,
   observed: {
