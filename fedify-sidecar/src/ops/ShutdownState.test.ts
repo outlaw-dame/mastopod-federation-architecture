@@ -10,7 +10,7 @@ describe("shutdown outcome and admission", () => {
     expect(state.exitCode).toBe(0);
   });
 
-  it.each(["uncaughtException","unhandledRejection","external-ingestion-mode-lost","external-ingestion-startup-failed"] as const)("fatal %s retains failed exit status even after signals", reason => {
+  it.each(["uncaughtException","unhandledRejection","external-ingestion-mode-lost","external-ingestion-startup-failed","critical-worker-exited"] as const)("fatal %s retains failed exit status even after signals", reason => {
     const state = new ShutdownState();
     expect(state.begin(reason)).toBe(true);
     expect(state.begin("SIGTERM")).toBe(false);

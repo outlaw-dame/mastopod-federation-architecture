@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 
-export type ShutdownReason = "SIGINT" | "SIGTERM" | "uncaughtException" | "unhandledRejection" | "external-ingestion-mode-lost" | "external-ingestion-startup-failed";
+export type ShutdownReason = "SIGINT" | "SIGTERM" | "uncaughtException" | "unhandledRejection" | "external-ingestion-mode-lost" | "external-ingestion-startup-failed" | "critical-worker-exited";
 
 /** Single cleanup owner; a fatal cause can escalate but never downgrade exit status. */
 export class ShutdownState {
