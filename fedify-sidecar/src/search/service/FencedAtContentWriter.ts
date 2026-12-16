@@ -61,6 +61,6 @@ export class FencedAtContentWriter {
       identities.add(item.evidence.uri);
       return {event:structuredClone(item.event),source:Object.freeze({...item.evidence})};
     });
-    await runReservedAtProjection(this.reservations,plans,signal,(plan,s)=>this.currentEligibility(plan.source,s),write,refused);
+    await runReservedAtProjection<SearchPublicUpsertV1,VerifiedAtContentEvidence>(this.reservations,plans,signal,(plan,s)=>this.currentEligibility(plan.source,s),write,refused);
   }
 }
