@@ -11,6 +11,8 @@ on:
       - 'fedify-sidecar/src/search/tests/PostgresAtProfileConsentFence.integration.test.ts'
       - 'fedify-sidecar/sql/search-consent-at-profile-v1.sql'
       - 'fedify-sidecar/sql/search-consent-at-profile-writes-v1.sql'
+      - 'fedify-sidecar/sql/search-consent-at-profile-purge-claims-v1.sql'
+      - 'fedify-sidecar/src/search/tests/AtProfilePurgeClaims.integration.test.ts'
       - 'fedify-sidecar/src/search/service/PostgresAtProjectionWriteReservations.ts'
       - 'fedify-sidecar/src/search/service/FencedAtContentWriter.ts'
       - 'fedify-sidecar/sql/search-consent-at-profile-recovery-v1.sql'
@@ -97,6 +99,30 @@ jobs:
           PAPEL_CONSENT_PG_RESTART: confirmed
           PAPEL_CONSENT_PROJECTION_PROOF: confirmed
         run: npx vitest run src/search/tests/AtProfileWithdrawalReconciler.integration.test.ts
+      - name: Qualify isolated purge claim cutover after legacy tests
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+          PAPEL_CONSENT_PURGE_CLAIMS_PROOF: confirmed
+        run: |
+          docker exec -i "$PG_CONTAINER" psql -U consent_fixture_admin -d consent_fixture -v ON_ERROR_STOP=1 < fedify-sidecar/sql/search-consent-at-profile-purge-claims-v1.sql
+          cd fedify-sidecar
+          npx vitest run src/search/tests/AtProfilePurgeClaims.integration.test.ts
+      - name: Restart PostgreSQL with unresolved purge claim
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker restart "$PG_CONTAINER"
+          for attempt in $(seq 1 30); do
+            if docker exec "$PG_CONTAINER" pg_isready -U consent_fixture_admin -d consent_fixture; then exit 0; fi
+            sleep 1
+          done
+          exit 1
+      - name: Verify unresolved purge claim survives restart
+        working-directory: fedify-sidecar
+        env:
+          PAPEL_CONSENT_PURGE_CLAIMS_PROOF: confirmed
+          PAPEL_CONSENT_PG_RESTART: confirmed
+        run: npx vitest run src/search/tests/AtProfilePurgeClaims.integration.test.ts
       - name: Projection diagnostics
         if: failure()
         run: docker logs --tail 100 papel-consent-projection-ci || true
