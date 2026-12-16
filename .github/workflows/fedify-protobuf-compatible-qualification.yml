@@ -77,10 +77,23 @@ jobs:
                 assert.ok(Number.isSafeInteger(audit.metadata.vulnerabilities[k]) && audit.metadata.vulnerabilities[k]>=0);
             }
             const counts=b.metadata.vulnerabilities, next=a.metadata.vulnerabilities;
-            for (const k of ['critical','high','moderate','low','total']) assert.ok(next[k]<=counts[k],scope+' audit regression '+k);
+            console.log('PROTOBUF_COMPATIBLE_AUDIT='+JSON.stringify({scope,before:counts,after:next}));
+            // A package demoted from critical to high increases the high bucket
+            // without introducing a new or worse finding. Compare cumulative
+            // severities and each package's highest severity independently.
+            const rank = {info:0,low:1,moderate:2,high:3,critical:4};
+            for (const [name, finding] of Object.entries(a.vulnerabilities)) {
+              const old = b.vulnerabilities[name];
+              assert.ok(old && Object.hasOwn(rank,finding.severity) && Object.hasOwn(rank,old.severity) &&
+                rank[finding.severity]<=rank[old.severity],scope+' newly reported or higher severity package '+name);
+            }
+            for (const threshold of [1,2,3,4]) {
+              const cumulative = x=>Object.keys(rank).filter(k=>rank[k]>=threshold).reduce((n,k)=>n+x[k],0);
+              assert.ok(cumulative(next)<=cumulative(counts),scope+' cumulative audit regression '+threshold);
+            }
+            assert.ok(next.total<=counts.total);
             assert.notEqual(a.vulnerabilities.protobufjs?.severity,'critical');
             assert.equal(next.critical,0);
-            console.log('PROTOBUF_COMPATIBLE_AUDIT='+JSON.stringify({scope,before:counts,after:next}));
           }
           NODE
           sha256sum "$RUNNER_TEMP/protobuf-before-lock.json" package-lock.json
