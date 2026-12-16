@@ -33,3 +33,31 @@ test('requires explicit public corpus and unique digests and identities',()=>{
   assert.throws(()=>parseVisualCorpusManifest({publicCorpus:true,samples:[sample,{...sample,file:'other.png'}]}));
   assert.throws(()=>parseVisualCorpusManifest({publicCorpus:true,samples:[{...sample,expected:{nsfw:false}}]}));
 });
+test('perfect small samples retain broad confidence bounds',()=>{
+  const m=new VisualReviewMetrics();
+  m.add({nsfw:true,nsfl:false},{nsfw:true,nsfl:false});
+  let r=m.result();
+  assert.equal(r.nsfw.recall,1);
+  assert.ok(Math.abs(r.nsfw.wilson95.recall!.lower-0.2065493)<1e-6);
+  assert.equal(r.nsfw.wilson95.recall!.upper,1);
+  assert.equal(r.nsfl.wilson95.falsePositiveRate!.lower,0);
+  assert.ok(Math.abs(r.nsfl.wilson95.falsePositiveRate!.upper-0.7934507)<1e-6);
+  assert.equal(r.nsfl.wilson95.recall,null);
+  for(let i=1;i<100;i++) m.add({nsfw:true,nsfl:false},{nsfw:true,nsfl:false});
+  r=m.result();
+  assert.ok(r.nsfw.wilson95.recall!.lower>0.96);
+  assert.ok(r.nsfl.wilson95.falsePositiveRate!.upper<0.04);
+});
+test('reports all truth support and missingness independently of reviewed denominators',()=>{
+  const m=new VisualReviewMetrics();
+  m.add({nsfw:true,nsfl:false},null);
+  m.add({nsfw:false,nsfl:true},null);
+  m.add({nsfw:true,nsfl:false},{nsfw:true,nsfl:false});
+  const r=m.result();
+  assert.equal(r.complete,false);
+  assert.deepEqual([r.nsfw.truthPositives,r.nsfw.truthNegatives,r.nsfw.unavailablePositives,r.nsfw.unavailableNegatives],[2,1,1,1]);
+  assert.deepEqual([r.nsfl.truthPositives,r.nsfl.truthNegatives,r.nsfl.unavailablePositives,r.nsfl.unavailableNegatives],[1,2,1,1]);
+  assert.equal(r.nsfw.positives,1);
+  assert.equal(r.nsfw.negatives,0);
+  assert.equal(r.nsfw.wilson95.falsePositiveRate,null);
+});
