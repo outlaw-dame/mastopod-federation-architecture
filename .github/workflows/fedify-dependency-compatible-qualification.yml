@@ -48,6 +48,13 @@ jobs:
           npm audit fix --package-lock-only --ignore-scripts --no-fund --no-force > "$RUNNER_TEMP/fedify-fix.log" 2>&1 || rc=$?
           if [ "$rc" -gt 1 ]; then exit "$rc"; fi
           git diff --exit-code -- package.json
+          # The initial non-forced audit fix produced no lock delta.
+          # Qualify only the direct packages for which the baseline reports
+          # a compatible fix, respecting their existing declared ranges.
+          if cmp -s package-lock.json "$RUNNER_TEMP/fedify-before-lock.json"; then
+            npm update --package-lock-only --ignore-scripts --no-fund --no-force @hono/node-server fastify hono ws
+          fi
+          git diff --exit-code -- package.json
           audit after full
           audit after production
           node --input-type=commonjs - "$RUNNER_TEMP" <<'NODE'
