@@ -118,3 +118,11 @@ It never downloads URLs or prints entries. Run as a dedicated trusted
 updater with the snapshot mounted read-only for the application processes.
 The current 100,000-entry bound requires a fresh active subset that fits;
 historical full lists are not supported or silently truncated.
+
+Media adapters preserve local reputation as `local-phishing-review-v1` with
+`review-phishing-source` rather than the existing Google-derived source.
+MRF records a dry-run review trace and excludes the candidate from automated
+media enforcement even when its labels appear in a configured blocking list.
+An unlisted result emits no clean media signal. Preview behavior follows the
+existing fail-closed setting; with this limited-coverage provider unknown
+results remain unknown, so do not activate it as an equivalent Google replacement.
