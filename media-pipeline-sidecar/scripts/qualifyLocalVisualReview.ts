@@ -46,6 +46,36 @@ try {
     checkReference((await reviewPublicImage(input, 'public'))[1], expected);
   }
   console.log('NATIVE_PDQ_RGB_VECTORS=3');
+  // Warm bounded CPU baseline: no private data, no production capacity claim.
+  const durations: number[] = [];
+  const rssStart = process.memoryUsage().rss;
+  let rssPeak = rssStart;
+  const cpuStart = process.cpuUsage();
+  const benchmarkStart = performance.now();
+  for (let i = 0; i < 24; i++) {
+    const started = performance.now();
+    const result = await reviewPublicImage(png, 'public');
+    assert.equal(result.length, 2);
+    assert.ok(!result[0].labels.includes('review-unavailable'));
+    durations.push(performance.now() - started);
+    rssPeak = Math.max(rssPeak, process.memoryUsage().rss);
+  }
+  const elapsed = performance.now() - benchmarkStart;
+  const cpu = process.cpuUsage(cpuStart);
+  durations.sort((a, b) => a - b);
+  const percentile = (q: number) => durations[Math.ceil(durations.length * q) - 1];
+  const burst = await Promise.all(Array.from({ length: 4 }, () => reviewPublicImage(png, 'public')));
+  assert.equal(burst.filter(result => result.length === 2).length, 1);
+  assert.equal(burst.filter(result => result[0]?.labels.includes('review-unavailable') &&
+    (result[0].raw as { reason?: string }).reason === 'busy').length, 3);
+  const recovered = await reviewPublicImage(png, 'public');
+  assert.equal(recovered.length, 2);
+  console.log('VISUAL_WARM_LOAD_PROOF=' + JSON.stringify({
+    samples: durations.length, p50Ms: percentile(.5), p95Ms: percentile(.95), maxMs: durations.at(-1),
+    elapsedMs: elapsed, imagesPerSecond: durations.length * 1000 / elapsed,
+    cpuMicros: cpu.user + cpu.system, rssStart, rssPeak, rssEnd: process.memoryUsage().rss,
+    burstAdmitted: 1, burstBusy: 3, recovered: true, scope: 'single synthetic RGB image, warmed model, one process'
+  }));
   const ffmpeg = process.env.FFMPEG_PATH || getFfmpegPath();
   assert.ok(ffmpeg);
   const videoPath = join(dir, 'fixture.mp4');

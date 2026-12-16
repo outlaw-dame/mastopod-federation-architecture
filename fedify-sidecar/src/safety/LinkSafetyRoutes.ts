@@ -1,6 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
-import { ADVISORY, type LinkSafetyCache, type LinkSafetyChecker, type LinkVerdict } from "./linkSafety.js";
+import { ADVISORY, LOCAL_PHISHING_ADVISORY, type LinkSafetyCache, type LinkSafetyChecker, type LinkVerdict } from "./linkSafety.js";
 
 /** The subset of an ioredis client the shared cache uses. */
 export interface LinkSafetyRedis {
@@ -69,6 +69,6 @@ export function registerLinkSafetyRoutes(
         ...(checker ? await checker.check(url) : { verdict: "unknown", threats: [], reason: "no-key" }),
       })),
     );
-    return reply.send({ provider: checker?.provider ?? null, results, advisory: ADVISORY });
+    return reply.send({ provider: checker?.provider ?? null, results, advisory: checker?.provider === "local-phishing" ? LOCAL_PHISHING_ADVISORY : ADVISORY });
   });
 }

@@ -44,7 +44,7 @@ export type ExternalLabelAppendResult = "appended" | "duplicate" | "conflict" | 
  * Restart/retention of the backing store remains a separate deployment gate.
  */
 export class ExternalLabelReceiptJournal {
-  constructor(private readonly redis: Pick<Redis, "eval" | "xrevrange">, private readonly prefix: string) {
+  constructor(private readonly redis: Pick<Redis, "eval" | "xrevrange" | "xrange">, private readonly prefix: string) {
     if (!/^[a-zA-Z0-9:_-]{1,128}$/u.test(prefix)) throw Error("Invalid external label journal prefix");
   }
   private key(did: string): string {
@@ -54,7 +54,30 @@ export class ExternalLabelReceiptJournal {
   async cursor(authority: Readonly<LabelerAuthority>): Promise<number> {
     const rows = await this.redis.xrevrange(this.key(authority.did), "+", "-", "COUNT", 1);
     if (!rows.length) return 0;
-    const [id, fields] = rows[0]!;
+    return this.verifyReceipt(rows[0]!, authority).seq;
+  }
+
+  /** Bounded replay for a future projection consumer. Remote sequences are
+   * not contiguous; a page is evidence of these receipts only. Never infer
+   * complete label history or permit disclosure from this result. */
+  async readPage(authority: Readonly<LabelerAuthority>, after: number, through: number, limit = 8) {
+    if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(through) ||
+        through < after || !Number.isSafeInteger(limit) || limit < 1 || limit > 8)
+      throw Error("Invalid external label receipt page");
+    if (after === through) return [];
+    const rows = await this.redis.xrange(this.key(authority.did), "(" + after + "-0", through + "-0", "COUNT", limit);
+    if (rows.length > limit) throw Error("External label receipt page exceeds limit");
+    let prior = after;
+    return rows.map(row => {
+      const receipt = this.verifyReceipt(row, authority);
+      if (receipt.seq <= prior || receipt.seq > through) throw Error("Invalid external label receipt order");
+      prior = receipt.seq;
+      return receipt;
+    });
+  }
+
+  private verifyReceipt(row: [string, string[]], authority: Readonly<LabelerAuthority>) {
+    const [id, fields] = row;
     const encoded = fields[5];
     if (fields.length !== 6 || fields[0] !== "authority" || fields[1] !== authorityDigest(authority) ||
         fields[2] !== "digest" || fields[4] !== "frame" || !encoded ||
@@ -65,9 +88,9 @@ export class ExternalLabelReceiptJournal {
     if (bytes.toString("base64") !== encoded || fields[3] !== digest(bytes)) {
       throw Error("Corrupt external label receipt");
     }
-    const { seq } = decodeVerifiedExternalLabelFrame(bytes, authority);
-    if (id !== seq + "-0") throw Error("Invalid external label receipt cursor");
-    return seq;
+    const decoded = decodeVerifiedExternalLabelFrame(bytes, authority);
+    if (id !== decoded.seq + "-0") throw Error("Invalid external label receipt cursor");
+    return decoded;
   }
   async append(expected: number, bytes: Uint8Array, authority: Readonly<LabelerAuthority>): Promise<ExternalLabelAppendResult> {
     return (await this.commit(expected, bytes, authority)).result;

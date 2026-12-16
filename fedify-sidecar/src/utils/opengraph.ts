@@ -128,6 +128,7 @@ function linkSafetyChecker(): LinkSafetyChecker | null {
   const signature = [
     env["LINK_SAFETY"],
     env["LINK_SAFETY_PROVIDER"],
+    env["LINK_SAFETY_SNAPSHOT_PATH"],
     env["WEB_RISK_API_KEY"],
     env["SAFE_BROWSING_API_KEY"],
     env["GOOGLE_SAFE_BROWSING_API_KEY"],

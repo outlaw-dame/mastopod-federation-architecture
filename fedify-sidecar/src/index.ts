@@ -1144,7 +1144,15 @@ async function main() {
 
     // Initialize Redis Streams queue
     const queueConfig = createQueueConfig();
-    queue = new RedisStreamsQueue(queueConfig);
+    queue = new RedisStreamsQueue({
+      ...queueConfig,
+      consumerLanes: {
+        inbound: config.enableInboundWorker,
+        outbound: config.enableOutboundWorker,
+        outboxIntent: config.enableOutboxIntentWorker,
+        originReconciliation: config.enableOriginReconciliation,
+      },
+    });
     await queue.connect();
     logger.info("Redis Streams queue connected");
 

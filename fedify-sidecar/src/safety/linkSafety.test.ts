@@ -1,7 +1,14 @@
+import { createHash } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { mkdtemp, writeFile, rm, rename, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   canonicalizeUrl,
   LinkSafetyChecker,
+  localPhishingUrlHash,
   linkSafetyFromEnv,
   memoryLinkSafetyCache,
   sha256,
@@ -345,4 +352,69 @@ describe("linkSafetyFromEnv", () => {
     expect(linkSafetyFromEnv({ LINK_SAFETY_PROVIDER: "web-risk", WEB_RISK_API_KEY: "b" })?.provider).toBe("web-risk");
     expect(linkSafetyFromEnv({ SAFE_BROWSING_API_KEY: "a", LINK_SAFETY: "false" })).toBeNull();
   });
+});
+
+describe("offline phishing snapshot", () => {
+  it("matches only exact listed URLs without egress and expires unavailable data", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "local-phishing-"));
+    const file = join(dir, "snapshot.json");
+    let now = 1_000_000;
+    const fetchImpl = vi.fn() as unknown as typeof fetch;
+    const listed = "https://listed.example/login?x=1";
+    const snapshot = { version: 1, source: "Phishing.Database", createdAt: now,
+      expiresAt: now + 180_000, hashes: [localPhishingUrlHash(listed)] };
+    const checker = linkSafetyFromEnv({ LINK_SAFETY_PROVIDER: "local-phishing",
+      LINK_SAFETY_SNAPSHOT_PATH: file, SAFE_BROWSING_API_KEY: "not-used" }, { now: () => now, fetchImpl })!;
+    try {
+      expect(await checker.check(listed)).toEqual({ verdict: "unknown", threats: [], reason: "snapshot-unavailable" });
+      await writeFile(file, JSON.stringify(snapshot));
+      now += 60_000;
+      expect(await checker.check(listed + "#ignored")).toEqual({ verdict: "unsafe", threats: ["SOCIAL_ENGINEERING"] });
+      for (const u of ["https://listed.example/other", "http://listed.example/login?x=1",
+        "https://listed.example/login?x=2", "https://listed.example:8443/login?x=1",
+        "https://sub.listed.example/login?x=1"]) expect(await checker.check(u)).toEqual({ verdict: "unknown", threats: [], reason: "not-listed" });
+      await writeFile(file + ".next", JSON.stringify({ ...snapshot, expiresAt: snapshot.expiresAt + 60_000,
+        hashes: [localPhishingUrlHash("https://other.example/")] }));
+      await rename(file + ".next", file);
+      now += 60_000;
+      expect((await checker.check(listed)).verdict).toBe("unsafe");
+      await writeFile(file + ".next", "invalid");
+      await rename(file + ".next", file);
+      now += 60_000;
+      expect((await checker.check(listed)).reason).toBe("snapshot-unavailable");
+      expect(fetchImpl).not.toHaveBeenCalled();
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+  it("does not fall back to Google on missing local settings or invalid selection", async () => {
+    const fetchImpl = vi.fn() as unknown as typeof fetch;
+    const checker = linkSafetyFromEnv({ LINK_SAFETY_PROVIDER: "local-phishing", SAFE_BROWSING_API_KEY: "k" }, { fetchImpl })!;
+    expect((await checker.check("https://example.com")).reason).toBe("snapshot-unavailable");
+    expect(linkSafetyFromEnv({ LINK_SAFETY_PROVIDER: "typo", SAFE_BROWSING_API_KEY: "k" })).toBeNull();
+    const relative = linkSafetyFromEnv({ LINK_SAFETY_PROVIDER: "local-phishing", LINK_SAFETY_SNAPSHOT_PATH: "relative.json" }, { fetchImpl })!;
+    expect((await relative.check("https://example.com")).reason).toBe("snapshot-unavailable");
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(localPhishingUrlHash("https://user:secret@example.com")).toBeNull();
+  });
+});
+
+describe("offline phishing snapshot compilation", () => {
+  it("publishes only checksum-matching, fresh source data atomically", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "local-phishing-build-"));
+    const input = join(dir, "input.txt"), output = join(dir, "output.json");
+    const rows = "https://listed.example/login\nhttps://listed.example/login\n# comment\n";
+    const checksum = createHash("sha256").update(rows).digest("hex");
+    const publication = new Date(Date.now() - 1000).toISOString();
+    const run = (sha: string, stamp: string) => promisify(execFile)(process.execPath,
+      ["--import", "tsx", "scripts/build-local-phishing-snapshot.ts", input, output, sha, stamp],
+      { timeout: 10_000 });
+    try {
+      await writeFile(input, rows);
+      await run(checksum, publication);
+      const before = await readFile(output, "utf8");
+      expect(JSON.parse(before).hashes).toEqual([localPhishingUrlHash("https://listed.example/login")]);
+      await expect(run("0".repeat(64), publication)).rejects.toThrow();
+      await expect(run(checksum, "2000-01-01T00:00:00.000Z")).rejects.toThrow();
+      expect(await readFile(output, "utf8")).toBe(before);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  }, 20_000);
 });

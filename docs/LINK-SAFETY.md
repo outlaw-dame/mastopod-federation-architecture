@@ -62,3 +62,67 @@ Google's terms set the rules for warnings shown to people
 - Suggested headlines: social engineering, "Deceptive site ahead"; malware,
   "Visiting this site may harm your computer"; unwanted software, "The site
   ahead may contain harmful programs".
+
+## Offline phishing intelligence (opt-in candidate)
+
+Set `LINK_SAFETY_PROVIDER=local-phishing` and
+`LINK_SAFETY_SNAPSHOT_PATH=/absolute/path/to/phishing-snapshot.json` in
+each service using this provider. No Google API key is needed or consulted.
+There is no fallback to Google. Keep the existing provider until feed
+qualification and downstream warning attribution have been checked.
+
+The local provider uses exact browser URL SHA-256 hashes (scheme, port,
+path and query retained; fragment omitted; credentials refused). Do not
+reuse Google's host/path expression hashes. A match is suspected phishing;
+a miss returns unknown with reason `not-listed`; it is not a guarantee of safety.
+Missing, invalid or expired data returns unknown, not safe. A fresh previous
+snapshot can survive a failed reload, only until its original expiry.
+No URLs, hostnames or hash prefixes are sent outside the process.
+
+The operator-managed, read-only file is a JSON object:
+version: 1, source: "Phishing.Database", createdAt and expiresAt (UTC epoch
+milliseconds, at most 24 hours apart), hashes (nonempty array of lowercase
+64-hex SHA-256 values, at most 100,000). Maximum file size 8 MiB.
+Publish via atomic rename from a trusted updater; no untrusted writer
+may access the directory. No runtime downloads or page crawling. Reloads
+are coalesced and limited to one per minute per process. Both compiler and
+runtime require absolute paths and bounded regular-file reads. An existing
+publication generation cannot change its expiry or contents during reload. Source origin,
+checksum, actual publication age, license notices and corpus coverage must
+be verified before generating the snapshot. A hash list alone is not proof
+of source authenticity. Do not refresh expiry on unchanged stale upstream data.
+
+Recommended source: the active exact URL list from
+https://github.com/Phishing-Database/Phishing.Database (MIT; preserve
+upstream notices). Do not import inactive URLs or whole-domain lists as
+exact matches. The repository provides checksums; upstream data licensing
+and terms must be confirmed for the chosen download. This candidate does
+not provide malware, unwanted-software or harmful-app coverage equivalent
+to Google. URLhaus commercial usage requires separate terms review.
+Do not enable until a bounded feed updater, independent accuracy checks,
+and downstream provider-specific attribution are qualified. No private
+URL content is sent to a threat-intelligence service.
+
+The offline compiler is available from the fedify-sidecar directory:
+```sh
+node --import tsx scripts/build-local-phishing-snapshot.ts \
+  /trusted/active-urls.txt /trusted/phishing-snapshot.json \
+  "$VERIFIED_SHA256" "$UPSTREAM_PUBLICATION_ISO_UTC"
+```
+The checksum must come from independently authenticated source metadata,
+not be calculated from an unverified download and treated as authenticity.
+Publication must use canonical ISO UTC including milliseconds. The compiler
+rejects an expired publication, unsupported URLs, an empty list, oversized
+inputs, and capacity overflow without replacing the previous snapshot.
+It never downloads URLs or prints entries. Run as a dedicated trusted
+updater with the snapshot mounted read-only for the application processes.
+The current 100,000-entry bound requires a fresh active subset that fits;
+historical full lists are not supported or silently truncated.
+
+Media adapters preserve local reputation as `local-phishing-review-v1` with
+`review-phishing-source` rather than the existing Google-derived source.
+MRF records a dry-run review trace and excludes the candidate from automated
+media enforcement even when its labels appear in a configured blocking list.
+An unlisted result emits no clean media signal. Preview behavior follows the
+existing fail-closed setting; with this limited-coverage provider unknown
+results remain unknown, so do not activate it as an equivalent Google replacement.

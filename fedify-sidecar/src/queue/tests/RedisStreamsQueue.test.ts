@@ -75,6 +75,47 @@ describe("RedisStreamsQueue", () => {
     fakeClients.length = 0;
   });
 
+  it.each([
+    { inbound: false, outbound: false, outboxIntent: false, originReconciliation: false },
+    { inbound: true, outbound: false, outboxIntent: true, originReconciliation: false },
+    { inbound: false, outbound: true, outboxIntent: false, originReconciliation: true },
+  ])("connects and closes only selected blocking readers while preserving all queue groups", async lanes => {
+    const clients = Array.from({ length: 5 }, () => makeClient());
+    fakeClients.push(...clients);
+    const queue = new RedisStreamsQueue({ consumerLanes: lanes });
+    try {
+      for (let cycle = 1; cycle <= 2; cycle++) {
+        await queue.connect();
+        expect(clients[0]!.connect).toHaveBeenCalledTimes(cycle);
+        expect(clients[0]!.xInfoGroups).toHaveBeenCalledTimes(cycle * 4);
+        await queue.getMetrics();
+        expect(clients[0]!.xLen).toHaveBeenCalledTimes(cycle * 8);
+        const methods = [
+          [lanes.inbound, () => queue.consumeInbound()[Symbol.asyncIterator]().next()],
+          [lanes.outbound, () => queue.consumeOutbound()[Symbol.asyncIterator]().next()],
+          [lanes.outboxIntent, () => queue.consumeOutboxIntents()[Symbol.asyncIterator]().next()],
+          [lanes.originReconciliation, () => queue.consumeOriginReconciliation()[Symbol.asyncIterator]().next()],
+        ] as const;
+        for (const [idx, [enabled, read]] of methods.entries()) {
+          const client = clients[idx + 1]!;
+          expect(client.connect).toHaveBeenCalledTimes(enabled ? cycle : 0);
+          if (!enabled) {
+            await expect(read()).rejects.toThrow("Queue consumer lane disabled:");
+            expect(client.xAutoClaim).not.toHaveBeenCalled();
+            expect(client.xReadGroup).not.toHaveBeenCalled();
+          }
+        }
+        await queue.disconnect();
+        expect(clients[0]!.quit).toHaveBeenCalledTimes(cycle);
+        for (const [idx, [enabled]] of methods.entries()) {
+          expect(clients[idx + 1]!.quit).toHaveBeenCalledTimes(enabled ? cycle : 0);
+        }
+      }
+    } finally {
+      await queue.disconnect();
+    }
+  });
+
   it("issues all eight queue gauges together and preserves their individual values", async () => {
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });

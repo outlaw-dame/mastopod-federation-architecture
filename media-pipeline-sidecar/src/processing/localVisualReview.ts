@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { readFile, stat } from 'node:fs/promises';
+import { open } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -67,9 +68,23 @@ export function formatCandidatePdq(value: string): string {
 
 async function loadModel(options: ReviewConfig): Promise<Model> {
   if (!isAbsolute(options.path)) throw Error('Review model path must be absolute');
-  const info = await stat(options.path);
-  if (!info.isFile() || info.size <= 0 || info.size > 16 * 1024 * 1024) throw Error('Review model size outside bound');
-  const bytes = await readFile(options.path);
+  // Validate and read the same descriptor. A replaced or growing file must
+  // not bypass the size bound, and a special file must not stall admission.
+  const file = await open(options.path, constants.O_RDONLY | constants.O_NONBLOCK);
+  let bytes: Buffer;
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.size <= 0 || info.size > 16 * 1024 * 1024) throw Error('Review model size outside bound');
+    const bounded = Buffer.alloc(info.size + 1);
+    let offset = 0;
+    while (offset < bounded.length) {
+      const { bytesRead } = await file.read(bounded, offset, bounded.length - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    if (offset !== info.size) throw Error('Review model size changed during read');
+    bytes = bounded.subarray(0, offset);
+  } finally { await file.close(); }
   if (createHash('sha256').update(bytes).digest('hex') !== VISUAL_MODEL.sha256) throw Error('Review model digest mismatch');
   // Isolated dependency qualification supplies the exact locked WASM packages.
   // No runtime downloads; this path is disabled until the packaged model is admitted.
