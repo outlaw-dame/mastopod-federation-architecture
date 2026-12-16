@@ -4,6 +4,7 @@ import {
   normalizeAndDedupeOutboundTargets,
   OutboundWebhookValidationError,
   resolveOutboundWebhookBackpressureConfigFromEnv,
+  resolveOutboxWebhookAdmission,
   validateApdmWebhookIdentity,
 } from "../outbound-webhook.js";
 
@@ -467,5 +468,21 @@ describe("shared inbox only when it saves requests", () => {
     expect(normalizeAndDedupeOutboundTargets([bob], { maxTargetsPerRequest: 10, sharedInboxMinRecipients: 1 }).targets[0]?.deliveryUrl)
       .toBe(bob.sharedInboxUrl);
     expect(normalizeAndDedupeOutboundTargets([bob], { maxTargetsPerRequest: 10 }).targets[0]?.deliveryUrl).toBe(bob.sharedInboxUrl);
+  });
+});
+
+describe("outbox webhook admission role", () => {
+  it.each([
+    [true, undefined, true],
+    [false, undefined, false],
+    [true, "true", true],
+    [false, "true", true],
+    [true, "false", false],
+    [false, "false", false],
+  ] as const)("worker=%s override=%s -> %s", (worker, explicit, expected) => {
+    expect(resolveOutboxWebhookAdmission(worker, explicit)).toBe(expected);
+  });
+  it.each(["", "TRUE", " false", "1", "typo"])("rejects ambiguous override %s", (value) => {
+    expect(() => resolveOutboxWebhookAdmission(true, value)).toThrow("ENABLE_OUTBOX_WEBHOOK_ADMISSION");
   });
 });

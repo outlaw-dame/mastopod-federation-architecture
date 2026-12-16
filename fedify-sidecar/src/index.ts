@@ -247,6 +247,7 @@ import {
   normalizeAndDedupeOutboundTargets,
   OutboundWebhookValidationError,
   resolveOutboundWebhookBackpressureConfigFromEnv,
+  resolveOutboxWebhookAdmission,
   validateApdmWebhookIdentity,
 } from "./delivery/outbound-webhook.js";
 import { registerMrfAdminIntegration } from "./admin/mrf/integration.js";
@@ -521,6 +522,10 @@ const config = {
   enableOutboundWorker: process.env["ENABLE_OUTBOUND_WORKER"] !== "false",
   enableInboundWorker: process.env["ENABLE_INBOUND_WORKER"] !== "false",
   enableOutboxIntentWorker: process.env["ENABLE_OUTBOX_INTENT_WORKER"] !== "false",
+  enableOutboxWebhookAdmission: resolveOutboxWebhookAdmission(
+    process.env["ENABLE_OUTBOX_INTENT_WORKER"] !== "false",
+    process.env["ENABLE_OUTBOX_WEBHOOK_ADMISSION"],
+  ),
   enableOriginReconciliation:
     process.env["ENABLE_ORIGIN_RECONCILIATION"] !== "false" &&
     process.env["ENABLE_FEDIFY_RUNTIME_INTEGRATION"] === "true",
@@ -2105,6 +2110,7 @@ async function main() {
             originReconcile: dlqOriginReconcileLen,
           },
         },
+        admission: { outboxWebhook: config.enableOutboxWebhookAdmission },
         workers: {
           outbound: config.enableOutboundWorker,
           inbound: config.enableInboundWorker,
@@ -2827,7 +2833,7 @@ async function main() {
         return;
       }
 
-      if (!queue || !config.enableOutboxIntentWorker) {
+      if (!queue || !config.enableOutboxWebhookAdmission) {
         reply.status(503).send({ error: "Service unavailable" });
         return;
       }
@@ -2965,7 +2971,7 @@ async function main() {
         ? metaValue
         : undefined;
 
-      if (!queue || !config.enableOutboxIntentWorker) {
+      if (!queue || !config.enableOutboxWebhookAdmission) {
         promMetrics.outboundWebhookRequestsTotal.inc({ status: "unavailable" });
         reply.status(503).send({ error: "Service unavailable" });
         return;
