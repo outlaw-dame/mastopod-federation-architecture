@@ -55,6 +55,32 @@ describe('bounded profile withdrawal recovery',()=>{
     expect(store.read).not.toHaveBeenCalled();
     expect(purger.content.deleteByAuthor).not.toHaveBeenCalled();
   });
+  it('rejects a malformed durable state anywhere in the page before mutation',async()=>{
+    const {store,purger}=fixture([a,b]);
+    store.listPending.mockResolvedValueOnce([a,{...b,generation:'0'}]);
+    await expect(recoverAtProfileWithdrawalPage(store,purger,{after:null,limit:2})).rejects.toThrow('Invalid withdrawal recovery response');
+    expect(store.read).not.toHaveBeenCalled();
+    expect(purger.content.deleteByAuthor).not.toHaveBeenCalled();
+  });
+  it('retains validated page identities despite subsequent source array mutation',async()=>{
+    const {store,purger}=fixture([a,b]);
+    const rows=[{...a},{...b}];
+    store.listPending.mockResolvedValueOnce(rows);
+    purger.content.deleteByAuthor.mockImplementationOnce(async()=>{
+      rows[1]!.did=c.did;
+      rows.push({...c});
+    });
+    expect(await recoverAtProfileWithdrawalPage(store,purger,{after:null,limit:2})).toMatchObject({
+      examined:2,acknowledged:2,nextAfter:b.did,stopped:false});
+    expect(store.read.mock.calls.map(([did])=>did)).toEqual([a.did,b.did]);
+  });
+  it('reports cancellation at the end of the last attempted item without resetting the cursor',async()=>{
+    const {store,purger}=fixture([a]);
+    const controller=new AbortController();
+    purger.authors.deleteByDid.mockImplementationOnce(async()=>{controller.abort();});
+    expect(await recoverAtProfileWithdrawalPage(store,purger,{after:null,limit:2,signal:controller.signal})).toMatchObject({
+      examined:1,acknowledged:1,nextAfter:a.did,stopped:true});
+  });
   it('distinguishes superseded and already-completed work',async()=>{
     const {store,purger,states}=fixture([a,b]);
     store.read.mockResolvedValueOnce({...a,purge_pending:false});
