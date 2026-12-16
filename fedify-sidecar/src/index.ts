@@ -27,6 +27,7 @@ import { registerRemoteFetchRoute } from "./remote-fetch/routes.js";
 import { evaluateActivityPubSubjectPolicy } from "./mrf/ActivityPubSubjectPolicy.js";
 import {
   RedisStreamsQueue,
+  type QueueConsumerLane,
   createDefaultConfig as createQueueConfig,
   createInboundEnvelope,
   createOutboxIntent,
@@ -854,11 +855,14 @@ function snapshotStartupState() {
   };
 }
 
-function launchFederationWorker(name: string, run: () => Promise<void>): void {
+function launchFederationWorker(name: string, lane: QueueConsumerLane, run: () => Promise<void>): void {
   // A worker's start promise represents its entire consumption loop, not
   // readiness. Do not await it as a startup task or silently swallow exit.
   void superviseCriticalWorker({
-    run,
+    run: async () => {
+      queue?.markConsumerLaunching(lane);
+      try { await run(); } finally { queue?.markConsumerStopped(lane); }
+    },
     shuttingDown: () => shutdownState.active,
     onUnexpectedExit: async kind => {
       // Avoid arbitrary exception payloads in this new lifecycle diagnostic.
@@ -1647,7 +1651,7 @@ async function main() {
       startupTasks.push({
         name: "start outbound worker",
         start: async () => {
-          launchFederationWorker("outbound", () => outboundWorker!.start());
+          launchFederationWorker("outbound", "outbound", () => outboundWorker!.start());
         },
       });
     }
@@ -1680,7 +1684,7 @@ async function main() {
       startupTasks.push({
         name: "start outbox intent worker",
         start: async () => {
-          launchFederationWorker("outbox-intent", () => outboxIntentWorker!.start());
+          launchFederationWorker("outbox-intent", "outboxIntent", () => outboxIntentWorker!.start());
         },
       });
     }
@@ -1692,7 +1696,7 @@ async function main() {
       startupTasks.push({
         name: "start origin reconciliation worker",
         start: async () => {
-          launchFederationWorker("origin-reconciliation", () => originReconciliationWorker!.start());
+          launchFederationWorker("origin-reconciliation", "originReconciliation", () => originReconciliationWorker!.start());
         },
       });
     }
@@ -1859,7 +1863,7 @@ async function main() {
       startupTasks.push({
         name: "start inbound worker",
         start: async () => {
-          launchFederationWorker("inbound", () => inboundWorker!.start());
+          launchFederationWorker("inbound", "inbound", () => inboundWorker!.start());
         },
       });
     }
@@ -1948,6 +1952,7 @@ async function main() {
         version: config.version,
         uptime: process.uptime(),
         startup: snapshotStartupState(),
+        ...(queue ? { localQueueConsumerProgress: queue.getConsumerProgress() } : {}),
         capabilities: providerCapabilitiesDocument.capabilities.map((cap) => ({
           id: cap.id,
           status: cap.status,
@@ -2208,6 +2213,7 @@ async function main() {
         `# HELP fedify_uptime_seconds Uptime in seconds`,
         `# TYPE fedify_uptime_seconds gauge`,
         `fedify_uptime_seconds ${Math.floor(process.uptime())}`,
+        ...queue.renderConsumerProgressMetrics(),
         ...renderOAuthSecurityMetricsLines(),
       ].filter((line) => line.length > 0).join("\n") + "\n";
     });
