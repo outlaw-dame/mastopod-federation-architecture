@@ -1,3 +1,7 @@
+import { mkdtemp, writeFile, rm, rename } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { localPhishingUrlHash } from "./linkSafety.js";
 import { describe, expect, it, vi } from "vitest";
 import {
   canonicalizeUrl,
@@ -344,5 +348,43 @@ describe("linkSafetyFromEnv", () => {
     expect(linkSafetyFromEnv({ SAFE_BROWSING_API_KEY: "a" })?.provider).toBe("safe-browsing");
     expect(linkSafetyFromEnv({ LINK_SAFETY_PROVIDER: "web-risk", WEB_RISK_API_KEY: "b" })?.provider).toBe("web-risk");
     expect(linkSafetyFromEnv({ SAFE_BROWSING_API_KEY: "a", LINK_SAFETY: "false" })).toBeNull();
+  });
+});
+
+describe("offline phishing snapshot", () => {
+  it("matches only exact listed URLs without egress and expires unavailable data", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "local-phishing-"));
+    const file = join(dir, "snapshot.json");
+    let now = 1_000_000;
+    const fetchImpl = vi.fn() as unknown as typeof fetch;
+    const listed = "https://listed.example/login?x=1";
+    const snapshot = { version: 1, source: "Phishing.Database", createdAt: now,
+      expiresAt: now + 180_000, hashes: [localPhishingUrlHash(listed)] };
+    const checker = linkSafetyFromEnv({ LINK_SAFETY_PROVIDER: "local-phishing",
+      LINK_SAFETY_SNAPSHOT_PATH: file, SAFE_BROWSING_API_KEY: "not-used" }, { now: () => now, fetchImpl })!;
+    try {
+      expect(await checker.check(listed)).toEqual({ verdict: "unknown", threats: [], reason: "snapshot-unavailable" });
+      await writeFile(file, JSON.stringify(snapshot));
+      now += 60_000;
+      expect(await checker.check(listed + "#ignored")).toEqual({ verdict: "unsafe", threats: ["SOCIAL_ENGINEERING"] });
+      for (const u of ["https://listed.example/other", "http://listed.example/login?x=1",
+        "https://listed.example/login?x=2", "https://listed.example:8443/login?x=1",
+        "https://sub.listed.example/login?x=1"]) expect((await checker.check(u)).verdict).toBe("safe");
+      await writeFile(file + ".next", "invalid");
+      await rename(file + ".next", file);
+      now += 60_000;
+      expect((await checker.check(listed)).verdict).toBe("unsafe");
+      now += 60_000;
+      expect((await checker.check(listed)).reason).toBe("snapshot-unavailable");
+      expect(fetchImpl).not.toHaveBeenCalled();
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+  it("does not fall back to Google on missing local settings or invalid selection", async () => {
+    const fetchImpl = vi.fn() as unknown as typeof fetch;
+    const checker = linkSafetyFromEnv({ LINK_SAFETY_PROVIDER: "local-phishing", SAFE_BROWSING_API_KEY: "k" }, { fetchImpl })!;
+    expect((await checker.check("https://example.com")).reason).toBe("snapshot-unavailable");
+    expect(linkSafetyFromEnv({ LINK_SAFETY_PROVIDER: "typo", SAFE_BROWSING_API_KEY: "k" })).toBeNull();
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(localPhishingUrlHash("https://user:secret@example.com")).toBeNull();
   });
 });
