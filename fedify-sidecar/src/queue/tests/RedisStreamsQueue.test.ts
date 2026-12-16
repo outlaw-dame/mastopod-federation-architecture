@@ -22,6 +22,7 @@ type FakeRedisClient = {
   xInfoGroups: ReturnType<typeof vi.fn>;
   eval: ReturnType<typeof vi.fn>;
   xPending: ReturnType<typeof vi.fn>;
+  xLen: ReturnType<typeof vi.fn>;
   xAutoClaim: ReturnType<typeof vi.fn>;
   xReadGroup: ReturnType<typeof vi.fn>;
 };
@@ -62,6 +63,7 @@ function makeClient(overrides: Partial<FakeRedisClient> = {}): FakeRedisClient {
     xInfoGroups: vi.fn().mockResolvedValue([{ name: "sidecar-workers" }]),
     eval: fakeEval(),
     xPending: vi.fn().mockResolvedValue({ pending: 0 }),
+    xLen: vi.fn().mockResolvedValue(0),
     xAutoClaim: vi.fn().mockResolvedValue({ messages: [] }),
     xReadGroup: vi.fn().mockResolvedValue([]),
     ...overrides,
@@ -71,6 +73,37 @@ function makeClient(overrides: Partial<FakeRedisClient> = {}): FakeRedisClient {
 describe("RedisStreamsQueue", () => {
   beforeEach(() => {
     fakeClients.length = 0;
+  });
+
+  it("issues all eight queue gauges together and preserves their individual values", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let calls = 0;
+    const xLen = vi.fn(async () => {
+      const value = ++calls;
+      await gate;
+      return value;
+    });
+    const command = makeClient({ xLen });
+    fakeClients.push(command, ...Array.from({ length: 4 }, () => makeClient()));
+    const queue = new RedisStreamsQueue();
+    await queue.connect();
+    const reading = queue.getMetrics();
+    try {
+      expect(xLen).toHaveBeenCalledTimes(8);
+    } finally {
+      release();
+      try {
+        expect(await reading).toEqual({
+          inboundQueueLength: 1, outboundQueueLength: 2,
+          outboxIntentQueueLength: 3, originReconcileQueueLength: 4,
+          dlqInboundLength: 5, dlqOutboundLength: 6,
+          dlqOutboxIntentLength: 7, dlqOriginReconcileLength: 8,
+        });
+      } finally {
+        await queue.disconnect();
+      }
+    }
   });
 
   it("gives simultaneous queue instances unique consumer identities and respects explicit IDs", async () => {
