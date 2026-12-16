@@ -9,6 +9,7 @@ on:
       - 'fedify-sidecar/scripts/proof-redis-stream-trim-acknowledgment.ts'
       - 'fedify-sidecar/scripts/proof-stream-delete-on-ack.ts'
       - 'fedify-sidecar/scripts/proof-queue-process-recovery.ts'
+      - 'fedify-sidecar/scripts/proof-delayed-promotion-role.ts'
       - 'fedify-sidecar/scripts/proof-cached-queue-lua.ts'
       - 'fedify-sidecar/src/delivery/outbox-intent-delay-scheduler.ts'
       - 'fedify-sidecar/src/queue/**'
@@ -128,6 +129,13 @@ jobs:
           REDIS_URL: redis://127.0.0.1:6379
           PROCESS_RECOVERY_PROOF_OUTPUT: ../measurements/redis-stream-retention/process-${{ matrix.evidence }}.json
         run: npm exec -- tsx scripts/proof-queue-process-recovery.ts
+      - name: Prove admission-only versus outbound-role delayed promotion
+        working-directory: fedify-sidecar
+        env:
+          NODE_ENV: production
+          REDIS_URL: redis://127.0.0.1:6379
+          DELAYED_ROLE_PROOF_OUTPUT: ../measurements/redis-stream-retention/delayed-role-${{ matrix.evidence }}.json
+        run: npm exec -- tsx scripts/proof-delayed-promotion-role.ts
       - name: Prove delayed outbox-intent parking and promotion
         working-directory: fedify-sidecar
         env:
