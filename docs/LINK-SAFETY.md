@@ -62,3 +62,41 @@ Google's terms set the rules for warnings shown to people
 - Suggested headlines: social engineering, "Deceptive site ahead"; malware,
   "Visiting this site may harm your computer"; unwanted software, "The site
   ahead may contain harmful programs".
+
+## Offline phishing intelligence (opt-in candidate)
+
+Set `LINK_SAFETY_PROVIDER=local-phishing` and
+`LINK_SAFETY_SNAPSHOT_PATH=/absolute/path/to/phishing-snapshot.json` in
+each service using this provider. No Google API key is needed or consulted.
+There is no fallback to Google. Keep the existing provider until feed
+qualification and downstream warning attribution have been checked.
+
+The local provider uses exact browser URL SHA-256 hashes (scheme, port,
+path and query retained; fragment omitted; credentials refused). Do not
+reuse Google's host/path expression hashes. A match is suspected phishing;
+a miss means not listed in this snapshot, not a guarantee of safety.
+Missing, invalid or expired data returns unknown, not safe. A fresh previous
+snapshot can survive a failed reload, only until its original expiry.
+No URLs, hostnames or hash prefixes are sent outside the process.
+
+The operator-managed, read-only file is a JSON object:
+version: 1, source: "Phishing.Database", createdAt and expiresAt (UTC epoch
+milliseconds, at most 24 hours apart), hashes (nonempty array of lowercase
+64-hex SHA-256 values, at most 100,000). Maximum file size 8 MiB.
+Publish via atomic rename from a trusted updater; no untrusted writer
+may access the directory. No runtime downloads or page crawling. Reloads
+are coalesced and limited to one per minute per process. Source origin,
+checksum, actual publication age, license notices and corpus coverage must
+be verified before generating the snapshot. A hash list alone is not proof
+of source authenticity. Do not refresh expiry on unchanged stale upstream data.
+
+Recommended source: the active exact URL list from
+https://github.com/Phishing-Database/Phishing.Database (MIT; preserve
+upstream notices). Do not import inactive URLs or whole-domain lists as
+exact matches. The repository provides checksums; upstream data licensing
+and terms must be confirmed for the chosen download. This candidate does
+not provide malware, unwanted-software or harmful-app coverage equivalent
+to Google. URLhaus commercial usage requires separate terms review.
+Do not enable until a bounded feed updater, independent accuracy checks,
+and downstream provider-specific attribution are qualified. No private
+URL content is sent to a threat-intelligence service.
