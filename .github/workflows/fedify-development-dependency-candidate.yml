@@ -1,0 +1,115 @@
+name: Fedify development dependency patch candidate
+on:
+  pull_request:
+    branches: [fix/adopt-qualified-protobufjs-6-11-6]
+    paths:
+      - '.github/workflows/fedify-development-dependency-candidate.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      redis:
+        image: valkey/valkey:9.1.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    defaults:
+      run:
+        working-directory: fedify-sidecar
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Capture and qualify the narrowly scoped development dependency update
+        run: |
+          set -euo pipefail
+          cp package-lock.json "$RUNNER_TEMP/dev-before-lock.json"
+          audit() {
+            local phase="$1" scope="$2" rc=0
+            local opts=()
+            if [ "$scope" = production ]; then opts+=(--omit=dev); fi
+            npm audit --package-lock-only --json "${opts[@]}" > "$RUNNER_TEMP/dev-$phase-$scope.json" || rc=$?
+            if [ "$rc" -gt 1 ]; then return "$rc"; fi
+          }
+          audit before full
+          audit before production
+          npm update cross-spawn --package-lock-only --ignore-scripts --no-fund --no-force
+          git diff --exit-code -- package.json
+          audit after full
+          audit after production
+          node --input-type=commonjs - "$RUNNER_TEMP" <<'NODE'
+          const fs=require('node:fs'), assert=require('node:assert/strict');
+          const dir=process.argv[2],read=name=>JSON.parse(fs.readFileSync(dir+'/'+name+'.json','utf8'));
+          const b=read('dev-before-lock'),a=JSON.parse(fs.readFileSync('package-lock.json','utf8'));
+          assert.deepEqual(a.packages[''],b.packages['']);
+          assert.equal(b.packages['node_modules/protobufjs'].version,'6.11.6');
+          assert.equal(b.packages['node_modules/cross-spawn'].version,'7.0.6');
+          assert.equal(a.packages['node_modules/cross-spawn'].version,'7.1.2');
+          assert.equal(a.packages['node_modules/cross-spawn'].dev,true);
+          const delta=[];
+          for(const path of new Set([...Object.keys(b.packages),...Object.keys(a.packages)])){
+            const from=b.packages[path],to=a.packages[path];
+            if(JSON.stringify(from)===JSON.stringify(to))continue;
+            assert.equal(path,'node_modules/cross-spawn','Unexpected lock change: '+path);
+            delta.push({path,from:from?.version,to:to?.version});
+          }
+          console.log('DEV_PATCH_LOCK_DELTA='+JSON.stringify(delta));
+          for(const scope of ['full','production']){
+            const before=read('dev-before-'+scope),after=read('dev-after-'+scope);
+            for(const v of [before,after]){
+              assert.ok(!v.error&&v.vulnerabilities&&v.metadata?.vulnerabilities);
+              for(const k of ['info','low','moderate','high','critical','total'])
+                assert.ok(Number.isSafeInteger(v.metadata.vulnerabilities[k])&&v.metadata.vulnerabilities[k]>=0);
+            }
+            const old=before.metadata.vulnerabilities,next=after.metadata.vulnerabilities;
+            console.log('DEV_PATCH_AUDIT='+JSON.stringify({scope,before:old,after:next}));
+            const rank={info:0,low:1,moderate:2,high:3,critical:4};
+            for(const [name,f] of Object.entries(after.vulnerabilities)){
+              const prior=before.vulnerabilities[name];
+              assert.ok(prior&&Object.hasOwn(rank,f.severity)&&Object.hasOwn(rank,prior.severity)&&rank[f.severity]<=rank[prior.severity],scope+' new or worsened finding: '+name);
+            }
+            for(const threshold of [1,2,3,4]){
+              const count=x=>Object.keys(rank).filter(k=>rank[k]>=threshold).reduce((n,k)=>n+x[k],0);
+              assert.ok(count(next)<=count(old),scope+' cumulative regression '+threshold);
+            }
+            assert.ok(next.total<=old.total);
+            assert.equal(next.critical,0);
+            if(scope==='production')assert.deepEqual(next,old);
+          }
+          NODE
+          sha256sum "$RUNNER_TEMP/dev-before-lock.json" package-lock.json
+          cp package-lock.json "$RUNNER_TEMP/dev-candidate-lock.json"
+      - name: Verify development tooling and sidecar compatibility
+        run: |
+          set -euo pipefail
+          npm ci
+          node --input-type=commonjs <<'NODE'
+          const assert=require('node:assert/strict');
+          const spawn=require('cross-spawn');
+          const result=spawn.sync(process.execPath,['-e','process.stdout.write("ok")'],{encoding:'utf8',timeout:5000});
+          assert.equal(result.status,0);
+          assert.equal(result.stdout,'ok');
+          console.log('DEV_PATCH_TOOLING_SMOKE_OK');
+          NODE
+          npm run lint
+          npm run check:fast
+          cmp package-lock.json "$RUNNER_TEMP/dev-candidate-lock.json"
+          git diff --exit-code -- package.json
+      - name: Retain candidate and audit evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fedify-dev-patch-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dev-*.json
+          if-no-files-found: error
+          retention-days: 14
