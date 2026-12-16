@@ -30,6 +30,9 @@ try {
       assert.equal(await journal.append(seq - 1, bytes, authority), "appended");
     }
     assert.equal(await journal.append(128, encodeVerifiedLabelFrame(129, fixture, authority), authority), "full");
+    // #389 integrates the authority-bound cursor API. Refusal must leave
+    // the verified checkpoint unchanged before crossing the process boundary.
+    assert.equal(await journal.cursor(authority), 128);
     await writeFile(path, publicKey.export({ type: "spki", format: "pem" }), { flag: "wx" });
   } else {
     const authority = { ...identity, key: createPublicKey(await readFile(path)) };
