@@ -25,9 +25,10 @@ const payload = config.outboundStreamKey + ":delayed-payload:v1";
 const keys = [...Object.entries(config).filter(([k]) => k.endsWith("StreamKey")).map(([,v]) => String(v)), schedule, payload];
 const producer = new RedisStreamsQueue({ ...config, consumerLanes: { inbound: false, outbound: false, outboxIntent: false, originReconciliation: false } });
 const worker = new RedisStreamsQueue({ ...config, consumerLanes: { inbound: false, outbound: true, outboxIntent: false, originReconciliation: false } });
+const worker2 = new RedisStreamsQueue({ ...config, consumerLanes: { inbound: false, outbound: true, outboxIntent: false, originReconciliation: false } });
 const admin = createClient({ url: redisUrl });
 admin.on("error", () => {});
-const watchdog = setTimeout(() => { console.error("role promotion proof deadline exceeded"); process.exit(1); }, 25_000);
+const watchdog = setTimeout(() => { console.error("role promotion proof deadline exceeded"); process.exit(1); }, 35_000);
 try {
   await admin.connect();
   await producer.connect();
@@ -56,12 +57,78 @@ try {
   await iterator.return?.();
   await new Promise(resolve => setTimeout(resolve, 600));
   assert(await admin.xLen(config.outboundStreamKey) === 0 && await admin.zCard(schedule) === 0, "duplicate or residual work");
-  const evidence = { ok: true, producerRetainedDueWork: true, workerPromotedExactlyOnce: true, payloadPreserved: true, acknowledgedAndDeleted: true, scope: "two independent queue instances; no HTTP deliveries" };
+  // Second arm: full ready stream, a scheduled backlog, and competing
+  // outbound owners. The producers/consumers share a disposable group.
+  await worker.disconnect();
+  const immediate = Array.from({ length: config.maxStreamLength }, (_, index) => ({
+    ...job, jobId: stem + ":ready:" + index, notBeforeMs: 0,
+  }));
+  await producer.enqueueOutboundBatch(immediate);
+  const dueAt = Date.now() + 3_000;
+  const delayed = Array.from({ length: 8 }, (_, index) => ({
+    ...job, jobId: stem + ":delayed:" + index, notBeforeMs: dueAt,
+  }));
+  await producer.enqueueOutboundBatch(delayed);
+  assert(await admin.xLen(config.outboundStreamKey) === config.maxStreamLength, "ready-capacity setup failed");
+  assert(await admin.zCard(schedule) === delayed.length, "delayed capacity setup failed");
+  await new Promise(resolve => setTimeout(resolve, Math.max(0, dueAt + 600 - Date.now())));
+  await Promise.all([worker.connect(), worker2.connect()]);
+  assert(await admin.xLen(config.outboundStreamKey) === config.maxStreamLength, "competing owners overflowed full ready stream");
+  assert(await admin.zCard(schedule) === delayed.length && await admin.hLen(payload) === delayed.length,
+    "owners removed due work despite full ready stream");
+
+  const expected = new Map([...immediate, ...delayed].map(item => [item.jobId, item]));
+  const seen = new Set<string>();
+  let maxObserved = config.maxStreamLength;
+  const drain = async (client: RedisStreamsQueue) => {
+    const reader = client.consumeOutbound()[Symbol.asyncIterator]();
+    try {
+      for (let i = 0; i < expected.size / 2; i++) {
+        const entry = await reader.next();
+        assert(!entry.done, "competing worker returned early");
+        const actual = entry.value.job;
+        const original = expected.get(actual.jobId);
+        assert(original && !seen.has(actual.jobId), "competing worker observed duplicate or unexpected job");
+        assert(actual.activity === original.activity && actual.activityId === original.activityId
+          && actual.actorUri === original.actorUri && actual.targetInbox === original.targetInbox
+          && actual.targetDomain === original.targetDomain && actual.attempt === original.attempt
+          && actual.maxAttempts === original.maxAttempts && actual.notBeforeMs === original.notBeforeMs
+          && typeof actual.meta?.apdmFirstQueuedAtMs === "number", "competing promotion changed job payload");
+        seen.add(actual.jobId);
+        // Give each owner a periodic promotion opportunity as ready capacity
+        // becomes available, then assert the observed cap during the drain.
+        await client.ack("outbound", entry.value.messageId);
+        const length = await admin.xLen(config.outboundStreamKey);
+        maxObserved = Math.max(maxObserved, length);
+        assert(length <= config.maxStreamLength, "ready capacity exceeded during concurrent promotion");
+      }
+    } finally { await reader.return?.(); }
+  };
+  await Promise.all([drain(worker), drain(worker2)]);
+  await new Promise(resolve => setTimeout(resolve, 600));
+  assert(seen.size === expected.size, "some due jobs did not drain");
+  assert(await admin.xLen(config.outboundStreamKey) === 0 && await admin.zCard(schedule) === 0
+    && await admin.hLen(payload) === 0, "competing promotion left residual work");
+  assert(Number((await admin.xPending(config.outboundStreamKey, config.consumerGroup)).pending) === 0,
+    "competing promotion left pending work");
+  assert((await admin.xInfoGroups(config.outboundStreamKey)).length === 1, "competing owners created separate groups");
+
+  const evidence = {
+    ok: true, producerRetainedDueWork: true, workerPromotedExactlyOnce: true, payloadPreserved: true, acknowledgedAndDeleted: true,
+    concurrentPromotion: {
+      outboundOwners: 2, readyCapacity: config.maxStreamLength, initialReady: immediate.length,
+      initialDelayed: delayed.length, fullReadyRetainedDueWork: true, consumed: seen.size,
+      maxObservedReady: maxObserved, noDuplicateOrResidualWork: true,
+    },
+    scope: "same-process independent queue instances; short bounded fixture; no HTTP deliveries or hosted throughput",
+  };
   const output = process.env["DELAYED_ROLE_PROOF_OUTPUT"];
   if (output) await writeFile(output, JSON.stringify(evidence, null, 2));
   console.log(JSON.stringify(evidence));
 } finally {
-  await Promise.allSettled([worker.disconnect(), producer.disconnect()]);
+  const closed = await Promise.allSettled([worker.disconnect(), worker2.disconnect(), producer.disconnect()]);
   if (admin.isOpen) { try { await admin.del(keys); } finally { await admin.quit(); } }
   clearTimeout(watchdog);
+  const failedClose = closed.find(result => result.status === "rejected");
+  if (failedClose?.status === "rejected") throw failedClose.reason;
 }
