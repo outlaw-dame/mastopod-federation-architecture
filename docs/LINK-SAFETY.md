@@ -182,3 +182,33 @@ representativeness or correctness. This is not a runtime provider change,
 an activation gate by itself or evidence of malware coverage. Synthetic
 CI tests validate evaluator behavior only; independently curated corpus
 measurements are still required.
+
+### Source qualification observation — 2026-12-16
+
+A review of the upstream README and license (without fetching any listed
+site or feed contents) found the following distinct source metadata:
+
+- [Phishing.Database README](https://github.com/Phishing-Database/Phishing.Database)
+  displayed version V.2026-12-13.19 and a 60,648 count of active-now links,
+  which is not the same named artifact as the published active-links
+  download. Do not treat a README timestamp or count as the authenticated
+  publication timestamp or entry count of a particular downloaded artifact.
+  The displayed date is older than our 24-hour publication limit on the
+  review date; it cannot justify a fresh snapshot.
+- [Checksum repository](https://github.com/Phishing-Database/checksums):
+  upstream documents checksums for named artifacts. Verify the exact artifact,
+  checksum binding and actual publication time before signing an operator
+  attestation; never substitute the active-now figure for that artifact.
+- [Repository license](https://github.com/Phishing-Database/Phishing.Database/blob/master/LICENSE):
+  MIT software and documentation license. Confirm data provenance and
+  rights for the chosen artifact, including any third-party contributions,
+  before commercial publication or integration.
+- [OpenPhish terms](https://www.openphish.com/terms.html) restrict commercial
+  use; do not silently use its free service in a commercial deployment.
+- [URLhaus community API](https://urlhaus.abuse.ch/api/) is malware-focused,
+  and commercial use may require a paid subscription. It is not interchangeable
+  with active phishing URLs and is not included by this candidate.
+
+These are source-selection observations, not a feed authenticity, license
+clearance, accuracy or equivalence proof. No source data was downloaded,
+no feed refresh was scheduled, and no existing provider was replaced.
