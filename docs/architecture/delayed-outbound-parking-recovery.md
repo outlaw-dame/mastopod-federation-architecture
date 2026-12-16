@@ -1,0 +1,7 @@
+# Delayed outbound parking connection lifetime
+
+The core reader already fences its own blocking reads across a connection change. The durability wrapper can spend additional time parking a future entry or persisting expired work to a DLQ. Those waits must also respect the connection lifetime.
+
+Each connection now owns a local abort signal. Disconnect cancels parking/DLQ retry sleeps, including when the delayed client was not opened. A reopened connection uses a new signal. An old iterator does not dispatch, retry parking, or issue another source acknowledgement after its signal is aborted. This does not cancel or undo a broker operation already sent: if atomic parking succeeded, the source was already safely handed off; if it did not or its outcome is uncertain, the pending entry remains eligible for normal recovery. If DLQ persistence finished but ACK was not submitted, the source is deliberately left pending. Duplicate DLQ records remain possible after interruption; do not claim exactly-once DLQ effects.
+
+The retry and expiration policies, capacity enforcement, claim age, and durable admission contracts are unchanged. No new background timer or periodic broker operation is introduced. Tests exercise cancellation during a retry sleep, late failed parking settlement after reconnect, and late DLQ persistence without a stale ACK. A real hosted recovery exercise remains separate from these deterministic lifecycle tests.
