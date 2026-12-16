@@ -20,6 +20,15 @@ It records demonstrated implementation scope separately from live behavior.
 | Offline link snapshot publisher | PR #416, exact head e84f61ed2a35dd8358bba24dc49482ee662944a9 | Merged after three workflows passed. Optional operator Ed25519 attestation, locked monotonic publication, durable atomic replacement and conflicting repeat-generation refusal. Operator signature is not an upstream signature or proof of feed rights; no scheduled refresh, independent accuracy or activation |
 | Native video reference qualification | PR #417 | Merged after corrected exact head 474a4ab576b6e1576310b4fa9e9675c3f0ff23f1 passed both workflows; Codex P2 build finding resolved. Native reference run 49809447523: two synthetic 4-second clips, vPDQ 4 frames per clip, repeat deterministic and distinct control, 5.58–15.84 ms; TMK repeated bytes identical and distinct control, 263344 bytes, 63.66–63.83 ms. Whole proof peak RSS 66208 KiB. Reference-only, not app conformance, independently measured accuracy or production throughput |
 
+## 2026-12-16 — additional qualification evidence
+
+| Area | Evidence | Remaining acceptance gate |
+| --- | --- | --- |
+| Aggregate-only link coverage | PR #421, exact head d27251381686c46c7a15d6e9d367adc9bdcae3de; AP interoperability, Fedify fast checks and federation delivery all passed | Merged. Four synthetic controls exercised real offline provider decisions and no-egress invariant. Independently annotated actual corpus, source rights and freshness remain unqualified. No runtime activation |
+| Visual classifier evidence | PR #422, exact head 49a89be31c033da111c4afaae4dfe0ecfb244990; Media Pipeline Fast Checks run 49812267394 | Merged. Wilson uncertainty intervals, reviewed versus total truth support and missingness; five local synthetic metrics tests passed. No independent image/video corpus measurement or activation |
+
+Prior merge push checks: #415 federation delivery passed (two older checks superseded); #416 all three push workflows passed; #417 both push workflows passed. Do not interpret superseded checks as successful separate executions.
+
 ## Boundaries
 
 Retain the existing MRF policy authority, media workers, labeler-specific
