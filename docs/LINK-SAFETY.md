@@ -74,7 +74,7 @@ qualification and downstream warning attribution have been checked.
 The local provider uses exact browser URL SHA-256 hashes (scheme, port,
 path and query retained; fragment omitted; credentials refused). Do not
 reuse Google's host/path expression hashes. A match is suspected phishing;
-a miss means not listed in this snapshot, not a guarantee of safety.
+a miss returns unknown with reason `not-listed`; it is not a guarantee of safety.
 Missing, invalid or expired data returns unknown, not safe. A fresh previous
 snapshot can survive a failed reload, only until its original expiry.
 No URLs, hostnames or hash prefixes are sent outside the process.
@@ -85,7 +85,9 @@ milliseconds, at most 24 hours apart), hashes (nonempty array of lowercase
 64-hex SHA-256 values, at most 100,000). Maximum file size 8 MiB.
 Publish via atomic rename from a trusted updater; no untrusted writer
 may access the directory. No runtime downloads or page crawling. Reloads
-are coalesced and limited to one per minute per process. Source origin,
+are coalesced and limited to one per minute per process. Both compiler and
+runtime require absolute paths and bounded regular-file reads. An existing
+publication generation cannot change its expiry or contents during reload. Source origin,
 checksum, actual publication age, license notices and corpus coverage must
 be verified before generating the snapshot. A hash list alone is not proof
 of source authenticity. Do not refresh expiry on unchanged stale upstream data.

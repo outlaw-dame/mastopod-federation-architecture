@@ -372,11 +372,14 @@ describe("offline phishing snapshot", () => {
       expect(await checker.check(listed + "#ignored")).toEqual({ verdict: "unsafe", threats: ["SOCIAL_ENGINEERING"] });
       for (const u of ["https://listed.example/other", "http://listed.example/login?x=1",
         "https://listed.example/login?x=2", "https://listed.example:8443/login?x=1",
-        "https://sub.listed.example/login?x=1"]) expect((await checker.check(u)).verdict).toBe("safe");
-      await writeFile(file + ".next", "invalid");
+        "https://sub.listed.example/login?x=1"]) expect(await checker.check(u)).toEqual({ verdict: "unknown", threats: [], reason: "not-listed" });
+      await writeFile(file + ".next", JSON.stringify({ ...snapshot, expiresAt: snapshot.expiresAt + 60_000,
+        hashes: [localPhishingUrlHash("https://other.example/")] }));
       await rename(file + ".next", file);
       now += 60_000;
       expect((await checker.check(listed)).verdict).toBe("unsafe");
+      await writeFile(file + ".next", "invalid");
+      await rename(file + ".next", file);
       now += 60_000;
       expect((await checker.check(listed)).reason).toBe("snapshot-unavailable");
       expect(fetchImpl).not.toHaveBeenCalled();
@@ -387,6 +390,8 @@ describe("offline phishing snapshot", () => {
     const checker = linkSafetyFromEnv({ LINK_SAFETY_PROVIDER: "local-phishing", SAFE_BROWSING_API_KEY: "k" }, { fetchImpl })!;
     expect((await checker.check("https://example.com")).reason).toBe("snapshot-unavailable");
     expect(linkSafetyFromEnv({ LINK_SAFETY_PROVIDER: "typo", SAFE_BROWSING_API_KEY: "k" })).toBeNull();
+    const relative = linkSafetyFromEnv({ LINK_SAFETY_PROVIDER: "local-phishing", LINK_SAFETY_SNAPSHOT_PATH: "relative.json" }, { fetchImpl })!;
+    expect((await relative.check("https://example.com")).reason).toBe("snapshot-unavailable");
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(localPhishingUrlHash("https://user:secret@example.com")).toBeNull();
   });

@@ -31,6 +31,8 @@
  */
 import { createHash } from "node:crypto";
 import { open } from "node:fs/promises";
+import { constants } from "node:fs";
+import { isAbsolute } from "node:path";
 import { domainToASCII } from "node:url";
 
 // ---------------------------------------------------------------------------
@@ -373,7 +375,7 @@ export interface LinkVerdict {
   /** "unknown": not an http(s) link, no key, or the provider couldn't answer. */
   verdict: "safe" | "unsafe" | "unknown";
   threats: LinkThreat[];
-  reason?: "not-http" | "no-key" | "provider-error" | "snapshot-unavailable";
+  reason?: "not-http" | "no-key" | "provider-error" | "snapshot-unavailable" | "not-listed";
 }
 
 /** What a warning shown to people must carry (Safe Browsing's user-warning rules). */
@@ -427,10 +429,10 @@ class LocalPhishingSnapshot {
       return { verdict: "unknown", threats: [], reason: "snapshot-unavailable" };
     return snapshot.hashes.has(hash)
       ? { verdict: "unsafe", threats: ["SOCIAL_ENGINEERING"] }
-      : { verdict: "safe", threats: [] };
+      : { verdict: "unknown", threats: [], reason: "not-listed" };
   }
   private async reload(): Promise<void> {
-    const handle = await open(this.path, "r");
+    const handle = await open(this.path, constants.O_RDONLY | constants.O_NONBLOCK);
     try {
       const stat = await handle.stat();
       if (!stat.isFile() || stat.size < 1 || stat.size > MAX_SNAPSHOT_BYTES) throw Error("Invalid phishing snapshot size");
@@ -453,7 +455,17 @@ class LocalPhishingSnapshot {
           !Array.isArray(hashes) || hashes.length === 0 || hashes.length > MAX_SNAPSHOT_ENTRIES ||
           hashes.some(hash => typeof hash !== "string" || !/^[0-9a-f]{64}$/u.test(hash)))
         throw Error("Invalid phishing snapshot");
-      this.current = { createdAt, expiresAt, hashes: new Set(hashes as string[]) };
+      const nextHashes = new Set(hashes as string[]);
+      if (nextHashes.size !== hashes.length) throw Error("Duplicate phishing snapshot hashes");
+      // A publication timestamp identifies an immutable source generation.
+      // Do not extend its expiry or replace its contents on a same-generation reload.
+      if (this.current && createdAt === this.current.createdAt) {
+        if (expiresAt !== this.current.expiresAt || nextHashes.size !== this.current.hashes.size ||
+            [...nextHashes].some(hash => !this.current!.hashes.has(hash)))
+          throw Error("Conflicting phishing snapshot generation");
+        return;
+      }
+      this.current = { createdAt, expiresAt, hashes: nextHashes };
     } finally { await handle.close(); }
   }
 }
@@ -539,7 +551,7 @@ export class LinkSafetyChecker {
   public constructor(private readonly options: LinkSafetyCheckerOptions) {
     this.provider = options.provider;
     this.now = options.now ?? Date.now;
-    this.localSnapshot = options.provider === "local-phishing" && options.localSnapshotPath
+    this.localSnapshot = options.provider === "local-phishing" && options.localSnapshotPath && isAbsolute(options.localSnapshotPath)
       ? new LocalPhishingSnapshot(options.localSnapshotPath, this.now) : undefined;
     this.cache = options.cache ?? memoryLinkSafetyCache(50_000, this.now);
     this.fetchImpl = options.fetchImpl ?? fetch;
