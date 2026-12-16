@@ -144,6 +144,7 @@ npm exec -- vitest run \
   src/federation/fep8fcf/FollowersSyncService.singleflight.test.ts \
   src/federation/tests/FedifyFastifyBridge.test.ts \
   src/federation/tests/FedifyFederationAdapterOutbound.test.ts \
+  src/federation/tests/FedifyNativeQueueContract.test.ts \
   src/federation/tests/Phase5OutboundProtocolMatrix.test.ts \
   src/delivery/tests/FederationRuntimeAdapterParity.test.ts \
   src/delivery/tests/LegacyHttpSignatureVerifier.test.ts \
