@@ -25,6 +25,7 @@ npm exec -- vitest run \
   src/adsp/tests/RemoteFixtureSettlement.test.ts \
   src/queue/tests/RedisStreamsQueue.test.ts \
   src/queue/consumer-poll-progress.test.ts \
+  src/metrics/queue-scrape-snapshot.test.ts \
   src/queue/tests/RedisStreamPayloadCodec.test.ts \
   src/queue/tests/RedisStreamsQueueCompression.test.ts \
   src/queue/tests/DelayedOutboundQueue.test.ts \
