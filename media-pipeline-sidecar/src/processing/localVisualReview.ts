@@ -58,6 +58,13 @@ export function videoSampleSeconds(duration: number): number[] {
   const count = Math.min(MAX_FRAMES, Math.max(1, Math.ceil(duration)));
   return Array.from({ length: count }, (_, i) => duration * ((i + .5) / count));
 }
+// pdq-wasm 0.1.0 prints w[0] first. Native Hash256::format prints
+// w[15] first, preserving the byte order inside each 16-bit word.
+export function formatCandidatePdq(value: string): string {
+  if (typeof value !== 'string' || !/^[a-fA-F0-9]{64}$/.test(value)) throw Error('Invalid PDQ candidate hash');
+  return value.toLowerCase().match(/.{4}/g)!.reverse().join('');
+}
+
 async function loadModel(options: ReviewConfig): Promise<Model> {
   if (!isAbsolute(options.path)) throw Error('Review model path must be absolute');
   const info = await stat(options.path);
@@ -93,8 +100,8 @@ async function loadModel(options: ReviewConfig): Promise<Model> {
     },
     hash(rgb) {
       const value = PDQ.hash({ data: new Uint8Array(rgb), width: SIDE, height: SIDE, channels: 3 });
-      const hash = String(PDQ.toHex(value.hash)).toLowerCase();
-      if (!/^[a-f0-9]{64}$/.test(hash) || !Number.isInteger(value.quality) || value.quality < 0 || value.quality > 100) throw Error('Invalid PDQ candidate output');
+      const hash = formatCandidatePdq(PDQ.toHex(value.hash));
+      if (!Number.isInteger(value.quality) || value.quality < 0 || value.quality > 100) throw Error('Invalid PDQ candidate output');
       return { hash, quality: value.quality };
     },
   };
@@ -123,7 +130,7 @@ export function summarizeVisualReview(frames: Array<{ at: number; scores: Visual
   }, {
     source: PDQ_SOURCE, labels: ['review-pdq-candidate'],
     // Resized frame hashes are not qualified PDQ reference hashes or a vPDQ verdict.
-    raw: { format: 'pdq-resized-224-candidate-v1', frames: frames.map(frame => ({ at: frame.at, ...frame.fingerprint })) },
+    raw: { format: 'pdq-resized-224-candidate-v2', frames: frames.map(frame => ({ at: frame.at, ...frame.fingerprint })) },
   }];
 }
 

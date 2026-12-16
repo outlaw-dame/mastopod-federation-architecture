@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { rgbToTensorValues, parseVisualScores, videoSampleSeconds, summarizeVisualReview, reviewPublicImage } from '../src/processing/localVisualReview';
+import { formatCandidatePdq, rgbToTensorValues, parseVisualScores, videoSampleSeconds, summarizeVisualReview, reviewPublicImage } from '../src/processing/localVisualReview';
 import { runSafetyAdapters, serializeSafetySignals, parseSafetySignals } from '../src/adapters/safetySignals';
 
 test('private and unspecified visibility cannot call external safety adapters', async () => {
@@ -41,5 +41,12 @@ test('private images never enter the experimental model even when a path is conf
   } finally {
     if (old === undefined) delete process.env.MEDIA_LOCAL_VISUAL_REVIEW_MODEL_PATH;
     else process.env.MEDIA_LOCAL_VISUAL_REVIEW_MODEL_PATH = old;
+  }
+});
+
+test('PDQ candidate serializes native 16-bit words without swapping their bytes', () => {
+  assert.equal(formatCandidatePdq('1234' + '0000'.repeat(14) + 'ABCD'), 'abcd' + '0000'.repeat(14) + '1234');
+  for (const invalid of ['a'.repeat(63), 'a'.repeat(65), 'x'.repeat(64)]) {
+    assert.throws(() => formatCandidatePdq(invalid));
   }
 });
