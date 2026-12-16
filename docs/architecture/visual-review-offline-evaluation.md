@@ -1,0 +1,46 @@
+# Offline visual review qualification
+
+The existing local visual review decision is measured without a second
+classifier, database, worker, API, or network request. This is an offline
+operator evaluation, not runtime admission or a new moderation policy.
+
+Run from the media-pipeline-sidecar checkout in a qualified environment
+with the exact verified local model and candidate dependency versions.
+Provide an absolute directory of explicitly permitted public images and
+an absolute JSON manifest, both read-only. Curate labels independently
+before evaluating; do not tune thresholds on the final held-out corpus.
+
+```json
+{
+  "publicCorpus": true,
+  "samples": [
+    {
+      "file": "fixture.png",
+      "sha256": "<verified-image-sha256>",
+      "expected": { "nsfw": false, "nsfl": false }
+    }
+  ]
+}
+```
+
+```sh
+node --import tsx scripts/evaluateLocalVisualReview.ts /trusted/corpus /trusted/manifest.json
+```
+
+Use separate positive and negative examples for each review label. The
+tool reports per-label TP, FP, TN, FN, precision, recall, specificity,
+false-positive rate and F1. Unavailable review never counts as negative.
+A run fails when any decision is unavailable or a class lacks positive
+or negative support. Ratios with zero denominator are null. Only aggregate
+results, model identity, manifest digest and elapsed time are emitted.
+The evaluator validates bounded regular files, exact per-image digests,
+unique names and hashes, and a maximum of 256 images at 8 MiB each.
+
+Corpus attestation is an operator responsibility, not automatic proof of
+permission, representativeness, independence, or annotation quality.
+Keep any sensitive source media outside CI, and do not upload images or
+sample identifiers. Evaluate separate consented, lawful, representative
+public corpora and report denominator and annotation limitations. Use
+independent review of false positives and class-specific performance before
+any activation assessment. No new activation threshold is supplied by
+this utility. Sampled-video and audio accuracy require separate corpora.
