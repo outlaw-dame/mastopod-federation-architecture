@@ -1,11 +1,14 @@
-import { mkdtemp, writeFile, rm, rename } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { mkdtemp, writeFile, rm, rename, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { localPhishingUrlHash } from "./linkSafety.js";
 import { describe, expect, it, vi } from "vitest";
 import {
   canonicalizeUrl,
   LinkSafetyChecker,
+  localPhishingUrlHash,
   linkSafetyFromEnv,
   memoryLinkSafetyCache,
   sha256,
@@ -387,4 +390,26 @@ describe("offline phishing snapshot", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(localPhishingUrlHash("https://user:secret@example.com")).toBeNull();
   });
+});
+
+describe("offline phishing snapshot compilation", () => {
+  it("publishes only checksum-matching, fresh source data atomically", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "local-phishing-build-"));
+    const input = join(dir, "input.txt"), output = join(dir, "output.json");
+    const rows = "https://listed.example/login\nhttps://listed.example/login\n# comment\n";
+    const checksum = createHash("sha256").update(rows).digest("hex");
+    const publication = new Date(Date.now() - 1000).toISOString();
+    const run = (sha: string, stamp: string) => promisify(execFile)(process.execPath,
+      ["--import", "tsx", "scripts/build-local-phishing-snapshot.ts", input, output, sha, stamp],
+      { timeout: 10_000 });
+    try {
+      await writeFile(input, rows);
+      await run(checksum, publication);
+      const before = await readFile(output, "utf8");
+      expect(JSON.parse(before).hashes).toEqual([localPhishingUrlHash("https://listed.example/login")]);
+      await expect(run("0".repeat(64), publication)).rejects.toThrow();
+      await expect(run(checksum, "2000-01-01T00:00:00.000Z")).rejects.toThrow();
+      expect(await readFile(output, "utf8")).toBe(before);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  }, 20_000);
 });
