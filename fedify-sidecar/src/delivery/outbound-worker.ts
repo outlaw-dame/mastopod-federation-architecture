@@ -311,9 +311,12 @@ export class OutboundWorker {
     for await (const { messageId, job } of this.queue.consumeOutbound()) {
       if (!this.isRunning) break;
 
-      while (this.activeJobs >= this.config.concurrency) {
+      while (this.isRunning && this.activeJobs >= this.config.concurrency) {
         await this.sleep(100);
       }
+      // The read may already be pending in Valkey. Leave it unacknowledged
+      // for recovery rather than dispatching new work during shutdown.
+      if (!this.isRunning) break;
 
       this.processJob(messageId, job).catch(err => {
         logger.error("Unhandled error in job processing", { jobId: job.jobId, error: err.message });

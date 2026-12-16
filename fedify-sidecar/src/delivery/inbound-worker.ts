@@ -1045,9 +1045,12 @@ export class InboundWorker {
       if (!this.isRunning) break;
 
       // Respect concurrency limit
-      while (this.activeJobs >= this.config.concurrency) {
+      while (this.isRunning && this.activeJobs >= this.config.concurrency) {
         await this.sleep(100);
       }
+      // The read may already be pending in Valkey. Leave it unacknowledged
+      // for recovery rather than dispatching new work during shutdown.
+      if (!this.isRunning) break;
 
       // Process envelope (don't await - run concurrently)
       this.processEnvelope(messageId, envelope).catch(err => {

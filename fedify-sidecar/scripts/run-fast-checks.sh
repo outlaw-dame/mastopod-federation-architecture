@@ -28,6 +28,7 @@ npm exec -- vitest run \
   src/queue/tests/RedisStreamsQueueCompression.test.ts \
   src/queue/tests/DelayedOutboundQueue.test.ts \
   src/delivery/tests/ApdmReplayHorizon.test.ts \
+  src/delivery/tests/FederationWorkerShutdownFence.test.ts \
   src/delivery/tests/DurableHandoffIdempotency.test.ts \
   src/delivery/tests/OutboundDeliveryClaimRetention.test.ts \
   src/delivery/tests/OutboundNotBeforeScheduling.test.ts \
