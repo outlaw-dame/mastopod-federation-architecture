@@ -1,0 +1,35 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { VisualReviewMetrics, parseVisualCorpusManifest } from '../scripts/visualReviewMetrics';
+test('aggregates multi-label decisions independently',()=>{
+  const m=new VisualReviewMetrics();
+  m.add({nsfw:true,nsfl:false},{nsfw:true,nsfl:true});
+  m.add({nsfw:true,nsfl:true},{nsfw:false,nsfl:true});
+  m.add({nsfw:false,nsfl:true},{nsfw:true,nsfl:false});
+  m.add({nsfw:false,nsfl:false},{nsfw:false,nsfl:false});
+  const r=m.result();
+  assert.equal(r.complete,true);
+  assert.equal(r.samples,4);
+  for(const c of [r.nsfw,r.nsfl]){
+    assert.deepEqual([c.tp,c.fp,c.tn,c.fn],[1,1,1,1]);
+    assert.deepEqual([c.precision,c.recall,c.falsePositiveRate,c.f1],[.5,.5,.5,.5]);
+  }
+});
+test('unavailable review does not become a negative prediction',()=>{
+  const m=new VisualReviewMetrics();
+  assert.equal(m.result().complete,false);
+  m.add({nsfw:true,nsfl:false},null);
+  const r=m.result();
+  assert.equal(r.complete,false);
+  assert.equal(r.unavailable,1);
+  assert.equal(r.nsfw.fn,0);
+  assert.equal(r.nsfw.recall,null);
+  assert.equal(r.nsfl.falsePositiveRate,null);
+});
+test('requires explicit public corpus and unique digests and identities',()=>{
+  const sample={file:'fixture.png',sha256:'a'.repeat(64),expected:{nsfw:false,nsfl:false}};
+  assert.deepEqual(parseVisualCorpusManifest({publicCorpus:true,samples:[sample]}),[sample]);
+  assert.throws(()=>parseVisualCorpusManifest({publicCorpus:false,samples:[sample]}));
+  assert.throws(()=>parseVisualCorpusManifest({publicCorpus:true,samples:[sample,{...sample,file:'other.png'}]}));
+  assert.throws(()=>parseVisualCorpusManifest({publicCorpus:true,samples:[{...sample,expected:{nsfw:false}}]}));
+});
