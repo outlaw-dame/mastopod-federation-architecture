@@ -22,8 +22,9 @@ describe('verified AP origin search consent candidate',()=>{
     expect(evaluateApOriginConsent(identity,{...post,searchableBy:['https://origin.example/private']},actor).decision).toBe('deny');
   });
   it('refuses missing, conflicting or unrelated authority rather than inferring withdrawal',()=>{
-    for(const bad of [null,{...post,id:'https://origin.example/notes/other'},{...post,attributedTo:[actorUri,'https://origin.example/users/bob']}])
+    for(const bad of [null,{...post,type:['Note']},{...post,id:'https://origin.example/notes/other'},{...post,attributedTo:[actorUri,'https://origin.example/users/bob']}])
       expect(()=>evaluateApOriginConsent(identity,bad,actor)).toThrow();
+    expect(()=>evaluateApOriginConsent(identity,post,{...actor,type:['Person']})).toThrow();
     expect(()=>evaluateApOriginConsent(identity,post,{...actor,id:'https://origin.example/users/bob'})).toThrow();
     expect(()=>evaluateApOriginConsent(identity,{id:objectUri,type:'Tombstone'},actor)).toThrow();
     expect(evaluateApOriginConsent(identity,{id:objectUri,type:'Tombstone',attributedTo:actorUri},actor).decision).toBe('deny');
