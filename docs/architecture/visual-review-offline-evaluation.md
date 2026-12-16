@@ -44,3 +44,13 @@ public corpora and report denominator and annotation limitations. Use
 independent review of false positives and class-specific performance before
 any activation assessment. No new activation threshold is supplied by
 this utility. Sampled-video and audio accuracy require separate corpora.
+
+Per-label evidence also includes total truth support and unavailable positive
+and negative observations, independently of reviewed denominators. Report
+two-sided 95% Wilson score intervals for reviewed precision, recall, false
+positive rate and specificity; a zero denominator remains null. Small or
+imbalanced samples can have wide intervals even when the observed score is
+perfect. Intervals assume independent binomial observations; correlated
+near-duplicates, annotation uncertainty and nonrepresentative sampling can
+invalidate population inference. No interval or point estimate substitutes
+for corpus quality, governance review or a production acceptance decision.
