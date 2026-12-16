@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { mkdtemp, writeFile, rm, rename, readFile } from "node:fs/promises";
@@ -417,4 +417,48 @@ describe("offline phishing snapshot compilation", () => {
       expect(await readFile(output, "utf8")).toBe(before);
     } finally { await rm(dir, { recursive: true, force: true }); }
   }, 20_000);
+});
+
+describe("operator-attested snapshot publication", () => {
+  it("verifies the source attestation and preserves the committed generation across invocations", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "local-phishing-attestation-"));
+    const input = join(dir, "input.txt"), output = join(dir, "output.json");
+    const manifest = join(dir, "manifest.json"), keyFile = join(dir, "public.pem");
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const run = () => promisify(execFile)(process.execPath,
+      ["--import", "tsx", "scripts/build-local-phishing-snapshot.ts", input, output, "--attested", manifest, keyFile],
+      { timeout: 10_000 });
+    const now = Date.now(), publication = new Date(now - 1000).toISOString();
+    const source = "Phishing.Database";
+    const attest = async (rows: string, stamp: string, valid = true) => {
+      await writeFile(input, rows);
+      const sha256 = createHash("sha256").update(rows).digest("hex");
+      const signature = sign(null, Buffer.from(JSON.stringify(["papel-phishing-publication-v1", source, stamp, sha256])), privateKey);
+      await writeFile(manifest, JSON.stringify({version: 1, source, sha256, publication: stamp,
+        signature: valid ? signature.toString("base64") : Buffer.alloc(64).toString("base64")}));
+    };
+    try {
+      await writeFile(keyFile, publicKey.export({type: "spki", format: "pem"}));
+      const original = "https://listed.fixture.invalid/\n";
+      await attest(original, publication);
+      await run();
+      const before = await readFile(output, "utf8");
+      await run(); // Idempotent same publication.
+      expect(await readFile(output, "utf8")).toBe(before);
+      await attest("https://different.fixture.invalid/\n", publication);
+      await expect(run()).rejects.toThrow();
+      await attest(original, new Date(now - 2000).toISOString());
+      await expect(run()).rejects.toThrow();
+      await attest(original, new Date(now - 500).toISOString(), false);
+      await expect(run()).rejects.toThrow();
+      await attest(original, new Date(now - 500).toISOString());
+      await writeFile(output + ".publish.lock", "fixture in progress");
+      await expect(run()).rejects.toThrow();
+      expect(await readFile(output + ".publish.lock", "utf8")).toBe("fixture in progress");
+      expect(await readFile(output, "utf8")).toBe(before);
+      await rm(output + ".publish.lock");
+      await run();
+      expect(JSON.parse(await readFile(output, "utf8")).createdAt).toBe(now - 500);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  }, 30_000);
 });

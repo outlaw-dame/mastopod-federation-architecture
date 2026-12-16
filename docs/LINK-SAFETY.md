@@ -126,3 +126,28 @@ media enforcement even when its labels appear in a configured blocking list.
 An unlisted result emits no clean media signal. Preview behavior follows the
 existing fail-closed setting; with this limited-coverage provider unknown
 results remain unknown, so do not activate it as an equivalent Google replacement.
+
+### Operator-attested publication and restart-safe generation admission
+
+The offline publisher also accepts `--attested <manifest> <trusted-public-key>`
+instead of the direct checksum and publication arguments. The absolute
+manifest file is at most 4 KiB and contains exactly version (1), source
+("Phishing.Database"), publication (canonical ISO UTC with milliseconds),
+sha256 (lowercase hex of the original source bytes) and signature (canonical
+base64 Ed25519 signature). A trusted operator signs the UTF-8 JSON array
+["papel-phishing-publication-v1", source, publication, sha256] after independently
+authenticating upstream provenance, actual publication time and terms.
+The updater holds only the pinned operator public key, never a signing key.
+This proves operator attestation, not native upstream publisher signing.
+No feed download or signing automation is introduced.
+
+Publication serializes cooperative updater processes with an exclusive
+lock in the trusted output directory; it verifies the retained previous
+generation before replacing it, even after process restart. Same-generation
+identical data is idempotent; older or conflicting data is refused. The
+snapshot and directory are synchronized around atomic rename. No untrusted
+writer may modify the directory. A crashed writer can leave a lock: an
+operator must establish that the old writer has stopped before manually
+clearing it. Do not clear a valid snapshot or reset generation to resolve
+a stale source. Runtime remains opt-in and unchanged; actual feed acquisition,
+source rights, independent detection coverage and safe activation are still gates.
