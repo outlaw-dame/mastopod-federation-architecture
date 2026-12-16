@@ -151,3 +151,34 @@ operator must establish that the old writer has stopped before manually
 clearing it. Do not clear a valid snapshot or reset generation to resolve
 a stale source. Runtime remains opt-in and unchanged; actual feed acquisition,
 source rights, independent detection coverage and safe activation are still gates.
+
+### Independent offline warning coverage evaluation
+
+The operator-only evaluator consumes one read-only snapshot and independently
+annotated public URL corpus. The input must not come from private user
+history or be labeled using the same upstream feed being evaluated. It never
+visits a URL, resolves DNS, calls a reputation service, or emits sample-level
+results. Use permitted, independently labeled historical corpus records in
+an isolated environment; do not put actual sample data in CI.
+
+```sh
+node --import tsx scripts/evaluateLocalPhishingCoverage.ts \
+  /trusted/phishing-snapshot.json /trusted/independent-corpus.json
+```
+
+The corpus JSON requires `publicCorpus: true`, `independentlyAnnotated: true`
+and `samples`, an array of 2–2,048 objects with exactly `url` (an HTTP(S)
+URL) and `phishing` (independent boolean annotation). Both truth classes
+are required. Duplicate canonical URL hashes, credentials, invalid URLs
+and non-regular input files are refused. The evaluator freezes the actual
+snapshot generation and time and reports its SHA-256, manifest digest,
+aggregate listed/unlisted counts by truth class, warning recall, benign
+warning rate and warning precision. Zero denominators are null. Unlisted
+results remain unknown, never safe. Unavailable or invalid data refuses
+the entire run instead of reporting misleading coverage.
+
+Operator attestations are not proof of rights, source independence,
+representativeness or correctness. This is not a runtime provider change,
+an activation gate by itself or evidence of malware coverage. Synthetic
+CI tests validate evaluator behavior only; independently curated corpus
+measurements are still required.
