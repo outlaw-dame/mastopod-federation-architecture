@@ -120,9 +120,12 @@ export class OutboxIntentWorker {
       for await (const { messageId, intent } of this.queue.consumeOutboxIntents()) {
         if (!this.isRunning) break;
 
-        while (this.activeJobs >= this.config.concurrency) {
+        while (this.isRunning && this.activeJobs >= this.config.concurrency) {
           await this.sleep(100);
         }
+        // The read may already be pending in Valkey. Leave it unacknowledged
+        // for recovery rather than dispatching new work during shutdown.
+        if (!this.isRunning) break;
 
         this.processIntent(messageId, intent).catch((error: Error) => {
           logger.error("Unhandled error in outbox intent processing", {
