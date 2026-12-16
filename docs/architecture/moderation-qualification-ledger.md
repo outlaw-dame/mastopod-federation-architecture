@@ -32,6 +32,19 @@ It records demonstrated implementation scope separately from live behavior.
 
 Prior merge push checks: #415 federation delivery passed (two older checks superseded); #416 all three push workflows passed; #417 both push workflows passed. #421 three push workflows and #422 two push workflows also passed; #423 three push workflows passed. Do not interpret superseded checks as successful separate executions.
 
+## 2026-12-16 — critical dependency adoption and proof regression prevention
+
+| Area | Evidence | Acceptance and remaining gate |
+| --- | --- | --- |
+| Production dependency lock integration | PR #425, exact head `7a47bd2d2a5be5dc08ddc75b4b4c1204484f9165`, merged `ea3496cf6c83a17da8151e9c8608424d60331483` | All 16 PR workflows passed and exact-head Codex code review found no findings. Integrated lock contains the qualified protobufjs 6.11.6 candidate, SHA-256 `ba631104e01d567c023ad369a822a9649851ec2478a95b1ad4d01f782b85fa46`. Production audit critical zero, 21 high, eight moderate. This is source integration, not deployment. |
+| Development dependency qualification refinement | PR #426 corrected head `c0f045941fbc4340efd6b2b279186d157d98d4af`, successful run 49815768370, artifact 17010006540 | Codex P2 finding resolved. Compare stable complete production advisory identities, including nested advisory details, affected nodes, ranges and severity; omit only top-level derived remediation metadata (effects and fixAvailable), while retaining raw before/after audits. The run rejected a same-severity identity substitution control, allowed derived metadata variation, and verified unchanged production identities, full critical 1→0, total 51→50. Candidate SHA-256 unchanged: `a9195514ed1cc37e38b79fd4ce69a1f21ce3e6247fcfb211622f3631feb77083`. One-shot qualification PR closed; exact candidate adoption in #430, head `f3a7c0fdca1b26ffbaede13bd4a10b0630d30041`; integration qualification pending at this record. |
+| Label recovery proof compile gate | PR #429 corrected head `fbf5cdb5bee086e96d432f7393a13251cd851916`, merged `5c5af28d5b637acce8fff7305b990f7ec58ef534`; broker run 49815846453 | Three PR workflows passed. Strict no-emit typecheck of the recovery proof and journal imports runs before isolated brokers start. Existing named Redis import and bracket environment access typing errors corrected; no proof assertion or runtime changes. Real broker audit and AOF recovery proof passed. Initial Codex review found no findings; final type-only correction independently inspected, no unresolved threads, refreshed Codex review requested but not yet recorded at merge. |
+
+No production or staging deployment, corpus qualification, provider replacement,
+or hosted enablement is established by this evidence. These changes strengthen
+existing milestones; do not increase the full-milestone tracker numerator on
+the basis of a synthetic proof or dependency candidate.
+
 ## Boundaries
 
 Retain the existing MRF policy authority, media workers, labeler-specific
