@@ -93,7 +93,11 @@ jobs:
             }
             assert.ok(next.total<=counts.total);
             assert.notEqual(a.vulnerabilities.protobufjs?.severity,'critical');
-            assert.equal(next.critical,0);
+            // Production must have no critical package remaining. The full
+            // tree may contain unrelated development-only findings; do not
+            // claim them fixed by this narrowly scoped production patch.
+            if (scope==='production') assert.equal(next.critical,0);
+            if (b.vulnerabilities.protobufjs?.severity==='critical') assert.ok(next.critical<counts.critical);
           }
           NODE
           sha256sum "$RUNNER_TEMP/protobuf-before-lock.json" package-lock.json
