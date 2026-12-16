@@ -349,6 +349,89 @@ describe("RedisStreamsQueue", () => {
     }
   });
 
+  it("coalesces slow periodic history sweeps and explicit calls without accumulating broker work", async () => {
+    let release!: (result: [number, string]) => void;
+    const gate = new Promise<[number, string]>(resolve => { release = resolve; });
+    const admin = makeClient();
+    fakeClients.push(admin, makeClient(), makeClient(), makeClient(), makeClient());
+    const queue = new RedisStreamsQueue();
+    vi.useFakeTimers();
+    try {
+      await queue.connect();
+      expect(admin.eval).toHaveBeenCalledTimes(4);
+      admin.eval.mockImplementationOnce(() => gate);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(admin.eval).toHaveBeenCalledTimes(5);
+      const sweep = queue.reclaimAcknowledgedHistory();
+      expect(queue.reclaimAcknowledgedHistory()).toBe(sweep);
+      await vi.advanceTimersByTimeAsync(180_000);
+      expect(admin.eval).toHaveBeenCalledTimes(5);
+      release([2, ""]);
+      await expect(sweep).resolves.toBe(2);
+      expect(admin.eval).toHaveBeenCalledTimes(8);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(admin.eval).toHaveBeenCalledTimes(12);
+    } finally {
+      release([0, ""]);
+      await queue.disconnect();
+      vi.useRealTimers();
+    }
+  });
+
+  it("fences a late history sweep across disconnect/reopen without clearing the newer flight", async () => {
+    let releaseOld!: (result: [number, string]) => void;
+    let enterOld!: () => void;
+    let releaseNew!: (result: [number, string]) => void;
+    let enterNew!: () => void;
+    const oldGate = new Promise<[number, string]>(resolve => { releaseOld = resolve; });
+    const newGate = new Promise<[number, string]>(resolve => { releaseNew = resolve; });
+    const oldEntered = new Promise<void>(resolve => { enterOld = resolve; });
+    const newEntered = new Promise<void>(resolve => { enterNew = resolve; });
+    const admin = makeClient();
+    fakeClients.push(admin, makeClient(), makeClient(), makeClient(), makeClient());
+    const queue = new RedisStreamsQueue();
+    try {
+      await queue.connect();
+      expect(admin.eval).toHaveBeenCalledTimes(4);
+      admin.eval.mockImplementationOnce(() => { enterOld(); return oldGate; });
+      const old = queue.reclaimAcknowledgedHistory();
+      await oldEntered;
+      await queue.disconnect();
+      await queue.connect();
+      expect(admin.eval).toHaveBeenCalledTimes(9);
+      admin.eval.mockImplementationOnce(() => { enterNew(); return newGate; });
+      const fresh = queue.reclaimAcknowledgedHistory();
+      await newEntered;
+      releaseOld([0, ""]);
+      await old;
+      expect(admin.eval).toHaveBeenCalledTimes(10);
+      expect(queue.reclaimAcknowledgedHistory()).toBe(fresh);
+      releaseNew([0, ""]);
+      await fresh;
+      expect(admin.eval).toHaveBeenCalledTimes(13);
+    } finally {
+      releaseOld([0, ""]);
+      releaseNew([0, ""]);
+      await queue.disconnect();
+    }
+  });
+
+  it("continues other history lanes after an error and allows a subsequent sweep", async () => {
+    const admin = makeClient();
+    fakeClients.push(admin, makeClient(), makeClient(), makeClient(), makeClient());
+    const queue = new RedisStreamsQueue();
+    try {
+      await queue.connect();
+      admin.eval.mockRejectedValueOnce(new Error("fixture broker error"));
+      await expect(queue.reclaimAcknowledgedHistory()).resolves.toBe(0);
+      expect(admin.eval).toHaveBeenCalledTimes(8);
+      await expect(queue.reclaimAcknowledgedHistory()).resolves.toBe(0);
+      expect(admin.eval).toHaveBeenCalledTimes(12);
+    } finally {
+      await queue.disconnect();
+    }
+  });
+
   it("allows a fresh connect after a failed coalesced transition", async () => {
     const failure = Error("first connection failed");
     const clients = [makeClient({ connect: vi.fn().mockRejectedValueOnce(failure).mockResolvedValue(undefined) }), makeClient(), makeClient(), makeClient(), makeClient()];

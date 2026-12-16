@@ -218,6 +218,7 @@ export class RedisStreamsQueue {
   private consumerEpoch = 0;
   private lifecycle: { kind: "connect" | "disconnect"; promise: Promise<void> } | null = null;
   private historySweepTimer: NodeJS.Timeout | null = null;
+  private historySweepInFlight: Promise<number> | null = null;
 
   constructor(config: QueueConfig = {}) {
     const redisUrl = config.redisUrl ?? process.env["REDIS_URL"] ?? "redis://localhost:6379";
@@ -381,6 +382,9 @@ export class RedisStreamsQueue {
     // iterators suspended at a yield when the queue is subsequently reopened.
     this.isConnected = false;
     this.consumerEpoch += 1;
+    // A late sweep response must not schedule more work on a reopened socket.
+    // The new connection will run its own initial history sweep.
+    this.historySweepInFlight = null;
     this.pollProgress.reset("stopped");
     const results = await Promise.allSettled(this.queueClients().map(async client => {
       try {
@@ -1306,7 +1310,22 @@ export class RedisStreamsQueue {
    * Removes entries that every group has already passed and acknowledged,
    * e.g. history acknowledged by builds that used XACK without XDEL.
    */
-  async reclaimAcknowledgedHistory(): Promise<number> {
+  reclaimAcknowledgedHistory(): Promise<number> {
+    if (this.historySweepInFlight) return this.historySweepInFlight;
+    const epoch = this.consumerEpoch;
+    // Assign the flight before starting any broker command. Timer ticks or
+    // explicit calls share one sweep rather than queueing more commands
+    // while an earlier broker operation is slow.
+    const sweep: Promise<number> = Promise.resolve()
+      .then(() => this.sweepAcknowledgedHistory(epoch))
+      .finally(() => {
+        if (this.historySweepInFlight === sweep) this.historySweepInFlight = null;
+      });
+    this.historySweepInFlight = sweep;
+    return sweep;
+  }
+
+  private async sweepAcknowledgedHistory(epoch: number): Promise<number> {
     let total = 0;
     for (const streamKey of [
       this.inboundStreamKey,
@@ -1314,13 +1333,16 @@ export class RedisStreamsQueue {
       this.outboxIntentStreamKey,
       this.originReconcileStreamKey,
     ]) {
+      if (epoch !== this.consumerEpoch) break;
       try {
         const { trimmed } = await reclaimAcknowledgedHistory(this.redis as any, streamKey);
         total += trimmed;
+        if (epoch !== this.consumerEpoch) break;
         if (trimmed > 0) {
           logger.info("Reclaimed acknowledged stream history", { stream: streamKey, trimmed });
         }
       } catch (error) {
+        if (epoch !== this.consumerEpoch) break;
         logger.warn("Acknowledged stream history sweep failed", {
           stream: streamKey,
           error: error instanceof Error ? error.message : String(error),
