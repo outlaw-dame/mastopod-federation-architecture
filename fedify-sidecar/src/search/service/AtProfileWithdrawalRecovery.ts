@@ -1,5 +1,5 @@
 import { reconcileAtProfileWithdrawal, type AtProfileWithdrawalStore, type AtProfileProjectionPurger } from './AtProfileWithdrawalReconciler.js';
-import type { AtProfileConsentState } from './PostgresAtProfileConsentFence.js';
+import { isAtProfileConsentState, type AtProfileConsentState } from './PostgresAtProfileConsentFence.js';
 
 export interface AtProfileRecoveryStore extends AtProfileWithdrawalStore {
   listPending(after: string|null, limit: number): Promise<AtProfileConsentState[]>;
@@ -37,19 +37,22 @@ export async function recoverAtProfileWithdrawalPage(
   if(signal?.aborted) return {...result,stopped:true};
   const rows=await store.listPending(after,limit);
   if(!Array.isArray(rows)||rows.length>limit) throw new Error('Invalid withdrawal recovery response');
+  const identities:string[]=[];
   let previous=after;
   // Validate the entire page before any mutation; use the same ASCII ordering
   // as the PostgreSQL C-collated identity key.
   for(const row of rows){
-    if(!row||!validDid(row.did)||row.purge_pending!==true||(previous!==null&&row.did<=previous)) {
+    if(!isAtProfileConsentState(row)||row.purge_pending!==true||(previous!==null&&row.did<=previous)) {
       throw new Error('Invalid withdrawal recovery response');
     }
     previous=row.did;
+    identities.push(row.did);
   }
-  for(const row of rows){
+  // Retain only validated immutable string identities across asynchronous work.
+  for(const did of identities){
     if(signal?.aborted) return {...result,stopped:true};
     try{
-      const outcome=await reconcileAtProfileWithdrawal(row.did,store,purger);
+      const outcome=await reconcileAtProfileWithdrawal(did,store,purger);
       if(outcome==='acknowledged') result.acknowledged++;
       else if(outcome==='superseded') result.superseded++;
       else result.noLongerPending++;
@@ -58,10 +61,11 @@ export async function recoverAtProfileWithdrawalPage(
       result.failed++;
     }
     result.examined++;
-    result.nextAfter=row.did;
+    result.nextAfter=did;
   }
   // An exhausted page ends this sweep; restart from null on the next sweep.
   // A failed item is revisited in that sweep, not in an unbounded tight loop.
-  if(rows.length<limit) result.nextAfter=null;
+  if(signal?.aborted) return {...result,stopped:true};
+  if(identities.length<limit) result.nextAfter=null;
   return result;
 }
