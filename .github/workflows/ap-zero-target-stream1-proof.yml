@@ -122,7 +122,7 @@ jobs:
           TOPOLOGY: ${{ matrix.topology }}
         run: |
           set -euo pipefail
-          start_sidecar() (
+          start_sidecar() {
             role="$1"
             port="$2"
             local_worker="$3"
@@ -166,7 +166,7 @@ jobs:
             OUTBOUND_STREAM_KEY=ap:queue:outbound:v1 \
             OUTBOX_INTENT_STREAM_KEY=ap:queue:outbox-intent:v1 \
               exec node --import tsx src/index.ts
-          )
+          }
           wait_ready() {
             local role="$1" port="$2" pid="$3"
             for attempt in $(seq 1 120); do
