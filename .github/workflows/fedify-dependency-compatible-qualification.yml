@@ -1,0 +1,111 @@
+name: Fedify compatible dependency qualification
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/fedify-dependency-compatible-qualification.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      redis:
+        image: valkey/valkey:9.1.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    defaults:
+      run:
+        working-directory: fedify-sidecar
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Capture and qualify a compatible lock-only candidate
+        run: |
+          set -euo pipefail
+          cp package-lock.json "$RUNNER_TEMP/fedify-before-lock.json"
+          audit() {
+            local phase="$1" scope="$2" rc=0
+            local opts=()
+            if [ "$scope" = production ]; then opts+=(--omit=dev); fi
+            npm audit --package-lock-only --json "${opts[@]}" > "$RUNNER_TEMP/fedify-$phase-$scope.json" || rc=$?
+            if [ "$rc" -gt 1 ]; then return "$rc"; fi
+          }
+          audit before full
+          audit before production
+          rc=0
+          npm audit fix --package-lock-only --ignore-scripts --no-fund --no-force > "$RUNNER_TEMP/fedify-fix.log" 2>&1 || rc=$?
+          if [ "$rc" -gt 1 ]; then exit "$rc"; fi
+          git diff --exit-code -- package.json
+          audit after full
+          audit after production
+          node --input-type=commonjs - "$RUNNER_TEMP" <<'NODE'
+          const fs = require('node:fs');
+          const dir = process.argv[2];
+          const read = name => JSON.parse(fs.readFileSync(dir + '/' + name + '.json','utf8'));
+          for (const scope of ['full', 'production']) {
+            const before = read('fedify-before-' + scope);
+            const after = read('fedify-after-' + scope);
+            for (const a of [before, after]) {
+              if (a.error || !a.vulnerabilities || !a.metadata?.vulnerabilities) throw Error('Invalid audit response');
+              for (const k of ['info','low','moderate','high','critical','total']) {
+                if (!Number.isSafeInteger(a.metadata.vulnerabilities[k]) || a.metadata.vulnerabilities[k] < 0) throw Error('Invalid audit count');
+              }
+            }
+            const b = before.metadata.vulnerabilities, a = after.metadata.vulnerabilities;
+            console.log('FEDIFY_COMPATIBLE_AUDIT=' + JSON.stringify({scope,before:b,after:a}));
+            for (const k of ['critical','high','moderate','low','total']) {
+              if (a[k] > b[k]) throw Error('Audit regression: ' + scope + '/' + k);
+            }
+          }
+          const prior = read('fedify-before-lock');
+          const next = JSON.parse(fs.readFileSync('package-lock.json','utf8'));
+          const direct = {...prior.packages[''].dependencies,...prior.packages[''].devDependencies};
+          const delta = [];
+          for (const [name, old] of Object.entries(prior.packages)) {
+            const current = next.packages[name];
+            if (name && old.version !== current?.version) delta.push({path:name,from:old.version,to:current?.version});
+          }
+          for (const [name, current] of Object.entries(next.packages)) {
+            if (name && !prior.packages[name]) delta.push({path:name,to:current.version});
+          }
+          for (const name of Object.keys(direct)) {
+            const from = prior.packages['node_modules/' + name]?.version;
+            const to = next.packages['node_modules/' + name]?.version;
+            if (!from || !to || from.split('.')[0] !== to.split('.')[0]) throw Error('Direct major or unavailable version: ' + name);
+          }
+          console.log('FEDIFY_COMPATIBLE_LOCK_DELTA=' + JSON.stringify({changed:delta.length,direct:delta.filter(d=>Object.hasOwn(direct,d.path.slice('node_modules/'.length)))}));
+          fs.writeFileSync(dir+'/fedify-compatible-lock-delta.json',JSON.stringify(delta,null,2));
+          NODE
+          sha256sum "$RUNNER_TEMP/fedify-before-lock.json" package-lock.json
+          cp package-lock.json "$RUNNER_TEMP/fedify-candidate-lock.json"
+      - name: Run existing compatibility suite against the candidate
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run check:fast
+          npm run lint
+          cmp package-lock.json "$RUNNER_TEMP/fedify-candidate-lock.json"
+          git diff --exit-code -- package.json
+      - name: Retain qualified candidate and evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fedify-compatible-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/fedify-before-*.json
+            ${{ runner.temp }}/fedify-after-*.json
+            ${{ runner.temp }}/fedify-candidate-lock.json
+            ${{ runner.temp }}/fedify-compatible-lock-delta.json
+          if-no-files-found: error
+          retention-days: 14
