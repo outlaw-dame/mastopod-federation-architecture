@@ -37,7 +37,9 @@ jobs:
           g++ --version | sed -n '1p'
           python3 --version
           python3 -m venv --system-site-packages "$RUNNER_TEMP/video-proof-venv"
-          "$RUNNER_TEMP/video-proof-venv/bin/python" -m pip install --no-build-isolation --no-deps ./reference/vpdq
+          # Let the pinned upstream pyproject supply its PEP 517 build backend and Cython in an isolated build environment.
+          "$RUNNER_TEMP/video-proof-venv/bin/python" -m pip install --no-deps ./reference/vpdq
+          "$RUNNER_TEMP/video-proof-venv/bin/python" -m pip show vpdq
           make -C reference/tmk/cpp -j2 tmk-hash-video tmk-compare-two-tmks
       - name: Measure native reference output on generated synthetic fixtures
         run: |
