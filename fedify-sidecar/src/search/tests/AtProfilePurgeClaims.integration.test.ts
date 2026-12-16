@@ -1,8 +1,10 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import pg from 'pg';
+import { Client } from '@opensearch-project/opensearch';
+import { DefaultOpenSearchClient, DefaultOpenSearchAuthorClient } from '../writer/OpenSearchClient.js';
 import { randomUUID } from 'node:crypto';
 import { PostgresAtProfileConsentFence } from '../service/PostgresAtProfileConsentFence.js';
-import { PostgresAtPurgeClaims, settleRecordedPurgePage } from '../service/ClaimedAtProfileWithdrawal.js';
+import { PostgresAtPurgeClaims, settleRecordedPurgePage, reconcileClaimedAtProfileWithdrawal } from '../service/ClaimedAtProfileWithdrawal.js';
 import { PostgresAtProjectionWriteReservations } from '../service/PostgresAtProjectionWriteReservations.js';
 const enabled=process.env['PAPEL_CONSENT_PURGE_CLAIMS_PROOF']==='confirmed';
 const restarting=process.env['PAPEL_CONSENT_PG_RESTART']==='confirmed';
@@ -67,6 +69,35 @@ describe.skipIf(!enabled)('durable exclusive purge claim candidate',()=>{
     expect(admitted).not.toBeNull();
     expect(await writer.settleConfirmed(admitted!)).toBe(true);
   });
+  it.skipIf(restarting)('recovers actual dual-index deletion receipts after final settlement becomes unavailable',async()=>{
+    const client=new Client({node:'http://127.0.0.1:19207',maxRetries:0,requestTimeout:30000});
+    const content=new DefaultOpenSearchClient(client),authors=new DefaultOpenSearchAuthorClient(client);
+    const id=did(),unrelated=did(),date='2026-12-15T00:00:00.000Z';
+    try{
+      const info=await client.info();
+      expect(info.body.cluster_name).toBe('papel-consent-projection-ci');
+      expect(info.body.version.number).toBe('3.10.1');
+      for(const target of [id,unrelated]){
+        await content.upsert(target,{stableDocId:target,protocolPresence:['at'],sourceKind:'remote',author:{did:target},
+          text:'Synthetic confirmed receipt fixture',createdAt:date,indexedAt:date,isDeleted:false});
+        await authors.upsert(target,{stableAuthorId:target,did:target,protocolPresence:['at'],sourceKind:'remote',
+          displayName:'Synthetic receipt fixture',updatedAt:date,searchConsentPublic:true});
+      }
+      await observer.observe(id,b,'deny');
+      const interrupted={claim:api.claim.bind(api),recordConfirmed:api.recordConfirmed.bind(api),
+        async finishConfirmed():Promise<never>{throw Error('fixture final settlement unavailable');}};
+      await expect(reconcileClaimedAtProfileWithdrawal(id,interrupted,{content,authors},new AbortController().signal))
+        .rejects.toThrow('fixture final settlement unavailable');
+      expect(await content.get(id)).toBeNull();
+      expect(await authors.get(id)).toBeNull();
+      expect(await content.get(unrelated)).not.toBeNull();
+      expect(await authors.get(unrelated)).not.toBeNull();
+      expect(await purger.read(id)).toMatchObject({purge_pending:true});
+      expect((await api.listConfirmed(null,100)).some(row=>row.did===id)).toBe(true);
+      expect(await settleRecordedPurgePage(api,null,100,new AbortController().signal)).toMatchObject({acknowledged:1});
+      expect(await purger.read(id)).toMatchObject({purge_pending:false});
+    }finally{await client.close();}
+  },60000);
   it.skipIf(restarting)('leaves an unresolved claim durable for a separate restart proof',async()=>{
     await observer.observe(marker,b,'deny');
     expect(await claim(pp,marker,markerClaim)).toBe('2');
