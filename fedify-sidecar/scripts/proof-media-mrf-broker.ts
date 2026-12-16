@@ -145,6 +145,29 @@ try {
     await assert.rejects(journal.readPage({ ...authority, endpoint: "https://changed.fixture.invalid" }, 0, fence), /authority/);
     // A fence excludes later entries; sparse sequence gaps are not completeness.
     assert.deepEqual((await journal.readPage(authority, 0, 19)).map(row => row.seq), [7, 19]);
+    // Two independent clients contend for the same bounded projection page.
+    assert.equal(await journal.projectedCursor(authority), 0);
+    const projection = await Promise.all([
+      journal.projectPage(authority, 0, fence, 2), restarted.projectPage(authority, 0, fence, 2),
+    ]);
+    assert.deepEqual(projection.map(result => result.status).sort(), ["advanced", "stale"]);
+    assert(projection.every(result => result.cursor === 19));
+    assert.equal(await restarted.projectedCursor(authority), 19);
+    assert.deepEqual(await restarted.projectPage(authority, 19, fence, 2), { status: "advanced", cursor: 27 });
+    assert.deepEqual(await journal.projectPage(authority, 27, fence), { status: "empty", cursor: 27 });
+    await assert.rejects(journal.projectPage(authority, 27, 28), /fence/);
+    await assert.rejects(journal.projectedCursor({ ...authority, endpoint: "https://changed.fixture.invalid" }), /authority/);
+    const projectionKey = prefix + ":external-label-projection:{" + createHash("sha256").update(did).digest("hex") + "}";
+    const subject = createHash("sha256").update(label.uri).digest("hex");
+    // Four receipts for the same synthetic subject; positives and negations
+    // remain distinct signed receipt references, not effective decisions.
+    assert.equal(await redis.hlen(projectionKey), 10);
+    for (const seq of [7, 19, 23, 27]) {
+      const referenced = await redis.hget(projectionKey, "receipt:" + seq + "-0");
+      assert.match(referenced ?? "", /^[a-f0-9]{64}$/);
+      assert.equal(await redis.hget(projectionKey, "subject:" + subject + ":" + seq + "-0"), referenced);
+    }
+    console.log("EXTERNAL_LABEL_PROJECTION_PROOF=" + JSON.stringify({ ordered: [7, 19, 23, 27], cursor: 27, concurrentCas: true, fenced: true, sourceScoped: true, referencesOnly: true }));
     // Simulate a damaged checkpoint only in the unique, disposable fixture stream.
     const receiptKey = prefix + ":external-label-receipts:{" + createHash("sha256").update(did).digest("hex") + "}";
     const [, fields] = (await redis.xrevrange(receiptKey, "+", "-", "COUNT", 1))[0]!;

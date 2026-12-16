@@ -27,6 +27,51 @@ if redis.call('XLEN', KEYS[1]) >= tonumber(ARGV[6]) then return 'full' end
 redis.call('XADD', KEYS[1], ARGV[2], 'authority', ARGV[3], 'digest', ARGV[4], 'frame', ARGV[5])
 return 'appended'
 `;
+// A bounded, reconstructable projection. Receipts remain the authority.
+// The index contains only subject hashes, receipt IDs and receipt digests.
+const PROJECT = `
+local authority = redis.call('HGET', KEYS[2], 'authority')
+local cursor = redis.call('HGET', KEYS[2], 'cursor')
+if (authority and not cursor) or (cursor and not authority) then return 'corrupt' end
+if authority and authority ~= ARGV[2] then return 'authority-changed' end
+local size = redis.call('HLEN', KEYS[2])
+if not cursor and size ~= 0 then return 'corrupt' end
+if (cursor or '0-0') ~= ARGV[1] then return 'stale' end
+local count = tonumber(ARGV[3])
+if not count or count < 1 or count > 8 or #ARGV ~= 3 + count * 3 then return 'corrupt' end
+if cursor then
+  local prior = redis.call('XRANGE', KEYS[1], cursor, cursor, 'COUNT', 1)
+  if #prior ~= 1 or prior[1][2][2] ~= ARGV[2] or
+      redis.call('HGET', KEYS[2], 'receipt:' .. cursor) ~= prior[1][2][4] then return 'corrupt' end
+end
+local rows = redis.call('XRANGE', KEYS[1], '(' .. ARGV[1], '+', 'COUNT', count)
+if #rows ~= count then return 'stale' end
+local updates = {'authority', ARGV[2], 'cursor', rows[count][1]}
+for i = 1,count do
+  local offset = 4 + (i-1)*3
+  local id, fields = rows[i][1], rows[i][2]
+  if id ~= ARGV[offset] or #fields ~= 6 or fields[1] ~= 'authority' or fields[2] ~= ARGV[2] or
+      fields[3] ~= 'digest' or fields[4] ~= ARGV[offset+1] or fields[5] ~= 'frame' then return 'stale' end
+  local receipt = 'receipt:' .. id
+  if redis.call('HEXISTS', KEYS[2], receipt) == 1 then return 'corrupt' end
+  updates[#updates+1] = receipt
+  updates[#updates+1] = fields[4]
+  local subjects = cjson.decode(ARGV[offset+2])
+  if type(subjects) ~= 'table' or #subjects < 1 or #subjects > 128 then return 'corrupt' end
+  for _, subject in ipairs(subjects) do
+    if type(subject) ~= 'string' or #subject ~= 64 or not string.match(subject, '^[0-9a-f]+$') then return 'corrupt' end
+    local entry = 'subject:' .. subject .. ':' .. id
+    if redis.call('HEXISTS', KEYS[2], entry) == 1 then return 'corrupt' end
+    updates[#updates+1] = entry
+    updates[#updates+1] = fields[4]
+  end
+end
+-- Bound the index by the retained journal's maximum receipts and labels.
+if size + #updates/2 - (cursor and 2 or 0) > 16514 then return 'full' end
+-- All checks precede this single atomic materialization.
+redis.call('HSET', KEYS[2], unpack(updates))
+return 'advanced'
+`;
 const digest = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 
 function authorityDigest(authority: Readonly<LabelerAuthority>): string {
@@ -51,6 +96,62 @@ export class ExternalLabelReceiptJournal {
     labelerDidDocumentUrl(did);
     return this.prefix + ":external-label-receipts:{" + digest(did) + "}";
   }
+  private projectionKey(did: string): string {
+    labelerDidDocumentUrl(did);
+    return this.prefix + ":external-label-projection:{" + digest(did) + "}";
+  }
+
+  /** An index checkpoint over retained receipts only, not complete history,
+   * effective label state or disclosure permission. Verify on every resume. */
+  async projectedCursor(authority: Readonly<LabelerAuthority>): Promise<number> {
+    const key = this.projectionKey(authority.did);
+    const state: unknown = await this.redis.eval(
+      "local g=redis.call('HGET', KEYS[1], 'authority'); local c=redis.call('HGET', KEYS[1], 'cursor'); " +
+      "if not g and not c and redis.call('HLEN', KEYS[1])==0 then return {} end; " +
+      "if not g or not c then return 'corrupt' end; " +
+      "return {g,c,redis.call('HGET', KEYS[1], 'receipt:'..c) or ''}", 1, key);
+    if (Array.isArray(state) && state.length === 0) return 0;
+    if (!Array.isArray(state) || state.length !== 3) throw Error("Corrupt projected label checkpoint");
+    const [generation, id, recorded] = state as unknown[];
+    if (generation !== authorityDigest(authority) || typeof id !== "string" || !/^[1-9][0-9]{0,15}-0$/u.test(id))
+      throw Error("Invalid projected label checkpoint or authority");
+    const rows = await this.redis.xrange(this.key(authority.did), id, id, "COUNT", 1);
+    if (rows.length !== 1) throw Error("Missing projected label checkpoint receipt");
+    const row = rows[0]!;
+    const verified = this.verifyReceipt(row, authority);
+    if (recorded !== row[1][3]) throw Error("Corrupt projected label checkpoint");
+    return verified.seq;
+  }
+
+  /** Project one page to the existing store in the receipt's hash slot.
+   * No trimming, egress, enforcement, or effective-state inference. */
+  async projectPage(authority: Readonly<LabelerAuthority>, expected: number, through: number, limit = 8):
+    Promise<{ status: "advanced" | "stale" | "empty"; cursor: number }> {
+    if (!Number.isSafeInteger(expected) || expected < 0 || !Number.isSafeInteger(through) ||
+        through < expected || !Number.isSafeInteger(limit) || limit < 1 || limit > 8)
+      throw Error("Invalid external label projection page");
+    const current = await this.projectedCursor(authority);
+    if (current !== expected) return { status: "stale", cursor: current };
+    const fence = await this.cursor(authority);
+    if (through > fence || current > fence) throw Error("Invalid external label projection fence");
+    if (through === expected) return { status: "empty", cursor: current };
+    const rows = await this.redis.xrange(this.key(authority.did), "(" + expected + "-0", through + "-0", "COUNT", limit);
+    if (rows.length > limit || !rows.length) throw Error("Invalid external label projection page");
+    const args: string[] = [expected + "-0", authorityDigest(authority), String(rows.length)];
+    let prior = expected;
+    for (const row of rows) {
+      const receipt = this.verifyReceipt(row, authority);
+      if (receipt.seq <= prior || receipt.seq > through) throw Error("Invalid external label projection order");
+      prior = receipt.seq;
+      const subjects = [...new Set(receipt.labels.map(label => digest(label.uri)))].sort();
+      args.push(row[0], row[1][3]!, JSON.stringify(subjects));
+    }
+    const result = await this.redis.eval(PROJECT, 2, this.key(authority.did), this.projectionKey(authority.did), ...args);
+    if (result === "advanced") return { status: "advanced", cursor: prior };
+    if (result === "stale") return { status: "stale", cursor: await this.projectedCursor(authority) };
+    throw Error("External label projection halted: " + String(result));
+  }
+
   async cursor(authority: Readonly<LabelerAuthority>): Promise<number> {
     const rows = await this.redis.xrevrange(this.key(authority.did), "+", "-", "COUNT", 1);
     if (!rows.length) return 0;
