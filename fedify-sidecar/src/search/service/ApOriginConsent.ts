@@ -30,9 +30,9 @@ function exactAttribution(value:unknown,actorUri:string):boolean{
 export function evaluateApOriginConsent(identity:ApOriginIdentity,object:unknown,actor:unknown):ApOriginEvidence{
   checkedIdentity(identity);
   if(!record(object)||!record(actor)||object['id']!==identity.objectUri||actor['id']!==identity.actorUri||
-    !['Person','Service','Application','Organization','Group'].includes(String(actor['type'])))throw invalid();
+    typeof actor['type']!=='string'||!['Person','Service','Application','Organization','Group'].includes(actor['type']))throw invalid();
   const tombstone=object['type']==='Tombstone';
-  if(!tombstone&&(!['Note','Article','Page'].includes(String(object['type']))||
+  if(!tombstone&&(typeof object['type']!=='string'||!['Note','Article','Page'].includes(object['type'])||
     !exactAttribution(object['attributedTo'],identity.actorUri)))throw invalid();
   // Tombstones require independent, trusted ownership proof at the caller;
   // only an exact attributed tombstone is accepted by this primitive.
@@ -64,7 +64,7 @@ export class PostgresApOriginConsent {
     const state=result.rows[0]?.state;
     if(state===null)return null;
     if(!record(state)||state['actorUri']!==actorUri||state['objectUri']!==objectUri||
-      !['allow','deny'].includes(String(state['decision']))||!digestValid(state['digest'])||
+      typeof state['decision']!=='string'||!['allow','deny'].includes(state['decision'])||!digestValid(state['digest'])||
       !generationValid(state['generation'])||(decision==='deny'&&state['decision']!=='deny'))throw invalid();
     return Object.freeze({actorUri,objectUri,decision:state['decision'] as 'allow'|'deny',digest:state['digest'],generation:state['generation']});
   }
