@@ -2,12 +2,14 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import pg from 'pg';
 import { Client } from '@opensearch-project/opensearch';
 import { randomUUID } from 'node:crypto';
+import { FencedAtAuthorWriter } from '../service/FencedAtAuthorWriter.js';
+import { PublicAuthorIndexWriter } from '../writer/PublicAuthorIndexWriter.js';
 import { FencedAtContentWriter } from '../service/FencedAtContentWriter.js';
 import { PostgresAtProjectionWriteReservations } from '../service/PostgresAtProjectionWriteReservations.js';
 import { PublicContentIndexWriter } from '../writer/PublicContentIndexWriter.js';
 import { InMemorySearchDocAliasCache } from '../writer/SearchDocAliasCache.js';
 import { DefaultSearchDedupService } from '../aliases/SearchDedupService.js';
-import type { SearchPublicUpsertV1 } from '../events/SearchEvents.js';
+import type { SearchPublicUpsertV1, SearchAuthorUpsertV1 } from '../events/SearchEvents.js';
 import { PostgresAtProfileConsentFence, passesAtProfileConsentFence } from '../service/PostgresAtProfileConsentFence.js';
 import { recoverAtProfileWithdrawalPage } from '../service/AtProfileWithdrawalRecovery.js';
 import { reconcileAtProfileWithdrawal } from '../service/AtProfileWithdrawalReconciler.js';
@@ -211,6 +213,58 @@ describe.skipIf(!enabled)('durable withdrawal and real projection reconciliation
       expect((await store.read(row.evidence.did))?.purge_pending).toBe(true);
       expect(await content.get(row.event.stableDocId)).toBeNull();
     }
+  },30000);
+  it.skipIf(restarting)('fences an actual remote author write until a concurrent withdrawal can reconcile it',async()=>{
+    const id=did(),stableAuthorId='at:'+id;
+    const evidence={did:id,revision:a,uri:'at://'+id+'/app.bsky.actor.profile/self',cid:'fixture-profile-cid'};
+    const event:SearchAuthorUpsertV1={stableAuthorId,protocolSource:'at',sourceKind:'remote',did:id,
+      displayName:'Synthetic fenced author',updatedAt:date,searchConsent:{publicSearchable:true,explicitlySet:false,source:'none'}};
+    const actual=new PublicAuthorIndexWriter(authors);
+    const reservations=new PostgresAtProjectionWriteReservations(writerPool);
+    const signal=new AbortController().signal;
+    let enter!:()=>void,release!:()=>void;
+    const entered=new Promise<void>(resolve=>{enter=resolve;});
+    const barrier=new Promise<void>(resolve=>{release=resolve;});
+    const gate=new FencedAtAuthorWriter(reservations,{async onUpsert(row){enter();await barrier;await actual.onUpsert(row);}},
+      async(source,row)=>source.cid===evidence.cid&&row.displayName===event.displayName);
+    await observer.observe(id,a,'allow');
+    const writing=gate.onUpsert(event,evidence,signal);
+    try{
+      await Promise.race([entered,writing.then(()=>{throw Error('Author completed before barrier');})]);
+      await observer.observe(id,b,'deny');
+      expect(await reconcileAtProfileWithdrawal(id,store,purge)).toBe('superseded');
+      expect(await authors.get(stableAuthorId)).toBeNull();
+    }finally{release();await writing;}
+    expect(await authors.get(stableAuthorId)).not.toBeNull();
+    expect(await reconcileAtProfileWithdrawal(id,store,purge)).toBe('acknowledged');
+    expect(await authors.get(stableAuthorId)).toBeNull();
+    await expect(gate.onUpsert(event,evidence,signal)).rejects.toThrow('AT author projection admission unavailable');
+  },30000);
+  it.skipIf(restarting)('refuses unqualified author candidates and retains an ambiguous author write',async()=>{
+    const id=did(),stableAuthorId='at:'+id;
+    const evidence={did:id,revision:a,uri:'at://'+id+'/app.bsky.actor.profile/self',cid:'fixture-profile-cid'};
+    const event:SearchAuthorUpsertV1={stableAuthorId,protocolSource:'at',sourceKind:'remote',did:id,
+      updatedAt:date,searchConsent:{publicSearchable:true,explicitlySet:false,source:'none'}};
+    const actual=new PublicAuthorIndexWriter(authors);
+    const reservations=new PostgresAtProjectionWriteReservations(writerPool);
+    const signal=new AbortController().signal;
+    await observer.observe(id,a,'allow');
+    let dispatched=0,checks=0;
+    const refused=new FencedAtAuthorWriter(reservations,{async onUpsert(row){dispatched++;await actual.onUpsert(row);}},async()=>++checks===1);
+    await expect(refused.onUpsert({...event,canonicalAccountId:'fixture-alias'},evidence,signal)).rejects.toThrow('AT author projection admission unavailable');
+    await expect(refused.onUpsert(event,evidence,signal)).rejects.toThrow('AT author projection admission unavailable');
+    expect(dispatched).toBe(0);
+    expect(await authors.get(stableAuthorId)).toBeNull();
+    await observer.observe(id,b,'deny');
+    expect(await reconcileAtProfileWithdrawal(id,store,purge)).toBe('acknowledged');
+    await observer.observe(id,c,'allow');
+    const uncertain=new FencedAtAuthorWriter(reservations,{async onUpsert(row){await actual.onUpsert(row);throw Error('fixture ambiguous author receipt');}},async()=>true);
+    await expect(uncertain.onUpsert(event,{...evidence,revision:c},signal)).rejects.toThrow('fixture ambiguous author receipt');
+    expect(await authors.get(stableAuthorId)).not.toBeNull();
+    await observer.observe(id,d,'deny');
+    expect(await reconcileAtProfileWithdrawal(id,store,purge)).toBe('superseded');
+    expect(await authors.get(stableAuthorId)).toBeNull();
+    expect((await store.read(id))?.purge_pending).toBe(true);
   },30000);
   it.skipIf(restarting)('persists a pending withdrawal for the separate recovery process',async()=>{
     await observer.observe(recoveryDid,a,'allow');

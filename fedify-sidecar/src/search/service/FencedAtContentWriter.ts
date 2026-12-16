@@ -1,12 +1,6 @@
-import { randomUUID } from 'node:crypto';
 import type { SearchPublicUpsertV1 } from '../events/SearchEvents.js';
 import type { PublicContentIndexWriter } from '../writer/PublicContentIndexWriter.js';
-import type { AtProjectionWriteReservation } from './PostgresAtProjectionWriteReservations.js';
-
-interface ReservationStore {
-  reserve(did:string, revision:string, writeId:string):Promise<AtProjectionWriteReservation|null>;
-  settleConfirmed(reservation:AtProjectionWriteReservation):Promise<boolean>;
-}
+import { runReservedAtProjection, type AtProjectionReservationStore } from './AtProjectionReservationLifecycle.js';
 export interface VerifiedAtContentEvidence {
   readonly did:string;
   readonly revision:string;
@@ -29,7 +23,7 @@ const refused=()=>new Error('AT content projection admission unavailable');
  * Do not attach it to a live consumer until all write paths are fenced.
  */
 export class FencedAtContentWriter {
-  constructor(private readonly reservations:ReservationStore,
+  constructor(private readonly reservations:AtProjectionReservationStore,
     private readonly writer:Pick<PublicContentIndexWriter,'onUpsert'>&Partial<Pick<PublicContentIndexWriter,'onUpsertBatch'>>,
     private readonly currentEligibility:CurrentEligibility){}
   async onUpsert(event:SearchPublicUpsertV1,evidence:VerifiedAtContentEvidence,signal:AbortSignal):Promise<void>{
@@ -67,42 +61,6 @@ export class FencedAtContentWriter {
       identities.add(item.evidence.uri);
       return {event:structuredClone(item.event),source:Object.freeze({...item.evidence})};
     });
-    const active:AtProjectionWriteReservation[]=[];
-    const settle=async()=>{
-      let complete=true;
-      // Attempt every exact receipt even if one settlement fails.
-      // Unknown settlements stay durable and are never assumed complete.
-      for(const reservation of active){
-        try{if(await this.reservations.settleConfirmed(reservation)!==true)complete=false;}
-        catch{complete=false;}
-      }
-      if(!complete)throw refused();
-    };
-    try{
-      for(const plan of plans){
-        signal.throwIfAborted();
-        if(await this.currentEligibility(plan.source,signal)!==true)throw refused();
-        signal.throwIfAborted();
-        const writeId=randomUUID();
-        const reservation=await this.reservations.reserve(plan.source.did,plan.source.revision,writeId);
-        if(!reservation||reservation.did!==plan.source.did||reservation.writeId!==writeId)throw refused();
-        active.push(Object.freeze({...reservation}));
-      }
-      // Recheck all admissions immediately before the actual writer.
-      for(const plan of plans){
-        signal.throwIfAborted();
-        if(await this.currentEligibility(plan.source,signal)!==true)throw refused();
-      }
-      signal.throwIfAborted();
-    }catch(error){
-      // No projection was dispatched; settle only known exact reservations.
-      await settle();
-      throw error;
-    }
-    // Await the actual operation, not a race against a caller deadline.
-    // Any writer rejection leaves all reservations for reconciliation.
-    await write(plans.map(plan=>plan.event));
-    await settle();
-    signal.throwIfAborted();
+    await runReservedAtProjection<SearchPublicUpsertV1,VerifiedAtContentEvidence>(this.reservations,plans,signal,(plan,s)=>this.currentEligibility(plan.source,s),write,refused);
   }
 }
