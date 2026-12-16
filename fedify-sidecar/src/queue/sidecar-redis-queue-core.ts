@@ -434,7 +434,7 @@ export class RedisStreamsQueue {
     while (this.consumerActive(epoch)) {
       try {
         // Read pending messages first (crash recovery)
-        const pending = await this.pollProgress.observe("inbound", "claim", () => (this.inboundConsumerRedis as any).xAutoClaim(
+        const pending = await this.pollProgress.observe<{ messages?: unknown } | null>("inbound", "claim", () => (this.inboundConsumerRedis as any).xAutoClaim(
           this.inboundStreamKey,
           this.consumerGroup,
           this.consumerId,
@@ -456,7 +456,7 @@ export class RedisStreamsQueue {
 
         // Read new messages
         if (!this.consumerActive(epoch)) return;
-        const messages = await this.pollProgress.observe("inbound", "read", () => (this.inboundConsumerRedis as any).xReadGroup(
+        const messages = await this.pollProgress.observe<unknown[] | null>("inbound", "read", () => (this.inboundConsumerRedis as any).xReadGroup(
           this.consumerGroup,
           this.consumerId,
           { key: this.inboundStreamKey, id: ">" },
@@ -578,7 +578,7 @@ export class RedisStreamsQueue {
     while (this.consumerActive(epoch)) {
       try {
         // Read pending messages first (crash recovery)
-        const pending = await this.pollProgress.observe("outbound", "claim", () => (this.outboundConsumerRedis as any).xAutoClaim(
+        const pending = await this.pollProgress.observe<{ messages?: unknown } | null>("outbound", "claim", () => (this.outboundConsumerRedis as any).xAutoClaim(
           this.outboundStreamKey,
           this.consumerGroup,
           this.consumerId,
@@ -604,7 +604,7 @@ export class RedisStreamsQueue {
 
         // Read new messages
         if (!this.consumerActive(epoch)) return;
-        const messages = await this.pollProgress.observe("outbound", "read", () => (this.outboundConsumerRedis as any).xReadGroup(
+        const messages = await this.pollProgress.observe<unknown[] | null>("outbound", "read", () => (this.outboundConsumerRedis as any).xReadGroup(
           this.consumerGroup,
           this.consumerId,
           { key: this.outboundStreamKey, id: ">" },
@@ -672,7 +672,7 @@ export class RedisStreamsQueue {
     let claimCursor = "0-0";
     while (this.consumerActive(epoch)) {
       try {
-        const pending = await this.pollProgress.observe("outboxIntent", "claim", () => (this.outboxIntentConsumerRedis as any).xAutoClaim(
+        const pending = await this.pollProgress.observe<{ messages?: unknown } | null>("outboxIntent", "claim", () => (this.outboxIntentConsumerRedis as any).xAutoClaim(
           this.outboxIntentStreamKey,
           this.consumerGroup,
           this.consumerId,
@@ -697,7 +697,7 @@ export class RedisStreamsQueue {
         }
 
         if (!this.consumerActive(epoch)) return;
-        const messages = await this.pollProgress.observe("outboxIntent", "read", () => (this.outboxIntentConsumerRedis as any).xReadGroup(
+        const messages = await this.pollProgress.observe<unknown[] | null>("outboxIntent", "read", () => (this.outboxIntentConsumerRedis as any).xReadGroup(
           this.consumerGroup,
           this.consumerId,
           { key: this.outboxIntentStreamKey, id: ">" },
@@ -764,7 +764,7 @@ export class RedisStreamsQueue {
     let claimCursor = "0-0";
     while (this.consumerActive(epoch)) {
       try {
-        const pending = await this.pollProgress.observe("originReconciliation", "claim", () => (this.originReconcileConsumerRedis as any).xAutoClaim(
+        const pending = await this.pollProgress.observe<{ messages?: unknown } | null>("originReconciliation", "claim", () => (this.originReconcileConsumerRedis as any).xAutoClaim(
           this.originReconcileStreamKey,
           this.consumerGroup,
           this.consumerId,
@@ -785,7 +785,7 @@ export class RedisStreamsQueue {
         }
 
         if (!this.consumerActive(epoch)) return;
-        const messages = await this.pollProgress.observe("originReconciliation", "read", () => (this.originReconcileConsumerRedis as any).xReadGroup(
+        const messages = await this.pollProgress.observe<unknown[] | null>("originReconciliation", "read", () => (this.originReconcileConsumerRedis as any).xReadGroup(
           this.consumerGroup,
           this.consumerId,
           { key: this.originReconcileStreamKey, id: ">" },
