@@ -14,6 +14,9 @@ on:
       - 'fedify-sidecar/scripts/proof-ap-redpanda-stream-semantics.ts'
       - 'fedify-sidecar/scripts/proof-at-external-firehose-max-frame.ts'
       - 'fedify-sidecar/scripts/proof-media-mrf-broker.ts'
+      - 'fedify-sidecar/scripts/proof-label-restart.ts'
+      - 'fedify-sidecar/src/admin/moderation/external-label-receipt-journal.ts'
+      - 'fedify-sidecar/src/admin/moderation/label-stream-frame.ts'
       - 'fedify-sidecar/src/media/**'
       - 'fedify-sidecar/src/mrf/**'
       - 'fedify-sidecar/src/admin/mrf/**'
@@ -34,6 +37,9 @@ on:
       - 'fedify-sidecar/scripts/proof-ap-redpanda-stream-semantics.ts'
       - 'fedify-sidecar/scripts/proof-at-external-firehose-max-frame.ts'
       - 'fedify-sidecar/scripts/proof-media-mrf-broker.ts'
+      - 'fedify-sidecar/scripts/proof-label-restart.ts'
+      - 'fedify-sidecar/src/admin/moderation/external-label-receipt-journal.ts'
+      - 'fedify-sidecar/src/admin/moderation/label-stream-frame.ts'
       - 'fedify-sidecar/src/media/**'
       - 'fedify-sidecar/src/mrf/**'
       - 'fedify-sidecar/src/admin/mrf/**'
@@ -170,7 +176,7 @@ jobs:
       - name: Start isolated Valkey for current MRF decision traces
         run: |
           set -euo pipefail
-          docker run -d --name ap-stream-proof-valkey -p 127.0.0.1:6379:6379 valkey/valkey:9.1.4-alpine
+          docker run -d --name ap-stream-proof-valkey -p 127.0.0.1:6379:6379 valkey/valkey:9.1.4-alpine valkey-server --save "" --appendonly yes --appendfsync always
           for attempt in $(seq 1 30); do
             if docker exec ap-stream-proof-valkey valkey-cli ping | grep -qx PONG; then exit 0; fi
             sleep 1
@@ -186,6 +192,20 @@ jobs:
           ENABLE_EVENT_PUBLISH: 'true'
           REDPANDA_COMPRESSION: gzip
         run: npm exec -- tsx scripts/proof-media-mrf-broker.ts
+
+      - name: Verify bounded journal recovery after Valkey and client restart
+        working-directory: fedify-sidecar
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/label-proof-public.pem"
+          npm exec -- tsx scripts/proof-label-restart.ts seed "$key"
+          docker restart ap-stream-proof-valkey
+          for attempt in $(seq 1 30); do
+            if docker exec ap-stream-proof-valkey valkey-cli ping | grep -qx PONG; then break; fi
+            sleep 1
+          done
+          docker exec ap-stream-proof-valkey valkey-cli ping | grep -qx PONG
+          npm exec -- tsx scripts/proof-label-restart.ts recover "$key"
 
       - name: Capture broker evidence
         if: always()
