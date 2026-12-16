@@ -66,7 +66,10 @@ async function childMain(stem: string, count: number, hold: boolean) {
   // Exit if the parent disappears, including during blocked broker operations.
   const orphaned = () => process.exit(2);
   process.once("disconnect", orphaned);
-  const queue = new RedisStreamsQueue(config(stem, 180, hold ? 250 : 60_000));
+  const queue = new RedisStreamsQueue({
+    ...config(stem, 180, hold ? 250 : 60_000),
+    consumerLanes: { inbound: true, outbound: true, outboxIntent: false, originReconciliation: false },
+  });
   await queue.connect();
   const start = waitForCommand("start");
   await send({ type: "ready", pid: process.pid });
@@ -200,7 +203,10 @@ async function parentMain() {
   async function admit(stem: string, count: number) {
     const cfg = config(stem, count, 60_000);
     keys.push(...Object.entries(cfg).filter(([k]) => k.endsWith("StreamKey")).map(([,v]) => String(v)));
-    const queue = new RedisStreamsQueue(cfg);
+    const queue = new RedisStreamsQueue({
+      ...cfg,
+      consumerLanes: { inbound: false, outbound: false, outboxIntent: false, originReconciliation: false },
+    });
     try {
       await queue.connect();
       const payload = makeFixtures(count);
@@ -315,7 +321,7 @@ async function parentMain() {
       distinctConsumerOwner: true, pendingPreserved: true, acknowledgedAndDeleted: true, recoveredMs,
       retirementRefusedWhilePending: true, retiredMetadataRemovedAfterReclaim: true,
       replacementPendingPreserved: true, repeatedRetirementIdempotent: true,
-    }, scope: "independent Node processes; pre-admitted synthetic queue fixtures; drain elapsed includes IPC and disconnect; excludes process startup and real federation handlers" };
+    }, scope: "independent Node processes; admission-only producer and inbound/outbound-only consumers; pre-admitted synthetic queue fixtures; drain elapsed includes IPC and disconnect; excludes process startup and real federation handlers" };
   } finally {
     for (const child of children) child.kill("SIGKILL");
     // Wait for killed children before deleting their fixture data.

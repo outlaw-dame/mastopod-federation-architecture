@@ -39,7 +39,13 @@ import {
 // Configuration
 // ============================================================================
 
+export type QueueConsumerLane = "inbound" | "outbound" | "outboxIntent" | "originReconciliation";
+
 export interface QueueConfig {
+  /** Blocking readers needed by this process. Omit to retain all four.
+   * Admission, group validation, ACK, history and metrics remain available.
+   */
+  consumerLanes?: Readonly<Record<QueueConsumerLane, boolean>>;
   redisUrl?: string;
   inboundStreamKey?: string;
   outboundStreamKey?: string;
@@ -187,6 +193,7 @@ export class RedisStreamsQueue {
   private outboundConsumerRedis: RedisClientType;
   private outboxIntentConsumerRedis: RedisClientType;
   private originReconcileConsumerRedis: RedisClientType;
+  private readonly consumerLanes: Readonly<Record<QueueConsumerLane, boolean>>;
   private readonly inboundStreamKey: string;
   private readonly outboundStreamKey: string;
   private readonly outboxIntentStreamKey: string;
@@ -216,6 +223,9 @@ export class RedisStreamsQueue {
       ? new RedisStreamPayloadCodec(config.payloadCompression)
       : createRedisStreamPayloadCodecFromEnv();
 
+    this.consumerLanes = config.consumerLanes ? { ...config.consumerLanes } : {
+      inbound: true, outbound: true, outboxIntent: true, originReconciliation: true,
+    };
     this.redis = createClient({ url: redisUrl });
     this.inboundConsumerRedis = createClient({ url: redisUrl });
     this.outboundConsumerRedis = createClient({ url: redisUrl });
@@ -266,8 +276,16 @@ export class RedisStreamsQueue {
   // ============================================================================
 
   private queueClients(): RedisClientType[] {
-    return [this.redis, this.inboundConsumerRedis, this.outboundConsumerRedis,
-      this.outboxIntentConsumerRedis, this.originReconcileConsumerRedis];
+    const clients = [this.redis];
+    if (this.consumerLanes.inbound) clients.push(this.inboundConsumerRedis);
+    if (this.consumerLanes.outbound) clients.push(this.outboundConsumerRedis);
+    if (this.consumerLanes.outboxIntent) clients.push(this.outboxIntentConsumerRedis);
+    if (this.consumerLanes.originReconciliation) clients.push(this.originReconcileConsumerRedis);
+    return clients;
+  }
+
+  private assertConsumerEnabled(lane: QueueConsumerLane): void {
+    if (!this.consumerLanes[lane]) throw new Error(`Queue consumer lane disabled: ${lane}`);
   }
 
   private consumerActive(epoch: number): boolean {
@@ -388,6 +406,7 @@ export class RedisStreamsQueue {
 
   async *consumeInbound(): AsyncIterable<{ messageId: string; envelope: InboundEnvelope }> {
     if (!this.isConnected) throw new Error("Queue not connected");
+    this.assertConsumerEnabled("inbound");
 
     const epoch = this.consumerEpoch;
     let claimCursor = "0-0";
@@ -531,6 +550,7 @@ export class RedisStreamsQueue {
 
   async *consumeOutbound(): AsyncIterable<{ messageId: string; job: OutboundJob }> {
     if (!this.isConnected) throw new Error("Queue not connected");
+    this.assertConsumerEnabled("outbound");
 
     const epoch = this.consumerEpoch;
     let claimCursor = "0-0";
@@ -625,6 +645,7 @@ export class RedisStreamsQueue {
 
   async *consumeOutboxIntents(): AsyncIterable<{ messageId: string; intent: OutboxIntent }> {
     if (!this.isConnected) throw new Error("Queue not connected");
+    this.assertConsumerEnabled("outboxIntent");
 
     const epoch = this.consumerEpoch;
     let claimCursor = "0-0";
@@ -716,6 +737,7 @@ export class RedisStreamsQueue {
 
   async *consumeOriginReconciliation(): AsyncIterable<{ messageId: string; job: OriginReconciliationJob }> {
     if (!this.isConnected) throw new Error("Queue not connected");
+    this.assertConsumerEnabled("originReconciliation");
 
     const epoch = this.consumerEpoch;
     let claimCursor = "0-0";
