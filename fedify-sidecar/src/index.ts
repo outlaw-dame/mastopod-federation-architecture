@@ -19,6 +19,7 @@ process.env["KAFKAJS_NO_PARTITIONER_WARNING"] ??= "1";
 import { isRedisStreamCapacityError, REDIS_STREAM_RETRY_AFTER_SECONDS } from "./queue/redis-stream-retention.js";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { ShutdownState, installShutdownAdmission, type ShutdownReason } from "./ops/ShutdownState.js";
+import { superviseCriticalWorker } from "./ops/CriticalWorkerSupervisor.js";
 import { Redis } from "ioredis";
 import { RemoteFetchService } from "./remote-fetch/RemoteFetchService.js";
 import { RelayAnnounceHydrator, RedisRelayHydrationClaims } from "./delivery/RelayAnnounceHydrator.js";
@@ -848,6 +849,21 @@ function snapshotStartupState() {
   };
 }
 
+function launchFederationWorker(name: string, run: () => Promise<void>): void {
+  // A worker's start promise represents its entire consumption loop, not
+  // readiness. Do not await it as a startup task or silently swallow exit.
+  void superviseCriticalWorker({
+    run,
+    shuttingDown: () => shutdownState.active,
+    onUnexpectedExit: async kind => {
+      // Avoid arbitrary exception payloads in this new lifecycle diagnostic.
+      logger.error({ worker: name, kind }, "Critical federation worker terminated unexpectedly");
+      await shutdown("critical-worker-exited");
+    },
+  });
+  logger.info({ worker: name }, "Federation worker launch requested");
+}
+
 async function runStartupTasks(tasks: StartupTask[]): Promise<void> {
   for (const task of tasks) {
     if (shutdownState.active) return;
@@ -1618,10 +1634,7 @@ async function main() {
       startupTasks.push({
         name: "start outbound worker",
         start: async () => {
-          outboundWorker!.start().catch(err => {
-            logger.error("Outbound worker error", { error: err.message });
-          });
-          logger.info("Outbound worker started");
+          launchFederationWorker("outbound", () => outboundWorker!.start());
         },
       });
     }
@@ -1654,10 +1667,7 @@ async function main() {
       startupTasks.push({
         name: "start outbox intent worker",
         start: async () => {
-          outboxIntentWorker!.start().catch((err) => {
-            logger.error("Outbox intent worker error", { error: err.message });
-          });
-          logger.info("Outbox intent worker started");
+          launchFederationWorker("outbox-intent", () => outboxIntentWorker!.start());
         },
       });
     }
@@ -1669,10 +1679,7 @@ async function main() {
       startupTasks.push({
         name: "start origin reconciliation worker",
         start: async () => {
-          originReconciliationWorker!.start().catch((err) => {
-            logger.error("Origin reconciliation worker error", { error: err.message });
-          });
-          logger.info("Origin reconciliation worker started");
+          launchFederationWorker("origin-reconciliation", () => originReconciliationWorker!.start());
         },
       });
     }
@@ -1839,10 +1846,7 @@ async function main() {
       startupTasks.push({
         name: "start inbound worker",
         start: async () => {
-          inboundWorker!.start().catch(err => {
-            logger.error("Inbound worker error", { error: err.message });
-          });
-          logger.info("Inbound worker started");
+          launchFederationWorker("inbound", () => inboundWorker!.start());
         },
       });
     }
