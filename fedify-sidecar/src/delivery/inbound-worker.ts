@@ -14,6 +14,7 @@
  * - Publish public activities to Stream2
  */
 
+import { HandlerProgress } from "./handler-progress.js";
 import { request } from "undici";
 import { createHash, randomUUID } from "node:crypto";
 import { verifyLegacyHttpSignature } from "./legacy-http-signature-verifier.js";
@@ -640,6 +641,9 @@ export class InboundWorker {
   private adapter: FederationRuntimeAdapter;
   private isRunning = false;
   private activeJobs = 0;
+  private readonly handlerProgress = new HandlerProgress();
+
+  getHandlerProgress() { return this.handlerProgress.snapshot(); }
 
   constructor(
     queue: RedisStreamsQueue,
@@ -1053,7 +1057,7 @@ export class InboundWorker {
       if (!this.isRunning) break;
 
       // Process envelope (don't await - run concurrently)
-      this.processEnvelope(messageId, envelope).catch(err => {
+      this.handlerProgress.observe(() => this.processEnvelope(messageId, envelope)).catch(err => {
         logger.error("Unhandled error in envelope processing", { 
           envelopeId: envelope.envelopeId, 
           error: err.message 
