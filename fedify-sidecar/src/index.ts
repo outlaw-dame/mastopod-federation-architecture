@@ -2181,7 +2181,11 @@ async function main() {
       promMetrics.queueDepth.set({ topic: "inbound" }, inboundLength);
       promMetrics.queueDepth.set({ topic: "outbox_intent" }, outboxIntentLength);
       promMetrics.queueDepth.set({ topic: "origin_reconcile" }, originReconcileLength);
-      const prometheusMetrics = (await renderPrometheusMetrics()).trimEnd();
+      const [baseMetrics, delayedOutboundMetrics] = await Promise.all([
+        renderPrometheusMetrics(),
+        queue.renderDelayedOutboundMetrics(),
+      ]);
+      const prometheusMetrics = baseMetrics.trimEnd();
 
       return [
         prometheusMetrics,
@@ -2224,6 +2228,7 @@ async function main() {
         `# HELP fedify_uptime_seconds Uptime in seconds`,
         `# TYPE fedify_uptime_seconds gauge`,
         `fedify_uptime_seconds ${Math.floor(process.uptime())}`,
+        ...delayedOutboundMetrics,
         ...queue.renderConsumerProgressMetrics(),
         ...renderHandlerProgressMetrics(snapshotLocalHandlerProgress()),
         ...renderOAuthSecurityMetricsLines(),
