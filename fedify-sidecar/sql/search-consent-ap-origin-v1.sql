@@ -47,4 +47,14 @@ $$;
 REVOKE ALL ON FUNCTION papel_search_consent.observe_ap_origin(text,text,text,text,bigint) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION papel_search_consent.observe_ap_origin(text,text,text,text,bigint)
   TO papel_search_consent_observer;
+CREATE FUNCTION papel_search_consent.read_ap_origin(p_actor text,p_object text)
+RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $
+  SELECT jsonb_build_object('actorUri',t.actor_uri,'objectUri',t.object_uri,
+    'decision',t.decision,'digest',t.digest,'generation',t.generation::text)
+  FROM papel_search_consent.ap_origin t
+  WHERE t.object_uri=p_object AND t.actor_uri=p_actor
+$;
+REVOKE ALL ON FUNCTION papel_search_consent.read_ap_origin(text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION papel_search_consent.read_ap_origin(text,text)
+  TO papel_search_consent_reader;
 COMMIT;
