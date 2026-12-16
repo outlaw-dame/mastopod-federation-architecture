@@ -58,9 +58,10 @@ jobs:
           assert.equal(a.packages['node_modules/cross-spawn'].version,'7.1.2');
           assert.equal(a.packages['node_modules/cross-spawn'].dev,true);
           // Audit entries contain unordered sets of advisory identities,
-          // affected nodes and dependency relationships. Normalize ordering
-          // without dropping any fields or multiplicity; changed identities,
-          // even at the same severity, must fail the production invariant.
+          // affected nodes and via relationships. The npm-calculated effects
+          // and fixAvailable fields can differ on identical production locks
+          // (observed in run 49815258499); retain raw reports, but compare all
+          // other entry fields exactly, including every nested advisory.
           const normalize=value=>{
             if(Array.isArray(value))return value.map(normalize).sort((a,b)=>{
               const x=JSON.stringify(a),y=JSON.stringify(b);return x<y?-1:x>y?1:0;
@@ -68,9 +69,13 @@ jobs:
             if(value&&typeof value==='object')return Object.fromEntries(Object.keys(value).sort().map(k=>[k,normalize(value[k])]));
             return value;
           };
-          const equalProductionFindings=(before,after)=>assert.deepEqual(normalize(after),normalize(before),'Production advisory details changed');
-          const fixture={sample:{severity:'high',via:[{source:1,severity:'high'},{source:2,severity:'high'}]}};
-          equalProductionFindings(fixture,{sample:{via:[{severity:'high',source:2},{severity:'high',source:1}],severity:'high'}});
+          const stableFindings=entries=>normalize(Object.fromEntries(Object.entries(entries).map(([name,entry])=>{
+            const {effects,fixAvailable,...findings}=entry;
+            return [name,findings];
+          })));
+          const equalProductionFindings=(before,after)=>assert.ok(JSON.stringify(stableFindings(after))===JSON.stringify(stableFindings(before)),'Production advisory details changed');
+          const fixture={sample:{severity:'high',effects:['parent-a'],fixAvailable:true,via:[{source:1,severity:'high'},{source:2,severity:'high'}]}};
+          equalProductionFindings(fixture,{sample:{via:[{severity:'high',source:2},{severity:'high',source:1}],severity:'high',effects:['parent-b'],fixAvailable:false}});
           assert.throws(()=>equalProductionFindings(fixture,{sample:{severity:'high',via:[{source:1,severity:'high'},{source:3,severity:'high'}]}}),/Production advisory details changed/);
           console.log('DEV_PATCH_ADVISORY_IDENTITY_CONTROL_OK');
           const delta=[];
@@ -104,6 +109,11 @@ jobs:
             if(scope==='production'){
               assert.deepEqual(next,old);
               equalProductionFindings(before.vulnerabilities,after.vulnerabilities);
+              const derivedMetadataChanges=Object.keys(before.vulnerabilities).filter(name=>{
+                const b=before.vulnerabilities[name],a=after.vulnerabilities[name];
+                return JSON.stringify(normalize([b.effects,b.fixAvailable]))!==JSON.stringify(normalize([a.effects,a.fixAvailable]));
+              }).length;
+              console.log('DEV_PATCH_PRODUCTION_DERIVED_METADATA_VARIATIONS='+derivedMetadataChanges);
             }
           }
           NODE
