@@ -1,0 +1,48 @@
+name: Native video fingerprint reference candidate
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/native-video-fingerprint-reference.yml'
+      - 'media-pipeline-sidecar/scripts/proofNativeVideoReference.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Fetch the same pinned upstream revision used for PDQ conformance
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: meta/ThreatExchange
+          ref: 744244bd4ed2dcf64861fa7dee833e947abc2591
+          path: reference
+          persist-credentials: false
+          sparse-checkout: |
+            vpdq
+            tmk/cpp
+            pdq/cpp
+      - name: Install isolated build tools
+        run: |
+          set -euo pipefail
+          test "$(git -C reference rev-parse HEAD)" = 744244bd4ed2dcf64861fa7dee833e947abc2591
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends g++ make cmake pkg-config ffmpeg libavdevice-dev libavfilter-dev libavformat-dev libavcodec-dev libswresample-dev libswscale-dev libavutil-dev python3-dev python3-venv python3-setuptools python3-wheel cython3 time
+          ffmpeg -version | sed -n '1p'
+          g++ --version | sed -n '1p'
+          python3 --version
+          python3 -m venv --system-site-packages "$RUNNER_TEMP/video-proof-venv"
+          "$RUNNER_TEMP/video-proof-venv/bin/python" -m pip install --no-build-isolation --no-deps ./reference/vpdq
+          make -C reference/tmk/cpp -j2 tmk-hash-video tmk-compare-two-tmks
+      - name: Measure native reference output on generated synthetic fixtures
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/video-proof"
+          ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=320x240:rate=12 -t 4 -c:v libx264 -pix_fmt yuv420p -threads 1 "$RUNNER_TEMP/video-proof/a.mp4"
+          ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc=size=320x240:rate=12 -t 4 -c:v libx264 -pix_fmt yuv420p -threads 1 "$RUNNER_TEMP/video-proof/b.mp4"
+          /usr/bin/time -v "$RUNNER_TEMP/video-proof-venv/bin/python" media-pipeline-sidecar/scripts/proofNativeVideoReference.py "$RUNNER_TEMP/video-proof" "$(realpath reference/tmk/cpp)"
