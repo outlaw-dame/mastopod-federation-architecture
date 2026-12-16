@@ -46,6 +46,26 @@ export function evaluateApOriginConsent(identity:ApOriginIdentity,object:unknown
   return Object.freeze({actorUri:identity.actorUri,objectUri:identity.objectUri,decision:allowed?'allow':'deny',digest});
 }
 
+function checkedState(state:unknown,identity:ApOriginIdentity):ApOriginState|null{
+  if(state===null)return null;
+  if(!record(state)||state['actorUri']!==identity.actorUri||state['objectUri']!==identity.objectUri||
+    typeof state['decision']!=='string'||!['allow','deny'].includes(state['decision'])||
+    !digestValid(state['digest'])||!generationValid(state['generation']))throw invalid();
+  return Object.freeze({actorUri:identity.actorUri,objectUri:identity.objectUri,
+    decision:state['decision'] as 'allow'|'deny',digest:state['digest'],generation:state['generation']});
+}
+
+/** No authorization lease: an exact current state can only serve as one
+ * input to the eventual reserved writer and disclosure gate. */
+export function matchesApOriginConsent(state:ApOriginState|null,evidence:ApOriginEvidence):boolean{
+  try{
+    checkedIdentity(evidence);
+    const checked=checkedState(state,evidence);
+    return evidence.decision==='allow'&&digestValid(evidence.digest)&&
+      checked?.decision==='allow'&&checked.digest===evidence.digest;
+  }catch{return false;}
+}
+
 /** Candidate durable observation store. A verified denial is sticky, even
  * when stale observations race. Allow observations use exact generation CAS.
  * No automatic regrant, projection write reservation, actor-wide withdrawal,
@@ -62,10 +82,22 @@ export class PostgresApOriginConsent {
       [actorUri,objectUri,decision,digest,expectedGeneration]);
     if(result.rows.length!==1)throw invalid();
     const state=result.rows[0]?.state;
-    if(state===null)return null;
-    if(!record(state)||state['actorUri']!==actorUri||state['objectUri']!==objectUri||
-      typeof state['decision']!=='string'||!['allow','deny'].includes(state['decision'])||!digestValid(state['digest'])||
-      !generationValid(state['generation'])||(decision==='deny'&&state['decision']!=='deny'))throw invalid();
-    return Object.freeze({actorUri,objectUri,decision:state['decision'] as 'allow'|'deny',digest:state['digest'],generation:state['generation']});
+    const checked=checkedState(state,{actorUri,objectUri});
+    if(checked&&decision==='deny'&&checked.decision!=='deny')throw invalid();
+    return checked;
+  }
+}
+
+/** Read-only role; no implicit observe or database writes on lookup. */
+export class PostgresApOriginConsentReader {
+  constructor(private readonly pool:Pool){}
+  async read(identity:ApOriginIdentity):Promise<ApOriginState|null>{
+    checkedIdentity(identity);
+    const scope={actorUri:identity.actorUri,objectUri:identity.objectUri};
+    const result=await this.pool.query<{state:unknown}>(
+      'SELECT papel_search_consent.read_ap_origin($1,$2) AS state',
+      [scope.actorUri,scope.objectUri]);
+    if(result.rows.length!==1)throw invalid();
+    return checkedState(result.rows[0]?.state,scope);
   }
 }
