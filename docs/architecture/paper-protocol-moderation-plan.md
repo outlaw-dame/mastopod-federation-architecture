@@ -51,7 +51,7 @@ not a source file or a passing isolated unit test.
 | PM04 | AP personalized filters, trust sources and ranking | Provider/app wiring and viewer isolation to qualify |
 | PM05 | AT native labeler DID identity, key custody and signed emission | Existing designated-key resolver and verified emission; independent deployment/key rotation to qualify |
 | PM06 | AT public queryLabels/subscribeLabels, negation and durable sequence | Existing isolated publication/query and replay implementations supersede the older gap assessment; live capability gate remains |
-| PM07 | AT external labeler discovery, subscription and current source snapshots | Fresh resolver exists; complete bounded reader and durable per-source recovery not qualified |
+| PM07 | AT external labeler discovery, subscription and current source snapshots | Verified sparse pages and isolated durable per-source label receipt recovery (including subject-reference projection and AOF restart) qualified in #393/#406/#415; hosted receive, complete current source snapshots and activation remain unqualified |
 | PM08 | AT account- and record-level label verification, CID/expiry/negation | #360 integrated record evaluator; account-only scope candidate; full source authority still required |
 | PM09 | AT selected labeler preferences, native definitions and viewer show/warn/hide policy | Existing private preference service; runtime integration and source-scoped policy semantics needed |
 | PM10 | Independent mandatory hosting/access rules, media takedowns and reporting | Existing provider moderation and media machinery; current authority and revocation proof needed |
