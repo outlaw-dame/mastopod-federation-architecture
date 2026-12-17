@@ -84,7 +84,7 @@ jobs:
           # it. Give the runner a TEST-NET-3 address (RFC 5737, routable in
           # form but never on the internet) and point only the relay's
           # containers at it, so the relay sees the other hosts the way it
-          # would on the public network. The proxy listens on every address.
+          # would on the public network. The proxy listens only on the two fixture addresses.
           RELAY_VIEW_IP=203.0.113.10
           sudo ip addr add "$RELAY_VIEW_IP/32" dev lo
           echo "RELAY_VIEW_IP=$RELAY_VIEW_IP" >> "$GITHUB_ENV"
@@ -104,6 +104,7 @@ jobs:
             auto_https off
           }
           https://sidecar.test {
+            bind {$HOST_IP} {$RELAY_VIEW_IP}
             tls /certs/sidecar.test.crt /certs/sidecar.test.key
             log {
               output stdout
@@ -112,6 +113,7 @@ jobs:
             reverse_proxy 127.0.0.1:18080
           }
           https://relay.test {
+            bind {$HOST_IP} {$RELAY_VIEW_IP}
             tls /certs/relay.test.crt /certs/relay.test.key
             log {
               output stdout
@@ -120,6 +122,7 @@ jobs:
             reverse_proxy 127.0.0.1:18282
           }
           https://remote.test {
+            bind {$HOST_IP} {$RELAY_VIEW_IP}
             tls /certs/remote.test.crt /certs/remote.test.key
             log {
               output stdout
@@ -129,7 +132,32 @@ jobs:
           }
           CADDY
           docker run -d --name t23-caddy --network host \
+            -e HOST_IP="$HOST_IP" -e RELAY_VIEW_IP="$RELAY_VIEW_IP" \
             -v "$PWD/../Caddyfile:/etc/caddy/Caddyfile:ro" -v "$PWD:/certs:ro" caddy:2.8-alpine
+          # Verify the fixture certificate and intended listeners before starting
+          # other services. Do not terminate unrelated port owners or downgrade TLS.
+          ready=false
+          for i in $(seq 1 20); do
+            if [ "$(docker inspect -f '{{.State.Running}}' t23-caddy)" != true ]; then
+              break
+            fi
+            ready=true
+            for addr in "$HOST_IP" "$RELAY_VIEW_IP"; do
+              for host in sidecar.test relay.test remote.test; do
+                timeout 3 openssl s_client -connect "$addr:443" -servername "$host" \
+                  -CAfile rootCA.crt -verify_hostname "$host" -verify_return_error \
+                  -brief </dev/null >/dev/null 2>&1 || ready=false
+              done
+            done
+            "$ready" && break
+            sleep 1
+          done
+          if [ "$ready" != true ]; then
+            echo "::error::Tier23 TLS fixture failed to start or present its certificates"
+            docker logs t23-caddy 2>&1 || true
+            ss -ltn 'sport = :443' || true
+            exit 1
+          fi
 
       - name: Start Valkey, Redpanda and OpenSearch
         run: |
