@@ -254,7 +254,14 @@ async function awaitInbox(webId, remoteActorUri, marker, timeoutSeconds, readyFi
           actor: idOf(activity.actor),
           objectId: idOf(object),
           objectType: object && typeof object === 'object' ? object.type : undefined,
-          objectUrl: object && typeof object === 'object' ? object.url : undefined
+          objectUrl: object && typeof object === 'object' ? object.url : undefined,
+          // What the Pod's threading reads: the reply's parent and conversation.
+          objectInReplyTo: object && typeof object === 'object' ? object.inReplyTo : undefined,
+          objectContext: object && typeof object === 'object' ? object.context : undefined,
+          objectConversation: object && typeof object === 'object' ? object.conversation : undefined,
+          objectAttributedTo: object && typeof object === 'object' ? object.attributedTo : undefined,
+          activityTo: activity.to,
+          activityCc: activity.cc
         });
       return;
     }

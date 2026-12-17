@@ -48,78 +48,77 @@ jobs:
           # CI time; add it back to compare the PRs with master:
           # - name: master
           #   sha: b132d1a69f6e11eecf267b726150c5e07676c802
-          # ITERATION: pr662 off while the harness is being fixed.
-          # - name: pr662
-          #   sha: e60fb622a9a3e32bcc0e810990f5fb5c0e4fa810
+          - name: pr662
+            sha: e60fb622a9a3e32bcc0e810990f5fb5c0e4fa810
           - name: pr664
             sha: 9e6dc830e76422cfa955669197177b410f479ad4
         remote:
-          # ITERATION-OFF - target: mastodon
-          # ITERATION-OFF target_host: mastodon
-          # ITERATION-OFF activitypods_host: activitypods
-          # ITERATION-OFF compose_overlay: ''
-          # ITERATION-OFF actor_uri: https://mastodon/users/interop
-          # ITERATION-OFF remote_version: Mastodon v4.5.8
+            - target: mastodon
+              target_host: mastodon
+              activitypods_host: activitypods
+              compose_overlay: ''
+              actor_uri: https://mastodon/users/interop
+              remote_version: Mastodon v4.5.8
             - target: gotosocial
               target_host: gotosocial
               activitypods_host: activitypods
               compose_overlay: ''
               actor_uri: https://gotosocial/users/interop
               remote_version: GoToSocial 0.21.3
-          # ITERATION-OFF - target: akkoma
-          # ITERATION-OFF target_host: akkoma
-          # ITERATION-OFF activitypods_host: activitypods
-          # ITERATION-OFF compose_overlay: ''
-          # ITERATION-OFF actor_uri: https://akkoma/users/interop
-          # ITERATION-OFF remote_version: Akkoma v3.18.1@792385f4ac1e258c21a3a900342c4ded14db1727
+            - target: akkoma
+              target_host: akkoma
+              activitypods_host: activitypods
+              compose_overlay: ''
+              actor_uri: https://akkoma/users/interop
+              remote_version: Akkoma v3.18.1@792385f4ac1e258c21a3a900342c4ded14db1727
             - target: pixelfed
               target_host: pixelfed.test
               activitypods_host: activitypods.test
               compose_overlay: fedify-sidecar/interop/ap/docker-compose.pixelfed.yml
               actor_uri: https://pixelfed.test/users/interop
               remote_version: Pixelfed v0.12.7@e33026a9e5334d2c124a7321f8b15d4329b8961f
-          # ITERATION-OFF - target: misskey
-          # ITERATION-OFF target_host: misskey.test
-          # ITERATION-OFF activitypods_host: activitypods.test
-          # ITERATION-OFF compose_overlay: fedify-sidecar/interop/ap/docker-compose.misskey.yml
-          # ITERATION-OFF actor_uri: https://misskey.test/@interop
-          # ITERATION-OFF remote_version: Misskey 2026.7.0@sha256:2fd5c68fb02a354979caeb37560e0dea50d8a84b78a7b0d769e4e9cf426a4b68
+            - target: misskey
+              target_host: misskey.test
+              activitypods_host: activitypods.test
+              compose_overlay: fedify-sidecar/interop/ap/docker-compose.misskey.yml
+              actor_uri: https://misskey.test/@interop
+              remote_version: Misskey 2026.7.0@sha256:2fd5c68fb02a354979caeb37560e0dea50d8a84b78a7b0d769e4e9cf426a4b68
             - target: friendica
               target_host: friendica.test
               activitypods_host: activitypods.test
               compose_overlay: fedify-sidecar/interop/ap/docker-compose.friendica.yml
               actor_uri: https://friendica.test/profile/interop
               remote_version: Friendica 2026.05@sha256:e496eeb34fc2c9eb24eae94d2835c39e9a715966f625db769b188427b61ece6d
-          # ITERATION-OFF - target: castopod
-          # ITERATION-OFF target_host: castopod.test
-          # ITERATION-OFF activitypods_host: activitypods.test
-          # ITERATION-OFF compose_overlay: fedify-sidecar/interop/ap/docker-compose.castopod.yml
-          # ITERATION-OFF actor_uri: https://castopod.test/@interop
-          # ITERATION-OFF remote_version: Castopod 1.9.0@sha256:3ad8970f1decc9c9009502be3efedcf2f5d9fda5c7c9fd85a4408edc84a0bbb9
+            - target: castopod
+              target_host: castopod.test
+              activitypods_host: activitypods.test
+              compose_overlay: fedify-sidecar/interop/ap/docker-compose.castopod.yml
+              actor_uri: https://castopod.test/@interop
+              remote_version: Castopod 1.9.0@sha256:3ad8970f1decc9c9009502be3efedcf2f5d9fda5c7c9fd85a4408edc84a0bbb9
             - target: bonfire
               target_host: bonfire.test
               activitypods_host: activitypods.test
               compose_overlay: fedify-sidecar/interop/ap/docker-compose.bonfire.yml
               actor_uri: https://bonfire.test/pub/actors/interop
               remote_version: Bonfire Social 1.1.2@sha256:d78bf7143fb67399071f4773aae2ef804c9c0200eb60d085877990277d558006
-          # ITERATION-OFF - target: inkwell
-          # ITERATION-OFF target_host: inkwell.test
-          # ITERATION-OFF activitypods_host: activitypods.test
-          # ITERATION-OFF compose_overlay: fedify-sidecar/interop/ap/docker-compose.inkwell.yml
-          # ITERATION-OFF actor_uri: https://inkwell.test/users/interop
-          # ITERATION-OFF remote_version: Inkwell d9ce161c1e5632fc73bd1befbcda150061c8669a (api sha256:cc69ec6e89a269a49425f22eaf0beb8b803dc3eb8df398b0dada338a85d11be8, web sha256:88daba886d592b9725d2a1f3d1f0687547a6614de10e4c0f863579be17bda588)
-          # ITERATION-OFF - target: peertube
-          # ITERATION-OFF target_host: peertube.test
-          # ITERATION-OFF activitypods_host: activitypods.test
-          # ITERATION-OFF compose_overlay: fedify-sidecar/interop/ap/docker-compose.peertube.yml
-          # ITERATION-OFF actor_uri: https://peertube.test/video-channels/interop_channel
-          # ITERATION-OFF remote_version: PeerTube v9.0.0 (sha256:dfe4cfa6604ff73ccbf1ed1c20cbf18e9eb997881f906f350ad9b820b0a5e45b)
-          # ITERATION-OFF - target: writefreely
-          # ITERATION-OFF target_host: writefreely.test
-          # ITERATION-OFF activitypods_host: activitypods.test
-          # ITERATION-OFF compose_overlay: fedify-sidecar/interop/ap/docker-compose.writefreely.yml
-          # ITERATION-OFF actor_uri: https://writefreely.test/api/collections/interop
-          # ITERATION-OFF remote_version: WriteFreely v0.17.3 (sha256:cf82aaddd1de1618c3a6c6804810b88d7799977f763671ac877b67e47502c784)
+            - target: inkwell
+              target_host: inkwell.test
+              activitypods_host: activitypods.test
+              compose_overlay: fedify-sidecar/interop/ap/docker-compose.inkwell.yml
+              actor_uri: https://inkwell.test/users/interop
+              remote_version: Inkwell d9ce161c1e5632fc73bd1befbcda150061c8669a (api sha256:cc69ec6e89a269a49425f22eaf0beb8b803dc3eb8df398b0dada338a85d11be8, web sha256:88daba886d592b9725d2a1f3d1f0687547a6614de10e4c0f863579be17bda588)
+            - target: peertube
+              target_host: peertube.test
+              activitypods_host: activitypods.test
+              compose_overlay: fedify-sidecar/interop/ap/docker-compose.peertube.yml
+              actor_uri: https://peertube.test/video-channels/interop_channel
+              remote_version: PeerTube v9.0.0 (sha256:dfe4cfa6604ff73ccbf1ed1c20cbf18e9eb997881f906f350ad9b820b0a5e45b)
+            - target: writefreely
+              target_host: writefreely.test
+              activitypods_host: activitypods.test
+              compose_overlay: fedify-sidecar/interop/ap/docker-compose.writefreely.yml
+              actor_uri: https://writefreely.test/api/collections/interop
+              remote_version: WriteFreely v0.17.3 (sha256:cf82aaddd1de1618c3a6c6804810b88d7799977f763671ac877b67e47502c784)
             - target: wafrn
               target_host: wafrn.test
               # WAFRN refuses to fetch .test hosts (see docker-compose.wafrn.yml).

@@ -45,6 +45,10 @@ SCRIPT_DIR="${AP_DIR}/scripts"
 EXCHANGE="${SCRIPT_DIR}/pod-exchange.cjs"
 CA="${AP_DIR}/runtime/certs/rootCA.crt"
 WAIT="${AP_INTEROP_THREAD_WAIT_SECONDS:-180}"
+# How long a remote reply may take to reach the Pod. Friendica queues a
+# comment on another server's thread for its delivery worker, which sent it
+# four to five minutes later in CI (both replies then arrived together).
+REPLY_WAIT="${WAIT}"; [ "${TARGET:-${1:-}}" = friendica ] && REPLY_WAIT=$(( WAIT > 420 ? WAIT : 420 ))
 RESULTS="${AP_INTEROP_THREAD_RESULTS:-/tmp/ap-threads-results.jsonl}"
 AS_PUBLIC='https://www.w3.org/ns/activitystreams#Public'
 TARGET_HOST="${TARGET_HOST:-${TARGET}}"
@@ -516,10 +520,10 @@ pod_note() { # addressing-json content [inReplyTo]
 # Evidence for a reply case: watches the Pod's inbox for an activity from the
 # remote actor that carries <marker> (pod-exchange.cjs await-inbox), so a
 # failure says whether the reply reached the Pod at all.
-inbox_watch_start() { # marker
+inbox_watch_start() { # marker [timeout-seconds]
   local ready
   WATCH_OUT=$(mktemp); ready=$(mktemp -u)
-  pod await-inbox "${POD_ACTOR}" "${REMOTE_ACTOR}" "$1" "${WAIT}" "${ready}" > "${WATCH_OUT}" 2> "${WATCH_OUT}.err" &
+  pod await-inbox "${POD_ACTOR}" "${REMOTE_ACTOR}" "$1" "${2:-${REPLY_WAIT}}" "${ready}" > "${WATCH_OUT}" 2> "${WATCH_OUT}.err" &
   WATCH_PID=$!
   for _ in $(seq 1 90); do [ -f "${ready}" ] && return 0; kill -0 "${WATCH_PID}" 2>/dev/null || return 0; sleep 1; done
 }
@@ -535,7 +539,22 @@ inbox_watch_stop() { kill "${WATCH_PID}" 2>/dev/null; wait "${WATCH_PID}" 2>/dev
 # What the Pod's signature check sees for the remote actor (its key lookup and
 # its signed actor fetch), for a failure where the Pod refused the remote's
 # signed activities.
-key_evidence() { pod keycheck "${POD_ACTOR}" "${REMOTE_ACTOR}" 2>/dev/null | jq -c . 2>/dev/null || echo null; }
+key_evidence() {
+  local out
+  out=$(pod keycheck "${POD_ACTOR}" "${REMOTE_ACTOR}" 2>/dev/null | jq -c . 2>/dev/null)
+  [ -n "${out}" ] && printf '%s' "${out}" || echo null
+}
+# The remote account's own view of its relationship to the Pod (Mastodon API
+# servers): a reply to its own reply reaches the Pod only as a follower's copy.
+remote_relationship() {
+  case "${TARGET}" in
+    mastodon|akkoma|gotosocial|pixelfed|friendica)
+      local rel
+      rel=$(api GET "/api/v1/accounts/relationships?id%5B%5D=${POD_ACCT}" 2>/dev/null | jq -c '.[0] | {following, followed_by, requested}' 2>/dev/null)
+      [ -n "${rel}" ] && printf '%s' "${rel}" || echo null ;;
+    *) echo null ;;
+  esac
+}
 # What the remote server itself serves for an object (unsigned, through the router).
 remote_view() {
   local out
@@ -643,7 +662,7 @@ else
     reply=$(r_reply "Reply from ${TARGET} ${m}" "${ROOT_REMOTE_ID}" "${ROOT_REMOTE_ID}" || true)
     R1=$(printf '%s' "${reply}" | jfield .uri); R1_ID=$(printf '%s' "${reply}" | jfield .id)
   fi
-  if [ -n "${R1}" ] && poll in_collection "${REPLIES}" "${R1}" && POLL_SECONDS=60 poll in_collection "${CONTEXT}" "${R1}"; then
+  if [ -n "${R1}" ] && POLL_SECONDS="${REPLY_WAIT}" poll in_collection "${REPLIES}" "${R1}" && POLL_SECONDS=60 poll in_collection "${CONTEXT}" "${R1}"; then
     [ -n "${WATCH_PID}" ] && inbox_watch_stop
     record remote-reply-in-replies true "$(jq -cn --arg r "${R1}" '{reply:$r}')"
   else
@@ -660,12 +679,12 @@ elif [ -z "${R1_ID}" ]; then
 else
   m=$(marker deep); inbox_watch_start "${m}"
   R2=$(r_reply "Reply to the reply ${m}" "${R1_ID}" "${ROOT_REMOTE_ID}" | jfield .uri)
-  if [ -n "${R2}" ] && poll in_collection "${CONTEXT}" "${R2}"; then
+  if [ -n "${R2}" ] && POLL_SECONDS="${REPLY_WAIT}" poll in_collection "${CONTEXT}" "${R2}"; then
     inbox_watch_stop
     record remote-reply-to-reply-in-context true "$(jq -cn --arg r "${R2}" --argjson c "$(pod collection "${CONTEXT}")" '{reply:$r, context:$c}')"
   else
     inbox=$(inbox_watch_result)
-    record remote-reply-to-reply-in-context false "$(jq -cn --arg r "${R2}" --argjson inbox "${inbox}" --argjson rv "$( [ -n "${R2}" ] && remote_view "${R2}" || echo null)" --argjson c "$(pod collection "${CONTEXT:-https://invalid.invalid/}" || echo null)" '{reply:$r, podInbox:$inbox, remoteServes:$rv, context:$c}')"
+    record remote-reply-to-reply-in-context false "$(jq -cn --arg r "${R2}" --argjson inbox "${inbox}" --argjson rv "$( [ -n "${R2}" ] && remote_view "${R2}" || echo null)" --argjson c "$(pod collection "${CONTEXT:-https://invalid.invalid/}" || echo null)" --argjson rel "$(remote_relationship)" '{reply:$r, podInbox:$inbox, remoteServes:$rv, context:$c, remoteRelationshipToPod:$rel}')"
   fi
 fi
 
@@ -710,6 +729,13 @@ if ! applicable followers-only-stops-after-unfollow; then
   na followers-only-stops-after-unfollow "${NA[followers-only-stops-after-unfollow]}"
 elif [ "${C_OK}" != true ]; then
   not_tested followers-only-stops-after-unfollow "followers-only-reaches-follower did not pass, so a missing post would prove nothing"
+elif [ "${TARGET}" = pixelfed ]; then
+  # Pixelfed drops a post that is not a reply from an account no one on the
+  # instance follows (Inbox::handleNoteCreate returns when the author has no
+  # local followers), and it stores a reply only by fetching it, which a
+  # followers-only post refuses after the unfollow: a missing post can't show
+  # that the Pod stopped delivering.
+  not_tested followers-only-stops-after-unfollow "Pixelfed discards any post from an account it no longer follows (Inbox::handleNoteCreate), so the database can't show whether the Pod still delivered"
 else
   LEAK=$(pod_note "$(jq -cn --arg f "${FOLLOWERS}" '{to:[$f], cc:[]}')" "Followers only after unfollow $(marker leak)" | jfield .objectId)
   # The control is a public post addressed to the remote account itself, which
