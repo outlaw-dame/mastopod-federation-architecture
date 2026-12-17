@@ -13,11 +13,17 @@ before evaluating; do not tune thresholds on the final held-out corpus.
 ```json
 {
   "publicCorpus": true,
+  "independentlyAnnotated": true,
   "samples": [
     {
       "file": "fixture.png",
       "sha256": "<verified-image-sha256>",
       "expected": { "nsfw": false, "nsfl": false }
+    },
+    {
+      "file": "independently-annotated-positive-fixture.png",
+      "sha256": "<verified-positive-image-sha256>",
+      "expected": { "nsfw": true, "nsfl": true }
     }
   ]
 }
@@ -27,7 +33,10 @@ before evaluating; do not tune thresholds on the final held-out corpus.
 node --import tsx scripts/evaluateLocalVisualReview.ts /trusted/corpus /trusted/manifest.json
 ```
 
-Use separate positive and negative examples for each review label. The
+The manifest requires explicit independent-annotation attestation and at
+least two samples with positive and negative truth support for each label.
+Unsupported manifests are refused before classifier or image processing.
+The illustrated two-row structure is not a representative corpus. The
 tool reports per-label TP, FP, TN, FN, precision, recall, specificity,
 false-positive rate and F1. Unavailable review never counts as negative.
 A run fails when any decision is unavailable or a class lacks positive

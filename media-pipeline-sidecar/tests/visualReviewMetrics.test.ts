@@ -26,12 +26,19 @@ test('unavailable review does not become a negative prediction',()=>{
   assert.equal(r.nsfw.recall,null);
   assert.equal(r.nsfl.falsePositiveRate,null);
 });
-test('requires explicit public corpus and unique digests and identities',()=>{
+test('requires independent public corpus, both truth classes and unique digests and identities',()=>{
   const sample={file:'fixture.png',sha256:'a'.repeat(64),expected:{nsfw:false,nsfl:false}};
-  assert.deepEqual(parseVisualCorpusManifest({publicCorpus:true,samples:[sample]}),[sample]);
-  assert.throws(()=>parseVisualCorpusManifest({publicCorpus:false,samples:[sample]}));
-  assert.throws(()=>parseVisualCorpusManifest({publicCorpus:true,samples:[sample,{...sample,file:'other.png'}]}));
-  assert.throws(()=>parseVisualCorpusManifest({publicCorpus:true,samples:[{...sample,expected:{nsfw:false}}]}));
+  const positive={file:'positive.png',sha256:'b'.repeat(64),expected:{nsfw:true,nsfl:true}};
+  const manifest={publicCorpus:true,independentlyAnnotated:true,samples:[sample,positive]};
+  assert.deepEqual(parseVisualCorpusManifest(manifest),[sample,positive]);
+  assert.throws(()=>parseVisualCorpusManifest({...manifest,publicCorpus:false}));
+  assert.throws(()=>parseVisualCorpusManifest({...manifest,independentlyAnnotated:false}));
+  assert.throws(()=>parseVisualCorpusManifest({publicCorpus:true,samples:[sample,positive]}));
+  assert.throws(()=>parseVisualCorpusManifest({...manifest,samples:[sample]}));
+  assert.throws(()=>parseVisualCorpusManifest({...manifest,samples:[sample,{...positive,expected:{nsfw:true,nsfl:false}}]}));
+  assert.throws(()=>parseVisualCorpusManifest({...manifest,samples:[sample,positive,{...sample,file:'other.png'}]}));
+  assert.throws(()=>parseVisualCorpusManifest({...manifest,samples:[sample,positive,{...sample,sha256:'c'.repeat(64)}]}));
+  assert.throws(()=>parseVisualCorpusManifest({...manifest,samples:[sample,{...positive,expected:{nsfw:true}}]}));
 });
 test('perfect small samples retain broad confidence bounds',()=>{
   const m=new VisualReviewMetrics();

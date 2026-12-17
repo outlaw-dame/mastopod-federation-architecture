@@ -50,11 +50,11 @@ const MAX_SAMPLES=256;
 type Sample={file:string;sha256:string;expected:ReviewTruth};
 export function parseVisualCorpusManifest(value:unknown):Sample[]{
   if(!value||typeof value!=='object'||Array.isArray(value))throw Error('Invalid corpus manifest');
-  const {publicCorpus,samples}=value as Record<string,unknown>;
-  if(publicCorpus!==true||!Array.isArray(samples)||samples.length<1||samples.length>MAX_SAMPLES||
-      Object.keys(value).some(k=>!['publicCorpus','samples'].includes(k)))throw Error('Explicit public corpus attestation and bounded samples required');
+  const {publicCorpus,independentlyAnnotated,samples}=value as Record<string,unknown>;
+  if(publicCorpus!==true||independentlyAnnotated!==true||!Array.isArray(samples)||samples.length<2||samples.length>MAX_SAMPLES||
+      Object.keys(value).some(k=>!['publicCorpus','independentlyAnnotated','samples'].includes(k)))throw Error('Explicit independent public corpus attestation and bounded samples required');
   const files=new Set<string>(), hashes=new Set<string>();
-  return samples.map((row:unknown)=>{
+  const parsed:Sample[]=samples.map((row:unknown)=>{
     if(!row||typeof row!=='object'||Array.isArray(row))throw Error('Invalid corpus sample');
     const {file,sha256,expected}=row as Record<string,unknown>;
     if(Object.keys(row).some(k=>!['file','sha256','expected'].includes(k))||
@@ -67,4 +67,10 @@ export function parseVisualCorpusManifest(value:unknown):Sample[]{
     files.add(file);hashes.add(sha256);
     return {file,sha256,expected:expected as ReviewTruth};
   });
+  // Refuse unsupported truth classes before loading the classifier or images.
+  for(const key of ['nsfw','nsfl'] as const) {
+    if(!parsed.some(row=>row.expected[key])||!parsed.some(row=>!row.expected[key]))
+      throw Error('Every review label requires positive and negative truth support');
+  }
+  return parsed;
 }
