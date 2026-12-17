@@ -107,6 +107,84 @@ describe("durable delayed outbound queue", () => {
     vi.unstubAllEnvs();
   });
 
+  it("observes aggregate delayed work once for concurrent readers and refreshes after settlement", async () => {
+    const queue = new RedisStreamsQueue({
+      consumerLanes: { inbound: false, outbound: false, outboxIntent: false, originReconciliation: false },
+    });
+    let release!: (value: number[]) => void;
+    const gate = new Promise<number[]>(resolve => { release = resolve; });
+    state.evalMock.mockImplementationOnce(() => gate).mockResolvedValue([0, 0, 0, -1]);
+    await queue.connect();
+    try {
+      const first = queue.getDelayedOutboundSnapshot();
+      expect(queue.getDelayedOutboundSnapshot()).toBe(first);
+      await Promise.resolve();
+      expect(state.evalMock).toHaveBeenCalledTimes(1);
+      expect(state.evalMock.mock.calls[0]?.[1].keys).toEqual([
+        "ap:queue:outbound:v1:delayed:v1", "ap:queue:outbound:v1:delayed-payload:v1",
+      ]);
+      release([8, 7, 3, 1250]);
+      await expect(first).resolves.toEqual({ scheduled: 8, payloadEntries: 7, due: 3, oldestDueAgeMs: 1250 });
+      await expect(queue.getDelayedOutboundSnapshot()).resolves.toEqual({
+        scheduled: 0, payloadEntries: 0, due: 0, oldestDueAgeMs: null,
+      });
+      expect(state.evalMock).toHaveBeenCalledTimes(2);
+    } finally {
+      release([0, 0, 0, -1]);
+      await queue.disconnect();
+    }
+  });
+
+  it("reports mismatch and due age without treating absent ages as zero or invalid replies as healthy", async () => {
+    const queue = new RedisStreamsQueue({
+      consumerLanes: { inbound: false, outbound: false, outboxIntent: false, originReconciliation: false },
+    });
+    state.evalMock.mockResolvedValueOnce([8, 7, 3, 1250])
+      .mockResolvedValueOnce([0, 0, 0, -1])
+      .mockResolvedValueOnce([1, 1, 2, 0]);
+    await queue.connect();
+    try {
+      const metrics = await queue.renderDelayedOutboundMetrics();
+      expect(metrics).toContain("fedify_outbound_delayed_count_mismatch 1");
+      expect(metrics).toContain("fedify_outbound_delayed_oldest_due_age_seconds 1.25");
+      const empty = await queue.renderDelayedOutboundMetrics();
+      expect(empty).toContain("fedify_outbound_delayed_scheduled 0");
+      expect(empty.some(line => line.includes("oldest_due_age"))).toBe(false);
+      await expect(queue.getDelayedOutboundSnapshot()).rejects.toThrow("Inconsistent delayed outbound snapshot");
+    } finally { await queue.disconnect(); }
+  });
+
+  it("rejects a stale delayed observation after reconnect and preserves the new flight", async () => {
+    const queue = new RedisStreamsQueue({
+      consumerLanes: { inbound: false, outbound: false, outboxIntent: false, originReconciliation: false },
+    });
+    let releaseOld!: (value: number[]) => void;
+    let releaseNew!: (value: number[]) => void;
+    const oldGate = new Promise<number[]>(resolve => { releaseOld = resolve; });
+    const newGate = new Promise<number[]>(resolve => { releaseNew = resolve; });
+    state.evalMock.mockImplementationOnce(() => oldGate).mockImplementationOnce(() => newGate);
+    await queue.connect();
+    try {
+      const old = queue.getDelayedOutboundSnapshot();
+      const stale = expect(old).rejects.toThrow("connection change");
+      await Promise.resolve();
+      await queue.disconnect();
+      await queue.connect();
+      const fresh = queue.getDelayedOutboundSnapshot();
+      await Promise.resolve();
+      releaseOld([1, 1, 0, -1]);
+      await stale;
+      expect(queue.getDelayedOutboundSnapshot()).toBe(fresh);
+      releaseNew([2, 2, 0, -1]);
+      await expect(fresh).resolves.toEqual({ scheduled: 2, payloadEntries: 2, due: 0, oldestDueAgeMs: null });
+      expect(state.evalMock).toHaveBeenCalledTimes(2);
+    } finally {
+      releaseOld([0, 0, 0, -1]);
+      releaseNew([0, 0, 0, -1]);
+      await queue.disconnect();
+    }
+  });
+
   it("retains delayed admission without automatic promotion on an admission-only role", async () => {
     vi.useFakeTimers();
     const queue = new RedisStreamsQueue({

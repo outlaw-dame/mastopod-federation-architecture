@@ -77,6 +77,10 @@ try {
   assert(await admin.zCard(schedule) === delayed.length && await admin.hLen(payload) === delayed.length,
     "owners removed due work despite full ready stream");
 
+  const fullSnapshot = await producer.getDelayedOutboundSnapshot();
+  assert(fullSnapshot && fullSnapshot.scheduled === delayed.length && fullSnapshot.payloadEntries === delayed.length
+    && fullSnapshot.due === delayed.length && fullSnapshot.oldestDueAgeMs !== null && fullSnapshot.oldestDueAgeMs >= 0,
+  "delayed backlog snapshot did not account for full ready pressure");
   const expected = new Map([...immediate, ...delayed].map(item => [item.jobId, item]));
   const seen = new Set<string>();
   let maxObserved = config.maxStreamLength;
@@ -113,8 +117,13 @@ try {
     "competing promotion left pending work");
   assert((await admin.xInfoGroups(config.outboundStreamKey)).length === 1, "competing owners created separate groups");
 
+  const emptySnapshot = await producer.getDelayedOutboundSnapshot();
+  assert(emptySnapshot && emptySnapshot.scheduled === 0 && emptySnapshot.payloadEntries === 0
+    && emptySnapshot.due === 0 && emptySnapshot.oldestDueAgeMs === null, "drained delayed snapshot was not empty");
+
   const evidence = {
     ok: true, producerRetainedDueWork: true, workerPromotedExactlyOnce: true, payloadPreserved: true, acknowledgedAndDeleted: true,
+    delayedBacklogObservation: { full: fullSnapshot, drained: emptySnapshot },
     concurrentPromotion: {
       outboundOwners: 2, readyCapacity: config.maxStreamLength, initialReady: immediate.length,
       initialDelayed: delayed.length, fullReadyRetainedDueWork: true, consumed: seen.size,
