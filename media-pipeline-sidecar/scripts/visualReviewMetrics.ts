@@ -36,6 +36,8 @@ export class VisualReviewMetrics {
     const summarize=(c:Counts,missing:{positive:number;negative:number})=>({...c, positives:c.tp+c.fn, negatives:c.tn+c.fp,
       truthPositives:c.tp+c.fn+missing.positive, truthNegatives:c.tn+c.fp+missing.negative,
       unavailablePositives:missing.positive, unavailableNegatives:missing.negative,
+      positiveReviewAvailability:ratio(c.tp+c.fn,c.tp+c.fn+missing.positive),
+      negativeReviewAvailability:ratio(c.tn+c.fp,c.tn+c.fp+missing.negative),
       precision:ratio(c.tp,c.tp+c.fp), recall:ratio(c.tp,c.tp+c.fn),
       falsePositiveRate:ratio(c.fp,c.fp+c.tn), specificity:ratio(c.tn,c.tn+c.fp),
       f1:ratio(2*c.tp,2*c.tp+c.fp+c.fn),
@@ -48,6 +50,32 @@ export class VisualReviewMetrics {
 
 const MAX_IMAGE_SAMPLES=256, MAX_VIDEO_SAMPLES=32;
 export type VisualCorpusKind='image'|'video';
+
+/** Validate the evidence envelope, without reimplementing the classifier's policy.
+ * Image and video observations use the same exact model provenance. A one-frame
+ * clip is still a clip observation. Unknown or conflicting evidence is unavailable.
+ */
+export function qualifiedVisualObservation(
+  signals:ReadonlyArray<{source:string;labels:readonly string[];raw?:unknown}>,
+  kind:VisualCorpusKind,
+  model:Readonly<{id:string;revision:string}>,
+):{decision:ReviewTruth;sampled:number}|null{
+  if(kind!=='image'&&kind!=='video')return null;
+  const candidates=signals.filter(s=>s.source==='local-visual-review-v1');
+  if(candidates.length!==1)return null;
+  const signal=candidates[0]!;
+  if(!Array.isArray(signal.labels)||
+     signal.labels.some(label=>label!=='review-nsfw'&&label!=='review-graphic-media')||
+     new Set(signal.labels).size!==signal.labels.length)return null;
+  if(!signal.raw||typeof signal.raw!=='object'||Array.isArray(signal.raw))return null;
+  const raw=signal.raw as Record<string,unknown>;
+  const sampled=raw.sampled;
+  if(typeof sampled!=='number'||!Number.isSafeInteger(sampled)||sampled<1||
+      sampled>(kind==='image'?1:8)||raw.model!==model.id||raw.revision!==model.revision||
+      raw.coverage!==(sampled===1?'single-frame':'sampled-video'))return null;
+  return {decision:{nsfw:signal.labels.includes('review-nsfw'),nsfl:signal.labels.includes('review-graphic-media')},sampled};
+}
+
 type Sample={file:string;sha256:string;expected:ReviewTruth};
 export function parseVisualCorpusManifest(value:unknown, kind:VisualCorpusKind='image'):Sample[]{
   if(kind!=='image'&&kind!=='video')throw Error('Invalid corpus kind');
