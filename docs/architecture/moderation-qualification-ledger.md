@@ -45,6 +45,21 @@ or hosted enablement is established by this evidence. These changes strengthen
 existing milestones; do not increase the full-milestone tracker numerator on
 the basis of a synthetic proof or dependency candidate.
 
+## 2026-12-16 — follow-up qualification
+
+| Area | Exact evidence | Scope and outstanding acceptance |
+| --- | --- | --- |
+| Development lock integration | PR #430 head `f3a7c0fdca1b26ffbaede13bd4a10b0630d30041`, merged `2cb5461a89d63f7883a71df2003ce1bc70cda3ea`; audit run 49816223876 | All 16 PR workflows passed and exact-head Codex review found no findings. Exact lock blob `b174b91ef148697cfa9cc6d324f9c9cd077dc001` matched the qualified candidate. At that audit time both scopes had zero critical findings. Post-merge interop and fast checks passed; federation delivery image build failed on a native dependency upstream download timeout, with deployment skipped. A later PR image build (run 49946546994) succeeded; it is not a successful replay of the failed merge run. |
+| New audit observation and candidate | PR #443 diagnostic head `8c40dc16e50ee6f68e51a825cbdfb845f1a64cd7`, run 49947175179, raw diagnostics artifact 17068525100 | Actual fresh before/after audits: integrated baseline full 50 (one critical, development-only), production 29 (zero critical, 21 high); isolated prospective URI patch full 49 (one critical), production 28 (zero critical, 20 high). Candidate refused as intended by zero-critical gate. The new development-only critical was present before candidate resolution, not introduced by the candidate. Combined non-forced resolution at `ac7ad4cedac5da289adf9a227b3e7afb17a62ec0` failed before a candidate existed due to npm resolver error (run 49947468453). Sequential resolution at `3249d32d4bb807b1d36640703973fba0a3959c06` is awaiting qualification; no approval or integration claimed. |
+| Visual offline corpus admission | PR #440 exact head `9e544c9304dea03b7ca16b5c200cec84e0c07d5c`, merged `c3b64cc6fc02497ea875959fbe8b5b913f385543`; run 49946331558 | Exact-head Codex review no findings; media fast-check job logged 140 passing tests, three broker-version end-to-end checks and final image check passed. Five local target metrics tests passed; independently annotated attestation and both truth classes required before model execution. No real corpus result; offline manifest schema intentionally requires the new attestation flag. |
+| External label source admission | PR #442 exact head `ebdc30a1233461f551e5ef813d330a7863e23968`; fast-check run 49946546956 | All three PR workflows passed; eight snapshot tests executed, including malformed subject rejection, held admission capacity across timeout and recovery, and key-identifier revalidation. Exact-head Codex review found no findings; merged `076cd1f41d89ed615ed1fbeff9aa8038ba86edf7`. No live external label subscription or snapshot authority established. |
+| Offline link warning uncertainty | PR #441 corrected head `85fb3e914c5c6123c5fb7132cf92a9c6e0e1a307`; fast-check run 49946987634 | All four exact-head PR workflows passed. Actual logs show three evaluator tests now executed within the curated fast checks (1,526 primary tests passed). Wilson intervals and explicit denominators, including undefined zero-warning precision; no URL visits or live provider change. The initial fast-check list omitted the evaluator tests, corrected before merge qualification. Exact-head Codex review found no findings; merged `bfaef857f3f8608133b547f2798032cbbc29cec8`. |
+
+The newer audit supersedes the earlier zero-critical full-tree observation;
+the production critical count remains zero in the retained fresh baseline.
+Do not equate an audit pass or failed gate with deployment, a production
+security certification, or an actual independent corpus result.
+
 ## Boundaries
 
 Retain the existing MRF policy authority, media workers, labeler-specific
