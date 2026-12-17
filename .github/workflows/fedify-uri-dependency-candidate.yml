@@ -1,4 +1,4 @@
-name: Fedify compatible URI dependency candidate
+name: Fedify compatible URI and dev-tool dependency candidate
 on:
   pull_request:
     branches: [master]
@@ -44,7 +44,7 @@ jobs:
           }
           audit before full
           audit before production
-          npm update fast-uri --package-lock-only --ignore-scripts --no-force --no-fund --audit=false
+          npm update fast-uri vite --package-lock-only --ignore-scripts --no-force --no-fund --audit=false
           git diff --exit-code -- package.json
           audit after full
           audit after production
@@ -58,16 +58,18 @@ jobs:
           for(const path of new Set([...Object.keys(bp),...Object.keys(ap)])){
             const from=bp[path],to=ap[path];
             if(JSON.stringify(from)===JSON.stringify(to))continue;
-            assert.ok(/^node_modules\/(?:fastify\/node_modules\/)?fast-uri$/.test(path),'Unexpected lock entry change: '+path);
+            assert.ok(/^node_modules\/(?:fastify\/node_modules\/)?fast-uri$/.test(path)||path==='node_modules/vite','Unexpected lock entry change: '+path);
             assert.ok(from&&to&&from.version!==to.version);
             assert.equal(from.version.split('.')[0],to.version.split('.')[0],'Unexpected major version');
+            if(path==='node_modules/vite')assert.ok(from.dev===true&&to.dev===true,'Tooling patch must stay development-only');
             const {version:fv,resolved:fr,integrity:fi,...fm}=from;
             const {version:tv,resolved:tr,integrity:ti,...tm}=to;
             assert.deepEqual(tm,fm,'Unexpected dependency metadata or topology change');
-            assert.ok(typeof tr==='string'&&tr.startsWith('https://registry.npmjs.org/fast-uri/-/')&&typeof ti==='string'&&ti.startsWith('sha512-'));
+            const registryName=path==='node_modules/vite'?'vite':'fast-uri';
+            assert.ok(typeof tr==='string'&&tr.startsWith('https://registry.npmjs.org/'+registryName+'/-/')&&typeof ti==='string'&&ti.startsWith('sha512-'));
             delta.push({path,from:fv,to:tv});
           }
-          assert.ok(delta.length>0,'No compatible lock change');
+          assert.ok(delta.some(x=>x.path==='node_modules/vite')&&delta.some(x=>x.path==='node_modules/fast-uri'),'Both targeted fixes require a compatible lock change');
           console.log('URI_PATCH_LOCK_DELTA='+JSON.stringify(delta));
           const normalize=value=>{
             if(Array.isArray(value))return value.map(normalize).sort((a,b)=>{
@@ -104,6 +106,7 @@ jobs:
             }
             assert.ok(next.total<=old.total);
             assert.equal(next.critical,0,scope+' critical finding still present; candidate not qualified');
+            if(scope==='full')assert.equal(b.vulnerabilities['vite']?.severity,'critical','Expected fresh tooling baseline');
             if(scope==='production'){
               assert.equal(b.vulnerabilities['fast-uri']?.severity,'high');
               assert.ok(!a.vulnerabilities['fast-uri']||rank[a.vulnerabilities['fast-uri'].severity]<rank.high,'Target high finding not reduced');
