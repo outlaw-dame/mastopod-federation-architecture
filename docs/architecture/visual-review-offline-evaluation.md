@@ -63,3 +63,27 @@ perfect. Intervals assume independent binomial observations; correlated
 near-duplicates, annotation uncertainty and nonrepresentative sampling can
 invalidate population inference. No interval or point estimate substitutes
 for corpus quality, governance review or a production acceptance decision.
+
+## Separate sampled-video corpus
+
+Use the same manifest shape with independently annotated whole-clip truth
+labels and only local MP4 files. Run the existing evaluator with a final
+`--video` argument:
+
+```sh
+node --import tsx scripts/evaluateLocalVisualReview.ts /trusted/clips /trusted/clip-manifest.json --video
+```
+
+Video mode limits the corpus to 32 clips of at most 32 MiB each and refuses
+image filenames or mixed corpora. A bounded regular-file read is verified
+against the manifest digest before a private temporary MP4 copy is created;
+the copy is removed even if review rejects. This calls the existing bounded
+local CPU review, with no new decoder, model or moderation authority.
+Each reviewed clip is one observation against independently annotated
+whole-clip labels; missing or incomplete review remains unavailable. Report
+aggregate reviewed frame count as well as clip-level confusion metrics
+and Wilson intervals. At most eight sampled frames can be examined per
+clip, so a negative decision is not complete timeline coverage or proof
+of safety. Keep the video and image results separate; the synthetic
+admission controls are not classifier-accuracy evidence. No corpus is
+downloaded or copied into CI.

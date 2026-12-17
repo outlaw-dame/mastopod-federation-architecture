@@ -1,5 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile, stat } from 'node:fs/promises';
+import { dirname } from 'node:path';
+import { withPrivateMp4Copy } from '../scripts/offlineVideoCorpus';
 import { VisualReviewMetrics, parseVisualCorpusManifest } from '../scripts/visualReviewMetrics';
 test('aggregates multi-label decisions independently',()=>{
   const m=new VisualReviewMetrics();
@@ -67,4 +70,32 @@ test('reports all truth support and missingness independently of reviewed denomi
   assert.equal(r.nsfw.positives,1);
   assert.equal(r.nsfw.negatives,0);
   assert.equal(r.nsfw.wilson95.falsePositiveRate,null);
+});
+
+test('accepts only bounded separately annotated video manifests in video mode',()=>{
+  const neg={file:'negative.mp4',sha256:'a'.repeat(64),expected:{nsfw:false,nsfl:false}};
+  const pos={file:'positive.mp4',sha256:'b'.repeat(64),expected:{nsfw:true,nsfl:true}};
+  const manifest={publicCorpus:true,independentlyAnnotated:true,samples:[neg,pos]};
+  assert.deepEqual(parseVisualCorpusManifest(manifest,'video'),[neg,pos]);
+  assert.throws(()=>parseVisualCorpusManifest(manifest));
+  assert.throws(()=>parseVisualCorpusManifest({...manifest,samples:[neg,{...pos,file:'positive.png'}]},'video'));
+  const many=Array.from({length:33},(_,i)=>({...i%2===0?neg:pos,file:'clip'+i+'.mp4',sha256:i.toString(16).padStart(64,'0')}));
+  assert.throws(()=>parseVisualCorpusManifest({...manifest,samples:many},'video'));
+});
+test('private MP4 copy is exact, restricted and removed after success or rejection',async()=>{
+  // Header only: synthetic file-admission test, not video-decode evidence.
+  const bytes=Buffer.alloc(16);
+  bytes.writeUInt32BE(16,0);bytes.write('ftyp',4,'ascii');
+  let path='';
+  assert.equal(await withPrivateMp4Copy(bytes,async p=>{
+    path=p;
+    assert.deepEqual(await readFile(p),bytes);
+    assert.equal((await stat(p)).mode&0o777,0o600);
+    return 'ok';
+  }),'ok');
+  await assert.rejects(stat(dirname(path)),{code:'ENOENT'});
+  await assert.rejects(withPrivateMp4Copy(bytes,async p=>{path=p;throw Error('fixture failure');}),/fixture failure/);
+  await assert.rejects(stat(dirname(path)),{code:'ENOENT'});
+  const invalid=Buffer.from(bytes);invalid[4]=0xe6;
+  await assert.rejects(withPrivateMp4Copy(invalid,async()=>assert.fail('invalid input reached reviewer')));
 });
