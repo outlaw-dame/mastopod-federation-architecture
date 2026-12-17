@@ -141,6 +141,18 @@ The updater holds only the pinned operator public key, never a signing key.
 This proves operator attestation, not native upstream publisher signing.
 No feed download or signing automation is introduced.
 
+The publisher reports the SHA-256 of the exact snapshot bytes it wrote
+(or retained when idempotent), the source digest, and, in attested mode,
+the manifest digest and SHA-256 of the trusted public key's DER SPKI.
+An operator may use `--verify-attested` with the same source, retained
+snapshot, attestation and public-key inputs; it independently reconstructs
+the expected generation and verifies the retained contents without
+acquiring a publication lock or writing the snapshot. The resulting
+snapshot digest is suitable for correlation with the offline evaluator's
+snapshot digest. It identifies the exact file read, not a guarantee that
+the file could not later be replaced. It does not authenticate upstream
+freshness, certify data rights, or activate the provider.
+
 Publication serializes cooperative updater processes with an exclusive
 lock in the trusted output directory; it verifies the retained previous
 generation before replacing it, even after process restart. Same-generation
