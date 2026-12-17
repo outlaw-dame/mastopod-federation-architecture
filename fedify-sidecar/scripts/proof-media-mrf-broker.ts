@@ -135,6 +135,54 @@ try {
     }, aborted.signal), { name: "AbortError" });
     assert.equal(await restarted.cursor(authority), 27);
 
+    // Hold a disposable async iterator across cancellation. Admission is
+    // retained until actual work settles, not merely until signal abort.
+    const paused = new AbortController();
+    let entered!: () => void, release!: () => void;
+    const ready = new Promise<void>(resolve => { entered = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const heldReceive = journal.receive(authority, async function* (cursor) {
+      assert.equal(cursor, 27);
+      entered();
+      await held;
+      yield encodeVerifiedLabelFrame(28, label, authority);
+    }, paused.signal);
+    // Attach rejection observation immediately; the proof releases the
+    // iterator in finally even if a control fails.
+    const observed = heldReceive.then(() => null, error => error);
+    try {
+      await Promise.race([ready, observed.then(error => { throw error ?? Error("receive ended before fixture readiness"); })]);
+      const unexpected = async function* () { throw Error("unexpected transport admission"); };
+      await assert.rejects(journal.receive(authority, unexpected, signal), /capacity/);
+      paused.abort();
+      await assert.rejects(journal.receive(authority, unexpected, signal), /capacity/);
+    } finally { release(); }
+    assert.equal((await observed)?.name, "AbortError");
+    assert.equal(await restarted.cursor(authority), 27);
+    assert.equal(await journal.receive(authority, async function* (cursor) { assert.equal(cursor, 27); }, signal), 27);
+    // Four distinct, empty fixture sources may hold slots; the fifth must
+    // not reach transport. No remote service is contacted by this proof.
+    const sources = ["a","b","c","d","e"].map(c => {
+      const did = "did:plc:" + c.repeat(24);
+      return { ...authority, did, keyId: did + "#atproto_label" };
+    });
+    let started = 0, readyAll!: () => void, finishAll!: () => void;
+    const readyAllSources = new Promise<void>(resolve => { readyAll = resolve; });
+    const finishAllSources = new Promise<void>(resolve => { finishAll = resolve; });
+    const occupied = sources.slice(0, 4).map(source => journal.receive(source, async function* (cursor) {
+      assert.equal(cursor, 0);
+      if (++started === 4) readyAll();
+      await finishAllSources;
+    }, signal));
+    const occupiedDone = Promise.allSettled(occupied);
+    try {
+      await Promise.race([readyAllSources, ...occupied.map(work => work.then(() => { throw Error("fixture receive ended early"); }))]);
+      await assert.rejects(journal.receive(sources[4]!, async function* () { throw Error("unexpected fifth transport"); }, signal), /capacity/);
+    } finally { finishAll(); }
+    assert.deepEqual(await occupiedDone, Array.from({length:4}, () => ({status:"fulfilled",value:0})));
+    assert.equal(await journal.receive(sources[4]!, async function* (cursor) { assert.equal(cursor, 0); }, signal), 0);
+    console.log("EXTERNAL_LABEL_RECEIVE_CAPACITY_OK heldThroughAbort=true cursorUnchanged=true recovered=true maxActive=4");
+
     const fence = await restarted.cursor(authority);
     const page1 = await restarted.readPage(authority, 0, fence, 2);
     assert.deepEqual(page1.map(row => row.seq), [7, 19]);

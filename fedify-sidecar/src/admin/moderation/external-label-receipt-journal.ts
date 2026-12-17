@@ -8,6 +8,7 @@ import { labelerDidDocumentUrl } from "./labeler-did-resolution.js";
 // the existing Redis/Valkey store. No trimming, reset, or enforcement here.
 // A production projection must establish retention and recovery first.
 const MAX_BATCHES = 128;
+const MAX_ACTIVE_RECEIVES = 4;
 const APPEND = `
 local last = redis.call('XREVRANGE', KEYS[1], '+', '-', 'COUNT', 1)
 local head = '0-0'
@@ -113,6 +114,7 @@ export type ExternalLabelAppendResult = "appended" | "duplicate" | "conflict" | 
  * Restart/retention of the backing store remains a separate deployment gate.
  */
 export class ExternalLabelReceiptJournal {
+  private readonly activeReceives = new Set<string>();
   constructor(private readonly redis: Pick<Redis, "eval" | "xrevrange" | "xrange">, private readonly prefix: string) {
     if (!/^[a-zA-Z0-9:_-]{1,128}$/u.test(prefix)) throw Error("Invalid external label journal prefix");
   }
@@ -257,21 +259,36 @@ export class ExternalLabelReceiptJournal {
     signal: AbortSignal,
   ): Promise<number> {
     signal.throwIfAborted();
-    let cursor = await this.cursor(authority);
-    signal.throwIfAborted();
-    let count = 0;
-    for await (const bytes of open(cursor, signal)) {
+    // One active receive per exact source and a bounded per-instance total.
+    // Capture the authority before awaiting; a caller changing its object
+    // cannot change the identity of already admitted receipt work. The
+    // transport still supplies independent authority/egress validation.
+    const admitted = Object.freeze({ ...authority });
+    const key = this.key(admitted.did);
+    if (this.activeReceives.has(key) || this.activeReceives.size >= MAX_ACTIVE_RECEIVES)
+      throw Error("External label receive capacity unavailable");
+    this.activeReceives.add(key);
+    try {
+      let cursor = await this.cursor(admitted);
       signal.throwIfAborted();
-      const { result, seq } = await this.commit(cursor, bytes, authority);
-      if (result !== "appended" && result !== "duplicate") {
-        throw Error("External label receipt halted: " + result);
+      let count = 0;
+      for await (const bytes of open(cursor, signal)) {
+        signal.throwIfAborted();
+        const { result, seq } = await this.commit(cursor, bytes, admitted);
+        if (result !== "appended" && result !== "duplicate") {
+          throw Error("External label receipt halted: " + result);
+        }
+        cursor = seq;
+        signal.throwIfAborted();
+        if (++count >= MAX_BATCHES) break;
       }
-      cursor = seq;
       signal.throwIfAborted();
-      if (++count >= MAX_BATCHES) break;
+      return cursor;
+    } finally {
+      // Do not release on abort until the iterator (including return())
+      // actually settles. Distributed ownership still relies on Redis CAS.
+      this.activeReceives.delete(key);
     }
-    signal.throwIfAborted();
-    return cursor;
   }
 
   private async commit(expected: number, bytes: Uint8Array, authority: Readonly<LabelerAuthority>):
