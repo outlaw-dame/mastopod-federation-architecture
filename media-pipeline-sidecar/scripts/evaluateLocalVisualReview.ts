@@ -21,7 +21,7 @@ async function readBounded(path:string,max:number):Promise<Buffer>{
 }
 async function main(){
   const [root,manifest]=process.argv.slice(2);
-  if(!root||!manifest||!isAbsolute(root)||!isAbsolute(manifest)||!process.env.MEDIA_LOCAL_VISUAL_REVIEW_MODEL_PATH)
+  if(process.argv.length!==4||!root||!manifest||!isAbsolute(root)||!isAbsolute(manifest)||!process.env.MEDIA_LOCAL_VISUAL_REVIEW_MODEL_PATH)
     throw Error('Absolute corpus directory, manifest and qualified local model required');
   const bytes=await readBounded(manifest,MAX_MANIFEST_BYTES);
   const samples=parseVisualCorpusManifest(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)));
@@ -39,7 +39,7 @@ async function main(){
   }
   const result=metrics.result();
   console.log('VISUAL_CORPUS_EVIDENCE='+JSON.stringify({model:VISUAL_MODEL,manifestSha256:sha(bytes),
-    scope:'operator-attested public image corpus; existing review policy; no video or whole-population claim',
+    scope:'operator-attested independently annotated public image corpus; existing review policy; no video or whole-population claim',
     elapsedMs:performance.now()-started,...result}));
   if(!result.complete||!result.nsfw.positives||!result.nsfw.negatives||!result.nsfl.positives||!result.nsfl.negatives)
     throw Error('Incomplete or unsupported evaluation: both classes require positive and negative reviewed samples');
