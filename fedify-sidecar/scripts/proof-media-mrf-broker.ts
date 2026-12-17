@@ -219,6 +219,21 @@ try {
       { cursor: 19, receipts: 2, references: 2 });
     assert.deepEqual(await restarted.auditProjectedPage(authority, 19, fence, 2),
       { cursor: 27, receipts: 2, references: 2 });
+    const partialAudit = await journal.auditProjectionChunk(authority, 0, fence, { maxPages: 1, pageLimit: 2 });
+    assert.deepEqual(partialAudit, { cursor: 19, receipts: 2, references: 2, pages: 1, reachedFence: false });
+    assert.deepEqual(await restarted.auditProjectionChunk(authority, partialAudit.cursor, fence, { pageLimit: 2 }),
+      { cursor: 27, receipts: 2, references: 2, pages: 1, reachedFence: true });
+    assert.deepEqual(await journal.auditProjectionChunk(authority, 0, fence, { pageLimit: 1 }),
+      { cursor: 27, receipts: 4, references: 4, pages: 4, reachedFence: true });
+    assert.deepEqual(await journal.auditProjectionChunk(authority, fence, fence),
+      { cursor: fence, receipts: 0, references: 0, pages: 0, reachedFence: true });
+    await assert.rejects(journal.auditProjectionChunk(authority, 0, fence, { maxPages: 5 }), /chunk/);
+    await assert.rejects(journal.auditProjectionChunk(authority, 28, 28), /fence/);
+    const stoppedAudit = new AbortController();
+    stoppedAudit.abort();
+    await assert.rejects(journal.auditProjectionChunk(authority, 0, fence, { signal: stoppedAudit.signal }), {name:"AbortError"});
+    assert.equal(await journal.projectedCursor(authority), fence);
+    console.log("EXTERNAL_LABEL_AUDIT_CHUNK_OK partialResumed=true originalCheckpoint=true boundedPages=4 abortRefused=true");
     await assert.rejects(journal.auditProjectedPage(authority, 0, 28), /fence/);
     await assert.rejects(journal.auditProjectedPage({ ...authority, endpoint: "https://changed.fixture.invalid" }, 0, fence), /authority/);
     const expectedReference = "subject:" + subject + ":7-0";
@@ -226,6 +241,7 @@ try {
     assert(originalReference);
     await redis.hdel(projectionKey, expectedReference);
     await assert.rejects(journal.auditProjectedPage(authority, 0, fence, 2), /audit refused/);
+    await assert.rejects(journal.auditProjectionChunk(authority, 0, fence, { pageLimit: 1 }), /audit refused/);
     assert.equal(await journal.projectedCursor(authority), 27);
     assert.equal(await redis.hget(projectionKey, expectedReference), null); // no automatic repair
     await redis.hset(projectionKey, expectedReference, originalReference);
