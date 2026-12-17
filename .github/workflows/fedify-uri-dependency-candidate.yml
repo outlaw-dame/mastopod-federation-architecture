@@ -1,0 +1,130 @@
+name: Fedify compatible URI dependency candidate
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/fedify-uri-dependency-candidate.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      redis:
+        image: valkey/valkey:9.1.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    defaults:
+      run:
+        working-directory: fedify-sidecar
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Qualify a non-forced compatible update
+        run: |
+          set -euo pipefail
+          cp package-lock.json "$RUNNER_TEMP/uri-before-lock.json"
+          audit() {
+            local phase="$1" scope="$2" rc=0
+            local opts=()
+            if [ "$scope" = production ]; then opts+=(--omit=dev); fi
+            npm audit --package-lock-only --json "${opts[@]}" > "$RUNNER_TEMP/uri-$phase-$scope.json" || rc=$?
+            if [ "$rc" -gt 1 ]; then return "$rc"; fi
+          }
+          audit before full
+          audit before production
+          npm update fast-uri --package-lock-only --ignore-scripts --no-force --no-fund --audit=false
+          git diff --exit-code -- package.json
+          audit after full
+          audit after production
+          node --input-type=commonjs - "$RUNNER_TEMP" <<'NODE'
+          const fs=require('node:fs'), assert=require('node:assert/strict');
+          const dir=process.argv[2], read=name=>JSON.parse(fs.readFileSync(dir+'/'+name+'.json','utf8'));
+          const before=read('uri-before-lock'),after=JSON.parse(fs.readFileSync('package-lock.json','utf8'));
+          const {packages:bp,...bm}=before,{packages:ap,...am}=after;
+          assert.deepEqual(am,bm);
+          const delta=[];
+          for(const path of new Set([...Object.keys(bp),...Object.keys(ap)])){
+            const from=bp[path],to=ap[path];
+            if(JSON.stringify(from)===JSON.stringify(to))continue;
+            assert.ok(/^node_modules\/(?:fastify\/node_modules\/)?fast-uri$/.test(path),'Unexpected lock entry change: '+path);
+            assert.ok(from&&to&&from.version!==to.version);
+            assert.equal(from.version.split('.')[0],to.version.split('.')[0],'Unexpected major version');
+            const {version:fv,resolved:fr,integrity:fi,...fm}=from;
+            const {version:tv,resolved:tr,integrity:ti,...tm}=to;
+            assert.deepEqual(tm,fm,'Unexpected dependency metadata or topology change');
+            assert.ok(typeof tr==='string'&&tr.startsWith('https://registry.npmjs.org/fast-uri/-/')&&typeof ti==='string'&&ti.startsWith('sha512-'));
+            delta.push({path,from:fv,to:tv});
+          }
+          assert.ok(delta.length>0,'No compatible lock change');
+          console.log('URI_PATCH_LOCK_DELTA='+JSON.stringify(delta));
+          const normalize=value=>{
+            if(Array.isArray(value))return value.map(normalize).sort((a,b)=>{
+              const x=JSON.stringify(a),y=JSON.stringify(b);return x<y?-1:x>y?1:0;
+            });
+            if(value&&typeof value==='object')return Object.fromEntries(Object.keys(value).sort().map(k=>[k,normalize(value[k])]));
+            return value;
+          };
+          const key=x=>JSON.stringify(normalize(x));
+          const subset=(next,prior)=>{
+            assert.ok(Array.isArray(next)&&Array.isArray(prior));
+            const old=new Set(prior.map(key)); return next.every(x=>old.has(key(x)));
+          };
+          assert.ok(subset([{source:1,severity:'high'}],[{source:1,severity:'high'},{source:2,severity:'high'}]));
+          assert.ok(!subset([{source:3,severity:'high'}],[{source:1,severity:'high'}]));
+          for(const scope of ['full','production']){
+            const b=read('uri-before-'+scope),a=read('uri-after-'+scope);
+            for(const v of [b,a]){
+              assert.ok(!v.error&&v.vulnerabilities&&v.metadata?.vulnerabilities);
+              for(const k of ['info','low','moderate','high','critical','total'])
+                assert.ok(Number.isSafeInteger(v.metadata.vulnerabilities[k])&&v.metadata.vulnerabilities[k]>=0);
+            }
+            const old=b.metadata.vulnerabilities,next=a.metadata.vulnerabilities;
+            const rank={info:0,low:1,moderate:2,high:3,critical:4};
+            for(const [name,f] of Object.entries(a.vulnerabilities)){
+              const prior=b.vulnerabilities[name];
+              assert.ok(prior&&Object.hasOwn(rank,f.severity)&&Object.hasOwn(rank,prior.severity)&&rank[f.severity]<=rank[prior.severity],scope+' new or worsened finding: '+name);
+              assert.ok(subset(f.via,prior.via)&&subset(f.nodes,prior.nodes),scope+' changed advisory identity or affected nodes: '+name);
+            }
+            for(const threshold of [1,2,3,4]){
+              const count=x=>Object.keys(rank).filter(k=>rank[k]>=threshold).reduce((n,k)=>n+x[k],0);
+              assert.ok(count(next)<=count(old),scope+' cumulative regression '+threshold);
+            }
+            assert.ok(next.total<=old.total);
+            assert.equal(next.critical,0);
+            if(scope==='production'){
+              assert.equal(b.vulnerabilities['fast-uri']?.severity,'high');
+              assert.ok(!a.vulnerabilities['fast-uri']||rank[a.vulnerabilities['fast-uri'].severity]<rank.high,'Target high finding not reduced');
+              assert.ok(next.high<old.high,'No net high-severity reduction');
+            }
+            console.log('URI_PATCH_AUDIT='+JSON.stringify({scope,before:old,after:next}));
+          }
+          NODE
+          sha256sum "$RUNNER_TEMP/uri-before-lock.json" package-lock.json
+          cp package-lock.json "$RUNNER_TEMP/uri-candidate-lock.json"
+      - name: Verify exact lock and sidecar compatibility
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run lint
+          npm run check:fast
+          cmp package-lock.json "$RUNNER_TEMP/uri-candidate-lock.json"
+          git diff --exit-code -- package.json
+      - name: Retain candidate and audit evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fedify-uri-patch-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/uri-*.json
+          if-no-files-found: error
+          retention-days: 14
