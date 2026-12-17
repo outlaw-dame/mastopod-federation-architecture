@@ -60,6 +60,19 @@ the production critical count remains zero in the retained fresh baseline.
 Do not equate an audit pass or failed gate with deployment, a production
 security certification, or an actual independent corpus result.
 
+## 2026-12-16 — cross-track qualification and CI isolation
+
+| Area | Verified evidence | Scope and remaining acceptance |
+| --- | --- | --- |
+| A — broader dependency candidate | PR #445 exact head `2778293d5bf1054414dcac8868f65f2231818187`; independent audit run 49948638315 | Candidate audit: full tree 45 findings (23 high, 21 moderate, one low, zero critical), production 28 (20 high, eight moderate, zero critical). 43 lock entries changed (42 development-only, one production). Exact-head Codex review found no findings; 15 of 16 PR workflows passed. The candidate is not merged; the fresh baseline was full 50 including one development-only critical, production 29 including zero critical. |
+| A — AP relay CI startup failure | PR #445 workflow 49948638343, rerun diagnostic artifact 17070325248 | Real AP fixture Caddy log identifies the runner TLS port conflict before the application was reached; the AT job passed. CI-only fix proposed in #449 (head `f88de058dd7cd9b6e54e320bee3331f06fba3e39`), preserving TLS verification and existing fixture endpoints, adding early certificate readiness and listener diagnostics. YAML and shell syntax passed locally; qualification of the correction and subsequent candidate checks remain required. |
+| B — bounded external label reception | PR #447 exact head `d7c0d74d1bdeddde878d2ed6ef80ff1400d21654`, merged `44981a8bcc1683a68c88ac514191920c37116989`; broker run 49951264060 | Four exact-head workflows and Codex no findings. Broker proof `EXTERNAL_LABEL_RECEIVE_CAPACITY_OK` verified per-journal max four, same-source exclusion, held capacity through cancellation settlement, unchanged cursor and recovery. Prior read-only audit and AOF restart verified 128 references. Per-instance admission is not a distributed lock or a hosted subscription. |
+| C — sampled-video evaluation | PR #446 exact head `52bb8f506f1b4b0f1b3413f139c2cdc1c4336f1b`, merged `954508f380da46f70c11b73fbf35ff8949dc1efe` | Seven local synthetic tests; hosted media CI 142 fast-check tests, three broker-version end-to-end checks and final image check passed; Codex no findings. Offline independent manifest, source digest and restricted temporary-copy checks, bounded 32 clips/32 MiB per clip, separate clip metrics. No independently annotated actual video corpus result; sampled frames cannot certify whole clips. |
+| D — hostname-weighted link evaluation | PR #448 exact head `74419e0b4c8c4cc3c353f53b845f0d320325ae99`, merged `919eca3b09a3180141d7b10d0bcb747654d18a0e`; fast-check run 49951502660 | All three PR workflows and exact-head Codex no findings. Four evaluator tests and 1,529 primary fast-check tests passed. URL and exact-hostname weighted results reported separately; hostname concentration and mixed truth support improve corpus diagnostics. No URL visits, upstream approval, provider switch, or independent actual corpus result. |
+| Staging read-back | Railway Papel staging, prior deployment `0d91bc8f-d04c-417e-84d2-e2c3e3f51ba3` | Read-only status shows the pinned Fedify sidecar, media pipeline/workers, Valkey, OpenSearch and staging-light-traffic service at SUCCESS with no pending environment changes. No deployment initiated; source qualification is distinct from hosted qualification. |
+
+Full acceptance counts remain A 10/10, B 8/11, C 5/6, D 5/10. Core 23/27 (85.2%); expanded 28/37 (75.7%). The implementation changes above strengthen existing milestones without completing independent corpus, hosted activation or provider replacement gates.
+
 ## Boundaries
 
 Retain the existing MRF policy authority, media workers, labeler-specific
