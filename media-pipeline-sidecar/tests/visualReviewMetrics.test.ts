@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { withPrivateMp4Copy } from '../scripts/offlineVideoCorpus';
-import { VisualReviewMetrics, parseVisualCorpusManifest } from '../scripts/visualReviewMetrics';
+import { VisualReviewMetrics, parseVisualCorpusManifest, qualifiedVisualObservation } from '../scripts/visualReviewMetrics';
 test('aggregates multi-label decisions independently',()=>{
   const m=new VisualReviewMetrics();
   m.add({nsfw:true,nsfl:false},{nsfw:true,nsfl:true});
@@ -98,4 +98,39 @@ test('private MP4 copy is exact, restricted and removed after success or rejecti
   await assert.rejects(stat(dirname(path)),{code:'ENOENT'});
   const invalid=Buffer.from(bytes);invalid[4]=0xe6;
   await assert.rejects(withPrivateMp4Copy(invalid,async()=>assert.fail('invalid input reached reviewer')));
+});
+
+test('class-specific availability is independent of observed decision accuracy',()=>{
+  const m=new VisualReviewMetrics();
+  m.add({nsfw:true,nsfl:false},{nsfw:true,nsfl:false});
+  m.add({nsfw:true,nsfl:true},null);
+  m.add({nsfw:false,nsfl:true},{nsfw:false,nsfl:true});
+  const r=m.result();
+  assert.equal(r.nsfw.recall,1);
+  assert.equal(r.nsfw.positiveReviewAvailability,.5);
+  assert.equal(r.nsfw.negativeReviewAvailability,1);
+  assert.equal(r.nsfl.positiveReviewAvailability,.5);
+  assert.equal(r.nsfl.negativeReviewAvailability,1);
+  assert.equal(new VisualReviewMetrics().result().nsfw.positiveReviewAvailability,null);
+});
+test('image and clip evidence must have one consistent qualified model observation',()=>{
+  const model={id:'fixture-model',revision:'fixture-revision'};
+  const image={source:'local-visual-review-v1',labels:['review-nsfw'],
+    raw:{model:model.id,revision:model.revision,sampled:1,coverage:'single-frame'}};
+  assert.deepEqual(qualifiedVisualObservation([image],'image',model),{decision:{nsfw:true,nsfl:false},sampled:1});
+  const noWarnings={...image,labels:[]};
+  assert.deepEqual(qualifiedVisualObservation([noWarnings],'image',model),{decision:{nsfw:false,nsfl:false},sampled:1});
+  const video={...image,raw:{...image.raw,sampled:4,coverage:'sampled-video'}};
+  assert.equal(qualifiedVisualObservation([video],'video',model)?.sampled,4);
+  assert.equal(qualifiedVisualObservation([image],'video',model)?.sampled,1);
+  assert.equal(qualifiedVisualObservation([video],'image',model),null);
+  assert.equal(qualifiedVisualObservation([image,image],'image',model),null);
+  assert.equal(qualifiedVisualObservation([],'image',model),null);
+  assert.equal(qualifiedVisualObservation([{...image,labels:['review-unavailable']}],'image',model),null);
+  assert.equal(qualifiedVisualObservation([{...image,labels:['unrecognized']}],'image',model),null);
+  assert.equal(qualifiedVisualObservation([{...image,labels:['review-nsfw','review-nsfw']}],'image',model),null);
+  assert.equal(qualifiedVisualObservation([{...image,raw:{...image.raw,revision:'other'}}],'image',model),null);
+  assert.equal(qualifiedVisualObservation([{...image,raw:{...image.raw,coverage:'sampled-video'}}],'image',model),null);
+  assert.equal(qualifiedVisualObservation([{...video,raw:{...video.raw,sampled:9}}],'video',model),null);
+  assert.equal(qualifiedVisualObservation([image,{source:'pdq-fixture',labels:[]}],'image',model)?.sampled,1);
 });
