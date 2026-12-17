@@ -89,6 +89,23 @@ corpora, hosted subscription and provider replacement remain gated.
 Source adoption and hosted deployment are distinct. Do not conflate
 a green delivery workflow with deployment when the staging secret is absent.
 
+## 2026-12-17 — admission, provenance, scalability and maintenance
+
+| Area | Exact qualification | Scope and remaining acceptance |
+| --- | --- | --- |
+| A — dependency audit regression qualification | PR #455 head `6680f8a0e03f1521f1d59738a3538c7924f4027b`, merged `861ddd416baf796267610cfd86bb3478a158230a`, run 50037326705 | Three workflows passed; exact-head Codex no findings. Three synthetic report-validation tests; actual validated full 45 (23 high, 21 moderate, one low, zero critical), production 28 (20 high, eight moderate, zero critical), marker `FEDIFY_AUDIT_EVIDENCE_OK=require-zero-critical`. PRs touching dependency manifests/audit tooling now gate on zero critical in both scopes; manual inventory retained, raw reports retained on failure. No dependency version change or comprehensive security claim. |
+| B — current external snapshot bounded fanout | PR #456 head `af870457787d5383895aa9fa2b4d24abb158dddc`, merged `5510b351e910d1c6c268474a5b93c28de0b16868`, run 50037634429 | Three workflows passed; Codex no findings. Actual ten snapshot tests, 1536 primary fast-check tests. Per-read two source worker limit, selected-source order, shared deadline, cancellation of siblings and no further source work after failure; retained read capacity until workers settle. Existing disclosure and source-authority policy unchanged. Hosted receive and current source completeness not established. |
+| C — model-free visual-corpus preflight | PR #457 head `9e05870dec2833ccea3cf86c3a0cb1cfced643b0`, merged `5a28569d23d272fe7fb40c75f76c07cb585d5ab2`, run 50038260927 | Eleven local transpiled tests and local CLI control, hosted 147 fast-check tests including three new admission/CLI tests, three broker versions, final image. Codex no findings. Shared bounded digest, image format/reported page and pixel checks, MP4 header checks. No model loaded in preflight; late mismatch refused without partial evidence. Not full image/animation/video decoding, lawful corpus rights, independent accuracy or activation. |
+| D — attested snapshot reconstruction | PR #458 head `c582f9ae3c29745cc0f04f9e1e0305945f1c00dd`, merged `68d917506c65872abb1a0b1eb5d406dd21a57cce`, run 50038664123 | Three workflows passed; exact-head Codex no findings. 58 link-safety tests, five offline evaluation tests, 1534 primary fast-check tests; local synthetic ESM verification passed. Read-only reconstruction verifies retained logical generation from the operator-attested input; report the exact snapshot digest plus attestation and public-key digests. No write or new lock in verification mode, no listed URL visits, no source authenticity or provider replacement claim. |
+| D — upstream metadata recheck | [Phishing.Database repository](https://github.com/Phishing-Database/Phishing.Database), [checksums repository](https://github.com/Phishing-Database/checksums), [license](https://github.com/Phishing-Database/Phishing.Database/blob/master/LICENSE), reviewed 2026-12-17 | README still shows V.2026-12-13.19. This is not authenticated per-artifact publication metadata and cannot establish a fresh candidate under the current 24-hour limit. MIT software/documentation license and published checksum metadata are not independent proof of all source data rights. No feed acquired or activated. |
+| Staging read-back | Railway Papel staging, 2026-12-17 | 16 of 16 services returned SUCCESS deployment status, no pending environment operations. Read-only status, not new hosted revision acceptance. No production or staging configuration mutation. |
+
+Track counts remain A 10/10, B 8/11, C 5/6, D 5/10. Core 23/27
+(85.2%), expanded 28/37 (75.7%). Evidence above strengthens existing
+milestones; independent actual corpus data, hosted labeler activation,
+authenticated source freshness, rights and equivalent-provider coverage
+remain distinct uncompleted gates.
+
 ## Boundaries
 
 Retain the existing MRF policy authority, media workers, labeler-specific
