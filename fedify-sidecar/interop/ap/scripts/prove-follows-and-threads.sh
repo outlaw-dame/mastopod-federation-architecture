@@ -44,10 +44,18 @@ done
 printf '%s\n' "${POD_DATASET}" | LC_ALL=C grep -Eq '^[A-Za-z0-9_.-]{1,64}$' || fail "unsupported dataset"
 printf '%s\n' "${USERNAME}" | LC_ALL=C grep -Eq '^[a-z0-9_]{1,32}$' || fail "unsupported username"
 REMOTE_BASE="https://${TARGET}"
-case "${TARGET}" in
-  mastodon) REMOTE_ACTOR="${REMOTE_BASE}/users/${USERNAME}" ;;
-  akkoma) REMOTE_ACTOR="${REMOTE_BASE}/users/${USERNAME}" ;;
+# The remote account's ActivityPub id, as its own server publishes it. Mastodon
+# serves https://mastodon/ap/users/<number>, not /users/<name>, so it is read
+# from WebFinger's self link rather than built here.
+REMOTE_ACTOR=$(curl -fsS --cacert "${CA}" -H 'Accept: application/jrd+json' \
+  "${REMOTE_BASE}/.well-known/webfinger?resource=acct:${USERNAME}@${TARGET}" \
+  | jq -r '[.links[]? | select(.rel == "self" and ((.type // "") | test("activity\\+json|ld\\+json")))][0].href // empty') || true
+case "${REMOTE_ACTOR}" in
+  "${REMOTE_BASE}/"*) ;;
+  *) fail "could not read ${USERNAME}@${TARGET}'s ActivityPub id from WebFinger" ;;
 esac
+case "${REMOTE_ACTOR}" in *"'"*|*'"'*|*' '*|*'\'*) fail "remote actor id has unsupported characters" ;; esac
+echo "remote actor: ${REMOTE_ACTOR}"
 
 compose() { (cd "${WORKSPACE}" && docker compose -f "${COMPOSE_FILE:?COMPOSE_FILE}" --profile "${TARGET}" "$@"); }
 marker() { printf 'apthread%s%s' "$1" "$(openssl rand -hex 6)"; }
