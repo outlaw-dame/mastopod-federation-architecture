@@ -275,6 +275,90 @@ describe("durable delayed outbound queue", () => {
     await queue.disconnect();
   });
 
+  it("cancels a delayed parking retry sleep on disconnect without dispatching or acknowledging the old source", async () => {
+    vi.useFakeTimers();
+    const queue = new RedisStreamsQueue();
+    state.evalMock.mockResolvedValue(0);
+    await queue.connect();
+    state.evalMock.mockClear();
+    state.evalMock.mockRejectedValueOnce(new Error("fixture transient park failure"));
+    const now = Date.now();
+    const source = `${now}-1`;
+    state.entries.push({ messageId: source, job: outboundJob(now + 60_000) });
+    state.entries.push({ messageId: `${now}-2`, job: outboundJob(0) });
+    const next = queue.consumeOutbound()[Symbol.asyncIterator]().next();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(state.evalMock).toHaveBeenCalledTimes(1);
+      await queue.disconnect();
+      await queue.connect();
+      // No timer advance required for the old waiting generator to settle.
+      await expect(next).resolves.toMatchObject({ done: true });
+      await vi.advanceTimersByTimeAsync(DELAYED_OUTBOUND_PARK_RETRY_MS * 2);
+      const parkCalls = state.evalMock.mock.calls.filter(call => call[1]?.arguments?.length === 6);
+      expect(parkCalls).toHaveLength(1);
+      expect(state.coreAck).not.toHaveBeenCalled();
+      expect(state.coreDlq).not.toHaveBeenCalled();
+    } finally { await queue.disconnect(); }
+  });
+
+  it("does not retry or yield old outbound work after a delayed park response settles on a reopened queue", async () => {
+    const queue = new RedisStreamsQueue();
+    state.evalMock.mockResolvedValue(0);
+    await queue.connect();
+    state.evalMock.mockClear();
+    let enter!: () => void;
+    let reject!: (error: Error) => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    const park = new Promise<number>((_, fail) => { reject = fail; });
+    state.evalMock.mockImplementationOnce(() => { enter(); return park; });
+    const now = Date.now();
+    state.entries.push({ messageId: `${now}-1`, job: outboundJob(now + 60_000) });
+    state.entries.push({ messageId: `${now}-2`, job: outboundJob(0) });
+    const next = queue.consumeOutbound()[Symbol.asyncIterator]().next();
+    try {
+      await entered;
+      await queue.disconnect();
+      await queue.connect();
+      reject(new Error("fixture old park response"));
+      await expect(next).resolves.toMatchObject({ done: true });
+      expect(state.evalMock.mock.calls.filter(call => call[1]?.arguments?.length === 6)).toHaveLength(1);
+      expect(state.coreAck).not.toHaveBeenCalled();
+      expect(state.coreDlq).not.toHaveBeenCalled();
+    } finally {
+      reject(new Error("fixture cleanup"));
+      await queue.disconnect();
+    }
+  });
+
+  it("does not issue a late source ACK after an expired job's DLQ persistence settles across reconnect", async () => {
+    const queue = new RedisStreamsQueue();
+    state.evalMock.mockResolvedValue(0);
+    await queue.connect();
+    let entered!: () => void;
+    let release!: () => void;
+    const ready = new Promise<void>(resolve => { entered = resolve; });
+    const dlq = new Promise<void>(resolve => { release = resolve; });
+    state.coreDlq.mockImplementationOnce(() => { entered(); return dlq; });
+    const now = Date.now();
+    const job = outboundJob(0);
+    (job.meta as any).apdmFirstQueuedAtMs = now - APDM_OUTBOUND_MESSAGE_MAX_RESIDENCE_MS - 1_000;
+    state.entries.push({ messageId: `${now}-1`, job });
+    const next = queue.consumeOutbound()[Symbol.asyncIterator]().next();
+    try {
+      await ready;
+      await queue.disconnect();
+      await queue.connect();
+      release();
+      await expect(next).resolves.toMatchObject({ done: true });
+      expect(state.coreDlq).toHaveBeenCalledTimes(1);
+      expect(state.coreAck).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await queue.disconnect();
+    }
+  });
+
   it("promotes due delayed jobs back into the ready Stream in a bounded atomic batch", async () => {
     const queue = new RedisStreamsQueue({
       redisUrl: "redis://test",

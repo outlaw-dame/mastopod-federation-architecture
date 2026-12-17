@@ -124,6 +124,7 @@ export class RedisStreamsQueue extends CoreRedisStreamsQueue {
   private delayedPromotionTimer: NodeJS.Timeout | null = null;
   private delayedPromotionRunning = false;
   private readonly ownsDelayedPromotion: boolean;
+  private delayedConsumerAbort = new AbortController();
 
   constructor(config: QueueConfig = {}) {
     super(config);
@@ -157,6 +158,7 @@ export class RedisStreamsQueue extends CoreRedisStreamsQueue {
   // Calling super.connect()/disconnect() here would queue behind ourselves.
   protected override async connectClients(): Promise<void> {
     if (this.isConnected) return;
+    if (this.delayedConsumerAbort.signal.aborted) this.delayedConsumerAbort = new AbortController();
     if (process.env["NODE_ENV"] !== "test") {
       await migrateLegacyCompletedDeliveryMarkers(this.redisUrl);
     }
@@ -177,6 +179,9 @@ export class RedisStreamsQueue extends CoreRedisStreamsQueue {
   }
 
   private async closeDelayedClient(): Promise<void> {
+    // Release retry sleeps even if a broker is offline. A new connection owns
+    // a new signal; old iterators cannot continue against reopened clients.
+    this.delayedConsumerAbort.abort();
     const client = this.delayedRedis;
     if (!client?.isOpen) return;
     try {
@@ -249,7 +254,10 @@ export class RedisStreamsQueue extends CoreRedisStreamsQueue {
   }
 
   override async *consumeOutbound(): AsyncIterable<{ messageId: string; job: OutboundJob }> {
+    const signal = this.delayedConsumerAbort.signal;
+    const active = () => this.isConnected && !signal.aborted;
     for await (const entry of super.consumeOutbound()) {
+      if (!active()) return;
       const streamTimestamp = redisStreamMessageTimestampMs(entry.messageId);
       if (streamTimestamp === null) {
         // Preserve the worker's existing fail-closed Stream-ID validation.
@@ -270,8 +278,10 @@ export class RedisStreamsQueue extends CoreRedisStreamsQueue {
         const reason = `Outbound message exceeded the ${APDM_OUTBOUND_MESSAGE_MAX_RESIDENCE_MS} ms APDM queue residence limit`;
         try {
           await this.moveToDlq("outbound", { ...job, lastError: reason }, reason);
+          if (!active()) return;
           await this.ack("outbound", entry.messageId);
         } catch (error) {
+          if (!active()) return;
           logger.error(
             {
               jobId: job.jobId,
@@ -294,11 +304,14 @@ export class RedisStreamsQueue extends CoreRedisStreamsQueue {
         let parked = false;
 
         while (remainingDelayMs > DELAYED_OUTBOUND_MIN_DELAY_MS) {
+          if (!active()) return;
           try {
             await this.parkDelayedOutbound(entry.messageId, job);
+            if (!active()) return;
             parked = true;
             break;
           } catch (error) {
+            if (!active()) return;
             logger.error(
               {
                 jobId: job.jobId,
@@ -308,7 +321,7 @@ export class RedisStreamsQueue extends CoreRedisStreamsQueue {
               },
               "Failed to park future outbound job; retrying same pending source",
             );
-            await this.sleep(retryDelayMs);
+            if (!(await this.sleepWhileConnected(retryDelayMs, signal)) || !active()) return;
             retryDelayMs = Math.min(retryDelayMs * 2, DELAYED_OUTBOUND_PARK_MAX_RETRY_MS);
 
             const retryResidenceMs = typeof firstQueuedAtMs === "number"
@@ -323,10 +336,13 @@ export class RedisStreamsQueue extends CoreRedisStreamsQueue {
               let dlqPersisted = false;
 
               while (!dlqPersisted) {
+                if (!active()) return;
                 try {
                   await this.moveToDlq("outbound", { ...job, lastError: reason }, reason);
+                  if (!active()) return;
                   dlqPersisted = true;
                 } catch (dlqError) {
+                  if (!active()) return;
                   logger.error(
                     {
                       jobId: job.jobId,
@@ -336,7 +352,7 @@ export class RedisStreamsQueue extends CoreRedisStreamsQueue {
                     },
                     "Failed to persist expired outbound job during delayed-park retry; retaining in-memory source and retrying DLQ",
                   );
-                  await this.sleep(dlqRetryDelayMs);
+                  if (!(await this.sleepWhileConnected(dlqRetryDelayMs, signal)) || !active()) return;
                   dlqRetryDelayMs = Math.min(
                     dlqRetryDelayMs * 2,
                     DELAYED_OUTBOUND_PARK_MAX_RETRY_MS,
@@ -344,9 +360,11 @@ export class RedisStreamsQueue extends CoreRedisStreamsQueue {
                 }
               }
 
+              if (!active()) return;
               try {
                 await this.ack("outbound", entry.messageId);
               } catch (ackError) {
+                if (!active()) return;
                 logger.error(
                   {
                     jobId: job.jobId,
@@ -367,6 +385,7 @@ export class RedisStreamsQueue extends CoreRedisStreamsQueue {
         if (parked) continue;
       }
 
+      if (!active()) return;
       yield { messageId: entry.messageId, job };
     }
   }
@@ -506,7 +525,17 @@ export class RedisStreamsQueue extends CoreRedisStreamsQueue {
     }
   }
 
-  private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+  private sleepWhileConnected(ms: number, signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted) return Promise.resolve(false);
+    return new Promise(resolve => {
+      const finish = (elapsed: boolean) => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+        resolve(elapsed);
+      };
+      const onAbort = () => finish(false);
+      const timer = setTimeout(() => finish(true), ms);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
   }
 }
