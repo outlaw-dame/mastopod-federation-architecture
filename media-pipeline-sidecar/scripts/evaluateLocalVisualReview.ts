@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { reviewPublicImage, reviewPublicVideo, VISUAL_MODEL } from '../src/processing/localVisualReview';
-import { VisualReviewMetrics, parseVisualCorpusManifest } from './visualReviewMetrics';
+import { VisualReviewMetrics, parseVisualCorpusManifest, qualifiedVisualObservation } from './visualReviewMetrics';
 import { MAX_VIDEO_CORPUS_BYTES, withPrivateMp4Copy } from './offlineVideoCorpus';
 
 const MAX_IMAGE_BYTES=8*1024*1024, MAX_MANIFEST_BYTES=128*1024;
@@ -34,17 +34,10 @@ async function main(){
     const media=await readBounded(join(root,row.file),kind==='video'?MAX_VIDEO_CORPUS_BYTES:MAX_IMAGE_BYTES);
     if(sha(media)!==row.sha256)throw Error('Corpus media digest mismatch');
     const result=kind==='video'?await withPrivateMp4Copy(media,path=>reviewPublicVideo(path,'public')):await reviewPublicImage(media,'public');
-    const signal=result.find(x=>x.source==='local-visual-review-v1');
-    if(!signal||signal.labels.includes('review-unavailable')) {
-      metrics.add(row.expected,null);continue;
-    }
-    if(kind==='video'){
-      const raw=signal.raw as {sampled?:unknown;model?:unknown;revision?:unknown}|undefined;
-      if(typeof raw?.sampled!=='number'||!Number.isSafeInteger(raw.sampled)||raw.sampled<1||raw.sampled>8||
-          raw.model!==VISUAL_MODEL.id||raw.revision!==VISUAL_MODEL.revision){metrics.add(row.expected,null);continue;}
-      reviewedVideoFrames+=raw.sampled;
-    }
-    metrics.add(row.expected,{nsfw:signal.labels.includes('review-nsfw'),nsfl:signal.labels.includes('review-graphic-media')});
+    const observation=qualifiedVisualObservation(result,kind,VISUAL_MODEL);
+    if(!observation){metrics.add(row.expected,null);continue;}
+    if(kind==='video')reviewedVideoFrames+=observation.sampled;
+    metrics.add(row.expected,observation.decision);
   }
   const result=metrics.result();
   console.log('VISUAL_CORPUS_EVIDENCE='+JSON.stringify({model:VISUAL_MODEL,manifestSha256:sha(bytes),

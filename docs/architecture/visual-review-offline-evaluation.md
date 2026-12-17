@@ -55,7 +55,12 @@ any activation assessment. No new activation threshold is supplied by
 this utility. Sampled-video and audio accuracy require separate corpora.
 
 Per-label evidence also includes total truth support and unavailable positive
-and negative observations, independently of reviewed denominators. Report
+and negative observations, independently of reviewed denominators. Positive
+and negative review availability is reported separately; an unavailable
+observation never improves either availability metric. Require exactly one
+qualified model observation with consistent model ID, revision, sample count
+and coverage for both images and clips. Missing or ambiguous provenance is
+unavailable, not a negative result. Report
 two-sided 95% Wilson score intervals for reviewed precision, recall, false
 positive rate and specificity; a zero denominator remains null. Small or
 imbalanced samples can have wide intervals even when the observed score is
