@@ -6,6 +6,13 @@
 //   node pod-exchange.cjs followers <webId>
 //   node pod-exchange.cjs await-inbox <webId> <remoteActorUri[,...]> <marker> <timeoutSeconds> <readyFile> [matchFile]
 //   node pod-exchange.cjs post <webId> <dataset> <content> [inReplyTo] [extraRecipient...]
+//   node pod-exchange.cjs following <webId>
+//   node pod-exchange.cjs outbox <webId> <dataset> <activityJson>
+//   node pod-exchange.cjs collection <collectionUri>
+//   node pod-exchange.cjs object <uri>
+//
+// `collection` and `object` read over HTTPS without credentials, through the
+// same proof router that the other server uses, so they see what it sees.
 //
 // Each command prints one JSON line and exits non-zero when its proof fails.
 
@@ -104,6 +111,87 @@ async function followers(webId) {
   } catch (error) {
     return { ok: true, readable: false, followersUri: actor.followers, error: error.message };
   }
+}
+
+async function following(webId) {
+  const actor = await fetchActor(webId);
+  if (typeof actor.following !== 'string') throw new Error('actor has no following collection');
+  try {
+    const list = await withBroker(broker => collectionItems(broker, actor.following, 20, false));
+    return { ok: true, readable: true, followingUri: actor.following, following: list.map(idOf).filter(Boolean) };
+  } catch (error) {
+    return { ok: true, readable: false, followingUri: actor.following, error: error.message };
+  }
+}
+
+// Posts any activity to the Pod's outbox as its owner. The activity is JSON
+// built by the caller; actor and outbox are always the Pod's own.
+async function outbox(webId, dataset, activityJson) {
+  const activity = JSON.parse(activityJson);
+  if (!activity || typeof activity !== 'object' || Array.isArray(activity) || typeof activity.type !== 'string') {
+    throw new Error('activity must be a JSON object with a type');
+  }
+  const actor = await fetchActor(webId);
+  if (typeof actor.outbox !== 'string') throw new Error('actor has no outbox');
+  const result = await withBroker(broker =>
+    broker.call(
+      'activitypub.outbox.post',
+      { ...activity, collectionUri: actor.outbox, actor: webId },
+      { meta: { webId, dataset }, requestID: `ap-pod-exchange-${crypto.randomBytes(12).toString('hex')}` }
+    )
+  );
+  if (!result || typeof result.id !== 'string') throw new Error('the Pod outbox did not persist the activity');
+  return { ok: true, activityId: result.id, type: result.type, objectId: idOf(result.object), followersUri: actor.followers };
+}
+
+const ACTIVITY_JSON = 'application/activity+json';
+
+async function getJson(uri) {
+  const res = await fetch(uri, { headers: { accept: ACTIVITY_JSON }, signal: AbortSignal.timeout(30_000) });
+  const text = await res.text();
+  let body = null;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = null;
+  }
+  return { status: res.status, body };
+}
+
+async function object(uri) {
+  const { status, body } = await getJson(httpsUrl(uri, 'object'));
+  return { ok: status === 200 && body !== null, status, body };
+}
+
+// Reads a collection the way another server would: the collection, then its
+// `first` page and each `next`, without credentials.
+async function collection(uri) {
+  const target = httpsUrl(uri, 'collection');
+  const head = await getJson(target);
+  if (head.status !== 200 || !head.body) return { ok: false, uri: target, status: head.status };
+  const types = asArray(head.body.type);
+  let items = asArray(head.body.orderedItems || head.body.items);
+  let next = items.length === 0 ? head.body.first : null;
+  for (let page = 0; next && page < 20; page += 1) {
+    if (typeof next === 'object') {
+      items = items.concat(asArray(next.orderedItems || next.items));
+      next = next.next;
+      continue;
+    }
+    const res = await getJson(httpsUrl(next, 'collection page'));
+    if (res.status !== 200 || !res.body) return { ok: false, uri: target, status: res.status, page: next };
+    items = items.concat(asArray(res.body.orderedItems || res.body.items));
+    next = res.body.next;
+  }
+  return {
+    ok: true,
+    uri: target,
+    status: head.status,
+    type: types,
+    totalItems: head.body.totalItems,
+    attributedTo: idOf(head.body.attributedTo),
+    items: items.map(idOf).filter(Boolean)
+  };
 }
 
 // Waits for the Pod to take an activity from <remote actor> containing <marker>
@@ -241,8 +329,17 @@ async function main(argv) {
     const [webId, dataset, content, inReplyTo, ...extra] = args;
     if (!/^[A-Za-z0-9_.-]{1,64}$/.test(dataset)) throw new Error('dataset has unsupported characters');
     result = await post(httpsUrl(webId, 'webId'), dataset, content, inReplyTo || undefined, extra);
+  } else if (command === 'following' && args.length === 1) {
+    result = await following(httpsUrl(args[0], 'webId'));
+  } else if (command === 'outbox' && args.length === 3) {
+    if (!/^[A-Za-z0-9_.-]{1,64}$/.test(args[1])) throw new Error('dataset has unsupported characters');
+    result = await outbox(httpsUrl(args[0], 'webId'), args[1], args[2]);
+  } else if (command === 'collection' && args.length === 1) {
+    result = await collection(args[0]);
+  } else if (command === 'object' && args.length === 1) {
+    result = await object(args[0]);
   } else {
-    throw new Error('usage: pod-exchange.cjs followers|await-inbox|post ...');
+    throw new Error('usage: pod-exchange.cjs followers|following|await-inbox|post|outbox|collection|object ...');
   }
   process.stdout.write(`${JSON.stringify(result)}\n`);
   if (result.ok !== true) process.exitCode = 1;
