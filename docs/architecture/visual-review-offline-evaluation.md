@@ -45,6 +45,19 @@ results, model identity, manifest digest and elapsed time are emitted.
 The evaluator validates bounded regular files, exact per-image digests,
 unique names and hashes, and a maximum of 256 images at 8 MiB each.
 
+Before model evaluation, optionally append `--preflight` to the existing
+command (also compatible with `--video`). No model path is required for
+preflight. It streams the bounded corpus through the same per-file digest
+and media admission checks, reporting a manifest digest, sample count and
+aggregate verified bytes only. Images must match the declared filename
+format, respect the configured pixel limit and not report multiple pages.
+This is decoder-reported metadata, not proof of static content (including
+formats the decoder may expose as a first frame). Video preflight verifies
+only the bounded MP4 container header, not decodability or timeline coverage.
+A successful preflight is admission evidence, not accuracy or independent
+annotation evidence. The actual evaluation repeats admission to verify the
+bytes it processes.
+
 Corpus attestation is an operator responsibility, not automatic proof of
 permission, representativeness, independence, or annotation quality.
 Keep any sensitive source media outside CI, and do not upload images or
