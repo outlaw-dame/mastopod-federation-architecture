@@ -7,8 +7,8 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { localPhishingUrlHash } from "./linkSafety.js";
 
-const run = (snapshot: string, manifest: string) => promisify(execFile)(process.execPath,
-  ["--import","tsx","scripts/evaluateLocalPhishingCoverage.ts",snapshot,manifest], {timeout:10_000});
+const run = (snapshot: string, manifest: string, candidate?: string) => promisify(execFile)(process.execPath,
+  ["--import","tsx","scripts/evaluateLocalPhishingCoverage.ts",snapshot,manifest,...(candidate?[candidate]:[])], {timeout:10_000});
 const urls = [0,1,2,3].map(i => "https://control.fixture.invalid/" + i);
 const corpus = {publicCorpus:true, independentlyAnnotated:true,
   samples:urls.map((url,i) => ({url,phishing:i<2}))};
@@ -94,5 +94,28 @@ describe("offline local warning coverage", () => {
       await symlink(snapshot,link);
       await expect(run(link,manifest)).rejects.toThrow("Offline link reputation evaluation refused");
     } finally { await rm(dir,{recursive:true,force:true}); }
+  },30_000);
+  it("compares strictly newer valid generations on the same corpus without per-sample results",async()=>{
+    const dir=await mkdtemp(join(tmpdir(),"link-eval-test-"));
+    const snapshot=join(dir,"snapshot.json"), manifest=join(dir,"manifest.json"), candidate=join(dir,"candidate.json");
+    try {
+      const now=Date.now();
+      const baselineRaw=JSON.stringify(makeSnapshot(now-2000));
+      const candidateRaw=JSON.stringify(makeSnapshot(now-1000,[localPhishingUrlHash(urls[1]!)!,localPhishingUrlHash(urls[2]!)!]));
+      await writeFile(snapshot,baselineRaw);await writeFile(candidate,candidateRaw);await writeFile(manifest,JSON.stringify(corpus));
+      const {stdout}=await run(snapshot,manifest,candidate);
+      const result=JSON.parse(stdout);
+      expect(result).toMatchObject({snapshotSha256:digest(baselineRaw),snapshotGeneration:{createdAt:now-2000,entries:2},egressAttempts:0,
+        comparison:{candidateSha256:digest(candidateRaw),candidateGeneration:{createdAt:now-1000,entries:2},
+          changes:{phishing:{retainedWarning:0,addedWarning:1,removedWarning:1,retainedUnknown:0},
+          benign:{retainedWarning:1,addedWarning:0,removedWarning:0,retainedUnknown:1}}}});
+      expect(result.snapshotGeneration.ageMs).toBe(result.evaluatedAt-(now-2000));
+      expect(result.comparison.candidateGeneration.remainingValidityMs).toBe(now-1000+120_000-result.evaluatedAt);
+      for(const url of urls){expect(stdout).not.toContain(url);expect(stdout).not.toContain(localPhishingUrlHash(url)!);}
+      await writeFile(candidate,baselineRaw);
+      await expect(run(snapshot,manifest,candidate)).rejects.toThrow("Offline link reputation evaluation refused");
+      await writeFile(candidate,JSON.stringify(makeSnapshot(now-180_000)));
+      await expect(run(snapshot,manifest,candidate)).rejects.toThrow("Offline link reputation evaluation refused");
+    }finally{await rm(dir,{recursive:true,force:true});}
   },30_000);
 });
