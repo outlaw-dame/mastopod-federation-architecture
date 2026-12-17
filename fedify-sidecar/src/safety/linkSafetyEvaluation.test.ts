@@ -33,6 +33,9 @@ describe("offline local warning coverage", () => {
         phishingSupport:2,benignSupport:2,warningSupport:2,
         warningRecall:0.5,benignWarningRate:0.5,warningPrecision:0.5,
         unlistedVerdict:"unknown",egressAttempts:0,
+        hostnameConcentration:{distinctHostnames:1,mixedTruthHostnames:1,
+          phishing:{hostnames:1,largestHostnameSampleShare:1,hostnameWeightedWarningRate:.5},
+          benign:{hostnames:1,largestHostnameSampleShare:1,hostnameWeightedWarningRate:.5}},
       });
       const intervals=JSON.parse(stdout).wilson95;
       for(const interval of [intervals.warningRecall,intervals.benignWarningRate,intervals.warningPrecision]) {
@@ -42,6 +45,24 @@ describe("offline local warning coverage", () => {
       for(const url of urls) expect(stdout).not.toContain(url);
       expect(stdout).not.toContain(localPhishingUrlHash(urls[0]!)!);
     } finally { await rm(dir,{recursive:true,force:true}); }
+  },20_000);
+  it("reports concentration and equal-host weighting without disclosing hostnames",async()=>{
+    const dir=await mkdtemp(join(tmpdir(),"link-eval-test-"));
+    const snapshot=join(dir,"snapshot.json"), manifest=join(dir,"manifest.json");
+    const concentrated=["https://cluster.fixture.invalid/a","https://cluster.fixture.invalid/b",
+      "http://cluster.fixture.invalid./c","https://separate.fixture.invalid/d",
+      "https://cluster.fixture.invalid/e","https://benign.fixture.invalid/f"];
+    try {
+      await writeFile(snapshot,JSON.stringify(makeSnapshot(Date.now()-1000,concentrated.slice(0,3).map(url=>localPhishingUrlHash(url)!))));
+      await writeFile(manifest,JSON.stringify({...corpus,samples:concentrated.map((url,i)=>({url,phishing:i<4}))}));
+      const {stdout}=await run(snapshot,manifest);
+      const result=JSON.parse(stdout);
+      expect(result).toMatchObject({warningRecall:.75,benignWarningRate:0,egressAttempts:0,
+        hostnameConcentration:{distinctHostnames:3,mixedTruthHostnames:1,
+          phishing:{hostnames:2,largestHostnameSampleShare:.75,hostnameWeightedWarningRate:.5},
+          benign:{hostnames:2,largestHostnameSampleShare:.5,hostnameWeightedWarningRate:0}}});
+      for(const url of concentrated) expect(stdout).not.toContain(new URL(url).hostname);
+    }finally{await rm(dir,{recursive:true,force:true});}
   },20_000);
   it("keeps zero-warning precision undefined and reports uncertainty rather than safety",async()=>{
     const dir=await mkdtemp(join(tmpdir(),"link-eval-test-"));
