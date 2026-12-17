@@ -192,6 +192,17 @@ Unlisted
 results remain unknown, never safe. Unavailable or invalid data refuses
 the entire run instead of reporting misleading coverage.
 
+For refresh qualification, an optional third absolute path names a second
+frozen snapshot of the same local provider. Both must be accepted by the
+real checker at the same evaluation time, and the candidate must have a
+strictly newer local generation timestamp. The report includes the two
+snapshot digests, local generation timestamps, entry counts, age and
+remaining validity, plus aggregate retained/added/removed warnings and
+retained unknowns separately by independent truth class. Compare only on
+the identical corpus. This is not an upstream freshness attestation,
+cross-provider comparison, safety verdict for unlisted URLs, or entitlement
+to acquire a feed. No sample identities, hashes or hostnames are included.
+
 Operator attestations are not proof of rights, source independence,
 representativeness or correctness. This is not a runtime provider change,
 an activation gate by itself or evidence of malware coverage. Synthetic
