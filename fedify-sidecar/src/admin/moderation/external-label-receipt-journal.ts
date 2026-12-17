@@ -206,6 +206,42 @@ export class ExternalLabelReceiptJournal {
     return { cursor: prior, receipts: rows.length, references };
   }
 
+  /** Bounded read-only audit across successive retained pages. The caller
+   * retains its resume position; this does not create another checkpoint.
+   * ReachedFence means only that this requested window was traversed, not
+   * that source history is complete or that the audit is a global snapshot.
+   * Absence of orphan references, current label state and disclosure are
+   * separate concerns. Failures return no successful partial summary.
+   */
+  async auditProjectionChunk(authority: Readonly<LabelerAuthority>, after: number, through: number,
+    options: Readonly<{ maxPages?: number; pageLimit?: number; signal?: AbortSignal }> = {}):
+    Promise<{ cursor: number; receipts: number; references: number; pages: number; reachedFence: boolean }> {
+    const { maxPages = 4, pageLimit = 8, signal } = options;
+    if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(through) || through < after ||
+        !Number.isSafeInteger(maxPages) || maxPages < 1 || maxPages > 4 ||
+        !Number.isSafeInteger(pageLimit) || pageLimit < 1 || pageLimit > 8)
+      throw Error("Invalid external label projection audit chunk");
+    signal?.throwIfAborted();
+    const admitted = Object.freeze({ ...authority });
+    let cursor = after, receipts = 0, references = 0, pages = 0;
+    // Even an empty window must validate its checkpoint and authority.
+    if (cursor === through) {
+      await this.auditProjectedPage(admitted, cursor, through, pageLimit);
+      signal?.throwIfAborted();
+    }
+    while (cursor < through && pages < maxPages) {
+      signal?.throwIfAborted();
+      const page = await this.auditProjectedPage(admitted, cursor, through, pageLimit);
+      signal?.throwIfAborted();
+      if (page.cursor <= cursor || page.cursor > through || page.receipts < 1) throw Error("Invalid external label audit progress");
+      cursor = page.cursor;
+      receipts += page.receipts;
+      references += page.references;
+      pages++;
+    }
+    return { cursor, receipts, references, pages, reachedFence: cursor === through };
+  }
+
   async cursor(authority: Readonly<LabelerAuthority>): Promise<number> {
     const rows = await this.redis.xrevrange(this.key(authority.did), "+", "-", "COUNT", 1);
     if (!rows.length) return 0;
