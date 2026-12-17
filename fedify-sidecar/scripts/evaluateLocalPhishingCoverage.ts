@@ -29,6 +29,16 @@ async function boundedRead(path: string, max: number): Promise<Buffer> {
 }
 const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const ratio = (n: number, d: number) => d > 0 ? n / d : null;
+// Two-sided Wilson score interval. The denominator is the actual measured
+// independent truth class (or number of emitted warnings for precision).
+function wilson95(n: number, d: number): {lower: number; upper: number} | null {
+  if (d === 0) return null;
+  const z = 1.959963984540054, p = n / d, z2 = z * z, scale = 1 + z2 / d;
+  const center = (p + z2 / (2 * d)) / scale;
+  const width = z * Math.sqrt((p * (1 - p) + z2 / (4 * d)) / d) / scale;
+  return { lower: n === 0 ? 0 : Math.max(0, center - width),
+    upper: n === d ? 1 : Math.min(1, center + width) };
+}
 type Sample = { url: string; phishing: boolean };
 
 function parseManifest(bytes: Buffer): Sample[] {
@@ -85,13 +95,20 @@ async function main(): Promise<void> {
     if (egressAttempts) throw Error("Offline invariant failed");
     // Unlisted means unknown, including on independently annotated benign URLs.
     // These measure warning coverage, not the ability to certify a page safe.
+    const phishingSupport = phishingListed + phishingUnlisted;
+    const benignSupport = benignListed + benignUnlisted;
+    const warningSupport = phishingListed + benignListed;
     console.log(JSON.stringify({
       provider:"local-phishing", scope:"offline-warning-coverage", evaluatedAt,
       snapshotSha256:digest(snapshot), manifestSha256:digest(manifest), samples:rows.length,
       phishingListed, phishingUnlisted, benignListed, benignUnlisted,
-      warningRecall:ratio(phishingListed,phishingListed+phishingUnlisted),
-      benignWarningRate:ratio(benignListed,benignListed+benignUnlisted),
-      warningPrecision:ratio(phishingListed,phishingListed+benignListed),
+      phishingSupport, benignSupport, warningSupport,
+      warningRecall:ratio(phishingListed,phishingSupport),
+      benignWarningRate:ratio(benignListed,benignSupport),
+      warningPrecision:ratio(phishingListed,warningSupport),
+      wilson95:{warningRecall:wilson95(phishingListed,phishingSupport),
+        benignWarningRate:wilson95(benignListed,benignSupport),
+        warningPrecision:wilson95(phishingListed,warningSupport)},
       unlistedVerdict:"unknown", egressAttempts,
     }));
   } finally { await rm(dir,{recursive:true,force:true}); }

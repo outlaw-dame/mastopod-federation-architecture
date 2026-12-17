@@ -173,7 +173,13 @@ are required. Duplicate canonical URL hashes, credentials, invalid URLs
 and non-regular input files are refused. The evaluator freezes the actual
 snapshot generation and time and reports its SHA-256, manifest digest,
 aggregate listed/unlisted counts by truth class, warning recall, benign
-warning rate and warning precision. Zero denominators are null. Unlisted
+warning rate and warning precision. Explicit truth-class and warning
+support counts and two-sided 95% Wilson score intervals accompany the
+three ratios. Zero denominators are null. Even zero observed benign warnings
+can have a large upper uncertainty bound with few observations. The interval
+assumes independent binomial samples, not repeated variants of the same
+site or biased corpus selection; it is not a production assurance threshold.
+Unlisted
 results remain unknown, never safe. Unavailable or invalid data refuses
 the entire run instead of reporting misleading coverage.
 
