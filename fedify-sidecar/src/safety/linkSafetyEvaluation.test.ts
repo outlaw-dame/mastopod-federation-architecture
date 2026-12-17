@@ -30,11 +30,31 @@ describe("offline local warning coverage", () => {
         provider:"local-phishing", scope:"offline-warning-coverage", samples:4,
         snapshotSha256:digest(raw), manifestSha256:digest(input),
         phishingListed:1,phishingUnlisted:1,benignListed:1,benignUnlisted:1,
+        phishingSupport:2,benignSupport:2,warningSupport:2,
         warningRecall:0.5,benignWarningRate:0.5,warningPrecision:0.5,
         unlistedVerdict:"unknown",egressAttempts:0,
       });
+      const intervals=JSON.parse(stdout).wilson95;
+      for(const interval of [intervals.warningRecall,intervals.benignWarningRate,intervals.warningPrecision]) {
+        expect(interval.lower).toBeCloseTo(0.09453, 4);
+        expect(interval.upper).toBeCloseTo(0.90547, 4);
+      }
       for(const url of urls) expect(stdout).not.toContain(url);
       expect(stdout).not.toContain(localPhishingUrlHash(urls[0]!)!);
+    } finally { await rm(dir,{recursive:true,force:true}); }
+  },20_000);
+  it("keeps zero-warning precision undefined and reports uncertainty rather than safety",async()=>{
+    const dir=await mkdtemp(join(tmpdir(),"link-eval-test-"));
+    const snapshot=join(dir,"snapshot.json"), manifest=join(dir,"manifest.json");
+    try {
+      await writeFile(snapshot,JSON.stringify(makeSnapshot(Date.now()-1000,[localPhishingUrlHash("https://unrelated.fixture.invalid/")!])));
+      await writeFile(manifest,JSON.stringify(corpus));
+      const {stdout}=await run(snapshot,manifest);
+      const result=JSON.parse(stdout);
+      expect(result).toMatchObject({warningSupport:0,warningRecall:0,benignWarningRate:0,warningPrecision:null,
+        unlistedVerdict:"unknown",wilson95:{warningPrecision:null,warningRecall:{lower:0},benignWarningRate:{lower:0}}});
+      expect(result.wilson95.warningRecall.upper).toBeCloseTo(0.65762,4);
+      expect(result.wilson95.benignWarningRate.upper).toBeCloseTo(0.65762,4);
     } finally { await rm(dir,{recursive:true,force:true}); }
   },20_000);
   it("refuses unavailable snapshots, duplicate canonical samples and untrusted file inputs",async()=>{
