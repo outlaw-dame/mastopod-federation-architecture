@@ -30,10 +30,12 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: 22
+          node-version: 24
       - name: Qualify a non-forced compatible update
         run: |
           set -euo pipefail
+          node --version
+          npm --version
           cp package-lock.json "$RUNNER_TEMP/uri-before-lock.json"
           audit() {
             local phase="$1" scope="$2" rc=0
@@ -119,7 +121,10 @@ jobs:
           NODE
           sha256sum "$RUNNER_TEMP/uri-before-lock.json" package-lock.json
           cp package-lock.json "$RUNNER_TEMP/uri-candidate-lock.json"
-      - name: Verify exact lock and sidecar compatibility
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Verify exact lock and sidecar compatibility (existing Node 22 runtime)
         run: |
           set -euo pipefail
           npm ci
