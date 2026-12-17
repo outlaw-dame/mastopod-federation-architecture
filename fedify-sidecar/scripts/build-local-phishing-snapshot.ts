@@ -10,7 +10,7 @@ const MAX_ENTRIES = 100_000;
 const SOURCE = "Phishing.Database";
 const [input, output, arg, last, ...rest] = process.argv.slice(2);
 if (!input || !output || !isAbsolute(input) || !isAbsolute(output) || input === output || !arg || !last)
-  throw Error("Usage: build-local-phishing-snapshot <input> <output> <sha256> <publication ISO UTC> OR <input> <output> --attested <manifest> <trusted public key>");
+  throw Error("Usage: build-local-phishing-snapshot <input> <output> <sha256> <publication ISO UTC> OR <input> <output> --attested|--verify-attested <manifest> <trusted public key>");
 
 async function boundedRead(path: string, maximum: number): Promise<Buffer> {
   if (!isAbsolute(path)) throw Error("Absolute regular-file path required");
@@ -34,11 +34,15 @@ const object = (v: unknown): Record<string, unknown> => {
   if (!v || typeof v !== "object" || Array.isArray(v)) throw Error("Invalid publication object");
   return v as Record<string, unknown>;
 };
+const verifyOnly = arg === "--verify-attested";
+const attested = arg === "--attested" || verifyOnly;
 let expectedSha256 = arg, publication = last;
-if (arg === "--attested") {
+let attestationSha256: string | undefined, operatorKeySha256: string | undefined;
+if (attested) {
   const keyFile = rest[0];
   if (!keyFile || rest.length !== 1 || last === output || keyFile === output) throw Error("Attestation and trusted public key required");
-  const m = object(parse(await boundedRead(last, 4096)));
+  const manifestBytes = await boundedRead(last, 4096);
+  const m = object(parse(manifestBytes));
   const sha = m["sha256"], stamp = m["publication"], sig = m["signature"];
   if (Object.keys(m).sort().join(",") !== "publication,sha256,signature,source,version" ||
       m["version"] !== 1 || m["source"] !== SOURCE || typeof sha !== "string" ||
@@ -54,6 +58,8 @@ if (arg === "--attested") {
     throw Error("Operator attestation verification failed");
   expectedSha256 = sha;
   publication = stamp;
+  attestationSha256 = createHash("sha256").update(manifestBytes).digest("hex");
+  operatorKeySha256 = createHash("sha256").update(key.export({type:"spki",format:"der"})).digest("hex");
 } else if (rest.length !== 0) throw Error("Unexpected argument");
 if (!/^[a-f0-9]{64}$/u.test(expectedSha256)) throw Error("Invalid source checksum");
 const createdAt = Date.parse(publication);
@@ -87,37 +93,57 @@ function validatePrevious(bytes: Buffer): { created: number; expires: number; ha
   return {created, expires, hashes: new Set(listed as string[])};
 }
 
-// Cooperative single writer. Stale lock recovery requires an operator to
-// establish that the previous updater has stopped; never remove another lock.
-const lockPath = output + ".publish.lock";
-const lock = await open(lockPath, "wx", 0o600);
-const temporary = output + "." + randomUUID() + ".tmp";
-try {
-  let previous: Buffer | undefined;
-  try { previous = await boundedRead(output, MAX_OUTPUT); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-  if (expiresAt <= Date.now()) throw Error("Source expired during compilation");
-  let unchanged = false;
-  if (previous) {
-    const old = validatePrevious(previous);
-    if (createdAt < old.created) throw Error("Source generation regressed");
-    if (createdAt === old.created) {
-      if (expiresAt !== old.expires || hashes.size !== old.hashes.size || [...hashes].some(hash => !old.hashes.has(hash)))
-        throw Error("Conflicting source generation");
-      unchanged = true;
+function matchesDerivedGeneration(previous: ReturnType<typeof validatePrevious>): boolean {
+  return previous.created === createdAt && previous.expires === expiresAt &&
+    previous.hashes.size === hashes.size && [...hashes].every(hash => previous.hashes.has(hash));
+}
+
+function evidence(actualBytes: Buffer | string, unchanged: boolean) {
+  return {source: SOURCE, entries: hashes.size, createdAt, expiresAt, sourceSha256: expectedSha256,
+    snapshotSha256: createHash("sha256").update(actualBytes).digest("hex"),
+    attested, ...(attested ? {attestationSha256,operatorKeySha256} : {}), unchanged, verificationOnly:verifyOnly};
+}
+
+if (verifyOnly) {
+  // Independently reconstruct the expected generation from the attested
+  // source bytes, then verify the exact retained snapshot that was read.
+  // No publication lock, output rewrite or runtime provider activation.
+  const actual = await boundedRead(output, MAX_OUTPUT);
+  if (!matchesDerivedGeneration(validatePrevious(actual)) || expiresAt <= Date.now())
+    throw Error("Retained snapshot does not match the fresh attested source");
+  console.log(JSON.stringify(evidence(actual,true)));
+} else {
+  // Cooperative single writer. Stale lock recovery requires an operator to
+  // establish that the previous updater has stopped; never remove another lock.
+  const lockPath = output + ".publish.lock";
+  const lock = await open(lockPath, "wx", 0o600);
+  const temporary = output + "." + randomUUID() + ".tmp";
+  try {
+    let previous: Buffer | undefined;
+    try { previous = await boundedRead(output, MAX_OUTPUT); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    if (expiresAt <= Date.now()) throw Error("Source expired during compilation");
+    let unchanged = false;
+    if (previous) {
+      const old = validatePrevious(previous);
+      if (createdAt < old.created) throw Error("Source generation regressed");
+      if (createdAt === old.created) {
+        if (!matchesDerivedGeneration(old))
+          throw Error("Conflicting source generation");
+        unchanged = true;
+      }
     }
+    if (!unchanged) {
+      const fd = await open(temporary, "wx", 0o600);
+      try { await fd.writeFile(snapshot); await fd.sync(); } finally { await fd.close(); }
+      if (expiresAt <= Date.now()) throw Error("Source expired before publication");
+      await rename(temporary, output);
+      const dir = await open(dirname(output), constants.O_RDONLY);
+      try { await dir.sync(); } finally { await dir.close(); }
+    }
+    console.log(JSON.stringify(evidence(unchanged ? previous! : snapshot,unchanged)));
+  } finally {
+    await unlink(temporary).catch(() => undefined);
+    try { await lock.close(); } finally { await unlink(lockPath); }
   }
-  if (!unchanged) {
-    const fd = await open(temporary, "wx", 0o600);
-    try { await fd.writeFile(snapshot); await fd.sync(); } finally { await fd.close(); }
-    if (expiresAt <= Date.now()) throw Error("Source expired before publication");
-    await rename(temporary, output);
-    const dir = await open(dirname(output), constants.O_RDONLY);
-    try { await dir.sync(); } finally { await dir.close(); }
-  }
-  console.log(JSON.stringify({source: SOURCE, entries: hashes.size, createdAt, expiresAt, sourceSha256: expectedSha256,
-    attested: arg === "--attested", unchanged}));
-} finally {
-  await unlink(temporary).catch(() => undefined);
-  try { await lock.close(); } finally { await unlink(lockPath); }
 }
