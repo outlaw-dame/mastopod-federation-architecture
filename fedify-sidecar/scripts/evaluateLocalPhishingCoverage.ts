@@ -75,10 +75,30 @@ function parseManifest(bytes: Buffer): Sample[] {
   return rows;
 }
 
+type WarningChanges = { retainedWarning: number; addedWarning: number; removedWarning: number; retainedUnknown: number };
+const emptyChanges = (): WarningChanges => ({retainedWarning:0,addedWarning:0,removedWarning:0,retainedUnknown:0});
+function recordChange(changes: WarningChanges, baseline: boolean, candidate: boolean): void {
+  changes[baseline ? (candidate ? "retainedWarning" : "removedWarning") : (candidate ? "addedWarning" : "retainedUnknown")]++;
+}
+// Metadata is read only after the real provider has accepted the frozen bytes.
+// It describes the local snapshot envelope, not authenticated upstream freshness.
+function generationMetadata(bytes: Buffer, evaluatedAt: number) {
+  const parsed = JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes)) as {createdAt:number;expiresAt:number;hashes:unknown[]};
+  return {createdAt:parsed.createdAt,expiresAt:parsed.expiresAt,
+    ageMs:evaluatedAt-parsed.createdAt,remainingValidityMs:parsed.expiresAt-evaluatedAt,entries:parsed.hashes.length};
+}
+async function listed(checker: LinkSafetyChecker, url: string): Promise<boolean> {
+  const result = await checker.check(url);
+  if (result.verdict === "unsafe" && result.threats.length === 1 && result.threats[0] === "SOCIAL_ENGINEERING") return true;
+  if (result.verdict === "unknown" && result.reason === "not-listed" && result.threats.length === 0) return false;
+  throw Error("Snapshot unavailable or unexpected provider decision");
+}
+
 async function main(): Promise<void> {
-  if (process.argv.length !== 4) throw Error("Two absolute input paths required");
+  if (process.argv.length !== 4 && process.argv.length !== 5) throw Error("Two absolute input paths and an optional candidate snapshot required");
   const snapshot = await boundedRead(process.argv[2]!, MAX_SNAPSHOT_BYTES);
   const manifest = await boundedRead(process.argv[3]!, MAX_MANIFEST_BYTES);
+  const candidate = process.argv.length === 5 ? await boundedRead(process.argv[4]!, MAX_SNAPSHOT_BYTES) : undefined;
   const rows = parseManifest(manifest);
   const evaluatedAt = Date.now();
   // Freeze one bounded snapshot so a concurrent publication cannot mix generations.
@@ -88,28 +108,38 @@ async function main(): Promise<void> {
     const localSnapshotPath = join(dir,"snapshot.json");
     await writeFile(localSnapshotPath, snapshot, {mode:0o600,flag:"wx"});
     let egressAttempts = 0;
-    const checker = new LinkSafetyChecker({
-      provider:"local-phishing", apiKey:"", localSnapshotPath, now:() => evaluatedAt,
+    const makeChecker = (path: string) => new LinkSafetyChecker({
+      provider:"local-phishing", apiKey:"", localSnapshotPath:path, now:() => evaluatedAt,
       fetchImpl: async () => { egressAttempts++; throw Error("Offline evaluation"); },
     });
+    const checker=makeChecker(localSnapshotPath);
+    let candidateChecker: LinkSafetyChecker | undefined;
+    if(candidate){
+      const candidatePath=join(dir,"candidate.json");
+      await writeFile(candidatePath,candidate,{mode:0o600,flag:"wx"});
+      candidateChecker=makeChecker(candidatePath);
+    }
+    const changes={phishing:emptyChanges(),benign:emptyChanges()};
     let phishingListed=0, phishingUnlisted=0, benignListed=0, benignUnlisted=0;
     const phishingHosts=new Map<string,HostSupport>(), benignHosts=new Map<string,HostSupport>();
     for (const sample of rows) {
-      const result = await checker.check(sample.url);
+      const warning = await listed(checker,sample.url);
       const hosts=sample.phishing?phishingHosts:benignHosts;
       const group=hosts.get(sample.hostname)??{samples:0,listed:0};
       group.samples++;
       hosts.set(sample.hostname,group);
-      if (result.verdict === "unsafe" && result.threats.length === 1 && result.threats[0] === "SOCIAL_ENGINEERING") {
+      if (warning) {
         group.listed++;
         if (sample.phishing) phishingListed++; else benignListed++;
-      } else if (result.verdict === "unknown" && result.reason === "not-listed" && result.threats.length === 0) {
-        if (sample.phishing) phishingUnlisted++; else benignUnlisted++;
       } else {
-        throw Error("Snapshot unavailable or unexpected provider decision");
+        if (sample.phishing) phishingUnlisted++; else benignUnlisted++;
       }
+      if(candidateChecker)recordChange(sample.phishing?changes.phishing:changes.benign,warning,await listed(candidateChecker,sample.url));
     }
     if (egressAttempts) throw Error("Offline invariant failed");
+    const snapshotGeneration=generationMetadata(snapshot,evaluatedAt);
+    const candidateGeneration=candidate?generationMetadata(candidate,evaluatedAt):undefined;
+    if(candidateGeneration&&candidateGeneration.createdAt<=snapshotGeneration.createdAt)throw Error("Candidate must be a newer local generation");
     // Unlisted means unknown, including on independently annotated benign URLs.
     // These measure warning coverage, not the ability to certify a page safe.
     const phishingSupport = phishingListed + phishingUnlisted;
@@ -117,7 +147,8 @@ async function main(): Promise<void> {
     const warningSupport = phishingListed + benignListed;
     console.log(JSON.stringify({
       provider:"local-phishing", scope:"offline-warning-coverage", evaluatedAt,
-      snapshotSha256:digest(snapshot), manifestSha256:digest(manifest), samples:rows.length,
+      snapshotSha256:digest(snapshot), snapshotGeneration, manifestSha256:digest(manifest), samples:rows.length,
+      ...(candidate&&candidateGeneration?{comparison:{candidateSha256:digest(candidate),candidateGeneration,changes}}:{}),
       phishingListed, phishingUnlisted, benignListed, benignUnlisted,
       phishingSupport, benignSupport, warningSupport,
       warningRecall:ratio(phishingListed,phishingSupport),
