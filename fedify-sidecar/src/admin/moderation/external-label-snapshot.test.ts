@@ -2,7 +2,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { Readable } from "node:stream";
 import type { Dispatcher } from "undici";
 import { describe, expect, it, vi } from "vitest";
-import { ExternalLabelSnapshotReader } from "./external-label-snapshot.js";
+import { ExternalLabelSnapshotReader, type PublicLabelSubject } from "./external-label-snapshot.js";
 import { createAtLabelEmitter } from "./label-emitter.js";
 import { InMemoryModerationBridgeStore } from "./store.memory.js";
 import type { LabelerAuthority } from "./labeler-authority.js";
@@ -78,6 +78,50 @@ describe("current external native label snapshots", () => {
     expect(resolve).not.toHaveBeenCalled();
     expect(request).not.toHaveBeenCalled();
   });
+  it("refuses invalid subject shapes before authority or disclosure calls", async () => {
+    const resolve = vi.fn(async () => fixture().authority);
+    const request = vi.fn(async () => response({ labels: [] }));
+    const confirmPublic = vi.fn(async () => true);
+    const reader = new ExternalLabelSnapshotReader({ resolve, request, confirmPublic });
+    for (const invalid of [{authorDid: AUTHOR, record: null}, {authorDid: AUTHOR, record: false},
+      {authorDid: AUTHOR, record: {uri: 1, cid: CID}}, {authorDid: {toString: () => AUTHOR}}]) {
+      expect(await reader.read(invalid as unknown as PublicLabelSubject, [SOURCE])).toEqual({status:"unavailable"});
+    }
+    expect(await reader.read(subject, [null] as unknown as string[])).toEqual({status:"unavailable"});
+    expect(confirmPublic).not.toHaveBeenCalled();
+    expect(resolve).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+  });
+  it("retains capacity while overdue disclosure work has not settled and recovers afterward", async () => {
+    vi.useFakeTimers();
+    let finish!: (value: boolean) => void;
+    const blocked = new Promise<boolean>(resolve => { finish = resolve; });
+    try {
+      const a = fixture();
+      const resolve = vi.fn(async () => a.authority);
+      const request = vi.fn(async () => response({labels:[]}));
+      const confirmPublic = vi.fn(async () => true);
+      for (let i=0;i<4;i++) confirmPublic.mockImplementationOnce(() => blocked);
+      const reader = new ExternalLabelSnapshotReader({ resolve, request, confirmPublic, now: () => NOW });
+      const pending = Array.from({length:4}, () => reader.read(subject,[SOURCE]));
+      expect(await reader.read(subject,[SOURCE])).toEqual({status:"unavailable"});
+      expect(confirmPublic).toHaveBeenCalledTimes(4);
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(await Promise.all(pending)).toEqual(Array.from({length:4},()=>({status:"unavailable"})));
+      // A timed-out caller does not release actual in-flight work.
+      expect(await reader.read(subject,[SOURCE])).toEqual({status:"unavailable"});
+      expect(confirmPublic).toHaveBeenCalledTimes(4);
+      expect(request).not.toHaveBeenCalled();
+      finish(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await reader.read(subject,[SOURCE])).toEqual({status:"verified",sources:[SOURCE],labels:[]});
+      expect(confirmPublic).toHaveBeenCalledTimes(6);
+      expect(request).toHaveBeenCalledTimes(1);
+    } finally {
+      finish(false);
+      vi.useRealTimers();
+    }
+  });
   it("rejects incomplete, unsigned, unrelated or altered pages instead of returning a clean result", async () => {
     const a = fixture();
     const label = wire(await a.emitter.emit({ uri: URI, cid: CID, val: "spam" }));
@@ -96,6 +140,10 @@ describe("current external native label snapshots", () => {
     const request = vi.fn(async () => response({ labels: [] }));
     const reader = new ExternalLabelSnapshotReader({ resolve, request, confirmPublic: async () => true, now: () => NOW });
     expect(await reader.read(subject, [SOURCE])).toEqual({ status: "unavailable" });
+    const changedKeyId = new ExternalLabelSnapshotReader({ resolve: vi.fn(async () => a.authority)
+      .mockResolvedValueOnce(a.authority).mockResolvedValueOnce({...a.authority,keyId:SOURCE+"#changed"}),
+      request, confirmPublic: async () => true, now: () => NOW });
+    expect(await changedKeyId.read(subject,[SOURCE])).toEqual({status:"unavailable"});
     const revoked = new ExternalLabelSnapshotReader({ resolve: async () => a.authority, request,
       confirmPublic: vi.fn(async () => false).mockResolvedValueOnce(true), now: () => NOW });
     expect(await revoked.read(subject, [SOURCE])).toEqual({ status: "unavailable" });
