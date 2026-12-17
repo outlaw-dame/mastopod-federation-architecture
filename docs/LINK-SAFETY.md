@@ -179,6 +179,15 @@ three ratios. Zero denominators are null. Even zero observed benign warnings
 can have a large upper uncertainty bound with few observations. The interval
 assumes independent binomial samples, not repeated variants of the same
 site or biased corpus selection; it is not a production assurance threshold.
+The evaluator also reports aggregate distinct hostname counts, shared
+truth-class hostnames, the largest hostname's share of each truth class,
+and a descriptive equal-hostname-weighted warning rate per truth class.
+Grouping uses the parsed hostname (ignoring a terminal DNS root dot),
+without DNS or public-suffix lookup; related subdomains, infrastructure,
+campaigns and time-correlated samples can still be dependent. The weighting
+is not a confidence interval, not a correction that establishes independence,
+and does not replace URL-level metrics. No hostnames or per-host results are
+emitted. Use these diagnostics to identify concentrated corpus designs.
 Unlisted
 results remain unknown, never safe. Unavailable or invalid data refuses
 the entire run instead of reporting misleading coverage.
