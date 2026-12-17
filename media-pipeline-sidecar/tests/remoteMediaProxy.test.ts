@@ -99,6 +99,21 @@ test('cached remote media redirects to the processed copy; thumbnails too', asyn
   assert.equal(thumb.headers.get('location'), `https://media.example/${SHA}-thumb.webp`);
 });
 
+test('a proxy link or our own media is answered with the URL unchanged, never wrapped again', async (t) => {
+  if (!redisUp) return t.skip('no local Redis');
+  const link = await proxyLink(SOURCE);
+  const ownMedia = `https://media.example/${SHA}.webp`;
+  const response = await fetch(`${baseUrl}/internal/remote-media/links`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ items: [{ url: link }, { url: ownMedia, account: 'https://mastodon.example/users/carol' }, { url: SOURCE }] })
+  });
+  const { items } = await response.json() as { items: Array<{ url: string; link: string }> };
+  assert.equal(items.find((item) => item.url === link)?.link, link);
+  assert.equal(items.find((item) => item.url === ownMedia)?.link, ownMedia);
+  assert.match(items.find((item) => item.url === SOURCE)?.link || '', /^https:\/\/media\.example\/media\/proxy\//);
+});
+
 test('a takedown wins over the cache, and links need the internal token', async (t) => {
   if (!redisUp) return t.skip('no local Redis');
   const path = new URL(await proxyLink(SOURCE)).pathname;

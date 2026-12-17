@@ -583,6 +583,13 @@ export function mediaDeliveryConfigWarnings(): string[] {
       + 'third-party CDN; point the CDN at the S3 bucket and keep gateway links on the provider\'s own host.'
     );
   }
+  if (config.remoteMediaProxySecret && !config.remoteMediaProxyBaseUrl) {
+    warnings.push(
+      'MEDIA_PROXY_SECRET is set but MEDIA_PROXY_PUBLIC_BASE_URL is not, so the remote-media proxy is off: every link '
+      + 'request gets 409 and remote media is passed through unproxied. Set MEDIA_PROXY_PUBLIC_BASE_URL to the public '
+      + 'origin readers reach /media/proxy/ on.'
+    );
+  }
   if (config.mediaIpfsLinksEnabled && !/(^|\.)filebase\.com$/i.test(hostOf(config.s3.endpoint) || '')) {
     warnings.push('MEDIA_IPFS_LINKS_ENABLED is on but the S3 endpoint is not Filebase; no CID will be found and each upload pays an extra HEAD.');
   }

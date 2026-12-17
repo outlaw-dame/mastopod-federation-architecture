@@ -13,6 +13,7 @@ import { purgeCdnUrls } from '../storage/cdnPurge';
 import { LOCAL_BLOB_KEYS, withAssetGcLock, type AssetGcStore } from '../storage/assetGc';
 import { normalizeRemoteAccount, RemoteMediaCache, type RemoteCacheStore, signRemoteProxyPath, verifyRemoteProxyPathWithRotation } from './remoteMediaCache';
 import { isInternalBearerAuthorized } from '../server/internalBlobs';
+import { isOwnMediaUrl, ownMediaOrigins } from './ownMediaOrigins';
 
 /**
  * GET /media/proxy/<sig>/<base64url(url)>[?variant=preview|thumbnail]
@@ -311,7 +312,10 @@ export async function handleRemoteMediaInternal(request: IncomingMessage, respon
 
   if (action === 'links') {
     const base = config.remoteMediaProxyBaseUrl.replace(/\/$/, '');
+    const own = ownMediaOrigins();
     const sign = (source: string, account?: string): string | null => {
+      // Our own media, or a link this proxy already made: kept as it is.
+      if (isOwnMediaUrl(source, own)) return source;
       try {
         return `${base}${signRemoteProxyPath(source, config.remoteMediaProxySecret, account)}`;
       } catch {
