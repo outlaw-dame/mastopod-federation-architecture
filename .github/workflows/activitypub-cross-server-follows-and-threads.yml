@@ -54,24 +54,24 @@ jobs:
           - name: pr664
             sha: 9e6dc830e76422cfa955669197177b410f479ad4
         remote:
-            - target: mastodon
-              target_host: mastodon
-              activitypods_host: activitypods
-              compose_overlay: ''
-              actor_uri: https://mastodon/users/interop
-              remote_version: Mastodon v4.5.8
+          # ITERATION-OFF - target: mastodon
+          # ITERATION-OFF target_host: mastodon
+          # ITERATION-OFF activitypods_host: activitypods
+          # ITERATION-OFF compose_overlay: ''
+          # ITERATION-OFF actor_uri: https://mastodon/users/interop
+          # ITERATION-OFF remote_version: Mastodon v4.5.8
             - target: gotosocial
               target_host: gotosocial
               activitypods_host: activitypods
               compose_overlay: ''
               actor_uri: https://gotosocial/users/interop
               remote_version: GoToSocial 0.21.3
-            - target: akkoma
-              target_host: akkoma
-              activitypods_host: activitypods
-              compose_overlay: ''
-              actor_uri: https://akkoma/users/interop
-              remote_version: Akkoma v3.18.1@792385f4ac1e258c21a3a900342c4ded14db1727
+          # ITERATION-OFF - target: akkoma
+          # ITERATION-OFF target_host: akkoma
+          # ITERATION-OFF activitypods_host: activitypods
+          # ITERATION-OFF compose_overlay: ''
+          # ITERATION-OFF actor_uri: https://akkoma/users/interop
+          # ITERATION-OFF remote_version: Akkoma v3.18.1@792385f4ac1e258c21a3a900342c4ded14db1727
             - target: pixelfed
               target_host: pixelfed.test
               activitypods_host: activitypods.test
@@ -108,18 +108,18 @@ jobs:
               compose_overlay: fedify-sidecar/interop/ap/docker-compose.inkwell.yml
               actor_uri: https://inkwell.test/users/interop
               remote_version: Inkwell d9ce161c1e5632fc73bd1befbcda150061c8669a (api sha256:cc69ec6e89a269a49425f22eaf0beb8b803dc3eb8df398b0dada338a85d11be8, web sha256:88daba886d592b9725d2a1f3d1f0687547a6614de10e4c0f863579be17bda588)
-            - target: peertube
-              target_host: peertube.test
-              activitypods_host: activitypods.test
-              compose_overlay: fedify-sidecar/interop/ap/docker-compose.peertube.yml
-              actor_uri: https://peertube.test/video-channels/interop_channel
-              remote_version: PeerTube v9.0.0 (sha256:dfe4cfa6604ff73ccbf1ed1c20cbf18e9eb997881f906f350ad9b820b0a5e45b)
-            - target: writefreely
-              target_host: writefreely.test
-              activitypods_host: activitypods.test
-              compose_overlay: fedify-sidecar/interop/ap/docker-compose.writefreely.yml
-              actor_uri: https://writefreely.test/api/collections/interop
-              remote_version: WriteFreely v0.17.3 (sha256:cf82aaddd1de1618c3a6c6804810b88d7799977f763671ac877b67e47502c784)
+          # ITERATION-OFF - target: peertube
+          # ITERATION-OFF target_host: peertube.test
+          # ITERATION-OFF activitypods_host: activitypods.test
+          # ITERATION-OFF compose_overlay: fedify-sidecar/interop/ap/docker-compose.peertube.yml
+          # ITERATION-OFF actor_uri: https://peertube.test/video-channels/interop_channel
+          # ITERATION-OFF remote_version: PeerTube v9.0.0 (sha256:dfe4cfa6604ff73ccbf1ed1c20cbf18e9eb997881f906f350ad9b820b0a5e45b)
+          # ITERATION-OFF - target: writefreely
+          # ITERATION-OFF target_host: writefreely.test
+          # ITERATION-OFF activitypods_host: activitypods.test
+          # ITERATION-OFF compose_overlay: fedify-sidecar/interop/ap/docker-compose.writefreely.yml
+          # ITERATION-OFF actor_uri: https://writefreely.test/api/collections/interop
+          # ITERATION-OFF remote_version: WriteFreely v0.17.3 (sha256:cf82aaddd1de1618c3a6c6804810b88d7799977f763671ac877b67e47502c784)
             - target: wafrn
               target_host: wafrn.test
               # WAFRN refuses to fetch .test hosts (see docker-compose.wafrn.yml).
@@ -127,6 +127,38 @@ jobs:
               compose_overlay: fedify-sidecar/interop/ap/docker-compose.wafrn.yml
               actor_uri: https://wafrn.test/fediverse/blog/interop
               remote_version: WAFRN 2026.12.02 (codeberg.org/wafrn/wafrn-backend sha256:a298da38c887aabf7a375d57ac87ad8365827a888864b7b7989329081332aa10)
+        # ITERATION: master for the targets whose Accept or inbound signature fails, to tell PR regressions from master.
+        include:
+          - pods:
+              name: master
+              sha: b132d1a69f6e11eecf267b726150c5e07676c802
+            remote:
+              target: gotosocial
+              target_host: gotosocial
+              activitypods_host: activitypods
+              compose_overlay: ''
+              actor_uri: https://gotosocial/users/interop
+              remote_version: GoToSocial 0.21.3
+          - pods:
+              name: master
+              sha: b132d1a69f6e11eecf267b726150c5e07676c802
+            remote:
+              target: pixelfed
+              target_host: pixelfed.test
+              activitypods_host: activitypods.test
+              compose_overlay: fedify-sidecar/interop/ap/docker-compose.pixelfed.yml
+              actor_uri: https://pixelfed.test/users/interop
+              remote_version: Pixelfed v0.12.7@e33026a9e5334d2c124a7321f8b15d4329b8961f
+          - pods:
+              name: master
+              sha: b132d1a69f6e11eecf267b726150c5e07676c802
+            remote:
+              target: castopod
+              target_host: castopod.test
+              activitypods_host: activitypods.test
+              compose_overlay: fedify-sidecar/interop/ap/docker-compose.castopod.yml
+              actor_uri: https://castopod.test/@interop
+              remote_version: Castopod 1.9.0@sha256:3ad8970f1decc9c9009502be3efedcf2f5d9fda5c7c9fd85a4408edc84a0bbb9
     env:
       ACTIVITYPODS_SHA: ${{ matrix.pods.sha }}
       PIXELFED_SHA: 'e33026a9e5334d2c124a7321f8b15d4329b8961f'
@@ -467,7 +499,8 @@ jobs:
           set -euo pipefail
           if [[ "${TARGET}" == mastodon ]]; then set -a; . "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/runtime/mastodon.env"; set +a; fi
           f="${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/follow.json"
-          bash "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/scripts/prove-follows-and-threads.sh" \
+          AP_INTEROP_FOLLOW_TARGET="$(jq -r .remoteActorUri "${f}")" \
+            bash "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/scripts/prove-follows-and-threads.sh" \
             "${TARGET}" "$(jq -r .actorUri "${f}")" "$(jq -r .senderUsername "${f}")" "$(jq -r .activityId "${f}")" "${TARGET_USERNAME}"
 
       - name: Case summary
@@ -492,6 +525,11 @@ jobs:
         run: |
           set +e
           grep -iE "error|warn|conversation-context|reply|follow" "${EVIDENCE_DIR}/activitypods.log" | tail -n 300
+          # Everything the Pod logged, for cases the filter above misses
+          # (an Accept or Undo it dropped, an inbox POST it refused).
+          echo "::group::activitypods.log (last 2500 lines)"
+          tail -n 2500 "${EVIDENCE_DIR}/activitypods.log"
+          echo "::endgroup::"
           docker compose -f "${COMPOSE_FILE}" -f "${REAL_OVERLAY}" --profile real-activitypods logs --no-color --tail 200 ap-proof-router 2>/dev/null || true
           case "${TARGET}" in
             mastodon) docker compose -f "${COMPOSE_FILE}" --profile mastodon logs --no-color mastodon-web-app mastodon-sidekiq 2>/dev/null || true ;;

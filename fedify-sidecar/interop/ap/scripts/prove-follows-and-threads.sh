@@ -416,7 +416,9 @@ r_reply() { # text parent-id root-id
         out=$(inkwell_api POST "/api/remote-entries/${root}/comments" "$(jq -cn --arg t "<p>${text}</p>" --arg p "$([ "${parent}" != "${root}" ] && printf '%s' "${parent}")" '{body_html:$t} + (if $p == "" then {} else {parent_comment_id:$p} end)')")
         id=$(printf '%s' "${out}" | jfield '.data.id')
         [ -n "${id}" ] || return 1
-        uri=$(remote_sql "select ap_id from comments where id='${id}'")
+        # The id Inkwell federates and serves (ActivityBuilder.comment_ap_url:
+        # /comments/<comment.id>); its ap_id column can hold another uuid.
+        uri="${REMOTE_BASE}/comments/${id}"
       else
         out=$(inkwell_api POST /api/entries "$(jq -cn --arg t "${text}" '{title:$t, body_html:("<p>" + $t + "</p>"), privacy:"public", status:"published"}')")
         id=$(printf '%s' "${out}" | jfield '.data.id // .id')
@@ -426,8 +428,14 @@ r_reply() { # text parent-id root-id
       fi
       jq -cn --arg id "${id}" --arg uri "${uri}" '{uri:$uri, id:$id}' ;;
     wafrn)
-      local m="${text##* }"
-      wafrn_api /api/v3/createPost "$(jq -cn --arg t "${text}" --arg p "${parent}" '{content:$t, content_warning:"", privacy:0, tags:"", medias:[], mentionedUsers:[]} + (if $p == "" then {} else {parent:$p} end)')" "${TOKEN}" >&2 || return 1
+      local m="${text##* }" mentions='[]'
+      if [ -n "${parent}" ]; then
+        # WAFRN refuses a reply that doesn't mention the author it answers (and
+        # the thread's root author, here the Pod).
+        mentions=$(remote_sql "select coalesce(json_agg(distinct u), '[]') from (select \"userId\" as u from posts where id in ('${parent}', '${root}')) x where u <> '${WAFRN_ME}'")
+        [ -n "${mentions}" ] || mentions='[]'
+      fi
+      wafrn_api /api/v3/createPost "$(jq -cn --arg t "${text}" --arg p "${parent}" --argjson mu "${mentions}" '{content:$t, content_warning:"", privacy:0, tags:"", medias:[], mentionedUsers:$mu} + (if $p == "" then {} else {parent:$p} end)')" "${TOKEN}" >&2 || return 1
       id=$(POLL_SECONDS=30 poll_value remote_sql "select id from posts where \"userId\"='${WAFRN_ME}' and content like '%${m}%' order by \"createdAt\" desc limit 1")
       [ -n "${id}" ] && jq -cn --arg id "${id}" --arg base "${REMOTE_BASE}" '{uri:($base + "/fediverse/post/" + $id), id:$id}' ;;
     bonfire)
@@ -485,11 +493,44 @@ pod_lacks() {
 in_collection() { pod collection "$1" | jq -e --arg v "$2" '.ok == true and (.items | index($v)) != null'; }
 
 pod_note() { # addressing-json content [inReplyTo]
-  local activity
-  activity=$(jq -cn --argjson a "$1" --arg c "$2" --arg actor "${POD_ACTOR}" --arg r "${3:-}" '
+  local activity media='[]'
+  # Pixelfed is a photo service: its inbox stores a post that is not a reply
+  # only when it carries an image (Inbox::handleCreateActivity calls
+  # handleNoteCreate only for a Note with an attachment that
+  # Helpers::verifyAttachments accepts), so a Pod post to it carries one.
+  if [ "${TARGET}" = pixelfed ] && [ -z "${3:-}" ]; then
+    media=$(jq -cn --arg u "${REMOTE_BASE}/img/pixelfed-icon-color.png" '[{type:"Image", mediaType:"image/png", url:$u, name:"interop image"}]')
+  fi
+  activity=$(jq -cn --argjson a "$1" --arg c "$2" --arg actor "${POD_ACTOR}" --arg r "${3:-}" --argjson media "${media}" '
     {type:"Create", to:$a.to, cc:$a.cc,
-     object:({type:"Note", attributedTo:$actor, content:$c, to:$a.to, cc:$a.cc} + (if $r == "" then {} else {inReplyTo:$r} end))}')
+     object:({type:"Note", attributedTo:$actor, content:$c, to:$a.to, cc:$a.cc}
+       + (if $r == "" then {} else {inReplyTo:$r} end)
+       + (if ($media | length) == 0 then {} else {attachment:$media} end))}')
   pod outbox "${POD_ACTOR}" "${POD_DATASET}" "${activity}"
+}
+
+# Evidence for a reply case: watches the Pod's inbox for an activity from the
+# remote actor that carries <marker> (pod-exchange.cjs await-inbox), so a
+# failure says whether the reply reached the Pod at all.
+inbox_watch_start() { # marker
+  local ready
+  WATCH_OUT=$(mktemp); ready=$(mktemp -u)
+  pod await-inbox "${POD_ACTOR}" "${REMOTE_ACTOR}" "$1" "${WAIT}" "${ready}" > "${WATCH_OUT}" 2>/dev/null &
+  WATCH_PID=$!
+  for _ in $(seq 1 90); do [ -f "${ready}" ] && return 0; kill -0 "${WATCH_PID}" 2>/dev/null || return 0; sleep 1; done
+}
+inbox_watch_result() { # prints what the watcher saw (it ends by itself within WAIT seconds)
+  local out
+  wait "${WATCH_PID}" 2>/dev/null
+  out=$(tail -n 1 "${WATCH_OUT}" 2>/dev/null); rm -f "${WATCH_OUT}"
+  printf '%s' "${out}" | jq -ce . 2>/dev/null || echo '{"ok":false,"error":"the inbox watcher gave no answer"}'
+}
+inbox_watch_stop() { kill "${WATCH_PID}" 2>/dev/null; wait "${WATCH_PID}" 2>/dev/null; rm -f "${WATCH_OUT}"; }
+# What the remote server itself serves for an object (unsigned, through the router).
+remote_view() {
+  local out
+  out=$(pod object "$1" 2>/dev/null | jq -c '{status, type:.body.type, id:.body.id, inReplyTo:.body.inReplyTo, context:.body.context, to:.body.to, cc:.body.cc}' 2>/dev/null)
+  [ -n "${out}" ] && printf '%s' "${out}" || echo null
 }
 
 # --- setup ------------------------------------------------------------------------
@@ -508,6 +549,10 @@ case "${REMOTE_ACTOR}" in
 esac
 uri_ok "${REMOTE_ACTOR}" || die "remote actor id has unsupported characters"
 echo "remote actor: ${REMOTE_ACTOR}"
+
+# The actor the Pod's Follow named (follow.json remoteActorUri), for its Undo.
+FOLLOW_TARGET="${AP_INTEROP_FOLLOW_TARGET:-${REMOTE_ACTOR}}"
+uri_ok "${FOLLOW_TARGET}" || die "unsupported follow target"
 
 FOLLOWERS=$(pod object "${POD_ACTOR}" | jq -r '.body.followers // empty')
 [ -n "${FOLLOWERS}" ] || die "the Pod actor has no followers collection"
@@ -582,14 +627,18 @@ if ! applicable remote-reply-in-replies; then
   na remote-reply-in-replies "${NA[remote-reply-in-replies]}"
 else
   [ -n "${ROOT}" ] && ROOT_REMOTE_ID=$(POLL_SECONDS=90 poll_value r_object_id "${ROOT}")
+  WATCH_PID=""
   if [ -n "${ROOT_REMOTE_ID}" ]; then
-    reply=$(r_reply "Reply from ${TARGET} $(marker reply)" "${ROOT_REMOTE_ID}" "${ROOT_REMOTE_ID}" || true)
+    m=$(marker reply); inbox_watch_start "${m}"
+    reply=$(r_reply "Reply from ${TARGET} ${m}" "${ROOT_REMOTE_ID}" "${ROOT_REMOTE_ID}" || true)
     R1=$(printf '%s' "${reply}" | jfield .uri); R1_ID=$(printf '%s' "${reply}" | jfield .id)
   fi
   if [ -n "${R1}" ] && poll in_collection "${REPLIES}" "${R1}" && POLL_SECONDS=60 poll in_collection "${CONTEXT}" "${R1}"; then
+    [ -n "${WATCH_PID}" ] && inbox_watch_stop
     record remote-reply-in-replies true "$(jq -cn --arg r "${R1}" '{reply:$r}')"
   else
-    record remote-reply-in-replies false "$(jq -cn --arg r "${R1}" --arg rid "${ROOT_REMOTE_ID}" --argjson rep "$(pod collection "${REPLIES:-https://invalid.invalid/}" || echo null)" --argjson ctx "$(pod collection "${CONTEXT:-https://invalid.invalid/}" || echo null)" '{reply:$r, remoteRootId:$rid, replies:$rep, context:$ctx}')"
+    inbox=null; [ -n "${WATCH_PID}" ] && inbox=$(inbox_watch_result)
+    record remote-reply-in-replies false "$(jq -cn --arg r "${R1}" --arg rid "${ROOT_REMOTE_ID}" --argjson inbox "${inbox}" --argjson rv "$( [ -n "${R1}" ] && remote_view "${R1}" || echo null)" --argjson rep "$(pod collection "${REPLIES:-https://invalid.invalid/}" || echo null)" --argjson ctx "$(pod collection "${CONTEXT:-https://invalid.invalid/}" || echo null)" '{reply:$r, remoteRootId:$rid, podInbox:$inbox, remoteServes:$rv, replies:$rep, context:$ctx}')"
   fi
 fi
 
@@ -599,11 +648,14 @@ if ! applicable remote-reply-to-reply-in-context; then
 elif [ -z "${R1_ID}" ]; then
   not_tested remote-reply-to-reply-in-context "the remote server made no first reply to answer (remote-reply-in-replies)"
 else
-  R2=$(r_reply "Reply to the reply $(marker deep)" "${R1_ID}" "${ROOT_REMOTE_ID}" | jfield .uri)
+  m=$(marker deep); inbox_watch_start "${m}"
+  R2=$(r_reply "Reply to the reply ${m}" "${R1_ID}" "${ROOT_REMOTE_ID}" | jfield .uri)
   if [ -n "${R2}" ] && poll in_collection "${CONTEXT}" "${R2}"; then
+    inbox_watch_stop
     record remote-reply-to-reply-in-context true "$(jq -cn --arg r "${R2}" --argjson c "$(pod collection "${CONTEXT}")" '{reply:$r, context:$c}')"
   else
-    record remote-reply-to-reply-in-context false "$(jq -cn --arg r "${R2}" --argjson c "$(pod collection "${CONTEXT:-https://invalid.invalid/}" || echo null)" '{reply:$r, context:$c}')"
+    inbox=$(inbox_watch_result)
+    record remote-reply-to-reply-in-context false "$(jq -cn --arg r "${R2}" --argjson inbox "${inbox}" --argjson rv "$( [ -n "${R2}" ] && remote_view "${R2}" || echo null)" --argjson c "$(pod collection "${CONTEXT:-https://invalid.invalid/}" || echo null)" '{reply:$r, podInbox:$inbox, remoteServes:$rv, context:$c}')"
   fi
 fi
 
@@ -671,7 +723,10 @@ if [ "${A_OK}" != true ]; then
 elif ! [ "${FOLLOW_ROWS_BEFORE:-x}" -ge 1 ] 2>/dev/null; then
   record pod-unfollow-reaches-remote false "$(jq -cn --arg n "${FOLLOW_ROWS_BEFORE}" '{error:"the remote server held no follow by the Pod before the Undo", remoteFollowRows:$n}')"
 else
-  undo=$(jq -cn --arg f "${FOLLOW_ID}" --arg r "${REMOTE_ACTOR}" '{type:"Undo", object:$f, to:[$r]}')
+  # The Undo carries the Follow it undoes, as the Pod's own frontend posts its
+  # Undos (an embedded object) and as Mastodon sends them.
+  undo=$(jq -cn --arg f "${FOLLOW_ID}" --arg a "${POD_ACTOR}" --arg o "${FOLLOW_TARGET}" --arg r "${REMOTE_ACTOR}" \
+    '{type:"Undo", object:{id:$f, type:"Follow", actor:$a, object:$o}, to:[$r]}')
   pod outbox "${POD_ACTOR}" "${POD_DATASET}" "${undo}" >/dev/null || true
   remote_dropped() { [ "$(remote_follow_rows 2>/dev/null | tr -d '[:space:]')" = 0 ]; }
   if POLL_SECONDS=120 poll remote_dropped && POLL_SECONDS=60 poll pod_lacks following "${REMOTE_ACTOR}"; then
