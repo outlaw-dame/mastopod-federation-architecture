@@ -176,7 +176,7 @@ try {
     }, signal));
     const occupiedDone = Promise.allSettled(occupied);
     try {
-      await Promise.race([readyAllSources, occupiedDone.then(() => { throw Error("fixture receive ended early"); })]);
+      await Promise.race([readyAllSources, ...occupied.map(work => work.then(() => { throw Error("fixture receive ended early"); }))]);
       await assert.rejects(journal.receive(sources[4]!, async function* () { throw Error("unexpected fifth transport"); }, signal), /capacity/);
     } finally { finishAll(); }
     assert.deepEqual(await occupiedDone, Array.from({length:4}, () => ({status:"fulfilled",value:0})));
