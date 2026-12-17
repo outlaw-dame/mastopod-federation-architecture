@@ -10,6 +10,7 @@
 //   node pod-exchange.cjs outbox <webId> <dataset> <activityJson>
 //   node pod-exchange.cjs collection <collectionUri>
 //   node pod-exchange.cjs object <uri>
+//   node pod-exchange.cjs keycheck <webId> <remoteActorUri>
 //
 // `collection` and `object` read over HTTPS without credentials, through the
 // same proof router that the other server uses, so they see what it sees.
@@ -316,6 +317,51 @@ async function post(webId, dataset, content, inReplyTo, extraRecipients) {
   return { ok: true, activityId: result.id, objectId, followersUri: actor.followers };
 }
 
+// Evidence for a failed inbound signature: what the Pod's own key lookup and
+// signed actor fetch return for the remote actor, the two inputs its
+// signature check uses (keys.getRemotePublicKeys on the keyId's document,
+// then activitypub.actor.get of the key's controller). Read-only.
+function keySummary(key) {
+  if (!key || typeof key !== 'object') return key === undefined ? null : key;
+  const pem = typeof key.publicKeyPem === 'string' ? key.publicKeyPem : null;
+  return {
+    id: idOf(key),
+    type: key.type || key['@type'] || null,
+    owner: key.owner || null,
+    controller: key.controller || null,
+    pemSha256: pem ? crypto.createHash('sha256').update(pem).digest('hex').slice(0, 16) : null
+  };
+}
+
+async function keycheck(webId, remoteActor) {
+  return withBroker(async broker => {
+    const out = { ok: true, remoteActor };
+    let actor = null;
+    try {
+      actor = await broker.call('activitypub.actor.get', { actorUri: remoteActor, webId }, { meta: { dataset: undefined, webId } });
+      out.actorGet = {
+        id: idOf(actor),
+        keys: Object.keys(actor || {}).sort(),
+        publicKey: asArray(actor?.publicKey).map(k => (typeof k === 'string' ? k : keySummary(k)))
+      };
+    } catch (e) {
+      out.actorGet = { error: String(e && e.message ? e.message : e) };
+    }
+    const keyIds = asArray(actor?.publicKey).map(k => idOf(k)).filter(Boolean);
+    out.remoteKeys = [];
+    for (const keyId of keyIds.length ? keyIds : [`${remoteActor}#main-key`]) {
+      const keyDocumentUri = keyId.split('#')[0];
+      try {
+        const keys = await broker.call('keys.getRemotePublicKeys', { webId: keyDocumentUri, keyType: 'https://www.w3.org/ns/auth/rsa#RSAKey' });
+        out.remoteKeys.push({ keyId, keyDocumentUri, result: Array.isArray(keys) ? keys.map(keySummary) : keys });
+      } catch (e) {
+        out.remoteKeys.push({ keyId, keyDocumentUri, error: String(e && e.message ? e.message : e) });
+      }
+    }
+    return out;
+  });
+}
+
 async function main(argv) {
   const [command, ...args] = argv;
   let result;
@@ -338,6 +384,8 @@ async function main(argv) {
     result = await collection(args[0]);
   } else if (command === 'object' && args.length === 1) {
     result = await object(args[0]);
+  } else if (command === 'keycheck' && args.length === 2) {
+    result = await keycheck(httpsUrl(args[0], 'webId'), httpsUrl(args[1], 'remoteActor'));
   } else {
     throw new Error('usage: pod-exchange.cjs followers|following|await-inbox|post|outbox|collection|object ...');
   }

@@ -60,12 +60,12 @@ jobs:
           # ITERATION-OFF compose_overlay: ''
           # ITERATION-OFF actor_uri: https://mastodon/users/interop
           # ITERATION-OFF remote_version: Mastodon v4.5.8
-          # ITERATION-OFF - target: gotosocial
-          # ITERATION-OFF target_host: gotosocial
-          # ITERATION-OFF activitypods_host: activitypods
-          # ITERATION-OFF compose_overlay: ''
-          # ITERATION-OFF actor_uri: https://gotosocial/users/interop
-          # ITERATION-OFF remote_version: GoToSocial 0.21.3
+            - target: gotosocial
+              target_host: gotosocial
+              activitypods_host: activitypods
+              compose_overlay: ''
+              actor_uri: https://gotosocial/users/interop
+              remote_version: GoToSocial 0.21.3
           # ITERATION-OFF - target: akkoma
           # ITERATION-OFF target_host: akkoma
           # ITERATION-OFF activitypods_host: activitypods

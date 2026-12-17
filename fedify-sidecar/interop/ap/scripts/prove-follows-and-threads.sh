@@ -532,6 +532,10 @@ inbox_watch_result() { # prints what the watcher saw (it ends by itself within W
   rm -f "${WATCH_OUT}" "${WATCH_OUT}.err"
 }
 inbox_watch_stop() { kill "${WATCH_PID}" 2>/dev/null; wait "${WATCH_PID}" 2>/dev/null; rm -f "${WATCH_OUT}" "${WATCH_OUT}.err"; }
+# What the Pod's signature check sees for the remote actor (its key lookup and
+# its signed actor fetch), for a failure where the Pod refused the remote's
+# signed activities.
+key_evidence() { pod keycheck "${POD_ACTOR}" "${REMOTE_ACTOR}" 2>/dev/null | jq -c . 2>/dev/null || echo null; }
 # What the remote server itself serves for an object (unsigned, through the router).
 remote_view() {
   local out
@@ -572,7 +576,7 @@ if POLL_SECONDS=120 poll pod_lists following "${REMOTE_ACTOR}"; then
   A_OK=true
   record pod-following-lists-remote true
 else
-  record pod-following-lists-remote false "$(pod following "${POD_ACTOR}")"
+  record pod-following-lists-remote false "$(jq -cn --argjson f "$(pod following "${POD_ACTOR}" || echo null)" --argjson k "$(key_evidence)" '$f + {podKeyLookup:$k}')"
 fi
 FOLLOW_ROWS_BEFORE=$(remote_follow_rows 2>/dev/null | tr -d '[:space:]')
 
@@ -592,7 +596,7 @@ else
       record remote-follows-pod true "$(jq -cn --arg a "${POD_ACCT}" '{remoteIdOfPod:$a}')"
     else
       remote_follows=false; r_follows_pod >/dev/null 2>&1 && remote_follows=true
-      record remote-follows-pod false "$(jq -cn --arg a "${POD_ACCT}" --arg out "${follow_out}" --argjson rf "${remote_follows}" --argjson f "$(pod followers "${POD_ACTOR}")" '{remoteIdOfPod:$a, followCall:$out, remoteRecordsFollow:$rf, podFollowers:$f}')"
+      record remote-follows-pod false "$(jq -cn --arg a "${POD_ACCT}" --arg out "${follow_out}" --argjson rf "${remote_follows}" --argjson f "$(pod followers "${POD_ACTOR}")" --argjson k "$(key_evidence)" '{remoteIdOfPod:$a, followCall:$out, remoteRecordsFollow:$rf, podFollowers:$f, podKeyLookup:$k}')"
     fi
   fi
 fi
