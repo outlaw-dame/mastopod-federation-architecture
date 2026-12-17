@@ -428,14 +428,16 @@ r_reply() { # text parent-id root-id
       fi
       jq -cn --arg id "${id}" --arg uri "${uri}" '{uri:$uri, id:$id}' ;;
     wafrn)
-      local m="${text##* }" mentions='[]'
+      local m="${text##* }" mentions='[]' handles=''
       if [ -n "${parent}" ]; then
         # WAFRN refuses a reply that doesn't mention the author it answers (and
-        # the thread's root author, here the Pod).
+        # the thread's root author, here the Pod): its editor sends their ids as
+        # mentionedUserIds and writes their handles into the text.
         mentions=$(remote_sql "select coalesce(json_agg(distinct u), '[]') from (select \"userId\" as u from posts where id in ('${parent}', '${root}')) x where u <> '${WAFRN_ME}'")
         [ -n "${mentions}" ] || mentions='[]'
+        handles=$(remote_sql "select string_agg(url, ' ') from users where id in (select \"userId\" from posts where id in ('${parent}', '${root}')) and id <> '${WAFRN_ME}' and url like '@%'")
       fi
-      wafrn_api /api/v3/createPost "$(jq -cn --arg t "${text}" --arg p "${parent}" --argjson mu "${mentions}" '{content:$t, content_warning:"", privacy:0, tags:"", medias:[], mentionedUsers:$mu} + (if $p == "" then {} else {parent:$p} end)')" "${TOKEN}" >&2 || return 1
+      wafrn_api /api/v3/createPost "$(jq -cn --arg t "${text}" --arg h "${handles}" --arg p "${parent}" --argjson mu "${mentions}" '{content:((if $h == "" then "" else " " + $h + " " end) + $t), content_warning:"", privacy:0, tags:"", medias:[], mentionedUserIds:$mu} + (if $p == "" then {} else {parent:$p} end)')" "${TOKEN}" >&2 || return 1
       id=$(POLL_SECONDS=30 poll_value remote_sql "select id from posts where \"userId\"='${WAFRN_ME}' and content like '%${m}%' order by \"createdAt\" desc limit 1")
       [ -n "${id}" ] && jq -cn --arg id "${id}" --arg base "${REMOTE_BASE}" '{uri:($base + "/fediverse/post/" + $id), id:$id}' ;;
     bonfire)
@@ -498,8 +500,10 @@ pod_note() { # addressing-json content [inReplyTo]
   # only when it carries an image (Inbox::handleCreateActivity calls
   # handleNoteCreate only for a Note with an attachment that
   # Helpers::verifyAttachments accepts), so a Pod post to it carries one.
+  # That check validates attachment as a list ('*.type'), and JSON-LD
+  # compaction turns a one-item list into a bare object, so send two.
   if [ "${TARGET}" = pixelfed ] && [ -z "${3:-}" ]; then
-    media=$(jq -cn --arg u "${REMOTE_BASE}/img/pixelfed-icon-color.png" '[{type:"Image", mediaType:"image/png", url:$u, name:"interop image"}]')
+    media=$(jq -cn --arg u "${REMOTE_BASE}/img/pixelfed-icon-color.png" '[{type:"Image", mediaType:"image/png", url:$u, name:"interop image 1"}, {type:"Image", mediaType:"image/png", url:$u, name:"interop image 2"}]')
   fi
   activity=$(jq -cn --argjson a "$1" --arg c "$2" --arg actor "${POD_ACTOR}" --arg r "${3:-}" --argjson media "${media}" '
     {type:"Create", to:$a.to, cc:$a.cc,
@@ -515,21 +519,23 @@ pod_note() { # addressing-json content [inReplyTo]
 inbox_watch_start() { # marker
   local ready
   WATCH_OUT=$(mktemp); ready=$(mktemp -u)
-  pod await-inbox "${POD_ACTOR}" "${REMOTE_ACTOR}" "$1" "${WAIT}" "${ready}" > "${WATCH_OUT}" 2>/dev/null &
+  pod await-inbox "${POD_ACTOR}" "${REMOTE_ACTOR}" "$1" "${WAIT}" "${ready}" > "${WATCH_OUT}" 2> "${WATCH_OUT}.err" &
   WATCH_PID=$!
   for _ in $(seq 1 90); do [ -f "${ready}" ] && return 0; kill -0 "${WATCH_PID}" 2>/dev/null || return 0; sleep 1; done
 }
 inbox_watch_result() { # prints what the watcher saw (it ends by itself within WAIT seconds)
   local out
   wait "${WATCH_PID}" 2>/dev/null
-  out=$(tail -n 1 "${WATCH_OUT}" 2>/dev/null); rm -f "${WATCH_OUT}"
-  printf '%s' "${out}" | jq -ce . 2>/dev/null || echo '{"ok":false,"error":"the inbox watcher gave no answer"}'
+  out=$(tail -n 1 "${WATCH_OUT}" 2>/dev/null)
+  printf '%s' "${out}" | jq -ce . 2>/dev/null \
+    || jq -cn --arg e "$(tail -c 600 "${WATCH_OUT}.err" 2>/dev/null)" '{ok:false, error:"the inbox watcher gave no answer", stderr:$e}'
+  rm -f "${WATCH_OUT}" "${WATCH_OUT}.err"
 }
-inbox_watch_stop() { kill "${WATCH_PID}" 2>/dev/null; wait "${WATCH_PID}" 2>/dev/null; rm -f "${WATCH_OUT}"; }
+inbox_watch_stop() { kill "${WATCH_PID}" 2>/dev/null; wait "${WATCH_PID}" 2>/dev/null; rm -f "${WATCH_OUT}" "${WATCH_OUT}.err"; }
 # What the remote server itself serves for an object (unsigned, through the router).
 remote_view() {
   local out
-  out=$(pod object "$1" 2>/dev/null | jq -c '{status, type:.body.type, id:.body.id, inReplyTo:.body.inReplyTo, context:.body.context, to:.body.to, cc:.body.cc}' 2>/dev/null)
+  out=$(pod object "$1" 2>/dev/null | jq -c '{status, type:.body.type, id:.body.id, inReplyTo:.body.inReplyTo, context:.body.context, to:.body.to, cc:.body.cc, attachment:.body.attachment}' 2>/dev/null)
   [ -n "${out}" ] && printf '%s' "${out}" || echo null
 }
 
@@ -638,7 +644,7 @@ else
     record remote-reply-in-replies true "$(jq -cn --arg r "${R1}" '{reply:$r}')"
   else
     inbox=null; [ -n "${WATCH_PID}" ] && inbox=$(inbox_watch_result)
-    record remote-reply-in-replies false "$(jq -cn --arg r "${R1}" --arg rid "${ROOT_REMOTE_ID}" --argjson inbox "${inbox}" --argjson rv "$( [ -n "${R1}" ] && remote_view "${R1}" || echo null)" --argjson rep "$(pod collection "${REPLIES:-https://invalid.invalid/}" || echo null)" --argjson ctx "$(pod collection "${CONTEXT:-https://invalid.invalid/}" || echo null)" '{reply:$r, remoteRootId:$rid, podInbox:$inbox, remoteServes:$rv, replies:$rep, context:$ctx}')"
+    record remote-reply-in-replies false "$(jq -cn --arg r "${R1}" --arg rid "${ROOT_REMOTE_ID}" --argjson inbox "${inbox}" --argjson rv "$( [ -n "${R1}" ] && remote_view "${R1}" || echo null)" --argjson rep "$(pod collection "${REPLIES:-https://invalid.invalid/}" || echo null)" --argjson ctx "$(pod collection "${CONTEXT:-https://invalid.invalid/}" || echo null)" --argjson root "$( [ -z "${ROOT_REMOTE_ID}" ] && remote_view "${ROOT}" || echo null)" '{reply:$r, remoteRootId:$rid, podInbox:$inbox, remoteServes:$rv, replies:$rep, context:$ctx} + (if $rid == "" then {rootNeverStoredByRemote:true, rootAsPodServes:$root} else {} end)')"
   fi
 fi
 
