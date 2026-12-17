@@ -39,7 +39,14 @@ function wilson95(n: number, d: number): {lower: number; upper: number} | null {
   return { lower: n === 0 ? 0 : Math.max(0, center - width),
     upper: n === d ? 1 : Math.min(1, center + width) };
 }
-type Sample = { url: string; phishing: boolean };
+type Sample = { url: string; phishing: boolean; hostname: string };
+type HostSupport = { samples: number; listed: number };
+function summarizeHosts(groups: ReadonlyMap<string, HostSupport>, support: number) {
+  const values = [...groups.values()];
+  const largest = values.reduce((max, group) => Math.max(max, group.samples), 0);
+  return { hostnames: values.length, largestHostnameSampleShare: ratio(largest,support),
+    hostnameWeightedWarningRate: ratio(values.reduce((sum, group) => sum + group.listed/group.samples,0),values.length) };
+}
 
 function parseManifest(bytes: Buffer): Sample[] {
   const raw: unknown = JSON.parse(new TextDecoder("utf-8", {fatal:true}).decode(bytes));
@@ -58,7 +65,11 @@ function parseManifest(bytes: Buffer): Sample[] {
     if (!hash || hashes.has(hash) || typeof url !== "string" || typeof phishing !== "boolean")
       throw Error("Invalid or duplicate sample");
     hashes.add(hash);
-    return { url, phishing };
+    // Descriptive grouping only: use the parsed hostname, not DNS, suffix
+    // inference or URL prefix. Trim a terminal DNS root dot for grouping.
+    const hostname = new URL(url).hostname.toLowerCase().replace(/\.$/u, "");
+    if (!hostname) throw Error("Invalid sample hostname");
+    return { url, phishing, hostname };
   });
   if (!rows.some(s => s.phishing) || !rows.some(s => !s.phishing)) throw Error("Both truth classes required");
   return rows;
@@ -82,9 +93,15 @@ async function main(): Promise<void> {
       fetchImpl: async () => { egressAttempts++; throw Error("Offline evaluation"); },
     });
     let phishingListed=0, phishingUnlisted=0, benignListed=0, benignUnlisted=0;
+    const phishingHosts=new Map<string,HostSupport>(), benignHosts=new Map<string,HostSupport>();
     for (const sample of rows) {
       const result = await checker.check(sample.url);
+      const hosts=sample.phishing?phishingHosts:benignHosts;
+      const group=hosts.get(sample.hostname)??{samples:0,listed:0};
+      group.samples++;
+      hosts.set(sample.hostname,group);
       if (result.verdict === "unsafe" && result.threats.length === 1 && result.threats[0] === "SOCIAL_ENGINEERING") {
+        group.listed++;
         if (sample.phishing) phishingListed++; else benignListed++;
       } else if (result.verdict === "unknown" && result.reason === "not-listed" && result.threats.length === 0) {
         if (sample.phishing) phishingUnlisted++; else benignUnlisted++;
@@ -106,6 +123,9 @@ async function main(): Promise<void> {
       warningRecall:ratio(phishingListed,phishingSupport),
       benignWarningRate:ratio(benignListed,benignSupport),
       warningPrecision:ratio(phishingListed,warningSupport),
+      hostnameConcentration:{distinctHostnames:new Set([...phishingHosts.keys(),...benignHosts.keys()]).size,
+        mixedTruthHostnames:[...phishingHosts.keys()].filter(host=>benignHosts.has(host)).length,
+        phishing:summarizeHosts(phishingHosts,phishingSupport), benign:summarizeHosts(benignHosts,benignSupport)},
       wilson95:{warningRecall:wilson95(phishingListed,phishingSupport),
         benignWarningRate:wilson95(benignListed,benignSupport),
         warningPrecision:wilson95(phishingListed,warningSupport)},
