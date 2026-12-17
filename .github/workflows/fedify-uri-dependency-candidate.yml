@@ -91,6 +91,7 @@ jobs:
                 assert.ok(Number.isSafeInteger(v.metadata.vulnerabilities[k])&&v.metadata.vulnerabilities[k]>=0);
             }
             const old=b.metadata.vulnerabilities,next=a.metadata.vulnerabilities;
+            console.log('URI_PATCH_AUDIT='+JSON.stringify({scope,before:old,after:next}));
             const rank={info:0,low:1,moderate:2,high:3,critical:4};
             for(const [name,f] of Object.entries(a.vulnerabilities)){
               const prior=b.vulnerabilities[name];
@@ -102,13 +103,12 @@ jobs:
               assert.ok(count(next)<=count(old),scope+' cumulative regression '+threshold);
             }
             assert.ok(next.total<=old.total);
-            assert.equal(next.critical,0);
+            assert.equal(next.critical,0,scope+' critical finding still present; candidate not qualified');
             if(scope==='production'){
               assert.equal(b.vulnerabilities['fast-uri']?.severity,'high');
               assert.ok(!a.vulnerabilities['fast-uri']||rank[a.vulnerabilities['fast-uri'].severity]<rank.high,'Target high finding not reduced');
               assert.ok(next.high<old.high,'No net high-severity reduction');
             }
-            console.log('URI_PATCH_AUDIT='+JSON.stringify({scope,before:old,after:next}));
           }
           NODE
           sha256sum "$RUNNER_TEMP/uri-before-lock.json" package-lock.json
@@ -121,7 +121,19 @@ jobs:
           npm run check:fast
           cmp package-lock.json "$RUNNER_TEMP/uri-candidate-lock.json"
           git diff --exit-code -- package.json
-      - name: Retain candidate and audit evidence
+      - name: Retain raw audit diagnostics, including refused candidates
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fedify-uri-audit-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/uri-before-full.json
+            ${{ runner.temp }}/uri-after-full.json
+            ${{ runner.temp }}/uri-before-production.json
+            ${{ runner.temp }}/uri-after-production.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Retain qualified candidate and audit evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: fedify-uri-patch-${{ github.run_id }}-${{ github.run_attempt }}
