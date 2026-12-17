@@ -7,6 +7,7 @@ import { DefaultRetryClassifier } from "../workers/Retry.js";
 import type { ApToAtProjectionWorker } from "../workers/ApToAtProjectionWorker.js";
 import type { AtToApProjectionWorker } from "../workers/AtToApProjectionWorker.js";
 import type { ActivityPubBridgeIngressPort } from "./ActivityPubBridgeIngressClient.js";
+import { subjectFromRecord, type AtSubject, type AtSubjectIndex } from "./AtSubjectIndex.js";
 import { OutboxIntentDeduper, extractOutboxIntentId } from "../../utils/OutboxIntentDeduper.js";
 import type { CanonicalNotificationConsumer } from "../notifications/CanonicalNotificationConsumer.js";
 import { ensureRedpandaCompressionCodec } from "../../streams/kafka-compression.js";
@@ -49,6 +50,11 @@ export interface ProtocolBridgeRuntimeOptions {
   apToAtWorker?: ApToAtProjectionWorker;
   atToApWorker?: AtToApProjectionWorker;
   apIngressForwarder?: ActivityPubBridgeIngressPort;
+  /**
+   * Remembers what an outside account's like, repost or follow pointed at,
+   * so its later delete (which carries no record) can be carried over.
+   */
+  atSubjectIndex?: AtSubjectIndex;
   /**
    * Optional canonical.v1 notification consumer.
    * When provided, `start()` also starts this consumer and `stop()` also
@@ -295,21 +301,40 @@ export class ProtocolBridgeRuntime {
       return;
     }
 
+    const uri = `at://${ingress.did}/${ingress.commit.collection}/${ingress.commit.rkey}`;
+    const subjectIndex = this.options.atSubjectIndex;
+    let subject: AtSubject | null = null;
+    if (subjectIndex) {
+      if (ingress.commit.operation === "delete") {
+        subject = await subjectIndex.recall(uri);
+      } else {
+        subject = subjectFromRecord(ingress.commit.collection, ingress.commit.record);
+        if (subject) {
+          await subjectIndex.remember(uri, ingress.commit.collection, subject);
+        }
+      }
+    }
+
     await this.options.atToApWorker.process(
       {
         repoDid: ingress.did,
-        uri: `at://${ingress.did}/${ingress.commit.collection}/${ingress.commit.rkey}`,
+        uri,
         cid: ingress.commit.cid ?? undefined,
         rkey: ingress.commit.rkey,
         collection: ingress.commit.collection,
         canonicalRefId: ingress.commit.canonicalRefId,
         operation: ingress.commit.operation,
+        ...(ingress.commit.operation === "delete" && subject ? subject : {}),
         ...(ingress.commit.record && typeof ingress.commit.record === "object"
           ? { record: ingress.commit.record }
           : {}),
       },
       this.options.translationContext,
     );
+
+    if (subjectIndex && subject && ingress.commit.operation === "delete") {
+      await subjectIndex.forget(uri);
+    }
   }
 
   public async handleApIngressEvent(event: unknown): Promise<void> {

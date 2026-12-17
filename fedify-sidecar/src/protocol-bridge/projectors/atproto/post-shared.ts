@@ -406,3 +406,70 @@ function normalizeAltText(value: string | null | undefined): string {
   const normalized = (value ?? "").trim();
   return normalized.length > 1000 ? `${normalized.slice(0, 999)}…` : normalized;
 }
+
+// ---------------------------------------------------------------------------
+// app.bsky.feed.post#replyRef
+// ---------------------------------------------------------------------------
+
+interface ReplyTargetRef {
+  canonicalObjectId: string;
+  atUri?: string | null;
+  cid?: string | null;
+  activityPubObjectId?: string | null;
+  canonicalUrl?: string | null;
+}
+
+export type AtReplyRefResult =
+  | { kind: "none" }
+  | { kind: "ref"; ref: { root: { uri: string; cid: string }; parent: { uri: string; cid: string } } }
+  | { kind: "unresolved"; reason: string };
+
+/**
+ * Builds the ATProto reply reference for a post.
+ *
+ * `parent` is the post being answered; `root` is the first post of the
+ * thread. Bluesky files a reply under `root` when it builds a thread, so a
+ * reply to a reply must name the real root, not its parent.
+ *
+ * A reply whose parent has no ATProto copy cannot be placed in any ATProto
+ * thread. It returns `unresolved` so the caller sends nothing to ATProto,
+ * rather than publishing what would read there as a new top-level post.
+ */
+export function buildAtReplyRef(
+  intent: { inReplyTo?: ReplyTargetRef | null; replyRoot?: ReplyTargetRef | null },
+  warnings: CanonicalPostCreateIntent["warnings"],
+): AtReplyRefResult {
+  const parent = intent.inReplyTo;
+  if (!parent) {
+    return { kind: "none" };
+  }
+  if (!parent.atUri || !parent.cid) {
+    return {
+      kind: "unresolved",
+      reason: "The post being replied to has no ATProto copy with a URI and CID, so the reply cannot join its thread there.",
+    };
+  }
+
+  const parentRef = { uri: parent.atUri, cid: parent.cid };
+  const root = intent.replyRoot;
+  if (!root || sameReplyTarget(root, parent)) {
+    return { kind: "ref", ref: { root: parentRef, parent: parentRef } };
+  }
+  if (root.atUri && root.cid) {
+    return { kind: "ref", ref: { root: { uri: root.atUri, cid: root.cid }, parent: parentRef } };
+  }
+
+  warnings.push({
+    code: "AT_REPLY_ROOT_UNRESOLVED",
+    message: "The thread's first post has no ATProto copy; the reply names its parent as the thread root.",
+    lossiness: "minor",
+  });
+  return { kind: "ref", ref: { root: parentRef, parent: parentRef } };
+}
+
+function sameReplyTarget(a: ReplyTargetRef, b: ReplyTargetRef): boolean {
+  if (a.atUri && b.atUri) return a.atUri === b.atUri;
+  const aId = a.activityPubObjectId ?? a.canonicalObjectId;
+  const bId = b.activityPubObjectId ?? b.canonicalObjectId;
+  return aId === bId;
+}

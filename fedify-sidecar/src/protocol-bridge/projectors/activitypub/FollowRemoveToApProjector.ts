@@ -3,7 +3,7 @@ import { canonicalActorIdentityKey } from "../../canonical/CanonicalActorRef.js"
 import { maxLossiness } from "../../canonical/CanonicalWarnings.js";
 import type { ActivityPubProjectionCommand, ProjectionContext, ProjectionResult } from "../../ports/ProtocolBridgePorts.js";
 import type { CanonicalProjector } from "../../registry/ProjectorRegistry.js";
-import { buildSocialActivityId, buildSocialApMetadata, followTargetKey, socialTargetTopic, toApIri } from "./social-shared.js";
+import { buildSocialActivityId, buildSocialApMetadata, followActivityKey, followTargetKey, socialTargetTopic, toApIri } from "./social-shared.js";
 
 export class FollowRemoveToApProjector implements CanonicalProjector<ActivityPubProjectionCommand> {
   public supports(intent: CanonicalIntent): boolean {
@@ -45,7 +45,7 @@ export class FollowRemoveToApProjector implements CanonicalProjector<ActivityPub
       };
     }
 
-    const followId = buildSocialActivityId(actor.activityPubActorUri, "Follow", followTargetKey(intent));
+    const followId = buildSocialActivityId(actor.activityPubActorUri, "Follow", followActivityKey(intent));
     const activity: Record<string, unknown> = {
       "@context": "https://www.w3.org/ns/activitystreams",
       id: `${followId}#undo`,

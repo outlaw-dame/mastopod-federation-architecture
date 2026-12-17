@@ -23,6 +23,7 @@ import {
   normalizeAtText,
   selectPreferredAtMediaAttachments,
   toAttachmentMediaHints,
+  buildAtReplyRef,
 } from "./post-shared.js";
 import { withBridgedPostRefs } from "../../runtime/BridgedTargetResolver.js";
 
@@ -48,7 +49,11 @@ export class PostCreateToAtProjector implements CanonicalProjector<AtProjectionC
 
     const warnings = [...intent.warnings];
     const commands: AtProjectionCommand[] = [];
-    const replyRef = buildReplyRef(intent, warnings);
+    const reply = buildAtReplyRef(intent, warnings);
+    if (reply.kind === "unresolved") {
+      return { kind: "unsupported", reason: reply.reason };
+    }
+    const replyRef = reply.kind === "ref" ? reply.ref : undefined;
     const baseMetadata = buildPostMetadata(intent);
     const articleRkey = intent.content.kind === "article"
       ? deriveProjectedPostRkey(intent, "article")
@@ -289,33 +294,3 @@ async function resolveQuotedRecordRef(
   };
 }
 
-function buildReplyRef(
-  intent: CanonicalPostCreateIntent,
-  warnings: CanonicalPostCreateIntent["warnings"],
-): Record<string, unknown> | undefined {
-  const parentUri = intent.inReplyTo?.atUri;
-  const parentCid = intent.inReplyTo?.cid;
-
-  if (!parentUri) {
-    return undefined;
-  }
-  if (!parentCid) {
-    warnings.push({
-      code: "AT_REPLY_REFERENCE_SKIPPED",
-      message: "AT reply projection requires both a parent URI and CID; the reply reference was omitted.",
-      lossiness: "minor",
-    });
-    return undefined;
-  }
-
-  return {
-    root: {
-      uri: parentUri,
-      cid: parentCid,
-    },
-    parent: {
-      uri: parentUri,
-      cid: parentCid,
-    },
-  };
-}
