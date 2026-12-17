@@ -79,6 +79,7 @@ npm exec -- vitest run \
   src/protocol-bridge/tests/OpenGraphSecurity.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeQuoteSafeBrowsingFlow.test.ts \
   src/safety/linkSafety.test.ts \
+  src/safety/linkSafetyEvaluation.test.ts \
   src/safety/LinkSafetyRoutes.test.ts \
   src/protocol-bridge/tests/OpenGraphAuthorAttribution.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeNoteLinkPreview.test.ts \
