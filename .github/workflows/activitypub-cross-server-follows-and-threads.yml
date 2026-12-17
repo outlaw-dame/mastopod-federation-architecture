@@ -49,9 +49,9 @@ jobs:
           # - name: master
           #   sha: b132d1a69f6e11eecf267b726150c5e07676c802
           - name: pr662
-            sha: e60fb622a9a3e32bcc0e810990f5fb5c0e4fa810
+            sha: b8ecd6d5c48af3030fd44675f8eb5382bc85d9ec
           - name: pr664
-            sha: 9e6dc830e76422cfa955669197177b410f479ad4
+            sha: 2dd7172dabcb33292a64ad1ff07e468bdb010fe3
         remote:
             - target: mastodon
               target_host: mastodon
