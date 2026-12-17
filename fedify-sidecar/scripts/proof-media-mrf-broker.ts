@@ -135,6 +135,33 @@ try {
     }, aborted.signal), { name: "AbortError" });
     assert.equal(await restarted.cursor(authority), 27);
 
+    // Hold a disposable async iterator across cancellation. Admission is
+    // retained until actual work settles, not merely until signal abort.
+    const paused = new AbortController();
+    let entered!: () => void, release!: () => void;
+    const ready = new Promise<void>(resolve => { entered = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const heldReceive = journal.receive(authority, async function* (cursor) {
+      assert.equal(cursor, 27);
+      entered();
+      await held;
+      yield encodeVerifiedLabelFrame(28, label, authority);
+    }, paused.signal);
+    // Attach rejection observation immediately; the proof releases the
+    // iterator in finally even if a control fails.
+    const observed = heldReceive.then(() => null, error => error);
+    try {
+      await ready;
+      const unexpected = async function* () { throw Error("unexpected transport admission"); };
+      await assert.rejects(journal.receive(authority, unexpected, signal), /capacity/);
+      paused.abort();
+      await assert.rejects(journal.receive(authority, unexpected, signal), /capacity/);
+    } finally { release(); }
+    assert.equal((await observed)?.name, "AbortError");
+    assert.equal(await restarted.cursor(authority), 27);
+    assert.equal(await journal.receive(authority, async function* (cursor) { assert.equal(cursor, 27); }, signal), 27);
+    console.log("EXTERNAL_LABEL_RECEIVE_CAPACITY_OK heldThroughAbort=true cursorUnchanged=true recovered=true");
+
     const fence = await restarted.cursor(authority);
     const page1 = await restarted.readPage(authority, 0, fence, 2);
     assert.deepEqual(page1.map(row => row.seq), [7, 19]);
