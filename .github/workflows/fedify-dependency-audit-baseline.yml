@@ -6,6 +6,9 @@ on:
       - '.github/workflows/fedify-dependency-audit-baseline.yml'
       - 'fedify-sidecar/package.json'
       - 'fedify-sidecar/package-lock.json'
+      - 'fedify-sidecar/scripts/dependencyAuditEvidence.mjs'
+      - 'fedify-sidecar/scripts/checkDependencyAudit.mjs'
+      - 'fedify-sidecar/scripts/dependencyAuditEvidence.test.mjs'
   workflow_dispatch:
 permissions:
   contents: read
@@ -23,6 +26,8 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22
+      - name: Validate audit evidence tools
+        run: node --test scripts/dependencyAuditEvidence.test.mjs
       - name: Inventory exact locked dependency findings
         run: |
           set -euo pipefail
@@ -33,19 +38,18 @@ jobs:
             rc=0
             npm audit --package-lock-only --json "${opts[@]}" > "$RUNNER_TEMP/fedify-audit-$scope.json" || rc=$?
             if [ "$rc" -gt 1 ]; then exit "$rc"; fi
-            node - "$RUNNER_TEMP/fedify-audit-$scope.json" "$scope" <<'NODE'
-          const fs = require('node:fs');
-          const [file, scope] = process.argv.slice(2);
-          const audit = JSON.parse(fs.readFileSync(file, 'utf8'));
-          if (audit.error || !audit.metadata?.vulnerabilities || !audit.vulnerabilities) throw Error('Invalid npm audit evidence');
-          const findings = Object.entries(audit.vulnerabilities).map(([name, v]) => ({
-            name, severity: v.severity, direct: v.isDirect, fixAvailable: v.fixAvailable
-          }));
-          console.log('FEDIFY_AUDIT=' + JSON.stringify({scope, counts: audit.metadata.vulnerabilities, findings}));
-          NODE
           done
           git diff --exit-code -- package.json package-lock.json
+      - name: Validate both reports and qualify dependency-update PRs
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          mode=inventory
+          if [ "$EVENT_NAME" = pull_request ]; then mode=require-zero-critical; fi
+          node scripts/checkDependencyAudit.mjs "$RUNNER_TEMP/fedify-audit-full.json" "$RUNNER_TEMP/fedify-audit-production.json" "$mode"
       - name: Retain audit evidence
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: fedify-audit-${{ github.run_id }}-${{ github.run_attempt }}
