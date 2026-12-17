@@ -15,6 +15,7 @@ const MAX_PAGE = 250;
 const MAX_BYTES = 256 * 1024;
 const DEADLINE_MS = 12_000;
 const MAX_ACTIVE = 4;
+const MAX_SOURCE_WORKERS = 2;
 type Transport = typeof securePublicHttpsRequest;
 export type PublicLabelSubject = { authorDid: string; record?: { uri: string; cid: string } };
 
@@ -133,12 +134,29 @@ export class ExternalLabelSnapshotReader {
     const work = async (): Promise<SubjectLabelResult> => {
       if (await this.deps.confirmPublic(target, signal) !== true) return unavailable;
       signal.throwIfAborted();
-      const settled = await Promise.allSettled(selected.map(async did => {
-        try { return await this.readSource(target, did, signal); }
-        catch (error) { controller.abort(); throw error; }
-      }));
-      if (settled.some(result => result.status === "rejected")) return unavailable;
-      const snapshots = settled.flatMap(result => result.status === "fulfilled" ? [result.value] : []);
+      // Bound per-read source fanout. Default two selected sources remain
+      // parallel; an expanded source set cannot create an unbounded burst
+      // across concurrently admitted reads. All workers share the existing
+      // deadline and keep the read slot until they actually settle.
+      const bySource = new Map<string, SubjectLabelSnapshot>();
+      let nextSource = 0;
+      const worker = async () => {
+        try {
+          for (;;) {
+            signal.throwIfAborted();
+            const did = selected[nextSource++];
+            if (did === undefined) return;
+            bySource.set(did, await this.readSource(target, did, signal));
+          }
+        } catch (error) { controller.abort(); throw error; }
+      };
+      const settled = await Promise.allSettled(Array.from({ length: Math.min(MAX_SOURCE_WORKERS, selected.length) }, worker));
+      if (settled.some(result => result.status === "rejected") || bySource.size !== selected.length) return unavailable;
+      const snapshots = selected.map(did => {
+        const snapshot = bySource.get(did);
+        if (!snapshot) throw Error("Missing selected label source");
+        return snapshot;
+      });
       signal.throwIfAborted();
       if (await this.deps.confirmPublic(target, signal) !== true) return unavailable;
       signal.throwIfAborted();
