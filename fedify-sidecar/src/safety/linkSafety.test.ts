@@ -425,8 +425,8 @@ describe("operator-attested snapshot publication", () => {
     const input = join(dir, "input.txt"), output = join(dir, "output.json");
     const manifest = join(dir, "manifest.json"), keyFile = join(dir, "public.pem");
     const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-    const run = () => promisify(execFile)(process.execPath,
-      ["--import", "tsx", "scripts/build-local-phishing-snapshot.ts", input, output, "--attested", manifest, keyFile],
+    const run = (mode = "--attested") => promisify(execFile)(process.execPath,
+      ["--import", "tsx", "scripts/build-local-phishing-snapshot.ts", input, output, mode, manifest, keyFile],
       { timeout: 10_000 });
     const now = Date.now(), publication = new Date(now - 1000).toISOString();
     const source = "Phishing.Database";
@@ -441,11 +441,23 @@ describe("operator-attested snapshot publication", () => {
       await writeFile(keyFile, publicKey.export({type: "spki", format: "pem"}));
       const original = "https://listed.fixture.invalid/\n";
       await attest(original, publication);
-      await run();
+      const published=JSON.parse((await run()).stdout);
       const before = await readFile(output, "utf8");
+      expect(published.snapshotSha256).toBe(createHash("sha256").update(before).digest("hex"));
+      expect(published.attestationSha256).toBe(createHash("sha256").update(await readFile(manifest)).digest("hex"));
+      expect(published.operatorKeySha256).toBe(createHash("sha256").update(publicKey.export({type:"spki",format:"der"})).digest("hex"));
+      const verified=JSON.parse((await run("--verify-attested")).stdout);
+      expect(verified).toMatchObject({snapshotSha256:published.snapshotSha256,sourceSha256:published.sourceSha256,
+        attestationSha256:published.attestationSha256,operatorKeySha256:published.operatorKeySha256,verificationOnly:true,unchanged:true});
+      expect(await readFile(output, "utf8")).toBe(before);
+      await expect(readFile(output+".publish.lock")).rejects.toMatchObject({code:"ENOENT"});
+      await writeFile(output, JSON.stringify({...JSON.parse(before),hashes:[localPhishingUrlHash("https://different.fixture.invalid/")]}));
+      await expect(run("--verify-attested")).rejects.toThrow();
+      await writeFile(output,before);
       await run(); // Idempotent same publication.
       expect(await readFile(output, "utf8")).toBe(before);
       await attest("https://different.fixture.invalid/\n", publication);
+      await expect(run("--verify-attested")).rejects.toThrow();
       await expect(run()).rejects.toThrow();
       await attest(original, new Date(now - 2000).toISOString());
       await expect(run()).rejects.toThrow();
