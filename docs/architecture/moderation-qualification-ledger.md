@@ -73,6 +73,22 @@ security certification, or an actual independent corpus result.
 
 Full acceptance counts remain A 10/10, B 8/11, C 5/6, D 5/10. Core 23/27 (85.2%); expanded 28/37 (75.7%). The implementation changes above strengthen existing milestones without completing independent corpus, hosted activation or provider replacement gates.
 
+## 2026-12-16 — corrective CI qualification and cross-track adoption
+
+| Area | Exact evidence | Acceptance and remaining gate |
+| --- | --- | --- |
+| A — CI fixture correction | PR #449 head `f88de058dd7cd9b6e54e320bee3331f06fba3e39`, merged `bcff8ac5d807f5dca2ad2cd1e34149237a938e14`, run 49952282238 | Both real AP relay and AT relay jobs passed; exact-head Codex no findings. CI listener isolation and certificate startup verification corrected the reproduced infrastructure failure. No application egress policy, TLS verification or production configuration change. |
+| A — exact dependency lock adoption | PR #445 refreshed head `9d33925f9f7863d58003a14bdb524ddfceec434f`, merged `485963045d34379457c5d753c3ed6c8fa588dbea`; audit run 49952563707, Tier 2/3 run 49952563751 | All 16 exact-head PR workflows passed, including both relay jobs and all three AT phases. Exact-head Codex no findings. Verified integrated blob `149ab5ea84bd34900c74ff3d70754c12e410b2ca` matches the qualified candidate. Fresh audit full 45 (zero critical, 23 high), production 28 (zero critical, 20 high, eight moderate), versus prior full 50 and production 29. Source adoption, not deployment or an unconditional security certification; post-merge checks tracked separately. |
+| B — bounded resumable audit | PR #453 head `83b489d833836cd73d8f4c10164fabcf9e9c3b12`, merged `07d95e78c6d74aa5f64dc2458f48b2a2f5ec02bf`; broker run 49954555285 | Four workflows passed; Codex no findings. Real broker marker `EXTERNAL_LABEL_AUDIT_CHUNK_OK` confirms partial/resume, unchanged durable checkpoint, max four pages and aborted audit refusal. Deliberately corrupted synthetic reference still refused; AOF restart reference audit confirmed 128. The caller retains the resume cursor; no new stored checkpoint, complete-history inference or deployment. |
+| C — visual evidence provenance | PR #451 head `71f50aee8b326c81143ee65929c366c842271812`, merged `c096043880d219be5e444d7f60b1ba0dfb683948`; run 49953891322 | Nine local synthetic tests; hosted 144 fast-check tests, three broker variants and final image all passed. Codex no findings. Require one consistent image/clip model identity, revision and sampling envelope; report availability separately per truth class. No classifier threshold or runtime change, independent real-corpus measure remains outstanding. |
+| D — paired local snapshot qualification | PR #452 head `4aefb5af16af4ba90484a3215a3e285afeab9324`, merged `79de32eb3f4d8b5491aaaa2d1169902aadc12f74`; fast-check run 49954326823 | All three workflows passed; exact-head Codex no findings. Actual hosted five evaluator tests and 1530 primary fast-check tests passed. Local transpiled synthetic control passed (local Vitest worker SIGBUS; hosted Vitest succeeded). Aggregate-only comparison of two valid local generations with a strictly newer candidate at the same frozen time; no URL visits, individual sample outputs, upstream freshness authentication or provider activation. |
+
+No new full milestone numerator is justified: A 10/10, B 8/11, C 5/6,
+D 5/10; core 23/27 (85.2%), expanded 28/37 (75.7%). Independent
+corpora, hosted subscription and provider replacement remain gated.
+Source adoption and hosted deployment are distinct. Do not conflate
+a green delivery workflow with deployment when the staging secret is absent.
+
 ## Boundaries
 
 Retain the existing MRF policy authority, media workers, labeler-specific
