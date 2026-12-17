@@ -12,7 +12,7 @@ export const MAX_VIDEO_CORPUS_BYTES=32*1024*1024;
  */
 export async function withPrivateMp4Copy<T>(bytes:Buffer,review:(path:string)=>Promise<T>):Promise<T>{
   if(bytes.length<16||bytes.length>MAX_VIDEO_CORPUS_BYTES||
-      bytes.toString('ascii',4,8)!=='ftyp'||bytes.readUInt32BE(0)<16||bytes.readUInt32BE(0)>bytes.length)
+      !bytes.subarray(4,8).equals(Buffer.from('ftyp'))||bytes.readUInt32BE(0)<16||bytes.readUInt32BE(0)>bytes.length)
     throw Error('Unsupported bounded MP4 corpus input');
   const dir=await mkdtemp(join(tmpdir(),'papel-visual-corpus-'));
   try{
