@@ -122,6 +122,52 @@ describe("current external native label snapshots", () => {
       vi.useRealTimers();
     }
   });
+  it("bounds source fanout and preserves exact selected-source order", async () => {
+    const sources = ["a","b","c","d","e"].map(letter => "did:plc:" + letter.repeat(24));
+    const authorities = new Map(sources.map(did => [did, fixture(did).authority]));
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let active = 0, peak = 0;
+    const resolve = vi.fn(async (did: string) => authorities.get(did)!);
+    const request = vi.fn(async () => {
+      active++;
+      peak = Math.max(peak, active);
+      try { await gate; return response({labels:[]}); } finally { active--; }
+    });
+    const reader = new ExternalLabelSnapshotReader({ resolve, request, confirmPublic: async () => true, now: () => NOW });
+    const pending = reader.read(subject, sources);
+    try {
+      await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+      expect(peak).toBe(2);
+    } finally { release(); }
+    expect(await pending).toEqual({status:"verified", sources, labels:[]});
+    expect(request).toHaveBeenCalledTimes(5);
+    expect(resolve).toHaveBeenCalledTimes(10);
+    expect(peak).toBe(2);
+  });
+  it("does not start remaining source work after a sibling fails", async () => {
+    const sources = ["a","b","c","d"].map(letter => "did:plc:" + letter.repeat(24));
+    const authorities = new Map(sources.map(did => [did, fixture(did).authority]));
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const resolve = vi.fn(async (did: string) => authorities.get(did)!);
+    const request = vi.fn(async (url: string | URL, _options: unknown, signal?: AbortSignal) => {
+      const did = new URL(url).searchParams.get("sources");
+      await gate;
+      if (did === sources[0]) return response({labels:[],cursor:"incomplete"});
+      if (!signal) throw Error("Missing fixture cancellation signal");
+      if (!signal.aborted) await new Promise<void>(finish => signal.addEventListener("abort", () => finish(), { once:true }));
+      return response({labels:[]});
+    });
+    const reader = new ExternalLabelSnapshotReader({ resolve, request, confirmPublic: async () => true, now: () => NOW });
+    const pending = reader.read(subject, sources);
+    try { await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2)); }
+    finally { release(); }
+    expect(await pending).toEqual({status:"unavailable"});
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(resolve.mock.calls.map(([did])=>did)).not.toContain(sources[2]);
+    expect(resolve.mock.calls.map(([did])=>did)).not.toContain(sources[3]);
+  });
   it("rejects incomplete, unsigned, unrelated or altered pages instead of returning a clean result", async () => {
     const a = fixture();
     const label = wire(await a.emitter.emit({ uri: URI, cid: CID, val: "spam" }));
