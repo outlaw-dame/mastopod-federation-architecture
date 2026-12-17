@@ -44,7 +44,10 @@ jobs:
           }
           audit before full
           audit before production
-          npm update fast-uri vite --package-lock-only --ignore-scripts --no-force --no-fund --audit=false
+          # Resolve individually: npm Arborist's combined update failed before a candidate existed.
+          npm update fast-uri --package-lock-only --ignore-scripts --no-force --no-fund --audit=false
+          npm update vite --package-lock-only --ignore-scripts --no-force --no-fund --audit=false
+          cp package-lock.json "$RUNNER_TEMP/uri-unqualified-proposed-lock.json"
           git diff --exit-code -- package.json
           audit after full
           audit after production
@@ -134,6 +137,7 @@ jobs:
             ${{ runner.temp }}/uri-after-full.json
             ${{ runner.temp }}/uri-before-production.json
             ${{ runner.temp }}/uri-after-production.json
+            ${{ runner.temp }}/uri-unqualified-proposed-lock.json
           if-no-files-found: warn
           retention-days: 14
       - name: Retain qualified candidate and audit evidence
