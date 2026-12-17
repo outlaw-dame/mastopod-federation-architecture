@@ -39,9 +39,9 @@ jobs:
           - name: master
             sha: b132d1a69f6e11eecf267b726150c5e07676c802
           - name: pr662
-            sha: 9f8b996d8e5d828f0d4201f6ae47ba8ee961c682
+            sha: e60fb622a9a3e32bcc0e810990f5fb5c0e4fa810
           - name: pr664
-            sha: 52b6c7b2c67ad623bf9e66b4f072655ad59e08f4
+            sha: 9e6dc830e76422cfa955669197177b410f479ad4
     env:
       ACTIVITYPODS_SHA: ${{ matrix.pods.sha }}
       COMPOSE_FILE: fedify-sidecar/interop/ap/docker-compose.ap-interop.yml
