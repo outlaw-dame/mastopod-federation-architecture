@@ -95,10 +95,12 @@ async function readPage(response: Dispatcher.ResponseData, signal: AbortSignal):
 }
 
 function validSubject(subject: PublicLabelSubject): boolean {
-  if (!subject || !isValidDid(subject.authorDid)) return false;
-  if (!subject.record) return true;
+  if (!subject || typeof subject !== "object" || typeof subject.authorDid !== "string" ||
+      !isValidDid(subject.authorDid)) return false;
+  if (subject.record === undefined) return true;
+  if (!subject.record || typeof subject.record !== "object" || Array.isArray(subject.record)) return false;
   const { uri, cid } = subject.record;
-  if (!(isNativeAtPostUri(uri) || isNativeAtDocumentUri(uri)) ||
+  if (typeof uri !== "string" || !(isNativeAtPostUri(uri) || isNativeAtDocumentUri(uri)) ||
       !uri.startsWith(`at://${subject.authorDid}/`) || typeof cid !== "string" || cid.length > 256) return false;
   try { CID.parse(cid); return true; } catch { return false; }
 }
@@ -116,6 +118,7 @@ export class ExternalLabelSnapshotReader {
   async read(subject: PublicLabelSubject, sources: readonly string[]): Promise<SubjectLabelResult> {
     const unavailable = { status: "unavailable" } as const;
     if (!validSubject(subject) || !Array.isArray(sources) || sources.length > MAX_SOURCES ||
+        sources.some(did => typeof did !== "string") ||
         new Set(sources).size !== sources.length || this.active >= MAX_ACTIVE) return unavailable;
     try { for (const did of sources) labelerDidDocumentUrl(did); } catch { return unavailable; }
     // Copy identifiers before asynchronous checks; callers cannot mutate scope.
@@ -172,8 +175,9 @@ export class ExternalLabelSnapshotReader {
     const observedAt = (this.deps.now ?? Date.now)();
     const current = await resolve(did);
     signal.throwIfAborted();
-    if (current.did !== authority.did || current.endpoint !== authority.endpoint ||
-        current.publicKeyMultibase !== authority.publicKeyMultibase || !current.key.equals(authority.key))
+    if (current.did !== authority.did || current.keyId !== authority.keyId ||
+        current.endpoint !== authority.endpoint || current.publicKeyMultibase !== authority.publicKeyMultibase ||
+        !current.key.equals(authority.key))
       throw Error("Labeler authority changed during read");
     return { authority, observedAt, complete: true, labels };
   }
