@@ -1128,10 +1128,18 @@ function inferMediaType(type: string | null): string {
   }
 }
 
+/**
+ * The public audience in any of the forms servers send it: the full IRI, or
+ * the compacted "as:Public" and "Public" that JSON-LD compaction can produce.
+ */
+export function isPublicAudience(recipient: string): boolean {
+  return recipient === PUBLIC_AUDIENCE || recipient === "as:Public" || recipient === "Public";
+}
+
 export function deriveAudience(rawTo: unknown, rawCc: unknown) {
   const recipients = [...toRecipientArray(rawTo), ...toRecipientArray(rawCc)];
-  if (recipients.includes(PUBLIC_AUDIENCE)) {
-    const publicInTo = toRecipientArray(rawTo).includes(PUBLIC_AUDIENCE);
+  if (recipients.some(isPublicAudience)) {
+    const publicInTo = toRecipientArray(rawTo).some(isPublicAudience);
     return publicInTo ? "public" as const : "unlisted" as const;
   }
 
@@ -1146,7 +1154,7 @@ export function deriveAudience(rawTo: unknown, rawCc: unknown) {
   return "unknown" as const;
 }
 
-function toRecipientArray(value: unknown): string[] {
+export function toRecipientArray(value: unknown): string[] {
   if (Array.isArray(value)) {
     return value.flatMap((entry) => (typeof entry === "string" ? [entry] : []));
   }
