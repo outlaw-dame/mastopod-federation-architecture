@@ -58,6 +58,7 @@ npm exec -- vitest run \
   src/protocol-bridge/tests/SyncGetBlobRoute.test.ts \
   src/protocol-bridge/tests/CanonicalMediaIdentity.test.ts \
   src/protocol-bridge/tests/BridgeMediaDescriptorDurability.test.ts \
+  src/protocol-bridge/activitypub/translators/DirectMessageTranslator.test.ts \
   src/feed/tests/FeedMediaLinker.test.ts \
   src/feed/tests/NativeAtFeedProjection.test.ts \
   src/feed/tests/MixedFeedNativeReferences.test.ts \

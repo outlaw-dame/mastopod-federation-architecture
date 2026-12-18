@@ -359,11 +359,14 @@ async function buildCanonicalPostEditIntent(
   const objectId = asString(activity.object["id"]) ?? activity.id;
   const objectUrl = extractFirstUrl(activity.object["url"]) ?? objectId;
   const objectContent = asString(activity.object["content"]) ?? "";
-  const objectUpdated =
+  // An edit keeps the post's original publish time as createdAt (ATProto locks a post's
+  // createdAt); the edit's own time is editedAt.
+  const objectPublished = asString(activity.object["published"]);
+  const objectEditedAt =
     asString(activity.object["updated"])
-    ?? asString(activity.object["published"])
     ?? activity.published
     ?? now.toISOString();
+  const objectCreatedAt = objectPublished ?? objectEditedAt;
   const objectSummary = asString(activity.object["summary"]);
   const objectTitle = asString(activity.object["name"]);
   const { plaintext, blocks, warning } = htmlToCanonicalBlocks(objectContent);
@@ -405,7 +408,8 @@ async function buildCanonicalPostEditIntent(
     sourceProtocol: "activitypub",
     sourceEventId: activity.id,
     sourceAccountRef,
-    createdAt: objectUpdated,
+    createdAt: objectCreatedAt,
+    editedAt: objectEditedAt,
     observedAt: now.toISOString(),
     visibility,
     provenance,
@@ -1128,10 +1132,18 @@ function inferMediaType(type: string | null): string {
   }
 }
 
+/**
+ * The public audience in any of the forms servers send it: the full IRI, or
+ * the compacted "as:Public" and "Public" that JSON-LD compaction can produce.
+ */
+export function isPublicAudience(recipient: string): boolean {
+  return recipient === PUBLIC_AUDIENCE || recipient === "as:Public" || recipient === "Public";
+}
+
 export function deriveAudience(rawTo: unknown, rawCc: unknown) {
   const recipients = [...toRecipientArray(rawTo), ...toRecipientArray(rawCc)];
-  if (recipients.includes(PUBLIC_AUDIENCE)) {
-    const publicInTo = toRecipientArray(rawTo).includes(PUBLIC_AUDIENCE);
+  if (recipients.some(isPublicAudience)) {
+    const publicInTo = toRecipientArray(rawTo).some(isPublicAudience);
     return publicInTo ? "public" as const : "unlisted" as const;
   }
 
@@ -1146,7 +1158,7 @@ export function deriveAudience(rawTo: unknown, rawCc: unknown) {
   return "unknown" as const;
 }
 
-function toRecipientArray(value: unknown): string[] {
+export function toRecipientArray(value: unknown): string[] {
   if (Array.isArray(value)) {
     return value.flatMap((entry) => (typeof entry === "string" ? [entry] : []));
   }

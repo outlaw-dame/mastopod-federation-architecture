@@ -14,6 +14,8 @@ import {
   getActorId,
   extractFirstUrl,
   asString,
+  deriveAudience,
+  toRecipientArray,
 } from "./shared.js";
 import { z } from "zod";
 
@@ -57,18 +59,45 @@ export type DirectMessageActivity = z.infer<typeof directMessageActivitySchema>;
 /** Maximum allowed message text length. */
 const MAX_TEXT_LEN = 10_000;
 
-/** Public streams indicator from the ActivityStreams namespace. */
-const PUBLIC_AUDIENCE = "https://www.w3.org/ns/activitystreams#Public";
+/**
+ * The people a `Create(Note)` is addressed to, if and only if it is a direct
+ * message; null for any other audience.
+ *
+ * A direct message is addressed only to individual actors. It is not one when
+ * the public audience appears in `to` or `cc` in any form (public or
+ * unlisted), or when any recipient is a collection such as the sender's
+ * followers or following (followers-only). This follows Mastodon's
+ * visibility rule, which most servers share. The activity's and the
+ * object's addressing are both read, because servers set one, the other or
+ * both, and recipients in `cc` count as well as those in `to`.
+ */
+export function directMessageRecipients(activity: DirectMessageActivity): string[] | null {
+  const object = activity.object as Record<string, unknown> | undefined;
+  const to = [...toRecipientArray(activity.to), ...toRecipientArray(object?.["to"])];
+  const cc = [...toRecipientArray(activity.cc), ...toRecipientArray(object?.["cc"])];
+  if (deriveAudience(to, cc) !== "direct") return null;
 
-function toList(raw: string | string[] | undefined): string[] {
-  if (!raw) return [];
-  return Array.isArray(raw) ? raw : [raw];
+  const actorId = getActorId(activity.actor);
+  const collections = new Set<string>([`${actorId}/followers`, `${actorId}/following`]);
+  if (typeof activity.actor === "object") {
+    for (const key of ["followers", "following"]) {
+      const value = (activity.actor as Record<string, unknown>)[key];
+      if (typeof value === "string") collections.add(value);
+    }
+  }
+
+  const recipients = [...new Set([...to, ...cc])].filter((r) => r !== actorId);
+  if (recipients.some((r) => collections.has(r) || /\/(followers|following)(\/|$|\?|#)/.test(r))) {
+    return null;
+  }
+  return recipients.length > 0 ? recipients : null;
 }
 
 /**
  * Translator for ActivityPub direct messages (1-to-1 and group DMs).
  *
- * Matches `Create(Note)` addressed exclusively to non-public recipients.
+ * Matches `Create(Note)` addressed only to individual actors (see
+ * `directMessageRecipients`).
  * Must be registered before `CreateNoteTranslator` since both match `Create(Note)`.
  *
  * Rich content extracted per-message:
@@ -84,11 +113,7 @@ export class DirectMessageTranslator implements ProtocolTranslator<unknown> {
       const parsed = directMessageActivitySchema.safeParse(input);
       if (!parsed.success) return false;
 
-      const activity = parsed.data;
-      const toList_ = toList(activity.to);
-
-      // Must have at least one recipient, none of them public
-      return toList_.length >= 1 && toList_.every((r) => r !== PUBLIC_AUDIENCE);
+      return directMessageRecipients(parsed.data) !== null;
     } catch {
       return false;
     }
@@ -114,9 +139,8 @@ export async function translateDirectMessageActivity(
   if (!parsed.success) return null;
 
   const activity = parsed.data;
-  const toRecipients = toList(activity.to).filter((r) => r !== PUBLIC_AUDIENCE);
-
-  if (toRecipients.length === 0) return null;
+  const toRecipients = directMessageRecipients(activity);
+  if (!toRecipients) return null;
 
   const now = (ctx.now ?? (() => new Date()))();
   const actorId = getActorId(activity.actor);
@@ -148,8 +172,8 @@ export async function translateDirectMessageActivity(
   const { plaintext, blocks: _blocks } = htmlToCanonicalBlocks(sanitizedContent);
   const text = plaintext.slice(0, MAX_TEXT_LEN);
 
-  const objectId = activity.object?.id ?? activity.id;
-  const messageId = objectId ?? `${actorId}#dm-${Date.now()}`;
+  // The schema requires the activity id, so a message always has a stable id.
+  const messageId = activity.object?.id ?? activity.id;
 
   const attachments = buildAttachments(activity.object?.["attachment"], messageId);
   const customEmojis = collectApCustomEmojis(activity.object?.["tag"], {

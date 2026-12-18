@@ -11,7 +11,7 @@ import type {
   CanonicalQuotePolicy,
   CanonicalReplyPolicy,
 } from "../../canonical/CanonicalIntent.js";
-import type { CanonicalLinkPreview } from "../../canonical/CanonicalContent.js";
+import type { CanonicalFacet, CanonicalLinkPreview } from "../../canonical/CanonicalContent.js";
 import type { CanonicalObjectRef } from "../../canonical/CanonicalObjectRef.js";
 import type { ActivityPubProjectionCommand } from "../../ports/ProtocolBridgePorts.js";
 import { ACTIVITYSTREAMS_CONTEXT, LITEPUB_EMOJI_REACT_CONTEXT, MASTODON_EMOJI_CONTEXT } from "../../../utils/apCustomEmojis.js";
@@ -135,6 +135,72 @@ export function buildApActivityContext(
     ...(options.includeCustomEmojis ? [MASTODON_EMOJI_CONTEXT] : []),
     ...(options.includeEmojiReact ? [LITEPUB_EMOJI_REACT_CONTEXT] : []),
   ];
+}
+
+/**
+ * A Bluesky post's link can live only in its card: the Bluesky app takes a pasted link out of the text once
+ * the card is made. ActivityPub servers such as Mastodon build their own preview from links in the text and
+ * ignore a Link attachment, so the card's link is added to the end of the text when the post doesn't already
+ * carry it. Only for posts that come from ATProto; a post written here keeps its text as written.
+ */
+/**
+ * Turns Bluesky link facets into anchors in the rendered HTML. Bluesky text
+ * carries links only as facets, and Mastodon makes links clickable and builds
+ * previews only from <a> elements in the content. Each link's text is found
+ * in order, outside existing anchors, so block splitting doesn't matter.
+ */
+export function withFacetLinksInContent(html: string, intent: CanonicalPostIntent): string {
+  if (intent.provenance.originProtocol !== "atproto") return html;
+  if (!("content" in intent)) return html;
+  const plaintext = intent.content.plaintext ?? "";
+  const links = (intent.content.facets ?? [])
+    .filter((facet): facet is Extract<CanonicalFacet, { type: "link" }> => facet.type === "link")
+    .filter((facet) => Number.isInteger(facet.start) && Number.isInteger(facet.end)
+      && facet.start >= 0 && facet.end > facet.start && facet.end <= plaintext.length)
+    .sort((a, b) => a.start - b.start)
+    .map((facet) => ({ href: normalizeHttpUrl(facet.url), label: plaintext.slice(facet.start, facet.end).trim() }))
+    .filter((link): link is { href: string; label: string } => !!link.href && link.label.length > 0);
+  if (links.length === 0) return html;
+
+  const segments = html.match(/<[^>]+>|[^<]+/g) ?? [];
+  let next = 0;
+  let insideAnchor = 0;
+  for (let i = 0; i < segments.length && next < links.length; i += 1) {
+    const segment = segments[i]!;
+    if (segment.startsWith("<")) {
+      if (/^<a[\s>]/i.test(segment)) insideAnchor += 1;
+      else if (/^<\/a\s*>/i.test(segment)) insideAnchor = Math.max(0, insideAnchor - 1);
+      continue;
+    }
+    if (insideAnchor > 0) continue;
+    let rendered = "";
+    let rest = segment;
+    while (next < links.length) {
+      const link = links[next]!;
+      const needle = escapeHtml(link.label);
+      const at = rest.indexOf(needle);
+      if (at < 0) break;
+      rendered += `${rest.slice(0, at)}<a href="${escapeHtml(link.href)}" rel="nofollow noopener noreferrer" target="_blank">${needle}</a>`;
+      rest = rest.slice(at + needle.length);
+      next += 1;
+    }
+    segments[i] = rendered + rest;
+  }
+  return segments.join("");
+}
+
+export function withCardLinkInContent(html: string, intent: CanonicalPostIntent): string {
+  if (intent.provenance.originProtocol !== "atproto") return html;
+  if (!("content" in intent) || intent.content.kind !== "note") return html;
+  const href = normalizeHttpUrl(intent.content.linkPreview?.uri);
+  if (!href) return html;
+  const raw = intent.content.linkPreview?.uri ?? "";
+  const linkedInFacets = (intent.content.facets ?? []).some(
+    (facet) => facet.type === "link" && normalizeHttpUrl((facet as { url?: string }).url) === href,
+  );
+  if (linkedInFacets || html.includes(escapeHtml(href)) || (raw && html.includes(escapeHtml(raw)))) return html;
+  const escaped = escapeHtml(href);
+  return `${html}<p><a href="${escaped}" rel="nofollow noopener noreferrer" target="_blank">${escaped}</a></p>`;
 }
 
 export function buildPostMetadata(intent: CanonicalPostIntent) {

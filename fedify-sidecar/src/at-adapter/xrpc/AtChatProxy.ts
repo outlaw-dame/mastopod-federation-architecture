@@ -1,0 +1,270 @@
+/**
+ * Passes chat.bsky.* XRPC calls on to Bluesky's chat service, the way the
+ * reference PDS does (pipethrough):
+ *
+ *   - the client names the service in the `atproto-proxy` header
+ *     ("did:web:api.bsky.chat#bsky_chat"); with no header, Bluesky's chat
+ *     service is used;
+ *   - the service's DID must be on the allowlist, and its endpoint is read
+ *     from its DID document (did:web only, https only, cached);
+ *   - the call goes out with a 60-second inter-service token for the caller's
+ *     DID, the bare service DID as audience and the method as `lxm`. The Pod
+ *     provider's signer builds and signs that token and refuses any other
+ *     service or method;
+ *   - chat needs full access, as on Bluesky: a password session, or an OAuth
+ *     token with transition:chat.bsky. App passwords are refused (this host
+ *     has no "privileged" app passwords).
+ *
+ * Bluesky keeps chat messages on its own service; nothing is written to the
+ * Pod or the repository here.
+ */
+
+import type { AtSessionContext } from '../auth/AtSessionTypes.js';
+
+export const DEFAULT_CHAT_SERVICE_DID = 'did:web:api.bsky.chat';
+export const DEFAULT_CHAT_SERVICE_ID = 'bsky_chat';
+
+const LXM_RE = /^chat\.bsky\.[a-z][a-zA-Z0-9]{0,62}\.[a-z][a-zA-Z0-9]{0,62}$/;
+const SERVICE_ID_RE = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
+const DID_WEB_RE = /^did:web:([a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?)$/;
+
+/** Request headers passed on, as the reference PDS passes them. */
+const FORWARDED_REQUEST_HEADERS = ['accept-language', 'atproto-accept-labelers'] as const;
+/** Response headers passed back. */
+const FORWARDED_RESPONSE_HEADERS = ['content-type', 'atproto-content-labelers', 'content-language'] as const;
+
+export interface ServiceAuthSigner {
+  (req: { canonicalAccountId: string; did: string; aud: string; lxm: string }): Promise<{ token: string }>;
+}
+
+export interface AtChatProxyOptions {
+  signServiceAuth: ServiceAuthSigner;
+  /** Service DIDs chat calls may go to. Default: Bluesky's chat service. */
+  serviceDids?: readonly string[];
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  /** Largest response passed back (bytes). Default 4 MiB. */
+  maxResponseBytes?: number;
+  /** How long a resolved service endpoint is kept (ms). Default 1 hour. */
+  endpointTtlMs?: number;
+  now?: () => number;
+}
+
+export interface AtChatProxyRequest {
+  method: 'GET' | 'POST';
+  /** The method NSID, e.g. chat.bsky.convo.sendMessage. */
+  nsid: string;
+  /** The raw query string, without '?'. */
+  rawQuery: string;
+  /** JSON body for POST. */
+  body?: unknown;
+  headers: Record<string, string | string[] | undefined>;
+  session: AtSessionContext;
+}
+
+export interface AtChatProxyResponse {
+  status: number;
+  headers: Record<string, string>;
+  body: Buffer | { error: string; message: string };
+}
+
+function xrpcError(status: number, error: string, message: string): AtChatProxyResponse {
+  return { status, headers: { 'content-type': 'application/json' }, body: { error, message } };
+}
+
+function headerValue(value: string | string[] | undefined): string | undefined {
+  if (Array.isArray(value)) return value[0];
+  return value;
+}
+
+/**
+ * Whether this session may use chat. Bluesky treats chat.bsky.* as privileged:
+ * full access or a privileged app password, and for OAuth the
+ * transition:chat.bsky scope.
+ */
+export function sessionMayUseChat(session: AtSessionContext): boolean {
+  if (session.oauthScopes) {
+    return (
+      session.oauthScopes.includes('atproto') &&
+      session.oauthScopes.includes('transition:generic') &&
+      session.oauthScopes.includes('transition:chat.bsky')
+    );
+  }
+  if (session.scope !== 'full') return false;
+  return !(typeof session.credential === 'string' && session.credential.startsWith('app:'));
+}
+
+export function parseProxyHeader(value: string | undefined): { did: string; serviceId: string } | null {
+  if (value === undefined || value === '') {
+    return { did: DEFAULT_CHAT_SERVICE_DID, serviceId: DEFAULT_CHAT_SERVICE_ID };
+  }
+  if (value.includes(' ')) return null;
+  const hash = value.indexOf('#');
+  if (hash <= 0 || hash === value.length - 1 || value.indexOf('#', hash + 1) !== -1) return null;
+  const did = value.slice(0, hash);
+  const serviceId = value.slice(hash + 1);
+  if (!SERVICE_ID_RE.test(serviceId)) return null;
+  return { did, serviceId };
+}
+
+/** The https origin a DID document names for one service, or null. */
+export function serviceEndpointFromDidDoc(doc: unknown, did: string, serviceId: string): string | null {
+  if (!doc || typeof doc !== 'object') return null;
+  const record = doc as { id?: unknown; service?: unknown };
+  if (record.id !== did || !Array.isArray(record.service)) return null;
+  for (const entry of record.service) {
+    if (!entry || typeof entry !== 'object') continue;
+    const { id, serviceEndpoint } = entry as { id?: unknown; serviceEndpoint?: unknown };
+    if (id !== `#${serviceId}` && id !== `${did}#${serviceId}`) continue;
+    if (typeof serviceEndpoint !== 'string') return null;
+    let url: URL;
+    try {
+      url = new URL(serviceEndpoint);
+    } catch {
+      return null;
+    }
+    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return null;
+    if (url.pathname !== '/' && url.pathname !== '') return null;
+    return url.origin;
+  }
+  return null;
+}
+
+async function readBounded(res: Response, limit: number): Promise<Buffer | null> {
+  const declared = Number(res.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > limit) return null;
+  if (!res.body) return Buffer.alloc(0);
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks);
+}
+
+export class AtChatProxy {
+  private readonly signServiceAuth: ServiceAuthSigner;
+  private readonly serviceDids: ReadonlySet<string>;
+  private readonly fetchImpl: typeof fetch;
+  private readonly timeoutMs: number;
+  private readonly maxResponseBytes: number;
+  private readonly endpointTtlMs: number;
+  private readonly now: () => number;
+  private readonly endpoints = new Map<string, { origin: string; expiresAt: number }>();
+  private readonly pending = new Map<string, Promise<string | null>>();
+
+  constructor(opts: AtChatProxyOptions) {
+    this.signServiceAuth = opts.signServiceAuth;
+    this.serviceDids = new Set(opts.serviceDids?.length ? opts.serviceDids : [DEFAULT_CHAT_SERVICE_DID]);
+    this.fetchImpl = opts.fetchImpl ?? fetch;
+    this.timeoutMs = opts.timeoutMs ?? 10_000;
+    this.maxResponseBytes = opts.maxResponseBytes ?? 4 * 1024 * 1024;
+    this.endpointTtlMs = opts.endpointTtlMs ?? 60 * 60 * 1000;
+    this.now = opts.now ?? Date.now;
+  }
+
+  async handle(req: AtChatProxyRequest): Promise<AtChatProxyResponse> {
+    if (!LXM_RE.test(req.nsid)) {
+      return xrpcError(400, 'InvalidRequest', 'Not a chat.bsky method');
+    }
+    if (!sessionMayUseChat(req.session)) {
+      return xrpcError(403, 'InvalidToken', 'Chat needs full access: sign in with your password or grant chat access');
+    }
+    const target = parseProxyHeader(headerValue(req.headers['atproto-proxy']));
+    if (!target) return xrpcError(400, 'InvalidRequest', 'Invalid atproto-proxy header');
+    if (!this.serviceDids.has(target.did)) {
+      return xrpcError(400, 'InvalidRequest', 'This server passes chat calls only to its allowed chat services');
+    }
+
+    const origin = await this.resolveEndpoint(target.did, target.serviceId);
+    if (!origin) return xrpcError(502, 'UpstreamFailure', 'Could not resolve the chat service');
+
+    let token: string;
+    try {
+      ({ token } = await this.signServiceAuth({
+        canonicalAccountId: req.session.canonicalAccountId,
+        did: req.session.did,
+        aud: target.did,
+        lxm: req.nsid,
+      }));
+    } catch {
+      return xrpcError(500, 'InternalServerError', 'Could not sign the chat service token');
+    }
+
+    const headers: Record<string, string> = { authorization: `Bearer ${token}`, accept: 'application/json' };
+    for (const name of FORWARDED_REQUEST_HEADERS) {
+      const value = headerValue(req.headers[name]);
+      if (value) headers[name] = value;
+    }
+    let body: string | undefined;
+    if (req.method === 'POST') {
+      body = JSON.stringify(req.body ?? {});
+      headers['content-type'] = 'application/json';
+    }
+
+    const url = `${origin}/xrpc/${req.nsid}${req.rawQuery ? `?${req.rawQuery}` : ''}`;
+    let res: Response;
+    try {
+      res = await this.fetchImpl(url, {
+        method: req.method,
+        headers,
+        body,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch {
+      return xrpcError(502, 'UpstreamFailure', 'The chat service did not answer');
+    }
+    if (res.status >= 300 && res.status < 400) {
+      return xrpcError(502, 'UpstreamFailure', 'The chat service answered with a redirect');
+    }
+    const payload = await readBounded(res, this.maxResponseBytes).catch(() => null);
+    if (payload === null) return xrpcError(502, 'UpstreamFailure', 'The chat service answer was too large or cut off');
+
+    const outHeaders: Record<string, string> = {};
+    for (const name of FORWARDED_RESPONSE_HEADERS) {
+      const value = res.headers.get(name);
+      if (value) outHeaders[name] = value;
+    }
+    return { status: res.status, headers: outHeaders, body: payload };
+  }
+
+  private async resolveEndpoint(did: string, serviceId: string): Promise<string | null> {
+    const key = `${did}#${serviceId}`;
+    const cached = this.endpoints.get(key);
+    if (cached && cached.expiresAt > this.now()) return cached.origin;
+    const inflight = this.pending.get(key);
+    if (inflight) return inflight;
+    const lookup = this.fetchDidWebEndpoint(did, serviceId).finally(() => this.pending.delete(key));
+    this.pending.set(key, lookup);
+    const origin = await lookup;
+    if (origin) this.endpoints.set(key, { origin, expiresAt: this.now() + this.endpointTtlMs });
+    return origin;
+  }
+
+  private async fetchDidWebEndpoint(did: string, serviceId: string): Promise<string | null> {
+    const match = DID_WEB_RE.exec(did);
+    if (!match) return null; // only did:web chat services are resolved here
+    try {
+      const res = await this.fetchImpl(`https://${match[1]}/.well-known/did.json`, {
+        headers: { accept: 'application/json' },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+      if (res.status !== 200) return null;
+      const raw = await readBounded(res, 64 * 1024);
+      if (!raw) return null;
+      return serviceEndpointFromDidDoc(JSON.parse(raw.toString('utf8')), did, serviceId);
+    } catch {
+      return null;
+    }
+  }
+}

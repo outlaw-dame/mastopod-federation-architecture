@@ -31,6 +31,12 @@ export interface BridgedCopyOptions {
   locator?: BridgedOriginLocator;
   /** Told when a copy arrived before its original, so the original can be pulled from its own server. */
   onStandIn?: (claim: BridgedCopyClaim, originalDocId: string) => void;
+  /**
+   * Told when a known ATProto copy of an indexed original comes back with a new CID (the
+   * original was edited and the bridge passed the edit on), so the edited original can be
+   * pulled from its own server rather than taking the copy's word for it.
+   */
+  onCopyEdited?: (claim: BridgedCopyClaim, originalDocId: string) => void;
   /** Shared with the protocol bridge, which sends our users' interactions to the copy. */
   copyStore?: BridgedCopyStore;
 }
@@ -440,6 +446,16 @@ export class PublicContentIndexWriter {
 
     if (existing && !existing.bridge?.standIn) {
       // The original is indexed: remember the copy and add what it collected to the counts.
+      const previousCopy = existing.bridge?.copies?.find((entry) => entry.uri === copy.uri);
+      if (
+        copy.protocol === 'at'
+        && event.upsertKind === 'full'
+        && previousCopy?.cid
+        && copy.cid
+        && previousCopy.cid !== copy.cid
+      ) {
+        this.bridged.onCopyEdited?.(claim, originalDocId);
+      }
       const origin = originCountsOf(existing);
       const bridge = { ...existing.bridge, copies: addCopy(existing.bridge?.copies, copy), originEngagement: origin };
       const engagement = withCopyCounts(origin, bridge);

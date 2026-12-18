@@ -783,5 +783,8 @@ function createBridgedCopyTracing(
     onStandIn: (claim: Parameters<BridgedOriginPuller['request']>[0], docId: string) => {
       getPuller().request(claim, docId);
     },
+    onCopyEdited: (claim: Parameters<BridgedOriginPuller['request']>[0], docId: string) => {
+      getPuller().request(claim, docId);
+    },
   };
 }

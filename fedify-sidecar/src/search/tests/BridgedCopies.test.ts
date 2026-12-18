@@ -123,16 +123,19 @@ describe('indexing bridged copies', () => {
   let at: AtSearchProjector;
   let standIns: Array<{ claim: BridgedCopyClaim; docId: string }>;
   let copyStore: InMemoryBridgedCopyStore;
+  let copyEdits: Array<{ claim: BridgedCopyClaim; docId: string }>;
 
   function build(locator?: BridgedOriginLocator) {
     store = new InMemoryOpenSearchClient();
     aliases = new InMemorySearchDocAliasCache();
     standIns = [];
+    copyEdits = [];
     copyStore = new InMemoryBridgedCopyStore();
     const writer = new PublicContentIndexWriter(store, aliases, new DefaultSearchDedupService(aliases), {
       copyStore,
       ...(locator ? { locator } : {}),
       onStandIn: (claim, docId) => standIns.push({ claim, docId }),
+      onCopyEdited: (claim, docId) => copyEdits.push({ claim, docId }),
     });
     ap = new ApSearchProjector(new Resolver(), new Direct(writer));
     at = new AtSearchProjector(new Resolver(), new Direct(writer));
@@ -286,6 +289,24 @@ describe('indexing bridged copies', () => {
     expect(docs).toHaveLength(1);
     expect(docs[0]).toMatchObject({ text: 'native', bridge: { copies: [{ protocol: 'at', uri: DAVE_COPY }] } });
     expect(await aliases.getByAtUri(DAVE_COPY)).toBe(`ap:${DAVE_POST}`);
+  });
+
+  it('asks for the original again when its ATProto copy comes back edited, and only then', async () => {
+    build({ locate: async () => ({ docId: `ap:${DAVE_POST}` }) });
+    await ap.onApFirehoseEvent(apCreate({ id: DAVE_POST, type: 'Note', attributedTo: DAVE, content: '<p>native</p>', to: [PUBLIC] }, DAVE));
+    const copy = (cid: string) => {
+      const commit = atCreate(DAVE_BRIDGED_DID, DAVE_COPY, { $type: 'app.bsky.feed.post', text: 'copy', createdAt: '2026-12-12T18:00:00Z', bridgyOriginalUrl: DAVE_POST_URL });
+      commit.ops[0] = { ...commit.ops[0]!, cid };
+      return commit;
+    };
+    await at.onAtCommitEvent(copy('bafycid'), 'remote');
+    expect(copyEdits).toEqual([]);
+    // The same copy again is not an edit.
+    await at.onAtCommitEvent(copy('bafycid'), 'remote');
+    expect(copyEdits).toEqual([]);
+    // A new CID means the original was edited and the bridge passed it on.
+    await at.onAtCommitEvent(copy('bafyedited'), 'remote');
+    expect(copyEdits).toEqual([{ claim: expect.objectContaining({ copy: expect.objectContaining({ uri: DAVE_COPY }) }), docId: `ap:${DAVE_POST}` }]);
   });
 
   it('records each copy, with its CID, for interactions sent to the other network', async () => {

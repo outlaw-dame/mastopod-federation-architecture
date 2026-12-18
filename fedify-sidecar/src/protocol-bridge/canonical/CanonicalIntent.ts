@@ -90,6 +90,12 @@ export interface CanonicalPostEditIntent extends CanonicalIntentBase {
   kind: "PostEdit";
   object: CanonicalObjectRef;
   content: CanonicalContent;
+  /**
+   * When this edit was made (AP `updated`, or the ATProto commit time). `createdAt` stays the
+   * post's original publish time on an edit, because ATProto locks a post's createdAt.
+   * Absent on older intents: projectors fall back to `observedAt`.
+   */
+  editedAt?: string | null;
   inReplyTo?: CanonicalObjectRef | null;
   /** FEP-7888 / FEP-11dd: root of the reply thread, used as the AP `context` property. */
   replyRoot?: CanonicalObjectRef | null;

@@ -107,6 +107,7 @@ export class BskyPostTranslator implements ProtocolTranslator<unknown> {
 async function translateDirectEnvelope(
   envelope: DirectEnvelope,
   ctx: TranslationContext,
+  observedCommitAt?: string | null,
 ): Promise<CanonicalPostCreateIntent | CanonicalPostEditIntent> {
   const now = (ctx.now ?? (() => new Date()))();
   const sourceAccountRef = await ctx.resolveActorRef({ did: envelope.repoDid });
@@ -229,9 +230,12 @@ async function translateDirectEnvelope(
   };
 
   if (envelope.operation === "update") {
+    // A post record keeps its createdAt when it is edited; the edit's own time is when the
+    // commit was seen (the firehose time Bluesky's AppView also uses for editedAt).
     const draft: Omit<CanonicalPostEditIntent, "canonicalIntentId"> = {
       kind: "PostEdit",
       ...baseDraft,
+      editedAt: toIsoTimestamp(observedCommitAt) ?? now.toISOString(),
     };
     return {
       ...draft,
@@ -331,6 +335,7 @@ async function translateIngressEnvelope(
       record: envelope.commit.record,
     },
     ctx,
+    envelope.verifiedAt ?? null,
   );
 }
 
@@ -512,4 +517,10 @@ function normalizeAlt(value: unknown): string | null {
     return null;
   }
   return cleaned.length >= 1000 ? `${truncateGraphemes(cleaned, 999)}…` : cleaned;
+}
+
+function toIsoTimestamp(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const millis = Date.parse(value);
+  return Number.isFinite(millis) ? new Date(millis).toISOString() : null;
 }
