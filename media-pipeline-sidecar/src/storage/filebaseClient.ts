@@ -78,6 +78,16 @@ function isIpfsPublishingEndpoint(endpoint: string): boolean {
   }
 }
 
+// Since @aws-sdk/client-s3 3.729 a stream body is sent aws-chunked with a
+// trailing checksum. Cloudflare R2 rejects that (SignatureDoesNotMatch), so
+// every upload from a file failed. Checksums are sent only where an operation
+// requires one, as Cloudflare's R2 guidance for the SDK says, and a stream
+// carries its length (see putObjectWithRetry).
+const R2_SAFE_CHECKSUMS = {
+  requestChecksumCalculation: 'WHEN_REQUIRED',
+  responseChecksumValidation: 'WHEN_REQUIRED'
+} as const;
+
 function getPrivateClient(): S3Client {
   const privateS3 = config.privateS3;
   const nextSignature = JSON.stringify(privateS3);
@@ -90,7 +100,8 @@ function getPrivateClient(): S3Client {
       credentials: {
         accessKeyId: privateS3.accessKeyId,
         secretAccessKey: privateS3.secretAccessKey
-      }
+      },
+      ...R2_SAFE_CHECKSUMS
     });
     privateClientSignature = nextSignature;
   }
@@ -159,7 +170,8 @@ function getClient(): S3Client {
       credentials: {
         accessKeyId: config.s3.accessKeyId,
         secretAccessKey: config.s3.secretAccessKey
-      }
+      },
+      ...R2_SAFE_CHECKSUMS
     });
     clientSignature = nextSignature;
   }
@@ -228,13 +240,14 @@ export async function uploadTransientToFilebase(params: {
     return { key };
   }
 
+  const contentLength = params.filePath ? (await stat(params.filePath)).size : undefined;
   await putObjectWithRetry(key, params.contentType, () => {
     if (params.filePath) {
       return createReadStream(params.filePath);
     }
 
     return params.body as Buffer;
-  }, 'transient');
+  }, 'transient', contentLength);
 
   return { key };
 }
@@ -272,8 +285,9 @@ export async function uploadFileToFilebase(params: {
 }): Promise<{ key: string; cid?: string; url: string }> {
   const objectClass = params.objectClass || 'canonical-original';
   const target = targetForKey(params.key);
+  const fileSize = (await stat(params.filePath)).size;
   const exists = shouldSkipExisting(objectClass)
-    && await existingObjectMatches(params.key, (await stat(params.filePath)).size);
+    && await existingObjectMatches(params.key, fileSize);
 
   if (target.kind === 'local') {
     if (!exists) {
@@ -296,7 +310,8 @@ export async function uploadFileToFilebase(params: {
       params.key,
       params.contentType,
       () => createReadStream(params.filePath),
-      objectClass
+      objectClass,
+      fileSize
     );
   }
 
@@ -416,7 +431,8 @@ async function putObjectWithRetry(
   key: string,
   contentType: string,
   bodyFactory: () => Buffer | Readable,
-  objectClass: FilebaseObjectClass
+  objectClass: FilebaseObjectClass,
+  contentLength?: number
 ): Promise<void> {
   const policy = buildPutObjectPolicy(key, contentType, objectClass);
   const target = targetForKey(key);
@@ -433,6 +449,7 @@ async function putObjectWithRetry(
         Key: key,
         Body: bodyFactory(),
         ContentType: contentType,
+        ContentLength: contentLength,
         CacheControl: policy.cacheControl,
         ContentDisposition: policy.contentDisposition,
         Metadata: policy.metadata,
