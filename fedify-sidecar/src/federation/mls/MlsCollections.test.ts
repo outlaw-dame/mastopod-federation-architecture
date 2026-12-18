@@ -195,6 +195,32 @@ describe("GET /users/:identifier/messages", () => {
     await app.close();
   });
 
+  it("refuses another actor, even with a valid signature, before calling the Pod", async () => {
+    const bobUri = "https://fed.example.com/users/bob";
+    const keyId = `${bobUri}#main-key`;
+    const date = "Sun, 19 Apr 2026 15:10:00 GMT";
+    const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const app = Fastify({ logger: false });
+    registerMlsMessagesRoutes(app, OPTS);
+    vi.mocked(request).mockImplementation((async () =>
+      jsonResponse({
+        id: bobUri,
+        publicKey: { id: keyId, owner: bobUri, publicKeyPem: publicKey.export({ type: "spki", format: "pem" }).toString() },
+      })) as never);
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/users/alice/messages",
+      headers: { date, signature: signatureHeader("GET", "/users/alice/messages", date, keyId, privateKey) },
+    });
+
+    expect(response.statusCode).toBe(403);
+    expect(vi.mocked(request).mock.calls.some(([url]) => String(url).startsWith("http://activitypods.internal"))).toBe(
+      false,
+    );
+    await app.close();
+  });
+
   it("serves the owner's messages as Create activities, newest first", async () => {
     const actorUri = "https://fed.example.com/users/alice";
     const keyId = `${actorUri}#main-key`;
