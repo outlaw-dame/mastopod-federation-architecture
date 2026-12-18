@@ -512,6 +512,7 @@ pod_note() { # addressing-json content [inReplyTo]
   activity=$(jq -cn --argjson a "$1" --arg c "$2" --arg actor "${POD_ACTOR}" --arg r "${3:-}" --argjson media "${media}" '
     {type:"Create", to:$a.to, cc:$a.cc,
      object:({type:"Note", attributedTo:$actor, content:$c, to:$a.to, cc:$a.cc}
+       + (if $a.tag == null then {} else {tag:$a.tag} end)
        + (if $r == "" then {} else {inReplyTo:$r} end)
        + (if ($media | length) == 0 then {} else {attachment:$media} end))}')
   pod outbox "${POD_ACTOR}" "${POD_DATASET}" "${activity}"
@@ -738,9 +739,12 @@ elif [ "${TARGET}" = pixelfed ]; then
   not_tested followers-only-stops-after-unfollow "Pixelfed discards any post from an account it no longer follows (Inbox::handleNoteCreate), so the database can't show whether the Pod still delivered"
 else
   LEAK=$(pod_note "$(jq -cn --arg f "${FOLLOWERS}" '{to:[$f], cc:[]}')" "Followers only after unfollow $(marker leak)" | jfield .objectId)
-  # The control is a public post addressed to the remote account itself, which
-  # it still receives after unfollowing.
-  CONTROL=$(pod_note "$(jq -cn --arg p "${AS_PUBLIC}" --arg r "${REMOTE_ACTOR}" '{to:[$p,$r], cc:[]}')" "Public after unfollow $(marker ctrl)" | jfield .objectId)
+  # The control is a public post that mentions the remote account, which it
+  # still receives after unfollowing. The Mention tag matters: GoToSocial keeps
+  # a post from an account its user doesn't follow only when the post mentions
+  # or answers that user, so addressing alone is not enough.
+  mention=$(jq -cn --arg r "${REMOTE_ACTOR}" --arg n "@${USERNAME}@${REMOTE_BASE#*://}" '[{type:"Mention", href:$r, name:$n}]')
+  CONTROL=$(pod_note "$(jq -cn --arg p "${AS_PUBLIC}" --arg r "${REMOTE_ACTOR}" --argjson t "${mention}" '{to:[$p,$r], cc:[], tag:$t}')" "@${USERNAME} Public after unfollow $(marker ctrl)" | jfield .objectId)
   if [ -n "${CONTROL}" ] && poll r_has "${CONTROL}"; then
     sleep 15
     if [ -n "${LEAK}" ] && ! r_has "${LEAK}"; then
