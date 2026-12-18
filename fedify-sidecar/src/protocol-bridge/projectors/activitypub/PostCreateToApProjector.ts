@@ -17,6 +17,7 @@ import {
 } from "./ActivityPubProjectionPolicy.js";
 import {
   withCardLinkInContent,
+  withFacetLinksInContent,
   buildApArticlePreview,
   buildApInteractionPolicy,
   buildApLinkPreviewAttachment,
@@ -108,8 +109,9 @@ export class PostCreateToApProjector implements CanonicalProjector<ActivityPubPr
     const rawHtml = intent.content.blocks.length > 0
       ? canonicalBlocksToHtml(intent.content.blocks)
       : `<p>${escapeHtml(intent.content.plaintext).replace(/\n/g, "<br>")}</p>`;
+    const linkedHtml = withFacetLinksInContent(rawHtml, intent);
     const html = withCardLinkInContent(
-      actorOrigin ? linkifyHashtagsInHtml(rawHtml, actorOrigin) : rawHtml,
+      actorOrigin ? linkifyHashtagsInHtml(linkedHtml, actorOrigin) : linkedHtml,
       intent,
     );
     const customEmojis = intent.content.customEmojis ?? [];

@@ -314,7 +314,44 @@ describe("AP-side note link preview parity", () => {
         ],
         embed: card,
       });
-      expect(content.match(/https:\/\/example\.com\/page/g)?.length).toBe(1);
+      expect(content.match(/href="https:\/\/example\.com\/page"/g)?.length).toBe(1);
+      expect(content).toContain('<a href="https://example.com/page" rel="nofollow noopener noreferrer" target="_blank">https://example.com/page</a>');
+      expect(content).toContain("Check ");
+      expect(content).toContain(" for more.");
+    });
+
+    it("turns Bluesky link text into a clickable link with no card", async () => {
+      const text = "Café notes at example.com/x#top and #news";
+      const start = text.indexOf("example.com");
+      const byteStart = Buffer.byteLength(text.slice(0, start));
+      const byteEnd = byteStart + Buffer.byteLength("example.com/x#top");
+      const content = await projectAtNote({
+        text,
+        facets: [
+          {
+            index: { byteStart, byteEnd },
+            features: [{ $type: "app.bsky.richtext.facet#link", uri: "https://example.com/x#top" }],
+          },
+        ],
+      });
+      expect(content).toContain('<a href="https://example.com/x#top" rel="nofollow noopener noreferrer" target="_blank">example.com/x#top</a>');
+      expect(content).toContain("Café notes at ");
+      expect(content).toContain('class="mention hashtag"');
+      expect(content.match(/<a /g)?.length).toBe(2);
+    });
+
+    it("escapes text around links and ignores links that aren't http or https", async () => {
+      const text = "<b>hi</b> click";
+      const content = await projectAtNote({
+        text,
+        facets: [
+          {
+            index: { byteStart: 10, byteEnd: 15 },
+            features: [{ $type: "app.bsky.richtext.facet#link", uri: "javascript:alert(1)" }],
+          },
+        ],
+      });
+      expect(content).toBe("<p>&lt;b&gt;hi&lt;/b&gt; click</p>");
     });
 
     it("adds the link from a card that comes with pictures", async () => {
