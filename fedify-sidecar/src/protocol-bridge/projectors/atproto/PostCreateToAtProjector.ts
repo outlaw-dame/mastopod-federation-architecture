@@ -308,11 +308,16 @@ function buildReplyRef(
     return undefined;
   }
 
+  // ATProto's root is the top post of the thread, not the parent: a deeper reply names both.
+  // When the thread's top post has no ATProto record we know of, the parent is the best root.
+  const rootUri = intent.replyRoot?.atUri;
+  const rootCid = intent.replyRoot?.cid;
+  const root = rootUri && rootCid
+    ? { uri: rootUri, cid: rootCid }
+    : { uri: parentUri, cid: parentCid };
+
   return {
-    root: {
-      uri: parentUri,
-      cid: parentCid,
-    },
+    root,
     parent: {
       uri: parentUri,
       cid: parentCid,

@@ -55,8 +55,9 @@ import { blockRefusalMessage, extractInteractionTargets } from '../blocks/AtBloc
 
 export interface DefaultAtWritePolicyGateConfig {
   /**
-   * Whether to allow putRecord on app.bsky.feed.post.
-   * Off by default — enable only when the canonical Tier 1 supports post editing.
+   * Whether to allow putRecord on app.bsky.feed.post and site.standard.document (post editing).
+   * On by default: Tier 1 applies a put as a post update (onPostUpdated), and a post may be edited
+   * with no time limit. AT_POST_EDITING=false turns it off as an escape hatch.
    */
   allowPostEditing?: boolean;
   /** Block relationships (see AtBlockRelationService); without it no write is refused for a block. */
@@ -81,7 +82,7 @@ export class DefaultAtWritePolicyGate implements AtWritePolicyGate {
     private readonly aliasStore: AtAliasStore,
     config: DefaultAtWritePolicyGateConfig = {}
   ) {
-    this.allowPostEditing = config.allowPostEditing ?? false;
+    this.allowPostEditing = config.allowPostEditing ?? isAtPostEditingEnabled();
     this.blockRelations = config.blockRelations;
     this.blockEnforcementEnabled = config.blockEnforcementEnabled ?? (() => isAtBlockEnforcementEnabled());
     this.logger = config.logger;
@@ -294,4 +295,9 @@ function _normalizedOperation(payload: Record<string, unknown>): 'create' | 'upd
   }
 
   return 'unknown';
+}
+
+/** Post editing on the canonical write path: on unless AT_POST_EDITING is set to false. */
+export function isAtPostEditingEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (env['AT_POST_EDITING'] ?? '').trim().toLowerCase() !== 'false';
 }

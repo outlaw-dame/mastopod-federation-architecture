@@ -359,11 +359,14 @@ async function buildCanonicalPostEditIntent(
   const objectId = asString(activity.object["id"]) ?? activity.id;
   const objectUrl = extractFirstUrl(activity.object["url"]) ?? objectId;
   const objectContent = asString(activity.object["content"]) ?? "";
-  const objectUpdated =
+  // An edit keeps the post's original publish time as createdAt (ATProto locks a post's
+  // createdAt); the edit's own time is editedAt.
+  const objectPublished = asString(activity.object["published"]);
+  const objectEditedAt =
     asString(activity.object["updated"])
-    ?? asString(activity.object["published"])
     ?? activity.published
     ?? now.toISOString();
+  const objectCreatedAt = objectPublished ?? objectEditedAt;
   const objectSummary = asString(activity.object["summary"]);
   const objectTitle = asString(activity.object["name"]);
   const { plaintext, blocks, warning } = htmlToCanonicalBlocks(objectContent);
@@ -405,7 +408,8 @@ async function buildCanonicalPostEditIntent(
     sourceProtocol: "activitypub",
     sourceEventId: activity.id,
     sourceAccountRef,
-    createdAt: objectUpdated,
+    createdAt: objectCreatedAt,
+    editedAt: objectEditedAt,
     observedAt: now.toISOString(),
     visibility,
     provenance,
