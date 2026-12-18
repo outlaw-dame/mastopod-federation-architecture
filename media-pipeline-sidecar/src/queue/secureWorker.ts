@@ -2,6 +2,7 @@ import { hostname } from 'node:os';
 import { config } from '../config/config';
 import { logger } from '../logger';
 import { pushToDlq } from './dlq';
+import { logJobDone, logJobFailed } from './jobOutcome';
 import { ackAndDelete, isStreamCapacityError } from './streamRetention';
 import { initRedis, redis } from './redisClient';
 import { assertPrivateMediaConfig } from '../storage/filebaseClient';
@@ -177,9 +178,12 @@ async function processMessage(
   envelope: WorkerEnvelope,
   handler: (message: Record<string, string>) => Promise<void>
 ): Promise<void> {
+  const startedAtMs = Date.now();
+  const job = { stream, group, messageId: envelope.id, retryAttempt: retryAttemptForMessage(envelope.message) };
   try {
     await handler(envelope.message);
     await ackMessageIds(stream, group, [envelope.id]);
+    logJobDone(logger, job, startedAtMs);
   } catch (err) {
     if (isStreamCapacityError(err)) {
       // A downstream stream or the DLQ is full: backpressure, not a media
@@ -227,6 +231,13 @@ async function processMessage(
       payload: JSON.stringify(sanitizeMessageForDlq(envelope.message))
     };
 
+    logJobFailed(logger, job, {
+      error: dlqPayload.error,
+      errorCode: dlqPayload.errorCode,
+      statusCode: dlqPayload.statusCode,
+      retryable,
+      retriesExhausted: retryable && !canScheduleRetry(envelope.message)
+    });
     await pushToDlq(dlqPayload);
     await ackMessageIds(stream, group, [envelope.id]);
   }

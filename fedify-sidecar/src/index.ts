@@ -480,6 +480,10 @@ function assertAtPdsHostnameValid(
 // Configuration
 // ============================================================================
 
+// Local public posts and profile changes reach the ATProto repo, so one account is one identity on both
+// networks. On by default; ENABLE_PROTOCOL_BRIDGE_AP_TO_AT=false turns it off.
+const protocolBridgeApToAtEnabled = process.env["ENABLE_PROTOCOL_BRIDGE_AP_TO_AT"] !== "false";
+
 const config = {
   version: process.env["VERSION"] || "5.0.0",
   nodeEnv: process.env["NODE_ENV"] || "development",
@@ -541,7 +545,7 @@ const config = {
   enableFedifyRuntimeIntegration:
     process.env["ENABLE_FEDIFY_RUNTIME_INTEGRATION"] === "true",
   enableFollowersSync: process.env["ENABLE_FOLLOWERS_SYNC"] === "true",
-  enableProtocolBridgeApToAt: process.env["ENABLE_PROTOCOL_BRIDGE_AP_TO_AT"] === "true",
+  enableProtocolBridgeApToAt: protocolBridgeApToAtEnabled,
   // Trusted canonical bridge activation must be explicit. The unverified
   // Jetstream subscriber never turns on an independent protocol bridge.
   enableProtocolBridgeAtToAp:
@@ -608,7 +612,7 @@ const config = {
   // CANONICAL_TOPIC overrides the default topic name (canonical.v1).
   enableCanonicalEventLog:
     process.env["ENABLE_CANONICAL_EVENT_LOG"] !== "false" &&
-    (process.env["ENABLE_PROTOCOL_BRIDGE_AP_TO_AT"] === "true" ||
+    (protocolBridgeApToAtEnabled ||
       process.env["ENABLE_PROTOCOL_BRIDGE_AT_TO_AP"] === "true" ||
       process.env["ENABLE_MODERATION_BRIDGE_API"] === "true" ||
       process.env["ENABLE_MRF_ADMIN_API"] === "true" ||
@@ -616,7 +620,7 @@ const config = {
       process.env["ENABLE_ATPROTO_REPORT_FORWARDER"] === "true"),
   enableCanonicalNotifications:
     process.env["ENABLE_CANONICAL_NOTIFICATIONS"] !== "false" &&
-    (process.env["ENABLE_PROTOCOL_BRIDGE_AP_TO_AT"] === "true" ||
+    (protocolBridgeApToAtEnabled ||
       process.env["ENABLE_PROTOCOL_BRIDGE_AT_TO_AP"] === "true"),
   canonicalTopic: process.env["CANONICAL_TOPIC"] || CANONICAL_V1_TOPIC,
 
