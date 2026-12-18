@@ -8,6 +8,7 @@
 import { after, before, beforeEach, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
+import { createHash } from 'node:crypto';
 
 interface RecordedRequest {
   method: string;
@@ -241,6 +242,9 @@ describe('file uploads on Cloudflare R2', () => {
         assert.equal(put.headers['content-length'], String(bytes.byteLength));
         assert.ok(!String(put.headers['content-encoding'] || '').includes('aws-chunked'));
         assert.ok(!String(put.headers['x-amz-content-sha256'] || '').startsWith('STREAMING-'));
+        // R2 refuses a stream signed as UNSIGNED-PAYLOAD; the file's own hash is signed instead.
+        assert.equal(put.headers['x-amz-content-sha256'], createHash('sha256').update(bytes).digest('hex'));
+        assert.match(String(put.headers['authorization']), /SignedHeaders=[^,]*x-amz-content-sha256/);
         assert.equal(put.headers['x-amz-trailer'], undefined);
         assert.equal(put.headers['transfer-encoding'], undefined);
       }

@@ -19,6 +19,7 @@ import type { MediaObjectClass, MediaObjectMetadata } from './objectStoreTypes';
 import { isPrivateObjectKey } from './mediaSigning';
 import { stat } from 'node:fs/promises';
 import { logger } from '../logger';
+import { sha256File } from '../utils/digest';
 
 let client: S3Client | null = null;
 let clientSignature = '';
@@ -293,13 +294,14 @@ export async function uploadTransientToFilebase(params: {
   }
 
   const contentLength = params.filePath ? (await stat(params.filePath)).size : undefined;
+  const payloadSha256 = params.filePath ? await sha256File(params.filePath) : undefined;
   await putObjectWithRetry(key, params.contentType, () => {
     if (params.filePath) {
       return createReadStream(params.filePath);
     }
 
     return params.body as Buffer;
-  }, 'transient', contentLength);
+  }, 'transient', contentLength, payloadSha256);
 
   return { key };
 }
@@ -363,7 +365,8 @@ export async function uploadFileToFilebase(params: {
       params.contentType,
       () => createReadStream(params.filePath),
       objectClass,
-      fileSize
+      fileSize,
+      await sha256File(params.filePath)
     );
   }
 
@@ -484,7 +487,8 @@ async function putObjectWithRetry(
   contentType: string,
   bodyFactory: () => Buffer | Readable,
   objectClass: FilebaseObjectClass,
-  contentLength?: number
+  contentLength?: number,
+  payloadSha256?: string
 ): Promise<void> {
   const policy = buildPutObjectPolicy(key, contentType, objectClass);
   const target = targetForKey(key);
@@ -496,7 +500,7 @@ async function putObjectWithRetry(
   let conditional = config.s3ConditionalWrites && objectClass !== 'transient';
   await retryAsync(async () => {
     try {
-      await target.client.send(new PutObjectCommand({
+      const command = new PutObjectCommand({
         Bucket: target.bucket,
         Key: key,
         Body: bodyFactory(),
@@ -508,7 +512,21 @@ async function putObjectWithRetry(
         // R2 refuses x-amz-tagging with 501, which would fail every upload.
         Tagging: target.objectTagging && policy.tagging ? policy.tagging : undefined,
         IfNoneMatch: conditional ? '*' : undefined
-      }));
+      });
+      if (payloadSha256) {
+        // A stream is otherwise signed as UNSIGNED-PAYLOAD, which R2 refuses
+        // with SignatureDoesNotMatch. With the hash in place the signer signs
+        // the payload, as it does for a Buffer.
+        command.middlewareStack.add(
+          (next) => async (args) => {
+            const request = (args as { request?: { headers?: Record<string, string> } }).request;
+            if (request?.headers) request.headers['x-amz-content-sha256'] = payloadSha256;
+            return next(args);
+          },
+          { step: 'build', name: 'mediaFilePayloadHash' }
+        );
+      }
+      await target.client.send(command);
     } catch (error) {
       const status = httpStatusOf(error);
       if (conditional && (status === 412 || status === 409)) {

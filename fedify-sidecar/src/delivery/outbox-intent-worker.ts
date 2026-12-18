@@ -249,6 +249,10 @@ export class OutboxIntentWorker {
         logger.info("Zero-target outbox intent completed after local observation", {
           intentId: intent.intentId,
           activityId: intent.activityId,
+          // Whether it went to Stream1 (and so to the ATProto bridge) depends on these.
+          activityType: typeof activity["type"] === "string" ? activity["type"] : undefined,
+          visibility: intent.meta?.visibility,
+          isPublicActivity: intent.meta?.isPublicActivity,
           explicitObservationOnly: this.isExplicitObservationOnlyIntent(intent),
           outboundEnqueued: enqueueResult.enqueued,
           jobCount: enqueueResult.jobCount,
