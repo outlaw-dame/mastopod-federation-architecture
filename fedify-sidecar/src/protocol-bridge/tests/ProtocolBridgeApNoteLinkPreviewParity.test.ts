@@ -270,4 +270,109 @@ describe("AP-side note link preview parity", () => {
     expect(object["preview"]).toBeUndefined();
     expect(object["attachment"]).toBeUndefined();
   });
+
+  describe("card-only links from Bluesky", () => {
+    async function projectAtNote(record: Record<string, unknown>) {
+      mockedFetchOpenGraph.mockResolvedValue(null as never);
+      const intent = await new AtprotoToCanonicalTranslator().translate(
+        {
+          repoDid: "did:plc:alice",
+          uri: "at://did:plc:alice/app.bsky.feed.post/3kcard",
+          rkey: "3kcard",
+          operation: "create",
+          record: { $type: "app.bsky.feed.post", createdAt: "2026-04-03T10:00:00.000Z", ...record },
+        },
+        translationContext,
+      );
+      expect(intent?.kind).toBe("PostCreate");
+      if (!intent || intent.kind !== "PostCreate") throw new Error("no intent");
+      const projected = await new CanonicalToActivityPubProjector().project(intent, projectionContext);
+      if (projected.kind !== "success") throw new Error("projection failed");
+      return (projected.commands[0]?.activity["object"] as Record<string, unknown>)["content"] as string;
+    }
+
+    const card = {
+      $type: "app.bsky.embed.external",
+      external: { uri: "https://example.com/page", title: "Example Page", description: "d" },
+    };
+
+    it("adds the card's link to the text when the Bluesky app removed it", async () => {
+      const content = await projectAtNote({ text: "Worth a read", embed: card });
+      expect(content).toContain("Worth a read");
+      expect(content).toContain('<a href="https://example.com/page"');
+      expect(content.match(/https:\/\/example\.com\/page/g)?.length).toBe(2);
+    });
+
+    it("leaves the text alone when the link is already in it", async () => {
+      const content = await projectAtNote({
+        text: "Check https://example.com/page for more.",
+        facets: [
+          {
+            index: { byteStart: 6, byteEnd: 30 },
+            features: [{ $type: "app.bsky.richtext.facet#link", uri: "https://example.com/page" }],
+          },
+        ],
+        embed: card,
+      });
+      expect(content.match(/href="https:\/\/example\.com\/page"/g)?.length).toBe(1);
+      expect(content).toContain('<a href="https://example.com/page" rel="nofollow noopener noreferrer" target="_blank">https://example.com/page</a>');
+      expect(content).toContain("Check ");
+      expect(content).toContain(" for more.");
+    });
+
+    it("turns Bluesky link text into a clickable link with no card", async () => {
+      const text = "Café notes at example.com/x#top and #news";
+      const start = text.indexOf("example.com");
+      const byteStart = Buffer.byteLength(text.slice(0, start));
+      const byteEnd = byteStart + Buffer.byteLength("example.com/x#top");
+      const content = await projectAtNote({
+        text,
+        facets: [
+          {
+            index: { byteStart, byteEnd },
+            features: [{ $type: "app.bsky.richtext.facet#link", uri: "https://example.com/x#top" }],
+          },
+        ],
+      });
+      expect(content).toContain('<a href="https://example.com/x#top" rel="nofollow noopener noreferrer" target="_blank">example.com/x#top</a>');
+      expect(content).toContain("Café notes at ");
+      expect(content).toContain('class="mention hashtag"');
+      expect(content.match(/<a /g)?.length).toBe(2);
+    });
+
+    it("escapes text around links and ignores links that aren't http or https", async () => {
+      const text = "<b>hi</b> click";
+      const content = await projectAtNote({
+        text,
+        facets: [
+          {
+            index: { byteStart: 10, byteEnd: 15 },
+            features: [{ $type: "app.bsky.richtext.facet#link", uri: "javascript:alert(1)" }],
+          },
+        ],
+      });
+      expect(content).toBe("<p>&lt;b&gt;hi&lt;/b&gt; click</p>");
+    });
+
+    it("adds the link from a card that comes with pictures", async () => {
+      const content = await projectAtNote({
+        text: "Photos and a link",
+        embed: {
+          $type: "app.bsky.embed.recordWithMedia",
+          record: { $type: "app.bsky.embed.record", record: { uri: "at://did:plc:bob/app.bsky.feed.post/3kq", cid: "bafyq" } },
+          media: card,
+        },
+      });
+      expect(content).toContain('href="https://example.com/page"');
+    });
+
+    it("never adds a link that isn't http or https", async () => {
+      const content = await projectAtNote({
+        text: "Bad card",
+        embed: { $type: "app.bsky.embed.external", external: { uri: "javascript:alert(1)", title: "x", description: "" } },
+      });
+      expect(content).not.toContain("javascript:");
+      expect(content).not.toContain("<a ");
+    });
+  });
 });
