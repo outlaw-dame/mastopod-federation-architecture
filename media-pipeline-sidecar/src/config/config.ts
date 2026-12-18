@@ -43,6 +43,8 @@ function parseBooleanOrAuto(value: string | undefined, auto: boolean): boolean {
   return parseBoolean(value, auto);
 }
 
+const R2_HOST = /(^|\.)r2\.cloudflarestorage\.com$/i;
+
 function endpointHostMatches(endpoint: string, pattern: RegExp): boolean {
   try {
     return pattern.test(new URL(endpoint).hostname);
@@ -283,6 +285,15 @@ function loadConfigFromEnv() {
       process.env.S3_CONDITIONAL_WRITES,
       endpointHostMatches(process.env.S3_ENDPOINT || 'https://s3.filebase.com', /(^|\.)(amazonaws\.com|r2\.cloudflarestorage\.com)$/i)
     ),
+    /**
+     * Send object tags (x-amz-tagging) on uploads. auto (default): off for
+     * Cloudflare R2, which answers 501 NotImplemented to the header and so
+     * refuses every upload; on elsewhere. Metadata carries the same labels.
+     */
+    s3ObjectTagging: parseBooleanOrAuto(
+      process.env.S3_OBJECT_TAGGING,
+      !endpointHostMatches(process.env.S3_ENDPOINT || 'https://s3.filebase.com', R2_HOST)
+    ),
     /** Skip re-uploading content-addressed objects that already exist (HEAD before PUT). */
     mediaSkipExistingObjects: parseBoolean(process.env.MEDIA_SKIP_EXISTING_OBJECTS, true),
     privateS3: {
@@ -291,7 +302,11 @@ function loadConfigFromEnv() {
       bucket: process.env.MEDIA_PRIVATE_S3_BUCKET || '',
       accessKeyId: process.env.MEDIA_PRIVATE_S3_ACCESS_KEY_ID || process.env.S3_ACCESS_KEY_ID || '',
       secretAccessKey: process.env.MEDIA_PRIVATE_S3_SECRET_ACCESS_KEY || process.env.S3_SECRET_ACCESS_KEY || '',
-      forcePathStyle: parseBoolean(process.env.MEDIA_PRIVATE_S3_FORCE_PATH_STYLE ?? process.env.S3_FORCE_PATH_STYLE, true)
+      forcePathStyle: parseBoolean(process.env.MEDIA_PRIVATE_S3_FORCE_PATH_STYLE ?? process.env.S3_FORCE_PATH_STYLE, true),
+      objectTagging: parseBooleanOrAuto(
+        process.env.MEDIA_PRIVATE_S3_OBJECT_TAGGING ?? process.env.S3_OBJECT_TAGGING,
+        !endpointHostMatches(process.env.MEDIA_PRIVATE_S3_ENDPOINT || process.env.S3_ENDPOINT || 'https://s3.filebase.com', R2_HOST)
+      )
     },
     ipfsGatewayBase: process.env.IPFS_GATEWAY_BASE || process.env.FILEBASE_GATEWAY_BASE || 'https://ipfs.filebase.io/ipfs',
     filebaseGatewayBase: process.env.FILEBASE_GATEWAY_BASE || 'https://ipfs.filebase.io/ipfs',

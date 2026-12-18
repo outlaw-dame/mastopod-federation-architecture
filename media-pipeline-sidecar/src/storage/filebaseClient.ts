@@ -26,7 +26,7 @@ let privateClientSignature = '';
 
 type StoreTarget =
   | { kind: 'local' }
-  | { kind: 's3'; bucket: string; client: S3Client; isPrivate: boolean };
+  | { kind: 's3'; bucket: string; client: S3Client; isPrivate: boolean; objectTagging: boolean };
 
 const IPFS_PUBLISHING_S3_HOSTS = [/(^|\.)filebase\.com$/i];
 
@@ -104,7 +104,13 @@ function targetForKey(key: string): StoreTarget {
       case 'local':
         return { kind: 'local' };
       case 's3':
-        return { kind: 's3', bucket: config.privateS3.bucket, client: getPrivateClient(), isPrivate: true };
+        return {
+          kind: 's3',
+          bucket: config.privateS3.bucket,
+          client: getPrivateClient(),
+          isPrivate: true,
+          objectTagging: config.privateS3.objectTagging
+        };
       default:
         throw new Error('Private media store is disabled (MEDIA_PRIVATE_STORE=none); private objects are never uploaded');
     }
@@ -114,7 +120,7 @@ function targetForKey(key: string): StoreTarget {
     return { kind: 'local' };
   }
 
-  return { kind: 's3', bucket: config.s3.bucket, client: getClient(), isPrivate: false };
+  return { kind: 's3', bucket: config.s3.bucket, client: getClient(), isPrivate: false, objectTagging: config.s3ObjectTagging };
 }
 
 function shouldSkipExisting(objectClass: FilebaseObjectClass): boolean {
@@ -430,7 +436,8 @@ async function putObjectWithRetry(
         CacheControl: policy.cacheControl,
         ContentDisposition: policy.contentDisposition,
         Metadata: policy.metadata,
-        Tagging: policy.tagging,
+        // R2 refuses x-amz-tagging with 501, which would fail every upload.
+        Tagging: target.objectTagging && policy.tagging ? policy.tagging : undefined,
         IfNoneMatch: conditional ? '*' : undefined
       }));
     } catch (error) {
@@ -442,7 +449,7 @@ async function putObjectWithRetry(
         // Provider does not implement conditional writes: fall back once.
         conditional = false;
       }
-      throw error;
+      throw describeS3Error(error, 'PutObject', key);
     }
   }, {
     retries: 3,
@@ -551,6 +558,22 @@ function bodyToReadable(body: unknown): Readable {
   }
 
   throw new Error('Unsupported S3 body type');
+}
+
+/**
+ * The SDK reports a refused streaming upload only as "An error was encountered
+ * in a non-retryable streaming request", hiding what the store said. Add the
+ * operation, key, status and error code so the worker log shows the cause.
+ */
+function describeS3Error(error: unknown, operation: string, key: string): unknown {
+  if (!(error instanceof Error)) return error;
+  const status = httpStatusOf(error);
+  const code = (error as { Code?: unknown; name?: unknown }).Code ?? error.name;
+  const detail = `${operation} ${key}: ${String(code || 'Error')}${status ? ` ${status}` : ''}`;
+  if (!error.message.includes(detail)) {
+    error.message = `${error.message} (${detail})`;
+  }
+  return error;
 }
 
 function httpStatusOf(error: unknown): number | undefined {
