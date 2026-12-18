@@ -24,6 +24,7 @@ import {
   safeOriginFromUrl,
 } from "./PostCreateToApProjector.js";
 import {
+  withCardLinkInContent,
   buildApArticlePreview,
   buildApInteractionPolicy,
   buildApLinkPreviewAttachment,
@@ -64,7 +65,10 @@ export class PostEditToApProjector implements CanonicalProjector<ActivityPubProj
     const rawHtml = intent.content.blocks.length > 0
       ? canonicalBlocksToHtml(intent.content.blocks)
       : `<p>${escapeHtml(intent.content.plaintext).replace(/\n/g, "<br>")}</p>`;
-    const html = actorOrigin ? linkifyHashtagsInHtml(rawHtml, actorOrigin) : rawHtml;
+    const html = withCardLinkInContent(
+      actorOrigin ? linkifyHashtagsInHtml(rawHtml, actorOrigin) : rawHtml,
+      intent,
+    );
     const customEmojis = intent.content.customEmojis ?? [];
     const tag = canonicalFacetsToApTags(intent.content.facets, actorOrigin, customEmojis);
     const attachment = canonicalAttachmentsToApAttachments(intent.content.attachments);

@@ -137,6 +137,26 @@ export function buildApActivityContext(
   ];
 }
 
+/**
+ * A Bluesky post's link can live only in its card: the Bluesky app takes a pasted link out of the text once
+ * the card is made. ActivityPub servers such as Mastodon build their own preview from links in the text and
+ * ignore a Link attachment, so the card's link is added to the end of the text when the post doesn't already
+ * carry it. Only for posts that come from ATProto; a post written here keeps its text as written.
+ */
+export function withCardLinkInContent(html: string, intent: CanonicalPostIntent): string {
+  if (intent.provenance.originProtocol !== "atproto") return html;
+  if (!("content" in intent) || intent.content.kind !== "note") return html;
+  const href = normalizeHttpUrl(intent.content.linkPreview?.uri);
+  if (!href) return html;
+  const raw = intent.content.linkPreview?.uri ?? "";
+  const linkedInFacets = (intent.content.facets ?? []).some(
+    (facet) => facet.type === "link" && normalizeHttpUrl((facet as { url?: string }).url) === href,
+  );
+  if (linkedInFacets || html.includes(escapeHtml(href)) || (raw && html.includes(escapeHtml(raw)))) return html;
+  const escaped = escapeHtml(href);
+  return `${html}<p><a href="${escaped}" rel="nofollow noopener noreferrer" target="_blank">${escaped}</a></p>`;
+}
+
 export function buildPostMetadata(intent: CanonicalPostIntent) {
   const noteLinkPreviewUrl =
     "content" in intent &&
