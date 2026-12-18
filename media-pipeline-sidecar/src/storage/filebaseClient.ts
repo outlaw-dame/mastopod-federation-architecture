@@ -18,6 +18,7 @@ import {
 import type { MediaObjectClass, MediaObjectMetadata } from './objectStoreTypes';
 import { isPrivateObjectKey } from './mediaSigning';
 import { stat } from 'node:fs/promises';
+import { logger } from '../logger';
 
 let client: S3Client | null = null;
 let clientSignature = '';
@@ -88,12 +89,63 @@ const R2_SAFE_CHECKSUMS = {
   responseChecksumValidation: 'WHEN_REQUIRED'
 } as const;
 
+// Headers that decide how a request is signed and framed. Never the
+// Authorization header or anything else that carries a credential.
+const SIGNING_SHAPE_HEADERS = [
+  'content-length',
+  'content-encoding',
+  'transfer-encoding',
+  'x-amz-content-sha256',
+  'x-amz-decoded-content-length',
+  'x-amz-trailer',
+  'x-amz-sdk-checksum-algorithm',
+  'content-md5'
+];
+
+/**
+ * Logs, for a refused upload, the shape of the request as it went on the
+ * wire: which headers were signed and how the body was framed. A provider's
+ * SignatureDoesNotMatch says nothing about which part it disagreed with, so
+ * this is what tells an R2 framing problem from a key or clock problem.
+ */
+function withSigningDiagnostics(client: S3Client, store: string): S3Client {
+  client.middlewareStack.add(
+    (next, context) => async (args) => {
+      try {
+        return await next(args);
+      } catch (error) {
+        if ((context as { commandName?: string }).commandName === 'PutObjectCommand') {
+          const request = (args as { request?: { headers?: Record<string, string>; body?: unknown; protocol?: string } }).request;
+          const headers = request?.headers ?? {};
+          const lower = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
+          const authorization = String(lower['authorization'] ?? '');
+          const signedHeaders = /SignedHeaders=([^,\s]+)/.exec(authorization)?.[1]?.split(';') ?? [];
+          logger.warn({
+            store,
+            status: httpStatusOf(error),
+            code: (error as { Code?: unknown; name?: unknown })?.Code ?? (error as { name?: unknown })?.name,
+            protocol: request?.protocol,
+            bodyType: request?.body === undefined || request?.body === null ? 'none' : (request.body as object).constructor?.name ?? typeof request.body,
+            signedHeaders,
+            shape: Object.fromEntries(SIGNING_SHAPE_HEADERS.filter((h) => lower[h] !== undefined).map((h) => [h, lower[h]]))
+          }, 'object-store-put-refused');
+        }
+        throw error;
+      }
+    },
+    // After signing (finalizeRequest, low priority) and outside the deserializer,
+    // so the request is the signed one and a refusal arrives as an error.
+    { step: 'finalizeRequest', priority: 'low', name: 'mediaSigningDiagnostics', override: true }
+  );
+  return client;
+}
+
 function getPrivateClient(): S3Client {
   const privateS3 = config.privateS3;
   const nextSignature = JSON.stringify(privateS3);
   if (!privateClient || privateClientSignature !== nextSignature) {
     privateClient?.destroy();
-    privateClient = new S3Client({
+    privateClient = withSigningDiagnostics(new S3Client({
       endpoint: privateS3.endpoint,
       region: privateS3.region,
       forcePathStyle: privateS3.forcePathStyle,
@@ -102,7 +154,7 @@ function getPrivateClient(): S3Client {
         secretAccessKey: privateS3.secretAccessKey
       },
       ...R2_SAFE_CHECKSUMS
-    });
+    }), 'private');
     privateClientSignature = nextSignature;
   }
   return privateClient;
@@ -163,7 +215,7 @@ function getClient(): S3Client {
 
   if (!client || clientSignature !== nextSignature) {
     client?.destroy();
-    client = new S3Client({
+    client = withSigningDiagnostics(new S3Client({
       endpoint: config.s3.endpoint,
       region: config.s3.region,
       forcePathStyle: config.s3.forcePathStyle,
@@ -172,7 +224,7 @@ function getClient(): S3Client {
         secretAccessKey: config.s3.secretAccessKey
       },
       ...R2_SAFE_CHECKSUMS
-    });
+    }), 'public');
     clientSignature = nextSignature;
   }
 

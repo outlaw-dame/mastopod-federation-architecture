@@ -3984,6 +3984,11 @@ async function main() {
                   projectionContext,
                   undefined,
                   canonicalPublisher,
+                  {
+                    info: (message, meta) => logger.info(meta || {}, message),
+                    warn: (message, meta) => logger.warn(meta || {}, message),
+                    error: (message, meta) => logger.error(meta || {}, message),
+                  },
                 )
               : undefined,
             atToApWorker: config.enableProtocolBridgeAtToAp
