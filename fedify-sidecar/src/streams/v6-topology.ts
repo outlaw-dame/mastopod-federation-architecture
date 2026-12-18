@@ -279,6 +279,8 @@ export interface CanonicalV1Event {
     | "ReactionRemove"
     | "ShareAdd"
     | "ShareRemove"
+    | "PinAdd"
+    | "PinRemove"
     | "FollowAdd"
     | "FollowRemove"
     | "ProfileUpdate"

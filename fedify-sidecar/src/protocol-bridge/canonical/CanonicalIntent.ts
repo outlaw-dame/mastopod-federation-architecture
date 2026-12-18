@@ -55,6 +55,8 @@ export type CanonicalIntentKind =
   | "ReactionRemove"
   | "ShareAdd"
   | "ShareRemove"
+  | "PinAdd"
+  | "PinRemove"
   | "FollowAdd"
   | "FollowRemove"
   | "ProfileUpdate"
@@ -248,6 +250,20 @@ export interface CanonicalShareRemoveIntent extends CanonicalIntentBase {
   object: CanonicalObjectRef;
 }
 
+/**
+ * A post pinned to, or unpinned from, the author's profile. On ActivityPub an Add or Remove on the actor's featured
+ * collection (Mastodon's pins); on ATProto the profile's pinnedPost (one post: the newest public pin).
+ */
+export interface CanonicalPinAddIntent extends CanonicalIntentBase {
+  kind: "PinAdd";
+  object: CanonicalObjectRef;
+}
+
+export interface CanonicalPinRemoveIntent extends CanonicalIntentBase {
+  kind: "PinRemove";
+  object: CanonicalObjectRef;
+}
+
 export interface CanonicalFollowAddIntent extends CanonicalIntentBase {
   kind: "FollowAdd";
   subject?: CanonicalActorRef | null;
@@ -383,6 +399,8 @@ export type CanonicalIntent =
   | CanonicalReactionRemoveIntent
   | CanonicalShareAddIntent
   | CanonicalShareRemoveIntent
+  | CanonicalPinAddIntent
+  | CanonicalPinRemoveIntent
   | CanonicalFollowAddIntent
   | CanonicalFollowRemoveIntent
   | CanonicalProfileUpdateIntent
