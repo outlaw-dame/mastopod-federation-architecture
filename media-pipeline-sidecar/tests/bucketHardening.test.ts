@@ -252,6 +252,32 @@ describe('file uploads on Cloudflare R2', () => {
   });
 });
 
+describe('refused uploads', () => {
+  test('log how the request was signed and framed, without the credential', async () => {
+    const { logger } = await import('../src/logger.ts');
+    const seen: Array<{ fields: Record<string, unknown>; message: string }> = [];
+    const original = logger.warn.bind(logger);
+    (logger as unknown as { warn: (f: Record<string, unknown>, m: string) => void }).warn = (fields, message) => {
+      seen.push({ fields, message });
+    };
+    try {
+      configure({ S3_OBJECT_TAGGING: 'true', S3_CONDITIONAL_WRITES: 'false', MEDIA_SKIP_EXISTING_OBJECTS: 'false' });
+      mode = { conditional: 'honour', tagging: 'reject' };
+      await assert.rejects(client.uploadToFilebase({ key: 'diag.webp', body: Buffer.from('d'), contentType: 'image/webp' }));
+    } finally {
+      (logger as unknown as { warn: typeof original }).warn = original;
+    }
+    const entry = seen.find((e) => e.message === 'object-store-put-refused');
+    assert.ok(entry);
+    assert.equal(entry.fields.status, 501);
+    assert.equal(entry.fields.store, 'public');
+    assert.ok((entry.fields.signedHeaders as string[]).includes('host'));
+    assert.equal((entry.fields.shape as Record<string, string>)['content-length'], '1');
+    assert.ok(!JSON.stringify(entry.fields).includes('Signature='));
+    assert.ok(!JSON.stringify(entry.fields).includes('Credential='));
+  });
+});
+
 describe('dedupe', () => {
   test('an existing object of the same size is not uploaded again', async () => {
     configure({});

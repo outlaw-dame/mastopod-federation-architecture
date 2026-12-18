@@ -212,6 +212,55 @@ describe("protocol bridge first slice", () => {
     expect(writePort.apply).toHaveBeenCalledTimes(2);
   });
 
+  it("logs what became of each activity, by id and type only", async () => {
+    const lines: Array<Record<string, unknown>> = [];
+    const logger = {
+      info: (_message: string, meta?: Record<string, unknown>) => { lines.push(meta ?? {}); },
+      warn: vi.fn(),
+      error: vi.fn(),
+    };
+    const worker = new ApToAtProjectionWorker(
+      new ActivityPubToCanonicalTranslator(),
+      new CanonicalToAtprotoProjector(),
+      { evaluate: vi.fn().mockResolvedValue({ allowed: true }) },
+      new InMemoryProjectionLedger(),
+      { apply: vi.fn(async () => undefined) },
+      projectionContext,
+      undefined,
+      undefined,
+      logger,
+    );
+
+    await worker.process(
+      {
+        id: "https://example.com/activities/profile-1",
+        type: "Update",
+        actor: "https://example.com/users/alice",
+        object: { id: "https://example.com/users/alice", type: ["Person", "foaf:Person"], name: "Alice" },
+      },
+      translationContext,
+    );
+    expect(lines.at(-1)).toMatchObject({
+      outcome: "not-translated",
+      activityId: "https://example.com/activities/profile-1",
+      activityType: "Update",
+      objectType: ["Person", "foaf:Person"],
+    });
+    expect(JSON.stringify(lines.at(-1))).not.toContain("Alice");
+
+    await worker.process(
+      {
+        id: "https://example.com/activities/note-log-1",
+        type: "Create",
+        actor: "https://example.com/users/alice",
+        to: ["https://www.w3.org/ns/activitystreams#Public"],
+        object: { id: "https://example.com/notes/log-1", type: "Note", content: "<p>Hello</p>" },
+      },
+      translationContext,
+    );
+    expect(lines.at(-1)).toMatchObject({ outcome: "projected", intentKind: "PostCreate", objectType: "Note" });
+  });
+
   it("skips mirrored loopback in the AT->AP worker", async () => {
     const translator = new AtprotoToCanonicalTranslator();
     const projector = new CanonicalToActivityPubProjector();
