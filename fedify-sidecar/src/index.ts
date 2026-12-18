@@ -97,6 +97,7 @@ import { RedisIdentityBindingRepository } from "./core-domain/identity/RedisIden
 import { RedisAtAliasStore } from "./at-adapter/repo/AtAliasStore.js";
 import { RedisAtprotoRepoRegistry } from "./atproto/repo/AtprotoRepoRegistry.js";
 import { createPodRepoClientFromEnv } from "./at-adapter/repo/PodRepoClient.js";
+import { PodRepoRecordReader } from "./at-adapter/repo/AtRecordReader.js";
 import { AtprotoRepositoryReadiness } from "./at-adapter/repo/AtprotoRepositoryReadiness.js";
 import { AtRepoCommitService } from "./at-adapter/repo/AtRepoCommitService.js";
 import { DefaultAtRkeyService } from "./at-adapter/repo/AtRkeyService.js";
@@ -3851,6 +3852,8 @@ async function main() {
                       error: (message, meta) => logger.error(meta || {}, message),
                     },
                   ),
+                  // An edit patches the stored post record so it keeps what ATProto locks.
+                  recordReader: new PodRepoRecordReader(handleResolutionReader, podRepo),
                   logger: {
                     warn: (message, meta) => logger.warn(meta || {}, message),
                   },

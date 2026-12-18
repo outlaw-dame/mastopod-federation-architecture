@@ -14,6 +14,8 @@ import type {
 } from "../ports/ProtocolBridgePorts.js";
 import { ProtocolBridgeAdapterError } from "./ProtocolBridgeAdapterError.js";
 import { isAtMediaDoesNotFitError } from "../../at-adapter/blob/AtBlobUploadService.js";
+import type { AtRecordReader } from "../../at-adapter/repo/AtRecordReader.js";
+import { ACTIVITYPODS_CUSTOM_EMOJIS_FIELD } from "../../at-adapter/lexicon/ActivityPodsEmojiLexicon.js";
 
 export interface LinkPreviewThumbResolver {
   resolveThumbBlob(
@@ -50,8 +52,19 @@ export interface AtprotoWriteGatewayPortOptions {
   supportedCollections?: ReadonlySet<string>;
   linkPreviewThumbResolver?: LinkPreviewThumbResolver;
   attachmentMediaResolver?: AttachmentMediaResolver;
+  /**
+   * Reads the post record a projected edit replaces, so the edit can change only what an
+   * ATProto post edit may change (text, languages, facets, alt text, added self-labels) and
+   * keep the rest (createdAt, reply, embed, tags) exactly as stored. Without it an edit
+   * rebuilds the whole record.
+   */
+  recordReader?: Pick<AtRecordReader, "getRecord">;
   logger?: AtprotoWriteGatewayPortLogger;
 }
+
+const POST_COLLECTION = "app.bsky.feed.post";
+/** Fields an ATProto post edit may change; every other stored field is kept as it was. */
+const EDITABLE_POST_FIELDS = ["text", "langs", "facets", ACTIVITYPODS_CUSTOM_EMOJIS_FIELD] as const;
 
 export class AtprotoWriteGatewayPort implements AtprotoWritePort {
   private readonly maxCommandsPerBatch: number;
@@ -59,6 +72,7 @@ export class AtprotoWriteGatewayPort implements AtprotoWritePort {
   private readonly supportedCollections: ReadonlySet<string>;
   private readonly linkPreviewThumbResolver?: LinkPreviewThumbResolver;
   private readonly attachmentMediaResolver?: AttachmentMediaResolver;
+  private readonly recordReader?: Pick<AtRecordReader, "getRecord">;
   private readonly logger?: AtprotoWriteGatewayPortLogger;
 
   public constructor(
@@ -71,6 +85,7 @@ export class AtprotoWriteGatewayPort implements AtprotoWritePort {
     this.supportedCollections = options.supportedCollections ?? SUPPORTED_COLLECTIONS;
     this.linkPreviewThumbResolver = options.linkPreviewThumbResolver;
     this.attachmentMediaResolver = options.attachmentMediaResolver;
+    this.recordReader = options.recordReader;
     this.logger = options.logger;
   }
 
@@ -138,18 +153,23 @@ export class AtprotoWriteGatewayPort implements AtprotoWritePort {
             auth,
           );
           break;
-        case "updateRecord":
+        case "updateRecord": {
+          const stored = await this.readStoredPost(resolved.did, command);
           await this.writeGateway.putRecord(
             {
               repo: resolved.did,
               collection: command.collection,
               rkey: command.rkey!,
               validate: true,
-              record: await this.buildNativeRecord(command),
+              record: stored
+                ? await this.buildEditedPostRecord(command, stored.value)
+                : await this.buildNativeRecord(command),
+              ...(stored ? { swapRecord: stored.cid } : {}),
             },
             auth,
           );
           break;
+        }
         case "deleteRecord":
           await this.writeGateway.deleteRecord(
             {
@@ -225,6 +245,93 @@ export class AtprotoWriteGatewayPort implements AtprotoWritePort {
           }
         : {}),
     };
+  }
+
+  /**
+   * The stored post record this edit replaces, or null when there is nothing to patch (not a
+   * post, no reader, no stored record, or the read failed: the edit then rebuilds the record).
+   */
+  private async readStoredPost(
+    did: string,
+    command: AtProjectionCommand,
+  ): Promise<{ cid: string; value: Record<string, unknown> } | null> {
+    if (!this.recordReader || command.collection !== POST_COLLECTION || !command.rkey) {
+      return null;
+    }
+    try {
+      const stored = await this.recordReader.getRecord(did, POST_COLLECTION, command.rkey);
+      const value = toPlainObject(stored?.value);
+      if (!stored || !value || value["$type"] !== POST_COLLECTION || typeof value["createdAt"] !== "string") {
+        return null;
+      }
+      return { cid: stored.cid, value };
+    } catch (error) {
+      this.logger?.warn("ATProto bridge could not read the stored post for an edit; rebuilding the whole record", {
+        repoDid: did,
+        rkey: command.rkey,
+        canonicalIntentId: command.metadata?.canonicalIntentId ?? null,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
+  }
+
+  /**
+   * A post edit as ATProto defines one: the stored record with only its editable fields
+   * replaced. createdAt, reply and tags always stay as stored. The embed stays as stored when
+   * the edit keeps the same media, link card or quote (only alt text changes); when the edit
+   * really changes it, the embed is rebuilt, and Bluesky's app then keeps showing the earlier
+   * version while every other reader of the repository sees the edit.
+   */
+  private async buildEditedPostRecord(
+    command: AtProjectionCommand,
+    stored: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const next = command.record ?? {};
+    const patched: Record<string, unknown> = { ...stored };
+    for (const field of EDITABLE_POST_FIELDS) {
+      if (next[field] !== undefined) {
+        patched[field] = next[field];
+      } else {
+        delete patched[field];
+      }
+    }
+
+    const labels = mergeSelfLabels(stored["labels"], next["labels"]);
+    if (labels) {
+      patched["labels"] = labels;
+    }
+
+    const keptEmbed = keepStoredEmbed(toPlainObject(stored["embed"]), next, command.attachmentMediaHints ?? []);
+    if (keptEmbed.kind === "kept") {
+      if (keptEmbed.embed) {
+        patched["embed"] = keptEmbed.embed;
+      } else {
+        delete patched["embed"];
+      }
+    } else {
+      const rebuilt = await this.buildNativeRecord(command);
+      if (rebuilt["embed"] !== undefined) {
+        patched["embed"] = rebuilt["embed"];
+      } else {
+        delete patched["embed"];
+      }
+      this.logger?.warn("ATProto bridge post edit changes the post's media, link card or quote; Bluesky's app keeps the earlier version", {
+        repoDid: command.repoDid,
+        rkey: command.rkey ?? null,
+        canonicalIntentId: command.metadata?.canonicalIntentId ?? null,
+      });
+    }
+
+    if (command.canonicalRefIdHint) {
+      patched["_bridgeCanonicalRefId"] = command.canonicalRefIdHint;
+    }
+    if (command.metadata) {
+      patched["_bridgeMetadata"] = command.metadata;
+    }
+    return sanitizeJsonObject(patched, {
+      maxBytes: this.maxRecordBytes,
+    });
   }
 
   private async buildNativeRecord(command: AtProjectionCommand): Promise<Record<string, unknown>> {
@@ -446,6 +553,176 @@ function mergeEmbedWithResolvedMedia(
   }
 
   return mediaEmbed;
+}
+
+type KeptEmbed = { kind: "kept"; embed: Record<string, unknown> | null } | { kind: "changed" };
+
+/**
+ * Whether a post edit keeps the stored embed. Kept: the same quote, the same link card, or the
+ * same kind and number of media items (their alt text is updated in place, the one change
+ * ATProto allows in an embed). Anything else is a change to the embed.
+ */
+function keepStoredEmbed(
+  stored: Record<string, unknown> | null,
+  next: Record<string, unknown>,
+  hints: readonly AtAttachmentMediaHint[],
+): KeptEmbed {
+  const nextEmbed = toPlainObject(next["embed"]);
+  const nextMedia = describeNextMedia(nextEmbed, hints);
+  const storedType = typeof stored?.["$type"] === "string" ? stored["$type"] : null;
+
+  if (!stored) {
+    return !nextEmbed && !nextMedia ? { kind: "kept", embed: null } : { kind: "changed" };
+  }
+
+  if (storedType === "app.bsky.embed.external") {
+    const storedUri = toPlainObject(stored["external"])?.["uri"];
+    const nextUri = nextEmbed?.["$type"] === "app.bsky.embed.external"
+      ? toPlainObject(nextEmbed["external"])?.["uri"]
+      : undefined;
+    return !nextMedia && typeof storedUri === "string" && storedUri === nextUri
+      ? { kind: "kept", embed: stored }
+      : { kind: "changed" };
+  }
+
+  if (storedType === "app.bsky.embed.record") {
+    return !nextMedia && quotedUri(stored) !== null && quotedUri(stored) === quotedUri(nextEmbed)
+      ? { kind: "kept", embed: stored }
+      : { kind: "changed" };
+  }
+
+  if (storedType === "app.bsky.embed.recordWithMedia") {
+    const media = keepStoredMedia(toPlainObject(stored["media"]), nextMedia);
+    return media && quotedUri(stored) !== null && quotedUri(stored) === quotedUri(nextEmbed)
+      ? { kind: "kept", embed: { ...stored, media } }
+      : { kind: "changed" };
+  }
+
+  if (nextEmbed && (quotedUri(nextEmbed) !== null || nextEmbed["$type"] === "app.bsky.embed.external")) {
+    return { kind: "changed" };
+  }
+  const media = keepStoredMedia(stored, nextMedia);
+  return media ? { kind: "kept", embed: media } : { kind: "changed" };
+}
+
+interface NextMedia {
+  kind: "images" | "video";
+  alts: string[];
+}
+
+function describeNextMedia(
+  nextEmbed: Record<string, unknown> | null,
+  hints: readonly AtAttachmentMediaHint[],
+): NextMedia | null {
+  const embedMedia = nextEmbed?.["$type"] === "app.bsky.embed.recordWithMedia"
+    ? toPlainObject(nextEmbed["media"])
+    : nextEmbed;
+  if (embedMedia?.["$type"] === "app.bsky.embed.images" && Array.isArray(embedMedia["images"])) {
+    return {
+      kind: "images",
+      alts: embedMedia["images"].map((image) => normalizeAltText(asOptionalString(toPlainObject(image)?.["alt"]))),
+    };
+  }
+  if (embedMedia?.["$type"] === "app.bsky.embed.video") {
+    return { kind: "video", alts: [normalizeAltText(asOptionalString(embedMedia["alt"]))] };
+  }
+  const kind = selectPreferredAttachmentHintKind(hints);
+  if (kind === "video") {
+    const video = hints.find((attachment) => attachment.mediaType.toLowerCase().startsWith("video/"))!;
+    return { kind: "video", alts: [normalizeAltText(video.alt)] };
+  }
+  if (kind === "images") {
+    return {
+      kind: "images",
+      alts: hints
+        .filter((attachment) => attachment.mediaType.toLowerCase().startsWith("image/"))
+        .slice(0, 4)
+        .map((attachment) => normalizeAltText(attachment.alt)),
+    };
+  }
+  return null;
+}
+
+/** The stored media embed with alt text from the edit, or null when the media itself changed. */
+function keepStoredMedia(
+  stored: Record<string, unknown> | null,
+  next: NextMedia | null,
+): Record<string, unknown> | null {
+  if (!stored || !next) {
+    return null;
+  }
+  if (stored["$type"] === "app.bsky.embed.images" && next.kind === "images" && Array.isArray(stored["images"])) {
+    const images = stored["images"];
+    if (images.length !== next.alts.length) {
+      return null;
+    }
+    return {
+      ...stored,
+      images: images.map((image, index) => ({ ...(toPlainObject(image) ?? {}), alt: next.alts[index] ?? "" })),
+    };
+  }
+  if (stored["$type"] === "app.bsky.embed.video" && next.kind === "video") {
+    const alt = next.alts[0] ?? "";
+    const video: Record<string, unknown> = { ...stored };
+    if (alt) {
+      video["alt"] = alt;
+    } else {
+      delete video["alt"];
+    }
+    return video;
+  }
+  return null;
+}
+
+function quotedUri(embed: Record<string, unknown> | null): string | null {
+  if (!embed) {
+    return null;
+  }
+  const record = toPlainObject(embed["record"]);
+  if (embed["$type"] === "app.bsky.embed.record") {
+    return asOptionalString(record?.["uri"]) ?? null;
+  }
+  if (embed["$type"] === "app.bsky.embed.recordWithMedia") {
+    return asOptionalString(toPlainObject(record?.["record"])?.["uri"]) ?? null;
+  }
+  return null;
+}
+
+/**
+ * Self-labels after an edit: ATProto lets an edit add self-labels but not remove them, so the
+ * stored labels are kept and any new ones are added.
+ */
+function mergeSelfLabels(stored: unknown, next: unknown): Record<string, unknown> | null {
+  const storedLabels = toPlainObject(stored);
+  const nextLabels = toPlainObject(next);
+  if (!storedLabels && !nextLabels) {
+    return null;
+  }
+  const values: Array<Record<string, unknown>> = [];
+  const seen = new Set<string>();
+  for (const source of [storedLabels, nextLabels]) {
+    const list = Array.isArray(source?.["values"]) ? source["values"] : [];
+    for (const entry of list) {
+      const label = toPlainObject(entry);
+      const val = asOptionalString(label?.["val"]);
+      if (label && val && !seen.has(val)) {
+        seen.add(val);
+        values.push(label);
+      }
+    }
+  }
+  if (values.length === 0) {
+    return storedLabels;
+  }
+  return {
+    $type: "com.atproto.label.defs#selfLabels",
+    ...(storedLabels ?? nextLabels),
+    values,
+  };
+}
+
+function asOptionalString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
 }
 
 function toPlainObject(value: unknown): Record<string, unknown> | null {
