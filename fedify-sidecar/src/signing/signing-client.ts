@@ -260,6 +260,25 @@ export class SigningClient {
     );
   }
 
+  /**
+   * Short-lived service-auth token for the chat service. The pod provider
+   * builds and signs the token itself and only for allowlisted audiences and
+   * chat.bsky methods; the key never leaves it.
+   */
+  async signAtprotoServiceAuth(req: {
+    canonicalAccountId: string;
+    did: string;
+    aud: string;
+    lxm: string;
+  }): Promise<{ token: string; exp: number }> {
+    return this._callAtprotoEndpoint<{ token: string; exp: number }>(
+      "POST",
+      "/api/internal/atproto/service-auth-sign",
+      req,
+      2,
+    );
+  }
+
   async getAtprotoPublicKey(
     req: GetAtprotoPublicKeyRequest
   ): Promise<GetAtprotoPublicKeyResponse> {
