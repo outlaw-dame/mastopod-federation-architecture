@@ -17,7 +17,7 @@ interface RecordedRequest {
 
 const objects = new Map<string, { body: Buffer; headers: Record<string, string> }>();
 const requests: RecordedRequest[] = [];
-let mode: { conditional: 'honour' | 'unsupported' } = { conditional: 'honour' };
+let mode: { conditional: 'honour' | 'unsupported'; tagging?: 'reject' } = { conditional: 'honour' };
 let server: Server | undefined;
 let endpoint = '';
 let configModule: typeof import('../src/config/config.ts');
@@ -49,6 +49,13 @@ before(async () => {
     requests.push({ method: req.method || '', path, headers: req.headers });
 
     if (req.method === 'PUT') {
+      if (mode.tagging === 'reject' && req.headers['x-amz-tagging'] !== undefined) {
+        // What Cloudflare R2 answers to a header it does not implement.
+        res.statusCode = 501;
+        res.setHeader('content-type', 'application/xml');
+        res.end('<Error><Code>NotImplemented</Code><Message>Header x-amz-tagging not implemented</Message></Error>');
+        return;
+      }
       if (req.headers['if-none-match'] === '*' && mode.conditional === 'unsupported') {
         res.statusCode = 501;
         res.setHeader('content-type', 'application/xml');
@@ -113,6 +120,8 @@ function configure(overrides: Record<string, string | undefined>): void {
     S3_SECRET_ACCESS_KEY: 'test',
     S3_FORCE_PATH_STYLE: 'true',
     S3_CONDITIONAL_WRITES: undefined,
+    S3_OBJECT_TAGGING: undefined,
+    MEDIA_PRIVATE_S3_OBJECT_TAGGING: undefined,
     MEDIA_IPFS_LINKS_ENABLED: undefined,
     MEDIA_SKIP_EXISTING_OBJECTS: undefined,
     MEDIA_PRIVATE_STORE: undefined,
@@ -170,6 +179,45 @@ describe('conditional writes', () => {
     assert.equal(configModule.config.s3ConditionalWrites, true);
     configure({ S3_ENDPOINT: 'https://s3.us-east-1.amazonaws.com' });
     assert.equal(configModule.config.s3ConditionalWrites, true);
+  });
+});
+
+describe('object tags on Cloudflare R2', () => {
+  test('auto leaves tags off for R2 endpoints and on elsewhere, and can be overridden', () => {
+    configure({ S3_ENDPOINT: 'https://acct.r2.cloudflarestorage.com' });
+    assert.equal(configModule.config.s3ObjectTagging, false);
+    assert.equal(configModule.config.privateS3.objectTagging, false);
+    configure({ S3_ENDPOINT: 'https://acct.r2.cloudflarestorage.com', MEDIA_PRIVATE_S3_ENDPOINT: 'https://s3.us-east-1.amazonaws.com' });
+    assert.equal(configModule.config.s3ObjectTagging, false);
+    assert.equal(configModule.config.privateS3.objectTagging, true);
+    configure({ S3_ENDPOINT: 'https://s3.us-east-1.amazonaws.com' });
+    assert.equal(configModule.config.s3ObjectTagging, true);
+    configure({ S3_ENDPOINT: 'https://acct.r2.cloudflarestorage.com', S3_OBJECT_TAGGING: 'true' });
+    assert.equal(configModule.config.s3ObjectTagging, true);
+  });
+
+  test('a store that refuses tags still receives every upload when tagging is off', async () => {
+    configure({ S3_OBJECT_TAGGING: 'false', S3_CONDITIONAL_WRITES: 'true', MEDIA_SKIP_EXISTING_OBJECTS: 'false' });
+    mode = { conditional: 'honour', tagging: 'reject' };
+    await client.uploadToFilebase({ key: 'avatar.webp', body: Buffer.from('pic'), contentType: 'image/webp', objectClass: 'canonical-original' });
+    await client.uploadTransientToFilebase({ body: Buffer.from('raw'), contentType: 'image/png', traceId: 't2' });
+
+    const puts = requests.filter((r) => r.method === 'PUT');
+    assert.equal(puts.length, 2);
+    assert.ok(puts.every((r) => r.headers['x-amz-tagging'] === undefined));
+    assert.ok(objects.has('/media/avatar.webp'));
+  });
+
+  test('tags are still sent where supported, and a refusal names the operation and status', async () => {
+    configure({ S3_OBJECT_TAGGING: 'true', S3_CONDITIONAL_WRITES: 'false', MEDIA_SKIP_EXISTING_OBJECTS: 'false' });
+    await client.uploadToFilebase({ key: 'tagged.webp', body: Buffer.from('t'), contentType: 'image/webp' });
+    assert.match(String(requests.find((r) => r.method === 'PUT')?.headers['x-amz-tagging']), /media-class=canonical/);
+
+    mode = { conditional: 'honour', tagging: 'reject' };
+    await assert.rejects(
+      client.uploadToFilebase({ key: 'refused.webp', body: Buffer.from('r'), contentType: 'image/webp' }),
+      /PutObject refused\.webp: NotImplemented 501/
+    );
   });
 });
 
