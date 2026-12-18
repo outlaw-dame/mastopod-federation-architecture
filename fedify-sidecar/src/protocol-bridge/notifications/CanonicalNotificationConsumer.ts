@@ -92,6 +92,7 @@ const CANONICAL_KINDS = new Set<CanonicalV1Event["kind"]>([
   "PostCreate", "PostEdit", "PostDelete", "PostInteractionPolicyUpdate",
   "PollCreate", "PollEdit", "PollDelete", "PollVoteAdd",
   "ReactionAdd", "ReactionRemove", "ShareAdd", "ShareRemove",
+  "PinAdd", "PinRemove",
   "FollowAdd", "FollowRemove", "ProfileUpdate", "AccountState",
   "ReportCreate", "DirectMessage",
 ]);

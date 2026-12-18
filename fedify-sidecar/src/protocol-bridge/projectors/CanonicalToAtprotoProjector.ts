@@ -8,6 +8,7 @@ import { PostCreateToAtProjector } from "./atproto/PostCreateToAtProjector.js";
 import { PostDeleteToAtProjector } from "./atproto/PostDeleteToAtProjector.js";
 import { PostEditToAtProjector } from "./atproto/PostEditToAtProjector.js";
 import { PostInteractionPolicyUpdateToAtProjector } from "./atproto/PostInteractionPolicyUpdateToAtProjector.js";
+import { PinAddToAtProjector, PinRemoveToAtProjector } from "./atproto/PinToAtProjector.js";
 import { ProfileUpdateToAtProjector } from "./atproto/ProfileUpdateToAtProjector.js";
 import { ReactionAddToAtProjector } from "./atproto/ReactionAddToAtProjector.js";
 import { ReactionRemoveToAtProjector } from "./atproto/ReactionRemoveToAtProjector.js";
@@ -28,6 +29,8 @@ export class CanonicalToAtprotoProjector extends ProjectorRegistry<AtProjectionC
       new PollDeleteToAtProjector(),
       new PollVoteAddToAtProjector(),
       new ProfileUpdateToAtProjector(),
+      new PinAddToAtProjector(),
+      new PinRemoveToAtProjector(),
       new ReactionAddToAtProjector(),
       new ReactionRemoveToAtProjector(),
       new ShareAddToAtProjector(),

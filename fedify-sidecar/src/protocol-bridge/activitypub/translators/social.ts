@@ -3,6 +3,8 @@ import type {
   CanonicalFollowAddIntent,
   CanonicalFollowRemoveIntent,
   CanonicalIntent,
+  CanonicalPinAddIntent,
+  CanonicalPinRemoveIntent,
   CanonicalPostCreateIntent,
   CanonicalReactionAddIntent,
   CanonicalReactionRemoveIntent,
@@ -109,6 +111,76 @@ export async function translateAnnounceActivity(
   }
 
   return buildShareIntent(parsed.data, ctx, "ShareAdd");
+}
+
+/**
+ * A pin is an Add (pin) or Remove (unpin) whose target is the actor's own
+ * featured collection (toot:featured). The target must sit on the actor's
+ * origin and end in /featured, so an Add to some other collection is never
+ * read as a pin.
+ */
+export function supportsPinActivity(input: unknown): boolean {
+  const parsed = baseActivitySchema.safeParse(input);
+  if (!parsed.success || (parsed.data.type !== "Add" && parsed.data.type !== "Remove")) {
+    return false;
+  }
+  return isOwnFeaturedTarget(getActorId(parsed.data.actor), (input as Record<string, unknown>)["target"]);
+}
+
+export async function translatePinActivity(
+  input: unknown,
+  ctx: TranslationContext,
+): Promise<CanonicalIntent | null> {
+  const parsed = baseActivitySchema.safeParse(input);
+  if (!parsed.success || !supportsPinActivity(input)) {
+    return null;
+  }
+  const activity = parsed.data;
+  const targetId = extractId(activity.object);
+  if (!targetId) {
+    return null;
+  }
+
+  const now = (ctx.now ?? (() => new Date()))();
+  const sourceAccountRef = await ctx.resolveActorRef({
+    activityPubActorUri: getActorId(activity.actor),
+  });
+  const objectRef = await ctx.resolveObjectRef({
+    canonicalObjectId: targetId,
+    activityPubObjectId: targetId,
+    canonicalUrl: targetId,
+  });
+  const base = {
+    sourceProtocol: "activitypub" as const,
+    sourceEventId: activity.id,
+    sourceAccountRef,
+    createdAt: activity.published ?? now.toISOString(),
+    observedAt: now.toISOString(),
+    visibility: deriveAudience(activity.to, activity.cc),
+    provenance: toProvenance(activity.bridge, activity.id, sourceAccountRef.canonicalAccountId ?? null),
+    warnings: [],
+    object: objectRef,
+  };
+  if (activity.type === "Add") {
+    const addDraft: Omit<CanonicalPinAddIntent, "canonicalIntentId"> = { kind: "PinAdd", ...base };
+    return { ...addDraft, canonicalIntentId: buildCanonicalIntentId(addDraft) };
+  }
+  const removeDraft: Omit<CanonicalPinRemoveIntent, "canonicalIntentId"> = { kind: "PinRemove", ...base };
+  return { ...removeDraft, canonicalIntentId: buildCanonicalIntentId(removeDraft) };
+}
+
+function isOwnFeaturedTarget(actorId: string, rawTarget: unknown): boolean {
+  const targetId = extractId(rawTarget);
+  if (!targetId) {
+    return false;
+  }
+  try {
+    const target = new URL(targetId);
+    const actor = new URL(actorId);
+    return target.origin === actor.origin && target.pathname.replace(/\/+$/, "").endsWith("/featured");
+  } catch {
+    return false;
+  }
 }
 
 export async function translateFollowActivity(

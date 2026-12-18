@@ -295,6 +295,9 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
     const nativeRecord = extractNativeRecord(p, 'app.bsky.actor.profile');
     const ownerDid = await this._resolveManagedDid(mutation);
     const profileMedia = parseBridgeProfileMediaPayload(p['_bridgeProfileMedia']);
+    const patchFields = Array.isArray(p['_bridgeProfilePatch'])
+      ? (p['_bridgeProfilePatch'] as unknown[]).filter((field): field is string => typeof field === 'string')
+      : undefined;
 
     if (ownerDid && this.profileMediaStore) {
       if (profileMedia.avatar) {
@@ -326,6 +329,10 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
       identity: { id: mutation.canonicalAccountId },
       ...(nativeRecord ? { nativeRecord } : {}),
       ...(bridge ? { bridge } : {}),
+      ...(bridge && patchFields ? { patchFields } : {}),
+      ...(bridge && patchFields && _str(p['_bridgeProfileUnpinIfUri'])
+        ? { unpinIfUri: _str(p['_bridgeProfileUnpinIfUri']) }
+        : {}),
       emittedAt: now,
     };
 

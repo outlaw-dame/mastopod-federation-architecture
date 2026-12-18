@@ -103,6 +103,8 @@ function serializeIntent(intent: CanonicalIntent): CanonicalV1Event {
     intent.kind === "ReactionRemove" ||
     intent.kind === "ShareAdd" ||
     intent.kind === "ShareRemove" ||
+    intent.kind === "PinAdd" ||
+    intent.kind === "PinRemove" ||
     intent.kind === "ReportCreate" ||
     ((intent.kind === "FollowAdd" || intent.kind === "FollowRemove") && Boolean(intent.targetObject))
   ) {

@@ -210,6 +210,7 @@ import { AtRemoteBlockChecker } from "./at-adapter/blocks/AtRemoteBlockChecker.j
 import { HttpAtRemoteRepoReader } from "./at-adapter/blocks/AtRemoteRepoReader.js";
 import { AtActorPreferencesService, RedisAtActorPreferencesStore } from "./at-adapter/blocks/AtActorPreferencesService.js";
 import { AtMuteService, HttpAtPodMuteClient } from "./at-adapter/blocks/AtMuteService.js";
+import { AppViewPostViewReader, AtBookmarkService, HttpAtPodBookmarkClient } from "./at-adapter/blocks/AtBookmarkService.js";
 import { AtPrivateStateXrpc } from "./at-adapter/blocks/AtPrivateStateXrpc.js";
 import { AtPlcIdentityXrpc, HttpAtPodPlcIdentityClient } from "./at-adapter/identity/AtPlcIdentityXrpc.js";
 import { ProductionAtCommitVerifier } from "./at-adapter/ingress/ProductionAtCommitVerifier.js";
@@ -3699,6 +3700,40 @@ async function main() {
             );
           }
         }
+        // Bookmarks (app.bsky.bookmark.*) are the owner's private bookmarks in their Pod; post views come from the
+        // AppView by URI alone.
+        let atBookmarkService: AtBookmarkService | undefined;
+        if (process.env["ACTIVITYPODS_URL"] && process.env["ACTIVITYPODS_TOKEN"]) {
+          try {
+            let posts: AppViewPostViewReader | undefined;
+            try {
+              posts = new AppViewPostViewReader({
+                appViewUrl: process.env["AT_BOOKMARK_APPVIEW_URL"]
+                  || process.env["AT_THREAD_BACKFILL_APPVIEW_URL"]
+                  || "https://public.api.bsky.app",
+              });
+            } catch (error) {
+              logger.warn(
+                { error: error instanceof Error ? error.message : String(error) },
+                "ATProto bookmarks list without post views (no usable AppView URL)",
+              );
+            }
+            atBookmarkService = new AtBookmarkService({
+              pod: new HttpAtPodBookmarkClient({
+                activityPodsBaseUrl: process.env["ACTIVITYPODS_URL"],
+                bearerToken: process.env["ACTIVITYPODS_TOKEN"],
+              }),
+              identityRepo,
+              ...(posts ? { posts } : {}),
+              logger: atBlockLogger,
+            });
+          } catch (error) {
+            logger.warn(
+              { error: error instanceof Error ? error.message : String(error) },
+              "ATProto bookmarks are off (no usable ActivityPods internal endpoint)",
+            );
+          }
+        }
         // com.atproto.identity PLC methods (goat account plc ...): ActivityPods holds the rotation key, mails the
         // code, signs only allowlisted changes and submits them; without its internal endpoint they are not served.
         let atPlcIdentityXrpc: AtPlcIdentityXrpc | undefined;
@@ -3733,6 +3768,7 @@ async function main() {
                 }),
               }
             : {}),
+          ...(atBookmarkService ? { bookmarks: atBookmarkService } : {}),
           logger: atBlockLogger,
         });
         registerAtBlockInternalRoutes(app, {
