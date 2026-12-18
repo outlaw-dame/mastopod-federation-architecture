@@ -221,6 +221,37 @@ describe('object tags on Cloudflare R2', () => {
   });
 });
 
+describe('file uploads on Cloudflare R2', () => {
+  test('a file is sent with its length and no streamed trailing checksum, which R2 refuses', async () => {
+    const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const path = await import('node:path');
+    configure({ S3_CONDITIONAL_WRITES: 'false', MEDIA_SKIP_EXISTING_OBJECTS: 'false' });
+    const dir = await mkdtemp(path.join(tmpdir(), 'r2-upload-'));
+    try {
+      const filePath = path.join(dir, 'source.bin');
+      const bytes = Buffer.from('avatar bytes from a file');
+      await writeFile(filePath, bytes);
+      const { key } = await client.uploadTransientToFilebase({ filePath, contentType: 'image/png', traceId: 't3' });
+      await client.uploadFileToFilebase({ key: 'file-original.png', filePath, contentType: 'image/png' });
+
+      const puts = requests.filter((r) => r.method === 'PUT');
+      assert.equal(puts.length, 2);
+      for (const put of puts) {
+        assert.equal(put.headers['content-length'], String(bytes.byteLength));
+        assert.ok(!String(put.headers['content-encoding'] || '').includes('aws-chunked'));
+        assert.ok(!String(put.headers['x-amz-content-sha256'] || '').startsWith('STREAMING-'));
+        assert.equal(put.headers['x-amz-trailer'], undefined);
+        assert.equal(put.headers['transfer-encoding'], undefined);
+      }
+      assert.deepEqual(objects.get(`/media/${key}`)?.body, bytes);
+      assert.deepEqual(objects.get('/media/file-original.png')?.body, bytes);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('dedupe', () => {
   test('an existing object of the same size is not uploaded again', async () => {
     configure({});
