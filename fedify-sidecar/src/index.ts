@@ -70,6 +70,7 @@ import {
 import { logger } from "./utils/logger.js";
 import { ActivityPodsClient } from "./services/activitypods-client.js";
 import { registerAtXrpcRoutes, attachSubscribeReposWebSocket } from "./at-adapter/xrpc/AtXrpcFastifyBridge.js";
+import { AtChatProxy } from "./at-adapter/xrpc/AtChatProxy.js";
 import { registerAtAdminSubjectStatusRoutes } from "./at-adapter/xrpc/AtAdminSubjectStatusRoutes.js";
 import { registerOAuthRoutes } from "./at-adapter/oauth/OAuthFastifyBridge.js";
 import { OAuthParStore, OAuthAuthorizationCodeStore, OAuthRefreshTokenStore, OAuthGrantStore, OAuthDpopNonceStore, OAuthConsentChallengeStore, OAuthRateLimitStore } from "./at-adapter/oauth/OAuthRedisStores.js";
@@ -4220,6 +4221,24 @@ async function main() {
           uploadBlobMaxBytes: Number(process.env["AT_BLOB_UPLOAD_MAX_BYTES"]) || 100 * 1024 * 1024,
           ...(atPrivateStateXrpc ? { privateState: atPrivateStateXrpc } : {}),
           ...(atPlcIdentityXrpc ? { plcIdentity: atPlcIdentityXrpc } : {}),
+          // Bluesky direct messages: chat.bsky.* goes to the chat service
+          // with a service-auth token, the way Bluesky's own PDS does it.
+          // On by default; AT_CHAT_PROXY_ENABLED=false turns it off.
+          ...(process.env["AT_CHAT_PROXY_ENABLED"] === "false"
+            ? {}
+            : {
+                chatProxy: new AtChatProxy({
+                  signServiceAuth: (req) => signingClient.signAtprotoServiceAuth(req),
+                  ...(process.env["AT_CHAT_SERVICE_DIDS"]
+                    ? {
+                        serviceDids: process.env["AT_CHAT_SERVICE_DIDS"]
+                          .split(",")
+                          .map((value) => value.trim())
+                          .filter(Boolean),
+                      }
+                    : {}),
+                }),
+              }),
         });
         // Account and blob takedowns for this PDS; disabled without a token.
         registerAtAdminSubjectStatusRoutes(app, {

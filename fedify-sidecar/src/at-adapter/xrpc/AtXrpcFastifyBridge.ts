@@ -25,6 +25,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { WebSocket } from 'ws';
 import { WebSocketServer } from 'ws';
 import type { DefaultAtXrpcServer } from './AtXrpcServer.js';
+import type { AtChatProxy } from './AtChatProxy.js';
 import type { AtSessionContext, AtSessionService } from '../auth/AtSessionTypes.js';
 import type { OAuthAccessTokenVerifier } from '../oauth/OAuthTokenVerifier.js';
 import { OAUTH_IDENTITY_ROUTES, oauthScopesAllowRoute } from '../oauth/OAuthScopePolicy.js';
@@ -90,6 +91,12 @@ export interface AtXrpcFastifyBridgeOptions {
    * itself. Omitted: not registered.
    */
   plcIdentity?: AtPlcIdentityXrpc;
+
+  /**
+   * chat.bsky.* passed on to Bluesky's chat service (atproto-proxy), with an
+   * inter-service token for the caller. Omitted: not registered.
+   */
+  chatProxy?: AtChatProxy;
 }
 
 // ---------------------------------------------------------------------------
@@ -235,6 +242,31 @@ export function registerAtXrpcRoutes(
     const result = await xrpcServer.handleAuthenticatedRequest('GET', '/xrpc/com.atproto.repo.listMissingBlobs', query, sessionCtx);
     return reply.status(result.status).headers(result.headers).send(result.body);
   });
+
+  // ---- chat.bsky.*: passed on to the chat service -------------------------
+
+  if (opts.chatProxy) {
+    const chatProxy = opts.chatProxy;
+    app.route({
+      method: ['GET', 'POST'],
+      url: '/xrpc/chat.bsky.*',
+      handler: async (req: FastifyRequest, reply: FastifyReply) => {
+        const method = req.method === 'POST' ? 'POST' : 'GET';
+        const sessionCtx = await authenticate(req, reply, method);
+        if (!sessionCtx) return reply;
+        const queryIndex = req.url.indexOf('?');
+        const result = await chatProxy.handle({
+          method,
+          nsid: `chat.bsky.${(req.params as Record<string, string>)['*'] ?? ''}`,
+          rawQuery: queryIndex === -1 ? '' : req.url.slice(queryIndex + 1),
+          body: method === 'POST' ? req.body : undefined,
+          headers: req.headers,
+          session: sessionCtx,
+        });
+        return reply.status(result.status).headers(result.headers).send(result.body);
+      },
+    });
+  }
 
   // ---- Private per-account state: preferences and mutes -------------------
 

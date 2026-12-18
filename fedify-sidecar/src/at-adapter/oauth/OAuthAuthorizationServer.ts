@@ -68,7 +68,7 @@ export class OAuthAuthorizationServer implements OAuthAuthorizationServerContrac
       code_challenge_methods_supported: ['S256'],
       token_endpoint_auth_methods_supported: ['none', 'private_key_jwt'],
       dpop_signing_alg_values_supported: ['ES256'],
-      scopes_supported: ['atproto', 'blob:*/*', 'transition:generic'],
+      scopes_supported: ['atproto', 'blob:*/*', 'transition:generic', 'transition:chat.bsky'],
       client_id_metadata_document_supported: true,
     };
   }
