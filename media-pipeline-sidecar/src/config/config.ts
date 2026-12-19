@@ -131,6 +131,11 @@ function loadConfigFromEnv() {
     remoteMediaProxyBaseUrl: process.env.MEDIA_PROXY_PUBLIC_BASE_URL || '',
     /** How long a first view waits for the pipeline to fetch and process a remote file. */
     remoteMediaWaitMs: parsePositiveInt(process.env.REMOTE_MEDIA_WAIT_MS, 8000),
+    // A viewed copy older than this is fetched again in the background, so an
+    // image replaced at the same address (an avatar, a banner) is picked up.
+    remoteMediaRevalidateHours: parsePositiveInt(process.env.REMOTE_MEDIA_REVALIDATE_HOURS, 168),
+    // A refresh asked for (a profile update, a new follow) skips copies fetched this recently.
+    remoteMediaRefreshMinAgeSeconds: parsePositiveInt(process.env.REMOTE_MEDIA_REFRESH_MIN_AGE_SECONDS, 600),
     ingressMaxBodyBytes: parsePositiveInt(process.env.INGRESS_MAX_BODY_BYTES, 16384),
     streamMaxLen: parsePositiveInt(process.env.STREAM_MAX_LEN, 10000),
     dlqMaxLen: parsePositiveInt(process.env.DLQ_MAX_LEN, 50000),

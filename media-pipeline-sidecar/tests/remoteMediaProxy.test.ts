@@ -357,6 +357,60 @@ test('pinning a link-card image gives a proxy link, starts the fetch now and is 
   assert.equal((await post('/internal/remote-media/pin', { url: fresh, holder }, 'wrong')).status, 401);
 });
 
+test('refreshing a profile picture fetches it now, again when the copy is old, and skips a fresh copy', async (t) => {
+  if (!redisUp) return t.skip('no local Redis');
+  const post = (body: unknown, token = TOKEN) =>
+    fetch(`${baseUrl}/internal/remote-media/refresh`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+  const avatar = `https://social.example/avatars/${Date.now()}.png`;
+  const { remoteMediaCache } = await import('../src/remote/remoteMediaProxy.ts');
+  const remote = await remoteMediaCache();
+  const recent = `https://social.example/avatars/recent-${Date.now()}.png`;
+  await remote.record(recent, SHA, 'image/webp');
+  const answer = (await (await post({ items: [
+    { url: avatar, account: 'https://social.example/users/bob' },
+    { url: recent },
+    { url: 'file:///etc/passwd' }
+  ] })).json()) as { items: Array<{ url: string; status: string }> };
+  assert.deepEqual(answer.items.map((item) => item.status), ['fetching', 'fresh', 'invalid']);
+
+  // Copy older than the refresh window: fetched again while the old copy stays served.
+  const old = `https://social.example/headers/${Date.now()}.png`;
+  await remote.record(old, SHA, 'image/webp');
+  const entry = (await remote.lookup(old))!;
+  const { redis } = await import('../src/queue/redisClient.ts');
+  const { remoteSourceId } = await import('../src/remote/remoteMediaCache.ts');
+  await redis.set(`media:remote:src:${remoteSourceId(old)}`, JSON.stringify({ ...entry, cachedAt: new Date(Date.now() - 3_600_000).toISOString() }));
+  const again = (await (await post({ items: [{ url: old }] })).json()) as { items: Array<{ status: string }> };
+  assert.equal(again.items[0].status, 'fetching');
+  assert.equal((await remote.lookup(old))?.sha256, SHA, 'the old copy is still the one served');
+
+  assert.equal((await post({ items: [{ url: avatar }] }, 'wrong')).status, 401);
+});
+
+test('a view of a week-old copy serves it and re-checks the source once in the background', async (t) => {
+  if (!redisUp) return t.skip('no local Redis');
+  const { remoteMediaCache } = await import('../src/remote/remoteMediaProxy.ts');
+  const { redis } = await import('../src/queue/redisClient.ts');
+  const { remoteSourceId } = await import('../src/remote/remoteMediaCache.ts');
+  const remote = await remoteMediaCache();
+  const avatar = `https://social.example/avatars/old-${Date.now()}.png`;
+  await remote.record(avatar, SHA, 'image/webp');
+  const entry = (await remote.lookup(avatar))!;
+  await redis.set(`media:remote:src:${remoteSourceId(avatar)}`, JSON.stringify({ ...entry, cachedAt: new Date(Date.now() - 8 * 24 * 3_600_000).toISOString() }));
+
+  const path = new URL(await proxyLink(avatar)).pathname;
+  const first = await fetch(`${baseUrl}${path}`, { redirect: 'manual' });
+  assert.equal(first.status, 302, 'the cached copy is served at once');
+  assert.equal(first.headers.get('location'), `https://media.example/${SHA}.webp`);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(await remote.claimRevalidation(avatar), false, 'the view claimed the re-check');
+  assert.equal(await remote.claimFetch(avatar), false, 'and started the fetch');
+});
+
 test("a pinned card image is linked to the posting account, so suspending it by actor or DID reaches the copy", async (t) => {
   if (!redisUp) return t.skip('no local Redis');
   const post = (route: string, body: unknown) =>

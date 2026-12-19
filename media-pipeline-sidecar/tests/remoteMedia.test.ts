@@ -304,3 +304,30 @@ test("a pin is dated by the pinning service's clock, capped at a minute ahead of
   await cache.pin(URL_A, POST, clock.t + 365 * DAY);
   assert.equal(await cache.unpinHolder(POST, { pinnedBefore: clock.t + 61_000 }), 1);
 });
+
+test('a re-fetch that finds new bytes at the same address releases the old copy', async () => {
+  const { clock, cache, removed, remover } = setup();
+  const NEW = 'c'.repeat(64);
+  await cache.record(URL_A, SHA, 'image/webp');
+  clock.t += 8 * DAY;
+  assert.ok(cache.ageMs((await cache.lookup(URL_A))!) >= 8 * DAY);
+  await cache.record(URL_A, NEW, 'image/webp', remover);
+  assert.equal((await cache.lookup(URL_A))?.sha256, NEW);
+  assert.equal(cache.ageMs((await cache.lookup(URL_A))!), 0);
+  assert.deepEqual(removed, [SHA], 'the old copy, held by nothing else, is removed');
+
+  // Bytes still held by another source stay.
+  await cache.record(URL_B, NEW, 'image/webp');
+  await cache.record(URL_A, SHA, 'image/webp', remover);
+  assert.deepEqual(removed, [SHA], 'NEW is still held by URL_B');
+  // The same bytes again release nothing.
+  await cache.record(URL_A, SHA, 'image/webp', remover);
+  assert.deepEqual(removed, [SHA]);
+});
+
+test('a background re-check of a cached copy is claimed once per hour per source', async () => {
+  const { cache } = setup();
+  assert.equal(await cache.claimRevalidation(URL_A), true);
+  assert.equal(await cache.claimRevalidation(URL_A), false);
+  assert.equal(await cache.claimRevalidation(URL_B), true);
+});

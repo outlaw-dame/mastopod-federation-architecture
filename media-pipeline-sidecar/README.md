@@ -194,6 +194,13 @@ pipeline's processed copy. See `docs/architecture/canonical-media-asset.md` sect
   410 after a takedown; 404 for a link this service did not sign.
 - `POST /internal/remote-media/links` `{"urls": [...]}` returns signed proxy links.
 - `POST /internal/remote-media/block` and `/unblock` `{"sourceUrl"?, "sha256"?, "reason"?}`.
+- `POST /internal/remote-media/refresh` `{"items": [{"url", "account"?}]}` (up to 8): a remote profile's
+  avatar and banner when the profile changed or one of our accounts followed it. Fetched now, or again
+  when the copy is older than `REMOTE_MEDIA_REFRESH_MIN_AGE_SECONDS` (default 600), so the first view
+  doesn't wait and a replaced image is picked up.
+- `REMOTE_MEDIA_REVALIDATE_HOURS` (default 168): a view of a copy older than this still gets the copy, and
+  the source is fetched again in the background (once an hour per source at most). New bytes at the same
+  address replace the copy, and the old bytes are removed once nothing else holds them.
 - `REMOTE_MEDIA_RETENTION_DAYS` (default 45): media not viewed for that long is dropped and fetched again
   on the next view. Bytes a local account also holds are kept.
 - Settings: `MEDIA_PROXY_SECRET` (enables the proxy and the eviction timer), `MEDIA_PROXY_PUBLIC_BASE_URL`.
