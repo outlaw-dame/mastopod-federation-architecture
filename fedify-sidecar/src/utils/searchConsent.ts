@@ -127,7 +127,30 @@ export function getIndexableValue(actor: unknown): boolean | null {
   return null;
 }
 
-const SEARCH_OPTOUT_TAGS = new Set(["noindex", "nosearch", "nobot", "nobots", "noscrape"]);
+/**
+ * Community tags that ask not to be indexed, crawled, scraped or used for AI,
+ * compared in lower case (#NoAI and #noai are one tag). An actor or post with
+ * one in its bio, text or tags is kept out of public search and discovery,
+ * even when it is otherwise indexable.
+ */
+export const SEARCH_OPTOUT_TAGS: ReadonlySet<string> = new Set([
+  "noai", "noindex", "noindexing", "nocrawl", "nocrawling", "noscrape", "noscraping",
+  "nobot", "nobots", "robotstxt", "nollm", "nollms", "nosearch",
+]);
+
+/** Whether any of these hashtags (any case, with or without #) is a no-indexing tag. */
+export function hasSearchOptOutTag(tags: Iterable<string>): boolean {
+  for (const tag of tags) {
+    if (SEARCH_OPTOUT_TAGS.has(tag.replace(/^#+/u, "").toLowerCase())) return true;
+  }
+  return false;
+}
+
+/** Whether this text (HTML or plain) carries a no-indexing hashtag. */
+export function textHasSearchOptOutTag(text: unknown): boolean {
+  if (typeof text !== "string" || !text) return false;
+  return hasSearchOptOutTag(extractHashtagsFromText(text.replace(/<[^>]*>/gu, " ")));
+}
 
 function booleanFlag(value: unknown): boolean | null {
   return value === true || value === "true" ? true : value === false || value === "false" ? false : null;
@@ -144,7 +167,7 @@ export function hasPublicSearchOptOut(value: unknown): boolean {
     const text = record[field];
     if (typeof text === "string") tags.push(...extractHashtagsFromText(text.replace(/<[^>]*>/gu, " ")));
   }
-  return tags.some(tag => SEARCH_OPTOUT_TAGS.has(tag));
+  return hasSearchOptOutTag(tags);
 }
 
 export function normalizeSearchableByForOutput(

@@ -68,6 +68,8 @@ import {
   OriginReconciliationWorker,
 } from "./delivery/origin-reconciliation-worker.js";
 import { logger } from "./utils/logger.js";
+import { createDiscovery } from "./discovery/createDiscovery.js";
+import { registerDiscoveryRoutes } from "./discovery/routes.js";
 import { ActivityPodsClient } from "./services/activitypods-client.js";
 import { registerAtXrpcRoutes, attachSubscribeReposWebSocket } from "./at-adapter/xrpc/AtXrpcFastifyBridge.js";
 import { AtChatProxy } from "./at-adapter/xrpc/AtChatProxy.js";
@@ -2438,6 +2440,34 @@ async function main() {
       capabilityGate,
       checkStreamEntitlement,
     });
+
+    // Follow suggestions for interest hashtags (POST /internal/discovery/suggestions), used by Memory's onboarding.
+    if (queue && config.sidecarToken) {
+      try {
+        const discoveryFetch = createSidecarRemoteFetchService({
+          rateLimitPrefix: "discovery",
+          perDomainPerMinute: 30,
+          maxBytes: 512 * 1024,
+          timeoutMs: 5000,
+        });
+        if (!remoteFetchCacheRedis) {
+          remoteFetchCacheRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+        }
+        registerDiscoveryRoutes(app, {
+          sidecarToken: config.sidecarToken,
+          suggestions: createDiscovery({
+            content: openSearchReader as any,
+            ap: discoveryFetch,
+            cache: remoteFetchCacheRedis as any,
+            userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
+            logger,
+          }),
+          logger,
+        });
+      } catch (error) {
+        logger.error("Discovery suggestions are off: setup failed", { error: error instanceof Error ? error.message : String(error) });
+      }
+    }
 
     const enableFep3ab2Streaming = (process.env["ENABLE_FEP_3AB2_STREAMING"] ?? "true") !== "false";
     if (enableFep3ab2Streaming) {

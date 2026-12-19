@@ -1,0 +1,215 @@
+/**
+ * Follow suggestions for a set of interest hashtags, on both protocols.
+ *
+ * Where candidates come from:
+ *  - posts_tag: authors of recent public posts with those hashtags in
+ *    public-content-v1, which holds what our relays bring in from the wider
+ *    fediverse and what the firehose brings in from ATProto. The index only
+ *    holds posts whose authors allowed search.
+ *  - featured_tag: a candidate whose Mastodon featured hashtags include one of
+ *    the interest's tags ranks first; featured tags say what an account is about.
+ *  - popular: FediDB's most followed accounts, a few slots after the matches.
+ *
+ * Every candidate then passes AccountConsentChecker (indexable on ActivityPub,
+ * not hidden from logged-out viewers on ATProto, no no-indexing tag in its bio or
+ * pinned posts). A candidate that can't be checked in time is left out, not
+ * suggested unchecked. The caller sends only hashtags: nothing about who asks.
+ */
+import { createHash } from "node:crypto";
+import type { AccountConsentChecker, DiscoveryCache, SuggestableAccount } from "./AccountConsent.js";
+import type { PopularAccounts } from "./PopularAccounts.js";
+
+export type SuggestionReason = "featured_tag" | "posts_tag" | "popular";
+
+export interface Suggestion extends Omit<SuggestableAccount, "featuredTags"> {
+  reason: SuggestionReason;
+  /** The asked hashtags this account matched. */
+  tags: string[];
+}
+
+export interface ContentSearch {
+  search(params: { index: string; body: Record<string, unknown> }): Promise<{ body: any }>;
+}
+
+export const MAX_TAGS = 200;
+export const MAX_LIMIT = 50;
+const TAG_PATTERN = /^[\p{L}\p{N}_]{1,100}$/u;
+const RESULT_TTL_SECONDS = 10 * 60;
+const WINDOW_DAYS = 30;
+/** Authors read from the index per protocol. */
+const AUTHORS_PER_PROTOCOL = 60;
+/** At most this many accounts are checked per request; the rest wait for the next ask (their answers are kept). */
+const MAX_CHECKS = 48;
+const CONCURRENCY = 6;
+const POPULAR_SLOTS = 5;
+
+/** Lower case, no #, letters/digits/underscore only, without repeats. Exported for tests. */
+export function normalizeTags(input: unknown): string[] {
+  if (!Array.isArray(input)) return [];
+  const out = new Set<string>();
+  for (const value of input) {
+    if (typeof value !== "string") continue;
+    const tag = value.trim().replace(/^#+/u, "").normalize("NFKC").toLowerCase();
+    if (TAG_PATTERN.test(tag)) out.add(tag);
+    if (out.size >= MAX_TAGS) break;
+  }
+  return [...out];
+}
+
+interface Candidate {
+  protocol: "ap" | "at";
+  id: string;
+  posts: number;
+  tags: Set<string>;
+  popularRank?: number;
+}
+
+async function mapLimited<T, R>(items: T[], limit: number, deadline: number, fn: (item: T) => Promise<R>): Promise<(R | undefined)[]> {
+  const results: (R | undefined)[] = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length && Date.now() < deadline) {
+      const index = next++;
+      results[index] = await fn(items[index]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
+
+export class SuggestionService {
+  constructor(private readonly deps: {
+    content: ContentSearch;
+    contentIndex?: string;
+    consent: AccountConsentChecker;
+    popular?: PopularAccounts | null;
+    cache: DiscoveryCache;
+    /** Time allowed for checking accounts, so the answer comes back before the caller gives up. */
+    budgetMs?: number;
+    now?: () => number;
+    logger?: { warn(message: string, meta?: Record<string, unknown>): void };
+  }) {}
+
+  async suggest(tags: string[], limit: number): Promise<Suggestion[]> {
+    const wanted = normalizeTags(tags);
+    const size = Math.max(1, Math.min(MAX_LIMIT, Math.floor(limit) || 20));
+    if (!wanted.length) return [];
+
+    const key = `discovery:suggest:v1:${createHash("sha256").update(`${size}\n${[...wanted].sort().join("\n")}`).digest("hex")}`;
+    const hit = await this.deps.cache.get(key).catch(() => null);
+    if (hit) {
+      try { return JSON.parse(hit) as Suggestion[]; } catch { /* rebuild */ }
+    }
+
+    const now = this.deps.now ?? Date.now;
+    const deadline = now() + (this.deps.budgetMs ?? 6000);
+    const [authors, popular] = await Promise.all([this.taggedAuthors(wanted), this.popularLeads()]);
+
+    // Interest matches first (most posts with the tags), then a few popular accounts.
+    const ranked = authors.sort((a, b) => b.tags.size - a.tags.size || b.posts - a.posts).slice(0, MAX_CHECKS - POPULAR_SLOTS * 2);
+    const seen = new Set(ranked.map((c) => `${c.protocol}:${c.id}`));
+    for (const lead of popular) {
+      if (seen.has(`ap:${lead.id}`)) continue;
+      seen.add(`ap:${lead.id}`);
+      ranked.push(lead);
+    }
+
+    const answers = await mapLimited(ranked, CONCURRENCY, deadline, async (candidate) =>
+      candidate.protocol === "ap" ? this.deps.consent.checkActor(candidate.id) : this.deps.consent.checkDid(candidate.id),
+    );
+
+    const matched: { suggestion: Suggestion; score: number }[] = [];
+    const popularOut: Suggestion[] = [];
+    const ids = new Set<string>();
+    ranked.forEach((candidate, index) => {
+      const answer = answers[index];
+      if (!answer?.ok) return;
+      const account = answer.account;
+      const identity = account.actorUri ?? account.did!;
+      if (ids.has(identity)) return;
+      ids.add(identity);
+      const featured = account.featuredTags.filter((tag) => wanted.includes(tag));
+      const tagsMatched = [...new Set([...candidate.tags, ...featured])];
+      const { featuredTags: _featured, ...shown } = account;
+      if (candidate.popularRank !== undefined && !tagsMatched.length) {
+        popularOut.push({ ...shown, reason: "popular", tags: [] });
+        return;
+      }
+      matched.push({
+        suggestion: { ...shown, reason: featured.length ? "featured_tag" : "posts_tag", tags: tagsMatched.slice(0, 10) },
+        score: featured.length * 3 + tagsMatched.length + Math.log1p(candidate.posts),
+      });
+    });
+    matched.sort((a, b) => b.score - a.score);
+
+    const result = [
+      ...matched.slice(0, Math.max(0, size - Math.min(POPULAR_SLOTS, popularOut.length))).map((m) => m.suggestion),
+    ];
+    for (const account of popularOut) {
+      if (result.length >= size) break;
+      result.push(account);
+    }
+    // Keep only a complete answer, so a slow first ask doesn't fix a short list for ten minutes.
+    if (now() < deadline) await this.deps.cache.set(key, JSON.stringify(result), "EX", RESULT_TTL_SECONDS).catch(() => undefined);
+    return result;
+  }
+
+  private async taggedAuthors(tags: string[]): Promise<Candidate[]> {
+    const since = new Date((this.deps.now ?? Date.now)() - WINDOW_DAYS * 24 * 60 * 60 * 1000).toISOString();
+    const authorAgg = (field: string) => ({
+      terms: { field, size: AUTHORS_PER_PROTOCOL },
+      aggs: { tags: { terms: { field: "tags", include: tags, size: 10 } } },
+    });
+    let response: { body: any };
+    try {
+      response = await this.deps.content.search({
+        index: this.deps.contentIndex ?? "public-content-v1",
+        body: {
+          size: 0,
+          query: {
+            bool: {
+              filter: [
+                { terms: { tags } },
+                { term: { isDeleted: false } },
+                { range: { createdAt: { gte: since } } },
+              ],
+            },
+          },
+          aggs: {
+            ap: { filter: { exists: { field: "author.apUri" } }, aggs: { authors: authorAgg("author.apUri") } },
+            at: {
+              filter: { bool: { must: [{ exists: { field: "author.did" } }], must_not: [{ exists: { field: "author.apUri" } }] } },
+              aggs: { authors: authorAgg("author.did") },
+            },
+          },
+        },
+      });
+    } catch (error) {
+      this.deps.logger?.warn("discovery: tag search failed", { error: error instanceof Error ? error.message : String(error) });
+      return [];
+    }
+    const out: Candidate[] = [];
+    for (const protocol of ["ap", "at"] as const) {
+      for (const bucket of response.body?.aggregations?.[protocol]?.authors?.buckets ?? []) {
+        if (typeof bucket?.key !== "string") continue;
+        out.push({
+          protocol,
+          id: bucket.key,
+          posts: Number(bucket.doc_count) || 0,
+          tags: new Set((bucket.tags?.buckets ?? []).map((b: any) => String(b.key))),
+        });
+      }
+    }
+    return out;
+  }
+
+  private async popularLeads(): Promise<Candidate[]> {
+    if (!this.deps.popular) return [];
+    const leads = (await this.deps.popular.leads()).slice(0, POPULAR_SLOTS * 2);
+    const actors = await Promise.all(leads.map((lead) => this.deps.popular!.actorFor(lead).catch(() => null)));
+    return leads.flatMap((lead, index) => {
+      const actor = actors[index];
+      return actor ? [{ protocol: "ap" as const, id: actor, posts: 0, tags: new Set<string>(), popularRank: lead.rank }] : [];
+    });
+  }
+}
