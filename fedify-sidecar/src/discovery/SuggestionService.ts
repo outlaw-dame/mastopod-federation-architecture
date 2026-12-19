@@ -42,6 +42,7 @@ const AUTHORS_PER_PROTOCOL = 60;
 const MAX_CHECKS = 48;
 const CONCURRENCY = 6;
 const POPULAR_SLOTS = 5;
+const POPULAR_WAIT_MS = 2000;
 
 /** Lower case, no #, letters/digits/underscore only, without repeats. Exported for tests. */
 export function normalizeTags(input: unknown): string[] {
@@ -103,7 +104,12 @@ export class SuggestionService {
 
     const now = this.deps.now ?? Date.now;
     const deadline = now() + (this.deps.budgetMs ?? 6000);
-    const [authors, popular] = await Promise.all([this.taggedAuthors(wanted), this.popularLeads()]);
+    // Popular accounts are a garnish: a slow FediDB or WebFinger answer doesn't hold up the list.
+    const popularInTime = Promise.race([
+      this.popularLeads().catch(() => [] as Candidate[]),
+      new Promise<Candidate[]>((resolve) => setTimeout(() => resolve([]), POPULAR_WAIT_MS).unref?.()),
+    ]);
+    const [authors, popular] = await Promise.all([this.taggedAuthors(wanted), popularInTime]);
 
     // Interest matches first (most posts with the tags), then a few popular accounts.
     const ranked = authors.sort((a, b) => b.tags.size - a.tags.size || b.posts - a.posts).slice(0, MAX_CHECKS - POPULAR_SLOTS * 2);
