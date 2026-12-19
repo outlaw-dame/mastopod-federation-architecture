@@ -388,6 +388,16 @@ test('refreshing a profile picture fetches it now, again when the copy is old, a
   assert.equal(again.items[0].status, 'fetching');
   assert.equal((await remote.lookup(old))?.sha256, SHA, 'the old copy is still the one served');
 
+  // A pinned copy (a post's card image) stays as it was, however old.
+  const pinnedOld = `https://social.example/cards/${Date.now()}.png`;
+  await remote.record(pinnedOld, SHA, 'image/webp');
+  await remote.pin(pinnedOld, `https://pod.example/alice/data/notes/pin-${Date.now()}`);
+  const pinnedEntry = (await remote.lookup(pinnedOld))!;
+  await redis.set(`media:remote:src:${remoteSourceId(pinnedOld)}`, JSON.stringify({ ...pinnedEntry, cachedAt: new Date(Date.now() - 3_600_000).toISOString() }));
+  const kept = (await (await post({ items: [{ url: pinnedOld }] })).json()) as { items: Array<{ status: string }> };
+  assert.equal(kept.items[0].status, 'fresh');
+  assert.equal(await remote.claimFetch(pinnedOld), true, 'no fetch was started');
+
   assert.equal((await post({ items: [{ url: avatar }] }, 'wrong')).status, 401);
 });
 

@@ -198,8 +198,10 @@ export async function handleRemoteMediaProxy(request: IncomingMessage, response:
   // A copy fetched long ago is fetched again in the background, so an image
   // replaced at the same address is picked up; this view still gets the copy
   // it has. Same limits as any view's fetch, and one fetch per source at a time.
+  // A pinned copy (a post's card image) stays the image as it was when the post was made.
   if (entry && remote.ageMs(entry) > config.remoteMediaRevalidateHours * 3_600_000) {
     void (async () => {
+      if (await remote.isPinned(sourceUrl)) return;
       // Once an hour per source at most, so views of a stale copy don't use up the host's fetch budget.
       if (await remote.claimRevalidation(sourceUrl)) await startRemoteFetch(remote, sourceUrl, { refetch: true });
     })().catch((error) => {
@@ -388,7 +390,8 @@ export async function handleRemoteMediaInternal(request: IncomingMessage, respon
           const entry = await remote.lookup(source);
           if (await remote.isBlocked(source, entry?.sha256, typeof account === 'string' ? account : undefined)) {
             status = 'blocked';
-          } else if (entry && remote.ageMs(entry) < minAgeMs && (await loadAsset(entry.sha256))) {
+          } else if (entry && (await loadAsset(entry.sha256)) && (remote.ageMs(entry) < minAgeMs || (await remote.isPinned(source)))) {
+            // Fetched moments ago, or pinned by a post (kept as it was when the post was made).
             status = 'fresh';
           } else {
             status = (await startRemoteFetch(remote, source, { refetch: true })) ? 'fetching' : 'deferred';
