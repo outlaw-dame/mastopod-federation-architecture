@@ -172,3 +172,48 @@ describe("discarded remote response streams", () => {
     expect(body.destroyed).toBe(true);
   });
 });
+
+describe("signed reads and failure reasons", () => {
+  it("signs every hop, including a same-origin redirect, with its own target", async () => {
+    requestMock
+      .mockResolvedValueOnce(response(301, "", { location: "/users/alice-moved" }))
+      .mockResolvedValueOnce(response(200, { id: "https://remote.example/users/alice-moved" }));
+    const sign = vi.fn(async (url: string) => ({ date: "d", signature: `sig:${url}` }));
+
+    const result = await fetchRemoteActivityPubDocument("https://remote.example/users/alice", { ...options, sign });
+
+    expect(result?.resolvedUrl).toBe("https://remote.example/users/alice-moved");
+    expect(sign.mock.calls.map((call) => call[0])).toEqual([
+      "https://remote.example/users/alice",
+      "https://remote.example/users/alice-moved",
+    ]);
+    expect(requestMock.mock.calls[0]?.[1]).toMatchObject({
+      headers: { date: "d", signature: "sig:https://remote.example/users/alice" },
+    });
+    expect(requestMock.mock.calls[1]?.[1]).toMatchObject({
+      headers: { date: "d", signature: "sig:https://remote.example/users/alice-moved" },
+    });
+  });
+
+  it("reports why a fetch failed: refused, unavailable, network error, invalid body", async () => {
+    const failures: unknown[] = [];
+    const onFailure = (failure: unknown) => failures.push(failure);
+    requestMock
+      .mockResolvedValueOnce(response(401, "no"))
+      .mockResolvedValueOnce(response(503, "busy"))
+      .mockRejectedValueOnce(new Error("ECONNRESET"))
+      .mockResolvedValueOnce(response(200, "not json"));
+
+    for (let i = 0; i < 4; i += 1) {
+      await expect(
+        fetchRemoteActivityPubDocument("https://remote.example/key", { ...options, onFailure }),
+      ).resolves.toBeNull();
+    }
+    expect(failures).toEqual([
+      { kind: "refused", status: 401, signed: false },
+      { kind: "unavailable", status: 503, signed: false },
+      { kind: "unavailable", signed: false },
+      { kind: "invalid", status: 200, signed: false },
+    ]);
+  });
+});

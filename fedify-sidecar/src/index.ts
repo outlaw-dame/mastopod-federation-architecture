@@ -1182,6 +1182,17 @@ async function main() {
     const signingClient = createSigningClient();
     logger.info("Signing client initialized");
 
+    // Inbound signature verification signs its key/actor-document GETs with
+    // the same Pod signing API, so senders in authorized-fetch/secure mode
+    // (Mastodon secure mode, GoToSocial, Bonfire) answer them. The local
+    // recipient signs when the inbox names one; otherwise the instance actor.
+    const inboundKeyFetchInstanceActorUri =
+      config.apRelayLocalActorUri || `https://${config.domain}/users/relay`;
+    const signInboundKeyFetch = async (actorUri: string, url: string) => {
+      const result = await signingClient.signOne({ actorUri, method: "GET", targetUrl: url });
+      return result.ok ? { date: result.signedHeaders.date, signature: result.signedHeaders.signature } : null;
+    };
+
     // Signed, policy-screened remote reads. One factory so ActivityPods'
     // remote-fetch route and relay Announce hydration share the egress policy,
     // blocks, subject rules and short read cache, each with its own per-domain
@@ -1839,6 +1850,8 @@ async function main() {
 
       inboundWorker = createInboundWorker(queue, redpanda, {
         capabilityGate,
+        keyFetchSigner: signInboundKeyFetch,
+        keyFetchInstanceActorUri: inboundKeyFetchInstanceActorUri,
         ...(relayAnnounceHydrator ? { relayAnnounceHydrator } : {}),
         ...(relayActorUris.size > 0 ? { relayActorUris } : {}),
         fedifyRuntimeIntegrationEnabled: config.enableFedifyRuntimeIntegration,

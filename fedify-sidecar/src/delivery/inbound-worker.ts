@@ -18,7 +18,7 @@ import { HandlerProgress } from "./handler-progress.js";
 import { request } from "undici";
 import { createHash, randomUUID } from "node:crypto";
 import { verifyLegacyHttpSignature } from "./legacy-http-signature-verifier.js";
-import { fetchRemoteActivityPubDocument } from "../federation/fep8fcf/RemoteKeyDocumentFetcher.js";
+import { InboundKeyDocumentLoader, type KeyFetchSigner } from "./inbound-key-document-loader.js";
 import {
   RedisStreamsQueue,
   InboundEnvelope,
@@ -106,6 +106,18 @@ export interface InboundWorkerConfig {
    * followers collection URL when a digest mismatch is detected.
    */
   followersSyncSigningClient?: SigningClient;
+  /**
+   * Signs the GETs that fetch a sender's actor/key document while verifying
+   * its HTTP Signature (the Pod's internal signing API, same as
+   * RemoteFetchService). Secure-mode servers refuse unsigned key fetches.
+   * Without it key documents are fetched unsigned.
+   */
+  keyFetchSigner?: KeyFetchSigner;
+  /**
+   * Actor that signs a key fetch when the delivery's inbox names no local
+   * recipient (shared inbox): the sidecar's instance/relay actor.
+   */
+  keyFetchInstanceActorUri?: string;
   /**
    * Public hostname of this sidecar (e.g. "social.example.com").
    * Used to construct canonical local actor URIs for FEP-8fcf request signing.
@@ -642,6 +654,7 @@ export class InboundWorker {
   private isRunning = false;
   private activeJobs = 0;
   private readonly handlerProgress = new HandlerProgress();
+  private readonly keyDocumentLoader: InboundKeyDocumentLoader;
 
   getHandlerProgress() { return this.handlerProgress.snapshot(); }
 
@@ -656,6 +669,18 @@ export class InboundWorker {
     this.adapter = config.fedifyRuntimeIntegrationEnabled
       ? (config.adapter ?? NoopFederationRuntimeAdapter)
       : NoopFederationRuntimeAdapter;
+    this.keyDocumentLoader = new InboundKeyDocumentLoader({
+      cache: {
+        get: (url) => this.queue.getCachedActorDoc(url),
+        set: (url, document, ttlSeconds) => this.queue.cacheActorDoc(url, document, ttlSeconds),
+      },
+      userAgent: config.userAgent,
+      timeoutMs: config.requestTimeoutMs,
+      maxResponseBytes: REMOTE_DOCUMENT_MAX_BYTES,
+      ...(config.actorCacheTtlMs !== undefined ? { cacheTtlMs: config.actorCacheTtlMs } : {}),
+      ...(config.keyFetchSigner ? { signer: config.keyFetchSigner } : {}),
+      ...(config.keyFetchInstanceActorUri ? { instanceActorUri: config.keyFetchInstanceActorUri } : {}),
+    });
   }
 
   /**
@@ -2094,8 +2119,11 @@ export class InboundWorker {
    * never the key document's self-declared owner.
    */
   protected async verifySignature(envelope: InboundEnvelope): Promise<VerificationResult> {
+    // Sign the key fetch as the delivery's local recipient when the inbox
+    // names one; the loader falls back to the instance actor, then unsigned.
+    const signAs = this.deriveLocalActorUriFromInboxPath(envelope.path);
     const result = await verifyLegacyHttpSignature(envelope, {
-      fetchDocument: (url, options) => this.fetchActorDocument(url, options),
+      fetchDocument: (url, options) => this.fetchActorDocument(url, { ...options, signAs }),
       timeWindowMs: this.config.signatureTimeWindowMs,
     });
     if (result.valid && result.actorUri) {
@@ -2109,46 +2137,14 @@ export class InboundWorker {
    *
    * Goes through the shared SSRF-guarded egress policy (DNS resolution
    * checked and pinned, private/loopback addresses refused, same-origin
-   * redirects only) with a hard response-size cap.
+   * redirects only) with a hard response-size cap, signed as `signAs` (or the
+   * instance actor) when a key-fetch signer is configured.
    */
   private async fetchActorDocument(
     url: string,
-    options: { bypassCache?: boolean } = {},
+    options: { bypassCache?: boolean; signAs?: string | null } = {},
   ): Promise<any | null> {
-    const fetchUrl = url.includes("#") ? (url.split("#")[0] ?? null) : url;
-    if (!fetchUrl) {
-      return null;
-    }
-
-    if (!options.bypassCache) {
-      const cached = await this.queue.getCachedActorDoc(fetchUrl);
-      if (cached) {
-        return cached;
-      }
-    }
-
-    try {
-      const fetched = await fetchRemoteActivityPubDocument(fetchUrl, {
-        userAgent: this.config.userAgent,
-        timeoutMs: this.config.requestTimeoutMs,
-        maxResponseBytes: REMOTE_DOCUMENT_MAX_BYTES,
-      });
-      if (!fetched) {
-        logger.warn("Failed to fetch verification document", { fetchUrl });
-        return null;
-      }
-
-      await this.queue.cacheActorDoc(
-        fetchUrl,
-        fetched.document,
-        Math.ceil((this.config.actorCacheTtlMs ?? 3_600_000) / 1000),
-      );
-
-      return fetched.document;
-    } catch (err: any) {
-      logger.error("Error fetching verification document", { fetchUrl, error: err.message });
-      return null;
-    }
+    return this.keyDocumentLoader.fetch(url, options);
   }
 
   /**
