@@ -199,8 +199,8 @@ describe("AtThreadBackfill", () => {
   });
 
   it("a later look at a first post brings in its thread's replies", async () => {
-    const root = "at://did:plc:rootaaaaaaaaaaaaaaaaaaaaa/app.bsky.feed.post/1";
-    const reply = "at://did:plc:replyaaaaaaaaaaaaaaaaaaaa/app.bsky.feed.post/2";
+    const root = "at://did:plc:rootaaaaaaaaaaaaaaaaaaaa/app.bsky.feed.post/1";
+    const reply = "at://did:plc:replyaaaaaaaaaaaaaaaaaaa/app.bsky.feed.post/2";
     const index: AtThreadIndex = { listThread: vi.fn(async () => ({ posts: [root, reply], counts: new Map(), hidden: new Set<string>() })) };
     const { backfill, published } = harness({ index });
     await backfill.triggerFromRoot(root);
@@ -209,7 +209,7 @@ describe("AtThreadBackfill", () => {
   });
 
   it("reads a quoted post from its author's repo, one step", async () => {
-    const quoted = "at://did:plc:quotedaaaaaaaaaaaaaaaaaaa/app.bsky.feed.post/3";
+    const quoted = "at://did:plc:quotedaaaaaaaaaaaaaaaaaa/app.bsky.feed.post/3";
     const { backfill, published } = harness();
     expect(await backfill.fetchQuoted({ embed: { $type: "app.bsky.embed.record", record: { uri: quoted, cid: "x" } } })).toBe(true);
     expect(published.map((p) => p.route)).toEqual(["quote"]);

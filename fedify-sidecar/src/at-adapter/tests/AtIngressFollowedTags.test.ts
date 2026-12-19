@@ -73,13 +73,13 @@ describe('followed hashtags on the ATProto relays', () => {
 
 
 describe('quoted ATProto posts', () => {
-  const QUOTED = 'at://did:plc:quotedaaaaaaaaaaaaaaaaaaa/app.bsky.feed.post/3kq';
+  const QUOTED = 'at://did:plc:quotedaaaaaaaaaaaaaaaaaa/app.bsky.feed.post/3kq';
   it('finds the quoted post in a record embed or a record with media', () => {
     expect(quotedUriOf({ embed: { $type: 'app.bsky.embed.record', record: { uri: QUOTED, cid: 'x' } } })).toBe(QUOTED);
     expect(quotedUriOf({ embed: { $type: 'app.bsky.embed.recordWithMedia', record: { record: { uri: QUOTED, cid: 'x' } }, media: {} } })).toBe(QUOTED);
   });
   it('ignores embeds that are not posts', () => {
-    expect(quotedUriOf({ embed: { $type: 'app.bsky.embed.record', record: { uri: 'at://did:plc:quotedaaaaaaaaaaaaaaaaaaa/app.bsky.graph.list/1' } } })).toBeNull();
+    expect(quotedUriOf({ embed: { $type: 'app.bsky.embed.record', record: { uri: 'at://did:plc:quotedaaaaaaaaaaaaaaaaaa/app.bsky.graph.list/1' } } })).toBeNull();
     expect(quotedUriOf({ embed: { $type: 'app.bsky.embed.images', images: [] } })).toBeNull();
     expect(quotedUriOf({})).toBeNull();
   });
