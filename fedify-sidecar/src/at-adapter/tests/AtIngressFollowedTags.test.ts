@@ -7,6 +7,7 @@ import {
   type LocalAtDidDirectory,
 } from '../ingress/AtIngressRelevancePolicy.js';
 import { blocksMayHaveFollowedTag, recordHasFollowedTag } from '../../discovery/FollowedTags.js';
+import { quotedUriOf } from '../ingress/AtThreadBackfill.js';
 
 const STRANGER = 'did:plc:strangercccccccccccccccc';
 
@@ -67,5 +68,19 @@ describe('followed hashtags on the ATProto relays', () => {
     expect(blocksMayHaveFollowedTag(blocksFor(post('ai without a hash')), tags)).toBe(false);
     expect(blocksMayHaveFollowedTag(blocksFor(post('#AI')), new Set())).toBe(false);
     expect(recordHasFollowedTag(post('x', ['ArtificialIntelligence']), new Set(['artificialintelligence']))).toBe(true);
+  });
+});
+
+
+describe('quoted ATProto posts', () => {
+  const QUOTED = 'at://did:plc:quotedaaaaaaaaaaaaaaaaaaa/app.bsky.feed.post/3kq';
+  it('finds the quoted post in a record embed or a record with media', () => {
+    expect(quotedUriOf({ embed: { $type: 'app.bsky.embed.record', record: { uri: QUOTED, cid: 'x' } } })).toBe(QUOTED);
+    expect(quotedUriOf({ embed: { $type: 'app.bsky.embed.recordWithMedia', record: { record: { uri: QUOTED, cid: 'x' } }, media: {} } })).toBe(QUOTED);
+  });
+  it('ignores embeds that are not posts', () => {
+    expect(quotedUriOf({ embed: { $type: 'app.bsky.embed.record', record: { uri: 'at://did:plc:quotedaaaaaaaaaaaaaaaaaaa/app.bsky.graph.list/1' } } })).toBeNull();
+    expect(quotedUriOf({ embed: { $type: 'app.bsky.embed.images', images: [] } })).toBeNull();
+    expect(quotedUriOf({})).toBeNull();
   });
 });

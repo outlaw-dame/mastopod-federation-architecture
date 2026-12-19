@@ -45,6 +45,8 @@ import type {
   VerifiedOriginPost,
 } from "../federation/conversation-backfill/ConversationBackfillService.js";
 import { verifyOriginPost } from "../federation/conversation-backfill/ConversationBackfillService.js";
+import { extractQuoteUri } from "../federation/conversation-backfill/apRefs.js";
+import type { ConversationRecheck } from "../federation/conversation-backfill/ConversationRecheck.js";
 import type { OriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
 import type { OriginReconciliationService } from "../federation/origin-reconciliation/OriginReconciliationService.js";
 import type { MRFAdminStore } from "../admin/mrf/store.js";
@@ -154,6 +156,8 @@ export interface InboundWorkerConfig {
    * Stream2. Fire-and-forget; failures never affect the inbound path.
    */
   conversationBackfillService?: ConversationBackfillService;
+  /** A later look at first posts that came in from a hashtag relay (ConversationRecheck). */
+  conversationRecheck?: ConversationRecheck;
   /**
    * Reads a post from its own server (RemoteFetchService#fetch). Used to
    * confirm what origin reconciliation found: its Update/Delete carries no
@@ -656,6 +660,12 @@ export class InboundWorker {
     this.adapter = config.fedifyRuntimeIntegrationEnabled
       ? (config.adapter ?? NoopFederationRuntimeAdapter)
       : NoopFederationRuntimeAdapter;
+    // The later look at a first post: its thread, as when someone opens it.
+    const backfill = config.conversationBackfillService;
+    if (config.conversationRecheck && backfill) {
+      config.conversationRecheck.register("ap", (postId) =>
+        backfill.trigger({ postId, includeNewThreads: true }, this.conversationBackfillSink(`recheck:${postId}`)));
+    }
   }
 
   /**
@@ -2399,9 +2409,17 @@ export class InboundWorker {
     if (!service) return;
     const type = activity?.type;
     let input: { deliveredPost?: Record<string, unknown>; postId?: string } | null = null;
+    // The post a post quotes, read from its own server (one fetch; when that post
+    // is a reply, its conversation comes with it, within the backfill's limits).
+    const backfillQuoted = (post: Record<string, unknown> | null) => {
+      const quoted = post ? extractQuoteUri(post) : null;
+      if (!quoted || quoted === post?.["id"]) return;
+      service.trigger({ postId: quoted }, this.conversationBackfillSink(envelopeId)).catch(() => undefined);
+    };
     if (type === "Create" || type === "Update") {
       const post = extractNoteObject(activity);
       const author = post ? refOfValue(Array.isArray(post["attributedTo"]) ? post["attributedTo"][0] : post["attributedTo"]) : null;
+      if (post && type === "Create" && author === verifiedActorUri) backfillQuoted(post);
       // Only replies start a pass: a new first post has no conversation yet.
       if (post && typeof post["id"] === "string" && author === verifiedActorUri && post["inReplyTo"]) {
         input = { deliveredPost: post };
@@ -2409,9 +2427,15 @@ export class InboundWorker {
     } else if (type === "Announce") {
       const hydrated = hydratedPost && typeof hydratedPost === "object" ? (hydratedPost as Record<string, unknown>) : null;
       if (hydrated && typeof hydrated["id"] === "string") {
+        backfillQuoted(hydrated);
         // Already read from its origin and verified: no second fetch, and
         // only a reply has a conversation to bring in yet.
         if (hydrated["inReplyTo"]) input = { deliveredPost: hydrated };
+        // A first post from a hashtag relay: nobody here may follow its author, so its
+        // replies won't be delivered to us. Look again later, once replies exist.
+        else if (this.config.conversationRecheck && isHashtagRelayActor(verifiedActorUri)) {
+          void this.config.conversationRecheck.schedule("ap", hydrated["id"] as string);
+        }
       } else {
         const postId = refOfValue(activity.object);
         if (postId) input = { postId };
@@ -2737,4 +2761,14 @@ function sameOrigin(a: string, b: string): boolean {
 /** The shared inbox is taken at /inbox and /sharedInbox; ActivityPods serves it at /inbox. */
 export function toActivityPodsInboxPath(path: string): string {
   return path === "/sharedInbox" ? "/inbox" : path;
+}
+
+/** A fedi.buzz hashtag relay (https://relay.fedi.buzz/tag/<tag>), the relays followed for followed hashtags. */
+function isHashtagRelayActor(actorUri: string): boolean {
+  try {
+    const url = new URL(actorUri);
+    return url.protocol === "https:" && url.hostname === "relay.fedi.buzz" && url.pathname.startsWith("/tag/");
+  } catch {
+    return false;
+  }
 }

@@ -71,6 +71,7 @@ import { logger } from "./utils/logger.js";
 import { createDiscovery } from "./discovery/createDiscovery.js";
 import { registerDiscoveryRoutes } from "./discovery/routes.js";
 import { DEFAULT_MAX_TAG_RELAYS, fediBuzzTagRelay, FollowedTags, FollowedTagSnapshot } from "./discovery/FollowedTags.js";
+import { ConversationRecheck } from "./federation/conversation-backfill/ConversationRecheck.js";
 import { ActivityPodsClient } from "./services/activitypods-client.js";
 import { registerAtXrpcRoutes, attachSubscribeReposWebSocket } from "./at-adapter/xrpc/AtXrpcFastifyBridge.js";
 import { AtChatProxy } from "./at-adapter/xrpc/AtChatProxy.js";
@@ -822,6 +823,7 @@ let canonicalAtprotoReportForwarder: CanonicalAtprotoReportForwarder | null = nu
 let apRelaySubscriptionService: ApRelaySubscriptionService | null = null;
 /** Every hashtag someone follows; drives the fedi.buzz tag relays and ATProto tag matching. */
 let followedTags: FollowedTags | null = null;
+let conversationRecheck: ConversationRecheck | null = null;
 let atJetstreamService: AtJetstreamService | null = null;
 // Stops Jetstream and verified Sync intake synchronously when the fleet-mode
 // authority is lost, before graceful shutdown awaits unrelated teardown.
@@ -1271,6 +1273,21 @@ async function main() {
     // the escape hatch. A public post that arrives brings in the rest of its
     // thread, each post read from its own server (own per-domain budget).
     let conversationBackfillService: ConversationBackfillService | undefined;
+    // A later look at first posts taken in only for a followed hashtag, on both protocols.
+    if (!conversationRecheck && process.env["CONVERSATION_RECHECK"] !== "false") {
+      const recheckRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+      recheckRedis.on("error", (err: Error) => logger.error("Conversation recheck Redis error", { error: err.message }));
+      const recheckInt = (name: string, fallback: number) => {
+        const value = Number.parseInt(process.env[name] ?? "", 10);
+        return Number.isFinite(value) && value > 0 ? value : fallback;
+      };
+      conversationRecheck = new ConversationRecheck(recheckRedis as any, {
+        delaySeconds: recheckInt("CONVERSATION_RECHECK_DELAY_SECONDS", 3600),
+        maxPerMinute: recheckInt("CONVERSATION_RECHECK_MAX_PER_MINUTE", 120),
+        logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
+      });
+      conversationRecheck.start();
+    }
     if (process.env["AP_CONVERSATION_BACKFILL"] !== "false") {
       const backfillInt = (name: string, fallback: number): number => {
         const value = Number.parseInt(process.env[name] ?? "", 10);
@@ -1878,6 +1895,7 @@ async function main() {
           domain: config.domain,
         } : {}),
         ...(conversationBackfillService ? { conversationBackfillService } : {}),
+        ...(conversationRecheck ? { conversationRecheck } : {}),
         originConfirmFetch: (request) => originConfirmFetchService.fetch(request),
         ...(originReconciliationService ? { originReconciliationService } : {}),
         ...(providerActorUriSet ? {
@@ -4578,6 +4596,7 @@ async function main() {
                   },
                   ...(spamEvaluator ? { spamEvaluator } : {}),
                   relevancePolicy: atIngressRelevance.policy,
+                  conversationRecheck,
                   commitObserver: {
                     observeVerifiedCommit: (commit) =>
                       atBlockRelations.observe({
