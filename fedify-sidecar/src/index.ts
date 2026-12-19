@@ -70,6 +70,7 @@ import {
 import { logger } from "./utils/logger.js";
 import { createDiscovery } from "./discovery/createDiscovery.js";
 import { registerDiscoveryRoutes } from "./discovery/routes.js";
+import { DEFAULT_MAX_TAG_RELAYS, fediBuzzTagRelay, FollowedTags, FollowedTagSnapshot } from "./discovery/FollowedTags.js";
 import { ActivityPodsClient } from "./services/activitypods-client.js";
 import { registerAtXrpcRoutes, attachSubscribeReposWebSocket } from "./at-adapter/xrpc/AtXrpcFastifyBridge.js";
 import { AtChatProxy } from "./at-adapter/xrpc/AtChatProxy.js";
@@ -819,6 +820,8 @@ let canonicalActivityPubReportForwarder: CanonicalActivityPubReportForwarder | n
 let atprotoReportForwardingService: AtprotoReportForwardingService | null = null;
 let canonicalAtprotoReportForwarder: CanonicalAtprotoReportForwarder | null = null;
 let apRelaySubscriptionService: ApRelaySubscriptionService | null = null;
+/** Every hashtag someone follows; drives the fedi.buzz tag relays and ATProto tag matching. */
+let followedTags: FollowedTags | null = null;
 let atJetstreamService: AtJetstreamService | null = null;
 // Stops Jetstream and verified Sync intake synchronously when the fleet-mode
 // authority is lost, before graceful shutdown awaits unrelated teardown.
@@ -1589,11 +1592,20 @@ async function main() {
       relayRedis.on("error", (err: Error) =>
         logger.error("Relay subscription Redis error", { error: err.message }),
       );
+      followedTags = new FollowedTags(relayRedis as any);
+      // A fedi.buzz tag relay for each followed hashtag (AP_TAG_RELAYS=false turns them off).
+      // AP_RELAY_ACTOR_URLS=none means no relays at all, tag relays included.
+      const tagRelaysOn = process.env["AP_TAG_RELAYS"] !== "false"
+        && (process.env["AP_RELAY_ACTOR_URLS"] ?? "").trim().toLowerCase() !== "none";
+      const tagRelayBase = process.env["AP_TAG_RELAY_BASE_URL"] || "https://relay.fedi.buzz";
+      const tagRelayMax = Math.min(2000, Math.max(0, Number.parseInt(process.env["AP_TAG_RELAY_MAX"] ?? "", 10) || DEFAULT_MAX_TAG_RELAYS));
+      const tagRelaysFrom = followedTags;
       apRelaySubscriptionService = new ApRelaySubscriptionService(
         relayRedis,
         queue!,
         {
           relayActorUrls: config.apRelayActorUrls,
+          ...(tagRelaysOn ? { dynamicRelayActorUrls: async () => (await tagRelaysFrom.tags(tagRelayMax)).map((tag) => fediBuzzTagRelay(tag, tagRelayBase)) } : {}),
           litePubRelayActorUrls: parseLitePubRelayActorUrls(process.env["AP_RELAY_ACTOR_URLS"]),
           localActorUri: relayLocalActorUri,
           domain: config.domain,
@@ -2441,32 +2453,37 @@ async function main() {
       checkStreamEntitlement,
     });
 
-    // Follow suggestions for interest hashtags (POST /internal/discovery/suggestions), used by Memory's onboarding.
+    // Follow suggestions for interest hashtags (POST /internal/discovery/suggestions), used by Memory's
+    // onboarding, and the followed-hashtag list the Pod provider keeps us told of (PUT /internal/followed-tags).
     if (queue && config.sidecarToken) {
+      if (!remoteFetchCacheRedis) {
+        remoteFetchCacheRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+      }
+      followedTags ??= new FollowedTags(remoteFetchCacheRedis as any);
+      let suggestions: ReturnType<typeof createDiscovery> | null = null;
       try {
-        const discoveryFetch = createSidecarRemoteFetchService({
-          rateLimitPrefix: "discovery",
-          perDomainPerMinute: 30,
-          maxBytes: 512 * 1024,
-          timeoutMs: 5000,
-        });
-        if (!remoteFetchCacheRedis) {
-          remoteFetchCacheRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
-        }
-        registerDiscoveryRoutes(app, {
-          sidecarToken: config.sidecarToken,
-          suggestions: createDiscovery({
-            content: openSearchReader as any,
-            ap: discoveryFetch,
-            cache: remoteFetchCacheRedis as any,
-            userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
-            logger,
+        suggestions = createDiscovery({
+          content: openSearchReader as any,
+          ap: createSidecarRemoteFetchService({
+            rateLimitPrefix: "discovery",
+            perDomainPerMinute: 30,
+            maxBytes: 512 * 1024,
+            timeoutMs: 5000,
           }),
+          cache: remoteFetchCacheRedis as any,
+          userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
           logger,
         });
       } catch (error) {
         logger.error("Discovery suggestions are off: setup failed", { error: error instanceof Error ? error.message : String(error) });
       }
+      registerDiscoveryRoutes(app, {
+        sidecarToken: config.sidecarToken,
+        followedTags,
+        onFollowedTagsChanged: () => apRelaySubscriptionService?.requestPass(),
+        suggestions,
+        logger,
+      });
     }
 
     const enableFep3ab2Streaming = (process.env["ENABLE_FEP_3AB2_STREAMING"] ?? "true") !== "false";
@@ -3663,6 +3680,15 @@ async function main() {
           // standard.site long-form posts come in from every repo;
           // AT_INGRESS_STANDARD_SITE=false limits them to followed repos.
           standardSite: !/^(false|off|0|no)$/i.test(process.env["AT_INGRESS_STANDARD_SITE"] ?? ""),
+          // New posts with a followed hashtag come in from every relay we read;
+          // AT_INGRESS_FOLLOWED_TAGS=false limits intake to followed repos again.
+          followedTags: followedTags && !/^(false|off|0|no)$/i.test(process.env["AT_INGRESS_FOLLOWED_TAGS"] ?? "")
+            ? (() => {
+                const snapshot = new FollowedTagSnapshot(followedTags, { logger: { warn: (message, meta) => logger.warn(meta || {}, message) } });
+                snapshot.start();
+                return snapshot;
+              })()
+            : null,
           logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
         });
         if (atIngressRelevance.followAllowlist && config.enableAtExternalFirehose) {

@@ -501,7 +501,8 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           source: envelope.source,
           ...(backfill
             ? { admission: 'thread_backfill' as const }
-            : decision.reason === 'standard_site_document' ? { admission: 'standard_site' as const } : {}),
+            : decision.reason === 'standard_site_document' ? { admission: 'standard_site' as const }
+              : decision.reason === 'followed_tag_post' ? { admission: 'followed_tag' as const } : {}),
           ...(recovered ? { recovered: true as const } : {}),
           commit: {
             rev,

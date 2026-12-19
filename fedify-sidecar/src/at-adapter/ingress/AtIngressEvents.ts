@@ -97,10 +97,11 @@ export interface AtIngressEvent {
   /**
    * Set when the event was admitted only because it is a standard.site
    * record from a repo nobody here follows ('standard_site'), or a post read
-   * from its author's PDS to complete a conversation ('thread_backfill').
-   * Search indexes it; the protocol bridge leaves it alone.
+   * from its author's PDS to complete a conversation ('thread_backfill'), or
+   * a post from a repo nobody here follows that carries a followed hashtag
+   * ('followed_tag'). Search indexes it; the protocol bridge leaves it alone.
    */
-  admission?: 'standard_site' | 'thread_backfill';
+  admission?: 'standard_site' | 'thread_backfill' | 'followed_tag';
   /**
    * Set on records found by a repo rebuild: written while we weren't
    * listening, published late but verified like any commit.
