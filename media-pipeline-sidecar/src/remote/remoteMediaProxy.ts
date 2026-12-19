@@ -195,6 +195,19 @@ export async function handleRemoteMediaProxy(request: IncomingMessage, response:
   }
 
   await remote.touch(sourceUrl);
+  // A copy fetched long ago is fetched again in the background, so an image
+  // replaced at the same address is picked up; this view still gets the copy
+  // it has. Same limits as any view's fetch, and one fetch per source at a time.
+  // A pinned copy (a post's card image) stays the image as it was when the post was made.
+  if (entry && remote.ageMs(entry) > config.remoteMediaRevalidateHours * 3_600_000) {
+    void (async () => {
+      if (await remote.isPinned(sourceUrl)) return;
+      // Once an hour per source at most, so views of a stale copy don't use up the host's fetch budget.
+      if (await remote.claimRevalidation(sourceUrl)) await startRemoteFetch(remote, sourceUrl, { refetch: true });
+    })().catch((error) => {
+      logger.warn({ error: error instanceof Error ? error.message : String(error) }, 'remote-media-revalidate-failed');
+    });
+  }
   const target =
     (variant === 'thumbnail' && asset.variants.thumbnail) ||
     (variant === 'preview' && asset.variants.preview) ||
@@ -213,8 +226,17 @@ export async function handleRemoteMediaProxy(request: IncomingMessage, response:
  * is under way.
  */
 async function startPinnedFetch(remote: RemoteMediaCache, sourceUrl: string): Promise<boolean> {
+  return startRemoteFetch(remote, sourceUrl, { refetch: false });
+}
+
+/**
+ * Starts a fetch of a remote source under the view limits. With `refetch`, a
+ * source that is already cached is fetched again (its copy stays served until
+ * the new one is recorded); without it, a cached source is left alone.
+ */
+async function startRemoteFetch(remote: RemoteMediaCache, sourceUrl: string, { refetch }: { refetch: boolean }): Promise<boolean> {
   const entry = await remote.lookup(sourceUrl);
-  if (entry && (await loadAsset(entry.sha256))) return false;
+  if (!refetch && entry && (await loadAsset(entry.sha256))) return false;
   if (await remote.isBlocked(sourceUrl, entry?.sha256)) return false;
   if (!(await fetchQueueHasRoom())) return false;
   const admission = await remote.admitFetch(sourceUrl, {
@@ -283,11 +305,17 @@ function send(response: ServerResponse, status: number, headers: Record<string, 
  *                                        id). It is fetched now, so the copy is the image as it was when
  *                                        the post was made, and kept while the post exists.
  *   POST /internal/remote-media/unpin    {"holder", "before"?} -> {"released", "kept"?}  (the post was deleted)
+ *   POST /internal/remote-media/refresh  {"items": [{"url", "account"?}]} -> {"items": [{url, status}]}
+ *                                        A remote profile's avatar and banner, when the profile changed or
+ *                                        one of our accounts followed it: fetched now (again, if cached
+ *                                        more than REMOTE_MEDIA_REFRESH_MIN_AGE_SECONDS ago), so the first
+ *                                        view doesn't wait and a replaced image is picked up. Up to 8 items.
+ *                                        status: fetching | fresh | deferred (a limit said no) | blocked | invalid
  * Links are only made for http(s) URLs; the proxy key never leaves this service.
  */
 export async function handleRemoteMediaInternal(request: IncomingMessage, response: ServerResponse): Promise<boolean> {
   const url = new URL(request.url || '/', 'http://localhost');
-  const action = /^\/internal\/remote-media\/(links|block|unblock|block-account|unblock-account|status|pin|unpin)$/.exec(url.pathname)?.[1];
+  const action = /^\/internal\/remote-media\/(links|block|unblock|block-account|unblock-account|status|pin|unpin|refresh)$/.exec(url.pathname)?.[1];
   if (!action) return false;
   if (!isInternalBearerAuthorized(request.headers.authorization)) {
     sendJson(response, 401, { error: 'unauthorized' });
@@ -298,7 +326,7 @@ export async function handleRemoteMediaInternal(request: IncomingMessage, respon
     return true;
   }
   // Only minting proxy links needs the proxy configured; takedowns never do.
-  if ((action === 'links' || action === 'pin') && (!config.remoteMediaProxySecret || !config.remoteMediaProxyBaseUrl)) {
+  if ((action === 'links' || action === 'pin' || action === 'refresh') && (!config.remoteMediaProxySecret || !config.remoteMediaProxyBaseUrl)) {
     sendJson(response, 409, { error: 'remote-media-proxy-disabled' });
     return true;
   }
@@ -341,6 +369,40 @@ export async function handleRemoteMediaInternal(request: IncomingMessage, respon
       if (signed) links[source] = signed;
     }
     sendJson(response, 200, { links });
+    return true;
+  }
+
+  if (action === 'refresh') {
+    const items = Array.isArray(body.items) ? body.items.slice(0, 8) : [];
+    const remote = await remoteMediaCache();
+    const own = ownMediaOrigins();
+    const minAgeMs = config.remoteMediaRefreshMinAgeSeconds * 1000;
+    const results: Array<{ url: string; status: string }> = [];
+    for (const item of items) {
+      const { url: source, account } = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+      if (typeof source !== 'string') continue;
+      let status: string;
+      try {
+        if (isOwnMediaUrl(source, own)) {
+          status = 'fresh';
+        } else {
+          if (typeof account === 'string' && isRemoteAccount(account)) await remote.linkAccount(source, account);
+          const entry = await remote.lookup(source);
+          if (await remote.isBlocked(source, entry?.sha256, typeof account === 'string' ? account : undefined)) {
+            status = 'blocked';
+          } else if (entry && (await loadAsset(entry.sha256)) && (remote.ageMs(entry) < minAgeMs || (await remote.isPinned(source)))) {
+            // Fetched moments ago, or pinned by a post (kept as it was when the post was made).
+            status = 'fresh';
+          } else {
+            status = (await startRemoteFetch(remote, source, { refetch: true })) ? 'fetching' : 'deferred';
+          }
+        }
+      } catch {
+        status = 'invalid';
+      }
+      results.push({ url: source, status });
+    }
+    sendJson(response, 200, { items: results });
     return true;
   }
 
