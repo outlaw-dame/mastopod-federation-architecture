@@ -165,7 +165,7 @@ describe("suggestions", () => {
   });
 
   it("ranks consented authors of tagged posts, featured tags first, then popular accounts", async () => {
-    const search = vi.fn(async () => ({
+    const search = vi.fn(async (_params: { index: string; body: Record<string, unknown> }) => ({
       body: {
         aggregations: {
           ap: { authors: { buckets: [
@@ -206,7 +206,7 @@ describe("suggestions", () => {
     expect(result[0]).not.toHaveProperty("featuredTags");
 
     // The tag query only asks for consented, recent, not deleted posts with the tags.
-    const body = search.mock.calls[0]![0].body as any;
+    const body = search.mock.calls[0]?.[0]?.body as any;
     expect(body.query.bool.filter).toEqual(expect.arrayContaining([{ terms: { tags: ["ai"] } }, { term: { isDeleted: false } }]));
 
     // A second ask for the same tags is answered from the kept result.
