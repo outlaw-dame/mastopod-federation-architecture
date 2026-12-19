@@ -17,7 +17,7 @@
 import { HandlerProgress } from "./handler-progress.js";
 import { request } from "undici";
 import { createHash, randomUUID } from "node:crypto";
-import { verifyLegacyHttpSignature } from "./legacy-http-signature-verifier.js";
+import { verifyInboundHttpSignature } from "./inbound-http-signature-verifier.js";
 import { InboundKeyDocumentLoader, type KeyFetchSigner } from "./inbound-key-document-loader.js";
 import {
   RedisStreamsQueue,
@@ -2113,8 +2113,8 @@ export class InboundWorker {
   }
 
   /**
-   * Verify the draft-cavage HTTP Signature on an inbound envelope that did not
-   * arrive through Fedify's inbox handler. The verified actor is the actor
+   * Verify the HTTP Signature (RFC 9421 or draft-cavage) on an inbound
+   * envelope that did not arrive through Fedify's inbox handler. The verified actor is the actor
    * that provably owns the signing key (see legacy-http-signature-verifier),
    * never the key document's self-declared owner.
    */
@@ -2122,7 +2122,7 @@ export class InboundWorker {
     // Sign the key fetch as the delivery's local recipient when the inbox
     // names one; the loader falls back to the instance actor, then unsigned.
     const signAs = this.deriveLocalActorUriFromInboxPath(envelope.path);
-    const result = await verifyLegacyHttpSignature(envelope, {
+    const result = await verifyInboundHttpSignature(envelope, {
       fetchDocument: (url, options) => this.fetchActorDocument(url, { ...options, signAs }),
       timeWindowMs: this.config.signatureTimeWindowMs,
     });

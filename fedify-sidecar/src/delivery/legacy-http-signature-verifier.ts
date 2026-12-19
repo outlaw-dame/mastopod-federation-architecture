@@ -24,7 +24,7 @@
  *     SSRF-guarded, size-capped egress policy (see InboundWorker).
  */
 
-import { createHash, createVerify } from "node:crypto";
+import { createHash, createPublicKey, createVerify } from "node:crypto";
 
 export interface LegacySignatureEnvelope {
   method: string;
@@ -71,9 +71,10 @@ const BODY_METHODS = new Set(["post", "put", "patch"]);
 
 type JsonRecord = Record<string, unknown>;
 
-class VerificationFailure extends Error {}
+/** A verification step failed; the message is safe to log and return. */
+export class VerificationFailure extends Error {}
 
-function fail(message: string): never {
+export function fail(message: string): never {
   throw new VerificationFailure(message);
 }
 
@@ -197,7 +198,7 @@ function buildSigningString(
   return lines.join("\n");
 }
 
-interface ResolvedSigningKey {
+export interface ResolvedSigningKey {
   actorUri: string;
   publicKeyPem: string;
 }
@@ -214,7 +215,7 @@ interface ResolvedSigningKey {
  *    same PEM, when it includes one). The key document alone is never trusted
  *    to name its owner.
  */
-async function resolveSigningKey(
+export async function resolveSigningKey(
   keyId: string,
   fetchDocument: LegacyDocumentFetcher,
   bypassCache: boolean,
@@ -235,6 +236,17 @@ async function resolveSigningKey(
     let entry = entries.find((candidate) => candidate["id"] === keyId);
     // Some servers use the bare actor id as keyId; accept only when unambiguous.
     if (!entry && keyId === actorUri && entries.length === 1) entry = entries[0];
+    if (!entry) {
+      // FEP-521a: an Ed25519 Multikey listed in the actor's assertionMethod.
+      const multikey = assertionMethodEntries(document).find((candidate) => candidate["id"] === keyId);
+      if (multikey) {
+        const controller = iriOf(multikey["controller"]);
+        if (controller !== null && controller !== actorUri) {
+          fail("Key entry owner does not match the actor that lists it");
+        }
+        return { actorUri, publicKeyPem: multikeyToPem(multikey) };
+      }
+    }
     if (!entry) fail("Actor document does not list the signing key");
     const entryOwner = iriOf(entry["owner"]) ?? iriOf(entry["controller"]);
     if (entryOwner !== null && entryOwner !== actorUri) {
@@ -249,6 +261,9 @@ async function resolveSigningKey(
 
   // Standalone key document.
   if (document["id"] !== keyId) fail("Key document id does not match keyId");
+  if (nonEmptyString(document["publicKeyMultibase"]) && !nonEmptyString(document["publicKeyPem"])) {
+    return resolveStandaloneMultikey(keyId, document, fetchDocument, bypassCache);
+  }
   const publicKeyPem = nonEmptyString(document["publicKeyPem"]);
   if (!publicKeyPem || publicKeyPem.length > MAX_PUBLIC_KEY_PEM_LENGTH) {
     fail("Key document has no usable public key");
@@ -266,6 +281,89 @@ async function resolveSigningKey(
   const ownerPem = nonEmptyString(ownerEntry["publicKeyPem"]);
   if (ownerPem && normalizePem(ownerPem) !== normalizePem(publicKeyPem)) {
     fail("Claimed key owner lists a different key for this keyId");
+  }
+  return { actorUri: ownerUri, publicKeyPem };
+}
+
+function assertionMethodEntries(actor: JsonRecord): JsonRecord[] {
+  const raw = actor["assertionMethod"];
+  const list = Array.isArray(raw) ? raw : raw === undefined ? [] : [raw];
+  return list.filter(isRecord);
+}
+
+const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+function decodeBase58(value: string): Uint8Array | null {
+  if (value.length === 0 || value.length > 128) return null;
+  const bytes: number[] = [0];
+  for (const char of value) {
+    const digit = BASE58_ALPHABET.indexOf(char);
+    if (digit < 0) return null;
+    let carry = digit;
+    for (let i = 0; i < bytes.length; i += 1) {
+      carry += bytes[i]! * 58;
+      bytes[i] = carry & 0xff;
+      carry >>= 8;
+    }
+    while (carry > 0) {
+      bytes.push(carry & 0xff);
+      carry >>= 8;
+    }
+  }
+  for (const char of value) {
+    if (char !== "1") break;
+    bytes.push(0);
+  }
+  return Uint8Array.from(bytes.reverse());
+}
+
+/**
+ * An Ed25519 Multikey (`publicKeyMultibase` = "z" + base58btc of the
+ * multicodec 0xed01 prefix and the 32-byte key) as an SPKI PEM.
+ */
+function multikeyToPem(entry: JsonRecord): string {
+  const multibase = nonEmptyString(entry["publicKeyMultibase"]);
+  if (!multibase || !multibase.startsWith("z")) fail("Multikey has no usable public key");
+  const decoded = decodeBase58(multibase.slice(1));
+  if (!decoded || decoded.length !== 34 || decoded[0] !== 0xed || decoded[1] !== 0x01) {
+    fail("Multikey is not a supported Ed25519 key");
+  }
+  try {
+    return createPublicKey({
+      key: { kty: "OKP", crv: "Ed25519", x: Buffer.from(decoded.subarray(2)).toString("base64url") },
+      format: "jwk",
+    })
+      .export({ type: "spki", format: "pem" })
+      .toString();
+  } catch {
+    fail("Multikey has no usable public key");
+  }
+}
+
+/** A standalone Multikey document; its controller must list it in assertionMethod. */
+async function resolveStandaloneMultikey(
+  keyId: string,
+  document: JsonRecord,
+  fetchDocument: LegacyDocumentFetcher,
+  bypassCache: boolean,
+): Promise<ResolvedSigningKey> {
+  const publicKeyPem = multikeyToPem(document);
+  const ownerUri = iriOf(document["controller"]) ?? iriOf(document["owner"]);
+  if (!ownerUri || !originOf(ownerUri)) fail("Key document has no owner");
+  const owner = await fetchDocument(stripFragment(ownerUri), { bypassCache });
+  if (!owner) fail("Could not fetch the key owner's actor document");
+  if (owner["id"] !== ownerUri || !looksLikeActorDocument(owner)) {
+    fail("Key owner document is not the claimed actor");
+  }
+  const raw = owner["assertionMethod"];
+  const listed = (Array.isArray(raw) ? raw : raw === undefined ? [] : [raw]).find(
+    (candidate) => iriOf(candidate) === keyId,
+  );
+  if (!listed) fail("Claimed key owner does not list the signing key");
+  if (isRecord(listed) && nonEmptyString(listed["publicKeyMultibase"])) {
+    if (listed["publicKeyMultibase"] !== document["publicKeyMultibase"]) {
+      fail("Claimed key owner lists a different key for this keyId");
+    }
   }
   return { actorUri: ownerUri, publicKeyPem };
 }
