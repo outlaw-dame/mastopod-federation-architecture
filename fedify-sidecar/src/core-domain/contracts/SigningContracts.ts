@@ -56,6 +56,10 @@ export interface OutboundDeliverySignatureHeaders {
   date: string;
   digest?: string;
   signature: string;
+  /** RFC 9421 only: the Signature-Input header. */
+  signatureInput?: string;
+  /** RFC 9421 with a body only: the RFC 9530 Content-Digest header. */
+  contentDigest?: string;
 }
 
 export interface OutboundDeliveryModerationReportMeta {

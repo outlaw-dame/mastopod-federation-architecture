@@ -2,6 +2,19 @@ import { createHash } from "node:crypto";
 import type { Dispatcher } from "undici";
 import { Parser as RdfParser } from "n3";
 import { secureActivityPubRequest, isUnsafeActivityPubTargetError } from "../security/activitypub-egress-policy.js";
+import {
+  sendWithSignatureFormatFallback,
+  type HttpSignatureFormat,
+  type SignatureFormatAttempt,
+  type SignatureFormatMemory,
+} from "../signing/signature-format-memory.js";
+
+/** A signing answer for one read: draft-cavage, or RFC 9421 when it carries signatureInput. */
+export interface RemoteFetchSignature {
+  date: string;
+  signature: string;
+  signatureInput?: string;
+}
 
 /**
  * Remote reads for ActivityPods (Tier 1) through the sidecar (Tier 2).
@@ -92,7 +105,14 @@ export interface RemoteFetchCache {
 }
 
 export interface RemoteFetchDeps {
-  sign(actorUri: string, url: string): Promise<{ date: string; signature: string } | null>;
+  /** format is passed only when signatureFormats is set; without it the read is signed draft-cavage. */
+  sign(actorUri: string, url: string, format?: HttpSignatureFormat): Promise<RemoteFetchSignature | null>;
+  /**
+   * Per-host signature format memory. When set, each read is signed RFC 9421
+   * first and, on 400/401/403 from a host not known to take it, once more
+   * draft-cavage (see signing/signature-format-memory.ts).
+   */
+  signatureFormats?: { memory: SignatureFormatMemory; enabled: boolean };
   isDomainBlocked(domain: string): Promise<boolean>;
   checkDomainRateLimit(domain: string): Promise<boolean>;
   /**
@@ -250,48 +270,81 @@ export class RemoteFetchService {
       const remaining = ctx.deadline - Date.now();
       if (remaining <= 0) return { ok: false, status: 504, reason: "timeout" };
 
-      const signing = await withDeadline(this.deps.sign(ctx.signer, current.href).catch(() => null), remaining);
-      if (signing === DEADLINE) return { ok: false, status: 504, reason: "timeout" };
-      const signed = signing;
-      // A read for a pod user must carry that user's signature. A system read
-      // the instance actor can't sign goes out unsigned, as the pod's own
-      // direct fetch always did.
-      if (!signed && ctx.signedAsUser) return { ok: false, status: 502, reason: "signing-failed" };
-
-      const headers: Record<string, string> = { accept: ctx.accept, "user-agent": this.deps.userAgent };
-      if (signed) {
-        headers["date"] = signed.date;
-        headers["signature"] = signed.signature;
-      }
-      if (ctx.jsonLdContext) headers["jsonldcontext"] = ctx.jsonLdContext;
-
-      const left = ctx.deadline - Date.now();
-      if (left <= 0) return { ok: false, status: 504, reason: "timeout" };
-      // undici's timeouts measure inactivity; this signal ends the whole hop
-      // (connect, headers and a slowly trickled body) at the deadline.
-      const signal = AbortSignal.timeout(left);
-      let response: Dispatcher.ResponseData;
-      try {
-        const hopTimeout = Math.max(1, Math.min(this.timeoutMs, left));
-        const pending = (this.deps.request ?? defaultRequest)(current.href, {
-          method: "GET",
-          headers,
-          headersTimeout: hopTimeout,
-          bodyTimeout: hopTimeout,
-          signal,
-        });
-        // The target check resolves DNS before the signal is in play: bound it too.
-        const settled = await withDeadline(pending, left);
-        if (settled === DEADLINE) {
-          void pending.then((late) => late.body.dump().catch(() => undefined), () => undefined);
-          return { ok: false, status: 504, reason: "timeout" };
+      const hopUrl = current.href;
+      type HopOutcome = { done: RemoteFetchResult } | { response: Dispatcher.ResponseData; signal: AbortSignal };
+      const knock = async (format?: HttpSignatureFormat): Promise<SignatureFormatAttempt<HopOutcome>> => {
+        const left = ctx.deadline - Date.now();
+        if (left <= 0) return { result: { done: { ok: false, status: 504, reason: "timeout" } }, usedFormat: "cavage" };
+        const signCall = format === undefined
+          ? this.deps.sign(ctx.signer, hopUrl)
+          : this.deps.sign(ctx.signer, hopUrl, format);
+        const signing = await withDeadline(signCall.catch(() => null), left);
+        if (signing === DEADLINE) return { result: { done: { ok: false, status: 504, reason: "timeout" } }, usedFormat: "cavage" };
+        const signed = signing;
+        // A read for a pod user must carry that user's signature. A system read
+        // the instance actor can't sign goes out unsigned, as the pod's own
+        // direct fetch always did.
+        if (!signed && ctx.signedAsUser) {
+          return { result: { done: { ok: false, status: 502, reason: "signing-failed" } }, usedFormat: "cavage" };
         }
-        response = settled;
-      } catch (error) {
-        if (isUnsafeActivityPubTargetError(error)) return { ok: false, status: 403, reason: "unsafe-target" };
-        if (isTimeout(error)) return { ok: false, status: 504, reason: "timeout" };
-        return { ok: false, status: 502, reason: "network" };
-      }
+        const usedFormat: HttpSignatureFormat = signed?.signatureInput ? "rfc9421" : "cavage";
+
+        const headers: Record<string, string> = { accept: ctx.accept, "user-agent": this.deps.userAgent };
+        if (signed) {
+          headers["date"] = signed.date;
+          headers["signature"] = signed.signature;
+          if (signed.signatureInput) headers["signature-input"] = signed.signatureInput;
+        }
+        if (ctx.jsonLdContext) headers["jsonldcontext"] = ctx.jsonLdContext;
+
+        const sendLeft = ctx.deadline - Date.now();
+        if (sendLeft <= 0) return { result: { done: { ok: false, status: 504, reason: "timeout" } }, usedFormat };
+        // undici's timeouts measure inactivity; this signal ends the whole hop
+        // (connect, headers and a slowly trickled body) at the deadline.
+        const signal = AbortSignal.timeout(sendLeft);
+        try {
+          const hopTimeout = Math.max(1, Math.min(this.timeoutMs, sendLeft));
+          const pending = (this.deps.request ?? defaultRequest)(hopUrl, {
+            method: "GET",
+            headers,
+            headersTimeout: hopTimeout,
+            bodyTimeout: hopTimeout,
+            signal,
+          });
+          // The target check resolves DNS before the signal is in play: bound it too.
+          const settled = await withDeadline(pending, sendLeft);
+          if (settled === DEADLINE) {
+            void pending.then((late) => late.body.dump().catch(() => undefined), () => undefined);
+            return { result: { done: { ok: false, status: 504, reason: "timeout" } }, usedFormat };
+          }
+          return {
+            result: { response: settled, signal },
+            status: settled.statusCode,
+            usedFormat,
+            discard: async () => {
+              await settled.body.dump().catch(() => undefined);
+            },
+          };
+        } catch (error) {
+          if (isUnsafeActivityPubTargetError(error)) {
+            return { result: { done: { ok: false, status: 403, reason: "unsafe-target" } }, usedFormat };
+          }
+          if (isTimeout(error)) return { result: { done: { ok: false, status: 504, reason: "timeout" } }, usedFormat };
+          return { result: { done: { ok: false, status: 502, reason: "network" } }, usedFormat };
+        }
+      };
+
+      const formats = this.deps.signatureFormats;
+      const outcome = formats
+        ? await sendWithSignatureFormatFallback({
+            url: hopUrl,
+            memory: formats.memory,
+            enabled: formats.enabled,
+            send: (format) => knock(format),
+          })
+        : (await knock()).result;
+      if ("done" in outcome) return outcome.done;
+      const { response, signal } = outcome;
 
       if (response.statusCode >= 300 && response.statusCode < 400 && response.statusCode !== 304) {
         await response.body.dump().catch(() => undefined);

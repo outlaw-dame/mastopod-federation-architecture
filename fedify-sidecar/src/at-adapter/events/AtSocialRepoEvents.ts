@@ -134,6 +134,12 @@ export interface CoreLikeCreatedV1 {
   like: CanonicalLike;
   actor: CanonicalIdentity;
   targetPost: CanonicalPost;
+  /**
+   * The record's own subject {uri, cid} as the client wrote it, when it is a
+   * valid StrongRef. Used when the target post has no alias here (a remote
+   * post), so the record is still written and the write completes.
+   */
+  subjectRef?: { uri: string; cid: string };
   atRecord?: AtRecordLocator;
   bridge?: AtRepoBridgeMetadata;
   emittedAt: string;
@@ -153,6 +159,12 @@ export interface CoreRepostCreatedV1 {
   repost: CanonicalRepost;
   actor: CanonicalIdentity;
   targetPost: CanonicalPost;
+  /**
+   * The record's own subject {uri, cid} as the client wrote it, when it is a
+   * valid StrongRef. Used when the target post has no alias here (a remote
+   * post), so the record is still written and the write completes.
+   */
+  subjectRef?: { uri: string; cid: string };
   atRecord?: AtRecordLocator;
   bridge?: AtRepoBridgeMetadata;
   emittedAt: string;

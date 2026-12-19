@@ -664,6 +664,12 @@ export class FedifyFederationAdapter implements FederationRuntimeAdapter {
           signature: signResult.signedHeaders.signature,
           host: targetUrl.host,
           ...(signResult.signedHeaders.digest ? { digest: signResult.signedHeaders.digest } : {}),
+          ...(signResult.signedHeaders.signatureInput
+            ? { "signature-input": signResult.signedHeaders.signatureInput }
+            : {}),
+          ...(signResult.signedHeaders.contentDigest
+            ? { "content-digest": signResult.signedHeaders.contentDigest }
+            : {}),
           ...(collectionSyncHeader ? { [COLLECTION_SYNC_HEADER]: collectionSyncHeader } : {}),
         },
         body: input.activity,

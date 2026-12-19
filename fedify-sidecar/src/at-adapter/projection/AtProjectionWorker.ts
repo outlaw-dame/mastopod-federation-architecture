@@ -170,7 +170,7 @@ import {
   AtSocialRepoOpV1
 } from '../events/AtSocialRepoEvents.js';
 import { AtSubjectResolver } from '../identity/AtSubjectResolver.js';
-import { AtTargetAliasResolver } from '../repo/AtTargetAliasResolver.js';
+import { AtTargetAliasResolver, toValidStrongRef } from '../repo/AtTargetAliasResolver.js';
 import { FollowRecordSerializer } from './serializers/FollowRecordSerializer.js';
 import {
   DefaultBlockRecordSerializer,
@@ -982,7 +982,11 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     const decision = this.policy.canProjectSocialAction(binding);
     if (!decision.allowed) return;
 
-    const targetRef = await this.deps.targetAliasResolver.resolvePostStrongRef(event.targetPost.id);
+    // A post this server holds an alias for resolves to its own StrongRef; a
+    // remote post (no alias) uses the record's own validated subject, as the
+    // emoji-reaction path does, so the record is still written.
+    const targetRef = (await this.deps.targetAliasResolver.resolvePostStrongRef(event.targetPost.id))
+      ?? toValidStrongRef(event.subjectRef);
     if (!targetRef) return;
 
 
@@ -1068,7 +1072,11 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     const decision = this.policy.canProjectSocialAction(binding);
     if (!decision.allowed) return;
 
-    const targetRef = await this.deps.targetAliasResolver.resolvePostStrongRef(event.targetPost.id);
+    // A post this server holds an alias for resolves to its own StrongRef; a
+    // remote post (no alias) uses the record's own validated subject, as the
+    // emoji-reaction path does, so the record is still written.
+    const targetRef = (await this.deps.targetAliasResolver.resolvePostStrongRef(event.targetPost.id))
+      ?? toValidStrongRef(event.subjectRef);
     if (!targetRef) return;
 
 

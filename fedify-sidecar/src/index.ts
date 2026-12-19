@@ -34,6 +34,12 @@ import {
   createVerifiedInboundEnvelope,
 } from "./queue/sidecar-redis-queue.js";
 import { createSigningClient } from "./signing/signing-client.js";
+import {
+  SignatureFormatMemory,
+  defaultSignatureFormatMemory,
+  isOutboundRfc9421Enabled,
+  setDefaultSignatureFormatMemory,
+} from "./signing/signature-format-memory.js";
 import { createRedPandaProducer } from "./streams/redpanda-producer.js";
 import { bearerTokenMatches } from "./security/bearer-token.js";
 import { createSearchIndexerService, SearchIndexerService } from "./search/service/SearchIndexerService.js";
@@ -48,7 +54,10 @@ import {
 } from "./streams/redpanda-topic-governance.js";
 import { createOutboundWorker, OutboundWorker } from "./delivery/outbound-worker.js";
 import { renderHandlerProgressMetrics } from "./delivery/handler-progress.js";
-import { createInboundWorker, InboundWorker } from "./delivery/inbound-worker.js";
+import { createInboundWorker, InboundWorker, localActorOriginsFromEnv } from "./delivery/inbound-worker.js";
+import { InboundKeyDocumentLoader } from "./delivery/inbound-key-document-loader.js";
+import { createRawInboundIngressHandler, DEFAULT_VERIFY_DEADLINE_MS, InboundIngressVerifier } from "./delivery/raw-inbound-ingress.js";
+import { resolveMemoryApWebhookConfig } from "./delivery/memory-ap-webhook-config.js";
 import { InboundIdempotencyGuard } from "./delivery/InboundIdempotencyGuard.js";
 import { ProviderAnnounceGuard } from "./delivery/ProviderAnnounceGuard.js";
 import { ContentFingerprintGuard } from "./delivery/ContentFingerprintGuard.js";
@@ -361,6 +370,12 @@ interface StartupState {
 }
 
 /** A positive integer from the environment, or the fallback when unset; a malformed value refuses to start. */
+/** parseInt-compatible reading (as the workers read the same variables); fallback for anything not positive. */
+function lenientPositiveInt(raw: string | undefined, fallback: number): number {
+  const parsed = Number.parseInt(raw ?? "", 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 function envPositiveInt(name: string, fallback: number): number {
   const raw = process.env[name]?.trim();
   if (!raw) return fallback;
@@ -534,6 +549,9 @@ const config = {
   
   // Feature flags
   enableOutboundWorker: process.env["ENABLE_OUTBOUND_WORKER"] !== "false",
+  // Verify a raw inbox delivery's HTTP Signature before answering 202 (401 /
+  // 503 otherwise). On by default; "false" restores accept-then-verify.
+  inboundVerifyBeforeAccept: process.env["INBOUND_VERIFY_BEFORE_ACCEPT"] !== "false",
   enableInboundWorker: process.env["ENABLE_INBOUND_WORKER"] !== "false",
   enableOutboxIntentWorker: process.env["ENABLE_OUTBOX_INTENT_WORKER"] !== "false",
   enableOutboxWebhookAdmission: resolveOutboxWebhookAdmission(
@@ -952,6 +970,9 @@ function populateCapabilityHealthGauges(doc: import("./capabilities/types.js").P
  * Tell the sender to retry later (remote servers and the ActivityPods handoff
  * queue both retry 503 with backoff). Returns false for any other error.
  */
+/** Upper bound for the key fetch made while a remote sender waits for our answer. */
+const INGRESS_KEY_FETCH_TIMEOUT_MS = 5_000;
+
 function sendQueueCapacityResponse(reply: FastifyReply, error: unknown): boolean {
   if (!isRedisStreamCapacityError(error)) return false;
   logger.warn("Rejected work: Redis stream at capacity", {
@@ -1189,6 +1210,31 @@ async function main() {
     const signingClient = createSigningClient();
     logger.info("Signing client initialized");
 
+    // Outbound requests are signed RFC 9421 first, falling back once to
+    // draft-cavage per remote host (OUTBOUND_RFC9421_SIGNATURES=false: cavage
+    // only). What each host takes is kept in-process and in Redis, so restarts
+    // and other sidecar processes don't knock twice again.
+    const outboundRfc9421 = isOutboundRfc9421Enabled();
+    if (outboundRfc9421) {
+      const signatureFormatRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+      signatureFormatRedis.on("error", (err: Error) =>
+        logger.error("Signature format memory Redis error", { error: err.message }),
+      );
+      setDefaultSignatureFormatMemory(new SignatureFormatMemory({ redis: signatureFormatRedis }));
+    }
+    logger.info("Outbound HTTP signatures", { rfc9421First: outboundRfc9421 });
+
+    // Inbound signature verification signs its key/actor-document GETs with
+    // the same Pod signing API, so senders in authorized-fetch/secure mode
+    // (Mastodon secure mode, GoToSocial, Bonfire) answer them. The local
+    // recipient signs when the inbox names one; otherwise the instance actor.
+    const inboundKeyFetchInstanceActorUri =
+      config.apRelayLocalActorUri || `https://${config.domain}/users/relay`;
+    const signInboundKeyFetch = async (actorUri: string, url: string) => {
+      const result = await signingClient.signOne({ actorUri, method: "GET", targetUrl: url });
+      return result.ok ? { date: result.signedHeaders.date, signature: result.signedHeaders.signature } : null;
+    };
+
     // Signed, policy-screened remote reads. One factory so ActivityPods'
     // remote-fetch route and relay Announce hydration share the egress policy,
     // blocks, subject rules and short read cache, each with its own per-domain
@@ -1211,10 +1257,21 @@ async function main() {
       }
       const cacheRedis = remoteFetchCacheRedis;
       return new RemoteFetchService({
-        sign: async (actorUri, url) => {
-          const result = await signingClient.signOne({ actorUri, method: "GET", targetUrl: url });
-          return result.ok ? { date: result.signedHeaders.date, signature: result.signedHeaders.signature } : null;
+        sign: async (actorUri, url, format) => {
+          const result = await signingClient.signOne({
+            actorUri,
+            method: "GET",
+            targetUrl: url,
+            ...(format === "rfc9421" ? { signatureFormat: "rfc9421" as const } : {}),
+          });
+          if (!result.ok) return null;
+          return {
+            date: result.signedHeaders.date,
+            signature: result.signedHeaders.signature,
+            ...(result.signedHeaders.signatureInput ? { signatureInput: result.signedHeaders.signatureInput } : {}),
+          };
         },
+        signatureFormats: { memory: defaultSignatureFormatMemory(), enabled: outboundRfc9421 },
         isDomainBlocked: (domain) => remoteFetchQueue.isDomainBlocked(domain),
         checkDomainRateLimit: (domain) =>
           remoteFetchQueue.checkDomainRateLimit(`${opts.rateLimitPrefix}:${domain}`, opts.perDomainPerMinute, 60),
@@ -1868,8 +1925,22 @@ async function main() {
         }
       }
 
+      // Relay content goes to Memory only with a real shared secret, over
+      // https or a private/loopback http hop; never with an empty secret.
+      const memoryApWebhook = resolveMemoryApWebhookConfig({
+        MEMORY_AP_WEBHOOK_URL: process.env["MEMORY_AP_WEBHOOK_URL"],
+        AP_BRIDGE_SECRET: process.env["AP_BRIDGE_SECRET"],
+      });
+      if (!memoryApWebhook.enabled && memoryApWebhook.reason) {
+        logger.error("Memory AP webhook forwarding disabled: fix the configuration to enable it", {
+          reason: memoryApWebhook.reason,
+        });
+      }
+
       inboundWorker = createInboundWorker(queue, redpanda, {
         capabilityGate,
+        keyFetchSigner: signInboundKeyFetch,
+        keyFetchInstanceActorUri: inboundKeyFetchInstanceActorUri,
         ...(relayAnnounceHydrator ? { relayAnnounceHydrator } : {}),
         ...(relayActorUris.size > 0 ? { relayActorUris } : {}),
         fedifyRuntimeIntegrationEnabled: config.enableFedifyRuntimeIntegration,
@@ -1878,9 +1949,9 @@ async function main() {
         inboundIdempotencyGuard,
         announceAggregator,
         ...(spamEvaluator ? { spamEvaluator } : {}),
-        ...(process.env["MEMORY_AP_WEBHOOK_URL"] ? {
-          apRemoteWebhookUrl: process.env["MEMORY_AP_WEBHOOK_URL"],
-          apRemoteWebhookSecret: process.env["AP_BRIDGE_SECRET"] ?? "",
+        ...(memoryApWebhook.enabled ? {
+          apRemoteWebhookUrl: memoryApWebhook.url,
+          apRemoteWebhookSecret: memoryApWebhook.secret,
         } : {}),
         getMrfAdminStore: () => mrfAdminStore,
         getModerationBridgeStore: () => moderationBridgeStore,
@@ -2598,37 +2669,49 @@ async function main() {
         });
     }
 
-    // Shared inbox endpoint
-    const enqueueRawInboundRequest = async (
-      request: FastifyRequest,
-      reply: FastifyReply,
-      path: string,
-    ): Promise<void> => {
-      const locale = resolveLocale(request.headers["accept-language"]);
-      if (!queue) {
-        reply.status(503).send({
-          error: "Service unavailable",
-          message: translateLocale(locale, "common.serviceUnavailable"),
-        });
-        return;
-      }
-
-      const envelope = createInboundEnvelope({
-        method: "POST",
-        path,
-        headers: normalizeHeaders(request.headers),
-        body: request.body as string,
-        remoteIp: request.ip,
-      });
-
-      try {
-        await queue.enqueueInbound(envelope);
-      } catch (error) {
-        if (sendQueueCapacityResponse(reply, error)) return;
-        throw error;
-      }
-      reply.status(202).send({ accepted: true, envelopeId: envelope.envelopeId });
-    };
+    // Raw (sidecar-native) inbox ingress: verifies the HTTP Signature (RFC 9421
+    // or draft-cavage) before answering, so a sender whose delivery fails
+    // verification hears 401 and one we could not judge hears 503 and retries.
+    const ingressKeyDocumentLoader = queue
+      ? new InboundKeyDocumentLoader({
+          cache: {
+            get: (url) => queue!.getCachedActorDoc(url),
+            set: (url, document, ttlSeconds) => queue!.cacheActorDoc(url, document, ttlSeconds),
+          },
+          userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/1.0 (ActivityPods)",
+          // The sender is waiting on this answer: keep the key fetch well
+          // inside common delivery timeouts (Mastodon allows ~10 s).
+          timeoutMs: Math.min(
+            lenientPositiveInt(process.env["REQUEST_TIMEOUT_MS"], 30_000),
+            INGRESS_KEY_FETCH_TIMEOUT_MS,
+          ),
+          maxResponseBytes: 1024 * 1024,
+          // One fetch, redirects and a slow body included, stays inside the sender's wait.
+          totalTimeoutMs: INGRESS_KEY_FETCH_TIMEOUT_MS,
+          cacheTtlMs: lenientPositiveInt(process.env["ACTOR_CACHE_TTL_MS"], 3_600_000),
+          signer: signInboundKeyFetch,
+          instanceActorUri: inboundKeyFetchInstanceActorUri,
+        })
+      : null;
+    const ingressVerifier = config.inboundVerifyBeforeAccept && ingressKeyDocumentLoader
+      ? new InboundIngressVerifier({
+          loader: ingressKeyDocumentLoader,
+          timeWindowMs: lenientPositiveInt(process.env["INBOUND_SIGNATURE_TIME_WINDOW_MS"], 3_600_000),
+          maxInFlight: lenientPositiveInt(process.env["INBOUND_VERIFY_MAX_IN_FLIGHT"], 128),
+          deadlineMs: lenientPositiveInt(process.env["INBOUND_VERIFY_DEADLINE_MS"], DEFAULT_VERIFY_DEADLINE_MS),
+          activityPodsUrl: process.env["ACTIVITYPODS_URL"] || "http://localhost:3000",
+          localActorOrigins: localActorOriginsFromEnv(process.env),
+          ...(config.domain ? { domain: config.domain } : {}),
+        })
+      : null;
+    if (!config.inboundVerifyBeforeAccept) {
+      logger.warn("INBOUND_VERIFY_BEFORE_ACCEPT=false: raw inbox deliveries are accepted before their signature is checked");
+    }
+    const enqueueRawInboundRequest = createRawInboundIngressHandler({
+      getQueue: () => queue,
+      verifier: ingressVerifier,
+      sendQueueCapacityResponse,
+    });
 
     const enqueueVerifiedBenchmarkInboundRequest = async (
       request: FastifyRequest,
@@ -3740,6 +3823,8 @@ async function main() {
           policyGate:  new DefaultAtWritePolicyGate(identityRepo, aliasStore, {
             blockRelations: atBlockRelations,
             logger: atBlockLogger,
+            // A like/repost record in the caller's own repo can be deleted even with no alias here.
+            recordExists: (did, collection, rkey) => repoCommitService.recordExists(did, collection, rkey),
           }),
           writeService,
           resultStore,
