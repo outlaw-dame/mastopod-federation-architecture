@@ -170,6 +170,7 @@ npm exec -- vitest run \
   src/search/tests/Os3SearchPolicy.test.ts \
   src/search/tests/PublicLexicalSearchBoundary.test.ts \
   src/utils/tests/searchConsent.test.ts \
+  src/discovery/discovery.test.ts \
   src/search/tests/SearchIndexerService.test.ts \
   src/search/tests/BridgedCopies.test.ts \
   src/protocol-bridge/tests/BridgedTargets.test.ts
