@@ -1,4 +1,15 @@
-import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import {
+  AbortMultipartUploadCommand,
+  CompleteMultipartUploadCommand,
+  CreateMultipartUploadCommand,
+  DeleteObjectCommand,
+  GetObjectCommand,
+  HeadObjectCommand,
+  ListObjectsV2Command,
+  PutObjectCommand,
+  S3Client,
+  UploadPartCommand
+} from '@aws-sdk/client-s3';
 import { randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { Readable } from 'node:stream';
@@ -17,9 +28,8 @@ import {
 } from './localObjectStore';
 import type { MediaObjectClass, MediaObjectMetadata } from './objectStoreTypes';
 import { isPrivateObjectKey } from './mediaSigning';
-import { stat } from 'node:fs/promises';
+import { open, readFile, stat } from 'node:fs/promises';
 import { logger } from '../logger';
-import { sha256File } from '../utils/digest';
 
 let client: S3Client | null = null;
 let clientSignature = '';
@@ -293,15 +303,11 @@ export async function uploadTransientToFilebase(params: {
     return { key };
   }
 
-  const contentLength = params.filePath ? (await stat(params.filePath)).size : undefined;
-  const payloadSha256 = params.filePath ? await sha256File(params.filePath) : undefined;
-  await putObjectWithRetry(key, params.contentType, () => {
-    if (params.filePath) {
-      return createReadStream(params.filePath);
-    }
-
-    return params.body as Buffer;
-  }, 'transient', contentLength, payloadSha256);
+  if (!params.filePath) {
+    await putObjectWithRetry(key, params.contentType, () => params.body as Buffer, 'transient');
+    return { key };
+  }
+  await putFileWithRetry(key, params.contentType, params.filePath, 'transient');
 
   return { key };
 }
@@ -360,14 +366,7 @@ export async function uploadFileToFilebase(params: {
   }
 
   if (!exists) {
-    await putObjectWithRetry(
-      params.key,
-      params.contentType,
-      () => createReadStream(params.filePath),
-      objectClass,
-      fileSize,
-      await sha256File(params.filePath)
-    );
+    await putFileWithRetry(params.key, params.contentType, params.filePath, objectClass, fileSize);
   }
 
   let cid: string | undefined;
@@ -482,13 +481,112 @@ export async function headFilebaseObject(key: string): Promise<FilebaseObjectMet
   }
 }
 
+const MIN_PART_BYTES = 5 * 1024 * 1024;
+const PART_UPLOAD_CONCURRENCY = 4;
+
+/**
+ * Uploads a file the way R2 accepts it. R2 refuses a PutObject whose body is a
+ * file stream with SignatureDoesNotMatch, even with the file's hash signed,
+ * while the same request from memory goes through. So a file up to one part
+ * (MEDIA_UPLOAD_PART_BYTES, default 8 MiB) is read into memory and sent whole;
+ * a larger one goes as a multipart upload of in-memory parts read from the
+ * file, PART_UPLOAD_CONCURRENCY at a time. Memory stays at about four parts
+ * however big the file is. Misskey and Cloudflare's own upload guide do the same.
+ */
+async function putFileWithRetry(
+  key: string,
+  contentType: string,
+  filePath: string,
+  objectClass: FilebaseObjectClass,
+  knownSize?: number
+): Promise<void> {
+  const size = knownSize ?? (await stat(filePath)).size;
+  const partBytes = Math.max(MIN_PART_BYTES, config.mediaUploadPartBytes);
+  if (size <= partBytes) {
+    const bytes = await readFile(filePath);
+    await putObjectWithRetry(key, contentType, () => bytes, objectClass);
+    return;
+  }
+  await multipartUploadFile(key, contentType, filePath, size, partBytes, objectClass);
+}
+
+async function multipartUploadFile(
+  key: string,
+  contentType: string,
+  filePath: string,
+  size: number,
+  partBytes: number,
+  objectClass: FilebaseObjectClass
+): Promise<void> {
+  const policy = buildPutObjectPolicy(key, contentType, objectClass);
+  const target = targetForKey(key);
+  if (target.kind !== 's3') {
+    throw new Error('multipartUploadFile called for a local object');
+  }
+  const retry = { retries: 3, baseDelayMs: 400, maxDelayMs: 4000 };
+  let uploadId: string | undefined;
+  try {
+    const created = await retryAsync(() => target.client.send(new CreateMultipartUploadCommand({
+      Bucket: target.bucket,
+      Key: key,
+      ContentType: contentType,
+      CacheControl: policy.cacheControl,
+      ContentDisposition: policy.contentDisposition,
+      Metadata: policy.metadata,
+      Tagging: target.objectTagging && policy.tagging ? policy.tagging : undefined
+    })), retry);
+    uploadId = created.UploadId;
+    if (!uploadId) throw new Error('CreateMultipartUpload returned no UploadId');
+
+    const count = Math.ceil(size / partBytes);
+    const parts: Array<{ ETag?: string; PartNumber: number }> = new Array(count);
+    const handle = await open(filePath, 'r');
+    try {
+      let next = 0;
+      const uploadParts = async () => {
+        while (next < count) {
+          const index = next++;
+          const start = index * partBytes;
+          const length = Math.min(partBytes, size - start);
+          const bytes = Buffer.alloc(length);
+          const { bytesRead } = await handle.read(bytes, 0, length, start);
+          if (bytesRead !== length) throw new Error(`Short read of part ${index + 1} of ${key}`);
+          const result = await retryAsync(() => target.client.send(new UploadPartCommand({
+            Bucket: target.bucket,
+            Key: key,
+            UploadId: uploadId,
+            PartNumber: index + 1,
+            Body: bytes,
+            ContentLength: length
+          })), retry);
+          parts[index] = { ETag: result.ETag, PartNumber: index + 1 };
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(PART_UPLOAD_CONCURRENCY, count) }, uploadParts));
+    } finally {
+      await handle.close();
+    }
+
+    await retryAsync(() => target.client.send(new CompleteMultipartUploadCommand({
+      Bucket: target.bucket,
+      Key: key,
+      UploadId: uploadId,
+      MultipartUpload: { Parts: parts }
+    })), retry);
+  } catch (error) {
+    if (uploadId) {
+      // Unfinished parts otherwise sit in the bucket (R2 drops them after 7 days).
+      await target.client.send(new AbortMultipartUploadCommand({ Bucket: target.bucket, Key: key, UploadId: uploadId })).catch(() => undefined);
+    }
+    throw describeS3Error(error, 'MultipartUpload', key);
+  }
+}
+
 async function putObjectWithRetry(
   key: string,
   contentType: string,
   bodyFactory: () => Buffer | Readable,
-  objectClass: FilebaseObjectClass,
-  contentLength?: number,
-  payloadSha256?: string
+  objectClass: FilebaseObjectClass
 ): Promise<void> {
   const policy = buildPutObjectPolicy(key, contentType, objectClass);
   const target = targetForKey(key);
@@ -505,7 +603,6 @@ async function putObjectWithRetry(
         Key: key,
         Body: bodyFactory(),
         ContentType: contentType,
-        ContentLength: contentLength,
         CacheControl: policy.cacheControl,
         ContentDisposition: policy.contentDisposition,
         Metadata: policy.metadata,
@@ -513,19 +610,6 @@ async function putObjectWithRetry(
         Tagging: target.objectTagging && policy.tagging ? policy.tagging : undefined,
         IfNoneMatch: conditional ? '*' : undefined
       });
-      if (payloadSha256) {
-        // A stream is otherwise signed as UNSIGNED-PAYLOAD, which R2 refuses
-        // with SignatureDoesNotMatch. With the hash in place the signer signs
-        // the payload, as it does for a Buffer.
-        command.middlewareStack.add(
-          (next) => async (args) => {
-            const request = (args as { request?: { headers?: Record<string, string> } }).request;
-            if (request?.headers) request.headers['x-amz-content-sha256'] = payloadSha256;
-            return next(args);
-          },
-          { step: 'build', name: 'mediaFilePayloadHash' }
-        );
-      }
       await target.client.send(command);
     } catch (error) {
       const status = httpStatusOf(error);
