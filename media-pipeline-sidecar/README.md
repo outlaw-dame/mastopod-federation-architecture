@@ -106,6 +106,11 @@ of owners is one object, and the object never changes, so it can be cached for a
   two workers racing on the same hash cannot both write; `S3_CONDITIONAL_WRITES` is `auto` (on for AWS S3 and
   Cloudflare R2), and a provider answering `501` gets one unconditional retry. Transient hand-off objects are never
   conditional.
+- **Uploads from files:** a file up to `MEDIA_UPLOAD_PART_BYTES` (8 MiB, at least 5 MiB) is read into memory and
+  sent whole; a larger one goes as a multipart upload of in-memory parts of that size, four at a time, so memory stays
+  near 32 MiB per upload however big the file is. Cloudflare R2 refuses a PutObject whose body is a file stream
+  (`SignatureDoesNotMatch`), so files are never streamed. A failed multipart upload is aborted. Large files skip the
+  conditional write and rely on the `HEAD` check above.
 
 ## Private media tier
 
