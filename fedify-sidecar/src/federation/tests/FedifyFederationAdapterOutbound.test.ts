@@ -119,6 +119,30 @@ describe("FedifyFederationAdapter outbound delivery", () => {
     expect(request).toHaveBeenCalledTimes(1);
   });
 
+  it("sends the RFC 9421 Signature-Input and Content-Digest a signing answer carries", async () => {
+    vi.mocked(request).mockResolvedValue({ statusCode: 202, headers: {}, body: makeBody("") } as never);
+    const adapter = makeAdapter();
+    const input = makeDeliveryInput({
+      signHttpRequest: vi.fn().mockResolvedValue({
+        ok: true,
+        signedHeaders: {
+          date: "Sun, 05 Apr 2026 12:00:00 GMT",
+          signature: "sig1=:abc=:",
+          signatureInput: 'sig1=("@method" "@target-uri" "content-digest");created=1;keyid="k"',
+          contentDigest: "sha-256=:xyz=:",
+          digest: "SHA-256=xyz=",
+        },
+      }),
+    });
+    await adapter.deliverOutbound(input);
+    const headers = (vi.mocked(request).mock.calls[0]![1] as { headers: Record<string, string> }).headers;
+    expect(headers).toMatchObject({
+      signature: "sig1=:abc=:",
+      "signature-input": 'sig1=("@method" "@target-uri" "content-digest");created=1;keyid="k"',
+      "content-digest": "sha-256=:xyz=:",
+    });
+  });
+
   it("does not POST if the APDM deadline expires during ActivityPods signing", async () => {
     const adapter = makeAdapter();
     const deadlineError = new Error("APDM outbound residence expired");

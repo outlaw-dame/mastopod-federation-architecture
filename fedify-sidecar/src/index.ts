@@ -34,6 +34,12 @@ import {
   createVerifiedInboundEnvelope,
 } from "./queue/sidecar-redis-queue.js";
 import { createSigningClient } from "./signing/signing-client.js";
+import {
+  SignatureFormatMemory,
+  defaultSignatureFormatMemory,
+  isOutboundRfc9421Enabled,
+  setDefaultSignatureFormatMemory,
+} from "./signing/signature-format-memory.js";
 import { createRedPandaProducer } from "./streams/redpanda-producer.js";
 import { bearerTokenMatches } from "./security/bearer-token.js";
 import { createSearchIndexerService, SearchIndexerService } from "./search/service/SearchIndexerService.js";
@@ -1197,6 +1203,20 @@ async function main() {
     const signingClient = createSigningClient();
     logger.info("Signing client initialized");
 
+    // Outbound requests are signed RFC 9421 first, falling back once to
+    // draft-cavage per remote host (OUTBOUND_RFC9421_SIGNATURES=false: cavage
+    // only). What each host takes is kept in-process and in Redis, so restarts
+    // and other sidecar processes don't knock twice again.
+    const outboundRfc9421 = isOutboundRfc9421Enabled();
+    if (outboundRfc9421) {
+      const signatureFormatRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+      signatureFormatRedis.on("error", (err: Error) =>
+        logger.error("Signature format memory Redis error", { error: err.message }),
+      );
+      setDefaultSignatureFormatMemory(new SignatureFormatMemory({ redis: signatureFormatRedis }));
+    }
+    logger.info("Outbound HTTP signatures", { rfc9421First: outboundRfc9421 });
+
     // Inbound signature verification signs its key/actor-document GETs with
     // the same Pod signing API, so senders in authorized-fetch/secure mode
     // (Mastodon secure mode, GoToSocial, Bonfire) answer them. The local
@@ -1230,10 +1250,21 @@ async function main() {
       }
       const cacheRedis = remoteFetchCacheRedis;
       return new RemoteFetchService({
-        sign: async (actorUri, url) => {
-          const result = await signingClient.signOne({ actorUri, method: "GET", targetUrl: url });
-          return result.ok ? { date: result.signedHeaders.date, signature: result.signedHeaders.signature } : null;
+        sign: async (actorUri, url, format) => {
+          const result = await signingClient.signOne({
+            actorUri,
+            method: "GET",
+            targetUrl: url,
+            ...(format === "rfc9421" ? { signatureFormat: "rfc9421" as const } : {}),
+          });
+          if (!result.ok) return null;
+          return {
+            date: result.signedHeaders.date,
+            signature: result.signedHeaders.signature,
+            ...(result.signedHeaders.signatureInput ? { signatureInput: result.signedHeaders.signatureInput } : {}),
+          };
         },
+        signatureFormats: { memory: defaultSignatureFormatMemory(), enabled: outboundRfc9421 },
         isDomainBlocked: (domain) => remoteFetchQueue.isDomainBlocked(domain),
         checkDomainRateLimit: (domain) =>
           remoteFetchQueue.checkDomainRateLimit(`${opts.rateLimitPrefix}:${domain}`, opts.perDomainPerMinute, 60),
