@@ -3714,6 +3714,8 @@ async function main() {
           policyGate:  new DefaultAtWritePolicyGate(identityRepo, aliasStore, {
             blockRelations: atBlockRelations,
             logger: atBlockLogger,
+            // A like/repost record in the caller's own repo can be deleted even with no alias here.
+            recordExists: (did, collection, rkey) => repoCommitService.recordExists(did, collection, rkey),
           }),
           writeService,
           resultStore,
