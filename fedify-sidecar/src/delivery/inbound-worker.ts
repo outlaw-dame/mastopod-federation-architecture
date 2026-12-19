@@ -17,12 +17,15 @@
 import { HandlerProgress } from "./handler-progress.js";
 import { request } from "undici";
 import { createHash, randomUUID } from "node:crypto";
-import { verifyLegacyHttpSignature } from "./legacy-http-signature-verifier.js";
-import { fetchRemoteActivityPubDocument } from "../federation/fep8fcf/RemoteKeyDocumentFetcher.js";
+import { verifyInboundHttpSignature } from "./inbound-http-signature-verifier.js";
+import { MIN_AP_BRIDGE_SECRET_LENGTH } from "./memory-ap-webhook-config.js";
+import { releaseUndiciBody } from "../utils/releaseUndiciBody.js";
+import { InboundKeyDocumentLoader, type KeyFetchSigner } from "./inbound-key-document-loader.js";
 import {
   RedisStreamsQueue,
   InboundEnvelope,
   InboundEnvelopeVerification,
+  TRUSTED_INBOUND_VERIFICATION_SOURCES,
   backoffMs,
 } from "../queue/sidecar-redis-queue.js";
 import { RedPandaProducer, type ActivityEventMeta } from "../streams/redpanda-producer.js";
@@ -107,12 +110,29 @@ export interface InboundWorkerConfig {
    */
   followersSyncSigningClient?: SigningClient;
   /**
+   * Signs the GETs that fetch a sender's actor/key document while verifying
+   * its HTTP Signature (the Pod's internal signing API, same as
+   * RemoteFetchService). Secure-mode servers refuse unsigned key fetches.
+   * Without it key documents are fetched unsigned.
+   */
+  keyFetchSigner?: KeyFetchSigner;
+  /**
+   * Actor that signs a key fetch when the delivery's inbox names no local
+   * recipient (shared inbox): the sidecar's instance/relay actor.
+   */
+  keyFetchInstanceActorUri?: string;
+  /**
    * Public hostname of this sidecar (e.g. "social.example.com").
    * Used to construct canonical local actor URIs for FEP-8fcf request signing.
    * Also used to detect locally-authored activities (actor domain matches) and
    * route them to Stream1 instead of Stream2.
    */
   domain?: string;
+  /**
+   * Public origins of this provider's Pod actors (REMOTE_FETCH_LOCAL_ACTOR_ORIGINS), used to pick a local
+   * Pod actor to sign key fetches as for a shared-inbox delivery.
+   */
+  localActorOrigins?: readonly string[];
   /**
    * Optional injectable bridge for forwarding inbound activities to ActivityPods.
    * When provided, replaces the default HTTP-based forwardToActivityPods path.
@@ -279,6 +299,8 @@ export interface VerificationResult {
   valid: boolean;
   actorUri?: string;
   error?: string;
+  /** The key document was temporarily unreachable; the signature was not judged. */
+  temporary?: true;
 }
 
 const MAX_INBOUND_ATTEMPTS = 8;
@@ -642,6 +664,7 @@ export class InboundWorker {
   private isRunning = false;
   private activeJobs = 0;
   private readonly handlerProgress = new HandlerProgress();
+  private readonly keyDocumentLoader: InboundKeyDocumentLoader;
 
   getHandlerProgress() { return this.handlerProgress.snapshot(); }
 
@@ -656,6 +679,18 @@ export class InboundWorker {
     this.adapter = config.fedifyRuntimeIntegrationEnabled
       ? (config.adapter ?? NoopFederationRuntimeAdapter)
       : NoopFederationRuntimeAdapter;
+    this.keyDocumentLoader = new InboundKeyDocumentLoader({
+      cache: {
+        get: (url) => this.queue.getCachedActorDoc(url),
+        set: (url, document, ttlSeconds) => this.queue.cacheActorDoc(url, document, ttlSeconds),
+      },
+      userAgent: config.userAgent,
+      timeoutMs: config.requestTimeoutMs,
+      maxResponseBytes: REMOTE_DOCUMENT_MAX_BYTES,
+      ...(config.actorCacheTtlMs !== undefined ? { cacheTtlMs: config.actorCacheTtlMs } : {}),
+      ...(config.keyFetchSigner ? { signer: config.keyFetchSigner } : {}),
+      ...(config.keyFetchInstanceActorUri ? { instanceActorUri: config.keyFetchInstanceActorUri } : {}),
+    });
   }
 
   /**
@@ -1699,19 +1734,28 @@ export class InboundWorker {
             path: envelope.path,
             activityType,
           });
-          if (this.config.apRemoteWebhookUrl && !relaySuppressed && (isPublic || relayHydrated) && runProviderEffects) {
+          const memoryWebhookSecret = this.config.apRemoteWebhookSecret ?? "";
+          if (
+            this.config.apRemoteWebhookUrl
+            // Never forward without a real shared secret (index.ts checks this at startup too).
+            && memoryWebhookSecret.length >= MIN_AP_BRIDGE_SECRET_LENGTH
+            && !relaySuppressed
+            && (isPublic || relayHydrated)
+            && runProviderEffects
+          ) {
             try {
-              await request(this.config.apRemoteWebhookUrl, {
+              const webhookResponse = await request(this.config.apRemoteWebhookUrl, {
                 method: "POST",
                 headers: {
                   "content-type": "application/json",
-                  "x-bridge-secret": this.config.apRemoteWebhookSecret ?? "",
+                  "x-bridge-secret": memoryWebhookSecret,
                   "x-source-relay": verifiedActorUri,
                 },
                 body: JSON.stringify(relayHydrated?.activity ?? activity),
                 bodyTimeout: 5000,
                 headersTimeout: 5000,
               });
+              releaseUndiciBody(webhookResponse.body);
             } catch (err: any) {
               logger.warn("Failed to forward relay activity to memory AP webhook", {
                 envelopeId: envelope.envelopeId,
@@ -1952,6 +1996,21 @@ export class InboundWorker {
 
     const verification = await this.verifySignature(envelope);
 
+    if (!verification.valid && verification.temporary && envelope.attempt < MAX_INBOUND_ATTEMPTS) {
+      // The sender's key document could not be read just now: try again
+      // later instead of dead-lettering a delivery that was never judged.
+      const nextAttempt = envelope.attempt + 1;
+      const delay = backoffMs(nextAttempt);
+      await this.queue.enqueueInbound({ ...envelope, attempt: nextAttempt, notBeforeMs: Date.now() + delay });
+      await this.queue.ack("inbound", messageId);
+      logger.warn("Signature verification deferred: key document temporarily unavailable", {
+        envelopeId: envelope.envelopeId,
+        attempt: nextAttempt,
+        error: verification.error,
+      });
+      return null;
+    }
+
     if (!verification.valid || !verification.actorUri) {
       const activityType = this.normalizeActivityType(activity?.type);
       metrics.inboundActivityPubActivities.inc({ stage: "rejected", activity_type: activityType });
@@ -1980,11 +2039,16 @@ export class InboundWorker {
   private getTrustedVerification(
     envelope: InboundEnvelope
   ): InboundEnvelopeVerification | null {
-    if (envelope.verification?.source !== "fedify-v2") {
+    // Only markers set by a verifying ingress before Redis: Fedify's inbox
+    // handler, or the sidecar's own ingress, which verified the signature
+    // before answering 202. Synthetic producers have theirs stripped before
+    // Redis (stripUnverifiedSyntheticVerification).
+    const verification = envelope.verification;
+    if (!verification || !TRUSTED_INBOUND_VERIFICATION_SOURCES.has(verification.source)) {
       return null;
     }
 
-    return envelope.verification;
+    return verification;
   }
 
   private async validateVerifiedActorMatch(
@@ -2088,20 +2152,27 @@ export class InboundWorker {
   }
 
   /**
-   * Verify the draft-cavage HTTP Signature on an inbound envelope that did not
-   * arrive through Fedify's inbox handler. The verified actor is the actor
+   * Verify the HTTP Signature (RFC 9421 or draft-cavage) on an inbound
+   * envelope that did not arrive through Fedify's inbox handler. The verified actor is the actor
    * that provably owns the signing key (see legacy-http-signature-verifier),
    * never the key document's self-declared owner.
    */
   protected async verifySignature(envelope: InboundEnvelope): Promise<VerificationResult> {
-    const result = await verifyLegacyHttpSignature(envelope, {
-      fetchDocument: (url, options) => this.fetchActorDocument(url, options),
+    // Sign the key fetch as the delivery's local recipient when the inbox
+    // names one; the loader falls back to the instance actor, then unsigned.
+    const signAs = localSignerForDelivery(envelope, this.config);
+    const result = await verifyInboundHttpSignature(envelope, {
+      fetchDocument: this.keyDocumentLoader.verificationFetcher(signAs),
       timeWindowMs: this.config.signatureTimeWindowMs,
     });
     if (result.valid && result.actorUri) {
       return { valid: true, actorUri: result.actorUri };
     }
-    return { valid: false, error: result.error ?? "Signature verification failed" };
+    return {
+      valid: false,
+      error: result.error ?? "Signature verification failed",
+      ...(result.temporary ? { temporary: true as const } : {}),
+    };
   }
 
   /**
@@ -2109,46 +2180,14 @@ export class InboundWorker {
    *
    * Goes through the shared SSRF-guarded egress policy (DNS resolution
    * checked and pinned, private/loopback addresses refused, same-origin
-   * redirects only) with a hard response-size cap.
+   * redirects only) with a hard response-size cap, signed as `signAs` (or the
+   * instance actor) when a key-fetch signer is configured.
    */
   private async fetchActorDocument(
     url: string,
-    options: { bypassCache?: boolean } = {},
+    options: { bypassCache?: boolean; signAs?: string | null } = {},
   ): Promise<any | null> {
-    const fetchUrl = url.includes("#") ? (url.split("#")[0] ?? null) : url;
-    if (!fetchUrl) {
-      return null;
-    }
-
-    if (!options.bypassCache) {
-      const cached = await this.queue.getCachedActorDoc(fetchUrl);
-      if (cached) {
-        return cached;
-      }
-    }
-
-    try {
-      const fetched = await fetchRemoteActivityPubDocument(fetchUrl, {
-        userAgent: this.config.userAgent,
-        timeoutMs: this.config.requestTimeoutMs,
-        maxResponseBytes: REMOTE_DOCUMENT_MAX_BYTES,
-      });
-      if (!fetched) {
-        logger.warn("Failed to fetch verification document", { fetchUrl });
-        return null;
-      }
-
-      await this.queue.cacheActorDoc(
-        fetchUrl,
-        fetched.document,
-        Math.ceil((this.config.actorCacheTtlMs ?? 3_600_000) / 1000),
-      );
-
-      return fetched.document;
-    } catch (err: any) {
-      logger.error("Error fetching verification document", { fetchUrl, error: err.message });
-      return null;
-    }
+    return this.keyDocumentLoader.fetch(url, options);
   }
 
   /**
@@ -2159,18 +2198,9 @@ export class InboundWorker {
    * Used to choose a signer for FEP-8fcf authenticated GETs.
    */
   private deriveLocalActorUriFromInboxPath(inboxPath: string): string | null {
-    const m = inboxPath.match(/^\/users\/([^/?#]+)\/inbox$/);
-    if (!m || !m[1]) return null;
-    // Use the configured public domain when available; otherwise fall back to
-    // the ActivityPods URL origin (useful in local dev / tests).
-    const origin = this.config.domain
-      ? `https://${this.config.domain}`
-      : (() => {
-          try { return new URL(this.config.activityPodsUrl).origin; } catch { return null; }
-        })();
-    if (!origin) return null;
-    return `${origin}/users/${m[1]}`;
+    return localActorUriFromInboxPath(inboxPath, this.config.domain, this.config.activityPodsUrl);
   }
+
 
   /**
    * Check if an activity is public
@@ -2706,6 +2736,7 @@ export function createInboundWorker(
     fedifyRuntimeIntegrationEnabled:
       process.env["ENABLE_FEDIFY_RUNTIME_INTEGRATION"] === "true",
     domain: process.env["DOMAIN"],
+    localActorOrigins: localActorOriginsFromEnv(process.env),
     ...overrides,
   };
 
@@ -2732,6 +2763,113 @@ function sameOrigin(a: string, b: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * The local actor an inbox path belongs to, e.g. "/users/alice/inbox" ->
+ * "https://<domain>/users/alice"; null for a shared inbox. Uses the public
+ * domain when set, otherwise the ActivityPods URL's origin (local dev, tests).
+ */
+/** REMOTE_FETCH_LOCAL_ACTOR_ORIGINS as a list of origins (empty when unset). */
+export function localActorOriginsFromEnv(env: NodeJS.ProcessEnv): string[] {
+  return (env["REMOTE_FETCH_LOCAL_ACTOR_ORIGINS"] ?? "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean);
+}
+
+const RECIPIENT_FIELDS = ["to", "cc", "bto", "bcc", "audience"] as const;
+
+function collectUris(value: unknown, out: string[]): void {
+  if (typeof value === "string") out.push(value);
+  else if (Array.isArray(value)) for (const item of value) collectUris(item, out);
+  else if (value && typeof value === "object") {
+    const id = (value as Record<string, unknown>)["id"];
+    if (typeof id === "string") out.push(id);
+  }
+}
+
+/**
+ * The local actor to sign a delivery's key fetch as. A server in secure mode only answers a signed read, and
+ * the Pod's signing API signs only for this provider's own Pod actors, so the signer is: the recipient the
+ * inbox path names; else a Pod actor (or the owner of a followers collection) the activity is addressed to;
+ * else null, and the loader falls back to the instance actor, then unsigned. Reading the unverified body here
+ * only chooses which of our own actors signs a GET; it grants nothing.
+ */
+export function localSignerForDelivery(
+  envelope: { path: string; body?: unknown },
+  config: { domain?: string | undefined; activityPodsUrl: string; localActorOrigins?: readonly string[] | undefined },
+): string | null {
+  const fromPath = localActorUriFromInboxPath(envelope.path, config.domain, config.activityPodsUrl);
+  if (fromPath) return fromPath;
+
+  const origins = new Set<string>();
+  for (const origin of config.localActorOrigins ?? []) {
+    try {
+      const url = new URL(origin);
+      if (url.protocol === "https:" || url.protocol === "http:") origins.add(url.origin);
+    } catch {
+      // ignore an unparseable origin
+    }
+  }
+  if (origins.size === 0) return null;
+  const toActor = (uri: string): string | null => {
+    try {
+      const url = new URL(uri);
+      if (!origins.has(url.origin) || url.search || url.hash || url.username || url.password) return null;
+      const match = url.pathname.match(/^\/([^/]+)(?:\/followers)?$/);
+      return match && match[1] ? `${url.origin}/${match[1]}` : null;
+    } catch {
+      return null;
+    }
+  };
+
+  // A per-user inbox on the Pod's own path layout (/<username>/inbox).
+  const podInbox = envelope.path.match(/^\/([^/?#]+)\/inbox$/);
+  if (podInbox && podInbox[1] && podInbox[1] !== "users") {
+    for (const origin of origins) return `${origin}/${podInbox[1]}`;
+  }
+
+  let activity: unknown = envelope.body;
+  if (typeof activity === "string") {
+    if (activity.length > 1024 * 1024) return null;
+    try {
+      activity = JSON.parse(activity);
+    } catch {
+      return null;
+    }
+  }
+  if (!activity || typeof activity !== "object") return null;
+  const record = activity as Record<string, unknown>;
+  const uris: string[] = [];
+  for (const field of RECIPIENT_FIELDS) collectUris(record[field], uris);
+  const object = record["object"];
+  if (object && typeof object === "object" && !Array.isArray(object)) {
+    for (const field of RECIPIENT_FIELDS) collectUris((object as Record<string, unknown>)[field], uris);
+  } else {
+    collectUris(object, uris);
+  }
+  for (const uri of uris.slice(0, 200)) {
+    const actor = toActor(uri);
+    if (actor) return actor;
+  }
+  return null;
+}
+
+export function localActorUriFromInboxPath(
+  inboxPath: string,
+  domain: string | undefined,
+  activityPodsUrl: string,
+): string | null {
+  const m = inboxPath.match(/^\/users\/([^/?#]+)\/inbox$/);
+  if (!m || !m[1]) return null;
+  const origin = domain
+    ? `https://${domain}`
+    : (() => {
+        try { return new URL(activityPodsUrl).origin; } catch { return null; }
+      })();
+  if (!origin) return null;
+  return `${origin}/users/${m[1]}`;
 }
 
 /** The shared inbox is taken at /inbox and /sharedInbox; ActivityPods serves it at /inbox. */

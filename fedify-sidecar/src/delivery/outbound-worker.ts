@@ -22,7 +22,14 @@ import {
   OutboundJob,
   backoffMs,
 } from "../queue/sidecar-redis-queue.js";
-import { SigningClient, SignResult, SignErrorResult } from "../signing/signing-client.js";
+import { SigningClient, SignResult, SignErrorResult, signatureRequestHeaders } from "../signing/signing-client.js";
+import {
+  isOutboundRfc9421Enabled,
+  sendWithSignatureFormatFallback,
+  type HttpSignatureFormat,
+  type SignatureFormatAttempt,
+  type SignatureFormatMemory,
+} from "../signing/signature-format-memory.js";
 import { RedPandaProducer } from "../streams/redpanda-producer.js";
 import {
   FederationRuntimeAdapter,
@@ -78,6 +85,14 @@ export interface OutboundWorkerConfig {
    * to extract the actor identifier from an actorUri for FEP-8fcf.
    */
   domain?: string;
+  /**
+   * Sign deliveries RFC 9421 first and knock once more with draft-cavage when
+   * refused (see signing/signature-format-memory.ts). Defaults to
+   * OUTBOUND_RFC9421_SIGNATURES (on unless "false").
+   */
+  outboundRfc9421Signatures?: boolean;
+  /** Per-host signature format memory; defaults to the process-wide one. */
+  signatureFormatMemory?: SignatureFormatMemory;
 }
 
 type NormalizedOutboundWorkerConfig = OutboundWorkerConfig & {
@@ -668,7 +683,12 @@ export class OutboundWorker {
     }
   }
 
-  /** Deliver an activity to a remote inbox. */
+  /**
+   * Deliver an activity to a remote inbox. Signed RFC 9421 first; a 400, 401
+   * or 403 from a host not known to take RFC 9421 is retried once, within
+   * this one delivery attempt, signed draft-cavage, and the host remembered.
+   * The job's attempt count and retry schedule see one delivery either way.
+   */
   protected async deliver(job: OutboundJob): Promise<DeliveryResult> {
     if (!isSafeTargetInboxUrl(job.targetInbox)) {
       return {
@@ -679,8 +699,22 @@ export class OutboundWorker {
       };
     }
 
+    return sendWithSignatureFormatFallback({
+      url: job.targetInbox,
+      enabled: this.config.outboundRfc9421Signatures ?? isOutboundRfc9421Enabled(),
+      ...(this.config.signatureFormatMemory ? { memory: this.config.signatureFormatMemory } : {}),
+      send: format => this.deliverSigned(job, format),
+    });
+  }
+
+  private async deliverSigned(
+    job: OutboundJob,
+    format: HttpSignatureFormat,
+  ): Promise<SignatureFormatAttempt<DeliveryResult>> {
+    const formatAsk = format === "rfc9421" ? { signatureFormat: "rfc9421" as const } : {};
     if (this.adapter.enabled && this.adapter.deliverOutbound) {
-      return await this.adapter.deliverOutbound({
+      let usedFormat: HttpSignatureFormat = "cavage";
+      const result = await this.adapter.deliverOutbound({
         jobId: job.jobId,
         actorUri: job.actorUri,
         activityId: job.activityId,
@@ -693,7 +727,7 @@ export class OutboundWorker {
         userAgent: this.config.userAgent,
         assertExternalPostAllowed: () => this.assertExternalPostAllowed(job),
         signHttpRequest: async ({ actorUri, method, targetUrl, body }) => {
-          const signResult = await this.signingClient.signOne({ actorUri, method, targetUrl, body });
+          const signResult = await this.signingClient.signOne({ actorUri, method, targetUrl, body, ...formatAsk });
           if (!signResult.ok) {
             const errorResult = signResult as SignErrorResult;
             return {
@@ -706,16 +740,24 @@ export class OutboundWorker {
             };
           }
 
+          usedFormat = signResult.format ?? "cavage";
           return {
             ok: true as const,
             signedHeaders: {
               date: signResult.signedHeaders.date,
               digest: signResult.signedHeaders.digest,
               signature: signResult.signedHeaders.signature,
+              ...(signResult.signedHeaders.signatureInput
+                ? { signatureInput: signResult.signedHeaders.signatureInput }
+                : {}),
+              ...(signResult.signedHeaders.contentDigest
+                ? { contentDigest: signResult.signedHeaders.contentDigest }
+                : {}),
             },
           };
         },
       });
+      return { result, ...(result.statusCode !== undefined ? { status: result.statusCode } : {}), usedFormat };
     }
 
     const targetUrl = new URL(job.targetInbox);
@@ -724,33 +766,34 @@ export class OutboundWorker {
       method: "POST",
       targetUrl: job.targetInbox,
       body: job.activity,
+      ...formatAsk,
     });
 
     if (!signResult.ok) {
       const errorResult = signResult as SignErrorResult;
       return {
-        jobId: job.jobId,
-        success: false,
-        error: `Signing failed: ${errorResult.error.code} - ${errorResult.error.message}`,
-        permanent: SigningClient.isPermanentError(errorResult),
+        result: {
+          jobId: job.jobId,
+          success: false,
+          error: `Signing failed: ${errorResult.error.code} - ${errorResult.error.message}`,
+          permanent: SigningClient.isPermanentError(errorResult),
+        },
+        usedFormat: format,
+        // An RFC 9421 ask the signer found invalid (nothing was sent) is signed draft-cavage instead.
+        ...(format === "rfc9421" && errorResult.error.code === "INVALID_REQUEST" ? { signerRefusedFormat: true } : {}),
       };
     }
 
-    const successResult = signResult as { ok: true; signedHeaders: { date: string; digest?: string; signature: string } };
+    const usedFormat: HttpSignatureFormat = signResult.format ?? "cavage";
 
     try {
       const headers: Record<string, string> = {
         "content-type": "application/activity+json",
         "accept": "application/activity+json, application/ld+json",
         "user-agent": this.config.userAgent,
-        "date": successResult.signedHeaders.date,
-        "signature": successResult.signedHeaders.signature,
+        ...signatureRequestHeaders(signResult.signedHeaders),
         "host": targetUrl.host,
       };
-
-      if (successResult.signedHeaders.digest) {
-        headers["digest"] = successResult.signedHeaders.digest;
-      }
 
       if (
         this.followersSyncService
@@ -794,37 +837,48 @@ export class OutboundWorker {
       );
 
       if (statusCode >= 200 && statusCode < 300) {
-        return { jobId: job.jobId, success: true, statusCode };
+        return { result: { jobId: job.jobId, success: true, statusCode }, status: statusCode, usedFormat };
       }
 
       if (statusCode >= 400 && statusCode < 500 && statusCode !== 408 && statusCode !== 429) {
         return {
+          result: {
+            jobId: job.jobId,
+            success: false,
+            statusCode,
+            error: `HTTP ${statusCode}`,
+            responseBody,
+            permanent: true,
+          },
+          status: statusCode,
+          usedFormat,
+        };
+      }
+
+      return {
+        result: {
           jobId: job.jobId,
           success: false,
           statusCode,
           error: `HTTP ${statusCode}`,
           responseBody,
-          permanent: true,
-        };
-      }
-
-      return {
-        jobId: job.jobId,
-        success: false,
-        statusCode,
-        error: `HTTP ${statusCode}`,
-        responseBody,
-        retryAfterMs,
-        permanent: false,
+          retryAfterMs,
+          permanent: false,
+        },
+        status: statusCode,
+        usedFormat,
       };
     } catch (err: any) {
       if (err instanceof OutboundResidenceExpiredError) throw err;
       const unsafeTarget = isUnsafeActivityPubTargetError(err);
       return {
-        jobId: job.jobId,
-        success: false,
-        error: `${unsafeTarget ? "Unsafe target" : "Network error"}: ${sanitizeErrorText(err?.message ?? err)}`,
-        permanent: unsafeTarget,
+        result: {
+          jobId: job.jobId,
+          success: false,
+          error: `${unsafeTarget ? "Unsafe target" : "Network error"}: ${sanitizeErrorText(err?.message ?? err)}`,
+          permanent: unsafeTarget,
+        },
+        usedFormat,
       };
     }
   }
@@ -964,6 +1018,7 @@ export function createOutboundWorker(
     deliveryCompletedTtlMs: parsePositiveIntEnv("OUTBOUND_DELIVERY_COMPLETED_TTL_MS", 86400000),
     fedifyRuntimeIntegrationEnabled: process.env["ENABLE_FEDIFY_RUNTIME_INTEGRATION"] === "true",
     domain: process.env["DOMAIN"],
+    outboundRfc9421Signatures: isOutboundRfc9421Enabled(),
     ...overrides,
   };
 
