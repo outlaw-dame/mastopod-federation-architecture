@@ -37,6 +37,7 @@ import { createHash, createPublicKey, verify as cryptoVerify, constants, type Ke
 import { decodeDict, serializeInnerList } from "structured-field-values";
 import {
   DEFAULT_SIGNATURE_TIME_WINDOW_MS,
+  TemporaryKeyFetchError,
   VerificationFailure,
   fail,
   resolveSigningKey,
@@ -371,7 +372,15 @@ export async function verifyRfc9421HttpSignature(
       // First attempt may use cached documents; on failure retry once with
       // fresh documents so key rotation does not cause permanent rejection.
       for (const bypassCache of [false, true]) {
-        const key = await resolve(prepared.keyId, bypassCache);
+        let key: ResolvedSigningKey | VerificationFailure;
+        try {
+          key = await resolve(prepared.keyId, bypassCache);
+        } catch (err) {
+          if (err instanceof TemporaryKeyFetchError) {
+            return { valid: false, keyId: prepared.keyId, error: err.message, temporary: true };
+          }
+          throw err;
+        }
         if (key instanceof VerificationFailure) {
           lastError = key.message;
           continue;

@@ -35,10 +35,23 @@ export interface LegacySignatureEnvelope {
   receivedAt: number;
 }
 
+/**
+ * Fetches an actor or key document. Returns null when the document does not
+ * exist or is refused; throws TemporaryKeyFetchError when the remote could
+ * not be reached right now (so the sender should retry, not be refused).
+ */
 export type LegacyDocumentFetcher = (
   url: string,
   options: { bypassCache: boolean },
 ) => Promise<Record<string, unknown> | null>;
+
+/** The key document could not be fetched right now (network, timeout, 429/5xx). */
+export class TemporaryKeyFetchError extends Error {
+  constructor(message = "Key document temporarily unavailable") {
+    super(message);
+    this.name = "TemporaryKeyFetchError";
+  }
+}
 
 export interface LegacySignatureVerifierOptions {
   fetchDocument: LegacyDocumentFetcher;
@@ -55,6 +68,11 @@ export interface LegacySignatureVerificationResult {
   actorUri?: string;
   keyId?: string;
   error?: string;
+  /**
+   * Set on a failure caused by a temporarily unreachable key document: the
+   * signature was not judged, so the sender should retry later.
+   */
+  temporary?: true;
 }
 
 export const DEFAULT_SIGNATURE_TIME_WINDOW_MS = 60 * 60 * 1000;
@@ -464,6 +482,9 @@ export async function verifyLegacyHttpSignature(
       try {
         resolved = await resolveSigningKey(keyId, options.fetchDocument, bypassCache);
       } catch (err) {
+        if (err instanceof TemporaryKeyFetchError) {
+          return { valid: false, keyId, error: err.message, temporary: true };
+        }
         if (!(err instanceof VerificationFailure)) throw err;
         lastError = err.message;
         continue;

@@ -91,8 +91,21 @@ export interface InboundEnvelope {
   verification?: InboundEnvelopeVerification;
 }
 
+/**
+ * Who verified the envelope's HTTP Signature before it entered Redis:
+ *  - "fedify-v2": Fedify's inbox handler;
+ *  - "sidecar-native": the sidecar's own ingress (RFC 9421 / draft-cavage),
+ *    which verifies before it answers 202 (INBOUND_VERIFY_BEFORE_ACCEPT).
+ */
+export type InboundVerificationSource = "fedify-v2" | "sidecar-native";
+
+export const TRUSTED_INBOUND_VERIFICATION_SOURCES: ReadonlySet<string> = new Set<InboundVerificationSource>([
+  "fedify-v2",
+  "sidecar-native",
+]);
+
 export interface InboundEnvelopeVerification {
-  source: "fedify-v2";
+  source: InboundVerificationSource;
   actorUri: string;
   verifiedAt: number;
 }
@@ -516,7 +529,8 @@ export class RedisStreamsQueue {
     try {
       const parsed = JSON.parse(raw) as Partial<InboundEnvelopeVerification>;
       if (
-        parsed.source !== "fedify-v2" ||
+        typeof parsed.source !== "string" ||
+        !TRUSTED_INBOUND_VERIFICATION_SOURCES.has(parsed.source) ||
         typeof parsed.actorUri !== "string" ||
         typeof parsed.verifiedAt !== "number"
       ) {

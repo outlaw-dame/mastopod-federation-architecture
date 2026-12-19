@@ -49,6 +49,8 @@ import {
 import { createOutboundWorker, OutboundWorker } from "./delivery/outbound-worker.js";
 import { renderHandlerProgressMetrics } from "./delivery/handler-progress.js";
 import { createInboundWorker, InboundWorker } from "./delivery/inbound-worker.js";
+import { InboundKeyDocumentLoader } from "./delivery/inbound-key-document-loader.js";
+import { createRawInboundIngressHandler, InboundIngressVerifier } from "./delivery/raw-inbound-ingress.js";
 import { InboundIdempotencyGuard } from "./delivery/InboundIdempotencyGuard.js";
 import { ProviderAnnounceGuard } from "./delivery/ProviderAnnounceGuard.js";
 import { ContentFingerprintGuard } from "./delivery/ContentFingerprintGuard.js";
@@ -357,6 +359,12 @@ interface StartupState {
 }
 
 /** A positive integer from the environment, or the fallback when unset; a malformed value refuses to start. */
+/** parseInt-compatible reading (as the workers read the same variables); fallback for anything not positive. */
+function lenientPositiveInt(raw: string | undefined, fallback: number): number {
+  const parsed = Number.parseInt(raw ?? "", 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 function envPositiveInt(name: string, fallback: number): number {
   const raw = process.env[name]?.trim();
   if (!raw) return fallback;
@@ -530,6 +538,9 @@ const config = {
   
   // Feature flags
   enableOutboundWorker: process.env["ENABLE_OUTBOUND_WORKER"] !== "false",
+  // Verify a raw inbox delivery's HTTP Signature before answering 202 (401 /
+  // 503 otherwise). On by default; "false" restores accept-then-verify.
+  inboundVerifyBeforeAccept: process.env["INBOUND_VERIFY_BEFORE_ACCEPT"] !== "false",
   enableInboundWorker: process.env["ENABLE_INBOUND_WORKER"] !== "false",
   enableOutboxIntentWorker: process.env["ENABLE_OUTBOX_INTENT_WORKER"] !== "false",
   enableOutboxWebhookAdmission: resolveOutboxWebhookAdmission(
@@ -945,6 +956,9 @@ function populateCapabilityHealthGauges(doc: import("./capabilities/types.js").P
  * Tell the sender to retry later (remote servers and the ActivityPods handoff
  * queue both retry 503 with backoff). Returns false for any other error.
  */
+/** Upper bound for the key fetch made while a remote sender waits for our answer. */
+const INGRESS_KEY_FETCH_TIMEOUT_MS = 5_000;
+
 function sendQueueCapacityResponse(reply: FastifyReply, error: unknown): boolean {
   if (!isRedisStreamCapacityError(error)) return false;
   logger.warn("Rejected work: Redis stream at capacity", {
@@ -2546,37 +2560,45 @@ async function main() {
         });
     }
 
-    // Shared inbox endpoint
-    const enqueueRawInboundRequest = async (
-      request: FastifyRequest,
-      reply: FastifyReply,
-      path: string,
-    ): Promise<void> => {
-      const locale = resolveLocale(request.headers["accept-language"]);
-      if (!queue) {
-        reply.status(503).send({
-          error: "Service unavailable",
-          message: translateLocale(locale, "common.serviceUnavailable"),
-        });
-        return;
-      }
-
-      const envelope = createInboundEnvelope({
-        method: "POST",
-        path,
-        headers: normalizeHeaders(request.headers),
-        body: request.body as string,
-        remoteIp: request.ip,
-      });
-
-      try {
-        await queue.enqueueInbound(envelope);
-      } catch (error) {
-        if (sendQueueCapacityResponse(reply, error)) return;
-        throw error;
-      }
-      reply.status(202).send({ accepted: true, envelopeId: envelope.envelopeId });
-    };
+    // Raw (sidecar-native) inbox ingress: verifies the HTTP Signature (RFC 9421
+    // or draft-cavage) before answering, so a sender whose delivery fails
+    // verification hears 401 and one we could not judge hears 503 and retries.
+    const ingressKeyDocumentLoader = queue
+      ? new InboundKeyDocumentLoader({
+          cache: {
+            get: (url) => queue!.getCachedActorDoc(url),
+            set: (url, document, ttlSeconds) => queue!.cacheActorDoc(url, document, ttlSeconds),
+          },
+          userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/1.0 (ActivityPods)",
+          // The sender is waiting on this answer: keep the key fetch well
+          // inside common delivery timeouts (Mastodon allows ~10 s).
+          timeoutMs: Math.min(
+            lenientPositiveInt(process.env["REQUEST_TIMEOUT_MS"], 30_000),
+            INGRESS_KEY_FETCH_TIMEOUT_MS,
+          ),
+          maxResponseBytes: 1024 * 1024,
+          cacheTtlMs: lenientPositiveInt(process.env["ACTOR_CACHE_TTL_MS"], 3_600_000),
+          signer: signInboundKeyFetch,
+          instanceActorUri: inboundKeyFetchInstanceActorUri,
+        })
+      : null;
+    const ingressVerifier = config.inboundVerifyBeforeAccept && ingressKeyDocumentLoader
+      ? new InboundIngressVerifier({
+          loader: ingressKeyDocumentLoader,
+          timeWindowMs: lenientPositiveInt(process.env["INBOUND_SIGNATURE_TIME_WINDOW_MS"], 3_600_000),
+          maxInFlight: lenientPositiveInt(process.env["INBOUND_VERIFY_MAX_IN_FLIGHT"], 128),
+          activityPodsUrl: process.env["ACTIVITYPODS_URL"] || "http://localhost:3000",
+          ...(config.domain ? { domain: config.domain } : {}),
+        })
+      : null;
+    if (!config.inboundVerifyBeforeAccept) {
+      logger.warn("INBOUND_VERIFY_BEFORE_ACCEPT=false: raw inbox deliveries are accepted before their signature is checked");
+    }
+    const enqueueRawInboundRequest = createRawInboundIngressHandler({
+      getQueue: () => queue,
+      verifier: ingressVerifier,
+      sendQueueCapacityResponse,
+    });
 
     const enqueueVerifiedBenchmarkInboundRequest = async (
       request: FastifyRequest,

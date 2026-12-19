@@ -23,6 +23,7 @@ import {
   type RemoteDocumentSignedHeaders,
 } from "../federation/fep8fcf/RemoteKeyDocumentFetcher.js";
 import { logger } from "../utils/logger.js";
+import { TemporaryKeyFetchError, type LegacyDocumentFetcher } from "./legacy-http-signature-verifier.js";
 
 /** Signs a GET of `url` as `actorUri` (the Pod's internal signing API). */
 export type KeyFetchSigner = (
@@ -76,13 +77,44 @@ export class InboundKeyDocumentLoader {
     this.options = options;
   }
 
+  private readonly inFlight = new Map<string, Promise<KeyDocumentFetchOutcome>>();
+
   /** Document, or null on any failure (see fetchDetailed for why). */
   async fetch(url: string, options: KeyDocumentFetchOptions = {}): Promise<Record<string, unknown> | null> {
     const outcome = await this.fetchDetailed(url, options);
     return outcome.ok ? outcome.document : null;
   }
 
+  /**
+   * A fetcher for the signature verifiers: null for a missing or refused
+   * document, TemporaryKeyFetchError when the remote is unreachable right
+   * now, so the caller can ask the sender to retry instead of refusing it.
+   */
+  verificationFetcher(signAs: string | null): LegacyDocumentFetcher {
+    return async (url, { bypassCache }) => {
+      const outcome = await this.fetchDetailed(url, { bypassCache, signAs });
+      if (outcome.ok) return outcome.document;
+      if (outcome.temporary) throw new TemporaryKeyFetchError(`Key document temporarily unavailable (${outcome.reason})`);
+      return null;
+    };
+  }
+
+  /**
+   * Concurrent requests for the same document share one network read (a
+   * burst of deliveries from one actor before its document is cached).
+   */
   async fetchDetailed(url: string, options: KeyDocumentFetchOptions = {}): Promise<KeyDocumentFetchOutcome> {
+    const key = `${options.bypassCache ? "fresh" : "any"} ${url}`;
+    const pending = this.inFlight.get(key);
+    if (pending) return pending;
+    const started = this.fetchUncoalesced(url, options).finally(() => {
+      this.inFlight.delete(key);
+    });
+    this.inFlight.set(key, started);
+    return started;
+  }
+
+  private async fetchUncoalesced(url: string, options: KeyDocumentFetchOptions): Promise<KeyDocumentFetchOutcome> {
     const fetchUrl = url.includes("#") ? (url.split("#")[0] ?? "") : url;
     if (!fetchUrl) return { ok: false, temporary: false, reason: "invalid-url" };
 

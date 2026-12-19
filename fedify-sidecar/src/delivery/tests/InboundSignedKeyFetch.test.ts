@@ -19,7 +19,7 @@ import { createHash, createSign, generateKeyPairSync, type KeyObject } from "nod
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { secureActivityPubRequest } from "../../security/activitypub-egress-policy.js";
 import { InboundWorker } from "../inbound-worker.js";
-import type { KeyFetchSigner } from "../inbound-key-document-loader.js";
+import { InboundKeyDocumentLoader, type KeyFetchSigner } from "../inbound-key-document-loader.js";
 import type { InboundEnvelope } from "../../queue/sidecar-redis-queue.js";
 
 const SENDER = "https://secure.example/users/alice";
@@ -233,5 +233,61 @@ describe("inbound key fetch signing", () => {
     expect((await worker.verifyForTest(signedEnvelope("/users/bob/inbox"))).valid).toBe(true);
     expect(requestMock).not.toHaveBeenCalled();
     expect(signer).not.toHaveBeenCalled();
+  });
+});
+
+describe("InboundKeyDocumentLoader outcomes", () => {
+  function loader(signer?: KeyFetchSigner) {
+    return new InboundKeyDocumentLoader({
+      cache: { get: vi.fn().mockResolvedValue(null), set: vi.fn().mockResolvedValue(undefined) },
+      userAgent: "test-agent",
+      timeoutMs: 1_000,
+      maxResponseBytes: 1024 * 1024,
+      ...(signer ? { signer, instanceActorUri: INSTANCE_ACTOR } : {}),
+    });
+  }
+
+  it("shares one network read between concurrent requests for the same document", async () => {
+    let resolve!: (value: unknown) => void;
+    requestMock.mockReturnValueOnce(new Promise((r) => { resolve = r; }) as any);
+    const l = loader();
+    const a = l.fetchDetailed(SENDER);
+    const b = l.fetchDetailed(SENDER);
+    resolve(response(200, actorDocument()));
+    expect((await a).ok).toBe(true);
+    expect((await b).ok).toBe(true);
+    expect(requestMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("calls a 5xx or a network error temporary, a 404 or 410 not", async () => {
+    requestMock
+      .mockResolvedValueOnce(response(503))
+      .mockRejectedValueOnce(new Error("ECONNREFUSED"))
+      .mockResolvedValueOnce(response(404))
+      .mockResolvedValueOnce(response(410));
+    const l = loader();
+    expect(await l.fetchDetailed(SENDER)).toMatchObject({ ok: false, temporary: true });
+    expect(await l.fetchDetailed(SENDER)).toMatchObject({ ok: false, temporary: true });
+    expect(await l.fetchDetailed(SENDER)).toMatchObject({ ok: false, temporary: false });
+    expect(await l.fetchDetailed(SENDER)).toMatchObject({ ok: false, temporary: false });
+  });
+
+  it("calls a 401 to a read we could not sign temporary (our signer was down), not a bad signature", async () => {
+    requestMock.mockResolvedValue(response(401));
+    const failing = vi.fn(async () => null);
+    expect(await loader(failing).fetchDetailed(SENDER)).toMatchObject({
+      ok: false,
+      temporary: true,
+      reason: "signer-unavailable",
+    });
+    // With no signer configured at all, a 401 is the remote's final word.
+    expect(await loader().fetchDetailed(SENDER)).toMatchObject({ ok: false, temporary: false });
+  });
+
+  it("verificationFetcher throws TemporaryKeyFetchError for temporary failures and returns null otherwise", async () => {
+    requestMock.mockResolvedValueOnce(response(502)).mockResolvedValueOnce(response(404));
+    const fetcher = loader().verificationFetcher(null);
+    await expect(fetcher(SENDER, { bypassCache: false })).rejects.toMatchObject({ name: "TemporaryKeyFetchError" });
+    await expect(fetcher(SENDER, { bypassCache: false })).resolves.toBeNull();
   });
 });

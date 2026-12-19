@@ -23,6 +23,7 @@ import {
   RedisStreamsQueue,
   InboundEnvelope,
   InboundEnvelopeVerification,
+  TRUSTED_INBOUND_VERIFICATION_SOURCES,
   backoffMs,
 } from "../queue/sidecar-redis-queue.js";
 import { RedPandaProducer, type ActivityEventMeta } from "../streams/redpanda-producer.js";
@@ -291,6 +292,8 @@ export interface VerificationResult {
   valid: boolean;
   actorUri?: string;
   error?: string;
+  /** The key document was temporarily unreachable; the signature was not judged. */
+  temporary?: true;
 }
 
 const MAX_INBOUND_ATTEMPTS = 8;
@@ -1977,6 +1980,21 @@ export class InboundWorker {
 
     const verification = await this.verifySignature(envelope);
 
+    if (!verification.valid && verification.temporary && envelope.attempt < MAX_INBOUND_ATTEMPTS) {
+      // The sender's key document could not be read just now: try again
+      // later instead of dead-lettering a delivery that was never judged.
+      const nextAttempt = envelope.attempt + 1;
+      const delay = backoffMs(nextAttempt);
+      await this.queue.enqueueInbound({ ...envelope, attempt: nextAttempt, notBeforeMs: Date.now() + delay });
+      await this.queue.ack("inbound", messageId);
+      logger.warn("Signature verification deferred: key document temporarily unavailable", {
+        envelopeId: envelope.envelopeId,
+        attempt: nextAttempt,
+        error: verification.error,
+      });
+      return null;
+    }
+
     if (!verification.valid || !verification.actorUri) {
       const activityType = this.normalizeActivityType(activity?.type);
       metrics.inboundActivityPubActivities.inc({ stage: "rejected", activity_type: activityType });
@@ -2005,11 +2023,16 @@ export class InboundWorker {
   private getTrustedVerification(
     envelope: InboundEnvelope
   ): InboundEnvelopeVerification | null {
-    if (envelope.verification?.source !== "fedify-v2") {
+    // Only markers set by a verifying ingress before Redis: Fedify's inbox
+    // handler, or the sidecar's own ingress, which verified the signature
+    // before answering 202. Synthetic producers have theirs stripped before
+    // Redis (stripUnverifiedSyntheticVerification).
+    const verification = envelope.verification;
+    if (!verification || !TRUSTED_INBOUND_VERIFICATION_SOURCES.has(verification.source)) {
       return null;
     }
 
-    return envelope.verification;
+    return verification;
   }
 
   private async validateVerifiedActorMatch(
@@ -2123,13 +2146,17 @@ export class InboundWorker {
     // names one; the loader falls back to the instance actor, then unsigned.
     const signAs = this.deriveLocalActorUriFromInboxPath(envelope.path);
     const result = await verifyInboundHttpSignature(envelope, {
-      fetchDocument: (url, options) => this.fetchActorDocument(url, { ...options, signAs }),
+      fetchDocument: this.keyDocumentLoader.verificationFetcher(signAs),
       timeWindowMs: this.config.signatureTimeWindowMs,
     });
     if (result.valid && result.actorUri) {
       return { valid: true, actorUri: result.actorUri };
     }
-    return { valid: false, error: result.error ?? "Signature verification failed" };
+    return {
+      valid: false,
+      error: result.error ?? "Signature verification failed",
+      ...(result.temporary ? { temporary: true as const } : {}),
+    };
   }
 
   /**
@@ -2155,18 +2182,9 @@ export class InboundWorker {
    * Used to choose a signer for FEP-8fcf authenticated GETs.
    */
   private deriveLocalActorUriFromInboxPath(inboxPath: string): string | null {
-    const m = inboxPath.match(/^\/users\/([^/?#]+)\/inbox$/);
-    if (!m || !m[1]) return null;
-    // Use the configured public domain when available; otherwise fall back to
-    // the ActivityPods URL origin (useful in local dev / tests).
-    const origin = this.config.domain
-      ? `https://${this.config.domain}`
-      : (() => {
-          try { return new URL(this.config.activityPodsUrl).origin; } catch { return null; }
-        })();
-    if (!origin) return null;
-    return `${origin}/users/${m[1]}`;
+    return localActorUriFromInboxPath(inboxPath, this.config.domain, this.config.activityPodsUrl);
   }
+
 
   /**
    * Check if an activity is public
@@ -2728,6 +2746,27 @@ function sameOrigin(a: string, b: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * The local actor an inbox path belongs to, e.g. "/users/alice/inbox" ->
+ * "https://<domain>/users/alice"; null for a shared inbox. Uses the public
+ * domain when set, otherwise the ActivityPods URL's origin (local dev, tests).
+ */
+export function localActorUriFromInboxPath(
+  inboxPath: string,
+  domain: string | undefined,
+  activityPodsUrl: string,
+): string | null {
+  const m = inboxPath.match(/^\/users\/([^/?#]+)\/inbox$/);
+  if (!m || !m[1]) return null;
+  const origin = domain
+    ? `https://${domain}`
+    : (() => {
+        try { return new URL(activityPodsUrl).origin; } catch { return null; }
+      })();
+  if (!origin) return null;
+  return `${origin}/users/${m[1]}`;
 }
 
 /** The shared inbox is taken at /inbox and /sharedInbox; ActivityPods serves it at /inbox. */
