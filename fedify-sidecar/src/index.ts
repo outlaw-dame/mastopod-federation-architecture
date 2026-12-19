@@ -56,7 +56,7 @@ import { createOutboundWorker, OutboundWorker } from "./delivery/outbound-worker
 import { renderHandlerProgressMetrics } from "./delivery/handler-progress.js";
 import { createInboundWorker, InboundWorker, localActorOriginsFromEnv } from "./delivery/inbound-worker.js";
 import { InboundKeyDocumentLoader } from "./delivery/inbound-key-document-loader.js";
-import { createRawInboundIngressHandler, InboundIngressVerifier } from "./delivery/raw-inbound-ingress.js";
+import { createRawInboundIngressHandler, DEFAULT_VERIFY_DEADLINE_MS, InboundIngressVerifier } from "./delivery/raw-inbound-ingress.js";
 import { resolveMemoryApWebhookConfig } from "./delivery/memory-ap-webhook-config.js";
 import { InboundIdempotencyGuard } from "./delivery/InboundIdempotencyGuard.js";
 import { ProviderAnnounceGuard } from "./delivery/ProviderAnnounceGuard.js";
@@ -2621,6 +2621,8 @@ async function main() {
             INGRESS_KEY_FETCH_TIMEOUT_MS,
           ),
           maxResponseBytes: 1024 * 1024,
+          // One fetch, redirects and a slow body included, stays inside the sender's wait.
+          totalTimeoutMs: INGRESS_KEY_FETCH_TIMEOUT_MS,
           cacheTtlMs: lenientPositiveInt(process.env["ACTOR_CACHE_TTL_MS"], 3_600_000),
           signer: signInboundKeyFetch,
           instanceActorUri: inboundKeyFetchInstanceActorUri,
@@ -2631,6 +2633,7 @@ async function main() {
           loader: ingressKeyDocumentLoader,
           timeWindowMs: lenientPositiveInt(process.env["INBOUND_SIGNATURE_TIME_WINDOW_MS"], 3_600_000),
           maxInFlight: lenientPositiveInt(process.env["INBOUND_VERIFY_MAX_IN_FLIGHT"], 128),
+          deadlineMs: lenientPositiveInt(process.env["INBOUND_VERIFY_DEADLINE_MS"], DEFAULT_VERIFY_DEADLINE_MS),
           activityPodsUrl: process.env["ACTIVITYPODS_URL"] || "http://localhost:3000",
           localActorOrigins: localActorOriginsFromEnv(process.env),
           ...(config.domain ? { domain: config.domain } : {}),

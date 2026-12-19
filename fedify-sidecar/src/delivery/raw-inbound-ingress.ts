@@ -53,7 +53,16 @@ export interface InboundIngressVerifierOptions {
   activityPodsUrl: string;
   /** Public origins of this provider's Pod actors, to pick a signer for a shared-inbox delivery. */
   localActorOrigins?: readonly string[];
+  /**
+   * Longest the sender waits for a verdict. Past it the ingress answers 503
+   * with Retry-After; the slot stays taken until the work behind it ends, so
+   * maxInFlight still bounds what runs.
+   */
+  deadlineMs?: number;
 }
+
+/** Default for deadlineMs: inside Mastodon's ~10 s delivery timeout. */
+export const DEFAULT_VERIFY_DEADLINE_MS = 8_000;
 
 export class InboundIngressVerifier {
   private inFlight = 0;
@@ -67,6 +76,26 @@ export class InboundIngressVerifier {
   async verify(envelope: InboundEnvelope): Promise<IngressVerification> {
     if (this.inFlight >= this.maxInFlight) return { kind: "busy" };
     this.inFlight += 1;
+    const work = this.run(envelope).finally(() => {
+      this.inFlight -= 1;
+    });
+    const deadline = this.options.deadlineMs ?? DEFAULT_VERIFY_DEADLINE_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<IngressVerification>((resolve) => {
+      timer = setTimeout(
+        () => resolve({ kind: "unavailable", error: "Verification took too long" }),
+        Math.max(1, deadline),
+      );
+      timer.unref?.();
+    });
+    try {
+      return await Promise.race([work, expired]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private async run(envelope: InboundEnvelope): Promise<IngressVerification> {
     try {
       const signAs = localSignerForDelivery(envelope, this.options);
       const result = await verifyInboundHttpSignature(
@@ -91,8 +120,6 @@ export class InboundIngressVerifier {
         error: err instanceof Error ? err.message : String(err),
       });
       return { kind: "unavailable", error: "Verification error" };
-    } finally {
-      this.inFlight -= 1;
     }
   }
 }

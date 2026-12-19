@@ -47,6 +47,8 @@ export interface InboundKeyDocumentLoaderOptions {
   instanceActorUri?: string;
   /** Upper bound for one signing call. Defaults to 3 s. */
   signTimeoutMs?: number;
+  /** Upper bound for one whole document fetch (signing, redirects, body). Unset: per-wait timeouts only. */
+  totalTimeoutMs?: number;
 }
 
 export interface KeyDocumentFetchOptions {
@@ -149,6 +151,7 @@ export class InboundKeyDocumentLoader {
         userAgent: this.options.userAgent,
         timeoutMs: this.options.timeoutMs,
         maxResponseBytes: this.options.maxResponseBytes,
+        ...(this.options.totalTimeoutMs ? { totalTimeoutMs: this.options.totalTimeoutMs } : {}),
         ...(withSigner && sign ? { sign } : {}),
         onFailure: (reported) => {
           failure = reported;

@@ -260,6 +260,40 @@ describe("InboundIngressVerifier", () => {
     release();
     expect(await first).toEqual({ kind: "verified", actorUri: SENDER });
   });
+
+  it("answers unavailable past its deadline, and keeps the slot until the work ends", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const slowFetcher: LegacyDocumentFetcher = async () => {
+      await gate;
+      return actorDocument();
+    };
+    const verifier = new InboundIngressVerifier({
+      loader: { verificationFetcher: () => slowFetcher },
+      activityPodsUrl: `https://${HOST}`,
+      maxInFlight: 1,
+      deadlineMs: 30,
+    });
+    const body = activityBody();
+    const envelope = {
+      envelopeId: "e",
+      method: "POST",
+      path: PATH,
+      headers: cavageHeaders(body, senderKey.privateKey),
+      body,
+      remoteIp: "203.0.113.1",
+      receivedAt: Date.now(),
+      attempt: 0,
+      notBeforeMs: 0,
+    };
+    expect(await verifier.verify(envelope)).toEqual({ kind: "unavailable", error: "Verification took too long" });
+    expect(await verifier.verify(envelope)).toEqual({ kind: "busy" });
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(await verifier.verify(envelope)).toEqual({ kind: "verified", actorUri: SENDER });
+  });
 });
 
 describe("InboundWorker and the sidecar-native marker", () => {

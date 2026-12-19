@@ -26,6 +26,13 @@ export interface RemoteKeyDocumentFetcherOptions {
    * tell a remote outage (retry later) from a refusal or a missing document.
    */
   onFailure?: (failure: RemoteDocumentFetchFailure) => void;
+  /**
+   * Upper bound on the whole fetch: every hop's signing, request and body.
+   * timeoutMs bounds each wait for headers or body bytes only, so a slow
+   * trickle or redirects could otherwise run far past it. Expiry aborts the
+   * request in flight and counts as "unavailable". Unset: no total bound.
+   */
+  totalTimeoutMs?: number;
 }
 
 export interface RemoteDocumentSignedHeaders {
@@ -120,6 +127,20 @@ export async function fetchRemoteActivityPubDocument(
     return null;
   };
 
+  const deadline = options.totalTimeoutMs && options.totalTimeoutMs > 0
+    ? new AbortController()
+    : null;
+  const deadlineTimer = deadline
+    ? setTimeout(() => deadline.abort(), options.totalTimeoutMs)
+    : null;
+  deadlineTimer?.unref?.();
+  try {
+    return await fetchWithinDeadline();
+  } finally {
+    if (deadlineTimer) clearTimeout(deadlineTimer);
+  }
+
+  async function fetchWithinDeadline(): Promise<RemoteJsonDocumentResult | null> {
   if (
     typeof keyIdValue !== "string"
     || keyIdValue.length === 0
@@ -151,6 +172,7 @@ export async function fetchRemoteActivityPubDocument(
       accept: "application/activity+json, application/ld+json",
       "user-agent": options.userAgent,
     };
+    if (deadline?.signal.aborted) return failWith("unavailable");
     if (options.sign) {
       let signature: RemoteDocumentSignedHeaders | null = null;
       try {
@@ -177,6 +199,7 @@ export async function fetchRemoteActivityPubDocument(
         headers,
         bodyTimeout: options.timeoutMs,
         headersTimeout: options.timeoutMs,
+        ...(deadline ? { signal: deadline.signal } : {}),
       });
     } catch (error) {
       return failWith(isEgressRefusal(error) ? "refused" : "unavailable");
@@ -211,19 +234,23 @@ export async function fetchRemoteActivityPubDocument(
       return failWith(retryable ? "unavailable" : "refused", response.statusCode);
     }
 
-    const document = await readBoundedJsonObject(
+    const read = await readBoundedJsonObject(
       response.body as unknown as BoundedBody,
       maxResponseBytes,
     );
-    if (!document) return failWith("invalid", response.statusCode);
+    // A body that broke off (timeout, reset) is a temporary failure; only an
+    // oversized or malformed body is the document's own fault.
+    if (read === BODY_INTERRUPTED) return failWith("unavailable", response.statusCode);
+    if (!read) return failWith("invalid", response.statusCode);
 
     return {
-      document,
+      document: read,
       resolvedUrl: current.toString(),
     };
   }
 
   return failWith("refused");
+  }
 }
 
 /**
@@ -235,10 +262,12 @@ function isEgressRefusal(error: unknown): boolean {
     && (error.name === "UnsafeActivityPubTargetError" || error.name === "OutboundResidenceExpiredError");
 }
 
+const BODY_INTERRUPTED = Symbol("body-interrupted");
+
 async function readBoundedJsonObject(
   body: BoundedBody,
   maxResponseBytes: number,
-): Promise<Record<string, unknown> | null> {
+): Promise<Record<string, unknown> | null | typeof BODY_INTERRUPTED> {
   const chunks: Buffer[] = [];
   let totalBytes = 0;
 
@@ -254,7 +283,7 @@ async function readBoundedJsonObject(
     }
   } catch {
     releaseUndiciBody(body);
-    return null;
+    return BODY_INTERRUPTED;
   }
 
   try {

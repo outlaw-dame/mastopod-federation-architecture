@@ -217,3 +217,37 @@ describe("signed reads and failure reasons", () => {
     ]);
   });
 });
+
+describe("interrupted bodies and the total deadline", () => {
+  it("counts a body that broke off as unavailable, not invalid", async () => {
+    const failures: unknown[] = [];
+    const body = new Readable({
+      read() {
+        this.push(Buffer.from('{"publicKeyPem":'));
+        this.destroy(new Error("ECONNRESET"));
+      },
+    });
+    requestMock.mockResolvedValueOnce({ statusCode: 200, headers: {}, body } as any);
+    await expect(
+      fetchRemoteActivityPubDocument("https://remote.example/key", { ...options, onFailure: (f) => failures.push(f) }),
+    ).resolves.toBeNull();
+    expect(failures).toEqual([{ kind: "unavailable", status: 200, signed: false }]);
+  });
+
+  it("aborts the request in flight when the total deadline passes", async () => {
+    const failures: unknown[] = [];
+    requestMock.mockImplementationOnce((_url, opts: any) => new Promise((_resolve, reject) => {
+      opts.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })));
+    }));
+    const started = Date.now();
+    await expect(
+      fetchRemoteActivityPubDocument("https://remote.example/key", {
+        ...options,
+        totalTimeoutMs: 50,
+        onFailure: (f) => failures.push(f),
+      }),
+    ).resolves.toBeNull();
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(failures).toEqual([{ kind: "unavailable", signed: false }]);
+  });
+});
