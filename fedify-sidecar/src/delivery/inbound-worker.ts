@@ -18,6 +18,8 @@ import { HandlerProgress } from "./handler-progress.js";
 import { request } from "undici";
 import { createHash, randomUUID } from "node:crypto";
 import { verifyInboundHttpSignature } from "./inbound-http-signature-verifier.js";
+import { MIN_AP_BRIDGE_SECRET_LENGTH } from "./memory-ap-webhook-config.js";
+import { releaseUndiciBody } from "../utils/releaseUndiciBody.js";
 import { InboundKeyDocumentLoader, type KeyFetchSigner } from "./inbound-key-document-loader.js";
 import {
   RedisStreamsQueue,
@@ -1727,19 +1729,28 @@ export class InboundWorker {
             path: envelope.path,
             activityType,
           });
-          if (this.config.apRemoteWebhookUrl && !relaySuppressed && (isPublic || relayHydrated) && runProviderEffects) {
+          const memoryWebhookSecret = this.config.apRemoteWebhookSecret ?? "";
+          if (
+            this.config.apRemoteWebhookUrl
+            // Never forward without a real shared secret (index.ts checks this at startup too).
+            && memoryWebhookSecret.length >= MIN_AP_BRIDGE_SECRET_LENGTH
+            && !relaySuppressed
+            && (isPublic || relayHydrated)
+            && runProviderEffects
+          ) {
             try {
-              await request(this.config.apRemoteWebhookUrl, {
+              const webhookResponse = await request(this.config.apRemoteWebhookUrl, {
                 method: "POST",
                 headers: {
                   "content-type": "application/json",
-                  "x-bridge-secret": this.config.apRemoteWebhookSecret ?? "",
+                  "x-bridge-secret": memoryWebhookSecret,
                   "x-source-relay": verifiedActorUri,
                 },
                 body: JSON.stringify(relayHydrated?.activity ?? activity),
                 bodyTimeout: 5000,
                 headersTimeout: 5000,
               });
+              releaseUndiciBody(webhookResponse.body);
             } catch (err: any) {
               logger.warn("Failed to forward relay activity to memory AP webhook", {
                 envelopeId: envelope.envelopeId,

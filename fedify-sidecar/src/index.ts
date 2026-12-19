@@ -51,6 +51,7 @@ import { renderHandlerProgressMetrics } from "./delivery/handler-progress.js";
 import { createInboundWorker, InboundWorker } from "./delivery/inbound-worker.js";
 import { InboundKeyDocumentLoader } from "./delivery/inbound-key-document-loader.js";
 import { createRawInboundIngressHandler, InboundIngressVerifier } from "./delivery/raw-inbound-ingress.js";
+import { resolveMemoryApWebhookConfig } from "./delivery/memory-ap-webhook-config.js";
 import { InboundIdempotencyGuard } from "./delivery/InboundIdempotencyGuard.js";
 import { ProviderAnnounceGuard } from "./delivery/ProviderAnnounceGuard.js";
 import { ContentFingerprintGuard } from "./delivery/ContentFingerprintGuard.js";
@@ -1862,6 +1863,18 @@ async function main() {
         }
       }
 
+      // Relay content goes to Memory only with a real shared secret, over
+      // https or a private/loopback http hop; never with an empty secret.
+      const memoryApWebhook = resolveMemoryApWebhookConfig({
+        MEMORY_AP_WEBHOOK_URL: process.env["MEMORY_AP_WEBHOOK_URL"],
+        AP_BRIDGE_SECRET: process.env["AP_BRIDGE_SECRET"],
+      });
+      if (!memoryApWebhook.enabled && memoryApWebhook.reason) {
+        logger.error("Memory AP webhook forwarding disabled: fix the configuration to enable it", {
+          reason: memoryApWebhook.reason,
+        });
+      }
+
       inboundWorker = createInboundWorker(queue, redpanda, {
         capabilityGate,
         keyFetchSigner: signInboundKeyFetch,
@@ -1874,9 +1887,9 @@ async function main() {
         inboundIdempotencyGuard,
         announceAggregator,
         ...(spamEvaluator ? { spamEvaluator } : {}),
-        ...(process.env["MEMORY_AP_WEBHOOK_URL"] ? {
-          apRemoteWebhookUrl: process.env["MEMORY_AP_WEBHOOK_URL"],
-          apRemoteWebhookSecret: process.env["AP_BRIDGE_SECRET"] ?? "",
+        ...(memoryApWebhook.enabled ? {
+          apRemoteWebhookUrl: memoryApWebhook.url,
+          apRemoteWebhookSecret: memoryApWebhook.secret,
         } : {}),
         getMrfAdminStore: () => mrfAdminStore,
         getModerationBridgeStore: () => moderationBridgeStore,
