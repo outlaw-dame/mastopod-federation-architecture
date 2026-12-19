@@ -28,7 +28,7 @@ import { normalizeHeaders } from "../utils/inbound-headers.js";
 import { logger } from "../utils/logger.js";
 import { verifyInboundHttpSignature } from "./inbound-http-signature-verifier.js";
 import type { InboundKeyDocumentLoader } from "./inbound-key-document-loader.js";
-import { localActorUriFromInboxPath } from "./inbound-worker.js";
+import { localSignerForDelivery } from "./inbound-worker.js";
 
 /** Retry-After for a delivery we could not judge because the sender's key was unreachable. */
 export const KEY_UNAVAILABLE_RETRY_AFTER_SECONDS = 60;
@@ -51,6 +51,8 @@ export interface InboundIngressVerifierOptions {
   /** Public domain, used to name the local recipient that signs the key fetch. */
   domain?: string;
   activityPodsUrl: string;
+  /** Public origins of this provider's Pod actors, to pick a signer for a shared-inbox delivery. */
+  localActorOrigins?: readonly string[];
 }
 
 export class InboundIngressVerifier {
@@ -66,7 +68,7 @@ export class InboundIngressVerifier {
     if (this.inFlight >= this.maxInFlight) return { kind: "busy" };
     this.inFlight += 1;
     try {
-      const signAs = localActorUriFromInboxPath(envelope.path, this.options.domain, this.options.activityPodsUrl);
+      const signAs = localSignerForDelivery(envelope, this.options);
       const result = await verifyInboundHttpSignature(
         {
           method: envelope.method,

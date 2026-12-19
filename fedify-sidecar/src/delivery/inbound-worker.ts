@@ -129,6 +129,11 @@ export interface InboundWorkerConfig {
    */
   domain?: string;
   /**
+   * Public origins of this provider's Pod actors (REMOTE_FETCH_LOCAL_ACTOR_ORIGINS), used to pick a local
+   * Pod actor to sign key fetches as for a shared-inbox delivery.
+   */
+  localActorOrigins?: readonly string[];
+  /**
    * Optional injectable bridge for forwarding inbound activities to ActivityPods.
    * When provided, replaces the default HTTP-based forwardToActivityPods path.
    * Primarily used for in-process testing.
@@ -2155,7 +2160,7 @@ export class InboundWorker {
   protected async verifySignature(envelope: InboundEnvelope): Promise<VerificationResult> {
     // Sign the key fetch as the delivery's local recipient when the inbox
     // names one; the loader falls back to the instance actor, then unsigned.
-    const signAs = this.deriveLocalActorUriFromInboxPath(envelope.path);
+    const signAs = localSignerForDelivery(envelope, this.config);
     const result = await verifyInboundHttpSignature(envelope, {
       fetchDocument: this.keyDocumentLoader.verificationFetcher(signAs),
       timeWindowMs: this.config.signatureTimeWindowMs,
@@ -2731,6 +2736,7 @@ export function createInboundWorker(
     fedifyRuntimeIntegrationEnabled:
       process.env["ENABLE_FEDIFY_RUNTIME_INTEGRATION"] === "true",
     domain: process.env["DOMAIN"],
+    localActorOrigins: localActorOriginsFromEnv(process.env),
     ...overrides,
   };
 
@@ -2764,6 +2770,92 @@ function sameOrigin(a: string, b: string): boolean {
  * "https://<domain>/users/alice"; null for a shared inbox. Uses the public
  * domain when set, otherwise the ActivityPods URL's origin (local dev, tests).
  */
+/** REMOTE_FETCH_LOCAL_ACTOR_ORIGINS as a list of origins (empty when unset). */
+export function localActorOriginsFromEnv(env: NodeJS.ProcessEnv): string[] {
+  return (env["REMOTE_FETCH_LOCAL_ACTOR_ORIGINS"] ?? "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean);
+}
+
+const RECIPIENT_FIELDS = ["to", "cc", "bto", "bcc", "audience"] as const;
+
+function collectUris(value: unknown, out: string[]): void {
+  if (typeof value === "string") out.push(value);
+  else if (Array.isArray(value)) for (const item of value) collectUris(item, out);
+  else if (value && typeof value === "object") {
+    const id = (value as Record<string, unknown>)["id"];
+    if (typeof id === "string") out.push(id);
+  }
+}
+
+/**
+ * The local actor to sign a delivery's key fetch as. A server in secure mode only answers a signed read, and
+ * the Pod's signing API signs only for this provider's own Pod actors, so the signer is: the recipient the
+ * inbox path names; else a Pod actor (or the owner of a followers collection) the activity is addressed to;
+ * else null, and the loader falls back to the instance actor, then unsigned. Reading the unverified body here
+ * only chooses which of our own actors signs a GET; it grants nothing.
+ */
+export function localSignerForDelivery(
+  envelope: { path: string; body?: unknown },
+  config: { domain?: string | undefined; activityPodsUrl: string; localActorOrigins?: readonly string[] | undefined },
+): string | null {
+  const fromPath = localActorUriFromInboxPath(envelope.path, config.domain, config.activityPodsUrl);
+  if (fromPath) return fromPath;
+
+  const origins = new Set<string>();
+  for (const origin of config.localActorOrigins ?? []) {
+    try {
+      const url = new URL(origin);
+      if (url.protocol === "https:" || url.protocol === "http:") origins.add(url.origin);
+    } catch {
+      // ignore an unparseable origin
+    }
+  }
+  if (origins.size === 0) return null;
+  const toActor = (uri: string): string | null => {
+    try {
+      const url = new URL(uri);
+      if (!origins.has(url.origin) || url.search || url.hash || url.username || url.password) return null;
+      const match = url.pathname.match(/^\/([^/]+)(?:\/followers)?$/);
+      return match && match[1] ? `${url.origin}/${match[1]}` : null;
+    } catch {
+      return null;
+    }
+  };
+
+  // A per-user inbox on the Pod's own path layout (/<username>/inbox).
+  const podInbox = envelope.path.match(/^\/([^/?#]+)\/inbox$/);
+  if (podInbox && podInbox[1] && podInbox[1] !== "users") {
+    for (const origin of origins) return `${origin}/${podInbox[1]}`;
+  }
+
+  let activity: unknown = envelope.body;
+  if (typeof activity === "string") {
+    if (activity.length > 1024 * 1024) return null;
+    try {
+      activity = JSON.parse(activity);
+    } catch {
+      return null;
+    }
+  }
+  if (!activity || typeof activity !== "object") return null;
+  const record = activity as Record<string, unknown>;
+  const uris: string[] = [];
+  for (const field of RECIPIENT_FIELDS) collectUris(record[field], uris);
+  const object = record["object"];
+  if (object && typeof object === "object" && !Array.isArray(object)) {
+    for (const field of RECIPIENT_FIELDS) collectUris((object as Record<string, unknown>)[field], uris);
+  } else {
+    collectUris(object, uris);
+  }
+  for (const uri of uris.slice(0, 200)) {
+    const actor = toActor(uri);
+    if (actor) return actor;
+  }
+  return null;
+}
+
 export function localActorUriFromInboxPath(
   inboxPath: string,
   domain: string | undefined,

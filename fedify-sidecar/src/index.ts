@@ -48,7 +48,7 @@ import {
 } from "./streams/redpanda-topic-governance.js";
 import { createOutboundWorker, OutboundWorker } from "./delivery/outbound-worker.js";
 import { renderHandlerProgressMetrics } from "./delivery/handler-progress.js";
-import { createInboundWorker, InboundWorker } from "./delivery/inbound-worker.js";
+import { createInboundWorker, InboundWorker, localActorOriginsFromEnv } from "./delivery/inbound-worker.js";
 import { InboundKeyDocumentLoader } from "./delivery/inbound-key-document-loader.js";
 import { createRawInboundIngressHandler, InboundIngressVerifier } from "./delivery/raw-inbound-ingress.js";
 import { resolveMemoryApWebhookConfig } from "./delivery/memory-ap-webhook-config.js";
@@ -2601,6 +2601,7 @@ async function main() {
           timeWindowMs: lenientPositiveInt(process.env["INBOUND_SIGNATURE_TIME_WINDOW_MS"], 3_600_000),
           maxInFlight: lenientPositiveInt(process.env["INBOUND_VERIFY_MAX_IN_FLIGHT"], 128),
           activityPodsUrl: process.env["ACTIVITYPODS_URL"] || "http://localhost:3000",
+          localActorOrigins: localActorOriginsFromEnv(process.env),
           ...(config.domain ? { domain: config.domain } : {}),
         })
       : null;
