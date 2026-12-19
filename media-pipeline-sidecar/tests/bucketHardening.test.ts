@@ -242,7 +242,7 @@ describe('file uploads on Cloudflare R2', () => {
         assert.equal(put.headers['content-length'], String(bytes.byteLength));
         assert.ok(!String(put.headers['content-encoding'] || '').includes('aws-chunked'));
         assert.ok(!String(put.headers['x-amz-content-sha256'] || '').startsWith('STREAMING-'));
-        // R2 refuses a stream signed as UNSIGNED-PAYLOAD; the file's own hash is signed instead.
+        // R2 refuses a file stream; the file goes as a Buffer, signed with its own hash.
         assert.equal(put.headers['x-amz-content-sha256'], createHash('sha256').update(bytes).digest('hex'));
         assert.match(String(put.headers['authorization']), /SignedHeaders=[^,]*x-amz-content-sha256/);
         assert.equal(put.headers['x-amz-trailer'], undefined);
@@ -251,6 +251,35 @@ describe('file uploads on Cloudflare R2', () => {
       assert.deepEqual(objects.get(`/media/${key}`)?.body, bytes);
       assert.deepEqual(objects.get('/media/file-original.png')?.body, bytes);
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a file up to the buffered limit is read into memory, a larger one is streamed with its hash', async () => {
+    const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const path = await import('node:path');
+    const { mock } = await import('node:test');
+    configure({ S3_CONDITIONAL_WRITES: 'false', MEDIA_SKIP_EXISTING_OBJECTS: 'false', MEDIA_BUFFERED_UPLOAD_MAX_BYTES: '16' });
+    const dir = await mkdtemp(path.join(tmpdir(), 'r2-buffered-'));
+    const { S3Client } = await import('@aws-sdk/client-s3');
+    const bodies: string[] = [];
+    const spy = mock.method(S3Client.prototype, 'send', async function (this: unknown, command: { input?: { Body?: unknown } }) {
+      bodies.push(Buffer.isBuffer(command.input?.Body) ? 'buffer' : 'stream');
+      return {};
+    });
+    try {
+      const small = path.join(dir, 'small.png');
+      const large = path.join(dir, 'large.png');
+      await writeFile(small, Buffer.from('tiny'));
+      await writeFile(large, Buffer.alloc(64, 7));
+      await client.uploadFileToFilebase({ key: 'small.png', filePath: small, contentType: 'image/png' });
+      await client.uploadFileToFilebase({ key: 'large.png', filePath: large, contentType: 'image/png' });
+      await client.uploadTransientToFilebase({ filePath: small, contentType: 'image/png', traceId: 't4' });
+      assert.deepEqual(bodies, ['buffer', 'stream', 'buffer']);
+    } finally {
+      spy.mock.restore();
+      configure({});
       await rm(dir, { recursive: true, force: true });
     }
   });

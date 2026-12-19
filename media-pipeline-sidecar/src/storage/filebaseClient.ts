@@ -17,7 +17,7 @@ import {
 } from './localObjectStore';
 import type { MediaObjectClass, MediaObjectMetadata } from './objectStoreTypes';
 import { isPrivateObjectKey } from './mediaSigning';
-import { stat } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { logger } from '../logger';
 import { sha256File } from '../utils/digest';
 
@@ -293,15 +293,12 @@ export async function uploadTransientToFilebase(params: {
     return { key };
   }
 
-  const contentLength = params.filePath ? (await stat(params.filePath)).size : undefined;
-  const payloadSha256 = params.filePath ? await sha256File(params.filePath) : undefined;
-  await putObjectWithRetry(key, params.contentType, () => {
-    if (params.filePath) {
-      return createReadStream(params.filePath);
-    }
-
-    return params.body as Buffer;
-  }, 'transient', contentLength, payloadSha256);
+  if (!params.filePath) {
+    await putObjectWithRetry(key, params.contentType, () => params.body as Buffer, 'transient');
+    return { key };
+  }
+  const file = await fileUploadBody(params.filePath);
+  await putObjectWithRetry(key, params.contentType, file.body, 'transient', file.contentLength, file.payloadSha256);
 
   return { key };
 }
@@ -360,14 +357,8 @@ export async function uploadFileToFilebase(params: {
   }
 
   if (!exists) {
-    await putObjectWithRetry(
-      params.key,
-      params.contentType,
-      () => createReadStream(params.filePath),
-      objectClass,
-      fileSize,
-      await sha256File(params.filePath)
-    );
+    const file = await fileUploadBody(params.filePath, fileSize);
+    await putObjectWithRetry(params.key, params.contentType, file.body, objectClass, file.contentLength, file.payloadSha256);
   }
 
   let cid: string | undefined;
@@ -480,6 +471,26 @@ export async function headFilebaseObject(key: string): Promise<FilebaseObjectMet
 
     throw error;
   }
+}
+
+/**
+ * The body of a file upload. Files up to MEDIA_BUFFERED_UPLOAD_MAX_BYTES are
+ * read into memory and sent as a Buffer, which the SDK signs with the payload's
+ * own hash: R2 refuses the same PutObject sent as a file stream with
+ * SignatureDoesNotMatch, even with the file's hash signed. Larger files are
+ * streamed with their hash and length.
+ */
+async function fileUploadBody(filePath: string, knownSize?: number): Promise<{
+  body: () => Buffer | Readable;
+  contentLength?: number;
+  payloadSha256?: string;
+}> {
+  const size = knownSize ?? (await stat(filePath)).size;
+  if (size <= config.mediaBufferedUploadMaxBytes) {
+    const bytes = await readFile(filePath);
+    return { body: () => bytes };
+  }
+  return { body: () => createReadStream(filePath), contentLength: size, payloadSha256: await sha256File(filePath) };
 }
 
 async function putObjectWithRetry(

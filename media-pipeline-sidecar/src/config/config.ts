@@ -115,6 +115,8 @@ function loadConfigFromEnv() {
     maxDownloadBytes: parsePositiveInt(process.env.MAX_DOWNLOAD_BYTES, 52428800),
     requestTimeoutMs: parsePositiveInt(process.env.REQUEST_TIMEOUT_MS, 20000),
     blobMaxBytes: parsePositiveInt(process.env.MEDIA_BLOB_MAX_BYTES, 100 * 1024 * 1024),
+    // Files up to this size are uploaded from memory, as R2 refuses PutObject sent as a file stream.
+    mediaBufferedUploadMaxBytes: parsePositiveInt(process.env.MEDIA_BUFFERED_UPLOAD_MAX_BYTES, 128 * 1024 * 1024),
     /**
      * Remote (fediverse and other PDS) media cached through the pipeline is
      * dropped after this many days without a view, then fetched again on the
