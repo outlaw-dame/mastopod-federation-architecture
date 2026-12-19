@@ -232,10 +232,14 @@ writefreely_post() {
     '
 }
 
-case "${TARGET}" in
-  wafrn) wafrn_exchange ;;
-  peertube) peertube_exchange ;;
-  writefreely) writefreely_exchange ;;
-  *) fail "no reverse-direction proof for ${TARGET}" ;;
-esac
-printf '{"schema":"ap.interop.reverse-exchange.v1","ok":true,"target":"%s","mode":"%s","podActor":"%s"}\n' "${TARGET}" "${MODE}" "${POD_ACTOR}"
+# Sourced with AP_EXCHANGE_LIBRARY=1 (prove-follows-and-threads.sh), this file
+# only defines its helpers.
+if [ "${AP_EXCHANGE_LIBRARY:-}" != 1 ]; then
+  case "${TARGET}" in
+    wafrn) wafrn_exchange ;;
+    peertube) peertube_exchange ;;
+    writefreely) writefreely_exchange ;;
+    *) fail "no reverse-direction proof for ${TARGET}" ;;
+  esac
+  printf '{"schema":"ap.interop.reverse-exchange.v1","ok":true,"target":"%s","mode":"%s","podActor":"%s"}\n' "${TARGET}" "${MODE}" "${POD_ACTOR}"
+fi
