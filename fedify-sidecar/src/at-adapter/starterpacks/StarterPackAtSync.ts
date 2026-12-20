@@ -28,8 +28,8 @@
  * its items, so no second pack appears; the item scan is bounded (see ADOPT_* below), and items past the bound may be
  * listed twice.
  *
- * Not here yet: the list/pack avatar (a blob would be uploaded and set as `avatar` on the list record, see
- * listRecord below).
+ * The pack's avatar goes on the list record (the starterpack record has no avatar of its own), made into a PNG or
+ * JPEG blob of at most 1,000,000 bytes in the curator's repo (StarterPackAvatarResolver).
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -76,6 +76,8 @@ export interface StarterPackPublishRequest {
   members: string[];
   feeds: string[];
   createdAt: string;
+  /** The pack's avatar: an image in the curator's own Pod, set as the list record's `avatar` on ATProto. */
+  avatar?: string;
 }
 
 export interface StarterPackRemoveRequest {
@@ -132,6 +134,7 @@ const publishSchema = z.object({
   members: z.array(z.string().max(MAX_URI_CHARS)).max(MAX_MEMBERS),
   feeds: z.array(z.string().max(MAX_URI_CHARS)).max(MAX_FEEDS).optional(),
   createdAt: z.string().max(64),
+  avatar: httpsUrl.optional(),
 }).strict();
 const removeSchema = z.object({
   curatorWebId: httpsUrl,
@@ -154,6 +157,10 @@ export function parseStarterPackSyncRequest(body: unknown): StarterPackSyncReque
   if (!parsed.success) throw new StarterPackInputError(describeZodError(parsed.error));
   const data = parsed.data;
   checkSameOrigin(data.curatorWebId, data.packUri);
+  // The avatar is an image in the curator's own Pod: never a URL elsewhere for the Pod to fetch on our behalf.
+  if (data.avatar && new URL(data.avatar).origin !== new URL(data.curatorWebId).origin) {
+    throw new StarterPackInputError('avatar must be an image in the curator\'s own Pod');
+  }
 
   const name = data.name.trim();
   if (!name) throw new StarterPackInputError('name must not be empty');
@@ -189,6 +196,7 @@ export function parseStarterPackSyncRequest(body: unknown): StarterPackSyncReque
     members,
     feeds,
     createdAt: new Date(createdMs).toISOString(),
+    ...(data.avatar ? { avatar: data.avatar } : {}),
   };
 }
 
@@ -247,6 +255,8 @@ interface PackStateCore {
   included: number;
   leftOut: number;
   checkedAt: string | null;
+  /** The avatar last made into a blob, so an unchanged avatar is not fetched and converted again. */
+  avatar?: { url: string; blob: unknown } | null;
 }
 
 interface PackState extends PackStateCore {
@@ -269,6 +279,8 @@ export interface StarterPackAtSyncDeps {
   podRepo?: Pick<PodRepoClient, 'listRecords' | 'getRecord'>;
   /** Remote ActivityPub members' Bridgy Fed accounts; without it such members are left out. */
   bridgedResolver?: { resolve(actorUrl: string): Promise<BridgedActorDidResult> };
+  /** Makes the pack's avatar a blob in the curator's repo; without it the list record has no avatar. */
+  avatars?: { resolve(did: string, avatarUrl: string): Promise<unknown | null> };
   now?: () => Date;
   /** Default 120 s: longer than a full sync of 150 members with remote lookups. */
   lockTtlMs?: number;
@@ -436,6 +448,7 @@ export class StarterPackAtSync {
       members: [...request.members].sort(),
       feeds: request.feeds,
       createdAt: request.createdAt,
+      avatar: request.avatar ?? null,
     }));
     const nowMs = this.now().getTime();
     if (
@@ -453,7 +466,8 @@ export class StarterPackAtSync {
     }
 
     const members = await this.resolveMembers(request);
-    const ops = this.plan(state, request, did, members.dids, strays);
+    const avatar = await this.resolveAvatar(state, request, did);
+    const ops = this.plan(state, request, did, members.dids, strays, avatar?.blob ?? null);
     try {
       state = await this.commitAll(packKey, state, ops, curator);
     } catch (error) {
@@ -467,19 +481,28 @@ export class StarterPackAtSync {
       included: Object.keys(state.items).length,
       leftOut: members.leftOut,
       checkedAt: new Date(nowMs).toISOString(),
+      avatar,
     };
     await this.writeState(packKey, final);
     return publishedResult(final);
   }
 
   /** The writes that take the repo from `state` to the request: list, item deletes, item creates, then the pack. */
-  private plan(state: PackState, request: StarterPackPublishRequest, did: string, memberDids: string[], strays: PlannedOp[]): PlannedOp[] {
+  /** The avatar's blob: the one made last time if the avatar is the same, otherwise made now (null: none). */
+  private async resolveAvatar(state: PackState, request: StarterPackPublishRequest, did: string): Promise<{ url: string; blob: unknown } | null> {
+    if (!request.avatar || !this.deps.avatars) return null;
+    if (state.avatar && state.avatar.url === request.avatar && state.did === did) return state.avatar;
+    const blob = await this.deps.avatars.resolve(did, request.avatar);
+    return blob ? { url: request.avatar, blob } : null;
+  }
+
+  private plan(state: PackState, request: StarterPackPublishRequest, did: string, memberDids: string[], strays: PlannedOp[], avatarBlob: unknown | null): PlannedOp[] {
     const ops: PlannedOp[] = [];
     const createdAt = request.createdAt;
 
     const listRkey = state.listRkey ?? nextTid(this.now().getTime());
     const listUri = `at://${did}/${LIST_COLLECTION}/${listRkey}`;
-    const list = listRecord(request);
+    const list = listRecord(request, avatarBlob);
     const listHash = sha256(JSON.stringify(list));
     if (!state.listRkey || state.listHash !== listHash) {
       ops.push({
@@ -804,15 +827,19 @@ export class StarterPackAtSync {
 
 /**
  * The list record. Its name is held to 64 characters and 64 bytes (the list lexicon's `name` maxLength is 64), its
- * description to 300 graphemes / 3000 bytes. A list avatar (blob) would be set here as `avatar`; not synced yet.
+ * description to 300 graphemes / 3000 bytes. The pack's avatar, as a blob in the curator's repo, is its `avatar`.
  */
-export function listRecord(request: Pick<StarterPackPublishRequest, 'name' | 'description' | 'createdAt'>): Record<string, unknown> {
+export function listRecord(
+  request: Pick<StarterPackPublishRequest, 'name' | 'description' | 'createdAt'>,
+  avatarBlob: unknown | null = null,
+): Record<string, unknown> {
   const description = request.description ? truncateText(request.description, 300, 3000) : '';
   return {
     $type: LIST_COLLECTION,
     purpose: REFERENCE_LIST_PURPOSE,
     name: truncateText(request.name, 64, 64),
     ...(description ? { description } : {}),
+    ...(avatarBlob ? { avatar: avatarBlob } : {}),
     createdAt: request.createdAt,
   };
 }

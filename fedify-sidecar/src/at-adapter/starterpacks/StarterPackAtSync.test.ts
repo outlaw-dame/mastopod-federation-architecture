@@ -501,6 +501,65 @@ describe('starter pack ATProto sync (real repository)', () => {
     expect(redis.map.has(lockKey)).toBe(false);
   });
 
+  it('puts the pack avatar on the list record, and only fetches it again when it changes', async () => {
+    const blob = (cid: string) => ({ $type: 'blob', ref: { $link: cid }, mimeType: 'image/jpeg', size: 1234 });
+    const resolve = vi.fn(async (_did: string, url: string) => blob(url.endsWith('a.webp') ? 'bafkreiavatara' : 'bafkreiavatarb'));
+    const withAvatars = new StarterPackAtSync({
+      redis,
+      identityRepo: harness.identityRepo,
+      commitWriter: commitService,
+      podRepo: harness.podRepo,
+      bridgedResolver: bridged,
+      avatars: { resolve },
+    });
+    const avatarA = 'https://pods.test/users/alice/data/files/a.webp';
+    const avatarB = 'https://pods.test/users/alice/data/files/b.png';
+    await withAvatars.sync(publish({ avatar: avatarA }));
+    expect((await records(LIST_COLLECTION))[0]!.value['avatar']).toEqual(blob('bafkreiavatara'));
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(resolve).toHaveBeenCalledWith(TEST_DID, avatarA);
+
+    // A change to something else reuses the avatar made last time.
+    await withAvatars.sync(publish({ avatar: avatarA, name: 'Renamed' }));
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect((await records(LIST_COLLECTION))[0]!.value['avatar']).toEqual(blob('bafkreiavatara'));
+
+    await withAvatars.sync(publish({ avatar: avatarB, name: 'Renamed' }));
+    expect(resolve).toHaveBeenCalledTimes(2);
+    expect((await records(LIST_COLLECTION))[0]!.value['avatar']).toEqual(blob('bafkreiavatarb'));
+
+    // Taking the avatar off the pack takes it off the list.
+    await withAvatars.sync(publish({ name: 'Renamed' }));
+    expect((await records(LIST_COLLECTION))[0]!.value['avatar']).toBeUndefined();
+  });
+
+  it('publishes the pack without an avatar when the image cannot go on Bluesky', async () => {
+    const withAvatars = new StarterPackAtSync({
+      redis,
+      identityRepo: harness.identityRepo,
+      commitWriter: commitService,
+      podRepo: harness.podRepo,
+      bridgedResolver: bridged,
+      avatars: { resolve: async () => null },
+    });
+    const result = await withAvatars.sync(publish({ avatar: 'https://pods.test/users/alice/data/files/huge.png' }));
+    expect(result).toMatchObject({ state: 'published' });
+    expect((await records(LIST_COLLECTION))[0]!.value['avatar']).toBeUndefined();
+  });
+
+  it('answers busy (the Pod tries again) when the avatar cannot be fetched for now', async () => {
+    const withAvatars = new StarterPackAtSync({
+      redis,
+      identityRepo: harness.identityRepo,
+      commitWriter: commitService,
+      podRepo: harness.podRepo,
+      bridgedResolver: bridged,
+      avatars: { resolve: async () => { throw new Error('pipeline down'); } },
+    });
+    await expect(withAvatars.sync(publish({ avatar: 'https://pods.test/users/alice/data/files/a.png' }))).rejects.toThrow('pipeline down');
+    expect(await records(LIST_COLLECTION)).toHaveLength(0);
+  });
+
   it('answers busy while another sync of the same pack holds the lock', async () => {
     const { createHash } = await import('node:crypto');
     redis.map.set(`at:starterpack:v1:lock:${createHash('sha256').update(PACK_URI).digest('hex')}`, 'someone-else');
@@ -510,6 +569,14 @@ describe('starter pack ATProto sync (real repository)', () => {
 
 describe('starter pack request parsing', () => {
   const base = { ...publish() } as Record<string, unknown>;
+
+  it('takes an avatar only from the curator\'s own Pod', () => {
+    expect(parseStarterPackSyncRequest({ ...base, avatar: 'https://pods.test/users/alice/data/files/a.png' })).toMatchObject({
+      avatar: 'https://pods.test/users/alice/data/files/a.png',
+    });
+    expect(() => parseStarterPackSyncRequest({ ...base, avatar: 'https://elsewhere.example/a.png' })).toThrow(/own Pod/);
+    expect(() => parseStarterPackSyncRequest({ ...base, avatar: 'http://pods.test/a.png' })).toThrow(/https/);
+  });
 
   it('accepts a publish and a removal, dropping malformed feeds and duplicate members', () => {
     const parsed = parseStarterPackSyncRequest({ ...base, members: [BOB, BOB, memberDid(3)], feeds: [FEED, 'https://not-a-feed', FEED] });

@@ -82,6 +82,7 @@ import { registerDiscoveryRoutes } from "./discovery/routes.js";
 import { registerServerDomainBlockRoute } from "./admin/moderation/server-domain-blocks.js";
 import { registerStarterPackAtSyncRoute } from "./at-adapter/starterpacks/routes.js";
 import { StarterPackAtSync } from "./at-adapter/starterpacks/StarterPackAtSync.js";
+import { StarterPackAvatarResolver } from "./at-adapter/starterpacks/StarterPackAvatarResolver.js";
 import { BridgedActorDidResolver } from "./at-adapter/starterpacks/BridgedActorDidResolver.js";
 import { DEFAULT_MAX_TAG_RELAYS, fediBuzzTagRelay, FollowedTags, FollowedTagSnapshot } from "./discovery/FollowedTags.js";
 import { ConversationRecheck } from "./federation/conversation-backfill/ConversationRecheck.js";
@@ -3700,6 +3701,9 @@ async function main() {
             redis: atRedis,
             resolveHandleToDid: (handle) => observedAtIdentityResolver.resolveHandleToDid(handle),
             resolveDocument: (did) => observedAtIdentityResolver.resolveDocument(did),
+          }),
+          avatars: new StarterPackAvatarResolver(bridgeRasterImageClient, blobUploadService, {
+            warn: (message, meta) => logger.warn(meta || {}, message),
           }),
           logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
         });
