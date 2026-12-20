@@ -110,7 +110,12 @@ describe("account profiles for listed accounts", () => {
     ]);
     // Read once only: the second answer for Ada came from what was kept, and was still refused.
     expect(ap.fetch).toHaveBeenCalledTimes(1);
+    // A did:web whose host cannot be decoded is refused on its own; the rest still get their answers.
     blocked.clear();
+    expect(await profiles.read(["did:web:bad%zz.example", ADA])).toEqual([
+      { ok: false, id: "did:web:bad%zz.example", reason: "refused" },
+      expect.objectContaining({ ok: true }),
+    ]);
     rulesDown = true;
     expect((await profiles.read([ADA]))[0]).toEqual({ ok: false, id: ADA, reason: "refused" });
   });

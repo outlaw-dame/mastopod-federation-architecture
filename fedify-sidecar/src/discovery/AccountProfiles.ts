@@ -122,13 +122,12 @@ export class AccountProfiles {
     const screen = this.deps.screen;
     if (!screen) return false;
     let host: string | null = null;
-    if (id.startsWith("did:web:")) host = decodeURIComponent(id.slice("did:web:".length)).split(":")[0] ?? null;
-    else if (!id.startsWith("did:")) {
-      try {
-        host = new URL(id).host;
-      } catch {
-        return true;
-      }
+    try {
+      if (id.startsWith("did:web:")) host = decodeURIComponent(id.slice("did:web:".length)).split(":")[0] ?? null;
+      else if (!id.startsWith("did:")) host = new URL(id).host;
+    } catch {
+      // An id whose host cannot be read is refused on its own, not the whole batch.
+      return true;
     }
     try {
       if (host && (await screen.isDomainBlocked(host.toLowerCase()))) return true;
