@@ -116,6 +116,11 @@ describe("account profiles for listed accounts", () => {
       { ok: false, id: "did:web:bad%zz.example", reason: "refused" },
       expect.objectContaining({ ok: true }),
     ]);
+    // A port is not part of the domain that is blocked.
+    const PORTED = "https://masto.example:8443/users/ada";
+    blocked.add("masto.example");
+    expect((await profiles.read([PORTED]))[0]).toEqual({ ok: false, id: PORTED, reason: "refused" });
+    blocked.clear();
     rulesDown = true;
     expect((await profiles.read([ADA]))[0]).toEqual({ ok: false, id: ADA, reason: "refused" });
   });
