@@ -91,6 +91,30 @@ describe("account profiles for listed accounts", () => {
     expect(cache.store.size).toBe(0);
   });
 
+  it("applies this server's blocks and rules to every answer, a kept one included", async () => {
+    const ap = apReader({ [ADA]: { id: ADA, type: "Person", preferredUsername: "ada" } });
+    const appView = vi.fn(async () => ({ profiles: [{ did: "did:web:blocked.example", handle: "x.blocked.example" }] }));
+    const blocked = new Set<string>();
+    let rulesDown = false;
+    const screen = {
+      isDomainBlocked: vi.fn(async (host: string) => blocked.has(host)),
+      isSubjectRefused: vi.fn(async () => { if (rulesDown) throw new Error("store down"); return false; }),
+    };
+    const profiles = new AccountProfiles({ ap, appView, cache: memoryCache(), screen });
+    expect((await profiles.read([ADA]))[0]).toMatchObject({ ok: true });
+    blocked.add("masto.example");
+    blocked.add("blocked.example");
+    expect(await profiles.read([ADA, "did:web:blocked.example"])).toEqual([
+      { ok: false, id: ADA, reason: "refused" },
+      { ok: false, id: "did:web:blocked.example", reason: "refused" },
+    ]);
+    // Read once only: the second answer for Ada came from what was kept, and was still refused.
+    expect(ap.fetch).toHaveBeenCalledTimes(1);
+    blocked.clear();
+    rulesDown = true;
+    expect((await profiles.read([ADA]))[0]).toEqual({ ok: false, id: ADA, reason: "refused" });
+  });
+
   it("answers every Bluesky account as unreadable when the AppView is down", async () => {
     const appView = vi.fn(async () => { throw new Error("down"); });
     const profiles = new AccountProfiles({ ap: apReader({}), appView, cache: memoryCache() });

@@ -37,8 +37,14 @@ export interface AccountProfile {
 
 export type ProfileAnswer =
   | { ok: true; profile: AccountProfile }
-  /** gone: the account no longer exists; unreadable: it could not be read just now. */
-  | { ok: false; id: string; reason: "gone" | "unreadable" | "invalid" };
+  /** gone: the account no longer exists; unreadable: it could not be read just now; refused: blocked here. */
+  | { ok: false; id: string; reason: "gone" | "unreadable" | "invalid" | "refused" };
+
+/** This server's moderation as it stands now (domain blocks, subject rules), applied to every answer. */
+export interface ProfileScreen {
+  isDomainBlocked(host: string): Promise<boolean>;
+  isSubjectRefused?(input: { url: string; actorUri: string; originHost: string }): Promise<boolean>;
+}
 
 const FOUND_TTL_SECONDS = 6 * 60 * 60;
 const GONE_TTL_SECONDS = 60 * 60;
@@ -54,6 +60,7 @@ export class AccountProfiles {
     ap: ApReader;
     appView: AppViewGet;
     cache: DiscoveryCache;
+    screen?: ProfileScreen;
     logger?: { warn(message: string, meta?: Record<string, unknown>): void };
   }) {}
 
@@ -101,7 +108,36 @@ export class AccountProfiles {
         await this.keep(id, answer);
       }));
     }
+    // Moderation is checked on every answer, a kept one included, so a block made since applies at once.
+    await Promise.all(wanted.map(async (id) => {
+      if (await this.refused(id)) answers.set(id, { ok: false, id, reason: "refused" });
+    }));
     return ids.map((id) => answers.get(id) ?? { ok: false, id, reason: "invalid" });
+  }
+
+  /** Whether this server's moderation refuses the account now (a check that cannot run refuses it too). */
+  private async refused(id: string): Promise<boolean> {
+    const screen = this.deps.screen;
+    if (!screen) return false;
+    let host: string | null = null;
+    if (id.startsWith("did:web:")) host = decodeURIComponent(id.slice("did:web:".length)).split(":")[0] ?? null;
+    else if (!id.startsWith("did:")) {
+      try {
+        host = new URL(id).host;
+      } catch {
+        return true;
+      }
+    }
+    try {
+      if (host && (await screen.isDomainBlocked(host.toLowerCase()))) return true;
+      if (host && !id.startsWith("did:") && screen.isSubjectRefused) {
+        return await screen.isSubjectRefused({ url: id, actorUri: id, originHost: host.toLowerCase() });
+      }
+      return false;
+    } catch (error) {
+      this.deps.logger?.warn("discovery: moderation check failed for a profile", { error: error instanceof Error ? error.message : String(error) });
+      return true;
+    }
   }
 
   private async cached(id: string): Promise<ProfileAnswer | null> {
