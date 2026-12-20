@@ -248,10 +248,10 @@ export class RemoteStarterPackReader {
       .map((feed) => (feed && typeof feed === 'object' ? (feed as Record<string, unknown>)['uri'] : null))
       .filter((feedUri): feedUri is string => typeof feedUri === 'string' && FEED_URI.test(feedUri));
     const avatar = pdsEndpoint ? blobUrl(pdsEndpoint, did, listRecord['avatar']) : null;
-    const description = cleanText(packRecord['description'], MAX_DESCRIPTION_CHARS);
+    const description = plainText(packRecord['description'], MAX_DESCRIPTION_CHARS);
     const createdAt = isoOrNull(packRecord['createdAt']);
     const updatedAt = isoOrNull(packRecord['updatedAt']);
-    const name = cleanText(packRecord['name'], MAX_NAME_CHARS) ?? cleanText(listRecord['name'], MAX_NAME_CHARS);
+    const name = plainText(packRecord['name'], MAX_NAME_CHARS) ?? plainText(listRecord['name'], MAX_NAME_CHARS);
     if (!name) return { state: 'absent' };
 
     const result: RemotePackResult = {
@@ -369,7 +369,8 @@ export class RemoteStarterPackReader {
       else if (verdict === 'unknown') complete = false;
     });
 
-    const name = cleanText(collection['name'], MAX_NAME_CHARS);
+    // A collection's name is plain text; its summary may be HTML (Mastodon renders summaries as HTML).
+    const name = plainText(collection['name'], MAX_NAME_CHARS);
     if (!name) return { state: 'absent' };
     const description = cleanText(collection['summary'] ?? firstMapValue(collection['summaryMap']), MAX_DESCRIPTION_CHARS);
     const topic = topicOf(collection['topic']);
@@ -499,7 +500,14 @@ function isoOrNull(value: unknown): string | null {
   return Number.isFinite(time) ? new Date(time).toISOString() : null;
 }
 
-/** Plain text: markup taken out, spaces collapsed, cut to a length. */
+/** Text that is already plain (ATProto fields, names): kept as written, trimmed and cut to a length. */
+function plainText(value: unknown, max: number): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const text = value.slice(0, max * 4).trim();
+  return text ? [...text].slice(0, max).join('') : undefined;
+}
+
+/** HTML made plain: markup taken out, spaces collapsed, cut to a length. */
 function cleanText(value: unknown, max: number): string | undefined {
   if (typeof value !== 'string') return undefined;
   const text = value

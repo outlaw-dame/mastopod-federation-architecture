@@ -65,7 +65,7 @@ describe('reading a Bluesky starter pack from its creator\'s PDS', () => {
         uri: PACK_URI,
         curator: CREATOR,
         name: 'Gardeners',
-        description: 'People who grow things',
+        description: 'People who <b>grow</b> things',
         avatar: `${PDS}/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(CREATOR)}&cid=bafkreiavatar`,
         createdAt: '2026-12-01T00:00:00.000Z',
         members: [
@@ -308,6 +308,25 @@ describe('images given as Link objects', () => {
     expect(await new RemoteStarterPackReader(deps as never).read(COLLECTION)).toMatchObject({
       state: 'found',
       pack: { avatar: 'https://masto.example/media/icon.png' },
+    });
+  });
+});
+
+describe('plain text stays as written', () => {
+  it('keeps angle brackets in a Bluesky pack\'s name and description', async () => {
+    const deps = atDeps({
+      fetchProvenRecord: async (did: string, collection: string) => ({
+        status: 'found',
+        rev: 'r',
+        cid: 'c',
+        record: collection === 'app.bsky.graph.starterpack'
+          ? { name: '<Developers>', description: 'For people comparing x < y and y > z', list: LIST_URI }
+          : { name: '<Developers>' },
+      }),
+    });
+    expect(await new RemoteStarterPackReader(deps as never).read(PACK_URI)).toMatchObject({
+      state: 'found',
+      pack: { name: '<Developers>', description: 'For people comparing x < y and y > z' },
     });
   });
 });
