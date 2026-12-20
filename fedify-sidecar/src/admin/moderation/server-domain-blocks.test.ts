@@ -28,9 +28,10 @@ describe("server-wide domain blocks", () => {
       { id: "2", action: "reject", domain: "bad.example" },
       { id: "3", action: "filter", domain: "noisy.example" },
       { id: "4", action: "reject", actorUri: "https://ok.example/users/x" },
+      { id: "6", action: "reject", domain: "both.example", actorUri: "https://both.example/users/y" },
       { id: "5", action: "reject", domain: "spam.example" },
     ];
-    expect(await serverDomainBlocks(await storeWith(rules))).toEqual(["bad.example", "spam.example"]);
+    expect(await serverDomainBlocks(await storeWith(rules))).toEqual(["bad.example", "both.example", "spam.example"]);
     expect(await serverDomainBlocks(await storeWith(rules, { mode: "dry-run" }))).toEqual([]);
     expect(await serverDomainBlocks(await storeWith(rules, { enabled: false }))).toEqual([]);
     expect(await serverDomainBlocks(null)).toEqual([]);

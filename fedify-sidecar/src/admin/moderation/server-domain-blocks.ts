@@ -32,7 +32,8 @@ export async function serverDomainBlocks(store: MRFAdminStore | null): Promise<s
   const config = parsed.config as ActivityPubSubjectPolicyConfig;
   const domains = new Set<string>();
   for (const rule of config.rules) {
-    if (rule.action === "reject" && rule.domain && !rule.actorUri && !rule.webId) domains.add(rule.domain);
+    // A domain selector rejects every actor there, whatever the rule also names (selectors match independently).
+    if (rule.action === "reject" && rule.domain) domains.add(rule.domain);
   }
   return [...domains].sort();
 }
