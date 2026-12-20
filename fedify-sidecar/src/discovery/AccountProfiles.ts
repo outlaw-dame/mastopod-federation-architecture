@@ -132,9 +132,9 @@ export class AccountProfiles {
     }
     if (!fetched.ok) return { ok: false, id, reason: fetched.status === 404 || fetched.status === 410 ? "gone" : "unreadable" };
     const actor = record(fetched.body);
-    const actorId = httpsUrl(actor?.["id"]) ?? (typeof actor?.["id"] === "string" ? actor["id"] : null);
-    // The document must be the actor asked for, served by its own server.
-    if (!actor || !actorId || !sameOrigin(actorId, fetched.finalUrl) || !sameOrigin(actorId, id)) {
+    const actorId = typeof actor?.["id"] === "string" ? actor["id"] : null;
+    // The document must be the very actor asked for (not another account on its server), served by its own server.
+    if (!actor || !actorId || !sameActor(actorId, id) || !sameOrigin(actorId, fetched.finalUrl)) {
       return { ok: false, id, reason: "unreadable" };
     }
     const types = asArray(actor["type"]).filter((t): t is string => typeof t === "string");
@@ -174,4 +174,17 @@ function atText(value: unknown, max: number): string | null {
   if (typeof value !== "string") return null;
   const text = value.replace(/\s+/gu, " ").trim();
   return text ? text.slice(0, max) : null;
+}
+
+/** The same actor URI, once both are normalised (host case, default port); never a prefix or another path. */
+function sameActor(a: string, b: string): boolean {
+  try {
+    const x = new URL(a);
+    const y = new URL(b);
+    x.hash = "";
+    y.hash = "";
+    return x.href === y.href;
+  } catch {
+    return false;
+  }
 }

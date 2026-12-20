@@ -71,17 +71,24 @@ describe("account profiles for listed accounts", () => {
 
   it("refuses a document that is not the actor asked for, or not an actor", async () => {
     const OTHER = "https://masto.example/users/bob";
+    const SAME_SERVER = "https://masto.example/users/carol";
     const ap: ApReader = {
       fetch: vi.fn(async ({ url }: { url: string }) =>
         url === OTHER
           ? { ok: true as const, body: { id: "https://evil.example/users/bob", type: "Person" }, finalUrl: OTHER }
-          : { ok: true as const, body: { id: url, type: "Note" }, finalUrl: url }),
+          : url === SAME_SERVER
+            // Another account on the same server (a redirect, or the wrong document): not this one's profile.
+            ? { ok: true as const, body: { id: "https://masto.example/users/eve", type: "Person", preferredUsername: "eve" }, finalUrl: "https://masto.example/users/eve" }
+            : { ok: true as const, body: { id: url, type: "Note" }, finalUrl: url }),
     };
-    const profiles = new AccountProfiles({ ap, appView: vi.fn(), cache: memoryCache() });
-    expect(await profiles.read([OTHER, ADA])).toEqual([
+    const cache = memoryCache();
+    const profiles = new AccountProfiles({ ap, appView: vi.fn(), cache });
+    expect(await profiles.read([OTHER, ADA, SAME_SERVER])).toEqual([
       { ok: false, id: OTHER, reason: "unreadable" },
       { ok: false, id: ADA, reason: "unreadable" },
+      { ok: false, id: SAME_SERVER, reason: "unreadable" },
     ]);
+    expect(cache.store.size).toBe(0);
   });
 
   it("answers every Bluesky account as unreadable when the AppView is down", async () => {
