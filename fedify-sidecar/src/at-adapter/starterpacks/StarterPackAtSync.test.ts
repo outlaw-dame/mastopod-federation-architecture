@@ -17,6 +17,7 @@ import {
   LISTITEM_COLLECTION,
   STARTERPACK_COLLECTION,
   StarterPackAtSync,
+  StarterPackRepoUnwritableError,
   parseStarterPackSyncRequest,
   type StarterPackPublishRequest,
 } from './StarterPackAtSync.js';
@@ -200,6 +201,28 @@ describe('starter pack ATProto sync (real repository)', () => {
     ]);
     expect((await records(LIST_COLLECTION))[0]!.value['name']).toBe('Garden friends');
     expect((await records(STARTERPACK_COLLECTION))[0]!.value['name']).toBe('Garden friends');
+  });
+
+  it('writes a name changed back to an earlier one (each change is its own commit, never a replayed receipt)', async () => {
+    await sync.sync(publish({ name: 'B' }));
+    await sync.sync(publish({ name: 'C' }));
+    await sync.sync(publish({ name: 'B' }));
+    expect((await records(LIST_COLLECTION))[0]!.value['name']).toBe('B');
+    expect((await records(STARTERPACK_COLLECTION))[0]!.value['name']).toBe('B');
+  });
+
+  it('keeps a pack whose curator is suspended for now, and removes it once they are active again', async () => {
+    await sync.sync(publish());
+    const binding = (await harness.identityRepo.getByAtprotoDid(TEST_DID))!;
+    await harness.identityRepo.update({ ...binding, status: 'suspended' } as typeof binding);
+    await expect(
+      sync.sync({ curatorWebId: TEST_CANONICAL_ID, packUri: PACK_URI, deleted: true }),
+    ).rejects.toBeInstanceOf(StarterPackRepoUnwritableError);
+    expect(redis.stateKeys()).toHaveLength(1);
+    await harness.identityRepo.update({ ...binding, status: 'active' } as typeof binding);
+    expect(await sync.sync({ curatorWebId: TEST_CANONICAL_ID, packUri: PACK_URI, deleted: true })).toEqual({ state: 'removed' });
+    expect(await records(STARTERPACK_COLLECTION)).toHaveLength(0);
+    expect(await records(LIST_COLLECTION)).toHaveLength(0);
   });
 
   it('removes the starterpack, every item and the list, and forgets the pack', async () => {

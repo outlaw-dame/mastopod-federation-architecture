@@ -102,6 +102,14 @@ export class StarterPackInputError extends Error {
 }
 
 /** Another sync of the same pack holds its lock (503, retryable). */
+/** The curator's repository is managed here but cannot take writes right now (503; the state is kept). */
+export class StarterPackRepoUnwritableError extends Error {
+  public constructor() {
+    super('the curator\'s ATProto repository cannot take writes right now');
+    this.name = 'StarterPackRepoUnwritableError';
+  }
+}
+
 export class StarterPackSyncBusyError extends Error {
   public constructor() {
     super('Another sync of this starter pack is running');
@@ -315,6 +323,9 @@ export class StarterPackAtSync {
     if (!stored) return { state: 'removed' };
     const state = await this.settlePending(packKey, stored);
     const target = await this.managedTarget(state.did);
+    // A curator suspended or deactivated for now: their records stay, and so does the state that finds them, so a
+    // later attempt removes them (503: the Pod tries again).
+    if (!target && (await this.inactiveHere(state.did))) throw new StarterPackRepoUnwritableError();
     if (target) await this.removeRecords(packKey, state, target);
     await this.deps.redis.del(stateKey(packKey));
     return { state: 'removed' };
@@ -514,6 +525,12 @@ export class StarterPackAtSync {
     return (await this.deps.identityRepo.getByWebId(uri)) ?? (await this.deps.identityRepo.getByActivityPubActorUri(uri));
   }
 
+  /** Whether `did`'s repository is managed here but cannot take writes for now (the account is not active). */
+  private async inactiveHere(did: string): Promise<boolean> {
+    const binding = await this.deps.identityRepo.getByAtprotoDid(did);
+    return Boolean(binding && isManagedHere(binding) && binding.atprotoDid === did && binding.status !== 'active');
+  }
+
   /** The binding that owns `did`, when its repository is managed here and can take writes. */
   private async managedTarget(did: string): Promise<IdentityBinding | null> {
     const binding = await this.deps.identityRepo.getByAtprotoDid(did);
@@ -587,6 +604,7 @@ export class StarterPackAtSync {
     if (!pending) return state;
     const base = stripPending(state);
     const target = await this.managedTarget(state.did);
+    if (!target && (await this.inactiveHere(state.did))) throw new StarterPackRepoUnwritableError();
     if (!target) {
       await this.writeState(packKey, base);
       return base;
@@ -620,7 +638,7 @@ export class StarterPackAtSync {
   private async commitChunk(packKey: string, state: PackStateCore, chunk: PlannedOp[], next: PackStateCore, target: IdentityBinding): Promise<void> {
     let ops = chunk;
     for (let attempt = 0; ; attempt += 1) {
-      const idempotencyKey = idempotencyKeyFor(state.did, ops);
+      const idempotencyKey = newIdempotencyKey();
       await this.writeState(packKey, { ...state, pending: { idempotencyKey, ops, next } });
       try {
         await this.commitOps(target, ops, idempotencyKey, state.packUri);
@@ -845,9 +863,12 @@ function parseOwnRecordUri(uri: string, did: string, collection: string): string
   return /^[A-Za-z0-9._~:-]{1,512}$/.test(rkey) ? rkey : null;
 }
 
-function idempotencyKeyFor(did: string, ops: PlannedOp[]): string {
-  const writes = ops.map((op) => [op.action, op.collection, op.rkey, op.record ?? null]);
-  return `starterpack:${sha256(JSON.stringify([did, writes]))}`;
+/**
+ * A fresh key for each new commit: the same writes made again later (a name changed back, say) are a new commit, not
+ * a replay of an old receipt. Only a replay of a pending commit reuses its saved key.
+ */
+function newIdempotencyKey(): string {
+  return `starterpack:${randomUUID()}`;
 }
 
 function stateKey(packKey: string): string {
