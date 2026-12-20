@@ -115,6 +115,16 @@ describe("account profiles for listed accounts", () => {
     expect((await profiles.read([ADA]))[0]).toEqual({ ok: false, id: ADA, reason: "refused" });
   });
 
+  it("reads an actor URI with a query, and answers an id it does not take as invalid", async () => {
+    const QUERY = "https://masto.example/actor?id=7";
+    const ap = apReader({ [QUERY]: { id: QUERY, type: "Person", preferredUsername: "seven" } });
+    const profiles = new AccountProfiles({ ap, appView: vi.fn(), cache: memoryCache(), screen: { isDomainBlocked: async () => false } });
+    expect(await profiles.read([QUERY, "ftp://x"])).toEqual([
+      { ok: true, profile: expect.objectContaining({ id: QUERY, handle: "@seven@masto.example" }) },
+      { ok: false, id: "ftp://x", reason: "invalid" },
+    ]);
+  });
+
   it("answers every Bluesky account as unreadable when the AppView is down", async () => {
     const appView = vi.fn(async () => { throw new Error("down"); });
     const profiles = new AccountProfiles({ ap: apReader({}), appView, cache: memoryCache() });
@@ -130,7 +140,11 @@ describe("account profiles for listed accounts", () => {
     const auth = { authorization: "Bearer secret" };
     expect((await post({}, { accounts: [DID] })).statusCode).toBe(401);
     expect((await post(auth, { accounts: [] })).statusCode).toBe(400);
-    expect((await post(auth, { accounts: ["ftp://x"] })).statusCode).toBe(400);
+    expect((await post(auth, { accounts: [42] })).statusCode).toBe(400);
+    // An actor URI with a query is an account like any other, and one odd id costs the others nothing.
+    const mixed = await post(auth, { accounts: ["https://a.example/actor?id=7", "ftp://x"] });
+    expect(mixed.statusCode).toBe(200);
+    expect(read).toHaveBeenLastCalledWith(["https://a.example/actor?id=7", "ftp://x"]);
     expect((await post(auth, { accounts: Array.from({ length: 51 }, () => DID) })).statusCode).toBe(400);
     const ok = await post(auth, { accounts: [DID, ADA] });
     expect(ok.statusCode).toBe(200);

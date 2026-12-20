@@ -144,13 +144,15 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
     const accounts = body["accounts"];
     if (
       !Array.isArray(accounts) || accounts.length === 0 || accounts.length > MAX_PROFILE_ACCOUNTS ||
-      !accounts.every((id) => typeof id === "string" && (HTTPS_ACTOR.test(id) || DID.test(id)))
+      !accounts.every((id) => typeof id === "string" && id.length > 0 && id.length <= 2048)
     ) {
       return reply.code(400).send({
         error: "invalid_request",
-        message: `accounts must be 1 to ${MAX_PROFILE_ACCOUNTS} actor URIs (http or https) or DIDs (did:plc or did:web)`,
+        message: `accounts must be 1 to ${MAX_PROFILE_ACCOUNTS} actor URIs or DIDs`,
       });
     }
+    // Each id is checked on its own: one the reader does not take answers { ok: false, reason: "invalid" }
+    // without costing the others their answers.
     try {
       return { profiles: await profiles.read(accounts as string[]) };
     } catch (error) {

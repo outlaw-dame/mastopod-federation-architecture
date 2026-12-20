@@ -110,6 +110,8 @@ export class AccountProfiles {
     }
     // Moderation is checked on every answer, a kept one included, so a block made since applies at once.
     await Promise.all(wanted.map(async (id) => {
+      const answer = answers.get(id);
+      if (answer && !answer.ok && answer.reason === "invalid") return;
       if (await this.refused(id)) answers.set(id, { ok: false, id, reason: "refused" });
     }));
     return ids.map((id) => answers.get(id) ?? { ok: false, id, reason: "invalid" });
