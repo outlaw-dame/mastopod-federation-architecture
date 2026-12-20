@@ -299,3 +299,15 @@ describe('a page given only by reference', () => {
     });
   });
 });
+
+describe('images given as Link objects', () => {
+  it('takes the href of a nested Link (as FEP-7aa9 shows it)', async () => {
+    const deps = apDeps({
+      [COLLECTION]: { ...collection([]), icon: { type: 'Image', url: { type: 'Link', href: 'https://masto.example/media/icon.png', mediaType: 'image/png' } } },
+    });
+    expect(await new RemoteStarterPackReader(deps as never).read(COLLECTION)).toMatchObject({
+      state: 'found',
+      pack: { avatar: 'https://masto.example/media/icon.png' },
+    });
+  });
+});

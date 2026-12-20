@@ -544,10 +544,23 @@ function imageUrl(value: unknown, collectionId: string): string | undefined {
       : entry && typeof entry === 'object'
         ? (entry as Record<string, unknown>)['url'] ?? (entry as Record<string, unknown>)['href']
         : null;
-    const href = idOf(url) ?? (typeof url === 'string' ? url : null);
+    // url may be a string, a Link ({href}) or a list of either (FEP-7aa9 shows {type: Image, url: {type: Link, href}}).
+    const href = linkHref(url);
     if (isHttpsUrl(href) && sameOrigin(href, collectionId)) return href;
   }
   return undefined;
+}
+
+function linkHref(value: unknown): string | null {
+  for (const entry of arrayOf(value)) {
+    if (typeof entry === 'string') return entry;
+    if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+      const link = entry as Record<string, unknown>;
+      const href = typeof link['href'] === 'string' ? link['href'] : typeof link['id'] === 'string' ? link['id'] : null;
+      if (href) return href;
+    }
+  }
+  return null;
 }
 
 /** A list's avatar blob, served by the creator's own PDS. */
