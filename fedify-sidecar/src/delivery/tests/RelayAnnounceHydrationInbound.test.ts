@@ -99,6 +99,9 @@ function setup(opts: {
   blockedDomains?: string[];
   hydrator?: InboundWorkerConfig["relayAnnounceHydrator"] | null;
   relayActorUris?: string[];
+  dynamicRelayActorUris?: Set<string>;
+  conversationBackfillService?: InboundWorkerConfig["conversationBackfillService"];
+  conversationRecheck?: InboundWorkerConfig["conversationRecheck"];
   spamEvaluator?: InboundWorkerConfig["spamEvaluator"];
   authorIndexable?: boolean;
   authorSummary?: string;
@@ -141,6 +144,9 @@ function setup(opts: {
     ...(hydrator ? { relayAnnounceHydrator: hydrator } : {}),
     // The relay inbox only hydrates Announces from relays we subscribed to.
     relayActorUris: new Set(opts.relayActorUris ?? [RELAY, "https://relay-two.example/actor"]),
+    ...(opts.dynamicRelayActorUris ? { dynamicRelayActorUris: opts.dynamicRelayActorUris } : {}),
+    ...(opts.conversationBackfillService ? { conversationBackfillService: opts.conversationBackfillService } : {}),
+    ...(opts.conversationRecheck ? { conversationRecheck: opts.conversationRecheck } : {}),
     ...(opts.spamEvaluator ? { spamEvaluator: opts.spamEvaluator } : {}),
   });
   return { worker, queue, redpanda, bridge, fetch };
@@ -284,6 +290,44 @@ describe("Inbound worker — relay Announce hydration", () => {
 
     expect(redpanda.publishToStream2).toHaveBeenCalledTimes(1);
     expect(redpanda.publishToStream2.mock.calls[0]![0].meta.relayHydration).toBeDefined();
+  });
+
+  it("hydrates a relay followed at run time (a hashtag relay), and stops once it is dropped", async () => {
+    const followedNow = new Set<string>();
+    const { worker, fetch, redpanda } = setup({ relayActorUris: ["https://other-relay.example/actor"], dynamicRelayActorUris: followedNow });
+
+    await worker.run(envelope(relayAnnounce()));
+    expect(fetch).not.toHaveBeenCalled();
+
+    followedNow.add(RELAY);
+    await worker.run(envelope(relayAnnounce()));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(redpanda.publishToStream2).toHaveBeenCalled();
+  });
+
+  it("schedules a later look at a hashtag relay's first post, and backfills a relayed reply", async () => {
+    const trigger = vi.fn(async () => null);
+    const schedule = vi.fn(async () => true);
+    const { worker } = setup({
+      relayActorUris: [],
+      dynamicRelayActorUris: new Set([RELAY]),
+      conversationBackfillService: { trigger } as any,
+      conversationRecheck: { schedule, register: vi.fn() } as any,
+    });
+    await worker.run(envelope(relayAnnounce()));
+    expect(schedule).toHaveBeenCalledWith("ap", NOTE_URL);
+    expect(trigger).not.toHaveBeenCalled();
+
+    const reply = vi.fn(async (): Promise<RemoteFetchResult> => ({
+      ok: true, status: 200, contentType: "application/activity+json", body: note({ inReplyTo: "https://origin.example/notes/0" }), finalUrl: NOTE_URL, cached: false,
+    }));
+    const second = setup({
+      fetch: reply,
+      relayActorUris: [RELAY],
+      conversationBackfillService: { trigger } as any,
+    });
+    await second.worker.run(envelope(relayAnnounce()));
+    expect(trigger).toHaveBeenCalledTimes(1);
   });
 
   it("does not fetch for an Announce at the relay inbox from a server we did not subscribe to", async () => {

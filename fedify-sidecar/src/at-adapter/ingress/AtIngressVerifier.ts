@@ -24,7 +24,7 @@
  * Ref: https://atproto.com/specs/event-stream (verification rules)
  */
 
-import { POST_COLLECTION, replyRefsOf, type AtPostCounts, type AtThreadBackfill, type AtThreadPost } from './AtThreadBackfill.js';
+import { POST_COLLECTION, quotedUriOf, replyRefsOf, type AtPostCounts, type AtThreadBackfill, type AtThreadPost } from './AtThreadBackfill.js';
 import {
   AtAccountStatus,
   AtFirehoseRawEnvelope,
@@ -200,6 +200,16 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
   /** Conversation backfill, started by verified replies (see AtThreadBackfill). */
   setThreadBackfill(threadBackfill: AtThreadBackfill | null): void {
     this.threadBackfill = threadBackfill;
+  }
+
+  private scheduleRecheck: ((uri: string) => void) | null = null;
+
+  /**
+   * A second look, later, at first posts taken in only for a followed hashtag:
+   * nobody here follows their authors, so their replies won't reach us otherwise.
+   */
+  setConversationRecheck(schedule: ((uri: string) => void) | null): void {
+    this.scheduleRecheck = schedule;
   }
 
   /**
@@ -501,7 +511,8 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           source: envelope.source,
           ...(backfill
             ? { admission: 'thread_backfill' as const }
-            : decision.reason === 'standard_site_document' ? { admission: 'standard_site' as const } : {}),
+            : decision.reason === 'standard_site_document' ? { admission: 'standard_site' as const }
+              : decision.reason === 'followed_tag_post' ? { admission: 'followed_tag' as const } : {}),
           ...(recovered ? { recovered: true as const } : {}),
           commit: {
             rev,
@@ -529,6 +540,15 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           replyRefsOf(op.record)
         ) {
           void this.threadBackfill.triggerFromReply({ did, rkey: op.rkey, record: op.record });
+        }
+
+        // The post it quotes, from its author's PDS (one step), and a later look
+        // at a tagged first post's replies.
+        if (this.threadBackfill && !backfill && op.action === 'create' && op.collection === POST_COLLECTION && op.record) {
+          if (quotedUriOf(op.record)) void this.threadBackfill.fetchQuoted(op.record);
+          if (decision.reason === 'followed_tag_post' && !replyRefsOf(op.record) && this.scheduleRecheck) {
+            this.scheduleRecheck(`at://${did}/${POST_COLLECTION}/${op.rkey}`);
+          }
         }
 
         if (this.commitObserver) {

@@ -378,3 +378,63 @@ describe("DEFAULT_RELAY_ACTOR_URLS", () => {
     expect(new Set(DEFAULT_RELAY_ACTOR_URLS).size).toBe(41);
   });
 });
+
+describe("tag relays for followed hashtags", () => {
+  const TAG_RELAY = "https://relay.fedi.buzz/tag/ai";
+
+  function mockAnyRelayActor() {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => new Response(JSON.stringify({
+        id: String(input),
+        type: "Application",
+        inbox: "https://relay.fedi.buzz/inbox",
+      }), { status: 200, headers: { "content-type": "application/activity+json" } })),
+    );
+  }
+
+  it("follows a tag relay while the tag is followed, and unfollows it once nobody follows the tag", async () => {
+    mockAnyRelayActor();
+    const redis = fakeRedis();
+    const queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("1-0") };
+    let tagRelays = [TAG_RELAY];
+    const service = new ApRelaySubscriptionService(redis as any, queue as any, {
+      relayActorUrls: [],
+      dynamicRelayActorUrls: async () => tagRelays,
+      localActorUri: LOCAL,
+      domain: "pods.test",
+    });
+    await (service as any).runSubscriptionPass();
+    expect(JSON.parse(firstFollowActivity(queue))).toMatchObject({ type: "Follow", actor: LOCAL });
+    expect(await redis.smembers("ap:relay:known")).toEqual([TAG_RELAY]);
+    // A follow-only relay never gets our posts.
+    expect(await service.getAcceptedRelayTargets()).toEqual([]);
+
+    queue.enqueueOutboxIntent.mockClear();
+    tagRelays = [];
+    await (service as any).runSubscriptionPass();
+    const undo = JSON.parse((queue.enqueueOutboxIntent.mock.calls[0]![0] as { activity: string }).activity);
+    expect(undo).toMatchObject({ type: "Undo", object: { type: "Follow" } });
+    expect(await redis.smembers("ap:relay:known")).toEqual([]);
+  });
+
+  it("keeps the last tag relays when they can't be read, rather than unfollowing them all", async () => {
+    mockAnyRelayActor();
+    const redis = fakeRedis();
+    const queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("1-0") };
+    let fail = false;
+    const service = new ApRelaySubscriptionService(redis as any, queue as any, {
+      relayActorUrls: [],
+      dynamicRelayActorUrls: async () => { if (fail) throw new Error("valkey down"); return [TAG_RELAY]; },
+      localActorUri: LOCAL,
+      domain: "pods.test",
+    });
+    await (service as any).runSubscriptionPass();
+    queue.enqueueOutboxIntent.mockClear();
+    fail = true;
+    await (service as any).runSubscriptionPass();
+    const sent = queue.enqueueOutboxIntent.mock.calls.map((call) => JSON.parse((call[0] as { activity: string }).activity).type);
+    expect(sent).not.toContain("Undo");
+    expect(await redis.smembers("ap:relay:known")).toEqual([TAG_RELAY]);
+  });
+});

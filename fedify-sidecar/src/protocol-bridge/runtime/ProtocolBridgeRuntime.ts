@@ -297,9 +297,10 @@ export class ProtocolBridgeRuntime {
     // standard.site records taken from repos nobody here follows, and posts
     // read from their authors' PDSes to complete a conversation, are for
     // search and thread views only; bridging them would deliver strangers'
-    // posts to followers who never asked for them.
+    // posts to followers who never asked for them. Posts taken in only for a
+    // followed hashtag reach people through the tag, not through bridging.
     const admission = event && typeof event === "object" ? (event as Record<string, unknown>)["admission"] : undefined;
-    if (admission === "standard_site" || admission === "thread_backfill") {
+    if (admission === "standard_site" || admission === "thread_backfill" || admission === "followed_tag") {
       return;
     }
 

@@ -48,6 +48,8 @@ import type {
   VerifiedOriginPost,
 } from "../federation/conversation-backfill/ConversationBackfillService.js";
 import { verifyOriginPost } from "../federation/conversation-backfill/ConversationBackfillService.js";
+import { extractQuoteUri } from "../federation/conversation-backfill/apRefs.js";
+import type { ConversationRecheck } from "../federation/conversation-backfill/ConversationRecheck.js";
 import type { OriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
 import type { OriginReconciliationService } from "../federation/origin-reconciliation/OriginReconciliationService.js";
 import type { MRFAdminStore } from "../admin/mrf/store.js";
@@ -174,6 +176,8 @@ export interface InboundWorkerConfig {
    * Stream2. Fire-and-forget; failures never affect the inbound path.
    */
   conversationBackfillService?: ConversationBackfillService;
+  /** A later look at first posts that came in from a hashtag relay (ConversationRecheck). */
+  conversationRecheck?: ConversationRecheck;
   /**
    * Reads a post from its own server (RemoteFetchService#fetch). Used to
    * confirm what origin reconciliation found: its Update/Delete carries no
@@ -230,6 +234,12 @@ export interface InboundWorkerConfig {
    * Their Announces are hydrated whichever local inbox they reach.
    */
   relayActorUris?: ReadonlySet<string>;
+  /**
+   * Relay actors followed now and changing at run time (the fedi.buzz tag relay
+   * for each followed hashtag). Read on every Announce, so a newly followed tag's
+   * relay is hydrated like a configured one.
+   */
+  dynamicRelayActorUris?: ReadonlySet<string>;
   /**
    * Durable Redis-based idempotency guard.
    * When present, each inbound activity ID is claimed atomically in Redis
@@ -691,6 +701,12 @@ export class InboundWorker {
       ...(config.keyFetchSigner ? { signer: config.keyFetchSigner } : {}),
       ...(config.keyFetchInstanceActorUri ? { instanceActorUri: config.keyFetchInstanceActorUri } : {}),
     });
+    // The later look at a first post: its thread, as when someone opens it.
+    const backfill = config.conversationBackfillService;
+    if (config.conversationRecheck && backfill) {
+      config.conversationRecheck.register("ap", (postId) =>
+        backfill.trigger({ postId, includeNewThreads: true }, this.conversationBackfillSink(`recheck:${postId}`)));
+    }
   }
 
   /**
@@ -1729,6 +1745,11 @@ export class InboundWorker {
               });
             }
           }
+          // A post a relay passed on (the relay inbox): bring in its conversation and quoted post,
+          // and for a hashtag relay's first post, look again later for replies.
+          if (relayHydrated && runProviderEffects && this.config.conversationBackfillService) {
+            this.triggerConversationBackfill(activity, verifiedActorUri, envelope.envelopeId, relayHydrated.activity?.["object"]);
+          }
           logger.info("Inbound activity handled for sidecar actor", {
             envelopeId: envelope.envelopeId,
             path: envelope.path,
@@ -2318,15 +2339,30 @@ export class InboundWorker {
     });
   }
 
-  private isSubscribedRelayActor(actorUri: string): boolean {
-    const relays = this.config.relayActorUris;
-    if (!relays || relays.size === 0) return false;
-    if (relays.has(actorUri)) return true;
-    try {
-      return relays.has(new URL(actorUri).href);
-    } catch {
-      return false;
+  /** A relay followed for a hashtag: one of the run-time relays, else a fedi.buzz /tag/ address. */
+  private isHashtagRelayActor(actorUri: string): boolean {
+    const followed = this.config.dynamicRelayActorUris;
+    if (followed && followed.size > 0) {
+      try {
+        return followed.has(actorUri) || followed.has(new URL(actorUri).href);
+      } catch {
+        return false;
+      }
     }
+    return isHashtagRelayActor(actorUri);
+  }
+
+  private isSubscribedRelayActor(actorUri: string): boolean {
+    for (const relays of [this.config.relayActorUris, this.config.dynamicRelayActorUris]) {
+      if (!relays || relays.size === 0) continue;
+      if (relays.has(actorUri)) return true;
+      try {
+        if (relays.has(new URL(actorUri).href)) return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
   }
 
   /**
@@ -2429,9 +2465,19 @@ export class InboundWorker {
     if (!service) return;
     const type = activity?.type;
     let input: { deliveredPost?: Record<string, unknown>; postId?: string } | null = null;
+    // The post a post quotes, read from its own server (one fetch; when that post
+    // is a reply, its conversation comes with it, within the backfill's limits).
+    // Counted against the server that sent the quoting post, never the quoted host (which the sender picks),
+    // and never taking the last free pass, which stays for replies.
+    const backfillQuoted = (post: Record<string, unknown> | null, rateSource: string) => {
+      const quoted = post ? extractQuoteUri(post) : null;
+      if (!quoted || quoted === post?.["id"]) return;
+      service.trigger({ postId: quoted, rateSource, lowPriority: true }, this.conversationBackfillSink(envelopeId)).catch(() => undefined);
+    };
     if (type === "Create" || type === "Update") {
       const post = extractNoteObject(activity);
       const author = post ? refOfValue(Array.isArray(post["attributedTo"]) ? post["attributedTo"][0] : post["attributedTo"]) : null;
+      if (post && type === "Create" && author === verifiedActorUri) backfillQuoted(post, verifiedActorUri);
       // Only replies start a pass: a new first post has no conversation yet.
       if (post && typeof post["id"] === "string" && author === verifiedActorUri && post["inReplyTo"]) {
         input = { deliveredPost: post };
@@ -2439,9 +2485,15 @@ export class InboundWorker {
     } else if (type === "Announce") {
       const hydrated = hydratedPost && typeof hydratedPost === "object" ? (hydratedPost as Record<string, unknown>) : null;
       if (hydrated && typeof hydrated["id"] === "string") {
+        backfillQuoted(hydrated, hydrated["id"] as string);
         // Already read from its origin and verified: no second fetch, and
         // only a reply has a conversation to bring in yet.
         if (hydrated["inReplyTo"]) input = { deliveredPost: hydrated };
+        // A first post from a hashtag relay: nobody here may follow its author, so its
+        // replies won't be delivered to us. Look again later, once replies exist.
+        else if (this.config.conversationRecheck && this.isHashtagRelayActor(verifiedActorUri)) {
+          void this.config.conversationRecheck.schedule("ap", hydrated["id"] as string);
+        }
       } else {
         const postId = refOfValue(activity.object);
         if (postId) input = { postId };
@@ -2875,4 +2927,14 @@ export function localActorUriFromInboxPath(
 /** The shared inbox is taken at /inbox and /sharedInbox; ActivityPods serves it at /inbox. */
 export function toActivityPodsInboxPath(path: string): string {
   return path === "/sharedInbox" ? "/inbox" : path;
+}
+
+/** A fedi.buzz hashtag relay (https://relay.fedi.buzz/tag/<tag>), the relays followed for followed hashtags. */
+function isHashtagRelayActor(actorUri: string): boolean {
+  try {
+    const url = new URL(actorUri);
+    return url.protocol === "https:" && url.hostname === "relay.fedi.buzz" && url.pathname.startsWith("/tag/");
+  } catch {
+    return false;
+  }
 }

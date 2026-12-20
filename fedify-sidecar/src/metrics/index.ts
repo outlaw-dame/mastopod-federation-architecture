@@ -437,6 +437,13 @@ export const atIngressRelevanceDecisions = new Counter({
   registers: [registry],
 });
 
+export const atIngressFollowedTagPosts = new Counter({
+  name: "fedify_at_ingress_followed_tag_posts_total",
+  help: "New ATProto posts from repos nobody here follows, looked at for followed hashtags: checked (raw scan), candidate (scan matched, sent to verification), kept (verified and tagged)",
+  labelNames: ["stage"] as const,
+  registers: [registry],
+});
+
 export const apRelaySubscriptionAttempts = new Counter({
   name: "fedify_ap_relay_subscription_attempts_total",
   help: "AP relay subscription outcomes by relay and status",

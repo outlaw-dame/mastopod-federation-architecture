@@ -133,6 +133,14 @@ describe("Inbound worker — conversation backfill", () => {
     expect(triggers[0]!.input).toEqual({ postId: POST });
   });
 
+  it("fetches the post a delivered post quotes, from its own server", async () => {
+    const { worker, triggers } = setup();
+    const quoted = "https://other.example/users/carol/statuses/9";
+    await worker.run(envelope({ id: `${POST}/activity`, type: "Create", actor: AUTHOR, to: [PUBLIC], object: note({ quote: quoted }) }));
+    // Counted against the sender, not the quoted host, and never taking the last free pass.
+    expect(triggers.map((t) => t.input)).toEqual([{ postId: quoted, rateSource: AUTHOR, lowPriority: true }]);
+  });
+
   it("does not start a pass for a new first post", async () => {
     const { worker, triggers } = setup();
     await worker.run(envelope({ id: `${POST}/activity`, type: "Create", actor: AUTHOR, to: [PUBLIC], object: note() }));

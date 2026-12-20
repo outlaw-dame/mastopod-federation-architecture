@@ -77,6 +77,10 @@ import {
   OriginReconciliationWorker,
 } from "./delivery/origin-reconciliation-worker.js";
 import { logger } from "./utils/logger.js";
+import { createDiscovery } from "./discovery/createDiscovery.js";
+import { registerDiscoveryRoutes } from "./discovery/routes.js";
+import { DEFAULT_MAX_TAG_RELAYS, fediBuzzTagRelay, FollowedTags, FollowedTagSnapshot } from "./discovery/FollowedTags.js";
+import { ConversationRecheck } from "./federation/conversation-backfill/ConversationRecheck.js";
 import { ActivityPodsClient } from "./services/activitypods-client.js";
 import { registerAtXrpcRoutes, attachSubscribeReposWebSocket } from "./at-adapter/xrpc/AtXrpcFastifyBridge.js";
 import { AtChatProxy } from "./at-adapter/xrpc/AtChatProxy.js";
@@ -835,6 +839,11 @@ let canonicalActivityPubReportForwarder: CanonicalActivityPubReportForwarder | n
 let atprotoReportForwardingService: AtprotoReportForwardingService | null = null;
 let canonicalAtprotoReportForwarder: CanonicalAtprotoReportForwarder | null = null;
 let apRelaySubscriptionService: ApRelaySubscriptionService | null = null;
+/** Every hashtag someone follows; drives the fedi.buzz tag relays and ATProto tag matching. */
+let followedTags: FollowedTags | null = null;
+/** The tag relays followed now; the inbound worker hydrates their Announces. */
+const dynamicRelayActorUris = new Set<string>();
+let conversationRecheck: ConversationRecheck | null = null;
 let atJetstreamService: AtJetstreamService | null = null;
 // Stops Jetstream and verified Sync intake synchronously when the fleet-mode
 // authority is lost, before graceful shutdown awaits unrelated teardown.
@@ -1323,6 +1332,22 @@ async function main() {
     // the escape hatch. A public post that arrives brings in the rest of its
     // thread, each post read from its own server (own per-domain budget).
     let conversationBackfillService: ConversationBackfillService | undefined;
+    // A later look at first posts taken in only for a followed hashtag, on both protocols.
+    if (!conversationRecheck && process.env["CONVERSATION_RECHECK"] !== "false") {
+      const recheckRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+      recheckRedis.on("error", (err: Error) => logger.error("Conversation recheck Redis error", { error: err.message }));
+      const recheckInt = (name: string, fallback: number) => {
+        const value = Number.parseInt(process.env[name] ?? "", 10);
+        return Number.isFinite(value) && value > 0 ? value : fallback;
+      };
+      conversationRecheck = new ConversationRecheck(recheckRedis as any, {
+        delaySeconds: recheckInt("CONVERSATION_RECHECK_DELAY_SECONDS", 3600),
+        maxPerMinute: recheckInt("CONVERSATION_RECHECK_MAX_PER_MINUTE", 30),
+        maxBacklog: recheckInt("CONVERSATION_RECHECK_MAX_BACKLOG", 5000),
+        logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
+      });
+      conversationRecheck.start();
+    }
     if (process.env["AP_CONVERSATION_BACKFILL"] !== "false") {
       const backfillInt = (name: string, fallback: number): number => {
         const value = Number.parseInt(process.env[name] ?? "", 10);
@@ -1644,11 +1669,34 @@ async function main() {
       relayRedis.on("error", (err: Error) =>
         logger.error("Relay subscription Redis error", { error: err.message }),
       );
+      followedTags = new FollowedTags(relayRedis as any);
+      // A fedi.buzz tag relay for each followed hashtag (AP_TAG_RELAYS=false turns them off).
+      // AP_RELAY_ACTOR_URLS=none means no relays at all, tag relays included.
+      const tagRelaysOn = process.env["AP_TAG_RELAYS"] !== "false"
+        && (process.env["AP_RELAY_ACTOR_URLS"] ?? "").trim().toLowerCase() !== "none";
+      const tagRelayBase = process.env["AP_TAG_RELAY_BASE_URL"] || "https://relay.fedi.buzz";
+      const tagRelayMaxSetting = Number.parseInt(process.env["AP_TAG_RELAY_MAX"] ?? "", 10);
+      // 0 is allowed (no tag relays); anything unreadable falls back to the default.
+      const tagRelayMax = Math.min(2000, Number.isFinite(tagRelayMaxSetting) && tagRelayMaxSetting >= 0 ? tagRelayMaxSetting : DEFAULT_MAX_TAG_RELAYS);
+      const tagRelaysFrom = followedTags;
       apRelaySubscriptionService = new ApRelaySubscriptionService(
         relayRedis,
         queue!,
         {
           relayActorUrls: config.apRelayActorUrls,
+          ...(tagRelaysOn ? {
+            dynamicRelayActorUrls: async () => {
+              const urls = (await tagRelaysFrom.tags(tagRelayMax)).map((tag) => fediBuzzTagRelay(tag, tagRelayBase));
+              // Swapped only after a good read: on an error the service keeps its last list, and so does this.
+              const next = new Set<string>();
+              for (const url of urls) {
+                try { next.add(new URL(url).href); } catch { /* not a URL; never followed */ }
+              }
+              for (const url of dynamicRelayActorUris) if (!next.has(url)) dynamicRelayActorUris.delete(url);
+              for (const url of next) dynamicRelayActorUris.add(url);
+              return urls;
+            },
+          } : {}),
           litePubRelayActorUrls: parseLitePubRelayActorUrls(process.env["AP_RELAY_ACTOR_URLS"]),
           localActorUri: relayLocalActorUri,
           domain: config.domain,
@@ -1912,6 +1960,7 @@ async function main() {
         keyFetchInstanceActorUri: inboundKeyFetchInstanceActorUri,
         ...(relayAnnounceHydrator ? { relayAnnounceHydrator } : {}),
         ...(relayActorUris.size > 0 ? { relayActorUris } : {}),
+        dynamicRelayActorUris,
         fedifyRuntimeIntegrationEnabled: config.enableFedifyRuntimeIntegration,
         ...(fedifyAdapter ? { adapter: fedifyAdapter } : {}),
         ...(sidecarActorPaths.size > 0 ? { sidecarActorPaths } : {}),
@@ -1935,6 +1984,7 @@ async function main() {
           domain: config.domain,
         } : {}),
         ...(conversationBackfillService ? { conversationBackfillService } : {}),
+        ...(conversationRecheck ? { conversationRecheck } : {}),
         originConfirmFetch: (request) => originConfirmFetchService.fetch(request),
         ...(originReconciliationService ? { originReconciliationService } : {}),
         ...(providerActorUriSet ? {
@@ -2509,6 +2559,39 @@ async function main() {
       capabilityGate,
       checkStreamEntitlement,
     });
+
+    // Follow suggestions for interest hashtags (POST /internal/discovery/suggestions), used by Memory's
+    // onboarding, and the followed-hashtag list the Pod provider keeps us told of (PUT /internal/followed-tags).
+    if (queue && config.sidecarToken) {
+      if (!remoteFetchCacheRedis) {
+        remoteFetchCacheRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+      }
+      followedTags ??= new FollowedTags(remoteFetchCacheRedis as any);
+      let suggestions: ReturnType<typeof createDiscovery> | null = null;
+      try {
+        suggestions = createDiscovery({
+          content: openSearchReader as any,
+          ap: createSidecarRemoteFetchService({
+            rateLimitPrefix: "discovery",
+            perDomainPerMinute: 30,
+            maxBytes: 512 * 1024,
+            timeoutMs: 5000,
+          }),
+          cache: remoteFetchCacheRedis as any,
+          userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
+          logger,
+        });
+      } catch (error) {
+        logger.error("Discovery suggestions are off: setup failed", { error: error instanceof Error ? error.message : String(error) });
+      }
+      registerDiscoveryRoutes(app, {
+        sidecarToken: config.sidecarToken,
+        followedTags,
+        onFollowedTagsChanged: () => apRelaySubscriptionService?.requestPass(),
+        suggestions,
+        logger,
+      });
+    }
 
     const enableFep3ab2Streaming = (process.env["ENABLE_FEP_3AB2_STREAMING"] ?? "true") !== "false";
     if (enableFep3ab2Streaming) {
@@ -3716,6 +3799,15 @@ async function main() {
           // standard.site long-form posts come in from every repo;
           // AT_INGRESS_STANDARD_SITE=false limits them to followed repos.
           standardSite: !/^(false|off|0|no)$/i.test(process.env["AT_INGRESS_STANDARD_SITE"] ?? ""),
+          // New posts with a followed hashtag come in from every relay we read;
+          // AT_INGRESS_FOLLOWED_TAGS=false limits intake to followed repos again.
+          followedTags: followedTags && !/^(false|off|0|no)$/i.test(process.env["AT_INGRESS_FOLLOWED_TAGS"] ?? "")
+            ? (() => {
+                const snapshot = new FollowedTagSnapshot(followedTags, { logger: { warn: (message, meta) => logger.warn(meta || {}, message) } });
+                snapshot.start();
+                return snapshot;
+              })()
+            : null,
           logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
         });
         if (atIngressRelevance.followAllowlist && config.enableAtExternalFirehose) {
@@ -4607,6 +4699,7 @@ async function main() {
                   },
                   ...(spamEvaluator ? { spamEvaluator } : {}),
                   relevancePolicy: atIngressRelevance.policy,
+                  conversationRecheck,
                   commitObserver: {
                     observeVerifiedCommit: (commit) =>
                       atBlockRelations.observe({

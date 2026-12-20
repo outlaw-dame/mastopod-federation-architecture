@@ -31,6 +31,8 @@
  */
 
 import { createHash } from 'node:crypto';
+import { blocksMayHaveFollowedTag, recordHasFollowedTag } from '../../discovery/FollowedTags.js';
+import { atIngressFollowedTagPosts } from '../../metrics/index.js';
 import type { AtAliasStore } from '../repo/AtAliasStore.js';
 
 // ---------------------------------------------------------------------------
@@ -305,6 +307,12 @@ export interface DefaultAtIngressRelevancePolicyOptions {
    * follows, so one account can't flood search with documents.
    */
   standardSiteBudget?: AtIngressStandardSiteBudget;
+  /**
+   * Hashtags someone here follows. A new post from any repo with one of them
+   * is verified and taken in, so followed hashtags and interests bring in
+   * ATProto posts from the relays we already read. Left out: no tag matching.
+   */
+  followedTags?: { readonly tags: ReadonlySet<string> };
 }
 
 /** How many standard.site frames an unfollowed repo may still send this hour. */
@@ -371,8 +379,10 @@ export class DefaultAtIngressRelevancePolicy implements AtIngressRelevancePolicy
   private readonly maxCandidates: number;
   private readonly standardSite: boolean;
   private readonly standardSiteBudget: AtIngressStandardSiteBudget;
+  private readonly followedTags: { readonly tags: ReadonlySet<string> } | null;
 
   constructor(options: DefaultAtIngressRelevancePolicyOptions) {
+    this.followedTags = options.followedTags ?? null;
     this.allowlist = options.allowlist;
     this.localDirectory = options.localDirectory;
     this.interactions = options.interactions;
@@ -408,6 +418,16 @@ export class DefaultAtIngressRelevancePolicy implements AtIngressRelevancePolicy
           return { relevant: true, scope: 'interaction', reason: 'standard_site_document' };
         }
         return { relevant: false, scope: 'interaction', reason: 'standard_site_over_budget' };
+      }
+      // A new post with a followed hashtag: only post creates are looked at, by a scan of the raw
+      // bytes for "#tag"; the verified record is checked exactly in filterVerifiedOps.
+      const followed = this.followedTags?.tags;
+      if (followed && followed.size > 0 && hasPostCreateOp(body['ops'])) {
+        atIngressFollowedTagPosts.inc({ stage: 'checked' });
+        if (blocksMayHaveFollowedTag(blocks instanceof Uint8Array ? blocks : null, followed)) {
+          atIngressFollowedTagPosts.inc({ stage: 'candidate' });
+          return { relevant: true, scope: 'interaction', reason: FOLLOWED_TAG_REASON };
+        }
       }
       if (hasDeleteOp(body['ops']) && await this.interactions.hasInteracted(did)) {
         return { relevant: true, scope: 'interaction', reason: 'delete_from_interacting_repo' };
@@ -448,6 +468,12 @@ export class DefaultAtIngressRelevancePolicy implements AtIngressRelevancePolicy
       if (op.action === 'delete' || op.collection === PROFILE_COLLECTION) {
         interacted ??= await this.interactions.hasInteracted(did);
         if (interacted) kept.push(op);
+        continue;
+      }
+      if (decision.reason === FOLLOWED_TAG_REASON && op.action === 'create' && op.collection === POST_COLLECTION
+        && recordHasFollowedTag(op.record, this.followedTags?.tags ?? new Set())) {
+        atIngressFollowedTagPosts.inc({ stage: 'kept' });
+        kept.push(op);
         continue;
       }
       const refs = collectDidReferences(op.record, this.maxCandidates);
@@ -534,6 +560,18 @@ function hasStandardSiteOp(ops: unknown): boolean {
     if (typeof path !== 'string') return false;
     const slash = path.indexOf('/');
     return slash > 0 && STANDARD_SITE_COLLECTIONS.has(path.slice(0, slash));
+  });
+}
+
+const POST_COLLECTION = 'app.bsky.feed.post';
+const FOLLOWED_TAG_REASON = 'followed_tag_post';
+
+function hasPostCreateOp(ops: unknown): boolean {
+  if (!Array.isArray(ops)) return false;
+  return ops.some((op) => {
+    if (!op || typeof op !== 'object') return false;
+    const record = op as Record<string, unknown>;
+    return record['action'] === 'create' && typeof record['path'] === 'string' && record['path'].startsWith(`${POST_COLLECTION}/`);
   });
 }
 
@@ -772,6 +810,8 @@ export interface BuildAtIngressRelevanceOptions {
   interactionTtlSeconds?: number;
   /** See DefaultAtIngressRelevancePolicyOptions.standardSite. */
   standardSite?: boolean;
+  /** See DefaultAtIngressRelevancePolicyOptions.followedTags. */
+  followedTags?: { readonly tags: ReadonlySet<string> } | null;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
 }
 
@@ -795,6 +835,7 @@ export function buildAtIngressRelevance(options: BuildAtIngressRelevanceOptions)
     ),
     ...(options.standardSite === false ? { standardSite: false } : {}),
     standardSiteBudget: new RedisAtIngressStandardSiteBudget(options.redis),
+    ...(options.followedTags ? { followedTags: options.followedTags } : {}),
   });
   return { policy, followAllowlist };
 }
