@@ -29,6 +29,7 @@ export const MAX_PACK_FEEDS = 3;
 const MAX_NAME_CHARS = 200;
 const MAX_DESCRIPTION_CHARS = 3_000;
 const AUTH_CONCURRENCY = 6;
+const MAX_COLLECTION_PAGES = 10;
 const MAX_LISTITEM_PAGES = 20;
 const FOUND_TTL_SECONDS = 300;
 const ABSENT_TTL_SECONDS = 60;
@@ -99,12 +100,26 @@ export interface RemoteStarterPackReaderCache {
   set(key: string, value: string, mode: 'EX', seconds: number): Promise<unknown>;
 }
 
+interface CachedRead {
+  result: RemotePackResult;
+  /** An ATProto pack's PDS host, checked against blocks on every answer. */
+  pdsHost?: string;
+}
+
 type ListPage =
   | { status: 'found'; records: Array<{ uri: string; cid: string; value: Record<string, unknown> }>; cursor?: string; pdsEndpoint: string }
   | { status: 'failed'; reason: string; pdsHost?: string };
 
+/** The moderation in force now: applied to every answer, a remembered one included. */
+export interface RemotePackScreen {
+  isDomainBlocked(host: string): Promise<boolean>;
+  /** Subject rules (blocks and suspensions): true when the account or object is refused. */
+  isSubjectRefused?(input: { url: string; actorUri: string; originHost: string }): Promise<boolean>;
+}
+
 export interface RemoteStarterPackReaderDeps {
   cache: RemoteStarterPackReaderCache;
+  screen?: RemotePackScreen;
   /** ActivityPub reads (the remote fetch service). Without it, ActivityPub packs are refused. */
   apFetch?: (request: RemoteFetchRequest) => Promise<RemoteFetchResult>;
   /** ATProto: one record from its author's PDS, proven. Without these, ATProto packs are refused. */
@@ -128,23 +143,59 @@ export class RemoteStarterPackReader {
     const cached = await this.deps.cache.get(key).catch(() => null);
     if (cached) {
       try {
-        return JSON.parse(cached) as RemotePackResult;
+        const entry = JSON.parse(cached) as CachedRead;
+        if (entry && entry.result) return await this.screened(entry.result, entry.pdsHost ?? null);
       } catch {
         // unreadable: read again
       }
     }
 
-    const result = at ? await this.readAtproto(at[1]!, at[2]!) : await this.readActivityPub(uri);
+    const read = at ? await this.readAtproto(at[1]!, at[2]!) : await this.readActivityPub(uri);
+    const result = 'result' in read ? read.result : read;
+    const pdsHost = 'result' in read ? read.pdsHost : null;
     if (result.state !== 'refused') {
       const ttl = result.state === 'found' ? FOUND_TTL_SECONDS : ABSENT_TTL_SECONDS;
-      await this.deps.cache.set(key, JSON.stringify(result), 'EX', ttl).catch(() => undefined);
+      const entry: CachedRead = { result, ...(pdsHost ? { pdsHost } : {}) };
+      await this.deps.cache.set(key, JSON.stringify(entry), 'EX', ttl).catch(() => undefined);
     }
-    return result;
+    return this.screened(result, pdsHost);
+  }
+
+  /**
+   * Blocks and subject rules as they stand now, so a block made after a pack was read takes effect at once: a pack
+   * whose server or curator is refused is refused, and members who are refused are left out.
+   */
+  private async screened(result: RemotePackResult, pdsHost: string | null): Promise<RemotePackResult> {
+    const screen = this.deps.screen;
+    if (!screen || result.state !== 'found') return result;
+    const pack = result.pack;
+    if (pack.source === 'atproto') {
+      if (pdsHost && (await screen.isDomainBlocked(pdsHost))) return { state: 'refused', reason: 'this server is blocked here' };
+      return result;
+    }
+    if (await this.refusedActor(pack.uri, pack.curator)) return { state: 'refused', reason: 'policy' };
+    const verdicts = await mapLimit(pack.members, AUTH_CONCURRENCY, (member) => this.refusedActor(member.id, member.id));
+    const members = pack.members.filter((_, index) => !verdicts[index]);
+    return members.length === pack.members.length ? result : { state: 'found', pack: { ...pack, members } };
+  }
+
+  private async refusedActor(url: string, actorUri: string): Promise<boolean> {
+    const screen = this.deps.screen!;
+    let originHost: string;
+    try {
+      originHost = new URL(url).hostname.toLowerCase();
+    } catch {
+      return true;
+    }
+    if (await screen.isDomainBlocked(originHost)) return true;
+    const actorHost = new URL(actorUri).hostname.toLowerCase();
+    if (actorHost !== originHost && (await screen.isDomainBlocked(actorHost))) return true;
+    return screen.isSubjectRefused ? screen.isSubjectRefused({ url, actorUri, originHost }) : false;
   }
 
   // ---- ATProto --------------------------------------------------------------
 
-  private async readAtproto(did: string, rkey: string): Promise<RemotePackResult> {
+  private async readAtproto(did: string, rkey: string): Promise<RemotePackResult | { result: RemotePackResult; pdsHost: string | null }> {
     const { fetchProvenRecord, listOriginRecords } = this.deps;
     if (!fetchProvenRecord || !listOriginRecords) return { state: 'refused', reason: 'ATProto reads are not available here' };
 
@@ -203,7 +254,7 @@ export class RemoteStarterPackReader {
     const name = cleanText(packRecord['name'], MAX_NAME_CHARS) ?? cleanText(listRecord['name'], MAX_NAME_CHARS);
     if (!name) return { state: 'absent' };
 
-    return {
+    const result: RemotePackResult = {
       state: 'found',
       pack: {
         source: 'atproto',
@@ -220,6 +271,7 @@ export class RemoteStarterPackReader {
         complete,
       },
     };
+    return { result, pdsHost: pdsEndpoint ? new URL(pdsEndpoint).hostname.toLowerCase() : null };
   }
 
   /**
@@ -251,14 +303,31 @@ export class RemoteStarterPackReader {
     let items = arrayOf(collection['orderedItems'] ?? collection['items']);
     let complete = true;
     if (items.length === 0 && collection['first'] !== undefined) {
-      const first = collection['first'];
-      if (first && typeof first === 'object' && !Array.isArray(first)) {
-        items = arrayOf((first as Record<string, unknown>)['orderedItems'] ?? (first as Record<string, unknown>)['items']);
-      } else if (typeof first === 'string' && sameOrigin(first, id)) {
-        const page = await this.apGet(first);
-        if (page.state === 'found') items = arrayOf(page.body['orderedItems'] ?? page.body['items']);
-        else complete = false;
+      // A paged collection: its pages are followed (on the collection's own server) up to the member bound.
+      let page: unknown = collection['first'];
+      for (let pages = 0; page !== undefined && page !== null && items.length < MAX_PACK_MEMBERS; pages += 1) {
+        if (pages >= MAX_COLLECTION_PAGES) {
+          complete = false;
+          break;
+        }
+        let body: Record<string, unknown> | null = null;
+        if (page && typeof page === 'object' && !Array.isArray(page)) {
+          body = page as Record<string, unknown>;
+        } else if (typeof page === 'string' && sameOrigin(page, id)) {
+          const fetched = await this.apGet(page);
+          if (fetched.state !== 'found') {
+            complete = false;
+            break;
+          }
+          body = fetched.body;
+        } else {
+          complete = false; // a page on another server is not followed
+          break;
+        }
+        items.push(...arrayOf(body['orderedItems'] ?? body['items']));
+        page = body['next'];
       }
+      if (items.length >= MAX_PACK_MEMBERS && page !== undefined && page !== null) complete = false;
     }
     const totalItems = typeof collection['totalItems'] === 'number' && Number.isInteger(collection['totalItems']) && collection['totalItems'] >= 0
       ? collection['totalItems']
@@ -267,6 +336,8 @@ export class RemoteStarterPackReader {
       items = items.slice(0, MAX_PACK_MEMBERS);
       complete = false;
     }
+    // The server says it holds more than could be read.
+    if (totalItems > items.length) complete = false;
 
     const candidates: Array<{ member: string; authorization: string; featuredAt?: string }> = [];
     const seen = new Set<string>();

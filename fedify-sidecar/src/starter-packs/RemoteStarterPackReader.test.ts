@@ -210,3 +210,54 @@ describe('reading a Mastodon collection from its server', () => {
     await expect(new RemoteStarterPackReader(down as never).read(COLLECTION)).rejects.toBeInstanceOf(RemotePackUnavailableError);
   });
 });
+
+describe('following pages and applying blocks made after a read', () => {
+  it('follows a paged collection on its own server and says when more remains', async () => {
+    const page1 = 'https://masto.example/collections/42?page=1';
+    const page2 = 'https://masto.example/collections/42?page=2';
+    const paged = { ...collection([]), totalItems: 3, orderedItems: undefined, first: page1 };
+    const deps = apDeps({
+      [COLLECTION]: paged,
+      [page1]: { id: page1, type: 'OrderedCollectionPage', next: page2, orderedItems: [{ type: 'FeaturedItem', featuredObject: BOB, featureAuthorization: 'https://other.example/auth/1' }] },
+      [page2]: { id: page2, type: 'OrderedCollectionPage', orderedItems: [{ type: 'FeaturedItem', featuredObject: CAROL, featureAuthorization: 'https://third.example/auth/2' }] },
+      'https://other.example/auth/1': authorization('https://other.example/auth/1', BOB),
+      'https://third.example/auth/2': authorization('https://third.example/auth/2', CAROL),
+    });
+    const result = await new RemoteStarterPackReader(deps as never).read(COLLECTION);
+    // Both pages read; the collection says three and only two came back, so it is not complete.
+    expect(result).toMatchObject({ state: 'found', pack: { members: [{ id: BOB }, { id: CAROL }], memberCount: 3, complete: false } });
+  });
+
+  it('applies a block made after the pack was remembered', async () => {
+    const items = [
+      { type: 'FeaturedItem', featuredObject: BOB, featureAuthorization: 'https://other.example/auth/1' },
+      { type: 'FeaturedItem', featuredObject: CAROL, featureAuthorization: 'https://third.example/auth/2' },
+    ];
+    const deps = apDeps({
+      [COLLECTION]: collection(items),
+      'https://other.example/auth/1': authorization('https://other.example/auth/1', BOB),
+      'https://third.example/auth/2': authorization('https://third.example/auth/2', CAROL),
+    });
+    const blocked = new Set<string>();
+    const reader = new RemoteStarterPackReader({
+      ...deps,
+      screen: { isDomainBlocked: async (host: string) => blocked.has(host) },
+    } as never);
+    expect(await reader.read(COLLECTION)).toMatchObject({ state: 'found', pack: { members: [{ id: BOB }, { id: CAROL }] } });
+    blocked.add('third.example');
+    expect(await reader.read(COLLECTION)).toMatchObject({ state: 'found', pack: { members: [{ id: BOB }] } });
+    blocked.add('masto.example');
+    expect(await reader.read(COLLECTION)).toEqual({ state: 'refused', reason: 'policy' });
+    // Read once from the origin; the rest from memory, screened each time.
+    expect(deps.apFetch.mock.calls.filter(([request]) => request.url === COLLECTION)).toHaveLength(1);
+  });
+
+  it('refuses a remembered Bluesky pack once its PDS is blocked', async () => {
+    const deps = atDeps();
+    const blocked = new Set<string>();
+    const reader = new RemoteStarterPackReader({ ...deps, screen: { isDomainBlocked: async (host: string) => blocked.has(host) } } as never);
+    expect(await reader.read(PACK_URI)).toMatchObject({ state: 'found' });
+    blocked.add('pds.example');
+    expect(await reader.read(PACK_URI)).toEqual({ state: 'refused', reason: 'this server is blocked here' });
+  });
+});

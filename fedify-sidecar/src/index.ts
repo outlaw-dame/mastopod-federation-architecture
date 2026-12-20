@@ -2698,6 +2698,19 @@ async function main() {
           if (!remotePackCache || (!at && !apFetch)) return null;
           return new RemoteStarterPackReader({
             cache: remotePackCache,
+            // Blocks and subject rules as they stand now, applied to every answer (a remembered one included).
+            screen: {
+              isDomainBlocked: (host) => queue ? queue.isDomainBlocked(host) : Promise.resolve(false),
+              isSubjectRefused: async ({ url, actorUri, originHost }) => {
+                const decision = await evaluateActivityPubSubjectPolicy(mrfAdminStore, {
+                  activityId: url,
+                  actorUri,
+                  actorWebId: actorUri,
+                  originHost,
+                });
+                return decision?.appliedAction === "reject" || decision?.appliedAction === "filter";
+              },
+            },
             ...(apFetch ? { apFetch } : {}),
             ...(at ? {
               fetchProvenRecord: (did: string, collection: string, rkey: string) => at.fetchProvenRecord(did, collection, rkey),
@@ -3164,6 +3177,8 @@ async function main() {
         .map((value) => value.trim())
         .filter(Boolean);
       remotePackApFetch = (request) => remoteFetchService.fetch(request);
+      // The remote-fetch Redis is there whatever else is enabled, so ActivityPub-only deployments read packs too.
+      if (remoteFetchCacheRedis) remotePackCache = remoteFetchCacheRedis as unknown as RemoteStarterPackReaderCache;
       registerRemoteFetchRoute(app, {
         service: remoteFetchService,
         token: config.sidecarToken,
@@ -3501,7 +3516,7 @@ async function main() {
         // Sync state of verified *remote* repositories (external ingress) only.
         // Hosted repositories keep no head here: it lives on their shard.
         const repoRegistry = new RedisAtprotoRepoRegistry(atRedis);
-        remotePackCache = atRedis as unknown as RemoteStarterPackReaderCache;
+        remotePackCache ??= atRedis as unknown as RemoteStarterPackReaderCache;
 
         // ---- Handle resolution ----
         const handleResolutionReader = new DefaultHandleResolutionReader(identityRepo);
