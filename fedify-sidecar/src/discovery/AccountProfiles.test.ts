@@ -1,0 +1,109 @@
+import { describe, expect, it, vi } from "vitest";
+import Fastify from "fastify";
+import type { ApReader, DiscoveryCache } from "./AccountConsent.js";
+import { AccountProfiles } from "./AccountProfiles.js";
+import { registerDiscoveryRoutes } from "./routes.js";
+
+function memoryCache(): DiscoveryCache & { store: Map<string, string> } {
+  const store = new Map<string, string>();
+  return {
+    store,
+    get: async (key) => store.get(key) ?? null,
+    set: async (key, value) => { store.set(key, value); return "OK"; },
+  };
+}
+
+function apReader(documents: Record<string, unknown>, failing = new Set<string>()): ApReader & { fetch: ReturnType<typeof vi.fn> } {
+  return {
+    fetch: vi.fn(async ({ url }: { url: string }) => {
+      if (failing.has(url)) return { ok: false as const, status: 503, reason: "remote-status" };
+      return url in documents ? { ok: true as const, body: documents[url], finalUrl: url } : { ok: false as const, status: 404, reason: "remote-status" };
+    }),
+  };
+}
+
+const ADA = "https://masto.example/users/ada";
+const DID = "did:plc:abcdefghijklmnopqrstuvwx";
+const DID2 = "did:plc:bcdefghijklmnopqrstuvwxy";
+
+describe("account profiles for listed accounts", () => {
+  it("reads actors from their server and Bluesky accounts from the AppView, in the order asked", async () => {
+    const ap = apReader({
+      // Not indexable and no consent asked: a pack already names this account.
+      [ADA]: { id: ADA, type: "Person", preferredUsername: "ada", name: "<b>Ada</b>", summary: "<p>Maths</p>", icon: { url: "https://masto.example/a.png" } },
+    });
+    const appView = vi.fn(async (_method: string, params: Record<string, string | string[]>) => ({
+      profiles: (params["actors"] as string[]).filter((did) => did === DID).map((did) => ({
+        did, handle: "ada.bsky.social", displayName: "Ada <3", avatar: "https://cdn.bsky.app/a.jpg", description: "1 < 2",
+      })),
+    }));
+    const profiles = new AccountProfiles({ ap, appView, cache: memoryCache() });
+    const answers = await profiles.read([DID, ADA, DID2, "https://masto.example/users/gone"]);
+    expect(answers).toEqual([
+      { ok: true, profile: { protocol: "at", id: DID, handle: "ada.bsky.social", displayName: "Ada <3", avatarUrl: "https://cdn.bsky.app/a.jpg", summary: "1 < 2" } },
+      { ok: true, profile: { protocol: "ap", id: ADA, handle: "@ada@masto.example", displayName: "Ada", avatarUrl: "https://masto.example/a.png", summary: "Maths" } },
+      { ok: false, id: DID2, reason: "gone" },
+      { ok: false, id: "https://masto.example/users/gone", reason: "gone" },
+    ]);
+    expect(appView).toHaveBeenCalledTimes(1);
+    expect(appView.mock.calls[0]![1]).toEqual({ actors: [DID, DID2] });
+  });
+
+  it("keeps what it read, but not a failure, and asks the AppView 25 at a time", async () => {
+    const cache = memoryCache();
+    const failing = new Set([ADA]);
+    const ap = apReader({ [ADA]: { id: ADA, type: "Person", preferredUsername: "ada" } }, failing);
+    const dids = Array.from({ length: 30 }, (_, i) => `did:plc:${String(i).padStart(2, "0")}cdefghijklmnopqrstuv`);
+    const appView = vi.fn(async (_m: string, params: Record<string, string | string[]>) => ({
+      profiles: (params["actors"] as string[]).map((did) => ({ did, handle: "x.bsky.social" })),
+    }));
+    const profiles = new AccountProfiles({ ap, appView, cache });
+    const first = await profiles.read([ADA, ...dids]);
+    expect(first[0]).toEqual({ ok: false, id: ADA, reason: "unreadable" });
+    expect(appView).toHaveBeenCalledTimes(2);
+    failing.clear();
+    const second = await profiles.read([ADA, ...dids]);
+    expect(second[0]).toMatchObject({ ok: true, profile: { handle: "@ada@masto.example" } });
+    // The Bluesky accounts came from what was kept.
+    expect(appView).toHaveBeenCalledTimes(2);
+    expect(ap.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses a document that is not the actor asked for, or not an actor", async () => {
+    const OTHER = "https://masto.example/users/bob";
+    const ap: ApReader = {
+      fetch: vi.fn(async ({ url }: { url: string }) =>
+        url === OTHER
+          ? { ok: true as const, body: { id: "https://evil.example/users/bob", type: "Person" }, finalUrl: OTHER }
+          : { ok: true as const, body: { id: url, type: "Note" }, finalUrl: url }),
+    };
+    const profiles = new AccountProfiles({ ap, appView: vi.fn(), cache: memoryCache() });
+    expect(await profiles.read([OTHER, ADA])).toEqual([
+      { ok: false, id: OTHER, reason: "unreadable" },
+      { ok: false, id: ADA, reason: "unreadable" },
+    ]);
+  });
+
+  it("answers every Bluesky account as unreadable when the AppView is down", async () => {
+    const appView = vi.fn(async () => { throw new Error("down"); });
+    const profiles = new AccountProfiles({ ap: apReader({}), appView, cache: memoryCache() });
+    expect(await profiles.read([DID])).toEqual([{ ok: false, id: DID, reason: "unreadable" }]);
+  });
+
+  it("is served at /internal/discovery/profiles with the sidecar token", async () => {
+    const app = Fastify();
+    const read = vi.fn(async (ids: string[]) => ids.map((id) => ({ ok: false, id, reason: "gone" })));
+    registerDiscoveryRoutes(app, { sidecarToken: "secret", suggestions: { suggest: vi.fn(), consent: {}, profiles: { read } } as any });
+    const post = (headers: Record<string, string>, payload: unknown) =>
+      app.inject({ method: "POST", url: "/internal/discovery/profiles", headers, payload: payload as any });
+    const auth = { authorization: "Bearer secret" };
+    expect((await post({}, { accounts: [DID] })).statusCode).toBe(401);
+    expect((await post(auth, { accounts: [] })).statusCode).toBe(400);
+    expect((await post(auth, { accounts: ["ftp://x"] })).statusCode).toBe(400);
+    expect((await post(auth, { accounts: Array.from({ length: 51 }, () => DID) })).statusCode).toBe(400);
+    const ok = await post(auth, { accounts: [DID, ADA] });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toEqual({ profiles: [{ ok: false, id: DID, reason: "gone" }, { ok: false, id: ADA, reason: "gone" }] });
+    await app.close();
+  });
+});
