@@ -422,6 +422,9 @@ export class RemoteStarterPackReader {
     let verdict: 'ok' | 'no';
     try {
       const fetched = await this.apGet(authorizationUri);
+      // Refused by a block or subject rule here: left out now, but not remembered as missing consent, so lifting the
+      // block brings the member back with the next read of the pack.
+      if (fetched.state === 'refused') return 'no';
       if (fetched.state !== 'found') {
         verdict = 'no';
       } else {

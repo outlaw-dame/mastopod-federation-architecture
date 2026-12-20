@@ -261,3 +261,25 @@ describe('following pages and applying blocks made after a read', () => {
     expect(await reader.read(PACK_URI)).toEqual({ state: 'refused', reason: 'this server is blocked here' });
   });
 });
+
+describe('a member whose consent cannot be read because of a block here', () => {
+  it('is left out without being remembered as having no consent', async () => {
+    const items = [{ type: 'FeaturedItem', featuredObject: BOB, featureAuthorization: 'https://other.example/auth/1' }];
+    let blocked = true;
+    const documents: Record<string, unknown> = {
+      [COLLECTION]: collection(items),
+      'https://other.example/auth/1': authorization('https://other.example/auth/1', BOB),
+    };
+    const cache = new MemoryCache();
+    const apFetch = vi.fn(async ({ url }: { url: string }) => {
+      if (blocked && url.startsWith('https://other.example/')) return { ok: false as const, status: 403, reason: 'domain-blocked' as const };
+      return { ok: true as const, status: 200 as const, contentType: 'application/activity+json', body: documents[url], finalUrl: url, cached: false };
+    });
+    const reader = new RemoteStarterPackReader({ cache, apFetch } as never);
+    expect(await reader.read(COLLECTION)).toMatchObject({ state: 'found', pack: { members: [] } });
+    expect([...cache.map.keys()].filter((key) => key.includes(':auth:'))).toHaveLength(0);
+    blocked = false;
+    for (const key of [...cache.map.keys()]) cache.map.delete(key); // the pack itself expires
+    expect(await reader.read(COLLECTION)).toMatchObject({ state: 'found', pack: { members: [{ id: BOB }] } });
+  });
+});
