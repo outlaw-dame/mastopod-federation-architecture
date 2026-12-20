@@ -32,6 +32,7 @@
  * listRecord below).
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { IdentityBinding } from '../../core-domain/identity/IdentityBinding.js';
@@ -84,6 +85,9 @@ export interface StarterPackRemoveRequest {
 }
 
 export type StarterPackSyncRequest = StarterPackPublishRequest | StarterPackRemoveRequest;
+
+/** What names a pack: its URI and its curator. */
+type PackRef = Pick<StarterPackPublishRequest, 'curatorWebId' | 'packUri'>;
 
 export interface StarterPackSyncResult {
   state: 'published' | 'removed' | 'skipped';
@@ -278,8 +282,12 @@ export interface StarterPackAtSyncDeps {
 const RELEASE_LOCK_SCRIPT = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
 const RENEW_LOCK_SCRIPT = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end";
 
-/** This sync's hold on a pack's lock: renewed while it runs, and checked before every write. */
+/**
+ * One sync request's hold on a pack's lock: renewed while it runs, and checked before every write. It travels with
+ * the request (AsyncLocalStorage), so a request that lost its lock never checks or renews another request's.
+ */
 interface PackLease {
+  packKey: string;
   key: string;
   token: string;
   lost: boolean;
@@ -290,7 +298,7 @@ export class StarterPackAtSync {
   private readonly lockTtlMs: number;
   private readonly memberConcurrency: number;
   private readonly leftOutRecheckMs: number;
-  private readonly leases = new Map<string, PackLease>();
+  private readonly currentLease = new AsyncLocalStorage<PackLease>();
 
   public constructor(private readonly deps: StarterPackAtSyncDeps) {
     this.now = deps.now ?? (() => new Date());
@@ -310,8 +318,7 @@ export class StarterPackAtSync {
     const token = randomUUID();
     const locked = await this.deps.redis.set(lockKey, token, 'PX', this.lockTtlMs, 'NX');
     if (locked !== 'OK') throw new StarterPackSyncBusyError();
-    const lease: PackLease = { key: lockKey, token, lost: false };
-    this.leases.set(packKey, lease);
+    const lease: PackLease = { packKey, key: lockKey, token, lost: false };
     // Keep the lock while a slow commit runs; once it is lost, no further write is made (ensureLease).
     const renewal = setInterval(() => {
       void this.renewLease(lease).catch(() => undefined);
@@ -322,12 +329,11 @@ export class StarterPackAtSync {
       if (state && state.curatorWebId !== request.curatorWebId) {
         throw new StarterPackInputError('this starter pack is synced for another curator');
       }
-      return request.deleted
-        ? await this.remove(packKey, state)
-        : await this.publish(packKey, state, request);
+      return await this.currentLease.run(lease, () => (request.deleted
+        ? this.remove(packKey, state, request)
+        : this.publish(packKey, state, request)));
     } finally {
       clearInterval(renewal);
-      this.leases.delete(packKey);
       if (!lease.lost) await this.deps.redis.eval(RELEASE_LOCK_SCRIPT, 1, lockKey, token).catch((error: unknown) => {
         this.deps.logger?.warn('Starter pack sync lock could not be released (it expires on its own)', {
           error: error instanceof Error ? error.message : String(error),
@@ -338,8 +344,8 @@ export class StarterPackAtSync {
 
   // ---- remove -------------------------------------------------------------
 
-  private async remove(packKey: string, stored: PackState | null): Promise<StarterPackSyncResult> {
-    if (!stored) return { state: 'removed' };
+  private async remove(packKey: string, stored: PackState | null, request: PackRef): Promise<StarterPackSyncResult> {
+    if (!stored) return this.removeWithoutState(packKey, request);
     const state = await this.settlePending(packKey, stored);
     const target = await this.managedTarget(state.did);
     // A curator suspended or deactivated for now: their records stay, and so does the state that finds them, so a
@@ -351,12 +357,36 @@ export class StarterPackAtSync {
     return { state: 'removed' };
   }
 
+  /**
+   * A removal with no state (it was lost, or the pack was never published): the pack's records, if any, are at their
+   * own key in the curator's repo (packRkeyFor), so look there before answering that it is gone.
+   */
+  private async removeWithoutState(packKey: string, request: PackRef): Promise<StarterPackSyncResult> {
+    const curator = await this.bindingForActor(request.curatorWebId);
+    if (!curator || !isManagedHere(curator) || !curator.atprotoDid) return { state: 'removed' };
+    let adopted: { state: PackState; strays: PlannedOp[] } | null;
+    try {
+      adopted = await this.adopt(request, curator.atprotoDid);
+    } catch (error) {
+      if (isRepoNotFound(error)) return { state: 'removed' };
+      throw error;
+    }
+    if (!adopted) return { state: 'removed' };
+    // Records found but the account cannot take writes now: nothing is acknowledged, the Pod tries again (503).
+    if (curator.status !== 'active') throw new StarterPackRepoUnwritableError();
+    await this.removeRecords(packKey, adopted.state, curator, adopted.strays);
+    await this.ensureLease(packKey);
+    await this.deps.redis.del(stateKey(packKey));
+    return { state: 'removed' };
+  }
+
   /** Deletes the pack, its items and its list (in that order) from the repo the state names. */
-  private async removeRecords(packKey: string, state: PackState, target: IdentityBinding): Promise<void> {
+  private async removeRecords(packKey: string, state: PackState, target: IdentityBinding, extra: PlannedOp[] = []): Promise<void> {
     const ops: PlannedOp[] = [];
     if (state.packRkey) {
       ops.push({ action: 'delete', collection: STARTERPACK_COLLECTION, rkey: state.packRkey, canonicalRefId: packRef(state.packUri), effect: { kind: 'pack', rkey: null, hash: null } });
     }
+    ops.push(...extra);
     for (const [memberDid, rkey] of Object.entries(state.items)) {
       ops.push({ action: 'delete', collection: LISTITEM_COLLECTION, rkey, canonicalRefId: itemRef(state.packUri, memberDid), effect: { kind: 'item', memberDid, rkey: null } });
     }
@@ -380,7 +410,7 @@ export class StarterPackAtSync {
     if (!curator || !isManagedHere(curator)) {
       // The curator has no ATProto identity managed here (any more): take the pack out of the repo it was written
       // to, if that repo is still ours, and forget it.
-      if (state) await this.remove(packKey, state);
+      if (state) await this.remove(packKey, state, request);
       return { state: 'skipped', reason: 'no ATProto identity' };
     }
     if (curator.status !== 'active') {
@@ -560,7 +590,7 @@ export class StarterPackAtSync {
 
   // ---- adopt (lost state) -------------------------------------------------
 
-  private async adopt(request: StarterPackPublishRequest, did: string): Promise<{ state: PackState; strays: PlannedOp[] } | null> {
+  private async adopt(request: PackRef, did: string): Promise<{ state: PackState; strays: PlannedOp[] } | null> {
     const podRepo = this.deps.podRepo;
     if (!podRepo) return null;
 
@@ -739,8 +769,8 @@ export class StarterPackAtSync {
    * never commits or overwrites state after another sync has taken the pack over (503: the Pod tries again).
    */
   private async ensureLease(packKey: string): Promise<void> {
-    const lease = this.leases.get(packKey);
-    if (!lease) throw new Error('starter pack write outside a sync');
+    const lease = this.currentLease.getStore();
+    if (!lease || lease.packKey !== packKey) throw new Error('starter pack write outside its own sync');
     let held = false;
     try {
       held = await this.renewLease(lease);
@@ -826,7 +856,7 @@ export function truncateText(text: string, maxGraphemes: number, maxBytes: numbe
 // Helpers
 // ---------------------------------------------------------------------------
 
-function emptyState(request: StarterPackPublishRequest, did: string): PackState {
+function emptyState(request: PackRef, did: string): PackState {
   return {
     v: 1,
     curatorWebId: request.curatorWebId,

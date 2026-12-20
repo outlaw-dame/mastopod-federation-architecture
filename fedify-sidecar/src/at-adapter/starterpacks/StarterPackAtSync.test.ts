@@ -432,6 +432,75 @@ describe('starter pack ATProto sync (real repository)', () => {
     }
   });
 
+  it('removes a pack whose state was lost, finding its records at their own key', async () => {
+    await sync.sync(publish());
+    for (const key of redis.stateKeys()) redis.map.delete(key);
+    expect(await sync.sync({ curatorWebId: TEST_CANONICAL_ID, packUri: PACK_URI, deleted: true })).toEqual({ state: 'removed' });
+    expect(await records(STARTERPACK_COLLECTION)).toHaveLength(0);
+    expect(await records(LIST_COLLECTION)).toHaveLength(0);
+    expect(await records(LISTITEM_COLLECTION)).toHaveLength(0);
+    expect(redis.stateKeys()).toHaveLength(0);
+  });
+
+  it('answers removed for a pack that was never published, without writing', async () => {
+    commits.length = 0;
+    expect(await sync.sync({ curatorWebId: TEST_CANONICAL_ID, packUri: PACK_URI, deleted: true })).toEqual({ state: 'removed' });
+    expect(commits).toHaveLength(0);
+  });
+
+  it('keeps a lost-state pack whose curator is suspended, and does not answer removed', async () => {
+    await sync.sync(publish());
+    for (const key of redis.stateKeys()) redis.map.delete(key);
+    const binding = (await harness.identityRepo.getByAtprotoDid(TEST_DID))!;
+    await harness.identityRepo.update({ ...binding, status: 'suspended' } as typeof binding);
+    await expect(
+      sync.sync({ curatorWebId: TEST_CANONICAL_ID, packUri: PACK_URI, deleted: true }),
+    ).rejects.toBeInstanceOf(StarterPackRepoUnwritableError);
+    expect(await records(STARTERPACK_COLLECTION)).toHaveLength(1);
+  });
+
+  it('checks each request against its own hold on the lock, not a later request\'s', async () => {
+    const { createHash } = await import('node:crypto');
+    const lockKey = `at:starterpack:v1:lock:${createHash('sha256').update(PACK_URI).digest('hex')}`;
+    let calls = 0;
+    let firstToken = '';
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>((resolve) => { releaseSecond = resolve; });
+    let second: Promise<unknown> | null = null;
+    const shared: StarterPackAtSync = new StarterPackAtSync({
+      redis,
+      identityRepo: harness.identityRepo,
+      commitWriter: {
+        commit: async (ops: Parameters<AtRepoCommitService['commit']>[0], options: { idempotencyKey: string }) => {
+          calls += 1;
+          if (calls === 1) {
+            // The first request stalls past its lock; the lock lapses and a second request on this same instance
+            // takes the pack.
+            const result = await commitService.commit(ops, options);
+            firstToken = redis.map.get(lockKey)!;
+            redis.map.delete(lockKey);
+            second = shared.sync(publish({ name: 'Second' }));
+            await vi.waitFor(() => expect(redis.map.get(lockKey)).toBeTruthy());
+            return result;
+          }
+          await secondGate; // the second request is mid-sync when the first one resumes
+          return commitService.commit(ops, options);
+        },
+        recordExists: (did: string, collection: string, rkey: string) => commitService.recordExists(did, collection, rkey),
+      },
+      podRepo: harness.podRepo,
+      bridgedResolver: bridged,
+    });
+    const members = Array.from({ length: 150 }, (_, i) => memberDid(100 + i));
+    await expect(shared.sync(publish({ members }))).rejects.toThrow(/lost the starter pack lock/);
+    const secondToken = redis.map.get(lockKey);
+    expect(secondToken).toBeTruthy();
+    expect(secondToken).not.toBe(firstToken); // the second request still holds its own lock
+    releaseSecond();
+    await expect(second).resolves.toMatchObject({ state: 'published' });
+    expect(redis.map.has(lockKey)).toBe(false);
+  });
+
   it('answers busy while another sync of the same pack holds the lock', async () => {
     const { createHash } = await import('node:crypto');
     redis.map.set(`at:starterpack:v1:lock:${createHash('sha256').update(PACK_URI).digest('hex')}`, 'someone-else');
