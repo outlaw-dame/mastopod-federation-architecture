@@ -160,16 +160,25 @@ export async function translateDeleteActivity(
     return null;
   }
 
-  // Our own post is gone: its card images are no longer held (a no-op for
-  // posts whose cards were never kept here).
-  if (ctx.fetchLinkPreviews !== false) releaseCardImages(ctx, targetId);
-
-  const sourceAccountRef = await ctx.resolveActorRef({ activityPubActorUri: actorId });
   const objectRef = await ctx.resolveObjectRef({
     canonicalObjectId: targetId,
     activityPubObjectId: /^https?:\/\//.test(targetId) ? targetId : null,
     canonicalUrl: extractFirstUrl(object?.["url"]) ?? (/^https?:\/\//.test(targetId) ? targetId : null),
   });
+
+  // A Pod deletes one of its own starter packs with a Delete whose object is the bare pack URI. A pack is not a
+  // post: its ATProto form is written by the starter-pack sync (at-adapter/starterpacks), not by this bridge, so
+  // the Delete has nothing to project here. Both signals must hold, so a real post delete is never dropped: the
+  // object sits in the actor's own starter-packs container, and no post was ever projected for it (no AT alias).
+  if (!objectType && isOwnStarterPackUri(actorId, targetId) && !objectRef.atUri) {
+    return null;
+  }
+
+  // Our own post is gone: its card images are no longer held (a no-op for
+  // posts whose cards were never kept here).
+  if (ctx.fetchLinkPreviews !== false) releaseCardImages(ctx, targetId);
+
+  const sourceAccountRef = await ctx.resolveActorRef({ activityPubActorUri: actorId });
 
   const draft: Omit<CanonicalPostDeleteIntent, "canonicalIntentId"> = {
     kind: "PostDelete",
@@ -188,6 +197,27 @@ export async function translateDeleteActivity(
     ...draft,
     canonicalIntentId: buildCanonicalIntentId(draft),
   };
+}
+
+/**
+ * Whether `objectId` is a starter pack in the actor's own Pod container (`<actor>/data/starter-packs/<id>`), on the
+ * actor's own origin. ActivityPods keeps each account's starter packs there.
+ */
+export function isOwnStarterPackUri(actorId: string, objectId: string): boolean {
+  let actor: URL;
+  let object: URL;
+  try {
+    actor = new URL(actorId);
+    object = new URL(objectId);
+  } catch {
+    return false;
+  }
+  if (actor.protocol !== "https:" && actor.protocol !== "http:") return false;
+  if (object.origin !== actor.origin || object.search || object.hash) return false;
+  const container = `${actor.pathname.replace(/\/+$/, "")}/data/starter-packs/`;
+  if (!object.pathname.startsWith(container)) return false;
+  const rest = object.pathname.slice(container.length);
+  return rest.length > 0 && !rest.includes("/");
 }
 
 export function supportsProfileUpdateActivity(input: unknown): boolean {

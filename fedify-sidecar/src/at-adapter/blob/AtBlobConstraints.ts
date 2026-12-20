@@ -90,6 +90,8 @@ function constraintFor(collection: string, path: string): BlobConstraint | null 
   if (collection === 'app.bsky.actor.profile') {
     return path === 'avatar' || path === 'banner' ? AT_BLOB_LIMITS.profileImage : null;
   }
+  // A list's avatar (starter packs show it) has the profile image limits: PNG or JPEG, up to 1,000,000 bytes.
+  if (collection === 'app.bsky.graph.list') return path === 'avatar' ? AT_BLOB_LIMITS.profileImage : null;
   if (collection !== 'app.bsky.feed.post') return null;
   // recordWithMedia nests the media embed under embed.media.
   const embedPath = path.replace(/^embed\.media\./, 'embed.');

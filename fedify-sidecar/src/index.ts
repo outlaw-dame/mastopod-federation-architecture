@@ -80,6 +80,10 @@ import { logger } from "./utils/logger.js";
 import { createDiscovery } from "./discovery/createDiscovery.js";
 import { registerDiscoveryRoutes } from "./discovery/routes.js";
 import { registerServerDomainBlockRoute } from "./admin/moderation/server-domain-blocks.js";
+import { registerStarterPackAtSyncRoute } from "./at-adapter/starterpacks/routes.js";
+import { StarterPackAtSync } from "./at-adapter/starterpacks/StarterPackAtSync.js";
+import { StarterPackAvatarResolver } from "./at-adapter/starterpacks/StarterPackAvatarResolver.js";
+import { BridgedActorDidResolver } from "./at-adapter/starterpacks/BridgedActorDidResolver.js";
 import { DEFAULT_MAX_TAG_RELAYS, fediBuzzTagRelay, FollowedTags, FollowedTagSnapshot } from "./discovery/FollowedTags.js";
 import { ConversationRecheck } from "./federation/conversation-backfill/ConversationRecheck.js";
 import { ActivityPodsClient } from "./services/activitypods-client.js";
@@ -829,6 +833,8 @@ let spamEvaluator: SpamEvaluator | null = null;
 let moderationBridgeRedisClient: Redis | null = null;
 let moderationBridgeStore: ModerationBridgeStore | null = null;
 let identityRepo: RedisIdentityBindingRepository | null = null;
+/** Starter packs in their ATProto form; built with the ATProto repository services. */
+let starterPackAtSync: StarterPackAtSync | null = null;
 /** Set once the ATProto side is up; the feed's media linker reads them per request. */
 const feedAtMediaResolvers: {
   localBlobUrl?: (did: string, cid: string) => Promise<string | null>;
@@ -2660,6 +2666,18 @@ async function main() {
     // Server-wide domain blocks, read by the Pod provider (starter packs drop accounts on blocked domains).
     if (config.sidecarToken) {
       registerServerDomainBlockRoute(app, { sidecarToken: config.sidecarToken, getStore: () => mrfAdminStore, logger });
+      // Starter packs written to the curator's own ATProto repo (list, list items, starterpack), called by the Pod
+      // provider. ENABLE_STARTER_PACK_ATPROTO_SYNC=false answers every pack "skipped".
+      registerStarterPackAtSyncRoute(app, {
+        sidecarToken: config.sidecarToken,
+        enabled: process.env["ENABLE_STARTER_PACK_ATPROTO_SYNC"] !== "false",
+        atprotoEnabled: config.enableXrpcServer,
+        getSync: () => starterPackAtSync,
+        logger: {
+          warn: (message, meta) => logger.warn(meta || {}, message),
+          error: (message, meta) => logger.error(meta || {}, message),
+        },
+      });
     }
 
     // Domain reputation admin routes — registered independently of MRF admin so
@@ -3674,6 +3692,22 @@ async function main() {
           eventPublisherAdapter,
           repoReadiness,
         );
+        starterPackAtSync = new StarterPackAtSync({
+          redis: atRedis,
+          identityRepo,
+          commitWriter: repoCommitService,
+          podRepo,
+          bridgedResolver: new BridgedActorDidResolver({
+            redis: atRedis,
+            resolveHandleToDid: (handle) => observedAtIdentityResolver.resolveHandleToDid(handle),
+            resolveDocument: (did) => observedAtIdentityResolver.resolveDocument(did),
+          }),
+          blobLifecycle,
+          avatars: new StarterPackAvatarResolver(bridgeRasterImageClient, blobUploadService, {
+            warn: (message, meta) => logger.warn(meta || {}, message),
+          }),
+          logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
+        });
 
         const projectionWorker = new DefaultAtProjectionWorker(
           new DefaultAtProjectionPolicy(),
