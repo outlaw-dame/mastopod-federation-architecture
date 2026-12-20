@@ -69,7 +69,7 @@ export function fediBuzzTagRelay(tag: string, base = "https://relay.fedi.buzz"):
 }
 
 export class FollowedTags {
-  private cache: { at: number; tags: string[] } | null = null;
+  private cache: { at: number; limit: number; tags: string[] } | null = null;
 
   constructor(private readonly redis: FollowedTagsRedis, private readonly options: { cacheMs?: number; now?: () => number } = {}) {}
 
@@ -93,11 +93,12 @@ export class FollowedTags {
   /** Tags with at least one follower, most followed first. */
   async tags(limit = DEFAULT_MAX_TAG_RELAYS): Promise<string[]> {
     const now = (this.options.now ?? Date.now)();
-    if (this.cache && now - this.cache.at < (this.options.cacheMs ?? 30_000) && this.cache.tags.length <= limit) {
+    // A cached read serves only a limit no larger than the one it was read with; a bigger ask reads again.
+    if (this.cache && now - this.cache.at < (this.options.cacheMs ?? 30_000) && this.cache.limit >= limit) {
       return this.cache.tags.slice(0, limit);
     }
     const tags = await this.redis.zrevrangebyscore(COUNTS_KEY, "+inf", 1, "LIMIT", 0, limit);
-    this.cache = { at: now, tags };
+    this.cache = { at: now, limit, tags };
     return tags;
   }
 }
@@ -167,6 +168,38 @@ export function blocksMayHaveFollowedTag(blocks: Uint8Array | null | undefined, 
     // A word may run into the next CBOR field (a header byte can be a letter); try its prefixes too.
     for (let k = word.length - 1; k > 0; k--) if (tags.has(word.slice(0, k))) return true;
     i = j - 1;
+  }
+  return recordTagsMayMatch(blocks, end, tags);
+}
+
+// The CBOR text key "tags" (a post's record-level tags, written without "#").
+const TAGS_KEY = [0x64, 0x74, 0x61, 0x67, 0x73];
+
+/**
+ * Record-level tags carry no "#", so the scan above misses them. Where the bytes
+ * hold the key "tags" followed by a short array of text strings, each string is
+ * checked like a hashtag. The lexicon allows at most 8 tags; anything longer or
+ * not shaped like that is skipped (the exact check after verification decides).
+ */
+function recordTagsMayMatch(blocks: Uint8Array, end: number, tags: ReadonlySet<string>): boolean {
+  outer: for (let i = 0; i + TAGS_KEY.length < end; i++) {
+    for (let k = 0; k < TAGS_KEY.length; k++) if (blocks[i + k] !== TAGS_KEY[k]) continue outer;
+    let p = i + TAGS_KEY.length;
+    const header = blocks[p]!;
+    if (header < 0x81 || header > 0x88) continue;
+    p++;
+    for (let n = header - 0x80; n > 0 && p < end; n--) {
+      const t = blocks[p]!;
+      let len: number;
+      if (t >= 0x60 && t <= 0x77) { len = t - 0x60; p += 1; }
+      else if (t === 0x78 && p + 1 < end) { len = blocks[p + 1]!; p += 2; }
+      else if (t === 0x79 && p + 2 < end) { len = (blocks[p + 1]! << 8) | blocks[p + 2]!; p += 3; }
+      else break;
+      if (len > 640 || p + len > end) break;
+      const word = utf8.decode(blocks.subarray(p, p + len)).replace(/^#/u, "").normalize("NFKC").toLowerCase();
+      if (tags.has(word)) return true;
+      p += len;
+    }
   }
   return false;
 }

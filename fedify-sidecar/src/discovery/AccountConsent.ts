@@ -104,14 +104,31 @@ function plainText(value: unknown, max = SUMMARY_MAX): string | null {
 
 const cacheKey = (id: string) => `discovery:consent:v1:${createHash("sha256").update(id).digest("hex")}`;
 
-/** The items of a collection or its first page, as given inline (no further fetch). */
-function collectionItems(collection: unknown): unknown[] {
+/**
+ * The items of a collection or of its first page. A first page given by URL is
+ * read once, from the actor's own server. complete is false when a page could
+ * not be read, or the collection says it has items and none were found.
+ */
+async function readCollectionItems(
+  ap: ApReader,
+  actorId: string,
+  collection: unknown,
+): Promise<{ items: unknown[]; complete: boolean }> {
   const c = record(collection);
-  if (!c) return [];
+  if (!c) return { items: [], complete: true };
   const direct = asArray(c["orderedItems"] ?? c["items"]);
-  if (direct.length) return direct;
-  const first = record(c["first"]);
-  return first ? asArray(first["orderedItems"] ?? first["items"]) : [];
+  if (direct.length) return { items: direct, complete: true };
+  let first: Record<string, unknown> | null = record(c["first"]);
+  if (!first && typeof c["first"] === "string") {
+    const url = httpsUrl(c["first"]);
+    if (!url || !sameOrigin(url, actorId)) return { items: [], complete: false };
+    const fetched = await ap.fetch({ url });
+    if (!fetched.ok) return { items: [], complete: false };
+    first = record(fetched.body);
+  }
+  const items = first ? asArray(first["orderedItems"] ?? first["items"]) : [];
+  const total = Number(c["totalItems"]);
+  return { items, complete: items.length > 0 || !(Number.isFinite(total) && total > 0) };
 }
 
 export class AccountConsentChecker {
@@ -205,7 +222,9 @@ export class AccountConsentChecker {
       if (!fetched.ok) return fetched.status === 404 || fetched.status === 410 ? "clear" : "pins_unchecked";
       collection = fetched.body;
     }
-    for (const item of collectionItems(collection).slice(0, MAX_PINNED)) {
+    const { items, complete } = await readCollectionItems(this.deps.ap, actorId, collection);
+    if (!complete) return "pins_unchecked";
+    for (const item of items.slice(0, MAX_PINNED)) {
       let post: unknown = item;
       if (typeof item === "string") {
         const itemUrl = httpsUrl(item);
@@ -231,7 +250,8 @@ export class AccountConsentChecker {
       if (!fetched.ok) return [];
       collection = fetched.body;
     }
-    return extractHashtagsFromActivityPubTags(collectionItems(collection)).slice(0, MAX_FEATURED_TAGS);
+    const { items } = await readCollectionItems(this.deps.ap, actorId, collection);
+    return extractHashtagsFromActivityPubTags(items).slice(0, MAX_FEATURED_TAGS);
   }
 
   private async readAtProfile(did: string): Promise<ConsentAnswer> {

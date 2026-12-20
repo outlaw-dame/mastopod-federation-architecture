@@ -92,6 +92,20 @@ describe("account consent", () => {
     expect(await checker.checkActor(ACTOR)).toEqual({ ok: false, reason: "opt_out_tag" });
   });
 
+  it("reads a pinned list's linked first page, and refuses when it can't", async () => {
+    const pinned = {
+      [ACTOR]: actor(),
+      [`${ACTOR}/collections/featured`]: { type: "OrderedCollection", totalItems: 1, first: `${ACTOR}/collections/featured?page=1` },
+      [`${ACTOR}/collections/featured?page=1`]: { type: "OrderedCollectionPage", orderedItems: [{ type: "Note", content: "<p>Please don't</p>", tag: [{ type: "Hashtag", name: "#NoAI" }] }] },
+    };
+    expect(await new AccountConsentChecker({ ap: apReader(pinned), appView, cache: memoryCache() }).checkActor(ACTOR))
+      .toEqual({ ok: false, reason: "opt_out_tag" });
+    const unreadable: Record<string, unknown> = { ...pinned };
+    delete unreadable[`${ACTOR}/collections/featured?page=1`];
+    expect(await new AccountConsentChecker({ ap: apReader(unreadable), appView, cache: memoryCache() }).checkActor(ACTOR))
+      .toEqual({ ok: false, reason: "pins_unchecked" });
+  });
+
   it("refuses a pinned list on another server", async () => {
     const ap = apReader({ [ACTOR]: actor({ featured: "https://elsewhere.example/featured" }) });
     const checker = new AccountConsentChecker({ ap, appView, cache: memoryCache() });

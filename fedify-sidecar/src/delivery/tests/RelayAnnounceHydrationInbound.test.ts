@@ -99,6 +99,7 @@ function setup(opts: {
   blockedDomains?: string[];
   hydrator?: InboundWorkerConfig["relayAnnounceHydrator"] | null;
   relayActorUris?: string[];
+  dynamicRelayActorUris?: Set<string>;
   spamEvaluator?: InboundWorkerConfig["spamEvaluator"];
   authorIndexable?: boolean;
   authorSummary?: string;
@@ -141,6 +142,7 @@ function setup(opts: {
     ...(hydrator ? { relayAnnounceHydrator: hydrator } : {}),
     // The relay inbox only hydrates Announces from relays we subscribed to.
     relayActorUris: new Set(opts.relayActorUris ?? [RELAY, "https://relay-two.example/actor"]),
+    ...(opts.dynamicRelayActorUris ? { dynamicRelayActorUris: opts.dynamicRelayActorUris } : {}),
     ...(opts.spamEvaluator ? { spamEvaluator: opts.spamEvaluator } : {}),
   });
   return { worker, queue, redpanda, bridge, fetch };
@@ -284,6 +286,19 @@ describe("Inbound worker — relay Announce hydration", () => {
 
     expect(redpanda.publishToStream2).toHaveBeenCalledTimes(1);
     expect(redpanda.publishToStream2.mock.calls[0]![0].meta.relayHydration).toBeDefined();
+  });
+
+  it("hydrates a relay followed at run time (a hashtag relay), and stops once it is dropped", async () => {
+    const followedNow = new Set<string>();
+    const { worker, fetch, redpanda } = setup({ relayActorUris: ["https://other-relay.example/actor"], dynamicRelayActorUris: followedNow });
+
+    await worker.run(envelope(relayAnnounce()));
+    expect(fetch).not.toHaveBeenCalled();
+
+    followedNow.add(RELAY);
+    await worker.run(envelope(relayAnnounce()));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(redpanda.publishToStream2).toHaveBeenCalled();
   });
 
   it("does not fetch for an Announce at the relay inbox from a server we did not subscribe to", async () => {

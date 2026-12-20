@@ -69,6 +69,14 @@ describe('followed hashtags on the ATProto relays', () => {
     expect(blocksMayHaveFollowedTag(blocksFor(post('#AI')), new Set())).toBe(false);
     expect(recordHasFollowedTag(post('x', ['ArtificialIntelligence']), new Set(['artificialintelligence']))).toBe(true);
   });
+
+  it('lets through record-level tags, which carry no #', async () => {
+    const tagged = { $type: 'app.bsky.feed.post', text: 'no hash here', tags: ['Space', 'AI'], createdAt: '2026-12-19T00:00:00Z' };
+    expect(blocksMayHaveFollowedTag(blocksFor(tagged), new Set(['ai']))).toBe(true);
+    expect(recordHasFollowedTag(tagged, new Set(['ai']))).toBe(true);
+    expect(blocksMayHaveFollowedTag(blocksFor(tagged), new Set(['cats']))).toBe(false);
+    expect((await policyWith(['ai']).classifyFrame(commit(tagged))).relevant).toBe(true);
+  });
 });
 
 

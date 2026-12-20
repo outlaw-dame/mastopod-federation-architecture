@@ -23,4 +23,14 @@ describe('followed tags', () => {
     expect(await tags.tags(10)).toEqual(['ai']);
     expect(redis.zrevrangebyscore).toHaveBeenCalledWith('followed-tags:v1:counts', '+inf', 1, 'LIMIT', 0, 10);
   });
+
+  it('reads again when a larger list is asked for than the cached one', async () => {
+    const all = Array.from({ length: 1000 }, (_, i) => `tag${i}`);
+    const redis = { eval: vi.fn(), zrevrangebyscore: vi.fn(async (...args: (string | number)[]) => all.slice(0, Number(args[5]))) };
+    const tags = new FollowedTags(redis, { now: () => 1000 });
+    expect(await tags.tags(500)).toHaveLength(500);
+    expect(await tags.tags(2000)).toHaveLength(1000);
+    expect(await tags.tags(100)).toHaveLength(100);
+    expect(redis.zrevrangebyscore).toHaveBeenCalledTimes(2);
+  });
 });

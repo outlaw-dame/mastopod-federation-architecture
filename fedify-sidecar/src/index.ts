@@ -841,6 +841,8 @@ let canonicalAtprotoReportForwarder: CanonicalAtprotoReportForwarder | null = nu
 let apRelaySubscriptionService: ApRelaySubscriptionService | null = null;
 /** Every hashtag someone follows; drives the fedi.buzz tag relays and ATProto tag matching. */
 let followedTags: FollowedTags | null = null;
+/** The tag relays followed now; the inbound worker hydrates their Announces. */
+const dynamicRelayActorUris = new Set<string>();
 let conversationRecheck: ConversationRecheck | null = null;
 let atJetstreamService: AtJetstreamService | null = null;
 // Stops Jetstream and verified Sync intake synchronously when the fleet-mode
@@ -1679,7 +1681,19 @@ async function main() {
         queue!,
         {
           relayActorUrls: config.apRelayActorUrls,
-          ...(tagRelaysOn ? { dynamicRelayActorUrls: async () => (await tagRelaysFrom.tags(tagRelayMax)).map((tag) => fediBuzzTagRelay(tag, tagRelayBase)) } : {}),
+          ...(tagRelaysOn ? {
+            dynamicRelayActorUrls: async () => {
+              const urls = (await tagRelaysFrom.tags(tagRelayMax)).map((tag) => fediBuzzTagRelay(tag, tagRelayBase));
+              // Swapped only after a good read: on an error the service keeps its last list, and so does this.
+              const next = new Set<string>();
+              for (const url of urls) {
+                try { next.add(new URL(url).href); } catch { /* not a URL; never followed */ }
+              }
+              for (const url of dynamicRelayActorUris) if (!next.has(url)) dynamicRelayActorUris.delete(url);
+              for (const url of next) dynamicRelayActorUris.add(url);
+              return urls;
+            },
+          } : {}),
           litePubRelayActorUrls: parseLitePubRelayActorUrls(process.env["AP_RELAY_ACTOR_URLS"]),
           localActorUri: relayLocalActorUri,
           domain: config.domain,
@@ -1943,6 +1957,7 @@ async function main() {
         keyFetchInstanceActorUri: inboundKeyFetchInstanceActorUri,
         ...(relayAnnounceHydrator ? { relayAnnounceHydrator } : {}),
         ...(relayActorUris.size > 0 ? { relayActorUris } : {}),
+        dynamicRelayActorUris,
         fedifyRuntimeIntegrationEnabled: config.enableFedifyRuntimeIntegration,
         ...(fedifyAdapter ? { adapter: fedifyAdapter } : {}),
         ...(sidecarActorPaths.size > 0 ? { sidecarActorPaths } : {}),

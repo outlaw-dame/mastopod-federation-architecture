@@ -235,6 +235,12 @@ export interface InboundWorkerConfig {
    */
   relayActorUris?: ReadonlySet<string>;
   /**
+   * Relay actors followed now and changing at run time (the fedi.buzz tag relay
+   * for each followed hashtag). Read on every Announce, so a newly followed tag's
+   * relay is hydrated like a configured one.
+   */
+  dynamicRelayActorUris?: ReadonlySet<string>;
+  /**
    * Durable Redis-based idempotency guard.
    * When present, each inbound activity ID is claimed atomically in Redis
    * (SETNX + TTL) so duplicates are suppressed globally across restarts.
@@ -2329,14 +2335,16 @@ export class InboundWorker {
   }
 
   private isSubscribedRelayActor(actorUri: string): boolean {
-    const relays = this.config.relayActorUris;
-    if (!relays || relays.size === 0) return false;
-    if (relays.has(actorUri)) return true;
-    try {
-      return relays.has(new URL(actorUri).href);
-    } catch {
-      return false;
+    for (const relays of [this.config.relayActorUris, this.config.dynamicRelayActorUris]) {
+      if (!relays || relays.size === 0) continue;
+      if (relays.has(actorUri)) return true;
+      try {
+        if (relays.has(new URL(actorUri).href)) return true;
+      } catch {
+        return false;
+      }
     }
+    return false;
   }
 
   /**
