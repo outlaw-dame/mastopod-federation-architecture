@@ -20,11 +20,13 @@
  * the members' item keys and a hash of the last synced content, so a re-sync of an unchanged pack is one Redis read
  * and no commit. Before each commit the planned writes are saved with the state (`pending`); a sync that finds a
  * pending commit replays it with the same idempotency key first, so a commit whose answer was lost is never made
- * twice. A per-pack Redis lock keeps two syncs of one pack from interleaving.
+ * twice. A per-pack Redis lock keeps two syncs of one pack from interleaving; it is renewed while a sync runs, and a
+ * sync that loses it stops before its next write.
  *
- * The state is the only map from the pack to its records. If it is lost, a publish first looks for the pack's own
- * starterpack record in the repo (same createdAt, naming a list in the same repo) and adopts it and its list items,
- * so no second pack appears; the scan is bounded (see ADOPT_* below), and items past the bound may be listed twice.
+ * The starterpack record's key is derived from the pack's URI (packRkeyFor), so it belongs to that pack alone. If the
+ * state is lost, a publish reads the record at that key and, if it names a list in the same repo, adopts the list and
+ * its items, so no second pack appears; the item scan is bounded (see ADOPT_* below), and items past the bound may be
+ * listed twice.
  *
  * Not here yet: the list/pack avatar (a blob would be uploaded and set as `avatar` on the list record, see
  * listRecord below).
@@ -36,7 +38,7 @@ import type { IdentityBinding } from '../../core-domain/identity/IdentityBinding
 import type { IdentityBindingRepository } from '../../core-domain/identity/IdentityBindingRepository.js';
 import type { AtRepoBridgeMetadata, AtRepoOpV1, AtStarterPackCollection } from '../events/AtRepoEvents.js';
 import type { AtRepoCommitWriter } from '../repo/AtRepoCommitService.js';
-import { nextTid } from '../repo/AtRkeyService.js';
+import { nextTid, tidFromHash } from '../repo/AtRkeyService.js';
 import { isRepoDid, PodRepoError, type PodRepoClient } from '../repo/PodRepoClient.js';
 import type { BridgedActorDidResult } from './BridgedActorDidResolver.js';
 
@@ -55,7 +57,6 @@ const MAX_URI_CHARS = 2_048;
 
 const STATE_PREFIX = 'at:starterpack:v1:';
 const LOCK_PREFIX = 'at:starterpack:v1:lock:';
-const ADOPT_PACK_PAGES = 5;
 const ADOPT_ITEM_PAGES = 50;
 const PAGE_SIZE = 100;
 
@@ -101,7 +102,6 @@ export class StarterPackInputError extends Error {
   }
 }
 
-/** Another sync of the same pack holds its lock (503, retryable). */
 /** The curator's repository is managed here but cannot take writes right now (503; the state is kept). */
 export class StarterPackRepoUnwritableError extends Error {
   public constructor() {
@@ -110,9 +110,10 @@ export class StarterPackRepoUnwritableError extends Error {
   }
 }
 
+/** Another sync of the same pack holds its lock, or this sync lost it partway (503, retryable). */
 export class StarterPackSyncBusyError extends Error {
-  public constructor() {
-    super('Another sync of this starter pack is running');
+  public constructor(message = 'Another sync of this starter pack is running') {
+    super(message);
     this.name = 'StarterPackSyncBusyError';
   }
 }
@@ -261,7 +262,7 @@ export interface StarterPackAtSyncDeps {
   identityRepo: Pick<IdentityBindingRepository, 'getByWebId' | 'getByActivityPubActorUri' | 'getByAtprotoDid'>;
   commitWriter: Pick<AtRepoCommitWriter, 'commit' | 'recordExists'>;
   /** For adopting a pack's records when its state was lost; without it a lost state starts fresh. */
-  podRepo?: Pick<PodRepoClient, 'listRecords'>;
+  podRepo?: Pick<PodRepoClient, 'listRecords' | 'getRecord'>;
   /** Remote ActivityPub members' Bridgy Fed accounts; without it such members are left out. */
   bridgedResolver?: { resolve(actorUrl: string): Promise<BridgedActorDidResult> };
   now?: () => Date;
@@ -275,12 +276,21 @@ export interface StarterPackAtSyncDeps {
 }
 
 const RELEASE_LOCK_SCRIPT = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
+const RENEW_LOCK_SCRIPT = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end";
+
+/** This sync's hold on a pack's lock: renewed while it runs, and checked before every write. */
+interface PackLease {
+  key: string;
+  token: string;
+  lost: boolean;
+}
 
 export class StarterPackAtSync {
   private readonly now: () => Date;
   private readonly lockTtlMs: number;
   private readonly memberConcurrency: number;
   private readonly leftOutRecheckMs: number;
+  private readonly leases = new Map<string, PackLease>();
 
   public constructor(private readonly deps: StarterPackAtSyncDeps) {
     this.now = deps.now ?? (() => new Date());
@@ -300,6 +310,13 @@ export class StarterPackAtSync {
     const token = randomUUID();
     const locked = await this.deps.redis.set(lockKey, token, 'PX', this.lockTtlMs, 'NX');
     if (locked !== 'OK') throw new StarterPackSyncBusyError();
+    const lease: PackLease = { key: lockKey, token, lost: false };
+    this.leases.set(packKey, lease);
+    // Keep the lock while a slow commit runs; once it is lost, no further write is made (ensureLease).
+    const renewal = setInterval(() => {
+      void this.renewLease(lease).catch(() => undefined);
+    }, Math.max(1_000, Math.floor(this.lockTtlMs / 3)));
+    renewal.unref?.();
     try {
       const state = await this.readState(packKey);
       if (state && state.curatorWebId !== request.curatorWebId) {
@@ -309,7 +326,9 @@ export class StarterPackAtSync {
         ? await this.remove(packKey, state)
         : await this.publish(packKey, state, request);
     } finally {
-      await this.deps.redis.eval(RELEASE_LOCK_SCRIPT, 1, lockKey, token).catch((error: unknown) => {
+      clearInterval(renewal);
+      this.leases.delete(packKey);
+      if (!lease.lost) await this.deps.redis.eval(RELEASE_LOCK_SCRIPT, 1, lockKey, token).catch((error: unknown) => {
         this.deps.logger?.warn('Starter pack sync lock could not be released (it expires on its own)', {
           error: error instanceof Error ? error.message : String(error),
         });
@@ -327,6 +346,7 @@ export class StarterPackAtSync {
     // later attempt removes them (503: the Pod tries again).
     if (!target && (await this.inactiveHere(state.did))) throw new StarterPackRepoUnwritableError();
     if (target) await this.removeRecords(packKey, state, target);
+    await this.ensureLease(packKey);
     await this.deps.redis.del(stateKey(packKey));
     return { state: 'removed' };
   }
@@ -374,6 +394,7 @@ export class StarterPackAtSync {
       // The curator's DID changed (a migrated account): clear the old repo if it is still ours, then start over.
       const old = await this.managedTarget(state.did);
       if (old) await this.removeRecords(packKey, state, old);
+      await this.ensureLease(packKey);
       await this.deps.redis.del(stateKey(packKey));
       state = null;
     }
@@ -461,7 +482,7 @@ export class StarterPackAtSync {
       });
     }
 
-    const packRkey = state.packRkey ?? nextTid(this.now().getTime());
+    const packRkey = state.packRkey ?? packRkeyFor(request.packUri);
     const pack = starterPackRecord(request, listUri, createdAt);
     const packHash = sha256(JSON.stringify(pack));
     if (!state.packRkey || state.packHash !== packHash) {
@@ -543,25 +564,19 @@ export class StarterPackAtSync {
     const podRepo = this.deps.podRepo;
     if (!podRepo) return null;
 
-    let packRkey: string | null = null;
+    // The pack's record has a key of its own (packRkeyFor): it is this pack's, or there is none.
+    const packRkey = packRkeyFor(request.packUri);
     let listRkey: string | null = null;
-    let cursor: string | undefined;
-    for (let page = 0; page < ADOPT_PACK_PAGES && !packRkey; page += 1) {
-      const result = await podRepo.listRecords({ did, collection: STARTERPACK_COLLECTION, limit: PAGE_SIZE, ...(cursor ? { cursor } : {}) });
-      for (const record of result.records) {
-        const createdAt = typeof record.value['createdAt'] === 'string' ? Date.parse(record.value['createdAt']) : NaN;
-        const list = typeof record.value['list'] === 'string' ? parseOwnRecordUri(record.value['list'], did, LIST_COLLECTION) : null;
-        const own = parseOwnRecordUri(record.uri, did, STARTERPACK_COLLECTION);
-        if (own && list && createdAt === Date.parse(request.createdAt)) {
-          packRkey = own;
-          listRkey = list;
-          break;
-        }
-      }
-      if (!result.cursor || result.records.length === 0) break;
-      cursor = result.cursor;
+    try {
+      const record = await podRepo.getRecord(did, STARTERPACK_COLLECTION, packRkey);
+      const value = record.value && typeof record.value === 'object' ? (record.value as Record<string, unknown>) : {};
+      listRkey = typeof value['list'] === 'string' ? parseOwnRecordUri(value['list'], did, LIST_COLLECTION) : null;
+    } catch (error) {
+      if (error instanceof PodRepoError && error.status === 404) return null;
+      throw error;
     }
-    if (!packRkey || !listRkey) return null;
+    if (!listRkey) return null;
+    let cursor: string | undefined;
 
     const listUri = `at://${did}/${LIST_COLLECTION}/${listRkey}`;
     const items: Record<string, string> = {};
@@ -679,6 +694,7 @@ export class StarterPackAtSync {
   }
 
   private async commitOps(target: IdentityBinding, ops: PlannedOp[], idempotencyKey: string, packUri: string): Promise<void> {
+    await this.ensureLease(sha256(packUri));
     const did = target.atprotoDid!;
     const emittedAt = this.now().toISOString();
     // Origin metadata: the pack is the Pod's (it is federated over ActivityPub by the Pod itself), so nothing reading
@@ -708,6 +724,32 @@ export class StarterPackAtSync {
     await this.deps.commitWriter.commit(repoOps, { idempotencyKey });
   }
 
+  // ---- lease ---------------------------------------------------------------
+
+  /** Extend the lock if this sync still holds it; mark it lost if not. */
+  private async renewLease(lease: PackLease): Promise<boolean> {
+    if (lease.lost) return false;
+    const renewed = await this.deps.redis.eval(RENEW_LOCK_SCRIPT, 1, lease.key, lease.token, String(this.lockTtlMs));
+    if (Number(renewed) !== 1) lease.lost = true;
+    return !lease.lost;
+  }
+
+  /**
+   * Before any write: confirm this sync still holds the pack's lock (and extend it). A sync that lost it stops, so it
+   * never commits or overwrites state after another sync has taken the pack over (503: the Pod tries again).
+   */
+  private async ensureLease(packKey: string): Promise<void> {
+    const lease = this.leases.get(packKey);
+    if (!lease) throw new Error('starter pack write outside a sync');
+    let held = false;
+    try {
+      held = await this.renewLease(lease);
+    } catch {
+      lease.lost = true; // cannot tell: treat as lost rather than risk a write another sync does not expect
+    }
+    if (!held) throw new StarterPackSyncBusyError('This sync lost the starter pack lock partway; it stopped writing');
+  }
+
   // ---- state io -----------------------------------------------------------
 
   private async readState(packKey: string): Promise<PackState | null> {
@@ -721,6 +763,7 @@ export class StarterPackAtSync {
   }
 
   private async writeState(packKey: string, state: PackState): Promise<void> {
+    await this.ensureLease(packKey);
     await this.deps.redis.set(stateKey(packKey), JSON.stringify(state));
   }
 }
@@ -869,6 +912,14 @@ function parseOwnRecordUri(uri: string, did: string, collection: string): string
  */
 function newIdempotencyKey(): string {
   return `starterpack:${randomUUID()}`;
+}
+
+/**
+ * The starter pack record's key: the same for the same pack, always. It is how a pack's records are found again when
+ * the state that names them was lost, and two packs can never share one (unlike a timestamp).
+ */
+export function packRkeyFor(packUri: string): string {
+  return tidFromHash(sha256(`starterpack:${packUri}`));
 }
 
 function stateKey(packKey: string): string {

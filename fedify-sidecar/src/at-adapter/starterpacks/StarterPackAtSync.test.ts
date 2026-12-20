@@ -55,8 +55,13 @@ class FakeRedis {
   async del(key: string): Promise<number> {
     return this.map.delete(key) ? 1 : 0;
   }
-  async eval(_script: string, _numKeys: number, key: string, token: string): Promise<number> {
+  public renewals = 0;
+  async eval(script: string, _numKeys: number, key: string, token: string): Promise<number> {
     if (this.map.get(key) !== token) return 0;
+    if (script.includes('pexpire')) {
+      this.renewals += 1;
+      return 1;
+    }
     this.map.delete(key);
     return 1;
   }
@@ -350,6 +355,81 @@ describe('starter pack ATProto sync (real repository)', () => {
     expect(await records(STARTERPACK_COLLECTION)).toHaveLength(1);
     expect(await records(LIST_COLLECTION)).toHaveLength(1);
     expect((await records(LISTITEM_COLLECTION)).map((item) => item.value['subject']).sort()).toEqual([memberDid(1), memberDid(3)].sort());
+  });
+
+  it('never adopts another pack made at the same moment', async () => {
+    const createdAt = '2026-12-20T12:00:00.000Z';
+    const otherUri = 'https://pods.test/users/alice/data/starter-packs/p2';
+    const first = await sync.sync(publish({ createdAt }));
+    for (const key of redis.stateKeys()) redis.map.delete(key);
+    // A second pack with the same createdAt, never synced before: it gets records of its own.
+    const other = await sync.sync(publish({ packUri: otherUri, createdAt, name: 'Other pack' }));
+    expect(other.starterPackUri).not.toBe(first.starterPackUri);
+    expect(other.listUri).not.toBe(first.listUri);
+    expect(await records(STARTERPACK_COLLECTION)).toHaveLength(2);
+    // And the first pack, its state lost, finds its own records again rather than the other's.
+    const again = await sync.sync(publish({ createdAt }));
+    expect(again.starterPackUri).toBe(first.starterPackUri);
+    expect(again.listUri).toBe(first.listUri);
+    expect(await records(STARTERPACK_COLLECTION)).toHaveLength(2);
+    expect(await records(LIST_COLLECTION)).toHaveLength(2);
+  });
+
+  it('stops writing once it has lost the pack lock partway', async () => {
+    const { createHash } = await import('node:crypto');
+    const lockKey = `at:starterpack:v1:lock:${createHash('sha256').update(PACK_URI).digest('hex')}`;
+    let commitCount = 0;
+    const stealing = new StarterPackAtSync({
+      redis,
+      identityRepo: harness.identityRepo,
+      commitWriter: {
+        commit: async (ops: Parameters<AtRepoCommitService['commit']>[0], options: { idempotencyKey: string }) => {
+          commitCount += 1;
+          const result = await commitService.commit(ops, options);
+          redis.map.set(lockKey, 'another-sync'); // the lock expired and another sync took it
+          return result;
+        },
+        recordExists: (did: string, collection: string, rkey: string) => commitService.recordExists(did, collection, rkey),
+      },
+      podRepo: harness.podRepo,
+      bridgedResolver: bridged,
+    });
+    const members = Array.from({ length: 150 }, (_, i) => memberDid(100 + i));
+    await expect(stealing.sync(publish({ members }))).rejects.toThrow(/lost the starter pack lock/);
+    expect(commitCount).toBe(1); // the second chunk was never written
+    expect(redis.map.get(lockKey)).toBe('another-sync'); // and the other sync's lock was left alone
+    expect(redis.state()?.pending).toBeTruthy(); // the first chunk stays pending, to be confirmed next time
+  });
+
+  it('keeps the lock alive while a slow sync runs', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const slow = new StarterPackAtSync({
+        redis,
+        identityRepo: harness.identityRepo,
+        commitWriter: {
+          commit: async (ops: Parameters<AtRepoCommitService['commit']>[0], options: { idempotencyKey: string }) => {
+            await gate;
+            return commitService.commit(ops, options);
+          },
+          recordExists: (did: string, collection: string, rkey: string) => commitService.recordExists(did, collection, rkey),
+        },
+        podRepo: harness.podRepo,
+        bridgedResolver: bridged,
+        lockTtlMs: 3_000,
+      });
+      const running = slow.sync(publish());
+      await vi.waitFor(() => expect(redis.renewals).toBeGreaterThan(0)); // the write check renews it
+      const before = redis.renewals;
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(redis.renewals).toBeGreaterThan(before); // and so does the timer while the commit waits
+      release();
+      await expect(running).resolves.toMatchObject({ state: 'published' });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('answers busy while another sync of the same pack holds the lock', async () => {

@@ -43,6 +43,16 @@ export function nextTid(nowMs: number = Date.now()): string {
 }
 
 /**
+ * A TID that always comes out the same for the same hash (hex, at least 16 digits): a record key tied to one thing
+ * (a starter pack, say), so the record can be found again from that thing alone. A valid TID (63 bits, high bit 0);
+ * its time part means nothing.
+ */
+export function tidFromHash(hex: string): string {
+  if (!/^[0-9a-f]{16}/i.test(hex)) throw new Error('tidFromHash needs at least 16 hex digits');
+  return encodeBase32(BigInt(`0x${hex.slice(0, 16)}`) & ((1n << 63n) - 1n));
+}
+
+/**
  * Encode BigInt as base32 (RFC 4648 alphabet)
  */
 function encodeBase32(value: bigint): string {
