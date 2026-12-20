@@ -79,6 +79,7 @@ import {
 import { logger } from "./utils/logger.js";
 import { createDiscovery } from "./discovery/createDiscovery.js";
 import { registerDiscoveryRoutes } from "./discovery/routes.js";
+import { registerServerDomainBlockRoute } from "./admin/moderation/server-domain-blocks.js";
 import { DEFAULT_MAX_TAG_RELAYS, fediBuzzTagRelay, FollowedTags, FollowedTagSnapshot } from "./discovery/FollowedTags.js";
 import { ConversationRecheck } from "./federation/conversation-backfill/ConversationRecheck.js";
 import { ActivityPodsClient } from "./services/activitypods-client.js";
@@ -2654,6 +2655,11 @@ async function main() {
       });
       mrfAdminRedisClient = registration.redisClient;
       mrfAdminStore = registration.store;
+    }
+
+    // Server-wide domain blocks, read by the Pod provider (starter packs drop accounts on blocked domains).
+    if (config.sidecarToken) {
+      registerServerDomainBlockRoute(app, { sidecarToken: config.sidecarToken, getStore: () => mrfAdminStore, logger });
     }
 
     // Domain reputation admin routes — registered independently of MRF admin so

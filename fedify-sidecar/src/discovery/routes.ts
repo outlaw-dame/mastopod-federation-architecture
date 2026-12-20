@@ -52,6 +52,11 @@ async function inBatches<T, R>(items: T[], size: number, fn: (item: T) => Promis
   return out;
 }
 
+/** Whether the request carries the sidecar token as a Bearer credential (compared in constant time). */
+export function bearerAuthorized(req: FastifyRequest, token: string): boolean {
+  return authorized(req, token);
+}
+
 function authorized(req: FastifyRequest, token: string): boolean {
   if (!token) return false;
   const header = req.headers.authorization;
