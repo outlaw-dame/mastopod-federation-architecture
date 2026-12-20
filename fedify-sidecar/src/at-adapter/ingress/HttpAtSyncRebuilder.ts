@@ -273,6 +273,60 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
     }
   }
 
+  /**
+   * One page of a collection, read from its author's own PDS (com.atproto.repo.listRecords). Not proven: listRecords
+   * has no proof, so callers use it for addresses (list items, say) and prove what they show where it matters. Same
+   * guards as fetchProvenRecord: blocked PDS hosts are never contacted, reads per host are limited. Returns a failure
+   * reason instead of throwing.
+   */
+  public async listOriginRecords(
+    did: string,
+    collection: string,
+    options: { cursor?: string; limit?: number } = {},
+  ): Promise<
+    | { status: "found"; records: Array<{ uri: string; cid: string; value: Record<string, unknown> }>; cursor?: string; pdsEndpoint: string }
+    | { status: "failed"; reason: string; pdsHost?: string }
+  > {
+    if (!isValidDid(did)) return { status: "failed", reason: "invalid DID" };
+    try {
+      const identity = await this.identityResolver.resolveDocument(did);
+      if (!identity.pdsEndpoint) return { status: "failed", reason: "no PDS endpoint" };
+      const pdsHost = new URL(identity.pdsEndpoint).hostname.toLowerCase();
+      if (this.isBlockedHost && (await this.isBlockedHost(pdsHost).catch(() => false))) {
+        return { status: "failed", reason: "PDS host blocked", pdsHost };
+      }
+      const originFailure = this.getOriginFailure(identity.pdsEndpoint);
+      if (originFailure) return { status: "failed", reason: originFailure.reason, pdsHost };
+      if (!this.takeRecordRead(pdsHost)) return { status: "failed", reason: "rate-limited", pdsHost };
+      const url = new URL("/xrpc/com.atproto.repo.listRecords", identity.pdsEndpoint);
+      url.searchParams.set("repo", did);
+      url.searchParams.set("collection", collection);
+      url.searchParams.set("limit", String(clampInteger(options.limit ?? 100, 1, 100)));
+      if (options.cursor) url.searchParams.set("cursor", options.cursor);
+      let page: Record<string, unknown>;
+      try {
+        page = await this.httpClient.requestJson(url.toString(), { maxBytes: 1_000_000 });
+      } catch (error) {
+        this.maybeCacheOriginFailure(identity.pdsEndpoint, error, "record listing failed");
+        throw error;
+      }
+      const records: Array<{ uri: string; cid: string; value: Record<string, unknown> }> = [];
+      for (const raw of Array.isArray(page["records"]) ? page["records"] : []) {
+        if (!raw || typeof raw !== "object") continue;
+        const entry = raw as Record<string, unknown>;
+        if (typeof entry["uri"] !== "string" || typeof entry["cid"] !== "string") continue;
+        if (!entry["value"] || typeof entry["value"] !== "object" || Array.isArray(entry["value"])) continue;
+        // Only this DID's own records of this collection count: a PDS cannot list another repo's records as these.
+        if (!entry["uri"].startsWith(`at://${did}/${collection}/`)) continue;
+        records.push({ uri: entry["uri"], cid: entry["cid"], value: entry["value"] as Record<string, unknown> });
+      }
+      const cursor = typeof page["cursor"] === "string" && page["cursor"].length <= 512 ? page["cursor"] : undefined;
+      return { status: "found", records, ...(cursor ? { cursor } : {}), pdsEndpoint: identity.pdsEndpoint };
+    } catch (error) {
+      return { status: "failed", reason: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
   /** Record reads per PDS host in the last minute (in-process). */
   private readonly recordReads = new Map<string, number[]>();
 
