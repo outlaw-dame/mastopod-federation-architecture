@@ -252,4 +252,39 @@ describe("discovery route", () => {
     expect(suggest).toHaveBeenCalledWith(["ai"], 50);
     await app.close();
   });
+
+  it("checks accounts for starter packs with the suggestions' consent check", async () => {
+    const app = Fastify();
+    const consent = {
+      checkActor: vi.fn(async (uri: string) => (uri.includes("yes") ? { ok: true, account: {} } : { ok: false, reason: "not_indexable" })),
+      checkDid: vi.fn(async (did: string) => {
+        if (did.endsWith("boom")) throw new Error("appview down");
+        return did.endsWith("hidden") ? { ok: false, reason: "hidden_from_logged_out" } : { ok: true, account: {} };
+      }),
+    };
+    registerDiscoveryRoutes(app, { sidecarToken: "secret", suggestions: { suggest: vi.fn(), consent } as any });
+    const post = (headers: Record<string, string>, payload: unknown) =>
+      app.inject({ method: "POST", url: "/internal/discovery/consent", headers, payload: payload as any });
+    const auth = { authorization: "Bearer secret" };
+    expect((await post({}, { accounts: [{ did: "did:plc:abc" }] })).statusCode).toBe(401);
+    expect((await post(auth, { accounts: [] })).statusCode).toBe(400);
+    expect((await post(auth, { accounts: [{ did: "did:key:abc" }] })).statusCode).toBe(400);
+    expect((await post(auth, { accounts: [{ actorUri: "ftp://x" }] })).statusCode).toBe(400);
+    expect((await post(auth, { accounts: [{ actorUri: "https://a/yes", did: "did:plc:abc" }] })).statusCode).toBe(400);
+    expect((await post(auth, { accounts: Array.from({ length: 51 }, () => ({ did: "did:plc:abc" })) })).statusCode).toBe(400);
+    const ok = await post(auth, {
+      accounts: [{ actorUri: "https://a.example/yes" }, { actorUri: "https://a.example/no" }, { did: "did:plc:hidden" }, { did: "did:plc:boom" }, { did: "did:plc:fine" }],
+    });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toEqual({
+      results: [
+        { actorUri: "https://a.example/yes", ok: true },
+        { actorUri: "https://a.example/no", ok: false, reason: "not_indexable" },
+        { did: "did:plc:hidden", ok: false, reason: "hidden_from_logged_out" },
+        { did: "did:plc:boom", ok: false, reason: "unreadable" },
+        { did: "did:plc:fine", ok: true },
+      ],
+    });
+    await app.close();
+  });
 });

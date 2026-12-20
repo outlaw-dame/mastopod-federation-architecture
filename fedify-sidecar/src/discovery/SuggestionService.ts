@@ -91,6 +91,11 @@ export class SuggestionService {
     logger?: { warn(message: string, meta?: Record<string, unknown>): void };
   }) {}
 
+  /** The consent check that suggestions use, for callers that check accounts one by one (starter packs). */
+  get consent(): AccountConsentChecker {
+    return this.deps.consent;
+  }
+
   async suggest(tags: string[], limit: number): Promise<Suggestion[]> {
     const wanted = normalizeTags(tags);
     const size = Math.max(1, Math.min(MAX_LIMIT, Math.floor(limit) || 20));

@@ -1,6 +1,16 @@
 /**
  * POST /internal/discovery/suggestions — follow suggestions for interest hashtags.
  *
+ * POST /internal/discovery/consent — whether accounts asked to be found, by the
+ * same check suggestions use (indexable on ActivityPub, not hidden from
+ * logged-out viewers on ATProto, no no-indexing tag in bio or pinned posts on
+ * either). The Pod provider asks before it lists an account in a starter pack.
+ *
+ *   { "accounts": [{ "actorUri": "https://…" }, { "did": "did:plc:…" }] }
+ *   → { "results": [{ "actorUri": "https://…", "ok": true }, { "did": "did:plc:…", "ok": false, "reason": "opt_out_tag" }] }
+ *
+ * "unreadable" means the account could not be checked just now, not that it said no.
+ *
  * Internal: the caller sends the sidecar token. The body is the interests'
  * hashtags and a limit, nothing about who is asking.
  *
@@ -10,7 +20,37 @@
 import { timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { MAX_LIMIT, MAX_TAGS, type SuggestionService } from "./SuggestionService.js";
+import type { ConsentAnswer } from "./AccountConsent.js";
 import { followerIdFor, type FollowedTags, MAX_TAGS_PER_FOLLOWER } from "./FollowedTags.js";
+
+export const MAX_CONSENT_ACCOUNTS = 50;
+const CONSENT_CONCURRENCY = 6;
+const HTTPS_ACTOR = /^https?:\/\/[^\s#?]{1,2040}$/u;
+const DID = /^did:(plc|web):[a-zA-Z0-9._:%-]{1,2000}$/u;
+
+type ConsentRequest = { actorUri: string } | { did: string };
+
+function consentRequests(value: unknown): ConsentRequest[] | null {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_CONSENT_ACCOUNTS) return null;
+  const out: ConsentRequest[] = [];
+  for (const item of value) {
+    const entry = item && typeof item === "object" ? (item as Record<string, unknown>) : null;
+    const actorUri = entry?.["actorUri"];
+    const did = entry?.["did"];
+    if (typeof actorUri === "string" && did === undefined && HTTPS_ACTOR.test(actorUri)) out.push({ actorUri });
+    else if (typeof did === "string" && actorUri === undefined && DID.test(did)) out.push({ did });
+    else return null;
+  }
+  return out;
+}
+
+async function inBatches<T, R>(items: T[], size: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = [];
+  for (let start = 0; start < items.length; start += size) {
+    out.push(...(await Promise.all(items.slice(start, start + size).map(fn))));
+  }
+  return out;
+}
 
 function authorized(req: FastifyRequest, token: string): boolean {
   if (!token) return false;
@@ -60,6 +100,30 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
 
   if (!deps.suggestions) return;
   const suggestions = deps.suggestions;
+  app.post("/internal/discovery/consent", { bodyLimit: 128 * 1024 }, async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
+    const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
+    const accounts = consentRequests(body["accounts"]);
+    if (!accounts) {
+      return reply.code(400).send({
+        error: "invalid_request",
+        message: `accounts must be 1 to ${MAX_CONSENT_ACCOUNTS} entries, each { actorUri } (http or https) or { did } (did:plc or did:web)`,
+      });
+    }
+    const consent = suggestions.consent;
+    const results = await inBatches(accounts, CONSENT_CONCURRENCY, async (account) => {
+      let answer: ConsentAnswer;
+      try {
+        answer = "did" in account ? await consent.checkDid(account.did) : await consent.checkActor(account.actorUri);
+      } catch {
+        answer = { ok: false, reason: "unreadable" };
+      }
+      return answer.ok ? { ...account, ok: true } : { ...account, ok: false, reason: answer.reason };
+    });
+    return { results };
+  });
+
   app.post("/internal/discovery/suggestions", { bodyLimit: 32 * 1024 }, async (req, reply) => {
     reply.header("cache-control", "no-store");
     if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
