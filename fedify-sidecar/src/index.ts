@@ -80,7 +80,14 @@ import { logger } from "./utils/logger.js";
 import { createDiscovery } from "./discovery/createDiscovery.js";
 import { registerDiscoveryRoutes } from "./discovery/routes.js";
 import { registerServerDomainBlockRoute } from "./admin/moderation/server-domain-blocks.js";
+import { HttpAtSyncRebuilder } from "./at-adapter/ingress/HttpAtSyncRebuilder.js";
 import { registerStarterPackAtSyncRoute } from "./at-adapter/starterpacks/routes.js";
+import {
+  RemoteStarterPackReader,
+  type RemoteStarterPackReaderCache,
+  type RemoteStarterPackReaderDeps,
+} from "./starter-packs/RemoteStarterPackReader.js";
+import { registerRemoteStarterPackRoute } from "./starter-packs/routes.js";
 import { StarterPackAtSync } from "./at-adapter/starterpacks/StarterPackAtSync.js";
 import { StarterPackAvatarResolver } from "./at-adapter/starterpacks/StarterPackAvatarResolver.js";
 import { BridgedActorDidResolver } from "./at-adapter/starterpacks/BridgedActorDidResolver.js";
@@ -835,6 +842,10 @@ let moderationBridgeStore: ModerationBridgeStore | null = null;
 let identityRepo: RedisIdentityBindingRepository | null = null;
 /** Starter packs in their ATProto form; built with the ATProto repository services. */
 let starterPackAtSync: StarterPackAtSync | null = null;
+// Other people's starter packs, read from their origin: each part is set where its services are built.
+let remotePackCache: RemoteStarterPackReaderCache | null = null;
+let remotePackApFetch: RemoteStarterPackReaderDeps["apFetch"] | null = null;
+let remotePackAt: Pick<HttpAtSyncRebuilder, "fetchProvenRecord" | "listOriginRecords"> | null = null;
 /** Set once the ATProto side is up; the feed's media linker reads them per request. */
 const feedAtMediaResolvers: {
   localBlobUrl?: (did: string, cid: string) => Promise<string | null>;
@@ -2678,6 +2689,29 @@ async function main() {
           error: (message, meta) => logger.error(meta || {}, message),
         },
       });
+      // Other people's starter packs and collections, read from their origin (called by the Memory API).
+      registerRemoteStarterPackRoute(app, {
+        sidecarToken: config.sidecarToken,
+        getReader: () => {
+          const at = remotePackAt;
+          const apFetch = remotePackApFetch;
+          if (!remotePackCache || (!at && !apFetch)) return null;
+          return new RemoteStarterPackReader({
+            cache: remotePackCache,
+            ...(apFetch ? { apFetch } : {}),
+            ...(at ? {
+              fetchProvenRecord: (did: string, collection: string, rkey: string) => at.fetchProvenRecord(did, collection, rkey),
+              listOriginRecords: (did: string, collection: string, options: { cursor?: string; limit?: number }) =>
+                at.listOriginRecords(did, collection, options),
+            } : {}),
+            logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
+          });
+        },
+        logger: {
+          warn: (message, meta) => logger.warn(meta || {}, message),
+          error: (message, meta) => logger.error(meta || {}, message),
+        },
+      });
     }
 
     // Domain reputation admin routes — registered independently of MRF admin so
@@ -3129,6 +3163,7 @@ async function main() {
         .split(",")
         .map((value) => value.trim())
         .filter(Boolean);
+      remotePackApFetch = (request) => remoteFetchService.fetch(request);
       registerRemoteFetchRoute(app, {
         service: remoteFetchService,
         token: config.sidecarToken,
@@ -3437,6 +3472,14 @@ async function main() {
         });
         feedAtMediaResolvers.pdsEndpoint = async (did: string) =>
           (await observedAtIdentityResolver.resolveDocument(did).catch(() => null))?.pdsEndpoint ?? null;
+        // Reads for other people's starter packs, from each creator's own PDS (blocked PDS hosts never contacted).
+        remotePackAt = new HttpAtSyncRebuilder({
+          repoRegistry: new RedisAtprotoRepoRegistry(atRedis),
+          identityResolver: observedAtIdentityResolver,
+          timeoutMs: config.externalPdsTimeoutMs,
+          maxAttempts: config.externalPdsMaxAttempts,
+          isBlockedHost: (host) => queue ? queue.isDomainBlocked(host) : Promise.resolve(false),
+        });
         const atIdentityObservationService = new AtIdentityObservationService(
           observedAtIdentityStore,
           identityRepo,
@@ -3458,6 +3501,7 @@ async function main() {
         // Sync state of verified *remote* repositories (external ingress) only.
         // Hosted repositories keep no head here: it lives on their shard.
         const repoRegistry = new RedisAtprotoRepoRegistry(atRedis);
+        remotePackCache = atRedis as unknown as RemoteStarterPackReaderCache;
 
         // ---- Handle resolution ----
         const handleResolutionReader = new DefaultHandleResolutionReader(identityRepo);
