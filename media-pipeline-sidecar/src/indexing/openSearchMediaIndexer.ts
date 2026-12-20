@@ -4,6 +4,7 @@ import { CanonicalAsset } from '../contracts/CanonicalAsset';
 import { SafetySignal } from '../adapters/safetySignals';
 import { NonRetryableMediaPipelineError, RetryableMediaPipelineError, isLikelyTransientError } from '../utils/errorHandling';
 import { retryAsync } from '../utils/retry';
+import { openSearchRequestOptions } from './openSearchTransport';
 
 export interface MediaAssetIndexRequest {
   asset: CanonicalAsset;
@@ -62,9 +63,11 @@ async function ensureMediaAssetsTemplate(): Promise<void> {
   const url = config.opensearchUrl;
   if (templateReady.has(url)) return;
   try {
+    const transport = openSearchRequestOptions();
     const res = await fetch(`${url}/_index_template/media-assets`, {
       method: 'PUT',
-      headers: { 'content-type': 'application/json' },
+      headers: { ...transport.headers, 'content-type': 'application/json' },
+      ...(transport.dispatcher ? { dispatcher: transport.dispatcher } : {}),
       body: JSON.stringify(MEDIA_ASSETS_INDEX_TEMPLATE),
       signal: AbortSignal.timeout(config.requestTimeoutMs)
     });
@@ -117,11 +120,15 @@ export async function indexMediaAssets(items: MediaAssetIndexRequest[]): Promise
     ].join('\n'))
     .join('\n') + '\n';
 
+  // A bad endpoint, credential or CA setting is a configuration error: it is
+  // thrown here, before any request, and the assets stay queued for retry.
+  const transport = openSearchRequestOptions();
   await ensureMediaAssetsTemplate();
   await retryAsync(async () => {
     const res = await fetch(`${config.opensearchUrl}/_bulk`, {
       method: 'POST',
-      headers: { 'content-type': 'application/x-ndjson' },
+      headers: { ...transport.headers, 'content-type': 'application/x-ndjson' },
+      ...(transport.dispatcher ? { dispatcher: transport.dispatcher } : {}),
       body: payload,
       signal: AbortSignal.timeout(config.requestTimeoutMs)
     });

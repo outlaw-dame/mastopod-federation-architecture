@@ -170,6 +170,11 @@ function loadConfigFromEnv() {
     dlqPayloadPreviewBytes: parsePositiveInt(process.env.DLQ_PAYLOAD_PREVIEW_BYTES, 1024),
     opensearchBulkIndexBatchSize: parsePositiveInt(process.env.OPENSEARCH_BULK_INDEX_BATCH_SIZE, 25),
     opensearchUrl: process.env.OPENSEARCH_URL || 'http://localhost:9200',
+    // Basic credentials and a private CA for OpenSearch. Both go only over
+    // HTTPS, and TLS is always verified (the same rules as the sidecar).
+    opensearchUsername: process.env.OPENSEARCH_USERNAME?.trim() || '',
+    opensearchPassword: process.env.OPENSEARCH_PASSWORD || '',
+    opensearchCaPem: process.env.OPENSEARCH_CA_PEM?.trim() || '',
     /** How often assets that could not be indexed (search down) are indexed again. */
     mediaIndexRetryIntervalMs: parsePositiveInt(process.env.MEDIA_INDEX_RETRY_INTERVAL_MS, 30_000),
     mediaDataDir,
