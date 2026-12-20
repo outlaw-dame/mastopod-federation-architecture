@@ -311,10 +311,14 @@ export class RemoteStarterPackReader {
           break;
         }
         let body: Record<string, unknown> | null = null;
-        if (page && typeof page === 'object' && !Array.isArray(page)) {
-          body = page as Record<string, unknown>;
-        } else if (typeof page === 'string' && sameOrigin(page, id)) {
-          const fetched = await this.apGet(page);
+        // An embedded page carries its items; a page given only as a reference ({id, type}) is read from its address.
+        const embedded = page && typeof page === 'object' && !Array.isArray(page)
+          && ('orderedItems' in page || 'items' in page) ? page as Record<string, unknown> : null;
+        const address = embedded ? null : idOf(page);
+        if (embedded) {
+          body = embedded;
+        } else if (address && sameOrigin(address, id)) {
+          const fetched = await this.apGet(address);
           if (fetched.state !== 'found') {
             complete = false;
             break;

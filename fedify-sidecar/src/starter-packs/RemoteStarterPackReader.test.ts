@@ -283,3 +283,19 @@ describe('a member whose consent cannot be read because of a block here', () => 
     expect(await reader.read(COLLECTION)).toMatchObject({ state: 'found', pack: { members: [{ id: BOB }] } });
   });
 });
+
+describe('a page given only by reference', () => {
+  it('is read from its address', async () => {
+    const page1 = 'https://masto.example/collections/42?page=1';
+    const paged = { ...collection([]), totalItems: 1, orderedItems: undefined, first: { id: page1, type: 'OrderedCollectionPage' } };
+    const deps = apDeps({
+      [COLLECTION]: paged,
+      [page1]: { id: page1, type: 'OrderedCollectionPage', orderedItems: [{ type: 'FeaturedItem', featuredObject: BOB, featureAuthorization: 'https://other.example/auth/1' }] },
+      'https://other.example/auth/1': authorization('https://other.example/auth/1', BOB),
+    });
+    expect(await new RemoteStarterPackReader(deps as never).read(COLLECTION)).toMatchObject({
+      state: 'found',
+      pack: { members: [{ id: BOB }], complete: true },
+    });
+  });
+});
