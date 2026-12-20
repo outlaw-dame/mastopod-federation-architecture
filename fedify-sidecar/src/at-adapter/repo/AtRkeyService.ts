@@ -8,6 +8,8 @@
  * - Deletes: require prior alias lookup
  */
 
+import { randomInt } from 'node:crypto';
+
 /**
  * TID (Timestamp Identifier) - 13-character base32-encoded timestamp + random
  * Used for posts and other time-ordered records
@@ -23,6 +25,21 @@ export function generateTidFromTimestamp(publishedAt: string): string {
   
   // Convert to base32
   return encodeBase32(tidValue);
+}
+
+let lastTidMicros = 0;
+const TID_CLOCK_ID = BigInt(randomInt(0, 1024));
+
+/**
+ * A fresh TID for a new record (ATProto TID: 53-bit microseconds since the epoch, then a 10-bit clock id), strictly
+ * increasing within this process, so many records made in the same millisecond (a list's items, say) never share
+ * a key. generateTidFromTimestamp is for keys tied to a publication time and can repeat within one millisecond.
+ */
+export function nextTid(nowMs: number = Date.now()): string {
+  let micros = Math.floor(nowMs) * 1000;
+  if (micros <= lastTidMicros) micros = lastTidMicros + 1;
+  lastTidMicros = micros;
+  return encodeBase32((BigInt(micros) << 10n) | TID_CLOCK_ID);
 }
 
 /**

@@ -1,0 +1,871 @@
+/**
+ * A curator's starter pack, written in its ATProto form to the curator's own ATProto repository.
+ *
+ * The pack lives in the curator's Pod on the ActivityPods provider; the Pod calls this (PUT
+ * /internal/starter-packs/atproto) whenever the pack changes, and this keeps three Bluesky-compatible record kinds in
+ * the curator's repo in step with it:
+ *  - one `app.bsky.graph.list` (purpose `app.bsky.graph.defs#referencelist`) with the pack's name and description;
+ *  - one `app.bsky.graph.listitem` per member with an ATProto account (subject: the member's DID);
+ *  - one `app.bsky.graph.starterpack` naming that list and up to three feed generators.
+ * All three use TID record keys.
+ *
+ * Members arrive already consent- and block-checked by the Pod. A member is listed by DID: a DID as given, an account
+ * on this provider by its binding's DID, a remote ActivityPub actor only by the ATProto account Bridgy Fed keeps for
+ * it (BridgedActorDidResolver, verified both ways). A member with none of these is left out of the ATProto form
+ * (`leftOut`); a DID is never guessed.
+ *
+ * Writes go straight to the repository through AtRepoCommitService (one commit per ≤ 200 writes, the shard's limit),
+ * list first, then items, then the starterpack record, so the pack never names a list that does not exist; removal
+ * runs the other way round. Per-pack state is kept in Redis (`at:starterpack:v1:<sha256(packUri)>`): the record keys,
+ * the members' item keys and a hash of the last synced content, so a re-sync of an unchanged pack is one Redis read
+ * and no commit. Before each commit the planned writes are saved with the state (`pending`); a sync that finds a
+ * pending commit replays it with the same idempotency key first, so a commit whose answer was lost is never made
+ * twice. A per-pack Redis lock keeps two syncs of one pack from interleaving.
+ *
+ * The state is the only map from the pack to its records. If it is lost, a publish first looks for the pack's own
+ * starterpack record in the repo (same createdAt, naming a list in the same repo) and adopts it and its list items,
+ * so no second pack appears; the scan is bounded (see ADOPT_* below), and items past the bound may be listed twice.
+ *
+ * Not here yet: the list/pack avatar (a blob would be uploaded and set as `avatar` on the list record, see
+ * listRecord below).
+ */
+
+import { createHash, randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import type { IdentityBinding } from '../../core-domain/identity/IdentityBinding.js';
+import type { IdentityBindingRepository } from '../../core-domain/identity/IdentityBindingRepository.js';
+import type { AtRepoBridgeMetadata, AtRepoOpV1, AtStarterPackCollection } from '../events/AtRepoEvents.js';
+import type { AtRepoCommitWriter } from '../repo/AtRepoCommitService.js';
+import { nextTid } from '../repo/AtRkeyService.js';
+import { isRepoDid, PodRepoError, type PodRepoClient } from '../repo/PodRepoClient.js';
+import type { BridgedActorDidResult } from './BridgedActorDidResolver.js';
+
+export const LIST_COLLECTION = 'app.bsky.graph.list' as const;
+export const LISTITEM_COLLECTION = 'app.bsky.graph.listitem' as const;
+export const STARTERPACK_COLLECTION = 'app.bsky.graph.starterpack' as const;
+const REFERENCE_LIST_PURPOSE = 'app.bsky.graph.defs#referencelist';
+
+/** The shard takes at most 200 writes per applyWrites. */
+export const MAX_WRITES_PER_COMMIT = 200;
+export const MAX_MEMBERS = 150;
+export const MAX_FEEDS = 3;
+const MAX_NAME_INPUT_CHARS = 1_000;
+const MAX_DESCRIPTION_INPUT_CHARS = 10_000;
+const MAX_URI_CHARS = 2_048;
+
+const STATE_PREFIX = 'at:starterpack:v1:';
+const LOCK_PREFIX = 'at:starterpack:v1:lock:';
+const ADOPT_PACK_PAGES = 5;
+const ADOPT_ITEM_PAGES = 50;
+const PAGE_SIZE = 100;
+
+const FEED_URI_RE = /^at:\/\/(did:(?:plc:[a-z2-7]{24}|web:[A-Za-z0-9.%:-]{1,253}))\/app\.bsky\.feed\.generator\/([A-Za-z0-9._~:-]{1,512})$/;
+
+// ---------------------------------------------------------------------------
+// Request
+// ---------------------------------------------------------------------------
+
+export interface StarterPackPublishRequest {
+  curatorWebId: string;
+  packUri: string;
+  deleted: false;
+  name: string;
+  description?: string;
+  members: string[];
+  feeds: string[];
+  createdAt: string;
+}
+
+export interface StarterPackRemoveRequest {
+  curatorWebId: string;
+  packUri: string;
+  deleted: true;
+}
+
+export type StarterPackSyncRequest = StarterPackPublishRequest | StarterPackRemoveRequest;
+
+export interface StarterPackSyncResult {
+  state: 'published' | 'removed' | 'skipped';
+  reason?: string;
+  listUri?: string;
+  starterPackUri?: string;
+  included?: number;
+  leftOut?: number;
+}
+
+/** Malformed request (400). */
+export class StarterPackInputError extends Error {
+  public constructor(message: string) {
+    super(message);
+    this.name = 'StarterPackInputError';
+  }
+}
+
+/** Another sync of the same pack holds its lock (503, retryable). */
+export class StarterPackSyncBusyError extends Error {
+  public constructor() {
+    super('Another sync of this starter pack is running');
+    this.name = 'StarterPackSyncBusyError';
+  }
+}
+
+const httpsUrl = z.string().max(MAX_URI_CHARS).refine(isHttpsUrl, 'must be an https URL');
+const publishSchema = z.object({
+  curatorWebId: httpsUrl,
+  packUri: httpsUrl,
+  deleted: z.literal(false),
+  name: z.string().max(MAX_NAME_INPUT_CHARS),
+  description: z.string().max(MAX_DESCRIPTION_INPUT_CHARS).optional(),
+  members: z.array(z.string().max(MAX_URI_CHARS)).max(MAX_MEMBERS),
+  feeds: z.array(z.string().max(MAX_URI_CHARS)).max(MAX_FEEDS).optional(),
+  createdAt: z.string().max(64),
+}).strict();
+const removeSchema = z.object({
+  curatorWebId: httpsUrl,
+  packUri: httpsUrl,
+  deleted: z.literal(true),
+}).strict();
+
+/** Strict parse of the Pod's request; throws StarterPackInputError. */
+export function parseStarterPackSyncRequest(body: unknown): StarterPackSyncRequest {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new StarterPackInputError('body must be a JSON object');
+  const deleted = (body as Record<string, unknown>)['deleted'];
+  if (deleted === true) {
+    const parsed = removeSchema.safeParse(body);
+    if (!parsed.success) throw new StarterPackInputError(describeZodError(parsed.error));
+    checkSameOrigin(parsed.data.curatorWebId, parsed.data.packUri);
+    return { curatorWebId: parsed.data.curatorWebId, packUri: parsed.data.packUri, deleted: true };
+  }
+  if (deleted !== false) throw new StarterPackInputError('deleted must be true or false');
+  const parsed = publishSchema.safeParse(body);
+  if (!parsed.success) throw new StarterPackInputError(describeZodError(parsed.error));
+  const data = parsed.data;
+  checkSameOrigin(data.curatorWebId, data.packUri);
+
+  const name = data.name.trim();
+  if (!name) throw new StarterPackInputError('name must not be empty');
+  const description = data.description?.trim() || undefined;
+  const createdMs = Date.parse(data.createdAt);
+  if (!/^\d{4}-\d{2}-\d{2}T/.test(data.createdAt) || !Number.isFinite(createdMs)) {
+    throw new StarterPackInputError('createdAt must be an ISO 8601 date-time');
+  }
+
+  const members: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of data.members) {
+    const member = raw.trim();
+    if (member.startsWith('did:')) {
+      if (!isRepoDid(member)) throw new StarterPackInputError('members: a DID must be a did:plc or did:web');
+    } else if (!isHttpsUrl(member)) {
+      throw new StarterPackInputError('members: each member must be an https URL or a DID');
+    }
+    if (seen.has(member)) continue;
+    seen.add(member);
+    members.push(member);
+  }
+
+  // Feeds of the wrong shape are dropped (the pack still syncs); duplicates once.
+  const feeds = [...new Set((data.feeds ?? []).map((feed) => feed.trim()).filter((feed) => FEED_URI_RE.test(feed)))];
+
+  return {
+    curatorWebId: data.curatorWebId,
+    packUri: data.packUri,
+    deleted: false,
+    name,
+    ...(description ? { description } : {}),
+    members,
+    feeds,
+    createdAt: new Date(createdMs).toISOString(),
+  };
+}
+
+function checkSameOrigin(curatorWebId: string, packUri: string): void {
+  if (new URL(curatorWebId).origin !== new URL(packUri).origin) {
+    throw new StarterPackInputError('packUri must be on the curator\'s own Pod provider');
+  }
+}
+
+function describeZodError(error: z.ZodError): string {
+  const issue = error.issues[0];
+  if (!issue) return 'invalid request';
+  const path = issue.path.join('.');
+  return issue.code === 'unrecognized_keys' ? `unknown field(s): ${issue.keys.join(', ')}` : `${path || 'body'}: ${issue.message}`;
+}
+
+function isHttpsUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password && url.hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+interface PlannedOp {
+  action: 'create' | 'update' | 'delete';
+  collection: AtStarterPackCollection;
+  rkey: string;
+  record?: Record<string, unknown>;
+  canonicalRefId: string;
+  /** What the op does to the stored state once it lands. */
+  effect:
+    | { kind: 'list'; rkey: string | null; hash: string | null }
+    | { kind: 'pack'; rkey: string | null; hash: string | null }
+    | { kind: 'item'; memberDid: string; rkey: string | null }
+    | { kind: 'none' };
+}
+
+interface PackStateCore {
+  v: 1;
+  curatorWebId: string;
+  packUri: string;
+  did: string;
+  listRkey: string | null;
+  listHash: string | null;
+  packRkey: string | null;
+  packHash: string | null;
+  /** memberDid -> listitem rkey */
+  items: Record<string, string>;
+  contentHash: string | null;
+  included: number;
+  leftOut: number;
+  checkedAt: string | null;
+}
+
+interface PackState extends PackStateCore {
+  pending?: { idempotencyKey: string; ops: PlannedOp[]; next: PackStateCore } | null;
+}
+
+export interface StarterPackSyncRedis {
+  get(key: string): Promise<string | null>;
+  set(key: string, value: string): Promise<unknown>;
+  set(key: string, value: string, px: 'PX', milliseconds: number, nx: 'NX'): Promise<string | null>;
+  del(key: string): Promise<number>;
+  eval(script: string, numKeys: number, ...args: string[]): Promise<unknown>;
+}
+
+export interface StarterPackAtSyncDeps {
+  redis: StarterPackSyncRedis;
+  identityRepo: Pick<IdentityBindingRepository, 'getByWebId' | 'getByActivityPubActorUri' | 'getByAtprotoDid'>;
+  commitWriter: Pick<AtRepoCommitWriter, 'commit' | 'recordExists'>;
+  /** For adopting a pack's records when its state was lost; without it a lost state starts fresh. */
+  podRepo?: Pick<PodRepoClient, 'listRecords'>;
+  /** Remote ActivityPub members' Bridgy Fed accounts; without it such members are left out. */
+  bridgedResolver?: { resolve(actorUrl: string): Promise<BridgedActorDidResult> };
+  now?: () => Date;
+  /** Default 120 s: longer than a full sync of 150 members with remote lookups. */
+  lockTtlMs?: number;
+  /** Members resolved at once. Default 10. */
+  memberConcurrency?: number;
+  /** While members are left out, an unchanged pack is looked at again after this long. Default 1 h. */
+  leftOutRecheckMs?: number;
+  logger?: { warn(message: string, meta?: Record<string, unknown>): void };
+}
+
+const RELEASE_LOCK_SCRIPT = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
+
+export class StarterPackAtSync {
+  private readonly now: () => Date;
+  private readonly lockTtlMs: number;
+  private readonly memberConcurrency: number;
+  private readonly leftOutRecheckMs: number;
+
+  public constructor(private readonly deps: StarterPackAtSyncDeps) {
+    this.now = deps.now ?? (() => new Date());
+    this.lockTtlMs = deps.lockTtlMs ?? 120_000;
+    this.memberConcurrency = Math.max(1, deps.memberConcurrency ?? 10);
+    this.leftOutRecheckMs = deps.leftOutRecheckMs ?? 60 * 60 * 1000;
+  }
+
+  /**
+   * Bring the pack's ATProto records in line with the request. Throws StarterPackInputError (400),
+   * StarterPackSyncBusyError (503) and anything a store or the repository throws (503); never answers success for a
+   * write that did not land.
+   */
+  public async sync(request: StarterPackSyncRequest): Promise<StarterPackSyncResult> {
+    const packKey = sha256(request.packUri);
+    const lockKey = `${LOCK_PREFIX}${packKey}`;
+    const token = randomUUID();
+    const locked = await this.deps.redis.set(lockKey, token, 'PX', this.lockTtlMs, 'NX');
+    if (locked !== 'OK') throw new StarterPackSyncBusyError();
+    try {
+      const state = await this.readState(packKey);
+      if (state && state.curatorWebId !== request.curatorWebId) {
+        throw new StarterPackInputError('this starter pack is synced for another curator');
+      }
+      return request.deleted
+        ? await this.remove(packKey, state)
+        : await this.publish(packKey, state, request);
+    } finally {
+      await this.deps.redis.eval(RELEASE_LOCK_SCRIPT, 1, lockKey, token).catch((error: unknown) => {
+        this.deps.logger?.warn('Starter pack sync lock could not be released (it expires on its own)', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }
+  }
+
+  // ---- remove -------------------------------------------------------------
+
+  private async remove(packKey: string, stored: PackState | null): Promise<StarterPackSyncResult> {
+    if (!stored) return { state: 'removed' };
+    const state = await this.settlePending(packKey, stored);
+    const target = await this.managedTarget(state.did);
+    if (target) await this.removeRecords(packKey, state, target);
+    await this.deps.redis.del(stateKey(packKey));
+    return { state: 'removed' };
+  }
+
+  /** Deletes the pack, its items and its list (in that order) from the repo the state names. */
+  private async removeRecords(packKey: string, state: PackState, target: IdentityBinding): Promise<void> {
+    const ops: PlannedOp[] = [];
+    if (state.packRkey) {
+      ops.push({ action: 'delete', collection: STARTERPACK_COLLECTION, rkey: state.packRkey, canonicalRefId: packRef(state.packUri), effect: { kind: 'pack', rkey: null, hash: null } });
+    }
+    for (const [memberDid, rkey] of Object.entries(state.items)) {
+      ops.push({ action: 'delete', collection: LISTITEM_COLLECTION, rkey, canonicalRefId: itemRef(state.packUri, memberDid), effect: { kind: 'item', memberDid, rkey: null } });
+    }
+    if (state.listRkey) {
+      ops.push({ action: 'delete', collection: LIST_COLLECTION, rkey: state.listRkey, canonicalRefId: listRef(state.packUri), effect: { kind: 'list', rkey: null, hash: null } });
+    }
+    try {
+      await this.commitAll(packKey, state, ops, target);
+    } catch (error) {
+      // No repository any more: nothing left to delete.
+      if (!isRepoNotFound(error)) throw error;
+    }
+  }
+
+  // ---- publish ------------------------------------------------------------
+
+  private async publish(packKey: string, stored: PackState | null, request: StarterPackPublishRequest): Promise<StarterPackSyncResult> {
+    const curator = await this.bindingForActor(request.curatorWebId);
+    let state = stored;
+
+    if (!curator || !isManagedHere(curator)) {
+      // The curator has no ATProto identity managed here (any more): take the pack out of the repo it was written
+      // to, if that repo is still ours, and forget it.
+      if (state) await this.remove(packKey, state);
+      return { state: 'skipped', reason: 'no ATProto identity' };
+    }
+    if (curator.status !== 'active') {
+      // Suspended or deactivated: leave the records and the state as they are until the account is back.
+      return { state: 'skipped', reason: 'account not active' };
+    }
+    const did = curator.atprotoDid!;
+
+    if (state) state = await this.settlePending(packKey, state);
+    if (state && state.did !== did) {
+      // The curator's DID changed (a migrated account): clear the old repo if it is still ours, then start over.
+      const old = await this.managedTarget(state.did);
+      if (old) await this.removeRecords(packKey, state, old);
+      await this.deps.redis.del(stateKey(packKey));
+      state = null;
+    }
+
+    const contentHash = sha256(JSON.stringify({
+      did,
+      name: request.name,
+      description: request.description ?? null,
+      members: [...request.members].sort(),
+      feeds: request.feeds,
+      createdAt: request.createdAt,
+    }));
+    const nowMs = this.now().getTime();
+    if (
+      state && state.contentHash === contentHash && state.listRkey && state.packRkey
+      && (state.leftOut === 0 || (state.checkedAt !== null && nowMs - Date.parse(state.checkedAt) < this.leftOutRecheckMs))
+    ) {
+      return publishedResult(state);
+    }
+
+    const strays: PlannedOp[] = [];
+    if (!state) {
+      const adopted = await this.adopt(request, did);
+      state = adopted?.state ?? emptyState(request, did);
+      if (adopted) strays.push(...adopted.strays);
+    }
+
+    const members = await this.resolveMembers(request);
+    const ops = this.plan(state, request, did, members.dids, strays);
+    try {
+      state = await this.commitAll(packKey, state, ops, curator);
+    } catch (error) {
+      if (isRepoNotFound(error)) return { state: 'skipped', reason: 'no ATProto repository' };
+      throw error;
+    }
+
+    const final: PackState = {
+      ...stripPending(state),
+      contentHash,
+      included: Object.keys(state.items).length,
+      leftOut: members.leftOut,
+      checkedAt: new Date(nowMs).toISOString(),
+    };
+    await this.writeState(packKey, final);
+    return publishedResult(final);
+  }
+
+  /** The writes that take the repo from `state` to the request: list, item deletes, item creates, then the pack. */
+  private plan(state: PackState, request: StarterPackPublishRequest, did: string, memberDids: string[], strays: PlannedOp[]): PlannedOp[] {
+    const ops: PlannedOp[] = [];
+    const createdAt = request.createdAt;
+
+    const listRkey = state.listRkey ?? nextTid(this.now().getTime());
+    const listUri = `at://${did}/${LIST_COLLECTION}/${listRkey}`;
+    const list = listRecord(request);
+    const listHash = sha256(JSON.stringify(list));
+    if (!state.listRkey || state.listHash !== listHash) {
+      ops.push({
+        action: state.listRkey ? 'update' : 'create',
+        collection: LIST_COLLECTION,
+        rkey: listRkey,
+        record: list,
+        canonicalRefId: listRef(request.packUri),
+        effect: { kind: 'list', rkey: listRkey, hash: listHash },
+      });
+    }
+
+    ops.push(...strays);
+    const wanted = new Set(memberDids);
+    for (const [memberDid, rkey] of Object.entries(state.items)) {
+      if (wanted.has(memberDid)) continue;
+      ops.push({ action: 'delete', collection: LISTITEM_COLLECTION, rkey, canonicalRefId: itemRef(request.packUri, memberDid), effect: { kind: 'item', memberDid, rkey: null } });
+    }
+    const itemCreatedAt = this.now().toISOString();
+    for (const memberDid of memberDids) {
+      if (state.items[memberDid]) continue;
+      const rkey = nextTid(this.now().getTime());
+      ops.push({
+        action: 'create',
+        collection: LISTITEM_COLLECTION,
+        rkey,
+        record: { $type: LISTITEM_COLLECTION, subject: memberDid, list: listUri, createdAt: itemCreatedAt },
+        canonicalRefId: itemRef(request.packUri, memberDid),
+        effect: { kind: 'item', memberDid, rkey },
+      });
+    }
+
+    const packRkey = state.packRkey ?? nextTid(this.now().getTime());
+    const pack = starterPackRecord(request, listUri, createdAt);
+    const packHash = sha256(JSON.stringify(pack));
+    if (!state.packRkey || state.packHash !== packHash) {
+      ops.push({
+        action: state.packRkey ? 'update' : 'create',
+        collection: STARTERPACK_COLLECTION,
+        rkey: packRkey,
+        record: pack,
+        canonicalRefId: packRef(request.packUri),
+        effect: { kind: 'pack', rkey: packRkey, hash: packHash },
+      });
+    }
+    return ops;
+  }
+
+  // ---- members ------------------------------------------------------------
+
+  private async resolveMembers(request: StarterPackPublishRequest): Promise<{ dids: string[]; leftOut: number }> {
+    const curatorOrigin = new URL(request.curatorWebId).origin;
+    const resolved: Array<string | null> = new Array(request.members.length).fill(null);
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      while (next < request.members.length) {
+        const index = next++;
+        resolved[index] = await this.resolveMember(request.members[index]!, curatorOrigin);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(this.memberConcurrency, request.members.length) }, worker));
+
+    const dids: string[] = [];
+    const seen = new Set<string>();
+    let leftOut = 0;
+    for (const did of resolved) {
+      if (!did) {
+        leftOut += 1;
+        continue;
+      }
+      if (seen.has(did)) continue;
+      seen.add(did);
+      dids.push(did);
+    }
+    return { dids, leftOut };
+  }
+
+  /** The member's DID, or null to leave them out. Store errors propagate (503). */
+  private async resolveMember(member: string, curatorOrigin: string): Promise<string | null> {
+    if (member.startsWith('did:')) return isRepoDid(member) ? member : null;
+    const binding = await this.bindingForActor(member);
+    if (binding) {
+      const did = binding.atprotoDid;
+      return did && isRepoDid(did) && binding.status === 'active' ? did : null;
+    }
+    // An address on the curator's own provider with no account binding has no ATProto account to list.
+    if (new URL(member).origin === curatorOrigin) return null;
+    if (!this.deps.bridgedResolver) return null;
+    const bridged = await this.deps.bridgedResolver.resolve(member);
+    return bridged.did;
+  }
+
+  private async bindingForActor(uri: string): Promise<IdentityBinding | null> {
+    return (await this.deps.identityRepo.getByWebId(uri)) ?? (await this.deps.identityRepo.getByActivityPubActorUri(uri));
+  }
+
+  /** The binding that owns `did`, when its repository is managed here and can take writes. */
+  private async managedTarget(did: string): Promise<IdentityBinding | null> {
+    const binding = await this.deps.identityRepo.getByAtprotoDid(did);
+    return binding && isManagedHere(binding) && binding.atprotoDid === did && binding.status === 'active' ? binding : null;
+  }
+
+  // ---- adopt (lost state) -------------------------------------------------
+
+  private async adopt(request: StarterPackPublishRequest, did: string): Promise<{ state: PackState; strays: PlannedOp[] } | null> {
+    const podRepo = this.deps.podRepo;
+    if (!podRepo) return null;
+
+    let packRkey: string | null = null;
+    let listRkey: string | null = null;
+    let cursor: string | undefined;
+    for (let page = 0; page < ADOPT_PACK_PAGES && !packRkey; page += 1) {
+      const result = await podRepo.listRecords({ did, collection: STARTERPACK_COLLECTION, limit: PAGE_SIZE, ...(cursor ? { cursor } : {}) });
+      for (const record of result.records) {
+        const createdAt = typeof record.value['createdAt'] === 'string' ? Date.parse(record.value['createdAt']) : NaN;
+        const list = typeof record.value['list'] === 'string' ? parseOwnRecordUri(record.value['list'], did, LIST_COLLECTION) : null;
+        const own = parseOwnRecordUri(record.uri, did, STARTERPACK_COLLECTION);
+        if (own && list && createdAt === Date.parse(request.createdAt)) {
+          packRkey = own;
+          listRkey = list;
+          break;
+        }
+      }
+      if (!result.cursor || result.records.length === 0) break;
+      cursor = result.cursor;
+    }
+    if (!packRkey || !listRkey) return null;
+
+    const listUri = `at://${did}/${LIST_COLLECTION}/${listRkey}`;
+    const items: Record<string, string> = {};
+    const strays: PlannedOp[] = [];
+    cursor = undefined;
+    for (let page = 0; page < ADOPT_ITEM_PAGES; page += 1) {
+      const result = await podRepo.listRecords({ did, collection: LISTITEM_COLLECTION, limit: PAGE_SIZE, ...(cursor ? { cursor } : {}) });
+      for (const record of result.records) {
+        if (record.value['list'] !== listUri) continue;
+        const rkey = parseOwnRecordUri(record.uri, did, LISTITEM_COLLECTION);
+        const subject = record.value['subject'];
+        if (!rkey) continue;
+        if (typeof subject === 'string' && isRepoDid(subject) && !items[subject]) {
+          items[subject] = rkey;
+        } else {
+          // A second item for the same member (or an unreadable one) in our list: take it out.
+          strays.push({ action: 'delete', collection: LISTITEM_COLLECTION, rkey, canonicalRefId: `${itemRef(request.packUri, 'stray')}:${rkey}`, effect: { kind: 'none' } });
+        }
+      }
+      if (!result.cursor || result.records.length === 0) break;
+      cursor = result.cursor;
+    }
+
+    this.deps.logger?.warn('Starter pack state was missing; adopted the records already in the repository', {
+      did,
+      packRkey,
+      items: Object.keys(items).length,
+    });
+    return {
+      state: { ...emptyState(request, did), listRkey, packRkey, items },
+      strays,
+    };
+  }
+
+  // ---- commits ------------------------------------------------------------
+
+  /** A pending commit from an earlier sync is replayed (same idempotency key) before anything else. */
+  private async settlePending(packKey: string, state: PackState): Promise<PackState> {
+    const pending = state.pending;
+    if (!pending) return state;
+    const base = stripPending(state);
+    const target = await this.managedTarget(state.did);
+    if (!target) {
+      await this.writeState(packKey, base);
+      return base;
+    }
+    try {
+      await this.commitOps(target, pending.ops, pending.idempotencyKey, state.packUri);
+    } catch (error) {
+      if (isNotLanded(error)) {
+        // It never landed: the state before it still holds (a conflict is put right by the next plan).
+        await this.writeState(packKey, base);
+        return base;
+      }
+      throw error;
+    }
+    await this.writeState(packKey, pending.next);
+    return { ...pending.next };
+  }
+
+  /** Commit `ops` in chunks of ≤ 200, in order; the state is saved after each chunk. Returns the final state. */
+  private async commitAll(packKey: string, initial: PackState, ops: PlannedOp[], target: IdentityBinding): Promise<PackState> {
+    let state = stripPending(initial);
+    for (let start = 0; start < ops.length; start += MAX_WRITES_PER_COMMIT) {
+      const chunk = ops.slice(start, start + MAX_WRITES_PER_COMMIT);
+      const next = applyEffects(state, chunk);
+      await this.commitChunk(packKey, state, chunk, next, target);
+      state = next;
+    }
+    return state;
+  }
+
+  private async commitChunk(packKey: string, state: PackStateCore, chunk: PlannedOp[], next: PackStateCore, target: IdentityBinding): Promise<void> {
+    let ops = chunk;
+    for (let attempt = 0; ; attempt += 1) {
+      const idempotencyKey = idempotencyKeyFor(state.did, ops);
+      await this.writeState(packKey, { ...state, pending: { idempotencyKey, ops, next } });
+      try {
+        await this.commitOps(target, ops, idempotencyKey, state.packUri);
+        break;
+      } catch (error) {
+        if (!isNotLanded(error)) throw error; // may have landed: the pending commit is replayed next time
+        await this.writeState(packKey, state);
+        if (attempt > 0 || !isRecordConflict(error)) throw error;
+        // The repo differs from the state (a record deleted elsewhere, say): check each record and write again.
+        ops = await this.reconcile(state.did, ops);
+        if (ops.length === 0) break;
+      }
+    }
+    await this.writeState(packKey, next);
+  }
+
+  /** Drop deletes of records that are gone, create what an update would miss, update what a create would clash with. */
+  private async reconcile(did: string, ops: PlannedOp[]): Promise<PlannedOp[]> {
+    const exists: boolean[] = [];
+    for (let start = 0; start < ops.length; start += 20) {
+      const slice = ops.slice(start, start + 20);
+      exists.push(...await Promise.all(slice.map((op) => this.deps.commitWriter.recordExists(did, op.collection, op.rkey))));
+    }
+    const fixed: PlannedOp[] = [];
+    ops.forEach((op, index) => {
+      const present = exists[index]!;
+      if (op.action === 'delete') {
+        if (present) fixed.push(op);
+      } else if (op.action === 'update' && !present) {
+        fixed.push({ ...op, action: 'create' });
+      } else if (op.action === 'create' && present) {
+        fixed.push({ ...op, action: 'update' });
+      } else {
+        fixed.push(op);
+      }
+    });
+    return fixed;
+  }
+
+  private async commitOps(target: IdentityBinding, ops: PlannedOp[], idempotencyKey: string, packUri: string): Promise<void> {
+    const did = target.atprotoDid!;
+    const emittedAt = this.now().toISOString();
+    // Origin metadata: the pack is the Pod's (it is federated over ActivityPub by the Pod itself), so nothing reading
+    // these commits turns them back into ActivityPub. Deterministic, so a replayed commit is byte-for-byte the same.
+    const bridge: AtRepoBridgeMetadata = {
+      canonicalIntentId: `starterpack:${sha256(packUri)}`,
+      sourceProtocol: 'activitypub',
+      provenance: {
+        originProtocol: 'activitypub',
+        originEventId: packUri,
+        originAccountId: target.canonicalAccountId,
+        projectionMode: 'mirrored',
+      },
+    };
+    const repoOps: AtRepoOpV1[] = ops.map((op, index) => ({
+      did,
+      canonicalAccountId: target.canonicalAccountId,
+      opId: `${idempotencyKey}:${index}`,
+      opType: op.action,
+      collection: op.collection,
+      rkey: op.rkey,
+      canonicalRefId: op.canonicalRefId,
+      record: op.action === 'delete' ? null : op.record ?? null,
+      bridge,
+      emittedAt,
+    }));
+    await this.deps.commitWriter.commit(repoOps, { idempotencyKey });
+  }
+
+  // ---- state io -----------------------------------------------------------
+
+  private async readState(packKey: string): Promise<PackState | null> {
+    const raw = await this.deps.redis.get(stateKey(packKey));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PackState;
+    if (!parsed || parsed.v !== 1 || typeof parsed.did !== 'string') {
+      throw new Error('Starter pack state is unreadable');
+    }
+    return parsed;
+  }
+
+  private async writeState(packKey: string, state: PackState): Promise<void> {
+    await this.deps.redis.set(stateKey(packKey), JSON.stringify(state));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Records
+// ---------------------------------------------------------------------------
+
+/**
+ * The list record. Its name is held to 64 characters and 64 bytes (the list lexicon's `name` maxLength is 64), its
+ * description to 300 graphemes / 3000 bytes. A list avatar (blob) would be set here as `avatar`; not synced yet.
+ */
+export function listRecord(request: Pick<StarterPackPublishRequest, 'name' | 'description' | 'createdAt'>): Record<string, unknown> {
+  const description = request.description ? truncateText(request.description, 300, 3000) : '';
+  return {
+    $type: LIST_COLLECTION,
+    purpose: REFERENCE_LIST_PURPOSE,
+    name: truncateText(request.name, 64, 64),
+    ...(description ? { description } : {}),
+    createdAt: request.createdAt,
+  };
+}
+
+/** The starterpack record: name 64 graphemes / 640 bytes, description 300 / 3000, up to three feeds. */
+export function starterPackRecord(
+  request: Pick<StarterPackPublishRequest, 'name' | 'description' | 'feeds'>,
+  listUri: string,
+  createdAt: string,
+): Record<string, unknown> {
+  const description = request.description ? truncateText(request.description, 300, 3000) : '';
+  const feeds = request.feeds.slice(0, MAX_FEEDS);
+  return {
+    $type: STARTERPACK_COLLECTION,
+    name: truncateText(request.name, 64, 640),
+    ...(description ? { description } : {}),
+    list: listUri,
+    ...(feeds.length ? { feeds: feeds.map((uri) => ({ uri })) } : {}),
+    createdAt,
+  };
+}
+
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+
+/** The longest prefix of whole graphemes within both limits. */
+export function truncateText(text: string, maxGraphemes: number, maxBytes: number): string {
+  let out = '';
+  let count = 0;
+  let bytes = 0;
+  for (const { segment } of graphemes.segment(text)) {
+    const size = Buffer.byteLength(segment);
+    if (count + 1 > maxGraphemes || bytes + size > maxBytes) break;
+    out += segment;
+    count += 1;
+    bytes += size;
+  }
+  return out.trim();
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function emptyState(request: StarterPackPublishRequest, did: string): PackState {
+  return {
+    v: 1,
+    curatorWebId: request.curatorWebId,
+    packUri: request.packUri,
+    did,
+    listRkey: null,
+    listHash: null,
+    packRkey: null,
+    packHash: null,
+    items: {},
+    contentHash: null,
+    included: 0,
+    leftOut: 0,
+    checkedAt: null,
+  };
+}
+
+function applyEffects(state: PackStateCore, ops: PlannedOp[]): PackStateCore {
+  const next: PackStateCore = { ...state, items: { ...state.items }, contentHash: null };
+  for (const op of ops) {
+    const effect = op.effect;
+    if (effect.kind === 'list') {
+      next.listRkey = effect.rkey;
+      next.listHash = effect.hash;
+    } else if (effect.kind === 'pack') {
+      next.packRkey = effect.rkey;
+      next.packHash = effect.hash;
+    } else if (effect.kind === 'item') {
+      if (effect.rkey) next.items[effect.memberDid] = effect.rkey;
+      else delete next.items[effect.memberDid];
+    }
+  }
+  return next;
+}
+
+function stripPending(state: PackState): PackStateCore {
+  const { pending: _pending, ...core } = state;
+  return core;
+}
+
+function publishedResult(state: PackStateCore): StarterPackSyncResult {
+  return {
+    state: 'published',
+    listUri: `at://${state.did}/${LIST_COLLECTION}/${state.listRkey}`,
+    starterPackUri: `at://${state.did}/${STARTERPACK_COLLECTION}/${state.packRkey}`,
+    included: state.included,
+    leftOut: state.leftOut,
+  };
+}
+
+function isManagedHere(binding: IdentityBinding): boolean {
+  return Boolean(binding.atprotoDid)
+    && isRepoDid(binding.atprotoDid)
+    && (binding.atprotoSource ?? 'local') === 'local'
+    && binding.atprotoManaged !== false;
+}
+
+/** A 4xx from the repository: the commit was refused and did not land. */
+function isNotLanded(error: unknown): boolean {
+  return error instanceof PodRepoError && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429;
+}
+
+function isRecordConflict(error: unknown): boolean {
+  return error instanceof PodRepoError
+    && error.status === 400
+    && (error.error === 'RecordNotFound' || error.error === 'InvalidSwap' || /already exists/i.test(error.message));
+}
+
+function isRepoNotFound(error: unknown): boolean {
+  return error instanceof PodRepoError && error.status === 404 && error.error === 'RepoNotFound';
+}
+
+function parseOwnRecordUri(uri: string, did: string, collection: string): string | null {
+  const prefix = `at://${did}/${collection}/`;
+  if (!uri.startsWith(prefix)) return null;
+  const rkey = uri.slice(prefix.length);
+  return /^[A-Za-z0-9._~:-]{1,512}$/.test(rkey) ? rkey : null;
+}
+
+function idempotencyKeyFor(did: string, ops: PlannedOp[]): string {
+  const writes = ops.map((op) => [op.action, op.collection, op.rkey, op.record ?? null]);
+  return `starterpack:${sha256(JSON.stringify([did, writes]))}`;
+}
+
+function stateKey(packKey: string): string {
+  return `${STATE_PREFIX}${packKey}`;
+}
+
+function listRef(packUri: string): string {
+  return `${packUri}#atproto-list`;
+}
+
+function packRef(packUri: string): string {
+  return `${packUri}#atproto-starterpack`;
+}
+
+function itemRef(packUri: string, memberDid: string): string {
+  return `${packUri}#atproto-listitem:${memberDid}`;
+}
+
+function sha256(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
