@@ -726,7 +726,7 @@ export function listRecord(request: Pick<StarterPackPublishRequest, 'name' | 'de
   };
 }
 
-/** The starterpack record: name 64 graphemes / 640 bytes, description 300 / 3000, up to three feeds. */
+/** The starterpack record: name 50 graphemes / 500 bytes, description 300 / 3000, up to three feeds (lexicon limits). */
 export function starterPackRecord(
   request: Pick<StarterPackPublishRequest, 'name' | 'description' | 'feeds'>,
   listUri: string,
@@ -736,7 +736,7 @@ export function starterPackRecord(
   const feeds = request.feeds.slice(0, MAX_FEEDS);
   return {
     $type: STARTERPACK_COLLECTION,
-    name: truncateText(request.name, 64, 640),
+    name: truncateText(request.name, 50, 500),
     ...(description ? { description } : {}),
     list: listUri,
     ...(feeds.length ? { feeds: feeds.map((uri) => ({ uri })) } : {}),
