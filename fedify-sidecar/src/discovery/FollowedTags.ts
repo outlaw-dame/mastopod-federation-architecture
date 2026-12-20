@@ -92,6 +92,7 @@ export class FollowedTags {
 
   /** Tags with at least one follower, most followed first. */
   async tags(limit = DEFAULT_MAX_TAG_RELAYS): Promise<string[]> {
+    if (!(limit > 0)) return [];
     const now = (this.options.now ?? Date.now)();
     // A cached read serves only a limit no larger than the one it was read with; a bigger ask reads again.
     if (this.cache && now - this.cache.at < (this.options.cacheMs ?? 30_000) && this.cache.limit >= limit) {
@@ -166,7 +167,8 @@ export function blocksMayHaveFollowedTag(blocks: Uint8Array | null | undefined, 
     const word = utf8.decode(blocks.subarray(i + 1, j)).normalize("NFKC").toLowerCase();
     if (tags.has(word)) return true;
     // A word may run into the next CBOR field (a header byte can be a letter); try its prefixes too.
-    for (let k = word.length - 1; k > 0; k--) if (tags.has(word.slice(0, k))) return true;
+    // Tags are at most 100 characters, so longer prefixes can't match.
+    for (let k = Math.min(word.length - 1, 100); k > 0; k--) if (tags.has(word.slice(0, k))) return true;
     i = j - 1;
   }
   return recordTagsMayMatch(blocks, end, tags);

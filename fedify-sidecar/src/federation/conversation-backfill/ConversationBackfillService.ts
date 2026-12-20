@@ -186,6 +186,14 @@ export interface ConversationBackfillTrigger {
    * On when someone asks for the thread.
    */
   includeNewThreads?: boolean;
+  /**
+   * The server whose per-minute share this pass uses, when it is not the
+   * post's own: for a quoted post, the server that delivered the quoting post,
+   * so a sender can't spread its passes over hosts it chooses.
+   */
+  rateSource?: string;
+  /** Leaves one pass free for replies: skipped when only one slot is left (quoted posts). */
+  lowPriority?: boolean;
 }
 
 export interface ConversationBackfillResult {
@@ -351,11 +359,13 @@ export class ConversationBackfillService {
    * skipped (busy, cooldown, nothing to do).
    */
   async trigger(input: ConversationBackfillTrigger, sink: ConversationBackfillSink): Promise<ConversationBackfillResult | null> {
-    if (this.running >= this.limits.maxConcurrentPasses) {
+    const free = this.limits.maxConcurrentPasses - this.running;
+    if (free <= 0 || (input.lowPriority && free <= 1)) {
       this.emit({ kind: "pass", outcome: "skipped-busy" });
       return null;
     }
-    const sourceId = typeof input.deliveredPost?.["id"] === "string" ? (input.deliveredPost["id"] as string) : input.postId;
+    const sourceId = input.rateSource
+      ?? (typeof input.deliveredPost?.["id"] === "string" ? (input.deliveredPost["id"] as string) : input.postId);
     const sourceHost = sourceId ? httpsHostOf(sourceId) : null;
     if (sourceHost && !this.takeSourceSlot(sourceHost)) {
       this.emit({ kind: "pass", outcome: "skipped-source-rate" });

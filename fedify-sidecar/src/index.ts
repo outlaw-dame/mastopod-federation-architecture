@@ -1342,7 +1342,8 @@ async function main() {
       };
       conversationRecheck = new ConversationRecheck(recheckRedis as any, {
         delaySeconds: recheckInt("CONVERSATION_RECHECK_DELAY_SECONDS", 3600),
-        maxPerMinute: recheckInt("CONVERSATION_RECHECK_MAX_PER_MINUTE", 120),
+        maxPerMinute: recheckInt("CONVERSATION_RECHECK_MAX_PER_MINUTE", 30),
+        maxBacklog: recheckInt("CONVERSATION_RECHECK_MAX_BACKLOG", 5000),
         logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
       });
       conversationRecheck.start();
@@ -1674,7 +1675,9 @@ async function main() {
       const tagRelaysOn = process.env["AP_TAG_RELAYS"] !== "false"
         && (process.env["AP_RELAY_ACTOR_URLS"] ?? "").trim().toLowerCase() !== "none";
       const tagRelayBase = process.env["AP_TAG_RELAY_BASE_URL"] || "https://relay.fedi.buzz";
-      const tagRelayMax = Math.min(2000, Math.max(0, Number.parseInt(process.env["AP_TAG_RELAY_MAX"] ?? "", 10) || DEFAULT_MAX_TAG_RELAYS));
+      const tagRelayMaxSetting = Number.parseInt(process.env["AP_TAG_RELAY_MAX"] ?? "", 10);
+      // 0 is allowed (no tag relays); anything unreadable falls back to the default.
+      const tagRelayMax = Math.min(2000, Number.isFinite(tagRelayMaxSetting) && tagRelayMaxSetting >= 0 ? tagRelayMaxSetting : DEFAULT_MAX_TAG_RELAYS);
       const tagRelaysFrom = followedTags;
       apRelaySubscriptionService = new ApRelaySubscriptionService(
         relayRedis,

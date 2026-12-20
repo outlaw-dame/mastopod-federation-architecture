@@ -38,6 +38,9 @@ import { createHash } from "node:crypto";
 import type { AtIngressHttpClient } from "./AtIngressHttpClient.js";
 import type { ProvenRecord } from "./ProductionAtCommitVerifier.js";
 
+/** At most this many quoted posts are being read at once. */
+const MAX_QUOTES_IN_FLIGHT = 8;
+
 export const POST_COLLECTION = "app.bsky.feed.post";
 
 export interface AtPostCounts {
@@ -154,6 +157,8 @@ export function replyRefsOf(record: Record<string, unknown> | null | undefined):
 export class AtThreadBackfill {
   private readonly limits: AtThreadBackfillLimits;
   private running = 0;
+  /** Quoted-post reads in flight; more are dropped (a quoted post is also read when someone opens it). */
+  private quoting = 0;
 
   constructor(private readonly deps: AtThreadBackfillDeps) {
     this.limits = { ...DEFAULT_AT_THREAD_BACKFILL_LIMITS, ...definedOnly(deps.limits ?? {}) };
@@ -207,7 +212,16 @@ export class AtThreadBackfill {
   async fetchQuoted(record: Record<string, unknown> | null | undefined): Promise<boolean> {
     const uri = quotedUriOf(record);
     if (!uri) return false;
-    return this.safely(() => this.fetchAndPublish(uri, "quote", undefined));
+    if (this.quoting >= MAX_QUOTES_IN_FLIGHT) {
+      this.emit({ kind: "pass", outcome: "skipped-busy" });
+      return false;
+    }
+    this.quoting++;
+    try {
+      return await this.safely(() => this.fetchAndPublish(uri, "quote", undefined));
+    } finally {
+      this.quoting--;
+    }
   }
 
   private async runPass(selfUri: string, refs: { parent: string; root: string }): Promise<number> {

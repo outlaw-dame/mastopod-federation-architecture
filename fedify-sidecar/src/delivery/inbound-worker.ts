@@ -1745,6 +1745,11 @@ export class InboundWorker {
               });
             }
           }
+          // A post a relay passed on (the relay inbox): bring in its conversation and quoted post,
+          // and for a hashtag relay's first post, look again later for replies.
+          if (relayHydrated && runProviderEffects && this.config.conversationBackfillService) {
+            this.triggerConversationBackfill(activity, verifiedActorUri, envelope.envelopeId, relayHydrated.activity?.["object"]);
+          }
           logger.info("Inbound activity handled for sidecar actor", {
             envelopeId: envelope.envelopeId,
             path: envelope.path,
@@ -2334,6 +2339,19 @@ export class InboundWorker {
     });
   }
 
+  /** A relay followed for a hashtag: one of the run-time relays, else a fedi.buzz /tag/ address. */
+  private isHashtagRelayActor(actorUri: string): boolean {
+    const followed = this.config.dynamicRelayActorUris;
+    if (followed && followed.size > 0) {
+      try {
+        return followed.has(actorUri) || followed.has(new URL(actorUri).href);
+      } catch {
+        return false;
+      }
+    }
+    return isHashtagRelayActor(actorUri);
+  }
+
   private isSubscribedRelayActor(actorUri: string): boolean {
     for (const relays of [this.config.relayActorUris, this.config.dynamicRelayActorUris]) {
       if (!relays || relays.size === 0) continue;
@@ -2449,15 +2467,17 @@ export class InboundWorker {
     let input: { deliveredPost?: Record<string, unknown>; postId?: string } | null = null;
     // The post a post quotes, read from its own server (one fetch; when that post
     // is a reply, its conversation comes with it, within the backfill's limits).
-    const backfillQuoted = (post: Record<string, unknown> | null) => {
+    // Counted against the server that sent the quoting post, never the quoted host (which the sender picks),
+    // and never taking the last free pass, which stays for replies.
+    const backfillQuoted = (post: Record<string, unknown> | null, rateSource: string) => {
       const quoted = post ? extractQuoteUri(post) : null;
       if (!quoted || quoted === post?.["id"]) return;
-      service.trigger({ postId: quoted }, this.conversationBackfillSink(envelopeId)).catch(() => undefined);
+      service.trigger({ postId: quoted, rateSource, lowPriority: true }, this.conversationBackfillSink(envelopeId)).catch(() => undefined);
     };
     if (type === "Create" || type === "Update") {
       const post = extractNoteObject(activity);
       const author = post ? refOfValue(Array.isArray(post["attributedTo"]) ? post["attributedTo"][0] : post["attributedTo"]) : null;
-      if (post && type === "Create" && author === verifiedActorUri) backfillQuoted(post);
+      if (post && type === "Create" && author === verifiedActorUri) backfillQuoted(post, verifiedActorUri);
       // Only replies start a pass: a new first post has no conversation yet.
       if (post && typeof post["id"] === "string" && author === verifiedActorUri && post["inReplyTo"]) {
         input = { deliveredPost: post };
@@ -2465,13 +2485,13 @@ export class InboundWorker {
     } else if (type === "Announce") {
       const hydrated = hydratedPost && typeof hydratedPost === "object" ? (hydratedPost as Record<string, unknown>) : null;
       if (hydrated && typeof hydrated["id"] === "string") {
-        backfillQuoted(hydrated);
+        backfillQuoted(hydrated, hydrated["id"] as string);
         // Already read from its origin and verified: no second fetch, and
         // only a reply has a conversation to bring in yet.
         if (hydrated["inReplyTo"]) input = { deliveredPost: hydrated };
         // A first post from a hashtag relay: nobody here may follow its author, so its
         // replies won't be delivered to us. Look again later, once replies exist.
-        else if (this.config.conversationRecheck && isHashtagRelayActor(verifiedActorUri)) {
+        else if (this.config.conversationRecheck && this.isHashtagRelayActor(verifiedActorUri)) {
           void this.config.conversationRecheck.schedule("ap", hydrated["id"] as string);
         }
       } else {
