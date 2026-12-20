@@ -533,6 +533,44 @@ describe('starter pack ATProto sync (real repository)', () => {
     expect((await records(LIST_COLLECTION))[0]!.value['avatar']).toBeUndefined();
   });
 
+  it('links the avatar blob before the commit and releases it when the list stops using it', async () => {
+    const blob = { $type: 'blob', ref: { $link: 'bafkreiavatara' }, mimeType: 'image/jpeg', size: 1234 };
+    const order: string[] = [];
+    const planned: Array<Array<{ action: string; collection: string; record?: unknown }>> = [];
+    const lifecycle = {
+      prepareWrites: vi.fn(async (did: string, writes: ReadonlyArray<{ action: string; uri: string; collection: string; record?: unknown }>) => {
+        planned.push([...writes]);
+        return { did, writes, additions: [] };
+      }),
+      linkWrites: vi.fn(async () => { order.push('link'); }),
+      releaseWrites: vi.fn(async () => { order.push('release'); }),
+    };
+    const withAvatars = new StarterPackAtSync({
+      redis,
+      identityRepo: harness.identityRepo,
+      commitWriter: {
+        commit: async (ops: Parameters<AtRepoCommitService['commit']>[0], options: { idempotencyKey: string }) => {
+          order.push('commit');
+          return commitService.commit(ops, options);
+        },
+        recordExists: (did: string, collection: string, rkey: string) => commitService.recordExists(did, collection, rkey),
+      },
+      podRepo: harness.podRepo,
+      bridgedResolver: bridged,
+      avatars: { resolve: async () => blob },
+      blobLifecycle: lifecycle as unknown as NonNullable<ConstructorParameters<typeof StarterPackAtSync>[0]['blobLifecycle']>,
+    });
+    await withAvatars.sync(publish({ avatar: 'https://pods.test/users/alice/data/files/a.png' }));
+    expect(order).toEqual(['link', 'commit', 'release']);
+    const listWrite = planned[0]!.find((write) => write.collection === LIST_COLLECTION)!;
+    expect(listWrite).toMatchObject({ action: 'create', record: { avatar: blob } });
+
+    order.length = 0;
+    await withAvatars.sync({ curatorWebId: TEST_CANONICAL_ID, packUri: PACK_URI, deleted: true });
+    expect(order).toEqual(['link', 'commit', 'release']);
+    expect(planned.at(-1)!.find((write) => write.collection === LIST_COLLECTION)).toMatchObject({ action: 'delete' });
+  });
+
   it('publishes the pack without an avatar when the image cannot go on Bluesky', async () => {
     const withAvatars = new StarterPackAtSync({
       redis,

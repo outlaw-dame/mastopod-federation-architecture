@@ -3702,6 +3702,7 @@ async function main() {
             resolveHandleToDid: (handle) => observedAtIdentityResolver.resolveHandleToDid(handle),
             resolveDocument: (did) => observedAtIdentityResolver.resolveDocument(did),
           }),
+          blobLifecycle,
           avatars: new StarterPackAvatarResolver(bridgeRasterImageClient, blobUploadService, {
             warn: (message, meta) => logger.warn(meta || {}, message),
           }),

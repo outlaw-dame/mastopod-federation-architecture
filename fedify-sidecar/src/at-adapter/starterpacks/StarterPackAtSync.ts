@@ -38,6 +38,7 @@ import { z } from 'zod';
 import type { IdentityBinding } from '../../core-domain/identity/IdentityBinding.js';
 import type { IdentityBindingRepository } from '../../core-domain/identity/IdentityBindingRepository.js';
 import type { AtRepoBridgeMetadata, AtRepoOpV1, AtStarterPackCollection } from '../events/AtRepoEvents.js';
+import type { AtBlobLifecycle } from '../blob/AtBlobLifecycle.js';
 import type { AtRepoCommitWriter } from '../repo/AtRepoCommitService.js';
 import { nextTid, tidFromHash } from '../repo/AtRkeyService.js';
 import { isRepoDid, PodRepoError, type PodRepoClient } from '../repo/PodRepoClient.js';
@@ -279,6 +280,11 @@ export interface StarterPackAtSyncDeps {
   podRepo?: Pick<PodRepoClient, 'listRecords' | 'getRecord'>;
   /** Remote ActivityPub members' Bridgy Fed accounts; without it such members are left out. */
   bridgedResolver?: { resolve(actorUrl: string): Promise<BridgedActorDidResult> };
+  /**
+   * The blob side of each commit (as the projection worker does it): a blob a record now uses becomes permanent and
+   * served, and one no record uses any more is released. Required in production whenever `avatars` is set.
+   */
+  blobLifecycle?: Pick<AtBlobLifecycle, 'prepareWrites' | 'linkWrites' | 'releaseWrites'>;
   /** Makes the pack's avatar a blob in the curator's repo; without it the list record has no avatar. */
   avatars?: { resolve(did: string, avatarUrl: string): Promise<unknown | null> };
   now?: () => Date;
@@ -774,7 +780,28 @@ export class StarterPackAtSync {
       bridge,
       emittedAt,
     }));
+    const lifecycle = this.deps.blobLifecycle;
+    // Validate and link the blobs before the commit, so the record is never saved pointing at a blob that is still
+    // temporary (and would be swept); release what the commit stopped using after it.
+    const blobPlan = lifecycle
+      ? await lifecycle.prepareWrites(did, ops.map((op) => ({
+          action: op.action,
+          uri: `at://${did}/${op.collection}/${op.rkey}`,
+          collection: op.collection,
+          ...(op.action !== 'delete' && op.record ? { record: op.record } : {}),
+        })))
+      : null;
+    if (lifecycle && blobPlan) await lifecycle.linkWrites(blobPlan);
     await this.deps.commitWriter.commit(repoOps, { idempotencyKey });
+    if (lifecycle && blobPlan) {
+      await lifecycle.releaseWrites(blobPlan).catch((error: unknown) => {
+        // The commit is saved; this only keeps bytes longer than needed. Do not fail a sync that landed.
+        this.deps.logger?.warn('Starter pack sync could not release blobs no record uses any more', {
+          did,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }
   }
 
   // ---- lease ---------------------------------------------------------------
