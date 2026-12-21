@@ -59,6 +59,13 @@ function prefType(pref: Pref): string {
   return typeof pref['$type'] === 'string' ? pref['$type'] : '';
 }
 
+function lastOfType(preferences: readonly Pref[], type: string): Pref | undefined {
+  for (let i = preferences.length - 1; i >= 0; i -= 1) {
+    if (prefType(preferences[i]!) === type) return preferences[i];
+  }
+  return undefined;
+}
+
 /** The type a value belongs to, or null when it is not a feed, list or timeline Bluesky saves. */
 export function savedFeedTypeOf(value: string): SavedFeedType | null {
   if (TIMELINES.has(value)) return 'timeline';
@@ -134,7 +141,8 @@ function fromV1(pref: Pref | undefined): SavedFeed[] | null {
  * entry exists.
  */
 export function savedFeedsOf(preferences: readonly Pref[]): { items: SavedFeed[]; stored: boolean } {
-  const v2 = preferences.find((pref) => prefType(pref) === SAVED_FEEDS_PREF_V2);
+  // Like the Bluesky SDK, the last entry of each kind is the one that counts.
+  const v2 = lastOfType(preferences, SAVED_FEEDS_PREF_V2);
   if (v2) {
     const raw = Array.isArray(v2['items']) ? (v2['items'] as unknown[]) : [];
     const items: SavedFeed[] = [];
@@ -144,7 +152,7 @@ export function savedFeedsOf(preferences: readonly Pref[]): { items: SavedFeed[]
     }
     return { items, stored: true };
   }
-  const v1 = fromV1(preferences.find((pref) => prefType(pref) === SAVED_FEEDS_PREF_V1));
+  const v1 = fromV1(lastOfType(preferences, SAVED_FEEDS_PREF_V1));
   return {
     items: v1 ?? [{ id: nextTid(), type: 'timeline', value: 'following', pinned: true }],
     stored: false,

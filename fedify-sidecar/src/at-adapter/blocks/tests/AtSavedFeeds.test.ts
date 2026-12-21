@@ -82,6 +82,20 @@ describe("saved feed values", () => {
     expect(result.items[2]).toMatchObject({ type: "feed", value: FEED, pinned: true });
   });
 
+  it("the last list counts, as in Bluesky's SDK, and a change leaves one list", () => {
+    const old = { $type: SAVED_FEEDS_PREF_V2, items: [{ id: "a", type: "feed", value: FEED2, pinned: true }] };
+    const current = { $type: SAVED_FEEDS_PREF_V2, items: [{ id: "b", type: "list", value: LIST, pinned: true }] };
+    expect(savedFeedsOf([old, current]).items.map((item) => item.value)).toEqual([LIST]);
+    const result = applySavedFeedChange([old, current], { type: "feed", value: FEED, pinned: false })!;
+    expect(result.preferences.filter((pref) => pref["$type"] === SAVED_FEEDS_PREF_V2)).toHaveLength(1);
+    expect(result.items.map((item) => item.value)).toEqual([LIST, FEED]);
+    const v1 = savedFeedsOf([
+      { $type: SAVED_FEEDS_PREF_V1, pinned: [FEED2], saved: [FEED2] },
+      { $type: SAVED_FEEDS_PREF_V1, pinned: [FEED], saved: [FEED] },
+    ]);
+    expect(v1.items.map((item) => item.value)).toEqual(["following", FEED]);
+  });
+
   it("writes V2 the first time even when the default already says the same", () => {
     const result = applySavedFeedChange([], { type: "timeline", value: "following", pinned: true });
     expect(result?.preferences).toHaveLength(1);
