@@ -538,6 +538,7 @@ export class SearchIndexerService {
 
       if (batch.topic === this.config.tombstoneTopic) {
         await this.projector.onApTombstoneEvent(event);
+        await this.indexPack(packRemovalFromTombstone(event));
       } else if (this.isAtIngressTopic(batch.topic)) {
         await this.atProjector.onAtIngressEvent(event as any);
         await this.indexPack(packChangeFromAtIngress(event));
@@ -699,6 +700,14 @@ function createStandardSitePublicationFetcher(): StandardSitePublicationFetcher 
     },
     get: (url, options) => safeGet(url, { ...options, maxRedirects: 0 }),
   });
+}
+
+/** A Delete's tombstone, as a pack removal (the index only lets the pack's own curator remove it). */
+function packRemovalFromTombstone(event: Record<string, unknown>): PackChange | null {
+  const objectId = event['objectId'];
+  const actorUri = event['actorUri'];
+  if (typeof objectId !== 'string' || typeof actorUri !== 'string') return null;
+  return packChangeFromActivity({ type: 'Delete', actor: actorUri, object: objectId }, Date.now());
 }
 
 /** A starterpack record write on the AT ingress topic, as a pack index change. */

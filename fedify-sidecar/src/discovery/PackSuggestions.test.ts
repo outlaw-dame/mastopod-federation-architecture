@@ -19,26 +19,47 @@ function pack(overrides: Partial<IndexedPack>): IndexedPack {
   return { uri: "", protocol: "ap", curator: "", name: "Pack", description: "", terms: {}, members: 10, updatedAt: 1, ...overrides };
 }
 
+const PUBLIC = "https://www.w3.org/ns/activitystreams#Public";
+
+/** What a pack's own server answers: a public FeaturedCollection unless told otherwise. */
+function origin(pack: IndexedPack, overrides: Record<string, unknown> = {}) {
+  return { id: pack.uri, type: "FeaturedCollection", attributedTo: pack.curator, name: pack.name, totalItems: pack.members, to: [PUBLIC], ...overrides };
+}
+
 async function setup(packs: IndexedPack[], options: {
   refusedCurators?: string[];
   appView?: (path: string, params: Record<string, string | string[]>) => Promise<unknown>;
   blockedHosts?: string[];
+  originAnswers?: Record<string, { ok: true; body: unknown } | { ok: false; status: number }>;
 } = {}) {
-  const index = new PackIndex(new FakePackRedis());
+  const redis = new FakePackRedis();
+  const index = new PackIndex(redis);
   for (const p of packs) await index.upsert(p);
   const consentAsked: string[] = [];
   const consent = {
     checkActor: async (id: string) => { consentAsked.push(id); return options.refusedCurators?.includes(id) ? { ok: false, reason: "opt_out_tag" } : allowed(`ap-${id.length}`); },
     checkDid: async (id: string) => { consentAsked.push(id); return options.refusedCurators?.includes(id) ? { ok: false, reason: "hidden" } : allowed(`at-${id.length}`); },
   } as unknown as AccountConsentChecker;
+  const fetched: string[] = [];
+  const blocked = new Set(options.blockedHosts ?? []);
+  const ap = {
+    fetch: async ({ url }: { url: string }) => {
+      fetched.push(url);
+      const set = options.originAnswers?.[url];
+      if (set && !set.ok) return { ok: false as const, status: set.status, reason: "http" };
+      const pack = packs.find((p) => p.uri === url)!;
+      return { ok: true as const, finalUrl: url, body: set?.ok ? set.body : origin(pack) };
+    },
+  };
   const service = new PackSuggestions({
     index,
+    ap,
     consent,
     cache: new MemoryCache(),
     appView: options.appView ?? (async () => ({ starterPacks: [] })),
-    screen: { isDomainBlocked: async (host) => options.blockedHosts?.includes(host) ?? false },
+    screen: { isDomainBlocked: async (host) => blocked.has(host) },
   });
-  return { service, consentAsked };
+  return { service, consentAsked, fetched, redis, blocked };
 }
 
 describe("pack suggestions", () => {
@@ -99,5 +120,31 @@ describe("pack suggestions", () => {
     ]);
     expect(await service.suggest(["ai"], 10)).toHaveLength(2);
     expect(consentAsked).toEqual(["https://a.example/u"]);
+  });
+
+  it("re-reads fediverse packs from their own server: gone or private packs leave the index, and the check is kept an hour", async () => {
+    const live = pack({ uri: "https://a.example/u/live", curator: "https://a.example/u", name: "Live", terms: { ai: 3 } });
+    const gone = pack({ uri: "https://b.example/u/gone", curator: "https://b.example/u", name: "Gone", terms: { ai: 3 } });
+    const closed = pack({ uri: "https://c.example/u/closed", curator: "https://c.example/u", name: "Closed", terms: { ai: 3 } });
+    const { service, fetched, redis } = await setup([live, gone, closed], {
+      originAnswers: {
+        [gone.uri]: { ok: false, status: 410 },
+        [closed.uri]: { ok: true, body: origin(closed, { to: [] }) },
+      },
+    });
+    expect((await service.suggest(["ai"], 10)).map((p) => p.name)).toEqual(["Live"]);
+    expect(redis.strings.size).toBe(1);
+    expect(fetched.sort()).toEqual([closed.uri, gone.uri, live.uri].sort());
+    // A new question asks the origin again only after the hour.
+    fetched.length = 0;
+    await service.suggest(["ai", "robots"], 10);
+    expect(fetched).toEqual([]);
+  });
+
+  it("applies moderation as it stands now to a kept answer", async () => {
+    const { service, blocked } = await setup([pack({ uri: "https://a.example/u/p", curator: "https://a.example/u", name: "Kept", terms: { ai: 3 } })]);
+    expect(await service.suggest(["ai"], 10)).toHaveLength(1);
+    blocked.add("a.example");
+    expect(await service.suggest(["ai"], 10)).toEqual([]);
   });
 });

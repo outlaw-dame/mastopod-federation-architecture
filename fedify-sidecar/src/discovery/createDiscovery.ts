@@ -81,6 +81,7 @@ export function createDiscovery(options: {
     ? new PackSuggestions({
       index: options.packIndex,
       appView,
+      ap: options.ap,
       consent,
       cache: options.cache,
       ...(options.profileScreen ? { screen: options.profileScreen } : {}),

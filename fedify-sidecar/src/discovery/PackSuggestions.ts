@@ -9,13 +9,17 @@
  *  - the curator passes AccountConsentChecker (indexable on ActivityPub, not hidden from logged-out viewers on
  *    ATProto, no no-indexing tag in their bio or pinned posts) and this server's moderation (domain blocks, subject
  *    rules). A curator who can't be checked in time is left out, not suggested unchecked.
+ *  - ActivityPub packs are read again from their own server (at most once an hour each): a pack that has gone,
+ *    turned private, undiscoverable or sensitive, or changed curator is left out and taken out of the index, since a
+ *    private Update or a followers-only Delete never reaches the firehose that fills it.
+ * A cached answer is screened against this server's moderation again before it is returned.
  * The caller sends only hashtags: nothing about who asks. Members are not checked here: a pack is opened through its
  * origin with the viewer's blocks applied (the Pod's starter-pack view).
  */
 import { createHash } from "node:crypto";
-import type { AccountConsentChecker, AppViewGet, DiscoveryCache } from "./AccountConsent.js";
+import type { AccountConsentChecker, ApReader, AppViewGet, DiscoveryCache } from "./AccountConsent.js";
 import { screenRefuses, type ProfileScreen } from "./AccountProfiles.js";
-import type { IndexedPack, PackIndex } from "./PackIndex.js";
+import { packChangeFromActivity, packKey, type IndexedPack, type PackIndex } from "./PackIndex.js";
 import { normalizeTags } from "./SuggestionService.js";
 
 export const MAX_PACK_LIMIT = 30;
@@ -28,6 +32,8 @@ const MIN_MEMBERS = 3;
 const APPVIEW_BATCH = 25;
 const CONCURRENCY = 6;
 const RESULT_TTL_SECONDS = 10 * 60;
+const ORIGIN_CHECK_TTL_SECONDS = 60 * 60;
+const ORIGIN_GONE_STATUSES = new Set([404, 410]);
 /** Labels that keep a pack, or its curator, out of suggestions. */
 const HIDDEN_LABELS = new Set(["!hide", "!takedown", "!warn", "porn", "sexual", "nudity", "graphic-media", "gore", "spam"]);
 
@@ -72,6 +78,8 @@ export class PackSuggestions {
   constructor(private readonly deps: {
     index: PackIndex;
     appView: AppViewGet;
+    /** The sidecar's remote fetch service (signed, domain blocks applied), to read ActivityPub packs again. */
+    ap: ApReader;
     consent: AccountConsentChecker;
     cache: DiscoveryCache;
     screen?: ProfileScreen;
@@ -88,7 +96,12 @@ export class PackSuggestions {
     const key = `discovery:packs:v1:${createHash("sha256").update(`${size}\n${[...wanted].sort().join("\n")}`).digest("hex")}`;
     const hit = await this.deps.cache.get(key).catch(() => null);
     if (hit) {
-      try { return JSON.parse(hit) as PackSuggestion[]; } catch { /* rebuild */ }
+      try {
+        const cached = JSON.parse(hit) as PackSuggestion[];
+        // Moderation as it stands now applies to a kept answer too.
+        const refused = await Promise.all(cached.map((pack) => screenRefuses(this.deps.screen, pack.curator, this.deps.logger)));
+        return cached.filter((_pack, index) => !refused[index]);
+      } catch { /* rebuild */ }
     }
     const now = this.deps.now ?? Date.now;
     const deadline = now() + (this.deps.budgetMs ?? 6000);
@@ -133,7 +146,17 @@ export class PackSuggestions {
         this.deps.logger?.warn("discovery: starter packs could not be read from the AppView", { error: error instanceof Error ? error.message : String(error) });
       }
     }
-    const sized = checked.filter((r) => (r.pack.protocol === "ap" || live.has(r.pack.uri)) && (r.members === null || r.members >= MIN_MEMBERS));
+    // ActivityPub packs as their own server has them now.
+    const apPacks = checked.filter((r) => r.pack.protocol === "ap");
+    let nextAp = 0;
+    const apWorker = async () => {
+      while (nextAp < apPacks.length && now() < deadline) {
+        const entry = apPacks[nextAp++]!;
+        if (await this.stillPublic(entry)) live.add(entry.pack.uri);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, apPacks.length) }, apWorker));
+    const sized = checked.filter((r) => live.has(r.pack.uri) && (r.members === null || r.members >= MIN_MEMBERS));
 
     // The curator, checked once however many of their packs match.
     const curators = [...new Map(sized.map((r) => [r.pack.curator, r.pack.protocol] as const)).entries()];
@@ -172,5 +195,49 @@ export class PackSuggestions {
     // Keep only a complete answer, so a slow first ask doesn't fix a short list for ten minutes.
     if (now() < deadline) await this.deps.cache.set(key, JSON.stringify(result), "EX", RESULT_TTL_SECONDS).catch(() => undefined);
     return result;
+  }
+
+  /**
+   * Whether an ActivityPub pack is still public at its own server, read at most once an hour. One that is gone or no
+   * longer public is taken out of the index; one that can't be read just now is left out of this answer only.
+   */
+  private async stillPublic(entry: Ranked): Promise<boolean> {
+    const { pack } = entry;
+    const key = `discovery:packcheck:v1:${packKey(pack.uri).slice("disc:pack:v1:".length)}`;
+    const kept = await this.deps.cache.get(key).catch(() => null);
+    if (kept === "no") return false;
+    if (kept && kept !== "no") {
+      const members = Number.parseInt(kept, 10);
+      if (Number.isFinite(members) && members >= 0) entry.members = members;
+      return true;
+    }
+    let answer: Awaited<ReturnType<ApReader["fetch"]>>;
+    try {
+      answer = await this.deps.ap.fetch({ url: pack.uri, accept: "application/activity+json" });
+    } catch {
+      return false;
+    }
+    if (!answer.ok) {
+      if (ORIGIN_GONE_STATUSES.has(answer.status)) {
+        await this.deps.index.remove(pack.uri, pack.curator).catch(() => undefined);
+        await this.deps.cache.set(key, "no", "EX", ORIGIN_CHECK_TTL_SECONDS).catch(() => undefined);
+      }
+      return false;
+    }
+    let sameDocument = false;
+    try {
+      sameDocument = new URL(answer.finalUrl).href === new URL(pack.uri).href;
+    } catch {
+      sameDocument = false;
+    }
+    const change = sameDocument ? packChangeFromActivity({ type: "Update", actor: pack.curator, object: answer.body }, pack.updatedAt) : null;
+    if (change?.kind !== "upsert" || change.pack.uri !== pack.uri) {
+      await this.deps.index.remove(pack.uri, pack.curator).catch(() => undefined);
+      await this.deps.cache.set(key, "no", "EX", ORIGIN_CHECK_TTL_SECONDS).catch(() => undefined);
+      return false;
+    }
+    entry.members = change.pack.members;
+    await this.deps.cache.set(key, String(change.pack.members ?? ""), "EX", ORIGIN_CHECK_TTL_SECONDS).catch(() => undefined);
+    return true;
   }
 }

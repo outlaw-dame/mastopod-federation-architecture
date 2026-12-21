@@ -608,6 +608,11 @@ describe('SearchIndexerService starter pack index', () => {
       { kind: 'upsert', pack: { uri: 'at://did:plc:abc/app.bsky.graph.starterpack/3mpack', protocol: 'at' } },
     ]);
 
+    // A Delete that only reaches the tombstone topic takes the pack out too.
+    (service as any).projector.onApTombstoneEvent = async () => undefined;
+    await service.processSingleMessage(msg({ objectId: `${curator}/packs/ai`, actorUri: curator, activityId: 'x', deletedAt: 1 }), payload('ap.tombstones.v1'));
+    expect(changes.at(-1)).toEqual({ kind: 'remove', uri: `${curator}/packs/ai`, by: curator });
+
     fail = true;
     const halted = await service.processSingleMessage(msg(collection), payload('ap.firehose.v1'));
     expect(halted).toBe(false);
