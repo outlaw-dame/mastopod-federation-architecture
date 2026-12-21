@@ -1111,6 +1111,7 @@ export class InboundWorker {
    */
   async start(): Promise<void> {
     this.isRunning = true;
+    this.stopping = false;
     logger.info("Inbound worker started", {
       concurrency: this.config.concurrency,
       fedifyRuntimeIntegrationEnabled: this.config.fedifyRuntimeIntegrationEnabled,
@@ -1148,17 +1149,18 @@ export class InboundWorker {
    */
   async stop(): Promise<void> {
     this.isRunning = false;
-    // Relay posts waiting for a later try are best effort: a stopping worker drops them.
+    // Relay posts waiting for a later try are best effort: a stopping worker drops them, and schedules no more.
+    this.stopping = true;
     for (const timer of this.relayRetryTimers) clearTimeout(timer);
     this.relayRetryTimers.clear();
     this.pendingRelayRetries = 0;
     
     const timeout = Date.now() + 30000;
-    while (this.activeJobs > 0 && Date.now() < timeout) {
+    while ((this.activeJobs > 0 || this.runningRelayRetries.size > 0) && Date.now() < timeout) {
       await this.sleep(100);
     }
     
-    logger.info("Inbound worker stopped", { remainingJobs: this.activeJobs });
+    logger.info("Inbound worker stopped", { remainingJobs: this.activeJobs, remainingRelayRetries: this.runningRelayRetries.size });
   }
 
   getConcurrency(): number {
@@ -2684,10 +2686,17 @@ export class InboundWorker {
 
   private pendingRelayRetries = 0;
   private readonly relayRetryTimers = new Set<ReturnType<typeof setTimeout>>();
+  /** Retries running now: a stopping worker waits for them as for its other jobs. */
+  private readonly runningRelayRetries = new Set<Promise<void>>();
+  private stopping = false;
 
   /** Tries a relay post again after a wait; after the last try it is dropped, never passed on unread. */
   private scheduleRelayRetry(d: SidecarActorDelivery): void {
     const delay = RELAY_HYDRATION_RETRY_DELAYS_MS[d.attempt];
+    if (this.stopping) {
+      metrics.apRelayHydration.inc({ outcome: "dropped", reason: "stopping" });
+      return;
+    }
     if (delay === undefined || this.pendingRelayRetries >= RELAY_HYDRATION_MAX_PENDING_RETRIES) {
       metrics.apRelayHydration.inc({ outcome: "dropped", reason: delay === undefined ? "retries-exhausted" : "retry-queue-full" });
       return;
@@ -2697,12 +2706,16 @@ export class InboundWorker {
     const timer = setTimeout(() => {
       this.relayRetryTimers.delete(timer);
       this.pendingRelayRetries--;
-      this.finishSidecarActorActivity({ ...d, attempt: d.attempt + 1 }).catch((err: any) =>
-        logger.warn("Relay post retry failed (non-fatal)", {
-          envelopeId: d.envelope.envelopeId,
-          error: err?.message ?? String(err),
-        }),
-      );
+      if (this.stopping) return;
+      const running: Promise<void> = this.finishSidecarActorActivity({ ...d, attempt: d.attempt + 1 })
+        .catch((err: any) =>
+          logger.warn("Relay post retry failed (non-fatal)", {
+            envelopeId: d.envelope.envelopeId,
+            error: err?.message ?? String(err),
+          }),
+        )
+        .finally(() => this.runningRelayRetries.delete(running));
+      this.runningRelayRetries.add(running);
     }, delay);
     this.relayRetryTimers.add(timer);
     timer.unref?.();

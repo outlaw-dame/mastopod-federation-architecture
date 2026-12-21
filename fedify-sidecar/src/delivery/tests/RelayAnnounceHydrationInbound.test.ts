@@ -316,6 +316,43 @@ describe("Inbound worker — relay Announce hydration", () => {
     }
   });
 
+  it("waits for a retry already running when it stops, and schedules no new one", async () => {
+    vi.useFakeTimers();
+    try {
+      let release: (() => void) | null = null;
+      let calls = 0;
+      const { worker, redpanda, fetch } = setup({
+        fetch: async (): Promise<RemoteFetchResult> => {
+          calls += 1;
+          if (calls === 1) return { ok: false, status: 504, reason: "timeout" };
+          // The retry's read is still in flight when the worker stops, and then fails again.
+          await new Promise<void>((resolve) => { release = resolve; });
+          return { ok: false, status: 504, reason: "timeout" };
+        },
+      });
+
+      await worker.run(envelope(relayAnnounce({ to: [PUBLIC] })));
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(fetch).toHaveBeenCalledTimes(2);
+
+      let stopped = false;
+      const stopping = worker.stop().then(() => { stopped = true; });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(stopped).toBe(false);
+
+      release!();
+      await vi.advanceTimersByTimeAsync(500);
+      await stopping;
+      expect(stopped).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(redpanda.publishToStream2).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("publishes nothing and tries nothing again when the post's server is blocked", async () => {
     vi.useFakeTimers();
     try {
