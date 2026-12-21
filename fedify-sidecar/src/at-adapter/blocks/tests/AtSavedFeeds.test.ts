@@ -73,6 +73,15 @@ describe("saved feed values", () => {
     expect(applySavedFeedChange(removed.preferences, { type: "feed", value: FEED, remove: true })).toBeNull();
   });
 
+  it("keeps entries a Bluesky app saved that ActivityPods wouldn't accept itself", () => {
+    const byHandle = { id: "h", type: "feed", value: "at://alice.bsky.social/app.bsky.feed.generator/cats", pinned: true, extra: 1 };
+    const later = { id: "l", type: "search", value: "cats", pinned: false };
+    const prefs = [{ $type: SAVED_FEEDS_PREF_V2, items: [byHandle, later, "junk"] }];
+    const result = applySavedFeedChange(prefs, { type: "feed", value: FEED, pinned: true })!;
+    expect(result.items.slice(0, 2)).toEqual([byHandle, later]);
+    expect(result.items[2]).toMatchObject({ type: "feed", value: FEED, pinned: true });
+  });
+
   it("writes V2 the first time even when the default already says the same", () => {
     const result = applySavedFeedChange([], { type: "timeline", value: "following", pinned: true });
     expect(result?.preferences).toHaveLength(1);

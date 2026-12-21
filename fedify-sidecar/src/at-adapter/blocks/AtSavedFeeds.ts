@@ -25,7 +25,8 @@ export type SavedFeedType = 'feed' | 'list' | 'timeline';
 
 export interface SavedFeed {
   id: string;
-  type: SavedFeedType;
+  /** feed, list or timeline for anything ActivityPods saves; an entry a Bluesky app saved is kept as it was. */
+  type: SavedFeedType | string;
   value: string;
   pinned: boolean;
 }
@@ -92,15 +93,19 @@ export function validateSavedFeedChange(input: unknown): SavedFeedChange {
   return remove ? { type, value, remove: true } : { type, value, pinned: body['pinned'] as boolean };
 }
 
+/**
+ * An entry already in the list. A Bluesky app may have saved entries this server would not accept from
+ * ActivityPods (a handle in the URI, a type added later), and putPreferences takes them, so they are kept as
+ * they are rather than dropped when ActivityPods changes another feed.
+ */
 function readItem(raw: unknown): SavedFeed | null {
-  if (!raw || typeof raw !== 'object') return null;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const item = raw as Record<string, unknown>;
   const value = typeof item['value'] === 'string' ? item['value'] : '';
-  const type = item['type'];
-  if (type !== 'feed' && type !== 'list' && type !== 'timeline') return null;
-  if (savedFeedTypeOf(value) !== type) return null;
+  const type = typeof item['type'] === 'string' ? item['type'] : '';
+  if (!value || !type) return null;
   const id = typeof item['id'] === 'string' && item['id'] ? item['id'] : nextTid();
-  return { id, type, value, pinned: item['pinned'] === true };
+  return { ...item, id, type, value, pinned: item['pinned'] === true };
 }
 
 /** Converts an old savedFeedsPref (pinned and saved AT URIs) to V2 items. */
@@ -133,12 +138,9 @@ export function savedFeedsOf(preferences: readonly Pref[]): { items: SavedFeed[]
   if (v2) {
     const raw = Array.isArray(v2['items']) ? (v2['items'] as unknown[]) : [];
     const items: SavedFeed[] = [];
-    const seen = new Set<string>();
     for (const entry of raw) {
       const item = readItem(entry);
-      if (!item || seen.has(item.value)) continue;
-      seen.add(item.value);
-      items.push(item);
+      if (item) items.push(item);
     }
     return { items, stored: true };
   }
