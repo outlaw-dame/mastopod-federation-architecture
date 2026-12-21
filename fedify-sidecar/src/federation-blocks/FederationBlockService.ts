@@ -42,7 +42,8 @@ const KEYS = {
   allow: `${FEDERATION_BLOCKS_PREFIX}:allow`,
   held: `${FEDERATION_BLOCKS_PREFIX}:held`,
   approved: `${FEDERATION_BLOCKS_PREFIX}:approved`,
-  known: `${FEDERATION_BLOCKS_PREFIX}:known`,
+  /** Domain -> severity of each block actually enforced by the last compile (not during a report window). */
+  inForce: `${FEDERATION_BLOCKS_PREFIX}:in-force`,
   hits: `${FEDERATION_BLOCKS_PREFIX}:hits`,
   lock: `${FEDERATION_BLOCKS_PREFIX}:refresh-lock`,
   lastRefresh: `${FEDERATION_BLOCKS_PREFIX}:last-refresh`,
@@ -59,6 +60,8 @@ const LOCK_TTL_MS = 5 * 60_000;
 const MAX_SHRINK_RATIO = 0.5;
 const SHRINK_GUARD_MIN_ROWS = 20;
 const BOOTSTRAP_OUTBOUND_SCAN = 20_000;
+/** The report window's end recompiles this long before enforcement, with the relationships seen during it. */
+const REVIEW_LEAD_MS = 60_000;
 
 export type BlockRedis = Pick<
   Redis,
@@ -122,8 +125,9 @@ export interface FederationBlockServiceOptions {
   relayFeedHosts?: string[];
   fetchImpl?: typeof fetch;
   now?: () => number;
-  /** The outbound Redis stream, scanned once on the first refresh for servers we deliver to. */
+  /** The outbound Redis streams (pending work, dead letters), scanned once on the first refresh. */
   outboundStreamKey?: string;
+  outboundDlqStreamKey?: string;
 }
 
 function isoNow(now: () => number): string {
@@ -171,7 +175,8 @@ export class FederationBlockService {
   private readonly now: () => number;
   private readonly ownHosts: string[];
   private readonly relayFeedHosts: string[];
-  private readonly outboundStreamKey: string | undefined;
+  private readonly outboundStreamKeys: string[];
+  private reviewTimer: NodeJS.Timeout | null = null;
   private current = FederationBlockSet.empty();
   private enforceAfterMs: number | null = null;
   private readonly timers: NodeJS.Timeout[] = [];
@@ -186,7 +191,9 @@ export class FederationBlockService {
     this.now = options.now ?? Date.now;
     this.ownHosts = options.ownHosts.map((host) => host.toLowerCase()).filter(Boolean);
     this.relayFeedHosts = (options.relayFeedHosts ?? []).map((host) => host.toLowerCase()).filter(Boolean);
-    this.outboundStreamKey = options.outboundStreamKey;
+    this.outboundStreamKeys = [options.outboundStreamKey, options.outboundDlqStreamKey].filter(
+      (key): key is string => typeof key === "string" && key.length > 0,
+    );
   }
 
   get mode(): FederationBlocklistConfig["mode"] {
@@ -228,6 +235,25 @@ export class FederationBlockService {
 
   stop(): void {
     for (const timer of this.timers.splice(0)) clearInterval(timer);
+    if (this.reviewTimer) clearTimeout(this.reviewTimer);
+    this.reviewTimer = null;
+  }
+
+  /** Just before the first report window ends, recompile with the relationships seen during it. */
+  private scheduleReviewAtWindowEnd(): void {
+    if (this.reviewTimer || this.config.mode !== "enforce" || this.enforceAfterMs === null) return;
+    const delay = this.enforceAfterMs - REVIEW_LEAD_MS - this.now();
+    if (delay <= 0) return;
+    this.reviewTimer = setTimeout(() => {
+      this.reviewTimer = null;
+      void this.recompileFromStored().catch((error) => this.logError("review at report window end", error));
+    }, delay);
+    this.reviewTimer.unref?.();
+  }
+
+  /** Recompiles now from the stored lists (no downloads); tests and the report window's end use it. */
+  async recompile(): Promise<void> {
+    await this.recompileFromStored();
   }
 
   private install(): void {
@@ -260,6 +286,7 @@ export class FederationBlockService {
     if (!snapshot || !Array.isArray(snapshot.entries)) return false;
     this.current = new FederationBlockSet(snapshot);
     this.install();
+    this.scheduleReviewAtWindowEnd();
     logger.info("Federation block lists loaded", {
       version: snapshot.version,
       entries: snapshot.entries.length,
@@ -368,16 +395,23 @@ export class FederationBlockService {
     const since = this.now() - PEER_WINDOW_MS;
     await this.redis.zremrangebyscore(FEDERATION_PEERS_KEY, 0, since).catch(() => 0);
     let peers = await this.redis.zrangebyscore(FEDERATION_PEERS_KEY, since, "+inf");
-    if (peers.length === 0 && this.outboundStreamKey) {
+    if (peers.length === 0 && this.outboundStreamKeys.length > 0) {
       peers = await this.bootstrapPeersFromOutbound();
     }
     return [...new Set([...peers, ...this.relayFeedHosts])];
   }
 
-  /** First run: the servers in recent outbound deliveries, from the outbound stream itself. */
+  /**
+   * First run: servers in pending and dead-lettered outbound deliveries. Delivered entries are deleted on ack,
+   * so this is partial; the report window fills the rest (deliveries still go out then, and each one records
+   * its server), and the window's end recompiles with what it saw before anything is enforced.
+   */
   private async bootstrapPeersFromOutbound(): Promise<string[]> {
     try {
-      const entries = await this.redis.xrevrange(this.outboundStreamKey!, "+", "-", "COUNT", BOOTSTRAP_OUTBOUND_SCAN);
+      const entries: Array<[string, string[]]> = [];
+      for (const key of this.outboundStreamKeys) {
+        entries.push(...(await this.redis.xrevrange(key, "+", "-", "COUNT", BOOTSTRAP_OUTBOUND_SCAN).catch(() => [])));
+      }
       const domains = new Set<string>();
       for (const [, fields] of entries) {
         for (let i = 0; i + 1 < fields.length; i += 2) {
@@ -444,12 +478,12 @@ export class FederationBlockService {
 
     // Held for review: a list block (not a manual one) that is new and would cut a relationship.
     const [known, approved, heldRaw, relationships] = await Promise.all([
-      this.redis.smembers(KEYS.known),
+      this.redis.hgetall(KEYS.inForce),
       this.redis.smembers(KEYS.approved),
       this.redis.hgetall(KEYS.held),
       this.relationshipHosts(),
     ]);
-    const knownSet = new Set(known);
+    const inForce = new Map(Object.entries(known));
     const approvedSet = new Set(approved);
     const held = new Map<string, HeldBlock>();
     for (const [domain, raw] of Object.entries(heldRaw)) {
@@ -473,9 +507,11 @@ export class FederationBlockService {
         merged.delete(entry.domain);
         continue;
       }
-      // A block already in force stays in force; a new one (or one returning after it was dropped) that
-      // would cut a relationship waits for review.
-      if (knownSet.has(entry.domain) || cut.length === 0) continue;
+      // A block already in force at the same or a higher severity stays; a new one, one returning after it
+      // was dropped, or a limit becoming a suspension, waits for review when it would cut a relationship.
+      const prior = inForce.get(entry.domain);
+      const escalates = prior === "silence" && entry.severity === "suspend";
+      if ((prior && !escalates) || cut.length === 0) continue;
       newlyHeld.push(entry.domain);
       held.set(entry.domain, {
         domain: entry.domain,
@@ -497,19 +533,6 @@ export class FederationBlockService {
     }
     await this.redis.del(KEYS.held);
     for (const [domain, entry] of held) await this.redis.hset(KEYS.held, domain, JSON.stringify(entry));
-    // "known" is exactly what is in force after this compile, so a block that leaves and later returns is new.
-    const enforcedDomains = [...merged.keys()];
-    await this.redis.del(KEYS.known);
-    if (enforcedDomains.length > 0) await this.redis.sadd(KEYS.known, ...enforcedDomains);
-
-    const version = await this.redis.incr(FEDERATION_BLOCKS_VERSION_KEY);
-    const snapshot: CompiledBlockSnapshot = {
-      version,
-      compiledAt: at,
-      entries: [...merged.values()].sort((left, right) => left.domain.localeCompare(right.domain)),
-      allow,
-    };
-    await this.redis.set(FEDERATION_BLOCKS_SNAPSHOT_KEY, JSON.stringify(snapshot));
     // The first snapshot with list data opens the report window; later ones keep the date. A start where
     // every download failed opens nothing, so the window still runs once the lists do arrive.
     if (states.some((state) => state.rows.length > 0)) {
@@ -519,6 +542,26 @@ export class FederationBlockService {
         "NX",
       );
     }
+    // "In force" is exactly what this compile enforces, so a block that leaves and later returns is new. It is
+    // written only once enforcement is due: during the report window nothing is in force, and the window's end
+    // recompiles with the relationships seen meanwhile.
+    const rawEnforceAfter = await this.redis.get(FEDERATION_BLOCKS_ENFORCE_AFTER_KEY);
+    const enforceAfter = rawEnforceAfter ? Date.parse(rawEnforceAfter) : NaN;
+    const enforcementDue = this.config.mode === "enforce" && Number.isFinite(enforceAfter) &&
+      this.now() >= enforceAfter - REVIEW_LEAD_MS;
+    if (enforcementDue) {
+      await this.redis.del(KEYS.inForce);
+      for (const entry of merged.values()) await this.redis.hset(KEYS.inForce, entry.domain, entry.severity);
+    }
+
+    const version = await this.redis.incr(FEDERATION_BLOCKS_VERSION_KEY);
+    const snapshot: CompiledBlockSnapshot = {
+      version,
+      compiledAt: at,
+      entries: [...merged.values()].sort((left, right) => left.domain.localeCompare(right.domain)),
+      allow,
+    };
+    await this.redis.set(FEDERATION_BLOCKS_SNAPSHOT_KEY, JSON.stringify(snapshot));
     const counts = {
       suspend: snapshot.entries.filter((entry) => entry.severity === "suspend").length,
       silence: snapshot.entries.filter((entry) => entry.severity === "silence").length,

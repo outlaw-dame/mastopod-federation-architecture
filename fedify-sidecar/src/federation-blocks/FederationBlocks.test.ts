@@ -8,6 +8,7 @@ import {
   isExcludedFromDiscovery,
   isFederationLimited,
   isFederationSuspended,
+  notePeerDomain,
   rejectsFederationMedia,
   resetFederationBlockSet,
 } from "./active.js";
@@ -284,6 +285,51 @@ describe("FederationBlockService", () => {
     const returned = await service.refresh();
     expect(returned.newlyHeld).toEqual(["bad.example.social"]);
     expect(isFederationSuspended("bad.example.social")).toBe(false);
+    service.stop();
+  });
+
+  it("reviews a limit that becomes a suspension when it would cut a relationship", async () => {
+    const redis = new FakeRedis();
+    const now = Date.now();
+    let dni = "#domain\nother.social\n";
+    const service = new FederationBlockService({
+      redis: redis as unknown as BlockRedis,
+      config: config({ reportWindowMs: 0 }),
+      ownHosts: [],
+      fetchImpl: (async (input: string | URL | Request) =>
+        new Response(String(input).includes("dni") ? dni : CARIAD)) as typeof fetch,
+      now: () => now,
+    });
+    await service.start();
+    await service.refresh();
+    expect(isFederationLimited("limited.social")).toBe(true);
+    await redis.zadd(FEDERATION_PEERS_KEY, now, "limited.social");
+    dni = "#domain\nother.social\nlimited.social\n";
+    expect((await service.refresh()).newlyHeld).toEqual(["limited.social"]);
+    expect(isFederationSuspended("limited.social")).toBe(false);
+    service.stop();
+  });
+
+  it("holds blocks for servers first seen during the report window before enforcing", async () => {
+    const redis = new FakeRedis();
+    let now = Date.parse("2026-12-21T14:00:00Z");
+    const service = new FederationBlockService({
+      redis: redis as unknown as BlockRedis,
+      config: config({ reportWindowMs: 30 * 60_000 }),
+      ownHosts: [],
+      fetchImpl: fetchFrom({ "dni.csv": DNI, "cariad.csv": CARIAD }),
+      now: () => now,
+    });
+    await service.start();
+    await service.refresh();
+    // A delivery during the window records its server (nothing is enforced yet, so it goes out).
+    notePeerDomain("bad.example.social");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    now += 29 * 60_000;
+    await service.recompile();
+    now += 2 * 60_000;
+    expect(isFederationSuspended("bad.example.social")).toBe(false);
+    expect(((await service.status()) as { counts: { held: number } }).counts.held).toBe(1);
     service.stop();
   });
 

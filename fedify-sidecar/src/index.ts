@@ -1246,6 +1246,7 @@ async function main() {
           ownHosts: hosts.ownHosts,
           relayFeedHosts: hosts.relayFeedHosts,
           outboundStreamKey: queueConfig.outboundStreamKey ?? "ap:queue:outbound:v1",
+          outboundDlqStreamKey: queueConfig.outboundDlqStreamKey ?? "ap:queue:dlq:outbound:v1",
         });
         await federationBlockService.start().catch((error: unknown) => {
           logger.error("Federation block lists did not start", {
