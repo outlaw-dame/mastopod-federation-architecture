@@ -212,13 +212,23 @@ export function activityPubTermFields(activity: Record<string, unknown>): { text
   if (!POST_TYPES.has(String(object["type"] ?? ""))) return { texts: [], hashtags: [] };
   const texts: string[] = [];
   // Content that isn't HTML (text/plain, text/markdown) is shown as written, so it is read as written.
-  const mediaType = typeof object["mediaType"] === "string" ? object["mediaType"].toLowerCase() : "text/html";
-  const isHtml = mediaType.startsWith("text/html") || mediaType.includes("xhtml");
+  const isHtml = (mediaType: unknown) => {
+    const type = typeof mediaType === "string" ? mediaType.toLowerCase() : "text/html";
+    return type.startsWith("text/html") || type.includes("xhtml");
+  };
+  const read = (value: string, html: boolean) => {
+    if (html) texts.push(htmlToText(value), ...htmlAttributeText(value));
+    else texts.push(value);
+  };
   for (const field of ["content", "contentMap", "summary", "summaryMap", "name", "nameMap"]) {
-    for (const value of strings(object[field])) {
-      if (!isHtml && (field === "content" || field === "contentMap")) texts.push(value);
-      else texts.push(htmlToText(value), ...htmlAttributeText(value));
-    }
+    const html = field === "content" || field === "contentMap" ? isHtml(object["mediaType"]) : true;
+    for (const value of strings(object[field])) read(value, html);
+  }
+  // The author's source (Markdown or plain text), which some readers show when there is no content.
+  const source = object["source"];
+  if (source && typeof source === "object" && !Array.isArray(source)) {
+    const record = source as Record<string, unknown>;
+    if (typeof record["content"] === "string") read(record["content"], isHtml(record["mediaType"] ?? "text/plain"));
   }
   // Poll options are read as part of the post.
   for (const field of ["oneOf", "anyOf"]) {

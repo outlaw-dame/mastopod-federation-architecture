@@ -95,6 +95,7 @@ describe("content terms", () => {
     // Inline image alt text, and plain-text content shown as written.
     expect(filter.match(activityPubTermFields({ type: "Create", object: { type: "Article", content: '<p>Clean</p><img src="a.png" alt="lolicon">' } }))?.term.key).toBe("lolicon");
     expect(filter.match(activityPubTermFields({ type: "Create", object: { type: "Article", mediaType: "text/plain", content: "<lolicon>" } }))?.term.key).toBe("lolicon");
+    expect(filter.match(activityPubTermFields({ type: "Create", object: { type: "Article", name: "Clean", source: { mediaType: "text/plain", content: "lolicon" } } }))?.term.key).toBe("lolicon");
     // A block break still separates words.
     expect(enforce().match(activityPubTermFields({ type: "Create", object: { type: "Note", content: "<p>Han</p><p>cock</p>" } }))?.term.key).toBe("cock");
     expect(enforce().match(activityPubTermFields({ type: "Create", object: { type: "Note", content: "<p>Han<b>cock</b></p>" } }))).toBeNull();
