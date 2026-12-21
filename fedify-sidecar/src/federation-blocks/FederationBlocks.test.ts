@@ -291,6 +291,25 @@ describe("FederationBlockService", () => {
     service.stop();
   });
 
+  it("does not hold a block whose only relationship is an allow-listed subdomain", async () => {
+    const redis = new FakeRedis();
+    const now = Date.now();
+    const service = new FederationBlockService({
+      redis: redis as unknown as BlockRedis,
+      config: config({ reportWindowMs: 0, allow: ["safe.bad.example.social"] }),
+      ownHosts: [],
+      fetchImpl: fetchFrom({ "dni.csv": DNI, "cariad.csv": CARIAD }),
+      now: () => now,
+    });
+    await redis.zadd(FEDERATION_PEERS_KEY, now, "safe.bad.example.social");
+    await service.start();
+    const result = await service.refresh();
+    expect(result.newlyHeld).toEqual([]);
+    expect(isFederationSuspended("x.bad.example.social")).toBe(true);
+    expect(isFederationSuspended("safe.bad.example.social")).toBe(false);
+    service.stop();
+  });
+
   it("reviews a limit that becomes a suspension when it would cut a relationship", async () => {
     const redis = new FakeRedis();
     const now = Date.now();

@@ -32,6 +32,7 @@ interface Snapshot {
   version: number;
   entries: SnapshotEntry[];
   allow: string[];
+  reviewed?: boolean;
 }
 
 export type ReadKey = (key: string) => Promise<string | null>;
@@ -59,13 +60,11 @@ export class MediaFederationBlocks {
   ) {}
 
   private async reload(): Promise<void> {
-    const [mode, rawVersion, rawEnforceAfter, reviewed] = await Promise.all([
+    const [mode, rawVersion, rawEnforceAfter] = await Promise.all([
       this.read(`${PREFIX}:mode`),
       this.read(`${PREFIX}:version`),
-      this.read(`${PREFIX}:enforce-after`),
-      this.read(`${PREFIX}:window-reviewed`)
+      this.read(`${PREFIX}:enforce-after`)
     ]);
-    this.windowReviewed = reviewed !== null;
     this.mode = mode ?? 'off';
     const enforceAfter = rawEnforceAfter ? Date.parse(rawEnforceAfter) : NaN;
     this.enforceAfter = Number.isFinite(enforceAfter) ? enforceAfter : Number.POSITIVE_INFINITY;
@@ -77,6 +76,8 @@ export class MediaFederationBlocks {
     if (!Array.isArray(snapshot.entries) || !Array.isArray(snapshot.allow)) return;
     this.entries = new Map(snapshot.entries.map((entry) => [entry.domain, entry]));
     this.allow = new Set(snapshot.allow);
+    // Lists are enforced only from a snapshot compiled after the report window's review.
+    this.windowReviewed = snapshot.reviewed === true;
     // The version of the snapshot actually read: if the sidecar bumped the version key before writing the new
     // snapshot, the next poll sees the mismatch and reads again.
     this.version = Number(snapshot.version);

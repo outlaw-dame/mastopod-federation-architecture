@@ -286,12 +286,10 @@ export class FederationBlockService {
 
   /** Reads the shared version; reloads the snapshot when it moved (or always, on start). */
   async reloadIfChanged(force: boolean): Promise<boolean> {
-    const [rawVersion, rawEnforceAfter, reviewed] = await Promise.all([
+    const [rawVersion, rawEnforceAfter] = await Promise.all([
       this.redis.get(FEDERATION_BLOCKS_VERSION_KEY),
       this.redis.get(FEDERATION_BLOCKS_ENFORCE_AFTER_KEY),
-      this.redis.get(KEYS.windowReviewed),
     ]);
-    this.windowReviewed = reviewed !== null;
     const enforceAfter = rawEnforceAfter ? Date.parse(rawEnforceAfter) : NaN;
     this.enforceAfterMs = Number.isFinite(enforceAfter) ? enforceAfter : null;
     const version = Number(rawVersion ?? 0);
@@ -299,6 +297,8 @@ export class FederationBlockService {
     const snapshot = parseJson<CompiledBlockSnapshot>(await this.redis.get(FEDERATION_BLOCKS_SNAPSHOT_KEY));
     if (!snapshot || !Array.isArray(snapshot.entries)) return false;
     this.current = new FederationBlockSet(snapshot);
+    // Reviewed travels with the snapshot itself, so enforcement never starts on an unreviewed one.
+    this.windowReviewed = snapshot.reviewed === true;
     this.install();
     this.scheduleReviewAtWindowEnd();
     logger.info("Federation block lists loaded", {
@@ -508,7 +508,10 @@ export class FederationBlockService {
     const at = isoNow(this.now);
     for (const entry of [...merged.values()]) {
       if (entry.sources.includes("manual") || approvedSet.has(entry.domain)) continue;
-      const cut = relationships.filter((host) => coveredBy(host, entry.domain, entry.exactOnly));
+      // An allow-listed host is never cut by this block (lookups exempt it), so it isn't a reason to hold it.
+      const cut = relationships.filter(
+        (host) => coveredBy(host, entry.domain, entry.exactOnly) && !allowSet.isAllowed(host),
+      );
       const previous = held.get(entry.domain);
       if (previous) {
         // Held until approved, allowed, or dropped by its lists, even once the relationship ages out.
@@ -566,7 +569,6 @@ export class FederationBlockService {
     if (enforcementDue) {
       await this.redis.del(KEYS.inForce);
       for (const entry of merged.values()) await this.redis.hset(KEYS.inForce, entry.domain, entry.severity);
-      await this.redis.set(KEYS.windowReviewed, isoNow(this.now));
     }
 
     const version = await this.redis.incr(FEDERATION_BLOCKS_VERSION_KEY);
@@ -575,8 +577,11 @@ export class FederationBlockService {
       compiledAt: at,
       entries: [...merged.values()].sort((left, right) => left.domain.localeCompare(right.domain)),
       allow,
+      reviewed: enforcementDue,
     };
     await this.redis.set(FEDERATION_BLOCKS_SNAPSHOT_KEY, JSON.stringify(snapshot));
+    // Kept for status only; readers go by the snapshot's own reviewed flag.
+    if (enforcementDue) await this.redis.set(KEYS.windowReviewed, isoNow(this.now));
     const counts = {
       suspend: snapshot.entries.filter((entry) => entry.severity === "suspend").length,
       silence: snapshot.entries.filter((entry) => entry.severity === "silence").length,

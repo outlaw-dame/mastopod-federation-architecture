@@ -8,6 +8,7 @@ import { MediaFederationBlocks } from '../src/remote/federationBlocks.ts';
 
 const snapshot = JSON.stringify({
   version: 3,
+  reviewed: true,
   allow: ['threads.net'],
   entries: [
     { domain: 'bad.social', severity: 'suspend', rejectMedia: true, exactOnly: false },
@@ -24,7 +25,7 @@ function reader(values: Record<string, string>) {
 
 test('refuses suspended and reject_media servers once enforcing', async () => {
   const blocks = new MediaFederationBlocks(
-    reader({ mode: 'enforce', version: '3', 'enforce-after': '2026-01-01T00:00:00Z', 'window-reviewed': '1', snapshot }),
+    reader({ mode: 'enforce', version: '3', 'enforce-after': '2026-01-01T00:00:00Z', snapshot }),
     () => Date.parse('2026-12-21T00:00:00Z')
   );
   assert.equal(await blocks.rejectsMediaFrom('files.bad.social'), true);
@@ -54,13 +55,13 @@ test('reads the snapshot again when the version key moved before the snapshot wa
     mode: 'enforce',
     version: '4',
     'enforce-after': '2026-01-01T00:00:00Z',
-    'window-reviewed': '1',
     snapshot // still version 3: the sidecar has bumped the key but not yet written version 4
   };
   const blocks = new MediaFederationBlocks(reader(values), () => now);
   assert.equal(await blocks.rejectsMediaFrom('new.social'), false);
   values.snapshot = JSON.stringify({
     version: 4,
+    reviewed: true,
     allow: [],
     entries: [{ domain: 'new.social', severity: 'suspend', rejectMedia: true, exactOnly: false }]
   });
@@ -71,6 +72,7 @@ test('reads the snapshot again when the version key moved before the snapshot wa
 test('a parent suspension wins over a child entry, and manual blocks apply before the report window ends', async () => {
   const layered = JSON.stringify({
     version: 1,
+    reviewed: true,
     allow: [],
     entries: [
       { domain: 'bad.social', severity: 'suspend', rejectMedia: true, exactOnly: false, sources: ['dni'] },
@@ -79,7 +81,7 @@ test('a parent suspension wins over a child entry, and manual blocks apply befor
     ]
   });
   const now = () => Date.parse('2026-12-21T00:00:00Z');
-  const enforced = new MediaFederationBlocks(reader({ mode: 'enforce', version: '1', 'enforce-after': '2026-01-01T00:00:00Z', 'window-reviewed': '1', snapshot: layered }), now);
+  const enforced = new MediaFederationBlocks(reader({ mode: 'enforce', version: '1', 'enforce-after': '2026-01-01T00:00:00Z', snapshot: layered }), now);
   assert.equal(await enforced.rejectsMediaFrom('x.sub.bad.social'), true);
   const early = new MediaFederationBlocks(reader({ mode: 'enforce', version: '1', snapshot: layered }), now);
   assert.equal(await early.rejectsMediaFrom('bad.social'), false);
@@ -93,14 +95,16 @@ test('a policy store that never answers does not hold a media fetch for long', a
   assert.ok(Date.now() - started < 3_000);
 });
 
-test('waits for the report window review, with a 10-minute failsafe', async () => {
+test('enforces lists only from a reviewed snapshot, with a 10-minute failsafe', async () => {
   const base = Date.parse('2026-12-21T00:00:00Z');
   let now = base + 60_000;
+  const unreviewed = JSON.stringify({ ...JSON.parse(snapshot), reviewed: false });
   const blocks = new MediaFederationBlocks(
-    reader({ mode: 'enforce', version: '3', 'enforce-after': new Date(base).toISOString(), snapshot }),
+    reader({ mode: 'enforce', version: '3', 'enforce-after': new Date(base).toISOString(), snapshot: unreviewed }),
     () => now
   );
   assert.equal(await blocks.rejectsMediaFrom('bad.social'), false);
   now = base + 11 * 60_000;
   assert.equal(await blocks.rejectsMediaFrom('bad.social'), true);
 });
+

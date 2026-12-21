@@ -36,6 +36,11 @@ export interface CompiledBlockSnapshot {
   entries: CompiledBlockEntry[];
   /** Hosts that are never blocked by a list (their subdomains included). */
   allow: string[];
+  /**
+   * Set on snapshots compiled once the first report window's relationship review was due. Readers enforce the
+   * lists only from such a snapshot, so the review and the entries it held take effect together.
+   */
+  reviewed?: boolean;
 }
 
 export function hostOf(value: string): string | null {
