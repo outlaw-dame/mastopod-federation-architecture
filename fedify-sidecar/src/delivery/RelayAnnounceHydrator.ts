@@ -17,7 +17,8 @@
  *     size cap, deadline, redirect re-checks, blocked domains and subject
  *     policy on the URL and on the document's authors, signed as the relay
  *     (instance) actor;
- *   - the fetched object's `id` is exactly the announced URL;
+ *   - the fetched object's `id` is exactly the announced URL, or, when the announced URL served a copy
+ *     whose `id` is on another host, the object read again from that id has exactly that id (one hop);
  *   - every `attributedTo` is an https URI on the object's own host;
  *   - the object is a Note / Article / Page addressed to as:Public in `to`;
  *   - the caller's `screen` hook (domain block, MRF subject policy, spam) on
@@ -155,6 +156,8 @@ export class RelayAnnounceHydrator {
     this.inFlight++;
     let holdsClaim = false;
     let keepClaim = true;
+    // The origin id claimed for a copied post; given back with the copy's claim on any failed exit.
+    let originClaim: string | null = null;
     try {
       if (this.deps.claims) {
         let claimed: boolean;
@@ -187,13 +190,59 @@ export class RelayAnnounceHydrator {
         return { status: "rejected", reason: "fetch-failed", detail: fetched.reason };
       }
 
-      const verdict = await this.verify(objectUrl, fetched.body, screen);
+      // A server that announces its cached copy of someone else's post (Bonfire, for one) serves that
+      // copy under the post's own id on its origin. The origin is the source of truth, so the post is
+      // read once more from that id and must be served there under the same id; one hop only.
+      let canonicalUrl = objectUrl;
+      let body: unknown = fetched.body;
+      const servedId = canonicalIdOnOtherHost(objectUrl, body);
+      if (servedId) {
+        if (this.deps.claims) {
+          let claimed: boolean;
+          try {
+            claimed = await this.deps.claims.claim(servedId);
+          } catch (error) {
+            this.deps.onClaimError?.(error);
+            claimed = true;
+          }
+          if (!claimed) return { status: "skipped", reason: "duplicate" };
+          originClaim = servedId;
+        }
+        // A transient origin failure gives both claims back (the copy's and the origin's, in `finally`),
+        // so a later relay copy retries, as after a transient first fetch.
+        const releaseOrigin = () => {
+          keepClaim = false;
+        };
+        // RemoteFetchService already follows a cross-origin id to its home server and verifies it there;
+        // its finalUrl then sits on the origin, and that body is reused rather than read a second time.
+        const verifiedAtOrigin = sameHost(fetched.finalUrl, servedId);
+        let origin: RemoteFetchResult;
+        try {
+          origin = verifiedAtOrigin ? fetched : await this.deps.fetch({ url: servedId });
+        } catch (error) {
+          releaseOrigin();
+          return { status: "rejected", reason: "fetch-failed", detail: errorMessage(error) };
+        }
+        if (!origin.ok) {
+          if (
+            TRANSIENT_FETCH_REFUSALS.has(origin.reason) ||
+            (origin.reason === "remote-status" && (origin.status >= 500 || origin.status === 429))
+          ) {
+            releaseOrigin();
+          }
+          return { status: "rejected", reason: "fetch-failed", detail: origin.reason };
+        }
+        canonicalUrl = servedId;
+        body = origin.body;
+      }
+
+      const verdict = await this.verify(canonicalUrl, body, screen);
       if ("status" in verdict) return verdict;
       return {
         status: "hydrated",
         activity: { ...activity, object: verdict.object },
         object: verdict.object,
-        objectId: objectUrl,
+        objectId: canonicalUrl,
         authorUri: verdict.authorUri,
       };
     } catch (error) {
@@ -203,6 +252,9 @@ export class RelayAnnounceHydrator {
       this.inFlight--;
       if (holdsClaim && !keepClaim && this.deps.claims) {
         await this.deps.claims.release(objectUrl).catch((error: unknown) => this.deps.onClaimError?.(error));
+      }
+      if (originClaim && !keepClaim && this.deps.claims) {
+        await this.deps.claims.release(originClaim).catch((error: unknown) => this.deps.onClaimError?.(error));
       }
     }
   }
@@ -253,6 +305,27 @@ export class RelayAnnounceHydrator {
     }
 
     return { object, authorUri };
+  }
+}
+
+/**
+ * The id the announced URL's server gave the document, when it is an https URL on another host: the
+ * announced URL was a copy, and the document's own id is where its origin serves it. Null otherwise.
+ */
+function canonicalIdOnOtherHost(objectUrl: string, body: unknown): string | null {
+  if (!isRecord(body) || typeof body["id"] !== "string" || body["id"] === objectUrl) return null;
+  const servedId = parseHttpsUrl(body["id"].trim());
+  if (!servedId || servedId !== body["id"]) return null;
+  return new URL(servedId).host.toLowerCase() !== new URL(objectUrl).host.toLowerCase() ? servedId : null;
+}
+
+function sameHost(a: string, b: string): boolean {
+  try {
+    const left = new URL(a);
+    const right = new URL(b);
+    return left.protocol === right.protocol && left.host.toLowerCase() === right.host.toLowerCase();
+  } catch {
+    return false;
   }
 }
 
