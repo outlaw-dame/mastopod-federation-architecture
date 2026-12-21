@@ -94,6 +94,29 @@ describe("saved feeds through the service", () => {
     expect(notifier.notify).not.toHaveBeenCalled();
   });
 
+  it("a pin that read the preferences first never puts them back over a Bluesky app's write", async () => {
+    const store = new InMemoryAtActorPreferencesStore();
+    // Every read waits a little, so without one queue the pin would read, the app would write, and the pin
+    // would then write its older list over the app's.
+    const slowStore = {
+      get: async (did: string) => {
+        const value = await store.get(did);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return value;
+      },
+      put: (did: string, prefs: any) => store.put(did, prefs),
+    };
+    const prefs = new AtActorPreferencesService({ store: slowStore, identityRepo });
+    const adult = { $type: "app.bsky.actor.defs#adultContentPref", enabled: true };
+    await Promise.all([
+      prefs.updateSavedFeed(binding.canonicalAccountId, { type: "feed", value: FEED, pinned: true }),
+      prefs.putPreferences({ canonicalAccountId: binding.canonicalAccountId, did: ALICE, scope: "app_password_restricted" }, [adult]),
+    ]);
+    // The app's put replaces every preference it can see, so it wins whichever ran first.
+    const stored = (await store.get(ALICE))!;
+    expect(stored.some((pref) => pref["$type"] === "app.bsky.actor.defs#adultContentPref")).toBe(true);
+  });
+
   it("a Bluesky app sees the pins", async () => {
     const { prefs } = service();
     await prefs.updateSavedFeed(binding.canonicalAccountId, { type: "feed", value: FEED, pinned: true });

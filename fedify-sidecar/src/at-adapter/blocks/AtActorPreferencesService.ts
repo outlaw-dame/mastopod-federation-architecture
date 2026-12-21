@@ -201,10 +201,14 @@ export class AtActorPreferencesService {
     if (caller.scope !== 'full' && next.some((pref) => prefType(pref) === PERSONAL_DETAILS_PREF)) {
       throw new AtPreferencesError(400, 'InvalidRequest', 'Do not have authorization to set preferences.');
     }
-    const kept = caller.scope === 'full'
-      ? []
-      : ((await this.deps.store.get(binding.atprotoDid)) ?? []).filter((pref) => !visibleTo(caller.scope, pref));
-    await this.deps.store.put(binding.atprotoDid, [...kept, ...next]);
+    // In the same per-account queue as the Pod's changes, so a saved-feed or labeler change that read the
+    // preferences before this write can't put the older list back over it.
+    await this.serialized(binding.atprotoDid, async () => {
+      const kept = caller.scope === 'full'
+        ? []
+        : ((await this.deps.store.get(binding.atprotoDid)) ?? []).filter((pref) => !visibleTo(caller.scope, pref));
+      await this.deps.store.put(binding.atprotoDid, [...kept, ...next]);
+    });
     await this.announce(binding);
   }
 
