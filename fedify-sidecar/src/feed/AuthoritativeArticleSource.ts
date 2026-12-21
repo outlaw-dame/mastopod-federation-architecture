@@ -113,7 +113,7 @@ export class AuthoritativeArticleSource {
     if (!verified.ok || verified.post.authorUri !== authorId || verified.post.visibility !== "public") return { status: "not_allowed" };
     const record = verified.post.object;
     if (!hasType(record["type"], ARTICLE_TYPES)) return { status: "unsupported" };
-    // Actor consent is current too, even when the object explicitly opts in.
+    // The actor is read fresh too: its opt-out tags count even when the object opts in.
     const actorResponse = await this.deps.fetchAp({ url: authorId, bypassCache: true });
     if (!actorResponse.ok || actorResponse.cached || secureOrigin(actorResponse.finalUrl) !== secureOrigin(authorId)) {
       return { status: "unavailable" };

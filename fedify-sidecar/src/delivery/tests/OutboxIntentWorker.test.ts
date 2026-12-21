@@ -121,6 +121,7 @@ describe("OutboxIntentWorker", () => {
     const objectId = new URL("/notes/private-now", base.actorUri).toString();
     const edit = (type: string): OutboxIntent => ({
       ...base,
+      targets: [], // nobody on another server follows the author
       activity: JSON.stringify({ id: base.activityId, type, actor: base.actorUri, to: followers,
         object: { id: objectId, type: "Note", attributedTo: base.actorUri, content: "secret", to: followers } }),
       meta: { visibility: "followers", isPublicActivity: false } as any,

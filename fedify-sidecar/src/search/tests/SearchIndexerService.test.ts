@@ -356,6 +356,43 @@ describe('SearchIndexerService pipeline — FEP-268d consent gate', () => {
     expect(osClient.getAll()[0]!.text).toBe('Hello world');
   });
 
+  it('keeps only posts marked searchable when their author turns account search off', async () => {
+    const setup = async () => {
+      const pipeline = buildPipeline();
+      await pipeline.projector.onApFirehoseEvent(makeCreateNote());
+      const marked = makeCreateNote({ meta: undefined });
+      Object.assign(marked.activity.object, {
+        id: 'https://pod.example/alice/notes/2', searchableBy: 'https://www.w3.org/ns/activitystreams#Public',
+      });
+      await pipeline.projector.onApFirehoseEvent(marked);
+      expect(pipeline.osClient.getAll()).toHaveLength(2);
+      const account = (profile: Record<string, unknown>) => pipeline.projector.onApFirehoseEvent({
+        origin: 'local', actorUri: 'https://pod.example/alice',
+        activity: { type: 'Update', actor: 'https://pod.example/alice',
+          object: { id: 'https://pod.example/alice', type: 'Person', ...profile } },
+      });
+      return { ...pipeline, marked, account };
+    };
+
+    const off = await setup();
+    await off.account({ indexable: false });
+    expect(off.osClient.getAll().map(doc => doc.ap?.objectUri)).toEqual(['https://pod.example/alice/notes/2']);
+
+    // An opt-out tag on the profile is respected for every post.
+    const tagged = await setup();
+    await tagged.account({ indexable: false, summary: '#NoIndex' });
+    expect(tagged.osClient.getAll()).toHaveLength(0);
+
+    // Taking the post's own choice back, with nothing else changed, makes it follow the account again.
+    const undone = await setup();
+    const edit = makeCreateNote();
+    Object.assign(edit.activity, { type: 'Update' });
+    Object.assign(edit.activity.object, { id: 'https://pod.example/alice/notes/2', attributedTo: 'https://pod.example/alice' });
+    await undone.projector.onApFirehoseEvent(edit);
+    await undone.account({ indexable: false });
+    expect(undone.osClient.getAll()).toHaveLength(0);
+  });
+
   it('removes existing documents when an actor revokes public search consent', async () => {
     const { osClient, projector } = buildPipeline();
 

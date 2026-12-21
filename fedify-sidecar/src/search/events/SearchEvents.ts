@@ -57,6 +57,9 @@ export interface SearchPublicUpsertV1 {
     publicationUri?: string;
   };
 
+  /** The post itself says it is searchable, whatever its author's account says (FEP-268d). */
+  searchableByPost?: boolean;
+
   relations?: {
     replyToStableId?: string;
     quoteOfStableId?: string;
@@ -142,6 +145,8 @@ export interface SearchPublicDeleteByAuthorV1 {
     did?: string;
     handle?: string;
   };
+  /** Keep the posts whose own searchableBy made them searchable. */
+  keepSearchableByPost?: boolean;
   reason: 'search_consent_revoked' | 'account_deactivated' | 'moderation';
   deleteMode: 'soft' | 'hard';
   deletedAt: string;

@@ -169,6 +169,7 @@ export const PublicContentMapping = {
         },
       },
 
+      searchableByPost: { type: 'boolean' },
       isDeleted: { type: 'boolean' },
     },
   },

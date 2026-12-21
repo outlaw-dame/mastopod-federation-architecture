@@ -90,14 +90,13 @@ describe("searchConsent", () => {
       actorIndexable: true,
     });
   });
-  it("honours profile opt-out tags and conflicting account flags even with public object consent", () => {
+  it("honours profile opt-out tags even with public object consent", () => {
     for (const actor of [
       { indexable: true, summary: "<p>Writer #NoIndex</p>" },
       { indexable: true, tag: [{ type: "Hashtag", name: "#NoBots" }] },
       { indexable: true, summary: "#NoSearch" },
       { indexable: true, summary: "#NoScrape" },
-      { indexable: false },
-      { indexable: true, "toot:indexable": false },
+      { indexable: false, summary: "#NoAI" },
       { indexable: true, noindex: true },
     ]) {
       const object = { to: [AS_PUBLIC], searchableBy: AS_PUBLIC };
@@ -106,6 +105,23 @@ describe("searchConsent", () => {
       expect(normalizePublicSearchConsent({ ...consent, isPublic: true })?.isPublic).toBe(false);
       expect(isPublicSearchIndexable(object, { consent })).toBe(false);
     }
+  });
+
+  it("lets a post's own searchableBy go before its author's indexable (FEP-268d)", () => {
+    const post = { to: [AS_PUBLIC], searchableBy: AS_PUBLIC };
+    const attributedToActor = { indexable: false };
+    const consent = resolvePublicSearchConsent(post, { attributedToActor });
+    expect(consent).toMatchObject({ isPublic: true, source: "object_searchableBy", actorIndexable: false });
+    expect(consent.policyOptOut).toBeUndefined();
+    expect(normalizePublicSearchConsent(JSON.parse(JSON.stringify(consent)))?.isPublic).toBe(true);
+    expect(isPublicSearchIndexable(post, { attributedToActor })).toBe(true);
+    for (const other of [
+      { to: [AS_PUBLIC] },
+      { ...post, searchableBy: "https://a.example/users/alice" },
+      { ...post, content: "#NoIndex" },
+      { ...post, to: [], cc: [AS_PUBLIC] },
+      { ...post, to: ["https://a.example/users/alice/followers"] },
+    ]) expect(isPublicSearchIndexable(other, { attributedToActor })).toBe(false);
   });
 
   it("excludes unlisted content, unknown consent and exact post-level opt-out tags", () => {
@@ -143,6 +159,7 @@ describe("searchConsent", () => {
     const post = { id: "https://a.example/notes/1", type: "Note", attributedTo: alice, to: followers };
     const update = { type: "Update", actor: alice, to: followers, object: post };
     expect(postMadePrivate(update, alice)).toBe(post.id);
+    expect(postMadePrivate({ ...update, object: { ...post, attributedTo: undefined } }, alice)).toBe(post.id);
     for (const other of [
       { ...update, type: "Create" },
       { ...update, cc: "as:Public" },

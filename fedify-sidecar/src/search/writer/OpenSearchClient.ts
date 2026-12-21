@@ -117,7 +117,7 @@ export class DefaultOpenSearchClient implements IOpenSearchClient {
     apUri?: string;
     did?: string;
     handle?: string;
-  }): Promise<void> {
+  }, options: { keepSearchableByPost?: boolean } = {}): Promise<void> {
     const should = [
       author.canonicalId ? { term: { 'author.canonicalId': author.canonicalId } } : null,
       author.apUri ? { term: { 'author.apUri': author.apUri } } : null,
@@ -125,7 +125,13 @@ export class DefaultOpenSearchClient implements IOpenSearchClient {
       author.handle ? { term: { 'author.handle': author.handle } } : null,
     ].filter(Boolean);
     if (should.length === 0) return;
-    await deleteLifecycleProjection(this.client, this.indexName, { bool: { should, minimum_should_match: 1 } });
+    await deleteLifecycleProjection(this.client, this.indexName, {
+      bool: {
+        should,
+        minimum_should_match: 1,
+        ...(options.keepSearchableByPost ? { must_not: [{ term: { searchableByPost: true } }] } : {}),
+      },
+    });
   }
 
   async deleteByPublication(publicationUri: string): Promise<void> {
@@ -188,8 +194,9 @@ export class InMemoryOpenSearchClient implements IOpenSearchClient {
     apUri?: string;
     did?: string;
     handle?: string;
-  }): Promise<void> {
+  }, options: { keepSearchableByPost?: boolean } = {}): Promise<void> {
     for (const [id, doc] of this.docs.entries()) {
+      if (options.keepSearchableByPost && doc.searchableByPost === true) continue;
       if (
         (author.canonicalId && doc.author?.canonicalId === author.canonicalId) ||
         (author.apUri && doc.author?.apUri === author.apUri) ||

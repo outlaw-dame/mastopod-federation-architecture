@@ -161,12 +161,17 @@ function booleanFlag(value: unknown): boolean | null {
   return value === true || value === "true" ? true : value === false || value === "false" ? false : null;
 }
 
-/** Local public discovery exclusion; these community tags are not FEP terms. */
-export function hasPublicSearchOptOut(value: unknown): boolean {
+/**
+ * Local public discovery exclusion; these community tags are not FEP terms.
+ * ignoreIndexable: read only the tags and noindex, for an author whose post
+ * states its own searchableBy, which FEP-268d puts above the account's
+ * indexable.
+ */
+export function hasPublicSearchOptOut(value: unknown, options: { ignoreIndexable?: boolean } = {}): boolean {
   const record = asRecord(value);
   if (!record) return false;
   if (booleanFlag(record["noindex"]) === true ||
-      INDEXABLE_KEYS.some(key => booleanFlag(record[key]) === false)) return true;
+      (options.ignoreIndexable !== true && INDEXABLE_KEYS.some(key => booleanFlag(record[key]) === false))) return true;
   const tags = extractHashtagsFromActivityPubTags(record["tag"]);
   for (const field of ["summary", "content", "name"]) {
     const text = record[field];
@@ -217,7 +222,8 @@ export function postMadePrivate(activity: unknown, actorUri: string): string | n
   if (update?.["type"] !== "Update" || !post || !POST_TYPES.has(String(post["type"]))) return null;
   const id = post["id"];
   const authors = toArray(post["attributedTo"]).map((entry) => extractUriFromNode(entry));
-  if (typeof id !== "string" || authors.length !== 1 || authors[0] !== actorUri) return null;
+  // No stated author is fine: removal is still bound to the indexed author.
+  if (typeof id !== "string" || authors.length > 1 || (authors.length === 1 && authors[0] !== actorUri)) return null;
   if (post["to"] == null && post["cc"] == null) return null;
   if (isPublicAddressed(update) || isPublicAddressed(post)) return null;
   try {
@@ -240,7 +246,8 @@ export function resolvePublicSearchConsent(
   const actorDiscoverable = booleanFlag(actor?.["discoverable"] ?? actor?.["http://joinmastodon.org/ns#discoverable"]);
   const actorSearchableBy = getSearchableBy(actor);
   const actorIndexable = getIndexableValue(actor);
-  if (hasPublicSearchOptOut(actor) || hasPublicSearchOptOut(object)) {
+  if (hasPublicSearchOptOut(actor, { ignoreIndexable: includesPublic(objectSearchableBy) }) ||
+      hasPublicSearchOptOut(object)) {
     return { raw: [], isPublic: false, explicitlySet: true, source: "none",
       objectSearchableBy, actorSearchableBy, actorIndexable,
       actorIndexableExplicit: actorIndexable !== null, actorDiscoverable, policyOptOut: true };
@@ -348,7 +355,7 @@ export function normalizePublicSearchConsent(value: unknown): PublicSearchConsen
 
   return {
     raw: derivedRaw,
-    isPublic: record["policyOptOut"] !== true && actorIndexable !== false && record["isPublic"] !== false && derivedIsPublic,
+    isPublic: record["policyOptOut"] !== true && (actorIndexable !== false || source === "object_searchableBy") && record["isPublic"] !== false && derivedIsPublic,
     explicitlySet:
       typeof record["explicitlySet"] === "boolean" ? record["explicitlySet"] : source !== "none",
     source,
@@ -371,7 +378,10 @@ export function isPublicSearchIndexable(
 
   const record = asRecord(object);
   const publicInTo = toArray(record?.["to"]).some(entry => extractUriFromNode(entry) === AS_PUBLIC);
+  // FEP-268d: a post's own searchableBy goes before its author's indexable.
+  const postDecides = consent.source === "object_searchableBy";
   return publicInTo && consent.isPublic && consent.explicitlySet &&
-    consent.policyOptOut !== true && consent.actorIndexable !== false &&
-    !hasPublicSearchOptOut(object) && !hasPublicSearchOptOut(options.attributedToActor);
+    consent.policyOptOut !== true && (postDecides || consent.actorIndexable !== false) &&
+    !hasPublicSearchOptOut(object) &&
+    !hasPublicSearchOptOut(options.attributedToActor, { ignoreIndexable: postDecides });
 }

@@ -58,7 +58,7 @@ export interface PublicContentStore {
     apUri?: string;
     did?: string;
     handle?: string;
-  }): Promise<void>;
+  }, options?: { keepSearchableByPost?: boolean }): Promise<void>;
   /** Remove every document of a standard.site publication. */
   deleteByPublication?(publicationUri: string): Promise<void>;
 }
@@ -389,7 +389,7 @@ export class PublicContentIndexWriter {
   }
 
   async onDeleteByAuthor(event: SearchPublicDeleteByAuthorV1): Promise<void> {
-    await this.osClient.deleteByAuthor(event.author);
+    await this.osClient.deleteByAuthor(event.author, { keepSearchableByPost: event.keepSearchableByPost === true });
   }
 
   /**
@@ -587,6 +587,8 @@ export class PublicContentIndexWriter {
       // An explicit empty array clears previously indexed attachments.
       doc.mediaItems = event.media.items ?? [];
     }
+    // Written even when false: an edit can take the post's own choice back.
+    if (event.searchableByPost !== undefined) doc.searchableByPost = event.searchableByPost;
     if (event.ap) doc.ap = { ...doc.ap, ...event.ap };
     if (event.at) doc.at = { ...doc.at, ...event.at };
     if (!existingDoc) {
@@ -690,6 +692,7 @@ function sameContent(existing: PublicContentDocument, event: SearchPublicUpsertV
   return existing.text === c.text &&
     same(existing.contentKind, c.kind) &&
     (c.sourceSafety === undefined || same(existing.sourceSafety, c.sourceSafety)) &&
+    (event.searchableByPost === undefined || (existing.searchableByPost === true) === event.searchableByPost) &&
     (event.at?.cid === undefined || existing.at?.cid === event.at.cid) &&
     same(existing.title, c.title) &&
     same(existing.summary, c.summary) &&

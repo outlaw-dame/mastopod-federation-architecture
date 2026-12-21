@@ -114,7 +114,9 @@ export class ApSearchProjector {
       resolvePublicSearchConsent(object, { attributedToActor: authorDocument as any });
 
     // The object's own public addressing and explicit consent are required.
-    // Provider exclusions and account opt-outs are independent vetoes.
+    // Provider exclusions and opt-out tags are independent vetoes; an account's
+    // indexable: false yields to the post's own searchableBy (FEP-268d).
+    const postDecides = searchConsent.source === 'object_searchableBy';
     const objectSearchableBy = getSearchableBy(object);
     const metadataRestrictsObject = searchConsent.objectSearchableBy.length > 0 &&
       !searchConsent.objectSearchableBy.includes(AS_PUBLIC);
@@ -122,7 +124,7 @@ export class ApSearchProjector {
     const shouldIndex = event.meta?.isPublicIndexable !== false &&
       (!event.meta?.visibility || event.meta.visibility === 'public') &&
       !metadataRestrictsObject && !directObjectRestriction &&
-      !hasPublicSearchOptOut(authorDocument) &&
+      !hasPublicSearchOptOut(authorDocument, { ignoreIndexable: postDecides }) &&
       isPublicSearchIndexable(object, { consent: searchConsent });
 
     if (!shouldIndex) {
@@ -209,6 +211,7 @@ export class ApSearchProjector {
         tags: this.extractTags(object.tag, object.content)
       },
       relations,
+      searchableByPost: postDecides,
       ...(originCounts ? { engagement: originCounts } : {}),
       media: {
         hasMedia: mediaCount > 0,
@@ -308,6 +311,9 @@ export class ApSearchProjector {
           did: identity.atDid,
           // A mutable display handle is not an authority for bulk removal.
         },
+        // Turning account search off leaves posts marked searchable on their
+        // own; an opt-out tag or noindex on the profile removes everything.
+        keepSearchableByPost: !hasPublicSearchOptOut(actor, { ignoreIndexable: true }),
         reason: 'search_consent_revoked',
         deleteMode: 'hard',
         deletedAt: new Date().toISOString(),
