@@ -542,6 +542,62 @@ describe("Inbound worker — relay Announce hydration", () => {
     expect(redpanda.publishToStream2.mock.calls[0]![0].meta.relayHydration).toBeDefined();
   });
 
+  it("tries a relay post again later when it reached the shared inbox and its origin was slow", async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const { worker, redpanda, bridge } = setup({
+        relayActorUris: [RELAY],
+        fetch: async (): Promise<RemoteFetchResult> => {
+          calls += 1;
+          if (calls === 1) return { ok: false, status: 504, reason: "timeout" };
+          return { ok: true, status: 200, contentType: "application/activity+json", body: note(), finalUrl: NOTE_URL, cached: false };
+        },
+      });
+
+      await worker.run(envelope(relayAnnounce({ to: [PUBLIC] }), "/inbox"));
+      // The Pods get the delivery now; public streams get nothing unread.
+      expect(bridge.forwardInboundActivity).toHaveBeenCalledTimes(1);
+      expect(redpanda.publishToStream2).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(redpanda.publishToStream2).toHaveBeenCalledTimes(1);
+      expect(redpanda.publishToStream2.mock.calls[0]![0].meta.relayHydration).toBeDefined();
+      expect(bridge.forwardInboundActivity).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("tries a Create a relay passed on again later when its origin was busy", async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const { worker, redpanda } = setup({
+        relayActorUris: [RELAY],
+        fetch: async (): Promise<RemoteFetchResult> => {
+          calls += 1;
+          if (calls === 1) return { ok: false, status: 502, reason: "remote-status" };
+          return { ok: true, status: 200, contentType: "application/activity+json", body: note(), finalUrl: NOTE_URL, cached: false };
+        },
+      });
+      const create = { id: `${NOTE_URL}/activity`, type: "Create", actor: AUTHOR, to: [PUBLIC], object: note({ content: "<p>forged</p>" }) };
+      const forwarded = envelope(create, "/users/relay/inbox");
+      forwarded.verification = { source: "fedify-v2", actorUri: RELAY, verifiedAt: Date.now() } as any;
+
+      await worker.run(forwarded);
+      expect(redpanda.publishToStream2).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(redpanda.publishToStream2).toHaveBeenCalledTimes(1);
+      const event = redpanda.publishToStream2.mock.calls[0]![0];
+      expect(JSON.stringify(event.activity)).toContain("hello via relay");
+      expect(JSON.stringify(event.activity)).not.toContain("forged");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("does not fetch for an ordinary remote user's boost at a user inbox", async () => {
     const { worker, fetch, redpanda } = setup({ relayActorUris: [RELAY] });
 
