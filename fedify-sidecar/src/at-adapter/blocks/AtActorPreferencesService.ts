@@ -22,6 +22,13 @@ import type { IdentityBinding } from '../../core-domain/identity/IdentityBinding
 import { sanitizeJsonValue, SafeJsonError } from '../../utils/safe-json.js';
 import { isValidDid } from '../identity/HandleResolutionReader.js';
 import { isLocallyHostedBinding, type AtBlockChangeNotifier } from './AtBlockRelationService.js';
+import {
+  applySavedFeedChange,
+  savedFeedsOf,
+  SavedFeedError,
+  validateSavedFeedChange,
+  type SavedFeed,
+} from './AtSavedFeeds.js';
 
 export const PERSONAL_DETAILS_PREF = 'app.bsky.actor.defs#personalDetailsPref';
 export const LABELERS_PREF = 'app.bsky.actor.defs#labelersPref';
@@ -218,16 +225,67 @@ export class AtActorPreferencesService {
       throw new AtPreferencesError(400, 'InvalidRequest', `labelers must be an array of at most ${MAX_LABELERS} DIDs`);
     }
     const labelers = [...new Set(dids as string[])];
-    const current = await this.readEffectivePreferences(binding.atprotoDid);
-    const before = labelerDidsOf(current);
-    const changed = before.length !== labelers.length || before.some((did) => !labelers.includes(did));
-    if (changed) {
-      const others = current.filter((pref) => prefType(pref) !== LABELERS_PREF);
-      // Persist an explicit empty selection rather than silently reapplying defaults.
-      const next = [...others, { $type: LABELERS_PREF, labelers: labelers.map((did) => ({ did })) }];
-      await this.deps.store.put(binding.atprotoDid, next);
+    return this.serialized(binding.atprotoDid, async () => {
+      const current = await this.readEffectivePreferences(binding.atprotoDid);
+      const before = labelerDidsOf(current);
+      const changed = before.length !== labelers.length || before.some((did) => !labelers.includes(did));
+      if (changed) {
+        const others = current.filter((pref) => prefType(pref) !== LABELERS_PREF);
+        // Persist an explicit empty selection rather than silently reapplying defaults.
+        const next = [...others, { $type: LABELERS_PREF, labelers: labelers.map((did) => ({ did })) }];
+        await this.deps.store.put(binding.atprotoDid, next);
+      }
+      return { did: binding.atprotoDid, labelers, changed };
+    });
+  }
+
+  /** Internal (ActivityPods): the account's saved and pinned feeds (savedFeedsPrefV2, or Bluesky's defaults). */
+  async getSavedFeeds(canonicalAccountId: string): Promise<{ did: string; items: SavedFeed[] }> {
+    const binding = await this.requireHostedAccount(canonicalAccountId);
+    const preferences = await this.readEffectivePreferences(binding.atprotoDid);
+    return { did: binding.atprotoDid, items: savedFeedsOf(preferences).items };
+  }
+
+  /**
+   * Internal (ActivityPods): save, pin, unpin or remove one feed, keeping every
+   * other preference. Changes to one account run one at a time here, so two
+   * pins at once don't undo each other. Not announced back (the Pod is the origin).
+   */
+  async updateSavedFeed(canonicalAccountId: string, input: unknown): Promise<{ did: string; items: SavedFeed[]; changed: boolean }> {
+    const binding = await this.requireHostedAccount(canonicalAccountId);
+    let change;
+    try {
+      change = validateSavedFeedChange(input);
+    } catch (error) {
+      throw new AtPreferencesError(400, 'InvalidRequest', errorMessage(error));
     }
-    return { did: binding.atprotoDid, labelers, changed };
+    const did = binding.atprotoDid;
+    return this.serialized(did, async () => {
+      const current = await this.readEffectivePreferences(did);
+      let applied;
+      try {
+        applied = applySavedFeedChange(current, change);
+      } catch (error) {
+        if (error instanceof SavedFeedError) throw new AtPreferencesError(400, 'InvalidRequest', error.message);
+        throw error;
+      }
+      if (!applied) return { did, items: savedFeedsOf(current).items, changed: false };
+      await this.deps.store.put(did, validatePreferences(applied.preferences));
+      return { did, items: applied.items, changed: true };
+    });
+  }
+
+  private readonly queues = new Map<string, Promise<unknown>>();
+
+  private serialized<T>(key: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.queues.get(key) ?? Promise.resolve();
+    const run = previous.then(task, task);
+    const settled = run.then(() => undefined, () => undefined);
+    this.queues.set(key, settled);
+    void settled.then(() => {
+      if (this.queues.get(key) === settled) this.queues.delete(key);
+    });
+    return run;
   }
 
   private async readEffectivePreferences(did: string): Promise<AtPreferences> {
