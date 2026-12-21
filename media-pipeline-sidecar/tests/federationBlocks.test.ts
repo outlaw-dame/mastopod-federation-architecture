@@ -47,3 +47,22 @@ test('fetches as usual in report mode, before the report window ends, and when R
   }, now);
   assert.equal(await broken.rejectsMediaFrom('bad.social'), false);
 });
+
+test('reads the snapshot again when the version key moved before the snapshot was written', async () => {
+  let now = Date.parse('2026-12-21T00:00:00Z');
+  const values: Record<string, string> = {
+    mode: 'enforce',
+    version: '4',
+    'enforce-after': '2026-01-01T00:00:00Z',
+    snapshot // still version 3: the sidecar has bumped the key but not yet written version 4
+  };
+  const blocks = new MediaFederationBlocks(reader(values), () => now);
+  assert.equal(await blocks.rejectsMediaFrom('new.social'), false);
+  values.snapshot = JSON.stringify({
+    version: 4,
+    allow: [],
+    entries: [{ domain: 'new.social', severity: 'suspend', rejectMedia: true, exactOnly: false }]
+  });
+  now += 31_000;
+  assert.equal(await blocks.rejectsMediaFrom('new.social'), true);
+});

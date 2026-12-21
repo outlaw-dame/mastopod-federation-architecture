@@ -251,6 +251,29 @@ describe("FederationBlockService", () => {
     service.stop();
   });
 
+  it("opens the report window only once a list has arrived", async () => {
+    const redis = new FakeRedis();
+    let now = Date.parse("2026-12-21T14:00:00Z");
+    let body: string | number = 503;
+    const service = new FederationBlockService({
+      redis: redis as unknown as BlockRedis,
+      config: config({ reportWindowMs: 30 * 60_000, sources: [{ id: "dni", name: "DNI", url: "https://lists.example/dni.csv", severity: "suspend" }] }),
+      ownHosts: [],
+      fetchImpl: (async () => (typeof body === "number" ? new Response("", { status: body }) : new Response(body))) as typeof fetch,
+      now: () => now,
+    });
+    await service.start();
+    await service.refresh();
+    expect(await redis.get("federation:blocks:v1:enforce-after")).toBeNull();
+    now += 6 * 3_600_000;
+    body = DNI;
+    await service.refresh();
+    expect(isFederationSuspended("bad.example.social")).toBe(false);
+    now += 31 * 60_000;
+    expect(isFederationSuspended("bad.example.social")).toBe(true);
+    service.stop();
+  });
+
   it("never blocks this server's own host, by list or by hand", async () => {
     const redis = new FakeRedis();
     const service = new FederationBlockService({

@@ -27,7 +27,8 @@ export async function serverDomainBlocks(store: MRFAdminStore | null): Promise<s
   // Block lists (IFTAS and the like) suspend servers too, while they are enforced.
   if (isFederationBlockEnforcing()) {
     for (const entry of activeFederationBlockSet().list()) {
-      if (entry.severity === "suspend") domains.add(entry.domain);
+      // Exact-only entries (shared hosting) are left out: this answer is read as covering subdomains.
+      if (entry.severity === "suspend" && !entry.exactOnly) domains.add(entry.domain);
     }
   }
   if (!store) return [...domains].sort();

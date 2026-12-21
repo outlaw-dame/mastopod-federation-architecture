@@ -69,7 +69,9 @@ export class MediaFederationBlocks {
     if (!Array.isArray(snapshot.entries) || !Array.isArray(snapshot.allow)) return;
     this.entries = new Map(snapshot.entries.map((entry) => [entry.domain, entry]));
     this.allow = new Set(snapshot.allow);
-    this.version = version;
+    // The version of the snapshot actually read: if the sidecar bumped the version key before writing the new
+    // snapshot, the next poll sees the mismatch and reads again.
+    this.version = Number(snapshot.version);
   }
 
   private async fresh(): Promise<void> {

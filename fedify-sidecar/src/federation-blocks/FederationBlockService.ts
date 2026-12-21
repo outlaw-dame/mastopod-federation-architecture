@@ -490,12 +490,15 @@ export class FederationBlockService {
       allow,
     };
     await this.redis.set(FEDERATION_BLOCKS_SNAPSHOT_KEY, JSON.stringify(snapshot));
-    // The first snapshot ever opens the report window; later ones keep the date.
-    await this.redis.set(
-      FEDERATION_BLOCKS_ENFORCE_AFTER_KEY,
-      new Date(this.now() + this.config.reportWindowMs).toISOString(),
-      "NX",
-    );
+    // The first snapshot with list data opens the report window; later ones keep the date. A start where
+    // every download failed opens nothing, so the window still runs once the lists do arrive.
+    if (states.some((state) => state.rows.length > 0)) {
+      await this.redis.set(
+        FEDERATION_BLOCKS_ENFORCE_AFTER_KEY,
+        new Date(this.now() + this.config.reportWindowMs).toISOString(),
+        "NX",
+      );
+    }
     const counts = {
       suspend: snapshot.entries.filter((entry) => entry.severity === "suspend").length,
       silence: snapshot.entries.filter((entry) => entry.severity === "silence").length,
