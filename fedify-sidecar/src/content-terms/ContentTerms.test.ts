@@ -39,6 +39,9 @@ describe("content terms", () => {
     expect(hit(filter, "ｃｕｍ")?.term.key).toBe("cum");
     expect(hit(filter, "c0ck")?.term.key).toBe("cock");
     expect(hit(filter, "in 2026 we")).toBeNull();
+    // Markdown emphasis inside a word, as an ATProto post's Markdown renders it.
+    expect(hit(filter, "loli**con**")?.term.key).toBe("lolicon");
+    expect(hit(filter, "c_o_c_k")?.term.key).toBe("cock");
   });
 
   it("enforces always-reject terms in report mode, the rest only when enforcing", () => {

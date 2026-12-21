@@ -140,7 +140,9 @@ export class ContentTermFilter {
     const joined = input.texts.filter((text): text is string => typeof text === "string" && text.length > 0)
       .join("\n").slice(0, MAX_TEXT);
     const folded = joined ? foldText(joined) : "";
-    const variants = folded ? [...new Set([folded, foldStandIns(folded)])] : [];
+    // Also read with Markdown emphasis marks removed ("blocked**word**" renders as one word), and with stand-ins folded.
+    const unmarked = folded.replace(/[*_~`|]+/gu, "");
+    const variants = folded ? [...new Set([folded, foldStandIns(folded), unmarked, foldStandIns(unmarked)])] : [];
 
     let report: ContentTermMatch | null = null;
     for (const term of this.terms) {
