@@ -49,7 +49,7 @@ import type {
   VerifiedOriginPost,
 } from "../federation/conversation-backfill/ConversationBackfillService.js";
 import { verifyOriginPost } from "../federation/conversation-backfill/ConversationBackfillService.js";
-import { extractQuoteUri } from "../federation/conversation-backfill/apRefs.js";
+import { extractQuoteUri, readOriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
 import type { ConversationRecheck } from "../federation/conversation-backfill/ConversationRecheck.js";
 import type { OriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
 import type { OriginReconciliationService } from "../federation/origin-reconciliation/OriginReconciliationService.js";
@@ -2474,6 +2474,13 @@ export class InboundWorker {
       // Only replies start a pass: a new first post has no conversation yet.
       if (post && typeof post["id"] === "string" && author === verifiedActorUri && post["inReplyTo"]) {
         input = { deliveredPost: post };
+      } else if (
+        post && type === "Create" && typeof post["id"] === "string" && author === verifiedActorUri &&
+        this.config.conversationRecheck
+      ) {
+        // A followed account's new first post: replies from people nobody here follows won't be
+        // delivered to us, so look at its thread once more later, as for a hashtag relay's post.
+        void this.config.conversationRecheck.schedule("ap", post["id"] as string);
       }
     } else if (type === "Announce") {
       const hydrated = hydratedPost && typeof hydratedPost === "object" ? (hydratedPost as Record<string, unknown>) : null;
@@ -2528,16 +2535,88 @@ export class InboundWorker {
             ...(post.counts ? { counts: post.counts } : {}),
           },
         };
+        const create = originFetchedCreate(post);
         await this.redpanda.publishToStream2({
-          activity: originFetchedCreate(post),
+          activity: create,
           actorUri: post.authorUri,
           receivedAt: Date.now(),
           path: "conversation-backfill",
           meta,
           delivery: { forwarding: "skipped", recipientCount: 0, localRecipientCount: 0 },
         });
+        // Memory shows threads from its own store: the post and its origin's counts go there too.
+        await this.forwardToMemory(create, { requestId, source: "conversation-backfill", counts: post.counts });
       },
     };
+  }
+
+  /**
+   * A thread someone opened (in Memory, say): read it again from its origin, replies and counts
+   * included, within the backfill's own limits and cooldowns. Runs in the background; the reply
+   * only says whether a pass was started.
+   */
+  refreshConversation(postId: string): "started" | "unavailable" | "invalid" {
+    const service = this.config.conversationBackfillService;
+    if (!service) return "unavailable";
+    let url: URL;
+    try {
+      url = new URL(postId);
+    } catch {
+      return "invalid";
+    }
+    if (url.protocol !== "https:" || postId.length > 3072 || url.username || url.password) return "invalid";
+    url.hash = "";
+    const id = url.href;
+    service.trigger({ postId: id, includeNewThreads: true }, this.conversationBackfillSink(`open:${id}`)).catch((err: unknown) => {
+      logger.warn("[conversation-backfill] thread refresh error (swallowed)", {
+        postId: id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+    return "started";
+  }
+
+  /**
+   * Sends a public post read from its origin (relayed or backfilled) to Memory's AP webhook, with the
+   * counts its origin states. Never throws; a refusal (wrong address or secret) is logged and counted.
+   */
+  private async forwardToMemory(
+    activity: Record<string, unknown>,
+    options: { requestId: string; source: string; counts?: ReturnType<typeof readOriginEngagementCounts> },
+  ): Promise<void> {
+    const url = this.config.apRemoteWebhookUrl;
+    const secret = this.config.apRemoteWebhookSecret ?? "";
+    // Never forward without a real shared secret (index.ts checks this at startup too).
+    if (!url || secret.length < MIN_AP_BRIDGE_SECRET_LENGTH) return;
+    try {
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        "x-bridge-secret": secret,
+      };
+      // Memory records which relay brought a post; a backfilled post says how it was found instead.
+      if (/^https:\/\//.test(options.source)) headers["x-source-relay"] = options.source;
+      else headers["x-origin-fetch"] = options.source;
+      if (options.counts) {
+        headers["x-origin-counts"] = JSON.stringify({ ...options.counts, readAt: new Date().toISOString() });
+      }
+      const webhookResponse = await request(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(activity),
+        bodyTimeout: 5000,
+        headersTimeout: 5000,
+      });
+      releaseUndiciBody(webhookResponse.body);
+      const ok = webhookResponse.statusCode >= 200 && webhookResponse.statusCode < 300;
+      metrics.memoryApWebhookDeliveries.inc({ outcome: ok ? "delivered" : "refused" });
+      if (!ok) {
+        // A wrong address or secret answers 404/401 rather than failing to connect: say so.
+        logger.warn("Memory AP webhook refused a post", { requestId: options.requestId, status: webhookResponse.statusCode });
+      }
+    } catch (err: any) {
+      metrics.memoryApWebhookDeliveries.inc({ outcome: "failed" });
+      logger.warn("Failed to forward a post to memory AP webhook", { requestId: options.requestId, error: err?.message ?? String(err) });
+    }
   }
 
   /**
@@ -2601,43 +2680,13 @@ export class InboundWorker {
         activityType,
       });
     }
-    const memoryWebhookSecret = this.config.apRemoteWebhookSecret ?? "";
-    if (
-      this.config.apRemoteWebhookUrl
-      // Never forward without a real shared secret (index.ts checks this at startup too).
-      && memoryWebhookSecret.length >= MIN_AP_BRIDGE_SECRET_LENGTH
-      && publicPost
-      && !limitedOrigin
-    ) {
-      try {
-        const webhookResponse = await request(this.config.apRemoteWebhookUrl, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-bridge-secret": memoryWebhookSecret,
-            "x-source-relay": verifiedActorUri,
-          },
-          body: JSON.stringify(relayHydrated?.activity ?? activity),
-          bodyTimeout: 5000,
-          headersTimeout: 5000,
-        });
-        releaseUndiciBody(webhookResponse.body);
-        const ok = webhookResponse.statusCode >= 200 && webhookResponse.statusCode < 300;
-        metrics.memoryApWebhookDeliveries.inc({ outcome: ok ? "delivered" : "refused" });
-        if (!ok) {
-          // A wrong address or secret answers 404/401 rather than failing to connect: say so.
-          logger.warn("Memory AP webhook refused a relay activity", {
-            envelopeId: envelope.envelopeId,
-            status: webhookResponse.statusCode,
-          });
-        }
-      } catch (err: any) {
-        metrics.memoryApWebhookDeliveries.inc({ outcome: "failed" });
-        logger.warn("Failed to forward relay activity to memory AP webhook", {
-          envelopeId: envelope.envelopeId,
-          error: err.message,
-        });
-      }
+    if (publicPost && !limitedOrigin) {
+      const sent = relayHydrated?.activity ?? activity;
+      await this.forwardToMemory(sent, {
+        requestId: envelope.envelopeId,
+        source: verifiedActorUri,
+        counts: relayHydrated ? readOriginEngagementCounts((relayHydrated.activity as Record<string, unknown>)?.["object"]) : null,
+      });
     }
   }
 

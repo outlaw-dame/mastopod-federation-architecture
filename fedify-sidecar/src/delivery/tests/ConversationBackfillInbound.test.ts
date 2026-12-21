@@ -10,6 +10,8 @@ vi.mock("../../utils/logger.js", () => {
   return { logger, default: logger };
 });
 
+import { createServer, type IncomingHttpHeaders } from "node:http";
+import type { AddressInfo } from "node:net";
 import { describe, expect, it, vi } from "vitest";
 import { InboundWorker } from "../inbound-worker.js";
 import type { RemoteFetchResult } from "../../remote-fetch/RemoteFetchService.js";
@@ -63,7 +65,12 @@ function envelope(activity: Record<string, unknown>, opts: { trusted?: boolean; 
   } as InboundEnvelope;
 }
 
-function setup(opts: { confirm?: (url: string) => RemoteFetchResult; blockedDomains?: string[] } = {}) {
+function setup(opts: {
+  confirm?: (url: string) => RemoteFetchResult;
+  blockedDomains?: string[];
+  memoryWebhookUrl?: string;
+  backfill?: boolean;
+} = {}) {
   const blocked = new Set(opts.blockedDomains ?? []);
   const queue = {
     ack: vi.fn(async () => undefined),
@@ -87,6 +94,7 @@ function setup(opts: { confirm?: (url: string) => RemoteFetchResult; blockedDoma
       return null;
     }),
   } as any;
+  const conversationRecheck = { register: vi.fn(), schedule: vi.fn(async () => true) } as any;
   const originConfirmFetch = vi.fn(async ({ url }: { url: string }) =>
     opts.confirm ? opts.confirm(url) : ({ ok: false, status: 404, reason: "remote-status" } as RemoteFetchResult),
   );
@@ -100,10 +108,14 @@ function setup(opts: { confirm?: (url: string) => RemoteFetchResult; blockedDoma
     domain: "local.example",
     activityPodsBridge: bridge,
     seenActivityIds: new Set<string>(),
-    conversationBackfillService,
+    ...(opts.backfill === false ? {} : { conversationBackfillService }),
+    conversationRecheck,
     originConfirmFetch,
+    ...(opts.memoryWebhookUrl
+      ? { apRemoteWebhookUrl: opts.memoryWebhookUrl, apRemoteWebhookSecret: "s".repeat(48) }
+      : {}),
   } as any);
-  return { worker, queue, redpanda, bridge, triggers, originConfirmFetch };
+  return { worker, queue, redpanda, bridge, triggers, originConfirmFetch, conversationRecheck };
 }
 
 function verified(object: Record<string, unknown>): VerifiedOriginPost {
@@ -141,10 +153,59 @@ describe("Inbound worker — conversation backfill", () => {
     expect(triggers.map((t) => t.input)).toEqual([{ postId: quoted, rateSource: AUTHOR, lowPriority: true }]);
   });
 
-  it("does not start a pass for a new first post", async () => {
-    const { worker, triggers } = setup();
+  it("does not start a pass for a new first post, but looks at its thread again later", async () => {
+    const { worker, triggers, conversationRecheck } = setup();
     await worker.run(envelope({ id: `${POST}/activity`, type: "Create", actor: AUTHOR, to: [PUBLIC], object: note() }));
     expect(triggers).toHaveLength(0);
+    // A followed account's first post: replies from people nobody here follows aren't delivered to us.
+    expect(conversationRecheck.schedule).toHaveBeenCalledWith("ap", POST);
+  });
+
+  it("does not schedule a later look for a first post someone else claims to have written", async () => {
+    const { worker, conversationRecheck } = setup();
+    const other = "https://origin.example/users/mallory";
+    await worker.run(envelope({ id: `${other}/a/2`, type: "Create", actor: other, to: [PUBLIC], object: note() }));
+    expect(conversationRecheck.schedule).not.toHaveBeenCalled();
+  });
+
+  it("refreshes an opened thread from its origin, replies included, and refuses what isn't an https post", () => {
+    const { worker, triggers } = setup();
+    expect(worker.refreshConversation(`${POST}#replies`)).toBe("started");
+    expect(triggers.map((t) => t.input)).toEqual([{ postId: POST, includeNewThreads: true }]);
+    expect(worker.refreshConversation("http://origin.example/notes/1")).toBe("invalid");
+    expect(worker.refreshConversation("https://user:pw@origin.example/notes/1")).toBe("invalid");
+    expect(worker.refreshConversation("not a url")).toBe("invalid");
+    expect(triggers).toHaveLength(1);
+    expect(setup({ backfill: false }).worker.refreshConversation(POST)).toBe("unavailable");
+  });
+
+  it("sends backfilled posts to Memory with the counts their origin states", async () => {
+    const received: Array<{ headers: IncomingHttpHeaders; body: any }> = [];
+    const memory = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (chunk) => { raw += chunk; });
+      req.on("end", () => {
+        received.push({ headers: req.headers, body: JSON.parse(raw) });
+        res.statusCode = 200;
+        res.end("{}");
+      });
+    });
+    await new Promise<void>((resolve) => memory.listen(0, "127.0.0.1", resolve));
+    try {
+      const url = `http://127.0.0.1:${(memory.address() as AddressInfo).port}/ap/webhook/ingress`;
+      const { worker, triggers } = setup({ memoryWebhookUrl: url });
+      worker.refreshConversation(POST);
+      const reply = note({ id: "https://other.example/notes/7", attributedTo: "https://other.example/users/carol", inReplyTo: POST });
+      await triggers[0]!.sink.publish(verified(reply), "replies", null);
+
+      expect(received).toHaveLength(1);
+      expect(received[0]!.body).toMatchObject({ type: "Create", actor: "https://other.example/users/carol", object: reply });
+      expect(received[0]!.headers["x-origin-fetch"]).toBe("conversation-backfill");
+      expect(received[0]!.headers["x-source-relay"]).toBeUndefined();
+      expect(JSON.parse(String(received[0]!.headers["x-origin-counts"]))).toMatchObject({ likeCount: 2 });
+    } finally {
+      await new Promise<void>((resolve) => memory.close(() => resolve()));
+    }
   });
 
   it("does not start from a post someone else claims to have written", async () => {
