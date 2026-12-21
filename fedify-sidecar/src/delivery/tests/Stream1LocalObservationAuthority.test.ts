@@ -277,13 +277,26 @@ describe("Stream1 local observation authority", () => {
     const firstQueue = makeQueue();
     firstQueue.markOutboxIntentEventLogPublished.mockRejectedValueOnce(new Error("redis marker unavailable"));
     const firstRedpanda = makeRedpanda();
-    const firstWorker = new TestWorker(firstQueue, firstRedpanda, config);
+    const delayScheduler = {
+      start: vi.fn().mockResolvedValue(undefined),
+      stop: vi.fn().mockResolvedValue(undefined),
+      persistReplacementAndAck: vi.fn().mockResolvedValue(undefined),
+      promoteDue: vi.fn().mockResolvedValue(0),
+    } as any;
+    const firstWorker = new TestWorker(firstQueue, firstRedpanda, { ...config, delayScheduler });
     await firstWorker.run("msg-first", intent);
+
+    // The failed marker write parks a retry; replay exactly what was parked.
+    expect(delayScheduler.persistReplacementAndAck).toHaveBeenCalledExactlyOnceWith(
+      "msg-first",
+      expect.objectContaining({ intentId: intent.intentId, attempt: 1 }),
+    );
+    const parked = delayScheduler.persistReplacementAndAck.mock.calls[0][1] as OutboxIntent;
 
     const replayQueue = makeQueue();
     const replayRedpanda = makeRedpanda();
     const replayWorker = new TestWorker(replayQueue, replayRedpanda, config);
-    await replayWorker.run("msg-replay", { ...intent, attempt: 1, notBeforeMs: 0 });
+    await replayWorker.run("msg-replay", { ...parked, notBeforeMs: 0 });
 
     const firstRecord = firstRedpanda.publishToStream1.mock.calls[0]?.[0];
     const replayRecord = replayRedpanda.publishToStream1.mock.calls[0]?.[0];

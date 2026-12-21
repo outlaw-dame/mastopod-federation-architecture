@@ -59,8 +59,9 @@ const PUBLIC = 'https://www.w3.org/ns/activitystreams#Public';
 const AUTHOR = 'https://remote.example/users/alice';
 const POST = 'https://remote.example/notes/1';
 
+// Posts are indexed only with explicit search consent (searchableBy).
 function note(extra: Record<string, unknown> = {}) {
-  return { type: 'Note', id: POST, attributedTo: AUTHOR, content: '<p>first</p>', to: [PUBLIC], ...extra };
+  return { type: 'Note', id: POST, attributedTo: AUTHOR, content: '<p>first</p>', to: [PUBLIC], searchableBy: [PUBLIC], ...extra };
 }
 
 function originFetched(object: Record<string, unknown>, meta: Record<string, unknown> = {}) {
