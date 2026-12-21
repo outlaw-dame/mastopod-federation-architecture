@@ -91,7 +91,8 @@ function compile(written: string, tier: ContentTermTier): ContentTerm | null {
   };
 }
 
-const MAX_TEXT = 40_000;
+/** All of a post is read, long articles included, up to this much text (well past any real post). */
+const MAX_TEXT = 2_000_000;
 const MAX_TAGS = 128;
 
 export class ContentTermFilter {
@@ -230,6 +231,8 @@ export function activityPubTermFields(activity: Record<string, unknown>): { text
   return { texts, hashtags };
 }
 
+const TEXT_KEYS = new Set(["text", "plaintext", "textContent", "bodyPlain", "content", "title", "subtitle", "description", "summary"]);
+
 /** Text, alt text, link card and hashtags of an ATProto record (posts and long-form documents). */
 export function atprotoTermFields(record: Record<string, unknown>, envelopeText: string | null, envelopeTags: readonly string[]):
   { texts: string[]; hashtags: string[] } {
@@ -238,6 +241,30 @@ export function atprotoTermFields(record: Record<string, unknown>, envelopeText:
   if (Array.isArray(record["tags"])) {
     for (const tag of (record["tags"] as unknown[]).slice(0, MAX_TAGS)) if (typeof tag === "string") hashtags.push(tag);
   }
+  // The whole record's own text: a long-form document's full body (not the shortened moderation preview),
+  // its title, standfirst and every block's plain text.
+  let length = 0;
+  let nodes = 0;
+  const walk = (node: unknown, depth: number) => {
+    if (length >= MAX_TEXT || nodes >= 50_000 || depth > 16 || !node || typeof node !== "object") return;
+    nodes += 1;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
+    }
+    for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+      if (key === "embed" || key === "facets" || key.startsWith("_") || key.startsWith("$")) continue;
+      if (typeof value === "string") {
+        if (TEXT_KEYS.has(key)) {
+          texts.push(value);
+          length += value.length;
+        }
+      } else if (value && typeof value === "object") {
+        walk(value, depth + 1);
+      }
+    }
+  };
+  walk(record, 0);
   const visit = (node: unknown, depth: number) => {
     if (depth > 6 || !node || typeof node !== "object") return;
     if (Array.isArray(node)) {

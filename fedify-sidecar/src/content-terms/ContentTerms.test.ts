@@ -105,6 +105,10 @@ describe("content terms", () => {
     );
     expect(fields.texts).toEqual(expect.arrayContaining(["post text", "lolicon", "x", "y"]));
     expect(fields.hashtags).toEqual(["tagged", "incest"]);
+    // A long-form document is read whole, past the moderation preview.
+    const article = { title: "t", textContent: `${"ordinary words ".repeat(4000)} lolicon` };
+    expect(report().match(atprotoTermFields(article, article.textContent.slice(0, 30_000), []))?.term.key).toBe("lolicon");
+    expect(report().match({ texts: [`${"x ".repeat(30_000)}lolicon`] })?.term.key).toBe("lolicon");
   });
 
   it("counts matches per term and rejects through the spam evaluator, even without the MRF store", async () => {
