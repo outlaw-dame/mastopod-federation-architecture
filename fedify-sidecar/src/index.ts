@@ -2597,6 +2597,19 @@ async function main() {
           }),
           cache: remoteFetchCacheRedis as any,
           userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
+          // Blocks and subject rules as they stand now, applied to every profile answer (a kept one included).
+          profileScreen: {
+            isDomainBlocked: (host) => queue ? queue.isDomainBlocked(host) : Promise.resolve(false),
+            isSubjectRefused: async ({ url, actorUri, originHost }) => {
+              const decision = await evaluateActivityPubSubjectPolicy(mrfAdminStore, {
+                activityId: url,
+                actorUri,
+                actorWebId: actorUri,
+                originHost,
+              });
+              return decision?.appliedAction === "reject" || decision?.appliedAction === "filter";
+            },
+          },
           logger,
         });
       } catch (error) {

@@ -24,6 +24,7 @@ import type { ConsentAnswer } from "./AccountConsent.js";
 import { followerIdFor, type FollowedTags, MAX_TAGS_PER_FOLLOWER } from "./FollowedTags.js";
 
 export const MAX_CONSENT_ACCOUNTS = 50;
+export const MAX_PROFILE_ACCOUNTS = 50;
 const CONSENT_CONCURRENCY = 6;
 const HTTPS_ACTOR = /^https?:\/\/[^\s#?]{1,2040}$/u;
 const DID = /^did:(plc|web):[a-zA-Z0-9._:%-]{1,2000}$/u;
@@ -127,6 +128,37 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
       return answer.ok ? { ...account, ok: true } : { ...account, ok: false, reason: answer.reason };
     });
     return { results };
+  });
+
+  /**
+   * POST /internal/discovery/profiles { accounts: ["https://…actor", "did:plc:…"] } — what to show for accounts
+   * an app lists (a starter pack's people): { profiles: [{ ok: true, profile } | { ok: false, id, reason }] },
+   * in the order asked. No consent check: the list already names them.
+   */
+  app.post("/internal/discovery/profiles", { bodyLimit: 128 * 1024 }, async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
+    const profiles = suggestions.profiles;
+    if (!profiles) return reply.code(503).send({ error: "unavailable" });
+    const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
+    const accounts = body["accounts"];
+    if (
+      !Array.isArray(accounts) || accounts.length === 0 || accounts.length > MAX_PROFILE_ACCOUNTS ||
+      !accounts.every((id) => typeof id === "string" && id.length > 0 && id.length <= 2048)
+    ) {
+      return reply.code(400).send({
+        error: "invalid_request",
+        message: `accounts must be 1 to ${MAX_PROFILE_ACCOUNTS} actor URIs or DIDs`,
+      });
+    }
+    // Each id is checked on its own: one the reader does not take answers { ok: false, reason: "invalid" }
+    // without costing the others their answers.
+    try {
+      return { profiles: await profiles.read(accounts as string[]) };
+    } catch (error) {
+      deps.logger?.error("discovery: profiles failed", { error: error instanceof Error ? error.message : String(error) });
+      return reply.code(503).send({ error: "unavailable" });
+    }
   });
 
   app.post("/internal/discovery/suggestions", { bodyLimit: 32 * 1024 }, async (req, reply) => {

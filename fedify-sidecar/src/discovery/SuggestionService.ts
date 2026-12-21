@@ -17,6 +17,7 @@
  */
 import { createHash } from "node:crypto";
 import type { AccountConsentChecker, DiscoveryCache, SuggestableAccount } from "./AccountConsent.js";
+import type { AccountProfiles } from "./AccountProfiles.js";
 import type { PopularAccounts } from "./PopularAccounts.js";
 
 export type SuggestionReason = "featured_tag" | "posts_tag" | "popular";
@@ -83,6 +84,8 @@ export class SuggestionService {
     content: ContentSearch;
     contentIndex?: string;
     consent: AccountConsentChecker;
+    /** What an app shows for accounts it lists (a starter pack's people). */
+    profiles?: AccountProfiles | null;
     popular?: PopularAccounts | null;
     cache: DiscoveryCache;
     /** Time allowed for checking accounts, so the answer comes back before the caller gives up. */
@@ -94,6 +97,11 @@ export class SuggestionService {
   /** The consent check that suggestions use, for callers that check accounts one by one (starter packs). */
   get consent(): AccountConsentChecker {
     return this.deps.consent;
+  }
+
+  /** The profile reader for listed accounts, when built. */
+  get profiles(): AccountProfiles | null {
+    return this.deps.profiles ?? null;
   }
 
   async suggest(tags: string[], limit: number): Promise<Suggestion[]> {

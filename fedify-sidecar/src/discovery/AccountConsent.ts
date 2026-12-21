@@ -57,19 +57,19 @@ const CACHE_TTL_SECONDS = 24 * 60 * 60;
 const MAX_PINNED = 5;
 const MAX_FEATURED_TAGS = 20;
 const SUMMARY_MAX = 500;
-const ACTOR_TYPES = new Set(["Person", "Service", "Application", "Group", "Organization"]);
+export const ACTOR_TYPES = new Set(["Person", "Service", "Application", "Group", "Organization"]);
 const NO_UNAUTHENTICATED = "!no-unauthenticated";
-const DID_PATTERN = /^did:(plc|web):[a-zA-Z0-9._:%-]{1,2000}$/;
+export const DID_PATTERN = /^did:(plc|web):[a-zA-Z0-9._:%-]{1,2000}$/;
 
-function record(value: unknown): Record<string, unknown> | null {
+export function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 }
 
-function asArray(value: unknown): unknown[] {
+export function asArray(value: unknown): unknown[] {
   return Array.isArray(value) ? value : value == null ? [] : [value];
 }
 
-function httpsUrl(value: unknown): string | null {
+export function httpsUrl(value: unknown): string | null {
   const raw = typeof value === "string" ? value : record(value)?.["href"] ?? record(value)?.["url"] ?? record(value)?.["id"];
   if (typeof raw !== "string" || raw.length > 2048) return null;
   try {
@@ -82,7 +82,7 @@ function httpsUrl(value: unknown): string | null {
   }
 }
 
-function sameOrigin(a: string, b: string): boolean {
+export function sameOrigin(a: string, b: string): boolean {
   try {
     return new URL(a).origin === new URL(b).origin;
   } catch {
@@ -90,7 +90,7 @@ function sameOrigin(a: string, b: string): boolean {
   }
 }
 
-function plainText(value: unknown, max = SUMMARY_MAX): string | null {
+export function plainText(value: unknown, max = SUMMARY_MAX): string | null {
   if (typeof value !== "string") return null;
   const text = value
     .replace(/<br\s*\/?>/giu, " ")
