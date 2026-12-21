@@ -63,7 +63,6 @@ const MAX_SHRINK_RATIO = 0.5;
 const SHRINK_GUARD_MIN_ROWS = 20;
 const BOOTSTRAP_OUTBOUND_SCAN = 20_000;
 /** The report window's end recompiles this long before enforcement, with the relationships seen during it. */
-const REVIEW_LEAD_MS = 60_000;
 const REVIEW_FAILSAFE_MS = 10 * 60_000;
 
 export type BlockRedis = Pick<
@@ -211,7 +210,7 @@ export class FederationBlockService {
     if (this.enforceAfterMs === null) return false;
     const now = this.now();
     if (now < this.enforceAfterMs) return false;
-    // Lists are enforced once the window's relationship review has run (it runs just before the window ends,
+    // Lists are enforced once the window's relationship review has run (it runs when the window ends,
     // or at once after a restart); a review that can't run doesn't hold enforcement back for more than 10 min.
     return this.windowReviewed || now >= this.enforceAfterMs + REVIEW_FAILSAFE_MS;
   }
@@ -249,12 +248,14 @@ export class FederationBlockService {
   }
 
   /**
-   * Just before the first report window ends, recompile with the relationships seen during it. A review
+   * When the first report window ends, recompile with the relationships seen during it. A review
    * that is overdue (a restart near or after the window's end) runs at once.
    */
   private scheduleReviewAtWindowEnd(): void {
     if (this.reviewTimer || this.windowReviewed || this.config.mode !== "enforce" || this.enforceAfterMs === null) return;
-    const reviewAt = this.enforceAfterMs - REVIEW_LEAD_MS;
+    // The review runs at the deadline itself, so a relationship that starts in the window's last minute is
+    // still reviewed; enforcement waits for it (isEnforcing).
+    const reviewAt = this.enforceAfterMs;
     this.reviewTimer = setTimeout(() => {
       this.reviewTimer = null;
       void this.recompileFromStored().catch((error) => this.logError("review at report window end", error));
@@ -561,7 +562,7 @@ export class FederationBlockService {
     const rawEnforceAfter = await this.redis.get(FEDERATION_BLOCKS_ENFORCE_AFTER_KEY);
     const enforceAfter = rawEnforceAfter ? Date.parse(rawEnforceAfter) : NaN;
     const enforcementDue = this.config.mode === "enforce" && Number.isFinite(enforceAfter) &&
-      this.now() >= enforceAfter - REVIEW_LEAD_MS;
+      this.now() >= enforceAfter;
     if (enforcementDue) {
       await this.redis.del(KEYS.inForce);
       for (const entry of merged.values()) await this.redis.hset(KEYS.inForce, entry.domain, entry.severity);

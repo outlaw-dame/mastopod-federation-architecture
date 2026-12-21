@@ -220,8 +220,8 @@ describe("FederationBlockService", () => {
 
     // Report window: matched, counted, not enforced.
     expect(isFederationSuspended("bad.example.social")).toBe(false);
-    // Just before the window ends, the review recompiles (the service's own timer does this in production).
-    now += 29 * 60_000;
+    // When the window ends, the review recompiles (the service's own timer does this in production).
+    now += 30 * 60_000;
     await service.recompile();
     now += 2 * 60_000;
     expect(isFederationSuspended("x.bad.example.social")).toBe(true);
@@ -325,10 +325,12 @@ describe("FederationBlockService", () => {
     });
     await service.start();
     await service.refresh();
-    // A delivery during the window records its server (nothing is enforced yet, so it goes out).
+    // A delivery in the window's last minute records its server (nothing is enforced yet, so it goes out).
+    now += 29 * 60_000 + 30_000;
     notePeerDomain("bad.example.social");
     await new Promise((resolve) => setTimeout(resolve, 0));
-    now += 29 * 60_000;
+    now -= 29 * 60_000 + 30_000;
+    now += 30 * 60_000;
     await service.recompile();
     now += 2 * 60_000;
     expect(isFederationSuspended("bad.example.social")).toBe(false);
@@ -375,7 +377,7 @@ describe("FederationBlockService", () => {
     body = DNI;
     await service.refresh();
     expect(isFederationSuspended("bad.example.social")).toBe(false);
-    now += 29 * 60_000;
+    now += 30 * 60_000;
     await service.recompile();
     now += 2 * 60_000;
     expect(isFederationSuspended("bad.example.social")).toBe(true);
