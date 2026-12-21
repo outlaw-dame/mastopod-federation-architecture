@@ -181,6 +181,18 @@ describe("FederationBlockSet", () => {
     expect(layered.match("x.sub.bad.social")).toMatchObject({ severity: "suspend", rejectMedia: true, domain: "bad.social" });
   });
 
+  it("knows when a blocked domain has an allowed host under it", () => {
+    const withException = new FederationBlockSet({
+      version: 1,
+      compiledAt: "",
+      allow: ["safe.bad.social"],
+      entries: [{ domain: "bad.social", severity: "suspend", rejectMedia: true, sources: ["dni"], exactOnly: false }],
+    });
+    expect(withException.hasAllowedSubdomain("bad.social")).toBe(true);
+    expect(withException.match("safe.bad.social")).toBeNull();
+    expect(withException.match("other.bad.social")?.severity).toBe("suspend");
+  });
+
   it("lets the allow list win, subdomains included", () => {
     expect(set.match("www.threads.net")).toBeNull();
   });

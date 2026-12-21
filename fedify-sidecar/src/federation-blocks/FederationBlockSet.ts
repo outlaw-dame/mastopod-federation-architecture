@@ -116,6 +116,13 @@ export class FederationBlockSet {
     return result;
   }
 
+  /** True when a host under this domain is on the allow list: a block on the domain then has exceptions. */
+  hasAllowedSubdomain(domain: string): boolean {
+    const suffix = `.${domain.toLowerCase()}`;
+    for (const host of this.allow) if (host.endsWith(suffix)) return true;
+    return false;
+  }
+
   list(): CompiledBlockEntry[] {
     return [...this.entries.values()].sort((left, right) => left.domain.localeCompare(right.domain));
   }

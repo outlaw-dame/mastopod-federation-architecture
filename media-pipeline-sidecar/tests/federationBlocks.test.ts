@@ -84,3 +84,10 @@ test('a parent suspension wins over a child entry, and manual blocks apply befor
   assert.equal(await early.rejectsMediaFrom('bad.social'), false);
   assert.equal(await early.rejectsMediaFrom('cdn.manual.social'), true);
 });
+
+test('a policy store that never answers does not hold a media fetch for long', async () => {
+  const blocks = new MediaFederationBlocks(() => new Promise<string | null>(() => undefined));
+  const started = Date.now();
+  assert.equal(await blocks.rejectsMediaFrom('bad.social'), false);
+  assert.ok(Date.now() - started < 3_000);
+});

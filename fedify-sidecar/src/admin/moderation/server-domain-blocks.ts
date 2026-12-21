@@ -25,9 +25,13 @@ const MODULE_ID = "activitypub-subject-policy";
 export async function serverDomainBlocks(store: MRFAdminStore | null): Promise<string[]> {
   const domains = new Set<string>();
   // Block lists (IFTAS and the like) suspend servers too, while they are enforced.
-  for (const entry of activeFederationBlockSet().list()) {
-    // Exact-only entries (shared hosting) are left out: this answer is read as covering subdomains.
-    if (entry.severity === "suspend" && !entry.exactOnly && isEnforcedEntry(entry)) domains.add(entry.domain);
+  const blockSet = activeFederationBlockSet();
+  for (const entry of blockSet.list()) {
+    // This answer is read as covering subdomains, so entries that don't (shared hosting, or a domain with an
+    // allowed host under it) are left out; the sidecar still enforces them itself.
+    if (entry.severity !== "suspend" || entry.exactOnly || !isEnforcedEntry(entry)) continue;
+    if (blockSet.hasAllowedSubdomain(entry.domain)) continue;
+    domains.add(entry.domain);
   }
   if (!store) return [...domains].sort();
   const moduleConfig = await store.getModuleConfig(MODULE_ID);

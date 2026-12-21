@@ -15,6 +15,8 @@ import { logger } from '../logger';
 
 const PREFIX = 'federation:blocks:v1';
 const RELOAD_MS = 30_000;
+/** A media fetch never waits longer than this on the policy store; it goes on with what was last read. */
+const READ_WAIT_MS = 2_000;
 
 interface SnapshotEntry {
   domain: string;
@@ -87,7 +89,14 @@ export class MediaFederationBlocks {
           this.loading = null;
         });
     }
-    await this.loading;
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      this.loading,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, READ_WAIT_MS);
+      })
+    ]);
+    if (timer) clearTimeout(timer);
   }
 
   /** True when media from this host must not be fetched. */
@@ -115,7 +124,15 @@ let shared: MediaFederationBlocks | null = null;
 /** One reader per process, on its own Redis connection (opened on first use). */
 export function mediaFederationBlocks(): MediaFederationBlocks {
   if (shared) return shared;
-  const client = createClient({ url: process.env.FEDERATION_BLOCKS_REDIS_URL || config.redisUrl });
+  // Commands fail at once while disconnected rather than queueing, and a connect attempt is bounded.
+  const client = createClient({
+    url: process.env.FEDERATION_BLOCKS_REDIS_URL || config.redisUrl,
+    disableOfflineQueue: true,
+    socket: {
+      connectTimeout: READ_WAIT_MS,
+      reconnectStrategy: (retries) => Math.min(30_000, 250 * 2 ** Math.min(retries, 7))
+    }
+  });
   client.on('error', (err) => logger.warn({ err }, 'federation-blocks-redis-error'));
   let connecting: Promise<unknown> | null = null;
   shared = new MediaFederationBlocks(async (key) => {
