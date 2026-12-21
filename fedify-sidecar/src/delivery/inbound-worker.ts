@@ -1822,6 +1822,20 @@ export class InboundWorker {
         const relayResult = this.isSubscribedRelayActor(verifiedActorUri)
           ? await this.hydrateRelayAnnounce(activity, verifiedActorUri, envelope)
           : null;
+        if (relayResult?.retry) {
+          // The Pods already have the delivery; the post itself is read again later for public streams.
+          this.scheduleRelayRetry({
+            activity,
+            verifiedActorUri,
+            envelope,
+            activityType,
+            isPublic,
+            searchEventMeta,
+            recipientCounts,
+            runProviderEffects: true,
+            attempt: 0,
+          });
+        }
         const relayHydrated = relayResult && !relayResult.suppressed ? relayResult : null;
         // Relay-hydrated posts were screened for their author (limited included) by screenOriginObject.
         const limitedOrigin = this.isLimitedPublicOrigin(activity, verifiedActorUri, activityType);
@@ -2265,12 +2279,23 @@ export class InboundWorker {
 
     let hydrated: { activity: Record<string, unknown>; meta: ActivityEventMeta } | null = null;
     if (activityType === "Create" && objectId) {
-      const result = await this.hydrateRelayAnnounce(
-        { type: "Announce", actor: relayActorUri, object: objectId },
-        relayActorUri,
-        envelope,
-      );
+      const announce = { type: "Announce", actor: relayActorUri, object: objectId };
+      const result = await this.hydrateRelayAnnounce(announce, relayActorUri, envelope);
       hydrated = result && !result.suppressed ? result : null;
+      if (result?.retry) {
+        // Read again later from its origin; only the verified post is ever published.
+        this.scheduleRelayRetry({
+          activity: announce,
+          verifiedActorUri: relayActorUri,
+          envelope,
+          activityType: "Announce",
+          isPublic: false,
+          searchEventMeta: undefined,
+          recipientCounts: { total: 0, local: 0 },
+          runProviderEffects: true,
+          attempt: 0,
+        });
+      }
     }
 
     if (hydrated) {
