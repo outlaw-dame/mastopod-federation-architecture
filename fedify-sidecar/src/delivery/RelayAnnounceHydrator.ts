@@ -213,9 +213,12 @@ export class RelayAnnounceHydrator {
         const releaseOrigin = () => {
           keepClaim = false;
         };
+        // RemoteFetchService already follows a cross-origin id to its home server and verifies it there;
+        // its finalUrl then sits on the origin, and that body is reused rather than read a second time.
+        const verifiedAtOrigin = sameHost(fetched.finalUrl, servedId);
         let origin: RemoteFetchResult;
         try {
-          origin = await this.deps.fetch({ url: servedId });
+          origin = verifiedAtOrigin ? fetched : await this.deps.fetch({ url: servedId });
         } catch (error) {
           releaseOrigin();
           return { status: "rejected", reason: "fetch-failed", detail: errorMessage(error) };
@@ -314,6 +317,16 @@ function canonicalIdOnOtherHost(objectUrl: string, body: unknown): string | null
   const servedId = parseHttpsUrl(body["id"].trim());
   if (!servedId || servedId !== body["id"]) return null;
   return new URL(servedId).host.toLowerCase() !== new URL(objectUrl).host.toLowerCase() ? servedId : null;
+}
+
+function sameHost(a: string, b: string): boolean {
+  try {
+    const left = new URL(a);
+    const right = new URL(b);
+    return left.protocol === right.protocol && left.host.toLowerCase() === right.host.toLowerCase();
+  } catch {
+    return false;
+  }
 }
 
 function parseHttpsUrl(value: string): string | null {

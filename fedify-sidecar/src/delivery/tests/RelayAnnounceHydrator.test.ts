@@ -93,7 +93,8 @@ describe("RelayAnnounceHydrator", () => {
   it("reads a copy announced by another server from the post's own origin", async () => {
     // Bonfire announces its cached copy (fedizen.net/pub/objects/…) and serves it under the origin's id.
     const COPY = "https://copy.example/pub/objects/01ABC";
-    const fetch = vi.fn(async ({ url }: { url: string }) => (url === COPY ? ok(note()) : ok(note())));
+    // Not yet verified at the origin (finalUrl is still the copy), so the origin is read once more.
+    const fetch = vi.fn(async ({ url }: { url: string }) => (url === COPY ? { ...ok(note()), finalUrl: COPY } : ok(note())));
     const claims = new MemoryClaims();
     const hydrator = new RelayAnnounceHydrator({ fetch, claims });
     const outcome = await hydrator.hydrate(relayAnnounce(COPY));
@@ -105,10 +106,22 @@ describe("RelayAnnounceHydrator", () => {
     expect(claims.held.has(NOTE_URL)).toBe(true);
   });
 
+  it("reuses the origin copy the fetcher already verified, with no second read", async () => {
+    const COPY = "https://copy.example/pub/objects/01ABC";
+    // RemoteFetchService followed the id home: finalUrl is on the origin.
+    const fetch = vi.fn(async () => ok(note()));
+    const claims = new MemoryClaims();
+    const hydrator = new RelayAnnounceHydrator({ fetch, claims });
+    const outcome = await hydrator.hydrate(relayAnnounce(COPY));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(outcome).toMatchObject({ status: "hydrated", objectId: NOTE_URL });
+    expect(claims.held.has(NOTE_URL)).toBe(true);
+  });
+
   it("refuses an origin that serves the post under yet another id", async () => {
     const COPY = "https://copy.example/pub/objects/01ABC";
     const fetch = vi.fn(async ({ url }: { url: string }) =>
-      url === COPY ? ok(note()) : ok(note({ id: "https://origin.example/users/alice/statuses/9" })));
+      url === COPY ? { ...ok(note()), finalUrl: COPY } : ok(note({ id: "https://origin.example/users/alice/statuses/9" })));
     const hydrator = new RelayAnnounceHydrator({ fetch });
     expect(await hydrator.hydrate(relayAnnounce(COPY))).toEqual({ status: "rejected", reason: "id-mismatch" });
     expect(fetch).toHaveBeenCalledTimes(2);
@@ -127,7 +140,7 @@ describe("RelayAnnounceHydrator", () => {
   it("gives the origin claim back when the origin read fails", async () => {
     const COPY = "https://copy.example/pub/objects/01ABC";
     const fetch = vi.fn(async ({ url }: { url: string }) =>
-      url === COPY ? ok(note()) : ({ ok: false, reason: "timeout" } as RemoteFetchResult));
+      url === COPY ? { ...ok(note()), finalUrl: COPY } : ({ ok: false, reason: "timeout" } as RemoteFetchResult));
     const claims = new MemoryClaims();
     const hydrator = new RelayAnnounceHydrator({ fetch, claims });
     const outcome = await hydrator.hydrate(relayAnnounce(COPY));
@@ -149,7 +162,7 @@ describe("RelayAnnounceHydrator", () => {
   it("keeps both claims when the origin refuses for good", async () => {
     const COPY = "https://copy.example/pub/objects/01ABC";
     const fetch = vi.fn(async ({ url }: { url: string }) =>
-      url === COPY ? ok(note()) : ({ ok: false, reason: "remote-status", status: 410 } as RemoteFetchResult));
+      url === COPY ? { ...ok(note()), finalUrl: COPY } : ({ ok: false, reason: "remote-status", status: 410 } as RemoteFetchResult));
     const claims = new MemoryClaims();
     const hydrator = new RelayAnnounceHydrator({ fetch, claims });
     expect(await hydrator.hydrate(relayAnnounce(COPY))).toMatchObject({ status: "rejected", reason: "fetch-failed" });
