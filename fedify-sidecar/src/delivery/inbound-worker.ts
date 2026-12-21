@@ -662,10 +662,29 @@ function collectPossibleActorUris(value: unknown, depth = 0): string[] {
 
 /** What became of a relay Announce: hydrated, refused (publish nothing), or left as it came (null). */
 type RelayHydrationResult =
-  | { activity: Record<string, unknown>; meta: ActivityEventMeta; suppressed?: false }
-  | { suppressed: true }
+  | { activity: Record<string, unknown>; meta: ActivityEventMeta; suppressed?: false; retry?: false }
+  | { suppressed: true; retry?: false }
+  | { suppressed: true; retry: true }
   | null;
 const RELAY_HYDRATION_SUPPRESSED = { suppressed: true } as const;
+const RELAY_HYDRATION_RETRY = { suppressed: true, retry: true } as const;
+/** Waits before each later try at a relay post whose origin was slow or busy. */
+const RELAY_HYDRATION_RETRY_DELAYS_MS = [60_000, 5 * 60_000] as const;
+/** Relay posts waiting for a later try, per process; more are dropped, as a relay post is best effort. */
+const RELAY_HYDRATION_MAX_PENDING_RETRIES = 500;
+
+/** What the sidecar-actor path needs to finish a relayed post, now or on a later try. */
+interface SidecarActorDelivery {
+  activity: any;
+  verifiedActorUri: string;
+  envelope: InboundEnvelope;
+  activityType: string;
+  isPublic: boolean;
+  searchEventMeta: ActivityEventMeta | undefined;
+  recipientCounts: { total: number; local: number };
+  runProviderEffects: boolean;
+  attempt: number;
+}
 
 export class InboundWorker {
   private queue: RedisStreamsQueue;
@@ -1129,6 +1148,10 @@ export class InboundWorker {
    */
   async stop(): Promise<void> {
     this.isRunning = false;
+    // Relay posts waiting for a later try are best effort: a stopping worker drops them.
+    for (const timer of this.relayRetryTimers) clearTimeout(timer);
+    this.relayRetryTimers.clear();
+    this.pendingRelayRetries = 0;
     
     const timeout = Date.now() + 30000;
     while (this.activeJobs > 0 && Date.now() < timeout) {
@@ -1714,80 +1737,17 @@ export class InboundWorker {
           }
           await this.queue.ack("inbound", messageId);
           const runProviderEffects = await shouldRunProviderEffects();
-          // Relay Announce{object: URL}: publish the verified, hydrated
-          // Announce instead of the content-less original (the message is
-          // already acked, so a failed fetch costs nothing but this event).
-          // Only a relay we subscribed to may have its Announces fetched and
-          // published as relayed posts; anyone else posting to the relay
-          // inbox gets no fetch on their behalf.
-          const relayResult = runProviderEffects && this.isSubscribedRelayActor(verifiedActorUri)
-            ? await this.hydrateRelayAnnounce(activity, verifiedActorUri, envelope)
-            : null;
-          const relayHydrated = relayResult && !relayResult.suppressed ? relayResult : null;
-          const relaySuppressed = relayResult?.suppressed === true;
-          if (
-            !relaySuppressed && (isPublic || relayHydrated) && runProviderEffects &&
-            !this.isLimitedPublicOrigin(activity, verifiedActorUri, activityType)
-          ) {
-            try {
-              await this.redpanda.publishToStream2({
-                activity: relayHydrated?.activity ?? activity,
-                actorUri: verifiedActorUri,
-                receivedAt: envelope.receivedAt,
-                path: envelope.path,
-                meta: relayHydrated?.meta ?? searchEventMeta,
-                delivery: {
-                  forwarding: "bypassed",
-                  recipientCount: recipientCounts.total,
-                  localRecipientCount: recipientCounts.local,
-                },
-              });
-            } catch (err: any) {
-              logger.error("Failed to publish sidecar-actor activity to Stream2", {
-                envelopeId: envelope.envelopeId,
-                error: err.message,
-              });
-            }
-          }
-          // A post a relay passed on (the relay inbox): bring in its conversation and quoted post,
-          // and for a hashtag relay's first post, look again later for replies.
-          if (relayHydrated && runProviderEffects && this.config.conversationBackfillService) {
-            this.triggerConversationBackfill(activity, verifiedActorUri, envelope.envelopeId, relayHydrated.activity?.["object"]);
-          }
-          logger.info("Inbound activity handled for sidecar actor", {
-            envelopeId: envelope.envelopeId,
-            path: envelope.path,
+          await this.finishSidecarActorActivity({
+            activity,
+            verifiedActorUri,
+            envelope,
             activityType,
+            isPublic,
+            searchEventMeta,
+            recipientCounts,
+            runProviderEffects,
+            attempt: 0,
           });
-          const memoryWebhookSecret = this.config.apRemoteWebhookSecret ?? "";
-          if (
-            this.config.apRemoteWebhookUrl
-            // Never forward without a real shared secret (index.ts checks this at startup too).
-            && memoryWebhookSecret.length >= MIN_AP_BRIDGE_SECRET_LENGTH
-            && !relaySuppressed
-            && (isPublic || relayHydrated)
-            && runProviderEffects
-          ) {
-            try {
-              const webhookResponse = await request(this.config.apRemoteWebhookUrl, {
-                method: "POST",
-                headers: {
-                  "content-type": "application/json",
-                  "x-bridge-secret": memoryWebhookSecret,
-                  "x-source-relay": verifiedActorUri,
-                },
-                body: JSON.stringify(relayHydrated?.activity ?? activity),
-                bodyTimeout: 5000,
-                headersTimeout: 5000,
-              });
-              releaseUndiciBody(webhookResponse.body);
-            } catch (err: any) {
-              logger.warn("Failed to forward relay activity to memory AP webhook", {
-                envelopeId: envelope.envelopeId,
-                error: err.message,
-              });
-            }
-          }
           return;
         }
       }
@@ -2554,6 +2514,127 @@ export class InboundWorker {
   }
 
   /**
+   * The rest of the sidecar-actor path once the message is acked: a subscribed relay's Announce is read
+   * from its origin first, then the post goes to Stream2 and Memory. A relay post whose origin was slow
+   * or busy is tried again later instead of passing on the content-less Announce, which Memory would
+   * otherwise have to fetch itself, outside the sidecar's checks.
+   */
+  private async finishSidecarActorActivity(d: SidecarActorDelivery): Promise<void> {
+    const { activity, verifiedActorUri, envelope, activityType, isPublic, searchEventMeta, recipientCounts, runProviderEffects } = d;
+    // Only a relay we subscribed to may have its Announces fetched and published as relayed posts;
+    // anyone else posting to the relay inbox gets no fetch on their behalf.
+    const relayResult = runProviderEffects && this.isSubscribedRelayActor(verifiedActorUri)
+      ? await this.hydrateRelayAnnounce(activity, verifiedActorUri, envelope)
+      : null;
+    if (relayResult?.retry) {
+      this.scheduleRelayRetry(d);
+      return;
+    }
+    const relayHydrated = relayResult && !relayResult.suppressed ? relayResult : null;
+    const relaySuppressed = relayResult?.suppressed === true;
+    const publicPost = !relaySuppressed && (isPublic || relayHydrated !== null) && runProviderEffects;
+    // A limited server's posts stay out of public streams and out of Memory's public feed alike.
+    const limitedOrigin = publicPost && this.isLimitedPublicOrigin(activity, verifiedActorUri, activityType);
+    if (publicPost && !limitedOrigin) {
+      try {
+        await this.redpanda.publishToStream2({
+          activity: relayHydrated?.activity ?? activity,
+          actorUri: verifiedActorUri,
+          receivedAt: envelope.receivedAt,
+          path: envelope.path,
+          meta: relayHydrated?.meta ?? searchEventMeta,
+          delivery: {
+            forwarding: "bypassed",
+            recipientCount: recipientCounts.total,
+            localRecipientCount: recipientCounts.local,
+          },
+        });
+      } catch (err: any) {
+        logger.error("Failed to publish sidecar-actor activity to Stream2", {
+          envelopeId: envelope.envelopeId,
+          error: err.message,
+        });
+      }
+    }
+    // A post a relay passed on (the relay inbox): bring in its conversation and quoted post,
+    // and for a hashtag relay's first post, look again later for replies.
+    if (relayHydrated && runProviderEffects && this.config.conversationBackfillService) {
+      this.triggerConversationBackfill(activity, verifiedActorUri, envelope.envelopeId, relayHydrated.activity?.["object"]);
+    }
+    if (d.attempt === 0) {
+      logger.info("Inbound activity handled for sidecar actor", {
+        envelopeId: envelope.envelopeId,
+        path: envelope.path,
+        activityType,
+      });
+    }
+    const memoryWebhookSecret = this.config.apRemoteWebhookSecret ?? "";
+    if (
+      this.config.apRemoteWebhookUrl
+      // Never forward without a real shared secret (index.ts checks this at startup too).
+      && memoryWebhookSecret.length >= MIN_AP_BRIDGE_SECRET_LENGTH
+      && publicPost
+      && !limitedOrigin
+    ) {
+      try {
+        const webhookResponse = await request(this.config.apRemoteWebhookUrl, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-bridge-secret": memoryWebhookSecret,
+            "x-source-relay": verifiedActorUri,
+          },
+          body: JSON.stringify(relayHydrated?.activity ?? activity),
+          bodyTimeout: 5000,
+          headersTimeout: 5000,
+        });
+        releaseUndiciBody(webhookResponse.body);
+        const ok = webhookResponse.statusCode >= 200 && webhookResponse.statusCode < 300;
+        metrics.memoryApWebhookDeliveries.inc({ outcome: ok ? "delivered" : "refused" });
+        if (!ok) {
+          // A wrong address or secret answers 404/401 rather than failing to connect: say so.
+          logger.warn("Memory AP webhook refused a relay activity", {
+            envelopeId: envelope.envelopeId,
+            status: webhookResponse.statusCode,
+          });
+        }
+      } catch (err: any) {
+        metrics.memoryApWebhookDeliveries.inc({ outcome: "failed" });
+        logger.warn("Failed to forward relay activity to memory AP webhook", {
+          envelopeId: envelope.envelopeId,
+          error: err.message,
+        });
+      }
+    }
+  }
+
+  private pendingRelayRetries = 0;
+  private readonly relayRetryTimers = new Set<ReturnType<typeof setTimeout>>();
+
+  /** Tries a relay post again after a wait; after the last try it is dropped, never passed on unread. */
+  private scheduleRelayRetry(d: SidecarActorDelivery): void {
+    const delay = RELAY_HYDRATION_RETRY_DELAYS_MS[d.attempt];
+    if (delay === undefined || this.pendingRelayRetries >= RELAY_HYDRATION_MAX_PENDING_RETRIES) {
+      metrics.apRelayHydration.inc({ outcome: "dropped", reason: delay === undefined ? "retries-exhausted" : "retry-queue-full" });
+      return;
+    }
+    this.pendingRelayRetries++;
+    metrics.apRelayHydration.inc({ outcome: "retry-scheduled", reason: `attempt-${d.attempt + 1}` });
+    const timer = setTimeout(() => {
+      this.relayRetryTimers.delete(timer);
+      this.pendingRelayRetries--;
+      this.finishSidecarActorActivity({ ...d, attempt: d.attempt + 1 }).catch((err: any) =>
+        logger.warn("Relay post retry failed (non-fatal)", {
+          envelopeId: d.envelope.envelopeId,
+          error: err?.message ?? String(err),
+        }),
+      );
+    }, delay);
+    this.relayRetryTimers.add(timer);
+    timer.unref?.();
+  }
+
+  /**
    * Hydrate a relay's Announce{object: URL}. Never throws: any failure is
    * counted and logged and the caller falls back to the original activity.
    * Returns null when nothing was hydrated.
@@ -2584,10 +2665,19 @@ export class InboundWorker {
         else logger.debug("Relay Announce not hydrated", details);
         // The post was looked at and refused (blocked author, not public, not
         // the post it claims to be), or another relay already brought it: the
-        // raw Announce must not reach a public stream in its place. Only a
-        // failed or skipped fetch leaves the raw Announce to go through.
+        // raw Announce must not reach a public stream in its place.
+        // A fetch that may pass (slow or busy origin, too many reads in flight) is tried again later.
+        // Any other refusal, a fetch the policy refused (a blocked or limited server) or a copy whose
+        // origin did not vouch for it included, suppresses the raw Announce: it carries no content,
+        // and Memory would otherwise fetch it itself, outside these checks.
+        if (
+          (outcome.status === "rejected" && outcome.retryable) ||
+          (outcome.status === "skipped" && outcome.reason === "saturated")
+        ) {
+          return RELAY_HYDRATION_RETRY;
+        }
         const suppress =
-          (outcome.status === "rejected" && outcome.reason !== "fetch-failed") ||
+          outcome.status === "rejected" ||
           (outcome.status === "skipped" && outcome.reason === "duplicate");
         return suppress ? RELAY_HYDRATION_SUPPRESSED : null;
       }
@@ -2617,7 +2707,8 @@ export class InboundWorker {
         relayActorUri,
         error: err?.message ?? String(err),
       });
-      return null;
+      // The claim was given back; an unread Announce is never passed on, so try again later.
+      return RELAY_HYDRATION_RETRY;
     }
   }
 

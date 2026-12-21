@@ -1967,7 +1967,7 @@ async function main() {
           rateLimitPrefix: "relay-hydrate",
           perDomainPerMinute: positiveInt(process.env["AP_RELAY_HYDRATION_PER_DOMAIN_PER_MINUTE"], 120),
           maxBytes: Math.max(1024, positiveInt(process.env["AP_RELAY_HYDRATION_MAX_BYTES"], 256 * 1024)),
-          timeoutMs: Math.max(1000, positiveInt(process.env["AP_RELAY_HYDRATION_TIMEOUT_MS"], 5_000)),
+          timeoutMs: Math.max(1000, positiveInt(process.env["AP_RELAY_HYDRATION_TIMEOUT_MS"], 15_000)),
         });
         relayAnnounceHydrator = new RelayAnnounceHydrator({
           fetch: (request) => relayFetchService.fetch(request),

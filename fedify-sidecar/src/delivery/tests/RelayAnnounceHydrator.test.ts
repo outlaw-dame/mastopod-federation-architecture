@@ -268,7 +268,7 @@ describe("RelayAnnounceHydrator", () => {
       .mockResolvedValueOnce(ok(note()));
     const hydrator = new RelayAnnounceHydrator({ fetch, claims });
 
-    expect(await hydrator.hydrate(relayAnnounce())).toEqual({ status: "rejected", reason: "fetch-failed", detail: "timeout" });
+    expect(await hydrator.hydrate(relayAnnounce())).toEqual({ status: "rejected", reason: "fetch-failed", detail: "timeout", retryable: true });
     expect(claims.release).toHaveBeenCalledWith(NOTE_URL);
     expect((await hydrator.hydrate(relayAnnounce())).status).toBe("hydrated");
   });
@@ -292,7 +292,7 @@ describe("RelayAnnounceHydrator", () => {
       },
       claims,
     });
-    expect(await hydrator.hydrate(relayAnnounce())).toEqual({ status: "rejected", reason: "fetch-failed", detail: "socket hang up" });
+    expect(await hydrator.hydrate(relayAnnounce())).toEqual({ status: "rejected", reason: "fetch-failed", detail: "socket hang up", retryable: true });
     expect(claims.held.size).toBe(0);
   });
 

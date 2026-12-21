@@ -47,6 +47,14 @@ const TRANSIENT_FETCH_REFUSALS: ReadonlySet<RemoteFetchRefusal> = new Set<Remote
   "network",
 ]);
 
+/** A refusal that may pass: the fetch can be tried again later. */
+function isTransientRefusal(result: { reason: RemoteFetchRefusal; status: number }): boolean {
+  return (
+    TRANSIENT_FETCH_REFUSALS.has(result.reason) ||
+    (result.reason === "remote-status" && (result.status >= 500 || result.status === 429))
+  );
+}
+
 export interface RelayHydrationClaims {
   /** True when this process won the right to fetch `objectId`. */
   claim(objectId: string): Promise<boolean>;
@@ -110,7 +118,13 @@ export type RelayHydrationOutcome =
       authorUri: string;
     }
   | { status: "skipped"; reason: RelayHydrationSkipReason }
-  | { status: "rejected"; reason: RelayHydrationRejectReason; detail?: string };
+  | {
+      status: "rejected";
+      reason: RelayHydrationRejectReason;
+      detail?: string;
+      /** The fetch failed for a reason that may pass (timeout, network, 5xx/429): trying again later may work. */
+      retryable?: true;
+    };
 
 export interface RelayObjectScreenInput {
   objectId: string;
@@ -177,15 +191,13 @@ export class RelayAnnounceHydrator {
         fetched = await this.deps.fetch({ url: objectUrl });
       } catch (error) {
         keepClaim = false;
-        return { status: "rejected", reason: "fetch-failed", detail: errorMessage(error) };
+        return { status: "rejected", reason: "fetch-failed", detail: errorMessage(error), retryable: true };
       }
 
       if (!fetched.ok) {
-        if (
-          TRANSIENT_FETCH_REFUSALS.has(fetched.reason) ||
-          (fetched.reason === "remote-status" && (fetched.status >= 500 || fetched.status === 429))
-        ) {
+        if (isTransientRefusal(fetched)) {
           keepClaim = false;
+          return { status: "rejected", reason: "fetch-failed", detail: fetched.reason, retryable: true };
         }
         return { status: "rejected", reason: "fetch-failed", detail: fetched.reason };
       }
@@ -221,14 +233,12 @@ export class RelayAnnounceHydrator {
           origin = verifiedAtOrigin ? fetched : await this.deps.fetch({ url: servedId });
         } catch (error) {
           releaseOrigin();
-          return { status: "rejected", reason: "fetch-failed", detail: errorMessage(error) };
+          return { status: "rejected", reason: "fetch-failed", detail: errorMessage(error), retryable: true };
         }
         if (!origin.ok) {
-          if (
-            TRANSIENT_FETCH_REFUSALS.has(origin.reason) ||
-            (origin.reason === "remote-status" && (origin.status >= 500 || origin.status === 429))
-          ) {
+          if (isTransientRefusal(origin)) {
             releaseOrigin();
+            return { status: "rejected", reason: "fetch-failed", detail: origin.reason, retryable: true };
           }
           return { status: "rejected", reason: "fetch-failed", detail: origin.reason };
         }

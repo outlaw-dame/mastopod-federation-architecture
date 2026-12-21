@@ -14,6 +14,8 @@ vi.mock("../../utils/logger.js", () => {
   return { logger, default: logger };
 });
 
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { describe, expect, it, vi } from "vitest";
 import { InboundWorker, type InboundWorkerConfig } from "../inbound-worker.js";
 import { RelayAnnounceHydrator, type RelayHydrationClaims } from "../RelayAnnounceHydrator.js";
@@ -105,6 +107,7 @@ function setup(opts: {
   spamEvaluator?: InboundWorkerConfig["spamEvaluator"];
   authorIndexable?: boolean;
   authorSummary?: string;
+  memoryWebhookUrl?: string;
 } = {}) {
   const blocked = new Set(opts.blockedDomains ?? []);
   const queue = {
@@ -148,6 +151,9 @@ function setup(opts: {
     ...(opts.conversationBackfillService ? { conversationBackfillService: opts.conversationBackfillService } : {}),
     ...(opts.conversationRecheck ? { conversationRecheck: opts.conversationRecheck } : {}),
     ...(opts.spamEvaluator ? { spamEvaluator: opts.spamEvaluator } : {}),
+    ...(opts.memoryWebhookUrl
+      ? { apRemoteWebhookUrl: opts.memoryWebhookUrl, apRemoteWebhookSecret: "s".repeat(48) }
+      : {}),
   });
   return { worker, queue, redpanda, bridge, fetch };
 }
@@ -254,22 +260,122 @@ describe("Inbound worker — relay Announce hydration", () => {
     expect(redpanda.publishToStream2).not.toHaveBeenCalled();
   });
 
-  it("acks without DLQ when the fetch fails; a public raw Announce still reaches Stream2 unhydrated", async () => {
-    const { worker, queue, redpanda } = setup({
-      fetch: async () => ({ ok: false, status: 504, reason: "timeout" }),
+  it("acks without DLQ when the origin is slow, publishes nothing unread, and tries again later", async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const { worker, queue, redpanda, fetch } = setup({
+        fetch: async (): Promise<RemoteFetchResult> => {
+          calls += 1;
+          if (calls === 1) return { ok: false, status: 504, reason: "timeout" };
+          return { ok: true, status: 200, contentType: "application/activity+json", body: note(), finalUrl: NOTE_URL, cached: false };
+        },
+      });
+      const before = await hydrationCount("rejected", "fetch-failed");
+      const scheduled = await hydrationCount("retry-scheduled", "attempt-1");
+
+      await worker.run(envelope(relayAnnounce({ to: [PUBLIC] })));
+
+      expect(queue.ack).toHaveBeenCalled();
+      expect(queue.moveToDlq).not.toHaveBeenCalled();
+      expect(queue.enqueueInbound).not.toHaveBeenCalled();
+      // The raw Announce carries no content: it is never passed on in place of the post.
+      expect(redpanda.publishToStream2).not.toHaveBeenCalled();
+      expect(await hydrationCount("rejected", "fetch-failed")).toBe(before + 1);
+      expect(await hydrationCount("retry-scheduled", "attempt-1")).toBe(scheduled + 1);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(redpanda.publishToStream2).toHaveBeenCalledTimes(1);
+      const event = redpanda.publishToStream2.mock.calls[0]![0];
+      expect(event.activity.object).toMatchObject({ id: NOTE_URL, content: "<p>hello via relay</p>" });
+      expect(event.meta?.relayHydration).toBeDefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops a relay post after the last try rather than passing on the unread Announce", async () => {
+    vi.useFakeTimers();
+    try {
+      const { worker, redpanda, fetch } = setup({
+        fetch: async (): Promise<RemoteFetchResult> => ({ ok: false, status: 503, reason: "remote-status" }),
+      });
+      const dropped = await hydrationCount("dropped", "retries-exhausted");
+
+      await worker.run(envelope(relayAnnounce({ to: [PUBLIC] })));
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expect(redpanda.publishToStream2).not.toHaveBeenCalled();
+      expect(await hydrationCount("dropped", "retries-exhausted")).toBe(dropped + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("publishes nothing and tries nothing again when the post's server is blocked", async () => {
+    vi.useFakeTimers();
+    try {
+      const { worker, redpanda, fetch } = setup({
+        fetch: async (): Promise<RemoteFetchResult> => ({ ok: false, status: 403, reason: "domain-blocked" }),
+      });
+
+      await worker.run(envelope(relayAnnounce({ to: [PUBLIC] })));
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(redpanda.publishToStream2).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("sends the hydrated post to Memory, and counts a refusal (a wrong address or secret) as refused", async () => {
+    let status = 200;
+    const bodies: unknown[] = [];
+    const memory = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (chunk) => { raw += chunk; });
+      req.on("end", () => {
+        bodies.push(JSON.parse(raw));
+        res.statusCode = status;
+        res.end("{}");
+      });
     });
-    const before = await hydrationCount("rejected", "fetch-failed");
+    await new Promise<void>((resolve) => memory.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(memory.address() as AddressInfo).port}/ap/webhook/ingress`;
+    const count = async (outcome: string) =>
+      (await metrics.memoryApWebhookDeliveries.get()).values.find((v) => v.labels.outcome === outcome)?.value ?? 0;
+    try {
+      const delivered = await count("delivered");
+      const refused = await count("refused");
+      const { worker } = setup({ memoryWebhookUrl: url });
+
+      await worker.run(envelope(relayAnnounce({ to: [PUBLIC] })));
+      expect(bodies).toHaveLength(1);
+      expect((bodies[0] as any).object).toMatchObject({ id: NOTE_URL, content: "<p>hello via relay</p>" });
+      expect(await count("delivered")).toBe(delivered + 1);
+
+      status = 404;
+      const second = setup({ memoryWebhookUrl: url });
+      await second.worker.run(envelope(relayAnnounce({ to: [PUBLIC] })));
+      expect(await count("refused")).toBe(refused + 1);
+    } finally {
+      await new Promise<void>((resolve) => memory.close(() => resolve()));
+    }
+  });
+
+  it("publishes nothing when a copy's origin does not vouch for it", async () => {
+    const { worker, redpanda } = setup({
+      fetch: async (): Promise<RemoteFetchResult> => ({ ok: false, status: 502, reason: "origin-mismatch" }),
+    });
 
     await worker.run(envelope(relayAnnounce({ to: [PUBLIC] })));
 
-    expect(queue.ack).toHaveBeenCalled();
-    expect(queue.moveToDlq).not.toHaveBeenCalled();
-    expect(queue.enqueueInbound).not.toHaveBeenCalled();
-    expect(redpanda.publishToStream2).toHaveBeenCalledTimes(1);
-    const event = redpanda.publishToStream2.mock.calls[0]![0];
-    expect(event.activity.object).toBe(NOTE_URL);
-    expect(event.meta?.relayHydration).toBeUndefined();
-    expect(await hydrationCount("rejected", "fetch-failed")).toBe(before + 1);
+    expect(redpanda.publishToStream2).not.toHaveBeenCalled();
   });
 
   it("publishes nothing when a public relay Announce points at a post that fails the author checks", async () => {

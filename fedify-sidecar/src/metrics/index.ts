@@ -295,6 +295,13 @@ export const apRelayHydration = new Counter({
   registers: [registry],
 });
 
+export const memoryApWebhookDeliveries = new Counter({
+  name: "fedify_memory_ap_webhook_deliveries_total",
+  help: "Relay and sidecar-actor posts sent to Memory's AP webhook, by outcome (delivered, refused, failed)",
+  labelNames: ["outcome"] as const,
+  registers: [registry],
+});
+
 export const apConversationBackfillPosts = new Counter({
   name: "fedify_ap_conversation_backfill_posts_total",
   help: "Posts handled by conversation backfill, by outcome (published, unchanged, screened, rejected, fetch-failed, known) and how they were found",
@@ -699,6 +706,7 @@ export const metrics = {
   inboundActivityPubActivities,
   federationBlockDecisions,
   apRelayHydration,
+  memoryApWebhookDeliveries,
   apConversationBackfillPosts,
   apConversationBackfillPasses,
   apConversationBackfillRoutes,
