@@ -137,6 +137,15 @@ describe("RelayAnnounceHydrator", () => {
     expect(claims.held.has(COPY)).toBe(false);
   });
 
+  it("gives both claims back when screening the origin's post throws", async () => {
+    const COPY = "https://copy.example/pub/objects/01ABC";
+    const claims = new MemoryClaims();
+    const hydrator = new RelayAnnounceHydrator({ fetch: vi.fn(async () => ok(note())), claims });
+    await expect(hydrator.hydrate(relayAnnounce(COPY), async () => { throw new Error("queue down"); })).rejects.toThrow("queue down");
+    expect(claims.held.has(COPY)).toBe(false);
+    expect(claims.held.has(NOTE_URL)).toBe(false);
+  });
+
   it("keeps both claims when the origin refuses for good", async () => {
     const COPY = "https://copy.example/pub/objects/01ABC";
     const fetch = vi.fn(async ({ url }: { url: string }) =>

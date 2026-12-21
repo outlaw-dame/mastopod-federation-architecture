@@ -156,6 +156,8 @@ export class RelayAnnounceHydrator {
     this.inFlight++;
     let holdsClaim = false;
     let keepClaim = true;
+    // The origin id claimed for a copied post; given back with the copy's claim on any failed exit.
+    let originClaim: string | null = null;
     try {
       if (this.deps.claims) {
         let claimed: boolean;
@@ -204,18 +206,18 @@ export class RelayAnnounceHydrator {
             claimed = true;
           }
           if (!claimed) return { status: "skipped", reason: "duplicate" };
+          originClaim = servedId;
         }
-        // A transient origin failure gives both claims back (the copy's and the origin's), so a later
-        // relay copy retries, as after a transient first fetch.
-        const releaseOrigin = async () => {
+        // A transient origin failure gives both claims back (the copy's and the origin's, in `finally`),
+        // so a later relay copy retries, as after a transient first fetch.
+        const releaseOrigin = () => {
           keepClaim = false;
-          if (this.deps.claims) await this.deps.claims.release(servedId).catch((e: unknown) => this.deps.onClaimError?.(e));
         };
         let origin: RemoteFetchResult;
         try {
           origin = await this.deps.fetch({ url: servedId });
         } catch (error) {
-          await releaseOrigin();
+          releaseOrigin();
           return { status: "rejected", reason: "fetch-failed", detail: errorMessage(error) };
         }
         if (!origin.ok) {
@@ -223,7 +225,7 @@ export class RelayAnnounceHydrator {
             TRANSIENT_FETCH_REFUSALS.has(origin.reason) ||
             (origin.reason === "remote-status" && (origin.status >= 500 || origin.status === 429))
           ) {
-            await releaseOrigin();
+            releaseOrigin();
           }
           return { status: "rejected", reason: "fetch-failed", detail: origin.reason };
         }
@@ -247,6 +249,9 @@ export class RelayAnnounceHydrator {
       this.inFlight--;
       if (holdsClaim && !keepClaim && this.deps.claims) {
         await this.deps.claims.release(objectUrl).catch((error: unknown) => this.deps.onClaimError?.(error));
+      }
+      if (originClaim && !keepClaim && this.deps.claims) {
+        await this.deps.claims.release(originClaim).catch((error: unknown) => this.deps.onClaimError?.(error));
       }
     }
   }
