@@ -296,6 +296,34 @@ describe("Inbound worker — relay Announce hydration", () => {
     }
   });
 
+  it("drops a waiting relay post when its relay is dropped before the later try", async () => {
+    vi.useFakeTimers();
+    try {
+      const followedNow = new Set<string>([RELAY]);
+      let calls = 0;
+      const { worker, redpanda, fetch } = setup({
+        relayActorUris: [],
+        dynamicRelayActorUris: followedNow,
+        fetch: async (): Promise<RemoteFetchResult> => {
+          calls += 1;
+          if (calls === 1) return { ok: false, status: 504, reason: "timeout" };
+          return { ok: true, status: 200, contentType: "application/activity+json", body: note(), finalUrl: NOTE_URL, cached: false };
+        },
+      });
+      const dropped = await hydrationCount("dropped", "relay-unsubscribed");
+
+      await worker.run(envelope(relayAnnounce({ to: [PUBLIC] })));
+      followedNow.delete(RELAY);
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(redpanda.publishToStream2).not.toHaveBeenCalled();
+      expect(await hydrationCount("dropped", "relay-unsubscribed")).toBe(dropped + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("drops a relay post after the last try rather than passing on the unread Announce", async () => {
     vi.useFakeTimers();
     try {
