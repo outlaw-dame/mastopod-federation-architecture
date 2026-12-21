@@ -165,7 +165,9 @@ describe("RemoteFetchService", () => {
 
     // A second server is a different origin (another port).
     let homeBody: unknown = null;
+    let homeStatus = 200;
     const home = createServer((_req, res) => {
+      res.statusCode = homeStatus;
       res.setHeader("content-type", "application/activity+json");
       res.end(JSON.stringify(homeBody));
     });
@@ -183,6 +185,16 @@ describe("RemoteFetchService", () => {
 
       // The home server says it is someone else: refused.
       homeBody = { id: `${homeBase}/users/dave`, type: "Person" };
+      expect(await service().svc.fetch({ url: `${base}/claims-carol` })).toEqual({ ok: false, status: 502, reason: "origin-mismatch" });
+
+      // The home server is only busy: a passing failure the caller may try again, not a mismatch.
+      homeStatus = 503;
+      expect(await service().svc.fetch({ url: `${base}/claims-carol` })).toEqual({ ok: false, status: 502, reason: "remote-status" });
+      homeStatus = 429;
+      expect(await service().svc.fetch({ url: `${base}/claims-carol` })).toEqual({ ok: false, status: 502, reason: "remote-status" });
+
+      // The home server refuses us (Forbidden): the claim stays unproven.
+      homeStatus = 403;
       expect(await service().svc.fetch({ url: `${base}/claims-carol` })).toEqual({ ok: false, status: 502, reason: "origin-mismatch" });
     } finally {
       await new Promise<void>((resolve) => home.close(() => resolve()));

@@ -232,7 +232,14 @@ export class RemoteFetchService {
       if (claimedId && !sameOrigin(claimedId, first.finalUrl)) {
         // The object says it lives elsewhere: only believe its home server.
         const fromHome = await this.fetchFollowingRedirects(claimedId, ctx);
-        if (!fromHome.ok) return fromHome.reason === "remote-status" ? { ok: false, status: 502, reason: "origin-mismatch" } : fromHome;
+        if (!fromHome.ok) {
+          // A home server that is only busy (a 5xx or 429, passed on as a 502) is a passing failure,
+          // not proof of anything: say so, so a caller can try again. A refusal or a missing object
+          // there (401, 403, 404, 410) leaves the claim unproven.
+          if (fromHome.reason !== "remote-status") return fromHome;
+          if (fromHome.status === 502) return fromHome;
+          return { ok: false, status: 502, reason: "origin-mismatch" };
+        }
         const homeId = idOf(fromHome.body);
         if (fromHome.text !== undefined || homeId !== claimedId || !sameOrigin(homeId, fromHome.finalUrl)) {
           return { ok: false, status: 502, reason: "origin-mismatch" };
