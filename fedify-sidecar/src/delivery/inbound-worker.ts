@@ -14,6 +14,7 @@
  * - Publish public activities to Stream2
  */
 
+import { isFederationLimited } from "../federation-blocks/active.js";
 import { HandlerProgress } from "./handler-progress.js";
 import { request } from "undici";
 import { createHash, randomUUID } from "node:crypto";
@@ -1600,7 +1601,7 @@ export class InboundWorker {
         metrics.inboundActivityPubActivities.inc({ stage: "sidecar_actor_uri", activity_type: activityType });
         await this.queue.ack("inbound", messageId);
         const runProviderEffects = await shouldRunProviderEffects();
-        if (isPublic && runProviderEffects) {
+        if (isPublic && runProviderEffects && !this.isLimitedPublicOrigin(activity, verifiedActorUri, activityType)) {
           try {
             await this.redpanda.publishToStream2({
               activity,
@@ -1724,7 +1725,10 @@ export class InboundWorker {
             : null;
           const relayHydrated = relayResult && !relayResult.suppressed ? relayResult : null;
           const relaySuppressed = relayResult?.suppressed === true;
-          if (!relaySuppressed && (isPublic || relayHydrated) && runProviderEffects) {
+          if (
+            !relaySuppressed && (isPublic || relayHydrated) && runProviderEffects &&
+            !this.isLimitedPublicOrigin(activity, verifiedActorUri, activityType)
+          ) {
             try {
               await this.redpanda.publishToStream2({
                 activity: relayHydrated?.activity ?? activity,
@@ -1859,8 +1863,10 @@ export class InboundWorker {
           ? await this.hydrateRelayAnnounce(activity, verifiedActorUri, envelope)
           : null;
         const relayHydrated = relayResult && !relayResult.suppressed ? relayResult : null;
+        // Relay-hydrated posts were screened for their author (limited included) by screenOriginObject.
+        const limitedOrigin = this.isLimitedPublicOrigin(activity, verifiedActorUri, activityType);
         // Step 6: Publish public activities to Stream2 (remote actors only).
-        if (relayResult?.suppressed !== true && (isPublic || relayHydrated)) {
+        if (relayResult?.suppressed !== true && (isPublic || relayHydrated) && !limitedOrigin) {
           try {
             await this.redpanda.publishToStream2({
               activity: relayHydrated?.activity ?? activity,
@@ -2628,9 +2634,22 @@ export class InboundWorker {
     return this.screenOriginObject(input, envelope.envelopeId);
   }
 
+  /**
+   * Limited servers (block-list "silence"): their posts still reach followers through the Pods, but stay out
+   * of public feeds, search and relays. Deletes and Undos still pass, so public copies are removed.
+   */
+  private isLimitedPublicOrigin(activity: any, actorUri: string, activityType: string): boolean {
+    if (activity?.type === "Delete" || activity?.type === "Undo") return false;
+    if (!isFederationLimited(actorUri)) return false;
+    metrics.inboundActivityPubActivities.inc({ stage: "limited_not_public", activity_type: activityType });
+    return true;
+  }
+
   /** Author screen for a post read from its origin rather than delivered by its author. */
   private async screenOriginObject(input: RelayObjectScreenInput, requestId: string): Promise<string | null> {
     if (await this.queue.isDomainBlocked(input.authorHost)) return "domain-blocked";
+    // Relayed, backfilled and hydrated posts are public by nature: a limited server's stay out.
+    if (isFederationLimited(input.authorHost)) return "limited";
 
     const subjectDecision = await evaluateActivityPubSubjectPolicy(
       this.config.getMrfAdminStore?.() ?? null,

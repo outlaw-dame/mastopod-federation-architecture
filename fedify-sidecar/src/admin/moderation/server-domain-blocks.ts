@@ -6,9 +6,9 @@
  * suspend a domain), while that module is enabled and enforcing. The Pod provider checks a starter pack's accounts
  * against them and takes accounts on a newly blocked domain out of every pack.
  *
- * The answer is a sorted list of hostnames: what Fedify's inbound check matches exactly (`rule.domain ===
- * actorDomain`). When the policy store cannot be read the answer is 503, so the caller never takes an unreadable
- * list for an empty one.
+ * Servers suspended by an enforced block list (IFTAS and the like) are included. The answer is a sorted list of
+ * hostnames; each covers its subdomains too, as the inbound check does. When the policy store cannot be read the
+ * answer is 503, so the caller never takes an unreadable list for an empty one.
  */
 import type { FastifyInstance } from "fastify";
 import type { MRFAdminStore } from "../mrf/store.js";
@@ -17,20 +17,30 @@ import {
   type ActivityPubSubjectPolicyConfig,
 } from "../mrf/registry/modules/activitypub-subject-policy.js";
 import { bearerAuthorized } from "../../discovery/routes.js";
+import { activeFederationBlockSet, isEnforcedEntry } from "../../federation-blocks/active.js";
 
 const MODULE_ID = "activitypub-subject-policy";
 
 /** The domains rejected server-wide, sorted and without duplicates (empty when the policy is off or dry-run). */
 export async function serverDomainBlocks(store: MRFAdminStore | null): Promise<string[]> {
-  if (!store) return [];
+  const domains = new Set<string>();
+  // Block lists (IFTAS and the like) suspend servers too, while they are enforced.
+  const blockSet = activeFederationBlockSet();
+  for (const entry of blockSet.list()) {
+    // This answer is read as covering subdomains, so entries that don't (shared hosting, or a domain with an
+    // allowed host under it) are left out; the sidecar still enforces them itself.
+    if (entry.severity !== "suspend" || entry.exactOnly || !isEnforcedEntry(entry)) continue;
+    if (blockSet.hasAllowedSubdomain(entry.domain)) continue;
+    domains.add(entry.domain);
+  }
+  if (!store) return [...domains].sort();
   const moduleConfig = await store.getModuleConfig(MODULE_ID);
-  if (!moduleConfig || !moduleConfig.enabled || moduleConfig.mode !== "enforce") return [];
+  if (!moduleConfig || !moduleConfig.enabled || moduleConfig.mode !== "enforce") return [...domains].sort();
   const parsed = activityPubSubjectPolicyRegistration.validateAndNormalizeConfig(moduleConfig.config, {
     existingConfig: activityPubSubjectPolicyRegistration.getDefaultConfig(),
     partial: true,
   });
   const config = parsed.config as ActivityPubSubjectPolicyConfig;
-  const domains = new Set<string>();
   for (const rule of config.rules) {
     // A domain selector rejects every actor there, whatever the rule also names (selectors match independently).
     if (rule.action === "reject" && rule.domain) domains.add(rule.domain);

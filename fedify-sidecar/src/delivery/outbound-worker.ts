@@ -12,6 +12,7 @@
  * - Shared inbox optimization
  */
 
+import { notePeerDomain } from "../federation-blocks/active.js";
 import { HandlerProgress } from "./handler-progress.js";
 import { isRedisStreamCapacityError } from "../queue/redis-stream-retention.js";
 import { randomUUID } from "node:crypto";
@@ -492,6 +493,8 @@ export class OutboundWorker {
         logger.info("Delivery to blocked domain skipped", { jobId: job.jobId, domain: job.targetDomain });
         return;
       }
+      // A server we deliver to has a relationship with us: a new block-list entry for it waits for review.
+      notePeerDomain(job.targetDomain);
 
       if (!await this.queue.checkDomainRateLimit(job.targetDomain)) {
         await this.deliveryClaimStore.release(job.jobId, claimToken);

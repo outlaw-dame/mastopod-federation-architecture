@@ -67,7 +67,8 @@ function findMatch(
     if (rule.webId && actorWebId && rule.webId === actorWebId) {
       return { rule, action: rule.action, matchedOn: "webid", matchedValue: actorWebId };
     }
-    if (rule.domain && actorDomain && rule.domain === actorDomain) {
+    // A domain rule covers its subdomains, as server blocks do everywhere else (Mastodon included).
+    if (rule.domain && actorDomain && (rule.domain === actorDomain || actorDomain.endsWith(`.${rule.domain}`))) {
       return { rule, action: rule.action, matchedOn: "domain", matchedValue: actorDomain };
     }
   }
