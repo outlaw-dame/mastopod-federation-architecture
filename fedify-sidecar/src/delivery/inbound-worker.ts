@@ -2627,6 +2627,12 @@ export class InboundWorker {
    */
   private async finishSidecarActorActivity(d: SidecarActorDelivery): Promise<void> {
     const { activity, verifiedActorUri, envelope, activityType, isPublic, searchEventMeta, recipientCounts, runProviderEffects } = d;
+    // A later try exists only to read a relay post from its origin. If the relay was dropped meanwhile,
+    // the post is dropped too: never published unread in place of the post.
+    if (d.attempt > 0 && !this.isSubscribedRelayActor(verifiedActorUri)) {
+      metrics.apRelayHydration.inc({ outcome: "dropped", reason: "relay-unsubscribed" });
+      return;
+    }
     // Only a relay we subscribed to may have its Announces fetched and published as relayed posts;
     // anyone else posting to the relay inbox gets no fetch on their behalf.
     const relayResult = runProviderEffects && this.isSubscribedRelayActor(verifiedActorUri)
