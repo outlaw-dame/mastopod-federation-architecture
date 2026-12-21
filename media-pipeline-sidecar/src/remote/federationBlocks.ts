@@ -17,6 +17,8 @@ const PREFIX = 'federation:blocks:v1';
 const RELOAD_MS = 30_000;
 /** A media fetch never waits longer than this on the policy store; it goes on with what was last read. */
 const READ_WAIT_MS = 2_000;
+/** As in the sidecar: lists apply once the report window's review ran, or 10 minutes after the window. */
+const REVIEW_FAILSAFE_MS = 10 * 60_000;
 
 interface SnapshotEntry {
   domain: string;
@@ -47,6 +49,7 @@ export class MediaFederationBlocks {
   private version = -1;
   private mode = 'off';
   private enforceAfter = Number.POSITIVE_INFINITY;
+  private windowReviewed = false;
   private checkedAt = 0;
   private loading: Promise<void> | null = null;
 
@@ -56,11 +59,13 @@ export class MediaFederationBlocks {
   ) {}
 
   private async reload(): Promise<void> {
-    const [mode, rawVersion, rawEnforceAfter] = await Promise.all([
+    const [mode, rawVersion, rawEnforceAfter, reviewed] = await Promise.all([
       this.read(`${PREFIX}:mode`),
       this.read(`${PREFIX}:version`),
-      this.read(`${PREFIX}:enforce-after`)
+      this.read(`${PREFIX}:enforce-after`),
+      this.read(`${PREFIX}:window-reviewed`)
     ]);
+    this.windowReviewed = reviewed !== null;
     this.mode = mode ?? 'off';
     const enforceAfter = rawEnforceAfter ? Date.parse(rawEnforceAfter) : NaN;
     this.enforceAfter = Number.isFinite(enforceAfter) ? enforceAfter : Number.POSITIVE_INFINITY;
@@ -104,7 +109,9 @@ export class MediaFederationBlocks {
     await this.fresh();
     if (this.mode !== 'enforce' || this.entries.size === 0) return false;
     // Before the sidecar's first report window ends, only blocks an admin made by hand apply.
-    const listsEnforced = this.now() >= this.enforceAfter;
+    const now = this.now();
+    const listsEnforced =
+      now >= this.enforceAfter && (this.windowReviewed || now >= this.enforceAfter + REVIEW_FAILSAFE_MS);
     const host = hostname.toLowerCase().replace(/\.$/, '');
     const suffixes = suffixesOf(host);
     if (suffixes.some((suffix) => this.allow.has(suffix))) return false;

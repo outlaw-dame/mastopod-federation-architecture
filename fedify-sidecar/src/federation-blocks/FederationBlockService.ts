@@ -44,6 +44,8 @@ const KEYS = {
   approved: `${FEDERATION_BLOCKS_PREFIX}:approved`,
   /** Domain -> severity of each block actually enforced by the last compile (not during a report window). */
   inForce: `${FEDERATION_BLOCKS_PREFIX}:in-force`,
+  /** Set by the first compile that recorded what is in force: the report window's review has run. */
+  windowReviewed: `${FEDERATION_BLOCKS_PREFIX}:window-reviewed`,
   hits: `${FEDERATION_BLOCKS_PREFIX}:hits`,
   lock: `${FEDERATION_BLOCKS_PREFIX}:refresh-lock`,
   lastRefresh: `${FEDERATION_BLOCKS_PREFIX}:last-refresh`,
@@ -62,6 +64,7 @@ const SHRINK_GUARD_MIN_ROWS = 20;
 const BOOTSTRAP_OUTBOUND_SCAN = 20_000;
 /** The report window's end recompiles this long before enforcement, with the relationships seen during it. */
 const REVIEW_LEAD_MS = 60_000;
+const REVIEW_FAILSAFE_MS = 10 * 60_000;
 
 export type BlockRedis = Pick<
   Redis,
@@ -177,6 +180,8 @@ export class FederationBlockService {
   private readonly relayFeedHosts: string[];
   private readonly outboundStreamKeys: string[];
   private reviewTimer: NodeJS.Timeout | null = null;
+  /** The report window's relationship review has run (read from Redis, shared by every process). */
+  private windowReviewed = false;
   private current = FederationBlockSet.empty();
   private enforceAfterMs: number | null = null;
   private readonly timers: NodeJS.Timeout[] = [];
@@ -204,7 +209,11 @@ export class FederationBlockService {
   isEnforcing(): boolean {
     if (this.config.mode !== "enforce") return false;
     if (this.enforceAfterMs === null) return false;
-    return this.now() >= this.enforceAfterMs;
+    const now = this.now();
+    if (now < this.enforceAfterMs) return false;
+    // Lists are enforced once the window's relationship review has run (it runs just before the window ends,
+    // or at once after a restart); a review that can't run doesn't hold enforcement back for more than 10 min.
+    return this.windowReviewed || now >= this.enforceAfterMs + REVIEW_FAILSAFE_MS;
   }
 
   blockSet(): FederationBlockSet {
@@ -239,15 +248,17 @@ export class FederationBlockService {
     this.reviewTimer = null;
   }
 
-  /** Just before the first report window ends, recompile with the relationships seen during it. */
+  /**
+   * Just before the first report window ends, recompile with the relationships seen during it. A review
+   * that is overdue (a restart near or after the window's end) runs at once.
+   */
   private scheduleReviewAtWindowEnd(): void {
-    if (this.reviewTimer || this.config.mode !== "enforce" || this.enforceAfterMs === null) return;
-    const delay = this.enforceAfterMs - REVIEW_LEAD_MS - this.now();
-    if (delay <= 0) return;
+    if (this.reviewTimer || this.windowReviewed || this.config.mode !== "enforce" || this.enforceAfterMs === null) return;
+    const reviewAt = this.enforceAfterMs - REVIEW_LEAD_MS;
     this.reviewTimer = setTimeout(() => {
       this.reviewTimer = null;
       void this.recompileFromStored().catch((error) => this.logError("review at report window end", error));
-    }, delay);
+    }, Math.max(0, reviewAt - this.now()));
     this.reviewTimer.unref?.();
   }
 
@@ -274,10 +285,12 @@ export class FederationBlockService {
 
   /** Reads the shared version; reloads the snapshot when it moved (or always, on start). */
   async reloadIfChanged(force: boolean): Promise<boolean> {
-    const [rawVersion, rawEnforceAfter] = await Promise.all([
+    const [rawVersion, rawEnforceAfter, reviewed] = await Promise.all([
       this.redis.get(FEDERATION_BLOCKS_VERSION_KEY),
       this.redis.get(FEDERATION_BLOCKS_ENFORCE_AFTER_KEY),
+      this.redis.get(KEYS.windowReviewed),
     ]);
+    this.windowReviewed = reviewed !== null;
     const enforceAfter = rawEnforceAfter ? Date.parse(rawEnforceAfter) : NaN;
     this.enforceAfterMs = Number.isFinite(enforceAfter) ? enforceAfter : null;
     const version = Number(rawVersion ?? 0);
@@ -552,6 +565,7 @@ export class FederationBlockService {
     if (enforcementDue) {
       await this.redis.del(KEYS.inForce);
       for (const entry of merged.values()) await this.redis.hset(KEYS.inForce, entry.domain, entry.severity);
+      await this.redis.set(KEYS.windowReviewed, isoNow(this.now));
     }
 
     const version = await this.redis.incr(FEDERATION_BLOCKS_VERSION_KEY);

@@ -220,7 +220,10 @@ describe("FederationBlockService", () => {
 
     // Report window: matched, counted, not enforced.
     expect(isFederationSuspended("bad.example.social")).toBe(false);
-    now += 31 * 60_000;
+    // Just before the window ends, the review recompiles (the service's own timer does this in production).
+    now += 29 * 60_000;
+    await service.recompile();
+    now += 2 * 60_000;
     expect(isFederationSuspended("x.bad.example.social")).toBe(true);
     expect(isFederationLimited("limited.social")).toBe(true);
     expect(isFederationSuspended("limited.social")).toBe(false);
@@ -372,9 +375,36 @@ describe("FederationBlockService", () => {
     body = DNI;
     await service.refresh();
     expect(isFederationSuspended("bad.example.social")).toBe(false);
-    now += 31 * 60_000;
+    now += 29 * 60_000;
+    await service.recompile();
+    now += 2 * 60_000;
     expect(isFederationSuspended("bad.example.social")).toBe(true);
     service.stop();
+  });
+
+  it("runs an overdue window review at once after a restart, and enforces only once it ran", async () => {
+    const redis = new FakeRedis();
+    let now = Date.parse("2026-12-21T14:00:00Z");
+    const make = () =>
+      new FederationBlockService({
+        redis: redis as unknown as BlockRedis,
+        config: config({ reportWindowMs: 30 * 60_000 }),
+        ownHosts: [],
+        fetchImpl: fetchFrom({ "dni.csv": DNI, "cariad.csv": CARIAD }),
+        now: () => now,
+      });
+    const first = make();
+    await first.start();
+    await first.refresh();
+    first.stop();
+    now += 40 * 60_000;
+    const second = make();
+    await second.start();
+    // Past the window but the review hasn't run: not enforced until it does.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(isFederationSuspended("bad.example.social")).toBe(true);
+    expect(await redis.get("federation:blocks:v1:window-reviewed")).not.toBeNull();
+    second.stop();
   });
 
   it("applies a manual block at once, with no list data and no report window", async () => {
