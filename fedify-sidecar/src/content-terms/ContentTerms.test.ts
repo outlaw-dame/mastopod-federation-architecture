@@ -77,6 +77,9 @@ describe("content terms", () => {
     expect(activityPubTermFields({ type: "Flag", content: "they wrote lolicon", object: ["https://a.example/1"] }).texts).toEqual([]);
     expect(activityPubTermFields({ type: "Delete", object: { type: "Tombstone" } }).texts).toEqual([]);
     expect(activityPubTermFields({ type: "Note", content: "bare note" }).texts).toEqual(["bare note"]);
+    // Poll options are part of the post.
+    expect(activityPubTermFields({ type: "Create", object: { type: "Question", content: "pick", oneOf: [{ type: "Note", name: "lolicon" }] } }).texts)
+      .toContain("lolicon");
     // A profile update isn't a post.
     expect(activityPubTermFields({ type: "Update", object: { type: "Person", name: "Shota" } }).texts).toEqual([]);
   });

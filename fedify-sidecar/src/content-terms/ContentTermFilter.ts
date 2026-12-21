@@ -201,6 +201,14 @@ export function activityPubTermFields(activity: Record<string, unknown>): { text
   for (const field of ["content", "contentMap", "summary", "summaryMap", "name", "nameMap"]) {
     for (const value of strings(object[field])) texts.push(htmlToText(value));
   }
+  // Poll options are read as part of the post.
+  for (const field of ["oneOf", "anyOf"]) {
+    const options = Array.isArray(object[field]) ? object[field] as unknown[] : [];
+    for (const option of options.slice(0, 64)) {
+      if (!option || typeof option !== "object" || Array.isArray(option)) continue;
+      for (const key of ["name", "nameMap"]) texts.push(...strings((option as Record<string, unknown>)[key]).map(htmlToText));
+    }
+  }
   const attachments = Array.isArray(object["attachment"]) ? object["attachment"] : [object["attachment"]];
   for (const attachment of attachments.slice(0, 32)) {
     if (!attachment || typeof attachment !== "object" || Array.isArray(attachment)) continue;
