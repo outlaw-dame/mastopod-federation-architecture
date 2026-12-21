@@ -1,5 +1,16 @@
 # Paper unified-account staging review
 
+> **Current scope (2026-12-21).** This directory now prepares only the PostgreSQL
+> TLS foundation (`tls-runtime` job). The Fuseki-era `local-provider` profile
+> (`provider.py`, `provider-probe.mjs`, `protected-proof.mjs` and its helpers) is
+> retired. Hosted staging runs the provider from `outlaw-dame/activity-pods`
+> master on Oxigraph and Valkey, and the closed-release boot proof (signup refused,
+> OIDC signing keys unchanged across restarts) now lives there in
+> `.github/workflows/paper-closed-release-boot.yml`. The current recovery plan is
+> `docs/paper-hosted-recovery-plan.md` in that repository. The history below is kept
+> as evidence. Commands that mention `--activitypods-checkout` or the `provider`
+> profile no longer apply.
+
 **Release CLOSED. Review package, not production readiness.** This first deployment
 phase exercises the merged canonical Entryway PostgreSQL implementation with real
 TLS and a restricted login. It does not deploy a working provider/PDS signup flow.
