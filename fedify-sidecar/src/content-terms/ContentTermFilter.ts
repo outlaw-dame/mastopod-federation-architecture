@@ -175,6 +175,16 @@ const NAMED_ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quo
 // Inline elements don't break a word ("loli<strong>con</strong>" reads as one word); everything else does.
 const INLINE_TAG = /^\/?(a|abbr|b|bdi|bdo|cite|code|data|del|dfn|em|font|i|ins|kbd|mark|q|s|samp|small|span|strike|strong|sub|sup|time|tt|u|var|wbr)\b/i;
 
+/** Alt and title attributes in HTML (inline images, abbreviations), which readers also see. */
+export function htmlAttributeText(html: string): string[] {
+  const values: string[] = [];
+  for (const match of html.matchAll(/\s(?:alt|title|aria-label)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+    values.push(htmlToText(match[1] ?? match[2] ?? ""));
+    if (values.length >= 256) break;
+  }
+  return values;
+}
+
 /** Text as a reader sees it: tags removed (inline ones without a break), entities decoded. */
 export function htmlToText(html: string): string {
   const text = html.replace(/<!--[\s\S]*?-->/g, " ").replace(/<\s*([^>]*)>/g, (_tag, inner: string) => (INLINE_TAG.test(inner.trim()) ? "" : " "));
@@ -201,8 +211,14 @@ export function activityPubTermFields(activity: Record<string, unknown>): { text
   // Only posts are screened: a profile update (Person, Service, Group) or a collection is not a post.
   if (!POST_TYPES.has(String(object["type"] ?? ""))) return { texts: [], hashtags: [] };
   const texts: string[] = [];
+  // Content that isn't HTML (text/plain, text/markdown) is shown as written, so it is read as written.
+  const mediaType = typeof object["mediaType"] === "string" ? object["mediaType"].toLowerCase() : "text/html";
+  const isHtml = mediaType.startsWith("text/html") || mediaType.includes("xhtml");
   for (const field of ["content", "contentMap", "summary", "summaryMap", "name", "nameMap"]) {
-    for (const value of strings(object[field])) texts.push(htmlToText(value));
+    for (const value of strings(object[field])) {
+      if (!isHtml && (field === "content" || field === "contentMap")) texts.push(value);
+      else texts.push(htmlToText(value), ...htmlAttributeText(value));
+    }
   }
   // Poll options are read as part of the post.
   for (const field of ["oneOf", "anyOf"]) {
