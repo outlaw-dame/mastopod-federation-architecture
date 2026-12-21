@@ -231,7 +231,10 @@ export function activityPubTermFields(activity: Record<string, unknown>): { text
   return { texts, hashtags };
 }
 
-const TEXT_KEYS = new Set(["text", "plaintext", "textContent", "bodyPlain", "content", "title", "subtitle", "description", "summary"]);
+// Every text a reader sees: body, blocks, titles, link cards, image and video alt text, captions.
+const TEXT_KEYS = new Set([
+  "text", "plaintext", "textContent", "bodyPlain", "content", "title", "subtitle", "description", "summary", "alt", "caption",
+]);
 
 /** Text, alt text, link card and hashtags of an ATProto record (posts and long-form documents). */
 export function atprotoTermFields(record: Record<string, unknown>, envelopeText: string | null, envelopeTags: readonly string[]):
@@ -242,7 +245,7 @@ export function atprotoTermFields(record: Record<string, unknown>, envelopeText:
     for (const tag of (record["tags"] as unknown[]).slice(0, MAX_TAGS)) if (typeof tag === "string") hashtags.push(tag);
   }
   // The whole record's own text: a long-form document's full body (not the shortened moderation preview),
-  // its title, standfirst and every block's plain text.
+  // its title, standfirst, every block's plain text and image alt text, and the post's embeds.
   let length = 0;
   let nodes = 0;
   const walk = (node: unknown, depth: number) => {
@@ -253,7 +256,7 @@ export function atprotoTermFields(record: Record<string, unknown>, envelopeText:
       return;
     }
     for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
-      if (key === "embed" || key === "facets" || key.startsWith("_") || key.startsWith("$")) continue;
+      if (key === "facets" || key.startsWith("_") || key.startsWith("$")) continue;
       if (typeof value === "string") {
         if (TEXT_KEYS.has(key)) {
           texts.push(value);
@@ -265,18 +268,5 @@ export function atprotoTermFields(record: Record<string, unknown>, envelopeText:
     }
   };
   walk(record, 0);
-  const visit = (node: unknown, depth: number) => {
-    if (depth > 6 || !node || typeof node !== "object") return;
-    if (Array.isArray(node)) {
-      for (const item of node.slice(0, 32)) visit(item, depth + 1);
-      return;
-    }
-    const value = node as Record<string, unknown>;
-    for (const field of ["alt", "title", "description"]) {
-      if (typeof value[field] === "string") texts.push(value[field] as string);
-    }
-    for (const field of ["images", "media", "external", "video", "items"]) visit(value[field], depth + 1);
-  };
-  visit(record["embed"], 0);
   return { texts, hashtags };
 }

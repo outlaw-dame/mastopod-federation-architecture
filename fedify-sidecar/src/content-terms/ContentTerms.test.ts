@@ -105,6 +105,9 @@ describe("content terms", () => {
     );
     expect(fields.texts).toEqual(expect.arrayContaining(["post text", "lolicon", "x", "y"]));
     expect(fields.hashtags).toEqual(["tagged", "incest"]);
+    // A long-form document's image blocks: their alt text is read too.
+    const leaflet = { pages: [{ blocks: [{ block: { $type: "pub.leaflet.blocks.image", alt: "shotacon" } }] }] };
+    expect(report().match(atprotoTermFields(leaflet, null, []))?.term.key).toBe("shotacon");
     // A long-form document is read whole, past the moderation preview.
     const article = { title: "t", textContent: `${"ordinary words ".repeat(4000)} lolicon` };
     expect(report().match(atprotoTermFields(article, article.textContent.slice(0, 30_000), []))?.term.key).toBe("lolicon");
