@@ -1,6 +1,7 @@
 /**
- * Runs the content-term filter on inbound posts and keeps a count of what each term caught (or would
- * catch), per protocol and field. Counts only: no post text, author or link is stored.
+ * Runs the content-term filter on inbound posts (ActivityPub and ATProto) and on our own users' posts
+ * before they federate, and keeps a count of what each term caught (or would catch), per source
+ * (ap, at, local) and field. Counts only: no post text, author or link is stored.
  *
  * Counts go to one Redis hash every minute and are logged every hour, so a report-only run can be judged
  * on real numbers before enforcement is switched on.
@@ -52,14 +53,14 @@ export class ContentTermScreen {
   }
 
   start(): void {
-    if (this.filter.config.mode === "off") {
-      logger.info("Content term filter off");
+    if (this.filter.config.mode === "off" || this.filter.terms.length === 0) {
+      logger.info("Content term filter off", { reason: this.filter.config.mode === "off" ? "CONTENT_TERMS_MODE=off" : "no terms set" });
       return;
     }
     logger.info("Content term filter active", {
       mode: this.filter.config.mode,
       terms: this.filter.terms.length,
-      childSafetyTerms: this.filter.terms.filter((term) => term.tier === "child-safety").length,
+      alwaysRejectTerms: this.filter.terms.filter((term) => term.tier === "always").length,
     });
     if (!this.redis) return;
     this.flushTimer = setInterval(() => void this.flush(), FLUSH_MS);
@@ -79,12 +80,17 @@ export class ContentTermScreen {
     return this.decide(this.filter.match(activityPubTermFields(activity)), "ap", activityId);
   }
 
+  /** A post by one of our own users, before it federates (to ActivityPub servers and to ATProto). */
+  screenLocal(activity: Record<string, unknown>, activityId: string): ContentTermDecision | null {
+    return this.decide(this.filter.match(activityPubTermFields(activity)), "local", activityId);
+  }
+
   screenAtproto(record: Record<string, unknown> | null, text: string | null, hashtags: readonly string[], activityId: string):
     ContentTermDecision | null {
     return this.decide(this.filter.match(atprotoTermFields(record ?? {}, text, hashtags)), "at", activityId);
   }
 
-  private decide(match: ContentTermMatch | null, protocol: "ap" | "at", activityId: string): ContentTermDecision | null {
+  private decide(match: ContentTermMatch | null, protocol: "ap" | "at" | "local", activityId: string): ContentTermDecision | null {
     if (!match) return null;
     const outcome = match.enforced ? "rejected" : "would-reject";
     const key = `${match.term.key}|${match.term.tier}|${protocol}|${match.field}|${outcome}`;
@@ -103,7 +109,12 @@ export class ContentTermScreen {
     const batch = [...this.pending.entries()];
     this.pending.clear();
     for (const [field, count] of batch) {
-      await this.redis.hincrby(CONTENT_TERM_HITS_KEY, field, count).catch(() => undefined);
+      try {
+        await this.redis.hincrby(CONTENT_TERM_HITS_KEY, field, count);
+      } catch {
+        // Kept for the next flush, so a Redis outage doesn't lose counts.
+        this.pending.set(field, (this.pending.get(field) ?? 0) + count);
+      }
     }
   }
 

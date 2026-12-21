@@ -470,6 +470,18 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     {
       let publishedInteraction = false;
       for (const op of ops) {
+        // Content terms on post edits (creates go through the full spam evaluation below).
+        if (this.spamEvaluator && op.record && op.action === 'update' && op.collection === 'app.bsky.feed.post') {
+          const edited = buildEnvelopeFromAT({ did, collection: op.collection, rkey: op.rkey, record: op.record });
+          const termDecision = edited
+            ? this.spamEvaluator.screenAtContentTerms(edited, op.record as Record<string, unknown>)
+            : null;
+          if (termDecision) {
+            console.info('[AtIngressVerifier] AT post edit suppressed by content terms', { did, rkey: op.rkey });
+            continue;
+          }
+        }
+
         // Spam evaluation: post creates and long-form document writes.
         if (
           this.spamEvaluator &&

@@ -3,8 +3,12 @@ import { ContentTermFilter, activityPubTermFields, atprotoTermFields, resolveCon
 import { CONTENT_TERM_HITS_KEY, ContentTermScreen } from "./ContentTermScreen.js";
 import { SpamEvaluator } from "../mrf/SpamEvaluator.js";
 
-const report = () => new ContentTermFilter(resolveContentTermConfig({}));
-const enforce = () => new ContentTermFilter(resolveContentTermConfig({ CONTENT_TERMS_MODE: "enforce" }));
+// A sample of an operator's list; the code ships with none.
+const TERMS = "Gay sex, #GaySex, Furry, #FurrySex, cock, #cock, cum, #cum, fem boys, #FemBoys, pussy, pegging, creampie, #Gooner, incest";
+const ALWAYS = "lolicon, #shota, shotacon\nToddlerfell";
+const env = (extra: Record<string, string> = {}) => ({ CONTENT_TERMS: TERMS, CONTENT_TERMS_ALWAYS_REJECT: ALWAYS, ...extra });
+const report = () => new ContentTermFilter(resolveContentTermConfig(env()));
+const enforce = () => new ContentTermFilter(resolveContentTermConfig(env({ CONTENT_TERMS_MODE: "enforce" })));
 const hit = (filter: ContentTermFilter, text: string, hashtags: string[] = []) => filter.match({ texts: [text], hashtags });
 
 describe("content terms", () => {
@@ -35,23 +39,23 @@ describe("content terms", () => {
     expect(hit(filter, "in 2026 we")).toBeNull();
   });
 
-  it("enforces child-safety terms in report mode, the rest only when enforcing", () => {
-    expect(hit(report(), "lolicon art")).toMatchObject({ enforced: true, term: { tier: "child-safety" } });
+  it("enforces always-reject terms in report mode, the rest only when enforcing", () => {
+    expect(hit(report(), "lolicon art")).toMatchObject({ enforced: true, term: { tier: "always" } });
     expect(hit(report(), "", ["shota"])).toMatchObject({ enforced: true });
     expect(hit(report(), "cock")).toMatchObject({ enforced: false, term: { tier: "general" } });
     expect(hit(enforce(), "cock")).toMatchObject({ enforced: true });
     // An enforced match wins over a report-only one in the same post.
     expect(hit(report(), "cock and lolicon")?.term.key).toBe("lolicon");
-    expect(new ContentTermFilter(resolveContentTermConfig({ CONTENT_TERMS_MODE: "off" })).match({ texts: ["lolicon"] })).toBeNull();
+    expect(new ContentTermFilter(resolveContentTermConfig(env({ CONTENT_TERMS_MODE: "off" }))).match({ texts: ["lolicon"] })).toBeNull();
   });
 
-  it("drops and adds terms from the environment", () => {
-    const filter = new ContentTermFilter(resolveContentTermConfig({
-      CONTENT_TERMS_MODE: "enforce", CONTENT_TERMS_REMOVE: "#Furry, cock", CONTENT_TERMS_ADD: "spam phrase",
-    }));
-    expect(hit(filter, "furry friends")).toBeNull();
-    expect(hit(filter, "a cock crows")).toBeNull();
-    expect(hit(filter, "SPAM PHRASE")?.term.key).toBe("spamphrase");
+  it("screens nothing until the operator sets terms", () => {
+    const filter = new ContentTermFilter(resolveContentTermConfig({ CONTENT_TERMS_MODE: "enforce" }));
+    expect(filter.terms).toEqual([]);
+    expect(hit(filter, "lolicon cock")).toBeNull();
+    const own = new ContentTermFilter(resolveContentTermConfig({ CONTENT_TERMS: "spam phrase", CONTENT_TERMS_MODE: "enforce" }));
+    expect(hit(own, "SPAM PHRASE")?.term.key).toBe("spamphrase");
+    expect(hit(own, "cock")).toBeNull();
   });
 
   it("reads ActivityPub text, content warning, alt text and hashtags, and skips reports and removals", () => {
@@ -105,6 +109,9 @@ describe("content terms", () => {
       hgetall: async (key: string) => (key === CONTENT_TERM_HITS_KEY ? Object.fromEntries([...stored].map(([k, v]) => [k, String(v)])) : {}),
     };
     const screen = new ContentTermScreen(report(), redis as never);
+    // Our own user's post, before it federates.
+    expect(screen.screenLocal({ type: "Create", object: { type: "Note", content: "pegging" } }, "https://pod.example/1"))
+      .toMatchObject({ appliedAction: "accept" });
     const evaluator = new SpamEvaluator(() => null, null, null, screen);
     const rejected = await evaluator.evaluateAp({
       activityId: "https://bad.example/1",
@@ -133,6 +140,28 @@ describe("content terms", () => {
       expect.objectContaining({ term: "shotacon", outcome: "rejected", protocol: "ap", count: 1 }),
       expect.objectContaining({ term: "pussy", outcome: "would-reject", protocol: "ap", count: 1 }),
       expect.objectContaining({ term: "toddlerfell", outcome: "rejected", protocol: "at", count: 1 }),
+      expect.objectContaining({ term: "pegging", outcome: "would-reject", protocol: "local", count: 1 }),
     ]));
+  });
+
+  it("keeps counts for the next flush when Redis refuses a write", async () => {
+    let failing = true;
+    const stored = new Map<string, number>();
+    const redis = {
+      hincrby: async (_key: string, field: string, by: number) => {
+        if (failing) throw new Error("down");
+        stored.set(field, (stored.get(field) ?? 0) + by);
+        return stored.get(field)!;
+      },
+      hgetall: async () => Object.fromEntries([...stored].map(([k, v]) => [k, String(v)])),
+    };
+    const screen = new ContentTermScreen(report(), redis as never);
+    screen.screenActivityPub({ type: "Create", object: { type: "Note", content: "cock" } }, "a");
+    await screen.flush();
+    expect((await screen.report()).hits[0]).toMatchObject({ term: "cock", count: 1 });
+    failing = false;
+    await screen.flush();
+    expect([...stored.values()]).toEqual([1]);
+    expect((await screen.report()).hits[0]).toMatchObject({ term: "cock", count: 1 });
   });
 });

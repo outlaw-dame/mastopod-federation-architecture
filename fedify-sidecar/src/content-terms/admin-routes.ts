@@ -22,7 +22,7 @@ export function registerContentTermAdminRoutes(app: FastifyInstance, options: { 
     const report = await options.screen.report();
     return reply.send({
       ...report,
-      childSafetyTerms: options.screen.filter.terms.filter((term) => term.tier === "child-safety").map((term) => term.label),
+      alwaysRejectTerms: options.screen.filter.terms.filter((term) => term.tier === "always").length,
     });
   });
 }

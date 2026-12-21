@@ -12,6 +12,8 @@ import {
 import type { OutboxIntent } from "../../queue/sidecar-redis-queue.js";
 import { DEFAULT_ACTIVITYPUB_OUTBOUND_DELIVERY_POLICY } from "../../protocol-bridge/projectors/activitypub/ActivityPubDeliveryPolicy.js";
 import { APDM_OUTBOX_INTENT_MAX_AGE_MS } from "../apdm-replay-horizon.js";
+import { ContentTermScreen } from "../../content-terms/ContentTermScreen.js";
+import { ContentTermFilter, resolveContentTermConfig } from "../../content-terms/ContentTermFilter.js";
 
 class TestOutboxIntentWorker extends OutboxIntentWorker {
   async runIntent(messageId: string, intent: OutboxIntent): Promise<void> {
@@ -144,6 +146,28 @@ describe("OutboxIntentWorker", () => {
     expect(queue.ack).toHaveBeenCalledWith("outbox_intent", "msg-001");
     expect(queue.enqueueOutboxIntent).not.toHaveBeenCalled();
     expect(queue.moveToDlq).not.toHaveBeenCalled();
+  });
+
+  it("withholds our user's post that matches an enforced content term from every destination", async () => {
+    const queue = makeQueue();
+    const redpanda = makeRedpanda();
+    const contentTerms = new ContentTermScreen(new ContentTermFilter(resolveContentTermConfig({
+      CONTENT_TERMS: "Hello", CONTENT_TERMS_MODE: "enforce",
+    })));
+    const worker = new TestOutboxIntentWorker(queue, redpanda, makeConfig({ contentTerms }));
+
+    await worker.runIntent("msg-001", makeIntent());
+
+    expect(redpanda.publishToStream1).not.toHaveBeenCalled();
+    expect(queue.enqueueOutboundBatchForIntent).not.toHaveBeenCalled();
+    expect(queue.markOutboxIntentCompleted).toHaveBeenCalledWith("intent-001");
+    expect(queue.ack).toHaveBeenCalledWith("outbox_intent", "msg-001");
+
+    // Report-only, the same post goes out as usual.
+    const reportQueue = makeQueue();
+    const reportOnly = new ContentTermScreen(new ContentTermFilter(resolveContentTermConfig({ CONTENT_TERMS: "Hello" })));
+    await new TestOutboxIntentWorker(reportQueue, makeRedpanda(), makeConfig({ contentTerms: reportOnly })).runIntent("msg-002", makeIntent());
+    expect(reportQueue.enqueueOutboundBatchForIntent).toHaveBeenCalledTimes(1);
   });
 
   it("deduplicates recipients only when ActivityPods supplied the same exact shared inbox", async () => {

@@ -1,3 +1,4 @@
+import type { ContentTermScreen } from "../content-terms/ContentTermScreen.js";
 import { HandlerProgress } from "./handler-progress.js";
 import {
   RedisStreamsQueue,
@@ -53,6 +54,8 @@ export interface OutboxIntentWorkerConfig {
    * without fetching it again. Returns null to send it unsigned.
    */
   relayActivitySigner?: RelayActivitySigner;
+  /** Our operator's content terms: a matching post by one of our users is not federated (either protocol). */
+  contentTerms?: ContentTermScreen | null;
   /** Longest a relay signature may hold up fan-out before the relay gets the activity unsigned (default 5 s). */
   relaySignatureDeadlineMs?: number;
   /**
@@ -218,6 +221,22 @@ export class OutboxIntentWorker {
       }
 
       const activity = this.parseIntentActivity(intent);
+
+      // Content terms: a post by one of our users that matches an enforced term goes nowhere, neither to
+      // ActivityPub servers nor to the event log that feeds ATProto, relays and search.
+      const termDecision = this.config.contentTerms?.screenLocal(activity, intent.activityId) ?? null;
+      if (termDecision?.appliedAction === "reject") {
+        await this.queue.markOutboxIntentCompleted(intent.intentId);
+        await this.queue.ack("outbox_intent", messageId);
+        metrics.queueMessagesProcessed.inc({ topic: "outbox_intent", status: "content_terms" });
+        logger.info("Outbox intent withheld by content terms", {
+          intentId: intent.intentId,
+          activityId: intent.activityId,
+          actorUri: intent.actorUri,
+        });
+        return;
+      }
+
       const relayed = await this.withRelayTargets(intent, activity);
       intent = relayed.intent;
       const relayDeliveryUrls = relayed.relayDeliveryUrls;

@@ -7,12 +7,14 @@
  * and common digit or symbol stand-ins (c0ck, $cat) are folded to plain letters. Whole-word matching keeps
  * "cum" out of "document" and "cock" out of "Hancock".
  *
- * Child-safety terms are always enforced. Every other term is report-only unless the mode is "enforce".
+ * The terms are this instance's own policy, set by its operator (CONTENT_TERMS, CONTENT_TERMS_ALWAYS_REJECT);
+ * none ship with the code, so another operator's instance screens nothing until they set their own.
+ * Always-reject terms (for us, child-safety terms) are enforced in report mode too; every other term is
+ * report-only until the mode is "enforce".
  */
-import { CHILD_SAFETY_TERM_KEYS, DEFAULT_CONTENT_TERMS } from "./terms.js";
 
 export type ContentTermMode = "enforce" | "report" | "off";
-export type ContentTermTier = "child-safety" | "general";
+export type ContentTermTier = "always" | "general";
 
 export interface ContentTerm {
   /** Letters only, lowercase: the hashtag form ("gaysex"). */
@@ -32,18 +34,21 @@ export interface ContentTermMatch {
 
 export interface ContentTermConfig {
   mode: ContentTermMode;
-  /** Extra terms, written like the defaults. */
-  add: string[];
-  /** Default terms to drop, by any of their written forms ("Furry", "#furry"). */
-  remove: string[];
+  /** Terms that keep a post out once the mode is "enforce" (and are counted before that). */
+  terms: string[];
+  /** Terms that keep a post out whenever the filter is on, report mode included. */
+  alwaysReject: string[];
+}
+
+/** A list in an environment variable: comma or newline separated. */
+function termList(value: string | undefined): string[] {
+  return (value ?? "").split(/[,\n]/u).map((item) => item.trim()).filter((item) => item.length > 0);
 }
 
 export function resolveContentTermConfig(env: NodeJS.ProcessEnv = process.env): ContentTermConfig {
   const raw = (env["CONTENT_TERMS_MODE"] ?? "report").trim().toLowerCase();
   const mode: ContentTermMode = raw === "enforce" || raw === "off" ? raw : "report";
-  const list = (value: string | undefined) =>
-    (value ?? "").split(",").map((item) => item.trim()).filter((item) => item.length > 0);
-  return { mode, add: list(env["CONTENT_TERMS_ADD"]), remove: list(env["CONTENT_TERMS_REMOVE"]) };
+  return { mode, terms: termList(env["CONTENT_TERMS"]), alwaysReject: termList(env["CONTENT_TERMS_ALWAYS_REJECT"]) };
 }
 
 const STAND_INS: Record<string, string> = { "0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s" };
@@ -92,14 +97,14 @@ const MAX_TAGS = 128;
 export class ContentTermFilter {
   readonly terms: ContentTerm[];
 
-  constructor(readonly config: ContentTermConfig, defaults: readonly string[] = DEFAULT_CONTENT_TERMS) {
-    const removed = new Set(config.remove.map((written) => wordsOf(written).join("")));
+  constructor(readonly config: ContentTermConfig) {
+    const always = new Set(config.alwaysReject.map((written) => wordsOf(written).join("")));
     // Every written form of a term shares its letters ("Gay sex", "#GaySex"); the pattern uses the form with
     // the most words, so "fem boys" still matches as two words, and the label is the first form written.
     const forms = new Map<string, string[]>();
-    for (const written of [...defaults, ...config.add]) {
+    for (const written of [...config.alwaysReject, ...config.terms]) {
       const key = wordsOf(written).join("");
-      if (!key || removed.has(key)) continue;
+      if (!key) continue;
       const list = forms.get(key);
       if (list) list.push(written);
       else forms.set(key, [written]);
@@ -107,19 +112,19 @@ export class ContentTermFilter {
     const terms: ContentTerm[] = [];
     for (const [key, written] of forms) {
       const widest = written.reduce((best, form) => (wordsOf(form).length > wordsOf(best).length ? form : best));
-      const term = compile(widest, CHILD_SAFETY_TERM_KEYS.has(key) ? "child-safety" : "general");
+      const term = compile(widest, always.has(key) ? "always" : "general");
       if (term) terms.push({ ...term, label: written[0]!.trim() });
     }
-    // Child-safety terms first, so an enforced match is found before a report-only one; within a tier the
+    // Always-reject terms first, so an enforced match is found before a report-only one; within a tier the
     // longer term first, so "furry sex" is counted as itself and not as "furry".
     const ordered = (tier: ContentTermTier) =>
       terms.filter((term) => term.tier === tier).sort((left, right) => right.key.length - left.key.length);
-    this.terms = [...ordered("child-safety"), ...ordered("general")];
+    this.terms = [...ordered("always"), ...ordered("general")];
   }
 
   isEnforced(tier: ContentTermTier): boolean {
     if (this.config.mode === "off") return false;
-    return tier === "child-safety" || this.config.mode === "enforce";
+    return tier === "always" || this.config.mode === "enforce";
   }
 
   /**

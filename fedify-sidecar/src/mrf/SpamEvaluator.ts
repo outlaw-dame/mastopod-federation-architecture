@@ -185,6 +185,14 @@ export class SpamEvaluator {
    * Evaluate an ATProto post from a pre-built envelope (see buildEnvelopeFromAT).
    * Actor reputation is skipped because AT actor metadata requires external fetches.
    */
+  /** Content terms alone, for ATProto post edits (the other checks run on creates only). */
+  screenAtContentTerms(envelope: MRFActivityEnvelope, record?: Record<string, unknown>): SpamDecision | null {
+    const decision = this.contentTerms?.screenAtproto(
+      record ?? null, envelope.content.text, envelope.content.hashtags, envelope.activityId,
+    ) ?? null;
+    return decision && isBlocking(decision.appliedAction) ? decision : null;
+  }
+
   async evaluateAt(
     envelope: MRFActivityEnvelope,
     opts?: { now?: () => string; record?: Record<string, unknown> },

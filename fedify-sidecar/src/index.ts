@@ -847,6 +847,12 @@ let mrfAdminStore: MRFAdminStore | null = null;
 let domainReputationStore: RedisDomainReputationStore | null = null;
 let federationBlockService: FederationBlockService | null = null;
 let contentTermScreen: ContentTermScreen | null = null;
+// One screen per process, shared by inbound screening and our own users' outbound posts.
+function startContentTermScreen(redis: Redis): ContentTermScreen {
+  const screen = ContentTermScreen.fromEnv(redis);
+  screen.start();
+  return screen;
+}
 let spamEvaluator: SpamEvaluator | null = null;
 let moderationBridgeRedisClient: Redis | null = null;
 let moderationBridgeStore: ModerationBridgeStore | null = null;
@@ -1847,9 +1853,13 @@ async function main() {
       );
       logger.info("Remote sharedInbox cache initialized");
 
+      // Content terms also screen our own users' posts before they federate (ActivityPub and ATProto).
+      contentTermScreen ??= startContentTermScreen(sharedInboxCacheRedis);
+
       outboxIntentWorker = createOutboxIntentWorker(queue, redpanda, {
         activityPubOutboundDeliveryPolicy,
         sharedInboxCache,
+        contentTerms: contentTermScreen,
         // Local public posts are also published to relays that accepted our
         // Follow, so relays can re-share them. AP_RELAY_PUBLISH=false turns
         // this off without dropping the relay subscription itself.
@@ -1927,10 +1937,9 @@ async function main() {
       domainReputationStore = new RedisDomainReputationStore(domainReputationRedis);
       logger.info("Domain reputation store initialized");
 
-      // Content terms: words and hashtags that keep a post out (child-safety terms always, the rest
-      // report-only until CONTENT_TERMS_MODE=enforce; CONTENT_TERMS_MODE=off switches it off).
-      contentTermScreen = ContentTermScreen.fromEnv(domainReputationRedis);
-      contentTermScreen.start();
+      // Content terms: the operator's words and hashtags that keep a post out (CONTENT_TERMS_ALWAYS_REJECT
+      // always, CONTENT_TERMS report-only until CONTENT_TERMS_MODE=enforce; CONTENT_TERMS_MODE=off).
+      contentTermScreen ??= startContentTermScreen(domainReputationRedis);
 
       spamEvaluator = new SpamEvaluator(
         () => mrfAdminStore,
