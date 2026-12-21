@@ -119,27 +119,9 @@ export class AccountProfiles {
 
   /** Whether this server's moderation refuses the account now (a check that cannot run refuses it too). */
   private async refused(id: string): Promise<boolean> {
-    const screen = this.deps.screen;
-    if (!screen) return false;
-    let host: string | null = null;
-    try {
-      if (id.startsWith("did:web:")) host = decodeURIComponent(id.slice("did:web:".length)).split(":")[0] ?? null;
-      else if (!id.startsWith("did:")) host = new URL(id).hostname; // as the remote fetch service screens it
-    } catch {
-      // An id whose host cannot be read is refused on its own, not the whole batch.
-      return true;
-    }
-    try {
-      if (host && (await screen.isDomainBlocked(host.toLowerCase()))) return true;
-      if (host && !id.startsWith("did:") && screen.isSubjectRefused) {
-        return await screen.isSubjectRefused({ url: id, actorUri: id, originHost: host.toLowerCase() });
-      }
-      return false;
-    } catch (error) {
-      this.deps.logger?.warn("discovery: moderation check failed for a profile", { error: error instanceof Error ? error.message : String(error) });
-      return true;
-    }
+    return screenRefuses(this.deps.screen, id, this.deps.logger);
   }
+
 
   private async cached(id: string): Promise<ProfileAnswer | null> {
     try {
@@ -223,5 +205,34 @@ function sameActor(a: string, b: string): boolean {
     return x.href === y.href;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Whether this server's moderation refuses an account now: its domain is blocked, or a subject rule rejects or
+ * filters it. A check that cannot run refuses it too; an id whose host cannot be read is refused on its own.
+ */
+export async function screenRefuses(
+  screen: ProfileScreen | undefined,
+  id: string,
+  logger?: { warn(message: string, meta?: Record<string, unknown>): void },
+): Promise<boolean> {
+  if (!screen) return false;
+  let host: string | null = null;
+  try {
+    if (id.startsWith("did:web:")) host = decodeURIComponent(id.slice("did:web:".length)).split(":")[0] ?? null;
+    else if (!id.startsWith("did:")) host = new URL(id).hostname; // as the remote fetch service screens it
+  } catch {
+    return true;
+  }
+  try {
+    if (host && (await screen.isDomainBlocked(host.toLowerCase()))) return true;
+    if (host && !id.startsWith("did:") && screen.isSubjectRefused) {
+      return await screen.isSubjectRefused({ url: id, actorUri: id, originHost: host.toLowerCase() });
+    }
+    return false;
+  } catch (error) {
+    logger?.warn("discovery: moderation check failed for an account", { error: error instanceof Error ? error.message : String(error) });
+    return true;
   }
 }

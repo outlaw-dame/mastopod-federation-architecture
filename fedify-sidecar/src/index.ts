@@ -78,6 +78,7 @@ import {
 } from "./delivery/origin-reconciliation-worker.js";
 import { logger } from "./utils/logger.js";
 import { createDiscovery } from "./discovery/createDiscovery.js";
+import { PackIndex } from "./discovery/PackIndex.js";
 import { registerDiscoveryRoutes } from "./discovery/routes.js";
 import { registerServerDomainBlockRoute } from "./admin/moderation/server-domain-blocks.js";
 import { HttpAtSyncRebuilder } from "./at-adapter/ingress/HttpAtSyncRebuilder.js";
@@ -1748,6 +1749,10 @@ async function main() {
       opensearchIndexer = createSearchIndexerService({
         redis: searchIndexerRedis as any,
         searchBackend: config.searchBackend,
+        // Public starter packs and collections, for matching packs to interests (DISCOVERY_PACK_INDEX=false: none).
+        packIndex: /^(false|off|0|no)$/i.test(process.env["DISCOVERY_PACK_INDEX"] ?? "")
+          ? null
+          : new PackIndex(searchIndexerRedis as any),
       });
       startupTasks.push({
         name: "bootstrap OpenSearch indices and pipelines",
@@ -2610,6 +2615,10 @@ async function main() {
               return decision?.appliedAction === "reject" || decision?.appliedAction === "filter";
             },
           },
+          // Read side of the pack index the search indexer keeps (same Valkey).
+          packIndex: /^(false|off|0|no)$/i.test(process.env["DISCOVERY_PACK_INDEX"] ?? "")
+            ? null
+            : new PackIndex(remoteFetchCacheRedis as any),
           logger,
         });
       } catch (error) {
@@ -3911,6 +3920,9 @@ async function main() {
           // standard.site long-form posts come in from every repo;
           // AT_INGRESS_STANDARD_SITE=false limits them to followed repos.
           standardSite: !/^(false|off|0|no)$/i.test(process.env["AT_INGRESS_STANDARD_SITE"] ?? ""),
+          // Bluesky starter pack records come in from every repo for interest matching;
+          // AT_INGRESS_STARTER_PACKS=false limits them to followed repos.
+          starterPacks: !/^(false|off|0|no)$/i.test(process.env["AT_INGRESS_STARTER_PACKS"] ?? ""),
           // New posts with a followed hashtag come in from every relay we read;
           // AT_INGRESS_FOLLOWED_TAGS=false limits intake to followed repos again.
           followedTags: followedTags && !/^(false|off|0|no)$/i.test(process.env["AT_INGRESS_FOLLOWED_TAGS"] ?? "")

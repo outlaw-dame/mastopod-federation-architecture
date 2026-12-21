@@ -54,6 +54,7 @@ import type {
 import { OutboxIntentDeduper, extractOutboxIntentId } from '../../utils/OutboxIntentDeduper.js';
 import { normalizePublicSearchConsent } from '../../utils/searchConsent.js';
 import { ensureRedpandaCompressionCodec } from '../../streams/kafka-compression.js';
+import { packChangeFromActivity, packChangeFromAtCommit, type PackChange } from '../../discovery/PackIndex.js';
 
 export interface SearchIndexerServiceConfig extends OpenSearchTransportConfig {
   brokers: string[];
@@ -95,6 +96,12 @@ export interface SearchIndexerServiceConfig extends OpenSearchTransportConfig {
   bridgedCopyTracing?: boolean;
   /** Tests: replaces the PDS lookup. */
   standardSitePublicationFetcher?: StandardSitePublicationFetcher;
+  /**
+   * Public starter packs and collections, indexed for interest matching (discovery/PackIndex): ActivityPub
+   * FeaturedCollections from the firehose topic and ATProto starterpack records from the AT ingress topic.
+   * Null leaves packs out.
+   */
+  packIndex?: { apply(change: PackChange): Promise<void> } | null;
 }
 
 class PassThroughIdentityAliasResolver implements IdentityAliasResolver {
@@ -463,6 +470,18 @@ export class SearchIndexerService {
     return { processed: plannedCount, halted: false };
   }
 
+  /** A pack index failure is logged and never holds up search. */
+  private async indexPack(change: PackChange | null): Promise<void> {
+    if (!change || !this.config.packIndex) return;
+    try {
+      await this.config.packIndex.apply(change);
+    } catch (error) {
+      logger.warn('[SearchIndexerService] Starter pack index update failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
   private async runWithHeartbeat<T>(work: () => Promise<T>, payload: EachBatchPayload): Promise<T> {
     let heartbeatError: unknown;
     const timer = setInterval(() => {
@@ -519,14 +538,18 @@ export class SearchIndexerService {
 
       if (batch.topic === this.config.tombstoneTopic) {
         await this.projector.onApTombstoneEvent(event);
+        await this.indexPack(packRemovalFromTombstone(event));
       } else if (this.isAtIngressTopic(batch.topic)) {
         await this.atProjector.onAtIngressEvent(event as any);
+        await this.indexPack(packChangeFromAtIngress(event));
       } else if (this.isAtCommitTopic(batch.topic)) {
+        // Our own accounts' starterpack records are left to the ActivityPub side, where the pack has its topic.
         await this.atProjector.onAtCommitEvent(event as any, 'local');
       } else {
         // Actor consent updates must reach the projector even when the
         // event is not indexable: they may remove prior public documents.
         await this.projector.onApFirehoseEvent(event);
+        await this.indexPack(packChangeFromActivity(event['activity'], Date.now()));
       }
 
       await this.markCompleted(batch.topic, outboxIntentId);
@@ -677,6 +700,28 @@ function createStandardSitePublicationFetcher(): StandardSitePublicationFetcher 
     },
     get: (url, options) => safeGet(url, { ...options, maxRedirects: 0 }),
   });
+}
+
+/** A Delete's tombstone, as a pack removal (the index only lets the pack's own curator remove it). */
+function packRemovalFromTombstone(event: Record<string, unknown>): PackChange | null {
+  const objectId = event['objectId'];
+  const actorUri = event['actorUri'];
+  if (typeof objectId !== 'string' || typeof actorUri !== 'string') return null;
+  return packChangeFromActivity({ type: 'Delete', actor: actorUri, object: objectId }, Date.now());
+}
+
+/** A starterpack record write on the AT ingress topic, as a pack index change. */
+function packChangeFromAtIngress(event: Record<string, unknown>): PackChange | null {
+  const commit = event['commit'];
+  if (event['eventType'] !== '#commit' || !commit || typeof commit !== 'object') return null;
+  const c = commit as Record<string, unknown>;
+  if (typeof event['did'] !== 'string' || typeof c['operation'] !== 'string' || typeof c['collection'] !== 'string' || typeof c['rkey'] !== 'string') {
+    return null;
+  }
+  return packChangeFromAtCommit(
+    { did: event['did'], operation: c['operation'], collection: c['collection'], rkey: c['rkey'], record: c['record'] },
+    Date.now(),
+  );
 }
 
 function parseBoundedInteger(value: string | undefined, fallback: number, min: number, max: number): number {

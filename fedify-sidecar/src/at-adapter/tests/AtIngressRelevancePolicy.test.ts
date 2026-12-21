@@ -190,6 +190,43 @@ describe('DefaultAtIngressRelevancePolicy', () => {
     }
   });
 
+  it('takes starter pack records, their deletes too, from any repo on a budget, and only those ops', async () => {
+    let now = Date.UTC(2026, 11, 21, 10, 0, 0);
+    const policy = new DefaultAtIngressRelevancePolicy({
+      allowlist: new InMemoryAtIngressFollowAllowlist(), localDirectory: directory({}),
+      interactions: new InMemoryAtIngressInteractionStore(),
+      starterPackBudget: new InMemoryAtIngressStandardSiteBudget(2, () => now),
+    });
+    const body = {
+      blocks: blocksFor({ $type: 'app.bsky.graph.starterpack', name: 'AI folks' }),
+      ops: [
+        { action: 'create', path: 'app.bsky.graph.starterpack/3mpack', cid: 'c' },
+        { action: 'create', path: 'app.bsky.feed.post/3mpost', cid: 'd' },
+      ],
+    };
+    const decision = await policy.classifyFrame({ eventType: '#commit', did: STRANGER, body });
+    expect(decision).toMatchObject({ relevant: true, scope: 'interaction', reason: 'starter_pack_record' });
+    const ops = [
+      { action: 'create' as const, collection: 'app.bsky.graph.starterpack', rkey: '3mpack', cid: 'c', record: { name: 'AI folks' } },
+      { action: 'create' as const, collection: 'app.bsky.feed.post', rkey: '3mpost', cid: 'd', record: { text: 'unrelated' } },
+      { action: 'delete' as const, collection: 'app.bsky.graph.starterpack', rkey: '3mold', cid: null, record: null },
+    ];
+    expect((await policy.filterVerifiedOps(STRANGER, decision, ops)).map((op) => op.rkey)).toEqual(['3mpack', '3mold']);
+    expect((await policy.classifyFrame({ eventType: '#commit', did: STRANGER, body })).reason).toBe('starter_pack_record');
+    expect((await policy.classifyFrame({ eventType: '#commit', did: STRANGER, body })).reason).toBe('starter_pack_over_budget');
+    now += 3_600_000;
+    expect((await policy.classifyFrame({ eventType: '#commit', did: STRANGER, body })).reason).toBe('starter_pack_record');
+  });
+
+  it('leaves starter pack records from unfollowed repos out when turned off', async () => {
+    const policy = new DefaultAtIngressRelevancePolicy({
+      allowlist: new InMemoryAtIngressFollowAllowlist(), localDirectory: directory({}),
+      interactions: new InMemoryAtIngressInteractionStore(), starterPacks: false,
+    });
+    const body = { blocks: blocksFor({ name: 'AI folks' }), ops: [{ action: 'create', path: 'app.bsky.graph.starterpack/3mpack', cid: 'c' }] };
+    expect((await policy.classifyFrame({ eventType: '#commit', did: STRANGER, body })).relevant).toBe(false);
+  });
+
   it('caps standard.site frames from one unfollowed repo per hour', async () => {
     let now = Date.UTC(2026, 11, 5, 10, 0, 0);
     const policy = new DefaultAtIngressRelevancePolicy({

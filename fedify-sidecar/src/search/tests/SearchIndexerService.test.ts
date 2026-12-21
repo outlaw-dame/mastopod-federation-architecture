@@ -568,3 +568,53 @@ describe('SearchIndexerService OS4b batching — relay-hydrated Announce', () =>
     expect(service.canUseContentBatch('ap.firehose.v1', msg(unverified))).toBe(false);
   });
 });
+
+describe('SearchIndexerService starter pack index', () => {
+  const payload = (topic: string) => ({
+    batch: { topic, partition: 0 },
+    resolveOffset: () => undefined,
+    heartbeat: async () => undefined,
+  });
+  const msg = (event: unknown) => ({ offset: '0', value: Buffer.from(JSON.stringify(event)), headers: {} });
+
+  it('hands public collections and starterpack records to the pack index, and a failing index never holds up search', async () => {
+    const { createSearchIndexerService } = await import('../service/SearchIndexerService.js');
+    const changes: unknown[] = [];
+    let fail = false;
+    const service = createSearchIndexerService({
+      packIndex: { apply: async (change) => { if (fail) throw new Error('valkey down'); changes.push(change); } },
+    }) as any;
+    service.projector = { onApFirehoseEvent: async () => undefined };
+    service.atProjector = { onAtIngressEvent: async () => undefined, onAtCommitEvent: async () => undefined };
+
+    const curator = 'https://pods.example/alice';
+    const collection = {
+      origin: 'local',
+      activity: {
+        type: 'Create',
+        actor: curator,
+        object: { id: `${curator}/packs/ai`, type: 'FeaturedCollection', attributedTo: curator, name: 'AI', to: ['https://www.w3.org/ns/activitystreams#Public'] },
+      },
+    };
+    await service.processSingleMessage(msg(collection), payload('ap.firehose.v1'));
+    await service.processSingleMessage(msg({
+      did: 'did:plc:abc', eventType: '#commit',
+      commit: { operation: 'create', collection: 'app.bsky.graph.starterpack', rkey: '3mpack', record: { name: 'Birders' } },
+    }), payload('at.ingress.v1'));
+    // Our own accounts' records on the local commit topic are left to the ActivityPub side.
+    await service.processSingleMessage(msg({ did: 'did:plc:local', ops: [] }), payload('at.commit.v1'));
+    expect(changes).toMatchObject([
+      { kind: 'upsert', pack: { uri: `${curator}/packs/ai`, protocol: 'ap' } },
+      { kind: 'upsert', pack: { uri: 'at://did:plc:abc/app.bsky.graph.starterpack/3mpack', protocol: 'at' } },
+    ]);
+
+    // A Delete that only reaches the tombstone topic takes the pack out too.
+    (service as any).projector.onApTombstoneEvent = async () => undefined;
+    await service.processSingleMessage(msg({ objectId: `${curator}/packs/ai`, actorUri: curator, activityId: 'x', deletedAt: 1 }), payload('ap.tombstones.v1'));
+    expect(changes.at(-1)).toEqual({ kind: 'remove', uri: `${curator}/packs/ai`, by: curator });
+
+    fail = true;
+    const halted = await service.processSingleMessage(msg(collection), payload('ap.firehose.v1'));
+    expect(halted).toBe(false);
+  });
+});
