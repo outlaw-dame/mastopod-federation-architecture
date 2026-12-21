@@ -18,6 +18,7 @@
 import { createHash } from "node:crypto";
 import type { AccountConsentChecker, DiscoveryCache, SuggestableAccount } from "./AccountConsent.js";
 import type { AccountProfiles } from "./AccountProfiles.js";
+import type { PackSuggestions } from "./PackSuggestions.js";
 import type { PopularAccounts } from "./PopularAccounts.js";
 
 export type SuggestionReason = "featured_tag" | "posts_tag" | "popular";
@@ -87,6 +88,8 @@ export class SuggestionService {
     /** What an app shows for accounts it lists (a starter pack's people). */
     profiles?: AccountProfiles | null;
     popular?: PopularAccounts | null;
+    /** Starter packs and collections matched to the same hashtags, when the pack index is built. */
+    packs?: PackSuggestions | null;
     cache: DiscoveryCache;
     /** Time allowed for checking accounts, so the answer comes back before the caller gives up. */
     budgetMs?: number;
@@ -102,6 +105,11 @@ export class SuggestionService {
   /** The profile reader for listed accounts, when built. */
   get profiles(): AccountProfiles | null {
     return this.deps.profiles ?? null;
+  }
+
+  /** Pack suggestions, when the pack index is built. */
+  get packs(): PackSuggestions | null {
+    return this.deps.packs ?? null;
   }
 
   async suggest(tags: string[], limit: number): Promise<Suggestion[]> {

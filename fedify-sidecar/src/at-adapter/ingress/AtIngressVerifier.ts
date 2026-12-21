@@ -43,7 +43,7 @@ import type {
   AtIngressRelevanceDecision,
   AtIngressRelevancePolicy,
 } from './AtIngressRelevancePolicy.js';
-import { LONG_FORM_DOCUMENT_COLLECTIONS } from './AtIngressRelevancePolicy.js';
+import { LONG_FORM_DOCUMENT_COLLECTIONS, STARTER_PACK_REASON } from './AtIngressRelevancePolicy.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -512,7 +512,8 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           ...(backfill
             ? { admission: 'thread_backfill' as const }
             : decision.reason === 'standard_site_document' ? { admission: 'standard_site' as const }
-              : decision.reason === 'followed_tag_post' ? { admission: 'followed_tag' as const } : {}),
+              : decision.reason === 'followed_tag_post' ? { admission: 'followed_tag' as const }
+                : decision.reason === STARTER_PACK_REASON ? { admission: 'starter_pack' as const } : {}),
           ...(recovered ? { recovered: true as const } : {}),
           commit: {
             rev,

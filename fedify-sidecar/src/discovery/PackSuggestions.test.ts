@@ -1,0 +1,103 @@
+import { describe, expect, it } from "vitest";
+import type { AccountConsentChecker, ConsentAnswer } from "./AccountConsent.js";
+import { PackIndex, type IndexedPack } from "./PackIndex.js";
+import { FakePackRedis } from "./PackIndex.fake.js";
+import { PackSuggestions } from "./PackSuggestions.js";
+
+class MemoryCache {
+  readonly values = new Map<string, string>();
+  async get(key: string) { return this.values.get(key) ?? null; }
+  async set(key: string, value: string) { this.values.set(key, value); return "OK"; }
+}
+
+const allowed = (handle: string): ConsentAnswer => ({
+  ok: true,
+  account: { protocol: "ap", actorUri: null, did: null, handle, displayName: null, avatarUrl: null, summary: null, featuredTags: [] },
+});
+
+function pack(overrides: Partial<IndexedPack>): IndexedPack {
+  return { uri: "", protocol: "ap", curator: "", name: "Pack", description: "", terms: {}, members: 10, updatedAt: 1, ...overrides };
+}
+
+async function setup(packs: IndexedPack[], options: {
+  refusedCurators?: string[];
+  appView?: (path: string, params: Record<string, string | string[]>) => Promise<unknown>;
+  blockedHosts?: string[];
+} = {}) {
+  const index = new PackIndex(new FakePackRedis());
+  for (const p of packs) await index.upsert(p);
+  const consentAsked: string[] = [];
+  const consent = {
+    checkActor: async (id: string) => { consentAsked.push(id); return options.refusedCurators?.includes(id) ? { ok: false, reason: "opt_out_tag" } : allowed(`ap-${id.length}`); },
+    checkDid: async (id: string) => { consentAsked.push(id); return options.refusedCurators?.includes(id) ? { ok: false, reason: "hidden" } : allowed(`at-${id.length}`); },
+  } as unknown as AccountConsentChecker;
+  const service = new PackSuggestions({
+    index,
+    consent,
+    cache: new MemoryCache(),
+    appView: options.appView ?? (async () => ({ starterPacks: [] })),
+    screen: { isDomainBlocked: async (host) => options.blockedHosts?.includes(host) ?? false },
+  });
+  return { service, consentAsked };
+}
+
+describe("pack suggestions", () => {
+  it("ranks a topic match over a word match, and leaves out packs that match nothing", async () => {
+    const { service } = await setup([
+      pack({ uri: "https://a.example/u/p1", curator: "https://a.example/u", name: "AI words", terms: { ai: 1, robots: 1 } }),
+      pack({ uri: "https://b.example/u/p2", curator: "https://b.example/u", name: "AI topic", terms: { ai: 3 } }),
+      pack({ uri: "https://c.example/u/p3", curator: "https://c.example/u", name: "Birds", terms: { birding: 3 } }),
+    ]);
+    const result = await service.suggest(["#AI"], 10);
+    expect(result.map((p) => p.name)).toEqual(["AI topic", "AI words"]);
+    expect(result[0]).toMatchObject({ protocol: "ap", tags: ["ai"], members: 10 });
+  });
+
+  it("leaves out curators who did not ask to be found, blocked servers, and packs that are too small", async () => {
+    const { service } = await setup([
+      pack({ uri: "https://a.example/u/p", curator: "https://a.example/u", name: "Opted out", terms: { ai: 3 } }),
+      pack({ uri: "https://blocked.example/u/p", curator: "https://blocked.example/u", name: "Blocked", terms: { ai: 3 } }),
+      pack({ uri: "https://c.example/u/p", curator: "https://c.example/u", name: "Tiny", terms: { ai: 3 }, members: 1 }),
+      pack({ uri: "https://d.example/u/p", curator: "https://d.example/u", name: "Fine", terms: { ai: 3 } }),
+    ], { refusedCurators: ["https://a.example/u"], blockedHosts: ["blocked.example"] });
+    expect((await service.suggest(["ai"], 10)).map((p) => p.name)).toEqual(["Fine"]);
+  });
+
+  it("checks ATProto packs with the AppView: gone or labelled packs are left out, and joins count", async () => {
+    const live = "at://did:plc:live/app.bsky.graph.starterpack/1";
+    const popular = "at://did:plc:pop/app.bsky.graph.starterpack/2";
+    const labelled = "at://did:plc:lab/app.bsky.graph.starterpack/3";
+    const gone = "at://did:plc:gone/app.bsky.graph.starterpack/4";
+    const asked: unknown[] = [];
+    const { service } = await setup([
+      pack({ uri: live, protocol: "at", curator: "did:plc:live", name: "Live", terms: { ai: 3 }, members: null }),
+      pack({ uri: popular, protocol: "at", curator: "did:plc:pop", name: "Popular", terms: { ai: 3 }, members: null }),
+      pack({ uri: labelled, protocol: "at", curator: "did:plc:lab", name: "Labelled", terms: { ai: 3 }, members: null }),
+      pack({ uri: gone, protocol: "at", curator: "did:plc:gone", name: "Gone", terms: { ai: 3 }, members: null }),
+    ], {
+      appView: async (path, params) => {
+        asked.push([path, params]);
+        return {
+          starterPacks: [
+            { uri: live, creator: { did: "did:plc:live", handle: "live.example" }, listItemCount: 20, joinedAllTimeCount: 1 },
+            { uri: popular, creator: { did: "did:plc:pop", handle: "pop.example" }, listItemCount: 20, joinedAllTimeCount: 5000 },
+            { uri: labelled, creator: { did: "did:plc:lab" }, listItemCount: 20, labels: [{ val: "porn" }] },
+          ],
+        };
+      },
+    });
+    const result = await service.suggest(["ai"], 10);
+    expect(result.map((p) => p.name)).toEqual(["Popular", "Live"]);
+    expect(result[0]).toMatchObject({ curatorHandle: "pop.example", members: 20, joined: 5000 });
+    expect(asked).toHaveLength(1);
+  });
+
+  it("asks about each curator once, however many of their packs match", async () => {
+    const { service, consentAsked } = await setup([
+      pack({ uri: "https://a.example/u/p1", curator: "https://a.example/u", name: "One", terms: { ai: 3 } }),
+      pack({ uri: "https://a.example/u/p2", curator: "https://a.example/u", name: "Two", terms: { ai: 3 } }),
+    ]);
+    expect(await service.suggest(["ai"], 10)).toHaveLength(2);
+    expect(consentAsked).toEqual(["https://a.example/u"]);
+  });
+});

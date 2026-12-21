@@ -253,6 +253,27 @@ describe("discovery route", () => {
     await app.close();
   });
 
+  it("suggests packs for tags, needs the token, and answers 503 without a pack index", async () => {
+    const app = Fastify();
+    const packs = { suggest: vi.fn(async () => [{ uri: "https://a.example/u/p", protocol: "ap" }]) };
+    registerDiscoveryRoutes(app, { sidecarToken: "secret", suggestions: { suggest: vi.fn(), packs } as any });
+    const post = (headers: Record<string, string>, payload: unknown) =>
+      app.inject({ method: "POST", url: "/internal/discovery/pack-suggestions", headers, payload: payload as any });
+    expect((await post({}, { tags: ["ai"] })).statusCode).toBe(401);
+    expect((await post({ authorization: "Bearer secret" }, { tags: "ai" })).statusCode).toBe(400);
+    const ok = await post({ authorization: "Bearer secret" }, { tags: ["ai"], limit: 500 });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toEqual({ packs: [{ uri: "https://a.example/u/p", protocol: "ap" }] });
+    expect(packs.suggest).toHaveBeenCalledWith(["ai"], 30);
+    await app.close();
+
+    const without = Fastify();
+    registerDiscoveryRoutes(without, { sidecarToken: "secret", suggestions: { suggest: vi.fn(), packs: null } as any });
+    const res = await without.inject({ method: "POST", url: "/internal/discovery/pack-suggestions", headers: { authorization: "Bearer secret" }, payload: { tags: ["ai"] } });
+    expect(res.statusCode).toBe(503);
+    await without.close();
+  });
+
   it("checks accounts for starter packs with the suggestions' consent check", async () => {
     const app = Fastify();
     const consent = {

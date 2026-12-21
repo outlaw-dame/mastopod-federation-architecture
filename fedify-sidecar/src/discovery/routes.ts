@@ -16,10 +16,15 @@
  *
  *   { "tags": ["ai", "artificialintelligence"], "limit": 30 }
  *   → { "accounts": [{ protocol, actorUri, did, handle, displayName, avatarUrl, summary, reason, tags }] }
+ *
+ * POST /internal/discovery/pack-suggestions — public starter packs and collections about those hashtags, on both
+ * protocols, whose curators asked to be found (PackSuggestions). Same body:
+ *   → { "packs": [{ uri, protocol, curator, curatorHandle, name, description, members, joined, tags }] }
  */
 import { timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { MAX_LIMIT, MAX_TAGS, type SuggestionService } from "./SuggestionService.js";
+import { MAX_PACK_LIMIT } from "./PackSuggestions.js";
 import type { ConsentAnswer } from "./AccountConsent.js";
 import { followerIdFor, type FollowedTags, MAX_TAGS_PER_FOLLOWER } from "./FollowedTags.js";
 
@@ -174,6 +179,25 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
       return { accounts: await suggestions.suggest(tags as string[], limit) };
     } catch (error) {
       deps.logger?.error("discovery: suggestions failed", { error: error instanceof Error ? error.message : String(error) });
+      return reply.code(503).send({ error: "unavailable" });
+    }
+  });
+
+  app.post("/internal/discovery/pack-suggestions", { bodyLimit: 32 * 1024 }, async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
+    const packs = suggestions.packs;
+    if (!packs) return reply.code(503).send({ error: "unavailable" });
+    const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
+    const tags = body["tags"];
+    if (!Array.isArray(tags) || tags.length > MAX_TAGS) {
+      return reply.code(400).send({ error: "invalid_request", message: `tags must be a list of at most ${MAX_TAGS} hashtags` });
+    }
+    const limit = typeof body["limit"] === "number" ? Math.min(MAX_PACK_LIMIT, Math.max(1, Math.floor(body["limit"]))) : 10;
+    try {
+      return { packs: await packs.suggest(tags as string[], limit) };
+    } catch (error) {
+      deps.logger?.error("discovery: pack suggestions failed", { error: error instanceof Error ? error.message : String(error) });
       return reply.code(503).send({ error: "unavailable" });
     }
   });

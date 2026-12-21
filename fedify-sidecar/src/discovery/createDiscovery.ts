@@ -8,6 +8,8 @@
  *   DISCOVERY_FEDIDB_POPULAR  false leaves FediDB's popular accounts out
  *   DISCOVERY_BUDGET_MS       time allowed for checking accounts per request (default 6000)
  */
+import type { PackIndex } from "./PackIndex.js";
+import { PackSuggestions } from "./PackSuggestions.js";
 import { AccountConsentChecker, type ApReader, type AppViewGet, type DiscoveryCache } from "./AccountConsent.js";
 import { AccountProfiles, type ProfileScreen } from "./AccountProfiles.js";
 import { PopularAccounts } from "./PopularAccounts.js";
@@ -52,6 +54,8 @@ export function createDiscovery(options: {
   userAgent: string;
   /** This server's moderation, applied to every profile answer (domain blocks, subject rules). */
   profileScreen?: ProfileScreen;
+  /** Valkey for the pack index (PackIndex); without it there are no pack suggestions. */
+  packIndex?: PackIndex | null;
   logger?: Logger;
   env?: NodeJS.ProcessEnv;
 }): SuggestionService {
@@ -72,13 +76,26 @@ export function createDiscovery(options: {
     ? null
     : new PopularAccounts({ cache: options.cache, ap: options.ap, getJson: (url) => getJson(url, options.userAgent), logger: options.logger });
   const budget = Number.parseInt(env["DISCOVERY_BUDGET_MS"] ?? "", 10);
+  const budgetMs = Number.isFinite(budget) && budget >= 500 ? Math.min(budget, 20_000) : 6000;
+  const packs = options.packIndex
+    ? new PackSuggestions({
+      index: options.packIndex,
+      appView,
+      consent,
+      cache: options.cache,
+      ...(options.profileScreen ? { screen: options.profileScreen } : {}),
+      budgetMs,
+      logger: options.logger,
+    })
+    : null;
   return new SuggestionService({
     content: options.content,
     consent,
     profiles,
     popular,
     cache: options.cache,
-    budgetMs: Number.isFinite(budget) && budget >= 500 ? Math.min(budget, 20_000) : 6000,
+    packs,
+    budgetMs,
     logger: options.logger,
   });
 }
