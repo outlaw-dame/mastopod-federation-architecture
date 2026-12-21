@@ -80,6 +80,7 @@ import { logger } from "./utils/logger.js";
 import { createDiscovery } from "./discovery/createDiscovery.js";
 import { PackIndex } from "./discovery/PackIndex.js";
 import { registerDiscoveryRoutes } from "./discovery/routes.js";
+import { registerConversationRefreshRoute } from "./federation/conversation-backfill/routes.js";
 import { registerServerDomainBlockRoute } from "./admin/moderation/server-domain-blocks.js";
 import { FederationBlockService } from "./federation-blocks/FederationBlockService.js";
 import { resolveFederationBlocklistConfig } from "./federation-blocks/config.js";
@@ -2684,6 +2685,12 @@ async function main() {
         logger,
       });
     }
+
+    // A thread someone opened in an app: read again from its origin (replies and counts).
+    registerConversationRefreshRoute(app, {
+      token: config.sidecarToken,
+      refresh: (postId) => inboundWorker?.refreshConversation(postId) ?? "unavailable",
+    });
 
     const enableFep3ab2Streaming = (process.env["ENABLE_FEP_3AB2_STREAMING"] ?? "true") !== "false";
     if (enableFep3ab2Streaming) {
