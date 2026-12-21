@@ -848,7 +848,12 @@ let domainReputationStore: RedisDomainReputationStore | null = null;
 let federationBlockService: FederationBlockService | null = null;
 let contentTermScreen: ContentTermScreen | null = null;
 // One screen per process, shared by inbound screening and our own users' outbound posts.
-function startContentTermScreen(redis: Redis): ContentTermScreen {
+function startContentTermScreen(existing?: Redis): ContentTermScreen {
+  let redis = existing;
+  if (!redis) {
+    redis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+    redis.on("error", (err: Error) => logger.error("Content term Redis error", { error: err.message }));
+  }
   const screen = ContentTermScreen.fromEnv(redis);
   screen.start();
   return screen;
@@ -4906,7 +4911,10 @@ async function main() {
                       else promMetrics.atThreadBackfillPasses.inc({ outcome: event.outcome });
                     },
                   },
-                  ...(spamEvaluator ? { spamEvaluator } : {}),
+                  // Without the AP inbound worker there is no full spam evaluator; ATProto posts still get the
+                  // operator's content terms through one that runs only those.
+                  spamEvaluator: spamEvaluator ?? new SpamEvaluator(() => null, null, null,
+                    contentTermScreen ??= startContentTermScreen()),
                   relevancePolicy: atIngressRelevance.policy,
                   conversationRecheck,
                   commitObserver: {
