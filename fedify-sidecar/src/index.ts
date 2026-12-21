@@ -4049,6 +4049,8 @@ async function main() {
             : {}),
         });
         const writeGateway  = new DefaultAtWriteGateway({
+          // Our users' posts from ATProto clients get the same content terms as those from ActivityPub.
+          contentTerms: () => (contentTermScreen ??= startContentTermScreen()),
           normalizer:  new DefaultAtWriteNormalizer(),
           policyGate:  new DefaultAtWritePolicyGate(identityRepo, aliasStore, {
             blockRelations: atBlockRelations,

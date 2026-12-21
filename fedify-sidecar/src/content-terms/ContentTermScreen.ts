@@ -82,6 +82,12 @@ export class ContentTermScreen {
     return this.decide(this.filter.match(activityPubTermFields(activity)), "ap", activityId);
   }
 
+  /** A post by one of our own users through an ATProto client, before it is committed to their repo. */
+  screenLocalAtproto(record: Record<string, unknown>, text: string | null, hashtags: readonly string[], activityId: string):
+    ContentTermDecision | null {
+    return this.decide(this.filter.match(atprotoTermFields(record, text, hashtags)), "local", activityId);
+  }
+
   /** A post by one of our own users, before it federates (to ActivityPub servers and to ATProto). */
   screenLocal(activity: Record<string, unknown>, activityId: string): ContentTermDecision | null {
     return this.decide(this.filter.match(activityPubTermFields(activity)), "local", activityId);

@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { ContentTermFilter, activityPubTermFields, atprotoTermFields, resolveContentTermConfig } from "./ContentTermFilter.js";
 import { CONTENT_TERM_HITS_KEY, ContentTermScreen } from "./ContentTermScreen.js";
 import { SpamEvaluator } from "../mrf/SpamEvaluator.js";
+import { DefaultAtWriteGateway } from "../at-adapter/writes/DefaultAtWriteGateway.js";
+import { DefaultAtWriteNormalizer } from "../at-adapter/writes/DefaultAtWriteNormalizer.js";
 
 // A sample of an operator's list; the code ships with none.
 const TERMS = "Gay sex, #GaySex, Furry, #FurrySex, cock, #cock, cum, #cum, fem boys, #FemBoys, pussy, pegging, creampie, #Gooner, incest";
@@ -164,5 +166,32 @@ describe("content terms", () => {
     await screen.stop();
     expect([...stored.values()]).toEqual([1]);
     expect((await screen.report()).hits[0]).toMatchObject({ term: "cock", count: 1 });
+  });
+
+  it("refuses our user's ATProto post with an enforced term before it is committed", async () => {
+    const screen = new ContentTermScreen(report());
+    const applyClientMutation = async () => undefined;
+    let applied = 0;
+    const gateway = new DefaultAtWriteGateway({
+      normalizer: new DefaultAtWriteNormalizer(),
+      policyGate: { evaluate: async () => ({ decision: "ACCEPT" }) } as never,
+      writeService: { applyClientMutation: async () => { applied += 1; return applyClientMutation(); } } as never,
+      resultStore: { waitForResult: async () => ({ uri: "at://x/app.bsky.feed.post/1", cid: "c" }) } as never,
+      contentTerms: () => screen,
+    });
+    const auth = { canonicalAccountId: "acct", did: "did:plc:me" } as never;
+    const write = (text: string, embed?: unknown) => gateway.createRecord(
+      { repo: "did:plc:me", collection: "app.bsky.feed.post", record: { $type: "app.bsky.feed.post", text, createdAt: "2026-12-21T00:00:00Z", ...(embed ? { embed } : {}) } },
+      auth,
+    );
+    await expect(write("hello", { images: [{ alt: "shotacon" }] })).rejects.toThrow("doesn't allow");
+    expect(applied).toBe(0);
+    // Report-only terms are counted and the post goes through.
+    await expect(write("a cock crows")).resolves.toBeTruthy();
+    expect(applied).toBe(1);
+    expect((await screen.report()).hits).toEqual(expect.arrayContaining([
+      expect.objectContaining({ term: "shotacon", protocol: "local", outcome: "rejected" }),
+      expect.objectContaining({ term: "cock", protocol: "local", outcome: "would-reject" }),
+    ]));
   });
 });
