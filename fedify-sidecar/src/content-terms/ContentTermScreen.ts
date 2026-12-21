@@ -69,11 +69,13 @@ export class ContentTermScreen {
     this.reportTimer.unref?.();
   }
 
-  stop(): void {
+  /** Stops the timers and writes what hasn't been written yet (a restart loses no counts). */
+  async stop(): Promise<void> {
     if (this.flushTimer) clearInterval(this.flushTimer);
     if (this.reportTimer) clearInterval(this.reportTimer);
     this.flushTimer = null;
     this.reportTimer = null;
+    await this.flush();
   }
 
   screenActivityPub(activity: Record<string, unknown>, activityId: string): ContentTermDecision | null {

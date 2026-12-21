@@ -16,13 +16,18 @@ function tokenMatches(request: FastifyRequest, adminToken: string): boolean {
   return given.length === expected.length && timingSafeEqual(given, expected);
 }
 
-export function registerContentTermAdminRoutes(app: FastifyInstance, options: { screen: ContentTermScreen; adminToken: string }): void {
+export function registerContentTermAdminRoutes(
+  app: FastifyInstance,
+  options: { screen: () => ContentTermScreen | null; adminToken: string },
+): void {
   app.get("/internal/admin/content-terms", async (request, reply) => {
     if (!tokenMatches(request, options.adminToken)) return reply.code(401).send({ error: "unauthorized" });
-    const report = await options.screen.report();
+    const screen = options.screen();
+    if (!screen) return reply.send({ mode: "off", reason: "nothing screens posts in this process", terms: 0, hits: [] });
+    const report = await screen.report();
     return reply.send({
       ...report,
-      alwaysRejectTerms: options.screen.filter.terms.filter((term) => term.tier === "always").length,
+      alwaysRejectTerms: screen.filter.terms.filter((term) => term.tier === "always").length,
     });
   });
 }

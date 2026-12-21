@@ -2837,9 +2837,10 @@ async function main() {
       registerFederationBlockAdminRoutes(app, { service: federationBlockService, adminToken: config.mrfAdminToken });
     }
 
-    // Content-term report (what each term caught or would catch).
-    if (config.mrfAdminToken && contentTermScreen) {
-      registerContentTermAdminRoutes(app, { screen: contentTermScreen, adminToken: config.mrfAdminToken });
+    // Content-term report (what each term caught or would catch). The screen may start later (ATProto
+    // ingestion without the ActivityPub workers), so the route reads it when called.
+    if (config.mrfAdminToken) {
+      registerContentTermAdminRoutes(app, { screen: () => contentTermScreen, adminToken: config.mrfAdminToken });
     }
 
     // Keyword rules admin routes — CRUD over the keyword-filter module's rules list.
@@ -5266,6 +5267,12 @@ async function shutdown(signal: ShutdownReason): Promise<void> {
     if (opensearchIndexer) {
       await opensearchIndexer.stop();
       logger.info("OpenSearch indexer stopped");
+    }
+
+    // After the workers that screen posts have stopped: write the last content-term counts.
+    if (contentTermScreen) {
+      await contentTermScreen.stop();
+      logger.info("Content term counts flushed");
     }
 
     // Disconnect queue

@@ -160,7 +160,8 @@ describe("content terms", () => {
     await screen.flush();
     expect((await screen.report()).hits[0]).toMatchObject({ term: "cock", count: 1 });
     failing = false;
-    await screen.flush();
+    // Stopping (as on shutdown) writes what is still pending.
+    await screen.stop();
     expect([...stored.values()]).toEqual([1]);
     expect((await screen.report()).hits[0]).toMatchObject({ term: "cock", count: 1 });
   });
