@@ -461,26 +461,45 @@ export class FederationBlockService {
     for (const entry of [...merged.values()]) {
       if (entry.sources.includes("manual") || approvedSet.has(entry.domain)) continue;
       const cut = relationships.filter((host) => coveredBy(host, entry.domain, entry.exactOnly));
-      if (cut.length > 0 && (!knownSet.has(entry.domain) || held.has(entry.domain))) {
-        if (!held.has(entry.domain)) newlyHeld.push(entry.domain);
+      const previous = held.get(entry.domain);
+      if (previous) {
+        // Held until approved, allowed, or dropped by its lists, even once the relationship ages out.
         held.set(entry.domain, {
-          domain: entry.domain,
+          ...previous,
           severity: entry.severity,
           sources: entry.sources,
-          relationships: cut.slice(0, 20),
-          heldAt: held.get(entry.domain)?.heldAt ?? at,
+          relationships: cut.length > 0 ? cut.slice(0, 20) : previous.relationships,
         });
         merged.delete(entry.domain);
+        continue;
       }
+      // A block already in force stays in force; a new one (or one returning after it was dropped) that
+      // would cut a relationship waits for review.
+      if (knownSet.has(entry.domain) || cut.length === 0) continue;
+      newlyHeld.push(entry.domain);
+      held.set(entry.domain, {
+        domain: entry.domain,
+        severity: entry.severity,
+        sources: entry.sources,
+        relationships: cut.slice(0, 20),
+        heldAt: at,
+      });
+      merged.delete(entry.domain);
     }
-    // Held entries whose block went away (the list dropped it, or it is now allowed) are released.
+    // Held entries whose block went away (the list dropped it, or it is now allowed) are released, and an
+    // approval lapses once its domain leaves the lists, so a later return is reviewed again.
+    const listed = new Set(states.flatMap((state) => state.rows.map((row) => row.domain)));
     for (const domain of [...held.keys()]) {
-      const stillListed = states.some((state) => state.rows.some((row) => row.domain === domain));
-      if (!stillListed || allowSet.isAllowed(domain)) held.delete(domain);
+      if (!listed.has(domain) || allowSet.isAllowed(domain)) held.delete(domain);
+    }
+    for (const domain of approvedSet) {
+      if (!listed.has(domain)) await this.redis.srem(KEYS.approved, domain);
     }
     await this.redis.del(KEYS.held);
     for (const [domain, entry] of held) await this.redis.hset(KEYS.held, domain, JSON.stringify(entry));
+    // "known" is exactly what is in force after this compile, so a block that leaves and later returns is new.
     const enforcedDomains = [...merged.keys()];
+    await this.redis.del(KEYS.known);
     if (enforcedDomains.length > 0) await this.redis.sadd(KEYS.known, ...enforcedDomains);
 
     const version = await this.redis.incr(FEDERATION_BLOCKS_VERSION_KEY);

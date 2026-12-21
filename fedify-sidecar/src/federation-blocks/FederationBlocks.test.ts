@@ -255,6 +255,38 @@ describe("FederationBlockService", () => {
     service.stop();
   });
 
+  it("keeps a held block held after its relationship ages out, and reviews a block that returns", async () => {
+    const redis = new FakeRedis();
+    let now = Date.parse("2026-12-21T14:00:00Z");
+    let body = DNI;
+    const service = new FederationBlockService({
+      redis: redis as unknown as BlockRedis,
+      config: config({ reportWindowMs: 0, sources: [{ id: "dni", name: "DNI", url: "https://lists.example/dni.csv", severity: "suspend" }] }),
+      ownHosts: [],
+      fetchImpl: (async () => new Response(body)) as typeof fetch,
+      now: () => now,
+    });
+    await redis.zadd(FEDERATION_PEERS_KEY, now, "bad.example.social");
+    await service.start();
+    expect((await service.refresh()).counts).toMatchObject({ held: 1 });
+    now += 91 * 24 * 3_600_000;
+    expect((await service.refresh()).counts).toMatchObject({ held: 1 });
+    expect(isFederationSuspended("bad.example.social")).toBe(false);
+
+    // Approved and in force, then dropped by the list, then a relationship forms, then it returns.
+    expect(await service.approveHeld("bad.example.social")).toBe(true);
+    expect(isFederationSuspended("bad.example.social")).toBe(true);
+    body = DNI.replace('"bad.example.social","suspend","TRUE","TRUE","harassment, ""receipts""","FALSE"\n', "");
+    await service.refresh();
+    expect(isFederationSuspended("bad.example.social")).toBe(false);
+    await redis.zadd(FEDERATION_PEERS_KEY, now, "bad.example.social");
+    body = DNI;
+    const returned = await service.refresh();
+    expect(returned.newlyHeld).toEqual(["bad.example.social"]);
+    expect(isFederationSuspended("bad.example.social")).toBe(false);
+    service.stop();
+  });
+
   it("keeps a list's last good copy when the download fails or the list shrinks by half", async () => {
     const redis = new FakeRedis();
     const rows = Array.from({ length: 30 }, (_, i) => `s${i}.example.social,suspend`).join("\n");
