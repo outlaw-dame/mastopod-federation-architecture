@@ -32,6 +32,7 @@ import { evaluateActorReputation } from "./ActorReputationPolicy.js";
 import { evaluateContentFingerprint } from "./ContentFingerprintPolicy.js";
 import { evaluateKeywordFilter } from "./KeywordFilterPolicy.js";
 import { evaluateDomainReputation } from "./DomainReputationPolicy.js";
+import type { ContentTermScreen } from "../content-terms/ContentTermScreen.js";
 
 // ---------------------------------------------------------------------------
 // Public result type
@@ -79,6 +80,7 @@ export class SpamEvaluator {
     private readonly getMrfAdminStore: () => MRFAdminStore | null,
     private readonly contentFingerprintStore: ContentFingerprintStore | null,
     private readonly domainReputationStore: DomainReputationStore | null,
+    private readonly contentTerms: ContentTermScreen | null = null,
   ) {}
 
   /**
@@ -107,6 +109,10 @@ export class SpamEvaluator {
       requestId,
       now,
     } = opts;
+
+    // 0. Content terms (words and hashtags that keep a post out). Runs without the MRF store.
+    const termDecision = this.contentTerms?.screenActivityPub(activity, activityId) ?? null;
+    if (termDecision && isBlocking(termDecision.appliedAction)) return termDecision;
 
     let mrfStore: ReturnType<typeof this.getMrfAdminStore>;
     try {
@@ -179,10 +185,24 @@ export class SpamEvaluator {
    * Evaluate an ATProto post from a pre-built envelope (see buildEnvelopeFromAT).
    * Actor reputation is skipped because AT actor metadata requires external fetches.
    */
+  /** Content terms alone, for ATProto post edits (the other checks run on creates only). */
+  screenAtContentTerms(envelope: MRFActivityEnvelope, record?: Record<string, unknown>): SpamDecision | null {
+    const decision = this.contentTerms?.screenAtproto(
+      record ?? null, envelope.content.text, envelope.content.hashtags, envelope.activityId,
+    ) ?? null;
+    return decision && isBlocking(decision.appliedAction) ? decision : null;
+  }
+
   async evaluateAt(
     envelope: MRFActivityEnvelope,
-    opts?: { now?: () => string },
+    opts?: { now?: () => string; record?: Record<string, unknown> },
   ): Promise<SpamDecision | null> {
+    // 0. Content terms, on the post's text, alt text, link card and tags.
+    const termDecision = this.contentTerms?.screenAtproto(
+      opts?.record ?? null, envelope.content.text, envelope.content.hashtags, envelope.activityId,
+    ) ?? null;
+    if (termDecision && isBlocking(termDecision.appliedAction)) return termDecision;
+
     let mrfStore: ReturnType<typeof this.getMrfAdminStore>;
     try {
       mrfStore = this.getMrfAdminStore();

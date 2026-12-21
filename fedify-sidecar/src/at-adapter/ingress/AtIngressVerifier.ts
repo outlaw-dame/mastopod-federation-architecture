@@ -470,6 +470,18 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     {
       let publishedInteraction = false;
       for (const op of ops) {
+        // Content terms on post edits (creates go through the full spam evaluation below).
+        if (this.spamEvaluator && op.record && op.action === 'update' && op.collection === 'app.bsky.feed.post') {
+          const edited = buildEnvelopeFromAT({ did, collection: op.collection, rkey: op.rkey, record: op.record });
+          const termDecision = edited
+            ? this.spamEvaluator.screenAtContentTerms(edited, op.record as Record<string, unknown>)
+            : null;
+          if (termDecision) {
+            console.info('[AtIngressVerifier] AT post edit suppressed by content terms', { did, rkey: op.rkey });
+            continue;
+          }
+        }
+
         // Spam evaluation: post creates and long-form document writes.
         if (
           this.spamEvaluator &&
@@ -488,7 +500,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           if (envelope_) {
             let spamDecision: import('../../mrf/SpamEvaluator.js').SpamDecision | null = null;
             try {
-              spamDecision = await this.spamEvaluator.evaluateAt(envelope_);
+              spamDecision = await this.spamEvaluator.evaluateAt(envelope_, { record: op.record as Record<string, unknown> });
             } catch (err) {
               // Fail-open: spam check errors must not drop legitimate content.
               console.warn(`[AtIngressVerifier] Spam evaluation error for ${did}/${op.rkey}:`, err);
