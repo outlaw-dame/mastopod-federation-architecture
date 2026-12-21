@@ -129,7 +129,13 @@ export class ApSearchProjector {
       // An authenticated author's edit may withdraw search consent or public
       // visibility. An ignored edit would leave the previous text searchable.
       // Creates and relay copies remain no-ops when they lack consent.
-      if (activity.type === 'Update' &&
+      // Not knowing the author's choice (their profile could not be read) is
+      // not a withdrawal: the post stays as it was indexed. Our own Pods
+      // always state it, so for a local post silence means the read failed.
+      const consentUnknown = (searchConsent.unresolved === true || (event.origin === 'local' && !searchConsent.explicitlySet)) &&
+        isPublicSearchIndexable(object, { consent: { ...searchConsent, isPublic: true, explicitlySet: true } }) &&
+        !metadataRestrictsObject && !directObjectRestriction;
+      if (activity.type === 'Update' && !consentUnknown &&
           (event.actorUri === undefined || event.actorUri === actorUri)) {
         const withdrawal: SearchPublicDeleteV1 = {
           stableDocId: SearchDocIdStrategy.forRemoteAp(objectUri),
@@ -221,6 +227,21 @@ export class ApSearchProjector {
   async onApTombstoneEvent(event: any): Promise<void> {
     const objectUri = event.objectId;
     if (!objectUri) return;
+
+    if (event.reason === 'made_private') {
+      // Hard, and bound to the author: a soft delete would keep the post out
+      // of search for good, even after its author makes it public again.
+      if (typeof event.actorUri !== 'string') return;
+      const withdrawal: SearchPublicDeleteV1 = {
+        stableDocId: SearchDocIdStrategy.forRemoteAp(objectUri),
+        reason: 'visibility_narrowed',
+        deleteMode: 'hard',
+        deletedAt: new Date().toISOString(),
+        apOwner: { objectUri, actorUri: event.actorUri },
+      };
+      await this.eventPublisher.publish('search.public.delete.v1', withdrawal as any);
+      return;
+    }
 
     const isLocal = event.origin === 'local';
     

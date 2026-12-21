@@ -118,7 +118,8 @@ export interface SearchPublicDeleteV1 {
     | 'at_delete'
     | 'moderation'
     | 'account_deactivated'
-    | 'search_consent_revoked';
+    | 'search_consent_revoked'
+    | 'visibility_narrowed';
   deleteMode: 'soft' | 'hard';
   deletedAt: string;
 }

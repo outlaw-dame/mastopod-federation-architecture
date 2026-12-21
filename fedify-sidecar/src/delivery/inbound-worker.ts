@@ -21,7 +21,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { verifyInboundHttpSignature } from "./inbound-http-signature-verifier.js";
 import { MIN_AP_BRIDGE_SECRET_LENGTH } from "./memory-ap-webhook-config.js";
 import { releaseUndiciBody } from "../utils/releaseUndiciBody.js";
-import { InboundKeyDocumentLoader, type KeyFetchSigner } from "./inbound-key-document-loader.js";
+import { InboundKeyDocumentLoader, type KeyDocumentFetchOutcome, type KeyFetchSigner } from "./inbound-key-document-loader.js";
 import {
   RedisStreamsQueue,
   InboundEnvelope,
@@ -61,6 +61,8 @@ import { evaluateActivityPubSubjectPolicy } from "../mrf/ActivityPubSubjectPolic
 import type { SpamEvaluator } from "../mrf/SpamEvaluator.js";
 import { isRedisStreamCapacityError } from "../queue/redis-stream-retention.js";
 import {
+  audienceIncludesPublic,
+  postMadePrivate,
   resolvePublicSearchConsent,
   isPublicSearchIndexable,
   type PublicSearchConsentSignal,
@@ -315,6 +317,7 @@ export interface VerificationResult {
 }
 
 const MAX_INBOUND_ATTEMPTS = 8;
+const CONSENT_LOOKUP_RETRY_MS = 500;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -1893,6 +1896,23 @@ export class InboundWorker {
           }
         }
 
+        // Step 6.2: an edit that makes a public post private never enters the
+        // public stream, so say (by id only) that the public copy must go.
+        const madePrivate = isPublic ? null : postMadePrivate(activity, verifiedActorUri);
+        if (madePrivate) {
+          try {
+            await this.redpanda.publishTombstone({
+              activityId: String(activity.id ?? ""),
+              objectId: madePrivate,
+              actorUri: verifiedActorUri,
+              deletedAt: Date.now(),
+              reason: "made_private",
+            });
+          } catch (err: any) {
+            logger.error("Failed to publish visibility change", { envelopeId: envelope.envelopeId, error: err.message });
+          }
+        }
+
         // Step 6.5: AT projection (fault-isolated — never affects AP routing).
         await this.invokeAtProjection(activity, verifiedActorUri, envelope.envelopeId);
 
@@ -2209,19 +2229,7 @@ export class InboundWorker {
    * Check if an activity is public
    */
   private isPublicActivity(activity: any): boolean {
-    const publicAddresses = [
-      "https://www.w3.org/ns/activitystreams#Public",
-      "as:Public",
-      "Public",
-    ];
-
-    const checkAddressing = (field: any): boolean => {
-      if (!field) return false;
-      const addresses = Array.isArray(field) ? field : [field];
-      return addresses.some(addr => publicAddresses.includes(addr));
-    };
-
-    return checkAddressing(activity.to) || checkAddressing(activity.cc);
+    return audienceIncludesPublic(activity?.to) || audienceIncludesPublic(activity?.cc);
   }
 
   private determineVisibility(activity: any): "public" | "unlisted" | "followers" | "direct" {
@@ -2231,12 +2239,11 @@ export class InboundWorker {
     };
 
     const to = checkAddressing(activity?.to);
-    const cc = checkAddressing(activity?.cc);
 
-    if (to.includes("https://www.w3.org/ns/activitystreams#Public") || to.includes("as:Public")) {
+    if (audienceIncludesPublic(activity?.to)) {
       return "public";
     }
-    if (cc.includes("https://www.w3.org/ns/activitystreams#Public") || cc.includes("as:Public")) {
+    if (audienceIncludesPublic(activity?.cc)) {
       return "unlisted";
     }
     if (to.some((recipient) => typeof recipient === "string" && recipient.endsWith("/followers"))) {
@@ -2869,6 +2876,11 @@ export class InboundWorker {
     return null;
   }
 
+  private async readActorForConsent(actorUri: string): Promise<KeyDocumentFetchOutcome> {
+    return this.keyDocumentLoader.fetchDetailed(actorUri)
+      .catch((): KeyDocumentFetchOutcome => ({ ok: false, temporary: true, reason: "fetch-error" }));
+  }
+
   private async buildPublicSearchEventMeta(
     activity: any,
     actorUri: string,
@@ -2883,10 +2895,28 @@ export class InboundWorker {
       return undefined;
     }
 
-    const actorDocument = await this.fetchActorDocument(actorUri).catch(() => null);
+    // A profile that cannot be read right now is not an opt-out. Try once
+    // more, then record the choice as unknown rather than refused.
+    let actor = await this.readActorForConsent(actorUri);
+    if (!actor.ok && actor.temporary) {
+      await new Promise((resolve) => setTimeout(resolve, CONSENT_LOOKUP_RETRY_MS));
+      actor = await this.readActorForConsent(actorUri);
+    }
+    const actorUnavailable = !actor.ok && actor.temporary;
     const searchConsent = resolvePublicSearchConsent(searchableObject, {
-      attributedToActor: actorDocument,
+      attributedToActor: actor.ok ? actor.document : null,
+      actorUnavailable,
     });
+    if (searchConsent.unresolved) {
+      metrics.inboundActivityPubActivities.inc({
+        stage: "search_consent_unresolved",
+        activity_type: this.normalizeActivityType(activity?.type),
+      });
+      logger.warn("Author profile unavailable; search consent unknown for a public post", {
+        actorUri,
+        objectId: searchableObject["id"],
+      });
+    }
 
     return {
       isPublicActivity: true,

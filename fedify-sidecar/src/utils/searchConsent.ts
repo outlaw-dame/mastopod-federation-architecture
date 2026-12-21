@@ -31,6 +31,11 @@ export interface PublicSearchConsentSignal {
    */
   actorDiscoverable?: boolean | null;
   policyOptOut?: boolean;
+  /**
+   * The author's profile could not be read just now, so their choice is
+   * unknown. Not a refusal: it must never remove what is already indexed.
+   */
+  unresolved?: boolean;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -194,13 +199,41 @@ export function isPublicAddressed(object: unknown): boolean {
   );
 }
 
+/** Whether a to/cc value names Public, in any of its valid spellings. */
+export function audienceIncludesPublic(value: unknown): boolean {
+  return toArray(value).some((entry) => extractUriFromNode(entry) === AS_PUBLIC);
+}
+
+const POST_TYPES = new Set(["Note", "Article", "Page"]);
+
+/**
+ * The id of a post whose author's edit says it is no longer addressed to
+ * Public at all, or null. Only the author's own post on their own host, and
+ * only when the post states its audience: silence is not a change.
+ */
+export function postMadePrivate(activity: unknown, actorUri: string): string | null {
+  const update = asRecord(activity);
+  const post = asRecord(update?.["object"]);
+  if (update?.["type"] !== "Update" || !post || !POST_TYPES.has(String(post["type"]))) return null;
+  const id = post["id"];
+  const authors = toArray(post["attributedTo"]).map((entry) => extractUriFromNode(entry));
+  if (typeof id !== "string" || authors.length !== 1 || authors[0] !== actorUri) return null;
+  if (post["to"] == null && post["cc"] == null) return null;
+  if (isPublicAddressed(update) || isPublicAddressed(post)) return null;
+  try {
+    return new URL(id).host === new URL(actorUri).host ? id : null;
+  } catch {
+    return null;
+  }
+}
+
 function includesPublic(searchableBy: string[]): boolean {
   return searchableBy.includes(AS_PUBLIC);
 }
 
 export function resolvePublicSearchConsent(
   object: unknown,
-  options: { attributedToActor?: unknown } = {},
+  options: { attributedToActor?: unknown; actorUnavailable?: boolean } = {},
 ): PublicSearchConsentSignal {
   const objectSearchableBy = getSearchableBy(object);
   const actor = asRecord(options.attributedToActor);
@@ -264,6 +297,7 @@ export function resolvePublicSearchConsent(
     actorIndexable: null,
     actorIndexableExplicit: false,
     actorDiscoverable,
+    ...(options.actorUnavailable === true ? { unresolved: true } : {}),
   };
 }
 
@@ -324,6 +358,7 @@ export function normalizePublicSearchConsent(value: unknown): PublicSearchConsen
     actorIndexableExplicit,
     actorDiscoverable: booleanFlag(record["actorDiscoverable"]),
     ...(record["policyOptOut"] === true ? { policyOptOut: true } : {}),
+    ...(record["unresolved"] === true && source === "none" ? { unresolved: true } : {}),
   };
 }
 

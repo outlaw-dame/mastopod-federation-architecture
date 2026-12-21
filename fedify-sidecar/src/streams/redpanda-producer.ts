@@ -130,6 +130,8 @@ export interface TombstoneEvent {
   deletedAt: number;
   outboxIntentId?: string;
   streamTimestamp?: number;
+  /** The post still exists but is no longer public; it may become public again. */
+  reason?: "made_private";
 }
 
 // ============================================================================
