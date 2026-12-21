@@ -488,7 +488,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           if (envelope_) {
             let spamDecision: import('../../mrf/SpamEvaluator.js').SpamDecision | null = null;
             try {
-              spamDecision = await this.spamEvaluator.evaluateAt(envelope_);
+              spamDecision = await this.spamEvaluator.evaluateAt(envelope_, { record: op.record as Record<string, unknown> });
             } catch (err) {
               // Fail-open: spam check errors must not drop legitimate content.
               console.warn(`[AtIngressVerifier] Spam evaluation error for ${did}/${op.rkey}:`, err);

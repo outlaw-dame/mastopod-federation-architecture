@@ -84,6 +84,8 @@ import { registerServerDomainBlockRoute } from "./admin/moderation/server-domain
 import { FederationBlockService } from "./federation-blocks/FederationBlockService.js";
 import { resolveFederationBlocklistConfig } from "./federation-blocks/config.js";
 import { registerAdminPrivateOnlyGuard, registerFederationBlockAdminRoutes } from "./federation-blocks/admin-routes.js";
+import { ContentTermScreen } from "./content-terms/ContentTermScreen.js";
+import { registerContentTermAdminRoutes } from "./content-terms/admin-routes.js";
 import { federationBlockHosts } from "./federation-blocks/hosts.js";
 import { isExcludedFromDiscovery, isFederationSuspended } from "./federation-blocks/active.js";
 import { inboundSignerHost } from "./federation-blocks/signer-host.js";
@@ -844,6 +846,7 @@ let mrfAdminRedisClient: Redis | null = null;
 let mrfAdminStore: MRFAdminStore | null = null;
 let domainReputationStore: RedisDomainReputationStore | null = null;
 let federationBlockService: FederationBlockService | null = null;
+let contentTermScreen: ContentTermScreen | null = null;
 let spamEvaluator: SpamEvaluator | null = null;
 let moderationBridgeRedisClient: Redis | null = null;
 let moderationBridgeStore: ModerationBridgeStore | null = null;
@@ -1924,10 +1927,16 @@ async function main() {
       domainReputationStore = new RedisDomainReputationStore(domainReputationRedis);
       logger.info("Domain reputation store initialized");
 
+      // Content terms: words and hashtags that keep a post out (child-safety terms always, the rest
+      // report-only until CONTENT_TERMS_MODE=enforce; CONTENT_TERMS_MODE=off switches it off).
+      contentTermScreen = ContentTermScreen.fromEnv(domainReputationRedis);
+      contentTermScreen.start();
+
       spamEvaluator = new SpamEvaluator(
         () => mrfAdminStore,
         contentFingerprintStore,
         domainReputationStore,
+        contentTermScreen,
       );
 
       // Provider inbox event client — forwards non-Flag provider-directed AP
@@ -2812,6 +2821,11 @@ async function main() {
     // Server block-list admin routes (status, report, refresh, held for review, allow list, manual blocks).
     if (config.mrfAdminToken && federationBlockService) {
       registerFederationBlockAdminRoutes(app, { service: federationBlockService, adminToken: config.mrfAdminToken });
+    }
+
+    // Content-term report (what each term caught or would catch).
+    if (config.mrfAdminToken && contentTermScreen) {
+      registerContentTermAdminRoutes(app, { screen: contentTermScreen, adminToken: config.mrfAdminToken });
     }
 
     // Keyword rules admin routes — CRUD over the keyword-filter module's rules list.

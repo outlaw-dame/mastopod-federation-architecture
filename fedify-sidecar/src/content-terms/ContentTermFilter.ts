@@ -1,0 +1,228 @@
+/**
+ * Content terms: words and hashtags that keep a post out, matched case-insensitively on whole words.
+ *
+ * Each term matches as words in the text (separators between its words may be spaces, hyphens, dots,
+ * underscores or nothing, so "gay sex", "gay-sex" and "gaysex" all match) and as a hashtag of the same
+ * letters (#GaySex, #gay_sex). Text is folded first: compatibility forms (fullwidth, ligatures), accents
+ * and common digit or symbol stand-ins (c0ck, $cat) are folded to plain letters. Whole-word matching keeps
+ * "cum" out of "document" and "cock" out of "Hancock".
+ *
+ * Child-safety terms are always enforced. Every other term is report-only unless the mode is "enforce".
+ */
+import { CHILD_SAFETY_TERM_KEYS, DEFAULT_CONTENT_TERMS } from "./terms.js";
+
+export type ContentTermMode = "enforce" | "report" | "off";
+export type ContentTermTier = "child-safety" | "general";
+
+export interface ContentTerm {
+  /** Letters only, lowercase: the hashtag form ("gaysex"). */
+  key: string;
+  /** How the operator wrote it first. */
+  label: string;
+  tier: ContentTermTier;
+  pattern: RegExp;
+}
+
+export interface ContentTermMatch {
+  term: ContentTerm;
+  field: "text" | "hashtag";
+  /** Whether this match keeps the post out (its tier is enforced in the current mode). */
+  enforced: boolean;
+}
+
+export interface ContentTermConfig {
+  mode: ContentTermMode;
+  /** Extra terms, written like the defaults. */
+  add: string[];
+  /** Default terms to drop, by any of their written forms ("Furry", "#furry"). */
+  remove: string[];
+}
+
+export function resolveContentTermConfig(env: NodeJS.ProcessEnv = process.env): ContentTermConfig {
+  const raw = (env["CONTENT_TERMS_MODE"] ?? "report").trim().toLowerCase();
+  const mode: ContentTermMode = raw === "enforce" || raw === "off" ? raw : "report";
+  const list = (value: string | undefined) =>
+    (value ?? "").split(",").map((item) => item.trim()).filter((item) => item.length > 0);
+  return { mode, add: list(env["CONTENT_TERMS_ADD"]), remove: list(env["CONTENT_TERMS_REMOVE"]) };
+}
+
+const STAND_INS: Record<string, string> = { "0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s" };
+
+/** Compatibility fold, accents removed, lowercase. */
+export function foldText(value: string): string {
+  return value.normalize("NFKD").replace(/\p{M}+/gu, "").toLowerCase();
+}
+
+/** Stand-in characters inside words become letters ("c0ck" -> "cock"); a plain number stays as it is. */
+function foldStandIns(folded: string): string {
+  return folded.replace(/[\p{L}\p{N}@$]+/gu, (word) =>
+    /\p{L}/u.test(word) ? word.replace(/[013457@$]/g, (ch) => STAND_INS[ch] ?? ch) : word);
+}
+
+/** The letters of a hashtag, for comparison: "#Gay_Sex" -> "gaysex". */
+export function hashtagKey(tag: string): string {
+  return foldText(tag.replace(/^#+/u, "")).replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+const ESCAPE = /[.*+?^${}()|[\]\\]/g;
+
+/** "Gay sex" -> words ["gay","sex"]; "#GirlCock" -> ["girl","cock"]; "#suckmydick" -> ["suckmydick"]. */
+function wordsOf(written: string): string[] {
+  const bare = written.trim().replace(/^#+/u, "");
+  const spaced = written.trim().startsWith("#") ? bare.replace(/(\p{Ll})(\p{Lu})/gu, "$1 $2") : bare;
+  return foldText(spaced).split(/[^\p{L}\p{N}]+/u).filter((word) => word.length > 0);
+}
+
+function compile(written: string, tier: ContentTermTier): ContentTerm | null {
+  const words = wordsOf(written);
+  if (words.length === 0) return null;
+  const key = words.join("");
+  const body = words.map((word) => word.replace(ESCAPE, "\\$&")).join("[\\s_.\\-]*");
+  return {
+    key,
+    label: written.trim(),
+    tier,
+    pattern: new RegExp(`(?<![\\p{L}\\p{N}])${body}(?![\\p{L}\\p{N}])`, "u"),
+  };
+}
+
+const MAX_TEXT = 40_000;
+const MAX_TAGS = 128;
+
+export class ContentTermFilter {
+  readonly terms: ContentTerm[];
+
+  constructor(readonly config: ContentTermConfig, defaults: readonly string[] = DEFAULT_CONTENT_TERMS) {
+    const removed = new Set(config.remove.map((written) => wordsOf(written).join("")));
+    // Every written form of a term shares its letters ("Gay sex", "#GaySex"); the pattern uses the form with
+    // the most words, so "fem boys" still matches as two words, and the label is the first form written.
+    const forms = new Map<string, string[]>();
+    for (const written of [...defaults, ...config.add]) {
+      const key = wordsOf(written).join("");
+      if (!key || removed.has(key)) continue;
+      const list = forms.get(key);
+      if (list) list.push(written);
+      else forms.set(key, [written]);
+    }
+    const terms: ContentTerm[] = [];
+    for (const [key, written] of forms) {
+      const widest = written.reduce((best, form) => (wordsOf(form).length > wordsOf(best).length ? form : best));
+      const term = compile(widest, CHILD_SAFETY_TERM_KEYS.has(key) ? "child-safety" : "general");
+      if (term) terms.push({ ...term, label: written[0]!.trim() });
+    }
+    // Child-safety terms first, so an enforced match is found before a report-only one; within a tier the
+    // longer term first, so "furry sex" is counted as itself and not as "furry".
+    const ordered = (tier: ContentTermTier) =>
+      terms.filter((term) => term.tier === tier).sort((left, right) => right.key.length - left.key.length);
+    this.terms = [...ordered("child-safety"), ...ordered("general")];
+  }
+
+  isEnforced(tier: ContentTermTier): boolean {
+    if (this.config.mode === "off") return false;
+    return tier === "child-safety" || this.config.mode === "enforce";
+  }
+
+  /**
+   * The first matching term, enforced matches first: hashtags, then text. Returns null when the mode is off
+   * or nothing matches.
+   */
+  match(input: { texts: Array<string | null | undefined>; hashtags?: readonly string[] }): ContentTermMatch | null {
+    if (this.config.mode === "off" || this.terms.length === 0) return null;
+    const tagKeys = new Set<string>();
+    for (const tag of (input.hashtags ?? []).slice(0, MAX_TAGS)) {
+      if (typeof tag === "string" && tag.length <= 200) tagKeys.add(hashtagKey(tag));
+    }
+    const joined = input.texts.filter((text): text is string => typeof text === "string" && text.length > 0)
+      .join("\n").slice(0, MAX_TEXT);
+    const folded = joined ? foldText(joined) : "";
+    const variants = folded ? [...new Set([folded, foldStandIns(folded)])] : [];
+
+    let report: ContentTermMatch | null = null;
+    for (const term of this.terms) {
+      let field: "text" | "hashtag" | null = null;
+      if (tagKeys.has(term.key)) field = "hashtag";
+      else if (variants.some((variant) => term.pattern.test(variant))) field = "text";
+      if (!field) continue;
+      const enforced = this.isEnforced(term.tier);
+      if (enforced) return { term, field, enforced };
+      report ??= { term, field, enforced };
+    }
+    return report;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Text the filter reads from a post
+// ---------------------------------------------------------------------------
+
+function strings(value: unknown): string[] {
+  if (typeof value === "string") return [value];
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return Object.values(value as Record<string, unknown>).filter((item): item is string => typeof item === "string");
+  }
+  return [];
+}
+
+function stripHtml(html: string): string {
+  return html.replace(/<[^>]*>/g, " ").replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/&#39;|&apos;/gi, "'")
+    .replace(/&quot;/gi, "\"").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">");
+}
+
+const NOT_SCREENED = new Set(["Flag", "Delete", "Undo", "Tombstone", "Block", "Reject"]);
+const POST_TYPES = new Set(["Note", "Article", "Page", "Question", "Event", "Image", "Video", "Audio"]);
+
+/** Text, content warning, title, alt text and hashtags of an ActivityPub post (the object of the activity, or the object itself). */
+export function activityPubTermFields(activity: Record<string, unknown>): { texts: string[]; hashtags: string[] } {
+  // Reports quote what they report, and removals carry no post: neither is screened.
+  if (NOT_SCREENED.has(String(activity["type"] ?? ""))) return { texts: [], hashtags: [] };
+  const inner = activity["object"];
+  const object = inner && typeof inner === "object" && !Array.isArray(inner)
+    ? inner as Record<string, unknown>
+    : (POST_TYPES.has(String(activity["type"] ?? "")) ? activity : null);
+  if (!object || NOT_SCREENED.has(String(object["type"] ?? ""))) return { texts: [], hashtags: [] };
+  const texts: string[] = [];
+  for (const field of ["content", "contentMap", "summary", "summaryMap", "name", "nameMap"]) {
+    for (const value of strings(object[field])) texts.push(stripHtml(value));
+  }
+  const attachments = Array.isArray(object["attachment"]) ? object["attachment"] : [object["attachment"]];
+  for (const attachment of attachments.slice(0, 32)) {
+    if (!attachment || typeof attachment !== "object" || Array.isArray(attachment)) continue;
+    const record = attachment as Record<string, unknown>;
+    for (const field of ["name", "summary", "nameMap"]) texts.push(...strings(record[field]));
+  }
+  const hashtags: string[] = [];
+  const tags = Array.isArray(object["tag"]) ? object["tag"] : [object["tag"]];
+  for (const tag of tags.slice(0, MAX_TAGS)) {
+    if (!tag || typeof tag !== "object" || Array.isArray(tag)) continue;
+    const record = tag as Record<string, unknown>;
+    const type = String(record["type"] ?? "");
+    if ((type === "Hashtag" || type.endsWith("#Hashtag") || type === "as:Hashtag") && typeof record["name"] === "string") {
+      hashtags.push(record["name"]);
+    }
+  }
+  return { texts, hashtags };
+}
+
+/** Text, alt text, link card and hashtags of an ATProto record (posts and long-form documents). */
+export function atprotoTermFields(record: Record<string, unknown>, envelopeText: string | null, envelopeTags: readonly string[]):
+  { texts: string[]; hashtags: string[] } {
+  const texts: string[] = envelopeText ? [envelopeText] : [];
+  const hashtags = [...envelopeTags];
+  if (Array.isArray(record["tags"])) {
+    for (const tag of (record["tags"] as unknown[]).slice(0, MAX_TAGS)) if (typeof tag === "string") hashtags.push(tag);
+  }
+  const visit = (node: unknown, depth: number) => {
+    if (depth > 6 || !node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node.slice(0, 32)) visit(item, depth + 1);
+      return;
+    }
+    const value = node as Record<string, unknown>;
+    for (const field of ["alt", "title", "description"]) {
+      if (typeof value[field] === "string") texts.push(value[field] as string);
+    }
+    for (const field of ["images", "media", "external", "video", "items"]) visit(value[field], depth + 1);
+  };
+  visit(record["embed"], 0);
+  return { texts, hashtags };
+}
