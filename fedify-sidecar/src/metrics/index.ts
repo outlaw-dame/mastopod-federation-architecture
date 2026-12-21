@@ -281,6 +281,13 @@ export const inboundActivityPubActivities = new Counter({
   registers: [registry],
 });
 
+export const federationBlockDecisions = new Counter({
+  name: "fedify_federation_block_decisions_total",
+  help: "Server block-list matches by severity, the edge that checked (ingress, domain-check, public-stream, discovery, media) and whether it was enforced",
+  labelNames: ["severity", "point", "enforced"] as const,
+  registers: [registry],
+});
+
 export const apRelayHydration = new Counter({
   name: "fedify_ap_relay_hydration_total",
   help: "Relay Announce{object: URL} hydration attempts by outcome (hydrated, skipped, rejected, error) and reason",
@@ -690,6 +697,7 @@ export const metrics = {
   inboundSignatureFailures,
   inboundLatency,
   inboundActivityPubActivities,
+  federationBlockDecisions,
   apRelayHydration,
   apConversationBackfillPosts,
   apConversationBackfillPasses,

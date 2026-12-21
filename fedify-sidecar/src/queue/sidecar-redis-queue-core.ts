@@ -18,6 +18,7 @@
  * - Inbound and outbound streams are separate
  */
 
+import { isFederationSuspended } from "../federation-blocks/active.js";
 import { createClient, RedisClientType } from "redis";
 import { logger } from "../utils/logger.js";
 import { ConsumerPollProgress, renderConsumerPollProgressMetrics, type QueueConsumerLane } from "./consumer-poll-progress.js";
@@ -1107,6 +1108,8 @@ export class RedisStreamsQueue {
   // ==========================================================================
 
   async isDomainBlocked(domain: string): Promise<boolean> {
+    // Server block lists (suspend) first: in memory, subdomains included.
+    if (isFederationSuspended(domain)) return true;
     if (!this.isConnected) throw new Error("Queue not connected");
 
     const key = `ap:domain:blocked:${domain}`;

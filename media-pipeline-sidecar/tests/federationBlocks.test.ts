@@ -1,0 +1,49 @@
+/**
+ * Remote media follows the sidecar's server blocks: suspended or reject_media servers are not fetched from,
+ * the allow list and exact-only entries are honoured, and nothing is refused before the sidecar enforces.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { MediaFederationBlocks } from '../src/remote/federationBlocks.ts';
+
+const snapshot = JSON.stringify({
+  version: 3,
+  allow: ['threads.net'],
+  entries: [
+    { domain: 'bad.social', severity: 'suspend', rejectMedia: true, exactOnly: false },
+    { domain: 'limited.social', severity: 'silence', rejectMedia: false, exactOnly: false },
+    { domain: 'nomedia.social', severity: 'silence', rejectMedia: true, exactOnly: false },
+    { domain: 'repl.co', severity: 'suspend', rejectMedia: true, exactOnly: true },
+    { domain: 'threads.net', severity: 'suspend', rejectMedia: true, exactOnly: false }
+  ]
+});
+
+function reader(values: Record<string, string>) {
+  return async (key: string) => values[key.replace('federation:blocks:v1:', '')] ?? null;
+}
+
+test('refuses suspended and reject_media servers once enforcing', async () => {
+  const blocks = new MediaFederationBlocks(
+    reader({ mode: 'enforce', version: '3', 'enforce-after': '2026-01-01T00:00:00Z', snapshot }),
+    () => Date.parse('2026-12-21T00:00:00Z')
+  );
+  assert.equal(await blocks.rejectsMediaFrom('files.bad.social'), true);
+  assert.equal(await blocks.rejectsMediaFrom('nomedia.social'), true);
+  assert.equal(await blocks.rejectsMediaFrom('limited.social'), false);
+  assert.equal(await blocks.rejectsMediaFrom('repl.co'), true);
+  assert.equal(await blocks.rejectsMediaFrom('app.repl.co'), false);
+  assert.equal(await blocks.rejectsMediaFrom('cdn.threads.net'), false);
+  assert.equal(await blocks.rejectsMediaFrom('ok.social'), false);
+});
+
+test('fetches as usual in report mode, before the report window ends, and when Redis is unreadable', async () => {
+  const now = () => Date.parse('2026-12-21T00:00:00Z');
+  const report = new MediaFederationBlocks(reader({ mode: 'report', version: '3', 'enforce-after': '2026-01-01T00:00:00Z', snapshot }), now);
+  assert.equal(await report.rejectsMediaFrom('bad.social'), false);
+  const early = new MediaFederationBlocks(reader({ mode: 'enforce', version: '3', 'enforce-after': '2027-01-01T00:00:00Z', snapshot }), now);
+  assert.equal(await early.rejectsMediaFrom('bad.social'), false);
+  const broken = new MediaFederationBlocks(async () => {
+    throw new Error('down');
+  }, now);
+  assert.equal(await broken.rejectsMediaFrom('bad.social'), false);
+});

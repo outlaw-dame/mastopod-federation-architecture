@@ -1,0 +1,124 @@
+/**
+ * Server block lists, as the fedify sidecar publishes them (federation:blocks:v1:* in Redis).
+ *
+ * This is the provider's decision, made by the sidecar's MRF and block lists, not one this service makes:
+ * remote media is not fetched from a server the sidecar suspends, or lists with reject_media. A block covers
+ * the host's subdomains unless the entry is exact-only (shared hosting); the allow list wins. The sidecar's
+ * mode (enforce, report, off) and its first report window are followed. Anything unreadable fails open, so
+ * an outage here never stops media from servers that aren't blocked.
+ *
+ * FEDERATION_BLOCKS_REDIS_URL points at the sidecar's Redis when it isn't this service's REDIS_URL.
+ */
+import { createClient } from 'redis';
+import { config } from '../config/config';
+import { logger } from '../logger';
+
+const PREFIX = 'federation:blocks:v1';
+const RELOAD_MS = 30_000;
+
+interface SnapshotEntry {
+  domain: string;
+  severity: 'suspend' | 'silence';
+  rejectMedia: boolean;
+  exactOnly: boolean;
+}
+
+interface Snapshot {
+  version: number;
+  entries: SnapshotEntry[];
+  allow: string[];
+}
+
+export type ReadKey = (key: string) => Promise<string | null>;
+
+function suffixesOf(host: string): string[] {
+  const labels = host.split('.');
+  const out: string[] = [];
+  for (let i = 0; i < labels.length - 1; i++) out.push(labels.slice(i).join('.'));
+  return out.length > 0 ? out : [host];
+}
+
+export class MediaFederationBlocks {
+  private entries = new Map<string, SnapshotEntry>();
+  private allow = new Set<string>();
+  private version = -1;
+  private mode = 'off';
+  private enforceAfter = Number.POSITIVE_INFINITY;
+  private checkedAt = 0;
+  private loading: Promise<void> | null = null;
+
+  constructor(
+    private readonly read: ReadKey,
+    private readonly now: () => number = Date.now
+  ) {}
+
+  private async reload(): Promise<void> {
+    const [mode, rawVersion, rawEnforceAfter] = await Promise.all([
+      this.read(`${PREFIX}:mode`),
+      this.read(`${PREFIX}:version`),
+      this.read(`${PREFIX}:enforce-after`)
+    ]);
+    this.mode = mode ?? 'off';
+    const enforceAfter = rawEnforceAfter ? Date.parse(rawEnforceAfter) : NaN;
+    this.enforceAfter = Number.isFinite(enforceAfter) ? enforceAfter : Number.POSITIVE_INFINITY;
+    const version = Number(rawVersion ?? 0);
+    if (version === this.version) return;
+    const raw = await this.read(`${PREFIX}:snapshot`);
+    if (!raw) return;
+    const snapshot = JSON.parse(raw) as Snapshot;
+    if (!Array.isArray(snapshot.entries) || !Array.isArray(snapshot.allow)) return;
+    this.entries = new Map(snapshot.entries.map((entry) => [entry.domain, entry]));
+    this.allow = new Set(snapshot.allow);
+    this.version = version;
+  }
+
+  private async fresh(): Promise<void> {
+    if (this.now() - this.checkedAt < RELOAD_MS) return;
+    if (!this.loading) {
+      this.loading = this.reload()
+        .catch((error) => {
+          logger.warn({ error: error instanceof Error ? error.message : String(error) }, 'federation-blocks-unreadable');
+        })
+        .finally(() => {
+          this.checkedAt = this.now();
+          this.loading = null;
+        });
+    }
+    await this.loading;
+  }
+
+  /** True when media from this host must not be fetched. */
+  async rejectsMediaFrom(hostname: string): Promise<boolean> {
+    await this.fresh();
+    if (this.mode !== 'enforce' || this.now() < this.enforceAfter || this.entries.size === 0) return false;
+    const host = hostname.toLowerCase().replace(/\.$/, '');
+    const suffixes = suffixesOf(host);
+    if (suffixes.some((suffix) => this.allow.has(suffix))) return false;
+    for (const suffix of suffixes) {
+      const entry = this.entries.get(suffix);
+      if (!entry || (entry.exactOnly && suffix !== host)) continue;
+      return entry.severity === 'suspend' || entry.rejectMedia === true;
+    }
+    return false;
+  }
+}
+
+let shared: MediaFederationBlocks | null = null;
+
+/** One reader per process, on its own Redis connection (opened on first use). */
+export function mediaFederationBlocks(): MediaFederationBlocks {
+  if (shared) return shared;
+  const client = createClient({ url: process.env.FEDERATION_BLOCKS_REDIS_URL || config.redisUrl });
+  client.on('error', (err) => logger.warn({ err }, 'federation-blocks-redis-error'));
+  let connecting: Promise<unknown> | null = null;
+  shared = new MediaFederationBlocks(async (key) => {
+    if (!client.isOpen) {
+      connecting ??= client.connect().finally(() => {
+        connecting = null;
+      });
+      await connecting;
+    }
+    return client.get(key);
+  });
+  return shared;
+}

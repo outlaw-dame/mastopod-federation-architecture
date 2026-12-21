@@ -14,6 +14,7 @@
  * - Publish public activities to Stream2
  */
 
+import { isFederationLimited } from "../federation-blocks/active.js";
 import { HandlerProgress } from "./handler-progress.js";
 import { request } from "undici";
 import { createHash, randomUUID } from "node:crypto";
@@ -1859,8 +1860,21 @@ export class InboundWorker {
           ? await this.hydrateRelayAnnounce(activity, verifiedActorUri, envelope)
           : null;
         const relayHydrated = relayResult && !relayResult.suppressed ? relayResult : null;
+        // Limited servers (block-list "silence"): their posts still reach followers through the Pods, but
+        // stay out of public feeds, search and relays. Deletes and Undos still pass so copies are removed.
+        const hydratedActor = (relayHydrated?.activity as { actor?: unknown } | undefined)?.actor;
+        const hydratedActorUri = typeof hydratedActor === "string"
+          ? hydratedActor
+          : typeof (hydratedActor as { id?: unknown } | undefined)?.id === "string"
+            ? (hydratedActor as { id: string }).id
+            : null;
+        const limitedOrigin = !["Delete", "Undo"].includes(String(activity.type)) &&
+          (isFederationLimited(verifiedActorUri) || isFederationLimited(hydratedActorUri));
+        if (limitedOrigin) {
+          metrics.inboundActivityPubActivities.inc({ stage: "limited_not_public", activity_type: activityType });
+        }
         // Step 6: Publish public activities to Stream2 (remote actors only).
-        if (relayResult?.suppressed !== true && (isPublic || relayHydrated)) {
+        if (relayResult?.suppressed !== true && (isPublic || relayHydrated) && !limitedOrigin) {
           try {
             await this.redpanda.publishToStream2({
               activity: relayHydrated?.activity ?? activity,

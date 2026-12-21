@@ -81,6 +81,12 @@ import { createDiscovery } from "./discovery/createDiscovery.js";
 import { PackIndex } from "./discovery/PackIndex.js";
 import { registerDiscoveryRoutes } from "./discovery/routes.js";
 import { registerServerDomainBlockRoute } from "./admin/moderation/server-domain-blocks.js";
+import { FederationBlockService } from "./federation-blocks/FederationBlockService.js";
+import { resolveFederationBlocklistConfig } from "./federation-blocks/config.js";
+import { registerAdminPrivateOnlyGuard, registerFederationBlockAdminRoutes } from "./federation-blocks/admin-routes.js";
+import { federationBlockHosts } from "./federation-blocks/hosts.js";
+import { isExcludedFromDiscovery, isFederationSuspended } from "./federation-blocks/active.js";
+import { inboundSignerHost } from "./federation-blocks/signer-host.js";
 import { HttpAtSyncRebuilder } from "./at-adapter/ingress/HttpAtSyncRebuilder.js";
 import { registerStarterPackAtSyncRoute } from "./at-adapter/starterpacks/routes.js";
 import {
@@ -837,6 +843,7 @@ let searchIndexerRedis: Redis | null = null;
 let mrfAdminRedisClient: Redis | null = null;
 let mrfAdminStore: MRFAdminStore | null = null;
 let domainReputationStore: RedisDomainReputationStore | null = null;
+let federationBlockService: FederationBlockService | null = null;
 let spamEvaluator: SpamEvaluator | null = null;
 let moderationBridgeRedisClient: Redis | null = null;
 let moderationBridgeStore: ModerationBridgeStore | null = null;
@@ -1226,6 +1233,27 @@ async function main() {
     });
     await queue.connect();
     logger.info("Redis Streams queue connected");
+
+    // Server block lists (IFTAS DNI and AUD suspended, CARIAD 66% limited by default), in memory at every edge.
+    // FEDERATION_BLOCKLISTS=report never enforces; =off turns them off.
+    {
+      const blocklistConfig = resolveFederationBlocklistConfig(process.env);
+      {
+        const hosts = federationBlockHosts(process.env, config.apRelayActorUrls);
+        federationBlockService = new FederationBlockService({
+          redis: new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379"),
+          config: blocklistConfig,
+          ownHosts: hosts.ownHosts,
+          relayFeedHosts: hosts.relayFeedHosts,
+          outboundStreamKey: queueConfig.outboundStreamKey ?? "ap:queue:outbound:v1",
+        });
+        await federationBlockService.start().catch((error: unknown) => {
+          logger.error("Federation block lists did not start", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      }
+    }
 
     // Initialize Signing client
     const signingClient = createSigningClient();
@@ -2086,6 +2114,26 @@ async function main() {
 
     installShutdownAdmission(app, shutdownState);
 
+    // Admin routes answer only on the private network (Railway's *.railway.internal, a compose service name),
+    // never through the public host. ADMIN_API_PUBLIC=true is the escape hatch.
+    registerAdminPrivateOnlyGuard(
+      app,
+      federationBlockHosts(process.env, config.apRelayActorUrls).publicHosts,
+      process.env["ADMIN_API_PUBLIC"] === "true",
+    );
+
+    // A delivery signed by a suspended server is refused before anything else: no body parse, no key fetch,
+    // no queue write. The inbound worker checks the actor again (a relay can forward a suspended server's activity).
+    app.addHook("onRequest", async (request, reply) => {
+      if (request.method !== "POST") return;
+      const path = request.url.split("?")[0] ?? "";
+      if (!path.endsWith("/inbox") && path !== "/sharedInbox") return;
+      const signerHost = inboundSignerHost(request.headers);
+      if (signerHost && isFederationSuspended(signerHost, "ingress")) {
+        return reply.code(403).send({ error: "Forbidden" });
+      }
+    });
+
     // Raw body parser for signature verification
     app.addContentTypeParser(
       ["application/activity+json", "application/ld+json", "application/json"],
@@ -2604,7 +2652,10 @@ async function main() {
           userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
           // Blocks and subject rules as they stand now, applied to every profile answer (a kept one included).
           profileScreen: {
-            isDomainBlocked: (host) => queue ? queue.isDomainBlocked(host) : Promise.resolve(false),
+            // Discovery leaves out limited servers too, not only suspended ones.
+            isDomainBlocked: (host) => isExcludedFromDiscovery(host)
+              ? Promise.resolve(true)
+              : queue ? queue.isDomainBlocked(host) : Promise.resolve(false),
             isSubjectRefused: async ({ url, actorUri, originHost }) => {
               const decision = await evaluateActivityPubSubjectPolicy(mrfAdminStore, {
                 activityId: url,
@@ -2722,7 +2773,9 @@ async function main() {
             cache: remotePackCache,
             // Blocks and subject rules as they stand now, applied to every answer (a remembered one included).
             screen: {
-              isDomainBlocked: (host) => queue ? queue.isDomainBlocked(host) : Promise.resolve(false),
+              isDomainBlocked: (host) => isExcludedFromDiscovery(host)
+                ? Promise.resolve(true)
+                : queue ? queue.isDomainBlocked(host) : Promise.resolve(false),
               isSubjectRefused: async ({ url, actorUri, originHost }) => {
                 const decision = await evaluateActivityPubSubjectPolicy(mrfAdminStore, {
                   activityId: url,
@@ -2753,6 +2806,11 @@ async function main() {
     // the domain blocklist is always manageable even when MRF is in dry-run mode.
     if (config.mrfAdminToken && domainReputationStore) {
       registerSpamDomainAdminRoutes(app, domainReputationStore, config.mrfAdminToken);
+    }
+
+    // Server block-list admin routes (status, report, refresh, held for review, allow list, manual blocks).
+    if (config.mrfAdminToken && federationBlockService) {
+      registerFederationBlockAdminRoutes(app, { service: federationBlockService, adminToken: config.mrfAdminToken });
     }
 
     // Keyword rules admin routes — CRUD over the keyword-filter module's rules list.

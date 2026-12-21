@@ -15,6 +15,7 @@ import { cleanupWorkerScratchDir, createWorkerScratchDir } from '../utils/tempFi
 import { retryAsync } from '../utils/retry';
 import { normalizeVisibility, privateStoreEnabled } from '../storage/mediaObjectLayout';
 import { isRemoteOwner, remoteMediaCache } from '../remote/remoteMediaProxy';
+import { mediaFederationBlocks } from '../remote/federationBlocks';
 import { sha256File } from '../utils/digest';
 import { inspectGif } from '../processing/gifVideo';
 import {
@@ -65,6 +66,7 @@ runSecureWorker({
 
       if (!download || !validatedMedia) {
         const safeUrl = await assertSafeRemoteUrl(message.sourceUrl);
+        await refuseBlockedMediaHost(safeUrl);
         const urlSignals = await runSafetyAdapters(safetyAdapters, { visibility: message.visibility === 'public' ? 'public' : 'private', url: safeUrl.toString() });
         const res = await retryAsync(async () => {
           const response = await fetchWithValidatedRedirects(safeUrl, {
@@ -253,9 +255,20 @@ async function fetchWithValidatedRedirects(
     }
 
     currentUrl = await assertSafeRemoteUrl(nextUrl.toString());
+    await refuseBlockedMediaHost(currentUrl);
   }
 
   throw new Error('Unexpected redirect handling failure');
+}
+
+/** The provider's server blocks (from the sidecar): no media is fetched from a suspended server. */
+async function refuseBlockedMediaHost(url: URL): Promise<void> {
+  if (await mediaFederationBlocks().rejectsMediaFrom(url.hostname)) {
+    throw new NonRetryableMediaPipelineError({
+      code: 'FETCH_SOURCE_BLOCKED',
+      message: 'Remote media server is blocked by this provider'
+    });
+  }
 }
 
 function isRedirectStatus(status: number): boolean {
