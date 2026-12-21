@@ -71,6 +71,18 @@ describe("content terms", () => {
     expect(activityPubTermFields({ type: "Flag", content: "they wrote lolicon", object: ["https://a.example/1"] }).texts).toEqual([]);
     expect(activityPubTermFields({ type: "Delete", object: { type: "Tombstone" } }).texts).toEqual([]);
     expect(activityPubTermFields({ type: "Note", content: "bare note" }).texts).toEqual(["bare note"]);
+    // A profile update isn't a post.
+    expect(activityPubTermFields({ type: "Update", object: { type: "Person", name: "Shota" } }).texts).toEqual([]);
+  });
+
+  it("reads HTML as rendered: entities decoded, inline tags inside a word kept together", () => {
+    const filter = report();
+    for (const content of ["<p>lo&#108;icon</p>", "<p>loli<strong>con</strong></p>", "<p>lo&#x6C;icon</p>", "<p>lolicon&nbsp;art</p>"]) {
+      expect(filter.match(activityPubTermFields({ type: "Create", object: { type: "Note", content } }))?.term.key, content).toBe("lolicon");
+    }
+    // A block break still separates words.
+    expect(enforce().match(activityPubTermFields({ type: "Create", object: { type: "Note", content: "<p>Han</p><p>cock</p>" } }))?.term.key).toBe("cock");
+    expect(enforce().match(activityPubTermFields({ type: "Create", object: { type: "Note", content: "<p>Han<b>cock</b></p>" } }))).toBeNull();
   });
 
   it("reads ATProto alt text and link cards", () => {

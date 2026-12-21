@@ -163,9 +163,20 @@ function strings(value: unknown): string[] {
   return [];
 }
 
-function stripHtml(html: string): string {
-  return html.replace(/<[^>]*>/g, " ").replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/&#39;|&apos;/gi, "'")
-    .replace(/&quot;/gi, "\"").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">");
+const NAMED_ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " ", shy: "" };
+// Inline elements don't break a word ("loli<strong>con</strong>" reads as one word); everything else does.
+const INLINE_TAG = /^\/?(a|abbr|b|bdi|bdo|cite|code|data|del|dfn|em|font|i|ins|kbd|mark|q|s|samp|small|span|strike|strong|sub|sup|time|tt|u|var|wbr)\b/i;
+
+/** Text as a reader sees it: tags removed (inline ones without a break), entities decoded. */
+export function htmlToText(html: string): string {
+  const text = html.replace(/<!--[\s\S]*?-->/g, " ").replace(/<\s*([^>]*)>/g, (_tag, inner: string) => (INLINE_TAG.test(inner.trim()) ? "" : " "));
+  return text.replace(/&(#x[0-9a-f]{1,6}|#[0-9]{1,7}|[a-z]{2,8});?/gi, (entity, body: string) => {
+    if (body[0] === "#") {
+      const code = body[1] === "x" || body[1] === "X" ? Number.parseInt(body.slice(2), 16) : Number.parseInt(body.slice(1), 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : entity;
+    }
+    return NAMED_ENTITIES[body.toLowerCase()] ?? entity;
+  });
 }
 
 const NOT_SCREENED = new Set(["Flag", "Delete", "Undo", "Tombstone", "Block", "Reject"]);
@@ -178,11 +189,12 @@ export function activityPubTermFields(activity: Record<string, unknown>): { text
   const inner = activity["object"];
   const object = inner && typeof inner === "object" && !Array.isArray(inner)
     ? inner as Record<string, unknown>
-    : (POST_TYPES.has(String(activity["type"] ?? "")) ? activity : null);
-  if (!object || NOT_SCREENED.has(String(object["type"] ?? ""))) return { texts: [], hashtags: [] };
+    : activity;
+  // Only posts are screened: a profile update (Person, Service, Group) or a collection is not a post.
+  if (!POST_TYPES.has(String(object["type"] ?? ""))) return { texts: [], hashtags: [] };
   const texts: string[] = [];
   for (const field of ["content", "contentMap", "summary", "summaryMap", "name", "nameMap"]) {
-    for (const value of strings(object[field])) texts.push(stripHtml(value));
+    for (const value of strings(object[field])) texts.push(htmlToText(value));
   }
   const attachments = Array.isArray(object["attachment"]) ? object["attachment"] : [object["attachment"]];
   for (const attachment of attachments.slice(0, 32)) {
