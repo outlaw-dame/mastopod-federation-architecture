@@ -4214,14 +4214,17 @@ async function main() {
             ? new CanonicalIntentPublisher(atEventPublisher, config.canonicalTopic)
             : undefined;
 
-          // Test-only opt-in until the restricted Redpanda DLQ topic and PG
-          // durable-ack end-to-end acceptance are approved for production.
+          // The DLQ stays test-only until its restricted Redpanda topic exists.
+          // The durable acknowledgment is on by default: ActivityPods commits each
+          // notification to its Postgres record before answering, so the offset
+          // moves only on that receipt. REQUIRE_CANONICAL_NOTIFICATION_PG_ACK=false
+          // turns it off (only for a Pod provider without that record).
           const canonicalPreviewDisposable = process.env["NODE_ENV"] === "test" &&
             process.env["PAPER_CANONICAL_NOTIFY_DISPOSABLE"] === "confirmed";
           const enableCanonicalDlq = process.env["ENABLE_CANONICAL_NOTIFICATION_DLQ"] === "true";
-          const requireCanonicalPgAck = process.env["REQUIRE_CANONICAL_NOTIFICATION_PG_ACK"] === "true";
-          if ((enableCanonicalDlq || requireCanonicalPgAck) && !canonicalPreviewDisposable) {
-            throw new Error("Canonical notification durable rollout not released");
+          const requireCanonicalPgAck = process.env["REQUIRE_CANONICAL_NOTIFICATION_PG_ACK"] !== "false";
+          if (enableCanonicalDlq && !canonicalPreviewDisposable) {
+            throw new Error("Canonical notification dead-letter topic not released");
           }
 
           const canonicalNotificationConsumer = config.enableCanonicalNotifications && atEventPublisher

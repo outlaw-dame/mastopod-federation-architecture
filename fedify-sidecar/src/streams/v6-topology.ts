@@ -319,6 +319,14 @@ export interface CanonicalV1Event {
    */
   mentions?: string[];
   /**
+   * The post a PostCreate/PostEdit replies to, so its owner can be notified of the reply.
+   */
+  inReplyTo?: CanonicalV1ObjectRef;
+  /**
+   * The post a PostCreate/PostEdit quotes, so its owner can be notified of the quote.
+   */
+  quoteOf?: CanonicalV1ObjectRef;
+  /**
    * Bounded candidate extraction surface for downstream search/feed/trend
    * consumers. This intentionally excludes full HTML and attachments; consumers
    * that need full documents should hydrate from the public content index.

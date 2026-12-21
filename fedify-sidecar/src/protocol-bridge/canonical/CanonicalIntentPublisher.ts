@@ -189,6 +189,22 @@ function serializeIntent(intent: CanonicalIntent): CanonicalV1Event {
     if (mentionActorUris.length > 0) {
       base.mentions = [...new Set(mentionActorUris)];
     }
+
+    // The reply parent's and the quoted post's owners are notified too (a plain
+    // Bluesky reply carries no mention of the author it answers).
+    const toRef = (ref: typeof intent.inReplyTo): CanonicalV1ObjectRef | undefined =>
+      ref
+        ? {
+            canonicalObjectId: ref.canonicalObjectId,
+            atUri: ref.atUri ?? null,
+            activityPubObjectId: ref.activityPubObjectId ?? null,
+            canonicalUrl: ref.canonicalUrl ?? null,
+          }
+        : undefined;
+    const inReplyTo = toRef(intent.inReplyTo);
+    const quoteOf = toRef(intent.quoteOf);
+    if (inReplyTo) base.inReplyTo = inReplyTo;
+    if (quoteOf) base.quoteOf = quoteOf;
   }
 
   const content = buildContentSummary(intent);
