@@ -35,7 +35,8 @@ describe('public lexical search boundary', () => {
       body: expect.objectContaining({
         _source: false, size: 3,
         query: { bool: { must: [expect.objectContaining({ multi_match: expect.objectContaining({ query: 'Papel' }) })],
-          filter: [{ term: { isDeleted: false } }, { terms: { langs: ['en'] } }, { terms: { tags: ['tech'] } }] } },
+          filter: [{ term: { isDeleted: false } }, { terms: { langs: ['en'] } }, { terms: { tags: ['tech'] } }],
+          must_not: [{ term: { hashtagOnly: true } }] } },
         sort: [{ _score: 'desc' }, { createdAt: 'desc' }, { stableDocId: 'asc' }],
       }),
     }));

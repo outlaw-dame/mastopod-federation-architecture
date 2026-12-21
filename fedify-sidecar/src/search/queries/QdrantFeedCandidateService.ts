@@ -6,6 +6,7 @@ import type {
   FeedCandidateService,
   FeedCursor,
 } from "./FeedCandidateService.js";
+import { excludeHashtagOnlyQdrant } from "./HashtagOnlyPosts.js";
 import { QdrantDocumentStore } from "../../feed/QdrantDocumentStore.js";
 
 type QdrantOrderCursor = {
@@ -68,6 +69,7 @@ export class QdrantFeedCandidateService implements FeedCandidateService {
         must: [{ key: "isDeleted", match: { value: false } }],
         should: buildAuthorIdentityShould(followedIds),
         min_should: 1,
+        must_not: excludeHashtagOnlyQdrant,
       },
       cursor,
     );
@@ -93,6 +95,7 @@ export class QdrantFeedCandidateService implements FeedCandidateService {
     const filter = mergeFilterWithCursor(
       {
         must: [{ key: "isDeleted", match: { value: false } }],
+        must_not: excludeHashtagOnlyQdrant,
       },
       cursor,
     );

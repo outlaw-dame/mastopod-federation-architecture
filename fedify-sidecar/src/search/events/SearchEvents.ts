@@ -60,6 +60,14 @@ export interface SearchPublicUpsertV1 {
   /** The post itself says it is searchable, whatever its author's account says (FEP-268d). */
   searchableByPost?: boolean;
 
+  /** Its author is out of search: the post may be found by its hashtags and nothing else. */
+  hashtagOnly?: boolean;
+  /**
+   * With hashtagOnly: the author's own edit says so. Without it, a searchable
+   * document is left as it is, because a relayed or replayed copy is no withdrawal.
+   */
+  searchWithdrawn?: boolean;
+
   relations?: {
     replyToStableId?: string;
     quoteOfStableId?: string;
@@ -147,6 +155,8 @@ export interface SearchPublicDeleteByAuthorV1 {
   };
   /** Keep the posts whose own searchableBy made them searchable. */
   keepSearchableByPost?: boolean;
+  /** Keep the posts with hashtags too, to be found by those only. */
+  keepHashtagged?: boolean;
   reason: 'search_consent_revoked' | 'account_deactivated' | 'moderation';
   deleteMode: 'soft' | 'hard';
   deletedAt: string;

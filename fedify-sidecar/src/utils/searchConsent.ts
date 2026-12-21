@@ -36,6 +36,13 @@ export interface PublicSearchConsentSignal {
    * unknown. Not a refusal: it must never remove what is already indexed.
    */
   unresolved?: boolean;
+  /**
+   * The post may be found by its hashtags even when its author's account is
+   * out of search, as on Mastodon. Only true when the author's profile was
+   * read and neither it nor the post carries an opt-out tag, noindex or a
+   * narrower searchableBy of the post's own.
+   */
+  hashtagDiscoverable?: boolean;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -237,7 +244,24 @@ function includesPublic(searchableBy: string[]): boolean {
   return searchableBy.includes(AS_PUBLIC);
 }
 
+/** See PublicSearchConsentSignal.hashtagDiscoverable. An unread profile is never assumed to allow it. */
+function allowsHashtagDiscovery(object: unknown, actor: Record<string, unknown> | null): boolean {
+  const own = getSearchableBy(object);
+  return actor !== null && (own.length === 0 || includesPublic(own)) &&
+    !hasPublicSearchOptOut(object) && !hasPublicSearchOptOut(actor, { ignoreIndexable: true });
+}
+
 export function resolvePublicSearchConsent(
+  object: unknown,
+  options: { attributedToActor?: unknown; actorUnavailable?: boolean } = {},
+): PublicSearchConsentSignal {
+  const signal = resolveSearchConsent(object, options);
+  return allowsHashtagDiscovery(object, asRecord(options.attributedToActor))
+    ? { ...signal, hashtagDiscoverable: true }
+    : signal;
+}
+
+function resolveSearchConsent(
   object: unknown,
   options: { attributedToActor?: unknown; actorUnavailable?: boolean } = {},
 ): PublicSearchConsentSignal {
@@ -366,6 +390,7 @@ export function normalizePublicSearchConsent(value: unknown): PublicSearchConsen
     actorDiscoverable: booleanFlag(record["actorDiscoverable"]),
     ...(record["policyOptOut"] === true ? { policyOptOut: true } : {}),
     ...(record["unresolved"] === true && source === "none" ? { unresolved: true } : {}),
+    ...(record["hashtagDiscoverable"] === true ? { hashtagDiscoverable: true } : {}),
   };
 }
 
@@ -384,4 +409,14 @@ export function isPublicSearchIndexable(
     consent.policyOptOut !== true && (postDecides || consent.actorIndexable !== false) &&
     !hasPublicSearchOptOut(object) &&
     !hasPublicSearchOptOut(options.attributedToActor, { ignoreIndexable: postDecides });
+}
+
+/**
+ * Whether a post that is not searchable may still be found by its hashtags:
+ * fully public (Public in `to`), and nothing on it or its author opts out.
+ */
+export function isPublicHashtagDiscoverable(object: unknown, consent: PublicSearchConsentSignal): boolean {
+  return consent.hashtagDiscoverable === true &&
+    (consent.objectSearchableBy.length === 0 || includesPublic(consent.objectSearchableBy)) &&
+    audienceIncludesPublic(asRecord(object)?.["to"]) && !hasPublicSearchOptOut(object);
 }

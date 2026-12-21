@@ -25,6 +25,7 @@ import {
   getSearchableBy,
   hasPublicSearchOptOut,
   isPublicSearchIndexable,
+  isPublicHashtagDiscoverable,
   normalizePublicSearchConsent,
   resolvePublicSearchConsent,
 } from '../../utils/searchConsent.js';
@@ -127,7 +128,16 @@ export class ApSearchProjector {
       !hasPublicSearchOptOut(authorDocument, { ignoreIndexable: postDecides }) &&
       isPublicSearchIndexable(object, { consent: searchConsent });
 
-    if (!shouldIndex) {
+    // As on Mastodon, an author who is out of search can still be found by the
+    // hashtags they put on a fully public post, and by nothing else in it.
+    const tags = this.extractTags(object.tag, object.content);
+    const hashtagOnly = !shouldIndex && tags !== undefined &&
+      (!event.meta?.visibility || event.meta.visibility === 'public') &&
+      !metadataRestrictsObject && !directObjectRestriction &&
+      !hasPublicSearchOptOut(authorDocument, { ignoreIndexable: true }) &&
+      isPublicHashtagDiscoverable(object, searchConsent);
+
+    if (!shouldIndex && !hashtagOnly) {
       // An authenticated author's edit may withdraw search consent or public
       // visibility. An ignored edit would leave the previous text searchable.
       // Creates and relay copies remain no-ops when they lack consent.
@@ -208,10 +218,14 @@ export class ApSearchProjector {
         sourceSafety: apContentSafety(object),
         createdAt: object.published || activity.published || new Date().toISOString(),
         langs: object.contentMap ? Object.keys(object.contentMap) : undefined,
-        tags: this.extractTags(object.tag, object.content)
+        tags
       },
       relations,
-      searchableByPost: postDecides,
+      searchableByPost: postDecides && shouldIndex,
+      hashtagOnly,
+      ...(hashtagOnly && activity.type === 'Update' && (event.actorUri === undefined || event.actorUri === actorUri)
+        ? { searchWithdrawn: true }
+        : {}),
       ...(originCounts ? { engagement: originCounts } : {}),
       media: {
         hasMedia: mediaCount > 0,
@@ -312,8 +326,9 @@ export class ApSearchProjector {
           // A mutable display handle is not an authority for bulk removal.
         },
         // Turning account search off leaves posts marked searchable on their
-        // own; an opt-out tag or noindex on the profile removes everything.
+        // own, and hashtagged posts to be found by hashtag; an opt-out tag or noindex on the profile removes everything.
         keepSearchableByPost: !hasPublicSearchOptOut(actor, { ignoreIndexable: true }),
+        keepHashtagged: !hasPublicSearchOptOut(actor, { ignoreIndexable: true }),
         reason: 'search_consent_revoked',
         deleteMode: 'hard',
         deletedAt: new Date().toISOString(),
