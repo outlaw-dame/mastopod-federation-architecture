@@ -205,15 +205,26 @@ export class RelayAnnounceHydrator {
           }
           if (!claimed) return { status: "skipped", reason: "duplicate" };
         }
+        // A transient origin failure gives both claims back (the copy's and the origin's), so a later
+        // relay copy retries, as after a transient first fetch.
+        const releaseOrigin = async () => {
+          keepClaim = false;
+          if (this.deps.claims) await this.deps.claims.release(servedId).catch((e: unknown) => this.deps.onClaimError?.(e));
+        };
         let origin: RemoteFetchResult;
         try {
           origin = await this.deps.fetch({ url: servedId });
         } catch (error) {
-          if (this.deps.claims) await this.deps.claims.release(servedId).catch((e: unknown) => this.deps.onClaimError?.(e));
+          await releaseOrigin();
           return { status: "rejected", reason: "fetch-failed", detail: errorMessage(error) };
         }
         if (!origin.ok) {
-          if (this.deps.claims) await this.deps.claims.release(servedId).catch((e: unknown) => this.deps.onClaimError?.(e));
+          if (
+            TRANSIENT_FETCH_REFUSALS.has(origin.reason) ||
+            (origin.reason === "remote-status" && (origin.status >= 500 || origin.status === 429))
+          ) {
+            await releaseOrigin();
+          }
           return { status: "rejected", reason: "fetch-failed", detail: origin.reason };
         }
         canonicalUrl = servedId;

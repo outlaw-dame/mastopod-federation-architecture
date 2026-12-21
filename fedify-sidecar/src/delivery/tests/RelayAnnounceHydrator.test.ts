@@ -133,6 +133,19 @@ describe("RelayAnnounceHydrator", () => {
     const outcome = await hydrator.hydrate(relayAnnounce(COPY));
     expect(outcome).toMatchObject({ status: "rejected", reason: "fetch-failed" });
     expect(claims.held.has(NOTE_URL)).toBe(false);
+    // The copy's own claim goes back too, so a later relay copy retries.
+    expect(claims.held.has(COPY)).toBe(false);
+  });
+
+  it("keeps both claims when the origin refuses for good", async () => {
+    const COPY = "https://copy.example/pub/objects/01ABC";
+    const fetch = vi.fn(async ({ url }: { url: string }) =>
+      url === COPY ? ok(note()) : ({ ok: false, reason: "remote-status", status: 410 } as RemoteFetchResult));
+    const claims = new MemoryClaims();
+    const hydrator = new RelayAnnounceHydrator({ fetch, claims });
+    expect(await hydrator.hydrate(relayAnnounce(COPY))).toMatchObject({ status: "rejected", reason: "fetch-failed" });
+    expect(claims.held.has(COPY)).toBe(true);
+    expect(claims.held.has(NOTE_URL)).toBe(true);
   });
 
   it("rejects an object whose id is not the announced URL", async () => {
