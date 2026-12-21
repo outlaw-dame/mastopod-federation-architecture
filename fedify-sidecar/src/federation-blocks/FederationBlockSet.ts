@@ -84,20 +84,36 @@ export class FederationBlockSet {
     return suffixesOf(normalized).some((suffix) => this.allow.has(suffix));
   }
 
-  /** The block that covers this host, or null. Accepts a hostname or a URL. */
-  match(hostOrUrl: string): BlockMatch | null {
+  /**
+   * The block that covers this host, or null. Accepts a hostname or a URL. Every entry that covers the host
+   * counts (the host itself and each parent domain), so a parent's suspension is never weakened by a child's
+   * lighter entry: the strongest severity and any media restriction win. With manualOnly, only blocks an
+   * admin made by hand count.
+   */
+  match(hostOrUrl: string, options: { manualOnly?: boolean } = {}): BlockMatch | null {
     if (this.entries.size === 0) return null;
     const host = hostOrUrl.includes("/") || hostOrUrl.includes(":") ? hostOf(hostOrUrl) : hostOrUrl.toLowerCase().replace(/\.$/, "");
     if (!host) return null;
     const suffixes = suffixesOf(host);
     if (suffixes.some((suffix) => this.allow.has(suffix))) return null;
+    let result: BlockMatch | null = null;
     for (const suffix of suffixes) {
       const entry = this.entries.get(suffix);
       if (!entry) continue;
       if (entry.exactOnly && suffix !== host) continue;
-      return { domain: entry.domain, severity: entry.severity, rejectMedia: entry.rejectMedia, sources: entry.sources };
+      if (options.manualOnly && !entry.sources.includes("manual")) continue;
+      if (!result) {
+        result = { domain: entry.domain, severity: entry.severity, rejectMedia: entry.rejectMedia, sources: [...entry.sources] };
+        continue;
+      }
+      if (entry.severity === "suspend" && result.severity !== "suspend") {
+        result.severity = "suspend";
+        result.domain = entry.domain;
+      }
+      result.rejectMedia = result.rejectMedia || entry.rejectMedia;
+      for (const source of entry.sources) if (!result.sources.includes(source)) result.sources.push(source);
     }
-    return null;
+    return result;
   }
 
   list(): CompiledBlockEntry[] {

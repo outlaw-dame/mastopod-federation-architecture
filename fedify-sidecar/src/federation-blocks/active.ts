@@ -18,6 +18,8 @@ export type BlockCheckPoint =
 interface ActiveState {
   set: FederationBlockSet;
   isEnforcing: () => boolean;
+  /** Blocks an admin made by hand apply at once (mode enforce), with no report window and no list needed. */
+  isManualEnforcing?: () => boolean;
   onMatch?: (match: BlockMatch, point: BlockCheckPoint, enforced: boolean) => void;
   onPeer?: (domain: string) => void;
 }
@@ -40,6 +42,11 @@ export function isFederationBlockEnforcing(): boolean {
   return state.isEnforcing();
 }
 
+/** Whether a compiled entry is in force now: every entry while enforcing, manual ones as soon as mode is enforce. */
+export function isEnforcedEntry(entry: { sources: string[] }): boolean {
+  return state.isEnforcing() || (entry.sources.includes("manual") && state.isManualEnforcing?.() === true);
+}
+
 /**
  * The block that applies to this host at this point, or null. A match is reported (metric, hit count)
  * whether or not it is enforced; null comes back while not enforcing.
@@ -48,14 +55,21 @@ export function federationBlockFor(hostOrUrl: string | null | undefined, point: 
   if (!hostOrUrl) return null;
   const match = state.set.match(hostOrUrl);
   if (!match) return null;
-  const enforced = state.isEnforcing();
+  const enforcing = state.isEnforcing();
+  // Before list enforcement starts, a manual block still applies by itself.
+  const applied = enforcing
+    ? match
+    : state.isManualEnforcing?.() === true
+      ? state.set.match(hostOrUrl, { manualOnly: true })
+      : null;
+  const enforced = applied !== null && applied.severity === match.severity;
   federationBlockDecisions.inc({ severity: match.severity, point, enforced: enforced ? "true" : "false" });
   try {
     state.onMatch?.(match, point, enforced);
   } catch {
     // Reporting never decides the outcome.
   }
-  return enforced ? match : null;
+  return applied;
 }
 
 /** Nothing is accepted from, sent to or fetched from a suspended server. */

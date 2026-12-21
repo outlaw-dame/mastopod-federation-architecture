@@ -66,3 +66,21 @@ test('reads the snapshot again when the version key moved before the snapshot wa
   now += 31_000;
   assert.equal(await blocks.rejectsMediaFrom('new.social'), true);
 });
+
+test('a parent suspension wins over a child entry, and manual blocks apply before the report window ends', async () => {
+  const layered = JSON.stringify({
+    version: 1,
+    allow: [],
+    entries: [
+      { domain: 'bad.social', severity: 'suspend', rejectMedia: true, exactOnly: false, sources: ['dni'] },
+      { domain: 'sub.bad.social', severity: 'silence', rejectMedia: false, exactOnly: false, sources: ['cariad'] },
+      { domain: 'manual.social', severity: 'suspend', rejectMedia: true, exactOnly: false, sources: ['manual'] }
+    ]
+  });
+  const now = () => Date.parse('2026-12-21T00:00:00Z');
+  const enforced = new MediaFederationBlocks(reader({ mode: 'enforce', version: '1', 'enforce-after': '2026-01-01T00:00:00Z', snapshot: layered }), now);
+  assert.equal(await enforced.rejectsMediaFrom('x.sub.bad.social'), true);
+  const early = new MediaFederationBlocks(reader({ mode: 'enforce', version: '1', snapshot: layered }), now);
+  assert.equal(await early.rejectsMediaFrom('bad.social'), false);
+  assert.equal(await early.rejectsMediaFrom('cdn.manual.social'), true);
+});

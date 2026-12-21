@@ -17,7 +17,7 @@ import {
   type ActivityPubSubjectPolicyConfig,
 } from "../mrf/registry/modules/activitypub-subject-policy.js";
 import { bearerAuthorized } from "../../discovery/routes.js";
-import { activeFederationBlockSet, isFederationBlockEnforcing } from "../../federation-blocks/active.js";
+import { activeFederationBlockSet, isEnforcedEntry } from "../../federation-blocks/active.js";
 
 const MODULE_ID = "activitypub-subject-policy";
 
@@ -25,11 +25,9 @@ const MODULE_ID = "activitypub-subject-policy";
 export async function serverDomainBlocks(store: MRFAdminStore | null): Promise<string[]> {
   const domains = new Set<string>();
   // Block lists (IFTAS and the like) suspend servers too, while they are enforced.
-  if (isFederationBlockEnforcing()) {
-    for (const entry of activeFederationBlockSet().list()) {
-      // Exact-only entries (shared hosting) are left out: this answer is read as covering subdomains.
-      if (entry.severity === "suspend" && !entry.exactOnly) domains.add(entry.domain);
-    }
+  for (const entry of activeFederationBlockSet().list()) {
+    // Exact-only entries (shared hosting) are left out: this answer is read as covering subdomains.
+    if (entry.severity === "suspend" && !entry.exactOnly && isEnforcedEntry(entry)) domains.add(entry.domain);
   }
   if (!store) return [...domains].sort();
   const moduleConfig = await store.getModuleConfig(MODULE_ID);

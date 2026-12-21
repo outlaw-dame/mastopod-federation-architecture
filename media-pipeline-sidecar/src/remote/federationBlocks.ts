@@ -21,6 +21,7 @@ interface SnapshotEntry {
   severity: 'suspend' | 'silence';
   rejectMedia: boolean;
   exactOnly: boolean;
+  sources?: string[];
 }
 
 interface Snapshot {
@@ -92,14 +93,18 @@ export class MediaFederationBlocks {
   /** True when media from this host must not be fetched. */
   async rejectsMediaFrom(hostname: string): Promise<boolean> {
     await this.fresh();
-    if (this.mode !== 'enforce' || this.now() < this.enforceAfter || this.entries.size === 0) return false;
+    if (this.mode !== 'enforce' || this.entries.size === 0) return false;
+    // Before the sidecar's first report window ends, only blocks an admin made by hand apply.
+    const listsEnforced = this.now() >= this.enforceAfter;
     const host = hostname.toLowerCase().replace(/\.$/, '');
     const suffixes = suffixesOf(host);
     if (suffixes.some((suffix) => this.allow.has(suffix))) return false;
+    // Every entry covering the host counts: a child's lighter entry never weakens a parent's suspension.
     for (const suffix of suffixes) {
       const entry = this.entries.get(suffix);
       if (!entry || (entry.exactOnly && suffix !== host)) continue;
-      return entry.severity === 'suspend' || entry.rejectMedia === true;
+      if (!listsEnforced && !entry.sources?.includes('manual')) continue;
+      if (entry.severity === 'suspend' || entry.rejectMedia === true) return true;
     }
     return false;
   }

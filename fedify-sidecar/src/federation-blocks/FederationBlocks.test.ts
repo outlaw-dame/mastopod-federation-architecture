@@ -168,6 +168,19 @@ describe("FederationBlockSet", () => {
     expect(set.match("someone.repl.co")).toBeNull();
   });
 
+  it("never lets a child's lighter entry weaken a parent's suspension", () => {
+    const layered = new FederationBlockSet({
+      version: 1,
+      compiledAt: "",
+      allow: [],
+      entries: [
+        { domain: "bad.social", severity: "suspend", rejectMedia: true, sources: ["dni"], exactOnly: false },
+        { domain: "sub.bad.social", severity: "silence", rejectMedia: false, sources: ["cariad"], exactOnly: false },
+      ],
+    });
+    expect(layered.match("x.sub.bad.social")).toMatchObject({ severity: "suspend", rejectMedia: true, domain: "bad.social" });
+  });
+
   it("lets the allow list win, subdomains included", () => {
     expect(set.match("www.threads.net")).toBeNull();
   });
@@ -271,6 +284,21 @@ describe("FederationBlockService", () => {
     expect(isFederationSuspended("bad.example.social")).toBe(false);
     now += 31 * 60_000;
     expect(isFederationSuspended("bad.example.social")).toBe(true);
+    service.stop();
+  });
+
+  it("applies a manual block at once, with no list data and no report window", async () => {
+    const redis = new FakeRedis();
+    const service = new FederationBlockService({
+      redis: redis as unknown as BlockRedis,
+      config: config({ reportWindowMs: 30 * 60_000, sources: [] }),
+      ownHosts: [],
+      fetchImpl: fetchFrom({}),
+    });
+    await service.start();
+    await service.refresh();
+    await service.blockManually("spammy.social", "suspend", "spam wave");
+    expect(isFederationSuspended("a.spammy.social")).toBe(true);
     service.stop();
   });
 

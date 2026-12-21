@@ -234,6 +234,7 @@ export class FederationBlockService {
     installFederationBlockSet({
       set: this.current,
       isEnforcing: () => this.isEnforcing(),
+      isManualEnforcing: () => this.config.mode === "enforce",
       onMatch: (match, point, enforced) => this.noteHit(match, point, enforced),
       onPeer: (domain) => this.notePeer(domain),
     });
