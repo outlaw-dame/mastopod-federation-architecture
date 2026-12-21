@@ -288,6 +288,13 @@ export const federationBlockDecisions = new Counter({
   registers: [registry],
 });
 
+export const contentTermDecisions = new Counter({
+  name: "fedify_content_term_decisions_total",
+  help: "Posts matched by a content term, by tier, source (ap, at, local) and outcome (rejected or would-reject)",
+  labelNames: ["tier", "protocol", "outcome"] as const,
+  registers: [registry],
+});
+
 export const apRelayHydration = new Counter({
   name: "fedify_ap_relay_hydration_total",
   help: "Relay Announce{object: URL} hydration attempts by outcome (hydrated, skipped, rejected, error) and reason",
@@ -698,6 +705,7 @@ export const metrics = {
   inboundLatency,
   inboundActivityPubActivities,
   federationBlockDecisions,
+  contentTermDecisions,
   apRelayHydration,
   apConversationBackfillPosts,
   apConversationBackfillPasses,

@@ -84,6 +84,8 @@ import { registerServerDomainBlockRoute } from "./admin/moderation/server-domain
 import { FederationBlockService } from "./federation-blocks/FederationBlockService.js";
 import { resolveFederationBlocklistConfig } from "./federation-blocks/config.js";
 import { registerAdminPrivateOnlyGuard, registerFederationBlockAdminRoutes } from "./federation-blocks/admin-routes.js";
+import { ContentTermScreen } from "./content-terms/ContentTermScreen.js";
+import { registerContentTermAdminRoutes } from "./content-terms/admin-routes.js";
 import { federationBlockHosts } from "./federation-blocks/hosts.js";
 import { isExcludedFromDiscovery, isFederationSuspended } from "./federation-blocks/active.js";
 import { inboundSignerHost } from "./federation-blocks/signer-host.js";
@@ -844,6 +846,18 @@ let mrfAdminRedisClient: Redis | null = null;
 let mrfAdminStore: MRFAdminStore | null = null;
 let domainReputationStore: RedisDomainReputationStore | null = null;
 let federationBlockService: FederationBlockService | null = null;
+let contentTermScreen: ContentTermScreen | null = null;
+// One screen per process, shared by inbound screening and our own users' outbound posts.
+function startContentTermScreen(existing?: Redis): ContentTermScreen {
+  let redis = existing;
+  if (!redis) {
+    redis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+    redis.on("error", (err: Error) => logger.error("Content term Redis error", { error: err.message }));
+  }
+  const screen = ContentTermScreen.fromEnv(redis);
+  screen.start();
+  return screen;
+}
 let spamEvaluator: SpamEvaluator | null = null;
 let moderationBridgeRedisClient: Redis | null = null;
 let moderationBridgeStore: ModerationBridgeStore | null = null;
@@ -1844,9 +1858,13 @@ async function main() {
       );
       logger.info("Remote sharedInbox cache initialized");
 
+      // Content terms also screen our own users' posts before they federate (ActivityPub and ATProto).
+      contentTermScreen ??= startContentTermScreen(sharedInboxCacheRedis);
+
       outboxIntentWorker = createOutboxIntentWorker(queue, redpanda, {
         activityPubOutboundDeliveryPolicy,
         sharedInboxCache,
+        contentTerms: contentTermScreen,
         // Local public posts are also published to relays that accepted our
         // Follow, so relays can re-share them. AP_RELAY_PUBLISH=false turns
         // this off without dropping the relay subscription itself.
@@ -1924,10 +1942,15 @@ async function main() {
       domainReputationStore = new RedisDomainReputationStore(domainReputationRedis);
       logger.info("Domain reputation store initialized");
 
+      // Content terms: the operator's words and hashtags that keep a post out (CONTENT_TERMS_ALWAYS_REJECT
+      // always, CONTENT_TERMS report-only until CONTENT_TERMS_MODE=enforce; CONTENT_TERMS_MODE=off).
+      contentTermScreen ??= startContentTermScreen(domainReputationRedis);
+
       spamEvaluator = new SpamEvaluator(
         () => mrfAdminStore,
         contentFingerprintStore,
         domainReputationStore,
+        contentTermScreen,
       );
 
       // Provider inbox event client — forwards non-Flag provider-directed AP
@@ -2812,6 +2835,12 @@ async function main() {
     // Server block-list admin routes (status, report, refresh, held for review, allow list, manual blocks).
     if (config.mrfAdminToken && federationBlockService) {
       registerFederationBlockAdminRoutes(app, { service: federationBlockService, adminToken: config.mrfAdminToken });
+    }
+
+    // Content-term report (what each term caught or would catch). The screen may start later (ATProto
+    // ingestion without the ActivityPub workers), so the route reads it when called.
+    if (config.mrfAdminToken) {
+      registerContentTermAdminRoutes(app, { screen: () => contentTermScreen, adminToken: config.mrfAdminToken });
     }
 
     // Keyword rules admin routes — CRUD over the keyword-filter module's rules list.
@@ -4020,6 +4049,8 @@ async function main() {
             : {}),
         });
         const writeGateway  = new DefaultAtWriteGateway({
+          // Our users' posts from ATProto clients get the same content terms as those from ActivityPub.
+          contentTerms: () => (contentTermScreen ??= startContentTermScreen()),
           normalizer:  new DefaultAtWriteNormalizer(),
           policyGate:  new DefaultAtWritePolicyGate(identityRepo, aliasStore, {
             blockRelations: atBlockRelations,
@@ -4883,7 +4914,10 @@ async function main() {
                       else promMetrics.atThreadBackfillPasses.inc({ outcome: event.outcome });
                     },
                   },
-                  ...(spamEvaluator ? { spamEvaluator } : {}),
+                  // Without the AP inbound worker there is no full spam evaluator; ATProto posts still get the
+                  // operator's content terms through one that runs only those.
+                  spamEvaluator: spamEvaluator ?? new SpamEvaluator(() => null, null, null,
+                    contentTermScreen ??= startContentTermScreen()),
                   relevancePolicy: atIngressRelevance.policy,
                   conversationRecheck,
                   commitObserver: {
@@ -5235,6 +5269,12 @@ async function shutdown(signal: ShutdownReason): Promise<void> {
     if (opensearchIndexer) {
       await opensearchIndexer.stop();
       logger.info("OpenSearch indexer stopped");
+    }
+
+    // After the workers that screen posts have stopped: write the last content-term counts.
+    if (contentTermScreen) {
+      await contentTermScreen.stop();
+      logger.info("Content term counts flushed");
     }
 
     // Disconnect queue
