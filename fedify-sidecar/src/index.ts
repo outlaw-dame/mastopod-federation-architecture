@@ -99,6 +99,8 @@ import {
 } from "./starter-packs/RemoteStarterPackReader.js";
 import { registerRemoteStarterPackRoute } from "./starter-packs/routes.js";
 import { StarterPackAtSync } from "./at-adapter/starterpacks/StarterPackAtSync.js";
+import { ModerationListAtSync } from "./at-adapter/moderationlists/ModerationListAtSync.js";
+import { registerModerationListAtSyncRoute } from "./at-adapter/moderationlists/routes.js";
 import { StarterPackAvatarResolver } from "./at-adapter/starterpacks/StarterPackAvatarResolver.js";
 import { BridgedActorDidResolver } from "./at-adapter/starterpacks/BridgedActorDidResolver.js";
 import { DEFAULT_MAX_TAG_RELAYS, fediBuzzTagRelay, FollowedTags, FollowedTagSnapshot } from "./discovery/FollowedTags.js";
@@ -865,6 +867,7 @@ let moderationBridgeStore: ModerationBridgeStore | null = null;
 let identityRepo: RedisIdentityBindingRepository | null = null;
 /** Starter packs in their ATProto form; built with the ATProto repository services. */
 let starterPackAtSync: StarterPackAtSync | null = null;
+let moderationListAtSync: ModerationListAtSync | null = null;
 // Other people's starter packs, read from their origin: each part is set where its services are built.
 let remotePackCache: RemoteStarterPackReaderCache | null = null;
 let remotePackApFetch: RemoteStarterPackReaderDeps["apFetch"] | null = null;
@@ -2793,6 +2796,19 @@ async function main() {
           error: (message, meta) => logger.error(meta || {}, message),
         },
       });
+      // An owner's moderation lists (named mute / block lists in their Pod) written to their own ATProto repo
+      // (list + list items, purpose modlist), called by the Pod provider. ENABLE_MODERATION_LIST_ATPROTO_SYNC=false
+      // answers every list "skipped".
+      registerModerationListAtSyncRoute(app, {
+        sidecarToken: config.sidecarToken,
+        enabled: process.env["ENABLE_MODERATION_LIST_ATPROTO_SYNC"] !== "false",
+        atprotoEnabled: config.enableXrpcServer,
+        getSync: () => moderationListAtSync,
+        logger: {
+          warn: (message, meta) => logger.warn(meta || {}, message),
+          error: (message, meta) => logger.error(meta || {}, message),
+        },
+      });
       // Other people's starter packs and collections, read from their origin (called by the Memory API).
       registerRemoteStarterPackRoute(app, {
         sidecarToken: config.sidecarToken,
@@ -3868,16 +3884,27 @@ async function main() {
           eventPublisherAdapter,
           repoReadiness,
         );
+        // Starter packs and moderation lists look up remote members' Bridgy Fed accounts the same way (one cache).
+        const listMemberBridgedResolver = new BridgedActorDidResolver({
+          redis: atRedis,
+          resolveHandleToDid: (handle) => observedAtIdentityResolver.resolveHandleToDid(handle),
+          resolveDocument: (did) => observedAtIdentityResolver.resolveDocument(did),
+        });
+        moderationListAtSync = new ModerationListAtSync({
+          redis: atRedis,
+          identityRepo,
+          commitWriter: repoCommitService,
+          podRepo,
+          bridgedResolver: listMemberBridgedResolver,
+          blobLifecycle,
+          logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
+        });
         starterPackAtSync = new StarterPackAtSync({
           redis: atRedis,
           identityRepo,
           commitWriter: repoCommitService,
           podRepo,
-          bridgedResolver: new BridgedActorDidResolver({
-            redis: atRedis,
-            resolveHandleToDid: (handle) => observedAtIdentityResolver.resolveHandleToDid(handle),
-            resolveDocument: (did) => observedAtIdentityResolver.resolveDocument(did),
-          }),
+          bridgedResolver: listMemberBridgedResolver,
           blobLifecycle,
           avatars: new StarterPackAvatarResolver(bridgeRasterImageClient, blobUploadService, {
             warn: (message, meta) => logger.warn(meta || {}, message),
@@ -4167,6 +4194,10 @@ async function main() {
                     const handle = (await observedAtIdentityResolver.resolveDocument(did)).handle;
                     return handle && handle !== "handle.invalid" ? handle : null;
                   },
+                  // Mute lists: Settings mutes entries naming a Bluesky moderation list.
+                  resolveList: (list) => atBlockWriteService.resolveListUri(list),
+                  lists: atListMembership,
+                  listRecords: atRemoteRepoReader,
                 }),
               }
             : {}),
@@ -4179,6 +4210,10 @@ async function main() {
           relations: atBlockRelations,
           identityRepo,
           preferences: atPreferencesService,
+          listMembers: {
+            resolveListUri: (input) => atBlockWriteService.resolveListUri(input),
+            resolve: (listUri) => atListMembership.resolve(listUri),
+          },
           logger: atBlockLogger,
         });
 
