@@ -23,6 +23,8 @@ import { AtIngressRuntime, type AtIngressRuntimeConfig, type AtIngressRuntimeLog
 import { HttpAtIdentityResolver, type HttpAtIdentityResolverOptions } from "./HttpAtIdentityResolver.js";
 import { HttpAtSyncRebuilder, type HttpAtSyncRebuilderOptions } from "./HttpAtSyncRebuilder.js";
 import { AtIngressGapRecovery, type AtGapRecoveryRedis } from "./AtIngressGapRecovery.js";
+import { RedisAtIngressResyncQueue, type AtResyncQueueLimits } from "./AtIngressResyncQueue.js";
+import { AtIngressResyncWorker } from "./AtIngressResyncWorker.js";
 import { AtIngressHttpClient } from "./AtIngressHttpClient.js";
 import type { ConversationRecheck } from "../../federation/conversation-backfill/ConversationRecheck.js";
 import {
@@ -62,6 +64,13 @@ export interface AtExternalFirehoseBootstrapOptions {
    * "local" policy (see buildAtIngressRelevance); absent means accept all.
    */
   relevancePolicy?: AtIngressRelevancePolicy | null;
+  /**
+   * Repo re-syncs run in the background, so one slow PDS can't hold up other
+   * accounts. On unless enabled is false, which runs new ones in place
+   * again and only finishes what is already queued: frames left parked would
+   * otherwise be replayed over newer state one day.
+   */
+  backgroundResync?: { enabled?: boolean; concurrency?: number; limits?: Partial<AtResyncQueueLimits> };
   /** A later look at tagged first posts' replies (ConversationRecheck). */
   conversationRecheck?: ConversationRecheck | null;
   /**
@@ -158,6 +167,14 @@ export function buildAtExternalFirehoseBootstrap(
     relevancePolicy,
     new RedisAtCrossSourceCommitDedupe(options.redis),
   );
+  const resyncQueue = new RedisAtIngressResyncQueue(options.redis, options.backgroundResync?.limits);
+  verifier.setResyncQueue(resyncQueue, { acceptNew: options.backgroundResync?.enabled !== false });
+  const resyncWorker = new AtIngressResyncWorker({
+    queue: resyncQueue,
+    processor: verifier,
+    ...(options.backgroundResync?.concurrency ? { concurrency: options.backgroundResync.concurrency } : {}),
+    ...(options.logger ? { logger: options.logger } : {}),
+  });
   const sweepRedis = options.redis as unknown as Partial<AtGapRecoveryRedis>;
   if (typeof sweepRedis.scan === "function" && typeof sweepRedis.del === "function" && typeof sweepRedis.get === "function") {
     gapRecovery = new AtIngressGapRecovery({
@@ -202,6 +219,7 @@ export function buildAtExternalFirehoseBootstrap(
     config: options.runtimeConfig,
     firehoseConsumer,
     verifier,
+    resyncWorker,
     logger: options.logger,
   });
 

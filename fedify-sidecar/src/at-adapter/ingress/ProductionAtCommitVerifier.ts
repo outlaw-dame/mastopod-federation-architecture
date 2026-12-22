@@ -226,7 +226,10 @@ export class ProductionAtCommitVerifier implements AtCommitVerifier {
   }
 
   private async resolveSigningKey(repoDid: string): Promise<SigningKeyMaterial> {
-    const resolved = await this.identityResolver.resolveIdentity(repoDid);
+    // Only the key matters here: a slow handle lookup would hold this commit,
+    // and with it every frame of its batch.
+    const resolved = await (this.identityResolver.resolveDidDocument?.(repoDid)
+      ?? this.identityResolver.resolveIdentity(repoDid));
     if (!resolved.success || !resolved.didDocument) {
       throw invalid("did_resolution_failed", resolved.reason ?? `Unable to resolve DID document for ${repoDid}`);
     }

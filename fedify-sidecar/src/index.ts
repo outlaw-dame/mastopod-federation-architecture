@@ -4976,6 +4976,11 @@ async function main() {
                     maxAttempts: config.externalPdsMaxAttempts,
                     isBlockedHost: (host) => queue ? queue.isDomainBlocked(host) : Promise.resolve(false),
                   },
+                  // AT_INGRESS_BACKGROUND_RESYNC=false re-syncs inside intake batches again; what is
+                  // already queued is still finished in the background.
+                  backgroundResync: {
+                    enabled: !/^(false|off|0|no)$/i.test(process.env["AT_INGRESS_BACKGROUND_RESYNC"] ?? ""),
+                  },
                   threadBackfill: {
                     // With AT_INGRESS_RELEVANCE=all every post arrives anyway.
                     enabled: process.env["AT_THREAD_BACKFILL"] !== "false"

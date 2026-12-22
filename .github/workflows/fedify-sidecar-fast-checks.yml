@@ -70,6 +70,16 @@ jobs:
           AT_BLOCKS_REDIS_INTEGRATION: "1"
         run: npm exec -- vitest run src/at-adapter/blocks/tests/RedisAtListBlockSubscriptionStore.integration.test.ts
 
+      - name: Verify background ATProto repo re-syncs keep order and lose nothing on real Valkey
+        working-directory: fedify-sidecar
+        env:
+          REDIS_URL: redis://127.0.0.1:6379
+        run: >-
+          npm exec -- vitest run
+          src/at-adapter/tests/AtIngressResync.test.ts
+          src/at-adapter/tests/HttpAtSyncRebuilder.test.ts
+          src/at-adapter/tests/Phase55Acceptance.test.ts
+
       - name: Verify native label query pagination and corrupt index refusal on real Valkey
         working-directory: fedify-sidecar
         env:
