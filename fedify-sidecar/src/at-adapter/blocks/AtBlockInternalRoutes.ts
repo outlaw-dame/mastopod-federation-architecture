@@ -29,6 +29,10 @@
  *        -> 200 { did, preferences, labelers }
  *   POST /api/internal/atproto/preferences/labelers  { canonicalAccountId, labelers: DID[] }
  *        -> 200 { did, labelers, changed }   (other preferences are kept)
+ *   POST /api/internal/atproto/preferences/moderation
+ *        { canonicalAccountId, contentLabelPrefs: contentLabelPref[], adultContentEnabled: boolean }
+ *        -> 200 { did, contentLabelPrefs, adultContentEnabled, changed }
+ *        (replaces the contentLabelPref items and the adultContentPref, other preferences are kept; not announced)
  *   GET  /api/internal/atproto/preferences/saved-feeds?canonicalAccountId=
  *        -> 200 { did, items: [{ id, type, value, pinned }] }   (savedFeedsPrefV2, or Bluesky's defaults)
  *   POST /api/internal/atproto/preferences/saved-feeds
@@ -63,7 +67,10 @@ export interface AtBlockInternalRoutesOptions {
   relations: { relationship(firstDid: string, secondDid: string): Promise<AtBlockRelationship> };
   identityRepo: { getByCanonicalAccountId(id: string): Promise<IdentityBinding | null> };
   /** Preferences of accounts hosted here; the preferences routes are registered only with it. */
-  preferences?: Pick<AtActorPreferencesService, 'getForAccount' | 'setLabelers' | 'getSavedFeeds' | 'updateSavedFeed'>;
+  preferences?: Pick<
+    AtActorPreferencesService,
+    'getForAccount' | 'setLabelers' | 'setModerationPreferences' | 'getSavedFeeds' | 'updateSavedFeed'
+  >;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
 }
 
@@ -201,6 +208,13 @@ export function registerAtBlockInternalRoutes(app: FastifyInstance, options: AtB
     app.post('/api/internal/atproto/preferences/labelers', guarded(async (req, reply) => {
       const body = bodyOf(req);
       const result = await preferences.setLabelers(stringField(body['canonicalAccountId']), body['labelers']);
+      return reply.status(200).send(result);
+    }));
+
+    app.post('/api/internal/atproto/preferences/moderation', guarded(async (req, reply) => {
+      const body = bodyOf(req);
+      const { canonicalAccountId, ...settings } = body;
+      const result = await preferences.setModerationPreferences(stringField(canonicalAccountId), settings);
       return reply.status(200).send(result);
     }));
 
