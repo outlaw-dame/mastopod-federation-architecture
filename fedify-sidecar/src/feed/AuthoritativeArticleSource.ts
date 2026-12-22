@@ -5,7 +5,7 @@ import type { PublicContentDocument } from "../search/models/PublicContentDocume
 import { apContentSafety, atContentSafety, type PublicContentSafety } from "../search/models/PublicContentSafety.js";
 import { hasAtSelfLabel, AT_NO_UNAUTHENTICATED_LABEL } from "../search/projectors/AtSearchProjector.js";
 import { readStandardSiteDocument, readStandardSitePublication } from "../search/projectors/StandardSiteProjection.js";
-import { isPublicSearchIndexable } from "../utils/searchConsent.js";
+import { isPublicHashtagDiscoverable, isPublicSearchIndexable, resolvePublicSearchConsent } from "../utils/searchConsent.js";
 import { indexedNativeAtDocumentUri, isNativeAtRecordUri } from "./NativeFeedReferences.js";
 
 /**
@@ -113,14 +113,15 @@ export class AuthoritativeArticleSource {
     if (!verified.ok || verified.post.authorUri !== authorId || verified.post.visibility !== "public") return { status: "not_allowed" };
     const record = verified.post.object;
     if (!hasType(record["type"], ARTICLE_TYPES)) return { status: "unsupported" };
-    // Actor consent is current too, even when the object explicitly opts in.
+    // The actor is read fresh too: its opt-out tags count even when the object opts in.
     const actorResponse = await this.deps.fetchAp({ url: authorId, bypassCache: true });
     if (!actorResponse.ok || actorResponse.cached || secureOrigin(actorResponse.finalUrl) !== secureOrigin(authorId)) {
       return { status: "unavailable" };
     }
     const actor = object(actorResponse.body);
     if (!actor || actor["id"] !== authorId || !hasType(actor["type"], ACTOR_TYPES) ||
-        !isPublicSearchIndexable(record, { attributedToActor: actor })) return { status: "not_allowed" };
+        !(isPublicSearchIndexable(record, { attributedToActor: actor }) || (candidate.hashtagOnly === true &&
+          isPublicHashtagDiscoverable(record, resolvePublicSearchConsent(record, { attributedToActor: actor }))))) return { status: "not_allowed" };
     const body = record["content"];
     const source = object(record["source"]);
     return { status: "found", protocol: "ap", nativeId: id, authorId, revision: null,

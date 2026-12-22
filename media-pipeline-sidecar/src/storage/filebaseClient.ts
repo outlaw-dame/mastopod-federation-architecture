@@ -1,4 +1,15 @@
-import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import {
+  AbortMultipartUploadCommand,
+  CompleteMultipartUploadCommand,
+  CreateMultipartUploadCommand,
+  DeleteObjectCommand,
+  GetObjectCommand,
+  HeadObjectCommand,
+  ListObjectsV2Command,
+  PutObjectCommand,
+  S3Client,
+  UploadPartCommand
+} from '@aws-sdk/client-s3';
 import { randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { Readable } from 'node:stream';
@@ -17,7 +28,8 @@ import {
 } from './localObjectStore';
 import type { MediaObjectClass, MediaObjectMetadata } from './objectStoreTypes';
 import { isPrivateObjectKey } from './mediaSigning';
-import { stat } from 'node:fs/promises';
+import { open, readFile, stat } from 'node:fs/promises';
+import { logger } from '../logger';
 
 let client: S3Client | null = null;
 let clientSignature = '';
@@ -26,7 +38,7 @@ let privateClientSignature = '';
 
 type StoreTarget =
   | { kind: 'local' }
-  | { kind: 's3'; bucket: string; client: S3Client; isPrivate: boolean };
+  | { kind: 's3'; bucket: string; client: S3Client; isPrivate: boolean; objectTagging: boolean };
 
 const IPFS_PUBLISHING_S3_HOSTS = [/(^|\.)filebase\.com$/i];
 
@@ -78,20 +90,82 @@ function isIpfsPublishingEndpoint(endpoint: string): boolean {
   }
 }
 
+// Since @aws-sdk/client-s3 3.729 a stream body is sent aws-chunked with a
+// trailing checksum. Cloudflare R2 rejects that (SignatureDoesNotMatch), so
+// every upload from a file failed. Checksums are sent only where an operation
+// requires one, as Cloudflare's R2 guidance for the SDK says, and a stream
+// carries its length (see putObjectWithRetry).
+const R2_SAFE_CHECKSUMS = {
+  requestChecksumCalculation: 'WHEN_REQUIRED',
+  responseChecksumValidation: 'WHEN_REQUIRED'
+} as const;
+
+// Headers that decide how a request is signed and framed. Never the
+// Authorization header or anything else that carries a credential.
+const SIGNING_SHAPE_HEADERS = [
+  'content-length',
+  'content-encoding',
+  'transfer-encoding',
+  'x-amz-content-sha256',
+  'x-amz-decoded-content-length',
+  'x-amz-trailer',
+  'x-amz-sdk-checksum-algorithm',
+  'content-md5'
+];
+
+/**
+ * Logs, for a refused upload, the shape of the request as it went on the
+ * wire: which headers were signed and how the body was framed. A provider's
+ * SignatureDoesNotMatch says nothing about which part it disagreed with, so
+ * this is what tells an R2 framing problem from a key or clock problem.
+ */
+function withSigningDiagnostics(client: S3Client, store: string): S3Client {
+  client.middlewareStack.add(
+    (next, context) => async (args) => {
+      try {
+        return await next(args);
+      } catch (error) {
+        if ((context as { commandName?: string }).commandName === 'PutObjectCommand') {
+          const request = (args as { request?: { headers?: Record<string, string>; body?: unknown; protocol?: string } }).request;
+          const headers = request?.headers ?? {};
+          const lower = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
+          const authorization = String(lower['authorization'] ?? '');
+          const signedHeaders = /SignedHeaders=([^,\s]+)/.exec(authorization)?.[1]?.split(';') ?? [];
+          logger.warn({
+            store,
+            status: httpStatusOf(error),
+            code: (error as { Code?: unknown; name?: unknown })?.Code ?? (error as { name?: unknown })?.name,
+            protocol: request?.protocol,
+            bodyType: request?.body === undefined || request?.body === null ? 'none' : (request.body as object).constructor?.name ?? typeof request.body,
+            signedHeaders,
+            shape: Object.fromEntries(SIGNING_SHAPE_HEADERS.filter((h) => lower[h] !== undefined).map((h) => [h, lower[h]]))
+          }, 'object-store-put-refused');
+        }
+        throw error;
+      }
+    },
+    // After signing (finalizeRequest, low priority) and outside the deserializer,
+    // so the request is the signed one and a refusal arrives as an error.
+    { step: 'finalizeRequest', priority: 'low', name: 'mediaSigningDiagnostics', override: true }
+  );
+  return client;
+}
+
 function getPrivateClient(): S3Client {
   const privateS3 = config.privateS3;
   const nextSignature = JSON.stringify(privateS3);
   if (!privateClient || privateClientSignature !== nextSignature) {
     privateClient?.destroy();
-    privateClient = new S3Client({
+    privateClient = withSigningDiagnostics(new S3Client({
       endpoint: privateS3.endpoint,
       region: privateS3.region,
       forcePathStyle: privateS3.forcePathStyle,
       credentials: {
         accessKeyId: privateS3.accessKeyId,
         secretAccessKey: privateS3.secretAccessKey
-      }
-    });
+      },
+      ...R2_SAFE_CHECKSUMS
+    }), 'private');
     privateClientSignature = nextSignature;
   }
   return privateClient;
@@ -104,7 +178,13 @@ function targetForKey(key: string): StoreTarget {
       case 'local':
         return { kind: 'local' };
       case 's3':
-        return { kind: 's3', bucket: config.privateS3.bucket, client: getPrivateClient(), isPrivate: true };
+        return {
+          kind: 's3',
+          bucket: config.privateS3.bucket,
+          client: getPrivateClient(),
+          isPrivate: true,
+          objectTagging: config.privateS3.objectTagging
+        };
       default:
         throw new Error('Private media store is disabled (MEDIA_PRIVATE_STORE=none); private objects are never uploaded');
     }
@@ -114,7 +194,7 @@ function targetForKey(key: string): StoreTarget {
     return { kind: 'local' };
   }
 
-  return { kind: 's3', bucket: config.s3.bucket, client: getClient(), isPrivate: false };
+  return { kind: 's3', bucket: config.s3.bucket, client: getClient(), isPrivate: false, objectTagging: config.s3ObjectTagging };
 }
 
 function shouldSkipExisting(objectClass: FilebaseObjectClass): boolean {
@@ -146,15 +226,16 @@ function getClient(): S3Client {
 
   if (!client || clientSignature !== nextSignature) {
     client?.destroy();
-    client = new S3Client({
+    client = withSigningDiagnostics(new S3Client({
       endpoint: config.s3.endpoint,
       region: config.s3.region,
       forcePathStyle: config.s3.forcePathStyle,
       credentials: {
         accessKeyId: config.s3.accessKeyId,
         secretAccessKey: config.s3.secretAccessKey
-      }
-    });
+      },
+      ...R2_SAFE_CHECKSUMS
+    }), 'public');
     clientSignature = nextSignature;
   }
 
@@ -222,13 +303,11 @@ export async function uploadTransientToFilebase(params: {
     return { key };
   }
 
-  await putObjectWithRetry(key, params.contentType, () => {
-    if (params.filePath) {
-      return createReadStream(params.filePath);
-    }
-
-    return params.body as Buffer;
-  }, 'transient');
+  if (!params.filePath) {
+    await putObjectWithRetry(key, params.contentType, () => params.body as Buffer, 'transient');
+    return { key };
+  }
+  await putFileWithRetry(key, params.contentType, params.filePath, 'transient');
 
   return { key };
 }
@@ -266,8 +345,9 @@ export async function uploadFileToFilebase(params: {
 }): Promise<{ key: string; cid?: string; url: string }> {
   const objectClass = params.objectClass || 'canonical-original';
   const target = targetForKey(params.key);
+  const fileSize = (await stat(params.filePath)).size;
   const exists = shouldSkipExisting(objectClass)
-    && await existingObjectMatches(params.key, (await stat(params.filePath)).size);
+    && await existingObjectMatches(params.key, fileSize);
 
   if (target.kind === 'local') {
     if (!exists) {
@@ -286,12 +366,7 @@ export async function uploadFileToFilebase(params: {
   }
 
   if (!exists) {
-    await putObjectWithRetry(
-      params.key,
-      params.contentType,
-      () => createReadStream(params.filePath),
-      objectClass
-    );
+    await putFileWithRetry(params.key, params.contentType, params.filePath, objectClass, fileSize);
   }
 
   let cid: string | undefined;
@@ -406,6 +481,107 @@ export async function headFilebaseObject(key: string): Promise<FilebaseObjectMet
   }
 }
 
+const MIN_PART_BYTES = 5 * 1024 * 1024;
+const PART_UPLOAD_CONCURRENCY = 4;
+
+/**
+ * Uploads a file the way R2 accepts it. R2 refuses a PutObject whose body is a
+ * file stream with SignatureDoesNotMatch, even with the file's hash signed,
+ * while the same request from memory goes through. So a file up to one part
+ * (MEDIA_UPLOAD_PART_BYTES, default 8 MiB) is read into memory and sent whole;
+ * a larger one goes as a multipart upload of in-memory parts read from the
+ * file, PART_UPLOAD_CONCURRENCY at a time. Memory stays at about four parts
+ * however big the file is. Misskey and Cloudflare's own upload guide do the same.
+ */
+async function putFileWithRetry(
+  key: string,
+  contentType: string,
+  filePath: string,
+  objectClass: FilebaseObjectClass,
+  knownSize?: number
+): Promise<void> {
+  const size = knownSize ?? (await stat(filePath)).size;
+  const partBytes = Math.max(MIN_PART_BYTES, config.mediaUploadPartBytes);
+  if (size <= partBytes) {
+    const bytes = await readFile(filePath);
+    await putObjectWithRetry(key, contentType, () => bytes, objectClass);
+    return;
+  }
+  await multipartUploadFile(key, contentType, filePath, size, partBytes, objectClass);
+}
+
+async function multipartUploadFile(
+  key: string,
+  contentType: string,
+  filePath: string,
+  size: number,
+  partBytes: number,
+  objectClass: FilebaseObjectClass
+): Promise<void> {
+  const policy = buildPutObjectPolicy(key, contentType, objectClass);
+  const target = targetForKey(key);
+  if (target.kind !== 's3') {
+    throw new Error('multipartUploadFile called for a local object');
+  }
+  const retry = { retries: 3, baseDelayMs: 400, maxDelayMs: 4000 };
+  let uploadId: string | undefined;
+  try {
+    const created = await retryAsync(() => target.client.send(new CreateMultipartUploadCommand({
+      Bucket: target.bucket,
+      Key: key,
+      ContentType: contentType,
+      CacheControl: policy.cacheControl,
+      ContentDisposition: policy.contentDisposition,
+      Metadata: policy.metadata,
+      Tagging: target.objectTagging && policy.tagging ? policy.tagging : undefined
+    })), retry);
+    uploadId = created.UploadId;
+    if (!uploadId) throw new Error('CreateMultipartUpload returned no UploadId');
+
+    const count = Math.ceil(size / partBytes);
+    const parts: Array<{ ETag?: string; PartNumber: number }> = new Array(count);
+    const handle = await open(filePath, 'r');
+    try {
+      let next = 0;
+      const uploadParts = async () => {
+        while (next < count) {
+          const index = next++;
+          const start = index * partBytes;
+          const length = Math.min(partBytes, size - start);
+          const bytes = Buffer.alloc(length);
+          const { bytesRead } = await handle.read(bytes, 0, length, start);
+          if (bytesRead !== length) throw new Error(`Short read of part ${index + 1} of ${key}`);
+          const result = await retryAsync(() => target.client.send(new UploadPartCommand({
+            Bucket: target.bucket,
+            Key: key,
+            UploadId: uploadId,
+            PartNumber: index + 1,
+            Body: bytes,
+            ContentLength: length
+          })), retry);
+          parts[index] = { ETag: result.ETag, PartNumber: index + 1 };
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(PART_UPLOAD_CONCURRENCY, count) }, uploadParts));
+    } finally {
+      await handle.close();
+    }
+
+    await retryAsync(() => target.client.send(new CompleteMultipartUploadCommand({
+      Bucket: target.bucket,
+      Key: key,
+      UploadId: uploadId,
+      MultipartUpload: { Parts: parts }
+    })), retry);
+  } catch (error) {
+    if (uploadId) {
+      // Unfinished parts otherwise sit in the bucket (R2 drops them after 7 days).
+      await target.client.send(new AbortMultipartUploadCommand({ Bucket: target.bucket, Key: key, UploadId: uploadId })).catch(() => undefined);
+    }
+    throw describeS3Error(error, 'MultipartUpload', key);
+  }
+}
+
 async function putObjectWithRetry(
   key: string,
   contentType: string,
@@ -422,7 +598,7 @@ async function putObjectWithRetry(
   let conditional = config.s3ConditionalWrites && objectClass !== 'transient';
   await retryAsync(async () => {
     try {
-      await target.client.send(new PutObjectCommand({
+      const command = new PutObjectCommand({
         Bucket: target.bucket,
         Key: key,
         Body: bodyFactory(),
@@ -430,9 +606,11 @@ async function putObjectWithRetry(
         CacheControl: policy.cacheControl,
         ContentDisposition: policy.contentDisposition,
         Metadata: policy.metadata,
-        Tagging: policy.tagging,
+        // R2 refuses x-amz-tagging with 501, which would fail every upload.
+        Tagging: target.objectTagging && policy.tagging ? policy.tagging : undefined,
         IfNoneMatch: conditional ? '*' : undefined
-      }));
+      });
+      await target.client.send(command);
     } catch (error) {
       const status = httpStatusOf(error);
       if (conditional && (status === 412 || status === 409)) {
@@ -442,7 +620,7 @@ async function putObjectWithRetry(
         // Provider does not implement conditional writes: fall back once.
         conditional = false;
       }
-      throw error;
+      throw describeS3Error(error, 'PutObject', key);
     }
   }, {
     retries: 3,
@@ -551,6 +729,22 @@ function bodyToReadable(body: unknown): Readable {
   }
 
   throw new Error('Unsupported S3 body type');
+}
+
+/**
+ * The SDK reports a refused streaming upload only as "An error was encountered
+ * in a non-retryable streaming request", hiding what the store said. Add the
+ * operation, key, status and error code so the worker log shows the cause.
+ */
+function describeS3Error(error: unknown, operation: string, key: string): unknown {
+  if (!(error instanceof Error)) return error;
+  const status = httpStatusOf(error);
+  const code = (error as { Code?: unknown; name?: unknown }).Code ?? error.name;
+  const detail = `${operation} ${key}: ${String(code || 'Error')}${status ? ` ${status}` : ''}`;
+  if (!error.message.includes(detail)) {
+    error.message = `${error.message} (${detail})`;
+  }
+  return error;
 }
 
 function httpStatusOf(error: unknown): number | undefined {

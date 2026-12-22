@@ -11,6 +11,16 @@ export type AtRepoCollection =
   | 'app.bsky.feed.repost'
   | 'org.activitypods.emojiReaction';
 
+/**
+ * A starter pack's ATProto form (at-adapter/starterpacks), and a moderation list's (at-adapter/moderationlists, list
+ * and items only): written straight to the repo by the list sync, never through the projection worker or the alias
+ * store, so kept apart from AtRepoCollection.
+ */
+export type AtStarterPackCollection =
+  | 'app.bsky.graph.list'
+  | 'app.bsky.graph.listitem'
+  | 'app.bsky.graph.starterpack';
+
 export interface AtRepoBridgeMetadata {
   canonicalIntentId: string;
   sourceProtocol: 'activitypub' | 'atproto';
@@ -33,7 +43,7 @@ export interface AtRepoOpV1 {
   canonicalAccountId: string;
   opId: string;
   opType: 'create' | 'update' | 'delete';
-  collection: AtRepoCollection;
+  collection: AtRepoCollection | AtStarterPackCollection;
   rkey: string;
   canonicalRefId: string;
   record: unknown | null;
@@ -69,7 +79,9 @@ export interface AtCommitV1 {
 export interface AtEgressV1 {
   did: string;
   canonicalAccountId: string;
-  kind: 'profile' | 'post' | 'article' | 'follow' | 'block' | 'listblock' | 'like' | 'repost' | 'emojiReaction';
+  kind:
+    | 'profile' | 'post' | 'article' | 'follow' | 'block' | 'listblock' | 'like' | 'repost' | 'emojiReaction'
+    | 'list' | 'listitem' | 'starterpack';
   canonicalRefId: string;
   atUri?: string;
   cid?: string;

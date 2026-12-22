@@ -25,6 +25,7 @@ import {
   getSearchableBy,
   hasPublicSearchOptOut,
   isPublicSearchIndexable,
+  isPublicHashtagDiscoverable,
   normalizePublicSearchConsent,
   resolvePublicSearchConsent,
 } from '../../utils/searchConsent.js';
@@ -114,7 +115,9 @@ export class ApSearchProjector {
       resolvePublicSearchConsent(object, { attributedToActor: authorDocument as any });
 
     // The object's own public addressing and explicit consent are required.
-    // Provider exclusions and account opt-outs are independent vetoes.
+    // Provider exclusions and opt-out tags are independent vetoes; an account's
+    // indexable: false yields to the post's own searchableBy (FEP-268d).
+    const postDecides = searchConsent.source === 'object_searchableBy';
     const objectSearchableBy = getSearchableBy(object);
     const metadataRestrictsObject = searchConsent.objectSearchableBy.length > 0 &&
       !searchConsent.objectSearchableBy.includes(AS_PUBLIC);
@@ -122,14 +125,29 @@ export class ApSearchProjector {
     const shouldIndex = event.meta?.isPublicIndexable !== false &&
       (!event.meta?.visibility || event.meta.visibility === 'public') &&
       !metadataRestrictsObject && !directObjectRestriction &&
-      !hasPublicSearchOptOut(authorDocument) &&
+      !hasPublicSearchOptOut(authorDocument, { ignoreIndexable: postDecides }) &&
       isPublicSearchIndexable(object, { consent: searchConsent });
 
-    if (!shouldIndex) {
+    // As on Mastodon, an author who is out of search can still be found by the
+    // hashtags they put on a fully public post, and by nothing else in it.
+    const tags = this.extractTags(object.tag, object.content);
+    const hashtagOnly = !shouldIndex && tags !== undefined &&
+      (!event.meta?.visibility || event.meta.visibility === 'public') &&
+      !metadataRestrictsObject && !directObjectRestriction &&
+      !hasPublicSearchOptOut(authorDocument, { ignoreIndexable: true }) &&
+      isPublicHashtagDiscoverable(object, searchConsent);
+
+    if (!shouldIndex && !hashtagOnly) {
       // An authenticated author's edit may withdraw search consent or public
       // visibility. An ignored edit would leave the previous text searchable.
       // Creates and relay copies remain no-ops when they lack consent.
-      if (activity.type === 'Update' &&
+      // Not knowing the author's choice (their profile could not be read) is
+      // not a withdrawal: the post stays as it was indexed. Our own Pods
+      // always state it, so for a local post silence means the read failed.
+      const consentUnknown = (searchConsent.unresolved === true || (event.origin === 'local' && !searchConsent.explicitlySet)) &&
+        isPublicSearchIndexable(object, { consent: { ...searchConsent, isPublic: true, explicitlySet: true } }) &&
+        !metadataRestrictsObject && !directObjectRestriction;
+      if (activity.type === 'Update' && !consentUnknown &&
           (event.actorUri === undefined || event.actorUri === actorUri)) {
         const withdrawal: SearchPublicDeleteV1 = {
           stableDocId: SearchDocIdStrategy.forRemoteAp(objectUri),
@@ -200,9 +218,14 @@ export class ApSearchProjector {
         sourceSafety: apContentSafety(object),
         createdAt: object.published || activity.published || new Date().toISOString(),
         langs: object.contentMap ? Object.keys(object.contentMap) : undefined,
-        tags: this.extractTags(object.tag, object.content)
+        tags
       },
       relations,
+      searchableByPost: postDecides && shouldIndex,
+      hashtagOnly,
+      ...(hashtagOnly && activity.type === 'Update' && (event.actorUri === undefined || event.actorUri === actorUri)
+        ? { searchWithdrawn: true }
+        : {}),
       ...(originCounts ? { engagement: originCounts } : {}),
       media: {
         hasMedia: mediaCount > 0,
@@ -221,6 +244,21 @@ export class ApSearchProjector {
   async onApTombstoneEvent(event: any): Promise<void> {
     const objectUri = event.objectId;
     if (!objectUri) return;
+
+    if (event.reason === 'made_private') {
+      // Hard, and bound to the author: a soft delete would keep the post out
+      // of search for good, even after its author makes it public again.
+      if (typeof event.actorUri !== 'string') return;
+      const withdrawal: SearchPublicDeleteV1 = {
+        stableDocId: SearchDocIdStrategy.forRemoteAp(objectUri),
+        reason: 'visibility_narrowed',
+        deleteMode: 'hard',
+        deletedAt: new Date().toISOString(),
+        apOwner: { objectUri, actorUri: event.actorUri },
+      };
+      await this.eventPublisher.publish('search.public.delete.v1', withdrawal as any);
+      return;
+    }
 
     const isLocal = event.origin === 'local';
     
@@ -287,6 +325,10 @@ export class ApSearchProjector {
           did: identity.atDid,
           // A mutable display handle is not an authority for bulk removal.
         },
+        // Turning account search off leaves posts marked searchable on their
+        // own, and hashtagged posts to be found by hashtag; an opt-out tag or noindex on the profile removes everything.
+        keepSearchableByPost: !hasPublicSearchOptOut(actor, { ignoreIndexable: true }),
+        keepHashtagged: !hasPublicSearchOptOut(actor, { ignoreIndexable: true }),
         reason: 'search_consent_revoked',
         deleteMode: 'hard',
         deletedAt: new Date().toISOString(),

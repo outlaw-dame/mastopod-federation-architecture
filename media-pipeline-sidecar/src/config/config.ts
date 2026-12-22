@@ -43,6 +43,8 @@ function parseBooleanOrAuto(value: string | undefined, auto: boolean): boolean {
   return parseBoolean(value, auto);
 }
 
+const R2_HOST = /(^|\.)r2\.cloudflarestorage\.com$/i;
+
 function endpointHostMatches(endpoint: string, pattern: RegExp): boolean {
   try {
     return pattern.test(new URL(endpoint).hostname);
@@ -113,6 +115,9 @@ function loadConfigFromEnv() {
     maxDownloadBytes: parsePositiveInt(process.env.MAX_DOWNLOAD_BYTES, 52428800),
     requestTimeoutMs: parsePositiveInt(process.env.REQUEST_TIMEOUT_MS, 20000),
     blobMaxBytes: parsePositiveInt(process.env.MEDIA_BLOB_MAX_BYTES, 100 * 1024 * 1024),
+    // Files up to this size are uploaded whole from memory, larger ones as multipart uploads of
+    // parts this size (at least 5 MiB): R2 refuses PutObject sent as a file stream.
+    mediaUploadPartBytes: parsePositiveInt(process.env.MEDIA_UPLOAD_PART_BYTES, 8 * 1024 * 1024),
     /**
      * Remote (fediverse and other PDS) media cached through the pipeline is
      * dropped after this many days without a view, then fetched again on the
@@ -129,6 +134,11 @@ function loadConfigFromEnv() {
     remoteMediaProxyBaseUrl: process.env.MEDIA_PROXY_PUBLIC_BASE_URL || '',
     /** How long a first view waits for the pipeline to fetch and process a remote file. */
     remoteMediaWaitMs: parsePositiveInt(process.env.REMOTE_MEDIA_WAIT_MS, 8000),
+    // A viewed copy older than this is fetched again in the background, so an
+    // image replaced at the same address (an avatar, a banner) is picked up.
+    remoteMediaRevalidateHours: parsePositiveInt(process.env.REMOTE_MEDIA_REVALIDATE_HOURS, 168),
+    // A refresh asked for (a profile update, a new follow) skips copies fetched this recently.
+    remoteMediaRefreshMinAgeSeconds: parsePositiveInt(process.env.REMOTE_MEDIA_REFRESH_MIN_AGE_SECONDS, 600),
     ingressMaxBodyBytes: parsePositiveInt(process.env.INGRESS_MAX_BODY_BYTES, 16384),
     streamMaxLen: parsePositiveInt(process.env.STREAM_MAX_LEN, 10000),
     dlqMaxLen: parsePositiveInt(process.env.DLQ_MAX_LEN, 50000),
@@ -159,7 +169,11 @@ function loadConfigFromEnv() {
     maxSignalPayloadBytes: parsePositiveInt(process.env.MAX_SIGNAL_PAYLOAD_BYTES, 8192),
     dlqPayloadPreviewBytes: parsePositiveInt(process.env.DLQ_PAYLOAD_PREVIEW_BYTES, 1024),
     opensearchBulkIndexBatchSize: parsePositiveInt(process.env.OPENSEARCH_BULK_INDEX_BATCH_SIZE, 25),
-    opensearchUrl: process.env.OPENSEARCH_URL || 'http://localhost:9200',
+    // Media search is a rebuildable projection. Local runs index into a local
+    // OpenSearch by default; a production deploy indexes only when it is pointed
+    // at one, so an unset URL means media search is off, not "try localhost".
+    opensearchUrl: (process.env.OPENSEARCH_URL?.trim()
+      || (process.env.NODE_ENV === 'production' ? '' : 'http://localhost:9200')).replace(/\/+$/, ''),
     /** How often assets that could not be indexed (search down) are indexed again. */
     mediaIndexRetryIntervalMs: parsePositiveInt(process.env.MEDIA_INDEX_RETRY_INTERVAL_MS, 30_000),
     mediaDataDir,
@@ -283,6 +297,15 @@ function loadConfigFromEnv() {
       process.env.S3_CONDITIONAL_WRITES,
       endpointHostMatches(process.env.S3_ENDPOINT || 'https://s3.filebase.com', /(^|\.)(amazonaws\.com|r2\.cloudflarestorage\.com)$/i)
     ),
+    /**
+     * Send object tags (x-amz-tagging) on uploads. auto (default): off for
+     * Cloudflare R2, which answers 501 NotImplemented to the header and so
+     * refuses every upload; on elsewhere. Metadata carries the same labels.
+     */
+    s3ObjectTagging: parseBooleanOrAuto(
+      process.env.S3_OBJECT_TAGGING,
+      !endpointHostMatches(process.env.S3_ENDPOINT || 'https://s3.filebase.com', R2_HOST)
+    ),
     /** Skip re-uploading content-addressed objects that already exist (HEAD before PUT). */
     mediaSkipExistingObjects: parseBoolean(process.env.MEDIA_SKIP_EXISTING_OBJECTS, true),
     privateS3: {
@@ -291,7 +314,11 @@ function loadConfigFromEnv() {
       bucket: process.env.MEDIA_PRIVATE_S3_BUCKET || '',
       accessKeyId: process.env.MEDIA_PRIVATE_S3_ACCESS_KEY_ID || process.env.S3_ACCESS_KEY_ID || '',
       secretAccessKey: process.env.MEDIA_PRIVATE_S3_SECRET_ACCESS_KEY || process.env.S3_SECRET_ACCESS_KEY || '',
-      forcePathStyle: parseBoolean(process.env.MEDIA_PRIVATE_S3_FORCE_PATH_STYLE ?? process.env.S3_FORCE_PATH_STYLE, true)
+      forcePathStyle: parseBoolean(process.env.MEDIA_PRIVATE_S3_FORCE_PATH_STYLE ?? process.env.S3_FORCE_PATH_STYLE, true),
+      objectTagging: parseBooleanOrAuto(
+        process.env.MEDIA_PRIVATE_S3_OBJECT_TAGGING ?? process.env.S3_OBJECT_TAGGING,
+        !endpointHostMatches(process.env.MEDIA_PRIVATE_S3_ENDPOINT || process.env.S3_ENDPOINT || 'https://s3.filebase.com', R2_HOST)
+      )
     },
     ipfsGatewayBase: process.env.IPFS_GATEWAY_BASE || process.env.FILEBASE_GATEWAY_BASE || 'https://ipfs.filebase.io/ipfs',
     filebaseGatewayBase: process.env.FILEBASE_GATEWAY_BASE || 'https://ipfs.filebase.io/ipfs',

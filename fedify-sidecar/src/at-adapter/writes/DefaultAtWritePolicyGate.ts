@@ -14,7 +14,9 @@
  *      post_create is used for both createRecord and putRecord on posts/articles —
  *      reject putRecord on posts/articles if canonical post editing is not enabled.
  *   5. Deletes: alias must exist and be owned by this canonical account.
- *      Deleting a record that was never projected here returns WriteNotAllowed.
+ *      Deleting a record that was never projected here returns WriteNotAllowed,
+ *      except a like or repost record that the caller's own repository holds
+ *      (config.recordExists).
  *
  *   6. Blocks (app.bsky.graph.block): the subject must be a DID other than the
  *      caller's own. Replies, quote posts, mentions, likes, reposts,
@@ -65,6 +67,13 @@ export interface DefaultAtWritePolicyGateConfig {
   /** Read on every write; defaults to AT_BLOCK_ENFORCEMENT !== 'false'. */
   blockEnforcementEnabled?: () => boolean;
   logger?: AtBlockLogger;
+  /**
+   * Whether the caller's own repository holds a record (AtRepoCommitService
+   * #recordExists). Lets a like or repost record with no alias here (one
+   * written before remote targets were projected, or imported) be deleted.
+   * Without it such a delete is refused, as before.
+   */
+  recordExists?: (did: string, collection: string, rkey: string) => Promise<boolean>;
 }
 
 // ---------------------------------------------------------------------------
@@ -76,6 +85,7 @@ export class DefaultAtWritePolicyGate implements AtWritePolicyGate {
   private readonly blockRelations?: DefaultAtWritePolicyGateConfig['blockRelations'];
   private readonly blockEnforcementEnabled: () => boolean;
   private readonly logger?: AtBlockLogger;
+  private readonly recordExists?: DefaultAtWritePolicyGateConfig['recordExists'];
 
   constructor(
     private readonly identityRepo: IdentityBindingRepository,
@@ -86,6 +96,7 @@ export class DefaultAtWritePolicyGate implements AtWritePolicyGate {
     this.blockRelations = config.blockRelations;
     this.blockEnforcementEnabled = config.blockEnforcementEnabled ?? (() => isAtBlockEnforcementEnabled());
     this.logger = config.logger;
+    this.recordExists = config.recordExists;
   }
 
   async evaluate(
@@ -204,6 +215,9 @@ export class DefaultAtWritePolicyGate implements AtWritePolicyGate {
       );
 
       if (!alias) {
+        if (await this.ownLikeOrRepostExists(mutation.mutationType, repoDid, collection, rkey)) {
+          return ACCEPT;
+        }
         return reject(
           'WriteNotAllowed',
           `Record at://${repoDid}/${collection}/${rkey} was not projected here or already deleted`
@@ -222,6 +236,37 @@ export class DefaultAtWritePolicyGate implements AtWritePolicyGate {
     // All other create/social mutations — refused across a block, else passed
     // ------------------------------------------------------------------
     return (await this.checkBlockedInteraction(mutation, binding.atprotoDid)) ?? ACCEPT;
+  }
+
+  /**
+   * A like/repost delete with no alias is allowed when the record is in the
+   * caller's own repository (repoDid is the caller's DID, checked above).
+   * A failed check refuses the delete, as the missing alias always did.
+   */
+  private async ownLikeOrRepostExists(
+    mutationType: CanonicalMutationEnvelope['mutationType'],
+    repoDid: string,
+    collection: string,
+    rkey: string,
+  ): Promise<boolean> {
+    if (!this.recordExists) return false;
+    const expected = mutationType === 'like_delete'
+      ? 'app.bsky.feed.like'
+      : mutationType === 'repost_delete'
+        ? 'app.bsky.feed.repost'
+        : null;
+    if (!expected || collection !== expected) return false;
+    try {
+      return await this.recordExists(repoDid, collection, rkey);
+    } catch (error) {
+      this.logger?.warn('[at-writes] record existence check failed, refusing the delete', {
+        repoDid,
+        collection,
+        rkey,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return false;
+    }
   }
 
   /**

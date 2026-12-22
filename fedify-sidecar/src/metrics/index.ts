@@ -281,10 +281,31 @@ export const inboundActivityPubActivities = new Counter({
   registers: [registry],
 });
 
+export const federationBlockDecisions = new Counter({
+  name: "fedify_federation_block_decisions_total",
+  help: "Server block-list matches by severity, the edge that checked (ingress, domain-check, public-stream, discovery, media) and whether it was enforced",
+  labelNames: ["severity", "point", "enforced"] as const,
+  registers: [registry],
+});
+
+export const contentTermDecisions = new Counter({
+  name: "fedify_content_term_decisions_total",
+  help: "Posts matched by a content term, by tier, source (ap, at, local) and outcome (rejected or would-reject)",
+  labelNames: ["tier", "protocol", "outcome"] as const,
+  registers: [registry],
+});
+
 export const apRelayHydration = new Counter({
   name: "fedify_ap_relay_hydration_total",
   help: "Relay Announce{object: URL} hydration attempts by outcome (hydrated, skipped, rejected, error) and reason",
   labelNames: ["outcome", "reason"] as const,
+  registers: [registry],
+});
+
+export const memoryApWebhookDeliveries = new Counter({
+  name: "fedify_memory_ap_webhook_deliveries_total",
+  help: "Relay and sidecar-actor posts sent to Memory's AP webhook, by outcome (delivered, refused, failed)",
+  labelNames: ["outcome"] as const,
   registers: [registry],
 });
 
@@ -434,6 +455,13 @@ export const atIngressRelevanceDecisions = new Counter({
   name: "fedify_at_ingress_relevance_decisions_total",
   help: "External ATProto relay frames by relevance decision, before any CAR, signature or DID work",
   labelNames: ["relevant", "scope", "reason"] as const,
+  registers: [registry],
+});
+
+export const atIngressFollowedTagPosts = new Counter({
+  name: "fedify_at_ingress_followed_tag_posts_total",
+  help: "New ATProto posts from repos nobody here follows, looked at for followed hashtags: checked (raw scan), candidate (scan matched, sent to verification), kept (verified and tagged)",
+  labelNames: ["stage"] as const,
   registers: [registry],
 });
 
@@ -683,7 +711,10 @@ export const metrics = {
   inboundSignatureFailures,
   inboundLatency,
   inboundActivityPubActivities,
+  federationBlockDecisions,
+  contentTermDecisions,
   apRelayHydration,
+  memoryApWebhookDeliveries,
   apConversationBackfillPosts,
   apConversationBackfillPasses,
   apConversationBackfillRoutes,

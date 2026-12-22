@@ -132,16 +132,35 @@ export class RemoteMediaCache {
       if (remover && (await this.store.sCard(this.key('sources', sha256))) === 0) await remover(sha256);
       return;
     }
+    const previous = await this.lookup(sourceUrl);
     const entry: RemoteCacheEntry = { sourceUrl: normalizeRemoteUrl(sourceUrl), sha256, mimeType, cachedAt: new Date(this.now()).toISOString() };
     await this.store.set(this.key('src', id), JSON.stringify(entry));
     await this.store.sAdd(this.key('sources', sha256), id);
     await this.store.zAdd(this.key('viewed'), [{ score: this.now(), value: id }]);
     await this.store.del(this.key('fetching', id));
+    // A re-fetch found new bytes at the same address (an avatar replaced in
+    // place): the old copy is released, and removed once nothing else holds it.
+    if (previous && previous.sha256 !== sha256) {
+      await this.store.sRem(this.key('sources', previous.sha256), id);
+      if (remover && (await this.store.sCard(this.key('sources', previous.sha256))) === 0) await remover(previous.sha256);
+    }
+  }
+
+  /** How long ago a cached copy was fetched, in ms (Infinity when the date is unreadable). */
+  ageMs(entry: RemoteCacheEntry): number {
+    const fetchedAt = Date.parse(entry.cachedAt);
+    return Number.isFinite(fetchedAt) ? Math.max(0, this.now() - fetchedAt) : Number.POSITIVE_INFINITY;
   }
 
   /** A view: restarts the retention clock. */
   async touch(sourceUrl: string): Promise<void> {
     await this.store.zAdd(this.key('viewed'), [{ score: this.now(), value: remoteSourceId(sourceUrl) }]);
+  }
+
+  /** True at most once per source per `ttlSeconds`: one background re-check of a cached copy. */
+  async claimRevalidation(sourceUrl: string, ttlSeconds = 3600): Promise<boolean> {
+    const result = await this.store.set(this.key('revalidate', remoteSourceId(sourceUrl)), '1', { NX: true, EX: ttlSeconds });
+    return result === 'OK';
   }
 
   /** True for the first caller only, so one view starts one fetch. */

@@ -212,12 +212,17 @@ export class ProtocolBridgeRuntime {
 
     const parsed = unwrapApSourceEvent(event);
     if (!parsed) {
+      this.logger.info("AP to ATProto projection outcome", { outcome: "not-an-activity" });
       return;
     }
     if (
       parsed.bridge?.provenance.originProtocol === "atproto" &&
       parsed.bridge.provenance.projectionMode === "mirrored"
     ) {
+      this.logger.info("AP to ATProto projection outcome", {
+        outcome: "skipped-mirrored-from-atproto",
+        activityId: typeof parsed.activity["id"] === "string" ? parsed.activity["id"] : undefined,
+      });
       return;
     }
 
@@ -242,7 +247,10 @@ export class ProtocolBridgeRuntime {
       throw new Error("Protocol bridge in-flight intent capacity reached");
     }
     const work = (async () => {
-      if (await this.outboxIntentDeduper.has(intentId)) return;
+      if (await this.outboxIntentDeduper.has(intentId)) {
+        this.logger.info("AP to ATProto projection outcome", { outcome: "duplicate-intent", outboxIntentId: intentId });
+        return;
+      }
       await worker.process(parsed.activity, this.options.translationContext);
       await this.outboxIntentDeduper.claim(intentId);
     })().finally(() => this.inFlightApIntents.delete(intentId));
@@ -295,9 +303,11 @@ export class ProtocolBridgeRuntime {
     // standard.site records taken from repos nobody here follows, and posts
     // read from their authors' PDSes to complete a conversation, are for
     // search and thread views only; bridging them would deliver strangers'
-    // posts to followers who never asked for them.
+    // posts to followers who never asked for them. Posts taken in only for a
+    // followed hashtag reach people through the tag, not through bridging. Starter pack records from such repos are
+    // for the pack index only.
     const admission = event && typeof event === "object" ? (event as Record<string, unknown>)["admission"] : undefined;
-    if (admission === "standard_site" || admission === "thread_backfill") {
+    if (admission === "standard_site" || admission === "thread_backfill" || admission === "followed_tag" || admission === "starter_pack") {
       return;
     }
 

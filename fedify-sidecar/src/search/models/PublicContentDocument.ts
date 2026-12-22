@@ -85,6 +85,15 @@ export interface PublicContentDocument {
    */
   bridge?: PublicContentBridge;
 
+  /** Searchable by the post's own searchableBy: stays when its author turns account search off. */
+  searchableByPost?: boolean;
+
+  /**
+   * Its author is out of search, so only a lookup by hashtag may return it.
+   * Every other query must leave it out (search/queries/HashtagOnlyPosts.ts).
+   */
+  hashtagOnly?: boolean;
+
   isDeleted: boolean;
   indexedAt: string;
 }

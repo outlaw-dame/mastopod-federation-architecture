@@ -21,6 +21,14 @@ import type {
   ProjectionCommandMetadata,
 } from "../../ports/ProtocolBridgePorts.js";
 import { canonicalFacetsToAtFacets, type AtFacet } from "../../text/CanonicalTextToAtFacets.js";
+import {
+  ACTIVITYPODS_CONTENT_WARNING_FIELD,
+  boundAtContentWarningField,
+  atSelfLabelsField,
+  chooseAtSelfLabels,
+  contentSafetyTranslationEnabled,
+  prependAtContentWarning,
+} from "../../canonical/CanonicalContentSafety.js";
 
 type CanonicalPostIntent =
   | CanonicalPostCreateIntent
@@ -472,4 +480,46 @@ function sameReplyTarget(a: ReplyTargetRef, b: ReplyTargetRef): boolean {
   const aId = a.activityPubObjectId ?? a.canonicalObjectId;
   const bId = b.activityPubObjectId ?? b.canonicalObjectId;
   return aId === bId;
+}
+
+// ---------------------------------------------------------------------------
+// Content safety (author-stated): self-labels and a note's content warning
+// ---------------------------------------------------------------------------
+
+/**
+ * Writes the post's own safety statement into an app.bsky.feed.post record: self-labels
+ * (see chooseAtSelfLabels for which), and on a note a content warning in front of the text
+ * in the fixed form "CW: <warning>" + blank line, facets moved to stay on the same words,
+ * the whole within 300 graphemes. ATProto has no warning field, so the text is the only
+ * place every Bluesky client shows it; the warning is also kept in our own record field so
+ * our translator lifts it back exactly. Articles keep their teaser text as it is.
+ */
+export function applyAtContentSafety(
+  record: Record<string, unknown>,
+  intent: CanonicalPostWriteIntent,
+  hasMedia: boolean,
+  warnings: CanonicalPostWriteIntent["warnings"],
+): void {
+  if (!contentSafetyTranslationEnabled()) return;
+  const safety = intent.content.contentSafety;
+  if (!safety) return;
+  if (intent.content.kind === "note" && safety.contentWarning && typeof record["text"] === "string") {
+    const facets = Array.isArray(record["facets"]) ? (record["facets"] as AtFacet[]) : [];
+    const result = prependAtContentWarning(record["text"], facets, safety.contentWarning);
+    record["text"] = result.text;
+    if (result.facets.length > 0) record["facets"] = result.facets;
+    else delete record["facets"];
+    // Bounded by UTF-16 length and bytes, as the inbound record schema reads it.
+    const fieldWarning = boundAtContentWarningField(safety.contentWarning);
+    if (fieldWarning) record[ACTIVITYPODS_CONTENT_WARNING_FIELD] = fieldWarning;
+    if (result.truncated) {
+      warnings.push({
+        code: "AT_TEXT_TRUNCATED_FOR_CONTENT_WARNING",
+        message: "The content warning and post text exceeded 300 graphemes; the post text was shortened.",
+        lossiness: "minor",
+      });
+    }
+  }
+  const labels = atSelfLabelsField(chooseAtSelfLabels(safety, hasMedia));
+  if (labels) record["labels"] = labels;
 }

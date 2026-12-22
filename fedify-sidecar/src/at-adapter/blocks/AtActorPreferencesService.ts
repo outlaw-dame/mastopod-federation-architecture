@@ -14,14 +14,26 @@
  *
  * ActivityPods keeps its Settings in step: a put from an ATProto app is
  * announced (preferences.updated) so the Pod can sync labelers into its trust
- * sources, and the Pod sets the labelers chosen in Settings (setLabelers),
- * which is not announced back.
+ * sources, and the Pod sets the labelers chosen in Settings (setLabelers)
+ * and the label preferences (setModerationPreferences), neither announced back.
+ *
+ * Adult content is turned on only on the Pod's own website: the Pod's last
+ * pushed adultContentEnabled is kept beside the preferences, and a put from an
+ * app that turns adult content on while the Pod has it off is stored as off.
+ * Turning it off from an app is kept and announced.
  */
 
 import type { IdentityBinding } from '../../core-domain/identity/IdentityBinding.js';
 import { sanitizeJsonValue, SafeJsonError } from '../../utils/safe-json.js';
 import { isValidDid } from '../identity/HandleResolutionReader.js';
 import { isLocallyHostedBinding, type AtBlockChangeNotifier } from './AtBlockRelationService.js';
+import {
+  applySavedFeedChange,
+  savedFeedsOf,
+  SavedFeedError,
+  validateSavedFeedChange,
+  type SavedFeed,
+} from './AtSavedFeeds.js';
 
 export const PERSONAL_DETAILS_PREF = 'app.bsky.actor.defs#personalDetailsPref';
 export const LABELERS_PREF = 'app.bsky.actor.defs#labelersPref';
@@ -29,6 +41,19 @@ const PREF_TYPE_RE = /^app\.bsky\.[a-zA-Z][a-zA-Z0-9]*(\.[a-zA-Z][a-zA-Z0-9]*)*#
 const MAX_PREFERENCES = 200;
 const MAX_BYTES = 128 * 1024;
 const MAX_LABELERS = 100;
+export const CONTENT_LABEL_PREF = 'app.bsky.actor.defs#contentLabelPref';
+export const ADULT_CONTENT_PREF = 'app.bsky.actor.defs#adultContentPref';
+// The Pod keeps at most 150 label preferences and also sends Bluesky's legacy copies of the three global adult
+// labels (nsfw, suggestive, gore), so a full list from Settings is up to 153 items.
+const MAX_CONTENT_LABEL_PREFS = 160;
+const LABEL_VALUE_RE = /^[a-z!][a-z0-9-]{0,127}$/u;
+const LABEL_VISIBILITIES = new Set(['ignore', 'warn', 'hide']);
+
+/** What the Pod last set for an account, kept beside its preferences (never shown to apps). */
+export interface AtPodModerationState {
+  adultContentEnabled: boolean;
+  updatedAt: string;
+}
 
 export type AtPreferences = Array<Record<string, unknown>>;
 
@@ -46,6 +71,20 @@ export class AtPreferencesError extends Error {
 export interface AtActorPreferencesStore {
   get(did: string): Promise<AtPreferences | null>;
   put(did: string, preferences: AtPreferences): Promise<void>;
+  /** The Pod's last pushed moderation settings; without these, adult content counts as off at the Pod. */
+  getPodModeration?(did: string): Promise<AtPodModerationState | null>;
+  putPodModeration?(did: string, state: AtPodModerationState): Promise<void>;
+}
+
+function parsePodModeration(raw: string | null | undefined): AtPodModerationState | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.adultContentEnabled !== 'boolean') return null;
+    return { adultContentEnabled: parsed.adultContentEnabled, updatedAt: String(parsed.updatedAt ?? '') };
+  } catch {
+    return null;
+  }
 }
 
 export class InMemoryAtActorPreferencesStore implements AtActorPreferencesStore {
@@ -59,12 +98,23 @@ export class InMemoryAtActorPreferencesStore implements AtActorPreferencesStore 
   async put(did: string, preferences: AtPreferences): Promise<void> {
     this.values.set(did, JSON.stringify(preferences));
   }
+
+  private readonly podModeration = new Map<string, string>();
+
+  async getPodModeration(did: string): Promise<AtPodModerationState | null> {
+    return parsePodModeration(this.podModeration.get(did));
+  }
+
+  async putPodModeration(did: string, state: AtPodModerationState): Promise<void> {
+    this.podModeration.set(did, JSON.stringify(state));
+  }
 }
 
 export class RedisAtActorPreferencesStore implements AtActorPreferencesStore {
   public constructor(
     private readonly redis: { get(key: string): Promise<string | null>; set(key: string, value: string): Promise<unknown> },
     private readonly prefix = 'at:prefs:',
+    private readonly podModerationPrefix = 'at:prefs-pod:',
   ) {}
 
   async get(did: string): Promise<AtPreferences | null> {
@@ -80,6 +130,14 @@ export class RedisAtActorPreferencesStore implements AtActorPreferencesStore {
 
   async put(did: string, preferences: AtPreferences): Promise<void> {
     await this.redis.set(`${this.prefix}${did}`, JSON.stringify(preferences));
+  }
+
+  async getPodModeration(did: string): Promise<AtPodModerationState | null> {
+    return parsePodModeration(await this.redis.get(`${this.podModerationPrefix}${did}`));
+  }
+
+  async putPodModeration(did: string, state: AtPodModerationState): Promise<void> {
+    await this.redis.set(`${this.podModerationPrefix}${did}`, JSON.stringify(state));
   }
 }
 
@@ -154,6 +212,54 @@ export function validatePreferences(input: unknown): AtPreferences {
   return preferences as AtPreferences;
 }
 
+/** The Pod's label preferences, validated: contentLabelPref items as Bluesky writes them (legacy "show" is ignore). */
+export function validateModerationPreferences(input: unknown): {
+  contentLabelPrefs: AtPreferences;
+  adultContentEnabled: boolean;
+} {
+  const body = input && typeof input === 'object' && !Array.isArray(input) ? (input as Record<string, unknown>) : {};
+  const items = body['contentLabelPrefs'];
+  if (!Array.isArray(items) || items.length > MAX_CONTENT_LABEL_PREFS) {
+    throw new AtPreferencesError(
+      400,
+      'InvalidRequest',
+      `contentLabelPrefs must be an array of at most ${MAX_CONTENT_LABEL_PREFS} items`,
+    );
+  }
+  if (typeof body['adultContentEnabled'] !== 'boolean') {
+    throw new AtPreferencesError(400, 'InvalidRequest', 'adultContentEnabled must be a boolean');
+  }
+  // One item per (labeler, label); a later one replaces an earlier one, as Bluesky's agent reads them.
+  const byKey = new Map<string, Record<string, unknown>>();
+  for (const item of items as unknown[]) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new AtPreferencesError(400, 'InvalidRequest', 'Every contentLabelPref must be an object');
+    }
+    const record = item as Record<string, unknown>;
+    if (record['$type'] !== undefined && record['$type'] !== CONTENT_LABEL_PREF) {
+      throw new AtPreferencesError(400, 'InvalidRequest', `Every item must be a ${CONTENT_LABEL_PREF}`);
+    }
+    const label = record['label'];
+    if (typeof label !== 'string' || !LABEL_VALUE_RE.test(label)) {
+      throw new AtPreferencesError(400, 'InvalidRequest', 'A contentLabelPref has an invalid label');
+    }
+    const visibility = record['visibility'] === 'show' ? 'ignore' : record['visibility'];
+    if (typeof visibility !== 'string' || !LABEL_VISIBILITIES.has(visibility)) {
+      throw new AtPreferencesError(400, 'InvalidRequest', 'visibility must be ignore, warn or hide');
+    }
+    const labelerDid = record['labelerDid'];
+    if (labelerDid !== undefined && labelerDid !== null && (typeof labelerDid !== 'string' || !isValidDid(labelerDid))) {
+      throw new AtPreferencesError(400, 'InvalidRequest', 'labelerDid must be a DID');
+    }
+    const pref: Record<string, unknown> = { $type: CONTENT_LABEL_PREF, label, visibility };
+    if (typeof labelerDid === 'string') pref['labelerDid'] = labelerDid;
+    const key = `${typeof labelerDid === 'string' ? labelerDid : ''} ${label}`;
+    byKey.delete(key);
+    byKey.set(key, pref);
+  }
+  return { contentLabelPrefs: [...byKey.values()], adultContentEnabled: body['adultContentEnabled'] as boolean };
+}
+
 /** The labeler DIDs named by a labelersPref. */
 export function labelerDidsOf(preferences: AtPreferences): string[] {
   const dids = new Set<string>();
@@ -194,10 +300,14 @@ export class AtActorPreferencesService {
     if (caller.scope !== 'full' && next.some((pref) => prefType(pref) === PERSONAL_DETAILS_PREF)) {
       throw new AtPreferencesError(400, 'InvalidRequest', 'Do not have authorization to set preferences.');
     }
-    const kept = caller.scope === 'full'
-      ? []
-      : ((await this.deps.store.get(binding.atprotoDid)) ?? []).filter((pref) => !visibleTo(caller.scope, pref));
-    await this.deps.store.put(binding.atprotoDid, [...kept, ...next]);
+    // In the same per-account queue as the Pod's changes, so a saved-feed or labeler change that read the
+    // preferences before this write can't put the older list back over it.
+    await this.serialized(binding.atprotoDid, async () => {
+      const kept = caller.scope === 'full'
+        ? []
+        : ((await this.deps.store.get(binding.atprotoDid)) ?? []).filter((pref) => !visibleTo(caller.scope, pref));
+      await this.deps.store.put(binding.atprotoDid, [...kept, ...(await this.guardAdultContent(binding.atprotoDid, next))]);
+    });
     await this.announce(binding);
   }
 
@@ -218,16 +328,115 @@ export class AtActorPreferencesService {
       throw new AtPreferencesError(400, 'InvalidRequest', `labelers must be an array of at most ${MAX_LABELERS} DIDs`);
     }
     const labelers = [...new Set(dids as string[])];
-    const current = await this.readEffectivePreferences(binding.atprotoDid);
-    const before = labelerDidsOf(current);
-    const changed = before.length !== labelers.length || before.some((did) => !labelers.includes(did));
-    if (changed) {
-      const others = current.filter((pref) => prefType(pref) !== LABELERS_PREF);
-      // Persist an explicit empty selection rather than silently reapplying defaults.
-      const next = [...others, { $type: LABELERS_PREF, labelers: labelers.map((did) => ({ did })) }];
-      await this.deps.store.put(binding.atprotoDid, next);
+    return this.serialized(binding.atprotoDid, async () => {
+      const current = await this.readEffectivePreferences(binding.atprotoDid);
+      const before = labelerDidsOf(current);
+      const changed = before.length !== labelers.length || before.some((did) => !labelers.includes(did));
+      if (changed) {
+        const others = current.filter((pref) => prefType(pref) !== LABELERS_PREF);
+        // Persist an explicit empty selection rather than silently reapplying defaults.
+        const next = [...others, { $type: LABELERS_PREF, labelers: labelers.map((did) => ({ did })) }];
+        await this.deps.store.put(binding.atprotoDid, next);
+      }
+      return { did: binding.atprotoDid, labelers, changed };
+    });
+  }
+
+  /**
+   * Internal (ActivityPods Settings): the label preferences. Replaces the account's contentLabelPref items and its
+   * adultContentPref, keeping every other preference, and keeps adultContentEnabled as the Pod's value (an app
+   * may not turn adult content on past it). Not announced back (the Pod is the origin).
+   */
+  async setModerationPreferences(
+    canonicalAccountId: string,
+    input: unknown,
+  ): Promise<{ did: string; contentLabelPrefs: number; adultContentEnabled: boolean; changed: boolean }> {
+    const binding = await this.requireHostedAccount(canonicalAccountId);
+    const { contentLabelPrefs, adultContentEnabled } = validateModerationPreferences(input);
+    const did = binding.atprotoDid;
+    return this.serialized(did, async () => {
+      const current = await this.readEffectivePreferences(did);
+      const isModeration = (pref: Record<string, unknown>) =>
+        prefType(pref) === CONTENT_LABEL_PREF || prefType(pref) === ADULT_CONTENT_PREF;
+      const next = validatePreferences([
+        ...current.filter((pref) => !isModeration(pref)),
+        ...contentLabelPrefs,
+        { $type: ADULT_CONTENT_PREF, enabled: adultContentEnabled },
+      ]);
+      await this.deps.store.putPodModeration?.(did, { adultContentEnabled, updatedAt: this.now().toISOString() });
+      const before = JSON.stringify(current.filter(isModeration));
+      const changed = before !== JSON.stringify(next.filter(isModeration));
+      if (changed) await this.deps.store.put(did, next);
+      return { did, contentLabelPrefs: contentLabelPrefs.length, adultContentEnabled, changed };
+    });
+  }
+
+  /**
+   * An app's put may turn adult content off, never on past the Pod: with the Pod's value off (or never pushed),
+   * an adultContentPref with enabled true is stored as false. Turning it off also records off as the Pod's value
+   * until the Pod pushes again, so a later put can't turn it back on.
+   */
+  private async guardAdultContent(did: string, preferences: AtPreferences): Promise<AtPreferences> {
+    const adult = preferences.filter((pref) => prefType(pref) === ADULT_CONTENT_PREF);
+    if (adult.length === 0) return preferences;
+    const pod = (await this.deps.store.getPodModeration?.(did)) ?? null;
+    const allowed = pod?.adultContentEnabled === true;
+    if (allowed && adult.some((pref) => pref['enabled'] !== true)) {
+      await this.deps.store.putPodModeration?.(did, { adultContentEnabled: false, updatedAt: this.now().toISOString() });
     }
-    return { did: binding.atprotoDid, labelers, changed };
+    if (allowed) return preferences;
+    return preferences.map((pref) =>
+      prefType(pref) === ADULT_CONTENT_PREF && pref['enabled'] === true ? { ...pref, enabled: false } : pref,
+    );
+  }
+
+  /** Internal (ActivityPods): the account's saved and pinned feeds (savedFeedsPrefV2, or Bluesky's defaults). */
+  async getSavedFeeds(canonicalAccountId: string): Promise<{ did: string; items: SavedFeed[] }> {
+    const binding = await this.requireHostedAccount(canonicalAccountId);
+    const preferences = await this.readEffectivePreferences(binding.atprotoDid);
+    return { did: binding.atprotoDid, items: savedFeedsOf(preferences).items };
+  }
+
+  /**
+   * Internal (ActivityPods): save, pin, unpin or remove one feed, keeping every
+   * other preference. Changes to one account run one at a time here, so two
+   * pins at once don't undo each other. Not announced back (the Pod is the origin).
+   */
+  async updateSavedFeed(canonicalAccountId: string, input: unknown): Promise<{ did: string; items: SavedFeed[]; changed: boolean }> {
+    const binding = await this.requireHostedAccount(canonicalAccountId);
+    let change;
+    try {
+      change = validateSavedFeedChange(input);
+    } catch (error) {
+      throw new AtPreferencesError(400, 'InvalidRequest', errorMessage(error));
+    }
+    const did = binding.atprotoDid;
+    return this.serialized(did, async () => {
+      const current = await this.readEffectivePreferences(did);
+      let applied;
+      try {
+        applied = applySavedFeedChange(current, change);
+      } catch (error) {
+        if (error instanceof SavedFeedError) throw new AtPreferencesError(400, 'InvalidRequest', error.message);
+        throw error;
+      }
+      if (!applied) return { did, items: savedFeedsOf(current).items, changed: false };
+      await this.deps.store.put(did, validatePreferences(applied.preferences));
+      return { did, items: applied.items, changed: true };
+    });
+  }
+
+  private readonly queues = new Map<string, Promise<unknown>>();
+
+  private serialized<T>(key: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.queues.get(key) ?? Promise.resolve();
+    const run = previous.then(task, task);
+    const settled = run.then(() => undefined, () => undefined);
+    this.queues.set(key, settled);
+    void settled.then(() => {
+      if (this.queues.get(key) === settled) this.queues.delete(key);
+    });
+    return run;
   }
 
   private async readEffectivePreferences(did: string): Promise<AtPreferences> {

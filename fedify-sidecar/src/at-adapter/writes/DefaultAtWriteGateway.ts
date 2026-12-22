@@ -35,6 +35,8 @@ import type { AtWriteResultStore } from './AtWriteResultStore.js';
 import type { AtSessionContext } from '../auth/AtSessionTypes.js';
 import type { IdentityBindingSyncService } from '../identity/IdentityBindingSyncService.js';
 import { traceIdentitySync, type IdentitySyncLogger } from '../identity/IdentitySyncTrace.js';
+import type { ContentTermScreen } from '../../content-terms/ContentTermScreen.js';
+import { buildEnvelopeFromAT } from '../../mrf/MRFActivityEnvelope.js';
 
 // ---------------------------------------------------------------------------
 // Dependencies injection interface
@@ -49,6 +51,8 @@ export interface DefaultAtWriteGatewayDeps {
   logger?: IdentitySyncLogger;
   /** How long to wait for the projected result before returning 503 (default 10 s) */
   writeTimeoutMs?: number;
+  /** The operator's content terms: a post that matches an enforced term is refused before it is committed. */
+  contentTerms?: () => ContentTermScreen | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -63,6 +67,7 @@ export class DefaultAtWriteGateway implements AtWriteGateway {
   private readonly identityBindingSyncService?: IdentityBindingSyncService;
   private readonly logger?: IdentitySyncLogger;
   private readonly writeTimeoutMs: number;
+  private readonly contentTerms?: () => ContentTermScreen | null;
 
   constructor(deps: DefaultAtWriteGatewayDeps) {
     this.normalizer    = deps.normalizer;
@@ -72,6 +77,7 @@ export class DefaultAtWriteGateway implements AtWriteGateway {
     this.identityBindingSyncService = deps.identityBindingSyncService;
     this.logger = deps.logger;
     this.writeTimeoutMs = deps.writeTimeoutMs ?? 10_000;
+    this.contentTerms = deps.contentTerms;
   }
 
   async createRecord(
@@ -201,6 +207,21 @@ export class DefaultAtWriteGateway implements AtWriteGateway {
     }
   }
 
+  /** A post (created or edited) by one of our users, through an ATProto client, before it is committed. */
+  private _screenContentTerms(envelope: Parameters<AtWritePolicyGate['evaluate']>[0]): void {
+    const screen = this.contentTerms?.();
+    if (!screen || envelope.mutationType !== 'post_create') return;
+    const payload = envelope.payload;
+    const collection = typeof payload['_collection'] === 'string' ? payload['_collection'] : 'app.bsky.feed.post';
+    const repo = typeof payload['_atRepo'] === 'string' ? payload['_atRepo'] : envelope.canonicalAccountId;
+    const rkey = typeof payload['_rkey'] === 'string' ? payload['_rkey'] : 'new';
+    const view = buildEnvelopeFromAT({ did: repo, collection, rkey, record: payload });
+    const decision = screen.screenLocalAtproto(payload, view?.content.text ?? null, view?.content.hashtags ?? [], `at://${repo}/${collection}/${rkey}`);
+    if (decision?.appliedAction === 'reject') {
+      throw XrpcErrors.invalidRequest("This post contains a word or hashtag this server doesn't allow");
+    }
+  }
+
   private isIdentityOrRepoMiss(error: unknown): boolean {
     if (!error || typeof error !== 'object') return false;
 
@@ -229,7 +250,10 @@ export class DefaultAtWriteGateway implements AtWriteGateway {
     auth: AtSessionContext
   ): Promise<void> {
     const decision = await this.policyGate.evaluate(envelope, auth);
-    if (decision.decision !== 'REJECT') return;
+    if (decision.decision !== 'REJECT') {
+      this._screenContentTerms(envelope);
+      return;
+    }
 
     const msg = decision.message ?? 'Write rejected by policy';
     switch (decision.reasonCode) {

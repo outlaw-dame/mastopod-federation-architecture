@@ -14,15 +14,19 @@
  * - Publish public activities to Stream2
  */
 
+import { isFederationLimited } from "../federation-blocks/active.js";
 import { HandlerProgress } from "./handler-progress.js";
 import { request } from "undici";
 import { createHash, randomUUID } from "node:crypto";
-import { verifyLegacyHttpSignature } from "./legacy-http-signature-verifier.js";
-import { fetchRemoteActivityPubDocument } from "../federation/fep8fcf/RemoteKeyDocumentFetcher.js";
+import { verifyInboundHttpSignature } from "./inbound-http-signature-verifier.js";
+import { MIN_AP_BRIDGE_SECRET_LENGTH } from "./memory-ap-webhook-config.js";
+import { releaseUndiciBody } from "../utils/releaseUndiciBody.js";
+import { InboundKeyDocumentLoader, type KeyDocumentFetchOutcome, type KeyFetchSigner } from "./inbound-key-document-loader.js";
 import {
   RedisStreamsQueue,
   InboundEnvelope,
   InboundEnvelopeVerification,
+  TRUSTED_INBOUND_VERIFICATION_SOURCES,
   backoffMs,
 } from "../queue/sidecar-redis-queue.js";
 import { RedPandaProducer, type ActivityEventMeta } from "../streams/redpanda-producer.js";
@@ -45,6 +49,8 @@ import type {
   VerifiedOriginPost,
 } from "../federation/conversation-backfill/ConversationBackfillService.js";
 import { verifyOriginPost } from "../federation/conversation-backfill/ConversationBackfillService.js";
+import { extractQuoteUri, readOriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
+import type { ConversationRecheck } from "../federation/conversation-backfill/ConversationRecheck.js";
 import type { OriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
 import type { OriginReconciliationService } from "../federation/origin-reconciliation/OriginReconciliationService.js";
 import type { MRFAdminStore } from "../admin/mrf/store.js";
@@ -55,6 +61,8 @@ import { evaluateActivityPubSubjectPolicy } from "../mrf/ActivityPubSubjectPolic
 import type { SpamEvaluator } from "../mrf/SpamEvaluator.js";
 import { isRedisStreamCapacityError } from "../queue/redis-stream-retention.js";
 import {
+  audienceIncludesPublic,
+  postMadePrivate,
   resolvePublicSearchConsent,
   isPublicSearchIndexable,
   type PublicSearchConsentSignal,
@@ -107,12 +115,29 @@ export interface InboundWorkerConfig {
    */
   followersSyncSigningClient?: SigningClient;
   /**
+   * Signs the GETs that fetch a sender's actor/key document while verifying
+   * its HTTP Signature (the Pod's internal signing API, same as
+   * RemoteFetchService). Secure-mode servers refuse unsigned key fetches.
+   * Without it key documents are fetched unsigned.
+   */
+  keyFetchSigner?: KeyFetchSigner;
+  /**
+   * Actor that signs a key fetch when the delivery's inbox names no local
+   * recipient (shared inbox): the sidecar's instance/relay actor.
+   */
+  keyFetchInstanceActorUri?: string;
+  /**
    * Public hostname of this sidecar (e.g. "social.example.com").
    * Used to construct canonical local actor URIs for FEP-8fcf request signing.
    * Also used to detect locally-authored activities (actor domain matches) and
    * route them to Stream1 instead of Stream2.
    */
   domain?: string;
+  /**
+   * Public origins of this provider's Pod actors (REMOTE_FETCH_LOCAL_ACTOR_ORIGINS), used to pick a local
+   * Pod actor to sign key fetches as for a shared-inbox delivery.
+   */
+  localActorOrigins?: readonly string[];
   /**
    * Optional injectable bridge for forwarding inbound activities to ActivityPods.
    * When provided, replaces the default HTTP-based forwardToActivityPods path.
@@ -154,6 +179,8 @@ export interface InboundWorkerConfig {
    * Stream2. Fire-and-forget; failures never affect the inbound path.
    */
   conversationBackfillService?: ConversationBackfillService;
+  /** A later look at first posts that came in from a hashtag relay (ConversationRecheck). */
+  conversationRecheck?: ConversationRecheck;
   /**
    * Reads a post from its own server (RemoteFetchService#fetch). Used to
    * confirm what origin reconciliation found: its Update/Delete carries no
@@ -210,6 +237,12 @@ export interface InboundWorkerConfig {
    * Their Announces are hydrated whichever local inbox they reach.
    */
   relayActorUris?: ReadonlySet<string>;
+  /**
+   * Relay actors followed now and changing at run time (the fedi.buzz tag relay
+   * for each followed hashtag). Read on every Announce, so a newly followed tag's
+   * relay is hydrated like a configured one.
+   */
+  dynamicRelayActorUris?: ReadonlySet<string>;
   /**
    * Durable Redis-based idempotency guard.
    * When present, each inbound activity ID is claimed atomically in Redis
@@ -279,9 +312,12 @@ export interface VerificationResult {
   valid: boolean;
   actorUri?: string;
   error?: string;
+  /** The key document was temporarily unreachable; the signature was not judged. */
+  temporary?: true;
 }
 
 const MAX_INBOUND_ATTEMPTS = 8;
+const CONSENT_LOOKUP_RETRY_MS = 500;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -629,10 +665,29 @@ function collectPossibleActorUris(value: unknown, depth = 0): string[] {
 
 /** What became of a relay Announce: hydrated, refused (publish nothing), or left as it came (null). */
 type RelayHydrationResult =
-  | { activity: Record<string, unknown>; meta: ActivityEventMeta; suppressed?: false }
-  | { suppressed: true }
+  | { activity: Record<string, unknown>; meta: ActivityEventMeta; suppressed?: false; retry?: false }
+  | { suppressed: true; retry?: false }
+  | { suppressed: true; retry: true }
   | null;
 const RELAY_HYDRATION_SUPPRESSED = { suppressed: true } as const;
+const RELAY_HYDRATION_RETRY = { suppressed: true, retry: true } as const;
+/** Waits before each later try at a relay post whose origin was slow or busy. */
+const RELAY_HYDRATION_RETRY_DELAYS_MS = [60_000, 5 * 60_000] as const;
+/** Relay posts waiting for a later try, per process; more are dropped, as a relay post is best effort. */
+const RELAY_HYDRATION_MAX_PENDING_RETRIES = 500;
+
+/** What the sidecar-actor path needs to finish a relayed post, now or on a later try. */
+interface SidecarActorDelivery {
+  activity: any;
+  verifiedActorUri: string;
+  envelope: InboundEnvelope;
+  activityType: string;
+  isPublic: boolean;
+  searchEventMeta: ActivityEventMeta | undefined;
+  recipientCounts: { total: number; local: number };
+  runProviderEffects: boolean;
+  attempt: number;
+}
 
 export class InboundWorker {
   private queue: RedisStreamsQueue;
@@ -642,6 +697,7 @@ export class InboundWorker {
   private isRunning = false;
   private activeJobs = 0;
   private readonly handlerProgress = new HandlerProgress();
+  private readonly keyDocumentLoader: InboundKeyDocumentLoader;
 
   getHandlerProgress() { return this.handlerProgress.snapshot(); }
 
@@ -656,6 +712,24 @@ export class InboundWorker {
     this.adapter = config.fedifyRuntimeIntegrationEnabled
       ? (config.adapter ?? NoopFederationRuntimeAdapter)
       : NoopFederationRuntimeAdapter;
+    this.keyDocumentLoader = new InboundKeyDocumentLoader({
+      cache: {
+        get: (url) => this.queue.getCachedActorDoc(url),
+        set: (url, document, ttlSeconds) => this.queue.cacheActorDoc(url, document, ttlSeconds),
+      },
+      userAgent: config.userAgent,
+      timeoutMs: config.requestTimeoutMs,
+      maxResponseBytes: REMOTE_DOCUMENT_MAX_BYTES,
+      ...(config.actorCacheTtlMs !== undefined ? { cacheTtlMs: config.actorCacheTtlMs } : {}),
+      ...(config.keyFetchSigner ? { signer: config.keyFetchSigner } : {}),
+      ...(config.keyFetchInstanceActorUri ? { instanceActorUri: config.keyFetchInstanceActorUri } : {}),
+    });
+    // The later look at a first post: its thread, as when someone opens it.
+    const backfill = config.conversationBackfillService;
+    if (config.conversationRecheck && backfill) {
+      config.conversationRecheck.register("ap", (postId) =>
+        backfill.trigger({ postId, includeNewThreads: true }, this.conversationBackfillSink(`recheck:${postId}`)));
+    }
   }
 
   /**
@@ -1040,6 +1114,7 @@ export class InboundWorker {
    */
   async start(): Promise<void> {
     this.isRunning = true;
+    this.stopping = false;
     logger.info("Inbound worker started", {
       concurrency: this.config.concurrency,
       fedifyRuntimeIntegrationEnabled: this.config.fedifyRuntimeIntegrationEnabled,
@@ -1077,13 +1152,18 @@ export class InboundWorker {
    */
   async stop(): Promise<void> {
     this.isRunning = false;
+    // Relay posts waiting for a later try are best effort: a stopping worker drops them, and schedules no more.
+    this.stopping = true;
+    for (const timer of this.relayRetryTimers) clearTimeout(timer);
+    this.relayRetryTimers.clear();
+    this.pendingRelayRetries = 0;
     
     const timeout = Date.now() + 30000;
-    while (this.activeJobs > 0 && Date.now() < timeout) {
+    while ((this.activeJobs > 0 || this.runningRelayRetries.size > 0) && Date.now() < timeout) {
       await this.sleep(100);
     }
     
-    logger.info("Inbound worker stopped", { remainingJobs: this.activeJobs });
+    logger.info("Inbound worker stopped", { remainingJobs: this.activeJobs, remainingRelayRetries: this.runningRelayRetries.size });
   }
 
   getConcurrency(): number {
@@ -1549,7 +1629,7 @@ export class InboundWorker {
         metrics.inboundActivityPubActivities.inc({ stage: "sidecar_actor_uri", activity_type: activityType });
         await this.queue.ack("inbound", messageId);
         const runProviderEffects = await shouldRunProviderEffects();
-        if (isPublic && runProviderEffects) {
+        if (isPublic && runProviderEffects && !this.isLimitedPublicOrigin(activity, verifiedActorUri, activityType)) {
           try {
             await this.redpanda.publishToStream2({
               activity,
@@ -1662,63 +1742,17 @@ export class InboundWorker {
           }
           await this.queue.ack("inbound", messageId);
           const runProviderEffects = await shouldRunProviderEffects();
-          // Relay Announce{object: URL}: publish the verified, hydrated
-          // Announce instead of the content-less original (the message is
-          // already acked, so a failed fetch costs nothing but this event).
-          // Only a relay we subscribed to may have its Announces fetched and
-          // published as relayed posts; anyone else posting to the relay
-          // inbox gets no fetch on their behalf.
-          const relayResult = runProviderEffects && this.isSubscribedRelayActor(verifiedActorUri)
-            ? await this.hydrateRelayAnnounce(activity, verifiedActorUri, envelope)
-            : null;
-          const relayHydrated = relayResult && !relayResult.suppressed ? relayResult : null;
-          const relaySuppressed = relayResult?.suppressed === true;
-          if (!relaySuppressed && (isPublic || relayHydrated) && runProviderEffects) {
-            try {
-              await this.redpanda.publishToStream2({
-                activity: relayHydrated?.activity ?? activity,
-                actorUri: verifiedActorUri,
-                receivedAt: envelope.receivedAt,
-                path: envelope.path,
-                meta: relayHydrated?.meta ?? searchEventMeta,
-                delivery: {
-                  forwarding: "bypassed",
-                  recipientCount: recipientCounts.total,
-                  localRecipientCount: recipientCounts.local,
-                },
-              });
-            } catch (err: any) {
-              logger.error("Failed to publish sidecar-actor activity to Stream2", {
-                envelopeId: envelope.envelopeId,
-                error: err.message,
-              });
-            }
-          }
-          logger.info("Inbound activity handled for sidecar actor", {
-            envelopeId: envelope.envelopeId,
-            path: envelope.path,
+          await this.finishSidecarActorActivity({
+            activity,
+            verifiedActorUri,
+            envelope,
             activityType,
+            isPublic,
+            searchEventMeta,
+            recipientCounts,
+            runProviderEffects,
+            attempt: 0,
           });
-          if (this.config.apRemoteWebhookUrl && !relaySuppressed && (isPublic || relayHydrated) && runProviderEffects) {
-            try {
-              await request(this.config.apRemoteWebhookUrl, {
-                method: "POST",
-                headers: {
-                  "content-type": "application/json",
-                  "x-bridge-secret": this.config.apRemoteWebhookSecret ?? "",
-                  "x-source-relay": verifiedActorUri,
-                },
-                body: JSON.stringify(relayHydrated?.activity ?? activity),
-                bodyTimeout: 5000,
-                headersTimeout: 5000,
-              });
-            } catch (err: any) {
-              logger.warn("Failed to forward relay activity to memory AP webhook", {
-                envelopeId: envelope.envelopeId,
-                error: err.message,
-              });
-            }
-          }
           return;
         }
       }
@@ -1793,9 +1827,25 @@ export class InboundWorker {
         const relayResult = this.isSubscribedRelayActor(verifiedActorUri)
           ? await this.hydrateRelayAnnounce(activity, verifiedActorUri, envelope)
           : null;
+        if (relayResult?.retry) {
+          // The Pods already have the delivery; the post itself is read again later for public streams.
+          this.scheduleRelayRetry({
+            activity,
+            verifiedActorUri,
+            envelope,
+            activityType,
+            isPublic,
+            searchEventMeta,
+            recipientCounts,
+            runProviderEffects: true,
+            attempt: 0,
+          });
+        }
         const relayHydrated = relayResult && !relayResult.suppressed ? relayResult : null;
+        // Relay-hydrated posts were screened for their author (limited included) by screenOriginObject.
+        const limitedOrigin = this.isLimitedPublicOrigin(activity, verifiedActorUri, activityType);
         // Step 6: Publish public activities to Stream2 (remote actors only).
-        if (relayResult?.suppressed !== true && (isPublic || relayHydrated)) {
+        if (relayResult?.suppressed !== true && (isPublic || relayHydrated) && !limitedOrigin) {
           try {
             await this.redpanda.publishToStream2({
               activity: relayHydrated?.activity ?? activity,
@@ -1843,6 +1893,23 @@ export class InboundWorker {
                 error: err.message,
               });
             }
+          }
+        }
+
+        // Step 6.2: an edit that makes a public post private never enters the
+        // public stream, so say (by id only) that the public copy must go.
+        const madePrivate = isPublic ? null : postMadePrivate(activity, verifiedActorUri);
+        if (madePrivate) {
+          try {
+            await this.redpanda.publishTombstone({
+              activityId: String(activity.id ?? ""),
+              objectId: madePrivate,
+              actorUri: verifiedActorUri,
+              deletedAt: Date.now(),
+              reason: "made_private",
+            });
+          } catch (err: any) {
+            logger.error("Failed to publish visibility change", { envelopeId: envelope.envelopeId, error: err.message });
           }
         }
 
@@ -1952,6 +2019,21 @@ export class InboundWorker {
 
     const verification = await this.verifySignature(envelope);
 
+    if (!verification.valid && verification.temporary && envelope.attempt < MAX_INBOUND_ATTEMPTS) {
+      // The sender's key document could not be read just now: try again
+      // later instead of dead-lettering a delivery that was never judged.
+      const nextAttempt = envelope.attempt + 1;
+      const delay = backoffMs(nextAttempt);
+      await this.queue.enqueueInbound({ ...envelope, attempt: nextAttempt, notBeforeMs: Date.now() + delay });
+      await this.queue.ack("inbound", messageId);
+      logger.warn("Signature verification deferred: key document temporarily unavailable", {
+        envelopeId: envelope.envelopeId,
+        attempt: nextAttempt,
+        error: verification.error,
+      });
+      return null;
+    }
+
     if (!verification.valid || !verification.actorUri) {
       const activityType = this.normalizeActivityType(activity?.type);
       metrics.inboundActivityPubActivities.inc({ stage: "rejected", activity_type: activityType });
@@ -1980,11 +2062,16 @@ export class InboundWorker {
   private getTrustedVerification(
     envelope: InboundEnvelope
   ): InboundEnvelopeVerification | null {
-    if (envelope.verification?.source !== "fedify-v2") {
+    // Only markers set by a verifying ingress before Redis: Fedify's inbox
+    // handler, or the sidecar's own ingress, which verified the signature
+    // before answering 202. Synthetic producers have theirs stripped before
+    // Redis (stripUnverifiedSyntheticVerification).
+    const verification = envelope.verification;
+    if (!verification || !TRUSTED_INBOUND_VERIFICATION_SOURCES.has(verification.source)) {
       return null;
     }
 
-    return envelope.verification;
+    return verification;
   }
 
   private async validateVerifiedActorMatch(
@@ -2088,20 +2175,27 @@ export class InboundWorker {
   }
 
   /**
-   * Verify the draft-cavage HTTP Signature on an inbound envelope that did not
-   * arrive through Fedify's inbox handler. The verified actor is the actor
+   * Verify the HTTP Signature (RFC 9421 or draft-cavage) on an inbound
+   * envelope that did not arrive through Fedify's inbox handler. The verified actor is the actor
    * that provably owns the signing key (see legacy-http-signature-verifier),
    * never the key document's self-declared owner.
    */
   protected async verifySignature(envelope: InboundEnvelope): Promise<VerificationResult> {
-    const result = await verifyLegacyHttpSignature(envelope, {
-      fetchDocument: (url, options) => this.fetchActorDocument(url, options),
+    // Sign the key fetch as the delivery's local recipient when the inbox
+    // names one; the loader falls back to the instance actor, then unsigned.
+    const signAs = localSignerForDelivery(envelope, this.config);
+    const result = await verifyInboundHttpSignature(envelope, {
+      fetchDocument: this.keyDocumentLoader.verificationFetcher(signAs),
       timeWindowMs: this.config.signatureTimeWindowMs,
     });
     if (result.valid && result.actorUri) {
       return { valid: true, actorUri: result.actorUri };
     }
-    return { valid: false, error: result.error ?? "Signature verification failed" };
+    return {
+      valid: false,
+      error: result.error ?? "Signature verification failed",
+      ...(result.temporary ? { temporary: true as const } : {}),
+    };
   }
 
   /**
@@ -2109,46 +2203,14 @@ export class InboundWorker {
    *
    * Goes through the shared SSRF-guarded egress policy (DNS resolution
    * checked and pinned, private/loopback addresses refused, same-origin
-   * redirects only) with a hard response-size cap.
+   * redirects only) with a hard response-size cap, signed as `signAs` (or the
+   * instance actor) when a key-fetch signer is configured.
    */
   private async fetchActorDocument(
     url: string,
-    options: { bypassCache?: boolean } = {},
+    options: { bypassCache?: boolean; signAs?: string | null } = {},
   ): Promise<any | null> {
-    const fetchUrl = url.includes("#") ? (url.split("#")[0] ?? null) : url;
-    if (!fetchUrl) {
-      return null;
-    }
-
-    if (!options.bypassCache) {
-      const cached = await this.queue.getCachedActorDoc(fetchUrl);
-      if (cached) {
-        return cached;
-      }
-    }
-
-    try {
-      const fetched = await fetchRemoteActivityPubDocument(fetchUrl, {
-        userAgent: this.config.userAgent,
-        timeoutMs: this.config.requestTimeoutMs,
-        maxResponseBytes: REMOTE_DOCUMENT_MAX_BYTES,
-      });
-      if (!fetched) {
-        logger.warn("Failed to fetch verification document", { fetchUrl });
-        return null;
-      }
-
-      await this.queue.cacheActorDoc(
-        fetchUrl,
-        fetched.document,
-        Math.ceil((this.config.actorCacheTtlMs ?? 3_600_000) / 1000),
-      );
-
-      return fetched.document;
-    } catch (err: any) {
-      logger.error("Error fetching verification document", { fetchUrl, error: err.message });
-      return null;
-    }
+    return this.keyDocumentLoader.fetch(url, options);
   }
 
   /**
@@ -2159,36 +2221,15 @@ export class InboundWorker {
    * Used to choose a signer for FEP-8fcf authenticated GETs.
    */
   private deriveLocalActorUriFromInboxPath(inboxPath: string): string | null {
-    const m = inboxPath.match(/^\/users\/([^/?#]+)\/inbox$/);
-    if (!m || !m[1]) return null;
-    // Use the configured public domain when available; otherwise fall back to
-    // the ActivityPods URL origin (useful in local dev / tests).
-    const origin = this.config.domain
-      ? `https://${this.config.domain}`
-      : (() => {
-          try { return new URL(this.config.activityPodsUrl).origin; } catch { return null; }
-        })();
-    if (!origin) return null;
-    return `${origin}/users/${m[1]}`;
+    return localActorUriFromInboxPath(inboxPath, this.config.domain, this.config.activityPodsUrl);
   }
+
 
   /**
    * Check if an activity is public
    */
   private isPublicActivity(activity: any): boolean {
-    const publicAddresses = [
-      "https://www.w3.org/ns/activitystreams#Public",
-      "as:Public",
-      "Public",
-    ];
-
-    const checkAddressing = (field: any): boolean => {
-      if (!field) return false;
-      const addresses = Array.isArray(field) ? field : [field];
-      return addresses.some(addr => publicAddresses.includes(addr));
-    };
-
-    return checkAddressing(activity.to) || checkAddressing(activity.cc);
+    return audienceIncludesPublic(activity?.to) || audienceIncludesPublic(activity?.cc);
   }
 
   private determineVisibility(activity: any): "public" | "unlisted" | "followers" | "direct" {
@@ -2198,12 +2239,11 @@ export class InboundWorker {
     };
 
     const to = checkAddressing(activity?.to);
-    const cc = checkAddressing(activity?.cc);
 
-    if (to.includes("https://www.w3.org/ns/activitystreams#Public") || to.includes("as:Public")) {
+    if (audienceIncludesPublic(activity?.to)) {
       return "public";
     }
-    if (cc.includes("https://www.w3.org/ns/activitystreams#Public") || cc.includes("as:Public")) {
+    if (audienceIncludesPublic(activity?.cc)) {
       return "unlisted";
     }
     if (to.some((recipient) => typeof recipient === "string" && recipient.endsWith("/followers"))) {
@@ -2248,12 +2288,23 @@ export class InboundWorker {
 
     let hydrated: { activity: Record<string, unknown>; meta: ActivityEventMeta } | null = null;
     if (activityType === "Create" && objectId) {
-      const result = await this.hydrateRelayAnnounce(
-        { type: "Announce", actor: relayActorUri, object: objectId },
-        relayActorUri,
-        envelope,
-      );
+      const announce = { type: "Announce", actor: relayActorUri, object: objectId };
+      const result = await this.hydrateRelayAnnounce(announce, relayActorUri, envelope);
       hydrated = result && !result.suppressed ? result : null;
+      if (result?.retry) {
+        // Read again later from its origin; only the verified post is ever published.
+        this.scheduleRelayRetry({
+          activity: announce,
+          verifiedActorUri: relayActorUri,
+          envelope,
+          activityType: "Announce",
+          isPublic: false,
+          searchEventMeta: undefined,
+          recipientCounts: { total: 0, local: 0 },
+          runProviderEffects: true,
+          attempt: 0,
+        });
+      }
     }
 
     if (hydrated) {
@@ -2288,15 +2339,30 @@ export class InboundWorker {
     });
   }
 
-  private isSubscribedRelayActor(actorUri: string): boolean {
-    const relays = this.config.relayActorUris;
-    if (!relays || relays.size === 0) return false;
-    if (relays.has(actorUri)) return true;
-    try {
-      return relays.has(new URL(actorUri).href);
-    } catch {
-      return false;
+  /** A relay followed for a hashtag: one of the run-time relays, else a fedi.buzz /tag/ address. */
+  private isHashtagRelayActor(actorUri: string): boolean {
+    const followed = this.config.dynamicRelayActorUris;
+    if (followed && followed.size > 0) {
+      try {
+        return followed.has(actorUri) || followed.has(new URL(actorUri).href);
+      } catch {
+        return false;
+      }
     }
+    return isHashtagRelayActor(actorUri);
+  }
+
+  private isSubscribedRelayActor(actorUri: string): boolean {
+    for (const relays of [this.config.relayActorUris, this.config.dynamicRelayActorUris]) {
+      if (!relays || relays.size === 0) continue;
+      if (relays.has(actorUri)) return true;
+      try {
+        if (relays.has(new URL(actorUri).href)) return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
   }
 
   /**
@@ -2399,19 +2465,42 @@ export class InboundWorker {
     if (!service) return;
     const type = activity?.type;
     let input: { deliveredPost?: Record<string, unknown>; postId?: string } | null = null;
+    // The post a post quotes, read from its own server (one fetch; when that post
+    // is a reply, its conversation comes with it, within the backfill's limits).
+    // Counted against the server that sent the quoting post, never the quoted host (which the sender picks),
+    // and never taking the last free pass, which stays for replies.
+    const backfillQuoted = (post: Record<string, unknown> | null, rateSource: string) => {
+      const quoted = post ? extractQuoteUri(post) : null;
+      if (!quoted || quoted === post?.["id"]) return;
+      service.trigger({ postId: quoted, rateSource, lowPriority: true }, this.conversationBackfillSink(envelopeId)).catch(() => undefined);
+    };
     if (type === "Create" || type === "Update") {
       const post = extractNoteObject(activity);
       const author = post ? refOfValue(Array.isArray(post["attributedTo"]) ? post["attributedTo"][0] : post["attributedTo"]) : null;
+      if (post && type === "Create" && author === verifiedActorUri) backfillQuoted(post, verifiedActorUri);
       // Only replies start a pass: a new first post has no conversation yet.
       if (post && typeof post["id"] === "string" && author === verifiedActorUri && post["inReplyTo"]) {
         input = { deliveredPost: post };
+      } else if (
+        post && type === "Create" && typeof post["id"] === "string" && author === verifiedActorUri &&
+        this.config.conversationRecheck
+      ) {
+        // A followed account's new first post: replies from people nobody here follows won't be
+        // delivered to us, so look at its thread once more later, as for a hashtag relay's post.
+        void this.config.conversationRecheck.schedule("ap", post["id"] as string);
       }
     } else if (type === "Announce") {
       const hydrated = hydratedPost && typeof hydratedPost === "object" ? (hydratedPost as Record<string, unknown>) : null;
       if (hydrated && typeof hydrated["id"] === "string") {
+        backfillQuoted(hydrated, hydrated["id"] as string);
         // Already read from its origin and verified: no second fetch, and
         // only a reply has a conversation to bring in yet.
         if (hydrated["inReplyTo"]) input = { deliveredPost: hydrated };
+        // A first post from a hashtag relay: nobody here may follow its author, so its
+        // replies won't be delivered to us. Look again later, once replies exist.
+        else if (this.config.conversationRecheck && this.isHashtagRelayActor(verifiedActorUri)) {
+          void this.config.conversationRecheck.schedule("ap", hydrated["id"] as string);
+        }
       } else {
         const postId = refOfValue(activity.object);
         if (postId) input = { postId };
@@ -2453,16 +2542,196 @@ export class InboundWorker {
             ...(post.counts ? { counts: post.counts } : {}),
           },
         };
+        const create = originFetchedCreate(post);
         await this.redpanda.publishToStream2({
-          activity: originFetchedCreate(post),
+          activity: create,
           actorUri: post.authorUri,
           receivedAt: Date.now(),
           path: "conversation-backfill",
           meta,
           delivery: { forwarding: "skipped", recipientCount: 0, localRecipientCount: 0 },
         });
+        // Memory shows threads from its own store: the post and its origin's counts go there too.
+        await this.forwardToMemory(create, { requestId, source: "conversation-backfill", counts: post.counts });
       },
     };
+  }
+
+  /**
+   * A thread someone opened (in Memory, say): read it again from its origin, replies and counts
+   * included, within the backfill's own limits and cooldowns. Runs in the background; the reply
+   * only says whether a pass was started.
+   */
+  refreshConversation(postId: string): "started" | "unavailable" | "invalid" {
+    const service = this.config.conversationBackfillService;
+    if (!service) return "unavailable";
+    let url: URL;
+    try {
+      url = new URL(postId);
+    } catch {
+      return "invalid";
+    }
+    if (url.protocol !== "https:" || postId.length > 3072 || url.username || url.password) return "invalid";
+    url.hash = "";
+    const id = url.href;
+    service.trigger({ postId: id, includeNewThreads: true }, this.conversationBackfillSink(`open:${id}`)).catch((err: unknown) => {
+      logger.warn("[conversation-backfill] thread refresh error (swallowed)", {
+        postId: id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+    return "started";
+  }
+
+  /**
+   * Sends a public post read from its origin (relayed or backfilled) to Memory's AP webhook, with the
+   * counts its origin states. Never throws; a refusal (wrong address or secret) is logged and counted.
+   */
+  private async forwardToMemory(
+    activity: Record<string, unknown>,
+    options: { requestId: string; source: string; counts?: ReturnType<typeof readOriginEngagementCounts> },
+  ): Promise<void> {
+    const url = this.config.apRemoteWebhookUrl;
+    const secret = this.config.apRemoteWebhookSecret ?? "";
+    // Never forward without a real shared secret (index.ts checks this at startup too).
+    if (!url || secret.length < MIN_AP_BRIDGE_SECRET_LENGTH) return;
+    try {
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        "x-bridge-secret": secret,
+      };
+      // Memory records which relay brought a post; a backfilled post says how it was found instead.
+      if (/^https:\/\//.test(options.source)) headers["x-source-relay"] = options.source;
+      else headers["x-origin-fetch"] = options.source;
+      if (options.counts) {
+        headers["x-origin-counts"] = JSON.stringify({ ...options.counts, readAt: new Date().toISOString() });
+      }
+      const webhookResponse = await request(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(activity),
+        bodyTimeout: 5000,
+        headersTimeout: 5000,
+      });
+      releaseUndiciBody(webhookResponse.body);
+      const ok = webhookResponse.statusCode >= 200 && webhookResponse.statusCode < 300;
+      metrics.memoryApWebhookDeliveries.inc({ outcome: ok ? "delivered" : "refused" });
+      if (!ok) {
+        // A wrong address or secret answers 404/401 rather than failing to connect: say so.
+        logger.warn("Memory AP webhook refused a post", { requestId: options.requestId, status: webhookResponse.statusCode });
+      }
+    } catch (err: any) {
+      metrics.memoryApWebhookDeliveries.inc({ outcome: "failed" });
+      logger.warn("Failed to forward a post to memory AP webhook", { requestId: options.requestId, error: err?.message ?? String(err) });
+    }
+  }
+
+  /**
+   * The rest of the sidecar-actor path once the message is acked: a subscribed relay's Announce is read
+   * from its origin first, then the post goes to Stream2 and Memory. A relay post whose origin was slow
+   * or busy is tried again later instead of passing on the content-less Announce, which Memory would
+   * otherwise have to fetch itself, outside the sidecar's checks.
+   */
+  private async finishSidecarActorActivity(d: SidecarActorDelivery): Promise<void> {
+    const { activity, verifiedActorUri, envelope, activityType, isPublic, searchEventMeta, recipientCounts, runProviderEffects } = d;
+    // A later try exists only to read a relay post from its origin. If the relay was dropped meanwhile,
+    // the post is dropped too: never published unread in place of the post.
+    if (d.attempt > 0 && !this.isSubscribedRelayActor(verifiedActorUri)) {
+      metrics.apRelayHydration.inc({ outcome: "dropped", reason: "relay-unsubscribed" });
+      return;
+    }
+    // Only a relay we subscribed to may have its Announces fetched and published as relayed posts;
+    // anyone else posting to the relay inbox gets no fetch on their behalf.
+    const relayResult = runProviderEffects && this.isSubscribedRelayActor(verifiedActorUri)
+      ? await this.hydrateRelayAnnounce(activity, verifiedActorUri, envelope)
+      : null;
+    if (relayResult?.retry) {
+      this.scheduleRelayRetry(d);
+      return;
+    }
+    const relayHydrated = relayResult && !relayResult.suppressed ? relayResult : null;
+    const relaySuppressed = relayResult?.suppressed === true;
+    const publicPost = !relaySuppressed && (isPublic || relayHydrated !== null) && runProviderEffects;
+    // A limited server's posts stay out of public streams and out of Memory's public feed alike.
+    const limitedOrigin = publicPost && this.isLimitedPublicOrigin(activity, verifiedActorUri, activityType);
+    if (publicPost && !limitedOrigin) {
+      try {
+        await this.redpanda.publishToStream2({
+          activity: relayHydrated?.activity ?? activity,
+          actorUri: verifiedActorUri,
+          receivedAt: envelope.receivedAt,
+          path: envelope.path,
+          meta: relayHydrated?.meta ?? searchEventMeta,
+          delivery: {
+            forwarding: "bypassed",
+            recipientCount: recipientCounts.total,
+            localRecipientCount: recipientCounts.local,
+          },
+        });
+      } catch (err: any) {
+        logger.error("Failed to publish sidecar-actor activity to Stream2", {
+          envelopeId: envelope.envelopeId,
+          error: err.message,
+        });
+      }
+    }
+    // A post a relay passed on (the relay inbox): bring in its conversation and quoted post,
+    // and for a hashtag relay's first post, look again later for replies.
+    if (relayHydrated && runProviderEffects && this.config.conversationBackfillService) {
+      this.triggerConversationBackfill(activity, verifiedActorUri, envelope.envelopeId, relayHydrated.activity?.["object"]);
+    }
+    if (d.attempt === 0) {
+      logger.info("Inbound activity handled for sidecar actor", {
+        envelopeId: envelope.envelopeId,
+        path: envelope.path,
+        activityType,
+      });
+    }
+    if (publicPost && !limitedOrigin) {
+      const sent = relayHydrated?.activity ?? activity;
+      await this.forwardToMemory(sent, {
+        requestId: envelope.envelopeId,
+        source: verifiedActorUri,
+        counts: relayHydrated ? readOriginEngagementCounts((relayHydrated.activity as Record<string, unknown>)?.["object"]) : null,
+      });
+    }
+  }
+
+  private pendingRelayRetries = 0;
+  private readonly relayRetryTimers = new Set<ReturnType<typeof setTimeout>>();
+  /** Retries running now: a stopping worker waits for them as for its other jobs. */
+  private readonly runningRelayRetries = new Set<Promise<void>>();
+  private stopping = false;
+
+  /** Tries a relay post again after a wait; after the last try it is dropped, never passed on unread. */
+  private scheduleRelayRetry(d: SidecarActorDelivery): void {
+    const delay = RELAY_HYDRATION_RETRY_DELAYS_MS[d.attempt];
+    if (this.stopping) {
+      metrics.apRelayHydration.inc({ outcome: "dropped", reason: "stopping" });
+      return;
+    }
+    if (delay === undefined || this.pendingRelayRetries >= RELAY_HYDRATION_MAX_PENDING_RETRIES) {
+      metrics.apRelayHydration.inc({ outcome: "dropped", reason: delay === undefined ? "retries-exhausted" : "retry-queue-full" });
+      return;
+    }
+    this.pendingRelayRetries++;
+    metrics.apRelayHydration.inc({ outcome: "retry-scheduled", reason: `attempt-${d.attempt + 1}` });
+    const timer = setTimeout(() => {
+      this.relayRetryTimers.delete(timer);
+      this.pendingRelayRetries--;
+      if (this.stopping) return;
+      const running: Promise<void> = this.finishSidecarActorActivity({ ...d, attempt: d.attempt + 1 })
+        .catch((err: any) =>
+          logger.warn("Relay post retry failed (non-fatal)", {
+            envelopeId: d.envelope.envelopeId,
+            error: err?.message ?? String(err),
+          }),
+        )
+        .finally(() => this.runningRelayRetries.delete(running));
+      this.runningRelayRetries.add(running);
+    }, delay);
+    this.relayRetryTimers.add(timer);
+    timer.unref?.();
   }
 
   /**
@@ -2496,10 +2765,19 @@ export class InboundWorker {
         else logger.debug("Relay Announce not hydrated", details);
         // The post was looked at and refused (blocked author, not public, not
         // the post it claims to be), or another relay already brought it: the
-        // raw Announce must not reach a public stream in its place. Only a
-        // failed or skipped fetch leaves the raw Announce to go through.
+        // raw Announce must not reach a public stream in its place.
+        // A fetch that may pass (slow or busy origin, too many reads in flight) is tried again later.
+        // Any other refusal, a fetch the policy refused (a blocked or limited server) or a copy whose
+        // origin did not vouch for it included, suppresses the raw Announce: it carries no content,
+        // and Memory would otherwise fetch it itself, outside these checks.
+        if (
+          (outcome.status === "rejected" && outcome.retryable) ||
+          (outcome.status === "skipped" && outcome.reason === "saturated")
+        ) {
+          return RELAY_HYDRATION_RETRY;
+        }
         const suppress =
-          (outcome.status === "rejected" && outcome.reason !== "fetch-failed") ||
+          outcome.status === "rejected" ||
           (outcome.status === "skipped" && outcome.reason === "duplicate");
         return suppress ? RELAY_HYDRATION_SUPPRESSED : null;
       }
@@ -2529,7 +2807,8 @@ export class InboundWorker {
         relayActorUri,
         error: err?.message ?? String(err),
       });
-      return null;
+      // The claim was given back; an unread Announce is never passed on, so try again later.
+      return RELAY_HYDRATION_RETRY;
     }
   }
 
@@ -2546,9 +2825,22 @@ export class InboundWorker {
     return this.screenOriginObject(input, envelope.envelopeId);
   }
 
+  /**
+   * Limited servers (block-list "silence"): their posts still reach followers through the Pods, but stay out
+   * of public feeds, search and relays. Deletes and Undos still pass, so public copies are removed.
+   */
+  private isLimitedPublicOrigin(activity: any, actorUri: string, activityType: string): boolean {
+    if (activity?.type === "Delete" || activity?.type === "Undo") return false;
+    if (!isFederationLimited(actorUri)) return false;
+    metrics.inboundActivityPubActivities.inc({ stage: "limited_not_public", activity_type: activityType });
+    return true;
+  }
+
   /** Author screen for a post read from its origin rather than delivered by its author. */
   private async screenOriginObject(input: RelayObjectScreenInput, requestId: string): Promise<string | null> {
     if (await this.queue.isDomainBlocked(input.authorHost)) return "domain-blocked";
+    // Relayed, backfilled and hydrated posts are public by nature: a limited server's stay out.
+    if (isFederationLimited(input.authorHost)) return "limited";
 
     const subjectDecision = await evaluateActivityPubSubjectPolicy(
       this.config.getMrfAdminStore?.() ?? null,
@@ -2584,6 +2876,11 @@ export class InboundWorker {
     return null;
   }
 
+  private async readActorForConsent(actorUri: string): Promise<KeyDocumentFetchOutcome> {
+    return this.keyDocumentLoader.fetchDetailed(actorUri)
+      .catch((): KeyDocumentFetchOutcome => ({ ok: false, temporary: true, reason: "fetch-error" }));
+  }
+
   private async buildPublicSearchEventMeta(
     activity: any,
     actorUri: string,
@@ -2598,10 +2895,28 @@ export class InboundWorker {
       return undefined;
     }
 
-    const actorDocument = await this.fetchActorDocument(actorUri).catch(() => null);
+    // A profile that cannot be read right now is not an opt-out. Try once
+    // more, then record the choice as unknown rather than refused.
+    let actor = await this.readActorForConsent(actorUri);
+    if (!actor.ok && actor.temporary) {
+      await new Promise((resolve) => setTimeout(resolve, CONSENT_LOOKUP_RETRY_MS));
+      actor = await this.readActorForConsent(actorUri);
+    }
+    const actorUnavailable = !actor.ok && actor.temporary;
     const searchConsent = resolvePublicSearchConsent(searchableObject, {
-      attributedToActor: actorDocument,
+      attributedToActor: actor.ok ? actor.document : null,
+      actorUnavailable,
     });
+    if (searchConsent.unresolved) {
+      metrics.inboundActivityPubActivities.inc({
+        stage: "search_consent_unresolved",
+        activity_type: this.normalizeActivityType(activity?.type),
+      });
+      logger.warn("Author profile unavailable; search consent unknown for a public post", {
+        actorUri,
+        objectId: searchableObject["id"],
+      });
+    }
 
     return {
       isPublicActivity: true,
@@ -2706,6 +3021,7 @@ export function createInboundWorker(
     fedifyRuntimeIntegrationEnabled:
       process.env["ENABLE_FEDIFY_RUNTIME_INTEGRATION"] === "true",
     domain: process.env["DOMAIN"],
+    localActorOrigins: localActorOriginsFromEnv(process.env),
     ...overrides,
   };
 
@@ -2734,7 +3050,124 @@ function sameOrigin(a: string, b: string): boolean {
   }
 }
 
+/**
+ * The local actor an inbox path belongs to, e.g. "/users/alice/inbox" ->
+ * "https://<domain>/users/alice"; null for a shared inbox. Uses the public
+ * domain when set, otherwise the ActivityPods URL's origin (local dev, tests).
+ */
+/** REMOTE_FETCH_LOCAL_ACTOR_ORIGINS as a list of origins (empty when unset). */
+export function localActorOriginsFromEnv(env: NodeJS.ProcessEnv): string[] {
+  return (env["REMOTE_FETCH_LOCAL_ACTOR_ORIGINS"] ?? "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean);
+}
+
+const RECIPIENT_FIELDS = ["to", "cc", "bto", "bcc", "audience"] as const;
+
+function collectUris(value: unknown, out: string[]): void {
+  if (typeof value === "string") out.push(value);
+  else if (Array.isArray(value)) for (const item of value) collectUris(item, out);
+  else if (value && typeof value === "object") {
+    const id = (value as Record<string, unknown>)["id"];
+    if (typeof id === "string") out.push(id);
+  }
+}
+
+/**
+ * The local actor to sign a delivery's key fetch as. A server in secure mode only answers a signed read, and
+ * the Pod's signing API signs only for this provider's own Pod actors, so the signer is: the recipient the
+ * inbox path names; else a Pod actor (or the owner of a followers collection) the activity is addressed to;
+ * else null, and the loader falls back to the instance actor, then unsigned. Reading the unverified body here
+ * only chooses which of our own actors signs a GET; it grants nothing.
+ */
+export function localSignerForDelivery(
+  envelope: { path: string; body?: unknown },
+  config: { domain?: string | undefined; activityPodsUrl: string; localActorOrigins?: readonly string[] | undefined },
+): string | null {
+  const fromPath = localActorUriFromInboxPath(envelope.path, config.domain, config.activityPodsUrl);
+  if (fromPath) return fromPath;
+
+  const origins = new Set<string>();
+  for (const origin of config.localActorOrigins ?? []) {
+    try {
+      const url = new URL(origin);
+      if (url.protocol === "https:" || url.protocol === "http:") origins.add(url.origin);
+    } catch {
+      // ignore an unparseable origin
+    }
+  }
+  if (origins.size === 0) return null;
+  const toActor = (uri: string): string | null => {
+    try {
+      const url = new URL(uri);
+      if (!origins.has(url.origin) || url.search || url.hash || url.username || url.password) return null;
+      const match = url.pathname.match(/^\/([^/]+)(?:\/followers)?$/);
+      return match && match[1] ? `${url.origin}/${match[1]}` : null;
+    } catch {
+      return null;
+    }
+  };
+
+  // A per-user inbox on the Pod's own path layout (/<username>/inbox).
+  const podInbox = envelope.path.match(/^\/([^/?#]+)\/inbox$/);
+  if (podInbox && podInbox[1] && podInbox[1] !== "users") {
+    for (const origin of origins) return `${origin}/${podInbox[1]}`;
+  }
+
+  let activity: unknown = envelope.body;
+  if (typeof activity === "string") {
+    if (activity.length > 1024 * 1024) return null;
+    try {
+      activity = JSON.parse(activity);
+    } catch {
+      return null;
+    }
+  }
+  if (!activity || typeof activity !== "object") return null;
+  const record = activity as Record<string, unknown>;
+  const uris: string[] = [];
+  for (const field of RECIPIENT_FIELDS) collectUris(record[field], uris);
+  const object = record["object"];
+  if (object && typeof object === "object" && !Array.isArray(object)) {
+    for (const field of RECIPIENT_FIELDS) collectUris((object as Record<string, unknown>)[field], uris);
+  } else {
+    collectUris(object, uris);
+  }
+  for (const uri of uris.slice(0, 200)) {
+    const actor = toActor(uri);
+    if (actor) return actor;
+  }
+  return null;
+}
+
+export function localActorUriFromInboxPath(
+  inboxPath: string,
+  domain: string | undefined,
+  activityPodsUrl: string,
+): string | null {
+  const m = inboxPath.match(/^\/users\/([^/?#]+)\/inbox$/);
+  if (!m || !m[1]) return null;
+  const origin = domain
+    ? `https://${domain}`
+    : (() => {
+        try { return new URL(activityPodsUrl).origin; } catch { return null; }
+      })();
+  if (!origin) return null;
+  return `${origin}/users/${m[1]}`;
+}
+
 /** The shared inbox is taken at /inbox and /sharedInbox; ActivityPods serves it at /inbox. */
 export function toActivityPodsInboxPath(path: string): string {
   return path === "/sharedInbox" ? "/inbox" : path;
+}
+
+/** A fedi.buzz hashtag relay (https://relay.fedi.buzz/tag/<tag>), the relays followed for followed hashtags. */
+function isHashtagRelayActor(actorUri: string): boolean {
+  try {
+    const url = new URL(actorUri);
+    return url.protocol === "https:" && url.hostname === "relay.fedi.buzz" && url.pathname.startsWith("/tag/");
+  } catch {
+    return false;
+  }
 }

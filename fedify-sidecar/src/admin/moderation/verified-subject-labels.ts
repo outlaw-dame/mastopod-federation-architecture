@@ -66,7 +66,18 @@ export function evaluateVerifiedSubjectLabels(input: LabelEvaluationInput & {
   recordUri: string;
   recordCid: string;
 }): SubjectLabelResult {
+  if (typeof input.recordCid !== "string") return { status: "unavailable" };
   return evaluateLabels(input, { uri: input.recordUri, cid: input.recordCid });
+}
+
+/** Record labels for display when the caller knows the record URI but not which
+ * version (CID) it holds: labels pinned to any CID of the record count, and a
+ * newer label or negation for the same (src, uri, val) still supersedes an older
+ * one. Use evaluateVerifiedSubjectLabels wherever the exact version is known. */
+export function evaluateVerifiedRecordLabelsAnyVersion(input: LabelEvaluationInput & {
+  recordUri: string;
+}): SubjectLabelResult {
+  return evaluateLabels(input, { uri: input.recordUri });
 }
 
 /** Account discovery must not invent a post or CID to evaluate actor labels.
@@ -75,7 +86,7 @@ export function evaluateVerifiedAccountLabels(input: LabelEvaluationInput): Subj
   return evaluateLabels(input);
 }
 
-function evaluateLabels(input: LabelEvaluationInput, record?: { uri: string; cid: string }): SubjectLabelResult {
+function evaluateLabels(input: LabelEvaluationInput, record?: { uri: string; cid?: string }): SubjectLabelResult {
   const unavailable = { status: "unavailable" } as const;
   try {
     const { authorDid, expectedSources, snapshots, nowMs } = input;
@@ -86,9 +97,11 @@ function evaluateLabels(input: LabelEvaluationInput, record?: { uri: string; cid
     if (record) {
       if (typeof recordUri !== "string" ||
           !(isNativeAtDocumentUri(recordUri) || isNativeAtPostUri(recordUri)) ||
-          !recordUri.startsWith(`at://${authorDid}/`) ||
-          typeof recordCid !== "string" || recordCid.length > 256) return unavailable;
-      CID.parse(recordCid);
+          !recordUri.startsWith(`at://${authorDid}/`)) return unavailable;
+      if (recordCid !== undefined) {
+        if (typeof recordCid !== "string" || recordCid.length > 256) return unavailable;
+        CID.parse(recordCid);
+      }
     }
     if (!Array.isArray(expectedSources) || !Array.isArray(snapshots) ||
         expectedSources.length > MAX_SOURCES || snapshots.length !== expectedSources.length ||
@@ -123,8 +136,9 @@ function evaluateLabels(input: LabelEvaluationInput, record?: { uri: string; cid
           if (previousNegation === undefined || cts > previousNegation) negatedAt.set(key, cts);
           continue;
         }
-        if (label.cid !== undefined && label.cid !== recordCid) continue;
-        const scopedKey = JSON.stringify([key, label.cid ?? null]);
+        if (label.cid !== undefined && recordCid !== undefined && label.cid !== recordCid) continue;
+        // Without a known record version, labels on any version of it share one slot.
+        const scopedKey = JSON.stringify([key, recordCid === undefined ? null : label.cid ?? null]);
         const previous = positive.get(scopedKey);
         // A newer positive supersedes the earlier one. Equal timestamps
         // with conflicting expiration cannot establish an unambiguous state.

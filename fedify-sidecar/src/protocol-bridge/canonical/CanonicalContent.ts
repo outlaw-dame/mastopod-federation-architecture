@@ -124,6 +124,22 @@ export interface CanonicalContent {
   externalUrl?: string | null;
   /** Pre-fetched OpenGraph link preview for the primary URL in this content. */
   linkPreview?: CanonicalLinkPreview | null;
+  /**
+   * What the author said about the post's safety, on either network: a sensitive
+   * flag (ActivityPub `sensitive`), a content warning (ActivityPub `summary` on a
+   * Note) and ATProto self-labels. Absent when the author said nothing. Not a
+   * moderation decision: labelers' labels and viewer settings stay separate.
+   */
+  contentSafety?: CanonicalContentSafety | null;
+}
+
+export interface CanonicalContentSafety {
+  /** The author marked the post (or its media) sensitive. */
+  sensitive: boolean;
+  /** The content warning / spoiler text the post is folded behind, plain text. */
+  contentWarning: string | null;
+  /** ATProto self-label values (com.atproto.label.defs#selfLabels), e.g. "nudity". */
+  selfLabels: string[];
 }
 
 export function createParagraphBlocks(text: string): CanonicalBlock[] {

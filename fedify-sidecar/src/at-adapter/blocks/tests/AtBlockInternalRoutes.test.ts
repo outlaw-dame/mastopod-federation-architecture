@@ -155,6 +155,110 @@ describe("ATProto block internal routes", () => {
   });
 });
 
+describe("list members for the Pod (POST /api/internal/atproto/lists/members)", () => {
+  const OWNER_DID = "did:plc:listowner";
+  function membership(overrides: Record<string, unknown> = {}) {
+    return {
+      uri: LIST,
+      ownerDid: OWNER_DID,
+      exists: true,
+      purpose: "app.bsky.graph.defs#modlist",
+      name: "Spam",
+      cid: "bafylist",
+      isModlist: true,
+      items: new Map(),
+      memberCounts: new Map([["did:plc:spam1", 1], [OWNER_DID, 1], ["did:plc:spam2", 2]]),
+      complete: true,
+      fetchedAt: "2026-12-21T10:00:00.000Z",
+      ...overrides,
+    };
+  }
+
+  function server(resolved: unknown, resolveListUri = vi.fn(async (input: unknown) => {
+    if (input === LIST || input === "https://bsky.app/profile/spam.example/lists/3kmod") return LIST;
+    if (input === "at://gone.example/app.bsky.graph.list/3k") throw new AtBlockWriteError(404, "SubjectNotFound", "Handle gone.example does not resolve");
+    throw new AtBlockWriteError(400, "InvalidList", "Not a list");
+  })) {
+    const app = Fastify();
+    const resolve = vi.fn(async () => resolved as any);
+    registerAtBlockInternalRoutes(app, {
+      bearerToken: TOKEN,
+      writeService: {} as any,
+      relations: {} as any,
+      identityRepo: {} as any,
+      listMembers: { resolveListUri: resolveListUri as any, resolve },
+    });
+    return { app, resolve };
+  }
+  const post = (app: ReturnType<typeof Fastify>, payload: Record<string, unknown>, headers: Record<string, string> = auth) =>
+    app.inject({ method: "POST", url: "/api/internal/atproto/lists/members", headers, payload });
+
+  it("needs the internal token, and is not there without the list reader", async () => {
+    const { app: withLists, resolve } = server(membership());
+    expect((await post(withLists, { list: LIST }, {})).statusCode).toBe(401);
+    expect(resolve).not.toHaveBeenCalled();
+    expect((await post(app().server, { list: LIST })).statusCode).toBe(404);
+  });
+
+  it("answers a moderation list's members (never its owner), from an at:// URI or a bsky.app link", async () => {
+    const { app, resolve } = server(membership());
+    const res = await post(app, { list: "https://bsky.app/profile/spam.example/lists/3kmod" });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers["cache-control"]).toBe("no-store");
+    expect(res.json()).toEqual({
+      listUri: LIST,
+      name: "Spam",
+      purpose: "app.bsky.graph.defs#modlist",
+      members: ["did:plc:spam1", "did:plc:spam2"],
+      memberCount: 2,
+      complete: true,
+    });
+    expect(resolve).toHaveBeenCalledWith(LIST);
+  });
+
+  it("is bounded: a limit, or a read that stopped at its bound, answers complete: false", async () => {
+    expect((await post(server(membership()).app, { list: LIST, limit: 1 })).json()).toMatchObject({
+      members: ["did:plc:spam1"],
+      memberCount: 2,
+      complete: false,
+    });
+    expect((await post(server(membership({ complete: false })).app, { list: LIST })).json()).toMatchObject({
+      members: ["did:plc:spam1", "did:plc:spam2"],
+      complete: false,
+    });
+    for (const limit of [0, -1, 1.5, "many"]) {
+      expect((await post(server(membership()).app, { list: LIST, limit })).statusCode).toBe(400);
+    }
+  });
+
+  it("answers no members for a list that is not a moderation list", async () => {
+    const curated = membership({ purpose: "app.bsky.graph.defs#curatelist", isModlist: false, memberCounts: new Map() });
+    expect((await post(server(curated).app, { list: LIST })).json()).toEqual({
+      listUri: LIST,
+      name: "Spam",
+      purpose: "app.bsky.graph.defs#curatelist",
+      members: [],
+      memberCount: 0,
+      complete: true,
+    });
+  });
+
+  it("answers 400 InvalidList, 404 ListNotFound and 502 ListUnavailable", async () => {
+    const bad = await post(server(membership()).app, { list: "nope" });
+    expect(bad.statusCode).toBe(400);
+    expect(bad.json().error).toBe("InvalidList");
+    const missing = await post(server(membership({ exists: false })).app, { list: LIST });
+    expect(missing.statusCode).toBe(404);
+    expect(missing.json().error).toBe("ListNotFound");
+    const noOwner = await post(server(membership()).app, { list: "at://gone.example/app.bsky.graph.list/3k" });
+    expect(noOwner.statusCode).toBe(404);
+    expect(noOwner.json().error).toBe("ListNotFound");
+    const unreadable = await post(server(null).app, { list: LIST });
+    expect(unreadable.statusCode).toBe(502);
+    expect(unreadable.json().error).toBe("ListUnavailable");
+  });
+});
+
 describe("AtBlockPodNotifier", () => {
   const event = {
     event: "block.created" as const,

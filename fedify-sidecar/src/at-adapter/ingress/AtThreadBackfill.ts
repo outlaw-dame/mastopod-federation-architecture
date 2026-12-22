@@ -38,6 +38,9 @@ import { createHash } from "node:crypto";
 import type { AtIngressHttpClient } from "./AtIngressHttpClient.js";
 import type { ProvenRecord } from "./ProductionAtCommitVerifier.js";
 
+/** At most this many quoted posts are being read at once. */
+const MAX_QUOTES_IN_FLIGHT = 8;
+
 export const POST_COLLECTION = "app.bsky.feed.post";
 
 export interface AtPostCounts {
@@ -83,7 +86,7 @@ export interface AtThreadPost {
   counts?: AtPostCounts;
 }
 
-export type AtThreadRoute = "parent" | "root" | "thread";
+export type AtThreadRoute = "parent" | "root" | "thread" | "quote";
 
 export interface AtThreadBackfillDeps {
   fetchRecord(did: string, collection: string, rkey: string): Promise<AtRecordFetchResult>;
@@ -126,6 +129,22 @@ export function parseAtUri(uri: unknown): { did: string; collection: string; rke
 }
 
 /** The `reply.parent` and `reply.root` at-uris of a post record, when it is a reply. */
+/** The at:// URI of the post a post quotes, if it quotes a post. */
+export function quotedUriOf(record: Record<string, unknown> | null | undefined): string | null {
+  const embed = record?.["embed"];
+  if (!embed || typeof embed !== "object") return null;
+  const type = (embed as Record<string, unknown>)["$type"];
+  const holder = type === "app.bsky.embed.record"
+    ? (embed as Record<string, unknown>)["record"]
+    : type === "app.bsky.embed.recordWithMedia"
+      ? ((embed as Record<string, unknown>)["record"] as Record<string, unknown> | undefined)?.["record"]
+      : null;
+  const uri = holder && typeof holder === "object" ? (holder as Record<string, unknown>)["uri"] : null;
+  if (typeof uri !== "string") return null;
+  const parsed = parseAtUri(uri);
+  return parsed && parsed.collection === POST_COLLECTION ? uri : null;
+}
+
 export function replyRefsOf(record: Record<string, unknown> | null | undefined): { parent: string; root: string } | null {
   const reply = record?.["reply"];
   if (!reply || typeof reply !== "object") return null;
@@ -138,6 +157,8 @@ export function replyRefsOf(record: Record<string, unknown> | null | undefined):
 export class AtThreadBackfill {
   private readonly limits: AtThreadBackfillLimits;
   private running = 0;
+  /** Quoted-post reads in flight; more are dropped (a quoted post is also read when someone opens it). */
+  private quoting = 0;
 
   constructor(private readonly deps: AtThreadBackfillDeps) {
     this.limits = { ...DEFAULT_AT_THREAD_BACKFILL_LIMITS, ...definedOnly(deps.limits ?? {}) };
@@ -159,6 +180,47 @@ export class AtThreadBackfill {
       return null;
     } finally {
       this.running--;
+    }
+  }
+
+  /**
+   * The second look at a first post that came in some time ago (see
+   * ConversationRecheck): its thread's replies, from their authors' PDSes.
+   */
+  async triggerFromRoot(rootUri: string): Promise<number | null> {
+    const parsed = parseAtUri(rootUri);
+    if (!parsed || parsed.collection !== POST_COLLECTION) return null;
+    if (this.running >= this.limits.maxConcurrentPasses) {
+      this.emit({ kind: "pass", outcome: "skipped-busy" });
+      return null;
+    }
+    this.running++;
+    try {
+      return await this.runPass(rootUri, { parent: rootUri, root: rootUri });
+    } catch {
+      this.emit({ kind: "pass", outcome: "error" });
+      return null;
+    } finally {
+      this.running--;
+    }
+  }
+
+  /**
+   * The post a post quotes (app.bsky.embed.record, or recordWithMedia), read
+   * once from its author's PDS: one step, its own quotes are not followed.
+   */
+  async fetchQuoted(record: Record<string, unknown> | null | undefined): Promise<boolean> {
+    const uri = quotedUriOf(record);
+    if (!uri) return false;
+    if (this.quoting >= MAX_QUOTES_IN_FLIGHT) {
+      this.emit({ kind: "pass", outcome: "skipped-busy" });
+      return false;
+    }
+    this.quoting++;
+    try {
+      return await this.safely(() => this.fetchAndPublish(uri, "quote", undefined));
+    } finally {
+      this.quoting--;
     }
   }
 

@@ -46,6 +46,12 @@ export interface ApRelaySubscriptionConfig {
   /** Validated relay actor URLs to follow. */
   relayActorUrls: string[];
   /**
+   * More relays to follow, asked again on every pass: the fedi.buzz tag relays
+   * for the hashtags people follow. A relay that drops out of this list is
+   * unfollowed like one removed from the configuration.
+   */
+  dynamicRelayActorUrls?: () => Promise<string[]>;
+  /**
    * The local ActivityPub actor URI used as the Follow sender.
    * Must be an actor whose private key is held by ActivityPods so the
    * outbound worker can sign the delivery.
@@ -338,7 +344,12 @@ export function resolveRelayActorUrls(raw: string | undefined): string[] {
 // ---------------------------------------------------------------------------
 
 export class ApRelaySubscriptionService {
-  private readonly relayActorUrls: string[];
+  private readonly staticRelayActorUrls: string[];
+  private readonly dynamicRelayActorUrls: (() => Promise<string[]>) | null;
+  /** The configured relays plus the dynamic ones from the last pass. */
+  private relayActorUrls: string[];
+  private passTimer: ReturnType<typeof setTimeout> | null = null;
+  private passRunning: Promise<void> | null = null;
   private readonly localActorUri: string;
   private readonly domain: string;
   private readonly resubscribeIntervalMs: number;
@@ -366,7 +377,9 @@ export class ApRelaySubscriptionService {
     this.queue = queue;
     this.localActorUri = config.localActorUri;
     this.domain = config.domain;
-    this.relayActorUrls = config.relayActorUrls;
+    this.staticRelayActorUrls = config.relayActorUrls;
+    this.dynamicRelayActorUrls = config.dynamicRelayActorUrls ?? null;
+    this.relayActorUrls = [...config.relayActorUrls];
     this.resubscribeIntervalMs = config.resubscribeIntervalMs ?? DEFAULT_RESUBSCRIBE_INTERVAL_MS;
     this.followStalenessMs = config.followStalenessMs ?? DEFAULT_FOLLOW_STALENESS_MS;
     this.maxFetchAttempts = config.maxFetchAttempts ?? DEFAULT_MAX_FETCH_ATTEMPTS;
@@ -423,11 +436,31 @@ export class ApRelaySubscriptionService {
     }
   }
 
+  /**
+   * Runs a subscription pass soon (once, however often it is asked within the
+   * delay), so a newly followed hashtag's relay is followed within a minute
+   * rather than at the next daily pass.
+   */
+  requestPass(delayMs = 30_000): void {
+    if (!this.started || this.passTimer) return;
+    this.passTimer = setTimeout(() => {
+      this.passTimer = null;
+      this.runSubscriptionPass().catch((err) => {
+        this.logger.error("[relay] Requested subscription pass error", { err: String(err) });
+      });
+    }, delayMs);
+    if (this.passTimer.unref) this.passTimer.unref();
+  }
+
   /** Stop the periodic re-subscription timer. */
   shutdown(): void {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    if (this.passTimer) {
+      clearTimeout(this.passTimer);
+      this.passTimer = null;
     }
     this.started = false;
   }
@@ -441,7 +474,28 @@ export class ApRelaySubscriptionService {
    * (either first-time or stale) and, if so, send it.
    */
   private async runSubscriptionPass(): Promise<void> {
+    // One pass at a time: a requested pass that lands during the daily one waits for it.
+    while (this.passRunning) await this.passRunning.catch(() => undefined);
+    this.passRunning = this.subscriptionPass();
+    try {
+      await this.passRunning;
+    } finally {
+      this.passRunning = null;
+    }
+  }
+
+  private async subscriptionPass(): Promise<void> {
     const now = Date.now();
+    if (this.dynamicRelayActorUrls) {
+      try {
+        const dynamic = await this.dynamicRelayActorUrls();
+        this.relayActorUrls = [...new Set([...this.staticRelayActorUrls, ...dynamic])];
+        this.acceptedTargetsCache = null;
+      } catch (err) {
+        // Keep the last list: unfollowing every tag relay because Valkey was slow would lose posts.
+        this.logger.warn("[relay] Could not read the tag relays; keeping the last list", { err: String(err) });
+      }
+    }
     await this.unsubscribeRemovedRelays();
     for (const relayActorUrl of this.relayActorUrls) {
       try {

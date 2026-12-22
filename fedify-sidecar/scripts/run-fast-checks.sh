@@ -24,6 +24,8 @@ npm exec -- vitest run \
   src/adsp/tests/RemoteFixtureRunner.test.ts \
   src/adsp/tests/RemoteFixtureSettlement.test.ts \
   src/queue/tests/RedisStreamsQueue.test.ts \
+  src/federation-blocks/FederationBlocks.test.ts \
+  src/content-terms/ContentTerms.test.ts \
   src/queue/consumer-poll-progress.test.ts \
   src/metrics/queue-scrape-snapshot.test.ts \
   src/queue/tests/RedisStreamPayloadCodec.test.ts \
@@ -91,6 +93,8 @@ npm exec -- vitest run \
   src/admin/moderation/label-emitter.test.ts \
   src/admin/moderation/verified-subject-labels.test.ts \
   src/admin/moderation/external-label-snapshot.test.ts \
+  src/admin/moderation/app-label-lookup.test.ts \
+  src/protocol-bridge/tests/ProtocolBridgeContentSafety.test.ts \
   src/mrf/ActivityPubSubjectPolicy.test.ts \
   src/admin/mrf/community-safety-profile.test.ts \
   src/mrf/KeywordFilterPolicy.test.ts \
@@ -170,8 +174,18 @@ npm exec -- vitest run \
   src/search/tests/Os3SearchPolicy.test.ts \
   src/search/tests/PublicLexicalSearchBoundary.test.ts \
   src/utils/tests/searchConsent.test.ts \
+  src/discovery/discovery.test.ts \
+  src/discovery/FollowedTags.test.ts \
+  src/at-adapter/tests/AtIngressFollowedTags.test.ts \
+  src/federation/conversation-backfill/ConversationRecheck.test.ts \
+  src/at-adapter/tests/AtThreadBackfill.test.ts \
+  src/delivery/tests/ConversationBackfillInbound.test.ts \
   src/search/tests/SearchIndexerService.test.ts \
   src/search/tests/BridgedCopies.test.ts \
+  src/search/tests/ApOriginFetchProjection.test.ts \
+  src/search/tests/Phase5_25Acceptance.test.ts \
+  src/admin/moderation/label-projection-worker.test.ts \
+  src/delivery/tests/Stream1LocalObservationAuthority.test.ts \
   src/protocol-bridge/tests/BridgedTargets.test.ts
 
 # Exercise account route CAS, delegated signup, SAI bootstrap and recovery in

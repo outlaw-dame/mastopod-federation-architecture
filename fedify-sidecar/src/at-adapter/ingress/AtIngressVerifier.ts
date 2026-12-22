@@ -24,7 +24,7 @@
  * Ref: https://atproto.com/specs/event-stream (verification rules)
  */
 
-import { POST_COLLECTION, replyRefsOf, type AtPostCounts, type AtThreadBackfill, type AtThreadPost } from './AtThreadBackfill.js';
+import { POST_COLLECTION, quotedUriOf, replyRefsOf, type AtPostCounts, type AtThreadBackfill, type AtThreadPost } from './AtThreadBackfill.js';
 import {
   AtAccountStatus,
   AtFirehoseRawEnvelope,
@@ -43,7 +43,7 @@ import type {
   AtIngressRelevanceDecision,
   AtIngressRelevancePolicy,
 } from './AtIngressRelevancePolicy.js';
-import { LONG_FORM_DOCUMENT_COLLECTIONS } from './AtIngressRelevancePolicy.js';
+import { LONG_FORM_DOCUMENT_COLLECTIONS, STARTER_PACK_REASON } from './AtIngressRelevancePolicy.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -200,6 +200,16 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
   /** Conversation backfill, started by verified replies (see AtThreadBackfill). */
   setThreadBackfill(threadBackfill: AtThreadBackfill | null): void {
     this.threadBackfill = threadBackfill;
+  }
+
+  private scheduleRecheck: ((uri: string) => void) | null = null;
+
+  /**
+   * A second look, later, at first posts taken in only for a followed hashtag:
+   * nobody here follows their authors, so their replies won't reach us otherwise.
+   */
+  setConversationRecheck(schedule: ((uri: string) => void) | null): void {
+    this.scheduleRecheck = schedule;
   }
 
   /**
@@ -460,6 +470,18 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     {
       let publishedInteraction = false;
       for (const op of ops) {
+        // Content terms on post edits (creates go through the full spam evaluation below).
+        if (this.spamEvaluator && op.record && op.action === 'update' && op.collection === 'app.bsky.feed.post') {
+          const edited = buildEnvelopeFromAT({ did, collection: op.collection, rkey: op.rkey, record: op.record });
+          const termDecision = edited
+            ? this.spamEvaluator.screenAtContentTerms(edited, op.record as Record<string, unknown>)
+            : null;
+          if (termDecision) {
+            console.info('[AtIngressVerifier] AT post edit suppressed by content terms', { did, rkey: op.rkey });
+            continue;
+          }
+        }
+
         // Spam evaluation: post creates and long-form document writes.
         if (
           this.spamEvaluator &&
@@ -478,7 +500,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           if (envelope_) {
             let spamDecision: import('../../mrf/SpamEvaluator.js').SpamDecision | null = null;
             try {
-              spamDecision = await this.spamEvaluator.evaluateAt(envelope_);
+              spamDecision = await this.spamEvaluator.evaluateAt(envelope_, { record: op.record as Record<string, unknown> });
             } catch (err) {
               // Fail-open: spam check errors must not drop legitimate content.
               console.warn(`[AtIngressVerifier] Spam evaluation error for ${did}/${op.rkey}:`, err);
@@ -501,7 +523,9 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           source: envelope.source,
           ...(backfill
             ? { admission: 'thread_backfill' as const }
-            : decision.reason === 'standard_site_document' ? { admission: 'standard_site' as const } : {}),
+            : decision.reason === 'standard_site_document' ? { admission: 'standard_site' as const }
+              : decision.reason === 'followed_tag_post' ? { admission: 'followed_tag' as const }
+                : decision.reason === STARTER_PACK_REASON ? { admission: 'starter_pack' as const } : {}),
           ...(recovered ? { recovered: true as const } : {}),
           commit: {
             rev,
@@ -529,6 +553,15 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           replyRefsOf(op.record)
         ) {
           void this.threadBackfill.triggerFromReply({ did, rkey: op.rkey, record: op.record });
+        }
+
+        // The post it quotes, from its author's PDS (one step), and a later look
+        // at a tagged first post's replies.
+        if (this.threadBackfill && !backfill && op.action === 'create' && op.collection === POST_COLLECTION && op.record) {
+          if (quotedUriOf(op.record)) void this.threadBackfill.fetchQuoted(op.record);
+          if (decision.reason === 'followed_tag_post' && !replyRefsOf(op.record) && this.scheduleRecheck) {
+            this.scheduleRecheck(`at://${did}/${POST_COLLECTION}/${op.rkey}`);
+          }
         }
 
         if (this.commitObserver) {

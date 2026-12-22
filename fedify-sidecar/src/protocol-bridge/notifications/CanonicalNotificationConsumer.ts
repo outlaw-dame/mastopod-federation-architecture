@@ -84,6 +84,8 @@ const MAX_QUARANTINE_RAW_BYTES = 262144;
  * quarantine is disabled. Matches the durable receipt's queuedRecipients bound.
  */
 export const MAX_NOTIFICATION_MENTIONS = 64;
+/** Characters of post text sent with a notification: enough for an excerpt, never the whole post. */
+export const MAX_NOTIFICATION_TEXT = 1000;
 const DEAD_LETTER_REASON = new Set([
   "EMPTY_RECORD", "INVALID_JSON", "INVALID_EVENT",
   "INVALID_PAYLOAD", "PERMANENT_HTTP_REJECTION"
@@ -92,6 +94,7 @@ const CANONICAL_KINDS = new Set<CanonicalV1Event["kind"]>([
   "PostCreate", "PostEdit", "PostDelete", "PostInteractionPolicyUpdate",
   "PollCreate", "PollEdit", "PollDelete", "PollVoteAdd",
   "ReactionAdd", "ReactionRemove", "ShareAdd", "ShareRemove",
+  "PinAdd", "PinRemove",
   "FollowAdd", "FollowRemove", "ProfileUpdate", "AccountState",
   "ReportCreate", "DirectMessage",
 ]);
@@ -140,6 +143,12 @@ export interface CanonicalNotificationPayload {
    * ActivityPods sends a mention notification to each.
    */
   mentions?: string[];
+  /** The post a PostCreate replies to: ActivityPods notifies its owner. */
+  inReplyTo?: CanonicalV1Event["inReplyTo"];
+  /** The post a PostCreate quotes: ActivityPods notifies its owner. */
+  quoteOf?: CanonicalV1Event["quoteOf"];
+  /** A plain-text excerpt for the notification (bounded). */
+  content?: { text: string };
   createdAt: string;
 }
 
@@ -432,6 +441,12 @@ export class CanonicalNotificationConsumer {
 
     if (event.object) payload.object = event.object;
     if (event.subject) payload.subject = event.subject;
+    if (event.inReplyTo) payload.inReplyTo = event.inReplyTo;
+    if (event.quoteOf) payload.quoteOf = event.quoteOf;
+    const plaintext = event.content?.plaintext;
+    if (typeof plaintext === "string" && plaintext.length > 0) {
+      payload.content = { text: plaintext.slice(0, MAX_NOTIFICATION_TEXT) };
+    }
     if (event.mentions && event.mentions.length > 0) {
       const distinct = [...new Set(event.mentions)];
       if (distinct.length > MAX_NOTIFICATION_MENTIONS) {

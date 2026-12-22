@@ -1,0 +1,39 @@
+import Fastify from "fastify";
+import { describe, expect, it, vi } from "vitest";
+import { registerConversationRefreshRoute } from "./routes.js";
+
+const TOKEN = "t".repeat(40);
+
+function app(refresh: (postId: string) => "started" | "unavailable" | "invalid" = () => "started") {
+  const server = Fastify();
+  const spy = vi.fn(refresh);
+  registerConversationRefreshRoute(server, { token: TOKEN, refresh: spy });
+  return { server, spy };
+}
+
+const post = (server: ReturnType<typeof Fastify>, body: unknown, auth = `Bearer ${TOKEN}`) =>
+  server.inject({ method: "POST", url: "/internal/ap/conversation/refresh", headers: { authorization: auth }, payload: body as any });
+
+describe("POST /internal/ap/conversation/refresh", () => {
+  it("starts a refresh for the sidecar token's holder", async () => {
+    const { server, spy } = app();
+    const res = await post(server, { postId: "https://origin.example/notes/1" });
+    expect(res.statusCode).toBe(202);
+    expect(res.json()).toEqual({ status: "started" });
+    expect(spy).toHaveBeenCalledWith("https://origin.example/notes/1");
+  });
+
+  it("refuses anyone without the token", async () => {
+    const { server, spy } = app();
+    expect((await post(server, { postId: "https://origin.example/notes/1" }, "Bearer wrong")).statusCode).toBe(401);
+    expect((await post(server, { postId: "https://origin.example/notes/1" }, "")).statusCode).toBe(401);
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("refuses a missing or invalid post, and says when backfill is off", async () => {
+    expect((await post(app().server, {})).statusCode).toBe(400);
+    expect((await post(app().server, { postId: 7 })).statusCode).toBe(400);
+    expect((await post(app(() => "invalid").server, { postId: "http://x.example/1" })).statusCode).toBe(400);
+    expect((await post(app(() => "unavailable").server, { postId: "https://x.example/1" })).statusCode).toBe(503);
+  });
+});

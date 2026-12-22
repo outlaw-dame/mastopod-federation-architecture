@@ -414,3 +414,60 @@ describe("HttpAtSyncRebuilder.fetchProvenRecord", () => {
     expect(await rebuilder.fetchProvenRecord(DID, "app.bsky.feed.post", "3jzfcijpj2z2z")).toEqual({ status: "absent", rev: "" });
   });
 });
+
+describe("HttpAtSyncRebuilder.listOriginRecords", () => {
+  const LIST_URL = "https://pds.example.com/xrpc/com.atproto.repo.listRecords?repo=did%3Aplc%3Aalice&collection=app.bsky.graph.listitem&limit=100";
+
+  it("lists a collection from the DID's own PDS, keeping only that repo's records of that collection", async () => {
+    const { publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    const publicJwk = publicKey.export({ format: "jwk" }) as Record<string, unknown>;
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === PLC) return jsonResponse(didDocument(publicJwk));
+      if (url === LIST_URL) {
+        return jsonResponse({
+          cursor: "next",
+          records: [
+            { uri: `at://${DID}/app.bsky.graph.listitem/1`, cid: "bafyone", value: { subject: "did:plc:bob" } },
+            { uri: "at://did:plc:mallory/app.bsky.graph.listitem/2", cid: "bafytwo", value: { subject: "did:plc:eve" } },
+            { uri: `at://${DID}/app.bsky.feed.post/3`, cid: "bafythree", value: { text: "x" } },
+          ],
+        });
+      }
+      return new Response("{}", { status: 404, headers: { "content-type": "application/json" } });
+    });
+    const rebuilder = makeRebuilder(fetchImpl, new InMemoryAtprotoRepoRegistry());
+    const page = await rebuilder.listOriginRecords(DID, "app.bsky.graph.listitem", { limit: 100 });
+    expect(page).toEqual({
+      status: "found",
+      records: [{ uri: `at://${DID}/app.bsky.graph.listitem/1`, cid: "bafyone", value: { subject: "did:plc:bob" } }],
+      cursor: "next",
+      pdsEndpoint: "https://pds.example.com",
+    });
+  });
+
+  it("never contacts a blocked PDS host", async () => {
+    const { publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    const publicJwk = publicKey.export({ format: "jwk" }) as Record<string, unknown>;
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) =>
+      String(input) === PLC ? jsonResponse(didDocument(publicJwk)) : new Response("{}", { status: 500 }));
+    const identityResolver = new HttpAtIdentityResolver({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      resolveTxtImpl: vi.fn().mockResolvedValue([]),
+      maxAttempts: 1,
+    });
+    const rebuilder = new HttpAtSyncRebuilder({
+      repoRegistry: new InMemoryAtprotoRepoRegistry(),
+      identityResolver,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      maxAttempts: 1,
+      isBlockedHost: async (host) => host === "pds.example.com",
+    });
+    expect(await rebuilder.listOriginRecords(DID, "app.bsky.graph.listitem")).toEqual({
+      status: "failed",
+      reason: "PDS host blocked",
+      pdsHost: "pds.example.com",
+    });
+    expect(fetchImpl.mock.calls.map((call) => String(call[0]))).toEqual([PLC]);
+  });
+});

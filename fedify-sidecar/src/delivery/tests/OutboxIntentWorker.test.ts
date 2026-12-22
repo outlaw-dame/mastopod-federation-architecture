@@ -12,6 +12,8 @@ import {
 import type { OutboxIntent } from "../../queue/sidecar-redis-queue.js";
 import { DEFAULT_ACTIVITYPUB_OUTBOUND_DELIVERY_POLICY } from "../../protocol-bridge/projectors/activitypub/ActivityPubDeliveryPolicy.js";
 import { APDM_OUTBOX_INTENT_MAX_AGE_MS } from "../apdm-replay-horizon.js";
+import { ContentTermScreen } from "../../content-terms/ContentTermScreen.js";
+import { ContentTermFilter, resolveContentTermConfig } from "../../content-terms/ContentTermFilter.js";
 
 class TestOutboxIntentWorker extends OutboxIntentWorker {
   async runIntent(messageId: string, intent: OutboxIntent): Promise<void> {
@@ -111,6 +113,31 @@ function expectCalledBefore(first: ReturnType<typeof vi.fn>, second: ReturnType<
 }
 
 describe("OutboxIntentWorker", () => {
+  it("withdraws the public copy, by id only, when an edit makes a post private", async () => {
+    const redpanda = makeRedpanda();
+    const worker = new TestOutboxIntentWorker(makeQueue(), redpanda, makeConfig());
+    const base = makeIntent();
+    const followers = [`${base.actorUri}/followers`];
+    const objectId = new URL("/notes/private-now", base.actorUri).toString();
+    const edit = (type: string): OutboxIntent => ({
+      ...base,
+      targets: [], // nobody on another server follows the author
+      activity: JSON.stringify({ id: base.activityId, type, actor: base.actorUri, to: followers,
+        object: { id: objectId, type: "Note", attributedTo: base.actorUri, content: "secret", to: followers } }),
+      meta: { visibility: "followers", isPublicActivity: false } as any,
+    });
+
+    await worker.runIntent("msg-private", edit("Update"));
+    expect(redpanda.publishToStream1).not.toHaveBeenCalled();
+    expect(redpanda.publishTombstone).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ objectId, actorUri: base.actorUri, reason: "made_private" }),
+    );
+    expect(JSON.stringify(redpanda.publishTombstone.mock.calls)).not.toContain("secret");
+
+    await worker.runIntent("msg-new-private", edit("Create"));
+    expect(redpanda.publishTombstone).toHaveBeenCalledTimes(1);
+  });
+
   it("publishes the event log and atomically fans out outbound jobs on success", async () => {
     const queue = makeQueue();
     const redpanda = makeRedpanda();
@@ -144,6 +171,28 @@ describe("OutboxIntentWorker", () => {
     expect(queue.ack).toHaveBeenCalledWith("outbox_intent", "msg-001");
     expect(queue.enqueueOutboxIntent).not.toHaveBeenCalled();
     expect(queue.moveToDlq).not.toHaveBeenCalled();
+  });
+
+  it("withholds our user's post that matches an enforced content term from every destination", async () => {
+    const queue = makeQueue();
+    const redpanda = makeRedpanda();
+    const contentTerms = new ContentTermScreen(new ContentTermFilter(resolveContentTermConfig({
+      CONTENT_TERMS: "Hello", CONTENT_TERMS_MODE: "enforce",
+    })));
+    const worker = new TestOutboxIntentWorker(queue, redpanda, makeConfig({ contentTerms }));
+
+    await worker.runIntent("msg-001", makeIntent());
+
+    expect(redpanda.publishToStream1).not.toHaveBeenCalled();
+    expect(queue.enqueueOutboundBatchForIntent).not.toHaveBeenCalled();
+    expect(queue.markOutboxIntentCompleted).toHaveBeenCalledWith("intent-001");
+    expect(queue.ack).toHaveBeenCalledWith("outbox_intent", "msg-001");
+
+    // Report-only, the same post goes out as usual.
+    const reportQueue = makeQueue();
+    const reportOnly = new ContentTermScreen(new ContentTermFilter(resolveContentTermConfig({ CONTENT_TERMS: "Hello" })));
+    await new TestOutboxIntentWorker(reportQueue, makeRedpanda(), makeConfig({ contentTerms: reportOnly })).runIntent("msg-002", makeIntent());
+    expect(reportQueue.enqueueOutboundBatchForIntent).toHaveBeenCalledTimes(1);
   });
 
   it("deduplicates recipients only when ActivityPods supplied the same exact shared inbox", async () => {

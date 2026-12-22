@@ -34,6 +34,12 @@ import {
   createVerifiedInboundEnvelope,
 } from "./queue/sidecar-redis-queue.js";
 import { createSigningClient } from "./signing/signing-client.js";
+import {
+  SignatureFormatMemory,
+  defaultSignatureFormatMemory,
+  isOutboundRfc9421Enabled,
+  setDefaultSignatureFormatMemory,
+} from "./signing/signature-format-memory.js";
 import { createRedPandaProducer } from "./streams/redpanda-producer.js";
 import { bearerTokenMatches } from "./security/bearer-token.js";
 import { createSearchIndexerService, SearchIndexerService } from "./search/service/SearchIndexerService.js";
@@ -48,7 +54,10 @@ import {
 } from "./streams/redpanda-topic-governance.js";
 import { createOutboundWorker, OutboundWorker } from "./delivery/outbound-worker.js";
 import { renderHandlerProgressMetrics } from "./delivery/handler-progress.js";
-import { createInboundWorker, InboundWorker } from "./delivery/inbound-worker.js";
+import { createInboundWorker, InboundWorker, localActorOriginsFromEnv } from "./delivery/inbound-worker.js";
+import { InboundKeyDocumentLoader } from "./delivery/inbound-key-document-loader.js";
+import { createRawInboundIngressHandler, DEFAULT_VERIFY_DEADLINE_MS, InboundIngressVerifier } from "./delivery/raw-inbound-ingress.js";
+import { resolveMemoryApWebhookConfig } from "./delivery/memory-ap-webhook-config.js";
 import { InboundIdempotencyGuard } from "./delivery/InboundIdempotencyGuard.js";
 import { ProviderAnnounceGuard } from "./delivery/ProviderAnnounceGuard.js";
 import { ContentFingerprintGuard } from "./delivery/ContentFingerprintGuard.js";
@@ -68,6 +77,34 @@ import {
   OriginReconciliationWorker,
 } from "./delivery/origin-reconciliation-worker.js";
 import { logger } from "./utils/logger.js";
+import { createDiscovery } from "./discovery/createDiscovery.js";
+import { PackIndex } from "./discovery/PackIndex.js";
+import { registerDiscoveryRoutes } from "./discovery/routes.js";
+import { registerConversationRefreshRoute } from "./federation/conversation-backfill/routes.js";
+import { registerServerDomainBlockRoute } from "./admin/moderation/server-domain-blocks.js";
+import { FederationBlockService } from "./federation-blocks/FederationBlockService.js";
+import { resolveFederationBlocklistConfig } from "./federation-blocks/config.js";
+import { registerAdminPrivateOnlyGuard, registerFederationBlockAdminRoutes } from "./federation-blocks/admin-routes.js";
+import { ContentTermScreen } from "./content-terms/ContentTermScreen.js";
+import { registerContentTermAdminRoutes } from "./content-terms/admin-routes.js";
+import { federationBlockHosts } from "./federation-blocks/hosts.js";
+import { isExcludedFromDiscovery, isFederationSuspended } from "./federation-blocks/active.js";
+import { inboundSignerHost } from "./federation-blocks/signer-host.js";
+import { HttpAtSyncRebuilder } from "./at-adapter/ingress/HttpAtSyncRebuilder.js";
+import { registerStarterPackAtSyncRoute } from "./at-adapter/starterpacks/routes.js";
+import {
+  RemoteStarterPackReader,
+  type RemoteStarterPackReaderCache,
+  type RemoteStarterPackReaderDeps,
+} from "./starter-packs/RemoteStarterPackReader.js";
+import { registerRemoteStarterPackRoute } from "./starter-packs/routes.js";
+import { StarterPackAtSync } from "./at-adapter/starterpacks/StarterPackAtSync.js";
+import { ModerationListAtSync } from "./at-adapter/moderationlists/ModerationListAtSync.js";
+import { registerModerationListAtSyncRoute } from "./at-adapter/moderationlists/routes.js";
+import { StarterPackAvatarResolver } from "./at-adapter/starterpacks/StarterPackAvatarResolver.js";
+import { BridgedActorDidResolver } from "./at-adapter/starterpacks/BridgedActorDidResolver.js";
+import { DEFAULT_MAX_TAG_RELAYS, fediBuzzTagRelay, FollowedTags, FollowedTagSnapshot } from "./discovery/FollowedTags.js";
+import { ConversationRecheck } from "./federation/conversation-backfill/ConversationRecheck.js";
 import { ActivityPodsClient } from "./services/activitypods-client.js";
 import { registerAtXrpcRoutes, attachSubscribeReposWebSocket } from "./at-adapter/xrpc/AtXrpcFastifyBridge.js";
 import { AtChatProxy } from "./at-adapter/xrpc/AtChatProxy.js";
@@ -211,6 +248,7 @@ import { AtRemoteBlockChecker } from "./at-adapter/blocks/AtRemoteBlockChecker.j
 import { HttpAtRemoteRepoReader } from "./at-adapter/blocks/AtRemoteRepoReader.js";
 import { AtActorPreferencesService, RedisAtActorPreferencesStore } from "./at-adapter/blocks/AtActorPreferencesService.js";
 import { AtMuteService, HttpAtPodMuteClient } from "./at-adapter/blocks/AtMuteService.js";
+import { AppViewPostViewReader, AtBookmarkService, HttpAtPodBookmarkClient } from "./at-adapter/blocks/AtBookmarkService.js";
 import { AtPrivateStateXrpc } from "./at-adapter/blocks/AtPrivateStateXrpc.js";
 import { AtPlcIdentityXrpc, HttpAtPodPlcIdentityClient } from "./at-adapter/identity/AtPlcIdentityXrpc.js";
 import { ProductionAtCommitVerifier } from "./at-adapter/ingress/ProductionAtCommitVerifier.js";
@@ -259,6 +297,10 @@ import {
 import { registerMrfAdminIntegration } from "./admin/mrf/integration.js";
 import { resolveMrfBootstrapProfile } from "./admin/mrf/community-safety-profile.js";
 import { resolveDefaultAtLabelers } from "./admin/moderation/default-labelers.js";
+import { AppLabelLookup } from "./admin/moderation/app-label-lookup.js";
+import { OpenSearchDocumentStore } from "./feed/OpenSearchDocumentStore.js";
+import { LabelerDefinitionsReader, labelerReadConcurrencyFor } from "./admin/moderation/app-labeler-definitions.js";
+import { registerAppLabelRoutes } from "./admin/moderation/app-label-routes.js";
 import { registerModerationBridgeIntegration } from "./admin/moderation/integration.js";
 import type { ModerationBridgeStore } from "./admin/moderation/types.js";
 import { ActivityPodsModerationCaseStore } from "./admin/moderation/activitypods-case-store.js";
@@ -357,6 +399,12 @@ interface StartupState {
 }
 
 /** A positive integer from the environment, or the fallback when unset; a malformed value refuses to start. */
+/** parseInt-compatible reading (as the workers read the same variables); fallback for anything not positive. */
+function lenientPositiveInt(raw: string | undefined, fallback: number): number {
+  const parsed = Number.parseInt(raw ?? "", 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 function envPositiveInt(name: string, fallback: number): number {
   const raw = process.env[name]?.trim();
   if (!raw) return fallback;
@@ -480,6 +528,10 @@ function assertAtPdsHostnameValid(
 // Configuration
 // ============================================================================
 
+// Local public posts and profile changes reach the ATProto repo, so one account is one identity on both
+// networks. On by default; ENABLE_PROTOCOL_BRIDGE_AP_TO_AT=false turns it off.
+const protocolBridgeApToAtEnabled = process.env["ENABLE_PROTOCOL_BRIDGE_AP_TO_AT"] !== "false";
+
 const config = {
   version: process.env["VERSION"] || "5.0.0",
   nodeEnv: process.env["NODE_ENV"] || "development",
@@ -526,6 +578,9 @@ const config = {
   
   // Feature flags
   enableOutboundWorker: process.env["ENABLE_OUTBOUND_WORKER"] !== "false",
+  // Verify a raw inbox delivery's HTTP Signature before answering 202 (401 /
+  // 503 otherwise). On by default; "false" restores accept-then-verify.
+  inboundVerifyBeforeAccept: process.env["INBOUND_VERIFY_BEFORE_ACCEPT"] !== "false",
   enableInboundWorker: process.env["ENABLE_INBOUND_WORKER"] !== "false",
   enableOutboxIntentWorker: process.env["ENABLE_OUTBOX_INTENT_WORKER"] !== "false",
   enableOutboxWebhookAdmission: resolveOutboxWebhookAdmission(
@@ -541,7 +596,7 @@ const config = {
   enableFedifyRuntimeIntegration:
     process.env["ENABLE_FEDIFY_RUNTIME_INTEGRATION"] === "true",
   enableFollowersSync: process.env["ENABLE_FOLLOWERS_SYNC"] === "true",
-  enableProtocolBridgeApToAt: process.env["ENABLE_PROTOCOL_BRIDGE_AP_TO_AT"] === "true",
+  enableProtocolBridgeApToAt: protocolBridgeApToAtEnabled,
   // Trusted canonical bridge activation must be explicit. The unverified
   // Jetstream subscriber never turns on an independent protocol bridge.
   enableProtocolBridgeAtToAp:
@@ -608,7 +663,7 @@ const config = {
   // CANONICAL_TOPIC overrides the default topic name (canonical.v1).
   enableCanonicalEventLog:
     process.env["ENABLE_CANONICAL_EVENT_LOG"] !== "false" &&
-    (process.env["ENABLE_PROTOCOL_BRIDGE_AP_TO_AT"] === "true" ||
+    (protocolBridgeApToAtEnabled ||
       process.env["ENABLE_PROTOCOL_BRIDGE_AT_TO_AP"] === "true" ||
       process.env["ENABLE_MODERATION_BRIDGE_API"] === "true" ||
       process.env["ENABLE_MRF_ADMIN_API"] === "true" ||
@@ -616,7 +671,7 @@ const config = {
       process.env["ENABLE_ATPROTO_REPORT_FORWARDER"] === "true"),
   enableCanonicalNotifications:
     process.env["ENABLE_CANONICAL_NOTIFICATIONS"] !== "false" &&
-    (process.env["ENABLE_PROTOCOL_BRIDGE_AP_TO_AT"] === "true" ||
+    (protocolBridgeApToAtEnabled ||
       process.env["ENABLE_PROTOCOL_BRIDGE_AT_TO_AP"] === "true"),
   canonicalTopic: process.env["CANONICAL_TOPIC"] || CANONICAL_V1_TOPIC,
 
@@ -798,10 +853,30 @@ let searchIndexerRedis: Redis | null = null;
 let mrfAdminRedisClient: Redis | null = null;
 let mrfAdminStore: MRFAdminStore | null = null;
 let domainReputationStore: RedisDomainReputationStore | null = null;
+let federationBlockService: FederationBlockService | null = null;
+let contentTermScreen: ContentTermScreen | null = null;
+// One screen per process, shared by inbound screening and our own users' outbound posts.
+function startContentTermScreen(existing?: Redis): ContentTermScreen {
+  let redis = existing;
+  if (!redis) {
+    redis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+    redis.on("error", (err: Error) => logger.error("Content term Redis error", { error: err.message }));
+  }
+  const screen = ContentTermScreen.fromEnv(redis);
+  screen.start();
+  return screen;
+}
 let spamEvaluator: SpamEvaluator | null = null;
 let moderationBridgeRedisClient: Redis | null = null;
 let moderationBridgeStore: ModerationBridgeStore | null = null;
 let identityRepo: RedisIdentityBindingRepository | null = null;
+/** Starter packs in their ATProto form; built with the ATProto repository services. */
+let starterPackAtSync: StarterPackAtSync | null = null;
+let moderationListAtSync: ModerationListAtSync | null = null;
+// Other people's starter packs, read from their origin: each part is set where its services are built.
+let remotePackCache: RemoteStarterPackReaderCache | null = null;
+let remotePackApFetch: RemoteStarterPackReaderDeps["apFetch"] | null = null;
+let remotePackAt: Pick<HttpAtSyncRebuilder, "fetchProvenRecord" | "listOriginRecords"> | null = null;
 /** Set once the ATProto side is up; the feed's media linker reads them per request. */
 const feedAtMediaResolvers: {
   localBlobUrl?: (did: string, cid: string) => Promise<string | null>;
@@ -813,6 +888,11 @@ let canonicalActivityPubReportForwarder: CanonicalActivityPubReportForwarder | n
 let atprotoReportForwardingService: AtprotoReportForwardingService | null = null;
 let canonicalAtprotoReportForwarder: CanonicalAtprotoReportForwarder | null = null;
 let apRelaySubscriptionService: ApRelaySubscriptionService | null = null;
+/** Every hashtag someone follows; drives the fedi.buzz tag relays and ATProto tag matching. */
+let followedTags: FollowedTags | null = null;
+/** The tag relays followed now; the inbound worker hydrates their Announces. */
+const dynamicRelayActorUris = new Set<string>();
+let conversationRecheck: ConversationRecheck | null = null;
 let atJetstreamService: AtJetstreamService | null = null;
 // Stops Jetstream and verified Sync intake synchronously when the fleet-mode
 // authority is lost, before graceful shutdown awaits unrelated teardown.
@@ -941,6 +1021,9 @@ function populateCapabilityHealthGauges(doc: import("./capabilities/types.js").P
  * Tell the sender to retry later (remote servers and the ActivityPods handoff
  * queue both retry 503 with backoff). Returns false for any other error.
  */
+/** Upper bound for the key fetch made while a remote sender waits for our answer. */
+const INGRESS_KEY_FETCH_TIMEOUT_MS = 5_000;
+
 function sendQueueCapacityResponse(reply: FastifyReply, error: unknown): boolean {
   if (!isRedisStreamCapacityError(error)) return false;
   logger.warn("Rejected work: Redis stream at capacity", {
@@ -1174,9 +1257,56 @@ async function main() {
     await queue.connect();
     logger.info("Redis Streams queue connected");
 
+    // Server block lists (IFTAS DNI and AUD suspended, CARIAD 66% limited by default), in memory at every edge.
+    // FEDERATION_BLOCKLISTS=report never enforces; =off turns them off.
+    {
+      const blocklistConfig = resolveFederationBlocklistConfig(process.env);
+      {
+        const hosts = federationBlockHosts(process.env, config.apRelayActorUrls);
+        federationBlockService = new FederationBlockService({
+          redis: new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379"),
+          config: blocklistConfig,
+          ownHosts: hosts.ownHosts,
+          relayFeedHosts: hosts.relayFeedHosts,
+          outboundStreamKey: queueConfig.outboundStreamKey ?? "ap:queue:outbound:v1",
+          outboundDlqStreamKey: queueConfig.outboundDlqStreamKey ?? "ap:queue:dlq:outbound:v1",
+        });
+        await federationBlockService.start().catch((error: unknown) => {
+          logger.error("Federation block lists did not start", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      }
+    }
+
     // Initialize Signing client
     const signingClient = createSigningClient();
     logger.info("Signing client initialized");
+
+    // Outbound requests are signed RFC 9421 first, falling back once to
+    // draft-cavage per remote host (OUTBOUND_RFC9421_SIGNATURES=false: cavage
+    // only). What each host takes is kept in-process and in Redis, so restarts
+    // and other sidecar processes don't knock twice again.
+    const outboundRfc9421 = isOutboundRfc9421Enabled();
+    if (outboundRfc9421) {
+      const signatureFormatRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+      signatureFormatRedis.on("error", (err: Error) =>
+        logger.error("Signature format memory Redis error", { error: err.message }),
+      );
+      setDefaultSignatureFormatMemory(new SignatureFormatMemory({ redis: signatureFormatRedis }));
+    }
+    logger.info("Outbound HTTP signatures", { rfc9421First: outboundRfc9421 });
+
+    // Inbound signature verification signs its key/actor-document GETs with
+    // the same Pod signing API, so senders in authorized-fetch/secure mode
+    // (Mastodon secure mode, GoToSocial, Bonfire) answer them. The local
+    // recipient signs when the inbox names one; otherwise the instance actor.
+    const inboundKeyFetchInstanceActorUri =
+      config.apRelayLocalActorUri || `https://${config.domain}/users/relay`;
+    const signInboundKeyFetch = async (actorUri: string, url: string) => {
+      const result = await signingClient.signOne({ actorUri, method: "GET", targetUrl: url });
+      return result.ok ? { date: result.signedHeaders.date, signature: result.signedHeaders.signature } : null;
+    };
 
     // Signed, policy-screened remote reads. One factory so ActivityPods'
     // remote-fetch route and relay Announce hydration share the egress policy,
@@ -1200,10 +1330,21 @@ async function main() {
       }
       const cacheRedis = remoteFetchCacheRedis;
       return new RemoteFetchService({
-        sign: async (actorUri, url) => {
-          const result = await signingClient.signOne({ actorUri, method: "GET", targetUrl: url });
-          return result.ok ? { date: result.signedHeaders.date, signature: result.signedHeaders.signature } : null;
+        sign: async (actorUri, url, format) => {
+          const result = await signingClient.signOne({
+            actorUri,
+            method: "GET",
+            targetUrl: url,
+            ...(format === "rfc9421" ? { signatureFormat: "rfc9421" as const } : {}),
+          });
+          if (!result.ok) return null;
+          return {
+            date: result.signedHeaders.date,
+            signature: result.signedHeaders.signature,
+            ...(result.signedHeaders.signatureInput ? { signatureInput: result.signedHeaders.signatureInput } : {}),
+          };
         },
+        signatureFormats: { memory: defaultSignatureFormatMemory(), enabled: outboundRfc9421 },
         isDomainBlocked: (domain) => remoteFetchQueue.isDomainBlocked(domain),
         checkDomainRateLimit: (domain) =>
           remoteFetchQueue.checkDomainRateLimit(`${opts.rateLimitPrefix}:${domain}`, opts.perDomainPerMinute, 60),
@@ -1262,6 +1403,22 @@ async function main() {
     // the escape hatch. A public post that arrives brings in the rest of its
     // thread, each post read from its own server (own per-domain budget).
     let conversationBackfillService: ConversationBackfillService | undefined;
+    // A later look at first posts taken in only for a followed hashtag, on both protocols.
+    if (!conversationRecheck && process.env["CONVERSATION_RECHECK"] !== "false") {
+      const recheckRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+      recheckRedis.on("error", (err: Error) => logger.error("Conversation recheck Redis error", { error: err.message }));
+      const recheckInt = (name: string, fallback: number) => {
+        const value = Number.parseInt(process.env[name] ?? "", 10);
+        return Number.isFinite(value) && value > 0 ? value : fallback;
+      };
+      conversationRecheck = new ConversationRecheck(recheckRedis as any, {
+        delaySeconds: recheckInt("CONVERSATION_RECHECK_DELAY_SECONDS", 3600),
+        maxPerMinute: recheckInt("CONVERSATION_RECHECK_MAX_PER_MINUTE", 30),
+        maxBacklog: recheckInt("CONVERSATION_RECHECK_MAX_BACKLOG", 5000),
+        logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
+      });
+      conversationRecheck.start();
+    }
     if (process.env["AP_CONVERSATION_BACKFILL"] !== "false") {
       const backfillInt = (name: string, fallback: number): number => {
         const value = Number.parseInt(process.env[name] ?? "", 10);
@@ -1583,11 +1740,34 @@ async function main() {
       relayRedis.on("error", (err: Error) =>
         logger.error("Relay subscription Redis error", { error: err.message }),
       );
+      followedTags = new FollowedTags(relayRedis as any);
+      // A fedi.buzz tag relay for each followed hashtag (AP_TAG_RELAYS=false turns them off).
+      // AP_RELAY_ACTOR_URLS=none means no relays at all, tag relays included.
+      const tagRelaysOn = process.env["AP_TAG_RELAYS"] !== "false"
+        && (process.env["AP_RELAY_ACTOR_URLS"] ?? "").trim().toLowerCase() !== "none";
+      const tagRelayBase = process.env["AP_TAG_RELAY_BASE_URL"] || "https://relay.fedi.buzz";
+      const tagRelayMaxSetting = Number.parseInt(process.env["AP_TAG_RELAY_MAX"] ?? "", 10);
+      // 0 is allowed (no tag relays); anything unreadable falls back to the default.
+      const tagRelayMax = Math.min(2000, Number.isFinite(tagRelayMaxSetting) && tagRelayMaxSetting >= 0 ? tagRelayMaxSetting : DEFAULT_MAX_TAG_RELAYS);
+      const tagRelaysFrom = followedTags;
       apRelaySubscriptionService = new ApRelaySubscriptionService(
         relayRedis,
         queue!,
         {
           relayActorUrls: config.apRelayActorUrls,
+          ...(tagRelaysOn ? {
+            dynamicRelayActorUrls: async () => {
+              const urls = (await tagRelaysFrom.tags(tagRelayMax)).map((tag) => fediBuzzTagRelay(tag, tagRelayBase));
+              // Swapped only after a good read: on an error the service keeps its last list, and so does this.
+              const next = new Set<string>();
+              for (const url of urls) {
+                try { next.add(new URL(url).href); } catch { /* not a URL; never followed */ }
+              }
+              for (const url of dynamicRelayActorUris) if (!next.has(url)) dynamicRelayActorUris.delete(url);
+              for (const url of next) dynamicRelayActorUris.add(url);
+              return urls;
+            },
+          } : {}),
           litePubRelayActorUrls: parseLitePubRelayActorUrls(process.env["AP_RELAY_ACTOR_URLS"]),
           localActorUri: relayLocalActorUri,
           domain: config.domain,
@@ -1621,6 +1801,10 @@ async function main() {
       opensearchIndexer = createSearchIndexerService({
         redis: searchIndexerRedis as any,
         searchBackend: config.searchBackend,
+        // Public starter packs and collections, for matching packs to interests (DISCOVERY_PACK_INDEX=false: none).
+        packIndex: /^(false|off|0|no)$/i.test(process.env["DISCOVERY_PACK_INDEX"] ?? "")
+          ? null
+          : new PackIndex(searchIndexerRedis as any),
       });
       startupTasks.push({
         name: "bootstrap OpenSearch indices and pipelines",
@@ -1683,9 +1867,13 @@ async function main() {
       );
       logger.info("Remote sharedInbox cache initialized");
 
+      // Content terms also screen our own users' posts before they federate (ActivityPub and ATProto).
+      contentTermScreen ??= startContentTermScreen(sharedInboxCacheRedis);
+
       outboxIntentWorker = createOutboxIntentWorker(queue, redpanda, {
         activityPubOutboundDeliveryPolicy,
         sharedInboxCache,
+        contentTerms: contentTermScreen,
         // Local public posts are also published to relays that accepted our
         // Follow, so relays can re-share them. AP_RELAY_PUBLISH=false turns
         // this off without dropping the relay subscription itself.
@@ -1763,10 +1951,15 @@ async function main() {
       domainReputationStore = new RedisDomainReputationStore(domainReputationRedis);
       logger.info("Domain reputation store initialized");
 
+      // Content terms: the operator's words and hashtags that keep a post out (CONTENT_TERMS_ALWAYS_REJECT
+      // always, CONTENT_TERMS report-only until CONTENT_TERMS_MODE=enforce; CONTENT_TERMS_MODE=off).
+      contentTermScreen ??= startContentTermScreen(domainReputationRedis);
+
       spamEvaluator = new SpamEvaluator(
         () => mrfAdminStore,
         contentFingerprintStore,
         domainReputationStore,
+        contentTermScreen,
       );
 
       // Provider inbox event client — forwards non-Flag provider-directed AP
@@ -1806,7 +1999,7 @@ async function main() {
           rateLimitPrefix: "relay-hydrate",
           perDomainPerMinute: positiveInt(process.env["AP_RELAY_HYDRATION_PER_DOMAIN_PER_MINUTE"], 120),
           maxBytes: Math.max(1024, positiveInt(process.env["AP_RELAY_HYDRATION_MAX_BYTES"], 256 * 1024)),
-          timeoutMs: Math.max(1000, positiveInt(process.env["AP_RELAY_HYDRATION_TIMEOUT_MS"], 5_000)),
+          timeoutMs: Math.max(1000, positiveInt(process.env["AP_RELAY_HYDRATION_TIMEOUT_MS"], 15_000)),
         });
         relayAnnounceHydrator = new RelayAnnounceHydrator({
           fetch: (request) => relayFetchService.fetch(request),
@@ -1833,19 +2026,34 @@ async function main() {
         }
       }
 
+      // Relay content goes to Memory only with a real shared secret, over
+      // https or a private/loopback http hop; never with an empty secret.
+      const memoryApWebhook = resolveMemoryApWebhookConfig({
+        MEMORY_AP_WEBHOOK_URL: process.env["MEMORY_AP_WEBHOOK_URL"],
+        AP_BRIDGE_SECRET: process.env["AP_BRIDGE_SECRET"],
+      });
+      if (!memoryApWebhook.enabled && memoryApWebhook.reason) {
+        logger.error("Memory AP webhook forwarding disabled: fix the configuration to enable it", {
+          reason: memoryApWebhook.reason,
+        });
+      }
+
       inboundWorker = createInboundWorker(queue, redpanda, {
         capabilityGate,
+        keyFetchSigner: signInboundKeyFetch,
+        keyFetchInstanceActorUri: inboundKeyFetchInstanceActorUri,
         ...(relayAnnounceHydrator ? { relayAnnounceHydrator } : {}),
         ...(relayActorUris.size > 0 ? { relayActorUris } : {}),
+        dynamicRelayActorUris,
         fedifyRuntimeIntegrationEnabled: config.enableFedifyRuntimeIntegration,
         ...(fedifyAdapter ? { adapter: fedifyAdapter } : {}),
         ...(sidecarActorPaths.size > 0 ? { sidecarActorPaths } : {}),
         inboundIdempotencyGuard,
         announceAggregator,
         ...(spamEvaluator ? { spamEvaluator } : {}),
-        ...(process.env["MEMORY_AP_WEBHOOK_URL"] ? {
-          apRemoteWebhookUrl: process.env["MEMORY_AP_WEBHOOK_URL"],
-          apRemoteWebhookSecret: process.env["AP_BRIDGE_SECRET"] ?? "",
+        ...(memoryApWebhook.enabled ? {
+          apRemoteWebhookUrl: memoryApWebhook.url,
+          apRemoteWebhookSecret: memoryApWebhook.secret,
         } : {}),
         getMrfAdminStore: () => mrfAdminStore,
         getModerationBridgeStore: () => moderationBridgeStore,
@@ -1860,6 +2068,7 @@ async function main() {
           domain: config.domain,
         } : {}),
         ...(conversationBackfillService ? { conversationBackfillService } : {}),
+        ...(conversationRecheck ? { conversationRecheck } : {}),
         originConfirmFetch: (request) => originConfirmFetchService.fetch(request),
         ...(originReconciliationService ? { originReconciliationService } : {}),
         ...(providerActorUriSet ? {
@@ -1937,6 +2146,26 @@ async function main() {
     });
 
     installShutdownAdmission(app, shutdownState);
+
+    // Admin routes answer only on the private network (Railway's *.railway.internal, a compose service name),
+    // never through the public host. ADMIN_API_PUBLIC=true is the escape hatch.
+    registerAdminPrivateOnlyGuard(
+      app,
+      federationBlockHosts(process.env, config.apRelayActorUrls).publicHosts,
+      process.env["ADMIN_API_PUBLIC"] === "true",
+    );
+
+    // A delivery signed by a suspended server is refused before anything else: no body parse, no key fetch,
+    // no queue write. The inbound worker checks the actor again (a relay can forward a suspended server's activity).
+    app.addHook("onRequest", async (request, reply) => {
+      if (request.method !== "POST") return;
+      const path = request.url.split("?")[0] ?? "";
+      if (!path.endsWith("/inbox") && path !== "/sharedInbox") return;
+      const signerHost = inboundSignerHost(request.headers);
+      if (signerHost && isFederationSuspended(signerHost, "ingress")) {
+        return reply.code(403).send({ error: "Forbidden" });
+      }
+    });
 
     // Raw body parser for signature verification
     app.addContentTypeParser(
@@ -2435,6 +2664,65 @@ async function main() {
       checkStreamEntitlement,
     });
 
+    // Follow suggestions for interest hashtags (POST /internal/discovery/suggestions), used by Memory's
+    // onboarding, and the followed-hashtag list the Pod provider keeps us told of (PUT /internal/followed-tags).
+    if (queue && config.sidecarToken) {
+      if (!remoteFetchCacheRedis) {
+        remoteFetchCacheRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+      }
+      followedTags ??= new FollowedTags(remoteFetchCacheRedis as any);
+      let suggestions: ReturnType<typeof createDiscovery> | null = null;
+      try {
+        suggestions = createDiscovery({
+          content: openSearchReader as any,
+          ap: createSidecarRemoteFetchService({
+            rateLimitPrefix: "discovery",
+            perDomainPerMinute: 30,
+            maxBytes: 512 * 1024,
+            timeoutMs: 5000,
+          }),
+          cache: remoteFetchCacheRedis as any,
+          userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
+          // Blocks and subject rules as they stand now, applied to every profile answer (a kept one included).
+          profileScreen: {
+            // Discovery leaves out limited servers too, not only suspended ones.
+            isDomainBlocked: (host) => isExcludedFromDiscovery(host)
+              ? Promise.resolve(true)
+              : queue ? queue.isDomainBlocked(host) : Promise.resolve(false),
+            isSubjectRefused: async ({ url, actorUri, originHost }) => {
+              const decision = await evaluateActivityPubSubjectPolicy(mrfAdminStore, {
+                activityId: url,
+                actorUri,
+                actorWebId: actorUri,
+                originHost,
+              });
+              return decision?.appliedAction === "reject" || decision?.appliedAction === "filter";
+            },
+          },
+          // Read side of the pack index the search indexer keeps (same Valkey).
+          packIndex: /^(false|off|0|no)$/i.test(process.env["DISCOVERY_PACK_INDEX"] ?? "")
+            ? null
+            : new PackIndex(remoteFetchCacheRedis as any),
+          logger,
+        });
+      } catch (error) {
+        logger.error("Discovery suggestions are off: setup failed", { error: error instanceof Error ? error.message : String(error) });
+      }
+      registerDiscoveryRoutes(app, {
+        sidecarToken: config.sidecarToken,
+        followedTags,
+        onFollowedTagsChanged: () => apRelaySubscriptionService?.requestPass(),
+        suggestions,
+        logger,
+      });
+    }
+
+    // A thread someone opened in an app: read again from its origin (replies and counts).
+    registerConversationRefreshRoute(app, {
+      token: config.sidecarToken,
+      refresh: (postId) => inboundWorker?.refreshConversation(postId) ?? "unavailable",
+    });
+
     const enableFep3ab2Streaming = (process.env["ENABLE_FEP_3AB2_STREAMING"] ?? "true") !== "false";
     if (enableFep3ab2Streaming) {
       const activityPodsBaseUrl = process.env["ACTIVITYPODS_URL"] || "";
@@ -2498,10 +2786,129 @@ async function main() {
       mrfAdminStore = registration.store;
     }
 
+    // Server-wide domain blocks, read by the Pod provider (starter packs drop accounts on blocked domains).
+    if (config.sidecarToken) {
+      registerServerDomainBlockRoute(app, { sidecarToken: config.sidecarToken, getStore: () => mrfAdminStore, logger });
+      // Starter packs written to the curator's own ATProto repo (list, list items, starterpack), called by the Pod
+      // provider. ENABLE_STARTER_PACK_ATPROTO_SYNC=false answers every pack "skipped".
+      registerStarterPackAtSyncRoute(app, {
+        sidecarToken: config.sidecarToken,
+        enabled: process.env["ENABLE_STARTER_PACK_ATPROTO_SYNC"] !== "false",
+        atprotoEnabled: config.enableXrpcServer,
+        getSync: () => starterPackAtSync,
+        logger: {
+          warn: (message, meta) => logger.warn(meta || {}, message),
+          error: (message, meta) => logger.error(meta || {}, message),
+        },
+      });
+      // An owner's moderation lists (named mute / block lists in their Pod) written to their own ATProto repo
+      // (list + list items, purpose modlist), called by the Pod provider. ENABLE_MODERATION_LIST_ATPROTO_SYNC=false
+      // answers every list "skipped".
+      registerModerationListAtSyncRoute(app, {
+        sidecarToken: config.sidecarToken,
+        enabled: process.env["ENABLE_MODERATION_LIST_ATPROTO_SYNC"] !== "false",
+        atprotoEnabled: config.enableXrpcServer,
+        getSync: () => moderationListAtSync,
+        logger: {
+          warn: (message, meta) => logger.warn(meta || {}, message),
+          error: (message, meta) => logger.error(meta || {}, message),
+        },
+      });
+      // Other people's starter packs and collections, read from their origin (called by the Memory API).
+      registerRemoteStarterPackRoute(app, {
+        sidecarToken: config.sidecarToken,
+        getReader: () => {
+          const at = remotePackAt;
+          const apFetch = remotePackApFetch;
+          if (!remotePackCache || (!at && !apFetch)) return null;
+          return new RemoteStarterPackReader({
+            cache: remotePackCache,
+            // Blocks and subject rules as they stand now, applied to every answer (a remembered one included).
+            screen: {
+              isDomainBlocked: (host) => isExcludedFromDiscovery(host)
+                ? Promise.resolve(true)
+                : queue ? queue.isDomainBlocked(host) : Promise.resolve(false),
+              isSubjectRefused: async ({ url, actorUri, originHost }) => {
+                const decision = await evaluateActivityPubSubjectPolicy(mrfAdminStore, {
+                  activityId: url,
+                  actorUri,
+                  actorWebId: actorUri,
+                  originHost,
+                });
+                return decision?.appliedAction === "reject" || decision?.appliedAction === "filter";
+              },
+            },
+            ...(apFetch ? { apFetch } : {}),
+            ...(at ? {
+              fetchProvenRecord: (did: string, collection: string, rkey: string) => at.fetchProvenRecord(did, collection, rkey),
+              listOriginRecords: (did: string, collection: string, options: { cursor?: string; limit?: number }) =>
+                at.listOriginRecords(did, collection, options),
+            } : {}),
+            logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
+          });
+        },
+        logger: {
+          warn: (message, meta) => logger.warn(meta || {}, message),
+          error: (message, meta) => logger.error(meta || {}, message),
+        },
+      });
+      // Labeler labels and label definitions for apps (Memory, Paper): Bluesky and Blacksky by default,
+      // or the labelers the app names. Self-labels come from the search index's copy of the record.
+      try {
+        const labelDocuments = new OpenSearchDocumentStore(openSearchReader as any, { requestTimeoutMs: 800 });
+        const labelerRepoReader = new HttpAtRemoteRepoReader({
+          resolvePdsEndpoint: async (did) => feedAtMediaResolvers.pdsEndpoint?.(did) ?? null,
+          timeoutMs: 3_000,
+          maxResponseBytes: 256 * 1024,
+        });
+        registerAppLabelRoutes(app, {
+          sidecarToken: config.sidecarToken,
+          defaultLabelers: resolveDefaultAtLabelers(process.env["AT_DEFAULT_LABELER_DIDS"]),
+          lookup: new AppLabelLookup({
+            readSelfLabels: async (recordUris) => {
+              const docs = await labelDocuments.fetchByIdentifiers({
+                stableIds: new Set(), canonicalUris: new Set(), activityPubObjectIds: new Set(), atUris: new Set(recordUris),
+              });
+              const out = new Map<string, { selfLabels: string[]; cid: string | null }>();
+              for (const doc of docs) {
+                const uri = doc.isDeleted === false ? doc.at?.uri : undefined;
+                if (typeof uri !== "string" || !recordUris.includes(uri)) continue;
+                // The indexed version's CID goes with its labels, so a CID-pinned subject only
+                // takes labels from that same version.
+                const cid = typeof doc.at?.cid === "string" && doc.at.cid.length > 0 ? doc.at.cid : null;
+                out.set(uri, { selfLabels: doc.sourceSafety?.selfLabels ?? [], cid });
+              }
+              return out;
+            },
+          }),
+          definitions: new LabelerDefinitionsReader({
+            getRecord: (did, collection, rkey) => labelerRepoReader.getRecord(did, collection, rkey),
+            // Below the repo reader's in-flight cap, so up to 20 uncached labelers queue here
+            // instead of being refused there (and wrongly backed off).
+            maxConcurrentReads: labelerReadConcurrencyFor(labelerRepoReader.maxRequestsInFlight),
+          }),
+          logger: { error: (message, meta) => logger.error(meta || {}, message) },
+        });
+      } catch (error) {
+        logger.error({ error: error instanceof Error ? error.message : String(error) }, "App label routes are off: setup failed");
+      }
+    }
+
     // Domain reputation admin routes — registered independently of MRF admin so
     // the domain blocklist is always manageable even when MRF is in dry-run mode.
     if (config.mrfAdminToken && domainReputationStore) {
       registerSpamDomainAdminRoutes(app, domainReputationStore, config.mrfAdminToken);
+    }
+
+    // Server block-list admin routes (status, report, refresh, held for review, allow list, manual blocks).
+    if (config.mrfAdminToken && federationBlockService) {
+      registerFederationBlockAdminRoutes(app, { service: federationBlockService, adminToken: config.mrfAdminToken });
+    }
+
+    // Content-term report (what each term caught or would catch). The screen may start later (ATProto
+    // ingestion without the ActivityPub workers), so the route reads it when called.
+    if (config.mrfAdminToken) {
+      registerContentTermAdminRoutes(app, { screen: () => contentTermScreen, adminToken: config.mrfAdminToken });
     }
 
     // Keyword rules admin routes — CRUD over the keyword-filter module's rules list.
@@ -2529,37 +2936,49 @@ async function main() {
         });
     }
 
-    // Shared inbox endpoint
-    const enqueueRawInboundRequest = async (
-      request: FastifyRequest,
-      reply: FastifyReply,
-      path: string,
-    ): Promise<void> => {
-      const locale = resolveLocale(request.headers["accept-language"]);
-      if (!queue) {
-        reply.status(503).send({
-          error: "Service unavailable",
-          message: translateLocale(locale, "common.serviceUnavailable"),
-        });
-        return;
-      }
-
-      const envelope = createInboundEnvelope({
-        method: "POST",
-        path,
-        headers: normalizeHeaders(request.headers),
-        body: request.body as string,
-        remoteIp: request.ip,
-      });
-
-      try {
-        await queue.enqueueInbound(envelope);
-      } catch (error) {
-        if (sendQueueCapacityResponse(reply, error)) return;
-        throw error;
-      }
-      reply.status(202).send({ accepted: true, envelopeId: envelope.envelopeId });
-    };
+    // Raw (sidecar-native) inbox ingress: verifies the HTTP Signature (RFC 9421
+    // or draft-cavage) before answering, so a sender whose delivery fails
+    // verification hears 401 and one we could not judge hears 503 and retries.
+    const ingressKeyDocumentLoader = queue
+      ? new InboundKeyDocumentLoader({
+          cache: {
+            get: (url) => queue!.getCachedActorDoc(url),
+            set: (url, document, ttlSeconds) => queue!.cacheActorDoc(url, document, ttlSeconds),
+          },
+          userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/1.0 (ActivityPods)",
+          // The sender is waiting on this answer: keep the key fetch well
+          // inside common delivery timeouts (Mastodon allows ~10 s).
+          timeoutMs: Math.min(
+            lenientPositiveInt(process.env["REQUEST_TIMEOUT_MS"], 30_000),
+            INGRESS_KEY_FETCH_TIMEOUT_MS,
+          ),
+          maxResponseBytes: 1024 * 1024,
+          // One fetch, redirects and a slow body included, stays inside the sender's wait.
+          totalTimeoutMs: INGRESS_KEY_FETCH_TIMEOUT_MS,
+          cacheTtlMs: lenientPositiveInt(process.env["ACTOR_CACHE_TTL_MS"], 3_600_000),
+          signer: signInboundKeyFetch,
+          instanceActorUri: inboundKeyFetchInstanceActorUri,
+        })
+      : null;
+    const ingressVerifier = config.inboundVerifyBeforeAccept && ingressKeyDocumentLoader
+      ? new InboundIngressVerifier({
+          loader: ingressKeyDocumentLoader,
+          timeWindowMs: lenientPositiveInt(process.env["INBOUND_SIGNATURE_TIME_WINDOW_MS"], 3_600_000),
+          maxInFlight: lenientPositiveInt(process.env["INBOUND_VERIFY_MAX_IN_FLIGHT"], 128),
+          deadlineMs: lenientPositiveInt(process.env["INBOUND_VERIFY_DEADLINE_MS"], DEFAULT_VERIFY_DEADLINE_MS),
+          activityPodsUrl: process.env["ACTIVITYPODS_URL"] || "http://localhost:3000",
+          localActorOrigins: localActorOriginsFromEnv(process.env),
+          ...(config.domain ? { domain: config.domain } : {}),
+        })
+      : null;
+    if (!config.inboundVerifyBeforeAccept) {
+      logger.warn("INBOUND_VERIFY_BEFORE_ACCEPT=false: raw inbox deliveries are accepted before their signature is checked");
+    }
+    const enqueueRawInboundRequest = createRawInboundIngressHandler({
+      getQueue: () => queue,
+      verifier: ingressVerifier,
+      sendQueueCapacityResponse,
+    });
 
     const enqueueVerifiedBenchmarkInboundRequest = async (
       request: FastifyRequest,
@@ -2935,6 +3354,9 @@ async function main() {
         .split(",")
         .map((value) => value.trim())
         .filter(Boolean);
+      remotePackApFetch = (request) => remoteFetchService.fetch(request);
+      // The remote-fetch Redis is there whatever else is enabled, so ActivityPub-only deployments read packs too.
+      if (remoteFetchCacheRedis) remotePackCache = remoteFetchCacheRedis as unknown as RemoteStarterPackReaderCache;
       registerRemoteFetchRoute(app, {
         service: remoteFetchService,
         token: config.sidecarToken,
@@ -3243,6 +3665,14 @@ async function main() {
         });
         feedAtMediaResolvers.pdsEndpoint = async (did: string) =>
           (await observedAtIdentityResolver.resolveDocument(did).catch(() => null))?.pdsEndpoint ?? null;
+        // Reads for other people's starter packs, from each creator's own PDS (blocked PDS hosts never contacted).
+        remotePackAt = new HttpAtSyncRebuilder({
+          repoRegistry: new RedisAtprotoRepoRegistry(atRedis),
+          identityResolver: observedAtIdentityResolver,
+          timeoutMs: config.externalPdsTimeoutMs,
+          maxAttempts: config.externalPdsMaxAttempts,
+          isBlockedHost: (host) => queue ? queue.isDomainBlocked(host) : Promise.resolve(false),
+        });
         const atIdentityObservationService = new AtIdentityObservationService(
           observedAtIdentityStore,
           identityRepo,
@@ -3264,6 +3694,7 @@ async function main() {
         // Sync state of verified *remote* repositories (external ingress) only.
         // Hosted repositories keep no head here: it lives on their shard.
         const repoRegistry = new RedisAtprotoRepoRegistry(atRedis);
+        remotePackCache ??= atRedis as unknown as RemoteStarterPackReaderCache;
 
         // ---- Handle resolution ----
         const handleResolutionReader = new DefaultHandleResolutionReader(identityRepo);
@@ -3498,6 +3929,33 @@ async function main() {
           eventPublisherAdapter,
           repoReadiness,
         );
+        // Starter packs and moderation lists look up remote members' Bridgy Fed accounts the same way (one cache).
+        const listMemberBridgedResolver = new BridgedActorDidResolver({
+          redis: atRedis,
+          resolveHandleToDid: (handle) => observedAtIdentityResolver.resolveHandleToDid(handle),
+          resolveDocument: (did) => observedAtIdentityResolver.resolveDocument(did),
+        });
+        moderationListAtSync = new ModerationListAtSync({
+          redis: atRedis,
+          identityRepo,
+          commitWriter: repoCommitService,
+          podRepo,
+          bridgedResolver: listMemberBridgedResolver,
+          blobLifecycle,
+          logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
+        });
+        starterPackAtSync = new StarterPackAtSync({
+          redis: atRedis,
+          identityRepo,
+          commitWriter: repoCommitService,
+          podRepo,
+          bridgedResolver: listMemberBridgedResolver,
+          blobLifecycle,
+          avatars: new StarterPackAvatarResolver(bridgeRasterImageClient, blobUploadService, {
+            warn: (message, meta) => logger.warn(meta || {}, message),
+          }),
+          logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
+        });
 
         const projectionWorker = new DefaultAtProjectionWorker(
           new DefaultAtProjectionPolicy(),
@@ -3629,6 +4087,18 @@ async function main() {
           // standard.site long-form posts come in from every repo;
           // AT_INGRESS_STANDARD_SITE=false limits them to followed repos.
           standardSite: !/^(false|off|0|no)$/i.test(process.env["AT_INGRESS_STANDARD_SITE"] ?? ""),
+          // Bluesky starter pack records come in from every repo for interest matching;
+          // AT_INGRESS_STARTER_PACKS=false limits them to followed repos.
+          starterPacks: !/^(false|off|0|no)$/i.test(process.env["AT_INGRESS_STARTER_PACKS"] ?? ""),
+          // New posts with a followed hashtag come in from every relay we read;
+          // AT_INGRESS_FOLLOWED_TAGS=false limits intake to followed repos again.
+          followedTags: followedTags && !/^(false|off|0|no)$/i.test(process.env["AT_INGRESS_FOLLOWED_TAGS"] ?? "")
+            ? (() => {
+                const snapshot = new FollowedTagSnapshot(followedTags, { logger: { warn: (message, meta) => logger.warn(meta || {}, message) } });
+                snapshot.start();
+                return snapshot;
+              })()
+            : null,
           logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
         });
         if (atIngressRelevance.followAllowlist && config.enableAtExternalFirehose) {
@@ -3658,10 +4128,14 @@ async function main() {
             : {}),
         });
         const writeGateway  = new DefaultAtWriteGateway({
+          // Our users' posts from ATProto clients get the same content terms as those from ActivityPub.
+          contentTerms: () => (contentTermScreen ??= startContentTermScreen()),
           normalizer:  new DefaultAtWriteNormalizer(),
           policyGate:  new DefaultAtWritePolicyGate(identityRepo, aliasStore, {
             blockRelations: atBlockRelations,
             logger: atBlockLogger,
+            // A like/repost record in the caller's own repo can be deleted even with no alias here.
+            recordExists: (did, collection, rkey) => repoCommitService.recordExists(did, collection, rkey),
           }),
           writeService,
           resultStore,
@@ -3700,6 +4174,40 @@ async function main() {
             );
           }
         }
+        // Bookmarks (app.bsky.bookmark.*) are the owner's private bookmarks in their Pod; post views come from the
+        // AppView by URI alone.
+        let atBookmarkService: AtBookmarkService | undefined;
+        if (process.env["ACTIVITYPODS_URL"] && process.env["ACTIVITYPODS_TOKEN"]) {
+          try {
+            let posts: AppViewPostViewReader | undefined;
+            try {
+              posts = new AppViewPostViewReader({
+                appViewUrl: process.env["AT_BOOKMARK_APPVIEW_URL"]
+                  || process.env["AT_THREAD_BACKFILL_APPVIEW_URL"]
+                  || "https://public.api.bsky.app",
+              });
+            } catch (error) {
+              logger.warn(
+                { error: error instanceof Error ? error.message : String(error) },
+                "ATProto bookmarks list without post views (no usable AppView URL)",
+              );
+            }
+            atBookmarkService = new AtBookmarkService({
+              pod: new HttpAtPodBookmarkClient({
+                activityPodsBaseUrl: process.env["ACTIVITYPODS_URL"],
+                bearerToken: process.env["ACTIVITYPODS_TOKEN"],
+              }),
+              identityRepo,
+              ...(posts ? { posts } : {}),
+              logger: atBlockLogger,
+            });
+          } catch (error) {
+            logger.warn(
+              { error: error instanceof Error ? error.message : String(error) },
+              "ATProto bookmarks are off (no usable ActivityPods internal endpoint)",
+            );
+          }
+        }
         // com.atproto.identity PLC methods (goat account plc ...): ActivityPods holds the rotation key, mails the
         // code, signs only allowlisted changes and submits them; without its internal endpoint they are not served.
         let atPlcIdentityXrpc: AtPlcIdentityXrpc | undefined;
@@ -3731,9 +4239,14 @@ async function main() {
                     const handle = (await observedAtIdentityResolver.resolveDocument(did)).handle;
                     return handle && handle !== "handle.invalid" ? handle : null;
                   },
+                  // Mute lists: Settings mutes entries naming a Bluesky moderation list.
+                  resolveList: (list) => atBlockWriteService.resolveListUri(list),
+                  lists: atListMembership,
+                  listRecords: atRemoteRepoReader,
                 }),
               }
             : {}),
+          ...(atBookmarkService ? { bookmarks: atBookmarkService } : {}),
           logger: atBlockLogger,
         });
         registerAtBlockInternalRoutes(app, {
@@ -3742,6 +4255,10 @@ async function main() {
           relations: atBlockRelations,
           identityRepo,
           preferences: atPreferencesService,
+          listMembers: {
+            resolveListUri: (input) => atBlockWriteService.resolveListUri(input),
+            resolve: (listUri) => atListMembership.resolve(listUri),
+          },
           logger: atBlockLogger,
         });
 
@@ -3886,14 +4403,17 @@ async function main() {
             ? new CanonicalIntentPublisher(atEventPublisher, config.canonicalTopic)
             : undefined;
 
-          // Test-only opt-in until the restricted Redpanda DLQ topic and PG
-          // durable-ack end-to-end acceptance are approved for production.
+          // The DLQ stays test-only until its restricted Redpanda topic exists.
+          // The durable acknowledgment is on by default: ActivityPods commits each
+          // notification to its Postgres record before answering, so the offset
+          // moves only on that receipt. REQUIRE_CANONICAL_NOTIFICATION_PG_ACK=false
+          // turns it off (only for a Pod provider without that record).
           const canonicalPreviewDisposable = process.env["NODE_ENV"] === "test" &&
             process.env["PAPER_CANONICAL_NOTIFY_DISPOSABLE"] === "confirmed";
           const enableCanonicalDlq = process.env["ENABLE_CANONICAL_NOTIFICATION_DLQ"] === "true";
-          const requireCanonicalPgAck = process.env["REQUIRE_CANONICAL_NOTIFICATION_PG_ACK"] === "true";
-          if ((enableCanonicalDlq || requireCanonicalPgAck) && !canonicalPreviewDisposable) {
-            throw new Error("Canonical notification durable rollout not released");
+          const requireCanonicalPgAck = process.env["REQUIRE_CANONICAL_NOTIFICATION_PG_ACK"] !== "false";
+          if (enableCanonicalDlq && !canonicalPreviewDisposable) {
+            throw new Error("Canonical notification dead-letter topic not released");
           }
 
           const canonicalNotificationConsumer = config.enableCanonicalNotifications && atEventPublisher
@@ -3945,6 +4465,11 @@ async function main() {
                   projectionContext,
                   undefined,
                   canonicalPublisher,
+                  {
+                    info: (message, meta) => logger.info(meta || {}, message),
+                    warn: (message, meta) => logger.warn(meta || {}, message),
+                    error: (message, meta) => logger.error(meta || {}, message),
+                  },
                 )
               : undefined,
             atToApWorker: config.enableProtocolBridgeAtToAp
@@ -4477,8 +5002,12 @@ async function main() {
                       else promMetrics.atThreadBackfillPasses.inc({ outcome: event.outcome });
                     },
                   },
-                  ...(spamEvaluator ? { spamEvaluator } : {}),
+                  // Without the AP inbound worker there is no full spam evaluator; ATProto posts still get the
+                  // operator's content terms through one that runs only those.
+                  spamEvaluator: spamEvaluator ?? new SpamEvaluator(() => null, null, null,
+                    contentTermScreen ??= startContentTermScreen()),
                   relevancePolicy: atIngressRelevance.policy,
+                  conversationRecheck,
                   commitObserver: {
                     observeVerifiedCommit: (commit) =>
                       atBlockRelations.observe({
@@ -4828,6 +5357,12 @@ async function shutdown(signal: ShutdownReason): Promise<void> {
     if (opensearchIndexer) {
       await opensearchIndexer.stop();
       logger.info("OpenSearch indexer stopped");
+    }
+
+    // After the workers that screen posts have stopped: write the last content-term counts.
+    if (contentTermScreen) {
+      await contentTermScreen.stop();
+      logger.info("Content term counts flushed");
     }
 
     // Disconnect queue

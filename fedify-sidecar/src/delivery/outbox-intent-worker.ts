@@ -1,3 +1,4 @@
+import type { ContentTermScreen } from "../content-terms/ContentTermScreen.js";
 import { HandlerProgress } from "./handler-progress.js";
 import {
   RedisStreamsQueue,
@@ -19,6 +20,7 @@ import type { RemoteSharedInboxCache } from "./RemoteSharedInboxCache.js";
 import { metrics } from "../metrics/index.js";
 import type { ActivityEventMeta, RedPandaProducer } from "../streams/redpanda-producer.js";
 import { logger } from "../utils/logger.js";
+import { postMadePrivate } from "../utils/searchConsent.js";
 import {
   APDM_OUTBOX_INTENT_MAX_AGE_MS,
   outboxIntentAgeMs,
@@ -53,6 +55,8 @@ export interface OutboxIntentWorkerConfig {
    * without fetching it again. Returns null to send it unsigned.
    */
   relayActivitySigner?: RelayActivitySigner;
+  /** Our operator's content terms: a matching post by one of our users is not federated (either protocol). */
+  contentTerms?: ContentTermScreen | null;
   /** Longest a relay signature may hold up fan-out before the relay gets the activity unsigned (default 5 s). */
   relaySignatureDeadlineMs?: number;
   /**
@@ -218,6 +222,22 @@ export class OutboxIntentWorker {
       }
 
       const activity = this.parseIntentActivity(intent);
+
+      // Content terms: a post by one of our users that matches an enforced term goes nowhere, neither to
+      // ActivityPub servers nor to the event log that feeds ATProto, relays and search.
+      const termDecision = this.config.contentTerms?.screenLocal(activity, intent.activityId) ?? null;
+      if (termDecision?.appliedAction === "reject") {
+        await this.queue.markOutboxIntentCompleted(intent.intentId);
+        await this.queue.ack("outbox_intent", messageId);
+        metrics.queueMessagesProcessed.inc({ topic: "outbox_intent", status: "content_terms" });
+        logger.info("Outbox intent withheld by content terms", {
+          intentId: intent.intentId,
+          activityId: intent.activityId,
+          actorUri: intent.actorUri,
+        });
+        return;
+      }
+
       const relayed = await this.withRelayTargets(intent, activity);
       intent = relayed.intent;
       const relayDeliveryUrls = relayed.relayDeliveryUrls;
@@ -249,6 +269,10 @@ export class OutboxIntentWorker {
         logger.info("Zero-target outbox intent completed after local observation", {
           intentId: intent.intentId,
           activityId: intent.activityId,
+          // Whether it went to Stream1 (and so to the ATProto bridge) depends on these.
+          activityType: typeof activity["type"] === "string" ? activity["type"] : undefined,
+          visibility: intent.meta?.visibility,
+          isPublicActivity: intent.meta?.isPublicActivity,
           explicitObservationOnly: this.isExplicitObservationOnlyIntent(intent),
           outboundEnqueued: enqueueResult.enqueued,
           jobCount: enqueueResult.jobCount,
@@ -483,7 +507,25 @@ export class OutboxIntentWorker {
       });
     }
 
-    if (!isPublicActivity) return;
+    if (!isPublicActivity) {
+      // An edit that makes a public post private never enters the public
+      // stream, so say (by id only) that the public copy must go.
+      const objectId = postMadePrivate(activity, intent.actorUri);
+      if (!objectId) return;
+      if (!this.redpanda) {
+        throw new OutboxIntentProcessingError("RedPanda producer is unavailable for visibility change publication", false);
+      }
+      await this.redpanda.publishTombstone({
+        activityId: intent.activityId,
+        objectId,
+        actorUri: intent.actorUri,
+        deletedAt: intent.createdAt,
+        outboxIntentId: intent.intentId,
+        streamTimestamp: intent.createdAt,
+        reason: "made_private",
+      });
+      return;
+    }
 
     if (!this.redpanda) {
       throw new OutboxIntentProcessingError(

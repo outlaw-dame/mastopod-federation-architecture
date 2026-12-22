@@ -189,10 +189,11 @@ if (phase === "all") {
     summary.verifyFailures <= Math.max(5, summary.verifiedEventsOut * 0.05);
 } else {
   assertions["unrelated repos skipped before verification"] = irrelevantTotal > 0;
-  // standard.site long-form documents are admitted from every repo on purpose.
-  assertions["only pinned/followed, local-interaction or standard.site records admitted"] = Object.keys(after.relevance)
+  // standard.site long-form documents and public starter packs (for pack
+  // suggestions) are admitted from every repo on purpose, on per-repo budgets.
+  assertions["only pinned/followed, local-interaction, standard.site, followed-tag or starter pack records admitted"] = Object.keys(after.relevance)
     .filter((k) => k.includes('relevant="true"'))
-    .every((k) => /followed_or_local_external|references_local_account|interacting_repo_state|delete_from_interacting_repo|profile_from_interacting_repo|standard_site_document/.test(k));
+    .every((k) => /followed_or_local_external|references_local_account|interacting_repo_state|delete_from_interacting_repo|profile_from_interacting_repo|standard_site_document|starter_pack_record|followed_tag_post/.test(k));
   assertions["most frames skipped (>90%)"] = irrelevantTotal > 9 * relevantTotal;
 }
 

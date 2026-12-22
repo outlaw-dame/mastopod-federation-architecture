@@ -1,0 +1,204 @@
+/**
+ * POST /internal/discovery/suggestions — follow suggestions for interest hashtags.
+ *
+ * POST /internal/discovery/consent — whether accounts asked to be found, by the
+ * same check suggestions use (indexable on ActivityPub, not hidden from
+ * logged-out viewers on ATProto, no no-indexing tag in bio or pinned posts on
+ * either). The Pod provider asks before it lists an account in a starter pack.
+ *
+ *   { "accounts": [{ "actorUri": "https://…" }, { "did": "did:plc:…" }] }
+ *   → { "results": [{ "actorUri": "https://…", "ok": true }, { "did": "did:plc:…", "ok": false, "reason": "opt_out_tag" }] }
+ *
+ * "unreadable" means the account could not be checked just now, not that it said no.
+ *
+ * Internal: the caller sends the sidecar token. The body is the interests'
+ * hashtags and a limit, nothing about who is asking.
+ *
+ *   { "tags": ["ai", "artificialintelligence"], "limit": 30 }
+ *   → { "accounts": [{ protocol, actorUri, did, handle, displayName, avatarUrl, summary, reason, tags }] }
+ *
+ * POST /internal/discovery/pack-suggestions — public starter packs and collections about those hashtags, on both
+ * protocols, whose curators asked to be found (PackSuggestions). Same body:
+ *   → { "packs": [{ uri, protocol, curator, curatorHandle, name, description, members, joined, tags }] }
+ */
+import { timingSafeEqual } from "node:crypto";
+import type { FastifyInstance, FastifyRequest } from "fastify";
+import { MAX_LIMIT, MAX_TAGS, type SuggestionService } from "./SuggestionService.js";
+import { MAX_PACK_LIMIT } from "./PackSuggestions.js";
+import type { ConsentAnswer } from "./AccountConsent.js";
+import { followerIdFor, type FollowedTags, MAX_TAGS_PER_FOLLOWER } from "./FollowedTags.js";
+
+export const MAX_CONSENT_ACCOUNTS = 50;
+export const MAX_PROFILE_ACCOUNTS = 50;
+const CONSENT_CONCURRENCY = 6;
+const HTTPS_ACTOR = /^https?:\/\/[^\s#?]{1,2040}$/u;
+const DID = /^did:(plc|web):[a-zA-Z0-9._:%-]{1,2000}$/u;
+
+type ConsentRequest = { actorUri: string } | { did: string };
+
+function consentRequests(value: unknown): ConsentRequest[] | null {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_CONSENT_ACCOUNTS) return null;
+  const out: ConsentRequest[] = [];
+  for (const item of value) {
+    const entry = item && typeof item === "object" ? (item as Record<string, unknown>) : null;
+    const actorUri = entry?.["actorUri"];
+    const did = entry?.["did"];
+    if (typeof actorUri === "string" && did === undefined && HTTPS_ACTOR.test(actorUri)) out.push({ actorUri });
+    else if (typeof did === "string" && actorUri === undefined && DID.test(did)) out.push({ did });
+    else return null;
+  }
+  return out;
+}
+
+async function inBatches<T, R>(items: T[], size: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = [];
+  for (let start = 0; start < items.length; start += size) {
+    out.push(...(await Promise.all(items.slice(start, start + size).map(fn))));
+  }
+  return out;
+}
+
+/** Whether the request carries the sidecar token as a Bearer credential (compared in constant time). */
+export function bearerAuthorized(req: FastifyRequest, token: string): boolean {
+  return authorized(req, token);
+}
+
+function authorized(req: FastifyRequest, token: string): boolean {
+  if (!token) return false;
+  const header = req.headers.authorization;
+  if (typeof header !== "string") return false;
+  const [scheme, supplied, ...extra] = header.split(" ");
+  if (scheme !== "Bearer" || typeof supplied !== "string" || extra.length) return false;
+  const a = Buffer.from(supplied);
+  const b = Buffer.from(token);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
+  sidecarToken: string;
+  suggestions?: SuggestionService | null;
+  followedTags?: FollowedTags | null;
+  /** Called after a follower's tags change (the relay service follows or drops tag relays). */
+  onFollowedTagsChanged?: () => void;
+  logger?: { error(message: string, meta?: Record<string, unknown>): void };
+}): void {
+  /**
+   * PUT /internal/followed-tags { webId, tags } — the Pod provider's whole list
+   * of a person's followed hashtags, sent whenever it changes. Only a hash of
+   * the WebID is kept.
+   */
+  if (deps.followedTags) {
+    const followedTags = deps.followedTags;
+    app.put("/internal/followed-tags", { bodyLimit: 256 * 1024 }, async (req, reply) => {
+      reply.header("cache-control", "no-store");
+      if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
+      const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
+      const webId = body["webId"];
+      const tags = body["tags"];
+      if (typeof webId !== "string" || !/^https?:\/\/\S{1,2040}$/u.test(webId) || !Array.isArray(tags) || tags.length > MAX_TAGS_PER_FOLLOWER) {
+        return reply.code(400).send({ error: "invalid_request", message: `send webId and a list of at most ${MAX_TAGS_PER_FOLLOWER} tags` });
+      }
+      try {
+        const result = await followedTags.setFollowerTags(followerIdFor(webId), tags);
+        deps.onFollowedTagsChanged?.();
+        return result;
+      } catch (error) {
+        deps.logger?.error("followed tags: update failed", { error: error instanceof Error ? error.message : String(error) });
+        return reply.code(503).send({ error: "unavailable" });
+      }
+    });
+  }
+
+  if (!deps.suggestions) return;
+  const suggestions = deps.suggestions;
+  app.post("/internal/discovery/consent", { bodyLimit: 128 * 1024 }, async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
+    const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
+    const accounts = consentRequests(body["accounts"]);
+    if (!accounts) {
+      return reply.code(400).send({
+        error: "invalid_request",
+        message: `accounts must be 1 to ${MAX_CONSENT_ACCOUNTS} entries, each { actorUri } (http or https) or { did } (did:plc or did:web)`,
+      });
+    }
+    const consent = suggestions.consent;
+    const results = await inBatches(accounts, CONSENT_CONCURRENCY, async (account) => {
+      let answer: ConsentAnswer;
+      try {
+        answer = "did" in account ? await consent.checkDid(account.did) : await consent.checkActor(account.actorUri);
+      } catch {
+        answer = { ok: false, reason: "unreadable" };
+      }
+      return answer.ok ? { ...account, ok: true } : { ...account, ok: false, reason: answer.reason };
+    });
+    return { results };
+  });
+
+  /**
+   * POST /internal/discovery/profiles { accounts: ["https://…actor", "did:plc:…"] } — what to show for accounts
+   * an app lists (a starter pack's people): { profiles: [{ ok: true, profile } | { ok: false, id, reason }] },
+   * in the order asked. No consent check: the list already names them.
+   */
+  app.post("/internal/discovery/profiles", { bodyLimit: 128 * 1024 }, async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
+    const profiles = suggestions.profiles;
+    if (!profiles) return reply.code(503).send({ error: "unavailable" });
+    const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
+    const accounts = body["accounts"];
+    if (
+      !Array.isArray(accounts) || accounts.length === 0 || accounts.length > MAX_PROFILE_ACCOUNTS ||
+      !accounts.every((id) => typeof id === "string" && id.length > 0 && id.length <= 2048)
+    ) {
+      return reply.code(400).send({
+        error: "invalid_request",
+        message: `accounts must be 1 to ${MAX_PROFILE_ACCOUNTS} actor URIs or DIDs`,
+      });
+    }
+    // Each id is checked on its own: one the reader does not take answers { ok: false, reason: "invalid" }
+    // without costing the others their answers.
+    try {
+      return { profiles: await profiles.read(accounts as string[]) };
+    } catch (error) {
+      deps.logger?.error("discovery: profiles failed", { error: error instanceof Error ? error.message : String(error) });
+      return reply.code(503).send({ error: "unavailable" });
+    }
+  });
+
+  app.post("/internal/discovery/suggestions", { bodyLimit: 32 * 1024 }, async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
+    const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
+    const tags = body["tags"];
+    if (!Array.isArray(tags) || tags.length > MAX_TAGS) {
+      return reply.code(400).send({ error: "invalid_request", message: `tags must be a list of at most ${MAX_TAGS} hashtags` });
+    }
+    const limit = typeof body["limit"] === "number" ? Math.min(MAX_LIMIT, Math.max(1, Math.floor(body["limit"]))) : 20;
+    try {
+      return { accounts: await suggestions.suggest(tags as string[], limit) };
+    } catch (error) {
+      deps.logger?.error("discovery: suggestions failed", { error: error instanceof Error ? error.message : String(error) });
+      return reply.code(503).send({ error: "unavailable" });
+    }
+  });
+
+  app.post("/internal/discovery/pack-suggestions", { bodyLimit: 32 * 1024 }, async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
+    const packs = suggestions.packs;
+    if (!packs) return reply.code(503).send({ error: "unavailable" });
+    const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
+    const tags = body["tags"];
+    if (!Array.isArray(tags) || tags.length > MAX_TAGS) {
+      return reply.code(400).send({ error: "invalid_request", message: `tags must be a list of at most ${MAX_TAGS} hashtags` });
+    }
+    const limit = typeof body["limit"] === "number" ? Math.min(MAX_PACK_LIMIT, Math.max(1, Math.floor(body["limit"]))) : 10;
+    try {
+      return { packs: await packs.suggest(tags as string[], limit) };
+    } catch (error) {
+      deps.logger?.error("discovery: pack suggestions failed", { error: error instanceof Error ? error.message : String(error) });
+      return reply.code(503).send({ error: "unavailable" });
+    }
+  });
+}

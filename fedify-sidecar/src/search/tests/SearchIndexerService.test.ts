@@ -303,6 +303,43 @@ describe('SearchIndexerService pipeline — FEP-268d consent gate', () => {
     }
   });
 
+  it.each([
+    ['one of our posts, when its Pod could not read the profile', 'local', {}],
+    ['a remote post, when its profile was unavailable', 'remote', { unresolved: true }],
+  ])('an edit never removes %s', async (_label, origin, extra) => {
+    const { osClient, projector } = buildPipeline();
+    await projector.onApFirehoseEvent(makeCreateNote({ origin }));
+    const unknown = { raw: [], isPublic: false, explicitlySet: false, source: 'none', objectSearchableBy: [],
+      actorSearchableBy: [], actorIndexable: null, actorIndexableExplicit: false, ...extra };
+    const edit = makeCreateNote({ origin, meta: { visibility: 'public', isPublicIndexable: false, searchConsent: unknown } });
+    Object.assign(edit.activity, { type: 'Update' });
+    Object.assign(edit.activity.object, { attributedTo: 'https://pod.example/alice', content: 'edited' });
+    await projector.onApFirehoseEvent(edit);
+    expect(osClient.getAll()).toHaveLength(1);
+
+    // What the edit itself says still counts, whatever the profile says.
+    Object.assign(edit.activity.object, { content: '#NoSearch' });
+    await projector.onApFirehoseEvent(edit);
+    expect(osClient.getAll()).toHaveLength(0);
+  });
+
+  it('removes a post made private, only for its author, and takes it back when public again', async () => {
+    const { osClient, projector } = buildPipeline();
+    await projector.onApFirehoseEvent(makeCreateNote());
+    const madePrivate = { objectId: 'https://pod.example/alice/notes/1', actorUri: 'https://pod.example/alice', reason: 'made_private' };
+    await projector.onApTombstoneEvent({ ...madePrivate, actorUri: 'https://pod.example/mallory' });
+    expect(osClient.getAll()).toHaveLength(1);
+    await projector.onApTombstoneEvent(madePrivate);
+    expect(osClient.getAll()).toHaveLength(0);
+
+    const publicAgain = makeCreateNote();
+    Object.assign(publicAgain.activity, { type: 'Update' });
+    Object.assign(publicAgain.activity.object, { attributedTo: 'https://pod.example/alice' });
+    await projector.onApFirehoseEvent(publicAgain);
+    expect(osClient.getAll()).toHaveLength(1);
+    expect(osClient.getAll()[0]!.isDeleted).not.toBe(true);
+  });
+
   it('does not let an unrelated profile or post update purge indexed content', async () => {
     const { osClient, projector } = buildPipeline();
     await projector.onApFirehoseEvent(makeCreateNote());
@@ -317,6 +354,43 @@ describe('SearchIndexerService pipeline — FEP-268d consent gate', () => {
     await projector.onApFirehoseEvent(edit);
     expect(osClient.getAll()).toHaveLength(1);
     expect(osClient.getAll()[0]!.text).toBe('Hello world');
+  });
+
+  it('keeps only posts marked searchable when their author turns account search off', async () => {
+    const setup = async () => {
+      const pipeline = buildPipeline();
+      await pipeline.projector.onApFirehoseEvent(makeCreateNote());
+      const marked = makeCreateNote({ meta: undefined });
+      Object.assign(marked.activity.object, {
+        id: 'https://pod.example/alice/notes/2', searchableBy: 'https://www.w3.org/ns/activitystreams#Public',
+      });
+      await pipeline.projector.onApFirehoseEvent(marked);
+      expect(pipeline.osClient.getAll()).toHaveLength(2);
+      const account = (profile: Record<string, unknown>) => pipeline.projector.onApFirehoseEvent({
+        origin: 'local', actorUri: 'https://pod.example/alice',
+        activity: { type: 'Update', actor: 'https://pod.example/alice',
+          object: { id: 'https://pod.example/alice', type: 'Person', ...profile } },
+      });
+      return { ...pipeline, marked, account };
+    };
+
+    const off = await setup();
+    await off.account({ indexable: false });
+    expect(off.osClient.getAll().map(doc => doc.ap?.objectUri)).toEqual(['https://pod.example/alice/notes/2']);
+
+    // An opt-out tag on the profile is respected for every post.
+    const tagged = await setup();
+    await tagged.account({ indexable: false, summary: '#NoIndex' });
+    expect(tagged.osClient.getAll()).toHaveLength(0);
+
+    // Taking the post's own choice back, with nothing else changed, makes it follow the account again.
+    const undone = await setup();
+    const edit = makeCreateNote();
+    Object.assign(edit.activity, { type: 'Update' });
+    Object.assign(edit.activity.object, { id: 'https://pod.example/alice/notes/2', attributedTo: 'https://pod.example/alice' });
+    await undone.projector.onApFirehoseEvent(edit);
+    await undone.account({ indexable: false });
+    expect(undone.osClient.getAll()).toHaveLength(0);
   });
 
   it('removes existing documents when an actor revokes public search consent', async () => {
@@ -566,5 +640,55 @@ describe('SearchIndexerService OS4b batching — relay-hydrated Announce', () =>
     const unverified = makeHydratedRelayAnnounce();
     delete (unverified.meta as any).relayHydration;
     expect(service.canUseContentBatch('ap.firehose.v1', msg(unverified))).toBe(false);
+  });
+});
+
+describe('SearchIndexerService starter pack index', () => {
+  const payload = (topic: string) => ({
+    batch: { topic, partition: 0 },
+    resolveOffset: () => undefined,
+    heartbeat: async () => undefined,
+  });
+  const msg = (event: unknown) => ({ offset: '0', value: Buffer.from(JSON.stringify(event)), headers: {} });
+
+  it('hands public collections and starterpack records to the pack index, and a failing index never holds up search', async () => {
+    const { createSearchIndexerService } = await import('../service/SearchIndexerService.js');
+    const changes: unknown[] = [];
+    let fail = false;
+    const service = createSearchIndexerService({
+      packIndex: { apply: async (change) => { if (fail) throw new Error('valkey down'); changes.push(change); } },
+    }) as any;
+    service.projector = { onApFirehoseEvent: async () => undefined };
+    service.atProjector = { onAtIngressEvent: async () => undefined, onAtCommitEvent: async () => undefined };
+
+    const curator = 'https://pods.example/alice';
+    const collection = {
+      origin: 'local',
+      activity: {
+        type: 'Create',
+        actor: curator,
+        object: { id: `${curator}/packs/ai`, type: 'FeaturedCollection', attributedTo: curator, name: 'AI', to: ['https://www.w3.org/ns/activitystreams#Public'] },
+      },
+    };
+    await service.processSingleMessage(msg(collection), payload('ap.firehose.v1'));
+    await service.processSingleMessage(msg({
+      did: 'did:plc:abc', eventType: '#commit',
+      commit: { operation: 'create', collection: 'app.bsky.graph.starterpack', rkey: '3mpack', record: { name: 'Birders' } },
+    }), payload('at.ingress.v1'));
+    // Our own accounts' records on the local commit topic are left to the ActivityPub side.
+    await service.processSingleMessage(msg({ did: 'did:plc:local', ops: [] }), payload('at.commit.v1'));
+    expect(changes).toMatchObject([
+      { kind: 'upsert', pack: { uri: `${curator}/packs/ai`, protocol: 'ap' } },
+      { kind: 'upsert', pack: { uri: 'at://did:plc:abc/app.bsky.graph.starterpack/3mpack', protocol: 'at' } },
+    ]);
+
+    // A Delete that only reaches the tombstone topic takes the pack out too.
+    (service as any).projector.onApTombstoneEvent = async () => undefined;
+    await service.processSingleMessage(msg({ objectId: `${curator}/packs/ai`, actorUri: curator, activityId: 'x', deletedAt: 1 }), payload('ap.tombstones.v1'));
+    expect(changes.at(-1)).toEqual({ kind: 'remove', uri: `${curator}/packs/ai`, by: curator });
+
+    fail = true;
+    const halted = await service.processSingleMessage(msg(collection), payload('ap.firehose.v1'));
+    expect(halted).toBe(false);
   });
 });

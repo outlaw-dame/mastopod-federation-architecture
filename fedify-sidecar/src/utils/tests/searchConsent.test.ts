@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   AS_PUBLIC,
+  audienceIncludesPublic,
   getSearchableBy,
   isPublicSearchIndexable,
   normalizePublicSearchConsent,
+  postMadePrivate,
   resolvePublicSearchConsent,
 } from "../searchConsent.js";
 
@@ -88,14 +90,13 @@ describe("searchConsent", () => {
       actorIndexable: true,
     });
   });
-  it("honours profile opt-out tags and conflicting account flags even with public object consent", () => {
+  it("honours profile opt-out tags even with public object consent", () => {
     for (const actor of [
       { indexable: true, summary: "<p>Writer #NoIndex</p>" },
       { indexable: true, tag: [{ type: "Hashtag", name: "#NoBots" }] },
       { indexable: true, summary: "#NoSearch" },
       { indexable: true, summary: "#NoScrape" },
-      { indexable: false },
-      { indexable: true, "toot:indexable": false },
+      { indexable: false, summary: "#NoAI" },
       { indexable: true, noindex: true },
     ]) {
       const object = { to: [AS_PUBLIC], searchableBy: AS_PUBLIC };
@@ -106,12 +107,68 @@ describe("searchConsent", () => {
     }
   });
 
+  it("lets a post's own searchableBy go before its author's indexable (FEP-268d)", () => {
+    const post = { to: [AS_PUBLIC], searchableBy: AS_PUBLIC };
+    const attributedToActor = { indexable: false };
+    const consent = resolvePublicSearchConsent(post, { attributedToActor });
+    expect(consent).toMatchObject({ isPublic: true, source: "object_searchableBy", actorIndexable: false });
+    expect(consent.policyOptOut).toBeUndefined();
+    expect(normalizePublicSearchConsent(JSON.parse(JSON.stringify(consent)))?.isPublic).toBe(true);
+    expect(isPublicSearchIndexable(post, { attributedToActor })).toBe(true);
+    for (const other of [
+      { to: [AS_PUBLIC] },
+      { ...post, searchableBy: "https://a.example/users/alice" },
+      { ...post, content: "#NoIndex" },
+      { ...post, to: [], cc: [AS_PUBLIC] },
+      { ...post, to: ["https://a.example/users/alice/followers"] },
+    ]) expect(isPublicSearchIndexable(other, { attributedToActor })).toBe(false);
+  });
+
   it("excludes unlisted content, unknown consent and exact post-level opt-out tags", () => {
     const actor = { indexable: true };
     expect(isPublicSearchIndexable({ cc: [AS_PUBLIC] }, { attributedToActor: actor })).toBe(false);
     expect(isPublicSearchIndexable({ to: [AS_PUBLIC] })).toBe(false);
     expect(isPublicSearchIndexable({ to: [AS_PUBLIC], content: "#NoIndex" }, { attributedToActor: actor })).toBe(false);
     expect(isPublicSearchIndexable({ to: [AS_PUBLIC], content: "#NoIndexingExample" }, { attributedToActor: actor })).toBe(true);
+  });
+
+  it("marks consent unknown, not refused, when the profile could not be read", () => {
+    const post = { type: "Note", to: [AS_PUBLIC] };
+    const unknown = resolvePublicSearchConsent(post, { actorUnavailable: true });
+    expect(unknown).toMatchObject({ isPublic: false, explicitlySet: false, unresolved: true });
+    expect(normalizePublicSearchConsent(JSON.parse(JSON.stringify(unknown)))?.unresolved).toBe(true);
+    // The post's own answer needs no profile.
+    const own = resolvePublicSearchConsent({ ...post, searchableBy: AS_PUBLIC }, { actorUnavailable: true });
+    expect(own.isPublic).toBe(true);
+    expect(own.unresolved).toBeUndefined();
+    expect(resolvePublicSearchConsent(post).unresolved).toBeUndefined();
+  });
+
+  it("recognises every valid spelling of Public", () => {
+    for (const value of [AS_PUBLIC, "as:Public", "Public", [AS_PUBLIC], { id: AS_PUBLIC }, [{ "@id": "as:Public" }]]) {
+      expect(audienceIncludesPublic(value)).toBe(true);
+    }
+    for (const value of [undefined, null, [], "https://a.example/followers", { id: "https://a.example/followers" }]) {
+      expect(audienceIncludesPublic(value)).toBe(false);
+    }
+  });
+
+  it("reports a post as made private only on its own author's clear word", () => {
+    const alice = "https://a.example/users/alice";
+    const followers = [`${alice}/followers`];
+    const post = { id: "https://a.example/notes/1", type: "Note", attributedTo: alice, to: followers };
+    const update = { type: "Update", actor: alice, to: followers, object: post };
+    expect(postMadePrivate(update, alice)).toBe(post.id);
+    expect(postMadePrivate({ ...update, object: { ...post, attributedTo: undefined } }, alice)).toBe(post.id);
+    for (const other of [
+      { ...update, type: "Create" },
+      { ...update, cc: "as:Public" },
+      { ...update, object: { ...post, cc: ["Public"] } }, // unlisted is handled by the search projector
+      { ...update, object: { ...post, to: undefined } },
+      { ...update, object: { ...post, type: "Person" } },
+      { ...update, object: { ...post, attributedTo: "https://a.example/users/bob" } },
+      { ...update, object: { ...post, id: "https://b.example/notes/1" } },
+    ]) expect(postMadePrivate(other, alice)).toBeNull();
   });
 
   it("refuses contradictory metadata and preserves discovery preference", () => {

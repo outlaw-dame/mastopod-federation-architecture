@@ -15,14 +15,20 @@
  *
  *   Request item shape:
  *     { requestId, actorUri, method, profile,
- *       target: { host, path, query },
+ *       target: { host, path, query, scheme? },
  *       body?: { bytes, encoding },
- *       digest?: { mode: "server_compute" } }
+ *       digest?: { mode: "server_compute" },
+ *       signatureFormat?: "rfc9421" | "cavage" }   (absent: draft-cavage)
  *
  *   Response item shape (success):
- *     { requestId, ok: true,
- *       outHeaders: { Date, Signature, Digest? },
+ *     { requestId, ok: true, signatureFormat?,
+ *       outHeaders: { Date, Signature, Digest?, Signature-Input?, Content-Digest? },
  *       meta: { keyId, algorithm, signedHeaders, bodySha256Base64? } }
+ *
+ *   An RFC 9421 answer carries Signature-Input (and Content-Digest for a
+ *   body); an answer without Signature-Input is draft-cavage, whatever was
+ *   asked, so an older ActivityPods or the sidecar-local signer reads as
+ *   draft-cavage.
  *
  *   Response item shape (error):
  *     { requestId, ok: false,
@@ -49,6 +55,7 @@ import type {
   GetAtprotoPublicKeyResponse,
 } from "../core-domain/contracts/SigningContracts.js";
 import { ActorAuthoritySigningRouter } from "./ActorAuthoritySigningRouter.js";
+import type { HttpSignatureFormat } from "./signature-format-memory.js";
 import { SidecarLocalSigningService } from "./SidecarLocalSigningService.js";
 
 // ============================================================================
@@ -69,6 +76,8 @@ export interface SignRequest {
    * digest computed by ActivityPods matches what the remote server receives.
    */
   body?: string;
+  /** Ask for an RFC 9421 signature; absent or "cavage" asks for draft-cavage. */
+  signatureFormat?: HttpSignatureFormat;
 }
 
 export interface SignSuccessResult {
@@ -79,9 +88,15 @@ export interface SignSuccessResult {
     date: string;
     /** `SHA-256=<base64>` value to use as the HTTP `Digest` header (POST only) */
     digest?: string;
-    /** Full Cavage `Signature` header value */
+    /** Full `Signature` header value (draft-cavage, or RFC 9421 `sig1=:...:`) */
     signature: string;
+    /** RFC 9421 `Signature-Input` header value (RFC 9421 only) */
+    signatureInput?: string;
+    /** RFC 9530 `Content-Digest` header value (RFC 9421 with a body only) */
+    contentDigest?: string;
   };
+  /** The format the headers carry. Absent means draft-cavage. */
+  format?: HttpSignatureFormat;
   meta?: {
     keyId: string;
     algorithm: string;
@@ -126,6 +141,7 @@ interface ApSigningItem {
     host: string;
     path: string;
     query?: string;
+    scheme?: "https" | "http";
   };
   body?: {
     bytes: string;
@@ -134,6 +150,7 @@ interface ApSigningItem {
   digest?: {
     mode: "server_compute";
   };
+  signatureFormat?: HttpSignatureFormat;
 }
 
 interface ApSignSuccessResult {
@@ -143,6 +160,8 @@ interface ApSignSuccessResult {
     Date: string;
     Signature: string;
     Digest?: string;
+    "Signature-Input"?: string;
+    "Content-Digest"?: string;
   };
   meta?: {
     keyId: string;
@@ -573,6 +592,13 @@ export class SigningClient {
       item.digest = { mode: "server_compute" };
     }
 
+    // Only an RFC 9421 ask carries the format and scheme (the scheme is part of
+    // the signed @target-uri), so a draft-cavage ask is the same as before.
+    if (req.signatureFormat === "rfc9421") {
+      item.signatureFormat = "rfc9421";
+      item.target.scheme = parsed.protocol === "http:" ? "http" : "https";
+    }
+
     return item;
   }
 
@@ -609,6 +635,30 @@ export class SigningClient {
       };
     }
 
+    const signatureInput = out["Signature-Input"];
+    if (signatureInput !== undefined && (typeof signatureInput !== "string" || !signatureInput)) {
+      return {
+        requestId: ap.requestId,
+        ok: false,
+        error: {
+          code: "INTERNAL_ERROR",
+          message: "ok=true response has an empty Signature-Input header",
+          retryable: true,
+        },
+      };
+    }
+    if (signatureInput && out.Digest && !out["Content-Digest"]) {
+      return {
+        requestId: ap.requestId,
+        ok: false,
+        error: {
+          code: "INTERNAL_ERROR",
+          message: "ok=true RFC 9421 response for a body is missing Content-Digest",
+          retryable: true,
+        },
+      };
+    }
+
     const result: SignSuccessResult = {
       requestId: ap.requestId,
       ok: true,
@@ -616,7 +666,10 @@ export class SigningClient {
         date: out.Date,
         signature: out.Signature,
         ...(out.Digest ? { digest: out.Digest } : {}),
+        ...(signatureInput ? { signatureInput } : {}),
+        ...(signatureInput && out["Content-Digest"] ? { contentDigest: out["Content-Digest"] } : {}),
       },
+      format: signatureInput ? "rfc9421" : "cavage",
     };
 
     if (success.meta) {
@@ -669,6 +722,26 @@ export class SigningClient {
     }
     return fallback;
   }
+}
+
+/**
+ * The request headers a signing answer adds: Date, Signature and, as the
+ * answer carries them, Digest, Signature-Input and Content-Digest.
+ */
+export function signatureRequestHeaders(signed: {
+  date: string;
+  signature: string;
+  digest?: string;
+  signatureInput?: string;
+  contentDigest?: string;
+}): Record<string, string> {
+  return {
+    date: signed.date,
+    signature: signed.signature,
+    ...(signed.digest ? { digest: signed.digest } : {}),
+    ...(signed.signatureInput ? { "signature-input": signed.signatureInput } : {}),
+    ...(signed.contentDigest ? { "content-digest": signed.contentDigest } : {}),
+  };
 }
 
 export function resolveSidecarRelayActorUri(

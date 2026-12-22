@@ -8,16 +8,20 @@
 import { after, before, beforeEach, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
+import { createHash } from 'node:crypto';
 
 interface RecordedRequest {
   method: string;
   path: string;
   headers: Record<string, string | string[] | undefined>;
+  query?: string;
 }
 
 const objects = new Map<string, { body: Buffer; headers: Record<string, string> }>();
 const requests: RecordedRequest[] = [];
-let mode: { conditional: 'honour' | 'unsupported' } = { conditional: 'honour' };
+const uploads = new Map<string, Map<number, Buffer>>();
+const aborted: string[] = [];
+let mode: { conditional: 'honour' | 'unsupported'; tagging?: 'reject'; failParts?: boolean } = { conditional: 'honour' };
 let server: Server | undefined;
 let endpoint = '';
 let configModule: typeof import('../src/config/config.ts');
@@ -45,10 +49,57 @@ before(async () => {
   server = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    const path = new URL(req.url || '/', 'http://s3.local').pathname;
-    requests.push({ method: req.method || '', path, headers: req.headers });
+    const url = new URL(req.url || '/', 'http://s3.local');
+    const path = url.pathname;
+    requests.push({ method: req.method || '', path, headers: req.headers, query: url.search });
+
+    // Multipart uploads, as R2 answers them.
+    const uploadId = url.searchParams.get('uploadId');
+    if (req.method === 'POST' && url.searchParams.has('uploads')) {
+      const id = `upload-${uploads.size + 1}`;
+      uploads.set(id, new Map());
+      res.setHeader('content-type', 'application/xml');
+      res.end(`<InitiateMultipartUploadResult><Bucket>media</Bucket><Key>${path}</Key><UploadId>${id}</UploadId></InitiateMultipartUploadResult>`);
+      return;
+    }
+    if (req.method === 'PUT' && uploadId) {
+      if (mode.failParts) {
+        res.statusCode = 403;
+        res.setHeader('content-type', 'application/xml');
+        res.end('<Error><Code>SignatureDoesNotMatch</Code></Error>');
+        return;
+      }
+      const part = Number(url.searchParams.get('partNumber'));
+      uploads.get(uploadId)?.set(part, decodeChunked(Buffer.concat(chunks), req.headers));
+      res.setHeader('etag', `"etag-${part}"`);
+      res.end();
+      return;
+    }
+    if (req.method === 'POST' && uploadId) {
+      const parts = uploads.get(uploadId)!;
+      const ordered = [...parts.keys()].sort((a, b) => a - b).map((n) => parts.get(n)!);
+      objects.set(path, { body: Buffer.concat(ordered), headers: {} });
+      uploads.delete(uploadId);
+      res.setHeader('content-type', 'application/xml');
+      res.end(`<CompleteMultipartUploadResult><Bucket>media</Bucket><Key>${path}</Key><ETag>"done"</ETag></CompleteMultipartUploadResult>`);
+      return;
+    }
+    if (req.method === 'DELETE' && uploadId) {
+      uploads.delete(uploadId);
+      aborted.push(uploadId);
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
 
     if (req.method === 'PUT') {
+      if (mode.tagging === 'reject' && req.headers['x-amz-tagging'] !== undefined) {
+        // What Cloudflare R2 answers to a header it does not implement.
+        res.statusCode = 501;
+        res.setHeader('content-type', 'application/xml');
+        res.end('<Error><Code>NotImplemented</Code><Message>Header x-amz-tagging not implemented</Message></Error>');
+        return;
+      }
       if (req.headers['if-none-match'] === '*' && mode.conditional === 'unsupported') {
         res.statusCode = 501;
         res.setHeader('content-type', 'application/xml');
@@ -113,6 +164,8 @@ function configure(overrides: Record<string, string | undefined>): void {
     S3_SECRET_ACCESS_KEY: 'test',
     S3_FORCE_PATH_STYLE: 'true',
     S3_CONDITIONAL_WRITES: undefined,
+    S3_OBJECT_TAGGING: undefined,
+    MEDIA_PRIVATE_S3_OBJECT_TAGGING: undefined,
     MEDIA_IPFS_LINKS_ENABLED: undefined,
     MEDIA_SKIP_EXISTING_OBJECTS: undefined,
     MEDIA_PRIVATE_STORE: undefined,
@@ -132,6 +185,8 @@ function configure(overrides: Record<string, string | undefined>): void {
 beforeEach(() => {
   objects.clear();
   requests.length = 0;
+  uploads.clear();
+  aborted.length = 0;
   mode = { conditional: 'honour' };
 });
 
@@ -170,6 +225,163 @@ describe('conditional writes', () => {
     assert.equal(configModule.config.s3ConditionalWrites, true);
     configure({ S3_ENDPOINT: 'https://s3.us-east-1.amazonaws.com' });
     assert.equal(configModule.config.s3ConditionalWrites, true);
+  });
+});
+
+describe('object tags on Cloudflare R2', () => {
+  test('auto leaves tags off for R2 endpoints and on elsewhere, and can be overridden', () => {
+    configure({ S3_ENDPOINT: 'https://acct.r2.cloudflarestorage.com' });
+    assert.equal(configModule.config.s3ObjectTagging, false);
+    assert.equal(configModule.config.privateS3.objectTagging, false);
+    configure({ S3_ENDPOINT: 'https://acct.r2.cloudflarestorage.com', MEDIA_PRIVATE_S3_ENDPOINT: 'https://s3.us-east-1.amazonaws.com' });
+    assert.equal(configModule.config.s3ObjectTagging, false);
+    assert.equal(configModule.config.privateS3.objectTagging, true);
+    configure({ S3_ENDPOINT: 'https://s3.us-east-1.amazonaws.com' });
+    assert.equal(configModule.config.s3ObjectTagging, true);
+    configure({ S3_ENDPOINT: 'https://acct.r2.cloudflarestorage.com', S3_OBJECT_TAGGING: 'true' });
+    assert.equal(configModule.config.s3ObjectTagging, true);
+  });
+
+  test('a store that refuses tags still receives every upload when tagging is off', async () => {
+    configure({ S3_OBJECT_TAGGING: 'false', S3_CONDITIONAL_WRITES: 'true', MEDIA_SKIP_EXISTING_OBJECTS: 'false' });
+    mode = { conditional: 'honour', tagging: 'reject' };
+    await client.uploadToFilebase({ key: 'avatar.webp', body: Buffer.from('pic'), contentType: 'image/webp', objectClass: 'canonical-original' });
+    await client.uploadTransientToFilebase({ body: Buffer.from('raw'), contentType: 'image/png', traceId: 't2' });
+
+    const puts = requests.filter((r) => r.method === 'PUT');
+    assert.equal(puts.length, 2);
+    assert.ok(puts.every((r) => r.headers['x-amz-tagging'] === undefined));
+    assert.ok(objects.has('/media/avatar.webp'));
+  });
+
+  test('tags are still sent where supported, and a refusal names the operation and status', async () => {
+    configure({ S3_OBJECT_TAGGING: 'true', S3_CONDITIONAL_WRITES: 'false', MEDIA_SKIP_EXISTING_OBJECTS: 'false' });
+    await client.uploadToFilebase({ key: 'tagged.webp', body: Buffer.from('t'), contentType: 'image/webp' });
+    assert.match(String(requests.find((r) => r.method === 'PUT')?.headers['x-amz-tagging']), /media-class=canonical/);
+
+    mode = { conditional: 'honour', tagging: 'reject' };
+    await assert.rejects(
+      client.uploadToFilebase({ key: 'refused.webp', body: Buffer.from('r'), contentType: 'image/webp' }),
+      /PutObject refused\.webp: NotImplemented 501/
+    );
+  });
+});
+
+describe('file uploads on Cloudflare R2', () => {
+  test('a file is sent with its length and no streamed trailing checksum, which R2 refuses', async () => {
+    const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const path = await import('node:path');
+    configure({ S3_CONDITIONAL_WRITES: 'false', MEDIA_SKIP_EXISTING_OBJECTS: 'false' });
+    const dir = await mkdtemp(path.join(tmpdir(), 'r2-upload-'));
+    try {
+      const filePath = path.join(dir, 'source.bin');
+      const bytes = Buffer.from('avatar bytes from a file');
+      await writeFile(filePath, bytes);
+      const { key } = await client.uploadTransientToFilebase({ filePath, contentType: 'image/png', traceId: 't3' });
+      await client.uploadFileToFilebase({ key: 'file-original.png', filePath, contentType: 'image/png' });
+
+      const puts = requests.filter((r) => r.method === 'PUT');
+      assert.equal(puts.length, 2);
+      for (const put of puts) {
+        assert.equal(put.headers['content-length'], String(bytes.byteLength));
+        assert.ok(!String(put.headers['content-encoding'] || '').includes('aws-chunked'));
+        assert.ok(!String(put.headers['x-amz-content-sha256'] || '').startsWith('STREAMING-'));
+        // R2 refuses a file stream; the file goes from memory, signed with its own hash.
+        assert.equal(put.headers['x-amz-content-sha256'], createHash('sha256').update(bytes).digest('hex'));
+        assert.match(String(put.headers['authorization']), /SignedHeaders=[^,]*x-amz-content-sha256/);
+        assert.equal(put.headers['x-amz-trailer'], undefined);
+        assert.equal(put.headers['transfer-encoding'], undefined);
+      }
+      assert.deepEqual(objects.get(`/media/${key}`)?.body, bytes);
+      assert.deepEqual(objects.get('/media/file-original.png')?.body, bytes);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a file larger than one part goes as a multipart upload of in-memory parts', async () => {
+    const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const path = await import('node:path');
+    configure({ S3_CONDITIONAL_WRITES: 'false', MEDIA_SKIP_EXISTING_OBJECTS: 'false', MEDIA_UPLOAD_PART_BYTES: String(5 * 1024 * 1024) });
+    const dir = await mkdtemp(path.join(tmpdir(), 'r2-multipart-'));
+    try {
+      const filePath = path.join(dir, 'video.mp4');
+      // Two full parts and a short last one, each part different so order shows.
+      const bytes = Buffer.concat([Buffer.alloc(5 * 1024 * 1024, 1), Buffer.alloc(5 * 1024 * 1024, 2), Buffer.alloc(1234, 3)]);
+      await writeFile(filePath, bytes);
+      await client.uploadFileToFilebase({ key: 'large.mp4', filePath, contentType: 'video/mp4' });
+
+      assert.deepEqual(objects.get('/media/large.mp4')?.body, bytes);
+      const parts = requests.filter((r) => r.method === 'PUT');
+      assert.equal(parts.length, 3);
+      for (const part of parts) {
+        assert.match(String(part.query), /partNumber=\d&uploadId=upload-/);
+        assert.ok(!String(part.headers['x-amz-content-sha256'] || '').startsWith('STREAMING-'));
+        assert.match(String(part.headers['x-amz-content-sha256']), /^[0-9a-f]{64}$/, 'each part is signed with its own hash');
+        assert.equal(part.headers['transfer-encoding'], undefined);
+      }
+      const created = requests.find((r) => r.method === 'POST' && String(r.query).includes('uploads'));
+      assert.equal(created?.headers['content-type'], 'video/mp4');
+      assert.equal(created?.headers['cache-control'] !== undefined, true, 'the object policy goes on the upload');
+
+      // A file of exactly one part goes whole.
+      requests.length = 0;
+      const onePart = path.join(dir, 'one.png');
+      await writeFile(onePart, Buffer.alloc(5 * 1024 * 1024, 4));
+      await client.uploadFileToFilebase({ key: 'one.png', filePath: onePart, contentType: 'image/png' });
+      assert.deepEqual(requests.map((r) => r.method), ['PUT']);
+      assert.ok(!String(requests[0].query).includes('uploadId'), 'not a multipart upload');
+    } finally {
+      configure({});
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a failed part aborts the multipart upload, so no parts are left behind', async () => {
+    const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const path = await import('node:path');
+    configure({ S3_CONDITIONAL_WRITES: 'false', MEDIA_SKIP_EXISTING_OBJECTS: 'false', MEDIA_UPLOAD_PART_BYTES: String(5 * 1024 * 1024) });
+    const dir = await mkdtemp(path.join(tmpdir(), 'r2-abort-'));
+    mode = { conditional: 'honour', failParts: true };
+    try {
+      const filePath = path.join(dir, 'video.mp4');
+      await writeFile(filePath, Buffer.alloc(6 * 1024 * 1024, 5));
+      await assert.rejects(client.uploadFileToFilebase({ key: 'broken.mp4', filePath, contentType: 'video/mp4' }), /MultipartUpload broken\.mp4/);
+      assert.equal(aborted.length, 1);
+      assert.equal(objects.has('/media/broken.mp4'), false);
+    } finally {
+      configure({});
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('refused uploads', () => {
+  test('log how the request was signed and framed, without the credential', async () => {
+    const { logger } = await import('../src/logger.ts');
+    const seen: Array<{ fields: Record<string, unknown>; message: string }> = [];
+    const original = logger.warn.bind(logger);
+    (logger as unknown as { warn: (f: Record<string, unknown>, m: string) => void }).warn = (fields, message) => {
+      seen.push({ fields, message });
+    };
+    try {
+      configure({ S3_OBJECT_TAGGING: 'true', S3_CONDITIONAL_WRITES: 'false', MEDIA_SKIP_EXISTING_OBJECTS: 'false' });
+      mode = { conditional: 'honour', tagging: 'reject' };
+      await assert.rejects(client.uploadToFilebase({ key: 'diag.webp', body: Buffer.from('d'), contentType: 'image/webp' }));
+    } finally {
+      (logger as unknown as { warn: typeof original }).warn = original;
+    }
+    const entry = seen.find((e) => e.message === 'object-store-put-refused');
+    assert.ok(entry);
+    assert.equal(entry.fields.status, 501);
+    assert.equal(entry.fields.store, 'public');
+    assert.ok((entry.fields.signedHeaders as string[]).includes('host'));
+    assert.equal((entry.fields.shape as Record<string, string>)['content-length'], '1');
+    assert.ok(!JSON.stringify(entry.fields).includes('Signature='));
+    assert.ok(!JSON.stringify(entry.fields).includes('Credential='));
   });
 });
 

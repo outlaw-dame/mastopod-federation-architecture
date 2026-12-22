@@ -22,6 +22,7 @@ import {
   selectPreferredAtMediaAttachments,
   toAttachmentMediaHints,
   buildAtReplyRef,
+  applyAtContentSafety,
 } from "./post-shared.js";
 
 export class PostEditToAtProjector implements CanonicalProjector<AtProjectionCommand> {
@@ -192,6 +193,7 @@ export class PostEditToAtProjector implements CanonicalProjector<AtProjectionCom
         } else if (externalEmbed) {
           teaserRecord["embed"] = externalEmbed;
         }
+        applyAtContentSafety(teaserRecord, intent, teaserMediaSelection.kind !== null, warnings);
 
         commands.push({
           kind: "updateRecord",
@@ -345,6 +347,7 @@ export class PostEditToAtProjector implements CanonicalProjector<AtProjectionCom
     } else if (externalEmbed) {
       record["embed"] = externalEmbed;
     }
+    applyAtContentSafety(record, intent, mediaSelection.kind !== null, warnings);
 
     return {
       kind: "success",

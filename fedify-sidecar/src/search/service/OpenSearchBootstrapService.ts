@@ -18,7 +18,7 @@ export interface OpenSearchBootstrapConfig extends OpenSearchTransportConfig {
   baseRetryDelayMs: number;
   maxRetryDelayMs: number;
   bootstrapTimeoutMs: number;
-  /** Fresh-index codec candidate only; never changes existing index settings. */
+  /** Codec for a freshly created index (Zstd level 1 unless 'default'); never changes an existing index. */
   freshIndexCodec?: 'default' | 'zstd';
 }
 
@@ -114,7 +114,7 @@ export class OpenSearchBootstrapService {
       const created = await this.client.indices.create({
         index: indexName,
         body: {
-          settings: this.config.freshIndexCodec === 'zstd'
+          settings: this.config.freshIndexCodec !== 'default'
             ? { ...mapping.settings, index: { ...mapping.settings.index, codec: 'zstd', 'codec.compression_level': 1 } }
             : mapping.settings,
           mappings: mapping.mappings,
@@ -218,7 +218,10 @@ export class OpenSearchBootstrapService {
 }
 
 export function createOpenSearchBootstrapConfig(): OpenSearchBootstrapConfig {
-  const codec = process.env['OPENSEARCH_FRESH_INDEX_CODEC'] ?? 'default';
+  // Zstd level 1: about a quarter smaller than LZ4 for posts and a third for
+  // authors on 3.10.1 (docs/opensearch-codec-cost-qualification.md).
+  // OPENSEARCH_FRESH_INDEX_CODEC=default keeps LZ4.
+  const codec = process.env['OPENSEARCH_FRESH_INDEX_CODEC'] ?? 'zstd';
   if (codec !== 'default' && codec !== 'zstd') throw new Error('Invalid OPENSEARCH_FRESH_INDEX_CODEC');
   return {
     freshIndexCodec: codec,

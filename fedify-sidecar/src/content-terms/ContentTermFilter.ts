@@ -1,0 +1,298 @@
+/**
+ * Content terms: words and hashtags that keep a post out, matched case-insensitively on whole words.
+ *
+ * Each term matches as words in the text (separators between its words may be spaces, hyphens, dots,
+ * underscores or nothing, so "gay sex", "gay-sex" and "gaysex" all match) and as a hashtag of the same
+ * letters (#GaySex, #gay_sex). Text is folded first: compatibility forms (fullwidth, ligatures), accents
+ * and common digit or symbol stand-ins (c0ck, $cat) are folded to plain letters. Whole-word matching keeps
+ * "cum" out of "document" and "cock" out of "Hancock".
+ *
+ * The terms are this instance's own policy, set by its operator (CONTENT_TERMS, CONTENT_TERMS_ALWAYS_REJECT);
+ * none ship with the code, so another operator's instance screens nothing until they set their own.
+ * Always-reject terms (for us, child-safety terms) are enforced in report mode too; every other term is
+ * report-only until the mode is "enforce".
+ */
+
+export type ContentTermMode = "enforce" | "report" | "off";
+export type ContentTermTier = "always" | "general";
+
+export interface ContentTerm {
+  /** Letters only, lowercase: the hashtag form ("gaysex"). */
+  key: string;
+  /** How the operator wrote it first. */
+  label: string;
+  tier: ContentTermTier;
+  pattern: RegExp;
+}
+
+export interface ContentTermMatch {
+  term: ContentTerm;
+  field: "text" | "hashtag";
+  /** Whether this match keeps the post out (its tier is enforced in the current mode). */
+  enforced: boolean;
+}
+
+export interface ContentTermConfig {
+  mode: ContentTermMode;
+  /** Terms that keep a post out once the mode is "enforce" (and are counted before that). */
+  terms: string[];
+  /** Terms that keep a post out whenever the filter is on, report mode included. */
+  alwaysReject: string[];
+}
+
+/** A list in an environment variable: comma or newline separated. */
+function termList(value: string | undefined): string[] {
+  return (value ?? "").split(/[,\n]/u).map((item) => item.trim()).filter((item) => item.length > 0);
+}
+
+export function resolveContentTermConfig(env: NodeJS.ProcessEnv = process.env): ContentTermConfig {
+  const raw = (env["CONTENT_TERMS_MODE"] ?? "report").trim().toLowerCase();
+  const mode: ContentTermMode = raw === "enforce" || raw === "off" ? raw : "report";
+  return { mode, terms: termList(env["CONTENT_TERMS"]), alwaysReject: termList(env["CONTENT_TERMS_ALWAYS_REJECT"]) };
+}
+
+const STAND_INS: Record<string, string> = { "0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s" };
+
+/** Compatibility fold, accents removed, lowercase. */
+export function foldText(value: string): string {
+  return value.normalize("NFKD").replace(/\p{M}+/gu, "").toLowerCase();
+}
+
+/** Stand-in characters inside words become letters ("c0ck" -> "cock"); a plain number stays as it is. */
+function foldStandIns(folded: string): string {
+  return folded.replace(/[\p{L}\p{N}@$]+/gu, (word) =>
+    /\p{L}/u.test(word) ? word.replace(/[013457@$]/g, (ch) => STAND_INS[ch] ?? ch) : word);
+}
+
+/** The letters of a hashtag, for comparison: "#Gay_Sex" -> "gaysex". */
+export function hashtagKey(tag: string): string {
+  return foldText(tag.replace(/^#+/u, "")).replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+const ESCAPE = /[.*+?^${}()|[\]\\]/g;
+
+/** "Gay sex" -> words ["gay","sex"]; "#GirlCock" -> ["girl","cock"]; "#suckmydick" -> ["suckmydick"]. */
+function wordsOf(written: string): string[] {
+  const bare = written.trim().replace(/^#+/u, "");
+  const spaced = written.trim().startsWith("#") ? bare.replace(/(\p{Ll})(\p{Lu})/gu, "$1 $2") : bare;
+  return foldText(spaced).split(/[^\p{L}\p{N}]+/u).filter((word) => word.length > 0);
+}
+
+function compile(written: string, tier: ContentTermTier): ContentTerm | null {
+  const words = wordsOf(written);
+  if (words.length === 0) return null;
+  const key = words.join("");
+  const body = words.map((word) => word.replace(ESCAPE, "\\$&")).join("[\\s_.\\-]*");
+  return {
+    key,
+    label: written.trim(),
+    tier,
+    pattern: new RegExp(`(?<![\\p{L}\\p{N}])${body}(?![\\p{L}\\p{N}])`, "u"),
+  };
+}
+
+/** All of a post is read, long articles included, up to this much text (well past any real post). */
+const MAX_TEXT = 2_000_000;
+const MAX_TAGS = 128;
+
+export class ContentTermFilter {
+  readonly terms: ContentTerm[];
+
+  constructor(readonly config: ContentTermConfig) {
+    const always = new Set(config.alwaysReject.map((written) => wordsOf(written).join("")));
+    // Every written form of a term shares its letters ("Gay sex", "#GaySex"); the pattern uses the form with
+    // the most words, so "fem boys" still matches as two words, and the label is the first form written.
+    const forms = new Map<string, string[]>();
+    for (const written of [...config.alwaysReject, ...config.terms]) {
+      const key = wordsOf(written).join("");
+      if (!key) continue;
+      const list = forms.get(key);
+      if (list) list.push(written);
+      else forms.set(key, [written]);
+    }
+    const terms: ContentTerm[] = [];
+    for (const [key, written] of forms) {
+      const widest = written.reduce((best, form) => (wordsOf(form).length > wordsOf(best).length ? form : best));
+      const term = compile(widest, always.has(key) ? "always" : "general");
+      if (term) terms.push({ ...term, label: written[0]!.trim() });
+    }
+    // Always-reject terms first, so an enforced match is found before a report-only one; within a tier the
+    // longer term first, so "furry sex" is counted as itself and not as "furry".
+    const ordered = (tier: ContentTermTier) =>
+      terms.filter((term) => term.tier === tier).sort((left, right) => right.key.length - left.key.length);
+    this.terms = [...ordered("always"), ...ordered("general")];
+  }
+
+  isEnforced(tier: ContentTermTier): boolean {
+    if (this.config.mode === "off") return false;
+    return tier === "always" || this.config.mode === "enforce";
+  }
+
+  /**
+   * The first matching term, enforced matches first: hashtags, then text. Returns null when the mode is off
+   * or nothing matches.
+   */
+  match(input: { texts: Array<string | null | undefined>; hashtags?: readonly string[] }): ContentTermMatch | null {
+    if (this.config.mode === "off" || this.terms.length === 0) return null;
+    const tagKeys = new Set<string>();
+    for (const tag of (input.hashtags ?? []).slice(0, MAX_TAGS)) {
+      if (typeof tag === "string" && tag.length <= 200) tagKeys.add(hashtagKey(tag));
+    }
+    const joined = input.texts.filter((text): text is string => typeof text === "string" && text.length > 0)
+      .join("\n").slice(0, MAX_TEXT);
+    const folded = joined ? foldText(joined) : "";
+    // Also read with Markdown emphasis marks removed ("blocked**word**" renders as one word), and with stand-ins folded.
+    const unmarked = folded.replace(/[*_~`|]+/gu, "");
+    const variants = folded ? [...new Set([folded, foldStandIns(folded), unmarked, foldStandIns(unmarked)])] : [];
+
+    let report: ContentTermMatch | null = null;
+    for (const term of this.terms) {
+      let field: "text" | "hashtag" | null = null;
+      if (tagKeys.has(term.key)) field = "hashtag";
+      else if (variants.some((variant) => term.pattern.test(variant))) field = "text";
+      if (!field) continue;
+      const enforced = this.isEnforced(term.tier);
+      if (enforced) return { term, field, enforced };
+      report ??= { term, field, enforced };
+    }
+    return report;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Text the filter reads from a post
+// ---------------------------------------------------------------------------
+
+function strings(value: unknown): string[] {
+  if (typeof value === "string") return [value];
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return Object.values(value as Record<string, unknown>).filter((item): item is string => typeof item === "string");
+  }
+  return [];
+}
+
+const NAMED_ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " ", shy: "" };
+// Inline elements don't break a word ("loli<strong>con</strong>" reads as one word); everything else does.
+const INLINE_TAG = /^\/?(a|abbr|b|bdi|bdo|cite|code|data|del|dfn|em|font|i|ins|kbd|mark|q|s|samp|small|span|strike|strong|sub|sup|time|tt|u|var|wbr)\b/i;
+
+/** Alt and title attributes in HTML (inline images, abbreviations), which readers also see. */
+export function htmlAttributeText(html: string): string[] {
+  const values: string[] = [];
+  for (const match of html.matchAll(/\s(?:alt|title|aria-label)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+    values.push(htmlToText(match[1] ?? match[2] ?? ""));
+    if (values.length >= 256) break;
+  }
+  return values;
+}
+
+/** Text as a reader sees it: tags removed (inline ones without a break), entities decoded. */
+export function htmlToText(html: string): string {
+  const text = html.replace(/<!--[\s\S]*?-->/g, " ").replace(/<\s*([^>]*)>/g, (_tag, inner: string) => (INLINE_TAG.test(inner.trim()) ? "" : " "));
+  return text.replace(/&(#x[0-9a-f]{1,6}|#[0-9]{1,7}|[a-z]{2,8});?/gi, (entity, body: string) => {
+    if (body[0] === "#") {
+      const code = body[1] === "x" || body[1] === "X" ? Number.parseInt(body.slice(2), 16) : Number.parseInt(body.slice(1), 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : entity;
+    }
+    return NAMED_ENTITIES[body.toLowerCase()] ?? entity;
+  });
+}
+
+const NOT_SCREENED = new Set(["Flag", "Delete", "Undo", "Tombstone", "Block", "Reject"]);
+const POST_TYPES = new Set(["Note", "Article", "Page", "Question", "Event", "Image", "Video", "Audio"]);
+
+/** Text, content warning, title, alt text and hashtags of an ActivityPub post (the object of the activity, or the object itself). */
+export function activityPubTermFields(activity: Record<string, unknown>): { texts: string[]; hashtags: string[] } {
+  // Reports quote what they report, and removals carry no post: neither is screened.
+  if (NOT_SCREENED.has(String(activity["type"] ?? ""))) return { texts: [], hashtags: [] };
+  const inner = activity["object"];
+  const object = inner && typeof inner === "object" && !Array.isArray(inner)
+    ? inner as Record<string, unknown>
+    : activity;
+  // Only posts are screened: a profile update (Person, Service, Group) or a collection is not a post.
+  if (!POST_TYPES.has(String(object["type"] ?? ""))) return { texts: [], hashtags: [] };
+  const texts: string[] = [];
+  // Content that isn't HTML (text/plain, text/markdown) is shown as written, so it is read as written.
+  const isHtml = (mediaType: unknown) => {
+    const type = typeof mediaType === "string" ? mediaType.toLowerCase() : "text/html";
+    return type.startsWith("text/html") || type.includes("xhtml");
+  };
+  const read = (value: string, html: boolean) => {
+    if (html) texts.push(htmlToText(value), ...htmlAttributeText(value));
+    else texts.push(value);
+  };
+  for (const field of ["content", "contentMap", "summary", "summaryMap", "name", "nameMap"]) {
+    const html = field === "content" || field === "contentMap" ? isHtml(object["mediaType"]) : true;
+    for (const value of strings(object[field])) read(value, html);
+  }
+  // The author's source (Markdown or plain text), which some readers show when there is no content.
+  const source = object["source"];
+  if (source && typeof source === "object" && !Array.isArray(source)) {
+    const record = source as Record<string, unknown>;
+    if (typeof record["content"] === "string") read(record["content"], isHtml(record["mediaType"] ?? "text/plain"));
+  }
+  // Poll options are read as part of the post.
+  for (const field of ["oneOf", "anyOf"]) {
+    const options = Array.isArray(object[field]) ? object[field] as unknown[] : [];
+    for (const option of options.slice(0, 64)) {
+      if (!option || typeof option !== "object" || Array.isArray(option)) continue;
+      for (const key of ["name", "nameMap"]) texts.push(...strings((option as Record<string, unknown>)[key]).map(htmlToText));
+    }
+  }
+  const attachments = Array.isArray(object["attachment"]) ? object["attachment"] : [object["attachment"]];
+  for (const attachment of attachments.slice(0, 32)) {
+    if (!attachment || typeof attachment !== "object" || Array.isArray(attachment)) continue;
+    const record = attachment as Record<string, unknown>;
+    for (const field of ["name", "summary", "nameMap"]) texts.push(...strings(record[field]));
+  }
+  const hashtags: string[] = [];
+  const tags = Array.isArray(object["tag"]) ? object["tag"] : [object["tag"]];
+  for (const tag of tags.slice(0, MAX_TAGS)) {
+    if (!tag || typeof tag !== "object" || Array.isArray(tag)) continue;
+    const record = tag as Record<string, unknown>;
+    const type = String(record["type"] ?? "");
+    if ((type === "Hashtag" || type.endsWith("#Hashtag") || type === "as:Hashtag") && typeof record["name"] === "string") {
+      hashtags.push(record["name"]);
+    }
+  }
+  return { texts, hashtags };
+}
+
+// Every text a reader sees: body, blocks, titles, link cards, image and video alt text, captions.
+const TEXT_KEYS = new Set([
+  "text", "plaintext", "textContent", "bodyPlain", "content", "title", "subtitle", "description", "summary", "alt", "caption",
+]);
+
+/** Text, alt text, link card and hashtags of an ATProto record (posts and long-form documents). */
+export function atprotoTermFields(record: Record<string, unknown>, envelopeText: string | null, envelopeTags: readonly string[]):
+  { texts: string[]; hashtags: string[] } {
+  const texts: string[] = envelopeText ? [envelopeText] : [];
+  const hashtags = [...envelopeTags];
+  if (Array.isArray(record["tags"])) {
+    for (const tag of (record["tags"] as unknown[]).slice(0, MAX_TAGS)) if (typeof tag === "string") hashtags.push(tag);
+  }
+  // The whole record's own text: a long-form document's full body (not the shortened moderation preview),
+  // its title, standfirst, every block's plain text and image alt text, and the post's embeds.
+  let length = 0;
+  let nodes = 0;
+  const walk = (node: unknown, depth: number) => {
+    if (length >= MAX_TEXT || nodes >= 50_000 || depth > 16 || !node || typeof node !== "object") return;
+    nodes += 1;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
+    }
+    for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+      if (key === "facets" || key.startsWith("_") || key.startsWith("$")) continue;
+      if (typeof value === "string") {
+        if (TEXT_KEYS.has(key)) {
+          texts.push(value);
+          length += value.length;
+        }
+      } else if (value && typeof value === "object") {
+        walk(value, depth + 1);
+      }
+    }
+  };
+  walk(record, 0);
+  return { texts, hashtags };
+}

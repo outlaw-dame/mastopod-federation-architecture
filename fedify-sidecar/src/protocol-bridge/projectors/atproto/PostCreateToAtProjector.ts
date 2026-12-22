@@ -24,6 +24,7 @@ import {
   selectPreferredAtMediaAttachments,
   toAttachmentMediaHints,
   buildAtReplyRef,
+  applyAtContentSafety,
 } from "./post-shared.js";
 import { withBridgedPostRefs } from "../../runtime/BridgedTargetResolver.js";
 
@@ -208,6 +209,9 @@ export class PostCreateToAtProjector implements CanonicalProjector<AtProjectionC
     } else if (externalEmbed) {
       postRecord["embed"] = externalEmbed;
     }
+
+    // Media the gateway attaches later (from attachment hints) counts as media too.
+    applyAtContentSafety(postRecord, intent, mediaSelection.kind !== null, warnings);
 
     const postRkey = intent.content.kind === "article"
       ? deriveArticleTeaserRkey(articleRkey!)

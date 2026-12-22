@@ -24,6 +24,7 @@ import { HttpAtIdentityResolver, type HttpAtIdentityResolverOptions } from "./Ht
 import { HttpAtSyncRebuilder, type HttpAtSyncRebuilderOptions } from "./HttpAtSyncRebuilder.js";
 import { AtIngressGapRecovery, type AtGapRecoveryRedis } from "./AtIngressGapRecovery.js";
 import { AtIngressHttpClient } from "./AtIngressHttpClient.js";
+import type { ConversationRecheck } from "../../federation/conversation-backfill/ConversationRecheck.js";
 import {
   AppViewThreadIndex,
   AtThreadBackfill,
@@ -61,6 +62,8 @@ export interface AtExternalFirehoseBootstrapOptions {
    * "local" policy (see buildAtIngressRelevance); absent means accept all.
    */
   relevancePolicy?: AtIngressRelevancePolicy | null;
+  /** A later look at tagged first posts' replies (ConversationRecheck). */
+  conversationRecheck?: ConversationRecheck | null;
   /**
    * Conversation backfill: a verified reply brings in its parent, the
    * thread's first post and the rest of the thread, each read from its
@@ -179,7 +182,7 @@ export function buildAtExternalFirehoseBootstrap(
       : settings.appViewUrl === null
         ? undefined
         : new AppViewThreadIndex(indexHttp, settings.appViewUrl ?? "https://public.api.bsky.app");
-    verifier.setThreadBackfill(new AtThreadBackfill({
+    const threadBackfill = new AtThreadBackfill({
       fetchRecord: (did, collection, rkey) => syncRebuilder.fetchProvenRecord(did, collection, rkey),
       ...(index ? { index } : {}),
       claims: new RedisAtThreadBackfillClaims(threadRedis as AtThreadBackfillRedis),
@@ -187,7 +190,13 @@ export function buildAtExternalFirehoseBootstrap(
       ...(settings.isLocalDid ? { isLocalDid: settings.isLocalDid } : {}),
       ...(settings.limits ? { limits: settings.limits } : {}),
       ...(settings.onEvent ? { onEvent: settings.onEvent } : {}),
-    }));
+    });
+    verifier.setThreadBackfill(threadBackfill);
+    if (options.conversationRecheck) {
+      const recheck = options.conversationRecheck;
+      recheck.register("at", (uri) => threadBackfill.triggerFromRoot(uri));
+      verifier.setConversationRecheck((uri) => void recheck.schedule("at", uri));
+    }
   }
   const runtime = new AtIngressRuntime({
     config: options.runtimeConfig,

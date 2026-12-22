@@ -1,0 +1,213 @@
+/**
+ * Shared inbox (Fedify path): only content the sender authenticated may reach
+ * the sidecar queue. Regression tests for the two advisories fixed in
+ * @fedify/fedify 2.4.7:
+ *
+ *  - GHSA-hf54-gfqq-c65c: an RFC 9421 signature that leaves out the method,
+ *    the target or the body digest must be refused.
+ *  - GHSA-62r7-6m37-38m4: an activity authenticated by an Object Integrity
+ *    Proof must be handed on as it was signed, not under a JSON-LD context
+ *    that someone swapped in afterwards.
+ */
+
+vi.mock("../../utils/logger.js", () => {
+  const noop = () => undefined;
+  const logger = { info: noop, warn: noop, error: noop, debug: noop };
+  return { logger, default: logger };
+});
+
+import { createHash, webcrypto } from "node:crypto";
+import Fastify, { type FastifyInstance } from "fastify";
+import {
+  MemoryKvStore,
+  exportSpki,
+  generateCryptoKeyPair,
+  preloadedContexts,
+  signObject,
+} from "@fedify/fedify";
+import { Create, Multikey, Note } from "@fedify/fedify/vocab";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import { registerFedifyRoutes } from "../FedifyFastifyBridge.js";
+import { createFedifyAdapter, type VerifiedInboxDelivery } from "../FedifyFederationAdapter.js";
+
+const DOMAIN = "fed.example.com";
+const ALICE = "https://remote.example/users/alice";
+const RSA_KEY = `${ALICE}#main-key`;
+const ED_KEY = `${ALICE}#ed25519-key`;
+
+let rsa: CryptoKeyPair;
+let ed: CryptoKeyPair;
+let actor: Record<string, unknown>;
+
+const loader = async (url: string) => {
+  const preloaded = (preloadedContexts as Record<string, unknown>)[url];
+  if (preloaded) return { contextUrl: null, documentUrl: url, document: preloaded };
+  const documentUrl = url.split("#")[0]!;
+  if (documentUrl !== ALICE) throw new Error(`No test document for ${url}`);
+  return { contextUrl: null, documentUrl, document: actor };
+};
+
+function buildApp(
+  enqueue: (delivery: VerifiedInboxDelivery) => Promise<{ envelopeId: string }>,
+): FastifyInstance {
+  const adapter = createFedifyAdapter(new MemoryKvStore(), {
+    domain: DOMAIN,
+    activityPodsUrl: "http://activitypods.internal",
+    activityPodsToken: "test-token",
+    enqueueVerifiedInbox: enqueue,
+    documentLoaderFactory: () => loader,
+  });
+  const app = Fastify({ logger: false, trustProxy: true });
+  app.addContentTypeParser(
+    ["application/activity+json", "application/ld+json"],
+    { parseAs: "string" },
+    (_req, body, done) => done(null, body),
+  );
+  registerFedifyRoutes(app, adapter);
+  return app;
+}
+
+async function post(body: string, headers: Record<string, string> = {}) {
+  const deliveries: VerifiedInboxDelivery[] = [];
+  const app = buildApp(async (delivery) => {
+    deliveries.push(delivery);
+    return { envelopeId: "test" };
+  });
+  try {
+    const response = await app.inject({
+      method: "POST",
+      url: "/inbox",
+      headers: {
+        host: DOMAIN,
+        "x-forwarded-proto": "https",
+        "content-type": "application/activity+json",
+        ...headers,
+      },
+      payload: body,
+    });
+    return { status: response.statusCode, deliveries };
+  } finally {
+    await app.close();
+  }
+}
+
+/** A correct RFC 9421 signature over exactly the given components. */
+async function signatureHeaders(components: string[], body: string): Promise<Record<string, string>> {
+  const digest = `sha-256=:${createHash("sha256").update(body).digest("base64")}:`;
+  const values: Record<string, string> = {
+    "@method": "POST",
+    "@target-uri": `https://${DOMAIN}/inbox`,
+    "@authority": DOMAIN,
+    "@path": "/inbox",
+    "content-digest": digest,
+  };
+  const covered = components.map((name) => `"${name}"`).join(" ");
+  const params = `(${covered});created=${Math.floor(Date.now() / 1000)};keyid="${RSA_KEY}";alg="rsa-v1_5-sha256"`;
+  const base = [
+    ...components.map((name) => `"${name}": ${values[name]}`),
+    `"@signature-params": ${params}`,
+  ].join("\n");
+  const signature = await webcrypto.subtle.sign("RSASSA-PKCS1-v1_5", rsa.privateKey, Buffer.from(base));
+  return {
+    "signature-input": `sig1=${params}`,
+    signature: `sig1=:${Buffer.from(signature).toString("base64")}:`,
+    "content-digest": digest,
+  };
+}
+
+const activityBody = () =>
+  JSON.stringify({
+    "@context": "https://www.w3.org/ns/activitystreams",
+    id: `https://remote.example/activities/${Math.random().toString(36).slice(2)}`,
+    type: "Create",
+    actor: ALICE,
+    object: { id: "https://remote.example/notes/1", type: "Note", attributedTo: ALICE, content: "hello" },
+  });
+
+describe("Fedify shared inbox: only authenticated content is queued", () => {
+  beforeAll(async () => {
+    rsa = await generateCryptoKeyPair("RSASSA-PKCS1-v1_5");
+    ed = await generateCryptoKeyPair("Ed25519");
+    const multikey = await new Multikey({
+      id: new URL(ED_KEY),
+      controller: new URL(ALICE),
+      publicKey: ed.publicKey,
+    }).toJsonLd({ contextLoader: loader });
+    const { "@context": _context, ...assertionMethod } = multikey as Record<string, unknown>;
+    actor = {
+      "@context": [
+        "https://www.w3.org/ns/activitystreams",
+        "https://w3id.org/security/v1",
+        "https://w3id.org/security/multikey/v1",
+        { assertionMethod: { "@id": "https://w3id.org/security#assertionMethod", "@type": "@id" } },
+      ],
+      id: ALICE,
+      type: "Person",
+      preferredUsername: "alice",
+      inbox: `${ALICE}/inbox`,
+      outbox: `${ALICE}/outbox`,
+      publicKey: { id: RSA_KEY, owner: ALICE, publicKeyPem: await exportSpki(rsa.publicKey) },
+      assertionMethod: [assertionMethod],
+    };
+  });
+
+  it.each([
+    [["@method", "@target-uri", "content-digest"]],
+    [["@method", "@authority", "@path", "content-digest"]],
+  ])("accepts a signature covering %j", async (components) => {
+    const body = activityBody();
+    const { status, deliveries } = await post(body, await signatureHeaders(components, body));
+    expect(status).toBeLessThan(300);
+    expect(deliveries).toHaveLength(1);
+  });
+
+  it.each([
+    ["nothing but the method", ["@method"]],
+    ["no body digest", ["@method", "@target-uri"]],
+    ["no target", ["@method", "content-digest"]],
+    ["no method", ["@target-uri", "content-digest"]],
+  ])("refuses a signature covering %s", async (_label, components) => {
+    const body = activityBody();
+    const { status, deliveries } = await post(body, await signatureHeaders(components, body));
+    expect(status).toBe(401);
+    expect(deliveries).toHaveLength(0);
+  });
+
+  async function signedByProof() {
+    const activity = await signObject(
+      new Create({
+        id: new URL("https://remote.example/activities/proof"),
+        actor: new URL(ALICE),
+        object: new Note({
+          id: new URL("https://remote.example/notes/2"),
+          attribution: new URL(ALICE),
+          content: "what Alice wrote",
+        }),
+      }),
+      ed.privateKey,
+      new URL(ED_KEY),
+      { contextLoader: loader, documentLoader: loader },
+    );
+    return (await activity.toJsonLd({ contextLoader: loader })) as Record<string, unknown>;
+  }
+
+  it("accepts an activity authenticated by its own proof", async () => {
+    const { status, deliveries } = await post(JSON.stringify(await signedByProof()));
+    expect(status).toBeLessThan(300);
+    expect(deliveries).toHaveLength(1);
+    expect(deliveries[0]!.verifiedActorUri).toBe(ALICE);
+  });
+
+  it("never queues a swapped-in JSON-LD context beside a valid proof", async () => {
+    const signed = await signedByProof();
+    const marker = "https://attacker.example/ns#";
+    const tampered = {
+      ...signed,
+      // `content` now means something else to anyone reading the document.
+      "@context": [signed["@context"], { content: `${marker}content` }].flat(),
+      proof: { ...(signed["proof"] as object), "@context": signed["@context"] },
+    };
+    const { deliveries } = await post(JSON.stringify(tampered));
+    for (const delivery of deliveries) expect(delivery.body).not.toContain(marker);
+  });
+});

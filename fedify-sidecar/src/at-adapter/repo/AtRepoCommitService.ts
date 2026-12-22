@@ -41,6 +41,8 @@ export interface AtRepoCommitWriter {
   commit(ops: AtRepoOpV1[], options: { idempotencyKey: string }): Promise<AtRepoCommitResult>;
   /** Whether the account's repository holds a record at collection/rkey. */
   recordExists(did: string, collection: string, rkey: string): Promise<boolean>;
+  /** The record's current value, or null when the repository holds none (one read, like recordExists). */
+  getRecordValue?(did: string, collection: string, rkey: string): Promise<Record<string, unknown> | null>;
   /** Fail closed (AtprotoRepositoryNotReadyError) when the repository service cannot take writes. */
   assertReady?(): Promise<void>;
 }
@@ -58,12 +60,16 @@ export class AtRepoCommitService implements AtRepoCommitWriter {
   }
 
   public async recordExists(did: string, collection: string, rkey: string): Promise<boolean> {
+    return (await this.getRecordValue(did, collection, rkey)) !== null;
+  }
+
+  public async getRecordValue(did: string, collection: string, rkey: string): Promise<Record<string, unknown> | null> {
     await this.readiness?.assertReady();
     try {
-      await this.podRepo.getRecord(did, collection, rkey);
-      return true;
+      const record = await this.podRepo.getRecord(did, collection, rkey);
+      return record.value && typeof record.value === 'object' ? record.value : {};
     } catch (error) {
-      if (error instanceof PodRepoError && error.status === 404 && error.error === 'RecordNotFound') return false;
+      if (error instanceof PodRepoError && error.status === 404 && error.error === 'RecordNotFound') return null;
       throw error;
     }
   }
@@ -164,6 +170,9 @@ function egressKind(collection: string): AtEgressV1['kind'] {
     case 'app.bsky.graph.follow': return 'follow';
     case 'app.bsky.graph.block': return 'block';
     case 'app.bsky.graph.listblock': return 'listblock';
+    case 'app.bsky.graph.list': return 'list';
+    case 'app.bsky.graph.listitem': return 'listitem';
+    case 'app.bsky.graph.starterpack': return 'starterpack';
     case 'app.bsky.feed.like': return 'like';
     case 'org.activitypods.emojiReaction': return 'emojiReaction';
     case 'app.bsky.feed.repost': return 'repost';
