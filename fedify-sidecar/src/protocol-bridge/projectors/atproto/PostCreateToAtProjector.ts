@@ -205,7 +205,8 @@ export class PostCreateToAtProjector implements CanonicalProjector<AtProjectionC
       postRecord["embed"] = externalEmbed;
     }
 
-    applyAtContentSafety(postRecord, intent, mediaEmbed !== null, warnings);
+    // Media the gateway attaches later (from attachment hints) counts as media too.
+    applyAtContentSafety(postRecord, intent, mediaSelection.kind !== null, warnings);
 
     const postRkey = intent.content.kind === "article"
       ? deriveArticleTeaserRkey(articleRkey!)

@@ -125,6 +125,14 @@ describe("ATProto post edit patch", () => {
     expect(attachmentMediaResolver.resolveAttachmentBlob).not.toHaveBeenCalled();
   });
 
+  it("changes the content warning copy together with the text", async () => {
+    const { port, writeGateway } = setup({ ...STORED, text: "CW: old\n\nOriginal text", activitypodsContentWarning: "old" });
+    await port.apply([editCommand({ $type: "app.bsky.feed.post", text: "CW: new\n\nEdited", activitypodsContentWarning: "new" })]);
+    expect(writeGateway.putRecord.mock.calls[0]![0].record).toMatchObject({ text: "CW: new\n\nEdited", activitypodsContentWarning: "new" });
+    await port.apply([editCommand({ $type: "app.bsky.feed.post", text: "No warning now" })]);
+    expect(writeGateway.putRecord.mock.calls[1]![0].record.activitypodsContentWarning).toBeUndefined();
+  });
+
   it("keeps the stored self-labels and adds new ones, since an edit may not remove a label", async () => {
     const { port, writeGateway } = setup(STORED);
     await port.apply([

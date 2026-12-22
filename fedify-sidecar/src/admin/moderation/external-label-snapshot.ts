@@ -59,6 +59,30 @@ function parseWireLabel(input: unknown): AtLabel {
 }
 
 async function readPage(response: Dispatcher.ResponseData, signal: AbortSignal): Promise<AtLabel[]> {
+  return (await readLabelPageBody(response, signal, "terminal")).labels;
+}
+
+/**
+ * One queryLabels page for display lookups. Bluesky's labeler (Ozone) returns a
+ * cursor with every non-empty page (the last row's id), so a page with fewer
+ * than MAX_PAGE labels is the last one whatever its cursor says; a full page
+ * reports `more` with its cursor. Labels are parsed and bounded exactly as the
+ * terminal snapshot reader parses them (signatures are verified by the caller).
+ */
+export async function readLabelQueryPage(
+  response: Dispatcher.ResponseData,
+  signal: AbortSignal,
+): Promise<{ labels: AtLabel[]; more: boolean; cursor: string | null }> {
+  return readLabelPageBody(response, signal, "paged");
+}
+
+export const LABEL_QUERY_PAGE_LIMIT = MAX_PAGE;
+
+async function readLabelPageBody(
+  response: Dispatcher.ResponseData,
+  signal: AbortSignal,
+  mode: "terminal" | "paged",
+): Promise<{ labels: AtLabel[]; more: boolean; cursor: string | null }> {
   const abort = () => releaseUndiciBody(response.body);
   signal.addEventListener("abort", abort, { once: true });
   try {
@@ -82,11 +106,20 @@ async function readPage(response: Dispatcher.ResponseData, signal: AbortSignal):
     const page = sanitizeJsonObject(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size))),
       { maxBytes: MAX_BYTES, maxDepth: 6, maxNodes: 8000, maxArrayLength: MAX_PAGE, maxObjectKeys: 20 });
     if (Object.keys(page).some(key => key !== "labels" && key !== "cursor") ||
-        !Array.isArray(page["labels"]) || page["labels"].length >= MAX_PAGE ||
-        page["cursor"] !== undefined) throw Error("No complete bounded label page");
-    // Only a single terminal response is eligible. Ordinary paginated
-    // queries do not establish a stable snapshot across source mutations.
-    return page["labels"].map(parseWireLabel);
+        !Array.isArray(page["labels"])) throw Error("No complete bounded label page");
+    const cursor = page["cursor"];
+    if (mode === "terminal") {
+      // Only a single terminal response is eligible. Ordinary paginated
+      // queries do not establish a stable snapshot across source mutations.
+      if (page["labels"].length >= MAX_PAGE || cursor !== undefined) throw Error("No complete bounded label page");
+      return { labels: page["labels"].map(parseWireLabel), more: false, cursor: null };
+    }
+    if (cursor !== undefined && (typeof cursor !== "string" || cursor.length === 0 || cursor.length > 512)) {
+      throw Error("Invalid label page cursor");
+    }
+    const more = page["labels"].length >= MAX_PAGE;
+    if (more && typeof cursor !== "string") throw Error("Full label page without cursor");
+    return { labels: page["labels"].map(parseWireLabel), more, cursor: typeof cursor === "string" ? cursor : null };
   } catch (error) {
     releaseUndiciBody(response.body);
     throw error;

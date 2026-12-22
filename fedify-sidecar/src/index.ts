@@ -294,6 +294,10 @@ import {
 import { registerMrfAdminIntegration } from "./admin/mrf/integration.js";
 import { resolveMrfBootstrapProfile } from "./admin/mrf/community-safety-profile.js";
 import { resolveDefaultAtLabelers } from "./admin/moderation/default-labelers.js";
+import { AppLabelLookup } from "./admin/moderation/app-label-lookup.js";
+import { OpenSearchDocumentStore } from "./feed/OpenSearchDocumentStore.js";
+import { LabelerDefinitionsReader } from "./admin/moderation/app-labeler-definitions.js";
+import { registerAppLabelRoutes } from "./admin/moderation/app-label-routes.js";
 import { registerModerationBridgeIntegration } from "./admin/moderation/integration.js";
 import type { ModerationBridgeStore } from "./admin/moderation/types.js";
 import { ActivityPodsModerationCaseStore } from "./admin/moderation/activitypods-case-store.js";
@@ -2831,6 +2835,39 @@ async function main() {
           error: (message, meta) => logger.error(meta || {}, message),
         },
       });
+      // Labeler labels and label definitions for apps (Memory, Paper): Bluesky and Blacksky by default,
+      // or the labelers the app names. Self-labels come from the search index's copy of the record.
+      try {
+        const labelDocuments = new OpenSearchDocumentStore(openSearchReader as any, { requestTimeoutMs: 800 });
+        const labelerRepoReader = new HttpAtRemoteRepoReader({
+          resolvePdsEndpoint: async (did) => feedAtMediaResolvers.pdsEndpoint?.(did) ?? null,
+          timeoutMs: 3_000,
+          maxResponseBytes: 256 * 1024,
+        });
+        registerAppLabelRoutes(app, {
+          sidecarToken: config.sidecarToken,
+          defaultLabelers: resolveDefaultAtLabelers(process.env["AT_DEFAULT_LABELER_DIDS"]),
+          lookup: new AppLabelLookup({
+            readSelfLabels: async (recordUris) => {
+              const docs = await labelDocuments.fetchByIdentifiers({
+                stableIds: new Set(), canonicalUris: new Set(), activityPubObjectIds: new Set(), atUris: new Set(recordUris),
+              });
+              const out = new Map<string, string[]>();
+              for (const doc of docs) {
+                const uri = doc.isDeleted === false ? doc.at?.uri : undefined;
+                if (typeof uri === "string" && recordUris.includes(uri)) out.set(uri, doc.sourceSafety?.selfLabels ?? []);
+              }
+              return out;
+            },
+          }),
+          definitions: new LabelerDefinitionsReader({
+            getRecord: (did, collection, rkey) => labelerRepoReader.getRecord(did, collection, rkey),
+          }),
+          logger: { error: (message, meta) => logger.error(meta || {}, message) },
+        });
+      } catch (error) {
+        logger.error({ error: error instanceof Error ? error.message : String(error) }, "App label routes are off: setup failed");
+      }
     }
 
     // Domain reputation admin routes — registered independently of MRF admin so

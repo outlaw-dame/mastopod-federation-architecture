@@ -1,0 +1,271 @@
+import { generateKeyPairSync } from "node:crypto";
+import { Readable } from "node:stream";
+import Fastify from "fastify";
+import type { Dispatcher } from "undici";
+import { describe, expect, it, vi } from "vitest";
+import { AppLabelLookup, parseLabelSubject, parseLabelerDids } from "./app-label-lookup.js";
+import { LabelerDefinitionsReader, parseLabelerPolicies } from "./app-labeler-definitions.js";
+import { registerAppLabelRoutes } from "./app-label-routes.js";
+import { readLabelQueryPage } from "./external-label-snapshot.js";
+import { createAtLabelEmitter } from "./label-emitter.js";
+import type { LabelerAuthority } from "./labeler-authority.js";
+import { InMemoryModerationBridgeStore } from "./store.memory.js";
+import type { AtLabel } from "./types.js";
+
+const BSKY = "did:plc:ar7c4by46qjdydhdevvrndac";
+const BLACKSKY = "did:plc:d2mkddsbmnrgr3domzg5qexf";
+const AUTHOR = "did:plc:abcdefghijklmnopqrstuvwx";
+const POST = `at://${AUTHOR}/app.bsky.feed.post/3kpost`;
+const CID = "bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy";
+const NOW = Date.parse("2026-12-22T12:00:10.000Z");
+const TOKEN = "sidecar-token-for-tests";
+
+function fixture(did: string, at = () => new Date(NOW - 5_000).toISOString()) {
+  const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "secp256k1" });
+  const emitter = createAtLabelEmitter(new InMemoryModerationBridgeStore(), {
+    labelerDid: did,
+    signingKeyHex: Buffer.from(privateKey.export({ format: "jwk" }).d!, "base64url").toString("hex"),
+    now: at,
+  });
+  const authority: LabelerAuthority = {
+    did, keyId: `${did}#atproto_label`, key: publicKey, publicKeyMultibase: "fixture", endpoint: `https://${did.slice(8, 14)}.labeler.example`,
+  };
+  return { emitter, authority };
+}
+function wire(label: AtLabel) {
+  return { ...label, sig: { $bytes: Buffer.from(label.sig as unknown as Uint8Array).toString("base64") } };
+}
+function response(value: unknown) {
+  const body = Readable.from([Buffer.from(JSON.stringify(value))]);
+  return { statusCode: 200, headers: { "content-type": "application/json" }, body } as unknown as Dispatcher.ResponseData;
+}
+function subjects(...uris: string[]) {
+  return uris.map((uri) => parseLabelSubject(uri)!);
+}
+
+describe("app label lookup", () => {
+  it("returns verified labels per subject; a later negation cancels and an expired label is dropped", async () => {
+    let instant = new Date(NOW - 9_000).toISOString();
+    const a = fixture(BSKY, () => instant);
+    const porn = wire(await a.emitter.emit({ uri: POST, val: "porn" }));
+    const spam = wire(await a.emitter.emit({ uri: AUTHOR, val: "spam" }));
+    const old = wire(await a.emitter.emit({ uri: POST, val: "rude", exp: new Date(NOW - 1_000).toISOString() }));
+    instant = new Date(NOW - 8_000).toISOString();
+    const negSpam = wire(await a.emitter.negate(AUTHOR, "spam"));
+    const request = vi.fn(async (url: string | URL) => {
+      const parsed = new URL(url);
+      expect(parsed.pathname).toBe("/xrpc/com.atproto.label.queryLabels");
+      expect(parsed.searchParams.getAll("sources")).toEqual([BSKY]);
+      expect(parsed.searchParams.getAll("uriPatterns")).toEqual([POST, AUTHOR]);
+      // Ozone sends a cursor with every non-empty page.
+      return response({ cursor: "41", labels: [porn, spam, old, negSpam] });
+    });
+    const lookup = new AppLabelLookup({ resolve: async () => a.authority, request, now: () => NOW });
+    const answer = await lookup.query(subjects(POST, AUTHOR), [BSKY]);
+    expect(answer.labelers).toEqual([{ did: BSKY, status: "ok" }]);
+    expect(answer.subjects[0]).toMatchObject({ uri: POST, unavailable: [], labels: [{ src: BSKY, uri: POST, val: "porn" }] });
+    expect(answer.subjects[0]!.labels).toHaveLength(1);
+    expect(answer.subjects[1]).toMatchObject({ uri: AUTHOR, labels: [], unavailable: [], selfLabels: null });
+  });
+
+  it("serves repeat lookups from the cache and drops a label that expires while cached", async () => {
+    let clock = NOW;
+    const a = fixture(BSKY);
+    const soon = wire(await a.emitter.emit({ uri: POST, val: "graphic-media", exp: new Date(NOW + 5_000).toISOString() }));
+    const request = vi.fn(async () => response({ labels: [soon] }));
+    const resolve = vi.fn(async () => a.authority);
+    const lookup = new AppLabelLookup({ resolve, request, now: () => clock });
+    expect((await lookup.query(subjects(POST), [BSKY])).subjects[0]!.labels).toHaveLength(1);
+    expect((await lookup.query(subjects(POST), [BSKY])).subjects[0]!.labels).toHaveLength(1);
+    expect(request).toHaveBeenCalledTimes(1);
+    clock = NOW + 10_000;
+    expect((await lookup.query(subjects(POST), [BSKY])).subjects[0]!.labels).toEqual([]);
+    expect(request).toHaveBeenCalledTimes(1);
+    clock = NOW + 120_000; // past the cache TTL: read again
+    await lookup.query(subjects(POST), [BSKY]);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(resolve).toHaveBeenCalledTimes(1); // DID document cached for 5 minutes
+  });
+
+  it("keeps the cache bounded", async () => {
+    const a = fixture(BSKY);
+    const lookup = new AppLabelLookup({
+      resolve: async () => a.authority, request: async () => response({ labels: [] }), now: () => NOW, maxCacheEntries: 100,
+    });
+    const many = Array.from({ length: 100 }, (_, i) => `at://${AUTHOR}/app.bsky.feed.post/p${i}`);
+    await lookup.query(subjects(...many), [BSKY]);
+    await lookup.query(subjects(...many.map((uri) => `${uri}x`)), [BSKY]);
+    expect(lookup.cachedEntries).toBe(100);
+  });
+
+  it("asks in chunks of 25 subjects", async () => {
+    const a = fixture(BSKY);
+    const request = vi.fn(async () => response({ labels: [] }));
+    const lookup = new AppLabelLookup({ resolve: async () => a.authority, request, now: () => NOW });
+    const many = Array.from({ length: 60 }, (_, i) => `at://${AUTHOR}/app.bsky.feed.post/p${i}`);
+    const answer = await lookup.query(subjects(...many), [BSKY]);
+    expect(request).toHaveBeenCalledTimes(3);
+    expect(answer.subjects.every((subject) => subject.unavailable.length === 0)).toBe(true);
+  });
+
+  it("answers within its time budget when a labeler hangs, and backs off from it", async () => {
+    const a = fixture(BSKY), b = fixture(BLACKSKY);
+    const label = wire(await b.emitter.emit({ uri: POST, val: "nudity" }));
+    const request = vi.fn(async (url: string | URL, _options: unknown, signal?: AbortSignal) => {
+      if (new URL(url).searchParams.get("sources") === BLACKSKY) return response({ labels: [label] });
+      return new Promise<Dispatcher.ResponseData>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    });
+    const lookup = new AppLabelLookup({
+      resolve: async (did) => (did === BSKY ? a.authority : b.authority), request, now: () => NOW, requestBudgetMs: 50,
+    });
+    const started = Date.now();
+    const answer = await lookup.query(subjects(POST), [BSKY, BLACKSKY]);
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(answer.labelers).toEqual([{ did: BSKY, status: "timeout" }, { did: BLACKSKY, status: "ok" }]);
+    expect(answer.subjects[0]).toMatchObject({ labels: [{ src: BLACKSKY, val: "nudity" }], unavailable: [BSKY] });
+    const calls = request.mock.calls.length;
+    const again = await lookup.query(subjects(POST), [BSKY, BLACKSKY]);
+    expect(again.labelers[0]).toEqual({ did: BSKY, status: "backoff" });
+    expect(request.mock.calls.length).toBe(calls);
+  });
+
+  it("fails closed on a label that does not verify, after re-reading the DID document once", async () => {
+    const a = fixture(BSKY), impostor = fixture(BSKY);
+    const forged = wire(await impostor.emitter.emit({ uri: POST, val: "!hide" }));
+    const resolve = vi.fn(async () => a.authority);
+    const lookup = new AppLabelLookup({ resolve, request: async () => response({ labels: [forged] }), now: () => NOW });
+    const answer = await lookup.query(subjects(POST), [BSKY]);
+    expect(answer.labelers).toEqual([{ did: BSKY, status: "unavailable" }]);
+    expect(answer.subjects[0]).toMatchObject({ labels: [], unavailable: [BSKY] });
+    expect(resolve).toHaveBeenCalledTimes(2);
+  });
+
+  it("pins record labels to the CID when one is given", async () => {
+    const a = fixture(BSKY);
+    const other = wire(await a.emitter.emit({ uri: POST, cid: "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku", val: "sexual" }));
+    const lookup = new AppLabelLookup({ resolve: async () => a.authority, request: async () => response({ labels: [other] }), now: () => NOW });
+    const pinned = await lookup.query([parseLabelSubject({ uri: POST, cid: CID })!], [BSKY]);
+    expect(pinned.subjects[0]!.labels).toEqual([]);
+    const anyVersion = await lookup.query(subjects(POST), [BSKY]);
+    expect(anyVersion.subjects[0]!.labels).toMatchObject([{ val: "sexual" }]);
+  });
+
+  it("returns self-labels the sidecar already holds", async () => {
+    const a = fixture(BSKY);
+    const lookup = new AppLabelLookup({
+      resolve: async () => a.authority, request: async () => response({ labels: [] }), now: () => NOW,
+      readSelfLabels: async (uris) => new Map(uris.map((uri) => [uri, ["nudity"]])),
+    });
+    const answer = await lookup.query(subjects(POST, AUTHOR), [BSKY]);
+    expect(answer.subjects[0]!.selfLabels).toEqual(["nudity"]);
+    expect(answer.subjects[1]!.selfLabels).toBeNull();
+  });
+
+  it("reads a partial Ozone page with a cursor as the last one, and follows a full page", async () => {
+    const a = fixture(BSKY);
+    const label = wire(await a.emitter.emit({ uri: POST, val: "porn" }));
+    const partial = await readLabelQueryPage(response({ cursor: "9", labels: [label] }), new AbortController().signal);
+    expect(partial).toMatchObject({ more: false, cursor: "9" });
+    const full = await readLabelQueryPage(response({ cursor: "250", labels: Array.from({ length: 250 }, () => label) }), new AbortController().signal);
+    expect(full.more).toBe(true);
+    await expect(readLabelQueryPage(response({ labels: Array.from({ length: 250 }, () => label) }), new AbortController().signal))
+      .rejects.toThrow();
+  });
+
+  it("validates subjects and labelers", () => {
+    expect(parseLabelSubject(POST)).toMatchObject({ uri: POST, authorDid: AUTHOR, record: true });
+    expect(parseLabelSubject(AUTHOR)).toMatchObject({ uri: AUTHOR, record: false });
+    expect(parseLabelSubject({ uri: POST, cid: "not-a-cid" })).toBeNull();
+    expect(parseLabelSubject({ uri: AUTHOR, cid: CID })).toBeNull();
+    expect(parseLabelSubject("https://example.com/notes/1")).toBeNull();
+    expect(parseLabelSubject(`at://${AUTHOR}/app.bsky.graph.list/x`)).toBeNull();
+    expect(parseLabelerDids([BSKY, BLACKSKY])).toEqual([BSKY, BLACKSKY]);
+    expect(parseLabelerDids([BSKY, BSKY])).toBeNull();
+    expect(parseLabelerDids(["did:example:x"])).toBeNull();
+    expect(parseLabelerDids(Array.from({ length: 21 }, (_, i) => `did:plc:${String(i).padStart(24, "a")}`))).toBeNull();
+    expect(parseLabelerDids([])).toBeNull();
+  });
+});
+
+describe("labeler definitions", () => {
+  const record = {
+    policies: {
+      labelValues: ["porn", "spam", "rude", "BAD VALUE"],
+      labelValueDefinitions: [
+        { identifier: "rude", severity: "alert", blurs: "content", defaultSetting: "warn", adultOnly: false,
+          locales: [{ lang: "en", name: "Rude", description: "Rude to others" }] },
+        { identifier: "gore", severity: "none", blurs: "media", adultOnly: true, locales: [] },
+        { identifier: "!bad", severity: "alert", blurs: "content", locales: [] },
+        { identifier: "x", severity: "loud", blurs: "content", locales: [] },
+      ],
+    },
+  };
+
+  it("parses label values and definitions, dropping invalid ones", () => {
+    const parsed = parseLabelerPolicies(record);
+    expect(parsed.labelValues).toEqual(["porn", "spam", "rude"]);
+    expect(parsed.definitions).toEqual([
+      { identifier: "rude", severity: "alert", blurs: "content", defaultSetting: "warn", adultOnly: false,
+        locales: [{ lang: "en", name: "Rude", description: "Rude to others" }] },
+      { identifier: "gore", severity: "none", blurs: "media", defaultSetting: "warn", adultOnly: true, locales: [] },
+    ]);
+  });
+
+  it("caches definitions and backs off from a labeler that cannot be read", async () => {
+    const getRecord = vi.fn(async (did: string) => {
+      if (did === BLACKSKY) throw Error("down");
+      return { value: record };
+    });
+    const reader = new LabelerDefinitionsReader({ getRecord, now: () => NOW });
+    const first = await reader.read([BSKY, BLACKSKY]);
+    expect(first.map((view) => view.status)).toEqual(["ok", "unavailable"]);
+    const second = await reader.read([BSKY, BLACKSKY]);
+    expect(second.map((view) => view.status)).toEqual(["ok", "backoff"]);
+    expect(getRecord).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("label routes", () => {
+  async function app(lookup = new AppLabelLookup({
+    resolve: async () => fixture(BSKY).authority, request: async () => response({ labels: [] }), now: () => NOW,
+  })) {
+    const instance = Fastify();
+    registerAppLabelRoutes(instance, {
+      sidecarToken: TOKEN,
+      defaultLabelers: [BSKY],
+      lookup,
+      definitions: new LabelerDefinitionsReader({ getRecord: async () => null, now: () => NOW }),
+    });
+    await instance.ready();
+    return instance;
+  }
+  const post = (instance: Awaited<ReturnType<typeof app>>, url: string, payload: unknown, token = TOKEN) =>
+    instance.inject({ method: "POST", url, payload: payload as Record<string, unknown>, headers: { authorization: `Bearer ${token}` } });
+
+  it("needs the sidecar token and valid input", async () => {
+    const instance = await app();
+    expect((await post(instance, "/internal/labels/query", { subjects: [POST] }, "wrong")).statusCode).toBe(401);
+    expect((await post(instance, "/internal/labels/query", { subjects: [] })).statusCode).toBe(400);
+    expect((await post(instance, "/internal/labels/query", { subjects: Array.from({ length: 101 }, () => POST) })).statusCode).toBe(400);
+    expect((await post(instance, "/internal/labels/query", { subjects: ["https://example.com/x"] })).statusCode).toBe(400);
+    expect((await post(instance, "/internal/labels/query", { subjects: [POST], labelers: ["not-a-did"] })).statusCode).toBe(400);
+    expect((await post(instance, "/internal/labels/labelers", { labelers: [BSKY] }, "wrong")).statusCode).toBe(401);
+  });
+
+  it("answers with the default labelers and folds duplicate subjects", async () => {
+    const instance = await app();
+    const res = await post(instance, "/internal/labels/query", { subjects: [POST, POST, AUTHOR] });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers["cache-control"]).toBe("no-store");
+    const body = res.json() as { subjects: unknown[]; labelers: unknown[] };
+    expect(body.subjects).toHaveLength(2);
+    expect(body.labelers).toEqual([{ did: BSKY, status: "ok" }]);
+    const defs = await post(instance, "/internal/labels/labelers", {});
+    expect(defs.json()).toMatchObject({
+      labelers: [{ did: BSKY, status: "not_found" }],
+      globalDefinitions: expect.arrayContaining([expect.objectContaining({ identifier: "porn", adultOnly: true })]),
+    });
+  });
+});

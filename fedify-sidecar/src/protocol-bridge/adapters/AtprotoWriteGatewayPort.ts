@@ -16,6 +16,7 @@ import { ProtocolBridgeAdapterError } from "./ProtocolBridgeAdapterError.js";
 import { isAtMediaDoesNotFitError } from "../../at-adapter/blob/AtBlobUploadService.js";
 import type { AtRecordReader } from "../../at-adapter/repo/AtRecordReader.js";
 import { ACTIVITYPODS_CUSTOM_EMOJIS_FIELD } from "../../at-adapter/lexicon/ActivityPodsEmojiLexicon.js";
+import { ACTIVITYPODS_CONTENT_WARNING_FIELD } from "../canonical/CanonicalContentSafety.js";
 
 export interface LinkPreviewThumbResolver {
   resolveThumbBlob(
@@ -64,7 +65,9 @@ export interface AtprotoWriteGatewayPortOptions {
 
 const POST_COLLECTION = "app.bsky.feed.post";
 /** Fields an ATProto post edit may change; every other stored field is kept as it was. */
-const EDITABLE_POST_FIELDS = ["text", "langs", "facets", ACTIVITYPODS_CUSTOM_EMOJIS_FIELD] as const;
+// The content warning travels in the text, and our copy of it in its own field (lifted back by
+// BskyPostTranslator), so the two change together.
+const EDITABLE_POST_FIELDS = ["text", "langs", "facets", ACTIVITYPODS_CUSTOM_EMOJIS_FIELD, ACTIVITYPODS_CONTENT_WARNING_FIELD] as const;
 
 export class AtprotoWriteGatewayPort implements AtprotoWritePort {
   private readonly maxCommandsPerBatch: number;

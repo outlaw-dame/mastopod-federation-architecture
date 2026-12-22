@@ -213,6 +213,15 @@ describe("canonical -> ATProto content safety", () => {
     });
   });
 
+  it("labels media the gateway attaches later (no blob yet) the same way", async () => {
+    const intent = await translateAp(apCreate({
+      sensitive: true,
+      attachment: [{ type: "Image", mediaType: "image/jpeg", url: "https://example.com/b.jpg" }],
+    }));
+    const { post } = await projectAt(intent);
+    expect(post["labels"]).toEqual({ $type: "com.atproto.label.defs#selfLabels", values: [{ val: "graphic-media" }] });
+  });
+
   it("writes explicit self-labels as they are", () => {
     expect(chooseAtSelfLabels({ sensitive: true, contentWarning: null, selfLabels: ["nudity"] }, true)).toEqual(["nudity"]);
     expect(chooseAtSelfLabels({ sensitive: true, contentWarning: "cw", selfLabels: [] }, false)).toEqual([]);
