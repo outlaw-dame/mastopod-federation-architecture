@@ -52,12 +52,13 @@ export async function verifyCachedModel(cacheDir: string): Promise<boolean> {
 async function loadPipeline(): Promise<FeatureExtractionPipeline> {
   const { pipeline, env } = await import("@xenova/transformers");
   // The image bakes the model into HF_CACHE_DIR (see the Dockerfile).
-  const cacheDir = process.env["HF_CACHE_DIR"];
-  if (cacheDir) {
-    env.cacheDir = cacheDir;
-    await verifyCachedModel(cacheDir);
-  }
-  return (await pipeline("feature-extraction", MODEL_ID, { quantized: true, revision: MODEL_REVISION })) as FeatureExtractionPipeline;
+  if (process.env["HF_CACHE_DIR"]) env.cacheDir = process.env["HF_CACHE_DIR"];
+  const cacheDir = env.cacheDir;
+  // A bad cached file is refused before it is loaded; one downloaded now is checked before use.
+  await verifyCachedModel(cacheDir);
+  const loaded = (await pipeline("feature-extraction", MODEL_ID, { quantized: true, revision: MODEL_REVISION })) as FeatureExtractionPipeline;
+  if (!(await verifyCachedModel(cacheDir))) throw new Error("Embedding model could not be verified");
+  return loaded;
 }
 
 /** Download the pinned model into `cacheDir` and check its digest (used at image build). */
