@@ -11,8 +11,8 @@
  * degrades gracefully to literal-only matching (fail-open).
  *
  * Environment variables:
- *   HF_CACHE_DIR  — override the local model cache directory
- *                   (default: node_modules/.cache/huggingface)
+ *   HF_CACHE_DIR  — local model cache directory (the image sets /app/models,
+ *                   where the model is baked in at build time)
  */
 
 // Type-only: the library itself is imported when the model is first loaded. Its native ONNX runtime
