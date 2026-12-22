@@ -7,3 +7,5 @@ papel_search_writer:
   users: ["papel-writer"]
 papel_search_bootstrap:
   users: ["papel-bootstrap"]
+papel_media_writer:
+  users: ["papel-media"]

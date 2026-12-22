@@ -112,6 +112,19 @@ class PassThroughIdentityAliasResolver implements IdentityAliasResolver {
 
 type KafkaBatchMessage = EachBatchPayload['batch']['messages'][number];
 
+/**
+ * Milliseconds from the oldest record's Redpanda timestamp to `now`, or null
+ * when no record carries a usable timestamp. Negative skew counts as zero.
+ */
+export function maxRecordLagMs(messages: Array<{ timestamp?: string }>, now: number): number | null {
+  let oldest = Number.POSITIVE_INFINITY;
+  for (const message of messages) {
+    const ts = Number(message.timestamp);
+    if (Number.isFinite(ts) && ts > 0 && ts < oldest) oldest = ts;
+  }
+  return Number.isFinite(oldest) ? Math.max(0, now - oldest) : null;
+}
+
 interface ContentPlan {
   message: KafkaBatchMessage;
   raw: string;
@@ -352,6 +365,7 @@ export class SearchIndexerService {
   ): Promise<{ processed: number; halted: boolean }> {
     const plans: ContentPlan[] = [];
     let planningFailure: { index: number; raw: string; retryKey: string; error: unknown } | null = null;
+    const planStartedAt = Date.now();
 
     for (let i = 0; i < messages.length; i++) {
       const message = messages[i]!;
@@ -420,11 +434,19 @@ export class SearchIndexerService {
     let batchError: unknown;
     if (upserts.length > 0) {
       try {
+        const writeStartedAt = Date.now();
         await this.runWithHeartbeat(() => this.writer.onUpsertBatch(upserts), payload);
+        const writtenAt = Date.now();
         logger.info('[SearchIndexerService] Applied OpenSearch content batch', {
           contentBatchSize: upserts.length,
           topic: payload.batch.topic,
           partition: payload.batch.partition,
+          // Where the time goes, from Redpanda's record time to the write:
+          // lagMs covers the oldest record in the group, planMs the
+          // projection and dedupe reads, writeMs the OpenSearch bulk call.
+          lagMs: maxRecordLagMs(upsertPlanIndexes.map((i) => plans[i]!.message), writtenAt),
+          planMs: writeStartedAt - planStartedAt,
+          writeMs: writtenAt - writeStartedAt,
         });
       } catch (error) {
         batchError = error;

@@ -16,6 +16,7 @@ import { PublicAuthorIndexWriter } from '../writer/PublicAuthorIndexWriter.js';
 import { InMemorySearchDocAliasCache } from '../writer/SearchDocAliasCache.js';
 import { DefaultSearchDedupService } from '../aliases/SearchDedupService.js';
 import { SearchEventBus } from '../service/SearchEventBus.js';
+import { maxRecordLagMs } from '../service/SearchIndexerService.js';
 import type { SearchPublicUpsertV1, SearchPublicDeleteV1, SearchAuthorUpsertV1, SearchAuthorDeleteV1 } from '../events/SearchEvents.js';
 import type { IdentityAliasResolver, ResolvedIdentity } from '../identity/IdentityAliasResolver.js';
 
@@ -690,5 +691,16 @@ describe('SearchIndexerService starter pack index', () => {
     fail = true;
     const halted = await service.processSingleMessage(msg(collection), payload('ap.firehose.v1'));
     expect(halted).toBe(false);
+  });
+});
+
+describe('maxRecordLagMs', () => {
+  it('measures from the oldest record timestamp', () => {
+    expect(maxRecordLagMs([{ timestamp: '1000' }, { timestamp: '400' }, { timestamp: '900' }], 1500)).toBe(1100);
+  });
+
+  it('ignores missing or bad timestamps and clamps clock skew', () => {
+    expect(maxRecordLagMs([{}, { timestamp: 'x' }], 1500)).toBeNull();
+    expect(maxRecordLagMs([{ timestamp: '2000' }], 1500)).toBe(0);
   });
 });
