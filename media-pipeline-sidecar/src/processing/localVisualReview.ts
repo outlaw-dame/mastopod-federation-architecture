@@ -28,7 +28,9 @@ export type VisualScores = { nsfl: number; nsfw: number; sfw: number };
 type Fingerprint = { hash: string; quality: number };
 type Model = { classify(rgb: Buffer): Promise<VisualScores>; hash(rgb: Buffer): Fingerprint };
 type ReviewConfig = { path: string };
-let active = false;
+// One review at a time, so the model's memory stays bounded; the image and video
+// workers share a process, and a review that arrives meanwhile waits its turn.
+let reviewQueue: Promise<void> = Promise.resolve();
 let loaded: Promise<Model> | undefined;
 let retryAfter = 0;
 
@@ -86,8 +88,8 @@ async function loadModel(options: ReviewConfig): Promise<Model> {
     bytes = bounded.subarray(0, offset);
   } finally { await file.close(); }
   if (createHash('sha256').update(bytes).digest('hex') !== VISUAL_MODEL.sha256) throw Error('Review model digest mismatch');
-  // Isolated dependency qualification supplies the exact locked WASM packages.
-  // No runtime downloads; this path is disabled until the packaged model is admitted.
+  // onnxruntime-web 1.31.1 and pdq-wasm 0.1.0 are locked dependencies, and the image
+  // bakes in the pinned model file (Dockerfile). Nothing is downloaded at run time.
   const ortName: string = 'onnxruntime-web';
   const pdqName: string = 'pdq-wasm';
   const ort = await import(ortName);
@@ -152,8 +154,10 @@ export function summarizeVisualReview(frames: Array<{ at: number; scores: Visual
 async function review(visibility: string, getFrames: () => AsyncIterable<{ at: number; rgb: Buffer }>, expected: () => number): Promise<SafetySignal[]> {
   const options = reviewConfig();
   if (visibility !== 'public' || !options) return [];
-  if (active) return [{ source: VISUAL_SOURCE, labels: ['review-unavailable'], raw: { reason: 'busy' } }];
-  active = true;
+  const previous = reviewQueue;
+  let release!: () => void;
+  reviewQueue = new Promise<void>(resolve => { release = resolve; });
+  await previous;
   const frames: Array<{ at: number; scores: VisualScores; fingerprint: Fingerprint }> = [];
   try {
     const model = await getModel(options);
@@ -165,7 +169,7 @@ async function review(visibility: string, getFrames: () => AsyncIterable<{ at: n
   } catch {
     logger.warn('local-visual-review-unavailable');
     return [{ source: VISUAL_SOURCE, labels: ['review-unavailable'], raw: { sampled: frames.length } }];
-  } finally { active = false; }
+  } finally { release(); }
 }
 
 export async function reviewPublicImage(buffer: Buffer, visibility: string): Promise<SafetySignal[]> {

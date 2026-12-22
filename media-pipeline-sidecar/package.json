@@ -40,6 +40,8 @@
     "ffprobe-static": "^3.1.0",
     "file-type": "^21.3.4",
     "kafkajs": "^2.2.4",
+    "onnxruntime-web": "1.31.1",
+    "pdq-wasm": "0.1.0",
     "pino": "^8.19.0",
     "redis": "^4.7.0",
     "sharp": "0.35.6",
