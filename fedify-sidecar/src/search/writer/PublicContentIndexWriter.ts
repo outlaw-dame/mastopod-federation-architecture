@@ -364,6 +364,17 @@ export class PublicContentIndexWriter {
 
     // A bridged copy going away removes only that copy; the original stays.
     const copyUri = event.stableDocId.replace(/^(ap|at):/, '');
+    if (event.apDeleter) {
+      const existing = await this.osClient.get(resolvedId);
+      if (existing) {
+        const isThisPost = resolvedId === event.stableDocId || existing.ap?.objectUri === copyUri;
+        // A bridged copy records no author of its own: its server is its owner.
+        const allowed = isThisPost
+          ? deleterOwns(event.apDeleter, existing, copyUri)
+          : sameOrigin(event.apDeleter, copyUri);
+        if (!allowed) return;
+      }
+    }
     if (resolvedId !== event.stableDocId) {
       const holder = await this.osClient.get(resolvedId);
       const copies = holder?.bridge?.copies ?? [];
@@ -879,4 +890,29 @@ export function tombstoneOf(doc: PublicContentDocument, indexedAt: string): Publ
     isDeleted: true,
     indexedAt,
   };
+}
+
+function originOf(uri: string | undefined): string | null {
+  if (!uri) return null;
+  try {
+    return new URL(uri).origin;
+  } catch {
+    return null;
+  }
+}
+
+function sameOrigin(a: string | undefined, b: string | undefined): boolean {
+  const left = originOf(a);
+  return left !== null && left === originOf(b);
+}
+
+/**
+ * Whether an ActivityPub Delete's sender may remove this document: it wrote
+ * the post, or the document names no ActivityPub author and the sender is on
+ * the post's own server (the rule Mastodon applies to Deletes).
+ */
+export function deleterOwns(deleter: string, doc: PublicContentDocument, objectUri: string): boolean {
+  const author = doc.author?.apUri;
+  if (author) return author === deleter;
+  return sameOrigin(deleter, doc.ap?.objectUri ?? objectUri);
 }
