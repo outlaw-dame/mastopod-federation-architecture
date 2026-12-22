@@ -10,7 +10,9 @@
  * localhost, for the node's own security tool) and an admin client
  * certificate, then stores the CA certificate, both certificates and both keys.
  * The CA's private key is never stored: renewing means deleting the five
- * variables and running this again, which issues a new CA.
+ * variables and the DEPLOY_SECRETS_CREATED_OPENSEARCH_TLS record, then running
+ * this again, which issues a new CA. (The record keeps a sealed variable, which
+ * the API hides, from being replaced; left in place it keeps the old set.)
  *
  * Like ensure-secrets in ../railway.mjs, nothing is ever replaced: if all five
  * exist they are kept; if only some exist the run stops for review, because a
@@ -93,7 +95,7 @@ export async function ensureOpenSearchTls(client, environmentId, { host = DEFAUL
   const present = names.filter((name) => Object.hasOwn(existing, name) || recorded.has(name));
   if (present.length === names.length) return { action: 'kept', names };
   if (present.length > 0) {
-    throw new RailwayError(`Only some OpenSearch TLS variables exist (${present.join(', ')}). Delete all five to issue a new set. Nothing was changed.`);
+    throw new RailwayError(`Only some OpenSearch TLS variables exist (${present.join(', ')}). Delete all five and ${RECORD} to issue a new set. Nothing was changed.`);
   }
   const material = generate(host);
   for (const name of names) {

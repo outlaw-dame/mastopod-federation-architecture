@@ -62,3 +62,12 @@ test('stops on a partial set rather than mixing certificates from two CAs', asyn
   await assert.rejects(ensureOpenSearchTls(client, ENV, { generate: () => { throw new Error('must not run'); } }), /Only some/);
   assert.equal(client.writes.length, 0);
 });
+
+test('renewal needs the record cleared too, and the partial-set message says so', async () => {
+  const kept = fakeClient({ [RECORD]: Object.values(TLS_VARS).join(',') });
+  assert.equal((await ensureOpenSearchTls(kept, ENV, { generate: () => { throw new Error('must not run'); } })).action, 'kept');
+  const partial = fakeClient({ [TLS_VARS.ca]: 'x' });
+  await assert.rejects(ensureOpenSearchTls(partial, ENV), new RegExp(RECORD));
+  const cleared = fakeClient({});
+  assert.equal((await ensureOpenSearchTls(cleared, ENV)).action, 'created');
+});

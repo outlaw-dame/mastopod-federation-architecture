@@ -208,6 +208,10 @@ one scoped login per client. Nobody handles a secret value:
      passwords.
    - **media-pipeline** and **media workers**: the same URL and CA, with
      `OPENSEARCH_USERNAME=papel-media` and `OPENSEARCH_PASSWORD`.
-3. To rotate a password, delete its shared variable, run the workflow and
-   restart the services. To renew the certificates (825 days), delete all five
-   TLS variables, run the workflow, and restart OpenSearch and its clients.
+3. To rotate a password, delete its shared variable and remove its name from
+   `DEPLOY_SECRETS_CREATED_OPENSEARCH`, run the workflow and restart the
+   services. To renew the certificates (825 days), delete all five TLS
+   variables and `DEPLOY_SECRETS_CREATED_OPENSEARCH_TLS`, run the workflow, and
+   restart OpenSearch and its clients. Each record lists what the workflow made,
+   so a variable whose value Railway hides is never replaced by mistake; while a
+   name is in its record, the workflow keeps it.
