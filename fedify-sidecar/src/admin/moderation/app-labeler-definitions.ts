@@ -18,10 +18,16 @@
  */
 import { isLocalAtRemoteRepoRejection } from "../../at-adapter/blocks/AtRemoteRepoReader.js";
 import { cleanText } from "../../utils/textSanitize.js";
+import {
+  GLOBAL_LABEL_DEFINITIONS,
+  type GlobalLabelDefinitionView,
+  type LabelBlurs,
+  type LabelSetting,
+  type LabelSeverity,
+} from "../../at-adapter/lexicon/AtGlobalLabels.js";
 
-export type LabelSeverity = "inform" | "alert" | "none";
-export type LabelBlurs = "content" | "media" | "none";
-export type LabelSetting = "ignore" | "warn" | "hide";
+export { GLOBAL_LABEL_DEFINITIONS };
+export type { GlobalLabelDefinitionView, LabelBlurs, LabelSetting, LabelSeverity };
 
 export interface LabelValueDefinitionView {
   identifier: string;
@@ -31,29 +37,6 @@ export interface LabelValueDefinitionView {
   adultOnly: boolean;
   locales: Array<{ lang: string; name: string; description: string }>;
 }
-
-export interface GlobalLabelDefinitionView {
-  identifier: string;
-  /** Whether a viewer may change the setting. */
-  configurable: boolean;
-  defaultSetting: LabelSetting;
-  adultOnly: boolean;
-  blurs: LabelBlurs;
-  severity: LabelSeverity;
-  /** Whether the Bluesky app honours it when an author applies it to their own post. */
-  selfApplicable: boolean;
-}
-
-/** As in @atproto/api 0.34 moderation/const/labels.ts (flags `adult`, `no-self`, `configurable`). */
-export const GLOBAL_LABEL_DEFINITIONS: readonly GlobalLabelDefinitionView[] = Object.freeze([
-  { identifier: "!hide", configurable: false, defaultSetting: "hide", adultOnly: false, blurs: "content", severity: "alert", selfApplicable: false },
-  { identifier: "!warn", configurable: false, defaultSetting: "warn", adultOnly: false, blurs: "content", severity: "none", selfApplicable: false },
-  { identifier: "!no-unauthenticated", configurable: false, defaultSetting: "hide", adultOnly: false, blurs: "content", severity: "none", selfApplicable: true },
-  { identifier: "porn", configurable: true, defaultSetting: "hide", adultOnly: true, blurs: "media", severity: "none", selfApplicable: true },
-  { identifier: "sexual", configurable: true, defaultSetting: "warn", adultOnly: true, blurs: "media", severity: "none", selfApplicable: true },
-  { identifier: "nudity", configurable: true, defaultSetting: "ignore", adultOnly: false, blurs: "media", severity: "none", selfApplicable: true },
-  { identifier: "graphic-media", configurable: true, defaultSetting: "warn", adultOnly: true, blurs: "media", severity: "none", selfApplicable: true },
-] satisfies GlobalLabelDefinitionView[]);
 
 export type LabelerDefinitionsStatus = "ok" | "not_found" | "unavailable" | "backoff" | "timeout";
 

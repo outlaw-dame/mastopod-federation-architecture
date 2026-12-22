@@ -14,6 +14,7 @@
  * SIDECAR_CONTENT_SAFETY_TRANSLATION=off turns all of this off (escape hatch; on by default).
  */
 import { Buffer } from "node:buffer";
+import { AT_SELF_APPLICABLE_GLOBAL_LABELS } from "../../at-adapter/lexicon/AtGlobalLabels.js";
 import { atContentSafety } from "../../search/models/PublicContentSafety.js";
 import { cleanText, decodeHtmlEntities } from "../../utils/textSanitize.js";
 import type { CanonicalContentKind, CanonicalContentSafety } from "./CanonicalContent.js";
@@ -27,6 +28,19 @@ import type { CanonicalContentKind, CanonicalContentSafety } from "./CanonicalCo
  */
 export const BSKY_SELF_LABEL_VALUES = Object.freeze(["porn", "sexual", "nudity", "graphic-media"] as const);
 const SENSITIVE_SELF_LABELS = new Set<string>(BSKY_SELF_LABEL_VALUES);
+
+/**
+ * Self-label values that change how Bluesky shows a post, so a cut to the lexicon's 10 never
+ * drops one for an inert custom value: every self-applicable global value (the four above
+ * and the "!no-unauthenticated" restriction), taken from the global label definitions.
+ */
+export const AT_RETAINED_SELF_LABEL_VALUES: readonly string[] = AT_SELF_APPLICABLE_GLOBAL_LABELS;
+const RETAINED_SELF_LABELS = new Set<string>(AT_RETAINED_SELF_LABEL_VALUES);
+
+/** Whether a self-label value must survive any cut (see AT_RETAINED_SELF_LABEL_VALUES). */
+export function isRetainedAtSelfLabel(value: string): boolean {
+  return RETAINED_SELF_LABELS.has(value);
+}
 
 /** The fixed form a content warning takes in ATProto post text. */
 export const AT_CONTENT_WARNING_PREFIX = "CW: ";
@@ -227,12 +241,13 @@ export function chooseAtSelfLabels(safety: CanonicalContentSafety | null | undef
 
 /**
  * At most AT_SELF_LABELS_MAX values, as the selfLabels lexicon allows (a record with more
- * is invalid). The values Bluesky honours go first, so a cut never drops them for a custom one.
+ * is invalid). The values Bluesky honours (safety labels and "!no-unauthenticated") go first,
+ * so a cut never drops them for a custom one.
  */
 export function capAtSelfLabels(values: readonly string[]): string[] {
   const unique = [...new Set(values)];
-  const honoured = unique.filter((value) => SENSITIVE_SELF_LABELS.has(value));
-  const others = unique.filter((value) => !SENSITIVE_SELF_LABELS.has(value));
+  const honoured = unique.filter((value) => RETAINED_SELF_LABELS.has(value));
+  const others = unique.filter((value) => !RETAINED_SELF_LABELS.has(value));
   return [...honoured, ...others].slice(0, AT_SELF_LABELS_MAX);
 }
 

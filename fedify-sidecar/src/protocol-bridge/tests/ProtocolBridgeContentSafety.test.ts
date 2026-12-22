@@ -14,7 +14,9 @@ import {
   ACTIVITYPODS_CONTENT_WARNING_FIELD_MAX_BYTES,
   ACTIVITYPODS_CONTENT_WARNING_FIELD_MAX_LENGTH,
   AT_CONTENT_WARNING_MAX_BYTES,
+  AT_RETAINED_SELF_LABEL_VALUES,
   AT_SELF_LABELS_MAX,
+  BSKY_SELF_LABEL_VALUES,
   apSummaryFromSafety,
   atSelfLabelsField,
   boundAtContentWarningField,
@@ -22,6 +24,7 @@ import {
   liftAtContentWarning,
   prependAtContentWarning,
 } from "../canonical/CanonicalContentSafety.js";
+import { GLOBAL_LABEL_DEFINITIONS } from "../../admin/moderation/app-labeler-definitions.js";
 
 const translationContext: TranslationContext = {
   now: () => new Date("2026-12-22T10:00:00.000Z"),
@@ -375,6 +378,15 @@ describe("ATProto record bounds for content-safety fields", () => {
     expect(odd.content.contentSafety?.contentWarning).toBe("odd");
   });
 
+  it("retains every self-applicable global label, as the global definitions list them", () => {
+    const selfApplicable = GLOBAL_LABEL_DEFINITIONS.filter((d) => d.selfApplicable).map((d) => d.identifier);
+    expect([...AT_RETAINED_SELF_LABEL_VALUES].sort()).toEqual([...selfApplicable].sort());
+    expect(AT_RETAINED_SELF_LABEL_VALUES).toContain("!no-unauthenticated");
+    for (const value of BSKY_SELF_LABEL_VALUES) expect(AT_RETAINED_SELF_LABEL_VALUES).toContain(value);
+    expect(AT_RETAINED_SELF_LABEL_VALUES).not.toContain("!hide");
+    expect(AT_RETAINED_SELF_LABEL_VALUES).not.toContain("!warn");
+  });
+
   it("writes at most 10 self-labels, the ones Bluesky honours first", async () => {
     const custom = Array.from({ length: 12 }, (_, i) => `custom-${i}`);
     const field = atSelfLabelsField([...custom, "nudity"]) as { values: Array<{ val: string }> };
@@ -382,6 +394,12 @@ describe("ATProto record bounds for content-safety fields", () => {
     expect(field.values[0]).toEqual({ val: "nudity" });
     expect(chooseAtSelfLabels({ sensitive: true, contentWarning: null, selfLabels: [...custom, "porn"] }, true))
       .toHaveLength(AT_SELF_LABELS_MAX);
+    // The logged-out restriction is never the one cut for a custom value.
+    const restricted = atSelfLabelsField([...custom, "!no-unauthenticated"]) as { values: Array<{ val: string }> };
+    expect(restricted.values).toHaveLength(AT_SELF_LABELS_MAX);
+    expect(restricted.values[0]).toEqual({ val: "!no-unauthenticated" });
+    expect(chooseAtSelfLabels({ sensitive: true, contentWarning: null, selfLabels: [...custom, "!no-unauthenticated", "porn"] }, true)
+      .slice(0, 2)).toEqual(["!no-unauthenticated", "porn"]);
     // A record from elsewhere with more than 10 is still read, not rejected.
     const many = await translateAt(atCommit({
       text: "labelled",
