@@ -15,6 +15,12 @@ import type { CanonicalFacet, CanonicalLinkPreview } from "../../canonical/Canon
 import type { CanonicalObjectRef } from "../../canonical/CanonicalObjectRef.js";
 import type { ActivityPubProjectionCommand } from "../../ports/ProtocolBridgePorts.js";
 import { ACTIVITYSTREAMS_CONTEXT, LITEPUB_EMOJI_REACT_CONTEXT, MASTODON_EMOJI_CONTEXT } from "../../../utils/apCustomEmojis.js";
+import type { CanonicalContentSafety } from "../../canonical/CanonicalContent.js";
+import {
+  apSensitiveFromSafety,
+  apSummaryFromSafety,
+  contentSafetyTranslationEnabled,
+} from "../../canonical/CanonicalContentSafety.js";
 
 export const PUBLIC_AUDIENCE = "https://www.w3.org/ns/activitystreams#Public";
 
@@ -121,10 +127,14 @@ type CanonicalPostIntent =
   | CanonicalPollDeleteIntent
   | CanonicalPollVoteAddIntent;
 
+/** `sensitive` is not in the ActivityStreams context document; Mastodon and others use as:sensitive. */
+const AS_SENSITIVE_CONTEXT: Record<string, unknown> = { sensitive: "as:sensitive" };
+
 export function buildApActivityContext(
   options: {
     includeCustomEmojis?: boolean;
     includeEmojiReact?: boolean;
+    includeSensitive?: boolean;
   } = {},
 ): Array<string | Record<string, unknown>> {
   return [
@@ -134,7 +144,29 @@ export function buildApActivityContext(
     FEP044F_QUOTE_CONTEXT,
     ...(options.includeCustomEmojis ? [MASTODON_EMOJI_CONTEXT] : []),
     ...(options.includeEmojiReact ? [LITEPUB_EMOJI_REACT_CONTEXT] : []),
+    ...(options.includeSensitive ? [AS_SENSITIVE_CONTEXT] : []),
   ];
+}
+
+/**
+ * The post's own safety statement on an ActivityPub object: `sensitive: true` when the
+ * author marked it or it carries an adult or graphic self-label, and on a Note a `summary`
+ * (Mastodon's content warning) from the warning, or naming the labels when there is no
+ * written warning. An Article's summary stays its teaser. Returns whether `sensitive` was set.
+ */
+export function applyApContentSafety(
+  object: Record<string, unknown>,
+  kind: string,
+  safety: CanonicalContentSafety | null | undefined,
+): boolean {
+  if (!safety || !contentSafetyTranslationEnabled()) return false;
+  const sensitive = apSensitiveFromSafety(safety);
+  if (sensitive) object["sensitive"] = true;
+  if (kind === "note" && typeof object["summary"] !== "string") {
+    const summary = apSummaryFromSafety(safety);
+    if (summary) object["summary"] = summary;
+  }
+  return sensitive;
 }
 
 /**

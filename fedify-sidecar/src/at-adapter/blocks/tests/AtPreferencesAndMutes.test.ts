@@ -198,16 +198,16 @@ describe("app.bsky.actor preferences kept by this PDS", () => {
     await expect(service.putPreferences(session(ALICE, "app_password_restricted"), [personal])).rejects.toMatchObject({
       message: "Do not have authorization to set preferences.",
     });
-    await service.putPreferences(session(ALICE, "app_password_restricted"), [{ $type: "app.bsky.actor.defs#adultContentPref", enabled: true }]);
+    await service.putPreferences(session(ALICE, "app_password_restricted"), [{ $type: "app.bsky.actor.defs#adultContentPref", enabled: false }]);
     expect((await service.getPreferences(session(ALICE))).preferences).toEqual([
       personal,
-      { $type: "app.bsky.actor.defs#adultContentPref", enabled: true },
+      { $type: "app.bsky.actor.defs#adultContentPref", enabled: false },
     ]);
   });
 
   it("Settings sets labelers (other preferences kept), without being announced back", async () => {
     const { service, notifier } = preferences();
-    await service.putPreferences(session(ALICE), [{ $type: "app.bsky.actor.defs#adultContentPref", enabled: true }]);
+    await service.putPreferences(session(ALICE), [{ $type: "app.bsky.actor.defs#adultContentPref", enabled: false }]);
     notifier.notify.mockClear();
     expect(await service.setLabelers("https://pod.example/alice", [LABELER])).toEqual({ did: ALICE, labelers: [LABELER], changed: true });
     expect(await service.setLabelers("https://pod.example/alice", [LABELER])).toMatchObject({ changed: false });
@@ -215,7 +215,7 @@ describe("app.bsky.actor preferences kept by this PDS", () => {
       did: ALICE,
       labelers: [LABELER],
       preferences: [
-        { $type: "app.bsky.actor.defs#adultContentPref", enabled: true },
+        { $type: "app.bsky.actor.defs#adultContentPref", enabled: false },
         { $type: "app.bsky.actor.defs#labelersPref", labelers: [{ did: LABELER }] },
       ],
     });

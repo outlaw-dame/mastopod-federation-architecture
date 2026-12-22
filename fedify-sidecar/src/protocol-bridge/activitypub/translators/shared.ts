@@ -24,6 +24,7 @@ import { fetchOpenGraph } from "../../../utils/opengraph.js";
 import { cleanText } from "../../../utils/textSanitize.js";
 import { keepCardImage, releaseCardImages } from "../../runtime/CardImagePins.js";
 import { collectApCustomEmojis } from "../../../utils/apCustomEmojis.js";
+import { contentSafetyFromApObject } from "../../canonical/CanonicalContentSafety.js";
 
 const actorSchema = z.union([
   z.string().min(1),
@@ -287,6 +288,15 @@ export async function translateProfileUpdateActivity(
   };
 }
 
+/** `sensitive` / `nsfw` and a Note's `summary` (its content warning), when the author set any. */
+function contentSafetyPart(
+  object: Record<string, unknown>,
+  contentKind: CanonicalContentKind,
+): { contentSafety?: NonNullable<ReturnType<typeof contentSafetyFromApObject>> } {
+  const contentSafety = contentSafetyFromApObject(object, contentKind);
+  return contentSafety ? { contentSafety } : {};
+}
+
 async function buildCanonicalPostIntent(
   activity: ParsedPostActivity,
   ctx: TranslationContext,
@@ -370,6 +380,7 @@ async function buildCanonicalPostIntent(
       attachments,
       externalUrl: objectUrl,
       linkPreview,
+      ...contentSafetyPart(activity.object, contentKind),
     },
   };
 
@@ -465,6 +476,7 @@ async function buildCanonicalPostEditIntent(
       attachments,
       externalUrl: objectUrl,
       linkPreview,
+      ...contentSafetyPart(activity.object, contentKind),
     },
   };
 

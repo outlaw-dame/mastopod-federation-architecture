@@ -16,6 +16,11 @@ import { ProtocolBridgeAdapterError } from "./ProtocolBridgeAdapterError.js";
 import { isAtMediaDoesNotFitError } from "../../at-adapter/blob/AtBlobUploadService.js";
 import type { AtRecordReader } from "../../at-adapter/repo/AtRecordReader.js";
 import { ACTIVITYPODS_CUSTOM_EMOJIS_FIELD } from "../../at-adapter/lexicon/ActivityPodsEmojiLexicon.js";
+import {
+  ACTIVITYPODS_CONTENT_WARNING_FIELD,
+  AT_SELF_LABELS_MAX,
+  isRetainedAtSelfLabel,
+} from "../canonical/CanonicalContentSafety.js";
 
 export interface LinkPreviewThumbResolver {
   resolveThumbBlob(
@@ -64,7 +69,9 @@ export interface AtprotoWriteGatewayPortOptions {
 
 const POST_COLLECTION = "app.bsky.feed.post";
 /** Fields an ATProto post edit may change; every other stored field is kept as it was. */
-const EDITABLE_POST_FIELDS = ["text", "langs", "facets", ACTIVITYPODS_CUSTOM_EMOJIS_FIELD] as const;
+// The content warning travels in the text, and our copy of it in its own field (lifted back by
+// BskyPostTranslator), so the two change together.
+const EDITABLE_POST_FIELDS = ["text", "langs", "facets", ACTIVITYPODS_CUSTOM_EMOJIS_FIELD, ACTIVITYPODS_CONTENT_WARNING_FIELD] as const;
 
 export class AtprotoWriteGatewayPort implements AtprotoWritePort {
   private readonly maxCommandsPerBatch: number;
@@ -690,7 +697,13 @@ function quotedUri(embed: Record<string, unknown> | null): string | null {
 
 /**
  * Self-labels after an edit: ATProto lets an edit add self-labels but not remove them, so the
- * stored labels are kept and any new ones are added.
+ * stored labels are kept and any new ones are added, up to the lexicon's 10. When they do not
+ * all fit, what is kept comes in this order: the self-applicable values Bluesky honours
+ * (porn, sexual, nudity, graphic-media and the "!no-unauthenticated" restriction), stored or
+ * requested; then the custom values the edit itself asks for; then the stored custom values,
+ * which are the only ones ever dropped. An edit whose own labels cannot fit beside the
+ * honoured values is refused, rather than written with some of what it asked for silently
+ * missing (or with a post visible to logged-out viewers that was hidden from them).
  */
 function mergeSelfLabels(stored: unknown, next: unknown): Record<string, unknown> | null {
   const storedLabels = toPlainObject(stored);
@@ -698,19 +711,37 @@ function mergeSelfLabels(stored: unknown, next: unknown): Record<string, unknown
   if (!storedLabels && !nextLabels) {
     return null;
   }
-  const values: Array<Record<string, unknown>> = [];
+  const storedEntries = selfLabelEntries(storedLabels);
+  const requestedEntries = selfLabelEntries(nextLabels);
+  const requestedVals = new Set(requestedEntries.map((entry) => entry.val));
+
   const seen = new Set<string>();
-  for (const source of [storedLabels, nextLabels]) {
-    const list = Array.isArray(source?.["values"]) ? source["values"] : [];
-    for (const entry of list) {
-      const label = toPlainObject(entry);
-      const val = asOptionalString(label?.["val"]);
-      if (label && val && !seen.has(val)) {
-        seen.add(val);
-        values.push(label);
+  const take = (entries: SelfLabelEntry[], keep: (val: string) => boolean): Array<Record<string, unknown>> => {
+    const out: Array<Record<string, unknown>> = [];
+    for (const entry of entries) {
+      if (!seen.has(entry.val) && keep(entry.val)) {
+        seen.add(entry.val);
+        out.push(entry.label);
       }
     }
+    return out;
+  };
+  const retained = take([...storedEntries, ...requestedEntries], isRetainedAtSelfLabel);
+  const requestedCustom = take(requestedEntries, (val) => !isRetainedAtSelfLabel(val));
+  const storedCustom = take(storedEntries, (val) => !isRetainedAtSelfLabel(val) && !requestedVals.has(val));
+
+  const mustKeep = [...retained, ...requestedCustom];
+  if (mustKeep.length > AT_SELF_LABELS_MAX) {
+    throw new ProtocolBridgeAdapterError(
+      "AT_BRIDGE_SELF_LABELS_TOO_MANY",
+      `ATProto post edit asks for ${mustKeep.length} self-labels together with the post's content-safety `
+        + `and visibility labels; a post may carry at most ${AT_SELF_LABELS_MAX}. The edit was not written.`,
+      400,
+      false,
+      { retainedLabels: retained.length, requestedCustomLabels: requestedCustom.length, max: AT_SELF_LABELS_MAX },
+    );
   }
+  const values = [...mustKeep, ...storedCustom].slice(0, AT_SELF_LABELS_MAX);
   if (values.length === 0) {
     return storedLabels;
   }
@@ -719,6 +750,24 @@ function mergeSelfLabels(stored: unknown, next: unknown): Record<string, unknown
     ...(storedLabels ?? nextLabels),
     values,
   };
+}
+
+interface SelfLabelEntry {
+  val: string;
+  label: Record<string, unknown>;
+}
+
+function selfLabelEntries(labels: Record<string, unknown> | null): SelfLabelEntry[] {
+  const list = Array.isArray(labels?.["values"]) ? labels["values"] : [];
+  const entries: SelfLabelEntry[] = [];
+  for (const entry of list) {
+    const label = toPlainObject(entry);
+    const val = asOptionalString(label?.["val"]);
+    if (label && val) {
+      entries.push({ val, label });
+    }
+  }
+  return entries;
 }
 
 function asOptionalString(value: unknown): string | undefined {

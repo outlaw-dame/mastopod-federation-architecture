@@ -125,6 +125,14 @@ describe("ATProto post edit patch", () => {
     expect(attachmentMediaResolver.resolveAttachmentBlob).not.toHaveBeenCalled();
   });
 
+  it("changes the content warning copy together with the text", async () => {
+    const { port, writeGateway } = setup({ ...STORED, text: "CW: old\n\nOriginal text", activitypodsContentWarning: "old" });
+    await port.apply([editCommand({ $type: "app.bsky.feed.post", text: "CW: new\n\nEdited", activitypodsContentWarning: "new" })]);
+    expect(writeGateway.putRecord.mock.calls[0]![0].record).toMatchObject({ text: "CW: new\n\nEdited", activitypodsContentWarning: "new" });
+    await port.apply([editCommand({ $type: "app.bsky.feed.post", text: "No warning now" })]);
+    expect(writeGateway.putRecord.mock.calls[1]![0].record.activitypodsContentWarning).toBeUndefined();
+  });
+
   it("keeps the stored self-labels and adds new ones, since an edit may not remove a label", async () => {
     const { port, writeGateway } = setup(STORED);
     await port.apply([
@@ -140,6 +148,87 @@ describe("ATProto post edit patch", () => {
     ]);
     const record = writeGateway.putRecord.mock.calls[0]![0].record;
     expect(record.labels.values).toEqual([{ val: "nudity" }, { val: "graphic-media" }]);
+  });
+
+  function labelsEdit(vals: string[]) {
+    return editCommand(
+      {
+        $type: "app.bsky.feed.post",
+        text: "Original text",
+        createdAt: STORED.createdAt,
+        labels: { $type: "com.atproto.label.defs#selfLabels", values: vals.map((val) => ({ val })) },
+      },
+      TWO_IMAGE_HINTS,
+    );
+  }
+  function storedWithLabels(vals: string[]) {
+    return { ...STORED, labels: { $type: "com.atproto.label.defs#selfLabels", values: vals.map((val) => ({ val })) } };
+  }
+  const custom = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => `${prefix}-${i}`);
+
+  it("keeps the merged self-labels within the lexicon's 10, the edit's own labels before stored custom ones", async () => {
+    const { port, writeGateway } = setup(storedWithLabels(custom("stored", 8)));
+    await port.apply([labelsEdit(custom("new", 5))]);
+    const values = writeGateway.putRecord.mock.calls[0]![0].record.labels.values.map((v: { val: string }) => v.val);
+    expect(values).toEqual([...custom("new", 5), ...custom("stored", 5)]);
+  });
+
+  it("keeps a new safety label when the stored post already has 10 custom labels", async () => {
+    const { port, writeGateway } = setup(storedWithLabels(custom("stored", 10)));
+    await port.apply([labelsEdit(["porn"])]);
+    const values = writeGateway.putRecord.mock.calls[0]![0].record.labels.values.map((v: { val: string }) => v.val);
+    expect(values).toHaveLength(10);
+    expect(values[0]).toBe("porn");
+    expect(values.slice(1)).toEqual(custom("stored", 9));
+  });
+
+  it("keeps stored safety labels ahead of stored and requested custom labels", async () => {
+    const { port, writeGateway } = setup(storedWithLabels(["nudity", ...custom("stored", 9)]));
+    await port.apply([labelsEdit(["graphic-media", ...custom("new", 3)])]);
+    const values = writeGateway.putRecord.mock.calls[0]![0].record.labels.values.map((v: { val: string }) => v.val);
+    expect(values).toEqual(["nudity", "graphic-media", ...custom("new", 3), ...custom("stored", 5)]);
+  });
+
+  it("refuses an edit whose own labels cannot fit beside the safety labels, writing nothing", async () => {
+    const { port, writeGateway } = setup(storedWithLabels(["porn", "sexual"]));
+    await expect(port.apply([labelsEdit(custom("new", 9))])).rejects.toMatchObject({
+      name: "ProtocolBridgeAdapterError",
+      code: "AT_BRIDGE_SELF_LABELS_TOO_MANY",
+    });
+    expect(writeGateway.putRecord).not.toHaveBeenCalled();
+  });
+
+  it("accepts exactly 10 when the safety labels and the edit's own labels fill every slot", async () => {
+    const { port, writeGateway } = setup(storedWithLabels(["porn", ...custom("stored", 4)]));
+    await port.apply([labelsEdit(["sexual", ...custom("new", 8)])]);
+    const values = writeGateway.putRecord.mock.calls[0]![0].record.labels.values.map((v: { val: string }) => v.val);
+    expect(values).toEqual(["porn", "sexual", ...custom("new", 8)]);
+  });
+
+  it("keeps a stored !no-unauthenticated restriction when an edit adds a safety label to a full post", async () => {
+    // Stored last, where a cut of stored custom labels would have dropped it.
+    const { port, writeGateway } = setup(storedWithLabels([...custom("stored", 9), "!no-unauthenticated"]));
+    await port.apply([labelsEdit(["porn"])]);
+    const values = writeGateway.putRecord.mock.calls[0]![0].record.labels.values.map((v: { val: string }) => v.val);
+    expect(values).toHaveLength(10);
+    expect(values.slice(0, 2)).toEqual(["!no-unauthenticated", "porn"]);
+    expect(values.slice(2)).toEqual(custom("stored", 8));
+  });
+
+  it("keeps a requested !no-unauthenticated restriction ahead of stored custom labels", async () => {
+    const { port, writeGateway } = setup(storedWithLabels(custom("stored", 10)));
+    await port.apply([labelsEdit(["!no-unauthenticated", "new-0"])]);
+    const values = writeGateway.putRecord.mock.calls[0]![0].record.labels.values.map((v: { val: string }) => v.val);
+    expect(values).toEqual(["!no-unauthenticated", "new-0", ...custom("stored", 8)]);
+  });
+
+  it("refuses an edit that cannot fit its labels beside the safety labels and the stored restriction", async () => {
+    const { port, writeGateway } = setup(storedWithLabels(["!no-unauthenticated", "porn"]));
+    await expect(port.apply([labelsEdit(["sexual", ...custom("new", 8)])])).rejects.toMatchObject({
+      name: "ProtocolBridgeAdapterError",
+      code: "AT_BRIDGE_SELF_LABELS_TOO_MANY",
+    });
+    expect(writeGateway.putRecord).not.toHaveBeenCalled();
   });
 
   it("keeps a stored link card, thumbnail included, when the edit keeps the same link", async () => {
