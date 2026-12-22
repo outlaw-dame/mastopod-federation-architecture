@@ -39,6 +39,7 @@ ENV HF_CACHE_DIR=/app/models
 RUN mkdir -p /app/models && \
     (node -e "import('@xenova/transformers').then(async ({ pipeline, env }) => { env.cacheDir = '/app/models'; await pipeline('feature-extraction', 'Xenova/all-MiniLM-L6-v2', { quantized: true }); })" \
       || echo 'Embedding model not baked in; it will download on first use') && \
+    (find /app/models -name '*.onnx' -exec du -h {} + || true) && \
     chown -R fedify:nodejs /app/models
 
 USER fedify
