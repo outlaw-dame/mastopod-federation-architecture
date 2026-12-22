@@ -4,6 +4,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import { OpenSearchBootstrapService } from '../service/OpenSearchBootstrapService.js';
+import { logger } from '../../utils/logger.js';
 
 type StubCallRecord = { method: string; args: unknown[] };
 
@@ -269,5 +270,29 @@ describe('OpenSearchBootstrapService', () => {
     };
 
     await expect(service.bootstrap()).rejects.toThrow(/[Dd]eadline|not reachable after/);
+  });
+
+  it('says which existing indexes are not on Zstd yet, and not those that are', async () => {
+    const warn = vi.spyOn(logger, 'warn');
+    const info = vi.spyOn(logger, 'info');
+    try {
+      const stub: any = buildAlreadyExistsStub([]);
+      stub.indices.getSettings = vi.fn(async ({ index }: { index: string }) => ({
+        body: { [index]: { settings: index === 'public-content-v1' ? { 'index.codec': 'zstd', 'index.codec.compression_level': '1' } : {} } },
+      }));
+      const service = new OpenSearchBootstrapService({ ...FAST_CONFIG });
+      (service as any).client = stub;
+      await service.bootstrap();
+      const codecs = info.mock.calls.filter(([msg]) => msg === '[OpenSearchBootstrap] Index codec').map(([, meta]) => meta);
+      expect(codecs).toEqual(expect.arrayContaining([
+        expect.objectContaining({ index: 'public-content-v1', codec: 'zstd' }),
+        expect.objectContaining({ index: 'public-author-v1', codec: 'default' }),
+      ]));
+      const rebuild = warn.mock.calls.filter(([msg]) => String(msg).includes('keeps its codec until it is rebuilt'));
+      expect(rebuild.map(([, meta]) => (meta as any).index)).toEqual(['public-author-v1']);
+    } finally {
+      warn.mockRestore();
+      info.mockRestore();
+    }
   });
 });

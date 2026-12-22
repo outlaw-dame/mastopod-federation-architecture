@@ -1,4 +1,5 @@
-import { fetch } from 'undici';
+import { createHash } from 'node:crypto';
+import { Agent, fetch } from 'undici';
 import { config } from '../config/config';
 import { CanonicalAsset } from '../contracts/CanonicalAsset';
 import { SafetySignal } from '../adapters/safetySignals';
@@ -30,6 +31,10 @@ export const MEDIA_ASSETS_INDEX_TEMPLATE = {
   index_patterns: ['media-assets'],
   priority: 100,
   template: {
+    // Zstandard level 1, as for the sidecar's fresh search indexes
+    // (docs/opensearch-codec-cost-qualification.md). Applies when the index is
+    // created; an existing index keeps its codec.
+    settings: { index: { codec: 'zstd', 'codec.compression_level': 1 } },
     mappings: {
       properties: {
         assetId: { type: 'keyword' },
@@ -52,6 +57,41 @@ export const MEDIA_ASSETS_INDEX_TEMPLATE = {
 
 const templateReady = new Set<string>();
 
+interface OpenSearchAccess {
+  headers: Record<string, string>;
+  dispatcher?: Agent;
+}
+let access: { key: string; value: OpenSearchAccess } | null = null;
+
+/**
+ * Credentials and trust for the hosted node. A login or a private CA is only
+ * sent over HTTPS, and TLS verification is never turned off.
+ */
+export function openSearchAccess(settings: {
+  url: string;
+  username?: string;
+  password?: string;
+  caPem?: string;
+} = { url: config.opensearchUrl, username: config.opensearchUsername, password: config.opensearchPassword, caPem: config.opensearchCaPem }): OpenSearchAccess {
+  // A digest, so a rotated password builds a new header without keeping the old one in the key.
+  const passwordId = settings.password ? createHash('sha256').update(settings.password).digest('hex') : '';
+  const key = JSON.stringify([settings.url, settings.username, passwordId, settings.caPem]);
+  if (access?.key === key) return access.value;
+  const https = settings.url.startsWith('https://');
+  if (Boolean(settings.username) !== Boolean(settings.password)) throw new Error('Incomplete OpenSearch credentials');
+  if (!https && (settings.username || settings.caPem)) throw new Error('OpenSearch credentials and trust require HTTPS');
+  const headers: Record<string, string> = {};
+  if (settings.username && settings.password) {
+    headers.authorization = `Basic ${Buffer.from(`${settings.username}:${settings.password}`).toString('base64')}`;
+  }
+  const value: OpenSearchAccess = {
+    headers,
+    ...(settings.caPem ? { dispatcher: new Agent({ connect: { ca: settings.caPem, rejectUnauthorized: true } }) } : {})
+  };
+  access = { key, value };
+  return value;
+}
+
 /**
  * Puts the media-assets index template once per OpenSearch URL. A failure
  * never blocks indexing (the index then maps dynamically, as before) and is
@@ -62,9 +102,11 @@ async function ensureMediaAssetsTemplate(): Promise<void> {
   const url = config.opensearchUrl;
   if (templateReady.has(url)) return;
   try {
+    const { headers, dispatcher } = openSearchAccess();
     const res = await fetch(`${url}/_index_template/media-assets`, {
       method: 'PUT',
-      headers: { 'content-type': 'application/json' },
+      headers: { ...headers, 'content-type': 'application/json' },
+      dispatcher,
       body: JSON.stringify(MEDIA_ASSETS_INDEX_TEMPLATE),
       signal: AbortSignal.timeout(config.requestTimeoutMs)
     });
@@ -119,9 +161,11 @@ export async function indexMediaAssets(items: MediaAssetIndexRequest[]): Promise
 
   await ensureMediaAssetsTemplate();
   await retryAsync(async () => {
+    const { headers, dispatcher } = openSearchAccess();
     const res = await fetch(`${config.opensearchUrl}/_bulk`, {
       method: 'POST',
-      headers: { 'content-type': 'application/x-ndjson' },
+      headers: { ...headers, 'content-type': 'application/x-ndjson' },
+      dispatcher,
       body: payload,
       signal: AbortSignal.timeout(config.requestTimeoutMs)
     });

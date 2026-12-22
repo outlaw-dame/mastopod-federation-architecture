@@ -82,3 +82,23 @@ test('a failing search is retried with a doubling wait, capped, then back to nor
     mock.timers.reset();
   }
 });
+
+test('a login or private CA is only used over HTTPS, and both parts of a login are needed', async () => {
+  const { openSearchAccess } = await import('../src/indexing/openSearchMediaIndexer.ts');
+  assert.throws(() => openSearchAccess({ url: 'http://search:9200', username: 'papel-media', password: 'p' }), /require HTTPS/);
+  assert.throws(() => openSearchAccess({ url: 'http://search:9200', caPem: 'x' }), /require HTTPS/);
+  assert.throws(() => openSearchAccess({ url: 'https://search:9200', username: 'papel-media' }), /Incomplete/);
+  const open = openSearchAccess({ url: 'http://localhost:9200' });
+  assert.deepEqual(open.headers, {});
+  assert.equal(open.dispatcher, undefined);
+  const hosted = openSearchAccess({ url: 'https://search:9200', username: 'papel-media', password: 'p' });
+  assert.equal(hosted.headers.authorization, `Basic ${Buffer.from('papel-media:p').toString('base64')}`);
+});
+
+test('a rotated password is used at once', async () => {
+  const { openSearchAccess } = await import('../src/indexing/openSearchMediaIndexer.ts');
+  const before = openSearchAccess({ url: 'https://search:9200', username: 'papel-media', password: 'old' });
+  const after = openSearchAccess({ url: 'https://search:9200', username: 'papel-media', password: 'new' });
+  assert.notEqual(before.headers.authorization, after.headers.authorization);
+  assert.equal(after.headers.authorization, `Basic ${Buffer.from('papel-media:new').toString('base64')}`);
+});

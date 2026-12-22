@@ -174,6 +174,10 @@ function loadConfigFromEnv() {
     // at one, so an unset URL means media search is off, not "try localhost".
     opensearchUrl: (process.env.OPENSEARCH_URL?.trim()
       || (process.env.NODE_ENV === 'production' ? '' : 'http://localhost:9200')).replace(/\/+$/, ''),
+    // A scoped login and the private CA for a hosted, security-enabled node.
+    opensearchUsername: process.env.OPENSEARCH_USERNAME || undefined,
+    opensearchPassword: process.env.OPENSEARCH_PASSWORD || undefined,
+    opensearchCaPem: process.env.OPENSEARCH_CA_PEM?.trim() || undefined,
     /** How often assets that could not be indexed (search down) are indexed again. */
     mediaIndexRetryIntervalMs: parsePositiveInt(process.env.MEDIA_INDEX_RETRY_INTERVAL_MS, 30_000),
     mediaDataDir,
