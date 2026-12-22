@@ -64,8 +64,8 @@
   },
   "dependencies": {
     "@atproto/oauth-client-node": "^0.3.17",
-    "@fedify/fedify": "~2.4.6",
-    "@fedify/hono": "~2.4.6",
+    "@fedify/fedify": "~2.4.7",
+    "@fedify/hono": "~2.4.7",
     "@hono/node-server": "^1.19.13",
     "@ipld/car": "^5.4.2",
     "@ipld/dag-cbor": "^9.2.5",

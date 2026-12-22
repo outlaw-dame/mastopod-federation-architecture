@@ -25,8 +25,8 @@
  *
  * Network safety stays the caller's job (fetchDocument).
  *
- * Fedify's own verifyRequest was considered: it does not check `expires` or
- * require target/digest coverage, it would parse every key document through
+ * Fedify's own verifyRequest was considered: it does not check `expires` (and
+ * required no target/digest coverage before 2.4.7), it would parse every key document through
  * JSON-LD (with its own context fetches outside the sidecar's egress policy),
  * and the ownership rule above would still need our resolver, so the key
  * documents would be processed twice. Fedify's signRequest is used in the
