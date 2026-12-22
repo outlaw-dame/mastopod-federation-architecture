@@ -20,6 +20,7 @@ import type { RemoteSharedInboxCache } from "./RemoteSharedInboxCache.js";
 import { metrics } from "../metrics/index.js";
 import type { ActivityEventMeta, RedPandaProducer } from "../streams/redpanda-producer.js";
 import { logger } from "../utils/logger.js";
+import { postMadePrivate } from "../utils/searchConsent.js";
 import {
   APDM_OUTBOX_INTENT_MAX_AGE_MS,
   outboxIntentAgeMs,
@@ -506,7 +507,25 @@ export class OutboxIntentWorker {
       });
     }
 
-    if (!isPublicActivity) return;
+    if (!isPublicActivity) {
+      // An edit that makes a public post private never enters the public
+      // stream, so say (by id only) that the public copy must go.
+      const objectId = postMadePrivate(activity, intent.actorUri);
+      if (!objectId) return;
+      if (!this.redpanda) {
+        throw new OutboxIntentProcessingError("RedPanda producer is unavailable for visibility change publication", false);
+      }
+      await this.redpanda.publishTombstone({
+        activityId: intent.activityId,
+        objectId,
+        actorUri: intent.actorUri,
+        deletedAt: intent.createdAt,
+        outboxIntentId: intent.intentId,
+        streamTimestamp: intent.createdAt,
+        reason: "made_private",
+      });
+      return;
+    }
 
     if (!this.redpanda) {
       throw new OutboxIntentProcessingError(

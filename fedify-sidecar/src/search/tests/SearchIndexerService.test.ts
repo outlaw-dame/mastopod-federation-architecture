@@ -303,6 +303,43 @@ describe('SearchIndexerService pipeline — FEP-268d consent gate', () => {
     }
   });
 
+  it.each([
+    ['one of our posts, when its Pod could not read the profile', 'local', {}],
+    ['a remote post, when its profile was unavailable', 'remote', { unresolved: true }],
+  ])('an edit never removes %s', async (_label, origin, extra) => {
+    const { osClient, projector } = buildPipeline();
+    await projector.onApFirehoseEvent(makeCreateNote({ origin }));
+    const unknown = { raw: [], isPublic: false, explicitlySet: false, source: 'none', objectSearchableBy: [],
+      actorSearchableBy: [], actorIndexable: null, actorIndexableExplicit: false, ...extra };
+    const edit = makeCreateNote({ origin, meta: { visibility: 'public', isPublicIndexable: false, searchConsent: unknown } });
+    Object.assign(edit.activity, { type: 'Update' });
+    Object.assign(edit.activity.object, { attributedTo: 'https://pod.example/alice', content: 'edited' });
+    await projector.onApFirehoseEvent(edit);
+    expect(osClient.getAll()).toHaveLength(1);
+
+    // What the edit itself says still counts, whatever the profile says.
+    Object.assign(edit.activity.object, { content: '#NoSearch' });
+    await projector.onApFirehoseEvent(edit);
+    expect(osClient.getAll()).toHaveLength(0);
+  });
+
+  it('removes a post made private, only for its author, and takes it back when public again', async () => {
+    const { osClient, projector } = buildPipeline();
+    await projector.onApFirehoseEvent(makeCreateNote());
+    const madePrivate = { objectId: 'https://pod.example/alice/notes/1', actorUri: 'https://pod.example/alice', reason: 'made_private' };
+    await projector.onApTombstoneEvent({ ...madePrivate, actorUri: 'https://pod.example/mallory' });
+    expect(osClient.getAll()).toHaveLength(1);
+    await projector.onApTombstoneEvent(madePrivate);
+    expect(osClient.getAll()).toHaveLength(0);
+
+    const publicAgain = makeCreateNote();
+    Object.assign(publicAgain.activity, { type: 'Update' });
+    Object.assign(publicAgain.activity.object, { attributedTo: 'https://pod.example/alice' });
+    await projector.onApFirehoseEvent(publicAgain);
+    expect(osClient.getAll()).toHaveLength(1);
+    expect(osClient.getAll()[0]!.isDeleted).not.toBe(true);
+  });
+
   it('does not let an unrelated profile or post update purge indexed content', async () => {
     const { osClient, projector } = buildPipeline();
     await projector.onApFirehoseEvent(makeCreateNote());
@@ -317,6 +354,43 @@ describe('SearchIndexerService pipeline — FEP-268d consent gate', () => {
     await projector.onApFirehoseEvent(edit);
     expect(osClient.getAll()).toHaveLength(1);
     expect(osClient.getAll()[0]!.text).toBe('Hello world');
+  });
+
+  it('keeps only posts marked searchable when their author turns account search off', async () => {
+    const setup = async () => {
+      const pipeline = buildPipeline();
+      await pipeline.projector.onApFirehoseEvent(makeCreateNote());
+      const marked = makeCreateNote({ meta: undefined });
+      Object.assign(marked.activity.object, {
+        id: 'https://pod.example/alice/notes/2', searchableBy: 'https://www.w3.org/ns/activitystreams#Public',
+      });
+      await pipeline.projector.onApFirehoseEvent(marked);
+      expect(pipeline.osClient.getAll()).toHaveLength(2);
+      const account = (profile: Record<string, unknown>) => pipeline.projector.onApFirehoseEvent({
+        origin: 'local', actorUri: 'https://pod.example/alice',
+        activity: { type: 'Update', actor: 'https://pod.example/alice',
+          object: { id: 'https://pod.example/alice', type: 'Person', ...profile } },
+      });
+      return { ...pipeline, marked, account };
+    };
+
+    const off = await setup();
+    await off.account({ indexable: false });
+    expect(off.osClient.getAll().map(doc => doc.ap?.objectUri)).toEqual(['https://pod.example/alice/notes/2']);
+
+    // An opt-out tag on the profile is respected for every post.
+    const tagged = await setup();
+    await tagged.account({ indexable: false, summary: '#NoIndex' });
+    expect(tagged.osClient.getAll()).toHaveLength(0);
+
+    // Taking the post's own choice back, with nothing else changed, makes it follow the account again.
+    const undone = await setup();
+    const edit = makeCreateNote();
+    Object.assign(edit.activity, { type: 'Update' });
+    Object.assign(edit.activity.object, { id: 'https://pod.example/alice/notes/2', attributedTo: 'https://pod.example/alice' });
+    await undone.projector.onApFirehoseEvent(edit);
+    await undone.account({ indexable: false });
+    expect(undone.osClient.getAll()).toHaveLength(0);
   });
 
   it('removes existing documents when an actor revokes public search consent', async () => {

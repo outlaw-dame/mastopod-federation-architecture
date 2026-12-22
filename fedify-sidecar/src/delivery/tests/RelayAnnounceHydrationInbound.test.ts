@@ -681,3 +681,55 @@ describe("Inbound worker — relay Announce hydration", () => {
     expect(redpanda.publishToStream2.mock.calls[0]![0].activity.object).toBe(NOTE_URL);
   });
 });
+
+describe("Inbound worker — public posts and search consent", () => {
+  const post = (type: string, audience: unknown, object: Record<string, unknown> = {}) => ({
+    "@context": "https://www.w3.org/ns/activitystreams",
+    id: `https://origin.example/activities/${Math.random().toString(36).slice(2)}`,
+    type, actor: AUTHOR, to: audience, object: note({ to: audience, cc: [], ...object }),
+  });
+  const profile = (worker: TestWorker, ...outcomes: unknown[]) => {
+    const read = vi.fn(async () => outcomes.length > 1 ? outcomes.shift() : outcomes[0]);
+    (worker as any).keyDocumentLoader.fetchDetailed = read;
+    return read;
+  };
+  const down = { ok: false, temporary: true, reason: "unavailable" };
+  const indexable = { ok: true, document: { id: AUTHOR, type: "Person", indexable: true } };
+
+  it.each([[PUBLIC], ["Public"], ["as:Public"], [[{ id: PUBLIC }]]])("treats a post addressed to %j as public and searchable", async (audience) => {
+    const { worker, redpanda } = setup();
+    await worker.run(envelope(post("Create", audience), "/inbox"));
+    expect(redpanda.publishToStream2.mock.calls[0]![0].meta).toMatchObject({ visibility: "public", isPublicIndexable: true });
+  });
+
+  it("reads the author's profile again after a brief failure", async () => {
+    const { worker, redpanda } = setup();
+    const read = profile(worker, down, indexable);
+    await worker.run(envelope(post("Create", [PUBLIC]), "/inbox"));
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(redpanda.publishToStream2.mock.calls[0]![0].meta.isPublicIndexable).toBe(true);
+  });
+
+  it("records consent as unknown when the profile stays unavailable, but not when it is gone", async () => {
+    const first = setup();
+    profile(first.worker, down);
+    await first.worker.run(envelope(post("Create", [PUBLIC]), "/inbox"));
+    expect(first.redpanda.publishToStream2.mock.calls[0]![0].meta).toMatchObject({
+      isPublicIndexable: false, searchConsent: { unresolved: true, explicitlySet: false },
+    });
+    const second = setup();
+    const read = profile(second.worker, { ok: false, temporary: false, reason: "http-410" });
+    await second.worker.run(envelope(post("Create", [PUBLIC]), "/inbox"));
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(second.redpanda.publishToStream2.mock.calls[0]![0].meta.searchConsent.unresolved).toBeUndefined();
+  });
+
+  it("withdraws a post its author made private without publishing its text", async () => {
+    const { worker, redpanda } = setup();
+    await worker.run(envelope(post("Update", [`${AUTHOR}/followers`]), "/inbox"));
+    expect(redpanda.publishToStream2).not.toHaveBeenCalled();
+    expect(redpanda.publishTombstone).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ objectId: NOTE_URL, actorUri: AUTHOR, reason: "made_private" }),
+    );
+  });
+});

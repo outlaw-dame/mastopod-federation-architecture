@@ -113,6 +113,31 @@ function expectCalledBefore(first: ReturnType<typeof vi.fn>, second: ReturnType<
 }
 
 describe("OutboxIntentWorker", () => {
+  it("withdraws the public copy, by id only, when an edit makes a post private", async () => {
+    const redpanda = makeRedpanda();
+    const worker = new TestOutboxIntentWorker(makeQueue(), redpanda, makeConfig());
+    const base = makeIntent();
+    const followers = [`${base.actorUri}/followers`];
+    const objectId = new URL("/notes/private-now", base.actorUri).toString();
+    const edit = (type: string): OutboxIntent => ({
+      ...base,
+      targets: [], // nobody on another server follows the author
+      activity: JSON.stringify({ id: base.activityId, type, actor: base.actorUri, to: followers,
+        object: { id: objectId, type: "Note", attributedTo: base.actorUri, content: "secret", to: followers } }),
+      meta: { visibility: "followers", isPublicActivity: false } as any,
+    });
+
+    await worker.runIntent("msg-private", edit("Update"));
+    expect(redpanda.publishToStream1).not.toHaveBeenCalled();
+    expect(redpanda.publishTombstone).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ objectId, actorUri: base.actorUri, reason: "made_private" }),
+    );
+    expect(JSON.stringify(redpanda.publishTombstone.mock.calls)).not.toContain("secret");
+
+    await worker.runIntent("msg-new-private", edit("Create"));
+    expect(redpanda.publishTombstone).toHaveBeenCalledTimes(1);
+  });
+
   it("publishes the event log and atomically fans out outbound jobs on success", async () => {
     const queue = makeQueue();
     const redpanda = makeRedpanda();
