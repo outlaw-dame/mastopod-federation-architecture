@@ -133,7 +133,7 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
     options: { source?: string | null; recoverOnly?: boolean },
   ): Promise<SyncRebuildResult> {
     try {
-      let identity = await this.identityResolver.resolveDocument(did);
+      let identity = await this.identityResolver.resolveDocumentOnly(did);
       if (!identity.pdsEndpoint) {
         return {
           success: false,
@@ -167,7 +167,7 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
           const result = await readDiff().catch(async (error: unknown) => {
             if (!/signature/u.test(error instanceof Error ? error.message : "")) return null;
             await this.identityResolver.invalidate(did);
-            identity = await this.identityResolver.resolveDocument(did);
+            identity = await this.identityResolver.resolveDocumentOnly(did);
             return readDiff().catch(() => null);
           });
           if (result) {
@@ -186,7 +186,7 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
           // The signing key may have rotated since the DID document was cached.
           if (!/signature/u.test(error instanceof Error ? error.message : "")) throw error;
           await this.identityResolver.invalidate(did);
-          identity = await this.identityResolver.resolveDocument(did);
+          identity = await this.identityResolver.resolveDocumentOnly(did);
           signed = await readSignedCommitFromCar({ did, commitCid: latestCommit.cid, rev: latestCommit.rev, carBytes, didDocument: identity.didDocument });
         }
       }
@@ -231,7 +231,7 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
   ): Promise<ProvenRecord | { status: "failed"; reason: string; pdsHost?: string }> {
     if (!isValidDid(did)) return { status: "failed", reason: "invalid DID" };
     try {
-      let identity = await this.identityResolver.resolveDocument(did);
+      let identity = await this.identityResolver.resolveDocumentOnly(did);
       if (!identity.pdsEndpoint) return { status: "failed", reason: "no PDS endpoint" };
       const pdsHost = new URL(identity.pdsEndpoint).hostname.toLowerCase();
       if (this.isBlockedHost && (await this.isBlockedHost(pdsHost).catch(() => false))) {
@@ -265,7 +265,7 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
       } catch (error) {
         if (!/signature/u.test(error instanceof Error ? error.message : "")) throw error;
         await this.identityResolver.invalidate(did);
-        identity = await this.identityResolver.resolveDocument(did);
+        identity = await this.identityResolver.resolveDocumentOnly(did);
         return await read();
       }
     } catch (error) {
@@ -289,7 +289,7 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
   > {
     if (!isValidDid(did)) return { status: "failed", reason: "invalid DID" };
     try {
-      const identity = await this.identityResolver.resolveDocument(did);
+      const identity = await this.identityResolver.resolveDocumentOnly(did);
       if (!identity.pdsEndpoint) return { status: "failed", reason: "no PDS endpoint" };
       const pdsHost = new URL(identity.pdsEndpoint).hostname.toLowerCase();
       if (this.isBlockedHost && (await this.isBlockedHost(pdsHost).catch(() => false))) {

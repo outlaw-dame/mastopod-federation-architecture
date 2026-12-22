@@ -114,6 +114,16 @@ export interface AtIdentityResolver {
     didDocument?: Record<string, unknown>;
     reason?: string;
   }>;
+  /**
+   * The DID document without checking its handle, for the signing key or the
+   * PDS. Checking a handle waits on servers its owner runs, so callers that
+   * don't need the handle use this one where the resolver has it.
+   */
+  resolveDidDocument?(did: string): Promise<{
+    success: boolean;
+    didDocument?: Record<string, unknown>;
+    reason?: string;
+  }>;
   /** Drop anything cached for this DID, so the next lookup asks the authority. */
   invalidate?(did: string): Promise<void>;
 }
@@ -633,7 +643,8 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
   private async sourceSpeaksFor(envelope: AtFirehoseRawEnvelope, did: string | null): Promise<boolean> {
     if (envelope.sourceType !== 'pds' || !did) return true;
     const sourceHost = hostOf(envelope.source);
-    const result = await this.identityResolver.resolveIdentity(did);
+    const result = await (this.identityResolver.resolveDidDocument?.(did)
+      ?? this.identityResolver.resolveIdentity(did));
     if (!result.success || !result.didDocument) {
       await this.publishFailure(envelope, 'did_resolution_failed', result.reason ? { reason: result.reason } : {});
       return false;
