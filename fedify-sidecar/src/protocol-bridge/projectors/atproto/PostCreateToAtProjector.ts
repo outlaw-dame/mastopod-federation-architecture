@@ -23,6 +23,7 @@ import {
   normalizeAtText,
   selectPreferredAtMediaAttachments,
   toAttachmentMediaHints,
+  applyAtContentSafety,
 } from "./post-shared.js";
 import { withBridgedPostRefs } from "../../runtime/BridgedTargetResolver.js";
 
@@ -203,6 +204,8 @@ export class PostCreateToAtProjector implements CanonicalProjector<AtProjectionC
     } else if (externalEmbed) {
       postRecord["embed"] = externalEmbed;
     }
+
+    applyAtContentSafety(postRecord, intent, mediaEmbed !== null, warnings);
 
     const postRkey = intent.content.kind === "article"
       ? deriveArticleTeaserRkey(articleRkey!)

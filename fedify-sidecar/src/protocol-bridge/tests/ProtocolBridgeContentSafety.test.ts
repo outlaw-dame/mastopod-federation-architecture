@@ -1,0 +1,289 @@
+import { Buffer } from "node:buffer";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { CanonicalActorRef } from "../canonical/CanonicalActorRef.js";
+import type { CanonicalObjectRef } from "../canonical/CanonicalObjectRef.js";
+import type { CanonicalIntent, CanonicalPostCreateIntent } from "../canonical/CanonicalIntent.js";
+import type { ProjectionContext, TranslationContext } from "../ports/ProtocolBridgePorts.js";
+import { ActivityPubToCanonicalTranslator } from "../activitypub/ActivityPubToCanonicalTranslator.js";
+import { AtprotoToCanonicalTranslator } from "../atproto/AtprotoToCanonicalTranslator.js";
+import { buildCanonicalIntentId } from "../idempotency/CanonicalIntentIdBuilder.js";
+import { CanonicalToActivityPubProjector } from "../projectors/CanonicalToActivityPubProjector.js";
+import { CanonicalToAtprotoProjector } from "../projectors/CanonicalToAtprotoProjector.js";
+import {
+  ACTIVITYPODS_CONTENT_WARNING_FIELD,
+  apSummaryFromSafety,
+  chooseAtSelfLabels,
+  liftAtContentWarning,
+  prependAtContentWarning,
+} from "../canonical/CanonicalContentSafety.js";
+
+const translationContext: TranslationContext = {
+  now: () => new Date("2026-12-22T10:00:00.000Z"),
+  fetchLinkPreviews: false,
+  resolveActorRef: async (ref: CanonicalActorRef) => ({
+    canonicalAccountId: ref.canonicalAccountId ?? "acct:alice",
+    did: ref.did ?? "did:plc:alice",
+    activityPubActorUri: ref.activityPubActorUri ?? "https://example.com/users/alice",
+    handle: ref.handle ?? "alice.example.com",
+    webId: ref.webId ?? "https://example.com/alice/profile/card#me",
+  }),
+  resolveObjectRef: async (ref: CanonicalObjectRef) => ({
+    canonicalObjectId: ref.canonicalObjectId,
+    atUri: ref.atUri ?? null,
+    cid: ref.cid ?? null,
+    activityPubObjectId: ref.activityPubObjectId ?? null,
+    canonicalUrl: ref.canonicalUrl ?? null,
+  }),
+};
+const projectionContext: ProjectionContext = { ...translationContext, buildIntentId: buildCanonicalIntentId };
+
+const BLOB_CID = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+
+function apCreate(object: Record<string, unknown>) {
+  return {
+    id: "https://example.com/activities/1",
+    type: "Create",
+    actor: "https://example.com/users/alice",
+    to: ["https://www.w3.org/ns/activitystreams#Public"],
+    object: {
+      id: "https://example.com/notes/1",
+      type: "Note",
+      attributedTo: "https://example.com/users/alice",
+      to: ["https://www.w3.org/ns/activitystreams#Public"],
+      content: "<p>Spoilers for the finale</p>",
+      ...object,
+    },
+  };
+}
+
+function atCommit(record: Record<string, unknown>) {
+  return {
+    seq: 1,
+    eventType: "#commit",
+    did: "did:plc:bob",
+    commit: {
+      operation: "create",
+      collection: "app.bsky.feed.post",
+      rkey: "3kcw",
+      cid: "bafy-post",
+      record: { $type: "app.bsky.feed.post", createdAt: "2026-12-22T09:00:00.000Z", ...record },
+    },
+  };
+}
+
+async function translateAp(input: unknown): Promise<CanonicalPostCreateIntent> {
+  const intent = await new ActivityPubToCanonicalTranslator().translate(input, translationContext);
+  if (!intent || intent.kind !== "PostCreate") throw Error("expected PostCreate");
+  return intent;
+}
+
+async function translateAt(input: unknown): Promise<CanonicalPostCreateIntent> {
+  const intent = await new AtprotoToCanonicalTranslator().translate(input, translationContext);
+  if (!intent || intent.kind !== "PostCreate") throw Error("expected PostCreate");
+  return intent;
+}
+
+async function projectAt(intent: CanonicalIntent) {
+  const projected = await new CanonicalToAtprotoProjector().project(intent, projectionContext);
+  if (projected.kind !== "success") throw Error(`AT projection failed: ${JSON.stringify(projected)}`);
+  const post = projected.commands.find((command) => command.collection === "app.bsky.feed.post");
+  return { post: post!.record as Record<string, unknown>, projected };
+}
+
+async function projectAp(intent: CanonicalIntent) {
+  const projected = await new CanonicalToActivityPubProjector().project(intent, projectionContext);
+  if (projected.kind !== "success") throw Error(`AP projection failed: ${JSON.stringify(projected)}`);
+  const command = projected.commands[0] as unknown as Record<string, unknown>;
+  const activity = (command["activity"] ?? command["payload"] ?? command) as Record<string, unknown>;
+  return { activity, object: activity["object"] as Record<string, unknown> };
+}
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+describe("ActivityPub -> canonical content safety", () => {
+  it("reads sensitive and a Note's summary as the content warning", async () => {
+    const intent = await translateAp(apCreate({ sensitive: true, summary: "Finale <b>spoilers</b> &amp; more" }));
+    expect(intent.content.contentSafety).toEqual({
+      sensitive: true,
+      contentWarning: "Finale spoilers & more",
+      selfLabels: [],
+    });
+  });
+
+  it("reads the Misskey/Pleroma nsfw alias", async () => {
+    const intent = await translateAp(apCreate({ nsfw: true }));
+    expect(intent.content.contentSafety).toEqual({ sensitive: true, contentWarning: null, selfLabels: [] });
+  });
+
+  it("keeps an Article's summary as its teaser, not a warning", async () => {
+    const intent = await translateAp(apCreate({
+      type: "Article", name: "Essay", summary: "An abstract", id: "https://example.com/articles/1",
+    }));
+    expect(intent.content.kind).toBe("article");
+    expect(intent.content.summary).toBe("An abstract");
+    expect(intent.content.contentSafety).toBeUndefined();
+  });
+
+  it("adds nothing for an ordinary note, so its intent id does not change", async () => {
+    const intent = await translateAp(apCreate({}));
+    expect(intent.content.contentSafety).toBeUndefined();
+    expect("contentSafety" in intent.content).toBe(false);
+  });
+
+  it("is off with SIDECAR_CONTENT_SAFETY_TRANSLATION=off", async () => {
+    vi.stubEnv("SIDECAR_CONTENT_SAFETY_TRANSLATION", "off");
+    const intent = await translateAp(apCreate({ sensitive: true, summary: "cw" }));
+    expect(intent.content.contentSafety).toBeUndefined();
+  });
+});
+
+describe("ATProto -> canonical content safety", () => {
+  it("reads self-labels and marks adult/graphic ones sensitive", async () => {
+    const intent = await translateAt(atCommit({
+      text: "A photo",
+      labels: { $type: "com.atproto.label.defs#selfLabels", values: [{ val: "nudity" }] },
+    }));
+    expect(intent.content.contentSafety).toEqual({ sensitive: true, contentWarning: null, selfLabels: ["nudity"] });
+  });
+
+  it("lifts our fixed CW prefix and moves facets back", async () => {
+    const text = "CW: spiders 🕷\n\nLook at #arachnids";
+    const tagStart = Buffer.byteLength("CW: spiders 🕷\n\nLook at ", "utf8");
+    const intent = await translateAt(atCommit({
+      text,
+      facets: [{
+        index: { byteStart: tagStart, byteEnd: tagStart + "#arachnids".length },
+        features: [{ $type: "app.bsky.richtext.facet#tag", tag: "arachnids" }],
+      }],
+    }));
+    expect(intent.content.plaintext).toBe("Look at #arachnids");
+    expect(intent.content.contentSafety?.contentWarning).toBe("spiders 🕷");
+    const tag = intent.content.facets.find((facet) => facet.type === "tag");
+    expect(tag && intent.content.plaintext.slice(tag.start, tag.end)).toBe("#arachnids");
+  });
+
+  it("does not guess a warning from other text", async () => {
+    const intent = await translateAt(atCommit({ text: "My CW: none today\n\nreally" }));
+    expect(intent.content.plaintext).toBe("My CW: none today\n\nreally");
+    expect(intent.content.contentSafety).toBeUndefined();
+    expect(liftAtContentWarning("CW: no blank line\nbody")).toBeNull();
+    expect(liftAtContentWarning("CW: only a warning\n\n")).toBeNull();
+  });
+
+  it("refuses a prefix that does not match our own warning field", () => {
+    expect(liftAtContentWarning("CW: one\n\nbody", "two")).toBeNull();
+    expect(liftAtContentWarning("CW: one\n\nbody", "one")?.contentWarning).toBe("one");
+  });
+});
+
+describe("canonical -> ATProto content safety", () => {
+  it("prepends the warning, shifts facets by the prefix's UTF-8 length and keeps the field", async () => {
+    const intent = await translateAp(apCreate({
+      sensitive: true,
+      summary: "Café spoilers",
+      content: "<p>Ending #Finale</p>",
+      tag: [{ type: "Hashtag", name: "#Finale" }],
+    }));
+    const { post } = await projectAt(intent);
+    expect(post["text"]).toBe("CW: Café spoilers\n\nEnding #Finale");
+    expect(post[ACTIVITYPODS_CONTENT_WARNING_FIELD]).toBe("Café spoilers");
+    const facets = post["facets"] as Array<{ index: { byteStart: number; byteEnd: number } }>;
+    const bytes = Buffer.from(post["text"] as string, "utf8");
+    const tag = facets[0]!;
+    expect(bytes.subarray(tag.index.byteStart, tag.index.byteEnd).toString("utf8")).toBe("#Finale");
+    // Sensitive text with no media: the warning is the fold, no label.
+    expect(post["labels"]).toBeUndefined();
+  });
+
+  it("labels sensitive media graphic-media when no better hint exists", async () => {
+    const intent = await translateAp(apCreate({
+      sensitive: true,
+      attachment: [{ type: "Image", mediaType: "image/jpeg", url: "https://example.com/a.jpg" }],
+    }));
+    intent.content.attachments = intent.content.attachments.map((attachment) => ({
+      ...attachment, blobCid: BLOB_CID, byteSize: 1000,
+    }));
+    const { post } = await projectAt(intent);
+    expect(post["embed"]).toBeTruthy();
+    expect(post["labels"]).toEqual({
+      $type: "com.atproto.label.defs#selfLabels",
+      values: [{ val: "graphic-media" }],
+    });
+  });
+
+  it("writes explicit self-labels as they are", () => {
+    expect(chooseAtSelfLabels({ sensitive: true, contentWarning: null, selfLabels: ["nudity"] }, true)).toEqual(["nudity"]);
+    expect(chooseAtSelfLabels({ sensitive: true, contentWarning: "cw", selfLabels: [] }, false)).toEqual([]);
+    expect(chooseAtSelfLabels({ sensitive: false, contentWarning: "cw", selfLabels: [] }, true)).toEqual([]);
+  });
+
+  it("keeps the whole text within 300 graphemes, cutting the post and dropping facets past the cut", () => {
+    const body = `${"é".repeat(310)} #late`;
+    const late = Buffer.byteLength("é".repeat(310) + " ", "utf8");
+    const early = { index: { byteStart: 0, byteEnd: Buffer.byteLength("éé", "utf8") }, features: [{ $type: "x", tag: "a" }] };
+    const lateFacet = { index: { byteStart: late, byteEnd: late + 5 }, features: [{ $type: "x", tag: "late" }] };
+    const result = prependAtContentWarning(body, [early, lateFacet], "long");
+    const segments = Array.from(new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(result.text));
+    expect(segments.length).toBe(300);
+    expect(result.text.startsWith("CW: long\n\n")).toBe(true);
+    expect(result.text.endsWith("…")).toBe(true);
+    expect(result.truncated).toBe(true);
+    expect(result.facets).toHaveLength(1);
+    const prefixBytes = Buffer.byteLength("CW: long\n\n", "utf8");
+    expect(result.facets[0]!.index).toEqual({ byteStart: prefixBytes, byteEnd: prefixBytes + early.index.byteEnd });
+  });
+
+  it("caps a very long warning at 100 graphemes in the text", () => {
+    const result = prependAtContentWarning("body", [], "w".repeat(500));
+    expect(result.text).toBe(`CW: ${"w".repeat(100)}\n\nbody`);
+  });
+
+  it("leaves an article's teaser text alone", async () => {
+    const intent = await translateAp(apCreate({
+      type: "Article", id: "https://example.com/articles/2", name: "Essay", summary: "Teaser",
+      sensitive: true, url: "https://example.com/articles/2",
+    }));
+    const { post } = await projectAt(intent);
+    expect(String(post["text"]).startsWith("CW:")).toBe(false);
+  });
+});
+
+describe("canonical -> ActivityPub content safety", () => {
+  it("sets sensitive and a summary naming the self-labels when there is no warning", async () => {
+    const intent = await translateAt(atCommit({
+      text: "A photo",
+      labels: { $type: "com.atproto.label.defs#selfLabels", values: [{ val: "nudity" }, { val: "graphic-media" }] },
+    }));
+    const { activity, object } = await projectAp(intent);
+    expect(object["sensitive"]).toBe(true);
+    expect(object["summary"]).toBe("Adult content (nudity); Graphic media");
+    expect(JSON.stringify(activity["@context"])).toContain("as:sensitive");
+  });
+
+  it("names single labels in short form", () => {
+    expect(apSummaryFromSafety({ sensitive: true, contentWarning: null, selfLabels: ["graphic-media"] })).toBe("Graphic media");
+    expect(apSummaryFromSafety({ sensitive: true, contentWarning: null, selfLabels: ["porn"] })).toBe("Adult content (porn)");
+  });
+
+  it("round-trips a content warning AP -> AT -> AP", async () => {
+    const apIntent = await translateAp(apCreate({ sensitive: true, summary: "Finale spoilers", content: "<p>It was a dream</p>" }));
+    const { post } = await projectAt(apIntent);
+    const atIntent = await translateAt(atCommit(post));
+    expect(atIntent.content.plaintext).toBe("It was a dream");
+    expect(atIntent.content.contentSafety?.contentWarning).toBe("Finale spoilers");
+    const { object } = await projectAp(atIntent);
+    expect(object["summary"]).toBe("Finale spoilers");
+    expect(String(object["content"])).not.toContain("CW:");
+    expect(String(object["content"])).toContain("It was a dream");
+  });
+
+  it("does not mark an ordinary post", async () => {
+    const intent = await translateAt(atCommit({ text: "hello" }));
+    const { activity, object } = await projectAp(intent);
+    expect(object["sensitive"]).toBeUndefined();
+    expect(object["summary"]).toBeUndefined();
+    expect(JSON.stringify(activity["@context"])).not.toContain("as:sensitive");
+  });
+});

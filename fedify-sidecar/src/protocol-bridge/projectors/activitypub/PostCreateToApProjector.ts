@@ -24,6 +24,7 @@ import {
   deriveConversationCollectionUris,
   apTargetTopic,
   buildApActivityContext,
+  applyApContentSafety,
   buildApLinkPreviewIcon,
   buildPostMetadata,
   PUBLIC_AUDIENCE,
@@ -143,6 +144,7 @@ export class PostCreateToApProjector implements CanonicalProjector<ActivityPubPr
     if (intent.content.summary) {
       object["summary"] = intent.content.summary;
     }
+    const markedSensitive = applyApContentSafety(object, intent.content.kind, intent.content.contentSafety);
     const previewIcon = intent.content.kind === "article"
       ? buildApLinkPreviewIcon(intent.content.linkPreview)
       : null;
@@ -204,7 +206,7 @@ export class PostCreateToApProjector implements CanonicalProjector<ActivityPubPr
     }
 
     const activity: Record<string, unknown> = {
-      "@context": buildApActivityContext({ includeCustomEmojis: customEmojis.length > 0 }),
+      "@context": buildApActivityContext({ includeCustomEmojis: customEmojis.length > 0, includeSensitive: markedSensitive }),
       id: `${objectId}#create`,
       type: "Create",
       actor: actorId,

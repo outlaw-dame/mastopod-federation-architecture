@@ -14,6 +14,14 @@ import { fetchOpenGraph } from "../../../utils/opengraph.js";
 import { keepCardImage } from "../../runtime/CardImagePins.js";
 import { cleanText, truncateGraphemes } from "../../../utils/textSanitize.js";
 import {
+  ACTIVITYPODS_CONTENT_WARNING_FIELD,
+  buildContentSafety,
+  contentSafetyTranslationEnabled,
+  liftAtContentWarning,
+  selfLabelsFromAtRecord,
+  shiftAtFacetsBack,
+} from "../../canonical/CanonicalContentSafety.js";
+import {
   ACTIVITYPODS_CUSTOM_EMOJIS_FIELD,
   activityPodsEmbeddedCustomEmojiFieldSchema,
   parseActivityPodsCustomEmojiField,
@@ -39,6 +47,9 @@ const recordSchema = z.object({
   reply: replySchema.optional(),
   embed: z.unknown().optional(),
   [ACTIVITYPODS_CUSTOM_EMOJIS_FIELD]: activityPodsEmbeddedCustomEmojiFieldSchema.optional(),
+  // Self-labels (com.atproto.label.defs#selfLabels) and our own copy of a content warning.
+  labels: z.unknown().optional(),
+  [ACTIVITYPODS_CONTENT_WARNING_FIELD]: z.string().max(4096).optional(),
 });
 
 const directEnvelopeSchema = z.object({
@@ -118,9 +129,22 @@ async function translateDirectEnvelope(
     cid: envelope.cid ?? null,
     canonicalUrl: toBskyUrl(envelope.repoDid, envelope.rkey),
   });
+  // A content warning written in our fixed form ("CW: …" then a blank line) is lifted out of
+  // the text, and the facets moved back with it; self-labels are read from the record.
+  const safetyEnabled = contentSafetyTranslationEnabled();
+  const lifted = safetyEnabled
+    ? liftAtContentWarning(envelope.record.text, envelope.record[ACTIVITYPODS_CONTENT_WARNING_FIELD])
+    : null;
+  const postText = lifted ? lifted.text : envelope.record.text;
+  const contentSafety = safetyEnabled
+    ? buildContentSafety({
+        contentWarning: lifted?.contentWarning ?? null,
+        selfLabels: selfLabelsFromAtRecord(envelope.record),
+      })
+    : undefined;
   const facets = await atFacetsToCanonicalFacets(
-    envelope.record.text,
-    envelope.record.facets ?? [],
+    postText,
+    lifted ? shiftAtFacetsBack(envelope.record.facets ?? [], lifted.removedBytes) : envelope.record.facets ?? [],
     async (did) => ctx.resolveActorRef({ did }),
   );
   const inReplyTo = envelope.record.reply?.parent
@@ -162,7 +186,7 @@ async function translateDirectEnvelope(
   );
 
   // Markdown rendering (no MFM) — only when text contains Markdown syntax.
-  const rawText = envelope.record.text;
+  const rawText = postText;
   const renderedHtml = looksLikeMarkdown(rawText)
     ? renderMarkdownToHtml(rawText)
     : null;
@@ -217,7 +241,7 @@ async function translateDirectEnvelope(
       kind: "note" as const,
       title: null,
       summary: null,
-      plaintext: envelope.record.text,
+      plaintext: postText,
       html: renderedHtml,
       language: envelope.record.langs?.[0] ?? null,
       blocks,
@@ -226,6 +250,7 @@ async function translateDirectEnvelope(
       attachments,
       externalUrl: null,
       linkPreview,
+      ...(contentSafety ? { contentSafety } : {}),
     },
   };
 
