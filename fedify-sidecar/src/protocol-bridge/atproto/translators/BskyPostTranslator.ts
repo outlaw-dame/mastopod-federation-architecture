@@ -49,7 +49,9 @@ const recordSchema = z.object({
   [ACTIVITYPODS_CUSTOM_EMOJIS_FIELD]: activityPodsEmbeddedCustomEmojiFieldSchema.optional(),
   // Self-labels (com.atproto.label.defs#selfLabels) and our own copy of a content warning.
   labels: z.unknown().optional(),
-  [ACTIVITYPODS_CONTENT_WARNING_FIELD]: z.string().max(4096).optional(),
+  // Optional and read through boundAtContentWarningField: an oversized or odd value from
+  // another server is cut or ignored there, never a reason to reject the whole post.
+  [ACTIVITYPODS_CONTENT_WARNING_FIELD]: z.unknown().optional(),
 });
 
 const directEnvelopeSchema = z.object({

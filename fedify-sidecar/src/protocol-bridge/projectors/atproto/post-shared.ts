@@ -23,6 +23,7 @@ import type {
 import { canonicalFacetsToAtFacets, type AtFacet } from "../../text/CanonicalTextToAtFacets.js";
 import {
   ACTIVITYPODS_CONTENT_WARNING_FIELD,
+  boundAtContentWarningField,
   atSelfLabelsField,
   chooseAtSelfLabels,
   contentSafetyTranslationEnabled,
@@ -441,7 +442,9 @@ export function applyAtContentSafety(
     record["text"] = result.text;
     if (result.facets.length > 0) record["facets"] = result.facets;
     else delete record["facets"];
-    record[ACTIVITYPODS_CONTENT_WARNING_FIELD] = safety.contentWarning;
+    // Bounded by UTF-16 length and bytes, as the inbound record schema reads it.
+    const fieldWarning = boundAtContentWarningField(safety.contentWarning);
+    if (fieldWarning) record[ACTIVITYPODS_CONTENT_WARNING_FIELD] = fieldWarning;
     if (result.truncated) {
       warnings.push({
         code: "AT_TEXT_TRUNCATED_FOR_CONTENT_WARNING",

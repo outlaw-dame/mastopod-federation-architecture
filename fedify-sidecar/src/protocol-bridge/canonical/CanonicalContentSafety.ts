@@ -44,6 +44,17 @@ export const AT_CONTENT_WARNING_MAX_BYTES = 1000;
 export const AT_POST_MAX_GRAPHEMES = 300;
 export const AT_POST_MAX_BYTES = 3000;
 const CANONICAL_CONTENT_WARNING_MAX = 2048;
+/**
+ * Bounds of our own warning field on an ATProto record, in UTF-16 units (what a zod
+ * `.max()` counts) and UTF-8 bytes. 2048 graphemes can be far longer than either (a
+ * skin-toned family emoji is one grapheme of 19 units), so the stored copy is cut on a
+ * grapheme boundary to fit both. Both stay well above the 1000 bytes of the warning line
+ * in the text, so a cut copy still matches that line and lifts back.
+ */
+export const ACTIVITYPODS_CONTENT_WARNING_FIELD_MAX_LENGTH = 4096;
+export const ACTIVITYPODS_CONTENT_WARNING_FIELD_MAX_BYTES = 8192;
+/** com.atproto.label.defs#selfLabels allows at most 10 values. */
+export const AT_SELF_LABELS_MAX = 10;
 const MAX_SELF_LABELS = 32;
 const SELF_LABEL_VALUE = /^[a-z0-9!][a-z0-9-]{0,127}$/u;
 
@@ -111,6 +122,34 @@ export function selfLabelsFromAtRecord(record: unknown): string[] {
   return normalizeSelfLabels(atContentSafety(record).selfLabels);
 }
 
+/**
+ * Our warning field, bounded for an ATProto record: a string cut on a grapheme boundary to
+ * at most ACTIVITYPODS_CONTENT_WARNING_FIELD_MAX_LENGTH UTF-16 units and _MAX_BYTES UTF-8
+ * bytes, or null for anything that is not a non-empty string. The projector writes this,
+ * and the translator reads others' records through it, so an oversized field from another
+ * server is shortened, never a reason to drop the post.
+ */
+export function boundAtContentWarningField(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const maxLength = ACTIVITYPODS_CONTENT_WARNING_FIELD_MAX_LENGTH;
+  const maxBytes = ACTIVITYPODS_CONTENT_WARNING_FIELD_MAX_BYTES;
+  if (value.length <= maxLength && Buffer.byteLength(value, "utf8") <= maxBytes) {
+    return value.trim().length > 0 ? value : null;
+  }
+  // Only the head can be kept; a little past the limit is enough to find the last whole grapheme.
+  const head = value.slice(0, maxLength + 64);
+  let out = "";
+  let bytes = 0;
+  for (const part of graphemes(head)) {
+    const size = Buffer.byteLength(part, "utf8");
+    if (out.length + part.length > maxLength || bytes + size > maxBytes) break;
+    out += part;
+    bytes += size;
+  }
+  out = out.trimEnd();
+  return out.trim().length > 0 ? out : null;
+}
+
 export interface LiftedAtContentWarning {
   contentWarning: string;
   /** The post text without the warning line. */
@@ -133,10 +172,11 @@ export function liftAtContentWarning(text: string, recordWarning?: unknown): Lif
   const warning = line.trim();
   if (!warning || line.includes("\n") || warning.length > 1000) return null;
   let contentWarning = warning;
-  if (typeof recordWarning === "string" && recordWarning.trim().length > 0) {
-    if (formatAtWarningLine(recordWarning) !== warning) return null;
+  const fieldWarning = boundAtContentWarningField(recordWarning);
+  if (fieldWarning) {
+    if (formatAtWarningLine(fieldWarning) !== warning) return null;
     // The text holds at most 100 graphemes of the warning; the field holds it whole.
-    contentWarning = normalizeContentWarning(recordWarning) ?? warning;
+    contentWarning = normalizeContentWarning(fieldWarning) ?? warning;
   }
   const body = text.slice(end + 2);
   if (body.trim().length === 0) return null;
@@ -180,16 +220,28 @@ export function atContentWarningPrefix(warning: string | null | undefined): stri
  */
 export function chooseAtSelfLabels(safety: CanonicalContentSafety | null | undefined, hasMedia: boolean): string[] {
   if (!safety) return [];
-  if (safety.selfLabels.length > 0) return [...safety.selfLabels];
+  if (safety.selfLabels.length > 0) return capAtSelfLabels(safety.selfLabels);
   if (safety.sensitive && hasMedia) return ["graphic-media"];
   return [];
 }
 
+/**
+ * At most AT_SELF_LABELS_MAX values, as the selfLabels lexicon allows (a record with more
+ * is invalid). The values Bluesky honours go first, so a cut never drops them for a custom one.
+ */
+export function capAtSelfLabels(values: readonly string[]): string[] {
+  const unique = [...new Set(values)];
+  const honoured = unique.filter((value) => SENSITIVE_SELF_LABELS.has(value));
+  const others = unique.filter((value) => !SENSITIVE_SELF_LABELS.has(value));
+  return [...honoured, ...others].slice(0, AT_SELF_LABELS_MAX);
+}
+
 export function atSelfLabelsField(values: readonly string[]): Record<string, unknown> | null {
-  if (values.length === 0) return null;
+  const capped = capAtSelfLabels(values);
+  if (capped.length === 0) return null;
   return {
     $type: "com.atproto.label.defs#selfLabels",
-    values: values.map((val) => ({ val })),
+    values: capped.map((val) => ({ val })),
   };
 }
 

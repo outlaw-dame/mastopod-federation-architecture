@@ -11,8 +11,13 @@ import { CanonicalToActivityPubProjector } from "../projectors/CanonicalToActivi
 import { CanonicalToAtprotoProjector } from "../projectors/CanonicalToAtprotoProjector.js";
 import {
   ACTIVITYPODS_CONTENT_WARNING_FIELD,
+  ACTIVITYPODS_CONTENT_WARNING_FIELD_MAX_BYTES,
+  ACTIVITYPODS_CONTENT_WARNING_FIELD_MAX_LENGTH,
   AT_CONTENT_WARNING_MAX_BYTES,
+  AT_SELF_LABELS_MAX,
   apSummaryFromSafety,
+  atSelfLabelsField,
+  boundAtContentWarningField,
   chooseAtSelfLabels,
   liftAtContentWarning,
   prependAtContentWarning,
@@ -323,5 +328,66 @@ describe("canonical -> ActivityPub content safety", () => {
     expect(object["sensitive"]).toBeUndefined();
     expect(object["summary"]).toBeUndefined();
     expect(JSON.stringify(activity["@context"])).not.toContain("as:sensitive");
+  });
+});
+
+describe("ATProto record bounds for content-safety fields", () => {
+  // A skin-toned family emoji: one grapheme, 19 UTF-16 units, 35 UTF-8 bytes.
+  const family = "\u{1F468}\u{1F3FD}\u200D\u{1F469}\u{1F3FD}\u200D\u{1F467}\u{1F3FD}\u200D\u{1F466}\u{1F3FD}";
+  const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+  it("caps our warning field by UTF-16 length and bytes on a grapheme boundary", () => {
+    const bounded = boundAtContentWarningField(family.repeat(300))!;
+    expect(bounded.length).toBeLessThanOrEqual(ACTIVITYPODS_CONTENT_WARNING_FIELD_MAX_LENGTH);
+    expect(Buffer.byteLength(bounded, "utf8")).toBeLessThanOrEqual(ACTIVITYPODS_CONTENT_WARNING_FIELD_MAX_BYTES);
+    expect(Array.from(segmenter.segment(bounded)).every((part) => part.segment === family)).toBe(true);
+    const bytesBound = boundAtContentWarningField("€".repeat(4000))!; // 3 bytes, 1 unit each
+    expect(Buffer.byteLength(bytesBound, "utf8")).toBeLessThanOrEqual(ACTIVITYPODS_CONTENT_WARNING_FIELD_MAX_BYTES);
+    expect(boundAtContentWarningField("short")).toBe("short");
+    expect(boundAtContentWarningField("   ")).toBeNull();
+    expect(boundAtContentWarningField(42)).toBeNull();
+  });
+
+  it("emits a long multi-codepoint warning that our own translator reads back", async () => {
+    const warning = family.repeat(300); // 300 graphemes, 5700 UTF-16 units
+    const intent = await translateAp(apCreate({ sensitive: true, summary: warning }));
+    expect(intent.content.contentSafety?.contentWarning).toBe(warning);
+    const { post } = await projectAt(intent);
+    const field = post[ACTIVITYPODS_CONTENT_WARNING_FIELD] as string;
+    expect(field.length).toBeLessThanOrEqual(ACTIVITYPODS_CONTENT_WARNING_FIELD_MAX_LENGTH);
+    expect(Buffer.byteLength(field, "utf8")).toBeLessThanOrEqual(ACTIVITYPODS_CONTENT_WARNING_FIELD_MAX_BYTES);
+    expect(warning.startsWith(field)).toBe(true);
+    const back = await translateAt(atCommit(post));
+    expect(back.content.plaintext).toBe("Spoilers for the finale");
+    expect(back.content.contentSafety?.contentWarning).toBe(field);
+  });
+
+  it("reads a post whose warning field from another server is oversized or not a string", async () => {
+    // The text line is the field's first 100 graphemes, as our projector writes it.
+    const huge = await translateAt(atCommit({
+      text: `CW: big ${"x".repeat(96)}\n\nbody`,
+      [ACTIVITYPODS_CONTENT_WARNING_FIELD]: `big ${"x".repeat(20000)}`,
+    }));
+    expect(huge.content.plaintext).toBe("body");
+    expect(huge.content.contentSafety?.contentWarning?.startsWith("big xxx")).toBe(true);
+    const odd = await translateAt(atCommit({ text: "CW: odd\n\nbody", [ACTIVITYPODS_CONTENT_WARNING_FIELD]: { not: "a string" } }));
+    expect(odd.content.plaintext).toBe("body");
+    expect(odd.content.contentSafety?.contentWarning).toBe("odd");
+  });
+
+  it("writes at most 10 self-labels, the ones Bluesky honours first", async () => {
+    const custom = Array.from({ length: 12 }, (_, i) => `custom-${i}`);
+    const field = atSelfLabelsField([...custom, "nudity"]) as { values: Array<{ val: string }> };
+    expect(field.values).toHaveLength(AT_SELF_LABELS_MAX);
+    expect(field.values[0]).toEqual({ val: "nudity" });
+    expect(chooseAtSelfLabels({ sensitive: true, contentWarning: null, selfLabels: [...custom, "porn"] }, true))
+      .toHaveLength(AT_SELF_LABELS_MAX);
+    // A record from elsewhere with more than 10 is still read, not rejected.
+    const many = await translateAt(atCommit({
+      text: "labelled",
+      labels: { $type: "com.atproto.label.defs#selfLabels", values: [...custom, "nudity"].map((val) => ({ val })) },
+    }));
+    expect(many.content.contentSafety?.selfLabels).toContain("nudity");
+    expect(many.content.contentSafety?.sensitive).toBe(true);
   });
 });

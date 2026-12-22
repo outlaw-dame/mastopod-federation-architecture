@@ -16,7 +16,7 @@ import { ProtocolBridgeAdapterError } from "./ProtocolBridgeAdapterError.js";
 import { isAtMediaDoesNotFitError } from "../../at-adapter/blob/AtBlobUploadService.js";
 import type { AtRecordReader } from "../../at-adapter/repo/AtRecordReader.js";
 import { ACTIVITYPODS_CUSTOM_EMOJIS_FIELD } from "../../at-adapter/lexicon/ActivityPodsEmojiLexicon.js";
-import { ACTIVITYPODS_CONTENT_WARNING_FIELD } from "../canonical/CanonicalContentSafety.js";
+import { ACTIVITYPODS_CONTENT_WARNING_FIELD, AT_SELF_LABELS_MAX } from "../canonical/CanonicalContentSafety.js";
 
 export interface LinkPreviewThumbResolver {
   resolveThumbBlob(
@@ -693,7 +693,7 @@ function quotedUri(embed: Record<string, unknown> | null): string | null {
 
 /**
  * Self-labels after an edit: ATProto lets an edit add self-labels but not remove them, so the
- * stored labels are kept and any new ones are added.
+ * stored labels are kept and any new ones are added, up to the lexicon's 10.
  */
 function mergeSelfLabels(stored: unknown, next: unknown): Record<string, unknown> | null {
   const storedLabels = toPlainObject(stored);
@@ -708,7 +708,8 @@ function mergeSelfLabels(stored: unknown, next: unknown): Record<string, unknown
     for (const entry of list) {
       const label = toPlainObject(entry);
       const val = asOptionalString(label?.["val"]);
-      if (label && val && !seen.has(val)) {
+      // The selfLabels lexicon allows 10 values; stored ones come first and are kept.
+      if (label && val && !seen.has(val) && values.length < AT_SELF_LABELS_MAX) {
         seen.add(val);
         values.push(label);
       }

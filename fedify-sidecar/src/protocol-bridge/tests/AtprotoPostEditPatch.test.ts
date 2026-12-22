@@ -150,6 +150,35 @@ describe("ATProto post edit patch", () => {
     expect(record.labels.values).toEqual([{ val: "nudity" }, { val: "graphic-media" }]);
   });
 
+  it("keeps the merged self-labels within the lexicon's 10, stored ones first", async () => {
+    const stored = {
+      ...STORED,
+      labels: {
+        $type: "com.atproto.label.defs#selfLabels",
+        values: Array.from({ length: 8 }, (_, i) => ({ val: `stored-${i}` })),
+      },
+    };
+    const { port, writeGateway } = setup(stored);
+    await port.apply([
+      editCommand(
+        {
+          $type: "app.bsky.feed.post",
+          text: "Original text",
+          createdAt: STORED.createdAt,
+          labels: {
+            $type: "com.atproto.label.defs#selfLabels",
+            values: Array.from({ length: 5 }, (_, i) => ({ val: `new-${i}` })),
+          },
+        },
+        TWO_IMAGE_HINTS,
+      ),
+    ]);
+    const values = writeGateway.putRecord.mock.calls[0]![0].record.labels.values;
+    expect(values).toHaveLength(10);
+    expect(values.slice(0, 8)).toEqual(stored.labels.values);
+    expect(values.slice(8)).toEqual([{ val: "new-0" }, { val: "new-1" }]);
+  });
+
   it("keeps a stored link card, thumbnail included, when the edit keeps the same link", async () => {
     const stored = {
       $type: "app.bsky.feed.post",
