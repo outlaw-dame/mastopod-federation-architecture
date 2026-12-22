@@ -65,16 +65,15 @@ try {
   durations.sort((a, b) => a - b);
   const percentile = (q: number) => durations[Math.ceil(durations.length * q) - 1];
   const burst = await Promise.all(Array.from({ length: 4 }, () => reviewPublicImage(png, 'public')));
-  assert.equal(burst.filter(result => result.length === 2).length, 1);
-  assert.equal(burst.filter(result => result[0]?.labels.includes('review-unavailable') &&
-    (result[0].raw as { reason?: string }).reason === 'busy').length, 3);
+  // Concurrent reviews wait their turn (one model run at a time) and all complete.
+  assert.equal(burst.filter(result => result.length === 2 && !result[0].labels.includes('review-unavailable')).length, 4);
   const recovered = await reviewPublicImage(png, 'public');
   assert.equal(recovered.length, 2);
   console.log('VISUAL_WARM_LOAD_PROOF=' + JSON.stringify({
     samples: durations.length, p50Ms: percentile(.5), p95Ms: percentile(.95), maxMs: durations.at(-1),
     elapsedMs: elapsed, imagesPerSecond: durations.length * 1000 / elapsed,
     cpuMicros: cpu.user + cpu.system, rssStart, rssPeak, rssEnd: process.memoryUsage().rss,
-    burstAdmitted: 1, burstBusy: 3, recovered: true, scope: 'single synthetic RGB image, warmed model, one process'
+    burstQueued: 4, burstCompleted: 4, recovered: true, scope: 'single synthetic RGB image, warmed model, one process'
   }));
   const ffmpeg = process.env.FFMPEG_PATH || getFfmpegPath();
   assert.ok(ffmpeg);
