@@ -70,15 +70,16 @@ export function hasNativeZstdSupport(version = process.versions.node): boolean {
 }
 
 /**
- * Keep the package-level default compatible with the declared Node >=20
- * runtime. Zstd is the preferred production codec, but enabling it implicitly
- * based only on one process's runtime is unsafe during a mixed Node 20/22
- * rolling deployment: a Node 22 producer could write Zstd batches that an
- * older KafkaJS consumer cannot decode. Official Node 22 images/deployments
- * opt into Zstd explicitly with REDPANDA_COMPRESSION=zstd.
+ * Zstd is the default wherever this Node.js runtime has it natively
+ * (>=22.15, >=23.8, or a later major), which every image we ship does; gzip
+ * is the fallback elsewhere. Every consumer in this service registers the
+ * Zstd decoder on capable runtimes (see resolveRedpandaCompression), so a
+ * Zstd producer stays readable. A cluster that still runs a consumer on a
+ * runtime without native Zstd pins REDPANDA_COMPRESSION=gzip until that
+ * consumer is upgraded; REDPANDA_COMPRESSION always wins.
  */
-export function defaultRedpandaCompressionName(): RedpandaCompressionName {
-  return "gzip";
+export function defaultRedpandaCompressionName(version = process.versions.node): RedpandaCompressionName {
+  return hasNativeZstdSupport(version) ? "zstd" : "gzip";
 }
 
 export function parseZstdLevel(raw = process.env["REDPANDA_ZSTD_LEVEL"]): number {
