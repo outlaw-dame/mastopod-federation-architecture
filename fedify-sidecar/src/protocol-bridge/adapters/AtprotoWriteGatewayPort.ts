@@ -16,7 +16,11 @@ import { ProtocolBridgeAdapterError } from "./ProtocolBridgeAdapterError.js";
 import { isAtMediaDoesNotFitError } from "../../at-adapter/blob/AtBlobUploadService.js";
 import type { AtRecordReader } from "../../at-adapter/repo/AtRecordReader.js";
 import { ACTIVITYPODS_CUSTOM_EMOJIS_FIELD } from "../../at-adapter/lexicon/ActivityPodsEmojiLexicon.js";
-import { ACTIVITYPODS_CONTENT_WARNING_FIELD, AT_SELF_LABELS_MAX } from "../canonical/CanonicalContentSafety.js";
+import {
+  ACTIVITYPODS_CONTENT_WARNING_FIELD,
+  AT_SELF_LABELS_MAX,
+  BSKY_SELF_LABEL_VALUES,
+} from "../canonical/CanonicalContentSafety.js";
 
 export interface LinkPreviewThumbResolver {
   resolveThumbBlob(
@@ -693,7 +697,12 @@ function quotedUri(embed: Record<string, unknown> | null): string | null {
 
 /**
  * Self-labels after an edit: ATProto lets an edit add self-labels but not remove them, so the
- * stored labels are kept and any new ones are added, up to the lexicon's 10.
+ * stored labels are kept and any new ones are added, up to the lexicon's 10. When they do not
+ * all fit, what is kept comes in this order: the content-safety values Bluesky honours
+ * (porn, sexual, nudity, graphic-media), stored or requested; then the custom values the edit
+ * itself asks for; then the stored custom values, which are the only ones ever dropped. An edit
+ * whose own labels cannot fit beside the safety values is refused, rather than written with
+ * some of what it asked for silently missing.
  */
 function mergeSelfLabels(stored: unknown, next: unknown): Record<string, unknown> | null {
   const storedLabels = toPlainObject(stored);
@@ -701,20 +710,38 @@ function mergeSelfLabels(stored: unknown, next: unknown): Record<string, unknown
   if (!storedLabels && !nextLabels) {
     return null;
   }
-  const values: Array<Record<string, unknown>> = [];
+  const storedEntries = selfLabelEntries(storedLabels);
+  const requestedEntries = selfLabelEntries(nextLabels);
+  const requestedVals = new Set(requestedEntries.map((entry) => entry.val));
+
   const seen = new Set<string>();
-  for (const source of [storedLabels, nextLabels]) {
-    const list = Array.isArray(source?.["values"]) ? source["values"] : [];
-    for (const entry of list) {
-      const label = toPlainObject(entry);
-      const val = asOptionalString(label?.["val"]);
-      // The selfLabels lexicon allows 10 values; stored ones come first and are kept.
-      if (label && val && !seen.has(val) && values.length < AT_SELF_LABELS_MAX) {
-        seen.add(val);
-        values.push(label);
+  const take = (entries: SelfLabelEntry[], keep: (val: string) => boolean): Array<Record<string, unknown>> => {
+    const out: Array<Record<string, unknown>> = [];
+    for (const entry of entries) {
+      if (!seen.has(entry.val) && keep(entry.val)) {
+        seen.add(entry.val);
+        out.push(entry.label);
       }
     }
+    return out;
+  };
+  const isSafety = (val: string) => BSKY_SAFETY_SELF_LABELS.has(val);
+  const safety = take([...storedEntries, ...requestedEntries], isSafety);
+  const requestedCustom = take(requestedEntries, (val) => !isSafety(val));
+  const storedCustom = take(storedEntries, (val) => !isSafety(val) && !requestedVals.has(val));
+
+  const mustKeep = [...safety, ...requestedCustom];
+  if (mustKeep.length > AT_SELF_LABELS_MAX) {
+    throw new ProtocolBridgeAdapterError(
+      "AT_BRIDGE_SELF_LABELS_TOO_MANY",
+      `ATProto post edit asks for ${mustKeep.length} self-labels together with the post's content-safety labels; `
+        + `a post may carry at most ${AT_SELF_LABELS_MAX}. The edit was not written.`,
+      400,
+      false,
+      { safetyLabels: safety.length, requestedCustomLabels: requestedCustom.length, max: AT_SELF_LABELS_MAX },
+    );
   }
+  const values = [...mustKeep, ...storedCustom].slice(0, AT_SELF_LABELS_MAX);
   if (values.length === 0) {
     return storedLabels;
   }
@@ -723,6 +750,26 @@ function mergeSelfLabels(stored: unknown, next: unknown): Record<string, unknown
     ...(storedLabels ?? nextLabels),
     values,
   };
+}
+
+const BSKY_SAFETY_SELF_LABELS = new Set<string>(BSKY_SELF_LABEL_VALUES);
+
+interface SelfLabelEntry {
+  val: string;
+  label: Record<string, unknown>;
+}
+
+function selfLabelEntries(labels: Record<string, unknown> | null): SelfLabelEntry[] {
+  const list = Array.isArray(labels?.["values"]) ? labels["values"] : [];
+  const entries: SelfLabelEntry[] = [];
+  for (const entry of list) {
+    const label = toPlainObject(entry);
+    const val = asOptionalString(label?.["val"]);
+    if (label && val) {
+      entries.push({ val, label });
+    }
+  }
+  return entries;
 }
 
 function asOptionalString(value: unknown): string | undefined {
