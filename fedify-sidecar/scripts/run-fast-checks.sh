@@ -180,6 +180,10 @@ npm exec -- vitest run \
   src/delivery/tests/ConversationBackfillInbound.test.ts \
   src/search/tests/SearchIndexerService.test.ts \
   src/search/tests/BridgedCopies.test.ts \
+  src/search/tests/ApOriginFetchProjection.test.ts \
+  src/search/tests/Phase5_25Acceptance.test.ts \
+  src/admin/moderation/label-projection-worker.test.ts \
+  src/delivery/tests/Stream1LocalObservationAuthority.test.ts \
   src/protocol-bridge/tests/BridgedTargets.test.ts
 
 # Exercise account route CAS, delegated signup, SAI bootstrap and recovery in

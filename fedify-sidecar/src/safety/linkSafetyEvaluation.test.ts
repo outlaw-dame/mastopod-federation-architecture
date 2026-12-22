@@ -8,7 +8,9 @@ import { describe, expect, it } from "vitest";
 import { localPhishingUrlHash } from "./linkSafety.js";
 
 const run = (snapshot: string, manifest: string, candidate?: string) => promisify(execFile)(process.execPath,
-  ["--import","tsx","scripts/evaluateLocalPhishingCoverage.ts",snapshot,manifest,...(candidate?[candidate]:[])], {timeout:10_000});
+  // tsx still uses module.register(), which Node 26 deprecates. Silence only
+  // that notice, so the empty-stderr check still catches everything else.
+  ["--disable-warning=DEP0205","--import","tsx","scripts/evaluateLocalPhishingCoverage.ts",snapshot,manifest,...(candidate?[candidate]:[])], {timeout:10_000});
 const urls = [0,1,2,3].map(i => "https://control.fixture.invalid/" + i);
 const corpus = {publicCorpus:true, independentlyAnnotated:true,
   samples:urls.map((url,i) => ({url,phishing:i<2}))};
