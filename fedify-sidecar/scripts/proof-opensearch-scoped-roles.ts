@@ -68,6 +68,14 @@ try {
   await content.deleteByAuthor({canonicalId:'withdrawn-author'});
   assert.equal((await q()).body.hits.hits.length,2);
   assert.equal(await content.get('withdrawn'),null);
+  // Turning account search off narrows hashtagged posts in place: the writer role must be allowed to.
+  await content.upsert('narrowed',{...doc('narrowed','narrowed-author'),tags:['cats']});
+  await content.upsert('untagged',doc('untagged','narrowed-author'));
+  await content.deleteByAuthor({canonicalId:'narrowed-author'},{keepSearchableByPost:true,keepHashtagged:true});
+  assert.equal((await content.get('narrowed'))?.hashtagOnly,true);
+  assert.equal(await content.get('untagged'),null);
+  await content.deleteByAuthor({canonicalId:'narrowed-author'});
+  assert.equal(await content.get('narrowed'),null);
   // The only mutations here are to this synthetic, locally isolated cluster.
   await denied(()=>reader.index({index,id:'reader-cannot-write',body:doc('reader-cannot-write','fixture')}));
   await denied(()=>reader.indices.create({index:'papel-unrelated-fixture'}));

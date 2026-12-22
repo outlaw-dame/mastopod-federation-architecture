@@ -1,6 +1,7 @@
 import { Client as OpenSearchNativeClient } from '@opensearch-project/opensearch';
 import { randomBytes } from 'node:crypto';
 import { DefaultPublicSearchService } from '../src/search/queries/PublicSearchService.js';
+import { DefaultFeedCandidateService } from '../src/search/queries/FeedCandidateService.js';
 import { HybridQueryBuilder } from '../src/search/queries/HybridQueryBuilder.js';
 import {
   OpenSearchBootstrapService,
@@ -56,6 +57,7 @@ try {
   await exerciseRepositoryWriterAndClients();
   await exerciseLexicalSearchBoundary();
   await exerciseLifecycleDeletionReceipt();
+  await exerciseHashtagOnlyPosts();
   await assertLegacyPipelineMigration();
 
   console.log(JSON.stringify({
@@ -289,6 +291,52 @@ async function exerciseLifecycleDeletionReceipt(): Promise<void> {
     });
     const found = visible.body.hits.hits.map((hit: any) => String(hit._id));
     assert(found.length === 1 && found[0] === ids[2], 'lifecycle purge did not remove only its qualified scope');
+  } finally {
+    for (const id of ids) await contentStore.delete(id);
+    await native.indices.refresh({ index: 'public-content-v1' });
+  }
+}
+
+/** An author who turns account search off: hashtagged posts stay, for hashtag lookups only. */
+async function exerciseHashtagOnlyPosts(): Promise<void> {
+  const now = new Date().toISOString();
+  const tag = 'papelhashtagsentinel';
+  const author = { canonicalId: 'os3-hashtag-owner' };
+  const ids = ['os3-hashtag-tagged', 'os3-hashtag-untagged', 'os3-hashtag-own-choice', 'os3-hashtag-other'];
+  const lexical = async () => {
+    const response = await native.search({
+      index: 'public-content-v1',
+      body: { ...new HybridQueryBuilder().buildLexicalQuery(tag, []), size: 10, _source: false },
+    });
+    return response.body.hits.hits.map((hit: any) => String(hit._id)).sort();
+  };
+  try {
+    for (const id of ids) {
+      await contentStore.upsert(id, {
+        stableDocId: id, text: tag, createdAt: now, indexedAt: now, isDeleted: false,
+        author: id === ids[3] ? { canonicalId: 'os3-hashtag-other-owner' } : author,
+        ...(id === ids[1] ? {} : { tags: [tag] }),
+        ...(id === ids[2] ? { searchableByPost: true } : {}),
+      });
+    }
+    const options = { keepSearchableByPost: true, keepHashtagged: true };
+    await contentStore.deleteByAuthor(author, options);
+    await contentStore.deleteByAuthor(author, options); // a retry changes nothing
+    assert((await contentStore.get(ids[0]!))?.hashtagOnly === true, 'hashtagged post was not narrowed');
+    assert((await contentStore.get(ids[1]!)) === null, 'post without hashtags survived the opt-out');
+    assert((await contentStore.get(ids[2]!))?.hashtagOnly !== true, 'post marked searchable was narrowed');
+    assert(JSON.stringify(await lexical()) === JSON.stringify([ids[2], ids[3]].sort()),
+      'keyword search returned a hashtag-only post or missed a searchable one');
+
+    const feed = new DefaultFeedCandidateService(native);
+    const byTag = await feed.getCandidates({ viewerCanonicalId: 'smoke', feedType: 'topic', interests: [tag], limit: 50 });
+    const found = byTag.candidates.map(item => item.stableDocId);
+    assert([ids[0], ids[2], ids[3]].every(id => found.includes(id!)), 'hashtag lookup missed a hashtagged post');
+    const withoutTag = await feed.getCandidates({ viewerCanonicalId: 'smoke', feedType: 'home', followedIds: [author.canonicalId], limit: 50 });
+    assert(withoutTag.candidates.every(item => item.stableDocId !== ids[0]), 'hashtag-only post reached another feed');
+
+    await contentStore.deleteByAuthor(author); // an opt-out tag keeps nothing
+    assert((await contentStore.get(ids[0]!)) === null, 'full opt-out left a hashtag-only post');
   } finally {
     for (const id of ids) await contentStore.delete(id);
     await native.indices.refresh({ index: 'public-content-v1' });
