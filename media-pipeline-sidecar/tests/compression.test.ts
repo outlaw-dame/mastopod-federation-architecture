@@ -258,11 +258,13 @@ test('asset records are stored deflated, read back exactly, and JSON records fro
   assert.equal((await loadAsset(legacy.assetId))?.alt, 'rewritten');
 });
 
-test('media events are gzip by default, and zstd only where Node can do it', async () => {
+test('media events are zstd by default where Node can do it, gzip otherwise', async () => {
   const { resolveMediaEventCompression } = await import('../src/events/redpandaProducer.ts');
   const kafkaJs = (await import('kafkajs')).default;
   assert.deepEqual(resolveMediaEventCompression('gzip'), { name: 'gzip', type: kafkaJs.CompressionTypes.GZIP });
   assert.deepEqual(resolveMediaEventCompression('none'), { name: 'none' });
+  const { config } = await import('../src/config/config.ts');
+  assert.equal(config.redpanda.compression, process.env.REDPANDA_COMPRESSION ? config.redpanda.compression : 'zstd');
   const zstd = resolveMediaEventCompression('zstd');
   const zlib = await import('node:zlib') as unknown as { zstdCompressSync?: unknown };
   if (typeof zlib.zstdCompressSync === 'function') {

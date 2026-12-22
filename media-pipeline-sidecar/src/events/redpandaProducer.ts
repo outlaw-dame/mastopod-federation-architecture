@@ -18,12 +18,10 @@ type ZstdZlib = typeof zlib & {
 };
 
 /**
- * KafkaJS compression for media events. gzip (default) is built into every
- * KafkaJS consumer, the fedify-sidecar's included, so nothing has to change
- * on the reading side: a media.asset.created.v1 event came out ~71% smaller.
- * zstd needs Node's built-in zstd here and a zstd codec on every consumer
- * (the fedify-sidecar registers one when REDPANDA_COMPRESSION=zstd); without
- * Node zstd it falls back to gzip.
+ * KafkaJS compression for media events: zstd by default, which needs Node's
+ * built-in zstd here; without it the producer falls back to gzip, which every
+ * KafkaJS consumer reads. The fedify-sidecar consumer registers a zstd
+ * decoder on any Node.js with native Zstd, whatever its own write codec.
  */
 export function resolveMediaEventCompression(
   name: RedpandaCompression = config.redpanda.compression

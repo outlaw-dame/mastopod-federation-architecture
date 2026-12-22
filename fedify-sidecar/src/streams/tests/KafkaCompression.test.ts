@@ -44,18 +44,27 @@ describe("Redpanda Kafka compression", () => {
     expect(hasNativeZstdSupport("24.0.0")).toBe(true);
   });
 
-  it("keeps gzip as the package-level rolling-upgrade-safe default", () => {
+  it("defaults to Zstd where Node.js has it natively, and gzip elsewhere", () => {
     delete process.env["REDPANDA_COMPRESSION"];
-    expect(defaultRedpandaCompressionName()).toBe("gzip");
-    expect(resolveRedpandaCompression()).toMatchObject({
-      name: "gzip",
-      type: CompressionTypes.GZIP,
-    });
+    expect(defaultRedpandaCompressionName("22.24.0")).toBe("zstd");
+    expect(defaultRedpandaCompressionName("24.0.0")).toBe("zstd");
+    expect(defaultRedpandaCompressionName("22.14.0")).toBe("gzip");
+    expect(defaultRedpandaCompressionName("20.19.0")).toBe("gzip");
+    const expected = hasNativeZstdSupport()
+      ? { name: "zstd", type: CompressionTypes.ZSTD }
+      : { name: "gzip", type: CompressionTypes.GZIP };
+    expect(resolveRedpandaCompression()).toMatchObject(expected);
+    expect(resolveConfiguredRedpandaCompression("zstd")).toMatchObject(expected);
+    expect(ensureRedpandaCompressionCodec("zstd")).toBe(expected.type);
+  });
+
+  it("keeps an explicit gzip setting authoritative", () => {
+    process.env["REDPANDA_COMPRESSION"] = "gzip";
     expect(resolveConfiguredRedpandaCompression("zstd")).toMatchObject({
       name: "gzip",
       type: CompressionTypes.GZIP,
     });
-    expect(ensureRedpandaCompressionCodec("zstd")).toBe(CompressionTypes.GZIP);
+    delete process.env["REDPANDA_COMPRESSION"];
   });
 
   it("keeps explicit Zstd authoritative on capable runtimes and fails closed otherwise", () => {

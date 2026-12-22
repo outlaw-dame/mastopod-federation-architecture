@@ -26,7 +26,9 @@ export type RedpandaCompression = 'gzip' | 'zstd' | 'none';
 
 function parseRedpandaCompression(value: string | undefined): RedpandaCompression {
   const normalized = (value || '').trim().toLowerCase();
-  return normalized === 'none' || normalized === 'zstd' ? normalized : 'gzip';
+  // Zstd by default: resolveMediaEventCompression falls back to gzip on a
+  // Node.js without native Zstd. REDPANDA_COMPRESSION=gzip or none pins it.
+  return normalized === 'none' || normalized === 'gzip' ? normalized : 'zstd';
 }
 
 function parseNonEmptyString(value: string | undefined, fallback: string): string {
@@ -343,8 +345,8 @@ function loadConfigFromEnv() {
     redpanda: {
       brokers: (process.env.REDPANDA_BROKERS || '').split(',').filter(Boolean),
       enabled: process.env.ENABLE_EVENT_PUBLISH === 'true',
-      // Batch compression for media events (gzip: every KafkaJS consumer
-      // reads it without a codec plugin; ~71% smaller per event).
+      // Batch compression for media events: zstd by default (the
+      // fedify-sidecar consumer decodes it on Node.js with native Zstd).
       compression: parseRedpandaCompression(process.env.REDPANDA_COMPRESSION)
     }
   };
