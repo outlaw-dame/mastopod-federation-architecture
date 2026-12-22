@@ -203,6 +203,24 @@ describe('indexing bridged copies', () => {
     expect(doc.isDeleted).toBe(true);
   });
 
+  it('keeps a deleted original\'s copy ids, so a later copy delete leaves its tombstone', async () => {
+    const writer = build();
+    await at.onAtCommitEvent(erinOriginal('native text'), 'remote');
+    await ap.onApFirehoseEvent(erinCopy());
+    await writer.onDelete({ stableDocId: `at:${ERIN_POST}`, reason: 'at_delete', deleteMode: 'soft', deletedAt: 'x' });
+    let [doc] = store.getAll();
+    expect(doc).toMatchObject({ isDeleted: true, text: '', bridge: { copies: [{ protocol: 'ap', uri: ERIN_COPY }] } });
+
+    await writer.onDelete({ stableDocId: `ap:${ERIN_COPY}`, reason: 'search_consent_revoked', deleteMode: 'hard', deletedAt: 'y' });
+    [doc] = store.getAll();
+    expect(doc).toMatchObject({ stableDocId: `at:${ERIN_POST}`, isDeleted: true });
+
+    // A late replay of the original stays deleted.
+    await at.onAtCommitEvent(erinOriginal('native text'), 'remote');
+    [doc] = store.getAll();
+    expect(doc).toMatchObject({ isDeleted: true, text: '' });
+  });
+
   it('a repeated delete of a copy leaves the original alone', async () => {
     for (const deleteMode of ['soft', 'hard'] as const) {
       const writer = build();

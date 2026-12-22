@@ -101,6 +101,27 @@ describe('OpenSearchBootstrapService', () => {
     expect(stub.indices.putSettings).not.toHaveBeenCalled();
   });
 
+  it('creates fresh indices with Zstd level 1 when no codec is chosen, and LZ4 only when asked', async () => {
+    const zstdStub = buildHealthyClusterStub([]);
+    const byDefault = new OpenSearchBootstrapService({ ...FAST_CONFIG });
+    (byDefault as any).client = zstdStub;
+    await byDefault.bootstrap();
+    expect(zstdStub.indices.create).toHaveBeenCalledTimes(2);
+    for (const call of zstdStub.indices.create.mock.calls) {
+      expect(call[0].body).toMatchObject({ settings: { index: { codec: 'zstd', 'codec.compression_level': 1 } } });
+    }
+
+    const lz4Calls: StubCallRecord[] = [];
+    const lz4Stub = buildHealthyClusterStub(lz4Calls);
+    const lz4 = new OpenSearchBootstrapService({ ...FAST_CONFIG, freshIndexCodec: 'default' });
+    (lz4 as any).client = lz4Stub;
+    await lz4.bootstrap();
+    expect(lz4Stub.indices.create).toHaveBeenCalledTimes(2);
+    for (const call of lz4Calls.filter(call => call.method === 'indices.create')) {
+      expect((call.args[1] as any).settings?.index?.codec).toBeUndefined();
+    }
+  });
+
   it('does not change existing index codecs even when fresh Zstd is selected', async () => {
     const stub = buildAlreadyExistsStub([]);
     const service = new OpenSearchBootstrapService({ ...FAST_CONFIG, freshIndexCodec: 'zstd' });

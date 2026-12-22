@@ -53,6 +53,8 @@ export interface PublicContentStore {
   upsertMany?(entries: Array<{ id: string; doc: Partial<PublicContentDocument> }>): Promise<BulkUpsertResult[]>;
   updateScripted(id: string, script: string, params: Record<string, any>): Promise<void>;
   delete(id: string): Promise<void>;
+  /** Write the whole document in place of what is stored, dropping fields it leaves out. */
+  replace?(id: string, doc: PublicContentDocument): Promise<void>;
   deleteByAuthor(author: {
     canonicalId?: string;
     apUri?: string;
@@ -371,7 +373,7 @@ export class PublicContentIndexWriter {
         if (this.bridged.copyStore && originalRef) await this.bridged.copyStore.removeCopy(originalRef, copyUri);
         if (holder.bridge?.standIn && remaining.length === 0) {
           if (event.deleteMode === 'hard') await this.osClient.delete(resolvedId);
-          else await this.osClient.upsert(resolvedId, { isDeleted: true, indexedAt: new Date().toISOString() });
+          else await this.writeTombstone(resolvedId, holder);
         } else {
           const bridge = { ...holder.bridge, copies: remaining, originEngagement: originCountsOf(holder) };
           await this.osClient.upsert(resolvedId, {
@@ -394,13 +396,20 @@ export class PublicContentIndexWriter {
       await this.osClient.delete(resolvedId);
     } else {
       const existingDoc = await this.osClient.get(resolvedId);
-      if (existingDoc) {
-        await this.osClient.upsert(resolvedId, {
-          isDeleted: true,
-          indexedAt: new Date().toISOString(),
-        });
-      }
+      if (existingDoc) await this.writeTombstone(resolvedId, existingDoc);
     }
+  }
+
+  /**
+   * A deleted post keeps only what stops a late or replayed copy of it from
+   * coming back (its ids, author and bridged copies' ids), not its text, tags
+   * or media, so a
+   * deletion frees its storage and its words are no longer held.
+   */
+  private async writeTombstone(id: string, doc: PublicContentDocument): Promise<void> {
+    const tombstone = tombstoneOf(doc, new Date().toISOString());
+    if (this.osClient.replace) await this.osClient.replace(id, tombstone);
+    else await this.osClient.upsert(id, { isDeleted: true, indexedAt: tombstone.indexedAt });
   }
 
   async onDeleteByPublication(event: { publicationUri: string }): Promise<void> {
@@ -832,4 +841,42 @@ function replacingStandIn(
     handle: event.author.handle ?? null,
   };
   return doc;
+}
+
+/** The parts of a deleted document a tombstone keeps. */
+export function tombstoneOf(doc: PublicContentDocument, indexedAt: string): PublicContentDocument {
+  const author: PublicContentDocument['author'] = {};
+  if (doc.author?.canonicalId) author.canonicalId = doc.author.canonicalId;
+  if (doc.author?.apUri) author.apUri = doc.author.apUri;
+  if (doc.author?.did) author.did = doc.author.did;
+  return {
+    stableDocId: doc.stableDocId,
+    ...(doc.canonicalContentId ? { canonicalContentId: doc.canonicalContentId } : {}),
+    protocolPresence: doc.protocolPresence ?? [],
+    sourceKind: doc.sourceKind,
+    ...(doc.ap ? { ap: doc.ap } : {}),
+    ...(doc.at ? { at: doc.at } : {}),
+    ...(doc.publicationUri ? { publicationUri: doc.publicationUri } : {}),
+    // Bridged copies still route their own deletes here through their aliases.
+    ...(doc.bridge?.copies?.length || doc.bridge?.standIn
+      ? {
+          bridge: {
+            ...(doc.bridge.copies?.length
+              ? { copies: doc.bridge.copies.map((copy) => ({ protocol: copy.protocol, uri: copy.uri })) }
+              : {}),
+            ...(doc.bridge.standIn ? { standIn: true } : {}),
+          },
+        }
+      : {}),
+    author,
+    // An author's later account-search opt-out spares these, as before the delete.
+    ...(doc.searchableByPost === true ? { searchableByPost: true } : {}),
+    ...(doc.hashtagOnly === true ? { hashtagOnly: true } : {}),
+    text: '',
+    createdAt: doc.createdAt,
+    hasMedia: false,
+    mediaCount: 0,
+    isDeleted: true,
+    indexedAt,
+  };
 }
