@@ -402,7 +402,8 @@ export class PublicContentIndexWriter {
 
   /**
    * A deleted post keeps only what stops a late or replayed copy of it from
-   * coming back (its ids and author), not its text, tags or media, so a
+   * coming back (its ids, author and bridged copies' ids), not its text, tags
+   * or media, so a
    * deletion frees its storage and its words are no longer held.
    */
   private async writeTombstone(id: string, doc: PublicContentDocument): Promise<void> {
@@ -856,6 +857,17 @@ export function tombstoneOf(doc: PublicContentDocument, indexedAt: string): Publ
     ...(doc.ap ? { ap: doc.ap } : {}),
     ...(doc.at ? { at: doc.at } : {}),
     ...(doc.publicationUri ? { publicationUri: doc.publicationUri } : {}),
+    // Bridged copies still route their own deletes here through their aliases.
+    ...(doc.bridge?.copies?.length || doc.bridge?.standIn
+      ? {
+          bridge: {
+            ...(doc.bridge.copies?.length
+              ? { copies: doc.bridge.copies.map((copy) => ({ protocol: copy.protocol, uri: copy.uri })) }
+              : {}),
+            ...(doc.bridge.standIn ? { standIn: true } : {}),
+          },
+        }
+      : {}),
     author,
     text: '',
     createdAt: doc.createdAt,
