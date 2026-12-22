@@ -43,6 +43,8 @@ export interface AtIngressTextRequestOptions {
 export interface AtIngressBytesRequestOptions {
   accept?: string;
   maxBytes?: number;
+  /** Limit for all attempts, pauses and the body together. */
+  totalTimeoutMs?: number;
 }
 
 export class AtIngressHttpError extends Error {
@@ -137,11 +139,12 @@ export class AtIngressHttpClient {
     url: string,
     options: AtIngressBytesRequestOptions = {},
   ): Promise<Uint8Array> {
-    const response = await this.request(url, options.accept ?? "application/octet-stream");
+    const deadline = deadlineAfter(options.totalTimeoutMs);
+    const response = await this.request(url, options.accept ?? "application/octet-stream", deadline);
     return readResponseBytes(response, options.maxBytes ?? 32 * 1024 * 1024, {
       url,
       idleMs: this.timeoutMs,
-      totalMs: BYTES_BODY_TIMEOUT_MS,
+      totalMs: Math.min(BYTES_BODY_TIMEOUT_MS, remainingMs(deadline)),
     });
   }
 

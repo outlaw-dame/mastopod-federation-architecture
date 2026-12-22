@@ -46,6 +46,8 @@ export interface AtIngressRuntimeOptions {
   config: AtIngressRuntimeConfig;
   firehoseConsumer: AtFirehoseConsumer;
   verifier: AtIngressVerifier;
+  /** Background repo re-syncs; they start and stop with intake. */
+  resyncWorker?: { start(): void; stop(): Promise<void> };
   logger?: AtIngressRuntimeLogger;
   consumerFactory?: (groupId: string) => AtIngressRuntimeConsumerLike;
   /** First pause before retrying a frame the verifier could not handle. */
@@ -154,6 +156,7 @@ export class AtIngressRuntime {
 
     this.consumer = consumer;
     this.started = true;
+    this.options.resyncWorker?.start();
     this.logger.info("AT ingress runtime started", {
       rawTopic: this.options.config.rawTopic,
       sources: this.options.config.sources.map((source) => source.id),
@@ -195,6 +198,10 @@ export class AtIngressRuntime {
     this.stopping = true;
     for (const timer of this.sourceRetryTimers) clearTimeout(timer);
     this.sourceRetryTimers.clear();
+    // Begins now: it takes no more repos while the rest shuts down.
+    const resyncStop = this.options.resyncWorker?.stop().catch((error: unknown) => {
+      this.logger.warn("AT re-sync worker did not stop cleanly", { error: asErrorMessage(error) });
+    });
     // Stop every source at once. Each source terminates its socket as soon as
     // its stop() is called, so a slow checkpoint flush or lease release on one
     // source (for example during a Redis outage) cannot keep another source
@@ -221,6 +228,7 @@ export class AtIngressRuntime {
       }
     }
 
+    await resyncStop;
     this.started = false;
     const failure = sourceStops.find(
       (result): result is PromiseRejectedResult => result.status === "rejected",

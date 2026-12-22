@@ -428,6 +428,39 @@ export const atIngressRecoveredRecords = new Counter({
   registers: [registry],
 });
 
+export const atIngressResyncs = new Counter({
+  name: "fedify_at_ingress_resyncs_total",
+  help: "Background ATProto repo re-syncs by outcome (done, retry with frames parked, backoff, dropped)",
+  labelNames: ["outcome"] as const,
+  registers: [registry],
+});
+
+export const atIngressResyncSeconds = new Histogram({
+  name: "fedify_at_ingress_resync_seconds",
+  help: "Time one background ATProto repo re-sync took to read the repo's head and missed records",
+  buckets: [0.1, 0.5, 2, 5, 15, 30, 60, 120],
+  registers: [registry],
+});
+
+export const atIngressResyncFrames = new Counter({
+  name: "fedify_at_ingress_resync_frames_total",
+  help: "ATProto frames that met a re-sync of their repo (parked, overflow: no room, waiting: next try scheduled)",
+  labelNames: ["outcome"] as const,
+  registers: [registry],
+});
+
+export const atIngressResyncPendingRepos = new Gauge({
+  name: "fedify_at_ingress_resync_pending_repos",
+  help: "ATProto repos waiting for a re-sync or being re-synced",
+  registers: [registry],
+});
+
+export const atIngressResyncParkedBytes = new Gauge({
+  name: "fedify_at_ingress_resync_parked_bytes",
+  help: "Bytes of ATProto frames parked in Redis behind a re-sync",
+  registers: [registry],
+});
+
 export const atIngressFrameSeconds = new Histogram({
   name: "fedify_at_ingress_frame_seconds",
   help: "Time to handle one external ATProto frame, by relevance (relevant frames include CAR, signature and DID work)",
@@ -736,6 +769,11 @@ export const metrics = {
   atIngressRelevanceDecisions,
   atIngressFrameSeconds,
   atIngressRecoveredRecords,
+  atIngressResyncs,
+  atIngressResyncSeconds,
+  atIngressResyncFrames,
+  atIngressResyncPendingRepos,
+  atIngressResyncParkedBytes,
   atFirehoseOutdatedCursor,
   atIngressGapRecoveryRepos,
   atIngressBatchMessages,

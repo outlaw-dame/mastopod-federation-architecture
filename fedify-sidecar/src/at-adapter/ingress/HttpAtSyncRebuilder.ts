@@ -1,4 +1,4 @@
-import type { AtSyncRebuilder } from "./AtIngressVerifier.js";
+import type { AtSyncRebuilder, AtSyncRebuildOptions } from "./AtIngressVerifier.js";
 import {
   RegistryError,
   RegistryErrorCode,
@@ -6,7 +6,7 @@ import {
 } from "../../atproto/repo/AtprotoRepoRegistry.js";
 import type { RepositoryState } from "../../atproto/repo/AtprotoRepoState.js";
 import { HttpAtIdentityResolver } from "./HttpAtIdentityResolver.js";
-import { AtIngressHttpClient } from "./AtIngressHttpClient.js";
+import { AtIngressHttpClient, AtIngressHttpError } from "./AtIngressHttpClient.js";
 import { isValidDid } from "../identity/HandleResolutionReader.js";
 import {
   readChangedRecordsFromDiffCar,
@@ -60,6 +60,8 @@ interface SyncRebuildResult {
    * while we weren't listening still come in. Absent when we had no head yet.
    */
   recovered?: ChangedRecord[];
+  /** The old head recovered counts from. Set only when every change since it was read. */
+  recoveredSince?: string;
   /** True when more changed than one recovery takes (MAX_RECOVERED_RECORDS). */
   recoveryTruncated?: boolean;
   /** recoverOnly: nothing to do, the stored head is current (or there is none). */
@@ -68,6 +70,8 @@ interface SyncRebuildResult {
 
 /** Most records one recovery publishes; a longer gap keeps the newest tree walk's first ones. */
 const MAX_RECOVERED_RECORDS = 1_000;
+/** Tries to read a diff that ends at the commit the PDS just named as its latest. */
+const MAX_DIFF_READS = 3;
 /** Largest getRepo?since CAR we read; a bigger gap is re-anchored without recovery. */
 const DIFF_CAR_MAX_BYTES = 16 * 1024 * 1024;
 
@@ -80,7 +84,7 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
   private readonly originFailureCacheTtlMs: number;
   private readonly didFailureCache = new Map<string, SyncRebuildFailureCacheEntry>();
   private readonly originFailureCache = new Map<string, SyncRebuildFailureCacheEntry>();
-  private readonly inFlightRebuilds = new Map<string, Promise<SyncRebuildResult>>();
+  private readonly inFlightRebuilds = new Map<string, { recoverOnly: boolean; result: Promise<SyncRebuildResult> }>();
   private readonly isBlockedHost?: (host: string) => Promise<boolean>;
   private readonly recordReadsPerHostPerMinute: number;
 
@@ -101,7 +105,7 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
 
   public async rebuildRepo(
     did: string,
-    options: { source?: string | null; recoverOnly?: boolean } = {},
+    options: AtSyncRebuildOptions = {},
   ): Promise<SyncRebuildResult> {
     if (!isValidDid(did)) {
       return { success: false, reason: `Unsupported or invalid DID: ${did}` };
@@ -116,22 +120,31 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
       this.didFailureCache.delete(did);
     }
 
-    const inFlight = this.inFlightRebuilds.get(did);
-    if (inFlight) {
-      return inFlight;
+    const recoverOnly = options.recoverOnly === true;
+    for (let inFlight = this.inFlightRebuilds.get(did); inFlight; inFlight = this.inFlightRebuilds.get(did)) {
+      // A gap check may find nothing to do where a rebuild must re-anchor.
+      if (recoverOnly || !inFlight.recoverOnly) return inFlight.result;
+      await inFlight.result;
     }
 
-    const rebuildPromise = this.rebuildRepoInner(did, options).finally(() => {
+    const result = this.rebuildRepoInner(did, options).finally(() => {
       this.inFlightRebuilds.delete(did);
     });
-    this.inFlightRebuilds.set(did, rebuildPromise);
-    return rebuildPromise;
+    this.inFlightRebuilds.set(did, { recoverOnly, result });
+    return result;
   }
 
   private async rebuildRepoInner(
     did: string,
-    options: { source?: string | null; recoverOnly?: boolean },
+    options: AtSyncRebuildOptions,
   ): Promise<SyncRebuildResult> {
+    const deadline = options.timeoutMs === undefined ? null : performance.now() + options.timeoutMs;
+    const timeLeft = (): number | undefined => {
+      if (deadline === null) return undefined;
+      const left = deadline - performance.now();
+      if (left <= 0) throw new Error(`Repo re-sync for ${did} timed out`);
+      return left;
+    };
     try {
       let identity = await this.identityResolver.resolveDocumentOnly(did);
       if (!identity.pdsEndpoint) {
@@ -141,11 +154,14 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
         };
       }
 
+      const pdsHost = new URL(identity.pdsEndpoint).hostname.toLowerCase();
+      if (this.isBlockedHost && (await this.isBlockedHost(pdsHost).catch(() => false))) {
+        return { success: false, reason: "PDS host blocked" };
+      }
+
       // The PDS is the authority for its repo's head.
-      const latestCommit = await this.fetchLatestCommit(identity.pdsEndpoint, did);
-      const existing = typeof this.repoRegistry.getRepoState === "function"
-        ? await this.repoRegistry.getRepoState(did)
-        : await this.repoRegistry.getByDid(did);
+      let latestCommit = await this.fetchLatestCommit(identity.pdsEndpoint, did, timeLeft());
+      const existing = await this.currentState(did);
       // A gap check only matters for a repo whose head we hold and that moved on.
       if (options.recoverOnly && (!existing?.rev || existing.rev >= latestCommit.rev)) {
         return { success: true, rev: existing?.rev ?? latestCommit.rev, upToDate: true };
@@ -157,29 +173,50 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
       let recoveryTruncated = false;
       let signed: { dataCid: string } | null = null;
       const pdsEndpoint = identity.pdsEndpoint;
-      if (existing?.rev && existing.rev < latestCommit.rev) {
-        const diff = await this.fetchDiffCar(pdsEndpoint, did, existing.rev).catch(() => null);
-        if (diff) {
-          const readDiff = () => readChangedRecordsFromDiffCar({
-            did, commitCid: latestCommit.cid, rev: latestCommit.rev, carBytes: diff,
-            didDocument: identity.didDocument, maxRecords: MAX_RECOVERED_RECORDS,
-          });
+      const since = existing?.rev;
+      for (let read = 1; since && since < latestCommit.rev && !signed; read += 1) {
+        // Without requireDiff, keep time to re-anchor when the diff doesn't come.
+        const left = timeLeft();
+        const diffTimeoutMs = left === undefined || options.requireDiff ? left : left / 2;
+        // Re-anchoring without the diff skips the records in between for good,
+        // so while the caller will come back, a failure that may pass ends this try.
+        const diff = await this.fetchDiffCar(pdsEndpoint, did, since, diffTimeoutMs).catch((error: unknown) => {
+          if (options.requireDiff && isTransientSyncFailure(error)) throw error;
+          return null;
+        });
+        if (!diff) break;
+        const wanted = latestCommit;
+        const readDiff = () => readChangedRecordsFromDiffCar({
+          did, commitCid: wanted.cid, rev: wanted.rev, carBytes: diff,
+          didDocument: identity.didDocument, maxRecords: MAX_RECOVERED_RECORDS,
+        });
+        try {
           const result = await readDiff().catch(async (error: unknown) => {
-            if (!/signature/u.test(error instanceof Error ? error.message : "")) return null;
+            if (!/signature/u.test(error instanceof Error ? error.message : "")) throw error;
             await this.identityResolver.invalidate(did);
             identity = await this.identityResolver.resolveDocumentOnly(did);
-            return readDiff().catch(() => null);
+            return readDiff();
           });
-          if (result) {
-            signed = { dataCid: result.dataCid };
-            recovered = result.records;
-            recoveryTruncated = result.truncated;
+          signed = { dataCid: result.dataCid };
+          recovered = result.records;
+          recoveryTruncated = result.truncated;
+        } catch (error) {
+          // An account that is writing can move on between the two requests:
+          // the diff then ends at a newer commit than the one we asked for.
+          const newer = read < MAX_DIFF_READS
+            ? await this.fetchLatestCommit(pdsEndpoint, did, timeLeft())
+            : wanted;
+          if (newer.rev > wanted.rev) {
+            latestCommit = newer;
+            continue;
           }
+          if (options.requireDiff) throw error;
+          break;
         }
       }
 
       if (!signed) {
-        const carBytes = await this.fetchCommitBlock(pdsEndpoint, did, latestCommit.cid);
+        const carBytes = await this.fetchCommitBlock(pdsEndpoint, did, latestCommit.cid, timeLeft());
         try {
           signed = await readSignedCommitFromCar({ did, commitCid: latestCommit.cid, rev: latestCommit.rev, carBytes, didDocument: identity.didDocument });
         } catch (error) {
@@ -198,12 +235,34 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
         rev: latestCommit.rev,
       });
 
+      // Records first, head second: stopped in between, the next rebuild
+      // finds the old head and reads the same records again.
+      if (options.mayContinue && !options.mayContinue()) {
+        return { success: false, reason: "The re-sync was stopped" };
+      }
+      if (options.publishRecovered && recovered && recovered.length > 0) {
+        await options.publishRecovered({ rev: latestCommit.rev, records: recovered, truncated: recoveryTruncated });
+      }
+      if (options.mayContinue && !options.mayContinue()) {
+        return { success: false, reason: "The re-sync was stopped" };
+      }
+      const current = existing ? await this.currentState(did) : null;
+      if (current && existing && current.rev > existing.rev && current.rev > latestCommit.rev) {
+        // Verified commits moved the head past ours while we were reading.
+        return {
+          success: true,
+          rev: latestCommit.rev,
+          ...(recovered ? { recovered } : {}),
+          ...(recovered && since && !recoveryTruncated ? { recoveredSince: since } : {}),
+        };
+      }
       await this.persistRepoState(did, nextState, existing);
       this.didFailureCache.delete(did);
       return {
         success: true,
         rev: latestCommit.rev,
         ...(recovered ? { recovered } : {}),
+        ...(recovered && since && !recoveryTruncated ? { recoveredSince: since } : {}),
         ...(recoveryTruncated ? { recoveryTruncated } : {}),
       };
     } catch (error) {
@@ -345,26 +404,24 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
     return true;
   }
 
-  private async fetchDiffCar(origin: string, did: string, since: string): Promise<Uint8Array> {
+  private async fetchDiffCar(origin: string, did: string, since: string, totalTimeoutMs?: number): Promise<Uint8Array> {
     const originFailure = this.getOriginFailure(origin);
-    if (originFailure) throw new Error(originFailure.reason);
+    if (originFailure) throw coolingDown(originFailure.reason);
     const url = new URL("/xrpc/com.atproto.sync.getRepo", origin);
     url.searchParams.set("did", did);
     url.searchParams.set("since", since);
-    try {
-      return await this.httpClient.requestBytes(url.toString(), {
-        accept: "application/vnd.ipld.car",
-        maxBytes: DIFF_CAR_MAX_BYTES,
-      });
-    } catch (error) {
-      this.maybeCacheOriginFailure(origin, error, "repo diff fetch failed");
-      throw error;
-    }
+    // Its failure says little about the PDS (a diff can be large), so it does
+    // not pause the PDS: the commit block may still be read right after.
+    return this.httpClient.requestBytes(url.toString(), {
+      accept: "application/vnd.ipld.car",
+      maxBytes: DIFF_CAR_MAX_BYTES,
+      ...(totalTimeoutMs === undefined ? {} : { totalTimeoutMs }),
+    });
   }
 
-  private async fetchCommitBlock(origin: string, did: string, commitCid: string): Promise<Uint8Array> {
+  private async fetchCommitBlock(origin: string, did: string, commitCid: string, totalTimeoutMs?: number): Promise<Uint8Array> {
     const originFailure = this.getOriginFailure(origin);
-    if (originFailure) throw new Error(originFailure.reason);
+    if (originFailure) throw coolingDown(originFailure.reason);
     const url = new URL("/xrpc/com.atproto.sync.getBlocks", origin);
     url.searchParams.set("did", did);
     url.searchParams.set("cids", commitCid);
@@ -372,6 +429,7 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
       return await this.httpClient.requestBytes(url.toString(), {
         accept: "application/vnd.ipld.car",
         maxBytes: COMMIT_BLOCK_CAR_MAX_BYTES,
+        ...(totalTimeoutMs === undefined ? {} : { totalTimeoutMs }),
       });
     } catch (error) {
       this.maybeCacheOriginFailure(origin, error, "commit block fetch failed");
@@ -379,10 +437,10 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
     }
   }
 
-  private async fetchLatestCommit(origin: string, did: string): Promise<{ cid: string; rev: string }> {
+  private async fetchLatestCommit(origin: string, did: string, totalTimeoutMs?: number): Promise<{ cid: string; rev: string }> {
     const originFailure = this.getOriginFailure(origin);
     if (originFailure) {
-      throw new Error(originFailure.reason);
+      throw coolingDown(originFailure.reason);
     }
 
     const url = new URL("/xrpc/com.atproto.sync.getLatestCommit", origin);
@@ -393,6 +451,7 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
       payload = await this.httpClient.requestJson(url.toString(), {
         accept: "application/json",
         maxBytes: this.maxJsonBytes,
+        ...(totalTimeoutMs === undefined ? {} : { totalTimeoutMs }),
       });
     } catch (error) {
       this.maybeCacheOriginFailure(origin, error, "latest commit fetch failed");
@@ -406,6 +465,12 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
     }
 
     return { cid, rev };
+  }
+
+  private currentState(did: string): Promise<RepositoryState | null> {
+    return typeof this.repoRegistry.getRepoState === "function"
+      ? this.repoRegistry.getRepoState(did)
+      : this.repoRegistry.getByDid(did);
   }
 
   private async persistRepoState(
@@ -426,9 +491,7 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
       }
     }
 
-    const latestExisting = typeof this.repoRegistry.getRepoState === "function"
-      ? await this.repoRegistry.getRepoState(did)
-      : await this.repoRegistry.getByDid(did);
+    const latestExisting = await this.currentState(did);
 
     const recoveredState = buildRebuiltRepoState(latestExisting, {
       did,
@@ -473,6 +536,11 @@ export class HttpAtSyncRebuilder implements AtSyncRebuilder {
       expiresAt: Date.now() + this.originFailureCacheTtlMs,
     });
   }
+}
+
+/** Only passing failures are remembered for a PDS, so this one passes too. */
+function coolingDown(reason: string): AtIngressHttpError {
+  return new AtIngressHttpError(reason, { retryable: true, code: "COOLING_DOWN" });
 }
 
 function buildRebuiltRepoState(
