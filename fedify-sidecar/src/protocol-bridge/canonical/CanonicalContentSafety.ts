@@ -79,21 +79,67 @@ export function contentSafetyTranslationEnabled(env: NodeJS.ProcessEnv = process
 /** A canonical safety part, or undefined when the author said nothing. */
 export function buildContentSafety(input: {
   sensitive?: boolean | null;
+  /** Plain text (an ActivityPub summary goes through apSummaryToPlainText first). */
   contentWarning?: string | null;
   selfLabels?: readonly string[] | null;
 }): CanonicalContentSafety | undefined {
   const contentWarning = normalizeContentWarning(input.contentWarning);
   const selfLabels = normalizeSelfLabels(input.selfLabels);
-  const sensitive = input.sensitive === true || selfLabels.some((value) => SENSITIVE_SELF_LABELS.has(value));
+  // Fail closed: a warning the author wrote that normalising leaves empty (nothing but
+  // control or direction marks) still folds the post, so it is never published bare.
+  const statedWarning = typeof input.contentWarning === "string" && input.contentWarning.trim().length > 0;
+  const sensitive = input.sensitive === true
+    || (statedWarning && !contentWarning)
+    || selfLabels.some((value) => SENSITIVE_SELF_LABELS.has(value));
   if (!sensitive && !contentWarning && selfLabels.length === 0) return undefined;
   return { sensitive, contentWarning, selfLabels };
 }
 
-/** Plain text of a warning (ActivityPub summaries may carry HTML), one line, bounded. */
+/**
+ * A plain-text warning, one line, bounded. The value is text as the author wrote it
+ * ("<spoiler>" and "a < b > c" are words, "&lt;" is four characters), so nothing here
+ * reads markup: ATProto text and our own warning field are plain text, and an ActivityPub
+ * summary is turned into plain text by apSummaryToPlainText before it gets here.
+ */
 export function normalizeContentWarning(value: string | null | undefined): string | null {
   if (typeof value !== "string") return null;
-  const text = decodeHtmlEntities(value.replace(/<br\s*\/?>/giu, " ").replace(/<[^>]*>/gu, " "));
-  return cleanText(text, CANONICAL_CONTENT_WARNING_MAX) ?? null;
+  return cleanText(value, CANONICAL_CONTENT_WARNING_MAX) ?? null;
+}
+
+/**
+ * HTML elements a server puts in a summary (Mastodon's and Akkoma's sanitised sets plus
+ * common inline ones). Only these are read as markup: Mastodon keeps a summary as plain
+ * text and sends it unescaped, so "<spoiler>" or "a < b > c" from there are the author's
+ * words and stay in the warning.
+ */
+const AP_SUMMARY_TAG = new RegExp(
+  "<\\/?(?:a|abbr|b|bdi|bdo|big|blockquote|br|cite|code|del|dfn|div|em|font|h[1-6]|hr|i|img|ins|kbd|li"
+    + "|mark|ol|p|pre|q|rp|rt|ruby|s|samp|small|span|strike|strong|sub|sup|time|tt|u|ul|var|wbr)"
+    + "(?=[\\s/>])[^<>]*>",
+  "giu",
+);
+
+/**
+ * An ActivityPub summary as plain text: known HTML tags become spaces and entities are
+ * decoded once ("&lt;b&gt;" is the text "<b>"); anything else is kept as written. Not yet
+ * trimmed or bounded (buildContentSafety does that), so an emptied warning can fail closed.
+ */
+export function apSummaryToPlainText(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  return decodeHtmlEntities(value.replace(/<!--[\s\S]*?-->/gu, " ").replace(AP_SUMMARY_TAG, " "));
+}
+
+/**
+ * A plain-text warning for an ActivityPub `summary`. Only what an HTML reader would take
+ * as markup is escaped: "&" that starts an entity and "<" that starts a tag or comment.
+ * Mastodon shows a summary as literal text, so escaping every "&" or "<" would show
+ * "&amp;" there; this way "Tom & Jerry" and "a < b > c" go out as written, and
+ * "<spoiler>" or "&lt;b&gt;" still read back as the same text (apSummaryToPlainText).
+ */
+export function escapeApSummaryText(value: string): string {
+  return value
+    .replace(/&(?=#?[a-z0-9]+;)/giu, "&amp;")
+    .replace(/<(?=[a-z/!?])/giu, "&lt;");
 }
 
 export function normalizeSelfLabels(values: readonly unknown[] | null | undefined): string[] {
@@ -127,7 +173,7 @@ export function contentSafetyFromApObject(
   if (!contentSafetyTranslationEnabled()) return undefined;
   const sensitive = truthyFlag(object["sensitive"]) ?? truthyFlag(object["nsfw"]) ?? false;
   const summary = typeof object["summary"] === "string" ? object["summary"] : null;
-  const contentWarning = kind === "note" || (kind === "article" && sensitive) ? summary : null;
+  const contentWarning = kind === "note" || (kind === "article" && sensitive) ? apSummaryToPlainText(summary) : null;
   return buildContentSafety({ sensitive, contentWarning });
 }
 
@@ -276,10 +322,13 @@ const LABEL_NAMES: Record<string, string> = {
   nudity: "nudity",
 };
 
-/** ActivityPub summary for a post with labels but no written warning. */
+/**
+ * ActivityPub summary: the written warning (escaped for an HTML reader), or for a post
+ * with labels but no written warning, one naming the labels.
+ */
 export function apSummaryFromSafety(safety: CanonicalContentSafety | null | undefined): string | null {
   if (!safety) return null;
-  if (safety.contentWarning) return safety.contentWarning;
+  if (safety.contentWarning) return escapeApSummaryText(safety.contentWarning);
   const adult = safety.selfLabels.filter((value) => value in LABEL_NAMES).map((value) => LABEL_NAMES[value]!);
   const graphic = safety.selfLabels.includes("graphic-media");
   const parts: string[] = [];

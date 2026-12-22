@@ -409,3 +409,75 @@ describe("ATProto record bounds for content-safety fields", () => {
     expect(many.content.contentSafety?.sensitive).toBe(true);
   });
 });
+
+describe("content warnings are plain text, read as HTML only from an ActivityPub summary", () => {
+  const plainWarnings = ["<spoiler>", "&lt;b&gt;", "a < b > c"];
+
+  it.each(plainWarnings)("keeps %s lifted from ATProto text, and AT -> AP -> AT gives it back", async (warning) => {
+    const atIntent = await translateAt(atCommit({ text: `CW: ${warning}\n\nsecret ending` }));
+    expect(atIntent.content.plaintext).toBe("secret ending");
+    expect(atIntent.content.contentSafety?.contentWarning).toBe(warning);
+
+    const { object } = await projectAp(atIntent);
+    expect(object["sensitive"]).toBe(true);
+    expect(typeof object["summary"]).toBe("string");
+    expect(String(object["content"])).not.toContain("CW:");
+
+    const apIntent = await translateAp(apCreate({
+      sensitive: object["sensitive"],
+      summary: object["summary"],
+      content: "<p>secret ending</p>",
+    }));
+    expect(apIntent.content.contentSafety?.contentWarning).toBe(warning);
+    const { post } = await projectAt(apIntent);
+    expect(post["text"]).toBe(`CW: ${warning}\n\nsecret ending`);
+    expect(post[ACTIVITYPODS_CONTENT_WARNING_FIELD]).toBe(warning);
+  });
+
+  it("keeps the warning from our own field as plain text", async () => {
+    const intent = await translateAt(atCommit({
+      text: "CW: <spoiler>\n\nsecret ending",
+      [ACTIVITYPODS_CONTENT_WARNING_FIELD]: "<spoiler>",
+    }));
+    expect(intent.content.contentSafety?.contentWarning).toBe("<spoiler>");
+  });
+
+  it("escapes only what an HTML reader would take as markup in the AP summary", () => {
+    const summary = (contentWarning: string) => apSummaryFromSafety({ sensitive: false, contentWarning, selfLabels: [] });
+    expect(summary("<spoiler>")).toBe("&lt;spoiler>");
+    expect(summary("&lt;b&gt;")).toBe("&amp;lt;b&amp;gt;");
+    expect(summary("a < b > c")).toBe("a < b > c");
+    expect(summary("Tom & Jerry")).toBe("Tom & Jerry");
+  });
+
+  it.each([
+    ["<spoiler>", "<spoiler>"],
+    ["&lt;b&gt;", "<b>"],
+    ["a < b > c", "a < b > c"],
+    ["a &lt; b &gt; c", "a < b > c"],
+    ["<p>Finale <b>spoilers</b></p>", "Finale spoilers"],
+  ])("reads the AP summary %s as the plain text %s, then writes that to ATProto", async (summary, warning) => {
+    const apIntent = await translateAp(apCreate({ summary, content: "<p>secret ending</p>" }));
+    expect(apIntent.content.contentSafety?.contentWarning).toBe(warning);
+    const { post } = await projectAt(apIntent);
+    expect(post["text"]).toBe(`CW: ${warning}\n\nsecret ending`);
+    const back = await translateAt(atCommit(post));
+    expect(back.content.contentSafety?.contentWarning).toBe(warning);
+  });
+
+  it("still folds the post when a stated warning normalises to nothing", async () => {
+    const fromAt = await translateAt(atCommit({ text: "CW: \u202E\n\nsecret ending" }));
+    expect(fromAt.content.contentSafety).toEqual({ sensitive: true, contentWarning: null, selfLabels: [] });
+    const { object } = await projectAp(fromAt);
+    expect(object["sensitive"]).toBe(true);
+
+    const fromAp = await translateAp(apCreate({ summary: "<p>\u202E</p>" }));
+    expect(fromAp.content.contentSafety?.sensitive).toBe(true);
+    expect(fromAp.content.contentSafety?.contentWarning).toBeNull();
+  });
+
+  it("adds nothing for an empty summary", async () => {
+    const intent = await translateAp(apCreate({ summary: "<p></p>" }));
+    expect(intent.content.contentSafety).toBeUndefined();
+  });
+});
