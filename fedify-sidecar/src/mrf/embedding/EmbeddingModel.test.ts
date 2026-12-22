@@ -57,4 +57,19 @@ describe("loading the embedding model", () => {
     const { embed } = await import("./EmbeddingModel.js");
     await expect(embed("hello")).rejects.toThrow(/digest mismatch/);
   });
+
+  it("says once when the model is unavailable, since it fails open", async () => {
+    process.env["HF_CACHE_DIR"] = tempDir();
+    const warn = vi.fn();
+    vi.doMock("../../utils/logger.js", () => ({ logger: { warn, info: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
+    vi.doMock("@xenova/transformers", () => ({ env: { cacheDir: "" }, pipeline: vi.fn(async () => vi.fn()) }));
+    const { tryEmbed, prewarmEmbeddingModel } = await import("./EmbeddingModel.js");
+    await expect(tryEmbed("one")).resolves.toBeNull();
+    await expect(tryEmbed("two")).resolves.toBeNull();
+    prewarmEmbeddingModel();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]?.[0]).toMatch(/Embedding model unavailable/);
+    vi.doUnmock("../../utils/logger.js");
+  });
 });

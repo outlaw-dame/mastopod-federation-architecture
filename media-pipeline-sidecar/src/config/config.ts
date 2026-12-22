@@ -169,7 +169,11 @@ function loadConfigFromEnv() {
     maxSignalPayloadBytes: parsePositiveInt(process.env.MAX_SIGNAL_PAYLOAD_BYTES, 8192),
     dlqPayloadPreviewBytes: parsePositiveInt(process.env.DLQ_PAYLOAD_PREVIEW_BYTES, 1024),
     opensearchBulkIndexBatchSize: parsePositiveInt(process.env.OPENSEARCH_BULK_INDEX_BATCH_SIZE, 25),
-    opensearchUrl: process.env.OPENSEARCH_URL || 'http://localhost:9200',
+    // Media search is a rebuildable projection. Local runs index into a local
+    // OpenSearch by default; a production deploy indexes only when it is pointed
+    // at one, so an unset URL means media search is off, not "try localhost".
+    opensearchUrl: (process.env.OPENSEARCH_URL?.trim()
+      || (process.env.NODE_ENV === 'production' ? '' : 'http://localhost:9200')).replace(/\/+$/, ''),
     /** How often assets that could not be indexed (search down) are indexed again. */
     mediaIndexRetryIntervalMs: parsePositiveInt(process.env.MEDIA_INDEX_RETRY_INTERVAL_MS, 30_000),
     mediaDataDir,
