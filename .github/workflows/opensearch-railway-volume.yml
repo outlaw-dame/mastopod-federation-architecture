@@ -72,3 +72,81 @@ jobs:
       - name: Cleanup
         if: always()
         run: docker rm -f os-volume-proof || true
+
+  managed-security:
+    # The hosted staging node's switch from the demo security index to the
+    # scoped configuration, on the same volume, then a restart.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build exact-version wrapper
+        run: docker build -t papel-opensearch-managed-ci deploy/railway/opensearch
+      - name: Issue disposable TLS material and passwords
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/managed"; mkdir -p "$d"; umask 077
+          node --input-type=module -e "
+            import { generateTls } from './deploy/railway/opensearch/provision.mjs';
+            import { writeFileSync } from 'node:fs';
+            for (const [k, v] of Object.entries(generateTls())) writeFileSync('$d/' + k, v);"
+          for r in WRITER READER BOOTSTRAP MEDIA; do p="$(openssl rand -hex 32)"; echo "::add-mask::$p"; printf '%s' "$p" > "$d/pw_$r"; done
+          p="Demo-$(openssl rand -hex 12)Aa1!"; echo "::add-mask::$p"; printf '%s' "$p" > "$d/demo"
+          sudo sysctl -w vm.max_map_count=262144
+          mkdir -p "$RUNNER_TEMP/vol"; sudo chown 0:0 "$RUNNER_TEMP/vol"
+      - name: First start with the demo security index, as staging has now
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/managed"
+          docker run -d --name demo --memory=2g -e discovery.type=single-node -e cluster.name=papel-staging-search \
+            -e PAPEL_OPENSEARCH_FRESH_STAGING_DATA=confirmed -e OPENSEARCH_INITIAL_ADMIN_PASSWORD="$(cat "$d/demo")" \
+            -e 'OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m' -p 127.0.0.1:19207:9200 -v "$RUNNER_TEMP/vol:/usr/share/opensearch/data" papel-opensearch-managed-ci
+          for i in $(seq 1 90); do curl -ksf -u "admin:$(cat "$d/demo")" https://127.0.0.1:19207/ >/dev/null && break; sleep 2; done
+          curl -ksf -u "admin:$(cat "$d/demo")" https://127.0.0.1:19207/ >/dev/null
+          docker stop -t 60 demo && docker rm demo
+      - name: Switch to managed security and check every login's scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/managed"
+          start() {
+            docker run -d --name managed --memory=2g -e discovery.type=single-node -e cluster.name=papel-staging-search \
+              -e PAPEL_OPENSEARCH_FRESH_STAGING_DATA=confirmed -e PAPEL_OPENSEARCH_SECURITY=managed \
+              -e PAPEL_OS_CA_PEM="$(cat "$d/OPENSEARCH_CA_PEM")" -e PAPEL_OS_NODE_CERT_PEM="$(cat "$d/OPENSEARCH_NODE_CERT_PEM")" \
+              -e PAPEL_OS_NODE_KEY_PEM="$(cat "$d/OPENSEARCH_NODE_KEY_PEM")" -e PAPEL_OS_ADMIN_CERT_PEM="$(cat "$d/OPENSEARCH_ADMIN_CERT_PEM")" \
+              -e PAPEL_OS_ADMIN_KEY_PEM="$(cat "$d/OPENSEARCH_ADMIN_KEY_PEM")" \
+              -e PAPEL_OS_WRITER_PASSWORD="$(cat "$d/pw_WRITER")" -e PAPEL_OS_READER_PASSWORD="$(cat "$d/pw_READER")" \
+              -e PAPEL_OS_BOOTSTRAP_PASSWORD="$(cat "$d/pw_BOOTSTRAP")" -e PAPEL_OS_MEDIA_PASSWORD="$(cat "$d/pw_MEDIA")" \
+              -e 'OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m' -p 127.0.0.1:19207:9200 -v "$RUNNER_TEMP/vol:/usr/share/opensearch/data" papel-opensearch-managed-ci
+          }
+          applied() { for i in $(seq 1 120); do docker logs managed 2>&1 | grep -q 'scoped security configuration applied' && return 0; sleep 3; done; docker logs managed 2>&1 | tail -40; return 1; }
+          code() { curl -s -o /dev/null -w '%{http_code}' --cacert "$d/OPENSEARCH_CA_PEM" "$@"; }
+          U=https://localhost:19207
+          check() {
+            test "$(code $U/)" = 401
+            test "$(code -u "admin:$(cat "$d/demo")" $U/)" = 401
+            test "$(code -u "papel-bootstrap:$(cat "$d/pw_BOOTSTRAP")" $U/)" = 200
+            test "$(code -u "papel-reader:$(cat "$d/pw_READER")" $U/public-content-v1/_search)" = 200
+            test "$(code -u "papel-reader:$(cat "$d/pw_READER")" -X PUT $U/public-content-v1/_doc/r -H 'content-type: application/json' -d '{}')" = 403
+            test "$(code -u "papel-writer:$(cat "$d/pw_WRITER")" -X PUT $U/other/_doc/1 -H 'content-type: application/json' -d '{}')" = 403
+            test "$(code -u "papel-media:$(cat "$d/pw_MEDIA")" -X PUT $U/_index_template/media-assets -H 'content-type: application/json' -d '{"index_patterns":["media-assets"]}')" = 200
+            curl -sf --cacert "$d/OPENSEARCH_CA_PEM" -u "papel-media:$(cat "$d/pw_MEDIA")" -X POST $U/_bulk -H 'content-type: application/x-ndjson' \
+              --data-binary $'{"index":{"_index":"media-assets","_id":"a1"}}\n{"assetId":"a1"}\n' | jq -e '.errors == false'
+            test "$(code -u "papel-media:$(cat "$d/pw_MEDIA")" -X PUT $U/public-content-v1/_doc/m -H 'content-type: application/json' -d '{}')" = 403
+            test "$(curl -s -o /dev/null -w '%{http_code}' --resolve opensearch.railway.internal:19207:127.0.0.1 --cacert "$d/OPENSEARCH_CA_PEM" -u "papel-reader:$(cat "$d/pw_READER")" https://opensearch.railway.internal:19207/)" = 200
+            ! curl -s -o /dev/null https://localhost:19207/
+            docker exec managed test ! -e /usr/share/opensearch/config/papel-admin/admin-key.pem
+          }
+          start; applied
+          test "$(code -u "papel-bootstrap:$(cat "$d/pw_BOOTSTRAP")" -X PUT $U/public-content-v1 -H 'content-type: application/json' -d '{}')" = 200
+          check
+          docker restart -t 60 managed
+          for i in $(seq 1 120); do [ "$(docker logs managed 2>&1 | grep -c 'scoped security configuration applied')" -ge 2 ] && break; sleep 3; done
+          [ "$(docker logs managed 2>&1 | grep -c 'scoped security configuration applied')" -ge 2 ]
+          check
+          if docker logs managed 2>&1 | grep -Fq "$(cat "$d/pw_WRITER")"; then echo "a password reached the log" >&2; exit 1; fi

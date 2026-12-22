@@ -181,3 +181,33 @@ A failed deploy, a service that stops within 90 seconds of starting, or a
 failed or timed-out smoke test puts the earlier images back in production.
 Cancelling a run by hand while a service is deploying does not: check
 `result.json` and Railway afterwards.
+
+## OpenSearch security (staging)
+
+The staging OpenSearch node runs with the security plugin, TLS on both ports and
+one scoped login per client. Nobody handles a secret value:
+
+1. Run the **OpenSearch staging security provisioning** workflow. It creates,
+   only where missing, the shared variables `OPENSEARCH_WRITER_PASSWORD`,
+   `OPENSEARCH_READER_PASSWORD`, `OPENSEARCH_BOOTSTRAP_PASSWORD`,
+   `OPENSEARCH_MEDIA_PASSWORD`, `OPENSEARCH_CA_PEM`, `OPENSEARCH_NODE_CERT_PEM`,
+   `OPENSEARCH_NODE_KEY_PEM`, `OPENSEARCH_ADMIN_CERT_PEM` and
+   `OPENSEARCH_ADMIN_KEY_PEM`. The CA's private key is never stored.
+2. Service variables are references, never values:
+   - **opensearch**: `PAPEL_OPENSEARCH_SECURITY=managed`, `PAPEL_OS_CA_PEM`,
+     `PAPEL_OS_NODE_CERT_PEM`, `PAPEL_OS_NODE_KEY_PEM`, `PAPEL_OS_ADMIN_CERT_PEM`,
+     `PAPEL_OS_ADMIN_KEY_PEM` and `PAPEL_OS_{WRITER,READER,BOOTSTRAP,MEDIA}_PASSWORD`,
+     each `${{shared.OPENSEARCH_…}}`. On every start the node writes the scoped
+     configuration (`roles-candidate.yml`, `roles-mapping-candidate.yml`, hashed
+     users, basic auth, no anonymous access), applies it to the security index
+     with the admin certificate and then deletes that key from its disk.
+   - **fedify-sidecar**: `OPENSEARCH_URL=https://opensearch.railway.internal:9200`,
+     `OPENSEARCH_REQUIRE_TLS=true`, `OPENSEARCH_CA_PEM`, and `papel-writer`,
+     `papel-reader`, `papel-bootstrap` as `OPENSEARCH_USERNAME`,
+     `OPENSEARCH_READER_USERNAME`, `OPENSEARCH_BOOTSTRAP_USERNAME` with their
+     passwords.
+   - **media-pipeline** and **media workers**: the same URL and CA, with
+     `OPENSEARCH_USERNAME=papel-media` and `OPENSEARCH_PASSWORD`.
+3. To rotate a password, delete its shared variable, run the workflow and
+   restart the services. To renew the certificates (825 days), delete all five
+   TLS variables, run the workflow, and restart OpenSearch and its clients.

@@ -38,3 +38,19 @@ papel_search_bootstrap:
         - "indices:admin/mapping/put"
         - "indices:admin/settings/update"
         - "indices:monitor/settings/get"
+papel_media_writer:
+  cluster_permissions:
+    - "cluster:monitor/main"
+    - "cluster:monitor/health"
+    - "indices:admin/index_template/put"
+    - "indices:data/write/bulk"
+  index_permissions:
+    - index_patterns: ["media-assets"]
+      allowed_actions:
+        - "indices:admin/create"
+        - "indices:admin/exists"
+        - "indices:admin/mapping/put"
+        - "indices:data/write/index*"
+        - "indices:data/write/update*"
+        - "indices:data/write/delete*"
+        - "indices:data/write/bulk*"
