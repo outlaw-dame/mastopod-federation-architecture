@@ -20,16 +20,51 @@
 // sidecar's startup.
 import type { FeatureExtractionPipeline } from "@xenova/transformers";
 
+import { createHash } from "node:crypto";
+import { createReadStream, existsSync } from "node:fs";
+import { join } from "node:path";
+
 const MODEL_ID = "Xenova/all-MiniLM-L6-v2";
+// Pinned, so a change upstream can't swap the model under us. The digest is the
+// Hugging Face LFS sha256 of onnx/model_quantized.onnx at this revision.
+export const MODEL_REVISION = "751bff37182d3f1213fa05d7196b954e230abad9";
+export const MODEL_ONNX_SHA256 = "afdb6f1a0e45b715d0bb9b11772f032c399babd23bfc31fed1c170afc848bdb1";
+const MODEL_ONNX_FILE = "onnx/model_quantized.onnx";
 export const EMBEDDING_DIM = 384;
+
+function sha256OfFile(path: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = createHash("sha256");
+    createReadStream(path).on("error", reject).on("data", (chunk) => hash.update(chunk)).on("end", () => resolve(hash.digest("hex")));
+  });
+}
+
+/** Refuse a cached model file whose digest isn't the pinned one. */
+export async function verifyCachedModel(cacheDir: string): Promise<boolean> {
+  const file = join(cacheDir, MODEL_ID, MODEL_ONNX_FILE);
+  if (!existsSync(file)) return false;
+  const digest = await sha256OfFile(file);
+  if (digest !== MODEL_ONNX_SHA256) throw new Error(`Embedding model digest mismatch: ${digest}`);
+  return true;
+}
 
 async function loadPipeline(): Promise<FeatureExtractionPipeline> {
   const { pipeline, env } = await import("@xenova/transformers");
-  // Respect a custom cache directory so Docker images can pre-bake the model.
-  if (process.env["HF_CACHE_DIR"]) {
-    env.cacheDir = process.env["HF_CACHE_DIR"];
+  // The image bakes the model into HF_CACHE_DIR (see the Dockerfile).
+  const cacheDir = process.env["HF_CACHE_DIR"];
+  if (cacheDir) {
+    env.cacheDir = cacheDir;
+    await verifyCachedModel(cacheDir);
   }
-  return (await pipeline("feature-extraction", MODEL_ID, { quantized: true })) as FeatureExtractionPipeline;
+  return (await pipeline("feature-extraction", MODEL_ID, { quantized: true, revision: MODEL_REVISION })) as FeatureExtractionPipeline;
+}
+
+/** Download the pinned model into `cacheDir` and check its digest (used at image build). */
+export async function prefetchEmbeddingModel(cacheDir: string): Promise<void> {
+  const { pipeline, env } = await import("@xenova/transformers");
+  env.cacheDir = cacheDir;
+  await pipeline("feature-extraction", MODEL_ID, { quantized: true, revision: MODEL_REVISION });
+  if (!(await verifyCachedModel(cacheDir))) throw new Error("Embedding model not found after download");
 }
 
 // ---------------------------------------------------------------------------
