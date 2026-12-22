@@ -131,6 +131,30 @@ describe("app label lookup", () => {
     expect(request.mock.calls.length).toBe(calls);
   });
 
+  it("does not back off from a labeler that never got a turn before the budget ran out", async () => {
+    // Five labelers, four read at a time: the four hang, so the fifth never starts.
+    const dids = ["a", "b", "c", "d", "e"].map((letter) => `did:plc:${letter.repeat(24)}`);
+    const fixtures = new Map(dids.map((did) => [did, fixture(did)]));
+    const last = dids[4]!;
+    const label = wire(await fixtures.get(last)!.emitter.emit({ uri: POST, val: "nudity" }));
+    const request = vi.fn(async (url: string | URL, _options: unknown, signal?: AbortSignal) => {
+      if (new URL(url).searchParams.get("sources") === last) return response({ labels: [label] });
+      return new Promise<Dispatcher.ResponseData>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    });
+    const lookup = new AppLabelLookup({
+      resolve: async (did) => fixtures.get(did)!.authority, request, now: () => NOW, requestBudgetMs: 50,
+    });
+    const first = await lookup.query(subjects(POST), dids);
+    expect(first.labelers.map((entry) => entry.status)).toEqual(["timeout", "timeout", "timeout", "timeout", "timeout"]);
+    expect(request.mock.calls.some(([url]) => new URL(url as string).searchParams.get("sources") === last)).toBe(false);
+    // The four slow ones are backed off; the one that never got a turn is read now.
+    const again = await lookup.query(subjects(POST), dids);
+    expect(again.labelers.map((entry) => entry.status)).toEqual(["backoff", "backoff", "backoff", "backoff", "ok"]);
+    expect(again.subjects[0]).toMatchObject({ labels: [{ src: last, val: "nudity" }], unavailable: dids.slice(0, 4) });
+  });
+
   it("fails closed on a label that does not verify, after re-reading the DID document once", async () => {
     const a = fixture(BSKY), impostor = fixture(BSKY);
     const forged = wire(await impostor.emitter.emit({ uri: POST, val: "!hide" }));

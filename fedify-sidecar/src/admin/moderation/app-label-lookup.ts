@@ -236,6 +236,8 @@ export class AppLabelLookup {
     const statuses = new Map<string, SubjectLabelerStatus>();
     const startedAt = this.now();
     const misses = new Map<string, ParsedSubject[]>();
+    // Labelers whose read began before the budget ran out (the rest waited behind the concurrency limit).
+    const started = new Set<string>();
 
     for (const labeler of labelers) {
       const fresh = new Map<string, EffectiveSubjectLabel[]>();
@@ -265,7 +267,7 @@ export class AppLabelLookup {
     }
 
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const work = this.readMisses(misses, answers, statuses, signal);
+    const work = this.readMisses(misses, answers, statuses, started, signal);
     const selfLabelWork = this.readSelf(subjects, signal);
     let selfLabels = new Map<string, HeldSelfLabels>();
     try {
@@ -285,10 +287,11 @@ export class AppLabelLookup {
 
     for (const labeler of misses.keys()) {
       if (!statuses.has(labeler)) {
-        // A labeler too slow for the budget is skipped for a while, like one that fails,
-        // so it does not cost every feed request the whole budget.
         statuses.set(labeler, "timeout");
-        this.recordFailure(labeler);
+        // A labeler too slow for the budget is skipped for a while, like one that fails,
+        // so it does not cost every feed request the whole budget. One that never got a turn
+        // (queued behind the concurrency limit) was not slow, so it is not backed off.
+        if (started.has(labeler)) this.recordFailure(labeler);
       }
     }
 
@@ -328,6 +331,7 @@ export class AppLabelLookup {
     misses: Map<string, ParsedSubject[]>,
     answers: Map<string, Map<string, EffectiveSubjectLabel[]>>,
     statuses: Map<string, SubjectLabelerStatus>,
+    started: Set<string>,
     signal: AbortSignal,
   ): Promise<void> {
     const queue = [...misses.entries()];
@@ -336,6 +340,7 @@ export class AppLabelLookup {
         const next = queue.shift();
         if (!next || signal.aborted) return;
         const [labeler, subjects] = next;
+        started.add(labeler);
         const target = answers.get(labeler)!;
         try {
           // Each checked chunk goes into this request's answer as soon as it is checked, so a
