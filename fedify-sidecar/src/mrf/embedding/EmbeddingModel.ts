@@ -41,7 +41,8 @@ function sha256OfFile(path: string): Promise<string> {
 
 /** Refuse a cached model file whose digest isn't the pinned one. */
 export async function verifyCachedModel(cacheDir: string): Promise<boolean> {
-  const file = join(cacheDir, MODEL_ID, MODEL_ONNX_FILE);
+  // transformers.js keeps a pinned (non-main) revision under its own folder.
+  const file = join(cacheDir, MODEL_ID, MODEL_REVISION, MODEL_ONNX_FILE);
   if (!existsSync(file)) return false;
   const digest = await sha256OfFile(file);
   if (digest !== MODEL_ONNX_SHA256) throw new Error(`Embedding model digest mismatch: ${digest}`);

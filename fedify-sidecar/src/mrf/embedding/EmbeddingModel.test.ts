@@ -24,8 +24,8 @@ describe("embedding model cache", () => {
 
   it("refuses a cached model whose digest is not the pinned one", async () => {
     const dir = tempDir();
-    mkdirSync(join(dir, "Xenova/all-MiniLM-L6-v2/onnx"), { recursive: true });
-    writeFileSync(join(dir, "Xenova/all-MiniLM-L6-v2/onnx/model_quantized.onnx"), "not the model");
+    mkdirSync(join(dir, "Xenova/all-MiniLM-L6-v2", MODEL_REVISION, "onnx"), { recursive: true });
+    writeFileSync(join(dir, "Xenova/all-MiniLM-L6-v2", MODEL_REVISION, "onnx/model_quantized.onnx"), "not the model");
     await expect(verifyCachedModel(dir)).rejects.toThrow(/digest mismatch/);
   });
 });
