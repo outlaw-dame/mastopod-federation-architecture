@@ -21,6 +21,7 @@ import { StreamEnvelopeSchema, type DurableStreamName, type StreamEnvelope } fro
 import { encodeBrokerObservationPosition, type BrokerObservationSource } from "./BrokerObservationPosition.js";
 import { buildPublicCanonicalEnvelope } from "./PublicCanonicalObservation.js";
 import { ensureRedpandaCompressionCodec } from "../streams/kafka-compression.js";
+import { audienceIncludesPublic } from "../utils/searchConsent.js";
 
 export interface FeedStreamKafkaConsumerOptions {
   brokers: string[];
@@ -31,6 +32,24 @@ export interface FeedStreamKafkaConsumerOptions {
   canonicalTopic: string;
   firehoseTopic: string;
   enabledStreams?: ReadonlyArray<DurableStreamName>;
+}
+
+/**
+ * Whether a Stream1/Stream2 event is unlisted: addressed to Public in `cc`
+ * only. Unlisted posts stay on the ActivityPub streams (they are federated
+ * public and their lifecycle events must stay symmetric; search already
+ * leaves them out, since it requires Public in `to`), but a live public or
+ * local timeline must not show them. The producer's own classification
+ * (meta.visibility) decides when present; older events without it are
+ * judged by the activity's addressing.
+ */
+export function isUnlistedStreamEvent(event: Record<string, unknown>, activity: Record<string, unknown>): boolean {
+  const meta = event["meta"];
+  const visibility = meta && typeof meta === "object" && !Array.isArray(meta)
+    ? (meta as Record<string, unknown>)["visibility"]
+    : undefined;
+  if (typeof visibility === "string") return visibility === "unlisted";
+  return !audienceIncludesPublic(activity["to"]) && audienceIncludesPublic(activity["cc"]);
 }
 
 export function buildActivityEnvelope(
@@ -44,6 +63,7 @@ export function buildActivityEnvelope(
   const ev = parsed as Record<string, unknown>;
   const activity = ev["activity"];
   if (!activity || typeof activity !== "object" || Array.isArray(activity)) return null;
+  if (isUnlistedStreamEvent(ev, activity as Record<string, unknown>)) return null;
   const eventId = (activity as Record<string, unknown>)["id"];
   // Never fabricate an observation timestamp from the consumer's clock.
   // A missing or invalid producer timestamp is not evidence of freshness.

@@ -464,6 +464,46 @@ function extractAnnounceObjectId(activity: Record<string, unknown>): string | nu
   return null;
 }
 
+function activityHasType(value: unknown, type: string): boolean {
+  return (Array.isArray(value) ? value : [value]).includes(type);
+}
+
+/**
+ * Whether an inbound activity removes content, and so needs a tombstone on
+ * ap.tombstones.v1, and which object the tombstone names.
+ *
+ * - Delete: always, whatever its addressing. A Delete sent only to followers
+ *   may still remove a post we indexed while it was public, and the tombstone
+ *   carries ids only, never content.
+ * - Undo of an inline Announce: the boost itself (the Announce's id) goes,
+ *   never the boosted post.
+ * - Undo of an inline Create: the created post (its object's id, else the
+ *   Create's id) goes.
+ * - Any other Undo (Like, Follow, Block, ...) removes no content and gets
+ *   none. An Undo that names its object by id alone does not say what it
+ *   withdraws, so it gets none either.
+ *
+ * Returns null when no tombstone is due; otherwise the object id (which may be
+ * undefined for a Delete with no usable object, as before).
+ */
+export function contentRemovalTombstone(activity: unknown): { objectId: string | undefined } | null {
+  if (!isRecord(activity)) return null;
+  const type = activity["type"];
+  if (activityHasType(type, "Delete")) {
+    return { objectId: refOfValue(activity["object"]) ?? undefined };
+  }
+  if (!activityHasType(type, "Undo")) return null;
+  const inner = activity["object"];
+  if (!isRecord(inner)) return null;
+  if (activityHasType(inner["type"], "Announce")) {
+    return { objectId: refOfValue(inner) ?? undefined };
+  }
+  if (activityHasType(inner["type"], "Create")) {
+    return { objectId: refOfValue(inner["object"]) ?? refOfValue(inner) ?? undefined };
+  }
+  return null;
+}
+
 function coerceStringArray(value: unknown): string[] {
   const values = Array.isArray(value) ? value : value === undefined || value === null ? [] : [value];
   return values
@@ -767,6 +807,32 @@ export class InboundWorker {
       logger.warn("AT projection failed (swallowed)", {
         envelopeId,
         error: err.message,
+      });
+    }
+  }
+
+  /**
+   * Publish the tombstone a content-removing activity needs (see
+   * contentRemovalTombstone), fault-isolated like the stream publications.
+   */
+  private async publishContentRemovalTombstone(
+    activity: unknown,
+    actorUri: string,
+    envelopeId: string,
+  ): Promise<void> {
+    const tombstone = contentRemovalTombstone(activity);
+    if (!tombstone) return;
+    try {
+      await this.redpanda.publishTombstone({
+        activityId: String((activity as Record<string, unknown>)["id"] ?? ""),
+        objectId: tombstone.objectId,
+        actorUri,
+        deletedAt: Date.now(),
+      });
+    } catch (err: any) {
+      logger.error("Failed to publish tombstone", {
+        envelopeId,
+        error: err?.message ?? String(err),
       });
     }
   }
@@ -1652,6 +1718,7 @@ export class InboundWorker {
         }
         // Canonical publisher (fault-isolated) for sidecar actor activities
         if (runProviderEffects) {
+          await this.publishContentRemovalTombstone(activity, verifiedActorUri, envelope.envelopeId);
           await this.invokeCanonicalPublisher(
             { activity, actorUri: verifiedActorUri, isPublic, isPrivate: !isPublic, isLocal: false },
             envelope.envelopeId,
@@ -1870,31 +1937,10 @@ export class InboundWorker {
               error: err.message,
             });
           }
-
-          // Step 6.1: Tombstone lifecycle activities that remove content.
-          const tombstoneTypes = new Set(["Delete", "Undo"]);
-          if (tombstoneTypes.has(String(activity.type))) {
-            try {
-              const objectId =
-                typeof activity.object === "string"
-                  ? activity.object
-                  : typeof activity.object?.id === "string"
-                    ? activity.object.id
-                    : undefined;
-              await this.redpanda.publishTombstone({
-                activityId: String(activity.id ?? ""),
-                objectId,
-                actorUri: verifiedActorUri,
-                deletedAt: Date.now(),
-              });
-            } catch (err: any) {
-              logger.error("Failed to publish tombstone", {
-                envelopeId: envelope.envelopeId,
-                error: err.message,
-              });
-            }
-          }
         }
+
+        // Step 6.1: Tombstone activities that remove content (ids only), public or not.
+        await this.publishContentRemovalTombstone(activity, verifiedActorUri, envelope.envelopeId);
 
         // Step 6.2: an edit that makes a public post private never enters the
         // public stream, so say (by id only) that the public copy must go.
@@ -2674,6 +2720,10 @@ export class InboundWorker {
           error: err.message,
         });
       }
+    }
+    // A Delete (or content Undo) sent to a sidecar actor's inbox removes content like any other.
+    if (runProviderEffects && d.attempt === 0) {
+      await this.publishContentRemovalTombstone(activity, verifiedActorUri, envelope.envelopeId);
     }
     // A post a relay passed on (the relay inbox): bring in its conversation and quoted post,
     // and for a hashtag relay's first post, look again later for replies.

@@ -572,7 +572,9 @@ describe("D: lifecycle activities correctly update or tombstone streams", () => 
   it.each(SUPPORTED_CREATE_OBJECT_TYPES)(
     "Undo(Create(%s)) → tombstone published for the original object",
     async (objectType) => {
-      const activity = makeActivity("Undo", objectType, "public");
+      // The Undo wraps the Create inline: only an Undo that says it withdraws content tombstones.
+      const create = makeActivity("Create", objectType, "public");
+      const activity = { ...makeActivity("Undo", null, "public"), object: create };
       await setupFixture(activity, ctx);
       await dispatchEvent(activity, ctx);
       assertRouting(ctx, {
@@ -581,7 +583,9 @@ describe("D: lifecycle activities correctly update or tombstone streams", () => 
         inbox: { forwarded: true },
         projection: { attempted: true },
       });
-      expect(ctx.redpanda.publishTombstone).toHaveBeenCalled();
+      expect(ctx.redpanda.publishTombstone).toHaveBeenCalledWith(
+        expect.objectContaining({ objectId: (create["object"] as { id: string }).id }),
+      );
     },
   );
 });

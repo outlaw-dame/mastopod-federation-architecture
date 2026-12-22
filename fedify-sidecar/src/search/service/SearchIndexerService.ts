@@ -139,6 +139,8 @@ export class SearchIndexerService {
   private readonly kafka: Kafka;
   private readonly consumer: Consumer;
   private readonly producer: Producer;
+  /** The configured Redpanda codec, used for the DLQ like every other sidecar producer. */
+  private readonly compression: ReturnType<typeof ensureRedpandaCompressionCodec>;
   private readonly bus: SearchEventBus;
   private readonly projector: ApSearchProjector;
   private readonly atProjector: AtSearchProjector;
@@ -168,7 +170,7 @@ export class SearchIndexerService {
     if (config.searchBackend !== 'opensearch') throw new Error('Search indexer requires the OpenSearch runtime');
     this.config = config;
     this.identityResolver = identityResolver ?? new PassThroughIdentityAliasResolver();
-    ensureRedpandaCompressionCodec();
+    this.compression = ensureRedpandaCompressionCodec();
     this.kafka = new Kafka({ clientId: config.clientId, brokers: config.brokers, logLevel: logLevel.WARN });
     this.consumer = this.kafka.consumer({ groupId: config.groupId });
     this.producer = this.kafka.producer();
@@ -649,7 +651,7 @@ export class SearchIndexerService {
       'search-dlq-attempts': String(attempts),
       'search-dlq-failed-at': new Date().toISOString(),
     };
-    await this.producer.send({ topic: this.config.dlqTopic, messages: [{ value: raw, headers }] });
+    await this.producer.send({ topic: this.config.dlqTopic, compression: this.compression, messages: [{ value: raw, headers }] });
   }
 
   private activateBackpressure(pause: () => () => void): void {
