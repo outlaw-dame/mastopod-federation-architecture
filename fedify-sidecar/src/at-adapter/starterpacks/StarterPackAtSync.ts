@@ -30,6 +30,12 @@
  *
  * The pack's avatar goes on the list record (the starterpack record has no avatar of its own), made into a PNG or
  * JPEG blob of at most 1,000,000 bytes in the curator's repo (StarterPackAvatarResolver).
+ *
+ * The same machinery keeps an owner's moderation lists (at-adapter/moderationlists) in their repo: a profile
+ * (AtListSyncProfile) says what differs. A moderation list is the list record (purpose `app.bsky.graph.defs#modlist`)
+ * and its items alone, with no starterpack record; its list record's key is derived from the Pod list's URI, so that
+ * is where a lost state is found again. Each kind keeps its own Redis state, locks and idempotency keys. Without a
+ * profile this is the starter pack sync, unchanged.
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -61,6 +67,44 @@ const STATE_PREFIX = 'at:starterpack:v1:';
 const LOCK_PREFIX = 'at:starterpack:v1:lock:';
 const ADOPT_ITEM_PAGES = 50;
 const PAGE_SIZE = 100;
+
+/**
+ * What sets one kind of synced list apart. The list, its items, the state, the lock, the pending-commit replay and the
+ * content hash are the same for every kind.
+ */
+export interface AtListSyncProfile {
+  /** Prefix of the idempotency keys and the canonical intent of each commit: `starterpack`, `modlist`. */
+  kind: string;
+  /** In messages: "starter pack", "moderation list". */
+  label: string;
+  /** In messages: who keeps the list ("curator", "owner"). */
+  ownerLabel: string;
+  /** The list record's purpose. */
+  purpose: string;
+  /** Redis key prefixes of the state and of the lock (distinct per kind). */
+  statePrefix: string;
+  lockPrefix: string;
+  /**
+   * Whether an `app.bsky.graph.starterpack` record names the list (written last, removed first). Its key is derived
+   * from the source URI (packRkeyFor), and a lost state is found again through it.
+   */
+  starterPackRecord: boolean;
+  /**
+   * The list record's key for a source URI, for a kind with no starterpack record: derived, so a lost state is found
+   * again at it. Without one the list gets a fresh TID.
+   */
+  listRkeyFor?: (sourceUri: string) => string;
+}
+
+export const STARTER_PACK_PROFILE: AtListSyncProfile = {
+  kind: 'starterpack',
+  label: 'starter pack',
+  ownerLabel: 'curator',
+  purpose: REFERENCE_LIST_PURPOSE,
+  statePrefix: STATE_PREFIX,
+  lockPrefix: LOCK_PREFIX,
+  starterPackRecord: true,
+};
 
 const FEED_URI_RE = /^at:\/\/(did:(?:plc:[a-z2-7]{24}|web:[A-Za-z0-9.%:-]{1,253}))\/app\.bsky\.feed\.generator\/([A-Za-z0-9._~:-]{1,512})$/;
 
@@ -171,19 +215,7 @@ export function parseStarterPackSyncRequest(body: unknown): StarterPackSyncReque
     throw new StarterPackInputError('createdAt must be an ISO 8601 date-time');
   }
 
-  const members: string[] = [];
-  const seen = new Set<string>();
-  for (const raw of data.members) {
-    const member = raw.trim();
-    if (member.startsWith('did:')) {
-      if (!isRepoDid(member)) throw new StarterPackInputError('members: a DID must be a did:plc or did:web');
-    } else if (!isHttpsUrl(member)) {
-      throw new StarterPackInputError('members: each member must be an https URL or a DID');
-    }
-    if (seen.has(member)) continue;
-    seen.add(member);
-    members.push(member);
-  }
+  const members = parseListMembers(data.members);
 
   // Feeds of the wrong shape are dropped (the pack still syncs); duplicates once.
   const feeds = [...new Set((data.feeds ?? []).map((feed) => feed.trim()).filter((feed) => FEED_URI_RE.test(feed)))];
@@ -201,20 +233,41 @@ export function parseStarterPackSyncRequest(body: unknown): StarterPackSyncReque
   };
 }
 
+/**
+ * Members as the Pod names them: a did:plc or did:web, or an https URL (a WebID or an ActivityPub actor), trimmed,
+ * duplicates once. Throws StarterPackInputError.
+ */
+export function parseListMembers(raw: string[]): string[] {
+  const members: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    const member = entry.trim();
+    if (member.startsWith('did:')) {
+      if (!isRepoDid(member)) throw new StarterPackInputError('members: a DID must be a did:plc or did:web');
+    } else if (!isHttpsUrl(member)) {
+      throw new StarterPackInputError('members: each member must be an https URL or a DID');
+    }
+    if (seen.has(member)) continue;
+    seen.add(member);
+    members.push(member);
+  }
+  return members;
+}
+
 function checkSameOrigin(curatorWebId: string, packUri: string): void {
   if (new URL(curatorWebId).origin !== new URL(packUri).origin) {
     throw new StarterPackInputError('packUri must be on the curator\'s own Pod provider');
   }
 }
 
-function describeZodError(error: z.ZodError): string {
+export function describeZodError(error: z.ZodError): string {
   const issue = error.issues[0];
   if (!issue) return 'invalid request';
   const path = issue.path.join('.');
   return issue.code === 'unrecognized_keys' ? `unknown field(s): ${issue.keys.join(', ')}` : `${path || 'body'}: ${issue.message}`;
 }
 
-function isHttpsUrl(value: string): boolean {
+export function isHttpsUrl(value: string): boolean {
   try {
     const url = new URL(value);
     return url.protocol === 'https:' && !url.username && !url.password && url.hostname.length > 0;
@@ -295,6 +348,8 @@ export interface StarterPackAtSyncDeps {
   /** While members are left out, an unchanged pack is looked at again after this long. Default 1 h. */
   leftOutRecheckMs?: number;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
+  /** Which kind of list this keeps; default STARTER_PACK_PROFILE. */
+  profile?: AtListSyncProfile;
 }
 
 const RELEASE_LOCK_SCRIPT = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
@@ -317,8 +372,13 @@ export class StarterPackAtSync {
   private readonly memberConcurrency: number;
   private readonly leftOutRecheckMs: number;
   private readonly currentLease = new AsyncLocalStorage<PackLease>();
+  private readonly profile: AtListSyncProfile;
 
   public constructor(private readonly deps: StarterPackAtSyncDeps) {
+    this.profile = deps.profile ?? STARTER_PACK_PROFILE;
+    if (!this.profile.starterPackRecord && !this.profile.listRkeyFor) {
+      throw new Error('a list sync with no starterpack record needs listRkeyFor');
+    }
     this.now = deps.now ?? (() => new Date());
     this.lockTtlMs = deps.lockTtlMs ?? 120_000;
     this.memberConcurrency = Math.max(1, deps.memberConcurrency ?? 10);
@@ -332,10 +392,10 @@ export class StarterPackAtSync {
    */
   public async sync(request: StarterPackSyncRequest): Promise<StarterPackSyncResult> {
     const packKey = sha256(request.packUri);
-    const lockKey = `${LOCK_PREFIX}${packKey}`;
+    const lockKey = `${this.profile.lockPrefix}${packKey}`;
     const token = randomUUID();
     const locked = await this.deps.redis.set(lockKey, token, 'PX', this.lockTtlMs, 'NX');
-    if (locked !== 'OK') throw new StarterPackSyncBusyError();
+    if (locked !== 'OK') throw new StarterPackSyncBusyError(`Another sync of this ${this.profile.label} is running`);
     const lease: PackLease = { packKey, key: lockKey, token, lost: false };
     // Keep the lock while a slow commit runs; once it is lost, no further write is made (ensureLease).
     const renewal = setInterval(() => {
@@ -345,7 +405,7 @@ export class StarterPackAtSync {
     try {
       const state = await this.readState(packKey);
       if (state && state.curatorWebId !== request.curatorWebId) {
-        throw new StarterPackInputError('this starter pack is synced for another curator');
+        throw new StarterPackInputError(`this ${this.profile.label} is synced for another ${this.profile.ownerLabel}`);
       }
       return await this.currentLease.run(lease, () => (request.deleted
         ? this.remove(packKey, state, request)
@@ -353,7 +413,7 @@ export class StarterPackAtSync {
     } finally {
       clearInterval(renewal);
       if (!lease.lost) await this.deps.redis.eval(RELEASE_LOCK_SCRIPT, 1, lockKey, token).catch((error: unknown) => {
-        this.deps.logger?.warn('Starter pack sync lock could not be released (it expires on its own)', {
+        this.deps.logger?.warn(`${capitalize(this.profile.label)} sync lock could not be released (it expires on its own)`, {
           error: error instanceof Error ? error.message : String(error),
         });
       });
@@ -371,7 +431,7 @@ export class StarterPackAtSync {
     if (!target && (await this.inactiveHere(state.did))) throw new StarterPackRepoUnwritableError();
     if (target) await this.removeRecords(packKey, state, target);
     await this.ensureLease(packKey);
-    await this.deps.redis.del(stateKey(packKey));
+    await this.deps.redis.del(this.stateKey(packKey));
     return { state: 'removed' };
   }
 
@@ -394,7 +454,7 @@ export class StarterPackAtSync {
     if (curator.status !== 'active') throw new StarterPackRepoUnwritableError();
     await this.removeRecords(packKey, adopted.state, curator, adopted.strays);
     await this.ensureLease(packKey);
-    await this.deps.redis.del(stateKey(packKey));
+    await this.deps.redis.del(this.stateKey(packKey));
     return { state: 'removed' };
   }
 
@@ -443,7 +503,7 @@ export class StarterPackAtSync {
       const old = await this.managedTarget(state.did);
       if (old) await this.removeRecords(packKey, state, old);
       await this.ensureLease(packKey);
-      await this.deps.redis.del(stateKey(packKey));
+      await this.deps.redis.del(this.stateKey(packKey));
       state = null;
     }
 
@@ -458,7 +518,7 @@ export class StarterPackAtSync {
     }));
     const nowMs = this.now().getTime();
     if (
-      state && state.contentHash === contentHash && state.listRkey && state.packRkey
+      state && state.contentHash === contentHash && state.listRkey && (state.packRkey || !this.profile.starterPackRecord)
       && (state.leftOut === 0 || (state.checkedAt !== null && nowMs - Date.parse(state.checkedAt) < this.leftOutRecheckMs))
     ) {
       return publishedResult(state);
@@ -506,9 +566,9 @@ export class StarterPackAtSync {
     const ops: PlannedOp[] = [];
     const createdAt = request.createdAt;
 
-    const listRkey = state.listRkey ?? nextTid(this.now().getTime());
+    const listRkey = state.listRkey ?? this.profile.listRkeyFor?.(request.packUri) ?? nextTid(this.now().getTime());
     const listUri = `at://${did}/${LIST_COLLECTION}/${listRkey}`;
-    const list = listRecord(request, avatarBlob);
+    const list = listRecord(request, avatarBlob, this.profile.purpose);
     const listHash = sha256(JSON.stringify(list));
     if (!state.listRkey || state.listHash !== listHash) {
       ops.push({
@@ -541,6 +601,7 @@ export class StarterPackAtSync {
       });
     }
 
+    if (!this.profile.starterPackRecord) return ops;
     const packRkey = state.packRkey ?? packRkeyFor(request.packUri);
     const pack = starterPackRecord(request, listUri, createdAt);
     const packHash = sha256(JSON.stringify(pack));
@@ -623,13 +684,20 @@ export class StarterPackAtSync {
     const podRepo = this.deps.podRepo;
     if (!podRepo) return null;
 
-    // The pack's record has a key of its own (packRkeyFor): it is this pack's, or there is none.
-    const packRkey = packRkeyFor(request.packUri);
+    // The pack's record has a key of its own (packRkeyFor): it is this pack's, or there is none. A kind with no
+    // starterpack record derives its list record's key instead (listRkeyFor), with the same guarantee.
+    const packRkey = this.profile.starterPackRecord ? packRkeyFor(request.packUri) : null;
     let listRkey: string | null = null;
     try {
-      const record = await podRepo.getRecord(did, STARTERPACK_COLLECTION, packRkey);
-      const value = record.value && typeof record.value === 'object' ? (record.value as Record<string, unknown>) : {};
-      listRkey = typeof value['list'] === 'string' ? parseOwnRecordUri(value['list'], did, LIST_COLLECTION) : null;
+      if (packRkey) {
+        const record = await podRepo.getRecord(did, STARTERPACK_COLLECTION, packRkey);
+        const value = record.value && typeof record.value === 'object' ? (record.value as Record<string, unknown>) : {};
+        listRkey = typeof value['list'] === 'string' ? parseOwnRecordUri(value['list'], did, LIST_COLLECTION) : null;
+      } else {
+        const derived = this.profile.listRkeyFor!(request.packUri);
+        await podRepo.getRecord(did, LIST_COLLECTION, derived);
+        listRkey = derived;
+      }
     } catch (error) {
       if (error instanceof PodRepoError && error.status === 404) return null;
       throw error;
@@ -659,9 +727,10 @@ export class StarterPackAtSync {
       cursor = result.cursor;
     }
 
-    this.deps.logger?.warn('Starter pack state was missing; adopted the records already in the repository', {
+    this.deps.logger?.warn(`${capitalize(this.profile.label)} state was missing; adopted the records already in the repository`, {
       did,
       packRkey,
+      listRkey,
       items: Object.keys(items).length,
     });
     return {
@@ -712,7 +781,7 @@ export class StarterPackAtSync {
   private async commitChunk(packKey: string, state: PackStateCore, chunk: PlannedOp[], next: PackStateCore, target: IdentityBinding): Promise<void> {
     let ops = chunk;
     for (let attempt = 0; ; attempt += 1) {
-      const idempotencyKey = newIdempotencyKey();
+      const idempotencyKey = newIdempotencyKey(this.profile.kind);
       await this.writeState(packKey, { ...state, pending: { idempotencyKey, ops, next } });
       try {
         await this.commitOps(target, ops, idempotencyKey, state.packUri);
@@ -756,10 +825,11 @@ export class StarterPackAtSync {
     await this.ensureLease(sha256(packUri));
     const did = target.atprotoDid!;
     const emittedAt = this.now().toISOString();
-    // Origin metadata: the pack is the Pod's (it is federated over ActivityPub by the Pod itself), so nothing reading
-    // these commits turns them back into ActivityPub. Deterministic, so a replayed commit is byte-for-byte the same.
+    // Origin metadata: the pack (or list) is the Pod's (it is federated over ActivityPub by the Pod itself), so nothing
+    // reading these commits turns them back into ActivityPub. Deterministic, so a replayed commit is byte-for-byte the
+    // same.
     const bridge: AtRepoBridgeMetadata = {
-      canonicalIntentId: `starterpack:${sha256(packUri)}`,
+      canonicalIntentId: `${this.profile.kind}:${sha256(packUri)}`,
       sourceProtocol: 'activitypub',
       provenance: {
         originProtocol: 'activitypub',
@@ -796,7 +866,7 @@ export class StarterPackAtSync {
     if (lifecycle && blobPlan) {
       await lifecycle.releaseWrites(blobPlan).catch((error: unknown) => {
         // The commit is saved; this only keeps bytes longer than needed. Do not fail a sync that landed.
-        this.deps.logger?.warn('Starter pack sync could not release blobs no record uses any more', {
+        this.deps.logger?.warn(`${capitalize(this.profile.label)} sync could not release blobs no record uses any more`, {
           did,
           error: error instanceof Error ? error.message : String(error),
         });
@@ -820,31 +890,35 @@ export class StarterPackAtSync {
    */
   private async ensureLease(packKey: string): Promise<void> {
     const lease = this.currentLease.getStore();
-    if (!lease || lease.packKey !== packKey) throw new Error('starter pack write outside its own sync');
+    if (!lease || lease.packKey !== packKey) throw new Error(`${this.profile.label} write outside its own sync`);
     let held = false;
     try {
       held = await this.renewLease(lease);
     } catch {
       lease.lost = true; // cannot tell: treat as lost rather than risk a write another sync does not expect
     }
-    if (!held) throw new StarterPackSyncBusyError('This sync lost the starter pack lock partway; it stopped writing');
+    if (!held) throw new StarterPackSyncBusyError(`This sync lost the ${this.profile.label} lock partway; it stopped writing`);
   }
 
   // ---- state io -----------------------------------------------------------
 
   private async readState(packKey: string): Promise<PackState | null> {
-    const raw = await this.deps.redis.get(stateKey(packKey));
+    const raw = await this.deps.redis.get(this.stateKey(packKey));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as PackState;
     if (!parsed || parsed.v !== 1 || typeof parsed.did !== 'string') {
-      throw new Error('Starter pack state is unreadable');
+      throw new Error(`${capitalize(this.profile.label)} state is unreadable`);
     }
     return parsed;
   }
 
   private async writeState(packKey: string, state: PackState): Promise<void> {
     await this.ensureLease(packKey);
-    await this.deps.redis.set(stateKey(packKey), JSON.stringify(state));
+    await this.deps.redis.set(this.stateKey(packKey), JSON.stringify(state));
+  }
+
+  private stateKey(packKey: string): string {
+    return `${this.profile.statePrefix}${packKey}`;
   }
 }
 
@@ -855,15 +929,17 @@ export class StarterPackAtSync {
 /**
  * The list record. Its name is held to 64 characters and 64 bytes (the list lexicon's `name` maxLength is 64), its
  * description to 300 graphemes / 3000 bytes. The pack's avatar, as a blob in the curator's repo, is its `avatar`.
+ * A starter pack's list is a reference list; a moderation list passes its own purpose.
  */
 export function listRecord(
   request: Pick<StarterPackPublishRequest, 'name' | 'description' | 'createdAt'>,
   avatarBlob: unknown | null = null,
+  purpose: string = REFERENCE_LIST_PURPOSE,
 ): Record<string, unknown> {
   const description = request.description ? truncateText(request.description, 300, 3000) : '';
   return {
     $type: LIST_COLLECTION,
-    purpose: REFERENCE_LIST_PURPOSE,
+    purpose,
     name: truncateText(request.name, 64, 64),
     ...(description ? { description } : {}),
     ...(avatarBlob ? { avatar: avatarBlob } : {}),
@@ -955,7 +1031,7 @@ function publishedResult(state: PackStateCore): StarterPackSyncResult {
   return {
     state: 'published',
     listUri: `at://${state.did}/${LIST_COLLECTION}/${state.listRkey}`,
-    starterPackUri: `at://${state.did}/${STARTERPACK_COLLECTION}/${state.packRkey}`,
+    ...(state.packRkey ? { starterPackUri: `at://${state.did}/${STARTERPACK_COLLECTION}/${state.packRkey}` } : {}),
     included: state.included,
     leftOut: state.leftOut,
   };
@@ -994,8 +1070,12 @@ function parseOwnRecordUri(uri: string, did: string, collection: string): string
  * A fresh key for each new commit: the same writes made again later (a name changed back, say) are a new commit, not
  * a replay of an old receipt. Only a replay of a pending commit reuses its saved key.
  */
-function newIdempotencyKey(): string {
-  return `starterpack:${randomUUID()}`;
+function newIdempotencyKey(kind: string): string {
+  return `${kind}:${randomUUID()}`;
+}
+
+function capitalize(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 /**
@@ -1004,10 +1084,6 @@ function newIdempotencyKey(): string {
  */
 export function packRkeyFor(packUri: string): string {
   return tidFromHash(sha256(`starterpack:${packUri}`));
-}
-
-function stateKey(packKey: string): string {
-  return `${STATE_PREFIX}${packKey}`;
 }
 
 function listRef(packUri: string): string {

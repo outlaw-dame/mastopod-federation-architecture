@@ -10,6 +10,9 @@
  *   POST /xrpc/app.bsky.graph.muteActor       { actor }
  *   POST /xrpc/app.bsky.graph.unmuteActor     { actor }
  *   GET  /xrpc/app.bsky.graph.getMutes?limit=&cursor= -> { mutes, cursor? }
+ *   POST /xrpc/app.bsky.graph.muteActorList   { list }   (a moderation list's at:// URI)
+ *   POST /xrpc/app.bsky.graph.unmuteActorList { list }
+ *   GET  /xrpc/app.bsky.graph.getListMutes?limit=&cursor= -> { lists, cursor? }
  *   POST /xrpc/app.bsky.bookmark.createBookmark { uri, cid }
  *   POST /xrpc/app.bsky.bookmark.deleteBookmark { uri }
  *   GET  /xrpc/app.bsky.bookmark.getBookmarks?limit=&cursor= -> { bookmarks, cursor? }
@@ -23,6 +26,7 @@ import { AtMuteError, type AtMuteService } from './AtMuteService.js';
 export const AT_PRIVATE_STATE_GET_ROUTES = [
   '/xrpc/app.bsky.actor.getPreferences',
   '/xrpc/app.bsky.graph.getMutes',
+  '/xrpc/app.bsky.graph.getListMutes',
   '/xrpc/app.bsky.bookmark.getBookmarks',
 ] as const;
 
@@ -30,6 +34,8 @@ export const AT_PRIVATE_STATE_POST_ROUTES = [
   '/xrpc/app.bsky.actor.putPreferences',
   '/xrpc/app.bsky.graph.muteActor',
   '/xrpc/app.bsky.graph.unmuteActor',
+  '/xrpc/app.bsky.graph.muteActorList',
+  '/xrpc/app.bsky.graph.unmuteActorList',
   '/xrpc/app.bsky.bookmark.createBookmark',
   '/xrpc/app.bsky.bookmark.deleteBookmark',
 ] as const;
@@ -41,13 +47,16 @@ export interface AtPrivateStateResult {
 
 const HEADERS = { 'cache-control': 'no-store' };
 
+type AtMutesUsed = Pick<AtMuteService, 'muteActor' | 'unmuteActor' | 'getMutes'>
+  & Partial<Pick<AtMuteService, 'muteActorList' | 'unmuteActorList' | 'getListMutes'>>;
+
 export class AtPrivateStateXrpc {
   public readonly headers = HEADERS;
 
   public constructor(
     private readonly deps: {
       preferences: Pick<AtActorPreferencesService, 'getPreferences' | 'putPreferences'>;
-      mutes?: Pick<AtMuteService, 'muteActor' | 'unmuteActor' | 'getMutes'>;
+      mutes?: AtMutesUsed;
       bookmarks?: Pick<AtBookmarkService, 'createBookmark' | 'deleteBookmark' | 'getBookmarks'>;
       logger?: { warn(message: string, meta?: Record<string, unknown>): void };
     },
@@ -72,6 +81,17 @@ export class AtPrivateStateXrpc {
           return {
             status: 200,
             body: await this.requireMutes().getMutes(caller, { limit: input['limit'], cursor: input['cursor'] }),
+          };
+        case '/xrpc/app.bsky.graph.muteActorList':
+          await this.requireListMutes().muteActorList!(caller, input['list']);
+          return { status: 200, body: {} };
+        case '/xrpc/app.bsky.graph.unmuteActorList':
+          await this.requireListMutes().unmuteActorList!(caller, input['list']);
+          return { status: 200, body: {} };
+        case '/xrpc/app.bsky.graph.getListMutes':
+          return {
+            status: 200,
+            body: await this.requireListMutes().getListMutes!(caller, { limit: input['limit'], cursor: input['cursor'] }),
           };
         case '/xrpc/app.bsky.bookmark.createBookmark':
           await this.requireBookmarks().createBookmark(caller, { uri: input['uri'], cid: input['cid'] });
@@ -99,9 +119,17 @@ export class AtPrivateStateXrpc {
     }
   }
 
-  private requireMutes(): Pick<AtMuteService, 'muteActor' | 'unmuteActor' | 'getMutes'> {
+  private requireMutes(): AtMutesUsed {
     if (!this.deps.mutes) throw new AtMuteError(501, 'MethodNotImplemented', 'Mutes are not available on this server');
     return this.deps.mutes;
+  }
+
+  private requireListMutes(): AtMutesUsed {
+    const mutes = this.requireMutes();
+    if (!mutes.muteActorList || !mutes.unmuteActorList || !mutes.getListMutes) {
+      throw new AtMuteError(501, 'MethodNotImplemented', 'Mute lists are not available on this server');
+    }
+    return mutes;
   }
 
   private requireBookmarks(): Pick<AtBookmarkService, 'createBookmark' | 'deleteBookmark' | 'getBookmarks'> {

@@ -12,8 +12,9 @@ export type AtRepoCollection =
   | 'org.activitypods.emojiReaction';
 
 /**
- * A starter pack's ATProto form (at-adapter/starterpacks): written straight to the repo by the starter-pack sync,
- * never through the projection worker or the alias store, so kept apart from AtRepoCollection.
+ * A starter pack's ATProto form (at-adapter/starterpacks), and a moderation list's (at-adapter/moderationlists, list
+ * and items only): written straight to the repo by the list sync, never through the projection worker or the alias
+ * store, so kept apart from AtRepoCollection.
  */
 export type AtStarterPackCollection =
   | 'app.bsky.graph.list'
