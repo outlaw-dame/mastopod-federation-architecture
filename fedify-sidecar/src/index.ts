@@ -296,7 +296,7 @@ import { resolveMrfBootstrapProfile } from "./admin/mrf/community-safety-profile
 import { resolveDefaultAtLabelers } from "./admin/moderation/default-labelers.js";
 import { AppLabelLookup } from "./admin/moderation/app-label-lookup.js";
 import { OpenSearchDocumentStore } from "./feed/OpenSearchDocumentStore.js";
-import { LabelerDefinitionsReader } from "./admin/moderation/app-labeler-definitions.js";
+import { LabelerDefinitionsReader, labelerReadConcurrencyFor } from "./admin/moderation/app-labeler-definitions.js";
 import { registerAppLabelRoutes } from "./admin/moderation/app-label-routes.js";
 import { registerModerationBridgeIntegration } from "./admin/moderation/integration.js";
 import type { ModerationBridgeStore } from "./admin/moderation/types.js";
@@ -2866,6 +2866,9 @@ async function main() {
           }),
           definitions: new LabelerDefinitionsReader({
             getRecord: (did, collection, rkey) => labelerRepoReader.getRecord(did, collection, rkey),
+            // Below the repo reader's in-flight cap, so up to 20 uncached labelers queue here
+            // instead of being refused there (and wrongly backed off).
+            maxConcurrentReads: labelerReadConcurrencyFor(labelerRepoReader.maxRequestsInFlight),
           }),
           logger: { error: (message, meta) => logger.error(meta || {}, message) },
         });

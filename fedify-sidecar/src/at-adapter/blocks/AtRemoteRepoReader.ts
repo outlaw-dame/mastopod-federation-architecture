@@ -22,13 +22,26 @@ import { isValidRkey } from './AtBlockListUris.js';
 export type AtRemoteRepoErrorCode = 'unresolvable' | 'rate_limited' | 'unavailable' | 'invalid_response';
 
 export class AtRemoteRepoError extends Error {
+  /**
+   * True when this reader refused the request itself (its in-flight cap or a host's request
+   * budget) and nothing was sent: the remote repo was not asked, so it has not failed.
+   */
+  public readonly local: boolean;
+
   public constructor(
     public readonly code: AtRemoteRepoErrorCode,
     message: string,
+    options: { local?: boolean } = {},
   ) {
     super(message);
     this.name = 'AtRemoteRepoError';
+    this.local = options.local === true;
   }
+}
+
+/** Whether an error is this reader's own capacity refusal (nothing was sent to the remote repo). */
+export function isLocalAtRemoteRepoRejection(error: unknown): boolean {
+  return error instanceof AtRemoteRepoError && error.local;
 }
 
 export interface AtRemoteRecord {
@@ -132,6 +145,11 @@ export class HttpAtRemoteRepoReader implements AtRemoteRepoReader {
     this.rateLimiter = options.rateLimiter ?? new HostRateLimiter({ capacity: 20, refillPerSecond: 5 });
   }
 
+  /** How many requests this reader sends at once; more are refused locally. */
+  get maxRequestsInFlight(): number {
+    return this.maxInFlight;
+  }
+
   async listRecords(
     did: string,
     collection: string,
@@ -223,10 +241,10 @@ export class HttpAtRemoteRepoReader implements AtRemoteRepoReader {
 
   private async request(url: URL): Promise<AtRemoteJsonResponse> {
     if (this.inFlight >= this.maxInFlight) {
-      throw new AtRemoteRepoError('rate_limited', 'Too many remote repo requests in flight');
+      throw new AtRemoteRepoError('rate_limited', 'Too many remote repo requests in flight', { local: true });
     }
     if (!this.rateLimiter.tryAcquire(url.host)) {
-      throw new AtRemoteRepoError('rate_limited', `Request budget for ${url.host} is spent for now`);
+      throw new AtRemoteRepoError('rate_limited', `Request budget for ${url.host} is spent for now`, { local: true });
     }
     this.inFlight += 1;
     try {

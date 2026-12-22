@@ -4,7 +4,8 @@ import Fastify from "fastify";
 import type { Dispatcher } from "undici";
 import { describe, expect, it, vi } from "vitest";
 import { AppLabelLookup, parseLabelSubject, parseLabelerDids } from "./app-label-lookup.js";
-import { LabelerDefinitionsReader, parseLabelerPolicies } from "./app-labeler-definitions.js";
+import { HttpAtRemoteRepoReader, AtRemoteRepoError } from "../../at-adapter/blocks/AtRemoteRepoReader.js";
+import { LabelerDefinitionsReader, labelerReadConcurrencyFor, parseLabelerPolicies } from "./app-labeler-definitions.js";
 import { registerAppLabelRoutes } from "./app-label-routes.js";
 import { readLabelQueryPage } from "./external-label-snapshot.js";
 import { createAtLabelEmitter } from "./label-emitter.js";
@@ -307,6 +308,85 @@ describe("labeler definitions", () => {
     expect(first.map((view) => view.status)).toEqual(["ok", "unavailable"]);
     const second = await reader.read([BSKY, BLACKSKY]);
     expect(second.map((view) => view.status)).toEqual(["ok", "backoff"]);
+    expect(getRecord).toHaveBeenCalledTimes(2);
+  });
+
+  const labelerDids = (count: number) =>
+    Array.from({ length: count }, (_, index) => `did:plc:${"a".repeat(22)}${"abcdefghijklmnopqrstuvwxyz"[Math.floor(index / 26)]}${"abcdefghijklmnopqrstuvwxyz"[index % 26]}`);
+
+  it("reads 20 uncached labelers through the repo reader without its in-flight cap refusing any", async () => {
+    let inFlight = 0;
+    let peak = 0;
+    const repo = new HttpAtRemoteRepoReader({
+      resolvePdsEndpoint: async (did) => `https://${did.slice(-2)}.pds.example`,
+      fetchJson: async (url) => {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        inFlight -= 1;
+        const did = url.searchParams.get("repo")!;
+        return { status: 200, body: { uri: `at://${did}/app.bsky.labeler.service/self`, cid: null, value: record } };
+      },
+    });
+    expect(repo.maxRequestsInFlight).toBe(16);
+    const reader = new LabelerDefinitionsReader({
+      getRecord: (did, collection, rkey) => repo.getRecord(did, collection, rkey),
+      maxConcurrentReads: labelerReadConcurrencyFor(repo.maxRequestsInFlight),
+    });
+    const dids = labelerDids(20);
+    // Two requests at once share the limit (and the reads of the same labelers).
+    const [first, second] = await Promise.all([reader.read(dids), reader.read(dids)]);
+    expect(first.every((view) => view.status === "ok")).toBe(true);
+    expect(second.every((view) => view.status === "ok")).toBe(true);
+    expect(peak).toBeLessThanOrEqual(8);
+    expect(peak).toBeLessThan(repo.maxRequestsInFlight);
+  });
+
+  it("keeps the concurrency limit below the reader's cap", () => {
+    expect(labelerReadConcurrencyFor(16)).toBe(8);
+    expect(labelerReadConcurrencyFor(8)).toBe(6);
+    expect(labelerReadConcurrencyFor(4)).toBe(3);
+    expect(labelerReadConcurrencyFor(2)).toBe(1);
+    expect(labelerReadConcurrencyFor(1)).toBe(1);
+  });
+
+  it("does not back off a labeler the repo reader refused locally for capacity", async () => {
+    let refuse = true;
+    const getRecord = vi.fn(async () => {
+      if (refuse) throw new AtRemoteRepoError("rate_limited", "Too many remote repo requests in flight", { local: true });
+      return { value: record };
+    });
+    const reader = new LabelerDefinitionsReader({ getRecord, now: () => NOW });
+    expect((await reader.read([BSKY])).map((view) => view.status)).toEqual(["unavailable"]);
+    refuse = false;
+    expect((await reader.read([BSKY])).map((view) => view.status)).toEqual(["ok"]);
+    expect(getRecord).toHaveBeenCalledTimes(2);
+    // A remote failure (not local) still backs off.
+    const failing = new LabelerDefinitionsReader({
+      getRecord: async () => { throw new AtRemoteRepoError("rate_limited", "429 from the PDS"); }, now: () => NOW,
+    });
+    await failing.read([BSKY]);
+    expect((await failing.read([BSKY])).map((view) => view.status)).toEqual(["backoff"]);
+  });
+
+  it("skips, without backing off, a queued labeler whose turn comes after the budget", async () => {
+    let now = NOW;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const getRecord = vi.fn(async (did: string) => {
+      if (did === BSKY) await gate;
+      return { value: record };
+    });
+    const reader = new LabelerDefinitionsReader({ getRecord, now: () => now, maxConcurrentReads: 1 });
+    const first = await reader.read([BSKY, BLACKSKY], 50);
+    expect(first.map((view) => view.status)).toEqual(["timeout", "timeout"]);
+    now += 1_000;
+    release();
+    await vi.waitFor(() => expect(getRecord).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(getRecord).toHaveBeenCalledTimes(1);
+    const second = await reader.read([BSKY, BLACKSKY]);
+    expect(second.map((view) => view.status)).toEqual(["ok", "ok"]);
     expect(getRecord).toHaveBeenCalledTimes(2);
   });
 });

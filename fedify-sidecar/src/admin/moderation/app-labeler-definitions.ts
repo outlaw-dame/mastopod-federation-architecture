@@ -11,9 +11,12 @@
  * declared in labeler records, so they come back separately, with the behaviour
  * @atproto/api's moderation code gives them.
  *
- * Cached per labeler (1 hour by default, a failed read backs off), read in
- * parallel within the caller's time budget.
+ * Cached per labeler (1 hour by default, a failed read backs off), read a few
+ * at a time (below the repo reader's own in-flight cap, shared by every request)
+ * within the caller's time budget. A read the repo reader refuses locally (its
+ * own capacity, nothing sent) is not the labeler's failure and is not backed off.
  */
+import { isLocalAtRemoteRepoRejection } from "../../at-adapter/blocks/AtRemoteRepoReader.js";
 import { cleanText } from "../../utils/textSanitize.js";
 
 export type LabelSeverity = "inform" | "alert" | "none";
@@ -72,6 +75,22 @@ export interface LabelerDefinitionsReaderOptions {
   backoffBaseMs?: number;
   backoffMaxMs?: number;
   maxEntries?: number;
+  /**
+   * Labeler records read at once, across all requests. Keep it below the in-flight cap of the
+   * reader behind getRecord, so this reader's own reads are never refused for capacity.
+   */
+  maxConcurrentReads?: number;
+  /** Whether getRecord's error is a local capacity refusal (nothing sent), not the labeler failing. */
+  isLocalRejection?: (error: unknown) => boolean;
+}
+
+/** Concurrent labeler reads by default: half the repo reader's default in-flight cap of 16. */
+export const DEFAULT_LABELER_DEFINITION_READS = 8;
+
+/** A concurrency limit safely below a reader's in-flight cap (leaves room for a quarter of it, at least one). */
+export function labelerReadConcurrencyFor(readerMaxInFlight: number): number {
+  const cap = Math.max(1, Math.floor(readerMaxInFlight));
+  return Math.max(1, Math.min(DEFAULT_LABELER_DEFINITION_READS, cap - Math.max(1, Math.ceil(cap / 4))));
 }
 
 const CUSTOM_VALUE = /^[a-z-]{1,100}$/u;
@@ -132,15 +151,26 @@ interface CacheEntry {
   view: LabelerDefinitionsView;
 }
 
+interface PendingLoad {
+  promise: Promise<LabelerDefinitionsView>;
+  /** The latest deadline of the requests waiting for it; a load that gets its turn after it is skipped. */
+  deadline: number;
+}
+
 export class LabelerDefinitionsReader {
   private readonly cache = new Map<string, CacheEntry>();
   private readonly failures = new Map<string, { until: number; count: number }>();
+  private readonly pending = new Map<string, PendingLoad>();
+  private readonly waiting: Array<() => void> = [];
+  private active = 0;
   private readonly now: () => number;
   private readonly ttlMs: number;
   private readonly notFoundTtlMs: number;
   private readonly backoffBaseMs: number;
   private readonly backoffMaxMs: number;
   private readonly maxEntries: number;
+  private readonly maxConcurrentReads: number;
+  private readonly isLocalRejection: (error: unknown) => boolean;
 
   constructor(private readonly options: LabelerDefinitionsReaderOptions) {
     this.now = options.now ?? Date.now;
@@ -149,12 +179,17 @@ export class LabelerDefinitionsReader {
     this.backoffBaseMs = Math.max(100, options.backoffBaseMs ?? 60_000);
     this.backoffMaxMs = Math.max(this.backoffBaseMs, options.backoffMaxMs ?? 30 * 60_000);
     this.maxEntries = Math.max(16, options.maxEntries ?? 1_000);
+    const reads = options.maxConcurrentReads ?? DEFAULT_LABELER_DEFINITION_READS;
+    this.maxConcurrentReads = Number.isFinite(reads) ? Math.max(1, Math.floor(reads)) : DEFAULT_LABELER_DEFINITION_READS;
+    this.isLocalRejection = options.isLocalRejection ?? isLocalAtRemoteRepoRejection;
   }
 
   async read(dids: readonly string[], budgetMs = 3_000): Promise<LabelerDefinitionsView[]> {
     const views = new Map<string, LabelerDefinitionsView>();
-    const pending: Array<Promise<void>> = [];
+    const waits: Array<Promise<void>> = [];
     const now = this.now();
+    const budget = Math.max(50, budgetMs);
+    const deadline = now + budget;
     for (const did of dids) {
       const cached = this.cache.get(did);
       if (cached && cached.expiresAt > now) {
@@ -166,17 +201,55 @@ export class LabelerDefinitionsReader {
         views.set(did, empty(did, "backoff"));
         continue;
       }
-      pending.push(this.load(did).then((view) => { views.set(did, view); }));
+      waits.push(this.loadQueued(did, deadline).then((view) => { views.set(did, view); }));
     }
-    if (pending.length > 0) {
+    if (waits.length > 0) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
-        Promise.allSettled(pending),
-        new Promise<void>((resolve) => { timer = setTimeout(resolve, Math.max(50, budgetMs)); }),
+        Promise.allSettled(waits),
+        new Promise<void>((resolve) => { timer = setTimeout(resolve, budget); }),
       ]);
       if (timer !== undefined) clearTimeout(timer);
     }
     return dids.map((did) => views.get(did) ?? empty(did, "timeout"));
+  }
+
+  /** One read per labeler at a time (requests share it), behind the concurrency limit. */
+  private loadQueued(did: string, deadline: number): Promise<LabelerDefinitionsView> {
+    const existing = this.pending.get(did);
+    if (existing) {
+      existing.deadline = Math.max(existing.deadline, deadline);
+      return existing.promise;
+    }
+    const entry: PendingLoad = { deadline, promise: Promise.resolve(empty(did, "timeout")) };
+    entry.promise = (async () => {
+      await this.acquire();
+      try {
+        // Its turn came after every request waiting for it gave up: nothing is read, nothing backed off.
+        if (this.now() >= entry.deadline) return empty(did, "timeout");
+        return await this.load(did);
+      } finally {
+        this.release();
+        this.pending.delete(did);
+      }
+    })();
+    this.pending.set(did, entry);
+    return entry.promise;
+  }
+
+  private acquire(): Promise<void> {
+    if (this.active < this.maxConcurrentReads) {
+      this.active += 1;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => { this.waiting.push(resolve); });
+  }
+
+  private release(): void {
+    const next = this.waiting.shift();
+    // The slot passes straight to the next waiter, so `active` stays the same.
+    if (next) next();
+    else this.active -= 1;
   }
 
   private async load(did: string): Promise<LabelerDefinitionsView> {
@@ -188,7 +261,9 @@ export class LabelerDefinitionsReader {
       this.failures.delete(did);
       this.remember(did, view, record ? this.ttlMs : this.notFoundTtlMs);
       return view;
-    } catch {
+    } catch (error) {
+      // Refused here for capacity, nothing sent: the labeler did not fail, so no back-off.
+      if (this.isLocalRejection(error)) return empty(did, "unavailable");
       const count = (this.failures.get(did)?.count ?? 0) + 1;
       this.failures.set(did, {
         count,
