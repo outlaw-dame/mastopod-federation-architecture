@@ -118,6 +118,10 @@ export class DefaultOpenSearchClient implements IOpenSearchClient {
     });
   }
 
+  async replace(id: string, doc: PublicContentDocument): Promise<void> {
+    await this.client.index({ index: this.indexName, id, body: doc });
+  }
+
   async updateScripted(id: string, script: string, params: Record<string, any>): Promise<void> {
     await this.client.update({
       index: this.indexName,
@@ -224,6 +228,8 @@ export class InMemoryOpenSearchClient implements IOpenSearchClient {
     if (params['indexedAt']) existing.indexedAt = params['indexedAt'];
     this.docs.set(id, existing);
   }
+
+  async replace(id: string, doc: PublicContentDocument): Promise<void> { this.docs.set(id, { ...doc }); }
 
   async delete(id: string): Promise<void> { this.docs.delete(id); }
 
