@@ -152,6 +152,51 @@ describe("app label lookup", () => {
     expect(anyVersion.subjects[0]!.labels).toMatchObject([{ val: "sexual" }]);
   });
 
+  it("keeps labels apart for the same record pinned to different CIDs and unpinned in one batch", async () => {
+    const a = fixture(BSKY);
+    const OTHER_CID = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+    const onOther = wire(await a.emitter.emit({ uri: POST, cid: OTHER_CID, val: "sexual" }));
+    const request = vi.fn(async (url: string | URL) => {
+      expect(new URL(url).searchParams.getAll("uriPatterns")).toEqual([POST]);
+      return response({ labels: [onOther] });
+    });
+    const lookup = new AppLabelLookup({ resolve: async () => a.authority, request, now: () => NOW });
+    const batch = [
+      parseLabelSubject({ uri: POST, cid: CID })!,
+      parseLabelSubject({ uri: POST, cid: OTHER_CID })!,
+      parseLabelSubject(POST)!,
+    ];
+    const answer = await lookup.query(batch, [BSKY]);
+    expect(answer.labelers).toEqual([{ did: BSKY, status: "ok" }]);
+    expect(answer.subjects.map((subject) => [subject.cid, subject.labels.map((label) => label.val), subject.unavailable]))
+      .toEqual([[CID, [], []], [OTHER_CID, ["sexual"], []], [undefined, ["sexual"], []]]);
+    // Each version is cached under its own identity: the CID without the label stays clean.
+    const cached = await lookup.query([parseLabelSubject({ uri: POST, cid: CID })!], [BSKY]);
+    expect(cached.subjects[0]!.labels).toEqual([]);
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the chunks that arrived when a later chunk fails or runs out of time", async () => {
+    const a = fixture(BSKY);
+    const many = Array.from({ length: 30 }, (_, i) => `at://${AUTHOR}/app.bsky.feed.post/p${i}`);
+    const first = wire(await a.emitter.emit({ uri: many[0]!, val: "porn" }));
+    for (const mode of ["fail", "hang"] as const) {
+      const request = vi.fn(async (url: string | URL, _options: unknown, signal?: AbortSignal) => {
+        if (new URL(url).searchParams.getAll("uriPatterns").includes(many[0]!)) return response({ labels: [first] });
+        if (mode === "fail") throw Error("down");
+        return new Promise<Dispatcher.ResponseData>((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      });
+      const lookup = new AppLabelLookup({ resolve: async () => a.authority, request, now: () => NOW, requestBudgetMs: 50 });
+      const answer = await lookup.query(subjects(...many), [BSKY]);
+      expect(answer.labelers).toEqual([{ did: BSKY, status: mode === "fail" ? "unavailable" : "timeout" }]);
+      expect(answer.subjects[0]).toMatchObject({ labels: [{ val: "porn" }], unavailable: [] });
+      expect(answer.subjects.slice(0, 25).every((subject) => subject.unavailable.length === 0)).toBe(true);
+      expect(answer.subjects.slice(25).every((subject) => subject.unavailable.join() === BSKY)).toBe(true);
+    }
+  });
+
   it("returns self-labels the sidecar already holds", async () => {
     const a = fixture(BSKY);
     const lookup = new AppLabelLookup({

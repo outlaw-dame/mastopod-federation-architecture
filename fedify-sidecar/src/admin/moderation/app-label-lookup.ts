@@ -165,8 +165,13 @@ export function parseLabelerDids(input: unknown): string[] | null {
   return out;
 }
 
+/** A subject's full identity: the same record URI pinned to different CIDs, or unpinned, are different subjects. */
+function identityKey(subject: ParsedSubject): string {
+  return `${subject.uri}\u0000${subject.cid ?? ""}`;
+}
+
 function subjectKey(labeler: string, subject: ParsedSubject): string {
-  return `${labeler}\u0000${subject.uri}\u0000${subject.cid ?? ""}`;
+  return `${labeler}\u0000${identityKey(subject)}`;
 }
 
 function stillCurrent(label: EffectiveSubjectLabel, now: number): boolean {
@@ -204,6 +209,7 @@ export class AppLabelLookup {
   async query(subjects: readonly ParsedSubject[], labelers: readonly string[]): Promise<LabelQueryAnswer> {
     const controller = new AbortController();
     const signal = controller.signal;
+    // Per labeler, answers keyed by the subject's full identity (URI and CID, or unpinned).
     const answers = new Map<string, Map<string, EffectiveSubjectLabel[]>>();
     const statuses = new Map<string, SubjectLabelerStatus>();
     const startedAt = this.now();
@@ -213,10 +219,16 @@ export class AppLabelLookup {
       const fresh = new Map<string, EffectiveSubjectLabel[]>();
       answers.set(labeler, fresh);
       const missing: ParsedSubject[] = [];
+      const queued = new Set<string>();
       for (const subject of subjects) {
+        const key = identityKey(subject);
+        if (fresh.has(key) || queued.has(key)) continue;
         const hit = this.cache.get(subjectKey(labeler, subject), startedAt);
-        if (hit) fresh.set(subject.uri, hit.labels.filter((label) => stillCurrent(label, startedAt)));
-        else missing.push(subject);
+        if (hit) fresh.set(key, hit.labels.filter((label) => stillCurrent(label, startedAt)));
+        else {
+          queued.add(key);
+          missing.push(subject);
+        }
       }
       if (missing.length === 0) {
         statuses.set(labeler, "ok");
@@ -263,7 +275,7 @@ export class AppLabelLookup {
         const labels: EffectiveSubjectLabel[] = [];
         const unavailable: string[] = [];
         for (const labeler of labelers) {
-          const found = answers.get(labeler)?.get(subject.uri);
+          const found = answers.get(labeler)?.get(identityKey(subject));
           if (found) labels.push(...found);
           else unavailable.push(labeler);
         }
@@ -302,12 +314,15 @@ export class AppLabelLookup {
         const next = queue.shift();
         if (!next || signal.aborted) return;
         const [labeler, subjects] = next;
+        const target = answers.get(labeler)!;
         try {
-          const read = await this.readLabeler(labeler, subjects, signal);
-          const target = answers.get(labeler)!;
-          for (const [uri, labels] of read) target.set(uri, labels);
+          // Each checked chunk goes into this request's answer as soon as it is checked, so a
+          // later chunk that fails or runs out of time leaves only its own subjects unavailable.
+          const answered = await this.readLabeler(labeler, subjects, signal, (key, labels) => {
+            if (!signal.aborted) target.set(key, labels);
+          });
           if (!signal.aborted) {
-            statuses.set(labeler, read.size === subjects.length ? "ok" : "unavailable");
+            statuses.set(labeler, answered === subjects.length ? "ok" : "unavailable");
             this.failures.delete(labeler);
           }
         } catch {
@@ -339,13 +354,17 @@ export class AppLabelLookup {
     return authority;
   }
 
-  /** One labeler, its missing subjects in chunks; every chunk's answer is cached as soon as it is checked. */
+  /**
+   * One labeler, its missing subjects in chunks; every chunk's answer is cached and handed to
+   * `publish` as soon as it is checked. Returns how many subjects were answered.
+   */
   private async readLabeler(
     labeler: string,
     subjects: readonly ParsedSubject[],
     signal: AbortSignal,
-  ): Promise<Map<string, EffectiveSubjectLabel[]>> {
-    const out = new Map<string, EffectiveSubjectLabel[]>();
+    publish: (identity: string, labels: EffectiveSubjectLabel[]) => void,
+  ): Promise<number> {
+    let answered = 0;
     let authority = await this.authority(labeler, false);
     for (let start = 0; start < subjects.length; start += SUBJECTS_PER_QUERY) {
       signal.throwIfAborted();
@@ -359,13 +378,14 @@ export class AppLabelLookup {
         evaluated = this.evaluateChunk(authority, chunk, labels, observedAt);
         if (!evaluated) throw Error("Labeler answer did not verify");
       }
-      for (const [uri, subjectLabels] of evaluated) {
-        out.set(uri, subjectLabels);
-        const subject = chunk.find((entry) => entry.uri === uri)!;
+      for (const subject of chunk) {
+        const subjectLabels = evaluated.get(identityKey(subject))!;
         this.cache.set(subjectKey(labeler, subject), { labels: subjectLabels, expiresAt: observedAt + this.cacheTtlMs });
+        publish(identityKey(subject), subjectLabels);
+        answered += 1;
       }
     }
-    return out;
+    return answered;
   }
 
   private async queryChunk(
@@ -377,7 +397,7 @@ export class AppLabelLookup {
     let cursor: string | null = null;
     for (let page = 0; page < MAX_PAGES_PER_QUERY; page += 1) {
       const url = new URL("/xrpc/com.atproto.label.queryLabels", authority.endpoint);
-      for (const subject of chunk) url.searchParams.append("uriPatterns", subject.uri);
+      for (const uri of new Set(chunk.map((subject) => subject.uri))) url.searchParams.append("uriPatterns", uri);
       url.searchParams.append("sources", authority.did);
       url.searchParams.set("limit", String(LABEL_QUERY_PAGE_LIMIT));
       if (cursor) url.searchParams.set("cursor", cursor);
@@ -402,6 +422,7 @@ export class AppLabelLookup {
     labels: readonly AtLabel[],
     observedAt: number,
   ): Map<string, EffectiveSubjectLabel[]> | null {
+    // Keyed by the subject's full identity: a version-pinned subject keeps only that version's labels.
     const byUri = new Map<string, AtLabel[]>();
     for (const label of labels) {
       if (label.src !== authority.did) return null;
@@ -424,7 +445,7 @@ export class AppLabelLookup {
       else if (subject.cid) result = evaluateVerifiedSubjectLabels({ ...input, recordUri: subject.uri, recordCid: subject.cid });
       else result = evaluateVerifiedRecordLabelsAnyVersion({ ...input, recordUri: subject.uri });
       if (result.status !== "verified") return null;
-      out.set(subject.uri, result.labels);
+      out.set(identityKey(subject), result.labels);
     }
     return out;
   }
