@@ -10,7 +10,7 @@
 
 import { describe, it, expect, beforeEach } from 'vitest';
 import { ApSearchProjector } from '../projectors/ApSearchProjector.js';
-import { PublicContentIndexWriter } from '../writer/PublicContentIndexWriter.js';
+import { PublicContentIndexWriter, deleterOwns } from '../writer/PublicContentIndexWriter.js';
 import { InMemoryOpenSearchClient, InMemoryOpenSearchAuthorClient } from '../writer/OpenSearchClient.js';
 import { PublicAuthorIndexWriter } from '../writer/PublicAuthorIndexWriter.js';
 import { InMemorySearchDocAliasCache } from '../writer/SearchDocAliasCache.js';
@@ -431,12 +431,44 @@ describe('SearchIndexerService pipeline — tombstone / delete', () => {
     // Then tombstone it
     await projector.onApTombstoneEvent({
       objectId: 'https://pod.example/alice/notes/1',
+      actorUri: 'https://pod.example/alice',
       origin: 'local',
     });
 
     const docs = osClient.getAll();
     // The writer's onDelete with deleteMode 'soft' sets isDeleted = true
     expect(docs[0]!.isDeleted).toBe(true);
+  });
+
+  it('ignores a tombstone sent by someone other than the post author', async () => {
+    const { osClient, projector } = buildPipeline();
+    await projector.onApFirehoseEvent(makeCreateNote());
+
+    await projector.onApTombstoneEvent({
+      objectId: 'https://pod.example/alice/notes/1',
+      actorUri: 'https://evil.example/mallory',
+      origin: 'remote',
+    });
+    // Same server, different account: still not the author.
+    await projector.onApTombstoneEvent({
+      objectId: 'https://pod.example/alice/notes/1',
+      actorUri: 'https://pod.example/bob',
+      origin: 'remote',
+    });
+
+    expect(osClient.getAll()[0]!.isDeleted).not.toBe(true);
+  });
+
+  it('ignores a tombstone that does not say who sent it', async () => {
+    const { osClient, projector } = buildPipeline();
+    await projector.onApFirehoseEvent(makeCreateNote());
+
+    await projector.onApTombstoneEvent({
+      objectId: 'https://pod.example/alice/notes/1',
+      origin: 'remote',
+    });
+
+    expect(osClient.getAll()[0]!.isDeleted).not.toBe(true);
   });
 });
 
@@ -702,5 +734,21 @@ describe('maxRecordLagMs', () => {
   it('ignores missing or bad timestamps and clamps clock skew', () => {
     expect(maxRecordLagMs([{}, { timestamp: 'x' }], 1500)).toBeNull();
     expect(maxRecordLagMs([{ timestamp: '2000' }], 1500)).toBe(0);
+  });
+});
+
+describe('deleterOwns', () => {
+  const doc = (author: string | undefined, objectUri = 'https://a.example/notes/1') =>
+    ({ author: { apUri: author }, ap: { objectUri } }) as any;
+
+  it('accepts the post author only', () => {
+    expect(deleterOwns('https://a.example/alice', doc('https://a.example/alice'), 'https://a.example/notes/1')).toBe(true);
+    expect(deleterOwns('https://a.example/bob', doc('https://a.example/alice'), 'https://a.example/notes/1')).toBe(false);
+  });
+
+  it('falls back to the post server when the document names no author', () => {
+    expect(deleterOwns('https://a.example/alice', doc(undefined), 'https://a.example/notes/1')).toBe(true);
+    expect(deleterOwns('https://b.example/mallory', doc(undefined), 'https://a.example/notes/1')).toBe(false);
+    expect(deleterOwns('not a url', doc(undefined), 'https://a.example/notes/1')).toBe(false);
   });
 });

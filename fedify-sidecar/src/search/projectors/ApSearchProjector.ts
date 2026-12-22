@@ -266,11 +266,16 @@ export class ApSearchProjector {
     // so we emit with the AP-based stable ID. The IndexWriter will need to handle this.
     const stableDocId = SearchDocIdStrategy.forRemoteAp(objectUri);
 
+    // A tombstone without its sender can't be checked against the post's
+    // author, so it removes nothing.
+    if (typeof event.actorUri !== 'string' || event.actorUri.length === 0) return;
+
     const del: SearchPublicDeleteV1 = {
       stableDocId,
       reason: 'ap_tombstone',
       deleteMode: 'soft',
-      deletedAt: new Date().toISOString()
+      deletedAt: new Date().toISOString(),
+      apDeleter: event.actorUri,
     };
 
     await this.eventPublisher.publish('search.public.delete.v1', del as any);

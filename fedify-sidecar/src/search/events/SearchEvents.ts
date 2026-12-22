@@ -124,6 +124,12 @@ export interface SearchPublicDeleteV1 {
   stableDocId: string;
   /** Exact AP ownership guard for a consent-withdrawing edit. */
   apOwner?: { objectUri: string; actorUri: string };
+  /**
+   * The actor that sent an ActivityPub Delete. The writer removes the document
+   * only when this actor wrote it (or, for a bridged copy, when the actor is on
+   * the copy's own server), so nobody can hide someone else's post.
+   */
+  apDeleter?: string;
   reason:
     | 'ap_tombstone'
     | 'at_delete'
