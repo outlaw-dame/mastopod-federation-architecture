@@ -94,3 +94,11 @@ test('a login or private CA is only used over HTTPS, and both parts of a login a
   const hosted = openSearchAccess({ url: 'https://search:9200', username: 'papel-media', password: 'p' });
   assert.equal(hosted.headers.authorization, `Basic ${Buffer.from('papel-media:p').toString('base64')}`);
 });
+
+test('a rotated password is used at once', async () => {
+  const { openSearchAccess } = await import('../src/indexing/openSearchMediaIndexer.ts');
+  const before = openSearchAccess({ url: 'https://search:9200', username: 'papel-media', password: 'old' });
+  const after = openSearchAccess({ url: 'https://search:9200', username: 'papel-media', password: 'new' });
+  assert.notEqual(before.headers.authorization, after.headers.authorization);
+  assert.equal(after.headers.authorization, `Basic ${Buffer.from('papel-media:new').toString('base64')}`);
+});

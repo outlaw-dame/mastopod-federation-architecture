@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Agent, fetch } from 'undici';
 import { config } from '../config/config';
 import { CanonicalAsset } from '../contracts/CanonicalAsset';
@@ -68,7 +69,9 @@ export function openSearchAccess(settings: {
   password?: string;
   caPem?: string;
 } = { url: config.opensearchUrl, username: config.opensearchUsername, password: config.opensearchPassword, caPem: config.opensearchCaPem }): OpenSearchAccess {
-  const key = JSON.stringify([settings.url, settings.username, Boolean(settings.password), settings.caPem]);
+  // A digest, so a rotated password builds a new header without keeping the old one in the key.
+  const passwordId = settings.password ? createHash('sha256').update(settings.password).digest('hex') : '';
+  const key = JSON.stringify([settings.url, settings.username, passwordId, settings.caPem]);
   if (access?.key === key) return access.value;
   const https = settings.url.startsWith('https://');
   if (Boolean(settings.username) !== Boolean(settings.password)) throw new Error('Incomplete OpenSearch credentials');
