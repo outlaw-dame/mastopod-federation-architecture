@@ -5,6 +5,8 @@
  * Generates candidates from 5 buckets for the feed ranker.
  */
 
+import { excludeHashtagOnly } from './HashtagOnlyPosts.js';
+
 export interface FeedCursor {
   graphCursor?: unknown;
   trendingCursor?: unknown;
@@ -59,7 +61,7 @@ export class DefaultFeedCandidateService implements FeedCandidateService {
     candidates.push(...trendingItems);
     if (trendingSort) nextCursor.trendingCursor = trendingSort;
 
-    // 3. Interest Bucket (Lexical on tags)
+    // 3. Interest Bucket (Lexical on tags): the one lookup that may return hashtag-only posts
     if (req.interests && req.interests.length > 0) {
       const { items: interestItems, lastSort: interestSort } = await this.fetchInterestBucket(req.interests, bucketLimit, req.cursor?.interestCursor);
       candidates.push(...interestItems);
@@ -89,7 +91,8 @@ export class DefaultFeedCandidateService implements FeedCandidateService {
             filter: [
               { term: { isDeleted: false } },
               { terms: { 'author.canonicalId': followedIds } }
-            ]
+            ],
+            must_not: excludeHashtagOnly
           }
         },
         sort: [{ createdAt: 'desc' }, { stableDocId: 'asc' }]
@@ -128,7 +131,8 @@ export class DefaultFeedCandidateService implements FeedCandidateService {
             filter: [
               { term: { isDeleted: false } },
               { range: { createdAt: { gte: 'now-24h' } } }
-            ]
+            ],
+            must_not: excludeHashtagOnly
           }
         },
         sort: [

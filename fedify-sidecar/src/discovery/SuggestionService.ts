@@ -15,6 +15,7 @@
  * pinned posts). A candidate that can't be checked in time is left out, not
  * suggested unchecked. The caller sends only hashtags: nothing about who asks.
  */
+import { excludeHashtagOnly } from "../search/queries/HashtagOnlyPosts.js";
 import { createHash } from "node:crypto";
 import type { AccountConsentChecker, DiscoveryCache, SuggestableAccount } from "./AccountConsent.js";
 import type { AccountProfiles } from "./AccountProfiles.js";
@@ -200,6 +201,7 @@ export class SuggestionService {
                 { term: { isDeleted: false } },
                 { range: { createdAt: { gte: since } } },
               ],
+              must_not: excludeHashtagOnly,
             },
           },
           aggs: {

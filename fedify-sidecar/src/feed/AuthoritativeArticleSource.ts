@@ -5,7 +5,7 @@ import type { PublicContentDocument } from "../search/models/PublicContentDocume
 import { apContentSafety, atContentSafety, type PublicContentSafety } from "../search/models/PublicContentSafety.js";
 import { hasAtSelfLabel, AT_NO_UNAUTHENTICATED_LABEL } from "../search/projectors/AtSearchProjector.js";
 import { readStandardSiteDocument, readStandardSitePublication } from "../search/projectors/StandardSiteProjection.js";
-import { isPublicSearchIndexable } from "../utils/searchConsent.js";
+import { isPublicHashtagDiscoverable, isPublicSearchIndexable, resolvePublicSearchConsent } from "../utils/searchConsent.js";
 import { indexedNativeAtDocumentUri, isNativeAtRecordUri } from "./NativeFeedReferences.js";
 
 /**
@@ -120,7 +120,8 @@ export class AuthoritativeArticleSource {
     }
     const actor = object(actorResponse.body);
     if (!actor || actor["id"] !== authorId || !hasType(actor["type"], ACTOR_TYPES) ||
-        !isPublicSearchIndexable(record, { attributedToActor: actor })) return { status: "not_allowed" };
+        !(isPublicSearchIndexable(record, { attributedToActor: actor }) || (candidate.hashtagOnly === true &&
+          isPublicHashtagDiscoverable(record, resolvePublicSearchConsent(record, { attributedToActor: actor }))))) return { status: "not_allowed" };
     const body = record["content"];
     const source = object(record["source"]);
     return { status: "found", protocol: "ap", nativeId: id, authorId, revision: null,

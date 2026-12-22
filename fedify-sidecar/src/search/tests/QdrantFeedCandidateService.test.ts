@@ -58,7 +58,9 @@ describe("QdrantFeedCandidateService", () => {
       }
 
       if (authorFiltered && body.order_by?.start_from === "2026-01-01T00:00:00.000Z") {
-        expect(body.must_not ?? body.filter?.must_not).toEqual([{ has_id: ["graph-1", "graph-2"] }]);
+        expect(body.must_not ?? body.filter?.must_not).toEqual([
+          { key: "hashtagOnly", match: { value: true } }, { has_id: ["graph-1", "graph-2"] },
+        ]);
         return {
           ok: true,
           json: async () => ({ result: { points: [] } }),

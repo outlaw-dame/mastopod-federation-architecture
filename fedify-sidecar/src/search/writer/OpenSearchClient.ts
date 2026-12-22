@@ -42,6 +42,28 @@ async function deleteLifecycleProjection(client: any, index: string, query: Reco
   }
 }
 
+/** Leaves these documents to be found by hashtag only. As strict about its receipt as the deletion. */
+async function narrowToHashtags(client: any, index: string, query: Record<string, unknown>): Promise<void> {
+  const refreshed = await client.indices.refresh({ index });
+  const shards = refreshed.body?._shards;
+  if (!shards || shards.failed !== 0 ||
+      !Number.isSafeInteger(shards.successful) || shards.successful < 1) {
+    throw new Error('OpenSearch hashtag narrowing pre-refresh incomplete');
+  }
+  const response = await client.updateByQuery({
+    index,
+    conflicts: 'abort',
+    wait_for_completion: true,
+    refresh: true,
+    body: { query, script: { lang: 'painless', source: 'ctx._source.hashtagOnly = true' } },
+  });
+  const body = response.body;
+  if (!body || body.timed_out !== false || body.version_conflicts !== 0 ||
+      !Array.isArray(body.failures) || body.failures.length !== 0 ||
+      !Number.isSafeInteger(body.total) || body.total < 0 || body.updated !== body.total) {
+    throw new Error('OpenSearch hashtag narrowing incomplete');
+  }
+}
 
 export class DefaultOpenSearchClient implements IOpenSearchClient {
   private readonly indexName = 'public-content-v1';
@@ -117,7 +139,7 @@ export class DefaultOpenSearchClient implements IOpenSearchClient {
     apUri?: string;
     did?: string;
     handle?: string;
-  }, options: { keepSearchableByPost?: boolean } = {}): Promise<void> {
+  }, options: { keepSearchableByPost?: boolean; keepHashtagged?: boolean } = {}): Promise<void> {
     const should = [
       author.canonicalId ? { term: { 'author.canonicalId': author.canonicalId } } : null,
       author.apUri ? { term: { 'author.apUri': author.apUri } } : null,
@@ -125,11 +147,27 @@ export class DefaultOpenSearchClient implements IOpenSearchClient {
       author.handle ? { term: { 'author.handle': author.handle } } : null,
     ].filter(Boolean);
     if (should.length === 0) return;
+    const kept: Array<Record<string, unknown>> = [
+      ...(options.keepSearchableByPost ? [{ term: { searchableByPost: true } }] : []),
+      ...(options.keepHashtagged ? [{ term: { hashtagOnly: true } }] : []),
+    ];
+    if (options.keepHashtagged) {
+      // Narrow first, then delete the rest. If the second step fails, the
+      // retry finds these already narrowed.
+      await narrowToHashtags(this.client, this.indexName, {
+        bool: {
+          should,
+          minimum_should_match: 1,
+          filter: [{ exists: { field: 'tags' } }, { term: { isDeleted: false } }],
+          must_not: kept,
+        },
+      });
+    }
     await deleteLifecycleProjection(this.client, this.indexName, {
       bool: {
         should,
         minimum_should_match: 1,
-        ...(options.keepSearchableByPost ? { must_not: [{ term: { searchableByPost: true } }] } : {}),
+        ...(kept.length > 0 ? { must_not: kept } : {}),
       },
     });
   }
@@ -194,7 +232,7 @@ export class InMemoryOpenSearchClient implements IOpenSearchClient {
     apUri?: string;
     did?: string;
     handle?: string;
-  }, options: { keepSearchableByPost?: boolean } = {}): Promise<void> {
+  }, options: { keepSearchableByPost?: boolean; keepHashtagged?: boolean } = {}): Promise<void> {
     for (const [id, doc] of this.docs.entries()) {
       if (options.keepSearchableByPost && doc.searchableByPost === true) continue;
       if (
@@ -202,7 +240,10 @@ export class InMemoryOpenSearchClient implements IOpenSearchClient {
         (author.apUri && doc.author?.apUri === author.apUri) ||
         (author.did && doc.author?.did === author.did) ||
         (author.handle && doc.author?.handle === author.handle)
-      ) this.docs.delete(id);
+      ) {
+        if (options.keepHashtagged && !doc.isDeleted && (doc.tags?.length ?? 0) > 0) this.docs.set(id, { ...doc, hashtagOnly: true });
+        else this.docs.delete(id);
+      }
     }
   }
 

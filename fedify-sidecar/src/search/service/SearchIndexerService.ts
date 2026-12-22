@@ -376,7 +376,7 @@ export class SearchIndexerService {
         }
 
         const consent = normalizePublicSearchConsent((event['meta'] as any)?.searchConsent);
-        if (consent?.isPublic === false) {
+        if (consent?.isPublic === false && consent.hashtagDiscoverable !== true) {
           plans.push({ message, raw, retryKey, outboxIntentId });
           await payload.heartbeat();
           continue;

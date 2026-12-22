@@ -58,7 +58,7 @@ export interface PublicContentStore {
     apUri?: string;
     did?: string;
     handle?: string;
-  }, options?: { keepSearchableByPost?: boolean }): Promise<void>;
+  }, options?: { keepSearchableByPost?: boolean; keepHashtagged?: boolean }): Promise<void>;
   /** Remove every document of a standard.site publication. */
   deleteByPublication?(publicationUri: string): Promise<void>;
 }
@@ -95,6 +95,25 @@ export class PublicContentIndexWriter {
 
     const targetDocId = await this.dedupService.resolveStableDocId(event);
     const existingDoc = await this.osClient.get(targetDocId);
+
+    if (event.hashtagOnly && existingDoc && !existingDoc.isDeleted && existingDoc.hashtagOnly !== true) {
+      // Only the author's own edit takes a searchable post out of search.
+      if (!event.searchWithdrawn) return;
+      if (existingDoc.bridge?.standIn || !isSameObject(existingDoc, event)) {
+        // Also written from the other network, so it can't be narrowed in
+        // place: remove it, if it is this author's.
+        if (event.ap && event.author.apUri) {
+          await this.onDelete({
+            stableDocId: event.stableDocId,
+            reason: 'search_consent_revoked',
+            deleteMode: 'hard',
+            deletedAt: new Date().toISOString(),
+            apOwner: { objectUri: event.ap.objectUri, actorUri: event.author.apUri },
+          });
+        }
+        return;
+      }
+    }
 
     // The original arrived where a bridged copy was standing in for it: the
     // original's own content replaces the copy's, and the copy stays linked.
@@ -389,7 +408,10 @@ export class PublicContentIndexWriter {
   }
 
   async onDeleteByAuthor(event: SearchPublicDeleteByAuthorV1): Promise<void> {
-    await this.osClient.deleteByAuthor(event.author, { keepSearchableByPost: event.keepSearchableByPost === true });
+    await this.osClient.deleteByAuthor(event.author, {
+      keepSearchableByPost: event.keepSearchableByPost === true,
+      keepHashtagged: event.keepHashtagged === true,
+    });
   }
 
   /**
@@ -589,6 +611,8 @@ export class PublicContentIndexWriter {
     }
     // Written even when false: an edit can take the post's own choice back.
     if (event.searchableByPost !== undefined) doc.searchableByPost = event.searchableByPost;
+    // Always written: a post whose author joins search must lose the mark.
+    doc.hashtagOnly = event.hashtagOnly === true;
     if (event.ap) doc.ap = { ...doc.ap, ...event.ap };
     if (event.at) doc.at = { ...doc.at, ...event.at };
     if (!existingDoc) {
@@ -693,6 +717,7 @@ function sameContent(existing: PublicContentDocument, event: SearchPublicUpsertV
     same(existing.contentKind, c.kind) &&
     (c.sourceSafety === undefined || same(existing.sourceSafety, c.sourceSafety)) &&
     (event.searchableByPost === undefined || (existing.searchableByPost === true) === event.searchableByPost) &&
+    (existing.hashtagOnly === true) === (event.hashtagOnly === true) &&
     (event.at?.cid === undefined || existing.at?.cid === event.at.cid) &&
     same(existing.title, c.title) &&
     same(existing.summary, c.summary) &&

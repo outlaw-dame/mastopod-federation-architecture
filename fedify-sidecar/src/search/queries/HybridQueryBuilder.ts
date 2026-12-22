@@ -5,6 +5,8 @@
  * Constructs lexical, semantic, and hybrid queries for OpenSearch.
  */
 
+import { excludeHashtagOnly } from './HashtagOnlyPosts.js';
+
 export class HybridQueryBuilder {
   /**
    * Build a purely lexical query (BM25)
@@ -24,7 +26,8 @@ export class HybridQueryBuilder {
           filter: [
             { term: { isDeleted: false } },
             ...filters
-          ]
+          ],
+          must_not: excludeHashtagOnly
         }
       }
     };
@@ -50,7 +53,8 @@ export class HybridQueryBuilder {
           filter: [
             { term: { isDeleted: false } },
             ...filters
-          ]
+          ],
+          must_not: excludeHashtagOnly
         }
       }
     };
@@ -78,15 +82,14 @@ export class HybridQueryBuilder {
                 filter: [
                   { term: { isDeleted: false } },
                   ...filters
-                ]
+                ],
+                must_not: excludeHashtagOnly
               }
             },
             {
-              knn: {
-                embedding: {
-                  vector,
-                  k
-                }
+              bool: {
+                must: [{ knn: { embedding: { vector, k } } }],
+                must_not: excludeHashtagOnly
               }
             }
           ]
