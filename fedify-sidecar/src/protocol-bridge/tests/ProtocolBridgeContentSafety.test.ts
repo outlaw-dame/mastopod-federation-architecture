@@ -11,6 +11,7 @@ import { CanonicalToActivityPubProjector } from "../projectors/CanonicalToActivi
 import { CanonicalToAtprotoProjector } from "../projectors/CanonicalToAtprotoProjector.js";
 import {
   ACTIVITYPODS_CONTENT_WARNING_FIELD,
+  AT_CONTENT_WARNING_MAX_BYTES,
   apSummaryFromSafety,
   chooseAtSelfLabels,
   liftAtContentWarning,
@@ -247,6 +248,34 @@ describe("canonical -> ATProto content safety", () => {
   it("caps a very long warning at 100 graphemes in the text", () => {
     const result = prependAtContentWarning("body", [], "w".repeat(500));
     expect(result.text).toBe(`CW: ${"w".repeat(100)}\n\nbody`);
+  });
+
+  it("caps the warning by bytes too, so wide graphemes still leave a post within 3000 bytes", () => {
+    // A skin-toned family emoji is one grapheme of 35 bytes: 100 of them are 3500 bytes.
+    const family = "\u{1F468}\u{1F3FD}\u200D\u{1F469}\u{1F3FD}\u200D\u{1F467}\u{1F3FD}\u200D\u{1F466}\u{1F3FD}";
+    const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+    expect(Array.from(segmenter.segment(family))).toHaveLength(1);
+    const warning = family.repeat(100);
+    const body = `${"b".repeat(2900)} #tag`;
+    const tagStart = Buffer.byteLength("b".repeat(2900) + " ", "utf8");
+    const early = { index: { byteStart: 0, byteEnd: 3 }, features: [{ $type: "x", tag: "b" }] };
+    const late = { index: { byteStart: tagStart, byteEnd: tagStart + 4 }, features: [{ $type: "x", tag: "tag" }] };
+    const result = prependAtContentWarning(body, [early, late], warning);
+    const lift = liftAtContentWarning(result.text, warning);
+    expect(Buffer.byteLength(result.text, "utf8")).toBeLessThanOrEqual(3000);
+    expect(Array.from(segmenter.segment(result.text)).length).toBeLessThanOrEqual(300);
+    expect(result.truncated).toBe(true);
+    expect(result.text.endsWith("…")).toBe(true);
+    const prefix = result.text.slice(0, result.text.indexOf("\n\n") + 2);
+    const prefixBytes = Buffer.byteLength(prefix, "utf8");
+    expect(prefixBytes - Buffer.byteLength("CW: \n\n", "utf8")).toBeLessThanOrEqual(AT_CONTENT_WARNING_MAX_BYTES);
+    expect(prefix.startsWith(`CW: ${family}`)).toBe(true);
+    // The early facet still points at the same words; the late one fell past the cut.
+    expect(result.facets).toEqual([{ ...early, index: { byteStart: prefixBytes, byteEnd: prefixBytes + 3 } }]);
+    expect(Buffer.from(result.text, "utf8").subarray(prefixBytes, prefixBytes + 3).toString("utf8")).toBe("bbb");
+    // The byte-capped line still matches our own warning field, so it lifts back whole.
+    expect(lift?.contentWarning).toBe(warning);
+    expect(lift?.removedBytes).toBe(prefixBytes);
   });
 
   it("leaves an article's teaser text alone", async () => {

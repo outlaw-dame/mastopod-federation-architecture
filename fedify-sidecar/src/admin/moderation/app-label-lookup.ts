@@ -82,12 +82,22 @@ export interface LabelQueryAnswer {
   labelers: Array<{ did: string; status: SubjectLabelerStatus }>;
 }
 
+/** The author's self-labels as the sidecar holds them, with the CID of the version they came from. */
+export interface HeldSelfLabels {
+  selfLabels: string[];
+  /** CID of the held copy; null when not known (then a CID-pinned subject gets no self-labels). */
+  cid: string | null;
+}
+
 export interface AppLabelLookupOptions {
   resolve?: (did: string) => Promise<Readonly<LabelerAuthority>>;
   request?: Transport;
   now?: () => number;
-  /** Self-labels by record URI, from records the sidecar already holds. Missing = unknown. */
-  readSelfLabels?: (recordUris: string[], signal: AbortSignal) => Promise<Map<string, string[]>>;
+  /**
+   * Self-labels by record URI, from records the sidecar already holds. Missing = unknown.
+   * A subject pinned to a CID gets them only when the held copy is that same version.
+   */
+  readSelfLabels?: (recordUris: string[], signal: AbortSignal) => Promise<Map<string, HeldSelfLabels>>;
   cacheTtlMs?: number;
   maxCacheEntries?: number;
   authorityTtlMs?: number;
@@ -163,6 +173,18 @@ export function parseLabelerDids(input: unknown): string[] | null {
     out.push(did);
   }
   return out;
+}
+
+/**
+ * Self-labels for one record subject: an unpinned subject takes the held copy's labels; a
+ * subject pinned to a CID takes them only when the held copy is that version (another
+ * version's labels may differ, so they are "not known here").
+ */
+function heldSelfLabelsFor(subject: ParsedSubject, held: ReadonlyMap<string, HeldSelfLabels>): string[] | null {
+  const found = held.get(subject.uri);
+  if (!found) return null;
+  if (subject.cid && found.cid !== subject.cid) return null;
+  return [...found.selfLabels];
 }
 
 /** A subject's full identity: the same record URI pinned to different CIDs, or unpinned, are different subjects. */
@@ -245,14 +267,14 @@ export class AppLabelLookup {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const work = this.readMisses(misses, answers, statuses, signal);
     const selfLabelWork = this.readSelf(subjects, signal);
-    let selfLabels = new Map<string, string[]>();
+    let selfLabels = new Map<string, HeldSelfLabels>();
     try {
       const timedOut = new Promise<"timeout">((resolve) => {
         timer = setTimeout(() => resolve("timeout"), this.requestBudgetMs);
       });
       const [, self] = await Promise.all([
         Promise.race([work, timedOut]),
-        Promise.race([selfLabelWork, timedOut.then(() => new Map<string, string[]>())]),
+        Promise.race([selfLabelWork, timedOut.then(() => new Map<string, HeldSelfLabels>())]),
       ]);
       selfLabels = self;
     } finally {
@@ -284,14 +306,14 @@ export class AppLabelLookup {
           ...(subject.cid ? { cid: subject.cid } : {}),
           labels,
           unavailable,
-          selfLabels: subject.record ? selfLabels.get(subject.uri) ?? null : null,
+          selfLabels: subject.record ? heldSelfLabelsFor(subject, selfLabels) : null,
         };
       }),
       labelers: labelers.map((did) => ({ did, status: statuses.get(did) ?? "unavailable" })),
     };
   }
 
-  private async readSelf(subjects: readonly ParsedSubject[], signal: AbortSignal): Promise<Map<string, string[]>> {
+  private async readSelf(subjects: readonly ParsedSubject[], signal: AbortSignal): Promise<Map<string, HeldSelfLabels>> {
     const read = this.options.readSelfLabels;
     const uris = subjects.filter((subject) => subject.record).map((subject) => subject.uri);
     if (!read || uris.length === 0) return new Map();

@@ -34,6 +34,13 @@ export const AT_CONTENT_WARNING_PREFIX = "CW: ";
 export const ACTIVITYPODS_CONTENT_WARNING_FIELD = "activitypodsContentWarning";
 /** Graphemes of warning kept in ATProto text; the rest of the 300 is the post. */
 export const AT_CONTENT_WARNING_MAX_GRAPHEMES = 100;
+/**
+ * UTF-8 bytes of warning kept in ATProto text. 100 graphemes can be thousands of bytes
+ * (a skin-toned family emoji is one grapheme of 25+ bytes), so the line is cut by bytes
+ * too: with "CW: " and the blank line the prefix stays near a third of the 3000-byte
+ * limit, which always leaves room for the post or at least its "…".
+ */
+export const AT_CONTENT_WARNING_MAX_BYTES = 1000;
 export const AT_POST_MAX_GRAPHEMES = 300;
 export const AT_POST_MAX_BYTES = 3000;
 const CANONICAL_CONTENT_WARNING_MAX = 2048;
@@ -141,7 +148,17 @@ export function liftAtContentWarning(text: string, recordWarning?: unknown): Lif
 }
 
 function formatAtWarningLine(warning: string): string {
-  return cleanText(warning, AT_CONTENT_WARNING_MAX_GRAPHEMES) ?? "";
+  const line = cleanText(warning, AT_CONTENT_WARNING_MAX_GRAPHEMES) ?? "";
+  if (Buffer.byteLength(line, "utf8") <= AT_CONTENT_WARNING_MAX_BYTES) return line;
+  let out = "";
+  let bytes = 0;
+  for (const part of graphemes(line)) {
+    const size = Buffer.byteLength(part, "utf8");
+    if (bytes + size > AT_CONTENT_WARNING_MAX_BYTES) break;
+    out += part;
+    bytes += size;
+  }
+  return out.trimEnd();
 }
 
 /** The prefix written in front of an ATProto post's text, or "" for none. */
@@ -244,8 +261,8 @@ export function prependAtContentWarning<F extends AtFacetLike>(
   ) {
     const ellipsis = "…";
     const ellipsisBytes = Buffer.byteLength(ellipsis, "utf8");
-    const maxGraphemes = AT_POST_MAX_GRAPHEMES - prefixParts.length - 1;
-    const maxBytes = AT_POST_MAX_BYTES - prefixBytes - ellipsisBytes;
+    const maxGraphemes = Math.max(0, AT_POST_MAX_GRAPHEMES - prefixParts.length - 1);
+    const maxBytes = Math.max(0, AT_POST_MAX_BYTES - prefixBytes - ellipsisBytes);
     let out = "";
     let bytes = 0;
     for (let i = 0; i < bodyParts.length && i < maxGraphemes; i += 1) {

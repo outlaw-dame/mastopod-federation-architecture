@@ -2852,10 +2852,14 @@ async function main() {
               const docs = await labelDocuments.fetchByIdentifiers({
                 stableIds: new Set(), canonicalUris: new Set(), activityPubObjectIds: new Set(), atUris: new Set(recordUris),
               });
-              const out = new Map<string, string[]>();
+              const out = new Map<string, { selfLabels: string[]; cid: string | null }>();
               for (const doc of docs) {
                 const uri = doc.isDeleted === false ? doc.at?.uri : undefined;
-                if (typeof uri === "string" && recordUris.includes(uri)) out.set(uri, doc.sourceSafety?.selfLabels ?? []);
+                if (typeof uri !== "string" || !recordUris.includes(uri)) continue;
+                // The indexed version's CID goes with its labels, so a CID-pinned subject only
+                // takes labels from that same version.
+                const cid = typeof doc.at?.cid === "string" && doc.at.cid.length > 0 ? doc.at.cid : null;
+                out.set(uri, { selfLabels: doc.sourceSafety?.selfLabels ?? [], cid });
               }
               return out;
             },

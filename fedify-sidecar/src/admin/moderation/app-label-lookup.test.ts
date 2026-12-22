@@ -201,11 +201,26 @@ describe("app label lookup", () => {
     const a = fixture(BSKY);
     const lookup = new AppLabelLookup({
       resolve: async () => a.authority, request: async () => response({ labels: [] }), now: () => NOW,
-      readSelfLabels: async (uris) => new Map(uris.map((uri) => [uri, ["nudity"]])),
+      readSelfLabels: async (uris) => new Map(uris.map((uri) => [uri, { selfLabels: ["nudity"], cid: CID }])),
     });
     const answer = await lookup.query(subjects(POST, AUTHOR), [BSKY]);
     expect(answer.subjects[0]!.selfLabels).toEqual(["nudity"]);
     expect(answer.subjects[1]!.selfLabels).toBeNull();
+  });
+
+  it("gives a CID-pinned subject self-labels only from that same version", async () => {
+    const a = fixture(BSKY);
+    const other = "bafkreihc5nmbtusj7afevfcfk3th6zpnlq276x5jfbghbe46ydss4rkdnm";
+    const held = (cid: string | null) => new AppLabelLookup({
+      resolve: async () => a.authority, request: async () => response({ labels: [] }), now: () => NOW,
+      readSelfLabels: async (uris) => new Map(uris.map((uri) => [uri, { selfLabels: ["porn"], cid }])),
+    });
+    const parse = (...inputs: Array<{ uri: string; cid?: string }>) => inputs.map((input) => parseLabelSubject(input)!);
+    const pinned = await held(CID).query(parse({ uri: POST, cid: CID }, { uri: POST, cid: other }, { uri: POST }), [BSKY]);
+    expect(pinned.subjects.map((subject) => subject.selfLabels)).toEqual([["porn"], null, ["porn"]]);
+    // A held copy with no known CID answers unpinned subjects only.
+    const unknown = await held(null).query(parse({ uri: POST, cid: CID }, { uri: POST }), [BSKY]);
+    expect(unknown.subjects.map((subject) => subject.selfLabels)).toEqual([null, ["porn"]]);
   });
 
   it("reads a partial Ozone page with a cursor as the last one, and follows a full page", async () => {
