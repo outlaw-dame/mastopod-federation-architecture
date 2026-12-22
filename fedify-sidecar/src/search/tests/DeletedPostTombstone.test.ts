@@ -65,6 +65,24 @@ describe('deleted post tombstone', () => {
     expect(doc?.text).toBe('');
   });
 
+  it('keeps a post\'s own search choice, so an account opt-out leaves the tombstone', async () => {
+    const { store, writer } = setup();
+    await writer.onUpsert({ ...post('text'), searchableByPost: true });
+    expect(store.getAll()[0]?.searchableByPost).toBe(true);
+    await writer.onDelete({ stableDocId: `ap:${POST}`, reason: 'ap_tombstone', deleteMode: 'soft', deletedAt: 'x' });
+    await writer.onDeleteByAuthor({
+      author: { apUri: AUTHOR },
+      reason: 'search_consent_revoked',
+      deleteMode: 'hard',
+      deletedAt: 'y',
+      keepSearchableByPost: true,
+    });
+    await writer.onUpsert({ ...post('text'), searchableByPost: true });
+
+    const [doc] = store.getAll();
+    expect(doc).toMatchObject({ isDeleted: true, text: '', searchableByPost: true });
+  });
+
   it('lets the author delete it again after it is a tombstone', async () => {
     const { store, writer } = setup();
     await writer.onUpsert(post('text'));

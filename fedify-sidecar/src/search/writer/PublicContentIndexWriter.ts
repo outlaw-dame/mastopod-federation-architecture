@@ -869,6 +869,9 @@ export function tombstoneOf(doc: PublicContentDocument, indexedAt: string): Publ
         }
       : {}),
     author,
+    // An author's later account-search opt-out spares these, as before the delete.
+    ...(doc.searchableByPost === true ? { searchableByPost: true } : {}),
+    ...(doc.hashtagOnly === true ? { hashtagOnly: true } : {}),
     text: '',
     createdAt: doc.createdAt,
     hasMedia: false,
