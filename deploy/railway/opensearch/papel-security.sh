@@ -110,7 +110,7 @@ unset PAPEL_OS_NODE_KEY_PEM PAPEL_OS_ADMIN_KEY_PEM PAPEL_OS_ADMIN_CERT_PEM \
       PAPEL_OS_WRITER_PASSWORD PAPEL_OS_READER_PASSWORD PAPEL_OS_BOOTSTRAP_PASSWORD PAPEL_OS_MEDIA_PASSWORD
 
 apply_security() {
-  for attempt in $(seq 1 120); do
+  for attempt in $(seq 1 "${PAPEL_OS_APPLY_ATTEMPTS:-120}"); do
     if "$home/plugins/opensearch-security/tools/securityadmin.sh" -cd "$sec" -icl -h localhost \
         -cacert "$admin/root-ca.pem" -cert "$admin/admin.pem" -key "$admin/admin-key.pem" >/dev/null 2>&1; then
       rm -f "$admin/admin-key.pem"
@@ -120,9 +120,14 @@ apply_security() {
     sleep 5
   done
   rm -f "$admin/admin-key.pem"
-  echo "papel-security: could not apply the security configuration; the node keeps its previous one" >&2
+  # A node left on its previous security configuration (the demo users, or a
+  # password being rotated out) must not look like a healthy deployment.
+  echo "papel-security: could not apply the security configuration; stopping the node" >&2
+  kill -TERM "$node_pid" 2>/dev/null || true
   return 1
 }
+# This shell's PID becomes the node's once it execs the upstream entrypoint.
+node_pid=$$
 apply_security &
 
 export DISABLE_INSTALL_DEMO_CONFIG=true

@@ -150,3 +150,26 @@ jobs:
           [ "$(docker logs managed 2>&1 | grep -c 'scoped security configuration applied')" -ge 2 ]
           check
           if docker logs managed 2>&1 | grep -Fq "$(cat "$d/pw_WRITER")"; then echo "a password reached the log" >&2; exit 1; fi
+      - name: A configuration that cannot be applied stops the node
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/managed"
+          docker stop -t 60 managed && docker rm managed
+          node --input-type=module -e "
+            import { generateTls } from './deploy/railway/opensearch/provision.mjs';
+            import { writeFileSync } from 'node:fs';
+            const m = generateTls();
+            writeFileSync('$d/other-admin.pem', m.OPENSEARCH_ADMIN_CERT_PEM);
+            writeFileSync('$d/other-admin-key.pem', m.OPENSEARCH_ADMIN_KEY_PEM);"
+          docker run -d --name refused --memory=2g -e discovery.type=single-node -e cluster.name=papel-staging-search \
+            -e PAPEL_OPENSEARCH_FRESH_STAGING_DATA=confirmed -e PAPEL_OPENSEARCH_SECURITY=managed -e PAPEL_OS_APPLY_ATTEMPTS=3 \
+            -e PAPEL_OS_CA_PEM="$(cat "$d/OPENSEARCH_CA_PEM")" -e PAPEL_OS_NODE_CERT_PEM="$(cat "$d/OPENSEARCH_NODE_CERT_PEM")" \
+            -e PAPEL_OS_NODE_KEY_PEM="$(cat "$d/OPENSEARCH_NODE_KEY_PEM")" -e PAPEL_OS_ADMIN_CERT_PEM="$(cat "$d/other-admin.pem")" \
+            -e PAPEL_OS_ADMIN_KEY_PEM="$(cat "$d/other-admin-key.pem")" \
+            -e PAPEL_OS_WRITER_PASSWORD="$(cat "$d/pw_WRITER")" -e PAPEL_OS_READER_PASSWORD="$(cat "$d/pw_READER")" \
+            -e PAPEL_OS_BOOTSTRAP_PASSWORD="$(cat "$d/pw_BOOTSTRAP")" -e PAPEL_OS_MEDIA_PASSWORD="$(cat "$d/pw_MEDIA")" \
+            -e 'OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m' -v "$RUNNER_TEMP/vol:/usr/share/opensearch/data" papel-opensearch-managed-ci
+          for i in $(seq 1 100); do [ "$(docker inspect -f '{{.State.Running}}' refused)" = false ] && break; sleep 3; done
+          test "$(docker inspect -f '{{.State.Running}}' refused)" = false
+          docker logs refused 2>&1 | grep -q 'could not apply the security configuration; stopping the node'
