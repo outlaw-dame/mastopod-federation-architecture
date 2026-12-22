@@ -31,6 +31,10 @@ export const MEDIA_ASSETS_INDEX_TEMPLATE = {
   index_patterns: ['media-assets'],
   priority: 100,
   template: {
+    // Zstandard level 1, as for the sidecar's fresh search indexes
+    // (docs/opensearch-codec-cost-qualification.md). Applies when the index is
+    // created; an existing index keeps its codec.
+    settings: { index: { codec: 'zstd', 'codec.compression_level': 1 } },
     mappings: {
       properties: {
         assetId: { type: 'keyword' },

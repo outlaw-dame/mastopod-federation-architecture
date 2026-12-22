@@ -125,6 +125,33 @@ export class OpenSearchBootstrapService {
       }
       logger.info('[OpenSearchBootstrap] Index created', { index: indexName });
     });
+    await this.reportCodec(indexName);
+  }
+
+  /**
+   * Logs the index's stored codec. A codec applies only when an index is
+   * created, so an index made before Zstd keeps LZ4 until it is rebuilt; this
+   * says so instead of leaving it to be guessed. Informational only.
+   */
+  private async reportCodec(indexName: string): Promise<void> {
+    try {
+      const response = await (this.client.indices as any).getSettings({ index: indexName, name: 'index.codec*', flat_settings: true });
+      const settings = response?.body?.[indexName]?.settings ?? {};
+      const codec = String(settings['index.codec'] ?? 'default');
+      logger.info('[OpenSearchBootstrap] Index codec', {
+        index: indexName,
+        codec,
+        compressionLevel: settings['index.codec.compression_level'] ?? null,
+      });
+      if (this.config.freshIndexCodec !== 'default' && codec !== 'zstd') {
+        logger.warn('[OpenSearchBootstrap] Index was made before Zstd and keeps its codec until it is rebuilt', { index: indexName, codec });
+      }
+    } catch (error) {
+      logger.warn('[OpenSearchBootstrap] Could not read the index codec', {
+        index: indexName,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   /**
