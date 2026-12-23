@@ -33,6 +33,9 @@
  *        { canonicalAccountId, contentLabelPrefs: contentLabelPref[], adultContentEnabled: boolean }
  *        -> 200 { did, contentLabelPrefs, adultContentEnabled, changed }
  *        (replaces the contentLabelPref items and the adultContentPref, other preferences are kept; not announced)
+ *   POST /api/internal/atproto/preferences/muted-words  { canonicalAccountId, items: mutedWord[] }
+ *        -> 200 { did, mutedWords, changed }
+ *        (the owner's keyword filters while they share them with other apps; [] removes the mutedWordsPref)
  *   GET  /api/internal/atproto/preferences/saved-feeds?canonicalAccountId=
  *        -> 200 { did, items: [{ id, type, value, pinned }] }   (savedFeedsPrefV2, or Bluesky's defaults)
  *   POST /api/internal/atproto/preferences/saved-feeds
@@ -78,7 +81,7 @@ export interface AtBlockInternalRoutesOptions {
   /** Preferences of accounts hosted here; the preferences routes are registered only with it. */
   preferences?: Pick<
     AtActorPreferencesService,
-    'getForAccount' | 'setLabelers' | 'setModerationPreferences' | 'getSavedFeeds' | 'updateSavedFeed'
+    'getForAccount' | 'setLabelers' | 'setModerationPreferences' | 'setMutedWords' | 'getSavedFeeds' | 'updateSavedFeed'
   >;
   /** Members of any list (POST /api/internal/atproto/lists/members); registered only with it. */
   listMembers?: {
@@ -281,6 +284,13 @@ export function registerAtBlockInternalRoutes(app: FastifyInstance, options: AtB
       const body = bodyOf(req);
       const { canonicalAccountId, ...settings } = body;
       const result = await preferences.setModerationPreferences(stringField(canonicalAccountId), settings);
+      return reply.status(200).send(result);
+    }));
+
+    app.post('/api/internal/atproto/preferences/muted-words', guarded(async (req, reply) => {
+      const body = bodyOf(req);
+      const { canonicalAccountId, ...words } = body;
+      const result = await preferences.setMutedWords(stringField(canonicalAccountId), words);
       return reply.status(200).send(result);
     }));
 
