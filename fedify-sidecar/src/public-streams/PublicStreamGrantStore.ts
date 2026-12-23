@@ -78,7 +78,12 @@ export class PublicStreamGrantStore {
     }
     if ((await this.redis.hlen(this.indexKey)) >= MAX_GRANTS) throw new Error("Too many grants; revoke some first");
     const now = Date.now();
-    const days = input.expiresInDays === undefined ? undefined : boundedInt(input.expiresInDays, 0, 1, 3650);
+    let days: number | undefined;
+    if (input.expiresInDays !== undefined && input.expiresInDays !== null) {
+      const n = Number(input.expiresInDays);
+      if (!Number.isInteger(n) || n < 1 || n > 3650) throw new Error("expiresInDays must be a whole number from 1 to 3650");
+      days = n;
+    }
     const grant: PublicStreamGrant = {
       id: randomBytes(9).toString("base64url"),
       kind: input.kind,

@@ -63,6 +63,8 @@ function fail(reply: FastifyReply, status: number, code: string, message: string
   return reply.code(status).header("cache-control", "no-store").send({ error: { code, message } });
 }
 
+const MAX_UNSENT_BYTES = 2 * 1024 * 1024;
+
 /** Failed token attempts per client address, to slow guessing and floods. */
 class FailedAttempts {
   private readonly hits = new Map<string, { count: number; resetAt: number }>();
@@ -103,11 +105,19 @@ export function registerPublicStreamRoutes(app: FastifyInstance, deps: PublicStr
     if ("access_token" in query || "token" in query) {
       return fail(reply, 400, "token_in_url", "Send the token in the Authorization header, never in the address");
     }
-    const ip = clientIp(request);
-    if (failed.blocked(ip)) return fail(reply, 429, "too_many_attempts", "Too many failed attempts; try again in a minute");
-    const grant = await deps.grants.lookup(bearer(request)).catch(() => null);
+    let grant;
+    try {
+      grant = await deps.grants.lookup(bearer(request));
+    } catch {
+      return fail(reply, 503, "unavailable", "Stream tokens cannot be checked right now; try again shortly");
+    }
     if (!grant) {
-      failed.record(ip);
+      // A valid token always gets through. Repeated bad ones from one address are slowed.
+      const ip = clientIp(request);
+      if (ip !== "unknown") {
+        if (failed.blocked(ip)) return fail(reply, 429, "too_many_attempts", "Too many failed attempts; try again in a minute");
+        failed.record(ip);
+      }
       return fail(reply, 401, "unauthorized", "A valid stream token is required");
     }
 
@@ -149,12 +159,18 @@ export function registerPublicStreamRoutes(app: FastifyInstance, deps: PublicStr
     const sink: SubscriberSink = {
       send(event, data, id) {
         if (closed || raw.destroyed || raw.writableEnded) return false;
+        // Past this much unsent, the client is too far behind: it reconnects from its cursor.
+        if (raw.writableLength > MAX_UNSENT_BYTES) return false;
         try {
           const text = event === "" ? ": keepalive\n\n" : `${id === undefined ? "" : `id: ${id}\n`}event: ${event}\ndata: ${data}\n\n`;
-          return raw.write(text);
+          raw.write(text);
+          return true;
         } catch {
           return false;
         }
+      },
+      pressured() {
+        return raw.writableNeedDrain;
       },
       drained(timeoutMs) {
         if (closed || raw.destroyed) return Promise.resolve(false);

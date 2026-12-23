@@ -62,6 +62,14 @@ export function startPublicStreams(deps: {
   }
   const redis = new Redis(deps.redisUrl);
   const blocking = new Redis(deps.redisUrl, { maxRetriesPerRequest: null });
+  let lastRedisError = 0;
+  const onRedisError = (error: Error) => {
+    if (Date.now() - lastRedisError < 60_000) return;
+    lastRedisError = Date.now();
+    logger.warn({ error: error.message }, "[PublicStreams] Valkey connection error");
+  };
+  redis.on("error", onRedisError);
+  blocking.on("error", onRedisError);
   const buffer = new PublicStreamBuffer(redis, { windowMs: config.windowMs, maxEntries: config.maxEntries });
   const grants = new PublicStreamGrantStore(redis);
   const hub = new PublicStreamHub(buffer, blocking, { maxConnections: config.maxConnections, isGrantLive: (id) => grants.isLive(id) });

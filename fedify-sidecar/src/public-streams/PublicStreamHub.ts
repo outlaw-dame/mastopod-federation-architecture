@@ -10,8 +10,10 @@ import { compareEntryIds, encodeCursor, type StreamPositions } from "./cursor.js
 import type { BufferedEntry, PublicStreamBuffer, ReadEntry } from "./PublicStreamBuffer.js";
 
 export interface SubscriberSink {
-  /** Write one SSE event. False means the client is not keeping up. */
+  /** Write one SSE event. False means the connection is gone or too far behind to keep. */
   send(event: string, data: string, id?: string): boolean;
+  /** True while the client has not yet taken what was written. */
+  pressured(): boolean;
   /** Resolves once the client has taken what was written, false if it went away first. */
   drained(timeoutMs: number): Promise<boolean>;
   close(): void;
@@ -166,18 +168,19 @@ export class PublicStreamHub {
       const given = request.positions?.[name];
       let from: { afterId: string } | { startId: string } | null = null;
       if (given) {
-        const oldest = await this.buffer.oldestId(name);
-        if (oldest && compareEntryIds(given, oldest) < 0) {
-          // Entries between the cursor and the oldest kept one may have been trimmed.
+        const trimmed = await this.buffer.maxTrimmedId(name);
+        if (trimmed && compareEntryIds(given, trimmed) < 0) {
+          // Entries after the cursor were trimmed before this client came back.
+          const oldest = await this.buffer.oldestId(name);
           sub.sink.send("replay_gap", JSON.stringify({ stream: name, oldestAvailable: oldest }));
-          from = { startId: oldest };
-        } else {
-          from = { afterId: given };
         }
+        from = { afterId: given };
         sub.positions.set(name, given);
       } else if (request.sinceMs !== undefined) {
-        from = { startId: `${Math.max(Math.floor(request.sinceMs), windowStart)}-0` };
-        sub.positions.set(name, "0-0");
+        // Positioned just before `since`, so a resume never replays from the start of the buffer.
+        const start = `${Math.max(Math.floor(request.sinceMs), windowStart) - 1}-0`;
+        from = { afterId: start };
+        sub.positions.set(name, start);
       } else {
         // Live only: start after the newest entry.
         sub.positions.set(name, this.hubPositions.get(name) ?? (await this.buffer.newestId(name)));
@@ -186,9 +189,8 @@ export class PublicStreamHub {
         const page: BufferedEntry[] = await this.buffer.range(name, from, 500);
         if (page.length === 0) break;
         for (const entry of page) {
-          if (!this.deliver(sub, name, entry)) {
-            if (sub.closed || !(await sub.sink.drained(30_000))) { this.drop(sub, "slow"); return false; }
-          }
+          if (!this.deliver(sub, name, entry)) { this.drop(sub, "slow"); return false; }
+          if (sub.sink.pressured() && !(await sub.sink.drained(30_000))) { this.drop(sub, "slow"); return false; }
           sent++;
           if (sent >= this.maxReplay) return true;
         }
@@ -239,7 +241,11 @@ export class PublicStreamHub {
   private ensureLoop(): void {
     if (this.loopRunning || this.stopped) return;
     this.loopRunning = true;
-    void this.loop().finally(() => { this.loopRunning = false; });
+    void this.loop().finally(() => {
+      this.loopRunning = false;
+      // A subscriber may have joined just as the loop found nothing to follow.
+      if (!this.stopped && this.hubPositions.size > 0) this.ensureLoop();
+    });
   }
 
   private async loop(): Promise<void> {

@@ -9,6 +9,7 @@
  */
 import { buildActivityEnvelope } from "../feed/FeedStreamKafkaConsumer.js";
 import { buildPublicCanonicalEnvelope } from "../feed/PublicCanonicalObservation.js";
+import { audienceIncludesPublic } from "../utils/searchConsent.js";
 
 export const PUBLIC_STREAM_NAMES = ["ap.firehose", "ap.tombstones", "at.commit", "at.ingress", "canonical"] as const;
 export type PublicStreamName = (typeof PUBLIC_STREAM_NAMES)[number];
@@ -52,7 +53,9 @@ export function parseStreamSelection(input: { streams?: unknown; profile?: unkno
     for (const name of PUBLIC_STREAM_PROFILES[input.profile]) out.add(name);
   }
   const raw = input.streams;
-  const list = Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(",") : raw === undefined ? [] : [raw];
+  const list = (Array.isArray(raw) ? raw : raw === undefined ? [] : [raw])
+    .flatMap((entry) => (typeof entry === "string" ? entry.split(",") : [entry]));
+  if (list.length > 32) throw new Error("Too many streams named");
   for (const entry of list) {
     const name = typeof entry === "string" ? entry.trim() : entry;
     if (name === "") continue;
@@ -87,6 +90,8 @@ function time(value: unknown): number | null {
   return null;
 }
 
+const CONTENT_TYPES = new Set(["Create", "Update", "Announce"]);
+
 /** Visibilities that never leave, whatever the addressing says. */
 const PRIVATE_VISIBILITIES = new Set(["followers", "direct", "unlisted"]);
 
@@ -101,6 +106,12 @@ function apFirehose(parsed: unknown): PublicStreamRecord | null {
   if (!admitted) return null;
   const id = str(activity["id"]);
   if (!id) return null;
+  // A post, edit or boost leaves only when it is addressed to Public, in `to`
+  // on the activity or its object. Likes, undos and deletes carry no audience.
+  if (CONTENT_TYPES.has(String(activity["type"]))) {
+    const object = record(activity["object"]);
+    if (!audienceIncludesPublic(activity["to"]) && !(object && audienceIncludesPublic(object["to"]))) return null;
+  }
   const actor = str(event["actorUri"]);
   const hashtags = Array.isArray(meta?.["hashtags"])
     ? (meta!["hashtags"] as unknown[]).filter((tag): tag is string => typeof tag === "string").slice(0, 64)

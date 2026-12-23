@@ -25,6 +25,7 @@ export class PublicStreamWriter {
   private readonly maxMessageBytes: number;
   private trimTimer: ReturnType<typeof setInterval> | null = null;
   private running = false;
+  private lastReport = Date.now();
   private readonly counts = new Map<PublicStreamName, { written: number; skipped: number }>();
 
   constructor(private readonly buffer: PublicStreamBuffer, private readonly options: PublicStreamWriterOptions) {
@@ -64,11 +65,14 @@ export class PublicStreamWriter {
       for (const stream of this.topicToStream.values()) {
         void this.buffer.trim(stream).catch((error) => logger.warn({ stream, error: String(error) }, "[PublicStreams] Trim failed"));
       }
-      const summary = Object.fromEntries(this.counts);
-      if (Object.keys(summary).length) logger.info({ counts: summary }, "[PublicStreams] Records written to the replay buffer");
-      this.counts.clear();
+      if (Date.now() - this.lastReport >= 3_600_000) {
+        this.lastReport = Date.now();
+        const summary = Object.fromEntries(this.counts);
+        if (Object.keys(summary).length) logger.info({ counts: summary }, "[PublicStreams] Records written to the replay buffer in the last hour");
+        this.counts.clear();
+      }
     };
-    this.trimTimer = setInterval(trimAll, 10 * 60_000);
+    this.trimTimer = setInterval(trimAll, 60_000);
     this.trimTimer.unref?.();
     logger.info({ groupId: this.options.groupId, topics: [...this.topicToStream.keys()] }, "[PublicStreams] Writer started");
   }

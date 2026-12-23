@@ -8,6 +8,20 @@ import zlib from "node:zlib";
 import type { Redis } from "ioredis";
 import type { PublicStreamName, PublicStreamRecord } from "./catalog.js";
 import { isEntryId } from "./cursor.js";
+import { logger } from "../utils/logger.js";
+
+/** Set the watermark to the larger of the two entry ids; ids compare by ms, then sequence. */
+const RAISE_WATERMARK = `
+local cur = redis.call("GET", KEYS[1])
+local function parts(id) local ms, seq = string.match(id, "^(%d+)-(%d+)$") return tonumber(ms), tonumber(seq) end
+if cur then
+  local cm, cs = parts(cur)
+  local nm, ns = parts(ARGV[1])
+  if cm and (cm > nm or (cm == nm and cs >= ns)) then redis.call("EXPIRE", KEYS[1], ARGV[2]) return 0 end
+end
+redis.call("SET", KEYS[1], ARGV[1], "EX", ARGV[2])
+return 1
+`;
 
 export interface BufferedEntry {
   id: string;
@@ -23,7 +37,7 @@ export interface ReadEntry {
 type Codec = "zstd" | "gzip";
 
 const zstdCompress = (zlib as unknown as { zstdCompressSync?: (b: Buffer, o?: unknown) => Buffer }).zstdCompressSync;
-const zstdDecompress = (zlib as unknown as { zstdDecompressSync?: (b: Buffer) => Buffer }).zstdDecompressSync;
+const zstdDecompress = (zlib as unknown as { zstdDecompressSync?: (b: Buffer, o?: { maxOutputLength?: number }) => Buffer }).zstdDecompressSync;
 
 export function encodeRecord(record: PublicStreamRecord): { codec: Codec; data: Buffer } {
   const json = Buffer.from(JSON.stringify(record), "utf8");
@@ -40,7 +54,7 @@ export function decodeRecord(codec: string, data: Buffer, maxBytes = 1_048_576):
     let json: Buffer;
     if (codec === "zstd") {
       if (!zstdDecompress) return null;
-      json = zstdDecompress(data);
+      json = zstdDecompress(data, { maxOutputLength: maxBytes });
     } else if (codec === "gzip") {
       json = zlib.gunzipSync(data, { maxOutputLength: maxBytes });
     } else {
@@ -97,17 +111,49 @@ export class PublicStreamBuffer {
     return `${this.prefix}:stream:${stream}`;
   }
 
+  private watermarkKey(stream: PublicStreamName): string {
+    return `${this.prefix}:trimmed:${stream}`;
+  }
+
   /** Add a record. Returns its entry id, or null when it was too large to keep. */
   async append(stream: PublicStreamName, record: PublicStreamRecord): Promise<string | null> {
     const { codec, data } = encodeRecord(record);
     if (data.length > this.maxRecordBytes) return null;
-    const id = await this.redis.xadd(this.key(stream), "MAXLEN", "~", String(this.maxEntries), "*", "c", codec, "z", data);
+    // trim() keeps the stream to its window and cap; this looser cap is only a backstop.
+    const id = await this.redis.xadd(this.key(stream), "MAXLEN", "~", String(this.maxEntries * 4), "*", "c", codec, "z", data);
     return typeof id === "string" ? id : null;
   }
 
-  /** Drop entries older than the window. */
-  async trim(stream: PublicStreamName, now = Date.now()): Promise<void> {
-    await this.redis.xtrim(this.key(stream), "MINID", "~", `${Math.max(0, now - this.windowMs)}-0`);
+  /**
+   * Drop entries older than the window, and the oldest past the cap (by time,
+   * at the stream's recent rate). The newest dropped id is recorded first, so
+   * a reader can always tell whether a cursor missed anything.
+   */
+  async trim(stream: PublicStreamName, now = Date.now()): Promise<number> {
+    const key = this.key(stream);
+    let cutMs = Math.max(0, now - this.windowMs);
+    const length = await this.redis.xlen(key);
+    if (length > this.maxEntries) {
+      const first = await this.oldestId(stream);
+      const last = await this.newestId(stream);
+      const firstMs = first ? Number(first.split("-")[0]) : 0;
+      const lastMs = Number(last.split("-")[0]);
+      const span = lastMs - firstMs;
+      if (span > 0) cutMs = Math.max(cutMs, Math.floor(lastMs - (span * this.maxEntries) / length));
+      if (length > this.maxEntries * 2) logger.warn({ stream, length }, "[PublicStreams] Replay buffer is well over its cap");
+    }
+    const cut = `${cutMs}-0`;
+    const below = (await this.redis.xrevrange(key, `(${cut}`, "-", "COUNT", 1)) as Array<[string, string[]]>;
+    const newestDropped = below[0]?.[0];
+    if (!newestDropped) return 0;
+    await this.redis.eval(RAISE_WATERMARK, 1, this.watermarkKey(stream), newestDropped, String(Math.ceil((this.windowMs * 2) / 1000)));
+    return Number(await this.redis.xtrim(key, "MINID", cut));
+  }
+
+  /** The newest entry ever trimmed, or null when none was. A cursor older than it missed entries. */
+  async maxTrimmedId(stream: PublicStreamName): Promise<string | null> {
+    const id = await this.redis.get(this.watermarkKey(stream));
+    return isEntryId(id) ? id : null;
   }
 
   /** The oldest entry id still kept, or null when the stream is empty. */

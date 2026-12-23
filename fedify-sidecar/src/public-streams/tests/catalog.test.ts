@@ -34,6 +34,13 @@ describe("public stream records", () => {
     expect(JSON.stringify(out)).not.toMatch(/intent-1|inbox|recipientCount|relayHydration/);
   });
 
+  it("lets a post out only when it is addressed to Public", () => {
+    const followersOnly = { to: ["https://a.example/u/a/followers"], cc: [], object: { id: "https://a.example/n/1", type: "Note", to: ["https://a.example/u/a/followers"] } };
+    expect(toPublicRecord("ap.firehose", firehose({ meta: {} }, followersOnly))).toBeNull();
+    // A Like carries no audience and still leaves.
+    expect(toPublicRecord("ap.firehose", firehose({ meta: {} }, { type: "Like", to: undefined, object: "https://b.example/n/9" }))?.eventId).toBe("https://a.example/act/1");
+  });
+
   it("strips blind-copy recipients", () => {
     const out = toPublicRecord("ap.firehose", firehose({}, { bcc: ["https://b.example/u/secret"], object: { id: "https://a.example/n/1", type: "Note", bto: ["https://b.example/u/hidden"] } }));
     expect(JSON.stringify(out)).not.toMatch(/secret|hidden/);

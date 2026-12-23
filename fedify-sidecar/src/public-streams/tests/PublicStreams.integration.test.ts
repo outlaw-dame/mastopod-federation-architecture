@@ -20,6 +20,7 @@ class FakeSink implements SubscriberSink {
   events: Array<{ event: string; data: string; id?: string }> = [];
   closed = false;
   send(event: string, data: string, id?: string) { if (this.closed) return false; if (event) this.events.push({ event, data, id }); return true; }
+  pressured() { return false; }
   drained() { return Promise.resolve(!this.closed); }
   close() { this.closed = true; }
   ns(stream = "ap.firehose") { return this.events.filter((e) => e.event === stream).map((e) => JSON.parse(e.data).payload.n as number); }
@@ -65,6 +66,10 @@ describe.skipIf(!run)("public streams on real Redis", () => {
     expect(await grants.lookup(token)).toBeNull();
   });
 
+  it("refuses an expiry it cannot honour rather than never expiring", async () => {
+    await expect(grants.create({ kind: "server", label: "Bad", streams: ["canonical"], expiresInDays: "soon" as unknown as number })).rejects.toThrow(/expiresInDays/);
+  });
+
   it("lets a Pod revoke only its own app grant", async () => {
     const { grant } = await grants.create({ kind: "app", label: "App", streams: ["canonical"], approvedBy: "https://pod.example/alice", appId: "https://app.example" });
     expect(await grants.revoke(grant.id, { approvedBy: "https://pod.example/mallory" })).toBe(false);
@@ -101,11 +106,40 @@ describe.skipIf(!run)("public streams on real Redis", () => {
     sink.close();
   });
 
-  it("says so when the cursor is older than what is kept", async () => {
+  it("resumes a since-start cleanly from its ready cursor", async () => {
     const sink = new FakeSink();
-    await hub.subscribe({ grantId: "g2", maxConnectionsForGrant: 2, streams: ["ap.firehose"], positions: { "ap.firehose": "1-0" } }, sink);
-    expect(sink.events[0]?.event).toBe("replay_gap");
+    await hub.subscribe({ grantId: "g5", maxConnectionsForGrant: 2, streams: ["at.commit"], sinceMs: Date.now() }, sink);
+    const ready = sink.events.find((e) => e.event === "ready")!;
     sink.close();
+    await buffer.append("at.commit", record(100));
+    const again = new FakeSink();
+    await hub.subscribe({ grantId: "g5", maxConnectionsForGrant: 2, streams: ["at.commit"], positions: decodeCursor(ready.id)! }, again);
+    await until(() => again.ns("at.commit").length === 1);
+    expect(again.events.some((e) => e.event === "replay_gap")).toBe(false);
+    expect(again.ns("at.commit")).toEqual([100]);
+    again.close();
+  });
+
+  it("says so when entries after the cursor were trimmed", async () => {
+    const small = new PublicStreamBuffer(redis, { prefix: `${prefix}:small`, windowMs: 3_600_000, maxEntries: 100 });
+    const smallHub = new PublicStreamHub(small, new Redis(redisUrl, { maxRetriesPerRequest: null }), { maxConnections: 5, isGrantLive: async () => true });
+    const first = await small.append("ap.tombstones", record(1));
+    for (let i = 2; i <= 400; i++) await small.append("ap.tombstones", record(i));
+    expect(await small.trim("ap.tombstones")).toBeGreaterThan(200);
+    expect(await redis.xlen(small.key("ap.tombstones"))).toBeLessThanOrEqual(150);
+    const sink = new FakeSink();
+    await smallHub.subscribe({ grantId: "g2", maxConnectionsForGrant: 2, streams: ["ap.tombstones"], positions: { "ap.tombstones": first! } }, sink);
+    expect(sink.events[0]?.event).toBe("replay_gap");
+    expect(sink.ns("ap.tombstones")[0]).toBeGreaterThan(200);
+    // A cursor past everything trimmed missed nothing.
+    const later = sink.events.find((e) => e.event === "ap.tombstones" && JSON.parse(e.data).payload.n === 350)!;
+    sink.close();
+    const resumed = new FakeSink();
+    await smallHub.subscribe({ grantId: "g2", maxConnectionsForGrant: 2, streams: ["ap.tombstones"], positions: decodeCursor(later.id)! }, resumed);
+    expect(resumed.events.some((e) => e.event === "replay_gap")).toBe(false);
+    expect(resumed.ns("ap.tombstones")[0]).toBe(351);
+    resumed.close();
+    smallHub.stop();
   });
 
   it("ends live connections when their grant is revoked", async () => {
