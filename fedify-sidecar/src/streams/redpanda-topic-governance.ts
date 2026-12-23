@@ -41,6 +41,8 @@ const PROFILE_SETTINGS: Record<DurabilityProfile, ProfileSettings> = {
 const TOPIC_RESOURCE_TYPE = 2;
 const TOPIC_COMPRESSION_POLICY = "producer";
 const MIN_RAW_RETENTION_BYTES = 64 * 1024 * 1024;
+/** The topics that carry posts from other fediverse servers. */
+const AP_REMOTE_TOPICS: ReadonlySet<string> = new Set(["ap.stream2.remote-public.v1", "ap.firehose.v1"]);
 
 export function resolveTopicGovernanceOptionsFromEnv(): TopicGovernanceOptions {
   const brokers = (process.env["REDPANDA_BROKERS"] || "localhost:9092")
@@ -365,6 +367,7 @@ export function buildTopicDefinitions(
   // an optional, disabled producer. When enabled, strict durability and
   // replication governance still applies to the required topic.
   const apTopicNames = resolveApPublicTopicNames();
+  const apRetentionBytes = parseRetentionBytes("AP_REMOTE_RETENTION_BYTES");
   const v6Topics = Object.values(V6_TOPICS).filter(topic =>
     (topic.name !== "at.jetstream.unverified.v1" || options.enableUnverifiedJetstream === true) &&
     (topic.name !== "canonical.notifications.dlq.v1" || options.enableNotificationDlq === true)
@@ -374,10 +377,11 @@ export function buildTopicDefinitions(
     replicationFactor: Math.min(topic.replicationFactor, profileSettings.replicationFactor),
     cleanupPolicy: topic.name === "ap.tombstones.v1" ? "compact,delete" : "delete",
     retentionMs: sanitizeInt(String(topic.retentionMs), topic.retentionMs, 60_000, 365 * 24 * 60 * 60 * 1000),
+    ...(apRetentionBytes !== undefined && AP_REMOTE_TOPICS.has(topic.name) ? { retentionBytes: apRetentionBytes } : {}),
   }));
 
   const rawRetentionBytes = options.enableVerifiedExternalFirehose === true
-    ? parseRawRetentionBytes(process.env["AT_EXTERNAL_FIREHOSE_RAW_RETENTION_BYTES"])
+    ? parseRetentionBytes("AT_EXTERNAL_FIREHOSE_RAW_RETENTION_BYTES")
     : undefined;
   const atTopics: TopicDefinition[] = [
     {
@@ -567,18 +571,19 @@ function normalizeCleanupPolicy(value: string): string {
 }
 
 /**
- * Per-partition size cap for the raw relay topic. The full network feed is far
- * larger than any other topic, and a broker low on disk refuses writes to every
- * topic, so a small broker needs a cap as well as the time limit. Unset keeps
- * the time limit alone. A bad value fails the deploy instead of being ignored.
+ * Per-partition size cap, read from the environment, for topics filled by relays:
+ * the raw Bluesky feed, and posts from other fediverse servers. A broker low on
+ * disk refuses writes to every topic, so a small broker needs a cap as well as
+ * the time limit. Unset keeps the time limit alone. A bad value fails the
+ * deploy instead of being ignored.
  */
-function parseRawRetentionBytes(raw: string | undefined): number | undefined {
-  const value = raw?.trim();
+function parseRetentionBytes(name: string): number | undefined {
+  const value = process.env[name]?.trim();
   if (!value) return undefined;
   const bytes = /^\d+$/.test(value) ? Number(value) : Number.NaN;
   if (!Number.isSafeInteger(bytes) || bytes < MIN_RAW_RETENTION_BYTES) {
     throw new Error(
-      `AT_EXTERNAL_FIREHOSE_RAW_RETENTION_BYTES must be a whole number of bytes, at least ${MIN_RAW_RETENTION_BYTES}`,
+      `${name} must be a whole number of bytes, at least ${MIN_RAW_RETENTION_BYTES}`,
     );
   }
   return bytes;

@@ -77,3 +77,24 @@ describe("raw relay topic size cap", () => {
     expect(rawTopic({ enableVerifiedExternalFirehose: false }).retentionBytes).toBeUndefined();
   });
 });
+
+describe("fediverse topic size cap", () => {
+  const capped = () => buildTopicDefinitions("staging").filter(topic => topic.retentionBytes !== undefined);
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("caps the topics that carry other servers' posts, and keeps their time limits", () => {
+    vi.stubEnv("AP_REMOTE_RETENTION_BYTES", "134217728");
+    expect(capped().map(({ topic, retentionBytes, retentionMs }) => ({ topic, retentionBytes, retentionMs }))).toEqual([
+      { topic: "ap.stream2.remote-public.v1", retentionBytes: 134217728, retentionMs: 7 * 24 * 60 * 60 * 1000 },
+      { topic: "ap.firehose.v1", retentionBytes: 134217728, retentionMs: 30 * 24 * 60 * 60 * 1000 },
+    ]);
+  });
+  it.each([undefined, "", " "])("sets no size cap when unset (%j)", (value) => {
+    vi.stubEnv("AP_REMOTE_RETENTION_BYTES", value);
+    expect(capped()).toEqual([]);
+  });
+  it.each(["-1", "128MB", "67108863"])("refuses %j", (value) => {
+    vi.stubEnv("AP_REMOTE_RETENTION_BYTES", value);
+    expect(capped).toThrow(/AP_REMOTE_RETENTION_BYTES/);
+  });
+});
