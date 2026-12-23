@@ -1,10 +1,11 @@
 /**
- * Which ATProto posts are popular now, counted from the likes and reposts in
- * every relay we read, so no outside service decides what is popular.
+ * Which ATProto posts are popular now, counted from the likes, reposts, replies
+ * and quotes in every relay we read, so no outside service decides what is popular.
  *
- * Each like or repost is looked at once, in memory, for the post it is about;
- * only the number of different people per post is kept (PeopleCounts). Nothing
- * about who liked what is stored in readable form.
+ * Each is looked at once, in memory, for the post it is about; a person counts
+ * once however they reacted. This only finds candidates: how much replies may
+ * add to a post's place is up to PopularPosts. Only the number of different people per post is kept (PeopleCounts). Nothing
+ * about who reacted to what is stored in readable form.
  *
  * A post is counted once MIN_PEOPLE people reached it within the few minutes
  * its place in memory lasts, so what gets through is what is spreading.
@@ -24,7 +25,8 @@ const FLUSH_MS = 30_000;
 const MAX_SCAN_BYTES = 64 * 1024;
 const MAX_SUBJECTS = 10;
 
-const ENGAGEMENTS = ["app.bsky.feed.like/", "app.bsky.feed.repost/"];
+/** A new post counts for the posts it answers or quotes; most do neither. */
+const ENGAGEMENTS = ["app.bsky.feed.like/", "app.bsky.feed.repost/", "app.bsky.feed.post/"];
 const POST_URI = /^at:\/\/did:(?:plc:[a-z2-7]{24}|web:[a-zA-Z0-9.:%-]{1,253})\/app\.bsky\.feed\.post\/([a-zA-Z0-9._:~-]{1,512})$/u;
 // CBOR text key "uri".
 const URI_KEY = Buffer.from([0x63, 0x75, 0x72, 0x69]);
@@ -33,11 +35,11 @@ const TID_ALPHABET = "234567abcdefghijklmnopqrstuvwxyz";
 
 export interface PopularRelayPost {
   uri: string;
-  /** Different people who liked or reposted it in the last day. */
+  /** Different people who liked, reposted, answered or quoted it in the last day. */
   people: number;
 }
 
-/** The posts liked or reposted in raw commit blocks, read without decoding them. Exported for tests. */
+/** The posts liked, reposted, answered (with the start of the thread) or quoted in raw commit blocks, read without decoding them. Exported for tests. */
 export function subjectsInBlocks(blocks: Uint8Array): string[] {
   const bytes = Buffer.from(blocks.buffer, blocks.byteOffset, Math.min(blocks.byteLength, MAX_SCAN_BYTES));
   const found = new Set<string>();
@@ -96,7 +98,7 @@ export class RelayPostCounts {
     return this.counts.flush();
   }
 
-  /** Counts the likes and reposts of one commit. Memory only; never throws. */
+  /** Counts who reacted to what in one commit. Memory only; never throws. */
   observe(did: string, blocks: unknown): void {
     if (!(blocks instanceof Uint8Array)) return;
     for (const uri of subjectsInBlocks(blocks)) {

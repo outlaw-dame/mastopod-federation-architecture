@@ -16,6 +16,7 @@
  */
 import { normalizeHashtag } from "../utils/hashtags.js";
 import { asArray, httpsUrl, record } from "./AccountConsent.js";
+import { languageCodes } from "./Languages.js";
 import type { JsonGet } from "./PopularAccounts.js";
 
 const MAX_SERVERS = 16;
@@ -38,9 +39,13 @@ export interface FediversePost {
   actorUri: string;
   createdAt: number;
   /** Likes and boosts, on the server that saw most. */
-  engagement: number;
+  shares: number;
+  /** Replies and quotes, on the server that saw most; servers before Mastodon 4.5 count no quotes. */
+  talk: number;
   tags: string[];
+  /** Its words, and the title of the page it links to. */
   text: string;
+  langs: string[];
 }
 
 /** The servers to ask, as the environment sets them; none by default. */
@@ -100,13 +105,16 @@ export function parseTrendPosts(body: unknown): FediversePost[] {
       url: httpsUrl(status["url"]),
       actorUri,
       createdAt,
-      engagement: count(status["favourites_count"]) + count(status["reblogs_count"]),
+      shares: count(status["favourites_count"]) + count(status["reblogs_count"]),
+      talk: count(status["replies_count"]) + count(status["quotes_count"]),
       tags: asArray(status["tags"]).flatMap((tag) => {
         const name = record(tag)?.["name"];
         const normal = typeof name === "string" ? normalizeHashtag(name, { allowMissingHash: true }) : null;
         return normal ? [normal] : [];
       }),
-      text: typeof status["content"] === "string" ? status["content"].replace(/<[^>]*>/gu, " ").slice(0, 5000) : "",
+      text: [typeof status["content"] === "string" ? status["content"].replace(/<[^>]*>/gu, " ") : "", record(status["card"])?.["title"]]
+        .filter((part): part is string => typeof part === "string").map((part) => part.slice(0, 5000)).join("\n").trim(),
+      langs: languageCodes([status["language"]]),
     });
   }
   return out;
@@ -139,7 +147,8 @@ export class FediverseTrends {
     const best = new Map<string, FediversePost>();
     for (const entry of await this.ask("statuses?limit=40", parseTrendPosts)) {
       const known = best.get(entry.uri);
-      if (!known || entry.engagement > known.engagement) best.set(entry.uri, entry);
+      if (!known) best.set(entry.uri, entry);
+      else Object.assign(known, { shares: Math.max(known.shares, entry.shares), talk: Math.max(known.talk, entry.talk) });
     }
     return [...best.values()];
   }

@@ -127,7 +127,7 @@ async function topicSampleOutcomes(): Promise<Record<string, number>> {
   return Object.fromEntries([...text.matchAll(/^fedify_at_ingress_topic_sample_posts_total\{outcome="(\w+)"\} (\d+)/gm)]
     .map((match) => [match[1]!, Number(match[2])]));
 }
-/** The posts most people liked or reposted, as counted from the relay stream. */
+/** The posts most people liked, reposted, answered or quoted, as counted from the relay stream. */
 async function popularPosts(): Promise<Array<{ uri: string; people: number }>> {
   const redis = new Redis(process.env["REDIS_URL"] ?? "redis://127.0.0.1:16379");
   try {
@@ -229,7 +229,7 @@ if (phase === "all") {
   // The hourly cap is handed out in ten-minute parts; a run of a few minutes touches at most two.
   const sampled = summary.topicSampleSinceStart["ok"] ?? 0;
   assertions["topic sample takes posts and stays within its cap"] = sampled > 0 && sampled <= 2 * Math.ceil(POSTS_PER_HOUR / 6);
-  assertions["popular posts counted from likes and reposts"] = popular.length > 0;
+  assertions["popular posts counted from likes, reposts, replies and quotes"] = popular.length > 0;
   assertions["most frames skipped (>90%)"] = irrelevantTotal > 9 * relevantTotal;
   assertions["unneeded frames never reach the broker (under 10% queued)"] = summary.framesQueued < summary.framesIn * 0.1;
 }

@@ -146,6 +146,15 @@ describe('indexing bridged copies', () => {
     build();
   });
 
+  it('keeps the plain letters of a styled text beside it, for search, and drops them when an edit needs none', async () => {
+    const styled = '𝗕𝗿𝗲𝗮𝗸𝗶𝗻𝗴 ｎｅｗｓ';
+    await at.onAtCommitEvent(erinOriginal(styled), 'remote');
+    const [doc] = store.getAll();
+    expect(doc).toMatchObject({ text: styled, searchText: 'Breaking news' });
+    await at.onAtCommitEvent({ ...erinOriginal('plain now'), ops: [{ ...erinOriginal('plain now').ops[0]!, action: 'update' as const }] } as any, 'remote');
+    expect((store.getAll())[0]).toMatchObject({ text: 'plain now', searchText: null });
+  });
+
   it('folds a copy that arrives after its original into the original, which keeps its own text', async () => {
     await at.onAtCommitEvent(erinOriginal('native text'), 'remote');
     await ap.onApFirehoseEvent(erinCopy('<p>copy text</p>'));

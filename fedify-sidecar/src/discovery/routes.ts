@@ -18,7 +18,8 @@
  *   → { "accounts": [{ protocol, actorUri, did, handle, displayName, avatarUrl, summary, reason, tags }] }
  *
  * POST /internal/discovery/search-people — people by name, handle or address on both networks (PeopleSearch).
- * POST /internal/discovery/trending — trending hashtags in what the relays bring in, with Bluesky's as an extra (Trending).
+ * POST /internal/discovery/trending — hashtags that clearly rise in what the relays bring in, with Bluesky's as an extra (Trending).
+ * POST /internal/discovery/popular-tags — the hashtags most people use now, rising or not (Trending).
  *
  * POST /internal/discovery/popular-posts — popular posts on both networks, ranked together (PopularPosts).
  *
@@ -31,7 +32,8 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import { MAX_LIMIT, MAX_TAGS, type SuggestionService } from "./SuggestionService.js";
 import { MAX_PACK_LIMIT } from "./PackSuggestions.js";
 import { MAX_PEOPLE_LIMIT, MAX_QUERY_LENGTH, normalizePeopleQuery } from "./PeopleSearch.js";
-import { isCategory } from "./Categories.js";
+import { type Category, isCategory } from "./Categories.js";
+import { languageCodes } from "./Languages.js";
 import { MAX_POPULAR } from "./PopularPosts.js";
 import { MAX_TRENDS } from "./Trending.js";
 import type { ConsentAnswer } from "./AccountConsent.js";
@@ -216,39 +218,32 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
     }
   });
 
-  /** { limit, category? } → { trends: [{ name, tag, people, posts, networks, category, source }] } */
-  app.post("/internal/discovery/trending", { bodyLimit: 1024 }, async (req, reply) => {
-    reply.header("cache-control", "no-store");
-    if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
-    if (!suggestions.trending) return reply.code(503).send({ error: "unavailable" });
-    const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
-    const limit = typeof body["limit"] === "number" ? Math.min(MAX_TRENDS, Math.max(1, Math.floor(body["limit"]))) : 10;
-    const category = body["category"] ?? null;
-    if (category !== null && !isCategory(category)) return reply.code(400).send({ error: "invalid_request", message: "unknown category" });
-    try {
-      return { trends: await suggestions.trending.list(limit, category) };
-    } catch (error) {
-      deps.logger?.error("discovery: trending failed", { error: error instanceof Error ? error.message : String(error) });
-      return reply.code(503).send({ error: "unavailable" });
-    }
-  });
-
-  /** { limit, category? } → { posts: [{ protocol, uri, author, createdAt, category, networks }] }: addresses, best first (PopularPosts). */
-  app.post("/internal/discovery/popular-posts", { bodyLimit: 1024 }, async (req, reply) => {
-    reply.header("cache-control", "no-store");
-    if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
-    if (!suggestions.popularPosts) return reply.code(503).send({ error: "unavailable" });
-    const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
-    const limit = typeof body["limit"] === "number" ? Math.min(MAX_POPULAR, Math.max(1, Math.floor(body["limit"]))) : 20;
-    const category = body["category"] ?? null;
-    if (category !== null && !isCategory(category)) return reply.code(400).send({ error: "invalid_request", message: "unknown category" });
-    try {
-      return { posts: await suggestions.popularPosts.list(limit, category) };
-    } catch (error) {
-      deps.logger?.error("discovery: popular posts failed", { error: error instanceof Error ? error.message : String(error) });
-      return reply.code(503).send({ error: "unavailable" });
-    }
-  });
+  /**
+   * Lists of what goes on now: { limit, category?, languages? } → best first, with what is in the languages before the
+   * rest. `languages` are codes such as "en"; the caller never says whose they are.
+   *   trending, popular-tags → { trends: [{ name, tag, people, posts, networks, category, source, langs }] }
+   *   popular-posts → { posts: [{ protocol, uri, author, createdAt, category, networks, langs }] }: addresses (PopularPosts)
+   */
+  const listRoute = (path: string, key: string, most: number, usual: number, list: ((limit: number, category: Category | null, languages: string[]) => Promise<unknown[]>) | null) =>
+    app.post(`/internal/discovery/${path}`, { bodyLimit: 1024 }, async (req, reply) => {
+      reply.header("cache-control", "no-store");
+      if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
+      if (!list) return reply.code(503).send({ error: "unavailable" });
+      const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
+      const limit = typeof body["limit"] === "number" ? Math.min(most, Math.max(1, Math.floor(body["limit"]))) : usual;
+      const category = body["category"] ?? null;
+      if (category !== null && !isCategory(category)) return reply.code(400).send({ error: "invalid_request", message: "unknown category" });
+      try {
+        return { [key]: await list(limit, category, languageCodes(body["languages"])) };
+      } catch (error) {
+        deps.logger?.error(`discovery: ${path} failed`, { error: error instanceof Error ? error.message : String(error) });
+        return reply.code(503).send({ error: "unavailable" });
+      }
+    });
+  const { trending, popularPosts } = suggestions;
+  listRoute("trending", "trends", MAX_TRENDS, 10, trending ? (...asked) => trending.list(...asked) : null);
+  listRoute("popular-tags", "trends", MAX_TRENDS, 10, trending ? (...asked) => trending.popular(...asked) : null);
+  listRoute("popular-posts", "posts", MAX_POPULAR, 20, popularPosts ? (...asked) => popularPosts.list(...asked) : null);
 
   app.post("/internal/discovery/pack-suggestions", { bodyLimit: 32 * 1024 }, async (req, reply) => {
     reply.header("cache-control", "no-store");

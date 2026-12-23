@@ -2,34 +2,59 @@ import { describe, expect, it, vi } from "vitest";
 import type { DiscoveryCache } from "./AccountConsent.js";
 import { NetworkSuggestions } from "./NetworkSuggestions.js";
 import { SuggestionService } from "./SuggestionService.js";
-import { parseBlueskyTrends, Trending, trendScore } from "./Trending.js";
+import { clearRise, parseBlueskyTrends, Trending, trendScore } from "./Trending.js";
 
 function memoryCache(): DiscoveryCache & { store: Map<string, string> } {
   const store = new Map<string, string>();
   return { store, get: async (key) => store.get(key) ?? null, set: async (key, value) => { store.set(key, value); return "OK"; } };
 }
 const bucket = (key: string, posts: number, ap: number, at: number) => ({ key, doc_count: posts, ap: { people: { value: ap } }, at: { people: { value: at } } });
+const people = (ap: number, at: number) => ({ ap: { people: { value: ap } }, at: { people: { value: at } } });
+/** A tag in the week before, with as many people every day. */
+const usually = (key: string, ap: number, at: number) => ({ key, days: { buckets: Array.from({ length: 7 }, () => people(ap, at)) } });
+/** Answers of the index: today, the week before, the hashtags beside others. As many people post now as then. */
 const answers = (...pages: unknown[][]) => {
   const search = vi.fn();
-  for (const buckets of pages) search.mockResolvedValueOnce({ body: { timed_out: false, aggregations: { tags: { buckets } } } });
+  for (const buckets of pages) {
+    search.mockResolvedValueOnce({ body: { timed_out: false, aggregations: { ...people(100, 100), days: { buckets: Array.from({ length: 7 }, () => people(100, 100)) }, tags: { buckets } } } });
+  }
   return search;
 };
 const bluesky = (...names: string[]) => vi.fn(async () => ({ trends: names.map((displayName) => ({ displayName, topic: displayName, link: "/x", postCount: 9 })) }));
 
 describe("trending", () => {
-  it("ranks by people above the usual week, across both networks", async () => {
+  it("shows what clearly rises, and what most people use, as two lists", async () => {
     const search = answers(
-      [bucket("news", 90, 10, 20), bucket("eclipse", 40, 8, 12), bucket("onebusy", 500, 1, 0), bucket("nsfw", 90, 5, 40), bucket("noai", 9, 9, 0)],
-      [bucket("news", 700, 80, 140)],
+      [{ ...bucket("news", 90, 30, 40), langs: { buckets: [{ key: "en", doc_count: 60 }, { key: "de", doc_count: 4 }] } }, bucket("eclipse", 40, 8, 12), bucket("onebusy", 500, 1, 0), bucket("nsfw", 90, 5, 40), bucket("noai", 9, 9, 0)],
+      [usually("news", 25, 38)],
     );
-    const trends = await new Trending({ content: { search }, cache: memoryCache() }).list(10);
-    expect(trends).toEqual([
-      { name: "#eclipse", tag: "eclipse", people: 20, posts: 40, networks: ["ap", "at"], category: "science", source: "relays" },
-      { name: "#news", tag: "news", people: 30, posts: 90, networks: ["ap", "at"], category: "news", source: "relays" },
-    ]);
+    const trending = new Trending({ content: { search }, cache: memoryCache() });
+    const eclipse = { name: "#eclipse", tag: "eclipse", people: 20, posts: 40, networks: ["ap", "at"], category: "science", source: "relays", langs: [] };
+    const news = { name: "#news", tag: "news", people: 70, posts: 90, networks: ["ap", "at"], category: "news", source: "relays", langs: ["en"] };
+    expect(await trending.list(10)).toEqual([eclipse]);
+    expect(await trending.popular(10)).toEqual([news, eclipse]);
+    expect((await trending.popular(10, "science")).map((t) => t.tag)).toEqual(["eclipse"]);
+    expect((await trending.popular(10, null, ["ja"])).map((t) => t.tag)).toEqual(["eclipse", "news"]);
     const today = search.mock.calls[0]![0].body;
     expect(today.query.bool.must_not).toEqual([{ term: { hashtagOnly: true } }]);
     expect(search.mock.calls[1]![0].body.aggs.tags.terms.include).toEqual(["news", "eclipse", "onebusy", "nsfw", "noai"]);
+  });
+
+  it("doesn't take a new source of posts for a surge, nor what it has nothing to compare with", async () => {
+    const search = (before: number) => {
+      const days = { buckets: before ? Array.from({ length: 7 }, () => people(before, 0)) : [] };
+      return vi.fn()
+        .mockResolvedValueOnce({ body: { aggregations: { ...people(1000, 0), tags: { buckets: [bucket("photo", 90, 60, 0), bucket("storm", 90, 60, 0)] } } } })
+        .mockResolvedValueOnce({ body: { aggregations: { days, tags: { buckets: [usually("photo", 6, 0)] } } } })
+        .mockResolvedValue({ body: { aggregations: { tags: { buckets: [] } } } });
+    };
+    // The index reads ten times as many people as last week, and #photo has ten times as many.
+    const grown = new Trending({ content: { search: search(100) }, cache: memoryCache() });
+    expect((await grown.list(10)).map((t) => t.tag)).toEqual(["storm"]);
+    expect((await grown.popular(10)).map((t) => t.tag)).toEqual(["photo", "storm"]);
+    const empty = new Trending({ content: { search: search(0) }, cache: memoryCache() });
+    expect(await empty.list(10)).toEqual([]);
+    expect(await empty.popular(10)).toHaveLength(2);
   });
 
   it("counts ATProto from everything the relays send, against each tag's usual day", async () => {
@@ -39,14 +64,13 @@ describe("trending", () => {
       { tag: "fresh", people: 900, usual: null },
     ]);
     const search = answers([bucket("eclipse", 12, 6, 2), bucket("fedi", 20, 9, 0)], []);
-    const trends = await new Trending({ content: { search }, cache: memoryCache(), relayTags: { top } }).list(10);
-    expect(trends.map(({ tag, people, posts, networks }) => ({ tag, people, posts, networks }))).toEqual([
+    const trending = new Trending({ content: { search }, cache: memoryCache(), relayTags: { top } });
+    expect((await trending.list(10)).map(({ tag, people, posts, networks }) => ({ tag, people, posts, networks }))).toEqual([
       { tag: "eclipse", people: 406, posts: null, networks: ["ap", "at"] },
       { tag: "fedi", people: 9, posts: 20, networks: ["ap"] },
-      { tag: "art", people: 3000, posts: null, networks: ["at"] },
-      // Nothing to compare it with yet, so not a jump.
-      { tag: "fresh", people: 900, posts: null, networks: ["at"] },
     ]);
+    // #fresh has nothing to be compared with yet, so it isn't a rise.
+    expect((await trending.popular(10)).map((t) => t.tag)).toEqual(["eclipse", "fedi", "art", "fresh"]);
     const without = new Trending({ content: { search: answers([bucket("fedi", 20, 9, 0)], []) }, cache: memoryCache(), relayTags: { top: async () => { throw new Error("down"); } } });
     expect(await without.list(5)).toHaveLength(1);
   });
@@ -78,11 +102,10 @@ describe("trending", () => {
       ["eurovision", 300, "entertainment"],
       ["biggame", 90_000, "sports"],
       ["caturday", 90, "nature"],
-      ["art", 30_000, "arts"],
-      // Not above its usual day.
-      ["food", 9000, "life"],
     ]);
     expect(trends[0]!.networks).toEqual(["ap", "at"]);
+    // Busy as always: popular, not trending.
+    expect((await trending.popular(10)).map((t) => t.tag)).toEqual(expect.arrayContaining(["art", "food"]));
     expect((await trending.list(10, "sports")).map((t) => t.tag)).toEqual(["biggame"]);
   });
 
@@ -104,11 +127,12 @@ describe("trending", () => {
 
   it("scores a spike over an always busy tag, and reads odd trends safely", () => {
     expect(trendScore(20, 0)).toBeGreaterThan(trendScore(30, 30));
+    expect([clearRise(6, 0), clearRise(400, 5), clearRise(30_000, 29_000), clearRise(4, 2), clearRise(900, null)]).toEqual([true, true, false, false, false]);
     expect(trendScore(50, 1)).toBeGreaterThan(trendScore(3000, 2900));
     expect(parseBlueskyTrends({ trends: [{ topic: "#Cats" }, { displayName: " " }, 4, { displayName: "X", postCount: "many" }] }))
       .toEqual([
-        { name: "#Cats", tag: "cats", people: null, posts: null, networks: ["at"], category: null, source: "bluesky" },
-        { name: "X", tag: null, people: null, posts: null, networks: ["at"], category: null, source: "bluesky" },
+        { name: "#Cats", tag: "cats", people: null, posts: null, networks: ["at"], category: null, source: "bluesky", langs: [] },
+        { name: "X", tag: null, people: null, posts: null, networks: ["at"], category: null, source: "bluesky", langs: [] },
       ]);
   });
 });

@@ -581,6 +581,7 @@ export class PublicContentIndexWriter {
           sourceKind: event.sourceKind,
           author: event.author,
           text: event.content.text,
+          ...(foldedText(event.content.text) ? { searchText: foldedText(event.content.text)! } : {}),
           createdAt: event.content.createdAt,
           langs: event.content.langs,
           tags: event.content.tags,
@@ -598,6 +599,8 @@ export class PublicContentIndexWriter {
     if (existingDoc && sameObject) {
       // An edit replaces what the author can change; first-seen time,
       // engagement and protocol presence stay.
+      const folded = foldedText(event.content.text);
+      if (folded || doc.searchText) doc.searchText = folded;
       doc.text = event.content.text;
       doc.langs = event.content.langs;
       doc.tags = event.content.tags;
@@ -750,6 +753,12 @@ function sameContent(existing: PublicContentDocument, event: SearchPublicUpsertV
     (!event.media || (existing.hasMedia === event.media.hasMedia && existing.mediaCount === event.media.mediaCount && same(existing.mediaItems ?? [], event.media.items ?? [])));
 }
 
+/** The text after Unicode NFKC when that changes it, else null. */
+function foldedText(text: string): string | null {
+  const folded = text.normalize('NFKC');
+  return folded === text ? null : folded;
+}
+
 type CopyEntry = NonNullable<NonNullable<PublicContentDocument['bridge']>['copies']>[number];
 type Counts = { likeCount: number; repostCount: number; replyCount: number };
 
@@ -838,7 +847,7 @@ function replacingStandIn(
 ): Partial<PublicContentDocument> {
   const cleared = doc as Record<string, unknown>;
   for (const key of [
-    'contentKind', 'title', 'summary', 'url', 'publicationUri', 'langs', 'tags', 'emojis',
+    'contentKind', 'title', 'summary', 'url', 'publicationUri', 'langs', 'tags', 'emojis', 'searchText',
     'replyToStableId', 'quoteOfStableId', 'canonicalContentId',
   ]) {
     if (cleared[key] === undefined) cleared[key] = null;
