@@ -1,6 +1,7 @@
 /**
  * What large fediverse servers say is trending, through Mastodon's public
- * trends API (GET /api/v1/trends/tags and /api/v1/trends/statuses).
+ * trends API (GET /api/v1/trends/tags and /api/v1/trends/statuses), and their
+ * public posts with one hashtag (GET /api/v1/timelines/tag/:tag).
  *
  * ATProto's relays carry the whole network; ActivityPub has no such place, so
  * what reaches this server alone would make the fediverse look smaller than it
@@ -120,7 +121,15 @@ export function parseTrendPosts(body: unknown): FediversePost[] {
   return out;
 }
 
+/** Servers asked for one hashtag's posts, and how long one that refused isn't asked for any. */
+const TAG_SERVERS = 3;
+const REFUSED_MS = 60 * 60 * 1000;
+
 export class FediverseTrends {
+  /** The servers that listed a hashtag as trending, when last asked. */
+  private listedBy = new Map<string, string[]>();
+  private readonly refusedUntil = new Map<string, number>();
+
   constructor(private readonly deps: {
     servers: string[];
     getJson: JsonGet;
@@ -134,7 +143,14 @@ export class FediverseTrends {
   async tags(): Promise<FediverseTag[]> {
     const now = (this.deps.now ?? Date.now)();
     const best = new Map<string, FediverseTag>();
-    for (const entry of await this.ask("tags?limit=20", (body) => parseTrendTags(body, now))) {
+    const listedBy = new Map<string, string[]>();
+    const entries = await this.ask("tags?limit=20", (body, host) => {
+      const tags = parseTrendTags(body, now);
+      for (const { tag } of tags) listedBy.set(tag, [...(listedBy.get(tag) ?? []), host]);
+      return tags;
+    });
+    this.listedBy = listedBy;
+    for (const entry of entries) {
       const known = best.get(entry.tag);
       // People and usual level from the same server, so they compare.
       if (!known || entry.people > known.people) best.set(entry.tag, entry);
@@ -153,11 +169,34 @@ export class FediverseTrends {
     return [...best.values()];
   }
 
-  private async ask<T>(path: string, parse: (body: unknown) => T[]): Promise<T[]> {
+  /** Recent public posts with a hashtag (without #), from the servers that list it first; a few servers, one after another. */
+  async tagged(tag: string, limit: number): Promise<FediversePost[]> {
+    const now = (this.deps.now ?? Date.now)();
+    const posts = new Map<string, FediversePost>();
+    let asked = 0;
+    for (const host of new Set([...(this.listedBy.get(tag) ?? []), ...this.deps.servers])) {
+      if (asked >= TAG_SERVERS || posts.size >= limit) break;
+      if ((this.refusedUntil.get(host) ?? 0) > now || (await this.deps.isDomainBlocked?.(host))) continue;
+      asked += 1;
+      try {
+        const body = await this.deps.getJson(`https://${host}/api/v1/timelines/tag/${encodeURIComponent(tag)}?limit=${limit}`);
+        for (const post of parseTrendPosts(body)) if (!posts.has(post.uri)) posts.set(post.uri, post);
+      } catch (error) {
+        // Many servers show hashtags only to people signed in: another one is asked instead.
+        this.refusedUntil.set(host, now + REFUSED_MS);
+        this.deps.logger?.warn("discovery: a server's posts with a hashtag could not be read", {
+          host, error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    return [...posts.values()].slice(0, limit);
+  }
+
+  private async ask<T>(path: string, parse: (body: unknown, host: string) => T[]): Promise<T[]> {
     const answers = await Promise.all(this.deps.servers.map(async (host) => {
       try {
         if (await this.deps.isDomainBlocked?.(host)) return [];
-        return parse(await this.deps.getJson(`https://${host}/api/v1/trends/${path}`));
+        return parse(await this.deps.getJson(`https://${host}/api/v1/trends/${path}`), host);
       } catch (error) {
         this.deps.logger?.warn("discovery: a server's trends could not be read", {
           host, error: error instanceof Error ? error.message : String(error),

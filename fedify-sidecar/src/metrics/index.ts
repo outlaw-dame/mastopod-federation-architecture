@@ -309,6 +309,13 @@ export const memoryApWebhookDeliveries = new Counter({
   registers: [registry],
 });
 
+export const memoryAtWebhookEvents = new Counter({
+  name: "fedify_memory_at_webhook_events_total",
+  help: "ATProto events passed on to Memory, by outcome (delivered, refused)",
+  labelNames: ["outcome"] as const,
+  registers: [registry],
+});
+
 export const apConversationBackfillPosts = new Counter({
   name: "fedify_ap_conversation_backfill_posts_total",
   help: "Posts handled by conversation backfill, by outcome (published, unchanged, screened, rejected, fetch-failed, known) and how they were found",
@@ -762,6 +769,7 @@ export const metrics = {
   contentTermDecisions,
   apRelayHydration,
   memoryApWebhookDeliveries,
+  memoryAtWebhookEvents,
   apConversationBackfillPosts,
   apConversationBackfillPasses,
   apConversationBackfillRoutes,

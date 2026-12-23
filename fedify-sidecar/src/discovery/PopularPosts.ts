@@ -39,7 +39,8 @@ import type { ContentSearch } from "./SuggestionService.js";
 export const MAX_POPULAR = 50;
 const PER_NETWORK = 40;
 const FRESH_MS = 10 * 60 * 1000;
-const KEEP_SECONDS = 60 * 60;
+/** Building the list takes seconds, so an older one is shown, for this long at most, while a new one is made. */
+const KEEP_SECONDS = 3 * 60 * 60;
 const HOUR_MS = 60 * 60 * 1000;
 const MAX_AGE_MS = 36 * HOUR_MS;
 const HALF_LIFE_HOURS = 3;
