@@ -1,0 +1,417 @@
+/**
+ * Search for people across every network an app can follow into.
+ *
+ * Relays send events and can't be searched, so names and handles are looked up
+ * where someone keeps an index:
+ *  - ATProto: outside indexes of the whole network, asked together so no single
+ *    company decides who can be found. By default the community typeahead index
+ *    (typeahead.waow.tech, open source, built from the relay firehose and the
+ *    PLC directory, so it holds accounts on every PDS) and Bluesky's AppView.
+ *  - The fediverse: our own author index, which the ActivityPub relays fill, and
+ *    FediDB's popular accounts. A full @user@host address is looked up on its host.
+ *
+ * The two networks are ranked apart and then alternated, so the larger one does
+ * not push the other out. Accounts found by a word pass the same consent check
+ * as suggestions. An account asked for by its exact address does not: typing
+ * the address is not discovery, and its profile opens that way anyway. This
+ * server's moderation applies to both.
+ *
+ * Outside indexes see the search words and this server's address, never who asks.
+ */
+import { createHash } from "node:crypto";
+import {
+  asArray,
+  DID_PATTERN,
+  record,
+  type AccountConsentChecker,
+  type ApReader,
+  type AppViewGet,
+  type DiscoveryCache,
+} from "./AccountConsent.js";
+import { screenRefuses, type AccountProfile, type AccountProfiles, type ProfileScreen } from "./AccountProfiles.js";
+import { actorFromWebfinger, type PopularAccounts } from "./PopularAccounts.js";
+import type { ContentSearch } from "./SuggestionService.js";
+
+export const MAX_PEOPLE_LIMIT = 25;
+export const MAX_QUERY_LENGTH = 100;
+const RESULT_TTL_SECONDS = 10 * 60;
+const CHECK_CONCURRENCY = 8;
+const MAX_JSON_BYTES = 1024 * 1024;
+const SOURCE_TIMEOUT_MS = 2500;
+const POPULAR_MATCHES = 3;
+const ACCT = /^@?([a-zA-Z0-9_.-]{1,100})@([a-zA-Z0-9.-]{1,253}\.[a-zA-Z]{2,63})$/u;
+const AT_HANDLE = /^@?((?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)$/u;
+/** Accounts carrying one of these moderation labels are left out of results found by a word. */
+const HIDDEN_LABELS = new Set(["!hide", "!takedown", "!suspend", "spam", "impersonation", "scam"]);
+
+export interface FoundPerson {
+  protocol: "ap" | "at";
+  actorUri: string | null;
+  did: string | null;
+  handle: string | null;
+  displayName: string | null;
+  avatarUrl: string | null;
+  summary: string | null;
+  /** The account whose full address was typed. */
+  exact: boolean;
+}
+
+export interface PeopleSearchResult {
+  accounts: FoundPerson[];
+  /** True when a source didn't answer, so there may be more people than these. */
+  partial: boolean;
+}
+
+export class PeopleSearchUnavailableError extends Error {
+  constructor() {
+    super("No people search source answered");
+    this.name = "PeopleSearchUnavailableError";
+  }
+}
+
+export interface AtActorLead { did: string; labels: string[] }
+
+/** An index of ATProto accounts that answers searchActors. */
+export interface AtActorSource {
+  readonly name: string;
+  search(query: string, limit: number): Promise<AtActorLead[]>;
+}
+
+/** The search words as sent and cached: one line, trimmed, at most 100 characters. Null when too short to search. */
+export function normalizePeopleQuery(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const query = value.normalize("NFKC").replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
+  const length = [...query].length;
+  return length >= 2 && length <= MAX_QUERY_LENGTH ? query : null;
+}
+
+/** searchActors output to leads, in the order given. Exported for tests. */
+export function parseActors(body: unknown): AtActorLead[] {
+  const leads: AtActorLead[] = [];
+  const seen = new Set<string>();
+  for (const raw of asArray(record(body)?.["actors"])) {
+    const actor = record(raw);
+    const did = actor?.["did"];
+    if (typeof did !== "string" || !DID_PATTERN.test(did) || seen.has(did)) continue;
+    seen.add(did);
+    // A label with neg set takes an earlier one back.
+    const labels = asArray(actor!["labels"]).map(record)
+      .filter((label) => label && label["neg"] !== true && typeof label["val"] === "string")
+      .map((label) => label!["val"] as string);
+    leads.push({ did, labels });
+  }
+  return leads;
+}
+
+/**
+ * A searchActors endpoint over HTTPS. It keeps under the service's own rate
+ * limit and, when told to slow down or when it fails, is left alone for a while
+ * instead of holding up every search.
+ */
+export class HttpAtActorSource implements AtActorSource {
+  readonly name: string;
+  private readonly url: URL;
+  private pausedUntil = 0;
+  private windowStart = 0;
+  private used = 0;
+
+  constructor(private readonly options: {
+    name: string;
+    /** The full method address, e.g. https://public.api.bsky.app/xrpc/app.bsky.actor.searchActors */
+    url: string;
+    perMinute: number;
+    userAgent: string;
+    fetchImpl?: typeof fetch;
+    now?: () => number;
+  }) {
+    this.name = options.name;
+    this.url = new URL(options.url);
+    if (this.url.protocol !== "https:" || this.url.username || this.url.password || this.url.search || this.url.hash) {
+      throw new Error(`People search source ${options.name} must be a plain https address`);
+    }
+  }
+
+  async search(query: string, limit: number): Promise<AtActorLead[]> {
+    const now = (this.options.now ?? Date.now)();
+    if (now < this.pausedUntil) throw new Error("paused");
+    if (now - this.windowStart >= 60_000) {
+      this.windowStart = now;
+      this.used = 0;
+    }
+    if (this.used >= this.options.perMinute) throw new Error("over our own rate limit");
+    this.used += 1;
+
+    const url = new URL(this.url);
+    url.searchParams.set("q", query);
+    url.searchParams.set("limit", String(limit));
+    let response: Response;
+    try {
+      response = await (this.options.fetchImpl ?? fetch)(url, {
+        headers: { accept: "application/json", "user-agent": this.options.userAgent },
+        redirect: "error",
+        signal: AbortSignal.timeout(SOURCE_TIMEOUT_MS),
+      });
+    } catch (error) {
+      this.pausedUntil = now + 10_000;
+      throw error;
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      if (response.status === 429 || response.status >= 500 || response.status === 401 || response.status === 403) {
+        const asked = Number.parseInt(response.headers.get("retry-after") ?? "", 10);
+        const seconds = Number.isFinite(asked) && asked > 0 ? asked : response.status === 429 ? 60 : 30;
+        this.pausedUntil = now + Math.min(seconds, 600) * 1000;
+      }
+      throw new Error(`HTTP ${response.status}`);
+    }
+    return parseActors(JSON.parse(await readCapped(response)));
+  }
+}
+
+async function readCapped(response: Response): Promise<string> {
+  const chunks: Uint8Array[] = [];
+  const reader = response.body?.getReader();
+  let size = 0;
+  for (let part = await reader?.read(); reader && part && !part.done; part = await reader.read()) {
+    size += part.value.byteLength;
+    if (size > MAX_JSON_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error("answer too large");
+    }
+    chunks.push(part.value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+/**
+ * One list from several rankings (reciprocal rank fusion): an account several
+ * sources rank highly comes first. Exported for tests.
+ */
+export function fuseRankings(rankings: string[][]): string[] {
+  const scores = new Map<string, number>();
+  for (const ranking of rankings) {
+    ranking.forEach((id, index) => scores.set(id, (scores.get(id) ?? 0) + 1 / (60 + index)));
+  }
+  return [...scores].sort((a, b) => b[1] - a[1]).map(([id]) => id);
+}
+
+/** Takes from each list in turn until all are used up. */
+export function alternate<T>(...lists: T[][]): T[] {
+  const out: T[] = [];
+  for (let i = 0; i < Math.max(0, ...lists.map((list) => list.length)); i++) {
+    for (const list of lists) if (i < list.length) out.push(list[i]!);
+  }
+  return out;
+}
+
+export class PeopleSearch {
+  constructor(private readonly deps: {
+    sources: AtActorSource[];
+    content: ContentSearch;
+    authorIndex?: string;
+    consent: Pick<AccountConsentChecker, "checkActor" | "checkDid">;
+    profiles: Pick<AccountProfiles, "read">;
+    ap: ApReader;
+    appView: AppViewGet;
+    popular?: Pick<PopularAccounts, "leads" | "actorFor"> | null;
+    screen?: ProfileScreen;
+    cache: DiscoveryCache;
+    budgetMs?: number;
+    now?: () => number;
+    logger?: { warn(message: string, meta?: Record<string, unknown>): void };
+  }) {}
+
+  async search(rawQuery: unknown, limit: number): Promise<PeopleSearchResult> {
+    const query = normalizePeopleQuery(rawQuery);
+    if (!query) return { accounts: [], partial: false };
+    const size = Math.max(1, Math.min(MAX_PEOPLE_LIMIT, Math.floor(limit) || 20));
+    const key = `discovery:people:v1:${createHash("sha256").update(`${size}\n${query.toLowerCase()}`).digest("hex")}`;
+    const kept = await this.deps.cache.get(key).catch(() => null);
+    if (kept) {
+      try {
+        const result = JSON.parse(kept) as PeopleSearchResult;
+        // Moderation is checked again, so a block made since applies at once.
+        return { ...result, accounts: await this.screened(result.accounts) };
+      } catch { /* search again */ }
+    }
+
+    const now = this.deps.now ?? Date.now;
+    const deadline = now() + (this.deps.budgetMs ?? 6000);
+    const wanted = size * 2;
+    const [exact, at, authors, popular] = await Promise.all([
+      this.exact(query).catch(() => null),
+      Promise.allSettled(this.deps.sources.map((source) => source.search(query, Math.min(wanted, 50)))),
+      this.indexedAuthors(query, wanted).then((ids) => ({ ok: true, ids }), (error) => {
+        this.warn("author index", error);
+        return { ok: false, ids: [] as string[] };
+      }),
+      this.popularMatches(query).catch(() => [] as string[]),
+    ]);
+
+    const hidden = new Set<string>();
+    const rankings: string[][] = [];
+    at.forEach((answer, index) => {
+      if (answer.status === "rejected") {
+        this.warn(this.deps.sources[index]!.name, answer.reason);
+        return;
+      }
+      rankings.push(answer.value.map((lead) => lead.did));
+      for (const lead of answer.value) if (lead.labels.some((label) => HIDDEN_LABELS.has(label))) hidden.add(lead.did);
+    });
+    const answered = rankings.length + (authors.ok ? 1 : 0);
+    if (!answered && !exact) throw new PeopleSearchUnavailableError();
+
+    const candidates = alternate(
+      fuseRankings(rankings).filter((did) => !hidden.has(did)),
+      [...new Set([...popular, ...authors.ids])],
+    ).filter((id) => id !== exact?.id).slice(0, wanted);
+
+    const found: (FoundPerson | null)[] = new Array(candidates.length).fill(null);
+    let next = 0;
+    let unread = 0;
+    let cutShort = false;
+    let accepted = 0;
+    // In order, stopping once the page is full: a check can cost a request to the account's own server.
+    await Promise.all(Array.from({ length: Math.min(CHECK_CONCURRENCY, candidates.length) }, async () => {
+      while (next < candidates.length && accepted < size) {
+        const index = next++;
+        if (now() >= deadline) { cutShort = true; return; }
+        const id = candidates[index]!;
+        const answer = id.startsWith("did:") ? await this.deps.consent.checkDid(id) : await this.deps.consent.checkActor(id);
+        if (!answer.ok) {
+          if (answer.reason === "unreadable") unread += 1;
+          continue;
+        }
+        const { featuredTags: _featured, ...account } = answer.account;
+        found[index] = { ...account, exact: false };
+        accepted += 1;
+      }
+    }));
+
+    const people: FoundPerson[] = exact ? [fromProfile(exact)] : [];
+    const seen = new Set(people.map(identityOf));
+    for (const person of found) {
+      if (!person || seen.has(identityOf(person))) continue;
+      seen.add(identityOf(person));
+      people.push(person);
+    }
+    const allAnswered = answered === this.deps.sources.length + 1;
+    const result: PeopleSearchResult = {
+      accounts: (await this.screened(people)).slice(0, size),
+      partial: !allAnswered || cutShort || unread > 0,
+    };
+    // Not kept when a source is missing or time ran out, so the next search can do better.
+    if (allAnswered && !cutShort) await this.deps.cache.set(key, JSON.stringify(result), "EX", RESULT_TTL_SECONDS).catch(() => undefined);
+    return result;
+  }
+
+  private async screened(people: FoundPerson[]): Promise<FoundPerson[]> {
+    const refused = await Promise.all(people.map((person) => screenRefuses(this.deps.screen, identityOf(person), this.deps.logger)));
+    return people.filter((_, index) => !refused[index]);
+  }
+
+  /** The account whose full address was typed: @user@host, or an ATProto handle or DID. */
+  private async exact(query: string): Promise<AccountProfile | null> {
+    let id: string | null = null;
+    const acct = ACCT.exec(query);
+    if (acct) {
+      const host = acct[2]!.toLowerCase();
+      const fetched = await this.deps.ap.fetch({
+        url: `https://${host}/.well-known/webfinger?resource=${encodeURIComponent(`acct:${acct[1]}@${host}`)}`,
+        accept: "application/jrd+json, application/json;q=0.5",
+      });
+      id = fetched.ok ? actorFromWebfinger(fetched.body, host) : null;
+    } else if (DID_PATTERN.test(query)) {
+      id = query;
+    } else {
+      const handle = AT_HANDLE.exec(query)?.[1]?.toLowerCase();
+      if (!handle) return null;
+      const did = record(await this.deps.appView("app.bsky.actor.getProfile", { actor: handle }))?.["did"];
+      id = typeof did === "string" && DID_PATTERN.test(did) ? did : null;
+    }
+    if (!id) return null;
+    const [answer] = await this.deps.profiles.read([id]);
+    return answer?.ok ? answer.profile : null;
+  }
+
+  /** Fediverse actors in our own author index whose name, username or bio matches. */
+  private async indexedAuthors(query: string, size: number): Promise<string[]> {
+    const word = query.replace(/^@/u, "");
+    const response = await this.deps.content.search({
+      index: this.deps.authorIndex ?? "public-author-v1",
+      body: {
+        size,
+        timeout: "2s",
+        _source: ["apUri"],
+        query: {
+          bool: {
+            filter: [{ exists: { field: "apUri" } }],
+            must_not: [{ term: { searchConsentPublic: false } }, { term: { indexable: false } }],
+            should: [
+              { term: { handle: { value: word, case_insensitive: true, boost: 6 } } },
+              { prefix: { handle: { value: word, case_insensitive: true, boost: 3 } } },
+              { match_phrase_prefix: { displayName: { query: word, boost: 3 } } },
+              { match: { displayName: { query: word, operator: "and", boost: 2 } } },
+              { match: { summaryText: { query: word, operator: "and" } } },
+            ],
+            minimum_should_match: 1,
+          },
+        },
+      },
+    });
+    const ids: string[] = [];
+    for (const hit of asArray(response.body?.hits?.hits)) {
+      const uri = record(record(hit)?.["_source"])?.["apUri"];
+      if (typeof uri === "string" && uri.startsWith("https://")) ids.push(uri);
+    }
+    return ids;
+  }
+
+  private async popularMatches(query: string): Promise<string[]> {
+    if (!this.deps.popular) return [];
+    const word = query.replace(/^@/u, "").toLowerCase();
+    const leads = (await this.deps.popular.leads()).filter((lead) => lead.acct.toLowerCase().split("@")[0]!.includes(word));
+    const actors = await Promise.all(leads.slice(0, POPULAR_MATCHES).map((lead) => this.deps.popular!.actorFor(lead).catch(() => null)));
+    return actors.filter((actor): actor is string => actor !== null);
+  }
+
+  /** The search words stay out of the log. */
+  private warn(source: string, error: unknown): void {
+    this.deps.logger?.warn("discovery: a people search source did not answer", {
+      source, error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+function identityOf(person: Pick<FoundPerson, "actorUri" | "did">): string {
+  return person.actorUri ?? person.did ?? "";
+}
+
+function fromProfile(profile: AccountProfile): FoundPerson {
+  const { protocol, id, handle, displayName, avatarUrl, summary } = profile;
+  return {
+    protocol, actorUri: protocol === "ap" ? id : null, did: protocol === "at" ? id : null,
+    handle, displayName, avatarUrl, summary, exact: true,
+  };
+}
+
+const TYPEAHEAD_URL = "https://typeahead.waow.tech/xrpc/tech.waow.typeahead.searchActors";
+const BLUESKY_URL = "https://public.api.bsky.app/xrpc/app.bsky.actor.searchActors";
+
+/**
+ * The ATProto indexes to ask. DISCOVERY_ACTOR_SEARCH_URLS replaces the default
+ * two with a comma separated list of searchActors addresses; "off" asks none.
+ */
+export function atActorSources(env: NodeJS.ProcessEnv, userAgent: string, fetchImpl?: typeof fetch): AtActorSource[] {
+  const raw = (env["DISCOVERY_ACTOR_SEARCH_URLS"] ?? "").trim();
+  if (/^(off|false|0|no|none)$/iu.test(raw)) return [];
+  const urls = raw ? raw.split(",").map((url) => url.trim()).filter(Boolean) : [TYPEAHEAD_URL, BLUESKY_URL];
+  return [...new Set(urls)].slice(0, 5).map((url) => new HttpAtActorSource({
+    name: new URL(url).host,
+    url,
+    // The typeahead service allows 60 a minute per address; Bluesky publishes no number for its public API.
+    perMinute: new URL(url).host === "typeahead.waow.tech" ? 50 : 200,
+    userAgent,
+    ...(fetchImpl ? { fetchImpl } : {}),
+  }));
+}
