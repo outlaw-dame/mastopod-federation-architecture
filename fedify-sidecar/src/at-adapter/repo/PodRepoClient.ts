@@ -173,6 +173,10 @@ export interface PodRepoClient {
   spaceCall(did: string, method: PodSpaceMethod, input: Record<string, unknown>): Promise<Record<string, unknown>>;
   /** The account's repo in a space as a STAR archive, with the commit's rev and any MAC headers. */
   spaceGetRepo(did: string, input: { space: string; acceptSignature?: string }): Promise<PodSpaceStar>;
+  /** A space the account governs: its settings, members and writer set as a STAR archive (atproto-space-meta). */
+  spaceExportMeta(did: string, input: { space: string }): Promise<Buffer>;
+  /** Import a space's settings or the account's repo in a space from a STAR archive (sent once). */
+  spaceImport(did: string, method: 'spaceImportMeta' | 'spaceImportRepo', star: Uint8Array): Promise<Record<string, unknown>>;
 }
 
 export type PodSpaceMethod =
@@ -226,6 +230,8 @@ const POD_SPACE_READS = new Set<PodSpaceMethod>([
 ]);
 /** Largest space repo export read from a shard; the shard refuses one above 32 MiB. */
 const MAX_SPACE_STAR_BYTES = 33 * 1024 * 1024;
+/** Largest space settings export read from a shard; the shard refuses one above 16 MiB. */
+const MAX_SPACE_META_BYTES = 17 * 1024 * 1024;
 
 export interface PodSpaceStar {
   rev: string;
@@ -548,6 +554,63 @@ export class HttpPodRepoClient implements PodRepoClient {
     });
   }
 
+  public async spaceExportMeta(did: string, input: { space: string }): Promise<Buffer> {
+    const checked = this.checkDid(did);
+    return this.withRetries(checked, 'spaceExportMeta', async () => {
+      const signal = AbortSignal.timeout(this.streamHeadersTimeoutMs);
+      const response = await this.send(checked, 'spaceExportMeta', {
+        query: { did: checked, space: input.space },
+        signal,
+        accept: 'application/vnd.dasl.star',
+      });
+      try {
+        return Buffer.from(await readBoundedBytes(response, MAX_SPACE_META_BYTES));
+      } catch (error) {
+        if (abortReason(error)) throw new PodRepoError(503, 'ShardUnavailable', 'Repository shard did not answer in time', true);
+        throw error;
+      }
+    });
+  }
+
+  public async spaceImport(
+    did: string,
+    method: 'spaceImportMeta' | 'spaceImportRepo',
+    star: Uint8Array,
+  ): Promise<Record<string, unknown>> {
+    const checked = this.checkDid(did);
+    const limit = method === 'spaceImportMeta' ? MAX_SPACE_META_BYTES : MAX_SPACE_STAR_BYTES;
+    if (star.length > limit) throw new PodRepoError(413, 'PayloadTooLarge', 'Archive too large');
+    // An import replaces state, so like a space write it is sent once: only a refusal before anything was done is retried.
+    const result = await this.withRetries(checked, method, async () => {
+      const signal = AbortSignal.timeout(this.writeTimeoutMs);
+      let response: Response;
+      try {
+        response = await this.send(checked, method, {
+          method: 'POST',
+          query: { did: checked },
+          body: star,
+          contentType: 'application/vnd.dasl.star',
+          signal,
+        });
+      } catch (error) {
+        if (error instanceof PodRepoError && (error as PodRepoError & { transport?: boolean }).transport) {
+          throw new PodRepoError(error.status, error.error, error.message, false);
+        }
+        throw error;
+      }
+      try {
+        return await this.readJson(response);
+      } catch (error) {
+        if (abortReason(error)) throw new PodRepoError(504, 'ShardTimeout', 'Repository shard did not answer in time');
+        throw error;
+      }
+    });
+    if (!result || typeof result !== 'object' || Array.isArray(result)) {
+      throw new PodRepoError(502, 'InternalServerError', `Repository service answered ${method} with an unexpected shape`);
+    }
+    return result as Record<string, unknown>;
+  }
+
   public shardIds(): string[] {
     return this.shardMap.shards.map((shard) => shard.shardId);
   }
@@ -795,7 +858,8 @@ export class HttpPodRepoClient implements PodRepoClient {
     request: {
       method?: 'GET' | 'POST';
       query?: Record<string, string>;
-      body?: string;
+      body?: string | Uint8Array;
+      contentType?: string;
       signal: AbortSignal;
       accept?: string;
     },
@@ -809,7 +873,8 @@ export class HttpPodRepoClient implements PodRepoClient {
     request: {
       method?: 'GET' | 'POST';
       query?: Record<string, string>;
-      body?: string;
+      body?: string | Uint8Array;
+      contentType?: string;
       signal: AbortSignal;
       accept?: string;
     },
@@ -823,9 +888,9 @@ export class HttpPodRepoClient implements PodRepoClient {
         headers: {
           authorization: `Bearer ${this.token}`,
           accept: request.accept ?? 'application/json',
-          ...(request.body !== undefined ? { 'content-type': 'application/json' } : {}),
+          ...(request.body !== undefined ? { 'content-type': request.contentType ?? 'application/json' } : {}),
         },
-        ...(request.body !== undefined ? { body: request.body } : {}),
+        ...(request.body !== undefined ? { body: request.body as BodyInit } : {}),
         redirect: 'error',
         signal: request.signal,
       });

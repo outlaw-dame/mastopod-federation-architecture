@@ -27,8 +27,20 @@ export const AT_SPACE_GET_ROUTES = [
   '/xrpc/com.atproto.space.listSpaces',
   '/xrpc/com.atproto.space.getDelegationToken',
   '/xrpc/com.atproto.space.listWriters',
+  '/xrpc/com.atproto.space.exportSpaceMeta',
   ...AT_SPACE_AUTHORITY_GET_ROUTES,
 ] as const;
+
+/**
+ * Moving a space in with its authority's account: the body is a STAR archive (application/vnd.dasl.star), not JSON.
+ * As com.atproto.repo.importRepo, they run while the account is still deactivated, before it is activated here.
+ */
+export const AT_SPACE_IMPORT_ROUTES = [
+  '/xrpc/com.atproto.space.importSpaceMeta',
+  '/xrpc/com.atproto.space.importRepo',
+] as const;
+/** Largest import body taken (the repository refuses a space repo above 32 MiB, its settings above 16 MiB). */
+export const AT_SPACE_IMPORT_MAX_BYTES = 33 * 1024 * 1024;
 
 /** Reads another member may make with a space credential from the authority. */
 export const AT_SPACE_CREDENTIAL_ROUTES = [
@@ -73,7 +85,7 @@ export interface AtSpaceXrpcResult {
 }
 
 export interface AtSpaceXrpcOptions {
-  podRepo: Pick<PodRepoClient, 'spaceCall' | 'spaceGetRepo'>;
+  podRepo: Pick<PodRepoClient, 'spaceCall' | 'spaceGetRepo' | 'spaceExportMeta' | 'spaceImport'>;
   identityRepo: Pick<IdentityBindingRepository, 'getByCanonicalAccountId' | 'getByAtprotoDid'>;
   notifier?: Pick<SpaceRepoNotifier, 'notify'>;
   /** Reads with space credentials and their revocation. Omitted: credential reads are refused. */
@@ -224,6 +236,56 @@ export class AtSpaceXrpc {
       return json(200, {});
     } catch (error) {
       return this.failure(route, error);
+    }
+  }
+
+  /**
+   * com.atproto.space.importSpaceMeta and importRepo: a space's settings, or the account's repo in a space, from its
+   * previous host. Full access only, as the reference PDS requires: an import replaces state that a narrower grant
+   * could not otherwise touch. After a repo import, the space's authority hears of the new commit as after any write.
+   */
+  public async handleImport(
+    route: string,
+    body: Buffer | undefined,
+    contentType: string | undefined,
+    session: AtSessionContext,
+  ): Promise<AtSpaceXrpcResult> {
+    try {
+      if (!(AT_SPACE_IMPORT_ROUTES as readonly string[]).includes(route)) {
+        throw new SpaceXrpcError(404, 'MethodNotImplemented', 'Method not implemented');
+      }
+      this.fullAccess(session);
+      if (!(contentType ?? '').toLowerCase().startsWith('application/vnd.dasl.star')) {
+        throw new SpaceXrpcError(415, 'InvalidRequest', 'Body must be application/vnd.dasl.star');
+      }
+      if (!body || body.length === 0) throw invalid('A STAR archive is required');
+      if (body.length > AT_SPACE_IMPORT_MAX_BYTES) throw new SpaceXrpcError(413, 'PayloadTooLarge', 'Archive too large');
+      await this.account(session, false);
+      const did = session.did;
+      if (route === '/xrpc/com.atproto.space.importSpaceMeta') {
+        if (!this.options.authority) throw new SpaceXrpcError(404, 'MethodNotImplemented', 'Method not implemented');
+        await this.options.podRepo.spaceImport(did, 'spaceImportMeta', body);
+        return json(200, {});
+      }
+      const result = await this.options.podRepo.spaceImport(did, 'spaceImportRepo', body);
+      const commit = result['commit'];
+      const space = typeof (commit as PodCommit | undefined)?.space === 'string' ? (commit as PodCommit).space : '';
+      if (/^at:space\/([^/]+)\//.exec(space)?.[1] === did) {
+        // The writer set the settings carried still holds this account's repo as it stood on the old host.
+        await this.options.authority?.recordOwnCommit(did, commit);
+      } else {
+        await this.notify(commit, session);
+      }
+      return json(200, {});
+    } catch (error) {
+      return this.failure(route, error);
+    }
+  }
+
+  /** Full-access sessions only: an app password or an OAuth token (never full access here) is refused. */
+  private fullAccess(session: AtSessionContext): void {
+    if (session.scope !== 'full') {
+      throw new SpaceXrpcError(403, 'InvalidToken', 'This method requires full access to the account');
     }
   }
 
@@ -386,6 +448,17 @@ export class AtSpaceXrpc {
       if (!this.options.signDelegation) throw new SpaceXrpcError(501, 'MethodNotImplemented', 'Method not implemented');
       const { token } = await this.options.signDelegation({ canonicalAccountId: session.canonicalAccountId, did, space });
       return json(200, { token });
+    }
+
+    if (route === '/xrpc/com.atproto.space.exportSpaceMeta') {
+      // The archive is the authority's own state for the space: full access, its authority only.
+      this.fullAccess(session);
+      const space = str(query['space']);
+      if (!space) throw invalid('space is required', 'InvalidSpaceUri');
+      if (/^at:space\/([^/]+)\//.exec(space)?.[1] !== did) throw invalid('Not the space authority', 'NotAuthorized');
+      if (!this.options.authority) throw new SpaceXrpcError(404, 'MethodNotImplemented', 'Method not implemented');
+      const star = await this.options.podRepo.spaceExportMeta(did, { space });
+      return { status: 200, headers: { 'content-type': 'application/vnd.dasl.star' }, body: star };
     }
 
     if (route === '/xrpc/com.atproto.space.listSpaces') {

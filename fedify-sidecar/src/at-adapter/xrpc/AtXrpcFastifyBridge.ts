@@ -20,7 +20,14 @@
  * project uses the plain `ws` package.
  */
 
-import { AT_SPACE_GET_ROUTES, AT_SPACE_POST_ROUTES, AT_SPACE_SERVICE_ROUTES, AtSpaceXrpc } from '../spaces/AtSpaceXrpc.js';
+import {
+  AT_SPACE_GET_ROUTES,
+  AT_SPACE_IMPORT_MAX_BYTES,
+  AT_SPACE_IMPORT_ROUTES,
+  AT_SPACE_POST_ROUTES,
+  AT_SPACE_SERVICE_ROUTES,
+  AtSpaceXrpc,
+} from '../spaces/AtSpaceXrpc.js';
 import type { IncomingMessage } from 'node:http';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { WebSocket } from 'ws';
@@ -314,6 +321,27 @@ export function registerAtXrpcRoutes(
         return reply.status(result.status).headers(result.headers).send(result.body);
       });
     }
+    // Importing a space's settings or a space repo: the body is a STAR archive, parsed as a Buffer in its own scope.
+    app.register(async (scope) => {
+      scope.removeAllContentTypeParsers();
+      scope.addContentTypeParser('*', { parseAs: 'buffer', bodyLimit: AT_SPACE_IMPORT_MAX_BYTES }, (_req, body, done) =>
+        done(null, body),
+      );
+      for (const route of AT_SPACE_IMPORT_ROUTES) {
+        scope.post(route, async (req: FastifyRequest, reply: FastifyReply) => {
+          if (repoCapabilityBlocked(reply)) return reply;
+          const sessionCtx = await authenticate(req, reply, 'POST');
+          if (!sessionCtx) return reply;
+          const result = await spaces.handleImport(
+            route,
+            Buffer.isBuffer(req.body) ? req.body : undefined,
+            typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : undefined,
+            sessionCtx,
+          );
+          return reply.status(result.status).headers(result.headers).send(result.body);
+        });
+      }
+    });
     for (const route of AT_SPACE_SERVICE_ROUTES) {
       app.post(route, async (req: FastifyRequest, reply: FastifyReply) => {
         if (repoCapabilityBlocked(reply)) return reply;
