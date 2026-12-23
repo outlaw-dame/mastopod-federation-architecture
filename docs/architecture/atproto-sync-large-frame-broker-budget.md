@@ -44,7 +44,9 @@ not have their maximum message size raised.
    `storage_min_free_bytes` (5 GiB by default). Set
    `AT_EXTERNAL_FIREHOSE_RAW_RETENTION_BYTES` to cap each of the raw topic's
    three partitions; bootstrap applies it and startup governance checks it.
-   Allow for one open segment per partition (`log_segment_size`) on top. If
+   The same cap goes on each partition of the events made from the feed:
+   `at.ingress.v1` (three) and `at.verify-failed.v1` (one). Budget seven times
+   the cap, plus one open segment per partition (`log_segment_size`). If
    the intake is stopped for longer than the capped topic holds, the frames
    in between are lost; a followed account whose commit chain then has a gap
    is re-synced from its PDS.
