@@ -17,7 +17,6 @@ const MINUTES = Number(process.env["TRIAL_MINUTES"] ?? 15);
 const SERVERS = ["mastodon.social", "mastodon.art", "fosstodon.org", "mstdn.party", "universeodon.com"];
 const PER_AUTHOR = 3;
 const MAX_UNTAGGED = 1500;
-const MODEL = "Xenova/paraphrase-multilingual-MiniLM-L12-v2";
 
 interface Post { net: "at" | "ap"; author: string; text: string; tags: string[]; langs: string[] }
 const posts: Post[] = [];
@@ -112,21 +111,6 @@ for (const [key, entry] of Object.entries(languages).filter(([, entry]) => entry
 }
 console.log(`  ${(detectMs / Math.max(1, detected - 1)).toFixed(2)} ms a post`);
 
-const { pipeline } = await import("@xenova/transformers");
-globalThis.gc?.();
-const rss = process.memoryUsage().rss;
-const embed = await pipeline("feature-extraction", MODEL, { quantized: true });
-const vectorsOf = async (texts: string[]) => {
-  const out: number[][] = [];
-  for (const text of texts) out.push(Array.from((await embed(text, { pooling: "mean", normalize: true })).data as Float32Array, (value) => Math.round(value * 1e5) / 1e5));
-  return out;
-};
-await vectorsOf(["warm up"]);
-const [started, cpu] = [performance.now(), process.cpuUsage()];
-const vectors = await vectorsOf(kept.map((post) => post.text));
-const used = process.cpuUsage(cpu);
-console.log(JSON.stringify({ model: MODEL, msPerPost: +((performance.now() - started) / kept.length).toFixed(1), cpuMsPerPost: +((used.user + used.system) / 1000 / kept.length).toFixed(1), addedMiB: Math.round((process.memoryUsage().rss - rss) / 1048576) }));
-
 /** What each category is about, for a model that has seen no example. */
 const about = CATEGORIES.map((category) => `${category.replace("-", " ")}: ${CATEGORY_TAGS[category].split(/\s+/u).filter(Boolean).slice(0, 12).join(", ")}`);
-writeFileSync(OUT, JSON.stringify({ categories: CATEGORIES, about, aboutVectors: await vectorsOf(about), posts: kept.map((post, i) => ({ ...post, tags: undefined, vector: vectors[i] })) }));
+writeFileSync(OUT, JSON.stringify({ categories: CATEGORIES, about, posts: kept.map((post) => ({ ...post, tags: undefined })) }));

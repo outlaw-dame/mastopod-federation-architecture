@@ -12,7 +12,7 @@ permissions:
 jobs:
   trial:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -26,6 +26,12 @@ jobs:
       - run: npm ci
         working-directory: fedify-sidecar
       - run: pip install -q model2vec==0.13.0 scikit-learn numpy
-      - run: node --expose-gc --import tsx scripts/topic-trial/collect.ts "$RUNNER_TEMP/posts.json"
+      - run: node --import tsx scripts/topic-trial/collect.ts "$RUNNER_TEMP/posts.json"
         working-directory: fedify-sidecar
-      - run: python fedify-sidecar/scripts/topic-trial/score.py "$RUNNER_TEMP/posts.json"
+      # Both models in the same, newer library: the sidecar's version doesn't know Qwen3.
+      - run: |
+          mkdir "$RUNNER_TEMP/models" && cd "$RUNNER_TEMP/models" && npm init -y >/dev/null && npm install --silent @huggingface/transformers@4.3.2
+          for model in minilm qwen3; do
+            node "$GITHUB_WORKSPACE/fedify-sidecar/scripts/topic-trial/embed.mjs" "$RUNNER_TEMP/posts.json" "$RUNNER_TEMP/$model.json" "$model"
+          done
+      - run: python -W ignore fedify-sidecar/scripts/topic-trial/score.py "$RUNNER_TEMP/posts.json" "$RUNNER_TEMP/minilm.json" "$RUNNER_TEMP/qwen3.json"

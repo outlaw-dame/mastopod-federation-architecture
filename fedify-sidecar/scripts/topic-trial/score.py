@@ -64,7 +64,18 @@ def evaluate(name, x, xrest, about):
     groups = [KMeans(len(CATS) * 3, n_init=3, random_state=s).fit_predict(x) for s in range(3)]
     print(f"   clusters without labels, agreement with categories (NMI): {np.mean([nmi(y, g) for g in groups]):.3f}")
 
-evaluate("MiniLM", unit([p["vector"] for p in labelled]), unit([p["vector"] for p in rest]) if rest else np.zeros((0, 384)), unit(data["aboutVectors"]))
+is_labelled = np.array([bool(p["label"]) for p in posts])
+def load(path, size=None):
+    made = json.load(open(path))
+    cut = lambda x: unit(np.asarray(x, dtype=np.float32)[:, :size])
+    x = cut(made["vectors"])
+    return x[is_labelled], x[~is_labelled], cut(made["about"])
+
+evaluate("MiniLM", *load(sys.argv[2]))
+print()
+evaluate("Qwen3 0.6B", *load(sys.argv[3]))
+print()
+evaluate("Qwen3 0.6B cut to 256", *load(sys.argv[3], 256))
 
 from model2vec import StaticModel
 before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
