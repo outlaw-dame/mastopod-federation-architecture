@@ -20,6 +20,7 @@
  * project uses the plain `ws` package.
  */
 
+import { AT_SPACE_GET_ROUTES, AT_SPACE_POST_ROUTES, type AtSpaceXrpc } from '../spaces/AtSpaceXrpc.js';
 import type { IncomingMessage } from 'node:http';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { WebSocket } from 'ws';
@@ -97,6 +98,12 @@ export interface AtXrpcFastifyBridgeOptions {
    * inter-service token for the caller. Omitted: not registered.
    */
   chatProxy?: AtChatProxy;
+
+  /**
+   * com.atproto.space.* for our accounts' own repos in permissioned spaces, behind the same authentication as repo
+   * writes. Omitted: not registered.
+   */
+  spaces?: AtSpaceXrpc;
 }
 
 // ---------------------------------------------------------------------------
@@ -266,6 +273,42 @@ export function registerAtXrpcRoutes(
         return reply.status(result.status).headers(result.headers).send(result.body);
       },
     });
+  }
+
+  // ---- Permissioned spaces: the account's own repos ----------------------
+
+  if (opts.spaces) {
+    const spaces = opts.spaces;
+    for (const route of AT_SPACE_GET_ROUTES) {
+      app.get(route, async (req: FastifyRequest, reply: FastifyReply) => {
+        if (repoCapabilityBlocked(reply)) return reply;
+        const sessionCtx = await authenticate(req, reply, 'GET');
+        if (!sessionCtx) return reply;
+        const query = Object.fromEntries(
+          Object.entries((req.query ?? {}) as Record<string, unknown>).filter(([, value]) => typeof value === 'string')
+        ) as Record<string, unknown>;
+        const result = await spaces.handle(route, query, sessionCtx, req.headers);
+        return reply.status(result.status).headers(result.headers).send(result.body);
+      });
+    }
+    for (const route of AT_SPACE_POST_ROUTES) {
+      app.post(route, async (req: FastifyRequest, reply: FastifyReply) => {
+        if (repoCapabilityBlocked(reply)) return reply;
+        const sessionCtx = await authenticate(req, reply, 'POST');
+        if (!sessionCtx) return reply;
+        let body: unknown = req.body;
+        if (typeof body === 'string') {
+          try {
+            body = JSON.parse(body);
+          } catch {
+            return reply.status(400).send({ error: 'InvalidRequest', message: 'Body must be JSON' });
+          }
+        }
+        const input = body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+        const result = await spaces.handle(route, input, sessionCtx, req.headers);
+        return reply.status(result.status).headers(result.headers).send(result.body);
+      });
+    }
   }
 
   // ---- Private per-account state: preferences and mutes -------------------

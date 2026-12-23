@@ -1,0 +1,377 @@
+/**
+ * com.atproto.space.* for our own accounts as members of spaces (spaces step 2b), as the reference PDS serves them
+ * (pds/src/api/com/atproto/space): the account writes and reads its own repo in a space. The repos live in each Pod
+ * (activity-pods lib/atproto-repo/space-repo.mts), reached through the repository service; a write is followed by
+ * com.atproto.space.notifyRepoUpdate to the space host (SpaceRepoNotifier).
+ *
+ * Only the account itself, with its own session, reaches its repo here. Reads by other members, with a space credential
+ * from the authority, come with the credential work; until then another repo answers RepoNotFound, the same answer the
+ * reference PDS gives a caller who may not read it.
+ */
+
+import type { IdentityBinding } from '../../core-domain/identity/IdentityBinding.js';
+import type { IdentityBindingRepository } from '../../core-domain/identity/IdentityBindingRepository.js';
+import type { AtSessionContext } from '../auth/AtSessionTypes.js';
+import { isExternalAtprotoBinding } from '../identity/ExternalAccountMode.js';
+import { PodRepoError, type PodRepoClient } from '../repo/PodRepoClient.js';
+import type { SpaceRepoNotifier } from './SpaceRepoNotifier.js';
+
+export const AT_SPACE_GET_ROUTES = [
+  '/xrpc/com.atproto.space.getRecord',
+  '/xrpc/com.atproto.space.listRecords',
+  '/xrpc/com.atproto.space.getLatestCommit',
+  '/xrpc/com.atproto.space.listRepoOps',
+  '/xrpc/com.atproto.space.getRepo',
+  '/xrpc/com.atproto.space.listSpaces',
+] as const;
+
+export const AT_SPACE_POST_ROUTES = [
+  '/xrpc/com.atproto.space.createRecord',
+  '/xrpc/com.atproto.space.putRecord',
+  '/xrpc/com.atproto.space.deleteRecord',
+  '/xrpc/com.atproto.space.applyWrites',
+  '/xrpc/com.atproto.space.clearRecords',
+] as const;
+
+/** Records the authority's PDS publishes from a space's configuration; never written directly. */
+const PUBLISHED_COLLECTIONS = ['com.atproto.space.policy', 'com.atproto.memberspace.member'];
+const MAC_COVERED_HEADER: Record<string, string> = {
+  '/xrpc/com.atproto.space.getRecord': 'atproto-space-record',
+  '/xrpc/com.atproto.space.getLatestCommit': 'atproto-space-commit',
+  '/xrpc/com.atproto.space.listRepoOps': 'atproto-space-commit',
+  '/xrpc/com.atproto.space.getRepo': 'atproto-space-commit',
+};
+const MAX_WRITES = 200;
+
+export interface AtSpaceXrpcResult {
+  status: number;
+  headers: Record<string, string>;
+  body: unknown;
+}
+
+export interface AtSpaceXrpcOptions {
+  podRepo: Pick<PodRepoClient, 'spaceCall' | 'spaceGetRepo'>;
+  identityRepo: Pick<IdentityBindingRepository, 'getByCanonicalAccountId'>;
+  notifier?: Pick<SpaceRepoNotifier, 'notify'>;
+  logger?: { warn(message: string, meta?: Record<string, unknown>): void };
+}
+
+class SpaceXrpcError extends Error {
+  public constructor(
+    public readonly status: number,
+    public readonly error: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+const invalid = (message: string, error = 'InvalidRequest') => new SpaceXrpcError(400, error, message);
+
+interface PodCommit {
+  ver: number;
+  repo: string;
+  space: string;
+  rev: string;
+  data: string;
+}
+
+function commitJson(commit: unknown): Record<string, unknown> | undefined {
+  if (!commit || typeof commit !== 'object') return undefined;
+  const { ver, repo, space, rev, data } = commit as PodCommit;
+  return { ver, repo, space, rev, data: { $bytes: data } };
+}
+
+function str(value: unknown): string | undefined {
+  return typeof value === 'string' && value !== '' ? value : undefined;
+}
+
+export class AtSpaceXrpc {
+  public constructor(private readonly options: AtSpaceXrpcOptions) {}
+
+  public async handle(
+    route: string,
+    input: Record<string, unknown>,
+    session: AtSessionContext,
+    requestHeaders: Record<string, string | string[] | undefined> = {},
+  ): Promise<AtSpaceXrpcResult> {
+    try {
+      if ((AT_SPACE_POST_ROUTES as readonly string[]).includes(route)) {
+        return await this.write(route, input, session);
+      }
+      if ((AT_SPACE_GET_ROUTES as readonly string[]).includes(route)) {
+        return await this.read(route, input, session, requestHeaders);
+      }
+      return json(404, { error: 'MethodNotImplemented', message: 'Method not implemented' });
+    } catch (error) {
+      if (error instanceof SpaceXrpcError) return json(error.status, { error: error.error, message: error.message });
+      if (error instanceof PodRepoError) {
+        const status = error.status >= 500 ? (error.status === 503 ? 503 : 502) : error.status === 404 ? 400 : error.status;
+        const name = error.status >= 500 ? 'InternalServerError' : error.error;
+        return json(status, { error: name, message: error.status >= 500 ? 'The repository is not available' : error.message });
+      }
+      this.options.logger?.warn('Space XRPC failed', { route, reason: (error as Error).message });
+      return json(500, { error: 'InternalServerError', message: 'Internal server error' });
+    }
+  }
+
+  private async account(session: AtSessionContext, write: boolean): Promise<IdentityBinding> {
+    const binding = await this.options.identityRepo.getByCanonicalAccountId(session.canonicalAccountId);
+    if (!binding || binding.atprotoDid !== session.did) throw new SpaceXrpcError(401, 'AuthRequired', 'Account not found');
+    if (isExternalAtprotoBinding(binding)) throw invalid('This account is not hosted here');
+    if (binding.status === 'suspended') throw invalid(`Repo has been takendown: ${session.did}`, 'RepoTakendown');
+    if (write && binding.status === 'deactivated') {
+      throw invalid(`Repo has been deactivated: ${session.did}`, 'RepoDeactivated');
+    }
+    return binding;
+  }
+
+  // -------------------------------------------------------------------------
+  // Writes
+  // -------------------------------------------------------------------------
+
+  private async write(route: string, body: Record<string, unknown>, session: AtSessionContext): Promise<AtSpaceXrpcResult> {
+    const did = session.did;
+    const space = str(body['space']);
+    if (!space) throw invalid('space is required', 'InvalidSpaceUri');
+    if (body['repo'] !== did) throw new SpaceXrpcError(403, 'Forbidden', 'repo must match authenticated user');
+    await this.account(session, true);
+    const authority = /^at:space\/([^/]+)\//.exec(space)?.[1];
+
+    if (route === '/xrpc/com.atproto.space.clearRecords') {
+      const keep = authority === did ? PUBLISHED_COLLECTIONS : [];
+      const result = await this.options.podRepo.spaceCall(did, 'spaceClearRecords', { space, keep });
+      await this.notify(result['commit'], session);
+      return json(200, {});
+    }
+
+    let writes: Array<Record<string, unknown>>;
+    switch (route) {
+      case '/xrpc/com.atproto.space.createRecord':
+        writes = [{ action: 'create', collection: body['collection'], rkey: str(body['rkey']), value: body['record'] }];
+        break;
+      case '/xrpc/com.atproto.space.putRecord': {
+        const collection = str(body['collection']);
+        const rkey = str(body['rkey']);
+        if (!collection || !rkey) throw invalid('collection and rkey are required');
+        const exists = await this.recordExists(did, space, collection, rkey);
+        writes = [{ action: exists ? 'update' : 'create', collection, rkey, value: body['record'] }];
+        break;
+      }
+      case '/xrpc/com.atproto.space.deleteRecord': {
+        const collection = str(body['collection']);
+        const rkey = str(body['rkey']);
+        if (!collection || !rkey) throw invalid('collection and rkey are required');
+        assertNotPublished(collection);
+        // Idempotent, as com.atproto.repo.deleteRecord is.
+        if (!(await this.recordExists(did, space, collection, rkey))) return json(200, {});
+        writes = [{ action: 'delete', collection, rkey }];
+        break;
+      }
+      case '/xrpc/com.atproto.space.applyWrites': {
+        const raw = body['writes'];
+        if (!Array.isArray(raw)) throw invalid('writes must be an array');
+        if (raw.length > MAX_WRITES) throw invalid(`Too many writes. Max: ${MAX_WRITES}`);
+        writes = raw.map((write: unknown) => {
+          const item = (write ?? {}) as Record<string, unknown>;
+          const type = item['$type'];
+          const action =
+            type === 'com.atproto.space.applyWrites#create'
+              ? 'create'
+              : type === 'com.atproto.space.applyWrites#update'
+                ? 'update'
+                : type === 'com.atproto.space.applyWrites#delete'
+                  ? 'delete'
+                  : null;
+          if (!action) throw invalid(`Action not supported: ${String(type)}`);
+          return {
+            action,
+            collection: item['collection'],
+            rkey: str(item['rkey']),
+            ...(action === 'delete' ? {} : { value: item['value'] }),
+          };
+        });
+        break;
+      }
+      default:
+        throw new SpaceXrpcError(404, 'MethodNotImplemented', 'Method not implemented');
+    }
+    for (const write of writes) {
+      if (typeof write['collection'] === 'string') assertNotPublished(write['collection']);
+    }
+    if (writes.length === 0) return json(200, { results: [] });
+
+    const result = await this.options.podRepo.spaceCall(did, 'spaceApplyWrites', { space, writes });
+    await this.notify(result['commit'], session);
+    const results = Array.isArray(result['results']) ? (result['results'] as Array<Record<string, unknown>>) : [];
+    if (route === '/xrpc/com.atproto.space.applyWrites') {
+      return json(200, {
+        results: results.map((item) =>
+          item['action'] === 'delete'
+            ? { $type: 'com.atproto.space.applyWrites#deleteResult' }
+            : {
+                $type: `com.atproto.space.applyWrites#${item['action']}Result`,
+                uri: item['uri'],
+                cid: item['cid'],
+                validationStatus: 'unknown',
+              },
+        ),
+      });
+    }
+    if (route === '/xrpc/com.atproto.space.deleteRecord') return json(200, {});
+    const first = results[0] ?? {};
+    return json(200, { uri: first['uri'], cid: first['cid'], validationStatus: 'unknown' });
+  }
+
+  private async recordExists(did: string, space: string, collection: string, rkey: string): Promise<boolean> {
+    try {
+      await this.options.podRepo.spaceCall(did, 'spaceGetRecord', { space, collection, rkey });
+      return true;
+    } catch (error) {
+      if (error instanceof PodRepoError && error.error === 'RecordNotFound') return false;
+      throw error;
+    }
+  }
+
+  private async notify(commit: unknown, session: AtSessionContext): Promise<void> {
+    if (!this.options.notifier || !commit || typeof commit !== 'object') return;
+    const { space, repo, rev, data } = commit as PodCommit;
+    if (typeof space !== 'string' || typeof rev !== 'string' || typeof data !== 'string' || repo !== session.did) return;
+    await this.options.notifier.notify({ space, repo, repoRev: rev, data }, session.canonicalAccountId);
+  }
+
+  // -------------------------------------------------------------------------
+  // Reads
+  // -------------------------------------------------------------------------
+
+  private async read(
+    route: string,
+    query: Record<string, unknown>,
+    session: AtSessionContext,
+    requestHeaders: Record<string, string | string[] | undefined>,
+  ): Promise<AtSpaceXrpcResult> {
+    const did = session.did;
+    await this.account(session, false);
+
+    if (route === '/xrpc/com.atproto.space.listSpaces') {
+      const result = await this.options.podRepo.spaceCall(did, 'spaceListSpaces', {
+        spaceDid: str(query['spaceDid']),
+        spaceType: str(query['spaceType']),
+        limit: str(query['limit']),
+        cursor: str(query['cursor']),
+      });
+      const spaces = Array.isArray(result['spaces']) ? (result['spaces'] as Array<Record<string, unknown>>) : [];
+      return json(200, {
+        ...(typeof result['cursor'] === 'string' ? { cursor: result['cursor'] } : {}),
+        spaces: spaces.map((item) => ({
+          space: item['space'],
+          ...(typeof item['repoRev'] === 'string' ? { repoRev: item['repoRev'] } : {}),
+          ...(typeof item['data'] === 'string' ? { data: { $bytes: item['data'] } } : {}),
+        })),
+      });
+    }
+
+    const space = str(query['space']);
+    if (!space) throw invalid('space is required', 'InvalidSpaceUri');
+    const repo = str(query['repo']);
+    if (!repo) throw invalid('repo is required');
+    // Another account's repo needs a space credential, which this host does not take yet: the same answer as no repo.
+    if (repo !== did) throw invalid(`Could not find repo for DID: ${repo}`, 'RepoNotFound');
+
+    const acceptSignature = headerValue(requestHeaders['accept-signature']);
+    const macHeaders = (raw: unknown): Record<string, string> => {
+      const headers: Record<string, string> = { vary: 'Accept-Signature' };
+      if (raw && typeof raw === 'object') {
+        for (const [name, value] of Object.entries(raw as Record<string, unknown>)) {
+          if (typeof value === 'string') headers[name.toLowerCase()] = value;
+        }
+        const covered = MAC_COVERED_HEADER[route];
+        if (covered) headers['access-control-expose-headers'] = `${covered}, signature-input, signature`;
+      }
+      return headers;
+    };
+
+    switch (route) {
+      case '/xrpc/com.atproto.space.getRecord': {
+        const result = await this.options.podRepo.spaceCall(did, 'spaceGetRecord', {
+          space,
+          collection: str(query['collection']),
+          rkey: str(query['rkey']),
+          acceptSignature,
+        });
+        return {
+          status: 200,
+          headers: { 'content-type': 'application/json', ...macHeaders(result['macHeaders']) },
+          body: { uri: result['uri'], cid: result['cid'], value: result['value'] },
+        };
+      }
+      case '/xrpc/com.atproto.space.listRecords': {
+        const result = await this.options.podRepo.spaceCall(did, 'spaceListRecords', {
+          space,
+          collection: str(query['collection']),
+          limit: str(query['limit']),
+          cursor: str(query['cursor']),
+          excludeValues: query['excludeValues'] === 'true' || query['excludeValues'] === true ? 'true' : undefined,
+        });
+        return json(200, {
+          ...(typeof result['cursor'] === 'string' ? { cursor: result['cursor'] } : {}),
+          records: Array.isArray(result['records']) ? result['records'] : [],
+        });
+      }
+      case '/xrpc/com.atproto.space.getLatestCommit': {
+        const result = await this.options.podRepo.spaceCall(did, 'spaceGetLatestCommit', { space, acceptSignature });
+        return {
+          status: 200,
+          headers: { 'content-type': 'application/json', ...macHeaders(result['macHeaders']) },
+          body: { commit: commitJson(result['commit']) },
+        };
+      }
+      case '/xrpc/com.atproto.space.listRepoOps': {
+        const result = await this.options.podRepo.spaceCall(did, 'spaceListRepoOps', {
+          space,
+          since: str(query['since']),
+          cursor: str(query['cursor']),
+          limit: str(query['limit']),
+          excludeValues: query['excludeValues'] === 'true' || query['excludeValues'] === true ? 'true' : undefined,
+          acceptSignature,
+        });
+        return {
+          status: 200,
+          headers: { 'content-type': 'application/json', ...macHeaders(result['macHeaders']) },
+          body: {
+            ops: Array.isArray(result['ops']) ? result['ops'] : [],
+            ...(typeof result['cursor'] === 'string' ? { cursor: result['cursor'] } : {}),
+            commit: commitJson(result['commit']),
+          },
+        };
+      }
+      case '/xrpc/com.atproto.space.getRepo': {
+        const exported = await this.options.podRepo.spaceGetRepo(did, { space, ...(acceptSignature ? { acceptSignature } : {}) });
+        return {
+          status: 200,
+          headers: { 'content-type': 'application/vnd.dasl.star', ...macHeaders(exported.macHeaders) },
+          body: exported.star,
+        };
+      }
+      default:
+        throw new SpaceXrpcError(404, 'MethodNotImplemented', 'Method not implemented');
+    }
+  }
+}
+
+function assertNotPublished(collection: string): void {
+  if (PUBLISHED_COLLECTIONS.includes(collection)) {
+    throw invalid(
+      `${collection} records are published by the PDS from a space's configuration and cannot be written directly`,
+    );
+  }
+}
+
+function headerValue(value: string | string[] | undefined): string | undefined {
+  const single = Array.isArray(value) ? value[0] : value;
+  return typeof single === 'string' && single !== '' && single.length <= 4096 ? single : undefined;
+}
+
+function json(status: number, body: unknown): AtSpaceXrpcResult {
+  return { status, headers: { 'content-type': 'application/json' }, body };
+}
