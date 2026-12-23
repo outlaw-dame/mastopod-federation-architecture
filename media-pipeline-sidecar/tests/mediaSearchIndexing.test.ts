@@ -102,3 +102,42 @@ test('a rotated password is used at once', async () => {
   assert.notEqual(before.headers.authorization, after.headers.authorization);
   assert.equal(after.headers.authorization, `Basic ${Buffer.from('papel-media:new').toString('base64')}`);
 });
+
+test('an OpenSearch address with a login, query or other scheme is refused', async () => {
+  const { openSearchAccess } = await import('../src/indexing/openSearchMediaIndexer.ts');
+  for (const url of ['https://user:pass@search:9200', 'https://search:9200/?x=1', 'https://search:9200/#f', 'ftp://search', 'not a url']) {
+    assert.throws(() => openSearchAccess({ url }), /Invalid OpenSearch endpoint/, url);
+  }
+});
+
+test('a private CA bundle must hold CA certificates only', async (t) => {
+  const { openSearchAccess } = await import('../src/indexing/openSearchMediaIndexer.ts');
+  assert.throws(() => openSearchAccess({ url: 'https://search:9200', caPem: 'not a certificate' }), /Invalid OpenSearch CA bundle/);
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync, readFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'opensearch-ca-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  try {
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'ca.key', '-out', 'ca.pem', '-days', '1',
+      '-subj', '/CN=Test CA', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'keyUsage=critical,keyCertSign'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'leaf.key', '-out', 'leaf.pem', '-days', '1',
+      '-subj', '/CN=leaf', '-addext', 'basicConstraints=critical,CA:FALSE'], { cwd: dir, stdio: 'ignore' });
+  } catch {
+    t.skip('openssl is not available');
+    return;
+  }
+  const ca = readFileSync(join(dir, 'ca.pem'), 'utf8');
+  const leaf = readFileSync(join(dir, 'leaf.pem'), 'utf8');
+  assert.throws(() => openSearchAccess({ url: 'https://search:9200', caPem: leaf }), /Invalid OpenSearch CA bundle/);
+  assert.throws(() => openSearchAccess({ url: 'https://search:9200', caPem: `${ca}\nextra text` }), /Invalid OpenSearch CA bundle/);
+  const trusted = openSearchAccess({ url: 'https://search:9200', caPem: ca });
+  assert.ok(trusted.dispatcher);
+  // New settings close the previous pool.
+  let closed = false;
+  const close = trusted.dispatcher!.close.bind(trusted.dispatcher);
+  trusted.dispatcher!.close = (async () => { closed = true; return close(); }) as typeof trusted.dispatcher.close;
+  openSearchAccess({ url: 'https://search:9200', caPem: ca, username: 'papel-media', password: 'p' });
+  assert.equal(closed, true);
+});

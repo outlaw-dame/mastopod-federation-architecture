@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { X509Certificate, createHash } from 'node:crypto';
 import { Agent, fetch } from 'undici';
 import { config } from '../config/config';
 import { CanonicalAsset } from '../contracts/CanonicalAsset';
@@ -63,9 +63,51 @@ interface OpenSearchAccess {
 }
 let access: { key: string; value: OpenSearchAccess } | null = null;
 
+const MAX_CA_BUNDLE_BYTES = 65_536;
+const MAX_CA_CERTIFICATES = 16;
+const CERTIFICATE_PATTERN = /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g;
+
+/** The OpenSearch base URL: http or https, with no login, query or fragment in it. */
+function checkedEndpoint(value: string): URL {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error('Invalid OpenSearch endpoint');
+  }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw new Error('Invalid OpenSearch endpoint');
+  }
+  return url;
+}
+
+/** A private CA bundle: PEM certificate-authority certificates only, within size and count limits. */
+function checkedCaBundle(value: string): string[] {
+  const pem = value.trim();
+  const certificates = pem.match(CERTIFICATE_PATTERN);
+  if (
+    pem.length > MAX_CA_BUNDLE_BYTES ||
+    !certificates?.length ||
+    certificates.length > MAX_CA_CERTIFICATES ||
+    pem.replace(CERTIFICATE_PATTERN, '').trim()
+  ) {
+    throw new Error('Invalid OpenSearch CA bundle');
+  }
+  try {
+    for (const certificate of certificates) {
+      if (!new X509Certificate(certificate).ca) throw new Error('Not a CA');
+    }
+  } catch {
+    throw new Error('Invalid OpenSearch CA bundle');
+  }
+  return certificates;
+}
+
 /**
  * Credentials and trust for the hosted node. A login or a private CA is only
- * sent over HTTPS, and TLS verification is never turned off.
+ * sent over HTTPS, and TLS verification is never turned off. The endpoint may
+ * not carry a login or query, and a private CA bundle may hold CA certificates
+ * only. When the settings change, the previous connection pool is closed.
  */
 export function openSearchAccess(settings: {
   url: string;
@@ -77,18 +119,21 @@ export function openSearchAccess(settings: {
   const passwordId = settings.password ? createHash('sha256').update(settings.password).digest('hex') : '';
   const key = JSON.stringify([settings.url, settings.username, passwordId, settings.caPem]);
   if (access?.key === key) return access.value;
-  const https = settings.url.startsWith('https://');
+  const https = checkedEndpoint(settings.url).protocol === 'https:';
   if (Boolean(settings.username) !== Boolean(settings.password)) throw new Error('Incomplete OpenSearch credentials');
   if (!https && (settings.username || settings.caPem)) throw new Error('OpenSearch credentials and trust require HTTPS');
+  const ca = settings.caPem ? checkedCaBundle(settings.caPem) : undefined;
   const headers: Record<string, string> = {};
   if (settings.username && settings.password) {
     headers.authorization = `Basic ${Buffer.from(`${settings.username}:${settings.password}`).toString('base64')}`;
   }
   const value: OpenSearchAccess = {
     headers,
-    ...(settings.caPem ? { dispatcher: new Agent({ connect: { ca: settings.caPem, rejectUnauthorized: true } }) } : {})
+    ...(ca ? { dispatcher: new Agent({ connect: { ca, rejectUnauthorized: true } }) } : {})
   };
+  const previous = access?.value.dispatcher;
   access = { key, value };
+  if (previous) void previous.close().catch(() => undefined);
   return value;
 }
 
