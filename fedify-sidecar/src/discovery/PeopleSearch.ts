@@ -22,7 +22,9 @@ import { createHash } from "node:crypto";
 import {
   asArray,
   DID_PATTERN,
+  networkTotals,
   record,
+  shownByNetwork,
   type AccountConsentChecker,
   type ApReader,
   type AppViewGet,
@@ -219,7 +221,7 @@ export class PeopleSearch {
     cache: DiscoveryCache;
     budgetMs?: number;
     now?: () => number;
-    logger?: { warn(message: string, meta?: Record<string, unknown>): void };
+    logger?: { info?(message: string, meta?: Record<string, unknown>): void; warn(message: string, meta?: Record<string, unknown>): void };
   }) {}
 
   async search(rawQuery: unknown, limit: number): Promise<PeopleSearchResult> {
@@ -268,6 +270,7 @@ export class PeopleSearch {
     ).filter((id) => id !== exact?.id).slice(0, wanted);
 
     const found: (FoundPerson | null)[] = new Array(candidates.length).fill(null);
+    const checks: Parameters<typeof networkTotals>[0] = [];
     let next = 0;
     let unread = 0;
     let cutShort = false;
@@ -279,6 +282,7 @@ export class PeopleSearch {
         if (now() >= deadline) { cutShort = true; return; }
         const id = candidates[index]!;
         const answer = id.startsWith("did:") ? await this.deps.consent.checkDid(id) : await this.deps.consent.checkActor(id);
+        checks.push({ protocol: id.startsWith("did:") ? "at" : "ap", answer });
         if (!answer.ok) {
           if (answer.reason === "unreadable") unread += 1;
           continue;
@@ -301,6 +305,7 @@ export class PeopleSearch {
       accounts: (await this.screened(onePerPerson(people))).slice(0, size),
       partial: !allAnswered || cutShort || unread > 0,
     };
+    this.deps.logger?.info?.("discovery: people search answered", { ...networkTotals(checks), shown: shownByNetwork(result.accounts), partial: result.partial });
     // Not kept when a source is missing or time ran out, so the next search can do better.
     if (allAnswered && !cutShort) await this.deps.cache.set(key, JSON.stringify(result), "EX", RESULT_TTL_SECONDS).catch(() => undefined);
     return result;

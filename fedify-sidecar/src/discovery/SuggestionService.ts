@@ -21,7 +21,7 @@
  */
 import { excludeHashtagOnly } from "../search/queries/HashtagOnlyPosts.js";
 import { createHash } from "node:crypto";
-import type { AccountConsentChecker, DiscoveryCache, SuggestableAccount } from "./AccountConsent.js";
+import { networkTotals, shownByNetwork, type AccountConsentChecker, type DiscoveryCache, type SuggestableAccount } from "./AccountConsent.js";
 import type { AccountProfiles } from "./AccountProfiles.js";
 import type { FollowLists } from "./FollowLists.js";
 import type { PackSuggestions } from "./PackSuggestions.js";
@@ -58,6 +58,8 @@ const POPULAR_SLOTS = 5;
 /** Popular accounts considered per network, as some won't pass the check. */
 const POPULAR_LEADS = 10;
 const POPULAR_WAIT_MS = 2000;
+/** When popular accounts are all there is to show, they are worth a longer wait. */
+const POPULAR_ONLY_WAIT_MS = 4500;
 
 /** Lower case, no #, letters/digits/underscore only, without repeats. Exported for tests. */
 export function normalizeTags(input: unknown): string[] {
@@ -129,7 +131,7 @@ export class SuggestionService {
     /** Time allowed for checking accounts, so the answer comes back before the caller gives up. */
     budgetMs?: number;
     now?: () => number;
-    logger?: { warn(message: string, meta?: Record<string, unknown>): void };
+    logger?: { info?(message: string, meta?: Record<string, unknown>): void; warn(message: string, meta?: Record<string, unknown>): void };
   }) {}
 
   /** The consent check that suggestions use, for callers that check accounts one by one (starter packs). */
@@ -177,12 +179,14 @@ export class SuggestionService {
 
     const now = this.deps.now ?? Date.now;
     const deadline = now() + (this.deps.budgetMs ?? 6000);
-    // Popular accounts are a garnish: a slow FediDB or WebFinger answer doesn't hold up the list.
+    // Beside interest matches popular accounts are a garnish: a slow FediDB or WebFinger answer doesn't hold up the list.
+    let popularLate = false;
     const popularInTime = Promise.race([
       this.popularLeads().catch(() => [] as Candidate[]),
-      new Promise<Candidate[]>((resolve) => setTimeout(() => resolve([]), POPULAR_WAIT_MS).unref?.()),
+      new Promise<Candidate[]>((resolve) => setTimeout(() => { popularLate = true; resolve([]); }, wanted.length ? POPULAR_WAIT_MS : POPULAR_ONLY_WAIT_MS).unref?.()),
     ]);
     const [authors, popular] = await Promise.all([wanted.length ? this.taggedAuthors(wanted) : [], popularInTime]);
+    const withoutPopular = popularLate;
 
     // Interest matches first (most posts with the tags), then a few popular accounts.
     const best = authors.sort((a, b) => b.tags.size - a.tags.size || b.posts - a.posts);
@@ -227,8 +231,13 @@ export class SuggestionService {
 
     // Someone bridged to the other network is one person.
     const result = onePerPerson([...people.map((m) => m.suggestion), ...popularOut]).slice(0, size);
+    this.deps.logger?.info?.("discovery: suggestions built", {
+      ...networkTotals(ranked.map(({ protocol }, index) => ({ protocol, answer: answers[index] }))),
+      shown: shownByNetwork(result),
+      withoutPopular,
+    });
     // Keep only a complete answer, so a slow first ask doesn't fix a short list for ten minutes.
-    if (now() < deadline) await this.deps.cache.set(key, JSON.stringify(result), "EX", RESULT_TTL_SECONDS).catch(() => undefined);
+    if (now() < deadline && !withoutPopular) await this.deps.cache.set(key, JSON.stringify(result), "EX", RESULT_TTL_SECONDS).catch(() => undefined);
     return result;
   }
 

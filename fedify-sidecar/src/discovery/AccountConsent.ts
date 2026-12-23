@@ -61,6 +61,27 @@ export const ACTOR_TYPES = new Set(["Person", "Service", "Application", "Group",
 const NO_UNAUTHENTICATED = "!no-unauthenticated";
 export const DID_PATTERN = /^did:(plc|web):[a-zA-Z0-9._:%-]{1,2000}$/;
 
+/** How many accounts of each network were looked at and accepted, and why others weren't. Totals only, for the log. */
+export function networkTotals(checks: { protocol: "ap" | "at"; answer: ConsentAnswer | undefined }[]): Record<string, unknown> {
+  const totals = { ap: { checked: 0, accepted: 0, refused: {} as Record<string, number> }, at: { checked: 0, accepted: 0, refused: {} as Record<string, number> } };
+  for (const { protocol, answer } of checks) {
+    const network = totals[protocol];
+    network.checked += 1;
+    if (answer?.ok) network.accepted += 1;
+    else {
+      const reason = answer?.reason ?? "out_of_time";
+      network.refused[reason] = (network.refused[reason] ?? 0) + 1;
+    }
+  }
+  return totals;
+}
+
+/** Accounts of each network in an answer, for the log. */
+export function shownByNetwork(accounts: { protocol: "ap" | "at" }[]): { ap: number; at: number } {
+  const ap = accounts.filter((account) => account.protocol === "ap").length;
+  return { ap, at: accounts.length - ap };
+}
+
 export function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 }
