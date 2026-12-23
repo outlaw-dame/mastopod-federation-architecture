@@ -73,6 +73,8 @@ def load(path, size=None):
 
 evaluate("MiniLM", *load(sys.argv[2]))
 print()
+evaluate("Granite 97M", *load(sys.argv[4]))
+print()
 evaluate("Qwen3 0.6B", *load(sys.argv[3]))
 print()
 evaluate("Qwen3 0.6B cut to 256", *load(sys.argv[3], 256))

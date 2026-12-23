@@ -31,7 +31,7 @@ jobs:
       # Both models in the same, newer library: the sidecar's version doesn't know Qwen3.
       - run: |
           mkdir "$RUNNER_TEMP/models" && cd "$RUNNER_TEMP/models" && npm init -y >/dev/null && npm install --silent @huggingface/transformers@4.3.2
-          for model in minilm qwen3; do
+          for model in minilm granite qwen3; do
             node "$GITHUB_WORKSPACE/fedify-sidecar/scripts/topic-trial/embed.mjs" "$RUNNER_TEMP/posts.json" "$RUNNER_TEMP/$model.json" "$model"
           done
-      - run: python -W ignore fedify-sidecar/scripts/topic-trial/score.py "$RUNNER_TEMP/posts.json" "$RUNNER_TEMP/minilm.json" "$RUNNER_TEMP/qwen3.json"
+      - run: python -W ignore fedify-sidecar/scripts/topic-trial/score.py "$RUNNER_TEMP/posts.json" "$RUNNER_TEMP/minilm.json" "$RUNNER_TEMP/qwen3.json" "$RUNNER_TEMP/granite.json"

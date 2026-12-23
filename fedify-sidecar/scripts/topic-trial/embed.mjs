@@ -13,6 +13,7 @@ const { pipeline } = await import(pathToFileURL(require.resolve("@huggingface/tr
 const [, , from, to, name] = process.argv;
 const MODELS = {
   minilm: { id: "Xenova/paraphrase-multilingual-MiniLM-L12-v2", pooling: "mean", ask: (text) => text },
+  granite: { id: "onnx-community/granite-embedding-97m-multilingual-r2-ONNX", pooling: "cls", ask: (text) => text },
   // The model card advises an instruction in English, and the last token's vector.
   qwen3: { id: "onnx-community/Qwen3-Embedding-0.6B-ONNX", pooling: "last_token", ask: (text) => `Instruct: Identify the topic of the given social media post\nQuery:${text}` },
 };
