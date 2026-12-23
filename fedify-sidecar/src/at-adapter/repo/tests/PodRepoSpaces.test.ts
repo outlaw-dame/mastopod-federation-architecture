@@ -74,4 +74,30 @@ describe('PodRepoClient: spaces', () => {
     const exported = await client(fetchImpl as never).spaceGetRepo(DID, { space: SPACE, acceptSignature: 'mac=()' });
     expect(exported).toEqual({ rev: '3l3qo2vutsw2b', star: Buffer.from('star-bytes'), macHeaders: { signature: 'sig' } });
   });
+  it('imports a STAR archive once, as its own content type, and reads a settings export', async () => {
+    const seen: Array<{ url: string; type: string | undefined; body: unknown }> = [];
+    const fetchImpl = vi.fn(async (url: URL, init: RequestInit) => {
+      seen.push({ url: String(url), type: (init.headers as Record<string, string>)['content-type'], body: init.body });
+      if (String(url).includes('spaceExportMeta')) {
+        return new Response(Buffer.from('meta'), { status: 200, headers: { 'content-type': 'application/vnd.dasl.star' } });
+      }
+      return okJson({ space: SPACE });
+    });
+    const repo = client(fetchImpl as never);
+    expect(await repo.spaceImport(DID, 'spaceImportMeta', Buffer.from('m'))).toEqual({ space: SPACE });
+    expect(seen[0]?.url).toContain('/spaceImportMeta?did=');
+    expect(seen[0]?.type).toBe('application/vnd.dasl.star');
+    expect(Buffer.from(seen[0]?.body as Uint8Array)).toEqual(Buffer.from('m'));
+    expect(await repo.spaceExportMeta(DID, { space: SPACE })).toEqual(Buffer.from('meta'));
+
+    const failing = vi.fn(async () => {
+      throw new Error('socket hang up');
+    });
+    await expect(client(failing as never).spaceImport(DID, 'spaceImportRepo', Buffer.from('r'))).rejects.toBeInstanceOf(PodRepoError);
+    expect(failing).toHaveBeenCalledTimes(1);
+    await expect(client(failing as never).spaceImport(DID, 'spaceImportRepo', Buffer.alloc(34 * 1024 * 1024))).rejects.toMatchObject({
+      status: 413,
+    });
+    expect(failing).toHaveBeenCalledTimes(1);
+  });
 });
