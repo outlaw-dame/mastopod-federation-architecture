@@ -8,16 +8,15 @@
  */
 import { randomBytes } from "node:crypto";
 import type { Redis } from "ioredis";
-import {
-  AclOperationTypes,
-  AclPermissionTypes,
-  AclResourceTypes,
-  ResourcePatternTypes,
-  type AclEntry,
-  type Kafka,
-} from "kafkajs";
+import kafkajs, { type AclEntry, type Kafka } from "kafkajs";
 import { isPublicStreamName, type PublicStreamName } from "../catalog.js";
 import { publicTopicName, type PublicFirehoseConfig } from "./config.js";
+
+// kafkajs is CommonJS: Node's ESM loader cannot see these enums as named exports.
+const { AclOperationTypes, AclPermissionTypes, AclResourceTypes, ResourcePatternTypes } = kafkajs;
+type AclOperationTypes = kafkajs.AclOperationTypes;
+type AclResourceTypes = kafkajs.AclResourceTypes;
+type ResourcePatternTypes = kafkajs.ResourcePatternTypes;
 
 export interface FirehoseSubscriber {
   username: string;
