@@ -20,7 +20,7 @@
  * project uses the plain `ws` package.
  */
 
-import { AT_SPACE_GET_ROUTES, AT_SPACE_POST_ROUTES, type AtSpaceXrpc } from '../spaces/AtSpaceXrpc.js';
+import { AT_SPACE_GET_ROUTES, AT_SPACE_POST_ROUTES, AT_SPACE_SERVICE_ROUTES, AtSpaceXrpc } from '../spaces/AtSpaceXrpc.js';
 import type { IncomingMessage } from 'node:http';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { WebSocket } from 'ws';
@@ -282,11 +282,16 @@ export function registerAtXrpcRoutes(
     for (const route of AT_SPACE_GET_ROUTES) {
       app.get(route, async (req: FastifyRequest, reply: FastifyReply) => {
         if (repoCapabilityBlocked(reply)) return reply;
-        const sessionCtx = await authenticate(req, reply, 'GET');
-        if (!sessionCtx) return reply;
         const query = Object.fromEntries(
           Object.entries((req.query ?? {}) as Record<string, unknown>).filter(([, value]) => typeof value === 'string')
         ) as Record<string, unknown>;
+        // Another member's read, under a space credential from the authority, takes no session.
+        if (AtSpaceXrpc.isCredentialRequest(req.headers)) {
+          const result = await spaces.handleCredentialRead(route, query, req.headers);
+          return reply.status(result.status).headers(result.headers).send(result.body);
+        }
+        const sessionCtx = await authenticate(req, reply, 'GET');
+        if (!sessionCtx) return reply;
         const result = await spaces.handle(route, query, sessionCtx, req.headers);
         return reply.status(result.status).headers(result.headers).send(result.body);
       });
@@ -306,6 +311,22 @@ export function registerAtXrpcRoutes(
         }
         const input = body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
         const result = await spaces.handle(route, input, sessionCtx, req.headers);
+        return reply.status(result.status).headers(result.headers).send(result.body);
+      });
+    }
+    for (const route of AT_SPACE_SERVICE_ROUTES) {
+      app.post(route, async (req: FastifyRequest, reply: FastifyReply) => {
+        if (repoCapabilityBlocked(reply)) return reply;
+        let body: unknown = req.body;
+        if (typeof body === 'string') {
+          try {
+            body = JSON.parse(body);
+          } catch {
+            return reply.status(400).send({ error: 'InvalidRequest', message: 'Body must be JSON' });
+          }
+        }
+        const input = body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+        const result = await spaces.handleService(route, input, req.headers);
         return reply.status(result.status).headers(result.headers).send(result.body);
       });
     }

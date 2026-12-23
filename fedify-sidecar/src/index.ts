@@ -136,6 +136,7 @@ import { RedisAtAliasStore } from "./at-adapter/repo/AtAliasStore.js";
 import { RedisAtprotoRepoRegistry } from "./atproto/repo/AtprotoRepoRegistry.js";
 import { AtSpaceXrpc } from "./at-adapter/spaces/AtSpaceXrpc.js";
 import { SpaceRepoNotifier } from "./at-adapter/spaces/SpaceRepoNotifier.js";
+import { SpaceCredentials } from "./at-adapter/spaces/SpaceCredentials.js";
 import { createPodRepoClientFromEnv } from "./at-adapter/repo/PodRepoClient.js";
 import { PodRepoRecordReader } from "./at-adapter/repo/AtRecordReader.js";
 import { AtprotoRepositoryReadiness } from "./at-adapter/repo/AtprotoRepositoryReadiness.js";
@@ -4822,8 +4823,27 @@ async function main() {
                   logger,
                 });
                 spaceNotifier.start();
+                const isLocalAtAccount = async (did: string) => {
+                  const binding = await identityRepo!.getByAtprotoDid(did).catch(() => null);
+                  return Boolean(binding && !isExternalAtprotoBinding(binding));
+                };
+                const spaceCredentials = new SpaceCredentials({
+                  redis: atRedis,
+                  resolveDidDocument: async (did, fresh) => {
+                    if (fresh) await observedAtIdentityResolver.invalidate(did).catch(() => undefined);
+                    return (await observedAtIdentityResolver.resolveDocument(did).catch(() => null))?.didDocument ?? null;
+                  },
+                  isLocalAccount: isLocalAtAccount,
+                });
                 return {
-                  spaces: new AtSpaceXrpc({ podRepo, identityRepo: identityRepo!, notifier: spaceNotifier, logger }),
+                  spaces: new AtSpaceXrpc({
+                    podRepo,
+                    identityRepo: identityRepo!,
+                    notifier: spaceNotifier,
+                    credentials: spaceCredentials,
+                    signDelegation: (req) => signingClient.signAtprotoSpaceDelegation(req),
+                    logger,
+                  }),
                 };
               })()),
           // Bluesky direct messages: chat.bsky.* goes to the chat service

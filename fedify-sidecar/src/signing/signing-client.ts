@@ -298,6 +298,23 @@ export class SigningClient {
     );
   }
 
+  /**
+   * A 60-second com.atproto.space delegation token for one space, signed in the pod provider with the account's
+   * ATProto key; the provider builds the token itself from the space.
+   */
+  async signAtprotoSpaceDelegation(req: {
+    canonicalAccountId: string;
+    did: string;
+    space: string;
+  }): Promise<{ token: string; exp: number }> {
+    return this._callAtprotoEndpoint<{ token: string; exp: number }>(
+      "POST",
+      "/api/internal/atproto/space-delegation-sign",
+      req,
+      2,
+    );
+  }
+
   async getAtprotoPublicKey(
     req: GetAtprotoPublicKeyRequest
   ): Promise<GetAtprotoPublicKeyResponse> {
