@@ -2851,7 +2851,11 @@ async function main() {
       registerAtChatInternalRoute(app, {
         sidecarToken: config.sidecarToken,
         getChatProxy: () => atChatProxy,
-        getIdentity: async (webId) => (identityRepo ? identityRepo.getByWebId(webId) : null),
+        // An ActivityPods account's WebID is its actor URI; either finds its binding.
+        getIdentity: async (webId) =>
+          identityRepo
+            ? (await identityRepo.getByWebId(webId)) ?? (await identityRepo.getByActivityPubActorUri(webId))
+            : null,
       });
       // Other people's starter packs and collections, read from their origin (called by the Memory API).
       registerRemoteStarterPackRoute(app, {
