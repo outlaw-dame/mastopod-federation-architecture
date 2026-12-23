@@ -225,9 +225,20 @@ export interface AtIngressVerifiedOp {
   record: Record<string, unknown> | null;
 }
 
+export interface AtIngressRelevanceInput {
+  eventType: string;
+  did: string;
+  body: unknown;
+  peek?: boolean;
+}
+
 export interface AtIngressRelevancePolicy {
   readonly mode: AtIngressRelevanceMode;
-  classifyFrame(input: { eventType: string; did: string; body: unknown }): Promise<AtIngressRelevanceDecision>;
+  /**
+   * `peek` asks without spending a per-repo budget or counting the frame, for
+   * a first look before the frame is queued; a budgeted frame is then relevant.
+   */
+  classifyFrame(input: AtIngressRelevanceInput): Promise<AtIngressRelevanceDecision>;
   /** Narrows verified ops for the interaction scope; identity for other scopes. */
   filterVerifiedOps<T extends AtIngressVerifiedOp>(
     did: string, decision: AtIngressRelevanceDecision, ops: T[],
@@ -411,7 +422,7 @@ export class DefaultAtIngressRelevancePolicy implements AtIngressRelevancePolicy
     this.standardSiteBudget = options.standardSiteBudget ?? new InMemoryAtIngressStandardSiteBudget();
   }
 
-  async classifyFrame(input: { eventType: string; did: string; body: unknown }): Promise<AtIngressRelevanceDecision> {
+  async classifyFrame(input: AtIngressRelevanceInput): Promise<AtIngressRelevanceDecision> {
     const { eventType, did } = input;
     const authorClass = await this.classifyAuthor(did);
     if (authorClass === 'author') return { relevant: true, scope: 'author', reason: 'followed_or_local_external' };
@@ -429,13 +440,13 @@ export class DefaultAtIngressRelevancePolicy implements AtIngressRelevancePolicy
         return { relevant: true, scope: 'interaction', reason: 'references_local_account' };
       }
       if (this.standardSite && hasStandardSiteOp(body['ops'])) {
-        if (await this.standardSiteBudget.take(did)) {
+        if (input.peek || await this.standardSiteBudget.take(did)) {
           return { relevant: true, scope: 'interaction', reason: 'standard_site_document' };
         }
         return { relevant: false, scope: 'interaction', reason: 'standard_site_over_budget' };
       }
       if (this.starterPacks && hasCollectionOp(body['ops'], STARTERPACK_COLLECTION)) {
-        if (await this.starterPackBudget.take(did)) {
+        if (input.peek || await this.starterPackBudget.take(did)) {
           return { relevant: true, scope: 'interaction', reason: STARTER_PACK_REASON };
         }
         return { relevant: false, scope: 'interaction', reason: 'starter_pack_over_budget' };
@@ -444,9 +455,11 @@ export class DefaultAtIngressRelevancePolicy implements AtIngressRelevancePolicy
       // bytes for "#tag"; the verified record is checked exactly in filterVerifiedOps.
       const followed = this.followedTags?.tags;
       if (followed && followed.size > 0 && hasPostCreateOp(body['ops'])) {
-        atIngressFollowedTagPosts.inc({ stage: 'checked' });
-        if (blocksMayHaveFollowedTag(blocks instanceof Uint8Array ? blocks : null, followed)) {
-          atIngressFollowedTagPosts.inc({ stage: 'candidate' });
+        const candidate = blocksMayHaveFollowedTag(blocks instanceof Uint8Array ? blocks : null, followed);
+        // A candidate is counted by the verifier, the rest where they are dropped.
+        if (!input.peek || !candidate) atIngressFollowedTagPosts.inc({ stage: 'checked' });
+        if (candidate) {
+          if (!input.peek) atIngressFollowedTagPosts.inc({ stage: 'candidate' });
           return { relevant: true, scope: 'interaction', reason: FOLLOWED_TAG_REASON };
         }
       }

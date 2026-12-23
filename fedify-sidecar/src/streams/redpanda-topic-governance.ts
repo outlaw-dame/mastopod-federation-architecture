@@ -23,6 +23,8 @@ interface TopicDefinition {
   cleanupPolicy: "delete" | "compact,delete";
   retentionMs: number;
   maxMessageBytes?: number;
+  /** Size cap for each partition, applied as well as retentionMs. */
+  retentionBytes?: number;
 }
 
 interface ProfileSettings {
@@ -38,6 +40,7 @@ const PROFILE_SETTINGS: Record<DurabilityProfile, ProfileSettings> = {
 
 const TOPIC_RESOURCE_TYPE = 2;
 const TOPIC_COMPRESSION_POLICY = "producer";
+const MIN_RAW_RETENTION_BYTES = 64 * 1024 * 1024;
 
 export function resolveTopicGovernanceOptionsFromEnv(): TopicGovernanceOptions {
   const brokers = (process.env["REDPANDA_BROKERS"] || "localhost:9092")
@@ -251,6 +254,15 @@ export async function verifyRedpandaTopics(options: TopicGovernanceOptions): Pro
         }
       }
 
+      if (topic.retentionBytes !== undefined) {
+        const found = Number(configEntries.get("retention.bytes"));
+        if (found !== topic.retentionBytes) {
+          failures.push(
+            `${topic.topic}: retention.bytes must be ${topic.retentionBytes} (found ${configEntries.get("retention.bytes") ?? "unset"})`,
+          );
+        }
+      }
+
       const retentionRaw = configEntries.get("retention.ms");
       const retentionMs = Number.parseInt(retentionRaw ?? "", 10);
       if (!Number.isFinite(retentionMs) || retentionMs < topic.retentionMs) {
@@ -297,6 +309,7 @@ async function fetchTopicConfigEntries(
           "compression.type",
           "min.insync.replicas",
           "max.message.bytes",
+          "retention.bytes",
         ],
       })),
     }),
@@ -331,6 +344,9 @@ export function buildConfigEntries(
   if (topic.maxMessageBytes !== undefined) {
     entries.push({ name: "max.message.bytes", value: String(topic.maxMessageBytes) });
   }
+  if (topic.retentionBytes !== undefined) {
+    entries.push({ name: "retention.bytes", value: String(topic.retentionBytes) });
+  }
 
   if (topic.cleanupPolicy.includes("compact")) {
     entries.push({ name: "delete.retention.ms", value: String(24 * 60 * 60 * 1000) });
@@ -360,6 +376,9 @@ export function buildTopicDefinitions(
     retentionMs: sanitizeInt(String(topic.retentionMs), topic.retentionMs, 60_000, 365 * 24 * 60 * 60 * 1000),
   }));
 
+  const rawRetentionBytes = options.enableVerifiedExternalFirehose === true
+    ? parseRawRetentionBytes(process.env["AT_EXTERNAL_FIREHOSE_RAW_RETENTION_BYTES"])
+    : undefined;
   const atTopics: TopicDefinition[] = [
     {
       topic: sanitizeTopicName(process.env["PROTOCOL_BRIDGE_AT_COMMIT_TOPIC"] || "at.commit.v1"),
@@ -397,6 +416,7 @@ export function buildTopicDefinitions(
       retentionMs: 3 * 24 * 60 * 60 * 1000,
       ...(options.enableVerifiedExternalFirehose === true ? {
         maxMessageBytes: AT_SYNC_RAW_TOPIC_MAX_MESSAGE_BYTES,
+        ...(rawRetentionBytes !== undefined ? { retentionBytes: rawRetentionBytes } : {}),
       } : {}),
     },
     {
@@ -544,6 +564,24 @@ function normalizeCleanupPolicy(value: string): string {
     .filter(Boolean)
     .sort()
     .join(",");
+}
+
+/**
+ * Per-partition size cap for the raw relay topic. The full network feed is far
+ * larger than any other topic, and a broker low on disk refuses writes to every
+ * topic, so a small broker needs a cap as well as the time limit. Unset keeps
+ * the time limit alone. A bad value fails the deploy instead of being ignored.
+ */
+function parseRawRetentionBytes(raw: string | undefined): number | undefined {
+  const value = raw?.trim();
+  if (!value) return undefined;
+  const bytes = /^\d+$/.test(value) ? Number(value) : Number.NaN;
+  if (!Number.isSafeInteger(bytes) || bytes < MIN_RAW_RETENTION_BYTES) {
+    throw new Error(
+      `AT_EXTERNAL_FIREHOSE_RAW_RETENTION_BYTES must be a whole number of bytes, at least ${MIN_RAW_RETENTION_BYTES}`,
+    );
+  }
+  return bytes;
 }
 
 function sanitizeTopicName(value: string): string {

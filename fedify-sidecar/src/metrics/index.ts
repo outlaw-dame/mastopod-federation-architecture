@@ -408,6 +408,13 @@ export const atFirehoseFramesBySource = new Counter({
   registers: [registry],
 });
 
+export const atFirehosePrefilter = new Counter({
+  name: "fedify_at_firehose_prefilter_total",
+  help: "Relay frames by what the filter in front of the raw topic did: kept, kept_recent_repo (repo had a kept frame lately), kept_unclassified (no DID or lookup failed), dropped",
+  labelNames: ["outcome"] as const,
+  registers: [registry],
+});
+
 export const atFirehoseOutdatedCursor = new Counter({
   name: "fedify_at_firehose_outdated_cursor_total",
   help: "Times an ATProto relay or PDS said our cursor was older than it keeps, so frames were missed",
@@ -780,6 +787,7 @@ export const metrics = {
   atIngressBatchSeconds,
   atIngressCrossSourceDuplicates,
   atFirehoseFramesBySource,
+  atFirehosePrefilter,
 
   // Origin reconciliation
   originReconciliationJobsTotal,

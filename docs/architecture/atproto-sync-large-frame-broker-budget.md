@@ -37,6 +37,17 @@ not have their maximum message size raised.
    budget raises **maximum** memory requirements, not normal retained
    memory. Avoid batching many raw 5 MiB events, and audit
    broker/topic retention cost (currently three days for raw firehose).
+   Irrelevant frames are dropped before the raw topic (AtFirehosePrefilter),
+   which keeps it small. With `AT_INGRESS_PREFILTER=false` or
+   `AT_INGRESS_RELEVANCE=all` it holds the full network feed, which can fill
+   a small broker's disk in under an hour. Redpanda refuses writes to **every** topic when free space drops below
+   `storage_min_free_bytes` (5 GiB by default). Set
+   `AT_EXTERNAL_FIREHOSE_RAW_RETENTION_BYTES` to cap each of the raw topic's
+   three partitions; bootstrap applies it and startup governance checks it.
+   Allow for one open segment per partition (`log_segment_size`) on top. If
+   the intake is stopped for longer than the capped topic holds, the frames
+   in between are lost; a followed account whose commit chain then has a gap
+   is re-synced from its PDS.
 4. Never drop, truncate, or advance the cursor past a frame that cannot be
    durably accepted. Investigate oversize broker rejects as release blockers
    rather than looping indefinitely.
