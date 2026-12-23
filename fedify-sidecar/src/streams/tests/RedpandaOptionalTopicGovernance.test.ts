@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  buildConfigEntries,
   buildTopicDefinitions,
 } from "../redpanda-topic-governance.js";
 
@@ -45,5 +46,34 @@ describe("optional Redpanda topic governance", () => {
       .toHaveLength(2);
     expect(enabled.find(topic=>topic.topic==="at.jetstream.unverified.v1")?.replicationFactor)
       .toBe(1);
+  });
+});
+
+describe("raw relay topic size cap", () => {
+  const rawTopic = (options = { enableVerifiedExternalFirehose: true }) =>
+    buildTopicDefinitions("staging", options).find(topic => topic.topic === "at.firehose.raw.v1")!;
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("caps only the raw topic, and keeps its time limit", () => {
+    vi.stubEnv("AT_EXTERNAL_FIREHOSE_RAW_RETENTION_BYTES", "536870912");
+    expect(buildConfigEntries(rawTopic(), "staging")).toEqual(expect.arrayContaining([
+      { name: "retention.bytes", value: "536870912" },
+      { name: "retention.ms", value: String(3 * 24 * 60 * 60 * 1000) },
+    ]));
+    const capped = buildTopicDefinitions("staging", { enableVerifiedExternalFirehose: true })
+      .filter(topic => topic.retentionBytes !== undefined);
+    expect(capped.map(topic => topic.topic)).toEqual(["at.firehose.raw.v1"]);
+  });
+  it.each([undefined, "", " "])("sets no size cap when unset (%j)", (value) => {
+    vi.stubEnv("AT_EXTERNAL_FIREHOSE_RAW_RETENTION_BYTES", value);
+    expect(buildConfigEntries(rawTopic(), "staging").map(entry => entry.name)).not.toContain("retention.bytes");
+  });
+  it.each(["-1", "0", "512MB", "1e9", "67108863", "99999999999999999999"])("refuses %j", (value) => {
+    vi.stubEnv("AT_EXTERNAL_FIREHOSE_RAW_RETENTION_BYTES", value);
+    expect(() => rawTopic()).toThrow(/AT_EXTERNAL_FIREHOSE_RAW_RETENTION_BYTES/);
+  });
+  it("ignores the setting while the relay is off", () => {
+    vi.stubEnv("AT_EXTERNAL_FIREHOSE_RAW_RETENTION_BYTES", "bad");
+    expect(rawTopic({ enableVerifiedExternalFirehose: false }).retentionBytes).toBeUndefined();
   });
 });
