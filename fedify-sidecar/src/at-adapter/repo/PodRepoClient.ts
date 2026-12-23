@@ -182,15 +182,47 @@ export type PodSpaceMethod =
   | 'spaceListRecords'
   | 'spaceGetLatestCommit'
   | 'spaceListRepoOps'
-  | 'spaceListSpaces';
+  | 'spaceListSpaces'
+  | 'spaceCreate'
+  | 'spaceUpdate'
+  | 'spaceDelete'
+  | 'spacePutMembers'
+  | 'spaceRemoveMembers'
+  | 'spaceRecordWriter'
+  | 'spaceRemoveWriter'
+  | 'spacePutNotifyRegistration'
+  | 'spaceClaimNotifyTargets'
+  | 'spaceGet'
+  | 'spaceListMembers'
+  | 'spaceGetMember'
+  | 'spaceListWriters'
+  | 'spaceSyncState';
 
-const POD_SPACE_WRITES = new Set<PodSpaceMethod>(['spaceApplyWrites', 'spaceClearRecords']);
+const POD_SPACE_WRITES = new Set<PodSpaceMethod>([
+  'spaceApplyWrites',
+  'spaceClearRecords',
+  // The spaces an account governs (space-authority.mts).
+  'spaceCreate',
+  'spaceUpdate',
+  'spaceDelete',
+  'spacePutMembers',
+  'spaceRemoveMembers',
+  'spaceRecordWriter',
+  'spaceRemoveWriter',
+  'spacePutNotifyRegistration',
+  'spaceClaimNotifyTargets',
+]);
 const POD_SPACE_READS = new Set<PodSpaceMethod>([
   'spaceGetRecord',
   'spaceListRecords',
   'spaceGetLatestCommit',
   'spaceListRepoOps',
   'spaceListSpaces',
+  'spaceGet',
+  'spaceListMembers',
+  'spaceGetMember',
+  'spaceListWriters',
+  'spaceSyncState',
 ]);
 /** Largest space repo export read from a shard; the shard refuses one above 32 MiB. */
 const MAX_SPACE_STAR_BYTES = 33 * 1024 * 1024;

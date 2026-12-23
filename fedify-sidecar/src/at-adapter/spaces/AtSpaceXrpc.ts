@@ -4,9 +4,9 @@
  * (activity-pods lib/atproto-repo/space-repo.mts), reached through the repository service; a write is followed by
  * com.atproto.space.notifyRepoUpdate to the space host (SpaceRepoNotifier).
  *
- * Only the account itself, with its own session, reaches its repo here. Reads by other members, with a space credential
- * from the authority, come with the credential work; until then another repo answers RepoNotFound, the same answer the
- * reference PDS gives a caller who may not read it.
+ * The account itself reaches its repo with its own session; other members read it with a space credential from the
+ * authority. The spaces our accounts govern (createSpace and the rest, notifyRepoUpdate from members' hosts,
+ * authorizeSpaceSync from syncing services, listWriters) are served by SpaceAuthority.
  */
 
 import type { IdentityBinding } from '../../core-domain/identity/IdentityBinding.js';
@@ -16,6 +16,7 @@ import { isExternalAtprotoBinding } from '../identity/ExternalAccountMode.js';
 import { PodRepoError, type PodRepoClient } from '../repo/PodRepoClient.js';
 import { SpaceAuthError, spaceCredentialFromHeaders, type SpaceCredentials } from './SpaceCredentials.js';
 import type { SpaceRepoNotifier } from './SpaceRepoNotifier.js';
+import { AT_SPACE_AUTHORITY_GET_ROUTES, AT_SPACE_AUTHORITY_POST_ROUTES, SpaceAuthority } from './SpaceAuthority.js';
 
 export const AT_SPACE_GET_ROUTES = [
   '/xrpc/com.atproto.space.getRecord',
@@ -25,6 +26,8 @@ export const AT_SPACE_GET_ROUTES = [
   '/xrpc/com.atproto.space.getRepo',
   '/xrpc/com.atproto.space.listSpaces',
   '/xrpc/com.atproto.space.getDelegationToken',
+  '/xrpc/com.atproto.space.listWriters',
+  ...AT_SPACE_AUTHORITY_GET_ROUTES,
 ] as const;
 
 /** Reads another member may make with a space credential from the authority. */
@@ -34,10 +37,15 @@ export const AT_SPACE_CREDENTIAL_ROUTES = [
   '/xrpc/com.atproto.space.getLatestCommit',
   '/xrpc/com.atproto.space.listRepoOps',
   '/xrpc/com.atproto.space.getRepo',
+  '/xrpc/com.atproto.space.listWriters',
 ] as const;
 
-/** Called by a space authority with a service token, not a session. */
-export const AT_SPACE_SERVICE_ROUTES = ['/xrpc/com.atproto.space.notifyCredentialsRevoked'] as const;
+/** Called by another service (a service token, or a delegation token in the body), not a session. */
+export const AT_SPACE_SERVICE_ROUTES = [
+  '/xrpc/com.atproto.space.notifyCredentialsRevoked',
+  '/xrpc/com.atproto.space.notifyRepoUpdate',
+  '/xrpc/com.atproto.space.authorizeSpaceSync',
+] as const;
 
 export const AT_SPACE_POST_ROUTES = [
   '/xrpc/com.atproto.space.createRecord',
@@ -45,6 +53,7 @@ export const AT_SPACE_POST_ROUTES = [
   '/xrpc/com.atproto.space.deleteRecord',
   '/xrpc/com.atproto.space.applyWrites',
   '/xrpc/com.atproto.space.clearRecords',
+  ...AT_SPACE_AUTHORITY_POST_ROUTES,
 ] as const;
 
 /** Records the authority's PDS publishes from a space's configuration; never written directly. */
@@ -71,6 +80,8 @@ export interface AtSpaceXrpcOptions {
   credentials?: Pick<SpaceCredentials, 'verifyRequest' | 'revoke'>;
   /** Signs a delegation token for one space with the account's key (in the Pod). */
   signDelegation?(req: { canonicalAccountId: string; did: string; space: string }): Promise<{ token: string }>;
+  /** The spaces our accounts govern. Omitted: those methods are not served. */
+  authority?: SpaceAuthority;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
 }
 
@@ -114,6 +125,18 @@ export class AtSpaceXrpc {
     requestHeaders: Record<string, string | string[] | undefined> = {},
   ): Promise<AtSpaceXrpcResult> {
     try {
+      if (SpaceAuthority.handles(route)) {
+        if (!this.options.authority) return json(404, { error: 'MethodNotImplemented', message: 'Method not implemented' });
+        await this.account(session, (AT_SPACE_AUTHORITY_POST_ROUTES as readonly string[]).includes(route));
+        try {
+          return await this.options.authority.owner(route, input, session);
+        } catch (error) {
+          return this.options.authority.failure(route, error);
+        }
+      }
+      if (route === '/xrpc/com.atproto.space.listWriters') {
+        throw new SpaceXrpcError(401, 'AuthRequired', 'This method takes a space credential');
+      }
       if ((AT_SPACE_POST_ROUTES as readonly string[]).includes(route)) {
         return await this.write(route, input, session);
       }
@@ -143,6 +166,14 @@ export class AtSpaceXrpc {
       }
       if (!this.options.credentials) throw new SpaceXrpcError(401, 'AuthRequired', 'Space credentials are not accepted here');
       const credential = await this.options.credentials.verifyRequest(requestHeaders);
+      if (route === '/xrpc/com.atproto.space.listWriters') {
+        if (!this.options.authority) throw new SpaceXrpcError(404, 'MethodNotImplemented', 'Method not implemented');
+        try {
+          return await this.options.authority.listWriters(query, credential);
+        } catch (error) {
+          return this.options.authority.failure(route, error);
+        }
+      }
       const space = str(query['space']);
       const repo = str(query['repo']);
       if (repo !== credential.audience) {
@@ -171,6 +202,20 @@ export class AtSpaceXrpc {
     body: Record<string, unknown>,
     requestHeaders: Record<string, string | string[] | undefined>,
   ): Promise<AtSpaceXrpcResult> {
+    if (
+      route === '/xrpc/com.atproto.space.notifyRepoUpdate' ||
+      route === '/xrpc/com.atproto.space.authorizeSpaceSync'
+    ) {
+      const authority = this.options.authority;
+      if (!authority) return json(404, { error: 'MethodNotImplemented', message: 'Method not implemented' });
+      try {
+        return route === '/xrpc/com.atproto.space.notifyRepoUpdate'
+          ? await authority.notifyRepoUpdate(body, requestHeaders)
+          : await authority.authorizeSpaceSync(body);
+      } catch (error) {
+        return authority.failure(route, error);
+      }
+    }
     try {
       if (route !== '/xrpc/com.atproto.space.notifyCredentialsRevoked' || !this.options.credentials) {
         return json(404, { error: 'MethodNotImplemented', message: 'Method not implemented' });

@@ -137,6 +137,8 @@ import { RedisAtprotoRepoRegistry } from "./atproto/repo/AtprotoRepoRegistry.js"
 import { AtSpaceXrpc } from "./at-adapter/spaces/AtSpaceXrpc.js";
 import { SpaceRepoNotifier } from "./at-adapter/spaces/SpaceRepoNotifier.js";
 import { SpaceCredentials } from "./at-adapter/spaces/SpaceCredentials.js";
+import { SpaceAuthority } from "./at-adapter/spaces/SpaceAuthority.js";
+import { SpaceSyncers } from "./at-adapter/spaces/SpaceSyncers.js";
 import { createPodRepoClientFromEnv } from "./at-adapter/repo/PodRepoClient.js";
 import { PodRepoRecordReader } from "./at-adapter/repo/AtRecordReader.js";
 import { AtprotoRepositoryReadiness } from "./at-adapter/repo/AtprotoRepositoryReadiness.js";
@@ -4811,6 +4813,14 @@ async function main() {
           ...(process.env["AT_SPACES_ENABLED"] === "false"
             ? {}
             : (() => {
+                // Spaces our accounts govern: members' notices, syncing services' credentials and their notices.
+                const spaceSyncers = new SpaceSyncers({ redis: atRedis, logger });
+                spaceSyncers.start();
+                const resolveSpaceDidDocument = async (did: string, fresh: boolean) => {
+                  if (fresh) await observedAtIdentityResolver.invalidate(did).catch(() => undefined);
+                  return (await observedAtIdentityResolver.resolveDocument(did).catch(() => null))?.didDocument ?? null;
+                };
+                let spaceAuthority: SpaceAuthority | undefined;
                 const spaceNotifier = new SpaceRepoNotifier({
                   redis: atRedis,
                   resolvePdsEndpoint: async (did) =>
@@ -4820,6 +4830,10 @@ async function main() {
                     return Boolean(binding && !isExternalAtprotoBinding(binding));
                   },
                   signServiceAuth: (req) => signingClient.signAtprotoServiceAuth(req),
+                  deliverLocal: async (update) => {
+                    if (!spaceAuthority) throw new Error("The space authority is not ready");
+                    await spaceAuthority.processRepoUpdate(update);
+                  },
                   logger,
                 });
                 spaceNotifier.start();
@@ -4829,11 +4843,19 @@ async function main() {
                 };
                 const spaceCredentials = new SpaceCredentials({
                   redis: atRedis,
-                  resolveDidDocument: async (did, fresh) => {
-                    if (fresh) await observedAtIdentityResolver.invalidate(did).catch(() => undefined);
-                    return (await observedAtIdentityResolver.resolveDocument(did).catch(() => null))?.didDocument ?? null;
-                  },
+                  resolveDidDocument: resolveSpaceDidDocument,
                   isLocalAccount: isLocalAtAccount,
+                });
+                spaceAuthority = new SpaceAuthority({
+                  podRepo,
+                  identityRepo: identityRepo!,
+                  credentials: spaceCredentials,
+                  syncers: spaceSyncers,
+                  redis: atRedis,
+                  resolveDidDocument: resolveSpaceDidDocument,
+                  signCredential: (req) => signingClient.signAtprotoSpaceCredential(req),
+                  signServiceAuth: (req) => signingClient.signAtprotoServiceAuth(req),
+                  logger,
                 });
                 return {
                   spaces: new AtSpaceXrpc({
@@ -4842,6 +4864,7 @@ async function main() {
                     notifier: spaceNotifier,
                     credentials: spaceCredentials,
                     signDelegation: (req) => signingClient.signAtprotoSpaceDelegation(req),
+                    authority: spaceAuthority,
                     logger,
                   }),
                 };
