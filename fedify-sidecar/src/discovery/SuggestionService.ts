@@ -8,7 +8,11 @@
  *    holds posts whose authors allowed search.
  *  - featured_tag: a candidate whose Mastodon featured hashtags include one of
  *    the interest's tags ranks first; featured tags say what an account is about.
- *  - popular: FediDB's most followed accounts, a few slots after the matches.
+ *  - popular: FediDB's most followed accounts and the accounts Bluesky suggests
+ *    to anyone, a few slots after the matches.
+ *
+ * Matches from the two networks are checked in turn, so the one that sends more
+ * posts doesn't use up the checks.
  *
  * Every candidate then passes AccountConsentChecker (indexable on ActivityPub,
  * not hidden from logged-out viewers on ATProto, no no-indexing tag in its bio or
@@ -20,7 +24,10 @@ import { createHash } from "node:crypto";
 import type { AccountConsentChecker, DiscoveryCache, SuggestableAccount } from "./AccountConsent.js";
 import type { AccountProfiles } from "./AccountProfiles.js";
 import type { PackSuggestions } from "./PackSuggestions.js";
+import type { NetworkSuggestions } from "./NetworkSuggestions.js";
+import { alternate, type PeopleSearch } from "./PeopleSearch.js";
 import type { PopularAccounts } from "./PopularAccounts.js";
+import type { Trending } from "./Trending.js";
 
 export type SuggestionReason = "featured_tag" | "posts_tag" | "popular";
 
@@ -42,9 +49,11 @@ const WINDOW_DAYS = 30;
 /** Authors read from the index per protocol. */
 const AUTHORS_PER_PROTOCOL = 60;
 /** At most this many accounts are checked per request; the rest wait for the next ask (their answers are kept). */
-const MAX_CHECKS = 48;
+const MAX_CHECKS = 56;
 const CONCURRENCY = 6;
 const POPULAR_SLOTS = 5;
+/** Popular accounts considered per network, as some won't pass the check. */
+const POPULAR_LEADS = 10;
 const POPULAR_WAIT_MS = 2000;
 
 /** Lower case, no #, letters/digits/underscore only, without repeats. Exported for tests. */
@@ -81,6 +90,20 @@ async function mapLimited<T, R>(items: T[], limit: number, deadline: number, fn:
   return results;
 }
 
+/**
+ * The best by score, with a third of the places kept for each network that can
+ * fill them, so the one with more posts doesn't fill the list. Keeps score order.
+ */
+function withBothNetworks<T extends { suggestion: Suggestion }>(byScore: T[], places: number): T[] {
+  const kept = new Set((["ap", "at"] as const).flatMap((protocol) =>
+    byScore.filter((m) => m.suggestion.protocol === protocol).slice(0, Math.floor(places / 3))));
+  for (const m of byScore) {
+    if (kept.size >= places) break;
+    kept.add(m);
+  }
+  return byScore.filter((m) => kept.has(m));
+}
+
 export class SuggestionService {
   constructor(private readonly deps: {
     content: ContentSearch;
@@ -89,6 +112,11 @@ export class SuggestionService {
     /** What an app shows for accounts it lists (a starter pack's people). */
     profiles?: AccountProfiles | null;
     popular?: PopularAccounts | null;
+    /** Accounts Bluesky suggests to anyone. */
+    network?: Pick<NetworkSuggestions, "leads"> | null;
+    /** Search for people by name or handle, and trending hashtags, for an app's explore page. */
+    people?: PeopleSearch | null;
+    trending?: Trending | null;
     /** Starter packs and collections matched to the same hashtags, when the pack index is built. */
     packs?: PackSuggestions | null;
     cache: DiscoveryCache;
@@ -113,12 +141,21 @@ export class SuggestionService {
     return this.deps.packs ?? null;
   }
 
-  async suggest(tags: string[], limit: number): Promise<Suggestion[]> {
+  get people(): PeopleSearch | null {
+    return this.deps.people ?? null;
+  }
+
+  get trending(): Trending | null {
+    return this.deps.trending ?? null;
+  }
+
+  /** Accounts for these hashtags. With popularOnly, no hashtags is not an empty answer but popular accounts alone. */
+  async suggest(tags: string[], limit: number, options: { popularOnly?: boolean } = {}): Promise<Suggestion[]> {
     const wanted = normalizeTags(tags);
     const size = Math.max(1, Math.min(MAX_LIMIT, Math.floor(limit) || 20));
-    if (!wanted.length) return [];
+    if (!wanted.length && !options.popularOnly) return [];
 
-    const key = `discovery:suggest:v1:${createHash("sha256").update(`${size}\n${[...wanted].sort().join("\n")}`).digest("hex")}`;
+    const key = `discovery:suggest:v2:${createHash("sha256").update(`${size}\n${[...wanted].sort().join("\n")}`).digest("hex")}`;
     const hit = await this.deps.cache.get(key).catch(() => null);
     if (hit) {
       try { return JSON.parse(hit) as Suggestion[]; } catch { /* rebuild */ }
@@ -131,14 +168,16 @@ export class SuggestionService {
       this.popularLeads().catch(() => [] as Candidate[]),
       new Promise<Candidate[]>((resolve) => setTimeout(() => resolve([]), POPULAR_WAIT_MS).unref?.()),
     ]);
-    const [authors, popular] = await Promise.all([this.taggedAuthors(wanted), popularInTime]);
+    const [authors, popular] = await Promise.all([wanted.length ? this.taggedAuthors(wanted) : [], popularInTime]);
 
     // Interest matches first (most posts with the tags), then a few popular accounts.
-    const ranked = authors.sort((a, b) => b.tags.size - a.tags.size || b.posts - a.posts).slice(0, MAX_CHECKS - POPULAR_SLOTS * 2);
+    const best = authors.sort((a, b) => b.tags.size - a.tags.size || b.posts - a.posts);
+    const ranked = alternate(best.filter((c) => c.protocol === "ap"), best.filter((c) => c.protocol === "at"))
+      .slice(0, MAX_CHECKS - popular.length);
     const seen = new Set(ranked.map((c) => `${c.protocol}:${c.id}`));
     for (const lead of popular) {
-      if (seen.has(`ap:${lead.id}`)) continue;
-      seen.add(`ap:${lead.id}`);
+      if (seen.has(`${lead.protocol}:${lead.id}`)) continue;
+      seen.add(`${lead.protocol}:${lead.id}`);
       ranked.push(lead);
     }
 
@@ -169,9 +208,11 @@ export class SuggestionService {
       });
     });
     matched.sort((a, b) => b.score - a.score);
+    const places = Math.max(0, size - Math.min(POPULAR_SLOTS, popularOut.length));
+    const people = withBothNetworks(matched, places);
 
     const result = [
-      ...matched.slice(0, Math.max(0, size - Math.min(POPULAR_SLOTS, popularOut.length))).map((m) => m.suggestion),
+      ...people.map((m) => m.suggestion),
     ];
     for (const account of popularOut) {
       if (result.length >= size) break;
@@ -232,13 +273,21 @@ export class SuggestionService {
     return out;
   }
 
+  /** Popular accounts from both networks, in turn. */
   private async popularLeads(): Promise<Candidate[]> {
-    if (!this.deps.popular) return [];
-    const leads = (await this.deps.popular.leads()).slice(0, POPULAR_SLOTS * 2);
-    const actors = await Promise.all(leads.map((lead) => this.deps.popular!.actorFor(lead).catch(() => null)));
-    return leads.flatMap((lead, index) => {
-      const actor = actors[index];
-      return actor ? [{ protocol: "ap" as const, id: actor, posts: 0, tags: new Set<string>(), popularRank: lead.rank }] : [];
-    });
+    const lead = (protocol: "ap" | "at", id: string, rank: number): Candidate =>
+      ({ protocol, id, posts: 0, tags: new Set<string>(), popularRank: rank });
+    const [ap, at] = await Promise.all([
+      (async () => {
+        const popular = this.deps.popular;
+        if (!popular) return [];
+        const leads = (await popular.leads()).slice(0, POPULAR_LEADS);
+        const actors = await Promise.all(leads.map((entry) => popular.actorFor(entry).catch(() => null)));
+        return leads.flatMap((entry, index) => (actors[index] ? [lead("ap", actors[index]!, entry.rank)] : []));
+      })().catch(() => [] as Candidate[]),
+      (async () => (await this.deps.network?.leads() ?? []).slice(0, POPULAR_LEADS).map((did, index) => lead("at", did, index + 1)))()
+        .catch(() => [] as Candidate[]),
+    ]);
+    return alternate(ap, at);
   }
 }

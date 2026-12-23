@@ -2,6 +2,8 @@ import { Client as OpenSearchNativeClient } from '@opensearch-project/opensearch
 import { randomBytes } from 'node:crypto';
 import { DefaultPublicSearchService } from '../src/search/queries/PublicSearchService.js';
 import { DefaultFeedCandidateService } from '../src/search/queries/FeedCandidateService.js';
+import { PeopleSearch } from '../src/discovery/PeopleSearch.js';
+import { Trending } from '../src/discovery/Trending.js';
 import { HybridQueryBuilder } from '../src/search/queries/HybridQueryBuilder.js';
 import {
   OpenSearchBootstrapService,
@@ -58,6 +60,7 @@ try {
   await exerciseLexicalSearchBoundary();
   await exerciseLifecycleDeletionReceipt();
   await exerciseHashtagOnlyPosts();
+  await exerciseDiscovery();
   await assertLegacyPipelineMigration();
 
   console.log(JSON.stringify({
@@ -68,6 +71,7 @@ try {
     lifecycleDeletionReceipt: 'passed',
     contentCrud: 'passed',
     authorCrud: 'passed',
+    discoveryQueries: 'passed',
     scriptedUpdate: 'passed',
     vectorFieldsPresent: false,
     freshDefaultPipelinePresent: false,
@@ -340,6 +344,66 @@ async function exerciseHashtagOnlyPosts(): Promise<void> {
   } finally {
     for (const id of ids) await contentStore.delete(id);
     await native.indices.refresh({ index: 'public-content-v1' });
+  }
+}
+
+/** Trending counts and people search, as the explore endpoints run them. */
+async function exerciseDiscovery(): Promise<void> {
+  const tag = 'os3trendsentinel';
+  const at = (hoursAgo: number) => new Date(Date.now() - hoursAgo * 3_600_000).toISOString();
+  const posts = [
+    { id: 'os3-trend-ap-1', apUri: 'https://example.test/users/trend-1', hoursAgo: 1 },
+    { id: 'os3-trend-ap-1-again', apUri: 'https://example.test/users/trend-1', hoursAgo: 2 },
+    { id: 'os3-trend-at-1', did: 'did:plc:os3trendone', hoursAgo: 3 },
+    { id: 'os3-trend-at-2', did: 'did:plc:os3trendtwo', hoursAgo: 4 },
+    { id: 'os3-trend-last-week', did: 'did:plc:os3trendtwo', hoursAgo: 72 },
+  ];
+  const authorId = 'os3-people-author';
+  const actorUri = 'https://example.test/users/os3-people';
+  const cache = { get: async () => null, set: async () => 'OK' };
+  try {
+    for (const { id, hoursAgo, ...author } of posts) {
+      await contentStore.upsert(id, {
+        stableDocId: id, text: 'trend fixture', createdAt: at(hoursAgo), indexedAt: at(0), isDeleted: false, tags: [tag],
+        author: { canonicalId: author.did ?? author.apUri!, ...author },
+      });
+    }
+    await authorStore.upsert(authorId, {
+      stableAuthorId: authorId, canonicalAccountId: authorId, apUri: actorUri, handle: 'quillsentinel@example.test',
+      displayName: 'Marlowe Quillsentinel', summaryText: 'Bookbinder', labels: [], langs: ['en'],
+      searchConsentPublic: true, searchConsentExplicit: true, searchConsentSource: 'actor_indexable',
+      protocolPresence: ['ap'], sourceKind: 'remote', updatedAt: at(0),
+    });
+    await native.indices.refresh({ index: 'public-content-v1,public-author-v1' });
+
+    const trend = (await new Trending({ content: native as any, cache: cache as any }).list(25)).find((entry) => entry.tag === tag);
+    assert(trend?.people === 3 && trend.posts === 4, `trend counts are wrong: ${JSON.stringify(trend)}`);
+    assert(JSON.stringify(trend!.networks) === JSON.stringify(['ap', 'at']), 'trend networks are wrong');
+
+    const people = new PeopleSearch({
+      sources: [], content: native as any, cache: cache as any,
+      consent: {
+        checkActor: async (uri: string) => ({
+          ok: true,
+          account: {
+            protocol: 'ap', actorUri: uri, did: null, handle: 'quillsentinel@example.test',
+            displayName: null, avatarUrl: null, summary: null, featuredTags: [],
+          },
+        }),
+        checkDid: async () => ({ ok: false, reason: 'unreadable' }),
+      } as any,
+      profiles: { read: async () => [] } as any,
+      ap: { fetch: async () => ({ ok: false, status: 404, reason: 'fixture' }) },
+      appView: async () => ({}),
+    });
+    for (const query of ['quillsent', 'Marlowe Quill', 'bookbinder']) {
+      const found = await people.search(query, 10);
+      assert(found.accounts.some((account) => account.actorUri === actorUri), `people search missed "${query}"`);
+    }
+  } finally {
+    for (const { id } of posts) await contentStore.delete(id);
+    await authorStore.delete(authorId);
+    await native.indices.refresh({ index: 'public-content-v1,public-author-v1' });
   }
 }
 
