@@ -1,0 +1,158 @@
+/**
+ * Posts for a hashtag someone opens, or that is about to be listed.
+ *
+ * Hashtags are counted across everything the relays send and what large servers
+ * report, while only posts somebody here has a use for are stored. So a tag can
+ * trend with none of its posts here. This finds the addresses of recent ones:
+ *  - ATProto: the newest the relays sent (RelayTagPosts).
+ *  - The fediverse: the public timeline for the tag on the servers whose trends
+ *    are read (FediverseTrends), asked a few at a time.
+ * and has a few of each read from their authors' own servers and passed on to
+ * search and the app, as popular posts are.
+ *
+ * Only by authors who pass the consent check suggestions use, and whom this
+ * server's moderation doesn't refuse; at most one post an author. Bounded: a tag
+ * is looked up once per COOLDOWN_SECONDS, and all lookups together take in at
+ * most POSTS_PER_HOUR posts. Servers are sent the hashtag only.
+ */
+import { hasSearchOptOutTag } from "../utils/searchConsent.js";
+import { normalizeHashtag } from "../utils/hashtags.js";
+import type { AccountConsentChecker } from "./AccountConsent.js";
+import { screenRefuses, type ProfileScreen } from "./AccountProfiles.js";
+import type { FediverseTrends } from "./FediverseTrends.js";
+import type { PopularPost } from "./PopularPosts.js";
+import type { RelayTagPosts } from "./RelayTagPosts.js";
+
+/** Posts taken in per network for one lookup. */
+const PER_NETWORK = 5;
+const CANDIDATES = 15;
+const POSTS_PER_HOUR = 400;
+const COOLDOWN_SECONDS = 10 * 60;
+/** A listed tag that got posts isn't looked up for the list again for this long. */
+const WARM_SECONDS = 6 * 60 * 60;
+const CONCURRENCY = 4;
+const TAGS_AT_ONCE = 3;
+export const MAX_WARM_TAGS = 50;
+
+export interface TagPostsRedis {
+  exists(key: string): Promise<number>;
+  set(key: string, value: string, ex: "EX", seconds: number, nx?: "NX"): Promise<unknown>;
+  incr(key: string): Promise<number>;
+  expire(key: string, seconds: number): Promise<unknown>;
+}
+
+type Found = { protocol: "ap" | "at"; uri: string; author: string };
+
+/** The hashtag as it is kept, without #; null when it can't be one or asks not to be searched. Exported for tests. */
+export function tagToOpen(value: unknown): string | null {
+  const tag = typeof value === "string" ? normalizeHashtag(value, { allowMissingHash: true }) : null;
+  return tag && [...tag].length <= 64 && !hasSearchOptOutTag([tag]) ? tag : null;
+}
+
+export class TagPosts {
+  private readonly running = new Map<string, Promise<number>>();
+
+  constructor(private readonly deps: {
+    redis: TagPostsRedis;
+    relayPosts?: Pick<RelayTagPosts, "newest"> | null;
+    fediverse?: Pick<FediverseTrends, "tagged"> | null;
+    consent: Pick<AccountConsentChecker, "checkActor" | "checkDid">;
+    screen?: ProfileScreen;
+    /** Has a post read from its author's server and passed on; true when it was. */
+    bring: (post: Pick<PopularPost, "protocol" | "uri">) => Promise<unknown>;
+    budgetMs?: number;
+    now?: () => number;
+    logger?: { warn(message: string, meta?: Record<string, unknown>): void };
+  }) {}
+
+  /** Takes in recent posts with a hashtag; how many. 0 when it was looked up lately. */
+  open(tag: string): Promise<number> {
+    const known = this.running.get(tag);
+    if (known) return known;
+    const run = this.lookUp(tag).catch((error) => {
+      this.warn(tag, error);
+      return 0;
+    }).finally(() => this.running.delete(tag));
+    this.running.set(tag, run);
+    return run;
+  }
+
+  /** Looks up several tags, a few at a time, so they have posts before anyone opens them. */
+  async warm(tags: readonly string[]): Promise<void> {
+    const waiting = [...new Set(tags)].slice(0, MAX_WARM_TAGS);
+    await Promise.all(Array.from({ length: TAGS_AT_ONCE }, async () => {
+      for (let tag = waiting.shift(); tag !== undefined; tag = waiting.shift()) {
+        const key = `discovery:tag-posts:warm:v1:${tag}`;
+        try {
+          if (await this.deps.redis.exists(key)) continue;
+          if (await this.open(tag)) await this.deps.redis.set(key, "1", "EX", WARM_SECONDS);
+        } catch (error) {
+          this.warn(tag, error);
+        }
+      }
+    }));
+  }
+
+  private async lookUp(tag: string): Promise<number> {
+    const claimed = await this.deps.redis.set(`discovery:tag-posts:asked:v1:${tag}`, "1", "EX", COOLDOWN_SECONDS, "NX");
+    if (claimed !== "OK") return 0;
+    const deadline = this.now() + (this.deps.budgetMs ?? 6000);
+    const [at, ap] = await Promise.all([
+      this.found(tag, async () => ((await this.deps.relayPosts?.newest(tag, CANDIDATES)) ?? [])
+        .map((uri): Found => ({ protocol: "at", uri, author: uri.split("/")[2]! }))),
+      this.found(tag, async () => ((await this.deps.fediverse?.tagged(tag, CANDIDATES)) ?? [])
+        .map((post): Found => ({ protocol: "ap", uri: post.uri, author: post.actorUri }))),
+    ]);
+    const taken = await Promise.all([at, ap].map((posts) => this.take(posts, deadline)));
+    return taken[0]! + taken[1]!;
+  }
+
+  private async found(tag: string, read: () => Promise<Found[]>): Promise<Found[]> {
+    try {
+      const authors = new Set<string>();
+      return (await read()).filter(({ author }) => !authors.has(author) && Boolean(authors.add(author)));
+    } catch (error) {
+      this.warn(tag, error);
+      return [];
+    }
+  }
+
+  private async take(posts: Found[], deadline: number): Promise<number> {
+    let taken = 0;
+    let started = 0;
+    let next = 0;
+    await Promise.all(Array.from({ length: CONCURRENCY }, async () => {
+      while (next < posts.length && started < PER_NETWORK && this.now() < deadline) {
+        const post = posts[next++]!;
+        if (!(await this.mayShow(post)) || started >= PER_NETWORK) continue;
+        started += 1;
+        if (!(await this.room())) return;
+        if (await this.deps.bring(post).catch(() => false)) taken += 1;
+        else started -= 1;
+      }
+    }));
+    return taken;
+  }
+
+  private async mayShow({ protocol, author }: Found): Promise<boolean> {
+    if (await screenRefuses(this.deps.screen, author, this.deps.logger)) return false;
+    const answer = await (protocol === "at" ? this.deps.consent.checkDid(author) : this.deps.consent.checkActor(author)).catch(() => null);
+    return answer?.ok === true;
+  }
+
+  /** Whether this hour still has room for a post, taking the place when so. */
+  private async room(): Promise<boolean> {
+    const key = `discovery:tag-posts:hour:v1:${Math.floor(this.now() / 3_600_000)}`;
+    const count = await this.deps.redis.incr(key);
+    if (count === 1) await this.deps.redis.expire(key, 2 * 3600);
+    return count <= POSTS_PER_HOUR;
+  }
+
+  private now(): number {
+    return (this.deps.now ?? Date.now)();
+  }
+
+  private warn(tag: string, error: unknown): void {
+    this.deps.logger?.warn("discovery: a hashtag's posts could not be read", { tag, error: error instanceof Error ? error.message : String(error) });
+  }
+}

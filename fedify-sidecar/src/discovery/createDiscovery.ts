@@ -26,6 +26,8 @@ import { FollowLists } from "./FollowLists.js";
 import { type PopularPost, PopularPosts } from "./PopularPosts.js";
 import type { RelayPostCounts } from "./RelayPostCounts.js";
 import type { RelayTagCounts } from "./RelayTagCounts.js";
+import type { RelayTagPosts } from "./RelayTagPosts.js";
+import { TagPosts, type TagPostsRedis } from "./TagPosts.js";
 import { type ContentSearch, SuggestionService } from "./SuggestionService.js";
 import { Trending } from "./Trending.js";
 
@@ -74,6 +76,10 @@ export function createDiscovery(options: {
   packIndex?: PackIndex | null;
   /** Hashtags counted across everything the ATProto relays send, for trending. */
   relayTags?: Pick<RelayTagCounts, "top"> | null;
+  /** Addresses of the newest ATProto posts per hashtag, for opening one. */
+  relayTagPosts?: Pick<RelayTagPosts, "newest"> | null;
+  /** Valkey for the limits on taking in posts with a hashtag; without it none are. */
+  tagPostsRedis?: TagPostsRedis | null;
   /** The posts most people liked or reposted across the ATProto relays, for popular posts. */
   relayPosts?: Pick<RelayPostCounts, "top"> | null;
   /** Has a popular post read from its author's server and passed on to search and the app. */
@@ -120,6 +126,18 @@ export function createDiscovery(options: {
       logger: options.logger,
     })
     : null;
+  const tagPosts = options.tagPostsRedis && options.bringPost
+    ? new TagPosts({
+      redis: options.tagPostsRedis,
+      relayPosts: options.relayTagPosts,
+      fediverse,
+      consent,
+      ...(options.profileScreen ? { screen: options.profileScreen } : {}),
+      bring: options.bringPost,
+      budgetMs,
+      logger: options.logger,
+    })
+    : null;
   const minPeople = Number.parseInt(env["DISCOVERY_TRENDING_MIN_PEOPLE"] ?? "", 10);
   return new SuggestionService({
     network: env["DISCOVERY_BLUESKY_SUGGESTIONS"] === "false"
@@ -143,11 +161,13 @@ export function createDiscovery(options: {
       cache: options.cache,
       relayTags: options.relayTags,
       fediverse,
+      ...(tagPosts ? { onListed: (tags: string[]) => void tagPosts.warm(tags) } : {}),
       blueskyTrends: env["DISCOVERY_BLUESKY_TRENDS"] === "false" ? null : appView,
       ...(Number.isFinite(minPeople) && minPeople >= 1 ? { minPeople } : {}),
       blockedTags: (env["DISCOVERY_TRENDING_BLOCKED_TAGS"] ?? "").split(",").map((tag) => tag.trim()).filter(Boolean),
       logger: options.logger,
     }),
+    tagPosts,
     popularPosts: new PopularPosts({
       content: options.content,
       cache: options.cache,

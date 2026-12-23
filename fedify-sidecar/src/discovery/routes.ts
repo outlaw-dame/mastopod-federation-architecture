@@ -27,6 +27,8 @@
  *
  * POST /internal/discovery/popular-posts — popular posts on both networks, ranked together (PopularPosts).
  *
+ * POST /internal/discovery/tag-posts — takes in recent posts with a hashtag, for its page (TagPosts).
+ *
  * POST /internal/discovery/pack-suggestions — public starter packs and collections about those hashtags, on both
  * protocols, whose curators asked to be found (PackSuggestions). Same body:
  *   → { "packs": [{ uri, protocol, curator, curatorHandle, name, description, members, joined, tags }] }
@@ -40,6 +42,7 @@ import { type Category, isCategory } from "./Categories.js";
 import { languageCodes } from "./Languages.js";
 import { MAX_POPULAR } from "./PopularPosts.js";
 import { MAX_TRENDS } from "./Trending.js";
+import { MAX_WARM_TAGS, tagToOpen } from "./TagPosts.js";
 import type { ConsentAnswer } from "./AccountConsent.js";
 import { followerIdFor, type FollowedTags, MAX_TAGS_PER_FOLLOWER } from "./FollowedTags.js";
 
@@ -273,6 +276,27 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
         return reply.code(503).send({ error: "unavailable" });
       }
     });
+  /**
+   * POST /internal/discovery/tag-posts — has recent posts with a hashtag taken in from both networks (TagPosts).
+   *   { tag } → { taken }: once they were read, or 0 when it was asked for lately
+   *   { tags } → { asked }: at once; the posts follow
+   */
+  app.post("/internal/discovery/tag-posts", { bodyLimit: 16 * 1024 }, async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
+    const { tagPosts } = suggestions;
+    if (!tagPosts) return reply.code(503).send({ error: "unavailable" });
+    const body = jsonBody(req);
+    if (Array.isArray(body["tags"]) && body["tags"].length <= MAX_WARM_TAGS) {
+      const tags = body["tags"].map(tagToOpen).filter((tag): tag is string => tag !== null);
+      void tagPosts.warm(tags);
+      return { asked: tags.length };
+    }
+    const tag = tagToOpen(body["tag"]);
+    if (!tag) return reply.code(400).send({ error: "invalid_request", message: `send tag, or tags (at most ${MAX_WARM_TAGS})` });
+    return { taken: await tagPosts.open(tag) };
+  });
+
   const { trending, popularPosts } = suggestions;
   listRoute("trending", "trends", MAX_TRENDS, 10, trending ? (...asked) => trending.list(...asked) : null);
   listRoute("popular-tags", "trends", MAX_TRENDS, 10, trending ? (...asked) => trending.popular(...asked) : null);

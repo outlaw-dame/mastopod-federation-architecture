@@ -59,6 +59,7 @@ import { createInboundWorker, InboundWorker, localActorOriginsFromEnv } from "./
 import { InboundKeyDocumentLoader } from "./delivery/inbound-key-document-loader.js";
 import { createRawInboundIngressHandler, DEFAULT_VERIFY_DEADLINE_MS, InboundIngressVerifier } from "./delivery/raw-inbound-ingress.js";
 import { resolveMemoryApWebhookConfig } from "./delivery/memory-ap-webhook-config.js";
+import { AtIngressToMemory, resolveMemoryAtWebhookConfig } from "./at-adapter/ingress/AtIngressToMemory.js";
 import { InboundIdempotencyGuard } from "./delivery/InboundIdempotencyGuard.js";
 import { ProviderAnnounceGuard } from "./delivery/ProviderAnnounceGuard.js";
 import { ContentFingerprintGuard } from "./delivery/ContentFingerprintGuard.js";
@@ -236,6 +237,7 @@ import { buildAtExternalFirehoseBootstrap, parseAtExternalFirehoseSources } from
 import type { AtThreadBackfill } from "./at-adapter/ingress/AtThreadBackfill.js";
 import { RelayPostCounts } from "./discovery/RelayPostCounts.js";
 import { RelayTagCounts } from "./discovery/RelayTagCounts.js";
+import { RelayTagPosts } from "./discovery/RelayTagPosts.js";
 import { topicSampleFromEnv } from "./discovery/TopicSample.js";
 import { buildAtIngressRelevance, IdentityBindingLocalAtDidDirectory, resolveAtIngressRelevanceMode } from "./at-adapter/ingress/AtIngressRelevancePolicy.js";
 import {
@@ -916,6 +918,7 @@ let streamSubscriptionService: DurableStreamSubscriptionService | null = null;
 let feedStreamKafkaConsumer: FeedStreamKafkaConsumer | null = null;
 let publicStreams: PublicStreamsHandle | null = null;
 let unifiedFeedBridge: UnifiedFeedBridge | null = null;
+let atIngressToMemory: AtIngressToMemory | null = null;
 let fep3ab2Runtime: Fep3ab2Runtime | null = null;
 let entrywayPostgres: Awaited<ReturnType<typeof openEntrywayPostgres>> | null = null;
 let entrywayRecoveryWorker: EntrywayRecoveryWorker | null = null;
@@ -2704,6 +2707,8 @@ async function main() {
           cache: remoteFetchCacheRedis as any,
           relayTags: new RelayTagCounts(remoteFetchCacheRedis as any),
           relayPosts: new RelayPostCounts(remoteFetchCacheRedis as any),
+          relayTagPosts: new RelayTagPosts(remoteFetchCacheRedis as any),
+          tagPostsRedis: remoteFetchCacheRedis as any,
           // A popular post is read from its author's own server, then goes to search and the app like any other.
           bringPost: async ({ protocol, uri }) => protocol === "at" ? atPostReader?.readPost(uri) : inboundWorker?.readPost(uri),
           userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
@@ -5080,6 +5085,8 @@ async function main() {
                   ? undefined
                   : new RelayTagCounts(atRedis as any, { logger: { warn: (message, meta) => logger.warn(meta || {}, message) } });
                 relayTagCounts?.start();
+                const relayTagPosts = relayTagCounts && new RelayTagPosts(atRedis as any, { logger: { warn: (message, meta) => logger.warn(meta || {}, message) } });
+                relayTagPosts?.start();
                 // Likes and reposts across everything the relays send, for popular posts; AT_INGRESS_POST_COUNTS=false turns it off.
                 const relayPostCounts = /^(false|off|0|no)$/i.test(process.env["AT_INGRESS_POST_COUNTS"] ?? "")
                   ? undefined
@@ -5148,6 +5155,7 @@ async function main() {
                   relevancePolicy: atIngressRelevance.policy,
                   tagCounts: relayTagCounts,
                   postCounts: relayPostCounts,
+                  tagPosts: relayTagPosts,
                   // AT_INGRESS_PREFILTER=false queues every relay frame again and filters afterwards.
                   prefilter: !/^(false|off|0|no)$/i.test(process.env["AT_INGRESS_PREFILTER"] ?? ""),
                   conversationRecheck,
@@ -5170,6 +5178,23 @@ async function main() {
                 } else if (externalIngressBootstrap.kind === "ready") {
                   await externalIngressBootstrap.runtime.start();
                   atPostReader = externalIngressBootstrap.threadBackfill;
+                  const memoryAt = resolveMemoryAtWebhookConfig(process.env);
+                  if (memoryAt.enabled) {
+                    atIngressToMemory = new AtIngressToMemory({
+                      brokers: (process.env["REDPANDA_BROKERS"] || "localhost:9092").split(",").map((broker) => broker.trim()).filter(Boolean),
+                      clientId: process.env["REDPANDA_CLIENT_ID"] || "fedify-sidecar",
+                      groupId: process.env["MEMORY_AT_CONSUMER_GROUP_ID"] || "fedify-at-ingress-to-memory-v1",
+                      topic: config.protocolBridgeAtVerifiedIngressTopic,
+                      url: memoryAt.url,
+                      secret: memoryAt.secret,
+                      onDelivered: (outcome, events) => promMetrics.memoryAtWebhookEvents.inc({ outcome }, events),
+                    }, { info: (message, meta) => logger.info(meta || {}, message), warn: (message, meta) => logger.warn(meta || {}, message) });
+                    atIngressToMemory.start().catch((error) => logger.error("ATProto posts are not passed on to Memory: the consumer did not start", {
+                      error: error instanceof Error ? error.message : String(error),
+                    }));
+                  } else if (memoryAt.reason) {
+                    logger.error("ATProto posts are not passed on to Memory: fix the configuration", { reason: memoryAt.reason });
+                  }
                   atExternalFirehoseRuntime = externalIngressBootstrap.runtime;
                   if (!externalAtIngestionFence.registerSyncIntake(atExternalFirehoseRuntime)) {
                     logger.warn("External AT firehose intake stopped: ingestion mode authority was lost during startup");
@@ -5406,6 +5431,7 @@ async function shutdown(signal: ShutdownReason): Promise<void> {
       logger.info("Feed stream Kafka consumer stopped");
     }
 
+    await atIngressToMemory?.stop();
     if (unifiedFeedBridge) {
       await unifiedFeedBridge.shutdown();
       logger.info("Unified feed bridge stopped");

@@ -20,6 +20,7 @@ function setup() {
     trending: { list: vi.fn(async () => []), popular: vi.fn(async () => []) },
     popularPosts: { list: vi.fn(async () => []) },
     packs: { suggest: vi.fn(async () => []) },
+    tagPosts: { open: vi.fn(async () => 3), warm: vi.fn(async () => undefined) },
   };
   const followedTags = { setFollowerTags: vi.fn(async () => ({ ok: true })) };
   registerDiscoveryRoutes(app, { sidecarToken: "secret", suggestions, followedTags } as unknown as Parameters<typeof registerDiscoveryRoutes>[1]);
@@ -53,6 +54,11 @@ describe("discovery routes on the sidecar's own server", () => {
     }
     expect(await send(at("pack-suggestions"), { tags: ["art"], limit: 4 })).toBe(200);
     expect(suggestions.packs.suggest).toHaveBeenCalledWith(["art"], 4);
+    expect(await send(at("tag-posts"), { tag: "#Tides" })).toBe(200);
+    expect(suggestions.tagPosts.open).toHaveBeenCalledWith("tides");
+    expect(await send(at("tag-posts"), { tags: ["art", "two words"] })).toBe(200);
+    expect(suggestions.tagPosts.warm).toHaveBeenCalledWith(["art"]);
+    expect(await send(at("tag-posts"), { tag: "two words" })).toBe(400);
     expect(await send("/internal/followed-tags", { webId: "https://pod.example/ada", tags: ["art"] }, "PUT")).toBe(200);
     expect(followedTags.setFollowerTags).toHaveBeenCalledWith(expect.any(String), ["art"]);
   });

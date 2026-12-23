@@ -20,6 +20,7 @@ import {
 } from "./AtIngressRelevancePolicy.js";
 import type { RelayPostCounts } from "../../discovery/RelayPostCounts.js";
 import type { RelayTagCounts } from "../../discovery/RelayTagCounts.js";
+import type { RelayTagPosts } from "../../discovery/RelayTagPosts.js";
 import { RelevanceAtFirehosePrefilter } from "./AtFirehosePrefilter.js";
 import { RedisAtCrossSourceCommitDedupe } from "./AtCrossSourceCommitDedupe.js";
 import { AtIngressRuntime, type AtIngressRuntimeConfig, type AtIngressRuntimeLogger } from "./AtIngressRuntime.js";
@@ -71,6 +72,8 @@ export interface AtExternalFirehoseBootstrapOptions {
   tagCounts?: Pick<RelayTagCounts, "observe">;
   /** Counts likes and reposts across everything the relays send, for popular posts. Works where the prefilter runs. */
   postCounts?: Pick<RelayPostCounts, "observe">;
+  /** Remembers where the newest posts of each hashtag are, so one can be opened. Works where the prefilter runs. */
+  tagPosts?: Pick<RelayTagPosts, "observe">;
   /**
    * Drop irrelevant frames before the raw topic instead of after it. On unless
    * false; has no effect when every frame is relevant (AT_INGRESS_RELEVANCE=all).
@@ -153,7 +156,7 @@ export function buildAtExternalFirehoseBootstrap(
   let gapRecovery: AtIngressGapRecovery | null = null;
   const relevancePolicy = options.relevancePolicy ?? new AcceptAllAtIngressRelevancePolicy();
   const prefilter = options.prefilter !== false && relevancePolicy.mode !== "all"
-    ? new RelevanceAtFirehosePrefilter(relevancePolicy, undefined, undefined, options.tagCounts, options.postCounts)
+    ? new RelevanceAtFirehosePrefilter(relevancePolicy, undefined, undefined, options.tagCounts, options.postCounts, options.tagPosts)
     : undefined;
   const firehoseConsumer = new DefaultAtFirehoseConsumer(
     decoder,

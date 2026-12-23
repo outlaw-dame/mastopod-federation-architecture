@@ -62,7 +62,7 @@ const LANGS_KEY = Buffer.from([0x65, 0x6c, 0x61, 0x6e, 0x67, 0x73]);
 const BRIDGED_KEY = Buffer.from("bridgyOriginalUrl");
 
 /** Whether raw commit blocks hold a post Bridgy copied from the fediverse. */
-function isBridgedCopy(blocks: Uint8Array): boolean {
+export function isBridgedCopy(blocks: Uint8Array): boolean {
   return Buffer.from(blocks.buffer, blocks.byteOffset, Math.min(blocks.byteLength, MAX_SCAN_BYTES)).includes(BRIDGED_KEY);
 }
 

@@ -145,6 +145,8 @@ export class Trending {
     fediverse?: Pick<FediverseTrends, "tags"> | null;
     /** Reads Bluesky's trends; left out, the list is ours alone. */
     blueskyTrends?: AppViewGet | null;
+    /** Told the hashtags of new lists, first the most likely to be shown, so posts with them can be taken in (TagPosts). */
+    onListed?: (tags: string[]) => void;
     minPeople?: number;
     blockedTags?: string[];
     now?: () => number;
@@ -195,7 +197,9 @@ export class Trending {
       if (same.source === "relays" && !same.networks.includes("at")) same.networks.push("at");
       same.category ??= trend.category;
     }
-    return { value: { trending: [...mine, ...others], popular }, complete: ours.status === "fulfilled" && extra.status === "fulfilled" };
+    const trending = [...mine, ...others];
+    this.deps.onListed?.([...trending.slice(0, MAX_TRENDS), ...popular.slice(0, MAX_TRENDS)].flatMap((trend) => (trend.tag ? [trend.tag] : [])));
+    return { value: { trending, popular }, complete: ours.status === "fulfilled" && extra.status === "fulfilled" };
   }
 
   private isBlocked(tag: string): boolean {

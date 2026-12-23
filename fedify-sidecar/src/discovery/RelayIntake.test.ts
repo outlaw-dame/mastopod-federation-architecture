@@ -95,7 +95,8 @@ describe.skipIf(!url)("with Valkey", () => {
     const like = { ...commit(post("art")), ops: [{ action: "create", path: "app.bsky.feed.like/3k", cid: "c" }] };
     expect(await filter.classify({ eventType: "#commit", did: did(1), body: like })).toMatchObject({ relevant: false });
     await filter.classify({ eventType: "#commit", did: did(2), body: commit(post("art")) });
-    expect(likes.mock.calls.map(([who]) => who)).toEqual([did(1)]);
+    // A new post counts too, for the posts it answers or quotes.
+    expect(likes.mock.calls.map(([who]) => who)).toEqual([did(1), did(2)]);
     expect(tags.mock.calls.map(([who]) => who)).toEqual([did(2)]);
   });
 
