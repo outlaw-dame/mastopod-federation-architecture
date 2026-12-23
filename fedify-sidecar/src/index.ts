@@ -134,6 +134,8 @@ import { RedisIdentityBindingRepository } from "./core-domain/identity/RedisIden
 // AT adapter — repo / alias
 import { RedisAtAliasStore } from "./at-adapter/repo/AtAliasStore.js";
 import { RedisAtprotoRepoRegistry } from "./atproto/repo/AtprotoRepoRegistry.js";
+import { AtSpaceXrpc } from "./at-adapter/spaces/AtSpaceXrpc.js";
+import { SpaceRepoNotifier } from "./at-adapter/spaces/SpaceRepoNotifier.js";
 import { createPodRepoClientFromEnv } from "./at-adapter/repo/PodRepoClient.js";
 import { PodRepoRecordReader } from "./at-adapter/repo/AtRecordReader.js";
 import { AtprotoRepositoryReadiness } from "./at-adapter/repo/AtprotoRepositoryReadiness.js";
@@ -4791,6 +4793,27 @@ async function main() {
           uploadBlobMaxBytes: Number(process.env["AT_BLOB_UPLOAD_MAX_BYTES"]) || 100 * 1024 * 1024,
           ...(atPrivateStateXrpc ? { privateState: atPrivateStateXrpc } : {}),
           ...(atPlcIdentityXrpc ? { plcIdentity: atPlcIdentityXrpc } : {}),
+          // Permissioned spaces (com.atproto.space.*): our accounts' own repos in spaces, kept in each Pod, and the
+          // notice to the space host after each write. On by default; AT_SPACES_ENABLED=false turns it off.
+          ...(process.env["AT_SPACES_ENABLED"] === "false"
+            ? {}
+            : (() => {
+                const spaceNotifier = new SpaceRepoNotifier({
+                  redis: atRedis,
+                  resolvePdsEndpoint: async (did) =>
+                    (await observedAtIdentityResolver.resolveDocument(did).catch(() => null))?.pdsEndpoint ?? null,
+                  isLocalAccount: async (did) => {
+                    const binding = await identityRepo!.getByAtprotoDid(did).catch(() => null);
+                    return Boolean(binding && !isExternalAtprotoBinding(binding));
+                  },
+                  signServiceAuth: (req) => signingClient.signAtprotoServiceAuth(req),
+                  logger,
+                });
+                spaceNotifier.start();
+                return {
+                  spaces: new AtSpaceXrpc({ podRepo, identityRepo: identityRepo!, notifier: spaceNotifier, logger }),
+                };
+              })()),
           // Bluesky direct messages: chat.bsky.* goes to the chat service
           // with a service-auth token, the way Bluesky's own PDS does it.
           // On by default; AT_CHAT_PROXY_ENABLED=false turns it off.
