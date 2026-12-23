@@ -56,10 +56,13 @@ describe('POST /internal/atproto/chat', () => {
     expect(JSON.parse(String(calls[0]!.init.body))).toEqual({ convoId: 'c1', message: { text: 'hi' } });
   });
 
-  it('takes only conversation and chat-setting methods', async () => {
+  it('takes only the listed conversation methods, each by its own method', async () => {
     const { app, calls } = build();
-    for (const nsid of ['chat.bsky.moderation.getActorMetadata', 'app.bsky.feed.getTimeline', 'chat.bsky.convo.list.extra', 'com.atproto.server.deleteAccount']) {
+    for (const nsid of ['chat.bsky.moderation.getActorMetadata', 'app.bsky.feed.getTimeline', 'chat.bsky.convo.list.extra', 'com.atproto.server.deleteAccount', 'chat.bsky.convo.sendMessage']) {
       expect((await post(app, { webId: WEBID, method: 'GET', nsid })).statusCode).toBe(400);
+    }
+    for (const nsid of ['chat.bsky.actor.deleteAccount', 'chat.bsky.actor.exportAccountData', 'chat.bsky.convo.listConvos']) {
+      expect((await post(app, { webId: WEBID, method: 'POST', nsid, body: {} })).statusCode).toBe(400);
     }
     expect(calls).toHaveLength(0);
   });

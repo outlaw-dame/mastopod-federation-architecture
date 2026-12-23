@@ -16,8 +16,34 @@ import type { AtSessionContext } from '../auth/AtSessionTypes.js';
 import type { IdentityBinding } from '../../core-domain/identity/IdentityBinding.js';
 import { bearerAuthorized } from '../../discovery/routes.js';
 
-/** The chat methods an ActivityPods app may use: conversations and messages, and the account's chat setting. */
-const ALLOWED_NSID = /^chat\.bsky\.(convo|actor)\.[a-z][a-zA-Z0-9]{0,62}$/;
+/**
+ * The chat methods an ActivityPods app may use: conversations, messages, reactions and read state. Account-level
+ * methods (chat.bsky.actor.deleteAccount, exportAccountData) and moderation are left out on purpose; the Pod
+ * provider keeps the same list.
+ */
+const ALLOWED_NSID: Record<'GET' | 'POST', ReadonlySet<string>> = {
+  GET: new Set([
+    'chat.bsky.convo.listConvos',
+    'chat.bsky.convo.getConvo',
+    'chat.bsky.convo.getConvoForMembers',
+    'chat.bsky.convo.getConvoAvailability',
+    'chat.bsky.convo.getMessages',
+    'chat.bsky.convo.getLog',
+  ]),
+  POST: new Set([
+    'chat.bsky.convo.sendMessage',
+    'chat.bsky.convo.sendMessageBatch',
+    'chat.bsky.convo.updateRead',
+    'chat.bsky.convo.updateAllRead',
+    'chat.bsky.convo.acceptConvo',
+    'chat.bsky.convo.leaveConvo',
+    'chat.bsky.convo.muteConvo',
+    'chat.bsky.convo.unmuteConvo',
+    'chat.bsky.convo.deleteMessageForSelf',
+    'chat.bsky.convo.addReaction',
+    'chat.bsky.convo.removeReaction',
+  ]),
+};
 const MAX_QUERY_VALUES = 50;
 
 export interface AtChatInternalRouteDeps {
@@ -45,7 +71,7 @@ function parseRequest(raw: unknown): ChatRequest | null {
     return null;
   }
   if (method !== 'GET' && method !== 'POST') return null;
-  if (typeof nsid !== 'string' || !ALLOWED_NSID.test(nsid)) return null;
+  if (typeof nsid !== 'string' || !ALLOWED_NSID[method].has(nsid)) return null;
   const pairs: Array<[string, string]> = [];
   if (query !== undefined) {
     if (!query || typeof query !== 'object' || Array.isArray(query)) return null;
