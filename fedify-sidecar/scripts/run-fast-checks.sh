@@ -186,7 +186,8 @@ npm exec -- vitest run \
   src/search/tests/Phase5_25Acceptance.test.ts \
   src/admin/moderation/label-projection-worker.test.ts \
   src/delivery/tests/Stream1LocalObservationAuthority.test.ts \
-  src/protocol-bridge/tests/BridgedTargets.test.ts
+  src/protocol-bridge/tests/BridgedTargets.test.ts \
+  src/public-streams/tests/catalog.test.ts
 
 # Exercise account route CAS, delegated signup, SAI bootstrap and recovery in
 # the protected fast lane instead of typechecking them without executing tests.

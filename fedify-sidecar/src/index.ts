@@ -21,6 +21,7 @@ import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { ShutdownState, installShutdownAdmission, type ShutdownReason } from "./ops/ShutdownState.js";
 import { superviseCriticalWorker } from "./ops/CriticalWorkerSupervisor.js";
 import { Redis } from "ioredis";
+import { startPublicStreams, type PublicStreamsHandle } from "./public-streams/index.js";
 import { RemoteFetchService } from "./remote-fetch/RemoteFetchService.js";
 import { RelayAnnounceHydrator, RedisRelayHydrationClaims } from "./delivery/RelayAnnounceHydrator.js";
 import { registerRemoteFetchRoute } from "./remote-fetch/routes.js";
@@ -900,6 +901,7 @@ const externalAtIngestionFence = new ExternalAtIngestionFence({
 });
 let streamSubscriptionService: DurableStreamSubscriptionService | null = null;
 let feedStreamKafkaConsumer: FeedStreamKafkaConsumer | null = null;
+let publicStreams: PublicStreamsHandle | null = null;
 let unifiedFeedBridge: UnifiedFeedBridge | null = null;
 let fep3ab2Runtime: Fep3ab2Runtime | null = null;
 let entrywayPostgres: Awaited<ReturnType<typeof openEntrywayPostgres>> | null = null;
@@ -2897,6 +2899,26 @@ async function main() {
     // the domain blocklist is always manageable even when MRF is in dry-run mode.
     if (config.mrfAdminToken && domainReputationStore) {
       registerSpamDomainAdminRoutes(app, domainReputationStore, config.mrfAdminToken);
+    }
+
+    // Public streams other apps and servers subscribe to, by protocol (GET /streams/v1).
+    try {
+      publicStreams = startPublicStreams({
+        app,
+        redisUrl: process.env["REDIS_URL"] ?? "redis://localhost:6379",
+        brokers: (process.env["REDPANDA_BROKERS"] || "localhost:9092").split(",").map((b) => b.trim()).filter(Boolean),
+        topics: {
+          "ap.firehose": process.env["FIREHOSE_TOPIC"] || process.env["REDPANDA_FIREHOSE_TOPIC"] || "ap.firehose.v1",
+          "ap.tombstones": process.env["TOMBSTONE_TOPIC"] || process.env["REDPANDA_TOMBSTONE_TOPIC"] || "ap.tombstones.v1",
+          "at.commit": config.protocolBridgeAtCommitTopic,
+          "at.ingress": config.protocolBridgeAtVerifiedIngressTopic,
+          canonical: config.canonicalTopic,
+        },
+        adminToken: config.mrfAdminToken,
+        sidecarToken: config.sidecarToken,
+      });
+    } catch (error) {
+      logger.error({ error: error instanceof Error ? error.message : String(error) }, "[PublicStreams] Setup failed; public streams are off");
     }
 
     // Server block-list admin routes (status, report, refresh, held for review, allow list, manual blocks).
@@ -5257,6 +5279,9 @@ async function shutdown(signal: ShutdownReason): Promise<void> {
       logger.info("Feed stream subscription service stopped");
     }
 
+    if (publicStreams) {
+      await publicStreams.stop().catch(() => undefined);
+    }
     if (feedStreamKafkaConsumer) {
       await feedStreamKafkaConsumer.shutdown();
       logger.info("Feed stream Kafka consumer stopped");
