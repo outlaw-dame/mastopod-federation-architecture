@@ -73,6 +73,19 @@ async function inBatches<T, R>(items: T[], size: number, fn: (item: T) => Promis
   return out;
 }
 
+/** The JSON object sent, or an empty one. The sidecar's server hands JSON bodies on as text, for signature checks. */
+function jsonBody(req: FastifyRequest): Record<string, unknown> {
+  let body = req.body;
+  if (typeof body === "string") {
+    try {
+      body = JSON.parse(body);
+    } catch {
+      return {};
+    }
+  }
+  return body && typeof body === "object" ? (body as Record<string, unknown>) : {};
+}
+
 /** Whether the request carries the sidecar token as a Bearer credential (compared in constant time). */
 export function bearerAuthorized(req: FastifyRequest, token: string): boolean {
   return authorized(req, token);
@@ -107,7 +120,7 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
     app.put("/internal/followed-tags", { bodyLimit: 256 * 1024 }, async (req, reply) => {
       reply.header("cache-control", "no-store");
       if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
-      const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
+      const body = jsonBody(req);
       const webId = body["webId"];
       const tags = body["tags"];
       if (typeof webId !== "string" || !/^https?:\/\/\S{1,2040}$/u.test(webId) || !Array.isArray(tags) || tags.length > MAX_TAGS_PER_FOLLOWER) {
@@ -129,7 +142,7 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
   app.post("/internal/discovery/consent", { bodyLimit: 128 * 1024 }, async (req, reply) => {
     reply.header("cache-control", "no-store");
     if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
-    const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
+    const body = jsonBody(req);
     const accounts = consentRequests(body["accounts"]);
     if (!accounts) {
       return reply.code(400).send({
@@ -159,7 +172,7 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
     reply.header("cache-control", "no-store");
     if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
     if (!suggestions.followLists) return reply.code(503).send({ error: "unavailable" });
-    const account = consentRequests([req.body])?.[0];
+    const account = consentRequests([jsonBody(req)])?.[0];
     if (!account) {
       return reply.code(400).send({ error: "invalid_request", message: "send one { actorUri } (http or https) or { did } (did:plc or did:web)" });
     }
@@ -176,7 +189,7 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
     if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
     const profiles = suggestions.profiles;
     if (!profiles) return reply.code(503).send({ error: "unavailable" });
-    const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
+    const body = jsonBody(req);
     const accounts = body["accounts"];
     if (
       !Array.isArray(accounts) || accounts.length === 0 || accounts.length > MAX_PROFILE_ACCOUNTS ||
@@ -200,7 +213,7 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
   app.post("/internal/discovery/suggestions", { bodyLimit: 32 * 1024 }, async (req, reply) => {
     reply.header("cache-control", "no-store");
     if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
-    const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
+    const body = jsonBody(req);
     const tags = body["tags"];
     if (!Array.isArray(tags) || tags.length > MAX_TAGS) {
       return reply.code(400).send({ error: "invalid_request", message: `tags must be a list of at most ${MAX_TAGS} hashtags` });
@@ -224,7 +237,7 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
     reply.header("cache-control", "no-store");
     if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
     if (!suggestions.people) return reply.code(503).send({ error: "unavailable" });
-    const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
+    const body = jsonBody(req);
     const query = normalizePeopleQuery(body["q"]);
     if (!query) {
       return reply.code(400).send({ error: "invalid_request", message: `q must be 2 to ${MAX_QUERY_LENGTH} characters` });
@@ -249,7 +262,7 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
       reply.header("cache-control", "no-store");
       if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
       if (!list) return reply.code(503).send({ error: "unavailable" });
-      const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
+      const body = jsonBody(req);
       const limit = typeof body["limit"] === "number" ? Math.min(most, Math.max(1, Math.floor(body["limit"]))) : usual;
       const category = body["category"] ?? null;
       if (category !== null && !isCategory(category)) return reply.code(400).send({ error: "invalid_request", message: "unknown category" });
@@ -270,7 +283,7 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
     if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
     const packs = suggestions.packs;
     if (!packs) return reply.code(503).send({ error: "unavailable" });
-    const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
+    const body = jsonBody(req);
     const tags = body["tags"];
     if (!Array.isArray(tags) || tags.length > MAX_TAGS) {
       return reply.code(400).send({ error: "invalid_request", message: `tags must be a list of at most ${MAX_TAGS} hashtags` });
