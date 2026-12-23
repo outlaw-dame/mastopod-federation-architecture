@@ -225,6 +225,10 @@ export function validatePreferences(input: unknown): AtPreferences {
  * The muted words the Pod sends ({ items: mutedWord[] }), checked as the lexicon describes them: a value, its
  * targets (content, tag), optionally who it applies to (all, exclude-following), an id and when it ends.
  */
+function isPodMutedWord(item: Record<string, unknown>): boolean {
+  return typeof item['id'] === 'string' && item['id'].startsWith('apods-');
+}
+
 export function validateMutedWords(input: unknown): Array<Record<string, unknown>> {
   const record = input && typeof input === 'object' && !Array.isArray(input) ? (input as Record<string, unknown>) : null;
   const items = record ? record['items'] : undefined;
@@ -246,12 +250,12 @@ export function validateMutedWords(input: unknown): Array<Record<string, unknown
       throw new AtPreferencesError(400, 'InvalidRequest', 'targets must be content and/or tag');
     }
     const out: Record<string, unknown> = { value, targets: [...new Set(targets as string[])] };
-    if (word['id'] !== undefined) {
-      if (typeof word['id'] !== 'string' || !MUTED_WORD_ID_RE.test(word['id'])) {
-        throw new AtPreferencesError(400, 'InvalidRequest', 'a muted word id is 1 to 64 safe characters');
-      }
-      out['id'] = word['id'];
+
+    // The Pod names each of its words apods-...: that is how its words are told from the ones apps muted.
+    if (typeof word['id'] !== 'string' || !MUTED_WORD_ID_RE.test(word['id']) || !isPodMutedWord(word)) {
+      throw new AtPreferencesError(400, 'InvalidRequest', 'each muted word needs an id starting apods-');
     }
+    out['id'] = word['id'];
     if (word['actorTarget'] !== undefined) {
       if (typeof word['actorTarget'] !== 'string' || !MUTED_WORD_ACTOR_TARGETS.has(word['actorTarget'])) {
         throw new AtPreferencesError(400, 'InvalidRequest', 'actorTarget must be all or exclude-following');
@@ -428,9 +432,9 @@ export class AtActorPreferencesService {
 
   /**
    * Internal (ActivityPods Settings): the owner's keyword filters, while they share them with other apps. Replaces
-   * the mutedWordsPref with `items` (app.bsky.actor.defs#mutedWord), or removes it when `items` is empty: sharing
-   * turned off takes the readable copy away. Every other preference is kept; not announced back (the Pod is the
-   * origin).
+   * the Pod's muted words (app.bsky.actor.defs#mutedWord, ids starting apods-) with `items`; [] takes them away
+   * when sharing is turned off. Words the account's Bluesky apps muted themselves are kept, as is every other
+   * preference; not announced back (the Pod is the origin).
    */
   async setMutedWords(
     canonicalAccountId: string,
@@ -442,9 +446,18 @@ export class AtActorPreferencesService {
     return this.serialized(did, async () => {
       const current = await this.readEffectivePreferences(did);
       const isMutedWords = (pref: Record<string, unknown>) => prefType(pref) === MUTED_WORDS_PREF;
+      // Words the account's own Bluesky apps muted are theirs: only the Pod's (ids starting apods-) are replaced.
+      const kept = current
+        .filter(isMutedWords)
+        .flatMap((pref) => (Array.isArray(pref['items']) ? (pref['items'] as unknown[]) : []))
+        .filter(
+          (item): item is Record<string, unknown> =>
+            !!item && typeof item === 'object' && !isPodMutedWord(item as Record<string, unknown>),
+        );
+      const merged = [...kept, ...items].slice(0, MAX_MUTED_WORDS);
       const next = validatePreferences([
         ...current.filter((pref) => !isMutedWords(pref)),
-        ...(items.length > 0 ? [{ $type: MUTED_WORDS_PREF, items }] : []),
+        ...(merged.length > 0 ? [{ $type: MUTED_WORDS_PREF, items: merged }] : []),
       ]);
       const changed = JSON.stringify(current.filter(isMutedWords)) !== JSON.stringify(next.filter(isMutedWords));
       if (changed) await this.deps.store.put(did, next);
