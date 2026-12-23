@@ -4744,6 +4744,8 @@ async function main() {
             if (binding && isExternalAtprotoBinding(binding)) throw XrpcErrors.repoNotFound(did);
             return binding?.status ?? null;
           },
+          ...(blobStore.publicUrl ? { blobPublicUrl: (cid: string, mimeType: string) => blobStore.publicUrl!(cid, mimeType) } : {}),
+          blobRedirectToPublicCopy: process.env["AT_BLOB_GETBLOB_REDIRECT"] !== "false",
           uploadBlobMaxBytes: Number(process.env["AT_BLOB_UPLOAD_MAX_BYTES"]) || 100 * 1024 * 1024,
           rejectLocationMetadata: process.env["AT_BLOB_REJECT_LOCATION_METADATA"] !== "false",
           handleResolutionReader,

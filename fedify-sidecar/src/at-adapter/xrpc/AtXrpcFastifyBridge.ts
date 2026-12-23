@@ -363,8 +363,11 @@ export function registerAtXrpcRoutes(
     '/xrpc/com.atproto.repo.describeRepo',
   ];
 
+  // getBlob's HEAD is its own route: Fastify's automatic HEAD would replace the blob's Content-Length with the
+  // (empty) body's. It is answered from the blob's metadata, without reading the bytes or redirecting.
+  const GET_BLOB = '/xrpc/com.atproto.sync.getBlob';
   for (const route of getRoutes) {
-    app.get(route, async (req: FastifyRequest, reply: FastifyReply) => {
+    app.get(route, route === GET_BLOB ? { exposeHeadRoute: false } : {}, async (req: FastifyRequest, reply: FastifyReply) => {
       const query = Object.fromEntries(
         Object.entries(req.query as Record<string, unknown>).map(([k, v]) => [
           k,
@@ -385,6 +388,16 @@ export function registerAtXrpcRoutes(
         .send(result.body);
     });
   }
+
+  app.head(GET_BLOB, async (req: FastifyRequest, reply: FastifyReply) => {
+    const query = Object.fromEntries(
+      Object.entries(req.query as Record<string, unknown>).map(([k, v]) => [k, typeof v === 'string' ? v : undefined])
+    );
+    const result = await xrpcServer.handleRequest('GET', GET_BLOB, query, req.ip, { head: true });
+    reply.status(result.status).headers(result.headers);
+    // Errors keep their JSON body; a found blob's HEAD keeps the blob's own Content-Length.
+    return result.status >= 400 ? reply.send(result.body) : reply.send();
+  });
 
   // ---- Session creation (unauthenticated POST) ----------------------------
 

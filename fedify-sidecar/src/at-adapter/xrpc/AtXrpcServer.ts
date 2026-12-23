@@ -87,6 +87,9 @@ export interface AtXrpcServerDeps {
   blobLifecycle?: AtBlobLifecycle;
   /** Account status for blob serving; suspended, taken-down and deactivated repos serve no blobs. */
   accountStatus?: (did: string) => Promise<AtAccountStatus | null>;
+  /** getBlob: the public copy of a referenced image or video, answered with a 307 (AT_BLOB_GETBLOB_REDIRECT). */
+  blobPublicUrl?: (cid: string, mimeType: string) => Promise<string | null>;
+  blobRedirectToPublicCopy?: boolean;
   /** uploadBlob size cap (bytes). */
   uploadBlobMaxBytes?: number;
   /** Refuse uploads that carry location metadata (default true). */
@@ -190,6 +193,8 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
           handleResolutionReader: deps.handleResolutionReader,
           ...(deps.blobLifecycle ? { blobLifecycle: deps.blobLifecycle } : {}),
           ...(deps.accountStatus ? { accountStatus: deps.accountStatus } : {}),
+          ...(deps.blobPublicUrl ? { publicUrl: deps.blobPublicUrl } : {}),
+          ...(deps.blobRedirectToPublicCopy !== undefined ? { redirectToPublicCopy: deps.blobRedirectToPublicCopy } : {}),
         })
       : null;
 
@@ -300,14 +305,15 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
     method: string,
     path: string,
     query: Record<string, string | undefined>,
-    clientIp?: string
+    clientIp?: string,
+    options: { head?: boolean } = {}
   ): Promise<{ status: number; headers: Record<string, string>; body: any }> {
     try {
       // TODO (Phase 5): Implement rate limiting middleware here.
       // E.g., check rateLimitStore.increment(clientIp, path)
       // If exceeded, throw XrpcErrors.rateLimitExceeded()
       
-      let result: { headers: Record<string, string>; body: any };
+      let result: { status?: number; headers: Record<string, string>; body: any };
       const did = query["did"] as string | undefined;
       const since = query["since"] as string | undefined;
       const cid = query["cid"] as string | undefined;
@@ -347,7 +353,7 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
             body: { error: 'MethodNotImplemented', message: 'Blob reads are not configured' }
           };
         }
-        result = await this.getBlobRoute.handle(did as string, cid as string);
+        result = await this.getBlobRoute.handle(did as string, cid as string, { head: options.head === true });
 
       } else if (method === 'GET' && path === '/xrpc/com.atproto.sync.listBlobs') {
         if (!this.listBlobsRoute) {
@@ -394,7 +400,7 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
       }
 
       return {
-        status: 200,
+        status: result.status ?? 200,
         headers: { ...SECURITY_HEADERS, ...result.headers },
         body: result.body
       };

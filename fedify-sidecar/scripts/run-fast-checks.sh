@@ -58,6 +58,7 @@ npm exec -- vitest run \
   src/at-adapter/blob/tests/AtBlobStore.test.ts \
   src/at-adapter/blob/tests/AtBlobLifecycle.test.ts \
   src/protocol-bridge/tests/SyncGetBlobRoute.test.ts \
+  src/at-adapter/xrpc/tests/AtXrpcFastifyGetBlob.test.ts \
   src/protocol-bridge/tests/CanonicalMediaIdentity.test.ts \
   src/protocol-bridge/tests/BridgeMediaDescriptorDurability.test.ts \
   src/protocol-bridge/activitypub/translators/DirectMessageTranslator.test.ts \
