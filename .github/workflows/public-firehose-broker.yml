@@ -1,0 +1,71 @@
+name: Public firehose broker
+# Builds the public broker image and proves, against it, that each account
+# reads only its own public topics over TLS and can write nothing.
+on:
+  pull_request:
+    paths:
+      - deploy/railway/redpanda-public/**
+      - fedify-sidecar/src/public-streams/**
+      - .github/workflows/public-firehose-broker.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  broker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      redis:
+        image: valkey/valkey:9.1-alpine
+        ports: ["6379:6379"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Make throwaway TLS material and passwords
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/tls"; mkdir -p "$dir"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=test-ca -addext basicConstraints=critical,CA:TRUE -keyout "$dir/ca.key" -out "$dir/ca.pem"
+          openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost -keyout "$dir/node.key" -out "$dir/node.csr"
+          printf 'subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n' > "$dir/ext"
+          openssl x509 -req -in "$dir/node.csr" -CA "$dir/ca.pem" -CAkey "$dir/ca.key" -CAcreateserial -days 1 -extfile "$dir/ext" -out "$dir/node.pem"
+          echo "TLS_DIR=$dir" >> "$GITHUB_ENV"
+          echo "::add-mask::$(openssl rand -hex 24 | tee "$dir/pass")"
+          echo "PUBLIC_FIREHOSE_SUPERUSER_PASSWORD=$(cat "$dir/pass")" >> "$GITHUB_ENV"
+      - name: Build and start the public broker
+        working-directory: deploy/railway/redpanda-public
+        run: |
+          set -euo pipefail
+          docker build -t papel-public-broker .
+          docker run -d --name broker -p 9092:9092 -p 9093:9093 -p 9644:9644 \
+            -e PUBLIC_FIREHOSE_SUPERUSER=papel-writer \
+            -e PUBLIC_FIREHOSE_SUPERUSER_PASSWORD \
+            -e PUBLIC_FIREHOSE_PUBLIC_ADDRESS=localhost:9093 \
+            -e PUBLIC_BROKER_PRIVATE_HOST=127.0.0.1 \
+            -e PUBLIC_FIREHOSE_TLS_CERT_PEM="$(cat "$TLS_DIR/node.pem")" \
+            -e PUBLIC_FIREHOSE_TLS_KEY_PEM="$(cat "$TLS_DIR/node.key")" \
+            papel-public-broker
+          for i in $(seq 1 60); do
+            if curl -fsS -u "papel-writer:${PUBLIC_FIREHOSE_SUPERUSER_PASSWORD}" http://127.0.0.1:9644/v1/cluster/health_overview >/dev/null 2>&1; then echo ready; exit 0; fi
+            sleep 2
+          done
+          docker logs broker | tail -50; exit 1
+      - name: The admin API refuses requests without the superuser
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9644/v1/security/users)
+          [ "$code" = 401 ] || [ "$code" = 403 ] || { echo "admin API answered $code without credentials"; exit 1; }
+      - run: npm ci --prefix fedify-sidecar
+      - name: Prove account isolation on the real broker
+        working-directory: fedify-sidecar
+        env:
+          PUBLIC_FIREHOSE_BROKER_TEST: '1'
+          PUBLIC_FIREHOSE_SUPERUSER: papel-writer
+          PUBLIC_FIREHOSE_TEST_CA_FILE: ${{ env.TLS_DIR }}/ca.pem
+          REDIS_URL: redis://127.0.0.1:6379
+        run: npm exec -- vitest run src/public-streams/firehose/tests/PublicFirehose.broker.test.ts
+      - if: failure()
+        run: docker logs broker 2>&1 | tail -80

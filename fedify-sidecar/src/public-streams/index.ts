@@ -16,6 +16,10 @@ import { PublicStreamGrantStore } from "./PublicStreamGrantStore.js";
 import { PublicStreamHub } from "./PublicStreamHub.js";
 import { registerPublicStreamRoutes } from "./routes.js";
 import { PublicStreamWriter } from "./PublicStreamWriter.js";
+import { publicFirehoseConfigFromEnv } from "./firehose/config.js";
+import { PublicFirehoseAccess } from "./firehose/PublicFirehoseAccess.js";
+import { PublicFirehoseMirror, publicBrokerClient } from "./firehose/PublicFirehoseMirror.js";
+import { registerPublicFirehoseRoutes } from "./firehose/routes.js";
 
 export interface PublicStreamsConfig {
   enabled: boolean;
@@ -78,8 +82,25 @@ export function startPublicStreams(deps: {
   const writer = new PublicStreamWriter(buffer, { brokers: deps.brokers, groupId: config.writerGroupId, topics: deps.topics });
   void writer.start().catch((error) => logger.error({ error: String(error) }, "[PublicStreams] Writer failed to start"));
   logger.info({ replayHours: buffer.windowMs / 3_600_000, maxEntriesPerStream: buffer.maxEntries, maxConnections: config.maxConnections }, "[PublicStreams] On");
+
+  // The opt-in direct firehose, once its broker exists.
+  let mirror: PublicFirehoseMirror | null = null;
+  try {
+    const firehose = publicFirehoseConfigFromEnv();
+    if (firehose) {
+      const access = new PublicFirehoseAccess(firehose, publicBrokerClient(firehose, "fedify-public-firehose-access"), redis);
+      registerPublicFirehoseRoutes(deps.app, { access, config: firehose, adminToken: deps.adminToken || undefined, sidecarToken: deps.sidecarToken || undefined });
+      mirror = new PublicFirehoseMirror(firehose, { brokers: deps.brokers, topics: deps.topics });
+      void mirror.start().catch((error) => logger.error({ error: String(error) }, "[PublicFirehose] Mirror failed to start"));
+      logger.info({ publicAddress: firehose.publicAddress, retentionHours: firehose.retentionMs / 3_600_000 }, "[PublicFirehose] On");
+    }
+  } catch (error) {
+    logger.error({ error: error instanceof Error ? error.message : String(error) }, "[PublicFirehose] Off: its settings are incomplete");
+  }
+
   return {
     async stop() {
+      await mirror?.stop();
       await writer.stop();
       hub.stop();
       redis.disconnect();
