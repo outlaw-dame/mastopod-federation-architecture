@@ -14,6 +14,7 @@ import type { IdentityBindingRepository } from '../../core-domain/identity/Ident
 import type { AtSessionContext } from '../auth/AtSessionTypes.js';
 import { isExternalAtprotoBinding } from '../identity/ExternalAccountMode.js';
 import { PodRepoError, type PodRepoClient } from '../repo/PodRepoClient.js';
+import { SpaceAuthError, spaceCredentialFromHeaders, type SpaceCredentials } from './SpaceCredentials.js';
 import type { SpaceRepoNotifier } from './SpaceRepoNotifier.js';
 
 export const AT_SPACE_GET_ROUTES = [
@@ -23,7 +24,20 @@ export const AT_SPACE_GET_ROUTES = [
   '/xrpc/com.atproto.space.listRepoOps',
   '/xrpc/com.atproto.space.getRepo',
   '/xrpc/com.atproto.space.listSpaces',
+  '/xrpc/com.atproto.space.getDelegationToken',
 ] as const;
+
+/** Reads another member may make with a space credential from the authority. */
+export const AT_SPACE_CREDENTIAL_ROUTES = [
+  '/xrpc/com.atproto.space.getRecord',
+  '/xrpc/com.atproto.space.listRecords',
+  '/xrpc/com.atproto.space.getLatestCommit',
+  '/xrpc/com.atproto.space.listRepoOps',
+  '/xrpc/com.atproto.space.getRepo',
+] as const;
+
+/** Called by a space authority with a service token, not a session. */
+export const AT_SPACE_SERVICE_ROUTES = ['/xrpc/com.atproto.space.notifyCredentialsRevoked'] as const;
 
 export const AT_SPACE_POST_ROUTES = [
   '/xrpc/com.atproto.space.createRecord',
@@ -51,8 +65,12 @@ export interface AtSpaceXrpcResult {
 
 export interface AtSpaceXrpcOptions {
   podRepo: Pick<PodRepoClient, 'spaceCall' | 'spaceGetRepo'>;
-  identityRepo: Pick<IdentityBindingRepository, 'getByCanonicalAccountId'>;
+  identityRepo: Pick<IdentityBindingRepository, 'getByCanonicalAccountId' | 'getByAtprotoDid'>;
   notifier?: Pick<SpaceRepoNotifier, 'notify'>;
+  /** Reads with space credentials and their revocation. Omitted: credential reads are refused. */
+  credentials?: Pick<SpaceCredentials, 'verifyRequest' | 'revoke'>;
+  /** Signs a delegation token for one space with the account's key (in the Pod). */
+  signDelegation?(req: { canonicalAccountId: string; did: string; space: string }): Promise<{ token: string }>;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
 }
 
@@ -104,15 +122,77 @@ export class AtSpaceXrpc {
       }
       return json(404, { error: 'MethodNotImplemented', message: 'Method not implemented' });
     } catch (error) {
-      if (error instanceof SpaceXrpcError) return json(error.status, { error: error.error, message: error.message });
-      if (error instanceof PodRepoError) {
-        const status = error.status >= 500 ? (error.status === 503 ? 503 : 502) : error.status === 404 ? 400 : error.status;
-        const name = error.status >= 500 ? 'InternalServerError' : error.error;
-        return json(status, { error: name, message: error.status >= 500 ? 'The repository is not available' : error.message });
-      }
-      this.options.logger?.warn('Space XRPC failed', { route, reason: (error as Error).message });
-      return json(500, { error: 'InternalServerError', message: 'Internal server error' });
+      return this.failure(route, error);
     }
+  }
+
+  /** Whether a request carries a space credential instead of a session. */
+  public static isCredentialRequest(headers: Record<string, string | string[] | undefined>): boolean {
+    return spaceCredentialFromHeaders(headers) !== null;
+  }
+
+  /** A read by another member, under a space credential from the space's authority. */
+  public async handleCredentialRead(
+    route: string,
+    query: Record<string, unknown>,
+    requestHeaders: Record<string, string | string[] | undefined>,
+  ): Promise<AtSpaceXrpcResult> {
+    try {
+      if (!(AT_SPACE_CREDENTIAL_ROUTES as readonly string[]).includes(route)) {
+        throw new SpaceXrpcError(401, 'AuthRequired', 'This method takes an account session');
+      }
+      if (!this.options.credentials) throw new SpaceXrpcError(401, 'AuthRequired', 'Space credentials are not accepted here');
+      const credential = await this.options.credentials.verifyRequest(requestHeaders);
+      const space = str(query['space']);
+      const repo = str(query['repo']);
+      if (repo !== credential.audience) {
+        throw new SpaceXrpcError(401, 'BadSpaceAudience', 'space audience does not match the request');
+      }
+      if (space !== credential.space) throw invalid('Credential is not scoped to this space', 'InvalidCredential');
+      const binding = await this.options.identityRepo.getByAtprotoDid(repo);
+      if (!binding || isExternalAtprotoBinding(binding)) throw invalid(`Could not find repo for DID: ${repo}`, 'RepoNotFound');
+      if (binding.status === 'suspended') throw invalid(`Repo has been takendown: ${repo}`, 'RepoTakendown');
+      if (binding.status === 'deactivated') throw invalid(`Repo has been deactivated: ${repo}`, 'RepoDeactivated');
+      // A reader under a credential must ask for the MAC that proves the answer came from this repo's host.
+      const acceptSignature = headerValue(requestHeaders['accept-signature']);
+      const profile = MAC_COVERED_HEADER[route];
+      if (profile && (!acceptSignature || !acceptSignature.includes(`"${profile}"`))) {
+        throw invalid(`A MAC must be requested with tag "${profile}"`, 'InvalidSpaceMac');
+      }
+      return await this.readRepo(route, query, repo, requestHeaders);
+    } catch (error) {
+      return this.failure(route, error);
+    }
+  }
+
+  /** com.atproto.space.notifyCredentialsRevoked, from a space authority. */
+  public async handleService(
+    route: string,
+    body: Record<string, unknown>,
+    requestHeaders: Record<string, string | string[] | undefined>,
+  ): Promise<AtSpaceXrpcResult> {
+    try {
+      if (route !== '/xrpc/com.atproto.space.notifyCredentialsRevoked' || !this.options.credentials) {
+        return json(404, { error: 'MethodNotImplemented', message: 'Method not implemented' });
+      }
+      await this.options.credentials.revoke(requestHeaders, body);
+      return json(200, {});
+    } catch (error) {
+      return this.failure(route, error);
+    }
+  }
+
+  private failure(route: string, error: unknown): AtSpaceXrpcResult {
+    if (error instanceof SpaceXrpcError || error instanceof SpaceAuthError) {
+      return json(error.status, { error: error.error, message: error.message });
+    }
+    if (error instanceof PodRepoError) {
+      const status = error.status >= 500 ? (error.status === 503 ? 503 : 502) : error.status === 404 ? 400 : error.status;
+      const name = error.status >= 500 ? 'InternalServerError' : error.error;
+      return json(status, { error: name, message: error.status >= 500 ? 'The repository is not available' : error.message });
+    }
+    this.options.logger?.warn('Space XRPC failed', { route, reason: (error as Error).message });
+    return json(500, { error: 'InternalServerError', message: 'Internal server error' });
   }
 
   private async account(session: AtSessionContext, write: boolean): Promise<IdentityBinding> {
@@ -253,6 +333,16 @@ export class AtSpaceXrpc {
     const did = session.did;
     await this.account(session, false);
 
+    if (route === '/xrpc/com.atproto.space.getDelegationToken') {
+      const space = str(query['space']);
+      if (!space || !/^at:space\/did:[a-z]+:[^/]+\/[^/]+\/[^/]+$/.test(space)) {
+        throw invalid('space must be a space reference', 'InvalidSpaceUri');
+      }
+      if (!this.options.signDelegation) throw new SpaceXrpcError(501, 'MethodNotImplemented', 'Method not implemented');
+      const { token } = await this.options.signDelegation({ canonicalAccountId: session.canonicalAccountId, did, space });
+      return json(200, { token });
+    }
+
     if (route === '/xrpc/com.atproto.space.listSpaces') {
       const result = await this.options.podRepo.spaceCall(did, 'spaceListSpaces', {
         spaceDid: str(query['spaceDid']),
@@ -271,13 +361,22 @@ export class AtSpaceXrpc {
       });
     }
 
-    const space = str(query['space']);
-    if (!space) throw invalid('space is required', 'InvalidSpaceUri');
     const repo = str(query['repo']);
     if (!repo) throw invalid('repo is required');
-    // Another account's repo needs a space credential, which this host does not take yet: the same answer as no repo.
+    // Another account's repo needs a space credential: without one, the same answer as no repo.
     if (repo !== did) throw invalid(`Could not find repo for DID: ${repo}`, 'RepoNotFound');
+    return this.readRepo(route, query, did, requestHeaders);
+  }
 
+  /** One read of `did`'s repo in a space, by its owner or under a credential already checked. */
+  private async readRepo(
+    route: string,
+    query: Record<string, unknown>,
+    did: string,
+    requestHeaders: Record<string, string | string[] | undefined>,
+  ): Promise<AtSpaceXrpcResult> {
+    const space = str(query['space']);
+    if (!space) throw invalid('space is required', 'InvalidSpaceUri');
     const acceptSignature = headerValue(requestHeaders['accept-signature']);
     const macHeaders = (raw: unknown): Record<string, string> => {
       const headers: Record<string, string> = { vary: 'Accept-Signature' };

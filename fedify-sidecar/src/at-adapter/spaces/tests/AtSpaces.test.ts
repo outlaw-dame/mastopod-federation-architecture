@@ -54,7 +54,8 @@ function setup(binding: Record<string, unknown> = { atprotoDid: DID, status: 'ac
   const notifier = { notify: vi.fn(async () => 'sent' as const) };
   const xrpc = new AtSpaceXrpc({
     podRepo: podRepo as never,
-    identityRepo: { getByCanonicalAccountId: async () => binding as never },
+    identityRepo: { getByCanonicalAccountId: async () => binding as never, getByAtprotoDid: async () => binding as never },
+    signDelegation: async (req: { space: string }) => ({ token: `delegation-for-${req.space}` }),
     notifier,
   });
   return { xrpc, podRepo, notifier, calls, records };
@@ -156,6 +157,15 @@ describe('AtSpaceXrpc', () => {
 
     const otherRepo = await xrpc.handle('/xrpc/com.atproto.space.getLatestCommit', { space: SPACE, repo: 'did:plc:someoneelseentirelyxxxx' }, SESSION);
     expect(otherRepo).toMatchObject({ status: 400, body: { error: 'RepoNotFound' } });
+  });
+
+  it('signs a delegation token for one space, for the account itself', async () => {
+    const { xrpc } = setup();
+    const result = await xrpc.handle('/xrpc/com.atproto.space.getDelegationToken', { space: SPACE }, SESSION);
+    expect(result).toMatchObject({ status: 200, body: { token: `delegation-for-${SPACE}` } });
+    expect(await xrpc.handle('/xrpc/com.atproto.space.getDelegationToken', { space: 'https://x' }, SESSION)).toMatchObject({
+      status: 400,
+    });
   });
 
   it('refuses a taken-down account, and writes from a deactivated one', async () => {
