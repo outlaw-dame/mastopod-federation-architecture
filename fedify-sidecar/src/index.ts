@@ -5052,6 +5052,8 @@ async function main() {
                   spamEvaluator: spamEvaluator ?? new SpamEvaluator(() => null, null, null,
                     contentTermScreen ??= startContentTermScreen()),
                   relevancePolicy: atIngressRelevance.policy,
+                  // AT_INGRESS_PREFILTER=false queues every relay frame again and filters afterwards.
+                  prefilter: !/^(false|off|0|no)$/i.test(process.env["AT_INGRESS_PREFILTER"] ?? ""),
                   conversationRecheck,
                   commitObserver: {
                     observeVerifiedCommit: (commit) =>

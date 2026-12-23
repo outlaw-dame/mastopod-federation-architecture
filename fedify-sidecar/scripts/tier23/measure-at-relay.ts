@@ -4,7 +4,7 @@
  * The sidecar is consuming a LIVE relay (wss://bsky.network) through the
  * verified Sync intake. Over a fixed window this records, from where each
  * thing actually lands:
- *   - frames taken in (at.firehose.raw.v1), verified events out (at.ingress.v1),
+ *   - frames read (sidecar /metrics), queued (at.firehose.raw.v1), verified events out (at.ingress.v1),
  *     verification failures (at.verify-failed.v1)  -- Redpanda offsets
  *   - relevance decisions before any CAR/signature/DID work -- sidecar /metrics
  *   - ATProto documents in the shared public-content-v1 index -- OpenSearch
@@ -112,6 +112,12 @@ async function relevanceMetrics(): Promise<Record<string, number>> {
   }
   return out;
 }
+/** Frames read from the relay, whether queued or dropped by the prefilter. */
+async function relayFrames(): Promise<number> {
+  const text = await fetch(`${sidecarUrl}/metrics`).then((r) => r.text()).catch(() => "");
+  return text.split("\n").filter((line) => line.startsWith("fedify_at_firehose_frames_total{"))
+    .reduce((sum, line) => sum + Number(line.split(/\s+/).at(-1)), 0);
+}
 async function atDocs(): Promise<{ count: number; authors: string[] }> {
   await fetch(`${opensearchUrl}/${index}/_refresh`, { method: "POST" }).catch(() => undefined);
   const res = await fetch(`${opensearchUrl}/${index}/_search`, {
@@ -129,7 +135,7 @@ async function atDocs(): Promise<{ count: number; authors: string[] }> {
   return { count: res?.hits?.total?.value ?? 0, authors };
 }
 
-const before = { offsets: await offsets(), relevance: await relevanceMetrics(), proc: cpuAndRss(sidecarPid), docs: await atDocs() };
+const before = { frames: await relayFrames(), offsets: await offsets(), relevance: await relevanceMetrics(), proc: cpuAndRss(sidecarPid), docs: await atDocs() };
 const begin = Date.now();
 const samples: Array<Record<string, unknown>> = [];
 while (Date.now() - begin < windowMs) {
@@ -138,7 +144,7 @@ while (Date.now() - begin < windowMs) {
   samples.push({ t: Math.round((Date.now() - begin) / 1000), offsets: o, intakeLag: await intakeLag(), proc: cpuAndRss(sidecarPid) });
   console.log(JSON.stringify(samples[samples.length - 1]));
 }
-const after = { offsets: await offsets(), intakeLag: await intakeLag(), relevance: await relevanceMetrics(), proc: cpuAndRss(sidecarPid), docs: await atDocs() };
+const after = { frames: await relayFrames(), offsets: await offsets(), intakeLag: await intakeLag(), relevance: await relevanceMetrics(), proc: cpuAndRss(sidecarPid), docs: await atDocs() };
 await admin.disconnect();
 
 const seconds = (Date.now() - begin) / 1000;
@@ -148,8 +154,9 @@ const irrelevantTotal = Object.entries(after.relevance).filter(([k]) => k.includ
 const summary = {
   phase,
   windowSeconds: Math.round(seconds),
-  framesIn: delta("at.firehose.raw.v1"),
-  framesInPerSecond: +(delta("at.firehose.raw.v1") / seconds).toFixed(1),
+  framesIn: after.frames - before.frames,
+  framesInPerSecond: +((after.frames - before.frames) / seconds).toFixed(1),
+  framesQueued: delta("at.firehose.raw.v1"),
   verifiedEventsOut: delta("at.ingress.v1"),
   verifyFailures: delta("at.verify-failed.v1"),
   relevanceDecisionsSinceStart: after.relevance,
@@ -172,7 +179,8 @@ const intakeAdvancingAtEnd = lastTwo.length < 2 || phase !== "all"
     (lastTwo[0]!.offsets["at.ingress.v1"] ?? 0) + (lastTwo[0]!.offsets["at.verify-failed.v1"] ?? 0);
 
 const assertions: Record<string, boolean> = {
-  "live relay frames reached Tier 2 (at.firehose.raw.v1)": summary.framesIn > 0,
+  "live relay frames read": summary.framesIn > 0,
+  "live relay frames reached Tier 2 (at.firehose.raw.v1)": summary.framesQueued > 0,
 };
 if (phase === "all") {
   // Verifying every repo may not keep up with the whole network; that shows
@@ -195,6 +203,7 @@ if (phase === "all") {
     .filter((k) => k.includes('relevant="true"'))
     .every((k) => /followed_or_local_external|references_local_account|interacting_repo_state|delete_from_interacting_repo|profile_from_interacting_repo|standard_site_document|starter_pack_record|followed_tag_post/.test(k));
   assertions["most frames skipped (>90%)"] = irrelevantTotal > 9 * relevantTotal;
+  assertions["unneeded frames never reach the broker (under 10% queued)"] = summary.framesQueued < summary.framesIn * 0.1;
 }
 
 const evidence = { version: 1, summary, before, after, samples, pinnedAuthors: after.docs.authors.slice(0, 50), assertions, ok: Object.values(assertions).every(Boolean) };

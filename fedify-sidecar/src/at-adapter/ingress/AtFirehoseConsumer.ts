@@ -10,6 +10,9 @@
  *   - Uses AtFirehoseDecoder to classify frames cheaply (header only).
  *   - Publishes the raw CBOR envelope to at.firehose.raw.v1.
  *   - Advances the hot cursor in Redis ONLY after the RedPanda ack.
+ *   - With a prefilter, frames nobody here needs are dropped before RedPanda.
+ *     Lookups run ahead for a window of frames; frames are still decided,
+ *     published and acknowledged one by one in stream order.
  *
  * Resilience & Backoff:
  *   - Implements exponential backoff with jitter for WebSocket reconnects.
@@ -23,7 +26,9 @@
  */
 
 import { WebSocket } from 'ws';
-import { AtFirehoseDecoder } from './AtFirehoseDecoder.js';
+import type { AtFirehoseDecoder, DecodedFirehoseHeader } from './AtFirehoseDecoder.js';
+import type { AtFirehosePrefilter, PrefilterFrame } from './AtFirehosePrefilter.js';
+import type { AtIngressRelevanceDecision } from './AtIngressRelevancePolicy.js';
 import { AtFirehoseCursorManager } from './AtFirehoseCursorManager.js';
 import type { FirehoseLease, FirehoseSourceFence } from './RedisAtFirehoseSourceFence.js';
 import { AtFirehoseRawEnvelope } from './AtIngressEvents.js';
@@ -84,10 +89,23 @@ export interface AtFirehoseConsumer {
 // not treated as an overflow (terminating there loses the in-flight ack and
 // can loop forever without checkpoint progress). The byte cap is the memory
 // bound; the frame cap only guards against floods of tiny frames.
+/** Reads pause at this many frames being looked up, and resume at half. */
+const PREFILTER_WINDOW_FRAMES = 64;
+const PREFILTER_WINDOW_BYTES = 2 * 1024 * 1024;
 const MAX_PENDING_FRAMES = 1024;
 const MAX_PENDING_BYTES = 10 * 1024 * 1024;
 const WS_RECONNECT_CEILING_MS = 30_000;
 const LEGACY_CURSOR_READ_DEADLINE_MS = 4_000;
+
+interface PendingFrame {
+  frame: Buffer;
+  /** Set with a prefilter: the decoded frame and its lookup, already running. */
+  prepared?: {
+    header: DecodedFirehoseHeader;
+    filterFrame: PrefilterFrame;
+    decision: Promise<AtIngressRelevanceDecision | null>;
+  };
+}
 
 export class DefaultAtFirehoseConsumer implements AtFirehoseConsumer {
   private readonly activeConnections = new Map<string, FirehoseConnection>();
@@ -104,6 +122,8 @@ export class DefaultAtFirehoseConsumer implements AtFirehoseConsumer {
      * came before that is missing and has to be recovered another way.
      */
     private readonly onOutdatedCursor?: (source: AtFirehoseSource) => void,
+    /** Decides what is worth queueing; absent, every frame is queued. */
+    private readonly prefilter?: AtFirehosePrefilter,
   ) {}
 
   async start(source: AtFirehoseSource): Promise<void> {
@@ -117,7 +137,7 @@ export class DefaultAtFirehoseConsumer implements AtFirehoseConsumer {
 
     const connection = new FirehoseConnection(
       source, this.decoder, this.cursorManager, this.eventPublisher,
-      this.rawTopic, this.sourceFence, this.onOutdatedCursor,
+      this.rawTopic, this.sourceFence, this.onOutdatedCursor, this.prefilter,
     );
     this.activeConnections.set(source.id, connection);
     void connection.startLoop().catch((error: unknown) => {
@@ -157,7 +177,10 @@ class FirehoseConnection {
   private pingInterval: NodeJS.Timeout | null = null;
   private heartbeatSocket: WebSocket | null = null;
   private commitInterval: NodeJS.Timeout | null = null;
+  /** Last frame done with: acknowledged by the broker, or not needed. */
   private lastAckedSeq: number | null = null;
+  /** Last skipped frame whose cursor still has to be noted. */
+  private skippedSeq: number | null = null;
   private lastCommittedSeq: number | null = null;
   private checkpointChain: Promise<void> = Promise.resolve();
   private stopReconnectWait: (() => void) | null = null;
@@ -178,6 +201,7 @@ class FirehoseConnection {
     private readonly rawTopic: string,
     private readonly sourceFence?: FirehoseSourceFence,
     private readonly onOutdatedCursor?: (source: AtFirehoseSource) => void,
+    private readonly prefilter?: AtFirehosePrefilter,
   ) {
     // Sources are a configured list of at most eight, so the label is bounded.
     this.sourceHost = (() => {
@@ -310,6 +334,7 @@ class FirehoseConnection {
     if (this.activeLease !== lease) return;
     this.activeLease = null;
     this.lastAckedSeq = null;
+    this.skippedSeq = null;
     this.lastCommittedSeq = null;
     if (this.leaseTimer) clearInterval(this.leaseTimer);
     this.leaseTimer = null;
@@ -329,6 +354,7 @@ class FirehoseConnection {
       await this.commitCursorSafely();
       this.activeLease = null;
       this.lastAckedSeq = null;
+      this.skippedSeq = null;
       this.lastCommittedSeq = null;
       try {
         await this.sourceFence!.release(this.source.id, lease);
@@ -379,7 +405,7 @@ class FirehoseConnection {
         return;
       }
       this.ws = ws;
-      let pendingFrames: Buffer[] = [];
+      let pendingFrames: PendingFrame[] = [];
       let pendingBytes = 0;
       let draining = false;
       let pongReceived = true;
@@ -395,9 +421,12 @@ class FirehoseConnection {
         try {
           while (this.isRunning && this.ws === ws &&
                  ws.readyState === WebSocket.OPEN && pendingFrames.length) {
-            const frame = pendingFrames.shift()!;
-            pendingBytes -= frame.byteLength;
-            await this.handleFrame(frame, ws);
+            const pending = pendingFrames.shift()!;
+            pendingBytes -= pending.frame.byteLength;
+            await this.handleFrame(pending, ws);
+            if (this.prefilter && ws.isPaused && this.ws === ws &&
+                pendingFrames.length <= PREFILTER_WINDOW_FRAMES / 2 &&
+                pendingBytes <= PREFILTER_WINDOW_BYTES / 2) ws.resume();
           }
         } catch (error) {
           console.error("[FirehoseConnection] Frame processing failed", {
@@ -461,9 +490,16 @@ class FirehoseConnection {
           ws.terminate();
           return;
         }
-        pendingFrames.push(frame);
+        try {
+          pendingFrames.push(this.prepareFrame(frame));
+        } catch {
+          // handleFrame fails on it again and ends the session, but only once
+          // the frames before it are done.
+          pendingFrames.push({ frame });
+        }
         pendingBytes += frame.byteLength;
-        ws.pause();
+        if (!this.prefilter || pendingFrames.length >= PREFILTER_WINDOW_FRAMES ||
+            pendingBytes >= PREFILTER_WINDOW_BYTES) ws.pause();
         void drain();
       });
       ws.once("close", () => {
@@ -507,11 +543,40 @@ class FirehoseConnection {
     return this.activeLease;
   }
 
-  private async handleFrame(frame: Uint8Array, socket: WebSocket): Promise<void> {
-    const header = this.decoder.decodeHeader(frame);
+  /** With a prefilter, decodes the frame and starts its lookup. */
+  private prepareFrame(frame: Buffer): PendingFrame {
+    if (!this.prefilter) return { frame };
+    let header: DecodedFirehoseHeader;
+    let body: unknown;
+    if (this.decoder.decodeHeaderAndBody) {
+      ({ body, ...header } = this.decoder.decodeHeaderAndBody(frame));
+    } else {
+      header = this.decoder.decodeHeader(frame);
+      body = (this.decoder.decodeFull(frame) as { body?: unknown } | null)?.body;
+    }
+    const filterFrame = { eventType: header.eventType, did: header.did, body };
+    return { frame, prepared: { header, filterFrame, decision: this.prefilter.classify(filterFrame) } };
+  }
+
+  private async handleFrame({ frame, prepared }: PendingFrame, socket: WebSocket): Promise<void> {
+    const header = prepared?.header ?? this.decoder.decodeHeader(frame);
     if (header.eventType === "#info") this.noteInfo(frame);
     if (header.seq > 0 && this.lastAckedSeq !== null &&
         header.seq <= this.lastAckedSeq) return;
+    if (this.prefilter && prepared && header.seq > 0) {
+      const decision = await prepared.decision;
+      if (!this.isRunning || this.ws !== socket ||
+          socket.readyState !== WebSocket.OPEN) return;
+      if (!this.prefilter.shouldQueue(prepared.filterFrame, decision)) {
+        metrics.atFirehoseFramesBySource.inc({ source_host: this.sourceHost, source_type: this.source.sourceType });
+        // Nothing to lose by reading it again, so its cursor is noted with
+        // the next checkpoint instead of one Redis write per skipped frame.
+        this.lastAckedSeq = header.seq;
+        this.skippedSeq = header.seq;
+        this.reconnectAttempts = 0;
+        return;
+      }
+    }
     const envelope: AtFirehoseRawEnvelope = {
       seq: header.seq,
       source: this.source.url,
@@ -536,6 +601,7 @@ class FirehoseConnection {
         await this.cursorManager.setHotCursor(this.source.id, header.seq);
       }
       this.lastAckedSeq = header.seq;
+      this.skippedSeq = null;
     }
     this.reconnectAttempts = 0;
   }
@@ -548,11 +614,16 @@ class FirehoseConnection {
     // never overwrite a newer one on this single source.
     this.checkpointChain = this.checkpointChain.catch(() => undefined).then(async () => {
       if (this.lastCommittedSeq !== null && seq <= this.lastCommittedSeq) return;
+      // Set only while the newest finished frame was a skipped one, so noting
+      // it never moves the hot cursor back.
+      const skipped = this.skippedSeq;
       if (this.sourceFence) {
         const lease = this.activeLease;
         if (!lease) return; // lost-owner writes are never allowed
+        if (skipped !== null) await this.sourceFence.markAcknowledged(this.source.id, lease, skipped);
         await this.sourceFence.commit(this.source.id, lease, seq);
       } else {
+        if (skipped !== null) await this.cursorManager.setHotCursor(this.source.id, skipped);
         await this.cursorManager.commitCursor(this.source.id, seq);
       }
       this.lastCommittedSeq = seq;

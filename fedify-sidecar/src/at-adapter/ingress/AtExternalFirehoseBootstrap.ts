@@ -18,6 +18,7 @@ import {
   AcceptAllAtIngressRelevancePolicy,
   type AtIngressRelevancePolicy,
 } from "./AtIngressRelevancePolicy.js";
+import { RelevanceAtFirehosePrefilter } from "./AtFirehosePrefilter.js";
 import { RedisAtCrossSourceCommitDedupe } from "./AtCrossSourceCommitDedupe.js";
 import { AtIngressRuntime, type AtIngressRuntimeConfig, type AtIngressRuntimeLogger } from "./AtIngressRuntime.js";
 import { HttpAtIdentityResolver, type HttpAtIdentityResolverOptions } from "./HttpAtIdentityResolver.js";
@@ -64,6 +65,11 @@ export interface AtExternalFirehoseBootstrapOptions {
    * "local" policy (see buildAtIngressRelevance); absent means accept all.
    */
   relevancePolicy?: AtIngressRelevancePolicy | null;
+  /**
+   * Drop irrelevant frames before the raw topic instead of after it. On unless
+   * false; has no effect when every frame is relevant (AT_INGRESS_RELEVANCE=all).
+   */
+  prefilter?: boolean;
   /**
    * Repo re-syncs run in the background, so one slow PDS can't hold up other
    * accounts. On unless enabled is false, which runs new ones in place
@@ -137,6 +143,10 @@ export function buildAtExternalFirehoseBootstrap(
   // Set once the verifier exists; a source reports an outdated cursor only
   // after it is connected, which is after this function returns.
   let gapRecovery: AtIngressGapRecovery | null = null;
+  const relevancePolicy = options.relevancePolicy ?? new AcceptAllAtIngressRelevancePolicy();
+  const prefilter = options.prefilter !== false && relevancePolicy.mode !== "all"
+    ? new RelevanceAtFirehosePrefilter(relevancePolicy)
+    : undefined;
   const firehoseConsumer = new DefaultAtFirehoseConsumer(
     decoder,
     cursorManager,
@@ -144,9 +154,9 @@ export function buildAtExternalFirehoseBootstrap(
     options.runtimeConfig.rawTopic,
     new RedisAtFirehoseSourceFence(options.redis),
     (source) => gapRecovery?.trigger(source.url),
+    prefilter,
   );
   const classifier = new Phase55AEventClassifier(options.redis);
-  const relevancePolicy = options.relevancePolicy ?? new AcceptAllAtIngressRelevancePolicy();
   const auditPublisher = new DefaultAtIngressAuditPublisher(options.eventPublisher);
   const identityResolver = options.identityResolver ?? new HttpAtIdentityResolver(options.identityResolverOptions);
   const syncRebuilder = new HttpAtSyncRebuilder({
