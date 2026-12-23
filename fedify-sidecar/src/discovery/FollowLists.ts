@@ -37,20 +37,42 @@ const MAX_AP_PAGES = 8;
 const MAX_AT_PAGES = 2;
 const MAX_FOLLOWS = 200;
 const NO_UNAUTHENTICATED = "!no-unauthenticated";
+/** How long a read waits when we have asked one server enough for this minute, and how often before it gives up. */
+const PACE_WAIT_MS = 20_000;
+const MAX_PACE_WAITS = 45;
+/** More lists than this being read at once don't wait, so waiting reads can't pile up. */
+const MAX_WAITING = 500;
 
 const cacheKey = (id: string) => `discovery:follows:v1:${createHash("sha256").update(id).digest("hex")}`;
 
 type Read = { list: FollowList; complete: boolean };
 
 export class FollowLists {
+  /** What a caller gets: the list, or unreadable as soon as the read has to wait its turn. */
   private readonly reading = new Map<string, Promise<FollowList>>();
 
   constructor(private readonly deps: {
     ap: ApReader;
     appView: AppViewGet;
     cache: DiscoveryCache;
+    /** Waits between tries; replaced in tests. */
+    sleep?: (ms: number) => Promise<void>;
     logger?: { warn(message: string, meta?: Record<string, unknown>): void };
   }) {}
+
+  /**
+   * One read from a server. When our own limit for that server is reached, it waits its turn: many people follow
+   * accounts on the same large server. Whoever asked is told at once (onWait), and a later ask finds the list.
+   */
+  private async fetch(url: string, onWait: () => void): ReturnType<ApReader["fetch"]> {
+    const sleep = this.deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms).unref?.(); }));
+    for (let waits = 0; ; waits++) {
+      const answer = await this.deps.ap.fetch({ url });
+      if (answer.ok || answer.reason !== "rate-limited" || waits >= MAX_PACE_WAITS || this.reading.size > MAX_WAITING) return answer;
+      onWait();
+      await sleep(PACE_WAIT_MS);
+    }
+  }
 
   /** Whom this account follows. `id` is an https actor URI or a DID. */
   async read(id: string): Promise<FollowList> {
@@ -62,16 +84,19 @@ export class FollowLists {
     }
     let reading = this.reading.get(id);
     if (!reading) {
-      reading = this.readAndKeep(id).finally(() => this.reading.delete(id));
+      reading = new Promise<FollowList>((resolve) => {
+        const onWait = () => resolve({ ok: false, reason: "unreadable" });
+        void this.readAndKeep(id, onWait).then(resolve).finally(() => this.reading.delete(id));
+      });
       this.reading.set(id, reading);
     }
     return reading;
   }
 
-  private async readAndKeep(id: string): Promise<FollowList> {
+  private async readAndKeep(id: string, onWait: () => void): Promise<FollowList> {
     let answer: Read;
     try {
-      answer = DID_PATTERN.test(id) ? await this.readAt(id) : await this.readAp(id);
+      answer = DID_PATTERN.test(id) ? await this.readAt(id) : await this.readAp(id, onWait);
     } catch (error) {
       this.deps.logger?.warn("discovery: follows could not be read", { error: error instanceof Error ? error.message : String(error) });
       return { ok: false, reason: "unreadable" };
@@ -85,10 +110,10 @@ export class FollowLists {
     return list;
   }
 
-  private async readAp(actorUri: string): Promise<Read> {
+  private async readAp(actorUri: string, onWait: () => void): Promise<Read> {
     const unreadable: Read = { list: { ok: false, reason: "unreadable" }, complete: false };
     const hidden: Read = { list: { ok: false, reason: "hidden" }, complete: true };
-    const fetchedActor = await this.deps.ap.fetch({ url: actorUri });
+    const fetchedActor = await this.fetch(actorUri, onWait);
     if (!fetchedActor.ok) return unreadable;
     const actor = record(fetchedActor.body);
     const id = httpsUrl(actor?.["id"]);
@@ -96,7 +121,7 @@ export class FollowLists {
     const following = httpsUrl(actor["following"]);
     if (!following || !sameOrigin(following, id)) return hidden;
 
-    const fetched = await this.deps.ap.fetch({ url: following });
+    const fetched = await this.fetch(following, onWait);
     if (!fetched.ok) return [401, 403, 404, 410].includes(fetched.status) ? hidden : unreadable;
     const collection = record(fetched.body);
     if (!collection) return unreadable;
@@ -121,7 +146,7 @@ export class FollowLists {
         const url = httpsUrl(next);
         if (!url || !sameOrigin(url, id) || visited.has(url)) break;
         visited.add(url);
-        const fetchedPage = await this.deps.ap.fetch({ url });
+        const fetchedPage = await this.fetch(url, onWait);
         body = fetchedPage.ok ? record(fetchedPage.body) : null;
         if (!body) {
           if (!follows.size) return unreadable;

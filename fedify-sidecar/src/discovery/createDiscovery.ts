@@ -64,6 +64,8 @@ export function appViewGetter(baseUrl: string, userAgent: string, fetchImpl: typ
 export function createDiscovery(options: {
   content: ContentSearch;
   ap: ApReader;
+  /** Reads follow lists, with its own limit per server so they never use up the one above. */
+  followsAp?: ApReader;
   cache: DiscoveryCache;
   userAgent: string;
   /** This server's moderation, applied to every profile answer (domain blocks, subject rules). */
@@ -161,7 +163,7 @@ export function createDiscovery(options: {
     content: options.content,
     consent,
     profiles,
-    followLists: new FollowLists({ ap: options.ap, appView, cache: options.cache, logger: options.logger }),
+    followLists: new FollowLists({ ap: options.followsAp ?? options.ap, appView, cache: options.cache, logger: options.logger }),
     popular,
     cache: options.cache,
     packs,

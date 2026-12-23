@@ -58,6 +58,35 @@ describe("follow lists", () => {
     expect(cut.ttls).toEqual([60 * 60]);
   });
 
+  it("waits its turn when we have asked a server enough, telling the caller at once, and gives up in the end", async () => {
+    const documents: Record<string, unknown> = { [ADA]: actor, [FOLLOWING]: { first: { orderedItems: [person("bo")] } } };
+    const store = new Map<string, string>();
+    const cache: DiscoveryCache = { get: async (key) => store.get(key) ?? null, set: async (key, value) => { store.set(key, value); return "OK"; } };
+    let limited = true;
+    const fetch = vi.fn(async ({ url }: { url: string }) => limited
+      ? { ok: false as const, status: 429, reason: "rate-limited" }
+      : { ok: true as const, body: documents[url], finalUrl: url });
+    const waiting: (() => void)[] = [];
+    const sleep = vi.fn(() => new Promise<void>((resolve) => { waiting.push(resolve); }));
+    const lists = new FollowLists({ ap: { fetch }, appView: async () => ({}), cache, sleep });
+    expect(await lists.read(ADA)).toEqual({ ok: false, reason: "unreadable" });
+    expect(await lists.read(ADA)).toEqual({ ok: false, reason: "unreadable" });
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    limited = false;
+    waiting.shift()!();
+    await vi.waitFor(() => expect(store.size).toBe(1));
+    expect(await lists.read(ADA)).toEqual({ ok: true, follows: [person("bo")] });
+
+    limited = true;
+    store.clear();
+    fetch.mockClear();
+    sleep.mockImplementation(async () => undefined);
+    await lists.read(ADA);
+    await vi.waitFor(() => expect(sleep).toHaveBeenCalledTimes(1 + 45));
+    expect(fetch).toHaveBeenCalledTimes(46);
+  });
+
   it("never leaves the account's own server, and stops at a loop or after eight pages", async () => {
     const away = setup({ [ADA]: actor, [FOLLOWING]: { first: "https://evil.example/page" }, "https://evil.example/page": { orderedItems: [person("x")] } });
     expect(await away.lists.read(ADA)).toEqual({ ok: true, follows: [] });
