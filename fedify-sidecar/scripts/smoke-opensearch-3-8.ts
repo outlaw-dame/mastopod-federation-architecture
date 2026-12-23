@@ -353,10 +353,10 @@ async function exerciseDiscovery(): Promise<void> {
   const tag = 'os3trendsentinel';
   const at = (hoursAgo: number) => new Date(Date.now() - hoursAgo * 3_600_000).toISOString();
   const posts = [
-    // Its hashtags give the trend its category; its likes make it popular.
+    // The hashtags beside it, in at least two posts, give the trend its category; the likes make a post popular.
     { id: 'os3-trend-ap-1', apUri: 'https://example.test/users/trend-1', hoursAgo: 1, tags: [tag, 'astronomy'], likes: 9 },
     { id: 'os3-trend-ap-2', apUri: 'https://bsky.brid.gy/ap/did:plc:os3trendone', hoursAgo: 1 },
-    { id: 'os3-trend-ap-1-again', apUri: 'https://example.test/users/trend-1', hoursAgo: 2 },
+    { id: 'os3-trend-ap-1-again', apUri: 'https://example.test/users/trend-1', hoursAgo: 2, tags: [tag, 'astronomy'] },
     { id: 'os3-trend-at-1', did: 'did:plc:os3trendone', hoursAgo: 3 },
     { id: 'os3-trend-at-2', did: 'did:plc:os3trendtwo', hoursAgo: 4 },
     { id: 'os3-trend-last-week', did: 'did:plc:os3trendtwo', hoursAgo: 72 },
