@@ -32,7 +32,7 @@ import { Trending } from "./Trending.js";
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const TIMEOUT_MS = 5000;
 
-type Logger = { warn(message: string, meta?: Record<string, unknown>): void };
+type Logger = { info?(message: string, meta?: Record<string, unknown>): void; warn(message: string, meta?: Record<string, unknown>): void };
 
 /** A GET that returns parsed JSON, refusing redirects, slow answers and bodies over 2 MB. Exported for tests. */
 export async function getJson(url: string, userAgent: string, fetchImpl: typeof fetch = fetch): Promise<unknown> {
