@@ -22,6 +22,7 @@ import { NetworkSuggestions } from "./NetworkSuggestions.js";
 import { atActorSources, PeopleSearch } from "./PeopleSearch.js";
 import { PopularAccounts } from "./PopularAccounts.js";
 import { FediverseTrends, trendServers } from "./FediverseTrends.js";
+import { FollowLists } from "./FollowLists.js";
 import { type PopularPost, PopularPosts } from "./PopularPosts.js";
 import type { RelayPostCounts } from "./RelayPostCounts.js";
 import type { RelayTagCounts } from "./RelayTagCounts.js";
@@ -160,6 +161,7 @@ export function createDiscovery(options: {
     content: options.content,
     consent,
     profiles,
+    followLists: new FollowLists({ ap: options.ap, appView, cache: options.cache, logger: options.logger }),
     popular,
     cache: options.cache,
     packs,

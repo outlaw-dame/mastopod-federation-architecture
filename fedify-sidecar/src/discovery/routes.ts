@@ -9,6 +9,8 @@
  *   { "accounts": [{ "actorUri": "https://…" }, { "did": "did:plc:…" }] }
  *   → { "results": [{ "actorUri": "https://…", "ok": true }, { "did": "did:plc:…", "ok": false, "reason": "opt_out_tag" }] }
  *
+ * With "show": true, an account that said yes also comes with what to show for it, under "account".
+ *
  * "unreadable" means the account could not be checked just now, not that it said no.
  *
  * Internal: the caller sends the sidecar token. The body is the interests'
@@ -16,6 +18,8 @@
  *
  *   { "tags": ["ai", "artificialintelligence"], "limit": 30 }
  *   → { "accounts": [{ protocol, actorUri, did, handle, displayName, avatarUrl, summary, reason, tags }] }
+ *
+ * POST /internal/discovery/follows — whom one account follows, when it shows that to everyone (FollowLists).
  *
  * POST /internal/discovery/search-people — people by name, handle or address on both networks (PeopleSearch).
  * POST /internal/discovery/trending — hashtags that clearly rise in what the relays bring in, with Bluesky's as an extra (Trending).
@@ -134,6 +138,7 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
       });
     }
     const consent = suggestions.consent;
+    const show = body["show"] === true;
     const results = await inBatches(accounts, CONSENT_CONCURRENCY, async (account) => {
       let answer: ConsentAnswer;
       try {
@@ -141,9 +146,24 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
       } catch {
         answer = { ok: false, reason: "unreadable" };
       }
-      return answer.ok ? { ...account, ok: true } : { ...account, ok: false, reason: answer.reason };
+      return answer.ok ? { ...account, ok: true, ...(show ? { account: answer.account } : {}) } : { ...account, ok: false, reason: answer.reason };
     });
     return { results };
+  });
+
+  /**
+   * { actorUri } or { did } → { ok: true, follows: ["https://…actor", "did:plc:…"] }, or { ok: false, reason } with
+   * "hidden" when the account keeps its follows to itself. One account at a time, and nothing about who is asking.
+   */
+  app.post("/internal/discovery/follows", { bodyLimit: 8 * 1024 }, async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
+    if (!suggestions.followLists) return reply.code(503).send({ error: "unavailable" });
+    const account = consentRequests([req.body])?.[0];
+    if (!account) {
+      return reply.code(400).send({ error: "invalid_request", message: "send one { actorUri } (http or https) or { did } (did:plc or did:web)" });
+    }
+    return suggestions.followLists.read("did" in account ? account.did : account.actorUri);
   });
 
   /**
