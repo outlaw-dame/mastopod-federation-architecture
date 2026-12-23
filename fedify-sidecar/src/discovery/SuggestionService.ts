@@ -23,6 +23,7 @@ import { excludeHashtagOnly } from "../search/queries/HashtagOnlyPosts.js";
 import { createHash } from "node:crypto";
 import type { AccountConsentChecker, DiscoveryCache, SuggestableAccount } from "./AccountConsent.js";
 import type { AccountProfiles } from "./AccountProfiles.js";
+import type { FollowLists } from "./FollowLists.js";
 import type { PackSuggestions } from "./PackSuggestions.js";
 import type { NetworkSuggestions } from "./NetworkSuggestions.js";
 import { alternate, type PeopleSearch } from "./PeopleSearch.js";
@@ -113,6 +114,8 @@ export class SuggestionService {
     consent: AccountConsentChecker;
     /** What an app shows for accounts it lists (a starter pack's people). */
     profiles?: AccountProfiles | null;
+    /** Whom an account follows, when it shows that. */
+    followLists?: FollowLists | null;
     popular?: PopularAccounts | null;
     /** Accounts Bluesky suggests to anyone. */
     network?: Pick<NetworkSuggestions, "leads"> | null;
@@ -137,6 +140,10 @@ export class SuggestionService {
   /** The profile reader for listed accounts, when built. */
   get profiles(): AccountProfiles | null {
     return this.deps.profiles ?? null;
+  }
+
+  get followLists(): FollowLists | null {
+    return this.deps.followLists ?? null;
   }
 
   /** Pack suggestions, when the pack index is built. */
