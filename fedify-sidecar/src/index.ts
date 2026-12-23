@@ -231,6 +231,7 @@ import { AtprotoProfileMediaResolver } from "./protocol-bridge/runtime/AtprotoPr
 import { AtprotoLinkPreviewThumbResolver } from "./protocol-bridge/runtime/AtprotoLinkPreviewThumbResolver.js";
 import { CardImagePins, redisReleaseRetryStore } from "./protocol-bridge/runtime/CardImagePins.js";
 import { linkSafetyFromEnv } from "./safety/linkSafety.js";
+import { parseInternalJsonBodies } from "./http/internal-json-bodies.js";
 import { redisLinkSafetyCache, registerLinkSafetyRoutes } from "./safety/LinkSafetyRoutes.js";
 import { configureLinkSafety } from "./utils/opengraph.js";
 import { AtIngressRuntime } from "./at-adapter/ingress/AtIngressRuntime.js";
@@ -2195,6 +2196,7 @@ async function main() {
         done(null, body);
       }
     );
+    parseInternalJsonBodies(app);
 
     // Link safety (Google Safe Browsing, or Web Risk by setting): link
     // previews skip listed pages, and pods and apps can ask about links.
