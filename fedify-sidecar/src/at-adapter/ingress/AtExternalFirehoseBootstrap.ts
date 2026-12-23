@@ -18,6 +18,8 @@ import {
   AcceptAllAtIngressRelevancePolicy,
   type AtIngressRelevancePolicy,
 } from "./AtIngressRelevancePolicy.js";
+import type { RelayPostCounts } from "../../discovery/RelayPostCounts.js";
+import type { RelayTagCounts } from "../../discovery/RelayTagCounts.js";
 import { RelevanceAtFirehosePrefilter } from "./AtFirehosePrefilter.js";
 import { RedisAtCrossSourceCommitDedupe } from "./AtCrossSourceCommitDedupe.js";
 import { AtIngressRuntime, type AtIngressRuntimeConfig, type AtIngressRuntimeLogger } from "./AtIngressRuntime.js";
@@ -65,6 +67,10 @@ export interface AtExternalFirehoseBootstrapOptions {
    * "local" policy (see buildAtIngressRelevance); absent means accept all.
    */
   relevancePolicy?: AtIngressRelevancePolicy | null;
+  /** Counts hashtags across everything the relays send, for trending. Works where the prefilter runs. */
+  tagCounts?: Pick<RelayTagCounts, "observe">;
+  /** Counts likes and reposts across everything the relays send, for popular posts. Works where the prefilter runs. */
+  postCounts?: Pick<RelayPostCounts, "observe">;
   /**
    * Drop irrelevant frames before the raw topic instead of after it. On unless
    * false; has no effect when every frame is relevant (AT_INGRESS_RELEVANCE=all).
@@ -112,6 +118,8 @@ export type AtExternalFirehoseBootstrapResult =
       syncRebuilder: HttpAtSyncRebuilder;
       verifier: DefaultAtIngressVerifier;
       relevancePolicy: AtIngressRelevancePolicy;
+      /** Reads threads and single posts from their authors' PDSes; null when that is off. */
+      threadBackfill: AtThreadBackfill | null;
     };
 
 export function buildAtExternalFirehoseBootstrap(
@@ -145,7 +153,7 @@ export function buildAtExternalFirehoseBootstrap(
   let gapRecovery: AtIngressGapRecovery | null = null;
   const relevancePolicy = options.relevancePolicy ?? new AcceptAllAtIngressRelevancePolicy();
   const prefilter = options.prefilter !== false && relevancePolicy.mode !== "all"
-    ? new RelevanceAtFirehosePrefilter(relevancePolicy)
+    ? new RelevanceAtFirehosePrefilter(relevancePolicy, undefined, undefined, options.tagCounts, options.postCounts)
     : undefined;
   const firehoseConsumer = new DefaultAtFirehoseConsumer(
     decoder,
@@ -193,6 +201,7 @@ export function buildAtExternalFirehoseBootstrap(
       ...(options.logger ? { logger: options.logger } : {}),
     });
   }
+  let threadBackfill: AtThreadBackfill | null = null;
   const threadRedis = options.redis as unknown as Partial<AtThreadBackfillRedis>;
   if (
     options.threadBackfill?.enabled !== false &&
@@ -209,7 +218,7 @@ export function buildAtExternalFirehoseBootstrap(
       : settings.appViewUrl === null
         ? undefined
         : new AppViewThreadIndex(indexHttp, settings.appViewUrl ?? "https://public.api.bsky.app");
-    const threadBackfill = new AtThreadBackfill({
+    const backfill = new AtThreadBackfill({
       fetchRecord: (did, collection, rkey) => syncRebuilder.fetchProvenRecord(did, collection, rkey),
       ...(index ? { index } : {}),
       claims: new RedisAtThreadBackfillClaims(threadRedis as AtThreadBackfillRedis),
@@ -218,10 +227,11 @@ export function buildAtExternalFirehoseBootstrap(
       ...(settings.limits ? { limits: settings.limits } : {}),
       ...(settings.onEvent ? { onEvent: settings.onEvent } : {}),
     });
-    verifier.setThreadBackfill(threadBackfill);
+    threadBackfill = backfill;
+    verifier.setThreadBackfill(backfill);
     if (options.conversationRecheck) {
       const recheck = options.conversationRecheck;
-      recheck.register("at", (uri) => threadBackfill.triggerFromRoot(uri));
+      recheck.register("at", (uri) => backfill.triggerFromRoot(uri));
       verifier.setConversationRecheck((uri) => void recheck.schedule("at", uri));
     }
   }
@@ -241,6 +251,7 @@ export function buildAtExternalFirehoseBootstrap(
     syncRebuilder,
     verifier,
     relevancePolicy,
+    threadBackfill,
   };
 }
 

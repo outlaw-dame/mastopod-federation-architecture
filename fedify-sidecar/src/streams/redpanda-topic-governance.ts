@@ -383,6 +383,12 @@ export function buildTopicDefinitions(
   const rawRetentionBytes = options.enableVerifiedExternalFirehose === true
     ? parseRetentionBytes("AT_EXTERNAL_FIREHOSE_RAW_RETENTION_BYTES")
     : undefined;
+  // Verified and failed events come from the same feed, so the cap on the raw
+  // topic applies to each of these as well. Otherwise they grow without a size
+  // limit until their own time limits.
+  const relayRetention = rawRetentionBytes !== undefined
+    ? { retentionBytes: rawRetentionBytes }
+    : {};
   const atTopics: TopicDefinition[] = [
     {
       topic: sanitizeTopicName(process.env["PROTOCOL_BRIDGE_AT_COMMIT_TOPIC"] || "at.commit.v1"),
@@ -411,6 +417,7 @@ export function buildTopicDefinitions(
       replicationFactor: profileSettings.replicationFactor,
       cleanupPolicy: "delete",
       retentionMs: 7 * 24 * 60 * 60 * 1000,
+      ...relayRetention,
     },
     {
       topic: sanitizeTopicName(process.env["AT_EXTERNAL_FIREHOSE_RAW_TOPIC"] || "at.firehose.raw.v1"),
@@ -420,7 +427,7 @@ export function buildTopicDefinitions(
       retentionMs: 3 * 24 * 60 * 60 * 1000,
       ...(options.enableVerifiedExternalFirehose === true ? {
         maxMessageBytes: AT_SYNC_RAW_TOPIC_MAX_MESSAGE_BYTES,
-        ...(rawRetentionBytes !== undefined ? { retentionBytes: rawRetentionBytes } : {}),
+        ...relayRetention,
       } : {}),
     },
     {
@@ -436,6 +443,7 @@ export function buildTopicDefinitions(
       replicationFactor: profileSettings.replicationFactor,
       cleanupPolicy: "delete",
       retentionMs: 30 * 24 * 60 * 60 * 1000,
+      ...relayRetention,
     },
     {
       topic: sanitizeTopicName("at.identity.v1"),
@@ -572,8 +580,8 @@ function normalizeCleanupPolicy(value: string): string {
 
 /**
  * Per-partition size cap, read from the environment, for topics filled by relays:
- * the raw Bluesky feed, and posts from other fediverse servers. A broker low on
- * disk refuses writes to every topic, so a small broker needs a cap as well as
+ * the raw Bluesky feed, the verified and failed events made from it, and posts
+ * from other fediverse servers. A broker low on disk refuses writes to every topic, so a small broker needs a cap as well as
  * the time limit. Unset keeps the time limit alone. A bad value fails the
  * deploy instead of being ignored.
  */

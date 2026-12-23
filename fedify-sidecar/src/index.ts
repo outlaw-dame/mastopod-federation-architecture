@@ -228,6 +228,10 @@ import { redisLinkSafetyCache, registerLinkSafetyRoutes } from "./safety/LinkSaf
 import { configureLinkSafety } from "./utils/opengraph.js";
 import { AtIngressRuntime } from "./at-adapter/ingress/AtIngressRuntime.js";
 import { buildAtExternalFirehoseBootstrap, parseAtExternalFirehoseSources } from "./at-adapter/ingress/AtExternalFirehoseBootstrap.js";
+import type { AtThreadBackfill } from "./at-adapter/ingress/AtThreadBackfill.js";
+import { RelayPostCounts } from "./discovery/RelayPostCounts.js";
+import { RelayTagCounts } from "./discovery/RelayTagCounts.js";
+import { topicSampleFromEnv } from "./discovery/TopicSample.js";
 import { buildAtIngressRelevance, IdentityBindingLocalAtDidDirectory, resolveAtIngressRelevanceMode } from "./at-adapter/ingress/AtIngressRelevancePolicy.js";
 import {
   isApInteropMediaFixtureEnabled,
@@ -849,6 +853,8 @@ let atFirehoseSubscriptions: SequencerFirehoseSubscriptionManager | null = null;
 let relayCrawlRequester: RelayCrawlRequester | null = null;
 let startRelayCrawl: (() => void) | null = null;
 let atExternalFirehoseRuntime: AtIngressRuntime | null = null;
+/** Reads one ATProto post from its author's PDS (popular posts); set while the external intake runs. */
+let atPostReader: Pick<AtThreadBackfill, "readPost"> | null = null;
 let protocolBridgeRuntime: ProtocolBridgeRuntime | null = null;
 let mediaAssetSyncConsumer: MediaAssetSyncConsumer | null = null;
 let searchIndexerRedis: Redis | null = null;
@@ -2685,6 +2691,10 @@ async function main() {
             timeoutMs: 5000,
           }),
           cache: remoteFetchCacheRedis as any,
+          relayTags: new RelayTagCounts(remoteFetchCacheRedis as any),
+          relayPosts: new RelayPostCounts(remoteFetchCacheRedis as any),
+          // A popular post is read from its author's own server, then goes to search and the app like any other.
+          bringPost: async ({ protocol, uri }) => protocol === "at" ? atPostReader?.readPost(uri) : inboundWorker?.readPost(uri),
           userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
           // Blocks and subject rules as they stand now, applied to every profile answer (a kept one included).
           profileScreen: {
@@ -4138,6 +4148,8 @@ async function main() {
                 return snapshot;
               })()
             : null,
+          // A capped sample of posts on the onboarding topics, for search and suggestions; see discovery/TopicSample.
+          topicSample: topicSampleFromEnv(atRedis as any, process.env, { warn: (message, meta) => logger.warn(meta || {}, message) }),
           logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
         });
         if (atIngressRelevance.followAllowlist && config.enableAtExternalFirehose) {
@@ -4991,6 +5003,16 @@ async function main() {
                   identityResolver: externalIdentityResolver,
                   repoRegistry,
                 });
+                // Hashtags across everything the relays send, for trending; AT_INGRESS_TAG_COUNTS=false turns it off.
+                const relayTagCounts = /^(false|off|0|no)$/i.test(process.env["AT_INGRESS_TAG_COUNTS"] ?? "")
+                  ? undefined
+                  : new RelayTagCounts(atRedis as any, { logger: { warn: (message, meta) => logger.warn(meta || {}, message) } });
+                relayTagCounts?.start();
+                // Likes and reposts across everything the relays send, for popular posts; AT_INGRESS_POST_COUNTS=false turns it off.
+                const relayPostCounts = /^(false|off|0|no)$/i.test(process.env["AT_INGRESS_POST_COUNTS"] ?? "")
+                  ? undefined
+                  : new RelayPostCounts(atRedis as any, { logger: { warn: (message, meta) => logger.warn(meta || {}, message) } });
+                relayPostCounts?.start();
                 const externalIngressBootstrap = buildAtExternalFirehoseBootstrap({
                   runtimeConfig: {
                     brokers: (process.env["REDPANDA_BROKERS"] || "localhost:9092")
@@ -5052,6 +5074,8 @@ async function main() {
                   spamEvaluator: spamEvaluator ?? new SpamEvaluator(() => null, null, null,
                     contentTermScreen ??= startContentTermScreen()),
                   relevancePolicy: atIngressRelevance.policy,
+                  tagCounts: relayTagCounts,
+                  postCounts: relayPostCounts,
                   // AT_INGRESS_PREFILTER=false queues every relay frame again and filters afterwards.
                   prefilter: !/^(false|off|0|no)$/i.test(process.env["AT_INGRESS_PREFILTER"] ?? ""),
                   conversationRecheck,
@@ -5073,6 +5097,7 @@ async function main() {
                   logger.warn("External AT firehose intake not started: ingestion mode authority was lost");
                 } else if (externalIngressBootstrap.kind === "ready") {
                   await externalIngressBootstrap.runtime.start();
+                  atPostReader = externalIngressBootstrap.threadBackfill;
                   atExternalFirehoseRuntime = externalIngressBootstrap.runtime;
                   if (!externalAtIngestionFence.registerSyncIntake(atExternalFirehoseRuntime)) {
                     logger.warn("External AT firehose intake stopped: ingestion mode authority was lost during startup");

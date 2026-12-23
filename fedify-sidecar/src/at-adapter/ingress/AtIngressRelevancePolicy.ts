@@ -32,7 +32,8 @@
 
 import { createHash } from 'node:crypto';
 import { blocksMayHaveFollowedTag, recordHasFollowedTag } from '../../discovery/FollowedTags.js';
-import { atIngressFollowedTagPosts } from '../../metrics/index.js';
+import type { TopicSample } from '../../discovery/TopicSample.js';
+import { atIngressFollowedTagPosts, atIngressTopicSamplePosts } from '../../metrics/index.js';
 import type { AtAliasStore } from '../repo/AtAliasStore.js';
 
 // ---------------------------------------------------------------------------
@@ -324,6 +325,8 @@ export interface DefaultAtIngressRelevancePolicyOptions {
    * ATProto posts from the relays we already read. Left out: no tag matching.
    */
   followedTags?: { readonly tags: ReadonlySet<string> };
+  /** A capped sample of new posts on the onboarding topics from any repo, for search. Left out: no sample. */
+  topicSample?: Pick<TopicSample, 'openTags' | 'take'>;
   /**
    * Take Bluesky starter pack records (app.bsky.graph.starterpack) from every repo, so public packs can be matched
    * to people's interests (discovery/PackIndex). They are few, and only the record is read. Default true.
@@ -402,6 +405,7 @@ export class DefaultAtIngressRelevancePolicy implements AtIngressRelevancePolicy
   private readonly standardSite: boolean;
   private readonly standardSiteBudget: AtIngressStandardSiteBudget;
   private readonly followedTags: { readonly tags: ReadonlySet<string> } | null;
+  private readonly topicSample: Pick<TopicSample, 'openTags' | 'take'> | null;
   private readonly starterPacks: boolean;
   private readonly starterPackBudget: AtIngressStandardSiteBudget;
 
@@ -409,6 +413,7 @@ export class DefaultAtIngressRelevancePolicy implements AtIngressRelevancePolicy
     this.starterPacks = options.starterPacks !== false;
     this.starterPackBudget = options.starterPackBudget ?? new InMemoryAtIngressStandardSiteBudget(STARTER_PACK_FRAMES_PER_REPO_PER_HOUR);
     this.followedTags = options.followedTags ?? null;
+    this.topicSample = options.topicSample ?? null;
     this.allowlist = options.allowlist;
     this.localDirectory = options.localDirectory;
     this.interactions = options.interactions;
@@ -463,6 +468,13 @@ export class DefaultAtIngressRelevancePolicy implements AtIngressRelevancePolicy
           return { relevant: true, scope: 'interaction', reason: FOLLOWED_TAG_REASON };
         }
       }
+      // A new post on an onboarding topic, while the sample has room for its hashtag and author. The places are
+      // counted once the post is verified (filterVerifiedOps).
+      if (this.topicSample && hasPostCreateOp(body['ops'])
+        && blocksMayHaveFollowedTag(blocks instanceof Uint8Array ? blocks : null, this.topicSample.openTags(did))) {
+        if (!input.peek) atIngressTopicSamplePosts.inc({ outcome: 'candidate' });
+        return { relevant: true, scope: 'interaction', reason: TOPIC_SAMPLE_REASON };
+      }
       if (hasDeleteOp(body['ops']) && await this.interactions.hasInteracted(did)) {
         return { relevant: true, scope: 'interaction', reason: 'delete_from_interacting_repo' };
       }
@@ -513,6 +525,12 @@ export class DefaultAtIngressRelevancePolicy implements AtIngressRelevancePolicy
         && recordHasFollowedTag(op.record, this.followedTags?.tags ?? new Set())) {
         atIngressFollowedTagPosts.inc({ stage: 'kept' });
         kept.push(op);
+        continue;
+      }
+      if (decision.reason === TOPIC_SAMPLE_REASON && this.topicSample && op.action === 'create' && op.collection === POST_COLLECTION) {
+        const outcome = await this.topicSample.take(did, op.rkey, op.record);
+        atIngressTopicSamplePosts.inc({ outcome });
+        if (outcome === 'ok') kept.push(op);
         continue;
       }
       const refs = collectDidReferences(op.record, this.maxCandidates);
@@ -616,8 +634,9 @@ function hasStandardSiteOp(ops: unknown): boolean {
 
 const POST_COLLECTION = 'app.bsky.feed.post';
 const FOLLOWED_TAG_REASON = 'followed_tag_post';
+export const TOPIC_SAMPLE_REASON = 'topic_sample_post';
 
-function hasPostCreateOp(ops: unknown): boolean {
+export function hasPostCreateOp(ops: unknown): boolean {
   if (!Array.isArray(ops)) return false;
   return ops.some((op) => {
     if (!op || typeof op !== 'object') return false;
@@ -863,6 +882,8 @@ export interface BuildAtIngressRelevanceOptions {
   standardSite?: boolean;
   /** See DefaultAtIngressRelevancePolicyOptions.followedTags. */
   followedTags?: { readonly tags: ReadonlySet<string> } | null;
+  /** See DefaultAtIngressRelevancePolicyOptions.topicSample. */
+  topicSample?: Pick<TopicSample, 'openTags' | 'take'> | null;
   /** See DefaultAtIngressRelevancePolicyOptions.starterPacks. */
   starterPacks?: boolean;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
@@ -889,6 +910,7 @@ export function buildAtIngressRelevance(options: BuildAtIngressRelevanceOptions)
     ...(options.standardSite === false ? { standardSite: false } : {}),
     standardSiteBudget: new RedisAtIngressStandardSiteBudget(options.redis),
     ...(options.followedTags ? { followedTags: options.followedTags } : {}),
+    ...(options.topicSample ? { topicSample: options.topicSample } : {}),
     ...(options.starterPacks === false ? { starterPacks: false } : {}),
     starterPackBudget: new RedisAtIngressStandardSiteBudget(
       options.redis, STARTER_PACK_FRAMES_PER_REPO_PER_HOUR, Date.now, STARTER_PACK_BUDGET_KEY_PREFIX,

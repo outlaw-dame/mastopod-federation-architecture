@@ -14,6 +14,9 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { Kafka, logLevel } from "kafkajs";
+import { Redis } from "ioredis";
+import { RelayPostCounts } from "../../src/discovery/RelayPostCounts.js";
+import { POSTS_PER_HOUR } from "../../src/discovery/TopicSample.js";
 import { ensureRedpandaCompressionCodec } from "../../src/streams/kafka-compression.js";
 
 const phase = process.env["TIER23_AT_PHASE"] ?? "all";
@@ -118,6 +121,21 @@ async function relayFrames(): Promise<number> {
   return text.split("\n").filter((line) => line.startsWith("fedify_at_firehose_frames_total{"))
     .reduce((sum, line) => sum + Number(line.split(/\s+/).at(-1)), 0);
 }
+/** Posts looked at for the capped topic sample, by outcome ("ok": taken). */
+async function topicSampleOutcomes(): Promise<Record<string, number>> {
+  const text = await fetch(`${sidecarUrl}/metrics`).then((r) => r.text()).catch(() => "");
+  return Object.fromEntries([...text.matchAll(/^fedify_at_ingress_topic_sample_posts_total\{outcome="(\w+)"\} (\d+)/gm)]
+    .map((match) => [match[1]!, Number(match[2])]));
+}
+/** The posts most people liked or reposted, as counted from the relay stream. */
+async function popularPosts(): Promise<Array<{ uri: string; people: number }>> {
+  const redis = new Redis(process.env["REDIS_URL"] ?? "redis://127.0.0.1:16379");
+  try {
+    return await new RelayPostCounts(redis as any).top(200, Date.now() - 36 * 60 * 60 * 1000);
+  } finally {
+    redis.disconnect();
+  }
+}
 async function atDocs(): Promise<{ count: number; authors: string[] }> {
   await fetch(`${opensearchUrl}/${index}/_refresh`, { method: "POST" }).catch(() => undefined);
   const res = await fetch(`${opensearchUrl}/${index}/_search`, {
@@ -151,6 +169,7 @@ const seconds = (Date.now() - begin) / 1000;
 const delta = (topic: string) => (after.offsets[topic] ?? 0) - (before.offsets[topic] ?? 0);
 const relevantTotal = Object.entries(after.relevance).filter(([k]) => k.includes('relevant="true"')).reduce((s, [, v]) => s + v, 0);
 const irrelevantTotal = Object.entries(after.relevance).filter(([k]) => k.includes('relevant="false"')).reduce((s, [, v]) => s + v, 0);
+const popular = phase === "all" ? [] : await popularPosts();
 const summary = {
   phase,
   windowSeconds: Math.round(seconds),
@@ -162,6 +181,10 @@ const summary = {
   relevanceDecisionsSinceStart: after.relevance,
   relevantSinceStart: relevantTotal,
   skippedSinceStart: irrelevantTotal,
+  topicSampleSinceStart: await topicSampleOutcomes(),
+  // Counted before the queue, so only where frames are filtered there (phase 2).
+  popularPosts: popular.length,
+  popularPostsTop: popular.slice(0, 5),
   atDocsIndexedNow: after.docs.count,
   atDocsIndexedInWindow: after.docs.count - before.docs.count,
   sidecarCpuSecondsInWindow: +(after.proc.cpuSeconds - before.proc.cpuSeconds).toFixed(1),
@@ -198,10 +221,15 @@ if (phase === "all") {
 } else {
   assertions["unrelated repos skipped before verification"] = irrelevantTotal > 0;
   // standard.site long-form documents and public starter packs (for pack
-  // suggestions) are admitted from every repo on purpose, on per-repo budgets.
-  assertions["only pinned/followed, local-interaction, standard.site, followed-tag or starter pack records admitted"] = Object.keys(after.relevance)
+  // suggestions) are admitted from every repo on purpose, on per-repo budgets,
+  // and posts on the onboarding topics up to the sample's caps.
+  assertions["only pinned/followed, local-interaction, standard.site, followed-tag, topic sample or starter pack records admitted"] = Object.keys(after.relevance)
     .filter((k) => k.includes('relevant="true"'))
-    .every((k) => /followed_or_local_external|references_local_account|interacting_repo_state|delete_from_interacting_repo|profile_from_interacting_repo|standard_site_document|starter_pack_record|followed_tag_post/.test(k));
+    .every((k) => /followed_or_local_external|references_local_account|interacting_repo_state|delete_from_interacting_repo|profile_from_interacting_repo|standard_site_document|starter_pack_record|followed_tag_post|topic_sample_post/.test(k));
+  // The hourly cap is handed out in ten-minute parts; a run of a few minutes touches at most two.
+  const sampled = summary.topicSampleSinceStart["ok"] ?? 0;
+  assertions["topic sample takes posts and stays within its cap"] = sampled > 0 && sampled <= 2 * Math.ceil(POSTS_PER_HOUR / 6);
+  assertions["popular posts counted from likes and reposts"] = popular.length > 0;
   assertions["most frames skipped (>90%)"] = irrelevantTotal > 9 * relevantTotal;
   assertions["unneeded frames never reach the broker (under 10% queued)"] = summary.framesQueued < summary.framesIn * 0.1;
 }

@@ -144,7 +144,7 @@ export interface VerifiedOriginPost {
   counts: OriginEngagementCounts | null;
 }
 
-export type BackfillRoute = "seed" | "ancestor" | "root" | "context" | "history" | "replies";
+export type BackfillRoute = "seed" | "ancestor" | "root" | "context" | "history" | "replies" | "popular";
 
 export interface ConversationBackfillSink {
   /**
@@ -341,6 +341,18 @@ interface Pass {
   routes: Array<"context" | "history" | "replies">;
 }
 
+const newPass = (): Pass => ({
+  requests: 0,
+  items: 0,
+  seen: new Set(),
+  pausedHosts: new Set(),
+  fetched: new Set(),
+  truncated: false,
+  published: 0,
+  screened: 0,
+  routes: [],
+});
+
 type FetchedPost =
   | { kind: "post"; post: VerifiedOriginPost }
   | { kind: "known"; known: KnownPost | null }
@@ -382,6 +394,21 @@ export class ConversationBackfillService {
     }
   }
 
+  /**
+   * One post by itself, without its thread. Never throws; false when it could not be read, was
+   * refused, or was read by any pass within the object cooldown.
+   */
+  async readPost(postId: string, sink: ConversationBackfillSink): Promise<boolean> {
+    if (this.deps.isLocalUrl(postId)) return false;
+    const pass = newPass();
+    try {
+      await this.fetchPost(postId, "popular", pass, sink, null);
+    } catch {
+      return false;
+    }
+    return pass.published > 0;
+  }
+
   /** Passes started in the last minute, per sending server (in-process). */
   private readonly sourcePasses = new Map<string, number[]>();
 
@@ -403,17 +430,7 @@ export class ConversationBackfillService {
   }
 
   private async runPass(input: ConversationBackfillTrigger, sink: ConversationBackfillSink): Promise<ConversationBackfillResult | null> {
-    const pass: Pass = {
-      requests: 0,
-      items: 0,
-      seen: new Set(),
-      pausedHosts: new Set(),
-      fetched: new Set(),
-      truncated: false,
-      published: 0,
-      screened: 0,
-      routes: [],
-    };
+    const pass = newPass();
 
     // The post that arrived (or the address we were given).
     let seed: KnownPost & { id: string };

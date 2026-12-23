@@ -6,14 +6,27 @@
  * Settings (all optional; discovery is on by default):
  *   DISCOVERY_APPVIEW_URL     AppView for ATProto profiles (default: AT_THREAD_BACKFILL_APPVIEW_URL, then https://public.api.bsky.app)
  *   DISCOVERY_FEDIDB_POPULAR  false leaves FediDB's popular accounts out
+ *   DISCOVERY_BLUESKY_SUGGESTIONS  false leaves the accounts Bluesky suggests out
+ *   DISCOVERY_BLUESKY_TRENDS  false leaves Bluesky's own trends out of trending
+ *   DISCOVERY_FEDIVERSE_TRENDS_SERVERS  Mastodon servers whose public trends are read, comma separated (default none); see FediverseTrends
+ *   DISCOVERY_ACTOR_SEARCH_URLS  searchActors addresses to ask, comma separated ("off": none); see PeopleSearch
+ *   DISCOVERY_TRENDING_MIN_PEOPLE  different people a hashtag needs in a day to trend (default 3)
+ *   DISCOVERY_TRENDING_BLOCKED_TAGS  hashtags never shown as trends, comma separated
  *   DISCOVERY_BUDGET_MS       time allowed for checking accounts per request (default 6000)
  */
 import type { PackIndex } from "./PackIndex.js";
 import { PackSuggestions } from "./PackSuggestions.js";
 import { AccountConsentChecker, type ApReader, type AppViewGet, type DiscoveryCache } from "./AccountConsent.js";
 import { AccountProfiles, type ProfileScreen } from "./AccountProfiles.js";
+import { NetworkSuggestions } from "./NetworkSuggestions.js";
+import { atActorSources, PeopleSearch } from "./PeopleSearch.js";
 import { PopularAccounts } from "./PopularAccounts.js";
+import { FediverseTrends, trendServers } from "./FediverseTrends.js";
+import { type PopularPost, PopularPosts } from "./PopularPosts.js";
+import type { RelayPostCounts } from "./RelayPostCounts.js";
+import type { RelayTagCounts } from "./RelayTagCounts.js";
 import { type ContentSearch, SuggestionService } from "./SuggestionService.js";
+import { Trending } from "./Trending.js";
 
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const TIMEOUT_MS = 5000;
@@ -56,6 +69,12 @@ export function createDiscovery(options: {
   profileScreen?: ProfileScreen;
   /** Valkey for the pack index (PackIndex); without it there are no pack suggestions. */
   packIndex?: PackIndex | null;
+  /** Hashtags counted across everything the ATProto relays send, for trending. */
+  relayTags?: Pick<RelayTagCounts, "top"> | null;
+  /** The posts most people liked or reposted across the ATProto relays, for popular posts. */
+  relayPosts?: Pick<RelayPostCounts, "top"> | null;
+  /** Has a popular post read from its author's server and passed on to search and the app. */
+  bringPost?: (post: Pick<PopularPost, "protocol" | "uri">) => Promise<unknown>;
   logger?: Logger;
   env?: NodeJS.ProcessEnv;
 }): SuggestionService {
@@ -89,7 +108,55 @@ export function createDiscovery(options: {
       logger: options.logger,
     })
     : null;
+  const servers = trendServers(env);
+  const fediverse = servers.length
+    ? new FediverseTrends({
+      servers,
+      getJson: (url) => getJson(url, options.userAgent),
+      ...(options.profileScreen ? { isDomainBlocked: (host) => options.profileScreen!.isDomainBlocked(host) } : {}),
+      logger: options.logger,
+    })
+    : null;
+  const minPeople = Number.parseInt(env["DISCOVERY_TRENDING_MIN_PEOPLE"] ?? "", 10);
   return new SuggestionService({
+    network: env["DISCOVERY_BLUESKY_SUGGESTIONS"] === "false"
+      ? null
+      : new NetworkSuggestions({ cache: options.cache, appView, logger: options.logger }),
+    people: new PeopleSearch({
+      sources: atActorSources(env, options.userAgent),
+      content: options.content,
+      consent,
+      profiles,
+      ap: options.ap,
+      appView,
+      popular,
+      ...(options.profileScreen ? { screen: options.profileScreen } : {}),
+      cache: options.cache,
+      budgetMs,
+      logger: options.logger,
+    }),
+    trending: new Trending({
+      content: options.content,
+      cache: options.cache,
+      relayTags: options.relayTags,
+      fediverse,
+      blueskyTrends: env["DISCOVERY_BLUESKY_TRENDS"] === "false" ? null : appView,
+      ...(Number.isFinite(minPeople) && minPeople >= 1 ? { minPeople } : {}),
+      blockedTags: (env["DISCOVERY_TRENDING_BLOCKED_TAGS"] ?? "").split(",").map((tag) => tag.trim()).filter(Boolean),
+      logger: options.logger,
+    }),
+    popularPosts: new PopularPosts({
+      content: options.content,
+      cache: options.cache,
+      consent,
+      appView,
+      relayPosts: options.relayPosts,
+      fediverse,
+      ...(options.profileScreen ? { screen: options.profileScreen } : {}),
+      ...(options.bringPost ? { bring: options.bringPost } : {}),
+      budgetMs,
+      logger: options.logger,
+    }),
     content: options.content,
     consent,
     profiles,

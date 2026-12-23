@@ -299,9 +299,9 @@ export class ProtocolBridgeRuntime {
     // search and thread views only; bridging them would deliver strangers'
     // posts to followers who never asked for them. Posts taken in only for a
     // followed hashtag reach people through the tag, not through bridging. Starter pack records from such repos are
-    // for the pack index only.
+    // for the pack index only, and the topic sample is for search and suggestions only.
     const admission = event && typeof event === "object" ? (event as Record<string, unknown>)["admission"] : undefined;
-    if (admission === "standard_site" || admission === "thread_backfill" || admission === "followed_tag" || admission === "starter_pack") {
+    if (admission === "standard_site" || admission === "thread_backfill" || admission === "followed_tag" || admission === "starter_pack" || admission === "topic_sample") {
       return;
     }
 

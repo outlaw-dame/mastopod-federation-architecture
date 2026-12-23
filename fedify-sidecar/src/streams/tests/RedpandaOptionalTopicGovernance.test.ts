@@ -54,7 +54,7 @@ describe("raw relay topic size cap", () => {
     buildTopicDefinitions("staging", options).find(topic => topic.topic === "at.firehose.raw.v1")!;
   afterEach(() => vi.unstubAllEnvs());
 
-  it("caps only the raw topic, and keeps its time limit", () => {
+  it("caps the raw topic and the events made from it, and keeps the time limits", () => {
     vi.stubEnv("AT_EXTERNAL_FIREHOSE_RAW_RETENTION_BYTES", "536870912");
     expect(buildConfigEntries(rawTopic(), "staging")).toEqual(expect.arrayContaining([
       { name: "retention.bytes", value: "536870912" },
@@ -62,7 +62,11 @@ describe("raw relay topic size cap", () => {
     ]));
     const capped = buildTopicDefinitions("staging", { enableVerifiedExternalFirehose: true })
       .filter(topic => topic.retentionBytes !== undefined);
-    expect(capped.map(topic => topic.topic)).toEqual(["at.firehose.raw.v1"]);
+    expect(capped.map(({ topic, retentionBytes, retentionMs }) => ({ topic, retentionBytes, retentionMs }))).toEqual([
+      { topic: "at.ingress.v1", retentionBytes: 536870912, retentionMs: 7 * 24 * 60 * 60 * 1000 },
+      { topic: "at.firehose.raw.v1", retentionBytes: 536870912, retentionMs: 3 * 24 * 60 * 60 * 1000 },
+      { topic: "at.verify-failed.v1", retentionBytes: 536870912, retentionMs: 30 * 24 * 60 * 60 * 1000 },
+    ]);
   });
   it.each([undefined, "", " "])("sets no size cap when unset (%j)", (value) => {
     vi.stubEnv("AT_EXTERNAL_FIREHOSE_RAW_RETENTION_BYTES", value);

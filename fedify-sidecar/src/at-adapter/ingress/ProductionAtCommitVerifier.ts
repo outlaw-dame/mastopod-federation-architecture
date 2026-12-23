@@ -28,6 +28,7 @@ import {
 } from "../../atproto/repo/AtprotoRepoRegistry.js";
 import type { RepositoryState } from "../../atproto/repo/AtprotoRepoState.js";
 import { sanitizeJsonObject } from "../../utils/safe-json.js";
+import { AT_RECORD_JSON_LIMITS } from "./AtExternalFirehosePayloadLimits.js";
 import type { AtVerifyFailedEvent } from "./AtIngressEvents.js";
 import type { AtCommitVerifier, AtCommitVerifyOptions, AtIdentityResolver } from "./AtIngressVerifier.js";
 
@@ -867,10 +868,7 @@ function parseRecordBlock(bytes: Uint8Array, maxRecordBytes: number): Record<str
   const decoded = dagCbor.decode(bytes);
   const jsonSafe = sanitizeJsonObject(ipldToJson(decoded), {
     maxBytes: maxRecordBytes,
-    maxDepth: 24,
-    maxNodes: 20_000,
-    maxArrayLength: 4_000,
-    maxObjectKeys: 4_000,
+    ...AT_RECORD_JSON_LIMITS,
   });
 
   return jsonSafe;

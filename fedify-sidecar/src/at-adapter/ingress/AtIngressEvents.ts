@@ -99,10 +99,11 @@ export interface AtIngressEvent {
    * record from a repo nobody here follows ('standard_site'), or a post read
    * from its author's PDS to complete a conversation ('thread_backfill'), or
    * a post from a repo nobody here follows that carries a followed hashtag
-   * ('followed_tag'), or a starter pack record from such a repo ('starter_pack'), kept for the pack index. Search
+   * ('followed_tag'), or a starter pack record from such a repo ('starter_pack'), kept for the pack index, or a post
+   * of the capped topic sample ('topic_sample'). Search
    * indexes it; the protocol bridge leaves it alone.
    */
-  admission?: 'standard_site' | 'thread_backfill' | 'followed_tag' | 'starter_pack';
+  admission?: 'standard_site' | 'thread_backfill' | 'followed_tag' | 'starter_pack' | 'topic_sample';
   /**
    * Set on records found by a repo rebuild: written while we weren't
    * listening, published late but verified like any commit.
