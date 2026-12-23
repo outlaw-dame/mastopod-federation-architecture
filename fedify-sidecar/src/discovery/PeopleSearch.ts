@@ -28,6 +28,7 @@ import {
   type AppViewGet,
   type DiscoveryCache,
 } from "./AccountConsent.js";
+import { onePerPerson } from "./CrossNetwork.js";
 import { screenRefuses, type AccountProfile, type AccountProfiles, type ProfileScreen } from "./AccountProfiles.js";
 import { actorFromWebfinger, type PopularAccounts } from "./PopularAccounts.js";
 import type { ContentSearch } from "./SuggestionService.js";
@@ -225,7 +226,7 @@ export class PeopleSearch {
     const query = normalizePeopleQuery(rawQuery);
     if (!query) return { accounts: [], partial: false };
     const size = Math.max(1, Math.min(MAX_PEOPLE_LIMIT, Math.floor(limit) || 20));
-    const key = `discovery:people:v1:${createHash("sha256").update(`${size}\n${query.toLowerCase()}`).digest("hex")}`;
+    const key = `discovery:people:v2:${createHash("sha256").update(`${size}\n${query.toLowerCase()}`).digest("hex")}`;
     const kept = await this.deps.cache.get(key).catch(() => null);
     if (kept) {
       try {
@@ -297,7 +298,7 @@ export class PeopleSearch {
     }
     const allAnswered = answered === this.deps.sources.length + 1;
     const result: PeopleSearchResult = {
-      accounts: (await this.screened(people)).slice(0, size),
+      accounts: (await this.screened(onePerPerson(people))).slice(0, size),
       partial: !allAnswered || cutShort || unread > 0,
     };
     // Not kept when a source is missing or time ran out, so the next search can do better.

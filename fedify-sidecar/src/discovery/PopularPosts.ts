@@ -1,0 +1,322 @@
+/**
+ * Popular posts from both networks, as one list.
+ *
+ * Where candidates come from:
+ *  - ATProto: the posts most people liked or reposted across every connected
+ *    relay (RelayPostCounts). Their current counts and labels are read from the
+ *    AppView; a post whose labels can't be read is not shown.
+ *  - The fediverse: what large servers trend (FediverseTrends), and the posts in
+ *    our own index whose servers state enough likes and boosts.
+ *
+ * Within a network a post ranks by how many people it reached, halved every
+ * HALF_LIFE_HOURS. The two orders are put together by place, never by count, so
+ * the larger network doesn't fill the list (rankTogether). A bridged copy is
+ * folded into its original, and each author has at most one post.
+ *
+ * Only first posts without a content warning, by authors who pass the consent
+ * check suggestions use. This server's moderation applies each time the list is
+ * read. Each viewer's blocks, mutes and filters are the app's to apply.
+ *
+ * The answer is addresses, not content: `bring` has each post read from its
+ * author's own server, the way a thread's posts are, and the app shows its copy.
+ */
+import { excludeHashtagOnly } from "../search/queries/HashtagOnlyPosts.js";
+import { asArray, DID_PATTERN, record, type AccountConsentChecker, type AppViewGet, type DiscoveryCache } from "./AccountConsent.js";
+import { screenRefuses, type ProfileScreen } from "./AccountProfiles.js";
+import { categoryOf, categoryOfText, type Category } from "./Categories.js";
+import { originalOfBridgedPost, rankTogether } from "./CrossNetwork.js";
+import type { FediverseTrends } from "./FediverseTrends.js";
+import { KeptList } from "./KeptList.js";
+import type { RelayPostCounts } from "./RelayPostCounts.js";
+import type { ContentSearch } from "./SuggestionService.js";
+
+export const MAX_POPULAR = 50;
+const PER_NETWORK = 40;
+const FRESH_MS = 10 * 60 * 1000;
+const KEEP_SECONDS = 60 * 60;
+const HOUR_MS = 60 * 60 * 1000;
+const MAX_AGE_MS = 36 * HOUR_MS;
+const HALF_LIFE_HOURS = 6;
+/** Likes and boosts a post in our index needs; Mastodon trends from five as well. */
+const MIN_ENGAGEMENT = 5;
+const AT_CANDIDATES = 150;
+const AT_READ = 75;
+const POSTS_PER_REQUEST = 25;
+const CONCURRENCY = 6;
+const BRING_CONCURRENCY = 3;
+/** Labels that keep a post, or its author, off a page shown to everyone. */
+const HIDDEN_LABELS = new Set([
+  "!hide", "!warn", "!takedown", "!suspend", "!no-unauthenticated", "spam", "impersonation", "scam",
+  "porn", "sexual", "nudity", "graphic-media", "gore", "nsfw", "corpse", "self-harm", "intolerant", "threat",
+]);
+
+export interface PopularPost {
+  protocol: "ap" | "at";
+  /** The post's own address: its ActivityPub id, or its at:// address. */
+  uri: string;
+  /** The author's actor URI or DID. */
+  author: string;
+  createdAt: string;
+  category: Category | null;
+  /** The networks it is on; both when a bridged copy was seen. */
+  networks: ("ap" | "at")[];
+}
+
+interface Candidate {
+  protocol: "ap" | "at";
+  uri: string;
+  url: string | null;
+  author: string;
+  createdAt: number;
+  engagement: number;
+  tags: string[];
+  text: string;
+  bridged: boolean;
+}
+
+/** How popular a post is now: a doubling of people makes up for HALF_LIFE_HOURS of age. Exported for tests. */
+export function heat(engagement: number, createdAt: number, now: number): number {
+  return Math.log2(engagement + 1) - Math.max(0, now - createdAt) / HOUR_MS / HALF_LIFE_HOURS;
+}
+
+const labelled = (subject: Record<string, unknown> | null | undefined): boolean =>
+  asArray(subject?.["labels"]).map(record).some((label) =>
+    label?.["neg"] !== true && typeof label?.["val"] === "string" && HIDDEN_LABELS.has(label["val"].toLowerCase()));
+
+/** Hashtags of a post record: its tags, and those in its text. */
+function tagsOf(post: Record<string, unknown>): string[] {
+  const inText = asArray(post["facets"]).flatMap((facet) => asArray(record(facet)?.["features"])).map((feature) => record(feature)?.["tag"]);
+  return [...asArray(post["tags"]), ...inText].filter((tag): tag is string => typeof tag === "string").slice(0, 20);
+}
+
+export class PopularPosts {
+  private readonly kept: KeptList<PopularPost[]>;
+
+  constructor(private readonly deps: {
+    content: ContentSearch;
+    contentIndex?: string;
+    cache: DiscoveryCache;
+    consent: Pick<AccountConsentChecker, "checkActor" | "checkDid">;
+    appView: AppViewGet;
+    relayPosts?: Pick<RelayPostCounts, "top"> | null;
+    fediverse?: Pick<FediverseTrends, "posts"> | null;
+    screen?: ProfileScreen;
+    /** Has a post read from its author's server and passed on to search and the app. */
+    bring?: (post: Pick<PopularPost, "protocol" | "uri">) => Promise<unknown>;
+    /** Time allowed for checking authors. */
+    budgetMs?: number;
+    now?: () => number;
+    logger?: { warn(message: string, meta?: Record<string, unknown>): void };
+  }) {
+    this.kept = new KeptList({
+      cache: deps.cache,
+      key: "discovery:popular-posts:v1",
+      freshMs: FRESH_MS,
+      keepSeconds: KEEP_SECONDS,
+      build: () => this.build(),
+      now: () => this.now(),
+      onError: (error) => this.warn("refresh", error),
+    });
+  }
+
+  /** Popular posts now, best first, of one category when asked. */
+  async list(limit: number, category: Category | null = null): Promise<PopularPost[]> {
+    const size = Math.max(1, Math.min(MAX_POPULAR, Math.floor(limit) || 20));
+    const all = (await this.kept.get()).filter((post) => !category || post.category === category);
+    const refused = await Promise.all(all.map((post) => screenRefuses(this.deps.screen, post.author, this.deps.logger)));
+    return all.filter((_, index) => !refused[index]).slice(0, size);
+  }
+
+  private async build(): Promise<{ value: PopularPost[]; complete: boolean }> {
+    const now = this.now();
+    const deadline = now + (this.deps.budgetMs ?? 6000);
+    const [served, indexed, relayed] = await Promise.allSettled([
+      this.deps.fediverse?.posts() ?? Promise.resolve([]),
+      this.fromIndex(now),
+      this.deps.relayPosts?.top(AT_CANDIDATES, now - MAX_AGE_MS) ?? Promise.resolve([]),
+    ]);
+    if (served.status === "rejected") this.warn("fediverse servers", served.reason);
+    if (indexed.status === "rejected") this.warn("index", indexed.reason);
+    if (relayed.status === "rejected") this.warn("relay counts", relayed.reason);
+
+    const fediverse = new Map<string, Candidate>();
+    /** ATProto posts whose fediverse copy was seen, with what it collected there. */
+    const copies = new Map<string, number>();
+    for (const post of [
+      ...(served.status === "fulfilled" ? served.value.map((entry): Candidate => ({ protocol: "ap", author: entry.actorUri, bridged: false, ...entry })) : []),
+      ...(indexed.status === "fulfilled" ? indexed.value : []),
+    ]) {
+      if (now - post.createdAt > MAX_AGE_MS || post.createdAt > now + 5 * 60_000) continue;
+      const original = originalOfBridgedPost(post.uri);
+      if (original) {
+        copies.set(original, Math.max(copies.get(original) ?? 0, post.engagement));
+        continue;
+      }
+      // Servers count the same people: the largest count stands.
+      const known = fediverse.get(post.uri);
+      if (!known) fediverse.set(post.uri, post);
+      else known.engagement = Math.max(known.engagement, post.engagement);
+    }
+
+    const wanted = [...new Set([...copies.keys(), ...(relayed.status === "fulfilled" ? relayed.value.map((post) => post.uri) : [])])];
+    const { posts: atproto, complete: atRead } = await this.readAt(wanted.slice(0, AT_READ), copies, now);
+    const byUrl = new Map([...fediverse.values()].flatMap((post) => [[post.uri, post] as const, ...(post.url ? [[post.url, post] as const] : [])]));
+    const native = atproto.filter(({ post, originalUrl }) => {
+      const original = originalUrl ? byUrl.get(originalUrl) : undefined;
+      if (!original) return true;
+      original.engagement += post.engagement;
+      original.bridged = true;
+      return false;
+    }).map(({ post }) => post);
+
+    const ranked = [[...fediverse.values()], native].map((posts) => onePerAuthor(
+      posts.map((post) => ({ post, heat: heat(post.engagement, post.createdAt, now) })).sort((a, b) => b.heat - a.heat).map(({ post }) => post)));
+    const checked = await Promise.all(ranked.map((posts) => this.consenting(posts, deadline)));
+    const accepted = checked.map((answer) => answer.posts);
+    const byUri = new Map(accepted.flat().map((post) => [post.uri, post]));
+    const value = rankTogether(...accepted.map((posts) => posts.map((post) => post.uri))).map((uri): PopularPost => {
+      const post = byUri.get(uri)!;
+      return {
+        protocol: post.protocol,
+        uri,
+        author: post.author,
+        createdAt: new Date(post.createdAt).toISOString(),
+        category: categoryOf(post.tags) ?? categoryOfText(post.text),
+        networks: post.bridged ? ["ap", "at"] : [post.protocol],
+      };
+    });
+    void this.bringAll(value);
+    return {
+      value,
+      complete: served.status === "fulfilled" && indexed.status === "fulfilled" && relayed.status === "fulfilled"
+        && atRead && checked.every((answer) => answer.complete),
+    };
+  }
+
+  /** Fediverse posts in our own index with enough likes and boosts, as their servers last stated them. */
+  private async fromIndex(now: number): Promise<Candidate[]> {
+    const response = await this.deps.content.search({
+      index: this.deps.contentIndex ?? "public-content-v1",
+      body: {
+        size: 100,
+        timeout: "3s",
+        _source: ["ap.objectUri", "at.uri", "author.apUri", "createdAt", "engagement", "tags", "text", "sourceSafety", "bridge.standIn"],
+        query: {
+          bool: {
+            filter: [
+              { term: { protocolPresence: "ap" } },
+              { term: { isDeleted: false } },
+              { range: { createdAt: { gte: new Date(now - MAX_AGE_MS).toISOString() } } },
+              { range: { "engagement.likeCount": { gte: MIN_ENGAGEMENT } } },
+            ],
+            must_not: [...excludeHashtagOnly, { exists: { field: "replyToStableId" } }],
+          },
+        },
+        sort: [{ "engagement.likeCount": "desc" }],
+      },
+    });
+    if (response.body?.timed_out === true) throw new Error("popular posts query timed out");
+    return asArray(response.body?.hits?.hits).flatMap((hit): Candidate[] => {
+      const doc = record(record(hit)?.["_source"]) as any;
+      const uri = doc?.ap?.objectUri;
+      const author = doc?.author?.apUri;
+      const createdAt = Date.parse(doc?.createdAt);
+      if (typeof uri !== "string" || typeof author !== "string" || !Number.isFinite(createdAt)) return [];
+      // An ATProto original with a fediverse copy is ranked on its own network.
+      if (doc.at?.uri || doc.bridge?.standIn || doc.sourceSafety?.sensitive || doc.sourceSafety?.contentWarning) return [];
+      return [{
+        protocol: "ap", uri, url: null, author, createdAt,
+        engagement: (Number(doc.engagement?.likeCount) || 0) + (Number(doc.engagement?.repostCount) || 0),
+        tags: asArray(doc.tags).filter((tag): tag is string => typeof tag === "string"),
+        text: typeof doc.text === "string" ? doc.text.slice(0, 5000) : "",
+        bridged: false,
+      }];
+    });
+  }
+
+  /** ATProto posts as they stand now, without replies and those a label keeps back. */
+  private async readAt(uris: string[], copies: Map<string, number>, now: number) {
+    const pages = Array.from({ length: Math.ceil(uris.length / POSTS_PER_REQUEST) }, (_, i) =>
+      uris.slice(i * POSTS_PER_REQUEST, (i + 1) * POSTS_PER_REQUEST));
+    let complete = true;
+    const answers = await Promise.all(pages.map((page) =>
+      this.deps.appView("app.bsky.feed.getPosts", { uris: page }).catch((error) => {
+        complete = false;
+        this.warn("AppView posts", error);
+        return null;
+      })));
+    const asked = new Set(uris);
+    const posts = answers.flatMap((body) => asArray(record(body)?.["posts"])).flatMap((raw) => {
+      const view = record(raw);
+      const author = record(view?.["author"]);
+      const post = record(view?.["record"]);
+      const uri = view?.["uri"];
+      const did = author?.["did"];
+      if (!view || !post || typeof uri !== "string" || !asked.has(uri) || typeof did !== "string" || !DID_PATTERN.test(did)) return [];
+      if (!uri.startsWith(`at://${did}/`) || post["reply"] || labelled(view) || labelled(author)) return [];
+      if (labelled({ labels: record(post["labels"])?.["values"] })) return [];
+      const createdAt = Date.parse(String(post["createdAt"]));
+      if (!Number.isFinite(createdAt) || now - createdAt > MAX_AGE_MS || createdAt > now + 5 * 60_000) return [];
+      const handle = typeof author!["handle"] === "string" ? author!["handle"] : "";
+      const originalUrl = handle.endsWith(".ap.brid.gy") && typeof post["bridgyOriginalUrl"] === "string" ? post["bridgyOriginalUrl"] : null;
+      return [{
+        originalUrl,
+        post: {
+          protocol: "at" as const, uri, url: null, author: did, createdAt,
+          engagement: (Number(view["likeCount"]) || 0) + (Number(view["repostCount"]) || 0) + (copies.get(uri) ?? 0),
+          tags: tagsOf(post),
+          text: typeof post["text"] === "string" ? post["text"] : "",
+          bridged: copies.has(uri) || originalUrl !== null,
+        },
+      }];
+    });
+    return { posts, complete };
+  }
+
+  /** The first posts whose authors agreed to be found, in order. */
+  private async consenting(posts: Candidate[], deadline: number): Promise<{ posts: Candidate[]; complete: boolean }> {
+    const passed: boolean[] = [];
+    let next = 0;
+    let accepted = 0;
+    let complete = true;
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, posts.length) }, async () => {
+      while (next < posts.length && accepted < PER_NETWORK) {
+        const index = next++;
+        if (this.now() >= deadline) { complete = false; return; }
+        const { protocol, author } = posts[index]!;
+        const answer = await (protocol === "at" ? this.deps.consent.checkDid(author) : this.deps.consent.checkActor(author)).catch(() => null);
+        if (!answer?.ok) continue;
+        passed[index] = true;
+        accepted += 1;
+      }
+    }));
+    return { posts: posts.filter((_, index) => passed[index]).slice(0, PER_NETWORK), complete };
+  }
+
+  private async bringAll(posts: PopularPost[]): Promise<void> {
+    const bring = this.deps.bring;
+    if (!bring) return;
+    let next = 0;
+    await Promise.all(Array.from({ length: BRING_CONCURRENCY }, async () => {
+      while (next < posts.length) {
+        const { protocol, uri } = posts[next++]!;
+        await bring({ protocol, uri }).catch((error) => this.warn("post read", error));
+      }
+    }));
+  }
+
+  private now(): number {
+    return (this.deps.now ?? Date.now)();
+  }
+
+  private warn(source: string, error: unknown): void {
+    this.deps.logger?.warn("discovery: popular posts, a part did not answer", {
+      source, error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+function onePerAuthor(posts: Candidate[]): Candidate[] {
+  const seen = new Set<string>();
+  return posts.filter((post) => !seen.has(post.author) && Boolean(seen.add(post.author)));
+}

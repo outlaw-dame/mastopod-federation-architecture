@@ -1,0 +1,162 @@
+/**
+ * What large fediverse servers say is trending, through Mastodon's public
+ * trends API (GET /api/v1/trends/tags and /api/v1/trends/statuses).
+ *
+ * ATProto's relays carry the whole network; ActivityPub has no such place, so
+ * what reaches this server alone would make the fediverse look smaller than it
+ * is. A large server sees far more of it and says how many people used a
+ * hashtag each day of the last week. The same people are seen by several
+ * servers, so their counts are never added up: the largest one stands.
+ *
+ * Mastodon only trends posts by accounts that agreed to be discovered, and most
+ * servers review trends first. Several servers run by different people are asked,
+ * so none of them decides alone. DISCOVERY_FEDIVERSE_TRENDS_SERVERS replaces the
+ * list (hosts, comma separated; "off": none). Servers are asked only for the
+ * public list, at most once per refresh; nothing about anyone here is sent.
+ */
+import { normalizeHashtag } from "../utils/hashtags.js";
+import { asArray, httpsUrl, record } from "./AccountConsent.js";
+import type { JsonGet } from "./PopularAccounts.js";
+
+export const DEFAULT_TREND_SERVERS: readonly string[] = ["mastodon.social", "mstdn.social", "mastodon.world", "mas.to"];
+const MAX_SERVERS = 8;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const HOST = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$/u;
+
+export interface FediverseTag {
+  tag: string;
+  /** Different people in the last day, on the server that saw most. */
+  people: number;
+  /** On a usual day of the week before; null when the server gives no history to compare with. */
+  usual: number | null;
+}
+
+export interface FediversePost {
+  /** The post's ActivityPub id. */
+  uri: string;
+  /** Its web address. */
+  url: string | null;
+  actorUri: string;
+  createdAt: number;
+  /** Likes and boosts, on the server that saw most. */
+  engagement: number;
+  tags: string[];
+  text: string;
+}
+
+/** The servers to ask, as the environment sets them. */
+export function trendServers(env: NodeJS.ProcessEnv): string[] {
+  const raw = (env["DISCOVERY_FEDIVERSE_TRENDS_SERVERS"] ?? "").trim().toLowerCase();
+  if (/^(off|false|0|no|none)$/u.test(raw)) return [];
+  const hosts = raw ? raw.split(",").map((host) => host.trim()).filter(Boolean) : [...DEFAULT_TREND_SERVERS];
+  for (const host of hosts) if (!HOST.test(host)) throw new Error("DISCOVERY_FEDIVERSE_TRENDS_SERVERS must be host names, comma separated");
+  return [...new Set(hosts)].slice(0, MAX_SERVERS);
+}
+
+const count = (value: unknown): number => {
+  const number = typeof value === "string" || typeof value === "number" ? Number(value) : NaN;
+  return Number.isFinite(number) && number > 0 ? Math.floor(number) : 0;
+};
+
+/** One server's trending hashtags. Exported for tests. */
+export function parseTrendTags(body: unknown, now: number): FediverseTag[] {
+  // The API gives whole UTC days, today's under way: the last 24 hours are today and the rest of yesterday.
+  const today = Math.floor(now / DAY_MS);
+  const restOfYesterday = 1 - (now % DAY_MS) / DAY_MS;
+  const out: FediverseTag[] = [];
+  for (const raw of asArray(body)) {
+    const entry = record(raw);
+    const tag = typeof entry?.["name"] === "string" ? normalizeHashtag(entry["name"], { allowMissingHash: true }) : null;
+    if (!tag) continue;
+    const days = new Map<number, number>();
+    for (const item of asArray(entry!["history"])) {
+      const day = record(item);
+      const at = Number(day?.["day"]);
+      if (Number.isFinite(at)) days.set(today - Math.floor((at * 1000) / DAY_MS), count(day!["accounts"]));
+    }
+    const people = Math.round((days.get(0) ?? 0) + (days.get(1) ?? 0) * restOfYesterday);
+    if (!people) continue;
+    const before = [...days].filter(([ago]) => ago >= 2 && ago <= 7).map(([, accounts]) => accounts);
+    out.push({ tag, people, usual: before.length ? before.reduce((sum, n) => sum + n, 0) / before.length : null });
+  }
+  return out;
+}
+
+/** One server's trending posts: public first posts without a content warning. Exported for tests. */
+export function parseTrendPosts(body: unknown): FediversePost[] {
+  const out: FediversePost[] = [];
+  for (const raw of asArray(body)) {
+    const status = record(raw);
+    const account = record(status?.["account"]);
+    if (!status || !account) continue;
+    if (status["visibility"] !== "public" || status["sensitive"] !== false || status["in_reply_to_id"] || status["reblog"]) continue;
+    if (typeof status["spoiler_text"] === "string" && status["spoiler_text"].trim()) continue;
+    if (account["discoverable"] === false || account["limited"] === true || account["suspended"] === true) continue;
+    const uri = httpsUrl(status["uri"]);
+    const actorUri = httpsUrl(account["uri"]);
+    const createdAt = Date.parse(String(status["created_at"]));
+    if (!uri || !actorUri || !Number.isFinite(createdAt)) continue;
+    out.push({
+      uri,
+      url: httpsUrl(status["url"]),
+      actorUri,
+      createdAt,
+      engagement: count(status["favourites_count"]) + count(status["reblogs_count"]),
+      tags: asArray(status["tags"]).flatMap((tag) => {
+        const name = record(tag)?.["name"];
+        const normal = typeof name === "string" ? normalizeHashtag(name, { allowMissingHash: true }) : null;
+        return normal ? [normal] : [];
+      }),
+      text: typeof status["content"] === "string" ? status["content"].replace(/<[^>]*>/gu, " ").slice(0, 5000) : "",
+    });
+  }
+  return out;
+}
+
+export class FediverseTrends {
+  constructor(private readonly deps: {
+    servers: string[];
+    getJson: JsonGet;
+    /** This server's domain blocks: a blocked server is not asked. */
+    isDomainBlocked?: (host: string) => Promise<boolean>;
+    now?: () => number;
+    logger?: { warn(message: string, meta?: Record<string, unknown>): void };
+  }) {}
+
+  /** Trending hashtags, one entry each. */
+  async tags(): Promise<FediverseTag[]> {
+    const now = (this.deps.now ?? Date.now)();
+    const best = new Map<string, FediverseTag>();
+    for (const entry of await this.ask("tags?limit=20", (body) => parseTrendTags(body, now))) {
+      const known = best.get(entry.tag);
+      // People and usual level from the same server, so they compare.
+      if (!known || entry.people > known.people) best.set(entry.tag, entry);
+    }
+    return [...best.values()];
+  }
+
+  /** Trending posts, one entry each. */
+  async posts(): Promise<FediversePost[]> {
+    const best = new Map<string, FediversePost>();
+    for (const entry of await this.ask("statuses?limit=40", parseTrendPosts)) {
+      const known = best.get(entry.uri);
+      if (!known || entry.engagement > known.engagement) best.set(entry.uri, entry);
+    }
+    return [...best.values()];
+  }
+
+  private async ask<T>(path: string, parse: (body: unknown) => T[]): Promise<T[]> {
+    const answers = await Promise.all(this.deps.servers.map(async (host) => {
+      try {
+        if (await this.deps.isDomainBlocked?.(host)) return [];
+        return parse(await this.deps.getJson(`https://${host}/api/v1/trends/${path}`));
+      } catch (error) {
+        this.deps.logger?.warn("discovery: a server's trends could not be read", {
+          host, error: error instanceof Error ? error.message : String(error),
+        });
+        return [];
+      }
+    }));
+    return answers.flat();
+  }
+}

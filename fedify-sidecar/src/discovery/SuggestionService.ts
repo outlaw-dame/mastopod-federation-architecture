@@ -27,7 +27,9 @@ import type { PackSuggestions } from "./PackSuggestions.js";
 import type { NetworkSuggestions } from "./NetworkSuggestions.js";
 import { alternate, type PeopleSearch } from "./PeopleSearch.js";
 import type { PopularAccounts } from "./PopularAccounts.js";
+import type { PopularPosts } from "./PopularPosts.js";
 import type { Trending } from "./Trending.js";
+import { onePerPerson } from "./CrossNetwork.js";
 
 export type SuggestionReason = "featured_tag" | "posts_tag" | "popular";
 
@@ -117,6 +119,7 @@ export class SuggestionService {
     /** Search for people by name or handle, and trending hashtags, for an app's explore page. */
     people?: PeopleSearch | null;
     trending?: Trending | null;
+    popularPosts?: PopularPosts | null;
     /** Starter packs and collections matched to the same hashtags, when the pack index is built. */
     packs?: PackSuggestions | null;
     cache: DiscoveryCache;
@@ -149,13 +152,17 @@ export class SuggestionService {
     return this.deps.trending ?? null;
   }
 
+  get popularPosts(): PopularPosts | null {
+    return this.deps.popularPosts ?? null;
+  }
+
   /** Accounts for these hashtags. With popularOnly, no hashtags is not an empty answer but popular accounts alone. */
   async suggest(tags: string[], limit: number, options: { popularOnly?: boolean } = {}): Promise<Suggestion[]> {
     const wanted = normalizeTags(tags);
     const size = Math.max(1, Math.min(MAX_LIMIT, Math.floor(limit) || 20));
     if (!wanted.length && !options.popularOnly) return [];
 
-    const key = `discovery:suggest:v2:${createHash("sha256").update(`${size}\n${[...wanted].sort().join("\n")}`).digest("hex")}`;
+    const key = `discovery:suggest:v3:${createHash("sha256").update(`${size}\n${[...wanted].sort().join("\n")}`).digest("hex")}`;
     const hit = await this.deps.cache.get(key).catch(() => null);
     if (hit) {
       try { return JSON.parse(hit) as Suggestion[]; } catch { /* rebuild */ }
@@ -211,13 +218,8 @@ export class SuggestionService {
     const places = Math.max(0, size - Math.min(POPULAR_SLOTS, popularOut.length));
     const people = withBothNetworks(matched, places);
 
-    const result = [
-      ...people.map((m) => m.suggestion),
-    ];
-    for (const account of popularOut) {
-      if (result.length >= size) break;
-      result.push(account);
-    }
+    // Someone bridged to the other network is one person.
+    const result = onePerPerson([...people.map((m) => m.suggestion), ...popularOut]).slice(0, size);
     // Keep only a complete answer, so a slow first ask doesn't fix a short list for ten minutes.
     if (now() < deadline) await this.deps.cache.set(key, JSON.stringify(result), "EX", RESULT_TTL_SECONDS).catch(() => undefined);
     return result;

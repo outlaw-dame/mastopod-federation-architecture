@@ -72,7 +72,7 @@ export interface OriginFetchMeta {
   fetchedAt: number;
   via: "conversation-backfill" | "origin-reconciliation";
   /** How the post was found. */
-  route?: "seed" | "ancestor" | "root" | "context" | "history" | "replies";
+  route?: "seed" | "ancestor" | "root" | "context" | "history" | "replies" | "popular";
   /** The conversation it belongs to (context URI, else the first post's id). */
   threadKey?: string;
   /** Counts as the post's own server states them (`totalItems`). */

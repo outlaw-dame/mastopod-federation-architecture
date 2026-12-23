@@ -93,6 +93,16 @@ describe("ConversationBackfillService", () => {
   const MID = "https://mid.example/notes/2";
   const CONTEXT = "https://root.example/contexts/1";
 
+  it("reads one popular post by itself, without its thread, and once", async () => {
+    const { service, sink, published, requests } = harness({ [MID]: post(MID, "https://mid.example/u/mid", { inReplyTo: ROOT, context: CONTEXT }) });
+    expect(await service.readPost(MID, sink)).toBe(true);
+    expect(published).toMatchObject([{ id: MID, route: "popular" }]);
+    expect(await service.readPost(MID, sink)).toBe(false);
+    expect(await service.readPost("https://gone.example/1", sink)).toBe(false);
+    expect(await service.readPost("https://local.example/1", sink)).toBe(false);
+    expect(requests).toEqual([MID, "https://gone.example/1"]);
+  });
+
   it("walks the ancestors, then reads the context collection, each post from its own server", async () => {
     const delivered = post("https://leaf.example/notes/3", "https://leaf.example/u/leaf", { inReplyTo: MID });
     const { service, sink, published, requests } = harness({

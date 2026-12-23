@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { DefaultPublicSearchService } from '../src/search/queries/PublicSearchService.js';
 import { DefaultFeedCandidateService } from '../src/search/queries/FeedCandidateService.js';
 import { PeopleSearch } from '../src/discovery/PeopleSearch.js';
+import { PopularPosts } from '../src/discovery/PopularPosts.js';
 import { Trending } from '../src/discovery/Trending.js';
 import { HybridQueryBuilder } from '../src/search/queries/HybridQueryBuilder.js';
 import {
@@ -352,19 +353,23 @@ async function exerciseDiscovery(): Promise<void> {
   const tag = 'os3trendsentinel';
   const at = (hoursAgo: number) => new Date(Date.now() - hoursAgo * 3_600_000).toISOString();
   const posts = [
-    { id: 'os3-trend-ap-1', apUri: 'https://example.test/users/trend-1', hoursAgo: 1 },
+    // Its hashtags give the trend its category; its likes make it popular.
+    { id: 'os3-trend-ap-1', apUri: 'https://example.test/users/trend-1', hoursAgo: 1, tags: [tag, 'astronomy'], likes: 9 },
+    { id: 'os3-trend-ap-2', apUri: 'https://bsky.brid.gy/ap/did:plc:os3trendone', hoursAgo: 1 },
     { id: 'os3-trend-ap-1-again', apUri: 'https://example.test/users/trend-1', hoursAgo: 2 },
     { id: 'os3-trend-at-1', did: 'did:plc:os3trendone', hoursAgo: 3 },
     { id: 'os3-trend-at-2', did: 'did:plc:os3trendtwo', hoursAgo: 4 },
     { id: 'os3-trend-last-week', did: 'did:plc:os3trendtwo', hoursAgo: 72 },
   ];
+  type Fixture = { id: string; hoursAgo: number; apUri?: string; did?: string; tags?: string[]; likes?: number };
   const authorId = 'os3-people-author';
   const actorUri = 'https://example.test/users/os3-people';
   const cache = { get: async () => null, set: async () => 'OK' };
   try {
-    for (const { id, hoursAgo, ...author } of posts) {
+    for (const { id, hoursAgo, tags, likes, ...author } of posts as Fixture[]) {
       await contentStore.upsert(id, {
-        stableDocId: id, text: 'trend fixture', createdAt: at(hoursAgo), indexedAt: at(0), isDeleted: false, tags: [tag],
+        stableDocId: id, text: 'trend fixture', createdAt: at(hoursAgo), indexedAt: at(0), isDeleted: false, tags: tags ?? [tag],
+        ...(likes ? { protocolPresence: ['ap'], ap: { objectUri: `https://example.test/${id}` }, engagement: { likeCount: likes, repostCount: 1 } } : {}),
         author: { canonicalId: author.did ?? author.apUri!, ...author },
       });
     }
@@ -377,8 +382,16 @@ async function exerciseDiscovery(): Promise<void> {
     await native.indices.refresh({ index: 'public-content-v1,public-author-v1' });
 
     const trend = (await new Trending({ content: native as any, cache: cache as any }).list(25)).find((entry) => entry.tag === tag);
-    assert(trend?.people === 3 && trend.posts === 4, `trend counts are wrong: ${JSON.stringify(trend)}`);
+    assert(trend?.people === 3 && trend.posts === 5, `trend counts are wrong: ${JSON.stringify(trend)}`);
     assert(JSON.stringify(trend!.networks) === JSON.stringify(['ap', 'at']), 'trend networks are wrong');
+
+    assert(trend!.category === 'science', `trend category is wrong: ${trend!.category}`);
+
+    const allowed = async () => ({ ok: true, account: {} }) as any;
+    const popular = await new PopularPosts({
+      content: native as any, cache: cache as any, consent: { checkActor: allowed, checkDid: allowed }, appView: async () => ({ posts: [] }),
+    }).list(10);
+    assert(popular.some((post) => post.uri === 'https://example.test/os3-trend-ap-1' && post.category === 'science'), `popular posts are wrong: ${JSON.stringify(popular)}`);
 
     const people = new PeopleSearch({
       sources: [], content: native as any, cache: cache as any,
