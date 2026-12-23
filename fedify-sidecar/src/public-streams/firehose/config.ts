@@ -16,6 +16,7 @@
  *   PUBLIC_FIREHOSE_PUBLIC_ADDRESS     host:port subscribers connect to (the TCP proxy)
  *   PUBLIC_FIREHOSE_CA_PEM             the CA that signed the public listener's certificate, handed to subscribers
  *   PUBLIC_FIREHOSE_RETENTION_HOURS    how long each public topic keeps records (default and most: 72)
+ *   PUBLIC_FIREHOSE_RETENTION_MB       most each public topic keeps on disk, whatever the age (default 1024)
  *   PUBLIC_FIREHOSE_MIRROR_GROUP_ID    consumer group that copies records over (default public-firehose-mirror-v1)
  */
 import { isPublicStreamName, type PublicStreamName } from "../catalog.js";
@@ -28,6 +29,7 @@ export interface PublicFirehoseConfig {
   publicAddress: string;
   caPem: string;
   retentionMs: number;
+  retentionBytes: number;
   mirrorGroupId: string;
 }
 
@@ -55,6 +57,7 @@ export function publicFirehoseConfigFromEnv(env: NodeJS.ProcessEnv = process.env
   const publicAddress = need("PUBLIC_FIREHOSE_PUBLIC_ADDRESS");
   if (!/^[A-Za-z0-9.-]+:\d{1,5}$/.test(publicAddress)) throw new Error("PUBLIC_FIREHOSE_PUBLIC_ADDRESS must be host:port");
   const hours = Number(env["PUBLIC_FIREHOSE_RETENTION_HOURS"] ?? "");
+  const mb = Number(env["PUBLIC_FIREHOSE_RETENTION_MB"] ?? "");
   return {
     brokers,
     adminUrl,
@@ -63,6 +66,7 @@ export function publicFirehoseConfigFromEnv(env: NodeJS.ProcessEnv = process.env
     publicAddress,
     caPem: need("PUBLIC_FIREHOSE_CA_PEM").replace(/\\n/g, "\n"),
     retentionMs: (Number.isInteger(hours) && hours >= 1 && hours <= 72 ? hours : 72) * 3_600_000,
+    retentionBytes: (Number.isInteger(mb) && mb >= 64 && mb <= 65_536 ? mb : 1_024) * 1_048_576,
     mirrorGroupId: (env["PUBLIC_FIREHOSE_MIRROR_GROUP_ID"] ?? "").trim() || "public-firehose-mirror-v1",
   };
 }

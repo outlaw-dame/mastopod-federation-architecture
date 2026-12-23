@@ -23,6 +23,7 @@ describe("direct firehose settings", () => {
     expect(config.adminUrl).toBe("http://redpanda-public.railway.internal:9644");
     expect(config.caPem).toContain("\nabc\n");
     expect(config.retentionMs).toBe(72 * 3_600_000);
+    expect(config.retentionBytes).toBe(1_024 * 1_048_576);
     expect(publicFirehoseConfigFromEnv({ ...env, PUBLIC_FIREHOSE_RETENTION_HOURS: "500" })!.retentionMs).toBe(72 * 3_600_000);
   });
 

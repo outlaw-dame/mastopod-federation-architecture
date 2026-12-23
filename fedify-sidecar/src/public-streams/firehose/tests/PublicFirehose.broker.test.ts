@@ -29,6 +29,7 @@ describe.skipIf(!run)("public broker accounts", () => {
       publicAddress: "localhost:9093",
       caPem,
       retentionMs: 3_600_000,
+      retentionBytes: 64 * 1_048_576,
       mirrorGroupId: "test-mirror",
     };
     redis = new Redis(process.env["REDIS_URL"] || "redis://127.0.0.1:6379");

@@ -62,6 +62,7 @@ export class PublicFirehoseMirror {
           configEntries: [
             { name: "cleanup.policy", value: "delete" },
             { name: "retention.ms", value: String(this.config.retentionMs) },
+            { name: "retention.bytes", value: String(this.config.retentionBytes) },
             { name: "compression.type", value: "producer" },
             { name: "max.message.bytes", value: "1048576" },
           ],
