@@ -181,6 +181,7 @@ import { createAtBlobStoreFromEnv, MediaPipelineAtBlobStore } from "./at-adapter
 import { DefaultBlobReferenceMapper } from "./at-adapter/blob/BlobReferenceMapper.js";
 import { DefaultAtBlobUploadService } from "./at-adapter/blob/AtBlobUploadService.js";
 import { AtBlobLifecycle, type BlobLifecycleIndex } from "./at-adapter/blob/AtBlobLifecycle.js";
+import { AccountDeletionBlobSweeper, RedisAccountDeletionSweepState } from "./at-adapter/blob/AccountDeletionBlobSweeper.js";
 // AT local fixture signing (dev/test only — activated by AT_LOCAL_FIXTURE=true)
 // AT adapter — projection
 import { DefaultAtProjectionPolicy } from "./at-adapter/projection/AtProjectionPolicy.js";
@@ -843,6 +844,7 @@ let identityWarmupService: IdentityWarmupService | null = null;
 let atEventPublisher: RedpandaEventPublisher | null = null;
 let canonicalPublisher: CanonicalIntentPublisher | undefined;
 let atSequencerTail: PodSequencerTail | null = null;
+let atAccountDeletionBlobSweeper: AccountDeletionBlobSweeper | null = null;
 let atFirehoseSubscriptions: SequencerFirehoseSubscriptionManager | null = null;
 let relayCrawlRequester: RelayCrawlRequester | null = null;
 let startRelayCrawl: (() => void) | null = null;
@@ -3892,6 +3894,22 @@ async function main() {
           });
         }, 10 * 60_000);
         blobSweepTimer.unref();
+        // A deleted account's blobs: its repository is gone, so drop its blob
+        // references and delete the bytes nothing else uses (as the reference
+        // PDS does since atproto #6173). Off with AT_BLOB_ACCOUNT_DELETION_SWEEP=false.
+        if (process.env["AT_BLOB_ACCOUNT_DELETION_SWEEP"] !== "false") {
+          atAccountDeletionBlobSweeper = new AccountDeletionBlobSweeper({
+            source: sequencerClient,
+            lifecycle: blobLifecycle,
+            state: new RedisAccountDeletionSweepState(atRedis, config.atSequencerShard),
+            logger: {
+              info: (message, meta) => logger.info(meta || {}, message),
+              warn: (message, meta) => logger.warn(meta || {}, message),
+              error: (message, meta) => logger.error(meta || {}, message),
+            },
+          });
+          atAccountDeletionBlobSweeper.start();
+        }
         feedAtMediaResolvers.localBlobUrl = async (did: string, cid: string) => {
           const binding = await identityRepo?.getByAtprotoDid(did);
           if (!binding || isExternalAtprotoBinding(binding)) return null;
@@ -5329,6 +5347,11 @@ async function shutdown(signal: ShutdownReason): Promise<void> {
     if (relayCrawlRequester) {
       relayCrawlRequester.stop();
       relayCrawlRequester = null;
+    }
+
+    if (atAccountDeletionBlobSweeper) {
+      await atAccountDeletionBlobSweeper.stop();
+      atAccountDeletionBlobSweeper = null;
     }
 
     if (atSequencerTail) {

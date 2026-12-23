@@ -89,6 +89,30 @@ describe("ATProto blob lifecycle (blob spec)", () => {
     expect(janitor.deleteIfUnused).toHaveBeenCalledTimes(1);
   });
 
+  it("dropping a deleted account releases all its blobs, but keeps bytes another account holds", async () => {
+    const { lifecycle, janitor } = setup();
+    const own = await lifecycle.putTemporary(DID, bytes("only mine"), "image/jpeg");
+    const shared = await lifecycle.putTemporary(DID, bytes("both of us"), "image/jpeg");
+    const theirs = await lifecycle.putTemporary(OTHER, bytes("both of us"), "image/jpeg");
+    await lifecycle.applyWrites(DID, [
+      { action: "create", uri: `at://${DID}/app.bsky.feed.post/1`, collection: "app.bsky.feed.post", record: post(own) },
+      { action: "create", uri: `at://${DID}/app.bsky.feed.post/2`, collection: "app.bsky.feed.post", record: post(shared) },
+    ]);
+    await lifecycle.applyWrites(OTHER, [
+      { action: "create", uri: `at://${OTHER}/app.bsky.feed.post/1`, collection: "app.bsky.feed.post", record: post(theirs) },
+    ]);
+
+    await lifecycle.dropAccount(DID);
+    expect(await lifecycle.access(DID, own.ref.$link)).toBe("not-found");
+    expect(await lifecycle.access(DID, shared.ref.$link)).toBe("not-found");
+    expect(await lifecycle.access(OTHER, theirs.ref.$link)).toBe("ok");
+    expect(janitor.deleteIfUnused).toHaveBeenCalledTimes(1);
+
+    // A second drop (a re-read frame) changes nothing.
+    await lifecycle.dropAccount(DID);
+    expect(janitor.deleteIfUnused).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps the bytes while another account still holds the same blob", async () => {
     const { lifecycle, janitor } = setup();
     const a = await lifecycle.putTemporary(DID, bytes("same bytes"), "image/jpeg");
