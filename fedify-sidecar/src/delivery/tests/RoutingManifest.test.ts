@@ -25,6 +25,16 @@ vi.mock("../../utils/logger.js", () => {
   return { logger, default: logger };
 });
 
+// The fixtures' hosts don't exist. Answer so at once: a real lookup waits on the machine's resolver, and a slow one
+// ran a test past its time limit.
+vi.mock("node:dns/promises", async (original) => {
+  const actual = await original<typeof import("node:dns/promises")>();
+  const lookup = async (host: string) => {
+    throw Object.assign(new Error(`getaddrinfo ENOTFOUND ${host}`), { code: "ENOTFOUND", hostname: host });
+  };
+  return { ...actual, lookup, default: { ...actual, lookup } };
+});
+
 import { describe, it, expect, vi, beforeEach, type MockInstance } from "vitest";
 import { InboundWorker } from "../inbound-worker.js";
 
