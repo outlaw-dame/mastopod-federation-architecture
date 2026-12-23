@@ -18,6 +18,7 @@ import {
   AcceptAllAtIngressRelevancePolicy,
   type AtIngressRelevancePolicy,
 } from "./AtIngressRelevancePolicy.js";
+import type { RelayTagCounts } from "../../discovery/RelayTagCounts.js";
 import { RelevanceAtFirehosePrefilter } from "./AtFirehosePrefilter.js";
 import { RedisAtCrossSourceCommitDedupe } from "./AtCrossSourceCommitDedupe.js";
 import { AtIngressRuntime, type AtIngressRuntimeConfig, type AtIngressRuntimeLogger } from "./AtIngressRuntime.js";
@@ -65,6 +66,8 @@ export interface AtExternalFirehoseBootstrapOptions {
    * "local" policy (see buildAtIngressRelevance); absent means accept all.
    */
   relevancePolicy?: AtIngressRelevancePolicy | null;
+  /** Counts hashtags across everything the relays send, for trending. Works where the prefilter runs. */
+  tagCounts?: Pick<RelayTagCounts, "observe">;
   /**
    * Drop irrelevant frames before the raw topic instead of after it. On unless
    * false; has no effect when every frame is relevant (AT_INGRESS_RELEVANCE=all).
@@ -145,7 +148,7 @@ export function buildAtExternalFirehoseBootstrap(
   let gapRecovery: AtIngressGapRecovery | null = null;
   const relevancePolicy = options.relevancePolicy ?? new AcceptAllAtIngressRelevancePolicy();
   const prefilter = options.prefilter !== false && relevancePolicy.mode !== "all"
-    ? new RelevanceAtFirehosePrefilter(relevancePolicy)
+    ? new RelevanceAtFirehosePrefilter(relevancePolicy, undefined, undefined, options.tagCounts)
     : undefined;
   const firehoseConsumer = new DefaultAtFirehoseConsumer(
     decoder,

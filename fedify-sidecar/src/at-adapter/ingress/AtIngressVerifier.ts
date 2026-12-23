@@ -45,7 +45,7 @@ import type {
   AtIngressRelevanceDecision,
   AtIngressRelevancePolicy,
 } from './AtIngressRelevancePolicy.js';
-import { LONG_FORM_DOCUMENT_COLLECTIONS, STARTER_PACK_REASON } from './AtIngressRelevancePolicy.js';
+import { LONG_FORM_DOCUMENT_COLLECTIONS, STARTER_PACK_REASON, TOPIC_SAMPLE_REASON } from './AtIngressRelevancePolicy.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -695,7 +695,8 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier, AtResyncProc
             ? { admission: 'thread_backfill' as const }
             : decision.reason === 'standard_site_document' ? { admission: 'standard_site' as const }
               : decision.reason === 'followed_tag_post' ? { admission: 'followed_tag' as const }
-                : decision.reason === STARTER_PACK_REASON ? { admission: 'starter_pack' as const } : {}),
+                : decision.reason === STARTER_PACK_REASON ? { admission: 'starter_pack' as const }
+                  : decision.reason === TOPIC_SAMPLE_REASON ? { admission: 'topic_sample' as const } : {}),
           ...(recovered ? { recovered: true as const } : {}),
           commit: {
             rev,
@@ -713,10 +714,12 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier, AtResyncProc
         if (interactionOnly) publishedInteraction = true;
 
         // A reply brings in the rest of its conversation (not for posts that
-        // were themselves brought in that way).
+        // were themselves brought in that way, nor for the topic sample, which is capped).
+        const sampled = decision.reason === TOPIC_SAMPLE_REASON;
         if (
           this.threadBackfill &&
           !backfill &&
+          !sampled &&
           op.action === 'create' &&
           op.collection === POST_COLLECTION &&
           op.record &&
@@ -727,7 +730,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier, AtResyncProc
 
         // The post it quotes, from its author's PDS (one step), and a later look
         // at a tagged first post's replies.
-        if (this.threadBackfill && !backfill && op.action === 'create' && op.collection === POST_COLLECTION && op.record) {
+        if (this.threadBackfill && !backfill && !sampled && op.action === 'create' && op.collection === POST_COLLECTION && op.record) {
           if (quotedUriOf(op.record)) void this.threadBackfill.fetchQuoted(op.record);
           if (decision.reason === 'followed_tag_post' && !replyRefsOf(op.record) && this.scheduleRecheck) {
             this.scheduleRecheck(`at://${did}/${POST_COLLECTION}/${op.rkey}`);
