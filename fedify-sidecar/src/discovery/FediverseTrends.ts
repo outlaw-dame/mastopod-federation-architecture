@@ -10,16 +10,15 @@
  *
  * Mastodon only trends posts by accounts that agreed to be discovered, and most
  * servers review trends first. Several servers run by different people are asked,
- * so none of them decides alone. DISCOVERY_FEDIVERSE_TRENDS_SERVERS replaces the
- * list (hosts, comma separated; "off": none). Servers are asked only for the
- * public list, at most once per refresh; nothing about anyone here is sent.
+ * so none of them decides alone. DISCOVERY_FEDIVERSE_TRENDS_SERVERS names them
+ * (hosts, comma separated); none is asked until it is set. Servers are asked only
+ * for the public list, at most once per refresh; nothing about anyone here is sent.
  */
 import { normalizeHashtag } from "../utils/hashtags.js";
 import { asArray, httpsUrl, record } from "./AccountConsent.js";
 import type { JsonGet } from "./PopularAccounts.js";
 
-export const DEFAULT_TREND_SERVERS: readonly string[] = ["mastodon.social", "mstdn.social", "mastodon.world", "mas.to"];
-const MAX_SERVERS = 8;
+const MAX_SERVERS = 16;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const HOST = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$/u;
 
@@ -44,11 +43,11 @@ export interface FediversePost {
   text: string;
 }
 
-/** The servers to ask, as the environment sets them. */
+/** The servers to ask, as the environment sets them; none by default. */
 export function trendServers(env: NodeJS.ProcessEnv): string[] {
   const raw = (env["DISCOVERY_FEDIVERSE_TRENDS_SERVERS"] ?? "").trim().toLowerCase();
   if (/^(off|false|0|no|none)$/u.test(raw)) return [];
-  const hosts = raw ? raw.split(",").map((host) => host.trim()).filter(Boolean) : [...DEFAULT_TREND_SERVERS];
+  const hosts = raw.split(",").map((host) => host.trim()).filter(Boolean);
   for (const host of hosts) if (!HOST.test(host)) throw new Error("DISCOVERY_FEDIVERSE_TRENDS_SERVERS must be host names, comma separated");
   return [...new Set(hosts)].slice(0, MAX_SERVERS);
 }

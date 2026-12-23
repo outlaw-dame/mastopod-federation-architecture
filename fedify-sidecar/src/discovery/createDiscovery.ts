@@ -8,7 +8,7 @@
  *   DISCOVERY_FEDIDB_POPULAR  false leaves FediDB's popular accounts out
  *   DISCOVERY_BLUESKY_SUGGESTIONS  false leaves the accounts Bluesky suggests out
  *   DISCOVERY_BLUESKY_TRENDS  false leaves Bluesky's own trends out of trending
- *   DISCOVERY_FEDIVERSE_TRENDS_SERVERS  Mastodon servers whose public trends are read, comma separated ("off": none); see FediverseTrends
+ *   DISCOVERY_FEDIVERSE_TRENDS_SERVERS  Mastodon servers whose public trends are read, comma separated (default none); see FediverseTrends
  *   DISCOVERY_ACTOR_SEARCH_URLS  searchActors addresses to ask, comma separated ("off": none); see PeopleSearch
  *   DISCOVERY_TRENDING_MIN_PEOPLE  different people a hashtag needs in a day to trend (default 3)
  *   DISCOVERY_TRENDING_BLOCKED_TAGS  hashtags never shown as trends, comma separated

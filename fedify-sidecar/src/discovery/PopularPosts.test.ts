@@ -128,7 +128,7 @@ describe("trends of fediverse servers", () => {
   });
 
   it("takes its servers from the environment", () => {
-    expect(trendServers({}).length).toBeGreaterThan(1);
+    expect(trendServers({})).toEqual([]);
     expect(trendServers({ DISCOVERY_FEDIVERSE_TRENDS_SERVERS: "off" })).toEqual([]);
     expect(trendServers({ DISCOVERY_FEDIVERSE_TRENDS_SERVERS: " A.example, a.example" })).toEqual(["a.example"]);
     expect(() => trendServers({ DISCOVERY_FEDIVERSE_TRENDS_SERVERS: "https://a.example/x" })).toThrow();
