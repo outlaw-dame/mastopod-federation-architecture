@@ -8,6 +8,7 @@
  *   DISCOVERY_FEDIDB_POPULAR  false leaves FediDB's popular accounts out
  *   DISCOVERY_BLUESKY_SUGGESTIONS  false leaves the accounts Bluesky suggests out
  *   DISCOVERY_BLUESKY_TRENDS  false leaves Bluesky's own trends out of trending
+ *   DISCOVERY_FEDIVERSE_TRENDS_SERVERS  Mastodon servers whose public trends are read, comma separated (default none); see FediverseTrends
  *   DISCOVERY_ACTOR_SEARCH_URLS  searchActors addresses to ask, comma separated ("off": none); see PeopleSearch
  *   DISCOVERY_TRENDING_MIN_PEOPLE  different people a hashtag needs in a day to trend (default 3)
  *   DISCOVERY_TRENDING_BLOCKED_TAGS  hashtags never shown as trends, comma separated
@@ -20,6 +21,9 @@ import { AccountProfiles, type ProfileScreen } from "./AccountProfiles.js";
 import { NetworkSuggestions } from "./NetworkSuggestions.js";
 import { atActorSources, PeopleSearch } from "./PeopleSearch.js";
 import { PopularAccounts } from "./PopularAccounts.js";
+import { FediverseTrends, trendServers } from "./FediverseTrends.js";
+import { type PopularPost, PopularPosts } from "./PopularPosts.js";
+import type { RelayPostCounts } from "./RelayPostCounts.js";
 import type { RelayTagCounts } from "./RelayTagCounts.js";
 import { type ContentSearch, SuggestionService } from "./SuggestionService.js";
 import { Trending } from "./Trending.js";
@@ -67,6 +71,10 @@ export function createDiscovery(options: {
   packIndex?: PackIndex | null;
   /** Hashtags counted across everything the ATProto relays send, for trending. */
   relayTags?: Pick<RelayTagCounts, "top"> | null;
+  /** The posts most people liked or reposted across the ATProto relays, for popular posts. */
+  relayPosts?: Pick<RelayPostCounts, "top"> | null;
+  /** Has a popular post read from its author's server and passed on to search and the app. */
+  bringPost?: (post: Pick<PopularPost, "protocol" | "uri">) => Promise<unknown>;
   logger?: Logger;
   env?: NodeJS.ProcessEnv;
 }): SuggestionService {
@@ -100,6 +108,15 @@ export function createDiscovery(options: {
       logger: options.logger,
     })
     : null;
+  const servers = trendServers(env);
+  const fediverse = servers.length
+    ? new FediverseTrends({
+      servers,
+      getJson: (url) => getJson(url, options.userAgent),
+      ...(options.profileScreen ? { isDomainBlocked: (host) => options.profileScreen!.isDomainBlocked(host) } : {}),
+      logger: options.logger,
+    })
+    : null;
   const minPeople = Number.parseInt(env["DISCOVERY_TRENDING_MIN_PEOPLE"] ?? "", 10);
   return new SuggestionService({
     network: env["DISCOVERY_BLUESKY_SUGGESTIONS"] === "false"
@@ -122,9 +139,22 @@ export function createDiscovery(options: {
       content: options.content,
       cache: options.cache,
       relayTags: options.relayTags,
+      fediverse,
       blueskyTrends: env["DISCOVERY_BLUESKY_TRENDS"] === "false" ? null : appView,
       ...(Number.isFinite(minPeople) && minPeople >= 1 ? { minPeople } : {}),
       blockedTags: (env["DISCOVERY_TRENDING_BLOCKED_TAGS"] ?? "").split(",").map((tag) => tag.trim()).filter(Boolean),
+      logger: options.logger,
+    }),
+    popularPosts: new PopularPosts({
+      content: options.content,
+      cache: options.cache,
+      consent,
+      appView,
+      relayPosts: options.relayPosts,
+      fediverse,
+      ...(options.profileScreen ? { screen: options.profileScreen } : {}),
+      ...(options.bringPost ? { bring: options.bringPost } : {}),
+      budgetMs,
       logger: options.logger,
     }),
     content: options.content,

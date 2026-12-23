@@ -24,12 +24,12 @@ describe("trending", () => {
     );
     const trends = await new Trending({ content: { search }, cache: memoryCache() }).list(10);
     expect(trends).toEqual([
-      { name: "#eclipse", tag: "eclipse", people: 20, posts: 40, networks: ["ap", "at"], source: "relays" },
-      { name: "#news", tag: "news", people: 30, posts: 90, networks: ["ap", "at"], source: "relays" },
+      { name: "#eclipse", tag: "eclipse", people: 20, posts: 40, networks: ["ap", "at"], category: "science", source: "relays" },
+      { name: "#news", tag: "news", people: 30, posts: 90, networks: ["ap", "at"], category: "news", source: "relays" },
     ]);
     const today = search.mock.calls[0]![0].body;
     expect(today.query.bool.must_not).toEqual([{ term: { hashtagOnly: true } }]);
-    expect(search.mock.calls[1]![0].body.aggs.tags.terms.include).toEqual(["eclipse", "news"].sort((a) => (a === "news" ? -1 : 1)));
+    expect(search.mock.calls[1]![0].body.aggs.tags.terms.include).toEqual(["news", "eclipse", "onebusy", "nsfw", "noai"]);
   });
 
   it("counts ATProto from everything the relays send, against each tag's usual day", async () => {
@@ -54,9 +54,36 @@ describe("trending", () => {
   it("adds Bluesky's as an extra, without repeats, and fills what ours leave free", async () => {
     const search = answers([bucket("a1", 9, 9, 0), bucket("a2", 8, 8, 0), bucket("a3", 7, 7, 0), bucket("a4", 6, 6, 0), bucket("a5", 5, 5, 0)], []);
     const trending = new Trending({ content: { search }, cache: memoryCache(), blueskyTrends: bluesky("A1", "Big Game", "Porn", "Storm", "Vote") });
-    expect((await trending.list(5)).map((t) => t.name)).toEqual(["#a1", "#a2", "#a3", "Big Game", "Storm"]);
+    expect((await trending.list(5)).map((t) => t.name)).toEqual(["#a1", "#a2", "#a3", "#a4", "Big Game"]);
     expect((await trending.list(8)).map((t) => t.name)).toEqual(["#a1", "#a2", "#a3", "#a4", "#a5", "Big Game", "Storm", "Vote"]);
-    expect(search).toHaveBeenCalledTimes(2);
+    // The same topic by another spelling is ours, now known to be on both networks.
+    expect((await trending.list(1))[0]!.networks).toEqual(["ap", "at"]);
+    // Today, the week before, and the hashtags beside those without a category; then kept.
+    expect(search).toHaveBeenCalledTimes(3);
+  });
+
+  it("sets the networks side by side, however different their size, and a topic on both first", async () => {
+    const relayTags = { top: async () => [
+      { tag: "biggame", people: 90_000, usual: 200 }, { tag: "Storm_Ada", people: 40_000, usual: 100 }, { tag: "art", people: 30_000, usual: 29_000 }, { tag: "food", people: 9000, usual: 9500 },
+    ] };
+    const fediverse = { tags: async () => [
+      { tag: "eurovision", people: 300, usual: 2 }, { tag: "stormada", people: 120, usual: 1 }, { tag: "caturday", people: 90, usual: 20 },
+    ] };
+    const beside = { key: "biggame", doc_count: 12, beside: { buckets: [{ key: "nfl", doc_count: 9 }, { key: "music", doc_count: 2 }] } };
+    const search = answers([bucket("eurovision", 4, 3, 0)], [], [beside]);
+    const trending = new Trending({ content: { search }, cache: memoryCache(), relayTags, fediverse });
+    const trends = await trending.list(10);
+    expect(trends.map((t) => [t.tag, t.people, t.category])).toEqual([
+      ["Storm_Ada", 40_120, null],
+      ["eurovision", 300, "entertainment"],
+      ["biggame", 90_000, "sports"],
+      ["caturday", 90, "nature"],
+      ["art", 30_000, "arts"],
+      // Not above its usual day.
+      ["food", 9000, "life"],
+    ]);
+    expect(trends[0]!.networks).toEqual(["ap", "at"]);
+    expect((await trending.list(10, "sports")).map((t) => t.tag)).toEqual(["biggame"]);
   });
 
   it("shows ours when Bluesky doesn't answer, the other way round, and fails when neither does", async () => {
@@ -72,7 +99,7 @@ describe("trending", () => {
     const search = answers([bucket("a", 5, 5, 0)], []);
     const trending = new Trending({ content: { search }, cache: memoryCache() });
     await Promise.all([trending.list(5), trending.list(5), trending.list(5)]);
-    expect(search).toHaveBeenCalledTimes(2);
+    expect(search).toHaveBeenCalledTimes(3);
   });
 
   it("scores a spike over an always busy tag, and reads odd trends safely", () => {
@@ -80,8 +107,8 @@ describe("trending", () => {
     expect(trendScore(50, 1)).toBeGreaterThan(trendScore(3000, 2900));
     expect(parseBlueskyTrends({ trends: [{ topic: "#Cats" }, { displayName: " " }, 4, { displayName: "X", postCount: "many" }] }))
       .toEqual([
-        { name: "#Cats", tag: "cats", people: null, posts: null, networks: ["at"], source: "bluesky" },
-        { name: "X", tag: null, people: null, posts: null, networks: ["at"], source: "bluesky" },
+        { name: "#Cats", tag: "cats", people: null, posts: null, networks: ["at"], category: null, source: "bluesky" },
+        { name: "X", tag: null, people: null, posts: null, networks: ["at"], category: null, source: "bluesky" },
       ]);
   });
 });

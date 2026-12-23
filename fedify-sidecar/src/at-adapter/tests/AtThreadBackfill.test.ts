@@ -85,6 +85,16 @@ describe("AtThreadBackfill helpers", () => {
 });
 
 describe("AtThreadBackfill", () => {
+  it("reads one popular post by itself, once, and never a local account's", async () => {
+    const { backfill, published, fetchRecord } = harness({ local: [BOB] });
+    expect(await backfill.readPost(ROOT)).toBe(true);
+    expect(published.map((entry) => [entry.post.uri, entry.route])).toEqual([[ROOT, "popular"]]);
+    expect(await backfill.readPost(ROOT)).toBe(false);
+    expect(await backfill.readPost(PARENT)).toBe(false);
+    expect(await backfill.readPost("https://a.example/1")).toBe(false);
+    expect(postCalls(fetchRecord)).toHaveLength(1);
+  });
+
   it("brings in the parent, the first post and the rest of the thread from their authors' repos", async () => {
     const other = uri(CAROL, "3jzfcijpj2z2c");
     const index: AtThreadIndex = {

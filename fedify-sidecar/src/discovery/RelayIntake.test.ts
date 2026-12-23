@@ -1,6 +1,6 @@
 import * as dagCbor from "@ipld/dag-cbor";
 import { Redis } from "ioredis";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { RelevanceAtFirehosePrefilter } from "../at-adapter/ingress/AtFirehosePrefilter.js";
 import {
   DefaultAtIngressRelevancePolicy, InMemoryAtIngressFollowAllowlist, InMemoryAtIngressInteractionStore, TOPIC_SAMPLE_REASON,
@@ -84,6 +84,19 @@ describe.skipIf(!url)("with Valkey", () => {
     expect(await filter.classify({ ...frame, did: did(2) })).toMatchObject({ relevant: false });
     // Hashtags are counted either way.
     expect(seen).toEqual([did(1), did(2)]);
+  });
+
+  it("counts likes the relays send without queueing them", async () => {
+    const policy = new DefaultAtIngressRelevancePolicy({
+      allowlist: new InMemoryAtIngressFollowAllowlist(), localDirectory: { localDidStatus: async () => null }, interactions: new InMemoryAtIngressInteractionStore(),
+    });
+    const [tags, likes] = [vi.fn(), vi.fn()];
+    const filter = new RelevanceAtFirehosePrefilter(policy, undefined, undefined, { observe: tags }, { observe: likes });
+    const like = { ...commit(post("art")), ops: [{ action: "create", path: "app.bsky.feed.like/3k", cid: "c" }] };
+    expect(await filter.classify({ eventType: "#commit", did: did(1), body: like })).toMatchObject({ relevant: false });
+    await filter.classify({ eventType: "#commit", did: did(2), body: commit(post("art")) });
+    expect(likes.mock.calls.map(([who]) => who)).toEqual([did(1)]);
+    expect(tags.mock.calls.map(([who]) => who)).toEqual([did(2)]);
   });
 
   it("counts different people per hashtag across relays, with the usual level from earlier days", async () => {

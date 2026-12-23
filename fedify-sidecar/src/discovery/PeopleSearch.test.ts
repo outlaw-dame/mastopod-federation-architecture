@@ -196,9 +196,10 @@ describe("explore routes", () => {
   const auth = { authorization: "Bearer secret" };
   it("search people and list trends, with the token only", async () => {
     const app = Fastify();
+    const popularPosts = { list: vi.fn(async () => [{ uri: "at://x" }]) };
     const people = { search: vi.fn(async () => ({ accounts: [], partial: false })) };
     const trending = { list: vi.fn(async () => [{ name: "#a" }]) };
-    registerDiscoveryRoutes(app, { sidecarToken: "secret", suggestions: { people, trending } as any });
+    registerDiscoveryRoutes(app, { sidecarToken: "secret", suggestions: { people, trending, popularPosts } as any });
     const post = (path: string, payload: unknown, headers: Record<string, string> = auth) =>
       app.inject({ method: "POST", url: `/internal/discovery/${path}`, headers, payload: payload as any });
     expect((await post("search-people", { q: "ada" }, {})).statusCode).toBe(401);
@@ -207,7 +208,11 @@ describe("explore routes", () => {
     expect((await post("search-people", { q: "ada", limit: 900 })).json()).toEqual({ accounts: [], partial: false });
     expect(people.search).toHaveBeenCalledWith("ada", 25);
     expect((await post("trending", { limit: 900 })).json()).toEqual({ trends: [{ name: "#a" }] });
-    expect(trending.list).toHaveBeenCalledWith(25);
+    expect(trending.list).toHaveBeenCalledWith(25, null);
+    expect((await post("popular-posts", {}, {})).statusCode).toBe(401);
+    expect((await post("popular-posts", { limit: 900, category: "sports" })).json()).toEqual({ posts: [{ uri: "at://x" }] });
+    expect(popularPosts.list).toHaveBeenCalledWith(50, "sports");
+    for (const path of ["popular-posts", "trending"]) expect((await post(path, { category: "constructor" })).statusCode).toBe(400);
     people.search.mockRejectedValueOnce(new PeopleSearchUnavailableError());
     expect((await post("search-people", { q: "ada" })).statusCode).toBe(503);
     await app.close();

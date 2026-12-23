@@ -2629,6 +2629,11 @@ export class InboundWorker {
     return "started";
   }
 
+  /** One public post by itself (a popular one), read from its origin and passed on like a backfilled one. */
+  async readPost(postId: string): Promise<boolean> {
+    return (await this.config.conversationBackfillService?.readPost(postId, this.conversationBackfillSink(`popular:${postId}`))) ?? false;
+  }
+
   /**
    * Sends a public post read from its origin (relayed or backfilled) to Memory's AP webhook, with the
    * counts its origin states. Never throws; a refusal (wrong address or secret) is logged and counted.
