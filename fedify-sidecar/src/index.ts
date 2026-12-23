@@ -648,7 +648,7 @@ const config = {
 
   // AP relay subscription
   // AP_RELAY_ACTOR_URLS: comma-separated relay actor URLs to follow.
-  // Unset or blank -> DEFAULT_RELAY_ACTOR_URLS (40 relay.fedi.buzz instance
+  // Unset or blank -> DEFAULT_RELAY_ACTOR_URLS (39 relay.fedi.buzz instance
   // feeds plus relay.toot.io, which passes our public posts on; listed in
   // ApRelaySubscriptionService.ts); "none" disables relay
   // subscription entirely. Feeds dropped from the list are unfollowed.

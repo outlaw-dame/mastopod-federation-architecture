@@ -355,8 +355,8 @@ describe("relays dropped from the configuration", () => {
 
 describe("DEFAULT_RELAY_ACTOR_URLS", () => {
   it("lists 40 distinct lowercase relay.fedi.buzz instance feeds that pass validation", () => {
-    expect(DEFAULT_FEED_RELAY_ACTOR_URLS).toHaveLength(40);
-    expect(new Set(DEFAULT_FEED_RELAY_ACTOR_URLS).size).toBe(40);
+    expect(DEFAULT_FEED_RELAY_ACTOR_URLS).toHaveLength(39);
+    expect(new Set(DEFAULT_FEED_RELAY_ACTOR_URLS).size).toBe(39);
     for (const url of DEFAULT_FEED_RELAY_ACTOR_URLS) {
       expect(url).toBe(url.toLowerCase());
       expect(url.startsWith("https://relay.fedi.buzz/instance/")).toBe(true);
@@ -375,7 +375,7 @@ describe("DEFAULT_RELAY_ACTOR_URLS", () => {
       ...DEFAULT_FEED_RELAY_ACTOR_URLS,
       ...DEFAULT_PUBLISHING_RELAY_ACTOR_URLS,
     ]);
-    expect(new Set(DEFAULT_RELAY_ACTOR_URLS).size).toBe(41);
+    expect(new Set(DEFAULT_RELAY_ACTOR_URLS).size).toBe(40);
   });
 });
 
