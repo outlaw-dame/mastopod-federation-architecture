@@ -25,13 +25,23 @@ jobs:
           python-version: '3.12'
       - run: npm ci
         working-directory: fedify-sidecar
-      - run: pip install -q model2vec==0.13.0 scikit-learn numpy
+      - run: pip install -q scikit-learn numpy
       - run: node --import tsx scripts/topic-trial/collect.ts "$RUNNER_TEMP/posts.json"
         working-directory: fedify-sidecar
-      # Both models in the same, newer library: the sidecar's version doesn't know Qwen3.
+      # All models in the same, newer library: the sidecar's version doesn't know these.
       - run: |
           mkdir "$RUNNER_TEMP/models" && cd "$RUNNER_TEMP/models" && npm init -y >/dev/null && npm install --silent @huggingface/transformers@4.3.2
-          for model in minilm granite qwen3; do
-            node "$GITHUB_WORKSPACE/fedify-sidecar/scripts/topic-trial/embed.mjs" "$RUNNER_TEMP/posts.json" "$RUNNER_TEMP/$model.json" "$model"
-          done
-      - run: python -W ignore fedify-sidecar/scripts/topic-trial/score.py "$RUNNER_TEMP/posts.json" "$RUNNER_TEMP/minilm.json" "$RUNNER_TEMP/qwen3.json" "$RUNNER_TEMP/granite.json"
+          nproc; lscpu | grep "Model name"
+      # Time and memory: one at a time, on the same 200 posts.
+      - run: |
+          cd "$RUNNER_TEMP/models"
+          time_of() { node "$GITHUB_WORKSPACE/fedify-sidecar/scripts/topic-trial/embed.mjs" "$RUNNER_TEMP/posts.json" - "$1" "$2" 200 || echo "$1 failed"; }
+          for setup in qwen gemma granite; do time_of $setup 0; done
+          for setup in minilm granite gemma gemma-q4 gemma-short qwen qwen-q4 qwen-bare qwen-short; do time_of $setup 1; done
+      # Quality: every post, four setups at a time with one thread each.
+      - run: |
+          cd "$RUNNER_TEMP/models"
+          printf '%s\n' qwen qwen-q4 qwen-bare qwen-short gemma gemma-q4 gemma-short granite minilm | xargs -P 4 -I{} node "$GITHUB_WORKSPACE/fedify-sidecar/scripts/topic-trial/embed.mjs" "$RUNNER_TEMP/posts.json" "$RUNNER_TEMP/{}.json" {} 1
+      - run: |
+          cd "$RUNNER_TEMP"
+          python -W ignore "$GITHUB_WORKSPACE/fedify-sidecar/scripts/topic-trial/score.py" posts.json Qwen3=qwen.json Qwen3-4bit=qwen-q4.json Qwen3-no-instruction=qwen-bare.json Qwen3-200-letters=qwen-short.json Gemma2=gemma.json Gemma2-4bit=gemma-q4.json Gemma2-200-letters=gemma-short.json Gemma2-256=gemma.json:256 Gemma2-128=gemma.json:128 Granite=granite.json MiniLM=minilm.json

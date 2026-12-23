@@ -38,6 +38,7 @@ said = np.array([p["words"] is not None for p in labelled])
 right = np.array([p["words"] == p["label"] for p in labelled])
 row("word lists (today)", right, said, np.mean([p["words"] is not None for p in rest]) if rest else 0)
 
+kept = {}
 def evaluate(name, x, xrest, about):
     z = x @ about.T
     row(f"{name}, no examples", z.argmax(1) == y, np.ones(len(y), bool), 1)
@@ -51,6 +52,7 @@ def evaluate(name, x, xrest, about):
         restp.append(model.predict_proba(xrest).max(1) if len(xrest) else np.zeros(1))
     top, sure = probs.argmax(1), probs.max(1)
     restp = np.mean(restp, axis=0)
+    kept[name] = (top, sure)
     for floor in (0, .5, .7, .85):
         said = sure >= floor
         row(f"{name}, learned, sure >= {floor}", said & (top == y), said, (restp >= floor).mean())
@@ -71,46 +73,34 @@ def load(path, size=None):
     x = cut(made["vectors"])
     return x[is_labelled], x[~is_labelled], cut(made["about"])
 
-evaluate("MiniLM", *load(sys.argv[2]))
-print()
-evaluate("Granite 97M", *load(sys.argv[4]))
-print()
-evaluate("Qwen3 0.6B", *load(sys.argv[3]))
-print()
-evaluate("Qwen3 0.6B cut to 256", *load(sys.argv[3], 256))
+# name=path or name=path:size, where size cuts the vectors.
+for entry in sys.argv[2:]:
+    name, path = entry.split("=", 1)
+    path, _, size = path.partition(":")
+    evaluate(name, *load(path, int(size) if size else None))
+    print()
 
-from model2vec import StaticModel
-before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-potion = StaticModel.from_pretrained("minishlab/potion-multilingual-128M")
-texts = [p["text"] for p in labelled]
-started = time.process_time()
-x = unit(potion.encode(texts))
-print(f"\nPotion: {1000*(time.process_time()-started)/len(texts):.2f} CPU ms a post, about {(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss-before)//1024} MiB more memory")
-evaluate("Potion", x, unit(potion.encode([p["text"] for p in rest])) if rest else x[:0], unit(potion.encode(data["about"])))
-
-# GSDMM (Yin and Wang, 2014): collapsed Gibbs sampling, one topic a post.
-import re
-def gsdmm(docs, k, rounds=15, alpha=.1, beta=.1, seed=0):
-    rng = np.random.default_rng(seed)
-    size = 1 + max(max(d) for d in docs if d)
-    z = rng.integers(k, size=len(docs)); m = np.zeros(k); n = np.zeros(k); nw = np.zeros((k, size))
-    for d, c in zip(docs, z):
-        m[c] += 1; n[c] += len(d); np.add.at(nw[c], d, 1)
-    for _ in range(rounds):
-        for i, d in enumerate(docs):
-            c = z[i]; m[c] -= 1; n[c] -= len(d); np.add.at(nw[c], d, -1)
-            seen, logp = {}, np.log(m + alpha)
-            for j, w in enumerate(d):
-                logp += np.log(nw[:, w] + beta + seen.get(w, 0)) - np.log(n + size * beta + j)
-                seen[w] = seen.get(w, 0) + 1
-            p = np.exp(logp - logp.max()); c = rng.choice(k, p=p / p.sum())
-            z[i] = c; m[c] += 1; n[c] += len(d); np.add.at(nw[c], d, 1)
-    return z
-tokens = [re.findall(r"[^\W\d_]{3,}", t.lower()) for t in texts]
-count = {}
-for t in tokens:
-    for w in set(t): count[w] = count.get(w, 0) + 1
-vocab = {w: i for i, w in enumerate(w for w, c in count.items() if 3 <= c <= len(texts) * .05)}
-docs = [[vocab[w] for w in t if w in vocab] for t in tokens]
-started = time.time()
-print(f"\nGSDMM, agreement with categories (NMI): {np.mean([nmi(y, gsdmm(docs, len(CATS)*3, seed=s)) for s in range(2)]):.3f} ({(time.time()-started)/2:.0f} s a run)")
+# How sure the differences are: the same authors drawn again and again.
+rng = np.random.default_rng(0)
+authors = np.array([p["author"] for p in labelled])
+names = np.unique(authors)
+where = {a: np.flatnonzero(authors == a) for a in names}
+draws = [np.concatenate([where[a] for a in rng.choice(names, len(names))]) for _ in range(500)]
+base = "Qwen3"
+if base in kept:
+    print(f"difference from {base} in points, with 95% interval: always answering / right among all when sure >= 0.7")
+    for name, (top, sure) in kept.items():
+        if name == base: continue
+        out = []
+        for floor in (0, .7):
+            d = ((top == y) & (sure >= floor)).astype(float) - ((kept[base][0] == y) & (kept[base][1] >= floor)).astype(float)
+            low, high = np.percentile([d[i].mean() for i in draws], [2.5, 97.5])
+            out.append(f"{100*d.mean():+5.1f} ({100*low:+.1f} to {100*high:+.1f})")
+        print(f"  {name:28s} " + "  /  ".join(out))
+    # A small model first, Qwen3 only where the small one is unsure.
+    for small in [n for n in kept if n != base]:
+        t, s = kept[small]
+        ask = s < .7
+        both, sure = np.where(ask, kept[base][0], t), np.where(ask, kept[base][1], s)
+        ok = sure >= .7
+        print(f"  {small} first, then {base}: asks {base} for {100*ask.mean():.0f}%, right {100*((both==y)&ok).mean():.1f}, precise {100*((both==y)&ok).sum()/max(1,ok.sum()):.1f}")
