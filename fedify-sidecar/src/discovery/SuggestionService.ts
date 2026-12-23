@@ -25,6 +25,7 @@ import { networkTotals, shownByNetwork, type AccountConsentChecker, type Discove
 import type { AccountProfiles } from "./AccountProfiles.js";
 import type { FollowLists } from "./FollowLists.js";
 import type { PackSuggestions } from "./PackSuggestions.js";
+import type { BlueskyPopular } from "./BlueskyPopular.js";
 import type { NetworkSuggestions } from "./NetworkSuggestions.js";
 import { alternate, type PeopleSearch } from "./PeopleSearch.js";
 import type { PopularAccounts } from "./PopularAccounts.js";
@@ -120,6 +121,8 @@ export class SuggestionService {
     /** Whom an account follows, when it shows that. */
     followLists?: FollowLists | null;
     popular?: PopularAccounts | null;
+    /** Well-known Bluesky accounts, a few each day. */
+    blueskyPopular?: Pick<BlueskyPopular, "leads"> | null;
     /** Accounts Bluesky suggests to anyone. */
     network?: Pick<NetworkSuggestions, "leads"> | null;
     /** Search for people by name or handle, and trending hashtags, for an app's explore page. */
@@ -310,8 +313,13 @@ export class SuggestionService {
         const actors = await Promise.all(leads.map((entry) => popular.actorFor(entry).catch(() => null)));
         return leads.flatMap((entry, index) => (actors[index] ? [lead("ap", actors[index]!, entry.rank)] : []));
       })().catch(() => [] as Candidate[]),
-      (async () => (await this.deps.network?.leads() ?? []).slice(0, POPULAR_LEADS).map((did, index) => lead("at", did, index + 1)))()
-        .catch(() => [] as Candidate[]),
+      (async () => {
+        const [listed, suggested] = await Promise.all([
+          this.deps.blueskyPopular?.leads(POPULAR_LEADS / 2).catch(() => [] as string[]) ?? [],
+          this.deps.network?.leads().catch(() => [] as string[]) ?? [],
+        ]);
+        return [...new Set(alternate(listed, suggested))].slice(0, POPULAR_LEADS).map((did, index) => lead("at", did, index + 1));
+      })().catch(() => [] as Candidate[]),
     ]);
     return alternate(ap, at);
   }

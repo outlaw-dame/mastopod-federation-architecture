@@ -7,6 +7,7 @@
  *   DISCOVERY_APPVIEW_URL     AppView for ATProto profiles (default: AT_THREAD_BACKFILL_APPVIEW_URL, then https://public.api.bsky.app)
  *   DISCOVERY_FEDIDB_POPULAR  false leaves FediDB's popular accounts out
  *   DISCOVERY_BLUESKY_SUGGESTIONS  false leaves the accounts Bluesky suggests out
+ *   DISCOVERY_BLUESKY_POPULAR  false leaves the listed well-known Bluesky accounts out; see BlueskyPopular
  *   DISCOVERY_BLUESKY_TRENDS  false leaves Bluesky's own trends out of trending
  *   DISCOVERY_FEDIVERSE_TRENDS_SERVERS  Mastodon servers whose public trends are read, comma separated (default none); see FediverseTrends
  *   DISCOVERY_ACTOR_SEARCH_URLS  searchActors addresses to ask, comma separated ("off": none); see PeopleSearch
@@ -18,6 +19,7 @@ import type { PackIndex } from "./PackIndex.js";
 import { PackSuggestions } from "./PackSuggestions.js";
 import { AccountConsentChecker, type ApReader, type AppViewGet, type DiscoveryCache } from "./AccountConsent.js";
 import { AccountProfiles, type ProfileScreen } from "./AccountProfiles.js";
+import { BlueskyPopular } from "./BlueskyPopular.js";
 import { NetworkSuggestions } from "./NetworkSuggestions.js";
 import { atActorSources, PeopleSearch } from "./PeopleSearch.js";
 import { PopularAccounts } from "./PopularAccounts.js";
@@ -143,6 +145,9 @@ export function createDiscovery(options: {
     network: env["DISCOVERY_BLUESKY_SUGGESTIONS"] === "false"
       ? null
       : new NetworkSuggestions({ cache: options.cache, appView, logger: options.logger }),
+    blueskyPopular: env["DISCOVERY_BLUESKY_POPULAR"] === "false"
+      ? null
+      : new BlueskyPopular({ cache: options.cache, appView, logger: options.logger }),
     people: new PeopleSearch({
       sources: atActorSources(env, options.userAgent),
       content: options.content,
