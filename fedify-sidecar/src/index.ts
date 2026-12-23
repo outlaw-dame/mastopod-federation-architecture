@@ -110,6 +110,7 @@ import { ConversationRecheck } from "./federation/conversation-backfill/Conversa
 import { ActivityPodsClient } from "./services/activitypods-client.js";
 import { registerAtXrpcRoutes, attachSubscribeReposWebSocket } from "./at-adapter/xrpc/AtXrpcFastifyBridge.js";
 import { AtChatProxy } from "./at-adapter/xrpc/AtChatProxy.js";
+import { registerAtChatInternalRoute } from "./at-adapter/xrpc/AtChatInternalRoute.js";
 import { registerAtAdminSubjectStatusRoutes } from "./at-adapter/xrpc/AtAdminSubjectStatusRoutes.js";
 import { registerOAuthRoutes } from "./at-adapter/oauth/OAuthFastifyBridge.js";
 import { OAuthParStore, OAuthAuthorizationCodeStore, OAuthRefreshTokenStore, OAuthGrantStore, OAuthDpopNonceStore, OAuthConsentChallengeStore, OAuthRateLimitStore } from "./at-adapter/oauth/OAuthRedisStores.js";
@@ -885,6 +886,8 @@ let spamEvaluator: SpamEvaluator | null = null;
 let moderationBridgeRedisClient: Redis | null = null;
 let moderationBridgeStore: ModerationBridgeStore | null = null;
 let identityRepo: RedisIdentityBindingRepository | null = null;
+/** Bluesky chat (chat.bsky.*), once the XRPC services are built; also reached by the Pod provider for its apps. */
+let atChatProxy: AtChatProxy | null = null;
 /** Starter packs in their ATProto form; built with the ATProto repository services. */
 let starterPackAtSync: StarterPackAtSync | null = null;
 let moderationListAtSync: ModerationListAtSync | null = null;
@@ -2842,6 +2845,13 @@ async function main() {
           warn: (message, meta) => logger.warn(meta || {}, message),
           error: (message, meta) => logger.error(meta || {}, message),
         },
+      });
+      // Bluesky chat for an account's ActivityPods apps, called by the Pod provider once it has checked the app's
+      // Chat permission (AT_CHAT_PROXY_ENABLED=false turns chat off here too).
+      registerAtChatInternalRoute(app, {
+        sidecarToken: config.sidecarToken,
+        getChatProxy: () => atChatProxy,
+        getIdentity: async (webId) => (identityRepo ? identityRepo.getByWebId(webId) : null),
       });
       // Other people's starter packs and collections, read from their origin (called by the Memory API).
       registerRemoteStarterPackRoute(app, {
@@ -4886,7 +4896,7 @@ async function main() {
           ...(process.env["AT_CHAT_PROXY_ENABLED"] === "false"
             ? {}
             : {
-                chatProxy: new AtChatProxy({
+                chatProxy: (atChatProxy = new AtChatProxy({
                   signServiceAuth: (req) => signingClient.signAtprotoServiceAuth(req),
                   ...(process.env["AT_CHAT_SERVICE_DIDS"]
                     ? {
@@ -4896,7 +4906,7 @@ async function main() {
                           .filter(Boolean),
                       }
                     : {}),
-                }),
+                })),
               }),
         });
         // Account and blob takedowns for this PDS; disabled without a token.
