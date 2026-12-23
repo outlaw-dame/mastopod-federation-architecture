@@ -9,8 +9,8 @@
  *  - It is sent at once. A failure that may clear up (unreachable host, 5xx, 429) is kept in Redis, one entry per
  *    (repo, space) holding the newest rev only, and retried with doubling delays from one minute up to one hour for
  *    24 hours from the newest rev. One worker at a time, chosen by an expiring lease, sends the retries.
- *  - A space whose authority is hosted here is not notified over the network: hosting spaces is a later step, and
- *    until then nothing here acts on the notice.
+ *  - A space whose authority is hosted here is not notified over the network: the notice is handed to this host's
+ *    own space authority (deliverLocal), with the same authorization a remote notice gets.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -53,6 +53,8 @@ export interface SpaceRepoNotifierOptions {
   /** Whether this host is the PDS of the DID (a space authority hosted here). */
   isLocalAccount(did: string): Promise<boolean>;
   signServiceAuth(req: { canonicalAccountId: string; did: string; aud: string; lxm: string }): Promise<{ token: string }>;
+  /** A notice for a space whose authority is hosted here; a 4xx-style refusal is final, anything else is retried. */
+  deliverLocal?(update: SpaceRepoUpdate): Promise<void>;
   fetchImpl?: typeof fetch;
   now?: () => number;
   logger?: {
@@ -246,7 +248,18 @@ export class SpaceRepoNotifier {
     const match = SPACE_RE.exec(update.space);
     if (!match) throw new NotifyError('Not a space reference', false);
     const authority = match[1] as string;
-    if (await this.options.isLocalAccount(authority)) return 'local';
+    if (await this.options.isLocalAccount(authority)) {
+      if (this.options.deliverLocal) {
+        try {
+          await this.options.deliverLocal(update);
+        } catch (error) {
+          const status = (error as { status?: unknown }).status;
+          const final = typeof status === 'number' && status >= 400 && status < 500 && status !== 429;
+          throw new NotifyError(`The space authority here refused the notice: ${(error as Error).message}`, !final);
+        }
+      }
+      return 'local';
+    }
     const endpoint = await this.options.resolvePdsEndpoint(authority);
     if (!endpoint) throw new NotifyError('Could not resolve the space host', true);
     const base = parsePublicHttpUrl(endpoint);

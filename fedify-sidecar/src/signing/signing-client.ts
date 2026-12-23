@@ -315,6 +315,24 @@ export class SigningClient {
     );
   }
 
+  /**
+   * A 10-minute com.atproto.space credential for one of the account's own spaces, bound to a P-256 did:key, signed
+   * in the pod provider with the account's ATProto key (com.atproto.space.authorizeSpaceSync).
+   */
+  async signAtprotoSpaceCredential(req: {
+    canonicalAccountId: string;
+    did: string;
+    space: string;
+    keyId: string;
+  }): Promise<{ token: string; exp: number }> {
+    return this._callAtprotoEndpoint<{ token: string; exp: number }>(
+      "POST",
+      "/api/internal/atproto/space-credential-sign",
+      req,
+      2,
+    );
+  }
+
   async getAtprotoPublicKey(
     req: GetAtprotoPublicKeyRequest
   ): Promise<GetAtprotoPublicKeyResponse> {
