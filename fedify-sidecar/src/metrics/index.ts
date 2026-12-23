@@ -505,6 +505,13 @@ export const atIngressFollowedTagPosts = new Counter({
   registers: [registry],
 });
 
+export const atIngressTopicSamplePosts = new Counter({
+  name: "fedify_at_ingress_topic_sample_posts_total",
+  help: "ATProto posts looked at for the capped topic sample: candidate (sent to verification), ok (taken), and why others were not (seen, total, tag, author, not_sampled, error)",
+  labelNames: ["outcome"] as const,
+  registers: [registry],
+});
+
 export const apRelaySubscriptionAttempts = new Counter({
   name: "fedify_ap_relay_subscription_attempts_total",
   help: "AP relay subscription outcomes by relay and status",

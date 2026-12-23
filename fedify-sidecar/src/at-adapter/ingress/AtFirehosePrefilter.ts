@@ -16,6 +16,8 @@
  */
 import { metrics } from '../../metrics/index.js';
 import type { AtFirehoseEventType } from './AtIngressEvents.js';
+import type { RelayTagCounts } from '../../discovery/RelayTagCounts.js';
+import { hasPostCreateOp } from './AtIngressRelevancePolicy.js';
 import type { AtIngressRelevanceDecision, AtIngressRelevancePolicy } from './AtIngressRelevancePolicy.js';
 
 const RECENT_TTL_MS = 60 * 60 * 1000;
@@ -41,11 +43,17 @@ export class RelevanceAtFirehosePrefilter implements AtFirehosePrefilter {
     private readonly policy: AtIngressRelevancePolicy,
     private readonly now: () => number = Date.now,
     private readonly maxRecent = RECENT_MAX_REPOS,
+    /** Counts the hashtags of every new post that passes, kept or not (discovery/RelayTagCounts). */
+    private readonly tagCounts?: Pick<RelayTagCounts, 'observe'>,
   ) {}
 
   async classify(frame: PrefilterFrame): Promise<AtIngressRelevanceDecision | null> {
     if (!frame.did) return null;
     try {
+      if (this.tagCounts && frame.eventType === '#commit') {
+        const body = frame.body as Record<string, unknown> | null;
+        if (hasPostCreateOp(body?.['ops'])) this.tagCounts.observe(frame.did, body?.['blocks']);
+      }
       return await this.policy.classifyFrame({
         eventType: frame.eventType, did: frame.did, body: frame.body, peek: true,
       });

@@ -32,6 +32,25 @@ describe("trending", () => {
     expect(search.mock.calls[1]![0].body.aggs.tags.terms.include).toEqual(["eclipse", "news"].sort((a) => (a === "news" ? -1 : 1)));
   });
 
+  it("counts ATProto from everything the relays send, against each tag's usual day", async () => {
+    const top = vi.fn(async () => [
+      { tag: "art", people: 3000, usual: 2950 },
+      { tag: "eclipse", people: 400, usual: 5 },
+      { tag: "fresh", people: 900, usual: null },
+    ]);
+    const search = answers([bucket("eclipse", 12, 6, 2), bucket("fedi", 20, 9, 0)], []);
+    const trends = await new Trending({ content: { search }, cache: memoryCache(), relayTags: { top } }).list(10);
+    expect(trends.map(({ tag, people, posts, networks }) => ({ tag, people, posts, networks }))).toEqual([
+      { tag: "eclipse", people: 406, posts: null, networks: ["ap", "at"] },
+      { tag: "fedi", people: 9, posts: 20, networks: ["ap"] },
+      { tag: "art", people: 3000, posts: null, networks: ["at"] },
+      // Nothing to compare it with yet, so not a jump.
+      { tag: "fresh", people: 900, posts: null, networks: ["at"] },
+    ]);
+    const without = new Trending({ content: { search: answers([bucket("fedi", 20, 9, 0)], []) }, cache: memoryCache(), relayTags: { top: async () => { throw new Error("down"); } } });
+    expect(await without.list(5)).toHaveLength(1);
+  });
+
   it("adds Bluesky's as an extra, without repeats, and fills what ours leave free", async () => {
     const search = answers([bucket("a1", 9, 9, 0), bucket("a2", 8, 8, 0), bucket("a3", 7, 7, 0), bucket("a4", 6, 6, 0), bucket("a5", 5, 5, 0)], []);
     const trending = new Trending({ content: { search }, cache: memoryCache(), blueskyTrends: bluesky("A1", "Big Game", "Porn", "Storm", "Vote") });
@@ -57,7 +76,8 @@ describe("trending", () => {
   });
 
   it("scores a spike over an always busy tag, and reads odd trends safely", () => {
-    expect(trendScore(20, 0)).toBeGreaterThan(trendScore(30, 210));
+    expect(trendScore(20, 0)).toBeGreaterThan(trendScore(30, 30));
+    expect(trendScore(50, 1)).toBeGreaterThan(trendScore(3000, 2900));
     expect(parseBlueskyTrends({ trends: [{ topic: "#Cats" }, { displayName: " " }, 4, { displayName: "X", postCount: "many" }] }))
       .toEqual([
         { name: "#Cats", tag: "cats", people: null, posts: null, networks: ["at"], source: "bluesky" },

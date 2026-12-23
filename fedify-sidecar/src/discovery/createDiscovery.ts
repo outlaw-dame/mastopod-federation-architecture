@@ -20,6 +20,7 @@ import { AccountProfiles, type ProfileScreen } from "./AccountProfiles.js";
 import { NetworkSuggestions } from "./NetworkSuggestions.js";
 import { atActorSources, PeopleSearch } from "./PeopleSearch.js";
 import { PopularAccounts } from "./PopularAccounts.js";
+import type { RelayTagCounts } from "./RelayTagCounts.js";
 import { type ContentSearch, SuggestionService } from "./SuggestionService.js";
 import { Trending } from "./Trending.js";
 
@@ -64,6 +65,8 @@ export function createDiscovery(options: {
   profileScreen?: ProfileScreen;
   /** Valkey for the pack index (PackIndex); without it there are no pack suggestions. */
   packIndex?: PackIndex | null;
+  /** Hashtags counted across everything the ATProto relays send, for trending. */
+  relayTags?: Pick<RelayTagCounts, "top"> | null;
   logger?: Logger;
   env?: NodeJS.ProcessEnv;
 }): SuggestionService {
@@ -118,6 +121,7 @@ export function createDiscovery(options: {
     trending: new Trending({
       content: options.content,
       cache: options.cache,
+      relayTags: options.relayTags,
       blueskyTrends: env["DISCOVERY_BLUESKY_TRENDS"] === "false" ? null : appView,
       ...(Number.isFinite(minPeople) && minPeople >= 1 ? { minPeople } : {}),
       blockedTags: (env["DISCOVERY_TRENDING_BLOCKED_TAGS"] ?? "").split(",").map((tag) => tag.trim()).filter(Boolean),

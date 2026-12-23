@@ -1,15 +1,15 @@
 /**
  * Trending hashtags across the networks this server reads.
  *
- * Counted from public-content-v1, which holds what every connected ATProto
- * relay and every ActivityPub relay brought in, once per post however many
- * relays carried it. Relays can't be asked what is trending, and the intake is
- * filtered and sampled, so these are trends in what Paper sees, not totals for
- * the networks.
+ * ActivityPub is counted from public-content-v1, which holds what the relays and
+ * our own follows brought in. ATProto is counted from everything the connected
+ * relays send (RelayTagCounts), since only a small part of that is indexed;
+ * without those counts, from the index too. The fediverse numbers are what Paper
+ * sees, not totals for the network.
  *
- * A tag trends by how many different people used it in the last day, and by how
- * far that is above its usual week, so one busy account can't make a trend and
- * a tag that is always busy doesn't stay on top.
+ * A tag trends by how many different people used it in the last day compared
+ * with its usual day, so one busy account can't make a trend and a tag that is
+ * always busy doesn't stay on top.
  *
  * Bluesky's own trends (app.bsky.unspecced.getTrends) are added after ours, as
  * an extra: the method is unspecced and may change or go, and then the list is
@@ -18,10 +18,11 @@
 import { excludeHashtagOnly } from "../search/queries/HashtagOnlyPosts.js";
 import { hasSearchOptOutTag } from "../utils/searchConsent.js";
 import { asArray, record, type AppViewGet, type DiscoveryCache } from "./AccountConsent.js";
+import type { RelayTagCount, RelayTagCounts } from "./RelayTagCounts.js";
 import type { ContentSearch } from "./SuggestionService.js";
 
 export const MAX_TRENDS = 25;
-const CACHE_KEY = "discovery:trending:v1";
+const CACHE_KEY = "discovery:trending:v2";
 const TTL_SECONDS = 10 * 60;
 const CANDIDATE_TAGS = 200;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -54,10 +55,12 @@ const authorCounts = {
   },
 };
 
-/** How strongly a tag trends: people today, raised by how far they are above a usual day. Exported for tests. */
-export function trendScore(people: number, weekPeople: number): number {
-  const lift = Math.min(20, (people + 1) / (weekPeople / BASELINE_DAYS + 1));
-  return people * Math.log2(1 + lift);
+/**
+ * How strongly a tag trends: people today above its usual day, against how much a tag that size varies anyway.
+ * Exported for tests.
+ */
+export function trendScore(people: number, usual: number): number {
+  return (people - usual) / Math.sqrt(usual + 1);
 }
 
 /** Bluesky's trends to ours. Exported for tests. */
@@ -90,6 +93,8 @@ export class Trending {
     content: ContentSearch;
     contentIndex?: string;
     cache: DiscoveryCache;
+    /** ATProto hashtags across everything the relays send; left out, ATProto is counted from the index. */
+    relayTags?: Pick<RelayTagCounts, "top"> | null;
     /** Reads Bluesky's trends; left out, the list is ours alone. */
     blueskyTrends?: AppViewGet | null;
     minPeople?: number;
@@ -141,21 +146,41 @@ export class Trending {
 
   private async fromIndex(): Promise<Trend[]> {
     const now = (this.deps.now ?? Date.now)();
-    const today = await this.count(now - DAY_MS, now + 5 * 60_000, null);
+    const [indexed, relayed] = await Promise.all([
+      this.count(now - DAY_MS, now + 5 * 60_000, null),
+      (this.deps.relayTags?.top(CANDIDATE_TAGS) ?? Promise.resolve([])).catch((error): RelayTagCount[] => {
+        this.deps.logger?.warn("discovery: relay hashtag counts could not be read", { error: error instanceof Error ? error.message : String(error) });
+        return [];
+      }),
+    ]);
+    const relays = new Map(relayed.map((entry) => [entry.tag, entry]));
+    const today = new Map(indexed.map((entry) => [entry.tag, entry]));
+    for (const { tag } of relayed) if (!today.has(tag)) today.set(tag, { tag, posts: 0, ap: 0, at: 0 });
+
     const minPeople = this.deps.minPeople ?? DEFAULT_MIN_PEOPLE;
-    const busy = today.filter((entry) => entry.ap + entry.at >= minPeople && !this.isBlocked(entry.tag));
+    const busy = [...today.values()]
+      // The relays' count includes what was indexed.
+      .map((entry) => ({ ...entry, at: Math.max(entry.at, relays.get(entry.tag)?.people ?? 0), relay: relays.get(entry.tag) }))
+      .filter((entry) => entry.ap + entry.at >= minPeople && !this.isBlocked(entry.tag));
     if (!busy.length) return [];
     const week = new Map((await this.count(now - (BASELINE_DAYS + 1) * DAY_MS, now - DAY_MS, busy.map((entry) => entry.tag)))
-      .map((entry) => [entry.tag, entry.ap + entry.at]));
+      .map((entry) => [entry.tag, entry]));
     return busy
-      .map((entry) => ({ entry, score: trendScore(entry.ap + entry.at, week.get(entry.tag) ?? 0) }))
-      .sort((a, b) => b.score - a.score || a.entry.tag.localeCompare(b.entry.tag))
+      .map((entry) => {
+        const before = week.get(entry.tag);
+        const usualAp = (before?.ap ?? 0) / BASELINE_DAYS;
+        // In the relays' first day there is nothing to compare with: count ATProto as it usually is, not as a jump.
+        const usualAt = entry.relay ? entry.relay.usual ?? entry.at : (before?.at ?? 0) / BASELINE_DAYS;
+        return { entry, score: trendScore(entry.ap + entry.at, usualAp + usualAt) };
+      })
+      .sort((a, b) => b.score - a.score || b.entry.ap + b.entry.at - (a.entry.ap + a.entry.at) || a.entry.tag.localeCompare(b.entry.tag))
       .slice(0, MAX_TRENDS)
       .map(({ entry }) => ({
         name: `#${entry.tag}`,
         tag: entry.tag,
         people: entry.ap + entry.at,
-        posts: entry.posts,
+        // The relays' count is of people; how many posts that was is not known.
+        posts: entry.relay ? null : entry.posts,
         networks: [...(entry.ap ? ["ap" as const] : []), ...(entry.at ? ["at" as const] : [])],
         source: "relays" as const,
       }));
@@ -177,7 +202,7 @@ export class Trending {
             must_not: excludeHashtagOnly,
           },
         },
-        aggs: { tags: { terms: { field: "tags", size: CANDIDATE_TAGS, ...(only ? { include: only } : {}) }, aggs: authorCounts } },
+        aggs: { tags: { terms: { field: "tags", size: only ? only.length : CANDIDATE_TAGS, ...(only ? { include: only } : {}) }, aggs: authorCounts } },
       },
     });
     if (response.body?.timed_out === true) throw new Error("trend count timed out");
