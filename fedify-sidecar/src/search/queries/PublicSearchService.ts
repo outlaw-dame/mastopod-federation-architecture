@@ -128,7 +128,7 @@ export class DefaultPublicSearchService implements PublicSearchService {
     if (typeof input.query !== 'string' || !input.query.trim() || input.query.length > 512 ||
         CONTROL.test(input.query) || !Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 100 ||
         (input.cursor !== undefined && !isOpaqueCursor(input.cursor, LIMITS.maxTokenChars))) throw invalid();
-    const query = input.query.trim(), limit = input.limit;
+    const query = input.query.normalize('NFKC').trim(), limit = input.limit;
     const langs = strings(input.langs), tags = strings(input.tags);
     const clock = this.now();
     if (!Number.isSafeInteger(clock) || clock < 0 || clock > Number.MAX_SAFE_INTEGER - LIMITS.ttlMs) throw unavailable();

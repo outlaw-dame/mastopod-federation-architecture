@@ -34,6 +34,8 @@ export interface PublicContentDocument {
   };
 
   text: string;                       // normalized plaintext
+  /** text after Unicode NFKC, where that differs; for matching only. */
+  searchText?: string | null;
   contentKind?: 'post' | 'article';
   title?: string;
   summary?: string;

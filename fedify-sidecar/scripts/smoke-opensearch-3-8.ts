@@ -351,6 +351,7 @@ async function exerciseHashtagOnlyPosts(): Promise<void> {
 /** Trending counts and people search, as the explore endpoints run them. */
 async function exerciseDiscovery(): Promise<void> {
   const tag = 'os3trendsentinel';
+  const rising = 'os3risesentinel';
   const at = (hoursAgo: number) => new Date(Date.now() - hoursAgo * 3_600_000).toISOString();
   const posts = [
     // The hashtags beside it, in at least two posts, give the trend its category; the likes make a post popular.
@@ -360,15 +361,17 @@ async function exerciseDiscovery(): Promise<void> {
     { id: 'os3-trend-at-1', did: 'did:plc:os3trendone', hoursAgo: 3 },
     { id: 'os3-trend-at-2', did: 'did:plc:os3trendtwo', hoursAgo: 4 },
     { id: 'os3-trend-last-week', did: 'did:plc:os3trendtwo', hoursAgo: 72 },
+    // Nobody used this one last week, when the index did have posts from its network: it rises.
+    ...['a', 'b', 'c', 'd'].map(name => ({ id: `os3-rise-${name}`, did: `did:plc:os3rise${name}`, hoursAgo: 1, tags: [rising], langs: ['en'] })),
   ];
-  type Fixture = { id: string; hoursAgo: number; apUri?: string; did?: string; tags?: string[]; likes?: number };
+  type Fixture = { id: string; hoursAgo: number; apUri?: string; did?: string; tags?: string[]; langs?: string[]; likes?: number };
   const authorId = 'os3-people-author';
   const actorUri = 'https://example.test/users/os3-people';
   const cache = { get: async () => null, set: async () => 'OK' };
   try {
-    for (const { id, hoursAgo, tags, likes, ...author } of posts as Fixture[]) {
+    for (const { id, hoursAgo, tags, langs, likes, ...author } of posts as Fixture[]) {
       await contentStore.upsert(id, {
-        stableDocId: id, text: 'trend fixture', createdAt: at(hoursAgo), indexedAt: at(0), isDeleted: false, tags: tags ?? [tag],
+        stableDocId: id, text: 'trend fixture', createdAt: at(hoursAgo), indexedAt: at(0), isDeleted: false, tags: tags ?? [tag], ...(langs ? { langs } : {}),
         ...(likes ? { protocolPresence: ['ap'], ap: { objectUri: `https://example.test/${id}` }, engagement: { likeCount: likes, repostCount: 1 } } : {}),
         author: { canonicalId: author.did ?? author.apUri!, ...author },
       });
@@ -381,7 +384,11 @@ async function exerciseDiscovery(): Promise<void> {
     });
     await native.indices.refresh({ index: 'public-content-v1,public-author-v1' });
 
-    const trend = (await new Trending({ content: native as any, cache: cache as any }).list(25)).find((entry) => entry.tag === tag);
+    const trending = new Trending({ content: native as any, cache: cache as any, minPeople: 3 });
+    const risen = await trending.list(25);
+    assert(JSON.stringify(risen.find((entry) => entry.tag === rising)?.langs) === '["en"]', `a rising tag is missing or has no language: ${JSON.stringify(risen)}`);
+    assert(!risen.some((entry) => entry.tag === tag), 'a tag as busy as last week trends');
+    const trend = (await trending.popular(25)).find((entry) => entry.tag === tag);
     assert(trend?.people === 3 && trend.posts === 5, `trend counts are wrong: ${JSON.stringify(trend)}`);
     assert(JSON.stringify(trend!.networks) === JSON.stringify(['ap', 'at']), 'trend networks are wrong');
 

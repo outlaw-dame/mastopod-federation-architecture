@@ -5,9 +5,10 @@ import { CATEGORIES, CATEGORY_TAGS, categoryOf, categoryOfText } from "./Categor
 import { onePerPerson, rankTogether, topicKey } from "./CrossNetwork.js";
 import { FediverseTrends, type FediversePost, parseTrendPosts, parseTrendTags, trendServers } from "./FediverseTrends.js";
 import { KeptList } from "./KeptList.js";
-import { heat, PopularPosts } from "./PopularPosts.js";
+import { detectLanguage, languageCodes, mainLanguages, readersFirst } from "./Languages.js";
+import { heat, PopularPosts, reach } from "./PopularPosts.js";
 import { hasEngagementCreateOp, RelayPostCounts, subjectsInBlocks, writtenAt } from "./RelayPostCounts.js";
-import { RelayTagCounts } from "./RelayTagCounts.js";
+import { languagesInBlocks, RelayTagCounts } from "./RelayTagCounts.js";
 import { DEFAULT_TOPIC_TAGS } from "./TopicSample.js";
 
 const NOW = Date.parse("2026-12-23T18:00:00Z");
@@ -57,7 +58,23 @@ describe("likes and reposts counted from the relays", () => {
     expect(subjectsInBlocks(like(post, { via: { uri: `at://${did("b")}/app.bsky.feed.repost/3kabc`, cid: "x" } }))).toEqual([post]);
     expect(subjectsInBlocks(like(`at://${did("a")}/app.bsky.feed.generator/hot`))).toEqual([]);
     expect(hasEngagementCreateOp([{ action: "create", path: "app.bsky.feed.like/3k" }])).toBe(true);
-    expect(hasEngagementCreateOp([{ action: "delete", path: "app.bsky.feed.like/3k" }, { action: "create", path: "app.bsky.feed.post/3k" }, null])).toBe(false);
+    expect(hasEngagementCreateOp([{ action: "delete", path: "app.bsky.feed.like/3k" }, { action: "create", path: "app.bsky.graph.follow/3k" }, null])).toBe(false);
+  });
+
+  it("counts answers and quotes too, each person once however they react", async () => {
+    const [post, link] = [atUri(did("a"), 1), { $type: "app.bsky.richtext.facet#link", uri: "https://a.example/" }];
+    const reply = encode({ $type: "app.bsky.feed.post", text: "yes", facets: [{ features: [link] }], reply: { root: { uri: post, cid: "x" }, parent: { uri: post, cid: "x" } } });
+    const quote = encode({ $type: "app.bsky.feed.post", text: "this", embed: { $type: "app.bsky.embed.recordWithMedia", record: { record: { uri: post, cid: "x" } } } });
+    expect(hasEngagementCreateOp([{ action: "create", path: "app.bsky.feed.post/3k" }])).toBe(true);
+    expect(subjectsInBlocks(encode({ $type: "app.bsky.feed.post", text: "hi", facets: [{ features: [link] }] }))).toEqual([]);
+    const counts = new RelayPostCounts(fakeRedis(), { now: () => NOW });
+    for (let i = 0; i < 26; i++) {
+      const person = `did:plc:${String(i).padStart(24, "p")}`;
+      counts.observe(person, i % 2 ? reply : quote);
+      counts.observe(person, like(post));
+    }
+    await counts.flush();
+    expect(await counts.top(10, NOW - 36 * HOUR)).toEqual([{ uri: post, people: 26 }]);
   });
 
   it("reads when a post was written from its key", () => {
@@ -89,6 +106,34 @@ describe("likes and reposts counted from the relays", () => {
     await counts.flush();
     expect((await counts.top(5))[0]).toMatchObject({ tag: "tides", people: 6 });
   });
+
+  it("keeps the languages most people use a hashtag in", async () => {
+    const counts = new RelayTagCounts(fakeRedis(), { now: () => NOW });
+    const post = (langs?: string[]) => encode({ $type: "app.bsky.feed.post", text: "#tides", tags: ["tides"], ...(langs ? { langs } : {}) });
+    expect(languagesInBlocks(post(["pt-BR", "en"]))).toEqual(["pt", "en"]);
+    expect(languagesInBlocks(post())).toEqual([]);
+    for (let i = 0; i < 20; i++) counts.observe(`did:plc:ja${i}`, post(["ja"]));
+    for (let i = 0; i < 8; i++) counts.observe(`did:plc:en${i}`, post(["en-GB"]));
+    // Too few of the hashtag's people to call it theirs.
+    for (let i = 0; i < 5; i++) counts.observe(`did:plc:de${i}`, post(["de"]));
+    await counts.flush();
+    expect(await counts.top(5)).toEqual([{ tag: "tides", people: 33, usual: null, langs: ["ja", "en"] }]);
+  });
+
+  it("gives the hashtags most people use as well as those furthest above their usual level", async () => {
+    const redis = fakeRedis();
+    let now = NOW - 48 * HOUR;
+    const counts = new RelayTagCounts(redis, { now: () => now });
+    const use = async (tag: string, people: number) => {
+      for (let i = 0; i < people; i++) counts.observe(`did:plc:${tag}${i}`, encode({ $type: "app.bsky.feed.post", text: "", tags: [tag] }));
+      await counts.flush();
+    };
+    for (; now < NOW; now += 6 * HOUR) await use("always", 60);
+    now = NOW;
+    await use("always", 60);
+    await use("jump", 20);
+    expect((await counts.top(1)).map((entry) => entry.tag).sort()).toEqual(["always", "jump"]);
+  });
 });
 
 describe("trends of fediverse servers", () => {
@@ -108,7 +153,7 @@ describe("trends of fediverse servers", () => {
   });
 
   it("takes public first posts without a warning", () => {
-    expect(parseTrendPosts([status()])).toEqual([expect.objectContaining({ uri: "https://a.example/users/ada/statuses/1", actorUri: "https://a.example/users/ada", engagement: 50, tags: ["art"] })]);
+    expect(parseTrendPosts([status({ replies_count: 7, quotes_count: 2, language: "en", card: { title: "Tides explained" } })])).toEqual([expect.objectContaining({ uri: "https://a.example/users/ada/statuses/1", actorUri: "https://a.example/users/ada", shares: 50, talk: 9, tags: ["art"], langs: ["en"], text: expect.stringMatching(/Hi\s+Tides explained$/u) })]);
     expect(parseTrendPosts([
       status({ sensitive: true }), status({ spoiler_text: "CW" }), status({ in_reply_to_id: "3" }), status({ visibility: "unlisted" }), status({ uri: "http://a.example/1" }),
       status({}, { discoverable: false }), status({}, { limited: true }), status({}, { uri: undefined }), null,
@@ -183,8 +228,8 @@ describe("a kept list", () => {
 });
 
 describe("popular posts", () => {
-  const ap = (name: string, engagement: number, hoursAgo = 2, extra: Partial<FediversePost> = {}): FediversePost => ({
-    uri: `https://a.example/${name}/1`, url: `https://a.example/@${name}/1`, actorUri: `https://a.example/${name}`, createdAt: NOW - hoursAgo * HOUR, engagement, tags: [], text: "", ...extra,
+  const ap = (name: string, shares: number, hoursAgo = 2, extra: Partial<FediversePost> = {}): FediversePost => ({
+    uri: `https://a.example/${name}/1`, url: `https://a.example/@${name}/1`, actorUri: `https://a.example/${name}`, createdAt: NOW - hoursAgo * HOUR, shares, talk: 0, tags: [], langs: [], text: "", ...extra,
   });
   const view = (uri: string, likeCount: number, extra: Record<string, unknown> = {}, record: Record<string, unknown> = {}, author: Record<string, unknown> = {}) => ({
     uri, likeCount, repostCount: 0, labels: [], author: { did: uri.split("/")[2], handle: "x.example", labels: [], ...author },
@@ -263,8 +308,54 @@ describe("popular posts", () => {
   });
 
   it("weighs people against age, and keeps one post per author", async () => {
-    expect(heat(100, NOW - 6 * HOUR, NOW)).toBeCloseTo(heat(49.5, NOW, NOW), 5);
+    expect(heat(100, NOW - 3 * HOUR, NOW)).toBeCloseTo(heat(49.5, NOW, NOW), 5);
     const { popular } = setup({ served: [ap("ada", 60), ap("ada", 90, 1, { uri: "https://a.example/ada/2" })] });
     expect((await popular.list(10)).map((p) => p.uri)).toEqual(["https://a.example/ada/2"]);
+  });
+
+  it("lets replies and quotes add to a post, never carry it", async () => {
+    expect(reach({ shares: 400, talk: 0 })).toBe(400);
+    expect(reach({ shares: 400, talk: 100 })).toBe(500);
+    // An argument: hundreds of replies, hardly a like.
+    expect(reach({ shares: 20, talk: 900 })).toBe(40);
+    const [quiet, talked, fight] = [atUri(did("a"), 2), atUri(did("b"), 2), atUri(did("c"), 2)];
+    const { popular } = setup({ views: [view(fight, 30, { replyCount: 2000 }), view(quiet, 400), view(talked, 300, { replyCount: 90, quoteCount: 60 })] });
+    expect((await popular.list(10)).map((p) => p.uri)).toEqual([talked, quiet, fight]);
+  });
+
+  it("puts the reader's languages first, and holds back nothing it isn't sure of", async () => {
+    const [ja, en, unsure] = [atUri(did("a"), 2), atUri(did("b"), 2), atUri(did("c"), 2)];
+    const { popular } = setup({ views: [
+      view(ja, 900, {}, { langs: ["ja"] }), view(unsure, 500, {}, { text: "lol" }),
+      view(en, 100, {}, { text: "The museum opens its new exhibition about deep sea exploration tomorrow morning" }),
+    ] });
+    expect((await popular.list(10)).map((p) => [p.uri, p.langs])).toEqual([[ja, ["ja"]], [unsure, []], [en, ["en"]]]);
+    expect((await popular.list(10, null, ["en"])).map((p) => p.uri)).toEqual([unsure, en, ja]);
+    expect((await popular.list(1, null, ["en"])).map((p) => p.uri)).toEqual([unsure]);
+  });
+
+  it("sorts a post by the title of the page it links to", async () => {
+    const uri = atUri(did("a"), 2);
+    const { popular } = setup({ views: [view(uri, 90, {}, { text: "Finally!", embed: { $type: "app.bsky.embed.external", external: { uri: "https://a.example", title: "NBA and NFL set Christmas schedule" } } })] });
+    expect((await popular.list(10))[0]!.category).toBe("sports");
+  });
+});
+
+describe("languages", () => {
+  it("reads codes safely", () => {
+    expect(languageCodes(["pt-BR", "PT", "nb", "zh-Hant-TW", "und", "", 4, "not a language"])).toEqual(["pt", "no", "zh"]);
+    expect(languageCodes("en")).toEqual([]);
+  });
+
+  it("names a language only when the text is clear about it", async () => {
+    expect(await detectLanguage("Das Museum eröffnet morgen früh seine neue Ausstellung über die Tiefsee")).toBe("de");
+    for (const unclear of ["", "lol", "https://a.example/wiadomosci/polska #news @someone.example", "🎉🎉🎉"]) expect(await detectLanguage(unclear)).toBeNull();
+  });
+
+  it("keeps a topic's main languages, and the order within each group", () => {
+    expect(mainLanguages([["en", 50], ["en-GB", 10], ["ja", 30], ["de", 5]])).toEqual(["en", "ja"]);
+    const items = [{ id: 1, langs: ["ja"] }, { id: 2, langs: [] }, { id: 3, langs: ["ja", "en"] }, { id: 4, langs: ["en"] }];
+    expect(readersFirst(items, ["en"]).map((item) => item.id)).toEqual([2, 3, 4, 1]);
+    expect(readersFirst(items, [])).toEqual(items);
   });
 });

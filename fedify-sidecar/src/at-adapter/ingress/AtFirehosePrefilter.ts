@@ -46,7 +46,7 @@ export class RelevanceAtFirehosePrefilter implements AtFirehosePrefilter {
     private readonly maxRecent = RECENT_MAX_REPOS,
     /** Counts the hashtags of every new post that passes, kept or not (discovery/RelayTagCounts). */
     private readonly tagCounts?: Pick<RelayTagCounts, 'observe'>,
-    /** Counts who likes and reposts what, for popular posts (discovery/RelayPostCounts). */
+    /** Counts who likes, reposts, answers and quotes what, for popular posts (discovery/RelayPostCounts). */
     private readonly postCounts?: Pick<RelayPostCounts, 'observe'>,
   ) {}
 

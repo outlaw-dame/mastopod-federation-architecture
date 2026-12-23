@@ -10,9 +10,18 @@
  * then put together by place (rankTogether). A topic on both networks is one
  * entry, and doing well on both puts it first.
  *
- * A tag trends by how many different people used it in the last day compared
- * with its usual day, so one busy account can't make a trend and a tag that is
- * always busy doesn't stay on top. Bridged copies are left out of the counts.
+ * Two lists come out, because they answer different questions:
+ *  - trending (list): only what clearly rises, by how many different people used
+ *    it in the last day compared with its usual day (clearRise). One busy account
+ *    can't make a trend, a tag that is always busy isn't one, and a tag there is
+ *    nothing to compare with isn't one yet.
+ *  - popular (popular): the hashtags most people use now, rising or not.
+ * Bridged copies are left out of the counts.
+ *
+ * Our own index only knows the servers we read, so its usual level is raised by
+ * as much as the index grew: a new relay is not a surge.
+ *
+ * A reader's own languages come first when the app names them (Languages).
  *
  * Each trend gets a category (Categories): from the hashtag itself, else from the
  * hashtags people post it with.
@@ -27,6 +36,7 @@ import { asArray, record, type AppViewGet, type DiscoveryCache } from "./Account
 import { CATEGORIZED_TAGS, categoryFromBluesky, categoryOf, type Category } from "./Categories.js";
 import { rankTogether, topicKey } from "./CrossNetwork.js";
 import type { FediverseTag, FediverseTrends } from "./FediverseTrends.js";
+import { languageCodes, mainLanguages, readersFirst } from "./Languages.js";
 import { KeptList } from "./KeptList.js";
 import type { RelayTagCount, RelayTagCounts } from "./RelayTagCounts.js";
 import type { ContentSearch } from "./SuggestionService.js";
@@ -39,7 +49,12 @@ const KEEP_SECONDS = 60 * 60;
 const CANDIDATE_TAGS = 200;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const BASELINE_DAYS = 7;
-const DEFAULT_MIN_PEOPLE = 3;
+/** As Mastodon asks before a hashtag trends. */
+const DEFAULT_MIN_PEOPLE = 5;
+/** A rise is this many times the usual day... */
+const RISE_FACTOR = 2;
+/** ...and further above it than a tag that size varies by itself. */
+const MIN_RISE_SCORE = 2;
 /** Bluesky's trends get at most this share of the list when ours could fill it. */
 const EXTRA_SHARE = 0.2;
 /** Not shown as trends; still found by searching for them. */
@@ -57,12 +72,18 @@ export interface Trend {
   category: Category | null;
   /** relays: counted by us, on either network. bluesky: Bluesky's own trends. */
   source: "relays" | "bluesky";
+  /** The languages most people post it in; empty when not known. */
+  langs: string[];
 }
 
-/** One network's count of a topic; `tag` is the spelling most people use there. */
-interface NetworkTopic { tag: string; people: number; usual: number | null }
+interface TrendLists { trending: Trend[]; popular: Trend[] }
 
-interface TagCount { tag: string; posts: number; ap: number; at: number }
+/** One network's count of a topic; `tag` is the spelling most people use there. */
+interface NetworkTopic { tag: string; people: number; usual: number | null; langs?: string[] }
+
+interface TagCount { tag: string; posts: number; ap: number; at: number; langs: [string, number][] }
+/** People using any hashtag in a day; null when the index didn't say. */
+interface Everyone { ap: number | null; at: number | null }
 
 const authorCounts = {
   // Bridgy's actors are ATProto accounts, counted there.
@@ -79,6 +100,11 @@ const authorCounts = {
  */
 export function trendScore(people: number, usual: number): number {
   return (people - usual) / Math.sqrt(usual + 1);
+}
+
+/** Whether a tag clearly rises: at least twice its usual day, and by more than chance. Exported for tests. */
+export function clearRise(people: number, usual: number | null): boolean {
+  return usual !== null && people >= usual * RISE_FACTOR && trendScore(people, usual) >= MIN_RISE_SCORE;
 }
 
 /** Bluesky's trends to ours. Exported for tests. */
@@ -99,13 +125,14 @@ export function parseBlueskyTrends(body: unknown): Trend[] {
       networks: ["at"],
       category: categoryFromBluesky(entry!["category"]),
       source: "bluesky",
+      langs: [],
     });
   }
   return out;
 }
 
 export class Trending {
-  private readonly kept: KeptList<Trend[]>;
+  private readonly kept: KeptList<TrendLists>;
   private readonly blocked: ReadonlySet<string>;
 
   constructor(private readonly deps: {
@@ -126,7 +153,7 @@ export class Trending {
     this.blocked = new Set([...ADULT_TAGS, ...(deps.blockedTags ?? [])].map(topicKey));
     this.kept = new KeptList({
       cache: deps.cache,
-      key: "discovery:trending:v3",
+      key: "discovery:trending:v4",
       freshMs: FRESH_MS,
       keepSeconds: KEEP_SECONDS,
       build: () => this.read(),
@@ -135,14 +162,17 @@ export class Trending {
     });
   }
 
-  /** The trends now, best first, of one category when asked. Throws only when neither source answers. */
-  async list(limit: number, category: Category | null = null): Promise<Trend[]> {
-    const size = Math.max(1, Math.min(MAX_TRENDS, Math.floor(limit) || 10));
-    const all = await this.kept.get();
-    return mix(category ? all.filter((trend) => trend.category === category) : all, size);
+  /** What clearly rises now, best first, of one category when asked. Throws only when neither source answers. */
+  async list(limit: number, category: Category | null = null, languages: readonly string[] = []): Promise<Trend[]> {
+    return mix(readersFirst(pick((await this.kept.get()).trending, category), languages), sizeOf(limit));
   }
 
-  private async read(): Promise<{ value: Trend[]; complete: boolean }> {
+  /** The hashtags most people use now, rising or not. */
+  async popular(limit: number, category: Category | null = null, languages: readonly string[] = []): Promise<Trend[]> {
+    return readersFirst(pick((await this.kept.get()).popular, category), languages).slice(0, sizeOf(limit));
+  }
+
+  private async read(): Promise<{ value: TrendLists; complete: boolean }> {
     const [ours, extra] = await Promise.allSettled([
       this.counted(),
       this.deps.blueskyTrends ? this.deps.blueskyTrends("app.bsky.unspecced.getTrends", { limit: "10" }).then(parseBlueskyTrends) : Promise.resolve([]),
@@ -150,7 +180,7 @@ export class Trending {
     if (ours.status === "rejected") this.warn("index", ours.reason);
     if (extra.status === "rejected") this.warn("bluesky", extra.reason);
     if (ours.status === "rejected" && (extra.status === "rejected" || extra.value.length === 0)) throw new Error("trends unavailable");
-    const mine = ours.status === "fulfilled" ? ours.value : [];
+    const { trending: mine, popular } = ours.status === "fulfilled" ? ours.value : { trending: [], popular: [] };
     const known = new Map(mine.map((trend) => [topicKey(trend.name), trend]));
     const others: Trend[] = [];
     for (const trend of extra.status === "fulfilled" ? extra.value : []) {
@@ -165,7 +195,7 @@ export class Trending {
       if (same.source === "relays" && !same.networks.includes("at")) same.networks.push("at");
       same.category ??= trend.category;
     }
-    return { value: [...mine, ...others], complete: ours.status === "fulfilled" && extra.status === "fulfilled" };
+    return { value: { trending: [...mine, ...others], popular }, complete: ours.status === "fulfilled" && extra.status === "fulfilled" };
   }
 
   private isBlocked(tag: string): boolean {
@@ -178,10 +208,10 @@ export class Trending {
     });
   }
 
-  private async counted(): Promise<Trend[]> {
+  private async counted(): Promise<TrendLists> {
     const now = (this.deps.now ?? Date.now)();
-    const [indexed, relayed, served] = await Promise.all([
-      this.count(now - DAY_MS, now + 5 * 60_000, null),
+    const [today, relayed, served] = await Promise.all([
+      this.today(now),
       (this.deps.relayTags?.top(CANDIDATE_TAGS) ?? Promise.resolve([])).catch((error): RelayTagCount[] => {
         this.warn("relay hashtag counts", error);
         return [];
@@ -191,38 +221,40 @@ export class Trending {
         return [];
       }),
     ]);
-    if (!indexed.length && !relayed.length && !served.length) return [];
-    const week = indexed.length
-      ? new Map((await this.count(now - (BASELINE_DAYS + 1) * DAY_MS, now - DAY_MS, indexed.map((entry) => entry.tag))).map((entry) => [entry.tag, entry]))
-      : new Map<string, TagCount>();
+    const indexed = today.tags;
+    if (!indexed.length && !relayed.length && !served.length) return { trending: [], popular: [] };
+    const usual = indexed.length ? await this.usualDay(now, indexed.map((entry) => entry.tag), today.everyone) : null;
 
     const fediverse = this.topics([
       ...indexed.filter((entry) => entry.ap > 0)
-        .map((entry) => ({ tag: entry.tag, people: entry.ap, usual: (week.get(entry.tag)?.ap ?? 0) / BASELINE_DAYS })),
+        .map((entry) => ({ tag: entry.tag, people: entry.ap, usual: usual?.(entry.tag, "ap") ?? null, langs: mainLanguages(entry.langs) })),
       ...served,
     ]);
     const atproto = this.topics([
       ...indexed.filter((entry) => entry.at > 0)
-        .map((entry) => ({ tag: entry.tag, people: entry.at, usual: (week.get(entry.tag)?.at ?? 0) / BASELINE_DAYS })),
+        .map((entry) => ({ tag: entry.tag, people: entry.at, usual: usual?.(entry.tag, "at") ?? null, langs: mainLanguages(entry.langs) })),
       ...relayed,
     ]);
     const minPeople = this.deps.minPeople ?? DEFAULT_MIN_PEOPLE;
     const enough = (key: string) => (fediverse.get(key)?.people ?? 0) + (atproto.get(key)?.people ?? 0) >= minPeople;
-    // What rises on either network goes first; what is only busy, or has nothing to be compared with, after it.
-    const order = (rising: boolean) => rankTogether(...[fediverse, atproto].map((topics) => [...topics]
-      .map(([key, topic]) => ({ key, people: topic.people, score: topic.usual === null ? 0 : trendScore(topic.people, topic.usual) }))
-      .filter((entry) => enough(entry.key) && (entry.score > 0) === rising)
-      .sort((a, b) => b.score - a.score || b.people - a.people || a.key.localeCompare(b.key))
-      .map((entry) => entry.key)));
+    const order = (score: (topic: NetworkTopic) => number | null) => rankTogether(...[fediverse, atproto].map((topics) => [...topics]
+      .flatMap(([key, topic]) => {
+        const value = enough(key) ? score(topic) : null;
+        return value === null ? [] : [{ key, people: topic.people, value }];
+      })
+      .sort((a, b) => b.value - a.value || b.people - a.people || a.key.localeCompare(b.key))
+      .map((entry) => entry.key))).slice(0, POOL);
+    const rising = order((topic) => (clearRise(topic.people, topic.usual) ? trendScore(topic.people, topic.usual!) : null));
+    const most = order((topic) => topic.people);
 
     const postsOf = new Map(indexed.map((entry) => [entry.tag, entry.posts]));
     // The relays and the servers count people; how many posts that was is not known.
     const countedElsewhere = new Set([...relayed, ...served].map((entry) => topicKey(entry.tag)));
-    const trends = [...new Set([...order(true), ...order(false)])].slice(0, POOL).map((key): Trend => {
+    const trends = new Map([...new Set([...rising, ...most])].map((key): [string, Trend] => {
       const ap = fediverse.get(key);
       const at = atproto.get(key);
       const tag = (at?.people ?? 0) > (ap?.people ?? 0) ? at!.tag : ap!.tag;
-      return {
+      return [key, {
         name: `#${tag}`,
         tag,
         people: (ap?.people ?? 0) + (at?.people ?? 0),
@@ -230,10 +262,11 @@ export class Trending {
         networks: [...(ap ? ["ap" as const] : []), ...(at ? ["at" as const] : [])],
         category: categoryOf([tag, key]),
         source: "relays",
-      };
-    });
-    await this.categorize(trends, now).catch((error) => this.warn("categories", error));
-    return trends;
+        langs: languageCodes([...new Set([...(at?.langs ?? []), ...(ap?.langs ?? [])])]),
+      }];
+    }));
+    await this.categorize([...trends.values()], now).catch((error) => this.warn("categories", error));
+    return { trending: rising.map((key) => trends.get(key)!), popular: most.map((key) => ({ ...trends.get(key)! })) };
   }
 
   /** One network's topics by key: the spelling, and the source, with the most people. Counts are not added up: they overlap. */
@@ -287,7 +320,52 @@ export class Trending {
     for (const trend of open) trend.category = categoryOf(beside.get(trend.tag!) ?? []);
   }
 
-  private async count(from: number, to: number, only: string[] | null): Promise<TagCount[]> {
+  /** Hashtags of the last day, with who uses them and in which languages. */
+  private async today(now: number): Promise<{ tags: TagCount[]; everyone: Everyone }> {
+    const aggregations = await this.aggregate(now - DAY_MS, now + 5 * 60_000, {
+      ...authorCounts,
+      tags: { terms: { field: "tags", size: CANDIDATE_TAGS }, aggs: { ...authorCounts, langs: { terms: { field: "langs", size: 10 } } } },
+    });
+    return {
+      everyone: { ap: peopleIn(aggregations?.ap), at: peopleIn(aggregations?.at) },
+      tags: asArray(aggregations?.tags?.buckets).flatMap((raw) => {
+        const bucket = record(raw) as any;
+        if (typeof bucket?.key !== "string") return [];
+        return [{
+          tag: bucket.key,
+          posts: Number(bucket.doc_count) || 0,
+          ap: peopleIn(bucket.ap) ?? 0,
+          at: peopleIn(bucket.at) ?? 0,
+          langs: asArray(bucket.langs?.buckets).map((item: any): [string, number] => [String(item?.key), Number(item?.doc_count) || 0]),
+        }];
+      }),
+    };
+  }
+
+  /**
+   * How many people use each tag on a usual day of the week before, raised by as much as the index grew since.
+   * Counted day by day: someone who posts a tag every day is one of its people every day. Null for a network the
+   * index held nothing of.
+   */
+  private async usualDay(now: number, tags: string[], today: Everyone): Promise<(tag: string, network: "ap" | "at") => number | null> {
+    const from = now - (BASELINE_DAYS + 1) * DAY_MS;
+    const days = { date_histogram: { field: "createdAt", fixed_interval: "24h", offset: `${from % DAY_MS}ms` }, aggs: authorCounts };
+    const aggregations = await this.aggregate(from, now - DAY_MS, {
+      days,
+      tags: { terms: { field: "tags", size: tags.length, include: tags }, aggs: { days } },
+    });
+    const usual = (buckets: unknown, network: "ap" | "at") =>
+      asArray(buckets).reduce<number>((sum, day) => sum + (peopleIn((day as any)?.[network]) ?? 0), 0) / BASELINE_DAYS;
+    const byTag = new Map(asArray(aggregations?.tags?.buckets).map((bucket: any) => [bucket?.key, bucket?.days?.buckets]));
+    const growth = (network: "ap" | "at"): number | null => {
+      const before = usual(aggregations?.days?.buckets, network);
+      return before > 0 ? Math.max(1, (today[network] ?? 0) / before) : null;
+    };
+    const grew = { ap: growth("ap"), at: growth("at") };
+    return (tag, network) => (grew[network] === null ? null : usual(byTag.get(tag), network) * grew[network]);
+  }
+
+  private async aggregate(from: number, to: number, aggs: Record<string, unknown>): Promise<any> {
     const response = await this.deps.content.search({
       index: this.deps.contentIndex ?? "public-content-v1",
       body: {
@@ -296,29 +374,30 @@ export class Trending {
         query: {
           bool: {
             filter: [
-              only ? { terms: { tags: only } } : { exists: { field: "tags" } },
+              { exists: { field: "tags" } },
               { term: { isDeleted: false } },
               { range: { createdAt: { gte: new Date(from).toISOString(), lt: new Date(to).toISOString() } } },
             ],
             must_not: excludeHashtagOnly,
           },
         },
-        aggs: { tags: { terms: { field: "tags", size: only ? only.length : CANDIDATE_TAGS, ...(only ? { include: only } : {}) }, aggs: authorCounts } },
+        aggs,
       },
     });
     if (response.body?.timed_out === true) throw new Error("trend count timed out");
-    return asArray(response.body?.aggregations?.tags?.buckets).flatMap((raw) => {
-      const bucket = record(raw) as any;
-      if (typeof bucket?.key !== "string") return [];
-      return [{
-        tag: bucket.key,
-        posts: Number(bucket.doc_count) || 0,
-        ap: Number(bucket.ap?.people?.value) || 0,
-        at: Number(bucket.at?.people?.value) || 0,
-      }];
-    });
+    return response.body?.aggregations;
   }
 }
+
+/** The people of one network in an aggregation (authorCounts). */
+function peopleIn(network: any): number | null {
+  const value = Number(network?.people?.value);
+  return Number.isFinite(value) ? value : null;
+}
+
+const pick = (trends: Trend[], category: Category | null) => (category ? trends.filter((trend) => trend.category === category) : trends);
+
+const sizeOf = (limit: number) => Math.max(1, Math.min(MAX_TRENDS, Math.floor(limit) || 10));
 
 /** Ours first, then Bluesky's in the places kept for them, or in any ours leave free. */
 function mix(all: Trend[], size: number): Trend[] {

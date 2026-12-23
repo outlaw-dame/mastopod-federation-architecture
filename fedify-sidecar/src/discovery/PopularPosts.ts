@@ -2,20 +2,25 @@
  * Popular posts from both networks, as one list.
  *
  * Where candidates come from:
- *  - ATProto: the posts most people liked or reposted across every connected
- *    relay (RelayPostCounts). Their current counts and labels are read from the
+ *  - ATProto: the posts most people liked, reposted, answered or quoted across every
+ *    connected relay (RelayPostCounts). Their current counts and labels are read from the
  *    AppView; a post whose labels can't be read is not shown.
  *  - The fediverse: what large servers trend (FediverseTrends), and the posts in
  *    our own index whose servers state enough likes and boosts.
  *
  * Within a network a post ranks by how many people it reached, halved every
- * HALF_LIFE_HOURS. The two orders are put together by place, never by count, so
- * the larger network doesn't fill the list (rankTogether). A bridged copy is
- * folded into its original, and each author has at most one post.
+ * HALF_LIFE_HOURS. Likes and reposts carry it; replies and quotes add to that,
+ * but never more than the likes and reposts themselves, so a post nobody replies
+ * to can lead the list and an argument alone can't (reach). The two orders are
+ * put together by place, never by count, so the larger network doesn't fill the
+ * list (rankTogether). A bridged copy is folded into its original, and each
+ * author has at most one post.
  *
  * Only first posts without a content warning, by authors who pass the consent
  * check suggestions use. This server's moderation applies each time the list is
- * read. Each viewer's blocks, mutes and filters are the app's to apply.
+ * read. A reader's own languages come first when the app names them: what the
+ * author declared, or what the text clearly is (Languages). Each viewer's blocks,
+ * mutes and filters are the app's to apply.
  *
  * The answer is addresses, not content: `bring` has each post read from its
  * author's own server, the way a thread's posts are, and the app shows its copy.
@@ -26,6 +31,7 @@ import { screenRefuses, type ProfileScreen } from "./AccountProfiles.js";
 import { categoryOf, categoryOfText, type Category } from "./Categories.js";
 import { originalOfBridgedPost, rankTogether } from "./CrossNetwork.js";
 import type { FediverseTrends } from "./FediverseTrends.js";
+import { detectLanguage, languageCodes, readersFirst } from "./Languages.js";
 import { KeptList } from "./KeptList.js";
 import type { RelayPostCounts } from "./RelayPostCounts.js";
 import type { ContentSearch } from "./SuggestionService.js";
@@ -36,11 +42,10 @@ const FRESH_MS = 10 * 60 * 1000;
 const KEEP_SECONDS = 60 * 60;
 const HOUR_MS = 60 * 60 * 1000;
 const MAX_AGE_MS = 36 * HOUR_MS;
-const HALF_LIFE_HOURS = 6;
+const HALF_LIFE_HOURS = 3;
 /** Likes and boosts a post in our index needs; Mastodon trends from five as well. */
 const MIN_ENGAGEMENT = 5;
 const AT_CANDIDATES = 150;
-const AT_READ = 75;
 const POSTS_PER_REQUEST = 25;
 const CONCURRENCY = 6;
 const BRING_CONCURRENCY = 3;
@@ -60,19 +65,36 @@ export interface PopularPost {
   category: Category | null;
   /** The networks it is on; both when a bridged copy was seen. */
   networks: ("ap" | "at")[];
+  /** Its languages; empty when not known. */
+  langs: string[];
 }
 
-interface Candidate {
+/** What a post collected: likes and reposts, and replies and quotes. */
+export interface Engagement { shares: number; talk: number }
+
+interface Candidate extends Engagement {
   protocol: "ap" | "at";
   uri: string;
   url: string | null;
   author: string;
   createdAt: number;
-  engagement: number;
   tags: string[];
+  langs: string[];
+  /** Its words, and the title of the page it links to. */
   text: string;
   bridged: boolean;
 }
+
+/**
+ * How far a post reached. Replies and quotes can at most double it: a much liked post needs none, and one that
+ * draws replies but few likes is more often an argument than popular. Exported for tests.
+ */
+export function reach({ shares, talk }: Engagement): number {
+  return shares + Math.min(shares, talk);
+}
+
+const larger = (a: Engagement | undefined, b: Engagement): Engagement =>
+  ({ shares: Math.max(a?.shares ?? 0, b.shares), talk: Math.max(a?.talk ?? 0, b.talk) });
 
 /** How popular a post is now: a doubling of people makes up for HALF_LIFE_HOURS of age. Exported for tests. */
 export function heat(engagement: number, createdAt: number, now: number): number {
@@ -87,6 +109,12 @@ const labelled = (subject: Record<string, unknown> | null | undefined): boolean 
 function tagsOf(post: Record<string, unknown>): string[] {
   const inText = asArray(post["facets"]).flatMap((facet) => asArray(record(facet)?.["features"])).map((feature) => record(feature)?.["tag"]);
   return [...asArray(post["tags"]), ...inText].filter((tag): tag is string => typeof tag === "string").slice(0, 20);
+}
+
+/** The title of the page a post record links to, with or without a quoted post beside it. */
+function linkTitle(post: Record<string, unknown>): unknown {
+  const embed = record(post["embed"]);
+  return record(embed?.["external"] ?? record(embed?.["media"])?.["external"])?.["title"];
 }
 
 export class PopularPosts {
@@ -110,7 +138,7 @@ export class PopularPosts {
   }) {
     this.kept = new KeptList({
       cache: deps.cache,
-      key: "discovery:popular-posts:v1",
+      key: "discovery:popular-posts:v2",
       freshMs: FRESH_MS,
       keepSeconds: KEEP_SECONDS,
       build: () => this.build(),
@@ -119,12 +147,12 @@ export class PopularPosts {
     });
   }
 
-  /** Popular posts now, best first, of one category when asked. */
-  async list(limit: number, category: Category | null = null): Promise<PopularPost[]> {
+  /** Popular posts now, best first, of one category when asked, with the reader's languages before others. */
+  async list(limit: number, category: Category | null = null, languages: readonly string[] = []): Promise<PopularPost[]> {
     const size = Math.max(1, Math.min(MAX_POPULAR, Math.floor(limit) || 20));
     const all = (await this.kept.get()).filter((post) => !category || post.category === category);
     const refused = await Promise.all(all.map((post) => screenRefuses(this.deps.screen, post.author, this.deps.logger)));
-    return all.filter((_, index) => !refused[index]).slice(0, size);
+    return readersFirst(all.filter((_, index) => !refused[index]), languages).slice(0, size);
   }
 
   private async build(): Promise<{ value: PopularPost[]; complete: boolean }> {
@@ -141,7 +169,7 @@ export class PopularPosts {
 
     const fediverse = new Map<string, Candidate>();
     /** ATProto posts whose fediverse copy was seen, with what it collected there. */
-    const copies = new Map<string, number>();
+    const copies = new Map<string, Engagement>();
     for (const post of [
       ...(served.status === "fulfilled" ? served.value.map((entry): Candidate => ({ protocol: "ap", author: entry.actorUri, bridged: false, ...entry })) : []),
       ...(indexed.status === "fulfilled" ? indexed.value : []),
@@ -149,31 +177,37 @@ export class PopularPosts {
       if (now - post.createdAt > MAX_AGE_MS || post.createdAt > now + 5 * 60_000) continue;
       const original = originalOfBridgedPost(post.uri);
       if (original) {
-        copies.set(original, Math.max(copies.get(original) ?? 0, post.engagement));
+        copies.set(original, larger(copies.get(original), post));
         continue;
       }
       // Servers count the same people: the largest count stands.
       const known = fediverse.get(post.uri);
       if (!known) fediverse.set(post.uri, post);
-      else known.engagement = Math.max(known.engagement, post.engagement);
+      else Object.assign(known, larger(known, post));
     }
 
     const wanted = [...new Set([...copies.keys(), ...(relayed.status === "fulfilled" ? relayed.value.map((post) => post.uri) : [])])];
-    const { posts: atproto, complete: atRead } = await this.readAt(wanted.slice(0, AT_READ), copies, now);
+    const { posts: atproto, complete: atRead } = await this.readAt(wanted.slice(0, AT_CANDIDATES), copies, now);
     const byUrl = new Map([...fediverse.values()].flatMap((post) => [[post.uri, post] as const, ...(post.url ? [[post.url, post] as const] : [])]));
     const native = atproto.filter(({ post, originalUrl }) => {
       const original = originalUrl ? byUrl.get(originalUrl) : undefined;
       if (!original) return true;
-      original.engagement += post.engagement;
+      original.shares += post.shares;
+      original.talk += post.talk;
       original.bridged = true;
       return false;
     }).map(({ post }) => post);
 
     const ranked = [[...fediverse.values()], native].map((posts) => onePerAuthor(
-      posts.map((post) => ({ post, heat: heat(post.engagement, post.createdAt, now) })).sort((a, b) => b.heat - a.heat).map(({ post }) => post)));
+      posts.map((post) => ({ post, heat: heat(reach(post), post.createdAt, now) })).sort((a, b) => b.heat - a.heat).map(({ post }) => post)));
     const checked = await Promise.all(ranked.map((posts) => this.consenting(posts, deadline)));
     const accepted = checked.map((answer) => answer.posts);
     const byUri = new Map(accepted.flat().map((post) => [post.uri, post]));
+    for (const post of byUri.values()) {
+      if (post.langs.length) continue;
+      const language = await detectLanguage(post.text);
+      if (language) post.langs = [language];
+    }
     const value = rankTogether(...accepted.map((posts) => posts.map((post) => post.uri))).map((uri): PopularPost => {
       const post = byUri.get(uri)!;
       return {
@@ -183,6 +217,7 @@ export class PopularPosts {
         createdAt: new Date(post.createdAt).toISOString(),
         category: categoryOf(post.tags) ?? categoryOfText(post.text),
         networks: post.bridged ? ["ap", "at"] : [post.protocol],
+        langs: post.langs,
       };
     });
     void this.bringAll(value);
@@ -200,7 +235,7 @@ export class PopularPosts {
       body: {
         size: 100,
         timeout: "3s",
-        _source: ["ap.objectUri", "at.uri", "author.apUri", "createdAt", "engagement", "tags", "text", "sourceSafety", "bridge.standIn"],
+        _source: ["ap.objectUri", "at.uri", "author.apUri", "createdAt", "engagement", "tags", "langs", "title", "text", "sourceSafety", "bridge.standIn"],
         query: {
           bool: {
             filter: [
@@ -226,16 +261,18 @@ export class PopularPosts {
       if (doc.at?.uri || doc.bridge?.standIn || doc.sourceSafety?.sensitive || doc.sourceSafety?.contentWarning) return [];
       return [{
         protocol: "ap", uri, url: null, author, createdAt,
-        engagement: (Number(doc.engagement?.likeCount) || 0) + (Number(doc.engagement?.repostCount) || 0),
+        shares: (Number(doc.engagement?.likeCount) || 0) + (Number(doc.engagement?.repostCount) || 0),
+        talk: Number(doc.engagement?.replyCount) || 0,
+        langs: languageCodes(doc.langs),
         tags: asArray(doc.tags).filter((tag): tag is string => typeof tag === "string"),
-        text: typeof doc.text === "string" ? doc.text.slice(0, 5000) : "",
+        text: [doc.title, doc.text].filter((part) => typeof part === "string").join("\n").slice(0, 5000),
         bridged: false,
       }];
     });
   }
 
   /** ATProto posts as they stand now, without replies and those a label keeps back. */
-  private async readAt(uris: string[], copies: Map<string, number>, now: number) {
+  private async readAt(uris: string[], copies: Map<string, Engagement>, now: number) {
     const pages = Array.from({ length: Math.ceil(uris.length / POSTS_PER_REQUEST) }, (_, i) =>
       uris.slice(i * POSTS_PER_REQUEST, (i + 1) * POSTS_PER_REQUEST));
     let complete = true;
@@ -263,9 +300,11 @@ export class PopularPosts {
         originalUrl,
         post: {
           protocol: "at" as const, uri, url: null, author: did, createdAt,
-          engagement: (Number(view["likeCount"]) || 0) + (Number(view["repostCount"]) || 0) + (copies.get(uri) ?? 0),
+          shares: (Number(view["likeCount"]) || 0) + (Number(view["repostCount"]) || 0) + (copies.get(uri)?.shares ?? 0),
+          talk: (Number(view["replyCount"]) || 0) + (Number(view["quoteCount"]) || 0) + (copies.get(uri)?.talk ?? 0),
+          langs: languageCodes(post["langs"]),
           tags: tagsOf(post),
-          text: typeof post["text"] === "string" ? post["text"] : "",
+          text: [post["text"], linkTitle(post)].filter((part) => typeof part === "string").join("\n").slice(0, 5000),
           bridged: copies.has(uri) || originalUrl !== null,
         },
       }];
