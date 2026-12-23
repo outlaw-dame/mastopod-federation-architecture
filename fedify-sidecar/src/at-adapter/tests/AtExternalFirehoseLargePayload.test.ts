@@ -3,12 +3,15 @@ import {
   RedpandaEventPublisher, type KafkaProducerLike,
 } from "../../core-domain/events/RedpandaEventPublisher.js";
 import {
+  AT_EVENT_JSON_LIMITS,
+  AT_RECORD_JSON_LIMITS,
   AT_SYNC_MAX_FRAME_BYTES,
   AT_SYNC_RAW_MAX_EVENT_BYTES,
   AT_SYNC_RAW_TOPIC_MAX_MESSAGE_BYTES,
   AT_SYNC_RAW_FETCH_BYTES_PER_PARTITION,
   AT_SYNC_RAW_FETCH_BYTES,
 } from "../ingress/AtExternalFirehosePayloadLimits.js";
+import { sanitizeJsonObject } from "../../utils/safe-json.js";
 import { buildTopicDefinitions, buildConfigEntries } from "../../streams/redpanda-topic-governance.js";
 
 const rawTopic = "at.firehose.raw.v1";
@@ -65,6 +68,33 @@ describe("external Sync full-frame Redpanda payload limits", () => {
     await expect(publisher.publish(rawTopic, rawEvent("X".repeat(600_000)) as any))
       .rejects.toMatchObject({code: "SAFE_JSON_TOO_LARGE"});
     expect(producer.send).not.toHaveBeenCalled();
+  });
+
+  it("publishes any record the commit verifier accepts, however deeply it nests", async () => {
+    const nested = (levels: number): Record<string, unknown> => {
+      let node: Record<string, unknown> = { plaintext: "deepest" };
+      for (let i = 0; i < levels; i++) node = { children: node };
+      return node;
+    };
+    const record = {
+      $type: "site.standard.document",
+      content: nested(AT_RECORD_JSON_LIMITS.maxDepth - 2),
+      blocks: Array.from({ length: AT_RECORD_JSON_LIMITS.maxArrayLength }, (_, i) => i),
+    };
+    // At the verifier's limits, and refused just past them.
+    expect(() => sanitizeJsonObject(record, AT_RECORD_JSON_LIMITS)).not.toThrow();
+    expect(() => sanitizeJsonObject({ content: nested(AT_RECORD_JSON_LIMITS.maxDepth) }, AT_RECORD_JSON_LIMITS)).toThrow();
+
+    const producer = mockProducer();
+    const publisher = new RedpandaEventPublisher({
+      brokers: ["localhost:9092"], clientId: "deep-record-test", compression: "none",
+    }, producer);
+    await publisher.publish("at.ingress.v1", { did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", commit: { record } } as any);
+    const call = (producer.send as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    expect(JSON.parse(call.messages[0].value).commit.record).toEqual(record);
+
+    await expect(publisher.publish("at.ingress.v1", { record: nested(AT_EVENT_JSON_LIMITS.maxDepth) } as any))
+      .rejects.toMatchObject({ code: "SAFE_JSON_TOO_DEEP" });
   });
 
   it("refuses large-message budget on a canonical or unrelated topic", () => {
