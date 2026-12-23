@@ -8,7 +8,7 @@ const ACCOUNT = 'http://localhost:3000/alice';
 const AUTHORITY = 'did:plc:zyxwvutsrqponmlkjihgfedc';
 const SPACE = `at:space/${AUTHORITY}/com.example.group/self`;
 const OWN_SPACE = `at:space/${DID}/com.example.group/mine`;
-const SESSION = { canonicalAccountId: ACCOUNT, did: DID, handle: 'alice.example.org' } as never;
+const SESSION = { canonicalAccountId: ACCOUNT, did: DID, handle: 'alice.example.org', scope: 'full' } as never;
 const COMMIT = { ver: 1, repo: DID, space: SPACE, rev: '3l3qo2vutsw2b', data: 'AAEC' };
 
 function setup(binding: Record<string, unknown> = { atprotoDid: DID, status: 'active' }) {

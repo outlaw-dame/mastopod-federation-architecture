@@ -189,3 +189,15 @@ describe('BackendIntrospectionTokenVerifier scope enforcement', () => {
     expect(result.session?.handle).toBe('alice.example.com');
   });
 });
+
+describe('space-scoped OAuth tokens (space:)', () => {
+  it('reach the space methods only', () => {
+    const scopes = ['atproto', 'space:com.example.group'];
+    expect(resolveOAuthPdsAccess(scopes)).toBe('app_password_restricted');
+    expect(oauthScopesAllowRoute(scopes, '/xrpc/com.atproto.space.createRecord')).toBe(true);
+    expect(oauthScopesAllowRoute(scopes, '/xrpc/com.atproto.memberspace.listMembers')).toBe(true);
+    expect(oauthScopesAllowRoute(scopes, '/xrpc/com.atproto.repo.createRecord')).toBe(false);
+    expect(oauthScopesAllowRoute(scopes, '/xrpc/com.atproto.server.getSession')).toBe(false);
+    expect(resolveOAuthPdsAccess(['space:com.example.group'])).toBeNull();
+  });
+});

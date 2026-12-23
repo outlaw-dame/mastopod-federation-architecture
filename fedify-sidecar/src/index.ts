@@ -140,6 +140,7 @@ import { AtSpaceXrpc } from "./at-adapter/spaces/AtSpaceXrpc.js";
 import { SpaceRepoNotifier } from "./at-adapter/spaces/SpaceRepoNotifier.js";
 import { SpaceCredentials } from "./at-adapter/spaces/SpaceCredentials.js";
 import { SpaceAuthority } from "./at-adapter/spaces/SpaceAuthority.js";
+import { ClientAttestationVerifier } from "./at-adapter/spaces/ClientAttestationVerifier.js";
 import { SpaceSyncers } from "./at-adapter/spaces/SpaceSyncers.js";
 import { createPodRepoClientFromEnv } from "./at-adapter/repo/PodRepoClient.js";
 import { PodRepoRecordReader } from "./at-adapter/repo/AtRecordReader.js";
@@ -4880,6 +4881,7 @@ async function main() {
                   resolveDidDocument: resolveSpaceDidDocument,
                   signCredential: (req) => signingClient.signAtprotoSpaceCredential(req),
                   signServiceAuth: (req) => signingClient.signAtprotoServiceAuth(req),
+                  attestations: new ClientAttestationVerifier({ redis: atRedis }),
                   logger,
                 });
                 return {
