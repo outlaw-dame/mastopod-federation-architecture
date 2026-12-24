@@ -14,6 +14,12 @@ import type { CanonicalIntentPublisher } from "../../protocol-bridge/canonical/C
 import type { ActivityPubReportForwardingService } from "./ActivityPubReportForwardingService.js";
 import type { AtprotoReportForwardingService } from "./AtprotoReportForwardingService.js";
 import { InMemoryMediaTakedownStore, RedisMediaTakedownStore } from "./media-takedowns.js";
+import {
+  InMemoryPostTakedownStore,
+  RedisPostTakedownStore,
+  RemovedRemoteObjects,
+  type PostTakedownDeps,
+} from "./post-takedowns.js";
 
 interface RegisterOptions {
   app: any;
@@ -45,6 +51,14 @@ interface RegisterOptions {
     pipelineToken?: string;
     setLocalBlobTakedown?: (did: string, cid: string, ref: string | null) => Promise<boolean>;
   };
+  /**
+   * Single-post takedowns and space hides. Posts from other servers are recorded as removed in the bridge's Redis
+   * (memory without it), and their label goes out through the bridge's labeler.
+   */
+  postTakedowns?: Omit<
+    PostTakedownDeps,
+    "adminToken" | "authorize" | "actorFromRequest" | "now" | "store" | "blockRemoteObject" | "labelRecord"
+  >;
 }
 
 function parsePermissions(req: Request): Set<string> {
@@ -101,10 +115,12 @@ export function createAccountMediaBlocker(options: {
 export async function registerModerationBridgeIntegration(options: RegisterOptions): Promise<{
   redisClient: Redis | null;
   store: ModerationBridgeStore;
+  /** Posts from other servers the moderators took down; null when the bridge is off. */
+  removedRemoteObjects: RemovedRemoteObjects | null;
 }> {
   if (!options.enabled) {
     options.logger.info("Moderation bridge integration disabled");
-    return { redisClient: null, store: new InMemoryModerationBridgeStore() };
+    return { redisClient: null, store: new InMemoryModerationBridgeStore(), removedRemoteObjects: null };
   }
 
   if (!options.adminToken) {
@@ -122,6 +138,10 @@ export async function registerModerationBridgeIntegration(options: RegisterOptio
     });
   }
 
+  const removedRemoteObjects = new RemovedRemoteObjects(
+    redisClient ?? new MemoryKeySet(),
+    `${options.redisPrefix}:removed-object`,
+  );
   const store = redisClient
     ? new RedisModerationBridgeStore(redisClient, { prefix: options.redisPrefix, now })
     : new InMemoryModerationBridgeStore();
@@ -292,6 +312,20 @@ export async function registerModerationBridgeIntegration(options: RegisterOptio
           },
         }
       : {}),
+    ...(options.postTakedowns
+      ? {
+          postTakedowns: {
+            ...options.postTakedowns,
+            store: redisClient
+              ? new RedisPostTakedownStore(redisClient, `${options.redisPrefix}:post-takedown`)
+              : new InMemoryPostTakedownStore(),
+            blockRemoteObject: (apObjectId: string, ref: string) => removedRemoteObjects.add(apObjectId, ref),
+            labelRecord: async (uri: string, val: string, reason?: string) => {
+              await labelEmitter.emit({ uri, val, ...(reason ? { reason } : {}) });
+            },
+          },
+        }
+      : {}),
   });
 
   options.logger.info(
@@ -303,5 +337,17 @@ export async function registerModerationBridgeIntegration(options: RegisterOptio
     "Moderation bridge routes registered",
   );
 
-  return { redisClient, store: compositeStore };
+  return { redisClient, store: compositeStore, removedRemoteObjects };
+}
+
+/** Stand-in for Redis set/exists when the bridge keeps its state in memory (tests, local runs). */
+class MemoryKeySet {
+  private readonly keys = new Map<string, string>();
+  async set(key: string, value: string): Promise<unknown> {
+    this.keys.set(key, value);
+    return "OK";
+  }
+  async exists(key: string): Promise<number> {
+    return this.keys.has(key) ? 1 : 0;
+  }
 }

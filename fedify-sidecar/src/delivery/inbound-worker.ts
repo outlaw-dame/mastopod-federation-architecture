@@ -211,6 +211,8 @@ export interface InboundWorkerConfig {
    * ActivityPods bridge path.
    */
   getModerationBridgeStore?: () => ModerationBridgeStore | null;
+  /** Whether a post from another server was taken down by this provider's moderators (never accepted again). */
+  isRemovedObject?: (apObjectId: string) => Promise<boolean>;
   /**
    * Optional resolver that maps a verified AP actor URI to a bound WebID.
    * Local ActivityPods identities can use this for exact WebID subject rules.
@@ -1385,6 +1387,27 @@ export class InboundWorker {
             });
             return;
           }
+        }
+      }
+
+      // Step 3.55: A post the provider's moderators took down is not accepted again, whether it comes back as a
+      // Create, an edit or a boost. Its Delete still passes.
+      if (this.config.isRemovedObject && (activityType === "Create" || activityType === "Update" || activityType === "Announce")) {
+        const object = (activity as Record<string, unknown>)["object"];
+        const objectId =
+          typeof object === "string"
+            ? object
+            : object && typeof object === "object" && typeof (object as Record<string, unknown>)["id"] === "string"
+              ? ((object as Record<string, unknown>)["id"] as string)
+              : null;
+        if (objectId && (await this.config.isRemovedObject(objectId).catch(() => false))) {
+          metrics.inboundActivityPubActivities.inc({ stage: "moderator_removed", activity_type: activityType });
+          await this.queue.ack("inbound", messageId);
+          logger.info("Activity on a post taken down by moderators discarded", {
+            envelopeId: envelope.envelopeId,
+            activityType,
+          });
+          return;
         }
       }
 

@@ -254,9 +254,35 @@ export class AtSpaceXrpc {
     const authority = space ? /^at:space\/([^/]+)\//.exec(space)?.[1] : undefined;
     if (!authority) return;
     const binding = await this.options.identityRepo.getByAtprotoDid(authority);
-    if (binding && !isExternalAtprotoBinding(binding) && binding.status === 'suspended') {
-      throw invalid(`Repo has been takendown: ${authority}`, 'RepoTakendown');
+    if (!binding || isExternalAtprotoBinding(binding)) return;
+    if (binding.status === 'suspended') throw invalid(`Repo has been takendown: ${authority}`, 'RepoTakendown');
+    // A space the provider hid (a moderator's space takedown): its members' repos are not served either.
+    if (space && (await this.spaceHidden(authority, space))) throw invalid('Space has been taken down', 'SpaceTakendown');
+  }
+
+  private readonly hiddenCache = new Map<string, { hidden: boolean; until: number }>();
+
+  /** Whether a space governed here is hidden; kept for 15 seconds, so a read burst costs one Pod call. */
+  private async spaceHidden(authority: string, space: string): Promise<boolean> {
+    const cached = this.hiddenCache.get(space);
+    const now = Date.now();
+    if (cached && cached.until > now) return cached.hidden;
+    let hidden = false;
+    try {
+      const result = await this.options.podRepo.spaceCall(authority, 'spaceGet', { space });
+      hidden = result['hidden'] === true;
+    } catch (error) {
+      // A space that does not exist here is answered by the read itself.
+      if (!(error instanceof PodRepoError)) throw error;
     }
+    if (this.hiddenCache.size > 5_000) this.hiddenCache.clear();
+    this.hiddenCache.set(space, { hidden, until: now + 15_000 });
+    return hidden;
+  }
+
+  /** Forgets a cached hidden state at once, after a moderator hides or shows a space. */
+  forgetSpaceHidden(space: string): void {
+    this.hiddenCache.delete(space);
   }
 
   /** com.atproto.space.notifyCredentialsRevoked, from a space authority. */
@@ -538,6 +564,32 @@ export class AtSpaceXrpc {
     if (route === '/xrpc/com.atproto.space.deleteRecord') return json(200, {});
     const first = results[0] ?? {};
     return json(200, { uri: first['uri'], cid: first['cid'], validationStatus: 'unknown' });
+  }
+
+  /**
+   * A provider moderator's takedown of one record in a space, in the repo of an account hosted here: deleted as the
+   * account's own space.deleteRecord would be, its blobs released and the space host told. False if there is none.
+   */
+  async moderatorDeleteRecord(
+    account: { did: string; canonicalAccountId: string; handle?: string },
+    space: string,
+    collection: string,
+    rkey: string,
+  ): Promise<boolean> {
+    assertNotPublished(collection);
+    if (!(await this.recordExists(account.did, space, collection, rkey))) return false;
+    const result = await this.options.podRepo.spaceCall(account.did, 'spaceApplyWrites', {
+      space,
+      writes: [{ action: 'delete', collection, rkey }],
+    });
+    await this.applyBlobs(account.did, result['blobs']);
+    await this.notify(result['commit'], {
+      did: account.did,
+      canonicalAccountId: account.canonicalAccountId,
+      handle: account.handle ?? account.did,
+      scope: 'full',
+    });
+    return true;
   }
 
   private async recordExists(did: string, space: string, collection: string, rkey: string): Promise<boolean> {

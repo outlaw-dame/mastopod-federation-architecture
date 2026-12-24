@@ -284,6 +284,16 @@ export class SearchIndexerService {
     });
   }
 
+  /** A provider moderator's takedown: the post leaves search at once, whoever wrote it. */
+  async removeForModeration(stableDocId: string): Promise<void> {
+    await this.writer.onDelete({
+      stableDocId,
+      reason: 'moderation',
+      deleteMode: 'hard',
+      deletedAt: new Date().toISOString(),
+    });
+  }
+
   async stop(): Promise<void> {
     if (!this.isRunning) return;
     this.isRunning = false;

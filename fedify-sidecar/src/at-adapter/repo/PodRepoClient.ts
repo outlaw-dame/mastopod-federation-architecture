@@ -195,6 +195,7 @@ export type PodSpaceMethod =
   | 'spaceCreate'
   | 'spaceUpdate'
   | 'spaceDelete'
+  | 'spaceSetHidden'
   | 'spacePutMembers'
   | 'spaceRemoveMembers'
   | 'spaceRecordWriter'
@@ -215,6 +216,7 @@ const POD_SPACE_WRITES = new Set<PodSpaceMethod>([
   // The spaces an account governs (space-authority.mts).
   'spaceCreate',
   'spaceUpdate',
+  'spaceSetHidden',
   'spaceDelete',
   'spacePutMembers',
   'spaceRemoveMembers',

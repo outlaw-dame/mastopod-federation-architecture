@@ -137,6 +137,7 @@ import { RedisIdentityBindingRepository } from "./core-domain/identity/RedisIden
 import { RedisAtAliasStore } from "./at-adapter/repo/AtAliasStore.js";
 import { RedisAtprotoRepoRegistry } from "./atproto/repo/AtprotoRepoRegistry.js";
 import { AtSpaceXrpc } from "./at-adapter/spaces/AtSpaceXrpc.js";
+import { RemovedRemoteObjects } from "./admin/moderation/post-takedowns.js";
 import { createSpaceBlobs } from "./at-adapter/spaces/SpaceBlobStore.js";
 import { SpaceRepoNotifier } from "./at-adapter/spaces/SpaceRepoNotifier.js";
 import { SpaceCredentials } from "./at-adapter/spaces/SpaceCredentials.js";
@@ -888,6 +889,8 @@ function startContentTermScreen(existing?: Redis): ContentTermScreen {
 let spamEvaluator: SpamEvaluator | null = null;
 let moderationBridgeRedisClient: Redis | null = null;
 let moderationBridgeStore: ModerationBridgeStore | null = null;
+/** Posts from other servers the moderators took down (inbound Create/Update/Announce of them are dropped). */
+let moderationRemovedObjects: RemovedRemoteObjects | null = null;
 let identityRepo: RedisIdentityBindingRepository | null = null;
 /** Bluesky chat (chat.bsky.*), once the XRPC services are built; also reached by the Pod provider for its apps. */
 let atChatProxy: AtChatProxy | null = null;
@@ -2081,6 +2084,7 @@ async function main() {
         } : {}),
         getMrfAdminStore: () => mrfAdminStore,
         getModerationBridgeStore: () => moderationBridgeStore,
+        isRemovedObject: async (apObjectId: string) => moderationRemovedObjects?.has(apObjectId) ?? false,
         resolveWebIdForActorUri: async (actorUri: string) => {
           if (!identityRepo) return null;
           const binding = await identityRepo.getByActivityPubActorUri(actorUri);
@@ -4847,6 +4851,8 @@ async function main() {
           writeGateway,
         });
 
+        // The spaces endpoints, once built below: moderators' takedowns in spaces go through them.
+        let moderationSpaces: AtSpaceXrpc | null = null;
         registerAtXrpcRoutes(app, {
           xrpcServer,
           sessionService,
@@ -4924,6 +4930,7 @@ async function main() {
                         ?.appliedAction === "reject",
                     logger,
                   });
+                moderationSpaces = atSpaceXrpc;
                 return { spaces: atSpaceXrpc };
               })()),
           // Bluesky direct messages: chat.bsky.* goes to the chat service
@@ -5021,9 +5028,59 @@ async function main() {
                 return true;
               },
             },
+            postTakedowns: {
+              localApHosts: [config.domain, process.env["ACTIVITYPODS_PUBLIC_URL"], process.env["ACTIVITYPODS_URL"]]
+                .flatMap((value) => {
+                  if (!value) return [];
+                  try {
+                    return [new URL(value.includes("://") ? value : `https://${value}`).host.toLowerCase()];
+                  } catch {
+                    return [];
+                  }
+                }),
+              hostedAccount: async (did: string) => {
+                const binding = await identityRepo?.getByAtprotoDid(did);
+                if (!binding || isExternalAtprotoBinding(binding)) return null;
+                return {
+                  did,
+                  canonicalAccountId: binding.canonicalAccountId,
+                  webId: binding.webId,
+                  ...(binding.atprotoHandle ? { handle: binding.atprotoHandle } : {}),
+                };
+              },
+              // As the account's own com.atproto.repo.deleteRecord: the ActivityPub copy is deleted too.
+              deleteHostedRecord: async (account, collection, rkey) => {
+                if (!(await repoCommitService.recordExists(account.did, collection, rkey))) return false;
+                await writeGateway.deleteRecord(
+                  { repo: account.did, collection, rkey },
+                  {
+                    did: account.did,
+                    canonicalAccountId: account.canonicalAccountId,
+                    handle: account.handle ?? account.did,
+                    scope: "full",
+                  },
+                );
+                return true;
+              },
+              deleteHostedSpaceRecord: async (account, space, collection, rkey) => {
+                if (!moderationSpaces) throw new Error("Spaces are off on this server");
+                return moderationSpaces.moderatorDeleteRecord(account, space, collection, rkey);
+              },
+              setHostedSpaceHidden: async (account, space, hidden) => {
+                const result = await podRepo.spaceCall(account.did, "spaceSetHidden", { space, hidden });
+                moderationSpaces?.forgetSpaceHidden(space);
+                return { changed: result["changed"] === true };
+              },
+              removeFromSearch: async (stableDocId: string) => {
+                if (!opensearchIndexer) return false;
+                await opensearchIndexer.removeForModeration(stableDocId);
+                return true;
+              },
+            },
           });
           moderationBridgeRedisClient = moderationRegistration.redisClient;
           moderationBridgeStore = moderationRegistration.store;
+          moderationRemovedObjects = moderationRegistration.removedRemoteObjects;
         }
 
         if (activityPubReportForwardingService && config.enableActivityPubReportForwarder) {
