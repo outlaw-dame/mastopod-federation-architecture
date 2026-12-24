@@ -17,9 +17,10 @@ import type { IdentityBinding } from '../../core-domain/identity/IdentityBinding
 import { bearerAuthorized } from '../../discovery/routes.js';
 
 /**
- * The chat methods an ActivityPods app may use: conversations, messages, reactions and read state. Account-level
- * methods (chat.bsky.actor.deleteAccount, exportAccountData) and moderation are left out on purpose; the Pod
- * provider keeps the same list.
+ * The chat methods an ActivityPods app may use: conversations, messages, reactions and read state, Bluesky group
+ * chats (members, name, join links and join requests), and the account's chat status (whether it may start groups).
+ * Account-level methods (chat.bsky.actor.deleteAccount, exportAccountData) and moderation are left out on purpose;
+ * the Pod provider keeps the same list.
  */
 const ALLOWED_NSID: Record<'GET' | 'POST', ReadonlySet<string>> = {
   GET: new Set([
@@ -29,6 +30,11 @@ const ALLOWED_NSID: Record<'GET' | 'POST', ReadonlySet<string>> = {
     'chat.bsky.convo.getConvoAvailability',
     'chat.bsky.convo.getMessages',
     'chat.bsky.convo.getLog',
+    'chat.bsky.convo.getConvoMembers',
+    'chat.bsky.convo.listConvoRequests',
+    'chat.bsky.actor.getStatus',
+    'chat.bsky.group.listJoinRequests',
+    'chat.bsky.group.getJoinLinkPreviews',
   ]),
   POST: new Set([
     'chat.bsky.convo.sendMessage',
@@ -42,6 +48,21 @@ const ALLOWED_NSID: Record<'GET' | 'POST', ReadonlySet<string>> = {
     'chat.bsky.convo.deleteMessageForSelf',
     'chat.bsky.convo.addReaction',
     'chat.bsky.convo.removeReaction',
+    'chat.bsky.convo.lockConvo',
+    'chat.bsky.convo.unlockConvo',
+    'chat.bsky.group.createGroup',
+    'chat.bsky.group.addMembers',
+    'chat.bsky.group.removeMembers',
+    'chat.bsky.group.editGroup',
+    'chat.bsky.group.createJoinLink',
+    'chat.bsky.group.editJoinLink',
+    'chat.bsky.group.enableJoinLink',
+    'chat.bsky.group.disableJoinLink',
+    'chat.bsky.group.approveJoinRequest',
+    'chat.bsky.group.rejectJoinRequest',
+    'chat.bsky.group.updateJoinRequestsRead',
+    'chat.bsky.group.requestJoin',
+    'chat.bsky.group.withdrawJoinRequest',
   ]),
 };
 const MAX_QUERY_VALUES = 50;
