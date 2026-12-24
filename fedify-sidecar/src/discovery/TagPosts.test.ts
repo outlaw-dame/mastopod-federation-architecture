@@ -12,17 +12,19 @@ const ap = (n: number, host = "a.example") => ({ uri: `https://${host}/users/u${
 
 function memoryRedis() {
   const store = new Map<string, string>();
+  const kept = new Map<string, number>();
   const redis: TagPostsRedis = {
     exists: async (key) => Number(store.has(key)),
-    set: async (key, value, _ex, _seconds, nx) => (nx && store.has(key) ? null : (store.set(key, value), "OK")),
+    get: async (key) => store.get(key) ?? null,
+    set: async (key, value, _ex, seconds, nx) => (nx && store.has(key) ? null : (store.set(key, value), kept.set(key, seconds), "OK")),
     incr: async (key) => { const next = Number(store.get(key) ?? 0) + 1; store.set(key, String(next)); return next; },
     expire: async () => 1,
   };
-  return { redis, store };
+  return { redis, store, kept };
 }
 
 function setup(options: { at?: string[]; ap?: FediversePost[]; refused?: string[]; bring?: (uri: string) => boolean } = {}) {
-  const { redis, store } = memoryRedis();
+  const { redis, store, kept } = memoryRedis();
   const bring = vi.fn(async ({ uri }: { uri: string }) => options.bring?.(uri) ?? true);
   const check = async (id: string) => (options.refused?.includes(id) ? { ok: false, reason: "opt_out_tag" } : { ok: true }) as any;
   const newest = vi.fn(async () => options.at ?? []);
@@ -30,7 +32,7 @@ function setup(options: { at?: string[]; ap?: FediversePost[]; refused?: string[
     redis, bring, relayPosts: { newest }, fediverse: { tagged: async () => options.ap ?? [] }, consent: { checkActor: check, checkDid: check },
     screen: { isDomainBlocked: async (host: string) => host === "blocked.example" } as any, now: () => NOW,
   });
-  return { tags, bring, newest, store, brought: () => bring.mock.calls.map(([post]) => post.uri).sort() };
+  return { tags, bring, newest, store, kept, brought: () => bring.mock.calls.map(([post]) => post.uri).sort() };
 }
 
 describe("posts for a hashtag that is opened", () => {
@@ -45,12 +47,12 @@ describe("posts for a hashtag that is opened", () => {
     expect(newest).toHaveBeenCalledTimes(1);
   });
 
-  it("stops at five a network, trying others for those that can't be read, and at the hour's limit", async () => {
+  it("stops at ten a network, trying others for those that can't be read, and at the hour's limit", async () => {
     const many = Array.from({ length: 15 }, (_, i) => at(i));
     const first = setup({ at: many, bring: (uri) => uri !== at(0) });
-    expect(await first.tags.open("eclipse")).toBe(5);
+    expect(await first.tags.open("eclipse")).toBe(10);
     const full = setup({ at: many });
-    full.store.set(`discovery:tag-posts:hour:v1:${NOW / 3_600_000}`, "398");
+    full.store.set(`discovery:tag-posts:hour:v1:${NOW / 3_600_000}`, "798");
     expect(await full.tags.open("eclipse")).toBe(2);
     expect(full.bring).toHaveBeenCalledTimes(2);
   });
@@ -69,6 +71,21 @@ describe("posts for a hashtag that is opened", () => {
     for (const key of none.store.keys()) none.store.delete(key);
     await none.tags.warm(["eclipse"]);
     expect(none.newest).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves room in the hour for tags someone opens, and looks a tag with few posts up again sooner", async () => {
+    const hour = `discovery:tag-posts:hour:v1:${NOW / 3_600_000}`;
+    const busy = setup({ at: Array.from({ length: 15 }, (_, i) => at(i)) });
+    busy.store.set(hour, "697");
+    await busy.tags.warm(["eclipse", "tides"]);
+    expect(busy.bring).toHaveBeenCalledTimes(3);
+    expect(await busy.tags.open("moons")).toBe(10);
+    const enough = setup({ at: Array.from({ length: 15 }, (_, i) => at(i)) });
+    await enough.tags.warm(["eclipse"]);
+    const few = setup({ at: [at(1)] });
+    await few.tags.warm(["eclipse"]);
+    const key = "discovery:tag-posts:warm:v1:eclipse";
+    expect([enough.kept.get(key), few.kept.get(key)]).toEqual([7200, 1800]);
   });
 
   it("knows a hashtag from other text", () => {

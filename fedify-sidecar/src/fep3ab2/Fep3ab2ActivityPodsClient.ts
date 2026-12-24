@@ -97,13 +97,14 @@ export class Fep3ab2ActivityPodsClient {
     return withRetry(
       async () => {
         const response = await this.postJson(this.resolvePrincipalUrl, sanitizeJsonObject(
-          {
+          // A header the caller didn't send is left out: sanitizeJsonObject refuses undefined values.
+          withoutUndefined({
             authorization: sanitizeHeader(context.authorization),
             cookie: sanitizeCookieHeader(context.cookie),
             origin: sanitizeHeader(context.origin),
             userAgent: sanitizeHeader(context.userAgent),
             xForwardedFor: sanitizeHeader(context.xForwardedFor),
-          },
+          }),
           { maxBytes: this.maxPayloadBytes },
         ));
 
@@ -202,6 +203,12 @@ function buildEndpointUrl(baseUrl: string, endpointPath: string): string {
   }
 
   return new URL(endpointPath, parsed).toString();
+}
+
+function withoutUndefined(values: Record<string, string | undefined>): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(values).filter((entry): entry is [string, string] => entry[1] !== undefined),
+  );
 }
 
 function sanitizeHeader(value: string | undefined): string | undefined {

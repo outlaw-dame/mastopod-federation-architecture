@@ -59,6 +59,8 @@ const CONCURRENCY = 6;
 const POPULAR_SLOTS = 5;
 /** Popular accounts considered per network, as some won't pass the check. */
 const POPULAR_LEADS = 10;
+/** The same when popular accounts are the whole list. Many are refused, and those already checked are kept, so later lists cost little. */
+const POPULAR_ONLY_LEADS = 20;
 const POPULAR_WAIT_MS = 2000;
 /** When popular accounts are all there is to show, they are worth a longer wait. */
 const POPULAR_ONLY_WAIT_MS = 4500;
@@ -192,7 +194,7 @@ export class SuggestionService {
     // Beside interest matches popular accounts are a garnish: a slow FediDB or WebFinger answer doesn't hold up the list.
     let popularLate = false;
     const popularInTime = Promise.race([
-      this.popularLeads().catch(() => [] as Candidate[]),
+      this.popularLeads(wanted.length ? POPULAR_LEADS : POPULAR_ONLY_LEADS).catch(() => [] as Candidate[]),
       new Promise<Candidate[]>((resolve) => setTimeout(() => { popularLate = true; resolve([]); }, wanted.length ? POPULAR_WAIT_MS : POPULAR_ONLY_WAIT_MS).unref?.()),
     ]);
     const [authors, popular] = await Promise.all([wanted.length ? this.taggedAuthors(wanted) : [], popularInTime]);
@@ -302,23 +304,23 @@ export class SuggestionService {
   }
 
   /** Popular accounts from both networks, in turn. */
-  private async popularLeads(): Promise<Candidate[]> {
+  private async popularLeads(count: number): Promise<Candidate[]> {
     const lead = (protocol: "ap" | "at", id: string, rank: number): Candidate =>
       ({ protocol, id, posts: 0, tags: new Set<string>(), popularRank: rank });
     const [ap, at] = await Promise.all([
       (async () => {
         const popular = this.deps.popular;
         if (!popular) return [];
-        const leads = (await popular.leads()).slice(0, POPULAR_LEADS);
+        const leads = (await popular.leads()).slice(0, count);
         const actors = await Promise.all(leads.map((entry) => popular.actorFor(entry).catch(() => null)));
         return leads.flatMap((entry, index) => (actors[index] ? [lead("ap", actors[index]!, entry.rank)] : []));
       })().catch(() => [] as Candidate[]),
       (async () => {
         const [listed, suggested] = await Promise.all([
-          this.deps.blueskyPopular?.leads(POPULAR_LEADS / 2).catch(() => [] as string[]) ?? [],
+          this.deps.blueskyPopular?.leads(count).catch(() => [] as string[]) ?? [],
           this.deps.network?.leads().catch(() => [] as string[]) ?? [],
         ]);
-        return [...new Set(alternate(listed, suggested))].slice(0, POPULAR_LEADS).map((did, index) => lead("at", did, index + 1));
+        return [...new Set(alternate(listed, suggested))].slice(0, count).map((did, index) => lead("at", did, index + 1));
       })().catch(() => [] as Candidate[]),
     ]);
     return alternate(ap, at);

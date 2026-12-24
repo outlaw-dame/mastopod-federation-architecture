@@ -2700,7 +2700,8 @@ async function main() {
           content: openSearchReader as any,
           ap: createSidecarRemoteFetchService({
             rateLimitPrefix: "discovery",
-            perDomainPerMinute: 30,
+            // Checking one account takes about three reads, and a search can find a dozen on one large server.
+            perDomainPerMinute: 90,
             maxBytes: 512 * 1024,
             timeoutMs: 5000,
           }),
@@ -4857,6 +4858,11 @@ async function main() {
                     const binding = await identityRepo!.getByAtprotoDid(did).catch(() => null);
                     return Boolean(binding && !isExternalAtprotoBinding(binding));
                   },
+                  accountStatus: async (did) => {
+                    const binding = await identityRepo!.getByAtprotoDid(did);
+                    if (!binding) return "gone";
+                    return binding.status === "suspended" || binding.status === "deactivated" ? "held" : "active";
+                  },
                   signServiceAuth: (req) => signingClient.signAtprotoServiceAuth(req),
                   deliverLocal: async (update) => {
                     if (!spaceAuthority) throw new Error("The space authority is not ready");
@@ -4894,6 +4900,9 @@ async function main() {
                     credentials: spaceCredentials,
                     signDelegation: (req) => signingClient.signAtprotoSpaceDelegation(req),
                     authority: spaceAuthority,
+                    screenRecord: (record, uri) =>
+                      (contentTermScreen ??= startContentTermScreen()).screenLocalAtproto(record, null, [], uri)
+                        ?.appliedAction === "reject",
                     logger,
                   }),
                 };

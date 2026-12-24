@@ -53,6 +53,11 @@ export interface SpaceRepoNotifierOptions {
   /** Whether this host is the PDS of the DID (a space authority hosted here). */
   isLocalAccount(did: string): Promise<boolean>;
   signServiceAuth(req: { canonicalAccountId: string; did: string; aud: string; lxm: string }): Promise<{ token: string }>;
+  /**
+   * Where the writing account stands: a retry is held while it is taken down or deactivated, and dropped once it is
+   * gone, as the reference PDS does. Omitted: every retry is sent.
+   */
+  accountStatus?(did: string): Promise<'active' | 'held' | 'gone'>;
   /** A notice for a space whose authority is hosted here; a 4xx-style refusal is final, anything else is retried. */
   deliverLocal?(update: SpaceRepoUpdate): Promise<void>;
   fetchImpl?: typeof fetch;
@@ -210,6 +215,21 @@ export class SpaceRepoNotifier {
           continue;
         }
         if (entry.retryAt > now) continue;
+        const status = this.options.accountStatus ? await this.options.accountStatus(entry.repo).catch(() => 'active' as const) : 'active';
+        if (status === 'gone') {
+          await this.clear(field, entry.repoRev);
+          continue;
+        }
+        if (status === 'held') {
+          // Kept, not sent, until the account is back or the notice expires.
+          if (this.now() >= entry.expiresAt) {
+            await this.clear(field, entry.repoRev);
+            continue;
+          }
+          const held: PendingEntry = { ...entry, retryAt: nextRetryAt(entry.attempts + 1, this.now()) };
+          await redis.eval(RESCHEDULE_IF_REV, 1, PENDING_KEY, field, JSON.stringify(held), entry.repoRev).catch(() => undefined);
+          continue;
+        }
         sent += 1;
         try {
           await this.deliver(entry, entry.canonicalAccountId);

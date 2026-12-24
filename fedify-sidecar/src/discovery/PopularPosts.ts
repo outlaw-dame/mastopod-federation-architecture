@@ -35,6 +35,7 @@ import { detectLanguage, languageCodes, readersFirst } from "./Languages.js";
 import { KeptList } from "./KeptList.js";
 import type { RelayPostCounts } from "./RelayPostCounts.js";
 import type { ContentSearch } from "./SuggestionService.js";
+import type { TopicModel } from "./TopicModel.js";
 
 export const MAX_POPULAR = 50;
 const PER_NETWORK = 40;
@@ -69,6 +70,9 @@ export interface PopularPost {
   /** Its languages; empty when not known. */
   langs: string[];
 }
+
+/** A post in the kept list; `told` when its own hashtags say the category. */
+type Listed = PopularPost & { told: boolean };
 
 /** What a post collected: likes and reposts, and replies and quotes. */
 export interface Engagement { shares: number; talk: number }
@@ -119,7 +123,7 @@ function linkTitle(post: Record<string, unknown>): unknown {
 }
 
 export class PopularPosts {
-  private readonly kept: KeptList<PopularPost[]>;
+  private readonly kept: KeptList<Listed[]>;
 
   constructor(private readonly deps: {
     content: ContentSearch;
@@ -130,6 +134,8 @@ export class PopularPosts {
     relayPosts?: Pick<RelayPostCounts, "top"> | null;
     fediverse?: Pick<FediverseTrends, "posts"> | null;
     screen?: ProfileScreen;
+    /** Sorts posts whose hashtags don't say a category, behind the list. */
+    topics?: Pick<TopicModel, "known" | "sort"> | null;
     /** Has a post read from its author's server and passed on to search and the app. */
     bring?: (post: Pick<PopularPost, "protocol" | "uri">) => Promise<unknown>;
     /** Time allowed for checking authors. */
@@ -139,7 +145,7 @@ export class PopularPosts {
   }) {
     this.kept = new KeptList({
       cache: deps.cache,
-      key: "discovery:popular-posts:v2",
+      key: "discovery:popular-posts:v3",
       freshMs: FRESH_MS,
       keepSeconds: KEEP_SECONDS,
       build: () => this.build(),
@@ -151,12 +157,20 @@ export class PopularPosts {
   /** Popular posts now, best first, of one category when asked, with the reader's languages before others. */
   async list(limit: number, category: Category | null = null, languages: readonly string[] = []): Promise<PopularPost[]> {
     const size = Math.max(1, Math.min(MAX_POPULAR, Math.floor(limit) || 20));
-    const all = (await this.kept.get()).filter((post) => !category || post.category === category);
+    const all = (await this.sorted(await this.kept.get())).filter((post) => !category || post.category === category);
     const refused = await Promise.all(all.map((post) => screenRefuses(this.deps.screen, post.author, this.deps.logger)));
     return readersFirst(all.filter((_, index) => !refused[index]), languages).slice(0, size);
   }
 
-  private async build(): Promise<{ value: PopularPost[]; complete: boolean }> {
+  /** The list with what the topic model has found out since. It goes before the words of a post, not before its hashtags. */
+  private async sorted(posts: Listed[]): Promise<PopularPost[]> {
+    const open = posts.filter((post) => !post.told);
+    const found = this.deps.topics && open.length ? await this.deps.topics.known(open.map((post) => post.uri)) : [];
+    const byUri = new Map(open.map((post, index) => [post.uri, found[index] ?? null]));
+    return posts.map(({ told: _told, ...post }) => ({ ...post, category: byUri.get(post.uri) ?? post.category }));
+  }
+
+  private async build(): Promise<{ value: Listed[]; complete: boolean }> {
     const now = this.now();
     const deadline = now + (this.deps.budgetMs ?? 6000);
     const [served, indexed, relayed] = await Promise.allSettled([
@@ -209,19 +223,22 @@ export class PopularPosts {
       const language = await detectLanguage(post.text);
       if (language) post.langs = [language];
     }
-    const value = rankTogether(...accepted.map((posts) => posts.map((post) => post.uri))).map((uri): PopularPost => {
+    const value = rankTogether(...accepted.map((posts) => posts.map((post) => post.uri))).map((uri): Listed => {
       const post = byUri.get(uri)!;
+      const told = categoryOf(post.tags);
       return {
         protocol: post.protocol,
         uri,
         author: post.author,
         createdAt: new Date(post.createdAt).toISOString(),
-        category: categoryOf(post.tags) ?? categoryOfText(post.text),
+        category: told ?? categoryOfText(post.text),
+        told: told !== null,
         networks: post.bridged ? ["ap", "at"] : [post.protocol],
         langs: post.langs,
       };
     });
     void this.bringAll(value);
+    void this.deps.topics?.sort(value.filter((post) => !post.told).map(({ uri }) => ({ key: uri, text: byUri.get(uri)!.text })));
     return {
       value,
       complete: served.status === "fulfilled" && indexed.status === "fulfilled" && relayed.status === "fulfilled"

@@ -40,6 +40,7 @@ import { languageCodes, mainLanguages, readersFirst } from "./Languages.js";
 import { KeptList } from "./KeptList.js";
 import type { RelayTagCount, RelayTagCounts } from "./RelayTagCounts.js";
 import type { ContentSearch } from "./SuggestionService.js";
+import type { TopicModel } from "./TopicModel.js";
 
 export const MAX_TRENDS = 25;
 /** Trends worked out per refresh, so a category has some of its own. */
@@ -57,6 +58,8 @@ const RISE_FACTOR = 2;
 const MIN_RISE_SCORE = 2;
 /** Bluesky's trends get at most this share of the list when ours could fill it. */
 const EXTRA_SHARE = 0.2;
+/** Posts read to tell what a hashtag is about. */
+const POSTS_PER_TAG = 5;
 /** Not shown as trends; still found by searching for them. */
 const ADULT_TAGS = ["nsfw", "porn", "nude", "nudes", "nudity", "sex", "xxx", "hentai", "onlyfans", "nsfwart", "adult", "18plus"];
 
@@ -131,6 +134,8 @@ export function parseBlueskyTrends(body: unknown): Trend[] {
   return out;
 }
 
+const tagTopicKey = (tag: string): string => `tag ${tag.toLowerCase()}`;
+
 export class Trending {
   private readonly kept: KeptList<TrendLists>;
   private readonly blocked: ReadonlySet<string>;
@@ -147,6 +152,8 @@ export class Trending {
     blueskyTrends?: AppViewGet | null;
     /** Told the hashtags of new lists, first the most likely to be shown, so posts with them can be taken in (TagPosts). */
     onListed?: (tags: string[]) => void;
+    /** Sorts hashtags that say no category, by the posts they are on, behind the list. */
+    topics?: Pick<TopicModel, "known" | "sort" | "keep"> | null;
     minPeople?: number;
     blockedTags?: string[];
     now?: () => number;
@@ -166,12 +173,12 @@ export class Trending {
 
   /** What clearly rises now, best first, of one category when asked. Throws only when neither source answers. */
   async list(limit: number, category: Category | null = null, languages: readonly string[] = []): Promise<Trend[]> {
-    return mix(readersFirst(pick((await this.kept.get()).trending, category), languages), sizeOf(limit));
+    return mix(readersFirst(pick(await this.sorted((await this.kept.get()).trending), category), languages), sizeOf(limit));
   }
 
   /** The hashtags most people use now, rising or not. */
   async popular(limit: number, category: Category | null = null, languages: readonly string[] = []): Promise<Trend[]> {
-    return readersFirst(pick((await this.kept.get()).popular, category), languages).slice(0, sizeOf(limit));
+    return readersFirst(pick(await this.sorted((await this.kept.get()).popular), category), languages).slice(0, sizeOf(limit));
   }
 
   private async read(): Promise<{ value: TrendLists; complete: boolean }> {
@@ -199,7 +206,56 @@ export class Trending {
     }
     const trending = [...mine, ...others];
     this.deps.onListed?.([...trending.slice(0, MAX_TRENDS), ...popular.slice(0, MAX_TRENDS)].flatMap((trend) => (trend.tag ? [trend.tag] : [])));
+    void this.sortByPosts([...trending.slice(0, MAX_TRENDS), ...popular.slice(0, MAX_TRENDS)], (this.deps.now ?? Date.now)())
+      .catch((error) => this.warn("topics", error));
     return { value: { trending, popular }, complete: ours.status === "fulfilled" && extra.status === "fulfilled" };
+  }
+
+  /** The list with the categories the topic model has found out since. */
+  private async sorted(trends: Trend[]): Promise<Trend[]> {
+    const open = trends.filter((trend) => trend.tag && !trend.category);
+    if (!this.deps.topics || !open.length) return trends;
+    const found = await this.deps.topics.known(open.map((trend) => tagTopicKey(trend.tag!)));
+    const byTag = new Map(open.map((trend, index) => [trend.tag!, found[index] ?? null]));
+    return trends.map((trend) => (trend.category || !trend.tag ? trend : { ...trend, category: byTag.get(trend.tag) ?? null }));
+  }
+
+  /** Sorts hashtags without a category by their newest posts: at least two must be sorted alike, and most of those sorted. */
+  private async sortByPosts(trends: Trend[], now: number): Promise<void> {
+    const topics = this.deps.topics;
+    const tags = [...new Set(trends.flatMap((trend) => (trend.tag && !trend.category ? [trend.tag.toLowerCase()] : [])))];
+    if (!topics || !tags.length) return;
+    const response = await this.deps.content.search({
+      index: this.deps.contentIndex ?? "public-content-v1",
+      body: {
+        size: 0,
+        timeout: "3s",
+        query: {
+          bool: {
+            filter: [{ terms: { tags } }, { term: { isDeleted: false } }, { range: { createdAt: { gte: new Date(now - DAY_MS).toISOString() } } }],
+            must_not: excludeHashtagOnly,
+          },
+        },
+        aggs: {
+          tags: {
+            terms: { field: "tags", size: tags.length, include: tags },
+            aggs: { newest: { top_hits: { size: POSTS_PER_TAG, sort: [{ createdAt: "desc" }], _source: ["title", "text"] } } },
+          },
+        },
+      },
+    });
+    await Promise.all(asArray(response.body?.aggregations?.tags?.buckets).map(async (raw) => {
+      const bucket = record(raw) as any;
+      const posts = asArray(bucket?.newest?.hits?.hits).flatMap((hit) => {
+        const { _id: id, _source: doc } = (record(hit) ?? {}) as any;
+        return typeof id === "string" ? [{ key: `post ${id}`, text: [doc?.title, doc?.text].filter((part) => typeof part === "string").join("\n") }] : [];
+      });
+      const votes = new Map<Category, number>();
+      const answers = (await topics.sort(posts)).filter((category): category is Category => category !== null);
+      for (const category of answers) votes.set(category, (votes.get(category) ?? 0) + 1);
+      const [best] = [...votes].sort((a, b) => b[1] - a[1]);
+      if (best && best[1] >= 2 && best[1] * 2 > answers.length) await topics.keep(tagTopicKey(String(bucket.key)), best[0]);
+    }));
   }
 
   private isBlocked(tag: string): boolean {
