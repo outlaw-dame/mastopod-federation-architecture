@@ -1,19 +1,26 @@
-name: Topic model training
+name: Topic second opinion trial
 
-# A one-off run on its own branch: logs totals and the classifier's weights, never posts.
+# A one-off run on its own branch: logs totals, never posts.
 on:
   push:
-    branches: [claude/topic-model-training]
+    branches: [claude/topic-second-opinion-trial]
 
 permissions:
   contents: read
 
 jobs:
-  train:
+  compare:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { size: small, minutes: 2, nli: 40, slm: 40, large: 12 }
+          - { size: full, minutes: 40, nli: 1600, slm: 1600, large: 600 }
     env:
-      TRIAL_MINUTES: 45
+      TRIAL_MINUTES: ${{ matrix.minutes }}
+      REVISION: daa72c51243991dfcaf9f9137d2c573d8f7790c0
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -22,21 +29,41 @@ jobs:
         with: { python-version: '3.12' }
       - run: npm ci
         working-directory: fedify-sidecar
-      - run: |
-          pip install -q scikit-learn numpy
-          mkdir "$RUNNER_TEMP/models" && cd "$RUNNER_TEMP/models" && npm init -y >/dev/null && npm install --silent @huggingface/transformers@4.3.2
-          echo "REVISION=$(curl -sf https://huggingface.co/api/models/onnx-community/embeddinggemma-2-ONNX | python -c 'import json,sys; print(json.load(sys.stdin)["sha"])')" >> "$GITHUB_ENV"
-      # The model is tried before the long wait, so a mistake shows at once.
-      - run: |
-          cd "$RUNNER_TEMP/models"; echo "revision $REVISION"
-          echo '{"posts":[{"text":"hello there"},{"text":"football match tonight"}]}' > try.json
-          node "$GITHUB_WORKSPACE/fedify-sidecar/scripts/topic-trial/embed-words.mjs" try.json try-out.json 0 1 && head -c 200 try-out.json
-          find . -path '*embeddinggemma*' -type f -size +0 -exec sha256sum {} +
-      - run: node --import tsx scripts/topic-trial/collect.ts "$RUNNER_TEMP/posts.json"
+      - name: Install tools
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          pip install -q scikit-learn numpy lightgbm onnxruntime tokenizers huggingface_hub
+          mkdir "$RUNNER_TEMP/models" "$RUNNER_TEMP/llama" && cd "$RUNNER_TEMP/models" && npm init -y >/dev/null && npm install --silent @huggingface/transformers@4.3.2
+          cd "$RUNNER_TEMP/llama" && gh release download -R ggml-org/llama.cpp -p '*bin-ubuntu-x64.tar.gz' && tar xzf *.tar.gz && ls *.tar.gz
+          echo "SERVER=$(find "$PWD" -name llama-server -type f | head -1)" >> "$GITHUB_ENV"
+          echo "T=$GITHUB_WORKSPACE/fedify-sidecar/scripts/topic-trial" >> "$GITHUB_ENV"
+      - name: Collect posts
+        run: node --import tsx scripts/topic-trial/collect.ts "$RUNNER_TEMP/posts.json" && python "$T/pick.py" "$RUNNER_TEMP/posts.json"
         working-directory: fedify-sidecar
-      - run: |
-          cd "$RUNNER_TEMP/models"; E="$GITHUB_WORKSPACE/fedify-sidecar/scripts/topic-trial/embed-words.mjs"
-          node "$E" "$RUNNER_TEMP/posts.json" - time
-          printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} node "$E" "$RUNNER_TEMP/posts.json" "$RUNNER_TEMP/v{}.json" {} 4
-      - run: python -W ignore "$GITHUB_WORKSPACE/fedify-sidecar/scripts/topic-trial/train.py" posts.json v0.json v1.json v2.json v3.json
+      - name: EmbeddingGemma 2
+        run: |
+          cd "$RUNNER_TEMP/models"
+          printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} node "$T/embed-words.mjs" ../posts.json ../v{}.json {} 4
+      - name: Inference models
+        run: |
+          cd "$RUNNER_TEMP"
+          run() { python -c "from huggingface_hub import hf_hub_download as d; [d('$2', f) for f in ('config.json','tokenizer.json','$3')]"; printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} python "$T/nli.py" posts.json "$1"{}.json "$2" "$3" {} 4 ${{ matrix.nli }}; }
+          run minilm MoritzLaurer/multilingual-MiniLMv2-L6-mnli-xnli onnx/model.onnx
+          run mdeberta MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7 onnx/model_quantized.onnx
+      - name: Small language models
+        run: |
+          cd "$RUNNER_TEMP"
+          run() {
+            python -c "from huggingface_hub import hf_hub_download as d; print(d('$2', '$3'))" | tail -1 > path; pids=()
+            for i in 0 1 2 3; do LD_LIBRARY_PATH="$(dirname "$SERVER")" "$SERVER" -m "$(cat path)" -t 1 -tb 1 -np 1 -c 2048 --port 810$i > "$1-$i.log" 2>&1 & pids+=($!); done
+            for i in 0 1 2 3; do for _ in $(seq 90); do curl -sf "http://127.0.0.1:810$i/health" >/dev/null && break; sleep 1; done; done
+            curl -sf http://127.0.0.1:8100/health || { tail -20 "$1-0.log"; exit 1; }
+            printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} python "$T/slm.py" posts.json "$1"{}.json 810{} {} 4 $4
+            for p in "${pids[@]}"; do grep VmHWM "/proc/$p/status"; done; kill "${pids[@]}"; wait || true
+          }
+          run qwen08 unsloth/Qwen3.5-0.8B-GGUF Qwen3.5-0.8B-Q4_K_M.gguf ${{ matrix.slm }}
+          run qwen2 unsloth/Qwen3.5-2B-GGUF Qwen3.5-2B-Q4_K_M.gguf ${{ matrix.large }}
+      - name: Compare
+        if: always()
+        run: python -W ignore "$T/compare.py" posts.json "$T/live-classifier.json" v MiniLM-NLI=minilm mDeBERTa-NLI=mdeberta Qwen3.5-0.8B=qwen08 Qwen3.5-2B=qwen2
         working-directory: ${{ runner.temp }}
