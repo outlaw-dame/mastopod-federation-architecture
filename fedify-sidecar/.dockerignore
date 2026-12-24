@@ -8,3 +8,4 @@ interop/ap/runtime
 monitoring/grafana
 redpanda-connect
 archive
+topic-model/node_modules
