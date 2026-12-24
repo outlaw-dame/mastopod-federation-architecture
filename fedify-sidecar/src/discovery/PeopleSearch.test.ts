@@ -115,6 +115,33 @@ describe("people search", () => {
     expect(appView).toHaveBeenCalledWith("app.bsky.actor.getProfile", { actor: "ada.example.com" });
   });
 
+  it("finds a typed handle without the @, and doesn't keep an answer where the handle look-up failed", async () => {
+    const profiles = vi.fn(async ([id]: string[]) => [{ ok: true, profile: { protocol: "at", id, handle: "ada.example.com", displayName: null, avatarUrl: null, summary: null } }]);
+    let down = true;
+    const appView = vi.fn(async () => {
+      if (down) throw new Error("HTTP 502 from appview.example");
+      return { did: did("ada") };
+    });
+    const cache = memoryCache();
+    const { search } = build({ profiles, appView, cache, sources: [source("a", ["other"])] });
+    const failed = await search.search("ada.example.com", 10);
+    expect(failed.partial).toBe(true);
+    expect(ids(failed)).toEqual([did("other")]);
+    expect(cache.store.size).toBe(0);
+    down = false;
+    const found = await search.search("ada.example.com", 10);
+    expect(ids(found)).toEqual([did("ada"), did("other")]);
+    expect(found.partial).toBe(false);
+  });
+
+  it("an unknown handle is no failure: the answer is whole and kept", async () => {
+    const cache = memoryCache();
+    const { search } = build({ cache, sources: [source("a", ["other"])] });
+    const result = await search.search("nobody.example.com", 10);
+    expect(result.partial).toBe(false);
+    expect(cache.store.size).toBe(1);
+  });
+
   it("stops at its time limit", async () => {
     let time = 0;
     const { search } = build({ sources: [source("a", ["one", "two"])], now: () => (time += 600), budgetMs: 500 });

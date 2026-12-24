@@ -290,8 +290,16 @@ export class PeopleSearch {
     const now = this.deps.now ?? Date.now;
     const deadline = now() + (this.deps.budgetMs ?? 6000);
     const wanted = size * 2;
-    const [exact, at, servers, authors, popular] = await Promise.all([
-      this.exact(query).catch(() => null),
+    const [exactAnswer, at, servers, authors, popular] = await Promise.all([
+      // A failed look-up of a typed address (a host or the AppView not answering) is not "no such account": the
+      // result is then partial and not kept, so the same search a moment later can find them.
+      this.exact(query).then(
+        (profile) => ({ ok: true, profile }),
+        (error) => {
+          this.warn("address look-up", error);
+          return { ok: false, profile: null as AccountProfile | null };
+        },
+      ),
       Promise.allSettled(this.deps.sources.map((source) => source.search(query, Math.min(wanted, 50)))),
       Promise.allSettled((this.deps.apSources ?? []).map((source) => this.askServer(source, query, Math.min(wanted, 40)))),
       this.indexedAuthors(query, wanted).then((ids) => ({ ok: true, ids }), (error) => {
@@ -311,6 +319,7 @@ export class PeopleSearch {
       rankings.push(answer.value.map((lead) => lead.did));
       for (const lead of answer.value) if (lead.labels.some((label) => HIDDEN_LABELS.has(label))) hidden.add(lead.did);
     });
+    const exact = exactAnswer.profile;
     const fediverse: string[][] = [];
     servers.forEach((answer, index) => {
       if (answer.status === "fulfilled") fediverse.push(answer.value);
@@ -355,7 +364,7 @@ export class PeopleSearch {
       seen.add(identityOf(person));
       people.push(person);
     }
-    const allAnswered = answered === this.deps.sources.length + (this.deps.apSources?.length ?? 0) + 1;
+    const allAnswered = answered === this.deps.sources.length + (this.deps.apSources?.length ?? 0) + 1 && exactAnswer.ok;
     const result: PeopleSearchResult = {
       accounts: (await this.screened(onePerPerson(people))).slice(0, size),
       partial: !allAnswered || cutShort || unread > 0,
@@ -393,7 +402,15 @@ export class PeopleSearch {
     } else {
       const handle = AT_HANDLE.exec(query)?.[1]?.toLowerCase();
       if (!handle) return null;
-      const did = record(await this.deps.appView("app.bsky.actor.getProfile", { actor: handle }))?.["did"];
+      let profile: unknown;
+      try {
+        profile = await this.deps.appView("app.bsky.actor.getProfile", { actor: handle });
+      } catch (error) {
+        // The AppView answers 400 for a handle it doesn't know: that is "no such account", not a failure.
+        if (error instanceof Error && /^HTTP 4\d\d\b/u.test(error.message)) return null;
+        throw error;
+      }
+      const did = record(profile)?.["did"];
       id = typeof did === "string" && DID_PATTERN.test(did) ? did : null;
     }
     if (!id) return null;
