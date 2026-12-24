@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { size: check, minutes: 5, nli: 320, slm: 320, large: 320 }
+          - { size: joined, minutes: 20, nli: 1600, slm: 320, large: 320 }
     env:
       TRIAL_MINUTES: ${{ matrix.minutes }}
       REVISION: daa72c51243991dfcaf9f9137d2c573d8f7790c0
@@ -43,20 +43,14 @@ jobs:
       - name: Collect posts
         run: node --import tsx scripts/topic-trial/collect.ts "$RUNNER_TEMP/posts.json" && python "$T/pick.py" "$RUNNER_TEMP/posts.json"
         working-directory: fedify-sidecar
-      - name: NLI models, as their maker uses them
+      - name: EmbeddingGemma 2
         run: |
-          cd "$RUNNER_TEMP"; for k in mdeberta minilm; do python "$T/check.py" posts.json /dev/null nli-$k 0 100000 0; printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} python "$T/check.py" posts.json n$k{}.json nli-$k {} 4 ${{ matrix.nli }} >/dev/null; done
-          python "$T/score_check.py" posts.json MiniLM-NLI=nminilm mDeBERTa-NLI=nmdeberta
-      - name: Small language models, answering in words
+          cd "$RUNNER_TEMP/models"
+          printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} node "$T/embed-words.mjs" ../posts.json ../v{}.json {} 4
+      - name: mDeBERTa at full precision
         run: |
-          cd "$RUNNER_TEMP"
-          run() {
-            python -c "from huggingface_hub import hf_hub_download as d; print(d('$2', '$3'))" | tail -1 > path; pids=()
-            for i in 0 1 2 3; do LD_LIBRARY_PATH="$(dirname "$SERVER")" "$SERVER" -m "$(cat path)" --jinja -t 1 -tb 1 -np 1 -c 2048 --port 810$i > "$1-$i.log" 2>&1 & pids+=($!); done
-            for i in 0 1 2 3; do for _ in $(seq 90); do curl -sf "http://127.0.0.1:810$i/health" >/dev/null && break; sleep 1; done; done
-            printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} python "$T/check.py" posts.json "$1"{}.json $1 {} 4 $4
-            kill "${pids[@]}"; wait || true
-          }
-          run qwen08 unsloth/Qwen3.5-0.8B-GGUF Qwen3.5-0.8B-Q8_0.gguf ${{ matrix.slm }}
-          run qwen2 unsloth/Qwen3.5-2B-GGUF Qwen3.5-2B-Q4_K_M.gguf ${{ matrix.large }}
-          python "$T/score_check.py" posts.json Qwen3.5-0.8B-8bit=qwen08 Qwen3.5-2B-4bit=qwen2
+          cd "$RUNNER_TEMP"; python "$T/check.py" posts.json /dev/null nli-mdeberta 0 100000 0
+          printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} python "$T/check.py" posts.json nmdeberta{}.json nli-mdeberta {} 4 ${{ matrix.nli }}
+      - name: Compare
+        run: python -W ignore "$T/compare.py" posts.json "$T/live-classifier.json" v mDeBERTa-full=nmdeberta
+        working-directory: ${{ runner.temp }}
