@@ -225,6 +225,40 @@ describe("a kept list", () => {
     await vi.waitFor(async () => expect(await list.get()).toBe(2));
     expect(build).toHaveBeenCalledTimes(2);
   });
+
+  it("keeps an answer with something missing for a minute, unless a whole one from the last hour is there", async () => {
+    let now = 0;
+    let answer = { value: "part 1", complete: false };
+    const build = vi.fn(async () => answer);
+    const options = { cache: memoryCache(), key: "k", freshMs: 600_000, keepSeconds: 60, build, now: () => now };
+    const list = new KeptList({ ...options, keepPart: (value) => value !== "" });
+    expect(await list.get()).toBe("part 1");
+    expect(await list.get()).toBe("part 1");
+    expect(build).toHaveBeenCalledTimes(1);
+
+    now = 60_000;
+    answer = { value: "whole", complete: true };
+    expect(await list.get()).toBe("part 1");
+    await vi.waitFor(async () => expect(await list.get()).toBe("whole"));
+
+    now += 600_000;
+    answer = { value: "part 2", complete: false };
+    expect(await list.get()).toBe("whole");
+    await vi.waitFor(() => expect(build).toHaveBeenCalledTimes(3));
+    expect(await list.get()).toBe("whole");
+
+    now += 3_600_000;
+    await list.get();
+    await vi.waitFor(async () => expect(await list.get()).toBe("part 2"));
+
+    // Too little to show is never kept, and without keepPart no part is.
+    answer = { value: "", complete: false };
+    const empty = new KeptList({ ...options, cache: memoryCache(), keepPart: (value) => value !== "" });
+    await empty.get();
+    build.mockClear();
+    await empty.get();
+    expect(build).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("popular posts", () => {
