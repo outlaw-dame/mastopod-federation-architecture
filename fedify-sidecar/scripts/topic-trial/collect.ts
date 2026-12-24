@@ -113,4 +113,14 @@ console.log(`  ${(detectMs / Math.max(1, detected - 1)).toFixed(2)} ms a post`);
 
 /** What each category is about, for a model that has seen no example. */
 const about = CATEGORIES.map((category) => `${category.replace("-", " ")}: ${CATEGORY_TAGS[category].split(/\s+/u).filter(Boolean).slice(0, 12).join(", ")}`);
-writeFileSync(OUT, JSON.stringify({ categories: CATEGORIES, about, posts: kept.map((post) => ({ ...post, tags: undefined })) }));
+/** Made-up posts, to see that the finished sorter says something sensible. */
+const samples = [
+  "The goalkeeper saved a penalty in the last minute and we won the match",
+  "El portero paró un penalti en el último minuto y ganamos el partido",
+  "My sourdough finally rose, so I am baking two loaves with rosemary tonight",
+  "Our kitten fell asleep in the laundry basket again",
+  "Parliament votes tomorrow on the new budget after weeks of talks",
+  "I moved my home server to a new Linux kernel and the graphics driver broke",
+  "Good morning everyone",
+].map((text) => ({ net: "at" as const, author: "sample", text, label: null, words: null, langs: [], sample: true }));
+writeFileSync(OUT, JSON.stringify({ categories: CATEGORIES, about, posts: [...kept.map((post) => ({ ...post, tags: undefined })), ...samples] }));
