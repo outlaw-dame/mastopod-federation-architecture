@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { size: small, minutes: 2, nli: 40, slm: 40, large: 12 }
+          - { size: small, minutes: 1, nli: 40, slm: 40, large: 12 }
           - { size: full, minutes: 40, nli: 1600, slm: 1600, large: 600 }
     env:
       TRIAL_MINUTES: ${{ matrix.minutes }}
@@ -32,9 +32,12 @@ jobs:
       - name: Install tools
         env: { GH_TOKEN: '${{ github.token }}' }
         run: |
-          pip install -q scikit-learn numpy lightgbm onnxruntime tokenizers huggingface_hub
+          pip install -q scikit-learn numpy lightgbm onnxruntime tokenizers==0.22.1 huggingface_hub
           mkdir "$RUNNER_TEMP/models" "$RUNNER_TEMP/llama" && cd "$RUNNER_TEMP/models" && npm init -y >/dev/null && npm install --silent @huggingface/transformers@4.3.2
-          cd "$RUNNER_TEMP/llama" && gh release download -R ggml-org/llama.cpp -p '*bin-ubuntu-x64.tar.gz' && tar xzf *.tar.gz && ls *.tar.gz
+          cd "$RUNNER_TEMP/llama"
+          gh api 'repos/ggml-org/llama.cpp/releases?per_page=30' --jq '.[].assets[]|select(.name|test("ubuntu.*x64"))|.name+" "+.browser_download_url' | grep -viE 'vulkan|rocm|cuda|sycl|openvino|hip' | head -3 | tee found
+          url=$(head -1 found | cut -d' ' -f2); test -n "$url"; curl -sfL "$url" -o pack; tar xzf pack 2>/dev/null || unzip -q pack
+          test -n "$(find "$PWD" -name llama-server -type f)"
           echo "SERVER=$(find "$PWD" -name llama-server -type f | head -1)" >> "$GITHUB_ENV"
           echo "T=$GITHUB_WORKSPACE/fedify-sidecar/scripts/topic-trial" >> "$GITHUB_ENV"
       - name: Collect posts
