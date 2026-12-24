@@ -13,7 +13,7 @@
 export interface ServerDescribeServerConfig {
   /** Hostname of this PDS, e.g. pods.example */
   hostname: string;
-  /** DID of the server itself (optional, if registered) */
+  /** DID of the server itself. Default: `did:web:` + hostname, as the reference PDS names itself. */
   did?: string;
   /**
    * Handle domains users can register under, each with a leading dot (e.g. `.staging.memorysns.social`).
@@ -40,8 +40,8 @@ export interface ServerDescribeServerResponse {
   inviteCodeRequired: boolean;
   /** Whether new accounts can be created */
   phoneVerificationRequired: boolean;
-  /** Server DID if available */
-  did?: string;
+  /** Server DID. The lexicon requires it: a client that checks answers refuses this server without it. */
+  did: string;
   /** Contact information */
   contact?: {
     email?: string;
@@ -65,7 +65,7 @@ export class ServerDescribeServerRoute {
       inviteCodeRequired: this.config.inviteCodeRequired,
       // Phone verification is not used in this deployment
       phoneVerificationRequired: false,
-      ...(this.config.did ? { did: this.config.did } : {}),
+      did: this.config.did ?? serverDidFor(this.config.hostname),
       ...(this.config.contactEmail
         ? { contact: { email: this.config.contactEmail } }
         : {}),
@@ -77,6 +77,11 @@ export class ServerDescribeServerRoute {
       body,
     };
   }
+}
+
+/** The server's did:web for its hostname; a port, as in local dev, is percent-encoded as did:web asks. */
+export function serverDidFor(hostname: string): string {
+  return `did:web:${hostname.trim().toLowerCase().replace(':', '%3A')}`;
 }
 
 /** Handle domain syntax after the leading dot: hostname labels, a TLD that does not start with a digit. */
