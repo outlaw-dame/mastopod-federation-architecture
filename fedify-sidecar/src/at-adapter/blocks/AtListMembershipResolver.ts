@@ -5,11 +5,15 @@
  * owner's app.bsky.graph.listitem records {subject: DID, list: <list URI>},
  * paged with com.atproto.repo.listRecords.
  *
- * Bounded: at most `maxPages` pages of 100 records per resolution. A list whose
+ * Bounded: at most `maxPages` pages of 100 records per resolution (all of the
+ * owner's lists share the collection), the later ones paced so that a long
+ * read stays inside the reader's request budget for the host. A list whose
  * items could not all be read is "partial": a member found is a member, but
  * "not found" is unknown, and a partial result is cached only briefly and
- * never as complete. A failed read is remembered for a short while (no
- * hammering) and answers "unknown".
+ * never as complete. A read that fails takes nobody off a list already read:
+ * its members stand, for up to a day, while it is tried again. With no such
+ * members the failure is remembered for a short while (no hammering) and
+ * answers "unknown".
  *
  * Kept fresh three ways: a TTL, a periodic refresh of the lists our users
  * subscribe to (refresh), and verified firehose commits of listitem and list
@@ -30,8 +34,8 @@ import {
   AT_MODLIST_PURPOSE,
   parseListUri,
 } from './AtBlockListUris.js';
-import { BoundedTtlCache, ReadJournals, SingleFlight } from './AtBoundedCache.js';
-import type { AtRemoteRepoReader } from './AtRemoteRepoReader.js';
+import { BoundedTtlCache, ReadJournals, SingleFlight, withDeadline } from './AtBoundedCache.js';
+import { AtRemoteRepoError, type AtRemoteRepoReader } from './AtRemoteRepoReader.js';
 
 export interface AtListMembership {
   uri: string;
@@ -85,7 +89,18 @@ export interface AtListMembershipResolverOptions {
   onChange?: (change: AtListMembershipChange) => void | Promise<void>;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
   now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  /** How long resolve() waits for a read before it answers with what is known so far. */
+  waitMs?: number;
 }
+
+/** Pages of one read sent as fast as they answer; the rest wait PAGE_PAUSE_MS each (the reader allows 5 a second). */
+const UNPACED_PAGES = 10;
+const PAGE_PAUSE_MS = 250;
+/** How often one read waits for the host's request budget before it gives up. */
+const MAX_BUDGET_WAITS = 40;
+/** How long the members of a list that can't be read any more still count. */
+const LAST_KNOWN_MS = 24 * 60 * 60_000;
 
 type Cached = AtListMembership | { failed: true; reason: string };
 
@@ -145,6 +160,8 @@ function removeMember(membership: AtListMembership, rkey: string): boolean {
 export class AtListMembershipResolver {
   private readonly cache: BoundedTtlCache<string, Cached>;
   private readonly flights = new SingleFlight<string, AtListMembership | null>();
+  /** list URI -> what the read now running has found so far (the list record is read, `complete` is false) */
+  private readonly reading = new Map<string, AtListMembership>();
   /**
    * owner DID -> cached list URIs (to apply listitem deletes, which name no list). Exactly the memberships in
    * the cache: an entry leaves this index when it leaves the cache.
@@ -157,13 +174,17 @@ export class AtListMembershipResolver {
   private readonly partialTtlMs: number;
   private readonly failureTtlMs: number;
   private readonly now: () => number;
+  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly waitMs: number;
 
   public constructor(private readonly options: AtListMembershipResolverOptions) {
-    this.maxPages = Math.min(Math.max(options.maxPages ?? 50, 1), 500);
+    this.maxPages = Math.min(Math.max(options.maxPages ?? 200, 1), 500);
     this.ttlMs = options.ttlMs ?? 15 * 60_000;
     this.partialTtlMs = options.partialTtlMs ?? 2 * 60_000;
     this.failureTtlMs = options.failureTtlMs ?? 60_000;
     this.now = options.now ?? Date.now;
+    this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.waitMs = options.waitMs ?? 3_500;
     this.cache = new BoundedTtlCache<string, Cached>({
       maxEntries: options.maxEntries ?? 2_000,
       maxWeight: options.maxWeight ?? 500_000,
@@ -187,16 +208,29 @@ export class AtListMembershipResolver {
 
   /**
    * The list's membership, from cache or read from the owner's repo. Null when
-   * it could not be read (unknown).
+   * it could not be read (unknown). A long list can take a minute to read: past
+   * `waitMs` the answer is the members known before, or those found so far as
+   * a partial result, and the read goes on. `whole` waits for all of it.
    */
-  async resolve(listUri: string, options: { fresh?: boolean } = {}): Promise<AtListMembership | null> {
+  async resolve(
+    listUri: string,
+    options: { fresh?: boolean; whole?: boolean } = {},
+  ): Promise<AtListMembership | null> {
     const parsed = parseListUri(listUri);
     if (!parsed || parsed.uri !== listUri) return null;
+    // Taken before get(), which drops an entry whose time is over.
+    const previous = this.cache.peek(listUri);
     if (!options.fresh) {
       const cached = this.cache.get(listUri);
       if (cached) return 'failed' in cached ? null : cached;
     }
-    return this.flights.run(listUri, () => this.fetch(parsed.uri, parsed.ownerDid, parsed.rkey));
+    const read = this.flights.run(listUri, () => this.fetch(parsed.uri, parsed.ownerDid, parsed.rkey, previous));
+    if (options.whole) return read;
+    const late = Symbol('late');
+    const answer = await withDeadline<AtListMembership | null | typeof late>(read, this.waitMs, late);
+    if (answer !== late) return answer as AtListMembership | null;
+    if (previous && !('failed' in previous) && previous.isModlist) return previous;
+    return this.reading.get(listUri) ?? null;
   }
 
   async isMember(listUri: string, did: string): Promise<AtListMembershipCheck> {
@@ -215,7 +249,7 @@ export class AtListMembershipResolver {
     let failed = 0;
     const worker = async () => {
       for (let uri = queue.shift(); uri !== undefined; uri = queue.shift()) {
-        const result = await this.resolve(uri, { fresh: true }).catch(() => null);
+        const result = await this.resolve(uri, { fresh: true, whole: true }).catch(() => null);
         if (result) refreshed += 1;
         else failed += 1;
       }
@@ -284,11 +318,16 @@ export class AtListMembershipResolver {
     }
   }
 
-  private async fetch(uri: string, ownerDid: string, rkey: string): Promise<AtListMembership | null> {
-    const previous = this.cache.peek(uri);
+  private async fetch(
+    uri: string,
+    ownerDid: string,
+    rkey: string,
+    previous: Cached | undefined,
+  ): Promise<AtListMembership | null> {
     const fetchedAt = new Date(this.now()).toISOString();
     const journal = this.readJournals.start(ownerDid);
     let membership: AtListMembership;
+    let interrupted = false;
     try {
       const list = await this.options.reader.getRecord(ownerDid, AT_LIST_COLLECTION, rkey);
       if (!list) {
@@ -304,16 +343,29 @@ export class AtListMembershipResolver {
           isModlist: purpose === AT_MODLIST_PURPOSE,
         };
         // A curation list blocks nobody: its items are not read.
-        if (membership.isModlist) await this.readItems(membership);
+        if (membership.isModlist) {
+          membership.complete = false;
+          this.reading.set(uri, membership);
+          interrupted = await this.readItems(membership);
+        }
       }
     } catch (error) {
       this.readJournals.finish(ownerDid, journal);
       this.options.logger?.warn('[at-blocks] could not read a moderation list', { listUri: uri, error: errorMessage(error) });
-      // A failed refresh does not throw away members still known (live commits keep them current): they stand
-      // until their own TTL ends. Only with nothing live is the failure remembered.
+      // A failed refresh does not throw away members still known (live commits keep them current), so that a list
+      // owner's server being away lifts no block: they stand until their own TTL ends, and then for up to a day
+      // since they were read, while the list is tried again. Only with none is the failure remembered.
       const live = this.cache.get(uri);
-      if (!live || 'failed' in live) this.cache.set(uri, { failed: true, reason: errorMessage(error) }, this.failureTtlMs);
+      if (live && !('failed' in live)) return null;
+      if (previous && !('failed' in previous) && this.now() - Date.parse(previous.fetchedAt) < LAST_KNOWN_MS) {
+        previous.complete = false;
+        this.store(previous, this.failureTtlMs);
+        return previous;
+      }
+      this.cache.set(uri, { failed: true, reason: errorMessage(error) }, this.failureTtlMs);
       return null;
+    } finally {
+      this.reading.delete(uri);
     }
 
     // From here to store() nothing waits, so no commit can slip between the replay and the cached result.
@@ -325,10 +377,16 @@ export class AtListMembershipResolver {
       this.options.logger?.warn('[at-blocks] moderation list changed too much while it was read; not cached', { listUri: uri });
       return live;
     }
-    this.replay(membership, journal.commits);
-    this.store(membership);
     // Compared with the cache as live commits left it, so only what the read itself found is reported.
     const before = live ?? (previous && !('failed' in previous) ? previous : null);
+    if (interrupted && before?.isModlist) {
+      // The pages not read may name anyone who was on the list before: they stay on it.
+      for (const [itemRkey, subject] of before.items) {
+        if (!membership.items.has(itemRkey)) addMember(membership, itemRkey, subject);
+      }
+    }
+    this.replay(membership, journal.commits);
+    this.store(membership);
     if (before) await this.emitDiff(before, membership);
     return membership;
   }
@@ -373,13 +431,23 @@ export class AtListMembershipResolver {
     }
   }
 
-  private async readItems(membership: AtListMembership): Promise<void> {
+  /** Reads the list's items into `membership`; true when a page failed after the first ones. */
+  private async readItems(membership: AtListMembership): Promise<boolean> {
     let cursor: string | null = null;
+    let budgetWaits = 0;
     for (let page = 0; page < this.maxPages; page += 1) {
       let result;
+      if (page >= UNPACED_PAGES) await this.sleep(PAGE_PAUSE_MS);
       try {
         result = await this.options.reader.listRecords(membership.ownerDid, AT_LISTITEM_COLLECTION, { cursor, limit: 100 });
       } catch (error) {
+        // Refused here, not there: the host's request budget is spent for the moment.
+        if (error instanceof AtRemoteRepoError && error.local && budgetWaits < MAX_BUDGET_WAITS) {
+          budgetWaits += 1;
+          page -= 1;
+          await this.sleep(PAGE_PAUSE_MS * 2);
+          continue;
+        }
         // Some pages were read: what was found stands, the rest is unknown.
         if (page === 0) throw error;
         this.options.logger?.warn('[at-blocks] moderation list read only in part', {
@@ -388,7 +456,7 @@ export class AtListMembershipResolver {
           error: errorMessage(error),
         });
         membership.complete = false;
-        return;
+        return true;
       }
       for (const record of result.records) {
         if (record.value['list'] !== membership.uri) continue; // the owner's other lists share the collection
@@ -398,7 +466,7 @@ export class AtListMembershipResolver {
       cursor = result.cursor;
       if (!cursor) {
         membership.complete = true;
-        return;
+        return false;
       }
     }
     membership.complete = false;
@@ -407,10 +475,11 @@ export class AtListMembershipResolver {
       maxPages: this.maxPages,
       members: membership.memberCounts.size,
     });
+    return false;
   }
 
-  private store(membership: AtListMembership): void {
-    this.cache.set(membership.uri, membership, membership.complete ? this.ttlMs : this.partialTtlMs);
+  private store(membership: AtListMembership, ttlMs = membership.complete ? this.ttlMs : this.partialTtlMs): void {
+    this.cache.set(membership.uri, membership, ttlMs);
     // Not indexed when the cache did not keep it (bigger than the whole budget, or evicted at once).
     if (this.cache.peek(membership.uri) !== membership) return;
     let lists = this.listsByOwner.get(membership.ownerDid);

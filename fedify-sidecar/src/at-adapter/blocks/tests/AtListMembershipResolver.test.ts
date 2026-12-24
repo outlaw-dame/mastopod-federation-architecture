@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { AtListMembershipResolver } from "../AtListMembershipResolver.js";
+import { AtRemoteRepoError } from "../AtRemoteRepoReader.js";
 import { CURATELIST, FakeRemoteRepos, MODLIST } from "./fakeRemoteRepos.js";
 
 const OWNER = "did:plc:listowner";
@@ -7,7 +8,7 @@ const ALICE = "did:plc:alice";
 const BOB = "did:plc:bob";
 const CAROL = "did:plc:carol";
 
-function harness(options: { maxPages?: number; now?: () => number; maxEntries?: number } = {}) {
+function harness(options: { maxPages?: number; now?: () => number; maxEntries?: number; sleep?: (ms: number) => Promise<void>; waitMs?: number } = {}) {
   const repos = new FakeRemoteRepos();
   const onChange = vi.fn();
   const logger = { warn: vi.fn() };
@@ -18,6 +19,8 @@ function harness(options: { maxPages?: number; now?: () => number; maxEntries?: 
     ...(options.maxPages ? { maxPages: options.maxPages } : {}),
     ...(options.now ? { now: options.now } : {}),
     ...(options.maxEntries ? { maxEntries: options.maxEntries } : {}),
+    ...(options.sleep ? { sleep: options.sleep } : {}),
+    ...(options.waitMs ? { waitMs: options.waitMs } : {}),
   });
   return { repos, resolver, onChange, logger };
 }
@@ -110,7 +113,7 @@ describe("AtListMembershipResolver", () => {
     expect(await resolver.isMember(list, ALICE)).toEqual({ member: true, known: true });
   });
 
-  it("a failed refresh keeps the members already known (no fail-open until they expire)", async () => {
+  it("a failed refresh keeps the members already known, for up to a day", async () => {
     let now = 5_000_000;
     const { repos, resolver } = harness({ now: () => now });
     const list = repos.addList(OWNER, "mod", MODLIST);
@@ -123,9 +126,71 @@ describe("AtListMembershipResolver", () => {
     // A live commit still reaches the kept entry.
     await resolver.applyCommit({ repoDid: OWNER, operation: "create", collection: "app.bsky.graph.listitem", rkey: "i2", record: { list, subject: BOB } });
     expect(await resolver.isMember(list, BOB)).toEqual({ member: true, known: true });
-    // It is not kept past its own TTL: then the failure answers unknown.
+    // Past its own TTL the members still stand, while nobody else is known not to be on it.
     now += 6 * 60_000;
+    expect(await resolver.isMember(list, ALICE)).toEqual({ member: true, known: true });
+    expect(await resolver.isMember(list, CAROL)).toEqual({ member: false, known: false });
+    now += 23 * 60 * 60_000;
+    expect(await resolver.isMember(list, BOB)).toEqual({ member: true, known: true });
+    // A day after they were last read, the failure answers unknown.
+    now += 60 * 60_000;
     expect(await resolver.isMember(list, ALICE)).toEqual({ member: false, known: false });
+  });
+
+  it("a refresh that stops part-way takes nobody off the list; the next whole read does", async () => {
+    const { repos, resolver, onChange } = harness();
+    const list = repos.addList(OWNER, "mod", MODLIST);
+    repos.addListItem(OWNER, "i1", list, ALICE);
+    repos.addListItem(OWNER, "i2", list, BOB);
+    repos.addListItem(OWNER, "i3", list, CAROL);
+    await resolver.resolve(list);
+    repos.failAtPage.set(OWNER, 1);
+    await resolver.refresh([list]);
+    expect(await resolver.isMember(list, CAROL)).toEqual({ member: true, known: true });
+    repos.failAtPage.clear();
+    repos.delete(OWNER, "app.bsky.graph.listitem", "i3");
+    await resolver.refresh([list]);
+    expect(await resolver.isMember(list, CAROL)).toEqual({ member: false, known: true });
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ removed: [CAROL] }));
+  });
+
+  it("a long list waits for the request budget instead of stopping at it, and paces its later pages", async () => {
+    const sleep = vi.fn(async () => undefined);
+    const { repos, resolver } = harness({ sleep });
+    const list = repos.addList(OWNER, "mod", MODLIST);
+    for (let i = 0; i < 30; i += 1) repos.addListItem(OWNER, `i${i}`, list, `did:plc:member${i}`);
+    const original = repos.listRecords.getMockImplementation()!;
+    let refusals = 3;
+    repos.listRecords.mockImplementation(async (did, collection, options) => {
+      if (options?.cursor === "20" && refusals > 0) {
+        refusals -= 1;
+        throw new AtRemoteRepoError("rate_limited", "budget spent", { local: true });
+      }
+      return original(did, collection, options);
+    });
+    const membership = await resolver.resolve(list);
+    expect(membership).toMatchObject({ complete: true });
+    expect(membership!.memberCounts.size).toBe(30);
+    expect(sleep).toHaveBeenCalled();
+  });
+
+  it("a long first read holds nobody up: who is found so far counts at once, the rest when it ends", async () => {
+    let release: () => void = () => undefined;
+    const { repos, resolver } = harness({ waitMs: 20 });
+    const list = repos.addList(OWNER, "mod", MODLIST);
+    repos.addListItem(OWNER, "i1", list, ALICE);
+    repos.addListItem(OWNER, "i2", list, BOB);
+    repos.addListItem(OWNER, "i3", list, CAROL);
+    const original = repos.listRecords.getMockImplementation()!;
+    repos.listRecords.mockImplementation(async (did, collection, options) => {
+      if (options?.cursor) await new Promise<void>((resolve) => { release = resolve; });
+      return original(did, collection, options);
+    });
+    expect(await resolver.isMember(list, ALICE)).toEqual({ member: true, known: true });
+    expect(await resolver.isMember(list, CAROL)).toEqual({ member: false, known: false });
+    release();
+    expect(await resolver.resolve(list, { whole: true })).toMatchObject({ complete: true });
+    expect(await resolver.isMember(list, CAROL)).toEqual({ member: true, known: true });
   });
 
   it("concurrent lookups share one read", async () => {

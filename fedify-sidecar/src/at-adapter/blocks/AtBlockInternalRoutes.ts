@@ -44,7 +44,7 @@
  *
  * Members of any Bluesky list (`list` is an at:// list URI or a bsky.app list link), for the Pod to apply a mute or
  * block list an owner subscribes to; read from the list owner's own repo (AtListMembershipResolver, cached):
- *   POST /api/internal/atproto/lists/members         { list, limit? (1..5000, default 5000) }
+ *   POST /api/internal/atproto/lists/members         { list, limit? (1..20000, default 20000) }
  *        -> 200 { listUri, name, purpose, members: DID[], memberCount, complete }
  *   members are read only for moderation lists (purpose app.bsky.graph.defs#modlist; any other list answers
  *   members: []), the list's own owner is never one, and complete is false when the read stopped at its bound or
@@ -94,8 +94,8 @@ export interface AtBlockInternalRoutesOptions {
 }
 
 const MAX_RELATIONSHIP_DIDS = 100;
-/** Members answered for one list (the resolver reads at most 50 pages of 100 items by default). */
-export const MAX_LIST_MEMBERS_ANSWERED = 5_000;
+/** Members answered for one list (the resolver reads at most 200 pages of 100 items by default). */
+export const MAX_LIST_MEMBERS_ANSWERED = 20_000;
 const RELATIONSHIP_CONCURRENCY = 10;
 
 function bodyOf(req: FastifyRequest): Record<string, unknown> {
