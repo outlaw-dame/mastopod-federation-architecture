@@ -467,7 +467,15 @@ export class SpaceAuthority {
     }
 
     try {
-      const authorized = await this.authorizeRepo({ binding, space: space as string, policy: state.policy, repo, access: 'read' });
+      // A managed space's managing app is told which app is asking, as the reference PDS does (authorizeCredential).
+      const authorized = await this.authorizeRepo({
+        binding,
+        space: space as string,
+        policy: state.policy,
+        repo,
+        access: 'read',
+        ...(clientId ? { clientId } : {}),
+      });
       // An account the policy refuses is answered as though the space does not exist.
       if (!authorized) throw spaceNotFound();
       const policy = state.policy;
