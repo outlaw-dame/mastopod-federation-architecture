@@ -4015,14 +4015,18 @@ async function main() {
         const recordRefResolver    = new DefaultAtRecordRefResolver(aliasStore);
         const subjectResolver      = new DefaultAtSubjectResolver(identityRepo);
         const targetAliasResolver  = new DefaultAtTargetAliasResolver(aliasStore);
-        // Set once the allowlist is built, further down.
+        // Set once they are built, further down.
         let followAllowlist: AtLocalFollowObserver | null = null;
+        let blockRelations: AtBlockRelationService | null = null;
         const repoCommitService    = new AtRepoCommitService(
           podRepo,
           aliasStore,
           eventPublisherAdapter,
           repoReadiness,
-          { observeLocalFollow: async (observation) => { await followAllowlist?.observeLocalFollow(observation); } },
+          {
+            follows: { observeLocalFollow: async (observation) => { await followAllowlist?.observeLocalFollow(observation); } },
+            blocks: { replaced: async (records) => { await blockRelations?.replaced(records); } },
+          },
         );
         // Starter packs and moderation lists look up remote members' Bridgy Fed accounts the same way (one cache).
         const listMemberBridgedResolver = new BridgedActorDidResolver({
@@ -4141,6 +4145,7 @@ async function main() {
           ...(atBlockNotifier ? { notifier: atBlockNotifier } : {}),
           logger: atBlockLogger,
         });
+        blockRelations = atBlockRelations;
         onListMembershipChange = (change) => atBlockRelations.handleListMembershipChange(change);
         // Keep the lists our accounts subscribe to fresh (the TTL is 15 minutes).
         const atListRefreshTimer = setInterval(() => {
