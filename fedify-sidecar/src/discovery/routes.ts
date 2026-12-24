@@ -27,6 +27,7 @@
  *
  * POST /internal/discovery/popular-posts — popular posts on both networks, ranked together (PopularPosts).
  *
+ * POST /internal/discovery/author-posts — lists an account's posts where it lives and takes them in, for its profile (AuthorPosts).
  * POST /internal/discovery/tag-posts — takes in recent posts with a hashtag, for its page (TagPosts).
  *
  * POST /internal/discovery/pack-suggestions — public starter packs and collections about those hashtags, on both
@@ -295,6 +296,23 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
     const tag = tagToOpen(body["tag"]);
     if (!tag) return reply.code(400).send({ error: "invalid_request", message: `send tag, or tags (at most ${MAX_WARM_TAGS})` });
     return { taken: await tagPosts.open(tag) };
+  });
+
+  /**
+   * POST /internal/discovery/author-posts { actorUri } or { did }, with before (a time) for older ones
+   *   → { uris, through, more, read } (AuthorPosts): the posts reach the app shortly after.
+   */
+  app.post("/internal/discovery/author-posts", { bodyLimit: 8 * 1024 }, async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
+    if (!suggestions.authorPosts) return reply.code(503).send({ error: "unavailable" });
+    const body = jsonBody(req);
+    const account = consentRequests([body])?.[0];
+    const before = body["before"] ?? null;
+    if (!account || (before !== null && (typeof before !== "string" || !Number.isFinite(Date.parse(before))))) {
+      return reply.code(400).send({ error: "invalid_request", message: "send one { actorUri } or { did }, and before as a time" });
+    }
+    return suggestions.authorPosts.open("did" in account ? account.did : account.actorUri, before);
   });
 
   const { trending, popularPosts } = suggestions;
