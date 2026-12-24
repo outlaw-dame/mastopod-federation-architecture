@@ -1,0 +1,52 @@
+name: Picture model training
+
+# A one-off run on its own branch: logs totals and the classifier's weights, never posts or pictures.
+on:
+  push:
+    branches: [claude/picture-model-training]
+
+permissions:
+  contents: read
+
+jobs:
+  # Small and quick, to see that every part works. The full run waits for it.
+  train:
+    strategy:
+      fail-fast: true
+      max-parallel: 1
+      matrix:
+        include:
+          - { minutes: 2, images: 60 }
+          - { minutes: 45, images: 3000 }
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      TRIAL_MINUTES: ${{ matrix.minutes }}
+      KEEP_IMAGES: ${{ matrix.images }}
+      KEEP_VIDEOS: 0
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: '22', cache: npm, cache-dependency-path: fedify-sidecar/package-lock.json }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: |
+          (sudo apt-get update -q && sudo apt-get install -yq ffmpeg) >/dev/null
+          pip install -q scikit-learn numpy
+          mkdir "$RUNNER_TEMP/models" && cd "$RUNNER_TEMP/models" && npm init -y >/dev/null && npm install --silent @huggingface/transformers@4.3.2
+          echo "REVISION=$(curl -sf https://huggingface.co/api/models/onnx-community/embeddinggemma-2-ONNX | python -c 'import json,sys; print(json.load(sys.stdin)["sha"])')" >> "$GITHUB_ENV"
+      - run: npm ci
+        working-directory: fedify-sidecar
+      - run: node --import tsx scripts/topic-trial/collect-media.ts "$RUNNER_TEMP/posts.json" "$RUNNER_TEMP/media"
+        working-directory: fedify-sidecar
+      - run: |
+          cd "$RUNNER_TEMP/models"; E="$GITHUB_WORKSPACE/fedify-sidecar/scripts/topic-trial/embed-pictures.mjs"
+          echo "revision $REVISION"
+          node "$E" "$RUNNER_TEMP/posts.json" - time
+          printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} node "$E" "$RUNNER_TEMP/posts.json" "$RUNNER_TEMP/v" {} 4
+          find . -path '*embeddinggemma*' -type f -size +0 -exec sha256sum {} +
+      - run: |
+          cd "$RUNNER_TEMP"; T="$GITHUB_WORKSPACE/fedify-sidecar/scripts/topic-trial/train.py"
+          echo "== words alone"; python -W ignore "$T" posts.json v-words-{0,1,2,3}.json | grep -vE '^W ' || true
+          echo "== words and picture"; python -W ignore "$T" posts.json v-both-{0,1,2,3}.json || [ "$KEEP_IMAGES" -lt 100 ]

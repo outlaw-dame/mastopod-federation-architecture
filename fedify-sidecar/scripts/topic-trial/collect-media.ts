@@ -21,7 +21,7 @@ const MINUTES = Number(process.env["TRIAL_MINUTES"] ?? 20);
 const KEEP = { image: Number(process.env["KEEP_IMAGES"] ?? 800), video: Number(process.env["KEEP_VIDEOS"] ?? 250), audio: 200 };
 const SERVERS = ["mastodon.social", "mastodon.art", "fosstodon.org", "mstdn.party", "universeodon.com"];
 // Sound is rare, so the fediverse is asked for it on purpose.
-const AUDIO_TAGS = "podcast podcasts music newmusic musician musicproduction synth ambient electronicmusic techno jazz livemusic nowplaying fieldrecording soundscape birdsong radio news audiobook poetry gamedev".split(" ");
+const AUDIO_TAGS: string[] = [];
 const ADULT = /nsfw|porn|nude|lewd|hentai|yiff|kink|fetish|adult|onlyfans|sexy/iu;
 const PER_AUTHOR = 3;
 
@@ -52,9 +52,9 @@ async function atproto(): Promise<void> {
           const tags = [...(record.tags ?? []), ...inText].filter((tag) => typeof tag === "string");
           posts.push({
             net: "at", author: event.did, text: record.text, alt: String(image?.alt ?? video?.alt ?? ""), tags, langs: languageCodes(record.langs),
-            kind: image ? "image" : "video",
+            kind: "image",
             url: image ? `https://cdn.bsky.app/img/feed_thumbnail/plain/${event.did}/${cid}@jpeg`
-              : `https://video.bsky.app/watch/${encodeURIComponent(event.did)}/${cid}/playlist.m3u8`,
+              : `https://video.bsky.app/watch/${encodeURIComponent(event.did)}/${cid}/thumbnail.jpg`,
           });
         } catch { /* Not a post. */ }
       };
@@ -77,8 +77,8 @@ async function fediverse(): Promise<Record<string, number>> {
           if (status?.visibility !== "public" || status.sensitive || status.spoiler_text || status.in_reply_to_id) continue;
           if (status.account?.noindex || status.account?.indexable === false || status.account?.discoverable === false) continue;
           const media = (status.media_attachments ?? [])[0];
-          const kind: Kind | null = media?.type === "image" ? "image" : media?.type === "audio" ? "audio" : ["video", "gifv"].includes(media?.type) ? "video" : null;
-          const url = kind === "image" ? media.preview_url ?? media.url : media?.url;
+          const kind: Kind | null = ["image", "video", "gifv"].includes(media?.type) ? "image" : null;
+          const url = media?.preview_url ?? (media?.type === "image" ? media.url : null);
           if (!kind || !String(url).startsWith("https://")) continue;
           const text = String(status.content).replace(/<br\s*\/?>|<\/p>/giu, " ").replace(/<[^>]*>/gu, "")
             .replace(/&(amp|lt|gt|quot|#39);/gu, (_, name) => ({ amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'" })[name as string]!);
@@ -102,7 +102,7 @@ const wanted = posts.flatMap((post) => {
   seen.add(post.url);
   byAuthor.set(post.author, count + 1);
   const [text, alt] = [clean(post.text).slice(0, 1000), clean(post.alt).slice(0, 500)];
-  return [{ ...post, label, text, alt, words: categoryOfText(`${text} ${alt}`), few: letters(text) < 40 }];
+  return [{ ...post, label, text, alt, words: categoryOfText(`${text} ${alt}`), few: letters(`${text} ${alt}`) < 40 }];
 });
 // Networks take turns, so neither fills a kind alone.
 const chosen = (["image", "video", "audio"] as Kind[]).flatMap((kind) => {
