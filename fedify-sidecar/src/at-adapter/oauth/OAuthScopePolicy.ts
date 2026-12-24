@@ -12,6 +12,10 @@ import type { AtSessionContext } from '../auth/AtSessionTypes.js';
  *   - `identity:*` / `identity?attr=*` grant the PLC identity methods and
  *     nothing else; oauthScopesAllowRoute keeps such a token on those routes.
  *
+ *   - `space:` grants reach the com.atproto.space and memberspace methods,
+ *     which check each grant against the space and the operation
+ *     (spaces/SpaceGrants); `transition:generic` grants nothing in spaces.
+ *
  * OAuth never yields `full` (account-management) access here. Other granular
  * permission scopes (repo:, blob:, rpc:, ...) are not implemented yet, so a
  * token carrying only those is refused rather than over-granted.
@@ -31,6 +35,15 @@ export function splitOAuthScope(scope: unknown): string[] {
   return scope.split(/\s+/g).map((item) => item.trim()).filter(Boolean);
 }
 
+/** The XRPC methods a `space:` grant reaches (each checks the grant itself). */
+export function isOAuthSpaceRoute(path: string): boolean {
+  return path.startsWith('/xrpc/com.atproto.space.') || path.startsWith('/xrpc/com.atproto.memberspace.');
+}
+
+function hasSpaceScope(scopeList: readonly string[]): boolean {
+  return scopeList.some((scope) => scope.startsWith('space:'));
+}
+
 function hasIdentityScope(scopeList: readonly string[]): boolean {
   return scopeList.some((scope) => OAUTH_IDENTITY_SCOPES.has(scope));
 }
@@ -42,6 +55,8 @@ export function resolveOAuthPdsAccess(
   if (scopeList.includes('transition:generic')) return 'app_password_restricted';
   // Identity-only: a session that oauthScopesAllowRoute confines to the PLC identity methods.
   if (hasIdentityScope(scopeList)) return 'app_password_restricted';
+  // Space-only: a session that oauthScopesAllowRoute confines to the space methods.
+  if (hasSpaceScope(scopeList)) return 'app_password_restricted';
   return null;
 }
 
@@ -53,5 +68,6 @@ export function resolveOAuthPdsAccess(
 export function oauthScopesAllowRoute(scopeList: readonly string[], path: string): boolean {
   if (resolveOAuthPdsAccess(scopeList) === null) return false;
   if (scopeList.includes('transition:generic')) return true;
+  if (isOAuthSpaceRoute(path) && hasSpaceScope(scopeList)) return true;
   return OAUTH_IDENTITY_ROUTES.has(path);
 }

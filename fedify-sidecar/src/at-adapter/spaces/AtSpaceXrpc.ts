@@ -14,6 +14,8 @@ import type { IdentityBindingRepository } from '../../core-domain/identity/Ident
 import type { AtSessionContext } from '../auth/AtSessionTypes.js';
 import { isExternalAtprotoBinding } from '../identity/ExternalAccountMode.js';
 import { PodRepoError, type PodRepoClient } from '../repo/PodRepoClient.js';
+import { readRepoStar, readSpaceMetaStar } from '@atproto/space';
+import { SpaceGrantError, SpaceGrants, type SpaceOperation } from './SpaceGrants.js';
 import { SpaceAuthError, spaceCredentialFromHeaders, type SpaceCredentials } from './SpaceCredentials.js';
 import type { SpaceRepoNotifier } from './SpaceRepoNotifier.js';
 import { AT_SPACE_AUTHORITY_GET_ROUTES, AT_SPACE_AUTHORITY_POST_ROUTES, SpaceAuthority } from './SpaceAuthority.js';
@@ -78,6 +80,18 @@ const MAC_COVERED_HEADER: Record<string, string> = {
 };
 const MAX_WRITES = 200;
 
+/** What each of the authority's own methods needs of the session (pds/src/api/com/atproto/space). */
+const AUTHORITY_OPERATION: Record<string, SpaceOperation> = {
+  '/xrpc/com.atproto.space.createSpace': { manage: 'create' },
+  '/xrpc/com.atproto.space.updateSpace': { manage: 'update' },
+  '/xrpc/com.atproto.space.deleteSpace': { manage: 'delete' },
+  '/xrpc/com.atproto.space.removeWriter': { manage: 'update' },
+  '/xrpc/com.atproto.memberspace.putMembers': { manage: 'update' },
+  '/xrpc/com.atproto.memberspace.removeMembers': { manage: 'update' },
+  '/xrpc/com.atproto.space.getSpace': { action: 'read_self' },
+  '/xrpc/com.atproto.memberspace.listMembers': { action: 'read_self' },
+};
+
 export interface AtSpaceXrpcResult {
   status: number;
   headers: Record<string, string>;
@@ -139,6 +153,7 @@ export class AtSpaceXrpc {
     try {
       if (SpaceAuthority.handles(route)) {
         if (!this.options.authority) return json(404, { error: 'MethodNotImplemented', message: 'Method not implemented' });
+        this.authorityGrant(route, input, session);
         await this.account(session, (AT_SPACE_AUTHORITY_POST_ROUTES as readonly string[]).includes(route));
         try {
           return await this.options.authority.owner(route, input, session);
@@ -254,12 +269,12 @@ export class AtSpaceXrpc {
       if (!(AT_SPACE_IMPORT_ROUTES as readonly string[]).includes(route)) {
         throw new SpaceXrpcError(404, 'MethodNotImplemented', 'Method not implemented');
       }
-      this.fullAccess(session);
       if (!(contentType ?? '').toLowerCase().startsWith('application/vnd.dasl.star')) {
         throw new SpaceXrpcError(415, 'InvalidRequest', 'Body must be application/vnd.dasl.star');
       }
       if (!body || body.length === 0) throw invalid('A STAR archive is required');
       if (body.length > AT_SPACE_IMPORT_MAX_BYTES) throw new SpaceXrpcError(413, 'PayloadTooLarge', 'Archive too large');
+      await this.importGrant(route, body, session);
       await this.account(session, false);
       const did = session.did;
       if (route === '/xrpc/com.atproto.space.importSpaceMeta') {
@@ -282,15 +297,60 @@ export class AtSpaceXrpc {
     }
   }
 
-  /** Full-access sessions only: an app password or an OAuth token (never full access here) is refused. */
-  private fullAccess(session: AtSessionContext): void {
-    if (session.scope !== 'full') {
-      throw new SpaceXrpcError(403, 'InvalidToken', 'This method requires full access to the account');
+  /** The authority's own methods: createSpace names its space's parts, the others name the space. */
+  private authorityGrant(route: string, input: Record<string, unknown>, session: AtSessionContext): void {
+    const operation = AUTHORITY_OPERATION[route];
+    if (!operation) throw new SpaceXrpcError(404, 'MethodNotImplemented', 'Method not implemented');
+    const grants = SpaceGrants.of(session);
+    if (route === '/xrpc/com.atproto.space.createSpace') {
+      const spaceType = input['spaceType'];
+      const skey = input['skey'];
+      if (typeof spaceType !== 'string' || spaceType === '') throw invalid('spaceType is required');
+      if (skey !== undefined && (typeof skey !== 'string' || skey === '')) throw invalid('skey must be a string');
+      // Without a key the PDS chooses one, so only a grant for any key covers it, as a fresh key would.
+      grants.assert({ authority: session.did, spaceType, skey: typeof skey === 'string' ? skey : '*' }, operation);
+      return;
     }
+    grants.assertSpace(input['space'], operation);
+  }
+
+  /**
+   * An import replaces the space's settings, or the account's whole repo in it, so it takes full access to the
+   * space (pds importSpaceMeta, importRepo). A password session needs full access to the account; an OAuth grant
+   * is checked against the space the archive names, read before anything is sent to the repository.
+   */
+  private async importGrant(route: string, body: Buffer, session: AtSessionContext): Promise<void> {
+    const grants = SpaceGrants.of(session);
+    if (!grants.isOAuth) {
+      grants.assert({ authority: session.did, spaceType: '*', skey: '*' }, { action: 'read' });
+      return;
+    }
+    let space: string;
+    try {
+      if (route === '/xrpc/com.atproto.space.importSpaceMeta') {
+        space = (await readSpaceMetaStar([body])).space;
+      } else {
+        const repo = await readRepoStar([body]);
+        space = repo.commit.space;
+        await repo[Symbol.asyncDispose]();
+      }
+    } catch {
+      throw invalid(
+        'Could not read the archive',
+        route === '/xrpc/com.atproto.space.importSpaceMeta' ? 'InvalidSpaceMeta' : 'InvalidRepoFile',
+      );
+    }
+    if (route === '/xrpc/com.atproto.space.importSpaceMeta') {
+      grants.assertSpace(space, { manage: 'create' });
+      grants.assertSpace(space, { manage: 'update' });
+      return;
+    }
+    grants.assertSpace(space, { action: 'read' });
+    for (const action of ['create', 'update', 'delete'] as const) grants.assertSpace(space, { action, collection: '*' });
   }
 
   private failure(route: string, error: unknown): AtSpaceXrpcResult {
-    if (error instanceof SpaceXrpcError || error instanceof SpaceAuthError) {
+    if (error instanceof SpaceXrpcError || error instanceof SpaceAuthError || error instanceof SpaceGrantError) {
       return json(error.status, { error: error.error, message: error.message });
     }
     if (error instanceof PodRepoError) {
@@ -322,10 +382,14 @@ export class AtSpaceXrpc {
     const space = str(body['space']);
     if (!space) throw invalid('space is required', 'InvalidSpaceUri');
     if (body['repo'] !== did) throw new SpaceXrpcError(403, 'Forbidden', 'repo must match authenticated user');
+    const grants = SpaceGrants.of(session);
     await this.account(session, true);
     const authority = /^at:space\/([^/]+)\//.exec(space)?.[1];
 
     if (route === '/xrpc/com.atproto.space.clearRecords') {
+      // The reference PDS checks a delete grant for each collection the repo holds. Ours does not list them, so an
+      // OAuth grant must cover deletes in every collection.
+      grants.assertSpace(space, { action: 'delete', collection: '*' });
       const keep = authority === did ? PUBLISHED_COLLECTIONS : [];
       const result = await this.options.podRepo.spaceCall(did, 'spaceClearRecords', { space, keep });
       await this.notify(result['commit'], session);
@@ -350,6 +414,7 @@ export class AtSpaceXrpc {
         const rkey = str(body['rkey']);
         if (!collection || !rkey) throw invalid('collection and rkey are required');
         assertNotPublished(collection);
+        grants.assertSpace(space, { action: 'delete', collection });
         // Idempotent, as com.atproto.repo.deleteRecord is.
         if (!(await this.recordExists(did, space, collection, rkey))) return json(200, {});
         writes = [{ action: 'delete', collection, rkey }];
@@ -384,7 +449,10 @@ export class AtSpaceXrpc {
         throw new SpaceXrpcError(404, 'MethodNotImplemented', 'Method not implemented');
     }
     for (const write of writes) {
-      if (typeof write['collection'] === 'string') assertNotPublished(write['collection']);
+      const collection = write['collection'];
+      if (typeof collection !== 'string' || collection === '') throw invalid('collection is required');
+      assertNotPublished(collection);
+      grants.assertSpace(space, { action: write['action'] as 'create' | 'update' | 'delete', collection });
     }
     if (writes.length === 0) return json(200, { results: [] });
 
@@ -438,6 +506,7 @@ export class AtSpaceXrpc {
     requestHeaders: Record<string, string | string[] | undefined>,
   ): Promise<AtSpaceXrpcResult> {
     const did = session.did;
+    const grants = SpaceGrants.of(session);
     await this.account(session, false);
 
     if (route === '/xrpc/com.atproto.space.getDelegationToken') {
@@ -445,16 +514,18 @@ export class AtSpaceXrpc {
       if (!space || !/^at:space\/did:[a-z]+:[^/]+\/[^/]+\/[^/]+$/.test(space)) {
         throw invalid('space must be a space reference', 'InvalidSpaceUri');
       }
+      // The token is exchanged for a credential to read the whole space, so it takes a whole-space read grant.
+      grants.assertSpace(space, { action: 'read' });
       if (!this.options.signDelegation) throw new SpaceXrpcError(501, 'MethodNotImplemented', 'Method not implemented');
       const { token } = await this.options.signDelegation({ canonicalAccountId: session.canonicalAccountId, did, space });
       return json(200, { token });
     }
 
     if (route === '/xrpc/com.atproto.space.exportSpaceMeta') {
-      // The archive is the authority's own state for the space: full access, its authority only.
-      this.fullAccess(session);
+      // The archive is the authority's own state for the space: its authority only.
       const space = str(query['space']);
       if (!space) throw invalid('space is required', 'InvalidSpaceUri');
+      grants.assertSpace(space, { action: 'read_self' });
       if (/^at:space\/([^/]+)\//.exec(space)?.[1] !== did) throw invalid('Not the space authority', 'NotAuthorized');
       if (!this.options.authority) throw new SpaceXrpcError(404, 'MethodNotImplemented', 'Method not implemented');
       const star = await this.options.podRepo.spaceExportMeta(did, { space });
@@ -462,6 +533,11 @@ export class AtSpaceXrpc {
     }
 
     if (route === '/xrpc/com.atproto.space.listSpaces') {
+      // No one space to check, so the filters are the target: an unfiltered listing needs a grant for any space.
+      grants.assert(
+        { spaceType: str(query['spaceType']) ?? '*', authority: str(query['spaceDid']) ?? '*', skey: '*' },
+        { action: 'read_self' },
+      );
       const result = await this.options.podRepo.spaceCall(did, 'spaceListSpaces', {
         spaceDid: str(query['spaceDid']),
         spaceType: str(query['spaceType']),
@@ -483,6 +559,7 @@ export class AtSpaceXrpc {
     if (!repo) throw invalid('repo is required');
     // Another account's repo needs a space credential: without one, the same answer as no repo.
     if (repo !== did) throw invalid(`Could not find repo for DID: ${repo}`, 'RepoNotFound');
+    grants.assertSpace(query['space'], { action: 'read_self' });
     return this.readRepo(route, query, did, requestHeaders);
   }
 

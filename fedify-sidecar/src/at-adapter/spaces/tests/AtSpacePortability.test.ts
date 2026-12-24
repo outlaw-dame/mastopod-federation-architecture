@@ -1,3 +1,4 @@
+import { writeSpaceMetaStar } from '@atproto/space';
 import { describe, expect, it, vi } from 'vitest';
 import { PodRepoError } from '../../repo/PodRepoClient.js';
 import { AtSpaceXrpc } from '../AtSpaceXrpc.js';
@@ -100,5 +101,30 @@ describe('moving a space with its authority', () => {
       body: { error: 'RepoTakendown' },
     });
     expect(suspended.podRepo.spaceImport).not.toHaveBeenCalled();
+  });
+
+  it('checks an app’s OAuth grants against the space the archive names', async () => {
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of writeSpaceMetaStar({
+      space: OWN as never,
+      policy: { $type: 'com.atproto.personalspace.policy' },
+      policyState: [],
+      writers: [],
+    })) {
+      chunks.push(chunk);
+    }
+    const meta = Buffer.concat(chunks);
+    const oauth = (...scopes: string[]) =>
+      ({ canonicalAccountId: ACCOUNT, did: DID, handle: 'a', scope: 'app_password_restricted', oauthScopes: ['atproto', ...scopes] }) as never;
+    const { xrpc, podRepo } = setup();
+    const createOnly = await xrpc.handleImport('/xrpc/com.atproto.space.importSpaceMeta', meta, STAR, oauth('space:com.example.group?manage=create'));
+    expect(createOnly).toMatchObject({ status: 403, body: { error: 'ScopeMissingError' } });
+    const manage = oauth('space:com.example.group?manage=create&manage=update');
+    expect((await xrpc.handleImport('/xrpc/com.atproto.space.importSpaceMeta', meta, STAR, manage)).status).toBe(200);
+    expect(podRepo.spaceImport).toHaveBeenCalledTimes(1);
+    const broken = await xrpc.handleImport('/xrpc/com.atproto.space.importSpaceMeta', Buffer.from('not a star'), STAR, manage);
+    expect(broken).toMatchObject({ status: 400, body: { error: 'InvalidSpaceMeta' } });
+    expect((await xrpc.handle('/xrpc/com.atproto.space.exportSpaceMeta', { space: OWN }, oauth('space:com.example.group?action=read_self'))).status).toBe(200);
+    expect((await xrpc.handle('/xrpc/com.atproto.space.exportSpaceMeta', { space: OWN }, oauth('transition:generic'))).status).toBe(403);
   });
 });
