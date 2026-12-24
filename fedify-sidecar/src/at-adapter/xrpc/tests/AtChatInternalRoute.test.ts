@@ -67,6 +67,17 @@ describe('POST /internal/atproto/chat', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it('passes on Bluesky group chat calls', async () => {
+    const { app, calls, signServiceAuth } = build();
+    const res = await post(app, { webId: WEBID, method: 'POST', nsid: 'chat.bsky.group.createGroup', body: { name: 'Pottery', members: ['did:plc:bob', 'did:plc:cat'] } });
+    expect(res.statusCode).toBe(200);
+    expect(calls[0]!.url).toBe('https://api.bsky.chat/xrpc/chat.bsky.group.createGroup');
+    expect(JSON.parse(String(calls[0]!.init.body))).toEqual({ name: 'Pottery', members: ['did:plc:bob', 'did:plc:cat'] });
+    expect(signServiceAuth).toHaveBeenLastCalledWith(expect.objectContaining({ lxm: 'chat.bsky.group.createGroup' }));
+    expect((await post(app, { webId: WEBID, method: 'GET', nsid: 'chat.bsky.actor.getStatus' })).statusCode).toBe(200);
+    expect((await post(app, { webId: WEBID, method: 'GET', nsid: 'chat.bsky.group.listMutualGroups' })).statusCode).toBe(400);
+  });
+
   it('refuses an account without a Bluesky identity here, or one hosted elsewhere', async () => {
     expect((await post(build(null).app, { webId: WEBID, method: 'GET', nsid: 'chat.bsky.convo.listConvos' })).statusCode).toBe(404);
     const external = build({ canonicalAccountId: 'acct-1', atprotoDid: 'did:plc:alice', atprotoSource: 'external' });
