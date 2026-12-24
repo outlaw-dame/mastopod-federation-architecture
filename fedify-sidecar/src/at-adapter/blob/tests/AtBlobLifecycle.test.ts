@@ -421,4 +421,73 @@ describe("blob release waits for the commit", () => {
     expect(await lifecycle.access(DID, oldAvatar.ref.$link)).toBe("not-found");
     expect(janitor.deleteIfUnused).toHaveBeenCalledTimes(1);
   });
+
+  describe("blobs held by space records", () => {
+    const publicWrite = (blob: { ref: { $link: string }; mimeType: string; size: number }, rkey = "1") => ({
+      action: "create" as const,
+      uri: `at://${DID}/app.bsky.feed.post/${rkey}`,
+      collection: "app.bsky.feed.post",
+      record: post(blob),
+    });
+
+    it("are kept out of the sweep and of public serving, and served only to spaces", async () => {
+      const { lifecycle, janitor, now } = setup();
+      const blob = await lifecycle.putTemporary(DID, bytes("space image"), "image/png");
+      await lifecycle.holdForSpace(DID, [blob.ref.$link]);
+      now.t += 2 * 3_600_000;
+      expect(await lifecycle.sweepExpiredTemporary()).toBe(0);
+      expect(await lifecycle.access(DID, blob.ref.$link)).toBe("not-found");
+      expect((await lifecycle.listBlobs(DID)).cids).toEqual([]);
+      expect(await lifecycle.spaceAccess(DID, blob.ref.$link)).toBe("ok");
+      expect(await lifecycle.spaceAccess(OTHER, blob.ref.$link)).toBe("not-found");
+
+      // Uploading the same bytes again does not demote it to temporary.
+      await lifecycle.putTemporary(DID, bytes("space image"), "image/png");
+      now.t += 2 * 3_600_000;
+      expect(await lifecycle.sweepExpiredTemporary()).toBe(0);
+
+      await lifecycle.releaseFromSpace(DID, [blob.ref.$link]);
+      expect(await lifecycle.spaceAccess(DID, blob.ref.$link)).toBe("not-found");
+      expect(janitor.deleteIfUnused).toHaveBeenCalledTimes(1);
+    });
+
+    it("an imported space record holds a blob uploaded after it", async () => {
+      const { lifecycle, now } = setup();
+      const cid = (await new DefaultAtBlobStore().putBlob(DID, bytes("later"), "image/png")).cid;
+      await lifecycle.holdForSpace(DID, [cid]);
+      expect(await lifecycle.spaceAccess(DID, cid)).toBe("not-found");
+      await lifecycle.putTemporary(DID, bytes("later"), "image/png");
+      now.t += 2 * 3_600_000;
+      expect(await lifecycle.sweepExpiredTemporary()).toBe(0);
+      expect(await lifecycle.spaceAccess(DID, cid)).toBe("ok");
+    });
+
+    it("a blob also in a public record stays public; when that record goes, only its spaces serve it", async () => {
+      const { lifecycle, janitor } = setup();
+      const blob = await lifecycle.putTemporary(DID, bytes("shared"), "image/png");
+      await lifecycle.holdForSpace(DID, [blob.ref.$link]);
+      await lifecycle.applyWrites(DID, [publicWrite(blob)]);
+      expect(await lifecycle.access(DID, blob.ref.$link)).toBe("ok");
+      await lifecycle.releaseFromSpace(DID, [blob.ref.$link]);
+      expect(await lifecycle.access(DID, blob.ref.$link)).toBe("ok");
+
+      await lifecycle.holdForSpace(DID, [blob.ref.$link]);
+      await lifecycle.applyWrites(DID, [{ action: "delete", uri: `at://${DID}/app.bsky.feed.post/1`, collection: "app.bsky.feed.post" }]);
+      expect(await lifecycle.access(DID, blob.ref.$link)).toBe("not-found");
+      expect(await lifecycle.spaceAccess(DID, blob.ref.$link)).toBe("ok");
+      expect(janitor.deleteIfUnused).not.toHaveBeenCalled();
+    });
+
+    it("are dropped with a deleted account, and not served under an account takedown", async () => {
+      const { lifecycle, janitor } = setup();
+      const blob = await lifecycle.putTemporary(DID, bytes("gone"), "image/png");
+      await lifecycle.holdForSpace(DID, [blob.ref.$link]);
+      await lifecycle.setAccountTakedown(DID, true);
+      expect(await lifecycle.spaceAccess(DID, blob.ref.$link)).toBe("takendown");
+      await lifecycle.dropAccount(DID);
+      expect(janitor.deleteIfUnused).toHaveBeenCalledTimes(1);
+      await lifecycle.setAccountTakedown(DID, false);
+      expect(await lifecycle.spaceAccess(DID, blob.ref.$link)).toBe("not-found");
+    });
+  });
 });

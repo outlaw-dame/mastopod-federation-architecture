@@ -12,6 +12,11 @@
  *                        never under one hour)
  *   takedown          -> not served for that DID; the same CID cannot be
  *                        uploaded again by that DID
+ *   space record      -> held for spaces: kept, never published, never served
+ *                        by sync.getBlob; served only by com.atproto.space.getBlob
+ *                        to readers of a space whose records reference it (the
+ *                        Pod keeps which). A blob also linked from a public
+ *                        record is published as usual.
  *
  * Bytes are stored once by content (see AtBlobStore). They are deleted only
  * when no DID holds the blob and the byte store says nothing else (such as an
@@ -126,6 +131,14 @@ export class AtBlobLifecycle {
   /** Records a blob the byte store already holds for this DID as temporary. */
   async trackTemporary(meta: StoredBlobMetadata): Promise<void> {
     if (await this.isPermanent(meta.did, meta.cid)) return;
+    // Uploaded again while a space record holds it: it stays held, out of the sweep.
+    if ((await this.index.get(this.key('state', meta.did, meta.cid))) === 'space') return;
+    // A space record imported before its blob was uploaded already holds it.
+    if (await this.index.get(this.key('space-pending', meta.did, meta.cid))) {
+      await this.index.del(this.key('space-pending', meta.did, meta.cid));
+      await this.markSpace(meta.did, meta.cid);
+      return;
+    }
     await this.index.set(this.key('state', meta.did, meta.cid), 'temporary');
     await this.index.sadd(this.key('holders', meta.cid), meta.did);
     await this.index.zadd(this.key('temporary'), this.now() + this.tempTtlMs, member(meta.did, meta.cid));
@@ -223,6 +236,50 @@ export class AtBlobLifecycle {
     }
   }
 
+  /**
+   * This account's space records reference these blobs (the Pod answers which, after each space write): they are
+   * kept, unpublished, until no space record of the account does. A blob not uploaded yet (an imported space repo,
+   * whose blobs follow it) is held once it arrives.
+   */
+  async holdForSpace(did: string, cids: readonly string[]): Promise<void> {
+    for (const cid of cids) {
+      await this.index.sadd(this.key('space-held', did), cid);
+      await this.index.set(this.key('space-ref', did, cid), '1');
+      const state = await this.index.get(this.key('state', did, cid));
+      if (state === 'permanent' || state === 'space') continue;
+      if (state !== 'temporary' || !(await this.store.getBlobMetadata(did, cid))) {
+        await this.index.set(this.key('space-pending', did, cid), '1');
+        continue;
+      }
+      await this.markSpace(did, cid);
+    }
+  }
+
+  /** Kept for spaces: out of the temporary sweep, still unpublished. */
+  private async markSpace(did: string, cid: string): Promise<void> {
+    await this.index.set(this.key('state', did, cid), 'space');
+    await this.index.zrem(this.key('temporary'), member(did, cid));
+    await this.index.sadd(this.key('holders', cid), did);
+  }
+
+  /** No space record of this account references these blobs any more; a blob no public record links is let go. */
+  async releaseFromSpace(did: string, cids: readonly string[]): Promise<void> {
+    for (const cid of cids) {
+      await this.index.srem(this.key('space-held', did), cid);
+      await this.index.del(this.key('space-pending', did, cid), this.key('space-ref', did, cid));
+      if ((await this.index.get(this.key('state', did, cid))) !== 'space') continue;
+      await this.release(did, cid);
+    }
+  }
+
+  /** Whether com.atproto.space.getBlob may serve this blob of this account (the space check is the Pod's). */
+  async spaceAccess(did: string, cid: string): Promise<BlobAccess> {
+    if ((await this.isTakendown(did, cid)) || (await this.isAccountTakendown(did))) return 'takendown';
+    const state = await this.index.get(this.key('state', did, cid));
+    if (state !== 'space' && state !== 'permanent') return 'not-found';
+    return (await this.isSpaceHeld(did, cid)) ? 'ok' : 'not-found';
+  }
+
   /** Whether getBlob may serve this blob for this DID. Temporary blobs are not served. */
   async access(did: string, cid: string): Promise<BlobAccess> {
     if ((await this.isTakendown(did, cid)) || (await this.isAccountTakendown(did))) return 'takendown';
@@ -294,17 +351,22 @@ export class AtBlobLifecycle {
 
   /** Drops every blob reference of a deleted account. */
   async dropAccount(did: string): Promise<void> {
+    const spaceHeld = await this.index.smembers(this.key('space-held', did));
     const cids = new Set([
       ...(await this.index.smembers(this.key('permanent', did))),
       ...(await this.index.smembers(this.key('linked', did))),
+      ...spaceHeld,
     ]);
+    for (const cid of spaceHeld) {
+      await this.index.del(this.key('space-pending', did, cid), this.key('space-ref', did, cid));
+    }
     for (const cid of cids) {
       const records = await this.index.smembers(this.key('records', did, cid));
       for (const uri of records) await this.index.del(this.key('recblobs', did, uri));
       await this.index.del(this.key('records', did, cid));
       await this.release(did, cid);
     }
-    await this.index.del(this.key('permanent', did), this.key('linked', did));
+    await this.index.del(this.key('permanent', did), this.key('linked', did), this.key('space-held', did));
   }
 
   /** Releases temporary blobs whose grace period has passed. Returns how many were released. */
@@ -333,6 +395,12 @@ export class AtBlobLifecycle {
   private async dropIfUnlinked(did: string, cid: string): Promise<void> {
     if ((await this.index.scard(this.key('records', did, cid))) > 0) return;
     await this.index.srem(this.key('linked', did), cid);
+    if (await this.isSpaceHeld(did, cid)) {
+      // Its public copy stays (it was public), but sync.getBlob no longer serves it: only its spaces do.
+      await this.index.set(this.key('state', did, cid), 'space');
+      await this.index.srem(this.key('permanent', did), cid);
+      return;
+    }
     await this.release(did, cid);
   }
 
@@ -348,6 +416,10 @@ export class AtBlobLifecycle {
     if (sha256 && meta && this.options.janitor) {
       await this.options.janitor.deleteIfUnused(sha256, meta.mimeType);
     }
+  }
+
+  private async isSpaceHeld(did: string, cid: string): Promise<boolean> {
+    return (await this.index.get(this.key('space-ref', did, cid))) !== null;
   }
 
   private async isPermanent(did: string, cid: string): Promise<boolean> {

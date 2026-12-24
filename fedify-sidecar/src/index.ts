@@ -137,6 +137,7 @@ import { RedisIdentityBindingRepository } from "./core-domain/identity/RedisIden
 import { RedisAtAliasStore } from "./at-adapter/repo/AtAliasStore.js";
 import { RedisAtprotoRepoRegistry } from "./atproto/repo/AtprotoRepoRegistry.js";
 import { AtSpaceXrpc } from "./at-adapter/spaces/AtSpaceXrpc.js";
+import { createSpaceBlobs } from "./at-adapter/spaces/SpaceBlobStore.js";
 import { SpaceRepoNotifier } from "./at-adapter/spaces/SpaceRepoNotifier.js";
 import { SpaceCredentials } from "./at-adapter/spaces/SpaceCredentials.js";
 import { SpaceAuthority } from "./at-adapter/spaces/SpaceAuthority.js";
@@ -4884,19 +4885,20 @@ async function main() {
                   signCredential: (req) => signingClient.signAtprotoSpaceCredential(req),
                   signServiceAuth: (req) => signingClient.signAtprotoServiceAuth(req),
                   attestations: new ClientAttestationVerifier({ redis: atRedis }),
+                  releaseBlobs: (did, change) => atSpaceXrpc.applyBlobs(did, change),
                   logger,
                 });
-                return {
-                  spaces: new AtSpaceXrpc({
+                const atSpaceXrpc: AtSpaceXrpc = new AtSpaceXrpc({
                     podRepo,
+                    blobs: createSpaceBlobs(blobLifecycle, blobStore),
                     identityRepo: identityRepo!,
                     notifier: spaceNotifier,
                     credentials: spaceCredentials,
                     signDelegation: (req) => signingClient.signAtprotoSpaceDelegation(req),
                     authority: spaceAuthority,
                     logger,
-                  }),
-                };
+                  });
+                return { spaces: atSpaceXrpc };
               })()),
           // Bluesky direct messages: chat.bsky.* goes to the chat service
           // with a service-auth token, the way Bluesky's own PDS does it.

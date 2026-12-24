@@ -200,4 +200,13 @@ describe('space-scoped OAuth tokens (space:)', () => {
     expect(oauthScopesAllowRoute(scopes, '/xrpc/com.atproto.server.getSession')).toBe(false);
     expect(resolveOAuthPdsAccess(['space:com.example.group'])).toBeNull();
   });
+
+  it('a space-only token may upload a blob its blob: grant covers, and nothing else outside the space methods', () => {
+    const scopes = ['atproto', 'space:com.example.group?action=create', 'blob:image/*'];
+    expect(oauthScopesAllowRoute(scopes, '/xrpc/com.atproto.repo.uploadBlob', 'image/png')).toBe(true);
+    expect(oauthScopesAllowRoute(scopes, '/xrpc/com.atproto.repo.uploadBlob', 'video/mp4')).toBe(false);
+    expect(oauthScopesAllowRoute(scopes, '/xrpc/com.atproto.repo.uploadBlob')).toBe(false);
+    expect(oauthScopesAllowRoute(['atproto', 'space:com.example.group'], '/xrpc/com.atproto.repo.uploadBlob', 'image/png')).toBe(false);
+    expect(oauthScopesAllowRoute(scopes, '/xrpc/com.atproto.repo.createRecord')).toBe(false);
+  });
 });

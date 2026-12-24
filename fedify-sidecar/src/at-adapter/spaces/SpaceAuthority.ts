@@ -84,6 +84,8 @@ export interface SpaceAuthorityOptions {
   signServiceAuth(req: { canonicalAccountId: string; did: string; aud: string; lxm: string }): Promise<{ token: string }>;
   /** Which app is asking, for a memberspace that names allowedApps. Omitted: such a space admits no app. */
   attestations?: Pick<ClientAttestationVerifier, 'verify'>;
+  /** Lets go of the blobs a deleted space's records held (AtSpaceXrpc.applyBlobs). */
+  releaseBlobs?(did: string, change: unknown): Promise<void>;
   fetchImpl?: typeof fetch;
   now?: () => number;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
@@ -202,6 +204,7 @@ export class SpaceAuthority {
       }
       case '/xrpc/com.atproto.space.deleteSpace': {
         const result = await call('spaceDelete', { space });
+        await this.options.releaseBlobs?.(did, result['blobs']);
         const registrations = Array.isArray(result['registrations'])
           ? (result['registrations'] as SyncerRegistration[])
           : [];
