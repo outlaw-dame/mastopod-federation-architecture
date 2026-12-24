@@ -14,9 +14,11 @@
  *   DISCOVERY_FEDIVERSE_SEARCH_SERVERS  Mastodon servers asked for people by name, comma separated (default mastodon.social, "off": none); see PeopleSearch
  *   DISCOVERY_TRENDING_MIN_PEOPLE  different people a hashtag needs in a day to trend or be popular (default 5)
  *   DISCOVERY_TRENDING_BLOCKED_TAGS  hashtags never shown as trends, comma separated
+ *   DISCOVERY_TOPIC_PICTURES  true also reads the picture of a post with few words; measure only logs what that costs (default off)
  *   DISCOVERY_TOPIC_MODEL     true sorts posts and hashtags without a telling hashtag with a language model (default off); see TopicModel
  *   DISCOVERY_BUDGET_MS       time allowed for checking accounts per request (default 6000)
  */
+import { safeGet } from "../utils/safeHttp.js";
 import type { PackIndex } from "./PackIndex.js";
 import { PackSuggestions } from "./PackSuggestions.js";
 import { AccountConsentChecker, type ApReader, type AppViewGet, type DiscoveryCache } from "./AccountConsent.js";
@@ -33,7 +35,7 @@ import type { RelayTagCounts } from "./RelayTagCounts.js";
 import type { RelayTagPosts } from "./RelayTagPosts.js";
 import { TagPosts, type TagPostsRedis } from "./TagPosts.js";
 import { type ContentSearch, SuggestionService } from "./SuggestionService.js";
-import { TopicModel } from "./TopicModel.js";
+import { pictureMode, TopicModel } from "./TopicModel.js";
 import { Trending } from "./Trending.js";
 
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
@@ -144,7 +146,15 @@ export function createDiscovery(options: {
     })
     : null;
   const minPeople = Number.parseInt(env["DISCOVERY_TRENDING_MIN_PEOPLE"] ?? "", 10);
-  const topics = env["DISCOVERY_TOPIC_MODEL"] === "true" ? new TopicModel({ cache: options.cache, logger: options.logger }) : null;
+  const topics = env["DISCOVERY_TOPIC_MODEL"] === "true" ? new TopicModel({
+    cache: options.cache,
+    pictures: pictureMode(env["DISCOVERY_TOPIC_PICTURES"]),
+    getPicture: async (url) => {
+      const response = await safeGet(url, { headers: { accept: "image/webp,image/jpeg,image/png", "user-agent": options.userAgent }, timeoutMs: 5000, maxBytes: 3 * 1024 * 1024 });
+      return response?.statusCode === 200 && !response.truncated && response.contentType.startsWith("image/") ? response.body : null;
+    },
+    logger: options.logger,
+  }) : null;
   return new SuggestionService({
     network: env["DISCOVERY_BLUESKY_SUGGESTIONS"] === "false"
       ? null
