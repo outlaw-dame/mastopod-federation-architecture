@@ -235,7 +235,7 @@ describe("popular posts", () => {
     uri, likeCount, repostCount: 0, labels: [], author: { did: uri.split("/")[2], handle: "x.example", labels: [], ...author },
     record: { text: "", createdAt: new Date(NOW - 2 * HOUR).toISOString(), ...record }, ...extra,
   });
-  const setup = (options: { served?: FediversePost[]; views?: any[]; hits?: any[]; refuse?: string[]; blocked?: string[] }) => {
+  const setup = (options: { served?: FediversePost[]; views?: any[]; hits?: any[]; refuse?: string[]; blocked?: string[]; topics?: any }) => {
     const views = options.views ?? [];
     const appView = vi.fn(async (_method: string, params: Record<string, string | string[]>) => ({ posts: views.filter((v) => params["uris"]!.includes(v.uri)) }));
     const check = async (id: string) => (options.refuse?.includes(id) ? { ok: false, reason: "opt_out_tag" } : { ok: true, account: {} }) as any;
@@ -247,6 +247,7 @@ describe("popular posts", () => {
       fediverse: { posts: async () => options.served ?? [] },
       relayPosts: { top: async () => views.map((v) => ({ uri: v.uri, people: v.likeCount })) },
       screen: { isDomainBlocked: async (host) => options.blocked?.includes(host) ?? false },
+      topics: options.topics,
     });
     return { popular, appView, bring, search, cache };
   };
@@ -266,6 +267,19 @@ describe("popular posts", () => {
     await vi.waitFor(() => expect(bring).toHaveBeenCalledTimes(5));
     expect(bring).toHaveBeenCalledWith({ protocol: "at", uri: bigger });
     expect(cache.store.size).toBe(1);
+  });
+
+  it("shows what the topic model found out as soon as it has, before a post's words but never before its hashtags", async () => {
+    const [tagged, worded, open] = ["ada", "ben", "cat"].map((name) => `https://a.example/${name}/1`) as [string, string, string];
+    const found = new Map<string, string>();
+    const topics = { known: vi.fn(async (keys: string[]) => keys.map((key) => found.get(key) ?? null)), sort: vi.fn(async () => []) };
+    const { popular } = setup({ topics, served: [ap("ada", 60, 2, { tags: ["caturday"] }), ap("ben", 40, 2, { text: "NBA and NFL tonight" }), ap("cat", 20, 2, { text: "We won in the last minute" })] });
+    const shown = async () => (await popular.list(10)).map((p) => [p.uri, p.category]);
+    expect(await shown()).toEqual([[tagged, "nature"], [worded, "sports"], [open, null]]);
+    expect(topics.sort).toHaveBeenCalledExactlyOnceWith([{ key: worded, text: "NBA and NFL tonight" }, { key: open, text: "We won in the last minute" }]);
+    found.set(tagged, "tech").set(worded, "business").set(open, "sports");
+    expect(await shown()).toEqual([[tagged, "nature"], [worded, "business"], [open, "sports"]]);
+    expect((await popular.list(10, "sports")).map((p) => Object.keys(p))).toEqual([["protocol", "uri", "author", "createdAt", "category", "networks", "langs"]]);
   });
 
   it("shows a bridged post once, as the original, with what it collected on both", async () => {
