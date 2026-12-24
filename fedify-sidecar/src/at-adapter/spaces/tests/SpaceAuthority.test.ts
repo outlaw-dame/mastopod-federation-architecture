@@ -152,11 +152,11 @@ async function world(
     redis: redis as never,
     resolveDidDocument: async (did) => docs[did] ?? null,
     signCredential,
-    signServiceAuth: async () => ({ token: 'svc' }),
+    signServiceAuth: vi.fn(async () => ({ token: 'svc' })),
     ...(opts.attestations ? { attestations: opts.attestations } : {}),
     fetchImpl: fetchImpl as never,
   });
-  return { authority, memberKey, authorityKey, spaceCall, fetchImpl, state, signCredential, redis, docs };
+  return { authority, memberKey, authorityKey, spaceCall, fetchImpl, state, signCredential, redis, docs, signServiceAuth: authority['options'].signServiceAuth as ReturnType<typeof vi.fn> };
 }
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 20));
@@ -389,5 +389,78 @@ describe('SpaceSyncers', () => {
     await syncers.notifySyncers(SPACE, [{ endpoint: 'http://sync.example', token: 'tok' }], { kind: 'spaceDeleted' });
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(parseSpaceToken).toBeTypeOf('function');
+  });
+});
+
+describe('SpaceAuthority: managed spaces (com.atproto.managedspace.checkAccess)', () => {
+  const APP = 'did:web:newsletter.example';
+  const MANAGED = { $type: 'com.atproto.managedspace.policy', managingApp: `${APP}#managed_space` };
+
+  async function managed(answer: (url: URL) => Response) {
+    const attestations = { verify: async (token: string) => token };
+    const w = await world({ policy: MANAGED, attestations });
+    w.docs[APP] = { id: APP, service: [{ id: '#managed_space', type: 'ManagedSpace', serviceEndpoint: 'https://newsletter.example' }] };
+    const asked: URL[] = [];
+    w.fetchImpl.mockImplementation(async (url: string, init: RequestInit) => {
+      const parsed = new URL(url);
+      if (parsed.pathname === '/xrpc/com.atproto.managedspace.checkAccess') {
+        asked.push(parsed);
+        expect((init.headers as Record<string, string>)['authorization']).toBe('Bearer svc');
+        return answer(parsed);
+      }
+      const body = JSON.parse(String(init.body ?? '{}'));
+      if (url.endsWith('/xrpc/com.atproto.space.confirmRegistration')) {
+        return new Response(JSON.stringify({ challenge: body.challenge }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    });
+    return { ...w, asked };
+  }
+  const delegation = (w: Awaited<ReturnType<typeof world>>) =>
+    createDelegationToken({ iss: MEMBER, sub: SPACE, aud: `${AUTHORITY}#atproto_pds`, keypair: w.memberKey } as never);
+
+  it('asks the managing app for each reader, with the account and the app asking, under the authority’s token', async () => {
+    const w = await managed((url) =>
+      new Response(JSON.stringify({ read: url.searchParams.get('repo') === MEMBER, write: false }), { status: 200 }),
+    );
+    const holder = await P256Keypair.create();
+    const ok = await w.authority.authorizeSpaceSync({
+      space: SPACE,
+      credentialKey: holder.did(),
+      delegationToken: await delegation(w),
+      clientAttestation: 'https://reader.example/client-metadata.json',
+    });
+    expect(ok.status).toBe(200);
+    expect(Object.fromEntries(w.asked[0]!.searchParams)).toEqual({
+      space: SPACE,
+      repo: MEMBER,
+      clientId: 'https://reader.example/client-metadata.json',
+    });
+    expect(w.signServiceAuth).toHaveBeenCalledWith({
+      canonicalAccountId: 'acct',
+      did: AUTHORITY,
+      aud: MANAGED.managingApp,
+      lxm: 'com.atproto.managedspace.checkAccess',
+    });
+    // Without a delegation token the reader is no account: the app refuses, and the space is not disclosed.
+    await expect(w.authority.authorizeSpaceSync({ space: SPACE, credentialKey: holder.did() })).rejects.toMatchObject({
+      error: 'SpaceNotFound',
+    });
+  });
+
+  it('fails rather than deciding when the managing app does not answer, or answers badly, keeping the registration', async () => {
+    for (const answer of [new Response('', { status: 503 }), new Response(JSON.stringify({ read: 'yes' }), { status: 200 })]) {
+      const w = await managed(() => answer);
+      const holder = await P256Keypair.create();
+      await expect(
+        w.authority.authorizeSpaceSync({
+          space: SPACE,
+          credentialKey: holder.did(),
+          delegationToken: await delegation(w),
+          notify: { endpoint: 'https://sync.example', token: 'tok' },
+        }),
+      ).rejects.toMatchObject({ status: 502, error: 'UpstreamFailure' });
+      expect(w.state.registrations).toEqual([]);
+    }
   });
 });
