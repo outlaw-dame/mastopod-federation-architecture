@@ -22,6 +22,7 @@ import {
   type AtSearchConsentStore,
 } from '../projectors/AtSearchProjector.js';
 import { PublicContentBatchError, PublicContentIndexWriter } from '../writer/PublicContentIndexWriter.js';
+import { InMemoryRemovalMarkerStore, RedisRemovalMarkerStore } from '../writer/RemovalMarkerStore.js';
 import { PublicAuthorIndexWriter } from '../writer/PublicAuthorIndexWriter.js';
 import { DefaultOpenSearchClient, DefaultOpenSearchAuthorClient } from '../writer/OpenSearchClient.js';
 import { DefaultSearchDedupService } from '../aliases/SearchDedupService.js';
@@ -217,7 +218,8 @@ export class SearchIndexerService {
       },
     }));
     const copyStore = config.redis ? new RedisBridgedCopyStore(config.redis) : new InMemoryBridgedCopyStore();
-    this.writer = new PublicContentIndexWriter(this.contentStore, aliasCache, dedupService, { ...(bridged ?? {}), copyStore });
+    const removals = config.redis ? new RedisRemovalMarkerStore(config.redis) : new InMemoryRemovalMarkerStore();
+    this.writer = new PublicContentIndexWriter(this.contentStore, aliasCache, dedupService, { ...(bridged ?? {}), copyStore }, removals);
     this.bus.on('search.public.upsert.v1', async (payload) => { await this.writer.onUpsert(payload as SearchPublicUpsertV1); });
     this.bus.on('search.public.delete.v1', async (payload) => { await this.writer.onDelete(payload as SearchPublicDeleteV1); });
     this.authorWriter = new PublicAuthorIndexWriter(this.authorStore);

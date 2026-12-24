@@ -818,7 +818,7 @@ export class InboundWorker {
   private async publishContentRemovalTombstone(
     activity: unknown,
     actorUri: string,
-    envelopeId: string,
+    envelope: Pick<InboundEnvelope, "envelopeId" | "receivedAt">,
   ): Promise<void> {
     const tombstone = contentRemovalTombstone(activity);
     if (!tombstone) return;
@@ -827,11 +827,12 @@ export class InboundWorker {
         activityId: String((activity as Record<string, unknown>)["id"] ?? ""),
         objectId: tombstone.objectId,
         actorUri,
-        deletedAt: Date.now(),
+        // The clock Stream2 stamps the post's versions with, so search can order them.
+        deletedAt: envelope.receivedAt || Date.now(),
       });
     } catch (err: any) {
       logger.error("Failed to publish tombstone", {
-        envelopeId,
+        envelopeId: envelope.envelopeId,
         error: err?.message ?? String(err),
       });
     }
@@ -1718,7 +1719,7 @@ export class InboundWorker {
         }
         // Canonical publisher (fault-isolated) for sidecar actor activities
         if (runProviderEffects) {
-          await this.publishContentRemovalTombstone(activity, verifiedActorUri, envelope.envelopeId);
+          await this.publishContentRemovalTombstone(activity, verifiedActorUri, envelope);
           await this.invokeCanonicalPublisher(
             { activity, actorUri: verifiedActorUri, isPublic, isPrivate: !isPublic, isLocal: false },
             envelope.envelopeId,
@@ -1940,7 +1941,7 @@ export class InboundWorker {
         }
 
         // Step 6.1: Tombstone activities that remove content (ids only), public or not.
-        await this.publishContentRemovalTombstone(activity, verifiedActorUri, envelope.envelopeId);
+        await this.publishContentRemovalTombstone(activity, verifiedActorUri, envelope);
 
         // Step 6.2: an edit that makes a public post private never enters the
         // public stream, so say (by id only) that the public copy must go.
@@ -1951,7 +1952,7 @@ export class InboundWorker {
               activityId: String(activity.id ?? ""),
               objectId: madePrivate,
               actorUri: verifiedActorUri,
-              deletedAt: Date.now(),
+              deletedAt: envelope.receivedAt || Date.now(),
               reason: "made_private",
             });
           } catch (err: any) {
@@ -2728,7 +2729,7 @@ export class InboundWorker {
     }
     // A Delete (or content Undo) sent to a sidecar actor's inbox removes content like any other.
     if (runProviderEffects && d.attempt === 0) {
-      await this.publishContentRemovalTombstone(activity, verifiedActorUri, envelope.envelopeId);
+      await this.publishContentRemovalTombstone(activity, verifiedActorUri, envelope);
     }
     // A post a relay passed on (the relay inbox): bring in its conversation and quoted post,
     // and for a hashtag relay's first post, look again later for replies.
