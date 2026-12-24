@@ -1,0 +1,10 @@
+{
+  "name": "topic-model",
+  "private": true,
+  "description": "EmbeddingGemma 2, run by the sidecar in a process of its own to sort posts into categories",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "dependencies": {
+    "@huggingface/transformers": "4.3.2"
+  }
+}
