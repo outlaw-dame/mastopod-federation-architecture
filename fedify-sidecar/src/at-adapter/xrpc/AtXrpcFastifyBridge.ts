@@ -107,6 +107,13 @@ export interface AtXrpcFastifyBridgeOptions {
   chatProxy?: AtChatProxy;
 
   /**
+   * app.bsky.* reads (timeline, threads, profiles, search, notifications) passed on to Bluesky's AppView with an
+   * inter-service token, as a PDS does for the Bluesky app. The private state above keeps its own routes and is
+   * never passed on. Omitted: not registered.
+   */
+  appViewProxy?: AtChatProxy;
+
+  /**
    * com.atproto.space.* for our accounts' own repos in permissioned spaces, behind the same authentication as repo
    * writes. Omitted: not registered.
    */
@@ -119,6 +126,7 @@ export interface AtXrpcFastifyBridgeOptions {
 
 const AUTHENTICATED_POST_ROUTES = new Set([
   '/xrpc/com.atproto.repo.createRecord',
+  '/xrpc/com.atproto.repo.applyWrites',
   '/xrpc/com.atproto.repo.putRecord',
   '/xrpc/com.atproto.repo.deleteRecord',
 ]);
@@ -272,6 +280,37 @@ export function registerAtXrpcRoutes(
         const result = await chatProxy.handle({
           method,
           nsid: `chat.bsky.${(req.params as Record<string, string>)['*'] ?? ''}`,
+          rawQuery: queryIndex === -1 ? '' : req.url.slice(queryIndex + 1),
+          body: method === 'POST' ? req.body : undefined,
+          headers: req.headers,
+          session: sessionCtx,
+        });
+        return reply.status(result.status).headers(result.headers).send(result.body);
+      },
+    });
+  }
+
+  // ---- app.bsky.*: passed on to the AppView -------------------------------
+
+  if (opts.appViewProxy) {
+    const appViewProxy = opts.appViewProxy;
+    // Served here, never passed on, even where the private-state routes are off.
+    const keptHere = new Set<string>([...AT_PRIVATE_STATE_GET_ROUTES, ...AT_PRIVATE_STATE_POST_ROUTES]);
+    app.route({
+      method: ['GET', 'POST'],
+      url: '/xrpc/app.bsky.*',
+      handler: async (req: FastifyRequest, reply: FastifyReply) => {
+        const nsid = `app.bsky.${(req.params as Record<string, string>)['*'] ?? ''}`;
+        if (keptHere.has(`/xrpc/${nsid}`)) {
+          return reply.status(501).send({ error: 'MethodNotImplemented', message: 'Not served by this server' });
+        }
+        const method = req.method === 'POST' ? 'POST' : 'GET';
+        const sessionCtx = await authenticate(req, reply, method);
+        if (!sessionCtx) return reply;
+        const queryIndex = req.url.indexOf('?');
+        const result = await appViewProxy.handle({
+          method,
+          nsid,
           rawQuery: queryIndex === -1 ? '' : req.url.slice(queryIndex + 1),
           body: method === 'POST' ? req.body : undefined,
           headers: req.headers,

@@ -109,7 +109,7 @@ import { DEFAULT_MAX_TAG_RELAYS, fediBuzzTagRelay, FollowedTags, FollowedTagSnap
 import { ConversationRecheck } from "./federation/conversation-backfill/ConversationRecheck.js";
 import { ActivityPodsClient } from "./services/activitypods-client.js";
 import { registerAtXrpcRoutes, attachSubscribeReposWebSocket } from "./at-adapter/xrpc/AtXrpcFastifyBridge.js";
-import { AtChatProxy } from "./at-adapter/xrpc/AtChatProxy.js";
+import { AtChatProxy, createAppViewProxy } from "./at-adapter/xrpc/AtChatProxy.js";
 import { registerAtChatInternalRoute } from "./at-adapter/xrpc/AtChatInternalRoute.js";
 import { registerAtAdminSubjectStatusRoutes } from "./at-adapter/xrpc/AtAdminSubjectStatusRoutes.js";
 import { registerOAuthRoutes } from "./at-adapter/oauth/OAuthFastifyBridge.js";
@@ -4943,6 +4943,25 @@ async function main() {
                       }
                     : {}),
                 })),
+              }),
+          // The Bluesky app's reads (timeline, threads, profiles, search,
+          // notifications): app.bsky.* goes to Bluesky's AppView with a
+          // service-auth token, as a PDS does. Preferences, mutes and bookmarks
+          // stay here. On by default; AT_APPVIEW_PROXY_ENABLED=false turns it off.
+          ...(process.env["AT_APPVIEW_PROXY_ENABLED"] === "false"
+            ? {}
+            : {
+                appViewProxy: createAppViewProxy({
+                  signServiceAuth: (req) => signingClient.signAtprotoServiceAuth(req),
+                  ...(process.env["AT_APPVIEW_SERVICE_DIDS"]
+                    ? {
+                        serviceDids: process.env["AT_APPVIEW_SERVICE_DIDS"]
+                          .split(",")
+                          .map((value) => value.trim())
+                          .filter(Boolean),
+                      }
+                    : {}),
+                }),
               }),
         });
         // Account and blob takedowns for this PDS; disabled without a token.
