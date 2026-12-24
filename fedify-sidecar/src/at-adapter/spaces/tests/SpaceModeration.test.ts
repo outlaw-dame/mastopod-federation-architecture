@@ -6,8 +6,10 @@ const READER_SPACE_AUTHORITY = 'did:plc:zyxwvutsrqponmlkjihgfedc';
 const SPACE = `at:space/${READER_SPACE_AUTHORITY}/com.example.group/self`;
 const SESSION = { canonicalAccountId: 'acct', did: DID, handle: 'a.example', scope: 'full' } as never;
 
-function setup(opts: { authorityStatus?: string } = {}) {
+function setup(opts: { authorityStatus?: string; hidden?: { value: boolean } } = {}) {
   const spaceCall = vi.fn(async (_did: string, method: string, input: Record<string, unknown>) => {
+    if (method === 'spaceGet') return { space: input['space'], ...(opts.hidden?.value ? { hidden: true } : {}) };
+    if (method === 'spaceGetRecord') return { uri: 'u', cid: 'c', value: {} };
     if (method === 'spaceApplyWrites') {
       return { commit: null, results: (input['writes'] as Array<Record<string, unknown>>).map((w) => ({ action: w['action'], uri: 'u', cid: 'c' })) };
     }
@@ -75,5 +77,28 @@ describe('moderation inside spaces', () => {
       status: 400,
       body: { error: 'RepoTakendown' },
     });
+  });
+
+  it('refuses credential reads of a space the provider hid, until it is shown again', async () => {
+    const headers = { 'accept-signature': 'sig1=("@status");tag="atproto-space-commit"' };
+    const hidden = { value: true };
+    const { xrpc } = setup({ hidden });
+    expect(await xrpc.handleCredentialRead('/xrpc/com.atproto.space.getLatestCommit', { space: SPACE, repo: DID }, headers)).toMatchObject({
+      status: 400,
+      body: { error: 'SpaceTakendown' },
+    });
+    hidden.value = false;
+    xrpc.forgetSpaceHidden(SPACE);
+    expect((await xrpc.handleCredentialRead('/xrpc/com.atproto.space.getLatestCommit', { space: SPACE, repo: DID }, headers)).status).toBe(200);
+  });
+
+  it('a moderator deletes one record from an account’s repo in a space, but never its published settings', async () => {
+    const { xrpc, spaceCall } = setup();
+    expect(await xrpc.moderatorDeleteRecord({ did: DID, canonicalAccountId: 'acct' }, SPACE, 'com.example.note', 'k')).toBe(true);
+    expect(spaceCall).toHaveBeenCalledWith(DID, 'spaceApplyWrites', {
+      space: SPACE,
+      writes: [{ action: 'delete', collection: 'com.example.note', rkey: 'k' }],
+    });
+    await expect(xrpc.moderatorDeleteRecord({ did: DID, canonicalAccountId: 'acct' }, SPACE, 'com.atproto.space.policy', 'self')).rejects.toThrow();
   });
 });
