@@ -149,6 +149,7 @@ npm exec -- vitest run \
   src/streams/tests/RedpandaTopicIsolation.test.ts \
   src/at-adapter/tests/AtIngressWebhookForwarder.test.ts \
   src/admin/mrf/routes.registry.test.ts \
+  src/fep3ab2/tests/Fep3ab2ActivityPodsClient.test.ts \
   src/fep3ab2/tests/Fep3ab2ClientIpBoundary.test.ts \
   src/fep3ab2/tests/Fep3ab2ReplayStore.test.ts \
   src/fep3ab2/tests/Fep3ab2FastifyRoutes.test.ts \
