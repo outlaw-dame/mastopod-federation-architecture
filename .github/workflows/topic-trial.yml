@@ -1,0 +1,26 @@
+name: Topic model offline trial
+
+# A one-off run on its own branch: the image build's step, then the same with no way out.
+on:
+  push:
+    branches: [claude/topic-model-offline-trial]
+permissions:
+  contents: read
+jobs:
+  prefetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - run: ONNXRUNTIME_NODE_INSTALL=skip npm ci --omit=dev && node prefetch.mjs "$RUNNER_TEMP/models"
+        working-directory: fedify-sidecar/topic-model
+      - run: |
+          cat > "$RUNNER_TEMP/ask.mjs" <<'J'
+          import { fork } from "node:child_process";
+          const child = fork(process.argv[2], [], { execArgv: [], env: { PATH: process.env.PATH, HF_CACHE_DIR: process.argv[3] } });
+          child.on("message", (m) => { console.log(JSON.stringify(m)); child.disconnect(); });
+          child.send({ id: 1, texts: ["Our kitten fell asleep in the laundry basket again", "Parliament votes tomorrow on the new budget"] });
+          J
+          sudo unshare -n env "PATH=$PATH" node "$RUNNER_TEMP/ask.mjs" "$PWD/fedify-sidecar/topic-model/worker.mjs" "$RUNNER_TEMP/models"
