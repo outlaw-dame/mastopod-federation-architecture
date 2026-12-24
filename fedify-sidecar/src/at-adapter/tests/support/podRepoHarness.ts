@@ -46,6 +46,7 @@ import { DefaultAtWritePolicyGate } from '../../writes/DefaultAtWritePolicyGate.
 import { DefaultCanonicalClientWriteService } from '../../writes/DefaultCanonicalClientWriteService.js';
 import { registerAtXrpcRoutes } from '../../xrpc/AtXrpcFastifyBridge.js';
 import { DefaultAtXrpcServer } from '../../xrpc/AtXrpcServer.js';
+import type { AtBlockRelationService } from '../../blocks/AtBlockRelationService.js';
 import type { AtLocalFollowObserver } from '../../ingress/AtIngressRelevancePolicy.js';
 import type { EventPublisher } from '../../../core-domain/events/CoreIdentityEvents.js';
 import type { IdentityBinding } from '../../../core-domain/identity/IdentityBinding.js';
@@ -233,7 +234,12 @@ export function testBinding(overrides: Partial<IdentityBinding> = {}): IdentityB
 }
 
 export async function buildPodRepoHarness(
-  options: { createRepo?: boolean; shardToken?: string; followObserver?: AtLocalFollowObserver } = {},
+  options: {
+    createRepo?: boolean;
+    shardToken?: string;
+    followObserver?: AtLocalFollowObserver;
+    blockRelations?: (identityRepo: IdentityBindingRepository) => AtBlockRelationService;
+  } = {},
 ): Promise<PodRepoHarness> {
   const shard = await FakePodRepoShard.start(options.shardToken ?? HARNESS_TOKEN);
   if (options.createRepo !== false) await shard.createRepo(TEST_DID);
@@ -257,7 +263,11 @@ export async function buildPodRepoHarness(
   });
   const readiness = new AtprotoRepositoryReadiness(podRepo, { readyTtlMs: 0, notReadyTtlMs: 0 });
   const { followObserver } = options;
-  const commitService = new AtRepoCommitService(podRepo, aliasStore, eventPublisher, readiness, followObserver);
+  const blockObserver = options.blockRelations?.(identityRepo);
+  const commitService = new AtRepoCommitService(podRepo, aliasStore, eventPublisher, readiness, {
+    ...(followObserver ? { follows: followObserver } : {}),
+    ...(blockObserver ? { blocks: blockObserver } : {}),
+  });
 
   const passwordVerifier: AtPasswordVerifier = {
     verify: async (_canonicalAccountId, password) => {
@@ -309,6 +319,7 @@ export async function buildPodRepoHarness(
     resultStore,
     identityRepo,
     ...(followObserver ? { followObserver } : {}),
+    ...(blockObserver ? { blockObserver } : {}),
   });
   const writeGateway = new DefaultAtWriteGateway({
     normalizer: new DefaultAtWriteNormalizer(),

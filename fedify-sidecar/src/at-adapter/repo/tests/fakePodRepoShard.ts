@@ -65,7 +65,18 @@ export interface FakeShardFault {
   times: number;
 }
 
-const FOLLOW = 'app.bsky.graph.follow';
+const ONE_PER_SUBJECT = [
+  'app.bsky.graph.follow',
+  'app.bsky.graph.block',
+  'app.bsky.graph.listblock',
+  'app.bsky.feed.like',
+  'app.bsky.feed.repost',
+];
+
+function subjectOf(record: unknown): string {
+  const subject = (record as { subject?: string | { uri?: string } }).subject;
+  return (typeof subject === 'string' ? subject : subject?.uri) ?? '';
+}
 
 export class FakePodRepoShard {
   public readonly requests: FakeShardRequest[] = [];
@@ -368,17 +379,19 @@ export class FakePodRepoShard {
         throw new ShardError(400, 'InvalidSwap', 'Record was at a different version');
       }
     }
-    // One follow record per followed account: a new follow replaces earlier copies in the same commit.
-    const followed = new Set<unknown>();
+    // One follow, block, like or repost per subject: a new one replaces earlier copies in the same commit.
+    const written = new Set<string>();
     for (const { op } of requested) {
-      if (op.collection === FOLLOW && op.action !== WriteOpAction.Delete) followed.add(op.record['subject']);
+      if (op.action !== WriteOpAction.Delete && ONE_PER_SUBJECT.includes(op.collection)) {
+        written.add(`${op.collection} ${subjectOf(op.record)}`);
+      }
     }
     const replaced = [];
-    for (const [uri, row] of followed.size ? repo.records : []) {
-      if (row.collection !== FOLLOW || paths.has(uri)) continue;
-      const value = (await repo.storage.readRecord(parseCid(row.cid))) as Record<string, unknown>;
-      if (followed.has(value['subject'])) {
-        replaced.push(prepareWrite(did, { action: 'delete', collection: FOLLOW, rkey: row.rkey }, replaced.length));
+    for (const [uri, { cid, collection, rkey }] of written.size ? repo.records : []) {
+      if (!ONE_PER_SUBJECT.includes(collection) || paths.has(uri)) continue;
+      const subject = subjectOf(await repo.storage.readRecord(parseCid(cid)));
+      if (written.has(`${collection} ${subject}`)) {
+        replaced.push(prepareWrite(did, { action: 'delete', collection, rkey }, replaced.length));
       }
     }
     const prepared = [...requested, ...replaced];

@@ -25,6 +25,7 @@ import type { EventPublisher } from '../../core-domain/events/CoreIdentityEvents
 import type { PodRepoClient, PodRepoWrite } from './PodRepoClient.js';
 import { PodRepoError } from './PodRepoClient.js';
 import type { AtprotoRepositoryReadiness } from './AtprotoRepositoryReadiness.js';
+import type { AtBlockRecordsReplaced } from '../blocks/AtBlockRelationService.js';
 import type { AtLocalFollowObserver } from '../ingress/AtIngressRelevancePolicy.js';
 
 /** Bridge metadata kept with the shard's outbox row is capped by the shard at 16 KiB; stay well under it. */
@@ -48,13 +49,19 @@ export interface AtRepoCommitWriter {
   assertReady?(): Promise<void>;
 }
 
+/** Who keeps state per record, told when the shard replaced earlier copies of a record. */
+export interface AtReplacedRecordObservers {
+  follows?: AtLocalFollowObserver;
+  blocks?: { replaced(replaced: AtBlockRecordsReplaced): Promise<void> };
+}
+
 export class AtRepoCommitService implements AtRepoCommitWriter {
   public constructor(
     private readonly podRepo: PodRepoClient,
     private readonly aliasStore: AtAliasStore,
     private readonly eventPublisher: EventPublisher,
     private readonly readiness?: Pick<AtprotoRepositoryReadiness, 'assertReady'>,
-    private readonly followObserver?: AtLocalFollowObserver,
+    private readonly observers: AtReplacedRecordObservers = {},
   ) {}
 
   public async assertReady(): Promise<void> {
@@ -116,7 +123,7 @@ export class AtRepoCommitService implements AtRepoCommitWriter {
       else if (op.cid) await this.aliasStore.updateCidAndRev(op.canonicalRefId, op.cid, result.commit.rev, result.commit.cid);
     }
 
-    if (result.removed?.length) await this.forgetRemoved(did, result.removed, now);
+    if (result.removed?.length) await this.forgetRemoved(did, result.removed, ops, now);
 
     const commitOps = await Promise.all(committed.map(async (op) => {
       const alias = await this.aliasStore.getByCanonicalRefId(op.canonicalRefId);
@@ -167,24 +174,42 @@ export class AtRepoCommitService implements AtRepoCommitWriter {
   }
 
   /**
-   * Earlier copies of a follow, which the shard deleted with this commit. Only their aliases and allowlist entries go:
-   * the account still follows, so no `at.commit.v1` delete is published that a bridge could read as an unfollow.
+   * Earlier copies of a follow, block, like or repost, which the shard deleted with this commit. Only what is kept
+   * here about those records goes: the account still follows, blocks, likes or reposts the subject, so no
+   * `at.commit.v1` delete is published that a bridge could read as undoing it.
    * The commit has landed, so a failure here is not the write's failure.
    */
-  private async forgetRemoved(did: string, uris: string[], deletedAt: string): Promise<void> {
+  private async forgetRemoved(did: string, uris: string[], ops: AtRepoOpV1[], deletedAt: string): Promise<void> {
     try {
+      for (const op of ops) {
+        const prefix = `at://${did}/${op.collection}/`;
+        const rkeys = uris.filter((uri) => uri.startsWith(prefix)).map((uri) => uri.slice(prefix.length));
+        if (op.opType === 'delete' || rkeys.length === 0) continue;
+        await this.observers.blocks?.replaced({
+          by: {
+            repoDid: did,
+            operation: op.opType,
+            collection: op.collection,
+            rkey: op.rkey,
+            record: op.record as Record<string, unknown> | null,
+            source: 'local-repo',
+          },
+          rkeys,
+        });
+      }
       const removed = new Set(uris);
       for (const alias of await this.aliasStore.listByDid(did)) {
         if (alias.deletedAt || !removed.has(`at://${did}/${alias.collection}/${alias.rkey}`)) continue;
         await this.aliasStore.markDeleted(alias.canonicalRefId, deletedAt);
-        await this.followObserver?.observeLocalFollow({
+        if (alias.collection !== 'app.bsky.graph.follow') continue;
+        await this.observers.follows?.observeLocalFollow({
           action: 'delete',
           followRefId: alias.canonicalRefId,
           subjectDid: alias.subjectDid ?? null,
         });
       }
     } catch {
-      // A stale alias only keeps a followed account's posts coming in; the repository itself is right.
+      // A stale alias keeps a followed account's posts coming in at worst; the repository itself is right.
     }
   }
 }

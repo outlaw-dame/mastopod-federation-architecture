@@ -70,8 +70,8 @@ export interface PodRepoApplyWritesResult {
   commit: { cid: string; rev: string };
   results: PodRepoWriteResult[];
   /**
-   * at:// URIs the same commit deleted besides the requested writes: the shard keeps one follow record per followed
-   * account, so a new follow replaces earlier copies.
+   * at:// URIs the same commit deleted besides the requested writes: the shard keeps one follow, block, like or
+   * repost per subject, so a new one replaces earlier copies.
    */
   removed?: string[];
 }
