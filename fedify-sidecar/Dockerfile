@@ -49,7 +49,7 @@ RUN mkdir -p /app/models && \
     (find /app/models -name '*.onnx' -exec du -h {} + || true) && \
     chown -R fedify:nodejs /app/models
 
-# EmbeddingGemma 2's text part (4-bit, about 205 MB with its tokenizer), pinned in topic-model/model.json.
+# EmbeddingGemma 2's text and picture parts (4-bit), pinned in topic-model/model.json.
 # Without it the image still builds, and posts are sorted by hashtags and word lists alone.
 RUN (node topic-model/prefetch.mjs /app/models \
       || (rm -rf /app/models/onnx-community && echo 'Topic model not baked in; it stays off')) && \

@@ -19,6 +19,7 @@ import { normalizeHashtag } from "../utils/hashtags.js";
 import { asArray, httpsUrl, record } from "./AccountConsent.js";
 import { languageCodes } from "./Languages.js";
 import type { JsonGet } from "./PopularAccounts.js";
+import type { Picture } from "./TopicModel.js";
 
 const MAX_SERVERS = 16;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -47,6 +48,8 @@ export interface FediversePost {
   /** Its words, and the title of the page it links to. */
   text: string;
   langs: string[];
+  /** Its first picture, or its video's still. */
+  picture?: Picture | null;
 }
 
 /** The servers to ask, as the environment sets them; none by default. */
@@ -88,6 +91,16 @@ export function parseTrendTags(body: unknown, now: number): FediverseTag[] {
 }
 
 /** One server's trending posts: public first posts without a content warning. Exported for tests. */
+function pictureOf(attachments: unknown[]): Picture | null {
+  for (const raw of attachments) {
+    const media = record(raw);
+    if (!["image", "gifv", "video"].includes(String(media?.["type"]))) continue;
+    const url = httpsUrl(media!["preview_url"]);
+    if (url) return { url, description: typeof media!["description"] === "string" ? media!["description"] : "" };
+  }
+  return null;
+}
+
 export function parseTrendPosts(body: unknown): FediversePost[] {
   const out: FediversePost[] = [];
   for (const raw of asArray(body)) {
@@ -116,6 +129,7 @@ export function parseTrendPosts(body: unknown): FediversePost[] {
       text: [typeof status["content"] === "string" ? status["content"].replace(/<[^>]*>/gu, " ") : "", record(status["card"])?.["title"]]
         .filter((part): part is string => typeof part === "string").map((part) => part.slice(0, 5000)).join("\n").trim(),
       langs: languageCodes([status["language"]]),
+      picture: pictureOf(asArray(status["media_attachments"])),
     });
   }
   return out;
