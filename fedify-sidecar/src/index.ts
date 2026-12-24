@@ -243,7 +243,7 @@ import { RelayPostCounts } from "./discovery/RelayPostCounts.js";
 import { RelayTagCounts } from "./discovery/RelayTagCounts.js";
 import { RelayTagPosts } from "./discovery/RelayTagPosts.js";
 import { topicSampleFromEnv } from "./discovery/TopicSample.js";
-import { buildAtIngressRelevance, IdentityBindingLocalAtDidDirectory, resolveAtIngressRelevanceMode } from "./at-adapter/ingress/AtIngressRelevancePolicy.js";
+import { buildAtIngressRelevance, IdentityBindingLocalAtDidDirectory, resolveAtIngressRelevanceMode, type AtLocalFollowObserver } from "./at-adapter/ingress/AtIngressRelevancePolicy.js";
 import {
   isApInteropMediaFixtureEnabled,
   listApInteropMediaFixtureAccesses,
@@ -4015,11 +4015,14 @@ async function main() {
         const recordRefResolver    = new DefaultAtRecordRefResolver(aliasStore);
         const subjectResolver      = new DefaultAtSubjectResolver(identityRepo);
         const targetAliasResolver  = new DefaultAtTargetAliasResolver(aliasStore);
+        // Set once the allowlist is built, further down.
+        let followAllowlist: AtLocalFollowObserver | null = null;
         const repoCommitService    = new AtRepoCommitService(
           podRepo,
           aliasStore,
           eventPublisherAdapter,
           repoReadiness,
+          { observeLocalFollow: async (observation) => { await followAllowlist?.observeLocalFollow(observation); } },
         );
         // Starter packs and moderation lists look up remote members' Bridgy Fed accounts the same way (one cache).
         const listMemberBridgedResolver = new BridgedActorDidResolver({
@@ -4195,6 +4198,7 @@ async function main() {
           topicSample: topicSampleFromEnv(atRedis as any, process.env, { warn: (message, meta) => logger.warn(meta || {}, message) }),
           logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
         });
+        followAllowlist = atIngressRelevance.followAllowlist ?? null;
         if (atIngressRelevance.followAllowlist && config.enableAtExternalFirehose) {
           void atIngressRelevance.followAllowlist
             .backfillFromAliases(aliasStore)

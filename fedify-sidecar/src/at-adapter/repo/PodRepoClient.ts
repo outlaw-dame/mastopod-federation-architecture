@@ -69,6 +69,11 @@ export interface PodRepoWriteResult {
 export interface PodRepoApplyWritesResult {
   commit: { cid: string; rev: string };
   results: PodRepoWriteResult[];
+  /**
+   * at:// URIs the same commit deleted besides the requested writes: the shard keeps one follow record per followed
+   * account, so a new follow replaces earlier copies.
+   */
+  removed?: string[];
 }
 
 export interface PodRepoHead {
@@ -365,7 +370,9 @@ export class HttpPodRepoClient implements PodRepoClient {
       typeof result.commit?.cid !== 'string' ||
       typeof result.commit?.rev !== 'string' ||
       !Array.isArray(result.results) ||
-      result.results.length !== input.writes.length
+      result.results.length !== input.writes.length ||
+      (result.removed !== undefined &&
+        (!Array.isArray(result.removed) || result.removed.some((uri) => typeof uri !== 'string')))
     ) {
       throw new PodRepoError(502, 'InternalServerError', 'Repository service answered applyWrites with an unexpected shape');
     }
