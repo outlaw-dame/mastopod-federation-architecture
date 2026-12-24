@@ -18,9 +18,13 @@ ActivityPods applications.
 - FeedRegistry / PodFeedService / PodHydrationService: feed definitions, ordered
   skeletons and authorized current content. SearchIndexerService and shared
   OpenSearch provide eligible public candidates; Pod data remains authoritative.
-- Durable Streams / existing client delivery: incremental updates, not a source
-  of authority. Current SSE/WS capability is explicitly replayCapable:false;
-  a cursor is an observation position, not a durable replay token.
+- Durable Streams: incremental updates, not a source of authority. This means the
+  open protocol (https://github.com/durable-streams/durable-streams), which Memory
+  writes and serves to apps; a reader resumes from its last offset.
+- The sidecar's in-process SSE/WS fan-out (DurableStreamSubscriptionService) is not
+  that protocol: it is replayCapable:false, and its cursor is an observation
+  position, not a durable replay token. No app reads it, so it is off unless
+  ENABLE_PUBLIC_FEED_STREAMS=true.
 
 The canonical publisher truncates summary/plaintext at 1,000 characters; the
 wire record is not a full post, does not include full attachments or native
@@ -47,7 +51,8 @@ stores and resolver queues is not the default architecture.
    authenticated provider session, not caller-supplied identity. Public
    discovery consent is distinct from federation-public status. Preserve
    following, Pod-private reads, user-specific moderation and opt-in feeds.
-5. Use existing Durable Streams for incremental updates after snapshot load.
+5. Use Durable Streams (the open protocol, see above) for incremental updates after
+   snapshot load.
    Until real replay is qualified, reconnect triggers authorized snapshot
    reconciliation, not a false resume claim. Qualify race-free snapshot/live
    handoff or broker checkpoint replay per source/partition, with bounded work,

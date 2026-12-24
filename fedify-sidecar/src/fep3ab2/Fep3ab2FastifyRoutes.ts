@@ -34,6 +34,8 @@ export interface Fep3ab2RouteOptions {
   cookieDomain?: string;
   allowedOrigins?: string[];
   maxStreamBufferBytes?: number;
+  /** False when no public events come in, so only private topics can be subscribed to. Default true. */
+  publicTopics?: boolean;
 }
 
 export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2RouteOptions): void {
@@ -73,7 +75,7 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
         subscriptions_url: buildAbsoluteUrl(request, options.publicBaseUrl, "/streaming/control/subscriptions"),
         stream_url: buildAbsoluteUrl(request, options.publicBaseUrl, "/streaming/stream"),
         expires_at: session.expiresAt,
-        wildcard_support: true,
+        wildcard_support: options.publicTopics !== false,
       };
 
       reply.header("Set-Cookie", serializeCookie({
@@ -178,6 +180,20 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
         message: "topics must contain supported exact topics or bounded wildcard patterns",
       });
       return;
+    }
+
+    // A subscription that could never hear anything is refused, not accepted in silence.
+    if (options.publicTopics === false) {
+      const unavailable = parsed.data.topics.filter((topic) => !isPrivateStaticTopic(topic));
+      if (unavailable.length > 0) {
+        metrics.fepStreamingControlRequestsTotal.inc({ endpoint: "subscriptions_add", outcome: "unavailable" });
+        reply.code(422).send({
+          error: "topic_unavailable",
+          message: "Public feed topics are not streamed by this provider",
+          unavailableTopics: unavailable,
+        });
+        return;
+      }
     }
 
     try {

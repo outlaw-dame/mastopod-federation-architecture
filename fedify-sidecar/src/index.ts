@@ -1093,6 +1093,7 @@ async function main() {
     config.providerProfile,
     config.enableXrpcServer,
   );
+  const enablePublicFeedStreams = /^(true|1|on|yes)$/i.test(process.env["ENABLE_PUBLIC_FEED_STREAMS"] ?? "");
   const providerCapabilitiesDocument = buildProviderCapabilities({
     providerId: config.domain,
     providerDisplayName: config.providerDisplayName,
@@ -1115,7 +1116,7 @@ async function main() {
         ? config.accountProvisioningMaxAccountsPerAppPerDay
         : undefined,
     enableCanonicalEventLog: config.enableCanonicalEventLog,
-    enableUnifiedFeed: true,
+    enableUnifiedFeed: enablePublicFeedStreams,
   });
   const providerCapabilitiesResponse = renderCapabilitiesResponse(providerCapabilitiesDocument);
   const capabilityGate = (capabilityId: string) =>
@@ -2586,78 +2587,85 @@ async function main() {
         maxDelayMs: 2_000,
       },
     );
-    // Build stream capabilities by scanning feed definitions for SSE/WS support per source.
-    const sourceSseSupport = new Map<string, boolean>();
-    const sourceWsSupport = new Map<string, boolean>();
-    const sourceToPolicy: Array<[string, keyof typeof feedDefinitions[0]["sourcePolicy"]]> = [
-      ["stream1", "includeStream1"],
-      ["stream2", "includeStream2"],
-      ["canonical", "includeCanonical"],
-      ["firehose", "includeFirehose"],
-      ["unified", "includeUnified"],
-    ];
-    for (const def of feedDefinitions) {
-      for (const [source, policyKey] of sourceToPolicy) {
-        if (def.sourcePolicy[policyKey]) {
-          if (def.supportsSse) sourceSseSupport.set(source, true);
-          if (def.supportsWebSocket) sourceWsSupport.set(source, true);
+    // The in-process feed streams (GET /internal/feed/stream and the feeds/* topics) have no reader: apps hear of
+    // new posts over the Durable Streams protocol, from Memory. Off, nothing reads the topics for them and no copy
+    // of each public post is kept in Valkey. Private notification streams don't use them.
+    if (enablePublicFeedStreams) {
+      // Build stream capabilities by scanning feed definitions for SSE/WS support per source.
+      const sourceSseSupport = new Map<string, boolean>();
+      const sourceWsSupport = new Map<string, boolean>();
+      const sourceToPolicy: Array<[string, keyof typeof feedDefinitions[0]["sourcePolicy"]]> = [
+        ["stream1", "includeStream1"],
+        ["stream2", "includeStream2"],
+        ["canonical", "includeCanonical"],
+        ["firehose", "includeFirehose"],
+        ["unified", "includeUnified"],
+      ];
+      for (const def of feedDefinitions) {
+        for (const [source, policyKey] of sourceToPolicy) {
+          if (def.sourcePolicy[policyKey]) {
+            if (def.supportsSse) sourceSseSupport.set(source, true);
+            if (def.supportsWebSocket) sourceWsSupport.set(source, true);
+          }
         }
       }
+      const streamCapabilities: DurableStreamCapability[] = (["stream1", "stream2", "canonical", "firehose", "unified"] as const)
+        .filter((s) => sourceSseSupport.has(s) || sourceWsSupport.has(s))
+        .map((s) => ({
+          stream: s,
+          supportsSse: sourceSseSupport.get(s) ?? false,
+          supportsWebSocket: sourceWsSupport.get(s) ?? false,
+          requiresAuthentication: false,
+          replayCapable: false,
+        }));
+      streamSubscriptionService = new DurableStreamSubscriptionService({
+        sidecarToken: config.sidecarToken,
+        capabilityLookup: buildCapabilityLookup(streamCapabilities),
+      });
+      streamSubscriptionService.start();
+
+      feedStreamKafkaConsumer = new FeedStreamKafkaConsumer(
+        {
+          brokers: (process.env["REDPANDA_BROKERS"] || "localhost:9092")
+            .split(",")
+            .map((b) => b.trim())
+            .filter(Boolean),
+          clientId: "fedify-feed-stream-consumer",
+          groupId: process.env["FEED_STREAM_CONSUMER_GROUP_ID"] || "fedify-feed-stream-consumer-v1",
+          stream1Topic: process.env["STREAM1_TOPIC"] || "ap.stream1.local-public.v1",
+          stream2Topic: process.env["STREAM2_TOPIC"] || "ap.stream2.remote-public.v1",
+          canonicalTopic: config.canonicalTopic,
+          firehoseTopic: process.env["FIREHOSE_TOPIC"] || "ap.firehose.v1",
+        },
+        streamSubscriptionService,
+      );
+      void feedStreamKafkaConsumer.start().catch((err) => {
+        logger.error("FeedStreamKafkaConsumer failed to start", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+
+      unifiedFeedBridge = new UnifiedFeedBridge(
+        {
+          brokers: (process.env["REDPANDA_BROKERS"] || "localhost:9092")
+            .split(",")
+            .map((b) => b.trim())
+            .filter(Boolean),
+          clientId: "fedify-unified-feed-bridge",
+          groupId: process.env["UNIFIED_FEED_BRIDGE_GROUP_ID"] || "fedify-unified-feed-bridge-v1",
+          canonicalTopic: config.canonicalTopic,
+          stream2Topic: process.env["STREAM2_TOPIC"] || "ap.stream2.remote-public.v1",
+        },
+        streamSubscriptionService,
+      );
+      void unifiedFeedBridge.start().catch((err) => {
+        logger.error("UnifiedFeedBridge failed to start", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    } else {
+      logger.info("In-process feed streams are off (ENABLE_PUBLIC_FEED_STREAMS)");
     }
-    const streamCapabilities: DurableStreamCapability[] = (["stream1", "stream2", "canonical", "firehose", "unified"] as const)
-      .filter((s) => sourceSseSupport.has(s) || sourceWsSupport.has(s))
-      .map((s) => ({
-        stream: s,
-        supportsSse: sourceSseSupport.get(s) ?? false,
-        supportsWebSocket: sourceWsSupport.get(s) ?? false,
-        requiresAuthentication: false,
-        replayCapable: false,
-      }));
-    streamSubscriptionService = new DurableStreamSubscriptionService({
-      sidecarToken: config.sidecarToken,
-      capabilityLookup: buildCapabilityLookup(streamCapabilities),
-    });
-    streamSubscriptionService.start();
-
-    feedStreamKafkaConsumer = new FeedStreamKafkaConsumer(
-      {
-        brokers: (process.env["REDPANDA_BROKERS"] || "localhost:9092")
-          .split(",")
-          .map((b) => b.trim())
-          .filter(Boolean),
-        clientId: "fedify-feed-stream-consumer",
-        groupId: process.env["FEED_STREAM_CONSUMER_GROUP_ID"] || "fedify-feed-stream-consumer-v1",
-        stream1Topic: process.env["STREAM1_TOPIC"] || "ap.stream1.local-public.v1",
-        stream2Topic: process.env["STREAM2_TOPIC"] || "ap.stream2.remote-public.v1",
-        canonicalTopic: config.canonicalTopic,
-        firehoseTopic: process.env["FIREHOSE_TOPIC"] || "ap.firehose.v1",
-      },
-      streamSubscriptionService,
-    );
-    void feedStreamKafkaConsumer.start().catch((err) => {
-      logger.error("FeedStreamKafkaConsumer failed to start", {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    });
-
-    unifiedFeedBridge = new UnifiedFeedBridge(
-      {
-        brokers: (process.env["REDPANDA_BROKERS"] || "localhost:9092")
-          .split(",")
-          .map((b) => b.trim())
-          .filter(Boolean),
-        clientId: "fedify-unified-feed-bridge",
-        groupId: process.env["UNIFIED_FEED_BRIDGE_GROUP_ID"] || "fedify-unified-feed-bridge-v1",
-        canonicalTopic: config.canonicalTopic,
-        stream2Topic: process.env["STREAM2_TOPIC"] || "ap.stream2.remote-public.v1",
-      },
-      streamSubscriptionService,
-    );
-    void unifiedFeedBridge.start().catch((err) => {
-      logger.error("UnifiedFeedBridge failed to start", {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    });
 
     const entitlementOverrides = buildEntitlementOverridesFromEnv(process.env);
     const checkStreamEntitlement = (
@@ -2683,7 +2691,7 @@ async function main() {
       feedService,
       hydrationService,
       viewershipHistoryClient: process.env["ACTIVITYPODS_INTERNAL_API_KEY"] ? activityPodsClient : undefined,
-      streamSubscriptionService,
+      streamSubscriptionService: streamSubscriptionService ?? undefined,
       capabilityGate,
       checkStreamEntitlement,
     });
@@ -2774,7 +2782,7 @@ async function main() {
         const cookieSameSite = sameSiteRaw === "Strict" || sameSiteRaw === "None" ? sameSiteRaw : "Lax";
         fep3ab2Runtime = new Fep3ab2Runtime({
           app,
-          streamSubscriptionService,
+          streamSubscriptionService: streamSubscriptionService ?? undefined,
           redisUrl: process.env["REDIS_URL"] ?? "redis://localhost:6379",
           activityPodsBaseUrl,
           activityPodsToken,
@@ -5350,10 +5358,12 @@ async function main() {
         trustProxy: config.atFirehoseTrustedProxyHops ?? true,
       });
     }
-    attachFeedStreamWebSocket(app, streamSubscriptionService, {
-      capabilityGate,
-      checkStreamEntitlement,
-    });
+    if (streamSubscriptionService) {
+      attachFeedStreamWebSocket(app, streamSubscriptionService, {
+        capabilityGate,
+        checkStreamEntitlement,
+      });
+    }
 
     // Start HTTP server only after all HTTP and WebSocket routes are registered.
     if (config.startupMode === "blocking") {
