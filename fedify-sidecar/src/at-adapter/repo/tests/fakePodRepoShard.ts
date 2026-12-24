@@ -65,6 +65,8 @@ export interface FakeShardFault {
   times: number;
 }
 
+const FOLLOW = 'app.bsky.graph.follow';
+
 export class FakePodRepoShard {
   public readonly requests: FakeShardRequest[] = [];
   public readonly faults: FakeShardFault[] = [];
@@ -338,10 +340,10 @@ export class FakePodRepoShard {
       throw new ShardError(400, 'InvalidRequest', 'internal must be an object of at most 16384 bytes');
     }
     const hash = requestHash(body);
-    const prepared = writes.map((write, index) => prepareWrite(did, write as Record<string, unknown>, index));
-    for (const write of prepared) if (write.bytes) write.cid = (await cidForCbor(write.bytes)).toString();
+    const requested = writes.map((write, index) => prepareWrite(did, write as Record<string, unknown>, index));
+    for (const write of requested) if (write.bytes) write.cid = (await cidForCbor(write.bytes)).toString();
     const paths = new Set<string>();
-    for (const write of prepared) {
+    for (const write of requested) {
       if (paths.has(write.uri)) throw new ShardError(400, 'InvalidRequest', 'A record may be written only once per commit');
       paths.add(write.uri);
     }
@@ -358,7 +360,7 @@ export class FakePodRepoShard {
     if (swapCommit !== undefined && swapCommit !== repo.head.cid) {
       throw new ShardError(400, 'InvalidSwap', 'Commit was at a different revision');
     }
-    for (const write of prepared) {
+    for (const write of requested) {
       const existing = repo.records.get(write.uri);
       if (write.op.action === WriteOpAction.Create && existing) throw new ShardError(400, 'InvalidRequest', 'Record already exists');
       if (write.op.action !== WriteOpAction.Create && !existing) throw new ShardError(400, 'RecordNotFound', 'Record not found');
@@ -366,6 +368,20 @@ export class FakePodRepoShard {
         throw new ShardError(400, 'InvalidSwap', 'Record was at a different version');
       }
     }
+    // One follow record per followed account: a new follow replaces earlier copies in the same commit.
+    const followed = new Set<unknown>();
+    for (const { op } of requested) {
+      if (op.collection === FOLLOW && op.action !== WriteOpAction.Delete) followed.add(op.record['subject']);
+    }
+    const replaced = [];
+    for (const [uri, row] of followed.size ? repo.records : []) {
+      if (row.collection !== FOLLOW || paths.has(uri)) continue;
+      const value = (await repo.storage.readRecord(parseCid(row.cid))) as Record<string, unknown>;
+      if (followed.has(value['subject'])) {
+        replaced.push(prepareWrite(did, { action: 'delete', collection: FOLLOW, rkey: row.rkey }, replaced.length));
+      }
+    }
+    const prepared = [...requested, ...replaced];
     const loaded = await Repo.load(repo.storage, parseCid(repo.head.cid));
     const commit = await loaded.formatCommit(prepared.map((write) => write.op), repo.keypair);
     await repo.storage.applyCommit(commit);
@@ -387,7 +403,11 @@ export class FakePodRepoShard {
         results.push({ action: write.op.action, uri: write.uri, cid: write.cid });
       }
     }
-    const result = { commit: { cid: commit.cid.toString(), rev: commit.rev }, results };
+    const result = {
+      commit: { cid: commit.cid.toString(), rev: commit.rev },
+      results: results.slice(0, requested.length),
+      ...(replaced.length ? { removed: replaced.map((write) => write.uri) } : {}),
+    };
     if (key !== undefined) repo.receipts.set(key as string, { hash, result });
     this.commitCount += 1;
     return result;

@@ -25,6 +25,7 @@ import type { EventPublisher } from '../../core-domain/events/CoreIdentityEvents
 import type { PodRepoClient, PodRepoWrite } from './PodRepoClient.js';
 import { PodRepoError } from './PodRepoClient.js';
 import type { AtprotoRepositoryReadiness } from './AtprotoRepositoryReadiness.js';
+import type { AtLocalFollowObserver } from '../ingress/AtIngressRelevancePolicy.js';
 
 /** Bridge metadata kept with the shard's outbox row is capped by the shard at 16 KiB; stay well under it. */
 const MAX_INTERNAL_JSON_BYTES = 8 * 1024;
@@ -53,6 +54,7 @@ export class AtRepoCommitService implements AtRepoCommitWriter {
     private readonly aliasStore: AtAliasStore,
     private readonly eventPublisher: EventPublisher,
     private readonly readiness?: Pick<AtprotoRepositoryReadiness, 'assertReady'>,
+    private readonly followObserver?: AtLocalFollowObserver,
   ) {}
 
   public async assertReady(): Promise<void> {
@@ -114,6 +116,8 @@ export class AtRepoCommitService implements AtRepoCommitWriter {
       else if (op.cid) await this.aliasStore.updateCidAndRev(op.canonicalRefId, op.cid, result.commit.rev, result.commit.cid);
     }
 
+    if (result.removed?.length) await this.forgetRemoved(did, result.removed, now);
+
     const commitOps = await Promise.all(committed.map(async (op) => {
       const alias = await this.aliasStore.getByCanonicalRefId(op.canonicalRefId);
       return {
@@ -160,6 +164,28 @@ export class AtRepoCommitService implements AtRepoCommitWriter {
     }
 
     return { did, rev: result.commit.rev, commitCid: result.commit.cid, ops: committed };
+  }
+
+  /**
+   * Earlier copies of a follow, which the shard deleted with this commit. Only their aliases and allowlist entries go:
+   * the account still follows, so no `at.commit.v1` delete is published that a bridge could read as an unfollow.
+   * The commit has landed, so a failure here is not the write's failure.
+   */
+  private async forgetRemoved(did: string, uris: string[], deletedAt: string): Promise<void> {
+    try {
+      const removed = new Set(uris);
+      for (const alias of await this.aliasStore.listByDid(did)) {
+        if (alias.deletedAt || !removed.has(`at://${did}/${alias.collection}/${alias.rkey}`)) continue;
+        await this.aliasStore.markDeleted(alias.canonicalRefId, deletedAt);
+        await this.followObserver?.observeLocalFollow({
+          action: 'delete',
+          followRefId: alias.canonicalRefId,
+          subjectDid: alias.subjectDid ?? null,
+        });
+      }
+    } catch {
+      // A stale alias only keeps a followed account's posts coming in; the repository itself is right.
+    }
   }
 }
 

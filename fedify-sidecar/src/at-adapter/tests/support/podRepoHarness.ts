@@ -29,6 +29,7 @@ import { DefaultVideoEmbedBuilder } from '../../projection/serializers/VideoEmbe
 import { InMemoryAtAliasStore } from '../../repo/AtAliasStore.js';
 import { DefaultAtRecordRefResolver } from '../../repo/AtRecordRefResolver.js';
 import { DefaultAtRkeyService } from '../../repo/AtRkeyService.js';
+import { DefaultAtSubjectResolver } from '../../identity/AtSubjectResolver.js';
 import { DefaultAtTargetAliasResolver } from '../../repo/AtTargetAliasResolver.js';
 import { AtRepoCommitService } from '../../repo/AtRepoCommitService.js';
 import { AtprotoRepositoryReadiness } from '../../repo/AtprotoRepositoryReadiness.js';
@@ -45,6 +46,7 @@ import { DefaultAtWritePolicyGate } from '../../writes/DefaultAtWritePolicyGate.
 import { DefaultCanonicalClientWriteService } from '../../writes/DefaultCanonicalClientWriteService.js';
 import { registerAtXrpcRoutes } from '../../xrpc/AtXrpcFastifyBridge.js';
 import { DefaultAtXrpcServer } from '../../xrpc/AtXrpcServer.js';
+import type { AtLocalFollowObserver } from '../../ingress/AtIngressRelevancePolicy.js';
 import type { EventPublisher } from '../../../core-domain/events/CoreIdentityEvents.js';
 import type { IdentityBinding } from '../../../core-domain/identity/IdentityBinding.js';
 import type { IdentityBindingRepository } from '../../../core-domain/identity/IdentityBindingRepository.js';
@@ -230,7 +232,9 @@ export function testBinding(overrides: Partial<IdentityBinding> = {}): IdentityB
   } as IdentityBinding;
 }
 
-export async function buildPodRepoHarness(options: { createRepo?: boolean; shardToken?: string } = {}): Promise<PodRepoHarness> {
+export async function buildPodRepoHarness(
+  options: { createRepo?: boolean; shardToken?: string; followObserver?: AtLocalFollowObserver } = {},
+): Promise<PodRepoHarness> {
   const shard = await FakePodRepoShard.start(options.shardToken ?? HARNESS_TOKEN);
   if (options.createRepo !== false) await shard.createRepo(TEST_DID);
 
@@ -252,7 +256,8 @@ export async function buildPodRepoHarness(options: { createRepo?: boolean; shard
     backoffMaxMs: 2,
   });
   const readiness = new AtprotoRepositoryReadiness(podRepo, { readyTtlMs: 0, notReadyTtlMs: 0 });
-  const commitService = new AtRepoCommitService(podRepo, aliasStore, eventPublisher, readiness);
+  const { followObserver } = options;
+  const commitService = new AtRepoCommitService(podRepo, aliasStore, eventPublisher, readiness, followObserver);
 
   const passwordVerifier: AtPasswordVerifier = {
     verify: async (_canonicalAccountId, password) => {
@@ -289,7 +294,7 @@ export async function buildPodRepoHarness(options: { createRepo?: boolean; shard
         new DefaultVideoEmbedBuilder(blobUploadService, attachmentMediaResolver as never),
       ),
       recordRefResolver: new DefaultAtRecordRefResolver(aliasStore),
-      subjectResolver: new DefaultAtAccountResolver(identityRepo) as never,
+      subjectResolver: new DefaultAtSubjectResolver(identityRepo),
       targetAliasResolver: new DefaultAtTargetAliasResolver(aliasStore),
       followSerializer: new DefaultFollowRecordSerializer(),
       likeSerializer: new DefaultLikeRecordSerializer(),
@@ -298,7 +303,13 @@ export async function buildPodRepoHarness(options: { createRepo?: boolean; shard
   );
 
   const resultStore = new InMemoryAtWriteResultStore();
-  const writeService = new DefaultCanonicalClientWriteService({ projectionWorker, aliasStore, resultStore, identityRepo });
+  const writeService = new DefaultCanonicalClientWriteService({
+    projectionWorker,
+    aliasStore,
+    resultStore,
+    identityRepo,
+    ...(followObserver ? { followObserver } : {}),
+  });
   const writeGateway = new DefaultAtWriteGateway({
     normalizer: new DefaultAtWriteNormalizer(),
     policyGate: new DefaultAtWritePolicyGate(identityRepo, aliasStore),
