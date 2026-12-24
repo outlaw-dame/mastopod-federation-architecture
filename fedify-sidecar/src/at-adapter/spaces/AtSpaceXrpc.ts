@@ -15,6 +15,7 @@ import type { AtSessionContext } from '../auth/AtSessionTypes.js';
 import { isExternalAtprotoBinding } from '../identity/ExternalAccountMode.js';
 import { PodRepoError, type PodRepoClient } from '../repo/PodRepoClient.js';
 import { readRepoStar, readSpaceMetaStar } from '@atproto/space';
+import { BlobLifecycleError } from '../blob/AtBlobLifecycle.js';
 import { SpaceGrantError, SpaceGrants, type SpaceOperation } from './SpaceGrants.js';
 import { SpaceAuthError, spaceCredentialFromHeaders, type SpaceCredentials } from './SpaceCredentials.js';
 import type { SpaceRepoNotifier } from './SpaceRepoNotifier.js';
@@ -30,6 +31,8 @@ export const AT_SPACE_GET_ROUTES = [
   '/xrpc/com.atproto.space.getDelegationToken',
   '/xrpc/com.atproto.space.listWriters',
   '/xrpc/com.atproto.space.exportSpaceMeta',
+  '/xrpc/com.atproto.space.getBlob',
+  '/xrpc/com.atproto.space.listBlobs',
   ...AT_SPACE_AUTHORITY_GET_ROUTES,
 ] as const;
 
@@ -51,6 +54,8 @@ export const AT_SPACE_CREDENTIAL_ROUTES = [
   '/xrpc/com.atproto.space.getLatestCommit',
   '/xrpc/com.atproto.space.listRepoOps',
   '/xrpc/com.atproto.space.getRepo',
+  '/xrpc/com.atproto.space.getBlob',
+  '/xrpc/com.atproto.space.listBlobs',
   '/xrpc/com.atproto.space.listWriters',
 ] as const;
 
@@ -98,8 +103,23 @@ export interface AtSpaceXrpcResult {
   body: unknown;
 }
 
+/**
+ * The blob store's side of space blobs (AtBlobLifecycle and its byte store). Omitted: records with blobs are refused
+ * in spaces. A space blob is never published: it stays in the private store and is served only by
+ * com.atproto.space.getBlob, to readers of a space whose records reference it.
+ */
+export interface SpaceBlobs {
+  /** Refuses writes whose blobs this account has not uploaded, or that break their size and type limits. */
+  check(did: string, writes: ReadonlyArray<{ uri: string; collection: string; record: unknown }>): Promise<void>;
+  hold(did: string, cids: readonly string[]): Promise<void>;
+  release(did: string, cids: readonly string[]): Promise<void>;
+  access(did: string, cid: string): Promise<'ok' | 'not-found' | 'takendown'>;
+  read(did: string, cid: string): Promise<{ bytes: Uint8Array; mimeType: string } | null>;
+}
+
 export interface AtSpaceXrpcOptions {
   podRepo: Pick<PodRepoClient, 'spaceCall' | 'spaceGetRepo' | 'spaceExportMeta' | 'spaceImport'>;
+  blobs?: SpaceBlobs;
   identityRepo: Pick<IdentityBindingRepository, 'getByCanonicalAccountId' | 'getByAtprotoDid'>;
   notifier?: Pick<SpaceRepoNotifier, 'notify'>;
   /** Reads with space credentials and their revocation. Omitted: credential reads are refused. */
@@ -299,6 +319,7 @@ export class AtSpaceXrpc {
         return json(200, {});
       }
       const result = await this.options.podRepo.spaceImport(did, 'spaceImportRepo', body);
+      await this.applyBlobs(did, result['blobs']);
       const commit = result['commit'];
       const space = typeof (commit as PodCommit | undefined)?.space === 'string' ? (commit as PodCommit).space : '';
       if (/^at:space\/([^/]+)\//.exec(space)?.[1] === did) {
@@ -369,6 +390,9 @@ export class AtSpaceXrpc {
     if (error instanceof SpaceXrpcError || error instanceof SpaceAuthError || error instanceof SpaceGrantError) {
       return json(error.status, { error: error.error, message: error.message });
     }
+    if (error instanceof BlobLifecycleError) {
+      return json(400, { error: error.code, message: error.message });
+    }
     if (error instanceof PodRepoError) {
       const status = error.status >= 500 ? (error.status === 503 ? 503 : 502) : error.status === 404 ? 400 : error.status;
       const name = error.status >= 500 ? 'InternalServerError' : error.error;
@@ -408,6 +432,7 @@ export class AtSpaceXrpc {
       grants.assertSpace(space, { action: 'delete', collection: '*' });
       const keep = authority === did ? PUBLISHED_COLLECTIONS : [];
       const result = await this.options.podRepo.spaceCall(did, 'spaceClearRecords', { space, keep });
+      await this.applyBlobs(did, result['blobs']);
       await this.notify(result['commit'], session);
       return json(200, {});
     }
@@ -464,22 +489,36 @@ export class AtSpaceXrpc {
       default:
         throw new SpaceXrpcError(404, 'MethodNotImplemented', 'Method not implemented');
     }
+    const withBlobs: Array<{ uri: string; collection: string; record: unknown }> = [];
     for (const write of writes) {
       const collection = write['collection'];
       if (typeof collection !== 'string' || collection === '') throw invalid('collection is required');
       assertNotPublished(collection);
       grants.assertSpace(space, { action: write['action'] as 'create' | 'update' | 'delete', collection });
       const value = write['value'];
-      if (this.options.screenRecord && write['action'] !== 'delete' && value && typeof value === 'object') {
+      if (write['action'] !== 'delete' && value && typeof value === 'object') {
         const rkey = typeof write['rkey'] === 'string' ? write['rkey'] : 'new';
-        if (this.options.screenRecord(value as Record<string, unknown>, `${space}/${did}/${collection}/${rkey}`)) {
+        const uri = `${space}/${did}/${collection}/${rkey}`;
+        if (this.options.screenRecord?.(value as Record<string, unknown>, uri)) {
           throw invalid("This record contains a word or hashtag this server doesn't allow");
         }
+        if (hasBlobRef(value)) withBlobs.push({ uri, collection, record: value });
       }
     }
     if (writes.length === 0) return json(200, { results: [] });
+    if (withBlobs.length > 0) {
+      if (!this.options.blobs) {
+        throw invalid('Records with blobs are not supported in spaces on this host', 'SpaceBlobsNotSupported');
+      }
+      await this.options.blobs.check(did, withBlobs);
+    }
 
-    const result = await this.options.podRepo.spaceCall(did, 'spaceApplyWrites', { space, writes });
+    const result = await this.options.podRepo.spaceCall(did, 'spaceApplyWrites', {
+      space,
+      writes,
+      ...(withBlobs.length > 0 ? { allowBlobs: true } : {}),
+    });
+    await this.applyBlobs(did, result['blobs']);
     await this.notify(result['commit'], session);
     const results = Array.isArray(result['results']) ? (result['results'] as Array<Record<string, unknown>>) : [];
     if (route === '/xrpc/com.atproto.space.applyWrites') {
@@ -586,6 +625,20 @@ export class AtSpaceXrpc {
     return this.readRepo(route, query, did, requestHeaders);
   }
 
+  /**
+   * What the Pod answers after a space change: the blobs this account's space records now hold, and the ones no
+   * longer referenced. Held blobs stay private; released ones are let go unless a public record links them.
+   */
+  public async applyBlobs(did: string, change: unknown): Promise<void> {
+    if (!this.options.blobs || !change || typeof change !== 'object') return;
+    const list = (value: unknown): string[] =>
+      Array.isArray(value) ? value.filter((cid): cid is string => typeof cid === 'string' && CID_RE.test(cid)) : [];
+    const held = list((change as Record<string, unknown>)['held']);
+    const released = list((change as Record<string, unknown>)['released']);
+    if (held.length > 0) await this.options.blobs.hold(did, held);
+    if (released.length > 0) await this.options.blobs.release(did, released);
+  }
+
   /** One read of `did`'s repo in a space, by its owner or under a credential already checked. */
   private async readRepo(
     route: string,
@@ -662,6 +715,44 @@ export class AtSpaceXrpc {
           },
         };
       }
+      case '/xrpc/com.atproto.space.getBlob': {
+        const cid = str(query['cid']);
+        if (!cid || !CID_RE.test(cid)) throw invalid('cid must be a blob CID');
+        const blobs = this.options.blobs;
+        const notFound = () => invalid('Blob not found', 'BlobNotFound');
+        if (!blobs) throw notFound();
+        // Only a blob a record of this space references, as the reference PDS: the Pod keeps which.
+        const referenced = await this.options.podRepo.spaceCall(did, 'spaceHasBlob', { space, cid });
+        if (referenced['referenced'] !== true) throw notFound();
+        const access = await blobs.access(did, cid);
+        if (access === 'takendown') throw invalid('Blob has been taken down', 'BlobTakendown');
+        if (access !== 'ok') throw notFound();
+        const blob = await blobs.read(did, cid);
+        if (!blob) throw notFound();
+        return {
+          status: 200,
+          headers: {
+            'content-type': blob.mimeType || 'application/octet-stream',
+            'content-length': String(blob.bytes.byteLength),
+            'x-content-type-options': 'nosniff',
+            'content-disposition': `attachment; filename="${cid}"`,
+            'content-security-policy': "default-src 'none'; sandbox",
+            'cache-control': 'private, no-store',
+          },
+          body: Buffer.from(blob.bytes.buffer, blob.bytes.byteOffset, blob.bytes.byteLength),
+        };
+      }
+      case '/xrpc/com.atproto.space.listBlobs': {
+        const result = await this.options.podRepo.spaceCall(did, 'spaceListBlobs', {
+          space,
+          limit: str(query['limit']),
+          cursor: str(query['cursor']),
+        });
+        return json(200, {
+          ...(typeof result['cursor'] === 'string' ? { cursor: result['cursor'] } : {}),
+          cids: Array.isArray(result['cids']) ? result['cids'] : [],
+        });
+      }
       case '/xrpc/com.atproto.space.getRepo': {
         const exported = await this.options.podRepo.spaceGetRepo(did, { space, ...(acceptSignature ? { acceptSignature } : {}) });
         return {
@@ -674,6 +765,15 @@ export class AtSpaceXrpc {
         throw new SpaceXrpcError(404, 'MethodNotImplemented', 'Method not implemented');
     }
   }
+}
+
+const CID_RE = /^b[a-z2-7]{20,200}$/;
+
+function hasBlobRef(value: unknown, depth = 0): boolean {
+  if (depth > 32 || !value || typeof value !== 'object') return false;
+  if (Array.isArray(value)) return value.some((item) => hasBlobRef(item, depth + 1));
+  if ((value as Record<string, unknown>)['$type'] === 'blob') return true;
+  return Object.values(value as Record<string, unknown>).some((child) => hasBlobRef(child, depth + 1));
 }
 
 function assertNotPublished(collection: string): void {

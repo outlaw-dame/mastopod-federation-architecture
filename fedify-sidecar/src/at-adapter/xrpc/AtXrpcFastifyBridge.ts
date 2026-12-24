@@ -181,7 +181,7 @@ export function registerAtXrpcRoutes(
         // identity methods check identity:* themselves and answer ScopeMissingError, as the reference PDS does.
         const path = req.url.split('?', 1)[0] ?? '';
         const scopes = oauthResult.session.oauthScopes;
-        if (scopes && !OAUTH_IDENTITY_ROUTES.has(path) && !oauthScopesAllowRoute(scopes, path)) {
+        if (scopes && !OAUTH_IDENTITY_ROUTES.has(path) && !oauthScopesAllowRoute(scopes, path, headerString(req.headers['content-type']))) {
           reply.header('WWW-Authenticate', 'DPoP error="insufficient_scope"');
           reply.status(403).send({
             error: 'InsufficientScope',
@@ -772,4 +772,8 @@ function normalizeIp(value: string): string {
   if (ip.startsWith('[') && ip.includes(']')) ip = ip.slice(1, ip.indexOf(']'));
   if (ip.startsWith('::ffff:') && ip.includes('.')) ip = ip.slice('::ffff:'.length);
   return ip;
+}
+
+function headerString(value: string | string[] | undefined): string | undefined {
+  return Array.isArray(value) ? value[0] : value;
 }

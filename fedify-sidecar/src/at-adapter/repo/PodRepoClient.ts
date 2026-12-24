@@ -200,7 +200,9 @@ export type PodSpaceMethod =
   | 'spaceListMembers'
   | 'spaceGetMember'
   | 'spaceListWriters'
-  | 'spaceSyncState';
+  | 'spaceSyncState'
+  | 'spaceHasBlob'
+  | 'spaceListBlobs';
 
 const POD_SPACE_WRITES = new Set<PodSpaceMethod>([
   'spaceApplyWrites',
@@ -227,6 +229,8 @@ const POD_SPACE_READS = new Set<PodSpaceMethod>([
   'spaceGetMember',
   'spaceListWriters',
   'spaceSyncState',
+  'spaceHasBlob',
+  'spaceListBlobs',
 ]);
 /** Largest space repo export read from a shard; the shard refuses one above 32 MiB. */
 const MAX_SPACE_STAR_BYTES = 33 * 1024 * 1024;
