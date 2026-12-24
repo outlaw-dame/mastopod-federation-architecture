@@ -226,7 +226,7 @@ function fakeRedis() {
 describe('SpaceRepoNotifier', () => {
   const update = { space: SPACE, repo: DID, repoRev: '3l3qo2vutsw2b', data: 'AAEC' };
 
-  function make(fetchImpl: typeof fetch, opts: { local?: boolean } = {}) {
+  function make(fetchImpl: typeof fetch, opts: { local?: boolean; status?: () => 'active' | 'held' | 'gone' } = {}) {
     const redis = fakeRedis();
     let now = 1_000_000;
     const signs: Array<Record<string, string>> = [];
@@ -238,6 +238,7 @@ describe('SpaceRepoNotifier', () => {
         signs.push(req);
         return { token: 'tok' };
       },
+      ...(opts.status ? { accountStatus: async () => opts.status!() } : {}),
       fetchImpl,
       now: () => now,
     });
@@ -282,6 +283,32 @@ describe('SpaceRepoNotifier', () => {
     const local = make(fetchImpl as never, { local: true });
     expect(await local.notifier.notify(update, ACCOUNT)).toBe('local');
     expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('holds retries while the account is taken down or deactivated, and drops them once it is gone', async () => {
+    let status: 'active' | 'held' | 'gone' = 'held';
+    let answer = 503;
+    const fetchImpl = vi.fn(async () => new Response('{}', { status: answer }));
+    const { notifier, redis, advance } = make(fetchImpl as never, { status: () => status });
+    expect(await notifier.notify(update, ACCOUNT)).toBe('queued');
+    advance(2 * 60_000);
+    await notifier.retryPending();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(redis.hash.size).toBe(1);
+    status = 'active';
+    answer = 200;
+    advance(5 * 60_000);
+    await notifier.retryPending();
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(redis.hash.size).toBe(0);
+
+    answer = 503;
+    expect(await notifier.notify(update, ACCOUNT)).toBe('queued');
+    status = 'gone';
+    advance(5 * 60_000);
+    await notifier.retryPending();
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(redis.hash.size).toBe(0);
   });
 
   it('backs off from one minute to one hour', () => {
