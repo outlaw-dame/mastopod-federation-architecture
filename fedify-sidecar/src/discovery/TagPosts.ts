@@ -24,18 +24,23 @@ import type { PopularPost } from "./PopularPosts.js";
 import type { RelayTagPosts } from "./RelayTagPosts.js";
 
 /** Posts taken in per network for one lookup. */
-const PER_NETWORK = 5;
-const CANDIDATES = 15;
-const POSTS_PER_HOUR = 400;
+const PER_NETWORK = 10;
+const CANDIDATES = 20;
+const POSTS_PER_HOUR = 800;
+/** Of those, kept for tags someone opens: listing many tags never uses them up. */
+const KEPT_FOR_OPENED = 100;
 const COOLDOWN_SECONDS = 10 * 60;
-/** A listed tag that got posts isn't looked up for the list again for this long. */
-const WARM_SECONDS = 6 * 60 * 60;
+/** A listed tag that got enough posts for a first screen isn't looked up for the list again for this long; one that got fewer, for less. */
+const WARM_SECONDS = 2 * 60 * 60;
+const THIN_SECONDS = 30 * 60;
+const ENOUGH = 5;
 const CONCURRENCY = 4;
 const TAGS_AT_ONCE = 3;
 export const MAX_WARM_TAGS = 50;
 
 export interface TagPostsRedis {
   exists(key: string): Promise<number>;
+  get(key: string): Promise<string | null>;
   set(key: string, value: string, ex: "EX", seconds: number, nx?: "NX"): Promise<unknown>;
   incr(key: string): Promise<number>;
   expire(key: string, seconds: number): Promise<unknown>;
@@ -67,9 +72,13 @@ export class TagPosts {
 
   /** Takes in recent posts with a hashtag; how many. 0 when it was looked up lately. */
   open(tag: string): Promise<number> {
+    return this.run(tag, POSTS_PER_HOUR);
+  }
+
+  private run(tag: string, hourLimit: number): Promise<number> {
     const known = this.running.get(tag);
     if (known) return known;
-    const run = this.lookUp(tag).catch((error) => {
+    const run = this.lookUp(tag, hourLimit).catch((error) => {
       this.warn(tag, error);
       return 0;
     }).finally(() => this.running.delete(tag));
@@ -85,7 +94,8 @@ export class TagPosts {
         const key = `discovery:tag-posts:warm:v1:${tag}`;
         try {
           if (await this.deps.redis.exists(key)) continue;
-          if (await this.open(tag)) await this.deps.redis.set(key, "1", "EX", WARM_SECONDS);
+          const taken = await this.run(tag, POSTS_PER_HOUR - KEPT_FOR_OPENED);
+          if (taken) await this.deps.redis.set(key, "1", "EX", taken >= ENOUGH ? WARM_SECONDS : THIN_SECONDS);
         } catch (error) {
           this.warn(tag, error);
         }
@@ -93,7 +103,7 @@ export class TagPosts {
     }));
   }
 
-  private async lookUp(tag: string): Promise<number> {
+  private async lookUp(tag: string, hourLimit: number): Promise<number> {
     const claimed = await this.deps.redis.set(`discovery:tag-posts:asked:v1:${tag}`, "1", "EX", COOLDOWN_SECONDS, "NX");
     if (claimed !== "OK") return 0;
     const deadline = this.now() + (this.deps.budgetMs ?? 6000);
@@ -103,7 +113,7 @@ export class TagPosts {
       this.found(tag, async () => ((await this.deps.fediverse?.tagged(tag, CANDIDATES)) ?? [])
         .map((post): Found => ({ protocol: "ap", uri: post.uri, author: post.actorUri }))),
     ]);
-    const taken = await Promise.all([at, ap].map((posts) => this.take(posts, deadline)));
+    const taken = await Promise.all([at, ap].map((posts) => this.take(posts, deadline, hourLimit)));
     return taken[0]! + taken[1]!;
   }
 
@@ -117,7 +127,7 @@ export class TagPosts {
     }
   }
 
-  private async take(posts: Found[], deadline: number): Promise<number> {
+  private async take(posts: Found[], deadline: number, hourLimit: number): Promise<number> {
     let taken = 0;
     let started = 0;
     let next = 0;
@@ -126,7 +136,7 @@ export class TagPosts {
         const post = posts[next++]!;
         if (!(await this.mayShow(post)) || started >= PER_NETWORK) continue;
         started += 1;
-        if (!(await this.room())) return;
+        if (!(await this.room(hourLimit))) return;
         if (await this.deps.bring(post).catch(() => false)) taken += 1;
         else started -= 1;
       }
@@ -141,11 +151,12 @@ export class TagPosts {
   }
 
   /** Whether this hour still has room for a post, taking the place when so. */
-  private async room(): Promise<boolean> {
+  private async room(hourLimit: number): Promise<boolean> {
     const key = `discovery:tag-posts:hour:v1:${Math.floor(this.now() / 3_600_000)}`;
+    if (Number((await this.deps.redis.get(key)) ?? 0) >= hourLimit) return false;
     const count = await this.deps.redis.incr(key);
     if (count === 1) await this.deps.redis.expire(key, 2 * 3600);
-    return count <= POSTS_PER_HOUR;
+    return count <= hourLimit;
   }
 
   private now(): number {
