@@ -11,6 +11,7 @@
  *   DISCOVERY_BLUESKY_TRENDS  false leaves Bluesky's own trends out of trending
  *   DISCOVERY_FEDIVERSE_TRENDS_SERVERS  Mastodon servers whose public trends are read, comma separated (default none); see FediverseTrends
  *   DISCOVERY_ACTOR_SEARCH_URLS  searchActors addresses to ask, comma separated ("off": none); see PeopleSearch
+ *   DISCOVERY_FEDIVERSE_SEARCH_SERVERS  Mastodon servers asked for people by name, comma separated (default mastodon.social, "off": none); see PeopleSearch
  *   DISCOVERY_TRENDING_MIN_PEOPLE  different people a hashtag needs in a day to trend or be popular (default 5)
  *   DISCOVERY_TRENDING_BLOCKED_TAGS  hashtags never shown as trends, comma separated
  *   DISCOVERY_TOPIC_MODEL     true sorts posts and hashtags without a telling hashtag with a language model (default off); see TopicModel
@@ -22,7 +23,7 @@ import { AccountConsentChecker, type ApReader, type AppViewGet, type DiscoveryCa
 import { AccountProfiles, type ProfileScreen } from "./AccountProfiles.js";
 import { BlueskyPopular } from "./BlueskyPopular.js";
 import { NetworkSuggestions } from "./NetworkSuggestions.js";
-import { atActorSources, PeopleSearch } from "./PeopleSearch.js";
+import { apActorSources, atActorSources, PeopleSearch } from "./PeopleSearch.js";
 import { PopularAccounts } from "./PopularAccounts.js";
 import { FediverseTrends, trendServers } from "./FediverseTrends.js";
 import { FollowLists } from "./FollowLists.js";
@@ -153,6 +154,7 @@ export function createDiscovery(options: {
       : new BlueskyPopular({ cache: options.cache, appView, logger: options.logger }),
     people: new PeopleSearch({
       sources: atActorSources(env, options.userAgent),
+      apSources: apActorSources(env, options.userAgent),
       content: options.content,
       consent,
       profiles,
