@@ -41,7 +41,9 @@ export const MAX_POPULAR = 50;
 const PER_NETWORK = 40;
 const FRESH_MS = 10 * 60 * 1000;
 /** Building the list takes seconds, so an older one is shown, for this long at most, while a new one is made. */
-const KEEP_SECONDS = 3 * 60 * 60;
+const KEEP_SECONDS = 12 * 60 * 60;
+/** With this many posts the list is worth keeping, though time ran out before every author was checked. */
+const WORTH_KEEPING = 10;
 const HOUR_MS = 60 * 60 * 1000;
 const MAX_AGE_MS = 36 * HOUR_MS;
 const HALF_LIFE_HOURS = 3;
@@ -159,6 +161,7 @@ export class PopularPosts {
       freshMs: FRESH_MS,
       keepSeconds: KEEP_SECONDS,
       build: () => this.build(),
+      keepPart: (posts) => posts.length >= WORTH_KEEPING,
       now: () => this.now(),
       onError: (error) => this.warn("refresh", error),
     });
