@@ -2700,7 +2700,8 @@ async function main() {
           content: openSearchReader as any,
           ap: createSidecarRemoteFetchService({
             rateLimitPrefix: "discovery",
-            perDomainPerMinute: 30,
+            // Checking one account takes about three reads, and a search can find a dozen on one large server.
+            perDomainPerMinute: 90,
             maxBytes: 512 * 1024,
             timeoutMs: 5000,
           }),

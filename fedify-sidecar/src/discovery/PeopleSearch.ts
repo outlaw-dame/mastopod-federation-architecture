@@ -7,8 +7,10 @@
  *    company decides who can be found. By default the community typeahead index
  *    (typeahead.waow.tech, open source, built from the relay firehose and the
  *    PLC directory, so it holds accounts on every PDS) and Bluesky's AppView.
- *  - The fediverse: our own author index, which the ActivityPub relays fill, and
- *    FediDB's popular accounts. A full @user@host address is looked up on its host.
+ *  - The fediverse: the public account search of a large Mastodon server
+ *    (mastodon.social by default), our own author index, which holds only authors
+ *    whose server sent us a profile change, and FediDB's popular accounts. A full
+ *    @user@host address is looked up on its host.
  *
  * The two networks are ranked apart and then alternated, so the larger one does
  * not push the other out. Accounts found by a word pass the same consent check
@@ -22,6 +24,7 @@ import { createHash } from "node:crypto";
 import {
   asArray,
   DID_PATTERN,
+  httpsUrl,
   networkTotals,
   record,
   shownByNetwork,
@@ -80,6 +83,12 @@ export interface AtActorSource {
   search(query: string, limit: number): Promise<AtActorLead[]>;
 }
 
+/** A fediverse server that can be asked for accounts by name; it answers with actor addresses. */
+export interface ApActorSource {
+  readonly name: string;
+  search(query: string, limit: number): Promise<string[]>;
+}
+
 /** The search words as sent and cached: one line, trimmed, at most 100 characters. Null when too short to search. */
 export function normalizePeopleQuery(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -107,26 +116,48 @@ export function parseActors(body: unknown): AtActorLead[] {
 }
 
 /**
- * A searchActors endpoint over HTTPS. It keeps under the service's own rate
+ * Mastodon's account search output to actor addresses, in the order given.
+ * Accounts whose server says they don't want to be found are dropped here, which
+ * saves reading them; the consent check still decides on the rest. Exported for tests.
+ */
+export function parseMastodonAccounts(body: unknown): string[] {
+  const actors = asArray(record(body)?.["accounts"]).flatMap((raw) => {
+    const account = record(raw);
+    const uri = httpsUrl(account?.["uri"]);
+    if (!account || !uri || account["moved"]) return [];
+    if (account["discoverable"] === false || account["indexable"] === false) return [];
+    return account["limited"] === true || account["suspended"] === true ? [] : [uri];
+  });
+  return [...new Set(actors)];
+}
+
+interface HttpSourceOptions {
+  name: string;
+  /** The full method address, e.g. https://public.api.bsky.app/xrpc/app.bsky.actor.searchActors */
+  url: string;
+  perMinute: number;
+  userAgent: string;
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+}
+
+/**
+ * A people search address over HTTPS. It keeps under the service's own rate
  * limit and, when told to slow down or when it fails, is left alone for a while
  * instead of holding up every search.
  */
-export class HttpAtActorSource implements AtActorSource {
+abstract class HttpActorSource<Lead> {
+  /** What is asked for besides the words and the limit. */
+  protected readonly extraParams: Record<string, string> = {};
+  protected abstract parse(body: unknown): Lead[];
+
   readonly name: string;
   private readonly url: URL;
   private pausedUntil = 0;
   private windowStart = 0;
   private used = 0;
 
-  constructor(private readonly options: {
-    name: string;
-    /** The full method address, e.g. https://public.api.bsky.app/xrpc/app.bsky.actor.searchActors */
-    url: string;
-    perMinute: number;
-    userAgent: string;
-    fetchImpl?: typeof fetch;
-    now?: () => number;
-  }) {
+  constructor(private readonly options: HttpSourceOptions) {
     this.name = options.name;
     this.url = new URL(options.url);
     if (this.url.protocol !== "https:" || this.url.username || this.url.password || this.url.search || this.url.hash) {
@@ -134,7 +165,7 @@ export class HttpAtActorSource implements AtActorSource {
     }
   }
 
-  async search(query: string, limit: number): Promise<AtActorLead[]> {
+  async search(query: string, limit: number): Promise<Lead[]> {
     const now = (this.options.now ?? Date.now)();
     if (now < this.pausedUntil) throw new Error("paused");
     if (now - this.windowStart >= 60_000) {
@@ -147,6 +178,7 @@ export class HttpAtActorSource implements AtActorSource {
     const url = new URL(this.url);
     url.searchParams.set("q", query);
     url.searchParams.set("limit", String(limit));
+    for (const [key, value] of Object.entries(this.extraParams)) url.searchParams.set(key, value);
     let response: Response;
     try {
       response = await (this.options.fetchImpl ?? fetch)(url, {
@@ -167,7 +199,22 @@ export class HttpAtActorSource implements AtActorSource {
       }
       throw new Error(`HTTP ${response.status}`);
     }
-    return parseActors(JSON.parse(await readCapped(response)));
+    return this.parse(JSON.parse(await readCapped(response)));
+  }
+}
+
+/** An index of ATProto accounts, over searchActors. */
+export class HttpAtActorSource extends HttpActorSource<AtActorLead> implements AtActorSource {
+  protected parse(body: unknown): AtActorLead[] {
+    return parseActors(body);
+  }
+}
+
+/** A Mastodon server's public account search, which needs no token since Mastodon 4.0. */
+export class MastodonActorSource extends HttpActorSource<string> implements ApActorSource {
+  protected override readonly extraParams = { type: "accounts" };
+  protected parse(body: unknown): string[] {
+    return parseMastodonAccounts(body);
   }
 }
 
@@ -210,6 +257,8 @@ export function alternate<T>(...lists: T[][]): T[] {
 export class PeopleSearch {
   constructor(private readonly deps: {
     sources: AtActorSource[];
+    /** Fediverse servers asked for accounts by name. */
+    apSources?: ApActorSource[];
     content: ContentSearch;
     authorIndex?: string;
     consent: Pick<AccountConsentChecker, "checkActor" | "checkDid">;
@@ -228,7 +277,7 @@ export class PeopleSearch {
     const query = normalizePeopleQuery(rawQuery);
     if (!query) return { accounts: [], partial: false };
     const size = Math.max(1, Math.min(MAX_PEOPLE_LIMIT, Math.floor(limit) || 20));
-    const key = `discovery:people:v2:${createHash("sha256").update(`${size}\n${query.toLowerCase()}`).digest("hex")}`;
+    const key = `discovery:people:v3:${createHash("sha256").update(`${size}\n${query.toLowerCase()}`).digest("hex")}`;
     const kept = await this.deps.cache.get(key).catch(() => null);
     if (kept) {
       try {
@@ -241,9 +290,10 @@ export class PeopleSearch {
     const now = this.deps.now ?? Date.now;
     const deadline = now() + (this.deps.budgetMs ?? 6000);
     const wanted = size * 2;
-    const [exact, at, authors, popular] = await Promise.all([
+    const [exact, at, servers, authors, popular] = await Promise.all([
       this.exact(query).catch(() => null),
       Promise.allSettled(this.deps.sources.map((source) => source.search(query, Math.min(wanted, 50)))),
+      Promise.allSettled((this.deps.apSources ?? []).map((source) => this.askServer(source, query, Math.min(wanted, 40)))),
       this.indexedAuthors(query, wanted).then((ids) => ({ ok: true, ids }), (error) => {
         this.warn("author index", error);
         return { ok: false, ids: [] as string[] };
@@ -261,12 +311,17 @@ export class PeopleSearch {
       rankings.push(answer.value.map((lead) => lead.did));
       for (const lead of answer.value) if (lead.labels.some((label) => HIDDEN_LABELS.has(label))) hidden.add(lead.did);
     });
-    const answered = rankings.length + (authors.ok ? 1 : 0);
+    const fediverse: string[][] = [];
+    servers.forEach((answer, index) => {
+      if (answer.status === "fulfilled") fediverse.push(answer.value);
+      else this.warn(this.deps.apSources![index]!.name, answer.reason);
+    });
+    const answered = rankings.length + fediverse.length + (authors.ok ? 1 : 0);
     if (!answered && !exact) throw new PeopleSearchUnavailableError();
 
     const candidates = alternate(
       fuseRankings(rankings).filter((did) => !hidden.has(did)),
-      [...new Set([...popular, ...authors.ids])],
+      [...new Set([...popular, ...fuseRankings([...fediverse, authors.ids])])],
     ).filter((id) => id !== exact?.id).slice(0, wanted);
 
     const found: (FoundPerson | null)[] = new Array(candidates.length).fill(null);
@@ -300,7 +355,7 @@ export class PeopleSearch {
       seen.add(identityOf(person));
       people.push(person);
     }
-    const allAnswered = answered === this.deps.sources.length + 1;
+    const allAnswered = answered === this.deps.sources.length + (this.deps.apSources?.length ?? 0) + 1;
     const result: PeopleSearchResult = {
       accounts: (await this.screened(onePerPerson(people))).slice(0, size),
       partial: !allAnswered || cutShort || unread > 0,
@@ -309,6 +364,12 @@ export class PeopleSearch {
     // Not kept when a source is missing or time ran out, so the next search can do better.
     if (allAnswered && !cutShort) await this.deps.cache.set(key, JSON.stringify(result), "EX", RESULT_TTL_SECONDS).catch(() => undefined);
     return result;
+  }
+
+  /** A server this one blocks is never asked, and has nobody to add. */
+  private async askServer(source: ApActorSource, query: string, limit: number): Promise<string[]> {
+    if (await this.deps.screen?.isDomainBlocked(source.name)) return [];
+    return source.search(query, limit);
   }
 
   private async screened(people: FoundPerson[]): Promise<FoundPerson[]> {
@@ -417,6 +478,28 @@ export function atActorSources(env: NodeJS.ProcessEnv, userAgent: string, fetchI
     url,
     // The typeahead service allows 60 a minute per address; Bluesky publishes no number for its public API.
     perMinute: new URL(url).host === "typeahead.waow.tech" ? 50 : 200,
+    userAgent,
+    ...(fetchImpl ? { fetchImpl } : {}),
+  }));
+}
+
+const SERVER_HOST = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$/u;
+
+/**
+ * The Mastodon servers whose public account search is asked.
+ * DISCOVERY_FEDIVERSE_SEARCH_SERVERS replaces the default with a comma
+ * separated list of hosts; "off" asks none.
+ */
+export function apActorSources(env: NodeJS.ProcessEnv, userAgent: string, fetchImpl?: typeof fetch): ApActorSource[] {
+  const raw = (env["DISCOVERY_FEDIVERSE_SEARCH_SERVERS"] ?? "").trim().toLowerCase();
+  if (/^(off|false|0|no|none)$/u.test(raw)) return [];
+  const hosts = raw ? raw.split(",").map((host) => host.trim()).filter(Boolean) : ["mastodon.social"];
+  for (const host of hosts) if (!SERVER_HOST.test(host)) throw new Error("DISCOVERY_FEDIVERSE_SEARCH_SERVERS must be host names, comma separated");
+  return [...new Set(hosts)].slice(0, 3).map((host) => new MastodonActorSource({
+    name: host,
+    url: `https://${host}/api/v2/search`,
+    // Mastodon allows 300 requests in five minutes per address.
+    perMinute: 50,
     userAgent,
     ...(fetchImpl ? { fetchImpl } : {}),
   }));

@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import Fastify from "fastify";
 import type { DiscoveryCache } from "./AccountConsent.js";
 import {
-  alternate, atActorSources, fuseRankings, HttpAtActorSource, normalizePeopleQuery, parseActors, PeopleSearch, PeopleSearchUnavailableError,
+  alternate, apActorSources, atActorSources, fuseRankings, HttpAtActorSource, normalizePeopleQuery, parseActors, PeopleSearch, PeopleSearchUnavailableError,
 } from "./PeopleSearch.js";
 import { registerDiscoveryRoutes } from "./routes.js";
 
@@ -29,7 +29,7 @@ const account = (id: string) => ({
   },
 });
 function build(options: {
-  sources?: any[]; authors?: string[] | Error; refuse?: string[]; screen?: (host: string) => boolean;
+  sources?: any[]; apSources?: any[]; authors?: string[] | Error; refuse?: string[]; screen?: (host: string) => boolean;
   profiles?: any; fetch?: any; appView?: any; cache?: ReturnType<typeof memoryCache>; popular?: any; now?: () => number; budgetMs?: number;
 } = {}) {
   const check = vi.fn(async (id: string) => (options.refuse?.includes(id) ? { ok: false as const, reason: "not_indexable" } : account(id)));
@@ -41,6 +41,7 @@ function build(options: {
   };
   const search = new PeopleSearch({
     sources: options.sources ?? [source("a", [])],
+    ...(options.apSources ? { apSources: options.apSources } : {}),
     content,
     consent: { checkActor: check, checkDid: check },
     profiles: { read: options.profiles ?? vi.fn(async () => []) },
@@ -142,6 +143,55 @@ describe("people search helpers", () => {
     expect(fuseRankings([["a", "b"], ["b", "c"]])).toEqual(["b", "a", "c"]);
     expect(alternate([1, 2, 3], [9])).toEqual([1, 9, 2, 3]);
     expect(alternate()).toEqual([]);
+  });
+});
+
+describe("a fediverse server's account search", () => {
+  const server = (name: string, answer: string[] | Error) => ({
+    name, search: vi.fn(async () => { if (answer instanceof Error) throw answer; return answer.map(ap); }),
+  });
+
+  it("alternates its accounts with ATProto's, after the consent check, one both sources know first", async () => {
+    const { search } = build({
+      sources: [source("a", ["one", "two"])], authors: ["bob"], refuse: [ap("private")],
+      apSources: [server("big.example", ["ada", "private", "bob"])],
+    });
+    expect(ids(await search.search("photo", 10))).toEqual([did("one"), ap("bob"), did("two"), ap("ada")]);
+  });
+
+  it("goes on without it when it is down, and does not keep that answer", async () => {
+    const cache = memoryCache();
+    const { search } = build({ apSources: [server("big.example", new Error("HTTP 503"))], authors: ["ada"], cache });
+    expect(await search.search("photo", 10)).toMatchObject({ accounts: [{ actorUri: ap("ada") }], partial: true });
+    expect(cache.store.size).toBe(0);
+  });
+
+  it("is not asked when this server blocks it", async () => {
+    const blocked = server("bad.example", ["ada"]);
+    const { search } = build({ apSources: [blocked], screen: (host) => host === "bad.example" });
+    expect((await search.search("photo", 10)).accounts).toEqual([]);
+    expect(blocked.search).not.toHaveBeenCalled();
+  });
+
+  it("is sent only the words, a limit and the kind, and accounts that opted out are dropped", async () => {
+    const account = (name: string, extra = {}) => ({ uri: ap(name), ...extra });
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ accounts: [
+      account("ada"), account("hidden", { discoverable: false }), account("unindexed", { indexable: false }),
+      account("gone", { suspended: true }), account("quiet", { limited: true }), account("moved", { moved: {} }), { uri: "http://plain.example/u" }, account("ada"),
+    ] })));
+    const [mastodon] = apActorSources({}, "ua", fetchImpl as any);
+    expect(await mastodon!.search("a&b", 7)).toEqual([ap("ada")]);
+    const [asked, init] = fetchImpl.mock.calls[0] as unknown as [URL, RequestInit];
+    expect(asked.toString()).toBe("https://mastodon.social/api/v2/search?q=a%26b&limit=7&type=accounts");
+    expect(init).toMatchObject({ redirect: "error", headers: { accept: "application/json", "user-agent": "ua" } });
+  });
+
+  it("is mastodon.social unless others are named", () => {
+    const names = (value: string) => apActorSources({ DISCOVERY_FEDIVERSE_SEARCH_SERVERS: value }, "ua").map((s) => s.name);
+    expect(names("")).toEqual(["mastodon.social"]);
+    expect(names("A.example, b.example,a.example")).toEqual(["a.example", "b.example"]);
+    expect(names("off")).toEqual([]);
+    expect(() => names("https://a.example")).toThrow("host names");
   });
 });
 
