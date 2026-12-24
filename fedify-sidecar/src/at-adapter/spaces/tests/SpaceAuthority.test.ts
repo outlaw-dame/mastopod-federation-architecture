@@ -2,6 +2,7 @@ import { P256Keypair, Secp256k1Keypair } from '@atproto/crypto';
 import { createDelegationToken, parseSpaceToken } from '@atproto/space';
 import { describe, expect, it, vi } from 'vitest';
 import { SpaceAuthority } from '../SpaceAuthority.js';
+import { ClientAttestationError } from '../ClientAttestationVerifier.js';
 import { SpaceCredentials } from '../SpaceCredentials.js';
 import { SpaceSyncers } from '../SpaceSyncers.js';
 import { SpaceRepoNotifier } from '../SpaceRepoNotifier.js';
@@ -71,7 +72,13 @@ function docFor(did: string, key: Secp256k1Keypair, services: Array<Record<strin
   };
 }
 
-async function world(opts: { policy?: Record<string, unknown>; members?: Record<string, { read: boolean; write: boolean }> } = {}) {
+async function world(
+  opts: {
+    policy?: Record<string, unknown>;
+    members?: Record<string, { read: boolean; write: boolean }>;
+    attestations?: { verify(token: string, aud: string): Promise<string> };
+  } = {},
+) {
   const memberKey = await Secp256k1Keypair.create();
   const authorityKey = await Secp256k1Keypair.create();
   const docs: Record<string, Record<string, unknown>> = {
@@ -146,6 +153,7 @@ async function world(opts: { policy?: Record<string, unknown>; members?: Record<
     resolveDidDocument: async (did) => docs[did] ?? null,
     signCredential,
     signServiceAuth: async () => ({ token: 'svc' }),
+    ...(opts.attestations ? { attestations: opts.attestations } : {}),
     fetchImpl: fetchImpl as never,
   });
   return { authority, memberKey, authorityKey, spaceCall, fetchImpl, state, signCredential, redis, docs };
@@ -277,12 +285,38 @@ describe('SpaceAuthority: authorizeSpaceSync', () => {
     });
   });
 
-  it('refuses every app for a memberspace that names allowed apps, as no client attestation is checked yet', async () => {
-    const { authority } = await world({ policy: { ...MEMBERSPACE, publicRead: true, allowedApps: ['https://app.example'] } });
+  it('admits only the allowed apps of a memberspace, each shown by its client attestation', async () => {
+    const audiences: string[] = [];
+    const attestations = {
+      async verify(token: string, aud: string) {
+        audiences.push(aud);
+        if (token === 'bad') throw new ClientAttestationError('Invalid client attestation');
+        return token;
+      },
+    };
+    const { authority } = await world({ policy: { ...MEMBERSPACE, publicRead: true, allowedApps: ['https://app.example'] }, attestations });
     const holder = await P256Keypair.create();
     await expect(authority.authorizeSpaceSync({ space: SPACE, credentialKey: holder.did() })).rejects.toMatchObject({
       error: 'AppNotAuthorized',
     });
+    await expect(
+      authority.authorizeSpaceSync({ space: SPACE, credentialKey: holder.did(), clientAttestation: 'https://other.example' }),
+    ).rejects.toMatchObject({ error: 'AppNotAuthorized' });
+    await expect(
+      authority.authorizeSpaceSync({ space: SPACE, credentialKey: holder.did(), clientAttestation: 'https://app.example' }),
+    ).resolves.toMatchObject({ status: 200 });
+    await expect(
+      authority.authorizeSpaceSync({ space: SPACE, credentialKey: holder.did(), clientAttestation: 'bad' }),
+    ).rejects.toMatchObject({ error: 'InvalidClientAttestation' });
+    expect(audiences.every((aud) => aud === `${AUTHORITY}#atproto_pds`)).toBe(true);
+  });
+
+  it('refuses an attestation it cannot check, even for a space that names no apps', async () => {
+    const { authority } = await world({ policy: { ...MEMBERSPACE, publicRead: true } });
+    const holder = await P256Keypair.create();
+    await expect(
+      authority.authorizeSpaceSync({ space: SPACE, credentialKey: holder.did(), clientAttestation: 'x' }),
+    ).rejects.toMatchObject({ error: 'InvalidClientAttestation' });
   });
 });
 

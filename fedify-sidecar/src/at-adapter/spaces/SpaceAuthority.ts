@@ -19,12 +19,13 @@
  *  - listWriters, under a credential whose audience is the authority.
  *  - Writer-set changes and deletions go to the registered syncers (SpaceSyncers).
  *
- * Client attestations are not verified yet: a memberspace that names allowedApps is read by no app until they are,
- * which keeps that restriction closed rather than open.
+ * A memberspace that names allowedApps admits an app only with its client attestation (ClientAttestationVerifier):
+ * a JWT signed with the app's own OAuth client key, which shows which app is asking.
  */
 
-import { verifySpaceToken } from '@atproto/space';
+import { spaceHostAud, verifySpaceToken } from '@atproto/space';
 import type { Redis } from 'ioredis';
+import { ClientAttestationError, type ClientAttestationVerifier } from './ClientAttestationVerifier.js';
 import { randomBytes } from 'node:crypto';
 import { fetch as undiciFetch } from 'undici';
 import { parsePublicHttpUrl, publicDispatcher } from '../../utils/safeHttp.js';
@@ -81,6 +82,8 @@ export interface SpaceAuthorityOptions {
   signCredential(req: { canonicalAccountId: string; did: string; space: string; keyId: string }): Promise<{ token: string; exp: number }>;
   /** Signs a service token (in the Pod), here for a managed space's checkAccess. */
   signServiceAuth(req: { canonicalAccountId: string; did: string; aud: string; lxm: string }): Promise<{ token: string }>;
+  /** Which app is asking, for a memberspace that names allowedApps. Omitted: such a space admits no app. */
+  attestations?: Pick<ClientAttestationVerifier, 'verify'>;
   fetchImpl?: typeof fetch;
   now?: () => number;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
@@ -447,9 +450,20 @@ export class SpaceAuthority {
       }
       repo = delegation.repo;
     }
-    // Client attestations are not verified yet: no client is known, so an allowedApps list admits no app.
-    if (body['clientAttestation'] !== undefined && typeof body['clientAttestation'] !== 'string') {
-      throw invalid('clientAttestation must be a string', 'InvalidClientAttestation');
+    // Which app is asking: checked whatever the policy, as the reference PDS does, so a bad attestation is refused.
+    let clientId: string | undefined;
+    const attestation = body['clientAttestation'];
+    if (attestation !== undefined) {
+      if (typeof attestation !== 'string') throw invalid('clientAttestation must be a string', 'InvalidClientAttestation');
+      if (!this.options.attestations) {
+        throw invalid('Client attestations are not accepted here', 'InvalidClientAttestation');
+      }
+      try {
+        clientId = await this.options.attestations.verify(attestation, spaceHostAud(authority as `did:${string}:${string}`));
+      } catch (error) {
+        if (error instanceof ClientAttestationError) throw invalid(error.message, 'InvalidClientAttestation');
+        throw error;
+      }
     }
 
     try {
@@ -457,7 +471,12 @@ export class SpaceAuthority {
       // An account the policy refuses is answered as though the space does not exist.
       if (!authorized) throw spaceNotFound();
       const policy = state.policy;
-      if (policy.$type === 'com.atproto.memberspace.policy' && Array.isArray(policy.allowedApps)) {
+      // A memberspace that names allowedApps admits only those apps, each shown by its attestation.
+      if (
+        policy.$type === 'com.atproto.memberspace.policy' &&
+        Array.isArray(policy.allowedApps) &&
+        (clientId === undefined || !policy.allowedApps.includes(clientId))
+      ) {
         throw invalid('Application not authorized for this space', 'AppNotAuthorized');
       }
     } catch (error) {
