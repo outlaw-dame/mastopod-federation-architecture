@@ -67,6 +67,14 @@ describe("TopicModel", () => {
     expect(await model.sort([{ key: "a", text: LONG }])).toEqual(["tech"]);
   });
 
+  it("starts the process once when several lists were waiting for one that fails", async () => {
+    const { model, children, logger } = setup(() => "crash");
+    const lists = ["a", "b", "c"].map((key) => model.sort([{ key, text: LONG }]));
+    expect(await Promise.all(lists)).toEqual([[null], [null], [null]]);
+    expect(children).toHaveLength(1);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+  });
+
   it("reads the words alone", () => {
     expect(wordsOf("Look @someone@example.org  at this lovely old machine #tractor https://example.org/x")).toBe("Look at this lovely old machine");
     expect(wordsOf("#one #two https://example.org/a-long-address-with-letters")).toBeNull();

@@ -30,14 +30,24 @@ export async function verify(folder) {
 
 /** `download` false: only what is in the folder, and only when its digests are right. */
 export async function load(folder, { download = false } = {}) {
-  env.cacheDir = folder;
   env.allowRemoteModels = download;
-  if (!download) await verify(folder);
-  const revision = pinned.revision;
-  const config = await AutoConfig.from_pretrained(MODEL, { revision });
+  let id = MODEL;
+  let options = { revision: pinned.revision };
+  if (download) {
+    env.cacheDir = folder;
+  } else {
+    await verify(folder);
+    // Read as plain local files. Through its cache the library looks for the tokenizer under
+    // "main", whatever the revision, and finds none when it may not go online.
+    env.localModelPath = join(folder, MODEL);
+    env.useFSCache = false;
+    id = pinned.revision;
+    options = {};
+  }
+  const config = await AutoConfig.from_pretrained(id, options);
   config.vision_config = config.audio_config = null;
-  const model = await AutoModel.from_pretrained(MODEL, { config, revision, dtype: "q4", session_options: { intraOpNumThreads: 1, interOpNumThreads: 1 } });
-  const tokenizer = await AutoTokenizer.from_pretrained(MODEL, { revision });
+  const model = await AutoModel.from_pretrained(id, { ...options, config, dtype: "q4", session_options: { intraOpNumThreads: 1, interOpNumThreads: 1 } });
+  const tokenizer = await AutoTokenizer.from_pretrained(id, options);
   if (download) await verify(folder);
   return async (text) => {
     // The model card's words for sorting into classes.
