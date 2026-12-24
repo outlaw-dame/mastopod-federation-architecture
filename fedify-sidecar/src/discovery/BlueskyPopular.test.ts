@@ -66,4 +66,21 @@ describe("well-known Bluesky accounts", () => {
     expect(await dids(build(async () => [did("suggested"), did("known")]))).toEqual([[did("known"), "popular"], [did("suggested"), "popular"]]);
     expect(await dids(build(async () => { throw new Error("down"); }))).toEqual([[did("known"), "popular"]]);
   });
+
+  it("fill the list from both networks when there is no interest to go on, though Bluesky suggests nobody", async () => {
+    const account = (id: string) => ({ ok: true as const, account: {
+      protocol: id.startsWith("did:") ? "at" as const : "ap" as const, actorUri: id.startsWith("did:") ? null : id, did: id.startsWith("did:") ? id : null,
+      handle: id, displayName: null, avatarUrl: null, summary: null, featuredTags: [],
+    } });
+    const names = Array.from({ length: 50 }, (_, index) => `p${index}`);
+    const service = new SuggestionService({
+      content: { search: vi.fn(async () => ({ body: {} })) }, cache: memoryCache(),
+      consent: { checkDid: async (id: string) => account(id), checkActor: async (id: string) => account(id) } as any,
+      popular: { leads: async () => names.map((name, rank) => ({ rank, acct: `${name}@a.example`, followersCount: 1 })), actorFor: async (lead: any) => `https://a.example/${lead.acct}` } as any,
+      blueskyPopular: { leads: async (count) => names.slice(0, count).map(did) }, network: { leads: async () => [] },
+    });
+    const networks = (list: { protocol: string }[]) => [list.filter((s) => s.protocol === "ap").length, list.filter((s) => s.protocol === "at").length];
+    expect(networks(await service.suggest([], 30, { popularOnly: true }))).toEqual([15, 15]);
+    expect(networks(await service.suggest(["cats"], 30))).toEqual([10, 10]);
+  });
 });
