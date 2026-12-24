@@ -128,6 +128,11 @@ export interface AtSpaceXrpcOptions {
   signDelegation?(req: { canonicalAccountId: string; did: string; space: string }): Promise<{ token: string }>;
   /** The spaces our accounts govern. Omitted: those methods are not served. */
   authority?: SpaceAuthority;
+  /**
+   * The content-term filter for records our accounts write: true refuses the record (CONTENT_TERMS_MODE=enforce,
+   * or an always-refused term). A space is private, but the server's rules on what it stores still hold in it.
+   */
+  screenRecord?(record: Record<string, unknown>, uri: string): boolean;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
 }
 
@@ -229,6 +234,8 @@ export class AtSpaceXrpc {
       if (space !== credential.space) throw invalid('Credential is not scoped to this space', 'InvalidCredential');
       const binding = await this.options.identityRepo.getByAtprotoDid(repo);
       if (!binding || isExternalAtprotoBinding(binding)) throw invalid(`Could not find repo for DID: ${repo}`, 'RepoNotFound');
+      // A space whose authority is one of ours and taken down is not read, even under a credential it issued earlier.
+      await this.assertAuthorityNotTakenDown(space);
       if (binding.status === 'suspended') throw invalid(`Repo has been takendown: ${repo}`, 'RepoTakendown');
       if (binding.status === 'deactivated') throw invalid(`Repo has been deactivated: ${repo}`, 'RepoDeactivated');
       // A reader under a credential must ask for the MAC that proves the answer came from this repo's host.
@@ -240,6 +247,15 @@ export class AtSpaceXrpc {
       return await this.readRepo(route, query, repo, requestHeaders);
     } catch (error) {
       return this.failure(route, error);
+    }
+  }
+
+  private async assertAuthorityNotTakenDown(space: string | undefined): Promise<void> {
+    const authority = space ? /^at:space\/([^/]+)\//.exec(space)?.[1] : undefined;
+    if (!authority) return;
+    const binding = await this.options.identityRepo.getByAtprotoDid(authority);
+    if (binding && !isExternalAtprotoBinding(binding) && binding.status === 'suspended') {
+      throw invalid(`Repo has been takendown: ${authority}`, 'RepoTakendown');
     }
   }
 
@@ -479,9 +495,14 @@ export class AtSpaceXrpc {
       if (typeof collection !== 'string' || collection === '') throw invalid('collection is required');
       assertNotPublished(collection);
       grants.assertSpace(space, { action: write['action'] as 'create' | 'update' | 'delete', collection });
-      if (write['action'] !== 'delete' && hasBlobRef(write['value'])) {
+      const value = write['value'];
+      if (write['action'] !== 'delete' && value && typeof value === 'object') {
         const rkey = typeof write['rkey'] === 'string' ? write['rkey'] : 'new';
-        withBlobs.push({ uri: `${space}/${did}/${collection}/${rkey}`, collection, record: write['value'] });
+        const uri = `${space}/${did}/${collection}/${rkey}`;
+        if (this.options.screenRecord?.(value as Record<string, unknown>, uri)) {
+          throw invalid("This record contains a word or hashtag this server doesn't allow");
+        }
+        if (hasBlobRef(value)) withBlobs.push({ uri, collection, record: value });
       }
     }
     if (writes.length === 0) return json(200, { results: [] });

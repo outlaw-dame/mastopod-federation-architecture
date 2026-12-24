@@ -149,6 +149,7 @@ npm exec -- vitest run \
   src/streams/tests/RedpandaTopicIsolation.test.ts \
   src/at-adapter/tests/AtIngressWebhookForwarder.test.ts \
   src/admin/mrf/routes.registry.test.ts \
+  src/fep3ab2/tests/Fep3ab2ActivityPodsClient.test.ts \
   src/fep3ab2/tests/Fep3ab2ClientIpBoundary.test.ts \
   src/fep3ab2/tests/Fep3ab2ReplayStore.test.ts \
   src/fep3ab2/tests/Fep3ab2FastifyRoutes.test.ts \
@@ -178,6 +179,8 @@ npm exec -- vitest run \
   src/utils/tests/searchConsent.test.ts \
   src/discovery/discovery.test.ts \
   src/discovery/FollowedTags.test.ts \
+  src/discovery/TopicModel.test.ts \
+  src/discovery/TopicClassifier.test.ts \
   src/at-adapter/tests/AtIngressFollowedTags.test.ts \
   src/federation/conversation-backfill/ConversationRecheck.test.ts \
   src/at-adapter/tests/AtThreadBackfill.test.ts \

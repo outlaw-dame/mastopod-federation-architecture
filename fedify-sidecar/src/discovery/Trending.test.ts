@@ -109,6 +109,22 @@ describe("trending", () => {
     expect((await trending.list(10, "sports")).map((t) => t.tag)).toEqual(["biggame"]);
   });
 
+  it("tells a hashtag's category from its newest posts, when most of them agree", async () => {
+    const relayTags = { top: async () => ["agreed", "split", "single"].map((tag, i) => ({ tag, people: 9000 - i, usual: 10 })) };
+    const posts = (key: string, ...texts: string[]) => ({ key, newest: { hits: { hits: texts.map((text, i) => ({ _id: `${key}${i}`, _source: { text } })) } } });
+    const search = vi.fn(async ({ body }: any) => ({ body: { aggregations: { tags: { buckets: body.aggs.tags?.aggs?.newest
+      ? [posts("agreed", "sports", "sports", "music"), posts("split", "sports", "music"), posts("single", "sports", "")] : [] } } } }));
+    const kept = new Map<string, string | null>();
+    const topics = {
+      known: async (keys: string[]) => keys.map((key) => (kept.get(key) ?? null) as any),
+      sort: async (items: { text: string }[]) => items.map(({ text }) => (text || null) as any),
+      keep: async (key: string, category: string | null) => { kept.set(key, category); },
+    };
+    const trending = new Trending({ content: { search }, cache: memoryCache(), relayTags, topics });
+    await vi.waitFor(async () => expect((await trending.list(10)).map((t) => [t.tag, t.category])).toEqual([["agreed", "sports"], ["split", null], ["single", null]]));
+    expect((await trending.list(10, "sports")).map((t) => t.tag)).toEqual(["agreed"]);
+  });
+
   it("shows ours when Bluesky doesn't answer, the other way round, and fails when neither does", async () => {
     const down = vi.fn(async () => { throw new Error("HTTP 404"); });
     const cache = memoryCache();
