@@ -35,13 +35,15 @@ import { detectLanguage, languageCodes, readersFirst } from "./Languages.js";
 import { KeptList } from "./KeptList.js";
 import type { RelayPostCounts } from "./RelayPostCounts.js";
 import type { ContentSearch } from "./SuggestionService.js";
-import type { TopicModel } from "./TopicModel.js";
+import type { Picture, TopicModel } from "./TopicModel.js";
 
 export const MAX_POPULAR = 50;
 const PER_NETWORK = 40;
 const FRESH_MS = 10 * 60 * 1000;
 /** Building the list takes seconds, so an older one is shown, for this long at most, while a new one is made. */
-const KEEP_SECONDS = 3 * 60 * 60;
+const KEEP_SECONDS = 12 * 60 * 60;
+/** With this many posts the list is worth keeping, though time ran out before every author was checked. */
+const WORTH_KEEPING = 10;
 const HOUR_MS = 60 * 60 * 1000;
 const MAX_AGE_MS = 36 * HOUR_MS;
 const HALF_LIFE_HOURS = 3;
@@ -87,6 +89,7 @@ interface Candidate extends Engagement {
   langs: string[];
   /** Its words, and the title of the page it links to. */
   text: string;
+  picture?: Picture | null;
   bridged: boolean;
 }
 
@@ -122,6 +125,15 @@ function linkTitle(post: Record<string, unknown>): unknown {
   return record(embed?.["external"] ?? record(embed?.["media"])?.["external"])?.["title"];
 }
 
+/** The first picture a post view shows, or its video's still, with what the author wrote about it. */
+function pictureIn(embed: unknown): Picture | null {
+  const whole = record(embed);
+  const media = record(whole?.["media"]) ?? whole;
+  const image = record(asArray(media?.["images"])[0]) ?? media;
+  const url = image?.["thumb"] ?? image?.["thumbnail"];
+  return typeof url === "string" && url.startsWith("https://") ? { url, description: typeof image?.["alt"] === "string" ? image["alt"] : "" } : null;
+}
+
 export class PopularPosts {
   private readonly kept: KeptList<Listed[]>;
 
@@ -149,6 +161,7 @@ export class PopularPosts {
       freshMs: FRESH_MS,
       keepSeconds: KEEP_SECONDS,
       build: () => this.build(),
+      keepPart: (posts) => posts.length >= WORTH_KEEPING,
       now: () => this.now(),
       onError: (error) => this.warn("refresh", error),
     });
@@ -238,7 +251,7 @@ export class PopularPosts {
       };
     });
     void this.bringAll(value);
-    void this.deps.topics?.sort(value.filter((post) => !post.told).map(({ uri }) => ({ key: uri, text: byUri.get(uri)!.text })));
+    void this.deps.topics?.sort(value.filter((post) => !post.told).map(({ uri }) => ({ key: uri, text: byUri.get(uri)!.text, picture: byUri.get(uri)!.picture ?? null })));
     return {
       value,
       complete: served.status === "fulfilled" && indexed.status === "fulfilled" && relayed.status === "fulfilled"
@@ -323,6 +336,7 @@ export class PopularPosts {
           langs: languageCodes(post["langs"]),
           tags: tagsOf(post),
           text: [post["text"], linkTitle(post)].filter((part) => typeof part === "string").join("\n").slice(0, 5000),
+          picture: pictureIn(view["embed"]),
           bridged: copies.has(uri) || originalUrl !== null,
         },
       }];

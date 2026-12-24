@@ -225,6 +225,40 @@ describe("a kept list", () => {
     await vi.waitFor(async () => expect(await list.get()).toBe(2));
     expect(build).toHaveBeenCalledTimes(2);
   });
+
+  it("keeps an answer with something missing for a minute, unless a whole one from the last hour is there", async () => {
+    let now = 0;
+    let answer = { value: "part 1", complete: false };
+    const build = vi.fn(async () => answer);
+    const options = { cache: memoryCache(), key: "k", freshMs: 600_000, keepSeconds: 60, build, now: () => now };
+    const list = new KeptList({ ...options, keepPart: (value) => value !== "" });
+    expect(await list.get()).toBe("part 1");
+    expect(await list.get()).toBe("part 1");
+    expect(build).toHaveBeenCalledTimes(1);
+
+    now = 60_000;
+    answer = { value: "whole", complete: true };
+    expect(await list.get()).toBe("part 1");
+    await vi.waitFor(async () => expect(await list.get()).toBe("whole"));
+
+    now += 600_000;
+    answer = { value: "part 2", complete: false };
+    expect(await list.get()).toBe("whole");
+    await vi.waitFor(() => expect(build).toHaveBeenCalledTimes(3));
+    expect(await list.get()).toBe("whole");
+
+    now += 3_600_000;
+    await list.get();
+    await vi.waitFor(async () => expect(await list.get()).toBe("part 2"));
+
+    // Too little to show is never kept, and without keepPart no part is.
+    answer = { value: "", complete: false };
+    const empty = new KeptList({ ...options, cache: memoryCache(), keepPart: (value) => value !== "" });
+    await empty.get();
+    build.mockClear();
+    await empty.get();
+    expect(build).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("popular posts", () => {
@@ -276,10 +310,32 @@ describe("popular posts", () => {
     const { popular } = setup({ topics, served: [ap("ada", 60, 2, { tags: ["caturday"] }), ap("ben", 40, 2, { text: "NBA and NFL tonight" }), ap("cat", 20, 2, { text: "We won in the last minute" })] });
     const shown = async () => (await popular.list(10)).map((p) => [p.uri, p.category]);
     expect(await shown()).toEqual([[tagged, "nature"], [worded, "sports"], [open, null]]);
-    expect(topics.sort).toHaveBeenCalledExactlyOnceWith([{ key: worded, text: "NBA and NFL tonight" }, { key: open, text: "We won in the last minute" }]);
+    expect(topics.sort).toHaveBeenCalledExactlyOnceWith([{ key: worded, text: "NBA and NFL tonight", picture: null }, { key: open, text: "We won in the last minute", picture: null }]);
     found.set(tagged, "tech").set(worded, "business").set(open, "sports");
     expect(await shown()).toEqual([[tagged, "nature"], [worded, "business"], [open, "sports"]]);
     expect((await popular.list(10, "sports")).map((p) => Object.keys(p))).toEqual([["protocol", "uri", "author", "createdAt", "category", "networks", "langs"]]);
+  });
+
+  it("tells the topic model of a post's first picture, or its video's still", async () => {
+    const url = "https://cdn.example/thumb.jpg";
+    const embeds = [
+      { images: [{ thumb: url, alt: "A heron" }, { thumb: "https://cdn.example/second.jpg" }] },
+      { thumbnail: url },
+      { media: { images: [{ thumb: url, alt: "" }] }, record: {} },
+      { external: { uri: "https://a.example", thumb: "https://cdn.example/link.jpg" } },
+    ];
+    const uris = embeds.map((_, i) => atUri(did("abcd"[i]!), 2, i + 1));
+    const topics = { known: async (keys: string[]) => keys.map(() => null), sort: vi.fn(async (_items: { key: string; picture?: unknown }[]) => []) };
+    const { popular } = setup({ topics, views: uris.map((uri, i) => view(uri, 100 - i, { embed: embeds[i] }, { text: "So good" })) });
+    await popular.list(10);
+    expect(new Map(topics.sort.mock.calls[0]![0].map(({ key, picture }) => [key, picture]))).toEqual(new Map<string, unknown>([
+      [uris[0]!, { url, description: "A heron" }], [uris[1]!, { url, description: "" }], [uris[2]!, { url, description: "" }], [uris[3]!, null],
+    ]));
+    const attached = (media_attachments: unknown[]) => parseTrendPosts([{
+      uri: "https://a.example/1", created_at: new Date(NOW).toISOString(), visibility: "public", sensitive: false, account: { uri: "https://a.example/ada" }, media_attachments,
+    }])[0]!.picture;
+    expect(attached([{ type: "audio", preview_url: url }, { type: "video", preview_url: url, description: "A race" }])).toEqual({ url, description: "A race" });
+    expect(attached([{ type: "image", preview_url: "http://cdn.example/a.jpg" }])).toBeNull();
   });
 
   it("shows a bridged post once, as the original, with what it collected on both", async () => {

@@ -65,6 +65,19 @@ export interface FakeShardFault {
   times: number;
 }
 
+const ONE_PER_SUBJECT = [
+  'app.bsky.graph.follow',
+  'app.bsky.graph.block',
+  'app.bsky.graph.listblock',
+  'app.bsky.feed.like',
+  'app.bsky.feed.repost',
+];
+
+function subjectOf(record: unknown): string {
+  const subject = (record as { subject?: string | { uri?: string } }).subject;
+  return (typeof subject === 'string' ? subject : subject?.uri) ?? '';
+}
+
 export class FakePodRepoShard {
   public readonly requests: FakeShardRequest[] = [];
   public readonly faults: FakeShardFault[] = [];
@@ -338,10 +351,10 @@ export class FakePodRepoShard {
       throw new ShardError(400, 'InvalidRequest', 'internal must be an object of at most 16384 bytes');
     }
     const hash = requestHash(body);
-    const prepared = writes.map((write, index) => prepareWrite(did, write as Record<string, unknown>, index));
-    for (const write of prepared) if (write.bytes) write.cid = (await cidForCbor(write.bytes)).toString();
+    const requested = writes.map((write, index) => prepareWrite(did, write as Record<string, unknown>, index));
+    for (const write of requested) if (write.bytes) write.cid = (await cidForCbor(write.bytes)).toString();
     const paths = new Set<string>();
-    for (const write of prepared) {
+    for (const write of requested) {
       if (paths.has(write.uri)) throw new ShardError(400, 'InvalidRequest', 'A record may be written only once per commit');
       paths.add(write.uri);
     }
@@ -358,7 +371,7 @@ export class FakePodRepoShard {
     if (swapCommit !== undefined && swapCommit !== repo.head.cid) {
       throw new ShardError(400, 'InvalidSwap', 'Commit was at a different revision');
     }
-    for (const write of prepared) {
+    for (const write of requested) {
       const existing = repo.records.get(write.uri);
       if (write.op.action === WriteOpAction.Create && existing) throw new ShardError(400, 'InvalidRequest', 'Record already exists');
       if (write.op.action !== WriteOpAction.Create && !existing) throw new ShardError(400, 'RecordNotFound', 'Record not found');
@@ -366,6 +379,22 @@ export class FakePodRepoShard {
         throw new ShardError(400, 'InvalidSwap', 'Record was at a different version');
       }
     }
+    // One follow, block, like or repost per subject: a new one replaces earlier copies in the same commit.
+    const written = new Set<string>();
+    for (const { op } of requested) {
+      if (op.action !== WriteOpAction.Delete && ONE_PER_SUBJECT.includes(op.collection)) {
+        written.add(`${op.collection} ${subjectOf(op.record)}`);
+      }
+    }
+    const replaced = [];
+    for (const [uri, { cid, collection, rkey }] of written.size ? repo.records : []) {
+      if (!ONE_PER_SUBJECT.includes(collection) || paths.has(uri)) continue;
+      const subject = subjectOf(await repo.storage.readRecord(parseCid(cid)));
+      if (written.has(`${collection} ${subject}`)) {
+        replaced.push(prepareWrite(did, { action: 'delete', collection, rkey }, replaced.length));
+      }
+    }
+    const prepared = [...requested, ...replaced];
     const loaded = await Repo.load(repo.storage, parseCid(repo.head.cid));
     const commit = await loaded.formatCommit(prepared.map((write) => write.op), repo.keypair);
     await repo.storage.applyCommit(commit);
@@ -387,7 +416,11 @@ export class FakePodRepoShard {
         results.push({ action: write.op.action, uri: write.uri, cid: write.cid });
       }
     }
-    const result = { commit: { cid: commit.cid.toString(), rev: commit.rev }, results };
+    const result = {
+      commit: { cid: commit.cid.toString(), rev: commit.rev },
+      results: results.slice(0, requested.length),
+      ...(replaced.length ? { removed: replaced.map((write) => write.uri) } : {}),
+    };
     if (key !== undefined) repo.receipts.set(key as string, { hash, result });
     this.commitCount += 1;
     return result;

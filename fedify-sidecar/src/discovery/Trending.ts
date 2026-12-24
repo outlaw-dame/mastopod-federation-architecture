@@ -46,7 +46,9 @@ export const MAX_TRENDS = 25;
 /** Trends worked out per refresh, so a category has some of its own. */
 const POOL = 100;
 const FRESH_MS = 10 * 60 * 1000;
-const KEEP_SECONDS = 60 * 60;
+/** Working them out takes seconds, so older ones are shown, for this long at most, while new ones are made. */
+const KEEP_SECONDS = 12 * 60 * 60;
+const WORTH_KEEPING = 10;
 const CANDIDATE_TAGS = 200;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const BASELINE_DAYS = 7;
@@ -166,6 +168,8 @@ export class Trending {
       freshMs: FRESH_MS,
       keepSeconds: KEEP_SECONDS,
       build: () => this.read(),
+      // Without Bluesky's own trends the list still holds what was counted here.
+      keepPart: ({ popular }) => popular.length >= WORTH_KEEPING,
       ...(deps.now ? { now: deps.now } : {}),
       onError: (error) => this.warn("refresh", error),
     });

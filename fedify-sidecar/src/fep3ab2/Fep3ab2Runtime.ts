@@ -15,7 +15,8 @@ import { logger } from "../utils/logger.js";
 
 export interface Fep3ab2RuntimeOptions {
   app: FastifyInstance;
-  streamSubscriptionService: DurableStreamSubscriptionService;
+  /** The in-process public feed streams. Without them only private topics can be subscribed to. */
+  streamSubscriptionService?: DurableStreamSubscriptionService;
   redisUrl: string;
   activityPodsBaseUrl: string;
   activityPodsToken: string;
@@ -49,6 +50,7 @@ export class Fep3ab2Runtime {
   private readonly mutationSubscriber: Fep3ab2SessionMutationSubscriber;
   private readonly privateRealtimeSubscriber: Fep3ab2PrivateRealtimeSubscriber;
   private unregisterObserver?: () => void;
+  private started = false;
 
   public constructor(private readonly options: Fep3ab2RuntimeOptions) {
     this.redis = new Redis(options.redisUrl);
@@ -106,6 +108,7 @@ export class Fep3ab2Runtime {
       sessionStore: this.sessionStore,
       eventHub: this.eventHub,
       replayStore: this.replayStore,
+      publicTopics: options.streamSubscriptionService !== undefined,
       publicBaseUrl: options.publicBaseUrl,
       cookieName: options.cookieName,
       cookiePath: options.cookiePath,
@@ -118,12 +121,13 @@ export class Fep3ab2Runtime {
   }
 
   public async start(): Promise<void> {
-    if (this.unregisterObserver) return;
+    if (this.started) return;
+    this.started = true;
     // A process restart cannot prove that all previous in-memory publications
     // reached Redis. Fence old cursors before accepting HTTP connections.
     // This is conservative reconciliation, not broker-backed recovery.
     await this.replayStore.markGap();
-    this.unregisterObserver = this.options.streamSubscriptionService.registerEnvelopeObserver((envelope) => {
+    this.unregisterObserver = this.options.streamSubscriptionService?.registerEnvelopeObserver((envelope) => {
       this.topicRouter.handleStreamEnvelope(envelope);
     });
     this.eventHub.start();
@@ -135,6 +139,7 @@ export class Fep3ab2Runtime {
   public async shutdown(): Promise<void> {
     this.unregisterObserver?.();
     this.unregisterObserver = undefined;
+    this.started = false;
     this.eventHub.shutdown();
     await Promise.allSettled([
       this.mutationSubscriber.close(),

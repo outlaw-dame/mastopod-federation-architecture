@@ -31,7 +31,7 @@ function createAuthorityClient() {
   };
 }
 
-async function buildApp() {
+async function buildApp(options: { publicTopics?: boolean } = {}) {
   const app = Fastify();
   const redis = new MemoryRedis();
   const sessionStore = new Fep3ab2SessionStore(redis as any, {
@@ -52,6 +52,7 @@ async function buildApp() {
     eventHub,
     replayStore,
     cookieSecure: false,
+    ...options,
   });
 
   await app.ready();
@@ -98,6 +99,31 @@ describe("Fep3ab2FastifyRoutes", () => {
       stream_url: expect.stringContaining("/streaming/stream"),
     });
     expect(getCookie(response)).toContain("ap_stream_ticket=");
+  });
+
+  it("refuses public topics when no public events come in, and leaves private ones to the authority", async () => {
+    const runtime = await buildApp({ publicTopics: false });
+    apps.push(runtime.app);
+    const session = await runtime.app.inject({
+      method: "POST", url: "/streaming/control", headers: { authorization: USER_AUTH_HEADER },
+    });
+    expect(session.json()).toMatchObject({ wildcard_support: false });
+    const subscribe = (topics: string[]) => runtime.app.inject({
+      method: "POST",
+      url: "/streaming/control/subscriptions",
+      headers: { authorization: USER_AUTH_HEADER, cookie: getCookie(session) },
+      payload: { topics },
+    });
+
+    const refused = await subscribe(["notifications", "feeds/public/unified", "feeds/global"]);
+    expect(refused.statusCode).toBe(422);
+    expect(refused.json()).toMatchObject({
+      error: "topic_unavailable",
+      unavailableTopics: ["feeds/public/unified", "feeds/global"],
+    });
+    expect(runtime.authorityClient.authorizeTopics).not.toHaveBeenCalled();
+    await subscribe(["notifications"]);
+    expect(runtime.authorityClient.authorizeTopics).toHaveBeenCalledTimes(1);
   });
 
   it("accepts bounded wildcard URI subscriptions and rejects denied topics", async () => {

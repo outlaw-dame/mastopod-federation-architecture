@@ -7,10 +7,10 @@ import { CATEGORIES } from "./Categories.js";
 const read = (file: string) => JSON.parse(readFileSync(new URL(`../../topic-model/${file}`, import.meta.url), "utf8"));
 
 describe("the topic model's classifier", () => {
-  it("knows exactly the categories Explore has, and its model is pinned", () => {
-    const { categories, dims } = read("classifier.json");
+  it.each(["classifier.json", "picture-classifier.json"])("knows exactly the categories Explore has (%s), and its model is pinned", (file) => {
+    const { categories, dims } = read(file);
     expect([...categories].sort()).toEqual([...CATEGORIES].sort());
-    const { category, sure } = classifier()(new Float32Array(dims).fill(1 / Math.sqrt(dims)));
+    const { category, sure } = classifier(read(file))(new Float32Array(dims).fill(1 / Math.sqrt(dims)));
     expect(CATEGORIES).toContain(category);
     expect(sure).toBeGreaterThan(1 / CATEGORIES.length);
     expect(read("model.json").revision).toMatch(/^[0-9a-f]{40}$/);
