@@ -30,6 +30,7 @@ import type { NetworkSuggestions } from "./NetworkSuggestions.js";
 import { alternate, type PeopleSearch } from "./PeopleSearch.js";
 import type { PopularAccounts } from "./PopularAccounts.js";
 import type { PopularPosts } from "./PopularPosts.js";
+import type { AuthorPosts } from "./AuthorPosts.js";
 import type { TagPosts } from "./TagPosts.js";
 import type { Trending } from "./Trending.js";
 import { onePerPerson } from "./CrossNetwork.js";
@@ -133,6 +134,8 @@ export class SuggestionService {
     popularPosts?: PopularPosts | null;
     /** Takes in recent posts with a hashtag someone opens. */
     tagPosts?: TagPosts | null;
+    /** Takes in the posts of an account whose profile someone opens. */
+    authorPosts?: AuthorPosts | null;
     /** Starter packs and collections matched to the same hashtags, when the pack index is built. */
     packs?: PackSuggestions | null;
     cache: DiscoveryCache;
@@ -167,6 +170,10 @@ export class SuggestionService {
 
   get trending(): Trending | null {
     return this.deps.trending ?? null;
+  }
+
+  get authorPosts(): AuthorPosts | null {
+    return this.deps.authorPosts ?? null;
   }
 
   get tagPosts(): TagPosts | null {

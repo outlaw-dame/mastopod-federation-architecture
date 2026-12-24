@@ -22,6 +22,7 @@ import { safeGet } from "../utils/safeHttp.js";
 import type { PackIndex } from "./PackIndex.js";
 import { PackSuggestions } from "./PackSuggestions.js";
 import { AccountConsentChecker, type ApReader, type AppViewGet, type DiscoveryCache } from "./AccountConsent.js";
+import { AuthorPosts } from "./AuthorPosts.js";
 import { AccountProfiles, type ProfileScreen } from "./AccountProfiles.js";
 import { BlueskyPopular } from "./BlueskyPopular.js";
 import { NetworkSuggestions } from "./NetworkSuggestions.js";
@@ -145,6 +146,16 @@ export function createDiscovery(options: {
       logger: options.logger,
     })
     : null;
+  const authorPosts = options.tagPostsRedis && options.bringPost
+    ? new AuthorPosts({
+      redis: options.tagPostsRedis,
+      ap: options.ap,
+      appView,
+      ...(options.profileScreen ? { screen: options.profileScreen } : {}),
+      bring: options.bringPost,
+      logger: options.logger,
+    })
+    : null;
   const minPeople = Number.parseInt(env["DISCOVERY_TRENDING_MIN_PEOPLE"] ?? "", 10);
   const topics = env["DISCOVERY_TOPIC_MODEL"] === "true" ? new TopicModel({
     cache: options.cache,
@@ -189,6 +200,7 @@ export function createDiscovery(options: {
       logger: options.logger,
     }),
     tagPosts,
+    authorPosts,
     popularPosts: new PopularPosts({
       content: options.content,
       cache: options.cache,
