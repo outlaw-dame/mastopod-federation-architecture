@@ -142,6 +142,8 @@ export class TopicModel {
     if (this.idle) clearTimeout(this.idle);
     this.idle = null;
     try {
+      // Queued before the model failed: left for after the rest, like what comes in during it.
+      if (started < this.restUntil) return;
       for (let i = 0; i < open.length; i += BATCH) {
         const batch = open.slice(i, i + BATCH);
         const message = await this.ask(batch.map(({ words }) => words));
