@@ -2,7 +2,8 @@
  * The Bluesky app's notifications from the account's own Pod, so it shows the same list as Paper and every other
  * app, with the same mutes, blocks and read marker:
  *
- *   GET  /xrpc/app.bsky.notification.listNotifications?limit=&cursor=&reasons=
+ *   GET  /xrpc/app.bsky.notification.getGroupedNotifications?feed=&limit=&cursor=   (the app's Notifications screen)
+ *   GET  /xrpc/app.bsky.notification.listNotifications?limit=&cursor=&reasons=       (its unread badge, older apps)
  *   GET  /xrpc/app.bsky.notification.getUnreadCount
  *   POST /xrpc/app.bsky.notification.updateSeen   { seenAt }
  *
@@ -14,15 +15,17 @@
  * A row whose author or record can't be found is left out of the page; the cursor still moves past it.
  *
  * Push stays Bluesky's: only Bluesky can push to its own app, so app.bsky.notification.registerPush goes on to the
- * AppView. When the Pod has no list (its notifications are off, or it isn't reachable as configured), these three
+ * AppView. When the Pod has no list (its notifications are off, or it isn't reachable as configured), these
  * go on to the AppView too, so the app keeps a list.
  */
 
 import type { AtSessionContext } from '../auth/AtSessionTypes.js';
 import type { AtChatProxy, AtChatProxyResponse } from '../xrpc/AtChatProxy.js';
 import { sessionMayUseAppView } from '../xrpc/AtChatProxy.js';
+import { groupedBody, isDrawable, KINDS_OF_FEED, parentsNamed, postsNamed } from './groupedNotifications.js';
 
 export const AT_NOTIFICATION_GET_ROUTES = [
+  '/xrpc/app.bsky.notification.getGroupedNotifications',
   '/xrpc/app.bsky.notification.listNotifications',
   '/xrpc/app.bsky.notification.getUnreadCount',
 ] as const;
@@ -52,6 +55,10 @@ const POST_REASONS = new Set(['mention', 'reply', 'quote', 'subscribed-post']);
 const AT_URI_RE = /^at:\/\/(did:[a-z]+:[a-zA-Z0-9._:%-]{1,255})\/([a-zA-Z][a-zA-Z0-9-]*(?:\.[a-zA-Z0-9-]+)+)\/([A-Za-z0-9._:~-]{1,512})$/;
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 100;
+const GROUPED_DEFAULT_LIMIT = 30;
+const GROUPED_MAX_LIMIT = 50;
+/** Pages of the Pod's list read for one answer, when little on them belongs in the tab asked for. */
+const GROUPED_MAX_PAGES = 4;
 const BATCH = 25;
 const RECORD_FETCH_CONCURRENCY = 6;
 const RECORD_CACHE_MAX = 5000;
@@ -126,6 +133,20 @@ function asList(value: unknown): string[] {
   return [];
 }
 
+/** limit and cursor as the lexicons bound them. */
+function pageOf(input: Record<string, unknown>, fallback: number, max: number): { limit: number; cursor?: string } {
+  const limit = input['limit'] === undefined ? fallback : Number(input['limit']);
+  if (!Number.isInteger(limit) || limit < 1 || limit > max) {
+    throw new AtNotificationError(400, 'InvalidRequest', `limit must be 1 to ${max}`);
+  }
+  const cursor = input['cursor'];
+  if (cursor === undefined) return { limit };
+  if (typeof cursor !== 'string' || !/^[1-9][0-9]{0,18}$/.test(cursor)) {
+    throw new AtNotificationError(400, 'InvalidRequest', 'Invalid cursor');
+  }
+  return { limit, cursor };
+}
+
 function proxied(answer: AtChatProxyResponse): AtNotificationResult {
   return { status: answer.status, headers: answer.headers, body: answer.body };
 }
@@ -151,6 +172,9 @@ export class AtNotificationXrpc {
     try {
       if (route === '/xrpc/app.bsky.notification.listNotifications') {
         return await this.list(input, session, headers, rawQuery);
+      }
+      if (route === '/xrpc/app.bsky.notification.getGroupedNotifications') {
+        return await this.grouped(input, session, headers, rawQuery);
       }
       if (route === '/xrpc/app.bsky.notification.getUnreadCount') {
         const count = await this.deps.pod.unreadCount(session.canonicalAccountId);
@@ -180,15 +204,7 @@ export class AtNotificationXrpc {
     headers: Record<string, string | string[] | undefined>,
     rawQuery: string,
   ): Promise<AtNotificationResult> {
-    const rawLimit = input['limit'];
-    const limit = rawLimit === undefined ? DEFAULT_LIMIT : Number(rawLimit);
-    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIMIT) {
-      return this.error(400, 'InvalidRequest', `limit must be 1 to ${MAX_LIMIT}`);
-    }
-    const cursor = input['cursor'];
-    if (cursor !== undefined && (typeof cursor !== 'string' || !/^[1-9][0-9]{0,18}$/.test(cursor))) {
-      return this.error(400, 'InvalidRequest', 'Invalid cursor');
-    }
+    const { limit, cursor } = pageOf(input, DEFAULT_LIMIT, MAX_LIMIT);
     const reasons = asList(input['reasons']).map((r) => r.trim()).filter(Boolean);
     const types = reasons.length > 0 ? [...new Set(reasons.map((r) => KIND_OF_REASON[r]).filter((k): k is string => !!k))] : undefined;
     if (reasons.length > 0 && types!.length === 0) {
@@ -197,7 +213,7 @@ export class AtNotificationXrpc {
 
     const page = await this.deps.pod.list(session.canonicalAccountId, {
       limit,
-      ...(typeof cursor === 'string' ? { cursor } : {}),
+      ...(cursor ? { cursor } : {}),
       ...(types ? { types } : {}),
     });
     if (page === null) return this.passOn('GET', 'app.bsky.notification.listNotifications', rawQuery, undefined, session, headers);
@@ -247,6 +263,55 @@ export class AtNotificationXrpc {
     };
   }
 
+  /** The same list in the groups the app draws, for one of its tabs. */
+  private async grouped(
+    input: Record<string, unknown>,
+    session: AtSessionContext,
+    headers: Record<string, string | string[] | undefined>,
+    rawQuery: string,
+  ): Promise<AtNotificationResult> {
+    const { limit, cursor: from } = pageOf(input, GROUPED_DEFAULT_LIMIT, GROUPED_MAX_LIMIT);
+    const feed = input['feed'] === undefined ? 'all' : input['feed'];
+    if (typeof feed !== 'string' || feed.length > 32) return this.error(400, 'InvalidRequest', 'Invalid feed');
+    const kinds = Object.hasOwn(KINDS_OF_FEED, feed) ? KINDS_OF_FEED[feed] : undefined;
+    // A tab newer than this server: an empty one.
+    if (kinds === undefined) return { status: 200, headers: JSON_HEADERS, body: { groups: [], relatedViews: [] } };
+
+    const forward = hydrationHeaders(headers);
+    let cursor = from;
+    let answer: ReturnType<typeof groupedBody> = { groups: [], relatedViews: [] };
+    let seenAt: string | null = null;
+    // A page can hold nothing to show (gone authors, people not followed): read on, within reason.
+    for (let page = 0; page < GROUPED_MAX_PAGES && answer.groups.length === 0; page++) {
+      const read = await this.deps.pod.list(session.canonicalAccountId, {
+        limit,
+        ...(cursor ? { cursor } : {}),
+        ...(kinds ? { types: [...kinds] } : {}),
+      });
+      if (read === null) {
+        return this.passOn('GET', 'app.bsky.notification.getGroupedNotifications', rawQuery, undefined, session, headers);
+      }
+      seenAt = read.seenAt;
+      cursor = read.notifications.length >= limit ? read.notifications.at(-1)!.id : undefined;
+      let rows = read.notifications.filter(
+        (row) => REASON_OF_KIND[row.kind] && AT_URI_RE.test(row.uri) && row.actorDid.startsWith('did:') && isDrawable(row),
+      );
+      const profiles = await this.profiles([...new Set(rows.map((row) => row.actorDid))], session, forward);
+      if (feed === 'people-i-follow') {
+        rows = rows.filter((row) => (profiles.get(row.actorDid)?.['viewer'] as Record<string, unknown> | undefined)?.['following']);
+      }
+      const posts = await this.postViews(postsNamed(rows), session, forward);
+      for (const [uri, view] of await this.postViews(parentsNamed(rows, posts), session, forward)) posts.set(uri, view);
+      answer = groupedBody(rows, feed, { profiles, posts });
+      if (!cursor) break;
+    }
+    return {
+      status: 200,
+      headers: JSON_HEADERS,
+      body: { ...answer, ...(cursor ? { cursor } : {}), ...(seenAt ? { seenAt } : {}) },
+    };
+  }
+
   /** Profiles by DID, from the AppView as the account (viewer state included), 25 at a time. */
   private async profiles(
     dids: string[],
@@ -265,13 +330,23 @@ export class AtNotificationXrpc {
     return out;
   }
 
-  /** Posts by URI, from the AppView as the account, 25 at a time: their CID and record. */
+  /** Posts by URI: their CID and record. */
   private async posts(
     uris: string[],
     session: AtSessionContext,
     headers: Record<string, string>,
   ): Promise<Map<string, { cid: string; value: Record<string, unknown> }>> {
-    const out = new Map<string, { cid: string; value: Record<string, unknown> }>();
+    const views = await this.postViews(uris, session, headers);
+    return new Map([...views].map(([uri, view]) => [uri, { cid: view['cid'] as string, value: view['record'] as Record<string, unknown> }]));
+  }
+
+  /** Post views by URI, from the AppView as the account, 25 at a time. */
+  private async postViews(
+    uris: string[],
+    session: AtSessionContext,
+    headers: Record<string, string>,
+  ): Promise<Map<string, Record<string, unknown>>> {
+    const out = new Map<string, Record<string, unknown>>();
     for (let i = 0; i < uris.length; i += BATCH) {
       const chunk = uris.slice(i, i + BATCH);
       const body = await this.appViewJson('app.bsky.feed.getPosts', chunk.map((uri) => `uris=${encodeURIComponent(uri)}`).join('&'), session, headers);
@@ -279,7 +354,7 @@ export class AtNotificationXrpc {
         const p = post as Record<string, unknown>;
         const record = p?.['record'];
         if (typeof p?.['uri'] === 'string' && chunk.includes(p['uri']) && typeof p['cid'] === 'string' && record && typeof record === 'object') {
-          out.set(p['uri'], { cid: p['cid'], value: record as Record<string, unknown> });
+          out.set(p['uri'], p);
         }
       }
     }
