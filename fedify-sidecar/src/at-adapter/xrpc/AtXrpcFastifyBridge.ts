@@ -164,6 +164,22 @@ export function registerAtXrpcRoutes(
 ): void {
   const { xrpcServer, sessionService, oauthTokenVerifier, capabilityGate } = opts;
 
+  // The server hands every JSON body over as text, for ActivityPub signatures. Methods here want it parsed: passed on
+  // as text, a body reaches Bluesky as a JSON string, which it refuses.
+  app.addHook('preValidation', async (req, reply) => {
+    if (typeof req.body !== 'string' || !req.url.startsWith('/xrpc/')) return;
+    if (!/^application\/json\s*(?:;|$)/iu.test(req.headers['content-type'] ?? '')) return;
+    if (!req.body.trim()) {
+      req.body = undefined;
+      return;
+    }
+    try {
+      req.body = JSON.parse(req.body);
+    } catch {
+      return reply.status(400).send({ error: 'InvalidRequest', message: 'Body must be JSON' });
+    }
+  });
+
   /**
    * Resolves the caller's session from an OAuth (DPoP) or legacy bearer token.
    * Sends the error response itself and returns null when it cannot.
