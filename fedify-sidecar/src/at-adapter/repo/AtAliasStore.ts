@@ -47,6 +47,8 @@ export interface AtAliasStore {
   getByRecord(did: string, collection: string, rkey: string): Promise<AtAliasRecord | null>;
   /** Every alias of an account. Reads all aliases of all accounts: not for a request someone waits on. */
   listByDid(did: string): Promise<AtAliasRecord[]>;
+  /** An account's aliases of block and list block records, deleted ones included. */
+  listBlocksByDid(did: string): Promise<AtAliasRecord[]>;
   listActive(): Promise<AtAliasRecord[]>;
 }
 
@@ -87,6 +89,10 @@ export class InMemoryAtAliasStore implements AtAliasStore {
     return Array.from(this.aliases.values()).filter(a => a.did === did);
   }
 
+  async listBlocksByDid(did: string): Promise<AtAliasRecord[]> {
+    return (await this.listByDid(did)).filter(isBlock);
+  }
+
   async listActive(): Promise<AtAliasRecord[]> {
     return Array.from(this.aliases.values()).filter(a => !a.deletedAt);
   }
@@ -94,6 +100,10 @@ export class InMemoryAtAliasStore implements AtAliasStore {
 
 function isLiveAt(alias: AtAliasRecord, did: string, collection: string, rkey: string): boolean {
   return alias.did === did && alias.collection === collection && alias.rkey === rkey && !alias.deletedAt;
+}
+
+function isBlock(alias: AtAliasRecord): boolean {
+  return alias.collection === 'app.bsky.graph.block' || alias.collection === 'app.bsky.graph.listblock';
 }
 
 const ALIAS_SCAN_COUNT = 100;
@@ -115,6 +125,10 @@ const ALIAS_MGET_BATCH = 100;
  * Aliases from before that key existed get theirs from indexRecords(), which
  * the server runs at startup; until it has finished, a record without a key is
  * still looked for by the scan, so no existing alias is ever invisible.
+ *
+ * Likewise at:alias:blocks:{did} is the set of an account's block and list
+ * block aliases: the Pod waits for that listing, and a scan of the whole
+ * keyspace takes longer than it waits.
  */
 export class RedisAtAliasStore implements AtAliasStore {
   private readonly redis: any;
@@ -136,6 +150,7 @@ export class RedisAtAliasStore implements AtAliasStore {
     const key = `${this.prefix}canonical:${alias.canonicalRefId}`;
     // First, so that an alias never exists without its record key: a key without its alias finds nothing.
     if (!alias.deletedAt) await this.redis.set(this.recordKey(alias.did, alias.collection, alias.rkey), alias.canonicalRefId);
+    if (isBlock(alias)) await this.redis.sadd(this.blocksKey(alias.did), alias.canonicalRefId);
     await this.redis.set(key, JSON.stringify(alias));
     if (!alias.deletedAt) await this.onLive?.(alias);
   }
@@ -150,10 +165,14 @@ export class RedisAtAliasStore implements AtAliasStore {
     return (await this.listByDid(did)).find((alias) => isLiveAt(alias, did, collection, rkey)) ?? null;
   }
 
-  /** Gives every live alias without one its record key. Returns how many were added. */
+  /**
+   * Gives every live alias without one its record key, and every block its place in its account's set. Returns how many
+   * record keys were added.
+   */
   async indexRecords(): Promise<number> {
     let added = 0;
     for await (const alias of this.scanAliases()) {
+      if (isBlock(alias)) await this.redis.sadd(this.blocksKey(alias.did), alias.canonicalRefId);
       if (alias.deletedAt) continue;
       // NX: a key written meanwhile is newer than the alias read here.
       const set = await this.redis.set(this.recordKey(alias.did, alias.collection, alias.rkey), alias.canonicalRefId, 'NX');
@@ -161,6 +180,24 @@ export class RedisAtAliasStore implements AtAliasStore {
     }
     this.recordsIndexed = true;
     return added;
+  }
+
+  async listBlocksByDid(did: string): Promise<AtAliasRecord[]> {
+    if (!this.recordsIndexed) return (await this.listByDid(did)).filter(isBlock);
+    const ids: string[] = await this.redis.smembers(this.blocksKey(did));
+    const aliases: AtAliasRecord[] = [];
+    for (let offset = 0; offset < ids.length; offset += ALIAS_MGET_BATCH) {
+      const keys = ids.slice(offset, offset + ALIAS_MGET_BATCH).map((id) => `${this.prefix}canonical:${id}`);
+      for (const raw of await this.redis.mget(...keys)) {
+        const alias = raw ? (JSON.parse(raw) as AtAliasRecord) : null;
+        if (alias && alias.did === did && isBlock(alias)) aliases.push(alias);
+      }
+    }
+    return aliases;
+  }
+
+  private blocksKey(did: string): string {
+    return `${this.prefix}blocks:${did}`;
   }
 
   private recordKey(did: string, collection: string, rkey: string): string {

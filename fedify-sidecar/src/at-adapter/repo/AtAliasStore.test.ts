@@ -149,4 +149,41 @@ describe('RedisAtAliasStore bounded enumeration', () => {
     expect((await find('r2'))?.canonicalRefId).toBe('newer');
     expect(redis.scan).not.toHaveBeenCalled();
   });
+
+  it('lists the blocks of an account from its own set, once older ones are in it', async () => {
+    const values = new Map<string, string>();
+    const sets = new Map<string, Set<string>>();
+    const redis = {
+      get: async (key: string) => values.get(key) ?? null,
+      set: async (key: string, value: string, mode?: string) => {
+        if (mode === 'NX' && values.has(key)) return null;
+        values.set(key, value);
+        return 'OK';
+      },
+      mget: async (...keys: string[]) => keys.map((key) => values.get(key) ?? null),
+      sadd: async (key: string, id: string) => void sets.set(key, (sets.get(key) ?? new Set()).add(id)),
+      smembers: async (key: string) => [...(sets.get(key) ?? [])],
+      scan: vi.fn(async () => ['0', [...values.keys()].filter((key) => key.startsWith('at:alias:canonical:'))]),
+    };
+    const store = new RedisAtAliasStore(redis);
+    const block = (id: string, did = 'did:plc:a', deletedAt?: string): AtAliasRecord => ({
+      ...alias(id, did, deletedAt), canonicalType: 'block', collection: 'app.bsky.graph.block',
+    });
+    const ids = async () => (await store.listBlocksByDid('did:plc:a')).map((found) => found.canonicalRefId).sort();
+    // Written before the set existed, one of them deleted since: Settings needs to hear of that too.
+    values.set('at:alias:canonical:canonical:old', JSON.stringify(block('old')));
+    values.set('at:alias:canonical:canonical:gone', JSON.stringify(block('gone', 'did:plc:a', '2026-12-25T00:00:00.000Z')));
+    await store.put(alias('post', 'did:plc:a'));
+    await store.put(block('other', 'did:plc:b'));
+    expect(await ids()).toEqual(['canonical:gone', 'canonical:old']);
+
+    await store.indexRecords();
+    redis.scan.mockClear();
+    await store.put({ ...block('list'), canonicalType: 'listblock', collection: 'app.bsky.graph.listblock' });
+    await store.markDeleted('canonical:old', '2026-12-25T01:00:00.000Z');
+    expect(await ids()).toEqual(['canonical:gone', 'canonical:list', 'canonical:old']);
+    expect((await store.listBlocksByDid('did:plc:a')).filter((found) => !found.deletedAt)).toHaveLength(1);
+    expect(await store.listBlocksByDid('did:plc:nobody')).toEqual([]);
+    expect(redis.scan).not.toHaveBeenCalled();
+  });
 });

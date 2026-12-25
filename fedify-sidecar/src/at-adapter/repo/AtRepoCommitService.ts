@@ -197,9 +197,11 @@ export class AtRepoCommitService implements AtRepoCommitWriter {
           rkeys,
         });
       }
-      const removed = new Set(uris);
-      for (const alias of await this.aliasStore.listByDid(did)) {
-        if (alias.deletedAt || !removed.has(`at://${did}/${alias.collection}/${alias.rkey}`)) continue;
+      for (const uri of new Set(uris)) {
+        const [repoDid, collection, rkey] = uri.slice('at://'.length).split('/');
+        if (repoDid !== did || !collection || !rkey) continue;
+        const alias = await this.aliasStore.getByRecord(did, collection, rkey);
+        if (!alias) continue;
         await this.aliasStore.markDeleted(alias.canonicalRefId, deletedAt);
         if (alias.collection !== 'app.bsky.graph.follow') continue;
         await this.observers.follows?.observeLocalFollow({
