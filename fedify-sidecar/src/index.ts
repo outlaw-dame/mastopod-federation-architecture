@@ -110,6 +110,7 @@ import { ConversationRecheck } from "./federation/conversation-backfill/Conversa
 import { ActivityPodsClient } from "./services/activitypods-client.js";
 import { registerAtXrpcRoutes, attachSubscribeReposWebSocket } from "./at-adapter/xrpc/AtXrpcFastifyBridge.js";
 import { AtChatProxy, createAppViewProxy } from "./at-adapter/xrpc/AtChatProxy.js";
+import { AtNotificationXrpc, HttpAtPodNotificationClient } from "./at-adapter/notifications/AtNotificationXrpc.js";
 import { registerAtChatInternalRoute } from "./at-adapter/xrpc/AtChatInternalRoute.js";
 import { registerAtAdminSubjectStatusRoutes } from "./at-adapter/xrpc/AtAdminSubjectStatusRoutes.js";
 import { registerOAuthRoutes } from "./at-adapter/oauth/OAuthFastifyBridge.js";
@@ -4957,8 +4958,8 @@ async function main() {
           // stay here. On by default; AT_APPVIEW_PROXY_ENABLED=false turns it off.
           ...(process.env["AT_APPVIEW_PROXY_ENABLED"] === "false"
             ? {}
-            : {
-                appViewProxy: createAppViewProxy({
+            : (() => {
+                const appViewProxy = createAppViewProxy({
                   signServiceAuth: (req) => signingClient.signAtprotoServiceAuth(req),
                   ...(process.env["AT_APPVIEW_SERVICE_DIDS"]
                     ? {
@@ -4968,8 +4969,36 @@ async function main() {
                           .filter(Boolean),
                       }
                     : {}),
-                }),
-              }),
+                });
+                // The Bluesky app's notification list from the account's own Pod, the same list as every
+                // other app. On by default; AT_POD_NOTIFICATIONS=false leaves it to the AppView.
+                let notifications: AtNotificationXrpc | undefined;
+                if (
+                  process.env["AT_POD_NOTIFICATIONS"] !== "false" &&
+                  process.env["ACTIVITYPODS_URL"] &&
+                  process.env["ACTIVITYPODS_TOKEN"]
+                ) {
+                  try {
+                    notifications = new AtNotificationXrpc({
+                      pod: new HttpAtPodNotificationClient({
+                        activityPodsBaseUrl: process.env["ACTIVITYPODS_URL"],
+                        bearerToken: process.env["ACTIVITYPODS_TOKEN"],
+                      }),
+                      appView: appViewProxy,
+                      records: atRemoteRepoReader,
+                      logger: {
+                        warn: (meta, message) => logger.warn(meta, message),
+                      },
+                    });
+                  } catch (error) {
+                    logger.warn(
+                      { error: error instanceof Error ? error.message : String(error) },
+                      "Bluesky apps get Bluesky's notification list (no usable ActivityPods internal endpoint)",
+                    );
+                  }
+                }
+                return { appViewProxy, ...(notifications ? { notifications } : {}) };
+              })()),
         });
         // Account and blob takedowns for this PDS; disabled without a token.
         registerAtAdminSubjectStatusRoutes(app, {

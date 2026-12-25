@@ -39,6 +39,11 @@ import type { OAuthAccessTokenVerifier } from '../oauth/OAuthTokenVerifier.js';
 import { OAUTH_IDENTITY_ROUTES, oauthScopesAllowRoute } from '../oauth/OAuthScopePolicy.js';
 import type { CapabilityGateResult } from '../../capabilities/gates.js';
 import {
+  AT_NOTIFICATION_GET_ROUTES,
+  AT_NOTIFICATION_POST_ROUTES,
+  type AtNotificationXrpc,
+} from '../notifications/AtNotificationXrpc.js';
+import {
   AT_PRIVATE_STATE_GET_ROUTES,
   AT_PRIVATE_STATE_POST_ROUTES,
   type AtPrivateStateXrpc,
@@ -112,6 +117,12 @@ export interface AtXrpcFastifyBridgeOptions {
    * never passed on. Omitted: not registered.
    */
   appViewProxy?: AtChatProxy;
+
+  /**
+   * The Bluesky app's notification list, unread count and updateSeen, from the account's own Pod (the same list as
+   * every other app), with profiles and records filled in. Omitted: those go on to the AppView with the rest.
+   */
+  notifications?: AtNotificationXrpc;
 
   /**
    * com.atproto.space.* for our accounts' own repos in permissioned spaces, behind the same authentication as repo
@@ -288,6 +299,36 @@ export function registerAtXrpcRoutes(
         return reply.status(result.status).headers(result.headers).send(result.body);
       },
     });
+  }
+
+  // ---- app.bsky.notification.*: the Pod's own list ---------------------------
+
+  if (opts.notifications) {
+    const notifications = opts.notifications;
+    for (const route of AT_NOTIFICATION_GET_ROUTES) {
+      app.get(route, async (req: FastifyRequest, reply: FastifyReply) => {
+        const sessionCtx = await authenticate(req, reply, 'GET');
+        if (!sessionCtx) return reply;
+        const queryIndex = req.url.indexOf('?');
+        const result = await notifications.handle(
+          route,
+          (req.query ?? {}) as Record<string, unknown>,
+          sessionCtx,
+          req.headers,
+          queryIndex === -1 ? '' : req.url.slice(queryIndex + 1),
+        );
+        return reply.status(result.status).headers(result.headers).send(result.body);
+      });
+    }
+    for (const route of AT_NOTIFICATION_POST_ROUTES) {
+      app.post(route, async (req: FastifyRequest, reply: FastifyReply) => {
+        const sessionCtx = await authenticate(req, reply, 'POST');
+        if (!sessionCtx) return reply;
+        const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? (req.body as Record<string, unknown>) : {};
+        const result = await notifications.handle(route, body, sessionCtx, req.headers);
+        return reply.status(result.status).headers(result.headers).send(result.body);
+      });
+    }
   }
 
   // ---- app.bsky.*: passed on to the AppView -------------------------------
