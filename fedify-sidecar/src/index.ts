@@ -285,7 +285,9 @@ import { RedisObservedAtIdentityStore } from "./protocol-bridge/identity/Observe
 import { AtIdentityObservationService } from "./protocol-bridge/identity/AtIdentityObservationService.js";
 import { ApToAtProjectionWorker } from "./protocol-bridge/workers/ApToAtProjectionWorker.js";
 import { AtToApProjectionWorker } from "./protocol-bridge/workers/AtToApProjectionWorker.js";
-import { OwnPostPublisher } from "./protocol-bridge/runtime/OwnPostPublisher.js";
+import { OwnActionPublisher } from "./protocol-bridge/runtime/OwnActionPublisher.js";
+import { RedisOwnActionStore } from "./protocol-bridge/runtime/OwnActionStore.js";
+import { OwnPostPublisher, type OwnPostPublisherDeps } from "./protocol-bridge/runtime/OwnPostPublisher.js";
 import { RedisPostLinkStore } from "./protocol-bridge/runtime/PostLinkStore.js";
 import { CanonicalIntentPublisher, CANONICAL_V1_TOPIC } from "./protocol-bridge/canonical/CanonicalIntentPublisher.js";
 import { CanonicalNotificationConsumer } from "./protocol-bridge/notifications/CanonicalNotificationConsumer.js";
@@ -630,6 +632,9 @@ const config = {
     protocolBridgeApToAtEnabled &&
     process.env["OWN_AT_POSTS_TO_FEDIVERSE"] !== "false" &&
     !!process.env["ACTIVITYPODS_TOKEN"]?.trim(),
+  // Their likes, reposts, follows and profile changes too.
+  // OWN_AT_ACTIONS_TO_FEDIVERSE=false turns only these off.
+  enableOwnAtActionsToFediverse: process.env["OWN_AT_ACTIONS_TO_FEDIVERSE"] !== "false",
   enableMrfAdminApi: process.env["ENABLE_MRF_ADMIN_API"] === "true",
   enableMrfPolicyRuntime: process.env["ENABLE_MRF_POLICY_RUNTIME"] === "true",
   mrfBootstrapProfile: resolveMrfBootstrapProfile(process.env["MRF_BOOTSTRAP_PROFILE"]),
@@ -4396,11 +4401,13 @@ async function main() {
           config.enableProtocolBridgeAtToAp
         ) {
           const postLinks = new RedisPostLinkStore(atRedis);
+          const ownActions = new RedisOwnActionStore(atRedis);
           const { translationContext, projectionContext } = createProtocolBridgeContexts(
             identityRepo,
             aliasStore,
             {
               postLinks,
+              ownActions,
               localPdsOrigin: config.atOauthResourceServerOrigin,
               // Card images of our own posts: our pinned copy (CardImagePins).
               // On whenever the pipeline's internal API is configured;
@@ -4570,6 +4577,28 @@ async function main() {
               )
             : undefined;
 
+          const ownPublishing: OwnPostPublisherDeps | null = config.enableOwnAtPostsToFediverse
+            ? {
+                pod: new ActivityPubBridgeIngressClient({
+                  activityPodsBaseUrl: process.env["ACTIVITYPODS_URL"] || "http://localhost:3000",
+                  bearerToken: process.env["ACTIVITYPODS_TOKEN"] || "",
+                  // The Pod stores, signs and hands the post over for delivery before it answers.
+                  timeoutMs: Math.max(config.protocolBridgeIngressTimeoutMs, 20_000),
+                }),
+                links: postLinks,
+                ledger: projectionLedger,
+                projectors: new CanonicalToActivityPubProjector({
+                  noteLinkPreviewMode: config.protocolBridgeApNoteLinkPreviewMode,
+                }),
+                translationContext,
+                projectionContext,
+                failures: atRedis,
+                logger: {
+                  info: (message, meta) => logger.info(meta || {}, message),
+                  warn: (message, meta) => logger.warn(meta || {}, message),
+                },
+              }
+            : null;
           protocolBridgeRuntime = new ProtocolBridgeRuntime({
             config: {
               brokers: (process.env["REDPANDA_BROKERS"] || "localhost:9092")
@@ -4619,27 +4648,9 @@ async function main() {
                 )
               : undefined,
             apIngressForwarder: bridgeApIngressForwarder,
-            ownPosts: config.enableOwnAtPostsToFediverse
-              ? new OwnPostPublisher({
-                  pod: new ActivityPubBridgeIngressClient({
-                    activityPodsBaseUrl: process.env["ACTIVITYPODS_URL"] || "http://localhost:3000",
-                    bearerToken: process.env["ACTIVITYPODS_TOKEN"] || "",
-                    // The Pod stores, signs and hands the post over for delivery before it answers.
-                    timeoutMs: Math.max(config.protocolBridgeIngressTimeoutMs, 20_000),
-                  }),
-                  links: postLinks,
-                  ledger: projectionLedger,
-                  projectors: new CanonicalToActivityPubProjector({
-                    noteLinkPreviewMode: config.protocolBridgeApNoteLinkPreviewMode,
-                  }),
-                  translationContext,
-                  projectionContext,
-                  failures: atRedis,
-                  logger: {
-                    info: (message, meta) => logger.info(meta || {}, message),
-                    warn: (message, meta) => logger.warn(meta || {}, message),
-                  },
-                })
+            ownPosts: ownPublishing ? new OwnPostPublisher(ownPublishing) : undefined,
+            ownActions: ownPublishing && config.enableOwnAtActionsToFediverse
+              ? new OwnActionPublisher({ ...ownPublishing, actions: ownActions })
               : undefined,
             canonicalNotificationConsumer,
             logger: {

@@ -39,7 +39,7 @@ export class ShareRemoveToAtProjector implements CanonicalProjector<AtProjection
           kind: "deleteRecord",
           collection: "app.bsky.feed.repost",
           repoDid: actor.did,
-          rkey: deriveSocialRkey(canonicalRefId),
+          rkey: await ctx.ownRecordKey?.(actor.did, "app.bsky.feed.repost", target.atUri) ?? deriveSocialRkey(canonicalRefId),
           canonicalRefIdHint: canonicalRefId,
           metadata: buildSocialMetadata(intent),
         },

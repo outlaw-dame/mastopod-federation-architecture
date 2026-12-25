@@ -10,6 +10,7 @@ import type {
 } from "../ports/ProtocolBridgePorts.js";
 import type { CanonicalActorRef } from "../canonical/CanonicalActorRef.js";
 import type { CanonicalObjectRef } from "../canonical/CanonicalObjectRef.js";
+import type { OwnActionStore } from "./OwnActionStore.js";
 import { httpId, type PostLinkStore } from "./PostLinkStore.js";
 
 export interface ProtocolBridgeContexts {
@@ -44,6 +45,8 @@ export interface ProtocolBridgeContextOptions {
   bridgedTargets?: (ref: CanonicalObjectRef) => Promise<CanonicalObjectRef>;
   /** The ActivityPub ids of posts our accounts wrote in ATProto apps (OwnPostPublisher). */
   postLinks?: PostLinkStore;
+  /** The keys of our accounts' own likes, reposts and follows (OwnActionPublisher). */
+  ownActions?: Pick<OwnActionStore, "recordKey">;
 }
 
 export function createProtocolBridgeContexts(
@@ -107,6 +110,9 @@ export function createProtocolBridgeContexts(
               options.bridgedTargets!(await translationContext.resolveObjectRef(ref)),
             resolveBridgedObjectRef: options.bridgedTargets,
           }
+        : {}),
+      ...(options.ownActions
+        ? { ownRecordKey: (did: string, collection: string, subject: string) => options.ownActions!.recordKey(did, collection, subject) }
         : {}),
       buildIntentId: buildCanonicalIntentId,
     },
