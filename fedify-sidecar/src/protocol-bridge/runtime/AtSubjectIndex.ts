@@ -55,13 +55,39 @@ export class InMemoryAtSubjectIndex implements AtSubjectIndex {
   }
 }
 
+/** The DID a remembered subject belongs to: the followed account, or the repo of the liked or reposted record. */
+export function subjectOwnerDid(subject: AtSubject): string | null {
+  if (subject.subjectDid) return subject.subjectDid;
+  const match = subject.subjectUri ? /^at:\/\/(did:[^/]+)\//.exec(subject.subjectUri) : null;
+  return match ? match[1]! : null;
+}
+
+export interface RedisAtSubjectIndexOptions {
+  prefix?: string;
+  /**
+   * Only an undo that touches one of our accounts has anywhere to go on ActivityPub. Followed repos send all of
+   * their likes, reposts and follows, so without this every one of them would be kept for a year (follows for good).
+   */
+  isLocalDid?: (did: string) => Promise<boolean>;
+}
+
 export class RedisAtSubjectIndex implements AtSubjectIndex {
+  private readonly prefix: string;
+  private readonly isLocalDid?: (did: string) => Promise<boolean>;
+
   public constructor(
     private readonly redis: Pick<Redis, "set" | "get" | "del">,
-    private readonly prefix = "protocol-bridge:at-subject:",
-  ) {}
+    options: RedisAtSubjectIndexOptions = {},
+  ) {
+    this.prefix = options.prefix ?? "protocol-bridge:at-subject:";
+    this.isLocalDid = options.isLocalDid;
+  }
 
   public async remember(uri: string, collection: string, subject: AtSubject): Promise<void> {
+    if (this.isLocalDid) {
+      const owner = subjectOwnerDid(subject);
+      if (!owner || !(await this.isLocalDid(owner))) return;
+    }
     const value = JSON.stringify(subject);
     if (collection === FOLLOW_COLLECTION) {
       await this.redis.set(this.prefix + uri, value);

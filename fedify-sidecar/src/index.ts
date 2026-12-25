@@ -4620,7 +4620,14 @@ async function main() {
                 )
               : undefined,
             apIngressForwarder: bridgeApIngressForwarder,
-            atSubjectIndex: new RedisAtSubjectIndex(atRedis),
+            atSubjectIndex: new RedisAtSubjectIndex(atRedis, {
+              ...(identityRepo ? {
+                isLocalDid: (() => {
+                  const directory = new IdentityBindingLocalAtDidDirectory(identityRepo);
+                  return async (did: string) => (await directory.localDidStatus(did)) !== null;
+                })(),
+              } : {}),
+            }),
             ownPosts: config.enableOwnAtPostsToFediverse
               ? new OwnPostPublisher({
                   pod: new ActivityPubBridgeIngressClient({
