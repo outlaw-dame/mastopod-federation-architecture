@@ -43,6 +43,9 @@ export interface AtAliasStore {
   put(alias: AtAliasRecord): Promise<void>;
   markDeleted(canonicalRefId: string, deletedAt: string): Promise<void>;
   updateCidAndRev(canonicalRefId: string, cid: string, rev: string, commitCid?: string): Promise<void>;
+  /** The live alias of the record at did/collection/rkey. */
+  getByRecord(did: string, collection: string, rkey: string): Promise<AtAliasRecord | null>;
+  /** Every alias of an account. Reads all aliases of all accounts: not for a request someone waits on. */
   listByDid(did: string): Promise<AtAliasRecord[]>;
   listActive(): Promise<AtAliasRecord[]>;
 }
@@ -76,6 +79,10 @@ export class InMemoryAtAliasStore implements AtAliasStore {
     }
   }
 
+  async getByRecord(did: string, collection: string, rkey: string): Promise<AtAliasRecord | null> {
+    return Array.from(this.aliases.values()).find((alias) => isLiveAt(alias, did, collection, rkey)) ?? null;
+  }
+
   async listByDid(did: string): Promise<AtAliasRecord[]> {
     return Array.from(this.aliases.values()).filter(a => a.did === did);
   }
@@ -83,6 +90,10 @@ export class InMemoryAtAliasStore implements AtAliasStore {
   async listActive(): Promise<AtAliasRecord[]> {
     return Array.from(this.aliases.values()).filter(a => !a.deletedAt);
   }
+}
+
+function isLiveAt(alias: AtAliasRecord, did: string, collection: string, rkey: string): boolean {
+  return alias.did === did && alias.collection === collection && alias.rkey === rkey && !alias.deletedAt;
 }
 
 const ALIAS_SCAN_COUNT = 100;
@@ -99,16 +110,19 @@ const ALIAS_MGET_BATCH = 100;
  * Redis with latency-sensitive sidecar state, so a large alias population must
  * not stall unrelated queue/session/cache traffic.
  *
- * The scan remains compatible with all legacy canonical alias keys. Secondary
- * DID/active indexes can be introduced later only with an explicit migration
- * contract; this change improves safety without making existing aliases
- * invisible.
+ * A second key per alias, at:alias:record:{did}/{collection}/{rkey}, names the
+ * record's canonicalRefId, so an edit or delete finds its alias in two reads.
+ * Aliases from before that key existed get theirs from indexRecords(), which
+ * the server runs at startup; until it has finished, a record without a key is
+ * still looked for by the scan, so no existing alias is ever invisible.
  */
 export class RedisAtAliasStore implements AtAliasStore {
   private readonly redis: any;
   private readonly prefix = 'at:alias:';
+  private recordsIndexed = false;
 
-  constructor(redis: any) {
+  /** `onLive` hears of every live alias once it is stored, a repeat included. */
+  constructor(redis: any, private readonly onLive?: (alias: AtAliasRecord) => Promise<void>) {
     this.redis = redis;
   }
 
@@ -120,7 +134,37 @@ export class RedisAtAliasStore implements AtAliasStore {
 
   async put(alias: AtAliasRecord): Promise<void> {
     const key = `${this.prefix}canonical:${alias.canonicalRefId}`;
+    // First, so that an alias never exists without its record key: a key without its alias finds nothing.
+    if (!alias.deletedAt) await this.redis.set(this.recordKey(alias.did, alias.collection, alias.rkey), alias.canonicalRefId);
     await this.redis.set(key, JSON.stringify(alias));
+    if (!alias.deletedAt) await this.onLive?.(alias);
+  }
+
+  async getByRecord(did: string, collection: string, rkey: string): Promise<AtAliasRecord | null> {
+    const canonicalRefId = await this.redis.get(this.recordKey(did, collection, rkey));
+    if (canonicalRefId) {
+      const alias = await this.getByCanonicalRefId(canonicalRefId);
+      return alias && isLiveAt(alias, did, collection, rkey) ? alias : null;
+    }
+    if (this.recordsIndexed) return null;
+    return (await this.listByDid(did)).find((alias) => isLiveAt(alias, did, collection, rkey)) ?? null;
+  }
+
+  /** Gives every live alias without one its record key. Returns how many were added. */
+  async indexRecords(): Promise<number> {
+    let added = 0;
+    for await (const alias of this.scanAliases()) {
+      if (alias.deletedAt) continue;
+      // NX: a key written meanwhile is newer than the alias read here.
+      const set = await this.redis.set(this.recordKey(alias.did, alias.collection, alias.rkey), alias.canonicalRefId, 'NX');
+      if (set) added += 1;
+    }
+    this.recordsIndexed = true;
+    return added;
+  }
+
+  private recordKey(did: string, collection: string, rkey: string): string {
+    return `${this.prefix}record:${did}/${collection}/${rkey}`;
   }
 
   async markDeleted(canonicalRefId: string, deletedAt: string): Promise<void> {

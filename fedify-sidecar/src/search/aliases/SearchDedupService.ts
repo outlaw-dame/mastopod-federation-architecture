@@ -25,7 +25,10 @@ export class DefaultSearchDedupService implements SearchDedupService {
     if (input.canonicalContentId) {
       const cached = await this.aliasCache.getByCanonicalId(input.canonicalContentId);
       if (cached) return cached;
-      return input.canonicalContentId;
+      // A post written in an ATProto app is filed under its ATProto side's id; a later edit made on the Pod names
+      // its ActivityPub id only.
+      const linked = input.ap?.objectUri ? await this.aliasCache.getByApUri(input.ap.objectUri) : null;
+      return linked ?? input.canonicalContentId;
     }
 
     // Rule 2: Remote content checks cache first

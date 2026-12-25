@@ -17,21 +17,66 @@
  *
  * Bluesky keeps chat messages on its own service; nothing is written to the
  * Pod or the repository here.
+ *
+ * The same pipethrough serves app.bsky.* reads (timeline, threads, profiles,
+ * search, notifications) from Bluesky's AppView, "did:web:api.bsky.app#bsky_appview",
+ * as a PDS does for the Bluesky app: createAppViewProxy. The account's private
+ * app.bsky state (preferences, mutes, bookmarks) keeps its own routes here and
+ * never goes out.
  */
 
 import type { AtSessionContext } from '../auth/AtSessionTypes.js';
 
 export const DEFAULT_CHAT_SERVICE_DID = 'did:web:api.bsky.chat';
 export const DEFAULT_CHAT_SERVICE_ID = 'bsky_chat';
+export const DEFAULT_APPVIEW_SERVICE_DID = 'did:web:api.bsky.app';
+export const DEFAULT_APPVIEW_SERVICE_ID = 'bsky_appview';
 
-const LXM_RE = /^chat\.bsky\.[a-z][a-zA-Z0-9]{0,62}\.[a-z][a-zA-Z0-9]{0,62}$/;
+const CHAT_LXM_RE = /^chat\.bsky\.[a-z][a-zA-Z0-9]{0,62}\.[a-z][a-zA-Z0-9]{0,62}$/;
+const APPVIEW_LXM_RE = /^app\.bsky\.[a-z][a-zA-Z0-9]{0,62}\.[a-z][a-zA-Z0-9]{0,62}$/;
 const SERVICE_ID_RE = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
 const DID_WEB_RE = /^did:web:([a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?)$/;
 
 /** Request headers passed on, as the reference PDS passes them. */
-const FORWARDED_REQUEST_HEADERS = ['accept-language', 'atproto-accept-labelers'] as const;
+const FORWARDED_REQUEST_HEADERS = ['accept-language', 'atproto-accept-labelers', 'x-bsky-topics'] as const;
 /** Response headers passed back. */
-const FORWARDED_RESPONSE_HEADERS = ['content-type', 'atproto-content-labelers', 'content-language'] as const;
+const FORWARDED_RESPONSE_HEADERS = [
+  'content-type',
+  'atproto-content-labelers',
+  'content-language',
+  'atproto-repo-rev',
+] as const;
+
+/** What one pipethrough serves: its methods, its default service, and who may use it. */
+export interface AtServiceProxyKind {
+  /** The methods passed on, e.g. chat.bsky.<group>.<method>. */
+  lxm: RegExp;
+  defaultServiceDid: string;
+  defaultServiceId: string;
+  mayUse: (session: AtSessionContext) => boolean;
+  /** Words for this service in error messages, e.g. "chat service". */
+  label: string;
+  /** Answer when mayUse refuses. */
+  refusal: string;
+}
+
+export const CHAT_PROXY_KIND: AtServiceProxyKind = {
+  lxm: CHAT_LXM_RE,
+  defaultServiceDid: DEFAULT_CHAT_SERVICE_DID,
+  defaultServiceId: DEFAULT_CHAT_SERVICE_ID,
+  mayUse: (session) => sessionMayUseChat(session),
+  label: 'chat service',
+  refusal: 'Chat needs full access: sign in with your password or grant chat access',
+};
+
+export const APPVIEW_PROXY_KIND: AtServiceProxyKind = {
+  lxm: APPVIEW_LXM_RE,
+  defaultServiceDid: DEFAULT_APPVIEW_SERVICE_DID,
+  defaultServiceId: DEFAULT_APPVIEW_SERVICE_ID,
+  mayUse: (session) => sessionMayUseAppView(session),
+  label: 'Bluesky app service',
+  refusal: 'Reading through Bluesky needs the atproto and transition:generic access',
+};
 
 export interface ServiceAuthSigner {
   (req: { canonicalAccountId: string; did: string; aud: string; lxm: string }): Promise<{ token: string }>;
@@ -39,7 +84,9 @@ export interface ServiceAuthSigner {
 
 export interface AtChatProxyOptions {
   signServiceAuth: ServiceAuthSigner;
-  /** Service DIDs chat calls may go to. Default: Bluesky's chat service. */
+  /** What this pipethrough serves. Default: chat.bsky.* to Bluesky's chat service. */
+  kind?: AtServiceProxyKind;
+  /** Service DIDs calls may go to. Default: the kind's default service. */
   serviceDids?: readonly string[];
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
@@ -94,9 +141,23 @@ export function sessionMayUseChat(session: AtSessionContext): boolean {
   return !(typeof session.credential === 'string' && session.credential.startsWith('app:'));
 }
 
-export function parseProxyHeader(value: string | undefined): { did: string; serviceId: string } | null {
+/**
+ * Whether this session may read through the AppView. Any password or app-password session may, as on Bluesky; an
+ * OAuth token needs atproto with transition:generic, the scope the Bluesky app asks for.
+ */
+export function sessionMayUseAppView(session: AtSessionContext): boolean {
+  if (session.oauthScopes) {
+    return session.oauthScopes.includes('atproto') && session.oauthScopes.includes('transition:generic');
+  }
+  return session.scope === 'full' || session.scope === 'app_password_restricted';
+}
+
+export function parseProxyHeader(
+  value: string | undefined,
+  defaults: { did: string; serviceId: string } = { did: DEFAULT_CHAT_SERVICE_DID, serviceId: DEFAULT_CHAT_SERVICE_ID },
+): { did: string; serviceId: string } | null {
   if (value === undefined || value === '') {
-    return { did: DEFAULT_CHAT_SERVICE_DID, serviceId: DEFAULT_CHAT_SERVICE_ID };
+    return { did: defaults.did, serviceId: defaults.serviceId };
   }
   if (value.includes(' ')) return null;
   const hash = value.indexOf('#');
@@ -152,6 +213,7 @@ async function readBounded(res: Response, limit: number): Promise<Buffer | null>
 
 export class AtChatProxy {
   private readonly signServiceAuth: ServiceAuthSigner;
+  private readonly kind: AtServiceProxyKind;
   private readonly serviceDids: ReadonlySet<string>;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
@@ -163,7 +225,8 @@ export class AtChatProxy {
 
   constructor(opts: AtChatProxyOptions) {
     this.signServiceAuth = opts.signServiceAuth;
-    this.serviceDids = new Set(opts.serviceDids?.length ? opts.serviceDids : [DEFAULT_CHAT_SERVICE_DID]);
+    this.kind = opts.kind ?? CHAT_PROXY_KIND;
+    this.serviceDids = new Set(opts.serviceDids?.length ? opts.serviceDids : [this.kind.defaultServiceDid]);
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.timeoutMs = opts.timeoutMs ?? 10_000;
     this.maxResponseBytes = opts.maxResponseBytes ?? 4 * 1024 * 1024;
@@ -172,20 +235,24 @@ export class AtChatProxy {
   }
 
   async handle(req: AtChatProxyRequest): Promise<AtChatProxyResponse> {
-    if (!LXM_RE.test(req.nsid)) {
-      return xrpcError(400, 'InvalidRequest', 'Not a chat.bsky method');
+    const { kind } = this;
+    if (!kind.lxm.test(req.nsid)) {
+      return xrpcError(400, 'InvalidRequest', `Not a method of the ${kind.label}`);
     }
-    if (!sessionMayUseChat(req.session)) {
-      return xrpcError(403, 'InvalidToken', 'Chat needs full access: sign in with your password or grant chat access');
+    if (!kind.mayUse(req.session)) {
+      return xrpcError(403, 'InvalidToken', kind.refusal);
     }
-    const target = parseProxyHeader(headerValue(req.headers['atproto-proxy']));
+    const target = parseProxyHeader(headerValue(req.headers['atproto-proxy']), {
+      did: kind.defaultServiceDid,
+      serviceId: kind.defaultServiceId,
+    });
     if (!target) return xrpcError(400, 'InvalidRequest', 'Invalid atproto-proxy header');
     if (!this.serviceDids.has(target.did)) {
-      return xrpcError(400, 'InvalidRequest', 'This server passes chat calls only to its allowed chat services');
+      return xrpcError(400, 'InvalidRequest', `This server passes these calls only to its allowed ${kind.label}`);
     }
 
     const origin = await this.resolveEndpoint(target.did, target.serviceId);
-    if (!origin) return xrpcError(502, 'UpstreamFailure', 'Could not resolve the chat service');
+    if (!origin) return xrpcError(502, 'UpstreamFailure', `Could not resolve the ${kind.label}`);
 
     let token: string;
     try {
@@ -196,7 +263,7 @@ export class AtChatProxy {
         lxm: req.nsid,
       }));
     } catch {
-      return xrpcError(500, 'InternalServerError', 'Could not sign the chat service token');
+      return xrpcError(500, 'InternalServerError', `Could not sign the ${this.kind.label} token`);
     }
 
     const headers: Record<string, string> = { authorization: `Bearer ${token}`, accept: 'application/json' };
@@ -221,13 +288,13 @@ export class AtChatProxy {
         signal: AbortSignal.timeout(this.timeoutMs),
       });
     } catch {
-      return xrpcError(502, 'UpstreamFailure', 'The chat service did not answer');
+      return xrpcError(502, 'UpstreamFailure', `The ${this.kind.label} did not answer`);
     }
     if (res.status >= 300 && res.status < 400) {
-      return xrpcError(502, 'UpstreamFailure', 'The chat service answered with a redirect');
+      return xrpcError(502, 'UpstreamFailure', `The ${this.kind.label} answered with a redirect`);
     }
     const payload = await readBounded(res, this.maxResponseBytes).catch(() => null);
-    if (payload === null) return xrpcError(502, 'UpstreamFailure', 'The chat service answer was too large or cut off');
+    if (payload === null) return xrpcError(502, 'UpstreamFailure', `The ${this.kind.label} answer was too large or cut off`);
 
     const outHeaders: Record<string, string> = {};
     for (const name of FORWARDED_RESPONSE_HEADERS) {
@@ -252,7 +319,7 @@ export class AtChatProxy {
 
   private async fetchDidWebEndpoint(did: string, serviceId: string): Promise<string | null> {
     const match = DID_WEB_RE.exec(did);
-    if (!match) return null; // only did:web chat services are resolved here
+    if (!match) return null; // only did:web services are resolved here
     try {
       const res = await this.fetchImpl(`https://${match[1]}/.well-known/did.json`, {
         headers: { accept: 'application/json' },
@@ -267,4 +334,9 @@ export class AtChatProxy {
       return null;
     }
   }
+}
+
+/** app.bsky.* reads passed on to Bluesky's AppView (or the allowed AppViews), as a PDS does for the Bluesky app. */
+export function createAppViewProxy(opts: Omit<AtChatProxyOptions, 'kind'>): AtChatProxy {
+  return new AtChatProxy({ ...opts, kind: APPVIEW_PROXY_KIND });
 }

@@ -143,6 +143,11 @@ export interface CanonicalNotificationPayload {
   kind: CanonicalV1Event["kind"];
   /** Protocol the action originated from. */
   sourceProtocol: CanonicalV1Event["sourceProtocol"];
+  /**
+   * The event's own id where it came from. For ATProto, the at:// URI of the like, repost, follow or post, which
+   * ActivityPods keeps so Bluesky apps can be given the notification.
+   */
+  sourceEventId?: string;
   /** The actor who performed the action. */
   actor: CanonicalV1Event["actor"];
   /**
@@ -446,6 +451,9 @@ export class CanonicalNotificationConsumer {
       actor: event.actor,
       createdAt: event.createdAt,
     };
+    if (typeof event.sourceEventId === "string" && event.sourceEventId.length <= 2048) {
+      payload.sourceEventId = event.sourceEventId;
+    }
 
     if (event.object) payload.object = event.object;
     if (event.subject) payload.subject = event.subject;

@@ -166,8 +166,11 @@ export class ApSearchProjector {
 
     // Determine stable ID
     const isLocal = event.origin === 'local';
+    // A post written in an ATProto app is one document with its ATProto side, which is filed under the alias's id.
+    const atRefId = isLocal ? event.meta?.protocolBridge?.object?.canonicalRefId : undefined;
+    const canonicalContentId = typeof atRefId === 'string' && atRefId ? atRefId : objectUri;
     const stableDocId = isLocal && identity.canonicalId
-      ? SearchDocIdStrategy.forLocal(objectUri) // In a real system, we'd map AP URI to Canonical ID here
+      ? SearchDocIdStrategy.forLocal(canonicalContentId)
       : SearchDocIdStrategy.forRemoteAp(objectUri);
 
     // Strip HTML from content
@@ -196,7 +199,7 @@ export class ApSearchProjector {
     const upsert: SearchPublicUpsertV1 = {
       upsertKind: 'full',
       stableDocId,
-      canonicalContentId: isLocal ? objectUri : undefined, // Simplified for Phase 5.25
+      canonicalContentId: isLocal ? canonicalContentId : undefined,
       protocolSource: 'ap',
       sourceKind: isLocal ? 'local' : 'remote',
       ap: {

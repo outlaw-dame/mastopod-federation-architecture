@@ -209,10 +209,7 @@ export class DefaultAtWritePolicyGate implements AtWritePolicyGate {
       // Resolve DID from repo (may be handle)
       const repoDid = binding.atprotoDid;
 
-      const aliases = await this.aliasStore.listByDid(repoDid);
-      const alias = aliases.find(
-        (a) => a.collection === collection && a.rkey === rkey && !a.deletedAt
-      );
+      const alias = await this.aliasStore.getByRecord(repoDid, collection, rkey);
 
       if (!alias) {
         if (await this.ownLikeOrRepostExists(mutation.mutationType, repoDid, collection, rkey)) {

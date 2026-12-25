@@ -64,6 +64,7 @@ import {
 import { ServerCreateSessionRoute } from './routes/ServerCreateSessionRoute.js';
 import { ServerRefreshSessionRoute } from './routes/ServerRefreshSessionRoute.js';
 import { RepoCreateRecordRoute } from './routes/RepoCreateRecordRoute.js';
+import { RepoApplyWritesRoute } from './routes/RepoApplyWritesRoute.js';
 import { RepoPutRecordRoute } from './routes/RepoPutRecordRoute.js';
 import { RepoDeleteRecordRoute } from './routes/RepoDeleteRecordRoute.js';
 import { RepoDescribeRepoRoute, type DidDocumentLookup } from './routes/RepoDescribeRepoRoute.js';
@@ -163,6 +164,7 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
   private readonly createSessionRoute: ServerCreateSessionRoute | null;
   private readonly refreshSessionRoute: ServerRefreshSessionRoute | null;
   private readonly createRecordRoute: RepoCreateRecordRoute | null;
+  private readonly applyWritesRoute: RepoApplyWritesRoute | null;
   private readonly putRecordRoute: RepoPutRecordRoute | null;
   private readonly deleteRecordRoute: RepoDeleteRecordRoute | null;
   private readonly describeRepoRoute: RepoDescribeRepoRoute | null;
@@ -261,6 +263,13 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
 
     this.createRecordRoute = deps.writeGateway
       ? new RepoCreateRecordRoute(
+          deps.writeGateway,
+          deps.identityRepo
+        )
+      : null;
+
+    this.applyWritesRoute = deps.writeGateway
+      ? new RepoApplyWritesRoute(
           deps.writeGateway,
           deps.identityRepo
         )
@@ -435,6 +444,12 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
           return { status: 501, headers: { ...SECURITY_HEADERS }, body: { error: 'MethodNotImplemented', message: 'Write endpoints not configured' } };
         }
         result = await this.createRecordRoute.handle(body, auth);
+
+      } else if (method === 'POST' && path === '/xrpc/com.atproto.repo.applyWrites') {
+        if (!this.applyWritesRoute) {
+          return { status: 501, headers: { ...SECURITY_HEADERS }, body: { error: 'MethodNotImplemented', message: 'Write endpoints not configured' } };
+        }
+        result = await this.applyWritesRoute.handle(body, auth);
 
       } else if (method === 'POST' && path === '/xrpc/com.atproto.repo.putRecord') {
         if (!this.putRecordRoute) {

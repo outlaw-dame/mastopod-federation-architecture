@@ -793,7 +793,7 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
   // --------------------------------------------------------------------------
 
   /**
-   * Resolve alias from AT URI by parsing and scanning the alias store.
+   * Resolve the live alias of an AT URI.
    * e.g. at://did:plc:xxx/app.bsky.feed.post/3jyxxxxxx
    */
   private async _resolveAliasByUri(atUri: string) {
@@ -803,8 +803,7 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
     const did = match[1]!;
     const collection = match[2]!;
     const rkey = match[3]!;
-    const aliases = await this.aliasStore.listByDid(did);
-    return aliases.find((a) => a.collection === collection && a.rkey === rkey && !a.deletedAt) ?? null;
+    return this.aliasStore.getByRecord(did, collection, rkey);
   }
 
   /**
@@ -838,8 +837,7 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
     }
     if (!repoDid) return null;
 
-    const aliases = await this.aliasStore.listByDid(repoDid);
-    return aliases.find((a) => a.collection === collection && a.rkey === rkey && !a.deletedAt) ?? null;
+    return this.aliasStore.getByRecord(repoDid, collection, rkey);
   }
 
   private async _resolveDeleteCanonicalRefId(
@@ -889,13 +887,7 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
       throw new Error('post_update: unable to resolve the local ATProto DID for the target account');
     }
 
-    const aliases = await this.aliasStore.listByDid(repoDid);
-    const alias = aliases.find(
-      (candidate) =>
-        candidate.collection === collection &&
-        candidate.rkey === rkey &&
-        !candidate.deletedAt,
-    );
+    const alias = await this.aliasStore.getByRecord(repoDid, collection, rkey);
 
     if (!alias) {
       throw new Error(`post_update: no active alias exists for at://${repoDid}/${collection}/${rkey}`);
