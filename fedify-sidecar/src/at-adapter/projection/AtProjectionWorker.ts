@@ -440,7 +440,7 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
       rkey,
       atUri: `at://${binding.atprotoDid}/${collection}/${rkey}`,
       canonicalUrl: event.canonicalPost.canonicalUrl ?? this.defaultCanonicalUrl(collection, binding.atprotoDid!, rkey),
-      activityPubObjectId: null,
+      activityPubObjectId: activityPubOriginObjectId(event),
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     });
@@ -453,7 +453,7 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
         rkey: teaserAlias.rkey,
         atUri: teaserAlias.atUri,
         canonicalUrl: teaserAlias.canonicalUrl,
-        activityPubObjectId: null,
+        activityPubObjectId: activityPubOriginObjectId(event),
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       });
@@ -1331,4 +1331,21 @@ function buildArticleTeaserAlias(
     atUri: `at://${did}/app.bsky.feed.post/${teaserRkey}`,
     canonicalUrl: `https://bsky.app/profile/${did}/post/${teaserRkey}`,
   };
+}
+
+/**
+ * The ActivityPub id of a post that was written on ActivityPub and copied to
+ * ATProto. An ATProto reply, like or repost of the copy is pointed back at this
+ * id, so ActivityPub servers see it on the original post rather than on a
+ * bsky.app page. Posts written on ATProto have none.
+ */
+function activityPubOriginObjectId(event: CorePostCreatedV1): string | null {
+  if (event.bridge?.provenance.originProtocol !== 'activitypub') return null;
+  const id = event.canonicalPost.id;
+  try {
+    const parsed = new URL(id);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? id : null;
+  } catch {
+    return null;
+  }
 }

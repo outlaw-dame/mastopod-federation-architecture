@@ -227,6 +227,7 @@ import { CanonicalToAtprotoProjector } from "./protocol-bridge/projectors/Canoni
 import { AtprotoWriteGatewayPort } from "./protocol-bridge/adapters/AtprotoWriteGatewayPort.js";
 import { EventPublisherActivityPubPort } from "./protocol-bridge/adapters/EventPublisherActivityPubPort.js";
 import { ActivityPubBridgeIngressClient } from "./protocol-bridge/runtime/ActivityPubBridgeIngressClient.js";
+import { RedisAtSubjectIndex } from "./protocol-bridge/runtime/AtSubjectIndex.js";
 import { ActivityPubBridgeOutboundResolverClient } from "./protocol-bridge/runtime/ActivityPubBridgeOutboundResolverClient.js";
 import { ActivityPubBridgeActivityResolverClient } from "./protocol-bridge/runtime/ActivityPubBridgeActivityResolverClient.js";
 import { ActivityPubBridgeMediaClient } from "./protocol-bridge/runtime/ActivityPubBridgeMediaClient.js";
@@ -4661,6 +4662,14 @@ async function main() {
                 )
               : undefined,
             apIngressForwarder: bridgeApIngressForwarder,
+            atSubjectIndex: new RedisAtSubjectIndex(atRedis, {
+              ...(identityRepo ? {
+                isLocalDid: (() => {
+                  const directory = new IdentityBindingLocalAtDidDirectory(identityRepo);
+                  return async (did: string) => (await directory.localDidStatus(did)) !== null;
+                })(),
+              } : {}),
+            }),
             ownPosts: ownPublishing ? new OwnPostPublisher(ownPublishing) : undefined,
             ownActions: ownPublishing && config.enableOwnAtActionsToFediverse
               ? new OwnActionPublisher({ ...ownPublishing, actions: ownActions })
