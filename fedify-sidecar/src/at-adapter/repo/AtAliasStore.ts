@@ -121,7 +121,8 @@ export class RedisAtAliasStore implements AtAliasStore {
   private readonly prefix = 'at:alias:';
   private recordsIndexed = false;
 
-  constructor(redis: any) {
+  /** `onLive` hears of every live alias once it is stored, a repeat included. */
+  constructor(redis: any, private readonly onLive?: (alias: AtAliasRecord) => Promise<void>) {
     this.redis = redis;
   }
 
@@ -136,6 +137,7 @@ export class RedisAtAliasStore implements AtAliasStore {
     // First, so that an alias never exists without its record key: a key without its alias finds nothing.
     if (!alias.deletedAt) await this.redis.set(this.recordKey(alias.did, alias.collection, alias.rkey), alias.canonicalRefId);
     await this.redis.set(key, JSON.stringify(alias));
+    if (!alias.deletedAt) await this.onLive?.(alias);
   }
 
   async getByRecord(did: string, collection: string, rkey: string): Promise<AtAliasRecord | null> {
