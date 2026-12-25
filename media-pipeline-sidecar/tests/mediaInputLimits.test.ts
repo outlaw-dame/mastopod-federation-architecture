@@ -52,6 +52,8 @@ test('overlong or oversized videos are refused before transcoding', () => {
   assert.throws(() => assertVideoWithinLimits({ duration: 10 * 3600, width: 2, height: 2 }), /longer than/);
   assert.throws(() => assertVideoWithinLimits({ duration: 5, width: 15360, height: 8640 }), /exceeds/);
   assert.throws(() => assertVideoWithinLimits({ duration: 5, width: 20000, height: 2 }), /exceeds/);
+  assert.doesNotThrow(() => assertVideoWithinLimits({ frameRate: 120.4 }));
+  assert.throws(() => assertVideoWithinLimits({ frameRate: 240 }), /120 frames per second/);
 });
 
 test('ffmpeg does not follow a network URL inside a local playlist', async () => {

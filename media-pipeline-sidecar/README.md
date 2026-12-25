@@ -172,15 +172,17 @@ ActivityPub media:
   The body is hashed and must match the path. The sniffed type wins over the declared one, as in the reference PDS, and
   the response returns it. With `x-reject-location-metadata: 1` an image with an EXIF GPS block or a video with
   location atoms is refused (422): ATProto blobs must stay byte-exact, so refusing is the only way to keep a location
-  out of them. Stored at `<sha256>.<ext>`. Limit: `MEDIA_BLOB_MAX_BYTES` (100 MB).
+  out of them. Stored at `<sha256>.<ext>`. Limit: `MEDIA_BLOB_MAX_BYTES` (99 MB, mastodon.social's
+  video limit). A video over `VIDEO_MAX_PIXELS` (4K) or `VIDEO_MAX_FRAME_RATE` (120) is refused (422). The body passes
+  through a scratch file, never whole through memory.
 - `GET /internal/blobs/<sha256>?mimeType=<type>` returns the bytes; `GET .../<sha256>/meta?mimeType=` returns size and
   CDN URL.
 - `POST /internal/blobs/prepare?profile=<p>` (body = source bytes) or `POST /internal/blobs/<sha256>/prepare?profile=<p>
   &mimeType=` stores an ATProto rendition and returns its SHA-256. Profiles follow the app.bsky lexicon limits:
   `post-image` (image/*, 2,000,000 bytes), `external-thumb` (image/*, 1,000,000), `profile-image` (PNG or JPEG,
   1,000,000), `post-video` (MP4, 300 MB). An image that fits is the pipeline's own canonical WebP, so ActivityPub and
-  ATProto publish the same bytes; otherwise it is downscaled with the same privacy processing. Video is remuxed (or
-  transcoded) to MP4 without container metadata.
+  ATProto publish the same bytes; otherwise it is downscaled with the same privacy processing. H.264 video is
+  remuxed, and HEVC and anything else is transcoded to H.264 at up to 1080p, as MP4 without container metadata.
 - `DELETE /internal/blobs/<sha256>?mimeType=` deletes the object unless a canonical media asset uses the same SHA-256.
 - `POST /internal/blobs/<sha256>/quarantine?mimeType=` and `/unquarantine` move the object to the private store
   (`private/quarantine/...`) and back, for takedowns. The CDN may still hold a cached copy: purge it separately.

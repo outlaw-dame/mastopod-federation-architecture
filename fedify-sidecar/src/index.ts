@@ -189,7 +189,7 @@ import {
 } from "./at-adapter/auth/SessionRevocationStore.js";
 import { createHttpAtPasswordVerifier } from "./at-adapter/auth/HttpAtPasswordVerifier.js";
 import { LocalAtPasswordVerifier } from "./at-adapter/auth/LocalAtPasswordVerifier.js";
-import { createAtBlobStoreFromEnv, MediaPipelineAtBlobStore } from "./at-adapter/blob/AtBlobStore.js";
+import { AT_BLOB_MAX_BYTES, createAtBlobStoreFromEnv, MediaPipelineAtBlobStore } from "./at-adapter/blob/AtBlobStore.js";
 import { DefaultBlobReferenceMapper } from "./at-adapter/blob/BlobReferenceMapper.js";
 import { DefaultAtBlobUploadService } from "./at-adapter/blob/AtBlobUploadService.js";
 import { AtBlobLifecycle, type BlobLifecycleIndex } from "./at-adapter/blob/AtBlobLifecycle.js";
@@ -4912,7 +4912,7 @@ async function main() {
           },
           ...(blobStore.publicUrl ? { blobPublicUrl: (cid: string, mimeType: string) => blobStore.publicUrl!(cid, mimeType) } : {}),
           blobRedirectToPublicCopy: process.env["AT_BLOB_GETBLOB_REDIRECT"] !== "false",
-          uploadBlobMaxBytes: Number(process.env["AT_BLOB_UPLOAD_MAX_BYTES"]) || 100 * 1024 * 1024,
+          uploadBlobMaxBytes: Number(process.env["AT_BLOB_UPLOAD_MAX_BYTES"]) || AT_BLOB_MAX_BYTES,
           rejectLocationMetadata: process.env["AT_BLOB_REJECT_LOCATION_METADATA"] !== "false",
           handleResolutionReader,
           lookUpOutsideHandle: (handle) => observedAtIdentityResolver.resolveHandleToDid(handle),
@@ -4939,7 +4939,6 @@ async function main() {
           sessionService,
           oauthTokenVerifier,
           capabilityGate,
-          uploadBlobMaxBytes: Number(process.env["AT_BLOB_UPLOAD_MAX_BYTES"]) || 100 * 1024 * 1024,
           ...(atPrivateStateXrpc ? { privateState: atPrivateStateXrpc } : {}),
           ...(atPlcIdentityXrpc ? { plcIdentity: atPlcIdentityXrpc } : {}),
           // Permissioned spaces (com.atproto.space.*): our accounts' own repos in spaces, kept in each Pod, and the

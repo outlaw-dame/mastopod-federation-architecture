@@ -1,3 +1,4 @@
+import { createReadStream } from 'node:fs';
 import sharp from './safeSharp';
 
 /**
@@ -26,6 +27,29 @@ export async function hasLocationMetadata(bytes: Buffer, mimeType: string): Prom
   }
   if (normalized.startsWith('video/') || normalized.startsWith('audio/')) {
     return containsAny(bytes, VIDEO_LOCATION_MARKERS);
+  }
+  return false;
+}
+
+/** The same check for media on disk: an image's header, or a video in chunks, never the whole file in memory. */
+export async function hasLocationMetadataInFile(filePath: string, mimeType: string): Promise<boolean> {
+  const normalized = mimeType.toLowerCase();
+  if (normalized.startsWith('image/')) {
+    try {
+      const { exif } = await sharp(filePath, { failOn: 'none' }).metadata();
+      return exif ? exifHasGps(exif) : false;
+    } catch {
+      return false;
+    }
+  }
+  if (!normalized.startsWith('video/') && !normalized.startsWith('audio/')) return false;
+  // A marker may straddle two chunks: keep the end of each for the next.
+  const overlap = Math.max(...VIDEO_LOCATION_MARKERS.map((marker) => marker.length)) - 1;
+  let tail: Buffer = Buffer.alloc(0);
+  for await (const chunk of createReadStream(filePath, { highWaterMark: 1024 * 1024 })) {
+    const window = Buffer.concat([tail, chunk as Buffer]);
+    if (containsAny(window, VIDEO_LOCATION_MARKERS)) return true;
+    tail = Buffer.from(window.subarray(-overlap));
   }
   return false;
 }

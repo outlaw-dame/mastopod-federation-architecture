@@ -4,7 +4,7 @@ import { logger } from '../logger';
 import { reviewPublicVideo } from '../processing/localVisualReview';
 import { parseSafetySignals, serializeSafetySignals } from '../adapters/safetySignals';
 import { config } from '../config/config';
-import { processVideoFile, stripVideoContainerMetadata, videoExtensionForMime } from '../processing/video';
+import { assertVideoFileWithinLimits, processVideoFile, stripVideoContainerMetadata, videoExtensionForMime } from '../processing/video';
 import { convertGifToMp4 } from '../processing/gifVideo';
 import { enqueue } from '../queue/producer';
 import { runSecureWorker } from '../queue/secureWorker';
@@ -77,6 +77,8 @@ runSecureWorker({
         deleteTransientOnExit = true;
         return;
       }
+
+      await assertVideoFileWithinLimits(inputPath);
 
       // The stored original is public on the CDN for public posts, so it must
       // not carry the location and device tags the camera wrote. MP4 and

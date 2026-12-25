@@ -1,3 +1,4 @@
+import { Readable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { DefaultAtBlobStore } from "../AtBlobStore.js";
 import { AtBlobLifecycle, BlobLifecycleError, MemoryBlobLifecycleIndex } from "../AtBlobLifecycle.js";
@@ -185,9 +186,9 @@ describe("blob routes", () => {
     const { lifecycle } = setup();
     const route = new RepoUploadBlobRoute({ blobLifecycle: lifecycle, maxBytes: 16, rejectLocationMetadata: true });
     const auth = { did: DID, canonicalAccountId: "acct", handle: "alice.test" } as never;
-    const result = await route.handle(Buffer.from("small"), "image/jpeg", auth);
+    const result = await route.handle(Readable.from([Buffer.from("small")]), "image/jpeg", auth);
     expect(result.body).toEqual({ blob: expect.objectContaining({ $type: "blob", mimeType: "image/jpeg", size: 5 }) });
-    await expect(route.handle(Buffer.alloc(17), "image/jpeg", auth)).rejects.toMatchObject({ error: "PayloadTooLarge" });
+    await expect(route.handle(Readable.from([Buffer.alloc(17)]), "image/jpeg", auth)).rejects.toMatchObject({ error: "PayloadTooLarge" });
   });
 
   it("listBlobs pages through referenced blobs only", async () => {
