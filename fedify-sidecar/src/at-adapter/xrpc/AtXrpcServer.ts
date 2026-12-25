@@ -52,7 +52,7 @@ import { SyncGetRepoStatusRoute } from './routes/SyncGetRepoStatusRoute.js';
 import { SyncGetRecordRoute } from './routes/SyncGetRecordRoute.js';
 import { RepoGetRecordRoute } from './routes/RepoGetRecordRoute.js';
 import { RepoListRecordsRoute } from './routes/RepoListRecordsRoute.js';
-import { IdentityResolveHandleRoute } from './routes/IdentityResolveHandleRoute.js';
+import { IdentityResolveHandleRoute, type OutsideHandleLookup } from './routes/IdentityResolveHandleRoute.js';
 import { SubscribeReposRoute } from './routes/SubscribeReposRoute.js';
 import { PodRepoRevLookup } from './middleware/AtRepoRevHeader.js';
 import { mapToXrpcError, XrpcErrors } from './middleware/XrpcErrorMapper.js';
@@ -96,6 +96,8 @@ export interface AtXrpcServerDeps {
   /** Refuse uploads that carry location metadata (default true). */
   rejectLocationMetadata?: boolean;
   handleResolutionReader: HandleResolutionReader;
+  /** Looks up handles of accounts that aren't here. */
+  lookUpOutsideHandle?: OutsideHandleLookup;
   firehoseSubscriptions: AtFirehoseSubscriptionManager;
   /** Optional: enables handleIsCorrect round-trip in describeRepo */
   identityRepo?: IdentityBindingRepository;
@@ -239,7 +241,8 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
     );
 
     this.resolveHandleRoute = new IdentityResolveHandleRoute(
-      deps.handleResolutionReader
+      deps.handleResolutionReader,
+      deps.lookUpOutsideHandle,
     );
 
     this.subscribeReposRoute = new SubscribeReposRoute(

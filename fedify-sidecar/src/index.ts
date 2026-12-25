@@ -4903,6 +4903,7 @@ async function main() {
           uploadBlobMaxBytes: Number(process.env["AT_BLOB_UPLOAD_MAX_BYTES"]) || 100 * 1024 * 1024,
           rejectLocationMetadata: process.env["AT_BLOB_REJECT_LOCATION_METADATA"] !== "false",
           handleResolutionReader,
+          lookUpOutsideHandle: (handle) => observedAtIdentityResolver.resolveHandleToDid(handle),
           firehoseSubscriptions,
           identityRepo,
           serverConfig: {

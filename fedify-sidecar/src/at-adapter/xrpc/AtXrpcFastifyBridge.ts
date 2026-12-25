@@ -385,6 +385,7 @@ export function registerAtXrpcRoutes(
             sessionCtx.canonicalAccountId,
             result.body,
             result.headers['content-type'],
+            nsid,
           );
           if (marked) return reply.status(200).headers(result.headers).send(marked);
         }
