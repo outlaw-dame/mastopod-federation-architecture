@@ -3,6 +3,10 @@ import { Kafka, logLevel, type Consumer, type EachBatchPayload } from "kafkajs";
 import type { AtCommitV1 } from "../../at-adapter/events/AtRepoEvents.js";
 import type { ActivityPubBridgeIngressEvent, ActivityPubBridgeMetadata } from "../events/ActivityPubBridgeEvents.js";
 import type { TranslationContext } from "../ports/ProtocolBridgePorts.js";
+import { ProtocolBridgeAdapterError } from "../adapters/ProtocolBridgeAdapterError.js";
+import { AtprotoToCanonicalTranslator } from "../atproto/AtprotoToCanonicalTranslator.js";
+import type { CanonicalIntent } from "../canonical/CanonicalIntent.js";
+import type { CanonicalIntentPublisher } from "../canonical/CanonicalIntentPublisher.js";
 import { DefaultRetryClassifier } from "../workers/Retry.js";
 import type { ApToAtProjectionWorker } from "../workers/ApToAtProjectionWorker.js";
 import type { AtToApProjectionWorker } from "../workers/AtToApProjectionWorker.js";
@@ -65,6 +69,12 @@ export interface ProtocolBridgeRuntimeOptions {
   /** The same for our accounts' likes, reposts, follows and profile changes. */
   ownActions?: Pick<OwnActionPublisher, "publish">;
   /**
+   * Told what people on other ATProto servers do that concerns our accounts (follows, likes, reposts, replies,
+   * mentions, posts of accounts someone here follows), when no `atToApWorker` runs, which would tell it itself.
+   * Without either, nothing from Bluesky reaches the Pod's notification list. Projects nothing to the fediverse.
+   */
+  canonicalPublisher?: Pick<CanonicalIntentPublisher, "publish">;
+  /**
    * Optional canonical.v1 notification consumer.
    * When provided, `start()` also starts this consumer and `stop()` also
    * stops it.  The consumer lifecycle is fully managed by the runtime.
@@ -105,6 +115,7 @@ export class ProtocolBridgeRuntime {
   private started = false;
   private readonly consumerFactory: (groupId: string) => ProtocolBridgeConsumerLike;
   private readonly outboxIntentDeduper: OutboxIntentDeduper;
+  private readonly outsideTranslator = new AtprotoToCanonicalTranslator();
   private readonly inFlightApIntents = new Map<string, Promise<void>>();
 
   public constructor(private readonly options: ProtocolBridgeRuntimeOptions) {
@@ -145,18 +156,21 @@ export class ProtocolBridgeRuntime {
       );
     }
 
-    if (atToAp) {
+    const outsideOnly = !atToAp && this.options.canonicalPublisher;
+    if (atToAp || outsideOnly) {
       const verifiedIngressTopic = this.options.config.atVerifiedIngressTopic?.trim();
       if (
         verifiedIngressTopic &&
         verifiedIngressTopic !== this.options.config.atCommitTopic
       ) {
         await this.startConsumer(
-          `${this.options.config.consumerGroupId}-at-ingress-to-ap`,
+          `${this.options.config.consumerGroupId}-at-ingress-to-${outsideOnly ? "canonical" : "ap"}`,
           verifiedIngressTopic,
           async (value) => {
             await this.handleAtVerifiedIngressEvent(value);
           },
+          // A first start picks up what the topic still holds; the Pod takes each event once.
+          Boolean(outsideOnly),
         );
       }
     }
@@ -187,6 +201,7 @@ export class ProtocolBridgeRuntime {
       atCommitTopic: this.options.config.atCommitTopic,
       atVerifiedIngressTopic: this.options.config.atVerifiedIngressTopic ?? null,
       apIngressTopic: this.options.config.apIngressTopic,
+      outsideAtActivity: Boolean(atToAp || outsideOnly),
       canonicalNotifications: this.options.canonicalNotificationConsumer != null,
     });
   }
@@ -315,7 +330,8 @@ export class ProtocolBridgeRuntime {
   }
 
   public async handleAtVerifiedIngressEvent(event: unknown): Promise<void> {
-    if (!this.options.atToApWorker) {
+    const { atToApWorker, canonicalPublisher } = this.options;
+    if (!atToApWorker && !canonicalPublisher) {
       return;
     }
 
@@ -348,25 +364,37 @@ export class ProtocolBridgeRuntime {
       }
     }
 
-    await this.options.atToApWorker.process(
-      {
-        repoDid: ingress.did,
-        uri,
-        cid: ingress.commit.cid ?? undefined,
-        rkey: ingress.commit.rkey,
-        collection: ingress.commit.collection,
-        canonicalRefId: ingress.commit.canonicalRefId,
-        operation: ingress.commit.operation,
-        ...(ingress.commit.operation === "delete" && subject ? subject : {}),
-        ...(ingress.commit.record && typeof ingress.commit.record === "object"
-          ? { record: ingress.commit.record }
-          : {}),
-      },
-      this.options.translationContext,
-    );
+    const change = {
+      repoDid: ingress.did,
+      uri,
+      cid: ingress.commit.cid ?? undefined,
+      rkey: ingress.commit.rkey,
+      collection: ingress.commit.collection,
+      canonicalRefId: ingress.commit.canonicalRefId,
+      operation: ingress.commit.operation,
+      ...(ingress.commit.operation === "delete" && subject ? subject : {}),
+      ...(ingress.commit.record && typeof ingress.commit.record === "object"
+        ? { record: ingress.commit.record }
+        : {}),
+    };
+    if (atToApWorker) {
+      await atToApWorker.process(change, this.options.translationContext);
+    } else {
+      const intent = await this.outsideTranslator.translate(change, this.options.translationContext);
+      if (intent) await this.publishOutside(intent);
+    }
 
     if (subjectIndex && subject && ingress.commit.operation === "delete") {
       await subjectIndex.forget(uri);
+    }
+  }
+
+  private async publishOutside(intent: CanonicalIntent): Promise<void> {
+    try {
+      await this.options.canonicalPublisher!.publish(intent);
+    } catch (error) {
+      // The only copy of this notification: read again, never dropped.
+      throw new ProtocolBridgeAdapterError("CANONICAL_PUBLISH_FAILED", asErrorMessage(error), undefined, true);
     }
   }
 
@@ -387,10 +415,11 @@ export class ProtocolBridgeRuntime {
     groupId: string,
     topic: string,
     handler: (event: unknown) => Promise<void>,
+    fromBeginning = false,
   ): Promise<void> {
     const consumer = this.consumerFactory(groupId);
     await consumer.connect();
-    await consumer.subscribe({ topic });
+    await consumer.subscribe(fromBeginning ? { topic, fromBeginning } : { topic });
     await consumer.run({
       ...MANUAL_RESOLVE_COMMIT_POLICY,
       eachBatchAutoResolve: false,

@@ -279,6 +279,44 @@ describe("protocol bridge runtime", () => {
     expect(atToApWorker.process).not.toHaveBeenCalled();
   });
 
+  it("tells canonical.v1 what outside ATProto accounts do when the bridge to ActivityPub is off", async () => {
+    const subscriptions: unknown[] = [];
+    const canonicalPublisher = { publish: vi.fn().mockResolvedValue(undefined) };
+    const runtime = new ProtocolBridgeRuntime({
+      config: {
+        brokers: ["localhost:9092"], clientId: "runtime-test", consumerGroupId: "g",
+        apSourceTopic: "ap.stream1.local-public.v1", atCommitTopic: "at.commit.v1",
+        atVerifiedIngressTopic: "at.ingress.v1", apIngressTopic: "ap.atproto-ingress.v1",
+        enableApToAt: false, enableAtToAp: false,
+      },
+      translationContext,
+      canonicalPublisher,
+      consumerFactory: (groupId) => ({
+        connect: async () => {}, run: async () => {}, stop: async () => {}, disconnect: async () => {},
+        subscribe: async (subscription) => { subscriptions.push({ groupId, ...subscription }); },
+      }),
+    });
+    await runtime.start();
+    expect(subscriptions).toEqual([{ groupId: "g-at-ingress-to-canonical", topic: "at.ingress.v1", fromBeginning: true }]);
+
+    const follow = {
+      seq: 9, did: "did:plc:outside", eventType: "#commit", verifiedAt: "2026-12-24T00:00:00.000Z", source: "wss://relay.example",
+      commit: {
+        rev: "3krev", operation: "create", collection: "app.bsky.graph.follow", rkey: "3kfollow", cid: "bafy", signatureValid: true,
+        record: { $type: "app.bsky.graph.follow", subject: "did:plc:ours", createdAt: "2026-12-24T00:00:00.000Z" },
+      },
+    };
+    await runtime.handleAtVerifiedIngressEvent(follow);
+    await runtime.handleAtVerifiedIngressEvent({ ...follow, admission: "topic_sample" });
+    expect(canonicalPublisher.publish).toHaveBeenCalledTimes(1);
+    expect(canonicalPublisher.publish.mock.calls[0]![0]).toMatchObject({
+      kind: "FollowAdd", sourceProtocol: "atproto", sourceAccountRef: { did: "did:plc:outside" }, subject: { did: "did:plc:ours" },
+    });
+
+    canonicalPublisher.publish.mockRejectedValueOnce(new Error("broker away"));
+    await expect(runtime.handleAtVerifiedIngressEvent(follow)).rejects.toMatchObject({ transient: true });
+  });
+
   it("maps verified AT ingress commit events into the AT->AP worker shape", async () => {
     const atToApWorker = {
       process: vi.fn().mockResolvedValue(null),

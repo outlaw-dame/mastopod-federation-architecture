@@ -4675,6 +4675,8 @@ async function main() {
               ? new OwnActionPublisher({ ...ownPublishing, actions: ownActions })
               : undefined,
             canonicalNotificationConsumer,
+            // Off with ENABLE_CANONICAL_EVENT_LOG or ENABLE_CANONICAL_NOTIFICATIONS=false.
+            canonicalPublisher: canonicalNotificationConsumer ? canonicalPublisher : undefined,
             logger: {
               info: (message, meta) => logger.info(meta || {}, message),
               warn: (message, meta) => logger.warn(meta || {}, message),
