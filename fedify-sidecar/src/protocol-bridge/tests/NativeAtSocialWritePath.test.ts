@@ -13,7 +13,7 @@ describe("native AT social bridge write path", () => {
         cid: "bafy-like",
         lastRev: "2",
       }),
-      listByDid: vi.fn().mockResolvedValue([]),
+      getByRecord: vi.fn().mockResolvedValue(null),
     };
     const resultStore = {
       publishResult: vi.fn().mockResolvedValue(undefined),
@@ -80,16 +80,14 @@ describe("native AT social bridge write path", () => {
         cid: "bafy-emoji",
         lastRev: "3",
       }),
-      listByDid: vi.fn().mockResolvedValue([
-        {
+      getByRecord: vi.fn().mockResolvedValue({
           canonicalRefId: "canonical-post-1",
           collection: "app.bsky.feed.post",
           rkey: "3kpost",
           atUri: "at://did:plc:bob/app.bsky.feed.post/3kpost",
           cid: "bafy-post-1",
           deletedAt: null,
-        },
-      ]),
+        }),
     };
     const resultStore = {
       publishResult: vi.fn().mockResolvedValue(undefined),

@@ -3773,6 +3773,16 @@ async function main() {
 
         // ---- Repo / alias stores ----
         const aliasStore   = new RedisAtAliasStore(atRedis);
+        // Aliases written before each had a key by its record. Again after ten
+        // minutes, for any a replica on the previous version wrote meanwhile.
+        const indexAliasRecords = () => aliasStore.indexRecords().then(
+          (added) => logger.info("ATProto aliases have their record keys", { added }),
+          (error: unknown) => logger.warn("Could not give every ATProto alias its record key", {
+            error: error instanceof Error ? error.message : String(error),
+          }),
+        );
+        void indexAliasRecords();
+        setTimeout(() => void indexAliasRecords(), 10 * 60_000).unref();
         // Sync state of verified *remote* repositories (external ingress) only.
         // Hosted repositories keep no head here: it lives on their shard.
         const repoRegistry = new RedisAtprotoRepoRegistry(atRedis);
