@@ -5,7 +5,9 @@
  * is muted. The Bluesky app hides muted accounts from feeds, and puts their posts behind a warning in threads, by
  * the `viewer.muted` flag on each profile view. So before an app.bsky.* answer goes back to the app, every profile
  * view of a muted account (by DID, or as a member of a muted list) is marked `viewer.muted: true`, as Bluesky's
- * own AppView marks it. Nothing else in the answer changes, and an answer with nothing to mark goes back as it came.
+ * own AppView marks it. The app doesn't look at who reposted a post, so a muted account's reposts are left out of the
+ * feeds here, as Bluesky's AppView leaves them out. Nothing else in the answer changes, and an answer with nothing to
+ * mark goes back as it came.
  *
  * The account's muted DIDs and muted lists are read from the Pod and kept 30 seconds; list members come from the
  * list memberships this server already keeps (a list not read yet marks nobody until it is).
@@ -24,6 +26,8 @@ export interface AtViewerMuteListCache {
 
 const TTL_MS = 30_000;
 const CACHE_MAX = 5000;
+/** Feeds of many accounts. An account's own feed keeps its reposts, for whoever opens a muted profile. */
+const FEEDS = new Set(['app.bsky.feed.getTimeline', 'app.bsky.feed.getFeed', 'app.bsky.feed.getListFeed']);
 /** How deep an answer is walked; AppView answers are far shallower. */
 const MAX_DEPTH = 40;
 
@@ -74,7 +78,12 @@ export class AtViewerMutes {
   /**
    * The answer with muted accounts' profile views marked, or null when nothing needed marking (send it as it came).
    */
-  async markBody(canonicalAccountId: string, body: Buffer, contentType: string | undefined): Promise<Buffer | null> {
+  async markBody(
+    canonicalAccountId: string,
+    body: Buffer,
+    contentType: string | undefined,
+    nsid?: string,
+  ): Promise<Buffer | null> {
     if (!contentType || !/^application\/json\b/i.test(contentType)) return null;
     const muted = await this.mutedDids(canonicalAccountId);
     if (muted.size === 0) return null;
@@ -94,8 +103,21 @@ export class AtViewerMutes {
     } catch {
       return null;
     }
-    return markMuted(parsed, muted) > 0 ? Buffer.from(JSON.stringify(parsed), 'utf8') : null;
+    const dropped = nsid && FEEDS.has(nsid) ? dropMutedReposts(parsed, muted) : 0;
+    return markMuted(parsed, muted) + dropped > 0 ? Buffer.from(JSON.stringify(parsed), 'utf8') : null;
   }
+}
+
+/** Leaves reposts by a muted DID out of a feed answer; returns how many. */
+export function dropMutedReposts(answer: unknown, muted: ReadonlySet<string>): number {
+  const page = answer as { feed?: unknown } | null;
+  if (!page || typeof page !== 'object' || !Array.isArray(page.feed)) return 0;
+  const before = page.feed.length;
+  page.feed = page.feed.filter((item: { reason?: { by?: { did?: unknown } } } | null) => {
+    const by = item?.reason?.by?.did;
+    return !(typeof by === 'string' && muted.has(by));
+  });
+  return before - (page.feed as unknown[]).length;
 }
 
 /** Marks `viewer.muted` on every profile view (an object with a DID and a handle) of a muted DID; returns how many. */
