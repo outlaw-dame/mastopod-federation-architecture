@@ -4615,6 +4615,8 @@ async function main() {
                 },
               }
             : null;
+          const localDids = identityRepo ? new IdentityBindingLocalAtDidDirectory(identityRepo) : null;
+          const isLocalDid = localDids ? async (did: string) => (await localDids.localDidStatus(did)) !== null : undefined;
           protocolBridgeRuntime = new ProtocolBridgeRuntime({
             config: {
               brokers: (process.env["REDPANDA_BROKERS"] || "localhost:9092")
@@ -4664,19 +4666,15 @@ async function main() {
                 )
               : undefined,
             apIngressForwarder: bridgeApIngressForwarder,
-            atSubjectIndex: new RedisAtSubjectIndex(atRedis, {
-              ...(identityRepo ? {
-                isLocalDid: (() => {
-                  const directory = new IdentityBindingLocalAtDidDirectory(identityRepo);
-                  return async (did: string) => (await directory.localDidStatus(did)) !== null;
-                })(),
-              } : {}),
-            }),
+            atSubjectIndex: new RedisAtSubjectIndex(atRedis, { ...(isLocalDid ? { isLocalDid } : {}) }),
+            ...(isLocalDid ? { isLocalDid } : {}),
             ownPosts: ownPublishing ? new OwnPostPublisher(ownPublishing) : undefined,
             ownActions: ownPublishing && config.enableOwnAtActionsToFediverse
               ? new OwnActionPublisher({ ...ownPublishing, actions: ownActions })
               : undefined,
             canonicalNotificationConsumer,
+            // Off with ENABLE_CANONICAL_EVENT_LOG or ENABLE_CANONICAL_NOTIFICATIONS=false.
+            canonicalPublisher: canonicalNotificationConsumer ? canonicalPublisher : undefined,
             logger: {
               info: (message, meta) => logger.info(meta || {}, message),
               warn: (message, meta) => logger.warn(meta || {}, message),
