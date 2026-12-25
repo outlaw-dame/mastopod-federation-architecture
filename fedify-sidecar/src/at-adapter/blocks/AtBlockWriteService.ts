@@ -53,7 +53,7 @@ export interface AtBlockWriteServiceDeps {
   };
   aliasStore: {
     getByCanonicalRefId(id: string): Promise<AtAliasRecord | null>;
-    listByDid(did: string): Promise<AtAliasRecord[]>;
+    listBlocksByDid(did: string): Promise<AtAliasRecord[]>;
   };
   identityResolver?: AtBlockIdentityResolver;
   /**
@@ -208,7 +208,7 @@ export class AtBlockWriteService {
 
   async list(canonicalAccountId: string): Promise<AtBlockListing> {
     const owner = await this.requireLocalOwner(canonicalAccountId);
-    const aliases = (await this.deps.aliasStore.listByDid(owner.atprotoDid)).filter(
+    const aliases = (await this.deps.aliasStore.listBlocksByDid(owner.atprotoDid)).filter(
       (alias) =>
         alias.collection === AT_BLOCK_COLLECTION &&
         alias.did === owner.atprotoDid &&
@@ -294,7 +294,7 @@ export class AtBlockWriteService {
   async unsubscribeList(canonicalAccountId: string, list: string): Promise<{ deleted: number; listUri: string }> {
     const owner = await this.requireLocalOwner(canonicalAccountId);
     const listUri = await this.resolveListUri(list);
-    const records = (await this.deps.aliasStore.listByDid(owner.atprotoDid)).filter(
+    const records = (await this.deps.aliasStore.listBlocksByDid(owner.atprotoDid)).filter(
       (alias) =>
         alias.collection === AT_LISTBLOCK_COLLECTION &&
         alias.did === owner.atprotoDid &&
@@ -318,7 +318,7 @@ export class AtBlockWriteService {
 
   async listSubscriptions(canonicalAccountId: string): Promise<AtListBlockListing> {
     const owner = await this.requireLocalOwner(canonicalAccountId);
-    const aliases = (await this.deps.aliasStore.listByDid(owner.atprotoDid)).filter(
+    const aliases = (await this.deps.aliasStore.listBlocksByDid(owner.atprotoDid)).filter(
       (alias) =>
         alias.collection === AT_LISTBLOCK_COLLECTION &&
         alias.did === owner.atprotoDid &&
@@ -449,7 +449,7 @@ export class AtBlockWriteService {
   }
 
   private async directBlockRecords(ownerDid: string, subjectDid: string): Promise<AtAliasRecord[]> {
-    return (await this.deps.aliasStore.listByDid(ownerDid)).filter(
+    return (await this.deps.aliasStore.listBlocksByDid(ownerDid)).filter(
       (alias) =>
         alias.collection === AT_BLOCK_COLLECTION &&
         alias.did === ownerDid &&
