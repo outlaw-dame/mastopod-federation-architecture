@@ -174,6 +174,64 @@ describe("AtListMembershipResolver", () => {
     expect(sleep).toHaveBeenCalled();
   });
 
+  describe("a list of many pages is read from both ends at once", () => {
+    const key = (i: number) => `k${String(i).padStart(3, "0")}`;
+    function longList(size: number, options: Parameters<typeof harness>[0] = {}) {
+      const made = harness(options);
+      made.repos.keyOrdered.add(OWNER);
+      const list = made.repos.addList(OWNER, "mod", MODLIST);
+      for (let i = 0; i < size; i += 1) made.repos.addListItem(OWNER, key(i), list, `did:plc:member${i}`);
+      return { ...made, list };
+    }
+
+    it.each([3, 4, 5, 20, 21])("%i members: finds them all, in about half the turns", async (size) => {
+      const { repos, resolver, list } = longList(size);
+      const membership = await resolver.resolve(list);
+      expect(membership!.complete).toBe(true);
+      expect(membership!.memberCounts.size).toBe(size);
+      const calls = repos.listRecords.mock.calls.map(([, , options]) => options);
+      const pages = Math.ceil(size / 2);
+      expect(calls.length).toBeLessThanOrEqual(pages + 2);
+      const down = calls.filter((options) => !options?.reverse).length;
+      expect(down).toBeLessThanOrEqual(Math.ceil(pages / 2) + 2);
+    });
+
+    it("a record read from both ends is counted once", async () => {
+      const { resolver, list } = longList(9);
+      const membership = await resolver.resolve(list);
+      expect([...membership!.memberCounts.values()].every((count) => count === 1)).toBe(true);
+    });
+
+    it("one end failing is made up for by the other", async () => {
+      const { repos, resolver, list } = longList(12);
+      const original = repos.listRecords.getMockImplementation()!;
+      repos.listRecords.mockImplementation(async (did, collection, options) => {
+        if (options?.reverse) throw new AtRemoteRepoError("unavailable", "reverse is refused");
+        return original(did, collection, options);
+      });
+      const membership = await resolver.resolve(list);
+      expect(membership!.complete).toBe(true);
+      expect(membership!.memberCounts.size).toBe(12);
+    });
+
+    it("a server that ignores `reverse` is read from one end, and never taken for read when it is not", async () => {
+      const { repos, resolver, list } = longList(12);
+      const original = repos.listRecords.getMockImplementation()!;
+      repos.listRecords.mockImplementation((did, collection, options) => original(did, collection, { ...options, reverse: false }));
+      const membership = await resolver.resolve(list);
+      expect(membership!.complete).toBe(true);
+      expect(membership!.memberCounts.size).toBe(12);
+    });
+
+    it("the page budget counts both ends", async () => {
+      const { repos, resolver, list } = longList(20, { maxPages: 4 });
+      const membership = await resolver.resolve(list);
+      expect(membership!.complete).toBe(false);
+      expect(repos.listRecords).toHaveBeenCalledTimes(4);
+      expect(membership!.memberCounts.size).toBe(8);
+    });
+  });
+
   it("a long first read holds nobody up: who is found so far counts at once, the rest when it ends", async () => {
     let release: () => void = () => undefined;
     const { repos, resolver } = harness({ waitMs: 20 });

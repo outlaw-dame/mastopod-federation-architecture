@@ -42,6 +42,10 @@
  *        { canonicalAccountId, type: feed|list|timeline, value, pinned: boolean } or { ..., remove: true }
  *        -> 200 { did, items, changed }   (other preferences are kept)
  *
+ * The Pod says whose blocks changed (in Settings, on either network), for Memory to apply at once:
+ *   POST /api/internal/atproto/blocks/changed        { canonicalAccountIds: string[] (1..100) }
+ *        -> 200 { told }   (false: no Memory is set up); 502 AppUnavailable when Memory could not be told
+ *
  * Members of any Bluesky list (`list` is an at:// list URI or a bsky.app list link), for the Pod to apply a mute or
  * block list an owner subscribes to; read from the list owner's own repo (AtListMembershipResolver, cached):
  *   POST /api/internal/atproto/lists/members         { list, limit? (1..20000, default 20000) }
@@ -90,9 +94,12 @@ export interface AtBlockInternalRoutesOptions {
     /** AtListMembershipResolver.resolve: cached, or read from the owner's repo; null when it could not be read. */
     resolve(listUri: string): Promise<AtListMembership | null>;
   };
+  /** Passes on whose blocks changed; null when there is no one to tell. */
+  tellBlocksChanged?: ((canonicalAccountIds: string[]) => Promise<void>) | null;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
 }
 
+const MAX_CHANGED_ACCOUNTS = 100;
 const MAX_RELATIONSHIP_DIDS = 100;
 /** Members answered for one list (the resolver reads at most 200 pages of 100 items by default). */
 export const MAX_LIST_MEMBERS_ANSWERED = 20_000;
@@ -207,6 +214,27 @@ export function registerAtBlockInternalRoutes(app: FastifyInstance, options: AtB
       });
     }
     return reply.status(200).send({ did: binding.atprotoDid, relationships });
+  }));
+
+  app.post('/api/internal/atproto/blocks/changed', guarded(async (req, reply) => {
+    const ids = bodyOf(req)['canonicalAccountIds'];
+    const accounts = Array.isArray(ids) ? [...new Set(ids.map(stringField))].filter(Boolean) : [];
+    if (accounts.length === 0 || accounts.length > MAX_CHANGED_ACCOUNTS) {
+      return reply.status(400).send({
+        error: 'InvalidRequest',
+        message: `1 to ${MAX_CHANGED_ACCOUNTS} canonicalAccountIds are required`,
+      });
+    }
+    if (!options.tellBlocksChanged) return reply.status(200).send({ told: false });
+    try {
+      await options.tellBlocksChanged(accounts);
+    } catch (error) {
+      options.logger?.warn('[at-blocks] Memory was not told about changed blocks', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return reply.status(502).send({ error: 'AppUnavailable', message: 'Memory could not be told' });
+    }
+    return reply.status(200).send({ told: true });
   }));
 
   app.post('/api/internal/atproto/blocks/lists', guarded(async (req, reply) => {

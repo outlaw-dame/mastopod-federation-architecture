@@ -3,7 +3,7 @@
  * (no AppView): getRecord of the app.bsky.graph.list record (its purpose must
  * be app.bsky.graph.defs#modlist; a curation list blocks nobody), then the
  * owner's app.bsky.graph.listitem records {subject: DID, list: <list URI>},
- * paged with com.atproto.repo.listRecords.
+ * paged with com.atproto.repo.listRecords from both ends at once.
  *
  * Bounded: at most `maxPages` pages of 100 records per resolution (all of the
  * owner's lists share the collection), the later ones paced so that a long
@@ -35,7 +35,7 @@ import {
   parseListUri,
 } from './AtBlockListUris.js';
 import { BoundedTtlCache, ReadJournals, SingleFlight, withDeadline } from './AtBoundedCache.js';
-import { AtRemoteRepoError, type AtRemoteRepoReader } from './AtRemoteRepoReader.js';
+import { AtRemoteRepoError, type AtRemoteRecordPage, type AtRemoteRepoReader } from './AtRemoteRepoReader.js';
 
 export interface AtListMembership {
   uri: string;
@@ -94,8 +94,8 @@ export interface AtListMembershipResolverOptions {
   waitMs?: number;
 }
 
-/** Pages of one read sent as fast as they answer; the rest wait PAGE_PAUSE_MS each (the reader allows 5 a second). */
-const UNPACED_PAGES = 10;
+/** Pages of one read sent as fast as they answer; the rest wait PAGE_PAUSE_MS each (the reader allows 8 a second). */
+const UNPACED_PAGES = 30;
 const PAGE_PAUSE_MS = 250;
 /** How often one read waits for the host's request budget before it gives up. */
 const MAX_BUDGET_WAITS = 40;
@@ -116,6 +116,14 @@ function listItemTarget(commit: AtListCommit): { destination: string | null; sub
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** Whether these records come in strictly rising (or falling) record key order. */
+function inKeyOrder(records: AtRemoteRecordPage['records'], rising: boolean): boolean {
+  return records.every((record, index) => {
+    const before = records[index - 1];
+    return !before || (rising ? before.rkey < record.rkey : before.rkey > record.rkey);
+  });
 }
 
 function emptyMembership(uri: string, ownerDid: string, fetchedAt: string): AtListMembership {
@@ -431,50 +439,98 @@ export class AtListMembershipResolver {
     }
   }
 
-  /** Reads the list's items into `membership`; true when a page failed after the first ones. */
+  /**
+   * Reads the list's items into `membership`; true when a page failed after the first ones. A list of more than one
+   * page is read from both ends at once, until the two meet: pages can only be asked for one after another, so a long
+   * list takes half the time. A repo that does not answer in record key order is read from one end.
+   */
   private async readItems(membership: AtListMembership): Promise<boolean> {
-    let cursor: string | null = null;
+    let pages = 0;
     let budgetWaits = 0;
-    for (let page = 0; page < this.maxPages; page += 1) {
-      let result;
-      if (page >= UNPACED_PAGES) await this.sleep(PAGE_PAUSE_MS);
-      try {
-        result = await this.options.reader.listRecords(membership.ownerDid, AT_LISTITEM_COLLECTION, { cursor, limit: 100 });
-      } catch (error) {
-        // Refused here, not there: the host's request budget is spent for the moment.
-        if (error instanceof AtRemoteRepoError && error.local && budgetWaits < MAX_BUDGET_WAITS) {
-          budgetWaits += 1;
-          page -= 1;
-          await this.sleep(PAGE_PAUSE_MS * 2);
-          continue;
-        }
-        // Some pages were read: what was found stands, the rest is unknown.
-        if (page === 0) throw error;
-        this.options.logger?.warn('[at-blocks] moderation list read only in part', {
-          listUri: membership.uri,
-          pages: page,
-          error: errorMessage(error),
-        });
-        membership.complete = false;
-        return true;
+    let whole = false;
+    let outOfPages = false;
+    let failure: unknown = null;
+    /** The lowest key read from the top, and the highest read from the bottom: all beyond them is read. */
+    let low: string | null = null;
+    let high: string | null = null;
+
+    const readPage = async (cursor: string | null, reverse: boolean): Promise<AtRemoteRecordPage | null> => {
+      if (pages >= this.maxPages) {
+        outOfPages = true;
+        return null;
       }
-      for (const record of result.records) {
+      pages += 1;
+      if (pages > UNPACED_PAGES) await this.sleep(PAGE_PAUSE_MS);
+      for (;;) {
+        if (whole) return null;
+        try {
+          return await this.options.reader.listRecords(membership.ownerDid, AT_LISTITEM_COLLECTION, {
+            cursor,
+            limit: 100,
+            ...(reverse ? { reverse } : {}),
+          });
+        } catch (error) {
+          // Refused here, not there: the host's request budget is spent for the moment.
+          if (!(error instanceof AtRemoteRepoError && error.local && budgetWaits < MAX_BUDGET_WAITS)) throw error;
+          budgetWaits += 1;
+          await this.sleep(PAGE_PAUSE_MS * 2);
+        }
+      }
+    };
+    const keep = (page: AtRemoteRecordPage) => {
+      for (const record of page.records) {
         if (record.value['list'] !== membership.uri) continue; // the owner's other lists share the collection
         const subject = typeof record.value['subject'] === 'string' ? (record.value['subject'] as string) : '';
         if (isValidDid(subject)) addMember(membership, record.rkey, subject);
       }
-      cursor = result.cursor;
-      if (!cursor) {
-        membership.complete = true;
-        return false;
+    };
+    const walk = async (start: string | null, reverse: boolean): Promise<void> => {
+      let cursor = start;
+      try {
+        do {
+          const page = await readPage(cursor, reverse);
+          if (!page) return;
+          const last = page.records.at(-1)?.rkey ?? null;
+          if (reverse && !inKeyOrder(page.records, true)) return; // `reverse` is not known there
+          keep(page);
+          if (reverse) high = last ?? high;
+          else low = last ?? low;
+          cursor = page.cursor;
+          if (!cursor || (low !== null && high !== null && low <= high)) whole = true;
+        } while (!whole);
+      } catch (error) {
+        failure ??= error;
+      }
+    };
+
+    const first = await readPage(null, false);
+    if (first) {
+      keep(first);
+      if (!first.cursor) whole = true;
+      else {
+        low = first.records.at(-1)?.rkey ?? null;
+        const ordered = low !== null && inKeyOrder(first.records, false);
+        await Promise.all([walk(first.cursor, false), ...(ordered ? [walk(null, true)] : [])]);
       }
     }
-    membership.complete = false;
-    this.options.logger?.warn('[at-blocks] moderation list larger than the page budget; using what was read', {
-      listUri: membership.uri,
-      maxPages: this.maxPages,
-      members: membership.memberCounts.size,
-    });
+    membership.complete = whole;
+    if (whole) return false;
+    if (failure) {
+      // Some pages were read: what was found stands, the rest is unknown.
+      this.options.logger?.warn('[at-blocks] moderation list read only in part', {
+        listUri: membership.uri,
+        pages,
+        error: errorMessage(failure),
+      });
+      return true;
+    }
+    if (outOfPages) {
+      this.options.logger?.warn('[at-blocks] moderation list larger than the page budget; using what was read', {
+        listUri: membership.uri,
+        maxPages: this.maxPages,
+        members: membership.memberCounts.size,
+      });
+    }
     return false;
   }
 

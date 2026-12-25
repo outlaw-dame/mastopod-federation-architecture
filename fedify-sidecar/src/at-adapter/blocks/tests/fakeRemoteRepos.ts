@@ -18,6 +18,8 @@ export class FakeRemoteRepos implements AtRemoteRepoReader {
   readonly failAtPage = new Map<string, number>();
   /** "<DID> <collection>" -> page index (0-based) at which listRecords of that collection starts failing */
   readonly failCollectionAtPage = new Map<string, number>();
+  /** DIDs whose records come by record key, as a PDS sends them: from the last down, or reversed from the first up */
+  readonly keyOrdered = new Set<string>();
   pageSize = 2;
   readonly listRecords = vi.fn(this.doListRecords.bind(this));
   readonly getRecord = vi.fn(this.doGetRecord.bind(this));
@@ -53,10 +55,14 @@ export class FakeRemoteRepos implements AtRemoteRepoReader {
   private async doListRecords(
     did: string,
     collection: string,
-    options: { cursor?: string | null; limit?: number } = {},
+    options: { cursor?: string | null; limit?: number; reverse?: boolean } = {},
   ): Promise<{ records: AtRemoteRecord[]; cursor: string | null }> {
     if (this.failing.has(did)) throw new AtRemoteRepoError("unavailable", `PDS of ${did} is down`);
-    const records = this.repos.get(did)?.get(collection) ?? [];
+    let records = this.repos.get(did)?.get(collection) ?? [];
+    if (this.keyOrdered.has(did)) {
+      records = [...records].sort((a, b) => (a.rkey < b.rkey ? 1 : -1));
+      if (options.reverse) records.reverse();
+    }
     const start = options.cursor ? Number(options.cursor) : 0;
     const page = Math.floor(start / this.pageSize);
     const failAt = Math.min(
