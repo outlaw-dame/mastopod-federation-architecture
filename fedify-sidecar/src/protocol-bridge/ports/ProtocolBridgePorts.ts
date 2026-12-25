@@ -46,6 +46,8 @@ export interface ProjectionContext extends TranslationContext {
    * post, or the fediverse copy of a Bluesky post. Absent when bridged content is not handled.
    */
   resolveBridgedObjectRef?(ref: CanonicalObjectRef): Promise<CanonicalObjectRef>;
+  /** The key of an account's like, repost or follow of `subject`, when an ATProto app or the bridge wrote one (OwnActionStore). */
+  ownRecordKey?(did: string, collection: string, subject: string): Promise<string | null>;
 }
 
 export type ProjectionResult<TCommand> =

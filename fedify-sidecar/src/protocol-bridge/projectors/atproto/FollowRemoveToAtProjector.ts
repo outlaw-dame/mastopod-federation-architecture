@@ -54,7 +54,7 @@ export class FollowRemoveToAtProjector implements CanonicalProjector<AtProjectio
           kind: "deleteRecord",
           collection: "app.bsky.graph.follow",
           repoDid: actor.did,
-          rkey: deriveSocialRkey(canonicalRefId),
+          rkey: await ctx.ownRecordKey?.(actor.did, "app.bsky.graph.follow", subject.did) ?? deriveSocialRkey(canonicalRefId),
           canonicalRefIdHint: canonicalRefId,
           metadata: buildSocialMetadata(intent),
         },

@@ -59,7 +59,7 @@ export class OwnPostPublisher {
 
   constructor(private readonly deps: OwnPostPublisherDeps) {
     this.worker = new AtToApProjectionWorker(
-      new OwnPostTranslator(),
+      new OwnRecordTranslator(),
       new OwnPostToActivityPubProjector(deps.projectors),
       { evaluate: async () => ({ allowed: true }) },
       deps.ledger,
@@ -102,9 +102,9 @@ export class OwnPostPublisher {
 
 /**
  * The general translation, with the commit's revision in the intent's id: an edit back to an earlier text is an edit
- * of its own, not a repeat of the first.
+ * of its own, not a repeat of the first, and so is a like given again.
  */
-class OwnPostTranslator extends TranslatorRegistry<unknown> {
+export class OwnRecordTranslator extends TranslatorRegistry<unknown> {
   private readonly general = new AtprotoToCanonicalTranslator();
 
   override async translate(event: unknown, ctx: TranslationContext) {
@@ -118,7 +118,7 @@ class OwnPostTranslator extends TranslatorRegistry<unknown> {
   }
 }
 
-class PodPublishPort implements ActivityPubPublishPort {
+export class PodPublishPort implements ActivityPubPublishPort {
   constructor(private readonly deps: OwnPostPublisherDeps) {}
 
   async publish(commands: ActivityPubProjectionCommand[]): Promise<void> {
@@ -126,7 +126,7 @@ class PodPublishPort implements ActivityPubPublishPort {
       const { activity, metadata } = command;
       const actor = activity["actor"];
       if (!metadata || typeof actor !== "string") {
-        throw new ProtocolBridgeAdapterError("OWN_POST_COMMAND_INVALID", "A post for the Pod needs an actor and metadata.");
+        throw new ProtocolBridgeAdapterError("OWN_POST_COMMAND_INVALID", "An action for the Pod needs an actor and metadata.");
       }
       const receipt = await this.deliver({
         version: 1,
@@ -152,7 +152,7 @@ class PodPublishPort implements ActivityPubPublishPort {
           );
         });
       }
-      this.deps.logger?.info("Own ATProto post published to the fediverse", {
+      this.deps.logger?.info("Own ATProto action handed to the Pod for the fediverse", {
         type: activity["type"],
         atUri: post?.atUri,
         activityPubObjectId: receipt.objectId ?? null,

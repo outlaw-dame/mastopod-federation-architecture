@@ -6,6 +6,7 @@ import type { TranslationContext } from "../ports/ProtocolBridgePorts.js";
 import { DefaultRetryClassifier } from "../workers/Retry.js";
 import type { ApToAtProjectionWorker } from "../workers/ApToAtProjectionWorker.js";
 import type { AtToApProjectionWorker } from "../workers/AtToApProjectionWorker.js";
+import { OwnActionPublisher } from "./OwnActionPublisher.js";
 import { OwnPostPublisher } from "./OwnPostPublisher.js";
 import type { ActivityPubBridgeIngressPort } from "./ActivityPubBridgeIngressClient.js";
 import { subjectFromRecord, type AtSubject, type AtSubjectIndex } from "./AtSubjectIndex.js";
@@ -61,6 +62,8 @@ export interface ProtocolBridgeRuntimeOptions {
    * `enableAtToAp`, and in charge of those posts when both are on.
    */
   ownPosts?: Pick<OwnPostPublisher, "publish">;
+  /** The same for our accounts' likes, reposts, follows and profile changes. */
+  ownActions?: Pick<OwnActionPublisher, "publish">;
   /**
    * Optional canonical.v1 notification consumer.
    * When provided, `start()` also starts this consumer and `stop()` also
@@ -132,7 +135,7 @@ export class ProtocolBridgeRuntime {
     }
 
     const atToAp = this.options.config.enableAtToAp && this.options.atToApWorker;
-    if (atToAp || this.options.ownPosts) {
+    if (atToAp || this.options.ownPosts || this.options.ownActions) {
       await this.startConsumer(
         `${this.options.config.consumerGroupId}-at-to-ap`,
         this.options.config.atCommitTopic,
@@ -179,6 +182,7 @@ export class ProtocolBridgeRuntime {
       apToAt: this.options.config.enableApToAt,
       atToAp: this.options.config.enableAtToAp,
       ownAtPosts: this.options.ownPosts != null,
+      ownAtActions: this.options.ownActions != null,
       apSourceTopic: this.options.config.apSourceTopic,
       atCommitTopic: this.options.config.atCommitTopic,
       atVerifiedIngressTopic: this.options.config.atVerifiedIngressTopic ?? null,
@@ -269,8 +273,8 @@ export class ProtocolBridgeRuntime {
   }
 
   public async handleAtCommitEvent(event: unknown): Promise<void> {
-    const { atToApWorker, ownPosts } = this.options;
-    if (!atToApWorker && !ownPosts) {
+    const { atToApWorker, ownPosts, ownActions } = this.options;
+    if (!atToApWorker && !ownPosts && !ownActions) {
       return;
     }
 
@@ -282,6 +286,10 @@ export class ProtocolBridgeRuntime {
     for (const op of commit.ops) {
       if (ownPosts && OwnPostPublisher.handles(op)) {
         await ownPosts.publish(commit, op);
+        continue;
+      }
+      if (ownActions && OwnActionPublisher.handles(op)) {
+        await ownActions.publish(commit, op);
         continue;
       }
       await atToApWorker?.process(

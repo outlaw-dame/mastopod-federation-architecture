@@ -49,7 +49,9 @@ export class ReactionRemoveToAtProjector implements CanonicalProjector<AtProject
             ? "app.bsky.feed.like"
             : ACTIVITYPODS_EMOJI_REACTION_COLLECTION,
           repoDid: actor.did,
-          rkey: deriveSocialRkey(canonicalRefId),
+          rkey: (intent.reactionType === "like"
+            ? await ctx.ownRecordKey?.(actor.did, "app.bsky.feed.like", target.atUri)
+            : null) ?? deriveSocialRkey(canonicalRefId),
           canonicalRefIdHint: canonicalRefId,
           metadata: buildSocialMetadata(intent),
         },
