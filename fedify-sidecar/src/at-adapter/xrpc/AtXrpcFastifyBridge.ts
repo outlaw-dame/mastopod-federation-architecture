@@ -43,6 +43,7 @@ import {
   AT_NOTIFICATION_POST_ROUTES,
   type AtNotificationXrpc,
 } from '../notifications/AtNotificationXrpc.js';
+import type { AtViewerMutes } from '../blocks/AtViewerMutes.js';
 import {
   AT_PRIVATE_STATE_GET_ROUTES,
   AT_PRIVATE_STATE_POST_ROUTES,
@@ -123,6 +124,12 @@ export interface AtXrpcFastifyBridgeOptions {
    * every other app), with profiles and records filled in. Omitted: those go on to the AppView with the rest.
    */
   notifications?: AtNotificationXrpc;
+
+  /**
+   * The account's mutes (kept in its Pod) marked as viewer.muted on the profile views of AppView answers, so the
+   * Bluesky app hides muted accounts as it does on Bluesky. Omitted: answers go back as they came.
+   */
+  viewerMutes?: AtViewerMutes;
 
   /**
    * com.atproto.space.* for our accounts' own repos in permissioned spaces, behind the same authentication as repo
@@ -357,6 +364,14 @@ export function registerAtXrpcRoutes(
           headers: req.headers,
           session: sessionCtx,
         });
+        if (opts.viewerMutes && result.status === 200 && Buffer.isBuffer(result.body)) {
+          const marked = await opts.viewerMutes.markBody(
+            sessionCtx.canonicalAccountId,
+            result.body,
+            result.headers['content-type'],
+          );
+          if (marked) return reply.status(200).headers(result.headers).send(marked);
+        }
         return reply.status(result.status).headers(result.headers).send(result.body);
       },
     });
@@ -469,6 +484,8 @@ export function registerAtXrpcRoutes(
         }
         const input = body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
         const result = await privateState.handle(route, input, sessionCtx);
+        // A new mute or unmute shows in the next AppView answer.
+        if (route.includes('.graph.') && result.status < 300) opts.viewerMutes?.forget(sessionCtx.canonicalAccountId);
         return reply.status(result.status).headers(privateState.headers).send(result.body);
       });
     }
