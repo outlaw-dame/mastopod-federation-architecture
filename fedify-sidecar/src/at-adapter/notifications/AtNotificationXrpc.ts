@@ -166,8 +166,8 @@ export class AtNotificationXrpc {
     headers: Record<string, string | string[] | undefined>,
     rawQuery = '',
   ): Promise<AtNotificationResult> {
-    const proxy = headers['atproto-proxy'];
-    const call = serviceCallOfRoute(route, Array.isArray(proxy) ? proxy[0] : proxy);
+    // Answered here whatever service the atproto-proxy header names, so the header can't choose the grant checked.
+    const call = serviceCallOfRoute(route, undefined);
     if (!sessionMayUseAppView(session, call ?? undefined)) {
       return this.error(403, 'InvalidToken', 'Notifications need the atproto access with transition:generic or an rpc: grant for this method');
     }

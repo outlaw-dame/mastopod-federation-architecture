@@ -1,5 +1,7 @@
 import { BlobPermission, RepoPermission, RpcPermission, ScopePermissions } from '@atproto/oauth-scopes';
 import type { AtSessionContext } from '../auth/AtSessionTypes.js';
+import { AT_PRIVATE_STATE_GET_ROUTES, AT_PRIVATE_STATE_POST_ROUTES } from '../blocks/AtPrivateStateXrpc.js';
+import { AT_NOTIFICATION_GET_ROUTES, AT_NOTIFICATION_POST_ROUTES } from '../notifications/AtNotificationXrpc.js';
 import { XrpcError } from '../xrpc/middleware/XrpcErrorMapper.js';
 import { oauthScopesAllowServiceCall, serviceCallOfRoute } from '../xrpc/AtChatProxy.js';
 
@@ -23,7 +25,8 @@ import { oauthScopesAllowServiceCall, serviceCallOfRoute } from '../xrpc/AtChatP
  *     record's collection and action (assertOAuthRepoWrite) before writing.
  *   - `blob:` grants reach uploadBlob for the media types they name.
  *   - `rpc:` grants reach the app.bsky and chat.bsky methods they name, for the
- *     service they name (the atproto-proxy header, or this server's default).
+ *     service they name (the atproto-proxy header, or this server's default; for
+ *     a method answered here, always the default).
  *
  * Ref: https://atproto.com/specs/permission
  *
@@ -55,6 +58,20 @@ const REPO_WRITE_ROUTES: ReadonlySet<string> = new Set([
   '/xrpc/com.atproto.repo.deleteRecord',
   '/xrpc/com.atproto.repo.applyWrites',
 ]);
+
+/**
+ * The app.bsky methods this server answers from the account's own data. The atproto-proxy header sends them nowhere,
+ * so it can't choose the service an `rpc:` grant is checked against: that is always the default one.
+ */
+const ANSWERED_HERE: ReadonlySet<string> = new Set([
+  ...AT_PRIVATE_STATE_GET_ROUTES,
+  ...AT_PRIVATE_STATE_POST_ROUTES,
+  ...AT_NOTIFICATION_GET_ROUTES,
+  ...AT_NOTIFICATION_POST_ROUTES,
+]);
+
+/** An account has one profile, so creating it replaces the one it has: a create needs the update grant too. */
+const PROFILE_COLLECTION = 'app.bsky.actor.profile';
 
 function hasRepoGrant(scopeList: readonly string[]): boolean {
   return scopeList.some((scope) => RepoPermission.fromString(scope) !== null);
@@ -118,7 +135,7 @@ export function oauthScopesAllowRoute(
     const mime = (contentType ?? '').split(';', 1)[0]!.trim().toLowerCase();
     return mime !== '' && new ScopePermissions(scopeList).allowsBlob({ mime });
   }
-  const call = serviceCallOfRoute(path, atprotoProxy);
+  const call = serviceCallOfRoute(path, ANSWERED_HERE.has(path) ? undefined : atprotoProxy);
   if (call) return oauthScopesAllowServiceCall(scopeList, call);
   return OAUTH_IDENTITY_ROUTES.has(path) && hasIdentityScope(scopeList);
 }
@@ -137,7 +154,8 @@ export function assertOAuthRepoWrite(
   if (!scopes) return;
   if (scopes.includes('atproto') && scopes.includes('transition:generic')) return;
   const permissions = new ScopePermissions(scopes);
-  for (const action of actions) {
+  const needed = collection === PROFILE_COLLECTION && actions.includes('create') ? new Set([...actions, 'update' as const]) : actions;
+  for (const action of needed) {
     // The check compares names only: a collection that is not a valid NSID matches no grant but `repo:*`.
     if (scopes.includes('atproto') && permissions.allowsRepo({ collection: collection as `${string}.${string}.${string}`, action })) continue;
     throw new XrpcError(

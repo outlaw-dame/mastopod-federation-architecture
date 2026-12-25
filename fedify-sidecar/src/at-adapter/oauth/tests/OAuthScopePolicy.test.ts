@@ -269,6 +269,15 @@ describe('granular OAuth tokens (repo:, blob:, rpc:)', () => {
     expect(oauthScopesAllowRoute(bsky, '/xrpc/chat.bsky.convo.listConvos')).toBe(false);
   });
 
+  it('a method answered here is checked against the default service, whatever the header names', () => {
+    const other = 'did:web:other.example#bsky_appview';
+    for (const lxm of ['app.bsky.actor.getPreferences', 'app.bsky.graph.muteActor', 'app.bsky.notification.listNotifications', 'app.bsky.notification.updateSeen']) {
+      const route = `/xrpc/${lxm}`;
+      expect(oauthScopesAllowRoute(['atproto', `rpc:${lxm}?aud=did:web:other.example%23bsky_appview`], route, undefined, other), lxm).toBe(false);
+      expect(oauthScopesAllowRoute(['atproto', `rpc:${lxm}?aud=did:web:api.bsky.app%23bsky_appview`], route), lxm).toBe(true);
+    }
+  });
+
   it('checks each write by collection and action', () => {
     const may = (scopes: string[] | undefined, collection: string, ...actions: ('create' | 'update' | 'delete')[]) => {
       try {

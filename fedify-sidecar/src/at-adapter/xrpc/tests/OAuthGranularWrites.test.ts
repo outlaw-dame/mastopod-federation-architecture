@@ -87,6 +87,21 @@ describe('narrow OAuth permissions on writes', () => {
     expect((await all.call('deleteRecord', { repo: DID, collection: POST, rkey: '1' })).statusCode).toBe(200);
   });
 
+  it('creating a profile replaces the one there is, so it needs update too', async () => {
+    const collection = 'app.bsky.actor.profile';
+    const writes = [{ $type: 'com.atproto.repo.applyWrites#create', collection, rkey: 'self', value: record }];
+    const { call, gateway } = build({ session: session(['atproto', `repo:${collection}?action=create`]) });
+    const refused = await call('createRecord', { repo: DID, collection, record });
+    expect(refused.statusCode).toBe(403);
+    expect(refused.json().message).toBe(`Missing required scope "repo:${collection}?action=update"`);
+    expect((await call('applyWrites', { repo: DID, writes })).statusCode).toBe(403);
+    expect(gateway.createRecord).not.toHaveBeenCalled();
+
+    const both = build({ session: session(['atproto', `repo:${collection}?action=create&action=update`]) });
+    expect((await both.call('createRecord', { repo: DID, collection, record })).statusCode).toBe(200);
+    expect((await both.call('applyWrites', { repo: DID, writes })).statusCode).toBe(200);
+  });
+
   it('applyWrites writes nothing when one of its writes is not granted', async () => {
     const { call, gateway } = build({ session: session(['atproto', `repo:${POST}`]) });
     const write = (collection: string) => ({ $type: 'com.atproto.repo.applyWrites#create', collection, value: record });
@@ -156,5 +171,8 @@ describe('an rpc: grant for the notifications list alone', () => {
     expect(answer.body).toMatchObject({ notifications: [{ uri, author: { handle: 'bob.example.com' } }] });
     expect(handle.mock.calls.every(([req]) => req.session.oauthScopes === undefined)).toBe(true);
     expect((await xrpc.handle(route, {}, session(['atproto', `repo:${POST}`]), {})).status).toBe(403);
+    const elsewhere = 'rpc:app.bsky.notification.listNotifications?aud=did:web:other.example%23bsky_appview';
+    const headers = { 'atproto-proxy': 'did:web:other.example#bsky_appview' };
+    expect((await xrpc.handle(route, {}, session(['atproto', elsewhere]), headers)).status).toBe(403);
   });
 });
