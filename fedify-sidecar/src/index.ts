@@ -111,6 +111,7 @@ import { ActivityPodsClient } from "./services/activitypods-client.js";
 import { registerAtXrpcRoutes, attachSubscribeReposWebSocket } from "./at-adapter/xrpc/AtXrpcFastifyBridge.js";
 import { AtChatProxy, createAppViewProxy } from "./at-adapter/xrpc/AtChatProxy.js";
 import { AtNotificationXrpc, HttpAtPodNotificationClient } from "./at-adapter/notifications/AtNotificationXrpc.js";
+import { AtViewerMutes } from "./at-adapter/blocks/AtViewerMutes.js";
 import { registerAtChatInternalRoute } from "./at-adapter/xrpc/AtChatInternalRoute.js";
 import { registerAtAdminSubjectStatusRoutes } from "./at-adapter/xrpc/AtAdminSubjectStatusRoutes.js";
 import { registerOAuthRoutes } from "./at-adapter/oauth/OAuthFastifyBridge.js";
@@ -3782,6 +3783,16 @@ async function main() {
 
         // ---- Repo / alias stores ----
         const aliasStore   = new RedisAtAliasStore(atRedis);
+        // Aliases written before each had a key by its record. Again after ten
+        // minutes, for any a replica on the previous version wrote meanwhile.
+        const indexAliasRecords = () => aliasStore.indexRecords().then(
+          (added) => logger.info("ATProto aliases have their record keys", { added }),
+          (error: unknown) => logger.warn("Could not give every ATProto alias its record key", {
+            error: error instanceof Error ? error.message : String(error),
+          }),
+        );
+        void indexAliasRecords();
+        setTimeout(() => void indexAliasRecords(), 10 * 60_000).unref();
         // Sync state of verified *remote* repositories (external ingress) only.
         // Hosted repositories keep no head here: it lives on their shard.
         const repoRegistry = new RedisAtprotoRepoRegistry(atRedis);
@@ -5031,7 +5042,19 @@ async function main() {
                     );
                   }
                 }
-                return { appViewProxy, ...(notifications ? { notifications } : {}) };
+                // Mutes kept in the Pod, marked on the AppView's profile views so the Bluesky app hides them.
+                const viewerMutes = atPodMuteClient
+                  ? new AtViewerMutes({
+                      source: atPodMuteClient,
+                      lists: atListMembership,
+                      logger: { warn: (meta, message) => logger.warn(meta, message) },
+                    })
+                  : undefined;
+                return {
+                  appViewProxy,
+                  ...(notifications ? { notifications } : {}),
+                  ...(viewerMutes ? { viewerMutes } : {}),
+                };
               })()),
         });
         // Account and blob takedowns for this PDS; disabled without a token.
