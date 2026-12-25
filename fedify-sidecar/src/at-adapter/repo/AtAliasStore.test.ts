@@ -111,4 +111,42 @@ describe('RedisAtAliasStore bounded enumeration', () => {
     const store = new RedisAtAliasStore(redis);
     await expect(store.listActive()).resolves.toEqual([active]);
   });
+
+  it('finds the live alias of a record by its key, without a scan once older aliases have theirs', async () => {
+    const values = new Map<string, string>();
+    const redis = {
+      get: vi.fn(async (key: string) => values.get(key) ?? null),
+      set: vi.fn(async (key: string, value: string, mode?: string) => {
+        if (mode === 'NX' && values.has(key)) return null;
+        values.set(key, value);
+        return 'OK';
+      }),
+      mget: async (...keys: string[]) => keys.map((key) => values.get(key) ?? null),
+      scan: vi.fn(async () => ['0', [...values.keys()].filter((key) => key.startsWith('at:alias:canonical:'))]),
+    };
+    const store = new RedisAtAliasStore(redis);
+    const at = (canonicalRefId: string, rkey: string, deletedAt: string | null = null) => ({
+      canonicalRefId, canonicalType: 'post' as const, did: 'did:plc:a', collection: 'app.bsky.feed.post' as const, rkey,
+      atUri: `at://did:plc:a/app.bsky.feed.post/${rkey}`, createdAt: '', updatedAt: '', deletedAt,
+    });
+    const find = (rkey: string) => store.getByRecord('did:plc:a', 'app.bsky.feed.post', rkey);
+    // Written before record keys existed.
+    values.set('at:alias:canonical:old', JSON.stringify(at('old', 'r1')));
+    expect((await find('r1'))?.canonicalRefId).toBe('old');
+    expect(redis.scan).toHaveBeenCalledTimes(1);
+
+    expect(await store.indexRecords()).toBe(1);
+    redis.scan.mockClear();
+    await store.put(at('new', 'r2'));
+    expect((await find('r1'))?.canonicalRefId).toBe('old');
+    expect((await find('r2'))?.canonicalRefId).toBe('new');
+    expect(await find('r3')).toBeNull();
+    // Deleted, then written again at the same address: the late mark on the first leaves the second findable.
+    await store.markDeleted('new', '2026-12-25T00:00:00.000Z');
+    expect(await find('r2')).toBeNull();
+    await store.put(at('newer', 'r2'));
+    await store.markDeleted('new', '2026-12-25T00:01:00.000Z');
+    expect((await find('r2'))?.canonicalRefId).toBe('newer');
+    expect(redis.scan).not.toHaveBeenCalled();
+  });
 });

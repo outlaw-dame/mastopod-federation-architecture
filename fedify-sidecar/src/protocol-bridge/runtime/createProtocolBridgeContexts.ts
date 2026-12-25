@@ -161,13 +161,7 @@ async function resolveAlias(
     return null;
   }
 
-  const aliases = await aliasStore.listByDid(parsed.did);
-  return aliases.find(
-    (alias) =>
-      alias.collection === parsed.collection &&
-      alias.rkey === parsed.rkey &&
-      !alias.deletedAt,
-  ) ?? null;
+  return aliasStore.getByRecord(parsed.did, parsed.collection, parsed.rkey);
 }
 
 function parseAtUri(atUri: string): { did: string; collection: string; rkey: string } | null {
