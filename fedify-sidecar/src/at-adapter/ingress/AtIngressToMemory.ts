@@ -13,10 +13,14 @@
  * On when MEMORY_AP_WEBHOOK_URL is set and ends in /ap/webhook/ingress: the same
  * server, secret (AP_BRIDGE_SECRET) and rules, at /at/webhook/ingress.
  * MEMORY_AT_WEBHOOK_URL names another address, or "off".
+ *
+ * A second one, with `select: ownPostsForMemory`, reads at.commit.v1 for what our own accounts write in ATProto apps:
+ * at.ingress.v1 holds outside accounts only.
  */
 import { type Consumer, type EachBatchPayload, Kafka, logLevel } from "kafkajs";
 import { type MemoryApWebhookConfig, resolveMemoryApWebhookConfig } from "../../delivery/memory-ap-webhook-config.js";
 import { ensureRedpandaCompressionCodec } from "../../streams/kafka-compression.js";
+import type { AtCommitV1 } from "../events/AtRepoEvents.js";
 import type { AtIngressEvent } from "./AtIngressEvents.js";
 import { AtIngressWebhookForwarder } from "./AtIngressWebhookForwarder.js";
 
@@ -53,6 +57,40 @@ export function forMemory(raw: Buffer | null): AtIngressEvent | null {
   return event?.eventType === "#commit" && event.commit && event.commit.collection === POSTS ? event : null;
 }
 
+/**
+ * The posts of a commit of at.commit.v1 that an account wrote, edited or deleted in an ATProto app or through Memory.
+ * A record made for a post of the Pod's is left out: Memory has that post, and would show it twice.
+ */
+export function ownPostsForMemory(raw: Buffer | null): AtIngressEvent[] {
+  if (!raw) return [];
+  let commit: AtCommitV1;
+  try {
+    commit = JSON.parse(raw.toString("utf8"));
+  } catch {
+    return [];
+  }
+  if (typeof commit?.did !== "string" || !Array.isArray(commit.ops)) return [];
+  return commit.ops
+    .filter((op) => op.collection === POSTS && !op.bridge && (op.action === "delete" || (op.record && typeof op.record === "object")))
+    .map((op) => ({
+      // The account's own repository, so there is no relay's sequence number.
+      seq: 0,
+      did: commit.did,
+      eventType: "#commit",
+      verifiedAt: commit.emittedAt,
+      source: "own-repository",
+      commit: {
+        rev: commit.rev, operation: op.action, collection: op.collection, rkey: op.rkey,
+        cid: op.cid ?? null, record: op.action === "delete" ? null : op.record ?? null, signatureValid: true,
+      },
+    }));
+}
+
+const outsideEvents = (raw: Buffer | null): AtIngressEvent[] => {
+  const event = forMemory(raw);
+  return event ? [event] : [];
+};
+
 export class AtIngressToMemory {
   private consumer: Consumer | null = null;
   private readonly forwarder: Pick<AtIngressWebhookForwarder, "forwardBatch">;
@@ -64,6 +102,8 @@ export class AtIngressToMemory {
     topic: string;
     url: string;
     secret: string;
+    /** What to send of a message; at.ingress.v1's events when left out. */
+    select?: (raw: Buffer | null) => AtIngressEvent[];
     onDelivered?: (outcome: "delivered" | "refused", events: number) => void;
     forwarder?: Pick<AtIngressWebhookForwarder, "forwardBatch">;
   }, private readonly logger: Logger) {
@@ -77,7 +117,7 @@ export class AtIngressToMemory {
 
   async start(): Promise<void> {
     ensureRedpandaCompressionCodec();
-    const kafka = new Kafka({ clientId: `${this.config.clientId}-at-to-memory`, brokers: this.config.brokers, logLevel: logLevel.WARN });
+    const kafka = new Kafka({ clientId: `${this.config.clientId}-${this.config.select ? "own-at" : "at"}-to-memory`, brokers: this.config.brokers, logLevel: logLevel.WARN });
     // Retries go on for as long as Memory can't be reached.
     const consumer = kafka.consumer({ groupId: this.config.groupId, allowAutoTopicCreation: false, sessionTimeout: 90_000, retry: { retries: 8, restartOnFailure: async () => true } });
     this.consumer = consumer;
@@ -96,12 +136,12 @@ export class AtIngressToMemory {
   /** Sends a batch in order, moving on only past what Memory answered for. Public for tests. */
   async handle({ batch, resolveOffset, heartbeat, isRunning, isStale, commitOffsetsIfNecessary }:
     Pick<EachBatchPayload, "batch" | "resolveOffset" | "heartbeat" | "isRunning" | "isStale" | "commitOffsetsIfNecessary">): Promise<void> {
+    const select = this.config.select ?? outsideEvents;
     let events: AtIngressEvent[] = [];
     const last = batch.messages.length - 1;
     for (const [index, message] of batch.messages.entries()) {
       if (!isRunning() || isStale()) return;
-      const event = forMemory(message.value);
-      if (event) events.push(event);
+      events.push(...select(message.value));
       if (events.length < CHUNK && index < last) continue;
       if (events.length) await this.send(events);
       events = [];

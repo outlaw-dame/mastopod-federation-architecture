@@ -59,7 +59,7 @@ import { createInboundWorker, InboundWorker, localActorOriginsFromEnv } from "./
 import { InboundKeyDocumentLoader } from "./delivery/inbound-key-document-loader.js";
 import { createRawInboundIngressHandler, DEFAULT_VERIFY_DEADLINE_MS, InboundIngressVerifier } from "./delivery/raw-inbound-ingress.js";
 import { resolveMemoryApWebhookConfig } from "./delivery/memory-ap-webhook-config.js";
-import { AtIngressToMemory, resolveMemoryAtWebhookConfig } from "./at-adapter/ingress/AtIngressToMemory.js";
+import { AtIngressToMemory, ownPostsForMemory, resolveMemoryAtWebhookConfig } from "./at-adapter/ingress/AtIngressToMemory.js";
 import { InboundIdempotencyGuard } from "./delivery/InboundIdempotencyGuard.js";
 import { ProviderAnnounceGuard } from "./delivery/ProviderAnnounceGuard.js";
 import { ContentFingerprintGuard } from "./delivery/ContentFingerprintGuard.js";
@@ -948,6 +948,7 @@ let feedStreamKafkaConsumer: FeedStreamKafkaConsumer | null = null;
 let publicStreams: PublicStreamsHandle | null = null;
 let unifiedFeedBridge: UnifiedFeedBridge | null = null;
 let atIngressToMemory: AtIngressToMemory | null = null;
+let ownAtPostsToMemory: AtIngressToMemory | null = null;
 let samePostsToMemory: SamePostsToMemory | null = null;
 let fep3ab2Runtime: Fep3ab2Runtime | null = null;
 let entrywayPostgres: Awaited<ReturnType<typeof openEntrywayPostgres>> | null = null;
@@ -5478,6 +5479,24 @@ async function main() {
               }
             }
 
+            // Outside accounts' posts reach Memory from at.ingress.v1; our own accounts' only stand in at.commit.v1.
+            const memoryOwnAt = resolveMemoryAtWebhookConfig(process.env);
+            if (memoryOwnAt.enabled && !/^(false|off|0|no)$/iu.test(process.env["MEMORY_OWN_AT_POSTS"]?.trim() ?? "")) {
+              ownAtPostsToMemory = new AtIngressToMemory({
+                brokers: (process.env["REDPANDA_BROKERS"] || "localhost:9092").split(",").map((broker) => broker.trim()).filter(Boolean),
+                clientId: process.env["REDPANDA_CLIENT_ID"] || "fedify-sidecar",
+                groupId: "fedify-own-at-posts-to-memory-v1",
+                topic: config.protocolBridgeAtCommitTopic,
+                url: memoryOwnAt.url,
+                secret: memoryOwnAt.secret,
+                select: ownPostsForMemory,
+                onDelivered: (outcome, events) => promMetrics.memoryAtWebhookEvents.inc({ outcome }, events),
+              }, { info: (message, meta) => logger.info(meta || {}, message), warn: (message, meta) => logger.warn(meta || {}, message) });
+              ownAtPostsToMemory.start().catch((error) => logger.error("Own accounts' ATProto posts are not passed on to Memory: the consumer did not start", {
+                error: error instanceof Error ? error.message : String(error),
+              }));
+            }
+
             if (protocolBridgeRuntime) {
               await protocolBridgeRuntime.start();
 
@@ -5678,6 +5697,7 @@ async function shutdown(signal: ShutdownReason): Promise<void> {
     }
 
     await atIngressToMemory?.stop();
+    await ownAtPostsToMemory?.stop();
     await samePostsToMemory?.stop();
     if (unifiedFeedBridge) {
       await unifiedFeedBridge.shutdown();
