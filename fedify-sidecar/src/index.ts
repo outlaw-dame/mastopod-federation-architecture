@@ -111,6 +111,7 @@ import { ActivityPodsClient } from "./services/activitypods-client.js";
 import { registerAtXrpcRoutes, attachSubscribeReposWebSocket } from "./at-adapter/xrpc/AtXrpcFastifyBridge.js";
 import { AtChatProxy, createAppViewProxy } from "./at-adapter/xrpc/AtChatProxy.js";
 import { AtNotificationXrpc, HttpAtPodNotificationClient } from "./at-adapter/notifications/AtNotificationXrpc.js";
+import { AtViewerMutes } from "./at-adapter/blocks/AtViewerMutes.js";
 import { registerAtChatInternalRoute } from "./at-adapter/xrpc/AtChatInternalRoute.js";
 import { registerAtAdminSubjectStatusRoutes } from "./at-adapter/xrpc/AtAdminSubjectStatusRoutes.js";
 import { registerOAuthRoutes } from "./at-adapter/oauth/OAuthFastifyBridge.js";
@@ -4997,7 +4998,19 @@ async function main() {
                     );
                   }
                 }
-                return { appViewProxy, ...(notifications ? { notifications } : {}) };
+                // Mutes kept in the Pod, marked on the AppView's profile views so the Bluesky app hides them.
+                const viewerMutes = atPodMuteClient
+                  ? new AtViewerMutes({
+                      source: atPodMuteClient,
+                      lists: atListMembership,
+                      logger: { warn: (meta, message) => logger.warn(meta, message) },
+                    })
+                  : undefined;
+                return {
+                  appViewProxy,
+                  ...(notifications ? { notifications } : {}),
+                  ...(viewerMutes ? { viewerMutes } : {}),
+                };
               })()),
         });
         // Account and blob takedowns for this PDS; disabled without a token.
