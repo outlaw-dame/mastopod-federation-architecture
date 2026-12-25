@@ -23,6 +23,8 @@ import type {
 import { canonicalFacetsToAtFacets, type AtFacet } from "../../text/CanonicalTextToAtFacets.js";
 import {
   ACTIVITYPODS_CONTENT_WARNING_FIELD,
+  AT_POST_MAX_BYTES,
+  AT_POST_MAX_GRAPHEMES,
   boundAtContentWarningField,
   atSelfLabelsField,
   chooseAtSelfLabels,
@@ -82,7 +84,9 @@ export function buildArticleTeaser(intent: CanonicalPostWriteIntent): string {
     .filter((value): value is string => Boolean(value));
   const lead = parts.length > 0 ? parts.join(" — ") : intent.content.plaintext;
   const url = intent.content.linkPreview?.uri ?? intent.content.externalUrl ?? intent.object.canonicalUrl;
-  const teaser = normalizeAtText(lead, 260);
+  // The address stays whole, and the two together within what Bluesky shows.
+  const room = url ? AT_POST_MAX_GRAPHEMES - 2 - Array.from(url).length : AT_POST_MAX_GRAPHEMES;
+  const teaser = normalizeAtText(lead, Math.max(1, Math.min(260, room)));
   return url ? normalizeAtText(`${teaser}\n\n${url}`) : teaser;
 }
 
@@ -299,6 +303,50 @@ export function normalizeAtText(value: string, limit = 3000): string {
     return normalized;
   }
   return `${characters.slice(0, Math.max(0, limit - 1)).join("")}…`;
+}
+
+const graphemeSegmenter = new Intl.Segmenter("en", { granularity: "grapheme" });
+/** How far back a cut may go to end between two words. */
+const WORD_CUT_REACH = 40;
+
+/**
+ * A note's text within what app.bsky.feed.post allows: 300 graphemes and 3000 bytes. A longer record is stored, but
+ * Bluesky never shows it. Longer text ends between two words with "…", and only the facets still whole are kept.
+ */
+export function fitAtPostText(
+  value: string,
+  facets: readonly CanonicalFacet[],
+  warnings: CanonicalPostWriteIntent["warnings"],
+): { text: string; facets: CanonicalFacet[] } {
+  const text = normalizeAtText(value);
+  // Every grapheme is at least one UTF-16 unit, and every unit at most three bytes.
+  if (text.length <= AT_POST_MAX_GRAPHEMES) return { text, facets: [...facets] };
+  const parts = Array.from(graphemeSegmenter.segment(text), (part) => part.segment);
+  if (parts.length <= AT_POST_MAX_GRAPHEMES && Buffer.byteLength(text, "utf8") <= AT_POST_MAX_BYTES) {
+    return { text, facets: [...facets] };
+  }
+  const ellipsis = "…";
+  let kept = "";
+  let bytes = Buffer.byteLength(ellipsis, "utf8");
+  for (const part of parts.slice(0, AT_POST_MAX_GRAPHEMES - 1)) {
+    bytes += Buffer.byteLength(part, "utf8");
+    if (bytes > AT_POST_MAX_BYTES) break;
+    kept += part;
+  }
+  if (!/^\s/u.test(text.slice(kept.length))) {
+    const space = kept.search(/\s\S*$/u);
+    if (space > 0 && kept.length - space <= WORD_CUT_REACH) kept = kept.slice(0, space);
+  }
+  // A link or mention that the cut runs through goes as a whole: half an address leads nowhere.
+  const through = facets.filter((facet) => facet.start < kept.length && facet.end > kept.length).map((facet) => facet.start);
+  if (through.length > 0 && Math.min(...through) > 0) kept = kept.slice(0, Math.min(...through));
+  kept = kept.trimEnd();
+  warnings.push({
+    code: "AT_TEXT_TRUNCATED",
+    message: "The text is longer than the 300 graphemes a Bluesky post can have, so it was shortened there.",
+    lossiness: "minor",
+  });
+  return { text: `${kept}${ellipsis}`, facets: facets.filter((facet) => facet.end <= kept.length) };
 }
 
 export function parseAtUri(
