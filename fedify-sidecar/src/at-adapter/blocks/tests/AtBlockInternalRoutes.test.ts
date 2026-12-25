@@ -9,7 +9,7 @@ const TOKEN = "internal-secret";
 const OWNER = "https://pod.example/alice";
 const LIST = "at://did:plc:listowner/app.bsky.graph.list/3kmod";
 
-function app(overrides: { block?: any } = {}) {
+function app(overrides: { block?: any; tellBlocksChanged?: any } = {}) {
   const server = Fastify();
   const writeService = {
     block: overrides.block ?? vi.fn().mockResolvedValue({ created: true, subjectDid: "did:plc:bob", uri: "at://x", rkey: "3k" }),
@@ -26,7 +26,7 @@ function app(overrides: { block?: any } = {}) {
   const identityRepo = {
     getByCanonicalAccountId: vi.fn(async (id: string) => (id === OWNER ? { atprotoDid: "did:plc:alice" } : null)),
   };
-  registerAtBlockInternalRoutes(server, { bearerToken: TOKEN, writeService, relations, identityRepo: identityRepo as any });
+  registerAtBlockInternalRoutes(server, { bearerToken: TOKEN, writeService, relations, identityRepo: identityRepo as any, tellBlocksChanged: overrides.tellBlocksChanged });
   return { server, writeService, relations };
 }
 
@@ -56,6 +56,21 @@ describe("ATProto block internal routes", () => {
       identityRepo: {} as any,
     });
     expect((await server.inject({ method: "GET", url: "/api/internal/atproto/blocks" })).statusCode).toBe(404);
+  });
+
+  it("pass on whose blocks changed, and say when that failed", async () => {
+    const url = "/api/internal/atproto/blocks/changed";
+    const tellBlocksChanged = vi.fn(async () => undefined);
+    const { server } = app({ tellBlocksChanged });
+    const send = (to: typeof server, payload: object, headers: Record<string, string> = auth) => to.inject({ method: "POST", url, headers, payload });
+    expect((await send(server, { canonicalAccountIds: [OWNER] }, {})).statusCode).toBe(401);
+    expect((await send(server, { canonicalAccountIds: [] })).statusCode).toBe(400);
+    expect(tellBlocksChanged).not.toHaveBeenCalled();
+    expect((await send(server, { canonicalAccountIds: [OWNER, OWNER] })).json()).toEqual({ told: true });
+    expect(tellBlocksChanged).toHaveBeenCalledExactlyOnceWith([OWNER]);
+    expect((await send(app().server, { canonicalAccountIds: [OWNER] })).json()).toEqual({ told: false });
+    const failing = app({ tellBlocksChanged: vi.fn(async () => { throw new Error("away"); }) });
+    expect((await send(failing.server, { canonicalAccountIds: [OWNER] })).statusCode).toBe(502);
   });
 
   it("block, remove, list and describe", async () => {

@@ -262,6 +262,7 @@ import { RedisAtBlockRelationStore } from "./at-adapter/blocks/AtBlockRelationSt
 import { AtBlockWriteService } from "./at-adapter/blocks/AtBlockWriteService.js";
 import { AtBlockPodNotifier } from "./at-adapter/blocks/AtBlockPodNotifier.js";
 import { registerAtBlockInternalRoutes } from "./at-adapter/blocks/AtBlockInternalRoutes.js";
+import { blocksChangedToMemory } from "./at-adapter/blocks/BlocksChangedToMemory.js";
 import { RedisAtListBlockSubscriptionStore } from "./at-adapter/blocks/AtListBlockSubscriptionStore.js";
 import { AtListMembershipResolver } from "./at-adapter/blocks/AtListMembershipResolver.js";
 import { AtRemoteBlockChecker } from "./at-adapter/blocks/AtRemoteBlockChecker.js";
@@ -4403,6 +4404,7 @@ async function main() {
           writeService: atBlockWriteService,
           relations: atBlockRelations,
           identityRepo,
+          tellBlocksChanged: blocksChangedToMemory(resolveMemoryAtWebhookConfig(process.env)),
           preferences: atPreferencesService,
           listMembers: {
             resolveListUri: (input) => atBlockWriteService.resolveListUri(input),

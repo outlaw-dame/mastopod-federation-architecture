@@ -57,7 +57,12 @@ export interface AtRemoteRecordPage {
 }
 
 export interface AtRemoteRepoReader {
-  listRecords(did: string, collection: string, options?: { cursor?: string | null; limit?: number }): Promise<AtRemoteRecordPage>;
+  /** A page of records, by record key: from the last one down, or with `reverse` from the first one up. */
+  listRecords(
+    did: string,
+    collection: string,
+    options?: { cursor?: string | null; limit?: number; reverse?: boolean },
+  ): Promise<AtRemoteRecordPage>;
   /** The record, or null when the repo has no such record. */
   getRecord(did: string, collection: string, rkey: string): Promise<AtRemoteRecord | null>;
 }
@@ -142,7 +147,7 @@ export class HttpAtRemoteRepoReader implements AtRemoteRepoReader {
     this.timeoutMs = Math.min(Math.max(options.timeoutMs ?? 5_000, 500), 30_000);
     this.maxResponseBytes = Math.min(Math.max(options.maxResponseBytes ?? 512 * 1024, 16 * 1024), 4 * 1024 * 1024);
     this.maxInFlight = Math.max(1, options.maxInFlight ?? 16);
-    this.rateLimiter = options.rateLimiter ?? new HostRateLimiter({ capacity: 20, refillPerSecond: 5 });
+    this.rateLimiter = options.rateLimiter ?? new HostRateLimiter({ capacity: 40, refillPerSecond: 8 });
   }
 
   /** How many requests this reader sends at once; more are refused locally. */
@@ -153,7 +158,7 @@ export class HttpAtRemoteRepoReader implements AtRemoteRepoReader {
   async listRecords(
     did: string,
     collection: string,
-    options: { cursor?: string | null; limit?: number } = {},
+    options: { cursor?: string | null; limit?: number; reverse?: boolean } = {},
   ): Promise<AtRemoteRecordPage> {
     const endpoint = await this.endpointFor(did, collection);
     const url = new URL('/xrpc/com.atproto.repo.listRecords', endpoint);
@@ -161,6 +166,7 @@ export class HttpAtRemoteRepoReader implements AtRemoteRepoReader {
     url.searchParams.set('collection', collection);
     url.searchParams.set('limit', String(Math.min(Math.max(Math.trunc(options.limit ?? 100), 1), 100)));
     if (options.cursor) url.searchParams.set('cursor', options.cursor);
+    if (options.reverse) url.searchParams.set('reverse', 'true');
 
     const response = await this.request(url);
     if (response.status < 200 || response.status >= 300) {
