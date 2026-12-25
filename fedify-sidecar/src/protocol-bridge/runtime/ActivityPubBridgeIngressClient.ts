@@ -12,8 +12,15 @@ export interface ActivityPubBridgeIngressClientConfig {
   maxPayloadBytes?: number;
 }
 
+/** What the Pod answers: the ids it gave the activity and its object, or why it needed nothing. */
+export interface ActivityPubBridgeReceipt {
+  activityId?: string;
+  objectId?: string;
+  skipped?: string;
+}
+
 export interface ActivityPubBridgeIngressPort {
-  deliver(event: ActivityPubBridgeIngressEvent): Promise<void>;
+  deliver(event: ActivityPubBridgeIngressEvent): Promise<unknown>;
 }
 
 export interface ActivityPubBridgeIngressResponse {
@@ -52,7 +59,7 @@ export class ActivityPubBridgeIngressClient implements ActivityPubBridgeIngressP
     this.maxPayloadBytes = config.maxPayloadBytes ?? 512_000;
   }
 
-  public async deliver(event: ActivityPubBridgeIngressEvent): Promise<void> {
+  public async deliver(event: ActivityPubBridgeIngressEvent): Promise<ActivityPubBridgeReceipt> {
     const payload = sanitizeJsonObject(
       {
         actorUri: event.actor,
@@ -74,8 +81,7 @@ export class ActivityPubBridgeIngressClient implements ActivityPubBridgeIngressP
     });
 
     if (response.statusCode >= 200 && response.statusCode < 300) {
-      await response.body.text();
-      return;
+      return readReceipt(await response.body.text());
     }
 
     const body = await response.body.text();
@@ -89,6 +95,22 @@ export class ActivityPubBridgeIngressClient implements ActivityPubBridgeIngressP
       transient,
     );
   }
+}
+
+function readReceipt(body: string): ActivityPubBridgeReceipt {
+  let answer: unknown;
+  try {
+    answer = JSON.parse(body);
+  } catch {
+    return {};
+  }
+  if (!answer || typeof answer !== "object") return {};
+  const { activityId, objectId, skipped } = answer as Record<string, unknown>;
+  return {
+    ...(typeof activityId === "string" ? { activityId } : {}),
+    ...(typeof objectId === "string" ? { objectId } : {}),
+    ...(typeof skipped === "string" ? { skipped } : {}),
+  };
 }
 
 function buildEndpointUrl(baseUrl: string, endpointPath: string): string {

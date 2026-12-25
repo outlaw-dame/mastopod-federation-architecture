@@ -284,6 +284,8 @@ import { RedisObservedAtIdentityStore } from "./protocol-bridge/identity/Observe
 import { AtIdentityObservationService } from "./protocol-bridge/identity/AtIdentityObservationService.js";
 import { ApToAtProjectionWorker } from "./protocol-bridge/workers/ApToAtProjectionWorker.js";
 import { AtToApProjectionWorker } from "./protocol-bridge/workers/AtToApProjectionWorker.js";
+import { OwnPostPublisher } from "./protocol-bridge/runtime/OwnPostPublisher.js";
+import { RedisPostLinkStore } from "./protocol-bridge/runtime/PostLinkStore.js";
 import { CanonicalIntentPublisher, CANONICAL_V1_TOPIC } from "./protocol-bridge/canonical/CanonicalIntentPublisher.js";
 import { CanonicalNotificationConsumer } from "./protocol-bridge/notifications/CanonicalNotificationConsumer.js";
 import { registerAtIdentityObservabilityFastifyRoutes } from "./admin/at-observability/fastify-routes.js";
@@ -619,6 +621,14 @@ const config = {
   // Jetstream subscriber never turns on an independent protocol bridge.
   enableProtocolBridgeAtToAp:
     isTrustedAtToApBridgeExplicitlyEnabled(process.env),
+  // Posts our own accounts write in ATProto apps, published by their Pod to
+  // the fediverse. Needs the ActivityPub-to-ATProto side, whose loop guard
+  // keeps them from being written to ATProto again.
+  // OWN_AT_POSTS_TO_FEDIVERSE=false turns it off.
+  enableOwnAtPostsToFediverse:
+    protocolBridgeApToAtEnabled &&
+    process.env["OWN_AT_POSTS_TO_FEDIVERSE"] !== "false" &&
+    !!process.env["ACTIVITYPODS_TOKEN"]?.trim(),
   enableMrfAdminApi: process.env["ENABLE_MRF_ADMIN_API"] === "true",
   enableMrfPolicyRuntime: process.env["ENABLE_MRF_POLICY_RUNTIME"] === "true",
   mrfBootstrapProfile: resolveMrfBootstrapProfile(process.env["MRF_BOOTSTRAP_PROFILE"]),
@@ -4374,10 +4384,12 @@ async function main() {
           config.enableProtocolBridgeApToAt ||
           config.enableProtocolBridgeAtToAp
         ) {
+          const postLinks = new RedisPostLinkStore(atRedis);
           const { translationContext, projectionContext } = createProtocolBridgeContexts(
             identityRepo,
             aliasStore,
             {
+              postLinks,
               localPdsOrigin: config.atOauthResourceServerOrigin,
               // Card images of our own posts: our pinned copy (CardImagePins).
               // On whenever the pipeline's internal API is configured;
@@ -4596,6 +4608,28 @@ async function main() {
                 )
               : undefined,
             apIngressForwarder: bridgeApIngressForwarder,
+            ownPosts: config.enableOwnAtPostsToFediverse
+              ? new OwnPostPublisher({
+                  pod: new ActivityPubBridgeIngressClient({
+                    activityPodsBaseUrl: process.env["ACTIVITYPODS_URL"] || "http://localhost:3000",
+                    bearerToken: process.env["ACTIVITYPODS_TOKEN"] || "",
+                    // The Pod stores, signs and hands the post over for delivery before it answers.
+                    timeoutMs: Math.max(config.protocolBridgeIngressTimeoutMs, 20_000),
+                  }),
+                  links: postLinks,
+                  ledger: projectionLedger,
+                  projectors: new CanonicalToActivityPubProjector({
+                    noteLinkPreviewMode: config.protocolBridgeApNoteLinkPreviewMode,
+                  }),
+                  translationContext,
+                  projectionContext,
+                  failures: atRedis,
+                  logger: {
+                    info: (message, meta) => logger.info(meta || {}, message),
+                    warn: (message, meta) => logger.warn(meta || {}, message),
+                  },
+                })
+              : undefined,
             canonicalNotificationConsumer,
             logger: {
               info: (message, meta) => logger.info(meta || {}, message),
