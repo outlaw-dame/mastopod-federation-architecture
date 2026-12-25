@@ -1,6 +1,6 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { exportJWK, generateKeyPair, SignJWT, type JWK } from 'jose';
-import { oauthScopesAllowRoute, resolveOAuthPdsAccess, splitOAuthScope } from '../OAuthScopePolicy.js';
+import { assertOAuthRepoWrite, oauthScopesAllowRoute, resolveOAuthPdsAccess, splitOAuthScope } from '../OAuthScopePolicy.js';
 import { OAuthTokenVerifier } from '../OAuthTokenVerifier.js';
 import { BackendIntrospectionTokenVerifier } from '../BackendIntrospectionTokenVerifier.js';
 import type { OAuthAsKeyManager } from '../OAuthAsKeyManager.js';
@@ -29,9 +29,28 @@ describe('resolveOAuthPdsAccess (atproto OAuth spec)', () => {
     expect(resolveOAuthPdsAccess([])).toBeNull();
   });
 
-  it('refuses granular-only scopes until they are implemented', () => {
-    expect(resolveOAuthPdsAccess(['atproto', 'blob:*/*'])).toBeNull();
-    expect(resolveOAuthPdsAccess(['atproto', 'repo:app.bsky.feed.post'])).toBeNull();
+  it('keeps a session for repo:, blob: and rpc: grants, never without atproto', () => {
+    for (const grant of ['blob:*/*', 'repo:app.bsky.feed.post', 'rpc:app.bsky.feed.getTimeline?aud=*']) {
+      expect(resolveOAuthPdsAccess(['atproto', grant])).toBe('app_password_restricted');
+      expect(resolveOAuthPdsAccess([grant])).toBeNull();
+    }
+  });
+
+  it('gives nothing for a scope that is malformed or that this server does not serve', () => {
+    for (const scope of [
+      'repo:',
+      'repo:app.bsky.*',
+      'repo:app.bsky.feed.post?action=read',
+      'repo:app.bsky.feed.post?unknown=1',
+      'blob:image',
+      'rpc:*?aud=*',
+      'rpc:app.bsky.feed.getTimeline',
+      'account:email',
+      'identity:handle',
+      'include:app.example.authBasic',
+    ]) {
+      expect(resolveOAuthPdsAccess(['atproto', scope]), scope).toBeNull();
+    }
   });
 
   it('never yields full access for any scope combination', () => {
@@ -82,7 +101,6 @@ describe('identity-scoped OAuth tokens (identity:*)', () => {
     expect(oauthScopesAllowRoute(['atproto', 'transition:generic'], '/xrpc/com.atproto.repo.createRecord')).toBe(true);
     expect(oauthScopesAllowRoute(['atproto', 'transition:generic', 'identity:*'], plc)).toBe(true);
     expect(oauthScopesAllowRoute(['atproto'], plc)).toBe(false);
-    expect(oauthScopesAllowRoute(['atproto', 'repo:app.bsky.feed.post'], '/xrpc/com.atproto.repo.createRecord')).toBe(false);
   });
 });
 
@@ -208,5 +226,69 @@ describe('space-scoped OAuth tokens (space:)', () => {
     expect(oauthScopesAllowRoute(scopes, '/xrpc/com.atproto.repo.uploadBlob')).toBe(false);
     expect(oauthScopesAllowRoute(['atproto', 'space:com.example.group'], '/xrpc/com.atproto.repo.uploadBlob', 'image/png')).toBe(false);
     expect(oauthScopesAllowRoute(scopes, '/xrpc/com.atproto.repo.createRecord')).toBe(false);
+  });
+});
+
+describe('granular OAuth tokens (repo:, blob:, rpc:)', () => {
+  const create = '/xrpc/com.atproto.repo.createRecord';
+  const upload = '/xrpc/com.atproto.repo.uploadBlob';
+
+  it('reach only the methods their grants name', () => {
+    const repo = ['atproto', 'repo:app.bsky.feed.post'];
+    for (const method of ['createRecord', 'putRecord', 'deleteRecord', 'applyWrites']) {
+      expect(oauthScopesAllowRoute(repo, `/xrpc/com.atproto.repo.${method}`)).toBe(true);
+    }
+    for (const route of [
+      upload,
+      '/xrpc/app.bsky.feed.getTimeline',
+      '/xrpc/app.bsky.actor.getPreferences',
+      '/xrpc/chat.bsky.convo.listConvos',
+      '/xrpc/com.atproto.space.createRecord',
+      '/xrpc/com.atproto.identity.signPlcOperation',
+      '/xrpc/com.atproto.repo.listMissingBlobs',
+    ]) {
+      expect(oauthScopesAllowRoute(repo, route, 'image/png'), route).toBe(false);
+    }
+
+    const blob = ['atproto', 'blob:image/*', 'blob:application/x-sqlite3'];
+    expect(oauthScopesAllowRoute(blob, upload, 'image/png')).toBe(true);
+    expect(oauthScopesAllowRoute(blob, upload, 'Application/X-SQLite3; v=1')).toBe(true);
+    expect(oauthScopesAllowRoute(blob, upload, 'video/mp4')).toBe(false);
+    expect(oauthScopesAllowRoute(blob, upload)).toBe(false);
+    expect(oauthScopesAllowRoute(blob, create)).toBe(false);
+  });
+
+  it('an rpc: grant covers its method at its service: the one the header names, or the default', () => {
+    const route = '/xrpc/app.bsky.feed.getTimeline';
+    const bsky = ['atproto', 'rpc:app.bsky.feed.getTimeline?aud=did:web:api.bsky.app%23bsky_appview'];
+    expect(oauthScopesAllowRoute(bsky, route)).toBe(true);
+    expect(oauthScopesAllowRoute(bsky, route, undefined, 'did:web:api.bsky.app#bsky_appview')).toBe(true);
+    expect(oauthScopesAllowRoute(bsky, route, undefined, 'did:web:other.example#bsky_appview')).toBe(false);
+    expect(oauthScopesAllowRoute(bsky, route, undefined, 'nonsense')).toBe(false);
+    expect(oauthScopesAllowRoute(bsky, '/xrpc/app.bsky.actor.getPreferences')).toBe(false);
+    expect(oauthScopesAllowRoute(bsky, '/xrpc/chat.bsky.convo.listConvos')).toBe(false);
+  });
+
+  it('checks each write by collection and action', () => {
+    const may = (scopes: string[] | undefined, collection: string, ...actions: ('create' | 'update' | 'delete')[]) => {
+      try {
+        assertOAuthRepoWrite({ oauthScopes: scopes }, collection, actions);
+        return true;
+      } catch (error) {
+        expect(error).toMatchObject({ status: 403, error: 'ScopeMissingError' });
+        return false;
+      }
+    };
+    const post = 'app.bsky.feed.post';
+    expect(may(undefined, post, 'create')).toBe(true);
+    expect(may(['atproto', 'transition:generic'], post, 'create', 'update')).toBe(true);
+    expect(may(['atproto', `repo:${post}`], post, 'create', 'update')).toBe(true);
+    expect(may(['atproto', `repo:${post}`], 'app.bsky.feed.like', 'create')).toBe(false);
+    expect(may(['atproto', `repo:${post}?action=create`], post, 'create')).toBe(true);
+    expect(may(['atproto', `repo:${post}?action=create`], post, 'create', 'update')).toBe(false);
+    expect(may(['atproto', `repo:${post}?action=create`], post, 'delete')).toBe(false);
+    expect(may(['atproto', 'repo:*?action=delete'], post, 'delete')).toBe(true);
+    expect(may([`repo:${post}`], post, 'create')).toBe(false);
+    expect(may([], post, 'create')).toBe(false);
   });
 });

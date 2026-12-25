@@ -34,6 +34,7 @@ import type {
 } from '../../writes/AtWriteTypes.js';
 import type { AtSessionContext } from '../../auth/AtSessionTypes.js';
 import { isExternalAtprotoBinding } from '../../identity/ExternalAccountMode.js';
+import { assertOAuthRepoWrite } from '../../oauth/OAuthScopePolicy.js';
 
 /**
  * The record with its reply root and parent pointed at the CIDs this batch actually wrote, where they name a record
@@ -96,6 +97,8 @@ export class RepoApplyWritesRoute {
     if (normalizedRepo !== auth.did.toLowerCase() && normalizedRepo !== auth.handle.toLowerCase()) {
       throw XrpcErrors.forbidden(`Cannot write to repo ${repo}: not the authenticated account`);
     }
+    // Every write is checked before any is made.
+    for (const write of writes) assertOAuthRepoWrite(auth, write.input.collection, [write.kind]);
     const binding = this.identityRepo
       ? await this.identityRepo.getByCanonicalAccountId(auth.canonicalAccountId)
       : null;

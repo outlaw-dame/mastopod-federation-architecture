@@ -3,6 +3,7 @@ import type { AtSessionContext } from '../auth/AtSessionTypes.js';
 import type { OAuthTokenPayload, OAuthTokenVerifyResult } from './OAuthTypes.js';
 import { OAuthAsKeyManager } from './OAuthAsKeyManager.js';
 import { DpopVerifier } from './DpopVerifier.js';
+import { parseAuthorizationHeader } from './oauthAuthorizationHeader.js';
 import { resolveOAuthPdsAccess, splitOAuthScope } from './OAuthScopePolicy.js';
 
 export interface OAuthTokenVerifierDeps {
@@ -31,7 +32,7 @@ export class OAuthTokenVerifier implements OAuthAccessTokenVerifier {
     method: string,
     htu: string,
   ): Promise<OAuthTokenVerifyResult> {
-    const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const bearer = parseAuthorizationHeader(authHeader)?.token ?? '';
     if (!bearer) {
       return { session: null, errorCode: 'invalid_token' };
     }

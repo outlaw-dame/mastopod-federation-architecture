@@ -12,7 +12,8 @@
  *     provider's signer builds and signs that token and refuses any other
  *     service or method;
  *   - chat needs full access, as on Bluesky: a password session, or an OAuth
- *     token with transition:chat.bsky. App passwords are refused (this host
+ *     token with transition:chat.bsky or an `rpc:` grant for the method and
+ *     service. App passwords are refused (this host
  *     has no "privileged" app passwords).
  *
  * Bluesky keeps chat messages on its own service; nothing is written to the
@@ -25,6 +26,7 @@
  * never goes out.
  */
 
+import { ScopePermissions } from '@atproto/oauth-scopes';
 import type { AtSessionContext } from '../auth/AtSessionTypes.js';
 
 export const DEFAULT_CHAT_SERVICE_DID = 'did:web:api.bsky.chat';
@@ -47,13 +49,19 @@ const FORWARDED_RESPONSE_HEADERS = [
   'atproto-repo-rev',
 ] as const;
 
+/** One call to a service: the method, and the service as "did#id" (the audience of an `rpc:` grant). */
+export interface AtServiceCall {
+  lxm: string;
+  aud: string;
+}
+
 /** What one pipethrough serves: its methods, its default service, and who may use it. */
 export interface AtServiceProxyKind {
   /** The methods passed on, e.g. chat.bsky.<group>.<method>. */
   lxm: RegExp;
   defaultServiceDid: string;
   defaultServiceId: string;
-  mayUse: (session: AtSessionContext) => boolean;
+  mayUse: (session: AtSessionContext, call: AtServiceCall) => boolean;
   /** Words for this service in error messages, e.g. "chat service". */
   label: string;
   /** Answer when mayUse refuses. */
@@ -64,7 +72,7 @@ export const CHAT_PROXY_KIND: AtServiceProxyKind = {
   lxm: CHAT_LXM_RE,
   defaultServiceDid: DEFAULT_CHAT_SERVICE_DID,
   defaultServiceId: DEFAULT_CHAT_SERVICE_ID,
-  mayUse: (session) => sessionMayUseChat(session),
+  mayUse: (session, call) => sessionMayUseChat(session, call),
   label: 'chat service',
   refusal: 'Chat needs full access: sign in with your password or grant chat access',
 };
@@ -73,9 +81,9 @@ export const APPVIEW_PROXY_KIND: AtServiceProxyKind = {
   lxm: APPVIEW_LXM_RE,
   defaultServiceDid: DEFAULT_APPVIEW_SERVICE_DID,
   defaultServiceId: DEFAULT_APPVIEW_SERVICE_ID,
-  mayUse: (session) => sessionMayUseAppView(session),
+  mayUse: (session, call) => sessionMayUseAppView(session, call),
   label: 'Bluesky app service',
-  refusal: 'Reading through Bluesky needs the atproto and transition:generic access',
+  refusal: 'Reading through Bluesky needs the atproto access with transition:generic or an rpc: grant for this method',
 };
 
 export interface ServiceAuthSigner {
@@ -127,14 +135,15 @@ function headerValue(value: string | string[] | undefined): string | undefined {
 /**
  * Whether this session may use chat. Bluesky treats chat.bsky.* as privileged:
  * full access or a privileged app password, and for OAuth the
- * transition:chat.bsky scope.
+ * transition:chat.bsky scope, or an `rpc:` grant for the call.
  */
-export function sessionMayUseChat(session: AtSessionContext): boolean {
+export function sessionMayUseChat(session: AtSessionContext, call?: AtServiceCall): boolean {
   if (session.oauthScopes) {
     return (
-      session.oauthScopes.includes('atproto') &&
-      session.oauthScopes.includes('transition:generic') &&
-      session.oauthScopes.includes('transition:chat.bsky')
+      (session.oauthScopes.includes('atproto') &&
+        session.oauthScopes.includes('transition:generic') &&
+        session.oauthScopes.includes('transition:chat.bsky')) ||
+      (call !== undefined && oauthScopesAllowServiceCall(session.oauthScopes, call))
     );
   }
   if (session.scope !== 'full') return false;
@@ -143,13 +152,36 @@ export function sessionMayUseChat(session: AtSessionContext): boolean {
 
 /**
  * Whether this session may read through the AppView. Any password or app-password session may, as on Bluesky; an
- * OAuth token needs atproto with transition:generic, the scope the Bluesky app asks for.
+ * OAuth token needs atproto with transition:generic, the scope the Bluesky app asks for, or an `rpc:` grant for the call.
  */
-export function sessionMayUseAppView(session: AtSessionContext): boolean {
+export function sessionMayUseAppView(session: AtSessionContext, call?: AtServiceCall): boolean {
   if (session.oauthScopes) {
-    return session.oauthScopes.includes('atproto') && session.oauthScopes.includes('transition:generic');
+    return (
+      (session.oauthScopes.includes('atproto') && session.oauthScopes.includes('transition:generic')) ||
+      (call !== undefined && oauthScopesAllowServiceCall(session.oauthScopes, call))
+    );
   }
   return session.scope === 'full' || session.scope === 'app_password_restricted';
+}
+
+/** Whether an `rpc:` grant among these scopes covers the call: its method, and its service or any. */
+export function oauthScopesAllowServiceCall(scopes: readonly string[], call: AtServiceCall): boolean {
+  return (
+    scopes.includes('atproto') &&
+    new ScopePermissions(scopes).allowsRpc({ lxm: call.lxm, aud: call.aud } as Parameters<ScopePermissions['allowsRpc']>[0])
+  );
+}
+
+/**
+ * The service call an app.bsky.* or chat.bsky.* route stands for: the service the atproto-proxy header names, else
+ * the one this server uses by default. Null for any other route, or a header that names no service.
+ */
+export function serviceCallOfRoute(path: string, atprotoProxy: string | undefined): AtServiceCall | null {
+  const lxm = path.startsWith('/xrpc/') ? path.slice('/xrpc/'.length) : '';
+  const kind = [APPVIEW_PROXY_KIND, CHAT_PROXY_KIND].find((k) => k.lxm.test(lxm));
+  if (!kind) return null;
+  const target = parseProxyHeader(atprotoProxy, { did: kind.defaultServiceDid, serviceId: kind.defaultServiceId });
+  return target && { lxm, aud: `${target.did}#${target.serviceId}` };
 }
 
 export function parseProxyHeader(
@@ -239,14 +271,14 @@ export class AtChatProxy {
     if (!kind.lxm.test(req.nsid)) {
       return xrpcError(400, 'InvalidRequest', `Not a method of the ${kind.label}`);
     }
-    if (!kind.mayUse(req.session)) {
-      return xrpcError(403, 'InvalidToken', kind.refusal);
-    }
     const target = parseProxyHeader(headerValue(req.headers['atproto-proxy']), {
       did: kind.defaultServiceDid,
       serviceId: kind.defaultServiceId,
     });
     if (!target) return xrpcError(400, 'InvalidRequest', 'Invalid atproto-proxy header');
+    if (!kind.mayUse(req.session, { lxm: req.nsid, aud: `${target.did}#${target.serviceId}` })) {
+      return xrpcError(403, 'InvalidToken', kind.refusal);
+    }
     if (!this.serviceDids.has(target.did)) {
       return xrpcError(400, 'InvalidRequest', `This server passes these calls only to its allowed ${kind.label}`);
     }

@@ -26,6 +26,7 @@ import type {
 } from '../../writes/AtWriteTypes.js';
 import type { AtSessionContext } from '../../auth/AtSessionTypes.js';
 import { isExternalAtprotoBinding } from '../../identity/ExternalAccountMode.js';
+import { assertOAuthRepoWrite } from '../../oauth/OAuthScopePolicy.js';
 
 export class RepoPutRecordRoute {
   constructor(
@@ -39,6 +40,8 @@ export class RepoPutRecordRoute {
   ): Promise<{ headers: Record<string, string>; body: unknown }> {
     const input = this._parseInput(body);
     this._assertRepoOwnership(input.repo, auth);
+    // putRecord makes the record when it isn't there, so it needs both.
+    assertOAuthRepoWrite(auth, input.collection, ['create', 'update']);
 
     const binding = this.identityRepo
       ? await this.identityRepo.getByCanonicalAccountId(auth.canonicalAccountId)
