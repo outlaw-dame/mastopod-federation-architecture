@@ -72,7 +72,7 @@ export interface OriginFetchMeta {
   fetchedAt: number;
   via: "conversation-backfill" | "origin-reconciliation";
   /** How the post was found. */
-  route?: "seed" | "ancestor" | "root" | "context" | "history" | "replies";
+  route?: "seed" | "ancestor" | "root" | "context" | "history" | "replies" | "popular";
   /** The conversation it belongs to (context URI, else the first post's id). */
   threadKey?: string;
   /** Counts as the post's own server states them (`totalItems`). */
@@ -367,44 +367,69 @@ export class RedPandaProducer {
    * partition so that stream consumers can aggregate and deduplicate by key
    * without deserialising the full message body (stream-as-aggregator pattern).
    *
+   * An Undo of an Announce gets that Announce's key, so the Undo lands on the
+   * same partition and is read after the boost it withdraws. This needs the
+   * Announce inline (type Announce with an object). An Undo that names its
+   * Announce only by id carries no object to hash, so it keeps the default
+   * actor key: such an Undo can still be read before its boost when the topic
+   * has more than one partition.
+   *
    * For all other types the key is the actor URI, which preserves per-actor
    * partition locality and ordering guarantees.
    */
   private extractKey(activity: any): string {
-    if (activity.type === "Announce") {
-      const objectUri =
-        typeof activity.object === "string"
-          ? activity.object
-          : typeof activity.object?.id === "string"
-            ? activity.object.id
-            : null;
-      if (objectUri) {
-        const actorUri =
-          typeof activity.actor === "string"
-            ? activity.actor
-            : typeof activity.actor?.id === "string"
-              ? activity.actor.id
-              : null;
-        if (actorUri) {
-          return createHash("sha256")
-            .update(actorUri)
-            .update("::")
-            .update(objectUri)
-            .digest("hex");
-        }
-      }
-    }
-
-    // Default: key by actor URI for per-actor partition locality.
-    if (activity.actor) {
-      const actor = typeof activity.actor === "string" ? activity.actor : activity.actor?.id;
-      if (actor) return actor;
-    }
-
-    if (activity.id) return activity.id;
-
-    return `unknown-${Date.now()}`;
+    return redpandaPartitionKey(activity);
   }
+}
+
+function uriOf(value: unknown): string | null {
+  if (typeof value === "string") return value;
+  if (value && typeof value === "object" && typeof (value as { id?: unknown }).id === "string") {
+    return (value as { id: string }).id;
+  }
+  return null;
+}
+
+function hasType(value: unknown, type: string): boolean {
+  const types = Array.isArray(value) ? value : [value];
+  return types.includes(type);
+}
+
+/** sha256(actor::object) for an Announce, or null when either is missing. */
+function announceKey(announce: any, fallbackActor: unknown): string | null {
+  const objectUri = uriOf(announce?.object);
+  const actorUri = uriOf(announce?.actor) ?? uriOf(fallbackActor);
+  if (!objectUri || !actorUri) return null;
+  return createHash("sha256")
+    .update(actorUri)
+    .update("::")
+    .update(objectUri)
+    .digest("hex");
+}
+
+/** The partition key of an activity on the ActivityPub streams (see RedPandaProducer#extractKey). */
+export function redpandaPartitionKey(activity: any): string {
+  if (hasType(activity?.type, "Announce")) {
+    const key = announceKey(activity, undefined);
+    if (key) return key;
+  }
+
+  if (hasType(activity?.type, "Undo")) {
+    const inner = activity?.object;
+    if (inner && typeof inner === "object" && !Array.isArray(inner) && hasType(inner.type, "Announce")) {
+      // The Announce's own actor is the boost's actor; the Undo's actor stands in when it is left out.
+      const key = announceKey(inner, activity?.actor);
+      if (key) return key;
+    }
+  }
+
+  // Default: key by actor URI for per-actor partition locality.
+  const actor = uriOf(activity?.actor);
+  if (actor) return actor;
+
+  if (activity?.id) return activity.id;
+
+  return `unknown-${Date.now()}`;
 }
 
 // ============================================================================

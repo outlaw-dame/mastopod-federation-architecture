@@ -6,6 +6,7 @@ import type { TranslationContext } from "../ports/ProtocolBridgePorts.js";
 import { DefaultRetryClassifier } from "../workers/Retry.js";
 import type { ApToAtProjectionWorker } from "../workers/ApToAtProjectionWorker.js";
 import type { AtToApProjectionWorker } from "../workers/AtToApProjectionWorker.js";
+import { OwnPostPublisher } from "./OwnPostPublisher.js";
 import type { ActivityPubBridgeIngressPort } from "./ActivityPubBridgeIngressClient.js";
 import { subjectFromRecord, type AtSubject, type AtSubjectIndex } from "./AtSubjectIndex.js";
 import { OutboxIntentDeduper, extractOutboxIntentId } from "../../utils/OutboxIntentDeduper.js";
@@ -55,6 +56,11 @@ export interface ProtocolBridgeRuntimeOptions {
    * so its later delete (which carries no record) can be carried over.
    */
   atSubjectIndex?: AtSubjectIndex;
+  /**
+   * Publishes our own accounts' ATProto posts to the fediverse. Independent of
+   * `enableAtToAp`, and in charge of those posts when both are on.
+   */
+  ownPosts?: Pick<OwnPostPublisher, "publish">;
   /**
    * Optional canonical.v1 notification consumer.
    * When provided, `start()` also starts this consumer and `stop()` also
@@ -125,7 +131,8 @@ export class ProtocolBridgeRuntime {
       );
     }
 
-    if (this.options.config.enableAtToAp && this.options.atToApWorker) {
+    const atToAp = this.options.config.enableAtToAp && this.options.atToApWorker;
+    if (atToAp || this.options.ownPosts) {
       await this.startConsumer(
         `${this.options.config.consumerGroupId}-at-to-ap`,
         this.options.config.atCommitTopic,
@@ -133,7 +140,9 @@ export class ProtocolBridgeRuntime {
           await this.handleAtCommitEvent(value);
         },
       );
+    }
 
+    if (atToAp) {
       const verifiedIngressTopic = this.options.config.atVerifiedIngressTopic?.trim();
       if (
         verifiedIngressTopic &&
@@ -169,6 +178,7 @@ export class ProtocolBridgeRuntime {
     this.logger.info("Protocol bridge runtime started", {
       apToAt: this.options.config.enableApToAt,
       atToAp: this.options.config.enableAtToAp,
+      ownAtPosts: this.options.ownPosts != null,
       apSourceTopic: this.options.config.apSourceTopic,
       atCommitTopic: this.options.config.atCommitTopic,
       atVerifiedIngressTopic: this.options.config.atVerifiedIngressTopic ?? null,
@@ -259,7 +269,8 @@ export class ProtocolBridgeRuntime {
   }
 
   public async handleAtCommitEvent(event: unknown): Promise<void> {
-    if (!this.options.atToApWorker) {
+    const { atToApWorker, ownPosts } = this.options;
+    if (!atToApWorker && !ownPosts) {
       return;
     }
 
@@ -269,7 +280,11 @@ export class ProtocolBridgeRuntime {
     }
 
     for (const op of commit.ops) {
-      await this.options.atToApWorker.process(
+      if (ownPosts && OwnPostPublisher.handles(op)) {
+        await ownPosts.publish(commit, op);
+        continue;
+      }
+      await atToApWorker?.process(
         {
           repoDid: commit.did,
           uri: op.uri ?? `at://${commit.did}/${op.collection}/${op.rkey}`,
@@ -305,9 +320,9 @@ export class ProtocolBridgeRuntime {
     // search and thread views only; bridging them would deliver strangers'
     // posts to followers who never asked for them. Posts taken in only for a
     // followed hashtag reach people through the tag, not through bridging. Starter pack records from such repos are
-    // for the pack index only.
+    // for the pack index only, and the topic sample is for search and suggestions only.
     const admission = event && typeof event === "object" ? (event as Record<string, unknown>)["admission"] : undefined;
-    if (admission === "standard_site" || admission === "thread_backfill" || admission === "followed_tag" || admission === "starter_pack") {
+    if (admission === "standard_site" || admission === "thread_backfill" || admission === "followed_tag" || admission === "starter_pack" || admission === "topic_sample") {
       return;
     }
 
@@ -465,7 +480,7 @@ function unwrapApSourceEvent(event: unknown): ApSourceWrapper | null {
   if (activity && typeof activity === "object" && !Array.isArray(activity)) {
     return {
       activity: activity as Record<string, unknown>,
-      bridge: asActivityPubBridgeMetadata(candidate["bridge"]),
+      bridge: asActivityPubBridgeMetadata(candidate["bridge"]) ?? bridgeOfOutboxEvent(candidate["meta"]),
       outboxIntentId: extractOutboxIntentId(candidate),
     };
   }
@@ -478,6 +493,13 @@ function unwrapApSourceEvent(event: unknown): ApSourceWrapper | null {
   }
 
   return null;
+}
+
+/** The Pod's outbox events say in their meta that a post was written in an ATProto app (atproto-post-receiver). */
+function bridgeOfOutboxEvent(meta: unknown): ActivityPubBridgeMetadata | undefined {
+  return meta && typeof meta === "object"
+    ? asActivityPubBridgeMetadata((meta as Record<string, unknown>)["protocolBridge"])
+    : undefined;
 }
 
 function asAtCommitEvent(event: unknown): AtCommitV1 | null {

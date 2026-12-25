@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'fedify-sidecar/src/search/**'
+      - 'fedify-sidecar/src/discovery/**'
       - 'fedify-sidecar/src/config/**'
       - 'fedify-sidecar/scripts/smoke-opensearch-3-8.ts'
       - 'fedify-sidecar/docker-compose.v6.yml'

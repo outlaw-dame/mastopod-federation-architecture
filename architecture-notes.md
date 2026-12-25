@@ -32,7 +32,10 @@ Core Services:
 - **Tombstones**: Critical for delete/update semantics
 - **PodFeedService**: Returns skeletons (URIs), not full objects
 - **PodHydrationService**: Turns URIs into shaped objects with WAC enforcement
-- **Durable Streams**: Client delivery gateway (SSE + WebSocket)
+- **Durable Streams**: Live updates to apps, over the open [Durable Streams protocol](https://github.com/durable-streams/durable-streams/blob/main/PROTOCOL.md).
+  Memory writes and serves them (AmoreTechLllc/memory: `streams/`, `api/src/services/newPostsStream.ts`), because a
+  timeline has a post only once Memory has stored it. The sidecar's own in-process SSE + WebSocket fan-out was once
+  called Durable Streams too. It isn't that protocol, can't resume, and is off (`ENABLE_PUBLIC_FEED_STREAMS`).
 - **Notification pipeline**: Raw → Grouper → Delivery
 - **Media pipeline**: Router → Image/Video Processor → Blossom Storage
 

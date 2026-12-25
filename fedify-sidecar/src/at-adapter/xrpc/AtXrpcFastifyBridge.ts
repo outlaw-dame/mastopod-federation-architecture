@@ -20,6 +20,14 @@
  * project uses the plain `ws` package.
  */
 
+import {
+  AT_SPACE_GET_ROUTES,
+  AT_SPACE_IMPORT_MAX_BYTES,
+  AT_SPACE_IMPORT_ROUTES,
+  AT_SPACE_POST_ROUTES,
+  AT_SPACE_SERVICE_ROUTES,
+  AtSpaceXrpc,
+} from '../spaces/AtSpaceXrpc.js';
 import type { IncomingMessage } from 'node:http';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { WebSocket } from 'ws';
@@ -30,6 +38,12 @@ import type { AtSessionContext, AtSessionService } from '../auth/AtSessionTypes.
 import type { OAuthAccessTokenVerifier } from '../oauth/OAuthTokenVerifier.js';
 import { OAUTH_IDENTITY_ROUTES, oauthScopesAllowRoute } from '../oauth/OAuthScopePolicy.js';
 import type { CapabilityGateResult } from '../../capabilities/gates.js';
+import {
+  AT_NOTIFICATION_GET_ROUTES,
+  AT_NOTIFICATION_POST_ROUTES,
+  type AtNotificationXrpc,
+} from '../notifications/AtNotificationXrpc.js';
+import type { AtViewerMutes } from '../blocks/AtViewerMutes.js';
 import {
   AT_PRIVATE_STATE_GET_ROUTES,
   AT_PRIVATE_STATE_POST_ROUTES,
@@ -97,6 +111,31 @@ export interface AtXrpcFastifyBridgeOptions {
    * inter-service token for the caller. Omitted: not registered.
    */
   chatProxy?: AtChatProxy;
+
+  /**
+   * app.bsky.* reads (timeline, threads, profiles, search, notifications) passed on to Bluesky's AppView with an
+   * inter-service token, as a PDS does for the Bluesky app. The private state above keeps its own routes and is
+   * never passed on. Omitted: not registered.
+   */
+  appViewProxy?: AtChatProxy;
+
+  /**
+   * The Bluesky app's notification list, unread count and updateSeen, from the account's own Pod (the same list as
+   * every other app), with profiles and records filled in. Omitted: those go on to the AppView with the rest.
+   */
+  notifications?: AtNotificationXrpc;
+
+  /**
+   * The account's mutes (kept in its Pod) marked as viewer.muted on the profile views of AppView answers, so the
+   * Bluesky app hides muted accounts as it does on Bluesky. Omitted: answers go back as they came.
+   */
+  viewerMutes?: AtViewerMutes;
+
+  /**
+   * com.atproto.space.* for our accounts' own repos in permissioned spaces, behind the same authentication as repo
+   * writes. Omitted: not registered.
+   */
+  spaces?: AtSpaceXrpc;
 }
 
 // ---------------------------------------------------------------------------
@@ -105,6 +144,7 @@ export interface AtXrpcFastifyBridgeOptions {
 
 const AUTHENTICATED_POST_ROUTES = new Set([
   '/xrpc/com.atproto.repo.createRecord',
+  '/xrpc/com.atproto.repo.applyWrites',
   '/xrpc/com.atproto.repo.putRecord',
   '/xrpc/com.atproto.repo.deleteRecord',
 ]);
@@ -167,7 +207,7 @@ export function registerAtXrpcRoutes(
         // identity methods check identity:* themselves and answer ScopeMissingError, as the reference PDS does.
         const path = req.url.split('?', 1)[0] ?? '';
         const scopes = oauthResult.session.oauthScopes;
-        if (scopes && !OAUTH_IDENTITY_ROUTES.has(path) && !oauthScopesAllowRoute(scopes, path)) {
+        if (scopes && !OAUTH_IDENTITY_ROUTES.has(path) && !oauthScopesAllowRoute(scopes, path, headerString(req.headers['content-type']))) {
           reply.header('WWW-Authenticate', 'DPoP error="insufficient_scope"');
           reply.status(403).send({
             error: 'InsufficientScope',
@@ -268,6 +308,153 @@ export function registerAtXrpcRoutes(
     });
   }
 
+  // ---- app.bsky.notification.*: the Pod's own list ---------------------------
+
+  if (opts.notifications) {
+    const notifications = opts.notifications;
+    for (const route of AT_NOTIFICATION_GET_ROUTES) {
+      app.get(route, async (req: FastifyRequest, reply: FastifyReply) => {
+        const sessionCtx = await authenticate(req, reply, 'GET');
+        if (!sessionCtx) return reply;
+        const queryIndex = req.url.indexOf('?');
+        const result = await notifications.handle(
+          route,
+          (req.query ?? {}) as Record<string, unknown>,
+          sessionCtx,
+          req.headers,
+          queryIndex === -1 ? '' : req.url.slice(queryIndex + 1),
+        );
+        return reply.status(result.status).headers(result.headers).send(result.body);
+      });
+    }
+    for (const route of AT_NOTIFICATION_POST_ROUTES) {
+      app.post(route, async (req: FastifyRequest, reply: FastifyReply) => {
+        const sessionCtx = await authenticate(req, reply, 'POST');
+        if (!sessionCtx) return reply;
+        const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? (req.body as Record<string, unknown>) : {};
+        const result = await notifications.handle(route, body, sessionCtx, req.headers);
+        return reply.status(result.status).headers(result.headers).send(result.body);
+      });
+    }
+  }
+
+  // ---- app.bsky.*: passed on to the AppView -------------------------------
+
+  if (opts.appViewProxy) {
+    const appViewProxy = opts.appViewProxy;
+    // Served here, never passed on, even where the private-state routes are off.
+    const keptHere = new Set<string>([...AT_PRIVATE_STATE_GET_ROUTES, ...AT_PRIVATE_STATE_POST_ROUTES]);
+    app.route({
+      method: ['GET', 'POST'],
+      url: '/xrpc/app.bsky.*',
+      handler: async (req: FastifyRequest, reply: FastifyReply) => {
+        const nsid = `app.bsky.${(req.params as Record<string, string>)['*'] ?? ''}`;
+        if (keptHere.has(`/xrpc/${nsid}`)) {
+          return reply.status(501).send({ error: 'MethodNotImplemented', message: 'Not served by this server' });
+        }
+        const method = req.method === 'POST' ? 'POST' : 'GET';
+        const sessionCtx = await authenticate(req, reply, method);
+        if (!sessionCtx) return reply;
+        const queryIndex = req.url.indexOf('?');
+        const result = await appViewProxy.handle({
+          method,
+          nsid,
+          rawQuery: queryIndex === -1 ? '' : req.url.slice(queryIndex + 1),
+          body: method === 'POST' ? req.body : undefined,
+          headers: req.headers,
+          session: sessionCtx,
+        });
+        if (opts.viewerMutes && result.status === 200 && Buffer.isBuffer(result.body)) {
+          const marked = await opts.viewerMutes.markBody(
+            sessionCtx.canonicalAccountId,
+            result.body,
+            result.headers['content-type'],
+          );
+          if (marked) return reply.status(200).headers(result.headers).send(marked);
+        }
+        return reply.status(result.status).headers(result.headers).send(result.body);
+      },
+    });
+  }
+
+  // ---- Permissioned spaces: the account's own repos ----------------------
+
+  if (opts.spaces) {
+    const spaces = opts.spaces;
+    for (const route of AT_SPACE_GET_ROUTES) {
+      app.get(route, async (req: FastifyRequest, reply: FastifyReply) => {
+        if (repoCapabilityBlocked(reply)) return reply;
+        const query = Object.fromEntries(
+          Object.entries((req.query ?? {}) as Record<string, unknown>).filter(([, value]) => typeof value === 'string')
+        ) as Record<string, unknown>;
+        // Another member's read, under a space credential from the authority, takes no session.
+        if (AtSpaceXrpc.isCredentialRequest(req.headers)) {
+          const result = await spaces.handleCredentialRead(route, query, req.headers);
+          return reply.status(result.status).headers(result.headers).send(result.body);
+        }
+        const sessionCtx = await authenticate(req, reply, 'GET');
+        if (!sessionCtx) return reply;
+        const result = await spaces.handle(route, query, sessionCtx, req.headers);
+        return reply.status(result.status).headers(result.headers).send(result.body);
+      });
+    }
+    for (const route of AT_SPACE_POST_ROUTES) {
+      app.post(route, async (req: FastifyRequest, reply: FastifyReply) => {
+        if (repoCapabilityBlocked(reply)) return reply;
+        const sessionCtx = await authenticate(req, reply, 'POST');
+        if (!sessionCtx) return reply;
+        let body: unknown = req.body;
+        if (typeof body === 'string') {
+          try {
+            body = JSON.parse(body);
+          } catch {
+            return reply.status(400).send({ error: 'InvalidRequest', message: 'Body must be JSON' });
+          }
+        }
+        const input = body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+        const result = await spaces.handle(route, input, sessionCtx, req.headers);
+        return reply.status(result.status).headers(result.headers).send(result.body);
+      });
+    }
+    // Importing a space's settings or a space repo: the body is a STAR archive, parsed as a Buffer in its own scope.
+    app.register(async (scope) => {
+      scope.removeAllContentTypeParsers();
+      scope.addContentTypeParser('*', { parseAs: 'buffer', bodyLimit: AT_SPACE_IMPORT_MAX_BYTES }, (_req, body, done) =>
+        done(null, body),
+      );
+      for (const route of AT_SPACE_IMPORT_ROUTES) {
+        scope.post(route, async (req: FastifyRequest, reply: FastifyReply) => {
+          if (repoCapabilityBlocked(reply)) return reply;
+          const sessionCtx = await authenticate(req, reply, 'POST');
+          if (!sessionCtx) return reply;
+          const result = await spaces.handleImport(
+            route,
+            Buffer.isBuffer(req.body) ? req.body : undefined,
+            typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : undefined,
+            sessionCtx,
+          );
+          return reply.status(result.status).headers(result.headers).send(result.body);
+        });
+      }
+    });
+    for (const route of AT_SPACE_SERVICE_ROUTES) {
+      app.post(route, async (req: FastifyRequest, reply: FastifyReply) => {
+        if (repoCapabilityBlocked(reply)) return reply;
+        let body: unknown = req.body;
+        if (typeof body === 'string') {
+          try {
+            body = JSON.parse(body);
+          } catch {
+            return reply.status(400).send({ error: 'InvalidRequest', message: 'Body must be JSON' });
+          }
+        }
+        const input = body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+        const result = await spaces.handleService(route, input, req.headers);
+        return reply.status(result.status).headers(result.headers).send(result.body);
+      });
+    }
+  }
+
   // ---- Private per-account state: preferences and mutes -------------------
 
   if (opts.privateState) {
@@ -297,6 +484,8 @@ export function registerAtXrpcRoutes(
         }
         const input = body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
         const result = await privateState.handle(route, input, sessionCtx);
+        // A new mute or unmute shows in the next AppView answer.
+        if (route.includes('.graph.') && result.status < 300) opts.viewerMutes?.forget(sessionCtx.canonicalAccountId);
         return reply.status(result.status).headers(privateState.headers).send(result.body);
       });
     }
@@ -363,8 +552,11 @@ export function registerAtXrpcRoutes(
     '/xrpc/com.atproto.repo.describeRepo',
   ];
 
+  // getBlob's HEAD is its own route: Fastify's automatic HEAD would replace the blob's Content-Length with the
+  // (empty) body's. It is answered from the blob's metadata, without reading the bytes or redirecting.
+  const GET_BLOB = '/xrpc/com.atproto.sync.getBlob';
   for (const route of getRoutes) {
-    app.get(route, async (req: FastifyRequest, reply: FastifyReply) => {
+    app.get(route, route === GET_BLOB ? { exposeHeadRoute: false } : {}, async (req: FastifyRequest, reply: FastifyReply) => {
       const query = Object.fromEntries(
         Object.entries(req.query as Record<string, unknown>).map(([k, v]) => [
           k,
@@ -385,6 +577,16 @@ export function registerAtXrpcRoutes(
         .send(result.body);
     });
   }
+
+  app.head(GET_BLOB, async (req: FastifyRequest, reply: FastifyReply) => {
+    const query = Object.fromEntries(
+      Object.entries(req.query as Record<string, unknown>).map(([k, v]) => [k, typeof v === 'string' ? v : undefined])
+    );
+    const result = await xrpcServer.handleRequest('GET', GET_BLOB, query, req.ip, { head: true });
+    reply.status(result.status).headers(result.headers);
+    // Errors keep their JSON body; a found blob's HEAD keeps the blob's own Content-Length.
+    return result.status >= 400 ? reply.send(result.body) : reply.send();
+  });
 
   // ---- Session creation (unauthenticated POST) ----------------------------
 
@@ -667,4 +869,8 @@ function normalizeIp(value: string): string {
   if (ip.startsWith('[') && ip.includes(']')) ip = ip.slice(1, ip.indexOf(']'));
   if (ip.startsWith('::ffff:') && ip.includes('.')) ip = ip.slice('::ffff:'.length);
   return ip;
+}
+
+function headerString(value: string | string[] | undefined): string | undefined {
+  return Array.isArray(value) ? value[0] : value;
 }

@@ -12,6 +12,12 @@ import { parsePublicHttpUrl, publicDispatcher } from "../../utils/safeHttp.js";
  */
 const MAX_REDIRECTS = 3;
 
+/**
+ * Longest a binary body (a repo CAR of up to 32 MiB) may take while data
+ * keeps arriving. A pause longer than the request timeout ends it sooner.
+ */
+const BYTES_BODY_TIMEOUT_MS = 60_000;
+
 export interface AtIngressHttpClientOptions {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
@@ -23,16 +29,22 @@ export interface AtIngressHttpClientOptions {
 export interface AtIngressJsonRequestOptions {
   accept?: string;
   maxBytes?: number;
+  /** Limit for all attempts, pauses and the body together. */
+  totalTimeoutMs?: number;
 }
 
 export interface AtIngressTextRequestOptions {
   accept?: string;
   maxBytes?: number;
+  /** Limit for all attempts, pauses and the body together. */
+  totalTimeoutMs?: number;
 }
 
 export interface AtIngressBytesRequestOptions {
   accept?: string;
   maxBytes?: number;
+  /** Limit for all attempts, pauses and the body together. */
+  totalTimeoutMs?: number;
 }
 
 export class AtIngressHttpError extends Error {
@@ -83,8 +95,13 @@ export class AtIngressHttpClient {
     url: string,
     options: AtIngressJsonRequestOptions = {},
   ): Promise<Record<string, unknown>> {
-    const response = await this.request(url, options.accept ?? "application/json");
-    const bytes = await readResponseBytes(response, options.maxBytes ?? 256_000);
+    const deadline = deadlineAfter(options.totalTimeoutMs);
+    const response = await this.request(url, options.accept ?? "application/json", deadline);
+    const bytes = await readResponseBytes(response, options.maxBytes ?? 256_000, {
+      url,
+      idleMs: this.timeoutMs,
+      totalMs: Math.min(this.timeoutMs, remainingMs(deadline)),
+    });
 
     try {
       const parsed = JSON.parse(Buffer.from(bytes).toString("utf8"));
@@ -108,8 +125,13 @@ export class AtIngressHttpClient {
     url: string,
     options: AtIngressTextRequestOptions = {},
   ): Promise<string> {
-    const response = await this.request(url, options.accept ?? "text/plain");
-    const bytes = await readResponseBytes(response, options.maxBytes ?? 16_384);
+    const deadline = deadlineAfter(options.totalTimeoutMs);
+    const response = await this.request(url, options.accept ?? "text/plain", deadline);
+    const bytes = await readResponseBytes(response, options.maxBytes ?? 16_384, {
+      url,
+      idleMs: this.timeoutMs,
+      totalMs: Math.min(this.timeoutMs, remainingMs(deadline)),
+    });
     return Buffer.from(bytes).toString("utf8");
   }
 
@@ -117,16 +139,24 @@ export class AtIngressHttpClient {
     url: string,
     options: AtIngressBytesRequestOptions = {},
   ): Promise<Uint8Array> {
-    const response = await this.request(url, options.accept ?? "application/octet-stream");
-    return readResponseBytes(response, options.maxBytes ?? 32 * 1024 * 1024);
+    const deadline = deadlineAfter(options.totalTimeoutMs);
+    const response = await this.request(url, options.accept ?? "application/octet-stream", deadline);
+    return readResponseBytes(response, options.maxBytes ?? 32 * 1024 * 1024, {
+      url,
+      idleMs: this.timeoutMs,
+      totalMs: Math.min(BYTES_BODY_TIMEOUT_MS, remainingMs(deadline)),
+    });
   }
 
-  private async request(url: string, accept: string): Promise<Response> {
+  private async request(url: string, accept: string, deadline = Number.POSITIVE_INFINITY): Promise<Response> {
     let lastError: AtIngressHttpError | null = null;
 
     for (let attempt = 1; attempt <= this.maxAttempts; attempt += 1) {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
+      const timeout = setTimeout(
+        () => controller.abort(),
+        Math.min(this.timeoutMs, remainingMs(deadline)),
+      );
 
       try {
         const response = this.publicOnly
@@ -161,7 +191,9 @@ export class AtIngressHttpClient {
           throw normalized;
         }
 
-        await sleep(fullJitterBackoffMs(attempt, this.baseBackoffMs, this.maxBackoffMs));
+        const pauseMs = fullJitterBackoffMs(attempt, this.baseBackoffMs, this.maxBackoffMs);
+        if (pauseMs >= remainingMs(deadline)) throw normalized;
+        await sleep(pauseMs);
       } finally {
         clearTimeout(timeout);
       }
@@ -201,7 +233,23 @@ export class AtIngressHttpClient {
   }
 }
 
-async function readResponseBytes(response: Response, maxBytes: number): Promise<Uint8Array> {
+function deadlineAfter(totalTimeoutMs: number | undefined): number {
+  return totalTimeoutMs === undefined ? Number.POSITIVE_INFINITY : performance.now() + totalTimeoutMs;
+}
+
+function remainingMs(deadline: number): number {
+  return Math.max(0, deadline - performance.now());
+}
+
+/**
+ * Read a body within limits. The request timeout ends once the headers are
+ * in, so without these a server that stops halfway would hold the caller.
+ */
+async function readResponseBytes(
+  response: Response,
+  maxBytes: number,
+  limits: { url: string; idleMs: number; totalMs: number },
+): Promise<Uint8Array> {
   const contentLengthHeader = response.headers.get("content-length");
   if (contentLengthHeader && /^\d+$/.test(contentLengthHeader)) {
     const contentLength = Number.parseInt(contentLengthHeader, 10);
@@ -220,9 +268,10 @@ async function readResponseBytes(response: Response, maxBytes: number): Promise<
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  const deadline = deadlineAfter(limits.totalMs);
 
   while (true) {
-    const { done, value } = await reader.read();
+    const { done, value } = await readChunk(reader, Math.min(limits.idleMs, remainingMs(deadline)), limits.url);
     if (done) {
       break;
     }
@@ -230,6 +279,7 @@ async function readResponseBytes(response: Response, maxBytes: number): Promise<
     const chunk = value ?? new Uint8Array(0);
     total += chunk.length;
     if (total > maxBytes) {
+      void reader.cancel().catch(() => undefined);
       throw new AtIngressHttpError(
         `Response exceeded byte limit of ${maxBytes}`,
         { retryable: false, code: "BODY_TOO_LARGE" },
@@ -245,6 +295,31 @@ async function readResponseBytes(response: Response, maxBytes: number): Promise<
     offset += chunk.length;
   }
   return combined;
+}
+
+async function readChunk(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  timeoutMs: number,
+  url: string,
+): Promise<{ done: boolean; value?: Uint8Array }> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      reader.read(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new AtIngressHttpError(
+            `Response body timed out while requesting ${redactUrl(url)}`,
+            { retryable: true, code: "TIMEOUT" },
+          ));
+          // Frees the connection; the pending read then ends unobserved.
+          void reader.cancel().catch(() => undefined);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function normalizeHttpError(error: unknown, url: string): AtIngressHttpError {

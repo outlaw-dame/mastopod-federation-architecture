@@ -309,6 +309,13 @@ export const memoryApWebhookDeliveries = new Counter({
   registers: [registry],
 });
 
+export const memoryAtWebhookEvents = new Counter({
+  name: "fedify_memory_at_webhook_events_total",
+  help: "ATProto events passed on to Memory, by outcome (delivered, refused)",
+  labelNames: ["outcome"] as const,
+  registers: [registry],
+});
+
 export const apConversationBackfillPosts = new Counter({
   name: "fedify_ap_conversation_backfill_posts_total",
   help: "Posts handled by conversation backfill, by outcome (published, unchanged, screened, rejected, fetch-failed, known) and how they were found",
@@ -408,6 +415,13 @@ export const atFirehoseFramesBySource = new Counter({
   registers: [registry],
 });
 
+export const atFirehosePrefilter = new Counter({
+  name: "fedify_at_firehose_prefilter_total",
+  help: "Relay frames by what the filter in front of the raw topic did: kept, kept_recent_repo (repo had a kept frame lately), kept_unclassified (no DID or lookup failed), dropped",
+  labelNames: ["outcome"] as const,
+  registers: [registry],
+});
+
 export const atFirehoseOutdatedCursor = new Counter({
   name: "fedify_at_firehose_outdated_cursor_total",
   help: "Times an ATProto relay or PDS said our cursor was older than it keeps, so frames were missed",
@@ -425,6 +439,39 @@ export const atIngressGapRecoveryRepos = new Counter({
 export const atIngressRecoveredRecords = new Counter({
   name: "fedify_at_ingress_recovered_records_total",
   help: "ATProto records published late because a repo rebuild found them written while we weren't listening",
+  registers: [registry],
+});
+
+export const atIngressResyncs = new Counter({
+  name: "fedify_at_ingress_resyncs_total",
+  help: "Background ATProto repo re-syncs by outcome (done, retry with frames parked, backoff, dropped)",
+  labelNames: ["outcome"] as const,
+  registers: [registry],
+});
+
+export const atIngressResyncSeconds = new Histogram({
+  name: "fedify_at_ingress_resync_seconds",
+  help: "Time one background ATProto repo re-sync took to read the repo's head and missed records",
+  buckets: [0.1, 0.5, 2, 5, 15, 30, 60, 120],
+  registers: [registry],
+});
+
+export const atIngressResyncFrames = new Counter({
+  name: "fedify_at_ingress_resync_frames_total",
+  help: "ATProto frames that met a re-sync of their repo (parked, overflow: no room, waiting: next try scheduled)",
+  labelNames: ["outcome"] as const,
+  registers: [registry],
+});
+
+export const atIngressResyncPendingRepos = new Gauge({
+  name: "fedify_at_ingress_resync_pending_repos",
+  help: "ATProto repos waiting for a re-sync or being re-synced",
+  registers: [registry],
+});
+
+export const atIngressResyncParkedBytes = new Gauge({
+  name: "fedify_at_ingress_resync_parked_bytes",
+  help: "Bytes of ATProto frames parked in Redis behind a re-sync",
   registers: [registry],
 });
 
@@ -462,6 +509,13 @@ export const atIngressFollowedTagPosts = new Counter({
   name: "fedify_at_ingress_followed_tag_posts_total",
   help: "New ATProto posts from repos nobody here follows, looked at for followed hashtags: checked (raw scan), candidate (scan matched, sent to verification), kept (verified and tagged)",
   labelNames: ["stage"] as const,
+  registers: [registry],
+});
+
+export const atIngressTopicSamplePosts = new Counter({
+  name: "fedify_at_ingress_topic_sample_posts_total",
+  help: "ATProto posts looked at for the capped topic sample: candidate (sent to verification), ok (taken), and why others were not (seen, total, tag, author, not_sampled, error)",
+  labelNames: ["outcome"] as const,
   registers: [registry],
 });
 
@@ -715,6 +769,7 @@ export const metrics = {
   contentTermDecisions,
   apRelayHydration,
   memoryApWebhookDeliveries,
+  memoryAtWebhookEvents,
   apConversationBackfillPosts,
   apConversationBackfillPasses,
   apConversationBackfillRoutes,
@@ -736,12 +791,18 @@ export const metrics = {
   atIngressRelevanceDecisions,
   atIngressFrameSeconds,
   atIngressRecoveredRecords,
+  atIngressResyncs,
+  atIngressResyncSeconds,
+  atIngressResyncFrames,
+  atIngressResyncPendingRepos,
+  atIngressResyncParkedBytes,
   atFirehoseOutdatedCursor,
   atIngressGapRecoveryRepos,
   atIngressBatchMessages,
   atIngressBatchSeconds,
   atIngressCrossSourceDuplicates,
   atFirehoseFramesBySource,
+  atFirehosePrefilter,
 
   // Origin reconciliation
   originReconciliationJobsTotal,

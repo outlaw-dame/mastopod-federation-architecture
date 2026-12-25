@@ -25,6 +25,16 @@ vi.mock("../../utils/logger.js", () => {
   return { logger, default: logger };
 });
 
+// The fixtures' hosts don't exist. Answer so at once: a real lookup waits on the machine's resolver, and a slow one
+// ran a test past its time limit.
+vi.mock("node:dns/promises", async (original) => {
+  const actual = await original<typeof import("node:dns/promises")>();
+  const lookup = async (host: string) => {
+    throw Object.assign(new Error(`getaddrinfo ENOTFOUND ${host}`), { code: "ENOTFOUND", hostname: host });
+  };
+  return { ...actual, lookup, default: { ...actual, lookup } };
+});
+
 import { describe, it, expect, vi, beforeEach, type MockInstance } from "vitest";
 import { InboundWorker } from "../inbound-worker.js";
 
@@ -572,7 +582,9 @@ describe("D: lifecycle activities correctly update or tombstone streams", () => 
   it.each(SUPPORTED_CREATE_OBJECT_TYPES)(
     "Undo(Create(%s)) → tombstone published for the original object",
     async (objectType) => {
-      const activity = makeActivity("Undo", objectType, "public");
+      // The Undo wraps the Create inline: only an Undo that says it withdraws content tombstones.
+      const create = makeActivity("Create", objectType, "public");
+      const activity = { ...makeActivity("Undo", null, "public"), object: create };
       await setupFixture(activity, ctx);
       await dispatchEvent(activity, ctx);
       assertRouting(ctx, {
@@ -581,7 +593,9 @@ describe("D: lifecycle activities correctly update or tombstone streams", () => 
         inbox: { forwarded: true },
         projection: { attempted: true },
       });
-      expect(ctx.redpanda.publishTombstone).toHaveBeenCalled();
+      expect(ctx.redpanda.publishTombstone).toHaveBeenCalledWith(
+        expect.objectContaining({ objectId: (create["object"] as { id: string }).id }),
+      );
     },
   );
 });

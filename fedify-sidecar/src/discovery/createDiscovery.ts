@@ -6,19 +6,43 @@
  * Settings (all optional; discovery is on by default):
  *   DISCOVERY_APPVIEW_URL     AppView for ATProto profiles (default: AT_THREAD_BACKFILL_APPVIEW_URL, then https://public.api.bsky.app)
  *   DISCOVERY_FEDIDB_POPULAR  false leaves FediDB's popular accounts out
+ *   DISCOVERY_BLUESKY_SUGGESTIONS  false leaves the accounts Bluesky suggests out
+ *   DISCOVERY_BLUESKY_POPULAR  false leaves the listed well-known Bluesky accounts out; see BlueskyPopular
+ *   DISCOVERY_BLUESKY_TRENDS  false leaves Bluesky's own trends out of trending
+ *   DISCOVERY_FEDIVERSE_TRENDS_SERVERS  Mastodon servers whose public trends are read, comma separated (default none); see FediverseTrends
+ *   DISCOVERY_ACTOR_SEARCH_URLS  searchActors addresses to ask, comma separated ("off": none); see PeopleSearch
+ *   DISCOVERY_FEDIVERSE_SEARCH_SERVERS  Mastodon servers asked for people by name, comma separated (default mastodon.social, "off": none); see PeopleSearch
+ *   DISCOVERY_TRENDING_MIN_PEOPLE  different people a hashtag needs in a day to trend or be popular (default 5)
+ *   DISCOVERY_TRENDING_BLOCKED_TAGS  hashtags never shown as trends, comma separated
+ *   DISCOVERY_TOPIC_PICTURES  true also reads the picture of a post with few words; measure only logs what that costs (default off)
+ *   DISCOVERY_TOPIC_MODEL     true sorts posts and hashtags without a telling hashtag with a language model (default off); see TopicModel
  *   DISCOVERY_BUDGET_MS       time allowed for checking accounts per request (default 6000)
  */
+import { safeGet } from "../utils/safeHttp.js";
 import type { PackIndex } from "./PackIndex.js";
 import { PackSuggestions } from "./PackSuggestions.js";
 import { AccountConsentChecker, type ApReader, type AppViewGet, type DiscoveryCache } from "./AccountConsent.js";
+import { AuthorPosts } from "./AuthorPosts.js";
 import { AccountProfiles, type ProfileScreen } from "./AccountProfiles.js";
+import { BlueskyPopular } from "./BlueskyPopular.js";
+import { NetworkSuggestions } from "./NetworkSuggestions.js";
+import { apActorSources, atActorSources, PeopleSearch } from "./PeopleSearch.js";
 import { PopularAccounts } from "./PopularAccounts.js";
+import { FediverseTrends, trendServers } from "./FediverseTrends.js";
+import { FollowLists } from "./FollowLists.js";
+import { type PopularPost, PopularPosts } from "./PopularPosts.js";
+import type { RelayPostCounts } from "./RelayPostCounts.js";
+import type { RelayTagCounts } from "./RelayTagCounts.js";
+import type { RelayTagPosts } from "./RelayTagPosts.js";
+import { TagPosts, type TagPostsRedis } from "./TagPosts.js";
 import { type ContentSearch, SuggestionService } from "./SuggestionService.js";
+import { pictureMode, TopicModel } from "./TopicModel.js";
+import { Trending } from "./Trending.js";
 
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const TIMEOUT_MS = 5000;
 
-type Logger = { warn(message: string, meta?: Record<string, unknown>): void };
+type Logger = { info?(message: string, meta?: Record<string, unknown>): void; warn(message: string, meta?: Record<string, unknown>): void };
 
 /** A GET that returns parsed JSON, refusing redirects, slow answers and bodies over 2 MB. Exported for tests. */
 export async function getJson(url: string, userAgent: string, fetchImpl: typeof fetch = fetch): Promise<unknown> {
@@ -50,12 +74,24 @@ export function appViewGetter(baseUrl: string, userAgent: string, fetchImpl: typ
 export function createDiscovery(options: {
   content: ContentSearch;
   ap: ApReader;
+  /** Reads follow lists, with its own limit per server so they never use up the one above. */
+  followsAp?: ApReader;
   cache: DiscoveryCache;
   userAgent: string;
   /** This server's moderation, applied to every profile answer (domain blocks, subject rules). */
   profileScreen?: ProfileScreen;
   /** Valkey for the pack index (PackIndex); without it there are no pack suggestions. */
   packIndex?: PackIndex | null;
+  /** Hashtags counted across everything the ATProto relays send, for trending. */
+  relayTags?: Pick<RelayTagCounts, "top"> | null;
+  /** Addresses of the newest ATProto posts per hashtag, for opening one. */
+  relayTagPosts?: Pick<RelayTagPosts, "newest"> | null;
+  /** Valkey for the limits on taking in posts with a hashtag; without it none are. */
+  tagPostsRedis?: TagPostsRedis | null;
+  /** The posts most people liked or reposted across the ATProto relays, for popular posts. */
+  relayPosts?: Pick<RelayPostCounts, "top"> | null;
+  /** Has a popular post read from its author's server and passed on to search and the app. */
+  bringPost?: (post: Pick<PopularPost, "protocol" | "uri">) => Promise<unknown>;
   logger?: Logger;
   env?: NodeJS.ProcessEnv;
 }): SuggestionService {
@@ -89,10 +125,99 @@ export function createDiscovery(options: {
       logger: options.logger,
     })
     : null;
+  const servers = trendServers(env);
+  const fediverse = servers.length
+    ? new FediverseTrends({
+      servers,
+      getJson: (url) => getJson(url, options.userAgent),
+      ...(options.profileScreen ? { isDomainBlocked: (host) => options.profileScreen!.isDomainBlocked(host) } : {}),
+      logger: options.logger,
+    })
+    : null;
+  const tagPosts = options.tagPostsRedis && options.bringPost
+    ? new TagPosts({
+      redis: options.tagPostsRedis,
+      relayPosts: options.relayTagPosts,
+      fediverse,
+      consent,
+      ...(options.profileScreen ? { screen: options.profileScreen } : {}),
+      bring: options.bringPost,
+      budgetMs,
+      logger: options.logger,
+    })
+    : null;
+  const authorPosts = options.tagPostsRedis && options.bringPost
+    ? new AuthorPosts({
+      redis: options.tagPostsRedis,
+      ap: options.ap,
+      appView,
+      ...(options.profileScreen ? { screen: options.profileScreen } : {}),
+      bring: options.bringPost,
+      logger: options.logger,
+    })
+    : null;
+  const minPeople = Number.parseInt(env["DISCOVERY_TRENDING_MIN_PEOPLE"] ?? "", 10);
+  const topics = env["DISCOVERY_TOPIC_MODEL"] === "true" ? new TopicModel({
+    cache: options.cache,
+    pictures: pictureMode(env["DISCOVERY_TOPIC_PICTURES"]),
+    getPicture: async (url) => {
+      const response = await safeGet(url, { headers: { accept: "image/webp,image/jpeg,image/png", "user-agent": options.userAgent }, timeoutMs: 5000, maxBytes: 3 * 1024 * 1024 });
+      return response?.statusCode === 200 && !response.truncated && response.contentType.startsWith("image/") ? response.body : null;
+    },
+    logger: options.logger,
+  }) : null;
   return new SuggestionService({
+    network: env["DISCOVERY_BLUESKY_SUGGESTIONS"] === "false"
+      ? null
+      : new NetworkSuggestions({ cache: options.cache, appView, logger: options.logger }),
+    blueskyPopular: env["DISCOVERY_BLUESKY_POPULAR"] === "false"
+      ? null
+      : new BlueskyPopular({ cache: options.cache, appView, logger: options.logger }),
+    people: new PeopleSearch({
+      sources: atActorSources(env, options.userAgent),
+      apSources: apActorSources(env, options.userAgent),
+      content: options.content,
+      consent,
+      profiles,
+      ap: options.ap,
+      appView,
+      popular,
+      ...(options.profileScreen ? { screen: options.profileScreen } : {}),
+      cache: options.cache,
+      budgetMs,
+      logger: options.logger,
+    }),
+    trending: new Trending({
+      content: options.content,
+      cache: options.cache,
+      relayTags: options.relayTags,
+      topics,
+      fediverse,
+      ...(tagPosts ? { onListed: (tags: string[]) => void tagPosts.warm(tags) } : {}),
+      blueskyTrends: env["DISCOVERY_BLUESKY_TRENDS"] === "false" ? null : appView,
+      ...(Number.isFinite(minPeople) && minPeople >= 1 ? { minPeople } : {}),
+      blockedTags: (env["DISCOVERY_TRENDING_BLOCKED_TAGS"] ?? "").split(",").map((tag) => tag.trim()).filter(Boolean),
+      logger: options.logger,
+    }),
+    tagPosts,
+    authorPosts,
+    popularPosts: new PopularPosts({
+      content: options.content,
+      cache: options.cache,
+      consent,
+      appView,
+      relayPosts: options.relayPosts,
+      fediverse,
+      topics,
+      ...(options.profileScreen ? { screen: options.profileScreen } : {}),
+      ...(options.bringPost ? { bring: options.bringPost } : {}),
+      budgetMs,
+      logger: options.logger,
+    }),
     content: options.content,
     consent,
     profiles,
+    followLists: new FollowLists({ ap: options.followsAp ?? options.ap, appView, cache: options.cache, logger: options.logger }),
     popular,
     cache: options.cache,
     packs,

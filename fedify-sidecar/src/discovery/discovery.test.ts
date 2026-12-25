@@ -228,6 +228,44 @@ describe("suggestions", () => {
     expect(search).toHaveBeenCalledTimes(1);
   });
 
+  it("logs totals per network and why accounts were refused, never who they are", async () => {
+    const info = vi.fn();
+    const consent = {
+      checkActor: vi.fn(async () => ({ ok: false as const, reason: "not_indexable" as const })),
+      checkDid: vi.fn(),
+    };
+    const popular = {
+      leads: vi.fn(async () => [{ rank: 1, acct: "p@pop.example", followersCount: 100 }]),
+      actorFor: vi.fn(async () => "https://pop.example/users/p"),
+    };
+    const service = new SuggestionService({
+      content: { search: vi.fn() }, consent: consent as any, popular: popular as any, cache: memoryCache(), logger: { info, warn: vi.fn() },
+    });
+    expect(await service.suggest([], 10, { popularOnly: true })).toEqual([]);
+    expect(info).toHaveBeenCalledWith("discovery: suggestions built", {
+      ap: { checked: 1, accepted: 0, refused: { not_indexable: 1 } },
+      at: { checked: 0, accepted: 0, refused: {} },
+      shown: { ap: 0, at: 0 },
+      withoutPopular: false,
+    });
+    expect(JSON.stringify(info.mock.calls)).not.toContain("pop.example");
+  });
+
+  it("does not keep a list that popular accounts were too slow for", async () => {
+    vi.useFakeTimers();
+    try {
+      const cache = memoryCache();
+      const popular = { leads: vi.fn(() => new Promise<never>(() => undefined)), actorFor: vi.fn() };
+      const service = new SuggestionService({ content: { search: vi.fn() }, consent: {} as any, popular: popular as any, cache });
+      const answer = service.suggest([], 10, { popularOnly: true });
+      await vi.advanceTimersByTimeAsync(4600);
+      expect(await answer).toEqual([]);
+      expect(cache.store.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("returns nothing for no usable tags", async () => {
     const search = vi.fn();
     const service = new SuggestionService({ content: { search }, consent: {} as any, cache: memoryCache() });

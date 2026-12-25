@@ -86,7 +86,7 @@ export interface AtThreadPost {
   counts?: AtPostCounts;
 }
 
-export type AtThreadRoute = "parent" | "root" | "thread" | "quote";
+export type AtThreadRoute = "parent" | "root" | "thread" | "quote" | "popular";
 
 export interface AtThreadBackfillDeps {
   fetchRecord(did: string, collection: string, rkey: string): Promise<AtRecordFetchResult>;
@@ -222,6 +222,11 @@ export class AtThreadBackfill {
     } finally {
       this.quoting--;
     }
+  }
+
+  /** One post by itself (a popular one), read from its author's PDS; not again while it was read recently. */
+  readPost(uri: string): Promise<boolean> {
+    return this.safely(() => this.fetchAndPublish(uri, "popular", undefined));
   }
 
   private async runPass(selfUri: string, refs: { parent: string; root: string }): Promise<number> {

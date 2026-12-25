@@ -364,6 +364,17 @@ export class PublicContentIndexWriter {
 
     // A bridged copy going away removes only that copy; the original stays.
     const copyUri = event.stableDocId.replace(/^(ap|at):/, '');
+    if (event.apDeleter) {
+      const existing = await this.osClient.get(resolvedId);
+      if (existing) {
+        const isThisPost = resolvedId === event.stableDocId || existing.ap?.objectUri === copyUri;
+        // A bridged copy records no author of its own: its server is its owner.
+        const allowed = isThisPost
+          ? deleterOwns(event.apDeleter, existing, copyUri)
+          : sameOrigin(event.apDeleter, copyUri);
+        if (!allowed) return;
+      }
+    }
     if (resolvedId !== event.stableDocId) {
       const holder = await this.osClient.get(resolvedId);
       const copies = holder?.bridge?.copies ?? [];
@@ -570,6 +581,7 @@ export class PublicContentIndexWriter {
           sourceKind: event.sourceKind,
           author: event.author,
           text: event.content.text,
+          ...(foldedText(event.content.text) ? { searchText: foldedText(event.content.text)! } : {}),
           createdAt: event.content.createdAt,
           langs: event.content.langs,
           tags: event.content.tags,
@@ -587,6 +599,8 @@ export class PublicContentIndexWriter {
     if (existingDoc && sameObject) {
       // An edit replaces what the author can change; first-seen time,
       // engagement and protocol presence stay.
+      const folded = foldedText(event.content.text);
+      if (folded || doc.searchText) doc.searchText = folded;
       doc.text = event.content.text;
       doc.langs = event.content.langs;
       doc.tags = event.content.tags;
@@ -739,6 +753,12 @@ function sameContent(existing: PublicContentDocument, event: SearchPublicUpsertV
     (!event.media || (existing.hasMedia === event.media.hasMedia && existing.mediaCount === event.media.mediaCount && same(existing.mediaItems ?? [], event.media.items ?? [])));
 }
 
+/** The text after Unicode NFKC when that changes it, else null. */
+function foldedText(text: string): string | null {
+  const folded = text.normalize('NFKC');
+  return folded === text ? null : folded;
+}
+
 type CopyEntry = NonNullable<NonNullable<PublicContentDocument['bridge']>['copies']>[number];
 type Counts = { likeCount: number; repostCount: number; replyCount: number };
 
@@ -827,7 +847,7 @@ function replacingStandIn(
 ): Partial<PublicContentDocument> {
   const cleared = doc as Record<string, unknown>;
   for (const key of [
-    'contentKind', 'title', 'summary', 'url', 'publicationUri', 'langs', 'tags', 'emojis',
+    'contentKind', 'title', 'summary', 'url', 'publicationUri', 'langs', 'tags', 'emojis', 'searchText',
     'replyToStableId', 'quoteOfStableId', 'canonicalContentId',
   ]) {
     if (cleared[key] === undefined) cleared[key] = null;
@@ -879,4 +899,29 @@ export function tombstoneOf(doc: PublicContentDocument, indexedAt: string): Publ
     isDeleted: true,
     indexedAt,
   };
+}
+
+function originOf(uri: string | undefined): string | null {
+  if (!uri) return null;
+  try {
+    return new URL(uri).origin;
+  } catch {
+    return null;
+  }
+}
+
+function sameOrigin(a: string | undefined, b: string | undefined): boolean {
+  const left = originOf(a);
+  return left !== null && left === originOf(b);
+}
+
+/**
+ * Whether an ActivityPub Delete's sender may remove this document: it wrote
+ * the post, or the document names no ActivityPub author and the sender is on
+ * the post's own server (the rule Mastodon applies to Deletes).
+ */
+export function deleterOwns(deleter: string, doc: PublicContentDocument, objectUri: string): boolean {
+  const author = doc.author?.apUri;
+  if (author) return author === deleter;
+  return sameOrigin(deleter, doc.ap?.objectUri ?? objectUri);
 }

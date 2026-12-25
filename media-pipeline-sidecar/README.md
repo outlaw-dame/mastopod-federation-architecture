@@ -72,7 +72,7 @@ Environment controls:
 - `GIF_AS_VIDEO_ENABLED` (true), `GIF_VIDEO_CRF` (23): our own users' animated GIFs with no transparency are published as a short silent H.264 MP4 (plus the AV1 copy for our apps, no HLS/DASH), marked `presentation: "gif"` so clients autoplay it muted and looping. It is 62–94% smaller than animated WebP and far cheaper to play. GIFs with any transparent pixel, still GIFs and remote GIFs stay animated WebP. Mastodon shows the silent MP4 as "gifv"; Bluesky gets a video embed with `presentation: "gif"`. Misskey and Sharkey show it as an ordinary video.
 - `IMAGE_AVIF_QUALITY` (64), `IMAGE_AVIF_EFFORT` (2): the AVIF copy for our own apps.
 - `ASSET_STORE_COMPRESSION` (true): asset records in Redis are deflated with a built-in dictionary (~75% smaller). Records of either kind are read; `false` writes JSON.
-- `REDPANDA_COMPRESSION` (`gzip`; `zstd`, `none`): compression for media events. Every KafkaJS consumer reads gzip; `zstd` needs Node's built-in zstd and a zstd codec on every consumer.
+- `REDPANDA_COMPRESSION` (`zstd`; `gzip`, `none`): compression for media events. `zstd` needs Node's built-in zstd (it falls back to gzip without it); set `gzip` while any consumer still lacks a zstd decoder.
 - `PDQ_HASH_SERVICE_BASE_URL`: optional PieFed-compatible PDQ hashing service base URL. When set, image jobs call `GET /pdq-hash?image_url=...` and emit raw PDQ hash signals for downstream MRF policy.
 - `PDQ_HASH_SERVICE_BEARER_TOKEN`: optional bearer token sent to the PDQ hash service.
 

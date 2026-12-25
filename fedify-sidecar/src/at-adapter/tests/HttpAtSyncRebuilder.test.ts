@@ -228,7 +228,7 @@ function blocksUrl(cid: string): string {
   return `https://pds.example.com/xrpc/com.atproto.sync.getBlocks?did=did%3Aplc%3Aalice&cids=${cid}`;
 }
 
-function makeRebuilder(fetchImpl: ReturnType<typeof vi.fn>, repoRegistry: AtprotoRepoRegistry, extra: { didFailureCacheTtlMs?: number } = {}) {
+function makeRebuilder(fetchImpl: ReturnType<typeof vi.fn>, repoRegistry: AtprotoRepoRegistry, extra: { didFailureCacheTtlMs?: number; isBlockedHost?: (host: string) => Promise<boolean> } = {}) {
   const identityResolver = new HttpAtIdentityResolver({
     fetchImpl: fetchImpl as unknown as typeof fetch,
     resolveTxtImpl: vi.fn().mockResolvedValue([]),
@@ -303,6 +303,126 @@ async function blockOf(value: unknown): Promise<{ cid: CID; bytes: Uint8Array }>
 function bytes(text: string): Uint8Array {
   return Uint8Array.from(Buffer.from(text, "ascii"));
 }
+
+describe("HttpAtSyncRebuilder background re-syncs", () => {
+  const OLD = "3jzfcijpj2z2a";
+  const NEW = "3jzfcijpj2z3c";
+
+  async function gap(options: {
+    diff?: () => Response | Promise<Response>;
+    /** getLatestCommit names this older commit first. */
+    behind?: number;
+    isBlockedHost?: (host: string) => Promise<boolean>;
+  } = {}) {
+    let behind = options.behind ?? 0;
+    const pair = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    const publicJwk = pair.publicKey.export({ format: "jwk" }) as Record<string, unknown>;
+    const missed = await blockOf({ $type: "app.bsky.feed.post", text: "missed", createdAt: "2026-12-05T11:00:00Z" });
+    const node = await blockOf({ l: null, e: [{ p: 0, k: bytes("app.bsky.feed.post/3jzfcijpj2z2b"), v: missed.cid, t: null }] });
+    const unsigned = { did: DID, version: 3, data: node.cid, rev: NEW, prev: null };
+    const commit = await blockOf({ ...unsigned, sig: signLowS(dagCbor.encode(unsigned), pair.privateKey) });
+    const diffCar = await encodeCar(commit.cid, [commit, node, missed]);
+    const commitCar = await encodeCar(commit.cid, [commit]);
+    const repoRegistry = new InMemoryAtprotoRepoRegistry();
+    await repoRegistry.register({
+      did: DID, rootCid: "bafyold", rev: OLD, commits: [], collections: [], totalRecords: 0, sizeBytes: 0,
+      status: "active", lastCommitAt: "", snapshotAt: "", createdAt: "", updatedAt: "",
+    } as any);
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === PLC) return jsonResponse(didDocument(publicJwk));
+      if (url === LATEST) {
+        if (behind-- > 0) return jsonResponse({ cid: missed.cid.toString(), rev: "3jzfcijpj2z3a" });
+        return jsonResponse({ cid: commit.cid.toString(), rev: NEW });
+      }
+      if (url.includes("com.atproto.sync.getRepo?")) return options.diff ? options.diff() : bytesResponse(diffCar, "application/vnd.ipld.car");
+      if (url === blocksUrl(commit.cid.toString())) return bytesResponse(commitCar, "application/vnd.ipld.car");
+      throw new Error(`Unexpected URL ${url}`);
+    });
+    const rev = async () => (await repoRegistry.getRepoState(DID))?.rev;
+    return { repoRegistry, fetchImpl, rev, rebuilder: makeRebuilder(fetchImpl, repoRegistry, {
+      didFailureCacheTtlMs: 0, ...(options.isBlockedHost ? { isBlockedHost: options.isBlockedHost } : {}),
+    }) };
+  }
+
+  it("publishes the missed records before it moves the head", async () => {
+    const t = await gap();
+    let headWhilePublishing: string | undefined;
+    const result = await t.rebuilder.rebuildRepo(DID, {
+      publishRecovered: async (recovery) => {
+        headWhilePublishing = await t.rev();
+        expect(recovery).toMatchObject({ rev: NEW, truncated: false, records: [{ rkey: "3jzfcijpj2z2b" }] });
+      },
+    });
+    expect(result).toMatchObject({ success: true, rev: NEW });
+    expect(headWhilePublishing).toBe(OLD);
+    expect(await t.rev()).toBe(NEW);
+  });
+
+  it("leaves the head alone when the missed records could not be published", async () => {
+    const t = await gap();
+    const result = await t.rebuilder.rebuildRepo(DID, { publishRecovered: async () => { throw new Error("broker is down"); } });
+    expect(result.success).toBe(false);
+    expect(await t.rev()).toBe(OLD);
+  });
+
+  it("with requireDiff, does not skip missed records because the PDS failed for a moment", async () => {
+    const t = await gap({ diff: () => new Response("busy", { status: 503 }) });
+    expect((await t.rebuilder.rebuildRepo(DID, { requireDiff: true })).success).toBe(false);
+    expect(await t.rev()).toBe(OLD);
+    // Without it (after several tries) the repo is re-anchored so new posts get through.
+    expect(await t.rebuilder.rebuildRepo(DID)).toMatchObject({ success: true, rev: NEW });
+    expect(await t.rev()).toBe(NEW);
+  });
+
+  it("with requireDiff, still re-anchors when the PDS will never give the diff", async () => {
+    const t = await gap({ diff: () => new Response("no", { status: 400 }) });
+    expect(await t.rebuilder.rebuildRepo(DID, { requireDiff: true })).toMatchObject({ success: true, rev: NEW });
+  });
+
+  it("keeps time to re-anchor when the diff never arrives, and stops at its time limit", async () => {
+    const t = await gap({ diff: () => new Response(new ReadableStream(), { status: 200 }) });
+    const started = performance.now();
+    expect(await t.rebuilder.rebuildRepo(DID, { timeoutMs: 600 })).toMatchObject({ success: true, rev: NEW });
+    expect(performance.now() - started).toBeLessThan(600);
+  });
+
+  it("reads the diff again when the account wrote something in between", async () => {
+    const t = await gap({ behind: 1 });
+    const result = await t.rebuilder.rebuildRepo(DID, { requireDiff: true });
+    expect(result).toMatchObject({ success: true, rev: NEW, recoveredSince: OLD, recovered: [{ rkey: "3jzfcijpj2z2b" }] });
+  });
+
+  it("with requireDiff, does not move the head past records it could not read", async () => {
+    const t = await gap({ diff: () => new Response("not a car", { status: 200 }) });
+    expect((await t.rebuilder.rebuildRepo(DID, { requireDiff: true })).success).toBe(false);
+    expect(await t.rev()).toBe(OLD);
+  });
+
+  it("never contacts a blocked PDS host", async () => {
+    const t = await gap({ isBlockedHost: async (host) => host === "pds.example.com" });
+    expect(await t.rebuilder.rebuildRepo(DID)).toEqual({ success: false, reason: "PDS host blocked" });
+    expect(t.fetchImpl.mock.calls.map((call) => String(call[0]))).toEqual([PLC]);
+  });
+
+  it("publishes and stores nothing once its caller may not continue", async () => {
+    const t = await gap();
+    const publishRecovered = vi.fn(async () => undefined);
+    const result = await t.rebuilder.rebuildRepo(DID, { publishRecovered, mayContinue: () => false });
+    expect(result.success).toBe(false);
+    expect(publishRecovered).not.toHaveBeenCalled();
+    expect(await t.rev()).toBe(OLD);
+  });
+
+  it("does not move the head back when verified commits moved it on meanwhile", async () => {
+    const t = await gap();
+    const state = (await t.repoRegistry.getRepoState(DID))!;
+    await t.rebuilder.rebuildRepo(DID, {
+      publishRecovered: async () => { await t.repoRegistry.update({ ...state, rev: "3jzfcijpj2z4a", rootCid: "bafynewer" }); },
+    });
+    expect(await t.repoRegistry.getRepoState(DID)).toMatchObject({ rev: "3jzfcijpj2z4a", rootCid: "bafynewer" });
+  });
+});
 
 describe("HttpAtSyncRebuilder.fetchProvenRecord", () => {
   const RECORD_URL = (rkey: string) =>

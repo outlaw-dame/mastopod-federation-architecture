@@ -208,9 +208,12 @@ function recordTagsMayMatch(blocks: Uint8Array, end: number, tags: ReadonlySet<s
 
 /** Whether a verified app.bsky.feed.post record is tagged (facets or tags) with one of these hashtags. */
 export function recordHasFollowedTag(record: Record<string, unknown> | null | undefined, tags: ReadonlySet<string>): boolean {
-  if (!record || tags.size === 0) return false;
-  for (const tag of [...extractAtprotoTagsFromFacets(record["facets"]), ...extractAtprotoTagsFromRecordTags(record["tags"])]) {
-    if (tags.has(tag.toLowerCase())) return true;
-  }
-  return false;
+  return followedTagsOf(record, tags).length > 0;
+}
+
+/** Those of these hashtags a verified post record is tagged with, without repeats. */
+export function followedTagsOf(record: Record<string, unknown> | null | undefined, tags: ReadonlySet<string>): string[] {
+  if (!record || tags.size === 0) return [];
+  const own = [...extractAtprotoTagsFromFacets(record["facets"]), ...extractAtprotoTagsFromRecordTags(record["tags"])];
+  return [...new Set(own.map((tag) => tag.toLowerCase()))].filter((tag) => tags.has(tag));
 }

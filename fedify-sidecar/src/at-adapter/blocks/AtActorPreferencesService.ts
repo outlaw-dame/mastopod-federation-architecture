@@ -43,6 +43,14 @@ const MAX_BYTES = 128 * 1024;
 const MAX_LABELERS = 100;
 export const CONTENT_LABEL_PREF = 'app.bsky.actor.defs#contentLabelPref';
 export const ADULT_CONTENT_PREF = 'app.bsky.actor.defs#adultContentPref';
+export const MUTED_WORDS_PREF = 'app.bsky.actor.defs#mutedWordsPref';
+// The Pod's keyword filters, shared with Bluesky apps only while the owner has sharing on (lexicon: mutedWord).
+const MAX_MUTED_WORDS = 1000;
+const MAX_MUTED_WORD_CHARS = 10000;
+const MUTED_WORD_TARGETS = new Set(['content', 'tag']);
+const MUTED_WORD_ACTOR_TARGETS = new Set(['all', 'exclude-following']);
+const MUTED_WORD_ID_RE = /^[A-Za-z0-9._:-]{1,64}$/u;
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/u;
 // The Pod keeps at most 150 label preferences and also sends Bluesky's legacy copies of the three global adult
 // labels (nsfw, suggestive, gore), so a full list from Settings is up to 153 items.
 const MAX_CONTENT_LABEL_PREFS = 160;
@@ -213,6 +221,57 @@ export function validatePreferences(input: unknown): AtPreferences {
 }
 
 /** The Pod's label preferences, validated: contentLabelPref items as Bluesky writes them (legacy "show" is ignore). */
+/**
+ * The muted words the Pod sends ({ items: mutedWord[] }), checked as the lexicon describes them: a value, its
+ * targets (content, tag), optionally who it applies to (all, exclude-following), an id and when it ends.
+ */
+function isPodMutedWord(item: Record<string, unknown>): boolean {
+  return typeof item['id'] === 'string' && item['id'].startsWith('apods-');
+}
+
+export function validateMutedWords(input: unknown): Array<Record<string, unknown>> {
+  const record = input && typeof input === 'object' && !Array.isArray(input) ? (input as Record<string, unknown>) : null;
+  const items = record ? record['items'] : undefined;
+  if (!Array.isArray(items)) throw new AtPreferencesError(400, 'InvalidRequest', 'items must be a list of muted words');
+  if (items.length > MAX_MUTED_WORDS) {
+    throw new AtPreferencesError(400, 'InvalidRequest', `at most ${MAX_MUTED_WORDS} muted words`);
+  }
+  return items.map((item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new AtPreferencesError(400, 'InvalidRequest', 'each muted word must be an object');
+    }
+    const word = item as Record<string, unknown>;
+    const value = typeof word['value'] === 'string' ? word['value'].trim() : '';
+    if (!value || value.length > MAX_MUTED_WORD_CHARS) {
+      throw new AtPreferencesError(400, 'InvalidRequest', 'each muted word needs a value');
+    }
+    const targets = Array.isArray(word['targets']) ? word['targets'] : ['content', 'tag'];
+    if (targets.length === 0 || targets.some((target) => typeof target !== 'string' || !MUTED_WORD_TARGETS.has(target))) {
+      throw new AtPreferencesError(400, 'InvalidRequest', 'targets must be content and/or tag');
+    }
+    const out: Record<string, unknown> = { value, targets: [...new Set(targets as string[])] };
+
+    // The Pod names each of its words apods-...: that is how its words are told from the ones apps muted.
+    if (typeof word['id'] !== 'string' || !MUTED_WORD_ID_RE.test(word['id']) || !isPodMutedWord(word)) {
+      throw new AtPreferencesError(400, 'InvalidRequest', 'each muted word needs an id starting apods-');
+    }
+    out['id'] = word['id'];
+    if (word['actorTarget'] !== undefined) {
+      if (typeof word['actorTarget'] !== 'string' || !MUTED_WORD_ACTOR_TARGETS.has(word['actorTarget'])) {
+        throw new AtPreferencesError(400, 'InvalidRequest', 'actorTarget must be all or exclude-following');
+      }
+      out['actorTarget'] = word['actorTarget'];
+    }
+    if (word['expiresAt'] !== undefined) {
+      if (typeof word['expiresAt'] !== 'string' || !ISO_DATE_RE.test(word['expiresAt'])) {
+        throw new AtPreferencesError(400, 'InvalidRequest', 'expiresAt must be a date and time');
+      }
+      out['expiresAt'] = word['expiresAt'];
+    }
+    return out;
+  });
+}
+
 export function validateModerationPreferences(input: unknown): {
   contentLabelPrefs: AtPreferences;
   adultContentEnabled: boolean;
@@ -368,6 +427,41 @@ export class AtActorPreferencesService {
       const changed = before !== JSON.stringify(next.filter(isModeration));
       if (changed) await this.deps.store.put(did, next);
       return { did, contentLabelPrefs: contentLabelPrefs.length, adultContentEnabled, changed };
+    });
+  }
+
+  /**
+   * Internal (ActivityPods Settings): the owner's keyword filters, while they share them with other apps. Replaces
+   * the Pod's muted words (app.bsky.actor.defs#mutedWord, ids starting apods-) with `items`; [] takes them away
+   * when sharing is turned off. Words the account's Bluesky apps muted themselves are kept, as is every other
+   * preference; not announced back (the Pod is the origin).
+   */
+  async setMutedWords(
+    canonicalAccountId: string,
+    input: unknown,
+  ): Promise<{ did: string; mutedWords: number; changed: boolean }> {
+    const binding = await this.requireHostedAccount(canonicalAccountId);
+    const items = validateMutedWords(input);
+    const did = binding.atprotoDid;
+    return this.serialized(did, async () => {
+      const current = await this.readEffectivePreferences(did);
+      const isMutedWords = (pref: Record<string, unknown>) => prefType(pref) === MUTED_WORDS_PREF;
+      // Words the account's own Bluesky apps muted are theirs: only the Pod's (ids starting apods-) are replaced.
+      const kept = current
+        .filter(isMutedWords)
+        .flatMap((pref) => (Array.isArray(pref['items']) ? (pref['items'] as unknown[]) : []))
+        .filter(
+          (item): item is Record<string, unknown> =>
+            !!item && typeof item === 'object' && !isPodMutedWord(item as Record<string, unknown>),
+        );
+      const merged = [...kept, ...items].slice(0, MAX_MUTED_WORDS);
+      const next = validatePreferences([
+        ...current.filter((pref) => !isMutedWords(pref)),
+        ...(merged.length > 0 ? [{ $type: MUTED_WORDS_PREF, items: merged }] : []),
+      ]);
+      const changed = JSON.stringify(current.filter(isMutedWords)) !== JSON.stringify(next.filter(isMutedWords));
+      if (changed) await this.deps.store.put(did, next);
+      return { did, mutedWords: items.length, changed };
     });
   }
 

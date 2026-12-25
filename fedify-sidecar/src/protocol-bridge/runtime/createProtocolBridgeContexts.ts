@@ -10,6 +10,7 @@ import type {
 } from "../ports/ProtocolBridgePorts.js";
 import type { CanonicalActorRef } from "../canonical/CanonicalActorRef.js";
 import type { CanonicalObjectRef } from "../canonical/CanonicalObjectRef.js";
+import { httpId, type PostLinkStore } from "./PostLinkStore.js";
 
 export interface ProtocolBridgeContexts {
   translationContext: TranslationContext;
@@ -41,6 +42,8 @@ export interface ProtocolBridgeContextOptions {
    * the network it wasn't written on (BridgedTargetResolver).
    */
   bridgedTargets?: (ref: CanonicalObjectRef) => Promise<CanonicalObjectRef>;
+  /** The ActivityPub ids of posts our accounts wrote in ATProto apps (OwnPostPublisher). */
+  postLinks?: PostLinkStore;
 }
 
 export function createProtocolBridgeContexts(
@@ -55,12 +58,28 @@ export function createProtocolBridgeContexts(
       return mergeActorRef(ref, binding);
     },
     resolveObjectRef: async (ref: CanonicalObjectRef) => {
-      const alias = await resolveAlias(aliasStore, ref);
+      const links = options.postLinks;
+      const givenApId = httpId(ref.activityPubObjectId) ?? httpId(ref.canonicalObjectId);
+      const link = links
+        ? (givenApId ? await links.byActivityPubId(givenApId) : null) ?? (ref.atUri ? await links.byAtUri(ref.atUri) : null)
+        : null;
+      const alias = link ? await aliasStore.getByCanonicalRefId(link.canonicalRefId) : await resolveAlias(aliasStore, ref);
+      if (link) {
+        return {
+          canonicalObjectId: link.canonicalRefId,
+          atUri: link.atUri,
+          cid: ref.cid ?? alias?.cid ?? null,
+          activityPubObjectId: link.activityPubObjectId,
+          canonicalUrl: ref.canonicalUrl ?? alias?.canonicalUrl ?? null,
+        };
+      }
       return {
         canonicalObjectId: alias?.canonicalRefId ?? ref.canonicalObjectId,
         atUri: ref.atUri ?? alias?.atUri ?? null,
         cid: ref.cid ?? alias?.cid ?? null,
-        activityPubObjectId: ref.activityPubObjectId ?? alias?.activityPubObjectId ?? null,
+        activityPubObjectId: ref.activityPubObjectId ?? alias?.activityPubObjectId
+          // A post written to the Pod is filed under its ActivityPub id.
+          ?? (links ? httpId(alias?.canonicalRefId) : null),
         canonicalUrl: ref.canonicalUrl ?? alias?.canonicalUrl ?? null,
       };
     },
@@ -161,13 +180,7 @@ async function resolveAlias(
     return null;
   }
 
-  const aliases = await aliasStore.listByDid(parsed.did);
-  return aliases.find(
-    (alias) =>
-      alias.collection === parsed.collection &&
-      alias.rkey === parsed.rkey &&
-      !alias.deletedAt,
-  ) ?? null;
+  return aliasStore.getByRecord(parsed.did, parsed.collection, parsed.rkey);
 }
 
 function parseAtUri(atUri: string): { did: string; collection: string; rkey: string } | null {

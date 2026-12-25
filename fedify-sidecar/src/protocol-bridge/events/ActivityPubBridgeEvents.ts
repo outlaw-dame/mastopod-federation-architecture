@@ -9,6 +9,8 @@ export interface ActivityPubBridgeMetadata {
   sourceProtocol: ProtocolName;
   provenance: CanonicalProvenance;
   activityPubHints?: ActivityPubBridgeActivityHints;
+  /** The post's ids on the ATProto side (own accounts' posts, OwnPostPublisher). */
+  object?: { canonicalRefId: string; atUri?: string };
 }
 
 export interface ActivityPubBridgeIngressEvent {

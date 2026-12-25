@@ -80,6 +80,10 @@ export const PublicContentMapping = {
         doc_values: false,
       },
 
+      // The text after Unicode NFKC, only where that changes it (full-width letters, styled alphabets,
+      // ligatures), so those posts are found by what people type. Never shown.
+      searchText: { type: 'text', analyzer: 'content_text_analyzer' },
+
       // Long-form documents (standard.site): kind, headline, standfirst and
       // the public address of the page. Posts leave these out.
       contentKind: { type: 'keyword' },

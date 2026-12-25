@@ -166,8 +166,11 @@ export class ApSearchProjector {
 
     // Determine stable ID
     const isLocal = event.origin === 'local';
+    // A post written in an ATProto app is one document with its ATProto side, which is filed under the alias's id.
+    const atRefId = isLocal ? event.meta?.protocolBridge?.object?.canonicalRefId : undefined;
+    const canonicalContentId = typeof atRefId === 'string' && atRefId ? atRefId : objectUri;
     const stableDocId = isLocal && identity.canonicalId
-      ? SearchDocIdStrategy.forLocal(objectUri) // In a real system, we'd map AP URI to Canonical ID here
+      ? SearchDocIdStrategy.forLocal(canonicalContentId)
       : SearchDocIdStrategy.forRemoteAp(objectUri);
 
     // Strip HTML from content
@@ -196,7 +199,7 @@ export class ApSearchProjector {
     const upsert: SearchPublicUpsertV1 = {
       upsertKind: 'full',
       stableDocId,
-      canonicalContentId: isLocal ? objectUri : undefined, // Simplified for Phase 5.25
+      canonicalContentId: isLocal ? canonicalContentId : undefined,
       protocolSource: 'ap',
       sourceKind: isLocal ? 'local' : 'remote',
       ap: {
@@ -266,11 +269,16 @@ export class ApSearchProjector {
     // so we emit with the AP-based stable ID. The IndexWriter will need to handle this.
     const stableDocId = SearchDocIdStrategy.forRemoteAp(objectUri);
 
+    // A tombstone without its sender can't be checked against the post's
+    // author, so it removes nothing.
+    if (typeof event.actorUri !== 'string' || event.actorUri.length === 0) return;
+
     const del: SearchPublicDeleteV1 = {
       stableDocId,
       reason: 'ap_tombstone',
       deleteMode: 'soft',
-      deletedAt: new Date().toISOString()
+      deletedAt: new Date().toISOString(),
+      apDeleter: event.actorUri,
     };
 
     await this.eventPublisher.publish('search.public.delete.v1', del as any);

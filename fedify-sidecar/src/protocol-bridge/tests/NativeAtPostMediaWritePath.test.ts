@@ -296,8 +296,7 @@ describe("native AT post media write path", () => {
       projectionWorker: projectionWorker as any,
       aliasStore: {
         ...aliasStore,
-        listByDid: vi.fn().mockResolvedValue([
-          {
+        getByRecord: vi.fn().mockResolvedValue({
             canonicalRefId: "post-local-1",
             canonicalType: "post",
             did: "did:plc:alice",
@@ -306,8 +305,7 @@ describe("native AT post media write path", () => {
             atUri: "at://did:plc:alice/app.bsky.feed.post/3klocal-video",
             createdAt: "2026-04-03T16:00:00.000Z",
             updatedAt: "2026-04-03T16:00:00.000Z",
-          },
-        ]),
+          }),
       } as any,
       resultStore: resultStore as any,
       identityRepo: identityRepo as any,

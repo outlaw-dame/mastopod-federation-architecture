@@ -69,6 +69,11 @@ export interface PodRepoWriteResult {
 export interface PodRepoApplyWritesResult {
   commit: { cid: string; rev: string };
   results: PodRepoWriteResult[];
+  /**
+   * at:// URIs the same commit deleted besides the requested writes: the shard keeps one follow, block, like or
+   * repost per subject, so a new one replaces earlier copies.
+   */
+  removed?: string[];
 }
 
 export interface PodRepoHead {
@@ -166,6 +171,83 @@ export interface PodRepoClient {
   ): Promise<Response>;
   /** Whether every shard of the map is configured, reachable and accepts our token. */
   checkReady(): Promise<PodRepoReadiness>;
+  /**
+   * Permissioned spaces, member side: one internal method of the Pod's repository (`space*`, activity-pods
+   * lib/atproto-repo/space-repo.mts). Writes are sent once; reads may be retried.
+   */
+  spaceCall(did: string, method: PodSpaceMethod, input: Record<string, unknown>): Promise<Record<string, unknown>>;
+  /** The account's repo in a space as a STAR archive, with the commit's rev and any MAC headers. */
+  spaceGetRepo(did: string, input: { space: string; acceptSignature?: string }): Promise<PodSpaceStar>;
+  /** A space the account governs: its settings, members and writer set as a STAR archive (atproto-space-meta). */
+  spaceExportMeta(did: string, input: { space: string }): Promise<Buffer>;
+  /** Import a space's settings or the account's repo in a space from a STAR archive (sent once). */
+  spaceImport(did: string, method: 'spaceImportMeta' | 'spaceImportRepo', star: Uint8Array): Promise<Record<string, unknown>>;
+}
+
+export type PodSpaceMethod =
+  | 'spaceApplyWrites'
+  | 'spaceClearRecords'
+  | 'spaceGetRecord'
+  | 'spaceListRecords'
+  | 'spaceGetLatestCommit'
+  | 'spaceListRepoOps'
+  | 'spaceListSpaces'
+  | 'spaceCreate'
+  | 'spaceUpdate'
+  | 'spaceDelete'
+  | 'spaceSetHidden'
+  | 'spacePutMembers'
+  | 'spaceRemoveMembers'
+  | 'spaceRecordWriter'
+  | 'spaceRemoveWriter'
+  | 'spacePutNotifyRegistration'
+  | 'spaceClaimNotifyTargets'
+  | 'spaceGet'
+  | 'spaceListMembers'
+  | 'spaceGetMember'
+  | 'spaceListWriters'
+  | 'spaceSyncState'
+  | 'spaceHasBlob'
+  | 'spaceListBlobs';
+
+const POD_SPACE_WRITES = new Set<PodSpaceMethod>([
+  'spaceApplyWrites',
+  'spaceClearRecords',
+  // The spaces an account governs (space-authority.mts).
+  'spaceCreate',
+  'spaceUpdate',
+  'spaceSetHidden',
+  'spaceDelete',
+  'spacePutMembers',
+  'spaceRemoveMembers',
+  'spaceRecordWriter',
+  'spaceRemoveWriter',
+  'spacePutNotifyRegistration',
+  'spaceClaimNotifyTargets',
+]);
+const POD_SPACE_READS = new Set<PodSpaceMethod>([
+  'spaceGetRecord',
+  'spaceListRecords',
+  'spaceGetLatestCommit',
+  'spaceListRepoOps',
+  'spaceListSpaces',
+  'spaceGet',
+  'spaceListMembers',
+  'spaceGetMember',
+  'spaceListWriters',
+  'spaceSyncState',
+  'spaceHasBlob',
+  'spaceListBlobs',
+]);
+/** Largest space repo export read from a shard; the shard refuses one above 32 MiB. */
+const MAX_SPACE_STAR_BYTES = 33 * 1024 * 1024;
+/** Largest space settings export read from a shard; the shard refuses one above 16 MiB. */
+const MAX_SPACE_META_BYTES = 17 * 1024 * 1024;
+
+export interface PodSpaceStar {
+  rev: string;
+  star: Buffer;
+  macHeaders?: Record<string, string>;
 }
 
 /** An error answered by (or about) the repository service. `error` is the XRPC error name where one exists. */
@@ -290,7 +372,9 @@ export class HttpPodRepoClient implements PodRepoClient {
       typeof result.commit?.cid !== 'string' ||
       typeof result.commit?.rev !== 'string' ||
       !Array.isArray(result.results) ||
-      result.results.length !== input.writes.length
+      result.results.length !== input.writes.length ||
+      (result.removed !== undefined &&
+        (!Array.isArray(result.removed) || result.removed.some((uri) => typeof uri !== 'string')))
     ) {
       throw new PodRepoError(502, 'InternalServerError', 'Repository service answered applyWrites with an unexpected shape');
     }
@@ -383,6 +467,161 @@ export class HttpPodRepoClient implements PodRepoClient {
   ): Promise<PodRepoCarStream> {
     const checked = this.checkDid(did);
     return this.openCarStream(checked, 'getRecordProof', { did: checked, collection, rkey }, options.signal);
+  }
+
+  // -------------------------------------------------------------------------
+  // Permissioned spaces (member side)
+  // -------------------------------------------------------------------------
+
+  public async spaceCall(
+    did: string,
+    method: PodSpaceMethod,
+    input: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const checked = this.checkDid(did);
+    let result: unknown;
+    if (POD_SPACE_WRITES.has(method)) {
+      // A space write carries no idempotency key, so it is sent once: only a shard that refused it before doing
+      // anything (RepoBusy and the like) is asked again, never one that may have committed it and then timed out.
+      result = await this.withRetries(checked, method, async () => {
+        const signal = AbortSignal.timeout(this.writeTimeoutMs);
+        let response: Response;
+        try {
+          response = await this.send(checked, method, {
+            method: 'POST',
+            body: JSON.stringify({ ...input, did: checked }),
+            signal,
+          });
+        } catch (error) {
+          // A refusal the shard answered (RepoBusy and the like) did nothing and may be retried; a request that may
+          // have reached the shard before failing is not.
+          if (error instanceof PodRepoError && (error as PodRepoError & { transport?: boolean }).transport) {
+            throw new PodRepoError(error.status, error.error, error.message, false);
+          }
+          throw error;
+        }
+        try {
+          return await this.readJson(response);
+        } catch (error) {
+          if (abortReason(error)) throw new PodRepoError(504, 'ShardTimeout', 'Repository shard did not answer in time');
+          throw error;
+        }
+      });
+    } else if (POD_SPACE_READS.has(method)) {
+      const query: Record<string, string> = { did: checked };
+      for (const [key, value] of Object.entries(input)) {
+        if (value === undefined || value === null || key === 'did') continue;
+        query[key] = String(value);
+      }
+      result = await this.callJson<unknown>(checked, method, { query });
+    } else {
+      throw new PodRepoError(400, 'InvalidRequest', 'Unknown space method');
+    }
+    if (result === null) return {};
+    if (!result || typeof result !== 'object' || Array.isArray(result)) {
+      throw new PodRepoError(502, 'InternalServerError', `Repository service answered ${method} with an unexpected shape`);
+    }
+    return result as Record<string, unknown>;
+  }
+
+  public async spaceGetRepo(did: string, input: { space: string; acceptSignature?: string }): Promise<PodSpaceStar> {
+    const checked = this.checkDid(did);
+    return this.withRetries(checked, 'spaceGetRepo', async () => {
+      const signal = AbortSignal.timeout(this.streamHeadersTimeoutMs);
+      const response = await this.send(checked, 'spaceGetRepo', {
+        query: {
+          did: checked,
+          space: input.space,
+          ...(input.acceptSignature ? { acceptSignature: input.acceptSignature } : {}),
+        },
+        signal,
+        accept: 'application/vnd.dasl.star',
+      });
+      const rev = response.headers.get('atproto-space-rev') ?? '';
+      if (!/^[a-z2-7]{13}$/.test(rev)) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new PodRepoError(502, 'InternalServerError', 'Repository service answered spaceGetRepo without its rev');
+      }
+      let macHeaders: Record<string, string> | undefined;
+      const rawMac = response.headers.get('x-space-mac-headers');
+      if (rawMac) {
+        try {
+          const parsed = JSON.parse(rawMac) as unknown;
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object');
+          macHeaders = Object.fromEntries(
+            Object.entries(parsed as Record<string, unknown>).filter(([, value]) => typeof value === 'string'),
+          ) as Record<string, string>;
+        } catch {
+          await response.body?.cancel().catch(() => undefined);
+          throw new PodRepoError(502, 'InternalServerError', 'Repository service answered unreadable MAC headers');
+        }
+      }
+      let star: Buffer;
+      try {
+        star = Buffer.from(await readBoundedBytes(response, MAX_SPACE_STAR_BYTES));
+      } catch (error) {
+        if (abortReason(error)) throw new PodRepoError(503, 'ShardUnavailable', 'Repository shard did not answer in time', true);
+        throw error;
+      }
+      return { rev, star, ...(macHeaders ? { macHeaders } : {}) };
+    });
+  }
+
+  public async spaceExportMeta(did: string, input: { space: string }): Promise<Buffer> {
+    const checked = this.checkDid(did);
+    return this.withRetries(checked, 'spaceExportMeta', async () => {
+      const signal = AbortSignal.timeout(this.streamHeadersTimeoutMs);
+      const response = await this.send(checked, 'spaceExportMeta', {
+        query: { did: checked, space: input.space },
+        signal,
+        accept: 'application/vnd.dasl.star',
+      });
+      try {
+        return Buffer.from(await readBoundedBytes(response, MAX_SPACE_META_BYTES));
+      } catch (error) {
+        if (abortReason(error)) throw new PodRepoError(503, 'ShardUnavailable', 'Repository shard did not answer in time', true);
+        throw error;
+      }
+    });
+  }
+
+  public async spaceImport(
+    did: string,
+    method: 'spaceImportMeta' | 'spaceImportRepo',
+    star: Uint8Array,
+  ): Promise<Record<string, unknown>> {
+    const checked = this.checkDid(did);
+    const limit = method === 'spaceImportMeta' ? MAX_SPACE_META_BYTES : MAX_SPACE_STAR_BYTES;
+    if (star.length > limit) throw new PodRepoError(413, 'PayloadTooLarge', 'Archive too large');
+    // An import replaces state, so like a space write it is sent once: only a refusal before anything was done is retried.
+    const result = await this.withRetries(checked, method, async () => {
+      const signal = AbortSignal.timeout(this.writeTimeoutMs);
+      let response: Response;
+      try {
+        response = await this.send(checked, method, {
+          method: 'POST',
+          query: { did: checked },
+          body: star,
+          contentType: 'application/vnd.dasl.star',
+          signal,
+        });
+      } catch (error) {
+        if (error instanceof PodRepoError && (error as PodRepoError & { transport?: boolean }).transport) {
+          throw new PodRepoError(error.status, error.error, error.message, false);
+        }
+        throw error;
+      }
+      try {
+        return await this.readJson(response);
+      } catch (error) {
+        if (abortReason(error)) throw new PodRepoError(504, 'ShardTimeout', 'Repository shard did not answer in time');
+        throw error;
+      }
+    });
+    if (!result || typeof result !== 'object' || Array.isArray(result)) {
+      throw new PodRepoError(502, 'InternalServerError', `Repository service answered ${method} with an unexpected shape`);
+    }
+    return result as Record<string, unknown>;
   }
 
   public shardIds(): string[] {
@@ -632,7 +871,8 @@ export class HttpPodRepoClient implements PodRepoClient {
     request: {
       method?: 'GET' | 'POST';
       query?: Record<string, string>;
-      body?: string;
+      body?: string | Uint8Array;
+      contentType?: string;
       signal: AbortSignal;
       accept?: string;
     },
@@ -646,7 +886,8 @@ export class HttpPodRepoClient implements PodRepoClient {
     request: {
       method?: 'GET' | 'POST';
       query?: Record<string, string>;
-      body?: string;
+      body?: string | Uint8Array;
+      contentType?: string;
       signal: AbortSignal;
       accept?: string;
     },
@@ -660,19 +901,22 @@ export class HttpPodRepoClient implements PodRepoClient {
         headers: {
           authorization: `Bearer ${this.token}`,
           accept: request.accept ?? 'application/json',
-          ...(request.body !== undefined ? { 'content-type': 'application/json' } : {}),
+          ...(request.body !== undefined ? { 'content-type': request.contentType ?? 'application/json' } : {}),
         },
-        ...(request.body !== undefined ? { body: request.body } : {}),
+        ...(request.body !== undefined ? { body: request.body as BodyInit } : {}),
         redirect: 'error',
         signal: request.signal,
       });
     } catch (error) {
-      throw new PodRepoError(
+      const failure = new PodRepoError(
         503,
         'ShardUnavailable',
         abortReason(error) || request.signal.aborted ? 'Repository shard did not answer in time' : 'Repository shard is unreachable',
         true,
       );
+      // The request may or may not have reached the shard: a caller that must not repeat a write reads this.
+      (failure as PodRepoError & { transport?: boolean }).transport = true;
+      throw failure;
     }
     if (!response.ok) throw await this.errorFrom(response);
     return response;
@@ -738,6 +982,29 @@ function isOptionalStatus(value: unknown): value is string | null | undefined {
 }
 
 /** Read a response body as text, refusing more than `maxBytes`. */
+async function readBoundedBytes(response: Response, maxBytes: number): Promise<Uint8Array> {
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new PodRepoError(502, 'InternalServerError', 'Repository service answer is too large');
+  }
+  if (!response.body) return new Uint8Array();
+  const reader = response.body.getReader();
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw new PodRepoError(502, 'InternalServerError', 'Repository service answer is too large');
+    }
+    parts.push(value);
+  }
+  return Buffer.concat(parts);
+}
+
 async function readBounded(response: Response, maxBytes: number): Promise<string> {
   const declared = Number(response.headers.get('content-length'));
   if (Number.isFinite(declared) && declared > maxBytes) {

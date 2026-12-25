@@ -545,21 +545,22 @@ describe('Phase 5.5 Acceptance Tests', () => {
 
       await verifier.handleRawEvent(envelope);
 
-      expect(syncRebuilder.rebuildRepo).toHaveBeenCalledWith('did:plc:testactor123', {
+      expect(syncRebuilder.rebuildRepo).toHaveBeenCalledWith('did:plc:testactor123', expect.objectContaining({
         source: 'wss://relay.bsky.network',
-      });
+      }));
       // #sync must NOT be forwarded to at.ingress.v1
       expect(eventPublisher.publish).not.toHaveBeenCalledWith('at.ingress.v1', expect.anything());
     });
 
     it('publishes the records a rebuild found written during a gap, marked recovered', async () => {
-      syncRebuilder.rebuildRepo = vi.fn().mockResolvedValue({
-        success: true,
-        rev: '3jzfcijpj2z3c',
-        recovered: [{
-          collection: 'app.bsky.feed.post', rkey: '3jzfcijpj2z2b', cid: 'bafyrecord',
-          record: { $type: 'app.bsky.feed.post', text: 'written during the gap', createdAt: '2026-12-05T11:00:00Z' },
-        }],
+      const recovered = [{
+        collection: 'app.bsky.feed.post', rkey: '3jzfcijpj2z2b', cid: 'bafyrecord',
+        record: { $type: 'app.bsky.feed.post', text: 'written during the gap', createdAt: '2026-12-05T11:00:00Z' },
+      }];
+      syncRebuilder.rebuildRepo = vi.fn(async (_did, options) => {
+        // The rebuilder hands them over before it stores the new head.
+        await options?.publishRecovered?.({ rev: '3jzfcijpj2z3c', records: recovered, truncated: false });
+        return { success: true, rev: '3jzfcijpj2z3c', recovered };
       });
       verifier = new DefaultAtIngressVerifier(
         decoder, classifier, auditPublisher, eventPublisher as any,

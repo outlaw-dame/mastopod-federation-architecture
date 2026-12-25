@@ -26,7 +26,9 @@ export type RedpandaCompression = 'gzip' | 'zstd' | 'none';
 
 function parseRedpandaCompression(value: string | undefined): RedpandaCompression {
   const normalized = (value || '').trim().toLowerCase();
-  return normalized === 'none' || normalized === 'zstd' ? normalized : 'gzip';
+  // Zstd by default: resolveMediaEventCompression falls back to gzip on a
+  // Node.js without native Zstd. REDPANDA_COMPRESSION=gzip or none pins it.
+  return normalized === 'none' || normalized === 'gzip' ? normalized : 'zstd';
 }
 
 function parseNonEmptyString(value: string | undefined, fallback: string): string {
@@ -174,6 +176,10 @@ function loadConfigFromEnv() {
     // at one, so an unset URL means media search is off, not "try localhost".
     opensearchUrl: (process.env.OPENSEARCH_URL?.trim()
       || (process.env.NODE_ENV === 'production' ? '' : 'http://localhost:9200')).replace(/\/+$/, ''),
+    // A scoped login and the private CA for a hosted, security-enabled node.
+    opensearchUsername: process.env.OPENSEARCH_USERNAME || undefined,
+    opensearchPassword: process.env.OPENSEARCH_PASSWORD || undefined,
+    opensearchCaPem: process.env.OPENSEARCH_CA_PEM?.trim() || undefined,
     /** How often assets that could not be indexed (search down) are indexed again. */
     mediaIndexRetryIntervalMs: parsePositiveInt(process.env.MEDIA_INDEX_RETRY_INTERVAL_MS, 30_000),
     mediaDataDir,
@@ -339,8 +345,8 @@ function loadConfigFromEnv() {
     redpanda: {
       brokers: (process.env.REDPANDA_BROKERS || '').split(',').filter(Boolean),
       enabled: process.env.ENABLE_EVENT_PUBLISH === 'true',
-      // Batch compression for media events (gzip: every KafkaJS consumer
-      // reads it without a codec plugin; ~71% smaller per event).
+      // Batch compression for media events: zstd by default (the
+      // fedify-sidecar consumer decodes it on Node.js with native Zstd).
       compression: parseRedpandaCompression(process.env.REDPANDA_COMPRESSION)
     }
   };

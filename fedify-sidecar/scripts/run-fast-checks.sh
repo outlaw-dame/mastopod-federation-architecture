@@ -57,7 +57,9 @@ npm exec -- vitest run \
   src/security/tests/BearerToken.test.ts \
   src/at-adapter/blob/tests/AtBlobStore.test.ts \
   src/at-adapter/blob/tests/AtBlobLifecycle.test.ts \
+  src/at-adapter/blob/tests/AccountDeletionBlobSweeper.test.ts \
   src/protocol-bridge/tests/SyncGetBlobRoute.test.ts \
+  src/at-adapter/xrpc/tests/AtXrpcFastifyGetBlob.test.ts \
   src/protocol-bridge/tests/CanonicalMediaIdentity.test.ts \
   src/protocol-bridge/tests/BridgeMediaDescriptorDurability.test.ts \
   src/protocol-bridge/activitypub/translators/DirectMessageTranslator.test.ts \
@@ -147,6 +149,7 @@ npm exec -- vitest run \
   src/streams/tests/RedpandaTopicIsolation.test.ts \
   src/at-adapter/tests/AtIngressWebhookForwarder.test.ts \
   src/admin/mrf/routes.registry.test.ts \
+  src/fep3ab2/tests/Fep3ab2ActivityPodsClient.test.ts \
   src/fep3ab2/tests/Fep3ab2ClientIpBoundary.test.ts \
   src/fep3ab2/tests/Fep3ab2ReplayStore.test.ts \
   src/fep3ab2/tests/Fep3ab2FastifyRoutes.test.ts \
@@ -176,6 +179,8 @@ npm exec -- vitest run \
   src/utils/tests/searchConsent.test.ts \
   src/discovery/discovery.test.ts \
   src/discovery/FollowedTags.test.ts \
+  src/discovery/TopicModel.test.ts \
+  src/discovery/TopicClassifier.test.ts \
   src/at-adapter/tests/AtIngressFollowedTags.test.ts \
   src/federation/conversation-backfill/ConversationRecheck.test.ts \
   src/at-adapter/tests/AtThreadBackfill.test.ts \
@@ -186,7 +191,9 @@ npm exec -- vitest run \
   src/search/tests/Phase5_25Acceptance.test.ts \
   src/admin/moderation/label-projection-worker.test.ts \
   src/delivery/tests/Stream1LocalObservationAuthority.test.ts \
-  src/protocol-bridge/tests/BridgedTargets.test.ts
+  src/protocol-bridge/tests/BridgedTargets.test.ts \
+  src/public-streams/tests/catalog.test.ts \
+  src/public-streams/firehose/tests/firehose.test.ts
 
 # Exercise account route CAS, delegated signup, SAI bootstrap and recovery in
 # the protected fast lane instead of typechecking them without executing tests.

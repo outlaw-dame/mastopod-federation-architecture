@@ -58,6 +58,7 @@ export interface ProjectionCommandMetadata {
   sourceProtocol: ProtocolName;
   provenance: CanonicalProvenance;
   activityPubHints?: ActivityPubBridgeActivityHints;
+  object?: { canonicalRefId: string; atUri?: string };
 }
 
 export interface AtAttachmentMediaHint extends Pick<

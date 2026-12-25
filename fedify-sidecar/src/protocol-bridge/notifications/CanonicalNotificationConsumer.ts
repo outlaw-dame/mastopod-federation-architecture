@@ -75,6 +75,22 @@ const NOOP_LOGGER: CanonicalNotificationLogger = {
 
 // The set of intent kinds that generate actionable notifications.
 export const CANONICAL_NOTIFICATION_DEAD_LETTER_TOPIC = "canonical.notifications.dlq.v1";
+
+/** The DLQ publisher over a Kafka producer, written with the configured Redpanda codec. */
+export function kafkaCanonicalDeadLetterPublisher(
+  producer: Pick<Producer, "send">,
+  compression: ReturnType<typeof ensureRedpandaCompressionCodec>,
+): CanonicalNotificationDeadLetter {
+  return {
+    publish: async (key: string, value: Buffer) => {
+      await producer.send({
+        topic: CANONICAL_NOTIFICATION_DEAD_LETTER_TOPIC,
+        acks: -1, compression, messages: [{ key, value }],
+      });
+    },
+  };
+}
+
 const MAX_QUARANTINE_RAW_BYTES = 262144;
 /**
  * Upper bound on mention recipients forwarded to ActivityPods for one event.
@@ -127,6 +143,11 @@ export interface CanonicalNotificationPayload {
   kind: CanonicalV1Event["kind"];
   /** Protocol the action originated from. */
   sourceProtocol: CanonicalV1Event["sourceProtocol"];
+  /**
+   * The event's own id where it came from. For ATProto, the at:// URI of the like, repost, follow or post, which
+   * ActivityPods keeps so Bluesky apps can be given the notification.
+   */
+  sourceEventId?: string;
   /** The actor who performed the action. */
   actor: CanonicalV1Event["actor"];
   /**
@@ -197,7 +218,7 @@ export class CanonicalNotificationConsumer {
     // canonical.v1 can contain producer-compressed Zstd batches. This consumer
     // is independently constructible, so register the decoder here rather than
     // relying on another sidecar component to have initialized KafkaJS first.
-    ensureRedpandaCompressionCodec();
+    const compression = ensureRedpandaCompressionCodec();
 
     const kafka = new Kafka({
       clientId: `${this.config.clientId}-canonical-notifications`,
@@ -220,15 +241,7 @@ export class CanonicalNotificationConsumer {
           maxInFlightRequests: 1,
         });
         await this.deadLetterProducer.connect();
-        const producer = this.deadLetterProducer;
-        this.deadLetterPublisher = {
-          publish: async (key: string, value: Buffer) => {
-            await producer.send({
-              topic: CANONICAL_NOTIFICATION_DEAD_LETTER_TOPIC,
-              acks: -1, messages: [{ key, value }],
-            });
-          },
-        };
+        this.deadLetterPublisher = kafkaCanonicalDeadLetterPublisher(this.deadLetterProducer, compression);
       }
       await this.consumer.connect();
       await this.consumer.subscribe({ topic: this.config.canonicalTopic });
@@ -438,6 +451,9 @@ export class CanonicalNotificationConsumer {
       actor: event.actor,
       createdAt: event.createdAt,
     };
+    if (typeof event.sourceEventId === "string" && event.sourceEventId.length <= 2048) {
+      payload.sourceEventId = event.sourceEventId;
+    }
 
     if (event.object) payload.object = event.object;
     if (event.subject) payload.subject = event.subject;

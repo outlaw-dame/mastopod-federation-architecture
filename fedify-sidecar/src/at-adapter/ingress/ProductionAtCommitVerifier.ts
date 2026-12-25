@@ -28,6 +28,7 @@ import {
 } from "../../atproto/repo/AtprotoRepoRegistry.js";
 import type { RepositoryState } from "../../atproto/repo/AtprotoRepoState.js";
 import { sanitizeJsonObject } from "../../utils/safe-json.js";
+import { AT_RECORD_JSON_LIMITS } from "./AtExternalFirehosePayloadLimits.js";
 import type { AtVerifyFailedEvent } from "./AtIngressEvents.js";
 import type { AtCommitVerifier, AtCommitVerifyOptions, AtIdentityResolver } from "./AtIngressVerifier.js";
 
@@ -226,7 +227,10 @@ export class ProductionAtCommitVerifier implements AtCommitVerifier {
   }
 
   private async resolveSigningKey(repoDid: string): Promise<SigningKeyMaterial> {
-    const resolved = await this.identityResolver.resolveIdentity(repoDid);
+    // Only the key matters here: a slow handle lookup would hold this commit,
+    // and with it every frame of its batch.
+    const resolved = await (this.identityResolver.resolveDidDocument?.(repoDid)
+      ?? this.identityResolver.resolveIdentity(repoDid));
     if (!resolved.success || !resolved.didDocument) {
       throw invalid("did_resolution_failed", resolved.reason ?? `Unable to resolve DID document for ${repoDid}`);
     }
@@ -864,10 +868,7 @@ function parseRecordBlock(bytes: Uint8Array, maxRecordBytes: number): Record<str
   const decoded = dagCbor.decode(bytes);
   const jsonSafe = sanitizeJsonObject(ipldToJson(decoded), {
     maxBytes: maxRecordBytes,
-    maxDepth: 24,
-    maxNodes: 20_000,
-    maxArrayLength: 4_000,
-    maxObjectKeys: 4_000,
+    ...AT_RECORD_JSON_LIMITS,
   });
 
   return jsonSafe;
