@@ -1,4 +1,5 @@
 import { cachedQueueLua } from "./cached-queue-lua.js";
+import { DELAYED_OUTBOUND_SNAPSHOT_LUA, parseDelayedOutboundSnapshot, renderDelayedOutboundSnapshot, type DelayedOutboundSnapshot } from "./delayed-outbound-snapshot.js";
 import { createClient } from "redis";
 import { logger } from "../utils/logger.js";
 import { migrateLegacyCompletedDeliveryMarkers } from "../delivery/outbound-delivery-claims.js";
@@ -123,6 +124,8 @@ export class RedisStreamsQueue extends CoreRedisStreamsQueue {
   private readonly delayedPayloadKey: string;
   private delayedPromotionTimer: NodeJS.Timeout | null = null;
   private delayedPromotionRunning = false;
+  private delayedObservationEpoch = 0;
+  private delayedObservationFlight: Promise<DelayedOutboundSnapshot> | null = null;
   private readonly ownsDelayedPromotion: boolean;
 
   constructor(config: QueueConfig = {}) {
@@ -192,6 +195,8 @@ export class RedisStreamsQueue extends CoreRedisStreamsQueue {
   }
 
   protected override async disconnectClients(): Promise<void> {
+    this.delayedObservationEpoch += 1;
+    this.delayedObservationFlight = null;
     if (this.delayedPromotionTimer) {
       clearInterval(this.delayedPromotionTimer);
       this.delayedPromotionTimer = null;
@@ -204,6 +209,38 @@ export class RedisStreamsQueue extends CoreRedisStreamsQueue {
     ]);
     const failed = results.find(result => result.status === "rejected");
     if (failed?.status === "rejected") throw failed.reason;
+  }
+
+  /** Aggregate, read-only broker observation; no job contents or repair. */
+  getDelayedOutboundSnapshot(): Promise<DelayedOutboundSnapshot | null> {
+    const client = this.delayedRedis;
+    // The delayed store is intentionally absent in core-only test mode.
+    if (!client) return Promise.resolve(null);
+    if (!this.isConnected || !client.isOpen) return Promise.reject(new Error("Delayed outbound queue not connected"));
+    if (this.delayedObservationFlight) return this.delayedObservationFlight;
+    const epoch = this.delayedObservationEpoch;
+    const assertCurrent = () => {
+      if (epoch !== this.delayedObservationEpoch || !this.isConnected || !client.isOpen) {
+        throw new Error("Delayed outbound queue observation interrupted by connection change");
+      }
+    };
+    const read: Promise<DelayedOutboundSnapshot> = Promise.resolve().then(async () => {
+      assertCurrent();
+      const raw = await client.eval(DELAYED_OUTBOUND_SNAPSHOT_LUA, {
+        keys: [this.delayedScheduleKey, this.delayedPayloadKey],
+        arguments: [String(Date.now())],
+      });
+      assertCurrent();
+      return parseDelayedOutboundSnapshot(raw);
+    }).finally(() => {
+      if (this.delayedObservationFlight === read) this.delayedObservationFlight = null;
+    });
+    this.delayedObservationFlight = read;
+    return read;
+  }
+
+  async renderDelayedOutboundMetrics(): Promise<string[]> {
+    return renderDelayedOutboundSnapshot(await this.getDelayedOutboundSnapshot());
   }
 
   override async enqueueInbound(envelope: InboundEnvelope): Promise<void> {
