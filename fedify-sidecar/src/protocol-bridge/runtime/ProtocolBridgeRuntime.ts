@@ -13,7 +13,7 @@ import type { AtToApProjectionWorker } from "../workers/AtToApProjectionWorker.j
 import { OwnActionPublisher } from "./OwnActionPublisher.js";
 import { OwnPostPublisher } from "./OwnPostPublisher.js";
 import type { ActivityPubBridgeIngressPort } from "./ActivityPubBridgeIngressClient.js";
-import { subjectFromRecord, type AtSubject, type AtSubjectIndex } from "./AtSubjectIndex.js";
+import { subjectFromRecord, subjectOwnerDid, type AtSubject, type AtSubjectIndex } from "./AtSubjectIndex.js";
 import { OutboxIntentDeduper, extractOutboxIntentId } from "../../utils/OutboxIntentDeduper.js";
 import type { CanonicalNotificationConsumer } from "../notifications/CanonicalNotificationConsumer.js";
 import { ensureRedpandaCompressionCodec } from "../../streams/kafka-compression.js";
@@ -74,6 +74,8 @@ export interface ProtocolBridgeRuntimeOptions {
    * Without either, nothing from Bluesky reaches the Pod's notification list. Projects nothing to the fediverse.
    */
   canonicalPublisher?: Pick<CanonicalIntentPublisher, "publish">;
+  /** With `canonicalPublisher`: likes, reposts and follows of anyone else are left out, as they notify nobody here. */
+  isLocalDid?: (did: string) => Promise<boolean>;
   /**
    * Optional canonical.v1 notification consumer.
    * When provided, `start()` also starts this consumer and `stop()` also
@@ -379,7 +381,7 @@ export class ProtocolBridgeRuntime {
     };
     if (atToApWorker) {
       await atToApWorker.process(change, this.options.translationContext);
-    } else {
+    } else if (await this.concernsOurAccounts(ingress.commit.collection, ingress.commit.record)) {
       const intent = await this.outsideTranslator.translate(change, this.options.translationContext);
       if (intent) await this.publishOutside(intent);
     }
@@ -387,6 +389,13 @@ export class ProtocolBridgeRuntime {
     if (subjectIndex && subject && ingress.commit.operation === "delete") {
       await subjectIndex.forget(uri);
     }
+  }
+
+  private async concernsOurAccounts(collection: string, record: unknown): Promise<boolean> {
+    const { isLocalDid } = this.options;
+    const about = subjectFromRecord(collection, record);
+    const owner = about ? subjectOwnerDid(about) : null;
+    return !owner || !isLocalDid || isLocalDid(owner);
   }
 
   private async publishOutside(intent: CanonicalIntent): Promise<void> {

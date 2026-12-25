@@ -291,6 +291,7 @@ describe("protocol bridge runtime", () => {
       },
       translationContext,
       canonicalPublisher,
+      isLocalDid: async (did) => did === "did:plc:ours",
       consumerFactory: (groupId) => ({
         connect: async () => {}, run: async () => {}, stop: async () => {}, disconnect: async () => {},
         subscribe: async (subscription) => { subscriptions.push({ groupId, ...subscription }); },
@@ -308,6 +309,9 @@ describe("protocol bridge runtime", () => {
     };
     await runtime.handleAtVerifiedIngressEvent(follow);
     await runtime.handleAtVerifiedIngressEvent({ ...follow, admission: "topic_sample" });
+    await runtime.handleAtVerifiedIngressEvent({
+      ...follow, commit: { ...follow.commit, record: { ...follow.commit.record, subject: "did:plc:elsewhere" } },
+    });
     expect(canonicalPublisher.publish).toHaveBeenCalledTimes(1);
     expect(canonicalPublisher.publish.mock.calls[0]![0]).toMatchObject({
       kind: "FollowAdd", sourceProtocol: "atproto", sourceAccountRef: { did: "did:plc:outside" }, subject: { did: "did:plc:ours" },
