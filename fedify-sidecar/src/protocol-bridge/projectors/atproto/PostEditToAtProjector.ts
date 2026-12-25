@@ -17,7 +17,7 @@ import {
   buildTeaserAtFacets,
   buildPostMetadata,
   deriveArticleTeaserRkey,
-  normalizeAtText,
+  fitAtPostText,
   parseAtUri,
   selectPreferredAtMediaAttachments,
   toAttachmentMediaHints,
@@ -233,9 +233,10 @@ export class PostEditToAtProjector implements CanonicalProjector<AtProjectionCom
       };
     }
 
+    const note = fitAtPostText(intent.content.plaintext, intent.content.facets, warnings);
     const record: Record<string, unknown> = {
       $type: "app.bsky.feed.post",
-      text: normalizeAtText(intent.content.plaintext),
+      text: note.text,
       createdAt: intent.createdAt,
     };
     const customEmojiField = buildActivityPodsCustomEmojiField(intent.content.customEmojis);
@@ -245,7 +246,7 @@ export class PostEditToAtProjector implements CanonicalProjector<AtProjectionCom
     if (intent.content.language) {
       record["langs"] = [intent.content.language];
     }
-    const facets = canonicalFacetsToAtFacets(record["text"] as string, intent.content.facets);
+    const facets = canonicalFacetsToAtFacets(note.text, note.facets);
     if (facets.length > 0) {
       record["facets"] = facets;
     }

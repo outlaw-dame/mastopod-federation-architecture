@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { AtIngressToMemory, forMemory, resolveMemoryAtWebhookConfig } from "../ingress/AtIngressToMemory.js";
+import { AtIngressToMemory, forMemory, ownPostsForMemory, resolveMemoryAtWebhookConfig } from "../ingress/AtIngressToMemory.js";
 import { AtIngressWebhookForwarder } from "../ingress/AtIngressWebhookForwarder.js";
 
 const SECRET = "s".repeat(32);
@@ -29,6 +29,23 @@ describe("ATProto posts for Memory", () => {
     expect(forwardBatch.mock.calls.map(([events]) => events.map((event: any) => event.seq))).toEqual([[1, 3, 4, 5]]);
     expect(resolved).toEqual(["5"]);
     expect(forMemory(null)).toBeNull();
+  });
+
+  it("sends what our own accounts write in ATProto apps, and not the records made for the Pod's posts", () => {
+    const op = { action: "create", collection: "app.bsky.feed.post", rkey: "3k1", cid: "c", record: { text: "hi" } };
+    const own = { did: "did:plc:ada", rev: "2", emittedAt: "2026-12-25T07:00:00Z", ops: [
+      op,
+      { ...op, rkey: "3k2", bridge: { canonicalIntentId: "x" } },
+      { ...op, collection: "app.bsky.feed.like" },
+      { ...op, rkey: "3k3", action: "delete", record: undefined },
+      { ...op, rkey: "3k4", record: null },
+    ] };
+    const events = ownPostsForMemory(Buffer.from(JSON.stringify(own)));
+    expect(events.map(({ did, commit }) => [did, commit!.operation, commit!.rkey, commit!.record])).toEqual([
+      ["did:plc:ada", "create", "3k1", { text: "hi" }], ["did:plc:ada", "delete", "3k3", null],
+    ]);
+    expect(events[0]).toMatchObject({ eventType: "#commit", verifiedAt: own.emittedAt, commit: { rev: "2", cid: "c" } });
+    for (const bad of [null, Buffer.from("no"), Buffer.from("null"), Buffer.from("{}")]) expect(ownPostsForMemory(bad)).toEqual([]);
   });
 
   it("keeps its place while Memory can't be reached, and moves past what Memory can't take", async () => {

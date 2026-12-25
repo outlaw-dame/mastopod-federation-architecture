@@ -20,7 +20,7 @@ import {
   buildPostMetadata,
   deriveArticleTeaserRkey,
   deriveProjectedPostRkey,
-  normalizeAtText,
+  fitAtPostText,
   selectPreferredAtMediaAttachments,
   toAttachmentMediaHints,
   buildAtReplyRef,
@@ -88,9 +88,10 @@ export class PostCreateToAtProjector implements CanonicalProjector<AtProjectionC
       });
     }
 
-    const teaserText = intent.content.kind === "article"
-      ? buildArticleTeaser(intent)
-      : normalizeAtText(intent.content.plaintext);
+    const note = intent.content.kind === "article"
+      ? null
+      : fitAtPostText(intent.content.plaintext, intent.content.facets, warnings);
+    const teaserText = note ? note.text : buildArticleTeaser(intent);
 
     const postRecord: Record<string, unknown> = {
       $type: "app.bsky.feed.post",
@@ -106,13 +107,13 @@ export class PostCreateToAtProjector implements CanonicalProjector<AtProjectionC
       postRecord["langs"] = [intent.content.language];
     }
 
-    const facets = intent.content.kind === "article"
+    const facets = !note
       ? buildTeaserAtFacets(
           teaserText,
           intent.content.facets,
           intent.content.linkPreview?.uri ?? intent.content.externalUrl ?? intent.object.canonicalUrl,
         )
-      : canonicalFacetsToAtFacets(teaserText, intent.content.facets);
+      : canonicalFacetsToAtFacets(teaserText, note.facets);
     if (facets.length > 0) {
       postRecord["facets"] = facets;
     }
