@@ -26,6 +26,8 @@ interface RedisLike {
 export class RedisPostLinkStore implements PostLinkStore {
   constructor(
     private readonly redis: RedisLike,
+    /** Hears of every link once it is stored. */
+    private readonly onSaved?: (link: PostLink) => Promise<void>,
     private readonly prefix = "protocol-bridge:post-link",
   ) {}
 
@@ -42,6 +44,7 @@ export class RedisPostLinkStore implements PostLinkStore {
     await this.redis.set(`${this.prefix}:ap:${link.activityPubObjectId}`, value);
     // Written last: a post counts as published once this one exists.
     await this.redis.set(`${this.prefix}:at:${link.atUri}`, value);
+    await this.onSaved?.(link);
   }
 
   private async read(key: string): Promise<PostLink | null> {

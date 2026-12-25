@@ -289,6 +289,7 @@ import { OwnActionPublisher } from "./protocol-bridge/runtime/OwnActionPublisher
 import { RedisOwnActionStore } from "./protocol-bridge/runtime/OwnActionStore.js";
 import { OwnPostPublisher, type OwnPostPublisherDeps } from "./protocol-bridge/runtime/OwnPostPublisher.js";
 import { RedisPostLinkStore } from "./protocol-bridge/runtime/PostLinkStore.js";
+import { SamePostsToMemory, samePostsEndpoint } from "./protocol-bridge/runtime/SamePostsToMemory.js";
 import { CanonicalIntentPublisher, CANONICAL_V1_TOPIC } from "./protocol-bridge/canonical/CanonicalIntentPublisher.js";
 import { CanonicalNotificationConsumer } from "./protocol-bridge/notifications/CanonicalNotificationConsumer.js";
 import { registerAtIdentityObservabilityFastifyRoutes } from "./admin/at-observability/fastify-routes.js";
@@ -945,6 +946,7 @@ let feedStreamKafkaConsumer: FeedStreamKafkaConsumer | null = null;
 let publicStreams: PublicStreamsHandle | null = null;
 let unifiedFeedBridge: UnifiedFeedBridge | null = null;
 let atIngressToMemory: AtIngressToMemory | null = null;
+let samePostsToMemory: SamePostsToMemory | null = null;
 let fep3ab2Runtime: Fep3ab2Runtime | null = null;
 let entrywayPostgres: Awaited<ReturnType<typeof openEntrywayPostgres>> | null = null;
 let entrywayRecoveryWorker: EntrywayRecoveryWorker | null = null;
@@ -3787,7 +3789,19 @@ async function main() {
         }
 
         // ---- Repo / alias stores ----
-        const aliasStore   = new RedisAtAliasStore(atRedis);
+        const memorySamePosts = samePostsEndpoint(resolveMemoryAtWebhookConfig(process.env), process.env);
+        if (memorySamePosts) {
+          samePostsToMemory = new SamePostsToMemory({
+            redis: atRedis,
+            ...memorySamePosts,
+            logger: { info: (message, meta) => logger.info(meta || {}, message), warn: (message, meta) => logger.warn(meta || {}, message) },
+          });
+        }
+        const aliasStore   = new RedisAtAliasStore(atRedis, samePostsToMemory?.alias);
+        const postLinks = new RedisPostLinkStore(atRedis, samePostsToMemory?.link);
+        samePostsToMemory?.start(aliasStore, postLinks).catch((error: unknown) => logger.warn("Memory was not told about earlier posts", {
+          error: error instanceof Error ? error.message : String(error),
+        }));
         // Aliases written before each had a key by its record. Again after ten
         // minutes, for any a replica on the previous version wrote meanwhile.
         const indexAliasRecords = () => aliasStore.indexRecords().then(
@@ -4400,7 +4414,6 @@ async function main() {
           config.enableProtocolBridgeApToAt ||
           config.enableProtocolBridgeAtToAp
         ) {
-          const postLinks = new RedisPostLinkStore(atRedis);
           const ownActions = new RedisOwnActionStore(atRedis);
           const { translationContext, projectionContext } = createProtocolBridgeContexts(
             identityRepo,
@@ -5653,6 +5666,7 @@ async function shutdown(signal: ShutdownReason): Promise<void> {
     }
 
     await atIngressToMemory?.stop();
+    await samePostsToMemory?.stop();
     if (unifiedFeedBridge) {
       await unifiedFeedBridge.shutdown();
       logger.info("Unified feed bridge stopped");
