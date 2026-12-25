@@ -58,6 +58,19 @@ describe('viewer mutes', () => {
     expect(source.list).toHaveBeenCalledTimes(2);
   });
 
+  it('leaves a muted account’s reposts out of feeds, and keeps them on its own profile', async () => {
+    const { viewerMutes } = mutes();
+    const read = async (nsid: string) =>
+      JSON.parse(
+        (await viewerMutes.markBody(session.canonicalAccountId, Buffer.from(JSON.stringify(timeline)), 'application/json', nsid))!.toString(),
+      ).feed;
+    for (const nsid of ['app.bsky.feed.getTimeline', 'app.bsky.feed.getFeed', 'app.bsky.feed.getListFeed']) {
+      expect((await read(nsid)).some((item: { reason?: unknown }) => item.reason)).toBe(false);
+      expect(await read(nsid)).toHaveLength(timeline.feed.length - 1);
+    }
+    expect(await read('app.bsky.feed.getAuthorFeed')).toHaveLength(timeline.feed.length);
+  });
+
   it('only marks objects that are profile views', () => {
     const value = { did: MUTED, text: 'not a profile' };
     expect(markMuted(value, new Set([MUTED]))).toBe(0);

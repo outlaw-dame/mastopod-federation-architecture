@@ -21,6 +21,7 @@ import {
   parseAtUri,
   selectPreferredAtMediaAttachments,
   toAttachmentMediaHints,
+  buildAtReplyRef,
   applyAtContentSafety,
 } from "./post-shared.js";
 
@@ -248,7 +249,11 @@ export class PostEditToAtProjector implements CanonicalProjector<AtProjectionCom
     if (facets.length > 0) {
       record["facets"] = facets;
     }
-    const replyRef = buildReplyRef(intent, warnings);
+    const reply = buildAtReplyRef(intent, warnings);
+    if (reply.kind === "unresolved") {
+      return { kind: "unsupported", reason: reply.reason };
+    }
+    const replyRef = reply.kind === "ref" ? reply.ref : undefined;
     if (replyRef) {
       record["reply"] = replyRef;
     }
@@ -392,38 +397,3 @@ async function resolveQuotedRecordRef(
   };
 }
 
-function buildReplyRef(
-  intent: CanonicalPostEditIntent,
-  warnings: CanonicalPostEditIntent["warnings"],
-): Record<string, unknown> | undefined {
-  const parentUri = intent.inReplyTo?.atUri;
-  const parentCid = intent.inReplyTo?.cid;
-
-  if (!parentUri) {
-    return undefined;
-  }
-  if (!parentCid) {
-    warnings.push({
-      code: "AT_REPLY_REFERENCE_SKIPPED",
-      message: "AT reply projection requires both a parent URI and CID; the reply reference was omitted.",
-      lossiness: "minor",
-    });
-    return undefined;
-  }
-
-  // ATProto's root is the top post of the thread, not the parent: a deeper reply names both.
-  // When the thread's top post has no ATProto record we know of, the parent is the best root.
-  const rootUri = intent.replyRoot?.atUri;
-  const rootCid = intent.replyRoot?.cid;
-  const root = rootUri && rootCid
-    ? { uri: rootUri, cid: rootCid }
-    : { uri: parentUri, cid: parentCid };
-
-  return {
-    root,
-    parent: {
-      uri: parentUri,
-      cid: parentCid,
-    },
-  };
-}

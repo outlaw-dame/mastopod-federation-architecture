@@ -227,6 +227,7 @@ import { CanonicalToAtprotoProjector } from "./protocol-bridge/projectors/Canoni
 import { AtprotoWriteGatewayPort } from "./protocol-bridge/adapters/AtprotoWriteGatewayPort.js";
 import { EventPublisherActivityPubPort } from "./protocol-bridge/adapters/EventPublisherActivityPubPort.js";
 import { ActivityPubBridgeIngressClient } from "./protocol-bridge/runtime/ActivityPubBridgeIngressClient.js";
+import { RedisAtSubjectIndex } from "./protocol-bridge/runtime/AtSubjectIndex.js";
 import { ActivityPubBridgeOutboundResolverClient } from "./protocol-bridge/runtime/ActivityPubBridgeOutboundResolverClient.js";
 import { ActivityPubBridgeActivityResolverClient } from "./protocol-bridge/runtime/ActivityPubBridgeActivityResolverClient.js";
 import { ActivityPubBridgeMediaClient } from "./protocol-bridge/runtime/ActivityPubBridgeMediaClient.js";
@@ -4634,6 +4635,14 @@ async function main() {
                 )
               : undefined,
             apIngressForwarder: bridgeApIngressForwarder,
+            atSubjectIndex: new RedisAtSubjectIndex(atRedis, {
+              ...(identityRepo ? {
+                isLocalDid: (() => {
+                  const directory = new IdentityBindingLocalAtDidDirectory(identityRepo);
+                  return async (did: string) => (await directory.localDidStatus(did)) !== null;
+                })(),
+              } : {}),
+            }),
             ownPosts: config.enableOwnAtPostsToFediverse
               ? new OwnPostPublisher({
                   pod: new ActivityPubBridgeIngressClient({
@@ -4896,6 +4905,7 @@ async function main() {
           uploadBlobMaxBytes: Number(process.env["AT_BLOB_UPLOAD_MAX_BYTES"]) || 100 * 1024 * 1024,
           rejectLocationMetadata: process.env["AT_BLOB_REJECT_LOCATION_METADATA"] !== "false",
           handleResolutionReader,
+          lookUpOutsideHandle: (handle) => observedAtIdentityResolver.resolveHandleToDid(handle),
           firehoseSubscriptions,
           identityRepo,
           serverConfig: {
