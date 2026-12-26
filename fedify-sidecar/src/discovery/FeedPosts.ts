@@ -115,7 +115,7 @@ export class FeedPosts {
         try {
           if (await screenRefuses(this.deps.screen, POST_URI.exec(uri)![1]!, this.deps.logger)) continue;
           if (!(await this.room())) return;
-          await this.deps.bring({ protocol: "at", uri });
+          if (await this.deps.bring({ protocol: "at", uri })) await this.count();
         } catch (error) {
           this.deps.logger?.warn("discovery: a feed's post could not be read", { error: error instanceof Error ? error.message : String(error) });
         }
@@ -124,9 +124,16 @@ export class FeedPosts {
   }
 
   private async room(): Promise<boolean> {
-    const key = `discovery:feed-posts:hour:v1:${Math.floor((this.deps.now ?? Date.now)() / 3_600_000)}`;
-    const count = await this.deps.redis.incr(key);
-    if (count === 1) await this.deps.redis.expire(key, 2 * 3600);
-    return count <= POSTS_PER_HOUR;
+    return Number((await this.deps.redis.get(this.hourKey())) ?? 0) < POSTS_PER_HOUR;
+  }
+
+  /** Counts a post taken in; one that was read lately already costs nothing, so opening a feed again doesn't use up the hour. */
+  private async count(): Promise<void> {
+    const key = this.hourKey();
+    if ((await this.deps.redis.incr(key)) === 1) await this.deps.redis.expire(key, 2 * 3600);
+  }
+
+  private hourKey(): string {
+    return `discovery:feed-posts:hour:v1:${Math.floor((this.deps.now ?? Date.now)() / 3_600_000)}`;
   }
 }

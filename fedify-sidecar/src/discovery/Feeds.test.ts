@@ -185,6 +185,19 @@ describe("the posts of a feed", () => {
     await vi.waitFor(() => expect(bring.mock.calls.map(([post]) => post.uri).sort()).toEqual([postUri("a"), postUri("b")]));
   });
 
+  it("counts only posts that were taken in, and stops when the hour is full", async () => {
+    const redis = memory();
+    const hour = `discovery:feed-posts:hour:v1:${Math.floor(NOW / HOUR)}`;
+    const { posts, bring } = setup([entry("a"), entry("b")], { redis });
+    bring.mockImplementation(async (post) => post.uri === postUri("a"));
+    await posts.open(feedUri("f"));
+    await vi.waitFor(() => { expect(bring).toHaveBeenCalledTimes(2); expect(redis.store.get(hour)).toBe("1"); });
+    redis.store.set(hour, "6000");
+    expect((await posts.open(feedUri("f"), { limit: 5 })).status).toBe("ok");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(bring).toHaveBeenCalledTimes(2);
+  });
+
   it("says when a feed needs its reader, is gone, or doesn't answer", async () => {
     expect((await setup(401).posts.open(feedUri("f"))).status).toBe("sign-in");
     expect((await setup([entry("notice", 1, true)]).posts.open(feedUri("f"))).status).toBe("sign-in");
