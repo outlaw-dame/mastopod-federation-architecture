@@ -53,6 +53,8 @@ describe("what a feed is", () => {
     expect(feedFromView(view("Hot", { labels: [{ val: "porn", neg: true }] }))).not.toBeNull();
     expect(feedFromView(view("BoobSky"))).toBeNull();
     expect(feedFromView(view("Anime", { description: "NSFW ok" }))).toBeNull();
+    expect(feedFromView(view("GamerTok", { description: "Gamers gaming (No NSFW)" }))).not.toBeNull();
+    expect(feedFromView(view("GamerTok", { description: "No NSFW? No: porn" }))).toBeNull();
     expect(feedFromView(view("Birds", { creator: { did: did("other") } }))).toBeNull();
     expect(feedFromView(view("Birds", { uri: "https://x.example" }))).toBeNull();
     expect(feedFromView(view("Middlesex History", { uri: feedUri("history") }))).not.toBeNull();
@@ -104,6 +106,37 @@ describe("the directory", () => {
     const { directory } = setup([view("Science"), view("Birds"), view("Books"), view("Cats"), view("Dead")], { [feedUri("Dead")]: [] }, { relayFeeds: { rising } });
     const lists = await directory.lists(10);
     expect(lists.trending.map((feed) => [feed.name, feed.likesToday])).toEqual([["Cats", 12]]);
+  });
+
+  it("lists living feeds made with Surf, though few like them on ATProto", async () => {
+    const surf = (name: string, extra = {}) => view(name, { did: "did:web:bsky.surf.social", description: "Created with surf.social", likeCount: 5, ...extra });
+    const { directory, reads } = setup([view("Science"), view("Birds"), view("Books"), surf("Cinephiles"), surf("Oscars"), surf("Untouched", { likeCount: 0 })], { [feedUri("Oscars")]: [entry("old", 24 * 300)] });
+    const answer = reads.getMockImplementation()!;
+    reads.mockImplementation(async (method, params) => params["query"] === "surf.social"
+      ? (params["cursor"] ? { feeds: [surf("Cinephiles"), view("Impostor", { likeCount: 5 })] } : { feeds: [surf("Oscars"), surf("Untouched", { likeCount: 0 })], cursor: "2" })
+      : answer(method, params));
+    const lists = await directory.lists(10);
+    expect(lists.surf.map((feed) => feed.name)).toEqual(["Cinephiles"]);
+    expect(lists.popular.map((feed) => feed.name)).toEqual(["Science", "Birds", "Books", "Cinephiles"]);
+  });
+
+  it("isn't built again within minutes because one search failed, but is when the main list did", async () => {
+    for (const [fails, builds] of [["jazz", 1], [undefined, 2]] as const) {
+      let now = NOW;
+      const { directory, reads } = setup([view("Science")], {}, { now: () => now });
+      const answer = reads.getMockImplementation()!;
+      reads.mockImplementation(async (method, params) => {
+        if (method.endsWith("getPopularFeedGenerators") && params["query"] === fails) throw new Error("HTTP 500");
+        return answer(method, params);
+      });
+      const asked = () => reads.mock.calls.filter(([method, params]) => method.endsWith("getPopularFeedGenerators") && params["query"] === "jazz").length;
+      await directory.lists(10);
+      now += 5 * 60_000;
+      await directory.lists(10);
+      await directory.warm();
+      expect(asked()).toBeGreaterThanOrEqual(builds);
+      if (builds === 1) expect(asked()).toBe(1);
+    }
   });
 
   it("answers without waiting for a slow first build, and has it ready next time", async () => {
@@ -169,6 +202,9 @@ describe("the posts of a feed", () => {
     expect((await posts.open(feedUri("f"), { viewer: "https://pod.example/bo" })).uris).toEqual([postUri("bo")]);
     expect((await posts.open(feedUri("f"))).status).toBe("sign-in");
     expect(reads).toHaveBeenCalledTimes(2);
+    for (const refuses of [async () => null, async () => { throw new Error("HTTP 401 from the AppView"); }]) {
+      expect((await setup(401, { readAsViewer: refuses }).posts.open(feedUri("f"), { viewer: "https://pod.example/ada" })).status).toBe("sign-in");
+    }
   });
 });
 

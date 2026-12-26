@@ -29,7 +29,7 @@ const POST_URI = /^at:\/\/(did:(?:plc|web):[a-zA-Z0-9._:%-]{1,2000})\/app\.bsky\
 const PIN = "app.bsky.feed.defs#reasonPin";
 
 export interface FeedPostsAnswer {
-  /** sign-in: it has nothing to show without knowing who reads. gone: there is no such feed. unavailable: its server didn't answer. */
+  /** sign-in: it has nothing to show without knowing who reads, or doesn't take the reader's account. gone: there is no such feed. unavailable: its server didn't answer. */
   status: "ok" | "sign-in" | "gone" | "unavailable";
   /** Post addresses in the feed's order. They reach the app one by one over the next seconds. */
   uris: string[];
@@ -84,7 +84,8 @@ export class FeedPosts {
     try {
       if (viewer) {
         const read = await this.deps.readAsViewer?.(viewer, "app.bsky.feed.getFeed", params);
-        if (!read) return nothing("unavailable");
+        // No ATProto identity here to name.
+        if (!read) return nothing("sign-in");
         body = record(read);
       } else {
         body = record(await this.deps.appView("app.bsky.feed.getFeed", params));
@@ -92,7 +93,7 @@ export class FeedPosts {
       if (!Array.isArray(body?.["feed"])) throw new Error("the AppView did not answer with posts");
     } catch (error) {
       const status = statusOf(error);
-      if (!viewer && (status === 401 || PERSONAL_FEEDS.has(params["feed"]!))) return nothing("sign-in");
+      if (status === 401 || (!viewer && PERSONAL_FEEDS.has(params["feed"]!))) return nothing("sign-in");
       if (status === 400 && !params["cursor"]) return nothing("gone");
       this.deps.logger?.warn("discovery: a feed could not be read", { feed: params["feed"], error: error instanceof Error ? error.message : String(error) });
       return nothing("unavailable");

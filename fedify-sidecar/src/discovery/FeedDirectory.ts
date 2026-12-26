@@ -4,7 +4,8 @@
  * Bluesky's own list is one order by likes ever given, so feeds that stopped years ago stay near the top and small
  * good ones are never seen. Here:
  *  - Candidates come from that list and from a search for each of our categories (TOPIC_WORDS), so every category has
- *    feeds of its own, and from what people on every connected relay like now (RelayFeedCounts).
+ *    feeds of its own, from what people on every connected relay like now (RelayFeedCounts), and from Surf
+ *    (surf.social), whose feeds have few likes on ATProto and would never reach a list ordered by them.
  *  - A feed is listed only when it was read lately and has a new post (health): dead and broken ones are left out. One
  *    that wants to know its reader first ("For You", "Mutuals") can't be read that way and is marked `personal`.
  *  - Lists for one reader (forTags, byPeople) are picked from the same directory by hashtags and accounts the app
@@ -37,7 +38,10 @@ const TRENDING_KEEP_SECONDS = 24 * 60 * 60;
 const CHECKED_POPULAR = 80;
 const CHECKED_PER_CATEGORY = 30;
 const CHECKED_TRENDING = 60;
+const CHECKED_SURF = 60;
 const CONCURRENCY = 4;
+/** Building asks the AppView about 500 times, so it isn't done again within minutes for a few searches that failed. */
+const FAILED_ASKS_FINE = 5;
 /** A feed whose newest post is older than this is not listed. */
 const ALIVE_MS = 7 * 24 * 60 * 60 * 1000;
 const HEALTH_POSTS = 10;
@@ -46,6 +50,12 @@ const WAIT_MS = 6000;
 const DESCRIPTION_MAX = 300;
 /** Likes a feed needs before the app offers it unasked. */
 const MIN_LIKES = 10;
+/** Surf counts its followers itself, so on ATProto even its good feeds have few likes. */
+const SURF_MIN_LIKES = 2;
+const SURF_SERVICE = "bsky.surf.social";
+/** Surf puts its address in the description of the feeds made there, which is how they are found. */
+const SURF_QUERY = "surf.social";
+const SURF_PAGES = 3;
 
 /** Labels that keep a feed, or whoever made it, off a page shown to everyone. */
 const HIDDEN_LABELS = new Set([
@@ -54,6 +64,9 @@ const HIDDEN_LABELS = new Set([
 ]);
 /** Adult feeds are often not labelled, but say so. */
 const ADULT_WORDS = /(?:^|[^\p{L}\p{N}])(?:nsfw|18\+|porn\p{L}*|boob\p{L}*|nudes?|nudity|hentai|onlyfans|xxx|lewds?|smut|bdsm|fetish\p{L}*|kink\p{L}*|erotic\p{L}*)(?:$|[^\p{L}\p{N}])/iu;
+
+/** "No NSFW please" says the opposite. */
+const ADULT_DENIED = /(?:^|[^\p{L}\p{N}])(?:no|not|non|never|without|zero|free of)[\s-]+(?:nsfw|porn\p{L}*|nudes?|nudity)(?![\p{L}\p{N}])/giu;
 
 /** Feeds that answer with a plain server error, not 401, when they aren't told who reads. */
 export const PERSONAL_FEEDS: ReadonlySet<string> = new Set([
@@ -104,6 +117,8 @@ export interface FeedLists {
   forTags: Feed[];
   byPeople: Feed[];
   paper: Feed[];
+  /** Made with Surf (surf.social). */
+  surf: Feed[];
   categories: { category: Category; feeds: Feed[] }[];
 }
 
@@ -146,7 +161,7 @@ export function feedFromView(raw: unknown, paperServices: ReadonlySet<string> = 
   if (!view || typeof uri !== "string" || !FEED_URI.test(uri) || typeof did !== "string" || !DID_PATTERN.test(did) || !name) return null;
   if (!uri.startsWith(`at://${did}/`) || labelled(view) || labelled(creator)) return null;
   const description = text(view["description"], DESCRIPTION_MAX);
-  if (ADULT_WORDS.test(`${name}\n${description ?? ""}`)) return null;
+  if (ADULT_WORDS.test(`${name}\n${description ?? ""}`.replace(ADULT_DENIED, " "))) return null;
   const service = typeof view["did"] === "string" ? view["did"] : "";
   const handle = typeof creator!["handle"] === "string" && creator!["handle"] !== "handle.invalid" ? creator!["handle"].slice(0, 253) : null;
   return {
@@ -200,7 +215,7 @@ export class FeedDirectory {
   }) {
     const shared = { cache: deps.cache, now: () => this.now(), onError: (error: unknown) => this.warn("refresh", error) };
     this.directory = new KeptList({
-      ...shared, key: "discovery:feeds:v1", freshMs: FRESH_MS, keepSeconds: KEEP_SECONDS,
+      ...shared, key: "discovery:feeds:v2", freshMs: FRESH_MS, keepSeconds: KEEP_SECONDS,
       build: () => this.build(), keepPart: (feeds) => feeds.length >= MAX_FEEDS,
     });
     this.rising = new KeptList({
@@ -237,6 +252,7 @@ export class FeedDirectory {
       forTags: wanted.size ? shown(this.about(named, wanted), limit) : [],
       byPeople: makers.size ? shown(named.filter((feed) => makers.has(feed.creator.did)), limit) : [],
       paper: shown(named.filter((feed) => feed.madeWith === "paper"), limit),
+      surf: shown(listed.filter((feed) => feed.service === SURF_SERVICE), limit),
       categories: CATEGORIES
         .map((category) => ({ category, feeds: shown(listed.filter((feed) => feed.category === category), limit) }))
         .filter(({ feeds }) => feeds.length > 0),
@@ -288,7 +304,7 @@ export class FeedDirectory {
   private async known(feeds: Feed[]): Promise<Feed[]> {
     const kept = new Map<string, Feed>();
     try {
-      const raw = await this.deps.cache.get("discovery:feeds:v1");
+      const raw = await this.deps.cache.get("discovery:feeds:v2");
       for (const feed of (raw ? (JSON.parse(raw) as { value: Feed[] }).value : [])) kept.set(feed.uri, feed);
     } catch {
       // Shown without it.
@@ -311,30 +327,38 @@ export class FeedDirectory {
   }
 
   private async build(): Promise<{ value: Feed[]; complete: boolean }> {
-    let complete = true;
+    let failed = 0;
     const ask = async (params: Record<string, string>): Promise<{ feeds: Feed[]; cursor: string | null }> => {
       try {
         const body = record(await this.deps.appView("app.bsky.unspecced.getPopularFeedGenerators", { limit: "100", ...params }));
         const cursor = body?.["cursor"];
         return { feeds: this.read(asArray(body?.["feeds"])), cursor: typeof cursor === "string" && cursor ? cursor : null };
       } catch (error) {
-        complete = false;
+        failed += 1;
         this.warn("AppView list", error);
         return { feeds: [], cursor: null };
       }
     };
     const first = await ask({});
+    const listed = failed === 0;
     const second = first.cursor ? await ask({ cursor: first.cursor }) : { feeds: [] };
     const found = await inTurn(CATEGORIES.flatMap((category) => TOPIC_WORDS[category]), (query) => ask({ query }));
-    const byLikes = (feeds: Feed[]) => shown(feeds.filter((feed) => feed.likes >= MIN_LIKES).sort((a, b) => b.likes - a.likes), Infinity);
+    const surf: Feed[] = [];
+    for (let page = 0, cursor: string | null = ""; page < SURF_PAGES && cursor !== null; page++) {
+      const answer: { feeds: Feed[]; cursor: string | null } = await ask({ query: SURF_QUERY, ...(cursor ? { cursor } : {}) });
+      surf.push(...answer.feeds.filter((feed) => feed.service === SURF_SERVICE));
+      cursor = answer.cursor;
+    }
+    const byLikes = (feeds: Feed[]) => shown(feeds.filter((feed) => feed.likes >= (feed.service === SURF_SERVICE ? SURF_MIN_LIKES : MIN_LIKES)).sort((a, b) => b.likes - a.likes), Infinity);
     const popular = [...first.feeds, ...second.feeds];
-    const everything = byLikes([...popular, ...found.flatMap(({ feeds }) => feeds)]);
+    const everything = byLikes([...popular, ...found.flatMap(({ feeds }) => feeds), ...surf]);
     const candidates = shown([
       ...byLikes(popular).slice(0, CHECKED_POPULAR),
       ...CATEGORIES.flatMap((category) => everything.filter((feed) => feed.category === category).slice(0, CHECKED_PER_CATEGORY)),
+      ...byLikes(surf).slice(0, CHECKED_SURF),
     ], Infinity);
     if (!candidates.length) throw new Error("no feeds were found");
-    return { value: byLikes(await this.living(candidates)), complete };
+    return { value: byLikes(await this.living(candidates)), complete: listed && failed <= FAILED_ASKS_FINE };
   }
 
   private async buildRising(): Promise<{ value: Feed[]; complete: boolean }> {
