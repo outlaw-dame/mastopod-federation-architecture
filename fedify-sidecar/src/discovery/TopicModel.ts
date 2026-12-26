@@ -2,10 +2,8 @@
  * Sorts posts whose hashtags don't say their category, by what they are about
  * (EmbeddingGemma 2; see topic-model/).
  *
- * The model runs in a process of its own: it would hold this one up for about
- * a tenth of a second per post, and it takes several hundred megabytes. It is
- * started when there is something to sort and ended after IDLE_MS without, so
- * the memory is only used while people look at Explore. It gets no secrets.
+ * The model runs in a process of its own (ModelProcess.ts), started when there
+ * is something to sort and ended when nothing follows.
  *
  * Nothing waits for it: lists are answered with the categories already known,
  * and the rest is sorted behind them, once per post (kept in Valkey). When the
@@ -19,15 +17,13 @@
  * Off unless DISCOVERY_TOPIC_MODEL is "true". Only public posts already on their
  * way into a list are sorted, and nothing leaves this server.
  */
-import { fork } from "node:child_process";
 import { createHash } from "node:crypto";
-import { fileURLToPath } from "node:url";
 import type { DiscoveryCache } from "./AccountConsent.js";
 import { type Category, isCategory } from "./Categories.js";
+import { ModelProcess, type TopicProcess } from "./ModelProcess.js";
 
 /** Below this the model stays silent; above it, it is right about nine times in ten. */
 const SURE = 0.7;
-const IDLE_MS = 5 * 60 * 1000;
 /** Longer than any list stays, so a post is sorted once. */
 const KEEP_SECONDS = 2 * 24 * 60 * 60;
 const BATCH = 8;
@@ -46,13 +42,6 @@ const MAX_DESCRIPTION = 500;
 /** Pictures waiting at once; the rest is asked about at the next refresh. */
 const MAX_PICTURES = 60;
 const NONE = "-";
-
-export interface TopicProcess {
-  send(message: { id: number; texts: string[]; picture?: string }): void;
-  onMessage(listener: (message: unknown) => void): void;
-  onEnd(listener: (reason: string) => void): void;
-  stop(): void;
-}
 
 /** A post's first picture, or a still of its video, small if there is a choice. */
 export interface Picture { url: string; description: string }
@@ -81,41 +70,18 @@ function wordsWithPicture({ text, picture }: Unsorted): string | null {
   return letters(words) < FEW_LETTERS ? words : null;
 }
 
-function startProcess(pictures: boolean): TopicProcess {
-  // From src and from dist alike, the folder is two levels up.
-  const child = fork(fileURLToPath(new URL("../../topic-model/worker.mjs", import.meta.url)), [], {
-    execArgv: [],
-    env: { PATH: process.env["PATH"], NODE_ENV: process.env["NODE_ENV"], HF_CACHE_DIR: process.env["HF_CACHE_DIR"] || "models", TOPIC_PICTURES: String(pictures) },
-    stdio: ["ignore", "ignore", "ignore", "ipc"],
-  });
-  return {
-    send: (message) => { child.send(message, () => undefined); },
-    onMessage: (listener) => { child.on("message", listener); },
-    onEnd: (listener) => {
-      child.on("error", (error) => listener(error.message));
-      child.on("exit", (code, signal) => listener(`ended with ${signal ?? code}`));
-    },
-    stop: () => { child.kill(); },
-  };
-}
-
-interface Running {
-  process: TopicProcess;
-  waiting: Map<number, { resolve: (message: Record<string, unknown>) => void; reject: (error: Error) => void }>;
-}
-
 export class TopicModel {
-  private running: Running | null = null;
-  private idle: ReturnType<typeof setTimeout> | null = null;
+  private readonly model: ModelProcess;
   private work: Promise<unknown> = Promise.resolve();
   /** Being sorted now, so two lists with the same post ask once. */
   private readonly asked = new Map<string, Promise<Category | null>>();
   private readonly pictured = new Set<string>();
   private restUntil = 0;
-  private nextId = 0;
 
   constructor(private readonly deps: {
     cache: DiscoveryCache;
+    /** The process to ask; one of its own when left out. */
+    process?: ModelProcess;
     start?: () => TopicProcess;
     pictures?: PictureMode;
     /** Gets a picture's file from a public address; null when it can't be had. */
@@ -124,7 +90,11 @@ export class TopicModel {
     answerMs?: number;
     now?: () => number;
     logger?: Logger;
-  }) {}
+  }) {
+    this.model = deps.process ?? new ModelProcess({
+      ...(deps.start ? { start: deps.start } : {}), ...(deps.idleMs ? { idleMs: deps.idleMs } : {}), pictures: (deps.pictures ?? "off") !== "off",
+    });
+  }
 
   /** The categories known for these keys, now; null for what isn't sorted or can't be told. */
   async known(keys: string[]): Promise<(Category | null)[]> {
@@ -172,11 +142,7 @@ export class TopicModel {
   }
 
   stop(): void {
-    if (this.idle) clearTimeout(this.idle);
-    this.idle = null;
-    const running = this.running;
-    this.running = null;
-    running?.process.stop();
+    this.model.stop();
   }
 
   private async sortNow(open: { item: Unsorted; words: string; resolve: (category: Category | null) => void }[]): Promise<void> {
@@ -230,12 +196,10 @@ export class TopicModel {
     await run.finally(() => { for (const { key } of open) this.pictured.delete(key); });
   }
 
-  /** Runs some sorting, logs what it cost, and lets the model go when nothing follows. Never throws. */
+  /** Runs some sorting, logs what it cost, never throws. */
   private async withModel(done: string, sort: (total: Total) => Promise<void>): Promise<void> {
     const started = this.now();
     const total: Total = { posts: 0, named: 0, cpuMs: 0, memoryMb: 0 };
-    if (this.idle) clearTimeout(this.idle);
-    this.idle = null;
     try {
       // Queued before the model failed: left for after the rest, like what comes in during it.
       if (started < this.restUntil) return;
@@ -246,39 +210,10 @@ export class TopicModel {
       this.stop();
       this.deps.logger?.warn("discovery: the topic model did not answer", { error: error instanceof Error ? error.message : String(error) });
     }
-    if (this.running) {
-      this.idle = setTimeout(() => this.stop(), this.deps.idleMs ?? IDLE_MS);
-      this.idle.unref?.();
-    }
   }
 
   private ask(texts: string[], picture?: string): Promise<Record<string, unknown>> {
-    const { process: child, waiting } = this.running ??= this.start();
-    const id = ++this.nextId;
-    return new Promise<Record<string, unknown>>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("no answer in time")), this.deps.answerMs ?? ANSWER_MS);
-      timer.unref?.();
-      const settle = <T>(done: (value: T) => void) => (value: T) => { clearTimeout(timer); waiting.delete(id); done(value); };
-      waiting.set(id, { resolve: settle(resolve), reject: settle(reject) });
-      child.send({ id, texts, ...(picture ? { picture } : {}) });
-    });
-  }
-
-  private start(): Running {
-    const running: Running = { process: (this.deps.start ?? (() => startProcess((this.deps.pictures ?? "off") !== "off")))(), waiting: new Map() };
-    const fail = (reason: string) => {
-      if (this.running === running) this.running = null;
-      for (const { reject } of [...running.waiting.values()]) reject(new Error(reason));
-    };
-    running.process.onEnd(fail);
-    running.process.onMessage((raw) => {
-      const message = (raw ?? {}) as Record<string, unknown>;
-      if (typeof message["id"] !== "number") return fail(String(message["failed"] ?? "the topic model sent something else"));
-      const asked = running.waiting.get(message["id"]);
-      if (typeof message["failed"] === "string") asked?.reject(new Error(message["failed"]));
-      else asked?.resolve(message);
-    });
-    return running;
+    return this.model.ask({ texts, ...(picture ? { picture } : {}) }, this.deps.answerMs ?? ANSWER_MS);
   }
 
   private kept(key: string): Promise<string | null> {

@@ -2004,7 +2004,8 @@ async function main() {
       logger.info("Domain reputation store initialized");
 
       // Content terms: the operator's words and hashtags that keep a post out (CONTENT_TERMS_ALWAYS_REJECT
-      // always, CONTENT_TERMS report-only until CONTENT_TERMS_MODE=enforce; CONTENT_TERMS_MODE=off).
+      // always, CONTENT_TERMS_BY_USE when the post is sexual, CONTENT_TERMS report-only until
+      // CONTENT_TERMS_MODE=enforce; CONTENT_TERMS_MODE=off).
       contentTermScreen ??= startContentTermScreen(domainReputationRedis);
 
       spamEvaluator = new SpamEvaluator(
@@ -5019,8 +5020,8 @@ async function main() {
                     credentials: spaceCredentials,
                     signDelegation: (req) => signingClient.signAtprotoSpaceDelegation(req),
                     authority: spaceAuthority,
-                    screenRecord: (record, uri) =>
-                      (contentTermScreen ??= startContentTermScreen()).screenLocalAtproto(record, null, [], uri)
+                    screenRecord: async (record, uri) =>
+                      (await (contentTermScreen ??= startContentTermScreen()).screenLocalAtproto(record, null, [], uri))
                         ?.appliedAction === "reject",
                     logger,
                   });
