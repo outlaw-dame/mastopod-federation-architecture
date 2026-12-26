@@ -1,5 +1,5 @@
-# WAFRN (https://codeberg.org/wafrn/wafrn, AGPL-3.0) 2026.12.02, the backend
-# image its release publishes on Codeberg's registry, run the way its own
+# WAFRN (https://codeberg.org/wafrn/wafrn, AGPL-3.0), main of 2026-12-26, the backend
+# image it publishes on Codeberg's registry, run the way its own
 # docker-compose.default.yml runs it: PostgreSQL 17, Redis and the backend
 # listening on 9000, with the queue workers in the same process
 # (USE_WORKERS=true). The Angular frontend isn't needed for federation: the
@@ -49,9 +49,9 @@ services:
       - ap-wafrn-public
 
   wafrn-backend:
-    # Codeberg has no version tags and deletes an image once main moves on; sha-6912f55 (main on Dec 12) is
-    # release 2026.12.02, and its sha- tag keeps it longer than main does.
-    image: ${WAFRN_IMAGE:-codeberg.org/wafrn/wafrn-backend:sha-6912f55@sha256:a298da38c887aabf7a375d57ac87ad8365827a888864b7b7989329081332aa10}
+    # Codeberg has no version tags and deletes old images; this is main of Dec 26. When it is gone, take the digest
+    # of the newest main and change it here, in bootstrap-wafrn-account.sh and in the workflow's remote_version.
+    image: ${WAFRN_IMAGE:-codeberg.org/wafrn/wafrn-backend:main@sha256:8223bc91c926d2d8508fc0fec13ca47858e22fed28a00758bff8270ed0f94958}
     depends_on:
       wafrn-db:
         condition: service_healthy

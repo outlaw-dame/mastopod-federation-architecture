@@ -111,7 +111,7 @@ export class SpamEvaluator {
     } = opts;
 
     // 0. Content terms (words and hashtags that keep a post out). Runs without the MRF store.
-    const termDecision = this.contentTerms?.screenActivityPub(activity, activityId) ?? null;
+    const termDecision = await this.contentTerms?.screenActivityPub(activity, activityId) ?? null;
     if (termDecision && isBlocking(termDecision.appliedAction)) return termDecision;
 
     let mrfStore: ReturnType<typeof this.getMrfAdminStore>;
@@ -186,8 +186,8 @@ export class SpamEvaluator {
    * Actor reputation is skipped because AT actor metadata requires external fetches.
    */
   /** Content terms alone, for ATProto post edits (the other checks run on creates only). */
-  screenAtContentTerms(envelope: MRFActivityEnvelope, record?: Record<string, unknown>): SpamDecision | null {
-    const decision = this.contentTerms?.screenAtproto(
+  async screenAtContentTerms(envelope: MRFActivityEnvelope, record?: Record<string, unknown>): Promise<SpamDecision | null> {
+    const decision = await this.contentTerms?.screenAtproto(
       record ?? null, envelope.content.text, envelope.content.hashtags, envelope.activityId,
     ) ?? null;
     return decision && isBlocking(decision.appliedAction) ? decision : null;
@@ -198,7 +198,7 @@ export class SpamEvaluator {
     opts?: { now?: () => string; record?: Record<string, unknown> },
   ): Promise<SpamDecision | null> {
     // 0. Content terms, on the post's text, alt text, link card and tags.
-    const termDecision = this.contentTerms?.screenAtproto(
+    const termDecision = await this.contentTerms?.screenAtproto(
       opts?.record ?? null, envelope.content.text, envelope.content.hashtags, envelope.activityId,
     ) ?? null;
     if (termDecision && isBlocking(termDecision.appliedAction)) return termDecision;

@@ -132,7 +132,7 @@ export interface AtSpaceXrpcOptions {
    * The content-term filter for records our accounts write: true refuses the record (CONTENT_TERMS_MODE=enforce,
    * or an always-refused term). A space is private, but the server's rules on what it stores still hold in it.
    */
-  screenRecord?(record: Record<string, unknown>, uri: string): boolean;
+  screenRecord?(record: Record<string, unknown>, uri: string): boolean | Promise<boolean>;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
 }
 
@@ -525,7 +525,7 @@ export class AtSpaceXrpc {
       if (write['action'] !== 'delete' && value && typeof value === 'object') {
         const rkey = typeof write['rkey'] === 'string' ? write['rkey'] : 'new';
         const uri = `${space}/${did}/${collection}/${rkey}`;
-        if (this.options.screenRecord?.(value as Record<string, unknown>, uri)) {
+        if (await this.options.screenRecord?.(value as Record<string, unknown>, uri)) {
           throw invalid("This record contains a word or hashtag this server doesn't allow");
         }
         if (hasBlobRef(value)) withBlobs.push({ uri, collection, record: value });

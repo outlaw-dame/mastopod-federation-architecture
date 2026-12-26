@@ -3,7 +3,7 @@
  */
 import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
-import { createAppViewProxy, sessionMayUseAppView, type AtChatProxy } from '../AtChatProxy.js';
+import { createAppViewProxy, readAppViewAs, sessionMayUseAppView, type AtChatProxy } from '../AtChatProxy.js';
 import { registerAtXrpcRoutes } from '../AtXrpcFastifyBridge.js';
 import type { AtSessionContext } from '../../auth/AtSessionTypes.js';
 import type { AtPrivateStateXrpc } from '../../blocks/AtPrivateStateXrpc.js';
@@ -59,6 +59,53 @@ describe('AppView pipethrough', () => {
     expect((upstream.init.headers as Record<string, string>)['atproto-accept-labelers']).toContain('did:plc:ar7c4by46qjdydhdevvrndac');
     expect(answer.status).toBe(200);
     expect(answer.headers['atproto-repo-rev']).toBe('3l');
+  });
+
+  describe('a custom feed', () => {
+    const feed = 'at://did:plc:maker/app.bsky.feed.generator/mutuals';
+    const build = (service: unknown, signs = true) => {
+      const signServiceAuth = vi.fn(async ({ aud, lxm }: { aud: string; lxm: string }) => {
+        if (!signs && lxm === 'app.bsky.feed.getFeedSkeleton') throw new Error('403');
+        return { token: `${aud} ${lxm}` };
+      });
+      const tokens: string[] = [];
+      const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/did.json')) return new Response(JSON.stringify(appViewDidDoc));
+        if (url.includes('getFeedGenerator?')) {
+          expect((init?.headers as Record<string, string>)['authorization']).toBeUndefined();
+          return new Response(JSON.stringify({ view: { did: service } }));
+        }
+        tokens.push((init?.headers as Record<string, string>)['authorization']!);
+        return new Response('{"feed":[]}');
+      });
+      const proxy = createAppViewProxy({ signServiceAuth, fetchImpl: fetchImpl as unknown as typeof fetch });
+      const read = () => proxy.handle({ method: 'GET', nsid: 'app.bsky.feed.getFeed', rawQuery: new URLSearchParams({ feed }).toString(), headers: {}, session: session() });
+      return { proxy, read, tokens, fetchImpl };
+    };
+
+    it('is asked with a token for its own server and nothing else, and its server is looked up once', async () => {
+      const { read, tokens, fetchImpl } = build('did:web:feeds.example');
+      await read();
+      expect((await read()).status).toBe(200);
+      expect(tokens).toEqual(Array(2).fill('Bearer did:web:feeds.example app.bsky.feed.getFeedSkeleton'));
+      expect(fetchImpl.mock.calls.filter(([url]) => String(url).includes('getFeedGenerator?'))).toHaveLength(1);
+    });
+
+    it('falls back to the AppView token when its server is unknown or the signer refuses', async () => {
+      for (const { read, tokens } of [build('https://evil.example'), build(undefined), build('did:web:feeds.example', false)]) {
+        expect((await read()).status).toBe(200);
+        expect(tokens).toEqual(['Bearer did:web:api.bsky.app app.bsky.feed.getFeed']);
+      }
+    });
+
+    it('is read as an account hosted here, not as one that lives elsewhere', async () => {
+      const { proxy } = build('did:web:feeds.example');
+      const account = { canonicalAccountId: 'account-1', atprotoDid: 'did:plc:alice' };
+      expect(await readAppViewAs(proxy, account, 'app.bsky.feed.getFeed', { feed })).toEqual({ feed: [] });
+      expect(await readAppViewAs(proxy, { ...account, atprotoSource: 'external' }, 'app.bsky.feed.getFeed', { feed })).toBeNull();
+      await expect(readAppViewAs({ handle: async () => ({ status: 401, headers: {}, body: Buffer.from('{}') }) }, account, 'app.bsky.feed.getFeed', { feed })).rejects.toThrow('HTTP 401');
+    });
   });
 
   it('refuses chat methods, another service and a narrow OAuth token, without signing', async () => {
