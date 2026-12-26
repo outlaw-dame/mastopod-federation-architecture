@@ -42,61 +42,42 @@ sites = sites[:300]
 seen = Counter({s: seen[s] for s in sites})
 print(len(sites), "sites,", sum(seen.values()), "headlines")
 
-for label, where in {"with a Bluesky handle": "?i wdt:P12361 []", "with a Mastodon address": "?i wdt:P4033 []", "with a website and either": "{?i wdt:P12361 []} UNION {?i wdt:P4033 []} ?i wdt:P856 []"}.items():
-    print("Wikidata items", label, [r["n"] for r in sparql(f"SELECT (COUNT(DISTINCT ?i) AS ?n) WHERE {{ {where} }}")])
-    time.sleep(1)
-
-wiki = defaultdict(lambda: {"items": set(), "bsky": set(), "masto": set()})
-for start in range(0, len(sites), 40):
-    urls = " ".join(f"<{p}://{w}{s}{e}>" for s in sites[start:start + 40] for p in ("https", "http") for w in ("www.", "") for e in ("/", ""))
-    for row in sparql(f"SELECT ?url ?i ?b ?m WHERE {{ VALUES ?url {{ {urls} }} ?i wdt:P856 ?url . OPTIONAL {{ ?i wdt:P12361 ?b }} OPTIONAL {{ ?i wdt:P4033 ?m }} }}"):
-        site = re.sub(r"^www\.", "", urllib.parse.urlparse(row["url"]).hostname)
-        wiki[site]["items"].add(row["i"].rsplit("/", 1)[1])
-        if "b" in row: wiki[site]["bsky"].add(row["b"].lower())
-        if "m" in row: wiki[site]["masto"].add(row["m"].lower())
-    time.sleep(2)
-
+import html
+from concurrent.futures import ThreadPoolExecutor
 BSKY = "https://public.api.bsky.app/xrpc/"
-def handle_did(handle):
-    body = get(BSKY + "com.atproto.identity.resolveHandle?" + urllib.parse.urlencode({"handle": handle}))
-    return json.loads(body).get("did") if body else None
 def profile(actor):
     body = get(BSKY + "app.bsky.actor.getProfile?" + urllib.parse.urlencode({"actor": actor}))
     return json.loads(body) if body else None
-
-print("read Wikidata,", sum(bool(wiki[s]["items"]) for s in sites), "sites in it")
+def words_of(actor):
+    return json.dumps([actor.get("summary"), actor.get("attachment"), actor.get("url"), actor.get("attributionDomains")]).lower()
 def check(site):
-    own = handle_did(site)
-    found = profile(own) if own else None
-    proof = "own domain" if found else None
-    if not found:
-        for handle in wiki[site]["bsky"]:
-            found = profile(handle)
-            if found:
-                proof = "handle on its domain" if (found["handle"] == site or found["handle"].endswith("." + site)) else "Wikidata only"
-                break
-    state = (found or {}).get("verification") or {}
-    links = site in ((found or {}).get("description") or "").lower()
-    packs = []
-    if found:
-        body = get(BSKY + "app.bsky.graph.getActorStarterPacks?" + urllib.parse.urlencode({"actor": found["did"], "limit": 25}))
-        packs = [p["record"].get("name", "")[:60] + f" ({p.get('listItemCount', '?')})" for p in json.loads(body)["starterPacks"]] if body else []
-    keys = {"in Wikidata": bool(wiki[site]["items"]), "more than one Wikidata item": len(wiki[site]["items"]) > 1, "Bluesky in Wikidata": bool(wiki[site]["bsky"]), "Mastodon in Wikidata": bool(wiki[site]["masto"]),
-            "Bluesky: own domain": proof == "own domain", "Bluesky: handle on its domain": proof == "handle on its domain", "Bluesky: Wikidata only": proof == "Wikidata only", "Bluesky: Wikidata only, profile names the site or is verified": proof == "Wikidata only" and (links or state.get("verifiedStatus") == "valid"),
-            "Bluesky at all": bool(found), "verified": state.get("verifiedStatus") == "valid", "trusted verifier": state.get("trustedVerifierStatus") == "valid", "has starter packs": bool(packs)}
-    row = (site, seen[site], proof, (found or {}).get("handle"), state.get("trustedVerifierStatus"), sorted(wiki[site]["masto"]), packs[:4])
-    return keys, row
-count, heads, rows = Counter(), Counter(), []
-with ThreadPoolExecutor(6) as pool:
-    for keys, row in pool.map(check, sites):
-        rows.append(row)
-        for key, yes in keys.items():
-            if yes: count[key] += 1; heads[key] += row[1]
-for key, n in count.items(): print(f"{key:62} {n:4} sites ({n / len(sites):.0%}), {heads[key] / sum(seen.values()):.0%} of headlines")
-for lang in sorted({l for v in langs.values() for l in v}):
-    mine = [r for r in rows if lang in langs[r[0]]]
-    print(lang, len(mine), "sites, on Bluesky", sum(bool(r[2]) for r in mine), "Mastodon in Wikidata", sum(bool(r[5]) for r in mine))
-for row in rows[:60]: print("  ", row)
-print("outlets with packs:")
-for row in rows:
-    if row[6]: print("  ", row[0], row[6])
+    """Accounts the site's own front page links to, and whether each names the site back."""
+    own = profile(site)
+    try:
+        request = urllib.request.Request(f"https://www.{site}/" if site.count(".") == 1 else f"https://{site}/", headers={**AGENT, "Accept": "text/html"})
+        with urllib.request.urlopen(request, timeout=12) as answer: page, state = answer.read(4_000_000).decode("utf-8", "replace"), "read"
+    except urllib.error.HTTPError as error: page, state = "", str(error.code)
+    except Exception as error: page, state = "", type(error).__name__
+    links = {html.unescape(u) for u in re.findall(r"https?:(?:\\\\?/|/){2}[^\s\"'<>]+", page)}
+    links = {u.replace("\\/", "/") for u in links}
+    at = sorted({m[1].lower().rstrip(".") for u in links if (m := re.match(r"https://bsky\.app/profile/([A-Za-z0-9.:-]+)/?(?:\?.*)?$", u))})[:4]
+    ap = sorted({f"https://{m[1]}/@{m[2]}" for u in links if (m := re.match(r"https://([a-z0-9.-]+)/@([A-Za-z0-9_]+)/?$", u)) and not re.search(r"tiktok|youtube|medium|threads|flipboard\.com$", m[1])})[:4]
+    bsky, masto = [], []
+    for handle in at:
+        view = profile(handle)
+        if view: bsky.append((view["handle"], site in (view.get("description") or "").lower() or view["handle"] == site or view["handle"].endswith("." + site), (view.get("verification") or {}).get("verifiedStatus"), view.get("followersCount")))
+    for url in ap:
+        body = get(url, 'application/activity+json')
+        try: masto.append((url, site in words_of(json.loads(body))))
+        except Exception: masto.append((url, None))
+    return site, bool(own), state, bsky, masto
+rows = []
+with ThreadPoolExecutor(12) as pool:
+    for row in pool.map(check, sites): rows.append(row)
+print("front pages:", Counter(r[2] for r in rows).most_common(8))
+n = len(rows)
+print("own domain:", sum(r[1] for r in rows))
+print("without it, front page links a Bluesky account:", sum(not r[1] and bool(r[3]) for r in rows), "which names the site back:", sum(not r[1] and any(b[1] for b in r[3]) for r in rows), "or is verified:", sum(not r[1] and any(b[1] or b[2] == "valid" for b in r[3]) for r in rows))
+print("front page links a fediverse account:", sum(bool(r[4]) for r in rows), "which names the site back:", sum(any(m[1] for m in r[4]) for r in rows))
+for r in rows:
+    if (r[3] and not r[1]) or r[4]: print("  ", r)
