@@ -154,8 +154,8 @@ describe("RemoteFetchService", () => {
       res.statusCode = 500;
       res.end("stack trace");
     });
-    expect(await service().svc.fetch({ url: `${base}/broken` })).toEqual({ ok: false, status: 502, reason: "remote-status" });
-    expect(await service().svc.fetch({ url: `${base}/missing` })).toEqual({ ok: false, status: 404, reason: "remote-status" });
+    expect(await service().svc.fetch({ url: `${base}/broken` })).toEqual({ ok: false, status: 502, reason: "remote-status", remoteStatus: 500 });
+    expect(await service().svc.fetch({ url: `${base}/missing` })).toEqual({ ok: false, status: 404, reason: "remote-status", remoteStatus: 404 });
   });
 
   it("an object claiming another origin is fetched from that origin, and must agree", async () => {
@@ -189,9 +189,9 @@ describe("RemoteFetchService", () => {
 
       // The home server is only busy: a passing failure the caller may try again, not a mismatch.
       homeStatus = 503;
-      expect(await service().svc.fetch({ url: `${base}/claims-carol` })).toEqual({ ok: false, status: 502, reason: "remote-status" });
+      expect(await service().svc.fetch({ url: `${base}/claims-carol` })).toEqual({ ok: false, status: 502, reason: "remote-status", remoteStatus: 503 });
       homeStatus = 429;
-      expect(await service().svc.fetch({ url: `${base}/claims-carol` })).toEqual({ ok: false, status: 502, reason: "remote-status" });
+      expect(await service().svc.fetch({ url: `${base}/claims-carol` })).toEqual({ ok: false, status: 502, reason: "remote-status", remoteStatus: 429 });
 
       // The home server refuses us (Forbidden): the claim stays unproven.
       homeStatus = 403;
@@ -542,6 +542,25 @@ describe("POST /internal/ap/fetch", () => {
     return instance;
   }
 
+  it("says what the remote server answered, and whether it was asked at all", async () => {
+    routes.set("/limited", (_req, res) => {
+      res.statusCode = 429;
+      res.end();
+    });
+    const instance = await app();
+    const read = (path: string) => instance.inject({
+      method: "POST",
+      url: "/internal/ap/fetch",
+      headers: { authorization: "Bearer sidecar-token" },
+      payload: { url: `${base}${path}` },
+    });
+    const limited = await read("/limited");
+    expect(limited.statusCode).toBe(502);
+    expect(limited.json()).toEqual({ error: "remote-status", remoteStatus: 429 });
+    expect((await read("/users/bob")).json()).toMatchObject({ cached: false });
+    expect((await read("/users/bob")).json()).toMatchObject({ cached: true });
+  });
+
   it("needs the sidecar token", async () => {
     const instance = await app();
     const response = await instance.inject({ method: "POST", url: "/internal/ap/fetch", payload: { url: `${base}/users/bob` } });
@@ -580,7 +599,7 @@ describe("POST /internal/ap/fetch", () => {
       payload: { url: `${base}/pod/card.ttl`, accept: "text/turtle", jsonLdContext: "{}" },
     });
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({ contentType: "text/turtle", text: "<#me> a <http://xmlns.com/foaf/0.1/Person> .", finalUrl: `${base}/pod/card.ttl` });
+    expect(response.json()).toEqual({ contentType: "text/turtle", text: "<#me> a <http://xmlns.com/foaf/0.1/Person> .", finalUrl: `${base}/pod/card.ttl`, cached: false });
     expect(requests.at(-1)?.context).toBe("{}");
     const bad = await instance.inject({
       method: "POST",

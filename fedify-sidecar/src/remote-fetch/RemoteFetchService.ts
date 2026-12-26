@@ -77,7 +77,13 @@ export type RemoteFetchResult =
       finalUrl: string;
       cached: boolean;
     }
-  | { ok: false; status: number; reason: RemoteFetchRefusal };
+  | {
+      ok: false;
+      status: number;
+      reason: RemoteFetchRefusal;
+      /** What the remote server itself answered, where `status` can't say: a 429 or 503 becomes a 502. */
+      remoteStatus?: number;
+    };
 
 export interface RemoteFetchRequest {
   url: string;
@@ -376,7 +382,7 @@ export class RemoteFetchService {
         await response.body.dump().catch(() => undefined);
         // Pass through what the app can act on; anything else is a bad gateway.
         const status = [401, 403, 404, 410].includes(response.statusCode) ? response.statusCode : 502;
-        return { ok: false, status, reason: "remote-status" };
+        return { ok: false, status, reason: "remote-status", remoteStatus: response.statusCode };
       }
 
       const contentType = (headerValue(response.headers["content-type"]) ?? "").split(";")[0]!.trim().toLowerCase();

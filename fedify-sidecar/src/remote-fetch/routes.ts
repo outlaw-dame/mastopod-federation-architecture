@@ -51,11 +51,14 @@ export function registerRemoteFetchRoute(app: FastifyInstance, options: RemoteFe
       ...(typeof rawContext === "string" ? { jsonLdContext: rawContext } : {}),
     });
     reply.header("cache-control", "no-store");
-    if (!result.ok) return reply.status(result.status).send({ error: result.reason });
+    if (!result.ok) return reply.status(result.status).send({
+      error: result.reason,
+      ...(result.remoteStatus !== undefined ? { remoteStatus: result.remoteStatus } : {}),
+    });
     return reply.status(200).send(
       result.text !== undefined
-        ? { contentType: result.contentType, text: result.text, finalUrl: result.finalUrl }
-        : { contentType: result.contentType, body: result.body, finalUrl: result.finalUrl },
+        ? { contentType: result.contentType, text: result.text, finalUrl: result.finalUrl, cached: result.cached }
+        : { contentType: result.contentType, body: result.body, finalUrl: result.finalUrl, cached: result.cached },
     );
   });
 }
