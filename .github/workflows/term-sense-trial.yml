@@ -1,0 +1,45 @@
+name: Term sense trial
+
+# Compares open models at telling sexual use of a word from any other use. The only posts it reads
+# are the hand-written ones in scripts/term-sense/eval.tsv.
+on:
+  push:
+    branches: [claude/project-thread-iarz8d]
+    paths: ['fedify-sidecar/scripts/term-sense/**', '.github/workflows/term-sense-trial.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  ready-made:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        model: ["content-safety-guard-small", "content-safety-guard-small unsafe", "zlm-moderation-edge", "koala-text-moderation", "distilbert-nsfw", "zeroshot-small", "embeddinggemma, no examples"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - run: |
+          mkdir "$RUNNER_TEMP/models" && cd "$RUNNER_TEMP/models" && npm init -y >/dev/null && npm install --silent @huggingface/transformers@4.3.2
+          node "$GITHUB_WORKSPACE/fedify-sidecar/scripts/term-sense/try-models.mjs" "${{ matrix.model }}"
+  teacher:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        file: ["ggml-org/Qwen3.5-4B-GGUF Qwen3.5-4B-Q4_K_M.gguf", "ggml-org/gemma-4-E4B-it-GGUF gemma-4-E4B-it-Q4_0.gguf", "ggml-org/gemma-4-12B-it-GGUF gemma-4-12B-it-Q4_0.gguf"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - run: |
+          set -- ${{ matrix.file }}
+          sudo mkdir -p /gguf && sudo chmod 777 /gguf
+          curl -sfL -o /gguf/m.gguf "https://huggingface.co/$1/resolve/main/$2"
+          docker run -d --name llama --network host -v /gguf:/gguf ghcr.io/ggml-org/llama.cpp:server -m /gguf/m.gguf -t 4 -c 4096 -np 1 --jinja --host 127.0.0.1 --port 8080
+          for i in $(seq 120); do curl -sf http://127.0.0.1:8080/health && break; sleep 2; done || docker logs llama
+          node fedify-sidecar/scripts/term-sense/try-teacher.mjs "$2" || (docker logs --tail 40 llama; exit 1)
