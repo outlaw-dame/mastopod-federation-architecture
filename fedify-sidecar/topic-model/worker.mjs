@@ -21,7 +21,8 @@ const classifyPicture = pictures ? classifier(JSON.parse(readFileSync(new URL(".
 const sense = JSON.parse(readFileSync(new URL("./sense-classifier.json", import.meta.url), "utf8"));
 const classifySense = classifier(sense);
 function isSexual(vector) {
-  const { category, sure } = classifySense(vector);
+  const length = Math.hypot(...vector);
+  const { category, sure } = classifySense(vector.map((value) => value / length));
   const chance = category === "sexual" ? sure : 1 - sure;
   return { sexual: chance >= sense.cut, chance };
 }
