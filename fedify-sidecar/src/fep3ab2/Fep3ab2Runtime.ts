@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { Redis } from "ioredis";
 import type { DurableStreamSubscriptionService } from "../feed/DurableStreamSubscriptionService.js";
+import type { AccountEventsToMemory } from "./AccountEventsToMemory.js";
 import { Fep3ab2ActivityPodsClient } from "./Fep3ab2ActivityPodsClient.js";
 import { installFep3ab2ClientIpBoundary } from "./Fep3ab2ClientIpBoundary.js";
 import { Fep3ab2Dispatcher } from "./Fep3ab2Dispatcher.js";
@@ -37,6 +38,8 @@ export interface Fep3ab2RuntimeOptions {
   replayMaxIndexSize?: number;
   maxPendingReplayPublishes?: number;
   maxStreamBufferBytes?: number;
+  /** Passes on to Memory whose notifications or chat changed. */
+  accountEvents?: AccountEventsToMemory;
 }
 
 export class Fep3ab2Runtime {
@@ -94,6 +97,7 @@ export class Fep3ab2Runtime {
       options.privateRealtimeChannel ?? `${options.prefix ?? "fep3ab2"}:private-events`,
       (message) => {
         this.topicRouter.handlePrivateRealtimeMessage(message);
+        options.accountEvents?.note(message);
       },
     );
     // Register the public observer only after startup fences the old replay generation.
@@ -145,6 +149,7 @@ export class Fep3ab2Runtime {
       this.mutationSubscriber.close(),
       this.privateRealtimeSubscriber.close(),
     ]);
+    await this.options.accountEvents?.stop();
     try {
       await this.redis.quit();
     } catch {

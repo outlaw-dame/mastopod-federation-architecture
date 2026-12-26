@@ -371,6 +371,7 @@ import { DurableStreamSubscriptionService, buildCapabilityLookup } from "./feed/
 import { FeedStreamKafkaConsumer } from "./feed/FeedStreamKafkaConsumer.js";
 import { UnifiedFeedBridge } from "./feed/UnifiedFeedBridge.js";
 import type { DurableStreamCapability } from "./feed/DurableStreamContracts.js";
+import { AccountEventsToMemory } from "./fep3ab2/AccountEventsToMemory.js";
 import { Fep3ab2Runtime } from "./fep3ab2/Fep3ab2Runtime.js";
 import {
   buildProviderCapabilities,
@@ -2832,6 +2833,7 @@ async function main() {
             Number.parseInt(process.env["FEP_3AB2_MAX_PENDING_REPLAY_PUBLISHES"] || "2048", 10),
           maxStreamBufferBytes:
             Number.parseInt(process.env["FEP_3AB2_MAX_STREAM_BUFFER_BYTES"] || "1048576", 10),
+          accountEvents: AccountEventsToMemory.from(resolveMemoryAtWebhookConfig(process.env), process.env, logger) ?? undefined,
         });
         await fep3ab2Runtime.start();
       } else {
