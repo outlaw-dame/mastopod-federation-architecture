@@ -15,7 +15,7 @@ import { screenRefuses, type ProfileScreen } from "./AccountProfiles.js";
 import type { FediverseTrends } from "./FediverseTrends.js";
 import type { PopularPost } from "./PopularPosts.js";
 import type { RelayTagPosts } from "./RelayTagPosts.js";
-import { pageOf } from "./SharedLinks.js";
+import { pageOf, pagesInBlocks } from "./SharedLinks.js";
 import type { TagPostsRedis } from "./TagPosts.js";
 
 const PER_NETWORK = 15;
@@ -32,6 +32,14 @@ type Found = LinkPost & { author: string };
 
 /** The short name a page is kept under. */
 export const pageKey = (page: string): string => createHash("sha256").update(page).digest("base64url").slice(0, 27);
+
+/** How RelayTagPosts keeps posts by the pages they link to. */
+export const POSTS_BY_PAGE = {
+  prefix: "discovery:relay-link-posts:v1",
+  minPosts: 3,
+  maxKeys: 5000,
+  keysOf: (blocks: Uint8Array): string[] => pagesInBlocks(blocks).map(pageKey),
+};
 
 export class LinkPosts {
   private readonly running = new Map<string, Promise<LinkPost[]>>();

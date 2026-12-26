@@ -1,11 +1,23 @@
 import { describe, expect, it, vi } from 'vitest';
-import { fediBuzzTagRelay, followerIdFor, FollowedTags, normalizeFollowedTag } from './FollowedTags.js';
+import { blocksMayHaveFollowedTag, fediBuzzTagRelay, followerIdFor, FollowedTags, normalizeFollowedTag, recordHasFollowedTag } from './FollowedTags.js';
 
 describe('followed tags', () => {
   it('keeps tags lower case without #, and only a hash of the WebID', () => {
     expect(normalizeFollowedTag('#ArtificialIntelligence')).toBe('artificialintelligence');
     expect(normalizeFollowedTag('two words')).toBeNull();
+    expect(normalizeFollowedTag('a'.repeat(100))).toHaveLength(100);
+    expect(normalizeFollowedTag('a'.repeat(101))).toBeNull();
     expect(followerIdFor('https://pod.example/alice')).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it('keeps tags written with marks or a dot inside, and finds them in a Bluesky post', () => {
+    for (const tag of ['हिन्दी', 'ภาษาไทย', 'ぼっち・ざ・ろっく']) {
+      expect(normalizeFollowedTag(`#${tag}`)).toBe(tag);
+      const followed = new Set([tag]);
+      expect(blocksMayHaveFollowedTag(new TextEncoder().encode(`Hello #${tag} world`), followed)).toBe(true);
+      expect(recordHasFollowedTag({ tags: [tag] }, followed)).toBe(true);
+    }
+    expect(normalizeFollowedTag('jazz・')).toBeNull();
   });
 
   it('builds the fedi.buzz tag relay address', () => {

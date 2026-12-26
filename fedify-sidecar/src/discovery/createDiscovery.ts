@@ -44,6 +44,8 @@ import { type ContentSearch, SuggestionService } from "./SuggestionService.js";
 import { sharedModelProcess } from "./ModelProcess.js";
 import { pictureMode, TopicModel } from "./TopicModel.js";
 import { Trending } from "./Trending.js";
+import { LinkPosts } from "./LinkPosts.js";
+import type { RelayLinkCounts } from "./RelayLinkCounts.js";
 import { TrendingLinks } from "./TrendingLinks.js";
 
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
@@ -93,6 +95,9 @@ export function createDiscovery(options: {
   relayTags?: Pick<RelayTagCounts, "top"> | null;
   /** Addresses of the newest ATProto posts per hashtag, for opening one. */
   relayTagPosts?: Pick<RelayTagPosts, "newest"> | null;
+  /** Web pages counted across everything the ATProto relays send, and where the posts about each are. */
+  relayLinks?: Pick<RelayLinkCounts, "top"> | null;
+  relayLinkPosts?: Pick<RelayTagPosts, "newest"> | null;
   /** Valkey for the limits on taking in posts with a hashtag; without it none are. */
   tagPostsRedis?: TagPostsRedis | null;
   /** The posts most people liked or reposted across the ATProto relays, for popular posts. */
@@ -235,8 +240,11 @@ export function createDiscovery(options: {
     }),
     tagPosts,
     authorPosts,
+    linkPosts: options.tagPostsRedis && options.bringPost
+      ? new LinkPosts({ redis: options.tagPostsRedis, relayPosts: options.relayLinkPosts, fediverse, consent, ...(options.profileScreen ? { screen: options.profileScreen } : {}), bring: options.bringPost, budgetMs, logger: options.logger })
+      : null,
     trendingLinks: fediverse
-      ? new TrendingLinks({ fediverse, cache: options.cache, ...(options.profileScreen ? { screen: options.profileScreen } : {}), logger: options.logger })
+      ? new TrendingLinks({ fediverse, relayLinks: options.relayLinks, cache: options.cache, ...(options.profileScreen ? { screen: options.profileScreen } : {}), logger: options.logger })
       : null,
     feeds,
     feedPosts,

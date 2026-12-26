@@ -246,6 +246,8 @@ import type { AtThreadBackfill } from "./at-adapter/ingress/AtThreadBackfill.js"
 import { RelayFeedCounts } from "./discovery/RelayFeedCounts.js";
 import { RelayPostCounts } from "./discovery/RelayPostCounts.js";
 import { RelayTagCounts } from "./discovery/RelayTagCounts.js";
+import { POSTS_BY_PAGE } from "./discovery/LinkPosts.js";
+import { RelayLinkCounts } from "./discovery/RelayLinkCounts.js";
 import { RelayTagPosts } from "./discovery/RelayTagPosts.js";
 import { topicSampleFromEnv } from "./discovery/TopicSample.js";
 import { buildAtIngressRelevance, IdentityBindingLocalAtDidDirectory, resolveAtIngressRelevanceMode, type AtLocalFollowObserver } from "./at-adapter/ingress/AtIngressRelevancePolicy.js";
@@ -2754,6 +2756,8 @@ async function main() {
           relayTags: new RelayTagCounts(remoteFetchCacheRedis as any),
           relayPosts: new RelayPostCounts(remoteFetchCacheRedis as any),
           relayTagPosts: new RelayTagPosts(remoteFetchCacheRedis as any),
+          relayLinks: new RelayLinkCounts(remoteFetchCacheRedis as any),
+          relayLinkPosts: new RelayTagPosts(remoteFetchCacheRedis as any, { by: POSTS_BY_PAGE }),
           relayFeeds: new RelayFeedCounts(remoteFetchCacheRedis as any),
           // A feed that picks posts for its reader is asked as that account, once they said it may know them.
           readAsViewer: async (webId, nsid, params) => {
@@ -5354,6 +5358,15 @@ async function main() {
                   ? undefined
                   : new RelayFeedCounts(atRedis as any, { logger: { warn: (message, meta) => logger.warn(meta || {}, message) } });
                 relayFeedCounts?.start();
+                // Web pages posts link to across everything the relays send, for trending links and who talks about one; AT_INGRESS_LINK_COUNTS=false turns it off.
+                const relayLinks = /^(false|off|0|no)$/i.test(process.env["AT_INGRESS_LINK_COUNTS"] ?? "")
+                  ? undefined
+                  : {
+                    counts: new RelayLinkCounts(atRedis as any, { logger: { warn: (message, meta) => logger.warn(meta || {}, message) } }),
+                    posts: new RelayTagPosts(atRedis as any, { by: POSTS_BY_PAGE, logger: { warn: (message, meta) => logger.warn(meta || {}, message) } }),
+                  };
+                relayLinks?.counts.start();
+                relayLinks?.posts.start();
                 const externalIngressBootstrap = buildAtExternalFirehoseBootstrap({
                   runtimeConfig: {
                     brokers: (process.env["REDPANDA_BROKERS"] || "localhost:9092")
@@ -5419,6 +5432,7 @@ async function main() {
                   postCounts: relayPostCounts,
                   tagPosts: relayTagPosts,
                   feedCounts: relayFeedCounts,
+                  links: relayLinks,
                   // AT_INGRESS_PREFILTER=false queues every relay frame again and filters afterwards.
                   prefilter: !/^(false|off|0|no)$/i.test(process.env["AT_INGRESS_PREFILTER"] ?? ""),
                   conversationRecheck,

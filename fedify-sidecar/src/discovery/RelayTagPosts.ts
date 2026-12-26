@@ -51,7 +51,7 @@ export class RelayTagPosts {
 
   constructor(private readonly redis: RelayTagPostsRedis, private readonly options: {
     /** What posts are kept by instead of their hashtags (the pages they link to), and the name it has in Valkey. */
-    by?: { prefix: string; minPosts: number; keysOf(blocks: Uint8Array): string[] };
+    by?: { prefix: string; minPosts: number; maxKeys: number; keysOf(blocks: Uint8Array): string[] };
     now?: () => number;
     logger?: { warn(message: string, meta?: Record<string, unknown>): void };
   } = {}) {}
@@ -97,7 +97,7 @@ export class RelayTagPosts {
       this.written = new Set();
     }
     const ready = [...this.held].filter(([tag, held]) => held.changed && held.posts.size >= (this.options.by?.minPosts ?? MIN_POSTS)
-      && (this.written.has(tag) || (this.written.size < MAX_TAGS && Boolean(this.written.add(tag)))));
+      && (this.written.has(tag) || (this.written.size < (this.options.by?.maxKeys ?? MAX_TAGS) && Boolean(this.written.add(tag)))));
     try {
       for (let start = 0; start < ready.length; start += 100) {
         await Promise.all(ready.slice(start, start + 100).map(([tag, held]) => {
