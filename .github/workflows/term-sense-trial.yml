@@ -1,7 +1,6 @@
-name: Term sense trial
+name: Term sense training
 
-# Compares open models at telling sexual use of a word from any other use. The only posts it reads
-# are the hand-written ones in scripts/term-sense/eval.tsv.
+# Logs totals and the classifier's weights, never a collected post. Nothing is kept after the run.
 on:
   push:
     branches: [claude/project-thread-iarz8d]
@@ -11,35 +10,41 @@ permissions:
   contents: read
 
 jobs:
-  ready-made:
+  train:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        model: ["content-safety-guard-small", "content-safety-guard-small unsafe", "zlm-moderation-edge", "koala-text-moderation", "distilbert-nsfw", "zeroshot-small", "embeddinggemma, no examples"]
+    timeout-minutes: 240
+    env:
+      TRIAL_HOURS: ${{ vars.TERM_SENSE_HOURS || '30' }}
+      TRIAL_MINUTES: 30
+      LABEL_MINUTES: 100
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: '22' }
+        with: { node-version: '22', cache: npm, cache-dependency-path: fedify-sidecar/package-lock.json }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: npm ci
+        working-directory: fedify-sidecar
       - run: |
+          pip install -q scikit-learn numpy
           mkdir "$RUNNER_TEMP/models" && cd "$RUNNER_TEMP/models" && npm init -y >/dev/null && npm install --silent @huggingface/transformers@4.3.2
-          node "$GITHUB_WORKSPACE/fedify-sidecar/scripts/term-sense/try-models.mjs" "${{ matrix.model }}"
-  teacher:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        file: ["ggml-org/Qwen3.5-4B-GGUF Qwen3.5-4B-Q4_K_M.gguf", "ggml-org/gemma-4-E4B-it-GGUF gemma-4-E4B-it-Q4_0.gguf", "ggml-org/gemma-4-12B-it-GGUF gemma-4-12B-it-Q4_0.gguf"]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: '22' }
-      - run: |
-          set -- ${{ matrix.file }}
           sudo mkdir -p /gguf && sudo chmod 777 /gguf
-          curl -sfL -o /gguf/m.gguf "https://huggingface.co/$1/resolve/main/$2"
+          curl -sfL -o /gguf/m.gguf https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_0.gguf
+      # Everything runs on a handful of made-up posts first, so a mistake shows before the long wait.
+      - run: |
+          S="$GITHUB_WORKSPACE/fedify-sidecar/scripts/term-sense"; cd "$RUNNER_TEMP/models"
           docker run -d --name llama --network host -v /gguf:/gguf ghcr.io/ggml-org/llama.cpp:server -m /gguf/m.gguf -t 4 -c 4096 -np 1 --jinja --host 127.0.0.1 --port 8080
-          for i in $(seq 120); do curl -sf http://127.0.0.1:8080/health && break; sleep 2; done || docker logs llama
-          node fedify-sidecar/scripts/term-sense/try-teacher.mjs "$2" || (docker logs --tail 40 llama; exit 1)
+          for i in $(seq 120); do curl -sf http://127.0.0.1:8080/health >/dev/null && break; sleep 2; done
+          node "$S/try-teacher.mjs" gemma-4-E4B | tee teacher.txt; grep -q RESULT teacher.txt
+          node -e 'const f=require("fs");const w=f.readFileSync(process.argv[1],"utf8").split("\n").filter(l=>l&&!l.startsWith("#")).map((l,i)=>{const [t,g,,x]=l.split("\t");return{net:"at",id:"x"+i,author:"a"+i,term:t,field:"text",text:x,lang:g,adult:false}});f.writeFileSync("posts.json",JSON.stringify(w))' "$S/eval.tsv"
+          node "$S/label.mjs" posts.json labels.json
+          for m in minilm gemma gemma-ask; do node "$S/embed.mjs" posts.json v-$m-0.json $m 0 1; done
+          python -W ignore "$S/train.py" "$S/eval.tsv" | grep -v '^W ' | tail -5
+          (cd "$GITHUB_WORKSPACE/fedify-sidecar" && TRIAL_MINUTES=0.5 TERM_SENSE_QUICK=1 node --import tsx scripts/term-sense/collect.ts "$RUNNER_TEMP/models/quick.json"); rm -f quick.json posts.json labels.json v-*.json
+      - run: node --import tsx scripts/term-sense/collect.ts "$RUNNER_TEMP/models/posts.json"
+        working-directory: fedify-sidecar
+      - run: |
+          S="$GITHUB_WORKSPACE/fedify-sidecar/scripts/term-sense"; cd "$RUNNER_TEMP/models"
+          node "$S/label.mjs" posts.json labels.json; docker rm -f llama >/dev/null
+          for m in minilm gemma gemma-ask; do printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} node "$S/embed.mjs" posts.json v-$m-{}.json $m {} 4; done
+          python -W ignore "$S/train.py" "$S/eval.tsv"
