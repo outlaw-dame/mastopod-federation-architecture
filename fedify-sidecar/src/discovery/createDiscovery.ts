@@ -10,6 +10,8 @@
  *   DISCOVERY_BLUESKY_POPULAR  false leaves the listed well-known Bluesky accounts out; see BlueskyPopular
  *   DISCOVERY_BLUESKY_TRENDS  false leaves Bluesky's own trends out of trending
  *   DISCOVERY_FEDIVERSE_TRENDS_SERVERS  Mastodon servers whose public trends are read, comma separated (default none); see FediverseTrends
+ *   DISCOVERY_PODCASTS        false turns off podcast episodes; see PodcastSources
+ *   DISCOVERY_FUNKWHALE_SERVERS  Funkwhale servers whose public podcasts are read, comma separated ("off": none); see PodcastSources
  *   DISCOVERY_ACTOR_SEARCH_URLS  searchActors addresses to ask, comma separated ("off": none); see PeopleSearch
  *   DISCOVERY_FEDIVERSE_SEARCH_SERVERS  Mastodon servers asked for people by name, comma separated (default mastodon.social, "off": none); see PeopleSearch
  *   DISCOVERY_FEEDS           false turns off finding and reading ATProto feeds; see FeedDirectory
@@ -30,10 +32,12 @@ import { BlueskyPopular } from "./BlueskyPopular.js";
 import { NetworkSuggestions } from "./NetworkSuggestions.js";
 import { apActorSources, atActorSources, PeopleSearch } from "./PeopleSearch.js";
 import { PopularAccounts } from "./PopularAccounts.js";
-import { FediverseTrends, trendServers } from "./FediverseTrends.js";
+import { FediverseTrends, hostsNamed, trendServers } from "./FediverseTrends.js";
 import { FeedDirectory } from "./FeedDirectory.js";
 import { FeedPosts, type ViewerRead } from "./FeedPosts.js";
 import { FollowLists } from "./FollowLists.js";
+import { PodcastEpisodes } from "./PodcastEpisodes.js";
+import { podcastSources, type PublicJson } from "./PodcastSources.js";
 import { type PopularPost, PopularPosts } from "./PopularPosts.js";
 import type { RelayFeedCounts } from "./RelayFeedCounts.js";
 import type { RelayPostCounts } from "./RelayPostCounts.js";
@@ -45,23 +49,28 @@ import { sharedModelProcess } from "./ModelProcess.js";
 import { pictureMode, TopicModel } from "./TopicModel.js";
 import { Trending } from "./Trending.js";
 
+/** Read when the environment names none: both show their podcast channels to everyone. */
+const FUNKWHALE_SERVERS = "music.humanoids.be,funkwhale.juniorjpdj.pl";
+/** Podcast lists are large and are read in the background. */
+const PODCASTS_TIMEOUT_MS = 20_000;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const TIMEOUT_MS = 5000;
 
 type Logger = { info?(message: string, meta?: Record<string, unknown>): void; warn(message: string, meta?: Record<string, unknown>): void };
 
-/** A GET that returns parsed JSON, refusing redirects, slow answers and bodies over 2 MB. Exported for tests. */
-export async function getJson(url: string, userAgent: string, fetchImpl: typeof fetch = fetch): Promise<unknown> {
+/** A GET that returns parsed JSON, refusing redirects, slow answers and bodies over 2 MB unless told otherwise. Exported for tests. */
+export async function getJson(url: string, userAgent: string, fetchImpl: typeof fetch = fetch, limits: { maxBytes?: number; timeoutMs?: number } = {}): Promise<unknown> {
+  const maxBytes = limits.maxBytes ?? MAX_JSON_BYTES;
   const response = await fetchImpl(url, {
     headers: { accept: "application/json", "user-agent": userAgent },
     redirect: "error",
-    signal: AbortSignal.timeout(TIMEOUT_MS),
+    signal: AbortSignal.timeout(limits.timeoutMs ?? TIMEOUT_MS),
   });
   if (!response.ok) throw new Error(`HTTP ${response.status} from ${new URL(url).host}`);
   const declared = Number(response.headers.get("content-length") ?? "0");
-  if (declared > MAX_JSON_BYTES) throw new Error("answer too large");
+  if (declared > maxBytes) throw new Error("answer too large");
   const text = await response.text();
-  if (text.length > MAX_JSON_BYTES) throw new Error("answer too large");
+  if (text.length > maxBytes) throw new Error("answer too large");
   return JSON.parse(text);
 }
 
@@ -188,6 +197,24 @@ export function createDiscovery(options: {
       logger: options.logger,
     })
     : null;
+  const getPodcasts: PublicJson = (url, maxBytes) => getJson(url, options.userAgent, fetch, { timeoutMs: PODCASTS_TIMEOUT_MS, ...(maxBytes ? { maxBytes } : {}) });
+  const podcasts = env["DISCOVERY_PODCASTS"] === "false" ? null : new PodcastEpisodes({
+    sources: podcastSources({
+      getJson: getPodcasts,
+      getOutsideJson: async (url, maxBytes = MAX_JSON_BYTES) => {
+        const response = await safeGet(url, { headers: { accept: "application/json", "user-agent": options.userAgent }, timeoutMs: PODCASTS_TIMEOUT_MS, maxBytes });
+        if (response?.statusCode !== 200 || response.truncated) throw new Error(`no answer from ${new URL(url).host}`);
+        return JSON.parse(response.body.toString("utf8"));
+      },
+      ap: options.followsAp ?? options.ap,
+      appView,
+      cache: options.cache,
+      onError: (part, error) => options.logger?.warn("discovery: podcasts could not be read", { part, error: error instanceof Error ? error.message : String(error) }),
+    }, hostsNamed("DISCOVERY_FUNKWHALE_SERVERS", env["DISCOVERY_FUNKWHALE_SERVERS"] ?? FUNKWHALE_SERVERS)),
+    cache: options.cache,
+    ...screen,
+    logger: options.logger,
+  });
   const minPeople = Number.parseInt(env["DISCOVERY_TRENDING_MIN_PEOPLE"] ?? "", 10);
   const topics = env["DISCOVERY_TOPIC_MODEL"] === "true" ? new TopicModel({
     cache: options.cache,
@@ -236,6 +263,7 @@ export function createDiscovery(options: {
     authorPosts,
     feeds,
     feedPosts,
+    podcasts,
     popularPosts: new PopularPosts({
       content: options.content,
       cache: options.cache,

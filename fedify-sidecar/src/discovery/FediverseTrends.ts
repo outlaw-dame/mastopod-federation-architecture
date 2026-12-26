@@ -54,10 +54,15 @@ export interface FediversePost {
 
 /** The servers to ask, as the environment sets them; none by default. */
 export function trendServers(env: NodeJS.ProcessEnv): string[] {
-  const raw = (env["DISCOVERY_FEDIVERSE_TRENDS_SERVERS"] ?? "").trim().toLowerCase();
+  return hostsNamed("DISCOVERY_FEDIVERSE_TRENDS_SERVERS", env["DISCOVERY_FEDIVERSE_TRENDS_SERVERS"]);
+}
+
+/** The hosts a setting names, comma separated; none for "off". */
+export function hostsNamed(setting: string, value: string | undefined): string[] {
+  const raw = (value ?? "").trim().toLowerCase();
   if (/^(off|false|0|no|none)$/u.test(raw)) return [];
   const hosts = raw.split(",").map((host) => host.trim()).filter(Boolean);
-  for (const host of hosts) if (!HOST.test(host)) throw new Error("DISCOVERY_FEDIVERSE_TRENDS_SERVERS must be host names, comma separated");
+  for (const host of hosts) if (!HOST.test(host)) throw new Error(`${setting} must be host names, comma separated`);
   return [...new Set(hosts)].slice(0, MAX_SERVERS);
 }
 
