@@ -1,0 +1,250 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import Fastify from "fastify";
+import type { DiscoveryCache } from "./AccountConsent.js";
+import { FeedDirectory, feedCategory, feedFromView, healthOf } from "./FeedDirectory.js";
+import { FeedPosts } from "./FeedPosts.js";
+import { feedsInBlocks, RelayFeedCounts } from "./RelayFeedCounts.js";
+import { registerDiscoveryRoutes } from "./routes.js";
+
+const NOW = Date.parse("2026-12-26T12:00:00Z");
+const HOUR = 3_600_000;
+const did = (name: string) => `did:plc:${name.padEnd(24, "a")}`;
+const feedUri = (name: string, maker = "maker") => `at://${did(maker)}/app.bsky.feed.generator/${name}`;
+const postUri = (name: string, author = "author") => `at://${did(author)}/app.bsky.feed.post/${name}`;
+const view = (name: string, extra: Record<string, unknown> = {}, maker = "maker") => ({
+  uri: feedUri(name, maker), did: "did:web:feeds.example", displayName: name, description: "", likeCount: 100,
+  creator: { did: did(maker), handle: `${maker}.example`, displayName: "Maker" }, ...extra,
+});
+const entry = (name: string, ageHours = 1, pinned = false) => ({
+  post: { uri: postUri(name), indexedAt: new Date(NOW - ageHours * HOUR).toISOString() },
+  ...(pinned ? { reason: { $type: "app.bsky.feed.defs#reasonPin" } } : {}),
+});
+
+function memory() {
+  const store = new Map<string, string>();
+  return {
+    store,
+    get: async (key: string) => store.get(key) ?? null,
+    set: async (key: string, value: string) => { store.set(key, value); return "OK"; },
+    exists: async (key: string) => Number(store.has(key)),
+    incr: async (key: string) => { const next = Number(store.get(key) ?? 0) + 1; store.set(key, String(next)); return next; },
+    expire: async () => 1,
+  };
+}
+
+/** An AppView with these feeds; `contents` says what each holds, or the status it fails with. */
+function appView(feeds: ReturnType<typeof view>[], contents: Record<string, unknown[] | number> = {}) {
+  return vi.fn(async (method: string, params: Record<string, string | string[]>): Promise<unknown> => {
+    if (method === "app.bsky.unspecced.getPopularFeedGenerators") {
+      const query = params["query"] as string | undefined;
+      return { feeds: query ? feeds.filter((feed) => feed.displayName.toLowerCase().includes(query)) : feeds.slice(0, 3) };
+    }
+    if (method === "app.bsky.feed.getFeedGenerators") return { feeds: feeds.filter((feed) => params["feeds"]!.includes(feed.uri)) };
+    const held = contents[params["feed"] as string] ?? [entry("one")];
+    if (typeof held === "number") throw new Error(`HTTP ${held} from appview.example`);
+    return { feed: held, cursor: "next" };
+  });
+}
+
+describe("what a feed is", () => {
+  it("leaves out labelled feeds, adult ones without a label, and views that name another maker", () => {
+    expect(feedFromView(view("Birds"))).toMatchObject({ name: "Birds", category: "nature", service: "feeds.example", madeWith: null, likes: 100 });
+    expect(feedFromView(view("Hot", { labels: [{ val: "porn" }] }))).toBeNull();
+    expect(feedFromView(view("Hot", { labels: [{ val: "porn", neg: true }] }))).not.toBeNull();
+    expect(feedFromView(view("BoobSky"))).toBeNull();
+    expect(feedFromView(view("Anime", { description: "NSFW ok" }))).toBeNull();
+    expect(feedFromView(view("Birds", { creator: { did: did("other") } }))).toBeNull();
+    expect(feedFromView(view("Birds", { uri: "https://x.example" }))).toBeNull();
+    expect(feedFromView(view("Middlesex History", { uri: feedUri("history") }))).not.toBeNull();
+  });
+
+  it("knows a feed served by this architecture", () => {
+    expect(feedFromView(view("Birds"), new Set(["did:web:feeds.example"]))?.madeWith).toBe("paper");
+  });
+
+  it("goes by the name, then by two words of the description", () => {
+    expect(feedCategory("Game Dev", null)).toBe("gaming");
+    expect(feedCategory("Mutuals", "People who like music")).toBeNull();
+    expect(feedCategory("For everyone", "Birds and wildlife")).toBe("nature");
+  });
+
+  it("tells a living feed from a dead one and from one that asks to sign in", () => {
+    expect(healthOf({ feed: [entry("a", 5), entry("b", 2)] }, NOW)).toEqual({ state: "alive", lastPostAt: new Date(NOW - 2 * HOUR).toISOString() });
+    expect(healthOf({ feed: [entry("a", 24 * 30)] }, NOW).state).toBe("still");
+    expect(healthOf({ feed: [] }, NOW).state).toBe("still");
+    expect(healthOf({ feed: [entry("a", 1, true)] }, NOW).state).toBe("personal");
+  });
+});
+
+describe("the directory", () => {
+  const setup = (feeds: ReturnType<typeof view>[], contents: Record<string, unknown[] | number> = {}, extra: Record<string, unknown> = {}) => {
+    const reads = appView(feeds, contents);
+    const cache = memory();
+    return { reads, cache, directory: new FeedDirectory({ cache: cache as unknown as DiscoveryCache, appView: reads, now: () => NOW, ...extra }) };
+  };
+
+  it("lists living feeds by likes and by category, without dead, broken or unanswering ones", async () => {
+    const feeds = [view("Science", { likeCount: 50 }), view("Gardening", { likeCount: 9000 }), view("Mutuals", { likeCount: 70 }), view("Birds", { likeCount: 20 }), view("Dogs", { likeCount: 3 }), view("Cats")];
+    const { directory } = setup(feeds, { [feedUri("Gardening")]: [entry("old", 24 * 90)], [feedUri("Mutuals")]: 401, [feedUri("Cats")]: 502 });
+    const lists = await directory.lists(10);
+    expect(lists.popular.map((feed) => [feed.name, feed.personal])).toEqual([["Mutuals", true], ["Science", false], ["Birds", false]]);
+    expect(lists.categories.map(({ category, feeds: listed }) => [category, listed.map((feed) => feed.name)])).toEqual([["science", ["Science"]], ["nature", ["Birds"]]]);
+    expect(lists.popular[1]!.lastPostAt).toBe(new Date(NOW - HOUR).toISOString());
+  });
+
+  it("picks feeds by the reader's hashtags and by the people they follow", async () => {
+    const { directory } = setup([view("Science"), view("Birds", {}, "friend"), view("Books", { description: "Science books" })]);
+    const lists = await directory.lists(10, ["science"], [did("friend")]);
+    expect(lists.forTags.map((feed) => feed.name)).toEqual(["Science"]);
+    expect(lists.byPeople.map((feed) => feed.name)).toEqual(["Birds"]);
+  });
+
+  it("puts rising feeds under trending with how many people liked them", async () => {
+    const rising = vi.fn(async () => [{ uri: feedUri("Cats"), people: 12, usual: 1 }, { uri: feedUri("Dead"), people: 9, usual: 1 }]);
+    const { directory } = setup([view("Science"), view("Birds"), view("Books"), view("Cats"), view("Dead")], { [feedUri("Dead")]: [] }, { relayFeeds: { rising } });
+    const lists = await directory.lists(10);
+    expect(lists.trending.map((feed) => [feed.name, feed.likesToday])).toEqual([["Cats", 12]]);
+  });
+
+  it("answers without waiting for a slow first build, and has it ready next time", async () => {
+    const { directory, reads } = setup([view("Science")], {}, { waitMs: 5 });
+    const answer = reads.getMockImplementation()!;
+    let open = () => {};
+    const gate = new Promise<void>((resolve) => { open = resolve; });
+    reads.mockImplementation(async (...asked) => { await gate; return answer(...asked); });
+    expect((await directory.lists(10)).popular).toEqual([]);
+    open();
+    await directory.warm();
+    expect((await directory.lists(10)).popular).toHaveLength(1);
+  });
+
+  it("applies this server's blocks as they stand, also to a kept list, search and info", async () => {
+    let blocked = false;
+    const maker = "did:web:maker.example";
+    const feed = view("Science", { uri: `at://${maker}/app.bsky.feed.generator/Science`, creator: { did: maker } });
+    const { directory } = setup([feed], {}, { screen: { isDomainBlocked: async (host: string) => blocked && host === "maker.example" } });
+    expect((await directory.lists(10)).popular).toHaveLength(1);
+    blocked = true;
+    expect((await directory.lists(10)).popular).toEqual([]);
+    expect((await directory.search("science", 10)).feeds).toEqual([]);
+    expect(await directory.info([feed.uri])).toEqual([]);
+  });
+
+  it("answers info in the order asked and leaves out what is unknown", async () => {
+    const { directory } = setup([view("Science"), view("Birds")]);
+    expect((await directory.info([feedUri("Birds"), feedUri("None"), "nonsense", feedUri("Science")])).map((feed) => feed.name)).toEqual(["Birds", "Science"]);
+  });
+});
+
+describe("the posts of a feed", () => {
+  const setup = (held: unknown[] | number, extra: Record<string, unknown> = {}) => {
+    const reads = appView([], { [feedUri("f")]: held });
+    const bring = vi.fn(async (_post: { protocol: string; uri: string }) => true);
+    return { reads, bring, posts: new FeedPosts({ redis: memory(), appView: reads, bring, now: () => NOW, ...extra }) };
+  };
+
+  it("keeps the feed's order, takes the posts in, and asks its server once for many readers", async () => {
+    const { reads, bring, posts } = setup([entry("b"), entry("a"), entry("b")]);
+    const answer = { status: "ok", uris: [postUri("b"), postUri("a")], cursor: "next" };
+    expect(await Promise.all([posts.open(feedUri("f")), posts.open(feedUri("f"))])).toEqual([answer, answer]);
+    expect(await posts.open(feedUri("f"))).toEqual(answer);
+    expect(reads).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(bring.mock.calls.map(([post]) => post.uri).sort()).toEqual([postUri("a"), postUri("b")]));
+  });
+
+  it("says when a feed needs its reader, is gone, or doesn't answer", async () => {
+    expect((await setup(401).posts.open(feedUri("f"))).status).toBe("sign-in");
+    expect((await setup([entry("notice", 1, true)]).posts.open(feedUri("f"))).status).toBe("sign-in");
+    expect((await setup(400).posts.open(feedUri("f"))).status).toBe("gone");
+    expect((await setup(502).posts.open(feedUri("f"))).status).toBe("unavailable");
+    expect((await setup([]).posts.open("at://nonsense")).status).toBe("gone");
+  });
+
+  it("names the reader only when told to, and never shares that answer", async () => {
+    const readAsViewer = vi.fn(async (webId: string) => ({ feed: [entry(webId.endsWith("ada") ? "ada" : "bo")] }));
+    const { reads, posts } = setup(401, { readAsViewer });
+    expect((await posts.open(feedUri("f"))).status).toBe("sign-in");
+    expect(readAsViewer).not.toHaveBeenCalled();
+    expect((await posts.open(feedUri("f"), { viewer: "https://pod.example/ada" })).uris).toEqual([postUri("ada")]);
+    expect((await posts.open(feedUri("f"), { viewer: "https://pod.example/bo" })).uris).toEqual([postUri("bo")]);
+    expect((await posts.open(feedUri("f"))).status).toBe("sign-in");
+    expect(reads).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("feeds people like now", () => {
+  const like = (uri: string) => {
+    const bytes = Buffer.from(uri);
+    return new Uint8Array(Buffer.concat([Buffer.from([0xa1, 0x63]), Buffer.from("uri"), Buffer.from([0x78, bytes.length]), bytes]));
+  };
+
+  it("finds liked feeds, not liked posts", () => {
+    expect(feedsInBlocks(like(feedUri("cats")))).toEqual([feedUri("cats")]);
+    expect(feedsInBlocks(like(postUri("x")))).toEqual([]);
+  });
+
+  it("ranks by how far a feed is above its usual level, and doesn't count its maker", async () => {
+    let now = NOW;
+    const people = new Map<string, Set<string>>();
+    const counts = new Map<string, Map<string, number>>();
+    const redis = {
+      pfadd: async (key: string, ...members: string[]) => { const set = people.get(key) ?? new Set(); members.forEach((m) => set.add(m)); people.set(key, set); return 1; },
+      pfcount: async (...keys: string[]) => new Set(keys.flatMap((key) => [...(people.get(key) ?? [])])).size,
+      expire: async () => 1,
+      zadd: async (key: string, ...args: (string | number)[]) => { const set = counts.get(key) ?? new Map(); for (let i = 0; i < args.length; i += 2) set.set(String(args[i + 1]), Number(args[i])); counts.set(key, set); return 1; },
+      zrevrange: async (key: string) => [...(counts.get(key) ?? [])].sort((a, b) => b[1] - a[1]).flatMap(([member, score]) => [member, String(score)]),
+    };
+    const relay = new RelayFeedCounts(redis, { now: () => now });
+    const liked = async (name: string, count: number, from: string) => {
+      for (let i = 0; i < count; i++) relay.observe(did(`${from}${"bcdefghijklmnopqrstuvwxyz"[i]}`), like(feedUri(name)));
+      await relay.flush();
+    };
+    for (let window = 0; window < 6; window++) { await liked("steady", 10, "s"); now += 12 * HOUR; }
+    await liked("steady", 10, "s");
+    await liked("new", 6, "n");
+    relay.observe(did("maker"), like(feedUri("own")));
+    relay.observe(did("maker"), like(feedUri("own")));
+    await relay.flush();
+    const rising = await relay.rising(10);
+    expect(rising[0]).toMatchObject({ uri: feedUri("new"), people: 6 });
+    expect(rising.map((feed) => feed.uri)).not.toContain(feedUri("own"));
+  });
+});
+
+describe("routes", () => {
+  const apps: ReturnType<typeof Fastify>[] = [];
+  afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close())); });
+  const setup = (suggestions: Record<string, unknown>) => {
+    const app = Fastify();
+    apps.push(app);
+    app.addContentTypeParser(["application/json"], { parseAs: "string" }, (_req, body, done) => done(null, body));
+    registerDiscoveryRoutes(app, { sidecarToken: "secret", suggestions } as unknown as Parameters<typeof registerDiscoveryRoutes>[1]);
+    return async (path: string, payload: unknown, token = "secret") => (await app.inject({
+      method: "POST", url: `/internal/discovery/${path}`, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, payload: JSON.stringify(payload),
+    }));
+  };
+
+  it("checks what is asked and passes it on", async () => {
+    const feeds = { lists: vi.fn(async () => ({ popular: [] })), search: vi.fn(async () => ({ feeds: [], cursor: null })), info: vi.fn(async () => []) };
+    const feedPosts = { open: vi.fn(async () => ({ status: "ok", uris: [], cursor: null })) };
+    const send = setup({ feeds, feedPosts });
+    expect((await send("feeds", {}, "wrong")).statusCode).toBe(401);
+    expect((await send("feeds", { tags: ["art"], people: [did("a")], limit: 99 })).statusCode).toBe(200);
+    expect(feeds.lists).toHaveBeenCalledWith(30, ["art"], [did("a")]);
+    expect((await send("feeds", { people: ["someone"] })).statusCode).toBe(400);
+    expect((await send("search-feeds", { q: " birds " })).statusCode).toBe(200);
+    expect(feeds.search).toHaveBeenCalledWith("birds", 25, null);
+    expect((await send("search-feeds", { q: "b" })).statusCode).toBe(400);
+    expect((await send("feed-info", { uris: [] })).statusCode).toBe(400);
+    expect((await send("feed-info", { uris: [feedUri("f")] })).json()).toEqual({ feeds: [] });
+    expect((await send("feed-posts", { uri: feedUri("f"), viewer: "https://pod.example/ada" })).statusCode).toBe(200);
+    expect(feedPosts.open).toHaveBeenCalledWith(feedUri("f"), { cursor: null, viewer: "https://pod.example/ada", limit: 20 });
+    expect((await send("feed-posts", { uri: "https://x.example" })).statusCode).toBe(400);
+    expect((await send("feed-posts", { uri: feedUri("f"), viewer: "ada" })).statusCode).toBe(400);
+  });
+
+  it("answers 503 only when feeds are off, and 502 when the AppView fails", async () => {
+    expect((await setup({})("feeds", {})).statusCode).toBe(503);
+    expect((await setup({ feeds: { search: async () => { throw new Error("HTTP 502"); } } })("search-feeds", { q: "birds" })).statusCode).toBe(502);
+  });
+});

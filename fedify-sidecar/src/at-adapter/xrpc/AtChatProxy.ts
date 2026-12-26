@@ -105,6 +105,12 @@ export interface AtChatProxyOptions {
   now?: () => number;
 }
 
+/** A feed's own server is asked with a token for it alone, which the AppView hands on (reference PDS: getFeed). */
+const GET_FEED = 'app.bsky.feed.getFeed';
+const GET_FEED_SKELETON = 'app.bsky.feed.getFeedSkeleton';
+const FEED_SERVICE_DID_RE = /^(did:web:[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?|did:plc:[a-z2-7]{24})$/;
+const MAX_FEED_SERVICES = 5000;
+
 export interface AtChatProxyRequest {
   method: 'GET' | 'POST';
   /** The method NSID, e.g. chat.bsky.convo.sendMessage. */
@@ -254,6 +260,7 @@ export class AtChatProxy {
   private readonly now: () => number;
   private readonly endpoints = new Map<string, { origin: string; expiresAt: number }>();
   private readonly pending = new Map<string, Promise<string | null>>();
+  private readonly feedServices = new Map<string, { did: string; expiresAt: number }>();
 
   constructor(opts: AtChatProxyOptions) {
     this.signServiceAuth = opts.signServiceAuth;
@@ -286,14 +293,15 @@ export class AtChatProxy {
     const origin = await this.resolveEndpoint(target.did, target.serviceId);
     if (!origin) return xrpcError(502, 'UpstreamFailure', `Could not resolve the ${kind.label}`);
 
-    let token: string;
+    const account = { canonicalAccountId: req.session.canonicalAccountId, did: req.session.did };
+    let token: string | null = null;
+    if (kind === APPVIEW_PROXY_KIND && req.nsid === GET_FEED) {
+      const aud = await this.feedServiceOf(origin, new URLSearchParams(req.rawQuery).get('feed') ?? '');
+      // A signer that doesn't know this method yet leaves the AppView's own token, which any feed that is the same for everyone takes.
+      if (aud) token = await this.signServiceAuth({ ...account, aud, lxm: GET_FEED_SKELETON }).then((signed) => signed.token, () => null);
+    }
     try {
-      ({ token } = await this.signServiceAuth({
-        canonicalAccountId: req.session.canonicalAccountId,
-        did: req.session.did,
-        aud: target.did,
-        lxm: req.nsid,
-      }));
+      token ??= (await this.signServiceAuth({ ...account, aud: target.did, lxm: req.nsid })).token;
     } catch {
       return xrpcError(500, 'InternalServerError', `Could not sign the ${this.kind.label} token`);
     }
@@ -336,6 +344,29 @@ export class AtChatProxy {
     return { status: res.status, headers: outHeaders, body: payload };
   }
 
+  /** The DID of the server that makes a feed, as the AppView knows it; null when it can't be told. */
+  private async feedServiceOf(origin: string, feed: string): Promise<string | null> {
+    if (!feed.startsWith('at://') || feed.length > 2048) return null;
+    const known = this.feedServices.get(feed);
+    if (known && known.expiresAt > this.now()) return known.did;
+    try {
+      const res = await this.fetchImpl(`${origin}/xrpc/app.bsky.feed.getFeedGenerator?${new URLSearchParams({ feed })}`, {
+        headers: { accept: 'application/json' },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+      if (res.status !== 200) return null;
+      const raw = await readBounded(res, 256 * 1024);
+      const did = raw ? (JSON.parse(raw.toString('utf8')) as { view?: { did?: unknown } })?.view?.did : null;
+      if (typeof did !== 'string' || !FEED_SERVICE_DID_RE.test(did)) return null;
+      if (this.feedServices.size >= MAX_FEED_SERVICES) this.feedServices.delete(this.feedServices.keys().next().value!);
+      this.feedServices.set(feed, { did, expiresAt: this.now() + this.endpointTtlMs });
+      return did;
+    } catch {
+      return null;
+    }
+  }
+
   private async resolveEndpoint(did: string, serviceId: string): Promise<string | null> {
     const key = `${did}#${serviceId}`;
     const cached = this.endpoints.get(key);
@@ -366,6 +397,33 @@ export class AtChatProxy {
       return null;
     }
   }
+}
+
+/**
+ * One AppView read as an account hosted here, for what its owner asked an app for. Null when the account has no
+ * ATProto identity on this server; throws "HTTP <status>" when the AppView refuses.
+ */
+export async function readAppViewAs(
+  proxy: Pick<AtChatProxy, 'handle'>,
+  binding: { canonicalAccountId: string; atprotoDid?: string | null; atprotoHandle?: string | null; atprotoSource?: string | null },
+  nsid: string,
+  params: Record<string, string>,
+): Promise<unknown | null> {
+  if (!binding.atprotoDid || binding.atprotoSource === 'external') return null;
+  const answer = await proxy.handle({
+    method: 'GET',
+    nsid,
+    rawQuery: new URLSearchParams(params).toString(),
+    headers: {},
+    session: {
+      canonicalAccountId: binding.canonicalAccountId,
+      did: binding.atprotoDid,
+      handle: binding.atprotoHandle ?? binding.atprotoDid,
+      scope: 'full',
+    } as AtSessionContext,
+  });
+  if (answer.status !== 200 || !Buffer.isBuffer(answer.body)) throw new Error(`HTTP ${answer.status} from the AppView`);
+  return JSON.parse(answer.body.toString('utf8'));
 }
 
 /** app.bsky.* reads passed on to Bluesky's AppView (or the allowed AppViews), as a PDS does for the Bluesky app. */

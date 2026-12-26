@@ -1,0 +1,131 @@
+/**
+ * The posts of an ATProto feed someone opens.
+ *
+ * The feed's own server decides what is in it and in what order; the AppView asks it and answers with the posts. Only
+ * their addresses are used: each post is read from its author's own server and passed on to search and the app, as an
+ * account's posts are (AuthorPosts), so the app shows its own copy with the reader's blocks, filters and labels.
+ *
+ * Feeds are read without saying who asks. A feed that picks posts for each reader can't work that way: the answer is
+ * then "sign-in", and only when the reader asks for it is the call signed as their account (`viewer`), which tells the
+ * feed's operator who they are. Those answers are never kept.
+ *
+ * Bounded: POSTS_PER_HOUR taken in for all feeds together. The first page is kept for a moment, so many readers of one
+ * feed ask its server once.
+ */
+import { createHash } from "node:crypto";
+import { asArray, type AppViewGet, record } from "./AccountConsent.js";
+import { screenRefuses, type ProfileScreen } from "./AccountProfiles.js";
+import { PERSONAL_FEEDS, statusOf } from "./FeedDirectory.js";
+import type { PopularPost } from "./PopularPosts.js";
+import { FEED_URI } from "./RelayFeedCounts.js";
+import type { TagPostsRedis } from "./TagPosts.js";
+
+export const MAX_FEED_PAGE = 30;
+export const MAX_CURSOR = 2048;
+const KEPT_SECONDS = 45;
+const POSTS_PER_HOUR = 6000;
+const CONCURRENCY = 6;
+const POST_URI = /^at:\/\/(did:(?:plc|web):[a-zA-Z0-9._:%-]{1,2000})\/app\.bsky\.feed\.post\/[a-zA-Z0-9._:~-]{1,512}$/u;
+const PIN = "app.bsky.feed.defs#reasonPin";
+
+export interface FeedPostsAnswer {
+  /** sign-in: it has nothing to show without knowing who reads. gone: there is no such feed. unavailable: its server didn't answer. */
+  status: "ok" | "sign-in" | "gone" | "unavailable";
+  /** Post addresses in the feed's order. They reach the app one by one over the next seconds. */
+  uris: string[];
+  cursor: string | null;
+}
+
+/** Reads the AppView as an account hosted here; null when it has no ATProto identity here. */
+export type ViewerRead = (webId: string, method: string, params: Record<string, string>) => Promise<unknown | null>;
+
+const nothing = (status: FeedPostsAnswer["status"]): FeedPostsAnswer => ({ status, uris: [], cursor: null });
+
+export class FeedPosts {
+  private readonly running = new Map<string, Promise<FeedPostsAnswer>>();
+
+  constructor(private readonly deps: {
+    redis: TagPostsRedis;
+    appView: AppViewGet;
+    readAsViewer?: ViewerRead | null;
+    screen?: ProfileScreen;
+    /** Has a post read from its author's server and passed on. */
+    bring: (post: Pick<PopularPost, "protocol" | "uri">) => Promise<unknown>;
+    now?: () => number;
+    logger?: { warn(message: string, meta?: Record<string, unknown>): void };
+  }) {}
+
+  async open(uri: string, options: { limit?: number; cursor?: string | null; viewer?: string | null } = {}): Promise<FeedPostsAnswer> {
+    const maker = FEED_URI.exec(uri)?.[1];
+    if (!maker || (await screenRefuses(this.deps.screen, maker, this.deps.logger))) return nothing("gone");
+    const limit = Math.min(MAX_FEED_PAGE, Math.max(1, Math.floor(options.limit ?? 20)));
+    const { cursor = null, viewer = null } = options;
+    const params = { feed: uri, limit: String(limit), ...(cursor ? { cursor } : {}) };
+    if (viewer) return this.list(params, viewer);
+    const key = `discovery:feed-posts:v1:${createHash("sha256").update(JSON.stringify([uri, limit, cursor])).digest("hex")}`;
+    const known = this.running.get(key);
+    if (known) return known;
+    const run = this.shared(key, params).finally(() => this.running.delete(key));
+    this.running.set(key, run);
+    return run;
+  }
+
+  /** An answer that is the same for everyone. */
+  private async shared(key: string, params: Record<string, string>): Promise<FeedPostsAnswer> {
+    const kept = await this.deps.redis.get(key).catch(() => null);
+    if (kept) return JSON.parse(kept) as FeedPostsAnswer;
+    const answer = await this.list(params, null);
+    if (answer.status === "ok") await this.deps.redis.set(key, JSON.stringify(answer), "EX", KEPT_SECONDS).catch(() => undefined);
+    return answer;
+  }
+
+  private async list(params: Record<string, string>, viewer: string | null): Promise<FeedPostsAnswer> {
+    let body: Record<string, unknown> | null;
+    try {
+      if (viewer) {
+        const read = await this.deps.readAsViewer?.(viewer, "app.bsky.feed.getFeed", params);
+        if (!read) return nothing("unavailable");
+        body = record(read);
+      } else {
+        body = record(await this.deps.appView("app.bsky.feed.getFeed", params));
+      }
+      if (!Array.isArray(body?.["feed"])) throw new Error("the AppView did not answer with posts");
+    } catch (error) {
+      const status = statusOf(error);
+      if (!viewer && (status === 401 || PERSONAL_FEEDS.has(params["feed"]!))) return nothing("sign-in");
+      if (status === 400 && !params["cursor"]) return nothing("gone");
+      this.deps.logger?.warn("discovery: a feed could not be read", { feed: params["feed"], error: error instanceof Error ? error.message : String(error) });
+      return nothing("unavailable");
+    }
+    const entries = asArray(body["feed"]).map(record);
+    // Only a pinned notice: the feed is telling someone it doesn't know to sign in.
+    if (!viewer && !params["cursor"] && entries.length && entries.every((entry) => record(entry?.["reason"])?.["$type"] === PIN)) return nothing("sign-in");
+    const uris = [...new Set(entries.map((entry) => record(entry?.["post"])?.["uri"]).filter((uri): uri is string => typeof uri === "string" && POST_URI.test(uri)))];
+    const cursor = body["cursor"];
+    void this.take(uris);
+    return { status: "ok", uris, cursor: typeof cursor === "string" && cursor && cursor.length <= MAX_CURSOR && cursor !== params["cursor"] ? cursor : null };
+  }
+
+  private async take(uris: string[]): Promise<void> {
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, uris.length) }, async () => {
+      while (next < uris.length) {
+        const uri = uris[next++]!;
+        try {
+          if (await screenRefuses(this.deps.screen, POST_URI.exec(uri)![1]!, this.deps.logger)) continue;
+          if (!(await this.room())) return;
+          await this.deps.bring({ protocol: "at", uri });
+        } catch (error) {
+          this.deps.logger?.warn("discovery: a feed's post could not be read", { error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+    }));
+  }
+
+  private async room(): Promise<boolean> {
+    const key = `discovery:feed-posts:hour:v1:${Math.floor((this.deps.now ?? Date.now)() / 3_600_000)}`;
+    const count = await this.deps.redis.incr(key);
+    if (count === 1) await this.deps.redis.expire(key, 2 * 3600);
+    return count <= POSTS_PER_HOUR;
+  }
+}
