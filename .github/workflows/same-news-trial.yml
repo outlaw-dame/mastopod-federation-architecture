@@ -1,0 +1,30 @@
+name: Same news trial
+
+# A one-off run on its own branch: how well headlines from different outlets about one event can be told from others.
+# It logs totals and a few wrong pairs of public headlines, and keeps nothing.
+on:
+  push:
+    branches: [claude/same-news-trial]
+
+permissions:
+  contents: read
+
+jobs:
+  trial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: npm ci --silent && node prefetch.mjs "$RUNNER_TEMP/models"
+        working-directory: fedify-sidecar/topic-model
+      - run: pip install -q numpy
+      - run: python fedify-sidecar/scripts/same-news-trial/collect.py "$RUNNER_TEMP/news.json"
+      - run: |
+          cp ../scripts/same-news-trial/embed.mjs .
+          printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} node embed.mjs "$RUNNER_TEMP/models" "$RUNNER_TEMP/news.json" "$RUNNER_TEMP/v{}.json" {} 4
+        working-directory: fedify-sidecar/topic-model
+      - run: python fedify-sidecar/scripts/same-news-trial/score.py "$RUNNER_TEMP"
