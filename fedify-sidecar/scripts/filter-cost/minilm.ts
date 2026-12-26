@@ -2,13 +2,15 @@
 import { createRequire } from "node:module";
 import { readFileSync, writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
+import { pathToFileURL } from "node:url";
 const [, , from, mode, to] = process.argv;
 if (mode === "one") {
   // The library passes no thread count, and ONNX then takes every core. Same runtime object as the library's own.
-  const require = createRequire(createRequire(import.meta.url).resolve("@xenova/transformers"));
-  const { InferenceSession } = require("onnxruntime-node");
+  const path = createRequire(createRequire(import.meta.url).resolve("@xenova/transformers")).resolve("onnxruntime-node");
+  const runtime = await import(pathToFileURL(path).href);
+  const InferenceSession = (runtime.default ?? runtime).InferenceSession;
   const create = InferenceSession.create.bind(InferenceSession);
-  InferenceSession.create = (model: unknown, options: object) => create(model, { ...options, intraOpNumThreads: 1, interOpNumThreads: 1 });
+  InferenceSession.create = (model: unknown, options: object) => { console.log("one thread set"); return create(model, { ...options, intraOpNumThreads: 1, interOpNumThreads: 1 }); };
 }
 const { embed } = await import("../../src/mrf/embedding/EmbeddingModel.js");
 const { communitySafetyKeywordDefaults } = await import("../../src/admin/mrf/community-safety-profile.js");

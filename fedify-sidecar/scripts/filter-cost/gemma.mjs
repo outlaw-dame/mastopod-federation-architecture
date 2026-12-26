@@ -2,7 +2,9 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { load } from "../../topic-model/model.mjs";
 const [, , from, folder, to, shard, shards, paced] = process.argv;
-const posts = JSON.parse(readFileSync(from, "utf8")), embed = await load(folder, { download: paced === "paced" });
+const posts = JSON.parse(readFileSync(from, "utf8"));
+if (paced === "fetch") { await load(folder, { download: true, pictures: true }); process.exit(0); }
+const embed = await load(folder);
 if (paced) {
   await embed("warm up");
   for (const [name, some] of [["short posts", posts.filter((p) => p.part === "test").slice(0, 100)], ["posts of 1,000 letters", Array.from({ length: 30 }, (_, i) => ({ text: posts.slice(i * 12, i * 12 + 12).map((p) => p.text).join(" ").slice(0, 1000) }))]]) {

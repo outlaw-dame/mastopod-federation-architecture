@@ -25,7 +25,7 @@ jobs:
       - run: |
           pip install -q scikit-learn numpy; mkdir -p /tmp/w && cd /tmp/w; S="$GITHUB_WORKSPACE/fedify-sidecar/scripts/filter-cost"
           python "$S/posts.py" posts.json; cd "$GITHUB_WORKSPACE/fedify-sidecar"
-          for m in default one default one; do npx tsx scripts/filter-cost/minilm.ts /tmp/w/posts.json $m /tmp/w/$m.json | grep -v '^{'; done
-          node scripts/filter-cost/gemma.mjs /tmp/w/posts.json /tmp/models - 0 1 paced
+          for m in default one; do npx tsx scripts/filter-cost/minilm.ts /tmp/w/posts.json $m /tmp/w/$m.json | grep -v '^{'; done
+          for m in fetch paced; do node scripts/filter-cost/gemma.mjs /tmp/w/posts.json /tmp/models - 0 1 $m; done
           printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} node scripts/filter-cost/gemma.mjs /tmp/w/posts.json /tmp/models /tmp/w/g-{}.json {} 4
           cd /tmp/w && python -W ignore "$S/score.py"
