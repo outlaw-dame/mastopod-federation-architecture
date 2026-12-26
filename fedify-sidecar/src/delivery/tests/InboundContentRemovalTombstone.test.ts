@@ -109,15 +109,19 @@ describe("inbound tombstones", () => {
 
   it("tombstones a non-public Delete by ids alone, without putting it on Stream2", async () => {
     const { worker, redpanda } = setup();
-    await worker.run(envelope({
+    const received = envelope({
       id: `${NOTE}#delete`, type: "Delete", actor: ACTOR, to: [`${ACTOR}/followers`],
       object: { id: NOTE, type: "Tombstone" },
-    }));
+    });
+    received.receivedAt -= 60_000;
+    await worker.run(received);
     expect(redpanda.publishToStream2).not.toHaveBeenCalled();
     expect(redpanda.publishTombstone).toHaveBeenCalledTimes(1);
     const tombstone = redpanda.publishTombstone.mock.calls[0]![0];
     expect(Object.keys(tombstone).sort()).toEqual(["activityId", "actorUri", "deletedAt", "objectId"]);
     expect(tombstone).toMatchObject({ activityId: `${NOTE}#delete`, objectId: NOTE, actorUri: ACTOR });
+    // Stream2's clock (when we received it), so search can tell which came last.
+    expect(tombstone.deletedAt).toBe(received.receivedAt);
   });
 
   it("tombstones a Delete delivered to a sidecar actor's inbox", async () => {

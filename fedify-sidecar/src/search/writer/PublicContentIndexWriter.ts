@@ -17,6 +17,7 @@ import {
 } from '../events/SearchEvents.js';
 import { PublicContentDocument } from '../models/PublicContentDocument.js';
 import { SearchDocAliasCache } from './SearchDocAliasCache.js';
+import { InMemoryRemovalMarkerStore, type RemovalMarker, type RemovalMarkerStore } from './RemovalMarkerStore.js';
 import { SearchDedupService } from '../aliases/SearchDedupService.js';
 import {
   detectBridgedCopy,
@@ -24,6 +25,7 @@ import {
   type BridgedCopyClaim,
   type BridgedOriginLocator,
 } from '../aliases/BridgedCopy.js';
+import { SearchDocIdStrategy } from '../identity/SearchDocIdStrategy.js';
 import { originalRefOfDocId, type BridgedCopyStore } from '../aliases/BridgedCopyStore.js';
 
 export interface BridgedCopyOptions {
@@ -84,11 +86,46 @@ export class PublicContentIndexWriter {
     private readonly aliasCache: SearchDocAliasCache,
     private readonly dedupService: SearchDedupService,
     private readonly bridged: BridgedCopyOptions = {},
+    private readonly removals: RemovalMarkerStore = new InMemoryRemovalMarkerStore(),
   ) {}
 
   async onUpsert(event: SearchPublicUpsertV1): Promise<void> {
     if (event.upsertKind === 'partial') return;
+    if (await this.applyRemoval(event)) return;
+    await this.writeUpsert(event);
+    // A removal read during the write found nothing to remove yet.
+    await this.applyRemoval(event);
+  }
 
+  /** The author's removal of this version, if there was one. A version of unknown age counts as older. */
+  private async removalOf(event: SearchPublicUpsertV1): Promise<RemovalMarker | null> {
+    if (!event.ap || !event.author.apUri) return null;
+    const marker = await this.removals.get(event.ap.objectUri, event.author.apUri);
+    if (marker?.kind === 'hidden' && event.observedAt !== undefined && event.observedAt > marker.at) return null;
+    return marker;
+  }
+
+  /**
+   * Whether the author has removed this version. Then nothing of it may stay,
+   * not even from an earlier attempt that stopped halfway.
+   */
+  private async applyRemoval(event: SearchPublicUpsertV1): Promise<boolean> {
+    const marker = await this.removalOf(event);
+    if (!marker) return false;
+    const objectUri = event.ap!.objectUri;
+    const actorUri = event.author.apUri!;
+    await this.removeDocument({
+      stableDocId: SearchDocIdStrategy.forRemoteAp(objectUri),
+      deletedAt: new Date().toISOString(),
+      removedAt: marker.at,
+      ...(marker.kind === 'deleted'
+        ? { reason: 'ap_tombstone', deleteMode: 'soft', apDeleter: actorUri }
+        : { reason: 'visibility_narrowed', deleteMode: 'hard', apOwner: { objectUri, actorUri } }),
+    });
+    return true;
+  }
+
+  private async writeUpsert(event: SearchPublicUpsertV1): Promise<void> {
     const claim = detectBridgedCopy(event);
     if (claim) {
       await this.onBridgedCopy(event, claim);
@@ -110,6 +147,7 @@ export class PublicContentIndexWriter {
             reason: 'search_consent_revoked',
             deleteMode: 'hard',
             deletedAt: new Date().toISOString(),
+            ...(event.observedAt !== undefined ? { removedAt: event.observedAt } : {}),
             apOwner: { objectUri: event.ap.objectUri, actorUri: event.author.apUri },
           });
         }
@@ -138,7 +176,18 @@ export class PublicContentIndexWriter {
       await this.publishAliases(event, targetDocId);
       return;
     }
+    const heldSince = existingDoc?.sourceObservedAt ? Date.parse(existingDoc.sourceObservedAt) : undefined;
+    if (existingDoc && sameObject && event.observedAt !== undefined && heldSince !== undefined && event.observedAt < heldSince) {
+      // The document already holds a newer version.
+      await this.publishAliases(event, targetDocId);
+      return;
+    }
     if (existingDoc && sameObject && !existingDoc.isDeleted && sameContent(existingDoc, event)) {
+      if (event.authorSent === 'edit' && event.observedAt !== undefined && event.observedAt > (heldSince ?? 0)) {
+        // Nothing to rewrite, but the author has said again that it is public:
+        // a removal from before this edit must not take it out.
+        await this.osClient.upsert(targetDocId, { sourceObservedAt: new Date(event.observedAt).toISOString() });
+      }
       // A replay of what is already indexed: only heal the aliases, and take
       // any newer counts its origin states.
       if (hasCopies(existingDoc)) {
@@ -229,7 +278,9 @@ export class PublicContentIndexWriter {
     const uniqueFreshCandidates = targetIds.filter((id) => counts.get(id) === 1);
 
     let existingById: Map<string, PublicContentDocument | null>;
+    let removed: Array<RemovalMarker | null>;
     try {
+      removed = await Promise.all(events.map((event) => this.removalOf(event)));
       existingById = await this.osClient.getMany(uniqueFreshCandidates);
     } catch (error) {
       throw new PublicContentBatchError('Bulk existence lookup failed', 0, error);
@@ -241,6 +292,7 @@ export class PublicContentIndexWriter {
       const targetId = targetIds[i]!;
       const mustStaySequential =
         event.upsertKind === 'partial' ||
+        removed[i] ||
         detectBridgedCopy(event) !== null ||
         (counts.get(targetId) ?? 0) > 1 ||
         existingById.get(targetId) != null;
@@ -262,6 +314,7 @@ export class PublicContentIndexWriter {
         const candidateId = targetIds[i]!;
         if (
           candidate.upsertKind === 'partial' ||
+          removed[i] ||
           detectBridgedCopy(candidate) !== null ||
           (counts.get(candidateId) ?? 0) > 1 ||
           existingById.get(candidateId) != null
@@ -297,6 +350,7 @@ export class PublicContentIndexWriter {
 
         try {
           await this.publishAliases(events[sourceIndex]!, entries[j]!.id);
+          await this.applyRemoval(events[sourceIndex]!);
         } catch (error) {
           if (!earliestFailure || sourceIndex < earliestFailure.failedIndex) {
             earliestFailure = new PublicContentBatchError(
@@ -352,6 +406,29 @@ export class PublicContentIndexWriter {
   }
 
   async onDelete(event: SearchPublicDeleteV1): Promise<void> {
+    await this.recordRemoval(event);
+    await this.removeDocument(event);
+  }
+
+  /**
+   * Noted before the document is looked at: a version being written meanwhile
+   * then either is there to remove, or finds the note once written.
+   */
+  private async recordRemoval(event: SearchPublicDeleteV1): Promise<void> {
+    if (event.apDeleter) {
+      const objectUri = event.stableDocId.replace(/^ap:/, '');
+      // Only an actor on the post's own server can be its author, and the
+      // Delete of an account names no post.
+      if (event.apDeleter === objectUri || !sameOrigin(event.apDeleter, objectUri)) return;
+      await this.removals.record(objectUri, event.apDeleter, { kind: 'deleted', at: event.removedAt ?? 0 });
+    } else if (event.apOwner && event.removedAt !== undefined) {
+      const { objectUri, actorUri } = event.apOwner;
+      if (!sameOrigin(actorUri, objectUri)) return;
+      await this.removals.record(objectUri, actorUri, { kind: 'hidden', at: event.removedAt });
+    }
+  }
+
+  private async removeDocument(event: SearchPublicDeleteV1): Promise<void> {
     const resolvedId = await this.resolveDeleteStableDocId(event.stableDocId);
 
     if (event.apOwner) {
@@ -360,6 +437,9 @@ export class PublicContentIndexWriter {
       const existing = await this.osClient.get(resolvedId);
       if (existing?.ap?.objectUri !== event.apOwner.objectUri ||
           existing.author?.apUri !== event.apOwner.actorUri) return;
+      // Since then the author has made it public again.
+      if (event.removedAt !== undefined && existing.sourceObservedAt &&
+          Date.parse(existing.sourceObservedAt) > event.removedAt) return;
     }
 
     // A bridged copy going away removes only that copy; the original stays.
@@ -636,6 +716,9 @@ export class PublicContentIndexWriter {
     if (event.searchableByPost !== undefined) doc.searchableByPost = event.searchableByPost;
     // Always written: a post whose author joins search must lose the mark.
     doc.hashtagOnly = event.hashtagOnly === true;
+    if (event.authorSent && event.observedAt !== undefined) {
+      doc.sourceObservedAt = new Date(event.observedAt).toISOString();
+    }
     if (event.ap) doc.ap = { ...doc.ap, ...event.ap };
     if (event.at) doc.at = { ...doc.at, ...event.at };
     if (!existingDoc) {
