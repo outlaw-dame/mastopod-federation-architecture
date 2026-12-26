@@ -17,4 +17,4 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
-      - run: python fedify-sidecar/scripts/outlet-accounts-trial/outlets.py
+      - run: python -u fedify-sidecar/scripts/outlet-accounts-trial/outlets.py

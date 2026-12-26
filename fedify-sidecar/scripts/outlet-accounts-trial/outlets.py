@@ -2,16 +2,17 @@
 import json, re, time, urllib.error, urllib.parse, urllib.request
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 
 AGENT = {"User-Agent": "outlet-accounts-trial/1.0 (one-off research script)"}
-def get(url, accept="application/json", tries=3):
+def get(url, accept="application/json", tries=2):
     for turn in range(tries):
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={**AGENT, "Accept": accept}), timeout=60) as answer:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={**AGENT, "Accept": accept}), timeout=30) as answer:
                 return answer.read()
         except urllib.error.HTTPError as error:
             if error.code in (400, 404): return None
-            if error.code == 429: time.sleep(int(error.headers.get("Retry-After") or 20))
+            if error.code == 429: time.sleep(min(30, int(error.headers.get("Retry-After") or 10)))
             last = error
         except Exception as error:
             last = error
@@ -36,6 +37,9 @@ for hl, gl in EDITIONS.values():
             if site: seen[site] += 1; langs[site].add(lang); names[site] = source.text
         time.sleep(.5)
 sites = [s for s, _ in seen.most_common()]
+print(len(sites), "sites in all; the 300 most seen are checked")
+sites = sites[:300]
+seen = Counter({s: seen[s] for s in sites})
 print(len(sites), "sites,", sum(seen.values()), "headlines")
 
 for label, where in {"with a Bluesky handle": "?i wdt:P12361 []", "with a Mastodon address": "?i wdt:P4033 []", "with a website and either": "{?i wdt:P12361 []} UNION {?i wdt:P4033 []} ?i wdt:P856 []"}.items():
@@ -60,10 +64,9 @@ def profile(actor):
     body = get(BSKY + "app.bsky.actor.getProfile?" + urllib.parse.urlencode({"actor": actor}))
     return json.loads(body) if body else None
 
-count, heads, rows = Counter(), Counter(), []
-for site in sites:
+print("read Wikidata,", sum(bool(wiki[s]["items"]) for s in sites), "sites in it")
+def check(site):
     own = handle_did(site)
-    if own is None and site.count(".") > 1: own = None
     found = profile(own) if own else None
     proof = "own domain" if found else None
     if not found:
@@ -81,10 +84,14 @@ for site in sites:
     keys = {"in Wikidata": bool(wiki[site]["items"]), "more than one Wikidata item": len(wiki[site]["items"]) > 1, "Bluesky in Wikidata": bool(wiki[site]["bsky"]), "Mastodon in Wikidata": bool(wiki[site]["masto"]),
             "Bluesky: own domain": proof == "own domain", "Bluesky: handle on its domain": proof == "handle on its domain", "Bluesky: Wikidata only": proof == "Wikidata only", "Bluesky: Wikidata only, profile names the site or is verified": proof == "Wikidata only" and (links or state.get("verifiedStatus") == "valid"),
             "Bluesky at all": bool(found), "verified": state.get("verifiedStatus") == "valid", "trusted verifier": state.get("trustedVerifierStatus") == "valid", "has starter packs": bool(packs)}
-    for key, yes in keys.items():
-        if yes: count[key] += 1; heads[key] += seen[site]
-    rows.append((site, seen[site], proof, (found or {}).get("handle"), state.get("trustedVerifierStatus"), sorted(wiki[site]["masto"]), packs[:4]))
-    time.sleep(.15)
+    row = (site, seen[site], proof, (found or {}).get("handle"), state.get("trustedVerifierStatus"), sorted(wiki[site]["masto"]), packs[:4])
+    return keys, row
+count, heads, rows = Counter(), Counter(), []
+with ThreadPoolExecutor(6) as pool:
+    for keys, row in pool.map(check, sites):
+        rows.append(row)
+        for key, yes in keys.items():
+            if yes: count[key] += 1; heads[key] += row[1]
 for key, n in count.items(): print(f"{key:62} {n:4} sites ({n / len(sites):.0%}), {heads[key] / sum(seen.values()):.0%} of headlines")
 for lang in sorted({l for v in langs.values() for l in v}):
     mine = [r for r in rows if lang in langs[r[0]]]
