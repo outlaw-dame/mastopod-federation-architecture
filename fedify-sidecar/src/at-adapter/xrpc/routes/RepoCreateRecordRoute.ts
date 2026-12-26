@@ -29,6 +29,7 @@ import type {
 } from '../../writes/AtWriteTypes.js';
 import type { AtSessionContext } from '../../auth/AtSessionTypes.js';
 import { isExternalAtprotoBinding } from '../../identity/ExternalAccountMode.js';
+import { assertOAuthRepoWrite } from '../../oauth/OAuthScopePolicy.js';
 
 /** Projection result timeout: 5 s is aggressive but safe for most setups. */
 const WRITE_RESULT_TIMEOUT_MS = 5_000;
@@ -48,6 +49,7 @@ export class RepoCreateRecordRoute {
 
     // 2. Enforce repo ownership: caller may only write to their own repo
     this._assertRepoOwnership(input.repo, auth);
+    assertOAuthRepoWrite(auth, input.collection, ['create']);
 
     const binding = this.identityRepo
       ? await this.identityRepo.getByCanonicalAccountId(auth.canonicalAccountId)

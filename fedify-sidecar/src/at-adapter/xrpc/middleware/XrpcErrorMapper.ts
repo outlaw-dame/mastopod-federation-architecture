@@ -51,6 +51,7 @@ export type XrpcErrorName =
   | 'Forbidden'
   | 'UnsupportedCollection'
   | 'WriteNotAllowed'
+  | 'ScopeMissingError'
   | 'WriteTimeout'
   | 'InvalidSwap'
   // Block enforcement (names as in app.bsky.feed.getAuthorFeed's errors)

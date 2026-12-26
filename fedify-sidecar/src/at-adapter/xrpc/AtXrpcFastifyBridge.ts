@@ -38,6 +38,7 @@ import type { AtChatProxy } from './AtChatProxy.js';
 import type { AtSessionContext, AtSessionService } from '../auth/AtSessionTypes.js';
 import type { OAuthAccessTokenVerifier } from '../oauth/OAuthTokenVerifier.js';
 import { OAUTH_IDENTITY_ROUTES, oauthScopesAllowRoute } from '../oauth/OAuthScopePolicy.js';
+import { parseAuthorizationHeader } from '../oauth/oauthAuthorizationHeader.js';
 import type { CapabilityGateResult } from '../../capabilities/gates.js';
 import {
   AT_NOTIFICATION_GET_ROUTES,
@@ -189,19 +190,23 @@ export function registerAtXrpcRoutes(
   ): Promise<AtSessionContext | null> {
     const authHeader = (req.headers.authorization as string | undefined) ?? '';
     const dpopHeader = typeof req.headers['dpop'] === 'string' ? req.headers['dpop'] : undefined;
-    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
-    if (!token) {
-      reply.status(401).send({ error: 'AuthRequired', message: 'Authorization header with Bearer token is required' });
+    const authorization = parseAuthorizationHeader(authHeader);
+    if (!authorization) {
+      reply.status(401).send({ error: 'AuthRequired', message: 'Authorization header with a DPoP or Bearer token is required' });
       return null;
     }
+    const { token } = authorization;
 
     let sessionCtx: AtSessionContext | null = null;
     if (oauthTokenVerifier) {
-      const host = req.headers.host ?? 'localhost';
+      // The host the client called, which its DPoP proof names: ActivityPods passes /xrpc calls on with it in
+      // X-Forwarded-Host (Fastify reads that where trustProxy allows it), and Host is this service's own.
+      const host = req.host || 'localhost';
       const htu = `${req.protocol}://${host}${req.url.split('?')[0]}`;
       const oauthResult = await oauthTokenVerifier.verify(authHeader, dpopHeader, method, htu);
       if (oauthResult.errorCode === 'use_dpop_nonce') {
         if (oauthResult.nonce) reply.header('DPoP-Nonce', oauthResult.nonce);
+        reply.header('WWW-Authenticate', 'DPoP error="use_dpop_nonce"');
         reply.status(401).send({ error: 'AuthRequired', message: 'DPoP nonce required' });
         return null;
       }
@@ -216,12 +221,12 @@ export function registerAtXrpcRoutes(
         return null;
       }
       if (oauthResult.session) {
-        // An identity-only token (identity:*, no transition:generic) reaches the PLC identity methods and
-        // nothing else; a broader route is refused, never retried as a password-session token. The PLC
+        // A token without transition:generic reaches only the methods its own grants name (repo writes also check
+        // each record against them); a broader route is refused, never retried as a password-session token. The PLC
         // identity methods check identity:* themselves and answer ScopeMissingError, as the reference PDS does.
         const path = req.url.split('?', 1)[0] ?? '';
         const scopes = oauthResult.session.oauthScopes;
-        if (scopes && !OAUTH_IDENTITY_ROUTES.has(path) && !oauthScopesAllowRoute(scopes, path, headerString(req.headers['content-type']))) {
+        if (scopes && !OAUTH_IDENTITY_ROUTES.has(path) && !oauthScopesAllowRoute(scopes, path, headerString(req.headers['content-type']), headerString(req.headers['atproto-proxy']))) {
           reply.header('WWW-Authenticate', 'DPoP error="insufficient_scope"');
           reply.status(403).send({
             error: 'InsufficientScope',
@@ -231,6 +236,14 @@ export function registerAtXrpcRoutes(
         }
         sessionCtx = oauthResult.session;
       }
+    }
+
+    // A token sent under the DPoP scheme is an OAuth one: never tried as a password session. The challenge tells an
+    // OAuth client to refresh its token.
+    if (!sessionCtx && authorization.dpop) {
+      reply.header('WWW-Authenticate', 'DPoP error="invalid_token"');
+      reply.status(401).send({ error: 'AuthRequired', message: 'Invalid or expired access token' });
+      return null;
     }
 
     if (!sessionCtx && !sessionService) {

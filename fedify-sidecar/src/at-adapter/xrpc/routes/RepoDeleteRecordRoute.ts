@@ -23,6 +23,7 @@ import type {
 } from '../../writes/AtWriteTypes.js';
 import type { AtSessionContext } from '../../auth/AtSessionTypes.js';
 import { isExternalAtprotoBinding } from '../../identity/ExternalAccountMode.js';
+import { assertOAuthRepoWrite } from '../../oauth/OAuthScopePolicy.js';
 
 /** Lexicon NSID: segments of [a-zA-Z0-9-], joined by dots, 2+ segments. */
 const NSID_RE = /^[a-zA-Z][a-zA-Z0-9-]*(\.[a-zA-Z][a-zA-Z0-9-]*){1,}$/;
@@ -42,6 +43,7 @@ export class RepoDeleteRecordRoute {
   ): Promise<{ headers: Record<string, string>; body: unknown }> {
     const input = this._parseInput(body);
     this._assertRepoOwnership(input.repo, auth);
+    assertOAuthRepoWrite(auth, input.collection, ['delete']);
 
     const binding = this.identityRepo
       ? await this.identityRepo.getByCanonicalAccountId(auth.canonicalAccountId)
