@@ -37,6 +37,14 @@ for story in stories:
         story["heads"] = list({t: (t, o) for t, o in [*story["heads"], *other["heads"]]}.values())
         merged.remove(other)
     merged.append(story)
-rows = [{"story": i, "lang": s["lang"], "title": t, "outlet": o} for i, s in enumerate(merged) for t, o in s["heads"][:6]]
+# About 700 headlines: every language in turn, stories with several outlets first, at most four headlines of each.
+import random
+random.seed(1); random.shuffle(merged); merged.sort(key=lambda s: len(s["heads"]) < 2)
+queues, picked = {l: [s for s in merged if s["lang"] == l] for l in {s["lang"] for s in merged}}, []
+while any(queues.values()) and sum(min(4, len(s["heads"])) for s in picked) < 700:
+    for queue in queues.values():
+        if queue: picked.append(queue.pop(0))
+merged = picked
+rows = [{"story": i, "lang": s["lang"], "title": t, "outlet": o} for i, s in enumerate(merged) for t, o in s["heads"][:4]]
 print(len(rows), "headlines,", len(merged), "stories,", sum(len(s["heads"]) > 1 for s in merged), "with several outlets")
 json.dump(rows, open(sys.argv[1], "w"))

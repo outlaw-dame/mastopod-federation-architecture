@@ -4,7 +4,7 @@ name: Same news trial
 # It logs totals and a few wrong pairs of public headlines, and keeps nothing.
 on:
   push:
-    branches: [claude/same-news-trial]
+    branches: [claude/same-news-names-trial]
 
 permissions:
   contents: read
@@ -12,7 +12,7 @@ permissions:
 jobs:
   trial:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -27,4 +27,6 @@ jobs:
           cp ../scripts/same-news-trial/embed.mjs .
           printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} node embed.mjs "$RUNNER_TEMP/models" "$RUNNER_TEMP/news.json" "$RUNNER_TEMP/v{}.json" {} 4
         working-directory: fedify-sidecar/topic-model
-      - run: python fedify-sidecar/scripts/same-news-trial/score.py "$RUNNER_TEMP"
+      - run: pip install -q torch --index-url https://download.pytorch.org/whl/cpu && pip install -q "gliner2[local]"
+      - run: python -u fedify-sidecar/scripts/same-news-trial/names.py "$RUNNER_TEMP"
+      - run: python -u fedify-sidecar/scripts/same-news-trial/score.py "$RUNNER_TEMP"

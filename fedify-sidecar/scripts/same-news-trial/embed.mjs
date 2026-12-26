@@ -13,7 +13,7 @@ config.audio_config = null;
 config.vision_config = null;
 const model = await AutoModel.from_pretrained(revision, { config, dtype: "q4", session_options: { intraOpNumThreads: 1, interOpNumThreads: 1 } });
 const tokenizer = await AutoTokenizer.from_pretrained(revision);
-const prompts = { classification: "task: classification | query: ", clustering: "task: clustering | query: ", similarity: "task: sentence similarity | query: " };
+const prompts = { clustering: "task: clustering | query: ", similarity: "task: sentence similarity | query: " };
 const rows = JSON.parse(readFileSync(input, "utf8")).map((row, index) => ({ ...row, index })).filter(({ index }) => index % Number(parts) === Number(part));
 const out = [];
 const cpu = process.cpuUsage();
@@ -24,7 +24,8 @@ for (const { index, title } of rows) {
     vectors[name] = [...(await model(inputs)).sentence_embedding.data].map((value) => Number(value.toFixed(5)));
   }
   out.push({ index, vectors });
+  if (out.length % 25 === 0) console.log(part, out.length, "of", rows.length);
 }
 const { user, system } = process.cpuUsage(cpu);
-console.log(`${rows.length} headlines, ${Math.round((user + system) / 1000 / rows.length / 3)} CPU ms each`);
+console.log(`${rows.length} headlines, ${Math.round((user + system) / 1000 / rows.length / 2)} CPU ms each`);
 writeFileSync(output, JSON.stringify(out));
