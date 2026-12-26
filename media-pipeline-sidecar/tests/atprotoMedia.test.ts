@@ -149,6 +149,32 @@ describe('ATProto renditions', () => {
     assert.equal(transparent.mimeType, 'image/png');
   });
 
+  test('an HEVC phone video becomes H.264 with its sound, and H.264 is copied as it is', async () => {
+    const { getFfmpegPath } = await import('../src/utils/videoTooling.ts');
+    const { probeVideoCodecs } = await import('../src/processing/video.ts');
+    const workDir = await mkdtemp(path.join(os.tmpdir(), 'video-codec-'));
+    try {
+      const make = (name: string, codec: string[]) => {
+        const file = path.join(workDir, name);
+        execFileSync(getFfmpegPath()!, [
+          '-y', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=2000x100:rate=10', '-f', 'lavfi', '-i', 'sine', '-t', '1', ...codec, file
+        ], { stdio: 'ignore' });
+        return file;
+      };
+      const hevc = make('hevc.mov', ['-c:v', 'libx265', '-tag:v', 'hvc1', '-pix_fmt', 'yuv420p10le', '-c:a', 'aac']);
+      const converted = await renditions.renderVideoFileForAtproto(hevc, 'video/quicktime', workDir);
+      assert.deepEqual(await probeVideoCodecs(converted.path), { video: 'h264', pixelFormat: 'yuv420p', audio: 'aac' });
+
+      const h264 = make('h264.mp4', ['-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'libmp3lame']);
+      const copied = await renditions.renderVideoFileForAtproto(h264, 'video/mp4', workDir);
+      assert.deepEqual(await probeVideoCodecs(copied.path), { video: 'h264', pixelFormat: 'yuv420p', audio: 'aac' });
+      const frames = (file: string) => execFileSync(getFfmpegPath()!, ['-v', 'error', '-i', file, '-map', '0:v', '-c', 'copy', '-f', 'md5', '-']).toString();
+      assert.equal(frames(copied.path), frames(h264));
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
   test('post video comes out as MP4 without container metadata', { skip: ffmpegSkip }, async () => {
     const workDir = await mkdtemp(path.join(os.tmpdir(), 'video-src-'));
     try {

@@ -21,7 +21,7 @@
 
 import type { AtSessionContext } from '../auth/AtSessionTypes.js';
 import type { AtChatProxy, AtChatProxyResponse } from '../xrpc/AtChatProxy.js';
-import { sessionMayUseAppView } from '../xrpc/AtChatProxy.js';
+import { serviceCallOfRoute, sessionMayUseAppView } from '../xrpc/AtChatProxy.js';
 import { groupedBody, isDrawable, KINDS_OF_FEED, parentsNamed, postsNamed } from './groupedNotifications.js';
 
 export const AT_NOTIFICATION_GET_ROUTES = [
@@ -166,8 +166,10 @@ export class AtNotificationXrpc {
     headers: Record<string, string | string[] | undefined>,
     rawQuery = '',
   ): Promise<AtNotificationResult> {
-    if (!sessionMayUseAppView(session)) {
-      return this.error(403, 'InvalidToken', 'Notifications need the atproto and transition:generic access');
+    // Answered here whatever service the atproto-proxy header names, so the header can't choose the grant checked.
+    const call = serviceCallOfRoute(route, undefined);
+    if (!sessionMayUseAppView(session, call ?? undefined)) {
+      return this.error(403, 'InvalidToken', 'Notifications need the atproto access with transition:generic or an rpc: grant for this method');
     }
     try {
       if (route === '/xrpc/app.bsky.notification.listNotifications') {
@@ -400,7 +402,10 @@ export class AtNotificationXrpc {
     session: AtSessionContext,
     headers: Record<string, string>,
   ): Promise<Record<string, unknown> | null> {
-    const answer = await this.deps.appView.handle({ method: 'GET', nsid, rawQuery, headers, session });
+    // This server's own read, to fill in a list the session was already allowed: an app granted only the
+    // notifications method needs no grant of its own for the profiles and posts in it.
+    const { oauthScopes: _granted, ...own } = session;
+    const answer = await this.deps.appView.handle({ method: 'GET', nsid, rawQuery, headers, session: own });
     if (answer.status !== 200 || !Buffer.isBuffer(answer.body)) return null;
     try {
       const parsed = JSON.parse(answer.body.toString('utf8'));
