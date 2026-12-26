@@ -37,5 +37,8 @@ describe("ModelProcess", () => {
     model.stop();
     await expect(stopped).rejects.toThrow("stopped");
     await expect(model.ask({ texts: ["d"] }, 5)).rejects.toThrow("in time");
+    expect(children.at(-1)!.stop).toHaveBeenCalledTimes(1);
+    void model.ask({ texts: ["e"] }, 1000).catch(() => undefined);
+    expect(children).toHaveLength(4);
   });
 });

@@ -57,7 +57,11 @@ export class ModelProcess {
     const { process: child, waiting } = this.running ??= this.start();
     const id = ++this.nextId;
     return new Promise<Record<string, unknown>>((resolve, reject) => {
-      const timer = setTimeout(() => settle(reject)(new Error("no answer in time")), answerMs);
+      const timer = setTimeout(() => {
+        settle(reject)(new Error("no answer in time"));
+        // One that hangs would never answer again; the next question starts another.
+        if (this.running?.process === child) this.stop();
+      }, answerMs);
       timer.unref?.();
       const settle = <T>(done: (value: T) => void) => (value: T) => { clearTimeout(timer); waiting.delete(id); done(value); this.rest(); };
       waiting.set(id, { resolve: settle(resolve), reject: settle(reject) });

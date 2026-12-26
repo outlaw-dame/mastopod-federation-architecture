@@ -3,6 +3,9 @@
 Sorts posts and hashtags on Explore into Paper's categories when no hashtag says which one they
 belong to. The sidecar starts it (`src/discovery/TopicModel.ts`) when `DISCOVERY_TOPIC_MODEL=true`.
 
+The same process tells whether a post with a filtered word is sexual (`src/content-terms/TermSense.ts`),
+for the words an operator lists in `CONTENT_TERMS_BY_USE`. It then runs whenever such posts come in.
+
 - **Model:** [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) (Apache 2.0), as
   [converted to ONNX](https://huggingface.co/onnx-community/embeddinggemma-2-ONNX). 4-bit weights, one
   processor thread. The picture part is only loaded when pictures are read; the sound part never. `model.json` pins the revision and the digests of its files.
@@ -25,3 +28,9 @@ networks for 45 minutes, takes the category their own hashtags name as the answe
 links and mentions out of the text, and logs the weights and totals. Posts stay on that machine.
 Posts by one author are never both learned from and scored.
 `claude/picture-model-training` does the same for posts with pictures.
+
+## The sense classifier
+
+`sense-classifier.json` answers one question: is this post sexual? A word such as "cock" or "cum" can't
+tell, so the model reads the post around it. It has two rows, and `cut` is the chance from which a post
+counts as sexual, set so that few other posts do.
