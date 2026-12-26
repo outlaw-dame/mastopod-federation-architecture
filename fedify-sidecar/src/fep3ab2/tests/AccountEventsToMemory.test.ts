@@ -52,6 +52,35 @@ describe("AccountEventsToMemory", () => {
     expect(sentBy(fetchImpl).at(-1)).toEqual([{ account: alice, what: "chat" }]);
   });
 
+  it("sends every batch before it stops, and gives up at the first Memory can't take", async () => {
+    let up = true;
+    const fetchImpl = vi.fn(async (_url: any, _init?: any) => new Response("", { status: up ? 200 : 503 }));
+    const fill = () => {
+      const events = AccountEventsToMemory.from(memoryAt, {}, logger, fetchImpl as any)!;
+      for (let i = 0; i < 1_001; i++) events.note(message("chat", `${alice}/${i}`));
+      return events;
+    };
+    await fill().stop();
+    expect(sentBy(fetchImpl).map((batch: any) => batch.length)).toEqual([500, 500, 1]);
+    up = false;
+    fetchImpl.mockClear();
+    await fill().stop();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("when full, lets the oldest go for a new account but not for one that waits already", async () => {
+    const fetchImpl = vi.fn(async (_url: any, _init?: any) => new Response("{}"));
+    const events = AccountEventsToMemory.from(memoryAt, {}, logger, fetchImpl as any)!;
+    for (let i = 0; i < 10_000; i++) events.note(message("chat", `${alice}/${i}`));
+    events.note(message("chat", `${alice}/9999`));
+    events.note(message("chat", `${alice}/new`));
+    await events.stop();
+    const accounts = sentBy(fetchImpl).flat().map((event: any) => event.account);
+    expect(accounts).toHaveLength(10_000);
+    expect(accounts[0]).toBe(`${alice}/1`);
+    expect(accounts.at(-1)).toBe(`${alice}/new`);
+  });
+
   it("is off without Memory, or when turned off", () => {
     expect(AccountEventsToMemory.from({ ...memoryAt, enabled: false }, {}, logger)).toBeNull();
     expect(AccountEventsToMemory.from({ ...memoryAt, url: "http://memory/other" }, {}, logger)).toBeNull();

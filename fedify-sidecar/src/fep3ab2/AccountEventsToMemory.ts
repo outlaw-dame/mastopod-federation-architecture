@@ -54,19 +54,21 @@ export class AccountEventsToMemory {
   note(message: Pick<FepPrivateRealtimeMessage, "topic" | "principal" | "payload">): void {
     if (this.stopped || message.topic !== NOTIFICATIONS_TOPIC) return;
     const event: AccountEvent = { account: message.principal, what: message.payload["type"] === "chat" ? "chat" : "activity" };
-    if (this.waiting.size >= MAX_WAITING) this.waiting.delete(this.waiting.keys().next().value!);
-    this.waiting.set(`${event.what} ${event.account}`, event);
+    const key = `${event.what} ${event.account}`;
+    if (this.waiting.size >= MAX_WAITING && !this.waiting.has(key)) this.waiting.delete(this.waiting.keys().next().value!);
+    this.waiting.set(key, event);
     // While Memory is away, the retry's own timer sends it.
     this.schedule(GATHER_MS);
   }
 
-  /** Sends what waits, once, and stops. */
+  /** Sends what waits, up to the first batch Memory can't take, and stops. */
   async stop(): Promise<void> {
     this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     await this.sending;
-    if (this.waiting.size) await this.flush();
+    this.failures = 0;
+    while (this.waiting.size && !this.failures) await this.flush();
   }
 
   private schedule(ms: number): void {
