@@ -48,6 +48,7 @@ import { type ContentSearch, SuggestionService } from "./SuggestionService.js";
 import { sharedModelProcess } from "./ModelProcess.js";
 import { pictureMode, TopicModel } from "./TopicModel.js";
 import { Trending } from "./Trending.js";
+import { TrendingLinks } from "./TrendingLinks.js";
 
 /** Read when the environment names none: both show their podcast channels to everyone. */
 const FUNKWHALE_SERVERS = "music.humanoids.be,funkwhale.juniorjpdj.pl";
@@ -261,6 +262,9 @@ export function createDiscovery(options: {
     }),
     tagPosts,
     authorPosts,
+    trendingLinks: fediverse
+      ? new TrendingLinks({ fediverse, cache: options.cache, ...(options.profileScreen ? { screen: options.profileScreen } : {}), logger: options.logger })
+      : null,
     feeds,
     feedPosts,
     podcasts,
