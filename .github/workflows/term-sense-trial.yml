@@ -1,6 +1,6 @@
-name: Term sense training
+name: Term sense comparison
 
-# Logs totals and the classifier's weights, never a collected post. Nothing is kept after the run.
+# Logs totals only, never a collected post. Nothing is kept after the run.
 on:
   push:
     branches: [claude/project-thread-iarz8d]
@@ -10,9 +10,9 @@ permissions:
   contents: read
 
 jobs:
-  train:
+  compare:
     runs-on: ubuntu-latest
-    timeout-minutes: 355
+    timeout-minutes: 200
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -36,18 +36,12 @@ jobs:
       - run: |
           S="$GITHUB_WORKSPACE/fedify-sidecar/scripts/term-sense"; cd "$RUNNER_TEMP/models"
           (cd "$GITHUB_WORKSPACE/fedify-sidecar" && TERM_SENSE_QUICK=1 node --import tsx scripts/term-sense/collect.ts "$RUNNER_TEMP/models/posts.json")
-          bash judge.sh gemma; node "$S/label.mjs" posts.json judge1.json 0.7
-          bash judge.sh qwen; node "$S/label.mjs" posts.json judge2.json 0.5 judge1.json
-          node "$S/embed.mjs" posts.json v-gemma-0.json gemma 0 40; rm -f posts.json judge?.json v-*.json
+          bash judge.sh gemma; node "$S/label.mjs" posts.json judge1.json 0.5; rm -f posts.json judge1.json
       - run: node --import tsx scripts/term-sense/collect.ts "$RUNNER_TEMP/models/posts.json"
         working-directory: fedify-sidecar
       - run: |
-          cd "$RUNNER_TEMP/models"; bash judge.sh gemma
-          node "$GITHUB_WORKSPACE/fedify-sidecar/scripts/term-sense/label.mjs" posts.json judge1.json 135
-      - run: |
-          cd "$RUNNER_TEMP/models"; bash judge.sh qwen
-          node "$GITHUB_WORKSPACE/fedify-sidecar/scripts/term-sense/label.mjs" posts.json judge2.json 90 judge1.json; docker rm -f llama >/dev/null
-      - run: |
           S="$GITHUB_WORKSPACE/fedify-sidecar/scripts/term-sense"; cd "$RUNNER_TEMP/models"
+          bash judge.sh gemma; node "$S/label.mjs" posts.json judge1.json 50
+          bash judge.sh qwen; node "$S/label.mjs" posts.json judge2.json 90; docker rm -f llama >/dev/null
           printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} node "$S/embed.mjs" posts.json v-gemma-{}.json gemma {} 4
-          python -W ignore "$S/train.py" "$S/eval.tsv" "$S/../../topic-model/sense-classifier.json"
+          python -W ignore "$S/compare.py" "$S/../../topic-model/sense-classifier.json" "$S/candidate.json"
