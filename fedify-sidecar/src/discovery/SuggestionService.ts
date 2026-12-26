@@ -30,6 +30,7 @@ import type { NetworkSuggestions } from "./NetworkSuggestions.js";
 import { alternate, type PeopleSearch } from "./PeopleSearch.js";
 import type { PopularAccounts } from "./PopularAccounts.js";
 import type { PopularPosts } from "./PopularPosts.js";
+import type { TrendingLinks } from "./TrendingLinks.js";
 import type { AuthorPosts } from "./AuthorPosts.js";
 import type { TagPosts } from "./TagPosts.js";
 import type { Trending } from "./Trending.js";
@@ -132,6 +133,8 @@ export class SuggestionService {
     people?: PeopleSearch | null;
     trending?: Trending | null;
     popularPosts?: PopularPosts | null;
+    /** Web pages many people share, when servers to read them from are set. */
+    trendingLinks?: TrendingLinks | null;
     /** Takes in recent posts with a hashtag someone opens. */
     tagPosts?: TagPosts | null;
     /** Takes in the posts of an account whose profile someone opens. */
@@ -178,6 +181,10 @@ export class SuggestionService {
 
   get tagPosts(): TagPosts | null {
     return this.deps.tagPosts ?? null;
+  }
+
+  get trendingLinks(): TrendingLinks | null {
+    return this.deps.trendingLinks ?? null;
   }
 
   get popularPosts(): PopularPosts | null {

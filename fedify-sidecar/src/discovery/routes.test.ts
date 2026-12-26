@@ -19,6 +19,7 @@ function setup() {
     people: { search: vi.fn(async () => ({ accounts: [], partial: false })) },
     trending: { list: vi.fn(async () => []), popular: vi.fn(async () => []) },
     popularPosts: { list: vi.fn(async () => []) },
+    trendingLinks: { list: vi.fn(async () => []) },
     packs: { suggest: vi.fn(async () => []) },
     tagPosts: { open: vi.fn(async () => 3), warm: vi.fn(async () => undefined) },
   };
@@ -48,6 +49,7 @@ describe("discovery routes on the sidecar's own server", () => {
     const asked = { limit: 5, category: "science", languages: ["ja"] };
     for (const [path, list] of [
       ["trending", suggestions.trending.list], ["popular-tags", suggestions.trending.popular], ["popular-posts", suggestions.popularPosts.list],
+      ["trending-links", suggestions.trendingLinks.list],
     ] as const) {
       expect(await send(at(path), asked)).toBe(200);
       expect(list).toHaveBeenCalledWith(5, "science", ["ja"]);

@@ -25,6 +25,7 @@
  * POST /internal/discovery/trending — hashtags that clearly rise in what the relays bring in, with Bluesky's as an extra (Trending).
  * POST /internal/discovery/popular-tags — the hashtags most people use now, rising or not (Trending).
  *
+ * POST /internal/discovery/trending-links — web pages many people share now, as large fediverse servers count them (TrendingLinks).
  * POST /internal/discovery/popular-posts — popular posts on both networks, ranked together (PopularPosts).
  *
  * POST /internal/discovery/author-posts — lists an account's posts where it lives and takes them in, for its profile (AuthorPosts).
@@ -43,6 +44,7 @@ import { type Category, isCategory } from "./Categories.js";
 import { languageCodes } from "./Languages.js";
 import { MAX_POPULAR } from "./PopularPosts.js";
 import { MAX_TRENDS } from "./Trending.js";
+import { MAX_LINKS } from "./TrendingLinks.js";
 import { MAX_WARM_TAGS, tagToOpen } from "./TagPosts.js";
 import type { ConsentAnswer } from "./AccountConsent.js";
 import { followerIdFor, type FollowedTags, MAX_TAGS_PER_FOLLOWER } from "./FollowedTags.js";
@@ -260,6 +262,7 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
    * rest. `languages` are codes such as "en"; the caller never says whose they are.
    *   trending, popular-tags → { trends: [{ name, tag, people, posts, networks, category, source, langs }] }
    *   popular-posts → { posts: [{ protocol, uri, author, createdAt, category, networks, langs }] }: addresses (PopularPosts)
+   *   trending-links → { links: [{ url, title, description, image, people, category, langs }] }
    */
   const listRoute = (path: string, key: string, most: number, usual: number, list: ((limit: number, category: Category | null, languages: string[]) => Promise<unknown[]>) | null) =>
     app.post(`/internal/discovery/${path}`, { bodyLimit: 1024 }, async (req, reply) => {
@@ -315,10 +318,11 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
     return suggestions.authorPosts.open("did" in account ? account.did : account.actorUri, before);
   });
 
-  const { trending, popularPosts } = suggestions;
+  const { trending, popularPosts, trendingLinks } = suggestions;
   listRoute("trending", "trends", MAX_TRENDS, 10, trending ? (...asked) => trending.list(...asked) : null);
   listRoute("popular-tags", "trends", MAX_TRENDS, 10, trending ? (...asked) => trending.popular(...asked) : null);
   listRoute("popular-posts", "posts", MAX_POPULAR, 20, popularPosts ? (...asked) => popularPosts.list(...asked) : null);
+  listRoute("trending-links", "links", MAX_LINKS, 10, trendingLinks ? (...asked) => trendingLinks.list(...asked) : null);
 
   app.post("/internal/discovery/pack-suggestions", { bodyLimit: 32 * 1024 }, async (req, reply) => {
     reply.header("cache-control", "no-store");
