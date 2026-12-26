@@ -2,6 +2,8 @@
 
 Status: proposed implementation plan, nonactivated, December 9 2026. Owner decision: Paper and applications using the architecture support Paper feeds containing eligible ActivityPub AND ATProto items, as well as external native ATProto feeds. Native AT interoperability is an additional projection, not the limit of Paper's feeds. No new unified-account release dependency is introduced.
 
+Update, December 26 2026: step 4 (reading external ATProto feeds in Paper) is built in the sidecar as `/internal/discovery/feeds`, `search-feeds`, `feed-info` and `feed-posts` (`fedify-sidecar/src/discovery/FeedDirectory.ts`, `FeedPosts.ts`). Feeds are read without naming the reader; only when the reader asks is the read signed as their account, with a token for the feed's own server and `app.bsky.feed.getFeedSkeleton` alone. Steps for feeds published by Paper itself are not built; `DISCOVERY_PAPER_FEED_SERVICES` marks them once they exist.
+
 ## Three distinct surfaces
 
 | Surface | Selection | Representation | Consumer |

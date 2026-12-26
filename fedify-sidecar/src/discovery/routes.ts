@@ -30,6 +30,9 @@
  * POST /internal/discovery/author-posts — lists an account's posts where it lives and takes them in, for its profile (AuthorPosts).
  * POST /internal/discovery/tag-posts — takes in recent posts with a hashtag, for its page (TagPosts).
  *
+ * POST /internal/discovery/feeds, search-feeds, feed-info — ATProto feeds to offer, by name, by address (FeedDirectory).
+ * POST /internal/discovery/feed-posts — the posts of a feed someone opens, which are then taken in (FeedPosts).
+ *
  * POST /internal/discovery/pack-suggestions — public starter packs and collections about those hashtags, on both
  * protocols, whose curators asked to be found (PackSuggestions). Same body:
  *   → { "packs": [{ uri, protocol, curator, curatorHandle, name, description, members, joined, tags }] }
@@ -44,6 +47,9 @@ import { languageCodes } from "./Languages.js";
 import { MAX_POPULAR } from "./PopularPosts.js";
 import { MAX_TRENDS } from "./Trending.js";
 import { MAX_WARM_TAGS, tagToOpen } from "./TagPosts.js";
+import { MAX_FEED_INFO, MAX_FEED_PEOPLE, MAX_FEED_SEARCH, MAX_FEED_TAGS, MAX_FEEDS } from "./FeedDirectory.js";
+import { MAX_CURSOR, MAX_FEED_PAGE } from "./FeedPosts.js";
+import { FEED_URI } from "./RelayFeedCounts.js";
 import type { ConsentAnswer } from "./AccountConsent.js";
 import { followerIdFor, type FollowedTags, MAX_TAGS_PER_FOLLOWER } from "./FollowedTags.js";
 
@@ -314,6 +320,58 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
     }
     return suggestions.authorPosts.open("did" in account ? account.did : account.actorUri, before);
   });
+
+  /** A route of the Feeds page: the token, whether it is on, what was asked, and a 503 when the AppView fails. */
+  const feedRoute = <T>(path: string, bytes: number, on: boolean, parse: (body: Record<string, unknown>) => T | null, expected: string, answer: (asked: T) => Promise<unknown>) =>
+    app.post(`/internal/discovery/${path}`, { bodyLimit: bytes }, async (req, reply) => {
+      reply.header("cache-control", "no-store");
+      if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
+      if (!on) return reply.code(503).send({ error: "unavailable" });
+      const asked = parse(jsonBody(req));
+      if (asked === null) return reply.code(400).send({ error: "invalid_request", message: expected });
+      try {
+        return await answer(asked);
+      } catch (error) {
+        deps.logger?.error(`discovery: ${path} failed`, { error: error instanceof Error ? error.message : String(error) });
+        // 503 means only that feeds are turned off here, which Memory shows as empty lists.
+        return reply.code(502).send({ error: "upstream_failed" });
+      }
+    });
+  const { feeds, feedPosts } = suggestions;
+  const size = (value: unknown, most: number, usual: number) =>
+    typeof value === "number" && Number.isFinite(value) ? Math.min(most, Math.max(1, Math.floor(value))) : usual;
+  /** A list of at most `most` texts that pass; an empty one when none was sent, null for anything else. */
+  const texts = (value: unknown, most: number, passes: (text: string) => boolean): string[] | null =>
+    value === undefined ? []
+      : Array.isArray(value) && value.length <= most && value.every((item) => typeof item === "string" && passes(item)) ? value : null;
+  const cursorOf = (value: unknown): string | null | undefined =>
+    value === undefined || value === null ? null : typeof value === "string" && value && value.length <= MAX_CURSOR ? value : undefined;
+
+  feedRoute("feeds", 512 * 1024, Boolean(feeds), (body) => {
+    const tags = texts(body["tags"], MAX_FEED_TAGS, (tag) => tag.length <= 100);
+    const people = texts(body["people"], MAX_FEED_PEOPLE, (did) => DID.test(did));
+    return tags && people ? { limit: size(body["limit"], MAX_FEEDS, 12), tags, people } : null;
+  }, `tags: at most ${MAX_FEED_TAGS}; people: at most ${MAX_FEED_PEOPLE} DIDs`, ({ limit, tags, people }) => feeds!.lists(limit, tags, people));
+
+  feedRoute("search-feeds", 8 * 1024, Boolean(feeds), (body) => {
+    const q = typeof body["q"] === "string" ? body["q"].trim() : "";
+    const cursor = cursorOf(body["cursor"]);
+    return [...q].length >= 2 && [...q].length <= 100 && cursor !== undefined ? { q, cursor, limit: size(body["limit"], MAX_FEED_SEARCH, 25) } : null;
+  }, "q must be 2 to 100 characters", ({ q, limit, cursor }) => feeds!.search(q, limit, cursor));
+
+  feedRoute("feed-info", 64 * 1024, Boolean(feeds), (body) => {
+    const uris = texts(body["uris"], MAX_FEED_INFO, (uri) => uri.length <= 2048);
+    return uris?.length ? uris : null;
+  }, `uris must be 1 to ${MAX_FEED_INFO} feed addresses`, async (uris) => ({ feeds: await feeds!.info(uris) }));
+
+  feedRoute("feed-posts", 8 * 1024, Boolean(feedPosts), (body) => {
+    const uri = body["uri"];
+    const cursor = cursorOf(body["cursor"]);
+    const viewer = body["viewer"] ?? null;
+    if (typeof uri !== "string" || !FEED_URI.test(uri) || cursor === undefined) return null;
+    if (viewer !== null && (typeof viewer !== "string" || !HTTPS_ACTOR.test(viewer))) return null;
+    return { uri, cursor, viewer, limit: size(body["limit"], MAX_FEED_PAGE, 20) };
+  }, "send uri (an at:// feed address), and limit, cursor and viewer (a WebID) when needed", ({ uri, ...options }) => feedPosts!.open(uri, options));
 
   const { trending, popularPosts } = suggestions;
   listRoute("trending", "trends", MAX_TRENDS, 10, trending ? (...asked) => trending.list(...asked) : null);

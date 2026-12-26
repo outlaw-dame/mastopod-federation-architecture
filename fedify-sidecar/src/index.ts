@@ -109,7 +109,7 @@ import { DEFAULT_MAX_TAG_RELAYS, fediBuzzTagRelay, FollowedTags, FollowedTagSnap
 import { ConversationRecheck } from "./federation/conversation-backfill/ConversationRecheck.js";
 import { ActivityPodsClient } from "./services/activitypods-client.js";
 import { registerAtXrpcRoutes, attachSubscribeReposWebSocket } from "./at-adapter/xrpc/AtXrpcFastifyBridge.js";
-import { AtChatProxy, createAppViewProxy } from "./at-adapter/xrpc/AtChatProxy.js";
+import { AtChatProxy, createAppViewProxy, readAppViewAs } from "./at-adapter/xrpc/AtChatProxy.js";
 import { AtNotificationXrpc, HttpAtPodNotificationClient } from "./at-adapter/notifications/AtNotificationXrpc.js";
 import { AtViewerMutes } from "./at-adapter/blocks/AtViewerMutes.js";
 import { registerAtChatInternalRoute } from "./at-adapter/xrpc/AtChatInternalRoute.js";
@@ -243,6 +243,7 @@ import { configureLinkSafety } from "./utils/opengraph.js";
 import { AtIngressRuntime } from "./at-adapter/ingress/AtIngressRuntime.js";
 import { buildAtExternalFirehoseBootstrap, parseAtExternalFirehoseSources } from "./at-adapter/ingress/AtExternalFirehoseBootstrap.js";
 import type { AtThreadBackfill } from "./at-adapter/ingress/AtThreadBackfill.js";
+import { RelayFeedCounts } from "./discovery/RelayFeedCounts.js";
 import { RelayPostCounts } from "./discovery/RelayPostCounts.js";
 import { RelayTagCounts } from "./discovery/RelayTagCounts.js";
 import { RelayTagPosts } from "./discovery/RelayTagPosts.js";
@@ -915,6 +916,7 @@ let moderationRemovedObjects: RemovedRemoteObjects | null = null;
 let identityRepo: RedisIdentityBindingRepository | null = null;
 /** Bluesky chat (chat.bsky.*), once the XRPC services are built; also reached by the Pod provider for its apps. */
 let atChatProxy: AtChatProxy | null = null;
+let atAppViewProxy: AtChatProxy | null = null;
 /** Starter packs in their ATProto form; built with the ATProto repository services. */
 let starterPackAtSync: StarterPackAtSync | null = null;
 let moderationListAtSync: ModerationListAtSync | null = null;
@@ -2751,6 +2753,14 @@ async function main() {
           relayTags: new RelayTagCounts(remoteFetchCacheRedis as any),
           relayPosts: new RelayPostCounts(remoteFetchCacheRedis as any),
           relayTagPosts: new RelayTagPosts(remoteFetchCacheRedis as any),
+          relayFeeds: new RelayFeedCounts(remoteFetchCacheRedis as any),
+          // A feed that picks posts for its reader is asked as that account, once they said it may know them.
+          readAsViewer: async (webId, nsid, params) => {
+            const binding = identityRepo
+              ? (await identityRepo.getByWebId(webId)) ?? (await identityRepo.getByActivityPubActorUri(webId))
+              : null;
+            return atAppViewProxy && binding ? readAppViewAs(atAppViewProxy, binding, nsid, params) : null;
+          },
           tagPostsRedis: remoteFetchCacheRedis as any,
           // A popular post is read from its author's own server, then goes to search and the app like any other.
           bringPost: async ({ protocol, uri }) => protocol === "at" ? atPostReader?.readPost(uri) : inboundWorker?.readPost(uri),
@@ -2780,6 +2790,8 @@ async function main() {
       } catch (error) {
         logger.error("Discovery suggestions are off: setup failed", { error: error instanceof Error ? error.message : String(error) });
       }
+      // The directory of feeds takes a while to build the first time, so it is built before anyone asks.
+      void suggestions?.feeds?.warm();
       registerDiscoveryRoutes(app, {
         sidecarToken: config.sidecarToken,
         followedTags,
@@ -5040,7 +5052,7 @@ async function main() {
           ...(process.env["AT_APPVIEW_PROXY_ENABLED"] === "false"
             ? {}
             : (() => {
-                const appViewProxy = createAppViewProxy({
+                const appViewProxy = atAppViewProxy = createAppViewProxy({
                   signServiceAuth: (req) => signingClient.signAtprotoServiceAuth(req),
                   ...(process.env["AT_APPVIEW_SERVICE_DIDS"]
                     ? {
@@ -5336,6 +5348,11 @@ async function main() {
                   ? undefined
                   : new RelayPostCounts(atRedis as any, { logger: { warn: (message, meta) => logger.warn(meta || {}, message) } });
                 relayPostCounts?.start();
+                // Likes of feeds across everything the relays send, for trending feeds; AT_INGRESS_FEED_COUNTS=false turns it off.
+                const relayFeedCounts = /^(false|off|0|no)$/i.test(process.env["AT_INGRESS_FEED_COUNTS"] ?? "")
+                  ? undefined
+                  : new RelayFeedCounts(atRedis as any, { logger: { warn: (message, meta) => logger.warn(meta || {}, message) } });
+                relayFeedCounts?.start();
                 const externalIngressBootstrap = buildAtExternalFirehoseBootstrap({
                   runtimeConfig: {
                     brokers: (process.env["REDPANDA_BROKERS"] || "localhost:9092")
@@ -5400,6 +5417,7 @@ async function main() {
                   tagCounts: relayTagCounts,
                   postCounts: relayPostCounts,
                   tagPosts: relayTagPosts,
+                  feedCounts: relayFeedCounts,
                   // AT_INGRESS_PREFILTER=false queues every relay frame again and filters afterwards.
                   prefilter: !/^(false|off|0|no)$/i.test(process.env["AT_INGRESS_PREFILTER"] ?? ""),
                   conversationRecheck,
