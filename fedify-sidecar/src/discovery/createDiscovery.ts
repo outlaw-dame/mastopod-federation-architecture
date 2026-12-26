@@ -43,6 +43,7 @@ import { TagPosts, type TagPostsRedis } from "./TagPosts.js";
 import { type ContentSearch, SuggestionService } from "./SuggestionService.js";
 import { pictureMode, TopicModel } from "./TopicModel.js";
 import { Trending } from "./Trending.js";
+import { TrendingLinks } from "./TrendingLinks.js";
 
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const TIMEOUT_MS = 5000;
@@ -232,6 +233,9 @@ export function createDiscovery(options: {
     }),
     tagPosts,
     authorPosts,
+    trendingLinks: fediverse
+      ? new TrendingLinks({ fediverse, cache: options.cache, ...(options.profileScreen ? { screen: options.profileScreen } : {}), logger: options.logger })
+      : null,
     feeds,
     feedPosts,
     popularPosts: new PopularPosts({
