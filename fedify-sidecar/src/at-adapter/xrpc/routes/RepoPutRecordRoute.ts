@@ -18,7 +18,6 @@
  */
 
 import { XrpcErrors } from '../middleware/XrpcErrorMapper.js';
-import { SUPPORTED_COLLECTIONS } from '../../writes/AtWriteTypes.js';
 import type { IdentityBindingRepository } from '../../../core-domain/identity/IdentityBindingRepository.js';
 import type {
   AtPutRecordInput,
@@ -75,9 +74,6 @@ export class RepoPutRecordRoute {
     }
     if (!collection || typeof collection !== 'string') {
       throw XrpcErrors.invalidRequest('collection is required');
-    }
-    if (!SUPPORTED_COLLECTIONS.has(collection)) {
-      throw XrpcErrors.unsupportedCollection(collection);
     }
     if (!rkey || typeof rkey !== 'string') {
       throw XrpcErrors.invalidRequest('rkey is required for putRecord');
