@@ -85,7 +85,7 @@ describe('moderation inside spaces', () => {
     const { xrpc } = setup({ hidden });
     expect(await xrpc.handleCredentialRead('/xrpc/com.atproto.space.getLatestCommit', { space: SPACE, repo: DID }, headers)).toMatchObject({
       status: 400,
-      body: { error: 'SpaceTakendown' },
+      body: { error: 'RepoTakendown' },
     });
     hidden.value = false;
     xrpc.forgetSpaceHidden(SPACE);

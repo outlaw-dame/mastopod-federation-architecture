@@ -21,6 +21,7 @@ import {
 } from './OAuthRedisStores.js';
 import { OAuthAsKeyManager } from './OAuthAsKeyManager.js';
 import { OAuthClientMetadataFetcher } from './OAuthClientMetadataFetcher.js';
+import { LexiconResolutionError, OAuthScopeExpander } from './OAuthScopeExpander.js';
 import { OAuthError, ensureNonEmptyString } from './OAuthErrors.js';
 
 export interface OAuthAuthorizationServerDeps {
@@ -34,6 +35,8 @@ export interface OAuthAuthorizationServerDeps {
   refreshStore: OAuthRefreshTokenStore;
   grantStore: OAuthGrantStore;
   nonceStore: OAuthDpopNonceStore;
+  /** Resolves `include:` permission sets and bare `space:` grants from their lexicons when the account grants them. */
+  scopeExpander?: Pick<OAuthScopeExpander, 'expand'>;
   accessTokenTtlSec?: number;
   refreshTokenTtlSec?: number;
   parTtlSec?: number;
@@ -147,12 +150,23 @@ export class OAuthAuthorizationServer implements OAuthAuthorizationServerContrac
       throw new OAuthError('invalid_request', 400, 'request_uri is invalid or expired');
     }
 
+    // As Bluesky's authorization server (buildTokenScope): the granted scope holds only concrete permissions.
+    let scope = par.scope;
+    if (this.deps.scopeExpander && OAuthScopeExpander.needsExpansion(scope)) {
+      try {
+        scope = await this.deps.scopeExpander.expand(scope, subjectDid);
+      } catch (error) {
+        if (error instanceof LexiconResolutionError) throw new OAuthError('invalid_scope', 400, error.message);
+        throw error;
+      }
+    }
+
     const now = Math.floor(Date.now() / 1000);
     const grant = await this.deps.grantStore.createOrUpdate({
       subjectDid,
       canonicalAccountId,
       clientId: par.client_id,
-      scope: par.scope,
+      scope,
     });
 
     const code = randomUUID();
@@ -162,7 +176,7 @@ export class OAuthAuthorizationServer implements OAuthAuthorizationServerContrac
       redirectUri: par.redirect_uri,
       subjectDid,
       canonicalAccountId,
-      scope: par.scope,
+      scope,
       codeChallenge: par.code_challenge,
       codeChallengeMethod: par.code_challenge_method,
       grantId: grant.grantId,
