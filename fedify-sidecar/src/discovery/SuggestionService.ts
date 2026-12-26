@@ -19,6 +19,7 @@
  * pinned posts). A candidate that can't be checked in time is left out, not
  * suggested unchecked. The caller sends only hashtags: nothing about who asks.
  */
+import { TAG_PATTERN } from "./FollowedTags.js";
 import { excludeHashtagOnly } from "../search/queries/HashtagOnlyPosts.js";
 import { createHash } from "node:crypto";
 import { networkTotals, shownByNetwork, type AccountConsentChecker, type DiscoveryCache, type SuggestableAccount } from "./AccountConsent.js";
@@ -49,7 +50,6 @@ export interface ContentSearch {
 
 export const MAX_TAGS = 200;
 export const MAX_LIMIT = 50;
-const TAG_PATTERN = /^[\p{L}\p{N}_]{1,100}$/u;
 const RESULT_TTL_SECONDS = 10 * 60;
 const WINDOW_DAYS = 30;
 /** Authors read from the index per protocol. */
