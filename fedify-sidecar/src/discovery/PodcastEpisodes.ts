@@ -19,7 +19,7 @@ import { KeptList } from "./KeptList.js";
 import { detectLanguage, readersFirst } from "./Languages.js";
 import type { PodcastEpisode, PodcastSource } from "./PodcastSources.js";
 
-export const MAX_EPISODES = 40;
+export const MAX_EPISODES = 100;
 const PER_SOURCE = 12;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const FRESH_MS = 2 * 60 * 60 * 1000;
