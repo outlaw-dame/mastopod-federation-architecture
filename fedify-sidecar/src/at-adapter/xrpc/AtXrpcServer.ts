@@ -31,6 +31,7 @@
  * Ref: https://atproto.com/specs/xrpc
  */
 
+import type { Readable } from 'node:stream';
 import type { AtBlobLifecycle } from '../blob/AtBlobLifecycle.js';
 import { SyncListBlobsRoute } from './routes/SyncListBlobsRoute.js';
 import { RepoUploadBlobRoute } from './routes/RepoUploadBlobRoute.js';
@@ -40,7 +41,7 @@ import { isExternalAtprotoBinding } from '../identity/ExternalAccountMode.js';
 import { PodRepoRecordReader, type AtRecordReader } from '../repo/AtRecordReader.js';
 import type { PodRepoClient } from '../repo/PodRepoClient.js';
 import type { AtprotoRepositoryReadiness } from '../repo/AtprotoRepositoryReadiness.js';
-import type { AtBlobStore } from '../blob/AtBlobStore.js';
+import { AT_BLOB_MAX_BYTES, type AtBlobStore } from '../blob/AtBlobStore.js';
 import { HandleResolutionReader } from '../identity/HandleResolutionReader.js';
 import { AtFirehoseSubscriptionManager } from '../firehose/AtFirehoseSubscriptionManager.js';
 import type { IdentityBindingRepository } from '../../core-domain/identity/IdentityBindingRepository.js';
@@ -213,7 +214,7 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
     this.uploadBlobRoute = deps.blobLifecycle
       ? new RepoUploadBlobRoute({
           blobLifecycle: deps.blobLifecycle,
-          maxBytes: deps.uploadBlobMaxBytes ?? 100 * 1024 * 1024,
+          maxBytes: deps.uploadBlobMaxBytes ?? AT_BLOB_MAX_BYTES,
           rejectLocationMetadata: deps.rejectLocationMetadata ?? true,
           isExternalAccount: async (auth) => {
             const binding = deps.identityRepo ? await deps.identityRepo.getByCanonicalAccountId(auth.canonicalAccountId) : null;
@@ -505,15 +506,16 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
 
   /** com.atproto.repo.uploadBlob: the raw body is the blob. */
   async handleUploadBlob(
-    body: Buffer | undefined,
+    body: Readable | undefined,
     contentType: string | undefined,
-    auth: AtSessionContext
+    auth: AtSessionContext,
+    contentLength?: number
   ): Promise<{ status: number; headers: Record<string, string>; body: any }> {
     if (!this.uploadBlobRoute) {
       return { status: 501, headers: { ...SECURITY_HEADERS }, body: { error: 'MethodNotImplemented', message: 'Blob uploads not configured' } };
     }
     try {
-      const result = await this.uploadBlobRoute.handle(body, contentType, auth);
+      const result = await this.uploadBlobRoute.handle(body, contentType, auth, contentLength);
       return { status: 200, headers: { ...SECURITY_HEADERS, ...result.headers }, body: result.body };
     } catch (err) {
       const mapped = mapToXrpcError(err);

@@ -100,6 +100,9 @@ function parseVideoDeliveryOrder(
   return parsed.length > 0 ? [...new Set(parsed)] : fallback;
 }
 
+/** 99 MB, mastodon.social's video limit: servers with that limit would not copy a larger video. */
+const MAX_MEDIA_BYTES = 99 * 1024 * 1024;
+
 function loadConfigFromEnv() {
   const port = parsePositiveInt(process.env.PORT, 8090);
   const mediaDataDir = process.env.MEDIA_DATA_DIR || './data';
@@ -114,9 +117,9 @@ function loadConfigFromEnv() {
     host: process.env.HOST || '0.0.0.0',
     token: process.env.INTERNAL_BEARER_TOKEN || '',
     redisUrl: process.env.REDIS_URL || 'redis://localhost:6379',
-    maxDownloadBytes: parsePositiveInt(process.env.MAX_DOWNLOAD_BYTES, 52428800),
+    maxDownloadBytes: parsePositiveInt(process.env.MAX_DOWNLOAD_BYTES, MAX_MEDIA_BYTES),
     requestTimeoutMs: parsePositiveInt(process.env.REQUEST_TIMEOUT_MS, 20000),
-    blobMaxBytes: parsePositiveInt(process.env.MEDIA_BLOB_MAX_BYTES, 100 * 1024 * 1024),
+    blobMaxBytes: parsePositiveInt(process.env.MEDIA_BLOB_MAX_BYTES, MAX_MEDIA_BYTES),
     // Files up to this size are uploaded whole from memory, larger ones as multipart uploads of
     // parts this size (at least 5 MiB): R2 refuses PutObject sent as a file stream.
     mediaUploadPartBytes: parsePositiveInt(process.env.MEDIA_UPLOAD_PART_BYTES, 8 * 1024 * 1024),
@@ -218,6 +221,7 @@ function loadConfigFromEnv() {
     // Remote and local videos longer or larger than this are refused before transcoding.
     videoMaxDurationSeconds: parsePositiveInt(process.env.VIDEO_MAX_DURATION_SECONDS, 3600),
     videoMaxPixels: parsePositiveInt(process.env.VIDEO_MAX_PIXELS, 3840 * 2160),
+    videoMaxFrameRate: parsePositiveInt(process.env.VIDEO_MAX_FRAME_RATE, 120),
     // Audio longer than this is refused (podcast-length episodes fit).
     audioMaxDurationSeconds: parsePositiveInt(process.env.AUDIO_MAX_DURATION_SECONDS, 4 * 60 * 60),
     videoPosterCaptureOffsetSeconds: parsePositiveInt(process.env.VIDEO_POSTER_CAPTURE_OFFSET_SECONDS, 1),
