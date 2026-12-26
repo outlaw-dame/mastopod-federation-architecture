@@ -252,6 +252,17 @@ friendica_diagnostics() {
 
 query_error_file=$(mktemp "${TMPDIR:-/tmp}/ap-follow-query.XXXXXX")
 trap 'rm -f "${query_error_file}"' EXIT HUP INT TERM
+# AP_INTEROP_FOLLOW_COUNT_ONLY=1 prints the persisted follow count once (for
+# checks that the follow is present before an Undo and gone after it) and
+# exits 0, or exits 1 when the query fails, so a failure never reads as 0.
+if [ "${AP_INTEROP_FOLLOW_COUNT_ONLY:-}" = 1 ]; then
+  raw_count=$(query_count 2>"${query_error_file}") || { sed -n '1,20p' "${query_error_file}" >&2; exit 1; }
+  count=$(printf '%s\n' "${raw_count}" | awk 'NF { value=$0 } END { gsub(/[[:space:]]/, "", value); print value }')
+  case "${count}" in ''|*[!0-9]*) echo "persistence query returned a non-numeric result" >&2; exit 1 ;; esac
+  printf '%s\n' "${count}"
+  exit 0
+fi
+
 query_failures=0
 count=""
 attempt=1
