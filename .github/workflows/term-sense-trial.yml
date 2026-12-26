@@ -1,0 +1,23 @@
+name: Term sense census
+
+# Logs totals only, never a post. Nothing is kept after the run.
+on:
+  push:
+    branches: [claude/project-thread-iarz8d]
+    paths: ['fedify-sidecar/scripts/term-sense/census.ts']
+
+permissions:
+  contents: read
+
+jobs:
+  census:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '22', cache: npm, cache-dependency-path: fedify-sidecar/package-lock.json }
+      - run: npm ci
+        working-directory: fedify-sidecar
+      - run: node --import tsx scripts/term-sense/census.ts
+        working-directory: fedify-sidecar
