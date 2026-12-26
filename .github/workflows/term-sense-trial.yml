@@ -1,23 +1,53 @@
-name: Term sense census
+name: Term sense training
 
-# Logs totals only, never a post. Nothing is kept after the run.
+# Logs totals and the classifier's weights, never a collected post. Nothing is kept after the run.
 on:
   push:
     branches: [claude/project-thread-iarz8d]
-    paths: ['fedify-sidecar/scripts/term-sense/census.ts']
+    paths: ['fedify-sidecar/scripts/term-sense/**']
 
 permissions:
   contents: read
 
 jobs:
-  census:
+  train:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: '22', cache: npm, cache-dependency-path: fedify-sidecar/package-lock.json }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
       - run: npm ci
         working-directory: fedify-sidecar
-      - run: node --import tsx scripts/term-sense/census.ts
+      - run: |
+          pip install -q scikit-learn numpy
+          mkdir "$RUNNER_TEMP/models" && cd "$RUNNER_TEMP/models" && npm init -y >/dev/null && npm install --silent @huggingface/transformers@4.3.2
+          sudo mkdir -p /gguf && sudo chmod 777 /gguf
+          curl -sfL -o /gguf/gemma.gguf https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_0.gguf
+          curl -sfL -o /gguf/qwen.gguf https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf
+          cat > judge.sh <<'S'
+          docker rm -f llama >/dev/null 2>&1 || true
+          docker run -d --name llama --network host -v /gguf:/gguf ghcr.io/ggml-org/llama.cpp:server -m /gguf/$1.gguf -t 4 -c 4096 -np 1 --jinja --host 127.0.0.1 --port 8080 >/dev/null
+          for i in $(seq 120); do curl -sf http://127.0.0.1:8080/health >/dev/null && exit 0; sleep 2; done; exit 1
+          S
+      # A quick look at every step first, so a mistake shows before the long wait.
+      - run: |
+          S="$GITHUB_WORKSPACE/fedify-sidecar/scripts/term-sense"; cd "$RUNNER_TEMP/models"
+          (cd "$GITHUB_WORKSPACE/fedify-sidecar" && TERM_SENSE_QUICK=1 node --import tsx scripts/term-sense/collect.ts "$RUNNER_TEMP/models/posts.json")
+          bash judge.sh gemma; node "$S/label.mjs" posts.json judge1.json 0.7
+          bash judge.sh qwen; node "$S/label.mjs" posts.json judge2.json 0.5 judge1.json
+          node "$S/embed.mjs" posts.json v-gemma-0.json gemma 0 40; rm -f posts.json judge?.json v-*.json
+      - run: node --import tsx scripts/term-sense/collect.ts "$RUNNER_TEMP/models/posts.json"
         working-directory: fedify-sidecar
+      - run: |
+          cd "$RUNNER_TEMP/models"; bash judge.sh gemma
+          node "$GITHUB_WORKSPACE/fedify-sidecar/scripts/term-sense/label.mjs" posts.json judge1.json 135
+      - run: |
+          cd "$RUNNER_TEMP/models"; bash judge.sh qwen
+          node "$GITHUB_WORKSPACE/fedify-sidecar/scripts/term-sense/label.mjs" posts.json judge2.json 90 judge1.json; docker rm -f llama >/dev/null
+      - run: |
+          S="$GITHUB_WORKSPACE/fedify-sidecar/scripts/term-sense"; cd "$RUNNER_TEMP/models"
+          printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} node "$S/embed.mjs" posts.json v-gemma-{}.json gemma {} 4
+          python -W ignore "$S/train.py" "$S/eval.tsv" "$S/../../topic-model/sense-classifier.json"

@@ -14,3 +14,7 @@ export const MINORS = new RegExp([
   String.raw`(?<!\p{L})(?:niñ[oa]s?|menin[oa]s?|crianças?|menores?|adolescentes?|hij[oa]s?|filh[oa]s?|enfants?|mineure?s?|fill(?:e|ette)s?|ados?|kinder|kind|minderjährig\p{L}*|tochter|sohn|jugendlich\p{L}*|bambin[oai]|minorenn[ei]|dziec\p{L}*|дет\p{L}*|реб[её]н\p{L}*|школьни\p{L}*|несовершеннолетн\p{L}*)(?!\p{L})`,
   "ロリ|ショタ|幼女|幼児|児童|子供|子ども|こども|女児|男児|少女|少年|未成年|中学生|小学生|高校生|[JM][KCS](?![a-z])|미성년|아동|어린이|로리|쇼타|여고생|여중생|萝莉|蘿莉|正太|儿童|兒童|小孩",
 ].join("|"), "iu");
+/** An age under 18 in a profile. "Minors DNI" there is no such thing. */
+export const YOUNG_PROFILE = /(?<!\p{N})1[0-7]\s?-?\s?(?:yo|y\/o|yrs?|years?\s?-?\s?old|ans|años|anos|jahre|歳|才|살)(?!\p{L})|(?:^|[|•·,\/\n(])\s*1[0-7]\s*(?:$|[|•·,\/\n)])/iu;
+export const NO_AI = /#\s?(no_?(ai|index|indexing|crawl|crawling|scrape|scraping|bots?|llms?)|robotstxt)\b/iu;
+export const LABELERS = { bluesky: "did:plc:ar7c4by46qjdydhdevvrndac", blacksky: "did:plc:d2mkddsbmnrgr3domzg5qexf" };
