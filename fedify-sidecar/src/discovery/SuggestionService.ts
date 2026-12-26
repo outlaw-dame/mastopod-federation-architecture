@@ -23,6 +23,8 @@ import { excludeHashtagOnly } from "../search/queries/HashtagOnlyPosts.js";
 import { createHash } from "node:crypto";
 import { networkTotals, shownByNetwork, type AccountConsentChecker, type DiscoveryCache, type SuggestableAccount } from "./AccountConsent.js";
 import type { AccountProfiles } from "./AccountProfiles.js";
+import type { FeedDirectory } from "./FeedDirectory.js";
+import type { FeedPosts } from "./FeedPosts.js";
 import type { FollowLists } from "./FollowLists.js";
 import type { PackSuggestions } from "./PackSuggestions.js";
 import type { BlueskyPopular } from "./BlueskyPopular.js";
@@ -139,6 +141,9 @@ export class SuggestionService {
     tagPosts?: TagPosts | null;
     /** Takes in the posts of an account whose profile someone opens. */
     authorPosts?: AuthorPosts | null;
+    /** ATProto feeds: finding them, and the posts of one someone opens. */
+    feeds?: FeedDirectory | null;
+    feedPosts?: FeedPosts | null;
     /** Starter packs and collections matched to the same hashtags, when the pack index is built. */
     packs?: PackSuggestions | null;
     cache: DiscoveryCache;
@@ -177,6 +182,14 @@ export class SuggestionService {
 
   get authorPosts(): AuthorPosts | null {
     return this.deps.authorPosts ?? null;
+  }
+
+  get feeds(): FeedDirectory | null {
+    return this.deps.feeds ?? null;
+  }
+
+  get feedPosts(): FeedPosts | null {
+    return this.deps.feedPosts ?? null;
   }
 
   get tagPosts(): TagPosts | null {

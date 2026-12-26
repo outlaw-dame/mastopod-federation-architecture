@@ -12,6 +12,8 @@
  *   DISCOVERY_FEDIVERSE_TRENDS_SERVERS  Mastodon servers whose public trends are read, comma separated (default none); see FediverseTrends
  *   DISCOVERY_ACTOR_SEARCH_URLS  searchActors addresses to ask, comma separated ("off": none); see PeopleSearch
  *   DISCOVERY_FEDIVERSE_SEARCH_SERVERS  Mastodon servers asked for people by name, comma separated (default mastodon.social, "off": none); see PeopleSearch
+ *   DISCOVERY_FEEDS           false turns off finding and reading ATProto feeds; see FeedDirectory
+ *   DISCOVERY_PAPER_FEED_SERVICES  DIDs of feed services run with this architecture, comma separated (default none)
  *   DISCOVERY_TRENDING_MIN_PEOPLE  different people a hashtag needs in a day to trend or be popular (default 5)
  *   DISCOVERY_TRENDING_BLOCKED_TAGS  hashtags never shown as trends, comma separated
  *   DISCOVERY_TOPIC_PICTURES  true also reads the picture of a post with few words; measure only logs what that costs (default off)
@@ -29,8 +31,11 @@ import { NetworkSuggestions } from "./NetworkSuggestions.js";
 import { apActorSources, atActorSources, PeopleSearch } from "./PeopleSearch.js";
 import { PopularAccounts } from "./PopularAccounts.js";
 import { FediverseTrends, trendServers } from "./FediverseTrends.js";
+import { FeedDirectory } from "./FeedDirectory.js";
+import { FeedPosts, type ViewerRead } from "./FeedPosts.js";
 import { FollowLists } from "./FollowLists.js";
 import { type PopularPost, PopularPosts } from "./PopularPosts.js";
+import type { RelayFeedCounts } from "./RelayFeedCounts.js";
 import type { RelayPostCounts } from "./RelayPostCounts.js";
 import type { RelayTagCounts } from "./RelayTagCounts.js";
 import type { RelayTagPosts } from "./RelayTagPosts.js";
@@ -91,6 +96,10 @@ export function createDiscovery(options: {
   tagPostsRedis?: TagPostsRedis | null;
   /** The posts most people liked or reposted across the ATProto relays, for popular posts. */
   relayPosts?: Pick<RelayPostCounts, "top"> | null;
+  /** The feeds people on the ATProto relays like now, for trending feeds. */
+  relayFeeds?: Pick<RelayFeedCounts, "rising"> | null;
+  /** Reads the AppView as an account hosted here, for a feed its reader asked to be known to. */
+  readAsViewer?: ViewerRead | null;
   /** Has a popular post read from its author's server and passed on to search and the app. */
   bringPost?: (post: Pick<PopularPost, "protocol" | "uri">) => Promise<unknown>;
   logger?: Logger;
@@ -157,6 +166,28 @@ export function createDiscovery(options: {
       logger: options.logger,
     })
     : null;
+  const feedsOn = env["DISCOVERY_FEEDS"] !== "false";
+  const screen = options.profileScreen ? { screen: options.profileScreen } : {};
+  const feeds = feedsOn
+    ? new FeedDirectory({
+      cache: options.cache,
+      appView,
+      relayFeeds: options.relayFeeds,
+      ...screen,
+      paperServices: new Set((env["DISCOVERY_PAPER_FEED_SERVICES"] ?? "").split(",").map((did) => did.trim()).filter(Boolean)),
+      logger: options.logger,
+    })
+    : null;
+  const feedPosts = feedsOn && options.tagPostsRedis && options.bringPost
+    ? new FeedPosts({
+      redis: options.tagPostsRedis,
+      appView,
+      readAsViewer: options.readAsViewer,
+      ...screen,
+      bring: options.bringPost,
+      logger: options.logger,
+    })
+    : null;
   const minPeople = Number.parseInt(env["DISCOVERY_TRENDING_MIN_PEOPLE"] ?? "", 10);
   const topics = env["DISCOVERY_TOPIC_MODEL"] === "true" ? new TopicModel({
     cache: options.cache,
@@ -205,6 +236,8 @@ export function createDiscovery(options: {
     trendingLinks: fediverse
       ? new TrendingLinks({ fediverse, cache: options.cache, ...(options.profileScreen ? { screen: options.profileScreen } : {}), logger: options.logger })
       : null,
+    feeds,
+    feedPosts,
     popularPosts: new PopularPosts({
       content: options.content,
       cache: options.cache,
