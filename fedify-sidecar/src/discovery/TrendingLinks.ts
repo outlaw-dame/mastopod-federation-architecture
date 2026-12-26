@@ -15,6 +15,8 @@ import { detectLanguage, readersFirst } from "./Languages.js";
 
 export const MAX_LINKS = 30;
 const FRESH_MS = 15 * 60 * 1000;
+/** With no server answering, they are asked again after this long, not for every reader. */
+const RETRY_MS = 60 * 1000;
 const KEEP_SECONDS = 12 * 60 * 60;
 
 export interface TrendingLink {
@@ -30,6 +32,7 @@ export interface TrendingLink {
 
 export class TrendingLinks {
   private readonly kept: KeptList<TrendingLink[]>;
+  private emptyUntil = 0;
 
   constructor(private readonly deps: {
     fediverse: Pick<FediverseTrends, "links">;
@@ -67,7 +70,10 @@ export class TrendingLinks {
   }
 
   private async build(): Promise<{ value: TrendingLink[]; complete: boolean }> {
+    const now = (this.deps.now ?? Date.now)();
+    if (now < this.emptyUntil) return { value: [], complete: false };
     const links = (await this.deps.fediverse.links()).sort((a, b) => b.people - a.people);
+    if (links.length === 0) this.emptyUntil = now + RETRY_MS;
     const value = await Promise.all(links.slice(0, MAX_LINKS * 2).map(async ({ language, ...link }): Promise<TrendingLink> => {
       const text = `${link.title}\n${link.description}`;
       const lang = language ?? await detectLanguage(text);

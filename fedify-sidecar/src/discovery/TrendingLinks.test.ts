@@ -47,9 +47,11 @@ describe("trending links", () => {
     expect((await links.list(10, null, ["en"])).map(({ url }) => new URL(url).host)).toEqual(["news.example", "de.example"]);
   });
 
-  it("don't keep an empty answer", async () => {
-    const { links, store } = setup({ "down.example": null });
+  it("don't keep an empty answer, nor ask the servers again at once for the next reader", async () => {
+    const { links, store, getJson } = setup({ "down.example": null });
     expect(await links.list(10)).toEqual([]);
+    expect(await links.list(10)).toEqual([]);
+    expect(getJson).toHaveBeenCalledTimes(1);
     expect(store.size).toBe(0);
   });
 });
