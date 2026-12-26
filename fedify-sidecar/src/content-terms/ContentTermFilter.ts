@@ -77,6 +77,41 @@ function foldStandIns(folded: string): string {
     /\p{L}/u.test(word) ? word.replace(/[013457@$]/g, (ch) => STAND_INS[ch] ?? ch) : word);
 }
 
+/** Markdown emphasis, which disappears when a post is shown ("blocked**word**" renders as one word). */
+const MARKS = /[*_~`|]+/gu;
+
+/** The spellings of a folded text that terms are looked for in: as it is and without marks, with and without stand-ins. */
+function spellings(folded: string): string[] {
+  const unmarked = folded.replace(MARKS, "");
+  return [...new Set([folded, foldStandIns(folded), unmarked, foldStandIns(unmarked)])];
+}
+
+/** Where in a text a term first stands, in any of those spellings; -1 when it doesn't. */
+export function positionOf(text: string, pattern: RegExp): number {
+  const folded = foldText(text);
+  for (const spelling of spellings(folded)) {
+    const found = spelling.search(pattern);
+    if (found < 0) continue;
+    // Back to the text's own positions: over the marks taken out, and character by character over what folding
+    // made longer (Korean) or shorter (styled letters).
+    const unmarked = spelling.length < folded.length;
+    const lengths = new Map<string, number>();
+    let left = found;
+    let at = 0;
+    for (const character of text) {
+      let length = lengths.get(character);
+      if (length === undefined) {
+        const alone = foldText(character);
+        lengths.set(character, length = unmarked ? alone.replace(MARKS, "").length : alone.length);
+      }
+      if (length > left) return at;
+      left -= length;
+      at += character.length;
+    }
+  }
+  return -1;
+}
+
 /** The letters of a hashtag, for comparison: "#Gay_Sex" -> "gaysex". */
 export function hashtagKey(tag: string): string {
   return foldText(tag.replace(/^#+/u, "")).replace(/[^\p{L}\p{N}]+/gu, "");
@@ -105,7 +140,7 @@ function compile(written: string, tier: ContentTermTier): ContentTerm | null {
 }
 
 /** All of a post is read, long articles included, up to this much text (well past any real post). */
-const MAX_TEXT = 2_000_000;
+export const MAX_TEXT = 2_000_000;
 const MAX_TAGS = 128;
 
 export class ContentTermFilter {
@@ -173,9 +208,7 @@ export class ContentTermFilter {
     const joined = input.texts.filter((text): text is string => typeof text === "string" && text.length > 0)
       .join("\n").slice(0, MAX_TEXT);
     const folded = joined ? foldText(joined) : "";
-    // Also read with Markdown emphasis marks removed ("blocked**word**" renders as one word), and with stand-ins folded.
-    const unmarked = folded.replace(/[*_~`|]+/gu, "");
-    const variants = folded ? [...new Set([folded, foldStandIns(folded), unmarked, foldStandIns(unmarked)])] : [];
+    const variants = folded ? spellings(folded) : [];
     for (const term of terms) {
       let field: "text" | "hashtag" | null = null;
       if (tagKeys.has(term.key)) field = "hashtag";

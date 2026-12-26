@@ -103,7 +103,7 @@ jobs:
             activitypods_host: activitypods.internal
             compose_overlay: fedify-sidecar/interop/ap/docker-compose.wafrn.yml
             actor_uri: https://wafrn.test/fediverse/blog/interop
-            remote_version: WAFRN 2026.12.02 (codeberg.org/wafrn/wafrn-backend sha256:a298da38c887aabf7a375d57ac87ad8365827a888864b7b7989329081332aa10)
+            remote_version: WAFRN main of 2026-12-26 (codeberg.org/wafrn/wafrn-backend sha256:8223bc91c926d2d8508fc0fec13ca47858e22fed28a00758bff8270ed0f94958)
     env:
       FEDERATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       # activity-pods #600 (shared inbox); repin to master once it merges.

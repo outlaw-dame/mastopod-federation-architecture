@@ -21,6 +21,20 @@ describe("contextOf", () => {
   });
 });
 
+describe("the part of a long post the model reads", () => {
+  const long = new ContentTermFilter({ mode: "report", terms: ["cock"], alwaysReject: [] });
+  it.each([
+    ["plain", "cock", "word "], ["with stand-ins", "c0ck", "word "], ["with an at sign", "c@ck", "word "], ["with emphasis", "co**ck**", "word "],
+    ["with both", "c0**ck**", "word "], ["after emphasis", "co**ck**", "**word** "], ["after Korean", "c0ck", "안녕하세요 "], ["in styled letters", "𝓬𝓸𝓬𝓴", "𝔀𝓸𝓻𝓭 "],
+  ])("holds the word %s", (_how, written, before) => {
+    const texts = [`${before.repeat(700)}just before ${written} just after ${"word ".repeat(700)}`];
+    const { term } = long.match({ texts }) ?? new ContentTermFilter({ mode: "report", terms: ["cack"], alwaysReject: [] }).match({ texts })!;
+    const text = contextOf({ texts }, term);
+    expect(text).toContain(`just before ${written} just after`);
+    expect(text.length).toBeLessThanOrEqual(1000);
+  });
+});
+
 describe("TermSense", () => {
   const setup = (reply: (text: string) => unknown) => {
     let now = 0;
