@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ContentTermFilter, activityPubTermFields, atprotoTermFields, resolveContentTermConfig } from "./ContentTermFilter.js";
 import { CONTENT_TERM_HITS_KEY, ContentTermScreen } from "./ContentTermScreen.js";
 import { SpamEvaluator } from "../mrf/SpamEvaluator.js";
@@ -129,7 +129,7 @@ describe("content terms", () => {
     };
     const screen = new ContentTermScreen(report(), redis as never);
     // Our own user's post, before it federates.
-    expect(screen.screenLocal({ type: "Create", object: { type: "Note", content: "pegging" } }, "https://pod.example/1"))
+    expect(await screen.screenLocal({ type: "Create", object: { type: "Note", content: "pegging" } }, "https://pod.example/1"))
       .toMatchObject({ appliedAction: "accept" });
     const evaluator = new SpamEvaluator(() => null, null, null, screen);
     const rejected = await evaluator.evaluateAp({
@@ -175,7 +175,7 @@ describe("content terms", () => {
       hgetall: async () => Object.fromEntries([...stored].map(([k, v]) => [k, String(v)])),
     };
     const screen = new ContentTermScreen(report(), redis as never);
-    screen.screenActivityPub({ type: "Create", object: { type: "Note", content: "cock" } }, "a");
+    await screen.screenActivityPub({ type: "Create", object: { type: "Note", content: "cock" } }, "a");
     await screen.flush();
     expect((await screen.report()).hits[0]).toMatchObject({ term: "cock", count: 1 });
     failing = false;
@@ -210,5 +210,65 @@ describe("content terms", () => {
       expect.objectContaining({ term: "shotacon", protocol: "local", outcome: "rejected" }),
       expect.objectContaining({ term: "cock", protocol: "local", outcome: "would-reject" }),
     ]));
+  });
+
+  describe("words judged by their use", () => {
+    const note = (content: string, tag: unknown[] = []) => ({ type: "Create", object: { type: "Note", content, tag } });
+    const setup = (answer: boolean | null = false, extra: Record<string, string> = {}) => {
+      const isSexual = vi.fn(async (_text: string) => answer);
+      const filter = new ContentTermFilter(resolveContentTermConfig(env({ CONTENT_TERMS: "incest", CONTENT_TERMS_BY_USE: "furry, #Furry, cock, cum", ...extra })));
+      return { isSexual, screen: new ContentTermScreen(filter, null, { isSexual }) };
+    };
+    const outcomes = async (screen: ContentTermScreen) => (await screen.report()).hits.map(({ term, tier, outcome }) => `${term} ${tier} ${outcome}`);
+
+    it("keeps a post out only when the model says it is sexual, in report mode too", async () => {
+      const everyday = setup(false);
+      expect(await everyday.screen.screenActivityPub(note("My furry friend"), "a")).toMatchObject({ appliedAction: "accept" });
+      expect(await outcomes(everyday.screen)).toEqual(["furry by-use other-use"]);
+      const sexual = setup(true);
+      expect(await sexual.screen.screenActivityPub(note("the other kind", [{ type: "Hashtag", name: "#Furry" }]), "b")).toMatchObject({ appliedAction: "reject" });
+      expect(await outcomes(sexual.screen)).toEqual(["furry by-use rejected"]);
+    });
+
+    it("asks nothing about posts without such a word, or that another term keeps out", async () => {
+      const { screen, isSexual } = setup(false);
+      expect(await screen.screenActivityPub(note("good morning"), "a")).toBeNull();
+      expect(await screen.screenActivityPub(note("furry lolicon"), "b")).toMatchObject({ appliedAction: "reject" });
+      expect(isSexual).not.toHaveBeenCalled();
+    });
+
+    it("lets the post through and counts it when the model can't answer", async () => {
+      const { screen } = setup(null);
+      expect(await screen.screenAtproto({ text: "a cock crows" }, null, [], "a")).toMatchObject({ appliedAction: "accept" });
+      expect(await outcomes(screen)).toEqual(["cock by-use unjudged"]);
+    });
+
+    it("takes the author's own adult label as the answer", async () => {
+      const { screen, isSexual } = setup(false);
+      const record = { text: "cum", labels: { $type: "com.atproto.label.defs#selfLabels", values: [{ val: "porn" }] } };
+      expect(await screen.screenAtproto(record, record.text, [], "a")).toMatchObject({ appliedAction: "reject" });
+      expect(isSexual).not.toHaveBeenCalled();
+      expect(await screen.screenAtproto({ ...record, labels: { values: [{ val: "nudity" }] } }, record.text, [], "b")).toMatchObject({ appliedAction: "accept" });
+    });
+
+    it("still counts the other terms of a post let through, and enforces them when enforcing", async () => {
+      const counting = setup(false);
+      expect(await counting.screen.screenLocal(note("furry incest"), "a")).toMatchObject({ appliedAction: "accept" });
+      expect((await outcomes(counting.screen)).sort()).toEqual(["furry by-use other-use", "incest general would-reject"]);
+      const enforcing = setup(false, { CONTENT_TERMS_MODE: "enforce" });
+      expect(await enforcing.screen.screenLocal(note("furry incest"), "a")).toMatchObject({ appliedAction: "reject" });
+      expect(await enforcing.screen.screenLocal(note("my furry friend"), "b")).toMatchObject({ appliedAction: "accept" });
+    });
+
+    it("only counts what the model says with CONTENT_TERMS_BY_USE_MODE=report, and asks nothing when off", async () => {
+      const reporting = setup(true, { CONTENT_TERMS_BY_USE_MODE: "report" });
+      expect(await reporting.screen.screenActivityPub(note("cock"), "a")).toMatchObject({ appliedAction: "accept" });
+      expect(await outcomes(reporting.screen)).toEqual(["cock by-use would-reject"]);
+      const off = setup(true, { CONTENT_TERMS_BY_USE_MODE: "off" });
+      expect(await off.screen.screenActivityPub(note("cock"), "a")).toMatchObject({ appliedAction: "accept" });
+      expect(off.isSexual).not.toHaveBeenCalled();
+      const all = setup(true, { CONTENT_TERMS_MODE: "off" });
+      expect(await all.screen.screenActivityPub(note("cock"), "a")).toBeNull();
+    });
   });
 });

@@ -290,7 +290,7 @@ export const federationBlockDecisions = new Counter({
 
 export const contentTermDecisions = new Counter({
   name: "fedify_content_term_decisions_total",
-  help: "Posts matched by a content term, by tier, source (ap, at, local) and outcome (rejected or would-reject)",
+  help: "Posts matched by a content term, by tier, source (ap, at, local) and outcome (rejected, would-reject, other-use, unjudged)",
   labelNames: ["tier", "protocol", "outcome"] as const,
   registers: [registry],
 });
