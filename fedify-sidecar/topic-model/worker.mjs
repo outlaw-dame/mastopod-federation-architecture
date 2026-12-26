@@ -1,7 +1,8 @@
 /**
  * The process the sidecar starts (src/discovery/TopicModel.ts): answers
  * { id, texts } with { id, answers, cpuMs, memoryMb }, one text at a time, and
- * { id, texts: [words], picture } the same way (picture: the file, in base64).
+ * { id, texts: [words], picture } the same way (picture: the file, in base64), and
+ * { id, texts, about: "sense" } with whether each text is sexual.
  * It ends with the sidecar, or when the sidecar has no more posts for a while,
  * which gives its memory back.
  */
@@ -17,13 +18,20 @@ const pictures = process.env.TOPIC_PICTURES === "true";
 const classify = classifier();
 /** A picture changes what the vector looks like, so posts read with theirs have a classifier of their own. */
 const classifyPicture = pictures ? classifier(JSON.parse(readFileSync(new URL("./picture-classifier.json", import.meta.url), "utf8"))) : null;
+const sense = JSON.parse(readFileSync(new URL("./sense-classifier.json", import.meta.url), "utf8"));
+const classifySense = classifier(sense);
+function isSexual(vector) {
+  const { category, sure } = classifySense(vector);
+  const chance = category === "sexual" ? sure : 1 - sure;
+  return { sexual: chance >= sense.cut, chance };
+}
 const ready = load(process.env.HF_CACHE_DIR, { pictures });
 ready.catch((error) => {
   process.send({ failed: String(error?.message ?? error).slice(0, 300) }, () => process.exit(1));
 });
 
 let turn = Promise.resolve();
-process.on("message", ({ id, texts, picture }) => {
+process.on("message", ({ id, texts, picture, about }) => {
   turn = turn.then(async () => {
     const embed = await ready;
     const cpu = process.cpuUsage();
@@ -33,7 +41,7 @@ process.on("message", ({ id, texts, picture }) => {
       const image = await pixels(Buffer.from(picture, "base64")).catch(() => null);
       answers.push(image ? classifyPicture(await embed(texts[0], image)) : null);
     } else {
-      for (const text of texts) answers.push(classify(await embed(text)));
+      for (const text of texts) answers.push((about === "sense" ? isSexual : classify)(await embed(text)));
     }
     const { user, system } = process.cpuUsage(cpu);
     process.send({ id, answers, cpuMs: Math.round((user + system) / 1000), memoryMb: Math.round(process.memoryUsage().rss / 1048576) });

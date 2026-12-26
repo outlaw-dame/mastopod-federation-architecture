@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { type ModelProcess, sharedModelProcess } from "../discovery/ModelProcess.js";
 import type { ContentTerm } from "./ContentTermFilter.js";
 import { foldText } from "./ContentTermFilter.js";
 
@@ -19,4 +21,61 @@ export function contextOf(fields: { texts: ReadonlyArray<string | null | undefin
   const shown = foldText(text);
   const tags = (fields.hashtags ?? []).map((tag) => tag.replace(/^#+/u, "")).filter((tag) => tag && tag.length <= 100 && !shown.includes(`#${foldText(tag)}`)).slice(0, 30);
   return [words, ...new Set(tags.map((tag) => `#${tag}`))].join(" ").trim();
+}
+
+/** The start of the model included. A post waits no longer than this and then goes through. */
+const ANSWER_MS = 20 * 1000;
+/** How long the model is left alone after a failure, so posts don't each wait for one that can't answer. */
+const REST_MS = 2 * 60 * 1000;
+/** More posts than this waiting means something is wrong; the rest goes through unjudged. */
+const MAX_WAITING = 100;
+/** The same post often comes more than once (relays, both networks, edits). */
+const KEPT_ANSWERS = 2000;
+
+type Logger = { info?(message: string, meta?: Record<string, unknown>): void; warn(message: string, meta?: Record<string, unknown>): void };
+
+/**
+ * Whether a post that holds a word with several senses is sexual: EmbeddingGemma 2 with a classifier taught for this
+ * (topic-model/sense-classifier.json, README.md there). The word itself doesn't decide; the whole post does.
+ */
+export class TermSense {
+  private readonly answers = new Map<string, boolean>();
+  private readonly asked = new Map<string, Promise<boolean | null>>();
+  private restUntil = 0;
+
+  constructor(private readonly deps: { process?: Pick<ModelProcess, "ask">; answerMs?: number; now?: () => number; logger?: Logger } = {}) {}
+
+  /** True or false; null when the model can't be asked. Never throws. */
+  async isSexual(text: string): Promise<boolean | null> {
+    const key = createHash("sha256").update(text).digest("base64");
+    const known = this.answers.get(key);
+    if (known !== undefined) return known;
+    const waiting = this.asked.get(key);
+    if (waiting) return waiting;
+    if (this.asked.size >= MAX_WAITING || this.now() < this.restUntil) return null;
+    const answer = this.ask(text, key).finally(() => this.asked.delete(key));
+    this.asked.set(key, answer);
+    return answer;
+  }
+
+  private async ask(text: string, key: string): Promise<boolean | null> {
+    try {
+      const { answers } = await (this.deps.process ?? sharedModelProcess()).ask({ texts: [text], about: "sense" }, this.deps.answerMs ?? ANSWER_MS);
+      const sexual = Array.isArray(answers) ? (answers[0] as { sexual?: unknown } | null)?.sexual : null;
+      if (typeof sexual !== "boolean") throw new Error("the model answered something else");
+      if (this.answers.size >= KEPT_ANSWERS) this.answers.delete(this.answers.keys().next().value!);
+      this.answers.set(key, sexual);
+      return sexual;
+    } catch (error) {
+      if (this.now() >= this.restUntil) {
+        this.deps.logger?.warn("Content terms: the sense model did not answer; matching posts go through", { error: error instanceof Error ? error.message : String(error) });
+      }
+      this.restUntil = this.now() + REST_MS;
+      return null;
+    }
+  }
+
+  private now(): number {
+    return (this.deps.now ?? Date.now)();
+  }
 }

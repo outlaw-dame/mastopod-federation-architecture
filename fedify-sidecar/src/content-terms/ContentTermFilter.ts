@@ -9,12 +9,15 @@
  *
  * The terms are this instance's own policy, set by its operator (CONTENT_TERMS, CONTENT_TERMS_ALWAYS_REJECT);
  * none ship with the code, so another operator's instance screens nothing until they set their own.
- * Always-reject terms (for us, child-safety terms) are enforced in report mode too; every other term is
- * report-only until the mode is "enforce".
+ * Always-reject terms (for us, child-safety terms) are enforced in report mode too. By-use terms
+ * (CONTENT_TERMS_BY_USE) are words with an everyday sense as well: they keep a post out only when a model
+ * says the post is sexual (TermSense.ts). Every other term is report-only until the mode is "enforce".
  */
 
 export type ContentTermMode = "enforce" | "report" | "off";
-export type ContentTermTier = "always" | "general";
+export type ContentTermTier = "always" | "by-use" | "general";
+/** Whether what the model says of by-use terms is enforced (the default), only counted, or not asked for. */
+export type ByUseMode = "enforce" | "report" | "off";
 
 export interface ContentTerm {
   /** Letters only, lowercase: the hashtag form ("gaysex"). */
@@ -32,12 +35,17 @@ export interface ContentTermMatch {
   enforced: boolean;
 }
 
+export interface ContentTermInput { texts: ReadonlyArray<string | null | undefined>; hashtags?: readonly string[] }
+
 export interface ContentTermConfig {
   mode: ContentTermMode;
   /** Terms that keep a post out once the mode is "enforce" (and are counted before that). */
   terms: string[];
   /** Terms that keep a post out whenever the filter is on, report mode included. */
   alwaysReject: string[];
+  /** Terms that keep a post out only when it uses them sexually. */
+  byUse?: string[];
+  byUseMode?: ByUseMode;
 }
 
 /** A list in an environment variable: comma or newline separated. */
@@ -48,7 +56,12 @@ function termList(value: string | undefined): string[] {
 export function resolveContentTermConfig(env: NodeJS.ProcessEnv = process.env): ContentTermConfig {
   const raw = (env["CONTENT_TERMS_MODE"] ?? "report").trim().toLowerCase();
   const mode: ContentTermMode = raw === "enforce" || raw === "off" ? raw : "report";
-  return { mode, terms: termList(env["CONTENT_TERMS"]), alwaysReject: termList(env["CONTENT_TERMS_ALWAYS_REJECT"]) };
+  const use = (env["CONTENT_TERMS_BY_USE_MODE"] ?? "enforce").trim().toLowerCase();
+  const byUseMode: ByUseMode = use === "report" || use === "off" ? use : "enforce";
+  return {
+    mode, terms: termList(env["CONTENT_TERMS"]), alwaysReject: termList(env["CONTENT_TERMS_ALWAYS_REJECT"]),
+    byUse: termList(env["CONTENT_TERMS_BY_USE"]), byUseMode,
+  };
 }
 
 const STAND_INS: Record<string, string> = { "0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s" };
@@ -99,11 +112,13 @@ export class ContentTermFilter {
   readonly terms: ContentTerm[];
 
   constructor(readonly config: ContentTermConfig) {
-    const always = new Set(config.alwaysReject.map((written) => wordsOf(written).join("")));
+    const keysOf = (list: readonly string[]) => new Set(list.map((written) => wordsOf(written).join("")));
+    const always = keysOf(config.alwaysReject);
+    const byUse = keysOf(config.byUse ?? []);
     // Every written form of a term shares its letters ("Gay sex", "#GaySex"); the pattern uses the form with
     // the most words, so "fem boys" still matches as two words, and the label is the first form written.
     const forms = new Map<string, string[]>();
-    for (const written of [...config.alwaysReject, ...config.terms]) {
+    for (const written of [...config.alwaysReject, ...(config.byUse ?? []), ...config.terms]) {
       const key = wordsOf(written).join("");
       if (!key) continue;
       const list = forms.get(key);
@@ -113,27 +128,44 @@ export class ContentTermFilter {
     const terms: ContentTerm[] = [];
     for (const [key, written] of forms) {
       const widest = written.reduce((best, form) => (wordsOf(form).length > wordsOf(best).length ? form : best));
-      const term = compile(widest, always.has(key) ? "always" : "general");
+      const term = compile(widest, always.has(key) ? "always" : byUse.has(key) ? "by-use" : "general");
       if (term) terms.push({ ...term, label: written[0]!.trim() });
     }
     // Always-reject terms first, so an enforced match is found before a report-only one; within a tier the
     // longer term first, so "furry sex" is counted as itself and not as "furry".
     const ordered = (tier: ContentTermTier) =>
       terms.filter((term) => term.tier === tier).sort((left, right) => right.key.length - left.key.length);
-    this.terms = [...ordered("always"), ...ordered("general")];
+    this.terms = [...ordered("always"), ...ordered("by-use"), ...ordered("general")];
   }
 
   isEnforced(tier: ContentTermTier): boolean {
     if (this.config.mode === "off") return false;
-    return tier === "always" || this.config.mode === "enforce";
+    // A by-use term alone decides nothing: that takes the model's word (ContentTermScreen).
+    return tier === "always" || (tier === "general" && this.config.mode === "enforce");
   }
 
   /**
-   * The first matching term, enforced matches first: hashtags, then text. Returns null when the mode is off
-   * or nothing matches.
+   * The first matching term, enforced matches first: hashtags, then text. By-use terms are left to `matchByUse`.
+   * Returns null when the mode is off or nothing matches.
    */
-  match(input: { texts: Array<string | null | undefined>; hashtags?: readonly string[] }): ContentTermMatch | null {
-    if (this.config.mode === "off" || this.terms.length === 0) return null;
+  match(input: ContentTermInput): ContentTermMatch | null {
+    let report: ContentTermMatch | null = null;
+    for (const match of this.matches(input, (term) => term.tier !== "by-use")) {
+      if (match.enforced) return match;
+      report ??= match;
+    }
+    return report;
+  }
+
+  /** The first by-use term in a post, for the model to judge. */
+  matchByUse(input: ContentTermInput): ContentTermMatch | null {
+    for (const match of this.matches(input, (term) => term.tier === "by-use")) return match;
+    return null;
+  }
+
+  private *matches(input: ContentTermInput, wanted: (term: ContentTerm) => boolean): Generator<ContentTermMatch> {
+    const terms = this.config.mode === "off" ? [] : this.terms.filter(wanted);
+    if (terms.length === 0) return;
     const tagKeys = new Set<string>();
     for (const tag of (input.hashtags ?? []).slice(0, MAX_TAGS)) {
       if (typeof tag === "string" && tag.length <= 200) tagKeys.add(hashtagKey(tag));
@@ -144,18 +176,12 @@ export class ContentTermFilter {
     // Also read with Markdown emphasis marks removed ("blocked**word**" renders as one word), and with stand-ins folded.
     const unmarked = folded.replace(/[*_~`|]+/gu, "");
     const variants = folded ? [...new Set([folded, foldStandIns(folded), unmarked, foldStandIns(unmarked)])] : [];
-
-    let report: ContentTermMatch | null = null;
-    for (const term of this.terms) {
+    for (const term of terms) {
       let field: "text" | "hashtag" | null = null;
       if (tagKeys.has(term.key)) field = "hashtag";
       else if (variants.some((variant) => term.pattern.test(variant))) field = "text";
-      if (!field) continue;
-      const enforced = this.isEnforced(term.tier);
-      if (enforced) return { term, field, enforced };
-      report ??= { term, field, enforced };
+      if (field) yield { term, field, enforced: this.isEnforced(term.tier) };
     }
-    return report;
   }
 }
 
@@ -261,6 +287,16 @@ export function activityPubTermFields(activity: Record<string, unknown>): { text
 const TEXT_KEYS = new Set([
   "text", "plaintext", "textContent", "bodyPlain", "content", "title", "subtitle", "description", "summary", "alt", "caption",
 ]);
+
+/** Whether the author marked an ATProto post as adult (self-labels). */
+export function selfLabelledAdult(record: Record<string, unknown> | null): boolean {
+  const labels = record?.["labels"];
+  const values = labels && typeof labels === "object" ? (labels as Record<string, unknown>)["values"] : null;
+  return Array.isArray(values) && values.some((label) => {
+    const value = label && typeof label === "object" ? (label as Record<string, unknown>)["val"] : null;
+    return value === "porn" || value === "sexual";
+  });
+}
 
 /** Text, alt text, link card and hashtags of an ATProto record (posts and long-form documents). */
 export function atprotoTermFields(record: Record<string, unknown>, envelopeText: string | null, envelopeTags: readonly string[]):

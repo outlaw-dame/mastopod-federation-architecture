@@ -208,7 +208,7 @@ export class DefaultAtWriteGateway implements AtWriteGateway {
   }
 
   /** A post (created or edited) by one of our users, through an ATProto client, before it is committed. */
-  private _screenContentTerms(envelope: Parameters<AtWritePolicyGate['evaluate']>[0]): void {
+  private async _screenContentTerms(envelope: Parameters<AtWritePolicyGate['evaluate']>[0]): Promise<void> {
     const screen = this.contentTerms?.();
     if (!screen || envelope.mutationType !== 'post_create') return;
     const payload = envelope.payload;
@@ -216,7 +216,7 @@ export class DefaultAtWriteGateway implements AtWriteGateway {
     const repo = typeof payload['_atRepo'] === 'string' ? payload['_atRepo'] : envelope.canonicalAccountId;
     const rkey = typeof payload['_rkey'] === 'string' ? payload['_rkey'] : 'new';
     const view = buildEnvelopeFromAT({ did: repo, collection, rkey, record: payload });
-    const decision = screen.screenLocalAtproto(payload, view?.content.text ?? null, view?.content.hashtags ?? [], `at://${repo}/${collection}/${rkey}`);
+    const decision = await screen.screenLocalAtproto(payload, view?.content.text ?? null, view?.content.hashtags ?? [], `at://${repo}/${collection}/${rkey}`);
     if (decision?.appliedAction === 'reject') {
       throw XrpcErrors.invalidRequest("This post contains a word or hashtag this server doesn't allow");
     }
@@ -251,7 +251,7 @@ export class DefaultAtWriteGateway implements AtWriteGateway {
   ): Promise<void> {
     const decision = await this.policyGate.evaluate(envelope, auth);
     if (decision.decision !== 'REJECT') {
-      this._screenContentTerms(envelope);
+      await this._screenContentTerms(envelope);
       return;
     }
 

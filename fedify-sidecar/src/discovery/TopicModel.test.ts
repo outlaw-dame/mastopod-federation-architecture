@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { TopicModel, type TopicProcess, wordsOf } from "./TopicModel.js";
+import type { TopicProcess } from "./ModelProcess.js";
+import { TopicModel, wordsOf } from "./TopicModel.js";
 
 const LONG = "a long enough post about something or other";
 

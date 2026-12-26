@@ -41,6 +41,7 @@ import type { RelayTagCounts } from "./RelayTagCounts.js";
 import type { RelayTagPosts } from "./RelayTagPosts.js";
 import { TagPosts, type TagPostsRedis } from "./TagPosts.js";
 import { type ContentSearch, SuggestionService } from "./SuggestionService.js";
+import { sharedModelProcess } from "./ModelProcess.js";
 import { pictureMode, TopicModel } from "./TopicModel.js";
 import { Trending } from "./Trending.js";
 
@@ -190,6 +191,7 @@ export function createDiscovery(options: {
   const minPeople = Number.parseInt(env["DISCOVERY_TRENDING_MIN_PEOPLE"] ?? "", 10);
   const topics = env["DISCOVERY_TOPIC_MODEL"] === "true" ? new TopicModel({
     cache: options.cache,
+    process: sharedModelProcess(env),
     pictures: pictureMode(env["DISCOVERY_TOPIC_PICTURES"]),
     getPicture: async (url) => {
       const response = await safeGet(url, { headers: { accept: "image/webp,image/jpeg,image/png", "user-agent": options.userAgent }, timeoutMs: 5000, maxBytes: 3 * 1024 * 1024 });

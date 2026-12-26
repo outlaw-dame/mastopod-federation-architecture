@@ -1,6 +1,7 @@
 /**
  * Downloads the pinned model into a folder and checks it (used at image build): node prefetch.mjs folder
- * Then has the sidecar's own process sort a text and a picture with what is in the folder, as it will when it runs.
+ * Then has the sidecar's own process sort a text and a picture, and judge a word's sense, with what is in the folder,
+ * as it will when it runs.
  */
 import { fork } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -19,6 +20,8 @@ const ask = (message) => new Promise((resolve, reject) => {
 const words = await ask({ id: 1, texts: ["The goalkeeper saved a penalty in the last minute and we won the match"] });
 const [{ category, sure }] = words.answers;
 if (category !== "sports") throw new Error(`The topic model put a football match under ${category}`);
+const sense = await ask({ id: 3, about: "sense", texts: ["She graduated magna cum laude and I cried through the whole ceremony", "New porn video up on my page, 18+ only, link in bio"] });
+if (sense.answers[0].sexual || !sense.answers[1].sexual) throw new Error("The sense classifier got its two examples wrong");
 const grey = await sharp({ create: { width: 320, height: 240, channels: 3, background: "grey" } }).jpeg().toBuffer();
 const seen = await ask({ id: 2, texts: [""], picture: grey.toString("base64") });
 if (!seen.answers[0]?.category) throw new Error("The topic model could not read a picture");

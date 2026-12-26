@@ -225,7 +225,7 @@ export class OutboxIntentWorker {
 
       // Content terms: a post by one of our users that matches an enforced term goes nowhere, neither to
       // ActivityPub servers nor to the event log that feeds ATProto, relays and search.
-      const termDecision = this.config.contentTerms?.screenLocal(activity, intent.activityId) ?? null;
+      const termDecision = await this.config.contentTerms?.screenLocal(activity, intent.activityId) ?? null;
       if (termDecision?.appliedAction === "reject") {
         await this.queue.markOutboxIntentCompleted(intent.intentId);
         await this.queue.ack("outbox_intent", messageId);
