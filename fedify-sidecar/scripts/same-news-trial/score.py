@@ -78,3 +78,8 @@ for prompt in parts[0]["vectors"]:
     print("each language at the middle line:", {l: f"{(hit := (score >= span[2]) & (shared >= 1) & (lang[I] == l)).sum()} pairs, {same[hit].mean():.0%} right" for l in sorted(set(lang))})
     wrong = [k for k in order if not same[k] and shared[k] >= 1][:25]
     for k in wrong: print(f"  {score[k]:.3f} {over[k]:.2f} [{rows[I[k]]['lang']}] {rows[I[k]]['title'][:110]}  ||  {rows[J[k]]['title'][:110]}")
+    if prompt == list(parts[0]["vectors"])[-1]:
+        # The closest calls for a language model: the best-placed pairs, from sure to doubtful.
+        best = np.nonzero(tried)[0][np.argsort(-s)]
+        picked = [int(best[k]) for k in np.unique(np.linspace(0, min(len(best) - 1, 3 * y.sum()), 160).astype(int))]
+        json.dump([{"a": rows[I[k]]["title"], "b": rows[J[k]]["title"], "lang": rows[I[k]]["lang"], "same": bool(same[k]), "place": n} for n, k in enumerate(picked)], open(f"{folder}/pairs.json", "w"))

@@ -14,20 +14,27 @@ for n, row in enumerate(rows):
     if n % 100 == 0: print(n, round(time.time() - start), "s", row["title"][:80], named[-1])
 print(f"{(time.process_time() - cpu) / len(rows) * 1000:.0f} CPU ms a headline for names,", sum(map(len, named)) / len(rows), "names each")
 
+LINKING, asked, limited = time.time(), 0, 0
 def find(key):
+    global asked, limited
     lang, name = key
     query = urllib.parse.urlencode({"action": "wbsearchentities", "search": name[:200], "language": lang, "uselang": lang, "type": "item", "limit": 1, "format": "json"})
     for _ in range(3):
+        if time.time() - LINKING > 240: return key, "failed"
         try:
+            asked += 1
+            if asked % 200 == 0: print("asked Wikidata", asked, "times, told to wait", limited, round(time.time() - LINKING), "s")
             with urllib.request.urlopen(urllib.request.Request("https://www.wikidata.org/w/api.php?" + query, headers={"User-Agent": "same-news-trial/1.0 (one-off research script)"}), timeout=20) as answer:
                 hits = json.load(answer).get("search") or []
                 return key, hits[0]["id"] if hits else None
         except urllib.error.HTTPError as error:
-            time.sleep(min(30, int(error.headers.get("Retry-After") or 5)))
+            limited += 1
+            if limited <= 3: print("Wikidata:", error.code, error.headers.get("Retry-After"), str(error.reason)[:200])
+            time.sleep(min(20, int(error.headers.get("Retry-After") or 5)))
         except Exception:
             time.sleep(3)
     return key, "failed"
 keys = sorted({(row["lang"], name) for row, names in zip(rows, named) for name in names})
 with ThreadPoolExecutor(3) as pool: items = dict(pool.map(find, keys))
 print(len(keys), "names,", sum(bool(v) and v != "failed" for v in items.values()), "found in Wikidata,", sum(v == "failed" for v in items.values()), "failed,", round(time.time() - start), "s in all")
-json.dump([{"names": [n.lower() for n in names], "items": sorted({items[(row["lang"], n)] or n.lower() for n in names if items[(row["lang"], n)] != "failed"})} for row, names in zip(rows, named)], open(f"{folder}/names.json", "w"))
+json.dump([{"names": [n.lower() for n in names], "items": sorted({n.lower() if items[(row["lang"], n)] in (None, "failed") else items[(row["lang"], n)] for n in names})} for row, names in zip(rows, named)], open(f"{folder}/names.json", "w"))
