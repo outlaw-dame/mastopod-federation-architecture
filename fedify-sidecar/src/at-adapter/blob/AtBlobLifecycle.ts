@@ -24,7 +24,8 @@
  */
 
 import type { AtBlobRef, AtBlobStore, PutBlobOptions, StoredBlobMetadata } from './AtBlobStore.js';
-import { rawBlobCidFromBytes, sha256HexFromRawBlobCid } from './BlobCid.js';
+import { rawBlobCidFromBytes, rawBlobCidFromSha256Hex, sha256HexFromRawBlobCid } from './BlobCid.js';
+import { isSpooledBlob, type BlobSource } from './SpooledBlob.js';
 import { checkBlobConstraints, findBlobRefs } from './AtBlobConstraints.js';
 
 /** The Redis commands the lifecycle needs; ioredis satisfies it. */
@@ -111,11 +112,11 @@ export class AtBlobLifecycle {
    * Stores bytes for this DID as a temporary blob and returns its ref. Used by
    * uploadBlob and by the protocol bridge before it writes the record.
    */
-  async putTemporary(did: string, bytes: Uint8Array, mimeType: string, options: PutBlobOptions = {}): Promise<AtBlobRef> {
+  async putTemporary(did: string, source: BlobSource, mimeType: string, options: PutBlobOptions = {}): Promise<AtBlobRef> {
     // Check before storing: storing taken-down bytes would publish them again.
     // A takedown hides the content for every account (bytes are stored once
     // per hash), so a takedown by any account refuses the upload.
-    const cid = rawBlobCidFromBytes(bytes);
+    const cid = isSpooledBlob(source) ? rawBlobCidFromSha256Hex(source.sha256) : rawBlobCidFromBytes(source);
     if (
       (await this.isTakendown(did, cid)) ||
       (await this.index.scard(this.key('takendown-by', cid))) > 0 ||
@@ -123,7 +124,7 @@ export class AtBlobLifecycle {
     ) {
       throw new BlobLifecycleError('Blob has been taken down, cannot re-upload', 'BlobTakendown');
     }
-    const meta = await this.store.putBlob(did, bytes, mimeType, { ...options, temporary: true });
+    const meta = await this.store.putBlob(did, source, mimeType, { ...options, temporary: true });
     await this.trackTemporary(meta);
     return toBlobRef(meta);
   }

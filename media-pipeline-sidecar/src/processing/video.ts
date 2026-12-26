@@ -287,7 +287,7 @@ function normalizePosterOffsetSeconds(durationSeconds?: number): number {
 
 async function probeVideoMetadata(
   inputPath: string
-): Promise<{ duration?: number; width?: number; height?: number; bitrateKbps?: number }> {
+): Promise<{ duration?: number; width?: number; height?: number; frameRate?: number; bitrateKbps?: number }> {
   const ffprobeBinary = getFfprobePath();
   if (!ffprobeBinary) {
     throw new NonRetryableMediaPipelineError({
@@ -304,7 +304,7 @@ async function probeVideoMetadata(
     '-select_streams',
     'v:0',
     '-show_entries',
-    'stream=width,height:format=duration,bit_rate',
+    'stream=width,height,avg_frame_rate:format=duration,bit_rate',
     '-of',
     'json',
     inputPath
@@ -313,7 +313,7 @@ async function probeVideoMetadata(
   });
 
   const parsed = JSON.parse(stdout) as {
-    streams?: Array<{ width?: number; height?: number }>;
+    streams?: Array<{ width?: number; height?: number; avg_frame_rate?: string }>;
     format?: { duration?: string; bit_rate?: string };
   };
 
@@ -327,10 +327,33 @@ async function probeVideoMetadata(
     duration: Number.isFinite(duration) ? duration : undefined,
     width,
     height,
+    frameRate: parseFrameRate(stream?.avg_frame_rate),
     bitrateKbps: typeof bitrate === 'number' && Number.isFinite(bitrate)
       ? Math.round(bitrate / 1000)
       : undefined
   };
+}
+
+/** The codecs of a file's first picture and sound streams, as ffprobe names them. */
+export async function probeVideoCodecs(
+  inputPath: string
+): Promise<{ video?: string; pixelFormat?: string; audio?: string }> {
+  const { stdout } = await execFileAsync(getFfprobePath() || 'ffprobe', [
+    '-protocol_whitelist', 'file', '-v', 'error',
+    '-show_entries', 'stream=codec_type,codec_name,pix_fmt', '-of', 'json', inputPath
+  ], { timeout: 30_000 });
+  const streams = (JSON.parse(stdout) as {
+    streams?: Array<{ codec_type?: string; codec_name?: string; pix_fmt?: string }>;
+  }).streams ?? [];
+  const video = streams.find((stream) => stream.codec_type === 'video');
+  const audio = streams.find((stream) => stream.codec_type === 'audio');
+  return { video: video?.codec_name, pixelFormat: video?.pix_fmt, audio: audio?.codec_name };
+}
+
+/** ffprobe's "30000/1001"; undefined for "0/0", an unknown rate. */
+function parseFrameRate(value: string | undefined): number | undefined {
+  const [frames, seconds] = (value ?? '').split('/').map(Number);
+  return frames && seconds ? frames / seconds : undefined;
 }
 
 async function transcodePlaybackVariants(options: {
@@ -711,7 +734,7 @@ export async function stripVideoContainerMetadata(
  * A small file can describe a very long or very large video. Refuse those
  * before any transcode: each rendition would otherwise run to its timeout.
  */
-export function assertVideoWithinLimits(probed: { duration?: number; width?: number; height?: number }): void {
+export function assertVideoWithinLimits(probed: { duration?: number; width?: number; height?: number; frameRate?: number }): void {
   if (typeof probed.duration === 'number' && probed.duration > config.videoMaxDurationSeconds) {
     throw new NonRetryableMediaPipelineError({
       code: 'VIDEO_TOO_LONG',
@@ -726,4 +749,23 @@ export function assertVideoWithinLimits(probed: { duration?: number; width?: num
       message: `Video frame ${width}x${height} exceeds the configured limit`
     });
   }
+  // Rounded down, as Mastodon does: a 120 fps recording often averages slightly more.
+  if (Math.floor(probed.frameRate ?? 0) > config.videoMaxFrameRate) {
+    throw new NonRetryableMediaPipelineError({
+      code: 'VIDEO_FRAME_RATE_TOO_HIGH',
+      message: `Video has more than ${config.videoMaxFrameRate} frames per second`
+    });
+  }
+}
+
+/** The same for a file, before it is stored. One that ffprobe cannot read passes: it has no picture to limit. */
+export async function assertVideoFileWithinLimits(inputPath: string): Promise<void> {
+  let probed: Awaited<ReturnType<typeof probeVideoMetadata>>;
+  try {
+    probed = await probeVideoMetadata(inputPath);
+  } catch (error) {
+    logger.warn({ error: error instanceof Error ? error.message : String(error) }, 'video-limits-probe-failed');
+    return;
+  }
+  assertVideoWithinLimits(probed);
 }

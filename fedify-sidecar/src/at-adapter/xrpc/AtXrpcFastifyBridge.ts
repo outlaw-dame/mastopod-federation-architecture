@@ -20,6 +20,7 @@
  * project uses the plain `ws` package.
  */
 
+import { Readable } from 'node:stream';
 import {
   AT_SPACE_GET_ROUTES,
   AT_SPACE_IMPORT_MAX_BYTES,
@@ -88,9 +89,6 @@ export interface AtXrpcFastifyBridgeOptions {
    * If provided, XRPC routes enforce feature availability per provider profile.
    */
   capabilityGate?: (capabilityId: string) => CapabilityGateResult;
-
-  /** Largest uploadBlob body accepted (bytes). Defaults to 100 MB. */
-  uploadBlobMaxBytes?: number;
 
   /**
    * Private per-account app.bsky.* state served here (preferences, mutes),
@@ -265,22 +263,21 @@ export function registerAtXrpcRoutes(
   // ---- Blob upload: the raw body is the blob ------------------------------
 
   app.register(async (scope) => {
-    // uploadBlob takes any media type as an opaque body, so this scope parses
-    // every content type as a Buffer, capped at the upload limit.
+    // uploadBlob takes any media type as an opaque body and gets it as a
+    // stream: nothing is read before the caller is authenticated, and the
+    // route writes it to disk under the upload limit.
     scope.removeAllContentTypeParsers();
-    scope.addContentTypeParser(
-      '*',
-      { parseAs: 'buffer', bodyLimit: opts.uploadBlobMaxBytes ?? 100 * 1024 * 1024 },
-      (_req, body, done) => done(null, body)
-    );
+    scope.addContentTypeParser('*', (_req, payload, done) => done(null, payload));
     scope.post('/xrpc/com.atproto.repo.uploadBlob', async (req: FastifyRequest, reply: FastifyReply) => {
       if (repoCapabilityBlocked(reply)) return reply;
       const sessionCtx = await authenticate(req, reply, 'POST');
       if (!sessionCtx) return reply;
+      const declaredLength = headerString(req.headers['content-length']);
       const result = await xrpcServer.handleUploadBlob(
-        Buffer.isBuffer(req.body) ? req.body : undefined,
-        typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : undefined,
-        sessionCtx
+        req.body instanceof Readable ? req.body : undefined,
+        headerString(req.headers['content-type']),
+        sessionCtx,
+        declaredLength === undefined ? undefined : Number(declaredLength)
       );
       return reply.status(result.status).headers(result.headers).send(result.body);
     });
