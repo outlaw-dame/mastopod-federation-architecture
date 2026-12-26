@@ -32,5 +32,21 @@ Posts by one author are never both learned from and scored.
 ## The sense classifier
 
 `sense-classifier.json` answers one question: is this post sexual? A word such as "cock" or "cum" can't
-tell, so the model reads the post around it. It has two rows, and `cut` is the chance from which a post
-counts as sexual, set so that few other posts do.
+tell, so the model reads the post around it. A post counts as sexual from a chance of `cut`.
+
+It was taught on 26 December 2026 from 6,638 public posts of both networks that held one of about 60
+words with a sexual and an everyday sense. A larger open model (Gemma 4 E4B) read each post and gave the
+answer to learn from; accounts that ask not to be used by AI or not to be indexed were left out, and the
+posts stayed on that machine. Tested on authors it hadn't seen, against that larger model's answers:
+
+| Everyday posts taken for sexual | Sexual posts found | `cut` |
+| --- | --- | --- |
+| 1% | 61% | 0.965 |
+| **2%** | **72%** | **0.913** |
+| 5% | 82% | 0.746 |
+
+Of the posts the larger model was sure were everyday, 0.4% were taken for sexual at 2%. The sidecar's
+smaller model (MiniLM) found 57% at 2%, and six ready-made filters did worse on made-up examples.
+
+To make it again, take the scripts and the workflow from commit
+[77d6ca47](https://github.com/outlaw-dame/mastopod-federation-architecture/tree/77d6ca47/fedify-sidecar/scripts/term-sense).
