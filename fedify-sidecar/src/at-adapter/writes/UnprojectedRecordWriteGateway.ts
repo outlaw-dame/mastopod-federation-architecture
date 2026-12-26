@@ -14,7 +14,8 @@
  */
 
 import type { AtSessionContext } from "../auth/AtSessionTypes.js";
-import type { PodRepoClient } from "../repo/PodRepoClient.js";
+import type { IdentityBindingRepository } from "../../core-domain/identity/IdentityBindingRepository.js";
+import { PodRepoError, type PodRepoClient } from "../repo/PodRepoClient.js";
 import { nextTid } from "../repo/AtRkeyService.js";
 import { XrpcErrors } from "../xrpc/middleware/XrpcErrorMapper.js";
 import {
@@ -45,6 +46,10 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
   public constructor(
     private readonly inner: AtWriteGateway,
     private readonly podRepo: Pick<PodRepoClient, "applyWrites">,
+    private readonly identityRepo: Pick<
+      IdentityBindingRepository,
+      "getByCanonicalAccountId"
+    >,
   ) {}
 
   public async createRecord(
@@ -54,16 +59,17 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
     if (!isUnprojectedCollection(input.collection))
       return this.inner.createRecord(input, auth);
     const collection = this.collection(input.collection);
-    const rkey = input.rkey ?? nextTid();
+    this.assertCanValidate(collection, input.validate);
+    await this.assertActive(auth);
     return this.write(
       auth,
       {
         action: "create",
         collection,
-        rkey,
-        value: { ...input.record, $type: input.record["$type"] ?? collection },
+        rkey: input.rkey ?? nextTid(),
+        value: this.value(input.record, collection),
       },
-      input,
+      input.swapCommit,
     );
   }
 
@@ -74,20 +80,39 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
     if (!isUnprojectedCollection(input.collection))
       return this.inner.putRecord(input, auth);
     const collection = this.collection(input.collection);
-    // putRecord makes the record when it isn't there: the shard's update is an upsert.
-    return this.write(
-      auth,
-      {
-        action: "update",
-        collection,
-        rkey: input.rkey,
-        value: { ...input.record, $type: input.record["$type"] ?? collection },
-        ...(input.swapRecord !== undefined
-          ? { swapRecord: input.swapRecord }
-          : {}),
-      },
-      input,
-    );
+    this.assertCanValidate(collection, input.validate);
+    await this.assertActive(auth);
+    const value = this.value(input.record, collection);
+    // putRecord makes the record when it isn't there, as the reference PDS does; the shard's update needs one there.
+    // A swapRecord naming a CID says the record must exist, so only an unconditioned put falls back to a create.
+    try {
+      return await this.write(
+        auth,
+        {
+          action: "update",
+          collection,
+          rkey: input.rkey,
+          value,
+          ...(input.swapRecord !== undefined
+            ? { swapRecord: input.swapRecord }
+            : {}),
+        },
+        input.swapCommit,
+      );
+    } catch (error) {
+      if (
+        !(error instanceof PodRepoError) ||
+        error.error !== "RecordNotFound" ||
+        input.swapRecord !== undefined
+      ) {
+        throw error;
+      }
+      return this.write(
+        auth,
+        { action: "create", collection, rkey: input.rkey, value },
+        input.swapCommit,
+      );
+    }
   }
 
   public async deleteRecord(
@@ -97,6 +122,7 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
     if (!isUnprojectedCollection(input.collection))
       return this.inner.deleteRecord(input, auth);
     const collection = this.collection(input.collection);
+    await this.assertActive(auth);
     const result = await this.podRepo.applyWrites({
       did: auth.did,
       writes: [
@@ -120,6 +146,44 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
     return collection;
   }
 
+  private value(
+    record: Record<string, unknown>,
+    collection: string,
+  ): Record<string, unknown> {
+    return { ...record, $type: record["$type"] ?? collection };
+  }
+
+  /** As the canonical path's policy gate: an account taken down or deactivated writes nothing, its session or not. */
+  private async assertActive(auth: AtSessionContext): Promise<void> {
+    const binding = await this.identityRepo.getByCanonicalAccountId(
+      auth.canonicalAccountId,
+    );
+    if (!binding) throw XrpcErrors.forbidden("Account not found");
+    if (binding.status !== "active")
+      throw XrpcErrors.forbidden(
+        `Account is ${binding.status} and cannot write`,
+      );
+  }
+
+  /**
+   * This server has no lexicon for these, so it cannot check a record against one, as the reference PDS answers for
+   * a lexicon it lacks. Bluesky's own namespaces are let through as unchecked: the reference PDS bundles their
+   * lexicons, so the Bluesky app may ask to validate them.
+   */
+  private assertCanValidate(
+    collection: string,
+    validate: boolean | undefined,
+  ): void {
+    if (
+      validate === true &&
+      !/^(app\.bsky|chat\.bsky|com\.atproto)\./.test(collection)
+    ) {
+      throw XrpcErrors.invalidRequest(
+        `Lexicon not found for ${collection}; cannot validate the record`,
+      );
+    }
+  }
+
   private async write(
     auth: AtSessionContext,
     write: {
@@ -129,23 +193,12 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
       value: Record<string, unknown>;
       swapRecord?: string;
     },
-    input: { validate?: boolean; swapCommit?: string },
+    swapCommit: string | undefined,
   ): Promise<AtWriteResult> {
-    // This server has no lexicon for these, so it cannot check a record against one, as the reference PDS answers
-    // for a lexicon it lacks. Bluesky's own namespaces are let through as unchecked: the reference PDS bundles their
-    // lexicons, so the Bluesky app may ask to validate them.
-    if (
-      input.validate === true &&
-      !/^(app\.bsky|chat\.bsky|com\.atproto)\./.test(write.collection)
-    ) {
-      throw XrpcErrors.invalidRequest(
-        `Lexicon not found for ${write.collection}; cannot validate the record`,
-      );
-    }
     const result = await this.podRepo.applyWrites({
       did: auth.did,
       writes: [write],
-      ...(input.swapCommit ? { swapCommit: input.swapCommit } : {}),
+      ...(swapCommit ? { swapCommit } : {}),
     });
     const written = result.results[0];
     return {

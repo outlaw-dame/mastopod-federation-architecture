@@ -1,129 +1,153 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { HttpPodRepoClient } from "../repo/PodRepoClient.js";
+import { parsePodRepoShardMap } from "../repo/PodRepoShardMap.js";
+import { FakePodRepoShard } from "../repo/tests/fakePodRepoShard.js";
 import { UnprojectedRecordWriteGateway } from "./UnprojectedRecordWriteGateway.js";
 
+const TOKEN = "unprojected-test-token";
+const DID = "did:plc:unprojectedaaaaaaaaaaaaa";
 const AUTH = {
-  did: "did:plc:alice",
+  did: DID,
   canonicalAccountId: "acct",
   handle: "alice.example",
   scope: "full",
 } as never;
-const COMMIT = { cid: "bafycommit", rev: "3lrev" };
 
-function setup() {
+const shards: FakePodRepoShard[] = [];
+afterEach(async () => {
+  await Promise.all(shards.splice(0).map((shard) => shard.close()));
+});
+
+async function setup(status = "active") {
+  const shard = await FakePodRepoShard.start(TOKEN);
+  shards.push(shard);
+  await shard.createRepo(DID);
+  const podRepo = new HttpPodRepoClient({
+    shardMap: parsePodRepoShardMap(
+      JSON.stringify({ 0: { vshards: "00-ff", url: shard.url } }),
+    ),
+    token: TOKEN,
+    backoffBaseMs: 1,
+    backoffMaxMs: 2,
+  });
   const inner = {
     createRecord: vi.fn(async () => ({
-      uri: "at://did:plc:alice/app.bsky.feed.post/1",
+      uri: `at://${DID}/app.bsky.feed.post/1`,
       cid: "bafypost",
     })),
     putRecord: vi.fn(async () => ({ uri: "x", cid: "y" })),
     deleteRecord: vi.fn(async () => ({})),
   };
-  const applyWrites = vi.fn(
-    async (input: { writes: { collection: string; rkey?: string }[] }) => ({
-      commit: COMMIT,
-      results: input.writes.map((w) => ({
-        action: "create" as const,
-        uri: `at://did:plc:alice/${w.collection}/${w.rkey}`,
-        cid: "bafyraw",
-      })),
-    }),
-  );
+  const identityRepo = {
+    getByCanonicalAccountId: vi.fn(async () => ({ status }) as never),
+  };
   const gateway = new UnprojectedRecordWriteGateway(
     inner as never,
-    { applyWrites } as never,
+    podRepo,
+    identityRepo,
   );
-  return { gateway, inner, applyWrites };
+  return { gateway, inner, shard, podRepo };
 }
 
+const declaration = {
+  $type: "com.germnetwork.declaration",
+  version: "2.0.0",
+  currentKey: { $bytes: "AAEC" },
+  messageMe: {
+    showButtonTo: "everyone",
+    messageMeUrl: "https://landing.germnetwork.com",
+  },
+};
+
 describe("UnprojectedRecordWriteGateway", () => {
-  it("keeps Germ’s declaration in the repo as it is, with no ActivityPub copy", async () => {
-    const { gateway, inner, applyWrites } = setup();
-    const record = {
-      $type: "com.germnetwork.declaration",
-      version: "2.0.0",
-      currentKey: { $bytes: "AAEC" },
-    };
-    const result = await gateway.putRecord(
-      {
-        repo: "did:plc:alice",
-        collection: "com.germnetwork.declaration",
-        rkey: "self",
-        record,
-      },
-      AUTH,
-    );
-    expect(inner.putRecord).not.toHaveBeenCalled();
-    expect(applyWrites).toHaveBeenCalledWith({
-      did: "did:plc:alice",
-      writes: [
+  it("keeps Germ’s declaration on first put, and replaces it on the next, with no ActivityPub copy", async () => {
+    const { gateway, inner, shard, podRepo } = await setup();
+    const put = (record: Record<string, unknown>) =>
+      gateway.putRecord(
         {
-          action: "update",
+          repo: DID,
           collection: "com.germnetwork.declaration",
           rkey: "self",
-          value: record,
+          record,
         },
-      ],
-    });
-    expect(result).toEqual({
-      uri: "at://did:plc:alice/com.germnetwork.declaration/self",
-      cid: "bafyraw",
-      commit: COMMIT,
+        AUTH,
+      );
+    const first = await put(declaration);
+    expect(first).toMatchObject({
+      uri: `at://${DID}/com.germnetwork.declaration/self`,
       validationStatus: "unknown",
+    });
+    expect(first.cid).toMatch(/^bafy/);
+    const second = await put({ ...declaration, version: "2.0.1" });
+    expect(second.cid).not.toBe(first.cid);
+    expect(shard.recordCount(DID)).toBe(1);
+    expect(inner.putRecord).not.toHaveBeenCalled();
+    const stored = await podRepo.getRecord(
+      DID,
+      "com.germnetwork.declaration",
+      "self",
+    );
+    expect(stored.value).toMatchObject({
+      version: "2.0.1",
+      currentKey: { $bytes: "AAEC" },
     });
   });
 
   it("still sends the collections we translate the canonical way", async () => {
-    const { gateway, inner, applyWrites } = setup();
+    const { gateway, inner } = await setup();
     await gateway.createRecord(
-      {
-        repo: "did:plc:alice",
-        collection: "app.bsky.feed.post",
-        record: { text: "hi" },
-      },
+      { repo: DID, collection: "app.bsky.feed.post", record: { text: "hi" } },
       AUTH,
     );
     expect(inner.createRecord).toHaveBeenCalled();
-    expect(applyWrites).not.toHaveBeenCalled();
   });
 
   it("makes a record key when none is given, and deletes such a record the same way", async () => {
-    const { gateway, applyWrites } = setup();
+    const { gateway, shard } = await setup();
     const made = await gateway.createRecord(
       {
-        repo: "did:plc:alice",
+        repo: DID,
         collection: "chat.bsky.actor.declaration",
         record: { allowIncoming: "following" },
       },
       AUTH,
     );
-    expect(made.uri).toMatch(
-      /^at:\/\/did:plc:alice\/chat\.bsky\.actor\.declaration\/[a-z2-7]{13}$/,
-    );
+    const rkey = made.uri.split("/").pop() as string;
+    expect(rkey).toMatch(/^[a-z2-7]{13}$/);
     await gateway.deleteRecord(
-      {
-        repo: "did:plc:alice",
-        collection: "chat.bsky.actor.declaration",
-        rkey: "self",
-      },
+      { repo: DID, collection: "chat.bsky.actor.declaration", rkey },
       AUTH,
     );
-    expect(applyWrites).toHaveBeenLastCalledWith({
-      did: "did:plc:alice",
-      writes: [
+    expect(shard.recordCount(DID)).toBe(0);
+  });
+
+  it("writes nothing for an account taken down or deactivated, whatever its session", async () => {
+    const { gateway, shard } = await setup("suspended");
+    await expect(
+      gateway.putRecord(
         {
-          action: "delete",
-          collection: "chat.bsky.actor.declaration",
+          repo: DID,
+          collection: "com.germnetwork.declaration",
           rkey: "self",
+          record: declaration,
         },
-      ],
-    });
+        AUTH,
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      gateway.deleteRecord(
+        { repo: DID, collection: "com.germnetwork.declaration", rkey: "self" },
+        AUTH,
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+    expect(shard.recordCount(DID)).toBe(0);
   });
 
   it("refuses a malformed collection, and a check against a lexicon it does not have", async () => {
-    const { gateway } = setup();
+    const { gateway } = await setup();
     await expect(
       gateway.createRecord(
-        { repo: "did:plc:alice", collection: "not a nsid", record: {} },
+        { repo: DID, collection: "not a nsid", record: {} },
         AUTH,
       ),
     ).rejects.toMatchObject({
@@ -132,7 +156,7 @@ describe("UnprojectedRecordWriteGateway", () => {
     await expect(
       gateway.createRecord(
         {
-          repo: "did:plc:alice",
+          repo: DID,
           collection: "com.example.thing",
           validate: true,
           record: {},
