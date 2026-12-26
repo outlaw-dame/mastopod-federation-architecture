@@ -1,0 +1,20 @@
+name: Outlet accounts trial
+
+# A one-off run on its own branch: for how many news sites public sources name their accounts on both networks.
+# It logs totals and organisations' names only, and keeps nothing.
+on:
+  push:
+    branches: [claude/outlet-accounts-trial]
+
+permissions:
+  contents: read
+
+jobs:
+  trial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: python fedify-sidecar/scripts/outlet-accounts-trial/outlets.py
