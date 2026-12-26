@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { PodcastEpisodes, warmth } from "./PodcastEpisodes.js";
+import { mostOf, PodcastEpisodes, popularity } from "./PodcastEpisodes.js";
 import {
   castopodEpisodes, castopodShows, funkwhaleEpisodes, peertubeEpisodes, podcastSources, seconds, trueFansEpisodes, voxportEpisodes,
   type PodcastEpisode, type PodcastPlatform, type PodcastSource,
@@ -121,20 +121,49 @@ describe("podcast platforms", () => {
 });
 
 describe("PodcastEpisodes", () => {
-  it("counts the audience and what an episode collected, less with each day", () => {
-    const base = { audience: 100, plays: 0, likes: 0, publishedAt: daysAgo(0) };
-    expect(warmth({ ...base, audience: 1000 }, NOW)).toBeGreaterThan(warmth(base, NOW));
-    expect(warmth({ ...base, likes: 2 }, NOW)).toBeGreaterThan(warmth({ ...base, plays: 2 }, NOW));
-    expect(warmth({ ...base, publishedAt: daysAgo(10) }, NOW)).toBeLessThan(warmth(base, NOW));
+  it("measures an episode against the most of its platform, and by how many people stand behind it", () => {
+    const of = (over: Partial<PodcastEpisode>, others: Partial<PodcastEpisode>[] = []) => {
+      const one = episode("x", { publishedAt: daysAgo(5), ...over });
+      return popularity(one, mostOf([one, ...others.map((other) => episode("y", { platform: one.platform, ...other }))]), NOW);
+    };
+    // More of either counts, a like for more than a play, and age takes away.
+    const most = [{ audience: 5000, plays: 2000, likes: 100 }];
+    const usual = of({ audience: 500, plays: 50 }, most);
+    expect(of({ audience: 2000, plays: 50 }, most)).toBeGreaterThan(usual);
+    expect(of({ audience: 500, plays: 40, likes: 10 }, most)).toBeGreaterThan(usual);
+    expect(of({ audience: 500, plays: 50, publishedAt: daysAgo(15) }, most)).toBeCloseTo(usual / 2);
+    // A platform that counts no plays isn't held against its shows, and the first of a tiny server stays low.
+    expect(of({ audience: 5000 })).toBeCloseTo(0.5 ** 0.5);
+    expect(of({ platform: "funkwhale", audience: 1, plays: 1 })).toBeLessThan(0.1);
+    // A handful of plays on the whole platform hardly moves a show many follow.
+    expect(of({ audience: 5000 }, [{ audience: 100, plays: 5 }])).toBeGreaterThan(of({ audience: 5000 }) * 0.8);
   });
 
-  it("puts platforms together by place, one episode of each show, with barely known ones last", async () => {
+  it("takes a new episode for as popular as its show until people had time to play it", () => {
+    const most = { audience: 5000, response: 2000 };
+    const at = (days: number, plays = 0) => popularity(episode("x", { audience: 5000, plays, publishedAt: daysAgo(days) }), most, NOW);
+    expect(at(0)).toBeCloseTo(1);
+    expect(at(4)).toBeLessThan(at(2) / 2);
+    expect(at(4, 2000)).toBeCloseTo(0.5 ** 0.4);
+  });
+
+  it("puts platforms in one order, one episode of each show", async () => {
     const podcasts = service([
       source("funkwhale", [episode("tiny", { audience: 1 })]),
-      source("castopod", [episode("a", { audience: 40 }), episode("b", { audience: 30 }), episode("a", { audience: 40, url: "https://pods.example/@a/episodes/0", publishedAt: daysAgo(9) })]),
-      source("truefans", [episode("c", { audience: 9000 }), episode("d", { audience: 8000 }), episode("A", { audience: 7000 })]),
+      source("castopod", [episode("a", { audience: 400 }), episode("b", { audience: 30 }), episode("a", { audience: 400, url: "https://pods.example/@a/episodes/0", publishedAt: daysAgo(9) })]),
+      source("truefans", [episode("c", { audience: 9000 }), episode("d", { audience: 200 }), episode("A", { audience: 100 })]),
     ]);
-    expect(shows(await podcasts.list(10))).toEqual(["a", "c", "b", "d", "tiny"]);
+    const list = await podcasts.list(10);
+    expect(shows(list)).toEqual(["c", "a", "d", "b", "tiny"]);
+    expect(list[1]!.publishedAt).toBe(daysAgo(1));
+  });
+
+  it("has both networks among the first three", async () => {
+    const podcasts = service([
+      source("castopod", [episode("a", { audience: 900 }), episode("b", { audience: 800 }), episode("c", { audience: 700 })]),
+      source("voxport", [episode("at", { protocol: "at", audience: 300, publishedAt: daysAgo(40) })]),
+    ]);
+    expect(shows(await podcasts.list(10))).toEqual(["a", "b", "at", "c"]);
   });
 
   it("puts the reader's languages first", async () => {
