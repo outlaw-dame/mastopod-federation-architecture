@@ -58,7 +58,7 @@ function remoteHttp(baseUrl) {
   const call = function call(method, path, body, { form = false, authInBody = false, accept = 'application/json', cookie = '', noAuth = false } = {}) {
     return new Promise((resolve, reject) => {
       let payload;
-      const headers = { host: base.host, accept };
+      const headers = { host: base.host, accept, 'user-agent': 'ap-interop-proof/1.0' };
       if (body !== undefined) {
         const value = authInBody ? { ...body, i: token } : body;
         payload = Buffer.from(form ? new URLSearchParams(value).toString() : JSON.stringify(value));

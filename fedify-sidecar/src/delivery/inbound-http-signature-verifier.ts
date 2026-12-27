@@ -12,12 +12,15 @@ import {
   type LegacySignatureVerifierOptions,
 } from "./legacy-http-signature-verifier.js";
 import { hasRfc9421Signature, verifyRfc9421HttpSignature } from "./rfc9421-http-signature-verifier.js";
+import { rememberInboundRfc9421 } from "../signing/signature-format-memory.js";
 
-export function verifyInboundHttpSignature(
+export async function verifyInboundHttpSignature(
   envelope: LegacySignatureEnvelope,
   options: LegacySignatureVerifierOptions,
 ): Promise<LegacySignatureVerificationResult> {
-  return hasRfc9421Signature(envelope.headers)
-    ? verifyRfc9421HttpSignature(envelope, options)
-    : verifyLegacyHttpSignature(envelope, options);
+  if (!hasRfc9421Signature(envelope.headers)) return verifyLegacyHttpSignature(envelope, options);
+  const result = await verifyRfc9421HttpSignature(envelope, options);
+  // A server that signs RFC 9421 verifies it too: sign later deliveries to it that way.
+  if (result.valid) void rememberInboundRfc9421(result.actorUri ?? result.keyId);
+  return result;
 }

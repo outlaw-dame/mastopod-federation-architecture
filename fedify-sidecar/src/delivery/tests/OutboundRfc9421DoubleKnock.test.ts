@@ -24,7 +24,7 @@ vi.mock("../../security/activitypub-egress-policy.js", async (importOriginal) =>
 
 import { createHash, createSign, generateKeyPairSync, sign as cryptoSign, constants, type KeyObject } from "node:crypto";
 import { Readable } from "node:stream";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { request } from "undici";
 import { secureActivityPubRequest } from "../../security/activitypub-egress-policy.js";
 import { OutboundWorker } from "../outbound-worker.js";
@@ -184,6 +184,16 @@ function verifyAtRemote(headers: Record<string, string>, method: string, path: s
 }
 
 describe("outbound RFC 9421 double-knock", () => {
+  // These knock RFC 9421 first on unknown hosts, as OUTBOUND_RFC9421_UNKNOWN_HOSTS=true does.
+  const savedUnknownHosts = process.env["OUTBOUND_RFC9421_UNKNOWN_HOSTS"];
+  beforeAll(() => {
+    process.env["OUTBOUND_RFC9421_UNKNOWN_HOSTS"] = "true";
+  });
+  afterAll(() => {
+    if (savedUnknownHosts === undefined) delete process.env["OUTBOUND_RFC9421_UNKNOWN_HOSTS"];
+    else process.env["OUTBOUND_RFC9421_UNKNOWN_HOSTS"] = savedUnknownHosts;
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     posts.length = 0;
