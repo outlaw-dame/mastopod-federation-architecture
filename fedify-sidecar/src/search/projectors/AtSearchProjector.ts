@@ -256,20 +256,10 @@ export class AtSearchProjector {
         : SearchDocIdStrategy.forRemoteAt(atUri);
 
       // Extract media
-      let mediaCount = 0;
-      if (record.embed) {
-        if (record.embed.$type === 'app.bsky.embed.images' && record.embed.images) {
-          mediaCount = record.embed.images.length;
-        } else if (record.embed.$type === 'app.bsky.embed.video') {
-          mediaCount = 1;
-        } else if (record.embed.$type === 'app.bsky.embed.recordWithMedia' && record.embed.media) {
-          if (record.embed.media.$type === 'app.bsky.embed.images' && record.embed.media.images) {
-            mediaCount = record.embed.media.images.length;
-          } else if (record.embed.media.$type === 'app.bsky.embed.video') {
-            mediaCount = 1;
-          }
-        }
-      }
+      const mediaEmbed = record.embed?.$type === 'app.bsky.embed.recordWithMedia' ? record.embed.media : record.embed;
+      const pictures = mediaEmbed?.$type === 'app.bsky.embed.images' ? mediaEmbed.images
+        : mediaEmbed?.$type === 'app.bsky.embed.gallery' ? mediaEmbed.items : null;
+      const mediaCount = Array.isArray(pictures) ? pictures.length : mediaEmbed?.$type === 'app.bsky.embed.video' ? 1 : 0;
 
       // ATProto hashtags can come from facets and post.tags.
       const tagsFromFacets = extractAtprotoTagsFromFacets(record.facets);

@@ -438,8 +438,8 @@ function collectMediaEmbeds(embed: unknown): Array<{
   }
 
   const type = typeof obj["$type"] === "string" ? obj["$type"] : "";
-  if (type === "app.bsky.embed.images") {
-    return toObjectArray(obj["images"]).map((entry) => ({
+  if (type === "app.bsky.embed.images" || type === "app.bsky.embed.gallery") {
+    return toObjectArray(type === "app.bsky.embed.gallery" ? obj["items"] : obj["images"]).map((entry) => ({
       blob: toPlainObject(entry["image"]),
       defaultMediaType: "image/*",
       alt: entry["alt"],

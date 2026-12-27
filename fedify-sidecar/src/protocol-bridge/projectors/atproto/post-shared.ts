@@ -139,6 +139,66 @@ export function buildExternalLinkEmbed(
   };
 }
 
+/** GIF libraries, whose terms (Klipy's, for one) want their files loaded from them and never copied. */
+const GIF_LIBRARIES = /(?:^|\.)(?:klipy\.com|tenor\.com|giphy\.com)$/i;
+
+/**
+ * The embed for a GIF picked from a library: a link to it, which is how Bluesky's own app posts one and plays it. A
+ * video beside it goes out instead; pictures beside it are left out, because a post has one embed.
+ */
+export function linkedGifEmbed(attachments: readonly CanonicalAttachment[]): Record<string, unknown> | null {
+  if (attachments.some((attachment) => attachment.mediaType.toLowerCase().startsWith("video/"))) return null;
+  for (const attachment of attachments) {
+    if (attachment.mediaType.toLowerCase() !== "image/gif" || !attachment.url) continue;
+    const url = normalizeHttpUrl(attachment.url);
+    if (!url || !url.startsWith("https://")) continue;
+    const link = new URL(url);
+    if (!GIF_LIBRARIES.test(link.hostname) || !/\.gif$/i.test(link.pathname)) continue;
+    // Its shape, in the parameters the app's own picker writes.
+    if (attachment.width && attachment.height) {
+      link.searchParams.set("hh", String(Math.floor(attachment.height)));
+      link.searchParams.set("ww", String(Math.floor(attachment.width)));
+    }
+    const alt = normalizeAltText(attachment.alt);
+    return {
+      $type: "app.bsky.embed.external",
+      external: { uri: link.href, title: alt.slice(0, 300) || "GIF", description: alt ? `Alt: ${alt}` : "" },
+    };
+  }
+  return null;
+}
+
+/** Bluesky's own app takes this many pictures in a post (the gallery lexicon's advice to clients; its ceiling is 20). */
+export const AT_MAX_PICTURES = 10;
+/** app.bsky.embed.images holds up to four; more go in a gallery. */
+export const AT_MAX_IMAGES_EMBED = 4;
+/** Bluesky's app takes this much alt text for a picture; the lexicon sets no limit. */
+export const AT_IMAGE_ALT_MAX = 2000;
+
+/**
+ * The embed for a post's pictures: `images` for up to four, a `gallery` for more. A gallery needs the size of every
+ * picture, so when one is unknown the first four go out as they always did.
+ */
+export function picturesEmbed(entries: readonly Record<string, unknown>[]): Record<string, unknown> | null {
+  if (entries.length === 0) return null;
+  if (entries.length <= AT_MAX_IMAGES_EMBED || entries.some((entry) => !entry["aspectRatio"])) {
+    return { $type: "app.bsky.embed.images", images: entries.slice(0, AT_MAX_IMAGES_EMBED) };
+  }
+  return {
+    $type: "app.bsky.embed.gallery",
+    items: entries.slice(0, AT_MAX_PICTURES).map((entry) => ({ $type: "app.bsky.embed.gallery#image", ...entry })),
+  };
+}
+
+/** The pictures of an `images` or `gallery` embed, and where the embed keeps them; null for any other embed. */
+export function picturesOfEmbed(embed: unknown): { key: "images" | "items"; entries: Record<string, unknown>[] } | null {
+  const value = embed && typeof embed === "object" ? embed as Record<string, unknown> : null;
+  const key = value?.["$type"] === "app.bsky.embed.images" ? "images" : value?.["$type"] === "app.bsky.embed.gallery" ? "items" : null;
+  const list = key && value ? value[key] : null;
+  if (!key || !Array.isArray(list)) return null;
+  return { key, entries: list.filter((entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === "object" && !Array.isArray(entry)) };
+}
+
 export function selectPreferredAtMediaAttachments(
   attachments: readonly CanonicalAttachment[],
 ): PreferredAtMediaSelection {
@@ -160,10 +220,10 @@ export function selectPreferredAtMediaAttachments(
   if (imageAttachments.length > 0) {
     return {
       kind: "images",
-      attachments: imageAttachments.slice(0, 4),
+      attachments: imageAttachments.slice(0, AT_MAX_PICTURES),
       videoCount: 0,
       imageCount: imageAttachments.length,
-      droppedCount: Math.max(0, imageAttachments.length - 4),
+      droppedCount: Math.max(0, imageAttachments.length - AT_MAX_PICTURES),
     };
   }
 
@@ -188,7 +248,7 @@ export function buildImageEmbedFromAttachments(
       }
 
       const imageEntry: Record<string, unknown> = {
-        alt: normalizeAltText(attachment.alt),
+        alt: normalizeAltText(attachment.alt, AT_IMAGE_ALT_MAX),
         image: {
           $type: "blob",
           ref: {
@@ -214,16 +274,9 @@ export function buildImageEmbedFromAttachments(
       return imageEntry;
     })
     .filter((entry): entry is Record<string, unknown> => entry !== null)
-    .slice(0, 4);
+    .slice(0, AT_MAX_PICTURES);
 
-  if (imageEntries.length === 0) {
-    return null;
-  }
-
-  return {
-    $type: "app.bsky.embed.images",
-    images: imageEntries,
-  };
+  return picturesEmbed(imageEntries);
 }
 
 export function buildVideoEmbedFromAttachments(
@@ -456,9 +509,10 @@ function normalizeHttpUrl(value: string | null | undefined): string | null {
   return parsed.toString();
 }
 
-function normalizeAltText(value: string | null | undefined): string {
+/** Alt text as a record takes it: a video's is limited to 1,000 characters, a picture's to AT_IMAGE_ALT_MAX. */
+export function normalizeAltText(value: string | null | undefined, max = 1000): string {
   const normalized = (value ?? "").trim();
-  return normalized.length > 1000 ? `${normalized.slice(0, 999)}…` : normalized;
+  return normalized.length > max ? `${normalized.slice(0, max - 1)}…` : normalized;
 }
 
 // ---------------------------------------------------------------------------
