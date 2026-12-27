@@ -78,7 +78,9 @@ if (MISTRAL_API_KEY) try {
 } catch (error) { console.log("Mistral cannot be used:", /^\d{3} \w*$/u.test(error.message) ? error.message : error.name); }
 else console.log("no Mistral key");
 const items = JSON.parse(readFileSync("items.json", "utf8"));
-for (const [name, [model, ask]] of Object.entries(checks)) {
+// ONLY=gpt-small,gpt-large asks just those, so a repeat doesn't pay again for what is known or can't answer.
+const only = (process.env.ONLY ?? "").split(",").filter(Boolean);
+for (const [name, [model, ask]] of Object.entries(checks).filter(([name]) => !only.length || only.includes(name))) {
   const open = items.map((_, i) => i).filter((i) => half.split("+").includes(items[i].half)), all = open.length, out = {}, why = {}, began = Date.now();
   await Promise.all(Array.from({ length: 6 }, async () => {
     for (let i = open.shift(); i !== undefined; i = open.shift()) {

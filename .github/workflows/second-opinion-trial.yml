@@ -51,5 +51,5 @@ jobs:
           }
           ask gemma4 lite 30 ask+both google/gemma-4-E4B-it-qat-q4_0-gguf/resolve/main/gemma-4-E4B_q4_0-it.gguf
       - run: cd "$RUNNER_TEMP/w" && node "$GITHUB_WORKSPACE/fedify-sidecar/scripts/second-opinion/api.mjs" ask+both
-        env: { GEMINI_API_KEY: '${{ secrets.GEMINI_API_KEY }}', OPENAI_API_KEY: '${{ secrets.OPENAI_API_KEY }}', MISTRAL_API_KEY: '${{ secrets.MISTRAL_API_KEY || secrets.MISTRAL_AI_API_KEY || secrets.MISTRALAI_API_KEY || secrets.MISTRAL_KEY }}' }
+        env: { ONLY: 'gpt-small,gpt-large,openai-moderation', GEMINI_API_KEY: '${{ secrets.GEMINI_API_KEY }}', OPENAI_API_KEY: '${{ secrets.OPENAI_API_KEY }}', MISTRAL_API_KEY: '${{ secrets.MISTRAL_API_KEY || secrets.MISTRAL_AI_API_KEY || secrets.MISTRALAI_API_KEY || secrets.MISTRAL_KEY }}' }
       - run: cd "$RUNNER_TEMP/w" && python "$GITHUB_WORKSPACE/fedify-sidecar/scripts/second-opinion/live.py" compare

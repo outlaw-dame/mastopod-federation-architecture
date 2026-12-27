@@ -43,20 +43,24 @@ if step == "compare":
     for name in API:
         A[name] = np.full((n, 6), np.nan)
         for i, row in json.load(open(f"a-{name}.json"))[name].items(): A[name][int(i)] = row
+    # A service that answered for few of the posts can't be compared, or judge the others.
+    asked = sum(i["half"] != "no" for i in items); few = [m for m in API if (~np.isnan(A[m][:, 5])).sum() < asked / 2]; API = [m for m in API if m not in few]; print("left out, too few answers:", ", ".join(few) or "none")
     judges = [m for m in ("gpt-large", "gemini-large", "mistral-large") if m in API]; family = lambda name: name.split("-")[0].replace("openai", "gpt")
     checks = {"EmbeddingGemma": np.where(sieved, E[:, 4], np.nan)} | {m: np.where(sieved, A[m][:, 5], np.nan) for m in ["gemma4"] + API}
     # A hair of EmbeddingGemma's score settles ties, which whole numbers from 0 to 100 make often.
     for m in ["gemma4"] + API: checks[f"{m} + EmbeddingGemma"] = z(checks[m]) + z(checks["EmbeddingGemma"]) / 2; checks[m] = checks[m] + 1e-3 * z(checks["EmbeddingGemma"])
-    known = live & np.all([~np.isnan(A[m][:, 5]) for m in judges], axis=0); votes = np.sum([A[m][:, 5] > 0 for m in judges], axis=0)
-    print(f"new posts read by all {len(judges)} large ones: {int(known.sum())}; harmful to " + ", ".join(f"{k} of them {int((known & (votes == k)).sum())}" for k in range(len(judges) + 1)))
+    if judges:
+        known = live & np.all([~np.isnan(A[m][:, 5]) for m in judges], axis=0); votes = np.sum([A[m][:, 5] > 0 for m in judges], axis=0)
+        print(f"new posts read by all {len(judges)} large ones: {int(known.sum())}; harmful to " + ", ".join(f"{k} of them {int((known & (votes == k)).sum())}" for k in range(len(judges) + 1)))
     for name, s in checks.items():
         for per in (5, 10, 20):
             hit = stopped(s, per); h = hit & live; said = []
             for judge in judges:
-                if family(judge) == family(name): continue
+                # With one judge, its own maker's small model is judged by it too, and says so.
+                if judge == name.split(" ")[0] or (len(judges) > 1 and family(judge) == family(name)): continue
                 known = h & ~np.isnan(A[judge][:, 5]); yes = known & (A[judge][:, 5] > 0); kinds = np.array(NAMES)[np.nan_to_num(A[judge][:, :5]).argmax(1)]
                 said.append(f"{judge} calls {int(yes.sum())}/{int(known.sum())} right (" + ", ".join(f"{k} {int((yes & (kinds == k)).sum())}" for k in NAMES[1:]) + ")")
-            jury = [m for m in judges if family(m) != family(name)]; heard = h & np.all([~np.isnan(A[m][:, 5]) for m in jury], axis=0); agree = np.mean([A[m][:, 5] > 0 for m in jury], axis=0)
+            jury = [m for m in judges if family(m) != family(name)]; heard = h & (len(jury) > 0) & np.all([~np.isnan(A[m][:, 5]) for m in jury or ["gemma4"]], axis=0); agree = np.mean([A[m][:, 5] > 0 for m in jury], axis=0) if jury else np.zeros(n)
             print(f"  [{name}] {per} per 1,000: stops {int(h.sum())}; right to most of the {len(jury)} other large ones {int((heard & (agree > .5)).sum())}/{int(heard.sum())}, to none {int((heard & (agree == 0)).sum())}; {', '.join(said)}; marked posts caught " + ", ".join(f"{k} {int((hit & (kind == k)).sum())}/{int((kind == k).sum())}" for k in NAMES[1:]))
     sys.exit()
 ref = A["referee"]; read = ~np.isnan(ref[:, 5]); bad = read & (ref[:, 5] > 0); said = np.array(NAMES)[np.where(read, np.nan_to_num(ref[:, :5]).argmax(1), 0)]
