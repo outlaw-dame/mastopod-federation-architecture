@@ -1,7 +1,7 @@
 name: Entity linking trial
 
 # A one-off run on its own branch: whether linking the names in public headlines to Wikidata finds more articles about one event.
-# It asks Wikidata a few bulk questions, one at a time, logs totals and some public headlines, and keeps nothing.
+# It asks Wikidata a few bulk questions, one at a time, logs totals and some public headlines, and keeps those headlines and their numbers for three days.
 on:
   push:
     branches: [claude/entity-linking-trial]
@@ -31,3 +31,13 @@ jobs:
           seq 0 3 | xargs -P 4 -I{} node embed.mjs "$RUNNER_TEMP/models" "$RUNNER_TEMP/items.json" "$RUNNER_TEMP/d{}.json" {} 4 one | grep CPU
         working-directory: fedify-sidecar/topic-model
       - run: python -u fedify-sidecar/scripts/same-news-trial/score.py "$RUNNER_TEMP"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: headlines
+          retention-days: 3
+          path: |
+            ${{ runner.temp }}/news.json
+            ${{ runner.temp }}/names.json
+            ${{ runner.temp }}/items.json
+            ${{ runner.temp }}/v*.json
+            ${{ runner.temp }}/d*.json
