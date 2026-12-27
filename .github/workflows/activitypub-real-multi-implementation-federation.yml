@@ -810,7 +810,9 @@ jobs:
           retention-days: 30
 
       - name: Show logs on failure
-        if: failure()
+        # Friendica's interaction steps are recorded without failing the job,
+        # so its logs are shown on every run until those steps pass.
+        if: failure() || matrix.target == 'friendica'
         shell: bash
         run: |
           set +e
@@ -832,7 +834,7 @@ jobs:
               # file, not to container stdout.
               echo "::group::friendica log files"
               docker compose -f "${COMPOSE_FILE}" -f "${FRIENDICA_OVERLAY}" exec -T friendica-app \
-                sh -c 'ls -la /var/www/html /var/www/html/log 2>&1 | head -60; for f in /var/www/html/friendica.log /var/www/html/log/friendica.log; do echo "== $f"; tail -n 3000 "$f" 2>&1; done' 2>&1 || true
+                sh -c 'for f in /var/www/html/friendica.log /var/www/html/log/friendica.log; do [ -f "$f" ] || continue; echo "== $f (lines about the Pod, deliveries and errors)"; grep -E "activitypods\.test|Delivery|APDelivery|transmit|Notifier|Processing|Receiver|signature|HTTP|ERROR|WARNING|Exception" "$f" | grep -vE "Sleeping|Woke up" | tail -n 1500; done' 2>&1 || true
               echo "::endgroup::"
               # What Friendica stored about the inbound Follow, whatever its log says.
               echo "::group::friendica database state"
