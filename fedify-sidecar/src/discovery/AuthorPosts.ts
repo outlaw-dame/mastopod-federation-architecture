@@ -26,6 +26,8 @@ import type { PopularPost } from "./PopularPosts.js";
 import type { TagPostsRedis } from "./TagPosts.js";
 
 const PAGE = 30;
+/** What Mastodon takes for a post, too. */
+const POST_TYPES = new Set(["Note", "Question", "Article", "Page", "Image", "Audio", "Video", "Event"]);
 const COOLDOWN_SECONDS = 5 * 60;
 /** Asked again this soon, the posts listed before may still be on their way. */
 const ARRIVING_MS = 10_000;
@@ -151,8 +153,8 @@ export class AuthorPosts {
       if (Number.isFinite(at)) last = at;
       // Some servers list the posts themselves instead of the Create activities.
       const post = activity["type"] === "Create" ? activity["object"] : activity["type"] === "Announce" ? null : activity;
-      // What is left of a deleted post: a Pod's outbox keeps its Create.
-      if (record(post)?.["type"] === "Tombstone") continue;
+      // An outbox can hold more than posts: what is left of a deleted one, or the keys and messages of encrypted chats.
+      if (record(post) && !asArray(record(post)?.["type"]).some((type) => typeof type === "string" && POST_TYPES.has(type))) continue;
       const uri = httpsUrl(record(post)?.["id"] ?? post);
       if (!uri || !sameOrigin(uri, actorUri) || (post === activity && activity["attributedTo"] !== actorUri)) continue;
       const answers = httpsUrl(record(post)?.["inReplyTo"]);
