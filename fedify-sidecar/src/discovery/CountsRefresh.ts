@@ -9,6 +9,8 @@
  */
 import { createHash } from "node:crypto";
 import { type OriginEngagementCounts, readOriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
+import type { BridgedCopyStore } from "../search/aliases/BridgedCopyStore.js";
+import type { BridgedReactions } from "./BridgedReactions.js";
 import { type ApReader, httpsUrl, record, sameOrigin } from "./AccountConsent.js";
 import { readOriginPost } from "./OriginCounts.js";
 
@@ -21,7 +23,7 @@ export interface CountsRefreshRedis {
   set(key: string, value: string, ex: "EX", seconds: number, nx: "NX"): Promise<unknown>;
 }
 
-/** The counts of an own post, of which `outside…` are by accounts of other servers. */
+/** A post's counts. `outside…`: of those, the ones ATProto's count can't hold. For our own posts they are by accounts of other servers. */
 export interface PodCounts extends OriginEngagementCounts {
   outsideLikeCount?: number;
   outsideRepostCount?: number;
@@ -82,6 +84,8 @@ export class CountsRefresh {
     ap: ApReader;
     redis: CountsRefreshRedis;
     isOurs: (uri: string) => boolean;
+    /** For a post Bridgy copied to ATProto: where that copy is, and how many reactions it carried over. */
+    bridged?: { copies: Pick<BridgedCopyStore, "getCopy">; reactions: Pick<BridgedReactions, "read"> } | null;
     /** Sends the counts of a public post to the app. */
     pass: (post: Record<string, unknown>, counts: PodCounts) => Promise<boolean>;
     logger?: { info(message: string, meta?: Record<string, unknown>): void; warn(message: string, meta?: Record<string, unknown>): void };
@@ -121,11 +125,28 @@ export class CountsRefresh {
     }
   }
 
+  private async readOther(uri: string): Promise<CountedPost | null> {
+    const found = await readStatedCounts(this.deps.ap, uri);
+    // Not knowing about a copy is no reason to hold back the counts.
+    const copy = found && await this.deps.bridged?.copies.getCopy({ protocol: "ap", id: uri }).catch(() => null);
+    if (copy?.protocol !== "at") return found;
+    const shared = await this.deps.bridged!.reactions.read(copy.uri, uri);
+    const outside = (total: number | undefined, both: number | null) => total === undefined || both === null ? undefined : Math.max(0, total - both);
+    const { likeCount, repostCount, replyCount } = found!.counts;
+    const [outsideLikeCount, outsideRepostCount, outsideReplyCount] = [outside(likeCount, shared.likes), outside(repostCount, shared.shares), outside(replyCount, shared.replies)];
+    return { post: found!.post, counts: {
+      ...found!.counts,
+      ...(outsideLikeCount !== undefined ? { outsideLikeCount } : {}),
+      ...(outsideRepostCount !== undefined ? { outsideRepostCount } : {}),
+      ...(outsideReplyCount !== undefined ? { outsideReplyCount } : {}),
+    } };
+  }
+
   private async read(uri: string): Promise<boolean> {
     try {
       const key = `discovery:counts-read:v1:${createHash("sha256").update(uri).digest("base64url")}`;
       if ((await this.deps.redis.set(key, "1", "EX", CLAIM_SECONDS, "NX")) !== "OK") return false;
-      const found = await (this.deps.isOurs(uri) ? readPodCounts(this.deps.ownAp, uri) : readStatedCounts(this.deps.ap, uri));
+      const found = await (this.deps.isOurs(uri) ? readPodCounts(this.deps.ownAp, uri) : this.readOther(uri));
       return found ? await this.deps.pass(found.post, found.counts) : false;
     } catch (error) {
       this.deps.logger?.warn("post counts: could not be read", { error: error instanceof Error ? error.message : String(error) });

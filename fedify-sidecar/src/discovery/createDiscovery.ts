@@ -31,6 +31,7 @@ import { AccountConsentChecker, type ApReader, type AppViewGet, type DiscoveryCa
 import { AuthorPosts } from "./AuthorPosts.js";
 import { AccountProfiles, screenRefuses, type ProfileScreen } from "./AccountProfiles.js";
 import { BlueskyPopular } from "./BlueskyPopular.js";
+import { type BridgedReactions, type ListGet, nextPage } from "./BridgedReactions.js";
 import { NetworkSuggestions } from "./NetworkSuggestions.js";
 import { apActorSources, atActorSources, PeopleSearch } from "./PeopleSearch.js";
 import { PopularAccounts } from "./PopularAccounts.js";
@@ -109,6 +110,25 @@ export function outsideJson(userAgent: string, screen: ProfileScreen | undefined
   };
 }
 
+/** Reads a public list that a post's own server gives, a page at a time, under the same rules as outsideJson. */
+export function outsideList(userAgent: string, screen: ProfileScreen | undefined, logger?: Logger): ListGet {
+  return async (url) => {
+    const response = await safeGet(url, {
+      headers: { accept: "application/json", "user-agent": userAgent },
+      timeoutMs: TIMEOUT_MS,
+      maxBytes: MAX_JSON_BYTES,
+      maxRedirects: 0,
+      allowHop: async (hop) => !(await screenRefuses(screen, `${hop.origin}/`, logger)),
+    });
+    if (response?.statusCode !== 200 || response.truncated) throw new Error(`no answer from ${new URL(url).host}`);
+    return { body: JSON.parse(response.body.toString("utf8")), next: nextPage(response.link) };
+  };
+}
+
+/** The public AppView that the environment names. */
+export const discoveryAppView = (env: NodeJS.ProcessEnv, userAgent: string): AppViewGet =>
+  appViewGetter(env["DISCOVERY_APPVIEW_URL"] || env["AT_THREAD_BACKFILL_APPVIEW_URL"] || "https://public.api.bsky.app", userAgent);
+
 export function createDiscovery(options: {
   content: ContentSearch;
   ap: ApReader;
@@ -137,6 +157,8 @@ export function createDiscovery(options: {
   reactedPosts?: { posts: Pick<ReactedPosts, "top" | "byOurs">; ap: ApReader } | null;
   /** Where Bridgy put copies of fediverse posts on ATProto. */
   bridgedCopies?: Pick<BridgedCopyStore, "getCopy"> | null;
+  /** How many reactions Bridgy carried from one network to the other. */
+  bridgedReactions?: Pick<BridgedReactions, "read"> | null;
   /** Pages people on our own Pods share, for trending links and who is talking about a page. */
   ownLinks?: Pick<OwnLinks, "top" | "posts"> | null;
   /** Whether an actor is an account of a Pod here. */
@@ -153,10 +175,7 @@ export function createDiscovery(options: {
   env?: NodeJS.ProcessEnv;
 }): SuggestionService {
   const env = options.env ?? process.env;
-  const appView = appViewGetter(
-    env["DISCOVERY_APPVIEW_URL"] || env["AT_THREAD_BACKFILL_APPVIEW_URL"] || "https://public.api.bsky.app",
-    options.userAgent,
-  );
+  const appView = discoveryAppView(env, options.userAgent);
   const consent = new AccountConsentChecker({ ap: options.ap, appView, cache: options.cache, ...(options.isOurs ? { isOurs: options.isOurs } : {}), logger: options.logger });
   const profiles = new AccountProfiles({
     ap: options.ap,
@@ -315,6 +334,7 @@ export function createDiscovery(options: {
       relayPosts: options.relayPosts,
       reacted: options.reactedPosts,
       bridgedCopies: options.bridgedCopies,
+      bridgedReactions: options.bridgedReactions,
       fediverse,
       topics,
       ...(options.profileScreen ? { screen: options.profileScreen } : {}),

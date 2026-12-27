@@ -72,6 +72,24 @@ describe("the queue", () => {
     expect(ownAp.fetch.mock.calls.map(([request]: any) => request.url)).toEqual([OURS]);
   });
 
+  it("says how many of a post's reactions its copy on ATProto can't have", async () => {
+    const copy = "at://did:plc:c/app.bsky.feed.post/1";
+    const document = { id: POST, likes: { totalItems: 22 }, shares: { totalItems: 7 } };
+    const passed = async (copies: unknown, shared = { likes: 3, shares: 9, replies: 2 } as any) => {
+      const pass = vi.fn(async (_post: unknown, _counts: unknown) => true);
+      const read = vi.fn(async () => shared);
+      new CountsRefresh({ ownAp: server({}), ap: server({ [POST]: document }), redis: { set: async () => "OK" }, isOurs: () => false, pass, bridged: { copies: { getCopy: copies as any }, reactions: { read } } }).ask([POST]);
+      await vi.waitFor(() => expect(pass).toHaveBeenCalled());
+      return { counts: pass.mock.calls[0]![1], read };
+    };
+    const { counts, read } = await passed(async () => ({ protocol: "at", uri: copy }));
+    expect(read).toHaveBeenCalledWith(copy, POST);
+    expect(counts).toEqual({ likeCount: 22, repostCount: 7, outsideLikeCount: 19, outsideRepostCount: 0 });
+    // What isn't known isn't said, and the counts go out all the same.
+    expect((await passed(async () => ({ protocol: "at", uri: copy }), { likes: null, shares: 1, replies: null })).counts).toEqual({ likeCount: 22, repostCount: 7, outsideRepostCount: 6 });
+    for (const copies of [async () => null, async () => { throw new Error("down"); }]) expect((await passed(copies)).counts).toEqual({ likeCount: 22, repostCount: 7 });
+  });
+
   it("reads a post once a minute at most", async () => {
     const { refresh, ap, logger } = setup();
     refresh.ask([POST]);

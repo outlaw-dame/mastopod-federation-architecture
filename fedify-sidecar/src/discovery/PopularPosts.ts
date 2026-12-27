@@ -37,8 +37,9 @@ import { excludeHashtagOnly } from "../search/queries/HashtagOnlyPosts.js";
 import { asArray, DID_PATTERN, record, type AccountConsentChecker, type ApReader, type AppViewGet, type DiscoveryCache } from "./AccountConsent.js";
 import { screenRefuses, type ProfileScreen } from "./AccountProfiles.js";
 import { categoryOf, categoryOfText, type Category } from "./Categories.js";
+import type { BridgedReactions } from "./BridgedReactions.js";
 import type { BridgedCopyStore } from "../search/aliases/BridgedCopyStore.js";
-import { originalOfBridgedPost, rankTogether } from "./CrossNetwork.js";
+import { BRIDGED_POST, originalOfBridgedPost, rankTogether } from "./CrossNetwork.js";
 import type { FediverseTrends } from "./FediverseTrends.js";
 import { detectLanguage, languageCodes, readersFirst } from "./Languages.js";
 import { KeptList } from "./KeptList.js";
@@ -64,6 +65,8 @@ const AT_CANDIDATES = 150;
 /** Posts people here reacted to: how many are looked up in our index, and how many of those have their counts read. */
 const REACTED_CANDIDATES = 200;
 const REACTED_READS = 40;
+/** Posts on both networks whose reactions are looked through for those that Bridgy carried over: the most popular ones. */
+const SHARED_READS = 40;
 const POSTS_PER_REQUEST = 25;
 const CONCURRENCY = 6;
 const BRING_CONCURRENCY = 3;
@@ -129,13 +132,13 @@ const larger = (a: Engagement | undefined, b: Engagement): Engagement =>
   ({ shares: Math.max(a?.shares ?? 0, b.shares), talk: Math.max(a?.talk ?? 0, b.talk) });
 
 /**
- * What a fediverse post collected with its copy on ATProto: both counts, less the reactions of our own accounts, which go
- * out on both. (Someone else who asked Bridgy to carry their likes over is in both counts too; nothing says who that is.)
- * Never less than what either network counts. Exported for tests.
+ * What a post collected on both networks: both counts, less the reactions that are in both (`shared`): those of our own
+ * accounts, which go out on each, and those Bridgy carried over (BridgedReactions). Never less than what either network
+ * counts. Exported for tests.
  */
-export function onBothNetworks(post: Engagement & { alone?: Engagement }, atproto: Engagement, byOurs = 0): Engagement {
+export function onBothNetworks(post: Engagement & { alone?: Engagement }, atproto: Engagement, shared: Engagement = { shares: 0, talk: 0 }): Engagement {
   const alone = post.alone ?? post;
-  return larger(larger(alone, atproto), { shares: alone.shares + atproto.shares - byOurs, talk: alone.talk + atproto.talk });
+  return larger(larger(alone, atproto), { shares: alone.shares + atproto.shares - shared.shares, talk: alone.talk + atproto.talk - shared.talk });
 }
 
 /** How popular a post is now: a doubling of people makes up for HALF_LIFE_HOURS of age. Exported for tests. */
@@ -183,6 +186,8 @@ export class PopularPosts {
     reacted?: { posts: Pick<ReactedPosts, "top" | "byOurs">; ap: ApReader } | null;
     /** Where Bridgy put copies of fediverse posts on ATProto. */
     bridgedCopies?: Pick<BridgedCopyStore, "getCopy"> | null;
+    /** How many reactions Bridgy carried from one network to the other. */
+    bridgedReactions?: Pick<BridgedReactions, "read"> | null;
     fediverse?: Pick<FediverseTrends, "posts"> | null;
     screen?: ProfileScreen;
     /** Sorts posts whose hashtags don't say a category, behind the list. */
@@ -269,6 +274,14 @@ export class PopularPosts {
       bridged.get(post.uri) ?? (originalUrl ? byUrl.get(originalUrl) : undefined);
     const byOurs = await this.deps.reacted?.posts.byOurs([...new Set(atproto.flatMap((entry) => originalOf(entry)?.uri ?? []))])
       .catch((error) => { this.warn("reactions by our accounts", error); return null; });
+    const shared = await this.sharedReactions(atproto.flatMap((entry) => {
+      const { post } = entry;
+      if (both.has(post.uri)) return [];
+      const original = originalOf(entry);
+      const copy = copies.get(post.uri);
+      const total = original ? onBothNetworks(original, post) : copy && onBothNetworks(copy, post);
+      return total ? [{ atUri: post.uri, apUri: original?.uri ?? BRIDGED_POST + post.uri, heat: heat(reach(total), post.createdAt, now) }] : [];
+    }), now + (deadline - now) / 2);
     const native = atproto.filter((entry) => {
       const { post } = entry;
       const same = both.get(post.uri);
@@ -280,8 +293,13 @@ export class PopularPosts {
         return false;
       }
       const original = originalOf(entry);
-      if (!original) return true;
-      Object.assign(original, onBothNetworks(original, post, byOurs?.get(original.uri)), { bridged: true });
+      const carried = shared.get(post.uri) ?? { shares: 0, talk: 0 };
+      if (!original) {
+        const copy = copies.get(post.uri);
+        if (copy) Object.assign(post, onBothNetworks(copy, post, carried));
+        return true;
+      }
+      Object.assign(original, onBothNetworks(original, post, { shares: carried.shares + (byOurs?.get(original.uri) ?? 0), talk: carried.talk }), { bridged: true });
       return false;
     }).map(({ post }) => post);
     for (const post of fediverse.values()) if (post.unproven && post.shares < MIN_ENGAGEMENT) fediverse.delete(post.uri);
@@ -332,6 +350,29 @@ export class PopularPosts {
     const found = await Promise.all(posts.map((post) => store.getCopy({ protocol: "ap", id: post.uri })))
       .catch((error) => { this.warn("bridged copies", error); return []; });
     return new Map(found.flatMap((copy, index) => copy?.protocol === "at" ? [[copy.uri, posts[index]!] as const] : []));
+  }
+
+  /**
+   * How many reactions to these posts are in both networks' counts, because Bridgy carried them over, by ATProto address.
+   * Only the hottest are looked at, and only until the deadline; what isn't known by then is kept for the next list.
+   */
+  private async sharedReactions(posts: { atUri: string; apUri: string; heat: number }[], deadline: number): Promise<Map<string, Engagement>> {
+    const found = new Map<string, Engagement>();
+    const reader = this.deps.bridgedReactions;
+    if (!reader || !posts.length) return found;
+    const hottest = [...posts].sort((a, b) => b.heat - a.heat).slice(0, SHARED_READS);
+    let next = 0;
+    const all = Promise.all(Array.from({ length: Math.min(CONCURRENCY, hottest.length) }, async () => {
+      while (next < hottest.length) {
+        const { atUri, apUri } = hottest[next++]!;
+        const { likes, shares, replies } = await reader.read(atUri, apUri);
+        found.set(atUri, { shares: (likes ?? 0) + (shares ?? 0), talk: replies ?? 0 });
+      }
+    })).catch((error) => this.warn("reactions on both networks", error));
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([all, new Promise((resolve) => { timer = setTimeout(resolve, Math.max(0, deadline - this.now())); })]);
+    clearTimeout(timer);
+    return new Map(found);
   }
 
   /** Fediverse posts in our own index with enough likes and boosts, as their servers last stated them. */
@@ -460,8 +501,8 @@ export class PopularPosts {
         originalUrl,
         post: {
           protocol: "at" as const, uri, url: null, author: did, createdAt,
-          shares: (Number(view["likeCount"]) || 0) + (Number(view["repostCount"]) || 0) + (copies.get(uri)?.shares ?? 0),
-          talk: (Number(view["replyCount"]) || 0) + (Number(view["quoteCount"]) || 0) + (copies.get(uri)?.talk ?? 0),
+          shares: (Number(view["likeCount"]) || 0) + (Number(view["repostCount"]) || 0),
+          talk: (Number(view["replyCount"]) || 0) + (Number(view["quoteCount"]) || 0),
           langs: languageCodes(post["langs"]),
           tags: tagsOf(post),
           text: [post["text"], linkTitle(post)].filter((part) => typeof part === "string").join("\n").slice(0, 5000),

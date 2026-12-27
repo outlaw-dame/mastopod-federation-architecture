@@ -78,7 +78,8 @@ import {
   OriginReconciliationWorker,
 } from "./delivery/origin-reconciliation-worker.js";
 import { logger } from "./utils/logger.js";
-import { createDiscovery } from "./discovery/createDiscovery.js";
+import type { ProfileScreen } from "./discovery/AccountProfiles.js";
+import { createDiscovery, discoveryAppView, outsideList } from "./discovery/createDiscovery.js";
 import { PackIndex } from "./discovery/PackIndex.js";
 import { registerDiscoveryRoutes } from "./discovery/routes.js";
 import { registerConversationRefreshRoute, registerCountsRefreshRoute } from "./federation/conversation-backfill/routes.js";
@@ -248,6 +249,7 @@ import { buildAtExternalFirehoseBootstrap, parseAtExternalFirehoseSources } from
 import type { AtThreadBackfill } from "./at-adapter/ingress/AtThreadBackfill.js";
 import { RelayFeedCounts } from "./discovery/RelayFeedCounts.js";
 import { OwnLinks } from "./discovery/OwnLinks.js";
+import { BridgedReactions } from "./discovery/BridgedReactions.js";
 import { CountsRefresh } from "./discovery/CountsRefresh.js";
 import { OwnPosts } from "./discovery/OwnPosts.js";
 import { ReactedPosts } from "./discovery/ReactedPosts.js";
@@ -2804,6 +2806,30 @@ async function main() {
           logger,
         });
       }
+      const userAgent = process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)";
+      // Blocks and subject rules as they stand now, applied to every profile answer (a kept one included).
+      const profileScreen: ProfileScreen = {
+        // Discovery leaves out limited servers too, not only suspended ones.
+        isDomainBlocked: (host) => isExcludedFromDiscovery(host)
+          ? Promise.resolve(true)
+          : queue ? queue.isDomainBlocked(host) : Promise.resolve(false),
+        isSubjectRefused: async ({ url, actorUri, originHost }) => {
+          const decision = await evaluateActivityPubSubjectPolicy(mrfAdminStore, {
+            activityId: url,
+            actorUri,
+            actorWebId: actorUri,
+            originHost,
+          });
+          return decision?.appliedAction === "reject" || decision?.appliedAction === "filter";
+        },
+      };
+      const bridgedCopies = new RedisBridgedCopyStore(remoteFetchCacheRedis as any);
+      const bridgedReactions = new BridgedReactions({
+        appView: discoveryAppView(process.env, userAgent),
+        getList: outsideList(userAgent, profileScreen, logger),
+        cache: remoteFetchCacheRedis as any,
+        onError: (error) => logger.warn("bridged reactions: could not be read", { error: error instanceof Error ? error.message : String(error) }),
+      });
       countsRefresh = new CountsRefresh({
         // Allowances of their own, so pages being shown can't use up what a new like is read with.
         ownAp: createSidecarRemoteFetchService({
@@ -2814,6 +2840,7 @@ async function main() {
         }),
         redis: remoteFetchCacheRedis as any,
         isOurs,
+        bridged: { copies: bridgedCopies, reactions: bridgedReactions },
         pass: async (post, counts) => (await inboundWorker?.passOwnPost(post, counts, { onlyIfKnown: true })) ?? false,
         logger,
       });
@@ -2847,7 +2874,7 @@ async function main() {
             posts: reactedPosts,
             ap: countsAp,
           },
-          bridgedCopies: new RedisBridgedCopyStore(remoteFetchCacheRedis as any),
+          bridgedCopies,
           ownLinks,
           isOurs,
           relayTagPosts: new RelayTagPosts(remoteFetchCacheRedis as any),
@@ -2866,23 +2893,9 @@ async function main() {
           bringPost: async ({ protocol, uri }) => protocol === "at" ? atPostReader?.readPost(uri)
             : ownPosts && isOurs(uri) ? ownPosts.bring(uri) : inboundWorker?.readPost(uri),
           hasPost: async ({ protocol, uri }) => (await (protocol === "at" ? atPostReader?.passedOn(uri) : inboundWorker?.passedOn(uri))) ?? false,
-          userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
-          // Blocks and subject rules as they stand now, applied to every profile answer (a kept one included).
-          profileScreen: {
-            // Discovery leaves out limited servers too, not only suspended ones.
-            isDomainBlocked: (host) => isExcludedFromDiscovery(host)
-              ? Promise.resolve(true)
-              : queue ? queue.isDomainBlocked(host) : Promise.resolve(false),
-            isSubjectRefused: async ({ url, actorUri, originHost }) => {
-              const decision = await evaluateActivityPubSubjectPolicy(mrfAdminStore, {
-                activityId: url,
-                actorUri,
-                actorWebId: actorUri,
-                originHost,
-              });
-              return decision?.appliedAction === "reject" || decision?.appliedAction === "filter";
-            },
-          },
+          userAgent,
+          profileScreen,
+          bridgedReactions,
           // Read side of the pack index the search indexer keeps (same Valkey).
           packIndex: /^(false|off|0|no)$/i.test(process.env["DISCOVERY_PACK_INDEX"] ?? "")
             ? null
