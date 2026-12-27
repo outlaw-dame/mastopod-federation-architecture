@@ -76,6 +76,12 @@ export interface AtFirehoseConsumer {
    * Stop consuming and cleanly shut down the connection.
    */
   stop(sourceId: string): Promise<void>;
+
+  /**
+   * How long this source has sent nothing. 0 while another replica reads it
+   * or reads are paused because we are behind: the source is not at fault.
+   */
+  idleMs?(sourceId: string): number;
 }
 
 // ---------------------------------------------------------------------------
@@ -168,6 +174,10 @@ export class DefaultAtFirehoseConsumer implements AtFirehoseConsumer {
       this.activeConnections.delete(sourceId);
     }
   }
+
+  idleMs(sourceId: string): number {
+    return this.activeConnections.get(sourceId)?.idleMs() ?? Number.POSITIVE_INFINITY;
+  }
 }
 
 class FirehoseConnection {
@@ -192,6 +202,9 @@ class FirehoseConnection {
   private renewingLease = false;
   private leaseReleasePromise: Promise<void> | null = null;
   private readonly sourceHost: string;
+  private lastFrameAt = Date.now();
+  /** Another replica owns this source. */
+  private standby = false;
 
   constructor(
     private readonly source: AtFirehoseSource,
@@ -211,6 +224,10 @@ class FirehoseConnection {
       this.resolveInitial = resolve;
       this.rejectInitial = reject;
     });
+  }
+
+  idleMs(): number {
+    return this.standby || this.ws?.isPaused ? 0 : Date.now() - this.lastFrameAt;
   }
 
   async waitForInitialConnection(): Promise<void> {
@@ -254,8 +271,11 @@ class FirehoseConnection {
             if (!lease) {
               // A different live replica owns the upstream. Stay an idle
               // standby and retry; never open a second stream.
+              this.standby = true;
               this.signalFirstConnection();
             } else {
+              if (this.standby) this.lastFrameAt = Date.now();
+              this.standby = false;
               this.activeLease = lease;
               this.startLeaseRenewal();
             }
@@ -482,6 +502,7 @@ class FirehoseConnection {
           ws.terminate();
           return;
         }
+        this.lastFrameAt = Date.now();
         const frame = Buffer.isBuffer(data) ? data :
           Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
         if (pendingFrames.length >= MAX_PENDING_FRAMES ||
