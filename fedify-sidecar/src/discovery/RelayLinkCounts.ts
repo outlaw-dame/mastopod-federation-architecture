@@ -76,15 +76,19 @@ export class RelayLinkCounts {
       }
     }
     const chosen = [...seen].sort((a, b) => b[1].sum - a[1].sum).slice(0, limit * 2);
-    const pages = new Map<string, RelayLinkCount & { most: number }>();
+    const pages = new Map<string, { page: string; language: string | null; most: number; keys: string[]; windows: Set<number> }>();
     for (const [key, people] of await Promise.all(chosen.map(async ([key, entry]) => [key, await this.counts.people(key, entry.windows)] as const))) {
       const space = key.indexOf(" ");
       const [language, page] = [key.slice(0, space) || null, key.slice(space + 1)];
-      const known = pages.get(page) ?? { page, people: 0, language: null, most: 0 };
-      known.people += people;
+      const known = pages.get(page) ?? { page, language: null, most: 0, keys: [], windows: new Set<number>() };
+      known.keys.push(key);
+      for (const window of seen.get(key)!.windows) known.windows.add(window);
       if (people > known.most) Object.assign(known, { most: people, language });
       pages.set(page, known);
     }
-    return [...pages.values()].sort((a, b) => b.people - a.people).slice(0, limit).map(({ page, people, language }) => ({ page, people, language }));
+    // Someone who shared it in two languages is still one person.
+    const counted = await Promise.all([...pages.values()].map(async ({ page, language, most, keys, windows }): Promise<RelayLinkCount> =>
+      ({ page, people: keys.length > 1 ? await this.counts.people(keys, [...windows]) : most, language })));
+    return counted.sort((a, b) => b.people - a.people).slice(0, limit);
   }
 }

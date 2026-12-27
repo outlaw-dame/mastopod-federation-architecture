@@ -892,7 +892,7 @@ let relayCrawlRequester: RelayCrawlRequester | null = null;
 let startRelayCrawl: (() => void) | null = null;
 let atExternalFirehoseRuntime: AtIngressRuntime | null = null;
 /** Reads one ATProto post from its author's PDS (popular posts); set while the external intake runs. */
-let atPostReader: Pick<AtThreadBackfill, "readPost"> | null = null;
+let atPostReader: Pick<AtThreadBackfill, "readPost" | "passedOn"> | null = null;
 let protocolBridgeRuntime: ProtocolBridgeRuntime | null = null;
 let mediaAssetSyncConsumer: MediaAssetSyncConsumer | null = null;
 let searchIndexerRedis: Redis | null = null;
@@ -2778,6 +2778,7 @@ async function main() {
           tagPostsRedis: remoteFetchCacheRedis as any,
           // A popular post is read from its author's own server, then goes to search and the app like any other.
           bringPost: async ({ protocol, uri }) => protocol === "at" ? atPostReader?.readPost(uri) : inboundWorker?.readPost(uri),
+          hasPost: async ({ protocol, uri }) => (await (protocol === "at" ? atPostReader?.passedOn(uri) : inboundWorker?.passedOn(uri))) ?? false,
           userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
           // Blocks and subject rules as they stand now, applied to every profile answer (a kept one included).
           profileScreen: {

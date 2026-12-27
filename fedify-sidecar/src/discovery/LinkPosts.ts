@@ -28,6 +28,7 @@ const KEEP_SECONDS = 24 * 60 * 60;
 const MAX_KEPT = 60;
 
 export interface LinkPost { protocol: "ap" | "at"; uri: string }
+/** `author` is kept with a post, so that whoever changes their mind leaves the answer. */
 type Found = LinkPost & { author: string };
 
 /** The short name a page is kept under. */
@@ -41,6 +42,8 @@ export const POSTS_BY_PAGE = {
   keysOf: (blocks: Uint8Array): string[] => pagesInBlocks(blocks).map(pageKey),
 };
 
+const withoutAuthor = ({ protocol, uri }: Found): LinkPost => ({ protocol, uri });
+
 export class LinkPosts {
   private readonly running = new Map<string, Promise<LinkPost[]>>();
 
@@ -52,6 +55,8 @@ export class LinkPosts {
     screen?: ProfileScreen;
     /** Has a post read from its author's server and passed on; true when it was. */
     bring: (post: Pick<PopularPost, "protocol" | "uri">) => Promise<unknown>;
+    /** Whether a post was read and passed on recently already, which `bring` then doesn't do again. */
+    has?: (post: Pick<PopularPost, "protocol" | "uri">) => Promise<boolean>;
     budgetMs?: number;
     now?: () => number;
     logger?: { warn(message: string, meta?: Record<string, unknown>): void };
@@ -69,9 +74,11 @@ export class LinkPosts {
   }
 
   private async lookUp(page: string, address: string): Promise<LinkPost[]> {
-    const key = `discovery:link-posts:v1:${pageKey(page)}`;
-    const kept = await this.kept(key);
-    if ((await this.deps.redis.set(`${key}:asked`, "1", "EX", FRESH_SECONDS, "NX")) !== "OK") return kept;
+    const key = `discovery:link-posts:v2:${pageKey(page)}`;
+    const stored = await this.kept(key);
+    if ((await this.deps.redis.set(`${key}:asked`, "1", "EX", FRESH_SECONDS, "NX")) !== "OK") return stored.map(withoutAuthor);
+    const allowed = await Promise.all(stored.map(({ protocol, author }) => this.mayShow(protocol, author)));
+    const kept = stored.filter((_, place) => allowed[place]);
     const deadline = this.now() + (this.deps.budgetMs ?? 6000);
     const have = new Set(kept.map(({ uri }) => uri));
     const [at, ap] = await Promise.all([
@@ -82,14 +89,14 @@ export class LinkPosts {
     ]);
     const taken = await Promise.all([at, ap].map((posts) => this.take(posts.filter(({ uri }) => !have.has(uri)), deadline)));
     const all = [...taken.flat(), ...kept].slice(0, MAX_KEPT);
-    if (all.length) await this.deps.redis.set(key, JSON.stringify(all), "EX", KEEP_SECONDS).catch(() => undefined);
-    return all;
+    if (all.length || stored.length) await this.deps.redis.set(key, JSON.stringify(all), "EX", KEEP_SECONDS).catch(() => undefined);
+    return all.map(withoutAuthor);
   }
 
-  private async kept(key: string): Promise<LinkPost[]> {
+  private async kept(key: string): Promise<Found[]> {
     try {
       const posts: unknown = JSON.parse((await this.deps.redis.get(key)) ?? "[]");
-      return Array.isArray(posts) ? posts as LinkPost[] : [];
+      return Array.isArray(posts) ? posts as Found[] : [];
     } catch {
       return [];
     }
@@ -105,22 +112,27 @@ export class LinkPosts {
     }
   }
 
-  private async take(posts: Found[], deadline: number): Promise<LinkPost[]> {
-    const taken = new Map<number, LinkPost>();
+  private async take(posts: Found[], deadline: number): Promise<Found[]> {
+    const taken = new Map<number, Found>();
     let started = 0;
     let next = 0;
     await Promise.all(Array.from({ length: CONCURRENCY }, async () => {
       while (next < posts.length && started < PER_NETWORK && this.now() < deadline) {
         const place = next++;
-        const { author, ...post } = posts[place]!;
-        if (!(await this.mayShow(post.protocol, author)) || started >= PER_NETWORK) continue;
+        const post = posts[place]!;
+        if (!(await this.mayShow(post.protocol, post.author)) || started >= PER_NETWORK) continue;
         started += 1;
         if (!(await this.room())) return;
-        if (await this.deps.bring(post).catch(() => false)) taken.set(place, post);
+        if (await this.arrives(withoutAuthor(post))) taken.set(place, post);
         else started -= 1;
       }
     }));
     return [...taken].sort(([a], [b]) => a - b).map(([, post]) => post);
+  }
+
+  private async arrives(post: LinkPost): Promise<boolean> {
+    if (await this.deps.bring(post).catch(() => false)) return true;
+    return (await this.deps.has?.(post).catch(() => false)) ?? false;
   }
 
   private async mayShow(protocol: "ap" | "at", author: string): Promise<boolean> {

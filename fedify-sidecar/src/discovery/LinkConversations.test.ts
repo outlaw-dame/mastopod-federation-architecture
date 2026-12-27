@@ -68,6 +68,13 @@ describe("links on ATProto", () => {
     expect(await counts.top(10)).toEqual([{ page: PAGE, people: 6, language: "en" }]);
   });
 
+  it("count someone who shared a page in two languages once", async () => {
+    const counts = new RelayLinkCounts(valkey(), { now: () => NOW });
+    for (const [lang, people] of [["en", 7], ["de", 6]] as const) for (let i = 0; i < people; i += 1) counts.observe(did(i), post(PAGE, { langs: [lang] }));
+    await counts.flush();
+    expect(await counts.top(10)).toEqual([{ page: PAGE, people: 7, language: "en" }]);
+  });
+
   it("that aren't on a site the fediverse's servers listed stay out, others join the list by place", async () => {
     const cache = valkey();
     const card = { url: `${PAGE}?utm_source=m`, title: "Tides", description: "", image: null, people: 40, language: "en" };
@@ -106,9 +113,10 @@ describe("posts about a page", () => {
     });
     const fediverse = new FediverseTrends({ servers: ["trends.example"], getJson, now: () => NOW });
     await fediverse.links();
-    const bring = vi.fn(async () => true);
+    const bring = vi.fn(async (_: { uri: string }) => true);
+    const has = vi.fn(async (_: { uri: string }) => false);
     const ok = async (id: string) => ({ ok: !refused.includes(id) }) as any;
-    return { redis, getJson, bring, links: new LinkPosts({ redis, relayPosts: relay, fediverse, consent: { checkActor: ok, checkDid: ok }, bring, now: () => NOW }) };
+    return { redis, getJson, bring, has, links: new LinkPosts({ redis, relayPosts: relay, fediverse, consent: { checkActor: ok, checkDid: ok }, bring, has, now: () => NOW }) };
   }
 
   it("come from both networks, by the address each server has for it, and only from people who agree", async () => {
@@ -125,6 +133,23 @@ describe("posts about a page", () => {
     expect(second).toEqual(first);
     expect(await links.open(PAGE)).toEqual(first);
     expect(bring).toHaveBeenCalledTimes(6);
+  });
+
+  it("include those the app has already, but not those that couldn't be read", async () => {
+    const { links, bring, has } = await setup();
+    bring.mockResolvedValue(false);
+    has.mockImplementation(async ({ uri }) => uri === "https://a.example/s/2");
+    expect(await links.open(PAGE)).toEqual([{ protocol: "ap", uri: "https://a.example/s/2" }]);
+  });
+
+  it("leave when their author no longer agrees", async () => {
+    const refused: string[] = [];
+    const { links, redis } = await setup(refused);
+    expect(await links.open(PAGE)).toHaveLength(6);
+    refused.push(did(1), "https://a.example/u/1");
+    for (const key of redis.plain.keys()) if (key.endsWith(":asked")) redis.plain.delete(key);
+    expect(await links.open(PAGE)).toHaveLength(4);
+    expect(JSON.stringify([...redis.plain])).not.toContain("https://a.example/s/1");
   });
 
   it("are none for an address that is no page", async () => {

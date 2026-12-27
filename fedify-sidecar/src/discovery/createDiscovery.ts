@@ -121,6 +121,8 @@ export function createDiscovery(options: {
   readAsViewer?: ViewerRead | null;
   /** Has a popular post read from its author's server and passed on to search and the app. */
   bringPost?: (post: Pick<PopularPost, "protocol" | "uri">) => Promise<unknown>;
+  /** Whether a post was read and passed on recently already. */
+  hasPost?: (post: Pick<PopularPost, "protocol" | "uri">) => Promise<boolean>;
   logger?: Logger;
   env?: NodeJS.ProcessEnv;
 }): SuggestionService {
@@ -272,7 +274,7 @@ export function createDiscovery(options: {
     tagPosts,
     authorPosts,
     linkPosts: options.tagPostsRedis && options.bringPost
-      ? new LinkPosts({ redis: options.tagPostsRedis, relayPosts: options.relayLinkPosts, fediverse, consent, ...(options.profileScreen ? { screen: options.profileScreen } : {}), bring: options.bringPost, budgetMs, logger: options.logger })
+      ? new LinkPosts({ redis: options.tagPostsRedis, relayPosts: options.relayLinkPosts, fediverse, consent, ...(options.profileScreen ? { screen: options.profileScreen } : {}), bring: options.bringPost, ...(options.hasPost ? { has: options.hasPost } : {}), budgetMs, logger: options.logger })
       : null,
     trendingLinks: fediverse
       ? new TrendingLinks({ fediverse, relayLinks: options.relayLinks, cache: options.cache, ...(options.profileScreen ? { screen: options.profileScreen } : {}), logger: options.logger })
