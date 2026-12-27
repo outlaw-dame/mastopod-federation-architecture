@@ -1,0 +1,25 @@
+name: Same news final trial
+
+# A one-off run on its own branch: the image's own model check, then the finished grouping on public headlines. Keeps nothing.
+on:
+  push:
+    branches: [claude/same-news-final-trial]
+
+permissions:
+  contents: read
+
+jobs:
+  trial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults: { run: { working-directory: fedify-sidecar } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - run: npm ci --ignore-scripts && npm ci --prefix topic-model
+      - run: node topic-model/prefetch.mjs "$RUNNER_TEMP/models"
+      - run: python3 scripts/same-news-trial/collect.py "$RUNNER_TEMP/news.json"
+        if: always()
+      - run: HF_CACHE_DIR="$RUNNER_TEMP/models" npx tsx scripts/same-news-trial/check.ts "$RUNNER_TEMP/news.json"
+        if: always()
