@@ -91,6 +91,8 @@ export interface AtExternalFirehoseBootstrapOptions {
    * false, which connects to every relay at once.
    */
   singleRelay?: boolean;
+  /** How long the relay in use may send nothing before a backup takes over (default 60 s). */
+  relayIdleMs?: number;
   /**
    * Repo re-syncs run in the background, so one slow PDS can't hold up other
    * accounts. On unless enabled is false, which runs new ones in place
@@ -258,6 +260,7 @@ export function buildAtExternalFirehoseBootstrap(
       store: new RedisAtRelayStore(options.redis),
       // What followed accounts posted while no relay was connected.
       onSwitched: (relay) => gapRecovery?.trigger(relay.url),
+      ...(options.relayIdleMs ? { idleMs: options.relayIdleMs } : {}),
       ...(options.logger ? { logger: options.logger } : {}),
     })
     : undefined;

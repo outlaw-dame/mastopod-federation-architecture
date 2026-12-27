@@ -78,8 +78,11 @@ export interface AtFirehoseConsumer {
   stop(sourceId: string): Promise<void>;
 
   /**
-   * How long this source has sent nothing. 0 while another replica reads it
-   * or reads are paused because we are behind: the source is not at fault.
+   * How long this source has sent nothing we could use. Frames that can't be
+   * read or repeat old ones don't count, so a relay that refuses our cursor
+   * or lost its sequence is noticed. Trouble on our side is not held against
+   * it: 0 while another replica reads it or reads are paused because we are
+   * behind, and a broker or Redis failure starts the count again.
    */
   idleMs?(sourceId: string): number;
 }
@@ -202,7 +205,7 @@ class FirehoseConnection {
   private renewingLease = false;
   private leaseReleasePromise: Promise<void> | null = null;
   private readonly sourceHost: string;
-  private lastFrameAt = Date.now();
+  private lastProgressAt = Date.now();
   /** Another replica owns this source. */
   private standby = false;
 
@@ -227,7 +230,7 @@ class FirehoseConnection {
   }
 
   idleMs(): number {
-    return this.standby || this.ws?.isPaused ? 0 : Date.now() - this.lastFrameAt;
+    return this.standby || this.ws?.isPaused ? 0 : Date.now() - this.lastProgressAt;
   }
 
   async waitForInitialConnection(): Promise<void> {
@@ -274,7 +277,7 @@ class FirehoseConnection {
               this.standby = true;
               this.signalFirstConnection();
             } else {
-              if (this.standby) this.lastFrameAt = Date.now();
+              if (this.standby) this.lastProgressAt = Date.now();
               this.standby = false;
               this.activeLease = lease;
               this.startLeaseRenewal();
@@ -502,7 +505,6 @@ class FirehoseConnection {
           ws.terminate();
           return;
         }
-        this.lastFrameAt = Date.now();
         const frame = Buffer.isBuffer(data) ? data :
           Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
         if (pendingFrames.length >= MAX_PENDING_FRAMES ||
@@ -595,6 +597,7 @@ class FirehoseConnection {
         this.lastAckedSeq = header.seq;
         this.skippedSeq = header.seq;
         this.reconnectAttempts = 0;
+        this.lastProgressAt = Date.now();
         return;
       }
     }
@@ -610,11 +613,17 @@ class FirehoseConnection {
     // Strictly serial: a later sequence must never overtake an unacknowledged
     // frame during broker congestion or a partial network failure.
     const lease = this.sourceFence ? this.requireLease() : null;
-    await this.eventPublisher.publish(this.rawTopic, envelope as any);
+    try {
+      await this.eventPublisher.publish(this.rawTopic, envelope as any);
+    } catch (error) {
+      this.lastProgressAt = Date.now();
+      throw error;
+    }
     metrics.atFirehoseFramesBySource.inc({ source_host: this.sourceHost, source_type: this.source.sourceType });
     if (!this.isRunning || this.ws !== socket ||
         socket.readyState !== WebSocket.OPEN) return;
     if (header.seq > 0) {
+      this.lastProgressAt = Date.now();
       if (this.sourceFence) {
         await this.sourceFence.markAcknowledged(
           this.source.id, lease!, header.seq);

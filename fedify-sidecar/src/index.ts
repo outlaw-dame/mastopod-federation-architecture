@@ -5566,6 +5566,7 @@ async function main() {
                   prefilter: !/^(false|off|0|no)$/i.test(process.env["AT_INGRESS_PREFILTER"] ?? ""),
                   // AT_RELAY_SINGLE=false listens to every configured relay at once instead of one with backups.
                   singleRelay: !/^(false|off|0|no)$/i.test(process.env["AT_RELAY_SINGLE"] ?? ""),
+                  relayIdleMs: envPositiveInt("AT_RELAY_IDLE_SECONDS", 60) * 1000,
                   conversationRecheck,
                   commitObserver: {
                     observeVerifiedCommit: (commit) =>

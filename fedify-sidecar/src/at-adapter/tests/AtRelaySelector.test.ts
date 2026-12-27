@@ -212,7 +212,7 @@ describe("RedisAtRelayStore", () => {
 });
 
 describe("DefaultAtFirehoseConsumer.idleMs", () => {
-  it("counts from the last frame, and not while another replica reads the source", async () => {
+  it("counts from the last usable frame, and not while another replica reads the source or the broker fails", async () => {
     const server = new WebSocketServer({ port: 0, host: "127.0.0.1" });
     await new Promise<void>((resolve) => server.once("listening", () => resolve()));
     const source: AtFirehoseSource = { id: "r", url: `ws://127.0.0.1:${(server.address() as { port: number }).port}`, sourceType: "relay" };
@@ -222,9 +222,16 @@ describe("DefaultAtFirehoseConsumer.idleMs", () => {
       release: vi.fn(async () => undefined), getResumeCursor: vi.fn(async () => null),
       markAcknowledged: vi.fn(async () => undefined), commit: vi.fn(async () => undefined),
     };
-    const decoder = { decodeHeader: () => ({ seq: 1, eventType: "#commit", did: "did:plc:x" }), decodeFull: () => null };
+    const decoder = {
+      decodeHeader: (frame: Uint8Array) => {
+        if (frame[0] === 0) throw new Error("error frame");
+        return { seq: frame[0]!, eventType: "#commit", did: "did:plc:x" };
+      },
+      decodeFull: () => null,
+    };
+    const publish = vi.fn(async () => undefined);
     const consumer = new DefaultAtFirehoseConsumer(
-      decoder as never, new InMemoryAtFirehoseCursorManager(), { publish: vi.fn(async () => undefined) } as never, undefined, fence,
+      decoder as never, new InMemoryAtFirehoseCursorManager(), { publish } as never, undefined, fence,
     );
     stops.push(async () => {
       await consumer.stop("r");
@@ -242,7 +249,23 @@ describe("DefaultAtFirehoseConsumer.idleMs", () => {
     await new Promise((resolve) => setTimeout(resolve, 150));
     const quiet = consumer.idleMs("r");
     expect(quiet).toBeGreaterThanOrEqual(100);
-    socket.send(Buffer.from([1]));
+    socket.send(Buffer.from([5]));
     await vi.waitFor(() => expect(consumer.idleMs("r")).toBeLessThan(quiet), { interval: 5 });
+
+    // A repeated old frame, then an error frame that ends the connection.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    socket.send(Buffer.from([4]));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(consumer.idleMs("r")).toBeGreaterThanOrEqual(100);
+    const again = new Promise<import("ws").WebSocket>((resolve) => server.once("connection", (next) => resolve(next)));
+    socket.send(Buffer.from([0]));
+    const second = await again;
+    const before = consumer.idleMs("r");
+    expect(before).toBeGreaterThanOrEqual(120);
+
+    // Our broker failing is not the relay's fault.
+    publish.mockRejectedValueOnce(new Error("broker down"));
+    second.send(Buffer.from([6]));
+    await vi.waitFor(() => expect(consumer.idleMs("r")).toBeLessThan(before), { interval: 5 });
   });
 });
