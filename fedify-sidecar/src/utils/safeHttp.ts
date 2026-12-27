@@ -145,6 +145,8 @@ export interface SafeGetOptions {
 export interface SafeGetResult {
   statusCode: number;
   contentType: string;
+  /** The Link header, which says where a list goes on; empty when there is none. */
+  link: string;
   /** The URL that answered, after redirects. */
   url: URL;
   body: Buffer;
@@ -217,6 +219,7 @@ export async function safeGet(rawUrl: string, options: SafeGetOptions): Promise<
     return {
       statusCode,
       contentType: typeof headers["content-type"] === "string" ? headers["content-type"] : "",
+      link: [headers["link"] ?? []].flat().join(", "),
       url,
       body: Buffer.concat(chunks),
       truncated,

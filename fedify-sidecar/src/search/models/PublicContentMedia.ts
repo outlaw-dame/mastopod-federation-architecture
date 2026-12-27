@@ -44,8 +44,8 @@ export function mediaItemsFromActivityPub(attachment: unknown): PublicContentMed
     items.push(compact({
       url: picked.url,
       mimeType: shortText(record['mediaType'], 128) ?? picked.mimeType,
-      width: dimension(record['width']),
-      height: dimension(record['height']),
+      width: dimension(record['width'] ?? record['as:width']),
+      height: dimension(record['height'] ?? record['as:height']),
       alt: shortText(record['name'], MAX_ALT_LENGTH),
     }));
   }

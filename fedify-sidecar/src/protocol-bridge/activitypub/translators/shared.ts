@@ -20,6 +20,7 @@ import type { CanonicalProvenance } from "../../canonical/CanonicalEnvelope.js";
 import { buildCanonicalIntentId } from "../../idempotency/CanonicalIntentIdBuilder.js";
 import type { TranslationContext } from "../../ports/ProtocolBridgePorts.js";
 import { htmlToCanonicalBlocks } from "../../text/HtmlToCanonicalBlocks.js";
+import { languageOfApObject } from "../../text/PostLanguage.js";
 import { normalizeHashtag } from "../../../utils/hashtags.js";
 import { fetchOpenGraph } from "../../../utils/opengraph.js";
 import { cleanText } from "../../../utils/textSanitize.js";
@@ -374,7 +375,7 @@ async function buildCanonicalPostIntent(
       summary: objectSummary ?? null,
       plaintext,
       html: objectContent || null,
-      language: asString(activity.object["contentMapLang"]) ?? null,
+      language: languageOfApObject(activity.object),
       blocks,
       facets: mergedFacets,
       customEmojis,
@@ -470,7 +471,7 @@ async function buildCanonicalPostEditIntent(
       summary: objectSummary ?? null,
       plaintext,
       html: objectContent || null,
-      language: asString(activity.object["contentMapLang"]) ?? null,
+      language: languageOfApObject(activity.object),
       blocks,
       facets: mergedFacets,
       customEmojis,
@@ -1106,8 +1107,9 @@ function toAttachment(rawAttachment: unknown, fallbackId: string): CanonicalAtta
       ?? cleanText(attachment["summary"], MAX_ALT_TEXT, { multiline: true })
       ?? null,
     byteSize: asAttachmentByteSize(attachment),
-    width: asDimension(attachment["width"]),
-    height: asDimension(attachment["height"]),
+    // A Pod writes a whole number as "as:width": the context asks for another number type under the short name.
+    width: asDimension(attachment["width"] ?? attachment["as:width"]),
+    height: asDimension(attachment["height"] ?? attachment["as:height"]),
     duration: asDuration(attachment["duration"]),
     digestMultibase: asString(attachment["digestMultibase"]) ?? sha256HexToDigestMultibase(asString(attachment["sha256"])),
     focalPoint: asFocalPoint(attachment["focalPoint"]),
