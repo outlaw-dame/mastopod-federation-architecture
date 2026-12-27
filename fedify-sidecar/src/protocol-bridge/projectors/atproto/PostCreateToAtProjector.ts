@@ -159,7 +159,7 @@ export class PostCreateToAtProjector implements CanonicalProjector<AtProjectionC
       if (mediaSelection.droppedCount > 0) {
         warnings.push({
           code: "AT_IMAGE_ATTACHMENT_TRUNCATED",
-          message: "AT posts support up to four images; additional images were omitted.",
+          message: "AT posts support up to ten images; additional images were omitted.",
           lossiness: "minor",
         });
       }

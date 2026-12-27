@@ -12,6 +12,7 @@ import type {
   AtprotoWritePort,
 } from "../ports/ProtocolBridgePorts.js";
 import { ProtocolBridgeAdapterError } from "./ProtocolBridgeAdapterError.js";
+import { AT_IMAGE_ALT_MAX, AT_MAX_IMAGES_EMBED, AT_MAX_PICTURES, normalizeAltText, picturesEmbed, picturesOfEmbed } from "../projectors/atproto/post-shared.js";
 import { isAtMediaDoesNotFitError } from "../../at-adapter/blob/AtBlobUploadService.js";
 import type { AtRecordReader } from "../../at-adapter/repo/AtRecordReader.js";
 import { ACTIVITYPODS_CUSTOM_EMOJIS_FIELD } from "../../at-adapter/lexicon/ActivityPodsEmojiLexicon.js";
@@ -34,6 +35,7 @@ export interface LinkPreviewThumbResolver {
 }
 
 export interface AttachmentMediaResolver {
+  /** The attachment's blob ref, or `{ blob, width, height }` where the size of what was stored is known. */
   resolveAttachmentBlob(
     did: string,
     attachment: AtAttachmentMediaHint,
@@ -377,6 +379,7 @@ export class AtprotoWriteGatewayPort implements AtprotoWritePort {
     const existingType = typeof existingEmbed?.["$type"] === "string" ? existingEmbed["$type"] : null;
     if (
       existingType === "app.bsky.embed.images"
+      || existingType === "app.bsky.embed.gallery"
       || existingType === "app.bsky.embed.video"
       || existingType === "app.bsky.embed.recordWithMedia"
     ) {
@@ -390,7 +393,7 @@ export class AtprotoWriteGatewayPort implements AtprotoWritePort {
 
     const selectedHints = preferredKind === "video"
       ? hints.filter((attachment) => attachment.mediaType.toLowerCase().startsWith("video/")).slice(0, 1)
-      : hints.filter((attachment) => attachment.mediaType.toLowerCase().startsWith("image/")).slice(0, 4);
+      : hints.filter((attachment) => attachment.mediaType.toLowerCase().startsWith("image/")).slice(0, AT_MAX_PICTURES);
 
     if (selectedHints.length === 0) {
       return;
@@ -398,27 +401,25 @@ export class AtprotoWriteGatewayPort implements AtprotoWritePort {
 
     if (preferredKind === "video") {
       const attachment = selectedHints[0]!;
-      const blob = await this.resolveAttachmentBlobUnlessTooLarge(command, attachment);
-      if (!blob) {
+      const resolved = await this.resolveAttachmentBlobUnlessTooLarge(command, attachment);
+      if (!resolved) {
         return;
       }
-      const mediaEmbed = buildVideoEmbed(blob, attachment);
+      const mediaEmbed = buildVideoEmbed(resolved.blob, attachment);
       record["embed"] = mergeEmbedWithResolvedMedia(existingEmbed, mediaEmbed);
       return;
     }
 
     const images = [];
     for (const attachment of selectedHints) {
-      const blob = await this.resolveAttachmentBlobUnlessTooLarge(command, attachment);
-      if (blob) {
-        images.push(buildImageEntry(blob, attachment));
+      const resolved = await this.resolveAttachmentBlobUnlessTooLarge(command, attachment);
+      if (resolved) {
+        const { blob, width, height } = resolved;
+        images.push(buildImageEntry(blob, width && height ? { ...attachment, width, height } : attachment));
       }
     }
-    if (images.length > 0) {
-      const mediaEmbed = {
-        $type: "app.bsky.embed.images",
-        images,
-      };
+    const mediaEmbed = picturesEmbed(images);
+    if (mediaEmbed) {
       record["embed"] = mergeEmbedWithResolvedMedia(existingEmbed, mediaEmbed);
     }
   }
@@ -484,7 +485,7 @@ export class AtprotoWriteGatewayPort implements AtprotoWritePort {
   private async resolveAttachmentBlobUnlessTooLarge(
     command: AtProjectionCommand,
     attachment: AtAttachmentMediaHint,
-  ): Promise<Record<string, unknown> | null> {
+  ): Promise<ResolvedBlob | null> {
     try {
       return await this.resolveAttachmentBlob(command, attachment);
     } catch (error) {
@@ -512,10 +513,10 @@ export class AtprotoWriteGatewayPort implements AtprotoWritePort {
   private async resolveAttachmentBlob(
     command: AtProjectionCommand,
     attachment: AtAttachmentMediaHint,
-  ): Promise<Record<string, unknown>> {
+  ): Promise<ResolvedBlob> {
     const inlineBlob = toInlineBlobRef(attachment);
     if (inlineBlob) {
-      return inlineBlob;
+      return { blob: inlineBlob };
     }
 
     if (!attachment.url) {
@@ -543,15 +544,24 @@ export class AtprotoWriteGatewayPort implements AtprotoWritePort {
       },
     );
 
-    if (!resolved || !isBlobRefLike(resolved)) {
+    const sized = toPlainObject(resolved);
+    const blob = isBlobRefLike(sized?.["blob"]) ? sized["blob"] : resolved;
+    if (!blob || !isBlobRefLike(blob)) {
       throw new ProtocolBridgeAdapterError(
         "AT_BRIDGE_ATTACHMENT_BLOB_UNRESOLVED",
         `Attachment ${attachment.attachmentId} for ${command.collection} could not be uploaded to a native AT blob.`,
       );
     }
 
-    return resolved;
+    const pixels = (value: unknown) => typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
+    return { blob, width: pixels(sized?.["width"]), height: pixels(sized?.["height"]) };
   }
+}
+
+interface ResolvedBlob {
+  blob: Record<string, unknown>;
+  width?: number | undefined;
+  height?: number | undefined;
 }
 
 function mergeEmbedWithResolvedMedia(
@@ -632,10 +642,11 @@ function describeNextMedia(
   const embedMedia = nextEmbed?.["$type"] === "app.bsky.embed.recordWithMedia"
     ? toPlainObject(nextEmbed["media"])
     : nextEmbed;
-  if (embedMedia?.["$type"] === "app.bsky.embed.images" && Array.isArray(embedMedia["images"])) {
+  const nextPictures = picturesOfEmbed(embedMedia);
+  if (nextPictures) {
     return {
       kind: "images",
-      alts: embedMedia["images"].map((image) => normalizeAltText(asOptionalString(toPlainObject(image)?.["alt"]))),
+      alts: nextPictures.entries.map((image) => normalizeAltText(asOptionalString(image["alt"]), AT_IMAGE_ALT_MAX)),
     };
   }
   if (embedMedia?.["$type"] === "app.bsky.embed.video") {
@@ -651,8 +662,8 @@ function describeNextMedia(
       kind: "images",
       alts: hints
         .filter((attachment) => attachment.mediaType.toLowerCase().startsWith("image/"))
-        .slice(0, 4)
-        .map((attachment) => normalizeAltText(attachment.alt)),
+        .slice(0, AT_MAX_PICTURES)
+        .map((attachment) => normalizeAltText(attachment.alt, AT_IMAGE_ALT_MAX)),
     };
   }
   return null;
@@ -666,14 +677,17 @@ function keepStoredMedia(
   if (!stored || !next) {
     return null;
   }
-  if (stored["$type"] === "app.bsky.embed.images" && next.kind === "images" && Array.isArray(stored["images"])) {
-    const images = stored["images"];
-    if (images.length !== next.alts.length) {
+  const pictures = picturesOfEmbed(stored);
+  if (pictures && next.kind === "images") {
+    const { key, entries } = pictures;
+    // Of more pictures than `images` holds, the first ones are there (see picturesEmbed).
+    const firstOnly = key === "images" && entries.length === AT_MAX_IMAGES_EMBED && next.alts.length > entries.length;
+    if (entries.length !== next.alts.length && !firstOnly) {
       return null;
     }
     return {
       ...stored,
-      images: images.map((image, index) => ({ ...(toPlainObject(image) ?? {}), alt: next.alts[index] ?? "" })),
+      [key]: entries.map((image, index) => ({ ...image, alt: next.alts[index] ?? "" })),
     };
   }
   if (stored["$type"] === "app.bsky.embed.video" && next.kind === "video") {
@@ -832,7 +846,7 @@ function buildImageEntry(
   attachment: AtAttachmentMediaHint,
 ): Record<string, unknown> {
   const image: Record<string, unknown> = {
-    alt: normalizeAltText(attachment.alt),
+    alt: normalizeAltText(attachment.alt, AT_IMAGE_ALT_MAX),
     image: blob,
   };
 
@@ -882,11 +896,6 @@ function buildVideoEmbed(
   }
 
   return embed;
-}
-
-function normalizeAltText(value: string | null | undefined): string {
-  const normalized = (value ?? "").trim();
-  return normalized.length > 1000 ? `${normalized.slice(0, 999)}…` : normalized;
 }
 
 function isBlobRefLike(value: unknown): value is Record<string, unknown> {

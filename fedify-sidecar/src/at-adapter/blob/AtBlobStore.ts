@@ -32,6 +32,9 @@ export interface StoredBlobMetadata {
   mimeType: string;
   size: number;
   createdAt: string;
+  /** The picture's size, when the pipeline that made it said so (never stored). */
+  width?: number;
+  height?: number;
 }
 
 export interface PutBlobOptions {
@@ -346,11 +349,12 @@ export class MediaPipelineAtBlobStore implements AtBlobStore {
           timeoutMs
         );
     await throwIfRejected(response, profile);
-    const stored = (await response.json()) as { sha256?: string; size?: number; mimeType?: string };
+    const stored = (await response.json()) as { sha256?: string; size?: number; mimeType?: string; width?: number; height?: number };
     if (!stored.sha256 || !/^[0-9a-f]{64}$/.test(stored.sha256) || typeof stored.size !== 'number' || !stored.mimeType) {
       throw new Error('Media pipeline returned an invalid rendition');
     }
-    return this.remember(did, rawBlobCidFromSha256Hex(stored.sha256), stored.mimeType, stored.size);
+    const meta = await this.remember(did, rawBlobCidFromSha256Hex(stored.sha256), stored.mimeType, stored.size);
+    return isPixels(stored.width) && isPixels(stored.height) ? { ...meta, width: stored.width, height: stored.height } : meta;
   }
 
   async publicUrl(cid: string, mimeType: string): Promise<string | null> {
@@ -564,3 +568,5 @@ export function createAtBlobStoreFromEnv(
     warning: 'AT blob bytes are stored in Redis; set MEDIA_PIPELINE_BLOB_BASE_URL and MEDIA_PIPELINE_BLOB_TOKEN to store them once in the media bucket'
   };
 }
+
+const isPixels = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value > 0;

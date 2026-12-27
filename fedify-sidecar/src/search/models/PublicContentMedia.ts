@@ -18,7 +18,7 @@ export interface PublicContentMediaItem {
   alt?: string;
 }
 
-export const MAX_INDEXED_MEDIA_ITEMS = 8;
+export const MAX_INDEXED_MEDIA_ITEMS = 10;
 const MAX_ALT_LENGTH = 1500;
 const CID_PATTERN = /^b[a-z2-7]{20,200}$/;
 const DID_PATTERN = /^did:[a-z]+:[A-Za-z0-9._:%-]{1,2048}$/;
@@ -112,8 +112,9 @@ export function mediaItemsFromAtprotoPost(did: string, record: Record<string, un
     if (!embed || typeof embed !== 'object') return;
     const value = embed as Record<string, unknown>;
     const type = value['$type'];
-    if (type === 'app.bsky.embed.images' && Array.isArray(value['images'])) {
-      for (const image of value['images']) {
+    const pictures = type === 'app.bsky.embed.images' ? value['images'] : type === 'app.bsky.embed.gallery' ? value['items'] : null;
+    if (Array.isArray(pictures)) {
+      for (const image of pictures) {
         if (!image || typeof image !== 'object') continue;
         const entry = image as Record<string, unknown>;
         pushBlob(entry['image'], entry['alt'], entry['aspectRatio']);

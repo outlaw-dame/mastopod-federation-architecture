@@ -4,6 +4,7 @@
  * Values from the app.bsky lexicons (bluesky-social/bsky, the same in
  * @atproto/api 0.33.0, read 2026-12-03):
  *   app.bsky.embed.images   image     image/*                  2,000,000 bytes, up to 4
+ *   app.bsky.embed.gallery  image     image/*                  2,000,000 bytes, up to 20 (apps: 10)
  *   app.bsky.embed.video    video     video/mp4              300,000,000 bytes
  *   app.bsky.embed.video    captions  text/vtt                    20,000 bytes, up to 20
  *   app.bsky.embed.external thumb     image/*                  1,000,000 bytes
@@ -95,7 +96,7 @@ function constraintFor(collection: string, path: string): BlobConstraint | null 
   if (collection !== 'app.bsky.feed.post') return null;
   // recordWithMedia nests the media embed under embed.media.
   const embedPath = path.replace(/^embed\.media\./, 'embed.');
-  if (/^embed\.images\[\d+\]\.image$/.test(embedPath)) return AT_BLOB_LIMITS.postImage;
+  if (/^embed\.(?:images|items)\[\d+\]\.image$/.test(embedPath)) return AT_BLOB_LIMITS.postImage;
   if (embedPath === 'embed.video') return AT_BLOB_LIMITS.postVideo;
   if (/^embed\.captions\[\d+\]\.file$/.test(embedPath)) return AT_BLOB_LIMITS.videoCaption;
   if (embedPath === 'embed.external.thumb') return AT_BLOB_LIMITS.externalThumb;
