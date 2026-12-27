@@ -158,6 +158,8 @@ export class AccountConsentChecker {
     ap: ApReader;
     appView: AppViewGet;
     cache: DiscoveryCache;
+    /** Whether an actor is an account of a Pod here. */
+    isOurs?: (actorUri: string) => boolean;
     logger?: { warn(message: string, meta?: Record<string, unknown>): void };
   }) {}
 
@@ -165,7 +167,7 @@ export class AccountConsentChecker {
    * Checks an ActivityPub actor by its URI. `ours`: an account of a Pod here. Those are indexable unless their
    * owner turned Discoverable off (activity-pods, search-consent), which the profile itself doesn't state.
    */
-  async checkActor(actorUri: string, { ours = false }: { ours?: boolean } = {}): Promise<ConsentAnswer> {
+  async checkActor(actorUri: string, { ours = this.deps.isOurs?.(actorUri) ?? false }: { ours?: boolean } = {}): Promise<ConsentAnswer> {
     return this.cached(`${ours ? "ap-ours" : "ap"}:${actorUri}`, () => this.readActor(actorUri, ours));
   }
 

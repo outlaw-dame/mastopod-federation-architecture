@@ -29,6 +29,11 @@ function countOf(collection: Record<string, unknown>, postUri: string): OriginCo
 
 /** The post's counts, or null when it, or one of them, could not be read. A post without a collection has none of that kind. */
 export async function readOriginCounts(ap: ApReader, postUri: string): Promise<OriginCounts | null> {
+  return (await readOriginPost(ap, postUri))?.counts ?? null;
+}
+
+/** The same, with the post. */
+export async function readOriginPost(ap: ApReader, postUri: string): Promise<{ post: Record<string, unknown>; counts: OriginCounts } | null> {
   const fetched = await ap.fetch({ url: postUri });
   const post = fetched.ok ? record(fetched.body) : null;
   if (!post || post["id"] !== postUri) return null;
@@ -43,5 +48,5 @@ export async function readOriginCounts(ap: ApReader, postUri: string): Promise<O
     return countOf(record(answer.body) ?? {}, postUri) ?? NONE;
   };
   const [likes, shares, replies] = await Promise.all([read("likes"), read("shares"), read("replies")]);
-  return likes && shares && replies ? { likes, shares, replies } : null;
+  return likes && shares && replies ? { post, counts: { likes, shares, replies } } : null;
 }

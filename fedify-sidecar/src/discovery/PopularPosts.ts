@@ -450,7 +450,7 @@ export class PopularPosts {
         const index = next++;
         if (this.now() >= deadline) { complete = false; return; }
         const { protocol, author, ours } = posts[index]!;
-        const answer = await (protocol === "at" ? this.deps.consent.checkDid(author) : this.deps.consent.checkActor(author, { ours: ours === true })).catch(() => null);
+        const answer = await (protocol === "at" ? this.deps.consent.checkDid(author) : this.deps.consent.checkActor(author, ours ? { ours } : {})).catch(() => null);
         if (!answer?.ok) continue;
         passed[index] = true;
         accepted += 1;

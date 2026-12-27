@@ -38,12 +38,17 @@ redis.call('EXPIRE', KEYS[1], ARGV[3])
 return 1
 `;
 
-/** The post a like, emoji reaction or boost is about; null for anything else, and for one's own post. Exported for tests. */
-export function reactedPost(activity: unknown, actorUri: string): string | null {
+/** What a like, emoji reaction or boost is about; null for anything else. */
+export function reactionTarget(activity: unknown): string | null {
   const reaction = record(activity);
   if (!asArray(reaction?.["type"]).some((type) => typeof type === "string" && REACTIONS.has(type))) return null;
   const object = asArray(reaction!["object"])[0];
-  const uri = httpsUrl(typeof object === "string" ? object : record(object)?.["id"]);
+  return httpsUrl(typeof object === "string" ? object : record(object)?.["id"]);
+}
+
+/** The post a reaction counts for as popular; null for anything else, and for one's own post. Exported for tests. */
+export function reactedPost(activity: unknown, actorUri: string): string | null {
+  const uri = reactionTarget(activity);
   // Bridgy's copy of an ATProto post is counted on ATProto. A Pod's posts are under its owner's address.
   if (!uri || originalOfBridgedPost(uri) || uri.startsWith(`${actorUri}/`)) return null;
   return uri;

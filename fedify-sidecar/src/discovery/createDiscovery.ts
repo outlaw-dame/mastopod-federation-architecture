@@ -18,7 +18,7 @@
  *   DISCOVERY_PAPER_FEED_SERVICES  DIDs of feed services run with this architecture, comma separated (default none)
  *   DISCOVERY_TRENDING_MIN_PEOPLE  different people a hashtag needs in a day to trend or be popular (default 5)
  *   DISCOVERY_TRENDING_BLOCKED_TAGS  hashtags never shown as trends, comma separated
- *   DISCOVERY_REACTED_POSTS   false stops counting likes and boosts that pass through here for popular posts; see ReactedPosts
+ *   DISCOVERY_REACTED_POSTS   false stops counting likes, boosts and links that pass through here; see ReactedPosts, OwnPosts and OwnLinks
  *   DISCOVERY_TOPIC_PICTURES  true also reads the picture of a post with few words; measure only logs what that costs (default off)
  *   DISCOVERY_TOPIC_MODEL     true sorts posts and hashtags without a telling hashtag with a language model (default off; see TopicModel),
  *                             and finds the pages that tell the same story (SameStory)
@@ -41,6 +41,7 @@ import { FollowLists } from "./FollowLists.js";
 import { PodcastEpisodes } from "./PodcastEpisodes.js";
 import { podcastSources, type PublicJson } from "./PodcastSources.js";
 import { type PopularPost, PopularPosts } from "./PopularPosts.js";
+import type { OwnLinks } from "./OwnLinks.js";
 import type { ReactedPosts } from "./ReactedPosts.js";
 import type { RelayFeedCounts } from "./RelayFeedCounts.js";
 import type { RelayPostCounts } from "./RelayPostCounts.js";
@@ -133,6 +134,10 @@ export function createDiscovery(options: {
   relayPosts?: Pick<RelayPostCounts, "top"> | null;
   /** Posts people reacted to through this server, and what reads their counts from their own, for popular posts. */
   reactedPosts?: { posts: Pick<ReactedPosts, "top">; ap: ApReader } | null;
+  /** Pages people on our own Pods share, for trending links and who is talking about a page. */
+  ownLinks?: Pick<OwnLinks, "top" | "posts"> | null;
+  /** Whether an actor is an account of a Pod here. */
+  isOurs?: (actorUri: string) => boolean;
   /** The feeds people on the ATProto relays like now, for trending feeds. */
   relayFeeds?: Pick<RelayFeedCounts, "rising"> | null;
   /** Reads the AppView as an account hosted here, for a feed its reader asked to be known to. */
@@ -149,7 +154,7 @@ export function createDiscovery(options: {
     env["DISCOVERY_APPVIEW_URL"] || env["AT_THREAD_BACKFILL_APPVIEW_URL"] || "https://public.api.bsky.app",
     options.userAgent,
   );
-  const consent = new AccountConsentChecker({ ap: options.ap, appView, cache: options.cache, logger: options.logger });
+  const consent = new AccountConsentChecker({ ap: options.ap, appView, cache: options.cache, ...(options.isOurs ? { isOurs: options.isOurs } : {}), logger: options.logger });
   const profiles = new AccountProfiles({
     ap: options.ap,
     appView,
@@ -187,6 +192,7 @@ export function createDiscovery(options: {
     ? new TagPosts({
       redis: options.tagPostsRedis,
       relayPosts: options.relayTagPosts,
+      content: options.content,
       fediverse,
       consent,
       ...(options.profileScreen ? { screen: options.profileScreen } : {}),
@@ -289,10 +295,10 @@ export function createDiscovery(options: {
     tagPosts,
     authorPosts,
     linkPosts: options.tagPostsRedis && options.bringPost
-      ? new LinkPosts({ redis: options.tagPostsRedis, relayPosts: options.relayLinkPosts, fediverse, consent, ...(options.profileScreen ? { screen: options.profileScreen } : {}), bring: options.bringPost, ...(options.hasPost ? { has: options.hasPost } : {}), budgetMs, logger: options.logger })
+      ? new LinkPosts({ redis: options.tagPostsRedis, relayPosts: options.relayLinkPosts, fediverse, ownLinks: options.ownLinks, consent, ...(options.profileScreen ? { screen: options.profileScreen } : {}), bring: options.bringPost, ...(options.hasPost ? { has: options.hasPost } : {}), budgetMs, logger: options.logger })
       : null,
     trendingLinks: fediverse
-      ? new TrendingLinks({ fediverse, relayLinks: options.relayLinks, cache: options.cache, ...(options.profileScreen ? { screen: options.profileScreen } : {}), logger: options.logger })
+      ? new TrendingLinks({ fediverse, relayLinks: options.relayLinks, ownLinks: options.ownLinks, cache: options.cache, ...(options.profileScreen ? { screen: options.profileScreen } : {}), logger: options.logger })
       : null,
     sameStory: topics ? new SameStory({ cache: options.cache, process: sharedModelProcess(env), logger: options.logger }) : null,
     feeds,

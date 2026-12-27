@@ -384,7 +384,7 @@ describe("popular posts", () => {
       });
       expect((await popular.list(10)).map((p) => p.uri)).toEqual(["https://a.example/ada/1", liked.uri, "https://a.example/ben/1"]);
       expect(check).toHaveBeenCalledWith(`${POD}/ana`, { ours: true });
-      expect(check).toHaveBeenCalledWith("https://a.example/ada", { ours: false });
+      expect(check).toHaveBeenCalledWith("https://a.example/ada", {});
       expect(info).toHaveBeenCalledWith("discovery: popular posts built", { ap: 3, at: 0, ours: 1, reactedTo: 2, countsRead: 2 });
     });
 
@@ -416,7 +416,7 @@ describe("popular posts", () => {
       const post = pod("ana", { likes: people(9) });
       const { popular, check } = setup({ own: post.own, hits: [post.hit({ sourceKind: "remote" })] });
       expect((await popular.list(10)).map((p) => p.uri)).toEqual([post.uri]);
-      expect(check).toHaveBeenCalledWith(`${POD}/ana`, { ours: false });
+      expect(check).toHaveBeenCalledWith(`${POD}/ana`, {});
     });
 
     it("is held back when the AppView can't say whether it has a label, and kept when the AppView doesn't have it", async () => {
