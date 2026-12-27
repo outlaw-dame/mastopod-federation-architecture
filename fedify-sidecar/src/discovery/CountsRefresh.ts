@@ -1,0 +1,134 @@
+/**
+ * Reads again how many likes, boosts and replies posts have, each from its own server, for an app (Memory) that shows
+ * them. An older post's counts otherwise change there only when a new reaction passes through here, or when its thread
+ * is opened.
+ *
+ * Only the post is read (and, where it only links to its collections, those), never its thread, and only the counts go
+ * to the app, for a post it has. The app decides when a reading is old. Here, a post is read once a minute at most by all
+ * replicas together, MAX_READING at once, and what doesn't fit in the queue is left for the next time it is shown.
+ */
+import { createHash } from "node:crypto";
+import type { OriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
+import { type ApReader, httpsUrl, record, sameOrigin } from "./AccountConsent.js";
+import { countOf, readOriginPost } from "./OriginCounts.js";
+
+export const MAX_COUNTS_ASKED = 50;
+const MAX_READING = 6;
+const MAX_WAITING = 500;
+const CLAIM_SECONDS = 60;
+
+export interface CountsRefreshRedis {
+  set(key: string, value: string, ex: "EX", seconds: number, nx: "NX"): Promise<unknown>;
+}
+
+/** The counts of an own post, of which `outside…` are by accounts of other servers. */
+export interface PodCounts extends OriginEngagementCounts {
+  outsideLikeCount?: number;
+  outsideRepostCount?: number;
+  outsideReplyCount?: number;
+}
+
+export interface CountedPost { post: Record<string, unknown>; counts: PodCounts }
+
+/** One of our posts, as its Pod has it now. */
+export async function readPodCounts(ap: ApReader, uri: string): Promise<CountedPost | null> {
+  const found = await readOriginPost(ap, uri, { fresh: true });
+  if (!found) return null;
+  const { likes, shares, replies } = found.counts;
+  return {
+    post: found.post,
+    counts: {
+      likeCount: likes.total, repostCount: shares.total, replyCount: replies.total,
+      outsideLikeCount: likes.outside, outsideRepostCount: shares.outside, outsideReplyCount: replies.outside,
+    },
+  };
+}
+
+/** Any other post: only what its server says, since one that gives no number may still have likes. Null when it says nothing. */
+export async function readStatedCounts(ap: ApReader, uri: string): Promise<CountedPost | null> {
+  const fetched = await ap.fetch({ url: uri, bypassCache: true });
+  const post = fetched.ok ? record(fetched.body) : null;
+  if (!post || post["id"] !== uri) return null;
+  const read = async (name: "likes" | "shares" | "replies"): Promise<number | undefined> => {
+    const collection = record(post[name]);
+    if (collection) return stated(collection);
+    const url = httpsUrl(post[name]);
+    if (!url || !sameOrigin(url, uri)) return undefined;
+    const answer = await ap.fetch({ url, bypassCache: true });
+    return answer.ok ? stated(record(answer.body)) : undefined;
+  };
+  // A page of a collection is not its size, so only a total counts.
+  const stated = (collection: Record<string, unknown> | null): number | undefined =>
+    collection && typeof collection["totalItems"] === "number" ? countOf(collection, uri)?.total : undefined;
+  const [likeCount, repostCount, replyCount] = await Promise.all([read("likes"), read("shares"), read("replies")]);
+  const counts: PodCounts = {
+    ...(likeCount !== undefined ? { likeCount } : {}),
+    ...(repostCount !== undefined ? { repostCount } : {}),
+    ...(replyCount !== undefined ? { replyCount } : {}),
+  };
+  return Object.keys(counts).length ? { post, counts } : null;
+}
+
+export class CountsRefresh {
+  private readonly waiting = new Set<string>();
+  private reading = 0;
+  private stopped = false;
+  private tally = { read: 0, without: 0 };
+
+  constructor(private readonly deps: {
+    /** For posts on our own Pods, and for everyone else's: blocked servers are refused by both. */
+    ownAp: ApReader;
+    ap: ApReader;
+    redis: CountsRefreshRedis;
+    isOurs: (uri: string) => boolean;
+    /** Sends the counts of a public post to the app. */
+    pass: (post: Record<string, unknown>, counts: PodCounts) => Promise<boolean>;
+    logger?: { info(message: string, meta?: Record<string, unknown>): void; warn(message: string, meta?: Record<string, unknown>): void };
+  }) {}
+
+  /** Queues posts to be read; how many were taken. */
+  ask(uris: readonly string[]): number {
+    let taken = 0;
+    for (const uri of uris.slice(0, MAX_COUNTS_ASKED)) {
+      if (this.stopped || this.waiting.size >= MAX_WAITING) break;
+      if (httpsUrl(uri) !== uri || this.waiting.has(uri)) continue;
+      this.waiting.add(uri);
+      taken += 1;
+    }
+    this.next();
+    return taken;
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.waiting.clear();
+  }
+
+  private next(): void {
+    while (this.reading < MAX_READING && this.waiting.size) {
+      const uri = this.waiting.values().next().value!;
+      this.waiting.delete(uri);
+      this.reading += 1;
+      void this.read(uri).then((passed) => {
+        this.tally[passed ? "read" : "without"] += 1;
+        this.reading -= 1;
+        this.next();
+        if (this.reading || this.waiting.size) return;
+        this.deps.logger?.info("post counts: read again", this.tally);
+        this.tally = { read: 0, without: 0 };
+      });
+    }
+  }
+
+  private async read(uri: string): Promise<boolean> {
+    try {
+      const key = `discovery:counts-read:v1:${createHash("sha256").update(uri).digest("base64url")}`;
+      if ((await this.deps.redis.set(key, "1", "EX", CLAIM_SECONDS, "NX")) !== "OK") return false;
+      const found = await (this.deps.isOurs(uri) ? readPodCounts(this.deps.ownAp, uri) : readStatedCounts(this.deps.ap, uri));
+      return found ? await this.deps.pass(found.post, found.counts) : false;
+    } catch (error) {
+      this.deps.logger?.warn("post counts: could not be read", { error: error instanceof Error ? error.message : String(error) });
+      return false;
+    }
+  }
+}

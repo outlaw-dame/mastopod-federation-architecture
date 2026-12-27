@@ -49,6 +49,7 @@ import type {
   VerifiedOriginPost,
 } from "../federation/conversation-backfill/ConversationBackfillService.js";
 import { verifyOriginPost } from "../federation/conversation-backfill/ConversationBackfillService.js";
+import type { PodCounts } from "../discovery/CountsRefresh.js";
 import { extractQuoteUri, readOriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
 import type { ConversationRecheck } from "../federation/conversation-backfill/ConversationRecheck.js";
 import type { OriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
@@ -2665,9 +2666,10 @@ export class InboundWorker {
 
   /**
    * A post of one of our Pods, read from it, with what it collected there: for Memory only, since our own posts reach
-   * search as they are committed. `onlyIfKnown`: just the counts, for a post Memory has. True when Memory took it.
+   * search as they are committed. `onlyIfKnown`: just the counts, for a post Memory has, which can then be from any
+   * server. True when Memory took it.
    */
-  async passOwnPost(post: Record<string, unknown>, counts: NonNullable<ReturnType<typeof readOriginEngagementCounts>>, options: { onlyIfKnown: boolean }): Promise<boolean> {
+  async passOwnPost(post: Record<string, unknown>, counts: PodCounts, options: { onlyIfKnown: boolean }): Promise<boolean> {
     const verdict = typeof post["id"] === "string" ? verifyOriginPost(post["id"], post) : null;
     if (!verdict?.ok) return false;
     const requestId = `own:${verdict.post.objectId}`;
@@ -2687,7 +2689,7 @@ export class InboundWorker {
    */
   private async forwardToMemory(
     activity: Record<string, unknown>,
-    options: { requestId: string; source: string; counts?: ReturnType<typeof readOriginEngagementCounts>; onlyIfKnown?: boolean },
+    options: { requestId: string; source: string; counts?: PodCounts | null; onlyIfKnown?: boolean },
   ): Promise<boolean> {
     const url = this.config.apRemoteWebhookUrl;
     const secret = this.config.apRemoteWebhookSecret ?? "";
