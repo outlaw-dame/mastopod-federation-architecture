@@ -70,6 +70,8 @@ export interface AtThreadBackfillClaims {
   /** Records what was published (record CID and counts), keeping the claim. */
   rememberPost(uri: string, value: string, ttlSeconds: number): Promise<void>;
   releasePost(uri: string): Promise<void>;
+  /** What rememberPost kept for a post, without claiming it. */
+  rememberedPost(uri: string): Promise<string | null>;
 }
 
 export const THREADGATE_COLLECTION = "app.bsky.feed.threadgate";
@@ -227,6 +229,11 @@ export class AtThreadBackfill {
   /** One post by itself (a popular one), read from its author's PDS; not again while it was read recently. */
   readPost(uri: string): Promise<boolean> {
     return this.safely(() => this.fetchAndPublish(uri, "popular", undefined));
+  }
+
+  /** Whether a post was read and passed on recently, by whatever asked for it. */
+  passedOn(uri: string): Promise<boolean> {
+    return this.safely(async () => (await this.deps.claims.rememberedPost(uri)) !== null);
   }
 
   private async runPass(selfUri: string, refs: { parent: string; root: string }): Promise<number> {
@@ -477,8 +484,12 @@ export class RedisAtThreadBackfillClaims implements AtThreadBackfillClaims {
   async claimPost(uri: string, ttlSeconds: number): Promise<{ claimed: boolean; remembered: string | null }> {
     const key = this.key("post", uri);
     if ((await this.redis.set(key, "1", "EX", ttlSeconds, "NX")) === "OK") return { claimed: true, remembered: null };
-    const value = await this.redis.get(key);
-    return { claimed: false, remembered: value && value !== "1" ? value : null };
+    return { claimed: false, remembered: await this.rememberedPost(uri) };
+  }
+
+  async rememberedPost(uri: string): Promise<string | null> {
+    const value = await this.redis.get(this.key("post", uri));
+    return value && value !== "1" ? value : null;
   }
 
   async rememberPost(uri: string, value: string, ttlSeconds: number): Promise<void> {

@@ -19,7 +19,8 @@
  *   DISCOVERY_TRENDING_MIN_PEOPLE  different people a hashtag needs in a day to trend or be popular (default 5)
  *   DISCOVERY_TRENDING_BLOCKED_TAGS  hashtags never shown as trends, comma separated
  *   DISCOVERY_TOPIC_PICTURES  true also reads the picture of a post with few words; measure only logs what that costs (default off)
- *   DISCOVERY_TOPIC_MODEL     true sorts posts and hashtags without a telling hashtag with a language model (default off); see TopicModel
+ *   DISCOVERY_TOPIC_MODEL     true sorts posts and hashtags without a telling hashtag with a language model (default off; see TopicModel),
+ *                             and finds the pages that tell the same story (SameStory)
  *   DISCOVERY_BUDGET_MS       time allowed for checking accounts per request (default 6000)
  */
 import { safeGet } from "../utils/safeHttp.js";
@@ -46,8 +47,11 @@ import type { RelayTagPosts } from "./RelayTagPosts.js";
 import { TagPosts, type TagPostsRedis } from "./TagPosts.js";
 import { type ContentSearch, SuggestionService } from "./SuggestionService.js";
 import { sharedModelProcess } from "./ModelProcess.js";
+import { SameStory } from "./SameStory.js";
 import { pictureMode, TopicModel } from "./TopicModel.js";
 import { Trending } from "./Trending.js";
+import { LinkPosts } from "./LinkPosts.js";
+import type { RelayLinkCounts } from "./RelayLinkCounts.js";
 import { TrendingLinks } from "./TrendingLinks.js";
 
 /** Read when the environment names none: both show their podcast channels to everyone. */
@@ -118,6 +122,9 @@ export function createDiscovery(options: {
   relayTags?: Pick<RelayTagCounts, "top"> | null;
   /** Addresses of the newest ATProto posts per hashtag, for opening one. */
   relayTagPosts?: Pick<RelayTagPosts, "newest"> | null;
+  /** Web pages counted across everything the ATProto relays send, and where the posts about each are. */
+  relayLinks?: Pick<RelayLinkCounts, "top"> | null;
+  relayLinkPosts?: Pick<RelayTagPosts, "newest"> | null;
   /** Valkey for the limits on taking in posts with a hashtag; without it none are. */
   tagPostsRedis?: TagPostsRedis | null;
   /** The posts most people liked or reposted across the ATProto relays, for popular posts. */
@@ -128,6 +135,8 @@ export function createDiscovery(options: {
   readAsViewer?: ViewerRead | null;
   /** Has a popular post read from its author's server and passed on to search and the app. */
   bringPost?: (post: Pick<PopularPost, "protocol" | "uri">) => Promise<unknown>;
+  /** Whether a post was read and passed on recently already. */
+  hasPost?: (post: Pick<PopularPost, "protocol" | "uri">) => Promise<boolean>;
   logger?: Logger;
   env?: NodeJS.ProcessEnv;
 }): SuggestionService {
@@ -275,9 +284,13 @@ export function createDiscovery(options: {
     }),
     tagPosts,
     authorPosts,
-    trendingLinks: fediverse
-      ? new TrendingLinks({ fediverse, cache: options.cache, ...(options.profileScreen ? { screen: options.profileScreen } : {}), logger: options.logger })
+    linkPosts: options.tagPostsRedis && options.bringPost
+      ? new LinkPosts({ redis: options.tagPostsRedis, relayPosts: options.relayLinkPosts, fediverse, consent, ...(options.profileScreen ? { screen: options.profileScreen } : {}), bring: options.bringPost, ...(options.hasPost ? { has: options.hasPost } : {}), budgetMs, logger: options.logger })
       : null,
+    trendingLinks: fediverse
+      ? new TrendingLinks({ fediverse, relayLinks: options.relayLinks, cache: options.cache, ...(options.profileScreen ? { screen: options.profileScreen } : {}), logger: options.logger })
+      : null,
+    sameStory: topics ? new SameStory({ cache: options.cache, process: sharedModelProcess(env), logger: options.logger }) : null,
     feeds,
     feedPosts,
     podcasts,

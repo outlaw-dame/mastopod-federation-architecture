@@ -35,6 +35,9 @@ class MemoryClaims implements ConversationBackfillClaims {
   async releaseObject(id: string): Promise<void> {
     this.posts.delete(id);
   }
+  async knownObject(id: string): Promise<KnownPost | null> {
+    return this.posts.get(id) ?? null;
+  }
 }
 
 type Served = Record<string, unknown> | { status: number; reason?: RemoteFetchResult extends infer R ? any : never };
@@ -101,6 +104,13 @@ describe("ConversationBackfillService", () => {
     expect(await service.readPost("https://gone.example/1", sink)).toBe(false);
     expect(await service.readPost("https://local.example/1", sink)).toBe(false);
     expect(requests).toEqual([MID, "https://gone.example/1"]);
+    expect(await Promise.all([MID, "https://gone.example/1", "https://new.example/1"].map((id) => service.passedOn(id)))).toEqual([true, false, false]);
+  });
+
+  it("does not count a refused post as passed on", async () => {
+    const { service, sink } = harness({ [MID]: post(MID, "https://mid.example/u/mid", {}) }, { screen: () => "subject-policy" });
+    expect(await service.readPost(MID, sink)).toBe(false);
+    expect(await service.passedOn(MID)).toBe(false);
   });
 
   it("walks the ancestors, then reads the context collection, each post from its own server", async () => {
