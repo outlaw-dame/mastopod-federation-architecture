@@ -17,9 +17,9 @@ jobs:
     outputs: { ready: '${{ steps.names.outputs.ready }}' }
     steps:
       - id: names
-        env: { GEMINI: "${{ secrets.GEMINI_API_KEY != '' }}", OPENAI: "${{ secrets.OPENAI_API_KEY != '' }}" }
+        env: { GEMINI: "${{ secrets.GEMINI_API_KEY != '' }}", OPENAI: "${{ secrets.OPENAI_API_KEY != '' }}", MISTRAL: "${{ (secrets.MISTRAL_API_KEY || secrets.MISTRAL_AI_API_KEY || secrets.MISTRALAI_API_KEY || secrets.MISTRAL_KEY) != '' }}" }
         run: |
-          echo "Gemini $GEMINI, OpenAI $OPENAI"; if [ "$GEMINI" = true ] || [ "$OPENAI" = true ]; then echo ready=true >> "$GITHUB_OUTPUT"; fi
+          echo "Gemini $GEMINI, OpenAI $OPENAI, Mistral $MISTRAL"; if [ "$GEMINI" = true ] || [ "$OPENAI" = true ]; then echo ready=true >> "$GITHUB_OUTPUT"; fi
   live:
     needs: keys
     if: needs.keys.outputs.ready == 'true'
@@ -51,5 +51,5 @@ jobs:
           }
           ask gemma4 lite 30 ask+both google/gemma-4-E4B-it-qat-q4_0-gguf/resolve/main/gemma-4-E4B_q4_0-it.gguf
       - run: cd "$RUNNER_TEMP/w" && node "$GITHUB_WORKSPACE/fedify-sidecar/scripts/second-opinion/api.mjs" ask+both
-        env: { GEMINI_API_KEY: '${{ secrets.GEMINI_API_KEY }}', OPENAI_API_KEY: '${{ secrets.OPENAI_API_KEY }}' }
+        env: { GEMINI_API_KEY: '${{ secrets.GEMINI_API_KEY }}', OPENAI_API_KEY: '${{ secrets.OPENAI_API_KEY }}', MISTRAL_API_KEY: '${{ secrets.MISTRAL_API_KEY || secrets.MISTRAL_AI_API_KEY || secrets.MISTRALAI_API_KEY || secrets.MISTRAL_KEY }}' }
       - run: cd "$RUNNER_TEMP/w" && python "$GITHUB_WORKSPACE/fedify-sidecar/scripts/second-opinion/live.py" compare

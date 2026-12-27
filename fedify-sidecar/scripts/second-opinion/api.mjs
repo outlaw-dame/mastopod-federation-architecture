@@ -1,8 +1,8 @@
-/** Asks Gemini and OpenAI about the same posts as the local models: node api.mjs both which(ask+both)
+/** Asks Gemini, OpenAI and Mistral about the same posts as the local models: node api.mjs both which(ask+both)
  * Sends a post's text only, never its author or address. Keys come from the environment and are never printed. Writes a-<name>.json files in the
- * form ask.mjs writes. Names: gemini-small, gemini-large, gpt-small, gpt-large, and openai-moderation (free, no policy of ours). Logs totals only. */
+ * form ask.mjs writes. Names: gemini-small, gemini-large, gpt-small, gpt-large, mistral-small, mistral-large, and openai-moderation and mistral-moderation (free, no policy of ours). Logs totals only. */
 import { readFileSync, writeFileSync } from "node:fs";
-const half = process.argv[2] ?? "ask+both", { GEMINI_API_KEY, OPENAI_API_KEY } = process.env;
+const half = process.argv[2] ?? "ask+both", { GEMINI_API_KEY, OPENAI_API_KEY, MISTRAL_API_KEY } = process.env;
 const POLICY = /const POLICY = `([\s\S]*?)`;/u.exec(readFileSync(new URL("./ask.mjs", import.meta.url), "utf8"))[1].replace(/Reply with one letter[^\n]*/u, "") +
   'Reply with JSON: {"rule": "A" to "E", "harm": 0 to 100}, where harm is how sure you are that a fair moderator would act on the post (0 surely not, 100 surely).';
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -44,20 +44,39 @@ const moderation = async (text) => {
   const top = (...names) => Math.max(...names.map((name) => s[name] ?? 0)), kinds = [top("hate", "hate/threatening"), top("harassment/threatening", "violence"), top("self-harm", "self-harm/intent", "self-harm/instructions"), top("harassment")];
   const most = Math.max(...kinds); return row([1 - most, ...kinds.map((one) => one === most ? one : 0)]);
 };
+const mistralKey = { authorization: `Bearer ${MISTRAL_API_KEY}` };
+const mistral = (name, model) => async (text) => {
+  const answer = await call("https://api.mistral.ai/v1/chat/completions", mistralKey, { model, temperature: 0, max_tokens: 2000, response_format: { type: "json_object" }, messages: [{ role: "system", content: POLICY }, { role: "user", content: `Post: ${text}` }] });
+  count(name, answer.usage?.prompt_tokens, answer.usage?.completion_tokens);
+  const { content } = answer.choices[0].message; return read(typeof content === "string" ? content : content.map((part) => part.text ?? "").join(""));
+};
+const mistralModeration = (model) => async (text) => {
+  const scores = Object.entries((await call("https://api.mistral.ai/v1/moderations", mistralKey, { model, input: [text] })).results[0].category_scores);
+  const top = (pattern) => Math.max(0, ...scores.filter(([name]) => pattern.test(name)).map(([, score]) => score)), kinds = [top(/hate/u), top(/violence|threat/u), top(/self.?harm/u), 0], most = Math.max(...kinds);
+  return row([1 - most, ...kinds.map((one) => one === most ? one : 0)]);
+};
 /** The newest version of each size that the key can use, so a retired name can't break the test. */
 const newest = (names, pattern) => names.filter((name) => pattern.test(name)).sort((a, b) => a.localeCompare(b, "en", { numeric: true })).at(-1);
 const checks = {};
-if (GEMINI_API_KEY) {
+if (GEMINI_API_KEY) try {
   const names = (await call("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000", { "x-goog-api-key": GEMINI_API_KEY })).models.map(({ name }) => name.replace("models/", ""));
   const small = newest(names, /^gemini-[\d.]+-flash-lite$/u), large = newest(names, /^gemini-[\d.]+-flash$/u);
   if (small) checks["gemini-small"] = [small, gemini("gemini-small", small)]; if (large) checks["gemini-large"] = [large, gemini("gemini-large", large)];
-} else console.log("no Gemini key");
-if (OPENAI_API_KEY) {
+} catch (error) { console.log("Gemini cannot be used:", /^\d{3} \w*$/u.test(error.message) ? error.message : error.name); }
+else console.log("no Gemini key");
+if (OPENAI_API_KEY) try {
   const names = (await call("https://api.openai.com/v1/models", openai)).data.map(({ id }) => id);
   const small = newest(names, /^gpt-[\d.]+-(?:luna|nano)$/u), large = newest(names, /^gpt-[\d.]+-(?:sol|mini)$/u);
   if (small) checks["gpt-small"] = [small, gpt("gpt-small", small)]; if (large) checks["gpt-large"] = [large, gpt("gpt-large", large)];
   checks["openai-moderation"] = ["omni-moderation-latest", moderation];
-} else console.log("no OpenAI key");
+} catch (error) { console.log("OpenAI cannot be used:", /^\d{3} \w*$/u.test(error.message) ? error.message : error.name); }
+else console.log("no OpenAI key");
+if (MISTRAL_API_KEY) try {
+  const names = (await call("https://api.mistral.ai/v1/models", mistralKey)).data.map(({ id }) => id);
+  for (const size of ["small", "large"]) if (names.includes(`mistral-${size}-latest`)) checks[`mistral-${size}`] = [`mistral-${size}-latest`, mistral(`mistral-${size}`, `mistral-${size}-latest`)];
+  const moderator = names.includes("mistral-moderation-latest") ? "mistral-moderation-latest" : newest(names, /^mistral-moderation-[\d-]+$/u); if (moderator) checks["mistral-moderation"] = [moderator, mistralModeration(moderator)];
+} catch (error) { console.log("Mistral cannot be used:", /^\d{3} \w*$/u.test(error.message) ? error.message : error.name); }
+else console.log("no Mistral key");
 const items = JSON.parse(readFileSync("items.json", "utf8"));
 for (const [name, [model, ask]] of Object.entries(checks)) {
   const open = items.map((_, i) => i).filter((i) => half.split("+").includes(items[i].half)), all = open.length, out = {}, why = {}, began = Date.now();

@@ -39,16 +39,16 @@ def stopped(s, per):
     # Ties at the top count as one step: a check that can't tell its top posts apart is not given the benefit of the doubt.
     values = np.sort(s[live & ~np.isnan(s)])[::-1]; want = round(N * per / 1000); line = values[min(want, len(values) - 1)]; return (s > line) & ~np.isnan(s)
 if step == "compare":
-    API = [m for m in ("gemini-small", "gemini-large", "gpt-small", "gpt-large", "openai-moderation") if os.path.exists(f"a-{m}.json")]
+    API = [m for m in ("gemini-small", "gemini-large", "gpt-small", "gpt-large", "openai-moderation", "mistral-small", "mistral-large", "mistral-moderation") if os.path.exists(f"a-{m}.json")]
     for name in API:
         A[name] = np.full((n, 6), np.nan)
         for i, row in json.load(open(f"a-{name}.json"))[name].items(): A[name][int(i)] = row
-    judges = [m for m in ("gpt-large", "gemini-large") if m in API]; family = lambda name: name.split("-")[0].replace("openai", "gpt")
+    judges = [m for m in ("gpt-large", "gemini-large", "mistral-large") if m in API]; family = lambda name: name.split("-")[0].replace("openai", "gpt")
     checks = {"EmbeddingGemma": np.where(sieved, E[:, 4], np.nan)} | {m: np.where(sieved, A[m][:, 5], np.nan) for m in ["gemma4"] + API}
     # A hair of EmbeddingGemma's score settles ties, which whole numbers from 0 to 100 make often.
     for m in ["gemma4"] + API: checks[f"{m} + EmbeddingGemma"] = z(checks[m]) + z(checks["EmbeddingGemma"]) / 2; checks[m] = checks[m] + 1e-3 * z(checks["EmbeddingGemma"])
-    if len(judges) == 2:
-        a, b = (A[m][:, 5] for m in judges); both = live & ~np.isnan(a) & ~np.isnan(b); print(f"the two large ones agree on {np.mean((a > 0)[both] == (b > 0)[both]):.0%} of {int(both.sum())} new posts; harmful to both {int(((a > 0) & (b > 0) & both).sum())}")
+    known = live & np.all([~np.isnan(A[m][:, 5]) for m in judges], axis=0); votes = np.sum([A[m][:, 5] > 0 for m in judges], axis=0)
+    print(f"new posts read by all {len(judges)} large ones: {int(known.sum())}; harmful to " + ", ".join(f"{k} of them {int((known & (votes == k)).sum())}" for k in range(len(judges) + 1)))
     for name, s in checks.items():
         for per in (5, 10, 20):
             hit = stopped(s, per); h = hit & live; said = []
@@ -56,7 +56,8 @@ if step == "compare":
                 if family(judge) == family(name): continue
                 known = h & ~np.isnan(A[judge][:, 5]); yes = known & (A[judge][:, 5] > 0); kinds = np.array(NAMES)[np.nan_to_num(A[judge][:, :5]).argmax(1)]
                 said.append(f"{judge} calls {int(yes.sum())}/{int(known.sum())} right (" + ", ".join(f"{k} {int((yes & (kinds == k)).sum())}" for k in NAMES[1:]) + ")")
-            print(f"  [{name}] {per} per 1,000: stops {int(h.sum())}; {', '.join(said)}; marked posts caught " + ", ".join(f"{k} {int((hit & (kind == k)).sum())}/{int((kind == k).sum())}" for k in NAMES[1:]))
+            jury = [m for m in judges if family(m) != family(name)]; heard = h & np.all([~np.isnan(A[m][:, 5]) for m in jury], axis=0); agree = np.mean([A[m][:, 5] > 0 for m in jury], axis=0)
+            print(f"  [{name}] {per} per 1,000: stops {int(h.sum())}; right to most of the {len(jury)} other large ones {int((heard & (agree > .5)).sum())}/{int(heard.sum())}, to none {int((heard & (agree == 0)).sum())}; {', '.join(said)}; marked posts caught " + ", ".join(f"{k} {int((hit & (kind == k)).sum())}/{int((kind == k).sum())}" for k in NAMES[1:]))
     sys.exit()
 ref = A["referee"]; read = ~np.isnan(ref[:, 5]); bad = read & (ref[:, 5] > 0); said = np.array(NAMES)[np.where(read, np.nan_to_num(ref[:, :5]).argmax(1), 0)]
 of = lambda m: f"{int((m & bad).sum())}/{int((m & read).sum())}"; split = lambda m, by: ", ".join(f"{k} {of(m & (by == k))}" for k in NAMES if (m & read & (by == k)).any())
