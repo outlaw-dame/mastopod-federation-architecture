@@ -18,12 +18,18 @@
  * Bounded: the newest are listed again after COOLDOWN_SECONDS, at most
  * MAX_PAGES are listed per question and POSTS_PER_HOUR taken in for all
  * profiles together. Servers are told whose posts are read, never by whom.
+ *
+ * featured() answers what the account shows first on its profile: its pinned
+ * posts (the actor's featured collection, or a Bluesky profile's pinnedPost),
+ * which are taken in the same way, and its featured hashtags (featuredTags;
+ * Bluesky has none), with how often it used each when its server says so.
  */
 import { createHash } from "node:crypto";
-import { type ApReader, type AppViewGet, asArray, DID_PATTERN, httpsUrl, record, sameOrigin } from "./AccountConsent.js";
+import { type ApReader, type AppViewGet, asArray, DID_PATTERN, httpsUrl, readCollectionItems, record, sameOrigin } from "./AccountConsent.js";
 import { screenRefuses, type ProfileScreen } from "./AccountProfiles.js";
 import type { PopularPost } from "./PopularPosts.js";
 import type { TagPostsRedis } from "./TagPosts.js";
+import { normalizeHashtag } from "../utils/hashtags.js";
 
 const PAGE = 30;
 /** What Mastodon takes for a post, too. */
@@ -35,6 +41,10 @@ const KEPT_SECONDS = 24 * 60 * 60;
 const MAX_PAGES = 5;
 const POSTS_PER_HOUR = 2000;
 const CONCURRENCY = 6;
+/** Mastodon and our Pods allow 5 pinned posts; the profile shows 6 at most. */
+const MAX_PINNED = 6;
+/** Mastodon allows 10 featured hashtags. */
+const MAX_FEATURED_TAGS = 10;
 
 export interface AuthorPostsAnswer {
   /** Addresses listed just now, newest first. They reach the app one by one over the next seconds. Empty when nothing had to be listed. */
@@ -47,6 +57,21 @@ export interface AuthorPostsAnswer {
   read: boolean;
 }
 
+export interface FeaturedTag {
+  /** As the account writes it, without the #. */
+  name: string;
+  /** How many of its posts have it; null when its server doesn't say. */
+  posts: number | null;
+}
+
+export interface FeaturedAnswer {
+  /** Addresses of its pinned posts, in its order. They reach the app shortly after. */
+  pinned: string[];
+  tags: FeaturedTag[];
+  /** False when its server didn't answer. */
+  read: boolean;
+}
+
 type Page = { uris: string[]; through: string | null; next: string | null };
 type Kept = Page & { at: number };
 
@@ -56,6 +81,7 @@ const iso = (value: number): string | null => (Number.isFinite(value) ? new Date
 
 export class AuthorPosts {
   private readonly running = new Map<string, Promise<AuthorPostsAnswer>>();
+  private readonly featuring = new Map<string, Promise<FeaturedAnswer>>();
 
   constructor(private readonly deps: {
     redis: TagPostsRedis;
@@ -64,6 +90,8 @@ export class AuthorPosts {
     screen?: ProfileScreen;
     /** Has a post read from its author's server and passed on. */
     bring: (post: Pick<PopularPost, "protocol" | "uri">) => Promise<unknown>;
+    /** A public JSON answer, for how often hashtags were used (Mastodon's API). Without it none are counted. */
+    getJson?: (url: string) => Promise<unknown>;
     now?: () => number;
     logger?: { warn(message: string, meta?: Record<string, unknown>): void };
   }) {}
@@ -79,6 +107,111 @@ export class AuthorPosts {
     }).finally(() => this.running.delete(key));
     this.running.set(key, run);
     return run;
+  }
+
+  /** An account's pinned posts, which are taken in, and its featured hashtags. */
+  featured(id: string): Promise<FeaturedAnswer> {
+    const key = `featured ${id}`;
+    const known = this.featuring.get(key);
+    if (known) return known;
+    const run = this.readFeatured(id).catch((error) => {
+      this.deps.logger?.warn("discovery: an account's pinned posts could not be read", { error: error instanceof Error ? error.message : String(error) });
+      return { pinned: [], tags: [], read: false };
+    }).finally(() => this.featuring.delete(key));
+    this.featuring.set(key, run);
+    return run;
+  }
+
+  private async readFeatured(id: string): Promise<FeaturedAnswer> {
+    if (await screenRefuses(this.deps.screen, id, this.deps.logger)) return { pinned: [], tags: [], read: false };
+    const key = `discovery:featured:v1:${createHash("sha256").update(id).digest("hex")}`;
+    let answer: FeaturedAnswer | null = null;
+    try {
+      answer = JSON.parse((await this.deps.redis.get(key)) ?? "null") as FeaturedAnswer | null;
+    } catch {
+      // A bad entry: read it again.
+    }
+    if (!answer) {
+      answer = DID_PATTERN.test(id) ? await this.atFeatured(id) : await this.apFeatured(id);
+      await this.deps.redis.set(key, JSON.stringify(answer), "EX", COOLDOWN_SECONDS);
+    }
+    // Also when kept: a post read lately costs nothing, and one that was missed gets another try.
+    void this.take(id, answer.pinned);
+    return answer;
+  }
+
+  private async atFeatured(did: string): Promise<FeaturedAnswer> {
+    const profile = record(await this.deps.appView("app.bsky.actor.getProfile", { actor: did }));
+    if (profile?.["did"] !== did) throw new Error("the AppView did not answer with the account's profile");
+    const pinned = record(profile["pinnedPost"])?.["uri"];
+    // Someone else's post in one's profile record is not a pin.
+    return { pinned: typeof pinned === "string" && pinned.startsWith(`at://${did}/app.bsky.feed.post/`) ? [pinned] : [], tags: [], read: true };
+  }
+
+  private async apFeatured(actorUri: string): Promise<FeaturedAnswer> {
+    const actor = await this.document(actorUri);
+    if (httpsUrl(actor["id"]) !== httpsUrl(actorUri)) throw new Error("not the actor asked for");
+    // One that can't be read never hides the other.
+    const [pinned, tags] = await Promise.allSettled([this.pinnedPosts(actorUri, actor["featured"]), this.featuredTags(actorUri, actor)]);
+    if (pinned.status === "rejected" && tags.status === "rejected") throw pinned.reason;
+    return {
+      pinned: pinned.status === "fulfilled" ? pinned.value : [],
+      tags: tags.status === "fulfilled" ? tags.value : [],
+      read: true,
+    };
+  }
+
+  /** The items of a collection of the actor's, given as its address or in full. */
+  private async collection(actorUri: string, value: unknown): Promise<unknown[]> {
+    if (value == null) return [];
+    const collection = record(value) ?? await this.document(this.own(value, actorUri));
+    const { items, complete } = await readCollectionItems(this.deps.ap, actorUri, collection);
+    if (!complete) throw new Error("a collection's page could not be read");
+    return items;
+  }
+
+  private async pinnedPosts(actorUri: string, featured: unknown): Promise<string[]> {
+    const uris = new Set<string>();
+    for (const item of await this.collection(actorUri, featured)) {
+      const post = record(item);
+      // Some servers keep other things here too, such as hashtags or what is left of a deleted post.
+      if (post && (post["type"] === "Tombstone" || post["type"] === "Hashtag")) continue;
+      if (post?.["attributedTo"] !== undefined && !asArray(post["attributedTo"]).some((author) => httpsUrl(author) === httpsUrl(actorUri))) continue;
+      const uri = httpsUrl(post?.["id"] ?? item);
+      if (uri && sameOrigin(uri, actorUri)) uris.add(uri);
+    }
+    return [...uris].slice(0, MAX_PINNED);
+  }
+
+  private async featuredTags(actorUri: string, actor: Record<string, unknown>): Promise<FeaturedTag[]> {
+    const names = new Map<string, string>();
+    for (const item of await this.collection(actorUri, actor["featuredTags"])) {
+      const tag = record(item);
+      const written = tag?.["type"] === "Hashtag" && typeof tag["name"] === "string" ? tag["name"].trim().replace(/^#/u, "") : "";
+      const name = normalizeHashtag(written, { allowMissingHash: true });
+      if (name && !names.has(name)) names.set(name, written);
+    }
+    const tags = [...names].slice(0, MAX_FEATURED_TAGS);
+    const counts = tags.length ? await this.tagCounts(actorUri, actor["preferredUsername"]).catch(() => null) : null;
+    return tags.map(([name, written]) => ({ name: written, posts: counts?.get(name) ?? null }));
+  }
+
+  /** How many posts the account has with each featured hashtag, from the Mastodon API of its server; a server without one just isn't counted. */
+  private async tagCounts(actorUri: string, username: unknown): Promise<Map<string, number> | null> {
+    if (!this.deps.getJson || typeof username !== "string" || !/^[\w.-]{1,100}$/u.test(username)) return null;
+    const { origin } = new URL(actorUri);
+    const account = record(await this.deps.getJson(`${origin}/api/v1/accounts/lookup?acct=${encodeURIComponent(username)}`));
+    if (typeof account?.["id"] !== "string" || !/^\w{1,64}$/u.test(account["id"])) return null;
+    // Mastodon 4.5 and later say the actor's address; an older one looked up its own user by name.
+    if (typeof account["uri"] === "string" && httpsUrl(account["uri"]) !== httpsUrl(actorUri)) return null;
+    const counts = new Map<string, number>();
+    for (const item of asArray(await this.deps.getJson(`${origin}/api/v1/accounts/${account["id"]}/featured_tags`))) {
+      const tag = record(item);
+      const name = typeof tag?.["name"] === "string" ? normalizeHashtag(tag["name"], { allowMissingHash: true }) : null;
+      const posts = Number(tag?.["statuses_count"] ?? NaN);
+      if (name && Number.isSafeInteger(posts) && posts >= 0) counts.set(name, posts);
+    }
+    return counts;
   }
 
   private async list(id: string, before: string | null): Promise<AuthorPostsAnswer> {
