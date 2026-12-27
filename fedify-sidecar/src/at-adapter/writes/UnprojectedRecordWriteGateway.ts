@@ -56,6 +56,13 @@ const LOCK_WAIT_MS = 5_000;
 const LOCK_POLL_MS = 50;
 const RELEASE_LOCK = `if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0`;
 
+/** Whether a record key is one the atproto spec allows (the shard checks the same). */
+export function isValidRecordKey(rkey: string): boolean {
+  return (
+    /^[A-Za-z0-9._:~-]{1,512}$/.test(rkey) && rkey !== "." && rkey !== ".."
+  );
+}
+
 /** Whether a collection is a well-formed NSID. */
 export function isValidCollection(collection: string): boolean {
   return collection.length <= 317 && NSID_RE.test(collection);

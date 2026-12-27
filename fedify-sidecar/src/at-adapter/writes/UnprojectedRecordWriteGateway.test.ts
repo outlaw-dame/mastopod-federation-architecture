@@ -5,6 +5,7 @@ import { FakePodRepoShard } from "../repo/tests/fakePodRepoShard.js";
 import {
   UnprojectedRecordWriteGateway,
   isValidCollection,
+  isValidRecordKey,
 } from "./UnprojectedRecordWriteGateway.js";
 
 const TOKEN = "unprojected-test-token";
@@ -277,6 +278,10 @@ describe("UnprojectedRecordWriteGateway", () => {
     expect(isValidCollection("1com.example.thing")).toBe(false);
     expect(isValidCollection("com.example")).toBe(false);
     expect(isValidCollection("not a nsid")).toBe(false);
+    expect(isValidRecordKey("config.v1")).toBe(true);
+    expect(isValidRecordKey("self")).toBe(true);
+    expect(isValidRecordKey("..")).toBe(false);
+    expect(isValidRecordKey("a/b")).toBe(false);
   });
 
   it("refuses a malformed collection, and a check against a lexicon it does not have", async () => {

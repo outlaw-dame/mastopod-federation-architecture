@@ -17,7 +17,7 @@
 
 import { XrpcErrors } from '../middleware/XrpcErrorMapper.js';
 // The same collections the write routes take, so a record any app wrote can be read and deleted again.
-import { isValidCollection } from '../../writes/UnprojectedRecordWriteGateway.js';
+import { isValidCollection, isValidRecordKey } from '../../writes/UnprojectedRecordWriteGateway.js';
 import type { IdentityBindingRepository } from '../../../core-domain/identity/IdentityBindingRepository.js';
 import type {
   AtDeleteRecordInput,
@@ -30,7 +30,6 @@ import { assertOAuthRepoWrite } from '../../oauth/OAuthScopePolicy.js';
 /** Lexicon NSID: segments of [a-zA-Z0-9-], joined by dots, 2+ segments. */
 
 /** rkey: 1-512 chars, alphanumeric + hyphen + underscore. */
-const RKEY_RE = /^[a-zA-Z0-9_-]{1,512}$/;
 
 export class RepoDeleteRecordRoute {
   constructor(
@@ -87,7 +86,7 @@ export class RepoDeleteRecordRoute {
     if (!rkey || typeof rkey !== 'string') {
       throw XrpcErrors.invalidRequest('rkey is required');
     }
-    if (!RKEY_RE.test(rkey)) {
+    if (!isValidRecordKey(rkey)) {
       throw XrpcErrors.invalidRkey(rkey);
     }
 
