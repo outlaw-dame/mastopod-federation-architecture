@@ -26,7 +26,7 @@ const LANGUAGE_SECONDS = 28;
 
 /** The languages Parakeet reads better than, or about as well as, Whisper: see README.md for the measurements. */
 export const PARAKEET_LANGUAGES: ReadonlySet<string> = new Set([
-  'bg', 'hr', 'cs', 'da', 'nl', 'en', 'et', 'fi', 'fr', 'de', 'el', 'hu', 'it', 'lv', 'lt', 'mt', 'pl', 'pt', 'ro', 'sk', 'sl', 'es', 'sv', 'ru', 'uk',
+  'bg', 'hr', 'cs', 'nl', 'en', 'fi', 'fr', 'de', 'hu', 'it', 'lt', 'mt', 'pl', 'pt', 'ro', 'sk', 'es', 'ru', 'uk',
 ]);
 /** What Whisper knows, as it spells them. */
 export const WHISPER_LANGUAGES: ReadonlySet<string> = new Set(

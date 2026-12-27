@@ -8,7 +8,7 @@ test('names a language the way the models do, and picks the model for it', () =>
   assert.equal(knownLanguage('tlh'), null);
   assert.equal(knownLanguage(''), null);
   assert.equal(modelFor('en'), 'parakeet-tdt-0.6b-v3');
-  assert.equal(modelFor('ja'), 'whisper-large-v3-turbo');
+  for (const language of ['ja', 'sv', 'lv']) assert.equal(modelFor(language), 'whisper-large-v3-turbo');
 });
 
 test('reads only the parts with speech, and without the silence around it', () => {
