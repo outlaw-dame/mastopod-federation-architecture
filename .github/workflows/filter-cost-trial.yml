@@ -1,6 +1,6 @@
 name: Filter cost trial
 
-# Measures what the two text models cost per post and what they find. Logs totals only. Not to merge.
+# Measures what the text models cost per post. Logs totals only. Not to merge.
 on:
   push:
     branches: [claude/project-thread-eob0ze]
@@ -10,22 +10,15 @@ permissions:
   contents: read
 
 jobs:
-  measure:
+  threads:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 15
     env: { HF_CACHE_DIR: /tmp/models }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: '22', cache: npm, cache-dependency-path: fedify-sidecar/package-lock.json }
-      - uses: actions/setup-python@v5
-        with: { python-version: '3.12' }
-      - run: npm ci && cd topic-model && ONNXRUNTIME_NODE_INSTALL=skip npm ci
+      - run: npm ci
         working-directory: fedify-sidecar
-      - run: |
-          pip install -q scikit-learn numpy; mkdir -p /tmp/w && cd /tmp/w; S="$GITHUB_WORKSPACE/fedify-sidecar/scripts/filter-cost"
-          python "$S/posts.py" posts.json; cd "$GITHUB_WORKSPACE/fedify-sidecar"
-          for m in default one; do npx tsx scripts/filter-cost/minilm.ts /tmp/w/posts.json $m /tmp/w/$m.json | grep -v '^{'; done
-          for m in fetch paced; do node scripts/filter-cost/gemma.mjs /tmp/w/posts.json /tmp/models - 0 1 $m; done
-          printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} node scripts/filter-cost/gemma.mjs /tmp/w/posts.json /tmp/models /tmp/w/g-{}.json {} 4
-          cd /tmp/w && python -W ignore "$S/score.py"
+      - run: for m in default 1 32 default; do npx tsx scripts/filter-cost/threads.ts $m; done; echo one core only; taskset -c 0 npx tsx scripts/filter-cost/threads.ts default
+        working-directory: fedify-sidecar
