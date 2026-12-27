@@ -10,12 +10,13 @@ profile does not authorize takedown or prove safety.
 
 ## Text
 
-Retain the existing Apache-2.0 quantized all-MiniLM-L6-v2 embedding model
-for nearest concept retrieval. It is not a trained toxicity probability.
-Qualify multilingual E5-small (MIT) and a supervised toxicity model, such
-as Detoxify (Apache-2.0), against curated safe/abusive/counterspeech
-fixtures with per-language precision/recall and subgroup false-positive
-rates. No identity inference or single-score account suspension.
+The sidecar runs one text model, EmbeddingGemma 2, in its own process
+(`fedify-sidecar/topic-model/`). It sorts posts into topics and judges the
+content terms that are blocked only in some uses. The earlier quantized
+all-MiniLM-L6-v2 model, which compared every post with the review concepts, is
+retired. Qualify any further classifier against curated safe, abusive and
+counterspeech fixtures with per-language precision/recall and subgroup
+false-positive rates. No identity inference or single-score account suspension.
 Use existing MRF storage and local inference.
 
 ## Visual candidate
@@ -57,6 +58,5 @@ Sources:
 - https://github.com/meta/ThreatExchange/blob/main/vpdq/README.md
 - https://github.com/meta/ThreatExchange/tree/main/tmk
 - https://github.com/Raudbjorn/pdq-wasm
-- https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2
 - https://huggingface.co/elastic/multilingual-e5-small
 - https://github.com/unitaryai/detoxify
