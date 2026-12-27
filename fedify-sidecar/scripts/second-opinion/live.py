@@ -1,6 +1,6 @@
 """How often each check would stop an ordinary post: 8,000 new public posts as they came, and posts the labelers marked (authors kept out of all
 teaching). `items` lists them, `sieve` keeps what EmbeddingGemma finds most suspect (and picks what the referee reads: all of that, and some it let go),
-`score` prints totals. Nothing else is printed."""
+`score` prints totals; `compare` prints them for the paid services beside Gemma 4, with the two large services as referees. Nothing else is printed."""
 import base64, glob, hashlib, json, os, sys
 import numpy as np
 KIND = {"intolerant": "hate", "antiblack-harassment": "hate", "misogynoir": "hate", "white-supremacy": "hate", "ableism": "hate", "fatphobia": "hate", "threat": "threat", "violence": "threat", "self-harm": "self-harm", "rude": "rude", "live": "live"}
@@ -38,6 +38,25 @@ for m in MODELS: checks[f"{m} + EmbeddingGemma"] = z(checks[m]) + z(checks["Embe
 def stopped(s, per):
     # Ties at the top count as one step: a check that can't tell its top posts apart is not given the benefit of the doubt.
     values = np.sort(s[live & ~np.isnan(s)])[::-1]; want = round(N * per / 1000); line = values[min(want, len(values) - 1)]; return (s > line) & ~np.isnan(s)
+if step == "compare":
+    API = [m for m in ("gemini-small", "gemini-large", "gpt-small", "gpt-large", "openai-moderation") if os.path.exists(f"a-{m}.json")]
+    for name in API:
+        A[name] = np.full((n, 6), np.nan)
+        for i, row in json.load(open(f"a-{name}.json"))[name].items(): A[name][int(i)] = row
+    judges = [m for m in ("gpt-large", "gemini-large") if m in API]; family = lambda name: name.split("-")[0].replace("openai", "gpt")
+    checks = {"EmbeddingGemma": np.where(sieved, E[:, 4], np.nan)} | {m: np.where(sieved, A[m][:, 5], np.nan) for m in ["gemma4"] + API}
+    # A hair of EmbeddingGemma's score settles ties, which whole numbers from 0 to 100 make often.
+    for m in ["gemma4"] + API: checks[f"{m} + EmbeddingGemma"] = z(checks[m]) + z(checks["EmbeddingGemma"]) / 2; checks[m] = checks[m] + 1e-3 * z(checks["EmbeddingGemma"])
+    if len(judges) == 2:
+        a, b = (A[m][:, 5] for m in judges); both = live & ~np.isnan(a) & ~np.isnan(b); print(f"the two large ones agree on {np.mean((a > 0)[both] == (b > 0)[both]):.0%} of {int(both.sum())} new posts; harmful to both {int(((a > 0) & (b > 0) & both).sum())}")
+    for name, s in checks.items():
+        for per in (5, 10, 20):
+            hit = stopped(s, per); h = hit & live; said = []
+            for judge in judges:
+                if family(judge) == family(name): continue
+                known = h & ~np.isnan(A[judge][:, 5]); said.append(f"{judge} calls {int((known & (A[judge][:, 5] > 0)).sum())}/{int(known.sum())} right")
+            print(f"  [{name}] {per} per 1,000: stops {int(h.sum())}; {', '.join(said)}; marked posts caught " + ", ".join(f"{k} {int((hit & (kind == k)).sum())}/{int((kind == k).sum())}" for k in NAMES[1:]))
+    sys.exit()
 ref = A["referee"]; read = ~np.isnan(ref[:, 5]); bad = read & (ref[:, 5] > 0); said = np.array(NAMES)[np.where(read, np.nan_to_num(ref[:, :5]).argmax(1), 0)]
 of = lambda m: f"{int((m & bad).sum())}/{int((m & read).sum())}"; split = lambda m, by: ", ".join(f"{k} {of(m & (by == k))}" for k in NAMES if (m & read & (by == k)).any())
 print("harmful to the referee: kept by the sieve", of(live & sieved), "let go", of(live & ~sieved), "marked by a labeler", split(~live, kind)); print("the referee's kinds in what the sieve kept:", {k: int((live & sieved & bad & (said == k)).sum()) for k in NAMES[1:]})

@@ -10,9 +10,21 @@ permissions:
   contents: read
 
 jobs:
-  live:
+  # Ends at once, and quietly, until both keys are saved as this repository's Actions secrets.
+  keys:
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 2
+    outputs: { ready: '${{ steps.names.outputs.ready }}' }
+    steps:
+      - id: names
+        env: { GEMINI: "${{ secrets.GEMINI_API_KEY != '' }}", OPENAI: "${{ secrets.OPENAI_API_KEY != '' }}" }
+        run: |
+          echo "Gemini $GEMINI, OpenAI $OPENAI"; if [ "$GEMINI" = true ] || [ "$OPENAI" = true ]; then echo ready=true >> "$GITHUB_OUTPUT"; fi
+  live:
+    needs: keys
+    if: needs.keys.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -37,10 +49,7 @@ jobs:
             for i in $(seq 150); do curl -sf http://127.0.0.1:8080/health >/dev/null && break; sleep 2; done; curl -sf http://127.0.0.1:8080/health >/dev/null || { docker logs llama 2>&1 | tail -15; return 1; }
             echo "$1"; node "$S/second-opinion/ask.mjs" "a-$1.json" "$3" "$4" "$2"; docker stats --no-stream --format 'memory {{.MemUsage}}' llama; docker rm -f llama >/dev/null; rm model.gguf
           }
-          # The referee first: without it the rest says little.
-          FLAGS=--no-repack ask referee referee 75 both unsloth/gpt-oss-safeguard-20b-GGUF/resolve/main/gpt-oss-safeguard-20b-Q8_0.gguf
-          python -c "import json; assert len(json.load(open('a-referee.json'))['referee']) > 150"
           ask gemma4 lite 30 ask+both google/gemma-4-E4B-it-qat-q4_0-gguf/resolve/main/gemma-4-E4B_q4_0-it.gguf
-          ask phi4 lite 30 ask+both unsloth/Phi-4-mini-instruct-GGUF/resolve/main/Phi-4-mini-instruct-Q4_K_M.gguf
-          ask qwen35 policy 30 ask+both ggml-org/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf
-          python "$S/second-opinion/live.py" score
+      - run: cd "$RUNNER_TEMP/w" && node "$GITHUB_WORKSPACE/fedify-sidecar/scripts/second-opinion/api.mjs" ask+both
+        env: { GEMINI_API_KEY: '${{ secrets.GEMINI_API_KEY }}', OPENAI_API_KEY: '${{ secrets.OPENAI_API_KEY }}' }
+      - run: cd "$RUNNER_TEMP/w" && python "$GITHUB_WORKSPACE/fedify-sidecar/scripts/second-opinion/live.py" compare
