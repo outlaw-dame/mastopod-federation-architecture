@@ -9,7 +9,7 @@
  * own servers or PDSes, within the backfill's own limits).
  *
  * Bounded: each post is scheduled at most once a day; at most `maxPerMinute`
- * are scheduled a minute (default 30, under the drain rate of `batch` per
+ * of each kind are scheduled a minute (default 30, under the drain rate of `batch` per
  * `pollMs`, 40 a minute by default); the queue holds at most `maxBacklog`
  * posts per protocol, and new ones are refused when it is full. Each protocol
  * has its own queue, and a replica takes only from the queues it has a
@@ -102,9 +102,10 @@ export class ConversationRecheck {
     try {
       const now = (this.options.now ?? Date.now)();
       const seenKey = `${SEEN_PREFIX}${createHash("sha256").update(`${protocol} ${id}${kind}`).digest("hex")}`;
-      const rateKey = `${RATE_PREFIX}${Math.floor(now / 60_000)}`;
+      // Each kind has its own cap and its own place in the queue, so neither takes the other's.
+      const rateKey = `${RATE_PREFIX}${Math.floor(now / 60_000)}${kind.trim()}`;
       const result = Number(await this.redis.eval(SCHEDULE, 3, `${QUEUE_PREFIX}${protocol}`, seenKey, rateKey,
-        now + delaySeconds * 1000, `1 ${id}`,
+        now + delaySeconds * 1000, `1${kind ? "s" : ""} ${id}`,
         this.options.maxPerMinute ?? 30, this.options.maxBacklog ?? 5000, seenSeconds));
       const event = result === 1 ? "scheduled" : result === 0 ? "duplicate" : result === -1 ? "over_rate" : "full";
       this.options.onEvent?.(event);
@@ -128,14 +129,15 @@ export class ConversationRecheck {
         for (const member of Array.isArray(due) ? due : []) {
           taken++;
           const space = member.indexOf(" ");
-          const tries = Number(member.slice(0, space)) || 1;
+          const tries = Number.parseInt(member, 10) || 1;
+          const soon = member[space - 1] === "s" ? "s" : "";
           const id = member.slice(space + 1);
           try {
             if ((await handler(id)) === null) {
               // The backfill was busy: back on the queue a little later, a few times at most.
               this.options.onEvent?.("busy");
               if (tries < MAX_TRIES) {
-                await this.redis.zadd(queue, now + (this.options.retryDelaySeconds ?? 600) * 1000, `${tries + 1} ${id}`);
+                await this.redis.zadd(queue, now + (this.options.retryDelaySeconds ?? 600) * 1000, `${tries + 1}${soon} ${id}`);
               }
             } else {
               this.options.onEvent?.("run");

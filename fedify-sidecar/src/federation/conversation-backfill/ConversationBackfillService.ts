@@ -720,6 +720,7 @@ export class ConversationBackfillService {
     if (this.exhausted(pass) || pass.pausedHosts.has(hostOf(id))) {
       await release();
       pass.truncated = true;
+      if (route === "root" && pass.pausedHosts.has(hostOf(id))) pass.incomplete = true;
       return { kind: "none" };
     }
 
@@ -804,6 +805,7 @@ export class ConversationBackfillService {
   private async fetchDocument(url: string, pass: Pass): Promise<Record<string, unknown> | null> {
     if (!httpsHostOf(url) || this.exhausted(pass) || pass.pausedHosts.has(hostOf(url))) {
       if (this.exhausted(pass)) pass.truncated = true;
+      if (pass.pausedHosts.has(hostOf(url))) pass.incomplete = true;
       return null;
     }
     pass.requests++;

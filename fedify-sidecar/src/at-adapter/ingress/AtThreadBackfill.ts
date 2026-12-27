@@ -42,6 +42,8 @@ import type { ProvenRecord } from "./ProductionAtCommitVerifier.js";
 const MAX_QUOTES_IN_FLIGHT = 8;
 /** How soon a thread may be listed again when the index didn't answer. */
 const UNREAD_RETRY_SECONDS = 120;
+/** At most this many posts of a branch are asked about, one by one, for their answers. */
+const MOST_BRANCH_READS = 60;
 
 export const POST_COLLECTION = "app.bsky.feed.post";
 
@@ -63,6 +65,10 @@ export interface AtThreadListing {
 
 export interface AtThreadIndex {
   listThread(rootUri: string, maxPosts: number): Promise<AtThreadListing | null>;
+  /** The answers under a reply, for an index whose thread listing only knows whole threads. */
+  listBranch?(uri: string, maxPosts: number): Promise<AtThreadListing | null>;
+  /** What a post answers (undefined when the index can't say, null when it answers nothing). */
+  refsOf?(uri: string): Promise<{ parent: string; root: string } | null | undefined>;
 }
 
 export interface AtThreadBackfillClaims {
@@ -196,7 +202,8 @@ export class AtThreadBackfill {
    * A thread someone opened, or the second look at a post that came in some
    * time ago (see ConversationRecheck). The post may be the first or a reply:
    * then the posts above it, its thread and the answers under it are read.
-   * Null when every pass is taken. Never throws.
+   * Null when every pass is taken, or nothing tells which thread the post is
+   * in just now: then it can be opened later. Never throws.
    */
   async open(uri: string): Promise<number | null> {
     const parsed = parseAtUri(uri);
@@ -208,7 +215,14 @@ export class AtThreadBackfill {
     this.running++;
     try {
       const read = await this.deps.fetchRecord(parsed.did, parsed.collection, parsed.rkey).catch(() => null);
-      const refs = read?.status === "found" ? replyRefsOf(read.record) : null;
+      // Its author's server not answering doesn't make it a first post: the index names its thread, too.
+      const refs = read?.status === "found" ? replyRefsOf(read.record)
+        : read?.status === "absent" ? null
+        : await this.deps.index?.refsOf?.(uri).catch(() => undefined);
+      if (refs === undefined) {
+        this.emit({ kind: "pass", outcome: "no-thread" });
+        return null;
+      }
       return await this.runPass(null, refs ?? { parent: uri, root: uri }, { uri, read });
     } catch {
       this.emit({ kind: "pass", outcome: "error" });
@@ -259,8 +273,9 @@ export class AtThreadBackfill {
     // The thread's listing, once per cooldown (it also carries counts).
     let thread: AtThreadListing | null = null;
     let threadOutcome: "skipped-cooldown" | "no-thread" | null = null;
-    const list = async (uri: string): Promise<AtThreadListing | null> => {
-      const listing = await this.deps.index!.listThread(uri, this.limits.maxPosts).catch(() => null);
+    const list = async (uri: string, branch = false): Promise<AtThreadListing | null> => {
+      const index = this.deps.index!;
+      const listing = await (branch && index.listBranch ? index.listBranch(uri, this.limits.maxPosts) : index.listThread(uri, this.limits.maxPosts)).catch(() => null);
       if (!listing) await this.deps.claims.retryThreadIn(uri, UNREAD_RETRY_SECONDS).catch(() => undefined);
       return listing;
     };
@@ -272,11 +287,14 @@ export class AtThreadBackfill {
       thread = await list(refs.root);
       if (!thread) threadOutcome = "no-thread";
     }
+    // Those whose own listing was just read, with their counts: worth reading again.
+    const fresh = new Set<string>(thread ? [refs.root] : []);
     // An index lists a long thread in part, so the answers under an opened reply are asked for by themselves.
     if (opened && opened.uri !== refs.root && this.deps.index
       && (await this.deps.claims.claimThread(opened.uri, this.limits.threadCooldownSeconds))) {
-      const branch = await list(opened.uri);
+      const branch = await list(opened.uri, true);
       if (branch) {
+        fresh.add(opened.uri);
         thread = {
           posts: [...new Set([...branch.posts, ...(thread?.posts ?? [])])],
           counts: new Map([...(thread?.counts ?? []), ...branch.counts]),
@@ -288,7 +306,7 @@ export class AtThreadBackfill {
     // Replies the first post's author hid, read from their own repo (the
     // threadgate shares the first post's rkey), whatever the index says.
     const hidden = new Set<string>(thread?.hidden ?? []);
-    if (thread) {
+    if (thread || opened) {
       for (const uri of await this.hiddenRepliesOf(refs.root)) hidden.add(uri);
     }
 
@@ -308,7 +326,7 @@ export class AtThreadBackfill {
       fetched++;
       // The first post is read again on each thread pass, for fresh counts.
       if (await this.safely(() => this.fetchAndPublish(uri, route, thread?.counts.get(uri),
-        thread !== null && (route === "root" || uri === opened?.uri), uri === opened?.uri ? opened.read : null))) published++;
+        fresh.has(uri), uri === opened?.uri ? opened.read : null))) published++;
     }
 
     if (!thread) {
@@ -383,7 +401,8 @@ export class AtThreadBackfill {
     }
     // Read again for counts: publish only when the record or its counts moved.
     const remembered = JSON.stringify({ cid: result.cid, counts: counts ?? null });
-    if (!claim.claimed && claim.remembered === remembered) {
+    // Counts that aren't known now don't take back those that were.
+    if (!claim.claimed && (claim.remembered === remembered || (!counts && claim.remembered?.startsWith(`{"cid":${JSON.stringify(result.cid)},`)))) {
       this.emit({ kind: "post", outcome: "unchanged", route });
       return false;
     }
@@ -426,12 +445,27 @@ export class AppViewThreadIndex implements AtThreadIndex {
     private readonly depth = 100,
   ) {}
 
+  /** Only the addresses are taken from the AppView: which thread to read, not what the post says. */
+  async refsOf(uri: string): Promise<{ parent: string; root: string } | null | undefined> {
+    const url = new URL("/xrpc/app.bsky.feed.getPosts", this.baseUrl);
+    url.searchParams.set("uris", uri);
+    const body = await this.http.requestJson(url.toString(), { accept: "application/json", maxBytes: 256_000 });
+    const post = Array.isArray(body["posts"]) ? body["posts"][0] : null;
+    return isRecord(post) && isRecord(post["record"]) ? replyRefsOf(post["record"]) : undefined;
+  }
+
   async listThread(rootUri: string, maxPosts: number): Promise<AtThreadListing | null> {
     const url = new URL("/xrpc/app.bsky.feed.getPostThread", this.baseUrl);
     url.searchParams.set("uri", rootUri);
     url.searchParams.set("depth", String(this.depth));
     url.searchParams.set("parentHeight", "0");
-    const body = await this.http.requestJson(url.toString(), { accept: "application/json", maxBytes: 4_000_000 });
+    const body = await this.http.requestJson(url.toString(), {
+      accept: "application/json",
+      maxBytes: 4_000_000,
+      // Each reply is two levels below what it answers, and has some of its own.
+      maxDepth: 2 * this.depth + 24,
+      maxNodes: 400_000,
+    });
     const thread = body["thread"];
     if (!isRecord(thread)) return null;
     const listing: AtThreadListing = { posts: [], counts: new Map(), hidden: new Set() };
@@ -471,14 +505,29 @@ export class ConstellationThreadIndex implements AtThreadIndex {
     private readonly baseUrl: string,
   ) {}
 
-  async listThread(rootUri: string, maxPosts: number): Promise<AtThreadListing | null> {
-    const listing: AtThreadListing = { posts: [rootUri], counts: new Map(), hidden: new Set() };
+  listThread(rootUri: string, maxPosts: number): Promise<AtThreadListing | null> {
+    return this.collect(rootUri, ".reply.root.uri", maxPosts);
+  }
+
+  /** Every answer names the thread's first post as its root, so a branch is walked down from parent to answer. */
+  async listBranch(uri: string, maxPosts: number): Promise<AtThreadListing | null> {
+    const posts = new Set([uri]);
+    let asked = 0;
+    for (const parent of posts) {
+      if (posts.size >= maxPosts || asked++ >= MOST_BRANCH_READS) break;
+      for (const answer of (await this.collect(parent, ".reply.parent.uri", maxPosts - posts.size + 1)).posts) posts.add(answer);
+    }
+    return { posts: [...posts], counts: new Map(), hidden: new Set() };
+  }
+
+  private async collect(target: string, path: string, maxPosts: number): Promise<AtThreadListing> {
+    const listing: AtThreadListing = { posts: [target], counts: new Map(), hidden: new Set() };
     let cursor: string | null = null;
     for (let pages = 0; pages < 20 && listing.posts.length < maxPosts; pages++) {
       const url = new URL("/links", this.baseUrl);
-      url.searchParams.set("target", rootUri);
+      url.searchParams.set("target", target);
       url.searchParams.set("collection", POST_COLLECTION);
-      url.searchParams.set("path", ".reply.root.uri");
+      url.searchParams.set("path", path);
       url.searchParams.set("limit", "100");
       if (cursor) url.searchParams.set("cursor", cursor);
       const body = await this.http.requestJson(url.toString(), { accept: "application/json", maxBytes: 1_000_000 });

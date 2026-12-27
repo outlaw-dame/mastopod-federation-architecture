@@ -772,8 +772,13 @@ export class InboundWorker {
     // The later look at a first post: its thread, as when someone opens it.
     const backfill = config.conversationBackfillService;
     if (config.conversationRecheck && backfill) {
-      config.conversationRecheck.register("ap", (postId) =>
-        backfill.trigger({ postId, includeNewThreads: true }, this.conversationBackfillSink(`recheck:${postId}`)));
+      const recheck = config.conversationRecheck;
+      recheck.register("ap", async (postId) => {
+        const result = await backfill.trigger({ postId, includeNewThreads: true }, this.conversationBackfillSink(`recheck:${postId}`));
+        // A reply in a conversation that starts here, whose first pass had to wait, gets its later look as well.
+        if (result?.threadKey && result.threadKey !== postId && backfill.isLocal(result.threadKey)) void recheck.schedule("ap", postId);
+        return result;
+      });
     }
   }
 
