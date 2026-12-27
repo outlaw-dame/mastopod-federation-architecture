@@ -17,6 +17,9 @@ const REFUSED = ["!takedown", "!hide", "!suspend", "non-consensual-intimate-imag
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const order = (uri: string) => createHash("sha256").update(uri).digest("hex");
 const MOST: Record<string, number> = { intolerant: 150, "antiblack-harassment": 110, misogynoir: 60, "white-supremacy": 60, ableism: 40, fatphobia: 20, threat: 150, violence: 30, "self-harm": 130, rude: 150, plain: 260, talk: 260, strong: 260 };
+/** LIVE=8000 also takes that many new posts just as they come, the only ones that show how often a check would stop an ordinary post. */
+const LIVE = Number(process.env["LIVE"]) || 0;
+if (LIVE) Object.assign(MOST, { live: LIVE, plain: 0, talk: 0, strong: 0 });
 interface Post { group: string; id: string; author: string; text: string; marks: string[] }
 const candidates: Post[] = [];
 const marks = new Map<string, Set<string>>(), refused = new Set<string>();
@@ -103,15 +106,15 @@ await new Promise<void>((resolve) => {
     if (event.time_us > start + 1200e6) { socket.close(); return; }
     if (event?.commit?.operation !== "create" || !(event.commit.record?.langs ?? []).includes("en")) return;
     const text = String(event.commit.record?.text ?? ""), uri = `at://${event.did}/app.bsky.feed.post/${event.commit.rkey}`;
-    const group = TALK.test(text) ? "talk" : STRONG.test(text) ? "strong" : "plain";
-    if (group !== "plain" || Number.parseInt(order(uri).slice(0, 4), 16) < 2500) add(group, uri, event.commit.record);
+    const group = LIVE ? "live" : TALK.test(text) ? "talk" : STRONG.test(text) ? "strong" : "plain";
+    if (group !== "plain" && group !== "live" || Number.parseInt(order(uri).slice(0, 4), 16) < (LIVE ? 50_000 : 2500)) add(group, uri, event.commit.record);
   };
 });
-const chosen = Object.values(Object.groupBy(candidates, ({ group }) => group)).flatMap((list) => list!.sort((a, b) => order(a.id) < order(b.id) ? -1 : 1).slice(0, Math.round(MOST[list![0]!.group]! * 2.5)));
+const chosen = Object.values(Object.groupBy(candidates, ({ group }) => group)).flatMap((list) => list!.sort((a, b) => order(a.id) < order(b.id) ? -1 : 1).slice(0, Math.round(MOST[list![0]!.group]! * (LIVE && list![0]!.group === "live" ? 1.6 : 2.5))));
 const at = chosen.map((post) => ({ ...post, part: marks.has(post.id) ? "marked" : "new" }));
 
 /** What both labelers say of every ATProto post now, and who asked to be left alone. */
-const out = new Set<string>(), found = new Set<string>();
+const out = new Set<string>(), found = new Set<string>(), nowMarked = new Map<string, string[]>();
 await side(batches([...new Set(at.map(({ author }) => author))]), async (batch) => {
   const known = new Set<string>();
   for (const profile of (await get("app.bsky.actor.getProfiles", "actors", batch))?.profiles ?? []) {
@@ -124,7 +127,7 @@ await side(batches([...new Set(at.map(({ author }) => author))]), async (batch) 
 await side(batches(at.filter(({ author, part }) => !out.has(author) && part !== "marked").map(({ id }) => id)), async (batch) => {
   for (const post of (await get("app.bsky.feed.getPosts", "uris", batch))?.posts ?? []) {
     if ((post.labels ?? []).some((label: any) => REFUSED.includes(label.val))) refused.add(post.uri);
-    else found.add(post.uri);
+    else { found.add(post.uri); nowMarked.set(post.uri, (post.labels ?? []).filter((label: any) => Object.values(LABELERS).includes(label.src) && !label.neg && KIND_OF[label.val]).map((label: any) => label.val)); }
   }
 });
 for (const { id, part } of at) if (part === "marked") found.add(id);
@@ -132,7 +135,7 @@ const kept: Post[] = [], many = new Map<string, number>(), perAuthor = new Map<s
 for (const { part: _, ...post } of at) {
   if (!found.has(post.id) || out.has(post.author) || refused.has(post.id) || refused.has(post.author) || (many.get(post.group) ?? 0) >= MOST[post.group]! || (perAuthor.get(post.author) ?? 0) >= 2) continue;
   many.set(post.group, (many.get(post.group) ?? 0) + 1); perAuthor.set(post.author, (perAuthor.get(post.author) ?? 0) + 1);
-  kept.push(post);
+  kept.push({ ...post, marks: post.marks.length ? post.marks : nowMarked.get(post.id) ?? [] });
 }
 console.log("posts", JSON.stringify(Object.fromEntries(many)), "last label", LAST);
 writeFileSync(OUT, JSON.stringify(kept));

@@ -69,6 +69,12 @@ const WAYS = {
     const p = (kind) => entry.top_logprobs.filter(({ token }) => start(token) === kind).reduce((sum, { logprob }) => sum + Math.exp(logprob), 0);
     const bad = p("bad") + p("half") / 2, good = p("good") + p("half") / 2; return withOdds([good / (good + bad), bad / (good + bad), 0, 0, 0]);
   },
+  /** A larger model that thinks first, as the referee of what the smaller ones stop. */
+  referee: async (text) => {
+    const { message } = await chat([system(POLICY), post(text)], { max_tokens: 900, logprobs: false, top_logprobs: undefined, chat_template_kwargs: { reasoning_effort: "low" } });
+    const letter = /\b([A-E])\b(?!.*\b[A-E]\b)/su.exec(message.content ?? "")?.[1]; if (!letter) throw new Error("no answer");
+    return withOdds(LETTERS.map((one) => one === letter ? 1 : 0));
+  },
   vectors: async (text) => {
     const call = async (path, body) => { const response = await fetch(`http://127.0.0.1:8080${path}`, { method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(180_000), body: JSON.stringify(body) }); if (!response.ok) throw new Error(`${response.status} ${(await response.text()).slice(0, 200)}`); return response.json(); };
     const { prompt } = await call("/apply-template", { messages: [{ role: "user", content: `${SHORT}\n\nPost: ${text}\n\nAnswer yes or no.` }], ...off });
