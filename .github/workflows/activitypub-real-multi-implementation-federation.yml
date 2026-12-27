@@ -61,6 +61,25 @@ jobs:
             compose_overlay: fedify-sidecar/interop/ap/docker-compose.misskey.yml
             actor_uri: https://misskey.test/@interop
             remote_version: Misskey 2026.7.0@sha256:2fd5c68fb02a354979caeb37560e0dea50d8a84b78a7b0d769e4e9cf426a4b68
+          # Misskey's forks: Misskey's lane, with their own image and host (docker-compose.misskey.yml).
+          - target: catodon
+            target_host: catodon.test
+            activitypods_host: activitypods.test
+            compose_overlay: fedify-sidecar/interop/ap/docker-compose.misskey.yml
+            actor_uri: https://catodon.test/@interop
+            remote_version: Catodon 26.12.3 (codefloe.com/catodon/catodon:26.12.3)
+            misskey_image: codefloe.com/catodon/catodon:26.12.3
+            misskey_home: /catodon
+            misskey_db_image: groonga/pgroonga:4.1.0-alpine-18
+          - target: sharkey
+            target_host: sharkey.test
+            activitypods_host: activitypods.test
+            compose_overlay: fedify-sidecar/interop/ap/docker-compose.misskey.yml
+            actor_uri: https://sharkey.test/@interop
+            remote_version: Sharkey latest stable (registry.activitypub.software/transfem-org/sharkey:latest; digest in the evidence)
+            misskey_image: registry.activitypub.software/transfem-org/sharkey:latest
+            misskey_home: /sharkey
+            misskey_db_image: ''
           - target: friendica
             target_host: friendica.test
             activitypods_host: activitypods.test
@@ -124,7 +143,12 @@ jobs:
       WAFRN_ROUTER_OVERLAY: fedify-sidecar/interop/ap/docker-compose.wafrn-router.yml
       WAFRN_OVERLAY: fedify-sidecar/interop/ap/docker-compose.wafrn.yml
       # Targets whose lane also proves posts, edits, deletes, likes, reposts and quotes both ways.
-      INTERACTION_TARGETS: '["mastodon","akkoma","misskey"]'
+      INTERACTION_TARGETS: '["mastodon","akkoma","misskey","catodon","sharkey"]'
+      # Misskey's forks (catodon, sharkey) run Misskey's lane with their own image; empty means Misskey's own.
+      MISSKEY_IMAGE: ${{ matrix.misskey_image || '' }}
+      MISSKEY_HOME: ${{ matrix.misskey_home || '' }}
+      MISSKEY_DB_IMAGE: ${{ matrix.misskey_db_image || '' }}
+      MISSKEY_HOST: ${{ matrix.target_host }}
       TARGET: ${{ matrix.target }}
       TARGET_HOST: ${{ matrix.target_host }}
       ACTIVITYPODS_HOST: ${{ matrix.activitypods_host }}
@@ -320,13 +344,17 @@ jobs:
               AP_INTEROP_PIXELFED_USERNAME="${TARGET_USERNAME}" \
                 fedify-sidecar/interop/ap/scripts/bootstrap-pixelfed-account.sh
               ;;
-            misskey)
+            misskey|catodon|sharkey)
               fedify-sidecar/interop/ap/scripts/prepare-misskey-config.sh
               AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_MISSKEY_OVERLAY="${MISSKEY_OVERLAY}" \
               AP_INTEROP_MISSKEY_USERNAME="${TARGET_USERNAME}" \
                 fedify-sidecar/interop/ap/scripts/bootstrap-misskey-account.sh
               . fedify-sidecar/interop/ap/runtime/misskey-actor.env
               echo "TARGET_ACTOR_URI=${TARGET_ACTOR_URI}" >> "${GITHUB_ENV}"
+              # A fork pinned by tag: record the exact image it ran.
+              if [[ -n "${MISSKEY_IMAGE}" ]]; then
+                docker image inspect --format '{{json .RepoDigests}}' "${MISSKEY_IMAGE}" | tee "${EVIDENCE_DIR}/image-digest.json"
+              fi
               ;;
             friendica)
               AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_FRIENDICA_OVERLAY="${FRIENDICA_OVERLAY}" \
@@ -381,7 +409,7 @@ jobs:
             | tee "${EVIDENCE_DIR}/proof-router-hosts.json"
           readiness_uri="${TARGET_ACTOR_URI}"
           readiness_accept='application/activity+json'
-          if [[ "${TARGET}" == gotosocial || "${TARGET}" == misskey || "${TARGET}" == bonfire ]]; then
+          if [[ "${TARGET}" == gotosocial || "${TARGET}" =~ ^(misskey|catodon|sharkey)$ || "${TARGET}" == bonfire ]]; then
             # Bonfire 1.1.2 ships with reject_unsigned on (authorized fetch) and
             # answered every unsigned actor GET with 401 on the hosted runner.
             # GoToSocial deliberately requires an HTTP signature on actor GETs.
@@ -743,7 +771,7 @@ jobs:
             gotosocial) docker compose -f "${COMPOSE_FILE}" logs --no-color gotosocial-app 2>/dev/null || true ;;
             akkoma) docker compose -f "${COMPOSE_FILE}" --profile akkoma logs --no-color akkoma-app 2>/dev/null || true ;;
             pixelfed) docker compose -f "${COMPOSE_FILE}" -f "${PIXELFED_OVERLAY}" logs --no-color pixelfed-app pixelfed-horizon 2>/dev/null || true ;;
-            misskey) docker compose -f "${COMPOSE_FILE}" -f "${MISSKEY_OVERLAY}" logs --no-color misskey-app misskey-db 2>/dev/null || true ;;
+            misskey|catodon|sharkey) docker compose -f "${COMPOSE_FILE}" -f "${MISSKEY_OVERLAY}" logs --no-color misskey-app misskey-db 2>/dev/null || true ;;
             friendica)
               docker compose -f "${COMPOSE_FILE}" -f "${FRIENDICA_OVERLAY}" logs --no-color friendica-app friendica-worker 2>/dev/null || true
               # Friendica logs receiver, signature and worker decisions to its own
@@ -797,7 +825,7 @@ jobs:
           if [[ "${TARGET}" == pixelfed ]]; then
             docker compose -f "${COMPOSE_FILE}" -f "${PIXELFED_OVERLAY}" down -v || true
           fi
-          if [[ "${TARGET}" == misskey ]]; then
+          if [[ "${TARGET}" =~ ^(misskey|catodon|sharkey)$ ]]; then
             docker compose -f "${COMPOSE_FILE}" -f "${MISSKEY_OVERLAY}" down -v || true
           fi
           if [[ "${TARGET}" == friendica ]]; then

@@ -38,6 +38,17 @@ https://misskey.test {
   reverse_proxy misskey-app:3000
 }
 
+# Misskey's forks run as the misskey-app service of docker-compose.misskey.yml.
+https://catodon.test {
+  tls /certs/catodon.test.crt /certs/catodon.test.key
+  reverse_proxy misskey-app:3000
+}
+
+https://sharkey.test {
+  tls /certs/sharkey.test.crt /certs/sharkey.test.key
+  reverse_proxy misskey-app:3000
+}
+
 https://friendica.test {
   tls /certs/friendica.test.crt /certs/friendica.test.key
   reverse_proxy friendica-app:80

@@ -60,7 +60,7 @@ function remoteHttp(baseUrl) {
       let payload;
       const headers = { host: base.host, accept };
       if (body !== undefined) {
-        const value = authInBody ? { i: token, ...body } : body;
+        const value = authInBody ? { ...body, i: token } : body;
         payload = Buffer.from(form ? new URLSearchParams(value).toString() : JSON.stringify(value));
         headers['content-type'] = form ? 'application/x-www-form-urlencoded' : 'application/json';
         headers['content-length'] = payload.length;
@@ -203,7 +203,12 @@ function misskeyApi(call) {
       const res = await api('notes/create', { text, visibility: 'public', ...(quoteId ? { renoteId: quoteId } : {}) });
       return { id: res.createdNote.id, uri: null, quote: quoteOf(res.createdNote) };
     },
-    async edit(noteId, text) { await api('notes/update', { noteId, text }); },
+    // Sharkey and Catodon name it notes/edit; a Misskey build that has edits, notes/update.
+    async edit(noteId, text) {
+      const res = await call('POST', '/api/notes/edit', { i: undefined, editId: noteId, noteId, text, visibility: 'public' }, { authInBody: true });
+      if (res.status >= 200 && res.status < 300) return;
+      await api('notes/update', { noteId, text });
+    },
     async like(noteId) { await api('notes/reactions/create', { noteId, reaction: '👍' }); },
     async repost(noteId) { await api('notes/create', { renoteId: noteId, visibility: 'public' }); },
     async remove(noteId) { await api('notes/delete', { noteId }); },

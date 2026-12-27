@@ -43,8 +43,8 @@ token_for() {
         puts token.token
       ' | tail -n 1
       ;;
-    misskey)
-      # Misskey keeps each local user's API token with the user.
+    misskey|catodon|sharkey)
+      # Misskey and its forks keep each local user's API token with the user.
       compose exec -T misskey-db /bin/sh -lc \
         "PGPASSWORD=\"\$POSTGRES_PASSWORD\" psql -U misskey -d misskey -tAc \"select token from \\\"user\\\" where username='${USERNAME}' and host is null;\"" \
         | tr -d '[:space:]'
@@ -62,8 +62,9 @@ case "${TARGET}" in
     FAMILY=mastodon-api; BASE=https://akkoma; SKIP=""
     LOGIN="${USERNAME}"; PASSWORD="${AP_INTEROP_AKKOMA_PASSWORD:-InteropPassword!123}"
     ;;
-  # Misskey has no way to edit a post.
+  # Misskey has no way to edit a post; its forks Sharkey and Catodon do.
   misskey) FAMILY=misskey-api; BASE=https://misskey.test; SKIP="server-edit-reaches-pod" ;;
+  catodon|sharkey) FAMILY=misskey-api; BASE="https://${TARGET_HOST:?TARGET_HOST}"; SKIP="" ;;
   *) fail "no interaction proof for ${TARGET} yet" ;;
 esac
 

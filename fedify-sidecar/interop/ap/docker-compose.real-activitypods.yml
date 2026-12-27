@@ -19,6 +19,8 @@ services:
           - pixelfed.test
           - bonfire.test
           - misskey.test
+          - catodon.test
+          - sharkey.test
           - friendica.test
           - castopod.test
           - inkwell.test

@@ -17,7 +17,7 @@ umask 077
 config_tmp=$(mktemp "${RUNTIME_DIR}/default.yml.XXXXXX")
 trap 'rm -f "${config_tmp}"' EXIT HUP INT TERM
 cat >"${config_tmp}" <<EOF
-url: https://misskey.test/
+url: https://${MISSKEY_HOST:-misskey.test}/
 port: 3000
 setupPassword: ${MISSKEY_SETUP_PASSWORD}
 db:

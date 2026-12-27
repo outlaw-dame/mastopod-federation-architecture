@@ -44,12 +44,12 @@ if [ -n "${COMPOSE_OVERLAY}" ]; then
 fi
 
 if [ -z "${TARGET}" ] || [ -z "${ACTOR_URI}" ]; then
-  echo "usage: assert-real-follow-accepted.sh <mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|friendica|castopod|inkwell|peertube|writefreely|wafrn> <actor-uri> [local-username]" >&2
+  echo "usage: assert-real-follow-accepted.sh <mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|catodon|sharkey|friendica|castopod|inkwell|peertube|writefreely|wafrn> <actor-uri> [local-username]" >&2
   exit 2
 fi
 
 case "${TARGET}" in
-  mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|friendica|castopod|inkwell|peertube|writefreely|wafrn) ;;
+  mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|catodon|sharkey|friendica|castopod|inkwell|peertube|writefreely|wafrn) ;;
   *) fail "unsupported target '${TARGET}'" ;;
 esac
 case "${EXPECTED_COUNT}:${ATTEMPTS}:${DELAY_SECONDS}" in
@@ -115,7 +115,7 @@ query_count() {
       [ -n "${value}" ] || return 1
       printf '%s\n' "${value}"
       ;;
-    misskey)
+    misskey|catodon|sharkey)
       compose exec -T misskey-db /bin/sh -lc \
         "PGPASSWORD=\"\$POSTGRES_PASSWORD\" psql -U misskey -d misskey -v ON_ERROR_STOP=1 -tAc \"select count(*) from \\\"following\\\" f join \\\"user\\\" follower on follower.id=f.\\\"followerId\\\" join \\\"user\\\" target on target.id=f.\\\"followeeId\\\" where follower.uri='${actor_sql}' and target.username='${username_sql}' and target.host is null;\""
       ;;
@@ -303,7 +303,7 @@ case "${TARGET}" in
   bonfire)
     compose logs --no-color bonfire-app >&2 || true
     ;;
-  misskey)
+  misskey|catodon|sharkey)
     compose logs --no-color misskey-app >&2 || true
     ;;
   friendica)
