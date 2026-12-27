@@ -111,7 +111,6 @@ const chosen = Object.values(Object.groupBy(candidates, ({ group }) => group)).f
 const at = chosen.map((post) => ({ ...post, part: marks.has(post.id) ? "marked" : "new" }));
 
 /** What both labelers say of every ATProto post now, and who asked to be left alone. */
-const at = posts.filter(({ net }) => net === "at");
 const out = new Set<string>(), found = new Set<string>();
 await side(batches([...new Set(at.map(({ author }) => author))]), async (batch) => {
   const known = new Set<string>();
