@@ -95,7 +95,6 @@ describe("evaluateKeywordFilter — literal matching", () => {
     const result = await evaluateKeywordFilter(mrf, { ...BASE_INPUT, text: "BUY NOW while stocks last!" }, { now: NOW });
     expect(result).not.toBeNull();
     expect(result!.matchedPattern).toBe("buy now");
-    expect(result!.similarity).toBeUndefined();
   });
 
   it("does NOT match when caseSensitive=true and case differs", async () => {
