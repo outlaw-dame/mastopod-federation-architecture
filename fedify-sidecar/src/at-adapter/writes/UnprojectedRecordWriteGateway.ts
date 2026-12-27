@@ -22,7 +22,9 @@ import {
   type PodRepoWrite,
 } from "../repo/PodRepoClient.js";
 import { nextTid } from "../repo/AtRkeyService.js";
-import { XrpcErrors } from "../xrpc/middleware/XrpcErrorMapper.js";
+import { XrpcError, XrpcErrors } from "../xrpc/middleware/XrpcErrorMapper.js";
+import { randomUUID } from "node:crypto";
+import type { Redis } from "ioredis";
 import {
   SUPPORTED_COLLECTIONS,
   type AtCreateRecordInput,
@@ -36,6 +38,13 @@ import {
 /** An NSID as the atproto spec allows it: a reversed domain of two or more segments, then a name. */
 const NSID_RE =
   /^[a-zA-Z](?:[a-zA-Z0-9-]{0,62}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,62}[a-zA-Z0-9])?)+\.[a-zA-Z][a-zA-Z0-9]{0,62}$/;
+
+const LOCK_PREFIX = "at:unprojected:lock:";
+/** Longer than one shard commit with its blob work; a lock left by a crashed instance clears by then. */
+const LOCK_TTL_MS = 30_000;
+const LOCK_WAIT_MS = 5_000;
+const LOCK_POLL_MS = 50;
+const RELEASE_LOCK = `if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0`;
 
 /** Whether a collection is a well-formed NSID. */
 export function isValidCollection(collection: string): boolean {
@@ -60,6 +69,11 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
       AtBlobLifecycle,
       "prepareWrites" | "linkWrites" | "releaseWrites"
     >,
+    /**
+     * Serializes writes to one record across sidecar instances: the blob lifecycle reads and prunes a record's links
+     * around the commit, so two writes to the same record at once could release each other's blobs.
+     */
+    private readonly locks?: Pick<Redis, "set" | "eval">,
   ) {}
 
   public async createRecord(
@@ -212,6 +226,41 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
 
   /** One shard commit, with the blob lifecycle around it as AtProjectionWorker.commitOps does. */
   private async commit(
+    auth: AtSessionContext,
+    write: PodRepoWrite,
+    swapCommit: string | undefined,
+  ) {
+    return this.locked(`${auth.did} ${write.collection}/${write.rkey}`, () =>
+      this.commitUnlocked(auth, write, swapCommit),
+    );
+  }
+
+  /** Runs `fn` holding the record's lock; refuses after a short wait rather than racing another write. */
+  private async locked<T>(record: string, fn: () => Promise<T>): Promise<T> {
+    if (!this.locks) return fn();
+    const key = `${LOCK_PREFIX}${record}`;
+    const token = randomUUID();
+    const deadline = Date.now() + LOCK_WAIT_MS;
+    while (
+      (await this.locks.set(key, token, "PX", LOCK_TTL_MS, "NX")) !== "OK"
+    ) {
+      if (Date.now() >= deadline) {
+        throw new XrpcError(
+          503,
+          "WriteTimeout",
+          "Another write to this record is in progress; try again",
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, LOCK_POLL_MS));
+    }
+    try {
+      return await fn();
+    } finally {
+      await this.locks.eval(RELEASE_LOCK, 1, key, token).catch(() => undefined);
+    }
+  }
+
+  private async commitUnlocked(
     auth: AtSessionContext,
     write: PodRepoWrite,
     swapCommit: string | undefined,

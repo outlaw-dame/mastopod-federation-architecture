@@ -60,6 +60,62 @@ const declaration = {
 };
 
 describe("UnprojectedRecordWriteGateway", () => {
+  it("lets one write to a record at a time run its blob work and commit", async () => {
+    const { podRepo } = await setup();
+    const keys = new Map<string, string>();
+    const locks = {
+      set: vi.fn(async (key: string, value: string) => {
+        if (keys.has(key)) return null;
+        keys.set(key, value);
+        return "OK";
+      }),
+      eval: vi.fn(
+        async (_script: string, _n: number, key: string, token: string) => {
+          if (keys.get(key) === token) keys.delete(key);
+          return 1;
+        },
+      ),
+    };
+    let running = 0;
+    let most = 0;
+    const lifecycle = {
+      prepareWrites: vi.fn(async (did: string, writes: unknown[]) => {
+        running += 1;
+        most = Math.max(most, running);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return { did, writes, additions: [] };
+      }),
+      linkWrites: vi.fn(async () => undefined),
+      releaseWrites: vi.fn(async () => {
+        running -= 1;
+      }),
+    };
+    const gateway = new UnprojectedRecordWriteGateway(
+      {} as never,
+      podRepo,
+      { getByCanonicalAccountId: async () => ({ status: "active" }) as never },
+      lifecycle as never,
+      locks as never,
+    );
+    const put = (version: string) =>
+      gateway.putRecord(
+        {
+          repo: DID,
+          collection: "com.germnetwork.declaration",
+          rkey: "self",
+          record: { ...declaration, version },
+        },
+        AUTH,
+      );
+    // The record exists first, so both writes below are plain replacements.
+    await put("2.0.0");
+    most = 0;
+    running = 0;
+    await Promise.all([put("2.0.1"), put("2.0.2")]);
+    expect(most).toBe(1);
+    expect(keys.size).toBe(0);
+  });
+
   it("keeps the blobs such a record references, and releases them when it is deleted", async () => {
     const { shard, podRepo } = await setup();
     const lifecycle = {
