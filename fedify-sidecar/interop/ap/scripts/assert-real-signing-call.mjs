@@ -125,11 +125,21 @@ for (const row of rows) {
   row.request.requests.forEach((requestItem, index) => {
     const result = row.response.results[index];
     if (result?.ok === true && requestItem?.method === 'POST' && /^ap_post_v1(?:_ct)?$/u.test(requestItem?.profile || '')) {
+      let posted = null;
+      try { posted = JSON.parse(requestItem.body?.bytes || 'null'); } catch { /* not JSON */ }
       successfulPostCalls.push({
         requestId: requestItem.requestId,
         actorUri: requestItem.actorUri,
         targetHost: requestItem.target?.host,
-        targetPath: requestItem.target?.path
+        targetPath: requestItem.target?.path,
+        activityType: posted?.type ?? null,
+        objectType: typeof posted?.object === 'object' && posted.object ? posted.object.type ?? null : null,
+        profile: requestItem.profile,
+        isThisFollow: posted?.id === activityId,
+        followObject: posted?.id === activityId ? posted?.object ?? null : undefined,
+        keyId: result.meta?.keyId ?? null,
+        signedHeaders: result.meta?.signedHeaders ?? null,
+        algorithm: result.meta?.algorithm ?? null
       });
     }
     if (requestItem.actorUri !== actorUri) return;
@@ -166,8 +176,12 @@ for (const row of rows) {
   });
 }
 
-if (matches.length !== 1 || successfulPostCalls.length !== 1) {
+// The Follow must be signed exactly once. Other deliveries the Pod makes on its own (a new account's
+// profile, for one) are listed in the evidence, not refused: they are not this proof's subject.
+const otherSuccessfulPosts = successfulPostCalls.filter(call => !matches.some(match => match.requestId === call.requestId));
+if (matches.length !== 1) {
   console.error(`expected one plan-bound successful ActivityPods POST signing result for actor=${actorUri} targetHost=${targetHost}; exact=${matches.length} allSuccessfulPosts=${successfulPostCalls.length}`);
+  console.error(JSON.stringify({ otherSuccessfulPosts }));
   process.exit(1);
 }
 
@@ -183,6 +197,7 @@ const evidence = {
   bodySha256Base64: [...new Set(matches.map(match => match.bodySha256Base64))],
   successfulSigningCalls: matches.length,
   allSuccessfulPostSigningCalls: successfulPostCalls.length,
+  otherSuccessfulPosts,
   signerKeyIds: [...new Set(matches.map(match => match.keyId))],
   requestIds: [...new Set(matches.map(match => match.requestId))]
 };

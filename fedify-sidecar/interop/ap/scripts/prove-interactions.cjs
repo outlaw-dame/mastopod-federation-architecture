@@ -55,10 +55,10 @@ function remoteHttp(baseUrl) {
   const [routerHost, routerPort] = (process.env.AP_INTEROP_ROUTER_HOST || '127.0.0.1:443').split(':');
   const ca = process.env.AP_INTEROP_CA ? fs.readFileSync(process.env.AP_INTEROP_CA) : undefined;
   const token = process.env.AP_INTEROP_REMOTE_TOKEN || '';
-  return function call(method, path, body, { form = false, authInBody = false } = {}) {
+  return function call(method, path, body, { form = false, authInBody = false, accept = 'application/json' } = {}) {
     return new Promise((resolve, reject) => {
       let payload;
-      const headers = { host: base.host, accept: 'application/json' };
+      const headers = { host: base.host, accept };
       if (body !== undefined) {
         const value = authInBody ? { i: token, ...body } : body;
         payload = Buffer.from(form ? new URLSearchParams(value).toString() : JSON.stringify(value));
@@ -200,7 +200,23 @@ function apIdOf(family, baseUrl, post) {
 // ---------------------------------------------------------------------------------------------
 // The Pod side: one broker for the whole run, and one inbox listener that keeps what arrives.
 
-async function startPod(webId, dataset, remoteActor) {
+// The server's own id for its actor: Mastodon 4.5 names actors /ap/users/<id> and keeps
+// /users/<name> as an alias, so activities carry an id other than the one the lane follows.
+async function canonicalActorIds(call, remoteActor) {
+  const ids = new Set([remoteActor]);
+  try {
+    const res = await new Promise((resolve, reject) => {
+      const url = new URL(remoteActor);
+      call('GET', `${url.pathname}${url.search}`, undefined, { accept: 'application/activity+json' }).then(resolve, reject);
+    });
+    if (res.status === 200 && typeof res.json?.id === 'string') ids.add(res.json.id);
+  } catch {
+    /* the alias alone */
+  }
+  return ids;
+}
+
+async function startPod(webId, dataset, remoteActors) {
   const broker = new ServiceBroker({
     nodeID: `ap-interactions-${process.pid}-${crypto.randomBytes(4).toString('hex')}`,
     logger: false,
@@ -214,7 +230,7 @@ async function startPod(webId, dataset, remoteActor) {
     events: {
       'activitypub.inbox.received'(ctx) {
         const activity = ctx.params?.activity;
-        if (idOf(activity?.actor) !== remoteActor) return;
+        if (!remoteActors.has(idOf(activity?.actor))) return;
         if (!asArray(ctx.params?.recipients).map(idOf).includes(webId)) return;
         received.push(activity);
       }
@@ -313,7 +329,9 @@ async function main(argv) {
   }
   const needs = (...keys) => keys.every(k => state[k] !== undefined && state[k] !== null);
 
-  const pod = await startPod(webId, dataset, remoteActor);
+  const remoteActorIds = await canonicalActorIds(call, remoteActor);
+  const owner = [...remoteActorIds].pop();
+  const pod = await startPod(webId, dataset, remoteActorIds);
   try {
     await step('server-finds-pod-account', async () => {
       state.podAccount = await remote.resolveAccount(webId);
@@ -391,12 +409,12 @@ async function main(argv) {
     // Pod -> server: interactions with the server's post.
     if (needs('serverPost', 'serverPostUri')) {
       await step('pod-like-reaches-server', async () => {
-        await pod.like(state.serverPostUri, remoteActor);
+        await pod.like(state.serverPostUri, owner);
         if (!needs('podAccount')) throw new Error('the server never had the Pod account');
         await until('like', () => remote.likedBy(state.serverPost, state.podAccount));
       });
       await step('pod-repost-reaches-server', async () => {
-        await pod.repost(state.serverPostUri, remoteActor);
+        await pod.repost(state.serverPostUri, owner);
         if (!needs('podAccount')) throw new Error('the server never had the Pod account');
         await until('repost', () => remote.repostedBy(state.serverPost, state.podAccount));
       });
@@ -404,7 +422,7 @@ async function main(argv) {
       await step('pod-quote-reaches-server', async () => {
         await pod.post(`<p>Pod quote ${m4}</p><p>RE: <a href="${state.serverPostUri}">${state.serverPostUri}</a></p>`, {
           quote: state.serverPostUri,
-          extraTo: [remoteActor]
+          extraTo: [owner]
         });
         if (!needs('podAccount')) throw new Error('the server never had the Pod account');
         const seen = await until('quote', () => remote.findPost(state.podAccount, m4));
@@ -446,6 +464,7 @@ async function main(argv) {
     ok: failed.length === 0,
     family,
     remoteActor,
+    remoteActorIds: [...remoteActorIds],
     podActor: webId,
     passed: results.filter(r => r.ok === true).map(r => r.step),
     failed,
