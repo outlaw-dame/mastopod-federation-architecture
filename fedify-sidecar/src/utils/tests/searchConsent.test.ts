@@ -183,6 +183,9 @@ describe("searchConsent", () => {
     expect(hasPublicSearchOptOut({ summary: '#<a href="https://x/noai"><b>NoAI</b></a>' })).toBe(true);
     expect(hasPublicSearchOptOut({ summary: "&#35;NoAI" })).toBe(true);
     expect(hasPublicSearchOptOut({ summary: "I <3 cats. #NoAI -> commissions open" })).toBe(true);
+    for (const other of ['<a href="/wiki/Robots#noindex">docs</a>', '<a href="#noindex">x</a>', '<img alt="#noai" title="#noai">', "<!-- #noai -->", "it&#39;s #fff"]) {
+      expect(hasPublicSearchOptOut({ summary: `<p>${other}</p>` }), other).toBe(false);
+    }
     expect(hasPublicSearchOptOut({ summary: "<p>I am #</p><p>nobots are here</p>" })).toBe(false);
   });
 });

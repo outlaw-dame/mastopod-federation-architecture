@@ -18,7 +18,7 @@ function setup(options: { suspect?: (text: string) => unknown; score?: (text: st
   let now = 0;
   const ask = vi.fn(async ({ texts }: { texts: string[] }) => ({ answers: [(options.suspect ?? (() => ({ suspect: true })))(texts[0]!)] }));
   const score = vi.fn(options.score ?? (async () => NONE));
-  const allows = vi.fn(async (_author: string) => (options.allows === undefined ? true : options.allows));
+  const allows = vi.fn(async (_author: string, _own?: boolean | null) => (options.allows === undefined ? true : options.allows));
   const logger = { warn: vi.fn() };
   const stored = new Map<string, number>();
   const redis = {
@@ -35,6 +35,7 @@ describe("harmText", () => {
   it("is the post's words, hashtags as words, without links, names and mail addresses", () => {
     expect(harmText({ texts: ["@bob@example.org @ann.bsky.social write to ann@example.org or https://example.org/ann #DeathThreat"], hashtags: ["FinalFantasy"] }))
       .toBe("write to or Death Threat Final Fantasy");
+    expect(harmText({ texts: [`${"word ".repeat(197)}john.doe@example.com`] })).not.toContain("john");
     // A post that brings its text twice is read once.
     expect(harmText({ texts: ["hello there", "hello there"] })).toBe("hello there");
   });
@@ -86,12 +87,14 @@ describe("the harm check", () => {
     const { check, score, allows } = setup();
     check.note(post("bad words", { actor: { ...ANN, summary: "Painter", indexable: false } }));
     await check.idle();
-    expect([score.mock.calls.length, allows.mock.calls.length]).toEqual([1, 0]);
+    expect(score).toHaveBeenCalledTimes(1);
+    expect(allows).toHaveBeenLastCalledWith(ANN.id, true);
     // The part of a profile that some servers give out for its key, and someone else's: the author's own is read.
     check.note(post("bad words again", { actor: { id: ANN.id, publicKey: {} } }));
     check.note(post("more bad words", { actor: { ...ANN, id: "https://example.org/users/bob" } }));
     await check.idle();
-    expect([score.mock.calls.length, allows.mock.calls.length]).toEqual([3, 2]);
+    expect(score).toHaveBeenCalledTimes(3);
+    expect(allows).toHaveBeenLastCalledWith(ANN.id, null);
   });
 
   it("leaves the model and the service alone for a while when they fail", async () => {
@@ -126,7 +129,7 @@ describe("the harm check", () => {
 
   it("takes a huge post without holding anything up or keeping it", () => {
     const began = performance.now();
-    for (const text of ["<".repeat(1_000_000), "word ".repeat(200_000), "a".repeat(1_000_000), "#".repeat(1_000_000), "@a".repeat(500_000)]) setup().check.note(post(text));
+    for (const text of ["<".repeat(1_000_000), "word ".repeat(200_000), "a".repeat(1_000_000), "#".repeat(1_000_000), "@a".repeat(500_000), `#${"·".repeat(1_000_000)}a`]) setup().check.note(post(text));
     expect(performance.now() - began).toBeLessThan(1500);
     expect(harmText({ texts: ["word ".repeat(200_000)] }).length).toBeLessThanOrEqual(1000);
   });
@@ -213,6 +216,8 @@ describe("one of our own users", () => {
     });
     expect([await both("", "").allows(uri), await both("", "").allows(did)]).toEqual([true, true]);
     expect([await both("#NoAI", "").allows(did), await both("", "#NoAI").allows(uri)]).toEqual([false, false]);
+    // What came with the post says yes; the other profile still has its say.
+    expect([await both("", "#NoAI").allows(uri, true), await both("", "").allows(uri, true)]).toEqual([false, true]);
     expect(await both("", "", async () => { throw new Error("down"); }).allows(uri)).toBeNull();
   });
 });
@@ -246,8 +251,12 @@ describe("which posts reach the harm check", () => {
     expect(note).not.toHaveBeenCalled();
     await receive(create({ to: [PUBLIC], attributedTo: "https://x/ann" }));
     expect(note).toHaveBeenCalledWith(expect.objectContaining({ source: "ap", author: "https://x/ann", actor: { id: "https://x/ann" }, texts: ["hello there"] }));
+    // The post's own wish, here in HTML alone: counted as left out.
+    await receive(create({ to: [PUBLIC], content: '<a href="https://x.com/">https://x.com/</a><a href="https://x/tags/noai">#<span>NoAI</span></a>' }));
+    expect(note).toHaveBeenLastCalledWith(expect.objectContaining({ source: "ap", author: null }));
+    note.mockClear();
     await screen.screenLocal(create({ to: ["https://x/bob"] }), "2", "https://pod/ann");
-    expect(note).toHaveBeenCalledTimes(1);
+    expect(note).not.toHaveBeenCalled();
     await screen.screenLocal(create({ to: [PUBLIC] }), "3", "https://pod/ann");
     expect(note).toHaveBeenLastCalledWith(expect.objectContaining({ source: "local", author: "https://pod/ann" }));
   });

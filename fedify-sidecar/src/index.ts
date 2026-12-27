@@ -922,6 +922,8 @@ function startContentTermScreen(existing?: Redis): ContentTermScreen {
   const screen = ContentTermScreen.fromEnv(redis, process.env, new AuthorChoice({
     ap: { fetch: async (request) => await readAuthor?.(request) ?? { ok: false, status: 0, reason: "not ready" } },
     alsoKnownAs: async (author) => {
+      // Not knowing yet who is one of ours is no answer.
+      if (config.enableXrpcServer && !identityRepo) throw new Error("identities not ready");
       const own = await (author.startsWith("did:") ? identityRepo?.getByAtprotoDid(author) : identityRepo?.getByActivityPubActorUri(author));
       return [own?.activityPubActorUri, own?.atprotoDid].filter((id): id is string => typeof id === "string" && id.length > 0);
     },

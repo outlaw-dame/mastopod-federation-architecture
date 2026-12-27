@@ -25,7 +25,7 @@ import {
   type ContentTermInput,
   type ContentTermMatch,
 } from "./ContentTermFilter.js";
-import { isPublicPost } from "../utils/searchConsent.js";
+import { hasPublicSearchOptOut, isPublicPost } from "../utils/searchConsent.js";
 import type { AuthorChoice } from "./AuthorChoice.js";
 import { HarmCheck, type HarmPost } from "./HarmCheck.js";
 import { OpenAiModeration } from "./OpenAiModeration.js";
@@ -58,13 +58,18 @@ export interface ContentTermHit {
   count: number;
 }
 
-/** The author of the public post an activity brings, when the one who sent it wrote it: null for a boost or a like of someone else's. */
-function publicAuthor(activity: Record<string, unknown>, sender: string): string | null {
+/**
+ * The public post an activity brings, when the one who sent it wrote it: null for a boost or a like of someone else's.
+ * Without an author when the post itself asks to be left out (#NoAI, noindex).
+ */
+function publicPostBy(activity: Record<string, unknown>, sender: string): { author: string | null } | null {
   if ((activity["type"] !== "Create" && activity["type"] !== "Update") || !isPublicPost(activity)) return null;
-  const stated = (activity["object"] as Record<string, unknown> | undefined)?.["attributedTo"];
+  const post = activity["object"];
+  const stated = (post as Record<string, unknown> | undefined)?.["attributedTo"];
   const authors = (Array.isArray(stated) ? stated : stated == null ? [] : [stated])
     .map((author) => (author && typeof author === "object" ? (author as Record<string, unknown>)["id"] : author));
-  return authors.every((author) => author === sender) ? sender : null;
+  if (!authors.every((author) => author === sender)) return null;
+  return { author: hasPublicSearchOptOut(post, { ignoreIndexable: true }) ? null : sender };
 }
 
 /** The author of a post in a public repo, null when they show it only to people who are signed in. */
@@ -130,8 +135,8 @@ export class ContentTermScreen {
   /** `sender`: the verified one, with their profile where it could be read. */
   screenActivityPub(activity: Record<string, unknown>, activityId: string, sender: { id: string; actor: Record<string, unknown> | null } | null = null):
     Promise<ContentTermDecision | null> {
-    const author = sender && publicAuthor(activity, sender.id);
-    return this.screen(activityPubTermFields(activity), "ap", activityId, false, author ? { author, actor: sender.actor } : null);
+    const post = sender && publicPostBy(activity, sender.id);
+    return this.screen(activityPubTermFields(activity), "ap", activityId, false, post && { ...post, actor: sender.actor });
   }
 
   /**
@@ -151,8 +156,7 @@ export class ContentTermScreen {
 
   /** A post by one of our own users, before it federates (to ActivityPub servers and to ATProto). */
   screenLocal(activity: Record<string, unknown>, activityId: string, actorUri: string | null = null): Promise<ContentTermDecision | null> {
-    const author = actorUri && publicAuthor(activity, actorUri);
-    return this.screen(activityPubTermFields(activity), "local", activityId, false, author ? { author } : null);
+    return this.screen(activityPubTermFields(activity), "local", activityId, false, actorUri ? publicPostBy(activity, actorUri) : null);
   }
 
   /** A post from someone's public ATProto repo. */

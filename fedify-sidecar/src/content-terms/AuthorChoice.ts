@@ -35,11 +35,14 @@ export class AuthorChoice {
     now?: () => number;
   }) {}
 
-  /** By actor URI or DID: a yes takes every profile the author has. Null when one can't be read, which is no yes. Never throws. */
-  async allows(author: string): Promise<boolean | null> {
+  /**
+   * By actor URI or DID: a yes takes every profile the author has. Null when one can't be read, which is no yes.
+   * `own`: what the author's own profile says, when it is known already. Never throws.
+   */
+  async allows(author: string, own: boolean | null = null): Promise<boolean | null> {
     const others = await Promise.resolve(this.deps.alsoKnownAs?.(author) ?? []).catch(() => null);
     if (!others) return null;
-    const answers = await Promise.all([...new Set([author, ...others])].map((id) => this.read(id)));
+    const answers = await Promise.all([...new Set([author, ...others])].map((id) => (id === author && own !== null ? own : this.read(id))));
     return answers.includes(false) ? false : answers.includes(null) ? null : true;
   }
 

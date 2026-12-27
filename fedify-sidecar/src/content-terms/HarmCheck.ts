@@ -42,7 +42,7 @@ export type HarmCount = (typeof HARM_COUNTS)[number];
 
 export interface HarmPost extends ContentTermInput {
   source: PostSource;
-  /** Actor URI or DID. */
+  /** Actor URI or DID; null for a post that says itself that it isn't for this. */
   author: string | null;
   /** The author's ActivityPub profile, where it was read already. */
   actor?: Record<string, unknown> | null;
@@ -68,7 +68,7 @@ export function harmText(fields: ContentTermInput): string {
     left -= part.length;
     return part ? [part] : [];
   });
-  return spellOutHashtags(contextOf({ ...fields, texts }, { pattern: /(?!)/u })).replace(/[^\s@]{1,64}@[^\s@]+\.[^\s@]+/gu, " ").replace(/\s+/gu, " ").trim();
+  return spellOutHashtags(contextOf({ ...fields, texts }, { pattern: /(?!)/u })).replace(/[^\s@]{1,64}@[^\s@]+/gu, " ").replace(/\s+/gu, " ").trim();
 }
 
 type Logger = { warn(message: string, meta?: Record<string, unknown>): void };
@@ -76,7 +76,7 @@ type Logger = { warn(message: string, meta?: Record<string, unknown>): void };
 export class HarmCheck {
   private readonly counts: RedisCounts;
   private readonly seen = new Set<string>();
-  /** `allowed`: whether it may be sent, null when the author's profile has to say so. */
+  /** `allowed`: what the post and the profile that came with it say of sending it; null when none came. */
   private readonly waiting: Array<{ source: PostSource; author: string | null; text: string; allowed: boolean | null }> = [];
   private busy = false;
   private working: Promise<void> = Promise.resolve();
@@ -165,7 +165,7 @@ export class HarmCheck {
     this.count(source, suspect === null ? "unread" : "read");
     if (!suspect) return;
     this.count(source, "suspect");
-    if (!(allowed ?? await this.deps.choice.allows(author!))) {
+    if (allowed === false || !author || !await this.deps.choice.allows(author, allowed)) {
       this.count(source, "left-out");
       return;
     }

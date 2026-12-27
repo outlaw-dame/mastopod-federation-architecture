@@ -159,9 +159,13 @@ export function hasSearchOptOutTag(tags: Iterable<string>): boolean {
   return false;
 }
 
-/** The hashtags of a text that may be HTML (#<span>NoAI</span>, as Mastodon links them, included) or plain ("I <3 cats #NoAI"). */
+/**
+ * The hashtags of a text that may be HTML or plain, read twice: as shown, and with a break at every tag but those
+ * of a link straight after a # (Mastodon has #<span>NoAI</span>). Neither reads what is inside a tag, such as an address.
+ */
 function hashtagsIn(text: string): string[] {
-  return [...extractHashtagsFromText(htmlToText(text)), ...extractHashtagsFromText(text)];
+  const apart = text.replace(/#(?:<\/?(?:a|b|em|i|span|strong)\b[^<>]*>)+/giu, "#").replace(/<[a-z/!][^<>]*>/giu, " ");
+  return [...extractHashtagsFromText(htmlToText(text)), ...extractHashtagsFromText(apart)];
 }
 
 /** Whether this text (HTML or plain) carries a no-indexing hashtag. */
