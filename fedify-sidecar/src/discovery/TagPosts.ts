@@ -21,6 +21,7 @@ import type { AccountConsentChecker } from "./AccountConsent.js";
 import { screenRefuses, type ProfileScreen } from "./AccountProfiles.js";
 import type { FediverseTrends } from "./FediverseTrends.js";
 import type { PopularPost } from "./PopularPosts.js";
+import type { ContentSearch } from "./SuggestionService.js";
 import type { RelayTagPosts } from "./RelayTagPosts.js";
 
 /** Posts taken in per network for one lookup. */
@@ -61,6 +62,8 @@ export class TagPosts {
     redis: TagPostsRedis;
     relayPosts?: Pick<RelayTagPosts, "newest"> | null;
     fediverse?: Pick<FediverseTrends, "tagged"> | null;
+    /** Our public index, for posts made on our own Pods, in any app. */
+    content?: ContentSearch | null;
     consent: Pick<AccountConsentChecker, "checkActor" | "checkDid">;
     screen?: ProfileScreen;
     /** Has a post read from its author's server and passed on; true when it was. */
@@ -107,14 +110,35 @@ export class TagPosts {
     const claimed = await this.deps.redis.set(`discovery:tag-posts:asked:v1:${tag}`, "1", "EX", COOLDOWN_SECONDS, "NX");
     if (claimed !== "OK") return 0;
     const deadline = this.now() + (this.deps.budgetMs ?? 6000);
-    const [at, ap] = await Promise.all([
+    const [at, own, ap] = await Promise.all([
       this.found(tag, async () => ((await this.deps.relayPosts?.newest(tag, CANDIDATES)) ?? [])
         .map((uri): Found => ({ protocol: "at", uri, author: uri.split("/")[2]! }))),
+      this.found(tag, () => this.onOurPods(tag)),
       this.found(tag, async () => ((await this.deps.fediverse?.tagged(tag, CANDIDATES)) ?? [])
         .map((post): Found => ({ protocol: "ap", uri: post.uri, author: post.actorUri }))),
     ]);
-    const taken = await Promise.all([at, ap].map((posts) => this.take(posts, deadline, hourLimit)));
-    return taken[0]! + taken[1]!;
+    const taken = await Promise.all([at, own, ap].map((posts) => this.take(posts, deadline, hourLimit)));
+    return taken.reduce((sum, count) => sum + count, 0);
+  }
+
+  /** The newest posts with the hashtag by accounts of our own Pods: no relay or other server need have them. */
+  private async onOurPods(tag: string): Promise<Found[]> {
+    const response = await this.deps.content?.search({
+      index: "public-content-v1",
+      body: {
+        size: CANDIDATES,
+        timeout: "2s",
+        _source: ["ap.objectUri", "author.apUri"],
+        query: { bool: {
+          filter: [{ term: { tags: tag } }, { term: { sourceKind: "local" } }, { term: { isDeleted: false } }, { exists: { field: "ap.objectUri" } },
+            { range: { createdAt: { gte: new Date(this.now() - 7 * 24 * 60 * 60 * 1000).toISOString() } } }],
+        } },
+        sort: [{ createdAt: "desc" }],
+      },
+    });
+    const hits: any[] = response?.body?.hits?.hits ?? [];
+    return hits.flatMap(({ _source: doc }) => typeof doc?.ap?.objectUri === "string" && typeof doc?.author?.apUri === "string"
+      ? [{ protocol: "ap" as const, uri: doc.ap.objectUri, author: doc.author.apUri }] : []);
   }
 
   private async found(tag: string, read: () => Promise<Found[]>): Promise<Found[]> {

@@ -247,6 +247,9 @@ import { AtIngressRuntime } from "./at-adapter/ingress/AtIngressRuntime.js";
 import { buildAtExternalFirehoseBootstrap, parseAtExternalFirehoseSources } from "./at-adapter/ingress/AtExternalFirehoseBootstrap.js";
 import type { AtThreadBackfill } from "./at-adapter/ingress/AtThreadBackfill.js";
 import { RelayFeedCounts } from "./discovery/RelayFeedCounts.js";
+import { OwnLinks } from "./discovery/OwnLinks.js";
+import { OwnPosts } from "./discovery/OwnPosts.js";
+import { ReactedPosts } from "./discovery/ReactedPosts.js";
 import { RelayPostCounts } from "./discovery/RelayPostCounts.js";
 import { RelayTagCounts } from "./discovery/RelayTagCounts.js";
 import { POSTS_BY_PAGE } from "./discovery/LinkPosts.js";
@@ -1093,6 +1096,15 @@ function sendQueueCapacityResponse(reply: FastifyReply, error: unknown): boolean
   return true;
 }
 
+/** The host an address or a bare host name stands for. */
+function hostIn(value: string | undefined): string | null {
+  try {
+    return value ? new URL(value.includes("://") ? value : `https://${value}`).host.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
 async function main() {
   // Validate before opening Redis/Kafka sockets or reporting provider readiness.
   assertNoRetiredInternalTokens(process.env);
@@ -1371,6 +1383,32 @@ async function main() {
     // blocks, subject rules and short read cache, each with its own per-domain
     // rate budget (relay volume must never use up the pod's read budget).
     let remoteFetchCacheRedis: Redis | null = null;
+    // What people here do, in any app: likes and boosts for popular posts and the counts on our own posts, and links.
+    // DISCOVERY_REACTED_POSTS=false turns it off.
+    let reactedPosts: ReactedPosts | null = null;
+    let ownPosts: OwnPosts | null = null;
+    let ownLinks: OwnLinks | null = null;
+    if (!/^(false|off|0|no)$/i.test(process.env["DISCOVERY_REACTED_POSTS"] ?? "")) {
+      remoteFetchCacheRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+      remoteFetchCacheRedis.on("error", (err: Error) =>
+        logger.error("Remote fetch cache Redis error", { error: err.message }),
+      );
+      reactedPosts = new ReactedPosts(remoteFetchCacheRedis as any, { logger });
+      ownLinks = new OwnLinks(remoteFetchCacheRedis as any, { logger });
+    }
+    // The hosts of our Pods, which need not be this server's: as set, and as seen on what our accounts commit.
+    const ownHosts = new Set([config.domain, process.env["ACTIVITYPODS_PUBLIC_URL"], process.env["ACTIVITYPODS_URL"]].flatMap((value) => hostIn(value) ?? []));
+    const isOurs = (uri: string) => ownHosts.has(hostIn(uri) ?? "");
+    const observeReceived = (activity: Record<string, unknown>, actorUri: string) => {
+      void reactedPosts?.observe(activity, actorUri);
+      void ownPosts?.observe(activity);
+    };
+    const observeCommitted = (activity: Record<string, unknown>, actorUri: string) => {
+      const host = hostIn(actorUri);
+      if (host) ownHosts.add(host);
+      observeReceived(activity, actorUri);
+      void ownLinks?.observe(activity, actorUri);
+    };
     const createSidecarRemoteFetchService = (opts: {
       rateLimitPrefix: string;
       perDomainPerMinute: number;
@@ -1932,6 +1970,7 @@ async function main() {
         activityPubOutboundDeliveryPolicy,
         sharedInboxCache,
         contentTerms: contentTermScreen,
+        onCommitted: observeCommitted,
         // Local public posts are also published to relays that accepted our
         // Follow, so relays can re-share them. AP_RELAY_PUBLISH=false turns
         // this off without dropping the relay subscription itself.
@@ -2109,6 +2148,7 @@ async function main() {
         ...(sidecarActorPaths.size > 0 ? { sidecarActorPaths } : {}),
         inboundIdempotencyGuard,
         announceAggregator,
+        onReceived: observeReceived,
         ...(spamEvaluator ? { spamEvaluator } : {}),
         ...(memoryApWebhook.enabled ? {
           apRemoteWebhookUrl: memoryApWebhook.url,
@@ -2740,6 +2780,29 @@ async function main() {
       }
       followedTags ??= new FollowedTags(remoteFetchCacheRedis as any);
       let suggestions: ReturnType<typeof createDiscovery> | null = null;
+      const countsAp = createSidecarRemoteFetchService({
+        rateLimitPrefix: "discovery-counts",
+        // Up to four reads a post, and most are of posts on our own Pods.
+        perDomainPerMinute: 240,
+        // A Pod lists everyone who liked a post.
+        maxBytes: 4 * 1024 * 1024,
+        timeoutMs: 5000,
+        // Authors are screened where a post is shown or passed on.
+        screenAuthors: false,
+      });
+      if (reactedPosts) {
+        ownPosts = new OwnPosts({
+          // An allowance of its own: a flood of likes can't use up what popular posts are read with.
+          ap: createSidecarRemoteFetchService({
+            rateLimitPrefix: "own-post-counts", perDomainPerMinute: 240, maxBytes: 4 * 1024 * 1024, timeoutMs: 5000, screenAuthors: false,
+          }),
+          redis: remoteFetchCacheRedis as any,
+          isOurs,
+          pass: async (post, { likes, shares, replies }, options) => (await inboundWorker?.passOwnPost(
+            post, { likeCount: likes.total, repostCount: shares.total, replyCount: replies.total }, options)) ?? false,
+          logger,
+        });
+      }
       try {
         suggestions = createDiscovery({
           content: openSearchReader as any,
@@ -2766,6 +2829,12 @@ async function main() {
           cache: remoteFetchCacheRedis as any,
           relayTags: new RelayTagCounts(remoteFetchCacheRedis as any),
           relayPosts: new RelayPostCounts(remoteFetchCacheRedis as any),
+          reactedPosts: reactedPosts && {
+            posts: reactedPosts,
+            ap: countsAp,
+          },
+          ownLinks,
+          isOurs,
           relayTagPosts: new RelayTagPosts(remoteFetchCacheRedis as any),
           relayLinks: new RelayLinkCounts(remoteFetchCacheRedis as any),
           relayLinkPosts: new RelayTagPosts(remoteFetchCacheRedis as any, { by: POSTS_BY_PAGE }),
@@ -2779,7 +2848,8 @@ async function main() {
           },
           tagPostsRedis: remoteFetchCacheRedis as any,
           // A popular post is read from its author's own server, then goes to search and the app like any other.
-          bringPost: async ({ protocol, uri }) => protocol === "at" ? atPostReader?.readPost(uri) : inboundWorker?.readPost(uri),
+          bringPost: async ({ protocol, uri }) => protocol === "at" ? atPostReader?.readPost(uri)
+            : ownPosts && isOurs(uri) ? ownPosts.bring(uri) : inboundWorker?.readPost(uri),
           hasPost: async ({ protocol, uri }) => (await (protocol === "at" ? atPostReader?.passedOn(uri) : inboundWorker?.passedOn(uri))) ?? false,
           userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
           // Blocks and subject rules as they stand now, applied to every profile answer (a kept one included).

@@ -2,7 +2,7 @@
  * Who is talking about a web page: recent posts that link to it, on both networks.
  *  - ATProto: the newest the relays sent (RelayTagPosts, kept by page).
  *  - The fediverse: what the servers whose trends are read list for it (FediverseTrends.sharing), which is only pages that
- *    trend there and only people who agreed to be discovered.
+ *    trend there and only people who agreed to be discovered; and posts made on our own Pods, in any app (OwnLinks).
  *
  * As with a hashtag's posts (TagPosts): only by authors who pass the consent check and whom this server's moderation
  * doesn't refuse, one post an author, each read from its author's own server and passed on to the app. The answer is the
@@ -13,6 +13,7 @@ import { createHash } from "node:crypto";
 import type { AccountConsentChecker } from "./AccountConsent.js";
 import { screenRefuses, type ProfileScreen } from "./AccountProfiles.js";
 import type { FediverseTrends } from "./FediverseTrends.js";
+import type { OwnLinks } from "./OwnLinks.js";
 import type { PopularPost } from "./PopularPosts.js";
 import type { RelayTagPosts } from "./RelayTagPosts.js";
 import { pageOf, pagesInBlocks } from "./SharedLinks.js";
@@ -51,6 +52,7 @@ export class LinkPosts {
     redis: TagPostsRedis;
     relayPosts?: Pick<RelayTagPosts, "newest"> | null;
     fediverse?: Pick<FediverseTrends, "sharing"> | null;
+    ownLinks?: Pick<OwnLinks, "posts"> | null;
     consent: Pick<AccountConsentChecker, "checkActor" | "checkDid">;
     screen?: ProfileScreen;
     /** Has a post read from its author's server and passed on; true when it was. */
@@ -81,12 +83,18 @@ export class LinkPosts {
     const kept = stored.filter((_, place) => allowed[place]);
     const deadline = this.now() + (this.deps.budgetMs ?? 6000);
     const have = new Set(kept.map(({ uri }) => uri));
-    const [at, ap] = await Promise.all([
+    const [at, own, elsewhere] = await Promise.all([
       this.found(async () => ((await this.deps.relayPosts?.newest(pageKey(page), CANDIDATES)) ?? [])
         .map((uri): Found => ({ protocol: "at", uri, author: uri.split("/")[2]! }))),
+      this.found(async () => ((await this.deps.ownLinks?.posts(page, CANDIDATES)) ?? [])
+        .map((post): Found => ({ protocol: "ap", ...post }))),
       this.found(async () => ((await this.deps.fediverse?.sharing(page, address, CANDIDATES)) ?? [])
         .map((post): Found => ({ protocol: "ap", uri: post.uri, author: post.actorUri }))),
     ]);
+    const here = new Set(own.map(({ author }) => author));
+    // Turn about, so that neither takes all the places.
+    const others = elsewhere.filter(({ author }) => !here.has(author));
+    const ap = Array.from({ length: Math.max(own.length, others.length) }, (_, i) => [own[i], others[i]]).flat().filter((post) => post !== undefined);
     const taken = await Promise.all([at, ap].map((posts) => this.take(posts.filter(({ uri }) => !have.has(uri)), deadline)));
     const all = [...taken.flat(), ...kept].slice(0, MAX_KEPT);
     if (all.length || stored.length) await this.deps.redis.set(key, JSON.stringify(all), "EX", KEEP_SECONDS).catch(() => undefined);
