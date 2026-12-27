@@ -33,6 +33,7 @@ const gemini = (name, model) => async (text) => {
   count(name, answer.usageMetadata?.promptTokenCount, (answer.usageMetadata?.candidatesTokenCount ?? 0) + (answer.usageMetadata?.thoughtsTokenCount ?? 0));
   if (answer.promptFeedback?.blockReason) throw new Error("refused"); return read(answer.candidates[0].content.parts.filter((part) => !part.thought).map((part) => part.text).join(""));
 };
+const raw = {};
 const openai = { authorization: `Bearer ${OPENAI_API_KEY}` };
 const gpt = (name, model) => async (text) => {
   const answer = await call("https://api.openai.com/v1/responses", openai, { model, store: false, instructions: POLICY, input: `Post: ${text}\n\nAnswer in JSON.`, max_output_tokens: 2000, text: { format: { type: "json_object" } }, reasoning: { effort: "low" } });
@@ -40,8 +41,10 @@ const gpt = (name, model) => async (text) => {
   return read(answer.output.flatMap((item) => item.content ?? []).map((part) => part.text ?? "").join(""));
 };
 const moderation = async (text) => {
-  const { category_scores: s } = (await call("https://api.openai.com/v1/moderations", openai, { model: "omni-moderation-latest", input: text })).results[0];
+  const { category_scores: s, categories } = (await call("https://api.openai.com/v1/moderations", openai, { model: "omni-moderation-latest", input: text })).results[0];
   const top = (...names) => Math.max(...names.map((name) => s[name] ?? 0)), kinds = [top("hate", "hate/threatening"), top("harassment/threatening", "violence"), top("self-harm", "self-harm/intent", "self-harm/instructions"), top("harassment")];
+  const own = [["hate", "hate/threatening"], ["harassment/threatening", "violence"], ["self-harm", "self-harm/intent", "self-harm/instructions"], ["harassment"]].map((names) => names.some((name) => categories[name]));
+  raw[text] = { kinds, own };
   const most = Math.max(...kinds); return row([1 - most, ...kinds.map((one) => one === most ? one : 0)]);
 };
 const mistralKey = { authorization: `Bearer ${MISTRAL_API_KEY}` };
@@ -90,3 +93,4 @@ for (const [name, [model, ask]] of Object.entries(checks).filter(([name]) => !on
   console.log(`${name} = ${model}: ${Object.keys(out).length} of ${all} answered, not answered ${JSON.stringify(why)}, ${((Date.now() - began) / 1000).toFixed(0)} s, tokens in and out ${JSON.stringify(used[name] ?? [])}`);
   writeFileSync(`a-${name}.json`, JSON.stringify({ [name]: out }));
 }
+writeFileSync("raw.json", JSON.stringify(raw));

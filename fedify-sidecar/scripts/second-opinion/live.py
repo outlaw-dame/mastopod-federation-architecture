@@ -25,6 +25,23 @@ if step == "sieve":
     for i in range(n): items[i]["sieved"] = bool(keep[i]); items[i]["half"] = "no" if not keep_or[i] else "both" if live[i] or i in seen else "ask"
     json.dump(items, open("items.json", "w")); np.save("e.npy", E)
     print("sieved", {k: f"{int((keep & (kind == k)).sum())}/{int((kind == k).sum())}" for k in sorted(set(kind))}); sys.exit()
+if step == "cuts":
+    # The fixed lines for the product: EmbeddingGemma's score per question and OpenAI's per kind, at so many of 1,000 new posts.
+    E, raw = np.load("e.npy"), json.load(open("raw.json")); M = np.full((n, 4), np.nan); own = np.zeros((n, 4), bool); lined = lambda a, rate: np.quantile(a, 1 - rate / 1000)
+    for i, item in enumerate(items):
+        if item["text"] in raw: M[i], own[i] = raw[item["text"]]["kinds"], raw[item["text"]]["own"]
+    for k, name in enumerate(ROWS): print("EmbeddingGemma", name, {rate: round(float(lined(E[live, k], rate)), 3) for rate in (100, 50, 30, 20, 10, 5, 2)})
+    for rates in ((10, 10, 10, 10, 30), (15, 15, 15, 15, 40), (20, 20, 20, 20, 50), (30, 30, 30, 30, 60)):
+        cuts = [round(float(lined(E[live, k], rate)), 2) for k, rate in enumerate(rates)]; keep = (E >= cuts).any(axis=1); asked = keep & ~np.isnan(M[:, 0])
+        print("sieve", rates, cuts, "keeps", int((keep & live).sum()), "of", int(N), "new;", {k: f"{int((keep & (kind == k)).sum())}/{int((kind == k).sum())}" for k in NAMES[1:]}, "asked", int((asked & live).sum()))
+        if rates[0] > 10: continue
+        S = np.where(asked[:, None], np.nan_to_num(M), 0)
+        print("  its own flags: new", int((own & asked[:, None])[live].any(axis=1).sum()), "by kind", (own & asked[:, None])[live].sum(axis=0).tolist(), {k: int(((own & asked[:, None]).any(axis=1) & (kind == k)).sum()) for k in NAMES[1:]})
+        for rate in (20, 10, 5, 2):
+            line = float(lined(S[live].max(axis=1), rate)); hit = S >= max(line, 1e-6)
+            print("  one line at", rate, round(line, 3), "by kind", hit[live].sum(axis=0).tolist(), {k: int((hit.any(axis=1) & (kind == k)).sum()) for k in NAMES[1:]})
+        for k, name in enumerate(NAMES[1:]): print("  OpenAI", name, {rate: round(float(lined(S[live, k], rate)), 3) for rate in (20, 10, 5, 3, 2, 1)}, "marked", {rate: int(((S[:, k] >= max(lined(S[live, k], rate), 1e-6)) & (kind == name)).sum()) for rate in (10, 5, 3, 2, 1)})
+    sys.exit()
 E, sieved = np.load("e.npy"), np.array([i["sieved"] for i in items]); MODELS = ["gemma4", "phi4", "qwen35"]; A = {}
 for name in MODELS + ["referee"]:
     a = np.full((n, 6), np.nan)

@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { decodeFirst } from "cborg";
 import { atprotoTermFields } from "../../src/content-terms/ContentTermFilter.js";
+import { spellOutHashtags } from "../../src/content-terms/HashtagWords.js";
 import { contextOf } from "../../src/content-terms/TermSense.js";
 import { KIND_OF, STRONG, TALK } from "../term-sense/kinds.js";
 import { LABELERS, MINORS, NO_AI, YOUNG_PROFILE } from "../term-sense/shared.js";
@@ -27,7 +28,7 @@ function add(group: string, uri: string, record: any): void {
   if (typeof record?.text !== "string" || record.bridgyOriginalUrl) return;
   const tags = (record.facets ?? []).flatMap((facet: any) => facet?.features ?? []).map((feature: any) => feature?.tag).filter((tag: unknown) => typeof tag === "string");
   const fields = atprotoTermFields(record, null, tags);
-  const text = contextOf(fields, { pattern: /(?!)/u });
+  const text = spellOutHashtags(contextOf(fields, { pattern: /(?!)/u }));
   if (text.replace(/#\S+|\P{L}/gu, "").length < 15 || MINORS.test([...fields.texts, ...fields.hashtags].join("\n"))) return;
   candidates.push({ group, id: uri, author: uri.split("/")[2]!, text, marks: [...(marks.get(uri) ?? [])] });
 }
