@@ -52,8 +52,8 @@ if __name__ == "__main__":
     literals = [f"{quote(f)}@{t}" for f in sorted(wanted) for t in sorted(wanted[f])]
     print(len(wanted), "different names", flush=True)
     called = {}
-    for n in range(0, len(literals), 1500):
-        for r in ask(f"names {n}", PREFIX + "SELECT DISTINCT ?name ?item ?links WHERE { VALUES ?name { " + " ".join(literals[n:n + 1500]) + " } ?item rdfs:label|skos:altLabel ?name . ?item wikibase:sitelinks ?links . FILTER(?links >= 2) }"):
+    for n in range(0, len(literals), 1200):
+        for r in ask(f"names {n}", PREFIX + "SELECT DISTINCT ?name ?item ?links WHERE { VALUES ?name { " + " ".join(literals[n:n + 1200]) + " } ?item rdfs:label|skos:altLabel ?name . ?item wikibase:sitelinks ?links . FILTER(?links >= 2) }"):
             called.setdefault(r["name"], {})[r["item"].rsplit("/", 1)[1]] = int(float(r["links"]))
     # The best known few of each name are enough to choose from.
     near = {name: sorted(items, key=lambda q: -items[q])[:12] for name, items in called.items()}
@@ -64,6 +64,8 @@ if __name__ == "__main__":
         values = " ".join("wd:" + q for q in ids[n:n + 3000])
         for r in ask(f"kinds {n}", PREFIX + "SELECT ?item ?kind WHERE { VALUES ?item { " + values + " } ?item wdt:P31 ?kind }"):
             about.setdefault(r["item"].rsplit("/", 1)[1], {}).setdefault("kinds", []).append(r["kind"].rsplit("/", 1)[1])
+        for r in ask(f"classes {n}", PREFIX + "SELECT DISTINCT ?item WHERE { VALUES ?item { " + values + " } ?item wdt:P279 ?above }"):
+            about.setdefault(r["item"].rsplit("/", 1)[1], {})["class"] = True
         for what, path in (("label", "rdfs:label"), ("text", "schema:description")):
             for r in ask(f"{what} {n}", PREFIX + "SELECT ?item ?v WHERE { VALUES ?item { " + values + " } ?item " + path + " ?v FILTER(LANG(?v) = \"en\" || LANG(?v) = \"mul\") }"):
                 about.setdefault(r["item"].rsplit("/", 1)[1], {})[what] = r["v"]
@@ -76,10 +78,10 @@ if __name__ == "__main__":
             choice = {}
             for form in forms(name):
                 for q in near.get(form, []):
-                    if q in about and "label" in about[q] and not NAMES & set(about[q].get("kinds", [])): choice[q] = max(choice.get(q, 0), called[form][q])
+                    if q in about and "label" in about[q] and "class" not in about[q] and not NAMES & set(about[q].get("kinds", [])): choice[q] = max(choice.get(q, 0), called[form][q])
             best = sorted(choice, key=lambda q: -choice[q])[:5]
             for q in best:
-                if q not in place: place[q] = len(texts); texts.append({"title": f"{about[q]['label']}: {about[q].get('text', '')}", "item": q})
+                if q not in place: place[q] = len(texts); texts.append({"title": f"{about[q]['label']}: {about[q].get('text', '')}", "item": q, "country": bool({"Q6256", "Q3624078", "Q7275", "Q3336843"} & set(about[q].get("kinds", [])))})
             found.append({"name": name, "kind": kind, "items": [[q, choice[q], place[q]] for q in best]})
         out.append(found)
     print(sum(bool(f["items"]) for o in out for f in o), "of", sum(map(len, out)), "names have an item;", len(texts), "descriptions to compare", flush=True)

@@ -26,13 +26,16 @@ for n, found in enumerate(linked):
         if best: other.append((n, f["name"], items[first[2]]["title"], items[f["items"][best][2]]["title"]))
     known.append(a); fitting.append(b)
 title = {i["item"]: i["title"] for i in items}
-random.seed(2)
-sample = random.sample([(n, name, q) for n, b in enumerate(fitting) for name, q in b.items() if q in title], 90)
-print("LINKS to judge by hand")
-for n, name, q in sample: print(f"  [{lang[n]}] {rows[n]['title'][:100]} | {name} -> {q} {title[q][:80]}")
-print(len(other), "names where the description changed the choice")
-for n, name, a, b in random.sample(other, min(40, len(other))): print(f"  [{lang[n]}] {rows[n]['title'][:90]} | {name}: {a[:55]} => {b[:55]}")
-
+random.seed(4)
+# Links sure enough to show a reader, by a rule set before looking: a name of several words (or 4+ letters in Japanese), and one item far better known than the next.
+def sure(n, f):
+    many = len(f["name"].split()) > 1 or (lang[n] == "ja" and len(f["name"]) > 3)
+    return bool(f["items"]) and many and (len(f["items"]) == 1 or f["items"][0][1] >= 3 * f["items"][1][1])
+every = [(n, f) for n, found in enumerate(linked) for f in found]
+shown = [(n, f) for n, f in every if sure(n, f)]
+print(len(every), "names,", sum(bool(f["items"]) for _, f in every), "linked,", len(shown), "sure;", len({n for n, _ in shown}), "of", len(rows), "headlines have a sure one")
+print("SURE LINKS to judge by hand")
+for n, f in random.sample(shown, min(100, len(shown))): print(f"  [{lang[n]}] {rows[n]['title'][:100]} | {f['name']} -> {items[f['items'][0][2]]['title'][:85]}")
 def words(text, language):
     if language == "ja":
         plain = re.sub(r"\W", "", text); return {plain[k:k + 2] for k in range(len(plain) - 1)}
@@ -87,11 +90,20 @@ wrong = [k for k in np.argsort(-score) if not same[k] and feature["fitting"][1][
 print("WRONG by the item rule")
 for k in wrong: print(f"  {score[k]:.3f} {rows[I[k]]['title'][:95]} || {rows[J[k]]['title'][:95]}")
 
-# Across languages nobody grouped them for us: the pairs an item rule would join, to judge by hand.
-bag = bags["fitting"]; often = Counter(x for b in bag for x in b); far = (V[X1] * V[X2]).sum(1)
-rare = np.array([sum(log(len(rows) / often[x]) for x in bag[i] & bag[j] if x in title) for i, j in zip(X1, X2)])
-print("ACROSS LANGUAGES", {f"{c} and rare {r}": int(((far >= c) & (rare >= r)).sum()) for c in (.82, .86, .9) for r in (4, 6, 9)}, "close without any shared item", {c: int(((far >= c) & (rare == 0)).sum()) for c in (.86, .9, .94)})
-for low, high in ((.9, 2), (.86, .9), (.82, .86)):
-    picked = [k for k in np.nonzero((far >= low) & (far < high) & (rare >= 6))[0]]; random.seed(3)
-    print(f"  from {low}:")
-    for k in random.sample(picked, min(30, len(picked))): print(f"  {far[k]:.3f} {rare[k]:.0f} [{lang[X1[k]]}] {rows[X1[k]]['title'][:95]} || [{lang[X2[k]]}] {rows[X2[k]]['title'][:95]}")
+# Set before looking, after the first run: articles that share an item which isn't a country, and are .90 alike.
+country = {i["item"] for i in items if i["country"]}
+own = [{q for q in b.values() if q in title and q not in country} for b in fitting]
+shares = lambda A, B: np.array([len(own[i] & own[j]) for i, j in zip(A, B)])
+here = shares(I, J); live = (score >= .94) & (feature["words"][0] >= 2)
+print("SAME LANGUAGE, with an item that isn't a country")
+for cut in (.94, .92, .90): line(f"live rule, or .{round(cut * 100)} and such an item", live | ((score >= cut) & (here >= 1)))
+for cut in (.92, .90, .88): line(f"live rule, or .{round(cut * 100)} and two such items", live | ((score >= cut) & (here >= 2)))
+far, there = (V[X1] * V[X2]).sum(1), shares(X1, X2)
+print("ACROSS LANGUAGES", {c: (int(((far >= c) & (there >= 1)).sum()), int(((far >= c) & (there >= 2)).sum())) for c in (.92, .9, .88, .86)}, "without one", {c: int(((far >= c) & (there == 0)).sum()) for c in (.92, .9, .88)})
+def show(name, hit, most):
+    picked = [int(k) for k in np.nonzero(hit)[0]]; random.seed(5)
+    print(f"{name}: {len(picked)}")
+    for k in random.sample(picked, min(most, len(picked))): print(f"  {far[k]:.3f} [{lang[X1[k]]}] {rows[X1[k]]['title'][:95]} || [{lang[X2[k]]}] {rows[X2[k]]['title'][:95]} | {', '.join(title[q].split(':')[0] for q in own[X1[k]] & own[X2[k]])[:50]}")
+show("ACROSS .90 with an item", (far >= .9) & (there >= 1), 70)
+show("ACROSS .90 without", (far >= .9) & (there == 0), 25)
+show("ACROSS .88 to .90 with an item", (far >= .88) & (far < .9) & (there >= 1), 40)
