@@ -67,7 +67,7 @@ it("goes past a first page with only reposts", async () => {
   expect(await posts.open(DID)).toEqual({ uris: [atPost(3)], through: ago(3), more: false, read: true });
 });
 
-it("reads a fediverse account's outbox: its posts and own threads, not reposts, replies to others or what is left of deleted ones", async () => {
+it("reads a fediverse account's outbox: its posts and own threads, not reposts, replies to others, what is left of deleted ones or chat keys", async () => {
   const note = (n: number, extra: object = {}) => ({
     type: "Create", published: ago(n), object: { type: "Note", id: `${ACTOR}/statuses/${n}`, url: `https://a.example/@ada/${n}`, attributedTo: ACTOR, ...extra },
   });
@@ -76,7 +76,7 @@ it("reads a fediverse account's outbox: its posts and own threads, not reposts, 
       [ACTOR]: { id: ACTOR, outbox: `${ACTOR}/outbox` },
       [`${ACTOR}/outbox`]: { type: "OrderedCollection", first: `${ACTOR}/outbox?page=true` },
       [`${ACTOR}/outbox?page=true`]: {
-        orderedItems: [note(1), note(2, { inReplyTo: `${ACTOR}/statuses/1` }), note(3, { inReplyTo: "https://b.example/1" }), note(3, { type: "Tombstone" }), { type: "Announce", published: ago(4), object: "https://b.example/2" }],
+        orderedItems: [note(1), note(2, { inReplyTo: `${ACTOR}/statuses/1` }), note(3, { inReplyTo: "https://b.example/1" }), note(3, { type: "Tombstone" }), note(3, { type: ["Object", "KeyPackage"] }), { type: "Announce", published: ago(4), object: "https://b.example/2" }],
         next: `${ACTOR}/outbox?page=2`,
       },
     },
@@ -143,4 +143,19 @@ it("reads a Bluesky account's one pinned post, only its own, and never asks a bl
   expect(await posts.featured("https://blocked.example/users/x")).toEqual({ pinned: [], tags: [], read: false });
   expect(await posts.featured(ACTOR)).toEqual({ pinned: [], tags: [], read: false });
   expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("goes past a Pod's pages with only chat keys and deleted posts to the posts", async () => {
+  const create = (n: number, type: unknown) => ({ type: "Create", published: ago(n), object: { type, id: `${ACTOR}/data/${n}`, attributedTo: ACTOR } });
+  const { posts, brought } = setup({
+    docs: {
+      [ACTOR]: { id: ACTOR, outbox: `${ACTOR}/outbox` },
+      [`${ACTOR}/outbox`]: { type: "OrderedCollection", first: `${ACTOR}/outbox?page=1` },
+      [`${ACTOR}/outbox?page=1`]: { orderedItems: [create(1, ["Object", "KeyPackage"]), create(2, "Tombstone")], next: `${ACTOR}/outbox?page=2` },
+      // One posted without a Create.
+      [`${ACTOR}/outbox?page=2`]: { orderedItems: [create(3, "Note"), { type: "Note", id: `${ACTOR}/data/4`, attributedTo: ACTOR, published: ago(4) }] },
+    },
+  });
+  expect(await posts.open(ACTOR)).toEqual({ uris: [`${ACTOR}/data/3`, `${ACTOR}/data/4`], through: ago(4), more: false, read: true });
+  await vi.waitFor(() => expect(brought()).toHaveLength(2));
 });
