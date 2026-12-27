@@ -1,5 +1,5 @@
 import { attachmentBlobCid, attachmentIpfsCid, attachmentSha256 } from "../../canonical/CanonicalMedia.js";
-import { createHash } from "node:crypto";
+import { articleTeaserRkey, tidFromSeed } from "../../../at-adapter/repo/AtRkeyService.js";
 import type {
   CanonicalInteractionPolicy,
   CanonicalPostCreateIntent,
@@ -64,18 +64,16 @@ export function articleTeaserCanonicalRefId(canonicalObjectId: string): string {
   return `${canonicalObjectId}::teaser`;
 }
 
+/**
+ * The record key of a post (or article) made on the other network: a TID, as app.bsky.feed.post's lexicon asks,
+ * derived from the intent so a retry writes the same record. Bluesky's index leaves out posts under any other key.
+ */
 export function deriveProjectedPostRkey(intent: CanonicalPostCreateIntent, suffix: string): string {
-  return createHash("sha256")
-    .update(`${intent.canonicalIntentId}:${suffix}`)
-    .digest("hex")
-    .slice(0, 13);
+  return tidFromSeed(`${intent.canonicalIntentId}:${suffix}`);
 }
 
 export function deriveArticleTeaserRkey(articleRkey: string): string {
-  return createHash("sha256")
-    .update(`article-teaser:${articleRkey}`)
-    .digest("hex")
-    .slice(0, 13);
+  return articleTeaserRkey(articleRkey);
 }
 
 export function buildArticleTeaser(intent: CanonicalPostWriteIntent): string {
