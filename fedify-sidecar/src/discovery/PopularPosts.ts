@@ -241,10 +241,10 @@ export class PopularPosts {
     }
 
     const both = new Map([...fediverse.values()].flatMap((post) => post.atUri ? [[post.atUri, post] as const] : []));
-    const wanted = [...new Set([...copies.keys(), ...both.keys(), ...(relayed.status === "fulfilled" ? relayed.value.map((post) => post.uri) : [])])];
+    const wanted = [...new Set([...both.keys(), ...copies.keys(), ...(relayed.status === "fulfilled" ? relayed.value.map((post) => post.uri) : [])])];
     const { posts: atproto, refused, complete: atRead } = await this.readAt(wanted.slice(0, AT_CANDIDATES), copies, now);
     const byUrl = new Map([...fediverse.values()].flatMap((post) => [[post.uri, post] as const, ...(post.url ? [[post.url, post] as const] : [])]));
-    // A label on one side of a post keeps the whole post off the list.
+    // A label on one side of a post keeps the whole post off the list, and so does not knowing whether there is one.
     for (const [atUri, post] of both) if (refused.has(atUri)) fediverse.delete(post.uri);
     const native = atproto.filter(({ post, originalUrl }) => {
       const same = both.get(post.uri);
@@ -320,11 +320,14 @@ export class PopularPosts {
     const posts: Candidate[] = [];
     let next = 0;
     let complete = true;
+    // A read under way isn't waited for either: a slow server must not use up the time for checking authors.
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<null>((resolve) => { timer = setTimeout(resolve, Math.max(0, deadline - this.now()), null); });
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, found.length) }, async () => {
       while (next < found.length) {
         const post = found[next++]!;
         if (this.now() >= deadline) { complete = false; return; }
-        const counts = await readOriginCounts(this.deps.reacted!.ap, post.uri).catch(() => null);
+        const counts = await Promise.race([readOriginCounts(this.deps.reacted!.ap, post.uri).catch(() => null), late]);
         if (!counts) {
           // One of ours that can't be read is a fault to try again after; other servers fail all the time.
           if (post.ours) complete = false;
@@ -336,7 +339,7 @@ export class PopularPosts {
           outside: { shares: likes.outside + shares.outside, talk: replies.outside }, unproven: true,
         });
       }
-    }));
+    })).finally(() => clearTimeout(timer));
     return { posts, found: found.length, complete };
   }
 
@@ -392,15 +395,16 @@ export class PopularPosts {
     const pages = Array.from({ length: Math.ceil(uris.length / POSTS_PER_REQUEST) }, (_, i) =>
       uris.slice(i * POSTS_PER_REQUEST, (i + 1) * POSTS_PER_REQUEST));
     let complete = true;
+    /** Posts a label keeps back, and those whose labels could not be read. One the AppView doesn't have has none to read. */
+    const refused = new Set<string>();
     const answers = await Promise.all(pages.map((page) =>
       this.deps.appView("app.bsky.feed.getPosts", { uris: page }).catch((error) => {
         complete = false;
+        for (const uri of page) refused.add(uri);
         this.warn("AppView posts", error);
         return null;
       })));
     const asked = new Set(uris);
-    /** Posts a label keeps back. */
-    const refused = new Set<string>();
     const posts = answers.flatMap((body) => asArray(record(body)?.["posts"])).flatMap((raw) => {
       const view = record(raw);
       const author = record(view?.["author"]);

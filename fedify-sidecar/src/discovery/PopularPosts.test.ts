@@ -269,7 +269,7 @@ describe("popular posts", () => {
     uri, likeCount, repostCount: 0, labels: [], author: { did: uri.split("/")[2], handle: "x.example", labels: [], ...author },
     record: { text: "", createdAt: new Date(NOW - 2 * HOUR).toISOString(), ...record }, ...extra,
   });
-  const setup = (options: { served?: FediversePost[]; views?: any[]; hits?: any[]; refuse?: string[]; blocked?: string[]; topics?: any; own?: Record<string, any>; reactedTo?: string[]; logger?: any }) => {
+  const setup = (options: { served?: FediversePost[]; views?: any[]; hits?: any[]; refuse?: string[]; blocked?: string[]; topics?: any; own?: Record<string, any>; reactedTo?: string[]; logger?: any; budgetMs?: number }) => {
     const views = options.views ?? [];
     const appView = vi.fn(async (_method: string, params: Record<string, string | string[]>) => ({ posts: views.filter((v) => params["uris"]!.includes(v.uri)) }));
     const check = vi.fn(async (id: string, _options?: { ours?: boolean }) => (options.refuse?.includes(id) ? { ok: false, reason: "opt_out_tag" } : { ok: true, account: {} }) as any);
@@ -291,6 +291,7 @@ describe("popular posts", () => {
       topics: options.topics,
       reacted: { posts: { top: async () => options.reactedTo ?? Object.keys(options.own ?? {}) }, ap: { fetch: read } },
       logger: options.logger,
+      budgetMs: options.budgetMs,
     });
     return { popular, appView, bring, search, cache, check, read };
   };
@@ -416,6 +417,23 @@ describe("popular posts", () => {
       const { popular, check } = setup({ own: post.own, hits: [post.hit({ sourceKind: "remote" })] });
       expect((await popular.list(10)).map((p) => p.uri)).toEqual([post.uri]);
       expect(check).toHaveBeenCalledWith(`${POD}/ana`, { ours: false });
+    });
+
+    it("is held back when the AppView can't say whether it has a label, and kept when the AppView doesn't have it", async () => {
+      const post = pod("ana", { likes: people(9) });
+      const options = { own: post.own, hits: [post.hit({ at: { uri: atUri(did("a"), 1) } })], served: [ap("ada", 60)] };
+      const down = setup(options);
+      down.appView.mockRejectedValue(new Error("503"));
+      expect((await down.popular.list(10)).map((p) => p.uri)).toEqual(["https://a.example/ada/1"]);
+      expect(down.cache.store.size).toBe(0);
+      expect((await setup(options).popular.list(10)).map((p) => p.uri)).toEqual(["https://a.example/ada/1", post.uri]);
+    });
+
+    it("doesn't hold up the rest when its Pod is slow", async () => {
+      const post = pod("ana", { likes: people(9) });
+      const { popular, read } = setup({ served: [ap("ada", 60)], own: post.own, hits: [post.hit()], budgetMs: 40 });
+      read.mockReturnValue(new Promise(() => undefined) as never);
+      expect((await popular.list(10)).map((p) => p.uri)).toEqual(["https://a.example/ada/1"]);
     });
 
     it("isn't left out for long when its Pod didn't answer", async () => {
