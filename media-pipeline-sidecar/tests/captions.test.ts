@@ -65,7 +65,9 @@ before(async () => {
   await make('silent.mp4', [...picture, '-c:v', 'libx264', '-pix_fmt', 'yuv420p']);
   await make('long.wav', tone(6));
   const { handleMediaRoutes } = await import('../src/server/mediaRoutes.ts');
-  baseUrl = await listen((request, response) => void handleMediaRoutes(request, response));
+  baseUrl = await listen(async (request, response) => {
+    if (!(await handleMediaRoutes(request, response))) response.writeHead(404).end();
+  });
 });
 
 beforeEach(() => {
@@ -93,7 +95,10 @@ test('hands the sound of a Pod video over and answers with the job', async () =>
   assert.equal(received[0]?.authorization, 'Bearer captions-token');
   // Two seconds of 16 kHz 16-bit mono.
   assert.ok(Math.abs(received[0]!.bytes.length - 64_000) < 6_000, String(received[0]!.bytes.length));
-  assert.deepEqual(await readdir(path.join(tmpDir, 'scratch')).catch(() => []), []);
+  // The files go right after the answer.
+  const left = () => readdir(path.join(tmpDir, 'scratch')).catch(() => []);
+  for (let tries = 0; tries < 50 && (await left()).length; tries++) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(await left(), []);
 });
 
 test('says why a file gets no captions', async () => {
