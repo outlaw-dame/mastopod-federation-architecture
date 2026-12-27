@@ -1,25 +1,29 @@
 name: Entity linking trial
 
-# A one-off run on its own branch: compares rules on the public headlines an earlier run of this workflow kept.
+# A one-off run on its own branch: the rule for stories across languages, and links without a name model, on public headlines of earlier days.
+# It asks Wikidata a few bulk questions, one at a time, and keeps nothing.
 on:
   push:
     branches: [claude/entity-linking-trial]
 
 permissions:
   contents: read
-  actions: read
 
 jobs:
   trial:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: headlines
-          path: ${{ runner.temp }}/kept
-          run-id: 52133036169
-          github-token: ${{ github.token }}
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - run: npm ci --silent && node prefetch.mjs "$RUNNER_TEMP/models"
+        working-directory: fedify-sidecar/topic-model
       - run: pip install -q numpy
-      - run: python -u fedify-sidecar/scripts/same-news-trial/rules.py "$RUNNER_TEMP/kept"
+      - run: python fedify-sidecar/scripts/same-news-trial/earlier.py "$RUNNER_TEMP/news.json"
+      - run: python -u fedify-sidecar/scripts/same-news-trial/phrases.py "$RUNNER_TEMP"
+      - run: |
+          cp ../scripts/same-news-trial/embed.mjs .
+          seq 0 3 | xargs -P 4 -I{} node embed.mjs "$RUNNER_TEMP/models" "$RUNNER_TEMP/news.json" "$RUNNER_TEMP/v{}.json" {} 4 | grep CPU
+        working-directory: fedify-sidecar/topic-model
+      - run: python -u fedify-sidecar/scripts/same-news-trial/across.py "$RUNNER_TEMP"
