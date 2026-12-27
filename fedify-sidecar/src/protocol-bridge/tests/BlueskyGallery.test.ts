@@ -65,6 +65,10 @@ describe("posts with more than four pictures on Bluesky", () => {
       expect(written.$type).toBe(embed.$type);
       expect(written[key].map((item: { alt: string }) => item.alt)).toEqual(pictures(shown).map(({ alt }) => alt));
     }
+    // A fifth picture that an edit adds to four is not lost.
+    const { gateway, port } = setup({ width: 4, height: 3 }, { $type: "app.bsky.feed.post", text: "Trip", createdAt: "2026-12-01T10:00:00.000Z", embed: images });
+    await port.apply([command("updateRecord", pictures(5))]);
+    expect(gateway.putRecord.mock.calls[0]![0].record.embed.items).toHaveLength(5);
   });
 
   it("written in a Bluesky app reach the fediverse and search with every picture", async () => {

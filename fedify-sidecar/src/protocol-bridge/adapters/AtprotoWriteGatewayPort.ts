@@ -12,7 +12,7 @@ import type {
   AtprotoWritePort,
 } from "../ports/ProtocolBridgePorts.js";
 import { ProtocolBridgeAdapterError } from "./ProtocolBridgeAdapterError.js";
-import { AT_IMAGE_ALT_MAX, AT_MAX_IMAGES_EMBED, AT_MAX_PICTURES, normalizeAltText, picturesEmbed, picturesOfEmbed } from "../projectors/atproto/post-shared.js";
+import { AT_IMAGE_ALT_MAX, AT_MAX_PICTURES, normalizeAltText, picturesEmbed, picturesOfEmbed } from "../projectors/atproto/post-shared.js";
 import { isAtMediaDoesNotFitError } from "../../at-adapter/blob/AtBlobUploadService.js";
 import type { AtRecordReader } from "../../at-adapter/repo/AtRecordReader.js";
 import { ACTIVITYPODS_CUSTOM_EMOJIS_FIELD } from "../../at-adapter/lexicon/ActivityPodsEmojiLexicon.js";
@@ -697,9 +697,9 @@ function keepStoredMedia(
   const pictures = picturesOfEmbed(stored);
   if (pictures && next.kind === "images") {
     const { key, entries } = pictures;
-    // Of more pictures than `images` holds, the first ones are there (see picturesEmbed).
-    const firstOnly = key === "images" && entries.length === AT_MAX_IMAGES_EMBED && next.alts.length > entries.length;
-    if (entries.length !== next.alts.length && !firstOnly) {
+    // Another number of pictures is made anew, also where the record has only the first of them (see picturesEmbed):
+    // it can't tell that from a picture that the edit added, and the same files give the same blobs.
+    if (entries.length !== next.alts.length) {
       return null;
     }
     return {
