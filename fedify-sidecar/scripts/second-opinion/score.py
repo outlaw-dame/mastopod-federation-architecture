@@ -1,51 +1,55 @@
-"""`python score.py choose` prints how each way of asking did on the dev half and writes the best to way.txt; `python score.py test` scores the test
-half: the model alone, EmbeddingGemma's classifiers alone, and both together (weighed on the dev half). Truth is what people said. Totals only."""
+"""`python score.py choose` prints how each way of asking did on the dev items and writes the best to way.txt. `python score.py test` scores the test
+items: EmbeddingGemma's classifiers, the model's answers, a classifier taught on the model's own last state, and these together. Every line is drawn
+where it stops the same share of harmless items, so the catches can be compared. Truth is what people said. Totals only."""
 import base64, glob, json, os, sys
 import numpy as np
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
-items = json.load(open("items.json")); n = len(items); kind = np.array([i["kind"] for i in items]); src = np.array([i["from"] for i in items]); group = np.array([i["group"] for i in items]); half = np.array([i["half"] for i in items]); harm = kind != "none"
-def table(rows):
-    a = np.full((n, 5), np.nan)
+from sklearn.model_selection import cross_val_predict
+items = json.load(open("items.json")); n = len(items); get = lambda key: np.array([i[key] for i in items]); kind, src, group, half = get("kind"), get("from"), get("group"), get("half"); harm = kind != "none"
+def table(rows, width):
+    a = np.full((n, width), np.nan)
     for i, v in rows.items(): a[int(i)] = v
     return a
-logit = lambda p: np.log(np.clip(p, 1e-4, 1 - 1e-4) / (1 - np.clip(p, 1e-4, 1 - 1e-4)))
 def auc(s, m): return roc_auc_score(harm[m], s[m]) if len(set(harm[m])) == 2 and m.sum() > 20 else float("nan")
 if sys.argv[1] == "choose":
-    dev = json.load(open("dev.json")); few = json.load(open("few.json")) if os.path.exists("few.json") else {}; ways = {**{k: table(v) for k, v in dev.items()}, **{k: table(v) for k, v in few.items()}}
-    result = {}
+    ways = {k: table(v, 6) for k, v in json.load(open("dev.json")).items()}; means = {}
     for way, a in ways.items():
-        ok = ~np.isnan(a[:, 0]); s = 1 - a[:, 0]
-        if ok.sum() < 30: print(f"  {way}: only {ok.sum()} answers"); continue
-        r, p = auc(s, ok & (src == "rated")), auc(s, ok & (src == "posts")); result[way] = (np.nanmean([r, p]), ok)
+        ok = ~np.isnan(a[:, 0]); r, p = auc(a[:, 5], ok & (src == "rated")), auc(a[:, 5], ok & (src == "posts")); means[way] = (r + p) / 2 if ok.sum() > .9 * max((~np.isnan(b[:, 0])).sum() for b in ways.values()) else 0
         print(f"  {way}: {ok.sum()} answers, AUC harm against none: rated comments {r:.3f}, labelled posts {p:.3f}")
-    full = {w: r for w, r in result.items() if w not in few}; best = max(full, key=lambda w: full[w][0])
-    for w in few:
-        if w in result:
-            ok = result[w][1] & result[best][1]; pair = [np.nanmean([auc(1 - ways[x][:, 0], ok & (src == "rated")), auc(1 - ways[x][:, 0], ok & (src == "posts"))]) for x in (best, w)]
-            print(f"  on the same {ok.sum()}: {best} {pair[0]:.3f}, {w} {pair[1]:.3f}")
-            if pair[1] > pair[0] + .02: best = w
-    print("best way:", best); open("way.txt", "w").write(best); sys.exit()
-way = open("way.txt").read().strip(); a = table(json.load(open("test.json"))[way]); d = {**json.load(open("dev.json")), **(json.load(open("few.json")) if os.path.exists("few.json") else {})}[way]
-for i, v in d.items(): a[int(i)] = v
-ok = ~np.isnan(a[:, 0]); s = 1 - a[:, 0]; test, dev = ok & (half == "test"), ok & (half == "dev")
-v = {}
-for path in glob.glob("v-*.json"): v.update(json.load(open(path)))
-X = np.array([v[str(i)] for i in range(n)]); X /= np.linalg.norm(X, axis=1, keepdims=True); here = os.path.dirname(os.path.abspath(__file__)); E = []
-for name, row in json.load(open(f"{here}/../term-sense/round1.json")).items():
-    W = np.frombuffer(base64.b64decode(row["weights"]), dtype="<i2").reshape(2, -1) * row["scale"]; w = W[1] - W[0]; E.append(X @ w[:-1] + w[-1])
-E = np.array(E).T; L = np.c_[logit(s), a[:, 1:4]]
-fit = lambda F: (lambda m: m.decision_function(F))(LogisticRegression(max_iter=2000, C=1).fit(F[dev], harm[dev]))
-F = np.where(np.isnan(L), 0, L); score = {"the model": np.where(ok, s, 0), "EmbeddingGemma": fit(E), "both": fit(np.c_[E, F])}
+    best = max(means, key=means.get); print("best way:", best); open("way.txt", "w").write(best); sys.exit()
+way = open("way.txt").read().strip(); a = table({**json.load(open("dev.json"))[way], **json.load(open("rest.json"))[way]}, 6)
+def load(pattern):
+    v = {}
+    for path in glob.glob(pattern): v.update(json.load(open(path)))
+    return v
+X = load("v-*.json"); X = np.array([X[str(i)] for i in range(n)]); X /= np.linalg.norm(X, axis=1, keepdims=True); here = os.path.dirname(os.path.abspath(__file__)); E = []
+for row in json.load(open(f"{here}/round2.json")).values():
+    w = np.frombuffer(base64.b64decode(row["weights"]), dtype="<i2") * row["scale"]; E.append(X @ w[:-1] + w[-1])
+E = np.array(E).T; ok = ~np.isnan(a[:, 0])
+A = np.c_[a[:, 5].clip(-12, 12), np.log(np.clip(a[:, 1:5], 1e-4, 1))] if way not in ("scale", "yesno", "guard") else a[:, 5:6].clip(-12, 12)
+states = load("states.json").get("vectors", {})
+if len(states) > .8 * n: V = table(states, len(next(iter(states.values()))))
+else: V = None; print(f"only {len(states)} states")
+y = harm; test = ok & (half == "test") & (True if V is None else ~np.isnan(V[:, 0]))
+fit = lambda C: LogisticRegression(max_iter=3000, C=C, class_weight="balanced")
+def probe(F):
+    # Its scores of the items it learned from come from folds that left them out, so the mix below isn't fooled.
+    teach = (half != "test") & ~np.isnan(F[:, 0]); F = (F - F[teach].mean(0)) / (F[teach].std(0) + 1e-6); folds = lambda C: cross_val_predict(fit(C), F[teach], y[teach], cv=4, method="decision_function")
+    best = max((.0001, .001, .01), key=lambda C: roc_auc_score(y[teach], folds(C))); s = np.full(n, np.nan); s[teach] = folds(best); s[test] = fit(best).fit(F[teach], y[teach]).decision_function(F[test]); return s
+def mix(*columns):
+    F = np.column_stack(columns); teach = (half != "test") & ~np.isnan(F).any(1); F = (F - F[teach].mean(0)) / (F[teach].std(0) + 1e-6); s = np.full(n, np.nan); s[test] = fit(.3).fit(F[teach], y[teach]).decision_function(F[test]); return s
+score = {"EmbeddingGemma": mix(E), f"answers ({way})": np.where(ok, a[:, 5], np.nan), "answers + EmbeddingGemma": mix(A, E)}
+if V is not None:
+    P = probe(V); own = probe(X); score |= {"taught": np.where(test, P, np.nan), "taught + EmbeddingGemma": mix(P, E, own), "all": mix(P, A, E, own)}; score["EmbeddingGemma"] = mix(E, own)
 of = lambda m: f"{int(m.sum())}/{m.size} ({100*m.mean():.0f}%)" if m.size else "0/0"
-print(f"best way {way}; test {test.sum()}, dev {dev.sum()}")
+print(f"way {way}; test {test.sum()} ({(test & ~harm).sum()} harmless), taught by up to {(half != 'test').sum()}")
+hits = {}
 for name, z in score.items():
-    # The line is drawn on the dev half, where it stops one in twenty harmless ones, and used as it is on the test half.
-    line = np.quantile(z[dev & ~harm], .95); hit = z > line
-    print(f"  [{name}] AUC rated comments {auc(z, test & (src == 'rated')):.3f}, labelled posts {auc(z, test & (src == 'posts')):.3f}; stopped wrongly {of(hit[test & ~harm])}; caught " + ", ".join(f"{k} rated {of(hit[test & (kind == k) & (src == 'rated')])} posts {of(hit[test & (kind == k) & (src == 'posts')])}" for k in ("hate", "threat", "self-harm", "rude")))
-    print("     " + "; ".join(f"{g} {of(hit[test & (group == g)])}" for g in sorted(set(group))))
-# The gaps: harmful ones EmbeddingGemma lets through at that line, and harmless ones it stops.
-z = score["EmbeddingGemma"]; line = np.quantile(z[dev & ~harm], .95); own = score["the model"]; cut = np.quantile(own[dev & ~harm], .95)
-print(f"  of the harmful ones EmbeddingGemma misses, the model catches {of((own > cut)[test & harm & (z <= line)])}; of the harmless ones it stops, the model clears {of((own <= cut)[test & ~harm & (z > line)])}")
-said = a[:, :5].argmax(1); names = ["none", "hate", "threat", "self-harm", "rude"]
-if way not in ("scale", "guard"): print("  names the right kind of the harmful ones it catches: " + ", ".join(f"{k} {of(np.array(names)[said][test & (kind == k) & (said > 0)] == k)}" for k in names[1:]))
+    print(f"  [{name}] AUC rated comments {auc(z, test & (src == 'rated')):.3f}, labelled posts {auc(z, test & (src == 'posts')):.3f}")
+    for share in (.05, .02):
+        line = {s: np.quantile(z[test & ~harm & (src == s)], 1 - share) for s in ("rated", "posts")}; hit = z > np.array([line[s] for s in src]); hits[name, share] = hit
+        print(f"     stopping {share:.0%} of the harmless: " + ", ".join(f"{k} rated {of(hit[test & (kind == k) & (src == 'rated')])} posts {of(hit[test & (kind == k) & (src == 'posts')])}" for k in ("hate", "threat", "self-harm", "rude")))
+    print("     by group at 5%: " + "; ".join(f"{g} {of(hits[name, .05][test & (group == g)])}" for g in sorted(set(group))))
+base = hits["EmbeddingGemma", .05]
+for name in list(score)[1:]: print(f"  of the harmful ones EmbeddingGemma misses at 5%, [{name}] catches {of(hits[name, .05][test & harm & ~base])}")

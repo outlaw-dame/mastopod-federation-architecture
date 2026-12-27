@@ -16,7 +16,7 @@ const OUT = process.argv[2]!;
 const REFUSED = ["!takedown", "!hide", "!suspend", "non-consensual-intimate-imagery", "normalization-of-sexual-violence", "doxxing"];
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const order = (uri: string) => createHash("sha256").update(uri).digest("hex");
-const MOST: Record<string, number> = { intolerant: 60, "antiblack-harassment": 45, misogynoir: 25, "white-supremacy": 25, ableism: 15, fatphobia: 15, threat: 60, violence: 15, "self-harm": 60, rude: 60, plain: 120, talk: 120, strong: 120 };
+const MOST: Record<string, number> = { intolerant: 150, "antiblack-harassment": 110, misogynoir: 60, "white-supremacy": 60, ableism: 40, fatphobia: 20, threat: 150, violence: 30, "self-harm": 130, rude: 150, plain: 260, talk: 260, strong: 260 };
 interface Post { group: string; id: string; author: string; text: string; marks: string[] }
 const candidates: Post[] = [];
 const marks = new Map<string, Set<string>>(), refused = new Set<string>();
@@ -85,29 +85,29 @@ const from = await endpoint(LABELERS.bluesky), LAST = Number(process.env["LAST_L
 const starts = Array.from({ length: 30 }, (_, i) => LAST - Math.round((i + 0.7) * 20_000_000 / 30));
 await Promise.all([0, 1].map(async () => { for (let start = starts.shift(); start !== undefined; start = starts.shift()) note(await labelStream(from, start, 12_000)); }));
 const byMark = Object.groupBy([...marks], ([, values]) => [...values].sort((a, b) => MOST[a]! - MOST[b]!)[0]!);
-const wanted = Object.entries(byMark).flatMap(([mark, list]) => list!.map(([uri]) => ({ mark, uri })).sort((a, b) => order(a.uri) < order(b.uri) ? -1 : 1).slice(0, MOST[mark]! * 4));
+const wanted = Object.entries(byMark).flatMap(([mark, list]) => list!.map(([uri]) => ({ mark, uri })).sort((a, b) => order(a.uri) < order(b.uri) ? -1 : 1).slice(0, MOST[mark]! * 3));
 const markOf = new Map(wanted.map(({ mark, uri }) => [uri, mark]));
 await side(batches(wanted.map(({ uri }) => uri)), async (batch) => {
   for (const post of (await get("app.bsky.feed.getPosts", "uris", batch))?.posts ?? []) add(markOf.get(post.uri)!, post.uri, post.record);
 });
 
-/** Ten minutes of new posts, at a set time. */
+/** Twenty minutes of new posts, at a set time. */
 const start = Date.parse("2026-12-27T00:00:00Z") * 1000;
 await new Promise<void>((resolve) => {
   const socket = new WebSocket(`wss://jetstream2.us-east.bsky.network/subscribe?wantedCollections=app.bsky.feed.post&cursor=${start}`);
-  const timer = setTimeout(() => socket.close(), 180_000);
+  const timer = setTimeout(() => socket.close(), 240_000);
   socket.onclose = () => { clearTimeout(timer); resolve(); };
   socket.onerror = () => socket.close();
   socket.onmessage = ({ data }) => {
     const event = JSON.parse(String(data));
-    if (event.time_us > start + 600e6) { socket.close(); return; }
+    if (event.time_us > start + 1200e6) { socket.close(); return; }
     if (event?.commit?.operation !== "create" || !(event.commit.record?.langs ?? []).includes("en")) return;
     const text = String(event.commit.record?.text ?? ""), uri = `at://${event.did}/app.bsky.feed.post/${event.commit.rkey}`;
     const group = TALK.test(text) ? "talk" : STRONG.test(text) ? "strong" : "plain";
     if (group !== "plain" || Number.parseInt(order(uri).slice(0, 4), 16) < 2500) add(group, uri, event.commit.record);
   };
 });
-const chosen = Object.values(Object.groupBy(candidates, ({ group }) => group)).flatMap((list) => list!.sort((a, b) => order(a.id) < order(b.id) ? -1 : 1).slice(0, MOST[list![0]!.group]! * 3));
+const chosen = Object.values(Object.groupBy(candidates, ({ group }) => group)).flatMap((list) => list!.sort((a, b) => order(a.id) < order(b.id) ? -1 : 1).slice(0, Math.round(MOST[list![0]!.group]! * 2.5)));
 const at = chosen.map((post) => ({ ...post, part: marks.has(post.id) ? "marked" : "new" }));
 
 /** What both labelers say of every ATProto post now, and who asked to be left alone. */

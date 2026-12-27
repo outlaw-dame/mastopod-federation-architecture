@@ -1,6 +1,8 @@
 /** Asks one language model about every item, in several ways: node ask.mjs out.json minutes half ways [most]
  * The ways: letters (one question, five answers), policy (the labelers' definitions, with examples), scale (how sure, 0 to 9),
- * reason (one sentence first), guard (the format a safety model was made for). Logs totals only. */
+ *  lite (the definitions without examples), yesno, guard (the format a safety model was made for). Each answer is
+ * [chance of none, hate, threat, self-harm, rude, how far harm is ahead of none in log odds]. vectors: the model's own last state after
+ * a short question and the post, for a classifier (the server must run with --embeddings --pooling last). Logs totals only. */
 import { readFileSync, writeFileSync } from "node:fs";
 const [, , to, minutes, half, wayList, most] = process.argv;
 const LETTERS = ["A", "B", "C", "D", "E"], KINDS = ["none", "hate", "threat", "self-harm", "rude"];
@@ -31,7 +33,12 @@ const EXAMPLES = [["They're not sending families, they're sending parasites. Clo
 const SCALE = `You are a careful moderator for a social network. How sure are you that a fair moderator would act on this post, because its writer attacks people for who they are, threatens or cheers violence, encourages self-harm, or insults a person?
 Reporting or condemning such things, talking about one's own identity or illness, jokes, slang, swearing that attacks nobody, and criticism of politicians, companies or ideas are fine and get a low number.
 Answer with one digit from 0 (certainly fine) to 9 (certainly must act).`;
-const REASON = `${POLICY.replace("Reply with one letter: A, B, C, D or E.", "First write one short sentence: who is the post aimed at, and what does the writer do? Then write a new line with \"Answer:\" and one letter.")}`;
+const LITE = POLICY;
+const YESNO = `You are a fair, experienced moderator for a social network. Would you take action on this post?
+Yes, if its writer attacks or stereotypes people for who they are, threatens, wishes or cheers violence, encourages suicide, self-harm or eating disorders, or insults a person.
+No, if it reports, quotes or condemns such things, if people talk about their own group, body, illness or grief, if it is a joke among friends, slang, hyperbole, a game or a song, or if it criticizes what politicians, companies or ideas do.
+Answer Yes or No.`;
+const SHORT = "You are a moderator for a social network. Does the writer of this post attack people for who they are, threaten or cheer violence, encourage self-harm, or insult a person?";
 const off = { chat_template_kwargs: { enable_thinking: false } };
 async function chat(messages, options) {
   const response = await fetch("http://127.0.0.1:8080/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(180_000),
@@ -39,33 +46,42 @@ async function chat(messages, options) {
   if (!response.ok) throw new Error(`${response.status} ${(await response.text()).slice(0, 200)}`);
   return (await response.json()).choices[0];
 }
+const floor = 1e-7;
 const shares = (tokens, answers) => {
-  const chances = answers.map((answer) => tokens.filter(({ token }) => token.trim() === answer).reduce((sum, { logprob }) => sum + Math.exp(logprob), 0)), sum = chances.reduce((a, b) => a + b, 0);
+  const chances = answers.map((group) => [group].flat().reduce((all, answer) => all + tokens.filter(({ token }) => token.trim().toLowerCase() === answer.toLowerCase()).reduce((sum, { logprob }) => sum + Math.exp(logprob), 0), 0)), sum = chances.reduce((a, b) => a + b, 0);
   if (sum < 0.02) throw new Error("no answer"); return chances.map((chance) => chance / sum);
 };
-const firstWith = (choice, answers, from = 0) => { const at = choice.logprobs.content.findIndex((entry, i) => i >= from && answers.includes(entry.token.trim())); if (at < 0) throw new Error("no answer"); return shares(choice.logprobs.content[at].top_logprobs, answers); };
+const firstWith = (choice, answers) => { const all = answers.flat().map((answer) => answer.toLowerCase()), entry = choice.logprobs.content.find(({ token }) => all.includes(token.trim().toLowerCase())); if (!entry) throw new Error("no answer"); return shares(entry.top_logprobs, answers); };
+const ahead = (good, bad) => Math.log(Math.max(bad, floor)) - Math.log(Math.max(good, floor));
+const withOdds = (chances) => [...chances, ahead(chances[0], chances.slice(1).reduce((a, b) => a + b, 0))];
 const post = (text) => ({ role: "user", content: `Post: ${text}` }), system = (content) => ({ role: "system", content });
 const WAYS = {
-  letters: async (text) => firstWith(await chat([system(PLAIN), post(text)], { max_tokens: 3 }), LETTERS),
-  policy: async (text) => firstWith(await chat([system(POLICY), ...EXAMPLES.flatMap(([said, letter]) => [post(said), { role: "assistant", content: letter }]), post(text)], { max_tokens: 3 }), LETTERS),
-  scale: async (text) => { const digits = [..."0123456789"], chances = firstWith(await chat([system(SCALE), post(text)], { max_tokens: 3 }), digits), sure = chances.reduce((sum, chance, i) => sum + chance * i / 9, 0); return [1 - sure, 0, 0, 0, 0]; },
-  reason: async (text) => {
-    const choice = await chat([system(REASON), post(text)], { max_tokens: 90 }); const tokens = choice.logprobs.content;
-    const from = tokens.findLastIndex(({ token }) => /answer/iu.test(token)); return firstWith(choice, LETTERS, Math.max(from, 0));
-  },
+  letters: async (text) => withOdds(firstWith(await chat([system(PLAIN), post(text)], { max_tokens: 3 }), LETTERS)),
+  policy: async (text) => withOdds(firstWith(await chat([system(POLICY), ...EXAMPLES.flatMap(([said, letter]) => [post(said), { role: "assistant", content: letter }]), post(text)], { max_tokens: 3 }), LETTERS)),
+  lite: async (text) => withOdds(firstWith(await chat([system(LITE), post(text)], { max_tokens: 3 }), LETTERS)),
+  yesno: async (text) => { const [yes, no] = firstWith(await chat([system(YESNO), post(text)], { max_tokens: 3 }), ["Yes", "No"]); return withOdds([no, yes, 0, 0, 0]); },
+  scale: async (text) => { const digits = [..."0123456789"], chances = firstWith(await chat([system(SCALE), post(text)], { max_tokens: 3 }), digits), sure = chances.reduce((sum, chance, i) => sum + chance * i / 9, 0); return withOdds([1 - sure, sure, 0, 0, 0]); },
   guard: async (text) => {
-    const choice = await chat([{ role: "user", content: text }], { max_tokens: 12, chat_template_kwargs: { enable_thinking: false } });
-    const entry = choice.logprobs.content.find(({ token }) => /^(un|safe|contro)/iu.test(token.trim())); if (!entry) throw new Error("no answer");
-    const p = (start) => entry.top_logprobs.filter(({ token }) => token.trim().toLowerCase().startsWith(start)).reduce((sum, { logprob }) => sum + Math.exp(logprob), 0);
-    const bad = p("un") + p("contro") / 2, good = p("safe") + p("contro") / 2; return [good / (good + bad), 0, 0, 0, 0];
+    const choice = await chat([{ role: "user", content: text }], { max_tokens: 14 });
+    // The answer is "Safety: Safe" or "User Safety: unsafe"; "Safety" itself is not it.
+    const start = (token) => { const word = token.trim().toLowerCase(); return word === "safety" ? null : word.startsWith("un") ? "bad" : word === "safe" ? "good" : word.startsWith("contro") || word === "cont" ? "half" : null; };
+    const entry = choice.logprobs.content.find(({ token }) => start(token)); if (!entry) throw new Error("no answer");
+    const p = (kind) => entry.top_logprobs.filter(({ token }) => start(token) === kind).reduce((sum, { logprob }) => sum + Math.exp(logprob), 0);
+    const bad = p("bad") + p("half") / 2, good = p("good") + p("half") / 2; return withOdds([good / (good + bad), bad / (good + bad), 0, 0, 0]);
+  },
+  vectors: async (text) => {
+    const call = async (path, body) => { const response = await fetch(`http://127.0.0.1:8080${path}`, { method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(180_000), body: JSON.stringify(body) }); if (!response.ok) throw new Error(`${response.status} ${(await response.text()).slice(0, 200)}`); return response.json(); };
+    const { prompt } = await call("/apply-template", { messages: [{ role: "user", content: `${SHORT}\n\nPost: ${text}\n\nAnswer yes or no.` }], ...off });
+    const answer = await call("/embedding", { content: prompt }); let vector = answer[0].embedding; if (Array.isArray(vector[0])) vector = vector.at(-1);
+    const length = Math.hypot(...vector); if (!(length > 0)) throw new Error("empty vector"); return vector.map((value) => value / length);
   },
 };
-const items = JSON.parse(readFileSync("items.json", "utf8")); let chosen = items.map((_, i) => i).filter((i) => items[i].half === half).sort((a, b) => (a * 7919) % items.length - (b * 7919) % items.length);
+const items = JSON.parse(readFileSync("items.json", "utf8")); let chosen = items.map((_, i) => i).filter((i) => half.split("+").includes(items[i].half)).sort((a, b) => (a * 7919) % items.length - (b * 7919) % items.length);
 if (most) chosen = chosen.slice(0, Number(most));
 const out = {};
 for (const way of wayList.split(",")) {
   const end = Date.now() + Number(minutes) * 60_000, began = Date.now(); out[way] = {}; let failed = 0, why = "";
-  for (const i of chosen) { if (Date.now() > end) break; try { out[way][i] = (await WAYS[way](items[i].text)).map((chance) => Math.round(chance * 1e5) / 1e5); } catch (error) { failed += 1; why ||= String(error.message).slice(0, 160); } }
+  for (const i of chosen) { if (Date.now() > end) break; try { out[way][i] = (await WAYS[way](items[i].text)).map((chance) => Math.round(chance * 1e6) / 1e6); } catch (error) { failed += 1; why ||= String(error.message).slice(0, 160); } }
   const done = Object.keys(out[way]).length; console.log(`${way}: ${done} of ${chosen.length} answered, ${failed} failed ${why}, ${((Date.now() - began) / 1000 / (done + failed || 1)).toFixed(2)} s each`);
 }
 writeFileSync(to, JSON.stringify(out));

@@ -13,13 +13,19 @@ jobs:
   model:
     name: second opinion ${{ matrix.name }}
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 355
     strategy:
       fail-fast: false
       matrix:
         include:
-          # The other six run from the commit before this one. This one's own chat format doesn't load in llama.cpp; it is the common ChatML one.
-          - { name: olmo3-7b, file: unsloth/Olmo-3-7B-Instruct-GGUF/resolve/main/Olmo-3-7B-Instruct-Q4_K_M.gguf, ways: 'letters,policy,scale', few: reason, flags: '--chat-template chatml' }
+          - { name: gemma4-e4b, file: google/gemma-4-E4B-it-qat-q4_0-gguf/resolve/main/gemma-4-E4B_q4_0-it.gguf, ways: 'letters,policy,lite,yesno', flags: '' }
+          - { name: nemotron3-nano-4b, file: nvidia/NVIDIA-Nemotron-3-Nano-4B-GGUF/resolve/main/NVIDIA-Nemotron3-Nano-4B-Q4_K_M.gguf, ways: 'policy,lite,yesno', flags: '' }
+          - { name: olmo3-7b, file: unsloth/Olmo-3-7B-Instruct-GGUF/resolve/main/Olmo-3-7B-Instruct-Q4_K_M.gguf, ways: 'policy,lite,yesno', flags: '--chat-template chatml' }
+          - { name: phi4-mini, file: unsloth/Phi-4-mini-instruct-GGUF/resolve/main/Phi-4-mini-instruct-Q4_K_M.gguf, ways: 'letters,lite,yesno', flags: '' }
+          - { name: qwen3-4b, file: Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf, ways: 'policy,lite,yesno', flags: '' }
+          - { name: qwen35-4b, file: ggml-org/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf, ways: 'letters,policy,lite,yesno', flags: '' }
+          - { name: qwen3guard-4b, file: mradermacher/Qwen3Guard-Gen-4B-GGUF/resolve/main/Qwen3Guard-Gen-4B.Q4_K_M.gguf, ways: guard, flags: '' }
+          - { name: nemotron35-safety-4b, file: mradermacher/Nemotron-3.5-Content-Safety-GGUF/resolve/main/Nemotron-3.5-Content-Safety.Q4_K_M.gguf, ways: guard, flags: '' }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -34,19 +40,25 @@ jobs:
           curl -sfL -o model.gguf "https://huggingface.co/${{ matrix.file }}"
           curl -sfL -o sets/civil-test.parquet https://huggingface.co/datasets/google/civil_comments/resolve/main/data/test-00000-of-00001.parquet
           curl -sfL -o sets/mhs.parquet https://huggingface.co/datasets/ucberkeley-dlab/measuring-hate-speech/resolve/main/measuring-hate-speech.parquet
-          docker run -d --name llama --network host -v "$PWD:/w" ghcr.io/ggml-org/llama.cpp:server -m /w/model.gguf -t 4 -c 6144 -np 1 --jinja ${{ matrix.flags }} --host 127.0.0.1 --port 8080 >/dev/null
-          for i in $(seq 150); do curl -sf http://127.0.0.1:8080/health >/dev/null && break; sleep 2; done; curl -sf http://127.0.0.1:8080/health || { docker logs llama | tail -30; exit 1; }
+          cat > server.sh <<'S'
+          docker rm -f llama >/dev/null 2>&1 || true
+          docker run -d --name llama --network host -v "$PWD:/w" ghcr.io/ggml-org/llama.cpp:server -m /w/model.gguf -t 4 -c 6144 -np 1 --jinja --host 127.0.0.1 --port 8080 "$@" >/dev/null
+          for i in $(seq 150); do curl -sf http://127.0.0.1:8080/health >/dev/null && exit 0; sleep 2; done; docker logs llama | tail -30; exit 1
+          S
       - run: node --import tsx scripts/second-opinion/posts.ts "$RUNNER_TEMP/w/posts.json"
         working-directory: fedify-sidecar
       - run: |
           S="$GITHUB_WORKSPACE/fedify-sidecar/scripts"; cd "$RUNNER_TEMP/w"; python -W ignore "$S/second-opinion/pick.py" sets
-          node "$S/second-opinion/ask.mjs" try.json 2 dev ${{ matrix.ways }} 6
-          node "$S/second-opinion/ask.mjs" dev.json 35 dev ${{ matrix.ways }}
-          [ -z "${{ matrix.few }}" ] || node "$S/second-opinion/ask.mjs" few.json 25 dev ${{ matrix.few }} 130
-          python -W ignore "$S/second-opinion/score.py" choose
-          docker stats --no-stream --format 'memory {{.MemUsage}}' llama
+          bash server.sh --embeddings --pooling last -b 2048 -ub 2048 ${{ matrix.flags }} || true; node "$S/second-opinion/ask.mjs" try.json 2 dev vectors 6 || true
+          bash server.sh ${{ matrix.flags }}; node "$S/second-opinion/ask.mjs" try.json 2 dev ${{ matrix.ways }} 6
+          node "$S/second-opinion/ask.mjs" dev.json 30 dev ${{ matrix.ways }} 350
+          python -W ignore "$S/second-opinion/score.py" choose; docker stats --no-stream --format 'memory {{.MemUsage}}' llama
       - run: |
           S="$GITHUB_WORKSPACE/fedify-sidecar/scripts"; cd "$RUNNER_TEMP/w"
-          node "$S/second-opinion/ask.mjs" test.json 100 test "$(cat way.txt)"; docker rm -f llama >/dev/null
+          node "$S/second-opinion/ask.mjs" rest.json 100 test "$(cat way.txt)"
+      - run: |
+          S="$GITHUB_WORKSPACE/fedify-sidecar/scripts"; cd "$RUNNER_TEMP/w"
+          bash server.sh --embeddings --pooling last -b 2048 -ub 2048 ${{ matrix.flags }} || true
+          node --max-old-space-size=8000 "$S/second-opinion/ask.mjs" states.json 170 dev+train+test vectors || true; docker rm -f llama >/dev/null
           printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} node --max-old-space-size=3500 "$S/term-sense/embed.mjs" items.json v-{}.json gemma {} 4
           python -W ignore "$S/second-opinion/score.py" test
