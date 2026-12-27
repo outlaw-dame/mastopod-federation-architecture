@@ -48,6 +48,27 @@ describe("AtIngressGapRecovery", () => {
     await redis.del("at:ingress:gap-recovery:lock");
   });
 
+  it("sweeps again for a second relay switch, also while a sweep runs here or on another replica", async () => {
+    const sources: string[] = [];
+    const recovery = new AtIngressGapRecovery({
+      redis: redis as unknown as AtGapRecoveryRedis,
+      recoverRepo: async (_did, source) => { sources.push(source); return "current"; },
+      lockRetryMs: 10,
+    });
+    recovery.require("first");
+    recovery.require("second");
+    await recovery.idle();
+    expect(new Set(sources)).toEqual(new Set(["first", "second"]));
+    sources.length = 0;
+    await redis.set("at:ingress:gap-recovery:lock", "another replica");
+    recovery.require("third");
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(sources).toEqual([]);
+    await redis.del("at:ingress:gap-recovery:lock");
+    await recovery.idle();
+    expect(new Set(sources)).toEqual(new Set(["third"]));
+  });
+
   it("runs one sweep for a burst of gap reports", async () => {
     let sweeps = 0;
     const recovery = new AtIngressGapRecovery({

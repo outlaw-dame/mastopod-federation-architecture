@@ -101,11 +101,26 @@ export class AtRelaySelector {
   }
 
   /**
-   * Connects to one relay. Returns false when none could be reached; that is
-   * retried in the background until stop().
+   * Connects to one relay. Returns false when none could be reached, or Redis
+   * could not say which; that is retried in the background until stop().
    */
   async start(): Promise<boolean> {
     this.stopping = false;
+    try {
+      await this.connectFirst();
+    } catch (error) {
+      this.options.logger?.warn("No ATProto relay connected at startup; trying again", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    if (!this.stopping) {
+      this.timer = setInterval(() => { void this.check(); }, this.options.checkIntervalMs ?? 15_000);
+      this.timer.unref?.();
+    }
+    return this.current !== null;
+  }
+
+  private async connectFirst(): Promise<void> {
     const { relays, store } = this.options;
     const remembered = await store.getActive();
     const known = relays.find((relay) => relay.id === remembered);
@@ -113,7 +128,14 @@ export class AtRelaySelector {
     if (remembered !== null && !known) {
       // The relay in use was taken out of the configuration, and this one was
       // last read before that.
-      await this.startFresh(first).catch(() => this.replace(first));
+      try {
+        await this.startFresh(first);
+      } catch {
+        await this.replace(first);
+        // Or the next restart would drop this relay's cursor again.
+        const used = this.active;
+        if (used) await store.setActive(used.id);
+      }
     } else {
       try {
         await this.connect(first);
@@ -122,11 +144,6 @@ export class AtRelaySelector {
         await this.replace(first);
       }
     }
-    if (!this.stopping) {
-      this.timer = setInterval(() => { void this.check(); }, this.options.checkIntervalMs ?? 15_000);
-      this.timer.unref?.();
-    }
-    return this.current !== null;
   }
 
   async stop(): Promise<void> {
@@ -171,8 +188,19 @@ export class AtRelaySelector {
       }
       return;
     }
-    if (this.current && (consumer.idleMs?.(this.current.id) ?? 0) < (this.options.idleMs ?? 60_000)) return;
-    await this.replace(this.current ?? chosen ?? relays[0]!);
+    if (!this.current) {
+      // Nothing could be reached before, most likely because our own network
+      // was out. The relay used last still has everything since its cursor.
+      const last = chosen ?? relays[0]!;
+      try {
+        await this.connect(last);
+      } catch {
+        await this.replace(last);
+      }
+      return;
+    }
+    if ((consumer.idleMs?.(this.current.id) ?? 0) < (this.options.idleMs ?? 60_000)) return;
+    await this.replace(this.current);
   }
 
   /** Moves on from a relay that is down, or back to it when all are. */

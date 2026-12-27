@@ -125,6 +125,41 @@ describe("AtRelaySelector", () => {
     expect(w.store.forgetCursor).not.toHaveBeenCalled();
   });
 
+  it("resumes the relay used last after our own network was out, instead of a backup without the gap", async () => {
+    const w = world();
+    stops.push(() => w.selector.stop());
+    await w.selector.start();
+    w.idle.set("a", 90_000);
+    for (const id of ["a", "b", "c"]) w.down.add(id);
+    await w.selector.check();
+    expect([...w.running]).toEqual([]);
+    w.down.clear();
+    w.store.forgetCursor.mockClear();
+    await w.selector.check();
+    expect([...w.running]).toEqual(["a"]);
+    expect(w.store.forgetCursor).not.toHaveBeenCalled();
+    expect(w.onSwitched).not.toHaveBeenCalled();
+  });
+
+  it("keeps trying when Redis was out at startup", async () => {
+    const w = world("b");
+    stops.push(() => w.selector.stop());
+    w.state.redisDown = true;
+    expect(await w.selector.start()).toBe(false);
+    w.state.redisDown = false;
+    await w.selector.check();
+    expect([...w.running]).toEqual(["b"]);
+  });
+
+  it("remembers the relay it ends up on after the remembered one was removed", async () => {
+    const w = world("gone");
+    stops.push(() => w.selector.stop());
+    w.store.forgetCursor.mockRejectedValue(new Error("redis hiccup"));
+    await w.selector.start();
+    expect([...w.running]).toEqual(["a"]);
+    expect(w.state.active).toBe("a");
+  });
+
   it("does not switch while Redis is out", async () => {
     const w = world();
     stops.push(() => w.selector.stop());
@@ -212,6 +247,45 @@ describe("RedisAtRelayStore", () => {
 });
 
 describe("DefaultAtFirehoseConsumer.idleMs", () => {
+  it("does not count a Redis outage, but does count replicas taking turns at a dead relay", async () => {
+    const source: AtFirehoseSource = { id: "dead", url: "ws://127.0.0.1:1", sourceType: "relay" };
+    let mode: "owned" | "standby" | "redis-down" = "standby";
+    let cursor = 1;
+    const fence = {
+      tryAcquire: vi.fn(async () => {
+        if (mode === "redis-down") throw new Error("redis down");
+        return mode === "owned" ? { token: "t" } : null;
+      }),
+      renew: vi.fn(async () => true), release: vi.fn(async () => undefined), getResumeCursor: vi.fn(async () => cursor),
+      markAcknowledged: vi.fn(async () => undefined), commit: vi.fn(async () => undefined),
+    };
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    stops.push(async () => { vi.restoreAllMocks(); });
+    const consumer = new DefaultAtFirehoseConsumer(
+      {} as never, new InMemoryAtFirehoseCursorManager(), { publish: vi.fn() } as never, undefined, fence,
+    );
+    stops.push(() => consumer.stop("dead"));
+    await consumer.start(source);
+    const turn = async (next: typeof mode) => {
+      mode = next;
+      const seen = fence.tryAcquire.mock.calls.length;
+      await vi.waitFor(() => expect(fence.tryAcquire.mock.calls.length).toBeGreaterThan(seen + 1), { timeout: 3_000 });
+    };
+    await turn("owned");
+    const first = consumer.idleMs("dead");
+    await turn("standby");
+    expect(consumer.idleMs("dead")).toBe(0);
+    await turn("owned");
+    expect(consumer.idleMs("dead")).toBeGreaterThan(first + 700);
+    cursor = 2;
+    await turn("standby");
+    await turn("owned");
+    expect(consumer.idleMs("dead")).toBeLessThan(700);
+    await turn("redis-down");
+    expect(consumer.idleMs("dead")).toBeLessThan(400);
+  }, 15_000);
+
   it("counts from the last usable frame, and not while another replica reads the source or the broker fails", async () => {
     const server = new WebSocketServer({ port: 0, host: "127.0.0.1" });
     await new Promise<void>((resolve) => server.once("listening", () => resolve()));

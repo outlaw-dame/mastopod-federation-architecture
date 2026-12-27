@@ -259,7 +259,7 @@ export function buildAtExternalFirehoseBootstrap(
       consumer: firehoseConsumer,
       store: new RedisAtRelayStore(options.redis),
       // What followed accounts posted while no relay was connected.
-      onSwitched: (relay) => gapRecovery?.trigger(relay.url),
+      onSwitched: (relay) => gapRecovery?.require(relay.url),
       ...(options.relayIdleMs ? { idleMs: options.relayIdleMs } : {}),
       ...(options.logger ? { logger: options.logger } : {}),
     })

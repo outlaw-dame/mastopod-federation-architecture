@@ -148,19 +148,13 @@ export class AtIngressRuntime {
         failed.push({ source, error });
       }
     }
-    let relayConnected = false;
-    let relayError: unknown = new Error("No ATProto relay could be reached");
-    try {
-      relayConnected = await relaySelector?.start() ?? false;
-    } catch (error) {
-      relayError = error;
-    }
+    const relayConnected = await relaySelector?.start() ?? false;
     if (this.startedSourceIds.size === 0 && !relayConnected && (failed.length > 0 || relaySelector)) {
       await relaySelector?.stop().catch(() => undefined);
       await consumer.stop().catch(() => undefined);
       await consumer.disconnect().catch(() => undefined);
       this.consumer = null;
-      throw failed[0]?.error ?? relayError;
+      throw failed[0]?.error ?? new Error("No ATProto relay could be reached");
     }
     for (const { source, error } of failed) {
       this.logger.warn("AT firehose source failed to connect; retrying in the background", {
