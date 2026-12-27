@@ -78,7 +78,8 @@ import {
   OriginReconciliationWorker,
 } from "./delivery/origin-reconciliation-worker.js";
 import { logger } from "./utils/logger.js";
-import { createDiscovery } from "./discovery/createDiscovery.js";
+import type { ApReader } from "./discovery/AccountConsent.js";
+import { appViewGetter, createDiscovery } from "./discovery/createDiscovery.js";
 import { PackIndex } from "./discovery/PackIndex.js";
 import { registerDiscoveryRoutes } from "./discovery/routes.js";
 import { registerConversationRefreshRoute } from "./federation/conversation-backfill/routes.js";
@@ -86,6 +87,7 @@ import { registerServerDomainBlockRoute } from "./admin/moderation/server-domain
 import { FederationBlockService } from "./federation-blocks/FederationBlockService.js";
 import { resolveFederationBlocklistConfig } from "./federation-blocks/config.js";
 import { hasAdminToken, registerAdminPrivateOnlyGuard, registerFederationBlockAdminRoutes } from "./federation-blocks/admin-routes.js";
+import { AuthorChoice } from "./content-terms/AuthorChoice.js";
 import { ContentTermScreen } from "./content-terms/ContentTermScreen.js";
 import { FederationTrafficMeter } from "./metrics/federation-traffic.js";
 import { registerContentTermAdminRoutes } from "./content-terms/admin-routes.js";
@@ -907,6 +909,8 @@ let mrfAdminStore: MRFAdminStore | null = null;
 let domainReputationStore: RedisDomainReputationStore | null = null;
 let federationBlockService: FederationBlockService | null = null;
 let contentTermScreen: ContentTermScreen | null = null;
+/** Reads an ActivityPub author's profile for what they allow (AuthorChoice); set once this server can fetch. */
+let readAuthor: ApReader["fetch"] | null = null;
 let federationTraffic: FederationTrafficMeter | null = null;
 // One screen per process, shared by inbound screening and our own users' outbound posts.
 function startContentTermScreen(existing?: Redis): ContentTermScreen {
@@ -915,7 +919,17 @@ function startContentTermScreen(existing?: Redis): ContentTermScreen {
     redis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
     redis.on("error", (err: Error) => logger.error("Content term Redis error", { error: err.message }));
   }
-  const screen = ContentTermScreen.fromEnv(redis);
+  const screen = ContentTermScreen.fromEnv(redis, process.env, new AuthorChoice({
+    ap: { fetch: async (request) => await readAuthor?.(request) ?? { ok: false, status: 0, reason: "not ready" } },
+    alsoKnownAs: async (author) => {
+      const own = await (author.startsWith("did:") ? identityRepo?.getByAtprotoDid(author) : identityRepo?.getByActivityPubActorUri(author));
+      return [own?.activityPubActorUri, own?.atprotoDid].filter((id): id is string => typeof id === "string" && id.length > 0);
+    },
+    // Made on use, so that an address it refuses stops these reads and not this server.
+    appView: async (path, params) => appViewGetter(
+      process.env["DISCOVERY_APPVIEW_URL"] || "https://public.api.bsky.app", process.env["USER_AGENT"] || "Fedify-Sidecar/1.0 (ActivityPods)",
+    )(path, params),
+  }));
   screen.start();
   return screen;
 }
@@ -1479,6 +1493,10 @@ async function main() {
         ...(opts.screenAuthors === false ? { screenAuthors: false } : {}),
       });
     };
+    let authorReads: RemoteFetchService | null = null;
+    readAuthor = (request) => (authorReads ??= createSidecarRemoteFetchService({
+      rateLimitPrefix: "author-choice", perDomainPerMinute: 30, maxBytes: 512 * 1024, timeoutMs: 5000,
+    })).fetch(request);
 
     // FEP-8fcf Followers Sync Service (optional, feature-flagged)
     const followersSyncService: FollowersSyncService | undefined = config.enableFollowersSync

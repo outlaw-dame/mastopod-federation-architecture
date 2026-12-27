@@ -3,6 +3,7 @@ import {
   AS_PUBLIC,
   audienceIncludesPublic,
   getSearchableBy,
+  hasPublicSearchOptOut,
   isPublicSearchIndexable,
   normalizePublicSearchConsent,
   postMadePrivate,
@@ -175,5 +176,13 @@ describe("searchConsent", () => {
     expect(normalizePublicSearchConsent({ source: "actor_indexable", actorIndexable: false, isPublic: true })?.isPublic).toBe(false);
     expect(normalizePublicSearchConsent({ source: "none", isPublic: true })?.isPublic).toBe(false);
     expect(normalizePublicSearchConsent({ source: "actor_indexable", actorIndexable: true, isPublic: true, actorDiscoverable: false })?.actorDiscoverable).toBe(false);
+  });
+
+  it("finds an opt-out hashtag as Mastodon links it, and none across two paragraphs", () => {
+    expect(hasPublicSearchOptOut({ summary: '<p>Painter <a href="https://x/tags/noai" class="mention hashtag" rel="tag">#<span>NoAI</span></a></p>' })).toBe(true);
+    expect(hasPublicSearchOptOut({ summary: '#<a href="https://x/noai"><b>NoAI</b></a>' })).toBe(true);
+    expect(hasPublicSearchOptOut({ summary: "&#35;NoAI" })).toBe(true);
+    expect(hasPublicSearchOptOut({ summary: "I <3 cats. #NoAI -> commissions open" })).toBe(true);
+    expect(hasPublicSearchOptOut({ summary: "<p>I am #</p><p>nobots are here</p>" })).toBe(false);
   });
 });

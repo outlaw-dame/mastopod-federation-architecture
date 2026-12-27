@@ -8,7 +8,8 @@ const MAX_CONTEXT = 1000;
 
 /** What the model reads of a post: its words around the term, without links and names, and its hashtags. */
 export function contextOf(fields: { texts: ReadonlyArray<string | null | undefined>; hashtags?: readonly string[] }, term: Pick<ContentTerm, "pattern">): string {
-  const text = fields.texts.filter((part): part is string => typeof part === "string" && part.length > 0).join("\n").slice(0, MAX_TEXT)
+  // Each text once: a post often brings the same one twice (ActivityPub's content and contentMap, an ATProto record and its envelope).
+  const text = [...new Set(fields.texts)].filter((part): part is string => typeof part === "string" && part.length > 0).join("\n").slice(0, MAX_TEXT)
     .replace(/https?:\/\/\S+/giu, " ").replace(/(?<![\p{L}\p{N}])[@＠][\p{L}\p{N}_.-]+(?:@[\p{L}\p{N}.-]+)?/gu, " ").replace(/\s+/gu, " ").trim();
   let words = text;
   if (text.length > MAX_CONTEXT) {
