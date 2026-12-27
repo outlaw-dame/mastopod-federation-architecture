@@ -153,6 +153,21 @@ generate_config_if_needed() {
   # instead of writing the file from the unprivileged GitHub runner host.
   run_compose run --rm akkoma-app /bin/sh -lc \
     "printf '\n# Harness overrides\nconfig :tzdata, :autoupdate, :disabled\n' >> ${CONFIG_PATH}"
+  if [ "${AP_INTEROP_AKKOMA_FLAVOR:-akkoma}" = "pleroma" ]; then
+    # Pleroma checks TLS against its CAStore bundle, not the system store (which has the test network's
+    # root CA, added by the entrypoint): point its HTTP client at the system store.
+    run_compose run --rm akkoma-app /bin/sh -lc "cat >> ${CONFIG_PATH} <<'EXS'
+config :pleroma, :http,
+  adapter: [
+    ssl_options: [
+      verify: :verify_peer,
+      cacertfile: \"/etc/ssl/certs/ca-certificates.crt\",
+      depth: 20,
+      customize_hostname_check: [match_fun: :public_key.pkix_verify_hostname_match_fun(:https)]
+    ]
+  ]
+EXS"
+  fi
 }
 
 ensure_database() {
