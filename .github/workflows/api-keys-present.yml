@@ -1,0 +1,26 @@
+name: Which AI keys are set
+
+# Says only whether a secret of each name exists here. Never prints one.
+on:
+  push:
+    branches: [claude/project-thread-iarz8d]
+    paths: ['.github/workflows/api-keys-present.yml']
+
+permissions: {}
+
+jobs:
+  names:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY != '' }}
+      GEMINI_KEY: ${{ secrets.GEMINI_KEY != '' }}
+      GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY != '' }}
+      GOOGLE_AI_API_KEY: ${{ secrets.GOOGLE_AI_API_KEY != '' }}
+      GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GOOGLE_GENERATIVE_AI_API_KEY != '' }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY != '' }}
+      OPENAI_KEY: ${{ secrets.OPENAI_KEY != '' }}
+      OPEN_AI_API_KEY: ${{ secrets.OPEN_AI_API_KEY != '' }}
+      CHATGPT_API_KEY: ${{ secrets.CHATGPT_API_KEY != '' }}
+    steps:
+      - run: env | grep -E '^(GEMINI|GOOGLE|OPEN_?AI|CHATGPT)[A-Z_]*=(true|false)$' | sort
