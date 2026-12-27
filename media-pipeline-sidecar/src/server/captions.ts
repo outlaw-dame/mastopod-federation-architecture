@@ -92,7 +92,9 @@ async function startCaptions(request: IncomingMessage, response: ServerResponse)
     const samples = path.join(dir, 'speech.pcm');
     await speechSamples(path.join(dir, 'source.bin'), samples);
     const language = wanted.language ? `?language=${encodeURIComponent(wanted.language)}` : '';
-    return await ask(response, `/v1/captions${language}`, { method: 'POST', body: await openAsBlob(samples) }, 120_000);
+    // Node's own Blob, which fetch sends from the disk as it goes; its types and fetch's come from two packages.
+    const speech = (await openAsBlob(samples)) as unknown as BodyInit;
+    return await ask(response, `/v1/captions${language}`, { method: 'POST', body: speech }, 120_000);
   } catch (error) {
     if (error instanceof NoSoundError) return writeJson(response, 422, { error: 'no-sound' });
     // A file the pipeline doesn't take, as opposed to a Pod that can't answer.
