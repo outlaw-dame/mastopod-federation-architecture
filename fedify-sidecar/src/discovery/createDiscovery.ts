@@ -189,6 +189,7 @@ export function createDiscovery(options: {
       appView,
       ...(options.profileScreen ? { screen: options.profileScreen } : {}),
       bring: options.bringPost,
+      getJson: outsideJson(options.userAgent, options.profileScreen, options.logger),
       logger: options.logger,
     })
     : null;
