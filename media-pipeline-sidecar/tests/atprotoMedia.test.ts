@@ -269,8 +269,10 @@ describe('internal blob API', () => {
       let body = '';
       req.on('data', (chunk) => { body += chunk; });
       req.on('end', () => {
-        const file = files[new URL((JSON.parse(body) as { sourceUrl: string }).sourceUrl).pathname];
+        const name = new URL((JSON.parse(body) as { sourceUrl: string }).sourceUrl).pathname;
+        const file = files[name];
         res.statusCode = req.headers.authorization !== 'Bearer pod-token' ? 401 : file ? 200 : 404;
+        res.setHeader('content-type', { '/photo': 'image/jpeg', '/clip': 'video/mp4', '/gif': 'image/gif' }[name] ?? 'text/html');
         res.end(res.statusCode === 200 ? file : '');
       });
     });
@@ -283,13 +285,19 @@ describe('internal blob API', () => {
     try {
       const picture = await prepared('/photo');
       assert.deepEqual([picture.mimeType, picture.width, picture.height, picture.presentation], ['image/webp', 300, 200, undefined]);
+      // A post that never goes out leaves nothing public behind.
+      const objects = path.join(tmpDir, 'objects', 'objects');
+      assert.deepEqual([picture.temporary, picture.url], [true, undefined]);
+      await assert.rejects(stat(path.join(objects, `${picture.sha256}.webp`)));
+      assert.equal((await fetch(`${baseUrl}/internal/blobs/${picture.sha256}/publish?mimeType=image/webp`, { method: 'POST', headers: auth })).status, 200);
+      await stat(path.join(objects, `${picture.sha256}.webp`));
       const video = await prepared('/clip');
       assert.deepEqual([video.mimeType, video.width, video.height, video.presentation], ['video/mp4', 180, 320, undefined]);
       const loop = await prepared('/gif');
       assert.deepEqual([loop.mimeType, loop.width, loop.height, loop.presentation], ['video/mp4', 120, 80, 'gif']);
       assert.equal((await prepare('https://pod.example/gone')).status, 404);
       assert.equal((await prepare(undefined)).status, 400);
-      assert.ok([404, 415].includes((await prepare('https://pod.example/page')).status));
+      assert.equal((await prepare('https://pod.example/page')).status, 415);
       assert.equal((await fetch(`${baseUrl}/internal/blobs/prepare-source`, { method: 'POST', body: '{}' })).status, 401);
     } finally {
       Object.assign(config, { activityPodsMediaSourceBaseUrl: before.url, activityPodsMediaSourceToken: before.token });

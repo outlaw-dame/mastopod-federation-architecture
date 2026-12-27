@@ -28,7 +28,7 @@ import {
 import { convertGifToMp4, inspectGif } from '../processing/gifVideo';
 import { assertVideoFileWithinLimits, videoDisplaySize } from '../processing/video';
 import { normalizeSourceUrl, tryResolveTrustedActivityPodsSource } from '../ingest/trustedPodSource';
-import { NonRetryableMediaPipelineError } from '../utils/errorHandling';
+import { MediaPipelineError, NonRetryableMediaPipelineError, isLikelyTransientError } from '../utils/errorHandling';
 import { sha256File } from '../utils/digest';
 import { cleanupWorkerScratchDir, createWorkerScratchDir } from '../utils/tempFiles';
 import { spoolRequestBody } from './spoolBody';
@@ -55,7 +55,8 @@ import { spoolRequestBody } from './spoolBody';
  *   POST   /internal/blobs/prepare-source             { sourceUrl }: the same for a file on our own
  *                                                     Pods, read through the Pod's internal route;
  *                                                     the file decides the profile, and an opaque
- *                                                     GIF becomes a video with presentation "gif"
+ *                                                     GIF becomes a video with presentation "gif".
+ *                                                     Kept like a temporary upload until publish
  *   POST   /internal/blobs/<sha256>/prepare?profile=<p>&mimeType=   rendition (see
  *                                                     processing/atprotoRenditions.ts) and
  *                                                     returns { sha256, size, mimeType, url } and
@@ -495,9 +496,16 @@ async function preparePodFile(
     writeJson(response, 400, { error: 'sourceUrl is required' });
     return true;
   }
-  const source = await tryResolveTrustedActivityPodsSource({ sourceUrl }, dir);
-  if (!source) {
-    writeJson(response, 404, { error: 'not-found' });
+  try {
+    if (!(await tryResolveTrustedActivityPodsSource({ sourceUrl }, dir))) {
+      writeJson(response, 404, { error: 'not-found' });
+      return true;
+    }
+  } catch (error) {
+    // The Pod could not answer, or refused this server: not the file's fault.
+    if (isLikelyTransientError(error) || (error instanceof MediaPipelineError && error.statusCode !== undefined)) throw error;
+    logger.warn({ sourceUrl, error: error instanceof Error ? error.message : String(error) }, 'pod-file-not-usable');
+    writeJson(response, 415, { error: 'unsupported-media-type' });
     return true;
   }
   let file = path.join(dir, 'source.bin');
@@ -516,7 +524,8 @@ async function preparePodFile(
     mimeType = 'video/mp4';
   }
   const profile = mimeType.startsWith('video/') ? 'post-video' : 'post-image';
-  await prepareRendition(response, file, sourceSha256, mimeType, profile, dir, asVideo ? { presentation: 'gif' } : {});
+  // No record holds it yet, and a post may never go out: it waits out of public delivery until one does (publish).
+  await prepareRendition(response, file, sourceSha256, mimeType, profile, dir, { temporary: true, ...(asVideo ? { presentation: 'gif' as const } : {}) });
   return true;
 }
 
@@ -527,7 +536,7 @@ async function prepareRendition(
   mimeType: string,
   profile: string | null,
   dir: string,
-  extra: { presentation?: 'gif' } = {}
+  { temporary = false, ...extra }: { presentation?: 'gif'; temporary?: boolean } = {}
 ): Promise<void> {
   if (!isAtprotoRenditionProfile(profile)) {
     writeJson(response, 400, { error: 'profile must be post-image, external-thumb, profile-image or post-video' });
@@ -549,13 +558,13 @@ async function prepareRendition(
       const sha256 = await sha256File(rendition.path);
       const shown: { width?: number; height?: number } = await videoDisplaySize(rendition.path).catch(() => ({}));
       await storeRendition(response, { ...rendition, ...extra, ...shown, sha256, sourceSha256 }, (key) =>
-        uploadFileToFilebase({ key, filePath: rendition.path, contentType: rendition.mimeType, objectClass: 'canonical-original' }));
+        uploadFileToFilebase({ key, filePath: rendition.path, contentType: rendition.mimeType, objectClass: 'canonical-original' }), temporary);
       return;
     }
     const rendition = await renderForAtproto(await readFile(sourcePath), mimeType, profile);
     const sha256 = createHash('sha256').update(rendition.buffer).digest('hex');
     await storeRendition(response, { ...rendition, size: rendition.buffer.byteLength, sha256, sourceSha256 }, (key) =>
-      uploadToFilebase({ key, body: rendition.buffer, contentType: rendition.mimeType, objectClass: 'canonical-original' }));
+      uploadToFilebase({ key, body: rendition.buffer, contentType: rendition.mimeType, objectClass: 'canonical-original' }), temporary);
   } catch (error) {
     if (error instanceof RenditionTooLargeError) {
       writeJson(response, 422, { error: 'rendition-too-large' });
@@ -568,7 +577,8 @@ async function prepareRendition(
 async function storeRendition(
   response: ServerResponse<IncomingMessage>,
   rendition: { sha256: string; sourceSha256: string; size: number; mimeType: string; width?: number; height?: number; presentation?: 'gif' },
-  upload: (key: string) => Promise<{ key: string; url: string }>
+  upload: (key: string) => Promise<{ key: string; url: string }>,
+  temporary = false
 ): Promise<void> {
   const { sha256, sourceSha256, size, mimeType, width, height, presentation } = rendition;
   if (await isTakenDown(sha256)) {
@@ -576,6 +586,13 @@ async function storeRendition(
     return;
   }
   const renditionKey = blobObjectKey(sha256, mimeType);
+  if (temporary && config.mediaPrivateStore === 'none') {
+    logger.warn({ sha256 }, 'temporary-blob-stored-public-no-private-store');
+  } else if (temporary && !(await headFilebaseObject(renditionKey)).exists) {
+    const waiting = await upload(temporaryBlobKey(renditionKey));
+    writeJson(response, 200, { sha256, size, mimeType, width, height, presentation, sourceSha256, key: waiting.key, temporary: true });
+    return;
+  }
   // The rendition key can equal a remote asset's canonical WebP: track it as
   // a local blob so evicting that remote asset never deletes it.
   await trackLocalBlobKey(sha256, renditionKey, 'add');
