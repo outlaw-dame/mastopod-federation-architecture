@@ -379,6 +379,16 @@ describe("popular posts", () => {
     expect(await order({ byOurs: { "https://c.example/1": 5 } })).toEqual(["https://a.example/high/1", "https://c.example/1", "https://a.example/low/1"]);
   });
 
+  it("holds back a post whose copy has a label, or whose copy's labels can't be read", async () => {
+    const copy = atUri(did("c"), 2, 3);
+    const options = { served: [ap("ada", 60), ap("ben", 20)], copies: { "https://a.example/ada/1": copy } };
+    const labelled = setup({ ...options, views: [view(copy, 5, { labels: [{ val: "porn" }] }, { bridgyOriginalUrl: "https://a.example/@ada/1" }, { handle: "ada.a.example.ap.brid.gy" })] });
+    expect((await labelled.popular.list(10)).map((p) => p.uri)).toEqual(["https://a.example/ben/1"]);
+    const down = setup(options);
+    down.appView.mockRejectedValue(new Error("503"));
+    expect((await down.popular.list(10)).map((p) => p.uri)).toEqual(["https://a.example/ben/1"]);
+  });
+
   describe("made on a Pod here", () => {
     const POD = "https://pod.example";
     const people = (n: number, host = POD) => Array.from({ length: n }, (_, i) => `${host}/person${i}`);

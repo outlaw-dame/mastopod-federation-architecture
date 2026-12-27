@@ -264,7 +264,7 @@ export class PopularPosts {
     const { posts: atproto, refused, complete: atRead } = await this.readAt([...new Set([...wanted, ...bridged.keys()])], copies, now);
     const byUrl = new Map([...fediverse.values()].flatMap((post) => [[post.uri, post] as const, ...(post.url ? [[post.url, post] as const] : [])]));
     // A label on one side of a post keeps the whole post off the list, and so does not knowing whether there is one.
-    for (const [atUri, post] of both) if (refused.has(atUri)) fediverse.delete(post.uri);
+    for (const [atUri, post] of [...both, ...bridged]) if (refused.has(atUri)) fediverse.delete(post.uri);
     const originalOf = ({ post, originalUrl }: { post: Candidate; originalUrl: string | null }) =>
       bridged.get(post.uri) ?? (originalUrl ? byUrl.get(originalUrl) : undefined);
     const byOurs = await this.deps.reacted?.posts.byOurs([...new Set(atproto.flatMap((entry) => originalOf(entry)?.uri ?? []))])
