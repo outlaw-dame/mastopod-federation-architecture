@@ -218,6 +218,8 @@ export class RepoApplyWritesRoute {
             repo: trimmedRepo,
             collection,
             rkey,
+            // An update needs the record there: only the update grant was checked.
+            mustExist: true,
             ...(validate !== undefined ? { validate } : {}),
             record: record as Record<string, unknown>,
           },

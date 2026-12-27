@@ -40,8 +40,18 @@ const NSID_RE =
   /^[a-zA-Z](?:[a-zA-Z0-9-]{0,62}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,62}[a-zA-Z0-9])?)+\.[a-zA-Z][a-zA-Z0-9]{0,62}$/;
 
 const LOCK_PREFIX = "at:unprojected:lock:";
-/** Longer than one shard commit with its blob work; a lock left by a crashed instance clears by then. */
+/** A lock left by a crashed instance clears after this; a live one is renewed while it works. */
 const LOCK_TTL_MS = 30_000;
+/** Renewed well inside its life, so a slow shard call (30 s per attempt, retried) keeps it. */
+const LOCK_RENEW_MS = 10_000;
+const RENEW_LOCK = `if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) end return 0`;
+const LOCK_LOST = () =>
+  new XrpcError(503, "WriteTimeout", "Lost the lock on this record; try again");
+
+/** Whether the record's lock is still held, as its renewals find. */
+interface Lease {
+  lost: boolean;
+}
 const LOCK_WAIT_MS = 5_000;
 const LOCK_POLL_MS = 50;
 const RELEASE_LOCK = `if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0`;
@@ -110,38 +120,42 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
     // putRecord makes the record when it isn't there, as the reference PDS does; the shard's update needs one there.
     // A swapRecord naming a CID says the record must exist, so only an unconditioned put falls back to a create.
     // One lock covers both tries, so two first puts of a record don't both miss it and then collide on the create.
-    return this.locked(`${auth.did} ${collection}/${input.rkey}`, async () => {
-      try {
-        return await this.write(
-          auth,
-          {
-            action: "update",
-            collection,
-            rkey: input.rkey,
-            value,
-            ...(input.swapRecord !== undefined
-              ? { swapRecord: input.swapRecord }
-              : {}),
-          },
-          input.swapCommit,
-          true,
-        );
-      } catch (error) {
-        if (
-          !(error instanceof PodRepoError) ||
-          error.error !== "RecordNotFound" ||
-          input.swapRecord !== undefined
-        ) {
-          throw error;
+    return this.locked(
+      `${auth.did} ${collection}/${input.rkey}`,
+      async (lease) => {
+        try {
+          return await this.write(
+            auth,
+            {
+              action: "update",
+              collection,
+              rkey: input.rkey,
+              value,
+              ...(input.swapRecord !== undefined
+                ? { swapRecord: input.swapRecord }
+                : {}),
+            },
+            input.swapCommit,
+            lease,
+          );
+        } catch (error) {
+          if (
+            !(error instanceof PodRepoError) ||
+            error.error !== "RecordNotFound" ||
+            input.swapRecord !== undefined ||
+            input.mustExist === true
+          ) {
+            throw error;
+          }
+          return this.write(
+            auth,
+            { action: "create", collection, rkey: input.rkey, value },
+            input.swapCommit,
+            lease,
+          );
         }
-        return this.write(
-          auth,
-          { action: "create", collection, rkey: input.rkey, value },
-          input.swapCommit,
-          true,
-        );
-      }
-    });
+      },
+    );
   }
 
   public async deleteRecord(
@@ -218,10 +232,10 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
       swapRecord?: string;
     },
     swapCommit: string | undefined,
-    holdsLock = false,
+    lease?: Lease,
   ): Promise<AtWriteResult> {
-    const result = holdsLock
-      ? await this.commitUnlocked(auth, write, swapCommit)
+    const result = lease
+      ? await this.commitUnlocked(auth, write, swapCommit, lease)
       : await this.commit(auth, write, swapCommit);
     const written = result.results[0];
     return {
@@ -238,20 +252,27 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
     write: PodRepoWrite,
     swapCommit: string | undefined,
   ) {
-    return this.locked(`${auth.did} ${write.collection}/${write.rkey}`, () =>
-      this.commitUnlocked(auth, write, swapCommit),
+    return this.locked(
+      `${auth.did} ${write.collection}/${write.rkey}`,
+      (lease) => this.commitUnlocked(auth, write, swapCommit, lease),
     );
   }
 
-  /** Runs `fn` holding the record's lock; refuses after a short wait rather than racing another write. */
-  private async locked<T>(record: string, fn: () => Promise<T>): Promise<T> {
-    if (!this.locks) return fn();
+  /**
+   * Runs `fn` holding the record's lock, renewed while it runs; refuses after a short wait rather than racing another
+   * write. Should the lock be lost all the same (Redis lost the key), `lease.lost` tells `fn` to stop.
+   */
+  private async locked<T>(
+    record: string,
+    fn: (lease: Lease) => Promise<T>,
+  ): Promise<T> {
+    const lease: Lease = { lost: false };
+    const locks = this.locks;
+    if (!locks) return fn(lease);
     const key = `${LOCK_PREFIX}${record}`;
     const token = randomUUID();
     const deadline = Date.now() + LOCK_WAIT_MS;
-    while (
-      (await this.locks.set(key, token, "PX", LOCK_TTL_MS, "NX")) !== "OK"
-    ) {
+    while ((await locks.set(key, token, "PX", LOCK_TTL_MS, "NX")) !== "OK") {
       if (Date.now() >= deadline) {
         throw new XrpcError(
           503,
@@ -261,10 +282,23 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
       }
       await new Promise((resolve) => setTimeout(resolve, LOCK_POLL_MS));
     }
+    const renew = setInterval(() => {
+      void Promise.resolve(
+        locks.eval(RENEW_LOCK, 1, key, token, String(LOCK_TTL_MS)),
+      )
+        .then((held) => {
+          if (Number(held) !== 1) lease.lost = true;
+        })
+        .catch(() => undefined);
+    }, LOCK_RENEW_MS);
+    renew.unref?.();
     try {
-      return await fn();
+      return await fn(lease);
     } finally {
-      await this.locks.eval(RELEASE_LOCK, 1, key, token).catch(() => undefined);
+      clearInterval(renew);
+      await Promise.resolve(locks.eval(RELEASE_LOCK, 1, key, token)).catch(
+        () => undefined,
+      );
     }
   }
 
@@ -272,6 +306,7 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
     auth: AtSessionContext,
     write: PodRepoWrite,
     swapCommit: string | undefined,
+    lease: Lease,
   ) {
     const lifecycle = this.blobLifecycle;
     const plan = lifecycle
@@ -285,12 +320,14 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
         ])
       : null;
     if (lifecycle && plan) await lifecycle.linkWrites(plan);
+    if (lease.lost) throw LOCK_LOST();
     const result = await this.podRepo.applyWrites({
       did: auth.did,
       writes: [write],
       ...(swapCommit ? { swapCommit } : {}),
     });
-    if (lifecycle && plan) {
+    // Lost the lock mid-write: another write may now own the record's links, so prune none (bytes stay a while longer).
+    if (lifecycle && plan && !lease.lost) {
       // The commit is saved; a failure here only keeps bytes longer than needed.
       await lifecycle.releaseWrites(plan).catch(() => undefined);
     }

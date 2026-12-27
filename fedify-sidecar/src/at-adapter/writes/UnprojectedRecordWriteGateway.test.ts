@@ -201,6 +201,23 @@ describe("UnprojectedRecordWriteGateway", () => {
     });
   });
 
+  it("never creates a missing record for an update that must find it there (applyWrites#update)", async () => {
+    const { gateway, shard } = await setup();
+    await expect(
+      gateway.putRecord(
+        {
+          repo: DID,
+          collection: "com.germnetwork.declaration",
+          rkey: "self",
+          record: declaration,
+          mustExist: true,
+        },
+        AUTH,
+      ),
+    ).rejects.toMatchObject({ error: "RecordNotFound" });
+    expect(shard.recordCount(DID)).toBe(0);
+  });
+
   it("still sends the collections we translate the canonical way", async () => {
     const { gateway, inner } = await setup();
     await gateway.createRecord(
