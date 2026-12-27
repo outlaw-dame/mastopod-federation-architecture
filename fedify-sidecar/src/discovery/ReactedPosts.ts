@@ -16,6 +16,7 @@
  * about is kept under a hash of the reaction's address, so it can be taken back.
  */
 import { createHash } from "node:crypto";
+import { isApEmojiReactionActivity } from "../utils/apEmojiReactions.js";
 import { asArray, httpsUrl, record } from "./AccountConsent.js";
 import { originalOfBridgedPost } from "./CrossNetwork.js";
 
@@ -68,6 +69,9 @@ export function reactedPost(activity: unknown, actorUri: string): string | null 
   return uri;
 }
 
+/** Whether both networks count such a reaction by an account of ours: ATProto's likes and reposts have no emoji reactions. */
+const isOnBoth = (reaction: unknown): boolean => !isApEmojiReactionActivity(reaction);
+
 const activityKey = (id: string): string => `${PREFIX}:by:${createHash("sha256").update(id).digest("base64url")}`;
 
 export class ReactedPosts {
@@ -82,9 +86,10 @@ export class ReactedPosts {
       if (here && asArray(record(activity)?.["type"]).includes("Undo")) return await this.takeBack(asArray(record(activity)!["object"])[0], actorUri);
       const uri = reactedPost(activity, actorUri);
       if (!uri) return;
-      const id = here ? httpsUrl(record(activity)!["id"]) : null;
+      const onBoth = here && isOnBoth(activity);
+      const id = onBoth ? httpsUrl(record(activity)!["id"]) : null;
       // One that comes by twice is one reaction.
-      const counted = here && (!id || await this.redis.set(activityKey(id), uri, "EX", TTL_SECONDS, "NX") === "OK");
+      const counted = onBoth && (!id || await this.redis.set(activityKey(id), uri, "EX", TTL_SECONDS, "NX") === "OK");
       const keys = [this.key(this.window()), ...(counted ? [this.key(this.window(), "here:")] : [])];
       await Promise.all(keys.map((key) => this.redis.eval(COUNT, 1, key, uri, MAX_POSTS, TTL_SECONDS)));
     } catch (error) {
@@ -95,7 +100,7 @@ export class ReactedPosts {
   /** A Pod undoes a reaction by its address, so which post that was about is kept with it. */
   private async takeBack(reaction: unknown, actorUri: string): Promise<void> {
     const id = httpsUrl(typeof reaction === "string" ? reaction : record(reaction)?.["id"]);
-    const uri = id ? await this.redis.getdel(activityKey(id)) : reactedPost(reaction, actorUri);
+    const uri = id ? await this.redis.getdel(activityKey(id)) : isOnBoth(reaction) ? reactedPost(reaction, actorUri) : null;
     if (uri) await this.redis.eval(UNCOUNT, 1, this.key(this.window(), "here:"), uri, TTL_SECONDS);
   }
 

@@ -113,6 +113,11 @@ describe.skipIf(!url)("with Valkey", () => {
     // One is taken back in a later window, and a post whose only like was has none.
     await posts.observe({ type: "Undo", object: { type: "Like", object: "https://m.example/1" } }, "https://pod.example/p1", { here: true });
     await posts.observe({ type: "Undo", object: { type: "Announce", object: "https://m.example/1" } }, "https://m.example/users/cy");
+    // Emoji reactions, in either form, aren't among ATProto's likes.
+    for (const emoji of [{ type: "EmojiReact", content: "🎉" }, { type: "Like", content: "🎉" }]) {
+      await posts.observe({ id: `https://pod.example/p1/data/${emoji.type}`, ...emoji, object: "https://m.example/3" }, "https://pod.example/p1", { here: true });
+    }
+    expect(await posts.byOurs(["https://m.example/3"])).toEqual(new Map());
     // A Pod names a reaction it undoes only by its address; either may come by twice.
     const id = "https://pod.example/p1/data/9";
     for (let i = 0; i < 2; i++) await posts.observe({ id, type: "Like", object: "https://m.example/3" }, "https://pod.example/p1", { here: true });
