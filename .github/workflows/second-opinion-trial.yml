@@ -24,7 +24,7 @@ jobs:
       - run: pip install -q numpy && mkdir "$RUNNER_TEMP/w" && cd "$RUNNER_TEMP/w" && npm init -y >/dev/null && npm install --silent @huggingface/transformers@4.3.2
       - run: node --import tsx scripts/second-opinion/posts.ts "$RUNNER_TEMP/w/posts.json"
         working-directory: fedify-sidecar
-        env: { LIVE: '8000' }
+        env: { LIVE: '5000', FROM: '2026-12-27T06:00:00Z' }
       - run: |
           S="$GITHUB_WORKSPACE/fedify-sidecar/scripts"; cd "$RUNNER_TEMP/w"; python "$S/second-opinion/live.py" items
           printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} node --max-old-space-size=3500 "$S/term-sense/embed.mjs" items.json v-{}.json gemma {} 4
@@ -33,14 +33,14 @@ jobs:
           S="$GITHUB_WORKSPACE/fedify-sidecar/scripts"; cd "$RUNNER_TEMP/w"
           ask() { # name, way, minutes, which, file
             curl -sfL -o model.gguf "https://huggingface.co/$5"; docker rm -f llama >/dev/null 2>&1 || true
-            docker run -d --name llama --network host -v "$PWD:/w" ghcr.io/ggml-org/llama.cpp:server -m /w/model.gguf -t 4 -c 6144 -np 1 --jinja --host 127.0.0.1 --port 8080 >/dev/null
-            for i in $(seq 150); do curl -sf http://127.0.0.1:8080/health >/dev/null && break; sleep 2; done
+            docker run -d --name llama --network host -v "$PWD:/w" ghcr.io/ggml-org/llama.cpp:server -m /w/model.gguf -t 4 -c 6144 -np 1 --jinja --host 127.0.0.1 --port 8080 ${FLAGS:-} >/dev/null
+            for i in $(seq 150); do curl -sf http://127.0.0.1:8080/health >/dev/null && break; sleep 2; done; curl -sf http://127.0.0.1:8080/health >/dev/null || { docker logs llama 2>&1 | tail -15; return 1; }
             echo "$1"; node "$S/second-opinion/ask.mjs" "a-$1.json" "$3" "$4" "$2"; docker stats --no-stream --format 'memory {{.MemUsage}}' llama; docker rm -f llama >/dev/null; rm model.gguf
           }
-          ask gemma4 lite 45 ask google/gemma-4-E4B-it-qat-q4_0-gguf/resolve/main/gemma-4-E4B_q4_0-it.gguf
-          ask phi4 lite 30 ask unsloth/Phi-4-mini-instruct-GGUF/resolve/main/Phi-4-mini-instruct-Q4_K_M.gguf
-          ask qwen35 policy 45 ask ggml-org/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf
-          ask nemotron3 policy 45 ask nvidia/NVIDIA-Nemotron-3-Nano-4B-GGUF/resolve/main/NVIDIA-Nemotron3-Nano-4B-Q4_K_M.gguf
-          python "$S/second-opinion/live.py" flagged
-          ask referee referee 60 ref ggml-org/gpt-oss-20b-GGUF/resolve/main/gpt-oss-20b-mxfp4.gguf || true
+          # The referee first: without it the rest says little.
+          FLAGS=--no-repack ask referee referee 75 both unsloth/gpt-oss-safeguard-20b-GGUF/resolve/main/gpt-oss-safeguard-20b-Q8_0.gguf
+          python -c "import json; assert len(json.load(open('a-referee.json'))['referee']) > 150"
+          ask gemma4 lite 30 ask+both google/gemma-4-E4B-it-qat-q4_0-gguf/resolve/main/gemma-4-E4B_q4_0-it.gguf
+          ask phi4 lite 30 ask+both unsloth/Phi-4-mini-instruct-GGUF/resolve/main/Phi-4-mini-instruct-Q4_K_M.gguf
+          ask qwen35 policy 30 ask+both ggml-org/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf
           python "$S/second-opinion/live.py" score

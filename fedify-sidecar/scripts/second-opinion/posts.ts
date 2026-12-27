@@ -95,7 +95,7 @@ await side(batches(wanted.map(({ uri }) => uri)), async (batch) => {
 });
 
 /** Twenty minutes of new posts, at a set time. */
-const start = Date.parse("2026-12-27T00:00:00Z") * 1000;
+const start = Date.parse(process.env["FROM"] || "2026-12-27T00:00:00Z") * 1000;
 await new Promise<void>((resolve) => {
   const socket = new WebSocket(`wss://jetstream2.us-east.bsky.network/subscribe?wantedCollections=app.bsky.feed.post&cursor=${start}`);
   const timer = setTimeout(() => socket.close(), 240_000);
