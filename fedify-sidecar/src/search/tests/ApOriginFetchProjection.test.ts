@@ -96,6 +96,32 @@ describe('AP projection of posts read from their origin', () => {
     expect(doc?.replyToStableId).toBeDefined();
   });
 
+  it('indexes a PeerTube video read from its origin or a relay, with its title, page and file', async () => {
+    const link = (height: number, extra: Record<string, unknown> = {}) => ({ type: 'Link', mediaType: 'video/mp4', href: `https://remote.example/v/${height}.mp4`, height, width: height * 2, ...extra });
+    const video = note({
+      type: 'Video', name: 'Tides', attributedTo: [{ type: 'Person', id: AUTHOR }, { type: 'Group', id: 'https://remote.example/c/sea' }],
+      url: [
+        { type: 'Link', mediaType: 'text/html', href: 'https://remote.example/w/1' },
+        { type: 'Link', mediaType: 'application/x-mpegURL', href: 'https://remote.example/v/1.m3u8', tag: [link(2160), link(1080, { size: 200_000_000 }), link(720), link(480)] },
+      ],
+    });
+    const expected = { contentKind: 'article', title: 'Tides', url: 'https://remote.example/w/1', hasMedia: true, mediaCount: 1, mediaItems: [{ url: 'https://remote.example/v/720.mp4', mimeType: 'video/mp4', width: 1440, height: 720 }] };
+    await projector.onApFirehoseEvent(originFetched(video));
+    expect(osClient.getAll()).toMatchObject([expected]);
+
+    const id = 'https://remote.example/videos/2';
+    await projector.onApFirehoseEvent({
+      origin: 'remote',
+      activity: { id: 'https://relay.example/a/1', type: 'Announce', actor: 'https://relay.example/actor', object: { ...video, id } },
+      meta: { relayHydration: { objectId: id, authorUri: AUTHOR } },
+    });
+    expect(osClient.getAll().find((doc) => doc.ap?.objectUri === id)).toMatchObject(expected);
+
+    const sound = note({ type: 'Audio', id: 'https://remote.example/uploads/3', name: 'Rain', url: [{ type: 'Link', mediaType: 'audio/ogg', href: 'https://remote.example/3.ogg' }] });
+    await projector.onApFirehoseEvent({ origin: 'remote', activity: { type: 'Create', actor: AUTHOR, object: sound } });
+    expect(osClient.getAll().find((doc) => doc.ap?.objectUri === sound.id)).toMatchObject({ title: 'Rain', mediaItems: [{ url: 'https://remote.example/3.ogg', mimeType: 'audio/ogg' }] });
+  });
+
   it('refuses an origin-read Create that does not match what was verified', async () => {
     await projector.onApFirehoseEvent(originFetched(note({ id: 'https://remote.example/notes/other' })));
     const wrongActor = originFetched(note());
