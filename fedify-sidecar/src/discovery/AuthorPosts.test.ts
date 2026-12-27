@@ -63,7 +63,7 @@ it("goes past a first page with only reposts", async () => {
   expect(await posts.open(DID)).toEqual({ uris: [atPost(3)], through: ago(3), more: false, read: true });
 });
 
-it("reads a fediverse account's outbox: its posts and own threads, not reposts or replies to others", async () => {
+it("reads a fediverse account's outbox: its posts and own threads, not reposts, replies to others or what is left of deleted ones", async () => {
   const note = (n: number, extra: object = {}) => ({
     type: "Create", published: ago(n), object: { type: "Note", id: `${ACTOR}/statuses/${n}`, url: `https://a.example/@ada/${n}`, attributedTo: ACTOR, ...extra },
   });
@@ -72,7 +72,7 @@ it("reads a fediverse account's outbox: its posts and own threads, not reposts o
       [ACTOR]: { id: ACTOR, outbox: `${ACTOR}/outbox` },
       [`${ACTOR}/outbox`]: { type: "OrderedCollection", first: `${ACTOR}/outbox?page=true` },
       [`${ACTOR}/outbox?page=true`]: {
-        orderedItems: [note(1), note(2, { inReplyTo: `${ACTOR}/statuses/1` }), note(3, { inReplyTo: "https://b.example/1" }), { type: "Announce", published: ago(4), object: "https://b.example/2" }],
+        orderedItems: [note(1), note(2, { inReplyTo: `${ACTOR}/statuses/1` }), note(3, { inReplyTo: "https://b.example/1" }), note(3, { type: "Tombstone" }), { type: "Announce", published: ago(4), object: "https://b.example/2" }],
         next: `${ACTOR}/outbox?page=2`,
       },
     },
