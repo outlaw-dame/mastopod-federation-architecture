@@ -44,12 +44,12 @@ if [ -n "${COMPOSE_OVERLAY}" ]; then
 fi
 
 if [ -z "${TARGET}" ] || [ -z "${ACTOR_URI}" ]; then
-  echo "usage: assert-real-follow-accepted.sh <mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|catodon|sharkey|friendica|castopod|inkwell|peertube|writefreely|wafrn> <actor-uri> [local-username]" >&2
+  echo "usage: assert-real-follow-accepted.sh <mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|catodon|sharkey|lemmy|friendica|castopod|inkwell|peertube|writefreely|wafrn> <actor-uri> [local-username]" >&2
   exit 2
 fi
 
 case "${TARGET}" in
-  mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|catodon|sharkey|friendica|castopod|inkwell|peertube|writefreely|wafrn) ;;
+  mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|catodon|sharkey|lemmy|friendica|castopod|inkwell|peertube|writefreely|wafrn) ;;
   *) fail "unsupported target '${TARGET}'" ;;
 esac
 case "${EXPECTED_COUNT}:${ATTEMPTS}:${DELAY_SECONDS}" in
@@ -118,6 +118,11 @@ query_count() {
     misskey|catodon|sharkey)
       compose exec -T misskey-db /bin/sh -lc \
         "PGPASSWORD=\"\$POSTGRES_PASSWORD\" psql -U misskey -d misskey -v ON_ERROR_STOP=1 -tAc \"select count(*) from \\\"following\\\" f join \\\"user\\\" follower on follower.id=f.\\\"followerId\\\" join \\\"user\\\" target on target.id=f.\\\"followeeId\\\" where follower.uri='${actor_sql}' and target.username='${username_sql}' and target.host is null;\""
+      ;;
+    lemmy)
+      # Lemmy 0.19: a community follow is accepted once it is no longer pending.
+      compose exec -T lemmy-db /bin/sh -lc \
+        "psql -U lemmy -d lemmy -v ON_ERROR_STOP=1 -tAc \"select count(*) from community_follower cf join community c on c.id=cf.community_id join person p on p.id=cf.person_id where p.actor_id='${actor_sql}' and c.name='${username_sql}' and c.local and not cf.pending;\""
       ;;
     friendica)
       compose exec -T friendica-db /bin/sh -lc \
@@ -305,6 +310,9 @@ case "${TARGET}" in
     ;;
   misskey|catodon|sharkey)
     compose logs --no-color misskey-app >&2 || true
+    ;;
+  lemmy)
+    compose logs --no-color lemmy-app >&2 || true
     ;;
   friendica)
     friendica_diagnostics

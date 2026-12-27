@@ -80,6 +80,13 @@ jobs:
             misskey_image: registry.activitypub.software/transfem-org/sharkey:latest
             misskey_home: /sharkey
             misskey_db_image: ''
+          # The threadiverse: the Pod follows a Lemmy community (a Group actor).
+          - target: lemmy
+            target_host: lemmy.test
+            activitypods_host: activitypods.test
+            compose_overlay: fedify-sidecar/interop/ap/docker-compose.lemmy.yml
+            actor_uri: https://lemmy.test/c/interop
+            remote_version: Lemmy 0.19.22 (dessalines/lemmy:0.19.22)
           - target: friendica
             target_host: friendica.test
             activitypods_host: activitypods.test
@@ -142,6 +149,7 @@ jobs:
       WRITEFREELY_ROUTER_OVERLAY: fedify-sidecar/interop/ap/docker-compose.writefreely-router.yml
       WAFRN_ROUTER_OVERLAY: fedify-sidecar/interop/ap/docker-compose.wafrn-router.yml
       WAFRN_OVERLAY: fedify-sidecar/interop/ap/docker-compose.wafrn.yml
+      LEMMY_OVERLAY: fedify-sidecar/interop/ap/docker-compose.lemmy.yml
       # Targets whose lane also proves posts, edits, deletes, likes, reposts and quotes both ways.
       INTERACTION_TARGETS: '["mastodon","akkoma","misskey","catodon","sharkey"]'
       # Misskey's forks (catodon, sharkey) run Misskey's lane with their own image; empty means Misskey's own.
@@ -225,7 +233,9 @@ jobs:
           wafrn_db_password="$(openssl rand -hex 32)"
           wafrn_admin_password="$(openssl rand -hex 16)"
           wafrn_jwt_secret="$(openssl rand -base64 48 | tr -d '\n')"
-          for value in "${activitypods_token}" "${sidecar_token}" "${password_verify_token}" "${oauth_refresh_enc_key}" "${pixelfed_db_password}" "${pixelfed_db_root_password}" "${pixelfed_app_key}" "${misskey_db_password}" "${misskey_setup_password}" "${misskey_user_password}" "${friendica_db_password}" "${friendica_db_root_password}" "${castopod_db_password}" "${castopod_db_root_password}" "${castopod_analytics_salt}" "${castopod_admin_password}" "${castopod_redis_password}" "${bonfire_db_password}" "${bonfire_secret_key_base}" "${bonfire_signing_salt}" "${bonfire_encryption_salt}" "${bonfire_release_cookie}" "${inkwell_db_password}" "${inkwell_secret_key_base}" "${peertube_db_password}" "${peertube_secret}" "${peertube_root_password}" "${peertube_user_password}" "${writefreely_user_password}" "${wafrn_db_password}" "${wafrn_admin_password}" "${wafrn_jwt_secret}"; do echo "::add-mask::${value}"; done
+          lemmy_db_password="$(openssl rand -hex 24)"
+          lemmy_admin_password="$(openssl rand -hex 24)"
+          for value in "${activitypods_token}" "${sidecar_token}" "${password_verify_token}" "${oauth_refresh_enc_key}" "${pixelfed_db_password}" "${pixelfed_db_root_password}" "${pixelfed_app_key}" "${misskey_db_password}" "${misskey_setup_password}" "${misskey_user_password}" "${friendica_db_password}" "${friendica_db_root_password}" "${castopod_db_password}" "${castopod_db_root_password}" "${castopod_analytics_salt}" "${castopod_admin_password}" "${castopod_redis_password}" "${bonfire_db_password}" "${bonfire_secret_key_base}" "${bonfire_signing_salt}" "${bonfire_encryption_salt}" "${bonfire_release_cookie}" "${inkwell_db_password}" "${inkwell_secret_key_base}" "${peertube_db_password}" "${peertube_secret}" "${peertube_root_password}" "${peertube_user_password}" "${writefreely_user_password}" "${wafrn_db_password}" "${wafrn_admin_password}" "${wafrn_jwt_secret}" "${lemmy_db_password}" "${lemmy_admin_password}"; do echo "::add-mask::${value}"; done
           {
             echo "ACTIVITYPODS_TOKEN=${activitypods_token}"
             echo "SIDECAR_TOKEN=${sidecar_token}"
@@ -259,6 +269,8 @@ jobs:
             echo "WAFRN_DB_PASSWORD=${wafrn_db_password}"
             echo "WAFRN_ADMIN_PASSWORD=${wafrn_admin_password}"
             echo "WAFRN_JWT_SECRET=${wafrn_jwt_secret}"
+            echo "LEMMY_DB_PASSWORD=${lemmy_db_password}"
+            echo "LEMMY_ADMIN_PASSWORD=${lemmy_admin_password}"
           } >> "$GITHUB_ENV"
           printf '{"schema":"activitypods.activitypub.real-multi-run.v1","target":"%s","activityPodsSha":"%s","federationSha":"%s"}\n' \
             "${TARGET}" "${ACTIVITYPODS_SHA}" "${FEDERATION_SHA}" > "${EVIDENCE_DIR}/run-started.json"
@@ -355,6 +367,11 @@ jobs:
               if [[ -n "${MISSKEY_IMAGE}" ]]; then
                 docker image inspect --format '{{json .RepoDigests}}' "${MISSKEY_IMAGE}" | tee "${EVIDENCE_DIR}/image-digest.json"
               fi
+              ;;
+            lemmy)
+              AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_LEMMY_OVERLAY="${LEMMY_OVERLAY}" \
+              AP_INTEROP_LEMMY_COMMUNITY="${TARGET_USERNAME}" \
+                fedify-sidecar/interop/ap/scripts/bootstrap-lemmy-community.sh
               ;;
             friendica)
               AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_FRIENDICA_OVERLAY="${FRIENDICA_OVERLAY}" \
@@ -772,6 +789,7 @@ jobs:
             akkoma) docker compose -f "${COMPOSE_FILE}" --profile akkoma logs --no-color akkoma-app 2>/dev/null || true ;;
             pixelfed) docker compose -f "${COMPOSE_FILE}" -f "${PIXELFED_OVERLAY}" logs --no-color pixelfed-app pixelfed-horizon 2>/dev/null || true ;;
             misskey|catodon|sharkey) docker compose -f "${COMPOSE_FILE}" -f "${MISSKEY_OVERLAY}" logs --no-color misskey-app misskey-db 2>/dev/null || true ;;
+            lemmy) docker compose -f "${COMPOSE_FILE}" -f "${LEMMY_OVERLAY}" logs --no-color lemmy-app 2>/dev/null || true ;;
             friendica)
               docker compose -f "${COMPOSE_FILE}" -f "${FRIENDICA_OVERLAY}" logs --no-color friendica-app friendica-worker 2>/dev/null || true
               # Friendica logs receiver, signature and worker decisions to its own
@@ -827,6 +845,9 @@ jobs:
           fi
           if [[ "${TARGET}" =~ ^(misskey|catodon|sharkey)$ ]]; then
             docker compose -f "${COMPOSE_FILE}" -f "${MISSKEY_OVERLAY}" down -v || true
+          fi
+          if [[ "${TARGET}" == lemmy ]]; then
+            docker compose -f "${COMPOSE_FILE}" -f "${LEMMY_OVERLAY}" down -v || true
           fi
           if [[ "${TARGET}" == friendica ]]; then
             docker compose -f "${COMPOSE_FILE}" -f "${FRIENDICA_OVERLAY}" down -v || true

@@ -49,6 +49,11 @@ https://sharkey.test {
   reverse_proxy misskey-app:3000
 }
 
+https://lemmy.test {
+  tls /certs/lemmy.test.crt /certs/lemmy.test.key
+  reverse_proxy lemmy-app:8536
+}
+
 https://friendica.test {
   tls /certs/friendica.test.crt /certs/friendica.test.key
   reverse_proxy friendica-app:80
