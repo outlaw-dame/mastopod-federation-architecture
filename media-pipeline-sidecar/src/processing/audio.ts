@@ -150,6 +150,27 @@ export async function processAudioFile(inputPath: string, scratchDir: string): P
   };
 }
 
+/** The file has no sound to make captions from. */
+export class NoSoundError extends Error {}
+
+/** The first sound of a file as 16 kHz mono samples, for the captions service. No longer than that service takes. */
+export async function speechSamples(inputPath: string, outputPath: string): Promise<void> {
+  const ffmpeg = getFfmpegPath();
+  if (!ffmpeg) {
+    throw new NonRetryableMediaPipelineError({ code: 'AUDIO_TOOLING_UNAVAILABLE', message: 'ffmpeg is required for audio' });
+  }
+  if (!(await probeMediaStreams(inputPath)).hasAudio) throw new NoSoundError('File has no audio stream');
+  await execFileAsync(ffmpeg, [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-i', inputPath,
+    '-map', '0:a:0', '-vn', '-sn', '-dn',
+    // Sound that starts after the picture keeps its place, so the captions do too.
+    '-af', 'aresample=async=1:first_pts=0',
+    '-ac', '1', '-ar', '16000', '-t', String(config.captionsMaxSeconds + 1),
+    '-f', 's16le', outputPath
+  ], config.videoRenditionTimeoutMs);
+}
+
 /**
  * The same sound as Opus in Ogg, for our own apps: royalty-free and about
  * half the size of the MP3 at the same quality. Made only from sources we

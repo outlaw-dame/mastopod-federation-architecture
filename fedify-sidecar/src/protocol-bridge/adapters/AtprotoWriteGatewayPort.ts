@@ -34,6 +34,9 @@ export interface LinkPreviewThumbResolver {
   ): Promise<unknown | null>;
 }
 
+/** app.bsky.embed.video takes this many. */
+const AT_CAPTIONS_MAX = 20;
+
 export interface AttachmentMediaResolver {
   /** The attachment's blob ref, or `{ blob, width, height }` where the size of what was stored is known. */
   resolveAttachmentBlob(
@@ -46,6 +49,8 @@ export interface AttachmentMediaResolver {
       rkey?: string | null;
     },
   ): Promise<unknown | null>;
+  /** A WebVTT file as a blob; null when it can't be read, isn't WebVTT or is over the lexicon's limit. */
+  resolveCaptionsBlob?(did: string, url: string): Promise<unknown | null>;
 }
 
 export interface AtprotoWriteGatewayPortLogger {
@@ -406,6 +411,10 @@ export class AtprotoWriteGatewayPort implements AtprotoWritePort {
         return;
       }
       const mediaEmbed = buildVideoEmbed(resolved.blob, attachment);
+      const captions = await this.resolveCaptions(command, attachment);
+      if (captions.length > 0) {
+        mediaEmbed["captions"] = captions;
+      }
       record["embed"] = mergeEmbedWithResolvedMedia(existingEmbed, mediaEmbed);
       return;
     }
@@ -422,6 +431,34 @@ export class AtprotoWriteGatewayPort implements AtprotoWritePort {
     if (mediaEmbed) {
       record["embed"] = mergeEmbedWithResolvedMedia(existingEmbed, mediaEmbed);
     }
+  }
+
+  /** The video's captions as blobs. One that can't be used is left out: the video goes out without it. */
+  private async resolveCaptions(
+    command: AtProjectionCommand,
+    attachment: AtAttachmentMediaHint,
+  ): Promise<Array<Record<string, unknown>>> {
+    const captions: Array<Record<string, unknown>> = [];
+    for (const { language, url } of (attachment.captions ?? []).slice(0, AT_CAPTIONS_MAX)) {
+      let file: unknown = null;
+      try {
+        file = await this.attachmentMediaResolver?.resolveCaptionsBlob?.(command.repoDid, url);
+      } catch (error) {
+        // Worth another try of the whole command, as for the video itself.
+        if (error instanceof ProtocolBridgeAdapterError && error.transient) throw error;
+      }
+      if (isBlobRefLike(file)) {
+        captions.push({ lang: language, file });
+      } else {
+        this.logger?.warn("Captions of a video could not be used on ATProto; the video goes out without them", {
+          repoDid: command.repoDid,
+          rkey: command.rkey ?? null,
+          attachmentId: attachment.attachmentId,
+          language,
+        });
+      }
+    }
+    return captions;
   }
 
   private async attachExternalEmbedThumb(

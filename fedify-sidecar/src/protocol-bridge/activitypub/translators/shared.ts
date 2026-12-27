@@ -2,6 +2,7 @@ import { normalizeSha256Hex, sha256HexFromDigestMultibase, sha256HexToDigestMult
 import { z } from "zod";
 import type {
   CanonicalAttachment,
+  CanonicalCaptions,
   CanonicalContentKind,
   CanonicalFacet,
   CanonicalLinkPreview,
@@ -1114,7 +1115,37 @@ function toAttachment(rawAttachment: unknown, fallbackId: string): CanonicalAtta
     ...(isGifPresentation(mediaType, attachment["presentation"] ?? attachment["apods:presentation"])
       ? { presentation: "gif" as const }
       : {}),
+    ...captionsOf(mediaType, attachment["subtitleLanguage"]),
   };
+}
+
+/** The WebVTT files of a video or sound, in PeerTube's shape: `subtitleLanguage: [{ identifier, url }]`. */
+function captionsOf(mediaType: string, value: unknown): Pick<CanonicalAttachment, "captions"> {
+  if (!/^(?:video|audio)\//i.test(mediaType)) return {};
+  const captions: CanonicalCaptions[] = [];
+  for (const entry of (Array.isArray(value) ? value : [value]).slice(0, MAX_CAPTIONS)) {
+    if (!entry || typeof entry !== "object") continue;
+    const { identifier, url: given, automaticallyGenerated } = entry as Record<string, unknown>;
+    const language = typeof identifier === "string" ? languageTag(identifier) : null;
+    const links = (Array.isArray(given) ? given : [given]).map((link: unknown) => {
+      if (typeof link === "string") return { href: link, mediaType: /\.vtt(?:$|\?)/i.test(link) ? "text/vtt" : "" };
+      const { href, mediaType: type } = (link ?? {}) as Record<string, unknown>;
+      return { href: asString(href), mediaType: asString(type)?.split(";")[0]?.trim().toLowerCase() };
+    });
+    const file = links.find((link) => link.mediaType === "text/vtt");
+    const url = sanitizeAttachmentUrl(file?.href ?? null);
+    if (!language || !url || url.startsWith("ipfs:") || captions.some((known) => known.language === language)) continue;
+    captions.push({ language, url, ...(automaticallyGenerated === true ? { automatic: true } : {}) });
+  }
+  return captions.length > 0 ? { captions } : {};
+}
+
+function languageTag(value: string): string | null {
+  try {
+    return value.length <= 35 ? Intl.getCanonicalLocales(value.trim().replace(/_/g, "-"))[0] ?? null : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Only a video can be shown as a GIF; any other value is ignored. */
@@ -1303,6 +1334,7 @@ function asAttachmentByteSize(value: Record<string, unknown>): number | null {
 // kept only when it is what it claims to be.
 const MAX_ALT_TEXT = 1500; // Mastodon's limit
 const MAX_DIMENSION = 20_000;
+const MAX_CAPTIONS = 20; // Bluesky's limit
 // BlurHash's base-83 alphabet; 1x1 components is 6 characters, 9x9 is 166.
 const BLURHASH_RE = /^[0-9A-Za-z#$%*+,\-.:;=?@[\]^_{|}~]{6,166}$/;
 const XSD_DURATION_RE = /^P(?!$)(\d+Y)?(\d+M)?(\d+W)?(\d+D)?(T(?=\d)(\d+H)?(\d+M)?(\d+(\.\d+)?S)?)?$/;
