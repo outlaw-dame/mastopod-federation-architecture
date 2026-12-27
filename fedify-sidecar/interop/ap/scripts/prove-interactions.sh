@@ -43,19 +43,36 @@ token_for() {
         puts token.token
       ' | tail -n 1
       ;;
+    misskey)
+      # Misskey keeps each local user's API token with the user.
+      compose exec -T misskey-db /bin/sh -lc \
+        "PGPASSWORD=\"\$POSTGRES_PASSWORD\" psql -U misskey -d misskey -tAc \"select token from \\\"user\\\" where username='${USERNAME}' and host is null;\"" \
+        | tr -d '[:space:]'
+      ;;
+    akkoma) ;; # the password grant, in prove-interactions.cjs
     *) fail "no API token recipe for ${TARGET}" ;;
   esac
 }
 
+REMOTE_ACTOR="${TARGET_ACTOR_URI:?TARGET_ACTOR_URI}"
+LOGIN=""; PASSWORD=""
 case "${TARGET}" in
-  mastodon) FAMILY=mastodon-api; BASE=https://mastodon; REMOTE_ACTOR="${TARGET_ACTOR_URI:?TARGET_ACTOR_URI}"; SKIP="" ;;
+  mastodon) FAMILY=mastodon-api; BASE=https://mastodon; SKIP="" ;;
+  akkoma)
+    FAMILY=mastodon-api; BASE=https://akkoma; SKIP=""
+    LOGIN="${USERNAME}"; PASSWORD="${AP_INTEROP_AKKOMA_PASSWORD:-InteropPassword!123}"
+    ;;
+  # Misskey has no way to edit a post.
+  misskey) FAMILY=misskey-api; BASE=https://misskey.test; SKIP="server-edit-reaches-pod" ;;
   *) fail "no interaction proof for ${TARGET} yet" ;;
 esac
 
 token=$(token_for)
-[ -n "${token}" ] || fail "the server gave no API token"
+[ -n "${token}" ] || [ -n "${PASSWORD}" ] || fail "the server gave no API token"
 
 AP_INTEROP_REMOTE_TOKEN="${token}" \
+AP_INTEROP_REMOTE_LOGIN="${LOGIN}" \
+AP_INTEROP_REMOTE_PASSWORD="${PASSWORD}" \
 AP_INTEROP_CA="${WORKSPACE}/fedify-sidecar/interop/ap/runtime/certs/rootCA.crt" \
 AP_INTEROP_SKIP="${SKIP}" \
   node "${SCRIPT_DIR}/prove-interactions.cjs" "${FAMILY}" "${BASE}" "${REMOTE_ACTOR}" "${POD_ACTOR}" "${POD_DATASET}"

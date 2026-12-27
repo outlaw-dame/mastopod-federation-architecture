@@ -54,8 +54,8 @@ function remoteHttp(baseUrl) {
   const base = new URL(baseUrl);
   const [routerHost, routerPort] = (process.env.AP_INTEROP_ROUTER_HOST || '127.0.0.1:443').split(':');
   const ca = process.env.AP_INTEROP_CA ? fs.readFileSync(process.env.AP_INTEROP_CA) : undefined;
-  const token = process.env.AP_INTEROP_REMOTE_TOKEN || '';
-  return function call(method, path, body, { form = false, authInBody = false, accept = 'application/json' } = {}) {
+  let token = process.env.AP_INTEROP_REMOTE_TOKEN || '';
+  const call = function call(method, path, body, { form = false, authInBody = false, accept = 'application/json' } = {}) {
     return new Promise((resolve, reject) => {
       let payload;
       const headers = { host: base.host, accept };
@@ -85,6 +85,32 @@ function remoteHttp(baseUrl) {
       req.end();
     });
   };
+  call.setToken = value => { token = value; };
+  return call;
+}
+
+// An OAuth token by the password grant (Akkoma, Pleroma and others that allow it), when no token was given.
+async function passwordGrant(call) {
+  const username = process.env.AP_INTEROP_REMOTE_LOGIN;
+  const password = process.env.AP_INTEROP_REMOTE_PASSWORD;
+  if (!username || !password) return;
+  const app = ok2xx(
+    await call('POST', '/api/v1/apps', { client_name: 'ap-interop', redirect_uris: 'urn:ietf:wg:oauth:2.0:oob', scopes: 'read write follow' }),
+    'app registration'
+  );
+  const grant = ok2xx(
+    await call('POST', '/oauth/token', {
+      grant_type: 'password',
+      client_id: app.client_id,
+      client_secret: app.client_secret,
+      username,
+      password,
+      scope: 'read write follow'
+    }),
+    'password grant'
+  );
+  if (!grant?.access_token) throw new Error('the server gave no access token');
+  call.setToken(grant.access_token);
 }
 
 function ok2xx(res, what) {
@@ -100,7 +126,7 @@ const textOf = html => String(html || '').replace(/<[^>]*>/g, ' ');
 function mastodonApi(call) {
   const quoteOf = status => {
     const q = status?.quote;
-    return idOf(q?.quoted_status) || q?.quoted_status_id || status?.pleroma?.quote_id || status?.quote_id || null;
+    return idOf(q?.quoted_status) || q?.quoted_status_id || status?.pleroma?.quote_id || status?.quote_id || (q && typeof q === 'object' && !('state' in q) ? idOf(q) : null) || null;
   };
   return {
     async resolveAccount(uri) {
@@ -302,6 +328,7 @@ async function main(argv) {
   const remoteActor = httpsUrl(remoteActorArg, 'remote actor');
   const webId = httpsUrl(webIdArg, 'webId');
   const call = remoteHttp(httpsUrl(remoteBase, 'remote base'));
+  if (!process.env.AP_INTEROP_REMOTE_TOKEN) await passwordGrant(call);
   const remote = family === 'misskey-api' ? misskeyApi(call) : mastodonApi(call);
 
   const results = [];
@@ -426,11 +453,18 @@ async function main(argv) {
         });
         if (!needs('podAccount')) throw new Error('the server never had the Pod account');
         const seen = await until('quote', () => remote.findPost(state.podAccount, m4));
-        const post = await remote.getPost(seen.id);
+        // Approval can follow the post by a moment (the Pod asks for it once the post is out).
+        let post = await remote.getPost(seen.id);
+        if (post.quoteState && post.quoteState !== 'accepted') {
+          post = await until('quote approval', async () => {
+            const current = await remote.getPost(seen.id);
+            return current.quoteState === 'accepted' ? current : null;
+          }).catch(() => post);
+        }
+        if (post.quoteState && post.quoteState !== 'accepted') throw new Error(`the server keeps the Pod's quote as ${post.quoteState}`);
         if (post.quote !== state.serverPost) {
           throw new Error(`the quote reached the server but it doesn't show it as a quote of the server's post (quote: ${post.quote || 'none'}, state: ${post.quoteState || 'none'})`);
         }
-        if (post.quoteState && post.quoteState !== 'accepted') throw new Error(`the server keeps the quote as ${post.quoteState}`);
         return { quoteState: post.quoteState ?? 'the server keeps no approval state' };
       });
 
