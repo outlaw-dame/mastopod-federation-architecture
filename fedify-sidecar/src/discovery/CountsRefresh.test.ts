@@ -28,6 +28,18 @@ describe("the counts another server states", () => {
     expect(ap.fetch).toHaveBeenCalledTimes(3);
   });
 
+  it("are read from a collection given only by its id", async () => {
+    const ap = server({ [POST]: { id: POST, likes: { id: `${POST}/likes`, type: "Collection" } }, [`${POST}/likes`]: { totalItems: 6 } });
+    expect((await readStatedCounts(ap, POST))?.counts).toEqual({ likeCount: 6 });
+  });
+
+  it("are left out when the total makes no sense, rather than guessed", async () => {
+    for (const totalItems of [-1, 1.5, 1e20, "4"]) {
+      const ap = server({ [POST]: { id: POST, likes: { totalItems, items: ["https://m.example/a"] }, shares: `${POST}/shares` }, [`${POST}/shares`]: { totalItems } });
+      expect(await readStatedCounts(ap, POST)).toBeNull();
+    }
+  });
+
   it("are left out when there are none, or the answer is another post", async () => {
     expect(await readStatedCounts(server({ [POST]: { id: POST } }), POST)).toBeNull();
     expect(await readStatedCounts(server({ [POST]: { id: `${POST}0`, likes: { totalItems: 5 } } }), POST)).toBeNull();

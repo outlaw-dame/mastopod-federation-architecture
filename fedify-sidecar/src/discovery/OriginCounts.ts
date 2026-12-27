@@ -16,8 +16,7 @@ export interface OriginCounts { likes: OriginCount; shares: OriginCount; replies
 
 const NONE: OriginCount = { total: 0, outside: 0 };
 
-/** What a collection says it holds; null when it says nothing. */
-export function countOf(collection: Record<string, unknown>, postUri: string): OriginCount | null {
+function countOf(collection: Record<string, unknown>, postUri: string): OriginCount | null {
   const items = asArray(collection["orderedItems"] ?? collection["items"]);
   const stated = collection["totalItems"];
   if (stated === undefined && !items.length) return null;

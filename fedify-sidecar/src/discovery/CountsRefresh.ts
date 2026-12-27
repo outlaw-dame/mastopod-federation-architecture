@@ -8,9 +8,9 @@
  * replicas together, MAX_READING at once, and what doesn't fit in the queue is left for the next time it is shown.
  */
 import { createHash } from "node:crypto";
-import type { OriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
+import { type OriginEngagementCounts, readOriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
 import { type ApReader, httpsUrl, record, sameOrigin } from "./AccountConsent.js";
-import { countOf, readOriginPost } from "./OriginCounts.js";
+import { readOriginPost } from "./OriginCounts.js";
 
 export const MAX_COUNTS_ASKED = 50;
 const MAX_READING = 6;
@@ -51,15 +51,16 @@ export async function readStatedCounts(ap: ApReader, uri: string): Promise<Count
   if (!post || post["id"] !== uri) return null;
   const read = async (name: "likes" | "shares" | "replies"): Promise<number | undefined> => {
     const collection = record(post[name]);
-    if (collection) return stated(collection);
-    const url = httpsUrl(post[name]);
+    const total = stated(collection);
+    // One that comes with its first page and no total (as Mastodon's replies do) gives none at its own address either.
+    if (total !== undefined || collection?.["first"] || collection?.["items"] || collection?.["orderedItems"]) return total;
+    const url = httpsUrl(collection ? collection["id"] : post[name]);
     if (!url || !sameOrigin(url, uri)) return undefined;
     const answer = await ap.fetch({ url, bypassCache: true });
     return answer.ok ? stated(record(answer.body)) : undefined;
   };
-  // A page of a collection is not its size, so only a total counts.
-  const stated = (collection: Record<string, unknown> | null): number | undefined =>
-    collection && typeof collection["totalItems"] === "number" ? countOf(collection, uri)?.total : undefined;
+  // Only a sound total counts: the items listed may be one page of many.
+  const stated = (collection: Record<string, unknown> | null): number | undefined => readOriginEngagementCounts({ likes: collection })?.likeCount;
   const [likeCount, repostCount, replyCount] = await Promise.all([read("likes"), read("shares"), read("replies")]);
   const counts: PodCounts = {
     ...(likeCount !== undefined ? { likeCount } : {}),
