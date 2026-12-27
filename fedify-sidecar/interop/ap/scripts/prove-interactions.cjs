@@ -27,6 +27,8 @@ const { ServiceBroker } = localRequire('moleculer');
 
 const STEP_MS = Math.min(Number(process.env.AP_INTEROP_STEP_SECONDS || 90), 600) * 1000;
 const SKIP = new Set((process.env.AP_INTEROP_SKIP || '').split(',').map(s => s.trim()).filter(Boolean));
+// Friendica: a deleted post counts as gone once the Pod account's timeline there no longer lists it.
+const DELETE_SEEN_IN_ACCOUNT_LIST = process.env.AP_INTEROP_DELETE_SEEN === 'account-list';
 const FEP044F = 'https://w3id.org/fep/044f#';
 
 const marker = label => `apinterop${label}${crypto.randomBytes(6).toString('hex')}`;
@@ -194,6 +196,12 @@ function mastodonApi(call) {
       const list = ok2xx(await call('GET', `/api/v1/accounts/${accountId}/statuses?limit=40`), 'account statuses');
       const status = asArray(list).find(s => textOf(s.content).includes(text));
       return status ? { id: status.id, uri: status.uri, quote: quoteOf(status) } : null;
+    },
+    // Friendica's statuses/:id serves a deleted post until a later job removes it; its account
+    // timeline leaves deleted posts out at once. Used only where the lane asks for it.
+    async goneFromAccount(accountId, id) {
+      const list = ok2xx(await call('GET', `/api/v1/accounts/${accountId}/statuses?limit=40`), 'account statuses');
+      return !asArray(list).some(s => String(s.id) === String(id));
     },
     async getPost(id) {
       const res = await call('GET', `/api/v1/statuses/${id}`);
@@ -714,7 +722,9 @@ async function main(argv) {
       if (needs('podNote', 'podNoteRemoteId')) {
         await step('pod-delete-reaches-server', async () => {
           await pod.remove(state.podNote);
-          await until('delete', async () => (await remote.getPost(state.podNoteRemoteId)).gone === true);
+          await until('delete', async () =>
+            (await remote.getPost(state.podNoteRemoteId)).gone === true ||
+            (DELETE_SEEN_IN_ACCOUNT_LIST && state.podAccount && await remote.goneFromAccount(state.podAccount, state.podNoteRemoteId)));
         });
       }
     }

@@ -61,11 +61,12 @@ token_for() {
 }
 
 REMOTE_ACTOR="${TARGET_ACTOR_URI:?TARGET_ACTOR_URI}"
-LOGIN=""; PASSWORD=""; SIGN_IN=""; STEP_SECONDS=""
+LOGIN=""; PASSWORD=""; SIGN_IN=""; STEP_SECONDS=""; DELETE_SEEN=""
 case "${TARGET}" in
   mastodon) FAMILY=mastodon-api; BASE=https://mastodon; SKIP="" ;;
-  # Friendica sends and takes in activities from a worker queue, which took up to 75 s a step.
-  friendica) FAMILY=mastodon-api; BASE=https://friendica.test; SKIP=""; STEP_SECONDS=100 ;;
+  # Friendica sends and takes in activities from a worker queue that runs each minute (bootstrap sets it).
+  # Its API serves a deleted post until a later job removes it, so a delete is read from the account's timeline.
+  friendica) FAMILY=mastodon-api; BASE=https://friendica.test; SKIP=""; STEP_SECONDS=100; DELETE_SEEN=account-list ;;
   # GoToSocial has no password grant: the token comes through its sign-in page.
   gotosocial)
     # GoToSocial 0.21 has no quote posts: it marks its own posts author-only to quote and shows no quotes.
@@ -98,4 +99,5 @@ AP_INTEROP_REMOTE_SIGN_IN="${SIGN_IN}" \
 AP_INTEROP_STEP_SECONDS="${AP_INTEROP_STEP_SECONDS:-${STEP_SECONDS:-90}}" \
 AP_INTEROP_CA="${WORKSPACE}/fedify-sidecar/interop/ap/runtime/certs/rootCA.crt" \
 AP_INTEROP_SKIP="${SKIP}" \
+AP_INTEROP_DELETE_SEEN="${DELETE_SEEN}" \
   node "${SCRIPT_DIR}/prove-interactions.cjs" "${FAMILY}" "${BASE}" "${REMOTE_ACTOR}" "${POD_ACTOR}" "${POD_DATASET}"
