@@ -3,6 +3,7 @@ import Fastify from "fastify";
 import type { DiscoveryCache } from "./AccountConsent.js";
 import { FeedDirectory, feedCategory, feedFromView, healthOf } from "./FeedDirectory.js";
 import { FeedPosts } from "./FeedPosts.js";
+import { OwnFeeds } from "./OwnFeeds.js";
 import { feedsInBlocks, RelayFeedCounts } from "./RelayFeedCounts.js";
 import { registerDiscoveryRoutes } from "./routes.js";
 
@@ -295,5 +296,57 @@ describe("routes", () => {
   it("answers 503 only when feeds are off, and 502 when the AppView fails", async () => {
     expect((await setup({})("feeds", {})).statusCode).toBe(503);
     expect((await setup({ feeds: { search: async () => { throw new Error("HTTP 502"); } } })("search-feeds", { q: "birds" })).statusCode).toBe(502);
+  });
+});
+
+describe("feeds by accounts on our Pods", () => {
+  const sorted = () => {
+    const members = new Map<string, number>();
+    const inOrder = () => [...members].sort((a, b) => a[1] - b[1]).map(([member]) => member);
+    return {
+      zadd: async (_: string, score: number, member: string) => members.set(member, score),
+      zrem: async (_: string, member: string) => members.delete(member),
+      zrevrange: async (_: string, start: number, stop: number) => inOrder().reverse().slice(start, stop + 1),
+      zremrangebyrank: async (_: string, start: number, stop: number) => {
+        const all = inOrder();
+        for (const member of all.slice(start, stop < 0 ? Math.max(0, all.length + stop + 1) : stop + 1)) members.delete(member);
+      },
+    };
+  };
+
+  it("keeps the newest first, a few per account, and forgets a deleted one", async () => {
+    let clock = 0;
+    const own = new OwnFeeds(sorted(), () => ++clock);
+    for (let i = 0; i < 7; i++) await own.published(feedUri(`f${i}`));
+    await own.published(feedUri("other", "second"));
+    await own.published("at://nobody/app.bsky.feed.post/1");
+    await own.removed(feedUri("f6"));
+    expect(await own.list(10)).toEqual([feedUri("other", "second"), ...[5, 4, 3, 2, 1].map((i) => feedUri(`f${i}`))]);
+  });
+
+  it("are on the Feeds page without any likes, marked in every list, and a dead or refused one isn't", async () => {
+    const fresh = view("Porch Birds", { likeCount: 0, uri: feedUri("porch", "ours") }, "ours");
+    const known = view("Astronomy", {}, "ours");
+    const dead = view("Old", { likeCount: 0 }, "ours");
+    const refused = "did:web:refused.example";
+    const banned = view("Banned", { likeCount: 0, uri: `at://${refused}/app.bsky.feed.generator/banned`, creator: { did: refused, handle: "refused.example" } });
+    const others = view("Cats");
+    const directory = new FeedDirectory({
+      cache: memory() as unknown as DiscoveryCache,
+      appView: appView([known, others, fresh, dead, banned], { [dead.uri]: [entry("old", 24 * 30)] }) as never,
+      ownFeeds: { list: async () => [fresh.uri, dead.uri, banned.uri, feedUri("gone", "ours")] },
+      isOurAccount: async (who) => {
+        if (who === did("maker")) throw new Error("no answer");
+        return who === did("ours") || who === refused;
+      },
+      screen: { isDomainBlocked: async (host: string) => host === "refused.example" },
+      now: () => NOW,
+    });
+    const lists = await directory.lists(30, ["birds"]);
+    expect(lists.paper.map((feed) => feed.name).sort()).toEqual(["Astronomy", "Porch Birds"]);
+    expect(lists.popular.map((feed) => [feed.name, feed.madeWith])).toEqual(expect.arrayContaining([["Astronomy", "paper"], ["Cats", null]]));
+    expect(lists.popular.map((feed) => feed.name)).not.toContain("Porch Birds");
+    expect(lists.forTags.map((feed) => feed.name)).toEqual(["Porch Birds"]);
+    expect((await directory.info([fresh.uri]))[0]).toMatchObject({ madeWith: "paper", likes: 0 });
   });
 });

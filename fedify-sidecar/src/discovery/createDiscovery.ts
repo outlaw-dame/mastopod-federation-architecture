@@ -43,6 +43,7 @@ import { podcastSources, type PublicJson } from "./PodcastSources.js";
 import { type PopularPost, PopularPosts } from "./PopularPosts.js";
 import type { OwnLinks } from "./OwnLinks.js";
 import type { ReactedPosts } from "./ReactedPosts.js";
+import type { OwnFeeds } from "./OwnFeeds.js";
 import type { RelayFeedCounts } from "./RelayFeedCounts.js";
 import type { RelayPostCounts } from "./RelayPostCounts.js";
 import type { RelayTagCounts } from "./RelayTagCounts.js";
@@ -140,6 +141,9 @@ export function createDiscovery(options: {
   isOurs?: (actorUri: string) => boolean;
   /** The feeds people on the ATProto relays like now, for trending feeds. */
   relayFeeds?: Pick<RelayFeedCounts, "rising"> | null;
+  /** Feeds published by accounts on our Pods, and whether an account is one of those. */
+  ownFeeds?: Pick<OwnFeeds, "list"> | null;
+  isOurAccount?: (did: string) => Promise<boolean>;
   /** Reads the AppView as an account hosted here, for a feed its reader asked to be known to. */
   readAsViewer?: ViewerRead | null;
   /** Has a popular post read from its author's server and passed on to search and the app. */
@@ -220,6 +224,8 @@ export function createDiscovery(options: {
       appView,
       relayFeeds: options.relayFeeds,
       ...screen,
+      ownFeeds: options.ownFeeds,
+      isOurAccount: options.isOurAccount,
       paperServices: new Set((env["DISCOVERY_PAPER_FEED_SERVICES"] ?? "").split(",").map((did) => did.trim()).filter(Boolean)),
       logger: options.logger,
     })

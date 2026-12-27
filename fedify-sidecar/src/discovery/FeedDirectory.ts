@@ -14,13 +14,15 @@
  * Search and `info` show any feed, living or not, that isn't labelled: someone who names a feed should find it.
  *
  * The directory is the same for everyone, kept in Valkey and built again behind (KeptList). This server's moderation
- * applies each time it is read. `protocol` and `madeWith` leave room for feeds this architecture serves and for
+ * applies each time it is read. A feed by an account on our own Pods is a Paper feed, whichever app or server makes it;
+ * those have a list of their own, new ones included, which no list by likes would show. `protocol` and `madeWith` leave room for feeds this architecture serves and for
  * ActivityPub ones, once there is a standard for them.
  */
 import { asArray, DID_PATTERN, httpsUrl, plainText, record, type AppViewGet, type DiscoveryCache } from "./AccountConsent.js";
 import { screenRefuses, type ProfileScreen } from "./AccountProfiles.js";
 import { CATEGORIES, categoryOf, type Category } from "./Categories.js";
 import { KeptList } from "./KeptList.js";
+import type { OwnFeeds } from "./OwnFeeds.js";
 import { FEED_URI, type RelayFeedCounts } from "./RelayFeedCounts.js";
 
 export const MAX_FEEDS = 30;
@@ -31,6 +33,9 @@ export const MAX_FEED_PEOPLE = 1000;
 
 const FRESH_MS = 6 * 60 * 60 * 1000;
 const KEEP_SECONDS = 7 * 24 * 60 * 60;
+/** A new feed of ours is there within minutes. */
+const OWN_FRESH_MS = 5 * 60 * 1000;
+const CHECKED_OWN = 100;
 /** Trending changes faster than the directory. */
 const TRENDING_FRESH_MS = 30 * 60 * 1000;
 const TRENDING_KEEP_SECONDS = 24 * 60 * 60;
@@ -92,7 +97,7 @@ const TOPIC_WORDS: Record<Category, string[]> = {
 export interface Feed {
   uri: string;
   protocol: "at" | "ap";
-  /** "paper": served by this architecture (DISCOVERY_PAPER_FEED_SERVICES). */
+  /** "paper": by an account on our Pods, or served by this architecture (DISCOVERY_PAPER_FEED_SERVICES). */
   madeWith: "paper" | null;
   name: string;
   description: string | null;
@@ -201,6 +206,7 @@ const shown = <T extends { uri: string }>(feeds: T[], limit: number): T[] => {
 export class FeedDirectory {
   private readonly directory: KeptList<Feed[]>;
   private readonly rising: KeptList<Feed[]>;
+  private readonly own: KeptList<Feed[]>;
 
   constructor(private readonly deps: {
     cache: DiscoveryCache;
@@ -209,6 +215,10 @@ export class FeedDirectory {
     screen?: ProfileScreen;
     /** DIDs of services that serve feeds made with this architecture. */
     paperServices?: ReadonlySet<string>;
+    /** Feeds published by accounts on our Pods. */
+    ownFeeds?: Pick<OwnFeeds, "list"> | null;
+    /** Whether an account is on our Pods. */
+    isOurAccount?: (did: string) => Promise<boolean>;
     waitMs?: number;
     now?: () => number;
     logger?: { warn(message: string, meta?: Record<string, unknown>): void };
@@ -222,30 +232,37 @@ export class FeedDirectory {
       ...shared, key: "discovery:feeds-rising:v1", freshMs: TRENDING_FRESH_MS, keepSeconds: TRENDING_KEEP_SECONDS,
       build: () => this.buildRising(), keepPart: () => true,
     });
+    this.own = new KeptList({
+      ...shared, key: "discovery:feeds-own:v1", freshMs: OWN_FRESH_MS, keepSeconds: TRENDING_KEEP_SECONDS,
+      build: () => this.buildOwn(),
+    });
   }
 
   /** Builds what isn't there yet, so the first reader finds it. */
   async warm(): Promise<void> {
-    await Promise.all([this.directory.get(), this.rising.get()]).catch((error) => this.warn("first build", error));
+    await Promise.all([this.directory.get(), this.rising.get(), this.own.get()]).catch((error) => this.warn("first build", error));
   }
 
   /** Everything the Feeds page offers. `tags` and `people` pick the lists for one reader. */
   async lists(limit: number, tags: readonly string[] = [], people: readonly string[] = []): Promise<FeedLists> {
-    const [all, trending] = await Promise.all([
+    const [all, trending, own] = await Promise.all([
       this.soon("directory", this.directory.get()),
       this.soon("trending", this.rising.get()),
+      this.soon("own", this.own.get()),
     ]);
     const refused = new Set<string>();
-    await Promise.all([...new Set([...all, ...trending].map((feed) => feed.creator.did))].map(async (did) => {
+    await Promise.all([...new Set([...all, ...trending, ...own].map((feed) => feed.creator.did))].map(async (did) => {
       if (await screenRefuses(this.deps.screen, did, this.deps.logger)) refused.add(did);
     }));
     const today = new Map(trending.map((feed) => [feed.uri, feed.likesToday]));
     const allowed = (feeds: Feed[]) => feeds.filter((feed) => !refused.has(feed.creator.did));
-    const listed = allowed(all).map((feed) => ({ ...feed, likesToday: today.get(feed.uri) ?? null }));
+    const withToday = (feeds: Feed[]) => feeds.map((feed) => ({ ...feed, likesToday: today.get(feed.uri) ?? null }));
+    const listed = withToday(allowed(all));
     const rising = allowed(trending);
+    const ours = withToday(allowed(own));
     const makers = new Set(people);
     const wanted = new Set(tags.flatMap((tag) => wordsOf(tag)));
-    const named = [...listed, ...rising];
+    const named = [...listed, ...rising, ...ours];
     return {
       popular: shown(listed, limit),
       trending: shown(rising, limit),
@@ -310,7 +327,7 @@ export class FeedDirectory {
       // Shown without it.
     }
     const refused = await Promise.all(feeds.map((feed) => screenRefuses(this.deps.screen, feed.creator.did, this.deps.logger)));
-    return feeds.filter((_, index) => !refused[index]).map((feed) => {
+    return (await this.marked(feeds.filter((_, index) => !refused[index]))).map((feed) => {
       const listed = kept.get(feed.uri);
       return listed ? { ...feed, personal: listed.personal, lastPostAt: listed.lastPostAt } : feed;
     });
@@ -358,7 +375,7 @@ export class FeedDirectory {
       ...byLikes(surf).slice(0, CHECKED_SURF),
     ], Infinity);
     if (!candidates.length) throw new Error("no feeds were found");
-    return { value: byLikes(await this.living(candidates)), complete: listed && failed <= FAILED_ASKS_FINE };
+    return { value: await this.marked(byLikes(await this.living(candidates))), complete: listed && failed <= FAILED_ASKS_FINE };
   }
 
   private async buildRising(): Promise<{ value: Feed[]; complete: boolean }> {
@@ -368,7 +385,24 @@ export class FeedDirectory {
     const pages = [rising.slice(0, MAX_FEED_INFO), rising.slice(MAX_FEED_INFO)].filter((page) => page.length);
     const feeds = new Map((await Promise.all(pages.map((page) => this.describe(page.map(({ uri }) => uri))))).flat().map((feed) => [feed.uri, feed]));
     const ordered = rising.flatMap(({ uri }) => feeds.get(uri) ?? []);
-    return { value: (await this.living(ordered)).map((feed) => ({ ...feed, likesToday: people.get(feed.uri) ?? null })), complete: true };
+    return { value: (await this.marked(await this.living(ordered))).map((feed) => ({ ...feed, likesToday: people.get(feed.uri) ?? null })), complete: true };
+  }
+
+  /** Feeds by accounts here, the newest first. They need no likes, only posts, like any other feed that is listed. */
+  private async buildOwn(): Promise<{ value: Feed[]; complete: boolean }> {
+    const uris = (await this.deps.ownFeeds?.list(CHECKED_OWN)) ?? [];
+    const pages = [uris.slice(0, MAX_FEED_INFO), uris.slice(MAX_FEED_INFO)].filter((page) => page.length);
+    const feeds = new Map((await Promise.all(pages.map((page) => this.describe(page)))).flat().map((feed) => [feed.uri, feed]));
+    return { value: await this.marked(await this.living(uris.flatMap((uri) => feeds.get(uri) ?? []))), complete: true };
+  }
+
+  /** Marks the feeds whose maker has their account on our Pods. */
+  private async marked(feeds: Feed[]): Promise<Feed[]> {
+    const { isOurAccount } = this.deps;
+    if (!isOurAccount) return feeds;
+    const makers = [...new Set(feeds.map((feed) => feed.creator.did))];
+    const ours = new Set((await inTurn(makers, async (did) => (await isOurAccount(did).catch(() => false)) ? did : null)).filter((did) => did !== null));
+    return feeds.map((feed) => ours.has(feed.creator.did) ? { ...feed, madeWith: "paper" as const } : feed);
   }
 
   /** The feeds with a new post, and those that need to know who reads, in the order given. */

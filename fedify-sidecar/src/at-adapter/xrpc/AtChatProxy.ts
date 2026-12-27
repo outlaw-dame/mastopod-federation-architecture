@@ -24,9 +24,15 @@
  * as a PDS does for the Bluesky app: createAppViewProxy. The account's private
  * app.bsky state (preferences, mutes, bookmarks) keeps its own routes here and
  * never goes out.
+ *
+ * One app.bsky method goes to a feed's own server instead: sendInteractions ("show less like this"), which apps
+ * address to the feed's DID with the service id bsky_fg. Anyone may run a feed, so any DID is taken there, and that
+ * server is reached only at a public address.
  */
 
 import { ScopePermissions } from '@atproto/oauth-scopes';
+import { fetch as undiciFetch } from 'undici';
+import { publicDispatcher } from '../../utils/safeHttp.js';
 import type { AtSessionContext } from '../auth/AtSessionTypes.js';
 
 export const DEFAULT_CHAT_SERVICE_DID = 'did:web:api.bsky.chat';
@@ -97,6 +103,8 @@ export interface AtChatProxyOptions {
   /** Service DIDs calls may go to. Default: the kind's default service. */
   serviceDids?: readonly string[];
   fetchImpl?: typeof fetch;
+  /** Reaches a feed's own server. Default: public addresses only. */
+  feedFetchImpl?: typeof fetch;
   timeoutMs?: number;
   /** Largest response passed back (bytes). Default 4 MiB. */
   maxResponseBytes?: number;
@@ -110,6 +118,12 @@ const GET_FEED = 'app.bsky.feed.getFeed';
 const GET_FEED_SKELETON = 'app.bsky.feed.getFeedSkeleton';
 const FEED_SERVICE_DID_RE = /^(did:web:[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?|did:plc:[a-z2-7]{24})$/;
 const MAX_FEED_SERVICES = 5000;
+const SEND_INTERACTIONS = 'app.bsky.feed.sendInteractions';
+const FEED_SERVICE_ID = 'bsky_fg';
+
+/** For servers anyone may name: only public addresses, checked when the socket connects. */
+const publicFetch = ((url: string, init: object) =>
+  undiciFetch(url, { ...init, dispatcher: publicDispatcher() } as never)) as unknown as typeof fetch;
 
 export interface AtChatProxyRequest {
   method: 'GET' | 'POST';
@@ -254,6 +268,7 @@ export class AtChatProxy {
   private readonly kind: AtServiceProxyKind;
   private readonly serviceDids: ReadonlySet<string>;
   private readonly fetchImpl: typeof fetch;
+  private readonly feedFetchImpl: typeof fetch;
   private readonly timeoutMs: number;
   private readonly maxResponseBytes: number;
   private readonly endpointTtlMs: number;
@@ -267,6 +282,7 @@ export class AtChatProxy {
     this.kind = opts.kind ?? CHAT_PROXY_KIND;
     this.serviceDids = new Set(opts.serviceDids?.length ? opts.serviceDids : [this.kind.defaultServiceDid]);
     this.fetchImpl = opts.fetchImpl ?? fetch;
+    this.feedFetchImpl = opts.feedFetchImpl ?? publicFetch;
     this.timeoutMs = opts.timeoutMs ?? 10_000;
     this.maxResponseBytes = opts.maxResponseBytes ?? 4 * 1024 * 1024;
     this.endpointTtlMs = opts.endpointTtlMs ?? 60 * 60 * 1000;
@@ -286,11 +302,18 @@ export class AtChatProxy {
     if (!kind.mayUse(req.session, { lxm: req.nsid, aud: `${target.did}#${target.serviceId}` })) {
       return xrpcError(403, 'InvalidToken', kind.refusal);
     }
-    if (!this.serviceDids.has(target.did)) {
+    const toFeed =
+      kind === APPVIEW_PROXY_KIND &&
+      req.method === 'POST' &&
+      req.nsid === SEND_INTERACTIONS &&
+      target.serviceId === FEED_SERVICE_ID &&
+      FEED_SERVICE_DID_RE.test(target.did);
+    if (!toFeed && !this.serviceDids.has(target.did)) {
       return xrpcError(400, 'InvalidRequest', `This server passes these calls only to its allowed ${kind.label}`);
     }
 
-    const origin = await this.resolveEndpoint(target.did, target.serviceId);
+    const send = toFeed ? this.feedFetchImpl : this.fetchImpl;
+    const origin = await this.resolveEndpoint(target.did, target.serviceId, send);
     if (!origin) return xrpcError(502, 'UpstreamFailure', `Could not resolve the ${kind.label}`);
 
     const account = { canonicalAccountId: req.session.canonicalAccountId, did: req.session.did };
@@ -320,7 +343,7 @@ export class AtChatProxy {
     const url = `${origin}/xrpc/${req.nsid}${req.rawQuery ? `?${req.rawQuery}` : ''}`;
     let res: Response;
     try {
-      res = await this.fetchImpl(url, {
+      res = await send(url, {
         method: req.method,
         headers,
         body,
@@ -367,24 +390,28 @@ export class AtChatProxy {
     }
   }
 
-  private async resolveEndpoint(did: string, serviceId: string): Promise<string | null> {
+  private async resolveEndpoint(did: string, serviceId: string, send: typeof fetch): Promise<string | null> {
     const key = `${did}#${serviceId}`;
     const cached = this.endpoints.get(key);
     if (cached && cached.expiresAt > this.now()) return cached.origin;
     const inflight = this.pending.get(key);
     if (inflight) return inflight;
-    const lookup = this.fetchDidWebEndpoint(did, serviceId).finally(() => this.pending.delete(key));
+    const lookup = this.fetchEndpoint(did, serviceId, send).finally(() => this.pending.delete(key));
     this.pending.set(key, lookup);
     const origin = await lookup;
-    if (origin) this.endpoints.set(key, { origin, expiresAt: this.now() + this.endpointTtlMs });
+    if (origin) {
+      if (this.endpoints.size >= MAX_FEED_SERVICES) this.endpoints.delete(this.endpoints.keys().next().value!);
+      this.endpoints.set(key, { origin, expiresAt: this.now() + this.endpointTtlMs });
+    }
     return origin;
   }
 
-  private async fetchDidWebEndpoint(did: string, serviceId: string): Promise<string | null> {
-    const match = DID_WEB_RE.exec(did);
-    if (!match) return null; // only did:web services are resolved here
+  private async fetchEndpoint(did: string, serviceId: string, send: typeof fetch): Promise<string | null> {
+    const host = DID_WEB_RE.exec(did)?.[1];
+    // did:plc only for a feed's server; the allowed services are all did:web.
+    if (!host && serviceId !== FEED_SERVICE_ID) return null;
     try {
-      const res = await this.fetchImpl(`https://${match[1]}/.well-known/did.json`, {
+      const res = await send(host ? `https://${host}/.well-known/did.json` : `https://plc.directory/${did}`, {
         headers: { accept: 'application/json' },
         redirect: 'manual',
         signal: AbortSignal.timeout(this.timeoutMs),
