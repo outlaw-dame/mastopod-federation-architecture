@@ -106,6 +106,86 @@ describe("native AT article teaser companion worker", () => {
     );
   });
 
+  it("keeps the stored teaser key when an article create is delivered again", async () => {
+    const aliasStore = new InMemoryAtAliasStore();
+    const stamp = "2026-04-03T17:00:00.000Z";
+    await aliasStore.put({
+      canonicalRefId: "local-article-1",
+      canonicalType: "article",
+      did: "did:plc:alice",
+      collection: "site.standard.document",
+      rkey: "3karticlelocal",
+      atUri: "at://did:plc:alice/site.standard.document/3karticlelocal",
+      canonicalUrl: "https://example.com/articles/local",
+      createdAt: stamp,
+      updatedAt: stamp,
+    });
+    // A teaser key from before teasers got TIDs.
+    await aliasStore.put({
+      canonicalRefId: "local-article-1::teaser",
+      canonicalType: "post",
+      did: "did:plc:alice",
+      collection: "app.bsky.feed.post",
+      rkey: "66e4798b51035",
+      atUri: "at://did:plc:alice/app.bsky.feed.post/66e4798b51035",
+      canonicalUrl: "https://bsky.app/profile/did:plc:alice/post/66e4798b51035",
+      createdAt: stamp,
+      updatedAt: stamp,
+    });
+    const repoWriter = recordingRepoWriter();
+    const worker = new DefaultAtProjectionWorker(
+      new DefaultAtProjectionPolicy(),
+      {
+        getByCanonicalAccountId: vi.fn().mockResolvedValue({
+          canonicalAccountId: "acct:alice",
+          atprotoDid: "did:plc:alice",
+          atprotoHandle: "alice.example.com",
+          status: "active",
+        }),
+      } as any,
+      repoWriter as any,
+      {} as any,
+      {} as any,
+      { serialize: vi.fn().mockResolvedValue({ $type: "site.standard.document", title: "Local article" }) } as any,
+      { postRkey: vi.fn().mockReturnValue("3knewarticlekey"), profileRkey: vi.fn() } as any,
+      aliasStore,
+      { publish: vi.fn().mockResolvedValue(undefined) } as any,
+      {
+        mediaResolver: {} as any,
+        facetBuilder: {} as any,
+        embedBuilder: { build: vi.fn().mockResolvedValue(undefined) } as any,
+        recordRefResolver: {} as any,
+        subjectResolver: {} as any,
+        targetAliasResolver: {} as any,
+        followSerializer: {} as any,
+        likeSerializer: {} as any,
+        repostSerializer: {} as any,
+      });
+
+    await worker.onPostCreated({
+      canonicalPost: {
+        id: "local-article-1",
+        authorId: "acct:alice",
+        kind: "article",
+        title: "Local article",
+        summaryPlaintext: "Native article summary",
+        bodyPlaintext: "Native article body",
+        canonicalUrl: "https://example.com/articles/local",
+        visibility: "public",
+        publishedAt: stamp,
+      },
+      author: { id: "acct:alice" } as any,
+      generateTeaserCompanion: true,
+      emittedAt: stamp,
+    });
+
+    const ops = repoWriter.commit.mock.calls.flatMap((call: any[]) => call[0]);
+    expect(ops.find((op: any) => op.canonicalRefId === "local-article-1::teaser")?.rkey).toBe("66e4798b51035");
+    await expect(aliasStore.getByCanonicalRefId("local-article-1::teaser")).resolves.toEqual(
+      expect.objectContaining({ rkey: "66e4798b51035" }),
+    );
+  });
+
   it("updates and deletes the local teaser companion alongside the article record", async () => {
     const aliasStore = new InMemoryAtAliasStore();
     await aliasStore.put({
