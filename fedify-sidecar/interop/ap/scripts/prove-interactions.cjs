@@ -117,13 +117,18 @@ async function signInGrant(call) {
   if (signIn.status >= 400) throw new Error(`sign-in: HTTP ${signIn.status}`);
   keep(await call('GET', authorize, undefined, { accept: 'text/html', cookie: cookie(), noAuth: true }));
   const approved = keep(await call('POST', '/oauth/authorize', {}, { form: true, accept: 'text/html', cookie: cookie(), noAuth: true }));
+  // The code is in the address the approval redirects to (/oauth/oob?code=...), and shown on that page.
+  let code = null;
   let page = approved;
-  for (let hops = 0; hops < 3 && page.status >= 300 && page.status < 400 && page.headers?.location; hops += 1) {
-    const next = new URL(page.headers.location, 'https://remote.invalid');
+  for (let hops = 0; hops < 4 && !code; hops += 1) {
+    const location = page.headers?.location;
+    if (location) code = new URL(location, 'https://remote.invalid').searchParams.get('code');
+    if (code || !(page.status >= 300 && page.status < 400 && location)) break;
+    const next = new URL(location, 'https://remote.invalid');
     page = keep(await call('GET', `${next.pathname}${next.search}`, undefined, { accept: 'text/html', cookie: cookie(), noAuth: true }));
   }
-  const code = (page.body || '').match(/<code>([^<]+)<\/code>/)?.[1] || new URL(page.headers?.location || 'https://x.invalid', 'https://x.invalid').searchParams.get('code');
-  if (!code) throw new Error(`the authorize page gave no code (HTTP ${page.status})`);
+  if (!code) code = (page.body || '').match(/<code[^>]*>\s*([A-Za-z0-9_-]{16,})\s*<\/code>/)?.[1] || null;
+  if (!code) throw new Error(`the authorize page gave no code (HTTP ${approved.status}, then ${page.status})`);
   const grant = ok2xx(
     await call('POST', '/oauth/token', { grant_type: 'authorization_code', code: code.trim(), client_id: app.client_id, client_secret: app.client_secret, redirect_uri: redirect }, { noAuth: true }),
     'code grant'
