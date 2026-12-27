@@ -11,30 +11,36 @@ const HOUR = 3_600_000;
 function fakeRedis() {
   const hashes = new Map<string, Map<string, string>>();
   const strings = new Map<string, string>();
-  const state = { failing: "" };
+  const state = { daysFail: false };
   const hash = (key: string) => hashes.get(key) ?? hashes.set(key, new Map()).get(key)!;
   const client = {
     get: async (key: string) => strings.get(key) ?? null,
     hmget: async (key: string, ...fields: string[]) => fields.map((field) => hashes.get(key)?.get(field) ?? null),
+    // The one script: a day's total from its hours.
+    async eval(_script: string, count: number, ...args: (string | number)[]) {
+      if (state.daysFail) throw new Error("Connection is closed.");
+      const [day, ...hours] = args.slice(0, count) as [string, ...string[]];
+      const sum = (keys: string[], field: string) =>
+        keys.reduce((total, key) => total + Number(hashes.get(key)?.get(field) ?? 0), 0);
+      const both = (keys: string[]) => sum(keys, "sent") + sum(keys, "received");
+      if (both(hours) < both([day])) return 0;
+      for (const field of ["sent", "received"]) hash(day).set(field, String(sum(hours, field)));
+      return 1;
+    },
     multi() {
-      const steps: [string, () => void][] = [];
+      const steps: (() => void)[] = [];
       const multi = {
         hincrby(key: string, field: string, by: number) {
-          steps.push([key, () => hash(key).set(field, String(Number(hash(key).get(field) ?? 0) + by))]);
-          return multi;
-        },
-        hset(key: string, ...pairs: string[]) {
-          steps.push([key, () => pairs.forEach((value, i) => i % 2 && hash(key).set(pairs[i - 1]!, value))]);
+          steps.push(() => hash(key).set(field, String(Number(hash(key).get(field) ?? 0) + by)));
           return multi;
         },
         set(key: string, value: string) {
-          steps.push([key, () => strings.has(key) || strings.set(key, value)]);
+          steps.push(() => strings.has(key) || strings.set(key, value));
           return multi;
         },
         expire: () => multi,
         async exec() {
-          if (state.failing && steps.some(([key]) => key.includes(state.failing))) throw new Error("Connection is closed.");
-          steps.forEach(([, run]) => run());
+          steps.forEach((run) => run());
         },
       };
       return multi;
@@ -152,11 +158,11 @@ describe("FederationTrafficMeter", () => {
     const total = await today();
     expect(total).toBe((await read()).received);
     now = NOW + HOUR;
-    redis.state.failing = ":day:";
+    redis.state.daysFail = true;
     await get("other.example");
     await meter.flush();
     expect(await today()).toBe(total);
-    redis.state.failing = "";
+    redis.state.daysFail = false;
     await meter.flush();
     const grown = await today();
     expect(grown).toBeGreaterThan(total + 20_000);
