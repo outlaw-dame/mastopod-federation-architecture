@@ -106,7 +106,7 @@ export interface Feed {
   /** The host that runs it. */
   service: string | null;
   likes: number;
-  /** Different people who liked it in the last day, across the relays; null when not counted. */
+  /** Different people who liked it (across the relays) or followed it (on our Pods) in the last day; null when not counted. */
   likesToday: number | null;
   category: Category | null;
   video: boolean;
