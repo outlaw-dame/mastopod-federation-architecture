@@ -34,6 +34,10 @@ const FEP1311_ATTACHMENT_CONTEXT = {
   // A video to show like a GIF (autoplay, muted, looping). Mastodon ignores it
   // and shows any silent video as "gifv"; our own apps and the Bluesky side read it.
   presentation: "http://activitypods.org/ns/core#presentation",
+  // Captions, spelled as PeerTube does.
+  subtitleLanguage: "http://schema.org/subtitleLanguage",
+  identifier: "http://schema.org/identifier",
+  automaticallyGenerated: "https://joinpeertube.org/ns#automaticallyGenerated",
 };
 
 /**
