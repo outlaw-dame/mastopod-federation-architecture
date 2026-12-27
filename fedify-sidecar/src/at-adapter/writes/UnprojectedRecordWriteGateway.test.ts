@@ -2,7 +2,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { HttpPodRepoClient } from "../repo/PodRepoClient.js";
 import { parsePodRepoShardMap } from "../repo/PodRepoShardMap.js";
 import { FakePodRepoShard } from "../repo/tests/fakePodRepoShard.js";
-import { UnprojectedRecordWriteGateway } from "./UnprojectedRecordWriteGateway.js";
+import {
+  UnprojectedRecordWriteGateway,
+  isValidCollection,
+} from "./UnprojectedRecordWriteGateway.js";
 
 const TOKEN = "unprojected-test-token";
 const DID = "did:plc:unprojectedaaaaaaaaaaaaa";
@@ -266,6 +269,14 @@ describe("UnprojectedRecordWriteGateway", () => {
       ),
     ).rejects.toMatchObject({ status: 403 });
     expect(shard.recordCount(DID)).toBe(0);
+  });
+
+  it("takes the NSIDs the spec allows, as the read and delete routes do", () => {
+    expect(isValidCollection("com.123notes.entry")).toBe(true);
+    expect(isValidCollection("com.germnetwork.declaration")).toBe(true);
+    expect(isValidCollection("1com.example.thing")).toBe(false);
+    expect(isValidCollection("com.example")).toBe(false);
+    expect(isValidCollection("not a nsid")).toBe(false);
   });
 
   it("refuses a malformed collection, and a check against a lexicon it does not have", async () => {
