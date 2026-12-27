@@ -264,7 +264,7 @@ describe('internal blob API', () => {
     execFileSync('ffmpeg', ['-y', '-v', 'error', '-display_rotation', '90', '-i', path.join(dir, 'flat.mp4'), '-c', 'copy', clip]);
     const gif = path.join(dir, 'loop.gif');
     execFileSync('ffmpeg', ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=120x80:rate=5:duration=1', gif]);
-    const files: Record<string, Buffer> = { '/photo': await photo(300, 200, { gps: true }), '/clip': await readFile(clip), '/gif': await readFile(gif), '/page': Buffer.from('<html></html>') };
+    const files: Record<string, Buffer> = { '/photo': await photo(240, 160, { gps: true }), '/clip': await readFile(clip), '/gif': await readFile(gif), '/page': Buffer.from('<html></html>') };
     const pod = createServer((req, res) => {
       let body = '';
       req.on('data', (chunk) => { body += chunk; });
@@ -284,7 +284,7 @@ describe('internal blob API', () => {
     const prepared = async (name: string) => (await prepare(`https://pod.example${name}`)).json() as Promise<Record<string, unknown>>;
     try {
       const picture = await prepared('/photo');
-      assert.deepEqual([picture.mimeType, picture.width, picture.height, picture.presentation], ['image/webp', 300, 200, undefined]);
+      assert.deepEqual([picture.mimeType, picture.width, picture.height, picture.presentation], ['image/webp', 240, 160, undefined]);
       // A post that never goes out leaves nothing public behind.
       const objects = path.join(tmpDir, 'objects', 'objects');
       assert.deepEqual([picture.temporary, picture.url], [true, undefined]);
