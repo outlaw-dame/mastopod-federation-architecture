@@ -160,6 +160,26 @@ describe.skipIf(!url)("links shared here, with Valkey", () => {
     now += 30 * 3_600_000;
     expect(await links.top(10)).toEqual([]);
   });
+
+  it("follow a post that is edited or deleted", async () => {
+    const links = new OwnLinks(redis as any, { now: () => NOW });
+    const [ana, other] = ["https://pod.example/ana", "https://news.example/other"];
+    const say = (type: string, n: number, pages: string[], more: object = {}) => links.observe({
+      type, object: { id: `${ana}/data/${n}`, type: "Note", to: [PUBLIC], content: pages.map((page) => `<a href="${page}">x</a>`).join(), ...more },
+    }, ana);
+    const listed = async (page: string) => (await links.posts(page, 10)).map(({ uri }) => Number(uri.split("/").at(-1))).sort();
+    await say("Create", 1, [PAGE]);
+    await say("Create", 2, [PAGE]);
+    await say("Create", 3, [PAGE]);
+    await say("Update", 1, [other]);
+    expect([await listed(PAGE), await listed(other)]).toEqual([[2, 3], [1]]);
+    // No longer public; deleted, by someone else and by its author.
+    await say("Update", 2, [PAGE], { to: [`${ana}/followers`] });
+    await links.observe({ type: "Delete", object: `${ana}/data/3` }, "https://pod.example/bo");
+    expect(await listed(PAGE)).toEqual([3]);
+    await links.observe({ type: "Delete", object: `${ana}/data/3` }, ana);
+    expect(await listed(PAGE)).toEqual([]);
+  });
 });
 
 describe("our people in the lists", () => {

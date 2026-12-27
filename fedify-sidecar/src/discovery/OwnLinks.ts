@@ -6,6 +6,7 @@
  * people shared a page in the last day (HyperLogLogs: numbers only), and the addresses of the newest posts with it.
  * Whether an author wants to be found is checked when a post is shown, as for every other.
  */
+import { createHash } from "node:crypto";
 import { asArray, httpsUrl, record } from "./AccountConsent.js";
 import { pageKey } from "./LinkPosts.js";
 import type { PeopleCountsRedis } from "./PeopleCounts.js";
@@ -21,6 +22,10 @@ const MAX_LINKS_PER_POST = 4;
 const PUBLIC = new Set(["https://www.w3.org/ns/activitystreams#Public", "as:Public", "Public"]);
 
 export interface OwnLinksRedis extends PeopleCountsRedis {
+  get(key: string): Promise<string | null>;
+  set(key: string, value: string, ex: "EX", seconds: number): Promise<unknown>;
+  del(key: string): Promise<unknown>;
+  zrem(key: string, member: string): Promise<unknown>;
   zremrangebyrank(key: string, start: number, stop: number): Promise<unknown>;
 }
 
@@ -46,40 +51,54 @@ export function pagesInHtml(html: string): string[] {
   return [...found];
 }
 
+/** The pages a post counts for. An unlisted post, or one behind a warning, is not for lists. */
+function pagesOf(post: Record<string, unknown>): string[] {
+  if (!asArray(post["to"]).some((to) => PUBLIC.has(String(to))) || post["sensitive"] === true || post["summary"]) return [];
+  return pagesInHtml(typeof post["content"] === "string" ? post["content"] : "");
+}
+
 export class OwnLinks {
   constructor(private readonly redis: OwnLinksRedis, private readonly options: {
     now?: () => number;
     logger?: { warn(message: string, meta?: Record<string, unknown>): void };
   } = {}) {}
 
-  /** Counts the pages a new public post of ours links to. Never throws, and nothing need wait for it. */
+  /** Counts the pages a new or edited public post of ours links to, and forgets the post for those it no longer does. Never throws, and nothing need wait for it. */
   async observe(raw: unknown, author: string): Promise<void> {
     try {
       const activity = record(raw);
-      const post = record(activity?.["object"]);
-      const uri = httpsUrl(post?.["id"]);
+      const type = String(asArray(activity?.["type"])[0]);
+      if (!["Create", "Update", "Delete"].includes(type)) return;
+      const object = asArray(activity!["object"])[0];
+      const post = record(object);
+      const uri = httpsUrl(typeof object === "string" ? object : post?.["id"]);
       // A Pod's posts are under its owner's address: nobody can count or list another's.
-      if (asArray(activity?.["type"])[0] !== "Create" || !post || !uri?.startsWith(`${author}/`)) return;
-      // An unlisted post, or one behind a warning, is not for lists.
-      if (!asArray(post["to"]).some((to) => PUBLIC.has(String(to))) || post["sensitive"] === true || post["summary"]) return;
-      const content = typeof post["content"] === "string" ? post["content"] : "";
-      await Promise.all(pagesInHtml(content).map(async (page) => {
-        // Few people post here compared with a whole network, so each is written at once.
-        const [people, pages, posts] = [this.peopleKey(this.window(), page), this.pagesKey(this.window()), this.postsKey(page)];
-        await this.redis.pfadd(people, author);
-        await this.redis.zadd(pages, await this.redis.pfcount(people), page);
-        await this.redis.zadd(posts, this.now(), JSON.stringify([uri, author]));
-        await Promise.all([
-          this.redis.expire(people, TTL_SECONDS),
-          this.redis.expire(pages, TTL_SECONDS),
-          this.redis.expire(posts, POSTS_SECONDS),
-          this.redis.zremrangebyrank(pages, 0, -MAX_PAGES - 1),
-          this.redis.zremrangebyrank(posts, 0, -POSTS_PER_PAGE - 1),
-        ]);
-      }));
+      if (!uri?.startsWith(`${author}/`) || (type !== "Delete" && !post)) return;
+      const now = type === "Delete" ? [] : pagesOf(post!);
+      const before = type === "Create" ? [] : JSON.parse((await this.redis.get(this.pagesOfPostKey(uri))) ?? "[]") as string[];
+      const entry = JSON.stringify([uri, author]);
+      await Promise.all(before.filter((page) => !now.includes(page)).map((page) => this.redis.zrem(this.postsKey(page), entry)));
+      if (now.length) await this.redis.set(this.pagesOfPostKey(uri), JSON.stringify(now), "EX", POSTS_SECONDS);
+      else if (before.length) await this.redis.del(this.pagesOfPostKey(uri));
+      await Promise.all(now.filter((page) => !before.includes(page)).map((page) => this.add(page, entry, author)));
     } catch (error) {
       this.options.logger?.warn("own links: write failed", { error: error instanceof Error ? error.message : String(error) });
     }
+  }
+
+  /** Few people post here compared with a whole network, so each share is written at once. */
+  private async add(page: string, entry: string, author: string): Promise<void> {
+    const [people, pages, posts] = [this.peopleKey(this.window(), page), this.pagesKey(this.window()), this.postsKey(page)];
+    await this.redis.pfadd(people, author);
+    await this.redis.zadd(pages, await this.redis.pfcount(people), page);
+    await this.redis.zadd(posts, this.now(), entry);
+    await Promise.all([
+      this.redis.expire(people, TTL_SECONDS),
+      this.redis.expire(pages, TTL_SECONDS),
+      this.redis.expire(posts, POSTS_SECONDS),
+      this.redis.zremrangebyrank(pages, 0, -MAX_PAGES - 1),
+      this.redis.zremrangebyrank(posts, 0, -POSTS_PER_PAGE - 1),
+    ]);
   }
 
   /** How many people here shared each page in the last day. */
@@ -116,6 +135,10 @@ export class OwnLinks {
 
   private pagesKey(window: number): string {
     return `discovery:own-links:v1:${window}`;
+  }
+
+  private pagesOfPostKey(uri: string): string {
+    return `discovery:own-link-pages:v1:${createHash("sha256").update(uri).digest("base64url")}`;
   }
 
   private postsKey(page: string): string {
