@@ -1,0 +1,17 @@
+name: Embed trial
+on:
+  push:
+    branches: [claude/embed-trial]
+permissions:
+  contents: read
+jobs:
+  trial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm init -y >/dev/null && npm i playwright@1 && node run.cjs
+        working-directory: embed-trial
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: shots, path: embed-trial/shots, retention-days: 5 }
