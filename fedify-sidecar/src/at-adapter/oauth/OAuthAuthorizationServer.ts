@@ -43,6 +43,27 @@ export interface OAuthAuthorizationServerDeps {
   authCodeTtlSec?: number;
 }
 
+/**
+ * The scopes a client may request are the ones its metadata document declares
+ * (ATProto OAuth client metadata `scope`; the Pod's own PAR service applies the
+ * same rule). A request for any scope the client did not register is refused,
+ * so an app can never be granted more than it published for users to see.
+ * Values are compared as exact, space-separated tokens.
+ */
+export function assertScopeRegistered(requested: string, registered: string | undefined): void {
+  const registeredScopes = new Set((registered ?? '').split(/\s+/g).filter(Boolean));
+  if (!registeredScopes.has('atproto')) {
+    throw new OAuthError('invalid_client', 400, 'client metadata scope must include atproto');
+  }
+  const unregistered = requested
+    .split(/\s+/g)
+    .filter(Boolean)
+    .filter((item) => !registeredScopes.has(item));
+  if (unregistered.length > 0) {
+    throw new OAuthError('invalid_scope', 400, 'requested scope is not registered in the client metadata');
+  }
+}
+
 export class OAuthAuthorizationServer implements OAuthAuthorizationServerContract {
   private readonly accessTokenTtlSec: number;
   private readonly refreshTokenTtlSec: number;
@@ -101,6 +122,7 @@ export class OAuthAuthorizationServer implements OAuthAuthorizationServerContrac
     if (!metadata.redirect_uris.includes(redirectUri)) {
       throw new OAuthError('invalid_request', 400, 'redirect_uri is not registered');
     }
+    assertScopeRegistered(scope, metadata.scope);
 
     const requestUri = `urn:ietf:params:oauth:request_uri:${randomUUID()}`;
     const now = Math.floor(Date.now() / 1000);
