@@ -151,7 +151,7 @@ jobs:
       WAFRN_OVERLAY: fedify-sidecar/interop/ap/docker-compose.wafrn.yml
       LEMMY_OVERLAY: fedify-sidecar/interop/ap/docker-compose.lemmy.yml
       # Targets whose lane also proves posts, edits, deletes, likes, reposts and quotes both ways.
-      INTERACTION_TARGETS: '["mastodon","akkoma","misskey","catodon","sharkey"]'
+      INTERACTION_TARGETS: '["mastodon","akkoma","misskey","catodon","sharkey","lemmy"]'
       # Misskey's forks (catodon, sharkey) run Misskey's lane with their own image; empty means Misskey's own.
       MISSKEY_IMAGE: ${{ matrix.misskey_image || '' }}
       MISSKEY_HOME: ${{ matrix.misskey_home || '' }}

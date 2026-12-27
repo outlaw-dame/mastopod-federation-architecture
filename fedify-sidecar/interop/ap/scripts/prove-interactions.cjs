@@ -221,6 +221,130 @@ function misskeyApi(call) {
   };
 }
 
+// The threadiverse (Lemmy's API, v3): the interop account is a community the Pod follows; the server's posts come
+// from the admin, and reach the Pod as the community's Announce.
+function lemmyApi(call) {
+  const v3 = async (method, path, body) => ok2xx(await call(method, `/api/v3/${path}`, body), path);
+  return {
+    async login(username, password) {
+      const res = await v3('POST', 'user/login', { username_or_email: username, password });
+      if (!res?.jwt) throw new Error('Lemmy gave no token');
+      call.setToken(res.jwt);
+    },
+    async community(name) {
+      return (await v3('GET', `community?name=${encodeURIComponent(name)}`)).community_view.community;
+    },
+    async findPost(communityName, text) {
+      const list = await v3('GET', `post/list?community_name=${encodeURIComponent(communityName)}&sort=New&limit=30`);
+      const view = asArray(list.posts).find(p => `${p.post.name} ${p.post.body || ''}`.includes(text));
+      return view ? { id: view.post.id, uri: view.post.ap_id } : null;
+    },
+    async getPost(id) {
+      const res = await call('GET', `/api/v3/post?id=${id}`);
+      if (res.status === 404 || res.status === 400) return { gone: true };
+      const view = ok2xx(res, 'post').post_view;
+      return { id, uri: view.post.ap_id, text: `${view.post.name} ${view.post.body || ''}`, gone: view.post.deleted || view.post.removed, upvotes: view.counts?.upvotes ?? 0 };
+    },
+    async findComment(postId, text) {
+      const list = await v3('GET', `comment/list?post_id=${postId}&sort=New&limit=50`);
+      const view = asArray(list.comments).find(c => String(c.comment.content).includes(text));
+      return view ? { id: view.comment.id, uri: view.comment.ap_id } : null;
+    },
+    async post(communityId, name, body) {
+      const view = (await v3('POST', 'post', { name, community_id: communityId, body })).post_view;
+      return { id: view.post.id, uri: view.post.ap_id };
+    },
+    async comment(postId, content) {
+      const view = (await v3('POST', 'comment', { post_id: postId, content })).comment_view;
+      return { id: view.comment.id, uri: view.comment.ap_id };
+    },
+    async edit(postId, body) { await v3('PUT', 'post', { post_id: postId, body }); },
+    async remove(postId) { await v3('POST', 'post/delete', { post_id: postId, deleted: true }); },
+    async vote(postId) { await v3('POST', 'post/like', { post_id: postId, score: 1 }); },
+    async resolve(uri) {
+      const res = await v3('GET', `resolve_object?q=${encodeURIComponent(uri)}`);
+      return res.post?.post?.id ?? null;
+    }
+  };
+}
+
+// An activity, or what a community Announce carries (Lemmy shares its members' activities that way).
+const unwrapped = activity =>
+  activity?.type === 'Announce' && activity.object && typeof activity.object === 'object' ? activity.object : activity;
+
+async function runThreadiverse({ step, needs, state, pod, remote, community, remoteActor }) {
+  await remote.login(process.env.AP_INTEROP_REMOTE_LOGIN, process.env.AP_INTEROP_REMOTE_PASSWORD);
+  const group = await remote.community(community);
+  state.communityId = group.id;
+
+  // Pod -> server: a post in the community, then a server vote and a server comment on it.
+  const m1 = marker('podpost');
+  await step('pod-post-reaches-server', async () => {
+    state.podNote = await pod.postToGroup(remoteActor, { name: `Pod post ${m1}`, content: `<p>Pod post ${m1}</p>` });
+    const seen = await until('post', () => remote.findPost(community, m1));
+    state.podNoteRemoteId = seen.id;
+    return { podNote: state.podNote, remoteId: seen.id };
+  });
+  if (needs('podNote', 'podNoteRemoteId')) {
+    await step('server-like-reaches-pod', async () => {
+      await remote.vote(state.podNoteRemoteId);
+      const a = await pod.awaitInbox('vote', x => ['Like', 'EmojiReact'].includes(unwrapped(x).type) && idOf(unwrapped(x).object) === state.podNote);
+      return { type: unwrapped(a).type, viaGroup: a.type === 'Announce' };
+    });
+    const mr = marker('serverreply');
+    await step('server-reply-reaches-pod', async () => {
+      await remote.comment(state.podNoteRemoteId, `Server reply ${mr}`);
+      await pod.awaitInbox('reply', x => unwrapped(x).type === 'Create' && JSON.stringify(x).includes(mr));
+    });
+    const m2 = marker('podedit');
+    await step('pod-edit-reaches-server', async () => {
+      await pod.editInGroup(state.podNote, remoteActor, { content: `<p>Pod post edited ${m2}</p>` });
+      await until('edit', async () => (await remote.getPost(state.podNoteRemoteId)).text?.includes(m2));
+    });
+  }
+
+  // Server -> Pod: a post in the community, which the Pod gets because it follows the community.
+  const m3 = marker('serverpost');
+  await step('server-post-reaches-pod', async () => {
+    const post = await remote.post(state.communityId, `Server post ${m3}`, `Server post ${m3}`);
+    state.serverPost = post.id;
+    state.serverPostUri = post.uri;
+    await pod.awaitInbox('post', x => unwrapped(x).type === 'Create' && JSON.stringify(x).includes(m3));
+    return { serverPostUri: post.uri };
+  });
+  if (needs('serverPost', 'serverPostUri')) {
+    await step('pod-like-reaches-server', async () => {
+      await pod.likeInGroup(state.serverPostUri, remoteActor);
+      await until('vote', async () => (await remote.getPost(state.serverPost)).upvotes >= 1);
+    });
+    const m4 = marker('podreply');
+    await step('pod-reply-reaches-server', async () => {
+      await pod.postToGroup(remoteActor, { content: `<p>Pod reply ${m4}</p>`, inReplyTo: state.serverPostUri });
+      await until('reply', () => remote.findComment(state.serverPost, m4));
+    });
+    const m5 = marker('serveredit');
+    await step('server-edit-reaches-pod', async () => {
+      await remote.edit(state.serverPost, `Server post edited ${m5}`);
+      await pod.awaitInbox('edit', x => unwrapped(x).type === 'Update' && JSON.stringify(x).includes(m5));
+    });
+    await step('server-delete-reaches-pod', async () => {
+      await remote.remove(state.serverPost);
+      await pod.awaitInbox('delete', x => unwrapped(x).type === 'Delete' && idOf(unwrapped(x).object) === state.serverPostUri);
+    });
+  }
+  if (needs('podNote', 'podNoteRemoteId')) {
+    await step('pod-delete-reaches-server', async () => {
+      await pod.removeInGroup(state.podNote, remoteActor);
+      await until('delete', async () => (await remote.getPost(state.podNoteRemoteId)).gone === true);
+    });
+  }
+  // The threadiverse has no reposts or quote posts, and its people follow communities, not people.
+  for (const name of ['server-follow-accepted-by-pod', 'server-repost-reaches-pod', 'server-quote-reaches-pod', 'pod-repost-reaches-server', 'pod-quote-reaches-server']) {
+    SKIP.add(name);
+    await step(name, async () => {});
+  }
+}
+
 // Misskey-family servers name local notes by id; the AP id is <base>/notes/<id>.
 function apIdOf(family, baseUrl, post) {
   if (post.uri) return post.uri;
@@ -315,6 +439,35 @@ async function startPod(webId, dataset, remoteActors) {
     async remove(objectId) {
       await send({ type: 'Delete', object: objectId, ...audience([]) });
     },
+    // A post or a reply in a community (a Group: Lemmy, PieFed): addressed to the group, which shares it with its
+    // members. A top-level post is a Page with a title, as the threadiverse writes them.
+    async postToGroup(group, { name, content, inReplyTo }) {
+      const object = {
+        type: inReplyTo ? 'Note' : 'Page',
+        attributedTo: webId,
+        ...(name ? { name } : {}),
+        content,
+        to: [group, AS_PUBLIC],
+        cc: [actor.followers],
+        audience: group,
+        ...(inReplyTo ? { inReplyTo } : {})
+      };
+      const result = await send({ type: 'Create', object, to: object.to, cc: object.cc, audience: group });
+      const objectId = idOf(result?.object);
+      if (!objectId) throw new Error('the Pod outbox did not keep the Create and its post');
+      return objectId;
+    },
+    async editInGroup(objectId, group, changes) {
+      const current = await broker.call('ldp.resource.get', { resourceUri: objectId, webId, accept: 'application/ld+json' }, { meta });
+      const { '@context': _ctx, ...post } = current;
+      await send({ type: 'Update', object: { ...post, ...changes, id: objectId, updated: new Date().toISOString() }, to: [group, AS_PUBLIC], cc: [actor.followers], audience: group });
+    },
+    async removeInGroup(objectId, group) {
+      await send({ type: 'Delete', object: objectId, to: [group, AS_PUBLIC], cc: [actor.followers], audience: group });
+    },
+    async likeInGroup(objectUri, group) {
+      await send({ type: 'Like', object: objectUri, to: [group], audience: group });
+    },
     async like(objectUri, owner) {
       await send({ type: 'Like', object: objectUri, to: [owner], cc: [actor.followers] });
     },
@@ -328,13 +481,13 @@ async function startPod(webId, dataset, remoteActors) {
 
 async function main(argv) {
   const [family, remoteBase, remoteActorArg, webIdArg, dataset] = argv;
-  if (!['mastodon-api', 'misskey-api'].includes(family)) throw new Error('family must be mastodon-api or misskey-api');
+  if (!['mastodon-api', 'misskey-api', 'lemmy-api'].includes(family)) throw new Error('family must be mastodon-api, misskey-api or lemmy-api');
   if (!/^[A-Za-z0-9_.-]{1,64}$/.test(dataset || '')) throw new Error('dataset has unsupported characters');
   const remoteActor = httpsUrl(remoteActorArg, 'remote actor');
   const webId = httpsUrl(webIdArg, 'webId');
   const call = remoteHttp(httpsUrl(remoteBase, 'remote base'));
-  if (!process.env.AP_INTEROP_REMOTE_TOKEN) await passwordGrant(call);
-  const remote = family === 'misskey-api' ? misskeyApi(call) : mastodonApi(call);
+  if (!process.env.AP_INTEROP_REMOTE_TOKEN && family === 'mastodon-api') await passwordGrant(call);
+  const remote = family === 'misskey-api' ? misskeyApi(call) : family === 'lemmy-api' ? lemmyApi(call) : mastodonApi(call);
 
   const results = [];
   const state = {};
@@ -365,132 +518,136 @@ async function main(argv) {
   const owner = [...remoteActorIds].pop();
   const pod = await startPod(webId, dataset, remoteActorIds);
   try {
-    await step('server-finds-pod-account', async () => {
-      state.podAccount = await remote.resolveAccount(webId);
-      return { podAccount: state.podAccount };
-    });
+    if (family === 'lemmy-api') {
+      await runThreadiverse({ step, needs, state, pod, remote, community: new URL(remoteActor).pathname.split('/').pop(), remoteActor: owner });
+    } else {
+      await step('server-finds-pod-account', async () => {
+        state.podAccount = await remote.resolveAccount(webId);
+        return { podAccount: state.podAccount };
+      });
 
-    // The server's user follows the Pod, so the Pod's posts reach it as they reach any follower.
-    if (needs('podAccount')) {
-      await step('server-follow-accepted-by-pod', async () => {
-        await remote.follow(state.podAccount);
-        await until('follow accepted', () => remote.following(state.podAccount));
-      });
-    }
-
-    // Pod -> server: a post.
-    const m1 = marker('podpost');
-    await step('pod-post-reaches-server', async () => {
-      state.podNote = await pod.post(`<p>Pod post ${m1}</p>`);
-      const seen = needs('podAccount') ? await until('post', () => remote.findPost(state.podAccount, m1)) : null;
-      if (!seen) throw new Error('the server never had the Pod account');
-      state.podNoteRemoteId = seen.id;
-      return { podNote: state.podNote, remoteId: seen.id };
-    });
-
-    // Server -> Pod: interactions with the Pod's post.
-    if (needs('podNoteRemoteId', 'podNote')) {
-      await step('server-like-reaches-pod', async () => {
-        await remote.like(state.podNoteRemoteId);
-        const a = await pod.awaitInbox('like', x => ['Like', 'EmojiReact'].includes(x.type) && idOf(x.object) === state.podNote);
-        return { type: a.type };
-      });
-      await step('server-repost-reaches-pod', async () => {
-        await remote.repost(state.podNoteRemoteId);
-        await pod.awaitInbox('repost', x => x.type === 'Announce' && idOf(x.object) === state.podNote);
-      });
-      const mq = marker('serverquote');
-      await step('server-quote-reaches-pod', async () => {
-        const quote = await remote.post(`Server quote ${mq}`, { quoteId: state.podNoteRemoteId });
-        state.serverQuote = quote.id;
-        const a = await pod.awaitInbox('quote', x => x.type === 'Create' && JSON.stringify(x).includes(mq));
-        const quoted = [a.object?.quote, a.object?.quoteUrl, a.object?.quoteUri, a.object?._misskey_quote].map(idOf).find(Boolean);
-        if (quoted !== state.podNote) throw new Error(`the quote reached the Pod but names ${quoted || 'no post'} as the quoted post`);
-        return { serverQuoteState: quote.quoteState };
-      });
-      if (needs('serverQuote')) {
-        await step('pod-approves-server-quote', async () => {
-          const seen = await until('quote approval', async () => {
-            const post = await remote.getPost(state.serverQuote);
-            return post.quoteState === undefined || post.quoteState === 'accepted' ? post : null;
-          });
-          return { quoteState: seen.quoteState ?? 'the server keeps no approval state' };
+      // The server's user follows the Pod, so the Pod's posts reach it as they reach any follower.
+      if (needs('podAccount')) {
+        await step('server-follow-accepted-by-pod', async () => {
+          await remote.follow(state.podAccount);
+          await until('follow accepted', () => remote.following(state.podAccount));
         });
       }
-    }
 
-    // Pod -> server: an edit.
-    if (needs('podNote', 'podNoteRemoteId')) {
-      const m2 = marker('podedit');
-      await step('pod-edit-reaches-server', async () => {
-        await pod.edit(state.podNote, `<p>Pod post edited ${m2}</p>`);
-        await until('edit', async () => (await remote.getPost(state.podNoteRemoteId)).text?.includes(m2));
+      // Pod -> server: a post.
+      const m1 = marker('podpost');
+      await step('pod-post-reaches-server', async () => {
+        state.podNote = await pod.post(`<p>Pod post ${m1}</p>`);
+        const seen = needs('podAccount') ? await until('post', () => remote.findPost(state.podAccount, m1)) : null;
+        if (!seen) throw new Error('the server never had the Pod account');
+        state.podNoteRemoteId = seen.id;
+        return { podNote: state.podNote, remoteId: seen.id };
       });
-    }
 
-    // Server -> Pod: a post, which the Pod gets because it follows the server's user.
-    const m3 = marker('serverpost');
-    await step('server-post-reaches-pod', async () => {
-      const post = await remote.post(`Server post ${m3}`);
-      state.serverPost = post.id;
-      const a = await pod.awaitInbox('post', x => x.type === 'Create' && JSON.stringify(x).includes(m3));
-      state.serverPostUri = idOf(a.object) || apIdOf(family, remoteBase, post);
-      return { serverPostUri: state.serverPostUri };
-    });
-
-    // Pod -> server: interactions with the server's post.
-    if (needs('serverPost', 'serverPostUri')) {
-      await step('pod-like-reaches-server', async () => {
-        await pod.like(state.serverPostUri, owner);
-        if (!needs('podAccount')) throw new Error('the server never had the Pod account');
-        await until('like', () => remote.likedBy(state.serverPost, state.podAccount));
-      });
-      await step('pod-repost-reaches-server', async () => {
-        await pod.repost(state.serverPostUri, owner);
-        if (!needs('podAccount')) throw new Error('the server never had the Pod account');
-        await until('repost', () => remote.repostedBy(state.serverPost, state.podAccount));
-      });
-      const m4 = marker('podquote');
-      await step('pod-quote-reaches-server', async () => {
-        await pod.post(`<p>Pod quote ${m4}</p><p>RE: <a href="${state.serverPostUri}">${state.serverPostUri}</a></p>`, {
-          quote: state.serverPostUri,
-          extraTo: [owner]
+      // Server -> Pod: interactions with the Pod's post.
+      if (needs('podNoteRemoteId', 'podNote')) {
+        await step('server-like-reaches-pod', async () => {
+          await remote.like(state.podNoteRemoteId);
+          const a = await pod.awaitInbox('like', x => ['Like', 'EmojiReact'].includes(x.type) && idOf(x.object) === state.podNote);
+          return { type: a.type };
         });
-        if (!needs('podAccount')) throw new Error('the server never had the Pod account');
-        const seen = await until('quote', () => remote.findPost(state.podAccount, m4));
-        // Approval can follow the post by a moment (the Pod asks for it once the post is out).
-        let post = await remote.getPost(seen.id);
-        if (post.quoteState && post.quoteState !== 'accepted') {
-          post = await until('quote approval', async () => {
-            const current = await remote.getPost(seen.id);
-            return current.quoteState === 'accepted' ? current : null;
-          }).catch(() => post);
+        await step('server-repost-reaches-pod', async () => {
+          await remote.repost(state.podNoteRemoteId);
+          await pod.awaitInbox('repost', x => x.type === 'Announce' && idOf(x.object) === state.podNote);
+        });
+        const mq = marker('serverquote');
+        await step('server-quote-reaches-pod', async () => {
+          const quote = await remote.post(`Server quote ${mq}`, { quoteId: state.podNoteRemoteId });
+          state.serverQuote = quote.id;
+          const a = await pod.awaitInbox('quote', x => x.type === 'Create' && JSON.stringify(x).includes(mq));
+          const quoted = [a.object?.quote, a.object?.quoteUrl, a.object?.quoteUri, a.object?._misskey_quote].map(idOf).find(Boolean);
+          if (quoted !== state.podNote) throw new Error(`the quote reached the Pod but names ${quoted || 'no post'} as the quoted post`);
+          return { serverQuoteState: quote.quoteState };
+        });
+        if (needs('serverQuote')) {
+          await step('pod-approves-server-quote', async () => {
+            const seen = await until('quote approval', async () => {
+              const post = await remote.getPost(state.serverQuote);
+              return post.quoteState === undefined || post.quoteState === 'accepted' ? post : null;
+            });
+            return { quoteState: seen.quoteState ?? 'the server keeps no approval state' };
+          });
         }
-        if (post.quoteState && post.quoteState !== 'accepted') throw new Error(`the server keeps the Pod's quote as ${post.quoteState}`);
-        if (post.quote !== state.serverPost) {
-          throw new Error(`the quote reached the server but it doesn't show it as a quote of the server's post (quote: ${post.quote || 'none'}, state: ${post.quoteState || 'none'})`);
-        }
-        return { quoteState: post.quoteState ?? 'the server keeps no approval state' };
+      }
+
+      // Pod -> server: an edit.
+      if (needs('podNote', 'podNoteRemoteId')) {
+        const m2 = marker('podedit');
+        await step('pod-edit-reaches-server', async () => {
+          await pod.edit(state.podNote, `<p>Pod post edited ${m2}</p>`);
+          await until('edit', async () => (await remote.getPost(state.podNoteRemoteId)).text?.includes(m2));
+        });
+      }
+
+      // Server -> Pod: a post, which the Pod gets because it follows the server's user.
+      const m3 = marker('serverpost');
+      await step('server-post-reaches-pod', async () => {
+        const post = await remote.post(`Server post ${m3}`);
+        state.serverPost = post.id;
+        const a = await pod.awaitInbox('post', x => x.type === 'Create' && JSON.stringify(x).includes(m3));
+        state.serverPostUri = idOf(a.object) || apIdOf(family, remoteBase, post);
+        return { serverPostUri: state.serverPostUri };
       });
 
-      // Server -> Pod: an edit and a delete of the server's post.
-      const m5 = marker('serveredit');
-      await step('server-edit-reaches-pod', async () => {
-        await remote.edit(state.serverPost, `Server post edited ${m5}`);
-        await pod.awaitInbox('edit', x => x.type === 'Update' && JSON.stringify(x).includes(m5));
-      });
-      await step('server-delete-reaches-pod', async () => {
-        await remote.remove(state.serverPost);
-        await pod.awaitInbox('delete', x => x.type === 'Delete' && idOf(x.object) === state.serverPostUri);
-      });
-    }
+      // Pod -> server: interactions with the server's post.
+      if (needs('serverPost', 'serverPostUri')) {
+        await step('pod-like-reaches-server', async () => {
+          await pod.like(state.serverPostUri, owner);
+          if (!needs('podAccount')) throw new Error('the server never had the Pod account');
+          await until('like', () => remote.likedBy(state.serverPost, state.podAccount));
+        });
+        await step('pod-repost-reaches-server', async () => {
+          await pod.repost(state.serverPostUri, owner);
+          if (!needs('podAccount')) throw new Error('the server never had the Pod account');
+          await until('repost', () => remote.repostedBy(state.serverPost, state.podAccount));
+        });
+        const m4 = marker('podquote');
+        await step('pod-quote-reaches-server', async () => {
+          await pod.post(`<p>Pod quote ${m4}</p><p>RE: <a href="${state.serverPostUri}">${state.serverPostUri}</a></p>`, {
+            quote: state.serverPostUri,
+            extraTo: [owner]
+          });
+          if (!needs('podAccount')) throw new Error('the server never had the Pod account');
+          const seen = await until('quote', () => remote.findPost(state.podAccount, m4));
+          // Approval can follow the post by a moment (the Pod asks for it once the post is out).
+          let post = await remote.getPost(seen.id);
+          if (post.quoteState && post.quoteState !== 'accepted') {
+            post = await until('quote approval', async () => {
+              const current = await remote.getPost(seen.id);
+              return current.quoteState === 'accepted' ? current : null;
+            }).catch(() => post);
+          }
+          if (post.quoteState && post.quoteState !== 'accepted') throw new Error(`the server keeps the Pod's quote as ${post.quoteState}`);
+          if (post.quote !== state.serverPost) {
+            throw new Error(`the quote reached the server but it doesn't show it as a quote of the server's post (quote: ${post.quote || 'none'}, state: ${post.quoteState || 'none'})`);
+          }
+          return { quoteState: post.quoteState ?? 'the server keeps no approval state' };
+        });
 
-    // Pod -> server: a delete.
-    if (needs('podNote', 'podNoteRemoteId')) {
-      await step('pod-delete-reaches-server', async () => {
-        await pod.remove(state.podNote);
-        await until('delete', async () => (await remote.getPost(state.podNoteRemoteId)).gone === true);
-      });
+        // Server -> Pod: an edit and a delete of the server's post.
+        const m5 = marker('serveredit');
+        await step('server-edit-reaches-pod', async () => {
+          await remote.edit(state.serverPost, `Server post edited ${m5}`);
+          await pod.awaitInbox('edit', x => x.type === 'Update' && JSON.stringify(x).includes(m5));
+        });
+        await step('server-delete-reaches-pod', async () => {
+          await remote.remove(state.serverPost);
+          await pod.awaitInbox('delete', x => x.type === 'Delete' && idOf(x.object) === state.serverPostUri);
+        });
+      }
+
+      // Pod -> server: a delete.
+      if (needs('podNote', 'podNoteRemoteId')) {
+        await step('pod-delete-reaches-server', async () => {
+          await pod.remove(state.podNote);
+          await until('delete', async () => (await remote.getPost(state.podNoteRemoteId)).gone === true);
+        });
+      }
     }
   } finally {
     await pod.stop();

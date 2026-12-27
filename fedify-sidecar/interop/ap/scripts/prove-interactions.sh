@@ -49,7 +49,7 @@ token_for() {
         "PGPASSWORD=\"\$POSTGRES_PASSWORD\" psql -U misskey -d misskey -tAc \"select token from \\\"user\\\" where username='${USERNAME}' and host is null;\"" \
         | tr -d '[:space:]'
       ;;
-    akkoma) ;; # the password grant, in prove-interactions.cjs
+    akkoma|lemmy) ;; # a password login, in prove-interactions.cjs
     *) fail "no API token recipe for ${TARGET}" ;;
   esac
 }
@@ -65,6 +65,11 @@ case "${TARGET}" in
   # Misskey has no way to edit a post; its forks Sharkey and Catodon do.
   misskey) FAMILY=misskey-api; BASE=https://misskey.test; SKIP="server-edit-reaches-pod" ;;
   catodon|sharkey) FAMILY=misskey-api; BASE="https://${TARGET_HOST:?TARGET_HOST}"; SKIP="" ;;
+  # The threadiverse: the Pod follows the community and posts, replies and votes in it, as the admin does.
+  lemmy)
+    FAMILY=lemmy-api; BASE=https://lemmy.test; SKIP=""
+    LOGIN=interop_admin; PASSWORD="${LEMMY_ADMIN_PASSWORD:?LEMMY_ADMIN_PASSWORD}"
+    ;;
   *) fail "no interaction proof for ${TARGET} yet" ;;
 esac
 
