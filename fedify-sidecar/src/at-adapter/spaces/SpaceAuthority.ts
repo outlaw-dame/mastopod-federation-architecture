@@ -34,6 +34,7 @@ import type { IdentityBindingRepository } from '../../core-domain/identity/Ident
 import type { AtSessionContext } from '../auth/AtSessionTypes.js';
 import { isExternalAtprotoBinding } from '../identity/ExternalAccountMode.js';
 import { PodRepoError, type PodRepoClient, type PodSpaceMethod } from '../repo/PodRepoClient.js';
+import type { SpaceCredentialRevoker } from './SpaceCredentialRevoker.js';
 import { SpaceAuthError, atprotoDidKey, type SpaceCredentials, type VerifiedSpaceCredential } from './SpaceCredentials.js';
 import { DeliveryError, postXrpc, type SpaceSyncers, type SyncerRegistration, type WriterSetUpdate } from './SpaceSyncers.js';
 
@@ -86,6 +87,8 @@ export interface SpaceAuthorityOptions {
   attestations?: Pick<ClientAttestationVerifier, 'verify'>;
   /** Lets go of the blobs a deleted space's records held (AtSpaceXrpc.applyBlobs). */
   releaseBlobs?(did: string, change: unknown): Promise<void>;
+  /** Takes back credentials early when a member loses read or the space's rules change. */
+  revoker?: Pick<SpaceCredentialRevoker, 'recordIssued' | 'revoke'>;
   fetchImpl?: typeof fetch;
   now?: () => number;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
@@ -200,11 +203,14 @@ export class SpaceAuthority {
       case '/xrpc/com.atproto.space.updateSpace': {
         const result = await call('spaceUpdate', { space, policy: input['policy'] });
         await this.recordOwnCommit(did, result['commit']);
+        // New rules: every outstanding credential was issued under the old ones, so holders authorize again.
+        await this.revokeCredentials(session, space);
         return json(200, {});
       }
       case '/xrpc/com.atproto.space.deleteSpace': {
         const result = await call('spaceDelete', { space });
         await this.options.releaseBlobs?.(did, result['blobs']);
+        await this.revokeCredentials(session, space);
         const registrations = Array.isArray(result['registrations'])
           ? (result['registrations'] as SyncerRegistration[])
           : [];
@@ -218,6 +224,7 @@ export class SpaceAuthority {
         if (!repo || !DID_RE.test(repo)) throw invalid('repo must be a DID');
         const result = await call('spaceRemoveWriter', { space, repo });
         await this.fanOut(did, space, result['entry']);
+        await this.revokeCredentials(session, space, [repo]);
         return json(200, {});
       }
       case '/xrpc/com.atproto.memberspace.putMembers':
@@ -230,6 +237,14 @@ export class SpaceAuthority {
           await this.fanOut(did, space, removed);
         }
         await this.recordOwnCommit(did, result['commit']);
+        // A removed member, or one put without read, keeps no credential it was issued.
+        const lostRead =
+          route === '/xrpc/com.atproto.memberspace.removeMembers'
+            ? (Array.isArray(input['dids']) ? (input['dids'] as unknown[]) : []).filter((d): d is string => typeof d === 'string')
+            : (Array.isArray(input['members']) ? (input['members'] as { did?: unknown; read?: unknown }[]) : [])
+                .filter((m) => m && m.read !== true && typeof m.did === 'string')
+                .map((m) => m.did as string);
+        if (lostRead.length > 0) await this.revokeCredentials(session, space, lostRead);
         return json(200, {});
       }
       case '/xrpc/com.atproto.memberspace.listMembers': {
@@ -245,6 +260,20 @@ export class SpaceAuthority {
       }
       default:
         throw new SpaceHostError(404, 'MethodNotImplemented', 'Method not implemented');
+    }
+  }
+
+  /** Take back outstanding credentials (for `members`, or all); a failure is logged, never fails the change. */
+  public async revokeCredentials(
+    authority: { did: string; canonicalAccountId: string },
+    space: string,
+    members?: readonly string[],
+  ): Promise<void> {
+    if (!this.options.revoker) return;
+    try {
+      await this.options.revoker.revoke({ did: authority.did, canonicalAccountId: authority.canonicalAccountId }, space, members);
+    } catch (error) {
+      this.options.logger?.warn('Space credential revocation failed', { space, reason: (error as Error).message });
     }
   }
 
@@ -507,6 +536,9 @@ export class SpaceAuthority {
       space: space as string,
       keyId: credentialKey,
     });
+    await this.options.revoker?.recordIssued(space as string, repo, credential, exp).catch((error: unknown) =>
+      this.options.logger?.warn('Space credential not recorded for revocation', { space, reason: (error as Error).message }),
+    );
     if (notify) {
       // Renewed by each authorization, so a syncer that keeps reauthorizing stays registered.
       await this.options.podRepo.spaceCall(authority, 'spacePutNotifyRegistration', {

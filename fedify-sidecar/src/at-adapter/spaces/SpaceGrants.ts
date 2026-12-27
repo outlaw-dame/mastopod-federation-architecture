@@ -9,9 +9,9 @@
  *
  * A grant's `authority=self` (the default) means the account that granted it. The reference PDS writes the DID into
  * the token when it issues it; our tokens carry the scope as the client asked for it, so `self` is resolved here, to
- * the session's own DID, which the token is bound to. A bare `space:<type>` grant names no collections: the reference
- * PDS fills them in from the space type's lexicon at issuance, which we cannot resolve, so such a grant reads but
- * writes nothing.
+ * the session's own DID, which the token is bound to. A bare `space:<type>` grant takes its collections from the space
+ * type's lexicon when the account grants it (oauth/OAuthScopeExpander), as the reference authorization server does;
+ * one still bare in a token (its grant made before that) reads but writes nothing.
  */
 
 import { ScopeMissingError, ScopePermissions, SpacePermission } from '@atproto/oauth-scopes';
