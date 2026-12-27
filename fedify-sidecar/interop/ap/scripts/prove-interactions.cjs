@@ -368,8 +368,11 @@ async function runThreadiverse({ step, needs, state, pod, remote, community, rem
   });
   if (needs('serverPost', 'serverPostUri')) {
     await step('pod-like-reaches-server', async () => {
+      // Lemmy upvotes a post for its author when it is made, so the Pod's vote is the count going up.
+      const before = Number((await remote.getPost(state.serverPost)).upvotes) || 0;
       await pod.likeInGroup(state.serverPostUri, remoteActor);
-      await until('vote', async () => (await remote.getPost(state.serverPost)).upvotes >= 1);
+      await until('vote', async () => Number((await remote.getPost(state.serverPost)).upvotes) > before);
+      return { upvotesBefore: before };
     });
     const m4 = marker('podreply');
     await step('pod-reply-reaches-server', async () => {

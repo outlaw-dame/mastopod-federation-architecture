@@ -570,8 +570,10 @@ jobs:
           actor_uri="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).actorUri")"
           sender="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).senderUsername")"
           sh "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/scripts/prove-interactions.sh" "${TARGET}" native "${actor_uri}" "${sender}" "${TARGET_USERNAME}" \
-            | tee "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-interactions.log"
+            | tee "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-interactions.log" || status=$?
+          # The summary line is written whether or not a step failed: keep it before passing the failure on.
           tail -n 1 "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-interactions.log" > "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-interactions.json"
+          exit "${status:-0}"
 
       - name: Stop native ActivityPods
         shell: bash
@@ -713,8 +715,10 @@ jobs:
           actor_uri="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).actorUri")"
           sender="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).senderUsername")"
           sh "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/scripts/prove-interactions.sh" "${TARGET}" external "${actor_uri}" "${sender}" "${TARGET_USERNAME}" \
-            | tee "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-interactions.log"
+            | tee "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-interactions.log" || status=$?
+          # The summary line is written whether or not a step failed: keep it before passing the failure on.
           tail -n 1 "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-interactions.log" > "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-interactions.json"
+          exit "${status:-0}"
 
       - name: Show how the sidecar proof's sender key is linked
         if: steps.external-proof.outcome == 'failure'
