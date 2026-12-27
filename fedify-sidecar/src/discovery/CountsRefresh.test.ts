@@ -118,6 +118,21 @@ describe("the queue", () => {
     expect(pass).not.toHaveBeenCalled();
   });
 
+  it("says a post is gone only when its server does, and passes the date of an edit on", async () => {
+    const run = async (answer: unknown) => {
+      const [gone, pass, logger] = [vi.fn(async () => {}), vi.fn(async () => true), { info: vi.fn(), warn: vi.fn() }];
+      new CountsRefresh({ ownAp: server({}), ap: { fetch: async () => answer } as any, redis: { set: async () => "OK" }, isOurs: () => false, pass, gone, logger }).ask([POST]);
+      await vi.waitFor(() => expect(logger.info).toHaveBeenCalled());
+      return { gone: gone.mock.calls, pass: pass.mock.calls };
+    };
+    expect(await run({ ok: false, status: 410, reason: "remote-status" })).toEqual({ gone: [[POST]], pass: [] });
+    expect(await run({ ok: true, body: { id: POST, type: "Tombstone" } })).toEqual({ gone: [[POST]], pass: [] });
+    expect(await run({ ok: false, status: 404, reason: "remote-status" })).toEqual({ gone: [], pass: [] });
+    expect(await run({ ok: true, body: { id: "https://m.example/other", type: "Tombstone" } })).toEqual({ gone: [], pass: [] });
+    const edited = { id: POST, type: "Note", updated: "2026-12-27T00:00:00Z" };
+    expect(await run({ ok: true, body: edited })).toEqual({ gone: [], pass: [[edited, {}]] });
+  });
+
   it("takes nothing once stopped", () => {
     const { refresh } = setup();
     refresh.stop();

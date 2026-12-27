@@ -14,7 +14,8 @@
  * posts per protocol, and new ones are refused when it is full. Each protocol
  * has its own queue, and a replica takes only from the queues it has a
  * backfill for. When the backfill is busy, the post goes back on the queue a
- * little later, at most twice. Kept in Valkey (a sorted set by due time), so a
+ * little later, at most twice; a post whose first pass could not start waits
+ * there too, for a few minutes (`scheduleSoon`). Kept in Valkey (a sorted set by due time), so a
  * restart loses only the batch being worked on, and replicas share the work.
  */
 import { createHash } from "node:crypto";
@@ -60,6 +61,8 @@ return items
 
 export interface ConversationRecheckOptions {
   delaySeconds?: number;
+  /** How long a post waits whose first pass could not start. */
+  soonSeconds?: number;
   maxPerMinute?: number;
   maxBacklog?: number;
   /** How long a post waits before another try when the backfill was busy. */
@@ -84,15 +87,25 @@ export class ConversationRecheck {
   }
 
   /** Schedules the second look for a post (an https URI or an at:// URI). Never throws. */
-  async schedule(protocol: RecheckProtocol, id: string): Promise<boolean> {
+  schedule(protocol: RecheckProtocol, id: string): Promise<boolean> {
+    return this.put(protocol, id, "", this.options.delaySeconds ?? 3600, 24 * 60 * 60);
+  }
+
+  /** The first look at a post's conversation, when the backfill was busy as it came in or was opened. Never throws. */
+  scheduleSoon(protocol: RecheckProtocol, id: string): Promise<boolean> {
+    const delay = this.options.soonSeconds ?? 120;
+    return this.put(protocol, id, " soon", delay, delay);
+  }
+
+  private async put(protocol: RecheckProtocol, id: string, kind: string, delaySeconds: number, seenSeconds: number): Promise<boolean> {
     if (!id || id.length > MAX_ID_LENGTH) return false;
     try {
       const now = (this.options.now ?? Date.now)();
-      const seenKey = `${SEEN_PREFIX}${createHash("sha256").update(`${protocol} ${id}`).digest("hex")}`;
+      const seenKey = `${SEEN_PREFIX}${createHash("sha256").update(`${protocol} ${id}${kind}`).digest("hex")}`;
       const rateKey = `${RATE_PREFIX}${Math.floor(now / 60_000)}`;
       const result = Number(await this.redis.eval(SCHEDULE, 3, `${QUEUE_PREFIX}${protocol}`, seenKey, rateKey,
-        now + (this.options.delaySeconds ?? 3600) * 1000, `1 ${id}`,
-        this.options.maxPerMinute ?? 30, this.options.maxBacklog ?? 5000, 24 * 60 * 60));
+        now + delaySeconds * 1000, `1 ${id}`,
+        this.options.maxPerMinute ?? 30, this.options.maxBacklog ?? 5000, seenSeconds));
       const event = result === 1 ? "scheduled" : result === 0 ? "duplicate" : result === -1 ? "over_rate" : "full";
       this.options.onEvent?.(event);
       return result === 1;

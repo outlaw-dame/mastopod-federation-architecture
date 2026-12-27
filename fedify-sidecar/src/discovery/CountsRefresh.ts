@@ -3,6 +3,7 @@
  * them. An older post's counts otherwise change there only when a new reaction passes through here, or when its thread
  * is opened.
  *
+ * A post found deleted is said to be, and one edited since goes with the date of the edit, for the app to read it anew.
  * Only the post is read (and, where it only links to its collections, those), never its thread, and only the counts go
  * to the app, for a post it has. The app decides when a reading is old. Here, a post is read once a minute at most by all
  * replicas together, MAX_READING at once, and what doesn't fit in the queue is left for the next time it is shown.
@@ -11,6 +12,7 @@ import { createHash } from "node:crypto";
 import { type OriginEngagementCounts, readOriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
 import type { BridgedCopyStore } from "../search/aliases/BridgedCopyStore.js";
 import type { BridgedReactions } from "./BridgedReactions.js";
+import { isTombstone } from "../federation/conversation-backfill/ConversationBackfillService.js";
 import { type ApReader, httpsUrl, record, sameOrigin } from "./AccountConsent.js";
 import { readOriginPost } from "./OriginCounts.js";
 
@@ -51,8 +53,12 @@ export async function readPodCounts(ap: ApReader, uri: string): Promise<CountedP
 }
 
 /** Any other post: only what its server says, since one that gives no number may still have likes. Null when it says nothing. */
-export async function readStatedCounts(ap: ApReader, uri: string): Promise<CountedPost | null> {
+export async function readStatedCounts(ap: ApReader, uri: string, onGone?: () => Promise<void>): Promise<CountedPost | null> {
   const fetched = await ap.fetch({ url: uri, bypassCache: true });
+  if (fetched.ok ? isTombstone(fetched.body, uri) : fetched.reason === "remote-status" && fetched.status === 410) {
+    await onGone?.();
+    return null;
+  }
   const post = fetched.ok ? record(fetched.body) : null;
   if (!post || post["id"] !== uri) return null;
   const read = async (name: "likes" | "shares" | "replies"): Promise<number | undefined> => {
@@ -73,7 +79,7 @@ export async function readStatedCounts(ap: ApReader, uri: string): Promise<Count
     ...(repostCount !== undefined ? { repostCount } : {}),
     ...(replyCount !== undefined ? { replyCount } : {}),
   };
-  return Object.keys(counts).length ? { post, counts } : null;
+  return Object.keys(counts).length || typeof post["updated"] === "string" ? { post, counts } : null;
 }
 
 export class CountsRefresh {
@@ -92,6 +98,8 @@ export class CountsRefresh {
     bridged?: { copies: Pick<BridgedCopyStore, "getCopy">; reactions: Pick<BridgedReactions, "read"> } | null;
     /** Sends the counts of a public post to the app. */
     pass: (post: Record<string, unknown>, counts: PodCounts) => Promise<boolean>;
+    /** Tells the app that a post was deleted, as its own server says (410 or a Tombstone; a 404 can mean other things). */
+    gone?: (uri: string) => Promise<void>;
     logger?: { info(message: string, meta?: Record<string, unknown>): void; warn(message: string, meta?: Record<string, unknown>): void };
   }) {}
 
@@ -130,7 +138,7 @@ export class CountsRefresh {
   }
 
   private async readOther(uri: string): Promise<CountedPost | null> {
-    const found = await readStatedCounts(this.deps.ap, uri);
+    const found = await readStatedCounts(this.deps.ap, uri, () => this.deps.gone?.(uri) ?? Promise.resolve());
     // Not knowing about a copy is no reason to hold back the counts.
     const copy = found && await this.deps.bridged?.copies.getCopy({ protocol: "ap", id: uri }).catch(() => null);
     if (copy?.protocol !== "at") return found;

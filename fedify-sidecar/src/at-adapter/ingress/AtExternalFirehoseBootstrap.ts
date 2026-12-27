@@ -241,6 +241,7 @@ export function buildAtExternalFirehoseBootstrap(
       claims: new RedisAtThreadBackfillClaims(threadRedis as AtThreadBackfillRedis),
       publish: (post) => verifier.publishThreadPost(post),
       ...(settings.isLocalDid ? { isLocalDid: settings.isLocalDid } : {}),
+      onBusy: (uri) => void options.conversationRecheck?.scheduleSoon("at", uri),
       ...(settings.limits ? { limits: settings.limits } : {}),
       ...(settings.onEvent ? { onEvent: settings.onEvent } : {}),
     });
@@ -248,7 +249,7 @@ export function buildAtExternalFirehoseBootstrap(
     verifier.setThreadBackfill(backfill);
     if (options.conversationRecheck) {
       const recheck = options.conversationRecheck;
-      recheck.register("at", (uri) => backfill.triggerFromRoot(uri));
+      recheck.register("at", (uri) => backfill.open(uri));
       verifier.setConversationRecheck((uri) => void recheck.schedule("at", uri));
     }
   }

@@ -70,6 +70,7 @@ function setup(opts: {
   blockedDomains?: string[];
   memoryWebhookUrl?: string;
   backfill?: boolean;
+  threadKey?: string;
 } = {}) {
   const blocked = new Set(opts.blockedDomains ?? []);
   const queue = {
@@ -91,10 +92,11 @@ function setup(opts: {
   const conversationBackfillService = {
     trigger: vi.fn(async (input: ConversationBackfillTrigger, sink: ConversationBackfillSink) => {
       triggers.push({ input, sink });
-      return null;
+      return opts.threadKey ? { threadKey: opts.threadKey } : null;
     }),
+    isLocal: (url: string) => new URL(url).hostname === "local.example",
   } as any;
-  const conversationRecheck = { register: vi.fn(), schedule: vi.fn(async () => true) } as any;
+  const conversationRecheck = { register: vi.fn(), schedule: vi.fn(async () => true), scheduleSoon: vi.fn(async () => true) } as any;
   const originConfirmFetch = vi.fn(async ({ url }: { url: string }) =>
     opts.confirm ? opts.confirm(url) : ({ ok: false, status: 404, reason: "remote-status" } as RemoteFetchResult),
   );
@@ -135,14 +137,14 @@ describe("Inbound worker — conversation backfill", () => {
     const post = note({ inReplyTo: "https://parent.example/notes/0" });
     await worker.run(envelope({ id: `${POST}/activity`, type: "Create", actor: AUTHOR, to: [PUBLIC], object: post }));
     expect(triggers).toHaveLength(1);
-    expect(triggers[0]!.input).toEqual({ deliveredPost: post });
+    expect(triggers[0]!.input).toMatchObject({ deliveredPost: post });
   });
 
   it("uses only the address of an announced post", async () => {
     const { worker, triggers } = setup();
     const booster = "https://booster.example/users/bob";
     await worker.run(envelope({ id: `${booster}/a/1`, type: "Announce", actor: booster, to: [PUBLIC], object: note({ content: "edited by booster" }) }));
-    expect(triggers[0]!.input).toEqual({ postId: POST });
+    expect(triggers[0]!.input).toMatchObject({ postId: POST });
   });
 
   it("fetches the post a delivered post quotes, from its own server", async () => {
@@ -171,12 +173,47 @@ describe("Inbound worker — conversation backfill", () => {
   it("refreshes an opened thread from its origin, replies included, and refuses what isn't an https post", () => {
     const { worker, triggers } = setup();
     expect(worker.refreshConversation(`${POST}#replies`)).toBe("started");
-    expect(triggers.map((t) => t.input)).toEqual([{ postId: POST, includeNewThreads: true }]);
+    expect(triggers.map((t) => t.input)).toMatchObject([{ postId: POST, includeNewThreads: true }]);
     expect(worker.refreshConversation("http://origin.example/notes/1")).toBe("invalid");
     expect(worker.refreshConversation("https://user:pw@origin.example/notes/1")).toBe("invalid");
     expect(worker.refreshConversation("not a url")).toBe("invalid");
     expect(triggers).toHaveLength(1);
     expect(setup({ backfill: false }).worker.refreshConversation(POST)).toBe("unavailable");
+  });
+
+  it("tries a thread again soon when every pass was taken, and looks later at a reply in a conversation of ours", async () => {
+    const reply = note({ inReplyTo: "https://parent.example/notes/0" });
+    const create = envelope({ id: `${POST}/activity`, type: "Create", actor: AUTHOR, to: [PUBLIC], object: reply });
+    const elsewhere = setup({ threadKey: "https://parent.example/notes/0" });
+    await elsewhere.worker.run(create);
+    expect(elsewhere.conversationRecheck.schedule).not.toHaveBeenCalled();
+    elsewhere.triggers[0]!.input.onBusy!();
+    elsewhere.worker.refreshConversation("https://other.example/1");
+    elsewhere.triggers[1]!.input.onBusy!();
+    expect(elsewhere.conversationRecheck.scheduleSoon.mock.calls).toEqual([["ap", POST], ["ap", "https://other.example/1"]]);
+    const ours = setup({ threadKey: "https://local.example/ana/data/1" });
+    await ours.worker.run(create);
+    await vi.waitFor(() => expect(ours.conversationRecheck.schedule).toHaveBeenCalledWith("ap", POST));
+  });
+
+  it("takes a deleted post out of search when Memory knows whose it was", async () => {
+    let answer: unknown;
+    const received: any[] = [];
+    const memory = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (chunk) => { raw += chunk; });
+      req.on("end", () => { received.push([req.headers["x-origin-fetch"], JSON.parse(raw)]); res.end(JSON.stringify(answer)); });
+    });
+    await new Promise<void>((resolve) => memory.listen(0, "127.0.0.1", resolve));
+    try {
+      const { worker, redpanda } = setup({ memoryWebhookUrl: `http://127.0.0.1:${(memory.address() as AddressInfo).port}/ap/webhook/ingress` });
+      for (answer of [{ received: true }, { author: "https://elsewhere.example/users/x" }, { author: AUTHOR }]) await worker.passGone(POST);
+      expect(received).toEqual(Array(3).fill(["gone", { type: "Delete", object: POST }]));
+      expect(redpanda.publishTombstone).toHaveBeenCalledOnce();
+      expect(redpanda.publishTombstone).toHaveBeenCalledWith(expect.objectContaining({ objectId: POST, actorUri: AUTHOR }));
+    } finally {
+      await new Promise<void>((resolve) => memory.close(() => resolve()));
+    }
   });
 
   it("sends backfilled posts to Memory with the counts their origin states", async () => {

@@ -129,6 +129,8 @@ export type ObjectClaim = { claimed: true } | { claimed: false; known: KnownPost
 export interface ConversationBackfillClaims {
   /** True when this pass may crawl the thread (no pass ran within the cooldown). */
   claimThread(threadKey: string, ttlSeconds: number): Promise<boolean>;
+  /** Lets the thread be crawled again after this long: what a pass needed could not be read. */
+  retryThreadIn(threadKey: string, seconds: number): Promise<void>;
   /** Claims the right to fetch a post; when fetched recently, returns what is known about it. */
   claimObject(objectId: string, ttlSeconds: number): Promise<ObjectClaim>;
   /** Records what a fetched post points at (keeps the claim). */
@@ -158,6 +160,8 @@ export interface ConversationBackfillSink {
   screen(post: VerifiedOriginPost): Promise<string | null>;
   /** Hands a verified, accepted post downstream. */
   publish(post: VerifiedOriginPost, route: BackfillRoute, threadKey: string | null): Promise<void>;
+  /** The post's own server says it was deleted (410, or a Tombstone). */
+  gone?(objectId: string): Promise<void>;
 }
 
 export interface ConversationBackfillDeps {
@@ -198,6 +202,8 @@ export interface ConversationBackfillTrigger {
   rateSource?: string;
   /** Leaves one pass free for replies: skipped when only one slot is left (quoted posts). */
   lowPriority?: boolean;
+  /** Called when no pass could start now (all taken, or the server is over its share), so it can be tried later. */
+  onBusy?: () => void;
 }
 
 export interface ConversationBackfillResult {
@@ -277,6 +283,8 @@ export interface ConversationBackfillRedis {
 }
 
 const PENDING = "?";
+/** How soon a thread may be read again when a server it needed didn't answer. */
+const INCOMPLETE_RETRY_SECONDS = 120;
 
 /**
  * Claims in Redis, keyed by sha256 of the URL (no plain URLs in key names):
@@ -292,6 +300,10 @@ export class RedisConversationBackfillClaims implements ConversationBackfillClai
 
   async claimThread(threadKey: string, ttlSeconds: number): Promise<boolean> {
     return (await this.redis.set(this.key("thread", threadKey), "1", "EX", ttlSeconds, "NX")) === "OK";
+  }
+
+  async retryThreadIn(threadKey: string, seconds: number): Promise<void> {
+    await this.redis.set(this.key("thread", threadKey), "1", "EX", seconds);
   }
 
   async claimObject(objectId: string, ttlSeconds: number): Promise<ObjectClaim> {
@@ -344,6 +356,8 @@ interface Pass {
   /** Posts this pass read from their servers. */
   fetched: Set<string>;
   truncated: boolean;
+  /** The first post or a list of the thread could not be read just now. */
+  incomplete: boolean;
   published: number;
   screened: number;
   routes: Array<"context" | "history" | "replies">;
@@ -356,6 +370,7 @@ const newPass = (): Pass => ({
   pausedHosts: new Set(),
   fetched: new Set(),
   truncated: false,
+  incomplete: false,
   published: 0,
   screened: 0,
   routes: [],
@@ -382,6 +397,7 @@ export class ConversationBackfillService {
     const free = this.limits.maxConcurrentPasses - this.running;
     if (free <= 0 || (input.lowPriority && free <= 1)) {
       this.emit({ kind: "pass", outcome: "skipped-busy" });
+      input.onBusy?.();
       return null;
     }
     const sourceId = input.rateSource
@@ -389,6 +405,7 @@ export class ConversationBackfillService {
     const sourceHost = sourceId ? httpsHostOf(sourceId) : null;
     if (sourceHost && !this.takeSourceSlot(sourceHost)) {
       this.emit({ kind: "pass", outcome: "skipped-source-rate" });
+      input.onBusy?.();
       return null;
     }
     this.running++;
@@ -415,6 +432,11 @@ export class ConversationBackfillService {
       return false;
     }
     return pass.published > 0;
+  }
+
+  /** Whether this address is on one of our own servers. */
+  isLocal(url: string): boolean {
+    return this.deps.isLocalUrl(url);
   }
 
   /** Whether a post was read and passed on recently, by whatever asked for it. */
@@ -481,6 +503,9 @@ export class ConversationBackfillService {
 
     // 1. Ancestors, up to the first post we can reach.
     let root: KnownPost & { id: string; local: boolean } = { ...seed, local: seedIsLocal };
+    // The highest post on another server: under a first post of ours, each such branch is a thread of its own,
+    // because the servers of its posts know nothing of the others.
+    let branch = { id: seed.id, replies: seedReplies };
     let parent = seed.parent;
     for (let level = 0; parent && level < this.limits.maxAncestors; level++) {
       if (pass.seen.has(parent)) break; // a loop in inReplyTo
@@ -493,6 +518,7 @@ export class ConversationBackfillService {
       const pointers = fetched.kind === "post" ? pointersOf(fetched.post.object) : fetched.known ?? {};
       root = { id: parent, local: false, ...pointers };
       rootReplies = fetched.kind === "post" ? repliesRefOf(fetched.post.object) : null;
+      branch = { id: parent, replies: rootReplies ?? (pointers.replies ? { uri: pointers.replies } : null) };
       parent = pointers.parent;
     }
 
@@ -501,7 +527,8 @@ export class ConversationBackfillService {
     // another thread's server could claim too).
     const contextUri = root.context ?? seed.context;
     const threadKey = root.id;
-    if (!(await this.deps.claims.claimThread(threadKey, this.limits.threadCooldownSeconds))) {
+    const cooldownKey = root.local ? branch.id : threadKey;
+    if (!(await this.deps.claims.claimThread(cooldownKey, this.limits.threadCooldownSeconds))) {
       this.emit({ kind: "pass", outcome: "skipped-cooldown" });
       return this.result(pass, threadKey);
     }
@@ -530,7 +557,7 @@ export class ConversationBackfillService {
 
     // 2c. Fallback: the replies collections, from the first post we can read.
     if (found === 0) {
-      const start = root.local ? seedReplies : rootReplies ?? (rootPointers.replies ? { uri: rootPointers.replies } : null);
+      const start = root.local ? branch.replies ?? seedReplies : rootReplies ?? (rootPointers.replies ? { uri: rootPointers.replies } : null);
       if (start && !this.deps.isLocalUrl(start.uri)) {
         pass.routes.push("replies");
         this.emit({ kind: "route", route: "replies" });
@@ -538,6 +565,7 @@ export class ConversationBackfillService {
       }
     }
 
+    if (pass.incomplete) await this.deps.claims.retryThreadIn(cooldownKey, INCOMPLETE_RETRY_SECONDS).catch(() => undefined);
     this.emit({ kind: "pass", outcome: "done" });
     return this.result(pass, threadKey);
   }
@@ -546,7 +574,8 @@ export class ConversationBackfillService {
    * Reads a context collection. Posts listed in it are fetched from their own
    * servers. When it lists activities (or points at an activity history),
    * the posts those activities carry are fetched instead. Returns how many
-   * posts it listed, so an empty or unreadable context falls back to replies.
+   * posts it listed besides the first, so a context that is empty, unreadable
+   * or knows only the first post falls back to replies.
    */
   private async crawlContext(
     contextUri: string,
@@ -573,7 +602,7 @@ export class ConversationBackfillService {
     pass.routes.push(route);
     this.emit({ kind: "route", route });
     await this.fetchPosts([...postIds, ...carried], route, pass, sink, threadKey);
-    return postIds.length + carried.length;
+    return [...postIds, ...carried].filter((id) => id !== threadKey).length;
   }
 
   private async crawlHistory(historyUri: string, pass: Pass, sink: ConversationBackfillSink, threadKey: string): Promise<number> {
@@ -597,7 +626,7 @@ export class ConversationBackfillService {
     pass.routes.push("history");
     this.emit({ kind: "route", route: "history" });
     await this.fetchPosts(ids, "history", pass, sink, threadKey);
-    return ids.length;
+    return ids.filter((id) => id !== threadKey).length;
   }
 
   /**
@@ -703,15 +732,16 @@ export class ConversationBackfillService {
       fetched = { ok: false, status: 0, reason: "network" };
     }
     if (!fetched.ok) {
-      const transient =
-        TRANSIENT_REFUSALS.has(fetched.reason) ||
-        (fetched.reason === "remote-status" && (fetched.status >= 500 || fetched.status === 429));
+      const transient = isTransient(fetched);
       if (fetched.reason === "rate-limited") pass.pausedHosts.add(hostOf(id));
       if (transient) await release();
+      if (transient && route === "root") pass.incomplete = true;
+      if (fetched.reason === "remote-status" && fetched.status === 410) await sink.gone?.(id).catch(() => undefined);
       this.emit({ kind: "post", outcome: "fetch-failed", route, reason: fetched.reason });
       return { kind: "none" };
     }
 
+    if (isTombstone(fetched.body, id)) await sink.gone?.(id).catch(() => undefined);
     const verdict = verifyOriginPost(id, fetched.body);
     if (!verdict.ok) {
       this.emit({ kind: "post", outcome: "rejected", route, reason: verdict.reason });
@@ -781,9 +811,11 @@ export class ConversationBackfillService {
     try {
       fetched = await this.deps.fetch({ url });
     } catch {
+      pass.incomplete = true;
       return null;
     }
     if (!fetched.ok) {
+      if (isTransient(fetched)) pass.incomplete = true;
       if (fetched.reason === "rate-limited") pass.pausedHosts.add(hostOf(url));
       return null;
     }
@@ -879,6 +911,12 @@ function carriedPostId(activity: Record<string, unknown>, depth = 0): string | n
   const id = object["id"];
   return typeof id === "string" && httpsHostOf(id) ? id : null;
 }
+
+const isTransient = ({ reason, status }: { reason: string; status: number }): boolean =>
+  TRANSIENT_REFUSALS.has(reason) || (reason === "remote-status" && (status >= 500 || status === 429));
+
+/** What a server leaves where a post was deleted. */
+export const isTombstone = (body: unknown, id: string): boolean => isRecord(body) && body["type"] === "Tombstone" && body["id"] === id;
 
 function fingerprintOf(object: Record<string, unknown>): string {
   return createHash("sha256").update(stableStringify(object)).digest("hex");

@@ -30,6 +30,10 @@ function reply(parent = PARENT, root = ROOT) {
 
 class MemoryClaims implements AtThreadBackfillClaims {
   threads = new Set<string>();
+  retries: string[] = [];
+  async retryThreadIn(rootUri: string) {
+    this.retries.push(rootUri);
+  }
   posts = new Map<string, string | null>();
   async claimThread(rootUri: string) {
     if (this.threads.has(rootUri)) return false;
@@ -217,9 +221,33 @@ describe("AtThreadBackfill", () => {
     const reply = "at://did:plc:replyaaaaaaaaaaaaaaaaaaa/app.bsky.feed.post/2";
     const index: AtThreadIndex = { listThread: vi.fn(async () => ({ posts: [root, reply], counts: new Map(), hidden: new Set<string>() })) };
     const { backfill, published } = harness({ index });
-    await backfill.triggerFromRoot(root);
+    await backfill.open(root);
     expect(index.listThread).toHaveBeenCalledWith(root, expect.any(Number));
-    expect(published.map((p) => [p.post.uri, p.route])).toEqual([[reply, "thread"]]);
+    expect(published.map((p) => [p.post.uri, p.route])).toEqual([[root, "root"], [reply, "thread"]]);
+  });
+
+  it("an opened reply brings the posts above it, itself and the answers under it, which a long thread's list leaves out", async () => {
+    const [opened, answer] = [uri(CAROL, "3jzfcijpj2z2c"), uri(DAN, "3jzfcijpj2z2d")];
+    const listThread = vi.fn(async (of: string) => ({ posts: of === ROOT ? [ROOT, PARENT] : [opened, answer], counts: new Map([[opened, { likeCount: 4 }]]), hidden: new Set<string>() }));
+    const { backfill, published, fetchRecord } = harness({ index: { listThread }, records: { [opened]: { status: "found", rev: "3jzfcijpj2z3c", cid: "bafyo", record: reply() } } });
+    expect(await backfill.open(opened)).toBe(4);
+    expect(listThread.mock.calls.map(([of]) => of)).toEqual([ROOT, opened]);
+    expect(published.map((entry) => entry.post.uri)).toEqual([PARENT, ROOT, opened, answer]);
+    expect(published[2]!.post.counts).toEqual({ likeCount: 4 });
+    // The opened post is read once.
+    expect(postCalls(fetchRecord)).toHaveLength(4);
+    expect(await backfill.open("at://did:plc:x/app.bsky.feed.like/1")).toBe(0);
+  });
+
+  it("lists a thread again soon when the index didn't answer, and says when every pass is taken", async () => {
+    const { backfill, claims } = harness({ index: { listThread: async () => { throw new Error("down"); } } });
+    await backfill.open(ROOT);
+    expect(claims.retries).toEqual([ROOT]);
+    const onBusy = vi.fn();
+    const full = new AtThreadBackfill({ fetchRecord: vi.fn(), claims, publish: async () => {}, onBusy, limits: { maxConcurrentPasses: 0 } });
+    expect(await full.triggerFromReply({ did: CAROL, rkey: "3jzfcijpj2z2c", record: reply() })).toBeNull();
+    expect(onBusy).toHaveBeenCalledWith(uri(CAROL, "3jzfcijpj2z2c"));
+    expect(await full.open(ROOT)).toBeNull();
   });
 
   it("reads a quoted post from its author's repo, one step", async () => {
