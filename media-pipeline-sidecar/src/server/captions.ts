@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { openAsBlob } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { fetch } from 'undici';
+import { fetch, type BodyInit } from 'undici';
 import { z } from 'zod';
 import { config } from '../config/config';
 import { logger } from '../logger';
