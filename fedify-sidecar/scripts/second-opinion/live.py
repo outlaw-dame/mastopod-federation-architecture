@@ -54,7 +54,8 @@ if step == "compare":
             hit = stopped(s, per); h = hit & live; said = []
             for judge in judges:
                 if family(judge) == family(name): continue
-                known = h & ~np.isnan(A[judge][:, 5]); said.append(f"{judge} calls {int((known & (A[judge][:, 5] > 0)).sum())}/{int(known.sum())} right")
+                known = h & ~np.isnan(A[judge][:, 5]); yes = known & (A[judge][:, 5] > 0); kinds = np.array(NAMES)[np.nan_to_num(A[judge][:, :5]).argmax(1)]
+                said.append(f"{judge} calls {int(yes.sum())}/{int(known.sum())} right (" + ", ".join(f"{k} {int((yes & (kinds == k)).sum())}" for k in NAMES[1:]) + ")")
             print(f"  [{name}] {per} per 1,000: stops {int(h.sum())}; {', '.join(said)}; marked posts caught " + ", ".join(f"{k} {int((hit & (kind == k)).sum())}/{int((kind == k).sum())}" for k in NAMES[1:]))
     sys.exit()
 ref = A["referee"]; read = ~np.isnan(ref[:, 5]); bad = read & (ref[:, 5] > 0); said = np.array(NAMES)[np.where(read, np.nan_to_num(ref[:, :5]).argmax(1), 0)]
