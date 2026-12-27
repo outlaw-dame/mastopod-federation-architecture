@@ -1,0 +1,50 @@
+name: Captions trial
+on:
+  pull_request:
+    paths: ['captions-sidecar/trial/**', '.github/workflows/captions-trial.yml']
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { mode: parakeet, langs: 'en_us,es_419,de_de,fr_fr,it_it,pt_br,nl_nl,pl_pl,uk_ua,ru_ru,sv_se,da_dk,el_gr,sl_si,lv_lv' }
+          - { mode: turbo, langs: 'en_us,es_419' }
+          - { mode: turbo, langs: 'de_de,fr_fr,uk_ua,ru_ru,sv_se' }
+          - { mode: turbo, langs: 'da_dk,el_gr,sl_si,lv_lv,tr_tr' }
+          - { mode: turbo, langs: 'ar_eg,hi_in,ja_jp,ko_kr,cmn_hans_cn,vi_vn' }
+          - { mode: lid, langs: 'en_us,es_419,de_de,fr_fr,it_it,pt_br,nl_nl,pl_pl,uk_ua,ru_ru,sv_se,da_dk,el_gr,sl_si,lv_lv,tr_tr,ar_eg,hi_in,ja_jp,ko_kr,cmn_hans_cn,vi_vn' }
+    name: ${{ matrix.mode }} ${{ matrix.langs }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with: { node-version: 22 }
+      - name: Fetch the runtime, models and clips
+        working-directory: captions-sidecar/trial
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg >/dev/null
+          npm init -y >/dev/null && npm i --ignore-scripts --save-exact sherpa-onnx-node@2.0.4
+          mkdir -p models
+          hf=https://huggingface.co
+          get() { mkdir -p "$(dirname "$2")"; curl -fsSL --retry 3 -o "$2" "$1"; }
+          get https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx models/silero_vad.onnx
+          case '${{ matrix.mode }}' in
+            parakeet) for f in encoder.int8.onnx decoder.int8.onnx joiner.int8.onnx tokens.txt; do get $hf/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/main/$f models/parakeet/$f; done;;
+            turbo) for f in turbo-encoder.int8.onnx turbo-decoder.int8.onnx turbo-tokens.txt; do get $hf/csukuangfj/sherpa-onnx-whisper-turbo/resolve/main/$f models/turbo/$f; done;;
+            lid) for s in tiny base; do for f in $s-encoder.int8.onnx $s-decoder.int8.onnx; do get $hf/csukuangfj/sherpa-onnx-whisper-$s/resolve/main/$f models/$s/$f; done; done;;
+          esac
+          for l in $(echo '${{ matrix.langs }}' | tr , ' '); do (
+            mkdir -p clips/$l/wav; get $hf/datasets/google/fleurs/resolve/main/data/$l/dev.tsv clips/$l/dev.tsv
+            # The archive is read only as far as its first clips.
+            (curl -fsSL $hf/datasets/google/fleurs/resolve/main/data/$l/audio/dev.tar.gz 2>/dev/null || true) | python3 firstclips.py clips/$l/wav 14
+            ) & done; wait
+          for l in clips/*; do echo "$l $(ls $l/wav | wc -l)"; done
+      - name: Measure
+        working-directory: captions-sidecar/trial
+        run: node measure.mjs '${{ matrix.mode }}' '${{ matrix.langs }}'
