@@ -257,6 +257,46 @@ describe('internal blob API', () => {
     assert.equal(((await meta.json()) as { size: number }).size, result.size);
   });
 
+  test('prepare-source reads a file from our own Pod and says its size; a GIF becomes a video', { skip: ffmpegSkip }, async () => {
+    const dir = await mkdtemp(path.join(tmpDir, 'pod-'));
+    const clip = path.join(dir, 'upright.mp4');
+    execFileSync('ffmpeg', ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=320x180:rate=10:duration=1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', path.join(dir, 'flat.mp4')]);
+    execFileSync('ffmpeg', ['-y', '-v', 'error', '-display_rotation', '90', '-i', path.join(dir, 'flat.mp4'), '-c', 'copy', clip]);
+    const gif = path.join(dir, 'loop.gif');
+    execFileSync('ffmpeg', ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=120x80:rate=5:duration=1', gif]);
+    const files: Record<string, Buffer> = { '/photo': await photo(300, 200, { gps: true }), '/clip': await readFile(clip), '/gif': await readFile(gif), '/page': Buffer.from('<html></html>') };
+    const pod = createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        const file = files[new URL((JSON.parse(body) as { sourceUrl: string }).sourceUrl).pathname];
+        res.statusCode = req.headers.authorization !== 'Bearer pod-token' ? 401 : file ? 200 : 404;
+        res.end(res.statusCode === 200 ? file : '');
+      });
+    });
+    await new Promise<void>((resolve) => pod.listen(0, '127.0.0.1', resolve));
+    const { config } = await import('../src/config/config.ts');
+    const before = { url: config.activityPodsMediaSourceBaseUrl, token: config.activityPodsMediaSourceToken };
+    Object.assign(config, { activityPodsMediaSourceBaseUrl: `http://127.0.0.1:${(pod.address() as { port: number }).port}`, activityPodsMediaSourceToken: 'pod-token' });
+    const prepare = (sourceUrl: unknown) => fetch(`${baseUrl}/internal/blobs/prepare-source`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ sourceUrl }) });
+    const prepared = async (name: string) => (await prepare(`https://pod.example${name}`)).json() as Promise<Record<string, unknown>>;
+    try {
+      const picture = await prepared('/photo');
+      assert.deepEqual([picture.mimeType, picture.width, picture.height, picture.presentation], ['image/webp', 300, 200, undefined]);
+      const video = await prepared('/clip');
+      assert.deepEqual([video.mimeType, video.width, video.height, video.presentation], ['video/mp4', 180, 320, undefined]);
+      const loop = await prepared('/gif');
+      assert.deepEqual([loop.mimeType, loop.width, loop.height, loop.presentation], ['video/mp4', 120, 80, 'gif']);
+      assert.equal((await prepare('https://pod.example/gone')).status, 404);
+      assert.equal((await prepare(undefined)).status, 400);
+      assert.ok([404, 415].includes((await prepare('https://pod.example/page')).status));
+      assert.equal((await fetch(`${baseUrl}/internal/blobs/prepare-source`, { method: 'POST', body: '{}' })).status, 401);
+    } finally {
+      Object.assign(config, { activityPodsMediaSourceBaseUrl: before.url, activityPodsMediaSourceToken: before.token });
+      pod.close();
+    }
+  });
+
   test('delete keeps bytes a canonical asset still uses and removes the rest', async () => {
     const kept = await photo(20, 20);
     const gone = await photo(24, 24);

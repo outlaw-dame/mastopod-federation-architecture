@@ -111,6 +111,7 @@ import { registerAtXrpcRoutes, attachSubscribeReposWebSocket } from "./at-adapte
 import { AtChatProxy, createAppViewProxy, readAppViewAs } from "./at-adapter/xrpc/AtChatProxy.js";
 import { AtNotificationXrpc, HttpAtPodNotificationClient } from "./at-adapter/notifications/AtNotificationXrpc.js";
 import { AtViewerMutes } from "./at-adapter/blocks/AtViewerMutes.js";
+import { registerAtPostMediaRoute } from "./at-adapter/xrpc/AtPostMediaRoute.js";
 import { registerAtChatInternalRoute } from "./at-adapter/xrpc/AtChatInternalRoute.js";
 import { registerAtAdminSubjectStatusRoutes } from "./at-adapter/xrpc/AtAdminSubjectStatusRoutes.js";
 import { registerOAuthRoutes } from "./at-adapter/oauth/OAuthFastifyBridge.js";
@@ -4849,6 +4850,14 @@ async function main() {
             return;
           }
           reply.status(200).send({ ok: true });
+        });
+
+        // The pictures and video of a post that an account's app writes on Bluesky, read from the account's Pod.
+        registerAtPostMediaRoute(app, {
+          token: process.env['ACTIVITYPODS_TOKEN'] ?? '',
+          uploads: blobUploadService,
+          getIdentity: async (canonicalAccountId) => identityRepo ? identityRepo.getByCanonicalAccountId(canonicalAccountId) : null,
+          logger: { error: (meta, message) => logger.error(meta, message) },
         });
 
         // ---- Internal AT session mint (trusted backend-only path) ----

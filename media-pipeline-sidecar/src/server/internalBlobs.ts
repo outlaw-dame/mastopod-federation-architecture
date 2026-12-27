@@ -25,7 +25,9 @@ import {
   renderVideoFileForAtproto,
   RenditionTooLargeError
 } from '../processing/atprotoRenditions';
-import { assertVideoFileWithinLimits } from '../processing/video';
+import { convertGifToMp4, inspectGif } from '../processing/gifVideo';
+import { assertVideoFileWithinLimits, videoDisplaySize } from '../processing/video';
+import { normalizeSourceUrl, tryResolveTrustedActivityPodsSource } from '../ingest/trustedPodSource';
 import { NonRetryableMediaPipelineError } from '../utils/errorHandling';
 import { sha256File } from '../utils/digest';
 import { cleanupWorkerScratchDir, createWorkerScratchDir } from '../utils/tempFiles';
@@ -50,9 +52,14 @@ import { spoolRequestBody } from './spoolBody';
  *   POST   /internal/blobs/<sha256>/quarantine?mimeType=    moves the object out of the
  *   POST   /internal/blobs/<sha256>/unquarantine?mimeType=  public bucket and back (takedowns)
  *   POST   /internal/blobs/prepare?profile=<p>        body = source bytes: stores an ATProto
+ *   POST   /internal/blobs/prepare-source             { sourceUrl }: the same for a file on our own
+ *                                                     Pods, read through the Pod's internal route;
+ *                                                     the file decides the profile, and an opaque
+ *                                                     GIF becomes a video with presentation "gif"
  *   POST   /internal/blobs/<sha256>/prepare?profile=<p>&mimeType=   rendition (see
  *                                                     processing/atprotoRenditions.ts) and
- *                                                     returns { sha256, size, mimeType, url }
+ *                                                     returns { sha256, size, mimeType, url } and
+ *                                                     the width and height where they are known
  *
  * Bytes are stored once at `<sha256>.<ext>` in the public bucket, the same key
  * the pipeline uses for its own processed originals, so a blob that is also an
@@ -67,6 +74,7 @@ import { spoolRequestBody } from './spoolBody';
 
 const BLOB_PATH = /^\/internal\/blobs\/([0-9a-f]{64})(?:\/(meta|quarantine|unquarantine|prepare|publish))?$/;
 const PREPARE_PATH = '/internal/blobs/prepare';
+const PREPARE_SOURCE_PATH = '/internal/blobs/prepare-source';
 const MIME_EXTENSIONS: Record<string, string> = {
   'image/jpeg': 'jpg',
   'image/png': 'png',
@@ -195,6 +203,11 @@ export async function handleInternalBlobs(
         await prepareRendition(response, body.path, body.sha256, mimeType, url.searchParams.get('profile'), dir);
         return true;
       });
+    }
+
+    if (url.pathname === PREPARE_SOURCE_PATH) {
+      if (request.method !== 'POST') return methodNotAllowed(response, 'POST');
+      return await withScratchDir((dir) => preparePodFile(request, response, dir));
     }
 
     const match = BLOB_PATH.exec(url.pathname);
@@ -467,13 +480,54 @@ function methodNotAllowed(response: ServerResponse<IncomingMessage>, allow: stri
   return true;
 }
 
+/** POST /internal/blobs/prepare-source: a Pod's own file, by its address, made ready for an ATProto post. */
+async function preparePodFile(
+  request: IncomingMessage,
+  response: ServerResponse<IncomingMessage>,
+  dir: string
+): Promise<true> {
+  const body = await spoolRequestBody(request, path.join(dir, 'request.json'), 8_192);
+  let sourceUrl: string;
+  try {
+    const given = body ? (JSON.parse(await readFile(body.path, 'utf8')) as { sourceUrl?: unknown }).sourceUrl : undefined;
+    sourceUrl = normalizeSourceUrl(typeof given === 'string' ? given : '');
+  } catch {
+    writeJson(response, 400, { error: 'sourceUrl is required' });
+    return true;
+  }
+  const source = await tryResolveTrustedActivityPodsSource({ sourceUrl }, dir);
+  if (!source) {
+    writeJson(response, 404, { error: 'not-found' });
+    return true;
+  }
+  let file = path.join(dir, 'source.bin');
+  let mimeType = await effectiveMime(file, 'application/octet-stream');
+  if (!mimeType || !/^(?:image|video)\//.test(mimeType)) {
+    writeJson(response, 415, { error: 'unsupported-media-type' });
+    return true;
+  }
+  const sourceSha256 = await sha256File(file);
+  // As when the Pod publishes it (processVideoWorker): ATProto pictures don't move.
+  const asVideo = (await inspectGif(file, mimeType)).publishAs === 'video';
+  if (asVideo) {
+    const converted = path.join(dir, 'gif.mp4');
+    await convertGifToMp4(file, converted);
+    file = converted;
+    mimeType = 'video/mp4';
+  }
+  const profile = mimeType.startsWith('video/') ? 'post-video' : 'post-image';
+  await prepareRendition(response, file, sourceSha256, mimeType, profile, dir, asVideo ? { presentation: 'gif' } : {});
+  return true;
+}
+
 async function prepareRendition(
   response: ServerResponse<IncomingMessage>,
   sourcePath: string,
   sourceSha256: string,
   mimeType: string,
   profile: string | null,
-  dir: string
+  dir: string,
+  extra: { presentation?: 'gif' } = {}
 ): Promise<void> {
   if (!isAtprotoRenditionProfile(profile)) {
     writeJson(response, 400, { error: 'profile must be post-image, external-thumb, profile-image or post-video' });
@@ -493,7 +547,8 @@ async function prepareRendition(
       if (await refusedAsOverVideoLimits(response, sourcePath, mimeType)) return;
       const rendition = await renderVideoFileForAtproto(sourcePath, mimeType, dir);
       const sha256 = await sha256File(rendition.path);
-      await storeRendition(response, { ...rendition, sha256, sourceSha256 }, (key) =>
+      const shown: { width?: number; height?: number } = await videoDisplaySize(rendition.path).catch(() => ({}));
+      await storeRendition(response, { ...rendition, ...extra, ...shown, sha256, sourceSha256 }, (key) =>
         uploadFileToFilebase({ key, filePath: rendition.path, contentType: rendition.mimeType, objectClass: 'canonical-original' }));
       return;
     }
@@ -512,10 +567,10 @@ async function prepareRendition(
 
 async function storeRendition(
   response: ServerResponse<IncomingMessage>,
-  rendition: { sha256: string; sourceSha256: string; size: number; mimeType: string; width?: number; height?: number },
+  rendition: { sha256: string; sourceSha256: string; size: number; mimeType: string; width?: number; height?: number; presentation?: 'gif' },
   upload: (key: string) => Promise<{ key: string; url: string }>
 ): Promise<void> {
-  const { sha256, sourceSha256, size, mimeType, width, height } = rendition;
+  const { sha256, sourceSha256, size, mimeType, width, height, presentation } = rendition;
   if (await isTakenDown(sha256)) {
     writeJson(response, 410, { error: 'taken-down' });
     return;
@@ -525,7 +580,7 @@ async function storeRendition(
   // a local blob so evicting that remote asset never deletes it.
   await trackLocalBlobKey(sha256, renditionKey, 'add');
   const stored = await upload(renditionKey);
-  writeJson(response, 200, { sha256, size, mimeType, width, height, sourceSha256, key: stored.key, url: stored.url });
+  writeJson(response, 200, { sha256, size, mimeType, width, height, presentation, sourceSha256, key: stored.key, url: stored.url });
 }
 
 /**

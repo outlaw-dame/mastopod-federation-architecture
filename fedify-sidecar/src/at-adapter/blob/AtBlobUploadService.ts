@@ -39,6 +39,8 @@ export interface AtBlobUploadService {
   }): Promise<AtBlobRef>;
   /** The same, with the size of the picture that was made, where the pipeline says it. */
   ensureSizedRendition?(input: Parameters<AtBlobUploadService['ensureRendition']>[0]): Promise<SizedBlob>;
+  /** A file on one of our own Pods, ready for a post's embed; null when there is no such file or no pipeline to read it. */
+  ensurePodFile?(did: string, sourceUrl: string): Promise<(SizedBlob & { presentation?: 'gif' }) | null>;
   /**
    * The public URL of the canonical media asset stored under this SHA-256,
    * or null when the store has no such asset or cannot say (no pipeline).
@@ -135,6 +137,17 @@ export class DefaultAtBlobUploadService implements AtBlobUploadService {
       throw new AtMediaDoesNotFitError(input.profile, input.mimeType, input.bytes.byteLength, limit);
     }
     return { blob: await this.ensureBlob({ did: input.did, mediaId: input.sha256 ?? 'inline', mimeType: input.mimeType, bytes: input.bytes }) };
+  }
+
+  async ensurePodFile(did: string, sourceUrl: string): Promise<(SizedBlob & { presentation?: 'gif' }) | null> {
+    const meta = await this.blobStore.preparePodFile?.(did, sourceUrl);
+    if (!meta) return null;
+    if (this.lifecycle) await this.lifecycle.trackTemporary(meta);
+    return {
+      blob: this.blobMapper.toAtBlobRef(meta),
+      ...(meta.width && meta.height ? { width: meta.width, height: meta.height } : {}),
+      ...(meta.presentation ? { presentation: meta.presentation } : {})
+    };
   }
 
   async canonicalAssetUrl(sha256: string, mimeType: string): Promise<string | null> {
