@@ -18,6 +18,7 @@
  *   DISCOVERY_PAPER_FEED_SERVICES  DIDs of feed services run with this architecture, comma separated (default none)
  *   DISCOVERY_TRENDING_MIN_PEOPLE  different people a hashtag needs in a day to trend or be popular (default 5)
  *   DISCOVERY_TRENDING_BLOCKED_TAGS  hashtags never shown as trends, comma separated
+ *   DISCOVERY_REACTED_POSTS   false stops counting likes and boosts that pass through here for popular posts; see ReactedPosts
  *   DISCOVERY_TOPIC_PICTURES  true also reads the picture of a post with few words; measure only logs what that costs (default off)
  *   DISCOVERY_TOPIC_MODEL     true sorts posts and hashtags without a telling hashtag with a language model (default off; see TopicModel),
  *                             and finds the pages that tell the same story (SameStory)
@@ -40,6 +41,7 @@ import { FollowLists } from "./FollowLists.js";
 import { PodcastEpisodes } from "./PodcastEpisodes.js";
 import { podcastSources, type PublicJson } from "./PodcastSources.js";
 import { type PopularPost, PopularPosts } from "./PopularPosts.js";
+import type { ReactedPosts } from "./ReactedPosts.js";
 import type { RelayFeedCounts } from "./RelayFeedCounts.js";
 import type { RelayPostCounts } from "./RelayPostCounts.js";
 import type { RelayTagCounts } from "./RelayTagCounts.js";
@@ -129,6 +131,8 @@ export function createDiscovery(options: {
   tagPostsRedis?: TagPostsRedis | null;
   /** The posts most people liked or reposted across the ATProto relays, for popular posts. */
   relayPosts?: Pick<RelayPostCounts, "top"> | null;
+  /** Posts people reacted to through this server, and what reads their counts from their own, for popular posts. */
+  reactedPosts?: { posts: Pick<ReactedPosts, "top">; ap: ApReader } | null;
   /** The feeds people on the ATProto relays like now, for trending feeds. */
   relayFeeds?: Pick<RelayFeedCounts, "rising"> | null;
   /** Reads the AppView as an account hosted here, for a feed its reader asked to be known to. */
@@ -300,6 +304,7 @@ export function createDiscovery(options: {
       consent,
       appView,
       relayPosts: options.relayPosts,
+      reacted: options.reactedPosts,
       fediverse,
       topics,
       ...(options.profileScreen ? { screen: options.profileScreen } : {}),

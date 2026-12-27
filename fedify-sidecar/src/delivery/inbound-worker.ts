@@ -158,6 +158,8 @@ export interface InboundWorkerConfig {
   atProjection?: {
     projectToCanonical(activity: unknown, actorUri: string): Promise<unknown>;
   };
+  /** Told once of every activity a remote account sent here, relays left out (discovery/ReactedPosts). Never throws. */
+  onReceived?: (activity: Record<string, unknown>, actorUri: string) => void;
   /**
    * Optional injectable canonical event publisher.
    * When provided, called (fault-isolated) after AT projection attempt.
@@ -1912,6 +1914,10 @@ export class InboundWorker {
 
       // Steps 6-6.9 are provider-wide: once per activity, however many local inboxes receive it.
       if (await shouldRunProviderEffects()) {
+        // A relay's Announce passes a post on; it isn't someone's boost.
+        if (!this.isSubscribedRelayActor(verifiedActorUri) && !this.isHashtagRelayActor(verifiedActorUri)) {
+          this.config.onReceived?.(activity, verifiedActorUri);
+        }
         // Step 5.9: a subscribed relay actor may deliver to a shared or user
         // inbox rather than the relay actor's own; hydrate its Announces too.
         const relayResult = this.isSubscribedRelayActor(verifiedActorUri)

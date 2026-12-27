@@ -269,11 +269,18 @@ describe("popular posts", () => {
     uri, likeCount, repostCount: 0, labels: [], author: { did: uri.split("/")[2], handle: "x.example", labels: [], ...author },
     record: { text: "", createdAt: new Date(NOW - 2 * HOUR).toISOString(), ...record }, ...extra,
   });
-  const setup = (options: { served?: FediversePost[]; views?: any[]; hits?: any[]; refuse?: string[]; blocked?: string[]; topics?: any }) => {
+  const setup = (options: { served?: FediversePost[]; views?: any[]; hits?: any[]; refuse?: string[]; blocked?: string[]; topics?: any; own?: Record<string, any>; reactedTo?: string[]; logger?: any }) => {
     const views = options.views ?? [];
     const appView = vi.fn(async (_method: string, params: Record<string, string | string[]>) => ({ posts: views.filter((v) => params["uris"]!.includes(v.uri)) }));
-    const check = async (id: string) => (options.refuse?.includes(id) ? { ok: false, reason: "opt_out_tag" } : { ok: true, account: {} }) as any;
-    const search = vi.fn(async (_params: { index: string; body: Record<string, any> }) => ({ body: { hits: { hits: (options.hits ?? []).map((_source) => ({ _source })) } } }));
+    const check = vi.fn(async (id: string, _options?: { ours?: boolean }) => (options.refuse?.includes(id) ? { ok: false, reason: "opt_out_tag" } : { ok: true, account: {} }) as any);
+    // Like the index: by stated likes, or by address.
+    const search = vi.fn(async ({ body }: { index: string; body: Record<string, any> }) => {
+      const uris = body["query"].bool.filter.find((f: any) => f.terms)?.terms["ap.objectUri"];
+      const hits = (options.hits ?? []).filter((doc) => uris ? uris.includes(doc.ap.objectUri) : (doc.engagement?.likeCount ?? 0) >= 5);
+      return { body: { hits: { hits: hits.map((_source) => ({ _source })) } } };
+    });
+    const read = vi.fn(async ({ url }: { url: string }) => options.own?.[url]
+      ? { ok: true as const, body: options.own[url], finalUrl: url } : { ok: false as const, status: options.own?.[url] === null ? 502 : 404, reason: "remote-status" });
     const bring = vi.fn(async () => undefined);
     const cache = memoryCache();
     const popular = new PopularPosts({
@@ -282,8 +289,10 @@ describe("popular posts", () => {
       relayPosts: { top: async () => views.map((v) => ({ uri: v.uri, people: v.likeCount })) },
       screen: { isDomainBlocked: async (host) => options.blocked?.includes(host) ?? false },
       topics: options.topics,
+      reacted: { posts: { top: async () => options.reactedTo ?? Object.keys(options.own ?? {}) }, ap: { fetch: read } },
+      logger: options.logger,
     });
-    return { popular, appView, bring, search, cache };
+    return { popular, appView, bring, search, cache, check, read };
   };
 
   it("alternates the networks by place, sorts into categories, and has the posts read", async () => {
@@ -346,6 +355,75 @@ describe("popular posts", () => {
       views: [view(native, 100), view(copyOfAda, 500, {}, { bridgyOriginalUrl: "https://a.example/@ada/1" }, { handle: "ada.a.example.ap.brid.gy" })],
     });
     expect((await popular.list(10)).map((p) => [p.uri, p.networks])).toEqual([["https://a.example/ada/1", ["ap", "at"]], [native, ["ap", "at"]]]);
+  });
+
+  describe("made on a Pod here", () => {
+    const POD = "https://pod.example";
+    const people = (n: number, host = POD) => Array.from({ length: n }, (_, i) => `${host}/person${i}`);
+    /** A post as a Pod serves it: its likes and boosts are collections of their own, made when the first comes in. */
+    const pod = (name: string, reactions: { likes?: string[]; shares?: string[]; replies?: string[] }) => {
+      const uri = `${POD}/${name}/data/1`;
+      const own: Record<string, any> = { [uri]: { id: uri, type: "Note" } };
+      for (const [kind, items] of Object.entries(reactions)) {
+        own[uri][kind] = `${uri}/${kind}`;
+        own[`${uri}/${kind}`] = { id: `${uri}/${kind}`, type: "Collection", items: items.length === 1 ? items[0] : items, totalItems: items.length };
+      }
+      const hit = (extra: Record<string, unknown> = {}) => ({
+        ap: { objectUri: uri }, author: { apUri: `${POD}/${name}` }, sourceKind: "local", createdAt: new Date(NOW - HOUR).toISOString(),
+        engagement: { likeCount: 0, repostCount: 0, replyCount: 0 }, text: "", ...extra,
+      });
+      return { uri, own, hit };
+    };
+
+    it("counts with the likes and boosts it has now, on the same terms as any other", async () => {
+      const [liked, few] = [pod("ana", { likes: people(40), shares: people(5, "https://m.example"), replies: people(3) }), pod("bo", { likes: people(4) })];
+      const info = vi.fn();
+      const { popular, check } = setup({
+        served: [ap("ada", 60, 1), ap("ben", 20, 1)], own: { ...liked.own, ...few.own }, hits: [liked.hit(), few.hit()], logger: { info, warn: vi.fn() },
+      });
+      expect((await popular.list(10)).map((p) => p.uri)).toEqual(["https://a.example/ada/1", liked.uri, "https://a.example/ben/1"]);
+      expect(check).toHaveBeenCalledWith(`${POD}/ana`, { ours: true });
+      expect(check).toHaveBeenCalledWith("https://a.example/ada", { ours: false });
+      expect(info).toHaveBeenCalledWith("discovery: popular posts built", { ap: 3, at: 0, ours: 1, reactedTo: 2, countsRead: 2 });
+    });
+
+    it("shows only what the public index has, and asks for nothing when nobody reacted", async () => {
+      const hidden = pod("ana", { likes: people(40) });
+      const { popular, read } = setup({ served: [ap("ada", 60)], own: hidden.own, hits: [] });
+      expect((await popular.list(10)).map((p) => p.uri)).toEqual(["https://a.example/ada/1"]);
+      expect(read).not.toHaveBeenCalled();
+      const quiet = setup({ served: [ap("ada", 60)], hits: [] });
+      await quiet.popular.list(10);
+      expect(quiet.search).toHaveBeenCalledTimes(1);
+    });
+
+    it("is one post when it is on ATProto too, and nobody who reacted on both counts twice", async () => {
+      const post = pod("ana", { likes: [...people(3), ...people(2, "https://m.example")] });
+      const other = atUri(did("a"), 1);
+      const both = setup({ own: post.own, hits: [post.hit({ at: { uri: other } })], views: [view(other, 4, { replyCount: 1 })], served: [ap("six", 7, 1), ap("five", 5, 1)] });
+      // 4 on ATProto, where our 3 may be among them, and 2 of other servers: 6 and a reply. Never 9.
+      expect((await both.popular.list(10)).map((p) => [p.uri, p.networks])).toEqual([["https://a.example/six/1", ["ap"]], [post.uri, ["ap", "at"]], ["https://a.example/five/1", ["ap"]]]);
+
+      const labelled = setup({ own: post.own, hits: [post.hit({ at: { uri: other } })], views: [view(other, 4, { labels: [{ val: "porn" }] })] });
+      expect(await labelled.popular.list(10)).toEqual([]);
+      // Someone else's ATProto post that has a fediverse copy is still ranked on ATProto.
+      const theirs = setup({ own: post.own, hits: [post.hit({ at: { uri: other }, sourceKind: "remote" })], views: [view(other, 90)] });
+      expect((await theirs.popular.list(10)).map((p) => p.uri)).toEqual([other]);
+    });
+
+    it("counts a post of an app on another Pod server that people here reacted to", async () => {
+      const post = pod("ana", { likes: people(9) });
+      const { popular, check } = setup({ own: post.own, hits: [post.hit({ sourceKind: "remote" })] });
+      expect((await popular.list(10)).map((p) => p.uri)).toEqual([post.uri]);
+      expect(check).toHaveBeenCalledWith(`${POD}/ana`, { ours: false });
+    });
+
+    it("isn't left out for long when its Pod didn't answer", async () => {
+      const post = pod("ana", { likes: people(9) });
+      const { popular, cache } = setup({ served: [ap("ada", 60)], own: { ...post.own, [`${post.uri}/likes`]: null }, hits: [post.hit()] });
+      expect((await popular.list(10)).map((p) => p.uri)).toEqual(["https://a.example/ada/1"]);
+      expect(cache.store.size).toBe(0);
+    });
   });
 
   it("takes a claim to be bridged only from the bridge", async () => {

@@ -247,6 +247,7 @@ import { AtIngressRuntime } from "./at-adapter/ingress/AtIngressRuntime.js";
 import { buildAtExternalFirehoseBootstrap, parseAtExternalFirehoseSources } from "./at-adapter/ingress/AtExternalFirehoseBootstrap.js";
 import type { AtThreadBackfill } from "./at-adapter/ingress/AtThreadBackfill.js";
 import { RelayFeedCounts } from "./discovery/RelayFeedCounts.js";
+import { ReactedPosts } from "./discovery/ReactedPosts.js";
 import { RelayPostCounts } from "./discovery/RelayPostCounts.js";
 import { RelayTagCounts } from "./discovery/RelayTagCounts.js";
 import { POSTS_BY_PAGE } from "./discovery/LinkPosts.js";
@@ -1371,6 +1372,16 @@ async function main() {
     // blocks, subject rules and short read cache, each with its own per-domain
     // rate budget (relay volume must never use up the pod's read budget).
     let remoteFetchCacheRedis: Redis | null = null;
+    // Likes and boosts of fediverse posts that pass through here, for popular posts; DISCOVERY_REACTED_POSTS=false turns it off.
+    let reactedPosts: ReactedPosts | null = null;
+    if (!/^(false|off|0|no)$/i.test(process.env["DISCOVERY_REACTED_POSTS"] ?? "")) {
+      remoteFetchCacheRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+      remoteFetchCacheRedis.on("error", (err: Error) =>
+        logger.error("Remote fetch cache Redis error", { error: err.message }),
+      );
+      reactedPosts = new ReactedPosts(remoteFetchCacheRedis as any, { logger });
+    }
+    const observeReaction = (activity: Record<string, unknown>, actorUri: string) => void reactedPosts?.observe(activity, actorUri);
     const createSidecarRemoteFetchService = (opts: {
       rateLimitPrefix: string;
       perDomainPerMinute: number;
@@ -1932,6 +1943,7 @@ async function main() {
         activityPubOutboundDeliveryPolicy,
         sharedInboxCache,
         contentTerms: contentTermScreen,
+        onCommitted: observeReaction,
         // Local public posts are also published to relays that accepted our
         // Follow, so relays can re-share them. AP_RELAY_PUBLISH=false turns
         // this off without dropping the relay subscription itself.
@@ -2109,6 +2121,7 @@ async function main() {
         ...(sidecarActorPaths.size > 0 ? { sidecarActorPaths } : {}),
         inboundIdempotencyGuard,
         announceAggregator,
+        onReceived: observeReaction,
         ...(spamEvaluator ? { spamEvaluator } : {}),
         ...(memoryApWebhook.enabled ? {
           apRemoteWebhookUrl: memoryApWebhook.url,
@@ -2766,6 +2779,19 @@ async function main() {
           cache: remoteFetchCacheRedis as any,
           relayTags: new RelayTagCounts(remoteFetchCacheRedis as any),
           relayPosts: new RelayPostCounts(remoteFetchCacheRedis as any),
+          reactedPosts: reactedPosts && {
+            posts: reactedPosts,
+            ap: createSidecarRemoteFetchService({
+              rateLimitPrefix: "discovery-counts",
+              // Up to four reads a post, and most are of posts on our own Pods.
+              perDomainPerMinute: 240,
+              // A Pod lists everyone who liked a post.
+              maxBytes: 4 * 1024 * 1024,
+              timeoutMs: 5000,
+              // Only the numbers are used, and the post's author is screened as every popular post's is.
+              screenAuthors: false,
+            }),
+          },
           relayTagPosts: new RelayTagPosts(remoteFetchCacheRedis as any),
           relayLinks: new RelayLinkCounts(remoteFetchCacheRedis as any),
           relayLinkPosts: new RelayTagPosts(remoteFetchCacheRedis as any, { by: POSTS_BY_PAGE }),
