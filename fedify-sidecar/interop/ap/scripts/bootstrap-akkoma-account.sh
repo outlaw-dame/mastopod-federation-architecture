@@ -114,6 +114,13 @@ generate_config_if_needed() {
   instance_name_q=$(shell_quote "${INSTANCE_NAME}")
   email_q=$(shell_quote "${EMAIL}")
 
+  # Pleroma (which Akkoma forked) has neither --media-url nor --strip-uploads-metadata;
+  # left out, it takes its defaults. AP_INTEROP_AKKOMA_FLAVOR=pleroma says which one runs.
+  akkoma_only_flags="--media-url https://akkoma/media --strip-uploads-metadata N"
+  if [ "${AP_INTEROP_AKKOMA_FLAVOR:-akkoma}" = "pleroma" ]; then
+    akkoma_only_flags=""
+  fi
+
   # PLEROMA_CONFIG_PATH is set by the Dockerfile; do not unset it here or
   # pleroma_ctl will print "Config path is not declared" on every gen run.
   run_compose run --rm akkoma-app /bin/sh -lc "\
@@ -122,7 +129,7 @@ generate_config_if_needed() {
       --output ${config_path_q} \
       --output-psql ${setup_sql_path_q} \
       --domain akkoma \
-      --media-url https://akkoma/media \
+      ${akkoma_only_flags} \
       --instance-name ${instance_name_q} \
       --admin-email ${email_q} \
       --notify-email ${email_q} \
@@ -137,7 +144,6 @@ generate_config_if_needed() {
       --static-dir /var/lib/akkoma/static \
       --listen-ip 0.0.0.0 \
       --listen-port 4000 \
-      --strip-uploads-metadata N \
       --read-uploads-description N \
       --anonymize-uploads N"
 

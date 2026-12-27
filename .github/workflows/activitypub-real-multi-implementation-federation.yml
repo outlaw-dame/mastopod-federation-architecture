@@ -359,7 +359,7 @@ jobs:
               rm -rf fedify-sidecar/interop/ap/runtime/akkoma
               mkdir -p fedify-sidecar/interop/ap/runtime/akkoma/etc fedify-sidecar/interop/ap/runtime/akkoma/lib
               docker compose -f "${COMPOSE_FILE}" --profile akkoma build akkoma-app
-              AP_INTEROP_AKKOMA_USERNAME="${TARGET_USERNAME}" \
+              AP_INTEROP_AKKOMA_USERNAME="${TARGET_USERNAME}" AP_INTEROP_AKKOMA_FLAVOR="${TARGET}" \
                 fedify-sidecar/interop/ap/scripts/bootstrap-akkoma-account.sh
               ;;
             pixelfed)
