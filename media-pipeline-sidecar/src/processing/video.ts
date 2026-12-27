@@ -353,8 +353,8 @@ export async function probeVideoCodecs(
 /** A video's size as it is shown: a phone records upright video on its side, with a turn noted beside it. */
 export async function videoDisplaySize(inputPath: string): Promise<{ width?: number; height?: number }> {
   const { stdout } = await execFileAsync(getFfprobePath() || 'ffprobe', [
-    '-protocol_whitelist', 'file', '-v', 'error', '-select_streams', 'v:0',
-    '-show_entries', 'stream=width,height:stream_side_data=rotation', '-of', 'json', inputPath
+    // The whole stream: older versions of ffprobe have no name for its side data, where the turn is.
+    '-protocol_whitelist', 'file', '-v', 'error', '-select_streams', 'v:0', '-show_streams', '-of', 'json', inputPath
   ], { timeout: 30_000 });
   const stream = (JSON.parse(stdout) as {
     streams?: Array<{ width?: number; height?: number; side_data_list?: Array<{ rotation?: number }> }>;
