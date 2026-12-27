@@ -2,6 +2,7 @@ import type { CanonicalAttachment, CanonicalFacet } from "../../canonical/Canoni
 import type { CanonicalIntent, CanonicalPostEditIntent } from "../../canonical/CanonicalIntent.js";
 import { canonicalActorIdentityKey } from "../../canonical/CanonicalActorRef.js";
 import { canonicalBlocksToHtml } from "../../text/CanonicalBlocksToHtml.js";
+import { apContentMap } from "../../text/PostLanguage.js";
 import { linkifyHashtagsInHtml } from "../../../utils/markdown.js";
 import { maxLossiness } from "../../canonical/CanonicalWarnings.js";
 import type {
@@ -92,6 +93,7 @@ export class PostEditToApProjector implements CanonicalProjector<ActivityPubProj
       type: intent.content.kind === "article" ? "Article" : "Note",
       attributedTo: actorId,
       content: html,
+      ...apContentMap(intent.content.language, html),
       published: intent.createdAt,
       updated: editedAt,
       to: audience.to,

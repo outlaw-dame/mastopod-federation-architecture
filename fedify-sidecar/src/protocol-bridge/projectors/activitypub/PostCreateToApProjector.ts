@@ -3,6 +3,7 @@ import type { CanonicalAttachment, CanonicalCustomEmoji, CanonicalFacet } from "
 import type { CanonicalIntent, CanonicalPostCreateIntent } from "../../canonical/CanonicalIntent.js";
 import { canonicalActorIdentityKey } from "../../canonical/CanonicalActorRef.js";
 import { canonicalBlocksToHtml } from "../../text/CanonicalBlocksToHtml.js";
+import { apContentMap } from "../../text/PostLanguage.js";
 import { linkifyHashtagsInHtml } from "../../../utils/markdown.js";
 import { maxLossiness } from "../../canonical/CanonicalWarnings.js";
 import type {
@@ -132,6 +133,7 @@ export class PostCreateToApProjector implements CanonicalProjector<ActivityPubPr
       type: intent.content.kind === "article" ? "Article" : "Note",
       attributedTo: actorId,
       content: html,
+      ...apContentMap(intent.content.language, html),
       published: intent.createdAt,
       to: audience.to,
       cc: audience.cc,

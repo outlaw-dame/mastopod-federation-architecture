@@ -2,9 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import { AtprotoWriteGatewayPort } from "../adapters/AtprotoWriteGatewayPort.js";
 import { AtprotoAttachmentMediaResolver } from "../runtime/AtprotoAttachmentMediaResolver.js";
 import { AtprotoToCanonicalTranslator } from "../atproto/AtprotoToCanonicalTranslator.js";
+import { buildAttachments } from "../activitypub/translators/shared.js";
 import { linkedGifEmbed, picturesEmbed } from "../projectors/atproto/post-shared.js";
 import { checkBlobConstraints, findBlobRefs } from "../../at-adapter/blob/AtBlobConstraints.js";
-import { mediaItemsFromAtprotoPost } from "../../search/models/PublicContentMedia.js";
+import { mediaItemsFromActivityPub, mediaItemsFromAtprotoPost } from "../../search/models/PublicContentMedia.js";
 
 const DID = "did:plc:alice";
 const CID = "bafkreidillzadz7fyc23h2ysodwpjh2n2hjdaxadpvye3iwpol3ux4kfyy";
@@ -95,6 +96,16 @@ describe("a GIF picked from a library", () => {
   it("goes to Bluesky as a link to the library, so its file is never copied", () => {
     expect(embed).toEqual({ $type: "app.bsky.embed.external", external: { uri: "https://static.klipy.com/ii/abc/cat.gif?hh=280&ww=498", title: "A cat waves", description: "Alt: A cat waves" } });
     expect(linkedGifEmbed([{ ...gif, alt: null }])).toMatchObject({ external: { title: "GIF", description: "" } });
+  });
+
+  it("keeps its size, as a Pod writes it, and the names of its videos, without which Bluesky's app shows only a link", () => {
+    const url = "https://static.klipy.com/ii/abc/cat.gif?hh=203&ww=200&mp4=aB1&webm=cD2";
+    const note = { type: "Image", mediaType: "image/gif", name: "A cat waves", url, "as:width": 200, "as:height": 203 };
+    const attachments = buildAttachments(note, "https://pod.example/alice/data/1");
+    expect(attachments).toMatchObject([{ width: 200, height: 203 }]);
+    expect(linkedGifEmbed(attachments)).toMatchObject({ external: { uri: url } });
+    expect(linkedGifEmbed(buildAttachments({ ...note, url: gif.url }, "https://pod.example/alice/data/1"))).toMatchObject({ external: { uri: `${gif.url}?hh=203&ww=200` } });
+    expect(mediaItemsFromActivityPub(note)).toMatchObject([{ width: 200, height: 203 }]);
   });
 
   it("is any other file everywhere else, and gives way to a video", () => {
