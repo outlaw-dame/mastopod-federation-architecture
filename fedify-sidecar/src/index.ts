@@ -78,10 +78,11 @@ import {
   OriginReconciliationWorker,
 } from "./delivery/origin-reconciliation-worker.js";
 import { logger } from "./utils/logger.js";
-import { createDiscovery } from "./discovery/createDiscovery.js";
+import type { ProfileScreen } from "./discovery/AccountProfiles.js";
+import { createDiscovery, discoveryAppView, outsideList } from "./discovery/createDiscovery.js";
 import { PackIndex } from "./discovery/PackIndex.js";
 import { registerDiscoveryRoutes } from "./discovery/routes.js";
-import { registerConversationRefreshRoute } from "./federation/conversation-backfill/routes.js";
+import { registerConversationRefreshRoute, registerCountsRefreshRoute } from "./federation/conversation-backfill/routes.js";
 import { registerServerDomainBlockRoute } from "./admin/moderation/server-domain-blocks.js";
 import { FederationBlockService } from "./federation-blocks/FederationBlockService.js";
 import { resolveFederationBlocklistConfig } from "./federation-blocks/config.js";
@@ -249,6 +250,8 @@ import { buildAtExternalFirehoseBootstrap, parseAtExternalFirehoseSources } from
 import type { AtThreadBackfill } from "./at-adapter/ingress/AtThreadBackfill.js";
 import { RelayFeedCounts } from "./discovery/RelayFeedCounts.js";
 import { OwnLinks } from "./discovery/OwnLinks.js";
+import { BridgedReactions } from "./discovery/BridgedReactions.js";
+import { CountsRefresh } from "./discovery/CountsRefresh.js";
 import { OwnPosts } from "./discovery/OwnPosts.js";
 import { ReactedPosts } from "./discovery/ReactedPosts.js";
 import { RelayPostCounts } from "./discovery/RelayPostCounts.js";
@@ -1401,6 +1404,7 @@ async function main() {
     let reactedPosts: ReactedPosts | null = null;
     let ownPosts: OwnPosts | null = null;
     let ownLinks: OwnLinks | null = null;
+    let countsRefresh: CountsRefresh | null = null;
     if (!/^(false|off|0|no)$/i.test(process.env["DISCOVERY_REACTED_POSTS"] ?? "")) {
       remoteFetchCacheRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
       remoteFetchCacheRedis.on("error", (err: Error) =>
@@ -1412,14 +1416,14 @@ async function main() {
     // The hosts of our Pods, which need not be this server's: as set, and as seen on what our accounts commit.
     const ownHosts = new Set([config.domain, process.env["ACTIVITYPODS_PUBLIC_URL"], process.env["ACTIVITYPODS_URL"]].flatMap((value) => hostIn(value) ?? []));
     const isOurs = (uri: string) => ownHosts.has(hostIn(uri) ?? "");
-    const observeReceived = (activity: Record<string, unknown>, actorUri: string) => {
-      void reactedPosts?.observe(activity, actorUri);
+    const observeReceived = (activity: Record<string, unknown>, actorUri: string, here = false) => {
+      void reactedPosts?.observe(activity, actorUri, { here });
       void ownPosts?.observe(activity);
     };
     const observeCommitted = (activity: Record<string, unknown>, actorUri: string) => {
       const host = hostIn(actorUri);
       if (host) ownHosts.add(host);
-      observeReceived(activity, actorUri);
+      observeReceived(activity, actorUri, true);
       void ownLinks?.observe(activity, actorUri);
     };
     const createSidecarRemoteFetchService = (opts: {
@@ -2811,11 +2815,51 @@ async function main() {
           }),
           redis: remoteFetchCacheRedis as any,
           isOurs,
-          pass: async (post, { likes, shares, replies }, options) => (await inboundWorker?.passOwnPost(
-            post, { likeCount: likes.total, repostCount: shares.total, replyCount: replies.total }, options)) ?? false,
+          pass: async (post, counts, options) => (await inboundWorker?.passOwnPost(post, counts, options)) ?? false,
           logger,
         });
       }
+      const userAgent = process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)";
+      // Blocks and subject rules as they stand now, applied to every profile answer (a kept one included).
+      const profileScreen: ProfileScreen = {
+        // Discovery leaves out limited servers too, not only suspended ones.
+        isDomainBlocked: (host) => isExcludedFromDiscovery(host)
+          ? Promise.resolve(true)
+          : queue ? queue.isDomainBlocked(host) : Promise.resolve(false),
+        isSubjectRefused: async ({ url, actorUri, originHost }) => {
+          const decision = await evaluateActivityPubSubjectPolicy(mrfAdminStore, {
+            activityId: url,
+            actorUri,
+            actorWebId: actorUri,
+            originHost,
+          });
+          return decision?.appliedAction === "reject" || decision?.appliedAction === "filter";
+        },
+      };
+      const bridgedCopies = new RedisBridgedCopyStore(remoteFetchCacheRedis as any);
+      const boundedQueue = queue;
+      const bridgedReactions = new BridgedReactions({
+        appView: discoveryAppView(process.env, userAgent),
+        getList: outsideList(userAgent, profileScreen,
+          // Mastodon allows 300 requests in five minutes. All replicas together stay below that.
+          (host) => boundedQueue.checkDomainRateLimit(`bridged-lists:${host}`, 50, 60), logger),
+        cache: remoteFetchCacheRedis as any,
+        onError: (error) => logger.warn("bridged reactions: could not be read", { error: error instanceof Error ? error.message : String(error) }),
+      });
+      countsRefresh = new CountsRefresh({
+        // Allowances of their own, so pages being shown can't use up what a new like is read with.
+        ownAp: createSidecarRemoteFetchService({
+          rateLimitPrefix: "shown-counts-own", perDomainPerMinute: 240, maxBytes: 4 * 1024 * 1024, timeoutMs: 5000, screenAuthors: false,
+        }),
+        ap: createSidecarRemoteFetchService({
+          rateLimitPrefix: "shown-counts", perDomainPerMinute: 60, maxBytes: 1024 * 1024, timeoutMs: 5000, screenAuthors: false,
+        }),
+        redis: remoteFetchCacheRedis as any,
+        isOurs,
+        bridged: { copies: bridgedCopies, reactions: bridgedReactions },
+        pass: async (post, counts) => (await inboundWorker?.passOwnPost(post, counts, { onlyIfKnown: true })) ?? false,
+        logger,
+      });
       try {
         suggestions = createDiscovery({
           content: openSearchReader as any,
@@ -2846,6 +2890,7 @@ async function main() {
             posts: reactedPosts,
             ap: countsAp,
           },
+          bridgedCopies,
           ownLinks,
           isOurs,
           relayTagPosts: new RelayTagPosts(remoteFetchCacheRedis as any),
@@ -2864,23 +2909,9 @@ async function main() {
           bringPost: async ({ protocol, uri }) => protocol === "at" ? atPostReader?.readPost(uri)
             : ownPosts && isOurs(uri) ? ownPosts.bring(uri) : inboundWorker?.readPost(uri),
           hasPost: async ({ protocol, uri }) => (await (protocol === "at" ? atPostReader?.passedOn(uri) : inboundWorker?.passedOn(uri))) ?? false,
-          userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
-          // Blocks and subject rules as they stand now, applied to every profile answer (a kept one included).
-          profileScreen: {
-            // Discovery leaves out limited servers too, not only suspended ones.
-            isDomainBlocked: (host) => isExcludedFromDiscovery(host)
-              ? Promise.resolve(true)
-              : queue ? queue.isDomainBlocked(host) : Promise.resolve(false),
-            isSubjectRefused: async ({ url, actorUri, originHost }) => {
-              const decision = await evaluateActivityPubSubjectPolicy(mrfAdminStore, {
-                activityId: url,
-                actorUri,
-                actorWebId: actorUri,
-                originHost,
-              });
-              return decision?.appliedAction === "reject" || decision?.appliedAction === "filter";
-            },
-          },
+          userAgent,
+          profileScreen,
+          bridgedReactions,
           // Read side of the pack index the search indexer keeps (same Valkey).
           packIndex: /^(false|off|0|no)$/i.test(process.env["DISCOVERY_PACK_INDEX"] ?? "")
             ? null
@@ -2906,6 +2937,9 @@ async function main() {
       token: config.sidecarToken,
       refresh: (postId) => inboundWorker?.refreshConversation(postId) ?? "unavailable",
     });
+
+    // Posts an app shows whose counts it read a while ago.
+    registerCountsRefreshRoute(app, { token: config.sidecarToken, ask: countsRefresh && ((uris) => countsRefresh!.ask(uris)) });
 
     const enableFep3ab2Streaming = (process.env["ENABLE_FEP_3AB2_STREAMING"] ?? "true") !== "false";
     if (enableFep3ab2Streaming) {

@@ -227,12 +227,20 @@ describe("Inbound worker — conversation backfill", () => {
       expect(await worker.passOwnPost(note(), counts, { onlyIfKnown: true })).toBe(true);
       expect(await worker.passOwnPost(note(), counts, { onlyIfKnown: false })).toBe(true);
       expect(received.map(({ headers }) => headers["x-counts-only"])).toEqual(["1", undefined]);
-      expect(received[0]!.body).toMatchObject({ type: "Create", actor: AUTHOR, object: { id: POST } });
+      // Counts go without the words of the post.
+      expect(received[0]!.body).toEqual({ type: "Create", object: { id: POST, type: "Note", attributedTo: AUTHOR } });
+      expect(received[1]!.body).toMatchObject({ type: "Create", actor: AUTHOR, object: { id: POST } });
       expect(JSON.parse(String(received[0]!.headers["x-origin-counts"]))).toMatchObject(counts);
       expect(redpanda.publishToStream2).not.toHaveBeenCalled();
 
       expect(await worker.passOwnPost(note({ to: [`${AUTHOR}/followers`], cc: [] }), counts, { onlyIfKnown: true })).toBe(false);
       expect(received).toHaveLength(2);
+      // As a Pod keeps a bare note from another app: it says nothing of its audience, but its counts can be passed on.
+      const bare = note({ to: undefined, cc: undefined });
+      expect(await worker.passOwnPost(bare, counts, { onlyIfKnown: false })).toBe(false);
+      expect(await worker.passOwnPost(bare, counts, { onlyIfKnown: true })).toBe(true);
+      expect(await worker.passOwnPost({ ...bare, attributedTo: "https://elsewhere.example/users/x" }, counts, { onlyIfKnown: true })).toBe(false);
+      expect(received).toHaveLength(3);
       status = 500;
       expect(await worker.passOwnPost(note(), counts, { onlyIfKnown: true })).toBe(false);
     } finally {

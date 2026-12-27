@@ -14,12 +14,14 @@ export function didOfBridgedActor(actorUri: string): string | null {
   }
 }
 
+/** Bridgy's copy of an ATProto post: this, and the original's address. */
+export const BRIDGED_POST = `https://${BRIDGY_BSKY_HOST}/convert/ap/`;
+
 /** Bridgy's copy of an ATProto post to the original's address; null for any other post. */
 export function originalOfBridgedPost(uri: string): string | null {
-  const prefix = `https://${BRIDGY_BSKY_HOST}/convert/ap/`;
-  if (!uri.startsWith(prefix)) return null;
+  if (!uri.startsWith(BRIDGED_POST)) return null;
   try {
-    const original = decodeURIComponent(uri.slice(prefix.length));
+    const original = decodeURIComponent(uri.slice(BRIDGED_POST.length));
     return /^at:\/\/did:(?:plc|web):[a-zA-Z0-9.:%-]+\/app\.bsky\.feed\.post\/[a-zA-Z0-9._:~-]+$/u.test(original) ? original : null;
   } catch {
     return null;
