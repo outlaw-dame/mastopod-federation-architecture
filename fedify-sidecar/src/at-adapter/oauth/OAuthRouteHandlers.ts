@@ -353,6 +353,17 @@ export function registerOAuthRouteHandlers(app: FastifyInstance, opts: OAuthRout
       if (!session) {
         throw new OAuthError('access_denied', 401, 'Authenticated user session is invalid or expired');
       }
+      // Only the account's own full sign-in may grant an app access. An
+      // app-password session is itself a limited app grant: letting it approve
+      // would let an app widen its own access (for example to DMs or identity).
+      if (session.scope !== 'full') {
+        audit(req, 'oauth.authorize.decision', 'failure', {
+          decision,
+          reason: 'session_not_full',
+          requestUriHash: toHash(requestUri),
+        });
+        throw new OAuthError('access_denied', 403, 'Approving an app requires a full sign-in, not an app password');
+      }
 
       const result = await authorizationServer.authorize({
         requestUri,
