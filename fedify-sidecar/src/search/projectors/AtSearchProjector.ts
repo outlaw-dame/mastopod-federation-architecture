@@ -35,6 +35,7 @@ import {
   type StandardSitePublicationFetcher,
   type StandardSitePublicationStore,
 } from './StandardSiteProjection.js';
+import { languageCodes } from '../../discovery/Languages.js';
 
 /**
  * Self-label that asks for an account's or a post's content not to be shown
@@ -299,7 +300,7 @@ export class AtSearchProjector {
           text: record.text || '',
           sourceSafety: atContentSafety(record),
           createdAt: record.createdAt || event.emittedAt || new Date().toISOString(),
-          langs: record.langs,
+          langs: record.langs ? languageCodes(record.langs) : undefined,
           tags: tags.length > 0 ? tags : undefined,
           emojis: emojis.length > 0 ? emojis : undefined
         },

@@ -20,6 +20,7 @@ import type { CanonicalProvenance } from "../../canonical/CanonicalEnvelope.js";
 import { buildCanonicalIntentId } from "../../idempotency/CanonicalIntentIdBuilder.js";
 import type { TranslationContext } from "../../ports/ProtocolBridgePorts.js";
 import { htmlToCanonicalBlocks } from "../../text/HtmlToCanonicalBlocks.js";
+import { languageOfApObject } from "../../text/PostLanguage.js";
 import { normalizeHashtag } from "../../../utils/hashtags.js";
 import { fetchOpenGraph } from "../../../utils/opengraph.js";
 import { cleanText } from "../../../utils/textSanitize.js";
@@ -374,7 +375,7 @@ async function buildCanonicalPostIntent(
       summary: objectSummary ?? null,
       plaintext,
       html: objectContent || null,
-      language: asString(activity.object["contentMapLang"]) ?? null,
+      language: languageOfApObject(activity.object),
       blocks,
       facets: mergedFacets,
       customEmojis,
@@ -470,7 +471,7 @@ async function buildCanonicalPostEditIntent(
       summary: objectSummary ?? null,
       plaintext,
       html: objectContent || null,
-      language: asString(activity.object["contentMapLang"]) ?? null,
+      language: languageOfApObject(activity.object),
       blocks,
       facets: mergedFacets,
       customEmojis,

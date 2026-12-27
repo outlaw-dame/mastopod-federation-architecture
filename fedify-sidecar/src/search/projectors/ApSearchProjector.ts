@@ -29,6 +29,7 @@ import {
   normalizePublicSearchConsent,
   resolvePublicSearchConsent,
 } from '../../utils/searchConsent.js';
+import { languageCodes } from '../../discovery/Languages.js';
 
 export class ApSearchProjector {
   /** Object types indexed from a Tier 2 hydrated relay Announce. */
@@ -224,7 +225,7 @@ export class ApSearchProjector {
         ...(page ? { url: page } : {}),
         sourceSafety: apContentSafety(object),
         createdAt: object.published || activity.published || new Date().toISOString(),
-        langs: object.contentMap ? Object.keys(object.contentMap) : undefined,
+        langs: object.contentMap ? languageCodes(Object.keys(object.contentMap)) : undefined,
         tags
       },
       relations,
