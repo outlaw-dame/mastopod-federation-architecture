@@ -26,6 +26,9 @@ services:
       LEMMY_CONFIG_LOCATION: /config/config.hjson
       # Release builds refuse to federate with hosts on private addresses; the interop network is one.
       DANGER_FEDERATION_ALLOW_LOCAL_IP: "1"
+      # Lemmy's sender looks for servers to send to every 60 s; this makes it every second, so a server Lemmy
+      # has just met gets its own sender at once (crates/federate, used by Lemmy's own federation tests).
+      LEMMY_TEST_FAST_FEDERATION: "1"
       RUST_LOG: warn,lemmy_server=info,lemmy_apub=info,activitypub_federation=info
     volumes:
       - ./runtime/lemmy/config.hjson:/config/config.hjson:ro

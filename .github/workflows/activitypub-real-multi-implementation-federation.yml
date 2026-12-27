@@ -512,6 +512,14 @@ jobs:
           SEMAPPS_REDIS_TRANSPORTER_URL: redis://127.0.0.1:6379/12
         run: |
           set -euo pipefail
+          if [ "${TARGET}" = lemmy ]; then
+            # Lemmy starts sending to a server it has just met from its newest queued activity, so what it
+            # queued for that server before then (here, the Accept of the first follow) is never sent. A
+            # first follow from a throwaway Pod introduces the Pod's server; the proof uses the second.
+            AP_FEDERATION_RUN_ID="${GITHUB_RUN_ID}-${TARGET}-native-introduce" \
+              node scripts/activitypub-federation-follow-proof.js native "${TARGET_ACTOR_URI}" > /dev/null || true
+            sleep 5
+          fi
           AP_FEDERATION_RUN_ID="${GITHUB_RUN_ID}-${TARGET}-native" \
             node scripts/activitypub-federation-follow-proof.js native "${TARGET_ACTOR_URI}" \
             | tee "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-origin.log"
