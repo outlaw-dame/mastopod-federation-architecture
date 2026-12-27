@@ -6,7 +6,8 @@
  * Here, a reaction to one of our posts (or its undoing, or a reply) has the post read from its Pod a moment later, and
  * its counts passed on. The app takes them for a post it has, and leaves others alone.
  *
- * Several reactions within DELAY_MS cost one read. Only public posts are passed on. To know which post an undone like
+ * Several reactions within DELAY_MS cost one read, a post that keeps getting them is read every GAP_MS, and at most
+ * MAX_READING posts are read at once, so that nobody can keep the Pods busy with likes. Only public posts are passed on. To know which post an undone like
  * was about, the like's address (hashed) is kept with the post's for a while.
  */
 import { createHash } from "node:crypto";
@@ -16,6 +17,10 @@ import { reactionTarget } from "./ReactedPosts.js";
 
 /** The Pod files a reaction with the post just after it lets us know of it. */
 const DELAY_MS = 5000;
+const GAP_MS = 30_000;
+/** One that couldn't be read is tried once more: a like taken back would else show until the next one. */
+const RETRY_MS = 60_000;
+const MAX_READING = 4;
 const MAX_WAITING = 1000;
 const REMEMBER_SECONDS = 30 * 24 * 60 * 60;
 
@@ -28,6 +33,8 @@ const reactionKey = (id: string) => `discovery:own-reactions:v1:${createHash("sh
 
 export class OwnPosts {
   private readonly waiting = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly readAt = new Map<string, number>();
+  private reading = 0;
 
   constructor(private readonly deps: {
     ap: ApReader;
@@ -36,7 +43,6 @@ export class OwnPosts {
     isOurs: (uri: string) => boolean;
     /** Sends a public post with its counts to the app; `onlyIfKnown`: just the counts, of a post it has. False when it didn't arrive. */
     pass: (post: Record<string, unknown>, counts: OriginCounts, options: { onlyIfKnown: boolean }) => Promise<boolean>;
-    delayMs?: number;
     logger?: { warn(message: string, meta?: Record<string, unknown>): void };
   }) {}
 
@@ -44,7 +50,7 @@ export class OwnPosts {
   async observe(raw: unknown): Promise<void> {
     try {
       const uri = await this.postOf(raw);
-      if (uri && this.deps.isOurs(uri)) this.readSoon(uri);
+      if (uri && this.deps.isOurs(uri)) this.readSoon(uri, Math.max(DELAY_MS, (this.readAt.get(uri) ?? 0) + GAP_MS - Date.now()));
     } catch (error) {
       this.warn(error);
     }
@@ -66,7 +72,8 @@ export class OwnPosts {
     const target = reactionTarget(activity);
     if (target) {
       const id = httpsUrl(activity!["id"]);
-      if (id && this.deps.isOurs(target)) await this.deps.redis.set(reactionKey(id), target, "EX", REMEMBER_SECONDS);
+      // Other servers send the whole like when they undo it.
+      if (id && this.deps.isOurs(id) && this.deps.isOurs(target)) await this.deps.redis.set(reactionKey(id), target, "EX", REMEMBER_SECONDS);
       return target;
     }
     const type = asArray(activity?.["type"])[0];
@@ -84,19 +91,27 @@ export class OwnPosts {
     return null;
   }
 
-  private readSoon(uri: string): void {
+  private readSoon(uri: string, delay: number, again = false): void {
     if (this.waiting.has(uri) || this.waiting.size >= MAX_WAITING) return;
     const timer = setTimeout(() => {
       this.waiting.delete(uri);
-      void this.read(uri, true);
-    }, this.deps.delayMs ?? DELAY_MS);
+      if (this.reading >= MAX_READING) return this.readSoon(uri, DELAY_MS, again);
+      this.readAt.delete(uri);
+      this.readAt.set(uri, Date.now());
+      if (this.readAt.size > MAX_WAITING) this.readAt.delete(this.readAt.keys().next().value!);
+      this.reading += 1;
+      void this.read(uri, true).then((passed) => {
+        this.reading -= 1;
+        if (!passed && !again) this.readSoon(uri, RETRY_MS, true);
+      });
+    }, delay);
     timer.unref?.();
     this.waiting.set(uri, timer);
   }
 
   private async read(uri: string, onlyIfKnown: boolean): Promise<boolean> {
     try {
-      const found = await readOriginPost(this.deps.ap, uri);
+      const found = await readOriginPost(this.deps.ap, uri, { fresh: true });
       return found ? await this.deps.pass(found.post, found.counts, { onlyIfKnown }) : false;
     } catch (error) {
       this.warn(error);

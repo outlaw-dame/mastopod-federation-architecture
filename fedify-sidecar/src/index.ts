@@ -2792,7 +2792,10 @@ async function main() {
       });
       if (reactedPosts) {
         ownPosts = new OwnPosts({
-          ap: countsAp,
+          // An allowance of its own: a flood of likes can't use up what popular posts are read with.
+          ap: createSidecarRemoteFetchService({
+            rateLimitPrefix: "own-post-counts", perDomainPerMinute: 240, maxBytes: 4 * 1024 * 1024, timeoutMs: 5000, screenAuthors: false,
+          }),
           redis: remoteFetchCacheRedis as any,
           isOurs,
           pass: async (post, { likes, shares, replies }, options) => (await inboundWorker?.passOwnPost(

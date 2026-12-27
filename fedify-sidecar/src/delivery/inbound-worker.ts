@@ -2671,7 +2671,8 @@ export class InboundWorker {
     const verdict = typeof post["id"] === "string" ? verifyOriginPost(post["id"], post) : null;
     if (!verdict?.ok) return false;
     const requestId = `own:${verdict.post.objectId}`;
-    if (await this.conversationBackfillSink(requestId).screen(verdict.post)) return false;
+    // Counts alone add no post, so there is nothing to screen.
+    if (!options.onlyIfKnown && await this.conversationBackfillSink(requestId).screen(verdict.post)) return false;
     return this.forwardToMemory(originFetchedCreate(verdict.post), { requestId, source: "own-post", counts, onlyIfKnown: options.onlyIfKnown });
   }
 

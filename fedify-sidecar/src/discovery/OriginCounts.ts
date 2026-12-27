@@ -32,9 +32,10 @@ export async function readOriginCounts(ap: ApReader, postUri: string): Promise<O
   return (await readOriginPost(ap, postUri))?.counts ?? null;
 }
 
-/** The same, with the post. */
-export async function readOriginPost(ap: ApReader, postUri: string): Promise<{ post: Record<string, unknown>; counts: OriginCounts } | null> {
-  const fetched = await ap.fetch({ url: postUri });
+/** The same, with the post. `fresh`: not as it was up to a minute ago (RemoteFetchService keeps answers that long). */
+export async function readOriginPost(ap: ApReader, postUri: string, { fresh = false }: { fresh?: boolean } = {}): Promise<{ post: Record<string, unknown>; counts: OriginCounts } | null> {
+  const get = (url: string) => ap.fetch({ url, ...(fresh ? { bypassCache: true } : {}) });
+  const fetched = await get(postUri);
   const post = fetched.ok ? record(fetched.body) : null;
   if (!post || post["id"] !== postUri) return null;
   const read = async (name: "likes" | "shares" | "replies"): Promise<OriginCount | null> => {
@@ -43,7 +44,7 @@ export async function readOriginPost(ap: ApReader, postUri: string): Promise<{ p
     if (stated) return stated;
     const url = httpsUrl(typeof collection === "string" ? collection : record(collection)?.["id"]);
     if (!url || !sameOrigin(url, postUri)) return NONE;
-    const answer = await ap.fetch({ url });
+    const answer = await get(url);
     if (!answer.ok) return answer.status === 404 || answer.status === 410 ? NONE : null;
     return countOf(record(answer.body) ?? {}, postUri) ?? NONE;
   };

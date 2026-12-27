@@ -37,7 +37,7 @@ export function pagesInHtml(html: string): string[] {
     if (page && mayBeArticle(page) && found.size < MAX_LINKS_PER_POST) found.add(page);
   };
   const text = html.slice(0, 50_000);
-  for (const [tag] of text.matchAll(/<a\s[^>]*>/giu)) {
+  for (const [tag] of text.matchAll(/<a\s[^<>]*>/giu)) {
     if (/\b(?:mention|hashtag)\b/iu.test(attribute(tag, "class")) || /\btag\b/iu.test(attribute(tag, "rel"))) continue;
     add(attribute(tag, "href"));
   }
@@ -58,7 +58,8 @@ export class OwnLinks {
       const activity = record(raw);
       const post = record(activity?.["object"]);
       const uri = httpsUrl(post?.["id"]);
-      if (asArray(activity?.["type"])[0] !== "Create" || !post || !uri) return;
+      // A Pod's posts are under its owner's address: nobody can count or list another's.
+      if (asArray(activity?.["type"])[0] !== "Create" || !post || !uri?.startsWith(`${author}/`)) return;
       // An unlisted post, or one behind a warning, is not for lists.
       if (!asArray(post["to"]).some((to) => PUBLIC.has(String(to))) || post["sensitive"] === true || post["summary"]) return;
       const content = typeof post["content"] === "string" ? post["content"] : "";

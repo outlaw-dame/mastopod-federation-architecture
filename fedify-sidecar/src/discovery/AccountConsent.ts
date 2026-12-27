@@ -31,7 +31,7 @@ export interface DiscoveryCache {
 
 /** The sidecar's RemoteFetchService, signed as the instance actor. */
 export interface ApReader {
-  fetch(request: { url: string; accept?: string }): Promise<
+  fetch(request: { url: string; accept?: string; bypassCache?: boolean }): Promise<
     | { ok: true; body?: unknown; finalUrl: string }
     | { ok: false; status: number; reason: string }
   >;

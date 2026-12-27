@@ -37,11 +37,11 @@ describe("the counts of our own posts", () => {
       [POST]: { id: POST, type: "Note", likes: `${POST}/likes` },
       [`${POST}/likes`]: { type: "Collection", items: ["https://pod.example/bo", "https://m.example/users/cy"] },
     };
-    const fetch = vi.fn(async ({ url }: { url: string }) => documents[url]
+    const fetch = vi.fn(async ({ url }: { url: string; bypassCache?: boolean }) => documents[url]
       ? { ok: true as const, body: documents[url], finalUrl: url } : { ok: false as const, status: 404, reason: "remote-status" });
     const pass = vi.fn(async (_post: Record<string, unknown>, _counts: unknown, _options: { onlyIfKnown: boolean }) => true);
     const own = new OwnPosts({ ap: { fetch } as any, redis: memory(), isOurs: (uri) => uri.startsWith("https://pod.example/"), pass });
-    return { own, pass };
+    return { own, pass, fetch };
   }
 
   it("are read once a moment after reactions, whichever server they come from", async () => {
@@ -67,9 +67,41 @@ describe("the counts of our own posts", () => {
     ]) {
       pass.mockClear();
       await own.observe(activity);
-      await vi.advanceTimersByTimeAsync(5000);
+      await vi.advanceTimersByTimeAsync(30_000);
       expect(pass, JSON.stringify(activity)).toHaveBeenCalledOnce();
     }
+  });
+
+  it("are read afresh, a busy post at most twice a minute, and again when that failed", async () => {
+    const { own, pass, fetch } = setup();
+    const like = () => own.observe({ type: "Like", object: POST });
+    await like();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(fetch.mock.calls.every(([request]) => request.bypassCache)).toBe(true);
+    await like();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(pass).toHaveBeenCalledTimes(1);
+    pass.mockResolvedValue(false);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(pass).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(pass).toHaveBeenCalledTimes(3);
+  });
+
+  it("are read a few posts at a time, and all in the end", async () => {
+    let [reading, most] = [0, 0];
+    const fetch = vi.fn(async ({ url }: { url: string }) => {
+      most = Math.max(most, reading += 1);
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      reading -= 1;
+      return { ok: true as const, body: { id: url, type: "Note" }, finalUrl: url };
+    });
+    const pass = vi.fn(async () => true);
+    const own = new OwnPosts({ ap: { fetch } as any, redis: memory(), isOurs: () => true, pass });
+    for (let i = 0; i < 30; i += 1) await own.observe({ type: "Like", object: `https://pod.example/ana/data/${i}` });
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(most).toBe(4);
+    expect(pass).toHaveBeenCalledTimes(30);
   });
 
   it("are left alone for other servers' posts, and for what isn't a reaction", async () => {
@@ -92,6 +124,9 @@ describe("links in a post's HTML", () => {
     expect(pagesInHtml(`<p><a class="u-url mention" href="https://pod.example/bo">@bo</a> <a href='https://a.example/tags/x' rel="tag">#x</a>
       <a rel="nofollow" href="https://www.news.example/tides?a=1&amp;utm_source=x">look</a> <a href="https://news.example">home</a></p>`)).toEqual([`${PAGE}?a=1`]);
     expect(pagesInHtml(`Look: ${PAGE}, or ${PAGE}/.`)).toEqual([PAGE]);
+    const start = performance.now();
+    pagesInHtml("<a ".repeat(20_000));
+    expect(performance.now() - start).toBeLessThan(200);
     expect(pagesInHtml("<a href=\"javascript:alert(1)\">x</a>")).toEqual([]);
   });
 });
@@ -118,6 +153,8 @@ describe.skipIf(!url)("links shared here, with Valkey", () => {
     await share("bo", 3);
     await share("cy", 4, { to: ["https://pod.example/cy/followers"], cc: [PUBLIC] });
     await share("di", 5, { summary: "warning" });
+    // Someone else's post.
+    await share("ed", 6, { id: "https://pod.example/bo/data/7" });
     expect(await links.top(10)).toEqual([{ page: PAGE, people: 2 }]);
     expect((await links.posts(PAGE, 10)).map(({ uri }) => uri).sort()).toEqual(["https://pod.example/ana/data/1", "https://pod.example/ana/data/2", "https://pod.example/bo/data/3"].sort());
     now += 30 * 3_600_000;
