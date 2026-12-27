@@ -106,8 +106,8 @@ jobs:
             remote_version: WAFRN main of 2026-12-26 (codeberg.org/wafrn/wafrn-backend sha256:8223bc91c926d2d8508fc0fec13ca47858e22fed28a00758bff8270ed0f94958)
     env:
       FEDERATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      # ActivityPods master of 2026-12-27; repin to newer master as it moves.
-      ACTIVITYPODS_SHA: 'b9fe47bc0b18728d3270d11d71babd5b1ba31992'
+      # activity-pods #807 (quotes both ways, Mastodon's deletes) on master of 2026-12-27; repin to master once it merges.
+      ACTIVITYPODS_SHA: 'cd3c9a984177ba323f9393bd99b3726abb7cfa3d'
       PIXELFED_SHA: 'e33026a9e5334d2c124a7321f8b15d4329b8961f'
       PIXELFED_IMAGE: ap-pixelfed:e33026a9e5334d2c124a7321f8b15d4329b8961f
       COMPOSE_FILE: fedify-sidecar/interop/ap/docker-compose.ap-interop.yml

@@ -10,6 +10,7 @@ if (!evidencePath || !originPath || !targetHost) {
 
 const MAX_EVIDENCE_BYTES = 10 * 1024 * 1024;
 const EXPECTED_SIGNED_HEADERS = '(request-target) host date digest';
+const EXPECTED_RFC9421_COMPONENTS = '@method @target-uri content-digest';
 
 const origin = JSON.parse(fs.readFileSync(originPath, 'utf8'));
 if (origin.ok !== true || origin.mode !== 'external' || origin.durableHandoffQueued !== true || origin.nativeRemotePostSuppressed !== true) {
@@ -158,11 +159,22 @@ for (const row of rows) {
     const date = result.outHeaders?.Date;
     const bodySha256Base64 = createHash('sha256').update(requestItem.body.bytes, 'utf8').digest('base64');
     if (keyId !== expectedKeyId) return;
-    if (typeof signature !== 'string' || !signature.includes(`keyId="${keyId}"`)) return;
-    if (!signature.includes(`headers="${EXPECTED_SIGNED_HEADERS}"`)) return;
-    if (typeof date !== 'string' || !Number.isFinite(Date.parse(date))) return;
-    if (digest !== `SHA-256=${bodySha256Base64}` || result.meta?.bodySha256Base64 !== bodySha256Base64) return;
-    if (result.meta?.signedHeaders !== EXPECTED_SIGNED_HEADERS || result.meta?.algorithm !== 'rsa-sha256') return;
+    if (typeof signature !== 'string') return;
+    if (result.meta?.bodySha256Base64 !== bodySha256Base64) return;
+    const signatureInput = result.outHeaders?.['Signature-Input'];
+    if (typeof signatureInput === 'string') {
+      // RFC 9421, which the sidecar tries first: the Content-Digest (RFC 9530) must be the body's.
+      if (!signatureInput.includes(`keyid="${keyId}"`)) return;
+      if (result.meta?.signedHeaders !== EXPECTED_RFC9421_COMPONENTS || result.meta?.algorithm !== 'rsa-v1_5-sha256') return;
+      if (result.outHeaders?.['Content-Digest'] !== `sha-256=:${bodySha256Base64}:`) return;
+    } else {
+      // draft-cavage, the fallback for servers that refuse RFC 9421.
+      if (!signature.includes(`keyId="${keyId}"`)) return;
+      if (!signature.includes(`headers="${EXPECTED_SIGNED_HEADERS}"`)) return;
+      if (typeof date !== 'string' || !Number.isFinite(Date.parse(date))) return;
+      if (digest !== `SHA-256=${bodySha256Base64}`) return;
+      if (result.meta?.signedHeaders !== EXPECTED_SIGNED_HEADERS || result.meta?.algorithm !== 'rsa-sha256') return;
+    }
     matches.push({
       requestId: requestItem.requestId,
       actorUri,
@@ -171,7 +183,8 @@ for (const row of rows) {
       activityId,
       bodySha256Base64,
       keyId,
-      signedHeaders: result.meta?.signedHeaders || null
+      signedHeaders: result.meta?.signedHeaders || null,
+      format: typeof signatureInput === 'string' ? 'rfc9421' : 'draft-cavage'
     });
   });
 }
