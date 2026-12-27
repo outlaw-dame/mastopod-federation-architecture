@@ -12,7 +12,7 @@
  */
 import { createHash } from "node:crypto";
 import { type ApReader, asArray, httpsUrl, record } from "./AccountConsent.js";
-import { type OriginCounts, readOriginPost } from "./OriginCounts.js";
+import { type PodCounts, readPodCounts } from "./CountsRefresh.js";
 import { reactionTarget } from "./ReactedPosts.js";
 
 /** The Pod files a reaction with the post just after it lets us know of it. */
@@ -42,8 +42,8 @@ export class OwnPosts {
     /** Whether an address is on a Pod here. */
     isOurs: (uri: string) => boolean;
     /** Sends a public post with its counts to the app; `onlyIfKnown`: just the counts, of a post it has. False when it didn't arrive. */
-    pass: (post: Record<string, unknown>, counts: OriginCounts, options: { onlyIfKnown: boolean }) => Promise<boolean>;
-    logger?: { warn(message: string, meta?: Record<string, unknown>): void };
+    pass: (post: Record<string, unknown>, counts: PodCounts, options: { onlyIfKnown: boolean }) => Promise<boolean>;
+    logger?: { info?(message: string, meta?: Record<string, unknown>): void; warn(message: string, meta?: Record<string, unknown>): void };
   }) {}
 
   /** Looks at an activity that passes through here. Never throws, and nothing need wait for it. */
@@ -111,8 +111,10 @@ export class OwnPosts {
 
   private async read(uri: string, onlyIfKnown: boolean): Promise<boolean> {
     try {
-      const found = await readOriginPost(this.deps.ap, uri, { fresh: true });
-      return found ? await this.deps.pass(found.post, found.counts, { onlyIfKnown }) : false;
+      const found = await readPodCounts(this.deps.ap, uri);
+      const passed = found ? await this.deps.pass(found.post, found.counts, { onlyIfKnown }) : false;
+      if (found) this.deps.logger?.info?.("own posts: counts read", { ...found.counts, passed });
+      return passed;
     } catch (error) {
       this.warn(error);
       return false;

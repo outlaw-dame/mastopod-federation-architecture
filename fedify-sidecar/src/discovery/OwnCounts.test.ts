@@ -52,7 +52,7 @@ describe("the counts of our own posts", () => {
     await vi.advanceTimersByTimeAsync(5000);
     expect(pass).toHaveBeenCalledOnce();
     expect(pass.mock.calls[0]![0]["id"]).toBe(POST);
-    expect(pass.mock.calls[0]![1]).toMatchObject({ likes: { total: 2 } });
+    expect(pass.mock.calls[0]![1]).toMatchObject({ likeCount: 2, outsideLikeCount: 1 });
     expect(pass.mock.calls[0]![2]).toEqual({ onlyIfKnown: true });
   });
 
