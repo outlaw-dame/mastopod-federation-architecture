@@ -49,15 +49,27 @@ token_for() {
         "PGPASSWORD=\"\$POSTGRES_PASSWORD\" psql -U misskey -d misskey -tAc \"select token from \\\"user\\\" where username='${USERNAME}' and host is null;\"" \
         | tr -d '[:space:]'
       ;;
-    akkoma|lemmy) ;; # a password login, in prove-interactions.cjs
+    akkoma|lemmy|gotosocial) ;; # a password login, in prove-interactions.cjs
+    friendica)
+      # Friendica's API takes HTTP Basic: give the account a password made for this run, never printed.
+      friendica_password=$(openssl rand -hex 24)
+      compose exec -T -u www-data friendica-app php bin/console.php user password "${USERNAME}" "${friendica_password}" >/dev/null
+      printf 'basic:%s:%s' "${USERNAME}" "${friendica_password}"
+      ;;
     *) fail "no API token recipe for ${TARGET}" ;;
   esac
 }
 
 REMOTE_ACTOR="${TARGET_ACTOR_URI:?TARGET_ACTOR_URI}"
-LOGIN=""; PASSWORD=""
+LOGIN=""; PASSWORD=""; SIGN_IN=""
 case "${TARGET}" in
   mastodon) FAMILY=mastodon-api; BASE=https://mastodon; SKIP="" ;;
+  friendica) FAMILY=mastodon-api; BASE=https://friendica.test; SKIP="" ;;
+  # GoToSocial has no password grant: the token comes through its sign-in page.
+  gotosocial)
+    FAMILY=mastodon-api; BASE=https://gotosocial; SKIP=""; SIGN_IN=page
+    LOGIN="${AP_INTEROP_GOTOSOCIAL_EMAIL:-${USERNAME}@gotosocial}"; PASSWORD="${AP_INTEROP_GOTOSOCIAL_PASSWORD:-InteropPassword!123}"
+    ;;
   akkoma)
     FAMILY=mastodon-api; BASE=https://akkoma; SKIP=""
     LOGIN="${USERNAME}"; PASSWORD="${AP_INTEROP_AKKOMA_PASSWORD:-InteropPassword!123}"
@@ -79,6 +91,7 @@ token=$(token_for)
 AP_INTEROP_REMOTE_TOKEN="${token}" \
 AP_INTEROP_REMOTE_LOGIN="${LOGIN}" \
 AP_INTEROP_REMOTE_PASSWORD="${PASSWORD}" \
+AP_INTEROP_REMOTE_SIGN_IN="${SIGN_IN}" \
 AP_INTEROP_CA="${WORKSPACE}/fedify-sidecar/interop/ap/runtime/certs/rootCA.crt" \
 AP_INTEROP_SKIP="${SKIP}" \
   node "${SCRIPT_DIR}/prove-interactions.cjs" "${FAMILY}" "${BASE}" "${REMOTE_ACTOR}" "${POD_ACTOR}" "${POD_DATASET}"

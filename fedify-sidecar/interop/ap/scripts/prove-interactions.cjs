@@ -55,7 +55,7 @@ function remoteHttp(baseUrl) {
   const [routerHost, routerPort] = (process.env.AP_INTEROP_ROUTER_HOST || '127.0.0.1:443').split(':');
   const ca = process.env.AP_INTEROP_CA ? fs.readFileSync(process.env.AP_INTEROP_CA) : undefined;
   let token = process.env.AP_INTEROP_REMOTE_TOKEN || '';
-  const call = function call(method, path, body, { form = false, authInBody = false, accept = 'application/json' } = {}) {
+  const call = function call(method, path, body, { form = false, authInBody = false, accept = 'application/json', cookie = '', noAuth = false } = {}) {
     return new Promise((resolve, reject) => {
       let payload;
       const headers = { host: base.host, accept };
@@ -65,7 +65,11 @@ function remoteHttp(baseUrl) {
         headers['content-type'] = form ? 'application/x-www-form-urlencoded' : 'application/json';
         headers['content-length'] = payload.length;
       }
-      if (token && !authInBody) headers.authorization = `Bearer ${token}`;
+      // A token of the form basic:<user>:<password> is sent as HTTP Basic (Friendica's API takes it).
+      if (token && !authInBody && !noAuth) {
+        headers.authorization = token.startsWith('basic:') ? `Basic ${Buffer.from(token.slice(6)).toString('base64')}` : `Bearer ${token}`;
+      }
+      if (cookie) headers.cookie = cookie;
       const req = https.request(
         { host: routerHost, port: Number(routerPort || 443), servername: base.hostname, ca, method, path, headers, timeout: 30_000 },
         res => {
@@ -75,7 +79,7 @@ function remoteHttp(baseUrl) {
           res.on('end', () => {
             let json = null;
             try { json = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
-            resolve({ status: res.statusCode, json, text: text.slice(0, 600) });
+            resolve({ status: res.statusCode, json, text: text.slice(0, 600), body: text, headers: res.headers });
           });
         }
       );
@@ -87,6 +91,45 @@ function remoteHttp(baseUrl) {
   };
   call.setToken = value => { token = value; };
   return call;
+}
+
+// An OAuth token through the sign-in page (GoToSocial allows no password grant): register an app, sign in with
+// the account's email and password, approve the app on the authorize page, and trade the out-of-band code.
+async function signInGrant(call) {
+  const email = process.env.AP_INTEROP_REMOTE_LOGIN;
+  const password = process.env.AP_INTEROP_REMOTE_PASSWORD;
+  if (!email || !password) return;
+  const redirect = 'urn:ietf:wg:oauth:2.0:oob';
+  const app = ok2xx(await call('POST', '/api/v1/apps', { client_name: 'ap-interop', redirect_uris: redirect, scopes: 'read write' }, { noAuth: true }), 'app registration');
+  const jar = new Map();
+  const keep = res => {
+    for (const line of [].concat(res.headers?.['set-cookie'] || [])) {
+      const [pair] = line.split(';');
+      const at = pair.indexOf('=');
+      if (at > 0) jar.set(pair.slice(0, at).trim(), pair.slice(at + 1).trim());
+    }
+    return res;
+  };
+  const cookie = () => [...jar].map(([k, v]) => `${k}=${v}`).join('; ');
+  const authorize = `/oauth/authorize?${new URLSearchParams({ client_id: app.client_id, redirect_uri: redirect, response_type: 'code', scope: 'read write' })}`;
+  keep(await call('GET', authorize, undefined, { accept: 'text/html', cookie: cookie(), noAuth: true }));
+  const signIn = keep(await call('POST', '/auth/sign_in', { username: email, password }, { form: true, accept: 'text/html', cookie: cookie(), noAuth: true }));
+  if (signIn.status >= 400) throw new Error(`sign-in: HTTP ${signIn.status}`);
+  keep(await call('GET', authorize, undefined, { accept: 'text/html', cookie: cookie(), noAuth: true }));
+  const approved = keep(await call('POST', '/oauth/authorize', {}, { form: true, accept: 'text/html', cookie: cookie(), noAuth: true }));
+  let page = approved;
+  for (let hops = 0; hops < 3 && page.status >= 300 && page.status < 400 && page.headers?.location; hops += 1) {
+    const next = new URL(page.headers.location, 'https://remote.invalid');
+    page = keep(await call('GET', `${next.pathname}${next.search}`, undefined, { accept: 'text/html', cookie: cookie(), noAuth: true }));
+  }
+  const code = (page.body || '').match(/<code>([^<]+)<\/code>/)?.[1] || new URL(page.headers?.location || 'https://x.invalid', 'https://x.invalid').searchParams.get('code');
+  if (!code) throw new Error(`the authorize page gave no code (HTTP ${page.status})`);
+  const grant = ok2xx(
+    await call('POST', '/oauth/token', { grant_type: 'authorization_code', code: code.trim(), client_id: app.client_id, client_secret: app.client_secret, redirect_uri: redirect }, { noAuth: true }),
+    'code grant'
+  );
+  if (!grant?.access_token) throw new Error('the server gave no access token');
+  call.setToken(grant.access_token);
 }
 
 // An OAuth token by the password grant (Akkoma, Pleroma and others that allow it), when no token was given.
@@ -486,7 +529,10 @@ async function main(argv) {
   const remoteActor = httpsUrl(remoteActorArg, 'remote actor');
   const webId = httpsUrl(webIdArg, 'webId');
   const call = remoteHttp(httpsUrl(remoteBase, 'remote base'));
-  if (!process.env.AP_INTEROP_REMOTE_TOKEN && family === 'mastodon-api') await passwordGrant(call);
+  if (!process.env.AP_INTEROP_REMOTE_TOKEN && family === 'mastodon-api') {
+    if (process.env.AP_INTEROP_REMOTE_SIGN_IN === 'page') await signInGrant(call);
+    else await passwordGrant(call);
+  }
   const remote = family === 'misskey-api' ? misskeyApi(call) : family === 'lemmy-api' ? lemmyApi(call) : mastodonApi(call);
 
   const results = [];
