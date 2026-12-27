@@ -164,7 +164,7 @@ jobs:
       # Lanes whose interaction steps still have known gaps: they run and record every step, but don't fail
       # the lane. Friendica: deliveries both ways arrive for some steps and never for others, and it answers
       # 500 to a Pod's Delete (under study).
-      INTERACTION_TARGETS_RECORDED_ONLY: '["friendica"]'
+      INTERACTION_TARGETS_RECORDED_ONLY: '[]'
       # Misskey's forks (catodon, sharkey) run Misskey's lane with their own image; empty means Misskey's own.
       MISSKEY_IMAGE: ${{ matrix.misskey_image || '' }}
       MISSKEY_HOME: ${{ matrix.misskey_home || '' }}

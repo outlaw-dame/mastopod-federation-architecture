@@ -66,7 +66,12 @@ case "${TARGET}" in
   mastodon) FAMILY=mastodon-api; BASE=https://mastodon; SKIP="" ;;
   # Friendica sends and takes in activities from a worker queue that runs each minute (bootstrap sets it).
   # Its API serves a deleted post until a later job removes it, so a delete is read from the account's timeline.
-  friendica) FAMILY=mastodon-api; BASE=https://friendica.test; SKIP=""; STEP_SECONDS=100; DELETE_SEEN=account-list ;;
+  # Its Mastodon API edits a post without setting its `edited` time, and Friendica sends an edit only when that
+  # time changes (Item::update), so an edit made through that API never leaves the server: nothing to receive.
+  friendica)
+    FAMILY=mastodon-api; BASE=https://friendica.test; SKIP="server-edit-reaches-pod"; STEP_SECONDS=150
+    DELETE_SEEN=account-list
+    ;;
   # GoToSocial has no password grant: the token comes through its sign-in page.
   gotosocial)
     # GoToSocial 0.21 has no quote posts: it marks its own posts author-only to quote and shows no quotes.

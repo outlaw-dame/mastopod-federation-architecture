@@ -36,9 +36,11 @@ For the targets in `INTERACTION_TARGETS`, [`prove-interactions.sh`](./scripts/pr
 | Misskey | all it supports, both modes | edits both ways (Misskey has no edits) |
 | GoToSocial 0.21 | all it supports, both modes | quotes and quote approval (GoToSocial has no quote posts yet) |
 | Lemmy | all 10, both modes | follows of the Pod, reposts, quotes |
-| Friendica | recorded, not required | some deliveries arrive late (up to 75 s) or not at all in both directions, and it answers 500 to a Pod's Delete; under study |
+| Friendica | all it supports, both modes | its edits to the Pod (Friendica's Mastodon API edits a post without setting its `edited` time, and Friendica sends an edit only when that time changes, so the edit never leaves the server) |
 
-Most steps took 1 to 2 s; the slowest were Lemmy's (up to 30 s) and Friendica's.
+Most steps took 1 to 2 s; the slowest were Lemmy's (up to 30 s) and Friendica's (up to 60 s, its queue's interval).
+
+Friendica needed three changes. Its worker daemon runs in its own container, where the web process can't wake it, so queued deliveries waited for its cron timer: 5 minutes by default, set to 1 minute in the test. It reads a QuoteRequest's quote only from an embedded quoting post of type Note and failed the request without one, so the Pod now sends its public quoting post in the QuoteRequest, as Mastodon does (activity-pods#807; followers-only and direct posts still send only the id). Its `statuses/:id` keeps serving a deleted post until a later job removes it, so the Pod's delete is read from the Pod account's timeline there. The Pod also read Friendica's Delete wrongly: it fetched the embedded Tombstone as if it were an id (fixed in #807).
 
 What the steps found and fixed: in ActivityPods (activity-pods#807) quote policies and quote terms, Mastodon's public-only Deletes, quote requests both ways and community Announces; in the sidecar, draft-cavage signatures for servers not known to verify RFC 9421, since Pixelfed answers 200 to an RFC 9421 signature it can't read and drops the activity.
 
