@@ -18,9 +18,31 @@ The lanes run ActivityPods itself at the commit pinned in `ACTIVITYPODS_SHA` in 
 | PeerTube | `chocobozzz/peertube:v9.0.0` image index digest `sha256:dfe4cfa6604ff73ccbf1ed1c20cbf18e9eb997881f906f350ad9b820b0a5e45b` | accepted `actorFollow` row from the exact remote actor to the local channel `interop_channel`; other direction: a new video reaches the Pod, and the Pod's reply is a `videoComment` row | Covered both ways: native and sidecar |
 | WriteFreely | `ghcr.io/writefreely/writefreely:v0.17.3` image index digest `sha256:cf82aaddd1de1618c3a6c6804810b88d7799977f763671ac877b67e47502c784` (SQLite) | `remotefollows` row joining the exact remote actor and the local blog `interop`; other direction: a new blog post reaches the Pod | Covered both ways: native and sidecar. Local WriteFreely coverage, never write.as coverage |
 | WAFRN | `main` of 2026-12-26: `codeberg.org/wafrn/wafrn-backend:main` image digest `sha256:8223bc91c926d2d8508fc0fec13ca47858e22fed28a00758bff8270ed0f94958` (Codeberg publishes no version tags and deletes old images; 2026.12.02's digest was gone on Dec 26) | accepted `follows` row joining the exact remote actor and the local user `interop`; other direction: a WAFRN post reaches the Pod, WAFRN's follow of the Pod is accepted, and the Pod's post is a WAFRN `posts` row | Covered both ways: native and sidecar |
+| Pleroma | source tag `v2.10.0` from git.pleroma.social (commit printed in the build log), run in Akkoma's service | accepted `following_relationships` row, as for Akkoma | Covered: native and sidecar |
+| Catodon | `codefloe.com/catodon/catodon:26.12.3`, run in Misskey's lane | `following` row, as for Misskey | Covered: native and sidecar |
+| Sharkey | `registry.activitypub.software/transfem-org/sharkey:latest` (digest in the evidence), run in Misskey's lane | `following` row, as for Misskey | Covered: native and sidecar |
+| Lemmy | `dessalines/lemmy:0.19.22` | accepted `community_follower` row for the exact remote actor and the local community `interop` | Covered: native and sidecar |
 | Micro.blog | hosted service | None available to this repository | Externally blocked; requires an isolated paid hosted microblog, ActivityPub identity, credentials, and a durable inbound-follower verification surface |
 | write.as | hosted service | None available to this repository | Externally blocked; requires an isolated federated blog and a durable inbound-follower verification surface |
 | Bandwagon | package commit `2ae1237360e9aaa28adc21ece59f727fdac1af75`; Emissary `v0.7.0` commit `c775bb854763f9c7dfb9a8cc966567aeee4bf7b3` | None | Externally blocked; not reported as federation coverage |
+
+## Posts, edits, deletes, likes, reposts and quotes (December 27, 2026)
+
+For the targets in `INTERACTION_TARGETS`, [`prove-interactions.sh`](./scripts/prove-interactions.sh) runs fifteen steps in both modes, each through the server's own client API and the Pod's own outbox and inbox: the server finds and follows the Pod's account; a Pod post reaches the server; the server's like, repost and quote reach the Pod, and the Pod approves the quote (FEP-044f); a Pod edit reaches the server; a server post reaches the Pod; the Pod's like, repost and quote reach the server, with the quote approved there; the server's edit and delete reach the Pod; the Pod's delete reaches the server. A community server (Lemmy) runs ten: posts, replies, votes, edits and deletes both ways, since a community can't be followed back, reposted or quoted. A step a server can't do is reported as unsupported, not passed.
+
+| Target | Result | Unsupported |
+| --- | --- | --- |
+| Mastodon, Akkoma, Pleroma, Catodon, Sharkey | all 15, both modes | none |
+| Misskey | all it supports, both modes | edits both ways (Misskey has no edits) |
+| GoToSocial 0.21 | all it supports, both modes | quotes and quote approval (GoToSocial has no quote posts yet) |
+| Lemmy | all 10, both modes | follows of the Pod, reposts, quotes |
+| Friendica | recorded, not required | some deliveries arrive late (up to 75 s) or not at all in both directions, and it answers 500 to a Pod's Delete; under study |
+
+Most steps took 1 to 2 s; the slowest were Lemmy's (up to 30 s) and Friendica's.
+
+What the steps found and fixed: in ActivityPods (activity-pods#807) quote policies and quote terms, Mastodon's public-only Deletes, quote requests both ways and community Announces; in the sidecar, draft-cavage signatures for servers not known to verify RFC 9421, since Pixelfed answers 200 to an RFC 9421 signature it can't read and drops the activity.
+
+Not yet run: Iceshrimp.NET (the way to get a client token in a test lab is not confirmed) and PieFed (built from source, and it refuses private addresses unless in debug mode).
 
 ## What the lanes needed from ActivityPods master
 
