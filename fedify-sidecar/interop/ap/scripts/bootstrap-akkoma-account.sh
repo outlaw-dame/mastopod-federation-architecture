@@ -116,14 +116,15 @@ generate_config_if_needed() {
 
   # Pleroma (which Akkoma forked) has neither --media-url nor --strip-uploads-metadata;
   # left out, it takes its defaults. AP_INTEROP_AKKOMA_FLAVOR=pleroma says which one runs.
+  # Pleroma asks --strip-uploads-location in their place; any prompt left is answered with its default.
   akkoma_only_flags="--media-url https://akkoma/media --strip-uploads-metadata N"
   if [ "${AP_INTEROP_AKKOMA_FLAVOR:-akkoma}" = "pleroma" ]; then
-    akkoma_only_flags=""
+    akkoma_only_flags="--strip-uploads-location N"
   fi
 
   # PLEROMA_CONFIG_PATH is set by the Dockerfile; do not unset it here or
   # pleroma_ctl will print "Config path is not declared" on every gen run.
-  run_compose run --rm akkoma-app /bin/sh -lc "\
+  printf '\n\n\n\n\n\n\n\n\n\n' | run_compose run --rm -T akkoma-app /bin/sh -lc "\
     exec /opt/akkoma/bin/pleroma_ctl instance gen \
       --force \
       --output ${config_path_q} \
