@@ -4,10 +4,12 @@
  * Two headlines belong together when all of this is so:
  *   - they are in the same language, one of those this was tried on;
  *   - EmbeddingGemma 2 (ModelProcess) puts them at least ALIKE close;
- *   - they share at least SHARED telling words: long ones, numbers, abbreviations.
- * On 714 headlines of 26 December 2026 in these languages, with Google News's grouping as the answer, that was right for
- * 99% of the pairs and found 31% of those there were. A wrong pair misleads and a missing one doesn't, so the line is
- * drawn high. Two larger open language models, asked about the pairs just below it, only confirmed some and are not used.
+ *   - they share at least SHARED telling words (long ones, numbers, abbreviations), and those are at least SHARED_PART of
+ *     all their telling words. Without the second, headlines about one war, race or club were joined on its name alone.
+ * On 1,421 headlines of 27 December 2026 in these languages, with Google News's grouping as the answer, that was right for
+ * 98% of the pairs (91% without SHARED_PART) and found 20% of those there were (32%). SHARED_PART was chosen on the same
+ * headlines; rules this strict were right for about 98% on stories they weren't chosen on. A wrong pair misleads and a
+ * missing one doesn't, so the line is drawn high. Two larger open language models, asked about the pairs just below it, only confirmed some and are not used.
  *
  * A page joins a story only when it matches every page in it, so a chain of neighbours can't tie two events together.
  *
@@ -23,6 +25,7 @@ export const MAX_STORY_PAGES = 60;
 export const MAX_HEADLINE = 300;
 const ALIKE = 0.94;
 const SHARED = 2;
+const SHARED_PART = 0.2;
 const LANGUAGES: ReadonlySet<string> = new Set(["de", "en", "es", "fr", "ja", "pt"]);
 /** Longer than a page stays in a list. */
 const KEEP_SECONDS = 2 * 24 * 60 * 60;
@@ -129,7 +132,7 @@ function sameEvent(a: Page, b: Page): boolean {
   if (a.language !== b.language || sameSite(a.site, b.site)) return false;
   let shared = 0;
   for (const word of a.words) if (b.words.has(word)) shared += 1;
-  if (shared < SHARED) return false;
+  if (shared < SHARED || shared < SHARED_PART * (a.words.size + b.words.size - shared)) return false;
   let alike = 0;
   for (let i = 0; i < DIMENSIONS; i += 1) alike += a.vector[i]! * b.vector[i]!;
   return alike >= ALIKE;
