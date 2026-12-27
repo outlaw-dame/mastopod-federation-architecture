@@ -107,11 +107,14 @@ describe("UnprojectedRecordWriteGateway", () => {
         },
         AUTH,
       );
-    // The record exists first, so both writes below are plain replacements.
-    await put("2.0.0");
-    most = 0;
+    // Two first puts of a missing record: both succeed, one creating it and the other replacing it.
+    const [one, two] = await Promise.all([put("2.0.1"), put("2.0.2")]);
+    expect(one.cid).toMatch(/^bafy/);
+    expect(two.cid).toMatch(/^bafy/);
+    // The blob work and commits never overlapped (each first try leaves one prepare without a release).
     running = 0;
-    await Promise.all([put("2.0.1"), put("2.0.2")]);
+    most = 0;
+    await Promise.all([put("2.0.3"), put("2.0.4")]);
     expect(most).toBe(1);
     expect(keys.size).toBe(0);
   });

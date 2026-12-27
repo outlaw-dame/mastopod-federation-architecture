@@ -109,34 +109,39 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
     const value = this.value(input.record, collection);
     // putRecord makes the record when it isn't there, as the reference PDS does; the shard's update needs one there.
     // A swapRecord naming a CID says the record must exist, so only an unconditioned put falls back to a create.
-    try {
-      return await this.write(
-        auth,
-        {
-          action: "update",
-          collection,
-          rkey: input.rkey,
-          value,
-          ...(input.swapRecord !== undefined
-            ? { swapRecord: input.swapRecord }
-            : {}),
-        },
-        input.swapCommit,
-      );
-    } catch (error) {
-      if (
-        !(error instanceof PodRepoError) ||
-        error.error !== "RecordNotFound" ||
-        input.swapRecord !== undefined
-      ) {
-        throw error;
+    // One lock covers both tries, so two first puts of a record don't both miss it and then collide on the create.
+    return this.locked(`${auth.did} ${collection}/${input.rkey}`, async () => {
+      try {
+        return await this.write(
+          auth,
+          {
+            action: "update",
+            collection,
+            rkey: input.rkey,
+            value,
+            ...(input.swapRecord !== undefined
+              ? { swapRecord: input.swapRecord }
+              : {}),
+          },
+          input.swapCommit,
+          true,
+        );
+      } catch (error) {
+        if (
+          !(error instanceof PodRepoError) ||
+          error.error !== "RecordNotFound" ||
+          input.swapRecord !== undefined
+        ) {
+          throw error;
+        }
+        return this.write(
+          auth,
+          { action: "create", collection, rkey: input.rkey, value },
+          input.swapCommit,
+          true,
+        );
       }
-      return this.write(
-        auth,
-        { action: "create", collection, rkey: input.rkey, value },
-        input.swapCommit,
-      );
-    }
+    });
   }
 
   public async deleteRecord(
@@ -213,8 +218,11 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
       swapRecord?: string;
     },
     swapCommit: string | undefined,
+    holdsLock = false,
   ): Promise<AtWriteResult> {
-    const result = await this.commit(auth, write, swapCommit);
+    const result = holdsLock
+      ? await this.commitUnlocked(auth, write, swapCommit)
+      : await this.commit(auth, write, swapCommit);
     const written = result.results[0];
     return {
       uri: written?.uri ?? `at://${auth.did}/${write.collection}/${write.rkey}`,
