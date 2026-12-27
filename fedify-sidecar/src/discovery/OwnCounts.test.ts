@@ -163,6 +163,24 @@ describe.skipIf(!url)("links shared here, with Valkey", () => {
     expect(await links.top(10)).toEqual([]);
   });
 
+  it("leave out a post that asks to stay out of search, also when an edit says so", async () => {
+    const links = new OwnLinks(redis as any, { now: () => NOW });
+    const say = (type: string, more: object) => links.observe({
+      type, object: { id: "https://pod.example/ana/data/1", type: "Note", to: [PUBLIC], content: `<a href="${PAGE}">x</a>`, ...more },
+    }, "https://pod.example/ana");
+    const optOuts = [{ noindex: true }, { tag: [{ type: "Hashtag", name: "#NoIndex" }] }, { searchableBy: ["https://pod.example/ana/followers"] }, { "toot:indexable": false }];
+    for (const optOut of optOuts) {
+      await say("Create", optOut);
+      expect([await links.posts(PAGE, 10), await links.top(10)], JSON.stringify(optOut)).toEqual([[], []]);
+    }
+    for (const optOut of optOuts) {
+      await say("Update", { searchableBy: PUBLIC });
+      expect(await links.posts(PAGE, 10)).toHaveLength(1);
+      await say("Update", optOut);
+      expect(await links.posts(PAGE, 10), JSON.stringify(optOut)).toEqual([]);
+    }
+  });
+
   it("follow a post that is edited or deleted", async () => {
     const links = new OwnLinks(redis as any, { now: () => NOW });
     const [ana, other] = ["https://pod.example/ana", "https://news.example/other"];

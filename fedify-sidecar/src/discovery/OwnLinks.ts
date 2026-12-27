@@ -11,6 +11,7 @@ import { asArray, httpsUrl, record } from "./AccountConsent.js";
 import { pageKey } from "./LinkPosts.js";
 import type { PeopleCountsRedis } from "./PeopleCounts.js";
 import { mayBeArticle, pageOf } from "./SharedLinks.js";
+import { AS_PUBLIC, audienceIncludesPublic, getSearchableBy, hasPublicSearchOptOut } from "../utils/searchConsent.js";
 
 const WINDOW_MS = 2 * 60 * 60 * 1000;
 const WINDOWS = 12;
@@ -19,7 +20,6 @@ const MAX_PAGES = 1000;
 const POSTS_SECONDS = 7 * 24 * 60 * 60;
 const POSTS_PER_PAGE = 30;
 const MAX_LINKS_PER_POST = 4;
-const PUBLIC = new Set(["https://www.w3.org/ns/activitystreams#Public", "as:Public", "Public"]);
 
 export interface OwnLinksRedis extends PeopleCountsRedis {
   get(key: string): Promise<string | null>;
@@ -53,9 +53,11 @@ export function pagesInHtml(html: string): string[] {
 
 const entryOf = (uri: string, author: string): string => JSON.stringify([uri, author]);
 
-/** The pages a post counts for. An unlisted post, or one behind a warning, is not for lists. */
+/** The pages a post counts for. An unlisted post, one behind a warning, or one that asks to stay out of search is not for lists. */
 function pagesOf(post: Record<string, unknown>): string[] {
-  if (!asArray(post["to"]).some((to) => PUBLIC.has(String(to))) || post["sensitive"] === true || post["summary"]) return [];
+  if (!audienceIncludesPublic(post["to"]) || post["sensitive"] === true || post["summary"]) return [];
+  const searchableBy = getSearchableBy(post);
+  if (hasPublicSearchOptOut(post) || (searchableBy.length > 0 && !searchableBy.includes(AS_PUBLIC))) return [];
   return pagesInHtml(typeof post["content"] === "string" ? post["content"] : "");
 }
 
