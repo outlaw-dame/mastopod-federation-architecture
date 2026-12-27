@@ -1,6 +1,8 @@
 /**
  * app.bsky.* reads passed on to Bluesky's AppView, as a PDS does for the Bluesky app.
  */
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { createAppViewProxy, readAppViewAs, sessionMayUseAppView, type AtChatProxy } from '../AtChatProxy.js';
@@ -59,6 +61,63 @@ describe('AppView pipethrough', () => {
     expect((upstream.init.headers as Record<string, string>)['atproto-accept-labelers']).toContain('did:plc:ar7c4by46qjdydhdevvrndac');
     expect(answer.status).toBe(200);
     expect(answer.headers['atproto-repo-rev']).toBe('3l');
+  });
+
+  describe('feedback to a feed', () => {
+    const build = () => {
+      const seen: string[] = [];
+      const signServiceAuth = vi.fn(async () => ({ token: 't' }));
+      const answer = (doc: string, id: string) => async (input: string | URL | Request) => {
+        const url = String(input);
+        seen.push(url);
+        return url === doc
+          ? new Response(JSON.stringify({ id, service: [{ id: '#bsky_fg', type: 'BskyFeedGenerator', serviceEndpoint: 'https://feeds.example' }] }))
+          : new Response('{}', { headers: { 'content-type': 'application/json' } });
+      };
+      const make = (doc: string, id: string) => createAppViewProxy({
+        signServiceAuth,
+        fetchImpl: vi.fn(async () => { throw new Error('not for a feed server'); }) as unknown as typeof fetch,
+        feedFetchImpl: answer(doc, id) as unknown as typeof fetch,
+      });
+      return { make, seen, signServiceAuth };
+    };
+    const send = (proxy: AtChatProxy, target: string, nsid = 'app.bsky.feed.sendInteractions', extra = {}) =>
+      proxy.handle({ method: 'POST', nsid, rawQuery: '', body: { interactions: [] }, headers: { 'atproto-proxy': target }, session: session(extra) });
+
+    it.each([
+      ['did:web:feeds.example', 'https://feeds.example/.well-known/did.json'],
+      [`did:plc:${'a'.repeat(24)}`, `https://plc.directory/did:plc:${'a'.repeat(24)}`],
+    ])('goes to the server of any feed: %s', async (did, doc) => {
+      const { make, seen, signServiceAuth } = build();
+      expect((await send(make(doc, did), `${did}#bsky_fg`)).status).toBe(200);
+      expect(seen).toEqual([doc, 'https://feeds.example/xrpc/app.bsky.feed.sendInteractions']);
+      expect(signServiceAuth).toHaveBeenCalledWith(expect.objectContaining({ aud: did, lxm: 'app.bsky.feed.sendInteractions' }));
+    });
+
+    it('takes no other method, service id or session there', async () => {
+      const { make, seen, signServiceAuth } = build();
+      const proxy = make('https://feeds.example/.well-known/did.json', 'did:web:feeds.example');
+      expect((await send(proxy, 'did:web:feeds.example#bsky_fg', 'app.bsky.feed.getTimeline')).status).toBe(400);
+      expect((await send(proxy, 'did:web:feeds.example#bsky_appview')).status).toBe(400);
+      expect((await send(proxy, 'did:web:feeds.example:8080#bsky_fg')).status).toBe(400);
+      expect((await send(proxy, 'did:web:feeds.example#bsky_fg', undefined, { oauthScopes: ['atproto'] })).status).toBe(403);
+      expect(seen).toEqual([]);
+      expect(signServiceAuth).not.toHaveBeenCalled();
+    });
+
+    it('never reaches an inside address', async () => {
+      // A server that would answer: an address written out is never looked up, so the socket's own check never sees it.
+      let reached = 0;
+      const inside = createServer((_, res) => { reached += 1; res.end('{}'); }).on('connection', () => { reached += 1; });
+      await new Promise<void>((resolve) => { inside.listen(0, '127.0.0.1', resolve); });
+      const { port } = inside.address() as AddressInfo;
+      const signServiceAuth = async () => ({ token: 't' });
+      expect((await send(createAppViewProxy({ signServiceAuth }), 'did:web:localhost#bsky_fg')).status).toBe(502);
+      const publicOnly = createAppViewProxy({ signServiceAuth }) as unknown as { feedFetchImpl: typeof fetch };
+      await expect(publicOnly.feedFetchImpl(`https://127.0.0.1:${port}/xrpc/x`, {})).rejects.toThrow('Not a public address');
+      await new Promise((resolve) => { inside.close(resolve); });
+      expect(reached).toBe(0);
+    });
   });
 
   describe('a custom feed', () => {
