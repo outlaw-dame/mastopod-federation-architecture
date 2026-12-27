@@ -32,6 +32,7 @@ import type { BlueskyPopular } from "./BlueskyPopular.js";
 import type { NetworkSuggestions } from "./NetworkSuggestions.js";
 import { alternate, type PeopleSearch } from "./PeopleSearch.js";
 import type { PopularAccounts } from "./PopularAccounts.js";
+import type { PodcastEpisodes } from "./PodcastEpisodes.js";
 import type { PopularPosts } from "./PopularPosts.js";
 import type { LinkPosts } from "./LinkPosts.js";
 import type { SameStory } from "./SameStory.js";
@@ -137,6 +138,7 @@ export class SuggestionService {
     people?: PeopleSearch | null;
     trending?: Trending | null;
     popularPosts?: PopularPosts | null;
+    podcasts?: PodcastEpisodes | null;
     /** Web pages many people share, when servers to read them from are set. */
     trendingLinks?: TrendingLinks | null;
     sameStory?: SameStory | null;
@@ -203,6 +205,10 @@ export class SuggestionService {
 
   get linkPosts(): LinkPosts | null {
     return this.deps.linkPosts ?? null;
+  }
+
+  get podcasts(): PodcastEpisodes | null {
+    return this.deps.podcasts ?? null;
   }
 
   get trendingLinks(): TrendingLinks | null {

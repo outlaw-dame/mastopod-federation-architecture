@@ -19,6 +19,7 @@ function setup() {
     people: { search: vi.fn(async () => ({ accounts: [], partial: false })) },
     trending: { list: vi.fn(async () => []), popular: vi.fn(async () => []) },
     popularPosts: { list: vi.fn(async () => []) },
+    podcasts: { list: vi.fn(async () => []) },
     trendingLinks: { list: vi.fn(async () => []) },
     sameStory: { group: vi.fn(async () => ({ stories: [], complete: true })) },
     packs: { suggest: vi.fn(async () => []) },
@@ -49,7 +50,7 @@ describe("discovery routes on the sidecar's own server", () => {
     expect(suggestions.people.search).toHaveBeenCalledWith("ada", 5);
     const asked = { limit: 5, category: "science", languages: ["ja"] };
     for (const [path, list] of [
-      ["trending", suggestions.trending.list], ["popular-tags", suggestions.trending.popular], ["popular-posts", suggestions.popularPosts.list],
+      ["trending", suggestions.trending.list], ["popular-tags", suggestions.trending.popular], ["popular-posts", suggestions.popularPosts.list], ["podcasts", suggestions.podcasts.list],
       ["trending-links", suggestions.trendingLinks.list],
     ] as const) {
       expect(await send(at(path), asked)).toBe(200);

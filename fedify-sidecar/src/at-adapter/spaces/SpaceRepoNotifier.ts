@@ -87,6 +87,15 @@ export function nextRetryAt(attempts: number, now: number): number {
   return retryAfter(Math.min(MINUTE * 2 ** Math.min(Math.max(attempts, 1) - 1, 6), HOUR), now);
 }
 
+/** A syncer's deletion or expiry notice: one minute, ten minutes, an hour, six hours, then every twelve hours. */
+const SYNCER_NOTICE_RETRY_DELAYS = [MINUTE, 10 * MINUTE, HOUR, 6 * HOUR, 12 * HOUR];
+
+/** As the reference PDS's nextSyncerRetryAt (pds/src/space-notifications.ts), with the same jitter. */
+export function nextSyncerRetryAt(attempts: number, now: number): number {
+  const index = Math.min(Math.max(attempts, 1), SYNCER_NOTICE_RETRY_DELAYS.length) - 1;
+  return retryAfter(SYNCER_NOTICE_RETRY_DELAYS[index] as number, now);
+}
+
 // Keep the newest rev only: replace a stored entry only with a later rev (TIDs sort as strings).
 const UPSERT_NEWER = `
 local current = redis.call('HGET', KEYS[1], ARGV[1])

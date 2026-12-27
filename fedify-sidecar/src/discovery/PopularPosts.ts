@@ -109,7 +109,8 @@ export function heat(engagement: number, createdAt: number, now: number): number
   return Math.log2(engagement + 1) - Math.max(0, now - createdAt) / HOUR_MS / HALF_LIFE_HOURS;
 }
 
-const labelled = (subject: Record<string, unknown> | null | undefined): boolean =>
+/** Whether a label keeps a post or account off a page shown to everyone. */
+export const hiddenByLabel = (subject: Record<string, unknown> | null | undefined): boolean =>
   asArray(subject?.["labels"]).map(record).some((label) =>
     label?.["neg"] !== true && typeof label?.["val"] === "string" && HIDDEN_LABELS.has(label["val"].toLowerCase()));
 
@@ -321,8 +322,8 @@ export class PopularPosts {
       const uri = view?.["uri"];
       const did = author?.["did"];
       if (!view || !post || typeof uri !== "string" || !asked.has(uri) || typeof did !== "string" || !DID_PATTERN.test(did)) return [];
-      if (!uri.startsWith(`at://${did}/`) || post["reply"] || labelled(view) || labelled(author)) return [];
-      if (labelled({ labels: record(post["labels"])?.["values"] })) return [];
+      if (!uri.startsWith(`at://${did}/`) || post["reply"] || hiddenByLabel(view) || hiddenByLabel(author)) return [];
+      if (hiddenByLabel({ labels: record(post["labels"])?.["values"] })) return [];
       const createdAt = Date.parse(String(post["createdAt"]));
       if (!Number.isFinite(createdAt) || now - createdAt > MAX_AGE_MS || createdAt > now + 5 * 60_000) return [];
       const handle = typeof author!["handle"] === "string" ? author!["handle"] : "";

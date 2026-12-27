@@ -144,6 +144,8 @@ import { createSpaceBlobs } from "./at-adapter/spaces/SpaceBlobStore.js";
 import { SpaceRepoNotifier } from "./at-adapter/spaces/SpaceRepoNotifier.js";
 import { SpaceCredentials } from "./at-adapter/spaces/SpaceCredentials.js";
 import { SpaceAuthority } from "./at-adapter/spaces/SpaceAuthority.js";
+import { SpaceCredentialRevoker } from "./at-adapter/spaces/SpaceCredentialRevoker.js";
+import { OAuthScopeExpander } from "./at-adapter/oauth/OAuthScopeExpander.js";
 import { ClientAttestationVerifier } from "./at-adapter/spaces/ClientAttestationVerifier.js";
 import { SpaceSyncers } from "./at-adapter/spaces/SpaceSyncers.js";
 import { createPodRepoClientFromEnv } from "./at-adapter/repo/PodRepoClient.js";
@@ -2752,6 +2754,13 @@ async function main() {
             maxBytes: 512 * 1024,
             timeoutMs: 5000,
           }),
+          podcastsAp: createSidecarRemoteFetchService({
+            rateLimitPrefix: "discovery-podcasts",
+            // One Castopod server can have thirty shows, and a read may be signed twice.
+            perDomainPerMinute: 90,
+            maxBytes: 512 * 1024,
+            timeoutMs: 5000,
+          }),
           cache: remoteFetchCacheRedis as any,
           relayTags: new RelayTagCounts(remoteFetchCacheRedis as any),
           relayPosts: new RelayPostCounts(remoteFetchCacheRedis as any),
@@ -4735,6 +4744,10 @@ async function main() {
             refreshStore: oauthRefreshStore,
             grantStore: oauthGrantStore,
             nonceStore: oauthNonceStore,
+            scopeExpander: new OAuthScopeExpander({
+              resolveDidDocument: async (did) =>
+                (await observedAtIdentityResolver.resolveDocument(did).catch(() => null))?.didDocument ?? null,
+            }),
           });
           await oauthAuthorizationServer.initialize();
 
@@ -4953,6 +4966,7 @@ async function main() {
 
         // The spaces endpoints, once built below: moderators' takedowns in spaces go through them.
         let moderationSpaces: AtSpaceXrpc | null = null;
+        let moderationSpaceAuthority: SpaceAuthority | null = null;
         registerAtXrpcRoutes(app, {
           xrpcServer,
           sessionService,
@@ -5014,6 +5028,18 @@ async function main() {
                   signServiceAuth: (req) => signingClient.signAtprotoServiceAuth(req),
                   attestations: new ClientAttestationVerifier({ redis: atRedis }),
                   releaseBlobs: (did, change) => atSpaceXrpc.applyBlobs(did, change),
+                  revoker: new SpaceCredentialRevoker({
+                    redis: atRedis,
+                    podRepo,
+                    isLocalAccount: async (did) => {
+                      const binding = await identityRepo!.getByAtprotoDid(did).catch(() => null);
+                      return Boolean(binding && !isExternalAtprotoBinding(binding));
+                    },
+                    resolvePdsEndpoint: async (did) =>
+                      (await observedAtIdentityResolver.resolveDocument(did).catch(() => null))?.pdsEndpoint ?? null,
+                    signServiceAuth: (req) => signingClient.signAtprotoServiceAuth(req),
+                    logger,
+                  }),
                   logger,
                 });
                 const atSpaceXrpc: AtSpaceXrpc = new AtSpaceXrpc({
@@ -5030,6 +5056,7 @@ async function main() {
                     logger,
                   });
                 moderationSpaces = atSpaceXrpc;
+                moderationSpaceAuthority = spaceAuthority;
                 return { spaces: atSpaceXrpc };
               })()),
           // Bluesky direct messages: chat.bsky.* goes to the chat service
@@ -5227,6 +5254,8 @@ async function main() {
               setHostedSpaceHidden: async (account, space, hidden) => {
                 const result = await podRepo.spaceCall(account.did, "spaceSetHidden", { space, hidden });
                 moderationSpaces?.forgetSpaceHidden(space);
+                // A hidden space keeps no outstanding read credential.
+                if (hidden && result["changed"] === true) await moderationSpaceAuthority?.revokeCredentials(account, space, undefined);
                 return { changed: result["changed"] === true };
               },
               removeFromSearch: async (stableDocId: string) => {
