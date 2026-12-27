@@ -67,7 +67,9 @@ case "${TARGET}" in
   friendica) FAMILY=mastodon-api; BASE=https://friendica.test; SKIP="" ;;
   # GoToSocial has no password grant: the token comes through its sign-in page.
   gotosocial)
-    FAMILY=mastodon-api; BASE=https://gotosocial; SKIP=""; SIGN_IN=page
+    # GoToSocial 0.21 has no quote posts: it marks its own posts author-only to quote and shows no quotes.
+    FAMILY=mastodon-api; BASE=https://gotosocial; SIGN_IN=page
+    SKIP="server-quote-reaches-pod,pod-approves-server-quote,pod-quote-reaches-server"
     LOGIN="${AP_INTEROP_GOTOSOCIAL_EMAIL:-${USERNAME}@gotosocial}"; PASSWORD="${AP_INTEROP_GOTOSOCIAL_PASSWORD:-InteropPassword!123}"
     ;;
   akkoma|pleroma)
