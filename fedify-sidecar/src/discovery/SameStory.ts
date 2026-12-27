@@ -11,6 +11,11 @@
  * headlines; rules this strict were right for about 98% on stories they weren't chosen on. A wrong pair misleads and a
  * missing one doesn't, so the line is drawn high. Two larger open language models, asked about the pairs just below it, only confirmed some and are not used.
  *
+ * Headlines in two of these languages share few words, so what they name decides instead: the people, places and other
+ * things Memory linked to Wikidata (`about`). They belong together when they name two of the same, not countries alone,
+ * and are at least ALIKE_NAMED close, or name one of the same and are at least ALIKE_ACROSS close. Chosen on headlines of
+ * 27 December 2026; on 1,320 of 16 to 19 December, read by hand, 14 of the 15 pairs it joined were one event.
+ *
  * A page joins a story only when it matches every page in it, so a chain of neighbours can't tie two events together.
  *
  * Nothing waits for the model: an answer holds the stories that can be told now, and headlines not read yet are read
@@ -24,6 +29,8 @@ import type { ModelProcess } from "./ModelProcess.js";
 export const MAX_STORY_PAGES = 60;
 export const MAX_HEADLINE = 300;
 const ALIKE = 0.94;
+const ALIKE_NAMED = 0.88;
+const ALIKE_ACROSS = 0.92;
 const SHARED = 2;
 const SHARED_PART = 0.2;
 const LANGUAGES: ReadonlySet<string> = new Set(["de", "en", "es", "fr", "ja", "pt"]);
@@ -37,11 +44,14 @@ const REST_MS = 15 * 60 * 1000;
 const MAX_WAITING = 300;
 const DIMENSIONS = 768;
 
-export interface Headline { url: string; title: string; language?: string | null }
+/** Something a headline names, by its Wikidata item. */
+export interface Subject { item: string; country: boolean }
+export const MAX_SUBJECTS = 20;
+export interface Headline { url: string; title: string; language?: string | null; about?: readonly Subject[] }
 
 type Logger = { info?(message: string, meta?: Record<string, unknown>): void; warn(message: string, meta?: Record<string, unknown>): void };
 
-interface Page { index: number; site: string; language: string; words: ReadonlySet<string>; vector: Float32Array }
+interface Page { index: number; site: string; language: string; words: ReadonlySet<string>; about: readonly Subject[]; vector: Float32Array }
 
 export class SameStory {
   private readonly waiting = new Set<string>();
@@ -63,7 +73,7 @@ export class SameStory {
       const title = headlineOf(item.title, site);
       const language = await (this.deps.language ?? detectLanguage)(title).catch(() => null) ?? languageCode(item.language);
       if (!site || !title || !language || !LANGUAGES.has(language)) return null;
-      return { index, site, title, language, words: tellingWords(title, language), kept: await this.kept(title) };
+      return { index, site, title, language, words: tellingWords(title, language), about: item.about ?? [], kept: await this.kept(title) };
     }));
     const readable = headlines.filter((headline) => headline !== null);
     const unread = [...new Set(readable.filter(({ kept }) => !kept).map(({ title }) => title))];
@@ -129,13 +139,22 @@ function storiesOf(pages: readonly Page[]): number[][] {
 }
 
 function sameEvent(a: Page, b: Page): boolean {
-  if (a.language !== b.language || sameSite(a.site, b.site)) return false;
+  if (sameSite(a.site, b.site)) return false;
+  if (a.language !== b.language) {
+    const both = a.about.filter(({ item }) => b.about.some((other) => other.item === item));
+    if (!both.length) return false;
+    return alikeness(a, b) >= (both.length > 1 && both.some(({ country }) => !country) ? ALIKE_NAMED : ALIKE_ACROSS);
+  }
   let shared = 0;
   for (const word of a.words) if (b.words.has(word)) shared += 1;
   if (shared < SHARED || shared < SHARED_PART * (a.words.size + b.words.size - shared)) return false;
+  return alikeness(a, b) >= ALIKE;
+}
+
+function alikeness(a: Page, b: Page): number {
   let alike = 0;
   for (let i = 0; i < DIMENSIONS; i += 1) alike += a.vector[i]! * b.vector[i]!;
-  return alike >= ALIKE;
+  return alike;
 }
 
 const sameSite = (a: string, b: string): boolean => a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`);

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { DiscoveryCache } from "./AccountConsent.js";
-import { headlineOf, SameStory, tellingWords } from "./SameStory.js";
+import { type Headline, headlineOf, SameStory, type Subject, tellingWords } from "./SameStory.js";
 
 /** A vector at an angle: two of them are as alike as the cosine of the angle between them. */
 const at = (degrees: number) => ({ vector: Array.from({ length: 768 }, (_, i) => (i === 0 ? Math.cos(degrees * Math.PI / 180) : i === 1 ? Math.sin(degrees * Math.PI / 180) : 0) * 3) });
@@ -12,7 +12,7 @@ function setup(angles: Record<string, number>, answer?: () => unknown) {
   const logger = { warn: vi.fn() };
   let now = 0;
   const story = new SameStory({ cache, process: { ask: ask as never }, language: async (text) => (text.includes("Strompreis") ? "de" : text.includes("Nieuws") ? "nl" : "en"), now: () => now, logger });
-  const settled = async (pages: { url: string; title: string }[]) => {
+  const settled = async (pages: Headline[]) => {
     await story.group(pages);
     await vi.waitFor(async () => expect((await story.group(pages)).complete).toBe(true));
     return (await story.group(pages)).stories;
@@ -40,6 +40,21 @@ describe("the same story", () => {
     const { settled } = setup({ [a!]: 0, [b!]: 15, [c!]: 30, "Strompreis Senate budget bill": 0 });
     expect(await settled([page("a.example", a!), page("b.example", b!), page("c.example", c!)])).toEqual([[0, 1]]);
     expect(await settled([page("a.example", a!), page("www.a.example", b!), page("live.a.example", b!), page("d.example", "Strompreis Senate budget bill")])).toEqual([]);
+  });
+
+  it("is told across languages by what the headlines name", async () => {
+    const angle = (alike: number) => Math.acos(alike) * 180 / Math.PI;
+    const syria = "UN peacekeepers killed in Syria", german = "Strompreis UN Syrien";
+    const [un, country, person]: Subject[] = [{ item: "Q1065", country: false }, { item: "Q858", country: true }, { item: "Q22686", country: false }];
+    const named = (site: string, title: string, about: Subject[]) => ({ ...page(site, title), about });
+    const joined = async (alike: number, a: Subject[], b: Subject[]) =>
+      (await setup({ [syria]: 0, [german]: angle(alike) }).settled([named("a.example", syria, a), named("b.example", german, b)])).length > 0;
+    expect(await joined(0.89, [un!, country!], [country!, un!])).toBe(true);
+    expect(await joined(0.89, [country!, { item: "Q801", country: true }], [country!, { item: "Q801", country: true }])).toBe(false);
+    expect(await joined(0.91, [person!], [person!, un!])).toBe(false);
+    expect(await joined(0.93, [country!], [country!])).toBe(true);
+    expect(await joined(0.99, [un!], [person!])).toBe(false);
+    expect(await joined(0.99, [], [])).toBe(false);
   });
 
   it("answers at once, reads each headline once, and leaves out languages it wasn't tried on", async () => {
