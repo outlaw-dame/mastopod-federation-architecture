@@ -44,7 +44,7 @@ describe("ATProto media without the media pipeline", () => {
         kind: "createRecord",
         collection: "app.bsky.feed.post",
         repoDid: "did:plc:alice",
-        rkey: "post12345",
+        rkey: "3kpostaaaaaaa",
         record: { $type: "app.bsky.feed.post", text: "two photos", createdAt: "2026-12-03T00:00:00.000Z" },
         attachmentMediaHints: [
           { attachmentId: "a1", mediaType: "image/jpeg", url: "https://cdn.example.com/small.jpg", alt: "small" },

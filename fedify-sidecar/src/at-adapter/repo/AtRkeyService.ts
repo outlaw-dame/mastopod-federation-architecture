@@ -8,7 +8,7 @@
  * - Deletes: require prior alias lookup
  */
 
-import { randomInt } from 'node:crypto';
+import { createHash, randomInt } from 'node:crypto';
 
 /**
  * TID (Timestamp Identifier) - 13-character base32-encoded timestamp + random
@@ -50,6 +50,56 @@ export function nextTid(nowMs: number = Date.now()): string {
 export function tidFromHash(hex: string): string {
   if (!/^[0-9a-f]{16}/i.test(hex)) throw new Error('tidFromHash needs at least 16 hex digits');
   return encodeBase32(BigInt(`0x${hex.slice(0, 16)}`) & ((1n << 63n) - 1n));
+}
+
+/**
+ * Collections whose Bluesky lexicons declare `key: "tid"`. A record in one of them under any other key is valid
+ * atproto, but Bluesky's index leaves it out, so it never shows in the Bluesky app.
+ */
+export const TID_KEY_COLLECTIONS: ReadonlySet<string> = new Set([
+  'app.bsky.feed.post',
+  'app.bsky.feed.like',
+  'app.bsky.feed.repost',
+  'app.bsky.feed.threadgate',
+  'app.bsky.feed.postgate',
+  'app.bsky.graph.follow',
+  'app.bsky.graph.block',
+  'app.bsky.graph.list',
+  'app.bsky.graph.listitem',
+  'app.bsky.graph.listblock',
+  'app.bsky.graph.starterpack',
+  'app.bsky.graph.verification',
+]);
+
+const TID_RE = /^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$/;
+
+/** Whether a record key is a TID as the atproto TID spec writes one. */
+export function isValidTid(rkey: string): boolean {
+  return TID_RE.test(rkey);
+}
+
+/** Whether a record key suits its collection: a TID where the lexicon asks for one, anything else otherwise. */
+export function rkeyFitsCollection(collection: string, rkey: string): boolean {
+  return !TID_KEY_COLLECTIONS.has(collection) || isValidTid(rkey);
+}
+
+/**
+ * A TID derived from a string: the same input always gives the same key, so a retried write lands on the same
+ * record, and the key is a valid TID (63 bits, top bit clear). Its time part means nothing.
+ */
+export function tidFromSeed(seed: string): string {
+  return tidFromHash(createHash('sha256').update(seed).digest('hex'));
+}
+
+/** Keys made before posts got TIDs: 13 hex digits. Kept only so an old article still finds its teaser. */
+const LEGACY_HEX_RKEY = /^[0-9a-f]{13}$/;
+
+/** The record key of an article's teaser post, from the article's own key; the same every time. */
+export function articleTeaserRkey(articleRkey: string): string {
+  if (LEGACY_HEX_RKEY.test(articleRkey) && !isValidTid(articleRkey)) {
+    return createHash('sha256').update(`article-teaser:${articleRkey}`).digest('hex').slice(0, 13);
+  }
+  return tidFromSeed(`article-teaser:${articleRkey}`);
 }
 
 /**

@@ -1,11 +1,10 @@
 import { attachmentBlobCid } from "../canonical/CanonicalMedia.js";
-import { createHash } from "node:crypto";
 import type { AtAccountResolver, AtSessionContext } from "../../at-adapter/auth/AtSessionTypes.js";
 import {
   SUPPORTED_COLLECTIONS,
   type AtWriteGateway,
 } from "../../at-adapter/writes/AtWriteTypes.js";
-import { validateRkey } from "../../at-adapter/repo/AtRkeyService.js";
+import { rkeyFitsCollection, tidFromSeed, validateRkey } from "../../at-adapter/repo/AtRkeyService.js";
 import { sanitizeJsonObject } from "../../utils/safe-json.js";
 import type {
   AtAttachmentMediaHint,
@@ -239,6 +238,15 @@ export class AtprotoWriteGatewayPort implements AtprotoWritePort {
       throw new ProtocolBridgeAdapterError(
         "AT_BRIDGE_RKEY_INVALID",
         `ATProto ${command.kind} received an invalid rkey for ${command.collection}.`,
+      );
+    }
+    // A record under a key its lexicon doesn't allow is kept in the repo but left out of Bluesky's index, so the
+    // write would look done and never show. Only new records are held to it: an edit or a delete of a record
+    // written under an older key still has to reach that record.
+    if (command.kind === "createRecord" && command.rkey && !rkeyFitsCollection(command.collection, command.rkey)) {
+      throw new ProtocolBridgeAdapterError(
+        "AT_BRIDGE_RKEY_NOT_TID",
+        `ATProto ${command.kind} needs a TID record key for ${command.collection}.`,
       );
     }
 
@@ -782,10 +790,7 @@ function toPlainObject(value: unknown): Record<string, unknown> | null {
 }
 
 function deriveFallbackRkey(command: AtProjectionCommand): string {
-  return createHash("sha256")
-    .update(`${command.repoDid}:${command.collection}:${command.metadata?.canonicalIntentId ?? ""}`)
-    .digest("hex")
-    .slice(0, 13);
+  return tidFromSeed(`${command.repoDid}:${command.collection}:${command.metadata?.canonicalIntentId ?? ""}`);
 }
 
 function selectPreferredAttachmentHintKind(

@@ -14,7 +14,7 @@ import {
 } from './serializers/ArticleTeaserRecordSerializer.js';
 import { AtRecordRefResolver } from '../repo/AtRecordRefResolver.js';
 import type { AtRepoCommitWriter } from '../repo/AtRepoCommitService.js';
-import { AtRkeyService } from '../repo/AtRkeyService.js';
+import { AtRkeyService, articleTeaserRkey } from '../repo/AtRkeyService.js';
 import { AtAliasStore, type AtAliasRecord } from '../repo/AtAliasStore.js';
 import {
   AtRecordLocator,
@@ -1321,10 +1321,7 @@ function buildArticleTeaserAlias(
   did: string,
   articleRkey: string,
 ): Pick<AtAliasRecord, 'canonicalRefId' | 'rkey' | 'atUri' | 'canonicalUrl'> {
-  const teaserRkey = createHash('sha256')
-    .update(`article-teaser:${articleRkey}`)
-    .digest('hex')
-    .slice(0, 13);
+  const teaserRkey = articleTeaserRkey(articleRkey);
   return {
     canonicalRefId: `${articleCanonicalRefId}::teaser`,
     rkey: teaserRkey,
