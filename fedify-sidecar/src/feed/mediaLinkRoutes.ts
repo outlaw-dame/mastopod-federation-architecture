@@ -8,12 +8,14 @@ const MAX_URL = 2_048;
 
 /**
  * POST /internal/media/links   (Authorization: Bearer <sidecar token>)
- *   {"items": [{"url": "https://remote.example/a.jpg", "account"?: "https://remote.example/users/bob"}]}
- *   200 {"items": [{"url", "account"?, "link"}]}
+ *   {"items": [{"url": "https://remote.example/a.jpg", "account"?: "https://remote.example/users/bob", "kind"?: "video"}]}
+ *   200 {"items": [{"url", "account"?, "link", "presentation"?}]}
  *
  * For apps that keep posts themselves (Memory): the links the sidecar's own feeds give for the same media. Another
  * server's file comes through the media pipeline's proxy, so its readers never contact that server; media hosted
  * here is linked as it is. `account` is the post's author, signed into the link so suspending them stops it.
+ * `presentation` comes with a remote video the pipeline has already fetched: "gif" is a short one without sound, which
+ * is how other servers send GIFs; "video" is any other. Without it, ask again later.
  * An item with no link in the answer is left out by the app, never linked to the other server directly.
  */
 export function registerMediaLinkRoute(
@@ -27,20 +29,23 @@ export function registerMediaLinkRoute(
     }
     const items = parseItems(request.body);
     if (!items) return reply.status(400).send({ error: "invalid-request" });
-    const slots = await options.linker.linkSlots(items.map(({ url, account }) => ({
-      items: [{ url }],
+    const slots = await options.linker.linkSlots(items.map(({ url, account, kind }) => ({
+      items: [{ url, ...(kind ? { mimeType: "video/mp4" } : {}) }],
       ...(account ? { account } : {}),
     })));
     return reply.status(200).send({
-      items: items.flatMap((item, index) => {
-        const link = slots[index]?.[0]?.url;
-        return link ? [{ ...item, link }] : [];
+      items: items.flatMap(({ url, account }, index) => {
+        const slot = slots[index]?.[0];
+        if (!slot) return [];
+        return [{ url, ...(account ? { account } : {}), link: slot.url, ...(slot.presentation ? { presentation: slot.presentation } : {}) }];
       }),
     });
   });
 }
 
-function parseItems(raw: unknown): Array<{ url: string; account?: string }> | null {
+type AskedItem = { url: string; account?: string; kind?: "video" };
+
+function parseItems(raw: unknown): AskedItem[] | null {
   let body = raw;
   if (typeof raw === "string") {
     try {
@@ -51,13 +56,14 @@ function parseItems(raw: unknown): Array<{ url: string; account?: string }> | nu
   }
   const list = body && typeof body === "object" ? (body as { items?: unknown }).items : undefined;
   if (!Array.isArray(list) || list.length > MAX_ITEMS) return null;
-  return list.flatMap((entry: unknown) => {
+  return list.flatMap((entry: unknown): AskedItem[] => {
     if (!entry || typeof entry !== "object") return [];
-    const { url, account } = entry as { url?: unknown; account?: unknown };
+    const { url, account, kind } = entry as { url?: unknown; account?: unknown; kind?: unknown };
     if (typeof url !== "string" || url.length > MAX_URL) return [];
-    if (account === undefined) return [{ url }];
+    const video = kind === "video" ? { kind: "video" as const } : {};
+    if (account === undefined) return [{ url, ...video }];
     // Without its author a link couldn't be stopped by suspending them: no link then.
-    return typeof account === "string" && account.length > 0 && account.length <= MAX_URL ? [{ url, account }] : [];
+    return typeof account === "string" && account.length > 0 && account.length <= MAX_URL ? [{ url, account, ...video }] : [];
   });
 }
 

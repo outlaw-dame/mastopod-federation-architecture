@@ -467,3 +467,28 @@ test("a pinned card image is linked to the posting account, so suspending it by 
     await post('/internal/remote-media/unpin', { holder });
   }
 });
+
+test('a video link says how to show it once the file is here, and nothing before', async (t) => {
+  if (!redisUp) return t.skip('no Redis');
+  const { remoteMediaCache } = await import('../src/remote/remoteMediaProxy.ts');
+  const { saveAsset } = await import('../src/storage/assetStore.ts');
+  const remote = await remoteMediaCache();
+  const sources = { gif: ['c', 'gif'], video: ['d', undefined] } as const;
+  for (const [name, [digit, presentation]] of Object.entries(sources)) {
+    const sha = digit.repeat(64);
+    await saveAsset({
+      assetId: sha, ownerId: 'remote:mastodon.example', ownerIds: ['remote:mastodon.example'], sha256: sha,
+      mimeType: 'video/mp4', size: 10, canonicalUrl: `https://media.example/${sha}.mp4`, visibility: 'public',
+      ...(presentation ? { presentation } : {}), variants: { original: `https://media.example/${sha}.mp4` }, createdAt: new Date().toISOString()
+    });
+    await remote.record(`https://mastodon.example/media/${name}.mp4`, sha, 'video/mp4');
+  }
+  const response = await fetch(`${baseUrl}/internal/remote-media/links`, {
+    method: 'POST', headers: { authorization: `Bearer ${TOKEN}` },
+    body: JSON.stringify({ items: ['gif', 'video', 'never-seen'].map((name) => ({ url: `https://mastodon.example/media/${name}.mp4`, kind: 'video' }))
+      .concat([{ url: 'https://mastodon.example/media/gif.mp4' } as never]) })
+  });
+  const { items } = await response.json() as { items: Array<{ link: string; presentation?: string }> };
+  assert.deepEqual(items.map((item) => item.presentation), ['gif', 'video', undefined, undefined]);
+  assert.ok(items.every((item) => item.link.startsWith('https://media.example/media/proxy/')));
+});

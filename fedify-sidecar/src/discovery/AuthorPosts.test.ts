@@ -1,6 +1,8 @@
+import Fastify from "fastify";
 import { expect, it, vi } from "vitest";
 import { AuthorPosts } from "./AuthorPosts.js";
 import type { TagPostsRedis } from "./TagPosts.js";
+import { registerDiscoveryRoutes } from "./routes.js";
 
 const NOW = Date.UTC(2026, 11, 24, 12);
 const DID = `did:plc:${"a".repeat(24)}`;
@@ -158,4 +160,20 @@ it("goes past a Pod's pages with only chat keys and deleted posts to the posts",
   });
   expect(await posts.open(ACTOR)).toEqual({ uris: [`${ACTOR}/data/3`, `${ACTOR}/data/4`], through: ago(4), more: false, read: true });
   await vi.waitFor(() => expect(brought()).toHaveLength(2));
+});
+
+it("takes in quoted posts by their address, each once, and nothing that isn't a post's", async () => {
+  const { posts, bring } = setup();
+  const quoted = "https://a.example/notes/7";
+  expect(posts.bringPosts([atPost(1), quoted, quoted, `at://${DID}/app.bsky.graph.list/1`, "http://a.example/8", "nope"])).toBe(2);
+  await vi.waitFor(() => expect(bring.mock.calls).toEqual([[{ protocol: "at", uri: atPost(1) }], [{ protocol: "ap", uri: quoted }]]));
+
+  const app = Fastify();
+  registerDiscoveryRoutes(app, { sidecarToken: "secret", suggestions: { authorPosts: posts } as any });
+  const ask = (uris: unknown, authorization = "Bearer secret") =>
+    app.inject({ method: "POST", url: "/internal/discovery/posts", headers: { authorization }, payload: { uris } });
+  expect((await ask([quoted])).json()).toEqual({ asked: 1 });
+  expect((await ask([quoted], "Bearer wrong")).statusCode).toBe(401);
+  for (const wrong of [[], "x", [3], Array.from({ length: 31 }, () => quoted)]) expect((await ask(wrong)).statusCode).toBe(400);
+  await app.close();
 });

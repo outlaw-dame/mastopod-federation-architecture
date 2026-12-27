@@ -101,9 +101,10 @@ export function extractId(obj: unknown): string | null {
   return typeof id === "string" ? id : null;
 }
 
-/** Extract the actor URI from `attributedTo`. */
+/** Extract the actor URI from `attributedTo`: the first of a list (PeerTube names the account, then its channel). */
 export function extractAttributedTo(obj: Record<string, unknown>): string | null {
-  const at = obj["attributedTo"];
+  const given = obj["attributedTo"];
+  const at = Array.isArray(given) ? given[0] : given;
   if (typeof at === "string" && at.length > 0) return at;
   if (typeof at === "object" && at !== null) {
     const id = (at as Record<string, unknown>)["id"];
@@ -164,7 +165,7 @@ export function extractNoteLikeObject(activity: unknown): Record<string, unknown
   const act = activity as Record<string, unknown>;
 
   const type = act["type"];
-  const noteTypes = new Set(["Note", "Article", "Page", "Question"]);
+  const noteTypes = new Set(["Note", "Article", "Page", "Question", "Video", "Audio"]);
   if (typeof type === "string" && noteTypes.has(type)) {
     return act;
   }

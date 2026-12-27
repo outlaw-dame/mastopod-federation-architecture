@@ -296,6 +296,8 @@ function send(response: ServerResponse, status: number, headers: Record<string, 
  * Internal API (bearer INTERNAL_BEARER_TOKEN):
  *   POST /internal/remote-media/links    {"items": [{"url", "account"?}]} or {"urls": [...]}
  *                                        -> {"links": {url: proxyUrl}} or {"items": [{url, account?, link}]}
+ *                                        An item with "kind": "video" whose file is already here also gets
+ *                                        "presentation": "gif" (short and silent: show it as a GIF) or "video".
  *   POST /internal/remote-media/block    {"sourceUrl"?, "sha256"?, "reason"}
  *   POST /internal/remote-media/unblock  {"sourceUrl"?, "sha256"?}
  *   POST /internal/remote-media/block-account    {"accounts": [...], "reason"}  (suspension)
@@ -351,15 +353,17 @@ export async function handleRemoteMediaInternal(request: IncomingMessage, respon
       }
     };
     if (Array.isArray(body.items)) {
-      const items = body.items.slice(0, 100).flatMap((item) => {
-        if (!item || typeof item !== 'object') return [];
-        const { url: source, account } = item as Record<string, unknown>;
-        if (typeof source !== 'string') return [];
+      const items = await Promise.all(body.items.slice(0, 100).map(async (item) => {
+        if (!item || typeof item !== 'object') return null;
+        const { url: source, account, kind } = item as Record<string, unknown>;
+        if (typeof source !== 'string') return null;
         const accountValue = typeof account === 'string' ? account : undefined;
         const signed = sign(source, accountValue);
-        return signed ? [{ url: source, ...(accountValue ? { account: accountValue } : {}), link: signed }] : [];
-      });
-      sendJson(response, 200, { items });
+        if (!signed) return null;
+        const presentation = kind === 'video' && signed !== source ? await remotePresentation(source) : null;
+        return { url: source, ...(accountValue ? { account: accountValue } : {}), link: signed, ...(presentation ? { presentation } : {}) };
+      }));
+      sendJson(response, 200, { items: items.filter((item) => item !== null) });
       return true;
     }
     const urls = Array.isArray(body.urls) ? body.urls.filter((value): value is string => typeof value === 'string').slice(0, 100) : [];
@@ -498,6 +502,18 @@ export async function handleRemoteMediaInternal(request: IncomingMessage, respon
     logger.warn({ action, error: error instanceof Error ? error.message : String(error) }, 'remote-media-takedown-failed');
     sendJson(response, 400, { error: 'invalid-target' });
     return true;
+  }
+}
+
+/** How to show a remote video; null until the pipeline has fetched it, and when that can't be read. */
+async function remotePresentation(sourceUrl: string): Promise<'gif' | 'video' | null> {
+  try {
+    const entry = await (await remoteMediaCache()).lookup(sourceUrl);
+    const asset = entry ? await loadAsset(entry.sha256) : null;
+    if (!asset) return null;
+    return asset.presentation === 'gif' ? 'gif' : 'video';
+  } catch {
+    return null; // the link matters more
   }
 }
 
