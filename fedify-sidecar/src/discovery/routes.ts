@@ -28,6 +28,8 @@
  * POST /internal/discovery/trending-links — web pages many people share now, as large fediverse servers count them (TrendingLinks).
  * POST /internal/discovery/popular-posts — popular posts on both networks, ranked together (PopularPosts).
  *
+ * POST /internal/discovery/podcasts — popular podcast episodes, and new ones of popular shows, on both networks (PodcastEpisodes).
+ *
  * POST /internal/discovery/author-posts — lists an account's posts where it lives and takes them in, for its profile (AuthorPosts).
  * POST /internal/discovery/tag-posts — takes in recent posts with a hashtag, for its page (TagPosts).
  *
@@ -45,6 +47,7 @@ import { MAX_PACK_LIMIT } from "./PackSuggestions.js";
 import { MAX_PEOPLE_LIMIT, MAX_QUERY_LENGTH, normalizePeopleQuery } from "./PeopleSearch.js";
 import { type Category, isCategory } from "./Categories.js";
 import { languageCodes } from "./Languages.js";
+import { MAX_EPISODES } from "./PodcastEpisodes.js";
 import { MAX_POPULAR } from "./PopularPosts.js";
 import { MAX_TRENDS } from "./Trending.js";
 import { MAX_LINKS } from "./TrendingLinks.js";
@@ -267,6 +270,7 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
    * Lists of what goes on now: { limit, category?, languages? } → best first, with what is in the languages before the
    * rest. `languages` are codes such as "en"; the caller never says whose they are.
    *   trending, popular-tags → { trends: [{ name, tag, people, posts, networks, category, source, langs }] }
+   *   podcasts → { episodes: [{ platform, protocol, url, title, image, audio, show, … }] } (PodcastEpisodes); no category
    *   popular-posts → { posts: [{ protocol, uri, author, createdAt, category, networks, langs }] }: addresses (PopularPosts)
    *   trending-links → { links: [{ url, title, description, image, people, category, langs }] }
    */
@@ -379,6 +383,7 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
   const { trending, popularPosts, trendingLinks } = suggestions;
   listRoute("trending", "trends", MAX_TRENDS, 10, trending ? (...asked) => trending.list(...asked) : null);
   listRoute("popular-tags", "trends", MAX_TRENDS, 10, trending ? (...asked) => trending.popular(...asked) : null);
+  listRoute("podcasts", "episodes", MAX_EPISODES, 20, suggestions.podcasts ? (...asked) => suggestions.podcasts!.list(...asked) : null);
   listRoute("popular-posts", "posts", MAX_POPULAR, 20, popularPosts ? (...asked) => popularPosts.list(...asked) : null);
   listRoute("trending-links", "links", MAX_LINKS, 10, trendingLinks ? (...asked) => trendingLinks.list(...asked) : null);
 
