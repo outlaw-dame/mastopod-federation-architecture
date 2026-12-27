@@ -36,7 +36,7 @@ import { apActorSources, atActorSources, PeopleSearch } from "./PeopleSearch.js"
 import { PopularAccounts } from "./PopularAccounts.js";
 import { FediverseTrends, hostsNamed, trendServers } from "./FediverseTrends.js";
 import { FeedDirectory } from "./FeedDirectory.js";
-import { FeedPosts, type ViewerRead } from "./FeedPosts.js";
+import { FeedPosts, type ViewerRead, type SendFeedback } from "./FeedPosts.js";
 import { FollowLists } from "./FollowLists.js";
 import { PodcastEpisodes } from "./PodcastEpisodes.js";
 import { podcastSources, type PublicJson } from "./PodcastSources.js";
@@ -146,6 +146,8 @@ export function createDiscovery(options: {
   isOurAccount?: (did: string) => Promise<boolean>;
   /** Reads the AppView as an account hosted here, for a feed its reader asked to be known to. */
   readAsViewer?: ViewerRead | null;
+  /** Sends a reader's feedback to a feed's own server, signed as their account. */
+  sendFeedback?: SendFeedback | null;
   /** Has a popular post read from its author's server and passed on to search and the app. */
   bringPost?: (post: Pick<PopularPost, "protocol" | "uri">) => Promise<unknown>;
   /** Whether a post was read and passed on recently already. */
@@ -235,6 +237,7 @@ export function createDiscovery(options: {
       redis: options.tagPostsRedis,
       appView,
       readAsViewer: options.readAsViewer,
+      sendFeedback: options.sendFeedback,
       ...screen,
       bring: options.bringPost,
       logger: options.logger,

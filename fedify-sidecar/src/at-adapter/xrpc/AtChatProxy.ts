@@ -426,13 +426,18 @@ export class AtChatProxy {
   }
 }
 
+type AppViewAccount = { canonicalAccountId: string; atprotoDid?: string | null; atprotoHandle?: string | null; atprotoSource?: string | null };
+
+const sessionOf = (account: AppViewAccount, did: string) =>
+  ({ canonicalAccountId: account.canonicalAccountId, did, handle: account.atprotoHandle ?? did, scope: 'full' }) as AtSessionContext;
+
 /**
  * One AppView read as an account hosted here, for what its owner asked an app for. Null when the account has no
  * ATProto identity on this server; throws "HTTP <status>" when the AppView refuses.
  */
 export async function readAppViewAs(
   proxy: Pick<AtChatProxy, 'handle'>,
-  binding: { canonicalAccountId: string; atprotoDid?: string | null; atprotoHandle?: string | null; atprotoSource?: string | null },
+  binding: AppViewAccount,
   nsid: string,
   params: Record<string, string>,
 ): Promise<unknown | null> {
@@ -442,15 +447,33 @@ export async function readAppViewAs(
     nsid,
     rawQuery: new URLSearchParams(params).toString(),
     headers: {},
-    session: {
-      canonicalAccountId: binding.canonicalAccountId,
-      did: binding.atprotoDid,
-      handle: binding.atprotoHandle ?? binding.atprotoDid,
-      scope: 'full',
-    } as AtSessionContext,
+    session: sessionOf(binding, binding.atprotoDid),
   });
   if (answer.status !== 200 || !Buffer.isBuffer(answer.body)) throw new Error(`HTTP ${answer.status} from the AppView`);
   return JSON.parse(answer.body.toString('utf8'));
+}
+
+/**
+ * What an account hosted here tells a feed about its posts (app.bsky.feed.sendInteractions), sent to the feed's own
+ * server. Null when the account has no ATProto identity on this server; throws "HTTP <status>" when it isn't taken.
+ */
+export async function sendFeedInteractionsAs(
+  proxy: Pick<AtChatProxy, 'handle'>,
+  binding: AppViewAccount,
+  service: string,
+  body: object,
+): Promise<true | null> {
+  if (!binding.atprotoDid || binding.atprotoSource === 'external') return null;
+  const answer = await proxy.handle({
+    method: 'POST',
+    nsid: SEND_INTERACTIONS,
+    rawQuery: '',
+    body,
+    headers: { 'atproto-proxy': `${service}#${FEED_SERVICE_ID}` },
+    session: sessionOf(binding, binding.atprotoDid),
+  });
+  if (answer.status !== 200) throw new Error(`HTTP ${answer.status} from the feed's server`);
+  return true;
 }
 
 /** app.bsky.* reads passed on to Bluesky's AppView (or the allowed AppViews), as a PDS does for the Bluesky app. */

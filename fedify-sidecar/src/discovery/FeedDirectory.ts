@@ -112,6 +112,8 @@ export interface Feed {
   video: boolean;
   /** It only works when it knows who reads. */
   personal: boolean;
+  /** Its maker says it takes "more like this" and "less like this". */
+  takesFeedback: boolean;
   /** Its newest post when it was last checked; null when it wasn't. */
   lastPostAt: string | null;
 }
@@ -183,6 +185,7 @@ export function feedFromView(raw: unknown, paperServices: ReadonlySet<string> = 
     category: feedCategory(name, description),
     video: view["contentMode"] === "app.bsky.feed.defs#contentModeVideo",
     personal: false,
+    takesFeedback: view["acceptsInteractions"] === true,
     lastPostAt: null,
   };
 }
@@ -225,11 +228,11 @@ export class FeedDirectory {
   }) {
     const shared = { cache: deps.cache, now: () => this.now(), onError: (error: unknown) => this.warn("refresh", error) };
     this.directory = new KeptList({
-      ...shared, key: "discovery:feeds:v2", freshMs: FRESH_MS, keepSeconds: KEEP_SECONDS,
+      ...shared, key: "discovery:feeds:v3", freshMs: FRESH_MS, keepSeconds: KEEP_SECONDS,
       build: () => this.build(), keepPart: (feeds) => feeds.length >= MAX_FEEDS,
     });
     this.rising = new KeptList({
-      ...shared, key: "discovery:feeds-rising:v1", freshMs: TRENDING_FRESH_MS, keepSeconds: TRENDING_KEEP_SECONDS,
+      ...shared, key: "discovery:feeds-rising:v2", freshMs: TRENDING_FRESH_MS, keepSeconds: TRENDING_KEEP_SECONDS,
       build: () => this.buildRising(), keepPart: () => true,
     });
     this.own = new KeptList({
@@ -321,7 +324,7 @@ export class FeedDirectory {
   private async known(feeds: Feed[]): Promise<Feed[]> {
     const kept = new Map<string, Feed>();
     try {
-      const raw = await this.deps.cache.get("discovery:feeds:v2");
+      const raw = await this.deps.cache.get("discovery:feeds:v3");
       for (const feed of (raw ? (JSON.parse(raw) as { value: Feed[] }).value : [])) kept.set(feed.uri, feed);
     } catch {
       // Shown without it.

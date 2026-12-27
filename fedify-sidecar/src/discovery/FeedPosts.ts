@@ -10,6 +10,8 @@
  * then "sign-in", and only when the reader asks for it is the call signed as their account (`viewer`), which tells the
  * feed's operator who they are. Those answers are never kept.
  *
+ * Such a reader can also tell a feed that takes it "more like this" or "less like this" about a post (feedback).
+ *
  * Bounded: POSTS_PER_HOUR taken in for all feeds together. The first page is kept for a moment, so many readers of one
  * feed ask its server once.
  */
@@ -26,7 +28,7 @@ export const MAX_CURSOR = 2048;
 const KEPT_SECONDS = 45;
 const POSTS_PER_HOUR = 6000;
 const CONCURRENCY = 6;
-const POST_URI = /^at:\/\/(did:(?:plc|web):[a-zA-Z0-9._:%-]{1,2000})\/app\.bsky\.feed\.post\/[a-zA-Z0-9._:~-]{1,512}$/u;
+export const POST_URI = /^at:\/\/(did:(?:plc|web):[a-zA-Z0-9._:%-]{1,2000})\/app\.bsky\.feed\.post\/[a-zA-Z0-9._:~-]{1,512}$/u;
 const PIN = "app.bsky.feed.defs#reasonPin";
 
 export interface PostCounts { likes: number; reposts: number; replies: number }
@@ -39,12 +41,28 @@ export interface FeedPostsAnswer {
   /** How often each post was liked, reposted and answered on its whole network, by address: the app's own counts know only what reached it. */
   counts: Record<string, PostCounts>;
   cursor: string | null;
+  /** Only for a named reader: what the feed wants back with feedback on a post, by address (feedback's `token`). */
+  tokens?: Record<string, string>;
 }
+
+export type Feedback = "sent" | "refused" | "unavailable";
+
+/** Sends feedback to a feed's own server, signed as an account hosted here; null when it has no ATProto identity here. */
+export type SendFeedback = (webId: string, service: string, body: { feed: string; interactions: Record<string, unknown>[] }) => Promise<true | null>;
 
 /** Reads the AppView as an account hosted here; null when it has no ATProto identity here. */
 export type ViewerRead = (webId: string, method: string, params: Record<string, string>) => Promise<unknown | null>;
 
 const nothing = (status: FeedPostsAnswer["status"]): FeedPostsAnswer => ({ status, uris: [], counts: {}, cursor: null });
+const EVENTS = { more: "app.bsky.feed.defs#requestMore", less: "app.bsky.feed.defs#requestLess" } as const;
+export const MAX_TOKEN = 9000;
+const contextOf = (value: Record<string, unknown> | null) => {
+  const { feedContext, reqId } = value ?? {};
+  return {
+    ...(typeof feedContext === "string" && feedContext && feedContext.length <= 2000 ? { feedContext } : {}),
+    ...(typeof reqId === "string" && reqId && reqId.length <= 100 ? { reqId } : {}),
+  };
+};
 const MOST_COUNTED = 1_000_000_000;
 const countOf = (value: unknown) => (typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= MOST_COUNTED ? value : 0);
 
@@ -55,6 +73,7 @@ export class FeedPosts {
     redis: TagPostsRedis;
     appView: AppViewGet;
     readAsViewer?: ViewerRead | null;
+    sendFeedback?: SendFeedback | null;
     screen?: ProfileScreen;
     /** Has a post read from its author's server and passed on. */
     bring: (post: Pick<PopularPost, "protocol" | "uri">) => Promise<unknown>;
@@ -75,6 +94,35 @@ export class FeedPosts {
     const run = this.shared(key, params).finally(() => this.running.delete(key));
     this.running.set(key, run);
     return run;
+  }
+
+  /**
+   * Tells a feed that a reader wants more or less like one of its posts. It names the reader to the feed's operator,
+   * so it is only for one who let the feed know them. refused: the feed takes none, or the reader has no identity to send it with.
+   */
+  async feedback(asked: { viewer: string; uri: string; post: string; event: keyof typeof EVENTS; token?: string | null }): Promise<Feedback> {
+    const maker = FEED_URI.exec(asked.uri)?.[1];
+    if (!maker || !this.deps.sendFeedback || (await screenRefuses(this.deps.screen, maker, this.deps.logger))) return "refused";
+    let context: Record<string, unknown> | null = null;
+    try {
+      context = record(JSON.parse(asked.token ?? "null"));
+    } catch {
+      // Sent without it.
+    }
+    try {
+      const view = record(record(await this.deps.appView("app.bsky.feed.getFeedGenerator", { feed: asked.uri }))?.["view"]);
+      const service = view?.["did"];
+      if (typeof service !== "string") throw new Error("the AppView did not answer with a feed");
+      if (view!["acceptsInteractions"] !== true) return "refused";
+      const sent = await this.deps.sendFeedback(asked.viewer, service, {
+        feed: asked.uri,
+        interactions: [{ item: asked.post, event: EVENTS[asked.event], ...contextOf(context) }],
+      });
+      return sent ? "sent" : "refused";
+    } catch (error) {
+      this.deps.logger?.warn("discovery: feedback to a feed was not taken", { feed: asked.uri, error: error instanceof Error ? error.message : String(error) });
+      return "unavailable";
+    }
   }
 
   /** An answer that is the same for everyone. */
@@ -116,9 +164,14 @@ export class FeedPosts {
       if (!post || typeof uri !== "string" || !listed.has(uri)) return [];
       return [[uri, { likes: countOf(post["likeCount"]), reposts: countOf(post["repostCount"]), replies: countOf(post["replyCount"]) }]];
     }));
+    const tokens = viewer ? Object.fromEntries(entries.flatMap((entry) => {
+      const uri = record(entry?.["post"])?.["uri"];
+      const context = contextOf(entry);
+      return typeof uri === "string" && listed.has(uri) && Object.keys(context).length ? [[uri, JSON.stringify(context)]] : [];
+    })) : {};
     const cursor = body["cursor"];
     void this.take(uris);
-    return { status: "ok", uris, counts, cursor: typeof cursor === "string" && cursor && cursor.length <= MAX_CURSOR && cursor !== params["cursor"] ? cursor : null };
+    return { status: "ok", uris, counts, ...(Object.keys(tokens).length ? { tokens } : {}), cursor: typeof cursor === "string" && cursor && cursor.length <= MAX_CURSOR && cursor !== params["cursor"] ? cursor : null };
   }
 
   private async take(uris: string[]): Promise<void> {

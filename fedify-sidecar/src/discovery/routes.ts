@@ -39,6 +39,7 @@
  *
  * POST /internal/discovery/feeds, search-feeds, feed-info — ATProto feeds to offer, by name, by address (FeedDirectory).
  * POST /internal/discovery/feed-posts — the posts of a feed someone opens, which are then taken in (FeedPosts).
+ * POST /internal/discovery/feed-feedback — a reader's "more like this" or "less like this", for the feed's own server (FeedPosts.feedback).
  *
  * POST /internal/discovery/pack-suggestions — public starter packs and collections about those hashtags, on both
  * protocols, whose curators asked to be found (PackSuggestions). Same body:
@@ -59,7 +60,7 @@ import { type Headline, MAX_HEADLINE, MAX_STORY_PAGES } from "./SameStory.js";
 import { pageOf } from "./SharedLinks.js";
 import { MAX_WARM_TAGS, tagToOpen } from "./TagPosts.js";
 import { MAX_FEED_INFO, MAX_FEED_PEOPLE, MAX_FEED_SEARCH, MAX_FEED_TAGS, MAX_FEEDS } from "./FeedDirectory.js";
-import { MAX_CURSOR, MAX_FEED_PAGE } from "./FeedPosts.js";
+import { MAX_CURSOR, MAX_FEED_PAGE, MAX_TOKEN, POST_URI } from "./FeedPosts.js";
 import { FEED_URI } from "./RelayFeedCounts.js";
 import type { ConsentAnswer } from "./AccountConsent.js";
 import { followerIdFor, type FollowedTags, MAX_TAGS_PER_FOLLOWER } from "./FollowedTags.js";
@@ -443,6 +444,14 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
     if (viewer !== null && (typeof viewer !== "string" || !HTTPS_ACTOR.test(viewer))) return null;
     return { uri, cursor, viewer, limit: size(body["limit"], MAX_FEED_PAGE, 20) };
   }, "send uri (an at:// feed address), and limit, cursor and viewer (a WebID) when needed", ({ uri, ...options }) => feedPosts!.open(uri, options));
+
+  feedRoute("feed-feedback", 64 * 1024, Boolean(feedPosts), (body) => {
+    const { uri, post, viewer, event, token = null } = body;
+    if (typeof uri !== "string" || !FEED_URI.test(uri) || typeof post !== "string" || !POST_URI.test(post)) return null;
+    if (typeof viewer !== "string" || !HTTPS_ACTOR.test(viewer) || (event !== "more" && event !== "less")) return null;
+    if (token !== null && (typeof token !== "string" || token.length > MAX_TOKEN)) return null;
+    return { uri, post, viewer, event, token } as const;
+  }, "send uri (a feed), post, viewer (a WebID), event (more or less), and token when the feed gave one", async (asked) => ({ status: await feedPosts!.feedback(asked) }));
 
   const { trending, popularPosts, trendingLinks } = suggestions;
   listRoute("trending", "trends", MAX_TRENDS, 10, trending ? (...asked) => trending.list(...asked) : null);

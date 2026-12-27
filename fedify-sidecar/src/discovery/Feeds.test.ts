@@ -383,3 +383,51 @@ describe("feeds by accounts on our Pods", () => {
     expect((await directory.info([fresh.uri]))[0]).toMatchObject({ madeWith: "paper", likes: 0 });
   });
 });
+
+describe("feedback to a feed", () => {
+  const viewer = "https://pods.example/alice";
+  const uri = feedUri("foryou");
+  const post = postUri("one");
+  const build = (accepts = true, sendFeedback = vi.fn(async (): Promise<true | null> => true)) => {
+    const appViewReads = vi.fn(async (method: string) => method.endsWith("getFeedGenerator")
+      ? { view: { did: "did:web:feeds.example", acceptsInteractions: accepts } }
+      : { feed: [] });
+    const readAsViewer = async () => ({ feed: [{ ...entry("one"), feedContext: "because birds", reqId: "r1" }, entry("two")] });
+    return { posts: new FeedPosts({ redis: memory(), appView: appViewReads as never, readAsViewer, sendFeedback, bring: async () => undefined }), sendFeedback };
+  };
+
+  it("carries what the feed said about the post, which only a named reader gets", async () => {
+    const { posts, sendFeedback } = build();
+    const { tokens } = await posts.open(uri, { viewer });
+    expect(Object.keys(tokens!)).toEqual([post]);
+    expect(await posts.open(uri)).not.toHaveProperty("tokens");
+    expect(await posts.feedback({ viewer, uri, post, event: "less", token: tokens![post]! })).toBe("sent");
+    expect(sendFeedback).toHaveBeenCalledWith(viewer, "did:web:feeds.example", {
+      feed: uri,
+      interactions: [{ item: post, event: "app.bsky.feed.defs#requestLess", feedContext: "because birds", reqId: "r1" }],
+    });
+  });
+
+  it("goes without a token it can't read, and says when a feed takes none or can't be reached", async () => {
+    const { posts, sendFeedback } = build();
+    expect(await posts.feedback({ viewer, uri, post, event: "more", token: "{" })).toBe("sent");
+    expect(sendFeedback).toHaveBeenCalledWith(viewer, expect.anything(), { feed: uri, interactions: [{ item: post, event: "app.bsky.feed.defs#requestMore" }] });
+    const deaf = build(false);
+    expect(await deaf.posts.feedback({ viewer, uri, post, event: "more" })).toBe("refused");
+    expect(deaf.sendFeedback).not.toHaveBeenCalled();
+    expect(await build(true, vi.fn(async () => null)).posts.feedback({ viewer, uri, post, event: "more" })).toBe("refused");
+    expect(await build(true, vi.fn(async () => { throw new Error("HTTP 502"); })).posts.feedback({ viewer, uri, post, event: "more" })).toBe("unavailable");
+  });
+
+  it("answers the route, and refuses what isn't a post, a feed or a reader", async () => {
+    const { posts } = build();
+    const app = Fastify();
+    registerDiscoveryRoutes(app, { suggestions: { feedPosts: posts } as never, sidecarToken: "token" } as never);
+    const send = (body: object) => app.inject({ method: "POST", url: "/internal/discovery/feed-feedback", headers: { authorization: "Bearer token" }, payload: { viewer, uri, post, event: "less", ...body } });
+    expect((await send({})).json()).toEqual({ status: "sent" });
+    for (const wrong of [{ viewer: null }, { event: "seen" }, { post: uri }, { uri: post }, { token: 1 }, { token: "x".repeat(9001) }]) {
+      expect((await send(wrong)).statusCode).toBe(400);
+    }
+    await app.close();
+  });
+});

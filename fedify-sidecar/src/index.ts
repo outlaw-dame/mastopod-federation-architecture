@@ -109,7 +109,7 @@ import { DEFAULT_MAX_TAG_RELAYS, fediBuzzTagRelay, FollowedTags, FollowedTagSnap
 import { ConversationRecheck } from "./federation/conversation-backfill/ConversationRecheck.js";
 import { ActivityPodsClient } from "./services/activitypods-client.js";
 import { registerAtXrpcRoutes, attachSubscribeReposWebSocket } from "./at-adapter/xrpc/AtXrpcFastifyBridge.js";
-import { AtChatProxy, createAppViewProxy, readAppViewAs } from "./at-adapter/xrpc/AtChatProxy.js";
+import { AtChatProxy, createAppViewProxy, readAppViewAs, sendFeedInteractionsAs } from "./at-adapter/xrpc/AtChatProxy.js";
 import { AtNotificationXrpc, HttpAtPodNotificationClient } from "./at-adapter/notifications/AtNotificationXrpc.js";
 import { AtViewerMutes } from "./at-adapter/blocks/AtViewerMutes.js";
 import { registerAtPostMediaRoute } from "./at-adapter/xrpc/AtPostMediaRoute.js";
@@ -2818,6 +2818,8 @@ async function main() {
         });
       }
       try {
+        const accountOf = async (webId: string) =>
+          (await identityRepo?.getByWebId(webId)) ?? (await identityRepo?.getByActivityPubActorUri(webId)) ?? null;
         suggestions = createDiscovery({
           content: openSearchReader as any,
           ap: createSidecarRemoteFetchService({
@@ -2860,10 +2862,12 @@ async function main() {
           },
           // A feed that picks posts for its reader is asked as that account, once they said it may know them.
           readAsViewer: async (webId, nsid, params) => {
-            const binding = identityRepo
-              ? (await identityRepo.getByWebId(webId)) ?? (await identityRepo.getByActivityPubActorUri(webId))
-              : null;
+            const binding = await accountOf(webId);
             return atAppViewProxy && binding ? readAppViewAs(atAppViewProxy, binding, nsid, params) : null;
+          },
+          sendFeedback: async (webId, service, body) => {
+            const binding = await accountOf(webId);
+            return atAppViewProxy && binding ? sendFeedInteractionsAs(atAppViewProxy, binding, service, body) : null;
           },
           tagPostsRedis: remoteFetchCacheRedis as any,
           // A popular post is read from its author's own server, then goes to search and the app like any other.
