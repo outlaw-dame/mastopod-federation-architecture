@@ -61,6 +61,8 @@ export interface FoundPerson {
   displayName: string | null;
   avatarUrl: string | null;
   summary: string | null;
+  /** A group or community rather than a person. */
+  group?: true;
   /** The account whose full address was typed. */
   exact: boolean;
 }
@@ -505,10 +507,10 @@ function identityOf(person: Pick<FoundPerson, "actorUri" | "did">): string {
 }
 
 function fromProfile(profile: AccountProfile): FoundPerson {
-  const { protocol, id, handle, displayName, avatarUrl, summary } = profile;
+  const { protocol, id, handle, displayName, avatarUrl, summary, group } = profile;
   return {
     protocol, actorUri: protocol === "ap" ? id : null, did: protocol === "at" ? id : null,
-    handle, displayName, avatarUrl, summary, exact: true,
+    handle, displayName, avatarUrl, summary, ...(group ? { group } : {}), exact: true,
   };
 }
 

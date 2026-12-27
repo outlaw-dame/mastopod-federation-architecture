@@ -31,13 +31,19 @@ describe("trending", () => {
     const trending = new Trending({ content: { search }, cache: memoryCache() });
     const eclipse = { name: "#eclipse", tag: "eclipse", people: 20, posts: 40, networks: ["ap", "at"], category: "science", source: "relays", langs: [] };
     const news = { name: "#news", tag: "news", people: 70, posts: 90, networks: ["ap", "at"], category: "news", source: "relays", langs: ["en"] };
-    expect(await trending.list(10)).toEqual([eclipse]);
+    expect(await trending.list(10)).toEqual([{ ...eclipse, pace: "new" }]);
     expect(await trending.popular(10)).toEqual([news, eclipse]);
     expect((await trending.popular(10, "science")).map((t) => t.tag)).toEqual(["eclipse"]);
     expect((await trending.popular(10, null, ["ja"])).map((t) => t.tag)).toEqual(["eclipse", "news"]);
     const today = search.mock.calls[0]![0].body;
     expect(today.query.bool.must_not).toEqual([{ term: { hashtagOnly: true } }]);
     expect(search.mock.calls[1]![0].body.aggs.tags.terms.include).toEqual(["news", "eclipse", "onebusy", "nsfw", "noai"]);
+  });
+
+  it("calls a rise hot when it is many times the usual day", async () => {
+    const top = async () => [{ tag: "storm", people: 500, usual: 50 }, { tag: "vote", people: 500, usual: 200 }];
+    const list = await new Trending({ content: { search: answers([], []) }, cache: memoryCache(), relayTags: { top } }).list(5);
+    expect(list.map((t) => [t.tag, t.pace])).toEqual([["storm", "hot"], ["vote", undefined]]);
   });
 
   it("doesn't take a new source of posts for a surge, nor what it has nothing to compare with", async () => {

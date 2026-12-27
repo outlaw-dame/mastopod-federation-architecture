@@ -54,6 +54,8 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const BASELINE_DAYS = 7;
 /** As Mastodon asks before a hashtag trends. */
 const DEFAULT_MIN_PEOPLE = 5;
+/** From this many times the usual day a rise is called hot. */
+const HOT_FACTOR = 5;
 /** A rise is this many times the usual day... */
 const RISE_FACTOR = 2;
 /** ...and further above it than a tag that size varies by itself. */
@@ -79,6 +81,8 @@ export interface Trend {
   source: "relays" | "bluesky";
   /** The languages most people post it in; empty when not known. */
   langs: string[];
+  /** On what rises. new: hardly anyone used it in the week before. hot: many times its usual day. */
+  pace?: "new" | "hot";
 }
 
 interface TrendLists { trending: Trend[]; popular: Trend[] }
@@ -330,7 +334,13 @@ export class Trending {
       }];
     }));
     await this.categorize([...trends.values()], now).catch((error) => this.warn("categories", error));
-    return { trending: rising.map((key) => trends.get(key)!), popular: most.map((key) => ({ ...trends.get(key)! })) };
+    const paceOf = (key: string) => {
+      const known = [fediverse.get(key), atproto.get(key)].filter((topic): topic is NetworkTopic & { usual: number } => topic != null && topic.usual !== null);
+      const people = known.reduce((sum, topic) => sum + topic.people, 0);
+      const before = known.reduce((sum, topic) => sum + topic.usual, 0);
+      return before < 1 ? { pace: "new" as const } : people >= before * HOT_FACTOR ? { pace: "hot" as const } : {};
+    };
+    return { trending: rising.map((key) => ({ ...trends.get(key)!, ...paceOf(key) })), popular: most.map((key) => ({ ...trends.get(key)! })) };
   }
 
   /** One network's topics by key: the spelling, and the source, with the most people. Counts are not added up: they overlap. */
