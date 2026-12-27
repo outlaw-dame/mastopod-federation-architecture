@@ -135,7 +135,7 @@ const larger = (a: Engagement | undefined, b: Engagement): Engagement =>
  */
 export function onBothNetworks(post: Engagement & { alone?: Engagement }, atproto: Engagement, byOurs = 0): Engagement {
   const alone = post.alone ?? post;
-  return larger(larger(post, atproto), { shares: alone.shares + atproto.shares - byOurs, talk: alone.talk + atproto.talk });
+  return larger(larger(alone, atproto), { shares: alone.shares + atproto.shares - byOurs, talk: alone.talk + atproto.talk });
 }
 
 /** How popular a post is now: a doubling of people makes up for HALF_LIFE_HOURS of age. Exported for tests. */

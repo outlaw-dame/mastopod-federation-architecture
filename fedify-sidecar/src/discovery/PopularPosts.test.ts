@@ -362,7 +362,7 @@ describe("popular posts", () => {
   it("adds up what a post and its copy collected, and counts our own accounts, who react on both, once", async () => {
     expect(onBothNetworks({ shares: 60, talk: 2 }, { shares: 40, talk: 3 }, 5)).toEqual({ shares: 95, talk: 5 });
     // The index already added the copy's counts: they aren't added again.
-    expect(onBothNetworks({ shares: 100, talk: 0, alone: { shares: 60, talk: 0 } }, { shares: 40, talk: 0 })).toEqual({ shares: 100, talk: 0 });
+    expect(onBothNetworks({ shares: 100, talk: 0, alone: { shares: 60, talk: 0 } }, { shares: 40, talk: 0 }, 5)).toEqual({ shares: 95, talk: 0 });
     // Reactions seen here that were taken back since never make it less than one network counts.
     expect(onBothNetworks({ shares: 3, talk: 0 }, { shares: 2, talk: 0 }, 9)).toEqual({ shares: 3, talk: 0 });
 
