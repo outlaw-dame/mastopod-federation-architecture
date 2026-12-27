@@ -60,6 +60,55 @@ const declaration = {
 };
 
 describe("UnprojectedRecordWriteGateway", () => {
+  it("keeps the blobs such a record references, and releases them when it is deleted", async () => {
+    const { shard, podRepo } = await setup();
+    const lifecycle = {
+      prepareWrites: vi.fn(async (did: string, writes: unknown[]) => ({
+        did,
+        writes,
+        additions: [],
+      })),
+      linkWrites: vi.fn(async () => undefined),
+      releaseWrites: vi.fn(async () => undefined),
+    };
+    const gateway = new UnprojectedRecordWriteGateway(
+      {} as never,
+      podRepo,
+      { getByCanonicalAccountId: async () => ({ status: "active" }) as never },
+      lifecycle as never,
+    );
+    const record = {
+      $type: "app.example.album",
+      cover: {
+        $type: "blob",
+        ref: { $link: "bafkreicover" },
+        mimeType: "image/png",
+        size: 10,
+      },
+    };
+    await gateway.putRecord(
+      { repo: DID, collection: "app.example.album", rkey: "self", record },
+      AUTH,
+    );
+    expect(lifecycle.prepareWrites).toHaveBeenCalledWith(DID, [
+      expect.objectContaining({
+        uri: `at://${DID}/app.example.album/self`,
+        collection: "app.example.album",
+        record,
+      }),
+    ]);
+    expect(lifecycle.linkWrites).toHaveBeenCalled();
+    await gateway.deleteRecord(
+      { repo: DID, collection: "app.example.album", rkey: "self" },
+      AUTH,
+    );
+    expect(lifecycle.prepareWrites).toHaveBeenLastCalledWith(DID, [
+      expect.objectContaining({ action: "delete" }),
+    ]);
+    expect(lifecycle.releaseWrites).toHaveBeenCalled();
+    expect(shard.recordCount(DID)).toBe(0);
+  });
+
   it("keeps Germ’s declaration on first put, and replaces it on the next, with no ActivityPub copy", async () => {
     const { gateway, inner, shard, podRepo } = await setup();
     const put = (record: Record<string, unknown>) =>

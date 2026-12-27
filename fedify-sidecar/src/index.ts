@@ -4309,7 +4309,7 @@ async function main() {
           resultStore,
           identityBindingSyncService,
           logger,
-        }), podRepo, identityRepo);
+        }), podRepo, identityRepo, blobLifecycle);
         const atBlockWriteService = new AtBlockWriteService({
           writeGateway,
           identityRepo,

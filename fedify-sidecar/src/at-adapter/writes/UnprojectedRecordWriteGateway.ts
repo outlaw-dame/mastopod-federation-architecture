@@ -15,7 +15,12 @@
 
 import type { AtSessionContext } from "../auth/AtSessionTypes.js";
 import type { IdentityBindingRepository } from "../../core-domain/identity/IdentityBindingRepository.js";
-import { PodRepoError, type PodRepoClient } from "../repo/PodRepoClient.js";
+import type { AtBlobLifecycle } from "../blob/AtBlobLifecycle.js";
+import {
+  PodRepoError,
+  type PodRepoClient,
+  type PodRepoWrite,
+} from "../repo/PodRepoClient.js";
 import { nextTid } from "../repo/AtRkeyService.js";
 import { XrpcErrors } from "../xrpc/middleware/XrpcErrorMapper.js";
 import {
@@ -49,6 +54,11 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
     private readonly identityRepo: Pick<
       IdentityBindingRepository,
       "getByCanonicalAccountId"
+    >,
+    /** As the canonical path: blobs a record references are kept, and released when no record references them. */
+    private readonly blobLifecycle?: Pick<
+      AtBlobLifecycle,
+      "prepareWrites" | "linkWrites" | "releaseWrites"
     >,
   ) {}
 
@@ -123,20 +133,15 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
       return this.inner.deleteRecord(input, auth);
     const collection = this.collection(input.collection);
     await this.assertActive(auth);
-    const result = await this.podRepo.applyWrites({
-      did: auth.did,
-      writes: [
-        {
-          action: "delete",
-          collection,
-          rkey: input.rkey,
-          ...(input.swapRecord !== undefined
-            ? { swapRecord: input.swapRecord }
-            : {}),
-        },
-      ],
-      ...(input.swapCommit ? { swapCommit: input.swapCommit } : {}),
-    });
+    const write: PodRepoWrite = {
+      action: "delete",
+      collection,
+      rkey: input.rkey,
+      ...(input.swapRecord !== undefined
+        ? { swapRecord: input.swapRecord }
+        : {}),
+    };
+    const result = await this.commit(auth, write, input.swapCommit);
     return { commit: result.commit };
   }
 
@@ -195,11 +200,7 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
     },
     swapCommit: string | undefined,
   ): Promise<AtWriteResult> {
-    const result = await this.podRepo.applyWrites({
-      did: auth.did,
-      writes: [write],
-      ...(swapCommit ? { swapCommit } : {}),
-    });
+    const result = await this.commit(auth, write, swapCommit);
     const written = result.results[0];
     return {
       uri: written?.uri ?? `at://${auth.did}/${write.collection}/${write.rkey}`,
@@ -207,5 +208,35 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
       commit: result.commit,
       validationStatus: "unknown",
     };
+  }
+
+  /** One shard commit, with the blob lifecycle around it as AtProjectionWorker.commitOps does. */
+  private async commit(
+    auth: AtSessionContext,
+    write: PodRepoWrite,
+    swapCommit: string | undefined,
+  ) {
+    const lifecycle = this.blobLifecycle;
+    const plan = lifecycle
+      ? await lifecycle.prepareWrites(auth.did, [
+          {
+            action: write.action,
+            uri: `at://${auth.did}/${write.collection}/${write.rkey}`,
+            collection: write.collection,
+            ...(write.value ? { record: write.value } : {}),
+          },
+        ])
+      : null;
+    if (lifecycle && plan) await lifecycle.linkWrites(plan);
+    const result = await this.podRepo.applyWrites({
+      did: auth.did,
+      writes: [write],
+      ...(swapCommit ? { swapCommit } : {}),
+    });
+    if (lifecycle && plan) {
+      // The commit is saved; a failure here only keeps bytes longer than needed.
+      await lifecycle.releaseWrites(plan).catch(() => undefined);
+    }
+    return result;
   }
 }
