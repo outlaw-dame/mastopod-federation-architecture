@@ -352,7 +352,13 @@ async function runThreadiverse({ step, needs, state, pod, remote, community, rem
     const post = await remote.post(state.communityId, `Server post ${m3}`, `Server post ${m3}`);
     state.serverPost = post.id;
     state.serverPostUri = post.uri;
-    await pod.awaitInbox('post', x => unwrapped(x).type === 'Create' && JSON.stringify(x).includes(m3));
+    try {
+      await pod.awaitInbox('post', x => unwrapped(x).type === 'Create' && JSON.stringify(x).includes(m3));
+    } catch (error) {
+      // Say whether the Pod knows it follows the community: the shared inbox delivers by that index.
+      error.last = await pod.followDiagnostics(remoteActor).catch(e => ({ error: e.message }));
+      throw error;
+    }
     return { serverPostUri: post.uri };
   });
   if (needs('serverPost', 'serverPostUri')) {
@@ -483,10 +489,19 @@ async function startPod(webId, dataset, remoteActors) {
       await send({ type: 'Delete', object: objectId, ...audience([]) });
     },
     // A post or a reply in a community (a Group: Lemmy, PieFed): addressed to the group, which shares it with its
-    // members. A top-level post is a Page with a title, as the threadiverse writes them.
+    // members. A top-level post is a Note with a title, as Mastodon users post to a community; the
+    // threadiverse takes it as a post. (A Pod has no container for Page yet.)
+    async followDiagnostics(remote) {
+      const indexed = await broker.call('local-follow-index.followersOf', { remoteActorUri: remote }).catch(e => `error: ${e.message}`);
+      const following = await broker
+        .call('activitypub.collection.get', { resourceUri: actor.following, webId: 'system' }, { meta: { dataset, webId: 'system' } })
+        .then(c => asArray(c?.orderedItems ?? c?.items).map(idOf))
+        .catch(e => `error: ${e.message}`);
+      return { indexedFollowers: indexed, podFollowing: following };
+    },
     async postToGroup(group, { name, content, inReplyTo }) {
       const object = {
-        type: inReplyTo ? 'Note' : 'Page',
+        type: 'Note',
         attributedTo: webId,
         ...(name ? { name } : {}),
         content,
