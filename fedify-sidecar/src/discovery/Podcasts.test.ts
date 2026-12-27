@@ -1,9 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
+import { outsideJson } from "./createDiscovery.js";
 import { mostOf, PodcastEpisodes, popularity } from "./PodcastEpisodes.js";
 import {
   castopodEpisodes, castopodShows, funkwhaleEpisodes, peertubeEpisodes, podcastSources, seconds, trueFansEpisodes, voxportEpisodes,
   type PodcastEpisode, type PodcastPlatform, type PodcastSource,
 } from "./PodcastSources.js";
+
+const { safeGet } = vi.hoisted(() => ({ safeGet: vi.fn() }));
+vi.mock("../utils/safeHttp.js", async (original) => ({ ...await original<object>(), safeGet }));
 
 const NOW = Date.parse("2026-12-26T12:00:00Z");
 const daysAgo = (days: number) => new Date(NOW - days * 24 * 60 * 60 * 1000).toISOString();
@@ -217,9 +221,26 @@ describe("PodcastEpisodes", () => {
         episode("b", { audio: "https://sound.example/1.mp3" }),
       ]),
       source("truefans", [episode("c")]),
+      source("voxport", [episode("d", { account: { id: "did:plc:d", handle: null }, server: "https://pds.example" })]),
     ], { screen: { isDomainBlocked: async (host) => blocked.has(host) } });
-    expect(shows(await podcasts.list(10)).sort()).toEqual(["a", "b", "c"]);
-    blocked.add("one.example").add("sound.example").add("truefans.example");
+    expect(shows(await podcasts.list(10)).sort()).toEqual(["a", "b", "c", "d"]);
+    expect((await podcasts.list(10)).some((one) => "server" in one)).toBe(false);
+    blocked.add("one.example").add("sound.example").add("truefans.example").add("pds.example");
     expect(await podcasts.list(10)).toEqual([]);
+  });
+
+  it("reads nothing from a server this one blocks, nor through a redirect to it", async () => {
+    safeGet.mockImplementation(async (url: string, options: { allowHop(url: URL): Promise<boolean> }) => {
+      for (const hop of [url, "https://moved.example/x"]) if (!(await options.allowHop(new URL(hop)))) return null;
+      return { statusCode: 200, contentType: "application/json", url: new URL(url), body: Buffer.from("{}"), truncated: false };
+    });
+    const blocked = new Set<string>();
+    const read = outsideJson("test", { isDomainBlocked: async (host) => blocked.has(host) });
+    expect(await read("https://pds.example/xrpc/x")).toEqual({});
+    for (const host of ["pds.example", "moved.example"]) {
+      blocked.clear();
+      blocked.add(host);
+      await expect(read("https://pds.example/xrpc/x")).rejects.toThrow("no answer from pds.example");
+    }
   });
 });

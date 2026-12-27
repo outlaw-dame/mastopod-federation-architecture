@@ -69,11 +69,11 @@ describe('applyWrites', () => {
     expect(deleted).toEqual([`at://${DID}/app.bsky.feed.post/3ltwo`, `at://${DID}/app.bsky.feed.post/3lone`]);
   });
 
-  it('writes nothing when any write in the batch is malformed or not supported', async () => {
+  it('writes nothing when any write in the batch is malformed', async () => {
     const { gw, raw } = gateway();
     const route = new RepoApplyWritesRoute(gw);
     const bad = [
-      [post('3lone', 'a'), { ...post('3ltwo', 'b'), collection: 'app.bsky.feed.threadgate' }],
+      [post('3lone', 'a'), { ...post('3ltwo', 'b'), collection: 'not a collection' }],
       [post('3lone', 'a'), post('3lone', 'again')],
       [post('3lone', 'a'), { ...post('../x', 'b') }],
       [post('3lone', 'a'), { $type: 'com.atproto.repo.applyWrites#create', collection: 'app.bsky.feed.post', value: 'text' }],

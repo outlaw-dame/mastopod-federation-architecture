@@ -28,7 +28,7 @@ import type { PackIndex } from "./PackIndex.js";
 import { PackSuggestions } from "./PackSuggestions.js";
 import { AccountConsentChecker, type ApReader, type AppViewGet, type DiscoveryCache } from "./AccountConsent.js";
 import { AuthorPosts } from "./AuthorPosts.js";
-import { AccountProfiles, type ProfileScreen } from "./AccountProfiles.js";
+import { AccountProfiles, screenRefuses, type ProfileScreen } from "./AccountProfiles.js";
 import { BlueskyPopular } from "./BlueskyPopular.js";
 import { NetworkSuggestions } from "./NetworkSuggestions.js";
 import { apActorSources, atActorSources, PeopleSearch } from "./PeopleSearch.js";
@@ -88,6 +88,20 @@ export function appViewGetter(baseUrl: string, userAgent: string, fetchImpl: typ
       for (const item of Array.isArray(value) ? value : [value]) url.searchParams.append(key, item);
     }
     return getJson(url.toString(), userAgent, fetchImpl);
+  };
+}
+
+/** Reads JSON from addresses others wrote: public ones only, and none on a server this one blocks, redirects included. */
+export function outsideJson(userAgent: string, screen: ProfileScreen | undefined, logger?: Logger): PublicJson {
+  return async (url, maxBytes = MAX_JSON_BYTES) => {
+    const response = await safeGet(url, {
+      headers: { accept: "application/json", "user-agent": userAgent },
+      timeoutMs: PODCASTS_TIMEOUT_MS,
+      maxBytes,
+      allowHop: async (hop) => !(await screenRefuses(screen, `${hop.origin}/`, logger)),
+    });
+    if (response?.statusCode !== 200 || response.truncated) throw new Error(`no answer from ${new URL(url).host}`);
+    return JSON.parse(response.body.toString("utf8"));
   };
 }
 
@@ -184,6 +198,7 @@ export function createDiscovery(options: {
       appView,
       ...(options.profileScreen ? { screen: options.profileScreen } : {}),
       bring: options.bringPost,
+      getJson: outsideJson(options.userAgent, options.profileScreen, options.logger),
       logger: options.logger,
     })
     : null;
@@ -213,11 +228,7 @@ export function createDiscovery(options: {
   const podcasts = env["DISCOVERY_PODCASTS"] === "false" ? null : new PodcastEpisodes({
     sources: podcastSources({
       getJson: getPodcasts,
-      getOutsideJson: async (url, maxBytes = MAX_JSON_BYTES) => {
-        const response = await safeGet(url, { headers: { accept: "application/json", "user-agent": options.userAgent }, timeoutMs: PODCASTS_TIMEOUT_MS, maxBytes });
-        if (response?.statusCode !== 200 || response.truncated) throw new Error(`no answer from ${new URL(url).host}`);
-        return JSON.parse(response.body.toString("utf8"));
-      },
+      getOutsideJson: outsideJson(options.userAgent, options.profileScreen, options.logger),
       ap: options.podcastsAp ?? options.ap,
       appView,
       cache: options.cache,

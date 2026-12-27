@@ -67,7 +67,6 @@ import { RedisDomainReputationStore } from "./delivery/DomainReputationStore.js"
 import { SpamEvaluator } from "./mrf/SpamEvaluator.js";
 import { registerSpamDomainAdminRoutes } from "./admin/spam/fastify-routes.js";
 import { registerKeywordRulesAdminRoutes } from "./admin/spam/keyword-rules-routes.js";
-import { prewarmEmbeddingModel } from "./mrf/embedding/EmbeddingModel.js";
 import { RemoteSharedInboxCache } from "./delivery/RemoteSharedInboxCache.js";
 import {
   createOutboxIntentWorker,
@@ -214,6 +213,7 @@ import { DefaultRepostRecordSerializer } from "./at-adapter/projection/serialize
 // AT adapter — writes
 import { DefaultAtWriteNormalizer } from "./at-adapter/writes/DefaultAtWriteNormalizer.js";
 import { DefaultAtWritePolicyGate } from "./at-adapter/writes/DefaultAtWritePolicyGate.js";
+import { UnprojectedRecordWriteGateway } from "./at-adapter/writes/UnprojectedRecordWriteGateway.js";
 import { DefaultAtWriteGateway } from "./at-adapter/writes/DefaultAtWriteGateway.js";
 import { DefaultCanonicalClientWriteService } from "./at-adapter/writes/DefaultCanonicalClientWriteService.js";
 import { RedisAtWriteResultStore } from "./at-adapter/writes/AtWriteResultStore.js";
@@ -368,6 +368,7 @@ import { FeedRegistry } from "./feed/FeedRegistry.js";
 import { DefaultPodFeedService } from "./feed/PodFeedService.js";
 import { DefaultPodHydrationService } from "./feed/PodHydrationService.js";
 import { FeedMediaLinker } from "./feed/FeedMediaLinker.js";
+import { registerMediaLinkRoute } from "./feed/mediaLinkRoutes.js";
 import { OpenSearchFeedProvider } from "./feed/OpenSearchFeedProvider.js";
 import { OpenSearchHydrator } from "./feed/OpenSearchHydrator.js";
 import type { FeedDefinition } from "./feed/contracts.js";
@@ -3047,26 +3048,6 @@ async function main() {
       registerKeywordRulesAdminRoutes(app, mrfAdminStore, config.mrfAdminToken);
     }
 
-    // Prewarm MiniLM-L6 embedding model in the background if any semantic keyword
-    // rules are active, so the first inbound message does not pay the cold-load cost.
-    // Best-effort: failure only means the first semantic evaluation incurs the delay.
-    if (mrfAdminStore) {
-      void mrfAdminStore.getModuleConfig("keyword-filter")
-        .then((cfg) => {
-          if (!cfg?.enabled) return;
-          const rules = (cfg.config as { rules?: Array<{ semantic?: boolean }> }).rules ?? [];
-          if (rules.some((r) => r.semantic === true)) {
-            prewarmEmbeddingModel();
-            logger.info("Prewarming MiniLM-L6 embedding model (semantic keyword rules active)");
-          }
-        })
-        .catch((err: unknown) => {
-          logger.warn("Could not inspect keyword-filter config during startup prewarm", {
-            error: err instanceof Error ? err.message : String(err),
-          });
-        });
-    }
-
     // Raw (sidecar-native) inbox ingress: verifies the HTTP Signature (RFC 9421
     // or draft-cavage) before answering, so a sender whose delivery fails
     // verification hears 401 and one we could not judge hears 503 and retries.
@@ -3494,6 +3475,20 @@ async function main() {
         localActorOrigins: localActorOrigins.length > 0
           ? localActorOrigins
           : [process.env["ACTIVITYPODS_URL"] ?? "http://localhost:3000", `https://${config.domain}`],
+      });
+      // Memory keeps fediverse posts itself and asks for their media links here, whether or not feeds are on.
+      registerMediaLinkRoute(app, {
+        token: config.sidecarToken,
+        linker: new FeedMediaLinker({
+          localOrigins: [
+            process.env["ACTIVITYPODS_URL"] || "",
+            ...localActorOrigins,
+            ...(process.env["MEDIA_PUBLIC_ORIGINS"] || "").split(","),
+          ].map((value) => value.trim()).filter(Boolean),
+          pipelineBaseUrl: process.env["MEDIA_PIPELINE_BLOB_BASE_URL"] || undefined,
+          pipelineToken: process.env["MEDIA_PIPELINE_BLOB_TOKEN"] || undefined,
+          logger: { warn: (meta, message) => logger.warn(meta, message) },
+        }),
       });
     }
 
@@ -4307,7 +4302,8 @@ async function main() {
             ? { followObserver: atIngressRelevance.followAllowlist }
             : {}),
         });
-        const writeGateway  = new DefaultAtWriteGateway({
+        // Collections we translate go the canonical way; any other app's records are kept in the repo as they are.
+        const writeGateway  = new UnprojectedRecordWriteGateway(new DefaultAtWriteGateway({
           // Our users' posts from ATProto clients get the same content terms as those from ActivityPub.
           contentTerms: () => (contentTermScreen ??= startContentTermScreen()),
           normalizer:  new DefaultAtWriteNormalizer(),
@@ -4321,7 +4317,7 @@ async function main() {
           resultStore,
           identityBindingSyncService,
           logger,
-        });
+        }), podRepo, identityRepo, blobLifecycle, atRedis);
         const atBlockWriteService = new AtBlockWriteService({
           writeGateway,
           identityRepo,

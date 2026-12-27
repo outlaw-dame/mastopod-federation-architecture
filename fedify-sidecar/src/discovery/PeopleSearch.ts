@@ -44,6 +44,9 @@ const RESULT_TTL_SECONDS = 10 * 60;
 const CHECK_CONCURRENCY = 8;
 const MAX_JSON_BYTES = 1024 * 1024;
 const SOURCE_TIMEOUT_MS = 2500;
+/** Once accounts have been checked for this long, this many are enough to answer with. The other checks go on. */
+const SOON_MS = 1000;
+const ENOUGH = 5;
 const POPULAR_MATCHES = 3;
 const ACCT = /^@?([a-zA-Z0-9_.-]{1,100})@([a-zA-Z0-9.-]{1,253}\.[a-zA-Z]{2,63})$/u;
 const AT_HANDLE = /^@?((?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)$/u;
@@ -255,6 +258,9 @@ export function alternate<T>(...lists: T[][]): T[] {
 }
 
 export class PeopleSearch {
+  /** Searches under way, by key. */
+  private readonly running = new Map<string, Promise<PeopleSearchResult>>();
+
   constructor(private readonly deps: {
     sources: AtActorSource[];
     /** Fediverse servers asked for accounts by name. */
@@ -286,7 +292,21 @@ export class PeopleSearch {
         return { ...result, accounts: await this.screened(result.accounts) };
       } catch { /* search again */ }
     }
+    // The same search asked again before all of it was done: it gets the whole answer.
+    const known = this.running.get(key);
+    if (known) return known;
+    return new Promise((resolve, reject) => {
+      const whole = this.find(query, size, key, resolve).finally(() => this.running.delete(key));
+      this.running.set(key, whole);
+      whole.then(resolve, reject);
+    });
+  }
 
+  /**
+   * The whole answer. A few servers can take seconds to say whether an account may be shown, so `soon` gets the
+   * accounts known by then, marked partial.
+   */
+  private async find(query: string, size: number, key: string, soon: (result: PeopleSearchResult) => void): Promise<PeopleSearchResult> {
     const now = this.deps.now ?? Date.now;
     const deadline = now() + (this.deps.budgetMs ?? 6000);
     const wanted = size * 2;
@@ -339,6 +359,25 @@ export class PeopleSearch {
     let unread = 0;
     let cutShort = false;
     let accepted = 0;
+    const peopleSoFar = async (): Promise<FoundPerson[]> => {
+      const people: FoundPerson[] = exact ? [fromProfile(exact)] : [];
+      const seen = new Set(people.map(identityOf));
+      for (const person of found) {
+        if (!person || seen.has(identityOf(person))) continue;
+        seen.add(identityOf(person));
+        people.push(person);
+      }
+      return (await this.screened(onePerPerson(people))).slice(0, size);
+    };
+    let due = false;
+    let answeredSoon = false;
+    const answerSoon = () => {
+      if (!due || answeredSoon || accepted < ENOUGH) return;
+      answeredSoon = true;
+      // When this fails the whole answer still comes.
+      peopleSoFar().then((accounts) => soon({ accounts, partial: true }), () => undefined);
+    };
+    const timer = setTimeout(() => { due = true; answerSoon(); }, SOON_MS);
     // In order, stopping once the page is full: a check can cost a request to the account's own server.
     await Promise.all(Array.from({ length: Math.min(CHECK_CONCURRENCY, candidates.length) }, async () => {
       while (next < candidates.length && accepted < size) {
@@ -354,19 +393,13 @@ export class PeopleSearch {
         const { featuredTags: _featured, ...account } = answer.account;
         found[index] = { ...account, exact: false };
         accepted += 1;
+        answerSoon();
       }
-    }));
+    })).finally(() => clearTimeout(timer));
 
-    const people: FoundPerson[] = exact ? [fromProfile(exact)] : [];
-    const seen = new Set(people.map(identityOf));
-    for (const person of found) {
-      if (!person || seen.has(identityOf(person))) continue;
-      seen.add(identityOf(person));
-      people.push(person);
-    }
     const allAnswered = answered === this.deps.sources.length + (this.deps.apSources?.length ?? 0) + 1 && exactAnswer.ok;
     const result: PeopleSearchResult = {
-      accounts: (await this.screened(onePerPerson(people))).slice(0, size),
+      accounts: await peopleSoFar(),
       partial: !allAnswered || cutShort || unread > 0,
     };
     this.deps.logger?.info?.("discovery: people search answered", { ...networkTotals(checks), shown: shownByNetwork(result.accounts), partial: result.partial });

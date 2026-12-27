@@ -142,6 +142,36 @@ describe("people search", () => {
     expect(cache.store.size).toBe(1);
   });
 
+  it("answers with the accounts it has when others are slow, and keeps the whole answer for the next search", async () => {
+    vi.useFakeTimers();
+    try {
+      const names = ["a", "b", "c", "d", "e", "slow"];
+      const cache = memoryCache();
+      const { search, check } = build({ sources: [source("a", names)], cache });
+      let finish = () => {};
+      const waits = new Promise<void>((resolve) => { finish = resolve; });
+      check.mockImplementation(async (id: string) => {
+        if (id === did("slow")) await waits;
+        return account(id);
+      });
+      const first = search.search("photo", 10);
+      await vi.advanceTimersByTimeAsync(1000);
+      const soon = await first;
+      expect(ids(soon)).toEqual(names.slice(0, 5).map(did));
+      expect(soon.partial).toBe(true);
+      expect(cache.store.size).toBe(0);
+      const again = search.search("photo", 10);
+      await vi.advanceTimersByTimeAsync(0);
+      finish();
+      expect(await again).toMatchObject({ partial: false });
+      expect(ids(await again)).toEqual(names.map(did));
+      expect(ids(await search.search("photo", 10))).toEqual(names.map(did));
+      expect(check).toHaveBeenCalledTimes(names.length);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("stops at its time limit", async () => {
     let time = 0;
     const { search } = build({ sources: [source("a", ["one", "two"])], now: () => (time += 600), budgetMs: 500 });

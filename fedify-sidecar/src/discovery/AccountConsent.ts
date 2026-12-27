@@ -130,7 +130,7 @@ const cacheKey = (id: string) => `discovery:consent:v1:${createHash("sha256").up
  * read once, from the actor's own server. complete is false when a page could
  * not be read, or the collection says it has items and none were found.
  */
-async function readCollectionItems(
+export async function readCollectionItems(
   ap: ApReader,
   actorId: string,
   collection: unknown,

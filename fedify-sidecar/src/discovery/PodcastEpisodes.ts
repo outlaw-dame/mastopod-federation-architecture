@@ -83,7 +83,7 @@ export class PodcastEpisodes {
       source,
       list: new KeptList({
         cache: deps.cache,
-        key: `discovery:podcasts:v1:${source.platform}:${source.host}`,
+        key: `discovery:podcasts:v2:${source.platform}:${source.host}`,
         freshMs: FRESH_MS,
         keepSeconds: KEEP_SECONDS,
         build: async () => ({ value: await this.best(source), complete: true }),
@@ -102,7 +102,7 @@ export class PodcastEpisodes {
     }));
     const allowed = await Promise.all(answers.flat().map((episode) => this.allowed(episode)));
     const ranked = byPopularity(answers.flat().filter((_, index) => allowed[index]), this.now());
-    return bothFirst(readersFirst(onePerShow(ranked), languages)).slice(0, most);
+    return bothFirst(readersFirst(onePerShow(ranked), languages)).slice(0, most).map(({ server: _server, ...episode }) => episode);
   }
 
   private async best(source: PodcastSource): Promise<PodcastEpisode[]> {
@@ -125,9 +125,9 @@ export class PodcastEpisodes {
     return Promise.race([found, late]).finally(() => clearTimeout(timer));
   }
 
-  /** Neither its account nor any server the reader's app would open is one this server blocks. */
+  /** Neither its account, the server its records are on, nor any the reader's app would open is one this server blocks. */
   private async allowed(episode: PodcastEpisode): Promise<boolean> {
-    const ids = [episode.account?.id, episode.url, episode.audio, episode.image].filter((id): id is string => Boolean(id));
+    const ids = [episode.account?.id, episode.server, episode.url, episode.audio, episode.image].filter((id): id is string => Boolean(id));
     return !(await Promise.all(ids.map((id) => screenRefuses(this.deps.screen, id, this.deps.logger)))).includes(true);
   }
 

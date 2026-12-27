@@ -41,6 +41,8 @@ export interface PodcastEpisode {
   show: string;
   /** Who publishes it, when that is an account people can open: its actor URI or DID, and its handle. */
   account: { id: string; handle: string | null } | null;
+  /** The server its records are on, where neither its page nor its account says so; for blocks, not listed. */
+  server?: string;
   langs: string[];
   /** The people who follow the show, or how often it was played, as its platform counts. */
   audience: number;
@@ -387,6 +389,7 @@ export function voxportEpisodes(
       durationSeconds: seconds(value["duration"]),
       publishedAt: new Date(at).toISOString(), show: name,
       account: { id: owner.did, handle: owner.handle },
+      server: owner.pds,
       langs: languages(show["language"]),
       audience: owner.followers, plays: 0, likes: likes.get(uri) ?? 0,
     }];
