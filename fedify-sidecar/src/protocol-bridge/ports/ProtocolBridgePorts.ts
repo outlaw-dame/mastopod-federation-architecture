@@ -65,7 +65,7 @@ export interface ProjectionCommandMetadata {
 
 export interface AtAttachmentMediaHint extends Pick<
   CanonicalAttachment,
-  "attachmentId" | "mediaType" | "url" | "cid" | "blobCid" | "ipfsCid" | "sha256" | "byteSize" | "duration" | "digestMultibase" | "alt" | "width" | "height" | "focalPoint" | "blurhash" | "presentation"
+  "attachmentId" | "mediaType" | "url" | "cid" | "blobCid" | "ipfsCid" | "sha256" | "byteSize" | "duration" | "digestMultibase" | "alt" | "width" | "height" | "focalPoint" | "blurhash" | "presentation" | "captions"
 > {}
 
 export interface AtProjectionCommand {

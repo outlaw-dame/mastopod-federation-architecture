@@ -6,6 +6,8 @@
  * is the account's own, asks here for the blob to put in the record. The media pipeline reads the file from the Pod
  * and makes the same rendition a fediverse post's media gets on Bluesky: no location or other metadata, within the
  * lexicon's limits, and a GIF as a video. The blob is temporary until a record holds it.
+ *
+ * A video's captions come as their text (`vtt` in place of `url`), and the answer is their blob.
  */
 import type { FastifyInstance } from 'fastify';
 import type { IdentityBinding } from '../../core-domain/identity/IdentityBinding.js';
@@ -16,7 +18,7 @@ import { isExternalAtprotoBinding } from '../identity/ExternalAccountMode.js';
 
 export interface AtPostMediaRouteDeps {
   token: string;
-  uploads: Pick<AtBlobUploadService, 'ensurePodFile'>;
+  uploads: Pick<AtBlobUploadService, 'ensurePodFile' | 'ensureCaptions'>;
   getIdentity: (canonicalAccountId: string) => Promise<IdentityBinding | null>;
   logger?: { error: (meta: object, message: string) => void };
 }
@@ -44,16 +46,22 @@ export function registerAtPostMediaRoute(app: FastifyInstance, deps: AtPostMedia
   app.post('/api/internal/atproto/media', async (request, reply) => {
     void reply.header('cache-control', 'no-store');
     if (!bearerAuthorized(request, deps.token)) return reply.status(401).send({ error: 'Unauthorized' });
-    const { canonicalAccountId, url } = bodyOf(request.body);
-    if (!isWebAddress(canonicalAccountId) || !isWebAddress(url)) {
-      return reply.status(400).send({ error: 'InvalidRequest', message: 'canonicalAccountId and url are required' });
+    const { canonicalAccountId, url, vtt } = bodyOf(request.body);
+    if (!isWebAddress(canonicalAccountId) || (typeof vtt === 'string' ? url !== undefined : !isWebAddress(url))) {
+      return reply.status(400).send({ error: 'InvalidRequest', message: 'canonicalAccountId and either url or vtt are required' });
     }
     const binding = await deps.getIdentity(canonicalAccountId);
     if (!binding?.atprotoDid || isExternalAtprotoBinding(binding)) {
       return reply.status(404).send({ error: 'NotFound', message: 'This account has no ATProto identity here' });
     }
     try {
-      const media = await deps.uploads.ensurePodFile?.(binding.atprotoDid, url);
+      if (typeof vtt === 'string') {
+        const blob = await deps.uploads.ensureCaptions?.(binding.atprotoDid, new TextEncoder().encode(vtt));
+        return blob
+          ? reply.status(200).send({ blob })
+          : reply.status(422).send({ error: 'InvalidCaptions', message: 'The captions are not WebVTT, or are longer than Bluesky takes' });
+      }
+      const media = await deps.uploads.ensurePodFile?.(binding.atprotoDid, url as string);
       return media
         ? reply.status(200).send(media)
         : reply.status(404).send({ error: 'NotFound', message: 'The file could not be read' });

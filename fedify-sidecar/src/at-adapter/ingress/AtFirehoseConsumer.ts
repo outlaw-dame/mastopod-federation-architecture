@@ -76,6 +76,15 @@ export interface AtFirehoseConsumer {
    * Stop consuming and cleanly shut down the connection.
    */
   stop(sourceId: string): Promise<void>;
+
+  /**
+   * How long this source has sent nothing we could use. Frames that can't be
+   * read or repeat old ones don't count, so a relay that refuses our cursor
+   * or lost its sequence is noticed. Trouble on our side is not held against
+   * it: 0 while another replica reads it or reads are paused because we are
+   * behind, and a broker or Redis failure starts the count again.
+   */
+  idleMs?(sourceId: string): number;
 }
 
 // ---------------------------------------------------------------------------
@@ -168,6 +177,10 @@ export class DefaultAtFirehoseConsumer implements AtFirehoseConsumer {
       this.activeConnections.delete(sourceId);
     }
   }
+
+  idleMs(sourceId: string): number {
+    return this.activeConnections.get(sourceId)?.idleMs() ?? Number.POSITIVE_INFINITY;
+  }
 }
 
 class FirehoseConnection {
@@ -192,6 +205,11 @@ class FirehoseConnection {
   private renewingLease = false;
   private leaseReleasePromise: Promise<void> | null = null;
   private readonly sourceHost: string;
+  private lastProgressAt = Date.now();
+  /** Another replica owns this source, or did until our lease is set up. */
+  private standby = false;
+  /** Cursor found when we last took the source over. */
+  private seenCursor: number | null | undefined;
 
   constructor(
     private readonly source: AtFirehoseSource,
@@ -211,6 +229,10 @@ class FirehoseConnection {
       this.resolveInitial = resolve;
       this.rejectInitial = reject;
     });
+  }
+
+  idleMs(): number {
+    return this.standby || this.ws?.isPaused ? 0 : Date.now() - this.lastProgressAt;
   }
 
   async waitForInitialConnection(): Promise<void> {
@@ -250,10 +272,11 @@ class FirehoseConnection {
       while (this.isRunning) {
         try {
           if (this.sourceFence && !this.activeLease) {
-            const lease = await this.sourceFence.tryAcquire(this.source.id);
+            const lease = await this.ownFault(this.sourceFence.tryAcquire(this.source.id));
             if (!lease) {
               // A different live replica owns the upstream. Stay an idle
               // standby and retry; never open a second stream.
+              this.standby = true;
               this.signalFirstConnection();
             } else {
               this.activeLease = lease;
@@ -300,6 +323,16 @@ class FirehoseConnection {
     await this.releaseLeaseSafely();
   }
 
+  /** A failure of our Redis or broker: the relay did nothing wrong. */
+  private async ownFault<T>(work: Promise<T>): Promise<T> {
+    try {
+      return await work;
+    } catch (error) {
+      this.lastProgressAt = Date.now();
+      throw error;
+    }
+  }
+
   private startLeaseRenewal(): void {
     if (!this.sourceFence || !this.activeLease) return;
     if (this.leaseTimer) clearInterval(this.leaseTimer);
@@ -332,6 +365,7 @@ class FirehoseConnection {
 
   private dropLease(lease: FirehoseLease): void {
     if (this.activeLease !== lease) return;
+    this.lastProgressAt = Date.now();
     this.activeLease = null;
     this.lastAckedSeq = null;
     this.skippedSeq = null;
@@ -368,20 +402,25 @@ class FirehoseConnection {
   }
 
   private async connectAndWait(): Promise<void> {
-    let cursor = this.sourceFence
-      ? await this.sourceFence.getResumeCursor(
+    let cursor = await this.ownFault(this.sourceFence
+      ? this.sourceFence.getResumeCursor(
           this.source.id, this.requireLease())
-      : await this.cursorManager.getResumeCursor(this.source.id);
+      : this.cursorManager.getResumeCursor(this.source.id));
     if (this.sourceFence && cursor === null) {
       // Deployments from before the source fence kept their checkpoint in
       // the cursor manager's keys. The fence never writes those keys, so
       // with no fenced checkpoint yet, resume from them instead of a cold
       // live tail that would skip the backlog. An older cursor only means
       // more inclusive replay. The first fenced ack supersedes it.
-      cursor = await withRedisFenceDeadline(
+      cursor = await this.ownFault(withRedisFenceDeadline(
         this.cursorManager.getResumeCursor(this.source.id), LEGACY_CURSOR_READ_DEADLINE_MS,
-      );
+      ));
     }
+    // Taking over from another replica starts the count again only if that
+    // one got somewhere: replicas can also take turns failing to connect.
+    if (this.standby && cursor !== this.seenCursor) this.lastProgressAt = Date.now();
+    this.standby = false;
+    this.seenCursor = cursor;
     if (!this.isRunning) return;
     const url = new URL(this.source.url);
     if (url.pathname === "/") url.pathname = "/xrpc/com.atproto.sync.subscribeRepos";
@@ -574,6 +613,7 @@ class FirehoseConnection {
         this.lastAckedSeq = header.seq;
         this.skippedSeq = header.seq;
         this.reconnectAttempts = 0;
+        this.lastProgressAt = Date.now();
         return;
       }
     }
@@ -589,11 +629,12 @@ class FirehoseConnection {
     // Strictly serial: a later sequence must never overtake an unacknowledged
     // frame during broker congestion or a partial network failure.
     const lease = this.sourceFence ? this.requireLease() : null;
-    await this.eventPublisher.publish(this.rawTopic, envelope as any);
+    await this.ownFault(this.eventPublisher.publish(this.rawTopic, envelope as any));
     metrics.atFirehoseFramesBySource.inc({ source_host: this.sourceHost, source_type: this.source.sourceType });
     if (!this.isRunning || this.ws !== socket ||
         socket.readyState !== WebSocket.OPEN) return;
     if (header.seq > 0) {
+      this.lastProgressAt = Date.now();
       if (this.sourceFence) {
         await this.sourceFence.markAcknowledged(
           this.source.id, lease!, header.seq);

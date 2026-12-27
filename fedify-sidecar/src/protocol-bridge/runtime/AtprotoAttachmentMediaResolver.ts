@@ -95,6 +95,12 @@ export class AtprotoAttachmentMediaResolver implements AttachmentMediaResolver {
     });
   }
 
+  public async resolveCaptionsBlob(did: string, url: string): Promise<unknown | null> {
+    const file = await this.mediaClient.resolve(url);
+    if (!file || file.mimeType !== "text/vtt") return null;
+    return (await this.blobUploadService.ensureCaptions?.(did, file.bytes)) ?? null;
+  }
+
   /** The blob with the size of what was made, so that a post's picture has its shape before it loads. */
   private prepare(input: Parameters<AtBlobUploadService["ensureRendition"]>[0]): Promise<unknown> {
     return this.blobUploadService.ensureSizedRendition?.(input) ?? this.blobUploadService.ensureRendition(input);

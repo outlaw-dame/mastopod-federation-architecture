@@ -11,6 +11,7 @@ const ACCEPT_HEADER = [
   "image/png",
   "image/jpeg",
   "image/gif",
+  "text/vtt;q=0.95",
   "video/*;q=0.9",
   "image/*;q=0.8",
   "*/*;q=0.1",
@@ -24,6 +25,8 @@ const ALLOWED_MEDIA_MIME_TYPES = new Set([
   "video/mp4",
   "video/webm",
   "video/quicktime",
+  // A video's captions.
+  "text/vtt",
 ]);
 
 class AttachmentMediaResolutionError extends Error {
@@ -118,7 +121,7 @@ async function resolveAttachmentMedia({
   if (!mimeType) {
     throw new AttachmentMediaResolutionError(
       "unsupported_media_type",
-      "Remote attachment media must be a supported image or video type (JPEG, PNG, GIF, WebP, MP4, WebM, or QuickTime).",
+      "Remote attachment media must be a supported image or video type (JPEG, PNG, GIF, WebP, MP4, WebM, or QuickTime) or WebVTT captions.",
       415,
     );
   }
@@ -149,10 +152,19 @@ function chooseMimeType(headerMimeType, detectedMimeType) {
     return null;
   }
 
+  // Captions have a header of their own: text that only claims to be captions is refused.
+  if (candidate === "text/vtt" && detectedMimeType !== candidate) {
+    return null;
+  }
+
   return candidate;
 }
 
 function sniffMediaMimeType(bytes) {
+  if (/^(?:\ufeff)?WEBVTT(?:[ \t\r\n]|$)/.test(bytes.subarray(0, 16).toString("utf8"))) {
+    return "text/vtt";
+  }
+
   const imageMimeType = sniffImageMimeType(bytes);
   if (imageMimeType) {
     return imageMimeType;
