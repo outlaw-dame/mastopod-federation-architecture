@@ -8,7 +8,8 @@
  *    prevSpaceRev and catches up with listWriters.
  *  - A registration that lapsed since the last change is sent `registrationExpired` instead, once. That notice, and
  *    `spaceDeleted` when the space is deleted, are delivered reliably: a failure that may clear up is kept in Redis and
- *    retried with doubling delays from one minute to one hour, for 24 hours. A deletion notice replaces whatever is
+ *    retried after one minute, ten minutes, an hour, six hours and then every twelve hours, until a retry fails after
+ *    72 hours, as the reference PDS's SYNCER_NOTICE_RETRY_WINDOW. A deletion notice replaces whatever is
  *    pending for that syncer; an expiry notice never replaces one.
  *  - Nothing is sent while the authority is taken down or deactivated: its spaces are suspended.
  *  - The endpoint is the syncer's choice, so it is fetched only at a public HTTPS address, never by redirect.
@@ -18,11 +19,12 @@ import { randomUUID } from 'node:crypto';
 import type { Redis } from 'ioredis';
 import { fetch as undiciFetch } from 'undici';
 import { parsePublicHttpUrl, publicDispatcher } from '../../utils/safeHttp.js';
-import { nextRetryAt } from './SpaceRepoNotifier.js';
+import { nextSyncerRetryAt } from './SpaceRepoNotifier.js';
 
 const PENDING_KEY = 'at:space:syncer:pending';
 const LEASE_KEY = 'at:space:syncer:lease';
-const DAY = 24 * 60 * 60_000;
+/** How long a deletion or expiry notice is retried: a syncer offline for days still learns a space was deleted. */
+export const SYNCER_NOTICE_RETRY_WINDOW_MS = 72 * 60 * 60_000;
 const LEASE_MS = 30_000;
 const RETRY_INTERVAL_MS = 10_000;
 const RETRY_BATCH = 50;
@@ -176,7 +178,7 @@ export class SpaceSyncers {
     // An expiry notice never replaces a pending notice, so a deletion notice is never lost.
     if (existing && notice.kind === 'registrationExpired') return;
     const now = this.now();
-    const entry: PendingNotice = { ...recipient, notice, attempts: 1, retryAt: nextRetryAt(1, now), expiresAt: now + DAY };
+    const entry: PendingNotice = { ...recipient, notice, attempts: 1, retryAt: nextSyncerRetryAt(1, now), expiresAt: now + SYNCER_NOTICE_RETRY_WINDOW_MS };
     await this.options.redis.hset(PENDING_KEY, field, JSON.stringify(entry));
   }
 
@@ -217,7 +219,7 @@ export class SpaceSyncers {
             await redis.hdel(PENDING_KEY, field);
             continue;
           }
-          const next = { ...entry, attempts: entry.attempts + 1, retryAt: nextRetryAt(entry.attempts + 1, this.now()) };
+          const next = { ...entry, attempts: entry.attempts + 1, retryAt: nextSyncerRetryAt(entry.attempts + 1, this.now()) };
           await redis.hset(PENDING_KEY, field, JSON.stringify(next));
         }
       }
