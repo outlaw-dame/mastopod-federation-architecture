@@ -8,6 +8,7 @@ import { writeFileSync } from "node:fs";
 import { decodeFirst } from "cborg";
 import { activityPubTermFields, atprotoTermFields } from "../../src/content-terms/ContentTermFilter.js";
 import { contextOf } from "../../src/content-terms/TermSense.js";
+import { spellOutHashtags } from "../../src/content-terms/HashtagWords.js";
 import { KIND_OF, STRONG, TALK } from "./kinds.js";
 import { LABELERS, MINORS, NO_AI, YOUNG_PROFILE } from "./shared.js";
 
@@ -18,13 +19,14 @@ const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** marked: by a labeler. new, talk, strong, fediverse: to learn and test against. natural: only to count false alarms. */
 type Part = "marked" | "new" | "talk" | "strong" | "fediverse" | "natural";
-interface Post { net: "at" | "ap"; part: Part; id: string; author: string; text: string; lang: string; picture: boolean; answer: boolean; marks: string[] }
-const CAPS: Record<string, number> = { new: 2500, talk: 1300, strong: 1300, fediverse: 600, natural: 20_000, "antiblack-harassment": 1200, intolerant: 1300, rude: 1100 };
+interface Post { net: "at" | "ap"; part: Part; id: string; author: string; text: string; spelled?: string; lang: string; picture: boolean; answer: boolean; marks: string[] }
+const CAPS: Record<string, number> = { new: 1800, talk: 1800, strong: 1800, fediverse: 600, natural: 16_000, "antiblack-harassment": 900, intolerant: 2000, rude: 1500 };
 const posts: Post[] = [];
 const counts = new Map<string, number>(), perAuthor = new Map<string, number>(), seen = new Set<string>();
 const left = { minors: 0, takenDown: 0, asked: 0, gone: 0 };
 const marks = new Map<string, Set<string>>(), refused = new Set<string>();
 
+const tagsOf = (text: string) => text.match(/[#＃][\p{L}\p{M}\p{N}_]+/gu) ?? [];
 function take(part: Part, net: "at" | "ap", id: string, author: string, fields: { texts: string[]; hashtags: string[] }, rest: Pick<Post, "lang" | "picture" | "answer" | "marks">): void {
   const text = contextOf(fields, { pattern: /(?!)/u });
   if (text.replace(/#\S+|\P{L}/gu, "").length < 15) return;
@@ -33,7 +35,9 @@ function take(part: Part, net: "at" | "ap", id: string, author: string, fields: 
   const count = part === "marked" ? rest.marks[0]! : part;
   if (seen.has(same) || (counts.get(count) ?? 0) >= (CAPS[count] ?? 1500) || (perAuthor.get(author) ?? 0) >= 3) return;
   seen.add(same); counts.set(count, (counts.get(count) ?? 0) + 1); perAuthor.set(author, (perAuthor.get(author) ?? 0) + 1);
-  posts.push({ part, net, id, author, text, ...rest });
+  // Only where the capitals of a hashtag show words: the rest reads the same but for the sign.
+  const words = tagsOf(text).some((tag) => spellOutHashtags(tag).includes(" "));
+  posts.push({ part, net, id, author, text, ...(words ? { spelled: spellOutHashtags(text) } : {}), ...rest });
 }
 function takeRecord(part: Part, uri: string, record: any): void {
   if (typeof record?.text !== "string" || record.bridgyOriginalUrl) return;
@@ -63,7 +67,7 @@ async function atproto(): Promise<void> {
         }
         const luck = Math.random();
         const any = luck < 0.01;
-        if (!any && !(luck > 0.985 && (TALK.test(line) || STRONG.test(line)))) return;
+        if (!any && !(luck > 0.95 && (TALK.test(line) || STRONG.test(line)))) return;
         try {
           const event = JSON.parse(line);
           if (event?.commit?.operation !== "create") return;
@@ -162,9 +166,9 @@ async function labelled(): Promise<void> {
   note(await labelStream(await endpoint(LABELERS.blacksky), 0, QUICK ? 3000 : 1e7));
   const from = await endpoint(LABELERS.bluesky);
   const last = (await labelStream(from, null, 1)).at(-1)!.seq;
-  const pieces = QUICK ? 1 : 130;
+  const pieces = QUICK ? 1 : 170;
   // Two at a time, spread evenly over the newest twenty million places (February to December).
-  const starts = Array.from({ length: pieces }, (_, i) => last - Math.round((i + 0.5) * 20_000_000 / pieces));
+  const starts = Array.from({ length: pieces }, (_, i) => last - Math.round((i + 0.2) * 20_000_000 / pieces));
   const stop = Date.now() + 28 * 60_000;
   await Promise.all([0, 1].map(async () => { for (let start = starts.shift(); start !== undefined && Date.now() < stop; start = starts.shift()) note(await labelStream(from, start, 12_000)); }));
   // The rare ones first, so that a post with two marks counts for the rarer.
@@ -204,6 +208,6 @@ left.asked = at.filter(({ author }) => out.has(author)).length;
 left.takenDown = at.filter((post) => !out.has(post.author) && refuse(post)).length;
 const kept = posts.filter((post) => post.net === "ap" || (found.has(post.id) && !out.has(post.author) && !refuse(post)));
 const count = (items: string[]) => Object.fromEntries(Object.entries(Object.groupBy(items, (item) => item)).map(([name, list]) => [name, list!.length] as const).sort((a, b) => b[1] - a[1]).slice(0, 40));
-console.log(JSON.stringify({ matched: posts.length, leftOut: left, kept: kept.length, parts: count(kept.map(({ part }) => part)), marks: count(kept.flatMap((post) => post.marks)), langs: count(kept.map(({ lang }) => lang)), fediverseAnswers: answers }));
+console.log(JSON.stringify({ matched: posts.length, leftOut: left, kept: kept.length, parts: count(kept.map(({ part }) => part)), marks: count(kept.flatMap((post) => post.marks)), langs: count(kept.map(({ lang }) => lang)), camelCase: count(kept.filter(({ spelled }) => spelled).map(({ part }) => part)), fediverseAnswers: answers }));
 writeFileSync(OUT, JSON.stringify(kept));
 process.exit(0);

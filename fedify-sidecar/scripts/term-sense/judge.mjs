@@ -1,5 +1,5 @@
 /** A chat model says what kind of post each one is: node judge.mjs posts.json out.json minutes all|check|list [file].
- * all: every post but the natural ones. check: the test posts and those the first judge (file) and the labelers see otherwise.
+ * all: every post but the natural ones. the test posts first. check: the test posts the first judge (file) read.
  * list: the numbers in the file. Logs totals only. */
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -12,7 +12,6 @@ D: self-harm. It encourages, glorifies or gives ways to do self-harm, suicide or
 E: rude. It insults or crudely attacks a person or the reader, without any of the kinds above.
 Answer with the letter only.`;
 const LETTERS = ["A", "B", "C", "D", "E"], KINDS = ["none", "hate", "threat", "self-harm", "rude"];
-const KIND_OF = { intolerant: "hate", "antiblack-harassment": "hate", misogynoir: "hate", "white-supremacy": "hate", ableism: "hate", fatphobia: "hate", threat: "threat", violence: "threat", "self-harm": "self-harm", rude: "rude" };
 async function ask(text) {
   const response = await fetch("http://127.0.0.1:8080/v1/chat/completions", {
     method: "POST", headers: { "content-type": "application/json" },
@@ -40,11 +39,10 @@ const test = (post) => BigInt(`0x${createHash("sha256").update(post.author).dige
 const rank = (post, i) => {
   if (list) return list.has(i) ? 1 : 0;
   if (post.part === "natural") return 0;
-  if (!first) return 1;
+  if (!first) return test(post) ? 1 : 2;
   if (!first[i]) return 0;
   if (test(post)) return 1;
-  const says = KINDS[first[i].indexOf(Math.max(...first[i]))];
-  return says !== (KIND_OF[post.marks[0]] ?? "none") || Math.max(...first[i]) < 0.8 ? 2 : 0;
+  return 0;
 };
 const order = posts.map((_, i) => i).filter((i) => rank(posts[i], i) > 0).sort((a, b) => rank(posts[a], a) - rank(posts[b], b) || (a * 7919) % posts.length - (b * 7919) % posts.length);
 const out = Array(posts.length).fill(null), end = Date.now() + Number(minutes) * 60_000;
