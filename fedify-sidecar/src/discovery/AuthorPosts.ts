@@ -151,6 +151,8 @@ export class AuthorPosts {
       if (Number.isFinite(at)) last = at;
       // Some servers list the posts themselves instead of the Create activities.
       const post = activity["type"] === "Create" ? activity["object"] : activity["type"] === "Announce" ? null : activity;
+      // What is left of a deleted post: a Pod's outbox keeps its Create.
+      if (record(post)?.["type"] === "Tombstone") continue;
       const uri = httpsUrl(record(post)?.["id"] ?? post);
       if (!uri || !sameOrigin(uri, actorUri) || (post === activity && activity["attributedTo"] !== actorUri)) continue;
       const answers = httpsUrl(record(post)?.["inReplyTo"]);
