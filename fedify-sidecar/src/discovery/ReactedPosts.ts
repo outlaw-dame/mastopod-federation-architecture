@@ -10,7 +10,9 @@
  *
  * Kept in Valkey: a post's address and how many reactions were seen, for at most
  * two days. Not who reacted, and nothing that says whether the post is public:
- * PopularPosts shows only posts the public index has.
+ * PopularPosts shows only posts the public index has. How many of the reactions
+ * were by our own accounts is kept too: theirs go out on both networks, so a post
+ * that is on both has them in either count.
  */
 import { asArray, httpsUrl, record } from "./AccountConsent.js";
 import { originalOfBridgedPost } from "./CrossNetwork.js";
@@ -25,6 +27,7 @@ const REACTIONS = new Set(["Like", "EmojiReact", "Announce"]);
 
 export interface ReactedPostsRedis {
   eval(script: string, numKeys: number, ...args: (string | number)[]): Promise<unknown>;
+  zmscore(key: string, ...members: string[]): Promise<(string | null)[]>;
   zrevrange(key: string, start: number, stop: number, withScores: "WITHSCORES"): Promise<string[]>;
 }
 
@@ -60,11 +63,13 @@ export class ReactedPosts {
     logger?: { warn(message: string, meta?: Record<string, unknown>): void };
   } = {}) {}
 
-  /** Counts a reaction. Never throws, and what handles the activity needn't wait for it. */
-  async observe(activity: unknown, actorUri: string): Promise<void> {
+  /** Counts a reaction; `here`: by an account of ours. Never throws, and what handles the activity needn't wait for it. */
+  async observe(activity: unknown, actorUri: string, { here = false }: { here?: boolean } = {}): Promise<void> {
     try {
       const uri = reactedPost(activity, actorUri);
-      if (uri) await this.redis.eval(COUNT, 1, this.key(this.window()), uri, MAX_POSTS, TTL_SECONDS);
+      if (!uri) return;
+      const keys = [this.key(this.window()), ...(here ? [this.key(this.window(), "here:")] : [])];
+      await Promise.all(keys.map((key) => this.redis.eval(COUNT, 1, key, uri, MAX_POSTS, TTL_SECONDS)));
     } catch (error) {
       this.options.logger?.warn("reacted posts: write failed", { error: error instanceof Error ? error.message : String(error) });
     }
@@ -82,11 +87,21 @@ export class ReactedPosts {
     return [...seen].sort((a, b) => b[1] - a[1]).slice(0, limit).map(([uri]) => uri);
   }
 
+  /** How many reactions to each of these posts were by accounts of ours, for those that had any. */
+  async byOurs(uris: readonly string[]): Promise<Map<string, number>> {
+    const seen = new Map<string, number>();
+    if (!uris.length) return seen;
+    const current = this.window();
+    const windows = await Promise.all(Array.from({ length: WINDOWS }, (_, i) => this.redis.zmscore(this.key(current - i, "here:"), ...uris)));
+    for (const scores of windows) scores.forEach((score, i) => { if (score) seen.set(uris[i]!, (seen.get(uris[i]!) ?? 0) + (Number(score) || 0)); });
+    return seen;
+  }
+
   private window(): number {
     return Math.floor((this.options.now ?? Date.now)() / WINDOW_MS);
   }
 
-  private key(window: number): string {
-    return `${PREFIX}:${window}`;
+  private key(window: number, kind = ""): string {
+    return `${PREFIX}:${kind}${window}`;
   }
 }

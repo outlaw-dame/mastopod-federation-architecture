@@ -6,7 +6,7 @@ import { onePerPerson, rankTogether, topicKey } from "./CrossNetwork.js";
 import { FediverseTrends, type FediversePost, parseTrendPosts, parseTrendTags, trendServers } from "./FediverseTrends.js";
 import { KeptList } from "./KeptList.js";
 import { detectLanguage, languageCodes, mainLanguages, readersFirst } from "./Languages.js";
-import { heat, PopularPosts, reach } from "./PopularPosts.js";
+import { heat, onBothNetworks, PopularPosts, reach } from "./PopularPosts.js";
 import { hasEngagementCreateOp, RelayPostCounts, subjectsInBlocks, writtenAt } from "./RelayPostCounts.js";
 import { languagesInBlocks, RelayTagCounts } from "./RelayTagCounts.js";
 import { DEFAULT_TOPIC_TAGS } from "./TopicSample.js";
@@ -269,7 +269,7 @@ describe("popular posts", () => {
     uri, likeCount, repostCount: 0, labels: [], author: { did: uri.split("/")[2], handle: "x.example", labels: [], ...author },
     record: { text: "", createdAt: new Date(NOW - 2 * HOUR).toISOString(), ...record }, ...extra,
   });
-  const setup = (options: { served?: FediversePost[]; views?: any[]; hits?: any[]; refuse?: string[]; blocked?: string[]; topics?: any; own?: Record<string, any>; reactedTo?: string[]; logger?: any; budgetMs?: number }) => {
+  const setup = (options: { served?: FediversePost[]; views?: any[]; hits?: any[]; refuse?: string[]; blocked?: string[]; topics?: any; own?: Record<string, any>; reactedTo?: string[]; logger?: any; budgetMs?: number; copies?: Record<string, string>; byOurs?: Record<string, number> }) => {
     const views = options.views ?? [];
     const appView = vi.fn(async (_method: string, params: Record<string, string | string[]>) => ({ posts: views.filter((v) => params["uris"]!.includes(v.uri)) }));
     const check = vi.fn(async (id: string, _options?: { ours?: boolean }) => (options.refuse?.includes(id) ? { ok: false, reason: "opt_out_tag" } : { ok: true, account: {} }) as any);
@@ -286,10 +286,11 @@ describe("popular posts", () => {
     const popular = new PopularPosts({
       content: { search }, cache, consent: { checkActor: check, checkDid: check }, appView, bring, now: () => NOW,
       fediverse: { posts: async () => options.served ?? [] },
-      relayPosts: { top: async () => views.map((v) => ({ uri: v.uri, people: v.likeCount })) },
+      relayPosts: { top: async () => views.filter((v) => !Object.values(options.copies ?? {}).includes(v.uri)).map((v) => ({ uri: v.uri, people: v.likeCount })) },
       screen: { isDomainBlocked: async (host) => options.blocked?.includes(host) ?? false },
       topics: options.topics,
-      reacted: { posts: { top: async () => options.reactedTo ?? Object.keys(options.own ?? {}) }, ap: { fetch: read } },
+      reacted: { posts: { top: async () => options.reactedTo ?? Object.keys(options.own ?? {}), byOurs: async () => new Map(Object.entries(options.byOurs ?? {})) }, ap: { fetch: read } },
+      bridgedCopies: { getCopy: async ({ id }) => options.copies?.[id] ? { protocol: "at", uri: options.copies[id] } : null },
       logger: options.logger,
       budgetMs: options.budgetMs,
     });
@@ -356,6 +357,26 @@ describe("popular posts", () => {
       views: [view(native, 100), view(copyOfAda, 500, {}, { bridgyOriginalUrl: "https://a.example/@ada/1" }, { handle: "ada.a.example.ap.brid.gy" })],
     });
     expect((await popular.list(10)).map((p) => [p.uri, p.networks])).toEqual([["https://a.example/ada/1", ["ap", "at"]], [native, ["ap", "at"]]]);
+  });
+
+  it("adds up what a post and its copy collected, and counts our own accounts, who react on both, once", async () => {
+    expect(onBothNetworks({ shares: 60, talk: 2 }, { shares: 40, talk: 3 }, 5)).toEqual({ shares: 95, talk: 5 });
+    // The index already added the copy's counts: they aren't added again.
+    expect(onBothNetworks({ shares: 100, talk: 0, alone: { shares: 60, talk: 0 } }, { shares: 40, talk: 0 })).toEqual({ shares: 100, talk: 0 });
+    // Reactions seen here that were taken back since never make it less than one network counts.
+    expect(onBothNetworks({ shares: 3, talk: 0 }, { shares: 2, talk: 0 }, 9)).toEqual({ shares: 3, talk: 0 });
+
+    // A copy too small to be found by itself, on a post whose web address nobody gave: 60 and 40 come before 97, 60 and 35 after it.
+    const copy = atUri(did("c"), 2, 3);
+    const options = {
+      served: [ap("high", 97), ap("low", 90)], copies: { "https://c.example/1": copy },
+      hits: [{ ap: { objectUri: "https://c.example/1" }, author: { apUri: "https://c.example/u" }, createdAt: new Date(NOW - 2 * HOUR).toISOString(),
+        engagement: { likeCount: 60 }, text: "" }],
+      views: [view(copy, 40, {}, { bridgyOriginalUrl: "https://c.example/@u/1" }, { handle: "u.c.example.ap.brid.gy" })],
+    };
+    const order = async (more: object) => (await setup({ ...options, ...more }).popular.list(10)).map((p) => p.uri);
+    expect(await order({})).toEqual(["https://c.example/1", "https://a.example/high/1", "https://a.example/low/1"]);
+    expect(await order({ byOurs: { "https://c.example/1": 5 } })).toEqual(["https://a.example/high/1", "https://c.example/1", "https://a.example/low/1"]);
   });
 
   describe("made on a Pod here", () => {

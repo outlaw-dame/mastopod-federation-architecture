@@ -28,7 +28,7 @@ describe("the post a reaction is about", () => {
 
   it("never throws into what handles the activity", async () => {
     const warn = vi.fn();
-    const posts = new ReactedPosts({ eval: async () => { throw new Error("down"); }, zrevrange: async () => [] }, { logger: { warn } });
+    const posts = new ReactedPosts({ eval: async () => { throw new Error("down"); }, zmscore: async () => [], zrevrange: async () => [] }, { logger: { warn } });
     await posts.observe({ type: "Like", object: POST }, BO);
     expect(warn).toHaveBeenCalledOnce();
   });
@@ -104,6 +104,12 @@ describe.skipIf(!url)("with Valkey", () => {
     await like(1, 2);
     await like(3, 1);
     expect(await posts.top(2)).toEqual(["https://pod.example/ana/data/1", "https://pod.example/ana/data/2"]);
+    expect(await posts.byOurs(["https://pod.example/ana/data/1"])).toEqual(new Map());
+    await posts.observe({ type: "Like", object: "https://m.example/1" }, "https://pod.example/p1", { here: true });
+    now += 12 * 3_600_000;
+    await posts.observe({ type: "Announce", object: "https://m.example/1" }, "https://pod.example/p1", { here: true });
+    await posts.observe({ type: "Like", object: "https://m.example/1" }, "https://m.example/users/cy");
+    expect(await posts.byOurs(["https://m.example/2", "https://m.example/1"])).toEqual(new Map([["https://m.example/1", 2]]));
     expect(await redis.ttl((await redis.keys("discovery:reacted-posts:v1:*"))[0]!)).toBeGreaterThan(47 * 3600);
     now += 48 * 3_600_000;
     expect(await posts.top(10)).toEqual([]);

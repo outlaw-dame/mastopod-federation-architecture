@@ -42,6 +42,7 @@ import { PodcastEpisodes } from "./PodcastEpisodes.js";
 import { podcastSources, type PublicJson } from "./PodcastSources.js";
 import { type PopularPost, PopularPosts } from "./PopularPosts.js";
 import type { OwnLinks } from "./OwnLinks.js";
+import type { BridgedCopyStore } from "../search/aliases/BridgedCopyStore.js";
 import type { ReactedPosts } from "./ReactedPosts.js";
 import type { RelayFeedCounts } from "./RelayFeedCounts.js";
 import type { RelayPostCounts } from "./RelayPostCounts.js";
@@ -133,7 +134,9 @@ export function createDiscovery(options: {
   /** The posts most people liked or reposted across the ATProto relays, for popular posts. */
   relayPosts?: Pick<RelayPostCounts, "top"> | null;
   /** Posts people reacted to through this server, and what reads their counts from their own, for popular posts. */
-  reactedPosts?: { posts: Pick<ReactedPosts, "top">; ap: ApReader } | null;
+  reactedPosts?: { posts: Pick<ReactedPosts, "top" | "byOurs">; ap: ApReader } | null;
+  /** Where Bridgy put copies of fediverse posts on ATProto. */
+  bridgedCopies?: Pick<BridgedCopyStore, "getCopy"> | null;
   /** Pages people on our own Pods share, for trending links and who is talking about a page. */
   ownLinks?: Pick<OwnLinks, "top" | "posts"> | null;
   /** Whether an actor is an account of a Pod here. */
@@ -311,6 +314,7 @@ export function createDiscovery(options: {
       appView,
       relayPosts: options.relayPosts,
       reacted: options.reactedPosts,
+      bridgedCopies: options.bridgedCopies,
       fediverse,
       topics,
       ...(options.profileScreen ? { screen: options.profileScreen } : {}),

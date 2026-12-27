@@ -1401,14 +1401,14 @@ async function main() {
     // The hosts of our Pods, which need not be this server's: as set, and as seen on what our accounts commit.
     const ownHosts = new Set([config.domain, process.env["ACTIVITYPODS_PUBLIC_URL"], process.env["ACTIVITYPODS_URL"]].flatMap((value) => hostIn(value) ?? []));
     const isOurs = (uri: string) => ownHosts.has(hostIn(uri) ?? "");
-    const observeReceived = (activity: Record<string, unknown>, actorUri: string) => {
-      void reactedPosts?.observe(activity, actorUri);
+    const observeReceived = (activity: Record<string, unknown>, actorUri: string, here = false) => {
+      void reactedPosts?.observe(activity, actorUri, { here });
       void ownPosts?.observe(activity);
     };
     const observeCommitted = (activity: Record<string, unknown>, actorUri: string) => {
       const host = hostIn(actorUri);
       if (host) ownHosts.add(host);
-      observeReceived(activity, actorUri);
+      observeReceived(activity, actorUri, true);
       void ownLinks?.observe(activity, actorUri);
     };
     const createSidecarRemoteFetchService = (opts: {
@@ -2847,6 +2847,7 @@ async function main() {
             posts: reactedPosts,
             ap: countsAp,
           },
+          bridgedCopies: new RedisBridgedCopyStore(remoteFetchCacheRedis as any),
           ownLinks,
           isOurs,
           relayTagPosts: new RelayTagPosts(remoteFetchCacheRedis as any),
