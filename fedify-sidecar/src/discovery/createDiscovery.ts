@@ -92,6 +92,8 @@ export function createDiscovery(options: {
   ap: ApReader;
   /** Reads follow lists, with its own limit per server so they never use up the one above. */
   followsAp?: ApReader;
+  /** Reads podcast shows, of which one server can have dozens, without using up what the others may ask it. */
+  podcastsAp?: ApReader;
   cache: DiscoveryCache;
   userAgent: string;
   /** This server's moderation, applied to every profile answer (domain blocks, subject rules). */
@@ -207,7 +209,7 @@ export function createDiscovery(options: {
         if (response?.statusCode !== 200 || response.truncated) throw new Error(`no answer from ${new URL(url).host}`);
         return JSON.parse(response.body.toString("utf8"));
       },
-      ap: options.followsAp ?? options.ap,
+      ap: options.podcastsAp ?? options.ap,
       appView,
       cache: options.cache,
       onError: (part, error) => options.logger?.warn("discovery: podcasts could not be read", { part, error: error instanceof Error ? error.message : String(error) }),

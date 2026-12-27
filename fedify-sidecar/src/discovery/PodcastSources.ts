@@ -92,15 +92,21 @@ export function seconds(value: unknown): number | null {
   return Math.round(value.trim().split(":").reduce((sum, part) => sum * 60 + Number(part), 0)) || null;
 }
 
+/** What each item gives; those that fail are left out. When all of them do, so does the whole, and what was kept stays. */
 async function each<T, R>(items: T[], read: (item: T) => Promise<R[]>, onError?: (error: unknown) => void, together = CONCURRENCY): Promise<R[]> {
   const out: R[] = [];
+  const errors: unknown[] = [];
   for (let start = 0; start < items.length; start += together) {
     const answers = await Promise.allSettled(items.slice(start, start + together).map(read));
     for (const answer of answers) {
       if (answer.status === "fulfilled") out.push(...answer.value);
-      else onError?.(answer.reason);
+      else {
+        errors.push(answer.reason);
+        onError?.(answer.reason);
+      }
     }
   }
+  if (errors.length && errors.length === items.length) throw errors[0];
   return out;
 }
 
@@ -155,7 +161,8 @@ export function castopodEpisodes(body: unknown, show: CastopodShow, now: number)
 function castopod({ getJson, ap, cache, onError }: SourceDeps): PodcastSource {
   const read = async (url: string) => {
     const answer = await ap.fetch({ url });
-    return answer.ok ? answer.body : null;
+    if (!answer.ok) throw new Error(`${new URL(url).host}: ${answer.reason}`);
+    return answer.body;
   };
   // Asking hundreds of servers takes a while, and how many follow a show changes slowly.
   const followed = new KeptList<CastopodShow[]>({
@@ -163,12 +170,14 @@ function castopod({ getJson, ap, cache, onError }: SourceDeps): PodcastSource {
     onError: (error) => onError?.("castopod shows", error),
     build: async () => {
       const shows = castopodShows(await getJson(CASTOPOD_INDEX, 16 * MEGABYTE), Date.now());
+      let failed = 0;
       const value = await each(shows, async (show) => {
         const followers = count(record(await read(`${show.actor}/followers`))?.["totalItems"]);
         return followers >= CASTOPOD_FOLLOWERS ? [{ ...show, followers }] : [];
-      }, undefined, 2 * CONCURRENCY);
+      }, () => { failed += 1; }, 2 * CONCURRENCY);
       value.sort((a, b) => b.followers - a.followers);
-      return { value, complete: value.length > 0 };
+      // Some servers are always gone; when most are, the fault is here.
+      return { value, complete: value.length > 0 && failed < shows.length / 2 };
     },
   });
   return {
@@ -222,11 +231,9 @@ function peertube({ getJson, onError }: SourceDeps): PodcastSource {
     host: "sepiasearch.org",
     read: async (now) => {
       const since = encodeURIComponent(new Date(now - MAX_AGE_MS).toISOString());
-      const errors: unknown[] = [];
       const found = await each(["search=podcast", "tagsOneOf[]=podcast"], async (what) =>
         peertubeEpisodes(await getJson(`${SEPIA}?${what}&startDate=${since}&sort=-publishedAt&count=100&nsfw=false&isLive=false`, 4 * MEGABYTE), now),
-      (error) => { errors.push(error); onError?.("peertube", error); });
-      if (errors.length === 2) throw errors[0];
+      (error) => onError?.("peertube", error));
       return [...new Map(found.map((episode) => [episode.url, episode])).values()];
     },
   };

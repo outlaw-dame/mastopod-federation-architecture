@@ -2752,6 +2752,13 @@ async function main() {
             maxBytes: 512 * 1024,
             timeoutMs: 5000,
           }),
+          podcastsAp: createSidecarRemoteFetchService({
+            rateLimitPrefix: "discovery-podcasts",
+            // One Castopod server can have thirty shows, and a read may be signed twice.
+            perDomainPerMinute: 90,
+            maxBytes: 512 * 1024,
+            timeoutMs: 5000,
+          }),
           cache: remoteFetchCacheRedis as any,
           relayTags: new RelayTagCounts(remoteFetchCacheRedis as any),
           relayPosts: new RelayPostCounts(remoteFetchCacheRedis as any),

@@ -120,6 +120,32 @@ describe("podcast platforms", () => {
   });
 });
 
+describe("Castopod's servers", () => {
+  const shown = Array.from({ length: 4 }, (_, index) => ({
+    link: `https://s${index}.example/@tides`, title: `Show ${index}`, language: "en", explicit: 0, dead: 0, newestItemPubdate: Date.now() / 1000 - 60,
+  }));
+  const castopod = (answer: (url: string) => unknown) => podcastSources({
+    getJson: async () => shown, getOutsideJson: vi.fn(), appView: vi.fn(), cache: memoryCache(),
+    ap: { fetch: async ({ url }: { url: string }) => {
+      const body = answer(url);
+      return body ? { ok: true, body } : { ok: false, status: 502, reason: "network" };
+    } },
+  } as unknown as Parameters<typeof podcastSources>[0], []).find(({ platform }) => platform === "castopod")!;
+  const episodes = (url: string) => ({ orderedItems: [{
+    type: "PodcastEpisode", id: `${url.replace(/\?.*$/u, "")}/one`, published: new Date().toISOString(), image: { url: "https://a.example/1.jpg" }, audio: { name: "One", duration: 60, url: "https://a.example/1.mp3" },
+  }] });
+
+  it("leaves out a server that doesn't answer", async () => {
+    const found = await castopod((url) => url.startsWith("https://s0.") ? null : url.endsWith("/followers") ? { totalItems: 50 } : episodes(url)).read(Date.now());
+    expect(found.map(({ show }) => show).sort()).toEqual(["Show 1", "Show 2", "Show 3"]);
+  });
+
+  it("fails when none answers, so that what was kept stays", async () => {
+    await expect(castopod(() => null).read(Date.now())).rejects.toThrow("network");
+    await expect(castopod((url) => url.endsWith("/followers") ? { totalItems: 50 } : null).read(Date.now())).rejects.toThrow("network");
+  });
+});
+
 describe("PodcastEpisodes", () => {
   it("measures an episode against the most of its platform, and by how many people stand behind it", () => {
     const of = (over: Partial<PodcastEpisode>, others: Partial<PodcastEpisode>[] = []) => {
