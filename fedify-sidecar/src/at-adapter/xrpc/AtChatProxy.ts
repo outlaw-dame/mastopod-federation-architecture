@@ -32,7 +32,7 @@
 
 import { ScopePermissions } from '@atproto/oauth-scopes';
 import { fetch as undiciFetch } from 'undici';
-import { publicDispatcher } from '../../utils/safeHttp.js';
+import { parsePublicHttpUrl, publicDispatcher } from '../../utils/safeHttp.js';
 import type { AtSessionContext } from '../auth/AtSessionTypes.js';
 
 export const DEFAULT_CHAT_SERVICE_DID = 'did:web:api.bsky.chat';
@@ -121,9 +121,14 @@ const MAX_FEED_SERVICES = 5000;
 const SEND_INTERACTIONS = 'app.bsky.feed.sendInteractions';
 const FEED_SERVICE_ID = 'bsky_fg';
 
-/** For servers anyone may name: only public addresses, checked when the socket connects. */
-const publicFetch = ((url: string, init: object) =>
-  undiciFetch(url, { ...init, dispatcher: publicDispatcher() } as never)) as unknown as typeof fetch;
+/**
+ * For servers anyone may name: only public addresses. Names are checked when the socket connects; an address written
+ * out in the URL is never looked up, so it is checked before.
+ */
+const publicFetch = (async (url: string, init: object) => {
+  if (!parsePublicHttpUrl(url)) throw new Error('Not a public address');
+  return undiciFetch(url, { ...init, dispatcher: publicDispatcher() } as never);
+}) as unknown as typeof fetch;
 
 export interface AtChatProxyRequest {
   method: 'GET' | 'POST';

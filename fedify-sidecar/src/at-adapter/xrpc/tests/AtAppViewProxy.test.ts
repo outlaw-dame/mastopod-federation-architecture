@@ -1,6 +1,8 @@
 /**
  * app.bsky.* reads passed on to Bluesky's AppView, as a PDS does for the Bluesky app.
  */
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { createAppViewProxy, readAppViewAs, sessionMayUseAppView, type AtChatProxy } from '../AtChatProxy.js';
@@ -104,9 +106,17 @@ describe('AppView pipethrough', () => {
     });
 
     it('never reaches an inside address', async () => {
-      const proxy = createAppViewProxy({ signServiceAuth: async () => ({ token: 't' }) });
-      expect((await send(proxy, 'did:web:localhost#bsky_fg')).status).toBe(502);
-      expect((await send(proxy, 'did:web:127.0.0.1#bsky_fg')).status).toBe(502);
+      // A server that would answer: an address written out is never looked up, so the socket's own check never sees it.
+      let reached = 0;
+      const inside = createServer((_, res) => { reached += 1; res.end('{}'); }).on('connection', () => { reached += 1; });
+      await new Promise<void>((resolve) => { inside.listen(0, '127.0.0.1', resolve); });
+      const { port } = inside.address() as AddressInfo;
+      const signServiceAuth = async () => ({ token: 't' });
+      expect((await send(createAppViewProxy({ signServiceAuth }), 'did:web:localhost#bsky_fg')).status).toBe(502);
+      const publicOnly = createAppViewProxy({ signServiceAuth }) as unknown as { feedFetchImpl: typeof fetch };
+      await expect(publicOnly.feedFetchImpl(`https://127.0.0.1:${port}/xrpc/x`, {})).rejects.toThrow('Not a public address');
+      await new Promise((resolve) => { inside.close(resolve); });
+      expect(reached).toBe(0);
     });
   });
 

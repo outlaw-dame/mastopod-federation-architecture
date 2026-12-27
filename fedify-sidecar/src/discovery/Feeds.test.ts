@@ -354,7 +354,8 @@ describe("feeds by accounts on our Pods", () => {
     await own.published(feedUri("other", "second"));
     await own.published("at://nobody/app.bsky.feed.post/1");
     await own.removed(feedUri("f6"));
-    expect(await own.list(10)).toEqual([feedUri("other", "second"), ...[5, 4, 3, 2, 1].map((i) => feedUri(`f${i}`))]);
+    // Past five, an account's oldest are forgotten, so it can't push out anyone else's.
+    expect(await own.list(10)).toEqual([feedUri("other", "second"), ...[5, 4, 3, 2].map((i) => feedUri(`f${i}`))]);
   });
 
   it("are on the Feeds page without any likes, marked in every list, and a dead or refused one isn't", async () => {
