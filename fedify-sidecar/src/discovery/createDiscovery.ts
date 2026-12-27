@@ -37,7 +37,7 @@ import { apActorSources, atActorSources, PeopleSearch } from "./PeopleSearch.js"
 import { PopularAccounts } from "./PopularAccounts.js";
 import { FediverseTrends, hostsNamed, trendServers } from "./FediverseTrends.js";
 import { FeedDirectory } from "./FeedDirectory.js";
-import { FeedPosts, type ViewerRead } from "./FeedPosts.js";
+import { FeedPosts, type ViewerRead, type SendFeedback } from "./FeedPosts.js";
 import { FollowLists } from "./FollowLists.js";
 import { PodcastEpisodes } from "./PodcastEpisodes.js";
 import { podcastSources, type PublicJson } from "./PodcastSources.js";
@@ -45,6 +45,7 @@ import { type PopularPost, PopularPosts } from "./PopularPosts.js";
 import type { OwnLinks } from "./OwnLinks.js";
 import type { BridgedCopyStore } from "../search/aliases/BridgedCopyStore.js";
 import type { ReactedPosts } from "./ReactedPosts.js";
+import type { OwnFeeds } from "./OwnFeeds.js";
 import type { RelayFeedCounts } from "./RelayFeedCounts.js";
 import type { RelayPostCounts } from "./RelayPostCounts.js";
 import type { RelayTagCounts } from "./RelayTagCounts.js";
@@ -167,8 +168,13 @@ export function createDiscovery(options: {
   isOurs?: (actorUri: string) => boolean;
   /** The feeds people on the ATProto relays like now, for trending feeds. */
   relayFeeds?: Pick<RelayFeedCounts, "rising"> | null;
+  /** Feeds published by accounts on our Pods, and whether an account is one of those. */
+  ownFeeds?: Pick<OwnFeeds, "list"> | null;
+  isOurAccount?: (did: string) => Promise<boolean>;
   /** Reads the AppView as an account hosted here, for a feed its reader asked to be known to. */
   readAsViewer?: ViewerRead | null;
+  /** Sends a reader's feedback to a feed's own server, signed as their account. */
+  sendFeedback?: SendFeedback | null;
   /** Has a popular post read from its author's server and passed on to search and the app. */
   bringPost?: (post: Pick<PopularPost, "protocol" | "uri">) => Promise<unknown>;
   /** Whether a post was read and passed on recently already. */
@@ -244,6 +250,8 @@ export function createDiscovery(options: {
       appView,
       relayFeeds: options.relayFeeds,
       ...screen,
+      ownFeeds: options.ownFeeds,
+      isOurAccount: options.isOurAccount,
       paperServices: new Set((env["DISCOVERY_PAPER_FEED_SERVICES"] ?? "").split(",").map((did) => did.trim()).filter(Boolean)),
       logger: options.logger,
     })
@@ -253,6 +261,7 @@ export function createDiscovery(options: {
       redis: options.tagPostsRedis,
       appView,
       readAsViewer: options.readAsViewer,
+      sendFeedback: options.sendFeedback,
       ...screen,
       bring: options.bringPost,
       logger: options.logger,

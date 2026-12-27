@@ -22,7 +22,7 @@ afterEach(async () => {
   await Promise.all(shards.splice(0).map((shard) => shard.close()));
 });
 
-async function setup(status = "active") {
+async function setup(status = "active", onFeed?: (uri: string, change: string) => Promise<void>) {
   const shard = await FakePodRepoShard.start(TOKEN);
   shards.push(shard);
   await shard.createRepo(DID);
@@ -49,6 +49,9 @@ async function setup(status = "active") {
     inner as never,
     podRepo,
     identityRepo,
+    undefined,
+    undefined,
+    onFeed,
   );
   return { gateway, inner, shard, podRepo };
 }
@@ -305,5 +308,49 @@ describe("UnprojectedRecordWriteGateway", () => {
         AUTH,
       ),
     ).rejects.toMatchObject({ status: 400 });
+  });
+});
+
+describe("a feed (app.bsky.feed.generator)", () => {
+  const collection = "app.bsky.feed.generator";
+  const feed = {
+    $type: collection,
+    did: "did:web:feeds.example",
+    displayName: "Birds 🐦‍⬛ of Ohio",
+    description: "Seen this week",
+    avatar: { $type: "blob", ref: { $link: "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku" }, mimeType: "image/png", size: 1000 },
+    acceptsInteractions: true,
+    contentMode: "app.bsky.feed.defs#contentModeUnspecified",
+    createdAt: "2026-12-27T21:00:00.000Z",
+  };
+  const write = (gateway: UnprojectedRecordWriteGateway, record: Record<string, unknown>, extra = {}) =>
+    gateway.createRecord({ repo: DID, collection, rkey: "birds", record, ...extra }, AUTH);
+
+  it("is saved as the app wrote it, and we are told when it is published, changed and deleted", async () => {
+    const told: string[] = [];
+    const { gateway, shard } = await setup("active", async (uri, change) => {
+      told.push(`${change} ${uri}`);
+      throw new Error("our list is down");
+    });
+    const uri = `at://${DID}/${collection}/birds`;
+    expect((await write(gateway, feed)).uri).toBe(uri);
+    await gateway.putRecord({ repo: DID, collection, rkey: "birds", record: { ...feed, displayName: "Birds" } }, AUTH);
+    await gateway.deleteRecord({ repo: DID, collection, rkey: "birds" }, AUTH);
+    expect(told).toEqual([`written ${uri}`, `written ${uri}`, `deleted ${uri}`]);
+    expect(shard).toBeDefined();
+  });
+
+  it.each([
+    ["did", { did: "https://feeds.example" }],
+    ["displayName", { displayName: undefined }],
+    ["displayName", { displayName: "x".repeat(25) }],
+    ["createdAt", { createdAt: "yesterday" }],
+    ["description", { description: "x".repeat(301) }],
+    ["avatar", { avatar: { ...feed.avatar, mimeType: "image/webp" } }],
+    ["avatar", { avatar: { ...feed.avatar, size: 1_000_001 } }],
+  ])("is refused with a wrong %s, as the reference PDS refuses it", async (field, wrong) => {
+    const { gateway } = await setup();
+    await expect(write(gateway, { ...feed, ...wrong })).rejects.toThrow(field);
+    await expect(write(gateway, { ...feed, ...wrong }, { validate: false })).resolves.toBeDefined();
   });
 });

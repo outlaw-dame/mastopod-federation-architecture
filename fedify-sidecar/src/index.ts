@@ -110,7 +110,7 @@ import { DEFAULT_MAX_TAG_RELAYS, fediBuzzTagRelay, FollowedTags, FollowedTagSnap
 import { ConversationRecheck } from "./federation/conversation-backfill/ConversationRecheck.js";
 import { ActivityPodsClient } from "./services/activitypods-client.js";
 import { registerAtXrpcRoutes, attachSubscribeReposWebSocket } from "./at-adapter/xrpc/AtXrpcFastifyBridge.js";
-import { AtChatProxy, createAppViewProxy, readAppViewAs } from "./at-adapter/xrpc/AtChatProxy.js";
+import { AtChatProxy, createAppViewProxy, readAppViewAs, sendFeedInteractionsAs } from "./at-adapter/xrpc/AtChatProxy.js";
 import { AtNotificationXrpc, HttpAtPodNotificationClient } from "./at-adapter/notifications/AtNotificationXrpc.js";
 import { AtViewerMutes } from "./at-adapter/blocks/AtViewerMutes.js";
 import { registerAtPostMediaRoute } from "./at-adapter/xrpc/AtPostMediaRoute.js";
@@ -248,6 +248,7 @@ import { configureLinkSafety } from "./utils/opengraph.js";
 import { AtIngressRuntime } from "./at-adapter/ingress/AtIngressRuntime.js";
 import { buildAtExternalFirehoseBootstrap, parseAtExternalFirehoseSources } from "./at-adapter/ingress/AtExternalFirehoseBootstrap.js";
 import type { AtThreadBackfill } from "./at-adapter/ingress/AtThreadBackfill.js";
+import { OwnFeeds } from "./discovery/OwnFeeds.js";
 import { RelayFeedCounts } from "./discovery/RelayFeedCounts.js";
 import { OwnLinks } from "./discovery/OwnLinks.js";
 import { BridgedReactions } from "./discovery/BridgedReactions.js";
@@ -2861,6 +2862,8 @@ async function main() {
         logger,
       });
       try {
+        const accountOf = async (webId: string) =>
+          (await identityRepo?.getByWebId(webId)) ?? (await identityRepo?.getByActivityPubActorUri(webId)) ?? null;
         suggestions = createDiscovery({
           content: openSearchReader as any,
           ap: createSidecarRemoteFetchService({
@@ -2897,12 +2900,19 @@ async function main() {
           relayLinks: new RelayLinkCounts(remoteFetchCacheRedis as any),
           relayLinkPosts: new RelayTagPosts(remoteFetchCacheRedis as any, { by: POSTS_BY_PAGE }),
           relayFeeds: new RelayFeedCounts(remoteFetchCacheRedis as any),
+          ownFeeds: new OwnFeeds(remoteFetchCacheRedis as any),
+          isOurAccount: async (did) => {
+            const binding = await identityRepo?.getByAtprotoDid(did);
+            return Boolean(binding && binding.atprotoSource !== "external");
+          },
           // A feed that picks posts for its reader is asked as that account, once they said it may know them.
           readAsViewer: async (webId, nsid, params) => {
-            const binding = identityRepo
-              ? (await identityRepo.getByWebId(webId)) ?? (await identityRepo.getByActivityPubActorUri(webId))
-              : null;
+            const binding = await accountOf(webId);
             return atAppViewProxy && binding ? readAppViewAs(atAppViewProxy, binding, nsid, params) : null;
+          },
+          sendFeedback: async (webId, service, body) => {
+            const binding = await accountOf(webId);
+            return atAppViewProxy && binding ? sendFeedInteractionsAs(atAppViewProxy, binding, service, body) : null;
           },
           tagPostsRedis: remoteFetchCacheRedis as any,
           // A popular post is read from its author's own server, then goes to search and the app like any other.
@@ -4432,6 +4442,7 @@ async function main() {
             : {}),
         });
         // Collections we translate go the canonical way; any other app's records are kept in the repo as they are.
+        const ownFeeds = new OwnFeeds(atRedis as any);
         const writeGateway  = new UnprojectedRecordWriteGateway(new DefaultAtWriteGateway({
           // Our users' posts from ATProto clients get the same content terms as those from ActivityPub.
           contentTerms: () => (contentTermScreen ??= startContentTermScreen()),
@@ -4446,7 +4457,10 @@ async function main() {
           resultStore,
           identityBindingSyncService,
           logger,
-        }), podRepo, identityRepo, blobLifecycle, atRedis);
+        }), podRepo, identityRepo, blobLifecycle, atRedis,
+          // A feed someone here publishes, with any app, is offered on the Feeds page.
+          (uri, change) => (change === "deleted" ? ownFeeds.removed(uri) : ownFeeds.published(uri))
+            .catch((error) => logger.warn({ error: error instanceof Error ? error.message : String(error) }, "own feeds: could not be noted")));
         const atBlockWriteService = new AtBlockWriteService({
           writeGateway,
           identityRepo,
