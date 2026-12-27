@@ -1,0 +1,17 @@
+name: Wikidata access trial
+
+# A one-off run on its own branch: a dozen spaced requests to see which way of reading Wikidata answers. Keeps nothing.
+on:
+  push:
+    branches: [claude/wikidata-access-trial]
+
+permissions:
+  contents: read
+
+jobs:
+  trial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -u fedify-sidecar/scripts/wikidata-access-trial/access.py
