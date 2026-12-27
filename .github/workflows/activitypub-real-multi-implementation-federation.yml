@@ -810,9 +810,7 @@ jobs:
           retention-days: 30
 
       - name: Show logs on failure
-        # Friendica's interaction steps are recorded without failing the job,
-        # so its logs are shown on every run until those steps pass.
-        if: failure() || matrix.target == 'friendica'
+        if: failure()
         shell: bash
         run: |
           set +e
