@@ -56,6 +56,8 @@ const KEPT_POSTS = 5000;
 const ANSWER_MS = 90_000;
 /** Characters looked at; the model reads the first thousand of what is left without links. */
 const MAX_READ = 5000;
+/** How long a shutdown waits for the post being read. */
+const STOP_MS = 3000;
 const REST_MS = 2 * 60 * 1000;
 /** An account or key that isn't accepted won't be a few minutes later. */
 const REFUSED_REST_MS = 60 * 60 * 1000;
@@ -125,10 +127,13 @@ export class HarmCheck {
     while (this.busy) await this.working;
   }
 
-  /** Lets go of what waits, and writes the counts. */
+  /** Lets go of what waits, gives the post being read a moment to be counted, and writes the counts. */
   async stop(): Promise<void> {
     this.stopped = true;
     this.waiting.length = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([this.idle(), new Promise<void>((resolve) => { timer = setTimeout(resolve, STOP_MS); })]);
+    clearTimeout(timer);
     await this.flush();
   }
 

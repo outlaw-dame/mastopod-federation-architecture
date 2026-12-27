@@ -113,6 +113,29 @@ describe("the harm check", () => {
     expect(await check.report()).toEqual({ ap: { read: 4, suspect: 4, unanswered: 4, unread: 2 } });
   });
 
+  it("counts the post it is reading when it is stopped, and doesn't wait long for it", async () => {
+    let answer = (_scores: HarmScores) => {};
+    const { check, stored, score } = setup({ score: () => new Promise((resolve) => { answer = resolve; }) });
+    check.note(post("one"));
+    check.note(post("two"));
+    await vi.waitFor(() => expect(score).toHaveBeenCalledTimes(1));
+    const stopping = check.stop();
+    answer({ ...NONE, hate: 1 });
+    await stopping;
+    expect(Object.fromEntries(stored)).toEqual({ "ap|read": 1, "ap|suspect": 1, "ap|asked": 1, "ap|harmful": 1, "ap|hate": 1 });
+
+    const hanging = setup({ score: () => new Promise(() => {}) });
+    hanging.check.note(post("one"));
+    await vi.waitFor(() => expect(hanging.score).toHaveBeenCalledTimes(1));
+    vi.useFakeTimers();
+    try {
+      const stopped = hanging.check.stop();
+      await vi.advanceTimersByTimeAsync(3000);
+      await stopped;
+    } finally { vi.useRealTimers(); }
+    expect(hanging.stored.get("ap|suspect")).toBe(1);
+  });
+
   it("goes on when only one post was refused", async () => {
     const { check, score } = setup({ score: async (text) => { if (text === "one") throw new ModerationError("HTTP 400", "post"); return NONE; } });
     for (const text of ["one", "two", "three"]) check.note(post(text));
