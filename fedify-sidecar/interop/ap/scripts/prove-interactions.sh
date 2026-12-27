@@ -64,8 +64,8 @@ REMOTE_ACTOR="${TARGET_ACTOR_URI:?TARGET_ACTOR_URI}"
 LOGIN=""; PASSWORD=""; SIGN_IN=""; STEP_SECONDS=""
 case "${TARGET}" in
   mastodon) FAMILY=mastodon-api; BASE=https://mastodon; SKIP="" ;;
-  # Friendica sends and takes in activities from a worker queue, which here took up to 75 s a step.
-  friendica) FAMILY=mastodon-api; BASE=https://friendica.test; SKIP=""; STEP_SECONDS=180 ;;
+  # Friendica sends and takes in activities from a worker queue, which took up to 75 s a step.
+  friendica) FAMILY=mastodon-api; BASE=https://friendica.test; SKIP=""; STEP_SECONDS=100 ;;
   # GoToSocial has no password grant: the token comes through its sign-in page.
   gotosocial)
     # GoToSocial 0.21 has no quote posts: it marks its own posts author-only to quote and shows no quotes.
