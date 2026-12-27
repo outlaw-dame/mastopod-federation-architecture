@@ -178,11 +178,23 @@ describe("the posts of a feed", () => {
 
   it("keeps the feed's order, takes the posts in, and asks its server once for many readers", async () => {
     const { reads, bring, posts } = setup([entry("b"), entry("a"), entry("b")]);
-    const answer = { status: "ok", uris: [postUri("b"), postUri("a")], cursor: "next" };
+    const none = { likes: 0, reposts: 0, replies: 0 };
+    const answer = { status: "ok", uris: [postUri("b"), postUri("a")], counts: { [postUri("b")]: none, [postUri("a")]: none }, cursor: "next" };
     expect(await Promise.all([posts.open(feedUri("f")), posts.open(feedUri("f"))])).toEqual([answer, answer]);
     expect(await posts.open(feedUri("f"))).toEqual(answer);
     expect(reads).toHaveBeenCalledTimes(1);
     await vi.waitFor(() => expect(bring.mock.calls.map(([post]) => post.uri).sort()).toEqual([postUri("a"), postUri("b")]));
+  });
+
+  it("tells how often each post was liked, reposted and answered, and takes nothing that isn't a count", async () => {
+    const counted = (name: string, counts: Record<string, unknown>) => ({ post: { ...entry(name).post, ...counts } });
+    const { posts } = setup([
+      counted("a", { likeCount: 210, repostCount: 12, replyCount: 3 }), counted("b", { likeCount: -4, repostCount: "9", replyCount: 1.5 }),
+      { post: { uri: "https://x.example/post", likeCount: 5 } },
+    ]);
+    expect((await posts.open(feedUri("f"))).counts).toEqual({
+      [postUri("a")]: { likes: 210, reposts: 12, replies: 3 }, [postUri("b")]: { likes: 0, reposts: 0, replies: 0 },
+    });
   });
 
   it("counts only posts that were taken in, and stops when the hour is full", async () => {
@@ -227,6 +239,18 @@ describe("feeds people like now", () => {
     return new Uint8Array(Buffer.concat([Buffer.from([0xa1, 0x63]), Buffer.from("uri"), Buffer.from([0x78, bytes.length]), bytes]));
   };
 
+  const valkey = () => {
+    const people = new Map<string, Set<string>>();
+    const counts = new Map<string, Map<string, number>>();
+    return {
+      pfadd: async (key: string, ...members: string[]) => { const set = people.get(key) ?? new Set(); members.forEach((m) => set.add(m)); people.set(key, set); return 1; },
+      pfcount: async (...keys: string[]) => new Set(keys.flatMap((key) => [...(people.get(key) ?? [])])).size,
+      expire: async () => 1,
+      zadd: async (key: string, ...args: (string | number)[]) => { const set = counts.get(key) ?? new Map(); for (let i = 0; i < args.length; i += 2) set.set(String(args[i + 1]), Number(args[i])); counts.set(key, set); return 1; },
+      zrevrange: async (key: string) => [...(counts.get(key) ?? [])].sort((a, b) => b[1] - a[1]).flatMap(([member, score]) => [member, String(score)]),
+    };
+  };
+
   it("finds liked feeds, not liked posts", () => {
     expect(feedsInBlocks(like(feedUri("cats")))).toEqual([feedUri("cats")]);
     expect(feedsInBlocks(like(postUri("x")))).toEqual([]);
@@ -234,15 +258,7 @@ describe("feeds people like now", () => {
 
   it("ranks by how far a feed is above its usual level, and doesn't count its maker", async () => {
     let now = NOW;
-    const people = new Map<string, Set<string>>();
-    const counts = new Map<string, Map<string, number>>();
-    const redis = {
-      pfadd: async (key: string, ...members: string[]) => { const set = people.get(key) ?? new Set(); members.forEach((m) => set.add(m)); people.set(key, set); return 1; },
-      pfcount: async (...keys: string[]) => new Set(keys.flatMap((key) => [...(people.get(key) ?? [])])).size,
-      expire: async () => 1,
-      zadd: async (key: string, ...args: (string | number)[]) => { const set = counts.get(key) ?? new Map(); for (let i = 0; i < args.length; i += 2) set.set(String(args[i + 1]), Number(args[i])); counts.set(key, set); return 1; },
-      zrevrange: async (key: string) => [...(counts.get(key) ?? [])].sort((a, b) => b[1] - a[1]).flatMap(([member, score]) => [member, String(score)]),
-    };
+    const redis = valkey();
     const relay = new RelayFeedCounts(redis, { now: () => now });
     const liked = async (name: string, count: number, from: string) => {
       for (let i = 0; i < count; i++) relay.observe(did(`${from}${"bcdefghijklmnopqrstuvwxyz"[i]}`), like(feedUri(name)));
@@ -257,6 +273,23 @@ describe("feeds people like now", () => {
     const rising = await relay.rising(10);
     expect(rising[0]).toMatchObject({ uri: feedUri("new"), people: 6 });
     expect(rising.map((feed) => feed.uri)).not.toContain(feedUri("own"));
+  });
+
+  it("adds accounts here that follow a feed to those who like it, each person once", async () => {
+    const relay = new RelayFeedCounts(valkey(), { now: () => NOW });
+    relay.observe(did("b"), like(feedUri("both")));
+    relay.observe(did("c"), like(feedUri("both")));
+    relay.followed(did("c"), feedUri("both"));
+    relay.followed(did("d"), feedUri("both"));
+    relay.followed(did("d"), feedUri("both"));
+    relay.followed(did("maker"), feedUri("both"));
+    relay.followed(did("e"), feedUri("here"));
+    relay.followed(did("f"), feedUri("here"));
+    relay.followed(did("e"), "at://someone.example/app.bsky.feed.generator/by-handle");
+    await relay.flush();
+    expect(await relay.rising(10)).toEqual([
+      { uri: feedUri("both"), usual: null, people: 3 }, { uri: feedUri("here"), usual: null, people: 2 },
+    ]);
   });
 });
 
