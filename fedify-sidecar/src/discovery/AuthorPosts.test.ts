@@ -1,6 +1,8 @@
+import Fastify from "fastify";
 import { expect, it, vi } from "vitest";
 import { AuthorPosts } from "./AuthorPosts.js";
 import type { TagPostsRedis } from "./TagPosts.js";
+import { registerDiscoveryRoutes } from "./routes.js";
 
 const NOW = Date.UTC(2026, 11, 24, 12);
 const DID = `did:plc:${"a".repeat(24)}`;
@@ -9,7 +11,7 @@ const ago = (hours: number) => new Date(NOW - hours * 3_600_000).toISOString();
 const atPost = (hours: number) => `at://${DID}/app.bsky.feed.post/${hours}`;
 const entry = (hours: number, extra: object = {}) => ({ post: { uri: atPost(hours), record: { createdAt: ago(hours) } }, ...extra });
 
-function setup(options: { feeds?: Record<string, unknown>; docs?: Record<string, unknown> } = {}) {
+function setup(options: { json?: Record<string, unknown>; feeds?: Record<string, unknown>; docs?: Record<string, unknown> } = {}) {
   const store = new Map<string, string>();
   const redis: TagPostsRedis = {
     exists: async (key) => Number(store.has(key)),
@@ -28,11 +30,15 @@ function setup(options: { feeds?: Record<string, unknown>; docs?: Record<string,
   const fetch = vi.fn(async ({ url }: { url: string }) => url in (options.docs ?? {})
     ? { ok: true as const, body: options.docs![url], finalUrl: url }
     : { ok: false as const, status: 404, reason: "remote-status" });
+  const getJson = vi.fn(async (url: string) => {
+    if (!(url in (options.json ?? {}))) throw new Error("HTTP 404");
+    return options.json![url];
+  });
   const posts = new AuthorPosts({
-    redis, bring, appView, ap: { fetch }, now: () => clock.now,
+    redis, bring, getJson, appView, ap: { fetch }, now: () => clock.now,
     screen: { isDomainBlocked: async (host: string) => host === "blocked.example" } as any,
   });
-  return { posts, bring, appView, fetch, store, clock, brought: () => bring.mock.calls.map(([post]) => post.uri) };
+  return { posts, getJson, bring, appView, fetch, store, clock, brought: () => bring.mock.calls.map(([post]) => post.uri) };
 }
 
 it("lists a Bluesky account's own posts, then older ones as the reader gets there", async () => {
@@ -100,6 +106,47 @@ it("takes in no more than the hour allows", async () => {
   expect(bring).not.toHaveBeenCalled();
 });
 
+const TAGS = { type: "Collection", items: [{ type: "Hashtag", name: "#ExpiredFilm", href: "https://a.example/@ada/tagged/ExpiredFilm" }, { type: "Hashtag", name: "#expiredfilm" }, { type: "Hashtag", name: "#Leeds" }, { type: "Link", name: "no" }] };
+
+it("reads a fediverse account's pinned posts and featured hashtags, with its server's counts", async () => {
+  const pin = (n: number, extra: object = {}) => ({ type: "Note", id: `${ACTOR}/statuses/${n}`, attributedTo: ACTOR, ...extra });
+  const { posts, brought, fetch } = setup({
+    docs: {
+      [ACTOR]: { id: ACTOR, preferredUsername: "ada", featured: `${ACTOR}/collections/featured`, featuredTags: `${ACTOR}/collections/tags` },
+      [`${ACTOR}/collections/featured`]: { type: "OrderedCollection", orderedItems: [
+        pin(1), `${ACTOR}/statuses/2`, pin(1), pin(3, { type: "Tombstone" }), pin(4, { attributedTo: "https://a.example/users/bob" }), "https://b.example/statuses/5",
+      ] },
+      [`${ACTOR}/collections/tags`]: TAGS,
+    },
+    json: {
+      "https://a.example/api/v1/accounts/lookup?acct=ada": { id: "7", uri: ACTOR },
+      "https://a.example/api/v1/accounts/7/featured_tags": [{ name: "expiredfilm", statuses_count: "52" }, { name: "other", statuses_count: 3 }],
+    },
+  });
+  const answer = { pinned: [`${ACTOR}/statuses/1`, `${ACTOR}/statuses/2`], tags: [{ name: "ExpiredFilm", posts: 52 }, { name: "Leeds", posts: null }], read: true };
+  expect(await posts.featured(ACTOR)).toEqual(answer);
+  await vi.waitFor(() => expect(brought()).toEqual(answer.pinned));
+  expect(await posts.featured(ACTOR)).toEqual(answer);
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+it("shows hashtags without counts when the server has none, and one part when the other can't be read", async () => {
+  const { posts } = setup({ docs: { [ACTOR]: { id: ACTOR, preferredUsername: "ada", featured: "https://other.example/pins", featuredTags: TAGS } } });
+  expect(await posts.featured(ACTOR)).toEqual({ pinned: [], tags: [{ name: "ExpiredFilm", posts: null }, { name: "Leeds", posts: null }], read: true });
+});
+
+it("reads a Bluesky account's one pinned post, only its own, and never asks a blocked server", async () => {
+  const { posts, appView, fetch } = setup();
+  appView.mockResolvedValueOnce({ did: DID, pinnedPost: { uri: atPost(3) } });
+  expect(await posts.featured(DID)).toEqual({ pinned: [atPost(3)], tags: [], read: true });
+  const other = `did:plc:${"b".repeat(24)}`;
+  appView.mockResolvedValueOnce({ did: other, pinnedPost: { uri: atPost(3) } });
+  expect(await posts.featured(other)).toEqual({ pinned: [], tags: [], read: true });
+  expect(await posts.featured("https://blocked.example/users/x")).toEqual({ pinned: [], tags: [], read: false });
+  expect(await posts.featured(ACTOR)).toEqual({ pinned: [], tags: [], read: false });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
 it("goes past a Pod's pages with only chat keys and deleted posts to the posts", async () => {
   const create = (n: number, type: unknown) => ({ type: "Create", published: ago(n), object: { type, id: `${ACTOR}/data/${n}`, attributedTo: ACTOR } });
   const { posts, brought } = setup({
@@ -113,4 +160,20 @@ it("goes past a Pod's pages with only chat keys and deleted posts to the posts",
   });
   expect(await posts.open(ACTOR)).toEqual({ uris: [`${ACTOR}/data/3`, `${ACTOR}/data/4`], through: ago(4), more: false, read: true });
   await vi.waitFor(() => expect(brought()).toHaveLength(2));
+});
+
+it("takes in quoted posts by their address, each once, and nothing that isn't a post's", async () => {
+  const { posts, bring } = setup();
+  const quoted = "https://a.example/notes/7";
+  expect(posts.bringPosts([atPost(1), quoted, quoted, `at://${DID}/app.bsky.graph.list/1`, "http://a.example/8", "nope"])).toBe(2);
+  await vi.waitFor(() => expect(bring.mock.calls).toEqual([[{ protocol: "at", uri: atPost(1) }], [{ protocol: "ap", uri: quoted }]]));
+
+  const app = Fastify();
+  registerDiscoveryRoutes(app, { sidecarToken: "secret", suggestions: { authorPosts: posts } as any });
+  const ask = (uris: unknown, authorization = "Bearer secret") =>
+    app.inject({ method: "POST", url: "/internal/discovery/posts", headers: { authorization }, payload: { uris } });
+  expect((await ask([quoted])).json()).toEqual({ asked: 1 });
+  expect((await ask([quoted], "Bearer wrong")).statusCode).toBe(401);
+  for (const wrong of [[], "x", [3], Array.from({ length: 31 }, () => quoted)]) expect((await ask(wrong)).statusCode).toBe(400);
+  await app.close();
 });

@@ -88,7 +88,7 @@ describe("protocol bridge runtime adapters", () => {
         kind: "createRecord",
         collection: "app.bsky.feed.post",
         repoDid: "did:plc:alice",
-        rkey: "fixedpost12345",
+        rkey: "3kfixedpostaa",
         record: {
           text: "hello",
           nested,
@@ -116,7 +116,7 @@ describe("protocol bridge runtime adapters", () => {
       expect.objectContaining({
         repo: "did:plc:alice",
         collection: "app.bsky.feed.post",
-        rkey: "fixedpost12345",
+        rkey: "3kfixedpostaa",
         record: expect.objectContaining({
           text: "hello",
           nested: { safe: true },
@@ -161,6 +161,51 @@ describe("protocol bridge runtime adapters", () => {
 
     expect(accountResolver.resolveByIdentifier).not.toHaveBeenCalled();
     expect(writeGateway.createRecord).not.toHaveBeenCalled();
+  });
+
+  it("refuses a new post under a key that is not a TID, before anything is written", async () => {
+    const writeGateway = { createRecord: vi.fn(), putRecord: vi.fn(), deleteRecord: vi.fn() };
+    const accountResolver = { resolveByIdentifier: vi.fn() };
+    const port = new AtprotoWriteGatewayPort(writeGateway as any, accountResolver as any);
+
+    await expect(port.apply([
+      {
+        kind: "createRecord",
+        collection: "app.bsky.feed.post",
+        repoDid: "did:plc:alice",
+        rkey: "11f141a0a52dc",
+        record: { text: "hello" },
+      },
+    ])).rejects.toMatchObject({ code: "AT_BRIDGE_RKEY_NOT_TID" });
+
+    expect(accountResolver.resolveByIdentifier).not.toHaveBeenCalled();
+    expect(writeGateway.createRecord).not.toHaveBeenCalled();
+  });
+
+  it("still edits and deletes a post written under an older key", async () => {
+    const writeGateway = {
+      createRecord: vi.fn(),
+      putRecord: vi.fn().mockResolvedValue({}),
+      deleteRecord: vi.fn().mockResolvedValue({}),
+    };
+    const accountResolver = {
+      resolveByIdentifier: vi.fn().mockResolvedValue({
+        canonicalAccountId: "acct:alice",
+        did: "did:plc:alice",
+        handle: "alice.test",
+        atprotoSource: "local",
+        atprotoManaged: true,
+      }),
+    };
+    const port = new AtprotoWriteGatewayPort(writeGateway as any, accountResolver as any);
+
+    await port.apply([
+      { kind: "updateRecord", collection: "app.bsky.feed.post", repoDid: "did:plc:alice", rkey: "11f141a0a52dc", record: { text: "edited" } },
+      { kind: "deleteRecord", collection: "app.bsky.feed.post", repoDid: "did:plc:alice", rkey: "11f141a0a52dc" },
+    ]);
+
+    expect(writeGateway.putRecord).toHaveBeenCalledWith(expect.objectContaining({ rkey: "11f141a0a52dc" }), expect.anything());
+    expect(writeGateway.deleteRecord).toHaveBeenCalledWith(expect.objectContaining({ rkey: "11f141a0a52dc" }), expect.anything());
   });
 
   it("routes projected longform AT writes through the native gateway with bridge metadata hints", async () => {
@@ -269,7 +314,7 @@ describe("protocol bridge runtime adapters", () => {
         kind: "createRecord",
         collection: "app.bsky.feed.post",
         repoDid: "did:plc:alice",
-        rkey: "fixedpost12345",
+        rkey: "3kfixedpostaa",
         linkPreviewThumbUrlHint: "https://cdn.example.com/card.png",
         record: {
           $type: "app.bsky.feed.post",
@@ -340,7 +385,7 @@ describe("protocol bridge runtime adapters", () => {
         kind: "createRecord",
         collection: "app.bsky.feed.post",
         repoDid: "did:plc:alice",
-        rkey: "fixedpost12345",
+        rkey: "3kfixedpostaa",
         linkPreviewThumbUrlHint: "https://cdn.example.com/card.png",
         record: {
           $type: "app.bsky.feed.post",

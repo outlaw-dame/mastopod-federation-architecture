@@ -43,7 +43,7 @@ export class AtprotoAttachmentMediaResolver implements AttachmentMediaResolver {
       && (await this.assetIsAtAttachmentUrl(did, sha256, attachment))
     ) {
       try {
-        return await this.blobUploadService.ensureRendition({ did, profile, sha256, mimeType: attachment.mediaType });
+        return await this.prepare({ did, profile, sha256, mimeType: attachment.mediaType });
       } catch (error) {
         this.logger?.warn("Canonical media asset not available by hash; fetching the attachment instead", {
           did,
@@ -87,12 +87,23 @@ export class AtprotoAttachmentMediaResolver implements AttachmentMediaResolver {
     // Fetched bytes are the author's upload; the pipeline makes the same
     // privacy-processed rendition ActivityPub gets (location and other
     // metadata removed, sized for the lexicon) before it becomes a blob.
-    return this.blobUploadService.ensureRendition({
+    return this.prepare({
       did,
       profile,
       mimeType: resolved.mimeType,
       bytes: resolved.bytes,
     });
+  }
+
+  public async resolveCaptionsBlob(did: string, url: string): Promise<unknown | null> {
+    const file = await this.mediaClient.resolve(url);
+    if (!file || file.mimeType !== "text/vtt") return null;
+    return (await this.blobUploadService.ensureCaptions?.(did, file.bytes)) ?? null;
+  }
+
+  /** The blob with the size of what was made, so that a post's picture has its shape before it loads. */
+  private prepare(input: Parameters<AtBlobUploadService["ensureRendition"]>[0]): Promise<unknown> {
+    return this.blobUploadService.ensureSizedRendition?.(input) ?? this.blobUploadService.ensureRendition(input);
   }
 
   /** Whether the media store holds the asset under this hash at the attachment's own URL. */

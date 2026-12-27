@@ -25,12 +25,16 @@
  * POST /internal/discovery/trending — hashtags that clearly rise in what the relays bring in, with Bluesky's as an extra (Trending).
  * POST /internal/discovery/popular-tags — the hashtags most people use now, rising or not (Trending).
  *
- * POST /internal/discovery/trending-links — web pages many people share now, as large fediverse servers count them (TrendingLinks).
+ * POST /internal/discovery/trending-links — web pages many people share now on both networks (TrendingLinks).
+ * POST /internal/discovery/same-story — which of some web pages are about the same event, by their headlines (SameStory).
+ * POST /internal/discovery/link-posts — finds the posts about a web page and takes them in (LinkPosts).
  * POST /internal/discovery/popular-posts — popular posts on both networks, ranked together (PopularPosts).
  *
  * POST /internal/discovery/podcasts — popular podcast episodes, and new ones of popular shows, on both networks (PodcastEpisodes).
  *
+ * POST /internal/discovery/posts — takes single posts in by their address, such as those other posts quote (AuthorPosts.bringPosts).
  * POST /internal/discovery/author-posts — lists an account's posts where it lives and takes them in, for its profile (AuthorPosts).
+ * POST /internal/discovery/featured — an account's pinned posts, which are taken in, and its featured hashtags (AuthorPosts).
  * POST /internal/discovery/tag-posts — takes in recent posts with a hashtag, for its page (TagPosts).
  *
  * POST /internal/discovery/feeds, search-feeds, feed-info — ATProto feeds to offer, by name, by address (FeedDirectory).
@@ -51,6 +55,8 @@ import { MAX_EPISODES } from "./PodcastEpisodes.js";
 import { MAX_POPULAR } from "./PopularPosts.js";
 import { MAX_TRENDS } from "./Trending.js";
 import { MAX_LINKS } from "./TrendingLinks.js";
+import { type Headline, MAX_HEADLINE, MAX_STORY_PAGES } from "./SameStory.js";
+import { pageOf } from "./SharedLinks.js";
 import { MAX_WARM_TAGS, tagToOpen } from "./TagPosts.js";
 import { MAX_FEED_INFO, MAX_FEED_PEOPLE, MAX_FEED_SEARCH, MAX_FEED_TAGS, MAX_FEEDS } from "./FeedDirectory.js";
 import { MAX_CURSOR, MAX_FEED_PAGE } from "./FeedPosts.js";
@@ -272,7 +278,7 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
    *   trending, popular-tags → { trends: [{ name, tag, people, posts, networks, category, source, langs }] }
    *   podcasts → { episodes: [{ platform, protocol, url, title, image, audio, show, … }] } (PodcastEpisodes); no category
    *   popular-posts → { posts: [{ protocol, uri, author, createdAt, category, networks, langs }] }: addresses (PopularPosts)
-   *   trending-links → { links: [{ url, title, description, image, people, category, langs }] }
+   *   trending-links → { links: [{ url, title, description, image, people, networks, category, langs }] }; title null when the page has to say it
    */
   const listRoute = (path: string, key: string, most: number, usual: number, list: ((limit: number, category: Category | null, languages: string[]) => Promise<unknown[]>) | null) =>
     app.post(`/internal/discovery/${path}`, { bodyLimit: 1024 }, async (req, reply) => {
@@ -312,6 +318,39 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
   });
 
   /**
+   * POST /internal/discovery/same-story { pages: [{ url, title, language? }] }, best first → { stories: [[0, 3]], complete }:
+   * the places in the list of pages that belong together. Not complete while headlines are still being read: ask again.
+   */
+  app.post("/internal/discovery/same-story", { bodyLimit: 256 * 1024 }, async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
+    if (!suggestions.sameStory) return reply.code(503).send({ error: "unavailable" });
+    const { pages } = jsonBody(req);
+    if (!Array.isArray(pages) || pages.length > MAX_STORY_PAGES || !pages.every(isHeadline)) {
+      return reply.code(400).send({ error: "invalid_request", message: `send up to ${MAX_STORY_PAGES} pages with url and title` });
+    }
+    return suggestions.sameStory.group(pages);
+  });
+
+  /**
+   * POST /internal/discovery/link-posts { url } → { posts: [{ protocol, uri }] }: posts about a web page on both networks,
+   * those found last first (LinkPosts). They reach the app shortly after.
+   */
+  app.post("/internal/discovery/link-posts", { bodyLimit: 8 * 1024 }, async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
+    if (!suggestions.linkPosts) return reply.code(503).send({ error: "unavailable" });
+    const url = jsonBody(req)["url"];
+    if (typeof url !== "string" || !pageOf(url)) return reply.code(400).send({ error: "invalid_request", message: "send url, a public web page" });
+    try {
+      return { posts: await suggestions.linkPosts.open(url) };
+    } catch (error) {
+      deps.logger?.error("discovery: link-posts failed", { error: error instanceof Error ? error.message : String(error) });
+      return reply.code(503).send({ error: "unavailable" });
+    }
+  });
+
+  /**
    * POST /internal/discovery/author-posts { actorUri } or { did }, with before (a time) for older ones
    *   → { uris, through, more, read } (AuthorPosts): the posts reach the app shortly after.
    */
@@ -326,6 +365,31 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
       return reply.code(400).send({ error: "invalid_request", message: "send one { actorUri } or { did }, and before as a time" });
     }
     return suggestions.authorPosts.open("did" in account ? account.did : account.actorUri, before);
+  });
+
+  /** POST /internal/discovery/posts { uris }, 30 at most → 202 { asked }: the posts reach the app shortly after. */
+  app.post("/internal/discovery/posts", { bodyLimit: 128 * 1024 }, async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
+    if (!suggestions.authorPosts) return reply.code(503).send({ error: "unavailable" });
+    const uris = jsonBody(req)["uris"];
+    if (!Array.isArray(uris) || uris.length === 0 || uris.length > 30 || !uris.every((uri) => typeof uri === "string" && uri.length <= 3072)) {
+      return reply.code(400).send({ error: "invalid_request", message: "send { uris }, 30 at most" });
+    }
+    return reply.code(202).send({ asked: suggestions.authorPosts.bringPosts(uris) });
+  });
+
+  /**
+   * POST /internal/discovery/featured { actorUri } or { did }
+   *   → { pinned, tags, read } (AuthorPosts.featured): the posts reach the app shortly after.
+   */
+  app.post("/internal/discovery/featured", { bodyLimit: 8 * 1024 }, async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
+    if (!suggestions.authorPosts) return reply.code(503).send({ error: "unavailable" });
+    const account = consentRequests([jsonBody(req)])?.[0];
+    if (!account) return reply.code(400).send({ error: "invalid_request", message: "send one { actorUri } or { did }" });
+    return suggestions.authorPosts.featured("did" in account ? account.did : account.actorUri);
   });
 
   /** A route of the Feeds page: the token, whether it is on, what was asked, and a 503 when the AppView fails. */
@@ -405,4 +469,10 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
       return reply.code(503).send({ error: "unavailable" });
     }
   });
+}
+
+function isHeadline(value: unknown): value is Headline {
+  const { url, title, language } = (value ?? {}) as Record<string, unknown>;
+  return typeof url === "string" && url.length <= 4096 && typeof title === "string" && title.length <= MAX_HEADLINE
+    && (language === undefined || language === null || typeof language === "string");
 }

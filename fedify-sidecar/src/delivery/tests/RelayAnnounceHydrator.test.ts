@@ -90,6 +90,17 @@ describe("RelayAnnounceHydrator", () => {
     }
   });
 
+  it("accepts a PeerTube video, by the account and its channel, and a Funkwhale track", async () => {
+    const channel = "https://origin.example/video-channels/films";
+    for (const post of [
+      note({ type: "Video", attributedTo: [{ type: "Person", id: AUTHOR }, { type: "Group", id: channel }] }),
+      note({ type: "Audio" }),
+    ]) {
+      const outcome = await new RelayAnnounceHydrator({ fetch: async () => ok(post) }).hydrate(relayAnnounce());
+      expect(outcome).toMatchObject({ status: "hydrated", authorUri: AUTHOR });
+    }
+  });
+
   it("reads a copy announced by another server from the post's own origin", async () => {
     // Bonfire announces its cached copy (fedizen.net/pub/objects/…) and serves it under the origin's id.
     const COPY = "https://copy.example/pub/objects/01ABC";

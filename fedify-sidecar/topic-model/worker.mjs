@@ -2,7 +2,8 @@
  * The process the sidecar starts (src/discovery/TopicModel.ts): answers
  * { id, texts } with { id, answers, cpuMs, memoryMb }, one text at a time, and
  * { id, texts: [words], picture } the same way (picture: the file, in base64), and
- * { id, texts, about: "sense" } with whether each text is sexual.
+ * { id, texts, about: "sense" } with whether each text is sexual, and
+ * { id, texts, about: "event" } with each headline's vector, to compare with others.
  * It ends with the sidecar, or when the sidecar has no more posts for a while,
  * which gives its memory back.
  */
@@ -42,7 +43,10 @@ process.on("message", ({ id, texts, picture, about }) => {
       const image = await pixels(Buffer.from(picture, "base64")).catch(() => null);
       answers.push(image ? classifyPicture(await embed(texts[0], image)) : null);
     } else {
-      for (const text of texts) answers.push((about === "sense" ? isSexual : classify)(await embed(text)));
+      for (const text of texts) {
+        if (about === "event") answers.push({ vector: Array.from(await embed(text, null, "clustering")) });
+        else answers.push((about === "sense" ? isSexual : classify)(await embed(text)));
+      }
     }
     const { user, system } = process.cpuUsage(cpu);
     process.send({ id, answers, cpuMs: Math.round((user + system) / 1000), memoryMb: Math.round(process.memoryUsage().rss / 1048576) });

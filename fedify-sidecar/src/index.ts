@@ -85,8 +85,9 @@ import { registerConversationRefreshRoute } from "./federation/conversation-back
 import { registerServerDomainBlockRoute } from "./admin/moderation/server-domain-blocks.js";
 import { FederationBlockService } from "./federation-blocks/FederationBlockService.js";
 import { resolveFederationBlocklistConfig } from "./federation-blocks/config.js";
-import { registerAdminPrivateOnlyGuard, registerFederationBlockAdminRoutes } from "./federation-blocks/admin-routes.js";
+import { hasAdminToken, registerAdminPrivateOnlyGuard, registerFederationBlockAdminRoutes } from "./federation-blocks/admin-routes.js";
 import { ContentTermScreen } from "./content-terms/ContentTermScreen.js";
+import { FederationTrafficMeter } from "./metrics/federation-traffic.js";
 import { registerContentTermAdminRoutes } from "./content-terms/admin-routes.js";
 import { federationBlockHosts } from "./federation-blocks/hosts.js";
 import { isExcludedFromDiscovery, isFederationSuspended } from "./federation-blocks/active.js";
@@ -111,6 +112,7 @@ import { registerAtXrpcRoutes, attachSubscribeReposWebSocket } from "./at-adapte
 import { AtChatProxy, createAppViewProxy, readAppViewAs } from "./at-adapter/xrpc/AtChatProxy.js";
 import { AtNotificationXrpc, HttpAtPodNotificationClient } from "./at-adapter/notifications/AtNotificationXrpc.js";
 import { AtViewerMutes } from "./at-adapter/blocks/AtViewerMutes.js";
+import { registerAtPostMediaRoute } from "./at-adapter/xrpc/AtPostMediaRoute.js";
 import { registerAtChatInternalRoute } from "./at-adapter/xrpc/AtChatInternalRoute.js";
 import { registerAtAdminSubjectStatusRoutes } from "./at-adapter/xrpc/AtAdminSubjectStatusRoutes.js";
 import { registerOAuthRoutes } from "./at-adapter/oauth/OAuthFastifyBridge.js";
@@ -246,8 +248,13 @@ import { AtIngressRuntime } from "./at-adapter/ingress/AtIngressRuntime.js";
 import { buildAtExternalFirehoseBootstrap, parseAtExternalFirehoseSources } from "./at-adapter/ingress/AtExternalFirehoseBootstrap.js";
 import type { AtThreadBackfill } from "./at-adapter/ingress/AtThreadBackfill.js";
 import { RelayFeedCounts } from "./discovery/RelayFeedCounts.js";
+import { OwnLinks } from "./discovery/OwnLinks.js";
+import { OwnPosts } from "./discovery/OwnPosts.js";
+import { ReactedPosts } from "./discovery/ReactedPosts.js";
 import { RelayPostCounts } from "./discovery/RelayPostCounts.js";
 import { RelayTagCounts } from "./discovery/RelayTagCounts.js";
+import { POSTS_BY_PAGE } from "./discovery/LinkPosts.js";
+import { RelayLinkCounts } from "./discovery/RelayLinkCounts.js";
 import { RelayTagPosts } from "./discovery/RelayTagPosts.js";
 import { topicSampleFromEnv } from "./discovery/TopicSample.js";
 import { buildAtIngressRelevance, IdentityBindingLocalAtDidDirectory, resolveAtIngressRelevanceMode, type AtLocalFollowObserver } from "./at-adapter/ingress/AtIngressRelevancePolicy.js";
@@ -891,7 +898,7 @@ let relayCrawlRequester: RelayCrawlRequester | null = null;
 let startRelayCrawl: (() => void) | null = null;
 let atExternalFirehoseRuntime: AtIngressRuntime | null = null;
 /** Reads one ATProto post from its author's PDS (popular posts); set while the external intake runs. */
-let atPostReader: Pick<AtThreadBackfill, "readPost"> | null = null;
+let atPostReader: Pick<AtThreadBackfill, "readPost" | "passedOn"> | null = null;
 let protocolBridgeRuntime: ProtocolBridgeRuntime | null = null;
 let mediaAssetSyncConsumer: MediaAssetSyncConsumer | null = null;
 let searchIndexerRedis: Redis | null = null;
@@ -900,6 +907,7 @@ let mrfAdminStore: MRFAdminStore | null = null;
 let domainReputationStore: RedisDomainReputationStore | null = null;
 let federationBlockService: FederationBlockService | null = null;
 let contentTermScreen: ContentTermScreen | null = null;
+let federationTraffic: FederationTrafficMeter | null = null;
 // One screen per process, shared by inbound screening and our own users' outbound posts.
 function startContentTermScreen(existing?: Redis): ContentTermScreen {
   let redis = existing;
@@ -1090,6 +1098,15 @@ function sendQueueCapacityResponse(reply: FastifyReply, error: unknown): boolean
   return true;
 }
 
+/** The host an address or a bare host name stands for. */
+function hostIn(value: string | undefined): string | null {
+  try {
+    return value ? new URL(value.includes("://") ? value : `https://${value}`).host.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
 async function main() {
   // Validate before opening Redis/Kafka sockets or reporting provider readiness.
   assertNoRetiredInternalTokens(process.env);
@@ -1271,6 +1288,17 @@ async function main() {
     );
   }
 
+  // From the start: the connections made while starting up last for days.
+  if (process.env["FEDERATION_TRAFFIC_USAGE"] !== "false") {
+    const trafficRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+    trafficRedis.on("error", (err: Error) => logger.error("Federation traffic Redis error", { error: err.message }));
+    federationTraffic = new FederationTrafficMeter({
+      redis: trafficRedis,
+      podUrls: [process.env["ACTIVITYPODS_PUBLIC_URL"], process.env["ACTIVITYPODS_URL"]],
+    });
+    federationTraffic.start();
+  }
+
   // Register shutdown handlers
   process.on("SIGTERM", () => shutdown("SIGTERM"));
   process.on("SIGINT", () => shutdown("SIGINT"));
@@ -1368,6 +1396,32 @@ async function main() {
     // blocks, subject rules and short read cache, each with its own per-domain
     // rate budget (relay volume must never use up the pod's read budget).
     let remoteFetchCacheRedis: Redis | null = null;
+    // What people here do, in any app: likes and boosts for popular posts and the counts on our own posts, and links.
+    // DISCOVERY_REACTED_POSTS=false turns it off.
+    let reactedPosts: ReactedPosts | null = null;
+    let ownPosts: OwnPosts | null = null;
+    let ownLinks: OwnLinks | null = null;
+    if (!/^(false|off|0|no)$/i.test(process.env["DISCOVERY_REACTED_POSTS"] ?? "")) {
+      remoteFetchCacheRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+      remoteFetchCacheRedis.on("error", (err: Error) =>
+        logger.error("Remote fetch cache Redis error", { error: err.message }),
+      );
+      reactedPosts = new ReactedPosts(remoteFetchCacheRedis as any, { logger });
+      ownLinks = new OwnLinks(remoteFetchCacheRedis as any, { logger });
+    }
+    // The hosts of our Pods, which need not be this server's: as set, and as seen on what our accounts commit.
+    const ownHosts = new Set([config.domain, process.env["ACTIVITYPODS_PUBLIC_URL"], process.env["ACTIVITYPODS_URL"]].flatMap((value) => hostIn(value) ?? []));
+    const isOurs = (uri: string) => ownHosts.has(hostIn(uri) ?? "");
+    const observeReceived = (activity: Record<string, unknown>, actorUri: string) => {
+      void reactedPosts?.observe(activity, actorUri);
+      void ownPosts?.observe(activity);
+    };
+    const observeCommitted = (activity: Record<string, unknown>, actorUri: string) => {
+      const host = hostIn(actorUri);
+      if (host) ownHosts.add(host);
+      observeReceived(activity, actorUri);
+      void ownLinks?.observe(activity, actorUri);
+    };
     const createSidecarRemoteFetchService = (opts: {
       rateLimitPrefix: string;
       perDomainPerMinute: number;
@@ -1929,6 +1983,7 @@ async function main() {
         activityPubOutboundDeliveryPolicy,
         sharedInboxCache,
         contentTerms: contentTermScreen,
+        onCommitted: observeCommitted,
         // Local public posts are also published to relays that accepted our
         // Follow, so relays can re-share them. AP_RELAY_PUBLISH=false turns
         // this off without dropping the relay subscription itself.
@@ -2106,6 +2161,7 @@ async function main() {
         ...(sidecarActorPaths.size > 0 ? { sidecarActorPaths } : {}),
         inboundIdempotencyGuard,
         announceAggregator,
+        onReceived: observeReceived,
         ...(spamEvaluator ? { spamEvaluator } : {}),
         ...(memoryApWebhook.enabled ? {
           apRemoteWebhookUrl: memoryApWebhook.url,
@@ -2737,6 +2793,29 @@ async function main() {
       }
       followedTags ??= new FollowedTags(remoteFetchCacheRedis as any);
       let suggestions: ReturnType<typeof createDiscovery> | null = null;
+      const countsAp = createSidecarRemoteFetchService({
+        rateLimitPrefix: "discovery-counts",
+        // Up to four reads a post, and most are of posts on our own Pods.
+        perDomainPerMinute: 240,
+        // A Pod lists everyone who liked a post.
+        maxBytes: 4 * 1024 * 1024,
+        timeoutMs: 5000,
+        // Authors are screened where a post is shown or passed on.
+        screenAuthors: false,
+      });
+      if (reactedPosts) {
+        ownPosts = new OwnPosts({
+          // An allowance of its own: a flood of likes can't use up what popular posts are read with.
+          ap: createSidecarRemoteFetchService({
+            rateLimitPrefix: "own-post-counts", perDomainPerMinute: 240, maxBytes: 4 * 1024 * 1024, timeoutMs: 5000, screenAuthors: false,
+          }),
+          redis: remoteFetchCacheRedis as any,
+          isOurs,
+          pass: async (post, { likes, shares, replies }, options) => (await inboundWorker?.passOwnPost(
+            post, { likeCount: likes.total, repostCount: shares.total, replyCount: replies.total }, options)) ?? false,
+          logger,
+        });
+      }
       try {
         suggestions = createDiscovery({
           content: openSearchReader as any,
@@ -2763,7 +2842,15 @@ async function main() {
           cache: remoteFetchCacheRedis as any,
           relayTags: new RelayTagCounts(remoteFetchCacheRedis as any),
           relayPosts: new RelayPostCounts(remoteFetchCacheRedis as any),
+          reactedPosts: reactedPosts && {
+            posts: reactedPosts,
+            ap: countsAp,
+          },
+          ownLinks,
+          isOurs,
           relayTagPosts: new RelayTagPosts(remoteFetchCacheRedis as any),
+          relayLinks: new RelayLinkCounts(remoteFetchCacheRedis as any),
+          relayLinkPosts: new RelayTagPosts(remoteFetchCacheRedis as any, { by: POSTS_BY_PAGE }),
           relayFeeds: new RelayFeedCounts(remoteFetchCacheRedis as any),
           // A feed that picks posts for its reader is asked as that account, once they said it may know them.
           readAsViewer: async (webId, nsid, params) => {
@@ -2774,7 +2861,9 @@ async function main() {
           },
           tagPostsRedis: remoteFetchCacheRedis as any,
           // A popular post is read from its author's own server, then goes to search and the app like any other.
-          bringPost: async ({ protocol, uri }) => protocol === "at" ? atPostReader?.readPost(uri) : inboundWorker?.readPost(uri),
+          bringPost: async ({ protocol, uri }) => protocol === "at" ? atPostReader?.readPost(uri)
+            : ownPosts && isOurs(uri) ? ownPosts.bring(uri) : inboundWorker?.readPost(uri),
+          hasPost: async ({ protocol, uri }) => (await (protocol === "at" ? atPostReader?.passedOn(uri) : inboundWorker?.passedOn(uri))) ?? false,
           userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
           // Blocks and subject rules as they stand now, applied to every profile answer (a kept one included).
           profileScreen: {
@@ -3030,6 +3119,17 @@ async function main() {
     // Server block-list admin routes (status, report, refresh, held for review, allow list, manual blocks).
     if (config.mrfAdminToken && federationBlockService) {
       registerFederationBlockAdminRoutes(app, { service: federationBlockService, adminToken: config.mrfAdminToken });
+    }
+
+    // How much data this server exchanges with other servers and apps, for the provider's Bandwidth card.
+    if (federationTraffic) {
+      const meter = federationTraffic;
+      meter.watch(app.server);
+      app.get("/internal/admin/traffic", async (request, reply) => {
+        reply.header("cache-control", "no-store");
+        if (!hasAdminToken(request, config.mrfAdminToken)) return reply.code(401).send({ error: "Unauthorized" });
+        return { traffic: await meter.read() };
+      });
     }
 
     // Content-term report (what each term caught or would catch). The screen may start later (ATProto
@@ -4846,6 +4946,14 @@ async function main() {
           reply.status(200).send({ ok: true });
         });
 
+        // The pictures and video of a post that an account's app writes on Bluesky, read from the account's Pod.
+        registerAtPostMediaRoute(app, {
+          token: process.env['ACTIVITYPODS_TOKEN'] ?? '',
+          uploads: blobUploadService,
+          getIdentity: async (canonicalAccountId) => identityRepo ? identityRepo.getByCanonicalAccountId(canonicalAccountId) : null,
+          logger: { error: (meta, message) => logger.error(meta, message) },
+        });
+
         // ---- Internal AT session mint (trusted backend-only path) ----
         // Used by ActivityPods dashboard/services to obtain a short-lived
         // AT access token for managed accounts without requiring an app password.
@@ -5379,6 +5487,15 @@ async function main() {
                   ? undefined
                   : new RelayFeedCounts(atRedis as any, { logger: { warn: (message, meta) => logger.warn(meta || {}, message) } });
                 relayFeedCounts?.start();
+                // Web pages posts link to across everything the relays send, for trending links and who talks about one; AT_INGRESS_LINK_COUNTS=false turns it off.
+                const relayLinks = /^(false|off|0|no)$/i.test(process.env["AT_INGRESS_LINK_COUNTS"] ?? "")
+                  ? undefined
+                  : {
+                    counts: new RelayLinkCounts(atRedis as any, { logger: { warn: (message, meta) => logger.warn(meta || {}, message) } }),
+                    posts: new RelayTagPosts(atRedis as any, { by: POSTS_BY_PAGE, logger: { warn: (message, meta) => logger.warn(meta || {}, message) } }),
+                  };
+                relayLinks?.counts.start();
+                relayLinks?.posts.start();
                 const externalIngressBootstrap = buildAtExternalFirehoseBootstrap({
                   runtimeConfig: {
                     brokers: (process.env["REDPANDA_BROKERS"] || "localhost:9092")
@@ -5444,8 +5561,12 @@ async function main() {
                   postCounts: relayPostCounts,
                   tagPosts: relayTagPosts,
                   feedCounts: relayFeedCounts,
+                  links: relayLinks,
                   // AT_INGRESS_PREFILTER=false queues every relay frame again and filters afterwards.
                   prefilter: !/^(false|off|0|no)$/i.test(process.env["AT_INGRESS_PREFILTER"] ?? ""),
+                  // AT_RELAY_SINGLE=false listens to every configured relay at once instead of one with backups.
+                  singleRelay: !/^(false|off|0|no)$/i.test(process.env["AT_RELAY_SINGLE"] ?? ""),
+                  relayIdleMs: envPositiveInt("AT_RELAY_IDLE_SECONDS", 60) * 1000,
                   conversationRecheck,
                   commitObserver: {
                     observeVerifiedCommit: (commit) =>
@@ -5720,6 +5841,8 @@ async function shutdown(signal: ShutdownReason): Promise<void> {
   }, 30000);
 
   try {
+    await federationTraffic?.stop();
+
     // Stop relay subscription service
     if (apRelaySubscriptionService) {
       apRelaySubscriptionService.shutdown();

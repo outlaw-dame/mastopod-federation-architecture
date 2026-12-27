@@ -153,6 +153,28 @@ export async function listLocalObjectKeys(prefix: string, limit: number): Promis
   return keys.sort();
 }
 
+/** The size and number of the stored objects. */
+export async function measureLocalObjects(): Promise<{ bytes: number; objects: number }> {
+  const usage = { bytes: 0, objects: 0 };
+  const folders = [join(config.mediaObjectRoot, 'objects')];
+  while (folders.length > 0) {
+    const folder = folders.pop()!;
+    const entries = await readdir(folder, { withFileTypes: true }).catch((error: unknown) => {
+      if (isMissingFileError(error)) return [];
+      throw error;
+    });
+    for (const entry of entries) {
+      const file = join(folder, entry.name);
+      if (entry.isDirectory()) folders.push(file);
+      else if (entry.isFile() && !entry.name.endsWith('.tmp')) {
+        usage.bytes += (await stat(file).catch(() => ({ size: 0 }))).size;
+        usage.objects += 1;
+      }
+    }
+  }
+  return usage;
+}
+
 function resolveLocalObjectPaths(rawKey: string): LocalObjectPaths {
   const key = normalizeObjectKey(rawKey);
   const segments = key.split('/');

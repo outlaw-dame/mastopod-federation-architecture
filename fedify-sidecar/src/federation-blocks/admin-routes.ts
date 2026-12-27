@@ -15,7 +15,7 @@ import { timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { FederationBlockService } from "./FederationBlockService.js";
 
-function tokenMatches(request: FastifyRequest, adminToken: string): boolean {
+export function hasAdminToken(request: FastifyRequest, adminToken: string): boolean {
   const auth = request.headers["authorization"];
   if (typeof auth !== "string" || !adminToken) return false;
   const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
@@ -47,7 +47,7 @@ export function registerFederationBlockAdminRoutes(
   deps: { service: FederationBlockService; adminToken: string },
 ): void {
   const guard = (request: FastifyRequest, reply: FastifyReply): boolean => {
-    if (tokenMatches(request, deps.adminToken)) return true;
+    if (hasAdminToken(request, deps.adminToken)) return true;
     void fail(reply, 401, "UNAUTHORIZED", "Valid admin token required");
     return false;
   };

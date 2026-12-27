@@ -47,6 +47,9 @@ class MemoryClaims implements AtThreadBackfillClaims {
   async releasePost(postUri: string) {
     this.posts.delete(postUri);
   }
+  async rememberedPost(postUri: string) {
+    return this.posts.get(postUri) ?? null;
+  }
 }
 
 const postCalls = (fetchRecord: ReturnType<typeof vi.fn>) =>
@@ -91,6 +94,7 @@ describe("AtThreadBackfill", () => {
     expect(published.map((entry) => [entry.post.uri, entry.route])).toEqual([[ROOT, "popular"]]);
     expect(await backfill.readPost(ROOT)).toBe(false);
     expect(await backfill.readPost(PARENT)).toBe(false);
+    expect([await backfill.passedOn(ROOT), await backfill.passedOn(PARENT)]).toEqual([true, false]);
     expect(await backfill.readPost("https://a.example/1")).toBe(false);
     expect(postCalls(fetchRecord)).toHaveLength(1);
   });

@@ -457,6 +457,8 @@ jobs:
           # standard.site documents from every other repo arrive via the relays.
           TIER23_AT_SOURCES: >-
             relay|wss://bsky.network,relay|wss://atproto.africa,relay|wss://relay1.eurosky.network,pds|wss://blacksky.app,pds|wss://eurosky.social,pds|wss://northsky.social,pds|wss://pds.pckt.cafe
+          # This phase measures every source; normally one relay runs with the others as backups.
+          AT_RELAY_SINGLE: 'false'
           TIER23_PROVIDER_PDS: blacksky.app,eurosky.social,northsky.social,pds.pckt.cafe
           TIER23_PROVIDER_MAP: ${{ github.workspace }}/artifacts/tier23-at/provider-repos.json
           TIER23_REQUIRED_SOURCES: bsky.network,atproto.africa,relay1.eurosky.network,blacksky.app,eurosky.social

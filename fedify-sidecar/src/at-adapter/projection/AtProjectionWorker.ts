@@ -14,7 +14,7 @@ import {
 } from './serializers/ArticleTeaserRecordSerializer.js';
 import { AtRecordRefResolver } from '../repo/AtRecordRefResolver.js';
 import type { AtRepoCommitWriter } from '../repo/AtRepoCommitService.js';
-import { AtRkeyService } from '../repo/AtRkeyService.js';
+import { AtRkeyService, articleTeaserRkey } from '../repo/AtRkeyService.js';
 import { AtAliasStore, type AtAliasRecord } from '../repo/AtAliasStore.js';
 import {
   AtRecordLocator,
@@ -406,7 +406,7 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     };
     const ops: AtRepoOpV1[] = [op];
     const teaserAlias = isArticle && event.generateTeaserCompanion
-      ? buildArticleTeaserAlias(event.canonicalPost.id, binding.atprotoDid!, rkey)
+      ? await this.teaserAliasFor(event.canonicalPost.id, binding.atprotoDid!, rkey)
       : null;
     if (teaserAlias) {
       ops.push({
@@ -1239,6 +1239,28 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     return placeholder;
   }
 
+  /**
+   * The teaser of an article being written: the one already stored, when a redelivered create meets it (its key
+   * may come from an older derivation), otherwise a new one derived from the article's key.
+   */
+  private async teaserAliasFor(
+    articleCanonicalRefId: string,
+    did: string,
+    articleRkey: string,
+  ): Promise<Pick<AtAliasRecord, 'canonicalRefId' | 'rkey' | 'atUri' | 'canonicalUrl'>> {
+    const derived = buildArticleTeaserAlias(articleCanonicalRefId, did, articleRkey);
+    const existing = await this.aliasStore.getByCanonicalRefId(derived.canonicalRefId);
+    if (existing && !existing.deletedAt && existing.collection === 'app.bsky.feed.post' && existing.did === did) {
+      return {
+        canonicalRefId: existing.canonicalRefId,
+        rkey: existing.rkey,
+        atUri: existing.atUri,
+        canonicalUrl: existing.canonicalUrl ?? derived.canonicalUrl,
+      };
+    }
+    return derived;
+  }
+
   private async ensureArticleTeaserAlias(
     articleCanonicalRefId: string,
     did: string,
@@ -1321,10 +1343,7 @@ function buildArticleTeaserAlias(
   did: string,
   articleRkey: string,
 ): Pick<AtAliasRecord, 'canonicalRefId' | 'rkey' | 'atUri' | 'canonicalUrl'> {
-  const teaserRkey = createHash('sha256')
-    .update(`article-teaser:${articleRkey}`)
-    .digest('hex')
-    .slice(0, 13);
+  const teaserRkey = articleTeaserRkey(articleRkey);
   return {
     canonicalRefId: `${articleCanonicalRefId}::teaser`,
     rkey: teaserRkey,

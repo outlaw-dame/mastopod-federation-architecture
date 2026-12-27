@@ -19,6 +19,7 @@ import type { AtFirehoseEventType } from './AtIngressEvents.js';
 import { hasLikeCreateOp, type RelayFeedCounts } from '../../discovery/RelayFeedCounts.js';
 import { hasEngagementCreateOp, type RelayPostCounts } from '../../discovery/RelayPostCounts.js';
 import type { RelayTagCounts } from '../../discovery/RelayTagCounts.js';
+import type { RelayLinkCounts } from '../../discovery/RelayLinkCounts.js';
 import type { RelayTagPosts } from '../../discovery/RelayTagPosts.js';
 import { hasPostCreateOp } from './AtIngressRelevancePolicy.js';
 import type { AtIngressRelevanceDecision, AtIngressRelevancePolicy } from './AtIngressRelevancePolicy.js';
@@ -54,16 +55,20 @@ export class RelevanceAtFirehosePrefilter implements AtFirehosePrefilter {
     private readonly tagPosts?: Pick<RelayTagPosts, 'observe'>,
     /** Counts who likes which feed, for trending feeds (discovery/RelayFeedCounts). */
     private readonly feedCounts?: Pick<RelayFeedCounts, 'observe'>,
+    /** Counts who links to which web page, and remembers where those posts are (discovery/RelayLinkCounts). */
+    private readonly links?: { counts: Pick<RelayLinkCounts, 'observe'>; posts: Pick<RelayTagPosts, 'observe'> },
   ) {}
 
   async classify(frame: PrefilterFrame): Promise<AtIngressRelevanceDecision | null> {
     if (!frame.did) return null;
     try {
-      if ((this.tagCounts || this.postCounts || this.tagPosts || this.feedCounts) && frame.eventType === '#commit') {
+      if ((this.tagCounts || this.postCounts || this.tagPosts || this.feedCounts || this.links) && frame.eventType === '#commit') {
         const body = frame.body as Record<string, unknown> | null;
-        if ((this.tagCounts || this.tagPosts) && hasPostCreateOp(body?.['ops'])) {
+        if ((this.tagCounts || this.tagPosts || this.links) && hasPostCreateOp(body?.['ops'])) {
           this.tagCounts?.observe(frame.did, body?.['blocks']);
           this.tagPosts?.observe(frame.did, body?.['blocks'], body?.['ops']);
+          this.links?.counts.observe(frame.did, body?.['blocks']);
+          this.links?.posts.observe(frame.did, body?.['blocks'], body?.['ops']);
         }
         if (this.postCounts && hasEngagementCreateOp(body?.['ops'])) this.postCounts.observe(frame.did, body?.['blocks']);
         if (this.feedCounts && hasLikeCreateOp(body?.['ops'])) this.feedCounts.observe(frame.did, body?.['blocks']);

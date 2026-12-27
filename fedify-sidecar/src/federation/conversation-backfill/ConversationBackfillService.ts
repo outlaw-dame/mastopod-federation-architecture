@@ -62,7 +62,7 @@ import {
   type OriginEngagementCounts,
 } from "./apRefs.js";
 
-export const CONVERSATION_POST_TYPES: ReadonlySet<string> = new Set(["Note", "Article", "Page", "Question"]);
+export const CONVERSATION_POST_TYPES: ReadonlySet<string> = new Set(["Note", "Article", "Page", "Question", "Video", "Audio"]);
 const AS_PUBLIC = new Set(["https://www.w3.org/ns/activitystreams#Public", "as:Public", "Public"]);
 const CARRIER_ACTIVITY_TYPES = new Set(["Create", "Update", "Add"]);
 const TRANSIENT_REFUSALS = new Set(["rate-limited", "signing-failed", "timeout", "network"]);
@@ -120,6 +120,8 @@ export interface KnownPost {
   replies?: string;
   /** sha256 of the post as last read, so an unchanged post isn't published again. */
   fp?: string;
+  /** Read, but not passed on: this server's rules refused it. */
+  refused?: true;
 }
 
 export type ObjectClaim = { claimed: true } | { claimed: false; known: KnownPost | null };
@@ -133,6 +135,8 @@ export interface ConversationBackfillClaims {
   rememberObject(objectId: string, known: KnownPost, ttlSeconds: number): Promise<void>;
   /** Gives a claim back after a transient failure, so a later pass can retry. */
   releaseObject(objectId: string): Promise<void>;
+  /** What rememberObject kept for a post, without claiming it. */
+  knownObject(objectId: string): Promise<KnownPost | null>;
 }
 
 export interface VerifiedOriginPost {
@@ -293,8 +297,11 @@ export class RedisConversationBackfillClaims implements ConversationBackfillClai
   async claimObject(objectId: string, ttlSeconds: number): Promise<ObjectClaim> {
     const key = this.key("post", objectId);
     if ((await this.redis.set(key, PENDING, "EX", ttlSeconds, "NX")) === "OK") return { claimed: true };
-    const raw = await this.redis.get(key);
-    return { claimed: false, known: parseKnown(raw) };
+    return { claimed: false, known: await this.knownObject(objectId) };
+  }
+
+  async knownObject(objectId: string): Promise<KnownPost | null> {
+    return parseKnown(await this.redis.get(this.key("post", objectId)));
   }
 
   async rememberObject(objectId: string, known: KnownPost, ttlSeconds: number): Promise<void> {
@@ -317,6 +324,7 @@ function parseKnown(raw: string | null): KnownPost | null {
       if (typeof entry === "string" && httpsHostOf(entry)) known[key] = entry;
     }
     if (typeof value["fp"] === "string" && /^[0-9a-f]{64}$/u.test(value["fp"])) known.fp = value["fp"];
+    if (value["refused"] === true) known.refused = true;
     return known;
   } catch {
     return null;
@@ -407,6 +415,12 @@ export class ConversationBackfillService {
       return false;
     }
     return pass.published > 0;
+  }
+
+  /** Whether a post was read and passed on recently, by whatever asked for it. */
+  async passedOn(postId: string): Promise<boolean> {
+    const known = await this.deps.claims.knownObject(postId).catch(() => null);
+    return Boolean(known?.fp) && !known?.refused;
   }
 
   /** Passes started in the last minute, per sending server (in-process). */
@@ -714,7 +728,7 @@ export class ConversationBackfillService {
 
     const refusal = await sink.screen(post);
     if (refusal) {
-      await this.deps.claims.rememberObject(id, { ...pointersOf(post.object), fp }, ttl).catch(() => undefined);
+      await this.deps.claims.rememberObject(id, { ...pointersOf(post.object), fp, refused: true }, ttl).catch(() => undefined);
       pass.screened++;
       this.emit({ kind: "post", outcome: "screened", route, reason: refusal });
       // Not published, but its replies are still followed.

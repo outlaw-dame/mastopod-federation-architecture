@@ -144,6 +144,10 @@ function loadConfigFromEnv() {
     remoteMediaRevalidateHours: parsePositiveInt(process.env.REMOTE_MEDIA_REVALIDATE_HOURS, 168),
     // A refresh asked for (a profile update, a new follow) skips copies fetched this recently.
     remoteMediaRefreshMinAgeSeconds: parsePositiveInt(process.env.REMOTE_MEDIA_REFRESH_MIN_AGE_SECONDS, 600),
+    /** The captions service (captions-sidecar/) and its bearer token; captions are off without them. */
+    captionsServiceUrl: process.env.CAPTIONS_SERVICE_URL?.trim() || '',
+    captionsServiceToken: process.env.CAPTIONS_SERVICE_TOKEN?.trim() || '',
+    captionsMaxSeconds: parsePositiveInt(process.env.CAPTIONS_MAX_SECONDS, 2 * 60 * 60),
     ingressMaxBodyBytes: parsePositiveInt(process.env.INGRESS_MAX_BODY_BYTES, 16384),
     streamMaxLen: parsePositiveInt(process.env.STREAM_MAX_LEN, 10000),
     dlqMaxLen: parsePositiveInt(process.env.DLQ_MAX_LEN, 50000),

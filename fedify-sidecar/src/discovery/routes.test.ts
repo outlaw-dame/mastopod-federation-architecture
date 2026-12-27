@@ -21,7 +21,9 @@ function setup() {
     popularPosts: { list: vi.fn(async () => []) },
     podcasts: { list: vi.fn(async () => []) },
     trendingLinks: { list: vi.fn(async () => []) },
+    sameStory: { group: vi.fn(async () => ({ stories: [], complete: true })) },
     packs: { suggest: vi.fn(async () => []) },
+    authorPosts: { featured: vi.fn(async () => ({ pinned: [], tags: [], read: true })) },
     tagPosts: { open: vi.fn(async () => 3), warm: vi.fn(async () => undefined) },
   };
   const followedTags = { setFollowerTags: vi.fn(async () => ({ ok: true })) };
@@ -57,6 +59,13 @@ describe("discovery routes on the sidecar's own server", () => {
     }
     expect(await send(at("pack-suggestions"), { tags: ["art"], limit: 4 })).toBe(200);
     expect(suggestions.packs.suggest).toHaveBeenCalledWith(["art"], 4);
+    const pages = [{ url: "https://news.example/tides", title: "Tides", language: "en" }];
+    expect(await send(at("same-story"), { pages })).toBe(200);
+    expect(suggestions.sameStory.group).toHaveBeenCalledWith(pages);
+    expect(await send(at("same-story"), { pages: [{ url: "https://news.example/tides" }] })).toBe(400);
+    expect(await send(at("featured"), { actorUri: ADA })).toBe(200);
+    expect(suggestions.authorPosts.featured).toHaveBeenCalledWith(ADA);
+    expect(await send(at("featured"), { actorUri: "file:///etc" })).toBe(400);
     expect(await send(at("tag-posts"), { tag: "#Tides" })).toBe(200);
     expect(suggestions.tagPosts.open).toHaveBeenCalledWith("tides");
     expect(await send(at("tag-posts"), { tags: ["art", "two words"] })).toBe(200);

@@ -50,6 +50,8 @@ export class RelayTagPosts {
   private timer: ReturnType<typeof setInterval> | null = null;
 
   constructor(private readonly redis: RelayTagPostsRedis, private readonly options: {
+    /** What posts are kept by instead of their hashtags (the pages they link to), and the name it has in Valkey. */
+    by?: { prefix: string; minPosts: number; maxKeys: number; keysOf(blocks: Uint8Array): string[] };
     now?: () => number;
     logger?: { warn(message: string, meta?: Record<string, unknown>): void };
   } = {}) {}
@@ -71,7 +73,7 @@ export class RelayTagPosts {
     const posts = createdPosts(did, ops);
     // With several posts in one commit it isn't known which has the tag. Bridgy's copies are found on the fediverse.
     if (posts.length !== 1) return;
-    const tags = hashtagsInBlocks(blocks);
+    const tags = (this.options.by?.keysOf ?? hashtagsInBlocks)(blocks);
     if (!tags.length || isBridgedCopy(blocks)) return;
     const at = (this.options.now ?? Date.now)();
     for (const tag of tags) {
@@ -94,14 +96,14 @@ export class RelayTagPosts {
       this.window = window;
       this.written = new Set();
     }
-    const ready = [...this.held].filter(([tag, held]) => held.changed && held.posts.size >= MIN_POSTS
-      && (this.written.has(tag) || (this.written.size < MAX_TAGS && Boolean(this.written.add(tag)))));
+    const ready = [...this.held].filter(([tag, held]) => held.changed && held.posts.size >= (this.options.by?.minPosts ?? MIN_POSTS)
+      && (this.written.has(tag) || (this.written.size < (this.options.by?.maxKeys ?? MAX_TAGS) && Boolean(this.written.add(tag)))));
     try {
       for (let start = 0; start < ready.length; start += 100) {
         await Promise.all(ready.slice(start, start + 100).map(([tag, held]) => {
           held.changed = false;
           const entries = [...held.posts.values()].flatMap(({ uri, at }) => [at, uri]);
-          return this.redis.eval(KEEP, 1, key(tag), PER_TAG, TTL_SECONDS, ...entries);
+          return this.redis.eval(KEEP, 1, this.key(tag), PER_TAG, TTL_SECONDS, ...entries);
         }));
       }
     } catch (error) {
@@ -111,8 +113,10 @@ export class RelayTagPosts {
 
   /** Addresses of the newest posts with a hashtag (lower case, without #). */
   newest(tag: string, limit: number): Promise<string[]> {
-    return this.redis.zrevrange(key(tag), 0, limit - 1);
+    return this.redis.zrevrange(this.key(tag), 0, limit - 1);
+  }
+
+  private key(tag: string): string {
+    return `${this.options.by?.prefix ?? "discovery:relay-tag-posts:v1"}:${tag}`;
   }
 }
-
-const key = (tag: string) => `discovery:relay-tag-posts:v1:${tag}`;

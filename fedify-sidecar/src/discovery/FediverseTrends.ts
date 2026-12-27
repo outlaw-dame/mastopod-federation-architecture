@@ -19,6 +19,7 @@ import { normalizeHashtag } from "../utils/hashtags.js";
 import { asArray, httpsUrl, record } from "./AccountConsent.js";
 import { languageCode, languageCodes } from "./Languages.js";
 import type { JsonGet } from "./PopularAccounts.js";
+import { pageOf } from "./SharedLinks.js";
 import type { Picture } from "./TopicModel.js";
 
 const MAX_SERVERS = 16;
@@ -174,9 +175,13 @@ export function parseTrendPosts(body: unknown): FediversePost[] {
 
 /** Servers asked for one hashtag's posts, and how long one that refused isn't asked for any. */
 const TAG_SERVERS = 3;
+/** Servers asked for the posts about one page. */
+const LINK_SERVERS = 6;
 const REFUSED_MS = 60 * 60 * 1000;
 
 export class FediverseTrends {
+  /** The servers that listed a page, with the address each has for it. */
+  private linkedBy = new Map<string, Map<string, string>>();
   /** The servers that listed a hashtag as trending, when last asked. */
   private listedBy = new Map<string, string[]>();
   private readonly refusedUntil = new Map<string, number>();
@@ -220,14 +225,35 @@ export class FediverseTrends {
     return [...best.values()];
   }
 
+  /** Posts about a page, from the servers that list it as trending; when that isn't known, a few are asked. */
+  async sharing(page: string, address: string, limit: number): Promise<FediversePost[]> {
+    const listed = this.linkedBy.get(page);
+    const posts = new Map<string, FediversePost>();
+    const asked = listed ? [...listed] : this.deps.servers.map((host): [string, string] => [host, address]);
+    await Promise.all(asked.slice(0, LINK_SERVERS).map(async ([host, url]) => {
+      try {
+        if (await this.deps.isDomainBlocked?.(host)) return;
+        const body = await this.deps.getJson(`https://${host}/api/v1/timelines/link?limit=${Math.min(40, limit)}&url=${encodeURIComponent(url)}`);
+        for (const post of parseTrendPosts(body)) if (!posts.has(post.uri)) posts.set(post.uri, post);
+      } catch {
+        // The usual answer for a page that doesn't trend there, or from a server that shows this only to its own people.
+      }
+    }));
+    return [...posts.values()].slice(0, limit);
+  }
+
   /** Trending links, one entry each. */
   async links(): Promise<FediverseLink[]> {
     const now = (this.deps.now ?? Date.now)();
     const best = new Map<string, FediverseLink>();
-    for (const entry of await this.ask("links?limit=20", (body) => parseTrendLinks(body, now))) {
-      const known = best.get(entry.url);
-      if (!known || entry.people > known.people) best.set(entry.url, entry);
+    const linkedBy = new Map<string, Map<string, string>>();
+    for (const { host, ...entry } of await this.ask("links?limit=20", (body, host) => parseTrendLinks(body, now).map((link) => ({ ...link, host })))) {
+      const page = pageOf(entry.url) ?? entry.url;
+      linkedBy.set(page, (linkedBy.get(page) ?? new Map<string, string>()).set(host, entry.url));
+      const known = best.get(page);
+      if (!known || entry.people > known.people) best.set(page, entry);
     }
+    if (linkedBy.size) this.linkedBy = linkedBy;
     return [...best.values()];
   }
 

@@ -30,7 +30,7 @@ describe("writing a reply to a thread's first post", () => {
         kind: "createRecord",
         collection: "app.bsky.feed.post",
         repoDid: "did:plc:alice",
-        rkey: "reply12345",
+        rkey: "3kreplyaaaaaa",
         record: { $type: "app.bsky.feed.post", text: "a reply", createdAt: "2026-12-25T00:00:00.000Z", reply: reply.ref },
       },
     ]);
