@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { handleLocalMediaDelivery } from './localMediaDelivery';
 import { handleInternalBlobs } from './internalBlobs';
+import { handleStorageUsage } from './storageUsage';
 import { handleRemoteMediaInternal, handleRemoteMediaProxy } from '../remote/remoteMediaProxy';
 
 /**
@@ -13,5 +14,6 @@ export async function handleMediaRoutes(request: IncomingMessage, response: Serv
   if (await handleLocalMediaDelivery(request, response)) return true;
   if (await handleInternalBlobs(request, response)) return true;
   if (await handleRemoteMediaInternal(request, response)) return true;
+  if (await handleStorageUsage(request, response)) return true;
   return false;
 }

@@ -85,8 +85,9 @@ import { registerConversationRefreshRoute } from "./federation/conversation-back
 import { registerServerDomainBlockRoute } from "./admin/moderation/server-domain-blocks.js";
 import { FederationBlockService } from "./federation-blocks/FederationBlockService.js";
 import { resolveFederationBlocklistConfig } from "./federation-blocks/config.js";
-import { registerAdminPrivateOnlyGuard, registerFederationBlockAdminRoutes } from "./federation-blocks/admin-routes.js";
+import { hasAdminToken, registerAdminPrivateOnlyGuard, registerFederationBlockAdminRoutes } from "./federation-blocks/admin-routes.js";
 import { ContentTermScreen } from "./content-terms/ContentTermScreen.js";
+import { FederationTrafficMeter } from "./metrics/federation-traffic.js";
 import { registerContentTermAdminRoutes } from "./content-terms/admin-routes.js";
 import { federationBlockHosts } from "./federation-blocks/hosts.js";
 import { isExcludedFromDiscovery, isFederationSuspended } from "./federation-blocks/active.js";
@@ -906,6 +907,7 @@ let mrfAdminStore: MRFAdminStore | null = null;
 let domainReputationStore: RedisDomainReputationStore | null = null;
 let federationBlockService: FederationBlockService | null = null;
 let contentTermScreen: ContentTermScreen | null = null;
+let federationTraffic: FederationTrafficMeter | null = null;
 // One screen per process, shared by inbound screening and our own users' outbound posts.
 function startContentTermScreen(existing?: Redis): ContentTermScreen {
   let redis = existing;
@@ -1284,6 +1286,17 @@ async function main() {
       accountList + '\n' +
       `${'='.repeat(72)}\n\n`,
     );
+  }
+
+  // From the start: the connections made while starting up last for days.
+  if (process.env["FEDERATION_TRAFFIC_USAGE"] !== "false") {
+    const trafficRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+    trafficRedis.on("error", (err: Error) => logger.error("Federation traffic Redis error", { error: err.message }));
+    federationTraffic = new FederationTrafficMeter({
+      redis: trafficRedis,
+      podUrls: [process.env["ACTIVITYPODS_PUBLIC_URL"], process.env["ACTIVITYPODS_URL"]],
+    });
+    federationTraffic.start();
   }
 
   // Register shutdown handlers
@@ -3106,6 +3119,17 @@ async function main() {
     // Server block-list admin routes (status, report, refresh, held for review, allow list, manual blocks).
     if (config.mrfAdminToken && federationBlockService) {
       registerFederationBlockAdminRoutes(app, { service: federationBlockService, adminToken: config.mrfAdminToken });
+    }
+
+    // How much data this server exchanges with other servers and apps, for the provider's Bandwidth card.
+    if (federationTraffic) {
+      const meter = federationTraffic;
+      meter.watch(app.server);
+      app.get("/internal/admin/traffic", async (request, reply) => {
+        reply.header("cache-control", "no-store");
+        if (!hasAdminToken(request, config.mrfAdminToken)) return reply.code(401).send({ error: "Unauthorized" });
+        return { traffic: await meter.read() };
+      });
     }
 
     // Content-term report (what each term caught or would catch). The screen may start later (ATProto
@@ -5814,6 +5838,8 @@ async function shutdown(signal: ShutdownReason): Promise<void> {
   }, 30000);
 
   try {
+    await federationTraffic?.stop();
+
     // Stop relay subscription service
     if (apRelaySubscriptionService) {
       apRelaySubscriptionService.shutdown();

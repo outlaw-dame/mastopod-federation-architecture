@@ -23,6 +23,7 @@ import {
   deleteLocalObject,
   headLocalObject,
   listLocalObjectKeys,
+  measureLocalObjects,
   putLocalObject,
   readLocalObject
 } from './localObjectStore';
@@ -446,6 +447,40 @@ export async function listFilebaseKeys(prefix: string, limit = 10_000): Promise<
     token = page.IsTruncated ? page.NextContinuationToken : undefined;
   } while (token && keys.length < limit);
   return keys;
+}
+
+export interface ObjectStoreUsage {
+  bytes: number;
+  objects: number;
+}
+
+/** What the media stores hold, from a listing of each: one request per 1,000 objects. */
+export async function measureObjectStores(): Promise<ObjectStoreUsage> {
+  const usage = { bytes: 0, objects: 0 };
+  const targets = [targetForKey('x')];
+  if (config.mediaPrivateStore === 's3') targets.push(targetForKey('private/x'));
+  else if (config.mediaPrivateStore === 'local' && targets[0].kind !== 'local') targets.push({ kind: 'local' });
+  for (const target of targets) {
+    if (target.kind === 'local') {
+      const local = await measureLocalObjects();
+      usage.bytes += local.bytes;
+      usage.objects += local.objects;
+      continue;
+    }
+    let token: string | undefined;
+    do {
+      const page = await retryAsync(() => target.client.send(new ListObjectsV2Command({
+        Bucket: target.bucket,
+        ContinuationToken: token
+      })), { retries: 3, baseDelayMs: 400, maxDelayMs: 4000 });
+      for (const item of page.Contents ?? []) {
+        usage.bytes += item.Size ?? 0;
+        usage.objects += 1;
+      }
+      token = page.IsTruncated ? page.NextContinuationToken : undefined;
+    } while (token);
+  }
+  return usage;
 }
 
 export async function headFilebaseObject(key: string): Promise<FilebaseObjectMetadata> {
