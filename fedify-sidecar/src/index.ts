@@ -40,6 +40,7 @@ import {
   defaultSignatureFormatMemory,
   isOutboundRfc9421Enabled,
   setDefaultSignatureFormatMemory,
+  isRfc9421FirstOnUnknownHosts,
 } from "./signing/signature-format-memory.js";
 import { createRedPandaProducer } from "./streams/redpanda-producer.js";
 import { bearerTokenMatches } from "./security/bearer-token.js";
@@ -1352,7 +1353,10 @@ async function main() {
       );
       setDefaultSignatureFormatMemory(new SignatureFormatMemory({ redis: signatureFormatRedis }));
     }
-    logger.info("Outbound HTTP signatures", { rfc9421First: outboundRfc9421 });
+    logger.info("Outbound HTTP signatures", {
+      rfc9421: outboundRfc9421 ? "hosts known to verify it" : "off",
+      rfc9421FirstOnUnknownHosts: outboundRfc9421 && isRfc9421FirstOnUnknownHosts(),
+    });
 
     // Inbound signature verification signs its key/actor-document GETs with
     // the same Pod signing API, so senders in authorized-fetch/secure mode
