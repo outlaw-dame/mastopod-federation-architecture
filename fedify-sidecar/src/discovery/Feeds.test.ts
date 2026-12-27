@@ -178,11 +178,23 @@ describe("the posts of a feed", () => {
 
   it("keeps the feed's order, takes the posts in, and asks its server once for many readers", async () => {
     const { reads, bring, posts } = setup([entry("b"), entry("a"), entry("b")]);
-    const answer = { status: "ok", uris: [postUri("b"), postUri("a")], cursor: "next" };
+    const none = { likes: 0, reposts: 0, replies: 0 };
+    const answer = { status: "ok", uris: [postUri("b"), postUri("a")], counts: { [postUri("b")]: none, [postUri("a")]: none }, cursor: "next" };
     expect(await Promise.all([posts.open(feedUri("f")), posts.open(feedUri("f"))])).toEqual([answer, answer]);
     expect(await posts.open(feedUri("f"))).toEqual(answer);
     expect(reads).toHaveBeenCalledTimes(1);
     await vi.waitFor(() => expect(bring.mock.calls.map(([post]) => post.uri).sort()).toEqual([postUri("a"), postUri("b")]));
+  });
+
+  it("tells how often each post was liked, reposted and answered, and takes nothing that isn't a count", async () => {
+    const counted = (name: string, counts: Record<string, unknown>) => ({ post: { ...entry(name).post, ...counts } });
+    const { posts } = setup([
+      counted("a", { likeCount: 210, repostCount: 12, replyCount: 3 }), counted("b", { likeCount: -4, repostCount: "9", replyCount: 1.5 }),
+      { post: { uri: "https://x.example/post", likeCount: 5 } },
+    ]);
+    expect((await posts.open(feedUri("f"))).counts).toEqual({
+      [postUri("a")]: { likes: 210, reposts: 12, replies: 3 }, [postUri("b")]: { likes: 0, reposts: 0, replies: 0 },
+    });
   });
 
   it("counts only posts that were taken in, and stops when the hour is full", async () => {
