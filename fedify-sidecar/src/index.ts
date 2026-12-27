@@ -214,6 +214,7 @@ import { DefaultRepostRecordSerializer } from "./at-adapter/projection/serialize
 // AT adapter — writes
 import { DefaultAtWriteNormalizer } from "./at-adapter/writes/DefaultAtWriteNormalizer.js";
 import { DefaultAtWritePolicyGate } from "./at-adapter/writes/DefaultAtWritePolicyGate.js";
+import { UnprojectedRecordWriteGateway } from "./at-adapter/writes/UnprojectedRecordWriteGateway.js";
 import { DefaultAtWriteGateway } from "./at-adapter/writes/DefaultAtWriteGateway.js";
 import { DefaultCanonicalClientWriteService } from "./at-adapter/writes/DefaultCanonicalClientWriteService.js";
 import { RedisAtWriteResultStore } from "./at-adapter/writes/AtWriteResultStore.js";
@@ -4302,7 +4303,8 @@ async function main() {
             ? { followObserver: atIngressRelevance.followAllowlist }
             : {}),
         });
-        const writeGateway  = new DefaultAtWriteGateway({
+        // Collections we translate go the canonical way; any other app's records are kept in the repo as they are.
+        const writeGateway  = new UnprojectedRecordWriteGateway(new DefaultAtWriteGateway({
           // Our users' posts from ATProto clients get the same content terms as those from ActivityPub.
           contentTerms: () => (contentTermScreen ??= startContentTermScreen()),
           normalizer:  new DefaultAtWriteNormalizer(),
@@ -4316,7 +4318,7 @@ async function main() {
           resultStore,
           identityBindingSyncService,
           logger,
-        });
+        }), podRepo, identityRepo, blobLifecycle, atRedis);
         const atBlockWriteService = new AtBlockWriteService({
           writeGateway,
           identityRepo,

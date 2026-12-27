@@ -23,7 +23,7 @@
  */
 
 import { XrpcErrors } from '../middleware/XrpcErrorMapper.js';
-import { SUPPORTED_COLLECTIONS } from '../../writes/AtWriteTypes.js';
+import { isValidCollection } from '../../writes/UnprojectedRecordWriteGateway.js';
 import type { IdentityBindingRepository } from '../../../core-domain/identity/IdentityBindingRepository.js';
 import type {
   AtCreateRecordInput,
@@ -185,7 +185,8 @@ export class RepoApplyWritesRoute {
       const collection = write['collection'];
       const rkey = write['rkey'];
       if (typeof collection !== 'string' || !collection) throw XrpcErrors.invalidRequest(`writes[${index}].collection is required`);
-      if (!SUPPORTED_COLLECTIONS.has(collection)) throw XrpcErrors.unsupportedCollection(collection);
+      // Any app's collection may be written (writes/UnprojectedRecordWriteGateway); a malformed one fails the batch first.
+      if (!isValidCollection(collection)) throw XrpcErrors.invalidCollection(collection);
       if (rkey !== undefined && (typeof rkey !== 'string' || !RECORD_KEY.test(rkey) || rkey === '.' || rkey === '..')) {
         throw XrpcErrors.invalidRkey(String(rkey));
       }
@@ -217,6 +218,8 @@ export class RepoApplyWritesRoute {
             repo: trimmedRepo,
             collection,
             rkey,
+            // An update needs the record there: only the update grant was checked.
+            mustExist: true,
             ...(validate !== undefined ? { validate } : {}),
             record: record as Record<string, unknown>,
           },
