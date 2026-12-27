@@ -15,10 +15,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { mode: parakeet, langs: 'en_us,es_419,de_de,fr_fr,it_it,pt_br,nl_nl,pl_pl,uk_ua,ru_ru,sv_se,da_dk,el_gr,sl_si,lv_lv,lt_lt,et_ee,hu_hu,fi_fi,cs_cz,ro_ro,mt_mt,bg_bg,hr_hr,sk_sk' }
-          - { mode: turbo, langs: 'en_us,sv_se,da_dk,el_gr,sl_si,lv_lv,lt_lt' }
-          - { mode: turbo, langs: 'et_ee,hu_hu,fi_fi,cs_cz,ro_ro,mt_mt,uk_ua' }
-          - { mode: turbo, langs: 'tr_tr,ar_eg,hi_in,ja_jp,ko_kr,cmn_hans_cn,vi_vn' }
+          - { mode: parakeet, langs: 'sv_se,da_dk,el_gr,sl_si,lv_lv,lt_lt,et_ee,hu_hu,uk_ua' }
+          - { mode: parakeet, langs: 'fi_fi,cs_cz,ro_ro,mt_mt,bg_bg,hr_hr,sk_sk,ru_ru' }
+          - { mode: turbo, langs: 'sv_se,da_dk,el_gr,sl_si,lv_lv' }
+          - { mode: turbo, langs: 'lt_lt,et_ee,hu_hu,uk_ua,fi_fi,hi_in' }
+          - { mode: turbo, langs: 'cs_cz,ro_ro,mt_mt,bg_bg,hr_hr,sk_sk' }
     name: ${{ matrix.mode }} ${{ matrix.langs }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -30,7 +31,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg >/dev/null
-          (cd .. && npm init -y >/dev/null && npm i --ignore-scripts --save-exact sherpa-onnx-node@2.0.4)
+          (cd .. && npm ci --ignore-scripts)
           mkdir -p models
           hf=https://huggingface.co
           get() { mkdir -p "$(dirname "$2")"; curl -fsSL --retry 3 -o "$2" "$1"; }

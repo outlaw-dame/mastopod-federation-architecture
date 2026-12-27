@@ -39,26 +39,27 @@ const line = (o) => console.log("RESULT " + JSON.stringify(o));
 const iso = (code) => (code.startsWith("cmn") ? "zh" : code.slice(0, 2));
 
 const model = mode === "parakeet" ? "parakeet-tdt-0.6b-v3" : "whisper-large-v3-turbo";
-const speech = new Speech(M, THREADS);
 for (const code of langs) {
+  const speech = new Speech(M, THREADS);
   const list = clips(code), lang = iso(code), refs = list.flatMap((c) => words(c.ref, code));
   const seconds = list.reduce((n, c) => n + c.samples.length / 16000, 0);
-  for (const whole of [true, false]) {
+  for (const whole of [true]) {
     const c0 = cpu(), t0 = performance.now();
-    const got = list.map((c) => say(speech.transcribe(c.samples, lang, undefined, { model, whole })));
+    const got = list.map((c) => say(speech.transcribe(c.samples, lang, undefined, { model })));
     const wrong = list.reduce((n, c, i) => n + distance(words(c.ref, code), words(got[i], code)), 0);
-    line({ mode, code, whole, error: +(100 * wrong / refs.length).toFixed(1), audio: +seconds.toFixed(0), wallPerAudio: +((performance.now() - t0) / 1000 / seconds).toFixed(3), cpuPerAudio: +((cpu() - c0) / seconds).toFixed(3), peakMB: Math.round(process.resourceUsage().maxRSS / 1024), sample: `${list[0].ref.slice(0, 80)} => ${got[0].slice(0, 80)}` });
+    line({ mode, code, whole, error: +(100 * wrong / refs.length).toFixed(1), audio: +seconds.toFixed(0), wallPerAudio: +((performance.now() - t0) / 1000 / seconds).toFixed(3), cpuPerAudio: +((cpu() - c0) / seconds).toFixed(3), peakMB: Math.round(process.resourceUsage().maxRSS / 1024), sample: list.slice(0, 3).map((c, i) => `${c.ref.slice(0, 90)} => ${got[i].slice(0, 90)}`) });
   }
   const gap = new Float32Array(16000), all = Float32Array.from(list.flatMap((c) => [...c.samples, ...gap]));
   const power = Math.sqrt(all.reduce((n, x) => n + x * x, 0) / all.length);
   const pink = pcm(["-f", "lavfi", "-i", `anoisesrc=color=pink:duration=${Math.ceil(all.length / 16000)}:seed=7:sample_rate=16000`]);
   const loud = Math.sqrt(pink.reduce((n, x) => n + x * x, 0) / pink.length), gain = power / loud / 3.16;
-  for (const [kind, samples] of [["long", all], ["long+noise", all.map((x, i) => x + (pink[i] ?? 0) * gain)]]) for (const whole of [true, false]) {
-    const t = speech.transcribe(samples, lang, undefined, { model, whole });
+  for (const [kind, samples] of [["long", all]]) for (const whole of [true]) {
+    const t = speech.transcribe(samples, lang, undefined, { model });
     line({ mode, code, kind, whole, error: +(100 * distance(refs, words(say(t), code)) / refs.length).toFixed(1) });
-    if (kind === "long" && whole === (mode === "parakeet") && /en|es|ja/.test(code)) console.log("VTT " + toWebVtt(cuesFrom(t.words)).slice(0, 700).replace(/\n/g, " | "));
+    if (kind === "long" && true && /en|es|ja/.test(code)) console.log("VTT " + toWebVtt(cuesFrom(t.words)).slice(0, 700).replace(/\n/g, " | "));
   }
 }
+const speech = new Speech(M, THREADS);
 for (const [kind, src] of [["silence", "anullsrc=r=16000:cl=mono:d=20"], ["noise", "anoisesrc=color=pink:duration=20:amplitude=0.2"], ["tones", "aevalsrc='0.2*sin(2*PI*(220+110*floor(mod(t,4)))*t)':d=20:s=16000"]]) {
   line({ mode, kind, heard: say(speech.transcribe(pcm(["-f", "lavfi", "-i", src]), "en", undefined, { model })) });
 }

@@ -2,11 +2,12 @@
  * Speech to timed words, with two open models run on the CPU by sherpa-onnx (Apache 2.0):
  *
  *  - Parakeet TDT 0.6B v3 (NVIDIA, CC BY 4.0) for the languages it reads best; it times every word itself.
- *  - Whisper large-v3-turbo (OpenAI, MIT) for every other language. It gives no times here, so a stretch of speech is
- *    shared out over its words by their length; a stretch ends at the speaker's next pause.
+ *  - Whisper large-v3-turbo (OpenAI, MIT) for every other language. It gives no times here, so its words are shared out
+ *    over the speech in each part by their length.
  *
- * Whisper makes words up on silence and music, so it gets only what a voice detector takes for speech. Parakeet doesn't,
- * and gets the whole clip: the detector misses speech under noise.
+ * Both read a clip in parts of 10 to 20 seconds, since they need what is around a word to hear it right. Whisper makes
+ * words up on silence and music, so it gets only the parts in which a voice detector finds speech. Parakeet doesn't, and
+ * gets them all: the detector misses speech under noise.
  */
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -14,10 +15,10 @@ import type { Word } from './cues.ts';
 
 const RATE = 16_000;
 const FRAME = 512;
-/** The detector notices speech late and lets go early, by up to a second when someone starts softly. */
+/** Kept around the speech in a part: the detector notices it late and lets go early, when someone starts softly. */
 const PAD_SECONDS = 1;
 const MAX_STRETCH_SECONDS = 18;
-/** Where a clip is cut without the detector: at the quietest moment between these. */
+/** A clip is cut at its quietest moment between these. */
 const CUT_FROM_SECONDS = 10;
 const CUT_BY_SECONDS = 20;
 /** Enough speech to tell its language by. */
@@ -56,18 +57,6 @@ export function knownLanguage(tag: string | null | undefined): string | null {
 
 export const modelFor = (language: string): Model => (PARAKEET_LANGUAGES.has(language) ? 'parakeet-tdt-0.6b-v3' : 'whisper-large-v3-turbo');
 
-/** Speech with a margin around it. Where two margins meet, the silence between is shared, so no word is read twice. */
-export function withMargins(speech: readonly Stretch[], seconds: number): Stretch[] {
-  return speech.map((entry, index) => {
-    const before = speech[index - 1]?.end ?? 0;
-    const after = speech[index + 1]?.start ?? seconds;
-    return {
-      start: Math.max(entry.start - PAD_SECONDS, index === 0 ? 0 : (before + entry.start) / 2),
-      end: Math.min(entry.end + PAD_SECONDS, index === speech.length - 1 ? seconds : (entry.end + after) / 2),
-    };
-  });
-}
-
 /** The whole clip in parts of 10 to 20 seconds, each cut at its quietest moment, so that no word is lost or halved. */
 export function atQuietMoments(samples: Float32Array): Stretch[] {
   const step = RATE / 20;
@@ -89,6 +78,20 @@ export function atQuietMoments(samples: Float32Array): Stretch[] {
   return [...parts, { start: from / 20, end: samples.length / RATE }];
 }
 
+/**
+ * The parts in which something is said, without the silence before and after it: Whisper makes words up for silence.
+ * Each comes with the stretches of speech in it, which the words are timed by.
+ */
+export function partsWithSpeech(parts: readonly Stretch[], speech: readonly Stretch[]): Array<Stretch & { said: Stretch[] }> {
+  return parts.flatMap((part) => {
+    const said = speech
+      .map((entry) => ({ start: Math.max(entry.start, part.start), end: Math.min(entry.end, part.end) }))
+      .filter((entry) => entry.end > entry.start);
+    if (said.length === 0) return [];
+    return [{ start: Math.max(part.start, said[0]!.start - PAD_SECONDS), end: Math.min(part.end, said[said.length - 1]!.end + PAD_SECONDS), said }];
+  });
+}
+
 /** Parakeet's word pieces, each with its time, as words. A piece that begins a word begins with a space. */
 export function wordsFromPieces(pieces: readonly string[], times: readonly number[], lengths: readonly number[], offset: number): Word[] {
   const words: Word[] = [];
@@ -108,8 +111,8 @@ export function wordsFromPieces(pieces: readonly string[], times: readonly numbe
   return words;
 }
 
-/** A text without times, shared out over the stretch it was said in. */
-export function wordsOverStretch(text: string, stretch: Stretch, language: string): Word[] {
+/** A text without times, shared out over the stretches it was said in: none of it falls in the silence between them. */
+export function wordsOverSpeech(text: string, said: readonly Stretch[], language: string): Word[] {
   const joined = UNSPACED.has(language);
   const units = joined ? [...new Intl.Segmenter(language, { granularity: 'word' }).segment(text.trim())].map((entry) => entry.segment) : text.trim().split(/\s+/);
   const kept: string[] = [];
@@ -119,11 +122,22 @@ export function wordsOverStretch(text: string, stretch: Stretch, language: strin
     else kept.push(unit);
   }
   const total = kept.reduce((sum, unit) => sum + unit.length + 1, 0);
-  let at = stretch.start;
+  const spoken = said.reduce((sum, { start, end }) => sum + end - start, 0);
+  /** When `share` of the speaking is over; at a pause, before it for a word's end and after it for a word's start. */
+  const timeAt = (share: number, starts: boolean): number => {
+    let left = share * spoken;
+    for (const [index, { start, end }] of said.entries()) {
+      const length = end - start;
+      if (index === said.length - 1 || (starts ? left < length - 1e-6 : left <= length + 1e-6)) return Math.min(start + left, end);
+      left -= length;
+    }
+    return 0;
+  };
+  let at = 0;
   return kept.map((unit) => {
-    const start = at;
-    at += ((unit.length + 1) / total) * (stretch.end - stretch.start);
-    return { text: unit, start, end: at, ...(joined ? { joined } : {}) };
+    const start = timeAt(at / total, true);
+    at += unit.length + 1;
+    return { text: unit, start, end: Math.max(start, timeAt(at / total, false)), ...(joined ? { joined } : {}) };
   });
 }
 
@@ -184,7 +198,7 @@ export class Speech {
     }
     detector.flush();
     take();
-    return withMargins(found, samples.length / RATE);
+    return found;
   }
 
   tellLanguage(samples: Float32Array, speech: readonly Stretch[]): string | null {
@@ -228,14 +242,16 @@ export class Speech {
     return this.whisper!.recognizer;
   }
 
-  transcribe(samples: Float32Array, given: string | null, progress: (share: number) => void = () => {}, wanted: { model?: Model; whole?: boolean } = {}): Transcript {
+  transcribe(samples: Float32Array, given: string | null, progress: (share: number) => void = () => {}, wanted: { model?: Model } = {}): Transcript {
     const speech = this.findSpeech(samples);
     if (speech.length === 0) return { language: given, model: null, words: [] };
     const language = given ?? this.tellLanguage(samples, speech) ?? 'en';
     const model = wanted.model ?? modelFor(language);
     const recognizer = this.recognizer(model, language);
     const words: Word[] = [];
-    const parts = (wanted.whole ?? model === 'parakeet-tdt-0.6b-v3') ? atQuietMoments(samples) : speech;
+    const all = atQuietMoments(samples);
+    // Parakeet writes nothing for silence, and hears quiet words that the detector doesn't.
+    const parts = model === 'parakeet-tdt-0.6b-v3' ? all.map((part) => ({ ...part, said: [part] })) : partsWithSpeech(all, speech);
     for (const [index, stretch] of parts.entries()) {
       const stream = recognizer.createStream();
       stream.acceptWaveform({ sampleRate: RATE, samples: cut(samples, stretch) });
@@ -243,7 +259,7 @@ export class Speech {
       const { text, tokens = [], timestamps = [], durations = [] } = recognizer.getResult(stream);
       words.push(...(model === 'parakeet-tdt-0.6b-v3' && timestamps.length === tokens.length && tokens.length > 0
         ? wordsFromPieces(tokens, timestamps, durations, stretch.start)
-        : wordsOverStretch(text, stretch, language)));
+        : wordsOverSpeech(text, stretch.said, language)));
       progress((index + 1) / parts.length);
     }
     return { language, model, words };

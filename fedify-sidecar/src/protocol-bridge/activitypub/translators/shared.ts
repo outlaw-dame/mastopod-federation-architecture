@@ -1135,7 +1135,7 @@ function captionsOf(mediaType: string, value: unknown): Pick<CanonicalAttachment
     const file = links.find((link) => link.mediaType === "text/vtt");
     const url = sanitizeAttachmentUrl(file?.href ?? null);
     if (!language || !url || url.startsWith("ipfs:") || captions.some((known) => known.language === language)) continue;
-    captions.push({ language, url, ...(automaticallyGenerated === true ? { automatic: true } : {}) });
+    captions.push({ language, url, ...(String(automaticallyGenerated) === "true" ? { automatic: true } : {}) });
   }
   return captions.length > 0 ? { captions } : {};
 }

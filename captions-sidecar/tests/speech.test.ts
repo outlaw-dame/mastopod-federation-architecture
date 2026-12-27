@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { atQuietMoments, knownLanguage, modelFor, withMargins, wordsFromPieces, wordsOverStretch } from '../src/speech.ts';
+import { atQuietMoments, knownLanguage, modelFor, partsWithSpeech, wordsFromPieces, wordsOverSpeech } from '../src/speech.ts';
 
 test('names a language the way the models do, and picks the model for it', () => {
   assert.equal(knownLanguage('pt-BR'), 'pt');
@@ -11,9 +11,12 @@ test('names a language the way the models do, and picks the model for it', () =>
   assert.equal(modelFor('ja'), 'whisper-large-v3-turbo');
 });
 
-test('adds a margin around speech without reading any of it twice', () => {
-  const near = withMargins([{ start: 0.6, end: 2 }, { start: 2.4, end: 4 }, { start: 8, end: 9.9 }], 10);
-  assert.deepEqual(near.map(({ start, end }) => [start, end].map((value) => +value.toFixed(2))), [[0, 2.2], [2.2, 5], [7, 10]]);
+test('reads only the parts with speech, and without the silence around it', () => {
+  const parts = partsWithSpeech([{ start: 0, end: 15 }, { start: 15, end: 30 }, { start: 30, end: 40 }], [{ start: 4, end: 6 }, { start: 8, end: 9 }, { start: 39, end: 41 }]);
+  assert.deepEqual(parts, [
+    { start: 3, end: 10, said: [{ start: 4, end: 6 }, { start: 8, end: 9 }] },
+    { start: 38, end: 40, said: [{ start: 39, end: 40 }] },
+  ]);
 });
 
 test('cuts a long clip at quiet moments and leaves nothing out', () => {
@@ -37,11 +40,16 @@ test('joins word pieces, and keeps a late full stop from holding a word on scree
 });
 
 test('shares a text out over the time it was said in', () => {
-  const words = wordsOverStretch('one three', { start: 2, end: 4 }, 'tr');
+  const words = wordsOverSpeech('one three', [{ start: 2, end: 4 }], 'tr');
   assert.deepEqual(words.map((word) => word.text), ['one', 'three']);
   assert.equal(words[0]!.start, 2);
   assert.equal(words[1]!.end, 4);
-  const japanese = wordsOverStretch('今日は良い天気です。', { start: 0, end: 3 }, 'ja');
+  const japanese = wordsOverSpeech('今日は良い天気です。', [{ start: 0, end: 3 }], 'ja');
   assert.equal(japanese.map((word) => word.text).join(''), '今日は良い天気です。');
   assert.ok(japanese.every((word) => word.joined) && japanese.at(-1)!.text.endsWith('。') && japanese.at(-1)!.text.length > 1);
+});
+
+test('leaves the pause between two sentences free of words', () => {
+  const words = wordsOverSpeech('aaa bbb ccc ddd', [{ start: 1, end: 3 }, { start: 6, end: 8 }], 'tr');
+  assert.deepEqual(words.map((word) => [word.start, word.end].map((value) => +value.toFixed(3))), [[1, 2], [2, 3], [6, 7], [7, 8]]);
 });

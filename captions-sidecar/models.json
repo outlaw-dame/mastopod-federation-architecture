@@ -1,0 +1,12 @@
+[
+  { "path": "parakeet/encoder.int8.onnx", "repo": "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", "file": "encoder.int8.onnx", "revision": "main", "sha256": "" },
+  { "path": "parakeet/decoder.int8.onnx", "repo": "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", "file": "decoder.int8.onnx", "revision": "main", "sha256": "" },
+  { "path": "parakeet/joiner.int8.onnx", "repo": "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", "file": "joiner.int8.onnx", "revision": "main", "sha256": "" },
+  { "path": "parakeet/tokens.txt", "repo": "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", "file": "tokens.txt", "revision": "main", "sha256": "" },
+  { "path": "whisper/encoder.int8.onnx", "repo": "csukuangfj/sherpa-onnx-whisper-turbo", "file": "turbo-encoder.int8.onnx", "revision": "main", "sha256": "" },
+  { "path": "whisper/decoder.int8.onnx", "repo": "csukuangfj/sherpa-onnx-whisper-turbo", "file": "turbo-decoder.int8.onnx", "revision": "main", "sha256": "" },
+  { "path": "whisper/tokens.txt", "repo": "csukuangfj/sherpa-onnx-whisper-turbo", "file": "turbo-tokens.txt", "revision": "main", "sha256": "" },
+  { "path": "language/encoder.int8.onnx", "repo": "csukuangfj/sherpa-onnx-whisper-base", "file": "base-encoder.int8.onnx", "revision": "main", "sha256": "" },
+  { "path": "language/decoder.int8.onnx", "repo": "csukuangfj/sherpa-onnx-whisper-base", "file": "base-decoder.int8.onnx", "revision": "main", "sha256": "" },
+  { "path": "silero_vad.onnx", "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx", "sha256": "" }
+]

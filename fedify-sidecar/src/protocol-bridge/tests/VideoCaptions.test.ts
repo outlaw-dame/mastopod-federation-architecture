@@ -23,7 +23,7 @@ describe("captions from the fediverse", () => {
     const [attachment] = buildAttachments([video([
       { identifier: "en", name: "English", automaticallyGenerated: true, url: [{ type: "Link", mediaType: "application/x-mpegURL", href: "https://pod.example/en.m3u8" }, link("https://pod.example/en.vtt")] },
       { identifier: "en", url: link("https://pod.example/second.vtt") },
-      { identifier: "pt_br", url: "https://pod.example/pt.vtt" },
+      { identifier: "pt_br", url: "https://pod.example/pt.vtt", automaticallyGenerated: "false" },
       { identifier: "not a language", url: link("https://pod.example/x.vtt") },
       { identifier: "de", url: link("javascript:alert(1)") },
       { identifier: "fr", url: link("https://user:pass@pod.example/fr.vtt") },
