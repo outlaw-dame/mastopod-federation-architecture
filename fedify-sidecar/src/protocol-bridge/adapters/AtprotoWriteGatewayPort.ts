@@ -327,7 +327,7 @@ export class AtprotoWriteGatewayPort implements AtprotoWritePort {
     const keptEmbed = keepStoredEmbed(toPlainObject(stored["embed"]), next, command.attachmentMediaHints ?? []);
     if (keptEmbed.kind === "kept") {
       if (keptEmbed.embed) {
-        patched["embed"] = keptEmbed.embed;
+        patched["embed"] = await this.withEditedCaptions(keptEmbed.embed, command);
       } else {
         delete patched["embed"];
       }
@@ -431,6 +431,25 @@ export class AtprotoWriteGatewayPort implements AtprotoWritePort {
     if (mediaEmbed) {
       record["embed"] = mergeEmbedWithResolvedMedia(existingEmbed, mediaEmbed);
     }
+  }
+
+  /**
+   * A kept embed with its video's captions as the edit has them. Where a captions file can't be used, the
+   * stored one of that language stays.
+   */
+  private async withEditedCaptions(embed: Record<string, unknown>, command: AtProjectionCommand): Promise<Record<string, unknown>> {
+    if (embed["$type"] === "app.bsky.embed.recordWithMedia") {
+      const media = toPlainObject(embed["media"]);
+      return media ? { ...embed, media: await this.withEditedCaptions(media, command) } : embed;
+    }
+    const attachment = (command.attachmentMediaHints ?? []).find((hint) => hint.mediaType.toLowerCase().startsWith("video/"));
+    if (embed["$type"] !== "app.bsky.embed.video" || !attachment) return embed;
+    const { captions: stored, ...video } = embed;
+    const before = (Array.isArray(stored) ? stored : []).map(toPlainObject);
+    const resolved = await this.resolveCaptions(command, attachment);
+    const captions = (attachment.captions ?? []).slice(0, AT_CAPTIONS_MAX).flatMap(({ language }) =>
+      resolved.find((entry) => entry["lang"] === language) ?? before.find((entry) => entry?.["lang"] === language) ?? []);
+    return captions.length > 0 ? { ...video, captions } : video;
   }
 
   /** The video's captions as blobs. One that can't be used is left out: the video goes out without it. */

@@ -82,6 +82,45 @@ describe("captions on Bluesky", () => {
     expect(embed).not.toHaveProperty("captions");
   });
 
+  describe("after an edit", () => {
+    const old = { lang: "en", file: blob("bafkreioldoldoldoldoldoldoldoldoldoldoldoldoldoldoldoldoldo", "text/vtt") };
+    const gone = { ...old, lang: "de" };
+    const edit = async (media: Record<string, unknown>[], resolveCaptionsBlob: (did: string, url: string) => Promise<unknown>, quote = false) => {
+      const stored = { $type: "app.bsky.embed.video", video: blob(CID, "video/mp4"), captions: [old, gone] };
+      const record = { $type: "app.bsky.embed.record", record: { uri: "at://did:plc:bob/app.bsky.feed.post/3lbq5zxk2c22b", cid: CID } };
+      const putRecord = vi.fn(async (_request: { record: Record<string, unknown> }) => ({ uri: "at://did:plc:alice/app.bsky.feed.post/3lbq5zxk2c22a", cid: CID }));
+      const resolveAttachmentBlob = vi.fn();
+      const port = new AtprotoWriteGatewayPort(
+        { putRecord } as never,
+        { resolveByIdentifier: vi.fn(async () => ({ canonicalAccountId: "acct:alice", did: "did:plc:alice", handle: "alice.example.com", atprotoSource: "local", atprotoManaged: true })) } as never,
+        {
+          attachmentMediaResolver: { resolveAttachmentBlob, resolveCaptionsBlob },
+          recordReader: { getRecord: async () => ({ cid: CID, value: { ...command.record, embed: quote ? { $type: "app.bsky.embed.recordWithMedia", media: stored, record } : stored } }) } as never,
+        },
+      );
+      await port.apply([{
+        ...command, kind: "updateRecord", record: { ...command.record, text: "Edited", ...(quote ? { embed: record } : {}) },
+        attachmentMediaHints: toAttachmentMediaHints(buildAttachments([video(media)], "https://pod.example/notes/1")),
+      } as AtProjectionCommand]);
+      // The video itself is not uploaded again.
+      expect(resolveAttachmentBlob).not.toHaveBeenCalled();
+      const embed = putRecord.mock.calls[0]![0].record["embed"] as Record<string, unknown>;
+      return (quote ? embed["media"] : embed) as Record<string, unknown>;
+    };
+    const [en, fr] = ["en", "fr"].map((identifier) => ({ identifier, url: link(`https://pod.example/${identifier}.vtt`) }));
+
+    it("has the captions as they are now, and not the ones taken away", async () => {
+      const now = [{ lang: "en", file: blob(VTT_CID, "text/vtt") }, { lang: "fr", file: blob(VTT_CID, "text/vtt") }];
+      expect((await edit([en!, fr!], async () => blob(VTT_CID, "text/vtt")))["captions"]).toEqual(now);
+      expect((await edit([en!, fr!], async () => blob(VTT_CID, "text/vtt"), true))["captions"]).toEqual(now);
+      expect(await edit([], async () => blob(VTT_CID, "text/vtt"))).not.toHaveProperty("captions");
+    });
+
+    it("keeps the earlier file where the new one can't be used", async () => {
+      expect((await edit([en!, fr!], async () => null))["captions"]).toEqual([old]);
+    });
+  });
+
   it("tries again later when the Pod can't answer now", async () => {
     await expect(send(async () => { throw new ProtocolBridgeAdapterError("AP_BRIDGE_MEDIA_TRANSIENT", "busy", 503, true); })).rejects.toThrow("busy");
   });
