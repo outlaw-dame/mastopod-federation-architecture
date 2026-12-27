@@ -133,7 +133,7 @@ jobs:
     env:
       FEDERATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       # activity-pods #807 (quotes both ways, Mastodon's deletes, quote approvals) on master of 2026-12-27; repin to master once it merges.
-      ACTIVITYPODS_SHA: 'e298c2e7450b91b92ae1cd31388dabed22275e2d'
+      ACTIVITYPODS_SHA: '01301148be18f2357d2a8873c3c6d1e0e22cf1f4'
       PIXELFED_SHA: 'e33026a9e5334d2c124a7321f8b15d4329b8961f'
       PIXELFED_IMAGE: ap-pixelfed:e33026a9e5334d2c124a7321f8b15d4329b8961f
       COMPOSE_FILE: fedify-sidecar/interop/ap/docker-compose.ap-interop.yml
