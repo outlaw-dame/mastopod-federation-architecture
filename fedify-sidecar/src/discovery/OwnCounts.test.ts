@@ -156,7 +156,9 @@ describe.skipIf(!url)("links shared here, with Valkey", () => {
     // Someone else's post.
     await share("ed", 6, { id: "https://pod.example/bo/data/7" });
     expect(await links.top(10)).toEqual([{ page: PAGE, people: 2 }]);
-    expect((await links.posts(PAGE, 10)).map(({ uri }) => uri).sort()).toEqual(["https://pod.example/ana/data/1", "https://pod.example/ana/data/2", "https://pod.example/bo/data/3"].sort());
+    expect((await links.posts(PAGE, 10)).map(({ uri }) => uri).sort()).toEqual(["https://pod.example/ana/data/2", "https://pod.example/bo/data/3"]);
+    for (let i = 0; i < 40; i += 1) await share("ana", 100 + i);
+    expect((await links.posts(PAGE, 10)).map(({ uri }) => uri).sort()).toEqual(["https://pod.example/ana/data/139", "https://pod.example/bo/data/3"]);
     now += 30 * 3_600_000;
     expect(await links.top(10)).toEqual([]);
   });
@@ -168,16 +170,16 @@ describe.skipIf(!url)("links shared here, with Valkey", () => {
       type, object: { id: `${ana}/data/${n}`, type: "Note", to: [PUBLIC], content: pages.map((page) => `<a href="${page}">x</a>`).join(), ...more },
     }, ana);
     const listed = async (page: string) => (await links.posts(page, 10)).map(({ uri }) => Number(uri.split("/").at(-1))).sort();
-    await say("Create", 1, [PAGE]);
-    await say("Create", 2, [PAGE]);
-    await say("Create", 3, [PAGE]);
+    await say("Create", 1, [PAGE, other]);
     await say("Update", 1, [other]);
-    expect([await listed(PAGE), await listed(other)]).toEqual([[2, 3], [1]]);
-    // No longer public; deleted, by someone else and by its author.
-    await say("Update", 2, [PAGE], { to: [`${ana}/followers`] });
-    await links.observe({ type: "Delete", object: `${ana}/data/3` }, "https://pod.example/bo");
-    expect(await listed(PAGE)).toEqual([3]);
-    await links.observe({ type: "Delete", object: `${ana}/data/3` }, ana);
+    expect([await listed(PAGE), await listed(other)]).toEqual([[], [1]]);
+    // No longer public; then deleted, by someone else and by its author.
+    await say("Update", 1, [PAGE], { to: [`${ana}/followers`] });
+    expect([await listed(PAGE), await listed(other)]).toEqual([[], []]);
+    await say("Update", 1, [PAGE]);
+    await links.observe({ type: "Delete", object: `${ana}/data/1` }, "https://pod.example/bo");
+    expect(await listed(PAGE)).toEqual([1]);
+    await links.observe({ type: "Delete", object: `${ana}/data/1` }, ana);
     expect(await listed(PAGE)).toEqual([]);
   });
 });

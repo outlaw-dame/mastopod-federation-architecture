@@ -51,6 +51,8 @@ export function pagesInHtml(html: string): string[] {
   return [...found];
 }
 
+const entryOf = (uri: string, author: string): string => JSON.stringify([uri, author]);
+
 /** The pages a post counts for. An unlisted post, or one behind a warning, is not for lists. */
 function pagesOf(post: Record<string, unknown>): string[] {
   if (!asArray(post["to"]).some((to) => PUBLIC.has(String(to))) || post["sensitive"] === true || post["summary"]) return [];
@@ -76,7 +78,7 @@ export class OwnLinks {
       if (!uri?.startsWith(`${author}/`) || (type !== "Delete" && !post)) return;
       const now = type === "Delete" ? [] : pagesOf(post!);
       const before = type === "Create" ? [] : JSON.parse((await this.redis.get(this.pagesOfPostKey(uri))) ?? "[]") as string[];
-      const entry = JSON.stringify([uri, author]);
+      const entry = entryOf(uri, author);
       await Promise.all(before.filter((page) => !now.includes(page)).map((page) => this.redis.zrem(this.postsKey(page), entry)));
       if (now.length) await this.redis.set(this.pagesOfPostKey(uri), JSON.stringify(now), "EX", POSTS_SECONDS);
       else if (before.length) await this.redis.del(this.pagesOfPostKey(uri));
@@ -91,6 +93,9 @@ export class OwnLinks {
     const [people, pages, posts] = [this.peopleKey(this.window(), page), this.pagesKey(this.window()), this.postsKey(page)];
     await this.redis.pfadd(people, author);
     await this.redis.zadd(pages, await this.redis.pfcount(people), page);
+    // One post an author: someone who shares a page over and over takes nobody else's place.
+    const earlier = (await this.posts(page, POSTS_PER_PAGE)).filter((post) => post.author === author);
+    await Promise.all(earlier.map((post) => this.redis.zrem(posts, entryOf(post.uri, author))));
     await this.redis.zadd(posts, this.now(), entry);
     await Promise.all([
       this.redis.expire(people, TTL_SECONDS),
@@ -112,7 +117,7 @@ export class OwnLinks {
     return counted.sort((a, b) => b.people - a.people).slice(0, limit);
   }
 
-  /** The newest posts here that link to a page. */
+  /** The newest posts here that link to a page, one an author. */
   async posts(page: string, limit: number): Promise<OwnLinkPost[]> {
     const flat = await this.redis.zrevrange(this.postsKey(page), 0, limit - 1, "WITHSCORES");
     return flat.filter((_, index) => index % 2 === 0).map((entry) => {
