@@ -522,7 +522,13 @@ jobs:
             # first follow from a throwaway Pod introduces the Pod's server; the proof uses the second.
             AP_FEDERATION_RUN_ID="${GITHUB_RUN_ID}-${TARGET}-native-introduce" \
               node scripts/activitypub-federation-follow-proof.js native "${TARGET_ACTOR_URI}" > /dev/null || true
-            sleep 5
+            # Wait until Lemmy has a sender for the Pod's server (it looks for new servers once a minute).
+            for attempt in $(seq 1 45); do
+              senders="$(docker compose -f "${GITHUB_WORKSPACE}/${COMPOSE_FILE}" -f "${GITHUB_WORKSPACE}/${TARGET_COMPOSE_OVERLAY}" exec -T lemmy-db \
+                psql -U lemmy -d lemmy -tAc "select count(*) from federation_queue_state q join instance i on i.id = q.instance_id where i.domain = '${ACTIVITYPODS_HOST}'" 2>/dev/null | tr -d '[:space:]' || true)"
+              if [ "${senders:-0}" != "0" ]; then echo "Lemmy sends to ${ACTIVITYPODS_HOST} after ${attempt} checks"; break; fi
+              sleep 4
+            done
           fi
           AP_FEDERATION_RUN_ID="${GITHUB_RUN_ID}-${TARGET}-native" \
             node scripts/activitypub-federation-follow-proof.js native "${TARGET_ACTOR_URI}" \
