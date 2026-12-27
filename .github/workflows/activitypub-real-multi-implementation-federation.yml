@@ -106,8 +106,8 @@ jobs:
             remote_version: WAFRN main of 2026-12-26 (codeberg.org/wafrn/wafrn-backend sha256:8223bc91c926d2d8508fc0fec13ca47858e22fed28a00758bff8270ed0f94958)
     env:
       FEDERATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      # activity-pods #600 (shared inbox); repin to master once it merges.
-      ACTIVITYPODS_SHA: '957576d8713bb37f6f8b1b26ad3c485eb9d91447'
+      # ActivityPods master of 2026-12-27; repin to newer master as it moves.
+      ACTIVITYPODS_SHA: 'b9fe47bc0b18728d3270d11d71babd5b1ba31992'
       PIXELFED_SHA: 'e33026a9e5334d2c124a7321f8b15d4329b8961f'
       PIXELFED_IMAGE: ap-pixelfed:e33026a9e5334d2c124a7321f8b15d4329b8961f
       COMPOSE_FILE: fedify-sidecar/interop/ap/docker-compose.ap-interop.yml
@@ -123,6 +123,8 @@ jobs:
       WRITEFREELY_ROUTER_OVERLAY: fedify-sidecar/interop/ap/docker-compose.writefreely-router.yml
       WAFRN_ROUTER_OVERLAY: fedify-sidecar/interop/ap/docker-compose.wafrn-router.yml
       WAFRN_OVERLAY: fedify-sidecar/interop/ap/docker-compose.wafrn.yml
+      # Targets whose lane also proves posts, edits, deletes, likes, reposts and quotes both ways.
+      INTERACTION_TARGETS: '["mastodon"]'
       TARGET: ${{ matrix.target }}
       TARGET_HOST: ${{ matrix.target_host }}
       ACTIVITYPODS_HOST: ${{ matrix.activitypods_host }}
@@ -478,6 +480,23 @@ jobs:
               ;;
           esac
 
+      - name: Prove posts, edits, deletes, likes, reposts and quotes (native)
+        id: native-interactions
+        if: steps.native-proof.outcome == 'success' && contains(fromJSON(env.INTERACTION_TARGETS), matrix.target)
+        continue-on-error: true
+        working-directory: activitypods/pod-provider/backend
+        shell: bash
+        env:
+          SEMAPPS_REDIS_TRANSPORTER_URL: redis://127.0.0.1:6379/12
+        run: |
+          set -euo pipefail
+          origin="${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-origin.json"
+          actor_uri="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).actorUri")"
+          sender="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).senderUsername")"
+          sh "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/scripts/prove-interactions.sh" "${TARGET}" native "${actor_uri}" "${sender}" "${TARGET_USERNAME}" \
+            | tee "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-interactions.log"
+          tail -n 1 "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-interactions.log" > "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-interactions.json"
+
       - name: Stop native ActivityPods
         shell: bash
         run: |
@@ -604,6 +623,23 @@ jobs:
               ;;
           esac
 
+      - name: Prove posts, edits, deletes, likes, reposts and quotes (external)
+        id: external-interactions
+        if: steps.external-proof.outcome == 'success' && contains(fromJSON(env.INTERACTION_TARGETS), matrix.target)
+        continue-on-error: true
+        working-directory: activitypods/pod-provider/backend
+        shell: bash
+        env:
+          SEMAPPS_REDIS_TRANSPORTER_URL: redis://127.0.0.1:6379/12
+        run: |
+          set -euo pipefail
+          origin="${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-origin.json"
+          actor_uri="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).actorUri")"
+          sender="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).senderUsername")"
+          sh "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/scripts/prove-interactions.sh" "${TARGET}" external "${actor_uri}" "${sender}" "${TARGET_USERNAME}" \
+            | tee "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-interactions.log"
+          tail -n 1 "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-interactions.log" > "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-interactions.json"
+
       - name: Show how the sidecar proof's sender key is linked
         if: steps.external-proof.outcome == 'failure'
         continue-on-error: true
@@ -654,7 +690,14 @@ jobs:
           const exchangeComplete = !exchangeRequired ||
             (nativeExchange?.ok === true && nativeExchange?.mode === 'native' &&
              externalExchange?.ok === true && externalExchange?.mode === 'external');
-          const complete = nativeComplete && externalComplete && exchangeComplete;
+          // Posts, edits, deletes, likes, reposts and quotes both ways, where the lane runs them.
+          const interactionsRequired = JSON.parse(process.env.INTERACTION_TARGETS).includes(process.env.TARGET);
+          const nativeInteractions = readJson('native-interactions.json');
+          const externalInteractions = readJson('external-interactions.json');
+          const interactionsComplete = !interactionsRequired ||
+            (nativeInteractions?.schema === 'ap.interop.interactions.v1' && nativeInteractions?.ok === true &&
+             externalInteractions?.schema === 'ap.interop.interactions.v1' && externalInteractions?.ok === true);
+          const complete = nativeComplete && externalComplete && exchangeComplete && interactionsComplete;
           const summary = {
             schema: 'activitypods.activitypub.real-multi-implementation.v1',
             complete,
@@ -668,7 +711,8 @@ jobs:
             external: externalComplete
               ? { complete: true, actorUri: externalOrigin.actorUri, activityId: externalOrigin.activityId, persistedFollowCount: externalAcceptance.persistedFollowCount, durableHandoffQueued: externalOrigin.durableHandoffQueued, nativeRemotePostSuppressed: externalOrigin.nativeRemotePostSuppressed, successfulActivityPodsSigningCalls: signing.successfulSigningCalls, signerKeyIds: signing.signerKeyIds, deliveredInboxPaths: signing.deliveredInboxPaths, bodySha256Base64: signing.bodySha256Base64 }
               : { complete: false, stepOutcome: process.env.EXTERNAL_PROOF_OUTCOME },
-            ...(exchangeRequired ? { otherDirection: { complete: exchangeComplete, native: nativeExchange, external: externalExchange } } : {})
+            ...(exchangeRequired ? { otherDirection: { complete: exchangeComplete, native: nativeExchange, external: externalExchange } } : {}),
+            ...(interactionsRequired ? { interactions: { complete: interactionsComplete, native: nativeInteractions, external: externalInteractions } } : {})
           };
           fs.writeFileSync(`${root}/summary.json`, JSON.stringify(summary, null, 2) + '\n');
           console.log(JSON.stringify(summary, null, 2));

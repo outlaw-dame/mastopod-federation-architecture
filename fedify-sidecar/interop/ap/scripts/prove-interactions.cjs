@@ -1,0 +1,461 @@
+'use strict';
+
+// Posts and interactions between a Pod and a real server, in both directions, after the Pod
+// follows the server's interop account (assert-real-follow-accepted.sh). Run from
+// activitypods/pod-provider/backend so moleculer resolves from its node_modules:
+//
+//   node prove-interactions.cjs <family> <remote-base-url> <remote-actor-uri> <pod-webId> <pod-dataset>
+//
+//   family      mastodon-api (Mastodon, GoToSocial, Akkoma, Pleroma, Pixelfed, Friendica, Iceshrimp.NET)
+//               or misskey-api (Misskey, Sharkey, Catodon)
+//   env         AP_INTEROP_REMOTE_TOKEN   the server's API token for its interop account
+//               AP_INTEROP_CA             the fixture's root CA (runtime/certs/rootCA.crt)
+//               AP_INTEROP_ROUTER_HOST    where the proof router listens (default 127.0.0.1:443)
+//               AP_INTEROP_SKIP           comma-separated steps the server can't do (each is reported as unsupported)
+//               AP_INTEROP_STEP_SECONDS   how long one step may wait (default 90)
+//
+// Each step prints one JSON line ({step, ok, ms, ...}); the last line is the summary. A step the
+// server has no way to do is reported with ok:null and why, never as a pass. Exits 1 if any
+// step that ran failed.
+
+const crypto = require('crypto');
+const fs = require('fs');
+const https = require('https');
+const { AS_PUBLIC, idOf, asArray, httpsUrl, fetchActor, TRANSPORTER_URL, TIMEOUT_MS, localRequire } = require('./pod-exchange.cjs');
+
+const { ServiceBroker } = localRequire('moleculer');
+
+const STEP_MS = Math.min(Number(process.env.AP_INTEROP_STEP_SECONDS || 90), 600) * 1000;
+const SKIP = new Set((process.env.AP_INTEROP_SKIP || '').split(',').map(s => s.trim()).filter(Boolean));
+const FEP044F = 'https://w3id.org/fep/044f#';
+
+const marker = label => `apinterop${label}${crypto.randomBytes(6).toString('hex')}`;
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function until(label, fn) {
+  const deadline = Date.now() + STEP_MS;
+  let last;
+  while (Date.now() < deadline) {
+    try {
+      last = await fn();
+      if (last) return last;
+    } catch (error) {
+      last = { error: error.message };
+    }
+    await sleep(1000);
+  }
+  throw Object.assign(new Error(`${label}: not seen within ${STEP_MS / 1000}s`), { last });
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTTPS to the server through the proof router, verified against the fixture's own CA.
+
+function remoteHttp(baseUrl) {
+  const base = new URL(baseUrl);
+  const [routerHost, routerPort] = (process.env.AP_INTEROP_ROUTER_HOST || '127.0.0.1:443').split(':');
+  const ca = process.env.AP_INTEROP_CA ? fs.readFileSync(process.env.AP_INTEROP_CA) : undefined;
+  const token = process.env.AP_INTEROP_REMOTE_TOKEN || '';
+  return function call(method, path, body, { form = false, authInBody = false } = {}) {
+    return new Promise((resolve, reject) => {
+      let payload;
+      const headers = { host: base.host, accept: 'application/json' };
+      if (body !== undefined) {
+        const value = authInBody ? { i: token, ...body } : body;
+        payload = Buffer.from(form ? new URLSearchParams(value).toString() : JSON.stringify(value));
+        headers['content-type'] = form ? 'application/x-www-form-urlencoded' : 'application/json';
+        headers['content-length'] = payload.length;
+      }
+      if (token && !authInBody) headers.authorization = `Bearer ${token}`;
+      const req = https.request(
+        { host: routerHost, port: Number(routerPort || 443), servername: base.hostname, ca, method, path, headers, timeout: 30_000 },
+        res => {
+          let text = '';
+          res.setEncoding('utf8');
+          res.on('data', chunk => { text += chunk; });
+          res.on('end', () => {
+            let json = null;
+            try { json = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
+            resolve({ status: res.statusCode, json, text: text.slice(0, 600) });
+          });
+        }
+      );
+      req.on('timeout', () => req.destroy(new Error(`${method} ${path} timed out`)));
+      req.on('error', reject);
+      if (payload) req.write(payload);
+      req.end();
+    });
+  };
+}
+
+function ok2xx(res, what) {
+  if (res.status < 200 || res.status >= 300) throw new Error(`${what}: HTTP ${res.status} ${res.text}`);
+  return res.json;
+}
+
+const textOf = html => String(html || '').replace(/<[^>]*>/g, ' ');
+
+// ---------------------------------------------------------------------------------------------
+// Server families. Each speaks for the server's interop account through its own client API.
+
+function mastodonApi(call) {
+  const quoteOf = status => {
+    const q = status?.quote;
+    return idOf(q?.quoted_status) || q?.quoted_status_id || status?.pleroma?.quote_id || status?.quote_id || null;
+  };
+  return {
+    async resolveAccount(uri) {
+      const res = ok2xx(await call('GET', `/api/v2/search?type=accounts&resolve=true&limit=5&q=${encodeURIComponent(uri)}`), 'account search');
+      const account = asArray(res?.accounts).find(a => a.uri === uri || a.url === uri) || asArray(res?.accounts)[0];
+      if (!account) throw new Error(`the server could not find ${uri}`);
+      return account.id;
+    },
+    async follow(accountId) {
+      ok2xx(await call('POST', `/api/v1/accounts/${accountId}/follow`, {}), 'follow');
+    },
+    async following(accountId) {
+      const rel = ok2xx(await call('GET', `/api/v1/accounts/relationships?id[]=${accountId}`), 'relationships');
+      return asArray(rel)[0]?.following === true;
+    },
+    async findPost(accountId, text) {
+      const list = ok2xx(await call('GET', `/api/v1/accounts/${accountId}/statuses?limit=40`), 'account statuses');
+      const status = asArray(list).find(s => textOf(s.content).includes(text));
+      return status ? { id: status.id, uri: status.uri, quote: quoteOf(status) } : null;
+    },
+    async getPost(id) {
+      const res = await call('GET', `/api/v1/statuses/${id}`);
+      if (res.status === 404) return { gone: true };
+      const status = ok2xx(res, 'status');
+      return { id: status.id, uri: status.uri, text: textOf(status.content), quote: quoteOf(status), quoteState: status.quote?.state };
+    },
+    async post(text, { quoteId } = {}) {
+      const body = { status: text, visibility: 'public', ...(quoteId ? { quoted_status_id: quoteId, quote_id: quoteId } : {}) };
+      const status = ok2xx(await call('POST', '/api/v1/statuses', body), 'post');
+      return { id: status.id, uri: status.uri, quote: quoteOf(status), quoteState: status.quote?.state };
+    },
+    async edit(id, text) {
+      ok2xx(await call('PUT', `/api/v1/statuses/${id}`, { status: text }), 'edit');
+    },
+    async like(id) { ok2xx(await call('POST', `/api/v1/statuses/${id}/favourite`, {}), 'like'); },
+    async repost(id) { ok2xx(await call('POST', `/api/v1/statuses/${id}/reblog`, {}), 'repost'); },
+    async remove(id) { ok2xx(await call('DELETE', `/api/v1/statuses/${id}`), 'delete'); },
+    async likedBy(id, accountId) {
+      return asArray(ok2xx(await call('GET', `/api/v1/statuses/${id}/favourited_by`), 'liked by')).some(a => a.id === accountId);
+    },
+    async repostedBy(id, accountId) {
+      return asArray(ok2xx(await call('GET', `/api/v1/statuses/${id}/reblogged_by`), 'reposted by')).some(a => a.id === accountId);
+    }
+  };
+}
+
+function misskeyApi(call) {
+  const api = async (endpoint, body = {}) => ok2xx(await call('POST', `/api/${endpoint}`, body, { authInBody: true }), endpoint);
+  const quoteOf = note => (note?.renoteId && note?.text ? note.renoteId : null);
+  const uriOf = note => note.uri || null;
+  return {
+    async resolveAccount(uri) {
+      const res = await api('ap/show', { uri });
+      if (res?.type !== 'User') throw new Error(`the server could not find ${uri}`);
+      return res.object.id;
+    },
+    async follow(userId) { await api('following/create', { userId }); },
+    async following(userId) {
+      const users = await api('users/relation', { userId });
+      return asArray(users)[0]?.isFollowing === true || users?.isFollowing === true;
+    },
+    async findPost(userId, text) {
+      const notes = await api('users/notes', { userId, limit: 40 });
+      const note = asArray(notes).find(n => String(n.text || n.cw || '').includes(text) || textOf(n.text).includes(text));
+      return note ? { id: note.id, uri: uriOf(note), quote: quoteOf(note) } : null;
+    },
+    async getPost(noteId) {
+      const res = await call('POST', '/api/notes/show', { noteId }, { authInBody: true });
+      if (res.status === 400 || res.status === 404) return { gone: true };
+      const note = ok2xx(res, 'notes/show');
+      return { id: note.id, uri: uriOf(note), text: String(note.text || ''), quote: quoteOf(note) };
+    },
+    async post(text, { quoteId } = {}) {
+      const res = await api('notes/create', { text, visibility: 'public', ...(quoteId ? { renoteId: quoteId } : {}) });
+      return { id: res.createdNote.id, uri: null, quote: quoteOf(res.createdNote) };
+    },
+    async edit(noteId, text) { await api('notes/update', { noteId, text }); },
+    async like(noteId) { await api('notes/reactions/create', { noteId, reaction: '👍' }); },
+    async repost(noteId) { await api('notes/create', { renoteId: noteId, visibility: 'public' }); },
+    async remove(noteId) { await api('notes/delete', { noteId }); },
+    async likedBy(noteId, userId) {
+      return asArray(await api('notes/reactions', { noteId, limit: 100 })).some(r => r.user?.id === userId);
+    },
+    async repostedBy(noteId, userId) {
+      return asArray(await api('notes/renotes', { noteId, limit: 100 })).some(n => n.userId === userId || n.user?.id === userId);
+    }
+  };
+}
+
+// Misskey-family servers name local notes by id; the AP id is <base>/notes/<id>.
+function apIdOf(family, baseUrl, post) {
+  if (post.uri) return post.uri;
+  if (family === 'misskey-api') return `${new URL(baseUrl).origin}/notes/${post.id}`;
+  throw new Error('the server gave no ActivityPub id for its post');
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Pod side: one broker for the whole run, and one inbox listener that keeps what arrives.
+
+async function startPod(webId, dataset, remoteActor) {
+  const broker = new ServiceBroker({
+    nodeID: `ap-interactions-${process.pid}-${crypto.randomBytes(4).toString('hex')}`,
+    logger: false,
+    transporter: TRANSPORTER_URL,
+    requestTimeout: TIMEOUT_MS,
+    retryPolicy: { enabled: false }
+  });
+  const received = [];
+  broker.createService({
+    name: `ap-interactions-inbox-${crypto.randomBytes(6).toString('hex')}`,
+    events: {
+      'activitypub.inbox.received'(ctx) {
+        const activity = ctx.params?.activity;
+        if (idOf(activity?.actor) !== remoteActor) return;
+        if (!asArray(ctx.params?.recipients).map(idOf).includes(webId)) return;
+        received.push(activity);
+      }
+    }
+  });
+  await broker.start();
+  await broker.waitForServices(['activitypub.inbox', 'activitypub.outbox', 'ldp.resource'], TIMEOUT_MS);
+  await sleep(3000); // let the backend's registry learn the listener before anything is sent
+  const actor = await fetchActor(webId);
+  const meta = { webId, dataset };
+  const send = activity =>
+    broker.call('activitypub.outbox.post', { collectionUri: actor.outbox, actor: webId, ...activity }, {
+      meta,
+      requestID: `ap-interactions-${crypto.randomBytes(12).toString('hex')}`
+    });
+  const audience = extra => ({ to: [AS_PUBLIC, ...extra], cc: [actor.followers] });
+
+  return {
+    actor,
+    received,
+    stop: () => broker.stop(),
+    awaitInbox(label, match) {
+      return until(label, async () => received.find(match) || null);
+    },
+    async post(content, { quote, extraTo = [] } = {}) {
+      const note = {
+        type: 'Note',
+        attributedTo: webId,
+        content,
+        ...audience(extraTo),
+        ...(quote
+          ? {
+              '@context': ['https://www.w3.org/ns/activitystreams', { quote: { '@id': `${FEP044F}quote`, '@type': '@id' }, quoteUrl: 'as:quoteUrl', _misskey_quote: 'https://misskey-hub.net/ns/#_misskey_quote' }],
+              quote,
+              quoteUrl: quote,
+              _misskey_quote: quote,
+              tag: [{ type: 'Link', mediaType: 'application/ld+json; profile="https://www.w3.org/ns/activitystreams"', href: quote }]
+            }
+          : {})
+      };
+      const result = await send({ type: 'Create', object: note, ...audience(extraTo) });
+      const objectId = idOf(result?.object);
+      if (!objectId) throw new Error('the Pod outbox did not keep the Create and its Note');
+      return objectId;
+    },
+    async edit(objectId, content) {
+      const current = await broker.call('ldp.resource.get', { resourceUri: objectId, webId, accept: 'application/ld+json' }, { meta });
+      const { '@context': _ctx, ...note } = current;
+      await send({ type: 'Update', object: { ...note, id: objectId, content, updated: new Date().toISOString() }, ...audience([]) });
+    },
+    async remove(objectId) {
+      await send({ type: 'Delete', object: objectId, ...audience([]) });
+    },
+    async like(objectUri, owner) {
+      await send({ type: 'Like', object: objectUri, to: [owner], cc: [actor.followers] });
+    },
+    async repost(objectUri, owner) {
+      await send({ type: 'Announce', object: objectUri, to: [AS_PUBLIC], cc: [actor.followers, owner] });
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+
+async function main(argv) {
+  const [family, remoteBase, remoteActorArg, webIdArg, dataset] = argv;
+  if (!['mastodon-api', 'misskey-api'].includes(family)) throw new Error('family must be mastodon-api or misskey-api');
+  if (!/^[A-Za-z0-9_.-]{1,64}$/.test(dataset || '')) throw new Error('dataset has unsupported characters');
+  const remoteActor = httpsUrl(remoteActorArg, 'remote actor');
+  const webId = httpsUrl(webIdArg, 'webId');
+  const call = remoteHttp(httpsUrl(remoteBase, 'remote base'));
+  const remote = family === 'misskey-api' ? misskeyApi(call) : mastodonApi(call);
+
+  const results = [];
+  const state = {};
+  async function step(name, fn) {
+    if (SKIP.has(name)) {
+      const line = { step: name, ok: null, unsupported: true, reason: 'the server has no way to do this' };
+      results.push(line);
+      console.log(JSON.stringify(line));
+      return null;
+    }
+    const started = Date.now();
+    try {
+      const detail = (await fn()) || {};
+      const line = { step: name, ok: true, ms: Date.now() - started, ...detail };
+      results.push(line);
+      console.log(JSON.stringify(line));
+      return detail;
+    } catch (error) {
+      const line = { step: name, ok: false, ms: Date.now() - started, error: error.message, ...(error.last ? { last: error.last } : {}) };
+      results.push(line);
+      console.log(JSON.stringify(line));
+      return null;
+    }
+  }
+  const needs = (...keys) => keys.every(k => state[k] !== undefined && state[k] !== null);
+
+  const pod = await startPod(webId, dataset, remoteActor);
+  try {
+    await step('server-finds-pod-account', async () => {
+      state.podAccount = await remote.resolveAccount(webId);
+      return { podAccount: state.podAccount };
+    });
+
+    // The server's user follows the Pod, so the Pod's posts reach it as they reach any follower.
+    if (needs('podAccount')) {
+      await step('server-follow-accepted-by-pod', async () => {
+        await remote.follow(state.podAccount);
+        await until('follow accepted', () => remote.following(state.podAccount));
+      });
+    }
+
+    // Pod -> server: a post.
+    const m1 = marker('podpost');
+    await step('pod-post-reaches-server', async () => {
+      state.podNote = await pod.post(`<p>Pod post ${m1}</p>`);
+      const seen = needs('podAccount') ? await until('post', () => remote.findPost(state.podAccount, m1)) : null;
+      if (!seen) throw new Error('the server never had the Pod account');
+      state.podNoteRemoteId = seen.id;
+      return { podNote: state.podNote, remoteId: seen.id };
+    });
+
+    // Server -> Pod: interactions with the Pod's post.
+    if (needs('podNoteRemoteId', 'podNote')) {
+      await step('server-like-reaches-pod', async () => {
+        await remote.like(state.podNoteRemoteId);
+        const a = await pod.awaitInbox('like', x => ['Like', 'EmojiReact'].includes(x.type) && idOf(x.object) === state.podNote);
+        return { type: a.type };
+      });
+      await step('server-repost-reaches-pod', async () => {
+        await remote.repost(state.podNoteRemoteId);
+        await pod.awaitInbox('repost', x => x.type === 'Announce' && idOf(x.object) === state.podNote);
+      });
+      const mq = marker('serverquote');
+      await step('server-quote-reaches-pod', async () => {
+        const quote = await remote.post(`Server quote ${mq}`, { quoteId: state.podNoteRemoteId });
+        state.serverQuote = quote.id;
+        const a = await pod.awaitInbox('quote', x => x.type === 'Create' && JSON.stringify(x).includes(mq));
+        const quoted = [a.object?.quote, a.object?.quoteUrl, a.object?.quoteUri, a.object?._misskey_quote].map(idOf).find(Boolean);
+        if (quoted !== state.podNote) throw new Error(`the quote reached the Pod but names ${quoted || 'no post'} as the quoted post`);
+        return { serverQuoteState: quote.quoteState };
+      });
+      if (needs('serverQuote')) {
+        await step('pod-approves-server-quote', async () => {
+          const seen = await until('quote approval', async () => {
+            const post = await remote.getPost(state.serverQuote);
+            return post.quoteState === undefined || post.quoteState === 'accepted' ? post : null;
+          });
+          return { quoteState: seen.quoteState ?? 'the server keeps no approval state' };
+        });
+      }
+    }
+
+    // Pod -> server: an edit.
+    if (needs('podNote', 'podNoteRemoteId')) {
+      const m2 = marker('podedit');
+      await step('pod-edit-reaches-server', async () => {
+        await pod.edit(state.podNote, `<p>Pod post edited ${m2}</p>`);
+        await until('edit', async () => (await remote.getPost(state.podNoteRemoteId)).text?.includes(m2));
+      });
+    }
+
+    // Server -> Pod: a post, which the Pod gets because it follows the server's user.
+    const m3 = marker('serverpost');
+    await step('server-post-reaches-pod', async () => {
+      const post = await remote.post(`Server post ${m3}`);
+      state.serverPost = post.id;
+      const a = await pod.awaitInbox('post', x => x.type === 'Create' && JSON.stringify(x).includes(m3));
+      state.serverPostUri = idOf(a.object) || apIdOf(family, remoteBase, post);
+      return { serverPostUri: state.serverPostUri };
+    });
+
+    // Pod -> server: interactions with the server's post.
+    if (needs('serverPost', 'serverPostUri')) {
+      await step('pod-like-reaches-server', async () => {
+        await pod.like(state.serverPostUri, remoteActor);
+        if (!needs('podAccount')) throw new Error('the server never had the Pod account');
+        await until('like', () => remote.likedBy(state.serverPost, state.podAccount));
+      });
+      await step('pod-repost-reaches-server', async () => {
+        await pod.repost(state.serverPostUri, remoteActor);
+        if (!needs('podAccount')) throw new Error('the server never had the Pod account');
+        await until('repost', () => remote.repostedBy(state.serverPost, state.podAccount));
+      });
+      const m4 = marker('podquote');
+      await step('pod-quote-reaches-server', async () => {
+        await pod.post(`<p>Pod quote ${m4}</p><p>RE: <a href="${state.serverPostUri}">${state.serverPostUri}</a></p>`, {
+          quote: state.serverPostUri,
+          extraTo: [remoteActor]
+        });
+        if (!needs('podAccount')) throw new Error('the server never had the Pod account');
+        const seen = await until('quote', () => remote.findPost(state.podAccount, m4));
+        const post = await remote.getPost(seen.id);
+        if (post.quote !== state.serverPost) {
+          throw new Error(`the quote reached the server but it doesn't show it as a quote of the server's post (quote: ${post.quote || 'none'}, state: ${post.quoteState || 'none'})`);
+        }
+        if (post.quoteState && post.quoteState !== 'accepted') throw new Error(`the server keeps the quote as ${post.quoteState}`);
+        return { quoteState: post.quoteState ?? 'the server keeps no approval state' };
+      });
+
+      // Server -> Pod: an edit and a delete of the server's post.
+      const m5 = marker('serveredit');
+      await step('server-edit-reaches-pod', async () => {
+        await remote.edit(state.serverPost, `Server post edited ${m5}`);
+        await pod.awaitInbox('edit', x => x.type === 'Update' && JSON.stringify(x).includes(m5));
+      });
+      await step('server-delete-reaches-pod', async () => {
+        await remote.remove(state.serverPost);
+        await pod.awaitInbox('delete', x => x.type === 'Delete' && idOf(x.object) === state.serverPostUri);
+      });
+    }
+
+    // Pod -> server: a delete.
+    if (needs('podNote', 'podNoteRemoteId')) {
+      await step('pod-delete-reaches-server', async () => {
+        await pod.remove(state.podNote);
+        await until('delete', async () => (await remote.getPost(state.podNoteRemoteId)).gone === true);
+      });
+    }
+  } finally {
+    await pod.stop();
+  }
+
+  const failed = results.filter(r => r.ok === false).map(r => r.step);
+  const unsupported = results.filter(r => r.ok === null).map(r => r.step);
+  const summary = {
+    schema: 'ap.interop.interactions.v1',
+    ok: failed.length === 0,
+    family,
+    remoteActor,
+    podActor: webId,
+    passed: results.filter(r => r.ok === true).map(r => r.step),
+    failed,
+    unsupported
+  };
+  console.log(JSON.stringify(summary));
+  if (!summary.ok) process.exitCode = 1;
+}
+
+main(process.argv.slice(2)).catch(error => {
+  console.error(`[prove-interactions] ${error.stack || error.message || String(error)}`);
+  process.exit(1);
+});

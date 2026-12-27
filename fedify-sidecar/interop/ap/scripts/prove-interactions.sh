@@ -1,0 +1,61 @@
+#!/bin/sh
+# Posts, edits, deletes, likes, reposts and quote posts between a Pod and a real server, both
+# ways (prove-interactions.cjs), after the Pod follows the server's interop account.
+#
+# Usage, from activitypods/pod-provider/backend:
+#   prove-interactions.sh <target> <mode> <pod-actor-uri> <pod-dataset> <server-username>
+# Prints one JSON line per step and a summary line; exits non-zero if a step that ran failed.
+set -eu
+
+TARGET="${1:?target}"
+MODE="${2:?mode}"
+POD_ACTOR="${3:?pod actor uri}"
+POD_DATASET="${4:?pod dataset}"
+USERNAME="${5:?server username}"
+WORKSPACE="${GITHUB_WORKSPACE:?GITHUB_WORKSPACE}"
+SCRIPT_DIR="${WORKSPACE}/fedify-sidecar/interop/ap/scripts"
+
+fail() { echo "prove-interactions: $*" >&2; exit 1; }
+
+case "${MODE}" in native|external) ;; *) fail "mode must be native or external" ;; esac
+printf '%s\n' "${USERNAME}" | LC_ALL=C grep -Eq '^[a-z0-9_]{1,32}$' || fail "unsupported username"
+printf '%s\n' "${POD_DATASET}" | LC_ALL=C grep -Eq '^[A-Za-z0-9_.-]{1,64}$' || fail "unsupported dataset"
+
+compose() {
+  if [ -n "${TARGET_COMPOSE_OVERLAY:-}" ]; then
+    (cd "${WORKSPACE}" && docker compose -f "${COMPOSE_FILE:?COMPOSE_FILE}" -f "${TARGET_COMPOSE_OVERLAY}" "$@")
+  else
+    (cd "${WORKSPACE}" && docker compose -f "${COMPOSE_FILE:?COMPOSE_FILE}" "$@")
+  fi
+}
+
+# An API token for the server's interop account, made by the server's own tools.
+token_for() {
+  case "${TARGET}" in
+    mastodon)
+      compose exec -T -e AP_USERNAME="${USERNAME}" mastodon-web-app bin/rails runner '
+        account = Account.find_local(ENV.fetch("AP_USERNAME"))
+        app = Doorkeeper::Application.find_or_create_by!(name: "ap-interop") do |a|
+          a.redirect_uri = "urn:ietf:wg:oauth:2.0:oob"
+          a.scopes = "read write follow"
+        end
+        token = Doorkeeper::AccessToken.create!(application: app, resource_owner_id: account.user.id, scopes: "read write follow")
+        puts token.token
+      ' | tail -n 1
+      ;;
+    *) fail "no API token recipe for ${TARGET}" ;;
+  esac
+}
+
+case "${TARGET}" in
+  mastodon) FAMILY=mastodon-api; BASE=https://mastodon; REMOTE_ACTOR="${TARGET_ACTOR_URI:?TARGET_ACTOR_URI}"; SKIP="" ;;
+  *) fail "no interaction proof for ${TARGET} yet" ;;
+esac
+
+token=$(token_for)
+[ -n "${token}" ] || fail "the server gave no API token"
+
+AP_INTEROP_REMOTE_TOKEN="${token}" \
+AP_INTEROP_CA="${WORKSPACE}/fedify-sidecar/interop/ap/runtime/certs/rootCA.crt" \
+AP_INTEROP_SKIP="${SKIP}" \
+  node "${SCRIPT_DIR}/prove-interactions.cjs" "${FAMILY}" "${BASE}" "${REMOTE_ACTOR}" "${POD_ACTOR}" "${POD_DATASET}"
