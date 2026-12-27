@@ -26,6 +26,7 @@
  * POST /internal/discovery/popular-tags — the hashtags most people use now, rising or not (Trending).
  *
  * POST /internal/discovery/trending-links — web pages many people share now on both networks (TrendingLinks).
+ * POST /internal/discovery/same-story — which of some web pages are about the same event, by their headlines (SameStory).
  * POST /internal/discovery/link-posts — finds the posts about a web page and takes them in (LinkPosts).
  * POST /internal/discovery/popular-posts — popular posts on both networks, ranked together (PopularPosts).
  *
@@ -49,6 +50,7 @@ import { languageCodes } from "./Languages.js";
 import { MAX_POPULAR } from "./PopularPosts.js";
 import { MAX_TRENDS } from "./Trending.js";
 import { MAX_LINKS } from "./TrendingLinks.js";
+import { type Headline, MAX_HEADLINE, MAX_STORY_PAGES } from "./SameStory.js";
 import { pageOf } from "./SharedLinks.js";
 import { MAX_WARM_TAGS, tagToOpen } from "./TagPosts.js";
 import { MAX_FEED_INFO, MAX_FEED_PEOPLE, MAX_FEED_SEARCH, MAX_FEED_TAGS, MAX_FEEDS } from "./FeedDirectory.js";
@@ -310,6 +312,21 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
   });
 
   /**
+   * POST /internal/discovery/same-story { pages: [{ url, title, language? }] }, best first → { stories: [[0, 3]], complete }:
+   * the places in the list of pages that belong together. Not complete while headlines are still being read: ask again.
+   */
+  app.post("/internal/discovery/same-story", { bodyLimit: 256 * 1024 }, async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
+    if (!suggestions.sameStory) return reply.code(503).send({ error: "unavailable" });
+    const { pages } = jsonBody(req);
+    if (!Array.isArray(pages) || pages.length > MAX_STORY_PAGES || !pages.every(isHeadline)) {
+      return reply.code(400).send({ error: "invalid_request", message: `send up to ${MAX_STORY_PAGES} pages with url and title` });
+    }
+    return suggestions.sameStory.group(pages);
+  });
+
+  /**
    * POST /internal/discovery/link-posts { url } → { posts: [{ protocol, uri }] }: posts about a web page on both networks,
    * those found last first (LinkPosts). They reach the app shortly after.
    */
@@ -420,4 +437,10 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
       return reply.code(503).send({ error: "unavailable" });
     }
   });
+}
+
+function isHeadline(value: unknown): value is Headline {
+  const { url, title, language } = (value ?? {}) as Record<string, unknown>;
+  return typeof url === "string" && url.length <= 4096 && typeof title === "string" && title.length <= MAX_HEADLINE
+    && (language === undefined || language === null || typeof language === "string");
 }

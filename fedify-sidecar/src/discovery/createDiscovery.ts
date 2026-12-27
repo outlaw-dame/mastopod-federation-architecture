@@ -17,7 +17,8 @@
  *   DISCOVERY_TRENDING_MIN_PEOPLE  different people a hashtag needs in a day to trend or be popular (default 5)
  *   DISCOVERY_TRENDING_BLOCKED_TAGS  hashtags never shown as trends, comma separated
  *   DISCOVERY_TOPIC_PICTURES  true also reads the picture of a post with few words; measure only logs what that costs (default off)
- *   DISCOVERY_TOPIC_MODEL     true sorts posts and hashtags without a telling hashtag with a language model (default off); see TopicModel
+ *   DISCOVERY_TOPIC_MODEL     true sorts posts and hashtags without a telling hashtag with a language model (default off; see TopicModel),
+ *                             and finds the pages that tell the same story (SameStory)
  *   DISCOVERY_BUDGET_MS       time allowed for checking accounts per request (default 6000)
  */
 import { safeGet } from "../utils/safeHttp.js";
@@ -42,6 +43,7 @@ import type { RelayTagPosts } from "./RelayTagPosts.js";
 import { TagPosts, type TagPostsRedis } from "./TagPosts.js";
 import { type ContentSearch, SuggestionService } from "./SuggestionService.js";
 import { sharedModelProcess } from "./ModelProcess.js";
+import { SameStory } from "./SameStory.js";
 import { pictureMode, TopicModel } from "./TopicModel.js";
 import { Trending } from "./Trending.js";
 import { LinkPosts } from "./LinkPosts.js";
@@ -246,6 +248,7 @@ export function createDiscovery(options: {
     trendingLinks: fediverse
       ? new TrendingLinks({ fediverse, relayLinks: options.relayLinks, cache: options.cache, ...(options.profileScreen ? { screen: options.profileScreen } : {}), logger: options.logger })
       : null,
+    sameStory: topics ? new SameStory({ cache: options.cache, process: sharedModelProcess(env), logger: options.logger }) : null,
     feeds,
     feedPosts,
     popularPosts: new PopularPosts({

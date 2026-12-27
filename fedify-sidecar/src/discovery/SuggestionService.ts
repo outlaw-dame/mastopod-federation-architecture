@@ -34,6 +34,7 @@ import { alternate, type PeopleSearch } from "./PeopleSearch.js";
 import type { PopularAccounts } from "./PopularAccounts.js";
 import type { PopularPosts } from "./PopularPosts.js";
 import type { LinkPosts } from "./LinkPosts.js";
+import type { SameStory } from "./SameStory.js";
 import type { TrendingLinks } from "./TrendingLinks.js";
 import type { AuthorPosts } from "./AuthorPosts.js";
 import type { TagPosts } from "./TagPosts.js";
@@ -138,6 +139,7 @@ export class SuggestionService {
     popularPosts?: PopularPosts | null;
     /** Web pages many people share, when servers to read them from are set. */
     trendingLinks?: TrendingLinks | null;
+    sameStory?: SameStory | null;
     /** Finds and takes in the posts about a web page someone opens. */
     linkPosts?: LinkPosts | null;
     /** Takes in recent posts with a hashtag someone opens. */
@@ -205,6 +207,11 @@ export class SuggestionService {
 
   get trendingLinks(): TrendingLinks | null {
     return this.deps.trendingLinks ?? null;
+  }
+
+  /** Null when the model is off. */
+  get sameStory(): SameStory | null {
+    return this.deps.sameStory ?? null;
   }
 
   get popularPosts(): PopularPosts | null {

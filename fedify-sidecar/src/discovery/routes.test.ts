@@ -20,6 +20,7 @@ function setup() {
     trending: { list: vi.fn(async () => []), popular: vi.fn(async () => []) },
     popularPosts: { list: vi.fn(async () => []) },
     trendingLinks: { list: vi.fn(async () => []) },
+    sameStory: { group: vi.fn(async () => ({ stories: [], complete: true })) },
     packs: { suggest: vi.fn(async () => []) },
     tagPosts: { open: vi.fn(async () => 3), warm: vi.fn(async () => undefined) },
   };
@@ -56,6 +57,10 @@ describe("discovery routes on the sidecar's own server", () => {
     }
     expect(await send(at("pack-suggestions"), { tags: ["art"], limit: 4 })).toBe(200);
     expect(suggestions.packs.suggest).toHaveBeenCalledWith(["art"], 4);
+    const pages = [{ url: "https://news.example/tides", title: "Tides", language: "en" }];
+    expect(await send(at("same-story"), { pages })).toBe(200);
+    expect(suggestions.sameStory.group).toHaveBeenCalledWith(pages);
+    expect(await send(at("same-story"), { pages: [{ url: "https://news.example/tides" }] })).toBe(400);
     expect(await send(at("tag-posts"), { tag: "#Tides" })).toBe(200);
     expect(suggestions.tagPosts.open).toHaveBeenCalledWith("tides");
     expect(await send(at("tag-posts"), { tags: ["art", "two words"] })).toBe(200);
