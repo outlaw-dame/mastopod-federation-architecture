@@ -1,6 +1,7 @@
 /**
- * Which ATProto feeds people are liking now, counted from the likes in every relay we read. It is what "trending"
- * means on the Feeds page: feeds that gain people faster than they usually do, not those with the most likes ever.
+ * Which ATProto feeds people are taking to now: those who like one, counted in every relay we read, together with the
+ * accounts on our own Pods that follow one, in Paper or any other app. Someone who does both counts once. It is what
+ * "trending" means on the Feeds page: feeds that gain people faster than they usually do, not those liked most ever.
  *
  * Only the number of different people per feed and window is kept (PeopleCounts); nothing about who liked what is
  * stored in readable form. Runs where RelayPostCounts does; AT_INGRESS_FEED_COUNTS=false turns it off.
@@ -27,7 +28,7 @@ const URI_KEY = Buffer.from([0x63, 0x75, 0x72, 0x69]);
 
 export interface RisingFeed {
   uri: string;
-  /** Different people who liked it in the last day. */
+  /** Different people who liked it, or followed it here, in the last day. */
   people: number;
   /** Different people on a usual day of the week before; null while there is nothing to compare with. */
   usual: number | null;
@@ -90,6 +91,11 @@ export class RelayFeedCounts {
       // Liking your own feed doesn't make it trend.
       if (!uri.startsWith(`at://${did}/`)) this.counts.add(uri, did);
     }
+  }
+
+  /** Counts an account of ours that now follows a feed. Which feeds someone follows is private: only the number is kept. */
+  followed(did: string, uri: string): void {
+    if (FEED_URI.test(uri) && !uri.startsWith(`at://${did}/`)) this.counts.add(uri, did);
   }
 
   /** The feeds furthest above their usual level, best first. Empty before any relay is read. */

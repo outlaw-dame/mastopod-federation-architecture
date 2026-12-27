@@ -4456,12 +4456,18 @@ async function main() {
           lists: atListMembership,
           listSubscriptions: atListSubscriptions,
         });
+        // For trending feeds: who likes a feed across everything the relays send, and who follows one here. AT_INGRESS_FEED_COUNTS=false turns it off.
+        const relayFeedCounts = /^(false|off|0|no)$/i.test(process.env["AT_INGRESS_FEED_COUNTS"] ?? "")
+          ? undefined
+          : new RelayFeedCounts(atRedis as any, { logger: { warn: (message, meta) => logger.warn(meta || {}, message) } });
+        relayFeedCounts?.start();
         // Preferences (app.bsky.actor.get/putPreferences) are kept here, privately, per hosted account.
         const atPreferencesService = new AtActorPreferencesService({
           store: new RedisAtActorPreferencesStore(atRedis),
           defaultLabelers: resolveDefaultAtLabelers(process.env["AT_DEFAULT_LABELER_DIDS"]),
           identityRepo,
           ...(atBlockNotifier ? { notifier: atBlockNotifier } : {}),
+          ...(relayFeedCounts ? { onFeedFollowed: (did: string, uri: string) => relayFeedCounts.followed(did, uri) } : {}),
           logger: atBlockLogger,
         });
         // Mutes (app.bsky.graph.muteActor & co.) are the owner's private Settings mutes at ActivityPods.
@@ -5516,11 +5522,6 @@ async function main() {
                   ? undefined
                   : new RelayPostCounts(atRedis as any, { logger: { warn: (message, meta) => logger.warn(meta || {}, message) } });
                 relayPostCounts?.start();
-                // Likes of feeds across everything the relays send, for trending feeds; AT_INGRESS_FEED_COUNTS=false turns it off.
-                const relayFeedCounts = /^(false|off|0|no)$/i.test(process.env["AT_INGRESS_FEED_COUNTS"] ?? "")
-                  ? undefined
-                  : new RelayFeedCounts(atRedis as any, { logger: { warn: (message, meta) => logger.warn(meta || {}, message) } });
-                relayFeedCounts?.start();
                 // Web pages posts link to across everything the relays send, for trending links and who talks about one; AT_INGRESS_LINK_COUNTS=false turns it off.
                 const relayLinks = /^(false|off|0|no)$/i.test(process.env["AT_INGRESS_LINK_COUNTS"] ?? "")
                   ? undefined
