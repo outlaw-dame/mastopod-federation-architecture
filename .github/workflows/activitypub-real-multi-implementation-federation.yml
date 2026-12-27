@@ -49,6 +49,15 @@ jobs:
             compose_overlay: ''
             actor_uri: https://akkoma/users/interop
             remote_version: Akkoma v3.18.1@792385f4ac1e258c21a3a900342c4ded14db1727
+          # Pleroma, which Akkoma forked, built from its own source and run in Akkoma's place (host akkoma).
+          - target: pleroma
+            target_host: akkoma
+            activitypods_host: activitypods
+            compose_overlay: ''
+            actor_uri: https://akkoma/users/interop
+            remote_version: Pleroma v2.10.0 (git.pleroma.social tag; the built commit is in the evidence)
+            akkoma_source_repo: https://git.pleroma.social/pleroma/pleroma.git
+            akkoma_source_ref: v2.10.0
           - target: pixelfed
             target_host: pixelfed.test
             activitypods_host: activitypods.test
@@ -151,12 +160,16 @@ jobs:
       WAFRN_OVERLAY: fedify-sidecar/interop/ap/docker-compose.wafrn.yml
       LEMMY_OVERLAY: fedify-sidecar/interop/ap/docker-compose.lemmy.yml
       # Targets whose lane also proves posts, edits, deletes, likes, reposts and quotes both ways.
-      INTERACTION_TARGETS: '["mastodon","akkoma","misskey","catodon","sharkey","lemmy","gotosocial","friendica"]'
+      INTERACTION_TARGETS: '["mastodon","akkoma","pleroma","misskey","catodon","sharkey","lemmy","gotosocial","friendica"]'
       # Misskey's forks (catodon, sharkey) run Misskey's lane with their own image; empty means Misskey's own.
       MISSKEY_IMAGE: ${{ matrix.misskey_image || '' }}
       MISSKEY_HOME: ${{ matrix.misskey_home || '' }}
       MISSKEY_DB_IMAGE: ${{ matrix.misskey_db_image || '' }}
       MISSKEY_HOST: ${{ matrix.target_host }}
+      # Pleroma runs in Akkoma's service with its own source; empty means Akkoma's pinned release.
+      AKKOMA_SOURCE_REPO: ${{ matrix.akkoma_source_repo || 'https://akkoma.dev/AkkomaGang/akkoma.git' }}
+      AKKOMA_SOURCE_REF: ${{ matrix.akkoma_source_ref || 'v3.18.1' }}
+      AKKOMA_SOURCE_COMMIT: ${{ matrix.target == 'pleroma' && 'none' || '792385f4ac1e258c21a3a900342c4ded14db1727' }}
       TARGET: ${{ matrix.target }}
       TARGET_HOST: ${{ matrix.target_host }}
       ACTIVITYPODS_HOST: ${{ matrix.activitypods_host }}
@@ -342,7 +355,7 @@ jobs:
               AP_INTEROP_GOTOSOCIAL_USERNAME="${TARGET_USERNAME}" \
                 fedify-sidecar/interop/ap/scripts/bootstrap-gotosocial-account.sh
               ;;
-            akkoma)
+            akkoma|pleroma)
               rm -rf fedify-sidecar/interop/ap/runtime/akkoma
               mkdir -p fedify-sidecar/interop/ap/runtime/akkoma/etc fedify-sidecar/interop/ap/runtime/akkoma/lib
               docker compose -f "${COMPOSE_FILE}" --profile akkoma build akkoma-app
@@ -786,7 +799,7 @@ jobs:
           case "${TARGET}" in
             mastodon) docker compose -f "${COMPOSE_FILE}" --profile mastodon logs --no-color mastodon-web-app mastodon-sidekiq 2>/dev/null || true ;;
             gotosocial) docker compose -f "${COMPOSE_FILE}" logs --no-color gotosocial-app 2>/dev/null || true ;;
-            akkoma) docker compose -f "${COMPOSE_FILE}" --profile akkoma logs --no-color akkoma-app 2>/dev/null || true ;;
+            akkoma|pleroma) docker compose -f "${COMPOSE_FILE}" --profile akkoma logs --no-color akkoma-app 2>/dev/null || true ;;
             pixelfed) docker compose -f "${COMPOSE_FILE}" -f "${PIXELFED_OVERLAY}" logs --no-color pixelfed-app pixelfed-horizon 2>/dev/null || true ;;
             misskey|catodon|sharkey) docker compose -f "${COMPOSE_FILE}" -f "${MISSKEY_OVERLAY}" logs --no-color misskey-app misskey-db 2>/dev/null || true ;;
             lemmy) docker compose -f "${COMPOSE_FILE}" -f "${LEMMY_OVERLAY}" logs --no-color lemmy-app 2>/dev/null || true ;;

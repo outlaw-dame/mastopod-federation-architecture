@@ -49,7 +49,7 @@ token_for() {
         "PGPASSWORD=\"\$POSTGRES_PASSWORD\" psql -U misskey -d misskey -tAc \"select token from \\\"user\\\" where username='${USERNAME}' and host is null;\"" \
         | tr -d '[:space:]'
       ;;
-    akkoma|lemmy|gotosocial) ;; # a password login, in prove-interactions.cjs
+    akkoma|pleroma|lemmy|gotosocial) ;; # a password login, in prove-interactions.cjs
     friendica)
       # Friendica's API takes HTTP Basic: give the account a password made for this run, never printed.
       friendica_password=$(openssl rand -hex 24)
@@ -70,7 +70,7 @@ case "${TARGET}" in
     FAMILY=mastodon-api; BASE=https://gotosocial; SKIP=""; SIGN_IN=page
     LOGIN="${AP_INTEROP_GOTOSOCIAL_EMAIL:-${USERNAME}@gotosocial}"; PASSWORD="${AP_INTEROP_GOTOSOCIAL_PASSWORD:-InteropPassword!123}"
     ;;
-  akkoma)
+  akkoma|pleroma)
     FAMILY=mastodon-api; BASE=https://akkoma; SKIP=""
     LOGIN="${USERNAME}"; PASSWORD="${AP_INTEROP_AKKOMA_PASSWORD:-InteropPassword!123}"
     ;;

@@ -44,12 +44,12 @@ if [ -n "${COMPOSE_OVERLAY}" ]; then
 fi
 
 if [ -z "${TARGET}" ] || [ -z "${ACTOR_URI}" ]; then
-  echo "usage: assert-real-follow-accepted.sh <mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|catodon|sharkey|lemmy|friendica|castopod|inkwell|peertube|writefreely|wafrn> <actor-uri> [local-username]" >&2
+  echo "usage: assert-real-follow-accepted.sh <mastodon|gotosocial|akkoma|pleroma|pixelfed|bonfire|misskey|catodon|sharkey|lemmy|friendica|castopod|inkwell|peertube|writefreely|wafrn> <actor-uri> [local-username]" >&2
   exit 2
 fi
 
 case "${TARGET}" in
-  mastodon|gotosocial|akkoma|pixelfed|bonfire|misskey|catodon|sharkey|lemmy|friendica|castopod|inkwell|peertube|writefreely|wafrn) ;;
+  mastodon|gotosocial|akkoma|pleroma|pixelfed|bonfire|misskey|catodon|sharkey|lemmy|friendica|castopod|inkwell|peertube|writefreely|wafrn) ;;
   *) fail "unsupported target '${TARGET}'" ;;
 esac
 case "${EXPECTED_COUNT}:${ATTEMPTS}:${DELAY_SECONDS}" in
@@ -96,7 +96,7 @@ query_count() {
       sqlite3 "${db_file}" \
         "PRAGMA busy_timeout=30000; select count(*) from follows f join accounts follower on follower.id=f.account_id join accounts target on target.id=f.target_account_id where follower.uri='${actor_sql}' and target.username='${username_sql}' and target.domain is null;"
       ;;
-    akkoma)
+    akkoma|pleroma)
       compose --profile akkoma exec -T akkoma-db /bin/sh -lc \
         "PGPASSWORD=postgres psql -U postgres -d akkoma -v ON_ERROR_STOP=1 -tAc \"select count(*) from following_relationships fr join users follower on follower.id=fr.follower_id join users target on target.id=fr.following_id where follower.ap_id='${actor_sql}' and target.nickname='${username_sql}' and fr.state=2;\""
       ;;
@@ -298,7 +298,7 @@ case "${TARGET}" in
   gotosocial)
     compose logs --no-color gotosocial-app >&2 || true
     ;;
-  akkoma)
+  akkoma|pleroma)
     compose --profile akkoma logs --no-color akkoma-app >&2 || true
     ;;
   pixelfed)
