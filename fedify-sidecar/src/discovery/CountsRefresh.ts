@@ -23,7 +23,11 @@ export interface CountsRefreshRedis {
   set(key: string, value: string, ex: "EX", seconds: number, nx: "NX"): Promise<unknown>;
 }
 
-/** A post's counts. `outside…`: of those, the ones ATProto's count can't hold. For our own posts they are by accounts of other servers. */
+/**
+ * A post's counts, and how many of them are not on ATProto too (`outside…`). For our own posts those are by accounts of
+ * other servers. For a post Bridgy copied they are those it did not carry over, still with the ones by our own accounts:
+ * Memory knows who of ours reacted, of any age and by kind, and takes those off itself.
+ */
 export interface PodCounts extends OriginEngagementCounts {
   outsideLikeCount?: number;
   outsideRepostCount?: number;
