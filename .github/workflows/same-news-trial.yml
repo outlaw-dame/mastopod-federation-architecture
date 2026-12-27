@@ -1,10 +1,10 @@
-name: Same news trial
+name: Entity linking trial
 
-# A one-off run on its own branch: how well headlines from different outlets about one event can be told from others.
-# It logs totals and a few wrong pairs of public headlines, and keeps nothing.
+# A one-off run on its own branch: whether linking the names in public headlines to Wikidata finds more articles about one event.
+# It asks Wikidata a few bulk questions, one at a time, logs totals and some public headlines, and keeps nothing.
 on:
   push:
-    branches: [claude/same-news-names-trial]
+    branches: [claude/entity-linking-trial]
 
 permissions:
   contents: read
@@ -12,7 +12,7 @@ permissions:
 jobs:
   trial:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -23,20 +23,11 @@ jobs:
         working-directory: fedify-sidecar/topic-model
       - run: pip install -q numpy
       - run: python fedify-sidecar/scripts/same-news-trial/collect.py "$RUNNER_TEMP/news.json"
+      - run: pip install -q torch --index-url https://download.pytorch.org/whl/cpu && pip install -q "gliner2[local]"
+      - run: timeout 1200 python -u fedify-sidecar/scripts/same-news-trial/names.py "$RUNNER_TEMP"
       - run: |
           cp ../scripts/same-news-trial/embed.mjs .
-          printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} node embed.mjs "$RUNNER_TEMP/models" "$RUNNER_TEMP/news.json" "$RUNNER_TEMP/v{}.json" {} 4
+          seq 0 3 | xargs -P 4 -I{} node embed.mjs "$RUNNER_TEMP/models" "$RUNNER_TEMP/news.json" "$RUNNER_TEMP/v{}.json" {} 4 | grep CPU
+          seq 0 3 | xargs -P 4 -I{} node embed.mjs "$RUNNER_TEMP/models" "$RUNNER_TEMP/items.json" "$RUNNER_TEMP/d{}.json" {} 4 one | grep CPU
         working-directory: fedify-sidecar/topic-model
-      - run: pip install -q torch --index-url https://download.pytorch.org/whl/cpu && pip install -q "gliner2[local]"
-      - run: timeout 900 python -u fedify-sidecar/scripts/same-news-trial/names.py "$RUNNER_TEMP"
       - run: python -u fedify-sidecar/scripts/same-news-trial/score.py "$RUNNER_TEMP"
-      - run: |
-          cd "$RUNNER_TEMP" && mkdir -p gguf
-          curl -sfL -o gguf/qwen.gguf https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf &
-          curl -sfL -o gguf/gemma.gguf https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_0.gguf &
-          docker pull -q ghcr.io/ggml-org/llama.cpp:server & wait
-          for name in qwen gemma; do
-            docker run -d --rm --network host --name llm -v "$PWD/gguf:/m:ro" ghcr.io/ggml-org/llama.cpp:server -m /m/$name.gguf -c 2048 -np 1 -t 4 --host 127.0.0.1 --port 8080 --reasoning-budget 0 >/dev/null
-            python -u "$GITHUB_WORKSPACE/fedify-sidecar/scripts/same-news-trial/llm.py" "$PWD" $name || docker logs --tail 20 llm
-            docker stop -t 2 llm >/dev/null; sleep 2
-          done

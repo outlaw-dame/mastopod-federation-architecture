@@ -13,7 +13,7 @@ config.audio_config = null;
 config.vision_config = null;
 const model = await AutoModel.from_pretrained(revision, { config, dtype: "q4", session_options: { intraOpNumThreads: 1, interOpNumThreads: 1 } });
 const tokenizer = await AutoTokenizer.from_pretrained(revision);
-const prompts = { clustering: "task: clustering | query: ", similarity: "task: sentence similarity | query: " };
+const prompts = process.argv[7] ? { similarity: "task: sentence similarity | query: " } : { clustering: "task: clustering | query: ", similarity: "task: sentence similarity | query: " };
 const rows = JSON.parse(readFileSync(input, "utf8")).map((row, index) => ({ ...row, index })).filter(({ index }) => index % Number(parts) === Number(part));
 const out = [];
 const cpu = process.cpuUsage();

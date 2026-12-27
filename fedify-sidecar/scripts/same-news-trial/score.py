@@ -1,85 +1,97 @@
-"""How many wrong pairs each line lets through, and how many right ones it finds."""
-import json, re, sys
+"""Does knowing which Wikidata items headlines name find more pairs about one event, at the same few mistakes?"""
+import json, random, re, sys
+from collections import Counter
+from math import log
 import numpy as np
 
 folder = sys.argv[1]
-rows = json.load(open(f"{folder}/news.json"))
-parts = sorted((v for i in range(4) for v in json.load(open(f"{folder}/v{i}.json"))), key=lambda v: v["index"])
-story = np.array([r["story"] for r in rows]); lang = np.array([r["lang"] for r in rows])
-I, J = np.triu_indices(len(rows), 1)
-keep = (lang[I] == lang[J]) & np.array([rows[i]["outlet"] != rows[j]["outlet"] for i, j in zip(I, J)])
-I, J = I[keep], J[keep]
-same = story[I] == story[J]
-print(f"{same.sum()} pairs of one story, {(~same).sum()} of two")
+load = lambda name: json.load(open(f"{folder}/{name}.json"))
+rows, linked, items = load("news"), load("names"), load("items")
+def vectors(prefix, prompt):
+    parts = sorted((v for i in range(4) for v in load(f"{prefix}{i}")), key=lambda v: v["index"])
+    v = np.array([p["vectors"][prompt] for p in parts], dtype=np.float32)
+    return v / np.linalg.norm(v, axis=1, keepdims=True)
+V, S, D = vectors("v", "clustering"), vectors("v", "similarity"), vectors("d", "similarity")
+lang = np.array([r["lang"] for r in rows]); story = np.array([r["story"] for r in rows])
 
-def names(title, language):
-    """What tells one event from another: names, numbers and long words (letter pairs where words aren't spaced)."""
+# Which item a name means: the best known one, or that and how well its description fits the headline.
+known, fitting, other = [], [], []
+for n, found in enumerate(linked):
+    a, b = {}, {}
+    for f in found:
+        if not f["items"]: a[f["name"].lower()] = b[f["name"].lower()] = f["name"].lower(); continue
+        fit = [float(S[n] @ D[p]) for _, _, p in f["items"]]
+        first, best = f["items"][0], max(range(len(fit)), key=lambda k: log(1 + f["items"][k][1]) + 12 * fit[k])
+        a[f["name"].lower()], b[f["name"].lower()] = first[0], f["items"][best][0]
+        if best: other.append((n, f["name"], items[first[2]]["title"], items[f["items"][best][2]]["title"]))
+    known.append(a); fitting.append(b)
+title = {i["item"]: i["title"] for i in items}
+random.seed(2)
+sample = random.sample([(n, name, q) for n, b in enumerate(fitting) for name, q in b.items() if q in title], 90)
+print("LINKS to judge by hand")
+for n, name, q in sample: print(f"  [{lang[n]}] {rows[n]['title'][:100]} | {name} -> {q} {title[q][:80]}")
+print(len(other), "names where the description changed the choice")
+for n, name, a, b in random.sample(other, min(40, len(other))): print(f"  [{lang[n]}] {rows[n]['title'][:90]} | {name}: {a[:55]} => {b[:55]}")
+
+def words(text, language):
     if language == "ja":
-        plain = re.sub(r"\W", "", title); return {plain[k:k + 2] for k in range(len(plain) - 1)}
-    return {w.lower() for w in re.findall(r"\w+", title) if len(w) > 3 or w.isdigit() or w.isupper()}
-bags = [names(r["title"], r["lang"]) for r in rows]
-shared = np.array([len(bags[i] & bags[j]) for i, j in zip(I, J)])
-# Rare words count for more.
-from collections import Counter
-from math import log
-seen = {l: Counter(w for b, r in zip(bags, rows) if r["lang"] == l for w in b) for l in set(lang)}
+        plain = re.sub(r"\W", "", text); return {plain[k:k + 2] for k in range(len(plain) - 1)}
+    return {w.lower() for w in re.findall(r"\w+", text) if len(w) > 3 or w.isdigit() or w.isupper()}
+bags = {"words": [words(r["title"], r["lang"]) for r in rows], "names": [set(a) for a in known], "known": [set(a.values()) for a in known], "fitting": [set(b.values()) for b in fitting]}
+I, J = np.triu_indices(len(rows), 1)
+outlet = np.array([r["outlet"] for r in rows]); keep = outlet[I] != outlet[J]; I, J = I[keep], J[keep]
+one = lang[I] == lang[J]; X1, X2 = I[~one], J[~one]; I, J = I[one], J[one]
+same = story[I] == story[J]; score = (V[I] * V[J]).sum(1)
 size = Counter(lang)
-def weight(l, w): return log(size[l] / seen[l][w])
-def overlap(i, j):
-    l = rows[i]["lang"]; total = sum(weight(l, w) for w in bags[i] | bags[j])
-    return sum(weight(l, w) for w in bags[i] & bags[j]) / total if total else 0
-over = np.array([overlap(i, j) for i, j in zip(I, J)])
+feature = {}
+for kind, bag in bags.items():
+    often = {l: Counter(x for b, k in zip(bag, lang) if k == l for x in b) for l in set(lang)}
+    w = {l: {x: log(size[l] / c) for x, c in often[l].items()} for l in often}
+    n, rare, part = np.zeros(len(I)), np.zeros(len(I)), np.zeros(len(I))
+    for k, (i, j) in enumerate(zip(I, J)):
+        both = bag[i] & bag[j]
+        if both:
+            ws = w[lang[i]]; n[k] = len(both); rare[k] = sum(ws[x] for x in both)
+            part[k] = rare[k] / (sum(ws[x] for x in bag[i] | bag[j]) or 1)
+    feature[kind] = (n, rare, part)
+print(f"{len(rows)} headlines, {same.sum()} pairs of one story, {(~same).sum()} of two")
+def line(name, hit): print(f"{name:52} right {(hit & same).sum():5} ({(hit & same).sum() / same.sum():.1%}) wrong {(hit & ~same).sum():3} precision {(hit & same).sum() / max(1, hit.sum()):.1%}")
+line("LIVE RULE .94 and 2 words", (score >= .94) & (feature["words"][0] >= 2))
+for kind in ("names", "known", "fitting"):
+    for need in (1, 2, 3): line(f"{need}+ same {kind}", feature[kind][0] >= need)
+    for cut, need in ((.90, 2), (.88, 2), (.86, 2), (.92, 1), (.90, 3), (.86, 3)): line(f".{round(cut * 100)} and {need}+ {kind}", (score >= cut) & (feature[kind][0] >= need))
+    for cut, r in ((.92, 5), (.90, 6), (.88, 7), (.86, 8), (.84, 10)): line(f".{round(cut * 100)} and rare {kind} {r}", (score >= cut) & (feature[kind][1] >= r))
+    live = (score >= .94) & (feature["words"][0] >= 2)
+    for cut, r in ((.92, 5), (.90, 6), (.88, 7), (.88, 9)): line(f"live rule, or .{round(cut * 100)} and rare {kind} {r}", live | ((score >= cut) & (feature[kind][1] >= r)))
 
-linked = json.load(open(f"{folder}/names.json"))
-def common(kind):
-    bag = [set(r[kind]) for r in linked]
-    often = {l: Counter(x for b, r in zip(bag, rows) if r["lang"] == l for x in b) for l in set(lang)}
-    n = np.array([len(bag[i] & bag[j]) for i, j in zip(I, J)])
-    rare = np.array([sum(log(size[lang[i]] / often[lang[i]][x]) for x in bag[i] & bag[j]) for i, j in zip(I, J)])
-    return n, rare
-names_n, _ = common("names"); items_n, items_rare = common("items")
-def report(name, score, cuts, also=None):
-    for cut in cuts:
-        hit = score >= cut
-        if also is not None: hit &= also
-        right, wrong = (hit & same).sum(), (hit & ~same).sum()
-        print(f"{name:34} {cut:.2f}  right {right:5} ({right / same.sum():.0%})  wrong {wrong:4}  precision {right / max(1, right + wrong):.1%}")
-for need in (1, 2, 3): report(f"{need}+ same names", names_n, [need]); report(f"{need}+ same Wikidata items", items_n, [need])
-report("rarity of shared items", items_rare, [4, 6, 8, 10, 12])
-report("words alone", over, [.15, .2, .25, .3, .4])
-for prompt in parts[0]["vectors"]:
-    v = np.array([p["vectors"][prompt] for p in parts], dtype=np.float32); v /= np.linalg.norm(v, axis=1, keepdims=True)
-    score = (v[I] * v[J]).sum(1)
-    order = np.argsort(-score); precision = np.cumsum(same[order]) / np.arange(1, len(order) + 1)
-    for target in (.9, .95, .98, .99):
-        good = np.nonzero(precision >= target)[0]
-        k = good[-1] if len(good) else 0
-        print(f"{prompt}: {target:.0%} right from {score[order[k]]:.3f}, finds {same[order[:k + 1]].sum() / same.sum():.0%}")
-    span = np.quantile(score[same], [.2, .35, .5, .65, .8])
-    report(prompt, score, span)
-    report(prompt + " + 1 shared", score, span, shared >= 1)
-    report(prompt + " + 2 shared", score, span, shared >= 2)
-    report(prompt + " + 1 item", score, span, items_n >= 1)
-    report(prompt + " + 2 items", score, span, items_n >= 2)
-    report(prompt + " + rare items 4", score, span, items_rare >= 4)
-    # Everything together, learned on half the stories and tried on the other half.
-    X = np.stack([score, over, np.minimum(items_n, 4), items_rare, np.minimum(names_n, 4), np.minimum(shared, 5)], 1); X = (X - X.mean(0)) / X.std(0); X = np.c_[X, np.ones(len(X))]
-    a, b = story[I] % 2, story[J] % 2
-    learn, tried = (a == 0) & (b == 0), (a == 1) & (b == 1)
-    w = np.zeros(X.shape[1])
-    for _ in range(3000):
-        p = 1 / (1 + np.exp(-X[learn] @ w)); w -= .5 * (X[learn].T @ (p - same[learn]) / learn.sum() + 1e-5 * w)
-    s, y = X[tried] @ w, same[tried]; order = np.argsort(-s); precision = np.cumsum(y[order]) / np.arange(1, len(order) + 1)
-    for target in (.9, .95, .98, .99):
-        good = np.nonzero(precision >= target)[0]; k = good[-1] if len(good) else 0
-        print(f"{prompt}, everything together, unseen stories: {target:.0%} right finds {y[order[:k + 1]].sum() / y.sum():.0%}")
-    print("  weights", np.round(w, 2))
-    report(prompt + " + overlap .08", score, span, over >= .08)
-    print("each language at the middle line:", {l: f"{(hit := (score >= span[2]) & (shared >= 1) & (lang[I] == l)).sum()} pairs, {same[hit].mean():.0%} right" for l in sorted(set(lang))})
-    wrong = [k for k in order if not same[k] and shared[k] >= 1][:25]
-    for k in wrong: print(f"  {score[k]:.3f} {over[k]:.2f} [{rows[I[k]]['lang']}] {rows[I[k]]['title'][:110]}  ||  {rows[J[k]]['title'][:110]}")
-    if prompt == list(parts[0]["vectors"])[-1]:
-        # The closest calls for a language model: the best-placed pairs, from sure to doubtful.
-        best = np.nonzero(tried)[0][np.argsort(-s)]
-        picked = [int(best[k]) for k in np.unique(np.linspace(0, min(len(best) - 1, 3 * y.sum()), 160).astype(int))]
-        json.dump([{"a": rows[I[k]]["title"], "b": rows[J[k]]["title"], "lang": rows[I[k]]["lang"], "same": bool(same[k]), "place": n} for n, k in enumerate(picked)], open(f"{folder}/pairs.json", "w"))
+# Learned on a random half of the stories, tried on the other half, twenty times.
+def table(kinds): return np.stack([score, *(np.minimum(f, top) for k in kinds for f, top in zip(feature[k], (5, 25, 1)))], 1)
+sets = {"meaning and words": ["words"], "+ names": ["words", "names"], "+ best known item": ["words", "known"], "+ fitting item": ["words", "fitting"], "+ names and item": ["words", "names", "fitting"]}
+near = score >= np.quantile(score[same], .02)   # far pairs are never of one story; leaving them out keeps this quick
+result = {name: [] for name in sets}
+for turn in range(20):
+    half = np.random.default_rng(turn).random(story.max() + 1) < .5
+    learn, tried = half[story[I]] & half[story[J]] & near, ~half[story[I]] & ~half[story[J]]
+    for name, kinds in sets.items():
+        X = table(kinds); m, d = X[learn].mean(0), X[learn].std(0) + 1e-9; X = np.c_[(X - m) / d, np.ones(len(X))]
+        w = np.zeros(X.shape[1]); A, y = X[learn], same[learn]
+        for _ in range(12):
+            p = 1 / (1 + np.exp(-A @ w)); w += np.linalg.solve((A * (p * (1 - p))[:, None]).T @ A + 1e-3 * np.eye(len(w)), A.T @ (y - p) - 1e-3 * w)
+        s, t = np.where(near[tried], X[tried] @ w, -99), same[tried]; order = np.argsort(-s); precision = np.cumsum(t[order]) / np.arange(1, len(order) + 1)
+        result[name].append([t[order[:(np.nonzero(precision >= target)[0][-1] + 1)]].sum() / t.sum() if (precision >= target).any() else 0 for target in (.95, .98, .99)])
+base = np.array(result["meaning and words"])
+for name, found in result.items():
+    found = np.array(found); print(f"LEARNED {name:22} finds at 95/98/99% right:", np.round(found.mean(0), 3), "better than words in", (found > base).sum(0), "of 20")
+print("each language, live rule vs .90 and rare fitting 6:", {l: [int(((lang[I] == l) & same).sum())] + [f"{(h & same & (lang[I] == l)).sum()}/{(h & ~same & (lang[I] == l)).sum()}" for h in ((score >= .94) & (feature["words"][0] >= 2), (score >= .9) & (feature["fitting"][1] >= 6))] for l in sorted(set(lang))})
+wrong = [k for k in np.argsort(-score) if not same[k] and feature["fitting"][1][k] >= 6 and score[k] >= .88][:20]
+print("WRONG by the item rule")
+for k in wrong: print(f"  {score[k]:.3f} {rows[I[k]]['title'][:95]} || {rows[J[k]]['title'][:95]}")
+
+# Across languages nobody grouped them for us: the pairs an item rule would join, to judge by hand.
+bag = bags["fitting"]; often = Counter(x for b in bag for x in b); far = (V[X1] * V[X2]).sum(1)
+rare = np.array([sum(log(len(rows) / often[x]) for x in bag[i] & bag[j] if x in title) for i, j in zip(X1, X2)])
+print("ACROSS LANGUAGES", {f"{c} and rare {r}": int(((far >= c) & (rare >= r)).sum()) for c in (.82, .86, .9) for r in (4, 6, 9)}, "close without any shared item", {c: int(((far >= c) & (rare == 0)).sum()) for c in (.86, .9, .94)})
+for low, high in ((.9, 2), (.86, .9), (.82, .86)):
+    picked = [k for k in np.nonzero((far >= low) & (far < high) & (rare >= 6))[0]]; random.seed(3)
+    print(f"  from {low}:")
+    for k in random.sample(picked, min(30, len(picked))): print(f"  {far[k]:.3f} {rare[k]:.0f} [{lang[X1[k]]}] {rows[X1[k]]['title'][:95]} || [{lang[X2[k]]}] {rows[X2[k]]['title'][:95]}")
