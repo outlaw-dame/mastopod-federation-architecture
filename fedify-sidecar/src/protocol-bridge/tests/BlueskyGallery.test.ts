@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { AtprotoWriteGatewayPort } from "../adapters/AtprotoWriteGatewayPort.js";
 import { AtprotoAttachmentMediaResolver } from "../runtime/AtprotoAttachmentMediaResolver.js";
 import { AtprotoToCanonicalTranslator } from "../atproto/AtprotoToCanonicalTranslator.js";
-import { picturesEmbed } from "../projectors/atproto/post-shared.js";
+import { linkedGifEmbed, picturesEmbed } from "../projectors/atproto/post-shared.js";
 import { checkBlobConstraints, findBlobRefs } from "../../at-adapter/blob/AtBlobConstraints.js";
 import { mediaItemsFromAtprotoPost } from "../../search/models/PublicContentMedia.js";
 
@@ -18,12 +18,12 @@ function setup(size: { width?: number; height?: number }, stored: Record<string,
   const gateway = { createRecord: vi.fn().mockResolvedValue({}), putRecord: vi.fn().mockResolvedValue({}), deleteRecord: vi.fn() };
   const uploads = { ensureSizedRendition: vi.fn(async () => ({ blob: blob(), ...size })), ensureRendition: vi.fn() };
   const resolver = new AtprotoAttachmentMediaResolver({ resolve: async () => ({ mimeType: "image/jpeg", bytes: new Uint8Array([1]) }) } as never, uploads as never);
-  const recordReader = { getRecord: async () => stored && { did: DID, collection: "app.bsky.feed.post", rkey: "post12345", uri: `at://${DID}/app.bsky.feed.post/post12345`, cid: "bafystored", value: stored, indexedAt: "2026-12-01T10:00:00.000Z" } };
+  const recordReader = { getRecord: async () => stored && { did: DID, collection: "app.bsky.feed.post", rkey: "3lbnaqzyxwv2k", uri: `at://${DID}/app.bsky.feed.post/3lbnaqzyxwv2k`, cid: "bafystored", value: stored, indexedAt: "2026-12-01T10:00:00.000Z" } };
   return { gateway, port: new AtprotoWriteGatewayPort(gateway as never, accountResolver as never, { attachmentMediaResolver: resolver, recordReader: recordReader as never }) };
 }
 
 const command = (kind: "createRecord" | "updateRecord", hints: unknown[], embed?: unknown) => ({
-  kind, collection: "app.bsky.feed.post", repoDid: DID, rkey: "post12345",
+  kind, collection: "app.bsky.feed.post", repoDid: DID, rkey: "3lbnaqzyxwv2k",
   record: { $type: "app.bsky.feed.post", text: "Trip", createdAt: "2026-12-27T10:00:00.000Z", ...(embed ? { embed } : {}) }, attachmentMediaHints: hints,
 }) as never;
 
@@ -81,5 +81,33 @@ describe("posts with more than four pictures on Bluesky", () => {
 
     embed.items[5]!.image = blob(2_000_001);
     expect(checkBlobConstraints(findBlobRefs("app.bsky.feed.post", record))).toMatchObject([{ path: "embed.items[5].image", reason: "size" }]);
+  });
+});
+
+describe("a GIF picked from a library", () => {
+  const gif = { attachmentId: "g", mediaType: "image/gif", url: "https://static.klipy.com/ii/abc/cat.gif", alt: "A cat waves", width: 498.4, height: 280 };
+  const embed = linkedGifEmbed([...pictures(1), gif]);
+
+  it("goes to Bluesky as a link to the library, so its file is never copied", () => {
+    expect(embed).toEqual({ $type: "app.bsky.embed.external", external: { uri: "https://static.klipy.com/ii/abc/cat.gif?hh=280&ww=498", title: "A cat waves", description: "Alt: A cat waves" } });
+    expect(linkedGifEmbed([{ ...gif, alt: null }])).toMatchObject({ external: { title: "GIF", description: "" } });
+  });
+
+  it("is any other file everywhere else, and gives way to a video", () => {
+    for (const url of ["https://pod.example/cat.gif", "https://evilklipy.com/cat.gif", "http://static.klipy.com/cat.gif", "https://klipy.com/gifs/cat"]) expect(linkedGifEmbed([{ ...gif, url }])).toBeNull();
+    expect(linkedGifEmbed([gif, { attachmentId: "v", mediaType: "video/mp4", url: "https://pod.example/a.mp4" }])).toBeNull();
+  });
+
+  it("can have its description changed, alone or beside a quoted post", async () => {
+    const { external } = embed as { external: Record<string, unknown> };
+    const old = { $type: "app.bsky.embed.external", external: { ...external, title: "GIF", description: "", thumb: blob() } };
+    const record = { $type: "app.bsky.embed.record", record: { uri: "at://did:plc:bob/app.bsky.feed.post/3k", cid: "bafyq" } };
+    const quoting = (media: unknown) => ({ $type: "app.bsky.embed.recordWithMedia", record, media });
+    for (const [stored, next] of [[old, embed], [quoting(old), quoting(embed)]]) {
+      const { gateway, port } = setup({}, { $type: "app.bsky.feed.post", text: "Trip", createdAt: "2026-12-01T10:00:00.000Z", embed: stored });
+      await port.apply([command("updateRecord", [], next)]);
+      const written = gateway.putRecord.mock.calls[0]![0].record.embed;
+      expect((written.media ?? written).external).toEqual({ ...external, thumb: blob() });
+    }
   });
 });

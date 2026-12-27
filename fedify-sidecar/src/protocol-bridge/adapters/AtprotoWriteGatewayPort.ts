@@ -606,7 +606,7 @@ function keepStoredEmbed(
       ? toPlainObject(nextEmbed["external"])?.["uri"]
       : undefined;
     return !nextMedia && typeof storedUri === "string" && storedUri === nextUri
-      ? { kind: "kept", embed: stored }
+      ? { kind: "kept", embed: withGifAlt(stored, nextEmbed) }
       : { kind: "changed" };
   }
 
@@ -617,7 +617,11 @@ function keepStoredEmbed(
   }
 
   if (storedType === "app.bsky.embed.recordWithMedia") {
-    const media = keepStoredMedia(toPlainObject(stored["media"]), nextMedia);
+    const storedMedia = toPlainObject(stored["media"]);
+    const nextMediaEmbed = toPlainObject(nextEmbed?.["media"]);
+    const media = storedMedia?.["$type"] === "app.bsky.embed.external"
+      ? externalUri(storedMedia) !== null && externalUri(storedMedia) === externalUri(nextMediaEmbed) ? withGifAlt(storedMedia, nextMediaEmbed) : null
+      : keepStoredMedia(storedMedia, nextMedia);
     return media && quotedUri(stored) !== null && quotedUri(stored) === quotedUri(nextEmbed)
       ? { kind: "kept", embed: { ...stored, media } }
       : { kind: "changed" };
@@ -628,6 +632,19 @@ function keepStoredEmbed(
   }
   const media = keepStoredMedia(stored, nextMedia);
   return media ? { kind: "kept", embed: media } : { kind: "changed" };
+}
+
+function externalUri(embed: Record<string, unknown> | null): string | null {
+  const uri = embed?.["$type"] === "app.bsky.embed.external" ? toPlainObject(embed["external"])?.["uri"] : null;
+  return typeof uri === "string" ? uri : null;
+}
+
+/** A link to a GIF says the GIF's alt text, so an edit of that text shows; any other card stays as it was. */
+function withGifAlt(stored: Record<string, unknown>, next: Record<string, unknown> | null): Record<string, unknown> {
+  const card = toPlainObject(stored["external"]);
+  const nextCard = toPlainObject(next?.["external"]);
+  if (!card || !nextCard || !/\.gif(?:\?|$)/i.test(String(card["uri"]))) return stored;
+  return { ...stored, external: { ...card, title: nextCard["title"], description: nextCard["description"] } };
 }
 
 interface NextMedia {

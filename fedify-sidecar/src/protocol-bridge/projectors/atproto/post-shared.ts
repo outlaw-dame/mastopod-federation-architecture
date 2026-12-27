@@ -139,6 +139,35 @@ export function buildExternalLinkEmbed(
   };
 }
 
+/** GIF libraries, whose terms (Klipy's, for one) want their files loaded from them and never copied. */
+const GIF_LIBRARIES = /(?:^|\.)(?:klipy\.com|tenor\.com|giphy\.com)$/i;
+
+/**
+ * The embed for a GIF picked from a library: a link to it, which is how Bluesky's own app posts one and plays it. A
+ * video beside it goes out instead; pictures beside it are left out, because a post has one embed.
+ */
+export function linkedGifEmbed(attachments: readonly CanonicalAttachment[]): Record<string, unknown> | null {
+  if (attachments.some((attachment) => attachment.mediaType.toLowerCase().startsWith("video/"))) return null;
+  for (const attachment of attachments) {
+    if (attachment.mediaType.toLowerCase() !== "image/gif" || !attachment.url) continue;
+    const url = normalizeHttpUrl(attachment.url);
+    if (!url || !url.startsWith("https://")) continue;
+    const link = new URL(url);
+    if (!GIF_LIBRARIES.test(link.hostname) || !/\.gif$/i.test(link.pathname)) continue;
+    // Its shape, in the parameters the app's own picker writes.
+    if (attachment.width && attachment.height) {
+      link.searchParams.set("hh", String(Math.floor(attachment.height)));
+      link.searchParams.set("ww", String(Math.floor(attachment.width)));
+    }
+    const alt = normalizeAltText(attachment.alt);
+    return {
+      $type: "app.bsky.embed.external",
+      external: { uri: link.href, title: alt.slice(0, 300) || "GIF", description: alt ? `Alt: ${alt}` : "" },
+    };
+  }
+  return null;
+}
+
 /** Bluesky's own app takes this many pictures in a post (the gallery lexicon's advice to clients; its ceiling is 20). */
 export const AT_MAX_PICTURES = 10;
 /** app.bsky.embed.images holds up to four; more go in a gallery. */

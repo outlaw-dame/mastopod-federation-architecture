@@ -21,6 +21,7 @@ import {
   deriveArticleTeaserRkey,
   deriveProjectedPostRkey,
   fitAtPostText,
+  linkedGifEmbed,
   selectPreferredAtMediaAttachments,
   toAttachmentMediaHints,
   buildAtReplyRef,
@@ -121,12 +122,13 @@ export class PostCreateToAtProjector implements CanonicalProjector<AtProjectionC
       postRecord["reply"] = replyRef;
     }
 
-    const mediaSelection = selectPreferredAtMediaAttachments(intent.content.attachments);
+    const gif = linkedGifEmbed(intent.content.attachments);
+    const mediaSelection = selectPreferredAtMediaAttachments(gif ? [] : intent.content.attachments);
     const videoEmbed = buildVideoEmbedFromAttachments(mediaSelection.attachments);
     const imageEmbed = buildImageEmbedFromAttachments(mediaSelection.attachments);
     const externalEmbed = buildExternalLinkEmbed(intent.content.linkPreview);
     const quoteRecord = await resolveQuotedRecordRef(intent, ctx, warnings);
-    let mediaEmbed: Record<string, unknown> | null = null;
+    let mediaEmbed = gif;
     if (mediaSelection.kind === "video") {
       if (videoEmbed) {
         mediaEmbed = videoEmbed;
@@ -212,7 +214,7 @@ export class PostCreateToAtProjector implements CanonicalProjector<AtProjectionC
     }
 
     // Media the gateway attaches later (from attachment hints) counts as media too.
-    applyAtContentSafety(postRecord, intent, mediaSelection.kind !== null, warnings);
+    applyAtContentSafety(postRecord, intent, gif !== null || mediaSelection.kind !== null, warnings);
 
     const postRkey = intent.content.kind === "article"
       ? deriveArticleTeaserRkey(articleRkey!)
@@ -227,7 +229,7 @@ export class PostCreateToAtProjector implements CanonicalProjector<AtProjectionC
         intent.content.kind === "article"
           ? articleTeaserCanonicalRefId(intent.object.canonicalObjectId)
           : intent.object.canonicalObjectId,
-      linkPreviewThumbUrlHint: intent.content.linkPreview?.thumbUrl ?? null,
+      linkPreviewThumbUrlHint: gif ? null : intent.content.linkPreview?.thumbUrl ?? null,
       ...(mediaSelection.kind
         ? { attachmentMediaHints: toAttachmentMediaHints(mediaSelection.attachments) }
         : {}),

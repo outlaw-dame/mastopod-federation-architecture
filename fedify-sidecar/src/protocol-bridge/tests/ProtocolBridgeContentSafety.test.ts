@@ -481,3 +481,44 @@ describe("content warnings are plain text, read as HTML only from an ActivityPub
     expect(intent.content.contentSafety).toBeUndefined();
   });
 });
+
+describe("every mix of files, alt text, a sensitive mark and a content warning", () => {
+  const file = (type: string, mediaType: string, url: string) => ({ type, mediaType, url });
+  const picture = file("Image", "image/png", "https://pod.example/1.png");
+  const video = file("Video", "video/mp4", "https://pod.example/1.mp4");
+  const sound = file("Audio", "audio/ogg", "https://pod.example/1.ogg");
+  const gif = file("Image", "image/gif", "https://static.klipy.com/ii/1/cat.gif");
+  /** What Bluesky gets: which files the write gateway attaches, or the link to the GIF. */
+  const mixes: Array<[string, ReturnType<typeof file>[], string[] | "gif"]> = [
+    ["a picture", [picture], ["image/png"]],
+    ["ten pictures", Array.from({ length: 10 }, (_, index) => ({ ...picture, url: `https://pod.example/${index}.png` })), Array(10).fill("image/png")],
+    ["a video", [video], ["video/mp4"]],
+    ["pictures, videos and sound", [picture, video, sound, { ...video, url: "https://pod.example/2.mp4" }], ["video/mp4"]],
+    ["GIFs from the library", [gif, { ...gif, url: "https://static.klipy.com/ii/2/dog.gif" }], "gif"],
+    ["a GIF beside pictures", [picture, gif], "gif"],
+    ["sound", [sound], []],
+  ];
+  const cases = mixes.flatMap(([name, files, expected]) => [true, false].flatMap((alt) => [true, false].flatMap((sensitive) => [true, false].map((warned) =>
+    ({ name, files, expected, alt, sensitive, warned })))));
+
+  it.each(cases)("$name: alt $alt, sensitive $sensitive, warning $warned", async ({ files, expected, alt, sensitive, warned }) => {
+    const intent = await translateAp(apCreate({
+      sensitive, ...(warned ? { summary: "Loud" } : {}),
+      attachment: files.map((entry, index) => ({ ...entry, ...(alt ? { name: `File ${index + 1}` } : {}) })),
+    }));
+    const { post, projected } = await projectAt(intent);
+    const hints = projected.commands[0]!.attachmentMediaHints ?? [];
+    if (expected === "gif") {
+      const place = files.findIndex((entry) => entry.mediaType === "image/gif") + 1;
+      expect(hints).toEqual([]);
+      expect(post["embed"]).toEqual({ $type: "app.bsky.embed.external", external: { uri: files[place - 1]!.url, title: alt ? `File ${place}` : "GIF", description: alt ? `Alt: File ${place}` : "" } });
+    } else {
+      expect(hints.map((hint) => hint.mediaType)).toEqual(expected);
+      expect(hints.every((hint) => alt ? /^File \d+$/.test(hint.alt ?? "") : !hint.alt)).toBe(true);
+    }
+    expect(String(post["text"]).startsWith("CW: Loud\n\n")).toBe(warned);
+    // Bluesky has no sound, so there is nothing to blur in a post with only that.
+    const blurred = sensitive && expected.length > 0;
+    expect(post["labels"]).toEqual(blurred ? { $type: "com.atproto.label.defs#selfLabels", values: [{ val: "graphic-media" }] } : undefined);
+  });
+});

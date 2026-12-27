@@ -19,6 +19,7 @@ import {
   deriveArticleTeaserRkey,
   fitAtPostText,
   parseAtUri,
+  linkedGifEmbed,
   selectPreferredAtMediaAttachments,
   toAttachmentMediaHints,
   buildAtReplyRef,
@@ -104,12 +105,13 @@ export class PostEditToAtProjector implements CanonicalProjector<AtProjectionCom
         if (facets.length > 0) {
           teaserRecord["facets"] = facets;
         }
-        const teaserMediaSelection = selectPreferredAtMediaAttachments(intent.content.attachments);
+        const teaserGif = linkedGifEmbed(intent.content.attachments);
+        const teaserMediaSelection = selectPreferredAtMediaAttachments(teaserGif ? [] : intent.content.attachments);
         const videoEmbed = buildVideoEmbedFromAttachments(teaserMediaSelection.attachments);
         const imageEmbed = buildImageEmbedFromAttachments(teaserMediaSelection.attachments);
         const externalEmbed = buildExternalLinkEmbed(intent.content.linkPreview);
         const quoteRecord = await resolveQuotedRecordRef(intent, ctx, warnings);
-        let mediaEmbed: Record<string, unknown> | null = null;
+        let mediaEmbed = teaserGif;
         if (teaserMediaSelection.kind === "video") {
           if (videoEmbed) {
             mediaEmbed = videoEmbed;
@@ -193,7 +195,7 @@ export class PostEditToAtProjector implements CanonicalProjector<AtProjectionCom
         } else if (externalEmbed) {
           teaserRecord["embed"] = externalEmbed;
         }
-        applyAtContentSafety(teaserRecord, intent, teaserMediaSelection.kind !== null, warnings);
+        applyAtContentSafety(teaserRecord, intent, teaserGif !== null || teaserMediaSelection.kind !== null, warnings);
 
         commands.push({
           kind: "updateRecord",
@@ -201,7 +203,7 @@ export class PostEditToAtProjector implements CanonicalProjector<AtProjectionCom
           repoDid: actor.did,
           rkey: parsedTeaserRef.rkey,
           canonicalRefIdHint: articleTeaserCanonicalRefId(intent.object.canonicalObjectId),
-          linkPreviewThumbUrlHint: intent.content.linkPreview?.thumbUrl ?? null,
+          linkPreviewThumbUrlHint: teaserGif ? null : intent.content.linkPreview?.thumbUrl ?? null,
           ...(teaserMediaSelection.kind
             ? { attachmentMediaHints: toAttachmentMediaHints(teaserMediaSelection.attachments) }
             : {}),
@@ -259,12 +261,13 @@ export class PostEditToAtProjector implements CanonicalProjector<AtProjectionCom
       record["reply"] = replyRef;
     }
 
-    const mediaSelection = selectPreferredAtMediaAttachments(intent.content.attachments);
+    const gif = linkedGifEmbed(intent.content.attachments);
+    const mediaSelection = selectPreferredAtMediaAttachments(gif ? [] : intent.content.attachments);
     const videoEmbed = buildVideoEmbedFromAttachments(mediaSelection.attachments);
     const imageEmbed = buildImageEmbedFromAttachments(mediaSelection.attachments);
     const externalEmbed = buildExternalLinkEmbed(intent.content.linkPreview);
     const quoteRecord = await resolveQuotedRecordRef(intent, ctx, warnings);
-    let mediaEmbed: Record<string, unknown> | null = null;
+    let mediaEmbed = gif;
     if (mediaSelection.kind === "video") {
       if (videoEmbed) {
         mediaEmbed = videoEmbed;
@@ -348,7 +351,7 @@ export class PostEditToAtProjector implements CanonicalProjector<AtProjectionCom
     } else if (externalEmbed) {
       record["embed"] = externalEmbed;
     }
-    applyAtContentSafety(record, intent, mediaSelection.kind !== null, warnings);
+    applyAtContentSafety(record, intent, gif !== null || mediaSelection.kind !== null, warnings);
 
     return {
       kind: "success",
@@ -359,7 +362,7 @@ export class PostEditToAtProjector implements CanonicalProjector<AtProjectionCom
           repoDid: actor.did,
           rkey: primaryRef.rkey,
           canonicalRefIdHint: intent.object.canonicalObjectId,
-          linkPreviewThumbUrlHint: intent.content.linkPreview?.thumbUrl ?? null,
+          linkPreviewThumbUrlHint: gif ? null : intent.content.linkPreview?.thumbUrl ?? null,
           ...(mediaSelection.kind
             ? { attachmentMediaHints: toAttachmentMediaHints(mediaSelection.attachments) }
             : {}),
