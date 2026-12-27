@@ -539,7 +539,7 @@ async function main(argv) {
   const state = {};
   async function step(name, fn) {
     if (SKIP.has(name)) {
-      const line = { step: name, ok: null, unsupported: true, reason: 'the server has no way to do this' };
+      const line = { step: name, ok: null, unsupported: true, reason: 'this server does not support it' };
       results.push(line);
       console.log(JSON.stringify(line));
       return null;

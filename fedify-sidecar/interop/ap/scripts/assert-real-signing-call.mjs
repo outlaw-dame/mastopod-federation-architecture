@@ -192,7 +192,11 @@ for (const row of rows) {
 // The Follow must be signed exactly once. Other deliveries the Pod makes on its own (a new account's
 // profile, for one) are listed in the evidence, not refused: they are not this proof's subject.
 const otherSuccessfulPosts = successfulPostCalls.filter(call => !matches.some(match => match.requestId === call.requestId));
-if (matches.length !== 1) {
+// The sidecar signs RFC 9421 first and, when the server refuses that, signs the same Follow again in the
+// draft-cavage form: one signature, or one of each form, is right; anything else is a duplicate delivery.
+const formats = matches.map(match => match.format);
+const signedOnce = matches.length === 1 || (matches.length === 2 && new Set(formats).size === 2);
+if (!signedOnce) {
   console.error(`expected one plan-bound successful ActivityPods POST signing result for actor=${actorUri} targetHost=${targetHost}; exact=${matches.length} allSuccessfulPosts=${successfulPostCalls.length}`);
   console.error(JSON.stringify({ otherSuccessfulPosts }));
   process.exit(1);
@@ -209,6 +213,7 @@ const evidence = {
   deliveredInboxPaths: [...new Set(matches.map(match => match.targetPath))],
   bodySha256Base64: [...new Set(matches.map(match => match.bodySha256Base64))],
   successfulSigningCalls: matches.length,
+  signatureFormats: formats,
   allSuccessfulPostSigningCalls: successfulPostCalls.length,
   otherSuccessfulPosts,
   signerKeyIds: [...new Set(matches.map(match => match.keyId))],

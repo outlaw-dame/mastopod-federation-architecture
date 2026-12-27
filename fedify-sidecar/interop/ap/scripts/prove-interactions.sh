@@ -74,8 +74,8 @@ case "${TARGET}" in
     FAMILY=mastodon-api; BASE=https://akkoma; SKIP=""
     LOGIN="${USERNAME}"; PASSWORD="${AP_INTEROP_AKKOMA_PASSWORD:-InteropPassword!123}"
     ;;
-  # Misskey has no way to edit a post; its forks Sharkey and Catodon do.
-  misskey) FAMILY=misskey-api; BASE=https://misskey.test; SKIP="server-edit-reaches-pod" ;;
+  # Misskey has no way to edit a post, and ignores edits other servers send; its forks Sharkey and Catodon do both.
+  misskey) FAMILY=misskey-api; BASE=https://misskey.test; SKIP="server-edit-reaches-pod,pod-edit-reaches-server" ;;
   catodon|sharkey) FAMILY=misskey-api; BASE="https://${TARGET_HOST:?TARGET_HOST}"; SKIP="" ;;
   # The threadiverse: the Pod follows the community and posts, replies and votes in it, as the admin does.
   lemmy)
