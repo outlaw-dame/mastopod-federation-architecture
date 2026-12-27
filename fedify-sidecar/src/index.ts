@@ -366,6 +366,7 @@ import { FeedRegistry } from "./feed/FeedRegistry.js";
 import { DefaultPodFeedService } from "./feed/PodFeedService.js";
 import { DefaultPodHydrationService } from "./feed/PodHydrationService.js";
 import { FeedMediaLinker } from "./feed/FeedMediaLinker.js";
+import { registerMediaLinkRoute } from "./feed/mediaLinkRoutes.js";
 import { OpenSearchFeedProvider } from "./feed/OpenSearchFeedProvider.js";
 import { OpenSearchHydrator } from "./feed/OpenSearchHydrator.js";
 import type { FeedDefinition } from "./feed/contracts.js";
@@ -3469,6 +3470,20 @@ async function main() {
         localActorOrigins: localActorOrigins.length > 0
           ? localActorOrigins
           : [process.env["ACTIVITYPODS_URL"] ?? "http://localhost:3000", `https://${config.domain}`],
+      });
+      // Memory keeps fediverse posts itself and asks for their media links here, whether or not feeds are on.
+      registerMediaLinkRoute(app, {
+        token: config.sidecarToken,
+        linker: new FeedMediaLinker({
+          localOrigins: [
+            process.env["ACTIVITYPODS_URL"] || "",
+            ...localActorOrigins,
+            ...(process.env["MEDIA_PUBLIC_ORIGINS"] || "").split(","),
+          ].map((value) => value.trim()).filter(Boolean),
+          pipelineBaseUrl: process.env["MEDIA_PIPELINE_BLOB_BASE_URL"] || undefined,
+          pipelineToken: process.env["MEDIA_PIPELINE_BLOB_TOKEN"] || undefined,
+          logger: { warn: (meta, message) => logger.warn(meta, message) },
+        }),
       });
     }
 
