@@ -35,7 +35,7 @@
 import { createHash } from "node:crypto";
 import type { RemoteFetchRefusal, RemoteFetchRequest, RemoteFetchResult } from "../remote-fetch/RemoteFetchService.js";
 
-export const RELAY_HYDRATABLE_OBJECT_TYPES: ReadonlySet<string> = new Set(["Note", "Article", "Page"]);
+export const RELAY_HYDRATABLE_OBJECT_TYPES: ReadonlySet<string> = new Set(["Note", "Article", "Page", "Video", "Audio"]);
 
 const AS_PUBLIC = new Set(["https://www.w3.org/ns/activitystreams#Public", "as:Public", "Public"]);
 

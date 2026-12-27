@@ -62,7 +62,7 @@ import {
   type OriginEngagementCounts,
 } from "./apRefs.js";
 
-export const CONVERSATION_POST_TYPES: ReadonlySet<string> = new Set(["Note", "Article", "Page", "Question"]);
+export const CONVERSATION_POST_TYPES: ReadonlySet<string> = new Set(["Note", "Article", "Page", "Question", "Video", "Audio"]);
 const AS_PUBLIC = new Set(["https://www.w3.org/ns/activitystreams#Public", "as:Public", "Public"]);
 const CARRIER_ACTIVITY_TYPES = new Set(["Create", "Update", "Add"]);
 const TRANSIENT_REFUSALS = new Set(["rate-limited", "signing-failed", "timeout", "network"]);

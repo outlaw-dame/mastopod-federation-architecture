@@ -5,7 +5,7 @@ import { reviewPublicVideo } from '../processing/localVisualReview';
 import { parseSafetySignals, serializeSafetySignals } from '../adapters/safetySignals';
 import { config } from '../config/config';
 import { assertVideoFileWithinLimits, processVideoFile, stripVideoContainerMetadata, videoExtensionForMime } from '../processing/video';
-import { convertGifToMp4 } from '../processing/gifVideo';
+import { convertGifToMp4, isSilentLoop } from '../processing/gifVideo';
 import { enqueue } from '../queue/producer';
 import { runSecureWorker } from '../queue/secureWorker';
 import { rename } from 'node:fs/promises';
@@ -60,7 +60,6 @@ runSecureWorker({
       // An animated GIF routed here (presentation "gif") becomes a silent
       // H.264 MP4 first; that MP4, written with no metadata, is the original.
       const fromGif = message.mimeType === 'image/gif';
-      const presentation = fromGif ? 'gif' : '';
       if (fromGif) {
         const convertedPath = path.join(scratchDir, 'source-gif.mp4');
         await convertGifToMp4(inputPath, convertedPath).catch((error: unknown) => {
@@ -104,6 +103,7 @@ runSecureWorker({
       }
 
       const processed = await processVideoFile(sourcePath, sourceMimeType);
+      const presentation = fromGif || (isRemoteOwner(message.ownerId) && await isSilentLoop(sourcePath)) ? 'gif' : '';
       const localSignals = await reviewPublicVideo(sourcePath, message.visibility === 'public' ? 'public' : 'private');
       const publicSignals = message.visibility === 'public' ? serializeSafetySignals([...localSignals, ...parseSafetySignals(message.signals)], config.maxSignalPayloadBytes) : '[]';
 

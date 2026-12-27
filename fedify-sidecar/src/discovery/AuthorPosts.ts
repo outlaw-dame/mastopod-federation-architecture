@@ -45,6 +45,7 @@ const CONCURRENCY = 6;
 const MAX_PINNED = 6;
 /** Mastodon allows 10 featured hashtags. */
 const MAX_FEATURED_TAGS = 10;
+const AT_POST_PATTERN = /^at:\/\/did:(?:plc|web):[a-zA-Z0-9._:%-]{1,2000}\/app\.bsky\.feed\.post\/[a-zA-Z0-9._:~-]{1,512}$/u;
 
 export interface AuthorPostsAnswer {
   /** Addresses listed just now, newest first. They reach the app one by one over the next seconds. Empty when nothing had to be listed. */
@@ -120,6 +121,14 @@ export class AuthorPosts {
     }).finally(() => this.featuring.delete(key));
     this.featuring.set(key, run);
     return run;
+  }
+
+  /** Has single posts taken in by their address: the ones other posts quote. How many are on their way. */
+  bringPosts(uris: string[]): number {
+    const posts = [...new Set(uris)].flatMap((uri): Array<Pick<PopularPost, "protocol" | "uri">> =>
+      AT_POST_PATTERN.test(uri) ? [{ protocol: "at", uri }] : httpsUrl(uri) ? [{ protocol: "ap", uri }] : []);
+    void this.bringAll(posts);
+    return posts.length;
   }
 
   private async readFeatured(id: string): Promise<FeaturedAnswer> {
@@ -314,12 +323,16 @@ export class AuthorPosts {
 
   private async take(id: string, uris: string[]): Promise<void> {
     const protocol = DID_PATTERN.test(id) ? "at" as const : "ap" as const;
-    const waiting = [...uris];
+    await this.bringAll(uris.map((uri) => ({ protocol, uri })));
+  }
+
+  private async bringAll(posts: Array<Pick<PopularPost, "protocol" | "uri">>): Promise<void> {
+    const waiting = [...posts];
     await Promise.all(Array.from({ length: CONCURRENCY }, async () => {
-      for (let uri = waiting.shift(); uri !== undefined; uri = waiting.shift()) {
+      for (let post = waiting.shift(); post !== undefined; post = waiting.shift()) {
         try {
           if (!(await this.room())) return;
-          if (await this.deps.bring({ protocol, uri })) await this.count();
+          if (await this.deps.bring(post)) await this.count();
         } catch {
           // One post that can't be read never stops the others.
         }

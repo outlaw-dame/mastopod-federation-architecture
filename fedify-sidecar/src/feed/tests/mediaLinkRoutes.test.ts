@@ -49,6 +49,33 @@ describe("POST /internal/media/links", () => {
     expect(response.json()).toEqual({ items: [] });
   });
 
+  it("says which videos are GIFs, asking again only for those the pipeline hasn't fetched", async () => {
+    let now = 1_000_000;
+    let known: Record<string, string> = { "https://remote.example/gif.mp4": "gif" };
+    const fetchImpl = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const { items } = JSON.parse(String(init?.body)) as { items: Array<{ url: string; kind?: string }> };
+      return Response.json({ items: items.map(({ url, kind }) => ({ url, link: "https://media.example/media/proxy/x", ...(kind && known[url] ? { presentation: known[url] } : {}) })) });
+    });
+    const app = Fastify();
+    registerMediaLinkRoute(app, {
+      token: "secret",
+      linker: new FeedMediaLinker({ localOrigins: [], pipelineBaseUrl: "http://pipeline", pipelineToken: "token", fetchImpl: fetchImpl as unknown as typeof fetch, now: () => now }),
+    });
+    const ask = async () => (await app.inject({
+      method: "POST", url: "/internal/media/links", headers: { authorization: "Bearer secret" },
+      payload: { items: ["gif", "later"].map(name => ({ url: `https://remote.example/${name}.mp4`, kind: "video" })) },
+    })).json().items.map((item: { presentation?: string }) => item.presentation);
+
+    expect(await ask()).toEqual(["gif", undefined]);
+    expect(await ask()).toEqual(["gif", undefined]);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    known = { "https://remote.example/later.mp4": "video" };
+    now += 61_000;
+    expect(await ask()).toEqual(["gif", "video"]);
+    expect(await ask()).toEqual(["gif", "video"]);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
   it("gives no link for an author it can't sign for", async () => {
     const { ask, fetchImpl } = appWith(() => new Response(null, { status: 200 }));
     expect((await ask({ items: [{ url: "https://remote.example/a.jpg", account: "" }, { url: "https://remote.example/b.jpg", account: 7 }] })).json()).toEqual({ items: [] });

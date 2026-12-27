@@ -411,7 +411,7 @@ function extractNoteObject(activity: unknown): Record<string, unknown> | null {
 
   // Bare Note / Article / etc. with a replies property.
   const type = act["type"];
-  const noteTypes = new Set(["Note", "Article", "Page", "Question"]);
+  const noteTypes = new Set(["Note", "Article", "Page", "Question", "Video", "Audio"]);
   if (typeof type === "string" && noteTypes.has(type)) {
     return act;
   }

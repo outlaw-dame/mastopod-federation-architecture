@@ -17,7 +17,7 @@ import { IdentityAliasResolver } from '../identity/IdentityAliasResolver.js';
 import { SearchDocIdStrategy } from '../identity/SearchDocIdStrategy.js';
 import { readOriginEngagementCounts, type OriginEngagementCounts } from '../../federation/conversation-backfill/apRefs.js';
 import { apContentSafety } from '../models/PublicContentSafety.js';
-import { mediaItemsFromActivityPub } from '../models/PublicContentMedia.js';
+import { MAX_INDEXED_MEDIA_ITEMS, isMediaPost, mediaItemsFromActivityPub, ownMediaItem, pageOfPost } from '../models/PublicContentMedia.js';
 import { EventPublisher } from '../../core-domain/events/CoreIdentityEvents.js';
 import { extractHashtagsFromActivityPubTags, extractHashtagsFromText } from '../../utils/hashtags.js';
 import {
@@ -32,7 +32,7 @@ import {
 
 export class ApSearchProjector {
   /** Object types indexed from a Tier 2 hydrated relay Announce. */
-  static readonly ANNOUNCE_OBJECT_TYPES: ReadonlySet<string> = new Set(['Note', 'Article', 'Page']);
+  static readonly ANNOUNCE_OBJECT_TYPES: ReadonlySet<string> = new Set(['Note', 'Article', 'Page', 'Video', 'Audio']);
 
   constructor(
     private readonly identityResolver: IdentityAliasResolver,
@@ -178,7 +178,11 @@ export class ApSearchProjector {
 
     // Extract media
     const attachments = Array.isArray(object.attachment) ? object.attachment : (object.attachment ? [object.attachment] : []);
-    const mediaCount = attachments.length;
+    // A PeerTube video or a Funkwhale sound is itself the media.
+    const itself = isMediaPost(object);
+    const mediaCount = attachments.length + (itself ? 1 : 0);
+    const own = itself ? ownMediaItem(object) : null;
+    const page = pageOfPost(object);
 
     // Extract reply
     const inReplyTo = typeof object.inReplyTo === 'string' ? object.inReplyTo : object.inReplyTo?.id;
@@ -214,10 +218,10 @@ export class ApSearchProjector {
       },
       content: {
         text,
-        ...(object.type === 'Article' || object.type === 'Page' ? { kind: 'article' as const } : {}),
+        ...(object.type === 'Article' || object.type === 'Page' || itself ? { kind: 'article' as const } : {}),
         ...(typeof object.name === 'string' && object.name.trim() ? { title: this.stripHtml(object.name).slice(0, 500) } : {}),
         ...(typeof object.summary === 'string' && object.summary.trim() ? { summary: this.stripHtml(object.summary).slice(0, 2048) } : {}),
-        ...(typeof object.url === 'string' ? { url: object.url } : {}),
+        ...(page ? { url: page } : {}),
         sourceSafety: apContentSafety(object),
         createdAt: object.published || activity.published || new Date().toISOString(),
         langs: object.contentMap ? Object.keys(object.contentMap) : undefined,
@@ -233,7 +237,7 @@ export class ApSearchProjector {
       media: {
         hasMedia: mediaCount > 0,
         mediaCount,
-        items: mediaItemsFromActivityPub(object.attachment)
+        items: [...(own ? [own] : []), ...mediaItemsFromActivityPub(object.attachment)].slice(0, MAX_INDEXED_MEDIA_ITEMS)
       },
       indexedAt: new Date().toISOString()
     };
