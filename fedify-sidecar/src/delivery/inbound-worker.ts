@@ -2671,11 +2671,18 @@ export class InboundWorker {
    */
   async passOwnPost(post: Record<string, unknown>, counts: PodCounts, options: { onlyIfKnown: boolean }): Promise<boolean> {
     const verdict = typeof post["id"] === "string" ? verifyOriginPost(post["id"], post) : null;
+    if (options.onlyIfKnown) {
+      // A Pod keeps no audience on a post that an app sent without its Create. It was read without any rights, and only
+      // the counts of a post Memory shows already are sent, so not saying is no reason to leave it out; a narrower audience is.
+      const unaddressed = verdict?.ok === false && verdict.reason === "not-public" && post["to"] === undefined && post["cc"] === undefined;
+      if (!verdict?.ok && !unaddressed) return false;
+      const { id, type, attributedTo } = post;
+      return this.forwardToMemory({ type: "Create", object: { id, type, attributedTo } }, { requestId: `counts:${String(id)}`, source: "own-post", counts, onlyIfKnown: true });
+    }
     if (!verdict?.ok) return false;
     const requestId = `own:${verdict.post.objectId}`;
-    // Counts alone add no post, so there is nothing to screen.
-    if (!options.onlyIfKnown && await this.conversationBackfillSink(requestId).screen(verdict.post)) return false;
-    return this.forwardToMemory(originFetchedCreate(verdict.post), { requestId, source: "own-post", counts, onlyIfKnown: options.onlyIfKnown });
+    if (await this.conversationBackfillSink(requestId).screen(verdict.post)) return false;
+    return this.forwardToMemory(originFetchedCreate(verdict.post), { requestId, source: "own-post", counts });
   }
 
   /** Whether readPost, or a backfill, passed a post on recently. */
