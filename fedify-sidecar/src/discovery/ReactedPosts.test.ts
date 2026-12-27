@@ -28,7 +28,7 @@ describe("the post a reaction is about", () => {
 
   it("never throws into what handles the activity", async () => {
     const warn = vi.fn();
-    const posts = new ReactedPosts({ eval: async () => { throw new Error("down"); }, zmscore: async () => [], zrevrange: async () => [] }, { logger: { warn } });
+    const posts = new ReactedPosts({ eval: async () => { throw new Error("down"); }, set: async () => "OK", getdel: async () => null, zmscore: async () => [], zrevrange: async () => [] }, { logger: { warn } });
     await posts.observe({ type: "Like", object: POST }, BO);
     expect(warn).toHaveBeenCalledOnce();
   });
@@ -110,6 +110,15 @@ describe.skipIf(!url)("with Valkey", () => {
     await posts.observe({ type: "Announce", object: "https://m.example/1" }, "https://pod.example/p1", { here: true });
     await posts.observe({ type: "Like", object: "https://m.example/1" }, "https://m.example/users/cy");
     expect(await posts.byOurs(["https://m.example/2", "https://m.example/1"])).toEqual(new Map([["https://m.example/1", 2]]));
+    // One is taken back in a later window, and a post whose only like was has none.
+    await posts.observe({ type: "Undo", object: { type: "Like", object: "https://m.example/1" } }, "https://pod.example/p1", { here: true });
+    await posts.observe({ type: "Undo", object: { type: "Announce", object: "https://m.example/1" } }, "https://m.example/users/cy");
+    // A Pod names a reaction it undoes only by its address; either may come by twice.
+    const id = "https://pod.example/p1/data/9";
+    for (let i = 0; i < 2; i++) await posts.observe({ id, type: "Like", object: "https://m.example/3" }, "https://pod.example/p1", { here: true });
+    expect(await posts.byOurs(["https://m.example/3"])).toEqual(new Map([["https://m.example/3", 1]]));
+    for (let i = 0; i < 2; i++) await posts.observe({ type: "Undo", object: id }, "https://pod.example/p1", { here: true });
+    expect(await posts.byOurs(["https://m.example/3", "https://m.example/1"])).toEqual(new Map([["https://m.example/1", 1]]));
     expect(await redis.ttl((await redis.keys("discovery:reacted-posts:v1:*"))[0]!)).toBeGreaterThan(47 * 3600);
     now += 48 * 3_600_000;
     expect(await posts.top(10)).toEqual([]);

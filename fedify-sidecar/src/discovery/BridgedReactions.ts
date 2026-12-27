@@ -21,6 +21,9 @@ import { originalOfBridgedPost } from "./CrossNetwork.js";
 /** One page of a public list, and where it goes on. */
 export type ListGet = (url: string) => Promise<{ body: unknown; next: string | null }>;
 
+/** The server was asked enough for now: what it lists stays unknown until later. */
+export class ListRefused extends Error {}
+
 /** Reactions both networks count, of each kind; null when it could not be read. */
 export interface SharedReactions { likes: number | null; shares: number | null; replies: number | null }
 
@@ -28,6 +31,8 @@ const MAX_PAGES = 5;
 const AT_PAGE = 100;
 const AP_PAGE = 80;
 const KEEP_SECONDS = 30 * 60;
+/** For an answer without what the fediverse server lists. */
+const KEEP_PART_SECONDS = 5 * 60;
 const BRIDGED_LABEL = "bridged-from-bridgy-fed-activitypub";
 const MASTODON_POST = /\/statuses\/(\d{1,30})$/u;
 
@@ -64,24 +69,30 @@ export class BridgedReactions {
     if (kept) {
       try { return JSON.parse(kept) as SharedReactions; } catch { /* read again */ }
     }
+    let part = false;
+    const missed = () => { part = true; };
     const [likes, shares, replies] = await Promise.all([
-      this.sum(this.onAt("app.bsky.feed.getLikes", atUri, "likes", (like) => record(like)?.["actor"]), this.onAp(apUri, "favourited_by")),
-      this.sum(this.onAt("app.bsky.feed.getRepostedBy", atUri, "repostedBy", (actor) => actor), this.onAp(apUri, "reblogged_by")),
-      this.sum(this.repliesOnAt(atUri), this.repliesOnAp(apUri)),
+      this.sum(this.onAt("app.bsky.feed.getLikes", atUri, "likes", (like) => record(like)?.["actor"]), this.onAp(apUri, "favourited_by", missed), missed),
+      this.sum(this.onAt("app.bsky.feed.getRepostedBy", atUri, "repostedBy", (actor) => actor), this.onAp(apUri, "reblogged_by", missed), missed),
+      this.sum(this.repliesOnAt(atUri), this.repliesOnAp(apUri), missed),
     ]);
     const shared = { likes, shares, replies };
     if (likes !== null && shares !== null && replies !== null) {
-      await this.deps.cache.set(key, JSON.stringify(shared), "EX", KEEP_SECONDS).catch(() => undefined);
+      await this.deps.cache.set(key, JSON.stringify(shared), "EX", part ? KEEP_PART_SECONDS : KEEP_SECONDS).catch(() => undefined);
     }
     return shared;
   }
 
   /** ATProto's side has to be known; a fediverse server that lists nobody adds none. */
-  private async sum(at: Promise<number>, ap: Promise<number>): Promise<number | null> {
+  private async sum(at: Promise<number>, ap: Promise<number>, missed: () => void): Promise<number | null> {
     const [there, here] = await Promise.allSettled([at, ap]);
     if (there.status === "rejected") {
       this.deps.onError?.(there.reason);
       return null;
+    }
+    if (here.status === "rejected") {
+      if (here.reason instanceof ListRefused) return null;
+      missed();
     }
     return there.value + (here.status === "fulfilled" ? here.value : 0);
   }
@@ -102,13 +113,17 @@ export class BridgedReactions {
     return asArray(thread?.["replies"]).filter((reply) => isBridgedFromFediverse(record(record(reply)?.["post"])?.["author"])).length;
   }
 
-  private async onAp(uri: string, list: "favourited_by" | "reblogged_by"): Promise<number> {
+  private async onAp(uri: string, list: "favourited_by" | "reblogged_by", missed: () => void): Promise<number> {
     const api = statusApi(uri);
     let next: string | null = api && `${api.url}/${list}?limit=${AP_PAGE}`;
     let found = 0;
     for (let page = 0; next && page < MAX_PAGES; page++) {
-      // What was found on earlier pages stands when a later one doesn't come.
-      const answer: Awaited<ReturnType<ListGet>> | null = await this.deps.getList(next).catch(() => null);
+      const answer: Awaited<ReturnType<ListGet>> | null = await this.deps.getList(next).catch((error) => {
+        // What was found on earlier pages stands when a later one doesn't come.
+        if (page === 0) throw error;
+        missed();
+        return null;
+      });
       found += asArray(answer?.body).filter(isBridgedFromBluesky).length;
       next = answer?.next && sameOrigin(answer.next, uri) ? answer.next : null;
     }

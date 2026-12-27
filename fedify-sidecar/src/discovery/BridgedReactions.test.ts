@@ -1,6 +1,6 @@
 /** Who reacted on both networks because Bridgy carried their reaction over. Shapes as the AppView and Mastodon answer. */
 import { describe, expect, it, vi } from "vitest";
-import { BridgedReactions, isBridgedFromFediverse, nextPage } from "./BridgedReactions.js";
+import { BridgedReactions, ListRefused, isBridgedFromFediverse, nextPage } from "./BridgedReactions.js";
 
 const AT = `at://did:plc:${"c".repeat(24)}/app.bsky.feed.post/3kabc`;
 const AP = "https://m.example/users/ada/statuses/11";
@@ -65,6 +65,12 @@ describe("reactions that Bridgy carried over", () => {
     const asked = appView.mock.calls.length;
     await reader.read(AT, AP);
     expect(appView.mock.calls.length).toBeGreaterThan(asked);
+  });
+
+  it("are unknown too when the post's server was asked enough for now", async () => {
+    const { reader, getList } = setup(reacted, {});
+    getList.mockRejectedValue(new ListRefused("m.example"));
+    expect(await reader.read(AT, AP)).toEqual({ likes: null, shares: null, replies: null });
   });
 
   it("are told by the bridge's handles and an account's own label only", () => {

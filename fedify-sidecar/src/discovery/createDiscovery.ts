@@ -31,7 +31,7 @@ import { AccountConsentChecker, type ApReader, type AppViewGet, type DiscoveryCa
 import { AuthorPosts } from "./AuthorPosts.js";
 import { AccountProfiles, screenRefuses, type ProfileScreen } from "./AccountProfiles.js";
 import { BlueskyPopular } from "./BlueskyPopular.js";
-import { type BridgedReactions, type ListGet, nextPage } from "./BridgedReactions.js";
+import { type BridgedReactions, type ListGet, nextPage, ListRefused } from "./BridgedReactions.js";
 import { NetworkSuggestions } from "./NetworkSuggestions.js";
 import { apActorSources, atActorSources, PeopleSearch } from "./PeopleSearch.js";
 import { PopularAccounts } from "./PopularAccounts.js";
@@ -110,9 +110,11 @@ export function outsideJson(userAgent: string, screen: ProfileScreen | undefined
   };
 }
 
-/** Reads a public list that a post's own server gives, a page at a time, under the same rules as outsideJson. */
-export function outsideList(userAgent: string, screen: ProfileScreen | undefined, logger?: Logger): ListGet {
+/** Reads a public list that a post's own server gives, a page at a time, under the same rules as outsideJson. `mayAsk`: whether a server has requests left. */
+export function outsideList(userAgent: string, screen: ProfileScreen | undefined, mayAsk: (host: string) => Promise<boolean>, logger?: Logger): ListGet {
   return async (url) => {
+    const { host } = new URL(url);
+    if (!await mayAsk(host)) throw new ListRefused(host);
     const response = await safeGet(url, {
       headers: { accept: "application/json", "user-agent": userAgent },
       timeoutMs: TIMEOUT_MS,
