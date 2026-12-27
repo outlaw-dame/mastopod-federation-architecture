@@ -19,7 +19,7 @@ class TestWorker extends InboundWorker {
   }
 }
 
-function setup() {
+function setup(config: Record<string, unknown> = {}) {
   const queue = {
     consumeInbound: async function* () {},
     enqueueInbound: vi.fn(async () => undefined),
@@ -46,6 +46,7 @@ function setup() {
     sidecarActorPaths: new Set(["/users/relay"]),
     activityPodsBridge: { forwardInboundActivity: vi.fn(async () => ({ status: 202 })) },
     seenActivityIds: new Set<string>(),
+    ...config,
   });
   return { worker, redpanda };
 }
@@ -128,5 +129,26 @@ describe("inbound tombstones", () => {
     expect(redpanda.publishToStream2).toHaveBeenCalledTimes(1);
     expect(redpanda.publishTombstone).toHaveBeenCalledTimes(1);
     expect(redpanda.publishTombstone.mock.calls[0]![0]).toMatchObject({ objectId: NOTE, actorUri: ACTOR });
+  });
+});
+
+describe("onReceived", () => {
+  const like = { id: `${ACTOR}#likes/1`, type: "Like", actor: ACTOR, object: "https://local.example/alice/data/1" };
+
+  it("is told once of an activity that several inboxes get, also one that isn't public", async () => {
+    const onReceived = vi.fn();
+    const seen = new Set<string>();
+    const claimIfNew = async (id: string) => !seen.has(id) && Boolean(seen.add(id));
+    const { worker } = setup({ onReceived, inboundIdempotencyGuard: { claimIfNew, claimDeliveryIfNew: async () => true } });
+    await worker.run(envelope(like));
+    await worker.run(envelope(like, "/users/carol/inbox"));
+    expect(onReceived).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(like), ACTOR);
+  });
+
+  it("isn't told what a relay passes on", async () => {
+    const onReceived = vi.fn();
+    const { worker } = setup({ onReceived, relayActorUris: new Set([ACTOR]) });
+    await worker.run(envelope({ id: ANNOUNCE, type: "Announce", actor: ACTOR, to: [PUBLIC], object: "https://other.example/notes/9" }));
+    expect(onReceived).not.toHaveBeenCalled();
   });
 });

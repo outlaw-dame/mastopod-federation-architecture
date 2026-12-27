@@ -3,7 +3,7 @@ import { sha256HexFromRawBlobCid } from "../../../at-adapter/blob/BlobCid.js";
 import { z } from "zod";
 import type { CanonicalIntent, CanonicalPostCreateIntent, CanonicalPostEditIntent } from "../../canonical/CanonicalIntent.js";
 import type { CanonicalProvenance } from "../../canonical/CanonicalEnvelope.js";
-import { createParagraphBlocks } from "../../canonical/CanonicalContent.js";
+import { createParagraphBlocks, type CanonicalCaptions } from "../../canonical/CanonicalContent.js";
 import { buildCanonicalIntentId } from "../../idempotency/CanonicalIntentIdBuilder.js";
 import type { TranslationContext } from "../../ports/ProtocolBridgePorts.js";
 import type { ProtocolTranslator } from "../../registry/TranslatorRegistry.js";
@@ -418,11 +418,28 @@ async function parseEmbedAttachments(
         ...(width != null ? { width } : {}),
         ...(height != null ? { height } : {}),
         ...(gif ? { presentation: "gif" as const } : {}),
+        ...await captionsOf(entry.captions, repoDid, ctx),
       };
     }),
   );
 
   return attachments;
+}
+
+const MAX_CAPTIONS = 20;
+
+/** A video's captions: files of the repo, served like its other media. */
+async function captionsOf(value: unknown, repoDid: string, ctx: TranslationContext): Promise<{ captions?: CanonicalCaptions[] }> {
+  if (!ctx.resolveBlobUrl) return {};
+  const captions: CanonicalCaptions[] = [];
+  for (const entry of toObjectArray(value).slice(0, MAX_CAPTIONS)) {
+    const file = toPlainObject(entry["file"]);
+    const cid = file?.["mimeType"] === "text/vtt" ? extractCid(file) : null;
+    const url = cid ? await ctx.resolveBlobUrl(repoDid, cid) : null;
+    const language = typeof entry["lang"] === "string" && /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/.test(entry["lang"]) ? entry["lang"] : null;
+    if (url && language) captions.push({ language, url });
+  }
+  return captions.length > 0 ? { captions } : {};
 }
 
 function collectMediaEmbeds(embed: unknown): Array<{
@@ -431,6 +448,7 @@ function collectMediaEmbeds(embed: unknown): Array<{
   alt: unknown;
   aspectRatio: Record<string, unknown> | null;
   presentation?: unknown;
+  captions?: unknown;
 }> {
   const obj = toPlainObject(embed);
   if (!obj) {
@@ -438,8 +456,8 @@ function collectMediaEmbeds(embed: unknown): Array<{
   }
 
   const type = typeof obj["$type"] === "string" ? obj["$type"] : "";
-  if (type === "app.bsky.embed.images") {
-    return toObjectArray(obj["images"]).map((entry) => ({
+  if (type === "app.bsky.embed.images" || type === "app.bsky.embed.gallery") {
+    return toObjectArray(type === "app.bsky.embed.gallery" ? obj["items"] : obj["images"]).map((entry) => ({
       blob: toPlainObject(entry["image"]),
       defaultMediaType: "image/*",
       alt: entry["alt"],
@@ -455,6 +473,7 @@ function collectMediaEmbeds(embed: unknown): Array<{
         alt: obj["alt"],
         aspectRatio: toPlainObject(obj["aspectRatio"]),
         presentation: obj["presentation"],
+        captions: obj["captions"],
       },
     ];
   }

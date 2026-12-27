@@ -256,8 +256,10 @@ export class AtSpaceXrpc {
     const binding = await this.options.identityRepo.getByAtprotoDid(authority);
     if (!binding || isExternalAtprotoBinding(binding)) return;
     if (binding.status === 'suspended') throw invalid(`Repo has been takendown: ${authority}`, 'RepoTakendown');
-    // A space the provider hid (a moderator's space takedown): its members' repos are not served either.
-    if (space && (await this.spaceHidden(authority, space))) throw invalid('Space has been taken down', 'SpaceTakendown');
+    // A space the provider hid (a moderator's space takedown): its members' repos are not served either. The answer is
+    // the lexicon's RepoTakendown, which a reader such as @atproto/lex-space's SpaceReader treats as "nothing to show
+    // here" and skips; an error name outside the lexicon would fail the whole read instead.
+    if (space && (await this.spaceHidden(authority, space))) throw invalid('Space has been taken down', 'RepoTakendown');
   }
 
   private readonly hiddenCache = new Map<string, { hidden: boolean; until: number }>();

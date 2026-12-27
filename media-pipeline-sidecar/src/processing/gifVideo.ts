@@ -5,6 +5,7 @@ import { config } from '../config/config';
 import { logger } from '../logger';
 import { boundedExecOptions, withLocalInputsOnly } from './ffmpegArgs';
 import { getFfmpegPath } from '../utils/videoTooling';
+import { probeMediaStreams } from './audio';
 
 const rawExecFileAsync = promisify(execFile);
 
@@ -95,4 +96,21 @@ export function gifToMp4Args(inputPath: string, outputPath: string): string[] {
     '-f', 'mp4',
     outputPath
   ];
+}
+
+/** Longest silent video shown as a GIF: a longer one (a time lapse, a screen recording) needs its controls. */
+const SILENT_LOOP_MAX_SECONDS = 60;
+
+/**
+ * A short video with no sound. Fediverse servers send the GIFs their users
+ * post as plain video/mp4 with nothing that says so; Mastodon shows every
+ * remote video without sound as a GIF, and so do we when it is short.
+ */
+export async function isSilentLoop(inputPath: string): Promise<boolean> {
+  try {
+    const { hasVideo, hasAudio, duration } = await probeMediaStreams(inputPath);
+    return hasVideo && !hasAudio && duration !== undefined && duration > 0 && duration <= SILENT_LOOP_MAX_SECONDS;
+  } catch {
+    return false; // shown as a video, with its controls
+  }
 }

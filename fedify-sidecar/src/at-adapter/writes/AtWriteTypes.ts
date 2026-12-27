@@ -79,6 +79,11 @@ export interface AtPutRecordInput {
   swapRecord?: string;
   /** CID of the current repo commit (for optimistic concurrency) */
   swapCommit?: string;
+  /**
+   * The record must already exist (com.atproto.repo.applyWrites#update): no create when it is missing. putRecord
+   * itself creates a missing record, and its route checks the create grant for that.
+   */
+  mustExist?: boolean;
 }
 
 export interface AtDeleteRecordInput {

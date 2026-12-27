@@ -1,6 +1,6 @@
 /**
  * What large fediverse servers say is trending, through Mastodon's public
- * trends API (GET /api/v1/trends/tags and /api/v1/trends/statuses), and their
+ * trends API (GET /api/v1/trends/tags, /api/v1/trends/statuses and /api/v1/trends/links), and their
  * public posts with one hashtag (GET /api/v1/timelines/tag/:tag).
  *
  * ATProto's relays carry the whole network; ActivityPub has no such place, so
@@ -17,8 +17,9 @@
  */
 import { normalizeHashtag } from "../utils/hashtags.js";
 import { asArray, httpsUrl, record } from "./AccountConsent.js";
-import { languageCodes } from "./Languages.js";
+import { languageCode, languageCodes } from "./Languages.js";
 import type { JsonGet } from "./PopularAccounts.js";
+import { pageOf } from "./SharedLinks.js";
 import type { Picture } from "./TopicModel.js";
 
 const MAX_SERVERS = 16;
@@ -52,12 +53,27 @@ export interface FediversePost {
   picture?: Picture | null;
 }
 
+export interface FediverseLink {
+  url: string;
+  title: string;
+  description: string;
+  image: string | null;
+  /** Different people who shared it in the last day, on the server that saw most. */
+  people: number;
+  language: string | null;
+}
+
 /** The servers to ask, as the environment sets them; none by default. */
 export function trendServers(env: NodeJS.ProcessEnv): string[] {
-  const raw = (env["DISCOVERY_FEDIVERSE_TRENDS_SERVERS"] ?? "").trim().toLowerCase();
+  return hostsNamed("DISCOVERY_FEDIVERSE_TRENDS_SERVERS", env["DISCOVERY_FEDIVERSE_TRENDS_SERVERS"]);
+}
+
+/** The hosts a setting names, comma separated; none for "off". */
+export function hostsNamed(setting: string, value: string | undefined): string[] {
+  const raw = (value ?? "").trim().toLowerCase();
   if (/^(off|false|0|no|none)$/u.test(raw)) return [];
   const hosts = raw.split(",").map((host) => host.trim()).filter(Boolean);
-  for (const host of hosts) if (!HOST.test(host)) throw new Error("DISCOVERY_FEDIVERSE_TRENDS_SERVERS must be host names, comma separated");
+  for (const host of hosts) if (!HOST.test(host)) throw new Error(`${setting} must be host names, comma separated`);
   return [...new Set(hosts)].slice(0, MAX_SERVERS);
 }
 
@@ -66,28 +82,50 @@ const count = (value: unknown): number => {
   return Number.isFinite(number) && number > 0 ? Math.floor(number) : 0;
 };
 
+/** Different people a day, by how many UTC days ago. */
+function peopleByDay(history: unknown, now: number): Map<number, number> {
+  const today = Math.floor(now / DAY_MS);
+  const days = new Map<number, number>();
+  for (const item of asArray(history)) {
+    const day = record(item);
+    const at = Number(day?.["day"]);
+    if (Number.isFinite(at)) days.set(today - Math.floor((at * 1000) / DAY_MS), count(day!["accounts"]));
+  }
+  return days;
+}
+
+/** The API gives whole UTC days, today's under way: the last 24 hours are today and the rest of yesterday. */
+const lastDay = (days: Map<number, number>, now: number): number =>
+  Math.round((days.get(0) ?? 0) + (days.get(1) ?? 0) * (1 - (now % DAY_MS) / DAY_MS));
+
 /** One server's trending hashtags. Exported for tests. */
 export function parseTrendTags(body: unknown, now: number): FediverseTag[] {
-  // The API gives whole UTC days, today's under way: the last 24 hours are today and the rest of yesterday.
-  const today = Math.floor(now / DAY_MS);
-  const restOfYesterday = 1 - (now % DAY_MS) / DAY_MS;
   const out: FediverseTag[] = [];
   for (const raw of asArray(body)) {
     const entry = record(raw);
     const tag = typeof entry?.["name"] === "string" ? normalizeHashtag(entry["name"], { allowMissingHash: true }) : null;
     if (!tag) continue;
-    const days = new Map<number, number>();
-    for (const item of asArray(entry!["history"])) {
-      const day = record(item);
-      const at = Number(day?.["day"]);
-      if (Number.isFinite(at)) days.set(today - Math.floor((at * 1000) / DAY_MS), count(day!["accounts"]));
-    }
-    const people = Math.round((days.get(0) ?? 0) + (days.get(1) ?? 0) * restOfYesterday);
+    const days = peopleByDay(entry!["history"], now);
+    const people = lastDay(days, now);
     if (!people) continue;
     const before = [...days].filter(([ago]) => ago >= 2 && ago <= 7).map(([, accounts]) => accounts);
     out.push({ tag, people, usual: before.length ? before.reduce((sum, n) => sum + n, 0) / before.length : null });
   }
   return out;
+}
+
+const said = (value: unknown, most: number): string => (typeof value === "string" ? value.replace(/\s+/gu, " ").trim().slice(0, most) : "");
+
+/** One server's trending links: pages with a title that people shared in the last day. Exported for tests. */
+export function parseTrendLinks(body: unknown, now: number): FediverseLink[] {
+  return asArray(body).flatMap((raw) => {
+    const card = record(raw);
+    const url = httpsUrl(card?.["url"]);
+    const title = said(card?.["title"], 300);
+    const people = lastDay(peopleByDay(card?.["history"], now), now);
+    if (!url || !title || !people) return [];
+    return [{ url, title, description: said(card!["description"], 1000), image: httpsUrl(card!["image"]), people, language: languageCode(card!["language"]) }];
+  });
 }
 
 /** One server's trending posts: public first posts without a content warning. Exported for tests. */
@@ -137,9 +175,13 @@ export function parseTrendPosts(body: unknown): FediversePost[] {
 
 /** Servers asked for one hashtag's posts, and how long one that refused isn't asked for any. */
 const TAG_SERVERS = 3;
+/** Servers asked for the posts about one page. */
+const LINK_SERVERS = 6;
 const REFUSED_MS = 60 * 60 * 1000;
 
 export class FediverseTrends {
+  /** The servers that listed a page, with the address each has for it. */
+  private linkedBy = new Map<string, Map<string, string>>();
   /** The servers that listed a hashtag as trending, when last asked. */
   private listedBy = new Map<string, string[]>();
   private readonly refusedUntil = new Map<string, number>();
@@ -180,6 +222,38 @@ export class FediverseTrends {
       if (!known) best.set(entry.uri, entry);
       else Object.assign(known, { shares: Math.max(known.shares, entry.shares), talk: Math.max(known.talk, entry.talk) });
     }
+    return [...best.values()];
+  }
+
+  /** Posts about a page, from the servers that list it as trending; when that isn't known, a few are asked. */
+  async sharing(page: string, address: string, limit: number): Promise<FediversePost[]> {
+    const listed = this.linkedBy.get(page);
+    const posts = new Map<string, FediversePost>();
+    const asked = listed ? [...listed] : this.deps.servers.map((host): [string, string] => [host, address]);
+    await Promise.all(asked.slice(0, LINK_SERVERS).map(async ([host, url]) => {
+      try {
+        if (await this.deps.isDomainBlocked?.(host)) return;
+        const body = await this.deps.getJson(`https://${host}/api/v1/timelines/link?limit=${Math.min(40, limit)}&url=${encodeURIComponent(url)}`);
+        for (const post of parseTrendPosts(body)) if (!posts.has(post.uri)) posts.set(post.uri, post);
+      } catch {
+        // The usual answer for a page that doesn't trend there, or from a server that shows this only to its own people.
+      }
+    }));
+    return [...posts.values()].slice(0, limit);
+  }
+
+  /** Trending links, one entry each. */
+  async links(): Promise<FediverseLink[]> {
+    const now = (this.deps.now ?? Date.now)();
+    const best = new Map<string, FediverseLink>();
+    const linkedBy = new Map<string, Map<string, string>>();
+    for (const { host, ...entry } of await this.ask("links?limit=20", (body, host) => parseTrendLinks(body, now).map((link) => ({ ...link, host })))) {
+      const page = pageOf(entry.url) ?? entry.url;
+      linkedBy.set(page, (linkedBy.get(page) ?? new Map<string, string>()).set(host, entry.url));
+      const known = best.get(page);
+      if (!known || entry.people > known.people) best.set(page, entry);
+    }
+    if (linkedBy.size) this.linkedBy = linkedBy;
     return [...best.values()];
   }
 

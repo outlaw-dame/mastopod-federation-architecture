@@ -124,7 +124,7 @@ function extractNoteLikeObject(activity: unknown): NoteLikeRecord | null {
   if (!isRecord(activity)) return null;
 
   const type = activity["type"];
-  const noteTypes = new Set(["Note", "Article", "Page", "Question"]);
+  const noteTypes = new Set(["Note", "Article", "Page", "Question", "Video", "Audio"]);
   if (typeof type === "string" && noteTypes.has(type)) {
     return activity;
   }

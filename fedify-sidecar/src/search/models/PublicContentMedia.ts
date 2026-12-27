@@ -18,7 +18,7 @@ export interface PublicContentMediaItem {
   alt?: string;
 }
 
-export const MAX_INDEXED_MEDIA_ITEMS = 8;
+export const MAX_INDEXED_MEDIA_ITEMS = 10;
 const MAX_ALT_LENGTH = 1500;
 const CID_PATTERN = /^b[a-z2-7]{20,200}$/;
 const DID_PATTERN = /^did:[a-z]+:[A-Za-z0-9._:%-]{1,2048}$/;
@@ -52,6 +52,58 @@ export function mediaItemsFromActivityPub(attachment: unknown): PublicContentMed
   return items;
 }
 
+/** Our media pipeline takes files up to this size; the shorter side of the largest version taken. */
+const MAX_FILE_BYTES = 99_000_000;
+const MAX_VIDEO_SIDE = 1080;
+
+const asList = (value: unknown): unknown[] => Array.isArray(value) ? value : value === undefined || value === null ? [] : [value];
+const linksOf = (value: unknown): Record<string, unknown>[] =>
+  asList(value).filter((entry): entry is Record<string, unknown> => typeof entry === 'object' && entry !== null && !Array.isArray(entry));
+
+/** A post that is a video or a sound itself (PeerTube, Funkwhale), rather than one that attaches some. */
+export const isMediaPost = (object: Record<string, unknown>): boolean => object['type'] === 'Video' || object['type'] === 'Audio';
+
+/**
+ * The file of such a post: it names several in `url` (PeerTube also inside a playlist's `tag`), of which the largest
+ * one a feed can use is taken. Null when each is too large or only a playlist.
+ */
+export function ownMediaItem(object: Record<string, unknown>): PublicContentMediaItem | null {
+  const wanted = object['type'] === 'Video' ? /^video\/(mp4|webm)$/i : /^audio\//i;
+  const codecs = (link: Record<string, unknown>) => linksOf(link['attachment'])
+    .flatMap((property) => property['name'] === 'ffprobe_codec_type' ? [property['value']] : []);
+  const side = (link: Record<string, unknown>) => Math.min(dimension(link['height']) ?? 0, dimension(link['width']) ?? Infinity);
+  const files = linksOf(object['url'])
+    .flatMap((link) => [link, ...linksOf(link['tag'])])
+    .filter((link) => typeof link['mediaType'] === 'string' && wanted.test(link['mediaType']) && safeHttpUrl(link['href']) !== null);
+  // Picture and sound can be separate files, for players that join them: neither is the video on its own.
+  const isSound = (link: Record<string, unknown>) => object['type'] === 'Video' &&
+    (link['height'] === 0 || (codecs(link).includes('audio') && !codecs(link).includes('video')));
+  const apart = files.some(isSound);
+  const best = files
+    .filter((link) => !isSound(link) && !(apart && codecs(link).length > 0 && !codecs(link).includes('audio')))
+    .filter((link) => side(link) <= MAX_VIDEO_SIDE && !(typeof link['size'] === 'number' && link['size'] > MAX_FILE_BYTES))
+    .sort((a, b) => side(b) - side(a))[0];
+  if (!best) return null;
+  return compact({
+    url: safeHttpUrl(best['href'])!,
+    mimeType: shortText(best['mediaType'], 128),
+    width: dimension(best['width']),
+    height: dimension(best['height']),
+  });
+}
+
+/** The page a post is on: PeerTube and Funkwhale name it among the files. */
+export function pageOfPost(object: Record<string, unknown>): string | undefined {
+  const value = object['url'];
+  if (typeof value === 'string') return value;
+  for (const entry of asList(value)) {
+    const page = typeof entry === 'string' ? entry : linksOf(entry).find((link) => link['mediaType'] === 'text/html')?.['href'];
+    const url = safeHttpUrl(page);
+    if (url) return url;
+  }
+  return undefined;
+}
+
 /** Media items from an app.bsky.feed.post record's embed. */
 export function mediaItemsFromAtprotoPost(did: string, record: Record<string, unknown>): PublicContentMediaItem[] {
   if (!DID_PATTERN.test(did)) return [];
@@ -60,8 +112,9 @@ export function mediaItemsFromAtprotoPost(did: string, record: Record<string, un
     if (!embed || typeof embed !== 'object') return;
     const value = embed as Record<string, unknown>;
     const type = value['$type'];
-    if (type === 'app.bsky.embed.images' && Array.isArray(value['images'])) {
-      for (const image of value['images']) {
+    const pictures = type === 'app.bsky.embed.images' ? value['images'] : type === 'app.bsky.embed.gallery' ? value['items'] : null;
+    if (Array.isArray(pictures)) {
+      for (const image of pictures) {
         if (!image || typeof image !== 'object') continue;
         const entry = image as Record<string, unknown>;
         pushBlob(entry['image'], entry['alt'], entry['aspectRatio']);

@@ -123,23 +123,21 @@ configuration persistence, no public admin or unqualified publishing routes,
 native default preference selection and subsequent end-to-end evidence.
 Do not deploy an older pinned image expecting these new flags to work.
 
-## Community safety v2 — hashtag and semantic review
+## Community safety v3 — phrases and hashtags
 
-A new uninitialized MRF store can select `MRF_BOOTSTRAP_PROFILE=community-safety-v2`.
-An explicit v2 request upgrades only the untouched system v1 dry-run default
-through atomic compare-and-set. Customized or disabled policies are preserved.
+`MRF_BOOTSTRAP_PROFILE=community-safety-v3` seeds 16 AP-only review concepts,
+each as an exact phrase and as an exact normalized hashtag. The action is
+label and the mode is dry-run: a match writes a review trace and blocks nothing.
+An untouched system v1 default moves to v3 through atomic compare-and-set when
+v3 is requested. Customized or disabled policies are preserved.
 Startup evidence distinguishes the requested profile from the persisted keyword
-profile without logging rules or content. A v2 request alone is not evidence of
+profile without logging rules or content. A v3 request alone is not evidence of
 activation. Upgrade custom operator configurations through a reviewed settings
 change, not blind overwrite.
-AP-only concepts have literal, normalized exact-hashtag and semantic variants.
-Ranked semantic matching is limited to label action and 32 concepts; exact
-literal evidence wins, otherwise the highest threshold-qualified score across
-12 bounded sentence-aware windows wins. Existing first-match operator rules
-retain their ordering. No private text is sent to a classifier endpoint.
-Sampling, model errors, and language coverage are not proof of safety.
-The existing quantized MiniLM model is a retrieval model, not a calibrated
-toxicity classifier; score thresholds remain provisional pending real model
-fixtures. Evaluate multilingual E5-small and a trained toxicity classifier
-against counterspeech, reclaimed language, harassment and long-form examples.
-No public model download or new dependency is introduced by the ranking code.
+
+v2 also matched the 16 concepts by meaning, with a quantized MiniLM model that
+ran on every ActivityPub post. It is retired: on 11,848 public test posts it
+matched none by meaning, and it cost the sidecar CPU time on every post. A server that
+requests v2 gets v3, and an untouched stored v2 moves to v3 at startup. Operator
+rules with `semantic: true` no longer match, are counted in a startup warning,
+and are refused in new edits.

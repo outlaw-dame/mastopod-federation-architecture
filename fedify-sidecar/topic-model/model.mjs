@@ -57,9 +57,9 @@ export async function load(folder, { download = false, pictures = false } = {}) 
   const processor = pictures ? await AutoProcessor.from_pretrained(id, options) : null;
   if (processor) processor.image_processor.max_soft_tokens = PICTURE_TOKENS;
   if (download) await verify(folder);
-  return async (text, picture) => {
-    // The model card's words for sorting into classes.
-    const prompt = `task: classification | query: ${text}`;
+  return async (text, picture, task = "classification") => {
+    // The model card's words for sorting into classes ("classification") or for finding those that belong together ("clustering").
+    const prompt = `task: ${task} | query: ${text}`;
     const inputs = picture
       ? await processor(`${prompt} <|image|>`, [[picture]])
       : await tokenizer([prompt], { truncation: true, max_length: MAX_TOKENS });

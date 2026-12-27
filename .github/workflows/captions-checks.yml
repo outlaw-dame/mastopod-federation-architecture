@@ -1,0 +1,53 @@
+name: Captions checks
+
+on:
+  pull_request:
+    paths: ['captions-sidecar/**', '.github/workflows/captions-checks.yml']
+  push:
+    branches: [master]
+    paths: ['captions-sidecar/**', '.github/workflows/captions-checks.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: captions-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: captions-sidecar
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with: { node-version: 22 }
+      - run: npm ci --ignore-scripts
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm run typecheck
+      - run: npm test
+
+  # The image as it is deployed, with its models, on a real recording.
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { persist-credentials: false }
+      - name: Build the image
+        run: docker build -t captions captions-sidecar
+      - name: Caption a recording
+        run: |
+          set -euo pipefail
+          token=$(openssl rand -hex 24)
+          docker run -d --name captions --memory 3g -e CAPTIONS_TOKEN="$token" -p 127.0.0.1:8790:8790 captions
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg >/dev/null)
+          node captions-sidecar/tests/image.ts "$token"
+          docker stats --no-stream captions
+      - name: What the service said
+        if: always()
+        run: docker logs captions | tail -20

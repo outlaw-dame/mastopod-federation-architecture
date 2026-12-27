@@ -30,9 +30,13 @@ import { oauthScopesAllowServiceCall, serviceCallOfRoute } from '../xrpc/AtChatP
  *
  * Ref: https://atproto.com/specs/permission
  *
- * OAuth never yields `full` (account-management) access here. `account:`,
- * `identity:handle` and `include:` (permission sets) open nothing here: a token
- * carrying only those is refused rather than over-granted. A scope that is not
+ * `include:` permission sets are replaced by the permissions they list when the
+ * account grants them (OAuthScopeExpander), so a token holds only concrete
+ * scopes; one left in a token opens nothing.
+ *
+ * OAuth never yields `full` (account-management) access here. `account:` and
+ * `identity:handle` open nothing here: a token carrying only those is refused
+ * rather than over-granted. A scope that is not
  * well formed grants nothing.
  */
 

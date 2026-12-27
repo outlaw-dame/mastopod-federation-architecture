@@ -17,7 +17,11 @@ import { extractAtprotoTagsFromFacets, extractAtprotoTagsFromRecordTags } from "
 export const MAX_TAGS_PER_FOLLOWER = 2000;
 /** fedi.buzz asks not to follow thousands of tags; the most followed come first. */
 export const DEFAULT_MAX_TAG_RELAYS = 500;
-const TAG_PATTERN = /^[\p{L}\p{N}_]{1,100}$/u;
+/**
+ * Letters, digits and _, with the marks many scripts write vowels with (Hindi, Thai) and, inside the tag, the dots and
+ * joiner that Mastodon and the Pod allow. Up to 100 characters.
+ */
+export const TAG_PATTERN = /^[\p{L}\p{N}_](?:[\p{L}\p{M}\p{N}_\u00B7\u30FB\u200C]{0,98}[\p{L}\p{M}\p{N}_])?$/u;
 const FOLLOWER_PATTERN = /^[a-f0-9]{64}$/;
 
 const COUNTS_KEY = "followed-tags:v1:counts";

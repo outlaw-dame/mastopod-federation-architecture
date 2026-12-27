@@ -1,6 +1,6 @@
 # Build stage
-# Debian (glibc), not Alpine (musl): onnxruntime-node, which @xenova/transformers loads for the
-# keyword-policy embeddings, ships glibc binaries only, and on Alpine the process died at startup
+# Debian (glibc), not Alpine (musl): onnxruntime-node, which the topic model's process loads
+# (topic-model/), ships glibc binaries only, and on Alpine the process died at startup
 # ("Error loading shared library ld-linux-x86-64.so.2"). The interop image already runs on bookworm.
 FROM node:22-bookworm-slim AS builder
 
@@ -36,18 +36,9 @@ RUN cd topic-model && ONNXRUNTIME_NODE_INSTALL=skip npm ci --omit=dev && npm cac
 RUN groupadd --system --gid 1001 nodejs && \
     useradd --system --uid 1001 --gid nodejs --no-create-home --shell /usr/sbin/nologin fedify
 
-# The keyword-policy embedding model (all-MiniLM-L6-v2, quantized, about 23 MB, at a pinned revision
-# and sha256 in EmbeddingModel.ts) is baked into the
-# image, so a start loads it from disk instead of downloading it again. Its default cache sits in
-# node_modules, which the runtime user can't write, so every start downloaded it and failed to keep
-# it. If the download fails at build time the image still builds, and the runtime user can fill
-# this folder on first use.
+# Where the topic model is baked in, so a start loads it from disk.
 ENV HF_CACHE_DIR=/app/models
-RUN mkdir -p /app/models && \
-    (node -e "import('/app/dist/mrf/embedding/EmbeddingModel.js').then((m) => m.prefetchEmbeddingModel('/app/models'))" \
-      || (rm -rf /app/models/* && echo 'Embedding model not baked in; it will download on first use')) && \
-    (find /app/models -name '*.onnx' -exec du -h {} + || true) && \
-    chown -R fedify:nodejs /app/models
+RUN mkdir -p /app/models && chown fedify:nodejs /app/models
 
 # EmbeddingGemma 2's text and picture parts (4-bit), pinned in topic-model/model.json.
 # Without it the image still builds, and posts are sorted by hashtags and word lists alone.

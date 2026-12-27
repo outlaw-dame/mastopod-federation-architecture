@@ -6,6 +6,9 @@ belong to. The sidecar starts it (`src/discovery/TopicModel.ts`) when `DISCOVERY
 The same process tells whether a post with a filtered word is sexual (`src/content-terms/TermSense.ts`),
 for the words an operator lists in `CONTENT_TERMS_BY_USE`. It then runs whenever such posts come in.
 
+It also compares headlines, so articles of different sites about the same event are shown together
+(`src/discovery/SameStory.ts`, which says how that was measured).
+
 - **Model:** [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) (Apache 2.0), as
   [converted to ONNX](https://huggingface.co/onnx-community/embeddinggemma-2-ONNX). 4-bit weights, one
   processor thread. The picture part is only loaded when pictures are read; the sound part never. `model.json` pins the revision and the digests of its files.

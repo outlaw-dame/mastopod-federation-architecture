@@ -18,6 +18,7 @@ import { createHash } from "node:crypto";
 import { extractAtprotoTagsFromFacets, extractAtprotoTagsFromRecordTags, extractHashtagsFromActivityPubTags } from "../utils/hashtags.js";
 import {
   getIndexableValue,
+  getSearchableBy,
   hasPublicSearchOptOut,
   hasSearchOptOutTag,
   textHasSearchOptOutTag,
@@ -30,7 +31,7 @@ export interface DiscoveryCache {
 
 /** The sidecar's RemoteFetchService, signed as the instance actor. */
 export interface ApReader {
-  fetch(request: { url: string; accept?: string }): Promise<
+  fetch(request: { url: string; accept?: string; bypassCache?: boolean }): Promise<
     | { ok: true; body?: unknown; finalUrl: string }
     | { ok: false; status: number; reason: string }
   >;
@@ -130,7 +131,7 @@ const cacheKey = (id: string) => `discovery:consent:v1:${createHash("sha256").up
  * read once, from the actor's own server. complete is false when a page could
  * not be read, or the collection says it has items and none were found.
  */
-async function readCollectionItems(
+export async function readCollectionItems(
   ap: ApReader,
   actorId: string,
   collection: unknown,
@@ -157,12 +158,17 @@ export class AccountConsentChecker {
     ap: ApReader;
     appView: AppViewGet;
     cache: DiscoveryCache;
+    /** Whether an actor is an account of a Pod here. */
+    isOurs?: (actorUri: string) => boolean;
     logger?: { warn(message: string, meta?: Record<string, unknown>): void };
   }) {}
 
-  /** Checks an ActivityPub actor by its URI. */
-  async checkActor(actorUri: string): Promise<ConsentAnswer> {
-    return this.cached(`ap:${actorUri}`, () => this.readActor(actorUri));
+  /**
+   * Checks an ActivityPub actor by its URI. `ours`: an account of a Pod here. Those are indexable unless their
+   * owner turned Discoverable off (activity-pods, search-consent), which the profile itself doesn't state.
+   */
+  async checkActor(actorUri: string, { ours = this.deps.isOurs?.(actorUri) ?? false }: { ours?: boolean } = {}): Promise<ConsentAnswer> {
+    return this.cached(`${ours ? "ap-ours" : "ap"}:${actorUri}`, () => this.readActor(actorUri, ours));
   }
 
   /** Checks an ATProto account by its DID. */
@@ -194,7 +200,7 @@ export class AccountConsentChecker {
     return answer;
   }
 
-  private async readActor(actorUri: string): Promise<ConsentAnswer> {
+  private async readActor(actorUri: string, ours: boolean): Promise<ConsentAnswer> {
     const fetched = await this.deps.ap.fetch({ url: actorUri });
     if (!fetched.ok) return { ok: false, reason: fetched.status === 404 || fetched.status === 410 ? "gone" : "unreadable" };
     const actor = record(fetched.body);
@@ -203,8 +209,9 @@ export class AccountConsentChecker {
     const types = asArray(actor["type"]).filter((t): t is string => typeof t === "string");
     if (!types.some((t) => ACTOR_TYPES.has(t))) return { ok: false, reason: "not_an_actor" };
 
-    if (getIndexableValue(actor) !== true) return { ok: false, reason: "not_indexable" };
-    const discoverable = actor["discoverable"] ?? actor["http://joinmastodon.org/ns#discoverable"];
+    const indexable = getIndexableValue(actor) ?? (ours && getSearchableBy(actor).length === 0);
+    if (!indexable) return { ok: false, reason: "not_indexable" };
+    const discoverable = actor["discoverable"] ?? actor["http://joinmastodon.org/ns#discoverable"] ?? actor["toot:discoverable"];
     if (discoverable === false || discoverable === "false") return { ok: false, reason: "not_discoverable" };
     if (hasPublicSearchOptOut(actor)) return { ok: false, reason: "opt_out_tag" };
 

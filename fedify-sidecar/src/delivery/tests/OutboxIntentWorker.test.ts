@@ -113,6 +113,19 @@ function expectCalledBefore(first: ReturnType<typeof vi.fn>, second: ReturnType<
 }
 
 describe("OutboxIntentWorker", () => {
+  it("tells onCommitted of each activity once, also a private one, and not again when an intent is resumed", async () => {
+    const onCommitted = vi.fn();
+    const base = makeIntent();
+    const like = JSON.stringify({ id: base.activityId, type: "Like", actor: base.actorUri, object: "https://example.com/bob/data/1", to: ["https://example.com/bob"] });
+    const intent: OutboxIntent = { ...base, activity: like, targets: [], meta: { visibility: "direct", isPublicActivity: false } as any };
+    await new TestOutboxIntentWorker(makeQueue(), makeRedpanda(), makeConfig({ onCommitted })).runIntent("m1", intent);
+    expect(onCommitted).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: "Like", object: "https://example.com/bob/data/1" }), base.actorUri);
+
+    const resumed = makeQueue({ getOutboxIntentState: vi.fn().mockResolvedValue({ eventLogPublishedAt: Date.now() }) });
+    await new TestOutboxIntentWorker(resumed, makeRedpanda(), makeConfig({ onCommitted })).runIntent("m2", intent);
+    expect(onCommitted).toHaveBeenCalledTimes(1);
+  });
+
   it("withdraws the public copy, by id only, when an edit makes a post private", async () => {
     const redpanda = makeRedpanda();
     const worker = new TestOutboxIntentWorker(makeQueue(), redpanda, makeConfig());

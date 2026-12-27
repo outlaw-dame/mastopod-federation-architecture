@@ -5,7 +5,9 @@
  * connected relays send (RelayTagCounts); without those counts, from the index.
  * The fediverse is counted from public-content-v1, which holds what our relays
  * and follows brought in, and from what several large servers count
- * (FediverseTrends); the larger count stands. Added up, the bigger network would
+ * (FediverseTrends); the larger count stands. Those servers see few of the people
+ * on our own Pods, whatever app they post with, so these are added to their counts.
+ * Added up, the bigger network would
  * bury the smaller one, so each is ranked on its own terms and the two orders are
  * then put together by place (rankTogether). A topic on both networks is one
  * entry, and doing well on both puts it first.
@@ -86,13 +88,15 @@ interface TrendLists { trending: Trend[]; popular: Trend[] }
 /** One network's count of a topic; `tag` is the spelling most people use there. */
 interface NetworkTopic { tag: string; people: number; usual: number | null; langs?: string[] }
 
-interface TagCount { tag: string; posts: number; ap: number; at: number; langs: [string, number][] }
+/** `ours`: those of `ap` who are on a Pod here. */
+interface TagCount { tag: string; posts: number; ap: number; ours: number; at: number; langs: [string, number][] }
 /** People using any hashtag in a day; null when the index didn't say. */
 interface Everyone { ap: number | null; at: number | null }
 
 const authorCounts = {
   // Bridgy's actors are ATProto accounts, counted there.
   ap: { filter: { bool: { must: [{ exists: { field: "author.apUri" } }], must_not: [{ prefix: { "author.apUri": "https://bsky.brid.gy/" } }] } }, aggs: { people: { cardinality: { field: "author.apUri" } } } },
+  ours: { filter: { bool: { must: [{ exists: { field: "author.apUri" } }, { term: { sourceKind: "local" } }] } }, aggs: { people: { cardinality: { field: "author.apUri" } } } },
   at: {
     filter: { bool: { must: [{ exists: { field: "author.did" } }], must_not: [{ exists: { field: "author.apUri" } }] } },
     aggs: { people: { cardinality: { field: "author.did" } } },
@@ -289,10 +293,14 @@ export class Trending {
     if (!indexed.length && !relayed.length && !served.length) return { trending: [], popular: [] };
     const usual = indexed.length ? await this.usualDay(now, indexed.map((entry) => entry.tag), today.everyone) : null;
 
+    const here = new Map(indexed.filter((entry) => entry.ours > 0).map((entry) => [topicKey(entry.tag), entry]));
     const fediverse = this.topics([
       ...indexed.filter((entry) => entry.ap > 0)
         .map((entry) => ({ tag: entry.tag, people: entry.ap, usual: usual?.(entry.tag, "ap") ?? null, langs: mainLanguages(entry.langs) })),
-      ...served,
+      ...served.map((entry) => {
+        const own = here.get(topicKey(entry.tag));
+        return own ? { ...entry, people: entry.people + own.ours, usual: entry.usual === null ? null : entry.usual + (usual?.(own.tag, "ours") ?? 0) } : entry;
+      }),
     ]);
     const atproto = this.topics([
       ...indexed.filter((entry) => entry.at > 0)
@@ -399,6 +407,7 @@ export class Trending {
           tag: bucket.key,
           posts: Number(bucket.doc_count) || 0,
           ap: peopleIn(bucket.ap) ?? 0,
+          ours: peopleIn(bucket.ours) ?? 0,
           at: peopleIn(bucket.at) ?? 0,
           langs: asArray(bucket.langs?.buckets).map((item: any): [string, number] => [String(item?.key), Number(item?.doc_count) || 0]),
         }];
@@ -411,14 +420,14 @@ export class Trending {
    * Counted day by day: someone who posts a tag every day is one of its people every day. Null for a network the
    * index held nothing of.
    */
-  private async usualDay(now: number, tags: string[], today: Everyone): Promise<(tag: string, network: "ap" | "at") => number | null> {
+  private async usualDay(now: number, tags: string[], today: Everyone): Promise<(tag: string, network: "ap" | "at" | "ours") => number | null> {
     const from = now - (BASELINE_DAYS + 1) * DAY_MS;
     const days = { date_histogram: { field: "createdAt", fixed_interval: "24h", offset: `${from % DAY_MS}ms` }, aggs: authorCounts };
     const aggregations = await this.aggregate(from, now - DAY_MS, {
       days,
       tags: { terms: { field: "tags", size: tags.length, include: tags }, aggs: { days } },
     });
-    const usual = (buckets: unknown, network: "ap" | "at") =>
+    const usual = (buckets: unknown, network: "ap" | "at" | "ours") =>
       asArray(buckets).reduce<number>((sum, day) => sum + (peopleIn((day as any)?.[network]) ?? 0), 0) / BASELINE_DAYS;
     const byTag = new Map(asArray(aggregations?.tags?.buckets).map((bucket: any) => [bucket?.key, bucket?.days?.buckets]));
     const growth = (network: "ap" | "at"): number | null => {
@@ -426,7 +435,11 @@ export class Trending {
       return before > 0 ? Math.max(1, (today[network] ?? 0) / before) : null;
     };
     const grew = { ap: growth("ap"), at: growth("at") };
-    return (tag, network) => (grew[network] === null ? null : usual(byTag.get(tag), network) * grew[network]);
+    return (tag, network) => {
+      // Everyone here is always read, so more of them is no change in what the index knows.
+      if (network === "ours") return usual(byTag.get(tag), network);
+      return grew[network] === null ? null : usual(byTag.get(tag), network) * grew[network];
+    };
   }
 
   private async aggregate(from: number, to: number, aggs: Record<string, unknown>): Promise<any> {

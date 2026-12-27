@@ -390,6 +390,31 @@ describe('SpaceSyncers', () => {
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(parseSpaceToken).toBeTypeOf('function');
   });
+
+  it('retries a deletion notice on the reference schedule for 72 hours, then gives up', async () => {
+    const redis = fakeRedis();
+    let now = 1_000_000;
+    const fetchImpl = vi.fn(async () => new Response('', { status: 503 }));
+    const syncers = new SpaceSyncers({ redis: redis as never, fetchImpl: fetchImpl as never, now: () => now });
+    await syncers.notifySyncers(SPACE, [{ endpoint: 'https://sync.example', token: 'tok' }], { kind: 'spaceDeleted' });
+    const read = () => [...(redis.hashes.get('at:space:syncer:pending')?.values() ?? [])].map((raw) => JSON.parse(raw));
+    const start = now;
+    expect(read()[0].expiresAt - start).toBe(72 * 60 * 60_000);
+    // Each delay is 50 to 100 per cent of 1 min, 10 min, 1 h, 6 h, then 12 h every time after.
+    const MIN = 60_000;
+    for (const base of [10 * MIN, 60 * MIN, 360 * MIN, 720 * MIN, 720 * MIN]) {
+      now = read()[0].retryAt;
+      redis.keys.delete('at:space:syncer:lease');
+      await syncers.retryPending();
+      const delay = read()[0].retryAt - now;
+      expect(delay).toBeGreaterThanOrEqual(base / 2);
+      expect(delay).toBeLessThanOrEqual(base);
+    }
+    now = start + 72 * 60 * 60_000;
+    redis.keys.delete('at:space:syncer:lease');
+    await syncers.retryPending();
+    expect(read()).toEqual([]);
+  });
 });
 
 describe('SpaceAuthority: managed spaces (com.atproto.managedspace.checkAccess)', () => {

@@ -158,6 +158,8 @@ export interface InboundWorkerConfig {
   atProjection?: {
     projectToCanonical(activity: unknown, actorUri: string): Promise<unknown>;
   };
+  /** Told once of every activity a remote account sent here, relays left out (discovery/ReactedPosts). Never throws. */
+  onReceived?: (activity: Record<string, unknown>, actorUri: string) => void;
   /**
    * Optional injectable canonical event publisher.
    * When provided, called (fault-isolated) after AT projection attempt.
@@ -411,7 +413,7 @@ function extractNoteObject(activity: unknown): Record<string, unknown> | null {
 
   // Bare Note / Article / etc. with a replies property.
   const type = act["type"];
-  const noteTypes = new Set(["Note", "Article", "Page", "Question"]);
+  const noteTypes = new Set(["Note", "Article", "Page", "Question", "Video", "Audio"]);
   if (typeof type === "string" && noteTypes.has(type)) {
     return act;
   }
@@ -1912,6 +1914,10 @@ export class InboundWorker {
 
       // Steps 6-6.9 are provider-wide: once per activity, however many local inboxes receive it.
       if (await shouldRunProviderEffects()) {
+        // A relay's Announce passes a post on; it isn't someone's boost.
+        if (!this.isSubscribedRelayActor(verifiedActorUri) && !this.isHashtagRelayActor(verifiedActorUri)) {
+          this.config.onReceived?.(activity, verifiedActorUri);
+        }
         // Step 5.9: a subscribed relay actor may deliver to a shared or user
         // inbox rather than the relay actor's own; hydrate its Announces too.
         const relayResult = this.isSubscribedRelayActor(verifiedActorUri)
@@ -2658,17 +2664,35 @@ export class InboundWorker {
   }
 
   /**
+   * A post of one of our Pods, read from it, with what it collected there: for Memory only, since our own posts reach
+   * search as they are committed. `onlyIfKnown`: just the counts, for a post Memory has. True when Memory took it.
+   */
+  async passOwnPost(post: Record<string, unknown>, counts: NonNullable<ReturnType<typeof readOriginEngagementCounts>>, options: { onlyIfKnown: boolean }): Promise<boolean> {
+    const verdict = typeof post["id"] === "string" ? verifyOriginPost(post["id"], post) : null;
+    if (!verdict?.ok) return false;
+    const requestId = `own:${verdict.post.objectId}`;
+    // Counts alone add no post, so there is nothing to screen.
+    if (!options.onlyIfKnown && await this.conversationBackfillSink(requestId).screen(verdict.post)) return false;
+    return this.forwardToMemory(originFetchedCreate(verdict.post), { requestId, source: "own-post", counts, onlyIfKnown: options.onlyIfKnown });
+  }
+
+  /** Whether readPost, or a backfill, passed a post on recently. */
+  async passedOn(postId: string): Promise<boolean> {
+    return (await this.config.conversationBackfillService?.passedOn(postId)) ?? false;
+  }
+
+  /**
    * Sends a public post read from its origin (relayed or backfilled) to Memory's AP webhook, with the
    * counts its origin states. Never throws; a refusal (wrong address or secret) is logged and counted.
    */
   private async forwardToMemory(
     activity: Record<string, unknown>,
-    options: { requestId: string; source: string; counts?: ReturnType<typeof readOriginEngagementCounts> },
-  ): Promise<void> {
+    options: { requestId: string; source: string; counts?: ReturnType<typeof readOriginEngagementCounts>; onlyIfKnown?: boolean },
+  ): Promise<boolean> {
     const url = this.config.apRemoteWebhookUrl;
     const secret = this.config.apRemoteWebhookSecret ?? "";
     // Never forward without a real shared secret (index.ts checks this at startup too).
-    if (!url || secret.length < MIN_AP_BRIDGE_SECRET_LENGTH) return;
+    if (!url || secret.length < MIN_AP_BRIDGE_SECRET_LENGTH) return false;
     try {
       const headers: Record<string, string> = {
         "content-type": "application/json",
@@ -2680,6 +2704,8 @@ export class InboundWorker {
       if (options.counts) {
         headers["x-origin-counts"] = JSON.stringify({ ...options.counts, readAt: new Date().toISOString() });
       }
+      // Memory then takes the counts of a post it has, and leaves any other alone.
+      if (options.onlyIfKnown) headers["x-counts-only"] = "1";
       const webhookResponse = await request(url, {
         method: "POST",
         headers,
@@ -2694,9 +2720,11 @@ export class InboundWorker {
         // A wrong address or secret answers 404/401 rather than failing to connect: say so.
         logger.warn("Memory AP webhook refused a post", { requestId: options.requestId, status: webhookResponse.statusCode });
       }
+      return ok;
     } catch (err: any) {
       metrics.memoryApWebhookDeliveries.inc({ outcome: "failed" });
       logger.warn("Failed to forward a post to memory AP webhook", { requestId: options.requestId, error: err?.message ?? String(err) });
+      return false;
     }
   }
 

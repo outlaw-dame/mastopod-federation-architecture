@@ -134,9 +134,9 @@ export class PeopleCounts {
     return counts;
   }
 
-  /** Different people for a key over several windows together. */
-  people(key: string, windows: number[]): Promise<number> {
-    return this.redis.pfcount(...windows.map((window) => this.peopleKey(window, key)));
+  /** Different people for a key over several windows together; with more keys, for all of them together. */
+  people(key: string | string[], windows: number[]): Promise<number> {
+    return this.redis.pfcount(...[key].flat().flatMap((one) => windows.map((window) => this.peopleKey(window, one))));
   }
 
   private countsKey(window: number): string {

@@ -19,6 +19,7 @@
  * pinned posts). A candidate that can't be checked in time is left out, not
  * suggested unchecked. The caller sends only hashtags: nothing about who asks.
  */
+import { TAG_PATTERN } from "./FollowedTags.js";
 import { excludeHashtagOnly } from "../search/queries/HashtagOnlyPosts.js";
 import { createHash } from "node:crypto";
 import { networkTotals, shownByNetwork, type AccountConsentChecker, type DiscoveryCache, type SuggestableAccount } from "./AccountConsent.js";
@@ -31,7 +32,11 @@ import type { BlueskyPopular } from "./BlueskyPopular.js";
 import type { NetworkSuggestions } from "./NetworkSuggestions.js";
 import { alternate, type PeopleSearch } from "./PeopleSearch.js";
 import type { PopularAccounts } from "./PopularAccounts.js";
+import type { PodcastEpisodes } from "./PodcastEpisodes.js";
 import type { PopularPosts } from "./PopularPosts.js";
+import type { LinkPosts } from "./LinkPosts.js";
+import type { SameStory } from "./SameStory.js";
+import type { TrendingLinks } from "./TrendingLinks.js";
 import type { AuthorPosts } from "./AuthorPosts.js";
 import type { TagPosts } from "./TagPosts.js";
 import type { Trending } from "./Trending.js";
@@ -51,7 +56,6 @@ export interface ContentSearch {
 
 export const MAX_TAGS = 200;
 export const MAX_LIMIT = 50;
-const TAG_PATTERN = /^[\p{L}\p{N}_]{1,100}$/u;
 const RESULT_TTL_SECONDS = 10 * 60;
 const WINDOW_DAYS = 30;
 /** Authors read from the index per protocol. */
@@ -134,6 +138,12 @@ export class SuggestionService {
     people?: PeopleSearch | null;
     trending?: Trending | null;
     popularPosts?: PopularPosts | null;
+    podcasts?: PodcastEpisodes | null;
+    /** Web pages many people share, when servers to read them from are set. */
+    trendingLinks?: TrendingLinks | null;
+    sameStory?: SameStory | null;
+    /** Finds and takes in the posts about a web page someone opens. */
+    linkPosts?: LinkPosts | null;
     /** Takes in recent posts with a hashtag someone opens. */
     tagPosts?: TagPosts | null;
     /** Takes in the posts of an account whose profile someone opens. */
@@ -191,6 +201,23 @@ export class SuggestionService {
 
   get tagPosts(): TagPosts | null {
     return this.deps.tagPosts ?? null;
+  }
+
+  get linkPosts(): LinkPosts | null {
+    return this.deps.linkPosts ?? null;
+  }
+
+  get podcasts(): PodcastEpisodes | null {
+    return this.deps.podcasts ?? null;
+  }
+
+  get trendingLinks(): TrendingLinks | null {
+    return this.deps.trendingLinks ?? null;
+  }
+
+  /** Null when the model is off. */
+  get sameStory(): SameStory | null {
+    return this.deps.sameStory ?? null;
   }
 
   get popularPosts(): PopularPosts | null {

@@ -326,8 +326,25 @@ export function canonicalAttachmentsToApAttachments(
       presentation: attachment.presentation === "gif" && attachment.mediaType.toLowerCase().startsWith("video/")
         ? "gif"
         : undefined,
+      subtitleLanguage: attachment.captions?.length
+        ? attachment.captions.map(({ language, url, automatic }) => ({
+          identifier: language,
+          name: languageName(language),
+          ...(automatic ? { automaticallyGenerated: true } : {}),
+          url: { type: "Link", mediaType: "text/vtt", href: url },
+        }))
+        : undefined,
     };
   });
+}
+
+/** The language's name in that language, as PeerTube names it. */
+function languageName(language: string): string {
+  try {
+    return new Intl.DisplayNames([language], { type: "language" }).of(language) ?? language;
+  } catch {
+    return language;
+  }
 }
 
 function activityPubMediaTypeForAttachment(mediaType: string): "Image" | "Video" | "Audio" | "Document" {

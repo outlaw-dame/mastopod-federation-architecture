@@ -26,6 +26,7 @@ import type { AtSessionContext } from '../auth/AtSessionTypes.js';
 import type { AtWriteGateway } from '../writes/AtWriteTypes.js';
 import { isValidDid, isValidHandle } from '../identity/HandleResolutionReader.js';
 import { AT_BLOCK_COLLECTION, isLocallyHostedBinding } from './AtBlockRelationService.js';
+import { tidFromHash } from '../repo/AtRkeyService.js';
 import { AT_LIST_COLLECTION, AT_LISTBLOCK_COLLECTION, isValidRkey, parseListUri } from './AtBlockListUris.js';
 import type { AtListMembership } from './AtListMembershipResolver.js';
 
@@ -120,8 +121,9 @@ export function listBlockCanonicalRefId(ownerDid: string, listUri: string, salt?
   return createHash('sha256').update(`listblock:${ownerDid}:${listUri}${salt ? `:${salt}` : ''}`).digest('hex');
 }
 
+/** A block's record key: a TID, as app.bsky.graph.block's lexicon asks, the same every time for one block. */
 export function blockRkey(canonicalRefId: string): string {
-  return canonicalRefId.slice(0, 13);
+  return tidFromHash(canonicalRefId);
 }
 
 function normalizeSubjectInput(subject: unknown): string {

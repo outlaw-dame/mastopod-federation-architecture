@@ -208,6 +208,38 @@ describe("Inbound worker — conversation backfill", () => {
     }
   });
 
+  it("passes the counts of a post on our own Pod to Memory only, and of public posts only", async () => {
+    const received: Array<{ headers: IncomingHttpHeaders; body: any }> = [];
+    let status = 200;
+    const memory = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (chunk) => { raw += chunk; });
+      req.on("end", () => {
+        received.push({ headers: req.headers, body: JSON.parse(raw) });
+        res.statusCode = status;
+        res.end("{}");
+      });
+    });
+    await new Promise<void>((resolve) => memory.listen(0, "127.0.0.1", resolve));
+    try {
+      const { worker, redpanda } = setup({ memoryWebhookUrl: `http://127.0.0.1:${(memory.address() as AddressInfo).port}/ap/webhook/ingress` });
+      const counts = { likeCount: 3, repostCount: 1, replyCount: 0 };
+      expect(await worker.passOwnPost(note(), counts, { onlyIfKnown: true })).toBe(true);
+      expect(await worker.passOwnPost(note(), counts, { onlyIfKnown: false })).toBe(true);
+      expect(received.map(({ headers }) => headers["x-counts-only"])).toEqual(["1", undefined]);
+      expect(received[0]!.body).toMatchObject({ type: "Create", actor: AUTHOR, object: { id: POST } });
+      expect(JSON.parse(String(received[0]!.headers["x-origin-counts"]))).toMatchObject(counts);
+      expect(redpanda.publishToStream2).not.toHaveBeenCalled();
+
+      expect(await worker.passOwnPost(note({ to: [`${AUTHOR}/followers`], cc: [] }), counts, { onlyIfKnown: true })).toBe(false);
+      expect(received).toHaveLength(2);
+      status = 500;
+      expect(await worker.passOwnPost(note(), counts, { onlyIfKnown: true })).toBe(false);
+    } finally {
+      await new Promise<void>((resolve) => memory.close(() => resolve()));
+    }
+  });
+
   it("does not start from a post someone else claims to have written", async () => {
     const { worker, triggers } = setup();
     const other = "https://origin.example/users/mallory";

@@ -1,60 +1,13 @@
-import { describe, expect, it, vi, beforeEach } from "vitest";
+import { describe, expect, it } from "vitest";
 import { ensureDefaultModuleConfigs } from "../admin/mrf/bootstrap.js";
 import { InMemoryMRFAdminStore } from "../admin/mrf/store.memory.js";
-import type { KeywordFilterConfig, KeywordRule } from "../admin/mrf/registry/modules/keyword-filter.js";
+import { keywordFilterRegistration, type KeywordFilterConfig, type KeywordRule } from "../admin/mrf/registry/modules/keyword-filter.js";
 import { evaluateKeywordFilter } from "./KeywordFilterPolicy.js";
-
-// ---------------------------------------------------------------------------
-// Mock the embedding model so tests never touch the network or ONNX runtime.
-//
-// vi.hoisted() runs before all imports — its return value can be referenced
-// safely inside vi.mock() factories, which are also hoisted.
-//
-// Controlled vectors (dim=4, unit-length):
-//   VEC_A  = [1,0,0,0]  — "spam concept" pattern embedding
-//   VEC_A2 = [1,0,0,0]  — identical to VEC_A → cosine similarity = 1.0
-//   VEC_B  = [0,1,0,0]  — orthogonal to VEC_A → cosine similarity = 0.0
-// ---------------------------------------------------------------------------
-
-const tryEmbedMock = vi.hoisted(() =>
-  vi.fn<(text: string) => Promise<Float32Array | null>>(),
-);
-
-vi.mock("./embedding/EmbeddingModel.js", () => ({
-  tryEmbed: tryEmbedMock,
-  prewarmEmbeddingModel: vi.fn(),
-  EMBEDDING_DIM: 4,
-}));
-
-// ---------------------------------------------------------------------------
-// Test vectors and helpers
-// ---------------------------------------------------------------------------
-
-const VEC_A  = new Float32Array([1, 0, 0, 0]); // "spam concept" pattern
-const VEC_A2 = new Float32Array([1, 0, 0, 0]); // content sim=1.0 vs VEC_A
-const VEC_B  = new Float32Array([0, 1, 0, 0]); // orthogonal — sim=0.0 vs VEC_A
-
-const PATTERN_EMBEDDINGS = new Map<string, Float32Array>([
-  ["spam concept",   VEC_A],
-  ["unrelated topic", VEC_B],
-]);
-
-/**
- * Configure tryEmbed to return the known pattern embedding when the text is a
- * pattern key, or `contentEmb` otherwise (simulating an inbound post vector).
- */
-function setupEmbedMock(contentEmb: Float32Array | null = VEC_A2): void {
-  tryEmbedMock.mockImplementation(async (text: string) => {
-    return PATTERN_EMBEDDINGS.get(text) ?? contentEmb;
-  });
-}
 
 const NOW = () => "2026-04-28T12:00:00.000Z";
 
 function rule(opts: Partial<KeywordRule> & { pattern: string }): KeywordRule {
   return {
-    semantic: false,
-    similarityThreshold: 0.75,
     wholeWord: false,
     caseSensitive: false,
     ...opts,
@@ -62,7 +15,7 @@ function rule(opts: Partial<KeywordRule> & { pattern: string }): KeywordRule {
 }
 
 async function makeStore(
-  overrides: Partial<KeywordFilterConfig> = {},
+  overrides: Partial<KeywordFilterConfig> | Record<string, unknown> = {},
   mode: "dry-run" | "enforce" = "enforce",
 ) {
   const mrf = new InMemoryMRFAdminStore(NOW);
@@ -88,8 +41,6 @@ const BASE_INPUT = {
 // ---------------------------------------------------------------------------
 
 describe("evaluateKeywordFilter — null / disabled guards", () => {
-  beforeEach(() => setupEmbedMock());
-
   it("returns null when mrfStore is null", async () => {
     const result = await evaluateKeywordFilter(null, { ...BASE_INPUT, text: "buy now at spam.example" });
     expect(result).toBeNull();
@@ -139,14 +90,11 @@ describe("evaluateKeywordFilter — null / disabled guards", () => {
 // ---------------------------------------------------------------------------
 
 describe("evaluateKeywordFilter — literal matching", () => {
-  beforeEach(() => setupEmbedMock());
-
   it("matches a simple substring case-insensitively by default", async () => {
     const mrf = await makeStore({ rules: [rule({ pattern: "buy now" })] });
     const result = await evaluateKeywordFilter(mrf, { ...BASE_INPUT, text: "BUY NOW while stocks last!" }, { now: NOW });
     expect(result).not.toBeNull();
     expect(result!.matchedPattern).toBe("buy now");
-    expect(result!.similarity).toBeUndefined();
   });
 
   it("does NOT match when caseSensitive=true and case differs", async () => {
@@ -192,139 +140,42 @@ describe("evaluateKeywordFilter — literal matching", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Semantic matching
+// Rules stored by earlier versions, which could also match by meaning
 // ---------------------------------------------------------------------------
 
-describe("evaluateKeywordFilter — semantic matching", () => {
-  beforeEach(() => setupEmbedMock(VEC_A2)); // content similar to "spam concept"
+describe("evaluateKeywordFilter — stored rules from earlier versions", () => {
+  const old = (pattern: string, semantic: boolean) =>
+    ({ pattern, semantic, similarityThreshold: 0.75, wholeWord: false, caseSensitive: false });
 
-  it("matches when content embedding is similar to pattern (sim ≥ threshold)", async () => {
-    // "spam concept" → VEC_A; content → VEC_A2; similarity = 1.0 ≥ 0.75
+  it("keeps exact and hashtag rules working and leaves out the ones that matched by meaning", async () => {
     const mrf = await makeStore({
-      rules: [rule({ pattern: "spam concept", semantic: true, similarityThreshold: 0.75 })],
+      matchStrategy: "best",
+      rules: [old("financial scam", true), old("buy now", false), old("#deepfake", true)],
+      action: "label",
     });
-    const result = await evaluateKeywordFilter(mrf, {
-      ...BASE_INPUT,
-      text: "purchase crypto tokens now for exclusive deals",
-    }, { now: NOW });
-    expect(result).not.toBeNull();
-    expect(result!.matchedPattern).toBe("spam concept");
-    expect(result!.similarity).toBeCloseTo(1.0, 5);
+    const evaluate = (text: string) => evaluateKeywordFilter(mrf, { ...BASE_INPUT, text }, { now: NOW });
+    expect(await evaluate("buy now, exclusive")).toMatchObject({ matchedPattern: "buy now", appliedAction: "label" });
+    expect(await evaluate("another #Deepfake")).toMatchObject({ matchedPattern: "#deepfake", matchedField: "hashtag" });
+    // The retired rule doesn't turn into an exact one.
+    expect(await evaluate("that was a financial scam")).toBeNull();
   });
 
-  it("does NOT match when content embedding is dissimilar (sim < threshold)", async () => {
-    // Content → VEC_B (orthogonal to VEC_A); similarity = 0.0 < 0.75
-    setupEmbedMock(VEC_B);
-    const mrf = await makeStore({
-      rules: [rule({ pattern: "spam concept", semantic: true, similarityThreshold: 0.75 })],
-    });
-    const result = await evaluateKeywordFilter(mrf, {
-      ...BASE_INPUT,
-      text: "a perfectly normal post about my day",
-    }, { now: NOW });
-    expect(result).toBeNull();
+  it("refuses a new rule that matches by meaning, and says what to use instead", () => {
+    const patch = (rules: unknown[]) => keywordFilterRegistration.validateAndNormalizeConfig({ rules }, {
+      partial: true, existingConfig: keywordFilterRegistration.getDefaultConfig(),
+    }).config;
+    expect(() => patch([old("financial scam", true)])).toThrow(/retired.*exact phrase or a #hashtag/);
+    expect(patch([old("financial scam", false)]).rules)
+      .toEqual([{ pattern: "financial scam", wholeWord: false, caseSensitive: false }]);
   });
 
-  it("includes similarity score in the decision result", async () => {
-    const mrf = await makeStore({
-      rules: [rule({ pattern: "spam concept", semantic: true, similarityThreshold: 0.75 })],
+  it("leaves retired rules out when another setting of an old config is edited", () => {
+    const existingConfig = { ...keywordFilterRegistration.getDefaultConfig(), rules: [old("a", true), old("b", false)] };
+    const { config } = keywordFilterRegistration.validateAndNormalizeConfig({ action: "label" }, {
+      partial: true, existingConfig: existingConfig as unknown as KeywordFilterConfig,
     });
-    const result = await evaluateKeywordFilter(mrf, { ...BASE_INPUT, text: "buy now exclusive deal" }, { now: NOW });
-    expect(result).not.toBeNull();
-    expect(typeof result!.similarity).toBe("number");
-    expect(result!.similarity).toBeGreaterThanOrEqual(0.75);
-  });
-
-  it("includes similarity in the trace reason when traceReasons=true", async () => {
-    const mrf = await makeStore({
-      rules: [rule({ pattern: "spam concept", semantic: true, similarityThreshold: 0.75 })],
-      traceReasons: true,
-    });
-    const result = await evaluateKeywordFilter(mrf, { ...BASE_INPUT, text: "exclusive deals right now" }, { now: NOW });
-    expect(result).not.toBeNull();
-    expect(result!.reason).toMatch(/semantically matched/);
-    expect(result!.reason).toContain("spam concept");
-    expect(result!.reason).toMatch(/similarity/);
-  });
-
-  it("embeds content only once even when multiple semantic rules are present", async () => {
-    tryEmbedMock.mockClear();
-    setupEmbedMock(VEC_B); // Dissimilar — neither rule matches
-
-    const mrf = await makeStore({
-      rules: [
-        rule({ pattern: "spam concept",   semantic: true, similarityThreshold: 0.9 }),
-        rule({ pattern: "unrelated topic", semantic: true, similarityThreshold: 0.9 }),
-      ],
-    });
-
-    const contentText = "unique-content-string-for-dedup-test";
-    await evaluateKeywordFilter(mrf, { ...BASE_INPUT, text: contentText }, { now: NOW });
-
-    // Content must be embedded exactly once, regardless of how many semantic rules exist.
-    const contentCalls = tryEmbedMock.mock.calls.filter(([t]) => t === contentText);
-    expect(contentCalls.length).toBe(1);
-  });
-
-  it("is fail-open when the model returns null (model unavailable)", async () => {
-    // First call (content embed) returns null; subsequent calls return pattern embeddings.
-    tryEmbedMock.mockImplementationOnce(async (_text: string) => null);
-
-    const mrf = await makeStore({
-      rules: [rule({ pattern: "spam concept", semantic: true, similarityThreshold: 0.75 })],
-    });
-    const result = await evaluateKeywordFilter(mrf, {
-      ...BASE_INPUT,
-      text: "content that would semantically match if model were available",
-    }, { now: NOW });
-    // Model unavailable → fail-open → null
-    expect(result).toBeNull();
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Mixed literal + semantic ordering
-// ---------------------------------------------------------------------------
-
-describe("evaluateKeywordFilter — mixed literal + semantic ordering", () => {
-  beforeEach(() => setupEmbedMock(VEC_A2)); // content matches "spam concept" semantically
-
-  it("literal rule wins when it appears before a matching semantic rule", async () => {
-    const mrf = await makeStore({
-      rules: [
-        rule({ pattern: "buy now", semantic: false }),
-        rule({ pattern: "spam concept", semantic: true, similarityThreshold: 0.75 }),
-      ],
-    });
-    const result = await evaluateKeywordFilter(mrf, {
-      ...BASE_INPUT,
-      text: "buy now at spam.example — exclusive deals!",
-    }, { now: NOW });
-    expect(result).not.toBeNull();
-    expect(result!.matchedPattern).toBe("buy now");
-    expect(result!.similarity).toBeUndefined();
-  });
-
-  it("semantic rule wins when all earlier literal rules miss", async () => {
-    const mrf = await makeStore({
-      rules: [
-        rule({ pattern: "nonexistent-phrase", semantic: false }),
-        rule({ pattern: "spam concept",       semantic: true, similarityThreshold: 0.75 }),
-      ],
-    });
-    const result = await evaluateKeywordFilter(mrf, { ...BASE_INPUT, text: "purchase crypto tokens now" }, { now: NOW });
-    expect(result).not.toBeNull();
-    expect(result!.matchedPattern).toBe("spam concept");
-    expect(result!.similarity).toBeDefined();
-  });
-
-  it("does NOT embed content when there are only literal rules", async () => {
-    tryEmbedMock.mockClear();
-    const mrf = await makeStore({ rules: [rule({ pattern: "xyz-no-match" })] });
-    await evaluateKeywordFilter(mrf, { ...BASE_INPUT, text: "harmless content" }, { now: NOW });
-    // No semantic rules — tryEmbed must never be called for the content text.
-    const contentCalls = tryEmbedMock.mock.calls.filter(([t]) => t === "harmless content");
-    expect(contentCalls.length).toBe(0);
+    expect(config).toMatchObject({ action: "label", rules: [{ pattern: "b" }] });
+    expect(config.rules).toHaveLength(1);
   });
 });
 
@@ -333,8 +184,6 @@ describe("evaluateKeywordFilter — mixed literal + semantic ordering", () => {
 // ---------------------------------------------------------------------------
 
 describe("evaluateKeywordFilter — mode handling", () => {
-  beforeEach(() => setupEmbedMock());
-
   it("applies configured action in enforce mode", async () => {
     const mrf = await makeStore({ rules: [rule({ pattern: "spam" })], action: "filter" }, "enforce");
     const result = await evaluateKeywordFilter(mrf, { ...BASE_INPUT, text: "this is spam" }, { now: NOW });
@@ -357,8 +206,6 @@ describe("evaluateKeywordFilter — mode handling", () => {
 // ---------------------------------------------------------------------------
 
 describe("evaluateKeywordFilter — trace", () => {
-  beforeEach(() => setupEmbedMock());
-
   it("writes a trace entry on a literal match", async () => {
     const mrf = await makeStore({ rules: [rule({ pattern: "spam" })] });
     await evaluateKeywordFilter(
@@ -370,21 +217,6 @@ describe("evaluateKeywordFilter — trace", () => {
     const trace = traces.items.find((t) => t.moduleId === "keyword-filter");
     expect(trace).toBeDefined();
     expect(trace!.activityId).toBe("https://remote.example/activities/trace-test");
-  });
-
-  it("writes a trace entry on a semantic match", async () => {
-    const mrf = await makeStore({
-      rules: [rule({ pattern: "spam concept", semantic: true, similarityThreshold: 0.75 })],
-    });
-    await evaluateKeywordFilter(
-      mrf,
-      { ...BASE_INPUT, activityId: "https://remote.example/activities/sem-trace", text: "buy now exclusive" },
-      { now: NOW, requestId: "req-sem-trace" },
-    );
-    const traces = await mrf.listTraces({ limit: 10 });
-    const trace = traces.items.find((t) => t.moduleId === "keyword-filter");
-    expect(trace).toBeDefined();
-    expect(trace!.activityId).toBe("https://remote.example/activities/sem-trace");
   });
 
   it("omits reason when traceReasons=false", async () => {
@@ -400,8 +232,6 @@ describe("evaluateKeywordFilter — trace", () => {
 // ---------------------------------------------------------------------------
 
 describe("evaluateKeywordFilter — minContentLength", () => {
-  beforeEach(() => setupEmbedMock());
-
   it("evaluates content exactly at minContentLength", async () => {
     const mrf = await makeStore({ rules: [rule({ pattern: "spam" })], minContentLength: 4 });
     expect(await evaluateKeywordFilter(mrf, { ...BASE_INPUT, text: "spam" }, { now: NOW })).not.toBeNull();
@@ -413,7 +243,7 @@ describe("evaluateKeywordFilter — minContentLength", () => {
   });
 });
 
-describe("structured hashtags and review-only semantic ranking", () => {
+describe("structured hashtags", () => {
   it("matches explicit metadata tags even without body text; never matches a longer tag", async () => {
     const store = await makeStore({ rules: [rule({ pattern: "#misogynoir" })], action: "label" });
     expect(await evaluateKeywordFilter(store, { ...BASE_INPUT, text: null, hashtags: ["#MISOGYNOIR"] })).toMatchObject({ matchedField: "hashtag" });
@@ -424,23 +254,5 @@ describe("structured hashtags and review-only semantic ranking", () => {
     const store = await makeStore({ rules: [rule({ pattern: "猫", wholeWord: true })] });
     expect(await evaluateKeywordFilter(store, { ...BASE_INPUT, text: "猫" })).not.toBeNull();
     expect(await evaluateKeywordFilter(store, { ...BASE_INPUT, text: "小猫咪" })).toBeNull();
-  });
-  it("ranks the strongest semantic match across bounded article windows", async () => {
-    const tail = "unique-final-sentence-for-ranking";
-    tryEmbedMock.mockImplementation(async (value) => {
-      if (value === "rank candidate one") return new Float32Array([0.8, 0.6, 0, 0]);
-      if (value === "rank candidate two") return VEC_A;
-      return value.includes(tail) ? VEC_A : new Float32Array([0, 0, 1, 0]);
-    });
-    const store = await makeStore({ matchStrategy: "best", action: "label", rules: [
-      rule({ pattern: "rank candidate one", semantic: true }),
-      rule({ pattern: "rank candidate two", semantic: true }),
-    ] }, "dry-run");
-    expect(await evaluateKeywordFilter(store, { ...BASE_INPUT, text: "ordinary sentence. ".repeat(100) + tail }))
-      .toMatchObject({ matchedPattern: "rank candidate two", similarity: 1, appliedAction: "accept" });
-  });
-  it("does not turn review-only semantic ranking into automatic rejection", async () => {
-    const store = await makeStore({ matchStrategy: "best", action: "reject", rules: [rule({ pattern: "spam", semantic: true })] });
-    await expect(evaluateKeywordFilter(store, { ...BASE_INPUT, text: "spam" })).rejects.toThrow("requires label action");
   });
 });

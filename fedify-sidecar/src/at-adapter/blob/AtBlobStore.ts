@@ -32,6 +32,9 @@ export interface StoredBlobMetadata {
   mimeType: string;
   size: number;
   createdAt: string;
+  /** The picture's size, when the pipeline that made it said so (never stored). */
+  width?: number;
+  height?: number;
 }
 
 export interface PutBlobOptions {
@@ -64,6 +67,11 @@ export interface AtBlobStore {
     source: { bytes: Uint8Array; mimeType: string } | { sha256: string; mimeType: string },
     profile: AtBlobRenditionProfile
   ): Promise<StoredBlobMetadata>;
+  /**
+   * The same for a file on one of our own Pods, by its address: the pipeline reads it from the Pod and picks the
+   * profile. `presentation` is "gif" for a GIF, which becomes a video. Null when there is no such file.
+   */
+  preparePodFile?(did: string, sourceUrl: string): Promise<(StoredBlobMetadata & { presentation?: 'gif' }) | null>;
   /** Public CDN URL of a blob's bytes, when the store has one. */
   publicUrl?(cid: string, mimeType: string): Promise<string | null>;
 }
@@ -346,11 +354,33 @@ export class MediaPipelineAtBlobStore implements AtBlobStore {
           timeoutMs
         );
     await throwIfRejected(response, profile);
-    const stored = (await response.json()) as { sha256?: string; size?: number; mimeType?: string };
+    return this.storedRendition(did, await response.json());
+  }
+
+  async preparePodFile(did: string, sourceUrl: string): Promise<(StoredBlobMetadata & { presentation?: 'gif' }) | null> {
+    const response = await this.request('/internal/blobs/prepare-source', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sourceUrl })
+    }, Math.max(this.timeoutMs, VIDEO_PREPARE_TIMEOUT_MS));
+    if (response.status === 404) {
+      await response.arrayBuffer().catch(() => undefined);
+      return null;
+    }
+    await throwIfRejected(response, 'post media');
+    const answer = (await response.json()) as { presentation?: unknown };
+    const meta = await this.storedRendition(did, answer);
+    return answer.presentation === 'gif' ? { ...meta, presentation: 'gif' } : meta;
+  }
+
+  /** Remembers a rendition the pipeline stored for this DID, with its size where the answer has it. */
+  private async storedRendition(did: string, answer: unknown): Promise<StoredBlobMetadata> {
+    const stored = answer as { sha256?: string; size?: number; mimeType?: string; width?: number; height?: number };
     if (!stored.sha256 || !/^[0-9a-f]{64}$/.test(stored.sha256) || typeof stored.size !== 'number' || !stored.mimeType) {
       throw new Error('Media pipeline returned an invalid rendition');
     }
-    return this.remember(did, rawBlobCidFromSha256Hex(stored.sha256), stored.mimeType, stored.size);
+    const meta = await this.remember(did, rawBlobCidFromSha256Hex(stored.sha256), stored.mimeType, stored.size);
+    return isPixels(stored.width) && isPixels(stored.height) ? { ...meta, width: stored.width, height: stored.height } : meta;
   }
 
   async publicUrl(cid: string, mimeType: string): Promise<string | null> {
@@ -564,3 +594,5 @@ export function createAtBlobStoreFromEnv(
     warning: 'AT blob bytes are stored in Redis; set MEDIA_PIPELINE_BLOB_BASE_URL and MEDIA_PIPELINE_BLOB_TOKEN to store them once in the media bucket'
   };
 }
+
+const isPixels = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value > 0;

@@ -5,8 +5,12 @@
  *  - ATProto: the posts most people liked, reposted, answered or quoted across every
  *    connected relay (RelayPostCounts). Their current counts and labels are read from the
  *    AppView; a post whose labels can't be read is not shown.
- *  - The fediverse: what large servers trend (FediverseTrends), and the posts in
- *    our own index whose servers state enough likes and boosts.
+ *  - The fediverse: what large servers trend (FediverseTrends), the posts in
+ *    our own index whose servers state enough likes and boosts, and the posts
+ *    people react to through this server (ReactedPosts), with the counts their own
+ *    server gives now. The last are how posts made on a Pod count, in Paper or any
+ *    other app: nothing states their counts to us. One that is on ATProto too is
+ *    one post, with what it collected on both.
  *
  * Within a network a post ranks by how many people it reached, halved every
  * HALF_LIFE_HOURS. Likes and reposts carry it; replies and quotes add to that,
@@ -15,6 +19,8 @@
  * put together by place, never by count, so the larger network doesn't fill the
  * list (rankTogether). A bridged copy is folded into its original, and each
  * author has at most one post.
+ *
+ * A post from here gets no better place than others with the same counts.
  *
  * Only first posts without a content warning, by authors who pass the consent
  * check suggestions use. This server's moderation applies each time the list is
@@ -26,13 +32,15 @@
  * author's own server, the way a thread's posts are, and the app shows its copy.
  */
 import { excludeHashtagOnly } from "../search/queries/HashtagOnlyPosts.js";
-import { asArray, DID_PATTERN, record, type AccountConsentChecker, type AppViewGet, type DiscoveryCache } from "./AccountConsent.js";
+import { asArray, DID_PATTERN, record, type AccountConsentChecker, type ApReader, type AppViewGet, type DiscoveryCache } from "./AccountConsent.js";
 import { screenRefuses, type ProfileScreen } from "./AccountProfiles.js";
 import { categoryOf, categoryOfText, type Category } from "./Categories.js";
 import { originalOfBridgedPost, rankTogether } from "./CrossNetwork.js";
 import type { FediverseTrends } from "./FediverseTrends.js";
 import { detectLanguage, languageCodes, readersFirst } from "./Languages.js";
 import { KeptList } from "./KeptList.js";
+import { readOriginCounts } from "./OriginCounts.js";
+import type { ReactedPosts } from "./ReactedPosts.js";
 import type { RelayPostCounts } from "./RelayPostCounts.js";
 import type { ContentSearch } from "./SuggestionService.js";
 import type { Picture, TopicModel } from "./TopicModel.js";
@@ -50,6 +58,9 @@ const HALF_LIFE_HOURS = 3;
 /** Likes and boosts a post in our index needs; Mastodon trends from five as well. */
 const MIN_ENGAGEMENT = 5;
 const AT_CANDIDATES = 150;
+/** Posts people here reacted to: how many are looked up in our index, and how many of those have their counts read. */
+const REACTED_CANDIDATES = 200;
+const REACTED_READS = 40;
 const POSTS_PER_REQUEST = 25;
 const CONCURRENCY = 6;
 const BRING_CONCURRENCY = 3;
@@ -91,6 +102,14 @@ interface Candidate extends Engagement {
   text: string;
   picture?: Picture | null;
   bridged: boolean;
+  /** By an account of a Pod here. */
+  ours?: boolean;
+  /** Its address on ATProto, when it was published on both. */
+  atUri?: string;
+  /** What accounts of other servers added on the fediverse; an account here may have reacted on both networks at once. */
+  outside?: Engagement;
+  /** Taken in because someone reacted to it: it still has to reach MIN_ENGAGEMENT. */
+  unproven?: boolean;
 }
 
 /**
@@ -109,7 +128,8 @@ export function heat(engagement: number, createdAt: number, now: number): number
   return Math.log2(engagement + 1) - Math.max(0, now - createdAt) / HOUR_MS / HALF_LIFE_HOURS;
 }
 
-const labelled = (subject: Record<string, unknown> | null | undefined): boolean =>
+/** Whether a label keeps a post or account off a page shown to everyone. */
+export const hiddenByLabel = (subject: Record<string, unknown> | null | undefined): boolean =>
   asArray(subject?.["labels"]).map(record).some((label) =>
     label?.["neg"] !== true && typeof label?.["val"] === "string" && HIDDEN_LABELS.has(label["val"].toLowerCase()));
 
@@ -144,6 +164,8 @@ export class PopularPosts {
     consent: Pick<AccountConsentChecker, "checkActor" | "checkDid">;
     appView: AppViewGet;
     relayPosts?: Pick<RelayPostCounts, "top"> | null;
+    /** Posts people reacted to through this server, and what reads their counts from their own. */
+    reacted?: { posts: Pick<ReactedPosts, "top">; ap: ApReader } | null;
     fediverse?: Pick<FediverseTrends, "posts"> | null;
     screen?: ProfileScreen;
     /** Sorts posts whose hashtags don't say a category, behind the list. */
@@ -153,7 +175,7 @@ export class PopularPosts {
     /** Time allowed for checking authors. */
     budgetMs?: number;
     now?: () => number;
-    logger?: { warn(message: string, meta?: Record<string, unknown>): void };
+    logger?: { info?(message: string, meta?: Record<string, unknown>): void; warn(message: string, meta?: Record<string, unknown>): void };
   }) {
     this.kept = new KeptList({
       cache: deps.cache,
@@ -186,14 +208,17 @@ export class PopularPosts {
   private async build(): Promise<{ value: Listed[]; complete: boolean }> {
     const now = this.now();
     const deadline = now + (this.deps.budgetMs ?? 6000);
-    const [served, indexed, relayed] = await Promise.allSettled([
+    const [served, indexed, relayed, reacted] = await Promise.allSettled([
       this.deps.fediverse?.posts() ?? Promise.resolve([]),
       this.fromIndex(now),
       this.deps.relayPosts?.top(AT_CANDIDATES, now - MAX_AGE_MS) ?? Promise.resolve([]),
+      // Half the time at most, so that authors can still be checked.
+      this.fromReactions(now, now + (deadline - now) / 2),
     ]);
     if (served.status === "rejected") this.warn("fediverse servers", served.reason);
     if (indexed.status === "rejected") this.warn("index", indexed.reason);
     if (relayed.status === "rejected") this.warn("relay counts", relayed.reason);
+    if (reacted.status === "rejected") this.warn("reactions here", reacted.reason);
 
     const fediverse = new Map<string, Candidate>();
     /** ATProto posts whose fediverse copy was seen, with what it collected there. */
@@ -201,6 +226,7 @@ export class PopularPosts {
     for (const post of [
       ...(served.status === "fulfilled" ? served.value.map((entry): Candidate => ({ protocol: "ap", author: entry.actorUri, bridged: false, ...entry })) : []),
       ...(indexed.status === "fulfilled" ? indexed.value : []),
+      ...(reacted.status === "fulfilled" ? reacted.value.posts : []),
     ]) {
       if (now - post.createdAt > MAX_AGE_MS || post.createdAt > now + 5 * 60_000) continue;
       const original = originalOfBridgedPost(post.uri);
@@ -211,13 +237,24 @@ export class PopularPosts {
       // Servers count the same people: the largest count stands.
       const known = fediverse.get(post.uri);
       if (!known) fediverse.set(post.uri, post);
-      else Object.assign(known, larger(known, post));
+      else Object.assign(known, larger(known, post), { ours: known.ours || post.ours, atUri: known.atUri ?? post.atUri, outside: known.outside ?? post.outside });
     }
 
-    const wanted = [...new Set([...copies.keys(), ...(relayed.status === "fulfilled" ? relayed.value.map((post) => post.uri) : [])])];
-    const { posts: atproto, complete: atRead } = await this.readAt(wanted.slice(0, AT_CANDIDATES), copies, now);
+    const both = new Map([...fediverse.values()].flatMap((post) => post.atUri ? [[post.atUri, post] as const] : []));
+    const wanted = [...new Set([...both.keys(), ...copies.keys(), ...(relayed.status === "fulfilled" ? relayed.value.map((post) => post.uri) : [])])];
+    const { posts: atproto, refused, complete: atRead } = await this.readAt(wanted.slice(0, AT_CANDIDATES), copies, now);
     const byUrl = new Map([...fediverse.values()].flatMap((post) => [[post.uri, post] as const, ...(post.url ? [[post.url, post] as const] : [])]));
+    // A label on one side of a post keeps the whole post off the list, and so does not knowing whether there is one.
+    for (const [atUri, post] of both) if (refused.has(atUri)) fediverse.delete(post.uri);
     const native = atproto.filter(({ post, originalUrl }) => {
+      const same = both.get(post.uri);
+      if (same) {
+        // The AppView counts our own accounts' reactions too, so only those from other servers are added to its counts.
+        Object.assign(same, larger(same, { shares: post.shares + (same.outside?.shares ?? 0), talk: post.talk + (same.outside?.talk ?? 0) }), { bridged: true });
+        if (!same.langs.length) same.langs = post.langs;
+        same.picture ??= post.picture;
+        return false;
+      }
       const original = originalUrl ? byUrl.get(originalUrl) : undefined;
       if (!original) return true;
       original.shares += post.shares;
@@ -225,6 +262,7 @@ export class PopularPosts {
       original.bridged = true;
       return false;
     }).map(({ post }) => post);
+    for (const post of fediverse.values()) if (post.unproven && post.shares < MIN_ENGAGEMENT) fediverse.delete(post.uri);
 
     const ranked = [[...fediverse.values()], native].map((posts) => onePerAuthor(
       posts.map((post) => ({ post, heat: heat(reach(post), post.createdAt, now) })).sort((a, b) => b.heat - a.heat).map(({ post }) => post)));
@@ -250,30 +288,76 @@ export class PopularPosts {
         langs: post.langs,
       };
     });
+    this.deps.logger?.info?.("discovery: popular posts built", {
+      ap: value.filter((post) => post.protocol === "ap").length,
+      at: value.filter((post) => post.protocol === "at").length,
+      ours: value.filter((post) => byUri.get(post.uri)?.ours).length,
+      ...(reacted.status === "fulfilled" ? { reactedTo: reacted.value.found, countsRead: reacted.value.posts.length } : {}),
+    });
     void this.bringAll(value);
     void this.deps.topics?.sort(value.filter((post) => !post.told).map(({ uri }) => ({ key: uri, text: byUri.get(uri)!.text, picture: byUri.get(uri)!.picture ?? null })));
     return {
       value,
       complete: served.status === "fulfilled" && indexed.status === "fulfilled" && relayed.status === "fulfilled"
-        && atRead && checked.every((answer) => answer.complete),
+        && reacted.status === "fulfilled" && reacted.value.complete && atRead && checked.every((answer) => answer.complete),
     };
   }
 
   /** Fediverse posts in our own index with enough likes and boosts, as their servers last stated them. */
-  private async fromIndex(now: number): Promise<Candidate[]> {
+  private fromIndex(now: number): Promise<Candidate[]> {
+    return this.indexed(now, { range: { "engagement.likeCount": { gte: MIN_ENGAGEMENT } } }, 100);
+  }
+
+  /** Posts people reacted to through this server, with the counts their own server gives now. */
+  private async fromReactions(now: number, deadline: number): Promise<{ posts: Candidate[]; found: number; complete: boolean }> {
+    const uris = await this.deps.reacted?.posts.top(REACTED_CANDIDATES) ?? [];
+    if (!uris.length) return { posts: [], found: 0, complete: true };
+    const place = new Map(uris.map((uri, index) => [uri, index]));
+    // Every reaction to a post from here passes through here, but only some to others: ours are read first.
+    const found = (await this.indexed(now, { terms: { "ap.objectUri": uris } }, uris.length))
+      .sort((a, b) => Number(b.ours ?? false) - Number(a.ours ?? false) || place.get(a.uri)! - place.get(b.uri)!)
+      .slice(0, REACTED_READS);
+    const posts: Candidate[] = [];
+    let next = 0;
+    let complete = true;
+    // A read under way isn't waited for either: a slow server must not use up the time for checking authors.
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<null>((resolve) => { timer = setTimeout(resolve, Math.max(0, deadline - this.now()), null); });
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, found.length) }, async () => {
+      while (next < found.length) {
+        const post = found[next++]!;
+        if (this.now() >= deadline) { complete = false; return; }
+        const counts = await Promise.race([readOriginCounts(this.deps.reacted!.ap, post.uri).catch(() => null), late]);
+        if (!counts) {
+          // One of ours that can't be read is a fault to try again after; other servers fail all the time.
+          if (post.ours) complete = false;
+          continue;
+        }
+        const { likes, shares, replies } = counts;
+        posts.push({
+          ...post, shares: likes.total + shares.total, talk: replies.total,
+          outside: { shares: likes.outside + shares.outside, talk: replies.outside }, unproven: true,
+        });
+      }
+    })).finally(() => clearTimeout(timer));
+    return { posts, found: found.length, complete };
+  }
+
+  /** Recent public first posts of the fediverse in our own index that match, the most liked first. */
+  private async indexed(now: number, match: Record<string, unknown>, size: number): Promise<Candidate[]> {
     const response = await this.deps.content.search({
       index: this.deps.contentIndex ?? "public-content-v1",
       body: {
-        size: 100,
+        size,
         timeout: "3s",
-        _source: ["ap.objectUri", "at.uri", "author.apUri", "createdAt", "engagement", "tags", "langs", "title", "text", "sourceSafety", "bridge.standIn"],
+        _source: ["ap.objectUri", "at.uri", "author.apUri", "createdAt", "engagement", "tags", "langs", "title", "text", "sourceSafety", "sourceKind", "bridge.standIn"],
         query: {
           bool: {
             filter: [
               { term: { protocolPresence: "ap" } },
               { term: { isDeleted: false } },
               { range: { createdAt: { gte: new Date(now - MAX_AGE_MS).toISOString() } } },
-              { range: { "engagement.likeCount": { gte: MIN_ENGAGEMENT } } },
+              match,
             ],
             must_not: [...excludeHashtagOnly, { exists: { field: "replyToStableId" } }],
           },
@@ -288,8 +372,10 @@ export class PopularPosts {
       const author = doc?.author?.apUri;
       const createdAt = Date.parse(doc?.createdAt);
       if (typeof uri !== "string" || typeof author !== "string" || !Number.isFinite(createdAt)) return [];
-      // An ATProto original with a fediverse copy is ranked on its own network.
-      if (doc.at?.uri || doc.bridge?.standIn || doc.sourceSafety?.sensitive || doc.sourceSafety?.contentWarning) return [];
+      // An ATProto original with a fediverse copy is ranked on its own network. One of ours on both is the same post.
+      const ours = doc.sourceKind === "local";
+      const atUri = typeof doc.at?.uri === "string" ? doc.at.uri : undefined;
+      if ((atUri && !ours) || doc.bridge?.standIn || doc.sourceSafety?.sensitive || doc.sourceSafety?.contentWarning) return [];
       return [{
         protocol: "ap", uri, url: null, author, createdAt,
         shares: (Number(doc.engagement?.likeCount) || 0) + (Number(doc.engagement?.repostCount) || 0),
@@ -298,6 +384,8 @@ export class PopularPosts {
         tags: asArray(doc.tags).filter((tag): tag is string => typeof tag === "string"),
         text: [doc.title, doc.text].filter((part) => typeof part === "string").join("\n").slice(0, 5000),
         bridged: false,
+        ...(ours ? { ours } : {}),
+        ...(atUri ? { atUri } : {}),
       }];
     });
   }
@@ -307,9 +395,12 @@ export class PopularPosts {
     const pages = Array.from({ length: Math.ceil(uris.length / POSTS_PER_REQUEST) }, (_, i) =>
       uris.slice(i * POSTS_PER_REQUEST, (i + 1) * POSTS_PER_REQUEST));
     let complete = true;
+    /** Posts a label keeps back, and those whose labels could not be read. One the AppView doesn't have has none to read. */
+    const refused = new Set<string>();
     const answers = await Promise.all(pages.map((page) =>
       this.deps.appView("app.bsky.feed.getPosts", { uris: page }).catch((error) => {
         complete = false;
+        for (const uri of page) refused.add(uri);
         this.warn("AppView posts", error);
         return null;
       })));
@@ -321,8 +412,12 @@ export class PopularPosts {
       const uri = view?.["uri"];
       const did = author?.["did"];
       if (!view || !post || typeof uri !== "string" || !asked.has(uri) || typeof did !== "string" || !DID_PATTERN.test(did)) return [];
-      if (!uri.startsWith(`at://${did}/`) || post["reply"] || labelled(view) || labelled(author)) return [];
-      if (labelled({ labels: record(post["labels"])?.["values"] })) return [];
+      if (!uri.startsWith(`at://${did}/`)) return [];
+      if (hiddenByLabel(view) || hiddenByLabel(author) || hiddenByLabel({ labels: record(post["labels"])?.["values"] })) {
+        refused.add(uri);
+        return [];
+      }
+      if (post["reply"]) return [];
       const createdAt = Date.parse(String(post["createdAt"]));
       if (!Number.isFinite(createdAt) || now - createdAt > MAX_AGE_MS || createdAt > now + 5 * 60_000) return [];
       const handle = typeof author!["handle"] === "string" ? author!["handle"] : "";
@@ -341,7 +436,7 @@ export class PopularPosts {
         },
       }];
     });
-    return { posts, complete };
+    return { posts, refused, complete };
   }
 
   /** The first posts whose authors agreed to be found, in order. */
@@ -354,8 +449,8 @@ export class PopularPosts {
       while (next < posts.length && accepted < PER_NETWORK) {
         const index = next++;
         if (this.now() >= deadline) { complete = false; return; }
-        const { protocol, author } = posts[index]!;
-        const answer = await (protocol === "at" ? this.deps.consent.checkDid(author) : this.deps.consent.checkActor(author)).catch(() => null);
+        const { protocol, author, ours } = posts[index]!;
+        const answer = await (protocol === "at" ? this.deps.consent.checkDid(author) : this.deps.consent.checkActor(author, ours ? { ours } : {})).catch(() => null);
         if (!answer?.ok) continue;
         passed[index] = true;
         accepted += 1;

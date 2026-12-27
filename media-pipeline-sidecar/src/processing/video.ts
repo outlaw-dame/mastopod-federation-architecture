@@ -350,6 +350,20 @@ export async function probeVideoCodecs(
   return { video: video?.codec_name, pixelFormat: video?.pix_fmt, audio: audio?.codec_name };
 }
 
+/** A video's size as it is shown: a phone records upright video on its side, with a turn noted beside it. */
+export async function videoDisplaySize(inputPath: string): Promise<{ width?: number; height?: number }> {
+  const { stdout } = await execFileAsync(getFfprobePath() || 'ffprobe', [
+    // The whole stream: older versions of ffprobe have no name for its side data, where the turn is.
+    '-protocol_whitelist', 'file', '-v', 'error', '-select_streams', 'v:0', '-show_streams', '-of', 'json', inputPath
+  ], { timeout: 30_000 });
+  const stream = (JSON.parse(stdout) as {
+    streams?: Array<{ width?: number; height?: number; side_data_list?: Array<{ rotation?: number }> }>;
+  }).streams?.[0];
+  if (!stream?.width || !stream.height) return {};
+  const turn = stream.side_data_list?.find((entry) => typeof entry.rotation === 'number')?.rotation ?? 0;
+  return Math.abs(turn) % 180 === 90 ? { width: stream.height, height: stream.width } : { width: stream.width, height: stream.height };
+}
+
 /** ffprobe's "30000/1001"; undefined for "0/0", an unknown rate. */
 function parseFrameRate(value: string | undefined): number | undefined {
   const [frames, seconds] = (value ?? '').split('/').map(Number);
