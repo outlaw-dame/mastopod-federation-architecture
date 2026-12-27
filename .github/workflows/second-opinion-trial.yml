@@ -21,12 +21,12 @@ jobs:
         with: { python-version: '3.12' }
       - run: npm ci --ignore-scripts
         working-directory: fedify-sidecar
-      - run: pip install -q numpy && mkdir "$RUNNER_TEMP/w" && df -h / | tail -1
+      - run: pip install -q numpy && mkdir "$RUNNER_TEMP/w" && cd "$RUNNER_TEMP/w" && npm init -y >/dev/null && npm install --silent @huggingface/transformers@4.3.2
       - run: node --import tsx scripts/second-opinion/posts.ts "$RUNNER_TEMP/w/posts.json"
         working-directory: fedify-sidecar
         env: { LIVE: '8000' }
       - run: |
-          S="$GITHUB_WORKSPACE/fedify-sidecar/scripts"; cd "$RUNNER_TEMP/w"; ln -s "$GITHUB_WORKSPACE/fedify-sidecar/node_modules" node_modules; python "$S/second-opinion/live.py" items
+          S="$GITHUB_WORKSPACE/fedify-sidecar/scripts"; cd "$RUNNER_TEMP/w"; python "$S/second-opinion/live.py" items
           printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} node --max-old-space-size=3500 "$S/term-sense/embed.mjs" items.json v-{}.json gemma {} 4
           python "$S/second-opinion/live.py" sieve
       - run: |
