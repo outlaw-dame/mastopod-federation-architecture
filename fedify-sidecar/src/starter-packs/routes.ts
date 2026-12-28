@@ -10,7 +10,8 @@
  * POST /internal/starter-packs/originals {accounts: [actor URL or DID, …]} (sidecar token, at most 50): which of these
  * are bridged copies, each with the person's own account (see OriginalAccounts), asked before someone is added.
  *
- * 200 {originals: {"<copy>": "<own account>"}, complete}   complete: false when some could not be looked up just now
+ * 200 {originals: {"<copy>": "<own account>"}, members: {"<given>": "<address a pack should name>"}, complete}
+ *     complete: false when some could not be looked up just now
  * 400 {error: "invalid_request"} | 401 {error: "unauthorized"} | 503 {error: "unavailable", retryable: true}
  */
 import type { FastifyInstance } from 'fastify';
@@ -41,7 +42,7 @@ export function registerRemoteStarterPackRoute(app: FastifyInstance, deps: Remot
     if (!originals) return reply.code(503).send({ error: 'unavailable', retryable: true });
     try {
       const found = await originals.lookup(accounts);
-      return reply.code(200).send({ originals: Object.fromEntries(found.originals), complete: found.complete });
+      return reply.code(200).send({ originals: Object.fromEntries(found.originals), members: Object.fromEntries(found.members), complete: found.complete });
     } catch (error) {
       deps.logger?.error('Bridged accounts could not be looked up', { error: error instanceof Error ? error.message : String(error) });
       return reply.code(503).send({ error: 'unavailable', retryable: true });

@@ -10,7 +10,7 @@ import {
   testBinding,
   type PodRepoHarness,
 } from '../tests/support/podRepoHarness.js';
-import { BridgedActorDidResolver, bridgyHandleFor, type BridgedActorDidResult } from './BridgedActorDidResolver.js';
+import { BridgedActorDidResolver, type BridgedActorDidResult } from './BridgedActorDidResolver.js';
 import { registerStarterPackAtSyncRoute } from './routes.js';
 import {
   LIST_COLLECTION,
@@ -717,44 +717,37 @@ describe('PUT /internal/starter-packs/atproto', () => {
 describe('Bridgy Fed accounts of remote members', () => {
   const BRIDGED_DID = 'did:plc:bridgedcarolaaaaaaaaaaaa';
 
-  function resolver(overrides: Partial<{ handle: string; pds: string; aka: string[] }> = {}) {
+  function resolver(answer: () => Response | Promise<Response>) {
     const redis = new FakeRedis();
-    const resolveHandleToDid = vi.fn(async (handle: string) => (handle === 'carol.remote.example.ap.brid.gy' ? BRIDGED_DID : null));
-    const resolveDocument = vi.fn(async () => ({
-      didDocument: { alsoKnownAs: overrides.aka ?? ['at://carol.remote.example.ap.brid.gy', CAROL] },
-      handle: overrides.handle ?? 'carol.remote.example.ap.brid.gy',
-      pdsEndpoint: overrides.pds ?? 'https://atproto.brid.gy',
-    }));
-    return { redis, resolveHandleToDid, resolveDocument, resolver: new BridgedActorDidResolver({ redis, resolveHandleToDid, resolveDocument }) };
+    const fetchImpl = vi.fn(async (_url: URL, _init: RequestInit) => answer());
+    return { redis, fetchImpl, resolver: new BridgedActorDidResolver({ redis, fetchImpl: fetchImpl as never }) };
   }
 
-  it('derives the handle Bridgy gives an actor', () => {
-    expect(bridgyHandleFor('https://mastodon.social/users/Some_User')).toBe('some-user.mastodon.social.ap.brid.gy');
-    expect(bridgyHandleFor('https://example.com/@alice')).toBe('alice.example.com.ap.brid.gy');
-    expect(bridgyHandleFor('https://example.com/')).toBeNull();
-    expect(bridgyHandleFor('http://example.com/users/a')).toBeNull();
-  });
-
-  it('accepts the DID only when the handle, the bridge PDS and the account link all check out, and caches it', async () => {
-    const ok = resolver();
+  it('asks the bridge for the account of exactly this actor, once', async () => {
+    const ok = resolver(() => new Response(`${BRIDGED_DID}\n`));
     expect(await ok.resolver.resolve(CAROL)).toEqual({ did: BRIDGED_DID, transient: false });
     expect(await ok.resolver.resolve(CAROL)).toEqual({ did: BRIDGED_DID, transient: false });
-    expect(ok.resolveHandleToDid).toHaveBeenCalledTimes(1);
-
-    expect((await resolver({ aka: ['https://remote.example/users/someone-else'] }).resolver.resolve(CAROL)).did).toBeNull();
-    expect((await resolver({ pds: 'https://pds.evil.example' }).resolver.resolve(CAROL)).did).toBeNull();
-    expect((await resolver({ handle: 'handle.invalid' }).resolver.resolve(CAROL)).did).toBeNull();
+    expect(ok.fetchImpl).toHaveBeenCalledTimes(1);
+    expect(String(ok.fetchImpl.mock.calls[0]![0])).toBe(`https://fed.brid.gy/.well-known/atproto-did?protocol=ap&id=${encodeURIComponent(CAROL)}`);
+    expect(ok.fetchImpl.mock.calls[0]![1]).toMatchObject({ redirect: 'error' });
   });
 
-  it('caches a miss, but not a failed lookup', async () => {
-    const miss = resolver();
+  it('remembers that there is none, but not a lookup that failed', async () => {
+    const miss = resolver(() => new Response('not found', { status: 404 }));
     expect(await miss.resolver.resolve(DAVE)).toEqual({ did: null, transient: false });
     await miss.resolver.resolve(DAVE);
-    expect(miss.resolveHandleToDid).toHaveBeenCalledTimes(1);
+    expect(miss.fetchImpl).toHaveBeenCalledTimes(1);
 
-    const failing = resolver();
-    failing.resolveDocument.mockRejectedValue(new Error('plc unreachable'));
-    expect(await failing.resolver.resolve(CAROL)).toEqual({ did: null, transient: true });
-    expect([...failing.redis.map.keys()]).toHaveLength(0);
+    for (const answer of [() => new Response('', { status: 500 }), () => new Response('<html>'), () => Promise.reject(new Error('timeout'))]) {
+      const failing = resolver(answer);
+      expect(await failing.resolver.resolve(CAROL)).toEqual({ did: null, transient: true });
+      expect([...failing.redis.map.keys()]).toHaveLength(0);
+    }
+  });
+
+  it('asks nothing about an address that is no https actor', async () => {
+    const none = resolver(() => new Response(BRIDGED_DID));
+    expect(await none.resolver.resolve('http://remote.example/users/carol')).toEqual({ did: null, transient: false });
+    expect(none.fetchImpl).not.toHaveBeenCalled();
   });
 });

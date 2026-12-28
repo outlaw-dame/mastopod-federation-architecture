@@ -1,29 +1,25 @@
 import { describe, expect, it, vi } from 'vitest';
-import { BridgedActorDidResolver } from '../at-adapter/starterpacks/BridgedActorDidResolver.js';
 import { OriginalAccounts } from './OriginalAccounts.js';
 
 const NATIVE = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa';
 const COPY = 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb';
 const BOB = 'https://masto.example/users/bob';
+const LABEL = { src: COPY, val: 'bridged-from-bridgy-fed-activitypub' };
+const ASKS = { interactionPolicy: { canFeature: { automaticApproval: ['https://www.w3.org/ns/activitystreams#Public'] } } };
 
-function setup({ actor = BOB, handle = 'bob.masto.example.ap.brid.gy', pds = 'https://atproto.brid.gy', resolvesTo = COPY, username = 'bob' as string | null } = {}) {
-  const redis = new Map<string, string>();
-  const resolveDocument = vi.fn(async (_did: string) => ({
-    didDocument: { alsoKnownAs: [`at://${handle}`, actor] } as Record<string, unknown>,
-    handle,
-    pdsEndpoint: pds,
-  }));
+function setup({ alsoKnownAs = [`at://bob.masto.example.ap.brid.gy`, BOB], profile = {}, actor = {}, keeps = COPY as string | null, shown = true }: {
+  alsoKnownAs?: string[]; profile?: object; actor?: object; keeps?: string | null; shown?: boolean;
+} = {}) {
   const appView = vi.fn(async (_method: string, params: Record<string, string | string[]>) => ({
-    profiles: (params['actors'] as string[]).map((did) => ({ did, handle: did === COPY ? handle : 'someone.bsky.social' })),
+    profiles: (params['actors'] as string[]).flatMap((did) => (did !== COPY
+      ? [{ did, handle: 'someone.bsky.social' }]
+      : shown ? [{ did, handle: 'bob.masto.example.ap.brid.gy', ...profile }] : [])),
   }));
-  const usernameOf = vi.fn(async () => username);
-  const bridged = new BridgedActorDidResolver({
-    redis: { get: async (key) => redis.get(key) ?? null, set: async (key, value) => { redis.set(key, value); } },
-    resolveHandleToDid: async (asked) => (asked === handle ? resolvesTo : null),
-    resolveDocument,
-    usernameOf,
-  });
-  return { accounts: new OriginalAccounts({ appView, resolveDocument, bridged }), appView, resolveDocument, usernameOf };
+  const document = { id: BOB, type: 'Person', ...ASKS, ...actor };
+  const readActor = vi.fn(async (url: string) => (url === BOB || url === 'https://masto.example/@bob' ? document : null));
+  const resolve = vi.fn(async (url: string) => ({ did: url === document.id ? keeps : null, transient: false }));
+  const resolveDocument = vi.fn(async (_did: string) => ({ didDocument: { alsoKnownAs } as Record<string, unknown> }));
+  return { accounts: new OriginalAccounts({ appView, readActor, resolveDocument, bridged: { resolve } }), appView, readActor, resolve, resolveDocument };
 }
 
 describe('the person behind a bridged account', () => {
@@ -33,31 +29,58 @@ describe('the person behind a bridged account', () => {
     expect(appView).not.toHaveBeenCalled();
   });
 
-  it('is the fediverse actor behind a bridge handle; other accounts are not looked into', async () => {
+  it('is the fediverse actor behind an account the bridge keeps; other accounts are not looked into', async () => {
     const { accounts, resolveDocument } = setup();
-    expect(await accounts.lookup([NATIVE, COPY])).toEqual({ originals: new Map([[COPY, BOB]]), complete: true });
+    expect(await accounts.lookup([NATIVE, COPY])).toEqual({ originals: new Map([[COPY, BOB]]), members: new Map([[COPY, BOB]]), complete: true });
     expect(resolveDocument.mock.calls.every(([did]) => did === COPY)).toBe(true);
   });
 
-  it('is found where the server numbers its actors, by the name the actor states', async () => {
-    const numbered = 'https://masto.example/ap/users/115';
-    const { accounts, usernameOf } = setup({ actor: numbered });
-    expect(await accounts.originals([COPY])).toEqual(new Map([[COPY, numbered]]));
-    expect(usernameOf).toHaveBeenCalledWith(numbered);
-    expect(await setup({ actor: numbered, username: 'mallory' }).accounts.originals([COPY])).toEqual(new Map());
+  it('is found by the account\'s website when its DID document names no actor, also under a handle of its own', async () => {
+    // As real bridged accounts are: an older one, and one whose website is the profile page.
+    for (const website of [BOB, 'https://masto.example/@bob']) {
+      const { accounts } = setup({ alsoKnownAs: ['at://bob.example'], profile: { handle: 'bob.example', labels: [LABEL], website } });
+      expect(await accounts.originals([COPY])).toEqual(new Map([[COPY, BOB]]));
+    }
   });
 
   it('is never taken from an account that only claims it', async () => {
-    // Not on the bridge's PDS, or the handle belongs to another account.
-    expect(await setup({ pds: 'https://pds.example' }).accounts.originals([COPY])).toEqual(new Map());
-    expect(await setup({ resolvesTo: NATIVE }).accounts.originals([COPY])).toEqual(new Map());
-    // The bridge handle is another server's than the actor's.
-    expect(await setup({ actor: 'https://victim.example/users/bob' }).accounts.originals([COPY])).toEqual(new Map());
+    expect(await setup({ keeps: null }).accounts.originals([COPY])).toEqual(new Map());
+    expect(await setup({ keeps: NATIVE }).accounts.originals([COPY])).toEqual(new Map());
+    // An address on another server than the one that answered.
+    expect(await setup({ actor: { id: 'https://victim.example/users/bob' } }).accounts.originals([COPY])).toEqual(new Map());
   });
 
   it('leaves accounts as they are when they cannot be looked up', async () => {
-    const { accounts, appView } = setup();
-    appView.mockRejectedValue(new Error('down'));
-    expect(await accounts.lookup([COPY])).toEqual({ originals: new Map(), complete: false });
+    const down = setup();
+    down.appView.mockRejectedValue(new Error('down'));
+    expect(await down.accounts.lookup([COPY])).toEqual({ originals: new Map(), members: new Map(), complete: false });
+    const bridge = setup();
+    bridge.resolve.mockResolvedValue({ did: null, transient: true });
+    expect(await bridge.accounts.lookup([COPY])).toEqual({ originals: new Map(), members: new Map(), complete: false });
+  });
+});
+
+describe('who a pack names', () => {
+  const silent = { interactionPolicy: undefined };
+
+  it('asks at their own server when it answers pack requests, or their profile says no', async () => {
+    for (const actor of [{}, { ...silent, discoverable: false }, { ...silent, indexable: false }]) {
+      const { accounts, resolve } = setup({ actor });
+      expect((await accounts.lookup([COPY])).members).toEqual(new Map([[COPY, BOB]]));
+      resolve.mockClear();
+      expect((await accounts.lookup([BOB])).members).toEqual(new Map());
+      expect(resolve).not.toHaveBeenCalled();
+    }
+  });
+
+  it('names the bridged account when their server never answers, by either address', async () => {
+    const { accounts } = setup({ actor: silent });
+    expect(await accounts.lookup([COPY])).toEqual({ originals: new Map([[COPY, BOB]]), members: new Map(), complete: true });
+    expect(await accounts.lookup([BOB])).toEqual({ originals: new Map(), members: new Map([[BOB, COPY]]), complete: true });
+  });
+
+  it('leaves someone who is not bridged, or no longer, as given', async () => {
+    expect((await setup({ actor: silent, keeps: null }).accounts.lookup([BOB])).members).toEqual(new Map());
+    expect((await setup({ actor: silent, shown: false }).accounts.lookup([BOB])).members).toEqual(new Map());
   });
 });

@@ -3,26 +3,46 @@
  * not on, and a pack should name the person, not the copy.
  *
  *  - `https://bsky.brid.gy/ap/<did>` is the ATProto account `<did>`: its address says so.
- *  - An ATProto account whose handle is the bridge's (`<user>.<host>.ap.brid.gy`) is the ActivityPub actor its DID
- *    document links, when that actor's bridged account (BridgedActorDidResolver) is this very DID.
+ *  - An ATProto account that is the bridge's (its handle or its label says so) names the fediverse account it stands for
+ *    in its DID document or as its website. Either is only a hint: the actor is read from its own server, and the bridge
+ *    must keep this very DID for it (BridgedActorDidResolver).
  *
  * Whatever cannot be shown to be a copy, or could not be looked up just now, stays as it is.
+ *
+ * A pack may still have to name the copy (`members`). A server without pack approvals (FEP-7aa9; it states no
+ * `canFeature`, as Bonfire and Akkoma today) never answers a request, so its account would wait for ever. Someone there
+ * who bridged their account is in the pack through that account, as anyone may list it on Bluesky, unless their own
+ * profile says they do not want to be found. A server that does state `canFeature` always has the last word.
  */
 
+import { isBridgedFromFediverse } from '../discovery/BridgedReactions.js';
 import { didOfBridgedActor } from '../discovery/CrossNetwork.js';
+import { getIndexableValue } from '../utils/searchConsent.js';
 import type { BridgedActorDidResolver } from '../at-adapter/starterpacks/BridgedActorDidResolver.js';
 
-const BRIDGED_HANDLE = /\.ap\.brid\.gy$/iu;
 const DID = /^did:(?:plc:[a-z2-7]{24}|web:[A-Za-z0-9.%:-]{1,253})$/u;
 const PROFILE_BATCH = 25;
 const LOOKUPS_AT_ONCE = 6;
+
+type Actor = Record<string, unknown>;
 
 export interface OriginalAccountsDeps {
   /** The public AppView. */
   appView(method: string, params: Record<string, string | string[]>): Promise<unknown>;
   resolveDocument(did: string): Promise<{ didDocument: Record<string, unknown> }>;
+  /** An actor from its own server; null when there is none. Throws when it cannot be read now. */
+  readActor(url: string): Promise<Actor | null>;
   bridged: Pick<BridgedActorDidResolver, 'resolve'>;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
+}
+
+export interface AccountsLookup {
+  /** The copies, each with the person's own account. */
+  originals: Map<string, string>;
+  /** Accounts a pack must name differently than given, with the address to use. */
+  members: Map<string, string>;
+  /** Whether every account could be looked up. */
+  complete: boolean;
 }
 
 export class OriginalAccounts {
@@ -30,59 +50,87 @@ export class OriginalAccounts {
 
   /** Those of these accounts (actor URLs and DIDs) that are copies, each with the person's own account. */
   public async originals(ids: readonly string[]): Promise<Map<string, string>> {
-    return (await this.lookup(ids)).originals;
+    return (await this.lookup(ids.filter((id) => DID.test(id) || didOfBridgedActor(id)))).originals;
   }
 
-  /** The same, and whether every account could be looked up (`complete`). */
-  public async lookup(ids: readonly string[]): Promise<{ originals: Map<string, string>; complete: boolean }> {
-    let complete = true;
-    const found = new Map<string, string>();
+  public async lookup(ids: readonly string[]): Promise<AccountsLookup> {
+    const found: AccountsLookup = { originals: new Map(), members: new Map(), complete: true };
+    const failed = (error: unknown): void => {
+      found.complete = false;
+      this.deps.logger?.warn('Whether accounts are bridged copies could not be looked up', { error: error instanceof Error ? error.message : String(error) });
+    };
     const dids: string[] = [];
+    const actors: string[] = [];
     for (const id of new Set(ids)) {
       const did = DID.test(id) ? null : didOfBridgedActor(id);
-      if (did) found.set(id, did);
-      else if (DID.test(id)) dids.push(id);
+      if (did) {
+        found.originals.set(id, did);
+        found.members.set(id, did);
+      } else if (DID.test(id)) dids.push(id);
+      else actors.push(id);
     }
-    const copies: string[] = [];
-    for (let start = 0; start < dids.length; start += PROFILE_BATCH) {
-      const batch = dids.slice(start, start + PROFILE_BATCH);
-      try {
-        const body = await this.deps.appView('app.bsky.actor.getProfiles', { actors: batch }) as { profiles?: unknown } | null;
-        for (const profile of Array.isArray(body?.profiles) ? body.profiles as Array<{ did?: unknown; handle?: unknown } | null> : []) {
-          if (typeof profile?.did === 'string' && batch.includes(profile.did) && typeof profile.handle === 'string' && BRIDGED_HANDLE.test(profile.handle)) copies.push(profile.did);
-        }
-      } catch (error) {
-        complete = false;
-        this.failed(error);
-      }
-    }
-    for (let start = 0; start < copies.length; start += LOOKUPS_AT_ONCE) {
-      await Promise.all(copies.slice(start, start + LOOKUPS_AT_ONCE).map(async (did) => {
-        try {
-          const original = await this.originalOf(did);
-          if (original) found.set(did, original);
-        } catch (error) {
-          complete = false;
-          this.failed(error);
-        }
-      }));
-    }
-    return { originals: found, complete };
+
+    const copies = await this.bridgeProfiles(dids).catch((error: unknown) => {
+      failed(error);
+      return [];
+    });
+    await eachOf(copies, async (profile) => {
+      const did = profile['did'] as string;
+      const original = await this.originalOf(did, profile);
+      if (!original) return;
+      found.originals.set(did, original.id);
+      if (answersForPacks(original.actor)) found.members.set(did, original.id);
+    }, failed);
+
+    await eachOf(actors, async (id) => {
+      const actor = await this.deps.readActor(id);
+      if (!actor || actor['id'] !== id || answersForPacks(actor)) return;
+      const copy = await this.deps.bridged.resolve(id);
+      if (copy.transient) throw new Error('the bridge could not be asked');
+      // Only while Bluesky shows the bridged account: someone may have turned it off again.
+      if (copy.did && (await this.bridgeProfiles([copy.did])).length) found.members.set(id, copy.did);
+    }, failed);
+    return found;
   }
 
-  private async originalOf(did: string): Promise<string | null> {
+  /** The profiles of those of these accounts that the bridge keeps. */
+  private async bridgeProfiles(dids: readonly string[]): Promise<Actor[]> {
+    const kept: Actor[] = [];
+    for (let start = 0; start < dids.length; start += PROFILE_BATCH) {
+      const batch = dids.slice(start, start + PROFILE_BATCH);
+      const body = await this.deps.appView('app.bsky.actor.getProfiles', { actors: batch }) as { profiles?: unknown } | null;
+      for (const profile of Array.isArray(body?.profiles) ? body.profiles as Array<Actor | null> : []) {
+        if (batch.includes(String(profile?.['did'])) && isBridgedFromFediverse(profile)) kept.push(profile!);
+      }
+    }
+    return kept;
+  }
+
+  private async originalOf(did: string, profile: Actor): Promise<{ id: string; actor: Actor } | null> {
     const { didDocument } = await this.deps.resolveDocument(did);
-    const links = Array.isArray(didDocument['alsoKnownAs']) ? didDocument['alsoKnownAs'] as unknown[] : [];
-    for (const link of links.slice(0, 5)) {
-      if (typeof link !== 'string' || !link.startsWith('https://')) continue;
-      const answer = await this.deps.bridged.resolve(link);
-      if (answer.did === did) return link;
-      if (answer.transient) throw new Error('the bridged account could not be checked');
+    const links = [didDocument['alsoKnownAs'], profile['website']].flat()
+      .filter((link): link is string => typeof link === 'string' && link.startsWith('https://') && URL.canParse(link));
+    for (const link of [...new Set(links)].slice(0, 4)) {
+      // The link may be the page people open; the actor there says its own address.
+      const actor = await this.deps.readActor(link);
+      const id = actor?.['id'];
+      if (typeof id !== 'string' || !URL.canParse(id) || new URL(id).origin !== new URL(link).origin) continue;
+      const answer = await this.deps.bridged.resolve(id);
+      if (answer.did === did) return { id, actor: actor! };
+      if (answer.transient) throw new Error('the bridge could not be asked');
     }
     return null;
   }
+}
 
-  private failed(error: unknown): void {
-    this.deps.logger?.warn('Whether accounts are bridged copies could not be looked up', { error: error instanceof Error ? error.message : String(error) });
+/** Whether a pack has to ask for this account at its own server: it answers requests, or its profile says no already. */
+function answersForPacks(actor: Actor): boolean {
+  const policy = actor['interactionPolicy'] as { canFeature?: unknown } | null | undefined;
+  return Boolean(policy?.canFeature) || actor['discoverable'] === false || getIndexableValue(actor) === false;
+}
+
+async function eachOf<T>(items: readonly T[], work: (item: T) => Promise<void>, failed: (error: unknown) => void): Promise<void> {
+  for (let start = 0; start < items.length; start += LOOKUPS_AT_ONCE) {
+    await Promise.all(items.slice(start, start + LOOKUPS_AT_ONCE).map((item) => work(item).catch(failed)));
   }
 }

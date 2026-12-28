@@ -4306,18 +4306,17 @@ async function main() {
         // Starter packs and moderation lists look up remote members' Bridgy Fed accounts the same way (one cache).
         const listMemberBridgedResolver = new BridgedActorDidResolver({
           redis: atRedis,
-          resolveHandleToDid: (handle) => observedAtIdentityResolver.resolveHandleToDid(handle),
-          resolveDocument: (did) => observedAtIdentityResolver.resolveDocument(did),
-          usernameOf: async (actorUrl) => {
-            const read = await remotePackApFetch?.({ url: actorUrl, accept: "application/activity+json" });
-            if (!read?.ok) throw new Error("the actor could not be read");
-            const name = (read.body as { preferredUsername?: unknown } | null | undefined)?.preferredUsername;
-            return typeof name === "string" ? name : null;
-          },
+          userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
         });
         originalAccounts = new OriginalAccounts({
           appView: discoveryAppView(process.env, process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)"),
           resolveDocument: (did) => observedAtIdentityResolver.resolveDocument(did),
+          readActor: async (url) => {
+            const read = await remotePackApFetch?.({ url, accept: "application/activity+json" });
+            if (read?.ok) return read.body as Record<string, unknown> | null;
+            if (read && read.status >= 400 && read.status < 500 && read.status !== 429) return null;
+            throw new Error("the actor could not be read");
+          },
           bridged: listMemberBridgedResolver,
           logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
         });
