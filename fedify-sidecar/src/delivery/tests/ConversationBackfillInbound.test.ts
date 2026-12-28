@@ -72,6 +72,7 @@ function setup(opts: {
   backfill?: boolean;
   threadKey?: string;
   unaddressedPacks?: { observe: (activity: any, actor: string) => Promise<void> };
+  stories?: { receive: (activity: any, actor: string) => Promise<{ success: boolean; error?: string } | null> };
 } = {}) {
   const blocked = new Set(opts.blockedDomains ?? []);
   const queue = {
@@ -115,6 +116,7 @@ function setup(opts: {
     conversationRecheck,
     originConfirmFetch,
     unaddressedPacks: opts.unaddressedPacks,
+    stories: opts.stories,
     ...(opts.memoryWebhookUrl
       ? { apRemoteWebhookUrl: opts.memoryWebhookUrl, apRemoteWebhookSecret: "s".repeat(48) }
       : {}),
@@ -405,5 +407,27 @@ describe("collections announced without an audience", () => {
     expect(queue.ack).toHaveBeenCalled();
     await worker.run(envelope({ ...add, id: `${AUTHOR}#add/2`, to: [PUBLIC] }));
     expect(observe).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("stories announced by other servers", () => {
+  const add = { id: `${AUTHOR}#story/1`, type: "Add", actor: AUTHOR, object: { id: "https://origin.example/s/1", type: "Story" } };
+
+  it("go to the Pod once instead of into inboxes, and anything else goes the usual way", async () => {
+    const receive = vi.fn(async (activity: any) => (activity.object?.type === "Story" ? { success: true } : null));
+    const { worker, queue, bridge } = setup({ stories: { receive } });
+    await worker.run(envelope(add));
+    expect(receive).toHaveBeenCalledWith(expect.objectContaining({ type: "Add" }), AUTHOR);
+    expect(bridge.forwardInboundActivity).not.toHaveBeenCalled();
+    expect(queue.ack).toHaveBeenCalledOnce();
+    await worker.run(envelope({ id: `${POST}/activity`, type: "Create", actor: AUTHOR, to: [PUBLIC], object: note() }));
+    expect(bridge.forwardInboundActivity).toHaveBeenCalledOnce();
+  });
+
+  it("are tried again when the Pod or the story's server doesn't answer", async () => {
+    const { worker, queue, bridge } = setup({ stories: { receive: async () => ({ success: false, error: "down" }) } });
+    await worker.run(envelope(add));
+    expect(bridge.forwardInboundActivity).not.toHaveBeenCalled();
+    expect(queue.enqueueInbound).toHaveBeenCalledOnce();
   });
 });
