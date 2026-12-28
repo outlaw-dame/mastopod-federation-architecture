@@ -92,6 +92,7 @@ import { AuthorChoice } from "./content-terms/AuthorChoice.js";
 import { ContentTermScreen } from "./content-terms/ContentTermScreen.js";
 import { FederationTrafficMeter } from "./metrics/federation-traffic.js";
 import { registerContentTermAdminRoutes } from "./content-terms/admin-routes.js";
+import { registerBlobHolderAdminRoute, type BlobHolderSource } from "./at-adapter/blob/blobHolderRoutes.js";
 import { federationBlockHosts } from "./federation-blocks/hosts.js";
 import { isExcludedFromDiscovery, isFederationSuspended } from "./federation-blocks/active.js";
 import { inboundSignerHost } from "./federation-blocks/signer-host.js";
@@ -921,6 +922,7 @@ let mrfAdminStore: MRFAdminStore | null = null;
 let domainReputationStore: RedisDomainReputationStore | null = null;
 let federationBlockService: FederationBlockService | null = null;
 let contentTermScreen: ContentTermScreen | null = null;
+let blobHolderSource: BlobHolderSource | null = null;
 /** Reads an ActivityPub author's profile for what they allow (AuthorChoice); set once this server can fetch. */
 let readAuthor: ApReader["fetch"] | null = null;
 let federationTraffic: FederationTrafficMeter | null = null;
@@ -3241,6 +3243,12 @@ async function main() {
       });
     }
 
+    // Whose uploads the files on the CDN are. ATProto starts later, so the route reads it when called.
+    registerBlobHolderAdminRoute(app, {
+      source: () => blobHolderSource,
+      isAuthorized: (request) => hasAdminToken(request, config.mrfAdminToken),
+    });
+
     // Content-term report (what each term caught or would catch). The screen may start later (ATProto
     // ingestion without the ActivityPub workers), so the route reads it when called.
     if (config.mrfAdminToken) {
@@ -4218,6 +4226,13 @@ async function main() {
           temporaryTtlSeconds: Number(process.env["AT_BLOB_TEMP_TTL_SECONDS"]) || undefined,
           ...(blobStore instanceof MediaPipelineAtBlobStore ? { janitor: blobStore } : {}),
         });
+        blobHolderSource = {
+          lifecycle: blobLifecycle,
+          webIdOf: async (did) => {
+            const binding = await identityRepo?.getByAtprotoDid(did);
+            return binding && !isExternalAtprotoBinding(binding) ? binding.webId : null;
+          },
+        };
         const blobSweepTimer = setInterval(() => {
           blobLifecycle.sweepExpiredTemporary().catch((error: unknown) => {
             logger.warn({ error: error instanceof Error ? error.message : String(error) }, "AT temporary blob sweep failed");

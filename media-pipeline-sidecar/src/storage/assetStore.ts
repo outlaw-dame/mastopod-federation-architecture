@@ -287,6 +287,22 @@ export async function loadAsset(assetId: string): Promise<CanonicalAsset | null>
   return parsed.assets.find((asset) => asset.assetId === assetId) ?? null;
 }
 
+/** The records of these ids that exist, up to a few thousand at a time. */
+export async function loadAssets(assetIds: readonly string[]): Promise<CanonicalAsset[]> {
+  if (assetIds.length === 0) return [];
+  if (config.assetStoreBackend === 'redis') {
+    await initRedis();
+    const assets: CanonicalAsset[] = [];
+    for (let start = 0; start < assetIds.length; start += redisReadBatchSize) {
+      const keys = assetIds.slice(start, start + redisReadBatchSize).map(redisAssetKey);
+      for (const row of await redis.mGet(asBuffers(), keys)) if (row) assets.push(decodeAssetRecord(row));
+    }
+    return assets;
+  }
+  const wanted = new Set(assetIds);
+  return (await loadAllAssets()).filter((asset) => wanted.has(asset.assetId));
+}
+
 export async function loadAllAssets(): Promise<CanonicalAsset[]> {
   if (config.assetStoreBackend === 'redis') {
     await initRedis();
