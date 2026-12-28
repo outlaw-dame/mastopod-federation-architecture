@@ -38,7 +38,7 @@ function setup({ short = [] as unknown[], popular = [] as unknown[], sorts = tru
     consent: { checkActor: async (id: string) => (refused.includes(id) ? { ok: false, reason: "not_indexable" } : { ok: true }) as never },
     screen: { isDomainBlocked: async (host: string) => blocked.has(host) } as never,
   });
-  return { videos, blocked, bring, asked, kept, brought: () => bring.mock.calls.map(([post]) => post.uri) };
+  return { videos, blocked, refused, bring, asked, kept, brought: () => bring.mock.calls.map(([post]) => post.uri) };
 }
 
 describe("PeerTube videos for Clips", () => {
@@ -79,6 +79,17 @@ describe("PeerTube videos for Clips", () => {
     expect(await videos.list(10)).toHaveLength(1);
     blocked.add("tube.example");
     expect(await videos.list(10)).toEqual([]);
+  });
+
+  it("lets go of a video whose account no longer agrees to be shown, also when nothing new is found", async () => {
+    const popular = [video(20, { views: 900 }), video(21, { views: 800 })];
+    const { videos, refused, kept } = setup({ popular });
+    await videos.refresh();
+    refused.push("https://tube.example/accounts/a20");
+    popular.length = 0;
+    kept.store.delete("discovery:clip-videos:read:v1");
+    await videos.refresh();
+    expect((await videos.list(10)).map((found) => found.uri)).toEqual([uri(21)]);
   });
 
   it("finds a hashtag's videos of any length when someone opens it", async () => {

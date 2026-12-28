@@ -26,6 +26,7 @@ const NEW_PER_READ = 15;
 const POPULAR_PER_READ = 10;
 /** Accounts looked at for each: every one may take a few reads of its server the first time. */
 const CHECKED_PER_READ = 40;
+const RECHECKED_AT_ONCE = 10;
 /** A like says more than a view. */
 const LIKE = 5;
 const POPULAR_FROM = 200;
@@ -169,13 +170,25 @@ export class ClipVideos {
     return { brought, shown };
   }
 
-  /** Adds these to the popular ones, and lets go of old ones. */
+  /** Adds these to the popular ones, and lets go of old ones and of those whose account no longer agrees. */
   private async keep(videos: FoundVideo[]): Promise<void> {
-    if (!videos.length) return;
     const all = new Map([...await this.popular(), ...videos].map((video) => [video.uri, video]));
-    const kept = [...all.values()].filter(({ at }) => this.now() - at <= POPULAR_DAYS * DAY_MS)
+    const recent = [...all.values()].filter(({ at }) => this.now() - at <= POPULAR_DAYS * DAY_MS)
       .sort((a, b) => b.popularity - a.popularity).slice(0, MAX_CLIP_VIDEOS);
+    const kept: FoundVideo[] = [];
+    // A few at a time: an account's answer is remembered for a day, and then takes a few reads of its server.
+    for (let from = 0; from < recent.length; from += RECHECKED_AT_ONCE) {
+      const batch = recent.slice(from, from + RECHECKED_AT_ONCE);
+      const agrees = await Promise.all(batch.map(({ author }) => this.stillAgrees(author)));
+      kept.push(...batch.filter((_, index) => agrees[index]));
+    }
     await this.deps.redis.set(LIST_KEY, JSON.stringify(kept), "EX", LIST_SECONDS);
+  }
+
+  /** An account whose server doesn't answer now keeps its place: it agreed when its video was taken in. */
+  private async stillAgrees(author: string): Promise<boolean> {
+    const answer = await this.deps.consent.checkActor(author).catch(() => null);
+    return !answer || answer.ok || answer.reason === "unreadable" || answer.reason === "pins_unchecked";
   }
 
   private async popular(): Promise<FoundVideo[]> {
