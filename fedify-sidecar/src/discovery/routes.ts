@@ -61,7 +61,7 @@ import { MAX_EPISODES } from "./PodcastEpisodes.js";
 import { MAX_POPULAR } from "./PopularPosts.js";
 import { MAX_TRENDS } from "./Trending.js";
 import { MAX_LINKS } from "./TrendingLinks.js";
-import { type Headline, MAX_HEADLINE, MAX_STORY_PAGES } from "./SameStory.js";
+import { type Headline, MAX_HEADLINE, MAX_STORY_PAGES, MAX_SUBJECTS, type Subject } from "./SameStory.js";
 import { pageOf } from "./SharedLinks.js";
 import { MAX_WARM_TAGS, tagToOpen } from "./TagPosts.js";
 import { MAX_FEED_INFO, MAX_FEED_PEOPLE, MAX_FEED_SEARCH, MAX_FEED_TAGS, MAX_FEEDS } from "./FeedDirectory.js";
@@ -325,8 +325,8 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
   });
 
   /**
-   * POST /internal/discovery/same-story { pages: [{ url, title, language? }] }, best first → { stories: [[0, 3]], complete }:
-   * the places in the list of pages that belong together. Not complete while headlines are still being read: ask again.
+   * POST /internal/discovery/same-story { pages: [{ url, title, language?, about?: [{ item, country }] }] }, best first → { stories: [[0, 3]], complete }:
+   * the places in the list of pages that belong together. about has what a title names, as Wikidata items: without it, only titles in one language are joined. Not complete while headlines are still being read: ask again.
    */
   app.post("/internal/discovery/same-story", { bodyLimit: 256 * 1024 }, async (req, reply) => {
     reply.header("cache-control", "no-store");
@@ -489,7 +489,13 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
 }
 
 function isHeadline(value: unknown): value is Headline {
-  const { url, title, language } = (value ?? {}) as Record<string, unknown>;
+  const { url, title, language, about } = (value ?? {}) as Record<string, unknown>;
   return typeof url === "string" && url.length <= 4096 && typeof title === "string" && title.length <= MAX_HEADLINE
-    && (language === undefined || language === null || typeof language === "string");
+    && (language === undefined || language === null || typeof language === "string")
+    && (about === undefined || (Array.isArray(about) && about.length <= MAX_SUBJECTS && about.every(isSubject)));
+}
+
+function isSubject(value: unknown): value is Subject {
+  const { item, country } = (value ?? {}) as Record<string, unknown>;
+  return typeof item === "string" && /^Q[1-9][0-9]{0,14}$/.test(item) && typeof country === "boolean";
 }

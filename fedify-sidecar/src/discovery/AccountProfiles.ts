@@ -33,6 +33,8 @@ export interface AccountProfile {
   displayName: string | null;
   avatarUrl: string | null;
   summary: string | null;
+  /** A group or community: an actor of type Group. */
+  group?: true;
 }
 
 export type ProfileAnswer =
@@ -169,6 +171,7 @@ export class AccountProfiles {
         displayName: plainText(actor["name"], 200),
         avatarUrl: httpsUrl(asArray(actor["icon"])[0]),
         summary: plainText(actor["summary"], SUMMARY_MAX),
+        ...(types.includes("Group") ? { group: true as const } : {}),
       },
     };
   }

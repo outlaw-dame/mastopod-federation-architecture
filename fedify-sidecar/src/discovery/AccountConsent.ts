@@ -48,6 +48,8 @@ export interface SuggestableAccount {
   displayName: string | null;
   avatarUrl: string | null;
   summary: string | null;
+  /** A group or community (an actor of type Group), which people post to together. */
+  group?: true;
   /** Featured hashtags (Mastodon's featuredTags), lower case without #. */
   featuredTags: string[];
 }
@@ -230,6 +232,7 @@ export class AccountConsentChecker {
         displayName: plainText(actor["name"], 200),
         avatarUrl: httpsUrl(asArray(actor["icon"])[0]),
         summary: plainText(actor["summary"]),
+        ...(types.includes("Group") ? { group: true as const } : {}),
         featuredTags: await this.featuredTags(id, actor["featuredTags"]),
       },
     };

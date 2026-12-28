@@ -49,6 +49,12 @@ describe("account profiles for listed accounts", () => {
     expect(appView.mock.calls[0]![1]).toEqual({ actors: [DID, DID2] });
   });
 
+  it("says which accounts are groups", async () => {
+    const ap = apReader({ [ADA]: { id: ADA, type: "Group", preferredUsername: "gardening" } });
+    const [answer] = await new AccountProfiles({ ap, appView: async () => ({ profiles: [] }), cache: memoryCache() }).read([ADA]);
+    expect(answer).toMatchObject({ ok: true, profile: { handle: "@gardening@masto.example", group: true } });
+  });
+
   it("keeps what it read, but not a failure, and asks the AppView 25 at a time", async () => {
     const cache = memoryCache();
     const failing = new Set([ADA]);
