@@ -2,6 +2,9 @@
  * Loops' popular starter kits (https://joinloops.org/starter-kits), from its public list, which needs no account. Loops
  * doesn't announce kits to other servers, so they never reach PackIndex.
  *
+ * Loops' robots.txt disallows /api/ to automated readers, and this list is there. So it isn't read unless
+ * DISCOVERY_LOOPS_KITS=true, which is for a server that Loops has given permission.
+ *
  * Only kits made on that server that it lists itself, active, discoverable and not sensitive, are kept. Loops accounts
  * don't say whether they want to be indexed, so `indexable` isn't asked of their makers; a no-indexing tag in a maker's
  * bio still leaves the kit out, as does this server's moderation. The list is read at most once an hour, and nothing

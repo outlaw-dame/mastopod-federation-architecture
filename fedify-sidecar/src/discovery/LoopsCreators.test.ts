@@ -10,7 +10,7 @@ const kit = (id: number, members: string[]) => ({
 const actor = (id: number, overrides: object = {}) => ({ id: user(id), type: "Person", inbox: `${user(id)}/inbox`, manuallyApprovesFollowers: false, ...overrides });
 const DAY = 24 * 60 * 60 * 1000;
 
-function setup(options: { kits: ReturnType<typeof kit>[]; actors: Record<string, unknown>; max?: number }) {
+function setup(options: { kits: ReturnType<typeof kit>[]; actors: Record<string, unknown>; max?: number; noList?: boolean }) {
   const kept = new Map<string, string>();
   const clock = { now: 1_000 * DAY };
   const blocked = new Set<string>();
@@ -25,14 +25,14 @@ function setup(options: { kits: ReturnType<typeof kit>[]; actors: Record<string,
     set: vi.fn(async (key: string, value: string) => { kept.set(key, value); return "OK"; }),
   };
   const creators = new LoopsCreators({
-    kits: { list: async () => options.kits.map(({ id }) => ({ uri: id })) as never },
+    kits: options.noList ? null : { list: async () => options.kits.map(({ id }) => ({ uri: id })) as never },
     ap: { fetch } as never,
     cache: cache as never,
     screen: { isDomainBlocked: async () => false, isSubjectRefused: async ({ actorUri }: { actorUri: string }) => blocked.has(actorUri) } as never,
     now: () => clock.now,
     ...(options.max === undefined ? {} : { max: options.max }),
   });
-  return { creators, documents, clock, blocked, fetch, cache, uris: async () => (await creators.list()).map(({ uri }) => uri) };
+  return { creators, kept, documents, clock, blocked, fetch, cache, uris: async () => (await creators.list()).map(({ uri }) => uri) };
 }
 
 const people = (...ids: number[]) => Object.fromEntries(ids.map((id) => [user(id), actor(id)]));
@@ -41,6 +41,15 @@ describe("Loops creators to follow", () => {
   it("reads only a kit's own members", () => {
     expect(membersOf(kit(1, [user(1), "https://other.example/users/2", "not a url"]), kitUri(1))).toEqual([user(1)]);
     expect(membersOf(kit(1, [user(1)]), kitUri(2))).toEqual([]);
+  });
+
+  it("keeps who it has, and looks for nobody new, when Loops' list isn't to be read", async () => {
+    const { uris, kept, fetch, clock } = setup({ kits: [kit(1, [user(1), user(2)])], actors: people(1, 2), noList: true });
+    expect(await uris()).toEqual([]);
+    kept.set("discovery:loops-creators:v1", JSON.stringify({ at: 0, accounts: [{ uri: user(1), inbox: `${user(1)}/inbox` }] }));
+    clock.now += DAY;
+    expect(await uris()).toEqual([user(1)]);
+    expect(fetch.mock.calls.map(([{ url }]) => url)).toEqual([user(1)]);
   });
 
   it("takes those in most kits first, up to the limit", async () => {
