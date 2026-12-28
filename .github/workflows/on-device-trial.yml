@@ -1,0 +1,48 @@
+name: The harm check inside a browser, as a trial
+
+# Logs totals, never a collected post. Nothing is kept after the run.
+on:
+  push:
+    branches: [claude/project-thread-iarz8d]
+    paths: ['fedify-sidecar/scripts/on-device/**', '.github/workflows/on-device-trial.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  browsers:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, live: '4000', python: python3 }
+          - { os: macos-26, live: '400', python: python3 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: npm ci --ignore-scripts
+        working-directory: fedify-sidecar
+      - run: |
+          uname -a; sysctl -n machdep.cpu.brand_string hw.ncpu 2>/dev/null || nproc; mkdir "$RUNNER_TEMP/w"; cd "$RUNNER_TEMP/w"
+          pip install -q numpy; bash "$GITHUB_WORKSPACE/fedify-sidecar/scripts/on-device/prepare.sh" "$GITHUB_WORKSPACE"
+      - run: node --import tsx scripts/second-opinion/posts.ts "$RUNNER_TEMP/w/posts.json"
+        working-directory: fedify-sidecar
+        env: { LIVE: '${{ matrix.live }}', FROM: '2026-12-28T01:00:00Z' }
+      - run: |
+          S="$GITHUB_WORKSPACE/fedify-sidecar/scripts"; cd "$RUNNER_TEMP/w"; python "$S/on-device/compare.py" texts
+          printf '%s\n' 0 1 2 | xargs -P 3 -I{} node "$S/term-sense/embed.mjs" items.json v-{}.json gemma {} 3
+      - if: runner.os == 'Linux'
+        run: cd "$RUNNER_TEMP/w" && npx playwright install --with-deps chromium webkit >/dev/null 2>&1; ONLY=wasm node "$GITHUB_WORKSPACE/fedify-sidecar/scripts/on-device/run.mjs" chromium webkit
+      - if: runner.os == 'macOS'
+        run: |
+          cd "$RUNNER_TEMP/w"; npx playwright install chromium webkit >/dev/null 2>&1
+          xcrun simctl list runtimes | grep iOS; ID=$(xcrun simctl list devices available | grep -E "iPhone 1[78]" | tail -1 | grep -oE "[0-9A-F-]{36}"); xcrun simctl list devices | grep "$ID"; xcrun simctl boot "$ID"; xcrun simctl bootstatus "$ID" >/dev/null
+          node "$GITHUB_WORKSPACE/fedify-sidecar/scripts/on-device/run.mjs" ios webkit chromium
+        env: { MINUTES: '3' }
+      - if: always()
+        run: cd "$RUNNER_TEMP/w" && python "$GITHUB_WORKSPACE/fedify-sidecar/scripts/on-device/compare.py" score
