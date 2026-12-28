@@ -174,12 +174,21 @@ export const DEFAULT_FEED_RELAY_ACTOR_URLS: readonly string[] = [
 /** Servers made for short videos (Loops), whose posts Clips is made of. */
 export const DEFAULT_VIDEO_SERVERS = "loops.video";
 
-/** The fedi.buzz feeds of the servers named in AP_VIDEO_RELAY_HOSTS (comma separated; "none" for no server). */
+/**
+ * Loops' own relay: every public video of loops.video as it is posted, for any server that follows its actor. The
+ * fedi.buzz feed has only those that reached a Mastodon server it reads.
+ */
+export const LOOPS_RELAY_ACTOR_URL = "https://relay.loopsplatform.com/actor";
+
+/**
+ * The feeds of the servers named in AP_VIDEO_RELAY_HOSTS (comma separated; "none" for no server): the fedi.buzz one of
+ * each, and Loops' own relay with loops.video.
+ */
 export function videoServerRelays(hosts: string | undefined, base = "https://relay.fedi.buzz"): string[] {
   const named = hosts?.trim() || DEFAULT_VIDEO_SERVERS;
   return [...new Set(named.split(",").map((host) => host.trim().toLowerCase()))]
     .filter((host) => host !== "none" && /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*$/u.test(host))
-    .map((host) => `${base.replace(/\/+$/u, "")}/instance/${host}`);
+    .flatMap((host) => [`${base.replace(/\/+$/u, "")}/instance/${host}`, ...(host === "loops.video" ? [LOOPS_RELAY_ACTOR_URL] : [])]);
 }
 
 /**
@@ -259,9 +268,9 @@ function isPrivateIpv4(address: string): boolean {
 /**
  * Relays that only send. buzzrelay (relay.fedi.buzz) describes itself as "a follow-only ActivityPub
  * relay that connects to Mastodon's Streaming API": it streams the instances and hashtags it is
- * asked for and does not pass on posts its subscribers send it.
+ * asked for and does not pass on posts its subscribers send it. Loops' relay carries loops.video's videos only.
  */
-const FOLLOW_ONLY_RELAY_HOSTS: ReadonlySet<string> = new Set(["relay.fedi.buzz"]);
+const FOLLOW_ONLY_RELAY_HOSTS: ReadonlySet<string> = new Set(["relay.fedi.buzz", new URL(LOOPS_RELAY_ACTOR_URL).hostname]);
 
 export function isFollowOnlyRelay(relayActorUrl: string): boolean {
   try {

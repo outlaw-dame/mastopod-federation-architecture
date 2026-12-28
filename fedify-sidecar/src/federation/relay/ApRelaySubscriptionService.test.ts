@@ -14,6 +14,7 @@ import {
   parseRelayActorUrls,
   validateRelayActorUrl,
   isFollowOnlyRelay,
+  LOOPS_RELAY_ACTOR_URL,
   resolveRelayActorUrls,
 } from "./ApRelaySubscriptionService.js";
 
@@ -225,7 +226,8 @@ describe("validateRelayActorUrl", () => {
 });
 
 describe("follow-only relays", () => {
-  it("recognises relay.fedi.buzz feeds and no others", () => {
+  it("recognises relay.fedi.buzz feeds, Loops' relay and no others", () => {
+    expect(isFollowOnlyRelay(LOOPS_RELAY_ACTOR_URL)).toBe(true);
     expect(isFollowOnlyRelay("https://relay.fedi.buzz/instance/mastodon.social")).toBe(true);
     expect(isFollowOnlyRelay("https://relay.fedi.buzz/tag/fediverse")).toBe(true);
     expect(isFollowOnlyRelay("https://relay.example/actor")).toBe(false);
@@ -416,6 +418,26 @@ describe("tag relays for followed hashtags", () => {
     const undo = JSON.parse((queue.enqueueOutboxIntent.mock.calls[0]![0] as { activity: string }).activity);
     expect(undo).toMatchObject({ type: "Undo", object: { type: "Follow" } });
     expect(await redis.smembers("ap:relay:known")).toEqual([]);
+  });
+
+  it("follows Loops' relay as an actor, takes its Accept, and never sends it our posts", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify({
+      id: url, type: "Service", inbox: "https://relay.loopsplatform.com/inbox",
+    }), { status: 200 })));
+    const queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("1-0") };
+    const service = new ApRelaySubscriptionService(fakeRedis() as any, queue as any, {
+      relayActorUrls: [],
+      dynamicRelayActorUrls: async () => [LOOPS_RELAY_ACTOR_URL],
+      litePubRelayActorUrls: [LOOPS_RELAY_ACTOR_URL],
+      localActorUri: LOCAL,
+      domain: "pods.test",
+    });
+    await (service as any).runSubscriptionPass();
+    const follow = JSON.parse(firstFollowActivity(queue));
+    expect(follow).toMatchObject({ type: "Follow", actor: LOCAL, object: LOOPS_RELAY_ACTOR_URL });
+    expect(await service.handleRelayResponse(LOOPS_RELAY_ACTOR_URL, { type: "Accept", object: follow })).toBe(true);
+    expect((await service.getRelayStatuses())[0]?.state).toBe("accepted");
+    expect(await service.getAcceptedRelayTargets()).toEqual([]);
   });
 
   it("keeps the last tag relays when they can't be read, rather than unfollowing them all", async () => {
