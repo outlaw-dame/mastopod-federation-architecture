@@ -7,7 +7,7 @@ const csp = /Content-Security-Policy "([^"]+)"/.exec(readFileSync('memoryweb/Cad
   .replace("connect-src 'self' https: wss:", "connect-src 'self' https: wss: ws://localhost:8794").replace('; upgrade-insecure-requests', '')
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm' }
 createServer((q, r) => {
-  const file = join('site/dist', q.url === '/' ? 'index.html' : q.url)
+  const file = join('memoryweb/dist', q.url === '/' ? 'index.html' : q.url)
   if (!existsSync(file)) return r.writeHead(404).end()
   r.writeHead(200, { 'content-type': types[extname(file)] ?? 'application/octet-stream', 'content-security-policy': csp }).end(readFileSync(file))
 }).listen(4173)

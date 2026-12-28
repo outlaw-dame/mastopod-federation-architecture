@@ -23,14 +23,10 @@ jobs:
           git clone -q --depth 1 -b claude/project-thread-iarz8d https://github.com/AmoreTechLllc/memory
           git clone -q --depth 1 -b claude/project-thread-iarz8d https://github.com/AmoreTechLllc/memoryweb
           (cd memoryweb && npm ci --ignore-scripts --no-audit --no-fund | tail -1)
-          mkdir site && ln -s ../memoryweb/node_modules site/node_modules && cp memoryweb/lingui.config.* site/
-          echo '<!doctype html><script type="module" src="./main.ts"></script>' > site/index.html
-          sed 's#\.\./memoryweb#../memoryweb#' trial/page.ts > site/main.ts
-          cat > site/vite.config.ts <<'V'
-          import { lingui } from "@lingui/vite-plugin";
-          export default { plugins: [lingui({ macroTransform: true })], build: { assetsInlineLimit: 0 }, server: { fs: { strict: false } } };
-          V
-          (cd site && VITE_API_BASE_URL=http://localhost:8794 npx vite build > build.log 2>&1 || { tail -30 build.log; exit 1; }; tail -12 build.log)
+          # Paper's own build, with the trial page in place of the app.
+          echo '<!doctype html><script type="module" src="/src/trial.ts"></script>' > memoryweb/index.html
+          sed "s#'../memoryweb/src/#'./#" trial/page.ts > memoryweb/src/trial.ts
+          (cd memoryweb && VITE_API_BASE_URL=http://localhost:8794 npx vite build > build.log 2>&1 || { tail -30 build.log; exit 1; }; ls -la dist/assets | grep -i libcurl)
           npm init -y >/dev/null && npm i --no-audit --no-fund playwright@1 | tail -1
           npx playwright install --with-deps ${{ matrix.browser }} > /dev/null
           openssl req -x509 -newkey rsa:2048 -nodes -keyout mitm.key -out mitm.pem -days 2 -subj /CN=api.openai.com -addext "subjectAltName=DNS:api.openai.com" 2>/dev/null
