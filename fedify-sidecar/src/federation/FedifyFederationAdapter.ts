@@ -413,6 +413,12 @@ function parseRetryAfterMs(value: string | string[] | undefined): number | undef
 // FedifyFederationAdapter
 // ---------------------------------------------------------------------------
 
+/** Shown on the profile of the account that follows relays and creators for this server. */
+export function relayAccountSummary(domain: string): string {
+  return `<p>An automatic account of the server ${domain}. It follows relays and public accounts so that people on this server can see their new public posts, and it never posts or sends messages.</p>`
+    + "<p>To stop it from following you, block it, or put #NoBots in your profile.</p>";
+}
+
 export class FedifyFederationAdapter implements FederationRuntimeAdapter {
   readonly name = "fedify-v2";
   readonly enabled = true;
@@ -869,6 +875,8 @@ ${responseBody}`,
               id: new URL(actorId),
               name: identifier,
               preferredUsername: identifier,
+              // People it follows see this account among their followers: it says what it is and how to be rid of it.
+              ...(identifier === "relay" ? { summary: relayAccountSummary(ctx.data.domain) } : {}),
               inbox: new URL(`https://${ctx.data.domain}/users/${identifier}/inbox`),
               outbox: new URL(`https://${ctx.data.domain}/users/${identifier}/outbox`),
               // Mastodon-dialect relays (Activity-Relay, pub-relay) register a

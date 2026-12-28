@@ -27,6 +27,7 @@ import type { AccountProfiles } from "./AccountProfiles.js";
 import type { FeedDirectory } from "./FeedDirectory.js";
 import type { FeedPosts } from "./FeedPosts.js";
 import type { FollowLists } from "./FollowLists.js";
+import type { LoopsCreators } from "./LoopsCreators.js";
 import type { LoopsKits } from "./LoopsKits.js";
 import type { PackSuggestions } from "./PackSuggestions.js";
 import type { BlueskyPopular } from "./BlueskyPopular.js";
@@ -142,6 +143,8 @@ export class SuggestionService {
     popularPosts?: PopularPosts | null;
     podcasts?: PodcastEpisodes | null;
     clipVideos?: ClipVideos | null;
+    /** The Loops creators this server follows. */
+    loopsCreators?: LoopsCreators | null;
     /** Web pages many people share, when servers to read them from are set. */
     trendingLinks?: TrendingLinks | null;
     sameStory?: SameStory | null;
@@ -214,6 +217,10 @@ export class SuggestionService {
 
   get linkPosts(): LinkPosts | null {
     return this.deps.linkPosts ?? null;
+  }
+
+  get loopsCreators(): LoopsCreators | null {
+    return this.deps.loopsCreators ?? null;
   }
 
   get clipVideos(): ClipVideos | null {
