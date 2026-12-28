@@ -308,6 +308,14 @@ export function videoRequiresPlaybackRendition(asset: VideoKind): boolean {
   return asset.presentation !== 'gif' && !onlyRemote(asset);
 }
 
+/**
+ * The smaller renditions that must still be in storage. A remote-only copy made before it stopped getting any may
+ * list some: nothing serves them and no repair remakes them, so a lost one is not damage.
+ */
+export function playbackUrlsToCheck(asset: VideoKind & Pick<CanonicalAsset, 'variants'>): string[] {
+  return onlyRemote(asset) ? [] : (asset.variants.playback ?? []).map((variant) => variant.url);
+}
+
 type VideoKind = Pick<CanonicalAsset, 'presentation'> & Partial<Pick<CanonicalAsset, 'ownerId' | 'ownerIds'>>;
 
 /** A copy of another server's video that none of our accounts holds: it is served as it is, with no other sizes. */
@@ -321,7 +329,7 @@ async function identifyMissingVideoArtifacts(asset: CanonicalAsset): Promise<Mis
   const streamingManifests = asset.variants.streaming || [];
 
   const playbackMissing = (videoRequiresPlaybackRendition(asset) && playbackVariants.length === 0)
-    || !(await allUrlsExist(playbackVariants.map((variant) => variant.url)));
+    || !(await allUrlsExist(playbackUrlsToCheck(asset)));
   const streamingMissing = videoExpectsStreaming(asset) && (streamingManifests.length < 2
     || !(await allUrlsExist([
       ...streamingManifests.map((manifest) => manifest.url),
