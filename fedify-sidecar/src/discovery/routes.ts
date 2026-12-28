@@ -30,6 +30,7 @@
  * POST /internal/discovery/link-posts — finds the posts about a web page and takes them in (LinkPosts).
  * POST /internal/discovery/popular-posts — popular posts on both networks, ranked together (PopularPosts).
  *
+ * POST /internal/discovery/clip-videos — popular PeerTube videos that Clips shows whatever their length (ClipVideos).
  * POST /internal/discovery/podcasts — popular podcast episodes, and new ones of popular shows, on both networks (PodcastEpisodes).
  *
  * POST /internal/discovery/posts — takes single posts in by their address, such as those other posts quote (AuthorPosts.bringPosts).
@@ -52,6 +53,7 @@ import { MAX_PACK_LIMIT } from "./PackSuggestions.js";
 import { MAX_PEOPLE_LIMIT, MAX_QUERY_LENGTH, normalizePeopleQuery } from "./PeopleSearch.js";
 import { type Category, isCategory } from "./Categories.js";
 import { languageCodes } from "./Languages.js";
+import { MAX_CLIP_VIDEOS } from "./ClipVideos.js";
 import { MAX_EPISODES } from "./PodcastEpisodes.js";
 import { MAX_POPULAR } from "./PopularPosts.js";
 import { MAX_TRENDS } from "./Trending.js";
@@ -278,6 +280,7 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
    * rest. `languages` are codes such as "en"; the caller never says whose they are.
    *   trending, popular-tags → { trends: [{ name, tag, people, posts, networks, category, source, langs }] }
    *   podcasts → { episodes: [{ platform, protocol, url, title, image, audio, show, … }] } (PodcastEpisodes); no category
+   *   clip-videos → { videos: [{ uri, seconds }] }: popular PeerTube videos taken in for Clips, of any length (ClipVideos); category and languages are not looked at
    *   popular-posts → { posts: [{ protocol, uri, author, createdAt, category, networks, langs }] }: addresses (PopularPosts)
    *   trending-links → { links: [{ url, title, description, image, people, networks, category, langs }] }; title null when the page has to say it
    */
@@ -457,6 +460,7 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
   listRoute("trending", "trends", MAX_TRENDS, 10, trending ? (...asked) => trending.list(...asked) : null);
   listRoute("popular-tags", "trends", MAX_TRENDS, 10, trending ? (...asked) => trending.popular(...asked) : null);
   listRoute("podcasts", "episodes", MAX_EPISODES, 20, suggestions.podcasts ? (...asked) => suggestions.podcasts!.list(...asked) : null);
+  listRoute("clip-videos", "videos", MAX_CLIP_VIDEOS, MAX_CLIP_VIDEOS, suggestions.clipVideos ? (limit) => suggestions.clipVideos!.list(limit) : null);
   listRoute("popular-posts", "posts", MAX_POPULAR, 20, popularPosts ? (...asked) => popularPosts.list(...asked) : null);
   listRoute("trending-links", "links", MAX_LINKS, 10, trendingLinks ? (...asked) => trendingLinks.list(...asked) : null);
 

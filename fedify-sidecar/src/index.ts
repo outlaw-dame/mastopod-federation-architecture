@@ -364,6 +364,7 @@ import {
   ApRelaySubscriptionService,
   resolveRelayActorUrls,
   parseLitePubRelayActorUrls,
+  videoServerRelays,
 } from "./federation/relay/ApRelaySubscriptionService.js";
 import {
   AtJetstreamService,
@@ -1877,21 +1878,24 @@ async function main() {
       followedTags = new FollowedTags(relayRedis as any);
       // A fedi.buzz tag relay for each followed hashtag (AP_TAG_RELAYS=false turns them off).
       // AP_RELAY_ACTOR_URLS=none means no relays at all, tag relays included.
-      const tagRelaysOn = process.env["AP_TAG_RELAYS"] !== "false"
-        && (process.env["AP_RELAY_ACTOR_URLS"] ?? "").trim().toLowerCase() !== "none";
+      const relaysOn = (process.env["AP_RELAY_ACTOR_URLS"] ?? "").trim().toLowerCase() !== "none";
+      const tagRelaysOn = process.env["AP_TAG_RELAYS"] !== "false" && relaysOn;
       const tagRelayBase = process.env["AP_TAG_RELAY_BASE_URL"] || "https://relay.fedi.buzz";
       const tagRelayMaxSetting = Number.parseInt(process.env["AP_TAG_RELAY_MAX"] ?? "", 10);
       // 0 is allowed (no tag relays); anything unreadable falls back to the default.
       const tagRelayMax = Math.min(2000, Number.isFinite(tagRelayMaxSetting) && tagRelayMaxSetting >= 0 ? tagRelayMaxSetting : DEFAULT_MAX_TAG_RELAYS);
       const tagRelaysFrom = followedTags;
+      // The short-video servers' posts, for Clips: followed also where AP_RELAY_ACTOR_URLS names relays of its own.
+      const videoRelays = relaysOn ? videoServerRelays(process.env["AP_VIDEO_RELAY_HOSTS"], tagRelayBase) : [];
       apRelaySubscriptionService = new ApRelaySubscriptionService(
         relayRedis,
         queue!,
         {
           relayActorUrls: config.apRelayActorUrls,
-          ...(tagRelaysOn ? {
+          ...(tagRelaysOn || videoRelays.length ? {
             dynamicRelayActorUrls: async () => {
-              const urls = (await tagRelaysFrom.tags(tagRelayMax)).map((tag) => fediBuzzTagRelay(tag, tagRelayBase));
+              const tags = tagRelaysOn ? await tagRelaysFrom.tags(tagRelayMax) : [];
+              const urls = [...videoRelays, ...tags.map((tag) => fediBuzzTagRelay(tag, tagRelayBase))];
               // Swapped only after a good read: on an error the service keeps its last list, and so does this.
               const next = new Set<string>();
               for (const url of urls) {
@@ -2954,6 +2958,7 @@ async function main() {
       }
       // The directory of feeds takes a while to build the first time, so it is built before anyone asks.
       void suggestions?.feeds?.warm();
+      suggestions?.clipVideos?.start();
       registerDiscoveryRoutes(app, {
         sidecarToken: config.sidecarToken,
         followedTags,
