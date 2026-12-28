@@ -1,0 +1,88 @@
+# TEMP (approved by the repo owner on Dec 28, 2026): reads how Iceshrimp.NET and PieFed are
+# set up, so their interaction test lanes can be written. It only downloads and prints.
+# Remove before PR 600 merges.
+name: interop discovery (temporary)
+on:
+  push:
+    branches: [claude/project-thread-5ttv9z]
+    paths: [.github/workflows/interop-discovery-temp.yml]
+permissions:
+  contents: read
+jobs:
+  iceshrimp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Image contents
+        run: |
+          set -x
+          img=iceshrimp.dev/iceshrimp/iceshrimp.net:latest
+          docker pull "$img"
+          docker image inspect "$img" --format '{{json .Config}}'
+          docker run --rm --entrypoint sh "$img" -c 'pwd; ls -la; ls -la /app 2>/dev/null | head -80; find / \( -path /proc -o -path /sys \) -prune -o -name "*.ini" -print 2>/dev/null | head -20'
+          docker run --rm --entrypoint sh "$img" -c 'for f in $(find / \( -path /proc -o -path /sys \) -prune -o -name "configuration*.ini" -print 2>/dev/null); do echo "=== $f"; cat "$f"; done'
+      - name: Run it and read the sign-in pages
+        run: |
+          set -x
+          img=iceshrimp.dev/iceshrimp/iceshrimp.net:latest
+          docker network create ish
+          docker run -d --name db --network ish -e POSTGRES_USER=iceshrimp -e POSTGRES_PASSWORD=pw -e POSTGRES_DB=iceshrimp postgres:16
+          sleep 8
+          cfg=$(docker run --rm --entrypoint sh "$img" -c 'find / \( -path /proc -o -path /sys \) -prune -o -name "configuration.ini" -print 2>/dev/null | head -1')
+          echo "config file: $cfg"
+          docker run --rm --entrypoint cat "$img" "$cfg" > conf.ini
+          python3 - <<'PY'
+          import re
+          s = open('conf.ini').read()
+          def setk(sec, key, val):
+              global s
+              m = re.search(r'(?ms)^\[%s\]\n(.*?)(?=^\[|\Z)' % re.escape(sec), s)
+              if not m:
+                  s += '\n[%s]\n%s = %s\n' % (sec, key, val)
+                  return
+              body = m.group(1)
+              if re.search(r'(?m)^;?\s*%s\s*=' % re.escape(key), body):
+                  body = re.sub(r'(?m)^;?\s*%s\s*=.*$' % re.escape(key), '%s = %s' % (key, val), body, count=1)
+              else:
+                  body = '%s = %s\n' % (key, val) + body
+              s = s[:m.start(1)] + body + s[m.end(1):]
+          setk('Instance', 'WebDomain', 'iceshrimp.test')
+          setk('Instance', 'AccountDomain', 'iceshrimp.test')
+          setk('Instance', 'ListenHost', '0.0.0.0')
+          setk('Database', 'Host', 'db')
+          setk('Database', 'Username', 'iceshrimp')
+          setk('Database', 'Password', 'pw')
+          setk('Database', 'Database', 'iceshrimp')
+          setk('Security', 'Registrations', 'Open')
+          open('conf.ini', 'w').write(s)
+          PY
+          cat conf.ini
+          docker run --rm --entrypoint sh "$img" -c 'ls /app; for b in /app/Iceshrimp.Backend ./Iceshrimp.Backend; do [ -x "$b" ] && "$b" --help; done' || true
+          docker run -d --name ish --network ish -p 3000:3000 -v "$PWD/conf.ini:$cfg:ro" "$img"
+          for i in $(seq 1 60); do curl -fsS http://127.0.0.1:3000/nodeinfo/2.1 >/dev/null 2>&1 && break; sleep 3; done
+          docker logs ish 2>&1 | tail -80
+          curl -sS -i http://127.0.0.1:3000/.well-known/nodeinfo | head -20
+          echo "== register"
+          curl -sS -i -H 'Content-Type: application/json' -H 'Host: iceshrimp.test' -d '{"username":"interop","password":"interop-pass-123456"}' http://127.0.0.1:3000/api/iceshrimp/auth/register | head -40
+          echo "== login"
+          curl -sS -i -H 'Content-Type: application/json' -H 'Host: iceshrimp.test' -d '{"username":"interop","password":"interop-pass-123456"}' http://127.0.0.1:3000/api/iceshrimp/auth/login | head -40
+          echo "== app"
+          app=$(curl -sS -H 'Host: iceshrimp.test' -H 'Content-Type: application/json' -d '{"client_name":"probe","redirect_uris":"urn:ietf:wg:oauth:2.0:oob","scopes":"read write follow"}' http://127.0.0.1:3000/api/v1/apps); echo "$app"
+          cid=$(echo "$app" | python3 -c 'import sys,json;print(json.load(sys.stdin)["client_id"])') || true
+          echo "== authorize page"
+          curl -sS -i -H 'Host: iceshrimp.test' "http://127.0.0.1:3000/oauth/authorize?response_type=code&client_id=$cid&redirect_uri=urn:ietf:wg:oauth:2.0:oob&scope=read+write+follow" | head -c 12000
+          docker logs ish 2>&1 | tail -40
+  piefed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Source layout
+        run: |
+          git clone --depth 1 https://codeberg.org/rimu/pyfedi.git p && cd p
+          git log -1 --format='%H %cd'
+          ls
+          cat Dockerfile* 2>/dev/null | head -80
+          for f in compose.yaml docker-compose.yml compose.yml env.docker.sample .env.docker.sample env.sample .env.sample entrypoint.sh entrypoint_async.sh entrypoint_celery.sh; do [ -f "$f" ] && { echo "=== $f"; cat "$f"; }; done
+          echo "=== cli commands"; grep -rn "@app.cli.command\|@bp.cli.command\|cli.command(" --include=*.py . | head -40
+          echo "=== private address checks"; grep -rn "is_private\|is_loopback\|ipaddress\.\|private_ip\|is_global" --include=*.py . | head -40
+          echo "=== api"; ls app/api 2>/dev/null; grep -rln "api/v1/apps\|oauth/token\|/api/alpha" --include=*.py . | head -20
