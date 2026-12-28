@@ -215,7 +215,8 @@ export function createDiscovery(options: {
       logger: options.logger,
     })
     : null;
-  const kits = env["DISCOVERY_LOOPS_KITS"] === "false"
+  // Off unless set: Loops' robots.txt asks automated readers to stay out of the address this list is at.
+  const kits = env["DISCOVERY_LOOPS_KITS"] !== "true"
     ? null
     : new LoopsKits({
       getJson: (url) => getJson(url, options.userAgent),
@@ -225,7 +226,7 @@ export function createDiscovery(options: {
       logger: options.logger,
     });
   const creatorsMax = Number.parseInt(env["AP_LOOPS_CREATORS_MAX"] ?? "", 10);
-  const loopsCreators = kits && env["AP_FOLLOW_LOOPS_CREATORS"] !== "false"
+  const loopsCreators = env["AP_FOLLOW_LOOPS_CREATORS"] !== "false"
     ? new LoopsCreators({
       kits,
       ap: options.creatorsAp ?? options.ap,

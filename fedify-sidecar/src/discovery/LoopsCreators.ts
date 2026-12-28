@@ -4,7 +4,8 @@
  * Loops' relay feed only carries posts that reached a Mastodon server the relay reads, and Loops gives other servers no
  * list of an account's older videos. Following is how a server gets new ones.
  *
- * Who: members of Loops' popular starter kits (LoopsKits), who agreed to be in them; those in most kits first. Never one
+ * Who: those already on the list. New ones are found only where Loops' starter kits may be read (LoopsKits, off by
+ * default): members of its popular kits, who agreed to be in them; those in most kits first. Never one
  * whose profile has a no-indexing tag, that approves its followers by hand, or that moderation here refuses. Loops tells a
  * creator about each new follower, so the list is steady: whoever is on it stays until they opt out, are gone or are
  * blocked, and only free places are filled.
@@ -53,7 +54,8 @@ export function membersOf(kit: unknown, kitUri: string): string[] {
 
 export class LoopsCreators {
   constructor(private readonly deps: {
-    kits: Pick<LoopsKits, "list">;
+    /** Null when Loops' list of kits isn't to be read: nobody new is looked for, and whoever is on the list stays. */
+    kits: Pick<LoopsKits, "list"> | null;
     ap: ApReader;
     cache: DiscoveryCache;
     screen?: ProfileScreen;
@@ -102,6 +104,7 @@ export class LoopsCreators {
 
   /** Kit members, those in most kits first, then in the kits' own order. */
   private async candidates(): Promise<string[]> {
+    if (!this.deps.kits) return [];
     try {
       const kits = await this.deps.kits.list(MAX_POPULAR_KITS);
       const members = await this.each(kits, async ({ uri }) => {
