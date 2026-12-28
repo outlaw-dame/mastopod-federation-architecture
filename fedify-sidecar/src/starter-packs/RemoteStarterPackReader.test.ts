@@ -14,6 +14,11 @@ class MemoryCache {
   public readonly ttls = new Map<string, number>();
   async get(key: string) { return this.map.get(key) ?? null; }
   async set(key: string, value: string, _mode: 'EX', seconds: number) { this.map.set(key, value); this.ttls.set(key, seconds); return 'OK'; }
+  public readonly sets = new Map<string, Set<string>>();
+  async sadd(key: string, member: string) { this.sets.set(key, (this.sets.get(key) ?? new Set()).add(member)); return 1; }
+  async srem(key: string, member: string) { return this.sets.get(key)?.delete(member) ? 1 : 0; }
+  async smembers(key: string) { return [...(this.sets.get(key) ?? [])]; }
+  async expire(key: string, seconds: number) { this.ttls.set(key, seconds); return 1; }
 }
 
 function atDeps(overrides: Record<string, unknown> = {}) {
@@ -132,6 +137,23 @@ describe('who Bluesky shows in a pack', () => {
     expect(await reader.read(PACK_URI)).toMatchObject({ pack: { members: [{ id: MEMBER_B }], memberCount: 1 } });
     await noteListLeft(deps.cache, pack, MEMBER_A, false);
     expect(await reader.read(PACK_URI)).toMatchObject({ pack: { memberCount: 2 } });
+  });
+
+  it('keeps both of two accounts that leave at the same moment', async () => {
+    const deps = atDeps();
+    const pack = { uri: PACK_URI, listUri: LIST_URI };
+    await Promise.all([MEMBER_A, MEMBER_B].map((did) => noteListLeft(deps.cache, pack, did, true)));
+    expect(await new RemoteStarterPackReader(deps as never).read(PACK_URI)).toMatchObject({ pack: { members: [], memberCount: 0 } });
+  });
+
+  it('fills the pack past people who left, however many come first', async () => {
+    const dids = Array.from({ length: 320 }, (_, n) => `did:plc:${'m'.repeat(20)}${String.fromCharCode(97 + Math.floor(n / 676), 97 + Math.floor(n / 26) % 26, 97 + (n % 26))}a`);
+    const records = dids.map((subject, n) => ({
+      uri: `at://${CREATOR}/app.bsky.graph.listitem/${n}`, cid: 'c', value: { $type: 'app.bsky.graph.listitem', list: LIST_URI, subject },
+    }));
+    const listOriginRecords = async () => ({ status: 'found', records, pdsEndpoint: PDS });
+    expect(await read({ listOriginRecords, appView: getList(dids.slice(200, 210)) })).toEqual({ ids: dids.slice(200, 210), count: 10, complete: true });
+    expect(await read({ listOriginRecords, appView: getList(dids.slice(100)) })).toEqual({ ids: dids.slice(100, 250), count: 220, complete: false });
   });
 
   it('opens a pack by its page on bsky.app', async () => {

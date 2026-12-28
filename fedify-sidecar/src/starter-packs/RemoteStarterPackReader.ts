@@ -105,6 +105,11 @@ export class RemotePackUnavailableError extends Error {
 export interface RemoteStarterPackReaderCache {
   get(key: string): Promise<string | null>;
   set(key: string, value: string, mode: 'EX', seconds: number): Promise<unknown>;
+  /** Sets, for who left a list: each account is added and taken out on its own, so two at once both count. */
+  sadd(key: string, member: string): Promise<unknown>;
+  srem(key: string, member: string): Promise<unknown>;
+  smembers(key: string): Promise<string[]>;
+  expire(key: string, seconds: number): Promise<unknown>;
 }
 
 interface CachedRead {
@@ -146,19 +151,18 @@ const leftKey = (listUri: string) => `${CACHE_PREFIX}left:${sha256(listUri)}`;
  * the kept answers for the pack are dropped.
  */
 export async function noteListLeft(cache: RemoteStarterPackReaderCache, pack: { uri: string; listUri: string }, did: string, left: boolean): Promise<void> {
-  const others = (await readLeft(cache, pack.listUri)).filter((entry) => entry !== did);
-  await cache.set(leftKey(pack.listUri), JSON.stringify(left ? [...others, did] : others), 'EX', LEFT_TTL_SECONDS);
+  const key = leftKey(pack.listUri);
+  if (left) {
+    await cache.sadd(key, did);
+    await cache.expire(key, LEFT_TTL_SECONDS);
+  } else {
+    await cache.srem(key, did);
+  }
   await cache.set(`${CACHE_PREFIX}${sha256(pack.uri)}`, '', 'EX', 1);
 }
 
-async function readLeft(cache: RemoteStarterPackReaderCache, listUri: string): Promise<string[]> {
-  const kept = await cache.get(leftKey(listUri)).catch(() => null);
-  try {
-    const dids: unknown = kept ? JSON.parse(kept) : [];
-    return Array.isArray(dids) ? dids.filter((did): did is string => typeof did === 'string') : [];
-  } catch {
-    return [];
-  }
+async function readLeft(cache: RemoteStarterPackReaderCache, listUri: string): Promise<Set<string>> {
+  return new Set(await cache.smembers(leftKey(listUri)).catch(() => []));
 }
 
 const REFUSED_FETCH = new Set(['invalid-url', 'invalid-request', 'unsafe-target', 'domain-blocked', 'policy', 'unsupported-type', 'too-large', 'insecure-redirect', 'too-many-redirects', 'too-many-authors']);
@@ -313,10 +317,6 @@ export class RemoteStarterPackReader {
         const subject = record.value['subject'];
         if (typeof subject !== 'string' || !MEMBER_DID.test(subject) || seen.has(subject)) continue;
         seen.add(subject);
-        if (members.length >= MAX_PACK_MEMBERS) {
-          complete = false;
-          continue;
-        }
         const createdAt = isoOrNull(record.value['createdAt']);
         members.push({ id: subject, ...(createdAt ? { featuredAt: createdAt } : {}) });
       }
@@ -327,9 +327,14 @@ export class RemoteStarterPackReader {
     const [shown, left] = await Promise.all([this.shownInList(listUri), readLeft(this.deps.cache, listUri)]);
     if (this.deps.appView && !shown) complete = false;
     // The curator always counts: they made the pack, and the AppView can lag behind a list just made.
-    const stays = (id: string) => !left.includes(id) && (!shown || id === did || shown.has(id));
+    const stays = (id: string) => !left.has(id) && (!shown || id === did || shown.has(id));
+    // Cut to size only now, so that people who left don't take the places of those after them.
     members = members.filter((member) => stays(member.id));
-    const memberCount = [...seen].filter(stays).length;
+    const memberCount = members.length;
+    if (memberCount > MAX_PACK_MEMBERS) {
+      members = members.slice(0, MAX_PACK_MEMBERS);
+      complete = false;
+    }
 
     const feeds = (Array.isArray(packRecord['feeds']) ? packRecord['feeds'] : [])
       .map((feed) => (feed && typeof feed === 'object' ? (feed as Record<string, unknown>)['uri'] : null))
