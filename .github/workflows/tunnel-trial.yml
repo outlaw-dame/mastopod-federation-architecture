@@ -1,0 +1,44 @@
+name: Try the sealed tunnel in real browsers
+on:
+  push:
+    branches: [claude/project-thread-iarz8d]
+    paths: [.github/workflows/tunnel-trial.yml, fedify-sidecar/scripts/tunnel-trial/**]
+permissions:
+  contents: read
+jobs:
+  try:
+    strategy:
+      fail-fast: false
+      matrix: { browser: [chromium, webkit, firefox] }
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: Get Memory and Paper
+        run: |
+          mkdir t && cp -r fedify-sidecar/scripts/tunnel-trial t/trial && cd t
+          git clone -q --depth 1 -b claude/project-thread-iarz8d https://github.com/AmoreTechLllc/memory
+          git clone -q --depth 1 -b claude/project-thread-iarz8d https://github.com/AmoreTechLllc/memoryweb
+          (cd memoryweb && npm ci --ignore-scripts --no-audit --no-fund | tail -1)
+          mkdir site && ln -s ../memoryweb/node_modules site/node_modules
+          echo '<!doctype html><script type="module" src="./main.ts"></script>' > site/index.html
+          sed 's#\.\./memoryweb#../memoryweb#' trial/page.ts > site/main.ts
+          cat > site/vite.config.ts <<'V'
+          import { lingui } from "@lingui/vite-plugin";
+          export default { plugins: [lingui({ macroTransform: true })], build: { assetsInlineLimit: 0 }, server: { fs: { strict: false } } };
+          V
+          (cd site && VITE_API_BASE_URL=http://localhost:8794 npx vite build 2>&1 | tail -15)
+          npm init -y >/dev/null && npm i --no-audit --no-fund playwright@1 | tail -1
+          npx playwright install --with-deps ${{ matrix.browser }} > /dev/null
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout mitm.key -out mitm.pem -days 2 -subj /CN=api.openai.com -addext "subjectAltName=DNS:api.openai.com" 2>/dev/null
+      - name: Try it
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          SESSION_KEY: paper-api-session
+        run: |
+          cd t && cp trial/relay.ts trial/run.mjs . && sed -i "s#'../memory/api#'./memory/api#" relay.ts
+          env -u OPENAI_API_KEY bun relay.ts & sleep 2
+          cd . && node run.mjs ${{ matrix.browser }}
