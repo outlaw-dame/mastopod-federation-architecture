@@ -506,6 +506,9 @@ export class ConversationBackfillService {
     // The highest post on another server: under a first post of ours, each such branch is a thread of its own,
     // because the servers of its posts know nothing of the others.
     let branch = { id: seed.id, replies: seedReplies };
+    // Every post read on the way up counts as seen, so listing it later doesn't lead to the answers under it:
+    // their collections are kept to be read too.
+    const onTheWay: RepliesRef[] = seedReplies ? [seedReplies] : [];
     let parent = seed.parent;
     for (let level = 0; parent && level < this.limits.maxAncestors; level++) {
       if (pass.seen.has(parent)) break; // a loop in inReplyTo
@@ -519,6 +522,7 @@ export class ConversationBackfillService {
       root = { id: parent, local: false, ...pointers };
       rootReplies = fetched.kind === "post" ? repliesRefOf(fetched.post.object) : null;
       branch = { id: parent, replies: rootReplies ?? (pointers.replies ? { uri: pointers.replies } : null) };
+      if (branch.replies) onTheWay.unshift(branch.replies);
       parent = pointers.parent;
     }
 
@@ -557,8 +561,9 @@ export class ConversationBackfillService {
 
     // 2c. Fallback: the replies collections, from the first post we can read.
     if (found === 0) {
-      const start = root.local ? branch.replies ?? seedReplies : rootReplies ?? (rootPointers.replies ? { uri: rootPointers.replies } : null);
-      if (start && !this.deps.isLocalUrl(start.uri)) {
+      const top = root.local ? null : rootReplies ?? (rootPointers.replies ? { uri: rootPointers.replies } : null);
+      const start = [...(top ? [top] : []), ...onTheWay].filter((ref) => !this.deps.isLocalUrl(ref.uri));
+      if (start.length > 0) {
         pass.routes.push("replies");
         this.emit({ kind: "route", route: "replies" });
         await this.crawlReplies(start, pass, sink, threadKey);
@@ -634,8 +639,8 @@ export class ConversationBackfillService {
    * collection the post's own server embedded in the post (Mastodon embeds
    * the first page) is read as it is; one given by address is fetched.
    */
-  private async crawlReplies(start: RepliesRef, pass: Pass, sink: ConversationBackfillSink, threadKey: string): Promise<void> {
-    let level: RepliesRef[] = [start];
+  private async crawlReplies(start: RepliesRef[], pass: Pass, sink: ConversationBackfillSink, threadKey: string): Promise<void> {
+    let level = start;
     const crawled = new Set<string>();
     for (let depth = 0; depth <= this.limits.maxDepth && level.length > 0; depth++) {
       const next: RepliesRef[] = [];
