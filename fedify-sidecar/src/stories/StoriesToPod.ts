@@ -21,6 +21,7 @@ const MAX_STORY_BYTES = 64 * 1024;
 const RECORDS_READ = 30;
 const KEPT_MS = 5 * 60_000;
 const MAX_KEPT = 5_000;
+const GIVE_UP_MS = 10 * 60_000;
 const ACCEPT = 'application/activity+json, application/ld+json; profile="https://www.w3.org/ns/activitystreams"';
 
 /** A story as the Pod takes it: its file has an address by now. */
@@ -36,6 +37,7 @@ export type ReceiveResult = { success: boolean; permanent?: boolean; error?: str
 export interface StoriesToPodDeps {
   podUrl: string;
   podToken: string;
+  /** Null when the account has no server; throws when that can't be told now. */
   resolvePdsEndpoint: (did: string) => Promise<string | null>;
   listOriginRecords: (did: string, collection: string, options: { limit: number }) => Promise<
     { status: "found"; records: { uri: string; value: Record<string, unknown> }[] } | { status: "failed"; reason: string }>;
@@ -94,7 +96,7 @@ export class StoriesToPod {
     const stories = new Map<string, PodStory>();
     const gone = new Map<string, PodStories["gone"][number]>();
     try {
-      for (const { did, commit, eventType } of events) {
+      for (const { did, commit, eventType, verifiedAt } of events) {
         // What was read from their repo before this is out of date.
         this.read.delete(did);
         if (eventType === "#account") {
@@ -103,7 +105,12 @@ export class StoriesToPod {
         } else if (commit) {
           const uri = `at://${did}/${commit.collection}/${commit.rkey}`;
           const story = commit.operation === "delete" ? null : storyFromRecord(did, commit.collection, commit.rkey, commit.record, this.now());
-          const taken = story && (await this.forPod(story));
+          const taken = story && (await this.forPod(story).catch((error) => {
+            // Tried again for a while, but one account's lost server doesn't hold up everyone else's stories.
+            if (!(this.now() - Date.parse(verifiedAt) > GIVE_UP_MS)) throw error;
+            this.deps.logger.warn("A story was left out: its author's server could not be found", { did, error: messageOf(error) });
+            return null;
+          }));
           stories.delete(uri);
           if (taken) stories.set(uri, taken);
           // An edit can also turn it into something that isn't shown.

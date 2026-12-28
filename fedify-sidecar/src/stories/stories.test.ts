@@ -137,6 +137,14 @@ describe("passing them on to the Pod", () => {
     expect(told).toEqual([]);
   });
 
+  it("asks again while an author's server can't be found, for ten minutes at most", async () => {
+    const { stories, told } = setup({ resolvePdsEndpoint: async (did) => { if (did === DID) throw new Error("directory down"); return "https://pds.example"; } });
+    const since = (minutes: number, did = DID) => ({ ...commit("create", "a"), did, verifiedAt: at(minutes) }) as AtIngressEvent;
+    expect(await stories.forwardBatch([since(1)])).toMatchObject([{ success: false }]);
+    expect(await stories.forwardBatch([since(11), since(11, "did:web:else.example")])).toMatchObject([{ success: true }]);
+    expect(told[0]!.stories).toHaveLength(1);
+  });
+
   it("fetches an announced story with its key, and passes a Delete on", async () => {
     const { stories, deps, told } = setup();
     expect(await stories.receive({ type: "Like", object: STORY }, ACTOR)).toBeNull();

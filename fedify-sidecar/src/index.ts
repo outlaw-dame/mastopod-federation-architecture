@@ -973,6 +973,8 @@ let remotePackAt: Pick<HttpAtSyncRebuilder, "fetchProvenRecord" | "listOriginRec
 const feedAtMediaResolvers: {
   localBlobUrl?: (did: string, cid: string) => Promise<string | null>;
   pdsEndpoint?: (did: string) => Promise<string | null>;
+  /** The same, but throws when it can't be told now; null means that they have none. */
+  pdsEndpointNow?: (did: string) => Promise<string | null>;
 } = {};
 let fedifyAdapter: FedifyFederationAdapter | null = null;
 let activityPubReportForwardingService: ActivityPubReportForwardingService | null = null;
@@ -1536,7 +1538,7 @@ async function main() {
       stories = new StoriesToPod({
         podUrl: process.env["ACTIVITYPODS_URL"] || "http://localhost:3000",
         podToken: process.env["ACTIVITYPODS_TOKEN"] || "",
-        resolvePdsEndpoint: async (did) => (await feedAtMediaResolvers.pdsEndpoint?.(did)) ?? null,
+        resolvePdsEndpoint: async (did) => (await feedAtMediaResolvers.pdsEndpointNow?.(did)) ?? null,
         listOriginRecords: async (did, collection, options) =>
           (await remotePackAt?.listOriginRecords(did, collection, options)) ?? { status: "failed", reason: "ATProto is off here" },
         fetchOrigin: storyOriginFetch(process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)"),
@@ -4052,8 +4054,8 @@ async function main() {
           redisCache: atRedis,
           redisCacheTtlSeconds: config.didDocCacheTtlSeconds,
         });
-        feedAtMediaResolvers.pdsEndpoint = async (did: string) =>
-          (await observedAtIdentityResolver.resolveDocument(did).catch(() => null))?.pdsEndpoint ?? null;
+        feedAtMediaResolvers.pdsEndpointNow = async (did: string) => (await observedAtIdentityResolver.resolveDocument(did)).pdsEndpoint ?? null;
+        feedAtMediaResolvers.pdsEndpoint = async (did: string) => (await feedAtMediaResolvers.pdsEndpointNow?.(did).catch(() => null)) ?? null;
         // Reads for other people's starter packs, from each creator's own PDS (blocked PDS hosts never contacted).
         remotePackAt = new HttpAtSyncRebuilder({
           repoRegistry: new RedisAtprotoRepoRegistry(atRedis),
