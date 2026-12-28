@@ -28,6 +28,13 @@ describe("the same story", () => {
     expect(await settled([page("a.example", quake), page("b.example", other), page("c.example", words), page("d.example", again)])).toEqual([[0, 3]]);
   });
 
+  it("isn't told by a shared subject alone, however close the headlines", async () => {
+    const drones = "Guerra Rusia Ucrania: Finlandia detecta otra incursión militar cerca frontera", factory = "Guerra Rusia Ucrania: misil balístico destruye fábrica componentes armamento";
+    const border = "Finlandia detecta nueva incursión militar rusa cerca de la frontera";
+    const { settled } = setup({ [drones]: 0, [factory]: 0, [border]: 0 });
+    expect(await settled([page("a.example", drones), page("b.example", factory), page("c.example", border)])).toEqual([[0, 2]]);
+  });
+
   it("isn't stretched by a chain, nor filled by one site or another language", async () => {
     const [a, b, c] = ["Senate passes budget bill", "Budget bill passes Senate vote", "Senate budget bill vote passes narrowly"];
     const { settled } = setup({ [a!]: 0, [b!]: 15, [c!]: 30, "Strompreis Senate budget bill": 0 });
