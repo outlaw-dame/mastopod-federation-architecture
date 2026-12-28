@@ -229,7 +229,7 @@ export function packChangeFromActivity(activity: unknown, now: number): PackChan
  */
 export function packChangeFromDocument(document: unknown, curator: string, now: number): PackChange | null {
   const o = document && typeof document === "object" && !Array.isArray(document) ? (document as Record<string, unknown>) : null;
-  const unaddressed = !!o && o["to"] === undefined && o["cc"] === undefined;
+  const unaddressed = o?.["discoverable"] === true && o["to"] === undefined && o["cc"] === undefined;
   return packChangeFromActivity({ type: "Update", actor: curator, object: document, ...(unaddressed ? { to: "as:Public" } : {}) }, now);
 }
 

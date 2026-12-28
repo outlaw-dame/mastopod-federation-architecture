@@ -87,6 +87,7 @@ describe("reading packs from activities and records", () => {
     const kit = { id: "https://loops.example/ap/kit/9", type: "FeaturedCollection", attributedTo: owner, name: "Dancers", discoverable: true, topic: { type: "Hashtag", name: "#dance" }, hashtags: ["dance", "ballet", 3] };
     expect(packChangeFromDocument(kit, owner, 1)).toMatchObject({ kind: "upsert", pack: { terms: { dance: 3, ballet: 2 } } });
     expect(packChangeFromDocument({ ...kit, discoverable: false }, owner, 1)).toMatchObject({ kind: "remove" });
+    expect(packChangeFromDocument({ ...kit, discoverable: undefined }, owner, 1)).toMatchObject({ kind: "remove" });
     expect(packChangeFromDocument({ ...kit, to: [`${owner}/followers`] }, owner, 1)).toMatchObject({ kind: "remove" });
     expect(packChangeFromDocument(null, owner, 1)).toBeNull();
   });
