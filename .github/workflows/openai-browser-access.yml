@@ -1,0 +1,16 @@
+name: Can a web page ask OpenAI's moderation tool itself
+on:
+  push:
+    branches: [claude/project-thread-iarz8d]
+    paths: [.github/workflows/openai-browser-access.yml]
+permissions: {}
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: What a browser is told, without a key
+        run: |
+          U=https://api.openai.com/v1/moderations; O="Origin: https://paper.example"
+          echo "PREFLIGHT"; curl -s -m 20 -i -X OPTIONS "$U" -H "$O" -H "Access-Control-Request-Method: POST" -H "Access-Control-Request-Headers: authorization,content-type" | grep -iE "^HTTP|^access-control"
+          echo "POST"; curl -s -m 20 -i "$U" -H "$O" -H "Content-Type: application/json" -d '{"input":"hello"}' | grep -iE "^HTTP|^access-control"
