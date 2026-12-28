@@ -31,6 +31,14 @@ export interface ForwardedAuthContext {
   origin?: string;
   userAgent?: string;
   xForwardedFor?: string;
+  /**
+   * The stream request's DPoP proof, method and public address (origin and path, no query), so ActivityPods can
+   * check the proof of an app token bound to the app's key. The address is only ever built from this sidecar's
+   * configured public base URL, never from request headers.
+   */
+  dpop?: string;
+  method?: string;
+  url?: string;
 }
 
 interface JsonResponse {
@@ -104,6 +112,9 @@ export class Fep3ab2ActivityPodsClient {
             origin: sanitizeHeader(context.origin),
             userAgent: sanitizeHeader(context.userAgent),
             xForwardedFor: sanitizeHeader(context.xForwardedFor),
+            dpop: sanitizeHeader(context.dpop),
+            method: sanitizeHeader(context.method),
+            url: sanitizeHeader(context.url),
           }),
           { maxBytes: this.maxPayloadBytes },
         ));

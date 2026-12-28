@@ -32,4 +32,16 @@ describe("Fep3ab2ActivityPodsClient.resolvePrincipal", () => {
     await clientRecording(bodies).resolvePrincipal(context);
     expect(bodies).toEqual([context]);
   });
+
+  it("forwards a stream request's DPoP proof, method and public address", async () => {
+    const context = {
+      authorization: "DPoP token",
+      dpop: "proof",
+      method: "POST",
+      url: "https://sidecar.example/streaming/control",
+    };
+    const bodies: unknown[] = [];
+    await clientRecording(bodies).resolvePrincipal(context);
+    expect(bodies).toEqual([context]);
+  });
 });

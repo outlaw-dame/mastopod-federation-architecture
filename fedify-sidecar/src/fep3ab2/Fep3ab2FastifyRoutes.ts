@@ -59,7 +59,7 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
       return;
     }
 
-    const principal = await resolvePrincipal(request, reply, options.authorityClient);
+    const principal = await resolvePrincipal(request, reply, options.authorityClient, options.publicBaseUrl);
     if (!principal) {
       return;
     }
@@ -103,7 +103,7 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
       return;
     }
 
-    const principal = await resolvePrincipal(request, reply, options.authorityClient);
+    const principal = await resolvePrincipal(request, reply, options.authorityClient, options.publicBaseUrl);
     if (!principal) {
       return;
     }
@@ -140,7 +140,7 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
       return;
     }
 
-    const principal = await resolvePrincipal(request, reply, options.authorityClient);
+    const principal = await resolvePrincipal(request, reply, options.authorityClient, options.publicBaseUrl);
     if (!principal) {
       return;
     }
@@ -161,7 +161,7 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
       return;
     }
 
-    const principal = await resolvePrincipal(request, reply, options.authorityClient);
+    const principal = await resolvePrincipal(request, reply, options.authorityClient, options.publicBaseUrl);
     if (!principal) {
       return;
     }
@@ -226,7 +226,7 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
       return;
     }
 
-    const principal = await resolvePrincipal(request, reply, options.authorityClient);
+    const principal = await resolvePrincipal(request, reply, options.authorityClient, options.publicBaseUrl);
     if (!principal) {
       return;
     }
@@ -281,7 +281,7 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
       return;
     }
 
-    const principal = await resolvePrincipal(request, reply, options.authorityClient);
+    const principal = await resolvePrincipal(request, reply, options.authorityClient, options.publicBaseUrl);
     if (!principal) {
       metrics.fepStreamingConnectionsTotal.inc({ outcome: "login_required" });
       return;
@@ -443,8 +443,10 @@ async function resolvePrincipal(
   request: FastifyRequest,
   reply: FastifyReply,
   authorityClient: Fep3ab2ActivityPodsClient,
+  publicBaseUrl: string | undefined,
 ): Promise<string | null> {
   try {
+    const dpop = typeof request.headers["dpop"] === "string" ? request.headers["dpop"] : undefined;
     const resolved = await authorityClient.resolvePrincipal({
       authorization: request.headers.authorization,
       cookie: request.headers.cookie,
@@ -453,6 +455,8 @@ async function resolvePrincipal(
       xForwardedFor: typeof request.headers["x-forwarded-for"] === "string"
         ? request.headers["x-forwarded-for"]
         : undefined,
+      // A proof is only checkable against the address the app signed it for: this sidecar's public address.
+      ...(dpop ? proofTarget(request, publicBaseUrl, dpop) : {}),
     });
     return resolved.principal;
   } catch (error) {
@@ -500,7 +504,8 @@ function registerOptionsRoute(
     }
 
     reply.header("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS");
-    reply.header("Access-Control-Allow-Headers", "Authorization,Content-Type,Last-Event-ID");
+    // DPoP: an app whose token is bound to its key sends a proof with every stream request.
+    reply.header("Access-Control-Allow-Headers", "Authorization,Content-Type,Last-Event-ID,DPoP");
     reply.code(204).send();
   });
 }
@@ -637,6 +642,32 @@ function applyNoStoreHeaders(reply: FastifyReply): void {
 function writeRawSseLine(reply: FastifyReply, data: string): void {
   if (!reply.raw.destroyed && !reply.raw.writableEnded) {
     reply.raw.write(data);
+  }
+}
+
+/**
+ * The DPoP proof, method and address (htu: origin and path, no query) of a stream request, from the configured public
+ * base URL only. Without one the address is unknown, so nothing is forwarded and ActivityPods refuses a bound token.
+ */
+export function proofTarget(
+  request: Pick<FastifyRequest, "method" | "url">,
+  publicBaseUrl: string | undefined,
+  dpop: string,
+): { dpop: string; method: string; url: string } | Record<string, never> {
+  if (!publicBaseUrl) {
+    return {};
+  }
+  try {
+    const base = new URL(publicBaseUrl);
+    // Only the path comes from the request, and it is joined to the configured origin as text, so nothing in it
+    // (a scheme-relative "//host", say) can change the origin.
+    const path = new URL(request.url, "http://request.invalid").pathname;
+    if (base.protocol !== "https:" || !path.startsWith("/")) {
+      return {};
+    }
+    return { dpop, method: request.method.toUpperCase(), url: base.origin + path };
+  } catch {
+    return {};
   }
 }
 
