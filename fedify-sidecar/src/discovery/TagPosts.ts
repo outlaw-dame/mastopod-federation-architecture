@@ -7,6 +7,7 @@
  *  - ATProto: the newest the relays sent (RelayTagPosts).
  *  - The fediverse: the public timeline for the tag on the servers whose trends
  *    are read (FediverseTrends), asked a few at a time.
+ *  - PeerTube: its search across servers (ClipVideos).
  * and has a few of each read from their authors' own servers and passed on to
  * search and the app, as popular posts are.
  *
@@ -19,6 +20,7 @@ import { hasSearchOptOutTag } from "../utils/searchConsent.js";
 import { normalizeHashtag } from "../utils/hashtags.js";
 import type { AccountConsentChecker } from "./AccountConsent.js";
 import { screenRefuses, type ProfileScreen } from "./AccountProfiles.js";
+import type { ClipVideos } from "./ClipVideos.js";
 import type { FediverseTrends } from "./FediverseTrends.js";
 import type { PopularPost } from "./PopularPosts.js";
 import type { ContentSearch } from "./SuggestionService.js";
@@ -26,6 +28,8 @@ import type { RelayTagPosts } from "./RelayTagPosts.js";
 
 /** Posts taken in per network for one lookup. */
 const PER_NETWORK = 10;
+/** Of its videos, fewer: they are often from years ago. */
+const VIDEOS = 5;
 const CANDIDATES = 20;
 const POSTS_PER_HOUR = 800;
 /** Of those, kept for tags someone opens: listing many tags never uses them up. */
@@ -62,6 +66,7 @@ export class TagPosts {
     redis: TagPostsRedis;
     relayPosts?: Pick<RelayTagPosts, "newest"> | null;
     fediverse?: Pick<FediverseTrends, "tagged"> | null;
+    videos?: Pick<ClipVideos, "tagged"> | null;
     /** Our public index, for posts made on our own Pods, in any app. */
     content?: ContentSearch | null;
     consent: Pick<AccountConsentChecker, "checkActor" | "checkDid">;
@@ -110,14 +115,16 @@ export class TagPosts {
     const claimed = await this.deps.redis.set(`discovery:tag-posts:asked:v1:${tag}`, "1", "EX", COOLDOWN_SECONDS, "NX");
     if (claimed !== "OK") return 0;
     const deadline = this.now() + (this.deps.budgetMs ?? 6000);
-    const [at, own, ap] = await Promise.all([
+    const [at, own, ap, videos] = await Promise.all([
       this.found(tag, async () => ((await this.deps.relayPosts?.newest(tag, CANDIDATES)) ?? [])
         .map((uri): Found => ({ protocol: "at", uri, author: uri.split("/")[2]! }))),
       this.found(tag, () => this.onOurPods(tag)),
       this.found(tag, async () => ((await this.deps.fediverse?.tagged(tag, CANDIDATES)) ?? [])
         .map((post): Found => ({ protocol: "ap", uri: post.uri, author: post.actorUri }))),
+      this.found(tag, async () => ((await this.deps.videos?.tagged(tag, VIDEOS)) ?? [])
+        .map((video): Found => ({ protocol: "ap", uri: video.uri, author: video.actorUri }))),
     ]);
-    const taken = await Promise.all([at, own, ap].map((posts) => this.take(posts, deadline, hourLimit)));
+    const taken = await Promise.all([at, own, ap, videos].map((posts) => this.take(posts, deadline, hourLimit)));
     return taken.reduce((sum, count) => sum + count, 0);
   }
 
