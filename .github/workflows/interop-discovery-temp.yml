@@ -54,23 +54,46 @@ jobs:
           setk('Database', 'Password', 'pw')
           setk('Database', 'Database', 'iceshrimp')
           setk('Security', 'Registrations', 'Open')
+          setk('Storage:Local', 'Path', '/tmp/media')
+          setk('Security', 'AllowLocalIPv4', 'true')
           open('conf.ini', 'w').write(s)
           PY
           cat conf.ini
           docker run --rm --entrypoint sh "$img" -c 'ls /app; for b in /app/Iceshrimp.Backend ./Iceshrimp.Backend; do [ -x "$b" ] && "$b" --help; done' || true
+          docker run --rm --network ish -v "$PWD/conf.ini:$cfg:ro" --entrypoint ./Iceshrimp.Backend "$img" --environment Production --migrate
+          echo "== create-user (password redacted)"
+          docker run --rm --network ish -v "$PWD/conf.ini:$cfg:ro" --entrypoint ./Iceshrimp.Backend "$img" --environment Production --create-user interop 2>&1 | sed -E 's/(password[^A-Za-z0-9]*)[^ ]+/\1<redacted>/I' | tail -20
           docker run -d --name ish --network ish -p 3000:3000 -v "$PWD/conf.ini:$cfg:ro" "$img"
-          for i in $(seq 1 60); do curl -fsS http://127.0.0.1:3000/nodeinfo/2.1 >/dev/null 2>&1 && break; sleep 3; done
-          docker logs ish 2>&1 | tail -80
+          set +e
+          set +x
+          for i in $(seq 1 60); do curl -fsS -H 'Host: iceshrimp.test' http://127.0.0.1:3000/nodeinfo/2.1 >/dev/null 2>&1 && break; sleep 3; done
+          set -x
+          docker logs ish 2>&1 | tail -30
           curl -sS -i http://127.0.0.1:3000/.well-known/nodeinfo | head -20
           echo "== register"
-          curl -sS -i -H 'Content-Type: application/json' -H 'Host: iceshrimp.test' -d '{"username":"interop","password":"interop-pass-123456"}' http://127.0.0.1:3000/api/iceshrimp/auth/register | head -40
+          curl -sS -i -H 'Content-Type: application/json' -H 'Host: iceshrimp.test' -d '{"username":"interop2","password":"interop-pass-123456"}' http://127.0.0.1:3000/api/iceshrimp/auth/register | head -40
           echo "== login"
-          curl -sS -i -H 'Content-Type: application/json' -H 'Host: iceshrimp.test' -d '{"username":"interop","password":"interop-pass-123456"}' http://127.0.0.1:3000/api/iceshrimp/auth/login | head -40
+          curl -sS -i -H 'Content-Type: application/json' -H 'Host: iceshrimp.test' -d '{"username":"interop2","password":"interop-pass-123456"}' http://127.0.0.1:3000/api/iceshrimp/auth/login | head -40
           echo "== app"
           app=$(curl -sS -H 'Host: iceshrimp.test' -H 'Content-Type: application/json' -d '{"client_name":"probe","redirect_uris":"urn:ietf:wg:oauth:2.0:oob","scopes":"read write follow"}' http://127.0.0.1:3000/api/v1/apps); echo "$app"
           cid=$(echo "$app" | python3 -c 'import sys,json;print(json.load(sys.stdin)["client_id"])') || true
           echo "== authorize page"
           curl -sS -i -H 'Host: iceshrimp.test' "http://127.0.0.1:3000/oauth/authorize?response_type=code&client_id=$cid&redirect_uri=urn:ietf:wg:oauth:2.0:oob&scope=read+write+follow" | head -c 12000
+          echo "== openapi paths about auth and statuses"
+          curl -sS -H 'Host: iceshrimp.test' http://127.0.0.1:3000/openapi/mastodon.json -o m.json; curl -sS -H 'Host: iceshrimp.test' http://127.0.0.1:3000/openapi/iceshrimp.json -o i.json
+          ls -la m.json i.json
+          python3 - <<'PY'
+          import json
+          for f in ('m.json', 'i.json'):
+              try:
+                  d = json.load(open(f))
+              except Exception as e:
+                  print(f, 'unreadable', e); continue
+              for path, ops in d.get('paths', {}).items():
+                  if any(k in path for k in ('auth', 'oauth', 'apps', 'statuses', 'notes', 'session', 'token')):
+                      print(f, path, ','.join(ops.keys()))
+          PY
+          curl -sS -H 'Host: iceshrimp.test' -o /dev/null -w '%{http_code} openapi index\n' http://127.0.0.1:3000/openapi/ ; curl -sS -H 'Host: iceshrimp.test' http://127.0.0.1:3000/scalar 2>/dev/null | grep -o 'openapi/[a-z.]*json' | sort -u
           docker logs ish 2>&1 | tail -40
   piefed:
     runs-on: ubuntu-latest
@@ -86,3 +109,7 @@ jobs:
           echo "=== cli commands"; grep -rn "@app.cli.command\|@bp.cli.command\|cli.command(" --include=*.py . | head -40
           echo "=== private address checks"; grep -rn "is_private\|is_loopback\|ipaddress\.\|private_ip\|is_global" --include=*.py . | head -40
           echo "=== api"; ls app/api 2>/dev/null; grep -rln "api/v1/apps\|oauth/token\|/api/alpha" --include=*.py . | head -20
+          echo "=== private-address check"; sed -n 5170,5245p app/utils.py
+          echo "=== init-db"; sed -n 110,200p app/cli.py
+          echo "=== alpha routes"; grep -rhn "@bp.route('/api/alpha\|route(\"/api/alpha\|/api/alpha/" app/api | grep -E "user/login|post|comment|like|community/follow|site|resolve" | head -60
+          echo "=== federation env knobs"; grep -rn "os.environ.get('" config.py | head -80
