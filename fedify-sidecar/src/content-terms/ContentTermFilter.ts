@@ -14,6 +14,10 @@
  * says the post is sexual (TermSense.ts). Every other term is report-only until the mode is "enforce".
  */
 
+import { htmlToText } from "../utils/htmlToText.js";
+
+export { htmlToText };
+
 export type ContentTermMode = "enforce" | "report" | "off";
 export type ContentTermTier = "always" | "by-use" | "general";
 /** Whether what the model says of by-use terms is enforced (the default), only counted, or not asked for. */
@@ -230,10 +234,6 @@ function strings(value: unknown): string[] {
   return [];
 }
 
-const NAMED_ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " ", shy: "" };
-// Inline elements don't break a word ("loli<strong>con</strong>" reads as one word); everything else does.
-const INLINE_TAG = /^\/?(a|abbr|b|bdi|bdo|cite|code|data|del|dfn|em|font|i|ins|kbd|mark|q|s|samp|small|span|strike|strong|sub|sup|time|tt|u|var|wbr)\b/i;
-
 /** Alt and title attributes in HTML (inline images, abbreviations), which readers also see. */
 export function htmlAttributeText(html: string): string[] {
   const values: string[] = [];
@@ -242,18 +242,6 @@ export function htmlAttributeText(html: string): string[] {
     if (values.length >= 256) break;
   }
   return values;
-}
-
-/** Text as a reader sees it: tags removed (inline ones without a break), entities decoded. */
-export function htmlToText(html: string): string {
-  const text = html.replace(/<!--[\s\S]*?-->/g, " ").replace(/<\s*([^>]*)>/g, (_tag, inner: string) => (INLINE_TAG.test(inner.trim()) ? "" : " "));
-  return text.replace(/&(#x[0-9a-f]{1,6}|#[0-9]{1,7}|[a-z]{2,8});?/gi, (entity, body: string) => {
-    if (body[0] === "#") {
-      const code = body[1] === "x" || body[1] === "X" ? Number.parseInt(body.slice(2), 16) : Number.parseInt(body.slice(1), 10);
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : entity;
-    }
-    return NAMED_ENTITIES[body.toLowerCase()] ?? entity;
-  });
 }
 
 const NOT_SCREENED = new Set(["Flag", "Delete", "Undo", "Tombstone", "Block", "Reject"]);
@@ -321,14 +309,19 @@ const TEXT_KEYS = new Set([
   "text", "plaintext", "textContent", "bodyPlain", "content", "title", "subtitle", "description", "summary", "alt", "caption",
 ]);
 
-/** Whether the author marked an ATProto post as adult (self-labels). */
-export function selfLabelledAdult(record: Record<string, unknown> | null): boolean {
+/** What the author of an ATProto post marked it with (self-labels). */
+export function selfLabels(record: Record<string, unknown> | null): string[] {
   const labels = record?.["labels"];
   const values = labels && typeof labels === "object" ? (labels as Record<string, unknown>)["values"] : null;
-  return Array.isArray(values) && values.some((label) => {
+  return (Array.isArray(values) ? values : []).flatMap((label) => {
     const value = label && typeof label === "object" ? (label as Record<string, unknown>)["val"] : null;
-    return value === "porn" || value === "sexual";
+    return typeof value === "string" ? [value] : [];
   });
+}
+
+/** Whether the author marked an ATProto post as adult. */
+export function selfLabelledAdult(record: Record<string, unknown> | null): boolean {
+  return selfLabels(record).some((value) => value === "porn" || value === "sexual");
 }
 
 /** Text, alt text, link card and hashtags of an ATProto record (posts and long-form documents). */

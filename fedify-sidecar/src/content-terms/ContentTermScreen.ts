@@ -7,7 +7,9 @@
  * author marked it so, or the sense model says so. When the model can't answer, the post goes through and is
  * counted as unjudged.
  *
- * Counts go to one Redis hash every minute and are logged every hour, so a report-only run can be judged
+ * Public posts that no term keeps out are also counted by kind of harm, when an OpenAI key is set (HarmCheck.ts).
+ *
+ * Counts go to Redis every minute and are logged every hour, so a report-only run can be judged
  * on real numbers before enforcement is switched on.
  */
 import type { Redis } from "ioredis";
@@ -18,10 +20,16 @@ import {
   activityPubTermFields,
   atprotoTermFields,
   selfLabelledAdult,
+  selfLabels,
   resolveContentTermConfig,
   type ContentTermInput,
   type ContentTermMatch,
 } from "./ContentTermFilter.js";
+import { hasPublicSearchOptOut, isPublicPost } from "../utils/searchConsent.js";
+import type { AuthorChoice } from "./AuthorChoice.js";
+import { HarmCheck, type HarmPost } from "./HarmCheck.js";
+import { OpenAiModeration } from "./OpenAiModeration.js";
+import { RedisCounts } from "./RedisCounts.js";
 import { contextOf, TermSense } from "./TermSense.js";
 
 export const CONTENT_TERM_HITS_KEY = "content-terms:v1:hits";
@@ -50,8 +58,25 @@ export interface ContentTermHit {
   count: number;
 }
 
+/**
+ * The public post an activity brings, when the one who sent it wrote it: null for a boost or a like of someone else's.
+ * Without an author when the post itself asks to be left out (#NoAI, noindex).
+ */
+function publicPostBy(activity: Record<string, unknown>, sender: string): { author: string | null } | null {
+  if ((activity["type"] !== "Create" && activity["type"] !== "Update") || !isPublicPost(activity)) return null;
+  const post = activity["object"];
+  const stated = (post as Record<string, unknown> | undefined)?.["attributedTo"];
+  const authors = (Array.isArray(stated) ? stated : stated == null ? [] : [stated])
+    .map((author) => (author && typeof author === "object" ? (author as Record<string, unknown>)["id"] : author));
+  if (!authors.every((author) => author === sender)) return null;
+  return { author: hasPublicSearchOptOut(post, { ignoreIndexable: true }) ? null : sender };
+}
+
+/** The author of a post in a public repo, null when they show it only to people who are signed in. */
+const shownTo = (record: Record<string, unknown> | null, did: string | null) => (selfLabels(record).includes("!no-unauthenticated") ? null : did);
+
 export class ContentTermScreen {
-  private readonly pending = new Map<string, number>();
+  private readonly counts: RedisCounts;
   private flushTimer: NodeJS.Timeout | null = null;
   private reportTimer: NodeJS.Timeout | null = null;
 
@@ -59,27 +84,38 @@ export class ContentTermScreen {
     readonly filter: ContentTermFilter,
     private readonly redis: Pick<Redis, "hincrby" | "hgetall"> | null = null,
     private readonly sense: Pick<TermSense, "isSexual"> | null = null,
-  ) {}
+    private readonly harm: HarmCheck | null = null,
+  ) {
+    this.counts = new RedisCounts(redis, CONTENT_TERM_HITS_KEY);
+  }
 
-  static fromEnv(redis: Redis | null, env: NodeJS.ProcessEnv = process.env): ContentTermScreen {
+  /** `choice`: reads what authors allow, without which nothing is ever sent to an outside service. */
+  static fromEnv(redis: Redis | null, env: NodeJS.ProcessEnv = process.env, choice: AuthorChoice | null = null): ContentTermScreen {
     const filter = new ContentTermFilter(resolveContentTermConfig(env));
     const byUse = filter.config.byUseMode !== "off" && filter.terms.some((term) => term.tier === "by-use");
-    return new ContentTermScreen(filter, redis, byUse ? new TermSense({ logger }) : null);
+    const key = env["OPENAI_API_KEY"]?.trim();
+    const off = (env["CONTENT_HARM_MODE"] ?? "").trim().toLowerCase() === "off";
+    const harm = key && choice && !off ? new HarmCheck({ moderation: new OpenAiModeration(key), choice, redis }) : null;
+    return new ContentTermScreen(filter, redis, byUse ? new TermSense({ logger }) : null, harm);
   }
 
   start(): void {
-    if (this.filter.config.mode === "off" || this.filter.terms.length === 0) {
+    const terms = this.filter.config.mode !== "off" && this.filter.terms.length > 0;
+    if (terms) {
+      logger.info("Content term filter active", {
+        mode: this.filter.config.mode,
+        terms: this.filter.terms.length,
+        alwaysRejectTerms: this.filter.terms.filter((term) => term.tier === "always").length,
+        byUseTerms: this.filter.terms.filter((term) => term.tier === "by-use").length,
+        byUseMode: this.filter.config.byUseMode,
+      });
+    } else {
       logger.info("Content term filter off", { reason: this.filter.config.mode === "off" ? "CONTENT_TERMS_MODE=off" : "no terms set" });
-      return;
     }
-    logger.info("Content term filter active", {
-      mode: this.filter.config.mode,
-      terms: this.filter.terms.length,
-      alwaysRejectTerms: this.filter.terms.filter((term) => term.tier === "always").length,
-      byUseTerms: this.filter.terms.filter((term) => term.tier === "by-use").length,
-      byUseMode: this.filter.config.byUseMode,
-    });
-    if (!this.redis) return;
+    logger.info(this.harm
+      ? "Content harm check active: public posts are counted by kind, the words of suspect ones read by OpenAI's moderation tool"
+      : "Content harm check off");
+    if (!this.redis || (!terms && !this.harm)) return;
     this.flushTimer = setInterval(() => void this.flush(), FLUSH_MS);
     this.reportTimer = setInterval(() => void this.logReport(), REPORT_MS);
     this.flushTimer.unref?.();
@@ -92,30 +128,54 @@ export class ContentTermScreen {
     if (this.reportTimer) clearInterval(this.reportTimer);
     this.flushTimer = null;
     this.reportTimer = null;
+    await this.harm?.stop();
     await this.flush();
   }
 
-  screenActivityPub(activity: Record<string, unknown>, activityId: string): Promise<ContentTermDecision | null> {
-    return this.screen(activityPubTermFields(activity), "ap", activityId);
+  /** `sender`: the verified one, with their profile where it could be read. */
+  screenActivityPub(activity: Record<string, unknown>, activityId: string, sender: { id: string; actor: Record<string, unknown> | null } | null = null):
+    Promise<ContentTermDecision | null> {
+    const post = sender && publicPostBy(activity, sender.id);
+    return this.screen(activityPubTermFields(activity), "ap", activityId, false, post && { ...post, actor: sender.actor });
   }
 
-  /** A post by one of our own users through an ATProto client, before it is committed to their repo. */
+  /**
+   * A record by one of our own users through an ATProto client, before it is committed: a post, or a record of a space,
+   * which only its members see. A post is given to `committedAtproto` once it is public.
+   */
   screenLocalAtproto(record: Record<string, unknown>, text: string | null, hashtags: readonly string[], activityId: string):
     Promise<ContentTermDecision | null> {
     return this.screen(atprotoTermFields(record, text, hashtags), "local", activityId, selfLabelledAdult(record));
   }
 
+  /** A post by one of our own users that is in their public repo now. */
+  committedAtproto(record: Record<string, unknown>, text: string | null, hashtags: readonly string[], did: string): void {
+    const author = shownTo(record, did);
+    if (author) this.harm?.note({ ...atprotoTermFields(record, text, hashtags), author, source: "local" });
+  }
+
   /** A post by one of our own users, before it federates (to ActivityPub servers and to ATProto). */
-  screenLocal(activity: Record<string, unknown>, activityId: string): Promise<ContentTermDecision | null> {
-    return this.screen(activityPubTermFields(activity), "local", activityId);
+  screenLocal(activity: Record<string, unknown>, activityId: string, actorUri: string | null = null): Promise<ContentTermDecision | null> {
+    return this.screen(activityPubTermFields(activity), "local", activityId, false, actorUri ? publicPostBy(activity, actorUri) : null);
   }
 
-  screenAtproto(record: Record<string, unknown> | null, text: string | null, hashtags: readonly string[], activityId: string):
+  /** A post from someone's public ATProto repo. */
+  screenAtproto(record: Record<string, unknown> | null, text: string | null, hashtags: readonly string[], activityId: string, did: string | null = null):
     Promise<ContentTermDecision | null> {
-    return this.screen(atprotoTermFields(record ?? {}, text, hashtags), "at", activityId, selfLabelledAdult(record));
+    const author = shownTo(record, did);
+    return this.screen(atprotoTermFields(record ?? {}, text, hashtags), "at", activityId, selfLabelledAdult(record), author ? { author } : null);
   }
 
-  private async screen(fields: ContentTermInput, source: Source, activityId: string, adult = false): Promise<ContentTermDecision | null> {
+  /** `publicPost`: who wrote it, for a post anyone can read; null for every other. */
+  private async screen(
+    fields: ContentTermInput, source: Source, activityId: string, adult: boolean, publicPost: Pick<HarmPost, "author" | "actor"> | null = null,
+  ): Promise<ContentTermDecision | null> {
+    const decision = await this.screenTerms(fields, source, activityId, adult);
+    if (publicPost && decision?.appliedAction !== "reject") this.harm?.note({ ...fields, ...publicPost, source });
+    return decision;
+  }
+
+  private async screenTerms(fields: ContentTermInput, source: Source, activityId: string, adult: boolean): Promise<ContentTermDecision | null> {
     const match = this.filter.match(fields);
     if (match?.enforced) return this.decide(match, "rejected", source, activityId);
     const byUse = this.filter.matchByUse(fields);
@@ -134,8 +194,7 @@ export class ContentTermScreen {
   }
 
   private decide(match: ContentTermMatch, outcome: ContentTermOutcome, protocol: Source, activityId: string): ContentTermDecision {
-    const key = `${match.term.key}|${match.term.tier}|${protocol}|${match.field}|${outcome}`;
-    this.pending.set(key, (this.pending.get(key) ?? 0) + 1);
+    this.counts.add(`${match.term.key}|${match.term.tier}|${protocol}|${match.field}|${outcome}`);
     metrics.contentTermDecisions.inc({ tier: match.term.tier, protocol, outcome });
     return {
       moduleId: "content-terms",
@@ -146,28 +205,20 @@ export class ContentTermScreen {
   }
 
   async flush(): Promise<void> {
-    if (!this.redis || this.pending.size === 0) return;
-    const batch = [...this.pending.entries()];
-    this.pending.clear();
-    for (const [field, count] of batch) {
-      try {
-        await this.redis.hincrby(CONTENT_TERM_HITS_KEY, field, count);
-      } catch {
-        // Kept for the next flush, so a Redis outage doesn't lose counts.
-        this.pending.set(field, (this.pending.get(field) ?? 0) + count);
-      }
-    }
+    await this.counts.flush();
+    await this.harm?.flush();
+  }
+
+  /** What the harm check counted, per source; null when it is off. */
+  async harmReport(): Promise<Awaited<ReturnType<HarmCheck["report"]>> | null> {
+    return await this.harm?.report() ?? null;
   }
 
   /** Every count since the filter first ran (in Redis), plus what this process hasn't written yet. */
   async report(): Promise<{ mode: string; terms: number; hits: ContentTermHit[] }> {
-    const totals = new Map<string, number>();
-    const stored = this.redis ? await this.redis.hgetall(CONTENT_TERM_HITS_KEY).catch(() => ({})) : {};
-    for (const [field, value] of Object.entries(stored ?? {})) totals.set(field, Number(value) || 0);
-    for (const [field, count] of this.pending) totals.set(field, (totals.get(field) ?? 0) + count);
     const labels = new Map(this.filter.terms.map((term) => [term.key, term.label]));
     const hits: ContentTermHit[] = [];
-    for (const [field, count] of totals) {
+    for (const [field, count] of await this.counts.totals()) {
       const [term = "", tier = "", protocol = "", where = "", outcome = "would-reject"] = field.split("|");
       hits.push({
         term, label: labels.get(term) ?? term, tier, protocol, field: where,
@@ -198,5 +249,7 @@ export class ContentTermScreen {
       perTerm: JSON.stringify(perTerm),
       byUse: JSON.stringify(byUse),
     });
+    const harm = await this.harmReport();
+    if (harm) logger.info("Content harm report", { bySource: JSON.stringify(harm) });
   }
 }

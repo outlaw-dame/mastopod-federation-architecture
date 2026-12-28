@@ -57,6 +57,8 @@ export interface OutboxIntentWorkerConfig {
   relayActivitySigner?: RelayActivitySigner;
   /** Our operator's content terms: a matching post by one of our users is not federated (either protocol). */
   contentTerms?: ContentTermScreen | null;
+  /** Told of every activity our accounts commit, once, whoever it is addressed to (discovery/ReactedPosts). Never throws. */
+  onCommitted?: (activity: Record<string, unknown>, actorUri: string) => void;
   /** Longest a relay signature may hold up fan-out before the relay gets the activity unsigned (default 5 s). */
   relaySignatureDeadlineMs?: number;
   /**
@@ -225,7 +227,7 @@ export class OutboxIntentWorker {
 
       // Content terms: a post by one of our users that matches an enforced term goes nowhere, neither to
       // ActivityPub servers nor to the event log that feeds ATProto, relays and search.
-      const termDecision = await this.config.contentTerms?.screenLocal(activity, intent.activityId) ?? null;
+      const termDecision = await this.config.contentTerms?.screenLocal(activity, intent.activityId, intent.actorUri) ?? null;
       if (termDecision?.appliedAction === "reject") {
         await this.queue.markOutboxIntentCompleted(intent.intentId);
         await this.queue.ack("outbox_intent", messageId);
@@ -252,6 +254,7 @@ export class OutboxIntentWorker {
       if (!state.eventLogPublishedAt) {
         await this.publishEventLog(intent, activity);
         await this.queue.markOutboxIntentEventLogPublished(intent.intentId);
+        this.config.onCommitted?.(activity, intent.actorUri);
       }
 
       // A committed Activity with no remote recipients is a legitimate APDM

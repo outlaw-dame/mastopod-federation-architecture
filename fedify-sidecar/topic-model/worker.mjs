@@ -3,13 +3,14 @@
  * { id, texts } with { id, answers, cpuMs, memoryMb }, one text at a time, and
  * { id, texts: [words], picture } the same way (picture: the file, in base64), and
  * { id, texts, about: "sense" } with whether each text is sexual, and
+ * { id, texts, about: "harm" } with whether each looks harmful, and
  * { id, texts, about: "event" } with each headline's vector, to compare with others.
  * It ends with the sidecar, or when the sidecar has no more posts for a while,
  * which gives its memory back.
  */
 import { readFileSync } from "node:fs";
 import { setPriority } from "node:os";
-import { classifier } from "./classifier.mjs";
+import { classifier, suspicion } from "./classifier.mjs";
 import { load, pixels } from "./model.mjs";
 
 try { setPriority(10); } catch { /* It only runs less politely. */ }
@@ -27,6 +28,7 @@ function isSexual(vector) {
   const chance = category === "sexual" ? sure : 1 - sure;
   return { sexual: chance >= sense.cut, chance };
 }
+const read = { sense: isSexual, harm: suspicion() };
 const ready = load(process.env.HF_CACHE_DIR, { pictures });
 ready.catch((error) => {
   process.send({ failed: String(error?.message ?? error).slice(0, 300) }, () => process.exit(1));
@@ -45,7 +47,7 @@ process.on("message", ({ id, texts, picture, about }) => {
     } else {
       for (const text of texts) {
         if (about === "event") answers.push({ vector: Array.from(await embed(text, null, "clustering")) });
-        else answers.push((about === "sense" ? isSexual : classify)(await embed(text)));
+        else answers.push((read[about] ?? classify)(await embed(text)));
       }
     }
     const { user, system } = process.cpuUsage(cpu);

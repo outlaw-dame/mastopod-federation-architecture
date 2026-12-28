@@ -41,6 +41,8 @@ export interface AtBlobUploadService {
   ensureSizedRendition?(input: Parameters<AtBlobUploadService['ensureRendition']>[0]): Promise<SizedBlob>;
   /** A file on one of our own Pods, ready for a post's embed; null when there is no such file or no pipeline to read it. */
   ensurePodFile?(did: string, sourceUrl: string): Promise<(SizedBlob & { presentation?: 'gif' }) | null>;
+  /** A WebVTT file for a video's captions; null when it isn't one, or is over the lexicon's limit. */
+  ensureCaptions?(did: string, bytes: Uint8Array): Promise<AtBlobRef | null>;
   /**
    * The public URL of the canonical media asset stored under this SHA-256,
    * or null when the store has no such asset or cannot say (no pipeline).
@@ -77,6 +79,15 @@ export class AtMediaDoesNotFitError extends Error {
 export function isAtMediaDoesNotFitError(error: unknown): error is AtMediaDoesNotFitError {
   return error instanceof AtMediaDoesNotFitError
     || (typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'AT_MEDIA_DOES_NOT_FIT');
+}
+
+/** UTF-8 text that begins the way every WebVTT file does. */
+function isWebVtt(bytes: Uint8Array): boolean {
+  try {
+    return /^WEBVTT(?:[ \t\r\n]|$)/.test(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  } catch {
+    return false;
+  }
 }
 
 const PROFILE_LIMITS: Record<AtBlobRenditionProfile, BlobConstraint> = {
@@ -148,6 +159,12 @@ export class DefaultAtBlobUploadService implements AtBlobUploadService {
       ...(meta.width && meta.height ? { width: meta.width, height: meta.height } : {}),
       ...(meta.presentation ? { presentation: meta.presentation } : {})
     };
+  }
+
+  async ensureCaptions(did: string, bytes: Uint8Array): Promise<AtBlobRef | null> {
+    if (bytes.byteLength > AT_BLOB_LIMITS.videoCaption.maxSize || !isWebVtt(bytes)) return null;
+    if (this.lifecycle) return this.lifecycle.putTemporary(did, bytes, 'text/vtt');
+    return this.blobMapper.toAtBlobRef(await this.blobStore.putBlob(did, bytes, 'text/vtt'));
   }
 
   async canonicalAssetUrl(sha256: string, mimeType: string): Promise<string | null> {

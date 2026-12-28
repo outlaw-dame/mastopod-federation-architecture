@@ -344,6 +344,7 @@ export function toAttachmentMediaHints(
     focalPoint: attachment.focalPoint ?? null,
     blurhash: attachment.blurhash ?? null,
     presentation: attachment.presentation === "gif" ? "gif" : null,
+    captions: attachment.captions ?? null,
   }));
 }
 

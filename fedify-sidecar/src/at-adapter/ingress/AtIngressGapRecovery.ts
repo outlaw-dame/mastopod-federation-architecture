@@ -38,6 +38,8 @@ export interface AtGapRecoveryOptions {
   maxRepos?: number;
   /** A later gap within this window joins the sweep already done (default 10 min). */
   quietPeriodMs?: number;
+  /** Pause before a required sweep asks again while another replica sweeps (default 60 s). */
+  lockRetryMs?: number;
 }
 
 const LOCK_KEY = "at:ingress:gap-recovery:lock";
@@ -48,6 +50,7 @@ const DID = /^did:(plc:[a-z2-7]{24}|web:[a-zA-Z0-9.:-]{1,253})$/u;
 export class AtIngressGapRecovery {
   private running: Promise<void> | null = null;
   private lastSweepAt = 0;
+  private queued: string | null = null;
 
   constructor(private readonly options: AtGapRecoveryOptions) {}
 
@@ -61,7 +64,43 @@ export class AtIngressGapRecovery {
       .catch((error: unknown) => {
         this.options.logger?.warn("AT gap recovery sweep failed", { error: error instanceof Error ? error.message : String(error) });
       })
-      .finally(() => { this.running = null; });
+      .finally(() => {
+        this.running = null;
+        if (this.queued) this.require(this.queued);
+      });
+  }
+
+  /**
+   * For a gap no earlier sweep covers (a switch to another relay): sweeps now,
+   * or once the running sweep, here or on another replica, is done.
+   */
+  require(source: string): void {
+    this.queued = source;
+    if (this.running) return;
+    this.running = this.drain()
+      .catch((error: unknown) => {
+        this.options.logger?.warn("AT gap recovery sweep failed", { error: error instanceof Error ? error.message : String(error) });
+      })
+      .finally(() => {
+        this.running = null;
+        if (this.queued) this.require(this.queued);
+      });
+  }
+
+  private async drain(): Promise<void> {
+    while (this.queued) {
+      const source = this.queued;
+      this.queued = null;
+      this.lastSweepAt = Date.now();
+      // The lock outlives a crashed sweeper by an hour at most.
+      for (let attempt = 0; attempt < 65; attempt += 1) {
+        if (await this.sweep(source) !== null) break;
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, this.options.lockRetryMs ?? 60_000);
+          timer.unref?.();
+        });
+      }
+    }
   }
 
   /** Waits for a running sweep (tests, shutdown). */

@@ -232,7 +232,7 @@ describe("PodcastEpisodes", () => {
   it("reads nothing from a server this one blocks, nor through a redirect to it", async () => {
     safeGet.mockImplementation(async (url: string, options: { allowHop(url: URL): Promise<boolean> }) => {
       for (const hop of [url, "https://moved.example/x"]) if (!(await options.allowHop(new URL(hop)))) return null;
-      return { statusCode: 200, contentType: "application/json", url: new URL(url), body: Buffer.from("{}"), truncated: false };
+      return { statusCode: 200, contentType: "application/json", link: "", url: new URL(url), body: Buffer.from("{}"), truncated: false };
     });
     const blocked = new Set<string>();
     const read = outsideJson("test", { isDomainBlocked: async (host) => blocked.has(host) });

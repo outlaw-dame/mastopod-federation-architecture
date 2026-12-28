@@ -6,6 +6,9 @@ belong to. The sidecar starts it (`src/discovery/TopicModel.ts`) when `DISCOVERY
 The same process tells whether a post with a filtered word is sexual (`src/content-terms/TermSense.ts`),
 for the words an operator lists in `CONTENT_TERMS_BY_USE`. It then runs whenever such posts come in.
 
+With an OpenAI key set, it reads every public post and picks out the few that may be harmful
+(`src/content-terms/HarmCheck.ts`, below).
+
 It also compares headlines, so articles of different sites about the same event are shown together
 (`src/discovery/SameStory.ts`, which says how that was measured).
 
@@ -66,3 +69,43 @@ To make it again, take the scripts and the workflow from commit
 (teaching) and
 [8150bb2d](https://github.com/outlaw-dame/mastopod-federation-architecture/tree/8150bb2d01f657a911d830c5000f8aaeb2e11fec/fedify-sidecar/scripts/term-sense)
 (the comparison).
+
+## The harm classifier
+
+`harm-classifier.json` picks out public posts that may be hateful, threatening, about self-harm or abusive.
+`src/content-terms/HarmCheck.ts` has the words of those read by OpenAI's moderation tool and counts what it
+finds. Nothing is kept out by it. It runs only when `OPENAI_API_KEY` is set.
+
+Five questions, one row of 768 weights and an offset each: hate, threat, self-harm, rude, and abuse (the first
+two and rudeness together). A post over the line (`cut`) of any is suspect. The model reads hashtags as words:
+`#DeathThreat` is "Death Threat".
+
+It was taught on 27 December 2026 from 6,290 public posts judged by Gemma 4 E4B, a part of them by Qwen3.5-4B
+too, the marks of Bluesky's and Blacksky's labelers, and 15,170 comments that people rated for research:
+[Civil Comments](https://huggingface.co/datasets/google/civil_comments) (Jigsaw, CC0) and
+[Measuring Hate Speech](https://huggingface.co/datasets/ucberkeley-dlab/measuring-hate-speech) (UC Berkeley
+D-Lab, CC BY 4.0; used to teach these weights, not included). Left out before anything read them: posts that
+mention a minor, posts taken down, and accounts that ask not to be used by AI. No post was kept.
+
+The lines were drawn on 8,000 new English posts of the same day, and on 243 posts that the labelers had marked,
+by authors it hadn't learned from:
+
+| | New posts | Marked hate | Marked threat | Marked self-harm | Marked rude |
+| --- | --- | --- | --- | --- | --- |
+| Suspect, so sent to OpenAI | 405 (5%) | 88 of 141 | 3 of 12 | 11 of 21 | 56 of 69 |
+
+OpenAI's score from which a post counts (`LINES` in `HarmCheck.ts`) differs per kind, because its scores do:
+
+| | Line | New posts over it | Marked posts of that kind over it |
+| --- | --- | --- | --- |
+| Hate | 0.4 | 3 to 5 in 1,000 | 43 to 50 of 141 |
+| Threat | 0.55 | 3 in 1,000 | 1 of 12 |
+| Self-harm | 0.12 | 2 to 3 in 1,000 | 6 or 7 of 21 |
+| Rude | 0.85 | 5 to 10 in 1,000 | 30 to 41 of 69 |
+
+In an earlier test on 5,000 other posts, a larger model agreed with 39 of the 50 that OpenAI's tool was surest
+of (33 of 50 for this classifier alone). So a fifth of what it counts may be harmless: look at the counts, and
+at examples, before keeping posts out on its word. It is weakest at threats and self-harm.
+
+To make it again, take the scripts and workflows from commit
+[815f21e9](https://github.com/outlaw-dame/mastopod-federation-architecture/tree/815f21e9526b394838a30c3d6e80296f3b1288c0/fedify-sidecar/scripts).

@@ -79,6 +79,22 @@ describe("conversation recheck", () => {
     expect(redis.zsets.get("conversation-recheck:v2:due:at")?.size).toBe(1);
   });
 
+  it("a look after a busy moment takes neither the later look nor its place", async () => {
+    let now = 0;
+    const recheck = new ConversationRecheck(fakeRedis(), { delaySeconds: 3600, soonSeconds: 120, maxPerMinute: 1, now: () => now });
+    const looks = vi.fn(async () => 1);
+    recheck.register("ap", looks);
+    expect(await recheck.scheduleSoon("ap", "https://x.example/0")).toBe(true);
+    expect(await recheck.schedule("ap", "https://x.example/1")).toBe(true);
+    now = 60_000;
+    expect(await recheck.scheduleSoon("ap", "https://x.example/1")).toBe(true);
+    now = 200_000;
+    expect(await recheck.pollOnce()).toBe(2);
+    now = 3_600_000;
+    expect(await recheck.pollOnce()).toBe(1);
+    expect(looks).toHaveBeenLastCalledWith("https://x.example/1");
+  });
+
   it("puts a post back when the backfill was busy, at most three tries in all", async () => {
     let now = 0;
     const redis = fakeRedis();

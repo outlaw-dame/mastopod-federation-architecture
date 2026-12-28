@@ -11,6 +11,9 @@
  * shard, with no ActivityPub copy, as the reference PDS does. The shard still checks the record: its `$type` must be
  * its collection, it must be valid ATProto data, within the size limit, with a valid record key. The commit reaches
  * relays from the shard's outbox like any other.
+ *
+ * A feed's record (app.bsky.feed.generator) is also checked against its lexicon, as the reference PDS does, unless
+ * the app says `validate: false`.
  */
 
 import type { AtSessionContext } from "../auth/AtSessionTypes.js";
@@ -23,6 +26,7 @@ import {
 } from "../repo/PodRepoClient.js";
 import { nextTid } from "../repo/AtRkeyService.js";
 import { XrpcError, XrpcErrors } from "../xrpc/middleware/XrpcErrorMapper.js";
+import { FEED_COLLECTION, feedRecordProblem } from "./feedRecord.js";
 import { randomUUID } from "node:crypto";
 import type { Redis } from "ioredis";
 import {
@@ -91,6 +95,11 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
      * around the commit, so two writes to the same record at once could release each other's blobs.
      */
     private readonly locks?: Pick<Redis, "set" | "eval">,
+    /** Told after an account's feed was published, changed or deleted. */
+    private readonly onFeed?: (
+      uri: string,
+      change: "written" | "deleted",
+    ) => Promise<void>,
   ) {}
 
   public async createRecord(
@@ -101,6 +110,7 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
       return this.inner.createRecord(input, auth);
     const collection = this.collection(input.collection);
     this.assertCanValidate(collection, input.validate);
+    this.checkFeed(collection, input);
     await this.assertActive(auth);
     return this.write(
       auth,
@@ -122,6 +132,7 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
       return this.inner.putRecord(input, auth);
     const collection = this.collection(input.collection);
     this.assertCanValidate(collection, input.validate);
+    this.checkFeed(collection, input);
     await this.assertActive(auth);
     const value = this.value(input.record, collection);
     // putRecord makes the record when it isn't there, as the reference PDS does; the shard's update needs one there.
@@ -227,6 +238,16 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
         `Lexicon not found for ${collection}; cannot validate the record`,
       );
     }
+  }
+
+  private checkFeed(
+    collection: string,
+    input: { record: Record<string, unknown>; validate?: boolean },
+  ): void {
+    if (collection !== FEED_COLLECTION || input.validate === false) return;
+    const problem = feedRecordProblem(input.record);
+    if (problem)
+      throw XrpcErrors.invalidRequest(`Invalid ${FEED_COLLECTION} record: ${problem}`);
   }
 
   private async write(
@@ -337,6 +358,13 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
     if (lifecycle && plan && !lease.lost) {
       // The commit is saved; a failure here only keeps bytes longer than needed.
       await lifecycle.releaseWrites(plan).catch(() => undefined);
+    }
+    if (write.collection === FEED_COLLECTION) {
+      // The feed is saved whatever happens to our own list of feeds.
+      await this.onFeed?.(
+        `at://${auth.did}/${write.collection}/${write.rkey}`,
+        write.action === "delete" ? "deleted" : "written",
+      ).catch(() => undefined);
     }
     return result;
   }
