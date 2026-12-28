@@ -37,18 +37,18 @@ describe('GET /internal/starter-packs/remote', () => {
 });
 
 describe('POST /internal/starter-packs/originals', () => {
-  const ask = async (getOriginals: (() => { originals: (ids: readonly string[]) => Promise<Map<string, string>> } | null) | undefined, payload: object, token = TOKEN) => {
+  const ask = async (getOriginals: (() => { lookup: (ids: readonly string[]) => Promise<{ originals: Map<string, string>; complete: boolean }> } | null) | undefined, payload: object, token = TOKEN) => {
     const instance = Fastify();
     registerRemoteStarterPackRoute(instance, { sidecarToken: TOKEN, getReader: () => null, ...(getOriginals ? { getOriginals } : {}) });
     return instance.inject({ method: 'POST', url: '/internal/starter-packs/originals', headers: { authorization: `Bearer ${token}` }, payload });
   };
-  const known = () => ({ originals: async (ids: readonly string[]) => new Map(ids.filter((id) => id === 'did:plc:copy').map((id) => [id, 'https://masto.example/users/bob'])) });
+  const known = () => ({ lookup: async (ids: readonly string[]) => ({ originals: new Map(ids.filter((id) => id === 'did:plc:copy').map((id) => [id, 'https://masto.example/users/bob'])), complete: true }) });
 
   it('names the original of each copy, with the sidecar token only', async () => {
     expect((await ask(known, { accounts: ['did:plc:copy'] }, 'wrong')).statusCode).toBe(401);
     const answer = await ask(known, { accounts: ['did:plc:copy', 'did:plc:other'] });
     expect(answer.statusCode).toBe(200);
-    expect(answer.json()).toEqual({ originals: { 'did:plc:copy': 'https://masto.example/users/bob' } });
+    expect(answer.json()).toEqual({ originals: { 'did:plc:copy': 'https://masto.example/users/bob' }, complete: true });
   });
 
   it('refuses a malformed list, and says so when it cannot look now', async () => {
@@ -56,6 +56,6 @@ describe('POST /internal/starter-packs/originals', () => {
       expect((await ask(known, { accounts })).statusCode).toBe(400);
     }
     expect((await ask(undefined, { accounts: ['did:plc:copy'] })).statusCode).toBe(503);
-    expect((await ask(() => ({ originals: async () => { throw new Error('redis'); } }), { accounts: ['did:plc:copy'] })).statusCode).toBe(503);
+    expect((await ask(() => ({ lookup: async () => { throw new Error('redis'); } }), { accounts: ['did:plc:copy'] })).statusCode).toBe(503);
   });
 });

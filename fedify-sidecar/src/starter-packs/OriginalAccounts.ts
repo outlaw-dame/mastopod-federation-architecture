@@ -30,6 +30,12 @@ export class OriginalAccounts {
 
   /** Those of these accounts (actor URLs and DIDs) that are copies, each with the person's own account. */
   public async originals(ids: readonly string[]): Promise<Map<string, string>> {
+    return (await this.lookup(ids)).originals;
+  }
+
+  /** The same, and whether every account could be looked up (`complete`). */
+  public async lookup(ids: readonly string[]): Promise<{ originals: Map<string, string>; complete: boolean }> {
+    let complete = true;
     const found = new Map<string, string>();
     const dids: string[] = [];
     for (const id of new Set(ids)) {
@@ -46,6 +52,7 @@ export class OriginalAccounts {
           if (typeof profile?.did === 'string' && batch.includes(profile.did) && typeof profile.handle === 'string' && BRIDGED_HANDLE.test(profile.handle)) copies.push(profile.did);
         }
       } catch (error) {
+        complete = false;
         this.failed(error);
       }
     }
@@ -55,11 +62,12 @@ export class OriginalAccounts {
           const original = await this.originalOf(did);
           if (original) found.set(did, original);
         } catch (error) {
+          complete = false;
           this.failed(error);
         }
       }));
     }
-    return found;
+    return { originals: found, complete };
   }
 
   private async originalOf(did: string): Promise<string | null> {
@@ -67,7 +75,9 @@ export class OriginalAccounts {
     const links = Array.isArray(didDocument['alsoKnownAs']) ? didDocument['alsoKnownAs'] as unknown[] : [];
     for (const link of links.slice(0, 5)) {
       if (typeof link !== 'string' || !link.startsWith('https://')) continue;
-      if ((await this.deps.bridged.resolve(link)).did === did) return link;
+      const answer = await this.deps.bridged.resolve(link);
+      if (answer.did === did) return link;
+      if (answer.transient) throw new Error('the bridged account could not be checked');
     }
     return null;
   }

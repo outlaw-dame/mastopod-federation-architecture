@@ -35,7 +35,7 @@ describe('the person behind a bridged account', () => {
 
   it('is the fediverse actor behind a bridge handle; other accounts are not looked into', async () => {
     const { accounts, resolveDocument } = setup();
-    expect(await accounts.originals([NATIVE, COPY])).toEqual(new Map([[COPY, BOB]]));
+    expect(await accounts.lookup([NATIVE, COPY])).toEqual({ originals: new Map([[COPY, BOB]]), complete: true });
     expect(resolveDocument.mock.calls.every(([did]) => did === COPY)).toBe(true);
   });
 
@@ -58,6 +58,6 @@ describe('the person behind a bridged account', () => {
   it('leaves accounts as they are when they cannot be looked up', async () => {
     const { accounts, appView } = setup();
     appView.mockRejectedValue(new Error('down'));
-    expect(await accounts.originals([COPY])).toEqual(new Map());
+    expect(await accounts.lookup([COPY])).toEqual({ originals: new Map(), complete: false });
   });
 });

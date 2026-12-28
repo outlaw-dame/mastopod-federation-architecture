@@ -10,7 +10,7 @@
  * POST /internal/starter-packs/originals {accounts: [actor URL or DID, …]} (sidecar token, at most 50): which of these
  * are bridged copies, each with the person's own account (see OriginalAccounts), asked before someone is added.
  *
- * 200 {originals: {"<copy>": "<own account>"}}
+ * 200 {originals: {"<copy>": "<own account>"}, complete}   complete: false when some could not be looked up just now
  * 400 {error: "invalid_request"} | 401 {error: "unauthorized"} | 503 {error: "unavailable", retryable: true}
  */
 import type { FastifyInstance } from 'fastify';
@@ -23,7 +23,7 @@ export interface RemoteStarterPackRouteDeps {
   /** The reader, once its services are built (null until then: 503). */
   getReader: () => Pick<RemoteStarterPackReader, 'read'> | null;
   /** Null until the ATProto side is up: 503. */
-  getOriginals?: () => Pick<OriginalAccounts, 'originals'> | null;
+  getOriginals?: () => Pick<OriginalAccounts, 'lookup'> | null;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void; error(message: string, meta?: Record<string, unknown>): void };
 }
 
@@ -40,7 +40,8 @@ export function registerRemoteStarterPackRoute(app: FastifyInstance, deps: Remot
     const originals = deps.getOriginals?.();
     if (!originals) return reply.code(503).send({ error: 'unavailable', retryable: true });
     try {
-      return reply.code(200).send({ originals: Object.fromEntries(await originals.originals(accounts)) });
+      const found = await originals.lookup(accounts);
+      return reply.code(200).send({ originals: Object.fromEntries(found.originals), complete: found.complete });
     } catch (error) {
       deps.logger?.error('Bridged accounts could not be looked up', { error: error instanceof Error ? error.message : String(error) });
       return reply.code(503).send({ error: 'unavailable', retryable: true });
