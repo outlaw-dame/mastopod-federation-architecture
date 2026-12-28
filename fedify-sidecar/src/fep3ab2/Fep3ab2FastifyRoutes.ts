@@ -504,7 +504,8 @@ function registerOptionsRoute(
     }
 
     reply.header("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS");
-    reply.header("Access-Control-Allow-Headers", "Authorization,Content-Type,Last-Event-ID");
+    // DPoP: an app whose token is bound to its key sends a proof with every stream request.
+    reply.header("Access-Control-Allow-Headers", "Authorization,Content-Type,Last-Event-ID,DPoP");
     reply.code(204).send();
   });
 }

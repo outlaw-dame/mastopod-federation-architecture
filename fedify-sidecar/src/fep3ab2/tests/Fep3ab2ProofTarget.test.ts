@@ -62,4 +62,30 @@ describe("stream routes", () => {
     }));
     await app.close();
   });
+
+  it("let a browser app on an allowed origin send its DPoP proof", async () => {
+    const app = Fastify();
+    const redis = new MemoryRedis();
+    registerFep3ab2Routes(app, {
+      authorityClient: { resolvePrincipal: vi.fn(), authorizeTopics: vi.fn() } as any,
+      sessionStore: new Fep3ab2SessionStore(redis as any, { ticketSecret: "test-secret", ticketTtlSec: 300 }),
+      eventHub: new Fep3ab2EventHub(60_000),
+      replayStore: new Fep3ab2ReplayStore(redis as any, { prefix: "t", ttlSec: 300, maxReplayEvents: 10 }),
+      cookieSecure: false,
+      allowedOrigins: ["https://app.example"],
+    });
+    await app.ready();
+    for (const url of ["/streaming/control", "/streaming/control/subscriptions", "/streaming/stream"]) {
+      const res = await app.inject({
+        method: "OPTIONS",
+        url,
+        headers: { origin: "https://app.example", "access-control-request-headers": "authorization,dpop" },
+      });
+      const allowed = String(res.headers["access-control-allow-headers"] ?? "").toLowerCase().split(",");
+      expect(allowed).toContain("dpop");
+      expect(allowed).toContain("authorization");
+    }
+    await app.close();
+  });
 });
+
