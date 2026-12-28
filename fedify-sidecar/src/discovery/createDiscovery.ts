@@ -10,6 +10,7 @@
  *   DISCOVERY_BLUESKY_POPULAR  false leaves the listed well-known Bluesky accounts out; see BlueskyPopular
  *   DISCOVERY_BLUESKY_TRENDS  false leaves Bluesky's own trends out of trending
  *   DISCOVERY_FEDIVERSE_TRENDS_SERVERS  Mastodon servers whose public trends are read, comma separated (default none); see FediverseTrends
+ *   DISCOVERY_CLIP_VIDEOS     false turns off PeerTube videos for Clips; see ClipVideos
  *   DISCOVERY_PODCASTS        false turns off podcast episodes; see PodcastSources
  *   DISCOVERY_FUNKWHALE_SERVERS  Funkwhale servers whose public podcasts are read, comma separated ("off": none); see PodcastSources
  *   DISCOVERY_ACTOR_SEARCH_URLS  searchActors addresses to ask, comma separated ("off": none); see PeopleSearch
@@ -40,6 +41,7 @@ import { FediverseTrends, hostsNamed, trendServers } from "./FediverseTrends.js"
 import { FeedDirectory } from "./FeedDirectory.js";
 import { FeedPosts, type ViewerRead, type SendFeedback } from "./FeedPosts.js";
 import { FollowLists } from "./FollowLists.js";
+import { ClipVideos, type ClipVideosRedis } from "./ClipVideos.js";
 import { PodcastEpisodes } from "./PodcastEpisodes.js";
 import { podcastSources, type PublicJson } from "./PodcastSources.js";
 import { type PopularPost, PopularPosts } from "./PopularPosts.js";
@@ -228,12 +230,24 @@ export function createDiscovery(options: {
       logger: options.logger,
     })
     : null;
+  const clipVideos = env["DISCOVERY_CLIP_VIDEOS"] !== "false" && options.tagPostsRedis && options.bringPost
+    ? new ClipVideos({
+      redis: options.tagPostsRedis as ClipVideosRedis,
+      getJson: (url, maxBytes) => getJson(url, options.userAgent, fetch, { timeoutMs: PODCASTS_TIMEOUT_MS, ...(maxBytes ? { maxBytes } : {}) }),
+      consent,
+      ...(options.profileScreen ? { screen: options.profileScreen } : {}),
+      bring: options.bringPost,
+      ...(options.hasPost ? { has: options.hasPost } : {}),
+      logger: options.logger,
+    })
+    : null;
   const tagPosts = options.tagPostsRedis && options.bringPost
     ? new TagPosts({
       redis: options.tagPostsRedis,
       relayPosts: options.relayTagPosts,
       content: options.content,
       fediverse,
+      videos: clipVideos,
       consent,
       ...(options.profileScreen ? { screen: options.profileScreen } : {}),
       bring: options.bringPost,
@@ -347,6 +361,7 @@ export function createDiscovery(options: {
     feeds,
     feedPosts,
     podcasts,
+    clipVideos,
     popularPosts: new PopularPosts({
       content: options.content,
       cache: options.cache,

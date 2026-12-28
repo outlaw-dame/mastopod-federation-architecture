@@ -171,6 +171,17 @@ export const DEFAULT_FEED_RELAY_ACTOR_URLS: readonly string[] = [
   "indieweb.social", "masto.art", "catodon.rocks", "ani.work", "masto.ai",
 ].map((host) => `https://relay.fedi.buzz/instance/${host}`);
 
+/** Servers made for short videos (Loops), whose posts Clips is made of. */
+export const DEFAULT_VIDEO_SERVERS = "loops.video";
+
+/** The fedi.buzz feeds of the servers named in AP_VIDEO_RELAY_HOSTS (comma separated; "none" for no server). */
+export function videoServerRelays(hosts: string | undefined, base = "https://relay.fedi.buzz"): string[] {
+  const named = hosts?.trim() || DEFAULT_VIDEO_SERVERS;
+  return [...new Set(named.split(",").map((host) => host.trim().toLowerCase()))]
+    .filter((host) => host !== "none" && /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*$/u.test(host))
+    .map((host) => `${base.replace(/\/+$/u, "")}/instance/${host}`);
+}
+
 /**
  * Open relays that pass our public posts on to their subscribers.
  * relay.toot.io runs yukimochi Activity-Relay (the relay software our Tier 2/3
