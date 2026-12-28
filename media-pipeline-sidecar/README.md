@@ -210,6 +210,9 @@ pipeline's processed copy. See `docs/architecture/canonical-media-asset.md` sect
   address replace the copy, and the old bytes are removed once nothing else holds them.
 - `REMOTE_MEDIA_RETENTION_DAYS` (default 45): media not viewed for that long is dropped and fetched again
   on the next view. Bytes a local account also holds are kept.
+- `REMOTE_MEDIA_MAX_BYTES` (default 53687091200, 50 GiB; 0 for no limit): when remote media takes more than this
+  together, the files viewed longest ago are dropped sooner, down to 90% of it. Files viewed in the last six hours stay.
+  A whole number of bytes; anything else means the default.
 - Settings: `MEDIA_PROXY_SECRET` (enables the proxy and the eviction timer), `MEDIA_PROXY_PUBLIC_BASE_URL`.
 
 ## Production hardening defaults

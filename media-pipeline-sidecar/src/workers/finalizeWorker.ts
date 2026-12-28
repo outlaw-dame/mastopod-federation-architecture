@@ -93,7 +93,7 @@ async function persistAndPublish(messages: Array<Record<string, string>>): Promi
 async function recordRemoteSource(message: Record<string, string>, asset: CanonicalAsset): Promise<void> {
   if (!isRemoteOwner(message.ownerId) || !message.sourceUrl) return;
   const remote = await remoteMediaCache();
-  await remote.record(message.sourceUrl, asset.sha256, asset.mimeType, removeRemoteAssetIfUnowned);
+  await remote.record(message.sourceUrl, asset.sha256, asset.mimeType, removeRemoteAssetIfUnowned, asset.size);
 }
 
 /**
