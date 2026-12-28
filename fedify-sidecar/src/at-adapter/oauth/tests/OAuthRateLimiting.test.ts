@@ -19,6 +19,7 @@ class StubAuthorizationServer implements OAuthAuthorizationServer {
       issuer: 'https://as.example',
       authorization_endpoint: 'https://as.example/oauth/authorize',
       token_endpoint: 'https://as.example/oauth/token',
+      revocation_endpoint: 'https://as.example/oauth/revoke',
       pushed_authorization_request_endpoint: 'https://as.example/oauth/par',
       response_types_supported: ['code'],
       grant_types_supported: ['authorization_code', 'refresh_token'],
@@ -70,6 +71,8 @@ class StubAuthorizationServer implements OAuthAuthorizationServer {
       expires_in: 3600,
     };
   }
+
+  async revokeToken(): Promise<void> {}
 
   async mintDpopNonce(): Promise<string> {
     return 'nonce-1';

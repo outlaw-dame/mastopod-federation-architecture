@@ -428,6 +428,26 @@ export function registerOAuthRouteHandlers(app: FastifyInstance, opts: OAuthRout
     }
   });
 
+  // RFC 7009 token revocation: an app signs itself out. The answer is 200 whether or not anything was revoked
+  // (section 2.2), so it reveals nothing about a token; it shares the token endpoint's rate limits.
+  app.post('/oauth/revoke', async (req: FastifyRequest, reply: FastifyReply) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const dimension = typeof body['client_id'] === 'string' ? body['client_id'] : req.ip;
+    if (!(await enforceRateLimit(req, reply, 'token', dimension))) return;
+    try {
+      const clientId = ensureNonEmptyString(body['client_id'], 2048, 'client_id');
+      const token = ensureNonEmptyString(body['token'], 8192, 'token');
+      await authorizationServer.revokeToken(token, clientId);
+      audit(req, 'oauth.token.revoke', 'success', { clientIdHash: toHash(clientId) });
+      return reply.status(200).send({});
+    } catch (error) {
+      audit(req, 'oauth.token.revoke', 'failure', {
+        errorType: error instanceof Error ? error.name : 'unknown',
+      });
+      return writeOAuthError(reply, error, 'invalid_request', 400);
+    }
+  });
+
   app.post('/oauth/external/discover', async (req: FastifyRequest, reply: FastifyReply) => {
     if (!externalDiscoveryBroker) {
       return writeOAuthError(

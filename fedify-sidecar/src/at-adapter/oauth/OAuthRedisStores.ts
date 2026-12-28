@@ -164,7 +164,7 @@ export class OAuthRefreshTokenStore {
           const ttlSec = Math.max(1, parsed.expiresAtEpochSec - now);
           tx.set(
             tokenKey,
-            JSON.stringify({ ...parsed, revokedAtEpochSec }),
+            JSON.stringify({ ...parsed, revokedAtEpochSec, familyRevoked: true }),
             'EX',
             ttlSec,
           );
