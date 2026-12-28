@@ -35,7 +35,7 @@ import { BlueskyPopular } from "./BlueskyPopular.js";
 import { type BridgedReactions, type ListGet, nextPage, ListRefused } from "./BridgedReactions.js";
 import { NetworkSuggestions } from "./NetworkSuggestions.js";
 import { apActorSources, atActorSources, PeopleSearch } from "./PeopleSearch.js";
-import { LoopsCreators } from "./LoopsCreators.js";
+import { LoopsCreators, MAX_CREATORS } from "./LoopsCreators.js";
 import { LoopsKits } from "./LoopsKits.js";
 import { PopularAccounts } from "./PopularAccounts.js";
 import { FediverseTrends, hostsNamed, trendServers } from "./FediverseTrends.js";
@@ -231,7 +231,7 @@ export function createDiscovery(options: {
       ap: options.creatorsAp ?? options.ap,
       cache: options.cache,
       ...(options.profileScreen ? { screen: options.profileScreen } : {}),
-      ...(creatorsMax >= 0 ? { max: Math.min(200, creatorsMax) } : {}),
+      ...(creatorsMax >= 0 ? { max: Math.min(MAX_CREATORS, creatorsMax) } : {}),
       logger: options.logger,
     })
     : null;

@@ -2948,8 +2948,8 @@ async function main() {
             timeoutMs: 5000,
           }),
           creatorsAp: createSidecarRemoteFetchService({
-            // Two dozen starter kits and up to eighty profiles, all on one server, once a day.
-            rateLimitPrefix: "loops-creators", perDomainPerMinute: 120, maxBytes: 512 * 1024, timeoutMs: 5000,
+            // Two dozen starter kits and two profiles for each place at most (MAX_CREATORS), all on one server, once a day.
+            rateLimitPrefix: "loops-creators", perDomainPerMinute: 240, maxBytes: 512 * 1024, timeoutMs: 5000,
           }),
           cache: remoteFetchCacheRedis as any,
           relayTags: new RelayTagCounts(remoteFetchCacheRedis as any),

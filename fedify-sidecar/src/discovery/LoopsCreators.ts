@@ -16,6 +16,8 @@ import { MAX_POPULAR_KITS } from "./LoopsKits.js";
 import { hasPublicSearchOptOut } from "../utils/searchConsent.js";
 
 export const DEFAULT_MAX_CREATORS = 40;
+/** The most that can be set: a day's reads (24 kits and two profiles for each place) stay well within a minute's allowance. */
+export const MAX_CREATORS = 80;
 const KEY = "discovery:loops-creators:v1";
 const KEEP_SECONDS = 365 * 24 * 60 * 60;
 /** Shorter than the day between two follow passes. */
