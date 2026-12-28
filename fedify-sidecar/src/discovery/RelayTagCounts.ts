@@ -31,6 +31,8 @@ const WINDOWS_PER_DAY = 4;
 const HLL_TTL_SECONDS = 36 * 60 * 60;
 const COUNTS_TTL_SECONDS = 9 * 24 * 60 * 60;
 const MIN_PEOPLE = 5;
+/** Up to this many people a day can use a tag without any window counting it, so a usual level below it says only "few". */
+export const UNCOUNTED_PEOPLE = (MIN_PEOPLE - 1) * WINDOWS_PER_DAY;
 const MAX_TAGS = 2000;
 /** Tags held in memory below MIN_PEOPLE; the oldest go first. */
 const MAX_WAITING = 50_000;

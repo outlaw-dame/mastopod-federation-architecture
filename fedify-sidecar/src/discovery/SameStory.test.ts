@@ -11,7 +11,7 @@ function setup(angles: Record<string, number>, answer?: () => unknown) {
   const ask = vi.fn(async ({ texts }: { texts: string[] }) => ({ answers: answer ? answer() : texts.map((text) => at(angles[text]!)) }));
   const logger = { warn: vi.fn() };
   let now = 0;
-  const story = new SameStory({ cache, process: { ask: ask as never }, language: async (text) => (text.includes("Strompreis") ? "de" : text.includes("Nieuws") ? "nl" : "en"), now: () => now, logger });
+  const story = new SameStory({ cache, process: { ask: ask as never }, language: async (text) => (text.includes("Unklar") ? null : text.includes("Strompreis") ? "de" : text.includes("Nieuws") ? "nl" : "en"), now: () => now, logger });
   const settled = async (pages: Headline[]) => {
     await story.group(pages);
     await vi.waitFor(async () => expect((await story.group(pages)).complete).toBe(true));
@@ -55,6 +55,27 @@ describe("the same story", () => {
     expect(await joined(0.93, [country!], [country!])).toBe(true);
     expect(await joined(0.99, [un!], [person!])).toBe(false);
     expect(await joined(0.99, [], [])).toBe(false);
+  });
+
+  it("isn't joined on one subject said twice, a declared language, or a publisher's own translation", async () => {
+    const angle = Math.acos(0.89) * 180 / Math.PI;
+    const syria = "UN peacekeepers killed in Syria", german = "Strompreis UN Syrien", unclear = "Unklar UN Syrien";
+    const [un, person]: Subject[] = [{ item: "Q1065", country: false }, { item: "Q22686", country: false }];
+    const stories = (site: string, title: string, about: Subject[], first: Subject[] = about) => setup({ [syria]: 0, [german]: angle, [unclear]: angle })
+      .settled([{ ...page("en.example.co.uk", syria), about: first }, { ...page(site, title), about, language: "de" }]);
+    expect(await stories("b.example", german, [un!, person!])).toEqual([[0, 1]]);
+    expect(await stories("b.example", german, [un!, un!])).toEqual([]);
+    expect(await stories("b.example", unclear, [un!, person!])).toEqual([]);
+    expect(await stories("de.example.co.uk", german, [un!, person!])).toEqual([]);
+    expect(await stories("other.co.uk", german, [un!, person!])).toEqual([[0, 1]]);
+  });
+
+  it("isn't split by a page in another language between two that match", async () => {
+    const about: Subject[] = [{ item: "Q1", country: false }, { item: "Q2", country: false }];
+    const quake = "Earthquake shakes Hokkaido", again = "Hokkaido earthquake injures dozens", german = "Strompreis Hokkaido Beben";
+    const { settled } = setup({ [quake]: 0, [german]: 20, [again]: 10 });
+    expect(await settled([{ ...page("a.example", quake), about }, { ...page("b.example", german), about }, page("c.example", again)])).toEqual([[0, 2]]);
+    expect(await settled([{ ...page("a.example", quake), about }, { ...page("b.example", german), about }, { ...page("c.example", again), about }])).toEqual([[0, 1, 2]]);
   });
 
   it("answers at once, reads each headline once, and leaves out languages it wasn't tried on", async () => {

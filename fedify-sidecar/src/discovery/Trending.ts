@@ -41,6 +41,7 @@ import type { FediverseTag, FediverseTrends } from "./FediverseTrends.js";
 import { languageCodes, mainLanguages, readersFirst } from "./Languages.js";
 import { KeptList } from "./KeptList.js";
 import type { RelayTagCount, RelayTagCounts } from "./RelayTagCounts.js";
+import { UNCOUNTED_PEOPLE } from "./RelayTagCounts.js";
 import type { ContentSearch } from "./SuggestionService.js";
 import type { TopicModel } from "./TopicModel.js";
 
@@ -90,7 +91,7 @@ export interface Trend {
 interface TrendLists { trending: Trend[]; popular: Trend[] }
 
 /** One network's count of a topic; `tag` is the spelling most people use there. */
-interface NetworkTopic { tag: string; people: number; usual: number | null; langs?: string[] }
+interface NetworkTopic { tag: string; people: number; usual: number | null; langs?: string[]; /** The usual day can have had this many people without the count saying so. */ unseen?: number }
 
 /** `ours`: those of `ap` who are on a Pod here. */
 interface TagCount { tag: string; posts: number; ap: number; ours: number; at: number; langs: [string, number][] }
@@ -309,7 +310,7 @@ export class Trending {
     const atproto = this.topics([
       ...indexed.filter((entry) => entry.at > 0)
         .map((entry) => ({ tag: entry.tag, people: entry.at, usual: usual?.(entry.tag, "at") ?? null, langs: mainLanguages(entry.langs) })),
-      ...relayed,
+      ...relayed.map((entry) => ({ ...entry, unseen: UNCOUNTED_PEOPLE })),
     ]);
     const minPeople = this.deps.minPeople ?? DEFAULT_MIN_PEOPLE;
     const enough = (key: string) => (fediverse.get(key)?.people ?? 0) + (atproto.get(key)?.people ?? 0) >= minPeople;
@@ -343,9 +344,11 @@ export class Trending {
     }));
     await this.categorize([...trends.values()], now).catch((error) => this.warn("categories", error));
     const paceOf = (key: string) => {
-      const known = [fediverse.get(key), atproto.get(key)].filter((topic): topic is NetworkTopic & { usual: number } => topic != null && topic.usual !== null);
-      const people = known.reduce((sum, topic) => sum + topic.people, 0);
-      const before = known.reduce((sum, topic) => sum + topic.usual, 0);
+      const topics = [fediverse.get(key), atproto.get(key)].filter((topic): topic is NetworkTopic => topic != null);
+      // A network that can't say what is usual may have used the topic as much all week.
+      if (topics.some((topic) => topic.usual === null)) return {};
+      const people = topics.reduce((sum, topic) => sum + topic.people, 0);
+      const before = topics.reduce((sum, topic) => sum + Math.max(topic.usual!, topic.unseen ?? 0), 0);
       return before < 1 ? { pace: "new" as const } : people >= before * HOT_FACTOR ? { pace: "hot" as const } : {};
     };
     return { trending: rising.map((key) => ({ ...trends.get(key)!, ...paceOf(key) })), popular: most.map((key) => ({ ...trends.get(key)! })) };

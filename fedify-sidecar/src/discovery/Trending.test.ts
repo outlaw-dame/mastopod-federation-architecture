@@ -46,6 +46,23 @@ describe("trending", () => {
     expect(list.map((t) => [t.tag, t.pace])).toEqual([["storm", "hot"], ["vote", undefined]]);
   });
 
+  it("calls nothing new or hot that may have been used all week", async () => {
+    const paces = async (at: { people: number; usual: number | null }, ap?: { people: number; usual: number | null }) => {
+      const list = await new Trending({
+        content: { search: answers([], []) }, cache: memoryCache(),
+        relayTags: { top: async () => [{ tag: "caturday", ...at }] },
+        ...(ap ? { fediverse: { tags: async () => [{ tag: "caturday", ...ap }] } as never } : {}),
+      }).list(5);
+      return list.map((t) => t.pace);
+    };
+    // Nobody knows how many use it on a usual day on ATProto.
+    expect(await paces({ people: 5000, usual: null }, { people: 60, usual: 0 })).toEqual([undefined]);
+    // The relays don't count a tag that fewer than five people use in six hours.
+    expect(await paces({ people: 12, usual: 0 })).toEqual([undefined]);
+    expect(await paces({ people: 90, usual: 0 })).toEqual(["hot"]);
+    expect(await paces({ people: 12, usual: 0 }, { people: 60, usual: 0 })).toEqual([undefined]);
+  });
+
   it("doesn't take a new source of posts for a surge, nor what it has nothing to compare with", async () => {
     const search = (before: number) => {
       const days = { buckets: before ? Array.from({ length: 7 }, () => people(before, 0)) : [] };
