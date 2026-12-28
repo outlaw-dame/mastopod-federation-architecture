@@ -39,9 +39,11 @@ export interface OriginalAccountsDeps {
 export interface AccountsLookup {
   /** The copies, each with the person's own account. */
   originals: Map<string, string>;
+  /** Fediverse accounts, each with the ATProto account the bridge keeps for it. */
+  copies: Map<string, string>;
   /** Accounts a pack must name differently than given, with the address to use. */
   members: Map<string, string>;
-  /** ATProto accounts that are or may be copies, which could not be looked up now. */
+  /** ATProto accounts that may be copies, and actors that may have one, which could not be looked up now. */
   unknown: string[];
 }
 
@@ -54,7 +56,7 @@ export class OriginalAccounts {
   }
 
   public async lookup(ids: readonly string[]): Promise<AccountsLookup> {
-    const found: AccountsLookup = { originals: new Map(), members: new Map(), unknown: [] };
+    const found: AccountsLookup = { originals: new Map(), copies: new Map(), members: new Map(), unknown: [] };
     const failed = (error: unknown): void => {
       this.deps.logger?.warn('Whether accounts are bridged copies could not be looked up', { error: error instanceof Error ? error.message : String(error) });
     };
@@ -86,12 +88,17 @@ export class OriginalAccounts {
     }, failed);
 
     await eachOf(actors, async (id) => {
+      const copy = await this.deps.bridged.resolve(id);
+      if (copy.transient) {
+        found.unknown.push(id);
+        throw new Error('the bridge could not be asked');
+      }
+      if (!copy.did) return;
+      found.copies.set(id, copy.did);
       const actor = await this.deps.readActor(id);
       if (!actor || actor['id'] !== id || answersForPacks(actor)) return;
-      const copy = await this.deps.bridged.resolve(id);
-      if (copy.transient) throw new Error('the bridge could not be asked');
       // Only while Bluesky shows the bridged account: someone may have turned it off again.
-      if (copy.did && (await this.bridgeProfiles([copy.did])).length) found.members.set(id, copy.did);
+      if ((await this.bridgeProfiles([copy.did])).length) found.members.set(id, copy.did);
     }, failed);
     return found;
   }

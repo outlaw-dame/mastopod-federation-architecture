@@ -37,18 +37,18 @@ describe('GET /internal/starter-packs/remote', () => {
 });
 
 describe('POST /internal/starter-packs/originals', () => {
-  const ask = async (getOriginals: (() => { lookup: (ids: readonly string[]) => Promise<{ originals: Map<string, string>; members: Map<string, string>; unknown: string[] }> } | null) | undefined, payload: object, token = TOKEN) => {
+  const ask = async (getOriginals: (() => { lookup: (ids: readonly string[]) => Promise<{ originals: Map<string, string>; copies: Map<string, string>; members: Map<string, string>; unknown: string[] }> } | null) | undefined, payload: object, token = TOKEN) => {
     const instance = Fastify();
     registerRemoteStarterPackRoute(instance, { sidecarToken: TOKEN, getReader: () => null, ...(getOriginals ? { getOriginals } : {}) });
     return instance.inject({ method: 'POST', url: '/internal/starter-packs/originals', headers: { authorization: `Bearer ${token}` }, payload });
   };
-  const known = () => ({ lookup: async (ids: readonly string[]) => ({ originals: new Map(ids.filter((id) => id === 'did:plc:copy').map((id) => [id, 'https://masto.example/users/bob'])), members: new Map([['did:plc:copy', 'https://masto.example/users/bob']]), unknown: [] }) });
+  const known = () => ({ lookup: async (ids: readonly string[]) => ({ originals: new Map(ids.filter((id) => id === 'did:plc:copy').map((id) => [id, 'https://masto.example/users/bob'])), copies: new Map(), members: new Map([['did:plc:copy', 'https://masto.example/users/bob']]), unknown: [] }) });
 
   it('names the original of each copy, with the sidecar token only', async () => {
     expect((await ask(known, { accounts: ['did:plc:copy'] }, 'wrong')).statusCode).toBe(401);
     const answer = await ask(known, { accounts: ['did:plc:copy', 'did:plc:other'] });
     expect(answer.statusCode).toBe(200);
-    expect(answer.json()).toEqual({ originals: { 'did:plc:copy': 'https://masto.example/users/bob' }, members: { 'did:plc:copy': 'https://masto.example/users/bob' }, unknown: [] });
+    expect(answer.json()).toEqual({ originals: { 'did:plc:copy': 'https://masto.example/users/bob' }, copies: {}, members: { 'did:plc:copy': 'https://masto.example/users/bob' }, unknown: [] });
   });
 
   it('refuses a malformed list, and says so when it cannot look now', async () => {

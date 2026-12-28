@@ -31,7 +31,7 @@ describe('the person behind a bridged account', () => {
 
   it('is the fediverse actor behind an account the bridge keeps; other accounts are not looked into', async () => {
     const { accounts, resolveDocument } = setup();
-    expect(await accounts.lookup([NATIVE, COPY])).toEqual({ originals: new Map([[COPY, BOB]]), members: new Map([[COPY, BOB]]), unknown: [] });
+    expect(await accounts.lookup([NATIVE, COPY])).toEqual({ originals: new Map([[COPY, BOB]]), copies: new Map(), members: new Map([[COPY, BOB]]), unknown: [] });
     expect(resolveDocument.mock.calls.every(([did]) => did === COPY)).toBe(true);
   });
 
@@ -53,10 +53,10 @@ describe('the person behind a bridged account', () => {
   it('leaves accounts as they are when they cannot be looked up', async () => {
     const down = setup();
     down.appView.mockRejectedValue(new Error('down'));
-    expect(await down.accounts.lookup([COPY])).toEqual({ originals: new Map(), members: new Map(), unknown: [COPY] });
+    expect(await down.accounts.lookup([COPY])).toEqual({ originals: new Map(), copies: new Map(), members: new Map(), unknown: [COPY] });
     const bridge = setup();
     bridge.resolve.mockResolvedValue({ did: null, transient: true });
-    expect(await bridge.accounts.lookup([COPY])).toEqual({ originals: new Map(), members: new Map(), unknown: [COPY] });
+    expect(await bridge.accounts.lookup([COPY])).toEqual({ originals: new Map(), copies: new Map(), members: new Map(), unknown: [COPY] });
   });
 });
 
@@ -65,18 +65,16 @@ describe('who a pack names', () => {
 
   it('asks at their own server when it answers pack requests, or their profile says no', async () => {
     for (const actor of [{}, { ...silent, discoverable: false }, { ...silent, indexable: false }]) {
-      const { accounts, resolve } = setup({ actor });
+      const { accounts } = setup({ actor });
       expect((await accounts.lookup([COPY])).members).toEqual(new Map([[COPY, BOB]]));
-      resolve.mockClear();
-      expect((await accounts.lookup([BOB])).members).toEqual(new Map());
-      expect(resolve).not.toHaveBeenCalled();
+      expect(await accounts.lookup([BOB])).toMatchObject({ copies: new Map([[BOB, COPY]]), members: new Map() });
     }
   });
 
   it('names the bridged account when their server never answers, by either address', async () => {
     const { accounts } = setup({ actor: silent });
-    expect(await accounts.lookup([COPY])).toEqual({ originals: new Map([[COPY, BOB]]), members: new Map(), unknown: [] });
-    expect(await accounts.lookup([BOB])).toEqual({ originals: new Map(), members: new Map([[BOB, COPY]]), unknown: [] });
+    expect(await accounts.lookup([COPY])).toEqual({ originals: new Map([[COPY, BOB]]), copies: new Map(), members: new Map(), unknown: [] });
+    expect(await accounts.lookup([BOB])).toEqual({ originals: new Map(), copies: new Map([[BOB, COPY]]), members: new Map([[BOB, COPY]]), unknown: [] });
   });
 
   it('leaves someone who is not bridged, or no longer, as given', async () => {
