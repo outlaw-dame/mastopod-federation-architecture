@@ -1,0 +1,46 @@
+name: AI built into browsers and phones as a second opinion
+
+# Logs totals, never a collected post. Nothing is kept after the run.
+on:
+  push:
+    branches: [claude/project-thread-iarz8d]
+    paths: ['fedify-sidecar/scripts/second-opinion/**', '.github/workflows/device-ai-trial.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  apple:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: sw_vers; xcrun swiftc -parse-as-library -o /tmp/apple fedify-sidecar/scripts/second-opinion/apple.swift && /tmp/apple
+  chrome:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost; df -h / | tail -1; free -g | sed -n 2p; nproc
+          curl -sSfo /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb && sudo apt-get install -yqq /tmp/chrome.deb xvfb >/dev/null; google-chrome --version; mkdir "$RUNNER_TEMP/w"
+      - run: xvfb-run -a node fedify-sidecar/scripts/second-opinion/nano.mjs ready 25
+        env: { PROFILE: '${{ runner.temp }}/profile' }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: npm ci --ignore-scripts
+        working-directory: fedify-sidecar
+      - run: pip install -q numpy && cd "$RUNNER_TEMP/w" && npm init -y >/dev/null && npm install --silent @huggingface/transformers@4.3.2
+      - run: node --import tsx scripts/second-opinion/posts.ts "$RUNNER_TEMP/w/posts.json"
+        working-directory: fedify-sidecar
+        env: { LIVE: '5000', FROM: '2026-12-27T18:00:00Z' }
+      - run: |
+          S="$GITHUB_WORKSPACE/fedify-sidecar/scripts"; cd "$RUNNER_TEMP/w"; python "$S/second-opinion/live.py" items
+          printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} node --max-old-space-size=3500 "$S/term-sense/embed.mjs" items.json v-{}.json gemma {} 4
+          python "$S/second-opinion/live.py" sieve
+      - run: cd "$RUNNER_TEMP/w" && node "$GITHUB_WORKSPACE/fedify-sidecar/scripts/second-opinion/api.mjs" ask+both
+        env: { ONLY: 'openai-moderation', OPENAI_API_KEY: '${{ secrets.OPENAI_API_KEY }}' }
+      - run: cd "$RUNNER_TEMP/w" && xvfb-run -a node "$GITHUB_WORKSPACE/fedify-sidecar/scripts/second-opinion/nano.mjs" ask 70 && python "$GITHUB_WORKSPACE/fedify-sidecar/scripts/second-opinion/nano.py"
+        env: { PROFILE: '${{ runner.temp }}/profile' }
