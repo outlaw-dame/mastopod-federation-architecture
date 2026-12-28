@@ -132,10 +132,10 @@ test('a source that is over is forgotten at once, and a pinned one is kept', asy
     headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
     body: JSON.stringify({ urls })
   }).then((response) => response.json());
-  await remote.pin(story, 'post-that-has-it');
+  await remote.pin(story, 'https://pixel.example/posts/that-has-it');
   assert.deepEqual(await forget([story]), { forgotten: 0 });
   assert.ok(await remote.lookup(story));
-  await remote.unpinHolder('post-that-has-it');
+  await remote.unpinHolder('https://pixel.example/posts/that-has-it');
   assert.deepEqual(await forget([story, 'not an address', 'file:///etc/passwd', 7]), { forgotten: 1 });
   assert.equal(await remote.lookup(story), null);
   assert.equal(await loadAsset(sha), null);
