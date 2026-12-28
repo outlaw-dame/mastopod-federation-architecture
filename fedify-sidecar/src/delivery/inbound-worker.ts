@@ -772,8 +772,13 @@ export class InboundWorker {
     // The later look at a first post: its thread, as when someone opens it.
     const backfill = config.conversationBackfillService;
     if (config.conversationRecheck && backfill) {
-      config.conversationRecheck.register("ap", (postId) =>
-        backfill.trigger({ postId, includeNewThreads: true }, this.conversationBackfillSink(`recheck:${postId}`)));
+      const recheck = config.conversationRecheck;
+      recheck.register("ap", async (postId) => {
+        const result = await backfill.trigger({ postId, includeNewThreads: true }, this.conversationBackfillSink(`recheck:${postId}`));
+        // A reply in a conversation that starts here, whose first pass had to wait, gets its later look as well.
+        if (result?.threadKey && result.threadKey !== postId && backfill.isLocal(result.threadKey)) void recheck.schedule("ap", postId);
+        return result;
+      });
     }
   }
 
@@ -2583,7 +2588,12 @@ export class InboundWorker {
       }
     }
     if (!input) return;
-    service.trigger(input, this.conversationBackfillSink(envelopeId)).catch((err: unknown) => {
+    const recheck = this.config.conversationRecheck;
+    const id = input.postId ?? (input.deliveredPost!["id"] as string);
+    service.trigger({ ...input, onBusy: () => void recheck?.scheduleSoon("ap", id) }, this.conversationBackfillSink(envelopeId)).then((result) => {
+      // In a conversation that starts here, what others answer to this reply isn't delivered to us either.
+      if (result?.threadKey && input!.deliveredPost && service.isLocal(result.threadKey)) void recheck?.schedule("ap", id);
+    }).catch((err: unknown) => {
       logger.warn("[conversation-backfill] pass error (swallowed)", {
         envelopeId,
         error: err instanceof Error ? err.message : String(err),
@@ -2630,6 +2640,7 @@ export class InboundWorker {
         // Memory shows threads from its own store: the post and its origin's counts go there too.
         await this.forwardToMemory(create, { requestId, source: "conversation-backfill", counts: post.counts });
       },
+      gone: (objectId: string) => this.passGone(objectId),
     };
   }
 
@@ -2650,7 +2661,7 @@ export class InboundWorker {
     if (url.protocol !== "https:" || postId.length > 3072 || url.username || url.password) return "invalid";
     url.hash = "";
     const id = url.href;
-    service.trigger({ postId: id, includeNewThreads: true }, this.conversationBackfillSink(`open:${id}`)).catch((err: unknown) => {
+    service.trigger({ postId: id, includeNewThreads: true, onBusy: () => void this.config.conversationRecheck?.scheduleSoon("ap", id) }, this.conversationBackfillSink(`open:${id}`)).catch((err: unknown) => {
       logger.warn("[conversation-backfill] thread refresh error (swallowed)", {
         postId: id,
         error: err instanceof Error ? err.message : String(err),
@@ -2676,13 +2687,26 @@ export class InboundWorker {
       // the counts of a post Memory shows already are sent, so not saying is no reason to leave it out; a narrower audience is.
       const unaddressed = verdict?.ok === false && verdict.reason === "not-public" && post["to"] === undefined && post["cc"] === undefined;
       if (!verdict?.ok && !unaddressed) return false;
-      const { id, type, attributedTo } = post;
-      return this.forwardToMemory({ type: "Create", object: { id, type, attributedTo } }, { requestId: `counts:${String(id)}`, source: "own-post", counts, onlyIfKnown: true });
+      const { id, type, attributedTo, updated } = post;
+      return this.forwardToMemory({ type: "Create", object: { id, type, attributedTo, ...(typeof updated === "string" ? { updated } : {}) } }, { requestId: `counts:${String(id)}`, source: "own-post", counts, onlyIfKnown: true });
     }
     if (!verdict?.ok) return false;
     const requestId = `own:${verdict.post.objectId}`;
     if (await this.conversationBackfillSink(requestId).screen(verdict.post)) return false;
     return this.forwardToMemory(originFetchedCreate(verdict.post), { requestId, source: "own-post", counts });
+  }
+
+  /**
+   * A post its own server says was deleted. Memory, which asks that server itself, answers whose it was when it has the
+   * post; search then lets go of it too, since it takes a deletion only from the author.
+   */
+  async passGone(postId: string): Promise<void> {
+    let author: unknown;
+    await this.forwardToMemory({ type: "Delete", object: postId }, { requestId: `gone:${postId}`, source: "gone", onAnswer: (answer) => { author = answer["author"]; } });
+    const host = httpsHost(postId);
+    if (typeof author !== "string" || !host || httpsHost(author) !== host) return;
+    await this.publishContentRemovalTombstone(
+      { type: "Delete", id: `urn:fedify-sidecar:gone:${createHash("sha256").update(postId).digest("hex")}`, object: postId }, author, `gone:${postId}`);
   }
 
   /** Whether readPost, or a backfill, passed a post on recently. */
@@ -2696,7 +2720,7 @@ export class InboundWorker {
    */
   private async forwardToMemory(
     activity: Record<string, unknown>,
-    options: { requestId: string; source: string; counts?: PodCounts | null; onlyIfKnown?: boolean },
+    options: { requestId: string; source: string; counts?: PodCounts | null; onlyIfKnown?: boolean; onAnswer?: (answer: Record<string, unknown>) => void },
   ): Promise<boolean> {
     const url = this.config.apRemoteWebhookUrl;
     const secret = this.config.apRemoteWebhookSecret ?? "";
@@ -2722,8 +2746,11 @@ export class InboundWorker {
         bodyTimeout: 5000,
         headersTimeout: 5000,
       });
-      releaseUndiciBody(webhookResponse.body);
       const ok = webhookResponse.statusCode >= 200 && webhookResponse.statusCode < 300;
+      if (ok && options.onAnswer) {
+        const answer: unknown = await webhookResponse.body.json().catch(() => null);
+        if (answer && typeof answer === "object") options.onAnswer(answer as Record<string, unknown>);
+      } else releaseUndiciBody(webhookResponse.body);
       metrics.memoryApWebhookDeliveries.inc({ outcome: ok ? "delivered" : "refused" });
       if (!ok) {
         // A wrong address or secret answers 404/401 rather than failing to connect: say so.

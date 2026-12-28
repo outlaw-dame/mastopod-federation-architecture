@@ -247,7 +247,7 @@ import { redisLinkSafetyCache, registerLinkSafetyRoutes } from "./safety/LinkSaf
 import { configureLinkSafety } from "./utils/opengraph.js";
 import { AtIngressRuntime } from "./at-adapter/ingress/AtIngressRuntime.js";
 import { buildAtExternalFirehoseBootstrap, parseAtExternalFirehoseSources } from "./at-adapter/ingress/AtExternalFirehoseBootstrap.js";
-import type { AtThreadBackfill } from "./at-adapter/ingress/AtThreadBackfill.js";
+import { parseAtUri, POST_COLLECTION, type AtThreadBackfill } from "./at-adapter/ingress/AtThreadBackfill.js";
 import { OwnFeeds } from "./discovery/OwnFeeds.js";
 import { RelayFeedCounts } from "./discovery/RelayFeedCounts.js";
 import { OwnLinks } from "./discovery/OwnLinks.js";
@@ -902,7 +902,7 @@ let relayCrawlRequester: RelayCrawlRequester | null = null;
 let startRelayCrawl: (() => void) | null = null;
 let atExternalFirehoseRuntime: AtIngressRuntime | null = null;
 /** Reads one ATProto post from its author's PDS (popular posts); set while the external intake runs. */
-let atPostReader: Pick<AtThreadBackfill, "readPost" | "passedOn"> | null = null;
+let atPostReader: Pick<AtThreadBackfill, "readPost" | "passedOn" | "open"> | null = null;
 let protocolBridgeRuntime: ProtocolBridgeRuntime | null = null;
 let mediaAssetSyncConsumer: MediaAssetSyncConsumer | null = null;
 let searchIndexerRedis: Redis | null = null;
@@ -1556,6 +1556,8 @@ async function main() {
         fetch: (request) => backfillFetchService.fetch(request),
         claims: new RedisConversationBackfillClaims(backfillRedis),
         isLocalUrl: (url) => {
+          // Our Pods need not be on this server's domain.
+          if (isOurs(url)) return true;
           try {
             const host = new URL(url).hostname.toLowerCase();
             return host === localDomain || host.endsWith(`.${localDomain}`);
@@ -2859,6 +2861,7 @@ async function main() {
         isOurs,
         bridged: { copies: bridgedCopies, reactions: bridgedReactions },
         pass: async (post, counts) => (await inboundWorker?.passOwnPost(post, counts, { onlyIfKnown: true })) ?? false,
+        gone: async (uri) => { await inboundWorker?.passGone(uri); },
         logger,
       });
       try {
@@ -2945,7 +2948,13 @@ async function main() {
     // A thread someone opened in an app: read again from its origin (replies and counts).
     registerConversationRefreshRoute(app, {
       token: config.sidecarToken,
-      refresh: (postId) => inboundWorker?.refreshConversation(postId) ?? "unavailable",
+      refresh: (postId) => {
+        if (!postId.startsWith("at://")) return inboundWorker?.refreshConversation(postId) ?? "unavailable";
+        if (parseAtUri(postId)?.collection !== POST_COLLECTION) return "invalid";
+        if (!atPostReader) return "unavailable";
+        void atPostReader.open(postId).then((read) => { if (read === null) void conversationRecheck?.scheduleSoon("at", postId); });
+        return "started";
+      },
     });
 
     // Posts an app shows whose counts it read a while ago.

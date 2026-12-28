@@ -4,11 +4,11 @@ import { MAX_COUNTS_ASKED } from "../../discovery/CountsRefresh.js";
 
 /**
  * POST /internal/ap/conversation/refresh   (Authorization: Bearer <sidecar token>)
- *   {"postId": "https://remote.example/users/bob/statuses/1"}
+ *   {"postId": "https://remote.example/users/bob/statuses/1"}   or a Bluesky post by its at:// address
  *
  *   202 {"status": "started"}       a pass was started in the background (it may still find the
  *                                   thread on cooldown, its server over its share, or the backfill busy)
- *   400 {"error": "invalid-post"}   not an https post address
+ *   400 {"error": "invalid-post"}   not an https or at:// post address
  *   401 {"error": "unauthorized"}
  *   503 {"error": "unavailable"}    conversation backfill is off
  *

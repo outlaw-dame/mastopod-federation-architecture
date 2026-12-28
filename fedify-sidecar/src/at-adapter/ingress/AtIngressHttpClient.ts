@@ -29,6 +29,9 @@ export interface AtIngressHttpClientOptions {
 export interface AtIngressJsonRequestOptions {
   accept?: string;
   maxBytes?: number;
+  /** How deep and how large the answer may be, for one that nests more than most. */
+  maxDepth?: number;
+  maxNodes?: number;
   /** Limit for all attempts, pauses and the body together. */
   totalTimeoutMs?: number;
 }
@@ -107,8 +110,8 @@ export class AtIngressHttpClient {
       const parsed = JSON.parse(Buffer.from(bytes).toString("utf8"));
       return sanitizeJsonObject(parsed, {
         maxBytes: options.maxBytes ?? 256_000,
-        maxDepth: 24,
-        maxNodes: 20_000,
+        maxDepth: options.maxDepth ?? 24,
+        maxNodes: options.maxNodes ?? 20_000,
         maxArrayLength: 4_000,
         maxObjectKeys: 4_000,
       });
