@@ -215,6 +215,7 @@ pipeline's processed copy. See `docs/architecture/canonical-media-asset.md` sect
 ## Production hardening defaults
 
 - Stream payloads carry object references instead of inline media bytes.
+- Other servers' videos are cached as they are, with a poster: no smaller MP4s, HLS, DASH or AV1 are made of them, as the proxy only ever serves the original.
 - Fetch workers spool remote media to local scratch disk and upload transient objects by stream instead of buffering large payloads wholly in memory.
 - Retryable worker failures are rescheduled through Redis with bounded exponential backoff before falling through to DLQ.
 - Worker scratch directories are pruned opportunistically so stale crash leftovers do not accumulate forever on disk.

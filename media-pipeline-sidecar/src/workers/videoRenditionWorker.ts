@@ -45,8 +45,10 @@ runSecureWorker({
       let renditions;
       try {
         const presentation = message.presentation === 'gif' ? 'gif' : undefined;
+        const ours = !isRemoteOwner(message.ownerId);
         renditions = await renderVideoRenditions(inputPath, scratchDir, message.mimeType, {
-          av1: !isRemoteOwner(message.ownerId),
+          playback: ours,
+          av1: ours,
           // A GIF is a few seconds that loop: progressive MP4 only, no HLS/DASH.
           streaming: presentation !== 'gif'
         });
