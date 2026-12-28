@@ -95,7 +95,7 @@ try {
   // The translation key: the real DeepL and Proton answer through the tunnel, a server of one's own directly.
   await open('/settings/')
   await page.getByRole('button', { name: /^Translation/ }).click()
-  const service = page.getByLabel('Service', { exact: true })
+  const service = page.locator('form select')
   for (const [id, title, key] of [['deepl', 'DeepL', 'paper-trial-wrong'], ['deepl', 'DeepL', 'paper-trial-wrong:fx'], ['proton', 'Proton Translate', 'paper-trial-wrong']]) {
     await service.selectOption(id)
     await page.getByLabel(`Key for ${title}`).fill(key)
