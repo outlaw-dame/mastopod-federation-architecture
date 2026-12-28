@@ -184,6 +184,8 @@ export interface InboundWorkerConfig {
   conversationBackfillService?: ConversationBackfillService;
   /** Told of verified activities that aren't public, to find collections announced without an audience (UnaddressedPacks). */
   unaddressedPacks?: { observe(activity: Record<string, unknown>, actor: string): Promise<void> };
+  /** Takes a story another server announces, or takes down; null for every other activity (stories/StoriesToPod). */
+  stories?: { receive(activity: Record<string, unknown>, actorUri: string): Promise<{ success: boolean; permanent?: boolean; error?: string } | null> };
   /** A later look at first posts that came in from a hashtag relay (ConversationRecheck). */
   conversationRecheck?: ConversationRecheck;
   /**
@@ -1857,9 +1859,12 @@ export class InboundWorker {
         }
       }
 
+      // Step 4.9: A story isn't mail for each follower: the Pod gets it once, and nothing after this is about it.
+      const story = (await this.config.stories?.receive(activity, verifiedActorUri)) ?? null;
+
       // Step 5: Forward to ActivityPods (via injectable bridge or HTTP).
       let forwardedSuccessfully = false;
-      if (this.config.activityPodsBridge) {
+      if (this.config.activityPodsBridge && !story) {
         try {
           await this.config.activityPodsBridge.forwardInboundActivity(
             { path: envelope.path, headers: envelope.headers },
@@ -1878,7 +1883,7 @@ export class InboundWorker {
           return;
         }
       } else {
-        const forwardResult = await this.forwardToActivityPods(envelope, activity, verifiedActorUri);
+        const forwardResult = story ?? await this.forwardToActivityPods(envelope, activity, verifiedActorUri);
 
         if (!forwardResult.success) {
           metrics.inboundActivityPubActivities.inc({ stage: "failed_forward", activity_type: activityType });
@@ -1918,6 +1923,11 @@ export class InboundWorker {
           return;
         }
         forwardedSuccessfully = true;
+      }
+      if (story) {
+        metrics.inboundActivityPubActivities.inc({ stage: "story", activity_type: activityType });
+        await this.queue.ack("inbound", messageId);
+        return;
       }
 
       // Steps 6-6.9 are provider-wide: once per activity, however many local inboxes receive it.

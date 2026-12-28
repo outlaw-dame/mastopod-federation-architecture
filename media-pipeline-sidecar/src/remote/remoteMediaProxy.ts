@@ -319,11 +319,13 @@ function send(response: ServerResponse, status: number, headers: Record<string, 
  *                                        more than REMOTE_MEDIA_REFRESH_MIN_AGE_SECONDS ago), so the first
  *                                        view doesn't wait and a replaced image is picked up. Up to 8 items.
  *                                        status: fetching | fresh | deferred (a limit said no) | blocked | invalid
+ *   POST /internal/remote-media/forget   {"urls": [...]} -> {"forgotten"}  (up to 100: a story that is over;
+ *                                        its copy goes now instead of 45 days after its last view, unless pinned)
  * Links are only made for http(s) URLs; the proxy key never leaves this service.
  */
 export async function handleRemoteMediaInternal(request: IncomingMessage, response: ServerResponse): Promise<boolean> {
   const url = new URL(request.url || '/', 'http://localhost');
-  const action = /^\/internal\/remote-media\/(links|block|unblock|block-account|unblock-account|status|pin|unpin|refresh)$/.exec(url.pathname)?.[1];
+  const action = /^\/internal\/remote-media\/(links|block|unblock|block-account|unblock-account|status|pin|unpin|refresh|forget)$/.exec(url.pathname)?.[1];
   if (!action) return false;
   if (!isInternalBearerAuthorized(request.headers.authorization)) {
     sendJson(response, 401, { error: 'unauthorized' });
@@ -413,6 +415,18 @@ export async function handleRemoteMediaInternal(request: IncomingMessage, respon
       results.push({ url: source, status });
     }
     sendJson(response, 200, { items: results });
+    return true;
+  }
+
+  if (action === 'forget') {
+    const urls = Array.isArray(body.urls) ? body.urls.filter((value): value is string => typeof value === 'string').slice(0, 100) : [];
+    const remote = await remoteMediaCache();
+    let forgotten = 0;
+    for (const source of urls) {
+      if (!/^https?:\/\//iu.test(source) || !URL.canParse(source)) continue;
+      if (await remote.forget(source, removeRemoteAssetIfUnowned)) forgotten += 1;
+    }
+    sendJson(response, 200, { forgotten });
     return true;
   }
 

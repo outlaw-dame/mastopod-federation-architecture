@@ -59,6 +59,8 @@ import { createInboundWorker, InboundWorker, localActorOriginsFromEnv } from "./
 import { InboundKeyDocumentLoader } from "./delivery/inbound-key-document-loader.js";
 import { createRawInboundIngressHandler, DEFAULT_VERIFY_DEADLINE_MS, InboundIngressVerifier } from "./delivery/raw-inbound-ingress.js";
 import { resolveMemoryApWebhookConfig } from "./delivery/memory-ap-webhook-config.js";
+import { ownStoryEventsOf, StoriesToPod, storyEventsOf } from "./stories/StoriesToPod.js";
+import { storyOriginFetch } from "./stories/originFetch.js";
 import { AtIngressToMemory, ownPostsForMemory, resolveMemoryAtWebhookConfig } from "./at-adapter/ingress/AtIngressToMemory.js";
 import { InboundIdempotencyGuard } from "./delivery/InboundIdempotencyGuard.js";
 import { ProviderAnnounceGuard } from "./delivery/ProviderAnnounceGuard.js";
@@ -974,6 +976,8 @@ let remotePackAt: Pick<HttpAtSyncRebuilder, "fetchProvenRecord" | "listOriginRec
 const feedAtMediaResolvers: {
   localBlobUrl?: (did: string, cid: string) => Promise<string | null>;
   pdsEndpoint?: (did: string) => Promise<string | null>;
+  /** The same, but throws when it can't be told now; null means that they have none. */
+  pdsEndpointNow?: (did: string) => Promise<string | null>;
 } = {};
 let fedifyAdapter: FedifyFederationAdapter | null = null;
 let activityPubReportForwardingService: ActivityPubReportForwardingService | null = null;
@@ -999,6 +1003,9 @@ let publicStreams: PublicStreamsHandle | null = null;
 let unifiedFeedBridge: UnifiedFeedBridge | null = null;
 let atIngressToMemory: AtIngressToMemory | null = null;
 let ownAtPostsToMemory: AtIngressToMemory | null = null;
+/** Stories from other apps and servers go to the Pod (STORIES_FROM_ELSEWHERE=false turns it off). */
+let stories: StoriesToPod | null = null;
+let storyConsumers: AtIngressToMemory[] = [];
 let samePostsToMemory: SamePostsToMemory | null = null;
 let fep3ab2Runtime: Fep3ab2Runtime | null = null;
 let entrywayPostgres: Awaited<ReturnType<typeof openEntrywayPostgres>> | null = null;
@@ -1520,6 +1527,43 @@ async function main() {
     readAuthor = (request) => (authorReads ??= createSidecarRemoteFetchService({
       rateLimitPrefix: "author-choice", perDomainPerMinute: 30, maxBytes: 512 * 1024, timeoutMs: 5000,
     })).fetch(request);
+
+    if (!/^(false|off|0|no)$/iu.test(process.env["STORIES_FROM_ELSEWHERE"]?.trim() ?? "")) {
+      const storyQueue = queue!;
+      const refusedBySubject = async (story: { uri: string; author: string }) => {
+        const decision = await evaluateActivityPubSubjectPolicy(mrfAdminStore, {
+          activityId: story.uri,
+          actorUri: story.author,
+          actorWebId: story.author,
+          ...(story.author.startsWith("https://") ? { originHost: new URL(story.author).hostname } : {}),
+        });
+        return decision?.appliedAction === "reject" || decision?.appliedAction === "filter";
+      };
+      stories = new StoriesToPod({
+        podUrl: process.env["ACTIVITYPODS_URL"] || "http://localhost:3000",
+        podToken: process.env["ACTIVITYPODS_TOKEN"] || "",
+        resolvePdsEndpoint: async (did) => (await feedAtMediaResolvers.pdsEndpointNow?.(did)) ?? null,
+        listOriginRecords: async (did, collection, options) =>
+          (await remotePackAt?.listOriginRecords(did, collection, options)) ?? { status: "failed", reason: "ATProto is off here" },
+        fetchOrigin: storyOriginFetch(process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)"),
+        isDomainBlocked: (host) => storyQueue.isDomainBlocked(host),
+        checkDomainRateLimit: (host) => storyQueue.checkDomainRateLimit(`stories:${host}`, 60, 60),
+        isRefused: async (story) => {
+          if (await refusedBySubject(story)) return true;
+          const screen = (contentTermScreen ??= startContentTermScreen());
+          const words = `${story.alt}\n${story.text}`;
+          const tags = story.text.match(/#[\p{L}\p{N}_]+/gu)?.map((tag) => tag.slice(1)) ?? [];
+          const decision = story.author.startsWith("did:")
+            ? await screen.screenAtproto({ labels: { values: story.warning ? [{ val: story.warning }] : [] } }, words, tags, story.uri)
+            : await screen.screenActivityPub({ type: "Create", object: {
+                type: "Note", content: words, mediaType: "text/plain", tag: tags.map((name) => ({ type: "Hashtag", name: `#${name}` })),
+              } }, story.uri);
+          return decision?.appliedAction === "reject";
+        },
+        onStory: (network, outcome) => promMetrics.storiesFromElsewhere.inc({ network, outcome }),
+        logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
+      });
+    }
 
     // FEP-8fcf Followers Sync Service (optional, feature-flagged)
     const followersSyncService: FollowersSyncService | undefined = config.enableFollowersSync
@@ -2205,6 +2249,7 @@ async function main() {
       }
 
       inboundWorker = createInboundWorker(queue, redpanda, {
+        stories: { receive: async (activity, actorUri) => (await stories?.receive(activity, actorUri)) ?? null },
         unaddressedPacks: { observe: async (activity, actor) => unaddressedPacks?.observe(activity, actor) },
         capabilityGate,
         keyFetchSigner: signInboundKeyFetch,
@@ -3515,6 +3560,22 @@ async function main() {
       );
     });
 
+    // What someone has up in Stories now, for their profile. The Pod asks.
+    app.post("/internal/stories/of", async (request, reply) => {
+      if (!bearerTokenMatches(request.headers["authorization"], config.sidecarToken)) return reply.status(401).send({ error: "unauthorized" });
+      let did: unknown;
+      try {
+        did = ((typeof request.body === "string" ? JSON.parse(request.body) : request.body) as { did?: unknown } | null)?.did;
+      } catch {
+        did = null;
+      }
+      if (typeof did !== "string" || !/^did:(?:plc:[a-z2-7]{24}|web:[A-Za-z0-9.%:-]{1,253})$/u.test(did)) {
+        return reply.status(400).send({ error: "invalid-request" });
+      }
+      const found = await stories?.ofAccount(did);
+      return found ? reply.send({ stories: found }) : reply.status(503).send({ error: "unavailable" });
+    });
+
     // ── Provider actor well-known paths ────────────────────────────────────────
     // Registered BEFORE the legacy /:username/inbox wildcard so that the literal
     // /actor path is not accidentally captured by that wildcard.
@@ -4016,8 +4077,8 @@ async function main() {
           redisCache: atRedis,
           redisCacheTtlSeconds: config.didDocCacheTtlSeconds,
         });
-        feedAtMediaResolvers.pdsEndpoint = async (did: string) =>
-          (await observedAtIdentityResolver.resolveDocument(did).catch(() => null))?.pdsEndpoint ?? null;
+        feedAtMediaResolvers.pdsEndpointNow = async (did: string) => (await observedAtIdentityResolver.resolveDocument(did)).pdsEndpoint ?? null;
+        feedAtMediaResolvers.pdsEndpoint = async (did: string) => (await feedAtMediaResolvers.pdsEndpointNow?.(did).catch(() => null)) ?? null;
         // Reads for other people's starter packs, from each creator's own PDS (blocked PDS hosts never contacted).
         remotePackAt = new HttpAtSyncRebuilder({
           repoRegistry: new RedisAtprotoRepoRegistry(atRedis),
@@ -5822,6 +5883,29 @@ async function main() {
               }
             }
 
+            if (stories) {
+              const storyConsumer = (name: string, topic: string, select: typeof storyEventsOf) => new AtIngressToMemory({
+                brokers: (process.env["REDPANDA_BROKERS"] || "localhost:9092").split(",").map((broker) => broker.trim()).filter(Boolean),
+                clientId: process.env["REDPANDA_CLIENT_ID"] || "fedify-sidecar",
+                groupId: `fedify-${name}-v1`,
+                topic,
+                url: "",
+                secret: "",
+                select,
+                forwarder: stories!,
+                to: { name: "the Pod", clientId: name },
+              }, { info: (message, meta) => logger.info(meta || {}, message), warn: (message, meta) => logger.warn(meta || {}, message) });
+              storyConsumers = [
+                storyConsumer("own-stories-to-pod", config.protocolBridgeAtCommitTopic, ownStoryEventsOf),
+                ...(atExternalFirehoseRuntime ? [storyConsumer("stories-to-pod", config.protocolBridgeAtVerifiedIngressTopic, storyEventsOf)] : []),
+              ];
+              for (const consumer of storyConsumers) {
+                consumer.start().catch((error) => logger.error("Stories are not passed on to the Pod: a consumer did not start", {
+                  error: error instanceof Error ? error.message : String(error),
+                }));
+              }
+            }
+
             // Outside accounts' posts reach Memory from at.ingress.v1; our own accounts' only stand in at.commit.v1.
             const memoryOwnAt = resolveMemoryAtWebhookConfig(process.env);
             if (memoryOwnAt.enabled && !/^(false|off|0|no)$/iu.test(process.env["MEMORY_OWN_AT_POSTS"]?.trim() ?? "")) {
@@ -6043,6 +6127,7 @@ async function shutdown(signal: ShutdownReason): Promise<void> {
 
     await atIngressToMemory?.stop();
     await ownAtPostsToMemory?.stop();
+    await Promise.all(storyConsumers.map((consumer) => consumer.stop()));
     await samePostsToMemory?.stop();
     if (unifiedFeedBridge) {
       await unifiedFeedBridge.shutdown();

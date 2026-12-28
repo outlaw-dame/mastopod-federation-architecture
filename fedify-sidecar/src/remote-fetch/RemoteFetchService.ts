@@ -726,7 +726,7 @@ async function withDeadline<T>(promise: Promise<T>, ms: number): Promise<T | typ
   }
 }
 
-async function readCapped(body: Dispatcher.ResponseData["body"], maxBytes: number, signal: AbortSignal): Promise<string> {
+export async function readCapped(body: Dispatcher.ResponseData["body"], maxBytes: number, signal: AbortSignal): Promise<string> {
   // Ends a body that keeps trickling in past the deadline (undici's bodyTimeout only measures gaps).
   const onAbort = () => body.destroy(signal.reason instanceof Error ? signal.reason : timeoutError());
   if (signal.aborted) onAbort();

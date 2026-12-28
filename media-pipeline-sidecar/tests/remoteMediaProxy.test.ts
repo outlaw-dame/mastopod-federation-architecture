@@ -114,6 +114,33 @@ test('a proxy link or our own media is answered with the URL unchanged, never wr
   assert.match(items.find((item) => item.url === SOURCE)?.link || '', /^https:\/\/media\.example\/media\/proxy\//);
 });
 
+test('a source that is over is forgotten at once, and a pinned one is kept', async (t) => {
+  if (!redisUp) return t.skip('no local Redis');
+  const { remoteMediaCache } = await import('../src/remote/remoteMediaProxy.ts');
+  const { loadAsset, saveAsset } = await import('../src/storage/assetStore.ts');
+  const remote = await remoteMediaCache();
+  const sha = 'c'.repeat(64);
+  const story = 'https://pixel.example/story-over-test.jpg';
+  await saveAsset({
+    assetId: sha, ownerId: 'remote:pixel.example', ownerIds: ['remote:pixel.example'], sha256: sha,
+    mimeType: 'image/webp', size: 10, canonicalUrl: `https://media.example/${sha}.webp`, visibility: 'public',
+    variants: { original: `https://media.example/${sha}.webp` }, createdAt: new Date().toISOString()
+  });
+  await remote.record(story, sha, 'image/webp');
+  const forget = (urls: unknown[]) => fetch(`${baseUrl}/internal/remote-media/forget`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ urls })
+  }).then((response) => response.json());
+  await remote.pin(story, 'https://pixel.example/posts/that-has-it');
+  assert.deepEqual(await forget([story]), { forgotten: 0 });
+  assert.ok(await remote.lookup(story));
+  await remote.unpinHolder('https://pixel.example/posts/that-has-it');
+  assert.deepEqual(await forget([story, 'not an address', 'file:///etc/passwd', 7]), { forgotten: 1 });
+  assert.equal(await remote.lookup(story), null);
+  assert.equal(await loadAsset(sha), null);
+});
+
 test('a takedown wins over the cache, and links need the internal token', async (t) => {
   if (!redisUp) return t.skip('no local Redis');
   const path = new URL(await proxyLink(SOURCE)).pathname;
