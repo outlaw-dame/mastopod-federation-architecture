@@ -141,6 +141,13 @@ describe("pack suggestions", () => {
     expect(fetched).toEqual([]);
   });
 
+  it("keeps a pack whose server gives it no audience, as Mastodon, Pixelfed and Loops do", async () => {
+    const kit = pack({ uri: "https://pixelfed.example/kits/7", curator: "https://pixelfed.example/users/ana", name: "Film", terms: { film: 3 } });
+    const { service, redis } = await setup([kit], { originAnswers: { [kit.uri]: { ok: true, body: origin(kit, { to: undefined, discoverable: true }) } } });
+    expect((await service.suggest(["film"], 10)).map((p) => p.name)).toEqual(["Film"]);
+    expect(redis.strings.size).toBe(1);
+  });
+
   it("applies moderation as it stands now to a kept answer", async () => {
     const { service, blocked } = await setup([pack({ uri: "https://a.example/u/p", curator: "https://a.example/u", name: "Kept", terms: { ai: 3 } })]);
     expect(await service.suggest(["ai"], 10)).toHaveLength(1);

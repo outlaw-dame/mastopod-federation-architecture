@@ -19,7 +19,7 @@
 import { createHash } from "node:crypto";
 import type { AccountConsentChecker, ApReader, AppViewGet, DiscoveryCache } from "./AccountConsent.js";
 import { screenRefuses, type ProfileScreen } from "./AccountProfiles.js";
-import { packChangeFromActivity, packKey, type IndexedPack, type PackIndex } from "./PackIndex.js";
+import { packChangeFromDocument, packKey, type IndexedPack, type PackIndex } from "./PackIndex.js";
 import { normalizeTags } from "./SuggestionService.js";
 
 export const MAX_PACK_LIMIT = 30;
@@ -230,7 +230,7 @@ export class PackSuggestions {
     } catch {
       sameDocument = false;
     }
-    const change = sameDocument ? packChangeFromActivity({ type: "Update", actor: pack.curator, object: answer.body }, pack.updatedAt) : null;
+    const change = sameDocument ? packChangeFromDocument(answer.body, pack.curator, pack.updatedAt) : null;
     if (change?.kind !== "upsert" || change.pack.uri !== pack.uri) {
       await this.deps.index.remove(pack.uri, pack.curator).catch(() => undefined);
       await this.deps.cache.set(key, "no", "EX", ORIGIN_CHECK_TTL_SECONDS).catch(() => undefined);
