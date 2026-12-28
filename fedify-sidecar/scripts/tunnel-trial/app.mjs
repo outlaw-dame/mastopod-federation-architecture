@@ -131,3 +131,4 @@ try {
 const said = told.join('\n')
 check('no key in the console, and nothing refused by the page’s rules', !said.includes(KEY) && !/Content Security Policy/i.test(said), told.filter(t => /Policy/.test(t)).slice(0, 2))
 await browser.close(); process.exit(ok ? 0 : 1)
+// Run again after the review: 2026-12-28T20:00:09Z
