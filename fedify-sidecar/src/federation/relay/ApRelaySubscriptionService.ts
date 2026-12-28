@@ -226,6 +226,8 @@ const REDIS_KEY_PREFIX = "ap:relay:state:";
 /** Set of every relay actor URL we have sent a Follow to. */
 const KNOWN_RELAYS_KEY = "ap:relay:known";
 const REDIS_STATE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
+/** What an account answered is kept longer, also once it is no longer on the list. */
+const ACCOUNT_STATE_TTL_SECONDS = 60 * 60 * 24 * 365;
 
 /** Base delay for backoff: 5 min → 10 → 20 → 40 → 80 → max 4 h */
 const BACKOFF_BASE_MS = 5 * 60 * 1_000;
@@ -972,7 +974,9 @@ export class ApRelaySubscriptionService {
         const state = await this.loadState(relayActorUrl);
         // An account stays while the list of accounts hasn't been read since the start.
         if (state.account && this.followedAccounts && !this.accounts) continue;
-        if (state.inboxUrl && state.followId && (state.lastFollowAt > 0 || isAccepted(state))) {
+        // An account that said no has nothing to undo.
+        const refused = state.account === true && (state.rejectedAt ?? 0) > 0 && !isAccepted(state);
+        if (!refused && state.inboxUrl && state.followId && (state.lastFollowAt > 0 || isAccepted(state))) {
           const undone = await this.enqueueUndoFollow(
             relayActorUrl,
             state.inboxUrl,
@@ -981,7 +985,17 @@ export class ApRelaySubscriptionService {
           );
           if (!undone) continue; // try again on the next pass
         }
-        await this.redis.del(this.redisKey(relayActorUrl));
+        if (state.account && !isAccepted(state)) {
+          // Its no, or how often it was asked, still counts if it comes back on the list.
+          const { lastFollowAt, rejectedAt, unanswered } = state;
+          await this.writeState(relayActorUrl, {
+            account: true, lastFollowAt, errorCount: 0, lastErrorAt: 0, nextRetryAt: 0,
+            ...(rejectedAt === undefined ? {} : { rejectedAt }),
+            ...(unanswered === undefined ? {} : { unanswered }),
+          });
+        } else {
+          await this.redis.del(this.redisKey(relayActorUrl));
+        }
         await this.redis.srem(KNOWN_RELAYS_KEY, relayActorUrl);
         this.acceptedTargetsCache = null;
         metrics.apRelaySubscriptionAttempts.inc({ relay: relayActorUrl, status: "unsubscribed" });
@@ -1058,18 +1072,22 @@ export class ApRelaySubscriptionService {
 
   private async saveState(relayActorUrl: string, state: RelayState): Promise<void> {
     try {
-      await this.redis.set(
-        this.redisKey(relayActorUrl),
-        JSON.stringify(state),
-        "EX",
-        REDIS_STATE_TTL_SECONDS,
-      );
+      await this.writeState(relayActorUrl, state);
     } catch (err) {
       this.logger.error("[relay] Failed to persist relay state", {
         relayActorUrl,
         err: String(err),
       });
     }
+  }
+
+  private async writeState(relayActorUrl: string, state: RelayState): Promise<void> {
+    await this.redis.set(
+      this.redisKey(relayActorUrl),
+      JSON.stringify(state),
+      "EX",
+      state.account ? ACCOUNT_STATE_TTL_SECONDS : REDIS_STATE_TTL_SECONDS,
+    );
   }
 }
 

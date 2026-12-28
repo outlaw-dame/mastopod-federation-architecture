@@ -480,6 +480,23 @@ describe("tag relays for followed hashtags", () => {
       expect(sent().map(({ object }) => object)).toEqual([ANN.uri, BOB.uri, BOB.uri, BOB.uri]);
     });
 
+    it("remembers a no, and how often it asked, when the list is emptied and filled again", async () => {
+      vi.useFakeTimers();
+      const redis = fakeRedis();
+      const on = following(async () => [ANN, BOB], redis);
+      await on.pass();
+      await on.service.handleRelayResponse(ANN.uri, { type: "Reject", object: on.sent()[0] });
+      const off = following(async () => [], redis);
+      await off.pass();
+      expect(off.sent()).toEqual([expect.objectContaining({ type: "Undo", object: expect.objectContaining({ object: BOB.uri }) })]);
+      const again = following(async () => [ANN, BOB], redis);
+      for (let week = 0; week < 6; week += 1) {
+        await again.pass();
+        vi.advanceTimersByTime(WEEK);
+      }
+      expect(again.sent().map(({ object }) => object)).toEqual([BOB.uri, BOB.uri]);
+    });
+
     it("unfollows one that left the list, but none because the list can't be read", async () => {
       const redis = fakeRedis();
       const first = following(async () => [ANN, BOB], redis);
