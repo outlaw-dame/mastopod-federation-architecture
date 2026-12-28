@@ -25,6 +25,7 @@ function redis() {
 function setup({ short = [] as unknown[], popular = [] as unknown[], sorts = true, refused = [] as string[], here = [] as string[] } = {}) {
   const kept = redis();
   const asked: URL[] = [];
+  const blocked = new Set(["blocked.example"]);
   const getJson = vi.fn(async (address: string) => {
     const url = new URL(address);
     asked.push(url);
@@ -35,9 +36,9 @@ function setup({ short = [] as unknown[], popular = [] as unknown[], sorts = tru
   const videos = new ClipVideos({
     redis: kept, getJson, bring, has: async ({ uri: at }) => here.includes(at), now: () => NOW,
     consent: { checkActor: async (id: string) => (refused.includes(id) ? { ok: false, reason: "not_indexable" } : { ok: true }) as never },
-    screen: { isDomainBlocked: async (host: string) => host === "blocked.example" } as never,
+    screen: { isDomainBlocked: async (host: string) => blocked.has(host) } as never,
   });
-  return { videos, bring, asked, kept, brought: () => bring.mock.calls.map(([post]) => post.uri) };
+  return { videos, blocked, bring, asked, kept, brought: () => bring.mock.calls.map(([post]) => post.uri) };
 }
 
 describe("PeerTube videos for Clips", () => {
@@ -70,6 +71,14 @@ describe("PeerTube videos for Clips", () => {
     expect(asked.map((url) => url.searchParams.get("sort")).sort()).toEqual(["-publishedAt", "-publishedAt", "-views"]);
     expect(brought()).toEqual([]);
     expect(await videos.list(10)).toEqual([{ uri: uri(20), seconds: 1500 }]);
+  });
+
+  it("no longer lists a video whose server was blocked since", async () => {
+    const { videos, blocked } = setup({ popular: [video(20, { views: 900 })] });
+    await videos.refresh();
+    expect(await videos.list(10)).toHaveLength(1);
+    blocked.add("tube.example");
+    expect(await videos.list(10)).toEqual([]);
   });
 
   it("finds a hashtag's videos of any length when someone opens it", async () => {

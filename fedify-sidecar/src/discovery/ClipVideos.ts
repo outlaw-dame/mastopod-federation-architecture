@@ -94,9 +94,11 @@ export class ClipVideos {
     this.timer = null;
   }
 
-  /** Popular videos taken in, best first: Clips shows these whatever their length. */
+  /** Popular videos taken in, best first: Clips shows these whatever their length. Moderation applies each time. */
   async list(limit: number): Promise<{ uri: string; seconds: number }[]> {
-    return (await this.popular()).slice(0, limit).map(({ uri, seconds }) => ({ uri, seconds }));
+    const all = await this.popular();
+    const refused = await Promise.all(all.map(({ author }) => screenRefuses(this.deps.screen, author, this.deps.logger)));
+    return all.filter((_, index) => !refused[index]).slice(0, limit).map(({ uri, seconds }) => ({ uri, seconds }));
   }
 
   /** Videos with a hashtag, newest first, of any length our pipeline takes. */

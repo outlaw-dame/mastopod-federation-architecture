@@ -114,17 +114,18 @@ export class TagPosts {
   private async lookUp(tag: string, hourLimit: number): Promise<number> {
     const claimed = await this.deps.redis.set(`discovery:tag-posts:asked:v1:${tag}`, "1", "EX", COOLDOWN_SECONDS, "NX");
     if (claimed !== "OK") return 0;
-    const deadline = this.now() + (this.deps.budgetMs ?? 6000);
-    const [at, own, ap, videos] = await Promise.all([
-      this.found(tag, async () => ((await this.deps.relayPosts?.newest(tag, CANDIDATES)) ?? [])
-        .map((uri): Found => ({ protocol: "at", uri, author: uri.split("/")[2]! }))),
-      this.found(tag, () => this.onOurPods(tag)),
-      this.found(tag, async () => ((await this.deps.fediverse?.tagged(tag, CANDIDATES)) ?? [])
-        .map((post): Found => ({ protocol: "ap", uri: post.uri, author: post.actorUri }))),
-      this.found(tag, async () => ((await this.deps.videos?.tagged(tag, VIDEOS)) ?? [])
-        .map((video): Found => ({ protocol: "ap", uri: video.uri, author: video.actorUri }))),
-    ]);
-    const taken = await Promise.all([at, own, ap, videos].map((posts) => this.take(posts, deadline, hourLimit)));
+    const budget = this.deps.budgetMs ?? 6000;
+    const deadline = this.now() + budget;
+    // Each on its own: a source that is slow to answer never holds up what the others found.
+    const taken = await Promise.all([
+      async () => ((await this.deps.relayPosts?.newest(tag, CANDIDATES)) ?? [])
+        .map((uri): Found => ({ protocol: "at", uri, author: uri.split("/")[2]! })),
+      () => this.onOurPods(tag),
+      async () => ((await this.deps.fediverse?.tagged(tag, CANDIDATES)) ?? [])
+        .map((post): Found => ({ protocol: "ap", uri: post.uri, author: post.actorUri })),
+      async () => ((await this.deps.videos?.tagged(tag, VIDEOS)) ?? [])
+        .map((video): Found => ({ protocol: "ap", uri: video.uri, author: video.actorUri })),
+    ].map(async (read) => this.take(await this.found(tag, read, budget), deadline, hourLimit)));
     return taken.reduce((sum, count) => sum + count, 0);
   }
 
@@ -148,13 +149,18 @@ export class TagPosts {
       ? [{ protocol: "ap" as const, uri: doc.ap.objectUri, author: doc.author.apUri }] : []);
   }
 
-  private async found(tag: string, read: () => Promise<Found[]>): Promise<Found[]> {
+  /** What a source found, one an author; nothing when it fails or takes longer than `withinMs`. */
+  private async found(tag: string, read: () => Promise<Found[]>, withinMs: number): Promise<Found[]> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const authors = new Set<string>();
-      return (await read()).filter(({ author }) => !authors.has(author) && Boolean(authors.add(author)));
+      const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("no answer in time")), withinMs); });
+      return (await Promise.race([read(), late])).filter(({ author }) => !authors.has(author) && Boolean(authors.add(author)));
     } catch (error) {
       this.warn(tag, error);
       return [];
+    } finally {
+      clearTimeout(timer);
     }
   }
 

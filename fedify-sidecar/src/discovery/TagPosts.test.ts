@@ -47,6 +47,18 @@ describe("posts for a hashtag that is opened", () => {
     expect(newest).toHaveBeenCalledTimes(1);
   });
 
+  it("takes what the others found while a slow source has not answered, and doesn't wait for that one", async () => {
+    const { redis } = memoryRedis();
+    const bring = vi.fn(async (_post: { uri: string }) => true);
+    const check = async () => ({ ok: true }) as any;
+    const tags = new TagPosts({
+      redis, bring, budgetMs: 40, relayPosts: { newest: async () => [at(1)] }, consent: { checkActor: check, checkDid: check },
+      videos: { tagged: () => new Promise(() => undefined) },
+    });
+    expect(await tags.open("eclipse")).toBe(1);
+    expect(bring.mock.calls.map(([post]) => post.uri)).toEqual([at(1)]);
+  });
+
   it("stops at ten a network, trying others for those that can't be read, and at the hour's limit", async () => {
     const many = Array.from({ length: 15 }, (_, i) => at(i));
     const first = setup({ at: many, bring: (uri) => uri !== at(0) });
