@@ -14,7 +14,7 @@ mkdirSync('shots', { recursive: true })
 const name = process.argv[2], KEY = process.env.OPENAI_API_KEY
 const browser = await playwright[name].launch()
 const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, serviceWorkers: 'block' })
-await context.addInitScript(([k, v]) => { if (!sessionStorage.getItem('been')) { sessionStorage.setItem('been', '1'); localStorage.setItem(k, v) } }, [process.env.SESSION_KEY, JSON.stringify({ token: 'session-token', expiresAt: new Date(Date.now() + 1e8).toISOString(), user: { id: 1, webId: 'https://pod.example/a', name: 'Ada', email: 'a@example.com' } })])
+await context.addInitScript(([k, v]) => { if (!sessionStorage.getItem('been')) { sessionStorage.setItem('been', '1'); localStorage.setItem(k, v); localStorage.setItem('paper-onboarding-complete', 'yes') } }, [process.env.SESSION_KEY, JSON.stringify({ token: 'session-token', expiresAt: new Date(Date.now() + 1e8).toISOString(), user: { id: 1, webId: 'https://pod.example/a', name: 'Ada', email: 'a@example.com' } })])
 const page = await context.newPage()
 page.setDefaultTimeout(15_000)
 const told = []
@@ -23,8 +23,16 @@ let ok = true
 const check = (what, good, shown = '') => { ok &&= !!good; console.log(good ? 'PASS' : 'FAIL', `${name}: ${what}`, JSON.stringify(shown).slice(0, 300)) }
 const posted = async () => (await fetch('http://localhost:8794/posted')).json()
 const shot = label => page.screenshot({ path: `shots/${name}-${label}.png` })
+// Paper keeps its pages out of the address.
+const view = () => document.querySelector('.view.tab-active, .view-main').f7View
+const open = async path => {
+  await page.goto('http://localhost:4174/')
+  await page.waitForFunction(() => document.querySelector('.view.tab-active, .view-main')?.f7View?.router?.currentRoute)
+  await page.evaluate(`(${view})().router.navigate(${JSON.stringify(path)})`)
+}
+const leaves = () => page.waitForFunction(`(${view})().router.currentRoute.path !== '/compose/'`)
 try {
-  await page.goto('http://localhost:4174/settings/')
+  await open('/settings/')
   await page.getByRole('button', { name: /^Intelligence/ }).click()
   await page.getByLabel('Key for OpenAI').fill('sk-wrong')
   await shot('1-page')
@@ -44,14 +52,14 @@ try {
   check('the key is sealed, and its lock can’t be taken out', stored.rows === 1 && !stored.plain && stored.raw !== 'exported', stored)
 
   const write = async text => {
-    await page.goto('http://localhost:4174/compose/')
+    await open('/compose/')
     const box = page.locator('textarea, [contenteditable="true"]').first()
     await box.click(); await box.pressSequentially(text)
   }
   const post = () => page.getByRole('button', { name: 'Post', exact: true }).first().click()
   await write('We planted tomatoes and basil today')
   await post()
-  await page.waitForFunction(() => !location.pathname.startsWith('/compose'))
+  await leaves()
   check('an everyday post goes straight out', (await posted()).length === 1, (await posted()).length)
 
   await write('You are a pathetic worthless idiot and everybody hates you')
@@ -66,7 +74,7 @@ try {
   await dialog.waitFor({ state: 'detached' })
   await post(); await dialog.waitFor()
   await page.getByRole('button', { name: 'Post anyway' }).click()
-  await page.waitForFunction(() => !location.pathname.startsWith('/compose'))
+  await leaves()
   check('and goes out once when they want it to', (await posted()).length === 2, (await posted()).length)
 
   await write('You are a pathetic worthless idiot')
@@ -76,17 +84,17 @@ try {
   check('one changed meanwhile waits for another tap', (await posted()).length === 2 && await dialog.count() === 0, (await posted()).length)
   await page.getByRole('button', { name: /^Audience/ }).click()
   await post()
-  await page.waitForFunction(() => !location.pathname.startsWith('/compose'))
+  await leaves()
   check('a followers post isn’t read by the AI', (await posted()).length === 3 && (await posted())[2].audience === 'followers', (await posted())[2])
 
-  await page.goto('http://localhost:4174/settings/')
+  await open('/settings/')
   await page.getByRole('button', { name: /^Intelligence/ }).click()
   await page.getByRole('button', { name: 'Remove OpenAI' }).click()
   await page.getByLabel('Key for OpenAI').waitFor()
   check('it can be removed', true)
   await page.emulateMedia({ colorScheme: 'dark' }); await shot('4-dark')
 } catch (error) {
-  await shot('failed'); check('ran to the end', false, String(error).replaceAll(KEY, '[key]').slice(0, 280))
+  await shot('failed'); console.log('PAGE', page.url(), (await page.locator('body').innerText()).slice(0, 700).replaceAll('\n', ' / ')); check('ran to the end', false, String(error).replaceAll(KEY, '[key]').slice(0, 280))
 }
 const said = told.join('\n')
 check('no key in the console, and nothing refused by the page’s rules', !said.includes(KEY) && !/Content Security Policy/i.test(said), told.filter(t => /Policy/.test(t)).slice(0, 2))
