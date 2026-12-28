@@ -30,7 +30,7 @@ const open = async path => {
   await page.waitForFunction(() => document.querySelector('.view.tab-active, .view-main')?.f7View?.router?.currentRoute)
   await page.evaluate(`(${view})().router.navigate(${JSON.stringify(path)})`)
 }
-const leaves = () => page.waitForFunction(`(${view})().router.currentRoute.path !== '/compose/'`)
+const leaves = () => page.locator('[contenteditable="true"]').first().waitFor({ state: 'detached' })
 try {
   await open('/settings/')
   await page.getByRole('button', { name: /^Intelligence/ }).click()
@@ -53,7 +53,7 @@ try {
 
   const write = async text => {
     await open('/compose/')
-    const box = page.locator('textarea, [contenteditable="true"]').first()
+    const box = page.locator('[contenteditable="true"]').first()
     await box.click(); await box.pressSequentially(text)
   }
   const post = () => page.getByRole('button', { name: 'Post', exact: true }).first().click()
@@ -79,7 +79,7 @@ try {
 
   await write('You are a pathetic worthless idiot')
   await post()
-  await page.locator('textarea, [contenteditable="true"]').first().pressSequentially(' not')
+  await page.locator('[contenteditable="true"]').first().pressSequentially(' not')
   await page.waitForTimeout(3000)
   check('one changed meanwhile waits for another tap', (await posted()).length === 2 && await dialog.count() === 0, (await posted()).length)
   await page.getByRole('button', { name: /^Audience/ }).click()

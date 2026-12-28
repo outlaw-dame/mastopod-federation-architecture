@@ -36,7 +36,7 @@ Bun.serve<TunnelData>({
       if (host && server.upgrade(request, { data: newTunnel(host) })) return
     }
     // The little of Memory's API that the app's own pages need here.
-    const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': '*' }
+    const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'authorization, content-type, accept, accept-language', 'access-control-allow-methods': 'GET, POST, PUT, DELETE' }
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors })
     if (pathname === '/posted') return Response.json(posted)
     if (pathname === '/v1/posts' && request.method === 'POST') {
