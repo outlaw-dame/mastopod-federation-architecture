@@ -103,7 +103,10 @@ describe("PeerTube videos for Clips", () => {
 });
 
 it("follows the short-video servers' feeds, or none", () => {
-  expect(videoServerRelays(undefined)).toEqual(["https://relay.fedi.buzz/instance/loops.video"]);
-  expect(videoServerRelays(" Loops.video, clips.example, not a host,https://x.example ")).toEqual(["loops.video", "clips.example"].map((host) => `https://relay.fedi.buzz/instance/${host}`));
+  expect(videoServerRelays(undefined)).toEqual(["https://relay.fedi.buzz/instance/loops.video", "https://relay.loopsplatform.com/actor"]);
+  expect(videoServerRelays(" Loops.video, clips.example, not a host,https://x.example ")).toEqual([
+    "https://relay.fedi.buzz/instance/loops.video", "https://relay.loopsplatform.com/actor", "https://relay.fedi.buzz/instance/clips.example",
+  ]);
+  expect(videoServerRelays("clips.example")).toEqual(["https://relay.fedi.buzz/instance/clips.example"]);
   expect(videoServerRelays("none")).toEqual([]);
 });

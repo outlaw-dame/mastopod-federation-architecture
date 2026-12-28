@@ -370,6 +370,7 @@ import {
   ApRelaySubscriptionService,
   resolveRelayActorUrls,
   parseLitePubRelayActorUrls,
+  LOOPS_RELAY_ACTOR_URL,
   videoServerRelays,
 } from "./federation/relay/ApRelaySubscriptionService.js";
 import {
@@ -1918,7 +1919,8 @@ async function main() {
               return urls;
             },
           } : {}),
-          litePubRelayActorUrls: parseLitePubRelayActorUrls(process.env["AP_RELAY_ACTOR_URLS"]),
+          // Loops' relay is followed as an actor, like Loops servers do it.
+          litePubRelayActorUrls: [...parseLitePubRelayActorUrls(process.env["AP_RELAY_ACTOR_URLS"]), LOOPS_RELAY_ACTOR_URL],
           localActorUri: relayLocalActorUri,
           domain: config.domain,
           resubscribeIntervalMs: config.apRelayResubscribeIntervalMs,
