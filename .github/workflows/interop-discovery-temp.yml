@@ -54,7 +54,7 @@ jobs:
           setk('Database', 'Password', 'pw')
           setk('Database', 'Database', 'iceshrimp')
           setk('Security', 'Registrations', 'Open')
-          setk('Storage:Local', 'Path', '/tmp/media')
+          setk('Storage:Local', 'Path', '/tmp')
           setk('Security', 'AllowLocalIPv4', 'true')
           open('conf.ini', 'w').write(s)
           PY
@@ -62,7 +62,11 @@ jobs:
           docker run --rm --entrypoint sh "$img" -c 'ls /app; for b in /app/Iceshrimp.Backend ./Iceshrimp.Backend; do [ -x "$b" ] && "$b" --help; done' || true
           docker run --rm --network ish -v "$PWD/conf.ini:$cfg:ro" --entrypoint ./Iceshrimp.Backend "$img" --environment Production --migrate
           echo "== create-user (password redacted)"
-          docker run --rm --network ish -v "$PWD/conf.ini:$cfg:ro" --entrypoint ./Iceshrimp.Backend "$img" --environment Production --create-user interop 2>&1 | sed -E 's/(password[^A-Za-z0-9]*)[^ ]+/\1<redacted>/I' | tail -20
+          set +x
+          out=$(docker run --rm --network ish -v "$PWD/conf.ini:$cfg:ro" --entrypoint ./Iceshrimp.Backend "$img" --create-user interop --environment Production 2>&1)
+          pw=$(printf '%s\n' "$out" | sed -n 's/.*Password: *//p' | tr -d '[:space:]')
+          echo "::add-mask::$pw"
+          printf '%s\n' "$out" | grep -v Password | tail -5
           docker run -d --name ish --network ish -p 3000:3000 -v "$PWD/conf.ini:$cfg:ro" "$img"
           set +e
           set +x
@@ -74,6 +78,14 @@ jobs:
           curl -sS -i -H 'Content-Type: application/json' -H 'Host: iceshrimp.test' -d '{"username":"interop2","password":"interop-pass-123456"}' http://127.0.0.1:3000/api/iceshrimp/auth/register | head -40
           echo "== login"
           curl -sS -i -H 'Content-Type: application/json' -H 'Host: iceshrimp.test' -d '{"username":"interop2","password":"interop-pass-123456"}' http://127.0.0.1:3000/api/iceshrimp/auth/login | head -40
+          set +x
+          echo "== password grant"
+          app=$(curl -sS -H 'Host: iceshrimp.test' -H 'Content-Type: application/json' -d '{"client_name":"probe","redirect_uris":"urn:ietf:wg:oauth:2.0:oob","scopes":"read write follow"}' http://127.0.0.1:3000/api/v1/apps); echo "$app" | head -c 600; echo
+          cid=$(echo "$app" | python3 -c 'import sys,json;print(json.load(sys.stdin)["client_id"])')
+          cs=$(echo "$app" | python3 -c 'import sys,json;print(json.load(sys.stdin)["client_secret"])')
+          curl -sS -i -H 'Host: iceshrimp.test' -H 'Content-Type: application/json' -d "{\"grant_type\":\"password\",\"client_id\":\"$cid\",\"client_secret\":\"$cs\",\"username\":\"interop\",\"password\":\"$pw\",\"scope\":\"read write follow\"}" http://127.0.0.1:3000/oauth/token | sed -E 's/"access_token":"[^"]*"/"access_token":"<redacted>"/' | head -30
+          echo "== login as interop (web API)"
+          curl -sS -i -H 'Content-Type: application/json' -H 'Host: iceshrimp.test' -d "{\"username\":\"interop\",\"password\":\"$pw\"}" http://127.0.0.1:3000/api/iceshrimp/auth/login | sed -E 's/"token":"[^"]*"/"token":"<redacted>"/' | head -30
           echo "== app"
           app=$(curl -sS -H 'Host: iceshrimp.test' -H 'Content-Type: application/json' -d '{"client_name":"probe","redirect_uris":"urn:ietf:wg:oauth:2.0:oob","scopes":"read write follow"}' http://127.0.0.1:3000/api/v1/apps); echo "$app"
           cid=$(echo "$app" | python3 -c 'import sys,json;print(json.load(sys.stdin)["client_id"])') || true
@@ -111,5 +123,6 @@ jobs:
           echo "=== api"; ls app/api 2>/dev/null; grep -rln "api/v1/apps\|oauth/token\|/api/alpha" --include=*.py . | head -20
           echo "=== private-address check"; sed -n 5170,5245p app/utils.py
           echo "=== init-db"; sed -n 110,200p app/cli.py
-          echo "=== alpha routes"; grep -rhn "@bp.route('/api/alpha\|route(\"/api/alpha\|/api/alpha/" app/api | grep -E "user/login|post|comment|like|community/follow|site|resolve" | head -60
+          echo "=== alpha routes"; grep -rhoE "/api/alpha/[a-z_/<>:]+'[^)]*methods=\[[^]]*\]" app | sort -u | head -120
+          echo "=== debug use"; grep -rn "current_app.debug\|app.debug" --include=*.py app | head -20
           echo "=== federation env knobs"; grep -rn "os.environ.get('" config.py | head -80
