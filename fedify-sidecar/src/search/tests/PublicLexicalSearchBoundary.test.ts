@@ -45,6 +45,14 @@ describe('public lexical search boundary', () => {
     expect(backend.search.mock.calls[1]![0]).toMatchObject({ body: { search_after: [2, 1797000000000, 'withdrawn-private-id'] } });
   });
 
+  it('looks for a language under the code posts are indexed with', async () => {
+    const { service, backend } = fixture();
+    await service.search({ query: 'Papel', limit: 2, langs: ['pt-BR', 'nb', 'not a language'] });
+    expect(backend.search.mock.calls[0]![0]).toMatchObject({
+      body: { query: { bool: { filter: [{ term: { isDeleted: false } }, { terms: { langs: ['no', 'not a language', 'pt'] } }] } } },
+    });
+  });
+
   it('does not accept cross-query, tampered or expired cursors', async () => {
     const { service, backend, advance } = fixture();
     const request = { query: 'Papel', limit: 2 };

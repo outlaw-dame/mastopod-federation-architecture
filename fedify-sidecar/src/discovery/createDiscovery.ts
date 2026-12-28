@@ -18,6 +18,7 @@
  *   DISCOVERY_PAPER_FEED_SERVICES  DIDs of feed services run with this architecture, comma separated (default none)
  *   DISCOVERY_TRENDING_MIN_PEOPLE  different people a hashtag needs in a day to trend or be popular (default 5)
  *   DISCOVERY_TRENDING_BLOCKED_TAGS  hashtags never shown as trends, comma separated
+ *   DISCOVERY_REACTED_POSTS   false stops counting likes, boosts and links that pass through here; see ReactedPosts, OwnPosts and OwnLinks
  *   DISCOVERY_TOPIC_PICTURES  true also reads the picture of a post with few words; measure only logs what that costs (default off)
  *   DISCOVERY_TOPIC_MODEL     true sorts posts and hashtags without a telling hashtag with a language model (default off; see TopicModel),
  *                             and finds the pages that tell the same story (SameStory)
@@ -30,16 +31,21 @@ import { AccountConsentChecker, type ApReader, type AppViewGet, type DiscoveryCa
 import { AuthorPosts } from "./AuthorPosts.js";
 import { AccountProfiles, screenRefuses, type ProfileScreen } from "./AccountProfiles.js";
 import { BlueskyPopular } from "./BlueskyPopular.js";
+import { type BridgedReactions, type ListGet, nextPage, ListRefused } from "./BridgedReactions.js";
 import { NetworkSuggestions } from "./NetworkSuggestions.js";
 import { apActorSources, atActorSources, PeopleSearch } from "./PeopleSearch.js";
 import { PopularAccounts } from "./PopularAccounts.js";
 import { FediverseTrends, hostsNamed, trendServers } from "./FediverseTrends.js";
 import { FeedDirectory } from "./FeedDirectory.js";
-import { FeedPosts, type ViewerRead } from "./FeedPosts.js";
+import { FeedPosts, type ViewerRead, type SendFeedback } from "./FeedPosts.js";
 import { FollowLists } from "./FollowLists.js";
 import { PodcastEpisodes } from "./PodcastEpisodes.js";
 import { podcastSources, type PublicJson } from "./PodcastSources.js";
 import { type PopularPost, PopularPosts } from "./PopularPosts.js";
+import type { OwnLinks } from "./OwnLinks.js";
+import type { BridgedCopyStore } from "../search/aliases/BridgedCopyStore.js";
+import type { ReactedPosts } from "./ReactedPosts.js";
+import type { OwnFeeds } from "./OwnFeeds.js";
 import type { RelayFeedCounts } from "./RelayFeedCounts.js";
 import type { RelayPostCounts } from "./RelayPostCounts.js";
 import type { RelayTagCounts } from "./RelayTagCounts.js";
@@ -105,6 +111,27 @@ export function outsideJson(userAgent: string, screen: ProfileScreen | undefined
   };
 }
 
+/** Reads a public list that a post's own server gives, a page at a time, under the same rules as outsideJson. `mayAsk`: whether a server has requests left. */
+export function outsideList(userAgent: string, screen: ProfileScreen | undefined, mayAsk: (host: string) => Promise<boolean>, logger?: Logger): ListGet {
+  return async (url) => {
+    const { host } = new URL(url);
+    if (!await mayAsk(host)) throw new ListRefused(host);
+    const response = await safeGet(url, {
+      headers: { accept: "application/json", "user-agent": userAgent },
+      timeoutMs: TIMEOUT_MS,
+      maxBytes: MAX_JSON_BYTES,
+      maxRedirects: 0,
+      allowHop: async (hop) => !(await screenRefuses(screen, `${hop.origin}/`, logger)),
+    });
+    if (response?.statusCode !== 200 || response.truncated) throw new Error(`no answer from ${new URL(url).host}`);
+    return { body: JSON.parse(response.body.toString("utf8")), next: nextPage(response.link) };
+  };
+}
+
+/** The public AppView that the environment names. */
+export const discoveryAppView = (env: NodeJS.ProcessEnv, userAgent: string): AppViewGet =>
+  appViewGetter(env["DISCOVERY_APPVIEW_URL"] || env["AT_THREAD_BACKFILL_APPVIEW_URL"] || "https://public.api.bsky.app", userAgent);
+
 export function createDiscovery(options: {
   content: ContentSearch;
   ap: ApReader;
@@ -129,10 +156,25 @@ export function createDiscovery(options: {
   tagPostsRedis?: TagPostsRedis | null;
   /** The posts most people liked or reposted across the ATProto relays, for popular posts. */
   relayPosts?: Pick<RelayPostCounts, "top"> | null;
+  /** Posts people reacted to through this server, and what reads their counts from their own, for popular posts. */
+  reactedPosts?: { posts: Pick<ReactedPosts, "top" | "byOurs">; ap: ApReader } | null;
+  /** Where Bridgy put copies of fediverse posts on ATProto. */
+  bridgedCopies?: Pick<BridgedCopyStore, "getCopy"> | null;
+  /** How many reactions Bridgy carried from one network to the other. */
+  bridgedReactions?: Pick<BridgedReactions, "read"> | null;
+  /** Pages people on our own Pods share, for trending links and who is talking about a page. */
+  ownLinks?: Pick<OwnLinks, "top" | "posts"> | null;
+  /** Whether an actor is an account of a Pod here. */
+  isOurs?: (actorUri: string) => boolean;
   /** The feeds people on the ATProto relays like now, for trending feeds. */
   relayFeeds?: Pick<RelayFeedCounts, "rising"> | null;
+  /** Feeds published by accounts on our Pods, and whether an account is one of those. */
+  ownFeeds?: Pick<OwnFeeds, "list"> | null;
+  isOurAccount?: (did: string) => Promise<boolean>;
   /** Reads the AppView as an account hosted here, for a feed its reader asked to be known to. */
   readAsViewer?: ViewerRead | null;
+  /** Sends a reader's feedback to a feed's own server, signed as their account. */
+  sendFeedback?: SendFeedback | null;
   /** Has a popular post read from its author's server and passed on to search and the app. */
   bringPost?: (post: Pick<PopularPost, "protocol" | "uri">) => Promise<unknown>;
   /** Whether a post was read and passed on recently already. */
@@ -141,11 +183,8 @@ export function createDiscovery(options: {
   env?: NodeJS.ProcessEnv;
 }): SuggestionService {
   const env = options.env ?? process.env;
-  const appView = appViewGetter(
-    env["DISCOVERY_APPVIEW_URL"] || env["AT_THREAD_BACKFILL_APPVIEW_URL"] || "https://public.api.bsky.app",
-    options.userAgent,
-  );
-  const consent = new AccountConsentChecker({ ap: options.ap, appView, cache: options.cache, logger: options.logger });
+  const appView = discoveryAppView(env, options.userAgent);
+  const consent = new AccountConsentChecker({ ap: options.ap, appView, cache: options.cache, ...(options.isOurs ? { isOurs: options.isOurs } : {}), logger: options.logger });
   const profiles = new AccountProfiles({
     ap: options.ap,
     appView,
@@ -183,6 +222,7 @@ export function createDiscovery(options: {
     ? new TagPosts({
       redis: options.tagPostsRedis,
       relayPosts: options.relayTagPosts,
+      content: options.content,
       fediverse,
       consent,
       ...(options.profileScreen ? { screen: options.profileScreen } : {}),
@@ -210,6 +250,8 @@ export function createDiscovery(options: {
       appView,
       relayFeeds: options.relayFeeds,
       ...screen,
+      ownFeeds: options.ownFeeds,
+      isOurAccount: options.isOurAccount,
       paperServices: new Set((env["DISCOVERY_PAPER_FEED_SERVICES"] ?? "").split(",").map((did) => did.trim()).filter(Boolean)),
       logger: options.logger,
     })
@@ -219,6 +261,7 @@ export function createDiscovery(options: {
       redis: options.tagPostsRedis,
       appView,
       readAsViewer: options.readAsViewer,
+      sendFeedback: options.sendFeedback,
       ...screen,
       bring: options.bringPost,
       logger: options.logger,
@@ -285,10 +328,10 @@ export function createDiscovery(options: {
     tagPosts,
     authorPosts,
     linkPosts: options.tagPostsRedis && options.bringPost
-      ? new LinkPosts({ redis: options.tagPostsRedis, relayPosts: options.relayLinkPosts, fediverse, consent, ...(options.profileScreen ? { screen: options.profileScreen } : {}), bring: options.bringPost, ...(options.hasPost ? { has: options.hasPost } : {}), budgetMs, logger: options.logger })
+      ? new LinkPosts({ redis: options.tagPostsRedis, relayPosts: options.relayLinkPosts, fediverse, ownLinks: options.ownLinks, consent, ...(options.profileScreen ? { screen: options.profileScreen } : {}), bring: options.bringPost, ...(options.hasPost ? { has: options.hasPost } : {}), budgetMs, logger: options.logger })
       : null,
     trendingLinks: fediverse
-      ? new TrendingLinks({ fediverse, relayLinks: options.relayLinks, cache: options.cache, ...(options.profileScreen ? { screen: options.profileScreen } : {}), logger: options.logger })
+      ? new TrendingLinks({ fediverse, relayLinks: options.relayLinks, ownLinks: options.ownLinks, cache: options.cache, ...(options.profileScreen ? { screen: options.profileScreen } : {}), logger: options.logger })
       : null,
     sameStory: topics ? new SameStory({ cache: options.cache, process: sharedModelProcess(env), logger: options.logger }) : null,
     feeds,
@@ -300,6 +343,9 @@ export function createDiscovery(options: {
       consent,
       appView,
       relayPosts: options.relayPosts,
+      reacted: options.reactedPosts,
+      bridgedCopies: options.bridgedCopies,
+      bridgedReactions: options.bridgedReactions,
       fediverse,
       topics,
       ...(options.profileScreen ? { screen: options.profileScreen } : {}),

@@ -295,6 +295,13 @@ export const contentTermDecisions = new Counter({
   registers: [registry],
 });
 
+export const contentHarmPosts = new Counter({
+  name: "fedify_content_harm_posts_total",
+  help: "Public posts counted by the harm check, by source (ap, at, local) and outcome (read, suspect, asked, harmful, its kinds, left-out, unanswered, unread, skipped)",
+  labelNames: ["protocol", "outcome"] as const,
+  registers: [registry],
+});
+
 export const apRelayHydration = new Counter({
   name: "fedify_ap_relay_hydration_total",
   help: "Relay Announce{object: URL} hydration attempts by outcome (hydrated, skipped, rejected, error) and reason",
@@ -767,6 +774,7 @@ export const metrics = {
   inboundActivityPubActivities,
   federationBlockDecisions,
   contentTermDecisions,
+  contentHarmPosts,
   apRelayHydration,
   memoryApWebhookDeliveries,
   memoryAtWebhookEvents,

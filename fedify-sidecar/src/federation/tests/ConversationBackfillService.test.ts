@@ -18,6 +18,10 @@ function post(id: string, author: string, extra: Record<string, unknown> = {}): 
 
 class MemoryClaims implements ConversationBackfillClaims {
   threads = new Set<string>();
+  retries: string[] = [];
+  async retryThreadIn(key: string): Promise<void> {
+    this.retries.push(key);
+  }
   posts = new Map<string, KnownPost | null>();
   async claimThread(key: string): Promise<boolean> {
     if (this.threads.has(key)) return false;
@@ -343,6 +347,79 @@ describe("ConversationBackfillService", () => {
     expect(results[2]).toBeNull();
     // Another server is not held back.
     expect(await service.trigger({ deliveredPost: post("https://calm.example/1", "https://calm.example/u/c", { inReplyTo: "https://other.example/x" }) }, sink)).not.toBeNull();
+  });
+
+  it("reads the replies when the context lists only the first post", async () => {
+    const REPLY = "https://other.example/notes/9";
+    const { service, sink, published } = harness({
+      [ROOT]: post(ROOT, "https://root.example/u/root", { context: CONTEXT, replies: `${ROOT}/replies` }),
+      [CONTEXT]: { id: CONTEXT, type: "OrderedCollection", orderedItems: [ROOT] },
+      [`${ROOT}/replies`]: { id: `${ROOT}/replies`, type: "Collection", items: [REPLY] },
+      [REPLY]: post(REPLY, "https://other.example/u/o", { inReplyTo: ROOT }),
+    });
+    expect((await service.trigger({ postId: ROOT, includeNewThreads: true }, sink))?.routes).toEqual(["context", "replies"]);
+    expect(published.map((p) => p.id)).toEqual([ROOT, REPLY]);
+  });
+
+  it("reads each branch under a first post of ours by itself, from its highest post down", async () => {
+    const OURS = "https://local.example/notes/1";
+    const branch = (host: string) => ({ top: `https://${host}/1`, answer: `https://${host}/2` });
+    const [a, b] = [branch("a.example"), branch("b.example")];
+    const served = Object.fromEntries([a, b].flatMap(({ top, answer }) => [
+      [top, post(top, `${new URL(top).origin}/u`, { inReplyTo: OURS, replies: { id: `${top}/replies`, type: "Collection", items: [answer] } })],
+      [answer, post(answer, `${new URL(top).origin}/v`, { inReplyTo: top })],
+    ]));
+    const { service, sink, published } = harness(served);
+    // An answer deep in the branch still brings what its top post's server knows.
+    const low = post("https://c.example/3", "https://c.example/u", { inReplyTo: a.top });
+    expect((await service.trigger({ deliveredPost: low }, sink))?.threadKey).toBe(OURS);
+    await service.trigger({ postId: b.top, includeNewThreads: true }, sink);
+    expect(published.map((p) => p.id)).toEqual([a.top, a.answer, b.top, b.answer]);
+    expect(service.isLocal(OURS)).toBe(true);
+  });
+
+  it.each([["ours", "https://local.example/notes/1"], ["on another server", ROOT]])(
+    "reads the answers under every post on the way up, when the first post is %s",
+    async (_where, first) => {
+      const [middle, deep, sibling, under] = ["https://a.example/1", "https://b.example/2", "https://a.example/3", "https://b.example/4"] as const;
+      const replies = (id: string, items: string[]) => ({ replies: { id: `${id}/replies`, type: "Collection", items } });
+      const { service, sink, published } = harness({
+        [ROOT]: post(ROOT, "https://root.example/u", replies(ROOT, [middle])),
+        [middle]: post(middle, "https://a.example/u", { inReplyTo: first, ...replies(middle, [deep, sibling]) }),
+        [sibling]: post(sibling, "https://a.example/v", { inReplyTo: middle }),
+        [under]: post(under, "https://b.example/v", { inReplyTo: deep }),
+      });
+      await service.trigger({ deliveredPost: post(deep, "https://b.example/u", { inReplyTo: middle, ...replies(deep, [under]) }) }, sink);
+      const ids = published.map((p) => p.id);
+      expect(ids).toContain(sibling);
+      expect(ids).toContain(under);
+      expect(new Set(ids).size).toBe(ids.length);
+    },
+  );
+
+  it("lets a thread be read again soon when a server it needed didn't answer", async () => {
+    const root = post(ROOT, "https://root.example/u/root", { replies: `${ROOT}/replies` });
+    const down = harness({ [ROOT]: root, [`${ROOT}/replies`]: { status: 503 } });
+    await down.service.trigger({ postId: ROOT, includeNewThreads: true }, down.sink);
+    expect(down.claims.retries).toEqual([ROOT]);
+    const missing = harness({ [ROOT]: root });
+    await missing.service.trigger({ postId: ROOT, includeNewThreads: true }, missing.sink);
+    expect(missing.claims.retries).toEqual([]);
+  });
+
+  it("says which posts their own servers call deleted, and not those it merely can't find", async () => {
+    const [gone, tomb, lost] = ["https://a.example/1", "https://a.example/2", "https://a.example/3"];
+    const { service, sink } = harness({ [gone!]: { status: 410 }, [tomb!]: { id: tomb, type: "Tombstone" } });
+    const told: string[] = [];
+    for (const id of [gone, tomb, lost]) await service.readPost(id!, { ...sink, gone: async (uri) => { told.push(uri); } });
+    expect(told).toEqual([gone, tomb]);
+  });
+
+  it("tells who asked when no pass could start", async () => {
+    const { service, sink } = harness({}, { limits: { maxConcurrentPasses: 0 } });
+    let busy = 0;
+    await service.trigger({ postId: ROOT, onBusy: () => { busy++; } }, sink);
+    expect(busy).toBe(1);
   });
 
   it("skips extra passes beyond the concurrency limit", async () => {

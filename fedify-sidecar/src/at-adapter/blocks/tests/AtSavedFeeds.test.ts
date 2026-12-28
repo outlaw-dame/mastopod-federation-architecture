@@ -148,6 +148,25 @@ describe("saved feeds through the service", () => {
     expect(v2.items.some((item: any) => item.value === FEED && item.pinned === true)).toBe(true);
   });
 
+  it("tells of each feed newly followed, from Paper or a Bluesky app, but not of an app's first list", async () => {
+    const store = new InMemoryAtActorPreferencesStore();
+    const onFeedFollowed = vi.fn();
+    const prefs = new AtActorPreferencesService({ store, identityRepo, onFeedFollowed });
+    const caller = { canonicalAccountId: binding.canonicalAccountId, did: ALICE, scope: "full" as const };
+    const list = (...values: string[]) => [{ $type: SAVED_FEEDS_PREF_V2, items: values.map((value, id) => ({ id: String(id), type: savedFeedTypeOf(value), value, pinned: true })) }];
+    await prefs.putPreferences(caller, list("following", FEED));
+    expect(onFeedFollowed).not.toHaveBeenCalled();
+    await prefs.putPreferences(caller, list("following", FEED, FEED2, LIST));
+    expect(onFeedFollowed.mock.calls).toEqual([[ALICE, FEED2]]);
+    await prefs.updateSavedFeed(binding.canonicalAccountId, { type: "feed", value: FEED2, pinned: false });
+    await prefs.updateSavedFeed(binding.canonicalAccountId, { type: "feed", value: FEED, remove: true });
+    expect(onFeedFollowed).toHaveBeenCalledTimes(1);
+    onFeedFollowed.mockImplementation(() => { throw new Error("no counts"); });
+    const { changed } = await prefs.updateSavedFeed(binding.canonicalAccountId, { type: "feed", value: FEED, pinned: true });
+    expect(changed).toBe(true);
+    expect(onFeedFollowed).toHaveBeenLastCalledWith(ALICE, FEED);
+  });
+
   it("refuses bad changes and unknown accounts", async () => {
     const { prefs } = service();
     await expect(prefs.updateSavedFeed(binding.canonicalAccountId, { type: "feed", value: "nope", pinned: true })).rejects.toMatchObject({ status: 400 });

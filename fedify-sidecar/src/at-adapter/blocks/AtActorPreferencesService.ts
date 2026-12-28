@@ -162,6 +162,8 @@ export interface AtActorPreferencesServiceDeps {
     getByAtprotoDid(did: string): Promise<IdentityBinding | null>;
   };
   notifier?: AtBlockChangeNotifier;
+  /** Told of each feed that an account newly saves (follows), for trending feeds. */
+  onFeedFollowed?: (did: string, uri: string) => void;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
   now?: () => Date;
   /** Defaults only for a previously uninitialized account preference record. */
@@ -362,10 +364,11 @@ export class AtActorPreferencesService {
     // In the same per-account queue as the Pod's changes, so a saved-feed or labeler change that read the
     // preferences before this write can't put the older list back over it.
     await this.serialized(binding.atprotoDid, async () => {
-      const kept = caller.scope === 'full'
-        ? []
-        : ((await this.deps.store.get(binding.atprotoDid)) ?? []).filter((pref) => !visibleTo(caller.scope, pref));
+      const before = await this.deps.store.get(binding.atprotoDid);
+      const kept = caller.scope === 'full' ? [] : (before ?? []).filter((pref) => !visibleTo(caller.scope, pref));
       await this.deps.store.put(binding.atprotoDid, [...kept, ...(await this.guardAdultContent(binding.atprotoDid, next))]);
+      // An app's first list holds the feeds it gives everyone, which nobody chose.
+      if (before && savedFeedsOf(before).stored) this.tellFollowed(binding.atprotoDid, savedFeedsOf(before).items, savedFeedsOf(next).items);
     });
     await this.announce(binding);
   }
@@ -516,8 +519,20 @@ export class AtActorPreferencesService {
       }
       if (!applied) return { did, items: savedFeedsOf(current).items, changed: false };
       await this.deps.store.put(did, validatePreferences(applied.preferences));
+      this.tellFollowed(did, savedFeedsOf(current).items, applied.items);
       return { did, items: applied.items, changed: true };
     });
+  }
+
+  /** Never throws: a count that fails doesn't undo a saved feed. */
+  private tellFollowed(did: string, before: readonly SavedFeed[], after: readonly SavedFeed[]): void {
+    if (!this.deps.onFeedFollowed) return;
+    const known = new Set(before.map(({ value }) => value));
+    try {
+      for (const { type, value } of after) if (type === 'feed' && !known.has(value)) this.deps.onFeedFollowed(did, value);
+    } catch (error) {
+      this.deps.logger?.warn('[at-preferences] could not count a followed feed', { error: errorMessage(error) });
+    }
   }
 
   private readonly queues = new Map<string, Promise<unknown>>();

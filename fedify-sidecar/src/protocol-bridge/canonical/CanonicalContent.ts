@@ -66,6 +66,19 @@ export interface CanonicalAttachment {
    * on a video attachment; Mastodon shows any silent video as "gifv".
    */
   presentation?: "gif" | null;
+  /**
+   * Captions of a video or a transcript of a sound, as WebVTT files.
+   * ActivityPub: PeerTube's `subtitleLanguage`. Bluesky: app.bsky.embed.video `captions`.
+   */
+  captions?: readonly CanonicalCaptions[] | null;
+}
+
+export interface CanonicalCaptions {
+  /** BCP 47, e.g. "pt-BR". */
+  language: string;
+  url: string;
+  /** Made by a machine and not checked by a person. */
+  automatic?: boolean;
 }
 
 export interface CanonicalLinkPreview {

@@ -26,6 +26,7 @@ import type { RelayTagPosts } from "../../discovery/RelayTagPosts.js";
 import { RelevanceAtFirehosePrefilter } from "./AtFirehosePrefilter.js";
 import { RedisAtCrossSourceCommitDedupe } from "./AtCrossSourceCommitDedupe.js";
 import { AtIngressRuntime, type AtIngressRuntimeConfig, type AtIngressRuntimeLogger } from "./AtIngressRuntime.js";
+import { AtRelaySelector, RedisAtRelayStore } from "./AtRelaySelector.js";
 import { HttpAtIdentityResolver, type HttpAtIdentityResolverOptions } from "./HttpAtIdentityResolver.js";
 import { HttpAtSyncRebuilder, type HttpAtSyncRebuilderOptions } from "./HttpAtSyncRebuilder.js";
 import { AtIngressGapRecovery, type AtGapRecoveryRedis } from "./AtIngressGapRecovery.js";
@@ -85,6 +86,13 @@ export interface AtExternalFirehoseBootstrapOptions {
    * false; has no effect when every frame is relevant (AT_INGRESS_RELEVANCE=all).
    */
   prefilter?: boolean;
+  /**
+   * Listen to one relay at a time, with the others as backups. On unless
+   * false, which connects to every relay at once.
+   */
+  singleRelay?: boolean;
+  /** How long the relay in use may send nothing before a backup takes over (default 60 s). */
+  relayIdleMs?: number;
   /**
    * Repo re-syncs run in the background, so one slow PDS can't hold up other
    * accounts. On unless enabled is false, which runs new ones in place
@@ -233,6 +241,7 @@ export function buildAtExternalFirehoseBootstrap(
       claims: new RedisAtThreadBackfillClaims(threadRedis as AtThreadBackfillRedis),
       publish: (post) => verifier.publishThreadPost(post),
       ...(settings.isLocalDid ? { isLocalDid: settings.isLocalDid } : {}),
+      onBusy: (uri) => void options.conversationRecheck?.scheduleSoon("at", uri),
       ...(settings.limits ? { limits: settings.limits } : {}),
       ...(settings.onEvent ? { onEvent: settings.onEvent } : {}),
     });
@@ -240,15 +249,28 @@ export function buildAtExternalFirehoseBootstrap(
     verifier.setThreadBackfill(backfill);
     if (options.conversationRecheck) {
       const recheck = options.conversationRecheck;
-      recheck.register("at", (uri) => backfill.triggerFromRoot(uri));
+      recheck.register("at", (uri) => backfill.open(uri));
       verifier.setConversationRecheck((uri) => void recheck.schedule("at", uri));
     }
   }
+  const relays = options.runtimeConfig.sources.filter((source) => source.sourceType === "relay");
+  const relaySelector = options.singleRelay !== false && relays.length > 1
+    ? new AtRelaySelector({
+      relays,
+      consumer: firehoseConsumer,
+      store: new RedisAtRelayStore(options.redis),
+      // What followed accounts posted while no relay was connected.
+      onSwitched: (relay) => gapRecovery?.require(relay.url),
+      ...(options.relayIdleMs ? { idleMs: options.relayIdleMs } : {}),
+      ...(options.logger ? { logger: options.logger } : {}),
+    })
+    : undefined;
   const runtime = new AtIngressRuntime({
     config: options.runtimeConfig,
     firehoseConsumer,
     verifier,
     resyncWorker,
+    ...(relaySelector ? { relaySelector } : {}),
     logger: options.logger,
   });
 

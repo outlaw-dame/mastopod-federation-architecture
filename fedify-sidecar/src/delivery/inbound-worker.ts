@@ -49,6 +49,7 @@ import type {
   VerifiedOriginPost,
 } from "../federation/conversation-backfill/ConversationBackfillService.js";
 import { verifyOriginPost } from "../federation/conversation-backfill/ConversationBackfillService.js";
+import type { PodCounts } from "../discovery/CountsRefresh.js";
 import { extractQuoteUri, readOriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
 import type { ConversationRecheck } from "../federation/conversation-backfill/ConversationRecheck.js";
 import type { OriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
@@ -158,6 +159,8 @@ export interface InboundWorkerConfig {
   atProjection?: {
     projectToCanonical(activity: unknown, actorUri: string): Promise<unknown>;
   };
+  /** Told once of every activity a remote account sent here, relays left out (discovery/ReactedPosts). Never throws. */
+  onReceived?: (activity: Record<string, unknown>, actorUri: string) => void;
   /**
    * Optional injectable canonical event publisher.
    * When provided, called (fault-isolated) after AT projection attempt.
@@ -769,8 +772,13 @@ export class InboundWorker {
     // The later look at a first post: its thread, as when someone opens it.
     const backfill = config.conversationBackfillService;
     if (config.conversationRecheck && backfill) {
-      config.conversationRecheck.register("ap", (postId) =>
-        backfill.trigger({ postId, includeNewThreads: true }, this.conversationBackfillSink(`recheck:${postId}`)));
+      const recheck = config.conversationRecheck;
+      recheck.register("ap", async (postId) => {
+        const result = await backfill.trigger({ postId, includeNewThreads: true }, this.conversationBackfillSink(`recheck:${postId}`));
+        // A reply in a conversation that starts here, whose first pass had to wait, gets its later look as well.
+        if (result?.threadKey && result.threadKey !== postId && backfill.isLocal(result.threadKey)) void recheck.schedule("ap", postId);
+        return result;
+      });
     }
   }
 
@@ -1912,6 +1920,10 @@ export class InboundWorker {
 
       // Steps 6-6.9 are provider-wide: once per activity, however many local inboxes receive it.
       if (await shouldRunProviderEffects()) {
+        // A relay's Announce passes a post on; it isn't someone's boost.
+        if (!this.isSubscribedRelayActor(verifiedActorUri) && !this.isHashtagRelayActor(verifiedActorUri)) {
+          this.config.onReceived?.(activity, verifiedActorUri);
+        }
         // Step 5.9: a subscribed relay actor may deliver to a shared or user
         // inbox rather than the relay actor's own; hydrate its Announces too.
         const relayResult = this.isSubscribedRelayActor(verifiedActorUri)
@@ -2576,7 +2588,12 @@ export class InboundWorker {
       }
     }
     if (!input) return;
-    service.trigger(input, this.conversationBackfillSink(envelopeId)).catch((err: unknown) => {
+    const recheck = this.config.conversationRecheck;
+    const id = input.postId ?? (input.deliveredPost!["id"] as string);
+    service.trigger({ ...input, onBusy: () => void recheck?.scheduleSoon("ap", id) }, this.conversationBackfillSink(envelopeId)).then((result) => {
+      // In a conversation that starts here, what others answer to this reply isn't delivered to us either.
+      if (result?.threadKey && input!.deliveredPost && service.isLocal(result.threadKey)) void recheck?.schedule("ap", id);
+    }).catch((err: unknown) => {
       logger.warn("[conversation-backfill] pass error (swallowed)", {
         envelopeId,
         error: err instanceof Error ? err.message : String(err),
@@ -2623,6 +2640,7 @@ export class InboundWorker {
         // Memory shows threads from its own store: the post and its origin's counts go there too.
         await this.forwardToMemory(create, { requestId, source: "conversation-backfill", counts: post.counts });
       },
+      gone: (objectId: string) => this.passGone(objectId),
     };
   }
 
@@ -2643,7 +2661,7 @@ export class InboundWorker {
     if (url.protocol !== "https:" || postId.length > 3072 || url.username || url.password) return "invalid";
     url.hash = "";
     const id = url.href;
-    service.trigger({ postId: id, includeNewThreads: true }, this.conversationBackfillSink(`open:${id}`)).catch((err: unknown) => {
+    service.trigger({ postId: id, includeNewThreads: true, onBusy: () => void this.config.conversationRecheck?.scheduleSoon("ap", id) }, this.conversationBackfillSink(`open:${id}`)).catch((err: unknown) => {
       logger.warn("[conversation-backfill] thread refresh error (swallowed)", {
         postId: id,
         error: err instanceof Error ? err.message : String(err),
@@ -2657,6 +2675,40 @@ export class InboundWorker {
     return (await this.config.conversationBackfillService?.readPost(postId, this.conversationBackfillSink(`popular:${postId}`))) ?? false;
   }
 
+  /**
+   * A post of one of our Pods, read from it, with what it collected there: for Memory only, since our own posts reach
+   * search as they are committed. `onlyIfKnown`: just the counts, for a post Memory has, which can then be from any
+   * server. True when Memory took it.
+   */
+  async passOwnPost(post: Record<string, unknown>, counts: PodCounts, options: { onlyIfKnown: boolean }): Promise<boolean> {
+    const verdict = typeof post["id"] === "string" ? verifyOriginPost(post["id"], post) : null;
+    if (options.onlyIfKnown) {
+      // A Pod keeps no audience on a post that an app sent without its Create. It was read without any rights, and only
+      // the counts of a post Memory shows already are sent, so not saying is no reason to leave it out; a narrower audience is.
+      const unaddressed = verdict?.ok === false && verdict.reason === "not-public" && post["to"] === undefined && post["cc"] === undefined;
+      if (!verdict?.ok && !unaddressed) return false;
+      const { id, type, attributedTo, updated } = post;
+      return this.forwardToMemory({ type: "Create", object: { id, type, attributedTo, ...(typeof updated === "string" ? { updated } : {}) } }, { requestId: `counts:${String(id)}`, source: "own-post", counts, onlyIfKnown: true });
+    }
+    if (!verdict?.ok) return false;
+    const requestId = `own:${verdict.post.objectId}`;
+    if (await this.conversationBackfillSink(requestId).screen(verdict.post)) return false;
+    return this.forwardToMemory(originFetchedCreate(verdict.post), { requestId, source: "own-post", counts });
+  }
+
+  /**
+   * A post its own server says was deleted. Memory, which asks that server itself, answers whose it was when it has the
+   * post; search then lets go of it too, since it takes a deletion only from the author.
+   */
+  async passGone(postId: string): Promise<void> {
+    let author: unknown;
+    await this.forwardToMemory({ type: "Delete", object: postId }, { requestId: `gone:${postId}`, source: "gone", onAnswer: (answer) => { author = answer["author"]; } });
+    const host = httpsHost(postId);
+    if (typeof author !== "string" || !host || httpsHost(author) !== host) return;
+    await this.publishContentRemovalTombstone(
+      { type: "Delete", id: `urn:fedify-sidecar:gone:${createHash("sha256").update(postId).digest("hex")}`, object: postId }, author, `gone:${postId}`);
+  }
+
   /** Whether readPost, or a backfill, passed a post on recently. */
   async passedOn(postId: string): Promise<boolean> {
     return (await this.config.conversationBackfillService?.passedOn(postId)) ?? false;
@@ -2668,12 +2720,12 @@ export class InboundWorker {
    */
   private async forwardToMemory(
     activity: Record<string, unknown>,
-    options: { requestId: string; source: string; counts?: ReturnType<typeof readOriginEngagementCounts> },
-  ): Promise<void> {
+    options: { requestId: string; source: string; counts?: PodCounts | null; onlyIfKnown?: boolean; onAnswer?: (answer: Record<string, unknown>) => void },
+  ): Promise<boolean> {
     const url = this.config.apRemoteWebhookUrl;
     const secret = this.config.apRemoteWebhookSecret ?? "";
     // Never forward without a real shared secret (index.ts checks this at startup too).
-    if (!url || secret.length < MIN_AP_BRIDGE_SECRET_LENGTH) return;
+    if (!url || secret.length < MIN_AP_BRIDGE_SECRET_LENGTH) return false;
     try {
       const headers: Record<string, string> = {
         "content-type": "application/json",
@@ -2685,6 +2737,8 @@ export class InboundWorker {
       if (options.counts) {
         headers["x-origin-counts"] = JSON.stringify({ ...options.counts, readAt: new Date().toISOString() });
       }
+      // Memory then takes the counts of a post it has, and leaves any other alone.
+      if (options.onlyIfKnown) headers["x-counts-only"] = "1";
       const webhookResponse = await request(url, {
         method: "POST",
         headers,
@@ -2692,16 +2746,21 @@ export class InboundWorker {
         bodyTimeout: 5000,
         headersTimeout: 5000,
       });
-      releaseUndiciBody(webhookResponse.body);
       const ok = webhookResponse.statusCode >= 200 && webhookResponse.statusCode < 300;
+      if (ok && options.onAnswer) {
+        const answer: unknown = await webhookResponse.body.json().catch(() => null);
+        if (answer && typeof answer === "object") options.onAnswer(answer as Record<string, unknown>);
+      } else releaseUndiciBody(webhookResponse.body);
       metrics.memoryApWebhookDeliveries.inc({ outcome: ok ? "delivered" : "refused" });
       if (!ok) {
         // A wrong address or secret answers 404/401 rather than failing to connect: say so.
         logger.warn("Memory AP webhook refused a post", { requestId: options.requestId, status: webhookResponse.statusCode });
       }
+      return ok;
     } catch (err: any) {
       metrics.memoryApWebhookDeliveries.inc({ outcome: "failed" });
       logger.warn("Failed to forward a post to memory AP webhook", { requestId: options.requestId, error: err?.message ?? String(err) });
+      return false;
     }
   }
 

@@ -1,5 +1,5 @@
 /**
- * GET /internal/admin/content-terms   mode, term count, and what each term caught or would catch
+ * GET /internal/admin/content-terms   mode, term count, what each term caught or would catch, and the harm check's counts
  * (MRF admin token, bearer; private network only, like the other /internal/admin routes).
  */
 import { timingSafeEqual } from "node:crypto";
@@ -27,6 +27,7 @@ export function registerContentTermAdminRoutes(
     const report = await screen.report();
     return reply.send({
       ...report,
+      harm: await screen.harmReport(),
       alwaysRejectTerms: screen.filter.terms.filter((term) => term.tier === "always").length,
     });
   });

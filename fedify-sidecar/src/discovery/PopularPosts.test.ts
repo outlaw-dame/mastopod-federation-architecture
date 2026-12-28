@@ -6,7 +6,7 @@ import { onePerPerson, rankTogether, topicKey } from "./CrossNetwork.js";
 import { FediverseTrends, type FediversePost, parseTrendPosts, parseTrendTags, trendServers } from "./FediverseTrends.js";
 import { KeptList } from "./KeptList.js";
 import { detectLanguage, languageCodes, mainLanguages, readersFirst } from "./Languages.js";
-import { heat, PopularPosts, reach } from "./PopularPosts.js";
+import { heat, onBothNetworks, PopularPosts, reach } from "./PopularPosts.js";
 import { hasEngagementCreateOp, RelayPostCounts, subjectsInBlocks, writtenAt } from "./RelayPostCounts.js";
 import { languagesInBlocks, RelayTagCounts } from "./RelayTagCounts.js";
 import { DEFAULT_TOPIC_TAGS } from "./TopicSample.js";
@@ -269,21 +269,33 @@ describe("popular posts", () => {
     uri, likeCount, repostCount: 0, labels: [], author: { did: uri.split("/")[2], handle: "x.example", labels: [], ...author },
     record: { text: "", createdAt: new Date(NOW - 2 * HOUR).toISOString(), ...record }, ...extra,
   });
-  const setup = (options: { served?: FediversePost[]; views?: any[]; hits?: any[]; refuse?: string[]; blocked?: string[]; topics?: any }) => {
+  const setup = (options: { served?: FediversePost[]; views?: any[]; hits?: any[]; refuse?: string[]; blocked?: string[]; topics?: any; own?: Record<string, any>; reactedTo?: string[]; logger?: any; budgetMs?: number; copies?: Record<string, string>; byOurs?: Record<string, number>; shared?: (atUri: string, apUri: string) => Promise<any> }) => {
     const views = options.views ?? [];
     const appView = vi.fn(async (_method: string, params: Record<string, string | string[]>) => ({ posts: views.filter((v) => params["uris"]!.includes(v.uri)) }));
-    const check = async (id: string) => (options.refuse?.includes(id) ? { ok: false, reason: "opt_out_tag" } : { ok: true, account: {} }) as any;
-    const search = vi.fn(async (_params: { index: string; body: Record<string, any> }) => ({ body: { hits: { hits: (options.hits ?? []).map((_source) => ({ _source })) } } }));
+    const check = vi.fn(async (id: string, _options?: { ours?: boolean }) => (options.refuse?.includes(id) ? { ok: false, reason: "opt_out_tag" } : { ok: true, account: {} }) as any);
+    // Like the index: by stated likes, or by address.
+    const search = vi.fn(async ({ body }: { index: string; body: Record<string, any> }) => {
+      const uris = body["query"].bool.filter.find((f: any) => f.terms)?.terms["ap.objectUri"];
+      const hits = (options.hits ?? []).filter((doc) => uris ? uris.includes(doc.ap.objectUri) : (doc.engagement?.likeCount ?? 0) >= 5);
+      return { body: { hits: { hits: hits.map((_source) => ({ _source })) } } };
+    });
+    const read = vi.fn(async ({ url }: { url: string }) => options.own?.[url]
+      ? { ok: true as const, body: options.own[url], finalUrl: url } : { ok: false as const, status: options.own?.[url] === null ? 502 : 404, reason: "remote-status" });
     const bring = vi.fn(async () => undefined);
     const cache = memoryCache();
     const popular = new PopularPosts({
       content: { search }, cache, consent: { checkActor: check, checkDid: check }, appView, bring, now: () => NOW,
       fediverse: { posts: async () => options.served ?? [] },
-      relayPosts: { top: async () => views.map((v) => ({ uri: v.uri, people: v.likeCount })) },
+      relayPosts: { top: async () => views.filter((v) => !Object.values(options.copies ?? {}).includes(v.uri)).map((v) => ({ uri: v.uri, people: v.likeCount })) },
       screen: { isDomainBlocked: async (host) => options.blocked?.includes(host) ?? false },
       topics: options.topics,
+      reacted: { posts: { top: async () => options.reactedTo ?? Object.keys(options.own ?? {}), byOurs: async () => new Map(Object.entries(options.byOurs ?? {})) }, ap: { fetch: read } },
+      bridgedCopies: { getCopy: async ({ id }) => options.copies?.[id] ? { protocol: "at", uri: options.copies[id] } : null },
+      bridgedReactions: options.shared ? { read: options.shared } : null,
+      logger: options.logger,
+      budgetMs: options.budgetMs,
     });
-    return { popular, appView, bring, search, cache };
+    return { popular, appView, bring, search, cache, check, read };
   };
 
   it("alternates the networks by place, sorts into categories, and has the posts read", async () => {
@@ -346,6 +358,140 @@ describe("popular posts", () => {
       views: [view(native, 100), view(copyOfAda, 500, {}, { bridgyOriginalUrl: "https://a.example/@ada/1" }, { handle: "ada.a.example.ap.brid.gy" })],
     });
     expect((await popular.list(10)).map((p) => [p.uri, p.networks])).toEqual([["https://a.example/ada/1", ["ap", "at"]], [native, ["ap", "at"]]]);
+  });
+
+  it("adds up what a post and its copy collected, and counts our own accounts, who react on both, once", async () => {
+    expect(onBothNetworks({ shares: 60, talk: 2 }, { shares: 40, talk: 3 }, { shares: 5, talk: 1 })).toEqual({ shares: 95, talk: 4 });
+    // The index already added the copy's counts: they aren't added again.
+    expect(onBothNetworks({ shares: 100, talk: 0, alone: { shares: 60, talk: 0 } }, { shares: 40, talk: 0 }, { shares: 5, talk: 0 })).toEqual({ shares: 95, talk: 0 });
+    // Reactions seen here that were taken back since never make it less than one network counts.
+    expect(onBothNetworks({ shares: 3, talk: 0 }, { shares: 2, talk: 0 }, { shares: 9, talk: 0 })).toEqual({ shares: 3, talk: 0 });
+
+    // A copy too small to be found by itself, on a post whose web address nobody gave: 60 and 40 come before 97, 60 and 35 after it.
+    const copy = atUri(did("c"), 2, 3);
+    const options = {
+      served: [ap("high", 97), ap("low", 90)], copies: { "https://c.example/1": copy },
+      hits: [{ ap: { objectUri: "https://c.example/1" }, author: { apUri: "https://c.example/u" }, createdAt: new Date(NOW - 2 * HOUR).toISOString(),
+        engagement: { likeCount: 60 }, text: "" }],
+      views: [view(copy, 40, {}, { bridgyOriginalUrl: "https://c.example/@u/1" }, { handle: "u.c.example.ap.brid.gy" })],
+    };
+    const order = async (more: object) => (await setup({ ...options, ...more }).popular.list(10)).map((p) => p.uri);
+    expect(await order({})).toEqual(["https://c.example/1", "https://a.example/high/1", "https://a.example/low/1"]);
+    expect(await order({ byOurs: { "https://c.example/1": 5 } })).toEqual(["https://a.example/high/1", "https://c.example/1", "https://a.example/low/1"]);
+  });
+
+  it("counts those whose likes Bridgy carried over once, whichever way the post was copied", async () => {
+    const [copy, native] = [atUri(did("c"), 2, 3), atUri(did("n"), 2, 4)];
+    const copyOfNative = `https://bsky.brid.gy/convert/ap/${native}`;
+    const options = {
+      served: [ap("high", 97), ap("low", 90), ap("both", 60), ap("copy", 50, 2, { uri: copyOfNative, actorUri: `https://bsky.brid.gy/ap/${did("n")}` })],
+      copies: { "https://a.example/both/1": copy },
+      views: [view(copy, 40, {}, {}, { handle: "both.a.example.ap.brid.gy" }), view(native, 60), view(atUri(did("m"), 2, 5), 100)],
+    };
+    const order = async (shared?: (at: string, ap: string) => Promise<any>, more = {}) => (await setup({ ...options, ...more, shared }).popular.list(10)).map((p) => p.uri.split("/")[p.protocol === "ap" ? 3 : 2]);
+    expect(await order()).toEqual(["both", did("n"), "high", did("m"), "low"]);
+    const read = vi.fn(async (_at: string, _ap: string) => ({ likes: 6, shares: 5, replies: 0 }));
+    expect(await order(read)).toEqual(["high", did("m"), "low", did("n"), "both"]);
+    expect(read.mock.calls).toEqual(expect.arrayContaining([[copy, "https://a.example/both/1"], [native, copyOfNative]]));
+    // One that can't be read, or not in time, leaves the counts added up.
+    expect(await order(async () => ({ likes: null, shares: null, replies: null }))).toEqual(["both", did("n"), "high", did("m"), "low"]);
+    expect(await order(() => new Promise(() => undefined), { budgetMs: 200 })).toEqual(["both", did("n"), "high", did("m"), "low"]);
+  });
+
+  it("holds back a post whose copy has a label, or whose copy's labels can't be read", async () => {
+    const copy = atUri(did("c"), 2, 3);
+    const options = { served: [ap("ada", 60), ap("ben", 20)], copies: { "https://a.example/ada/1": copy } };
+    const labelled = setup({ ...options, views: [view(copy, 5, { labels: [{ val: "porn" }] }, { bridgyOriginalUrl: "https://a.example/@ada/1" }, { handle: "ada.a.example.ap.brid.gy" })] });
+    expect((await labelled.popular.list(10)).map((p) => p.uri)).toEqual(["https://a.example/ben/1"]);
+    const down = setup(options);
+    down.appView.mockRejectedValue(new Error("503"));
+    expect((await down.popular.list(10)).map((p) => p.uri)).toEqual(["https://a.example/ben/1"]);
+  });
+
+  describe("made on a Pod here", () => {
+    const POD = "https://pod.example";
+    const people = (n: number, host = POD) => Array.from({ length: n }, (_, i) => `${host}/person${i}`);
+    /** A post as a Pod serves it: its likes and boosts are collections of their own, made when the first comes in. */
+    const pod = (name: string, reactions: { likes?: string[]; shares?: string[]; replies?: string[] }) => {
+      const uri = `${POD}/${name}/data/1`;
+      const own: Record<string, any> = { [uri]: { id: uri, type: "Note" } };
+      for (const [kind, items] of Object.entries(reactions)) {
+        own[uri][kind] = `${uri}/${kind}`;
+        own[`${uri}/${kind}`] = { id: `${uri}/${kind}`, type: "Collection", items: items.length === 1 ? items[0] : items, totalItems: items.length };
+      }
+      const hit = (extra: Record<string, unknown> = {}) => ({
+        ap: { objectUri: uri }, author: { apUri: `${POD}/${name}` }, sourceKind: "local", createdAt: new Date(NOW - HOUR).toISOString(),
+        engagement: { likeCount: 0, repostCount: 0, replyCount: 0 }, text: "", ...extra,
+      });
+      return { uri, own, hit };
+    };
+
+    it("counts with the likes and boosts it has now, on the same terms as any other", async () => {
+      const [liked, few] = [pod("ana", { likes: people(40), shares: people(5, "https://m.example"), replies: people(3) }), pod("bo", { likes: people(4) })];
+      const info = vi.fn();
+      const { popular, check } = setup({
+        served: [ap("ada", 60, 1), ap("ben", 20, 1)], own: { ...liked.own, ...few.own }, hits: [liked.hit(), few.hit()], logger: { info, warn: vi.fn() },
+      });
+      expect((await popular.list(10)).map((p) => p.uri)).toEqual(["https://a.example/ada/1", liked.uri, "https://a.example/ben/1"]);
+      expect(check).toHaveBeenCalledWith(`${POD}/ana`, { ours: true });
+      expect(check).toHaveBeenCalledWith("https://a.example/ada", {});
+      expect(info).toHaveBeenCalledWith("discovery: popular posts built", { ap: 3, at: 0, ours: 1, reactedTo: 2, countsRead: 2 });
+    });
+
+    it("shows only what the public index has, and asks for nothing when nobody reacted", async () => {
+      const hidden = pod("ana", { likes: people(40) });
+      const { popular, read } = setup({ served: [ap("ada", 60)], own: hidden.own, hits: [] });
+      expect((await popular.list(10)).map((p) => p.uri)).toEqual(["https://a.example/ada/1"]);
+      expect(read).not.toHaveBeenCalled();
+      const quiet = setup({ served: [ap("ada", 60)], hits: [] });
+      await quiet.popular.list(10);
+      expect(quiet.search).toHaveBeenCalledTimes(1);
+    });
+
+    it("is one post when it is on ATProto too, and nobody who reacted on both counts twice", async () => {
+      const post = pod("ana", { likes: [...people(3), ...people(2, "https://m.example")] });
+      const other = atUri(did("a"), 1);
+      const both = setup({ own: post.own, hits: [post.hit({ at: { uri: other } })], views: [view(other, 4, { replyCount: 1 })], served: [ap("six", 7, 1), ap("five", 5, 1)] });
+      // 4 on ATProto, where our 3 may be among them, and 2 of other servers: 6 and a reply. Never 9.
+      expect((await both.popular.list(10)).map((p) => [p.uri, p.networks])).toEqual([["https://a.example/six/1", ["ap"]], [post.uri, ["ap", "at"]], ["https://a.example/five/1", ["ap"]]]);
+
+      const labelled = setup({ own: post.own, hits: [post.hit({ at: { uri: other } })], views: [view(other, 4, { labels: [{ val: "porn" }] })] });
+      expect(await labelled.popular.list(10)).toEqual([]);
+      // Someone else's ATProto post that has a fediverse copy is still ranked on ATProto.
+      const theirs = setup({ own: post.own, hits: [post.hit({ at: { uri: other }, sourceKind: "remote" })], views: [view(other, 90)] });
+      expect((await theirs.popular.list(10)).map((p) => p.uri)).toEqual([other]);
+    });
+
+    it("counts a post of an app on another Pod server that people here reacted to", async () => {
+      const post = pod("ana", { likes: people(9) });
+      const { popular, check } = setup({ own: post.own, hits: [post.hit({ sourceKind: "remote" })] });
+      expect((await popular.list(10)).map((p) => p.uri)).toEqual([post.uri]);
+      expect(check).toHaveBeenCalledWith(`${POD}/ana`, {});
+    });
+
+    it("is held back when the AppView can't say whether it has a label, and kept when the AppView doesn't have it", async () => {
+      const post = pod("ana", { likes: people(9) });
+      const options = { own: post.own, hits: [post.hit({ at: { uri: atUri(did("a"), 1) } })], served: [ap("ada", 60)] };
+      const down = setup(options);
+      down.appView.mockRejectedValue(new Error("503"));
+      expect((await down.popular.list(10)).map((p) => p.uri)).toEqual(["https://a.example/ada/1"]);
+      expect(down.cache.store.size).toBe(0);
+      expect((await setup(options).popular.list(10)).map((p) => p.uri)).toEqual(["https://a.example/ada/1", post.uri]);
+    });
+
+    it("doesn't hold up the rest when its Pod is slow", async () => {
+      const post = pod("ana", { likes: people(9) });
+      const { popular, read } = setup({ served: [ap("ada", 60)], own: post.own, hits: [post.hit()], budgetMs: 40 });
+      read.mockReturnValue(new Promise(() => undefined) as never);
+      expect((await popular.list(10)).map((p) => p.uri)).toEqual(["https://a.example/ada/1"]);
+    });
+
+    it("isn't left out for long when its Pod didn't answer", async () => {
+      const post = pod("ana", { likes: people(9) });
+      const { popular, cache } = setup({ served: [ap("ada", 60)], own: { ...post.own, [`${post.uri}/likes`]: null }, hits: [post.hit()] });
+      expect((await popular.list(10)).map((p) => p.uri)).toEqual(["https://a.example/ada/1"]);
+      expect(cache.store.size).toBe(0);
+    });
   });
 
   it("takes a claim to be bridged only from the bridge", async () => {

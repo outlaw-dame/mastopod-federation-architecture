@@ -3,6 +3,7 @@ import type { CanonicalAttachment, CanonicalCustomEmoji, CanonicalFacet } from "
 import type { CanonicalIntent, CanonicalPostCreateIntent } from "../../canonical/CanonicalIntent.js";
 import { canonicalActorIdentityKey } from "../../canonical/CanonicalActorRef.js";
 import { canonicalBlocksToHtml } from "../../text/CanonicalBlocksToHtml.js";
+import { apContentMap } from "../../text/PostLanguage.js";
 import { linkifyHashtagsInHtml } from "../../../utils/markdown.js";
 import { maxLossiness } from "../../canonical/CanonicalWarnings.js";
 import type {
@@ -132,6 +133,7 @@ export class PostCreateToApProjector implements CanonicalProjector<ActivityPubPr
       type: intent.content.kind === "article" ? "Article" : "Note",
       attributedTo: actorId,
       content: html,
+      ...apContentMap(intent.content.language, html),
       published: intent.createdAt,
       to: audience.to,
       cc: audience.cc,
@@ -326,8 +328,25 @@ export function canonicalAttachmentsToApAttachments(
       presentation: attachment.presentation === "gif" && attachment.mediaType.toLowerCase().startsWith("video/")
         ? "gif"
         : undefined,
+      subtitleLanguage: attachment.captions?.length
+        ? attachment.captions.map(({ language, url, automatic }) => ({
+          identifier: language,
+          name: languageName(language),
+          ...(automatic ? { automaticallyGenerated: true } : {}),
+          url: { type: "Link", mediaType: "text/vtt", href: url },
+        }))
+        : undefined,
     };
   });
+}
+
+/** The language's name in that language, as PeerTube names it. */
+function languageName(language: string): string {
+  try {
+    return new Intl.DisplayNames([language], { type: "language" }).of(language) ?? language;
+  } catch {
+    return language;
+  }
 }
 
 function activityPubMediaTypeForAttachment(mediaType: string): "Image" | "Video" | "Audio" | "Document" {
