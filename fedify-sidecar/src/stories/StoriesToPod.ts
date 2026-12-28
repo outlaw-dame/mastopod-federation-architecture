@@ -21,6 +21,7 @@ const MAX_STORY_BYTES = 64 * 1024;
 const RECORDS_READ = 30;
 const KEPT_MS = 5 * 60_000;
 const MAX_KEPT = 5_000;
+const RECEIVED_MS = 10 * 60_000;
 const GIVE_UP_MS = 10 * 60_000;
 const ACCEPT = 'application/activity+json, application/ld+json; profile="https://www.w3.org/ns/activitystreams"';
 
@@ -85,6 +86,8 @@ export function ownStoryEventsOf(raw: Buffer | null): AtIngressEvent[] {
 
 export class StoriesToPod {
   private readonly read = new Map<string, { until: number; stories: Promise<PodStory[] | null> }>();
+  /** What was announced lately: a server can send it to each follower's inbox, and one of them is enough. */
+  private readonly received = new Map<string, { until: number; answer: Promise<ReceiveResult> }>();
   private readonly now: () => number;
 
   constructor(private readonly deps: StoriesToPodDeps) {
@@ -130,6 +133,20 @@ export class StoriesToPod {
     const notice = storyNoticeOf(activity, actorUri);
     if (!notice) return null;
     if (notice.kind === "none") return this.leftOut();
+    const key = JSON.stringify([actorUri, notice]);
+    const before = this.received.get(key);
+    if (before && before.until > this.now()) return before.answer;
+    const answer = this.take(notice, actorUri).catch((error): ReceiveResult => ({ success: false, error: messageOf(error) }));
+    if (this.received.size >= MAX_KEPT) this.received.delete(this.received.keys().next().value!);
+    this.received.delete(key);
+    this.received.set(key, { until: this.now() + RECEIVED_MS, answer });
+    // One that failed is tried again by whichever inbox asks next.
+    const { success } = await answer;
+    if (!success && this.received.get(key)?.answer === answer) this.received.delete(key);
+    return answer;
+  }
+
+  private async take(notice: Exclude<NonNullable<ReturnType<typeof storyNoticeOf>>, { kind: "none" }>, actorUri: string): Promise<ReceiveResult> {
     if (notice.kind === "delete") return this.answer(await this.tell({ stories: [], gone: [{ author: actorUri, uri: notice.uri }] }));
 
     let document: unknown;

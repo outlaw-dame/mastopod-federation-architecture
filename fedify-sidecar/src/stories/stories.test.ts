@@ -155,6 +155,19 @@ describe("passing them on to the Pod", () => {
     expect(told[1]).toEqual({ stories: [], gone: [{ author: ACTOR, uri: STORY }] });
   });
 
+  it("takes one that came to several inboxes once, and again only after a failure", async () => {
+    const { stories, deps, told } = setup();
+    vi.mocked(deps.fetchOrigin).mockResolvedValueOnce({ status: 503, text: async () => "" });
+    expect(await stories.receive(add(), ACTOR)).toMatchObject({ success: false });
+    expect(await Promise.all([stories.receive(add(), ACTOR), stories.receive(add(), ACTOR)])).toEqual([{ success: true }, { success: true }]);
+    await stories.receive(add(), ACTOR);
+    expect(deps.fetchOrigin).toHaveBeenCalledTimes(2);
+    expect(told).toHaveLength(1);
+    const broken = setup({ isDomainBlocked: vi.fn(async () => false).mockRejectedValueOnce(new Error("store down")) });
+    expect(await broken.stories.receive(add(), ACTOR)).toEqual({ success: false, error: "store down" });
+    expect(await broken.stories.receive(add(), ACTOR)).toEqual({ success: true });
+  });
+
   it("tries again later when a server doesn't answer, and not when the story is gone or makes no sense", async () => {
     const answers = (status: number, text = "") => setup({ fetchOrigin: async () => ({ status, text: async () => text }) });
     expect(await answers(503).stories.receive(add(), ACTOR)).toMatchObject({ success: false });
