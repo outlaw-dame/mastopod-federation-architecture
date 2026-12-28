@@ -68,6 +68,21 @@ class MemoryStore implements RemoteCacheStore {
     return next;
   }
   async expire() { return true; }
+  hashes = new Map<string, Map<string, string>>();
+  async hSetNX(key: string, field: string, value: string) {
+    const hash = this.hashes.get(key) ?? new Map<string, string>();
+    this.hashes.set(key, hash);
+    if (hash.has(field)) return false;
+    hash.set(field, value);
+    return true;
+  }
+  async hGet(key: string, field: string) { return this.hashes.get(key)?.get(field) ?? null; }
+  async hDel(key: string, field: string) { return this.hashes.get(key)?.delete(field) ? 1 : 0; }
+  async incrBy(key: string, by: number) {
+    const next = Number(this.values.get(key) ?? '0') + by;
+    this.values.set(key, String(next));
+    return next;
+  }
 }
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -97,6 +112,45 @@ test('remote media unviewed for 45 days is dropped; a view restarts the clock', 
   assert.equal(await cache.evictUnviewed(remover), 1);
   assert.equal(await cache.lookup(URL_A), null);
   assert.deepEqual(removed, [SHA]);
+});
+
+test('over the size limit, what was viewed longest ago goes first, but not what is pinned or in use', async () => {
+  const { clock, cache, removed, remover } = setup();
+  const file = (n: number) => ({ url: `https://loops.example/v/${n}.mp4`, sha: String(n).repeat(64) });
+  for (const n of [1, 2, 3, 4, 5]) {
+    await cache.record(file(n).url, file(n).sha, 'video/mp4', remover, 30);
+    clock.t += DAY;
+  }
+  await cache.pin(file(1).url, 'https://pods.example/posts/1');
+  await cache.touch(file(2).url);
+  // The same bytes from a second source count once.
+  await cache.record('https://mirror.example/5.mp4', file(5).sha, 'video/mp4', remover, 30);
+  assert.equal(await cache.totalBytes(), 150);
+  assert.equal(await cache.evictOverLimit(150, remover), 0);
+  assert.equal(await cache.evictOverLimit(0, remover), 0);
+
+  // 1 is pinned, 2 was just viewed: 3 and 4 go, which is enough.
+  assert.equal(await cache.evictOverLimit(100, remover, 2), 2);
+  assert.deepEqual(removed, [file(3).sha, file(4).sha]);
+  assert.equal(await cache.totalBytes(), 90);
+
+  // Nothing left but what stays: it ends, over the limit or not.
+  assert.equal(await cache.evictOverLimit(10, remover, 1), 1);
+  assert.deepEqual(removed, [file(3).sha, file(4).sha]);
+  assert.ok(await cache.lookup(file(1).url));
+  assert.ok(await cache.lookup('https://mirror.example/5.mp4'));
+});
+
+test('files cached before sizes were kept are counted once', async () => {
+  const { cache, remover } = setup();
+  await cache.record(URL_A, SHA, 'image/webp');
+  await cache.record(URL_B, SHA, 'image/webp');
+  assert.equal(await cache.totalBytes(), 0);
+  await cache.countExisting(async () => 40);
+  await cache.countExisting(async () => 40);
+  assert.equal(await cache.totalBytes(), 40);
+  await cache.block({ sha256: SHA }, 'test', remover);
+  assert.equal(await cache.totalBytes(), 0);
 });
 
 test('bytes stay while another source still points at them', async () => {

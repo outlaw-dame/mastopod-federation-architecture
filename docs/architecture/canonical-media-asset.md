@@ -210,7 +210,8 @@ ATProto uploadBlob ─────┘   (sniff, cap, strip,     └─> ATProto:
 ### 6.2 What we do
 
 One setting, `REMOTE_MEDIA_RETENTION_DAYS` (45, chosen by the project owner): remote media not viewed for
-that long is dropped, and a view restarts the clock. Every network goes through the same path:
+that long is dropped, and a view restarts the clock. `REMOTE_MEDIA_MAX_BYTES` (50 GiB) bounds the total: over it,
+what was viewed longest ago goes sooner. Every network goes through the same path:
 
 1. A reader gets `/media/proxy/<sig>/<base64url(url)>`; the HMAC stops the proxy being used as an open
    fetcher (`MEDIA_PROXY_SECRET`, links made only through the internal API).

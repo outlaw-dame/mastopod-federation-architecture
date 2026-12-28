@@ -129,6 +129,11 @@ function loadConfigFromEnv() {
      * next view. One setting for every network.
      */
     remoteMediaRetentionDays: parsePositiveInt(process.env.REMOTE_MEDIA_RETENTION_DAYS, 45),
+    /**
+     * The most that remote media may take together. Over it, what was viewed
+     * longest ago is dropped before its retention ends. 0: no limit.
+     */
+    remoteMediaMaxBytes: parseNonNegativeInt(process.env.REMOTE_MEDIA_MAX_BYTES, 50 * 1024 * 1024 * 1024),
     /** How often unviewed remote media past its retention is dropped. */
     remoteMediaEvictionIntervalMs: parsePositiveInt(process.env.REMOTE_MEDIA_EVICTION_INTERVAL_MS, 15 * 60 * 1000),
     /** HMAC key for /media/proxy/ links; the proxy is off when empty. */
