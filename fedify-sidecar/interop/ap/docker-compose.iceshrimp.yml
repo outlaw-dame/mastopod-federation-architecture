@@ -1,0 +1,31 @@
+# Iceshrimp.NET (a .NET server with Misskey's lineage). The interop account is https://iceshrimp.test/@interop.
+# Its configuration.ini is the image's own, with the instance's domains, database and test-network settings set by
+# bootstrap-iceshrimp-account.sh.
+services:
+  iceshrimp-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: iceshrimp
+      POSTGRES_USER: iceshrimp
+      POSTGRES_PASSWORD: ${ICESHRIMP_DB_PASSWORD:?ICESHRIMP_DB_PASSWORD is required}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U iceshrimp -d iceshrimp"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      - ap-interop
+
+  iceshrimp-app:
+    image: ${ICESHRIMP_IMAGE:-iceshrimp.dev/iceshrimp/iceshrimp.net:latest}
+    depends_on:
+      iceshrimp-db:
+        condition: service_healthy
+    environment:
+      # .NET reads trusted roots through OpenSSL; the fixture's CA is the only one this server needs.
+      SSL_CERT_FILE: /certs/rootCA.crt
+    volumes:
+      - ./runtime/iceshrimp/configuration.ini:/app/configuration.ini:ro
+      - ./runtime/certs/rootCA.crt:/certs/rootCA.crt:ro
+    networks:
+      - ap-interop

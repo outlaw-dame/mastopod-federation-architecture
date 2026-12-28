@@ -139,6 +139,44 @@ async function signInGrant(call) {
   call.setToken(grant.access_token);
 }
 
+// An OAuth token through Iceshrimp.NET's authorize page, which takes the user name and password on the page itself
+// (it allows no password grant): register an app, post the page's form with its anti-forgery token, and trade the
+// out-of-band code the page then shows.
+async function authorizeFormGrant(call) {
+  const username = process.env.AP_INTEROP_REMOTE_LOGIN;
+  const password = process.env.AP_INTEROP_REMOTE_PASSWORD;
+  if (!username || !password) return;
+  const redirect = 'urn:ietf:wg:oauth:2.0:oob';
+  const app = ok2xx(await call('POST', '/api/v1/apps', { client_name: 'ap-interop', redirect_uris: redirect, scopes: 'read write follow' }, { noAuth: true }), 'app registration');
+  const jar = new Map();
+  const keep = res => {
+    for (const line of [].concat(res.headers?.['set-cookie'] || [])) {
+      const [pair] = line.split(';');
+      const at = pair.indexOf('=');
+      if (at > 0) jar.set(pair.slice(0, at).trim(), pair.slice(at + 1).trim());
+    }
+    return res;
+  };
+  const cookie = () => [...jar].map(([k, v]) => `${k}=${v}`).join('; ');
+  const authorize = `/oauth/authorize?${new URLSearchParams({ response_type: 'code', client_id: app.client_id, redirect_uri: redirect, scope: 'read write follow' })}`;
+  const page = keep(await call('GET', authorize, undefined, { accept: 'text/html', noAuth: true }));
+  const antiForgery = (page.body || '').match(/name="__RequestVerificationToken" value="([^"]+)"/)?.[1];
+  if (!antiForgery) throw new Error(`the authorize page has no form (HTTP ${page.status})`);
+  const approved = keep(await call('POST', authorize, {
+    _handler: 'oauth-authorize', __RequestVerificationToken: antiForgery, 'Model.Username': username, 'Model.Password': password
+  }, { form: true, accept: 'text/html', cookie: cookie(), noAuth: true }));
+  const location = approved.headers?.location;
+  let code = location ? new URL(location, 'https://remote.invalid').searchParams.get('code') : null;
+  if (!code) code = (approved.body || '').match(/<(?:code|pre|input)[^>]*>\s*([A-Za-z0-9_-]{16,})\s*</)?.[1] || null;
+  if (!code) throw new Error(`the authorize page gave no code (HTTP ${approved.status})`);
+  const grant = ok2xx(
+    await call('POST', '/oauth/token', { grant_type: 'authorization_code', code, client_id: app.client_id, client_secret: app.client_secret, redirect_uri: redirect }, { form: true, noAuth: true }),
+    'code grant'
+  );
+  if (!grant?.access_token) throw new Error('the server gave no access token');
+  call.setToken(grant.access_token);
+}
+
 // An OAuth token by the password grant (Akkoma, Pleroma and others that allow it), when no token was given.
 async function passwordGrant(call) {
   const username = process.env.AP_INTEROP_REMOTE_LOGIN;
@@ -277,14 +315,18 @@ function misskeyApi(call) {
   };
 }
 
-// The threadiverse (Lemmy's API, v3): the interop account is a community the Pod follows; the server's posts come
-// from the admin, and reach the Pod as the community's Announce.
-function lemmyApi(call) {
-  const v3 = async (method, path, body) => ok2xx(await call(method, `/api/v3/${path}`, body), path);
+// The threadiverse (Lemmy's API, v3, or PieFed's, which follows it with a few names changed): the interop account
+// is a community the Pod follows; the server's posts come from the admin, and reach the Pod as the community's Announce.
+function lemmyApi(call, flavor = 'lemmy') {
+  const piefed = flavor === 'piefed';
+  const prefix = piefed ? '/api/alpha' : '/api/v3';
+  const v3 = async (method, path, body) => ok2xx(await call(method, `${prefix}/${path}`, body), path);
+  const postText = post => `${post.name ?? post.title ?? ''} ${post.body || ''}`;
+  const commentText = comment => String(comment.content ?? comment.body ?? '');
   return {
     async login(username, password) {
-      const res = await v3('POST', 'user/login', { username_or_email: username, password });
-      if (!res?.jwt) throw new Error('Lemmy gave no token');
+      const res = await v3('POST', 'user/login', piefed ? { username, password } : { username_or_email: username, password });
+      if (!res?.jwt) throw new Error(`${piefed ? 'PieFed' : 'Lemmy'} gave no token`);
       call.setToken(res.jwt);
     },
     async community(name) {
@@ -292,26 +334,26 @@ function lemmyApi(call) {
     },
     async findPost(communityName, text) {
       const list = await v3('GET', `post/list?community_name=${encodeURIComponent(communityName)}&sort=New&limit=30`);
-      const view = asArray(list.posts).find(p => `${p.post.name} ${p.post.body || ''}`.includes(text));
+      const view = asArray(list.posts).find(p => postText(p.post).includes(text));
       return view ? { id: view.post.id, uri: view.post.ap_id } : null;
     },
     async getPost(id) {
-      const res = await call('GET', `/api/v3/post?id=${id}`);
+      const res = await call('GET', `${prefix}/post?id=${id}`);
       if (res.status === 404 || res.status === 400) return { gone: true };
       const view = ok2xx(res, 'post').post_view;
-      return { id, uri: view.post.ap_id, text: `${view.post.name} ${view.post.body || ''}`, gone: view.post.deleted || view.post.removed, upvotes: view.counts?.upvotes ?? 0 };
+      return { id, uri: view.post.ap_id, text: postText(view.post), gone: view.post.deleted || view.post.removed, upvotes: view.counts?.upvotes ?? view.counts?.score ?? 0 };
     },
     async findComment(postId, text) {
       const list = await v3('GET', `comment/list?post_id=${postId}&sort=New&limit=50`);
-      const view = asArray(list.comments).find(c => String(c.comment.content).includes(text));
+      const view = asArray(list.comments).find(c => commentText(c.comment).includes(text));
       return view ? { id: view.comment.id, uri: view.comment.ap_id } : null;
     },
     async post(communityId, name, body) {
-      const view = (await v3('POST', 'post', { name, community_id: communityId, body })).post_view;
+      const view = (await v3('POST', 'post', { [piefed ? 'title' : 'name']: name, community_id: communityId, body })).post_view;
       return { id: view.post.id, uri: view.post.ap_id };
     },
     async comment(postId, content) {
-      const view = (await v3('POST', 'comment', { post_id: postId, content })).comment_view;
+      const view = (await v3('POST', 'comment', { post_id: postId, [piefed ? 'body' : 'content']: content })).comment_view;
       return { id: view.comment.id, uri: view.comment.ap_id };
     },
     async edit(postId, body) { await v3('PUT', 'post', { post_id: postId, body }); },
@@ -555,16 +597,21 @@ async function startPod(webId, dataset, remoteActors) {
 
 async function main(argv) {
   const [family, remoteBase, remoteActorArg, webIdArg, dataset] = argv;
-  if (!['mastodon-api', 'misskey-api', 'lemmy-api'].includes(family)) throw new Error('family must be mastodon-api, misskey-api or lemmy-api');
+  if (!['mastodon-api', 'misskey-api', 'lemmy-api', 'piefed-api'].includes(family)) throw new Error('family must be mastodon-api, misskey-api, lemmy-api or piefed-api');
   if (!/^[A-Za-z0-9_.-]{1,64}$/.test(dataset || '')) throw new Error('dataset has unsupported characters');
   const remoteActor = httpsUrl(remoteActorArg, 'remote actor');
   const webId = httpsUrl(webIdArg, 'webId');
   const call = remoteHttp(httpsUrl(remoteBase, 'remote base'));
   if (!process.env.AP_INTEROP_REMOTE_TOKEN && family === 'mastodon-api') {
     if (process.env.AP_INTEROP_REMOTE_SIGN_IN === 'page') await signInGrant(call);
+    else if (process.env.AP_INTEROP_REMOTE_SIGN_IN === 'authorize-form') await authorizeFormGrant(call);
     else await passwordGrant(call);
   }
-  const remote = family === 'misskey-api' ? misskeyApi(call) : family === 'lemmy-api' ? lemmyApi(call) : mastodonApi(call);
+  const remote =
+    family === 'misskey-api' ? misskeyApi(call)
+      : family === 'lemmy-api' ? lemmyApi(call)
+        : family === 'piefed-api' ? lemmyApi(call, 'piefed')
+          : mastodonApi(call);
 
   const results = [];
   const state = {};
@@ -595,7 +642,7 @@ async function main(argv) {
   const owner = [...remoteActorIds].pop();
   const pod = await startPod(webId, dataset, remoteActorIds);
   try {
-    if (family === 'lemmy-api') {
+    if (family === 'lemmy-api' || family === 'piefed-api') {
       await runThreadiverse({ step, needs, state, pod, remote, community: new URL(remoteActor).pathname.split('/').pop(), remoteActor: owner });
     } else {
       await step('server-finds-pod-account', async () => {

@@ -49,7 +49,7 @@ if [ -z "${TARGET}" ] || [ -z "${ACTOR_URI}" ]; then
 fi
 
 case "${TARGET}" in
-  mastodon|gotosocial|akkoma|pleroma|pixelfed|bonfire|misskey|catodon|sharkey|lemmy|friendica|castopod|inkwell|peertube|writefreely|wafrn) ;;
+  mastodon|gotosocial|akkoma|pleroma|pixelfed|bonfire|misskey|catodon|sharkey|iceshrimp|lemmy|piefed|friendica|castopod|inkwell|peertube|writefreely|wafrn) ;;
   *) fail "unsupported target '${TARGET}'" ;;
 esac
 case "${EXPECTED_COUNT}:${ATTEMPTS}:${DELAY_SECONDS}" in
@@ -118,6 +118,16 @@ query_count() {
     misskey|catodon|sharkey)
       compose exec -T misskey-db /bin/sh -lc \
         "PGPASSWORD=\"\$POSTGRES_PASSWORD\" psql -U misskey -d misskey -v ON_ERROR_STOP=1 -tAc \"select count(*) from \\\"following\\\" f join \\\"user\\\" follower on follower.id=f.\\\"followerId\\\" join \\\"user\\\" target on target.id=f.\\\"followeeId\\\" where follower.uri='${actor_sql}' and target.username='${username_sql}' and target.host is null;\""
+      ;;
+    iceshrimp)
+      # Iceshrimp.NET keeps Misskey's tables for follows and users.
+      compose exec -T iceshrimp-db /bin/sh -lc \
+        "psql -U iceshrimp -d iceshrimp -v ON_ERROR_STOP=1 -tAc \"select count(*) from \\\"following\\\" f join \\\"user\\\" follower on follower.id=f.\\\"followerId\\\" join \\\"user\\\" target on target.id=f.\\\"followeeId\\\" where follower.uri='${actor_sql}' and target.username='${username_sql}' and target.host is null;\""
+      ;;
+    piefed)
+      # PieFed: a community follow is a membership row once it is accepted (pending ones are join requests); instance 1 is the local one.
+      compose exec -T piefed-db /bin/sh -lc \
+        "psql -U piefed -d piefed -v ON_ERROR_STOP=1 -tAc \"select count(*) from community_member cm join community c on c.id=cm.community_id join \\\"user\\\" u on u.id=cm.user_id where u.ap_profile_id='${actor_sql}' and c.name='${username_sql}' and c.instance_id=1;\""
       ;;
     lemmy)
       # Lemmy 0.19: a community follow is accepted once it is no longer pending.

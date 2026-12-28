@@ -49,7 +49,7 @@ token_for() {
         "PGPASSWORD=\"\$POSTGRES_PASSWORD\" psql -U misskey -d misskey -tAc \"select token from \\\"user\\\" where username='${USERNAME}' and host is null;\"" \
         | tr -d '[:space:]'
       ;;
-    akkoma|pleroma|lemmy|gotosocial) ;; # a password login, in prove-interactions.cjs
+    akkoma|pleroma|lemmy|piefed|gotosocial|iceshrimp) ;; # a password login, in prove-interactions.cjs
     friendica)
       # Friendica's API takes HTTP Basic: give the account a password made for this run, never printed.
       friendica_password=$(openssl rand -hex 24)
@@ -86,7 +86,16 @@ case "${TARGET}" in
   # Misskey has no way to edit a post, and ignores edits other servers send; its forks Sharkey and Catodon do both.
   misskey) FAMILY=misskey-api; BASE=https://misskey.test; SKIP="server-edit-reaches-pod,pod-edit-reaches-server" ;;
   catodon|sharkey) FAMILY=misskey-api; BASE="https://${TARGET_HOST:?TARGET_HOST}"; SKIP="" ;;
+  # Iceshrimp.NET has no password grant: its authorize page takes the user name and password itself.
+  iceshrimp)
+    FAMILY=mastodon-api; BASE=https://iceshrimp.test; SIGN_IN=authorize-form; SKIP=""
+    LOGIN="${USERNAME}"; PASSWORD="$(cat "${WORKSPACE}/fedify-sidecar/interop/ap/runtime/iceshrimp/interop-password")"
+    ;;
   # The threadiverse: the Pod follows the community and posts, replies and votes in it, as the admin does.
+  piefed)
+    FAMILY=piefed-api; BASE=https://piefed.test; SKIP=""
+    LOGIN=interop_admin; PASSWORD="${PIEFED_ADMIN_PASSWORD:?PIEFED_ADMIN_PASSWORD}"
+    ;;
   lemmy)
     FAMILY=lemmy-api; BASE=https://lemmy.test; SKIP=""
     LOGIN=interop_admin; PASSWORD="${LEMMY_ADMIN_PASSWORD:?LEMMY_ADMIN_PASSWORD}"

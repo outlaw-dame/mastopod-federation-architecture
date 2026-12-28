@@ -21,7 +21,9 @@ services:
           - misskey.test
           - catodon.test
           - sharkey.test
+          - iceshrimp.test
           - lemmy.test
+          - piefed.test
           - friendica.test
           - castopod.test
           - inkwell.test

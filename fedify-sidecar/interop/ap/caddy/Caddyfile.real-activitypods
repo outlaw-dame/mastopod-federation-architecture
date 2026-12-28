@@ -49,6 +49,16 @@ https://sharkey.test {
   reverse_proxy misskey-app:3000
 }
 
+https://iceshrimp.test {
+  tls /certs/iceshrimp.test.crt /certs/iceshrimp.test.key
+  reverse_proxy iceshrimp-app:3000
+}
+
+https://piefed.test {
+  tls /certs/piefed.test.crt /certs/piefed.test.key
+  reverse_proxy piefed-app:5000
+}
+
 https://lemmy.test {
   tls /certs/lemmy.test.crt /certs/lemmy.test.key
   reverse_proxy lemmy-app:8536
