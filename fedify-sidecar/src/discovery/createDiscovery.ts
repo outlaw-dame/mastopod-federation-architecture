@@ -35,6 +35,7 @@ import { BlueskyPopular } from "./BlueskyPopular.js";
 import { type BridgedReactions, type ListGet, nextPage, ListRefused } from "./BridgedReactions.js";
 import { NetworkSuggestions } from "./NetworkSuggestions.js";
 import { apActorSources, atActorSources, PeopleSearch } from "./PeopleSearch.js";
+import { LoopsCreators, MAX_CREATORS } from "./LoopsCreators.js";
 import { LoopsKits } from "./LoopsKits.js";
 import { PopularAccounts } from "./PopularAccounts.js";
 import { FediverseTrends, hostsNamed, trendServers } from "./FediverseTrends.js";
@@ -142,6 +143,8 @@ export function createDiscovery(options: {
   followsAp?: ApReader;
   /** Reads podcast shows, of which one server can have dozens, without using up what the others may ask it. */
   podcastsAp?: ApReader;
+  /** Reads the Loops creators this server follows, with an allowance of its own. */
+  creatorsAp?: ApReader;
   cache: DiscoveryCache;
   userAgent: string;
   /** This server's moderation, applied to every profile answer (domain blocks, subject rules). */
@@ -221,6 +224,17 @@ export function createDiscovery(options: {
       ...(options.profileScreen ? { screen: options.profileScreen } : {}),
       logger: options.logger,
     });
+  const creatorsMax = Number.parseInt(env["AP_LOOPS_CREATORS_MAX"] ?? "", 10);
+  const loopsCreators = kits && env["AP_FOLLOW_LOOPS_CREATORS"] !== "false"
+    ? new LoopsCreators({
+      kits,
+      ap: options.creatorsAp ?? options.ap,
+      cache: options.cache,
+      ...(options.profileScreen ? { screen: options.profileScreen } : {}),
+      ...(creatorsMax >= 0 ? { max: Math.min(MAX_CREATORS, creatorsMax) } : {}),
+      logger: options.logger,
+    })
+    : null;
   const servers = trendServers(env);
   const fediverse = servers.length
     ? new FediverseTrends({
@@ -362,6 +376,7 @@ export function createDiscovery(options: {
     feedPosts,
     podcasts,
     clipVideos,
+    loopsCreators,
     popularPosts: new PopularPosts({
       content: options.content,
       cache: options.cache,

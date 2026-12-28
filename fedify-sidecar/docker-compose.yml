@@ -139,6 +139,10 @@ services:
       # AP_RELAY_ACTOR_URLS: override the default relay list (comma-separated actor URLs).
       # Omit to use the built-in fedi.buzz list.
       - AP_RELAY_ACTOR_URLS=${AP_RELAY_ACTOR_URLS:-}
+      # Short-video servers' feeds, and the Loops creators followed for Clips ("none" / false: neither).
+      - AP_VIDEO_RELAY_HOSTS=${AP_VIDEO_RELAY_HOSTS:-}
+      - AP_FOLLOW_LOOPS_CREATORS=${AP_FOLLOW_LOOPS_CREATORS:-true}
+      - AP_LOOPS_CREATORS_MAX=${AP_LOOPS_CREATORS_MAX:-}
       # Sidecar-owned service actor for relay Follow/authenticated GET traffic.
       # Leave empty to let the runtime derive https://${DOMAIN}/users/relay.
       - AP_RELAY_LOCAL_ACTOR_URI=${AP_RELAY_LOCAL_ACTOR_URI:-}

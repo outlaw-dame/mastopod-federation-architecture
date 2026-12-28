@@ -440,6 +440,76 @@ describe("tag relays for followed hashtags", () => {
     expect(await service.getAcceptedRelayTargets()).toEqual([]);
   });
 
+  describe("accounts to follow", () => {
+    const ANN = { uri: "https://loops.test/ap/users/1", inbox: "https://loops.test/ap/users/1/inbox" };
+    const BOB = { uri: "https://loops.test/ap/users/2", inbox: "https://loops.test/ap/users/2/inbox" };
+    const WEEK = 7 * 24 * 60 * 60 * 1000;
+
+    function following(accounts: () => Promise<{ uri: string; inbox: string }[]>, redis = fakeRedis()) {
+      const queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("1-0") };
+      const service = new ApRelaySubscriptionService(redis as any, queue as any, {
+        relayActorUrls: [], followedAccounts: accounts, localActorUri: LOCAL, domain: "pods.test",
+      });
+      const sent = () => queue.enqueueOutboxIntent.mock.calls.map(([intent]) => JSON.parse(intent.activity));
+      return { service, redis, sent, pass: () => (service as any).runSubscriptionPass() as Promise<void> };
+    }
+
+    afterEach(() => { vi.useRealTimers(); });
+
+    it("follows each once, and sends them none of our posts", async () => {
+      vi.useFakeTimers();
+      const { service, sent, pass } = following(async () => [ANN]);
+      await pass();
+      expect(sent()).toEqual([expect.objectContaining({ type: "Follow", actor: LOCAL, object: ANN.uri, to: [ANN.uri] })]);
+      expect(await service.handleRelayResponse(ANN.uri, { type: "Accept", object: sent()[0] })).toBe(true);
+      expect(await service.getAcceptedRelayTargets()).toEqual([]);
+      vi.advanceTimersByTime(5 * WEEK);
+      await pass();
+      expect(sent()).toHaveLength(1);
+    });
+
+    it("never asks again after a no, and three times at most without an answer", async () => {
+      vi.useFakeTimers();
+      const { service, sent, pass } = following(async () => [ANN, BOB]);
+      await pass();
+      await service.handleRelayResponse(ANN.uri, { type: "Reject", object: sent()[0] });
+      for (let week = 0; week < 6; week += 1) {
+        vi.advanceTimersByTime(WEEK);
+        await pass();
+      }
+      expect(sent().map(({ object }) => object)).toEqual([ANN.uri, BOB.uri, BOB.uri, BOB.uri]);
+    });
+
+    it("remembers a no, and how often it asked, when the list is emptied and filled again", async () => {
+      vi.useFakeTimers();
+      const redis = fakeRedis();
+      const on = following(async () => [ANN, BOB], redis);
+      await on.pass();
+      await on.service.handleRelayResponse(ANN.uri, { type: "Reject", object: on.sent()[0] });
+      const off = following(async () => [], redis);
+      await off.pass();
+      expect(off.sent()).toEqual([expect.objectContaining({ type: "Undo", object: expect.objectContaining({ object: BOB.uri }) })]);
+      const again = following(async () => [ANN, BOB], redis);
+      for (let week = 0; week < 6; week += 1) {
+        await again.pass();
+        vi.advanceTimersByTime(WEEK);
+      }
+      expect(again.sent().map(({ object }) => object)).toEqual([BOB.uri, BOB.uri]);
+    });
+
+    it("unfollows one that left the list, but none because the list can't be read", async () => {
+      const redis = fakeRedis();
+      const first = following(async () => [ANN, BOB], redis);
+      await first.pass();
+      const unread = following(async () => { throw new Error("Valkey is down"); }, redis);
+      await unread.pass();
+      expect(unread.sent()).toEqual([]);
+      const without = following(async () => [ANN], redis);
+      await without.pass();
+      expect(without.sent()).toEqual([expect.objectContaining({ type: "Undo", object: expect.objectContaining({ type: "Follow", object: BOB.uri }) })]);
+    });
+  });
+
   it("keeps the last tag relays when they can't be read, rather than unfollowing them all", async () => {
     mockAnyRelayActor();
     const redis = fakeRedis();
