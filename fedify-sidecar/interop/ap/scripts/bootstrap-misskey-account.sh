@@ -77,5 +77,5 @@ federation_mode=$(printf '%s' "${federation_mode}" | tr -d '[:space:]')
 compose restart misskey-app >/dev/null
 wait_for_meta
 
-printf 'TARGET_ACTOR_URI=https://misskey.test/users/%s\n' "${actor_id}" >"${SCRIPT_DIR}/../runtime/misskey-actor.env"
-echo "Bootstrapped Misskey federation target ${USERNAME}"
+printf 'TARGET_ACTOR_URI=https://%s/users/%s\n' "${MISSKEY_HOST:-misskey.test}" "${actor_id}" >"${SCRIPT_DIR}/../runtime/misskey-actor.env"
+echo "Bootstrapped ${MISSKEY_HOST:-misskey.test} federation target ${USERNAME}"

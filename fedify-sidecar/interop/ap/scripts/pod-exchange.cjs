@@ -248,7 +248,11 @@ async function main(argv) {
   if (result.ok !== true) process.exitCode = 1;
 }
 
-main(process.argv.slice(2)).catch(error => {
-  console.error(`[pod-exchange] ${error.stack || error.message || String(error)}`);
-  process.exit(1);
-});
+if (require.main === module) {
+  main(process.argv.slice(2)).catch(error => {
+    console.error(`[pod-exchange] ${error.stack || error.message || String(error)}`);
+    process.exit(1);
+  });
+}
+
+module.exports = { AS_PUBLIC, idOf, asArray, httpsUrl, fetchActor, collectionItems, TRANSPORTER_URL, TIMEOUT_MS, localRequire };

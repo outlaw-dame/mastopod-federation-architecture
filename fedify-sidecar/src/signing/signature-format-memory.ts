@@ -1,16 +1,23 @@
 /**
  * Outbound HTTP signature format negotiation ("double-knock").
  *
- * Outbound requests are signed RFC 9421 (Signature-Input / Signature,
- * label sig1) first. When the remote answers 400, 401 or 403, the request is
- * sent once more signed draft-cavage, and the host is remembered as
- * cavage-only for CAVAGE_TTL_MS, after which RFC 9421 is tried again. A host
- * that accepted RFC 9421 is remembered too, so a later refusal from it is
- * taken as a real refusal and not knocked again. Hosts already known never
- * cost a second request.
+ * A host is signed RFC 9421 (Signature-Input / Signature, label sig1) only
+ * once it is known to verify RFC 9421: it has sent us a request signed that
+ * way (rememberInboundRfc9421), or it took one from us before. Every other
+ * host is signed draft-cavage, as Mastodon signs. An unknown host is not
+ * knocked RFC 9421 first because some servers (Pixelfed) answer 200 to a
+ * signature they can't read and drop the activity later, so a refusal never
+ * comes and the delivery is lost without a trace. OUTBOUND_RFC9421_UNKNOWN_HOSTS=true
+ * restores knocking RFC 9421 first on unknown hosts.
+ *
+ * When an RFC 9421 request is refused (400, 401 or 403) by a host not known
+ * to take it, the request is sent once more signed draft-cavage and the host
+ * is remembered as cavage-only for CAVAGE_TTL_MS. A host that took RFC 9421
+ * is remembered too, so a later refusal from it is taken as a real refusal
+ * and not knocked again. Hosts already known never cost a second request.
  *
  * Memory: a bounded in-process LRU (MAX_ENTRIES hosts), backed by Redis when a
- * client is given (keys ap:delivery:sigformat:v1:<host>, with a TTL), so what
+ * client is given (keys ap:delivery:sigformat:v2:<host>, with a TTL), so what
  * one sidecar process learns survives restarts and is shared with the others.
  * Redis is read only on an in-process miss, and written only when what is
  * remembered for a host changes. Redis errors never fail a delivery: the
@@ -26,7 +33,13 @@ import { logger } from "../utils/logger.js";
 export type HttpSignatureFormat = "rfc9421" | "cavage";
 
 export const OUTBOUND_RFC9421_ENV = "OUTBOUND_RFC9421_SIGNATURES";
-export const SIGNATURE_FORMAT_KEY_PREFIX = "ap:delivery:sigformat:v1:";
+export const OUTBOUND_RFC9421_UNKNOWN_HOSTS_ENV = "OUTBOUND_RFC9421_UNKNOWN_HOSTS";
+/**
+ * v2: v1 remembered a host as RFC 9421 whenever it answered 2xx to one, which
+ * a server that accepts and drops unreadable signatures also does, so v1
+ * entries are not read.
+ */
+export const SIGNATURE_FORMAT_KEY_PREFIX = "ap:delivery:sigformat:v2:";
 /** How long a host that refused RFC 9421 but took draft-cavage is sent draft-cavage only. */
 export const CAVAGE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 /** How long a host that took RFC 9421 is trusted to keep taking it. */
@@ -46,6 +59,11 @@ const MAX_HOST_LENGTH = 260;
 /** On unless OUTBOUND_RFC9421_SIGNATURES=false. */
 export function isOutboundRfc9421Enabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env[OUTBOUND_RFC9421_ENV] !== "false";
+}
+
+/** Off unless OUTBOUND_RFC9421_UNKNOWN_HOSTS=true: unknown hosts are signed draft-cavage. */
+export function isRfc9421FirstOnUnknownHosts(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env[OUTBOUND_RFC9421_UNKNOWN_HOSTS_ENV] === "true";
 }
 
 /** The answers that plausibly mean "signature not understood". Not 404/410/429/5xx. */
@@ -194,12 +212,36 @@ export interface SignatureFormatNegotiationOptions<T> {
   send: (format: HttpSignatureFormat) => Promise<SignatureFormatAttempt<T>>;
   memory?: SignatureFormatMemory;
   enabled?: boolean;
+  /** Knock RFC 9421 first on a host nothing is known about (default: OUTBOUND_RFC9421_UNKNOWN_HOSTS). */
+  rfc9421OnUnknownHosts?: boolean;
 }
 
 /**
- * Send a request signed RFC 9421, or draft-cavage for a host known to need it,
- * and knock once more with draft-cavage when an RFC 9421 request is refused by
- * a host not known to take RFC 9421. At most two sends, never more.
+ * A request signed RFC 9421 by this host's actor was verified: the host
+ * verifies RFC 9421 too, so later deliveries to it are signed that way. Only a
+ * host not already known as RFC 9421 is written, so Redis is not written per
+ * request. Never throws.
+ */
+export async function rememberInboundRfc9421(
+  actorOrKeyUri: string | undefined,
+  options: { memory?: SignatureFormatMemory; enabled?: boolean } = {},
+): Promise<void> {
+  try {
+    if (!(options.enabled ?? isOutboundRfc9421Enabled()) || !actorOrKeyUri) return;
+    const host = signatureFormatHostOf(actorOrKeyUri);
+    if (!host) return;
+    const memory = options.memory ?? defaultSignatureFormatMemory();
+    if ((await memory.get(host)) === "rfc9421") return;
+    await memory.remember(host, "rfc9421", RFC9421_TTL_MS);
+  } catch {
+    // Remembering is an optimisation; a failure changes nothing.
+  }
+}
+
+/**
+ * Send a request signed RFC 9421 to a host known to take it, draft-cavage to
+ * any other, and knock once more with draft-cavage when an RFC 9421 request is
+ * refused by a host not known to take RFC 9421. At most two sends, never more.
  */
 export async function sendWithSignatureFormatFallback<T>(
   options: SignatureFormatNegotiationOptions<T>,
@@ -211,6 +253,9 @@ export async function sendWithSignatureFormatFallback<T>(
   const memory = options.memory ?? defaultSignatureFormatMemory();
   const remembered = await memory.get(host);
   if (remembered === "cavage") return (await options.send("cavage")).result;
+  if (remembered === null && !(options.rfc9421OnUnknownHosts ?? isRfc9421FirstOnUnknownHosts())) {
+    return (await options.send("cavage")).result;
+  }
 
   const first = await options.send("rfc9421");
   if (first.signerRefusedFormat) return (await options.send("cavage")).result;

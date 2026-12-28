@@ -1,0 +1,48 @@
+# Lemmy 0.19 (the threadiverse): communities are Group actors that people follow and post to. The interop
+# account is the community `interop` (https://lemmy.test/c/interop), owned by the instance admin.
+services:
+  lemmy-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lemmy
+      POSTGRES_USER: lemmy
+      POSTGRES_PASSWORD: ${LEMMY_DB_PASSWORD:?LEMMY_DB_PASSWORD is required}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lemmy -d lemmy"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - ap_interop_lemmy_db:/var/lib/postgresql/data
+    networks:
+      - ap-interop
+
+  lemmy-app:
+    image: dessalines/lemmy:0.19.22
+    depends_on:
+      lemmy-db:
+        condition: service_healthy
+    environment:
+      LEMMY_CONFIG_LOCATION: /config/config.hjson
+      # Release builds refuse to federate with hosts on private addresses; the interop network is one.
+      DANGER_FEDERATION_ALLOW_LOCAL_IP: "1"
+      # Lemmy's own federation tests set this to shorten its sender's delays; the lane still waits for the
+      # sender of the Pod's server before the follow it proves (the first one, Dec 27, came after 100 s).
+      LEMMY_TEST_FAST_FEDERATION: "1"
+      RUST_LOG: warn,lemmy_server=info,lemmy_apub=info,activitypub_federation=info
+    volumes:
+      - ./runtime/lemmy/config.hjson:/config/config.hjson:ro
+      # The fixture's CA is the only one Lemmy needs to trust here (it reaches no public host).
+      - ./runtime/certs/rootCA.crt:/etc/ssl/certs/ca-certificates.crt:ro
+    networks:
+      - ap-interop
+
+  # Calls Lemmy's HTTP API from inside the network (Lemmy's image has no HTTP client).
+  lemmy-api-client:
+    image: curlimages/curl:8.11.1
+    profiles: ["tools"]
+    networks:
+      - ap-interop
+
+volumes:
+  ap_interop_lemmy_db:

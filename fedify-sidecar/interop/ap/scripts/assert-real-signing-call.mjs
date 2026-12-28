@@ -10,6 +10,7 @@ if (!evidencePath || !originPath || !targetHost) {
 
 const MAX_EVIDENCE_BYTES = 10 * 1024 * 1024;
 const EXPECTED_SIGNED_HEADERS = '(request-target) host date digest';
+const EXPECTED_RFC9421_COMPONENTS = '@method @target-uri content-digest';
 
 const origin = JSON.parse(fs.readFileSync(originPath, 'utf8'));
 if (origin.ok !== true || origin.mode !== 'external' || origin.durableHandoffQueued !== true || origin.nativeRemotePostSuppressed !== true) {
@@ -125,11 +126,21 @@ for (const row of rows) {
   row.request.requests.forEach((requestItem, index) => {
     const result = row.response.results[index];
     if (result?.ok === true && requestItem?.method === 'POST' && /^ap_post_v1(?:_ct)?$/u.test(requestItem?.profile || '')) {
+      let posted = null;
+      try { posted = JSON.parse(requestItem.body?.bytes || 'null'); } catch { /* not JSON */ }
       successfulPostCalls.push({
         requestId: requestItem.requestId,
         actorUri: requestItem.actorUri,
         targetHost: requestItem.target?.host,
-        targetPath: requestItem.target?.path
+        targetPath: requestItem.target?.path,
+        activityType: posted?.type ?? null,
+        objectType: typeof posted?.object === 'object' && posted.object ? posted.object.type ?? null : null,
+        profile: requestItem.profile,
+        isThisFollow: posted?.id === activityId,
+        followObject: posted?.id === activityId ? posted?.object ?? null : undefined,
+        keyId: result.meta?.keyId ?? null,
+        signedHeaders: result.meta?.signedHeaders ?? null,
+        algorithm: result.meta?.algorithm ?? null
       });
     }
     if (requestItem.actorUri !== actorUri) return;
@@ -148,11 +159,22 @@ for (const row of rows) {
     const date = result.outHeaders?.Date;
     const bodySha256Base64 = createHash('sha256').update(requestItem.body.bytes, 'utf8').digest('base64');
     if (keyId !== expectedKeyId) return;
-    if (typeof signature !== 'string' || !signature.includes(`keyId="${keyId}"`)) return;
-    if (!signature.includes(`headers="${EXPECTED_SIGNED_HEADERS}"`)) return;
-    if (typeof date !== 'string' || !Number.isFinite(Date.parse(date))) return;
-    if (digest !== `SHA-256=${bodySha256Base64}` || result.meta?.bodySha256Base64 !== bodySha256Base64) return;
-    if (result.meta?.signedHeaders !== EXPECTED_SIGNED_HEADERS || result.meta?.algorithm !== 'rsa-sha256') return;
+    if (typeof signature !== 'string') return;
+    if (result.meta?.bodySha256Base64 !== bodySha256Base64) return;
+    const signatureInput = result.outHeaders?.['Signature-Input'];
+    if (typeof signatureInput === 'string') {
+      // RFC 9421, which the sidecar tries first: the Content-Digest (RFC 9530) must be the body's.
+      if (!signatureInput.includes(`keyid="${keyId}"`)) return;
+      if (result.meta?.signedHeaders !== EXPECTED_RFC9421_COMPONENTS || result.meta?.algorithm !== 'rsa-v1_5-sha256') return;
+      if (result.outHeaders?.['Content-Digest'] !== `sha-256=:${bodySha256Base64}:`) return;
+    } else {
+      // draft-cavage, the fallback for servers that refuse RFC 9421.
+      if (!signature.includes(`keyId="${keyId}"`)) return;
+      if (!signature.includes(`headers="${EXPECTED_SIGNED_HEADERS}"`)) return;
+      if (typeof date !== 'string' || !Number.isFinite(Date.parse(date))) return;
+      if (digest !== `SHA-256=${bodySha256Base64}`) return;
+      if (result.meta?.signedHeaders !== EXPECTED_SIGNED_HEADERS || result.meta?.algorithm !== 'rsa-sha256') return;
+    }
     matches.push({
       requestId: requestItem.requestId,
       actorUri,
@@ -161,13 +183,22 @@ for (const row of rows) {
       activityId,
       bodySha256Base64,
       keyId,
-      signedHeaders: result.meta?.signedHeaders || null
+      signedHeaders: result.meta?.signedHeaders || null,
+      format: typeof signatureInput === 'string' ? 'rfc9421' : 'draft-cavage'
     });
   });
 }
 
-if (matches.length !== 1 || successfulPostCalls.length !== 1) {
+// The Follow must be signed exactly once. Other deliveries the Pod makes on its own (a new account's
+// profile, for one) are listed in the evidence, not refused: they are not this proof's subject.
+const otherSuccessfulPosts = successfulPostCalls.filter(call => !matches.some(match => match.requestId === call.requestId));
+// The sidecar signs RFC 9421 first and, when the server refuses that, signs the same Follow again in the
+// draft-cavage form: one signature, or one of each form, is right; anything else is a duplicate delivery.
+const formats = matches.map(match => match.format);
+const signedOnce = matches.length === 1 || (matches.length === 2 && new Set(formats).size === 2);
+if (!signedOnce) {
   console.error(`expected one plan-bound successful ActivityPods POST signing result for actor=${actorUri} targetHost=${targetHost}; exact=${matches.length} allSuccessfulPosts=${successfulPostCalls.length}`);
+  console.error(JSON.stringify({ otherSuccessfulPosts }));
   process.exit(1);
 }
 
@@ -182,7 +213,9 @@ const evidence = {
   deliveredInboxPaths: [...new Set(matches.map(match => match.targetPath))],
   bodySha256Base64: [...new Set(matches.map(match => match.bodySha256Base64))],
   successfulSigningCalls: matches.length,
+  signatureFormats: formats,
   allSuccessfulPostSigningCalls: successfulPostCalls.length,
+  otherSuccessfulPosts,
   signerKeyIds: [...new Set(matches.map(match => match.keyId))],
   requestIds: [...new Set(matches.map(match => match.requestId))]
 };

@@ -49,6 +49,15 @@ jobs:
             compose_overlay: ''
             actor_uri: https://akkoma/users/interop
             remote_version: Akkoma v3.18.1@792385f4ac1e258c21a3a900342c4ded14db1727
+          # Pleroma, which Akkoma forked, built from its own source and run in Akkoma's place (host akkoma).
+          - target: pleroma
+            target_host: akkoma
+            activitypods_host: activitypods
+            compose_overlay: ''
+            actor_uri: https://akkoma/users/interop
+            remote_version: Pleroma v2.10.0 (git.pleroma.social tag; the built commit is in the evidence)
+            akkoma_source_repo: https://git.pleroma.social/pleroma/pleroma.git
+            akkoma_source_ref: v2.10.0
           - target: pixelfed
             target_host: pixelfed.test
             activitypods_host: activitypods.test
@@ -61,6 +70,47 @@ jobs:
             compose_overlay: fedify-sidecar/interop/ap/docker-compose.misskey.yml
             actor_uri: https://misskey.test/@interop
             remote_version: Misskey 2026.7.0@sha256:2fd5c68fb02a354979caeb37560e0dea50d8a84b78a7b0d769e4e9cf426a4b68
+          # Misskey's forks: Misskey's lane, with their own image and host (docker-compose.misskey.yml).
+          - target: catodon
+            target_host: catodon.test
+            activitypods_host: activitypods.test
+            compose_overlay: fedify-sidecar/interop/ap/docker-compose.misskey.yml
+            actor_uri: https://catodon.test/@interop
+            remote_version: Catodon 26.12.3 (codefloe.com/catodon/catodon:26.12.3)
+            misskey_image: codefloe.com/catodon/catodon:26.12.3
+            misskey_home: /catodon
+            misskey_db_image: groonga/pgroonga:4.1.0-alpine-18
+          - target: sharkey
+            target_host: sharkey.test
+            activitypods_host: activitypods.test
+            compose_overlay: fedify-sidecar/interop/ap/docker-compose.misskey.yml
+            actor_uri: https://sharkey.test/@interop
+            remote_version: Sharkey latest stable (registry.activitypub.software/transfem-org/sharkey:latest; digest in the evidence)
+            misskey_image: registry.activitypub.software/transfem-org/sharkey:latest
+            misskey_home: /sharkey
+            misskey_db_image: ''
+          # The threadiverse: the Pod follows a Lemmy community (a Group actor).
+          - target: lemmy
+            target_host: lemmy.test
+            activitypods_host: activitypods.test
+            compose_overlay: fedify-sidecar/interop/ap/docker-compose.lemmy.yml
+            actor_uri: https://lemmy.test/c/interop
+            remote_version: Lemmy 0.19.22 (dessalines/lemmy:0.19.22)
+          # Iceshrimp.NET: a .NET server of Misskey's lineage, with a Mastodon API.
+          - target: iceshrimp
+            target_host: iceshrimp.test
+            activitypods_host: activitypods.test
+            compose_overlay: fedify-sidecar/interop/ap/docker-compose.iceshrimp.yml
+            # The bootstrap sets the actor's real address (/users/<id>, as Misskey names them).
+            actor_uri: https://iceshrimp.test/@interop
+            remote_version: Iceshrimp.NET latest (iceshrimp.dev/iceshrimp/iceshrimp.net:latest; version and digest in the evidence)
+          # PieFed: the threadiverse in Python, built from its own source at a pinned commit.
+          - target: piefed
+            target_host: piefed.test
+            activitypods_host: activitypods.test
+            compose_overlay: fedify-sidecar/interop/ap/docker-compose.piefed.yml
+            actor_uri: https://piefed.test/c/interop
+            remote_version: PieFed 786a342f6a76ef3d1c4a32b64d6f3911ea9bc6f7 (codeberg.org/rimu/pyfedi, built from source)
           - target: friendica
             target_host: friendica.test
             activitypods_host: activitypods.test
@@ -106,8 +156,8 @@ jobs:
             remote_version: WAFRN main of 2026-12-26 (codeberg.org/wafrn/wafrn-backend sha256:8223bc91c926d2d8508fc0fec13ca47858e22fed28a00758bff8270ed0f94958)
     env:
       FEDERATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      # activity-pods #600 (shared inbox); repin to master once it merges.
-      ACTIVITYPODS_SHA: '957576d8713bb37f6f8b1b26ad3c485eb9d91447'
+      # activity-pods #807 (quotes both ways, Mastodon's deletes, quote approvals) on master of 2026-12-27; repin to master once it merges.
+      ACTIVITYPODS_SHA: 'ce9ba26da651a93239db50ab0e8a178946b5f64c'
       PIXELFED_SHA: 'e33026a9e5334d2c124a7321f8b15d4329b8961f'
       PIXELFED_IMAGE: ap-pixelfed:e33026a9e5334d2c124a7321f8b15d4329b8961f
       COMPOSE_FILE: fedify-sidecar/interop/ap/docker-compose.ap-interop.yml
@@ -123,6 +173,26 @@ jobs:
       WRITEFREELY_ROUTER_OVERLAY: fedify-sidecar/interop/ap/docker-compose.writefreely-router.yml
       WAFRN_ROUTER_OVERLAY: fedify-sidecar/interop/ap/docker-compose.wafrn-router.yml
       WAFRN_OVERLAY: fedify-sidecar/interop/ap/docker-compose.wafrn.yml
+      LEMMY_OVERLAY: fedify-sidecar/interop/ap/docker-compose.lemmy.yml
+      ICESHRIMP_OVERLAY: fedify-sidecar/interop/ap/docker-compose.iceshrimp.yml
+      PIEFED_OVERLAY: fedify-sidecar/interop/ap/docker-compose.piefed.yml
+      PIEFED_SOURCE_COMMIT: 786a342f6a76ef3d1c4a32b64d6f3911ea9bc6f7
+      PIEFED_IMAGE: ap-piefed:786a342f6a76ef3d1c4a32b64d6f3911ea9bc6f7
+      # Targets whose lane also proves posts, edits, deletes, likes, reposts and quotes both ways.
+      INTERACTION_TARGETS: '["mastodon","akkoma","pleroma","misskey","catodon","sharkey","iceshrimp","lemmy","piefed","gotosocial","friendica"]'
+      # Lanes whose interaction steps still have known gaps: they run and record every step, but don't fail
+      # the lane. Friendica: deliveries both ways arrive for some steps and never for others, and it answers
+      # 500 to a Pod's Delete (under study).
+      INTERACTION_TARGETS_RECORDED_ONLY: '[]'
+      # Misskey's forks (catodon, sharkey) run Misskey's lane with their own image; empty means Misskey's own.
+      MISSKEY_IMAGE: ${{ matrix.misskey_image || '' }}
+      MISSKEY_HOME: ${{ matrix.misskey_home || '' }}
+      MISSKEY_DB_IMAGE: ${{ matrix.misskey_db_image || '' }}
+      MISSKEY_HOST: ${{ matrix.target_host }}
+      # Pleroma runs in Akkoma's service with its own source; empty means Akkoma's pinned release.
+      AKKOMA_SOURCE_REPO: ${{ matrix.akkoma_source_repo || 'https://akkoma.dev/AkkomaGang/akkoma.git' }}
+      AKKOMA_SOURCE_REF: ${{ matrix.akkoma_source_ref || 'v3.18.1' }}
+      AKKOMA_SOURCE_COMMIT: ${{ matrix.target == 'pleroma' && 'none' || '792385f4ac1e258c21a3a900342c4ded14db1727' }}
       TARGET: ${{ matrix.target }}
       TARGET_HOST: ${{ matrix.target_host }}
       ACTIVITYPODS_HOST: ${{ matrix.activitypods_host }}
@@ -199,7 +269,13 @@ jobs:
           wafrn_db_password="$(openssl rand -hex 32)"
           wafrn_admin_password="$(openssl rand -hex 16)"
           wafrn_jwt_secret="$(openssl rand -base64 48 | tr -d '\n')"
-          for value in "${activitypods_token}" "${sidecar_token}" "${password_verify_token}" "${oauth_refresh_enc_key}" "${pixelfed_db_password}" "${pixelfed_db_root_password}" "${pixelfed_app_key}" "${misskey_db_password}" "${misskey_setup_password}" "${misskey_user_password}" "${friendica_db_password}" "${friendica_db_root_password}" "${castopod_db_password}" "${castopod_db_root_password}" "${castopod_analytics_salt}" "${castopod_admin_password}" "${castopod_redis_password}" "${bonfire_db_password}" "${bonfire_secret_key_base}" "${bonfire_signing_salt}" "${bonfire_encryption_salt}" "${bonfire_release_cookie}" "${inkwell_db_password}" "${inkwell_secret_key_base}" "${peertube_db_password}" "${peertube_secret}" "${peertube_root_password}" "${peertube_user_password}" "${writefreely_user_password}" "${wafrn_db_password}" "${wafrn_admin_password}" "${wafrn_jwt_secret}"; do echo "::add-mask::${value}"; done
+          lemmy_db_password="$(openssl rand -hex 24)"
+          lemmy_admin_password="$(openssl rand -hex 24)"
+          iceshrimp_db_password="$(openssl rand -hex 32)"
+          piefed_db_password="$(openssl rand -hex 32)"
+          piefed_admin_password="$(openssl rand -hex 24)"
+          piefed_secret_key="$(openssl rand -hex 32)"
+          for value in "${activitypods_token}" "${sidecar_token}" "${password_verify_token}" "${oauth_refresh_enc_key}" "${pixelfed_db_password}" "${pixelfed_db_root_password}" "${pixelfed_app_key}" "${misskey_db_password}" "${misskey_setup_password}" "${misskey_user_password}" "${friendica_db_password}" "${friendica_db_root_password}" "${castopod_db_password}" "${castopod_db_root_password}" "${castopod_analytics_salt}" "${castopod_admin_password}" "${castopod_redis_password}" "${bonfire_db_password}" "${bonfire_secret_key_base}" "${bonfire_signing_salt}" "${bonfire_encryption_salt}" "${bonfire_release_cookie}" "${inkwell_db_password}" "${inkwell_secret_key_base}" "${peertube_db_password}" "${peertube_secret}" "${peertube_root_password}" "${peertube_user_password}" "${writefreely_user_password}" "${wafrn_db_password}" "${wafrn_admin_password}" "${wafrn_jwt_secret}" "${lemmy_db_password}" "${lemmy_admin_password}" "${iceshrimp_db_password}" "${piefed_db_password}" "${piefed_admin_password}" "${piefed_secret_key}"; do echo "::add-mask::${value}"; done
           {
             echo "ACTIVITYPODS_TOKEN=${activitypods_token}"
             echo "SIDECAR_TOKEN=${sidecar_token}"
@@ -233,6 +309,12 @@ jobs:
             echo "WAFRN_DB_PASSWORD=${wafrn_db_password}"
             echo "WAFRN_ADMIN_PASSWORD=${wafrn_admin_password}"
             echo "WAFRN_JWT_SECRET=${wafrn_jwt_secret}"
+            echo "LEMMY_DB_PASSWORD=${lemmy_db_password}"
+            echo "LEMMY_ADMIN_PASSWORD=${lemmy_admin_password}"
+            echo "ICESHRIMP_DB_PASSWORD=${iceshrimp_db_password}"
+            echo "PIEFED_DB_PASSWORD=${piefed_db_password}"
+            echo "PIEFED_ADMIN_PASSWORD=${piefed_admin_password}"
+            echo "PIEFED_SECRET_KEY=${piefed_secret_key}"
           } >> "$GITHUB_ENV"
           printf '{"schema":"activitypods.activitypub.real-multi-run.v1","target":"%s","activityPodsSha":"%s","federationSha":"%s"}\n' \
             "${TARGET}" "${ACTIVITYPODS_SHA}" "${FEDERATION_SHA}" > "${EVIDENCE_DIR}/run-started.json"
@@ -304,11 +386,11 @@ jobs:
               AP_INTEROP_GOTOSOCIAL_USERNAME="${TARGET_USERNAME}" \
                 fedify-sidecar/interop/ap/scripts/bootstrap-gotosocial-account.sh
               ;;
-            akkoma)
+            akkoma|pleroma)
               rm -rf fedify-sidecar/interop/ap/runtime/akkoma
               mkdir -p fedify-sidecar/interop/ap/runtime/akkoma/etc fedify-sidecar/interop/ap/runtime/akkoma/lib
               docker compose -f "${COMPOSE_FILE}" --profile akkoma build akkoma-app
-              AP_INTEROP_AKKOMA_USERNAME="${TARGET_USERNAME}" \
+              AP_INTEROP_AKKOMA_USERNAME="${TARGET_USERNAME}" AP_INTEROP_AKKOMA_FLAVOR="${TARGET}" \
                 fedify-sidecar/interop/ap/scripts/bootstrap-akkoma-account.sh
               ;;
             pixelfed)
@@ -318,13 +400,36 @@ jobs:
               AP_INTEROP_PIXELFED_USERNAME="${TARGET_USERNAME}" \
                 fedify-sidecar/interop/ap/scripts/bootstrap-pixelfed-account.sh
               ;;
-            misskey)
+            misskey|catodon|sharkey)
               fedify-sidecar/interop/ap/scripts/prepare-misskey-config.sh
               AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_MISSKEY_OVERLAY="${MISSKEY_OVERLAY}" \
               AP_INTEROP_MISSKEY_USERNAME="${TARGET_USERNAME}" \
                 fedify-sidecar/interop/ap/scripts/bootstrap-misskey-account.sh
               . fedify-sidecar/interop/ap/runtime/misskey-actor.env
               echo "TARGET_ACTOR_URI=${TARGET_ACTOR_URI}" >> "${GITHUB_ENV}"
+              # A fork pinned by tag: record the exact image it ran.
+              if [[ -n "${MISSKEY_IMAGE}" ]]; then
+                docker image inspect --format '{{json .RepoDigests}}' "${MISSKEY_IMAGE}" | tee "${EVIDENCE_DIR}/image-digest.json"
+              fi
+              ;;
+            lemmy)
+              AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_LEMMY_OVERLAY="${LEMMY_OVERLAY}" \
+              AP_INTEROP_LEMMY_COMMUNITY="${TARGET_USERNAME}" \
+                fedify-sidecar/interop/ap/scripts/bootstrap-lemmy-community.sh
+              ;;
+            iceshrimp)
+              AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_ICESHRIMP_OVERLAY="${ICESHRIMP_OVERLAY}" \
+              AP_INTEROP_ICESHRIMP_USERNAME="${TARGET_USERNAME}" \
+                fedify-sidecar/interop/ap/scripts/bootstrap-iceshrimp-account.sh
+              . fedify-sidecar/interop/ap/runtime/iceshrimp-actor.env
+              echo "TARGET_ACTOR_URI=${TARGET_ACTOR_URI}" >> "${GITHUB_ENV}"
+              # Pinned by tag: record the exact image and version it ran.
+              docker image inspect --format '{{json .RepoDigests}}' iceshrimp.dev/iceshrimp/iceshrimp.net:latest | tee "${EVIDENCE_DIR}/image-digest.json"
+              ;;
+            piefed)
+              AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_PIEFED_OVERLAY="${PIEFED_OVERLAY}" \
+              AP_INTEROP_PIEFED_COMMUNITY="${TARGET_USERNAME}" \
+                fedify-sidecar/interop/ap/scripts/bootstrap-piefed-community.sh
               ;;
             friendica)
               AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_FRIENDICA_OVERLAY="${FRIENDICA_OVERLAY}" \
@@ -379,7 +484,8 @@ jobs:
             | tee "${EVIDENCE_DIR}/proof-router-hosts.json"
           readiness_uri="${TARGET_ACTOR_URI}"
           readiness_accept='application/activity+json'
-          if [[ "${TARGET}" == gotosocial || "${TARGET}" == misskey || "${TARGET}" == bonfire ]]; then
+          if [[ "${TARGET}" == gotosocial || "${TARGET}" =~ ^(misskey|catodon|sharkey|iceshrimp)$ || "${TARGET}" == bonfire ]]; then
+            # Iceshrimp.NET runs with authorized fetch on, as it ships: an unsigned actor GET is refused.
             # Bonfire 1.1.2 ships with reject_unsigned on (authorized fetch) and
             # answered every unsigned actor GET with 401 on the hosted runner.
             # GoToSocial deliberately requires an HTTP signature on actor GETs.
@@ -452,6 +558,20 @@ jobs:
           SEMAPPS_REDIS_TRANSPORTER_URL: redis://127.0.0.1:6379/12
         run: |
           set -euo pipefail
+          if [ "${TARGET}" = lemmy ]; then
+            # Lemmy starts sending to a server it has just met from its newest queued activity, so what it
+            # queued for that server before then (here, the Accept of the first follow) is never sent. A
+            # first follow from a throwaway Pod introduces the Pod's server; the proof uses the second.
+            AP_FEDERATION_RUN_ID="${GITHUB_RUN_ID}-${TARGET}-native-introduce" \
+              node scripts/activitypub-federation-follow-proof.js native "${TARGET_ACTOR_URI}" > /dev/null || true
+            # Wait until Lemmy has a sender for the Pod's server (it looks for new servers once a minute).
+            for attempt in $(seq 1 45); do
+              senders="$(docker compose -f "${GITHUB_WORKSPACE}/${COMPOSE_FILE}" -f "${GITHUB_WORKSPACE}/${TARGET_COMPOSE_OVERLAY}" exec -T lemmy-db \
+                psql -U lemmy -d lemmy -tAc "select count(*) from federation_queue_state q join instance i on i.id = q.instance_id where i.domain = '${ACTIVITYPODS_HOST}'" 2>/dev/null | tr -d '[:space:]' || true)"
+              if [ "${senders:-0}" != "0" ]; then echo "Lemmy sends to ${ACTIVITYPODS_HOST} after ${attempt} checks"; break; fi
+              sleep 4
+            done
+          fi
           AP_FEDERATION_RUN_ID="${GITHUB_RUN_ID}-${TARGET}-native" \
             node scripts/activitypub-federation-follow-proof.js native "${TARGET_ACTOR_URI}" \
             | tee "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-origin.log"
@@ -477,6 +597,25 @@ jobs:
               tail -n 1 "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-exchange.log" > "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-exchange.json"
               ;;
           esac
+
+      - name: Prove posts, edits, deletes, likes, reposts and quotes (native)
+        id: native-interactions
+        if: steps.native-proof.outcome == 'success' && contains(fromJSON(env.INTERACTION_TARGETS), matrix.target)
+        continue-on-error: true
+        working-directory: activitypods/pod-provider/backend
+        shell: bash
+        env:
+          SEMAPPS_REDIS_TRANSPORTER_URL: redis://127.0.0.1:6379/12
+        run: |
+          set -euo pipefail
+          origin="${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-origin.json"
+          actor_uri="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).actorUri")"
+          sender="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).senderUsername")"
+          sh "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/scripts/prove-interactions.sh" "${TARGET}" native "${actor_uri}" "${sender}" "${TARGET_USERNAME}" \
+            | tee "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-interactions.log" || status=$?
+          # The summary line is written whether or not a step failed: keep it before passing the failure on.
+          tail -n 1 "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-interactions.log" > "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-interactions.json"
+          exit "${status:-0}"
 
       - name: Stop native ActivityPods
         shell: bash
@@ -604,6 +743,25 @@ jobs:
               ;;
           esac
 
+      - name: Prove posts, edits, deletes, likes, reposts and quotes (external)
+        id: external-interactions
+        if: steps.external-proof.outcome == 'success' && contains(fromJSON(env.INTERACTION_TARGETS), matrix.target)
+        continue-on-error: true
+        working-directory: activitypods/pod-provider/backend
+        shell: bash
+        env:
+          SEMAPPS_REDIS_TRANSPORTER_URL: redis://127.0.0.1:6379/12
+        run: |
+          set -euo pipefail
+          origin="${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-origin.json"
+          actor_uri="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).actorUri")"
+          sender="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).senderUsername")"
+          sh "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/scripts/prove-interactions.sh" "${TARGET}" external "${actor_uri}" "${sender}" "${TARGET_USERNAME}" \
+            | tee "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-interactions.log" || status=$?
+          # The summary line is written whether or not a step failed: keep it before passing the failure on.
+          tail -n 1 "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-interactions.log" > "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/external-interactions.json"
+          exit "${status:-0}"
+
       - name: Show how the sidecar proof's sender key is linked
         if: steps.external-proof.outcome == 'failure'
         continue-on-error: true
@@ -654,7 +812,15 @@ jobs:
           const exchangeComplete = !exchangeRequired ||
             (nativeExchange?.ok === true && nativeExchange?.mode === 'native' &&
              externalExchange?.ok === true && externalExchange?.mode === 'external');
-          const complete = nativeComplete && externalComplete && exchangeComplete;
+          // Posts, edits, deletes, likes, reposts and quotes both ways, where the lane runs them.
+          const interactionsRun = JSON.parse(process.env.INTERACTION_TARGETS).includes(process.env.TARGET);
+          const interactionsRequired = interactionsRun && !JSON.parse(process.env.INTERACTION_TARGETS_RECORDED_ONLY).includes(process.env.TARGET);
+          const nativeInteractions = readJson('native-interactions.json');
+          const externalInteractions = readJson('external-interactions.json');
+          const interactionsComplete = !interactionsRequired ||
+            (nativeInteractions?.schema === 'ap.interop.interactions.v1' && nativeInteractions?.ok === true &&
+             externalInteractions?.schema === 'ap.interop.interactions.v1' && externalInteractions?.ok === true);
+          const complete = nativeComplete && externalComplete && exchangeComplete && interactionsComplete;
           const summary = {
             schema: 'activitypods.activitypub.real-multi-implementation.v1',
             complete,
@@ -666,9 +832,10 @@ jobs:
               ? { complete: true, actorUri: nativeOrigin.actorUri, activityId: nativeOrigin.activityId, persistedFollowCount: nativeAcceptance.persistedFollowCount, sidecarRunning: false }
               : { complete: false, stepOutcome: process.env.NATIVE_PROOF_OUTCOME },
             external: externalComplete
-              ? { complete: true, actorUri: externalOrigin.actorUri, activityId: externalOrigin.activityId, persistedFollowCount: externalAcceptance.persistedFollowCount, durableHandoffQueued: externalOrigin.durableHandoffQueued, nativeRemotePostSuppressed: externalOrigin.nativeRemotePostSuppressed, successfulActivityPodsSigningCalls: signing.successfulSigningCalls, signerKeyIds: signing.signerKeyIds, deliveredInboxPaths: signing.deliveredInboxPaths, bodySha256Base64: signing.bodySha256Base64 }
+              ? { complete: true, actorUri: externalOrigin.actorUri, activityId: externalOrigin.activityId, persistedFollowCount: externalAcceptance.persistedFollowCount, durableHandoffQueued: externalOrigin.durableHandoffQueued, nativeRemotePostSuppressed: externalOrigin.nativeRemotePostSuppressed, successfulActivityPodsSigningCalls: signing.successfulSigningCalls, otherSignedDeliveries: signing.otherSuccessfulPosts, signerKeyIds: signing.signerKeyIds, deliveredInboxPaths: signing.deliveredInboxPaths, bodySha256Base64: signing.bodySha256Base64 }
               : { complete: false, stepOutcome: process.env.EXTERNAL_PROOF_OUTCOME },
-            ...(exchangeRequired ? { otherDirection: { complete: exchangeComplete, native: nativeExchange, external: externalExchange } } : {})
+            ...(exchangeRequired ? { otherDirection: { complete: exchangeComplete, native: nativeExchange, external: externalExchange } } : {}),
+            ...(interactionsRun ? { interactions: { required: interactionsRequired, complete: interactionsRequired ? interactionsComplete : nativeInteractions?.ok === true && externalInteractions?.ok === true, native: nativeInteractions, external: externalInteractions } } : {})
           };
           fs.writeFileSync(`${root}/summary.json`, JSON.stringify(summary, null, 2) + '\n');
           console.log(JSON.stringify(summary, null, 2));
@@ -697,16 +864,19 @@ jobs:
           case "${TARGET}" in
             mastodon) docker compose -f "${COMPOSE_FILE}" --profile mastodon logs --no-color mastodon-web-app mastodon-sidekiq 2>/dev/null || true ;;
             gotosocial) docker compose -f "${COMPOSE_FILE}" logs --no-color gotosocial-app 2>/dev/null || true ;;
-            akkoma) docker compose -f "${COMPOSE_FILE}" --profile akkoma logs --no-color akkoma-app 2>/dev/null || true ;;
+            akkoma|pleroma) docker compose -f "${COMPOSE_FILE}" --profile akkoma logs --no-color akkoma-app 2>/dev/null || true ;;
             pixelfed) docker compose -f "${COMPOSE_FILE}" -f "${PIXELFED_OVERLAY}" logs --no-color pixelfed-app pixelfed-horizon 2>/dev/null || true ;;
-            misskey) docker compose -f "${COMPOSE_FILE}" -f "${MISSKEY_OVERLAY}" logs --no-color misskey-app misskey-db 2>/dev/null || true ;;
+            misskey|catodon|sharkey) docker compose -f "${COMPOSE_FILE}" -f "${MISSKEY_OVERLAY}" logs --no-color misskey-app misskey-db 2>/dev/null || true ;;
+            lemmy) docker compose -f "${COMPOSE_FILE}" -f "${LEMMY_OVERLAY}" logs --no-color lemmy-app 2>/dev/null || true ;;
+            iceshrimp) docker compose -f "${COMPOSE_FILE}" -f "${ICESHRIMP_OVERLAY}" logs --no-color iceshrimp-app 2>/dev/null | grep -v 'Migrations >' || true ;;
+            piefed) docker compose -f "${COMPOSE_FILE}" -f "${PIEFED_OVERLAY}" logs --no-color piefed-app piefed-celery 2>/dev/null | grep -v 'PLUGIN DEBUG\|in hooks:' || true ;;
             friendica)
               docker compose -f "${COMPOSE_FILE}" -f "${FRIENDICA_OVERLAY}" logs --no-color friendica-app friendica-worker 2>/dev/null || true
               # Friendica logs receiver, signature and worker decisions to its own
               # file, not to container stdout.
               echo "::group::friendica log files"
               docker compose -f "${COMPOSE_FILE}" -f "${FRIENDICA_OVERLAY}" exec -T friendica-app \
-                sh -c 'ls -la /var/www/html /var/www/html/log 2>&1 | head -60; for f in /var/www/html/friendica.log /var/www/html/log/friendica.log; do echo "== $f"; tail -n 3000 "$f" 2>&1; done' 2>&1 || true
+                sh -c 'for f in /var/www/html/friendica.log /var/www/html/log/friendica.log; do [ -f "$f" ] || continue; echo "== $f (lines about the Pod, deliveries and errors)"; grep -E "activitypods\.test|Delivery|APDelivery|transmit|Notifier|Processing|Receiver|signature|HTTP|ERROR|WARNING|Exception" "$f" | grep -vE "Sleeping|Woke up" | tail -n 1500; done' 2>&1 || true
               echo "::endgroup::"
               # What Friendica stored about the inbound Follow, whatever its log says.
               echo "::group::friendica database state"
@@ -753,8 +923,17 @@ jobs:
           if [[ "${TARGET}" == pixelfed ]]; then
             docker compose -f "${COMPOSE_FILE}" -f "${PIXELFED_OVERLAY}" down -v || true
           fi
-          if [[ "${TARGET}" == misskey ]]; then
+          if [[ "${TARGET}" =~ ^(misskey|catodon|sharkey)$ ]]; then
             docker compose -f "${COMPOSE_FILE}" -f "${MISSKEY_OVERLAY}" down -v || true
+          fi
+          if [[ "${TARGET}" == lemmy ]]; then
+            docker compose -f "${COMPOSE_FILE}" -f "${LEMMY_OVERLAY}" down -v || true
+          fi
+          if [[ "${TARGET}" == iceshrimp ]]; then
+            docker compose -f "${COMPOSE_FILE}" -f "${ICESHRIMP_OVERLAY}" down -v || true
+          fi
+          if [[ "${TARGET}" == piefed ]]; then
+            docker compose -f "${COMPOSE_FILE}" -f "${PIEFED_OVERLAY}" down -v || true
           fi
           if [[ "${TARGET}" == friendica ]]; then
             docker compose -f "${COMPOSE_FILE}" -f "${FRIENDICA_OVERLAY}" down -v || true
