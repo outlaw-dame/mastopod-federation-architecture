@@ -89,6 +89,10 @@ test('asset repair counts no HLS/DASH and no smaller rendition on a GIF as healt
   assert.equal(videoRequiresPlaybackRendition({ presentation: 'gif' }), false);
   assert.equal(videoExpectsStreaming({}), true);
   assert.equal(videoRequiresPlaybackRendition({}), true);
+  // Nor has a copy of another server's video, unless one of our accounts holds the same file.
+  assert.equal(videoRequiresPlaybackRendition({ ownerId: 'remote:tube.example' }), false);
+  assert.equal(videoExpectsStreaming({ ownerId: 'remote:tube.example' }), false);
+  assert.equal(videoRequiresPlaybackRendition({ ownerId: 'remote:tube.example', ownerIds: ['remote:tube.example', 'https://pod.example/ada'] }), true);
 });
 
 test('a short video without sound is a GIF from another server; one with sound, or a long one, is a video', async () => {

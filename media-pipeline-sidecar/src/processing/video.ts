@@ -94,6 +94,11 @@ export interface VideoRenditionOptions {
   av1?: boolean;
   /** Package HLS and DASH (default true); false for GIFs published as video. */
   streaming?: boolean;
+  /**
+   * Make the smaller MP4s and what is built from them (default true). False for other servers' videos: readers get
+   * the cached original (remoteMediaProxy), so those would keep them waiting for files nobody asks for.
+   */
+  playback?: boolean;
 }
 
 export async function renderVideoRenditions(
@@ -151,6 +156,7 @@ export async function renderVideoRenditions(
 
   result.previewPath = previewPath;
   result.thumbnailPath = thumbnailPath;
+  if (options.playback === false) return result;
   const playbackVariants = await transcodePlaybackVariants({
     inputPath,
     outputDir,

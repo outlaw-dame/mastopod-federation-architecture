@@ -10,6 +10,7 @@ import {
   headFilebaseObject,
   uploadToFilebase
 } from '../storage/filebaseClient';
+import { isRemoteOwner } from '../remote/remoteMediaProxy';
 import { persistVideoRenditions } from '../storage/videoArtifactPersistence';
 import { cleanupWorkerScratchDir, createWorkerScratchDir } from '../utils/tempFiles';
 
@@ -259,6 +260,7 @@ async function reconcileVideoAsset(
     await downloadFromFilebaseToPath(originalKey, originalPath);
 
     const renditions = await renderVideoRenditions(originalPath, scratchDir, asset.mimeType, {
+      playback: !onlyRemote(asset),
       streaming: videoExpectsStreaming(asset)
     });
     const persistedRenditions = await persistVideoRenditions(asset.sha256, renditions);
@@ -298,12 +300,20 @@ async function reconcileVideoAsset(
  * it has no HLS/DASH on purpose, and its own MP4 plays everywhere, so it may
  * have no smaller playback rendition either. Neither counts as damage.
  */
-export function videoExpectsStreaming(asset: Pick<CanonicalAsset, 'presentation'>): boolean {
-  return asset.presentation !== 'gif';
+export function videoExpectsStreaming(asset: VideoKind): boolean {
+  return asset.presentation !== 'gif' && !onlyRemote(asset);
 }
 
-export function videoRequiresPlaybackRendition(asset: Pick<CanonicalAsset, 'presentation'>): boolean {
-  return asset.presentation !== 'gif';
+export function videoRequiresPlaybackRendition(asset: VideoKind): boolean {
+  return asset.presentation !== 'gif' && !onlyRemote(asset);
+}
+
+type VideoKind = Pick<CanonicalAsset, 'presentation'> & Partial<Pick<CanonicalAsset, 'ownerId' | 'ownerIds'>>;
+
+/** A copy of another server's video that none of our accounts holds: it is served as it is, with no other sizes. */
+function onlyRemote({ ownerId, ownerIds }: VideoKind): boolean {
+  const owners = [ownerId, ...(ownerIds ?? [])].filter((owner): owner is string => Boolean(owner));
+  return owners.length > 0 && owners.every((owner) => isRemoteOwner(owner));
 }
 
 async function identifyMissingVideoArtifacts(asset: CanonicalAsset): Promise<MissingVideoArtifacts> {

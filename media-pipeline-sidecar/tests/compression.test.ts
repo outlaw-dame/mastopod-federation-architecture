@@ -67,6 +67,13 @@ test('HLS and DASH share one set of copied segments, cut from keyframe-aligned p
   await mkdir(out);
   const result = await renderVideoRenditions(input, out, 'video/mp4');
 
+  // Another server's video: its poster and length, and nothing is encoded.
+  const copyOut = path.join(dir, 'copy');
+  await mkdir(copyOut);
+  const copy = await renderVideoRenditions(input, copyOut, 'video/mp4', { playback: false });
+  assert.deepEqual([copy.width, copy.height, Boolean(copy.previewPath), copy.playbackVariants, copy.streamingManifests], [1280, 720, true, undefined, undefined]);
+  assert.deepEqual((await readdir(copyOut)).filter((name) => !name.startsWith('video-p') && !name.startsWith('video-t')), []);
+
   const playback = result.playbackVariants ?? [];
   assert.equal(playback.length, 2);
   for (const variant of playback) {

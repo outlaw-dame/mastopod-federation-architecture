@@ -24,8 +24,8 @@ const NEW_DAYS = 2;
 const POPULAR_DAYS = 14;
 const NEW_PER_READ = 15;
 const POPULAR_PER_READ = 10;
-/** Accounts looked at for each: every one may take a few reads of its server the first time. */
-const CHECKED_PER_READ = 40;
+/** Accounts asked for each that aren't here yet: every one may take a few reads of its server the first time in a day. */
+const CHECKED_PER_READ = 100;
 const RECHECKED_AT_ONCE = 10;
 /** A like says more than a view. */
 const LIKE = 5;
