@@ -34,6 +34,11 @@ export interface BridgedActorDidResolverDeps {
     handle: string | null;
     pdsEndpoint: string | null;
   }>;
+  /**
+   * The user name an actor states for itself (preferredUsername), for servers whose actor addresses hold a number
+   * (Mastodon's `/ap/users/<number>`). Throws when the actor cannot be read now.
+   */
+  usernameOf?(actorUrl: string): Promise<string | null>;
   /** Per-step timeout in ms. Default 2500. */
   timeoutMs?: number;
   positiveTtlSeconds?: number;
@@ -97,7 +102,9 @@ export class BridgedActorDidResolver {
   }
 
   private async lookup(actorUrl: string): Promise<string | null> {
-    const handle = bridgyHandleFor(actorUrl);
+    const numbered = /\/\d+\/?$/.test(actorUrl) && this.deps.usernameOf;
+    const username = numbered ? await withTimeout(numbered.call(this.deps, actorUrl), this.timeoutMs) : undefined;
+    const handle = username === null ? null : bridgyHandleFor(actorUrl, username);
     if (!handle) return null;
     const did = await withTimeout(this.deps.resolveHandleToDid(handle), this.timeoutMs);
     if (!did || !isRepoDid(did)) return null;
@@ -116,9 +123,10 @@ export class BridgedActorDidResolver {
 
 /**
  * The handle Bridgy Fed gives the actor's ATProto account, from its URL's last path segment (`/users/alice`,
- * `/@alice`) and host; underscores and tildes become hyphens as Bridgy does. Null when no valid handle results.
+ * `/@alice`), or from `name` where that isn't one, and host; underscores and tildes become hyphens as Bridgy does. Null
+ * when no valid handle results.
  */
-export function bridgyHandleFor(actorUrl: string): string | null {
+export function bridgyHandleFor(actorUrl: string, name?: string): string | null {
   let url: URL;
   try {
     url = new URL(actorUrl);
@@ -127,11 +135,11 @@ export function bridgyHandleFor(actorUrl: string): string | null {
   }
   if (url.protocol !== 'https:' || url.search || url.hash || url.username || url.password || url.port) return null;
   const segments = url.pathname.split('/').filter(Boolean);
-  const last = segments[segments.length - 1];
+  const last = name ?? segments[segments.length - 1];
   if (!last) return null;
   let username: string;
   try {
-    username = decodeURIComponent(last).replace(/^@/, '');
+    username = (name ?? decodeURIComponent(last)).replace(/^@/, '');
   } catch {
     return null;
   }

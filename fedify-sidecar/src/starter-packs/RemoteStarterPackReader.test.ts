@@ -420,3 +420,40 @@ describe('collections by their page, and items by their address', () => {
     expect(elsewhere.apFetch).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('people on the other network', () => {
+  const NATIVE = 'did:plc:nativeaaaaaaaaaaaaaaaaaa';
+
+  it('shows ATProto accounts a pack on another ActivityPods server names, by DID or bridged address, once', async () => {
+    const deps = apDeps({
+      [COLLECTION]: collection([
+        // As packDocument (activity-pods, lib/starter-packs.mts) serves a Bluesky member.
+        { id: 'https://pods.example/alice/data/starter-pack-items/1', type: 'FeaturedItem', featuredObject: MEMBER_A, published: '2026-12-02T00:00:00.000Z' },
+        { type: 'FeaturedItem', featuredObject: `https://bsky.brid.gy/ap/${MEMBER_A}` },
+        { type: 'FeaturedItem', featuredObject: `https://bsky.brid.gy/ap/${NATIVE}` },
+        // Anyone else still needs their own server's word.
+        { type: 'FeaturedItem', featuredObject: BOB },
+        { type: 'FeaturedItem', featuredObject: 'did:key:z6Mk' },
+      ]),
+    });
+    const originals = vi.fn(async () => new Map<string, string>());
+    const result = await new RemoteStarterPackReader({ ...deps, originals } as never).read(COLLECTION);
+    expect(result).toMatchObject({ state: 'found', pack: { members: [{ id: MEMBER_A, featuredAt: '2026-12-02T00:00:00.000Z' }, { id: NATIVE }] } });
+    expect((result as { pack: { members: unknown[] } }).pack.members).toHaveLength(2);
+  });
+
+  it('shows the fediverse account of someone a Bluesky pack lists by their bridged copy', async () => {
+    const originals = vi.fn(async () => new Map([[MEMBER_A, BOB]]));
+    const isSubjectRefused = vi.fn(async () => false);
+    const screen = { isDomainBlocked: vi.fn(async () => false), isSubjectRefused };
+    const reader = new RemoteStarterPackReader({ ...atDeps(), originals, screen } as never);
+    const result = await reader.read(PACK_URI) as { pack: { members: Array<{ id: string }>; memberCount: number } };
+    expect(result.pack.members.map(({ id }) => id)).toEqual([BOB, MEMBER_B]);
+    expect(result.pack.memberCount).toBe(2);
+    // Remembered with the pack, and a block here on their own server leaves them out.
+    isSubjectRefused.mockResolvedValue(true);
+    const again = await reader.read(PACK_URI) as { pack: { members: Array<{ id: string }> } };
+    expect(again.pack.members.map(({ id }) => id)).toEqual([MEMBER_B]);
+    expect(originals).toHaveBeenCalledTimes(1);
+  });
+});

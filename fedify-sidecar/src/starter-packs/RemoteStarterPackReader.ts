@@ -18,6 +18,8 @@
  * A pack may be asked for by its web page (bsky.app/starter-pack/…, a Mastodon, Pixelfed or Loops page): the answer
  * names the pack's own address, read again from there, so a page can't speak for a pack on another server.
  *
+ * Someone's bridged copy (Bridgy Fed) is shown as the person's own account, on whichever network that is, once.
+ *
  * A read is remembered for a few minutes (one key per pack), so opening a pack again costs one Redis read. A pack
  * that is gone is remembered for a minute. Refusals (blocked server, policy) are not remembered.
  *
@@ -26,6 +28,7 @@
 
 import { createHash } from 'node:crypto';
 import type { RemoteFetchRequest, RemoteFetchResult } from '../remote-fetch/RemoteFetchService.js';
+import { didOfBridgedActor } from '../discovery/CrossNetwork.js';
 import type { ProvenRecord } from '../at-adapter/ingress/ProductionAtCommitVerifier.js';
 
 export const MAX_PACK_MEMBERS = 150;
@@ -38,7 +41,7 @@ const MAX_LISTITEM_PAGES = 20;
 const FOUND_TTL_SECONDS = 300;
 const ABSENT_TTL_SECONDS = 60;
 const AUTH_TTL_SECONDS = 3_600;
-const CACHE_PREFIX = 'remote-pack:v2:';
+const CACHE_PREFIX = 'remote-pack:v3:';
 const APPVIEW_LIST_PAGES = 5;
 const LEFT_TTL_SECONDS = 24 * 60 * 60;
 
@@ -141,6 +144,8 @@ export interface RemoteStarterPackReaderDeps {
   resolveHandle?: (handle: string) => Promise<string | null>;
   /** The public AppView, which leaves out members who asked not to be shown in the list. */
   appView?: (method: string, params: Record<string, string | string[]>) => Promise<unknown>;
+  /** Which accounts are bridged copies, with the person's own account (OriginalAccounts). */
+  originals?: (ids: readonly string[]) => Promise<ReadonlyMap<string, string>>;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
 }
 
@@ -190,7 +195,7 @@ export class RemoteStarterPackReader {
     }
 
     const read = at ? await this.readAtproto(at[1]!, at[2]!) : await this.readActivityPub(uri);
-    const result = 'result' in read ? read.result : read;
+    const result = await this.withOriginals('result' in read ? read.result : read);
     const pdsHost = 'result' in read ? read.pdsHost : null;
     if (result.state !== 'refused') {
       const ttl = result.state === 'found' ? FOUND_TTL_SECONDS : ABSENT_TTL_SECONDS;
@@ -198,6 +203,19 @@ export class RemoteStarterPackReader {
       await this.deps.cache.set(key, JSON.stringify(entry), 'EX', ttl).catch(() => undefined);
     }
     return this.screened(result, pdsHost);
+  }
+
+  /** The pack with each bridged copy replaced by the person's own account, and nobody in it twice. */
+  private async withOriginals(result: RemotePackResult): Promise<RemotePackResult> {
+    if (result.state !== 'found' || !this.deps.originals) return result;
+    const { pack } = result;
+    const originals = await this.deps.originals(pack.members.map((member) => member.id));
+    if (!originals.size) return result;
+    const seen = new Set<string>();
+    const members = pack.members
+      .map((member) => ({ ...member, id: originals.get(member.id) ?? member.id }))
+      .filter((member) => !seen.has(member.id) && !!seen.add(member.id));
+    return { state: 'found', pack: { ...pack, members, memberCount: pack.memberCount - (pack.members.length - members.length) } };
   }
 
   /** The at:// address behind a starter pack's page on bsky.app; any other address as it is. Null: nobody has that handle. */
@@ -255,10 +273,8 @@ export class RemoteStarterPackReader {
     const pack = result.pack;
     if (pack.source === 'atproto') {
       if (pdsHost && (await screen.isDomainBlocked(pdsHost))) return { state: 'refused', reason: 'this server is blocked here' };
-      return result;
-    }
-    if (await this.refusedActor(pack.uri, pack.curator)) return { state: 'refused', reason: 'policy' };
-    const verdicts = await mapLimit(pack.members, AUTH_CONCURRENCY, (member) => this.refusedActor(member.id, member.id));
+    } else if (await this.refusedActor(pack.uri, pack.curator)) return { state: 'refused', reason: 'policy' };
+    const verdicts = await mapLimit(pack.members, AUTH_CONCURRENCY, async (member) => !MEMBER_DID.test(member.id) && this.refusedActor(member.id, member.id));
     const members = pack.members.filter((_, index) => !verdicts[index]);
     return members.length === pack.members.length ? result : { state: 'found', pack: { ...pack, members } };
   }
@@ -442,7 +458,8 @@ export class RemoteStarterPackReader {
     // The server says it holds more than could be read.
     if (totalItems > items.length) complete = false;
 
-    const candidates: Array<{ member: string; authorization: string; featuredAt?: string }> = [];
+    // Without an authorization: an ATProto account, which has no way to give one (as in any Bluesky starter pack).
+    const candidates: Array<{ member: string; authorization: string | null; featuredAt?: string }> = [];
     const seen = new Set<string>();
     // Items given by address only are read from the collection's own server.
     const readItems = await mapLimit(items, AUTH_CONCURRENCY, async (raw): Promise<Record<string, unknown> | null> => {
@@ -461,17 +478,21 @@ export class RemoteStarterPackReader {
         complete = false;
         continue;
       }
-      const member = idOf(item['featuredObject']);
+      const named = idOf(item['featuredObject']);
+      const bridged = named ? didOfBridgedActor(named) : null;
+      const member = bridged ?? named;
       const authorization = idOf(item['featureAuthorization']);
-      if (!member || !authorization || !isHttpsUrl(member) || seen.has(member)) continue;
+      if (!member || seen.has(member)) continue;
+      const onAtproto = MEMBER_DID.test(member);
       // Consent is given by the member's own server, never by the collection's.
-      if (!sameOrigin(member, authorization)) continue;
+      if (!onAtproto && (!authorization || !isHttpsUrl(member) || !sameOrigin(member, authorization))) continue;
       seen.add(member);
       const featuredAt = isoOrNull(item['published']);
-      candidates.push({ member, authorization, ...(featuredAt ? { featuredAt } : {}) });
+      candidates.push({ member, authorization: onAtproto ? null : authorization, ...(featuredAt ? { featuredAt } : {}) });
     }
 
-    const verdicts = await mapLimit(candidates, AUTH_CONCURRENCY, (candidate) => this.authorized(id, candidate.member, candidate.authorization));
+    const verdicts = await mapLimit(candidates, AUTH_CONCURRENCY, async (candidate) =>
+      candidate.authorization ? this.authorized(id, candidate.member, candidate.authorization) : 'ok');
     const members: RemotePackMember[] = [];
     candidates.forEach((candidate, index) => {
       const verdict = verdicts[index];

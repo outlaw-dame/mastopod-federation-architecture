@@ -103,6 +103,7 @@ import {
   type RemoteStarterPackReaderCache,
   type RemoteStarterPackReaderDeps,
 } from "./starter-packs/RemoteStarterPackReader.js";
+import { OriginalAccounts } from "./starter-packs/OriginalAccounts.js";
 import { registerRemoteStarterPackRoute } from "./starter-packs/routes.js";
 import { StarterPackAtSync } from "./at-adapter/starterpacks/StarterPackAtSync.js";
 import {
@@ -962,6 +963,8 @@ let referenceListOptOut: ReferenceListOptOut | null = null;
 /** The DID a handle belongs to; set once the ATProto side is up. */
 let packHandleResolver: ((handle: string) => Promise<string | null>) | null = null;
 let remotePackApFetch: RemoteStarterPackReaderDeps["apFetch"] | null = null;
+/** Whose bridged copies accounts are; set once the ATProto side is up. */
+let originalAccounts: OriginalAccounts | null = null;
 let remotePackAt: Pick<HttpAtSyncRebuilder, "fetchProvenRecord" | "listOriginRecords"> | null = null;
 /** Set once the ATProto side is up; the feed's media linker reads them per request. */
 const feedAtMediaResolvers: {
@@ -3113,6 +3116,7 @@ async function main() {
       const packAppView = discoveryAppView(process.env, process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)");
       registerRemoteStarterPackRoute(app, {
         sidecarToken: config.sidecarToken,
+        getOriginals: () => originalAccounts,
         getReader: () => {
           const at = remotePackAt;
           const apFetch = remotePackApFetch;
@@ -3142,6 +3146,7 @@ async function main() {
               appView: packAppView,
             } : {}),
             ...(packHandleResolver ? { resolveHandle: packHandleResolver } : {}),
+            ...(originalAccounts ? { originals: originalAccounts.originals.bind(originalAccounts) } : {}),
             logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
           });
         },
@@ -4303,6 +4308,18 @@ async function main() {
           redis: atRedis,
           resolveHandleToDid: (handle) => observedAtIdentityResolver.resolveHandleToDid(handle),
           resolveDocument: (did) => observedAtIdentityResolver.resolveDocument(did),
+          usernameOf: async (actorUrl) => {
+            const read = await remotePackApFetch?.({ url: actorUrl, accept: "application/activity+json" });
+            if (!read?.ok) throw new Error("the actor could not be read");
+            const name = (read.body as { preferredUsername?: unknown } | null | undefined)?.preferredUsername;
+            return typeof name === "string" ? name : null;
+          },
+        });
+        originalAccounts = new OriginalAccounts({
+          appView: discoveryAppView(process.env, process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)"),
+          resolveDocument: (did) => observedAtIdentityResolver.resolveDocument(did),
+          bridged: listMemberBridgedResolver,
+          logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
         });
         moderationListAtSync = new ModerationListAtSync({
           redis: atRedis,
