@@ -327,6 +327,9 @@ export class OAuthAuthorizationServer implements OAuthAuthorizationServerContrac
       }
       throw new OAuthError('invalid_grant', 400, 'refresh_token is revoked or unknown');
     }
+    if (await this.deps.refreshStore.isFamilyRevoked(current.familyId)) {
+      throw new OAuthError('invalid_grant', 400, 'refresh_token is revoked or unknown');
+    }
     if (current.clientId !== input.client_id) {
       throw new OAuthError('invalid_client', 401, 'client_id does not match refresh token');
     }
@@ -445,7 +448,7 @@ export class OAuthAuthorizationServer implements OAuthAuthorizationServerContrac
     );
 
     const now = Math.floor(Date.now() / 1000);
-    await this.deps.refreshStore.put({
+    const stored = await this.deps.refreshStore.put({
       refreshTokenId: refreshJti,
       familyId: input.familyId,
       grantId: input.grantId,
@@ -459,6 +462,10 @@ export class OAuthAuthorizationServer implements OAuthAuthorizationServerContrac
       replacedByTokenId: input.replacedTokenId,
       familyIssuedAtEpochSec: input.familyIssuedAtEpochSec,
     });
+    if (!stored) {
+      // The sign-in was revoked while this renewal ran: hand out nothing.
+      throw new OAuthError('invalid_grant', 400, 'refresh_token is revoked or unknown');
+    }
 
     return {
       access_token,

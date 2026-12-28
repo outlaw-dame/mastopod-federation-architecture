@@ -30,6 +30,16 @@ class FakeRedis {
   async del(key: string) {
     return this.values.delete(key) ? 1 : 0;
   }
+  async exists(key: string) {
+    return this.values.has(key) ? 1 : 0;
+  }
+  // Only the store's put-unless-revoked script: KEYS token, family set, revoked marker; ARGV value, ttl.
+  async eval(_script: string, _numKeys: number, token: string, family: string, revoked: string, value: string) {
+    if (this.values.has(revoked)) return 0;
+    this.values.set(token, value);
+    this.sets.set(family, new Set([...(this.sets.get(family) ?? []), token]));
+    return 1;
+  }
   async mget(...keys: string[]) {
     return keys.map((key) => this.values.get(key) ?? null);
   }
@@ -256,6 +266,22 @@ describe('ATProto OAuth sign-out', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('a renewal that was under way when the sign-in was revoked stores no live token', async () => {
+    const now = { ms: 1_800_000_000_000 };
+    atTime(now);
+    const { signIn, refreshStore, renew } = await setup(now);
+    const first = await signIn();
+    const record = (await refreshStore.get(
+      JSON.parse(Buffer.from(first.refresh_token.split('.')[1]!, 'base64url').toString()).jti,
+    ))!;
+    // The revocation lands after the renewal read the token and before it stores the next one.
+    await refreshStore.revokeFamily(record.familyId, Math.floor(now.ms / 1000));
+    await expect(
+      refreshStore.put({ ...record, refreshTokenId: randomUUID(), revokedAtEpochSec: undefined, familyRevoked: undefined }),
+    ).resolves.toBe(false);
+    await expect(renew(first.refresh_token)).rejects.toMatchObject({ code: 'invalid_grant' });
   });
 
   it('advertises the revocation endpoint', async () => {
