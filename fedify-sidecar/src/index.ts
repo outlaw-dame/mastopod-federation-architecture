@@ -4978,6 +4978,8 @@ async function main() {
             refreshStore: oauthRefreshStore,
             grantStore: oauthGrantStore,
             nonceStore: oauthNonceStore,
+            // A password reset or change signs OAuth apps out too, not only password sessions.
+            ...(sessionRevocationStore ? { revocationStore: sessionRevocationStore } : {}),
             scopeExpander: new OAuthScopeExpander({
               resolveDidDocument: async (did) =>
                 (await observedAtIdentityResolver.resolveDocument(did).catch(() => null))?.didDocument ?? null,
@@ -4993,6 +4995,7 @@ async function main() {
             keyManager: oauthKeyManager,
             dpopVerifier,
             nonceFactory: () => oauthAuthorizationServer.mintDpopNonce(),
+            ...(sessionRevocationStore ? { revocationStore: sessionRevocationStore } : {}),
           });
 
           oauthTokenVerifier = localOauthTokenVerifier;
