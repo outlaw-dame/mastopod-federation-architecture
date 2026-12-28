@@ -136,7 +136,7 @@ jobs:
           git clone https://codeberg.org/rimu/pyfedi.git p && cd p && git checkout -q 786a342f6a76ef3d1c4a32b64d6f3911ea9bc6f7
           echo "=== init-db rest"; sed -n 200,290p app/cli.py
           echo "=== testing command"; sed -n 751,800p app/cli.py
-          echo "=== alpha routes"; grep -n "@bp.route('/api/alpha" app/api/alpha/routes.py | grep -E "user/login|user/register|community'|community/follow|post'|post/list|post/like|post/delete|comment'|comment/list|comment/like|resolve|site'" | head -60
+          echo "=== alpha routes"; grep -n "api/alpha/" app/api/alpha/routes.py | grep -v "^ *#" | head -150
           echo "=== login test"; sed -n 1,60p tests/api/test_login.py
           echo "=== get_request uses the private check"; grep -n "is_invalid_get_request_uri" -r app --include=*.py | head
           echo "=== requests or httpx"; grep -n "^httpx\|^requests\|^certifi" requirements.txt
@@ -164,7 +164,29 @@ jobs:
           sed -i 's/^ *//' env
           run() { docker run --rm --network pf --env-file env --entrypoint sh piefed:t -c "$1"; }
           run 'flask db upgrade 2>&1 | tail -3'
-          printf 'interop_admin\nadmin@piefed.test\n%s\n%s\n' "$pw" "$pw" | docker run --rm -i --network pf --env-file env --entrypoint sh piefed:t -c 'flask init-db 2>&1 | grep -v "Added banned instance" | tail -25'
+          run 'flask init-db --interactive no 2>&1 | grep -v "Added banned instance" | tail -5'
+          docker run --rm -i --network pf --env-file env -e PF_PW="$pw" --entrypoint python piefed:t - <<'PY'
+          import os
+          import pyfedi
+          import app.cli as c
+          from app import db
+          with pyfedi.app.app_context():
+              admin_role = c.Role.query.filter_by(name='Admin').one()
+              url = c.current_app.config['SERVER_URL']
+              private_key, public_key = c.RsaKeys.generate_keypair()
+              u = c.User(user_name='interop_admin', title='interop_admin', email='admin@piefed.test', verification_token=c.random_token(16),
+                         instance_id=1, email_unread_sent=False, private_key=private_key, public_key=public_key, alt_user_name=c.gibberish(12))
+              u.set_password(os.environ['PF_PW'])
+              u.roles.append(admin_role)
+              u.verified = True
+              u.last_seen = c.utcnow()
+              u.ap_profile_id = f"{url}/u/interop_admin"
+              u.ap_public_url = f"{url}/u/interop_admin"
+              u.ap_inbox_url = f"{url}/u/interop_admin/inbox"
+              db.session.add(u)
+              db.session.commit()
+              print('admin made', u.id, url)
+          PY
           docker run -d --name web --network pf -p 5000:5000 --env-file env piefed:t
           docker run -d --name celery --network pf --env-file env --entrypoint ./entrypoint_celery.sh piefed:t
           for i in $(seq 1 60); do curl -fsS -H 'Host: piefed.test' http://127.0.0.1:5000/api/alpha/site >/dev/null 2>&1 && break; sleep 3; done
