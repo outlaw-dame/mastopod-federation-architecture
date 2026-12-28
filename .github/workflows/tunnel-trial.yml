@@ -23,6 +23,7 @@ jobs:
           git clone -q --depth 1 -b claude/project-thread-iarz8d https://github.com/AmoreTechLllc/memory
           git clone -q --depth 1 -b claude/project-thread-iarz8d https://github.com/AmoreTechLllc/memoryweb
           (cd memoryweb && npm ci --ignore-scripts --no-audit --no-fund | tail -1)
+          (cd memoryweb && VITE_API_BASE_URL=http://localhost:8794 npx vite build > build.log 2>&1 || { tail -30 build.log; exit 1; }; mv dist ../app)
           # Paper's own build, with the trial page in place of the app.
           echo '<!doctype html><script type="module" src="/src/trial.ts"></script>' > memoryweb/index.html
           sed "s#'../memoryweb/src/#'./#" trial/page.ts > memoryweb/src/trial.ts
@@ -35,6 +36,10 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           SESSION_KEY: paper-api-session
         run: |
-          cd t && cp trial/relay.ts trial/run.mjs . && sed -i "s#'../memory/api#'./memory/api#" relay.ts
+          cd t && cp trial/relay.ts trial/run.mjs trial/app.mjs . && sed -i "s#'../memory/api#'./memory/api#" relay.ts
           env -u OPENAI_API_KEY bun relay.ts & sleep 2
-          cd . && node run.mjs ${{ matrix.browser }}
+          node app.mjs ${{ matrix.browser }} && A=0 || A=1
+          node run.mjs ${{ matrix.browser }} && exit $A
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "shots-${{ matrix.browser }}", path: t/shots, retention-days: 3 }

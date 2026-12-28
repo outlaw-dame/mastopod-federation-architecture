@@ -11,6 +11,7 @@ createServer({ key: readFileSync('mitm.key'), cert: readFileSync('mitm.pem') }, 
 }).listen(9443)
 let middle = false
 const passed: Buffer[] = []
+const posted: unknown[] = []
 Bun.serve<TunnelData>({
   port: 8794,
   websocket: tunnelHandler({
@@ -34,7 +35,15 @@ Bun.serve<TunnelData>({
       const host = tunnelHost(pathname)
       if (host && server.upgrade(request, { data: newTunnel(host) })) return
     }
-    return new Response(null, { status: 404 })
+    // The little of Memory's API that the app's own pages need here.
+    const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': '*' }
+    if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors })
+    if (pathname === '/posted') return Response.json(posted)
+    if (pathname === '/v1/posts' && request.method === 'POST') {
+      posted.push(await request.json())
+      return Response.json({ uri: 'https://pod.example/a/1', id: '1' }, { headers: cors })
+    }
+    return Response.json({ error: { code: 'NOT_FOUND', message: 'Not here' } }, { status: 404, headers: cors })
   },
 })
 console.log('relay up')

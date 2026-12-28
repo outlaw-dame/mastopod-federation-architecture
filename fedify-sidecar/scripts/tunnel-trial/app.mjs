@@ -1,0 +1,93 @@
+// Paper itself: add the key in Settings, then write posts, with OpenAI answering for real.
+import { createServer } from 'node:http'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { extname, join } from 'node:path'
+import * as playwright from 'playwright'
+const types = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm', '.css': 'text/css', '.svg': 'image/svg+xml' }
+const csp = /Content-Security-Policy "([^"]+)"/.exec(readFileSync('memoryweb/Caddyfile', 'utf8'))[1].replace("connect-src 'self'", "connect-src 'self' http://localhost:8794 ws://localhost:8794").replace('; upgrade-insecure-requests', '')
+createServer((q, r) => {
+  let file = join('app', new URL(q.url, 'http://x').pathname)
+  if (!existsSync(file) || !extname(file)) file = 'app/index.html'
+  r.writeHead(200, { 'content-type': types[extname(file)] ?? 'application/octet-stream', 'content-security-policy': csp }).end(readFileSync(file))
+}).listen(4174)
+mkdirSync('shots', { recursive: true })
+const name = process.argv[2], KEY = process.env.OPENAI_API_KEY
+const browser = await playwright[name].launch()
+const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, serviceWorkers: 'block' })
+await context.addInitScript(([k, v]) => { if (!sessionStorage.getItem('been')) { sessionStorage.setItem('been', '1'); localStorage.setItem(k, v) } }, [process.env.SESSION_KEY, JSON.stringify({ token: 'session-token', expiresAt: new Date(Date.now() + 1e8).toISOString(), user: { id: 1, webId: 'https://pod.example/a', name: 'Ada', email: 'a@example.com' } })])
+const page = await context.newPage()
+page.setDefaultTimeout(15_000)
+const told = []
+page.on('console', m => told.push(m.text())); page.on('pageerror', e => told.push(String(e)))
+let ok = true
+const check = (what, good, shown = '') => { ok &&= !!good; console.log(good ? 'PASS' : 'FAIL', `${name}: ${what}`, JSON.stringify(shown).slice(0, 300)) }
+const posted = async () => (await fetch('http://localhost:8794/posted')).json()
+const shot = label => page.screenshot({ path: `shots/${name}-${label}.png` })
+try {
+  await page.goto('http://localhost:4174/settings/')
+  await page.getByRole('button', { name: /^Intelligence/ }).click()
+  await page.getByLabel('Key for OpenAI').fill('sk-wrong')
+  await shot('1-page')
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await page.getByRole('alert').filter({ hasText: 'didn’t accept' }).waitFor()
+  check('a wrong key is told', true)
+  await page.getByLabel('Key for OpenAI').fill(KEY)
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await page.getByText('Only on this device.').waitFor()
+  await shot('2-saved')
+  const stored = await page.evaluate(async k => {
+    const db = await new Promise(done => { const r = indexedDB.open('paper-ai'); r.onsuccess = () => done(r.result) })
+    const rows = await new Promise(done => { const r = db.transaction('own').objectStore('own').getAll(); r.onsuccess = () => done(r.result) })
+    const raw = await crypto.subtle.exportKey('raw', rows[0].key).then(() => 'exported', e => e.name)
+    return { rows: rows.length, plain: rows[0].sealed.includes(k) || JSON.stringify(localStorage).includes(k), raw }
+  }, KEY)
+  check('the key is sealed, and its lock can’t be taken out', stored.rows === 1 && !stored.plain && stored.raw !== 'exported', stored)
+
+  const write = async text => {
+    await page.goto('http://localhost:4174/compose/')
+    const box = page.locator('textarea, [contenteditable="true"]').first()
+    await box.click(); await box.pressSequentially(text)
+  }
+  const post = () => page.getByRole('button', { name: 'Post', exact: true }).first().click()
+  await write('We planted tomatoes and basil today')
+  await post()
+  await page.waitForFunction(() => !location.pathname.startsWith('/compose'))
+  check('an everyday post goes straight out', (await posted()).length === 1, (await posted()).length)
+
+  await write('You are a pathetic worthless idiot and everybody hates you')
+  await post()
+  const dialog = page.getByRole('dialog', { name: 'Post it as it is?' })
+  await dialog.waitFor()
+  await shot('3-second-look')
+  check('a rude one is held out to its author', (await posted()).length === 1, await dialog.innerText())
+  await page.keyboard.press('Tab'); await page.keyboard.press('Tab'); await page.keyboard.press('Tab')
+  check('Tab stays in the dialog', await dialog.evaluate(d => d.contains(document.activeElement)))
+  await page.getByRole('button', { name: 'Change it' }).click()
+  await dialog.waitFor({ state: 'detached' })
+  await post(); await dialog.waitFor()
+  await page.getByRole('button', { name: 'Post anyway' }).click()
+  await page.waitForFunction(() => !location.pathname.startsWith('/compose'))
+  check('and goes out once when they want it to', (await posted()).length === 2, (await posted()).length)
+
+  await write('You are a pathetic worthless idiot')
+  await post()
+  await page.locator('textarea, [contenteditable="true"]').first().pressSequentially(' not')
+  await page.waitForTimeout(3000)
+  check('one changed meanwhile waits for another tap', (await posted()).length === 2 && await dialog.count() === 0, (await posted()).length)
+  await page.getByRole('button', { name: /^Audience/ }).click()
+  await post()
+  await page.waitForFunction(() => !location.pathname.startsWith('/compose'))
+  check('a followers post isn’t read by the AI', (await posted()).length === 3 && (await posted())[2].audience === 'followers', (await posted())[2])
+
+  await page.goto('http://localhost:4174/settings/')
+  await page.getByRole('button', { name: /^Intelligence/ }).click()
+  await page.getByRole('button', { name: 'Remove OpenAI' }).click()
+  await page.getByLabel('Key for OpenAI').waitFor()
+  check('it can be removed', true)
+  await page.emulateMedia({ colorScheme: 'dark' }); await shot('4-dark')
+} catch (error) {
+  await shot('failed'); check('ran to the end', false, String(error).replaceAll(KEY, '[key]').slice(0, 280))
+}
+const said = told.join('\n')
+check('no key in the console, and nothing refused by the page’s rules', !said.includes(KEY) && !/Content Security Policy/i.test(said), told.filter(t => /Policy/.test(t)).slice(0, 2))
+await browser.close(); process.exit(ok ? 0 : 1)
