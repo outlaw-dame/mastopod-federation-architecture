@@ -20,13 +20,23 @@ const KEY = "discovery:loops-creators:v1";
 const KEEP_SECONDS = 365 * 24 * 60 * 60;
 /** Shorter than the day between two follow passes. */
 const FRESH_MS = 20 * 60 * 60 * 1000;
-/** New accounts looked at in one go, for each free place. */
+/** New accounts looked at in one go: this many for each free place, and never fewer than MIN_CHECKED. */
 const CHECKED_PER_PLACE = 2;
+const MIN_CHECKED = 20;
+/** One that isn't to be followed is looked at again after this long, so that it doesn't keep those after it waiting. */
+const PASSED_OVER_MS = 30 * 24 * 60 * 60 * 1000;
 const CONCURRENCY = 4;
 
 export interface FollowedAccount {
   uri: string;
   inbox: string;
+}
+
+interface Kept {
+  at: number;
+  accounts: FollowedAccount[];
+  /** Accounts found not to be followed, and when. */
+  passedOver?: Record<string, number>;
 }
 
 /** The members a starter kit lists on its own server. Exported for tests. */
@@ -53,33 +63,39 @@ export class LoopsCreators {
   /** The accounts to follow now. Throws when the kept list can't be read: that must not look like an empty one. */
   async list(): Promise<FollowedAccount[]> {
     const raw = await this.deps.cache.get(KEY);
-    const kept = raw ? JSON.parse(raw) as { at: number; accounts: FollowedAccount[] } : { at: 0, accounts: [] };
+    const kept: Kept = raw ? JSON.parse(raw) as Kept : { at: 0, accounts: [] };
     let accounts = kept.accounts;
     if (this.now() - kept.at >= FRESH_MS) {
-      accounts = await this.refreshed(kept.accounts);
-      await this.deps.cache.set(KEY, JSON.stringify({ at: this.now(), accounts }), "EX", KEEP_SECONDS);
+      const next = await this.refreshed(kept);
+      accounts = next.accounts;
+      await this.deps.cache.set(KEY, JSON.stringify(next), "EX", KEEP_SECONDS);
     }
     // Moderation as it stands now.
     const refused = await Promise.all(accounts.map(({ uri }) => screenRefuses(this.deps.screen, uri, this.deps.logger)));
     return accounts.filter((_, index) => !refused[index]);
   }
 
-  private async refreshed(kept: FollowedAccount[]): Promise<FollowedAccount[]> {
+  private async refreshed(kept: Kept): Promise<Kept> {
+    const at = this.now();
+    const passedOver = Object.fromEntries(Object.entries(kept.passedOver ?? {}).filter(([, since]) => at - since < PASSED_OVER_MS));
     const max = this.deps.max ?? DEFAULT_MAX_CREATORS;
-    const again = await this.each(kept.slice(0, max), async (account) => {
+    const again = await this.each(kept.accounts.slice(0, max), async (account) => {
+      // One that moderation refuses now gives up its place.
+      if (await screenRefuses(this.deps.screen, account.uri, this.deps.logger)) return null;
       const read = await this.read(account.uri);
       return read === "unreadable" ? account : read;
     });
     const staying = again.filter((account): account is FollowedAccount => account !== null);
     const free = max - staying.length;
-    if (free <= 0) return staying;
-    const known = new Set(kept.map(({ uri }) => uri));
-    const candidates = (await this.candidates()).filter((uri) => !known.has(uri)).slice(0, free * CHECKED_PER_PLACE);
+    if (free <= 0) return { at, accounts: staying, passedOver };
+    const known = new Set([...kept.accounts.map(({ uri }) => uri), ...Object.keys(passedOver)]);
+    const candidates = (await this.candidates()).filter((uri) => !known.has(uri)).slice(0, Math.max(MIN_CHECKED, free * CHECKED_PER_PLACE));
     const read = await this.each(candidates, async (uri) =>
       await screenRefuses(this.deps.screen, uri, this.deps.logger) ? null : this.read(uri));
+    read.forEach((account, index) => { if (account === null) passedOver[candidates[index]!] = at; });
     const added = read.filter((account): account is FollowedAccount => account !== null && account !== "unreadable").slice(0, free);
     this.deps.logger?.info?.("discovery: Loops creators to follow read", { staying: staying.length, candidates: candidates.length, added: added.length });
-    return [...staying, ...added];
+    return { at, accounts: [...staying, ...added], passedOver };
   }
 
   /** Kit members, those in most kits first, then in the kits' own order. */

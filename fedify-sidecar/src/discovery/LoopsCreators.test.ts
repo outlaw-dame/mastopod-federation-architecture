@@ -83,6 +83,31 @@ describe("Loops creators to follow", () => {
     expect(await uris()).toEqual([user(1)]);
   });
 
+  it("gives the place of one that moderation refuses to someone else", async () => {
+    const { uris, clock, blocked } = setup({ kits: [kit(1, [user(1), user(2)])], actors: people(1, 2), max: 1 });
+    expect(await uris()).toEqual([user(1)]);
+    blocked.add(user(1));
+    clock.now += DAY;
+    expect(await uris()).toEqual([user(2)]);
+  });
+
+  it("gets past any number of accounts that aren't to be followed, and looks at them again a month later", async () => {
+    const closed = Array.from({ length: 25 }, (_, index) => index + 1);
+    const { uris, clock, documents } = setup({
+      kits: [kit(1, [...closed, 26].map(user))],
+      actors: { ...Object.fromEntries(closed.map((id) => [user(id), actor(id, { manuallyApprovesFollowers: true })])), ...people(26) },
+      max: 2,
+    });
+    expect(await uris()).toEqual([]);
+    clock.now += DAY;
+    expect(await uris()).toEqual([user(26)]);
+    documents[user(1)] = actor(1);
+    clock.now += DAY;
+    expect(await uris()).toEqual([user(26)]);
+    clock.now += 30 * DAY;
+    expect(await uris()).toEqual([user(26), user(1)]);
+  });
+
   it("fails rather than answer an empty list when the kept one can't be read", async () => {
     const { creators, cache } = setup({ kits: [], actors: {} });
     cache.get.mockRejectedValueOnce(new Error("Valkey is down"));
