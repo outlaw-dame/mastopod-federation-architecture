@@ -13,7 +13,7 @@ createServer((q, r) => {
 mkdirSync('shots', { recursive: true })
 const name = process.argv[2], KEY = process.env.OPENAI_API_KEY
 const browser = await playwright[name].launch()
-const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, serviceWorkers: 'block' })
+const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, ignoreHTTPSErrors: true, serviceWorkers: 'block' })
 await context.addInitScript(([k, v]) => { if (!sessionStorage.getItem('been')) { sessionStorage.setItem('been', '1'); localStorage.setItem(k, v); localStorage.setItem('paper-onboarding-complete', 'yes') } }, [process.env.SESSION_KEY, JSON.stringify({ token: 'session-token', expiresAt: new Date(Date.now() + 1e8).toISOString(), user: { id: 1, webId: 'https://pod.example/a', name: 'Ada', email: 'a@example.com' } })])
 const page = await context.newPage()
 page.setDefaultTimeout(15_000)
@@ -92,6 +92,38 @@ try {
   await page.getByRole('button', { name: 'Remove OpenAI' }).click()
   await page.getByLabel('Key for OpenAI').waitFor()
   check('it can be removed', true)
+  // The translation key: the real DeepL and Proton answer through the tunnel, a server of one's own directly.
+  await open('/settings/')
+  await page.getByRole('button', { name: /^Translation/ }).click()
+  const service = page.getByLabel('Service', { exact: true })
+  for (const [id, title, key] of [['deepl', 'DeepL', 'paper-trial-wrong'], ['deepl', 'DeepL', 'paper-trial-wrong:fx'], ['proton', 'Proton Translate', 'paper-trial-wrong']]) {
+    await service.selectOption(id)
+    await page.getByLabel(`Key for ${title}`).fill(key)
+    await page.getByRole('button', { name: 'Save', exact: true }).click()
+    const alert = page.getByRole('alert')
+    await alert.waitFor()
+    check(`${title} itself refuses a wrong key${key.endsWith(':fx') ? ' of the free plan' : ''}`, /didn’t accept your key/.test(await alert.innerText()), await alert.innerText())
+  }
+  await service.selectOption('libretranslate')
+  await page.getByLabel('Address of the LibreTranslate server').fill('localhost:8795')
+  await page.getByLabel('Key for LibreTranslate').fill('wrong')
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await page.getByRole('alert').filter({ hasText: 'didn’t accept' }).waitFor()
+  await page.getByLabel('Key for LibreTranslate').fill('libre-secret')
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await page.getByText('Only on this device.').waitFor()
+  await shot('5-translation')
+  const lock = await page.evaluate(async () => {
+    const db = await new Promise(done => { const r = indexedDB.open('paper-translation'); r.onsuccess = () => done(r.result) })
+    const rows = await new Promise(done => { const r = db.transaction('own').objectStore('own').getAll(); r.onsuccess = () => done(r.result) })
+    return { rows: rows.length, plain: rows[0].sealed.includes('libre-secret') || JSON.stringify(localStorage).includes('libre-secret') }
+  })
+  check('a server of one’s own is tried and its key sealed here', lock.rows === 1 && !lock.plain, lock)
+  const heard = await (await fetch('http://localhost:8794/heard')).json()
+  check('Memory was told no key', !/paper-trial-wrong|libre-secret/.test(heard.join()) && heard.length > 0, heard.length)
+  await page.getByRole('button', { name: 'Remove your LibreTranslate key' }).click()
+  await page.getByLabel('Key for DeepL').or(page.getByLabel('Key for LibreTranslate')).waitFor()
+  check('the translation key can be removed', true)
   await page.emulateMedia({ colorScheme: 'dark' }); await shot('4-dark')
 } catch (error) {
   await shot('failed'); console.log('PAGE', page.url(), (await page.locator('body').innerText()).slice(0, 700).replaceAll('\n', ' / ')); check('ran to the end', false, String(error).replaceAll(KEY, '[key]').slice(0, 280))

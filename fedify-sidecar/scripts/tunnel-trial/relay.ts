@@ -9,9 +9,25 @@ createServer({ key: readFileSync('mitm.key'), cert: readFileSync('mitm.pem') }, 
   socket.on('data', () => writeFileSync('mitm-read', 'yes'))
   socket.on('error', () => {})
 }).listen(9443)
+// A LibreTranslate server of someone's own: open languages, and a key for the rest.
+Bun.serve({
+  port: 8795,
+  tls: { key: readFileSync('libre.key', 'utf8'), cert: readFileSync('libre.pem', 'utf8') },
+  async fetch(request) {
+    const headers = { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'Authorization, Content-Type', 'access-control-allow-methods': 'GET, POST' }
+    if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers })
+    const { pathname } = new URL(request.url)
+    if (pathname === '/languages') return Response.json([{ code: 'es', name: 'Spanish', targets: ['en', 'es'] }, { code: 'en', name: 'English', targets: ['en', 'es'] }], { headers })
+    const body = await request.json() as { q: string | string[], api_key?: string }
+    if (body.api_key !== 'libre-secret') return Response.json({ error: 'Invalid API key' }, { status: 403, headers })
+    if (pathname === '/detect') return Response.json([{ language: 'es', confidence: 90 }], { headers })
+    return Response.json({ translatedText: [body.q].flat().map(text => `${text} (en)`) }, { headers })
+  },
+})
 let middle = false
 const passed: Buffer[] = []
 const posted: unknown[] = []
+const heard: string[] = []
 Bun.serve<TunnelData>({
   port: 8794,
   websocket: tunnelHandler({
@@ -38,6 +54,8 @@ Bun.serve<TunnelData>({
     // The little of Memory's API that the app's own pages need here.
     const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'authorization, content-type, accept, accept-language', 'access-control-allow-methods': 'GET, POST, PUT, DELETE' }
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors })
+    if (pathname === '/heard') return Response.json(heard)
+    heard.push(`${request.method} ${request.url} ${JSON.stringify([...request.headers])} ${request.method === 'GET' ? '' : await request.clone().text()}`)
     if (pathname === '/posted') return Response.json(posted)
     if (pathname === '/v1/posts' && request.method === 'POST') {
       posted.push(await request.json())

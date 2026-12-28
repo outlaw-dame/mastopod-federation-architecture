@@ -31,6 +31,7 @@ jobs:
           npm init -y >/dev/null && npm i --no-audit --no-fund playwright@1 | tail -1
           npx playwright install --with-deps ${{ matrix.browser }} > /dev/null
           openssl req -x509 -newkey rsa:2048 -nodes -keyout mitm.key -out mitm.pem -days 2 -subj /CN=api.openai.com -addext "subjectAltName=DNS:api.openai.com" 2>/dev/null
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout libre.key -out libre.pem -days 2 -subj /CN=localhost -addext "subjectAltName=DNS:localhost" 2>/dev/null
       - name: Try it
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
