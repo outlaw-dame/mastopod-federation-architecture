@@ -16,6 +16,8 @@
  *
  * A second one, with `select: ownPostsForMemory`, reads at.commit.v1 for what our own accounts write in ATProto apps:
  * at.ingress.v1 holds outside accounts only.
+ *
+ * Stories go to the Pod the same way (stories/StoriesToPod), with a `forwarder` of their own.
  */
 import { type Consumer, type EachBatchPayload, Kafka, logLevel } from "kafkajs";
 import { type MemoryApWebhookConfig, resolveMemoryApWebhookConfig } from "../../delivery/memory-ap-webhook-config.js";
@@ -104,6 +106,8 @@ export class AtIngressToMemory {
     secret: string;
     /** What to send of a message; at.ingress.v1's events when left out. */
     select?: (raw: Buffer | null) => AtIngressEvent[];
+    /** Whom it goes to, for the log and the client's name: Memory when left out. */
+    to?: { name: string; clientId: string };
     onDelivered?: (outcome: "delivered" | "refused", events: number) => void;
     forwarder?: Pick<AtIngressWebhookForwarder, "forwardBatch">;
   }, private readonly logger: Logger) {
@@ -115,16 +119,25 @@ export class AtIngressToMemory {
     }
   }
 
+  private get name(): string {
+    return this.config.to?.name ?? "Memory";
+  }
+
+  private get what(): string {
+    return this.config.to ? "Stories" : "ATProto posts";
+  }
+
   async start(): Promise<void> {
     ensureRedpandaCompressionCodec();
-    const kafka = new Kafka({ clientId: `${this.config.clientId}-${this.config.select ? "own-at" : "at"}-to-memory`, brokers: this.config.brokers, logLevel: logLevel.WARN });
+    const client = this.config.to?.clientId ?? `${this.config.select ? "own-at" : "at"}-to-memory`;
+    const kafka = new Kafka({ clientId: `${this.config.clientId}-${client}`, brokers: this.config.brokers, logLevel: logLevel.WARN });
     // Retries go on for as long as Memory can't be reached.
     const consumer = kafka.consumer({ groupId: this.config.groupId, allowAutoTopicCreation: false, sessionTimeout: 90_000, retry: { retries: 8, restartOnFailure: async () => true } });
     this.consumer = consumer;
     await consumer.connect();
     await consumer.subscribe({ topic: this.config.topic, fromBeginning: true });
     await consumer.run({ eachBatchAutoResolve: false, eachBatch: (payload) => this.handle(payload) });
-    this.logger.info("ATProto posts are passed on to Memory", { topic: this.config.topic });
+    this.logger.info(`${this.what} are passed on to ${this.name}`, { topic: this.config.topic });
   }
 
   async stop(): Promise<void> {
@@ -159,10 +172,10 @@ export class AtIngressToMemory {
     }
     if (result?.statusCode && PERMANENT.has(result.statusCode)) {
       this.config.onDelivered?.("refused", events.length);
-      this.logger.warn("Memory refused ATProto posts; they are left out", { status: result.statusCode, events: events.length });
+      this.logger.warn(`${this.name} refused ${this.what}; they are left out`, { status: result.statusCode, events: events.length });
       return;
     }
-    this.logger.warn("Memory did not take ATProto posts; trying again", { status: result?.statusCode, error: result?.error });
-    throw new Error("Memory did not take ATProto posts");
+    this.logger.warn(`${this.name} did not take ${this.what}; trying again`, { status: result?.statusCode, error: result?.error });
+    throw new Error(`${this.name} did not take ${this.what}`);
   }
 }

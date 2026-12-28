@@ -323,6 +323,13 @@ export const memoryAtWebhookEvents = new Counter({
   registers: [registry],
 });
 
+export const storiesFromElsewhere = new Counter({
+  name: "fedify_stories_from_elsewhere_total",
+  help: "Stories from other apps and servers, by network and outcome (taken, gone, left-out)",
+  labelNames: ["network", "outcome"] as const,
+  registers: [registry],
+});
+
 export const apConversationBackfillPosts = new Counter({
   name: "fedify_ap_conversation_backfill_posts_total",
   help: "Posts handled by conversation backfill, by outcome (published, unchanged, screened, rejected, fetch-failed, known) and how they were found",
@@ -778,6 +785,7 @@ export const metrics = {
   apRelayHydration,
   memoryApWebhookDeliveries,
   memoryAtWebhookEvents,
+  storiesFromElsewhere,
   apConversationBackfillPosts,
   apConversationBackfillPasses,
   apConversationBackfillRoutes,

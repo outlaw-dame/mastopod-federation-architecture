@@ -361,6 +361,13 @@ export class RemoteMediaCache {
     return dropped;
   }
 
+  /** Drops one source now, unless a post pinned it: what it came with (a story) is over. */
+  async forget(sourceUrl: string, remover: RemoteAssetRemover): Promise<boolean> {
+    if (await this.isPinned(sourceUrl)) return false;
+    await this.drop(remoteSourceId(sourceUrl), remover);
+    return true;
+  }
+
   private async drop(id: string, remover: RemoteAssetRemover): Promise<void> {
     const raw = await this.store.get(this.key('src', id));
     await this.store.zRem(this.key('viewed'), id);
