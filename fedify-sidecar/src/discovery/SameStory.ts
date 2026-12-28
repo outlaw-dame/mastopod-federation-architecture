@@ -11,6 +11,11 @@
  * headlines; rules this strict were right for about 98% on stories they weren't chosen on. A wrong pair misleads and a
  * missing one doesn't, so the line is drawn high. Two larger open language models, asked about the pairs just below it, only confirmed some and are not used.
  *
+ * Headlines in two of these languages share few words, so what they name decides instead: the people, places and other
+ * things Memory linked to Wikidata (`about`). They belong together when they name two of the same, not countries alone,
+ * and are at least ALIKE_NAMED close, or name one of the same and are at least ALIKE_ACROSS close. Chosen on headlines of
+ * 27 December 2026; on 1,320 of 16 to 19 December, read by hand, 14 of the 15 pairs it joined were one event.
+ *
  * A page joins a story only when it matches every page in it, so a chain of neighbours can't tie two events together.
  *
  * Nothing waits for the model: an answer holds the stories that can be told now, and headlines not read yet are read
@@ -24,6 +29,8 @@ import type { ModelProcess } from "./ModelProcess.js";
 export const MAX_STORY_PAGES = 60;
 export const MAX_HEADLINE = 300;
 const ALIKE = 0.94;
+const ALIKE_NAMED = 0.88;
+const ALIKE_ACROSS = 0.92;
 const SHARED = 2;
 const SHARED_PART = 0.2;
 const LANGUAGES: ReadonlySet<string> = new Set(["de", "en", "es", "fr", "ja", "pt"]);
@@ -37,11 +44,14 @@ const REST_MS = 15 * 60 * 1000;
 const MAX_WAITING = 300;
 const DIMENSIONS = 768;
 
-export interface Headline { url: string; title: string; language?: string | null }
+/** Something a headline names, by its Wikidata item. */
+export interface Subject { item: string; country: boolean }
+export const MAX_SUBJECTS = 20;
+export interface Headline { url: string; title: string; language?: string | null; about?: readonly Subject[] }
 
 type Logger = { info?(message: string, meta?: Record<string, unknown>): void; warn(message: string, meta?: Record<string, unknown>): void };
 
-interface Page { index: number; site: string; language: string; words: ReadonlySet<string>; vector: Float32Array }
+interface Page { index: number; site: string; language: string; /** Read from the headline itself, not only what the page declares. */ detected: boolean; words: ReadonlySet<string>; about: readonly Subject[]; vector: Float32Array }
 
 export class SameStory {
   private readonly waiting = new Set<string>();
@@ -61,9 +71,10 @@ export class SameStory {
     const headlines = await Promise.all(items.slice(0, MAX_STORY_PAGES).map(async (item, index) => {
       const site = siteOf(item.url);
       const title = headlineOf(item.title, site);
-      const language = await (this.deps.language ?? detectLanguage)(title).catch(() => null) ?? languageCode(item.language);
+      const detected = await (this.deps.language ?? detectLanguage)(title).catch(() => null);
+      const language = detected ?? languageCode(item.language);
       if (!site || !title || !language || !LANGUAGES.has(language)) return null;
-      return { index, site, title, language, words: tellingWords(title, language), kept: await this.kept(title) };
+      return { index, site, title, language, detected: detected !== null, words: tellingWords(title, language), about: distinct(item.about ?? []), kept: await this.kept(title) };
     }));
     const readable = headlines.filter((headline) => headline !== null);
     const unread = [...new Set(readable.filter(({ kept }) => !kept).map(({ title }) => title))];
@@ -117,28 +128,63 @@ export class SameStory {
   }
 }
 
-/** Each page goes to the first story whose every page it matches, or begins one. */
+/**
+ * Each page goes to the first story in its language whose every page it matches, or begins one. Then stories of
+ * different languages are put together the same way, so a page in another language never keeps two apart that match.
+ */
 function storiesOf(pages: readonly Page[]): number[][] {
-  const stories: Page[][] = [];
+  const matching = (a: readonly Page[]) => (b: readonly Page[]) => b.every((other) => a.every((page) => sameEvent(page, other)));
+  const own: Page[][] = [];
   for (const page of pages) {
-    const story = stories.find((others) => others.every((other) => sameEvent(page, other)));
+    const story = own.filter(([first]) => first!.language === page.language).find(matching([page]));
     if (story) story.push(page);
-    else stories.push([page]);
+    else own.push([page]);
   }
-  return stories.filter(({ length }) => length > 1).map((story) => story.map(({ index }) => index));
+  const stories: Page[][] = [];
+  for (const story of own) {
+    // Two of one language were already found not to be one event.
+    const other = stories.find(matching(story));
+    if (other) other.push(...story);
+    else stories.push([...story]);
+  }
+  return stories.filter(({ length }) => length > 1).map((story) => story.map(({ index }) => index).sort((a, b) => a - b));
 }
 
+const distinct = (about: readonly Subject[]): Subject[] => [...new Map(about.map((subject) => [subject.item, subject])).values()];
+
 function sameEvent(a: Page, b: Page): boolean {
-  if (a.language !== b.language || sameSite(a.site, b.site)) return false;
+  if (sameSite(a.site, b.site)) return false;
+  if (a.language !== b.language) {
+    // A wrongly declared language would let two headlines of one language past the rule for them, and a publisher's
+    // translations of its own article are not two sites telling a story.
+    if (!a.detected || !b.detected || publisherOf(a.site) === publisherOf(b.site)) return false;
+    const both = a.about.filter(({ item }) => b.about.some((other) => other.item === item));
+    if (!both.length) return false;
+    return alikeness(a, b) >= (both.length > 1 && both.some(({ country }) => !country) ? ALIKE_NAMED : ALIKE_ACROSS);
+  }
   let shared = 0;
   for (const word of a.words) if (b.words.has(word)) shared += 1;
   if (shared < SHARED || shared < SHARED_PART * (a.words.size + b.words.size - shared)) return false;
+  return alikeness(a, b) >= ALIKE;
+}
+
+function alikeness(a: Page, b: Page): number {
   let alike = 0;
   for (let i = 0; i < DIMENSIONS; i += 1) alike += a.vector[i]! * b.vector[i]!;
-  return alike >= ALIKE;
+  return alike;
 }
 
 const sameSite = (a: string, b: string): boolean => a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`);
+
+/**
+ * What a publisher's language editions share: "euronews.com" of "de.euronews.com", "example.co.uk" of "cy.example.co.uk".
+ * Hosts of many publishers (wordpress.com) count as one, which at worst leaves two of their pages apart.
+ */
+function publisherOf(site: string): string {
+  const labels = site.split(".");
+  const ending = labels.length > 2 && labels.at(-1)!.length === 2 && /^(?:ac|co|com|edu|gob|gouv|gov|go|ne|net|or|org)$/u.test(labels.at(-2)!) ? 3 : 2;
+  return labels.slice(-ending).join(".");
+}
 
 function siteOf(url: string): string | null {
   try {
