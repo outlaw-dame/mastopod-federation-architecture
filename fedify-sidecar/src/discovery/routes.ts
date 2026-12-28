@@ -44,10 +44,13 @@
  * POST /internal/discovery/pack-suggestions — public starter packs and collections about those hashtags, on both
  * protocols, whose curators asked to be found (PackSuggestions). Same body:
  *   → { "packs": [{ uri, protocol, curator, curatorHandle, name, description, members, joined, tags }] }
+ * POST /internal/discovery/popular-kits — popular starter kits on Loops (LoopsKits). { limit }
+ *   → { "packs": [the same, with avatar and banner] }
  */
 import { timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { MAX_LIMIT, MAX_TAGS, type SuggestionService } from "./SuggestionService.js";
+import { MAX_POPULAR_KITS } from "./LoopsKits.js";
 import { MAX_PACK_LIMIT } from "./PackSuggestions.js";
 import { MAX_PEOPLE_LIMIT, MAX_QUERY_LENGTH, normalizePeopleQuery } from "./PeopleSearch.js";
 import { type Category, isCategory } from "./Categories.js";
@@ -458,6 +461,7 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
   listRoute("popular-tags", "trends", MAX_TRENDS, 10, trending ? (...asked) => trending.popular(...asked) : null);
   listRoute("podcasts", "episodes", MAX_EPISODES, 20, suggestions.podcasts ? (...asked) => suggestions.podcasts!.list(...asked) : null);
   listRoute("popular-posts", "posts", MAX_POPULAR, 20, popularPosts ? (...asked) => popularPosts.list(...asked) : null);
+  listRoute("popular-kits", "packs", MAX_POPULAR_KITS, 12, suggestions.kits ? (limit) => suggestions.kits!.list(limit) : null);
   listRoute("trending-links", "links", MAX_LINKS, 10, trendingLinks ? (...asked) => trendingLinks.list(...asked) : null);
 
   app.post("/internal/discovery/pack-suggestions", { bodyLimit: 32 * 1024 }, async (req, reply) => {

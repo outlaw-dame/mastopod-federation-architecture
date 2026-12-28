@@ -12,7 +12,11 @@
  *
  *   ATProto (app.bsky.graph.starterpack): the starterpack record and its list are read from the creator's own PDS and
  *   proven against the repo's signed commit. The list's items are listed from the same PDS (listRecords; a bounded
- *   number of pages), since nothing else points at them.
+ *   number of pages), since nothing else points at them. Members the public AppView leaves out of the list asked not
+ *   to be shown in it (app.bsky.graph.referencelistoptout) or are gone, so they are left out here too.
+ *
+ * A pack may be asked for by its web page (bsky.app/starter-pack/…, a Mastodon, Pixelfed or Loops page): the answer
+ * names the pack's own address, read again from there, so a page can't speak for a pack on another server.
  *
  * A read is remembered for a few minutes (one key per pack), so opening a pack again costs one Redis read. A pack
  * that is gone is remembered for a minute. Refusals (blocked server, policy) are not remembered.
@@ -34,7 +38,9 @@ const MAX_LISTITEM_PAGES = 20;
 const FOUND_TTL_SECONDS = 300;
 const ABSENT_TTL_SECONDS = 60;
 const AUTH_TTL_SECONDS = 3_600;
-const CACHE_PREFIX = 'remote-pack:v1:';
+const CACHE_PREFIX = 'remote-pack:v2:';
+const APPVIEW_LIST_PAGES = 5;
+const LEFT_TTL_SECONDS = 24 * 60 * 60;
 
 const STARTERPACK = 'app.bsky.graph.starterpack';
 const LIST = 'app.bsky.graph.list';
@@ -44,6 +50,7 @@ const RKEY = '([A-Za-z0-9._~:-]{1,512})';
 const STARTERPACK_URI = new RegExp(`^at://${DID}/${STARTERPACK.replace(/\./g, '\\.')}/${RKEY}$`);
 const LIST_URI = new RegExp(`^at://${DID}/${LIST.replace(/\./g, '\\.')}/${RKEY}$`);
 const FEED_URI = /^at:\/\/(did:(?:plc:[a-z2-7]{24}|web:[A-Za-z0-9.%:-]{1,253}))\/app\.bsky\.feed\.generator\/[A-Za-z0-9._~:-]{1,512}$/;
+const BLUESKY_PAGE = /^\/(?:starter-pack|start)\/([^/]{1,300})\/([A-Za-z0-9._~:-]{1,512})\/?$/;
 const MEMBER_DID = /^did:(?:plc:[a-z2-7]{24}|web:[A-Za-z0-9.%:-]{1,253})$/;
 const CID = /^[a-z0-9]{8,128}$/;
 
@@ -66,7 +73,7 @@ export interface RemotePack {
   topic?: string;
   language?: string;
   sensitive?: boolean;
-  /** https URLs, on the origin's own servers. */
+  /** https URLs. */
   avatar?: string;
   banner?: string;
   createdAt?: string;
@@ -125,7 +132,33 @@ export interface RemoteStarterPackReaderDeps {
   /** ATProto: one record from its author's PDS, proven. Without these, ATProto packs are refused. */
   fetchProvenRecord?: (did: string, collection: string, rkey: string) => Promise<ProvenRecord | { status: 'failed'; reason: string }>;
   listOriginRecords?: (did: string, collection: string, options: { cursor?: string; limit?: number }) => Promise<ListPage>;
+  /** The DID a handle belongs to, for packs named by their page on bsky.app. */
+  resolveHandle?: (handle: string) => Promise<string | null>;
+  /** The public AppView, which leaves out members who asked not to be shown in the list. */
+  appView?: (method: string, params: Record<string, string | string[]>) => Promise<unknown>;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
+}
+
+const leftKey = (listUri: string) => `${CACHE_PREFIX}left:${sha256(listUri)}`;
+
+/**
+ * An account here left a Bluesky list, or came back: the AppView takes a while to know, so it is kept for a day, and
+ * the kept answers for the pack are dropped.
+ */
+export async function noteListLeft(cache: RemoteStarterPackReaderCache, pack: { uri: string; listUri: string }, did: string, left: boolean): Promise<void> {
+  const others = (await readLeft(cache, pack.listUri)).filter((entry) => entry !== did);
+  await cache.set(leftKey(pack.listUri), JSON.stringify(left ? [...others, did] : others), 'EX', LEFT_TTL_SECONDS);
+  await cache.set(`${CACHE_PREFIX}${sha256(pack.uri)}`, '', 'EX', 1);
+}
+
+async function readLeft(cache: RemoteStarterPackReaderCache, listUri: string): Promise<string[]> {
+  const kept = await cache.get(leftKey(listUri)).catch(() => null);
+  try {
+    const dids: unknown = kept ? JSON.parse(kept) : [];
+    return Array.isArray(dids) ? dids.filter((did): did is string => typeof did === 'string') : [];
+  } catch {
+    return [];
+  }
 }
 
 const REFUSED_FETCH = new Set(['invalid-url', 'invalid-request', 'unsafe-target', 'domain-blocked', 'policy', 'unsupported-type', 'too-large', 'insecure-redirect', 'too-many-redirects', 'too-many-authors']);
@@ -134,7 +167,9 @@ export class RemoteStarterPackReader {
   public constructor(private readonly deps: RemoteStarterPackReaderDeps) {}
 
   public async read(rawUri: string): Promise<RemotePackResult> {
-    const uri = typeof rawUri === 'string' ? rawUri.trim() : '';
+    const asked = typeof rawUri === 'string' ? rawUri.trim() : '';
+    const uri = await this.packOfPage(asked);
+    if (!uri) return { state: 'absent' };
     const at = STARTERPACK_URI.exec(uri);
     const kind = at ? 'atproto' : isHttpsUrl(uri) ? 'activitypub' : null;
     if (!kind) return { state: 'refused', reason: 'not an at:// starter pack or an https collection address' };
@@ -159,6 +194,51 @@ export class RemoteStarterPackReader {
       await this.deps.cache.set(key, JSON.stringify(entry), 'EX', ttl).catch(() => undefined);
     }
     return this.screened(result, pdsHost);
+  }
+
+  /** The at:// address behind a starter pack's page on bsky.app; any other address as it is. Null: nobody has that handle. */
+  private async packOfPage(address: string): Promise<string | null> {
+    if (!URL.canParse(address)) return address;
+    const url = new URL(address);
+    const page = url.protocol === 'https:' && url.hostname === 'bsky.app' ? BLUESKY_PAGE.exec(url.pathname) : null;
+    if (!page) return address;
+    let actor: string;
+    try {
+      actor = decodeURIComponent(page[1]!);
+    } catch {
+      return null;
+    }
+    if (!actor.startsWith('did:')) {
+      if (!this.deps.resolveHandle) throw new RemotePackUnavailableError('handles cannot be looked up here');
+      const did = await this.deps.resolveHandle(actor.toLowerCase());
+      if (!did) return null;
+      actor = did;
+    }
+    return `at://${actor}/${STARTERPACK}/${page[2]!}`;
+  }
+
+  /**
+   * The DIDs the AppView shows in a list, or null when it can't say (it is down, or doesn't have the list yet).
+   */
+  private async shownInList(listUri: string): Promise<Set<string> | null> {
+    if (!this.deps.appView) return null;
+    const shown = new Set<string>();
+    let cursor: string | undefined;
+    try {
+      for (let page = 0; page < APPVIEW_LIST_PAGES; page += 1) {
+        const body = await this.deps.appView('app.bsky.graph.getList', { list: listUri, limit: '100', ...(cursor ? { cursor } : {}) }) as {
+          list?: { uri?: unknown }; items?: Array<{ subject?: { did?: unknown } }>; cursor?: unknown;
+        } | null;
+        if (body?.list?.uri !== listUri || !Array.isArray(body.items)) return null;
+        for (const item of body.items) if (typeof item?.subject?.did === 'string') shown.add(item.subject.did);
+        if (typeof body.cursor !== 'string' || !body.cursor) return shown;
+        cursor = body.cursor;
+      }
+      return null;
+    } catch (error) {
+      this.deps.logger?.warn('A starter pack\'s list could not be read from the AppView', { error: error instanceof Error ? error.message : String(error) });
+      return null;
+    }
   }
 
   /**
@@ -210,7 +290,7 @@ export class RemoteStarterPackReader {
     if (listRecord === 'blocked') return { state: 'refused', reason: 'this server is blocked here' };
     if (!listRecord) return { state: 'absent' };
 
-    const members: RemotePackMember[] = [];
+    let members: RemotePackMember[] = [];
     const seen = new Set<string>();
     let complete = true;
     let cursor: string | undefined;
@@ -244,6 +324,13 @@ export class RemoteStarterPackReader {
       cursor = result.cursor;
     }
 
+    const [shown, left] = await Promise.all([this.shownInList(listUri), readLeft(this.deps.cache, listUri)]);
+    if (this.deps.appView && !shown) complete = false;
+    // The curator always counts: they made the pack, and the AppView can lag behind a list just made.
+    const stays = (id: string) => !left.includes(id) && (!shown || id === did || shown.has(id));
+    members = members.filter((member) => stays(member.id));
+    const memberCount = [...seen].filter(stays).length;
+
     const feeds = (Array.isArray(packRecord['feeds']) ? packRecord['feeds'] : [])
       .map((feed) => (feed && typeof feed === 'object' ? (feed as Record<string, unknown>)['uri'] : null))
       .filter((feedUri): feedUri is string => typeof feedUri === 'string' && FEED_URI.test(feedUri));
@@ -266,7 +353,7 @@ export class RemoteStarterPackReader {
         ...(createdAt ? { createdAt } : {}),
         ...(updatedAt ? { updatedAt } : {}),
         members,
-        memberCount: seen.size,
+        memberCount,
         feeds: [...new Set(feeds)].slice(0, MAX_PACK_FEEDS),
         complete,
       },
@@ -291,8 +378,15 @@ export class RemoteStarterPackReader {
 
   private async readActivityPub(uri: string): Promise<RemotePackResult> {
     if (!this.deps.apFetch) return { state: 'refused', reason: 'ActivityPub reads are not available here' };
-    const fetched = await this.apGet(uri);
+    let fetched = await this.apGet(uri);
     if (fetched.state !== 'found') return fetched;
+    const named = fetched.body['id'];
+    if (isHttpsUrl(named) && named !== uri) {
+      // Asked for by its page, or another address: only what its own address answers counts.
+      fetched = await this.apGet(named);
+      if (fetched.state !== 'found') return fetched;
+      if (fetched.body['id'] !== named) return { state: 'absent' };
+    }
     const collection = fetched.body;
     const id = typeof collection['id'] === 'string' ? collection['id'] : null;
     if (!id || !isHttpsUrl(id) || !hasType(collection, 'FeaturedCollection')) return { state: 'absent' };
@@ -345,12 +439,23 @@ export class RemoteStarterPackReader {
 
     const candidates: Array<{ member: string; authorization: string; featuredAt?: string }> = [];
     const seen = new Set<string>();
-    for (const raw of items) {
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-        complete = false; // an item given by address only: not followed (one fetch each)
+    // Items given by address only are read from the collection's own server.
+    const readItems = await mapLimit(items, AUTH_CONCURRENCY, async (raw): Promise<Record<string, unknown> | null> => {
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, unknown>;
+      if (!isHttpsUrl(raw) || !sameOrigin(raw, id)) return null;
+      try {
+        const read = await this.apGet(raw);
+        return read.state === 'found' && hasType(read.body, 'FeaturedItem') && read.body['id'] === raw ? read.body : null;
+      } catch (error) {
+        if (error instanceof RemotePackUnavailableError) return null;
+        throw error;
+      }
+    });
+    for (const item of readItems) {
+      if (!item) {
+        complete = false;
         continue;
       }
-      const item = raw as Record<string, unknown>;
       const member = idOf(item['featuredObject']);
       const authorization = idOf(item['featureAuthorization']);
       if (!member || !authorization || !isHttpsUrl(member) || seen.has(member)) continue;
@@ -374,8 +479,8 @@ export class RemoteStarterPackReader {
     if (!name) return { state: 'absent' };
     const description = cleanText(collection['summary'] ?? firstMapValue(collection['summaryMap']), MAX_DESCRIPTION_CHARS);
     const topic = topicOf(collection['topic']);
-    const avatar = imageUrl(collection['icon'], id);
-    const banner = imageUrl(collection['image'], id);
+    const avatar = imageUrl(collection['icon']);
+    const banner = imageUrl(collection['image']);
     const language = typeof collection['language'] === 'string' && /^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*$/.test(collection['language'])
       ? collection['language']
       : firstMapKey(collection['summaryMap']);
@@ -544,8 +649,8 @@ function topicOf(value: unknown): string | undefined {
   return /^[\p{L}\p{N}_]{1,100}$/u.test(tag) ? tag : undefined;
 }
 
-/** An image's URL, only https and only on the collection's own server (no address elsewhere is passed on). */
-function imageUrl(value: unknown, collectionId: string): string | undefined {
+/** An image's URL, https only. Servers often keep their pictures on another host (Loops and Pixelfed do), as with avatars. */
+function imageUrl(value: unknown): string | undefined {
   for (const entry of arrayOf(value)) {
     const url = typeof entry === 'string'
       ? entry
@@ -554,7 +659,7 @@ function imageUrl(value: unknown, collectionId: string): string | undefined {
         : null;
     // url may be a string, a Link ({href}) or a list of either (FEP-7aa9 shows {type: Image, url: {type: Link, href}}).
     const href = linkHref(url);
-    if (isHttpsUrl(href) && sameOrigin(href, collectionId)) return href;
+    if (isHttpsUrl(href)) return href;
   }
   return undefined;
 }

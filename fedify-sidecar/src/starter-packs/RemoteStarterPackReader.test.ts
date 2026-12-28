@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { RemotePackUnavailableError, RemoteStarterPackReader } from './RemoteStarterPackReader.js';
+import { noteListLeft, RemotePackUnavailableError, RemoteStarterPackReader } from './RemoteStarterPackReader.js';
 
 const CREATOR = 'did:plc:creatoraaaaaaaaaaaaaaaaa';
 const MEMBER_A = 'did:plc:memberaaaaaaaaaaaaaaaaaa';
@@ -105,6 +105,45 @@ describe('reading a Bluesky starter pack from its creator\'s PDS', () => {
   });
 });
 
+describe('who Bluesky shows in a pack', () => {
+  const getList = (dids: string[], uri = LIST_URI) => vi.fn(async () => ({ list: { uri }, items: dids.map((did) => ({ subject: { did } })) }));
+  const read = async (overrides: Record<string, unknown>) => {
+    const result = await new RemoteStarterPackReader(atDeps(overrides) as never).read(PACK_URI);
+    if (result.state !== 'found') throw new Error(result.state);
+    return { ids: result.pack.members.map((member) => member.id), count: result.pack.memberCount, complete: result.pack.complete };
+  };
+
+  it('leaves out members who asked not to be shown', async () => {
+    expect(await read({ appView: getList([MEMBER_B]) })).toEqual({ ids: [MEMBER_B], count: 1, complete: true });
+  });
+
+  it('keeps everyone, as incomplete, when the AppView is down or has no such list', async () => {
+    const all = { ids: [MEMBER_A, MEMBER_B], count: 2, complete: false };
+    expect(await read({ appView: async () => { throw new Error('down'); } })).toEqual(all);
+    expect(await read({ appView: getList([], 'at://other') })).toEqual(all);
+  });
+
+  it('leaves out an account here that just left, before the AppView knows, until it comes back', async () => {
+    const deps = atDeps({ appView: getList([MEMBER_A, MEMBER_B]) });
+    const reader = new RemoteStarterPackReader(deps as never);
+    const pack = { uri: PACK_URI, listUri: LIST_URI };
+    await reader.read(PACK_URI);
+    await noteListLeft(deps.cache, pack, MEMBER_A, true);
+    expect(await reader.read(PACK_URI)).toMatchObject({ pack: { members: [{ id: MEMBER_B }], memberCount: 1 } });
+    await noteListLeft(deps.cache, pack, MEMBER_A, false);
+    expect(await reader.read(PACK_URI)).toMatchObject({ pack: { memberCount: 2 } });
+  });
+
+  it('opens a pack by its page on bsky.app', async () => {
+    const resolveHandle = vi.fn(async (handle: string) => (handle === 'creator.example' ? CREATOR : null));
+    const reader = new RemoteStarterPackReader(atDeps({ resolveHandle }) as never);
+    for (const page of ['https://bsky.app/starter-pack/Creator.example/3kpack', 'https://bsky.app/start/creator.example/3kpack', `https://bsky.app/starter-pack/${CREATOR}/3kpack`]) {
+      expect(await reader.read(page)).toMatchObject({ state: 'found', pack: { uri: PACK_URI } });
+    }
+    expect(await reader.read('https://bsky.app/starter-pack/nobody.example/3kpack')).toEqual({ state: 'absent' });
+  });
+});
+
 // ---- ActivityPub ----------------------------------------------------------
 
 const COLLECTION = 'https://masto.example/collections/42';
@@ -171,6 +210,7 @@ describe('reading a Mastodon collection from its server', () => {
         topic: 'rust',
         language: 'en',
         avatar: 'https://masto.example/media/icon.png',
+        banner: 'https://elsewhere.example/banner.png',
         createdAt: '2026-12-01T00:00:00.000Z',
         members: [{ id: BOB, featuredAt: '2026-12-02T00:00:00.000Z' }],
         memberCount: 3,
@@ -328,5 +368,33 @@ describe('plain text stays as written', () => {
       state: 'found',
       pack: { name: '<Developers>', description: 'For people comparing x < y and y > z' },
     });
+  });
+});
+
+describe('collections by their page, and items by their address', () => {
+  const PAGE = 'https://masto.example/@alice/collections/42';
+  const ITEM = 'https://masto.example/items/1';
+  const item = { id: ITEM, type: 'FeaturedItem', featuredObject: BOB, featureAuthorization: 'https://other.example/auth/1' };
+  const auth = { 'https://other.example/auth/1': authorization('https://other.example/auth/1', BOB) };
+
+  it('reads the collection again from the address its page names', async () => {
+    const deps = apDeps({ [PAGE]: collection([item]), [COLLECTION]: collection([item]), ...auth });
+    expect(await new RemoteStarterPackReader(deps as never).read(PAGE)).toMatchObject({ state: 'found', pack: { uri: COLLECTION, members: [{ id: BOB }] } });
+  });
+
+  it('does not let a page speak for a collection on another server', async () => {
+    const fake = { ...collection([]), name: 'Not theirs' };
+    const own = apDeps({ 'https://evil.example/x': fake, [COLLECTION]: collection([]) });
+    expect(await new RemoteStarterPackReader(own as never).read('https://evil.example/x')).toMatchObject({ pack: { name: 'Rustaceans' } });
+    const gone = apDeps({ 'https://evil.example/x': fake });
+    expect(await new RemoteStarterPackReader(gone as never).read('https://evil.example/x')).toEqual({ state: 'absent' });
+  });
+
+  it('follows items given by address, on the same server only', async () => {
+    const found = apDeps({ [COLLECTION]: collection([ITEM]), [ITEM]: item, ...auth });
+    expect(await new RemoteStarterPackReader(found as never).read(COLLECTION)).toMatchObject({ pack: { members: [{ id: BOB }], complete: true } });
+    const elsewhere = apDeps({ [COLLECTION]: collection(['https://else.example/items/1']) });
+    expect(await new RemoteStarterPackReader(elsewhere as never).read(COLLECTION)).toMatchObject({ pack: { members: [], complete: false } });
+    expect(elsewhere.apFetch).toHaveBeenCalledTimes(1);
   });
 });

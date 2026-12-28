@@ -170,6 +170,15 @@ describe('starter pack ATProto sync (real repository)', () => {
     });
   });
 
+  it('makes the description\'s links openable in both records, and knows which pack a list is of', async () => {
+    const result = await sync.sync(publish({ description: 'More at https://garden.example' }));
+    const facet = [{ index: { byteStart: 8, byteEnd: 30 }, features: [{ $type: 'app.bsky.richtext.facet#link', uri: 'https://garden.example' }] }];
+    expect((await records(LIST_COLLECTION))[0]!.value['descriptionFacets']).toEqual(facet);
+    expect((await records(STARTERPACK_COLLECTION))[0]!.value['descriptionFacets']).toEqual(facet);
+    expect(await sync.packOfList(result.listUri!)).toEqual({ packUri: PACK_URI, curatorWebId: TEST_CANONICAL_ID });
+    expect(await sync.packOfList('at://did:plc:other/app.bsky.graph.list/3k')).toBeNull();
+  });
+
   it('does not commit again when nothing changed', async () => {
     const first = await sync.sync(publish());
     const commitsBefore = harness.shard.commitCount;

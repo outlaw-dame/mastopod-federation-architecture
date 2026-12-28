@@ -27,6 +27,7 @@ import type { AccountProfiles } from "./AccountProfiles.js";
 import type { FeedDirectory } from "./FeedDirectory.js";
 import type { FeedPosts } from "./FeedPosts.js";
 import type { FollowLists } from "./FollowLists.js";
+import type { LoopsKits } from "./LoopsKits.js";
 import type { PackSuggestions } from "./PackSuggestions.js";
 import type { BlueskyPopular } from "./BlueskyPopular.js";
 import type { NetworkSuggestions } from "./NetworkSuggestions.js";
@@ -153,6 +154,8 @@ export class SuggestionService {
     feedPosts?: FeedPosts | null;
     /** Starter packs and collections matched to the same hashtags, when the pack index is built. */
     packs?: PackSuggestions | null;
+    /** Loops' popular starter kits. */
+    kits?: LoopsKits | null;
     cache: DiscoveryCache;
     /** Time allowed for checking accounts, so the answer comes back before the caller gives up. */
     budgetMs?: number;
@@ -175,6 +178,10 @@ export class SuggestionService {
   }
 
   /** Pack suggestions, when the pack index is built. */
+  get kits(): LoopsKits | null {
+    return this.deps.kits ?? null;
+  }
+
   get packs(): PackSuggestions | null {
     return this.deps.packs ?? null;
   }

@@ -34,6 +34,7 @@ import { BlueskyPopular } from "./BlueskyPopular.js";
 import { type BridgedReactions, type ListGet, nextPage, ListRefused } from "./BridgedReactions.js";
 import { NetworkSuggestions } from "./NetworkSuggestions.js";
 import { apActorSources, atActorSources, PeopleSearch } from "./PeopleSearch.js";
+import { LoopsKits } from "./LoopsKits.js";
 import { PopularAccounts } from "./PopularAccounts.js";
 import { FediverseTrends, hostsNamed, trendServers } from "./FediverseTrends.js";
 import { FeedDirectory } from "./FeedDirectory.js";
@@ -209,6 +210,15 @@ export function createDiscovery(options: {
       logger: options.logger,
     })
     : null;
+  const kits = env["DISCOVERY_LOOPS_KITS"] === "false"
+    ? null
+    : new LoopsKits({
+      getJson: (url) => getJson(url, options.userAgent),
+      ap: options.ap,
+      cache: options.cache,
+      ...(options.profileScreen ? { screen: options.profileScreen } : {}),
+      logger: options.logger,
+    });
   const servers = trendServers(env);
   const fediverse = servers.length
     ? new FediverseTrends({
@@ -360,6 +370,7 @@ export function createDiscovery(options: {
     popular,
     cache: options.cache,
     packs,
+    kits,
     budgetMs,
     logger: options.logger,
   });
