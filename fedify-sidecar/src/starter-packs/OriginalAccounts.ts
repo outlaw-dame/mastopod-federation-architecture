@@ -41,8 +41,8 @@ export interface AccountsLookup {
   originals: Map<string, string>;
   /** Accounts a pack must name differently than given, with the address to use. */
   members: Map<string, string>;
-  /** Whether every account could be looked up. */
-  complete: boolean;
+  /** ATProto accounts that are or may be copies, which could not be looked up now. */
+  unknown: string[];
 }
 
 export class OriginalAccounts {
@@ -54,9 +54,8 @@ export class OriginalAccounts {
   }
 
   public async lookup(ids: readonly string[]): Promise<AccountsLookup> {
-    const found: AccountsLookup = { originals: new Map(), members: new Map(), complete: true };
+    const found: AccountsLookup = { originals: new Map(), members: new Map(), unknown: [] };
     const failed = (error: unknown): void => {
-      found.complete = false;
       this.deps.logger?.warn('Whether accounts are bridged copies could not be looked up', { error: error instanceof Error ? error.message : String(error) });
     };
     const dids: string[] = [];
@@ -72,11 +71,15 @@ export class OriginalAccounts {
 
     const copies = await this.bridgeProfiles(dids).catch((error: unknown) => {
       failed(error);
+      found.unknown.push(...dids);
       return [];
     });
     await eachOf(copies, async (profile) => {
       const did = profile['did'] as string;
-      const original = await this.originalOf(did, profile);
+      const original = await this.originalOf(did, profile).catch((error: unknown) => {
+        found.unknown.push(did);
+        throw error;
+      });
       if (!original) return;
       found.originals.set(did, original.id);
       if (answersForPacks(original.actor)) found.members.set(did, original.id);
