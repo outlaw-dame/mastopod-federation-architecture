@@ -4469,7 +4469,8 @@ async function main() {
         }), podRepo, identityRepo, blobLifecycle, atRedis,
           // A feed someone here publishes, with any app, is offered on the Feeds page.
           (uri, change) => (change === "deleted" ? ownFeeds.removed(uri) : ownFeeds.published(uri))
-            .catch((error) => logger.warn({ error: error instanceof Error ? error.message : String(error) }, "own feeds: could not be noted")));
+            .catch((error) => logger.warn({ error: error instanceof Error ? error.message : String(error) }, "own feeds: could not be noted")),
+          () => (contentTermScreen ??= startContentTermScreen()));
         const atBlockWriteService = new AtBlockWriteService({
           writeGateway,
           identityRepo,

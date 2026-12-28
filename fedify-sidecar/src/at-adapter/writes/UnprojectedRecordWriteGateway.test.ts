@@ -22,7 +22,11 @@ afterEach(async () => {
   await Promise.all(shards.splice(0).map((shard) => shard.close()));
 });
 
-async function setup(status = "active", onFeed?: (uri: string, change: string) => Promise<void>) {
+async function setup(
+  status = "active",
+  onFeed?: (uri: string, change: string) => Promise<void>,
+  contentTerms?: () => never,
+) {
   const shard = await FakePodRepoShard.start(TOKEN);
   shards.push(shard);
   await shard.createRepo(DID);
@@ -52,6 +56,7 @@ async function setup(status = "active", onFeed?: (uri: string, change: string) =
     undefined,
     undefined,
     onFeed,
+    contentTerms,
   );
   return { gateway, inner, shard, podRepo };
 }
@@ -67,6 +72,30 @@ const declaration = {
 };
 
 describe("UnprojectedRecordWriteGateway", () => {
+  it("refuses a story with a word the server doesn't allow, and screens nothing else", async () => {
+    const screenLocalAtproto = vi.fn(async (record: Record<string, unknown>) => ({
+      appliedAction: JSON.stringify(record).includes("badword") ? "reject" : "accept",
+    }));
+    const { gateway } = await setup("active", undefined, () => ({ screenLocalAtproto }) as never);
+    const story = (alt: string) => ({
+      repo: DID,
+      collection: "so.sprk.story.post",
+      rkey: "3mabcdefghi2a",
+      record: { $type: "so.sprk.story.post", media: { alt }, createdAt: "2026-12-28T00:00:00Z" },
+    });
+    await expect(gateway.createRecord(story("a badword here"), AUTH)).rejects.toThrow(/doesn't allow/);
+    await expect(gateway.putRecord(story("a badword here"), AUTH)).rejects.toThrow(/doesn't allow/);
+    await expect(gateway.createRecord(story("a beach"), AUTH)).resolves.toMatchObject({
+      uri: `at://${DID}/so.sprk.story.post/3mabcdefghi2a`,
+    });
+    screenLocalAtproto.mockClear();
+    await gateway.createRecord(
+      { repo: DID, collection: "com.germnetwork.declaration", rkey: "self", record: declaration },
+      AUTH,
+    );
+    expect(screenLocalAtproto).not.toHaveBeenCalled();
+  });
+
   it("lets one write to a record at a time run its blob work and commit", async () => {
     const { podRepo } = await setup();
     const keys = new Map<string, string>();
