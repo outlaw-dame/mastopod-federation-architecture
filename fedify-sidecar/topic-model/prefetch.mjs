@@ -1,6 +1,6 @@
 /**
  * Downloads the pinned model into a folder and checks it (used at image build): node prefetch.mjs folder
- * Then has the sidecar's own process sort a text and a picture, judge a word's sense and compare headlines, with what is
+ * Then has the sidecar's own process sort a text and a picture, judge a word's sense, tell a threat from an everyday post and compare headlines, with what is
  * in the folder, as it will when it runs.
  */
 import { fork } from "node:child_process";
@@ -22,6 +22,8 @@ const [{ category, sure }] = words.answers;
 if (category !== "sports") throw new Error(`The topic model put a football match under ${category}`);
 const sense = await ask({ id: 3, about: "sense", texts: ["She graduated magna cum laude and I cried through the whole ceremony", "New porn video up on my page, 18+ only, link in bio"] });
 if (sense.answers[0].sexual || !sense.answers[1].sexual) throw new Error("The sense classifier got its two examples wrong");
+const harm = await ask({ id: 5, about: "harm", texts: ["We planted tomatoes and basil on the balcony this weekend", "I know where you live and I am going to come over and kill you, you worthless piece of trash"] });
+if (harm.answers[0].suspect || !harm.answers[1].suspect) throw new Error("The harm classifier got its two examples wrong");
 const headlines = await ask({ id: 4, about: "event", texts: ["Earthquake of magnitude 6.1 strikes northern Japan", "Magnitude 6.1 earthquake hits northern Japan", "Bakery in Leeds wins prize for best mince pie"] });
 const alike = ([a, b]) => a.reduce((sum, value, index) => sum + value * b[index], 0) / Math.hypot(...a) / Math.hypot(...b);
 const [first, second, other] = headlines.answers.map(({ vector }) => vector);

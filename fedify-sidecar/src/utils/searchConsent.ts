@@ -1,4 +1,5 @@
 import { extractHashtagsFromActivityPubTags, extractHashtagsFromText } from "./hashtags.js";
+import { htmlToText } from "./htmlToText.js";
 
 export const AS_PUBLIC = "https://www.w3.org/ns/activitystreams#Public";
 export const FEP_268D_CONTEXT = "https://w3id.org/fep/268d";
@@ -158,10 +159,18 @@ export function hasSearchOptOutTag(tags: Iterable<string>): boolean {
   return false;
 }
 
+/**
+ * The hashtags of a text that may be HTML or plain, read twice: as shown, and with a break at every tag but those
+ * of a link straight after a # (Mastodon has #<span>NoAI</span>). Neither reads what is inside a tag, such as an address.
+ */
+function hashtagsIn(text: string): string[] {
+  const apart = text.replace(/#(?:<\/?(?:a|b|em|i|span|strong)\b[^<>]*>)+/giu, "#").replace(/<[a-z/!][^<>]*>/giu, " ");
+  return [...extractHashtagsFromText(htmlToText(text)), ...extractHashtagsFromText(apart)];
+}
+
 /** Whether this text (HTML or plain) carries a no-indexing hashtag. */
 export function textHasSearchOptOutTag(text: unknown): boolean {
-  if (typeof text !== "string" || !text) return false;
-  return hasSearchOptOutTag(extractHashtagsFromText(text.replace(/<[^>]*>/gu, " ")));
+  return typeof text === "string" && hasSearchOptOutTag(hashtagsIn(text));
 }
 
 function booleanFlag(value: unknown): boolean | null {
@@ -182,7 +191,7 @@ export function hasPublicSearchOptOut(value: unknown, options: { ignoreIndexable
   const tags = extractHashtagsFromActivityPubTags(record["tag"]);
   for (const field of ["summary", "content", "name"]) {
     const text = record[field];
-    if (typeof text === "string") tags.push(...extractHashtagsFromText(text.replace(/<[^>]*>/gu, " ")));
+    if (typeof text === "string") tags.push(...hashtagsIn(text));
   }
   return hasSearchOptOutTag(tags);
 }
@@ -209,6 +218,15 @@ export function isPublicAddressed(object: unknown): boolean {
       .map((entry) => extractUriFromNode(entry))
       .some((entry) => entry === AS_PUBLIC),
   );
+}
+
+/**
+ * Whether anyone can read the post an activity brings: the activity and its object each name Public wherever they
+ * state an audience, and one of them does. Neither stating one isn't public.
+ */
+export function isPublicPost(activity: unknown): boolean {
+  const stated = [asRecord(activity), asRecord(asRecord(activity)?.["object"])].filter((part) => part && (part["to"] != null || part["cc"] != null));
+  return stated.length > 0 && stated.every(isPublicAddressed);
 }
 
 /** Whether a to/cc value names Public, in any of its valid spellings. */
