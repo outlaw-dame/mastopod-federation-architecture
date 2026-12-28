@@ -67,8 +67,8 @@ export interface RemoteMediaCacheOptions {
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-/** A file viewed this recently may still be playing: it stays, also over the limit. */
-const IN_USE_MS = 60 * 60 * 1000;
+/** A file viewed this recently may still be playing (audio may last four hours): it stays, also over the limit. */
+const IN_USE_MS = 6 * 60 * 60 * 1000;
 /** A trim goes a little below the limit, so that not every new file causes one. */
 const TRIM_TO = 0.9;
 
@@ -167,14 +167,15 @@ export class RemoteMediaCache {
     if ((await this.store.get(this.key('bytes-counted'))) !== null) return;
     for (const id of await this.store.zRangeByScore(this.key('viewed'), '-inf', '+inf')) {
       const sha256 = await this.hashOf(id);
-      if (sha256) await this.countBytes(sha256, await sizeOf(sha256));
+      // One that can't be read is left out: it must not keep the others from being bounded.
+      if (sha256) await this.countBytes(sha256, await sizeOf(sha256).catch(() => 0));
     }
     await this.store.set(this.key('bytes-counted'), '1');
   }
 
   /**
    * Over `maxBytes`, drops the sources viewed longest ago until the rest fits, whatever their retention. Pinned ones and
-   * those viewed in the last hour stay. Returns how many were dropped.
+   * those viewed in the last six hours stay. Returns how many were dropped.
    */
   async evictOverLimit(maxBytes: number, remover: RemoteAssetRemover, batch = 100): Promise<number> {
     if (maxBytes <= 0 || (await this.totalBytes()) <= maxBytes) return 0;

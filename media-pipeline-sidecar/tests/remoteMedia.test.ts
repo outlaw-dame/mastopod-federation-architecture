@@ -85,6 +85,7 @@ class MemoryStore implements RemoteCacheStore {
   }
 }
 
+const { parseByteLimit } = await import('../src/config/config.ts');
 const DAY = 24 * 60 * 60 * 1000;
 const SHA = 'a'.repeat(64);
 const URL_A = 'https://mastodon.example/system/media_attachments/files/1/original/photo.jpg';
@@ -141,13 +142,21 @@ test('over the size limit, what was viewed longest ago goes first, but not what 
   assert.ok(await cache.lookup('https://mirror.example/5.mp4'));
 });
 
+test('the size limit is whole bytes, or the default', () => {
+  assert.equal(parseByteLimit('1000', 5), 1000);
+  assert.equal(parseByteLimit(' 0 ', 5), 0);
+  for (const value of [undefined, '', '50GB', '-1', '1.5', '99999999999999999999']) assert.equal(parseByteLimit(value, 5), 5);
+});
+
 test('files cached before sizes were kept are counted once', async () => {
   const { cache, remover } = setup();
   await cache.record(URL_A, SHA, 'image/webp');
   await cache.record(URL_B, SHA, 'image/webp');
   assert.equal(await cache.totalBytes(), 0);
-  await cache.countExisting(async () => 40);
-  await cache.countExisting(async () => 40);
+  await cache.record('https://mastodon.example/unreadable.jpg', 'b'.repeat(64), 'image/webp');
+  const sizeOf = async (sha: string) => { if (sha === SHA) return 40; throw new Error('unreadable record'); };
+  await cache.countExisting(sizeOf);
+  await cache.countExisting(sizeOf);
   assert.equal(await cache.totalBytes(), 40);
   await cache.block({ sha256: SHA }, 'test', remover);
   assert.equal(await cache.totalBytes(), 0);
