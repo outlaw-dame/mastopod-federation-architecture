@@ -20,7 +20,8 @@ import type { StarterPackAtSync } from './StarterPackAtSync.js';
 export const OPT_OUT_COLLECTION = 'app.bsky.graph.referencelistoptout' as const;
 const STARTERPACK_URI = /^at:\/\/(did:(?:plc:[a-z2-7]{24}|web:[A-Za-z0-9.%:-]{1,253}))\/app\.bsky\.graph\.starterpack\/([A-Za-z0-9._~:-]{1,512})$/;
 const LIST_URI = /^at:\/\/(did:(?:plc:[a-z2-7]{24}|web:[A-Za-z0-9.%:-]{1,253}))\/app\.bsky\.graph\.list\/[A-Za-z0-9._~:-]{1,512}$/;
-const PAGES = 10;
+/** 20,000 opt-outs: past any real account, and a stop for a server that never ends its list. */
+const PAGES = 200;
 const WRITES_PER_COMMIT = 200;
 
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -74,10 +75,10 @@ export class ReferenceListOptOut {
       for (const record of answer.records) {
         if (record.value['subject'] === listUri) rkeys.push(record.uri.split('/').pop()!);
       }
-      if (!answer.cursor || answer.records.length === 0) break;
+      if (!answer.cursor || answer.records.length === 0) return rkeys;
       cursor = answer.cursor;
     }
-    return rkeys;
+    throw new Error('the opt-outs could not all be read');
   }
 
   private async commit(account: IdentityBinding, did: string, listUri: string, writes: Array<{ opType: 'create' | 'delete'; rkey: string }>): Promise<void> {

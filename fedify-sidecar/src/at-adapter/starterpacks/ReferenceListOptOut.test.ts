@@ -8,7 +8,7 @@ const PACK = `at://${CREATOR}/app.bsky.graph.starterpack/3kpack`;
 const LIST = `at://${CREATOR}/app.bsky.graph.list/3klist`;
 const WEB_ID = 'https://pod.example/alice';
 
-function setup(overrides: { existing?: string[]; binding?: object | null; list?: unknown; read?: object } = {}) {
+function setup(overrides: { existing?: string[]; binding?: object | null; list?: unknown; read?: object; otherPages?: number } = {}) {
   const commit = vi.fn(async (_ops: any[], _options: unknown) => ({}));
   const noted = vi.fn(async () => undefined);
   const binding = overrides.binding === undefined
@@ -18,9 +18,9 @@ function setup(overrides: { existing?: string[]; binding?: object | null; list?:
     identityRepo: { getByWebId: async () => binding, getByActivityPubActorUri: async () => null } as never,
     commitWriter: { commit } as never,
     podRepo: {
-      listRecords: async ({ cursor }: { cursor?: string }) => (cursor
+      listRecords: async ({ cursor }: { cursor?: string }) => (Number(cursor ?? 1) > (overrides.otherPages ?? 1)
         ? { records: (overrides.existing ?? []).map((rkey) => ({ uri: `at://${ME}/app.bsky.graph.referencelistoptout/${rkey}`, cid: 'c', value: { subject: LIST } })) }
-        : { records: [{ uri: `at://${ME}/app.bsky.graph.referencelistoptout/other`, cid: 'c', value: { subject: 'at://else' } }], cursor: '2' }),
+        : { records: [{ uri: `at://${ME}/app.bsky.graph.referencelistoptout/other`, cid: 'c', value: { subject: 'at://else' } }], cursor: String(Number(cursor ?? 1) + 1) }),
     } as never,
     fetchProvenRecord: async () => (overrides.read ?? { status: 'found', record: { list: overrides.list ?? LIST } }) as never,
     noted,
@@ -47,6 +47,15 @@ describe('leaving a Bluesky starter pack', () => {
     const { optOut, commit } = setup({ existing: ['a', 'b'] });
     expect(await optOut.set(WEB_ID, PACK, false)).toEqual({ state: 'back' });
     expect(commit.mock.calls[0]![0].map((op: any) => [op.opType, op.rkey, op.record])).toEqual([['delete', 'a', null], ['delete', 'b', null]]);
+  });
+
+  it('finds an opt-out behind a long list of others, and never says back when the list does not end', async () => {
+    const long = setup({ existing: ['a'], otherPages: 30 });
+    expect(await long.optOut.set(WEB_ID, PACK, false)).toEqual({ state: 'back' });
+    expect(long.commit).toHaveBeenCalledTimes(1);
+    const endless = setup({ otherPages: Infinity });
+    await expect(endless.optOut.set(WEB_ID, PACK, false)).rejects.toThrow(/could not all be read/);
+    expect(endless.noted).not.toHaveBeenCalled();
   });
 
   it('writes nothing for an account without a repo here, a pack that is gone, or a list in another repo', async () => {
