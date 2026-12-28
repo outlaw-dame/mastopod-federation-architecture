@@ -21,6 +21,8 @@ The lanes run ActivityPods itself at the commit pinned in `ACTIVITYPODS_SHA` in 
 | Pleroma | source tag `v2.10.0` from git.pleroma.social (commit printed in the build log), run in Akkoma's service | accepted `following_relationships` row, as for Akkoma | Covered: native and sidecar |
 | Catodon | `codefloe.com/catodon/catodon:26.12.3`, run in Misskey's lane | `following` row, as for Misskey | Covered: native and sidecar |
 | Sharkey | `registry.activitypub.software/transfem-org/sharkey:latest` (digest in the evidence), run in Misskey's lane | `following` row, as for Misskey | Covered: native and sidecar |
+| Iceshrimp.NET | `iceshrimp.dev/iceshrimp/iceshrimp.net:latest` (v2026.2-beta on Dec 28; digest in the evidence), with authorized fetch on as it ships | `following` row joining the exact remote actor and local user (Misskey's tables) | Covered: native and sidecar |
+| PieFed | source commit `786a342f6a76ef3d1c4a32b64d6f3911ea9bc6f7` from codeberg.org/rimu/pyfedi, built in the lane | `community_member` row for the exact remote actor and the local community `interop` | Covered: native and sidecar |
 | Lemmy | `dessalines/lemmy:0.19.22` | accepted `community_follower` row for the exact remote actor and the local community `interop` | Covered: native and sidecar |
 | Micro.blog | hosted service | None available to this repository | Externally blocked; requires an isolated paid hosted microblog, ActivityPub identity, credentials, and a durable inbound-follower verification surface |
 | write.as | hosted service | None available to this repository | Externally blocked; requires an isolated federated blog and a durable inbound-follower verification surface |
@@ -32,10 +34,10 @@ For the targets in `INTERACTION_TARGETS`, [`prove-interactions.sh`](./scripts/pr
 
 | Target | Result | Unsupported |
 | --- | --- | --- |
-| Mastodon, Akkoma, Pleroma, Catodon, Sharkey | all 15, both modes | none |
+| Mastodon, Akkoma, Pleroma, Catodon, Sharkey, Iceshrimp.NET | all 15, both modes | none |
 | Misskey | all it supports, both modes | edits both ways (Misskey has no edits) |
 | GoToSocial 0.21 | all it supports, both modes | quotes and quote approval (GoToSocial has no quote posts yet) |
-| Lemmy | all 10, both modes | follows of the Pod, reposts, quotes |
+| Lemmy, PieFed | all 10, both modes | follows of the Pod, reposts, quotes |
 | Friendica | all it supports, both modes | its edits to the Pod (Friendica's Mastodon API edits a post without setting its `edited` time, and Friendica sends an edit only when that time changes, so the edit never leaves the server) |
 
 Most steps took 1 to 2 s; the slowest were Lemmy's (up to 30 s) and Friendica's (up to 60 s, its queue's interval).
@@ -44,7 +46,7 @@ Friendica needed three changes. Its worker daemon runs in its own container, whe
 
 What the steps found and fixed: in ActivityPods (activity-pods#807) quote policies and quote terms, Mastodon's public-only Deletes, quote requests both ways and community Announces; in the sidecar, draft-cavage signatures for servers not known to verify RFC 9421, since Pixelfed answers 200 to an RFC 9421 signature it can't read and drops the activity.
 
-Not yet run: Iceshrimp.NET (the way to get a client token in a test lab is not confirmed) and PieFed (built from source, and it refuses private addresses unless in debug mode).
+Iceshrimp.NET and PieFed (added December 28) needed no change in ActivityPods or the sidecar. Iceshrimp has no password grant, so the proof signs in on its authorize page, which takes the user name and password itself; the account comes from Iceshrimp's own `--create-user`. PieFed's `init-db` reads the admin password from a terminal only, so the admin is made with the same model calls it uses; PieFed refuses private addresses unless Flask runs in debug mode, which the lane sets (the test network is private). Its client API follows Lemmy's under `/api/alpha` with a few names changed (`title` for a post's name, `body` for a comment). PieFed's Python 3.13 also checks certificates strictly, which made the test CA state its key usage.
 
 ## What the lanes needed from ActivityPods master
 
