@@ -94,6 +94,7 @@ import { AuthorChoice } from "./content-terms/AuthorChoice.js";
 import { ContentTermScreen } from "./content-terms/ContentTermScreen.js";
 import { FederationTrafficMeter } from "./metrics/federation-traffic.js";
 import { registerContentTermAdminRoutes } from "./content-terms/admin-routes.js";
+import { registerBlobHolderAdminRoute, type BlobHolderSource } from "./at-adapter/blob/blobHolderRoutes.js";
 import { federationBlockHosts } from "./federation-blocks/hosts.js";
 import { isExcludedFromDiscovery, isFederationSuspended } from "./federation-blocks/active.js";
 import { inboundSignerHost } from "./federation-blocks/signer-host.js";
@@ -117,6 +118,7 @@ import { registerModerationListAtSyncRoute } from "./at-adapter/moderationlists/
 import { StarterPackAvatarResolver } from "./at-adapter/starterpacks/StarterPackAvatarResolver.js";
 import { BridgedActorDidResolver } from "./at-adapter/starterpacks/BridgedActorDidResolver.js";
 import { DEFAULT_MAX_TAG_RELAYS, fediBuzzTagRelay, FollowedTags, FollowedTagSnapshot } from "./discovery/FollowedTags.js";
+import type { LoopsCreators } from "./discovery/LoopsCreators.js";
 import { ConversationRecheck } from "./federation/conversation-backfill/ConversationRecheck.js";
 import { ActivityPodsClient } from "./services/activitypods-client.js";
 import { registerAtXrpcRoutes, attachSubscribeReposWebSocket } from "./at-adapter/xrpc/AtXrpcFastifyBridge.js";
@@ -923,6 +925,7 @@ let mrfAdminStore: MRFAdminStore | null = null;
 let domainReputationStore: RedisDomainReputationStore | null = null;
 let federationBlockService: FederationBlockService | null = null;
 let contentTermScreen: ContentTermScreen | null = null;
+let blobHolderSource: BlobHolderSource | null = null;
 /** Reads an ActivityPub author's profile for what they allow (AuthorChoice); set once this server can fetch. */
 let readAuthor: ApReader["fetch"] | null = null;
 let federationTraffic: FederationTrafficMeter | null = null;
@@ -984,6 +987,7 @@ let canonicalAtprotoReportForwarder: CanonicalAtprotoReportForwarder | null = nu
 let apRelaySubscriptionService: ApRelaySubscriptionService | null = null;
 /** Every hashtag someone follows; drives the fedi.buzz tag relays and ATProto tag matching. */
 let followedTags: FollowedTags | null = null;
+let loopsCreators: LoopsCreators | null = null;
 /** The tag relays followed now; the inbound worker hydrates their Announces. */
 const dynamicRelayActorUris = new Set<string>();
 let conversationRecheck: ConversationRecheck | null = null;
@@ -1961,6 +1965,14 @@ async function main() {
               for (const url of dynamicRelayActorUris) if (!next.has(url)) dynamicRelayActorUris.delete(url);
               for (const url of next) dynamicRelayActorUris.add(url);
               return urls;
+            },
+          } : {}),
+          // Popular Loops creators, for Clips (AP_FOLLOW_LOOPS_CREATORS=false follows none). They are picked by discovery,
+          // which is set up further down, before the first pass; without it nothing is known, so nothing changes.
+          ...(relaysOn && process.env["AP_FOLLOW_LOOPS_CREATORS"] !== "false" ? {
+            followedAccounts: async () => {
+              if (!loopsCreators) throw new Error("discovery is not set up");
+              return loopsCreators.list();
             },
           } : {}),
           // Loops' relay is followed as an actor, like Loops servers do it.
@@ -2982,6 +2994,10 @@ async function main() {
             maxBytes: 512 * 1024,
             timeoutMs: 5000,
           }),
+          creatorsAp: createSidecarRemoteFetchService({
+            // Two dozen starter kits and two profiles for each place at most (MAX_CREATORS), all on one server, once a day.
+            rateLimitPrefix: "loops-creators", perDomainPerMinute: 240, maxBytes: 512 * 1024, timeoutMs: 5000,
+          }),
           cache: remoteFetchCacheRedis as any,
           relayTags: new RelayTagCounts(remoteFetchCacheRedis as any),
           relayPosts: new RelayPostCounts(remoteFetchCacheRedis as any),
@@ -3027,6 +3043,7 @@ async function main() {
       // The directory of feeds takes a while to build the first time, so it is built before anyone asks.
       void suggestions?.feeds?.warm();
       suggestions?.clipVideos?.start();
+      loopsCreators = suggestions?.loopsCreators ?? null;
       registerDiscoveryRoutes(app, {
         sidecarToken: config.sidecarToken,
         followedTags,
@@ -3285,6 +3302,12 @@ async function main() {
         return { traffic: await meter.read() };
       });
     }
+
+    // Whose uploads the files on the CDN are. ATProto starts later, so the route reads it when called.
+    registerBlobHolderAdminRoute(app, {
+      source: () => blobHolderSource,
+      isAuthorized: (request) => hasAdminToken(request, config.mrfAdminToken),
+    });
 
     // Content-term report (what each term caught or would catch). The screen may start later (ATProto
     // ingestion without the ActivityPub workers), so the route reads it when called.
@@ -4279,6 +4302,13 @@ async function main() {
           temporaryTtlSeconds: Number(process.env["AT_BLOB_TEMP_TTL_SECONDS"]) || undefined,
           ...(blobStore instanceof MediaPipelineAtBlobStore ? { janitor: blobStore } : {}),
         });
+        blobHolderSource = {
+          lifecycle: blobLifecycle,
+          webIdOf: async (did) => {
+            const binding = await identityRepo?.getByAtprotoDid(did);
+            return binding && !isExternalAtprotoBinding(binding) ? binding.webId : null;
+          },
+        };
         const blobSweepTimer = setInterval(() => {
           blobLifecycle.sweepExpiredTemporary().catch((error: unknown) => {
             logger.warn({ error: error instanceof Error ? error.message : String(error) }, "AT temporary blob sweep failed");

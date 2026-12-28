@@ -296,6 +296,11 @@ export class AtBlobLifecycle {
     return { cids: page, ...(page.length === limit ? { cursor: page[page.length - 1] } : {}) };
   }
 
+  /** The accounts that hold a blob: as an upload not used yet, in a record, or in a space. */
+  async holders(cid: string): Promise<string[]> {
+    return this.index.smembers(this.key('holders', cid));
+  }
+
   /** repo.listMissingBlobs: blobs records link that this DID does not hold (after an import). */
   async listMissingBlobs(did: string, options: { cursor?: string; limit?: number } = {}): Promise<{ blobs: Array<{ cid: string; recordUri: string }>; cursor?: string }> {
     const limit = Math.min(1_000, Math.max(1, options.limit ?? 500));
