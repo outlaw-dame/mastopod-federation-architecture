@@ -378,6 +378,25 @@ describe("ConversationBackfillService", () => {
     expect(service.isLocal(OURS)).toBe(true);
   });
 
+  it.each([["ours", "https://local.example/notes/1"], ["on another server", ROOT]])(
+    "reads the answers under every post on the way up, when the first post is %s",
+    async (_where, first) => {
+      const [middle, deep, sibling, under] = ["https://a.example/1", "https://b.example/2", "https://a.example/3", "https://b.example/4"] as const;
+      const replies = (id: string, items: string[]) => ({ replies: { id: `${id}/replies`, type: "Collection", items } });
+      const { service, sink, published } = harness({
+        [ROOT]: post(ROOT, "https://root.example/u", replies(ROOT, [middle])),
+        [middle]: post(middle, "https://a.example/u", { inReplyTo: first, ...replies(middle, [deep, sibling]) }),
+        [sibling]: post(sibling, "https://a.example/v", { inReplyTo: middle }),
+        [under]: post(under, "https://b.example/v", { inReplyTo: deep }),
+      });
+      await service.trigger({ deliveredPost: post(deep, "https://b.example/u", { inReplyTo: middle, ...replies(deep, [under]) }) }, sink);
+      const ids = published.map((p) => p.id);
+      expect(ids).toContain(sibling);
+      expect(ids).toContain(under);
+      expect(new Set(ids).size).toBe(ids.length);
+    },
+  );
+
   it("lets a thread be read again soon when a server it needed didn't answer", async () => {
     const root = post(ROOT, "https://root.example/u/root", { replies: `${ROOT}/replies` });
     const down = harness({ [ROOT]: root, [`${ROOT}/replies`]: { status: 503 } });

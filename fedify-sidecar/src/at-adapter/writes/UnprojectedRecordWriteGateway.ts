@@ -14,6 +14,9 @@
  *
  * A feed's record (app.bsky.feed.generator) is also checked against its lexicon, as the reference PDS does, unless
  * the app says `validate: false`.
+ *
+ * A story (Spark's and Flashes' formats, which the Pod's Stories write) gets the same content terms as a post before
+ * it is committed: its words and alt text are as public.
  */
 
 import type { AtSessionContext } from "../auth/AtSessionTypes.js";
@@ -27,6 +30,7 @@ import {
 import { nextTid } from "../repo/AtRkeyService.js";
 import { XrpcError, XrpcErrors } from "../xrpc/middleware/XrpcErrorMapper.js";
 import { FEED_COLLECTION, feedRecordProblem } from "./feedRecord.js";
+import type { ContentTermScreen } from "../../content-terms/ContentTermScreen.js";
 import { randomUUID } from "node:crypto";
 import type { Redis } from "ioredis";
 import {
@@ -42,6 +46,12 @@ import {
 /** An NSID as the atproto spec allows it: a reversed domain of two or more segments, then a name. */
 const NSID_RE =
   /^[a-zA-Z](?:[a-zA-Z0-9-]{0,62}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,62}[a-zA-Z0-9])?)+\.[a-zA-Z][a-zA-Z0-9]{0,62}$/;
+
+/** Stories people post for others to see. */
+const STORY_COLLECTIONS = new Set([
+  "so.sprk.story.post",
+  "blue.flashes.story.post",
+]);
 
 const LOCK_PREFIX = "at:unprojected:lock:";
 /** A lock left by a crashed instance clears after this; a live one is renewed while it works. */
@@ -100,6 +110,11 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
       uri: string,
       change: "written" | "deleted",
     ) => Promise<void>,
+    /** The operator's content terms: a story that matches an enforced term is refused before it is committed. */
+    private readonly contentTerms?: () => Pick<
+      ContentTermScreen,
+      "screenLocalAtproto"
+    > | null,
   ) {}
 
   public async createRecord(
@@ -112,12 +127,14 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
     this.assertCanValidate(collection, input.validate);
     this.checkFeed(collection, input);
     await this.assertActive(auth);
+    const rkey = input.rkey ?? nextTid();
+    await this.screenStory(auth, collection, rkey, input.record);
     return this.write(
       auth,
       {
         action: "create",
         collection,
-        rkey: input.rkey ?? nextTid(),
+        rkey,
         value: this.value(input.record, collection),
       },
       input.swapCommit,
@@ -134,6 +151,7 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
     this.assertCanValidate(collection, input.validate);
     this.checkFeed(collection, input);
     await this.assertActive(auth);
+    await this.screenStory(auth, collection, input.rkey, input.record);
     const value = this.value(input.record, collection);
     // putRecord makes the record when it isn't there, as the reference PDS does; the shard's update needs one there.
     // A swapRecord naming a CID says the record must exist, so only an unconditioned put falls back to a create.
@@ -248,6 +266,26 @@ export class UnprojectedRecordWriteGateway implements AtWriteGateway {
     const problem = feedRecordProblem(input.record);
     if (problem)
       throw XrpcErrors.invalidRequest(`Invalid ${FEED_COLLECTION} record: ${problem}`);
+  }
+
+  private async screenStory(
+    auth: AtSessionContext,
+    collection: string,
+    rkey: string,
+    record: Record<string, unknown>,
+  ): Promise<void> {
+    if (!STORY_COLLECTIONS.has(collection)) return;
+    const decision = await this.contentTerms?.()?.screenLocalAtproto(
+      record,
+      null,
+      [],
+      `at://${auth.did}/${collection}/${rkey}`,
+    );
+    if (decision?.appliedAction === "reject") {
+      throw XrpcErrors.invalidRequest(
+        "This story contains a word or hashtag this server doesn't allow",
+      );
+    }
   }
 
   private async write(
