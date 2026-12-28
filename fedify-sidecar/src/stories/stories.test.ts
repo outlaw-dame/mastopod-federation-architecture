@@ -172,5 +172,10 @@ describe("passing them on to the Pod", () => {
     expect(await stories.ofAccount(DID)).toBeNull();
     now += 31_000;
     expect(await stories.ofAccount(DID)).toHaveLength(1);
+    // Something new from them: the next look is a fresh one.
+    listOriginRecords.mockClear();
+    await stories.forwardBatch([commit("delete", "3mabcdefghi2a")]);
+    await stories.ofAccount(DID);
+    expect(listOriginRecords).toHaveBeenCalledTimes(3);
   });
 });

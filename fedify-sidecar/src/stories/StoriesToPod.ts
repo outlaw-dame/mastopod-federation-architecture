@@ -95,6 +95,8 @@ export class StoriesToPod {
     const gone = new Map<string, PodStories["gone"][number]>();
     try {
       for (const { did, commit, eventType } of events) {
+        // What was read from their repo before this is out of date.
+        this.read.delete(did);
         if (eventType === "#account") {
           for (const [uri, story] of stories) if (story.author === did) stories.delete(uri);
           gone.set(did, { author: did });
