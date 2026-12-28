@@ -71,6 +71,7 @@ function setup(opts: {
   memoryWebhookUrl?: string;
   backfill?: boolean;
   threadKey?: string;
+  unaddressedPacks?: { observe: (activity: any, actor: string) => Promise<void> };
 } = {}) {
   const blocked = new Set(opts.blockedDomains ?? []);
   const queue = {
@@ -113,6 +114,7 @@ function setup(opts: {
     ...(opts.backfill === false ? {} : { conversationBackfillService }),
     conversationRecheck,
     originConfirmFetch,
+    unaddressedPacks: opts.unaddressedPacks,
     ...(opts.memoryWebhookUrl
       ? { apRemoteWebhookUrl: opts.memoryWebhookUrl, apRemoteWebhookSecret: "s".repeat(48) }
       : {}),
@@ -390,5 +392,18 @@ describe("Inbound worker — origin reconciliation is confirmed by the origin", 
     const { worker, queue } = setup({ confirm: () => ({ ok: false, status: 410, reason: "remote-status" }) });
     await worker.run(envelope({ type: "Delete", id: "urn:d", actor: "https://evil.example/u/e", object: POST }, { trusted: false, headers }));
     expect(queue.moveToDlq).toHaveBeenCalledWith("inbound", expect.anything(), expect.stringContaining("cross-origin-actor"));
+  });
+});
+
+describe("collections announced without an audience", () => {
+  it("passes on what isn't public, and a failure there changes nothing", async () => {
+    const observe = vi.fn(async () => { throw new Error("down"); });
+    const { worker, queue } = setup({ unaddressedPacks: { observe } });
+    const add = { id: `${AUTHOR}#add/1`, type: "Add", actor: AUTHOR, object: { id: "https://origin.example/c/1", type: "FeaturedCollection" } };
+    await worker.run(envelope(add));
+    expect(observe).toHaveBeenCalledWith(expect.objectContaining({ type: "Add" }), AUTHOR);
+    expect(queue.ack).toHaveBeenCalled();
+    await worker.run(envelope({ ...add, id: `${AUTHOR}#add/2`, to: [PUBLIC] }));
+    expect(observe).toHaveBeenCalledTimes(1);
   });
 });

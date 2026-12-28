@@ -49,6 +49,7 @@ import type { AtRepoCommitWriter } from '../repo/AtRepoCommitService.js';
 import { nextTid, tidFromHash } from '../repo/AtRkeyService.js';
 import { isRepoDid, PodRepoError, type PodRepoClient } from '../repo/PodRepoClient.js';
 import type { BridgedActorDidResult } from './BridgedActorDidResolver.js';
+import { descriptionFacets } from './descriptionFacets.js';
 
 export const LIST_COLLECTION = 'app.bsky.graph.list' as const;
 export const LISTITEM_COLLECTION = 'app.bsky.graph.listitem' as const;
@@ -65,6 +66,8 @@ const MAX_URI_CHARS = 2_048;
 
 const STATE_PREFIX = 'at:starterpack:v1:';
 const LOCK_PREFIX = 'at:starterpack:v1:lock:';
+/** Which pack a list was written for, so that a member who asks Bluesky to leave the list leaves the pack. */
+const PACK_OF_LIST_PREFIX = 'at:starterpack:v1:of-list:';
 const ADOPT_ITEM_PAGES = 50;
 const PAGE_SIZE = 100;
 
@@ -340,6 +343,8 @@ export interface StarterPackAtSyncDeps {
   blobLifecycle?: Pick<AtBlobLifecycle, 'prepareWrites' | 'linkWrites' | 'releaseWrites'>;
   /** Makes the pack's avatar a blob in the curator's repo; without it the list record has no avatar. */
   avatars?: { resolve(did: string, avatarUrl: string): Promise<unknown | null> };
+  /** The DID of a handle mentioned in a description; without it mentions stay plain text. */
+  resolveHandle?: (handle: string) => Promise<string | null>;
   now?: () => Date;
   /** Default 120 s: longer than a full sync of 150 members with remote lookups. */
   lockTtlMs?: number;
@@ -515,12 +520,15 @@ export class StarterPackAtSync {
       feeds: request.feeds,
       createdAt: request.createdAt,
       avatar: request.avatar ?? null,
+      // Descriptions written before their links and hashtags could be opened are written again.
+      ...(request.description ? { facets: 1 } : {}),
     }));
     const nowMs = this.now().getTime();
     if (
       state && state.contentHash === contentHash && state.listRkey && (state.packRkey || !this.profile.starterPackRecord)
       && (state.leftOut === 0 || (state.checkedAt !== null && nowMs - Date.parse(state.checkedAt) < this.leftOutRecheckMs))
     ) {
+      await this.rememberList(state);
       return publishedResult(state);
     }
 
@@ -533,7 +541,8 @@ export class StarterPackAtSync {
 
     const members = await this.resolveMembers(request);
     const avatar = await this.resolveAvatar(state, request, did);
-    const ops = this.plan(state, request, did, members.dids, strays, avatar?.blob ?? null);
+    const facets = request.description ? await descriptionFacets(recordDescription(request.description), this.deps.resolveHandle) : [];
+    const ops = this.plan(state, request, did, members.dids, strays, avatar?.blob ?? null, facets);
     try {
       state = await this.commitAll(packKey, state, ops, curator);
     } catch (error) {
@@ -550,7 +559,20 @@ export class StarterPackAtSync {
       avatar,
     };
     await this.writeState(packKey, final);
+    await this.rememberList(final);
     return publishedResult(final);
+  }
+
+  private async rememberList(state: PackStateCore): Promise<void> {
+    if (!this.profile.starterPackRecord || !state.listRkey) return;
+    const listUri = `at://${state.did}/${LIST_COLLECTION}/${state.listRkey}`;
+    await this.deps.redis.set(`${PACK_OF_LIST_PREFIX}${sha256(listUri)}`, JSON.stringify({ packUri: state.packUri, curatorWebId: state.curatorWebId }));
+  }
+
+  /** The pack a list in one of our repos was written for, or null. */
+  public async packOfList(listUri: string): Promise<{ packUri: string; curatorWebId: string } | null> {
+    const kept = await this.deps.redis.get(`${PACK_OF_LIST_PREFIX}${sha256(listUri)}`);
+    return kept ? JSON.parse(kept) as { packUri: string; curatorWebId: string } : null;
   }
 
   /** The writes that take the repo from `state` to the request: list, item deletes, item creates, then the pack. */
@@ -562,13 +584,13 @@ export class StarterPackAtSync {
     return blob ? { url: request.avatar, blob } : null;
   }
 
-  private plan(state: PackState, request: StarterPackPublishRequest, did: string, memberDids: string[], strays: PlannedOp[], avatarBlob: unknown | null): PlannedOp[] {
+  private plan(state: PackState, request: StarterPackPublishRequest, did: string, memberDids: string[], strays: PlannedOp[], avatarBlob: unknown | null, facets: unknown[]): PlannedOp[] {
     const ops: PlannedOp[] = [];
     const createdAt = request.createdAt;
 
     const listRkey = state.listRkey ?? this.profile.listRkeyFor?.(request.packUri) ?? nextTid(this.now().getTime());
     const listUri = `at://${did}/${LIST_COLLECTION}/${listRkey}`;
-    const list = listRecord(request, avatarBlob, this.profile.purpose);
+    const list = listRecord(request, avatarBlob, this.profile.purpose, facets);
     const listHash = sha256(JSON.stringify(list));
     if (!state.listRkey || state.listHash !== listHash) {
       ops.push({
@@ -603,7 +625,7 @@ export class StarterPackAtSync {
 
     if (!this.profile.starterPackRecord) return ops;
     const packRkey = state.packRkey ?? packRkeyFor(request.packUri);
-    const pack = starterPackRecord(request, listUri, createdAt);
+    const pack = starterPackRecord(request, listUri, createdAt, facets);
     const packHash = sha256(JSON.stringify(pack));
     if (!state.packRkey || state.packHash !== packHash) {
       ops.push({
@@ -935,13 +957,15 @@ export function listRecord(
   request: Pick<StarterPackPublishRequest, 'name' | 'description' | 'createdAt'>,
   avatarBlob: unknown | null = null,
   purpose: string = REFERENCE_LIST_PURPOSE,
+  facets: unknown[] = [],
 ): Record<string, unknown> {
-  const description = request.description ? truncateText(request.description, 300, 3000) : '';
+  const description = recordDescription(request.description);
   return {
     $type: LIST_COLLECTION,
     purpose,
     name: truncateText(request.name, 64, 64),
     ...(description ? { description } : {}),
+    ...(description && facets.length ? { descriptionFacets: facets } : {}),
     ...(avatarBlob ? { avatar: avatarBlob } : {}),
     createdAt: request.createdAt,
   };
@@ -952,18 +976,23 @@ export function starterPackRecord(
   request: Pick<StarterPackPublishRequest, 'name' | 'description' | 'feeds'>,
   listUri: string,
   createdAt: string,
+  facets: unknown[] = [],
 ): Record<string, unknown> {
-  const description = request.description ? truncateText(request.description, 300, 3000) : '';
+  const description = recordDescription(request.description);
   const feeds = request.feeds.slice(0, MAX_FEEDS);
   return {
     $type: STARTERPACK_COLLECTION,
     name: truncateText(request.name, 50, 500),
     ...(description ? { description } : {}),
+    ...(description && facets.length ? { descriptionFacets: facets } : {}),
     list: listUri,
     ...(feeds.length ? { feeds: feeds.map((uri) => ({ uri })) } : {}),
     createdAt,
   };
 }
+
+/** A description as both records hold it (the facets count its bytes). */
+const recordDescription = (description: string | undefined): string => (description ? truncateText(description, 300, 3000) : '');
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 

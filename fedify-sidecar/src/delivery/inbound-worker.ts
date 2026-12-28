@@ -182,6 +182,8 @@ export interface InboundWorkerConfig {
    * Stream2. Fire-and-forget; failures never affect the inbound path.
    */
   conversationBackfillService?: ConversationBackfillService;
+  /** Told of verified activities that aren't public, to find collections announced without an audience (UnaddressedPacks). */
+  unaddressedPacks?: { observe(activity: Record<string, unknown>, actor: string): Promise<void> };
   /** A later look at first posts that came in from a hashtag relay (ConversationRecheck). */
   conversationRecheck?: ConversationRecheck;
   /**
@@ -2009,6 +2011,13 @@ export class InboundWorker {
             { activity, actorUri: verifiedActorUri, isPublic, isPrivate: !isPublic, isLocal: false, ...(kind ? { kind } : {}) },
             envelope.envelopeId,
           );
+        }
+
+        // Step 6.8: Collections announced without an audience (fault-isolated, not awaited).
+        if (!isPublic && !relayHydrated && !originReconciled) {
+          this.config.unaddressedPacks?.observe(activity, verifiedActorUri).catch((err: Error) => {
+            logger.warn("[unaddressed-packs] could not be looked at (swallowed)", { envelopeId: envelope.envelopeId, error: err.message });
+          });
         }
 
         // Step 6.9: Conversation backfill (fault-isolated, not awaited).

@@ -3,9 +3,9 @@
  * a person's interests (PackSuggestions).
  *
  * What comes in, on both protocols equally:
- *  - ActivityPub: a FEP-7aa9 `FeaturedCollection` (Mastodon's Collections, and the packs our own Pods publish) in a
- *    public Create or Update that the search indexer reads; a Delete, or an Update that makes it private or
- *    undiscoverable, takes it out.
+ *  - ActivityPub: a FEP-7aa9 `FeaturedCollection` (Mastodon's Collections, Pixelfed's starter kits, and the packs our
+ *    own Pods publish) in a public Create, Add or Update that the search indexer reads; a Delete, a Remove, or an
+ *    Update that makes it private or undiscoverable, takes it out.
  *  - ATProto: an `app.bsky.graph.starterpack` record create, update or delete from the relays we read
  *    (AtIngressRelevancePolicy admits them from any repo, on a per-repo budget).
  * Only what a pack says about itself is kept: its address, its curator, its name, a short description and the words
@@ -170,12 +170,13 @@ export function packChangeFromActivity(activity: unknown, now: number): PackChan
   const actor = httpsUrl(idOf(a["actor"]));
   if (!actor) return null;
 
-  if (type === "Delete") {
+  // A Remove names the pack, or one member's place in it: the latter matches no pack here, so it changes nothing.
+  if (type === "Delete" || type === "Remove") {
     const target = httpsUrl(idOf(a["object"]));
     if (!target || target.origin !== actor.origin) return null;
     return { kind: "remove", uri: target.href, by: actor.href };
   }
-  if (type !== "Create" && type !== "Update") return null;
+  if (type !== "Create" && type !== "Update" && type !== "Add") return null;
   const object = a["object"];
   if (!object || typeof object !== "object" || Array.isArray(object)) return null;
   const o = object as Record<string, unknown>;
@@ -202,6 +203,10 @@ export function packChangeFromActivity(activity: unknown, now: number): PackChan
     }
     if (hashtags.length >= 20) break;
   }
+  // Loops lists every hashtag of a kit by name; its topic is only the first.
+  for (const tagName of Array.isArray(o["hashtags"]) ? o["hashtags"].slice(0, 20) : []) {
+    if (typeof tagName === "string") hashtags.push(tagName);
+  }
   const total = o["totalItems"];
   return {
     kind: "upsert",
@@ -216,6 +221,16 @@ export function packChangeFromActivity(activity: unknown, now: number): PackChan
       updatedAt: now,
     },
   };
+}
+
+/**
+ * A pack as its own server answers it now. Mastodon, Pixelfed and Loops give a collection no audience: `discoverable`
+ * and being served are what make it public. An audience that is given still counts, so one without Public is private.
+ */
+export function packChangeFromDocument(document: unknown, curator: string, now: number): PackChange | null {
+  const o = document && typeof document === "object" && !Array.isArray(document) ? (document as Record<string, unknown>) : null;
+  const unaddressed = o?.["discoverable"] === true && o["to"] === undefined && o["cc"] === undefined;
+  return packChangeFromActivity({ type: "Update", actor: curator, object: document, ...(unaddressed ? { to: "as:Public" } : {}) }, now);
 }
 
 /** What a verified ATProto starterpack record write means for the index, or null when it is not one. */

@@ -99,11 +99,17 @@ import { HttpAtSyncRebuilder } from "./at-adapter/ingress/HttpAtSyncRebuilder.js
 import { registerStarterPackAtSyncRoute } from "./at-adapter/starterpacks/routes.js";
 import {
   RemoteStarterPackReader,
+  noteListLeft,
   type RemoteStarterPackReaderCache,
   type RemoteStarterPackReaderDeps,
 } from "./starter-packs/RemoteStarterPackReader.js";
+import { OriginalAccounts } from "./starter-packs/OriginalAccounts.js";
 import { registerRemoteStarterPackRoute } from "./starter-packs/routes.js";
 import { StarterPackAtSync } from "./at-adapter/starterpacks/StarterPackAtSync.js";
+import {
+  PackOptOutObserver, packLeftNotifier, ReferenceListOptOut, registerReferenceListOptOutRoute,
+} from "./at-adapter/starterpacks/ReferenceListOptOut.js";
+import { UnaddressedPacks } from "./discovery/UnaddressedPacks.js";
 import { ModerationListAtSync } from "./at-adapter/moderationlists/ModerationListAtSync.js";
 import { registerModerationListAtSyncRoute } from "./at-adapter/moderationlists/routes.js";
 import { StarterPackAvatarResolver } from "./at-adapter/starterpacks/StarterPackAvatarResolver.js";
@@ -952,7 +958,13 @@ let starterPackAtSync: StarterPackAtSync | null = null;
 let moderationListAtSync: ModerationListAtSync | null = null;
 // Other people's starter packs, read from their origin: each part is set where its services are built.
 let remotePackCache: RemoteStarterPackReaderCache | null = null;
+let unaddressedPacks: UnaddressedPacks | null = null;
+let referenceListOptOut: ReferenceListOptOut | null = null;
+/** The DID a handle belongs to; set once the ATProto side is up. */
+let packHandleResolver: ((handle: string) => Promise<string | null>) | null = null;
 let remotePackApFetch: RemoteStarterPackReaderDeps["apFetch"] | null = null;
+/** Whose bridged copies accounts are; set once the ATProto side is up. */
+let originalAccounts: OriginalAccounts | null = null;
 let remotePackAt: Pick<HttpAtSyncRebuilder, "fetchProvenRecord" | "listOriginRecords"> | null = null;
 /** Set once the ATProto side is up; the feed's media linker reads them per request. */
 const feedAtMediaResolvers: {
@@ -2179,6 +2191,7 @@ async function main() {
       }
 
       inboundWorker = createInboundWorker(queue, redpanda, {
+        unaddressedPacks: { observe: async (activity, actor) => unaddressedPacks?.observe(activity, actor) },
         capabilityGate,
         keyFetchSigner: signInboundKeyFetch,
         keyFetchInstanceActorUri: inboundKeyFetchInstanceActorUri,
@@ -2889,6 +2902,17 @@ async function main() {
       try {
         const accountOf = async (webId: string) =>
           (await identityRepo?.getByWebId(webId)) ?? (await identityRepo?.getByActivityPubActorUri(webId)) ?? null;
+        // Read side of the pack index the search indexer keeps (same Valkey).
+        const packIndex = /^(false|off|0|no)$/i.test(process.env["DISCOVERY_PACK_INDEX"] ?? "")
+          ? null
+          : new PackIndex(remoteFetchCacheRedis as any);
+        unaddressedPacks = packIndex && new UnaddressedPacks({
+          ap: createSidecarRemoteFetchService({
+            rateLimitPrefix: "unaddressed-packs", perDomainPerMinute: 30, maxBytes: 512 * 1024, timeoutMs: 5000,
+          }),
+          index: packIndex,
+          cache: remoteFetchCacheRedis as any,
+        });
         suggestions = createDiscovery({
           content: openSearchReader as any,
           ap: createSidecarRemoteFetchService({
@@ -2947,10 +2971,7 @@ async function main() {
           userAgent,
           profileScreen,
           bridgedReactions,
-          // Read side of the pack index the search indexer keeps (same Valkey).
-          packIndex: /^(false|off|0|no)$/i.test(process.env["DISCOVERY_PACK_INDEX"] ?? "")
-            ? null
-            : new PackIndex(remoteFetchCacheRedis as any),
+          packIndex,
           logger,
         });
       } catch (error) {
@@ -3087,8 +3108,15 @@ async function main() {
             : null,
       });
       // Other people's starter packs and collections, read from their origin (called by the Memory API).
+      registerReferenceListOptOutRoute(app, {
+        sidecarToken: config.sidecarToken,
+        getOptOut: () => referenceListOptOut,
+        logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
+      });
+      const packAppView = discoveryAppView(process.env, process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)");
       registerRemoteStarterPackRoute(app, {
         sidecarToken: config.sidecarToken,
+        getOriginals: () => originalAccounts,
         getReader: () => {
           const at = remotePackAt;
           const apFetch = remotePackApFetch;
@@ -3115,7 +3143,10 @@ async function main() {
               fetchProvenRecord: (did: string, collection: string, rkey: string) => at.fetchProvenRecord(did, collection, rkey),
               listOriginRecords: (did: string, collection: string, options: { cursor?: string; limit?: number }) =>
                 at.listOriginRecords(did, collection, options),
+              appView: packAppView,
             } : {}),
+            ...(packHandleResolver ? { resolveHandle: packHandleResolver } : {}),
+            ...(originalAccounts ? { originals: originalAccounts.originals.bind(originalAccounts) } : {}),
             logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
           });
         },
@@ -3970,6 +4001,7 @@ async function main() {
           maxAttempts: config.externalPdsMaxAttempts,
           isBlockedHost: (host) => queue ? queue.isDomainBlocked(host) : Promise.resolve(false),
         });
+        packHandleResolver = (handle) => observedAtIdentityResolver.resolveHandleToDid(handle);
         const atIdentityObservationService = new AtIdentityObservationService(
           observedAtIdentityStore,
           identityRepo,
@@ -4274,8 +4306,19 @@ async function main() {
         // Starter packs and moderation lists look up remote members' Bridgy Fed accounts the same way (one cache).
         const listMemberBridgedResolver = new BridgedActorDidResolver({
           redis: atRedis,
-          resolveHandleToDid: (handle) => observedAtIdentityResolver.resolveHandleToDid(handle),
+          userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
+        });
+        originalAccounts = new OriginalAccounts({
+          appView: discoveryAppView(process.env, process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)"),
           resolveDocument: (did) => observedAtIdentityResolver.resolveDocument(did),
+          readActor: async (url) => {
+            const read = await remotePackApFetch?.({ url, accept: "application/activity+json" });
+            if (read?.ok) return read.body as Record<string, unknown> | null;
+            if (read && read.status >= 400 && read.status < 500 && read.status !== 429) return null;
+            throw new Error("the actor could not be read");
+          },
+          bridged: listMemberBridgedResolver,
+          logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
         });
         moderationListAtSync = new ModerationListAtSync({
           redis: atRedis,
@@ -4296,7 +4339,17 @@ async function main() {
           avatars: new StarterPackAvatarResolver(bridgeRasterImageClient, blobUploadService, {
             warn: (message, meta) => logger.warn(meta || {}, message),
           }),
+          resolveHandle: (handle) => observedAtIdentityResolver.resolveHandleToDid(handle),
           logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
+        });
+        referenceListOptOut = new ReferenceListOptOut({
+          identityRepo,
+          commitWriter: repoCommitService,
+          podRepo,
+          fetchProvenRecord: (did, collection, rkey) => remotePackAt!.fetchProvenRecord(did, collection, rkey),
+          noted: async (pack, did, left) => {
+            if (remotePackCache) await noteListLeft(remotePackCache, pack, did, left);
+          },
         });
 
         const projectionWorker = new DefaultAtProjectionWorker(
@@ -5578,6 +5631,13 @@ async function main() {
                   };
                 relayLinks?.counts.start();
                 relayLinks?.posts.start();
+                const packOptOuts = process.env["ACTIVITYPODS_URL"] && process.env["ACTIVITYPODS_TOKEN"]
+                  ? new PackOptOutObserver({
+                    getSync: () => starterPackAtSync,
+                    tellPod: packLeftNotifier(process.env["ACTIVITYPODS_URL"], process.env["ACTIVITYPODS_TOKEN"]),
+                    logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
+                  })
+                  : null;
                 const externalIngressBootstrap = buildAtExternalFirehoseBootstrap({
                   runtimeConfig: {
                     brokers: (process.env["REDPANDA_BROKERS"] || "localhost:9092")
@@ -5651,15 +5711,17 @@ async function main() {
                   relayIdleMs: envPositiveInt("AT_RELAY_IDLE_SECONDS", 60) * 1000,
                   conversationRecheck,
                   commitObserver: {
-                    observeVerifiedCommit: (commit) =>
-                      atBlockRelations.observe({
+                    observeVerifiedCommit: (commit) => {
+                      void packOptOuts?.observe(commit);
+                      return atBlockRelations.observe({
                         repoDid: commit.did,
                         operation: commit.operation,
                         collection: commit.collection,
                         rkey: commit.rkey,
                         record: commit.record,
                         source: "network",
-                      }),
+                      });
+                    },
                   },
                 });
 

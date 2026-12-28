@@ -5,6 +5,7 @@ import {
   PackIndex,
   packChangeFromActivity,
   packChangeFromAtCommit,
+  packChangeFromDocument,
   packKey,
   packTerms,
   termKey,
@@ -65,6 +66,30 @@ describe("reading packs from activities and records", () => {
     expect(packChangeFromActivity(collectionActivity({ sensitive: true }), 1)).toMatchObject({ kind: "remove" });
     expect(packChangeFromActivity({ type: "Delete", actor: curator, object: packId }, 1)).toEqual({ kind: "remove", uri: packId, by: curator });
     expect(packChangeFromActivity({ type: "Delete", actor: "https://other.example/bob", object: packId }, 1)).toBeNull();
+  });
+
+  it("takes a kit announced as Pixelfed does (Add, Public on the activity only), and drops it on Remove", () => {
+    const owner = "https://pixelfed.example/users/ana";
+    const kit = "https://pixelfed.example/kits/7";
+    const target = `${owner}/featured_collections`;
+    const add = {
+      type: "Add", actor: owner, to: [PUBLIC], target,
+      object: { id: kit, type: "FeaturedCollection", attributedTo: owner, name: "Film photographers", topic: { type: "Hashtag", name: "#FilmPhotography" }, sensitive: false, discoverable: true, totalItems: 4, orderedItems: [] },
+    };
+    expect(packChangeFromActivity(add, 1)).toMatchObject({ kind: "upsert", pack: { uri: kit, curator: owner, members: 4, terms: { filmphotography: 3 } } });
+    expect(packChangeFromActivity({ type: "Remove", actor: owner, to: [PUBLIC], target, object: kit }, 1)).toEqual({ kind: "remove", uri: kit, by: owner });
+    // One member added to a kit is not a kit.
+    expect(packChangeFromActivity({ ...add, target: kit, object: { id: `${kit}/items/1`, type: "FeaturedItem", featuredObject: owner } }, 1)).toBeNull();
+  });
+
+  it("reads a kit from its own server without an audience, and every hashtag Loops lists", () => {
+    const owner = "https://loops.example/ap/users/5";
+    const kit = { id: "https://loops.example/ap/kit/9", type: "FeaturedCollection", attributedTo: owner, name: "Dancers", discoverable: true, topic: { type: "Hashtag", name: "#dance" }, hashtags: ["dance", "ballet", 3] };
+    expect(packChangeFromDocument(kit, owner, 1)).toMatchObject({ kind: "upsert", pack: { terms: { dance: 3, ballet: 2 } } });
+    expect(packChangeFromDocument({ ...kit, discoverable: false }, owner, 1)).toMatchObject({ kind: "remove" });
+    expect(packChangeFromDocument({ ...kit, discoverable: undefined }, owner, 1)).toMatchObject({ kind: "remove" });
+    expect(packChangeFromDocument({ ...kit, to: [`${owner}/followers`] }, owner, 1)).toMatchObject({ kind: "remove" });
+    expect(packChangeFromDocument(null, owner, 1)).toBeNull();
   });
 
   it("reads a starterpack record write and delete", () => {
