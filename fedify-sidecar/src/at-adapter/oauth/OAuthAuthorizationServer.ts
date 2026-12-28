@@ -274,7 +274,11 @@ export class OAuthAuthorizationServer implements OAuthAuthorizationServerContrac
       throw new OAuthError('invalid_grant', 400, 'the account signed out every app after this approval');
     }
 
-    const issuedAt = Math.floor(Date.now() / 1000);
+    // The family starts at the approval, not at this exchange, so a password reset that overlaps the exchange
+    // still ends every renewal of it.
+    const issuedAt = Number.isFinite(codeRecord.createdAtEpochSec)
+      ? codeRecord.createdAtEpochSec
+      : Math.floor(Date.now() / 1000);
     return this.issueTokenPair({
       subjectDid: codeRecord.subjectDid,
       canonicalAccountId: codeRecord.canonicalAccountId,

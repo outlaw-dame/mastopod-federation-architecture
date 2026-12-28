@@ -220,6 +220,49 @@ describe('ATProto OAuth sign-out', () => {
     }
   });
 
+  it('a sign-in whose approval predates a reset cannot renew, even if exchanged after the reset was read', async () => {
+    const now = { ms: 1_800_000_000_000 };
+    atTime(now);
+    const { server, revocations, renew } = await setup(now);
+    const codeStore = (server as unknown as { deps: { codeStore: OAuthAuthorizationCodeStore } }).deps.codeStore;
+    const verifierText = 'x'.repeat(48);
+    const approvedAt = Math.floor(now.ms / 1000);
+    await codeStore.put({
+      code: 'race-code',
+      clientId: CLIENT,
+      redirectUri: 'https://app.example/callback',
+      subjectDid: DID,
+      canonicalAccountId: ACCOUNT,
+      scope: 'atproto',
+      codeChallenge: createHash('sha256').update(verifierText).digest('base64url'),
+      codeChallengeMethod: 'S256',
+      grantId: 'grant-1',
+      createdAtEpochSec: approvedAt,
+      expiresAtEpochSec: approvedAt + 300,
+    } as never);
+    // The reset lands after the approval; the exchange's read of the cutoff raced it and saw none.
+    advance(now, 2_000);
+    await revocations.revoke(ACCOUNT);
+    advance(now, 1_000);
+    vi.spyOn(revocations, 'cutoffFor').mockResolvedValueOnce(0);
+    const pair = await server.exchangeToken(
+      {
+        grant_type: 'authorization_code',
+        client_id: CLIENT,
+        code: 'race-code',
+        redirect_uri: 'https://app.example/callback',
+        code_verifier: verifierText,
+      },
+      'jkt',
+    );
+    advance(now, 1_000);
+    await expect(
+      server.exchangeToken({ grant_type: 'refresh_token', client_id: CLIENT, refresh_token: pair.refresh_token }, 'jkt'),
+    ).rejects.toMatchObject({ code: 'invalid_grant' });
+    void renew;
+    vi.restoreAllMocks();
+  });
+
   it('presenting a used renewal token again ends the whole sign-in', async () => {
     const now = { ms: 1_800_000_000_000 };
     atTime(now);
