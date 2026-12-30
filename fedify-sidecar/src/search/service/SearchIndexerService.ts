@@ -142,7 +142,7 @@ function isOpenSearchAvailabilityFailure(error: unknown): boolean {
     }
     if (typeof error !== 'object' || error === null) return false;
     const detail = error as Record<string, unknown>;
-    if (['ConnectionError', 'TimeoutError', 'NoLivingConnectionsError'].includes(String(detail['name']))) return true;
+    if (typeof detail['name'] === 'string' && ['ConnectionError', 'TimeoutError', 'NoLivingConnectionsError'].includes(detail['name'])) return true;
     if (detail['name'] === 'ResponseError') {
       const meta = detail['meta'] as Record<string, unknown> | undefined;
       if (availabilityStatus(meta?.['statusCode'])) return true;
@@ -150,12 +150,12 @@ function isOpenSearchAvailabilityFailure(error: unknown): boolean {
       error = body?.['error'];
       continue;
     }
-    if ([
+    if (typeof detail['type'] === 'string' && [
       'no_shard_available_action_exception', 'unavailable_shards_exception',
       'cluster_block_exception', 'circuit_breaking_exception', 'es_rejected_execution_exception',
       'index_not_found_exception', 'cluster_manager_not_discovered_exception',
       'master_not_discovered_exception', 'security_exception',
-    ].includes(String(detail['type']))) return true;
+    ].includes(detail['type'])) return true;
     error = detail['caused_by'];
   }
   return false;
@@ -594,7 +594,7 @@ export class SearchIndexerService {
       if (!raw) {
         resolveOffset(message.offset);
         this.processingAttempts.delete(retryKey);
-      if (this.availabilityRetry?.key === retryKey) this.availabilityRetry = null;
+        if (this.availabilityRetry?.key === retryKey) this.availabilityRetry = null;
         return false;
       }
 
