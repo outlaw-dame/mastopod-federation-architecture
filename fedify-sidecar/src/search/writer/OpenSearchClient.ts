@@ -123,8 +123,12 @@ export class DefaultOpenSearchClient implements IOpenSearchClient {
     const items = response.body?.items ?? [];
     return entries.map((_, index) => {
       const item = items[index]?.update;
-      if (!item) return { ok: false, error: new OpenSearchIncompleteOperationError('missing bulk update result') };
-      return item.error ? { ok: false, error: new OpenSearchBulkItemError(item.status, item.error) } : { ok: true };
+      if (!item || !Number.isInteger(item.status)) {
+        return { ok: false, error: new OpenSearchIncompleteOperationError('missing or malformed bulk update result') };
+      }
+      return item.error || item.status < 200 || item.status >= 300
+        ? { ok: false, error: new OpenSearchBulkItemError(item.status, item.error) }
+        : { ok: true };
     });
   }
 
