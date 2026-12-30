@@ -204,6 +204,29 @@ describe('OpenSearchBootstrapService', () => {
     await expect(service.bootstrap()).rejects.toThrow(/not reachable after/);
   });
 
+  it('reports rejected cluster health status without logging response details or performing writes', async () => {
+    const warn = vi.spyOn(logger, 'warn');
+    try {
+      const stub = buildHealthyClusterStub([]);
+      stub.cluster.health.mockRejectedValueOnce(Object.assign(new Error('secret response reason'), {
+        name: 'ResponseError',
+        meta: { statusCode: 408, body: { status: 'red', error: { reason: 'secret response reason' } }, headers: { authorization: 'secret token' } },
+      }));
+      const service = new OpenSearchBootstrapService({ ...FAST_CONFIG, maxRetries: 1 });
+      (service as any).client = stub;
+
+      await expect(service.bootstrap()).rejects.toThrow(/not reachable after/);
+      expect(stub.indices.create).not.toHaveBeenCalled();
+      expect(stub.indices.exists).not.toHaveBeenCalled();
+      const failure = warn.mock.calls.filter(([message]) => message === '[OpenSearchBootstrap] Cluster health check failed');
+      expect(failure).toHaveLength(1);
+      expect(failure[0]?.[1]).toMatchObject({ httpStatus: 408, clusterStatus: 'red', error: 'ResponseError' });
+      expect(JSON.stringify(failure)).not.toContain('secret');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('fails startup when a required mapping update is rejected', async () => {
     const service = new OpenSearchBootstrapService(FAST_CONFIG);
     (service as any).client = {

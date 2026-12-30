@@ -13,6 +13,7 @@ papel_search_writer:
     - "cluster:monitor/main"
     - "cluster:monitor/health"
     - "cluster_composite_ops_ro"
+    - "indices:data/read/scroll/clear"
     - "indices:data/write/bulk"
   index_permissions:
     - index_patterns: ["public-content-v1", "public-author-v1"]
