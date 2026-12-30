@@ -23,7 +23,7 @@ import {
 } from '../projectors/AtSearchProjector.js';
 import { PublicContentBatchError, PublicContentIndexWriter } from '../writer/PublicContentIndexWriter.js';
 import { PublicAuthorIndexWriter } from '../writer/PublicAuthorIndexWriter.js';
-import { DefaultOpenSearchClient, DefaultOpenSearchAuthorClient } from '../writer/OpenSearchClient.js';
+import { DefaultOpenSearchClient, DefaultOpenSearchAuthorClient, OpenSearchBulkItemError, OpenSearchIncompleteOperationError } from '../writer/OpenSearchClient.js';
 import { DefaultSearchDedupService } from '../aliases/SearchDedupService.js';
 import { HttpBridgedOriginLocator } from '../aliases/BridgedOriginLocator.js';
 import { BridgedOriginPuller } from '../aliases/BridgedOriginPull.js';
@@ -125,6 +125,47 @@ export function maxRecordLagMs(messages: Array<{ timestamp?: string }>, now: num
   return Number.isFinite(oldest) ? Math.max(0, now - oldest) : null;
 }
 
+// Only classified backend failures retain the source offset indefinitely. Unknown
+// projection errors keep the existing governed poison-record policy.
+function isOpenSearchAvailabilityFailure(error: unknown): boolean {
+  for (let depth = 0; depth < 4; depth++) {
+    if (error instanceof PublicContentBatchError) {
+      if (error.causeValue === undefined && error.message === 'OpenSearch bulk result cardinality mismatch') return true;
+      error = error.causeValue;
+      continue;
+    }
+    if (error instanceof OpenSearchIncompleteOperationError) return true;
+    if (error instanceof OpenSearchBulkItemError) {
+      if (availabilityStatus(error.statusCode)) return true;
+      error = error.detail;
+      continue;
+    }
+    if (typeof error !== 'object' || error === null) return false;
+    const detail = error as Record<string, unknown>;
+    if (['ConnectionError', 'TimeoutError', 'NoLivingConnectionsError'].includes(String(detail['name']))) return true;
+    if (detail['name'] === 'ResponseError') {
+      const meta = detail['meta'] as Record<string, unknown> | undefined;
+      if (availabilityStatus(meta?.['statusCode'])) return true;
+      const body = meta?.['body'] as Record<string, unknown> | undefined;
+      error = body?.['error'];
+      continue;
+    }
+    if ([
+      'no_shard_available_action_exception', 'unavailable_shards_exception',
+      'cluster_block_exception', 'circuit_breaking_exception', 'es_rejected_execution_exception',
+      'index_not_found_exception', 'cluster_manager_not_discovered_exception',
+      'master_not_discovered_exception', 'security_exception',
+    ].includes(String(detail['type']))) return true;
+    error = detail['caused_by'];
+  }
+  return false;
+}
+
+function availabilityStatus(status: unknown): boolean {
+  return typeof status === 'number' && Number.isInteger(status)
+    && (status === 401 || status === 403 || status === 408 || status === 429 || (status >= 500 && status <= 599));
+}
+
 interface ContentPlan {
   message: KafkaBatchMessage;
   raw: string;
@@ -162,6 +203,7 @@ export class SearchIndexerService {
   private readonly outboxIntentDeduper: OutboxIntentDeduper;
   private readonly tombstoneOutboxIntentDeduper: OutboxIntentDeduper;
   private readonly processingAttempts = new Map<string, number>();
+  private availabilityRetry: { key: string; attempts: number } | null = null;
   private isRunning = false;
   private backpressureActive = false;
 
@@ -537,6 +579,7 @@ export class SearchIndexerService {
     if (!plan.alreadyCompleted) await this.markCompleted(payload.batch.topic, plan.outboxIntentId);
     payload.resolveOffset(plan.message.offset);
     this.processingAttempts.delete(plan.retryKey);
+    if (this.availabilityRetry?.key === plan.retryKey) this.availabilityRetry = null;
     await payload.heartbeat();
   }
 
@@ -551,6 +594,7 @@ export class SearchIndexerService {
       if (!raw) {
         resolveOffset(message.offset);
         this.processingAttempts.delete(retryKey);
+      if (this.availabilityRetry?.key === retryKey) this.availabilityRetry = null;
         return false;
       }
 
@@ -566,6 +610,7 @@ export class SearchIndexerService {
         });
         resolveOffset(message.offset);
         this.processingAttempts.delete(retryKey);
+      if (this.availabilityRetry?.key === retryKey) this.availabilityRetry = null;
         await heartbeat();
         return false;
       }
@@ -589,6 +634,7 @@ export class SearchIndexerService {
       await this.markCompleted(batch.topic, outboxIntentId);
       resolveOffset(message.offset);
       this.processingAttempts.delete(retryKey);
+      if (this.availabilityRetry?.key === retryKey) this.availabilityRetry = null;
       await heartbeat();
       return false;
     } catch (error) {
@@ -603,6 +649,24 @@ export class SearchIndexerService {
     error: unknown,
     payload: EachBatchPayload,
   ): Promise<boolean> {
+    if (isOpenSearchAvailabilityFailure(error)) {
+      // Do not spend the poison-event retry budget or acknowledge source
+      // offsets during a search backend outage (including consent deletes).
+      const prior = this.availabilityRetry?.key === retryKey ? this.availabilityRetry.attempts : 0;
+      const attempts = Math.min(prior + 1, 7);
+      this.availabilityRetry = { key: retryKey, attempts };
+      const base = this.config.backpressureRetryDelayMs;
+      const cap = Math.max(base, 60_000);
+      const delay = Math.min(base * 2 ** (attempts - 1), cap);
+      const retryInMs = Math.min(delay + Math.floor(Math.random() * Math.max(1, delay * 0.2)), cap);
+      logger.warn('[SearchIndexerService] OpenSearch unavailable — retaining source offset', {
+        topic: payload.batch.topic, partition: payload.batch.partition,
+        offset: message.offset, retryInMs,
+      });
+      this.activateBackpressure(payload.pause, retryInMs);
+      return true;
+    }
+
     const attempts = (this.processingAttempts.get(retryKey) ?? 0) + 1;
     this.processingAttempts.set(retryKey, attempts);
     const errorMessage = error instanceof Error ? error.message : String(error);
@@ -619,6 +683,7 @@ export class SearchIndexerService {
       );
       payload.resolveOffset(message.offset);
       this.processingAttempts.delete(retryKey);
+      if (this.availabilityRetry?.key === retryKey) this.availabilityRetry = null;
       await payload.heartbeat();
       logger.error('[SearchIndexerService] Poison search event moved to DLQ', {
         topic: payload.batch.topic,
@@ -664,17 +729,17 @@ export class SearchIndexerService {
     await this.producer.send({ topic: this.config.dlqTopic, compression: this.compression, messages: [{ value: raw, headers }] });
   }
 
-  private activateBackpressure(pause: () => () => void): void {
+  private activateBackpressure(pause: () => () => void, retryInMs = this.config.backpressureRetryDelayMs): void {
     if (this.backpressureActive) return;
     this.backpressureActive = true;
     const resume = pause();
-    logger.warn('[SearchIndexerService] Backpressure active — consumer paused', { retryInMs: this.config.backpressureRetryDelayMs });
+    logger.warn('[SearchIndexerService] Backpressure active — consumer paused', { retryInMs });
     setTimeout(() => {
       if (!this.isRunning) return;
       this.backpressureActive = false;
       resume();
       logger.info('[SearchIndexerService] Backpressure cleared — consumer resumed');
-    }, this.config.backpressureRetryDelayMs);
+    }, retryInMs);
   }
 }
 
