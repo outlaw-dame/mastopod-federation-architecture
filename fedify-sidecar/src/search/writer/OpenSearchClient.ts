@@ -15,6 +15,16 @@ import { PublicAuthorMapping } from '../mappings/PublicAuthorMapping.js';
 import { OpenSearchClient as IOpenSearchClient, type BulkUpsertResult } from './PublicContentIndexWriter.js';
 import { OpenSearchAuthorClient as IOpenSearchAuthorClient } from './PublicAuthorIndexWriter.js';
 
+/** A failed receipt is not evidence that the lifecycle operation completed. */
+export class OpenSearchIncompleteOperationError extends Error {}
+
+/** Preserve item-level HTTP status; bulk HTTP success does not imply item success. */
+export class OpenSearchBulkItemError extends Error {
+  constructor(readonly statusCode: unknown, readonly detail: unknown) {
+    super('OpenSearch bulk item failed');
+  }
+}
+
 /** Exceptional consent/lifecycle purge, not the normal mutation path.
  * Refresh the searchable snapshot before the query, then require a
  * synchronous, complete deletion acknowledgement and refreshed results.
@@ -24,7 +34,7 @@ async function deleteLifecycleProjection(client: any, index: string, query: Reco
   const shards = refreshed.body?._shards;
   if (!shards || shards.failed !== 0 ||
       !Number.isSafeInteger(shards.successful) || shards.successful < 1) {
-    throw new Error('OpenSearch lifecycle pre-refresh incomplete');
+    throw new OpenSearchIncompleteOperationError('OpenSearch lifecycle pre-refresh incomplete');
   }
   const response = await client.deleteByQuery({
     index: index,
@@ -38,7 +48,7 @@ async function deleteLifecycleProjection(client: any, index: string, query: Reco
       !Array.isArray(body.failures) || body.failures.length !== 0 ||
       !Number.isSafeInteger(body.total) || body.total < 0 ||
       !Number.isSafeInteger(body.deleted) || body.deleted !== body.total) {
-    throw new Error('OpenSearch lifecycle deletion incomplete');
+    throw new OpenSearchIncompleteOperationError('OpenSearch lifecycle deletion incomplete');
   }
 }
 
@@ -48,7 +58,7 @@ async function narrowToHashtags(client: any, index: string, query: Record<string
   const shards = refreshed.body?._shards;
   if (!shards || shards.failed !== 0 ||
       !Number.isSafeInteger(shards.successful) || shards.successful < 1) {
-    throw new Error('OpenSearch hashtag narrowing pre-refresh incomplete');
+    throw new OpenSearchIncompleteOperationError('OpenSearch hashtag narrowing pre-refresh incomplete');
   }
   const response = await client.updateByQuery({
     index,
@@ -61,7 +71,7 @@ async function narrowToHashtags(client: any, index: string, query: Record<string
   if (!body || body.timed_out !== false || body.version_conflicts !== 0 ||
       !Array.isArray(body.failures) || body.failures.length !== 0 ||
       !Number.isSafeInteger(body.total) || body.total < 0 || body.updated !== body.total) {
-    throw new Error('OpenSearch hashtag narrowing incomplete');
+    throw new OpenSearchIncompleteOperationError('OpenSearch hashtag narrowing incomplete');
   }
 }
 
@@ -113,8 +123,8 @@ export class DefaultOpenSearchClient implements IOpenSearchClient {
     const items = response.body?.items ?? [];
     return entries.map((_, index) => {
       const item = items[index]?.update;
-      if (!item) return { ok: false, error: 'missing bulk update result' };
-      return item.error ? { ok: false, error: item.error } : { ok: true };
+      if (!item) return { ok: false, error: new OpenSearchIncompleteOperationError('missing bulk update result') };
+      return item.error ? { ok: false, error: new OpenSearchBulkItemError(item.status, item.error) } : { ok: true };
     });
   }
 
