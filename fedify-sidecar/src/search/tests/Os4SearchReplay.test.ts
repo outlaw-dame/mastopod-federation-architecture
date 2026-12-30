@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createSearchIndexerService } from '../service/SearchIndexerService.js';
 import { PublicContentBatchError } from '../writer/PublicContentIndexWriter.js';
-import { OpenSearchBulkItemError, OpenSearchIncompleteOperationError } from '../writer/OpenSearchClient.js';
+import { DefaultOpenSearchClient, OpenSearchBulkItemError, OpenSearchIncompleteOperationError } from '../writer/OpenSearchClient.js';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -121,6 +121,21 @@ describe('OS4 search replay ordering', () => {
     } finally {
       vi.clearAllTimers();
     }
+  });
+
+  it('retains availability status even if a failed bulk response omits its error detail', async () => {
+    const client = new DefaultOpenSearchClient({ bulk: vi.fn(async () => ({ body: { items: [
+      { update: { status: 201 } },
+      { update: { status: 503 } },
+      { update: {} },
+    ] } })) });
+    const results = await client.upsertMany(['a', 'b', 'c'].map(id => ({ id, doc: {} })));
+    expect(results[0]).toEqual({ ok: true });
+    expect(results[1]?.ok).toBe(false);
+    expect(results[1]?.error).toBeInstanceOf(OpenSearchBulkItemError);
+    expect(results[1]?.error).toMatchObject({ statusCode: 503 });
+    expect(results[2]?.ok).toBe(false);
+    expect(results[2]?.error).toBeInstanceOf(OpenSearchIncompleteOperationError);
   });
 
   it('still isolates a deterministic bulk mapping error', async () => {
