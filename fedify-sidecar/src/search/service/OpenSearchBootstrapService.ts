@@ -27,6 +27,26 @@ type CanonicalIndexMapping = typeof PublicContentMapping | typeof PublicAuthorMa
 const CONTENT_INDEX = 'public-content-v1';
 const AUTHOR_INDEX = 'public-author-v1';
 
+/** Retain diagnostic status without logging request metadata, response reasons or credentials. */
+function safeBootstrapFailure(error: unknown): Record<string, unknown> {
+  const meta = typeof error === 'object' && error !== null && 'meta' in error
+    ? error.meta : undefined;
+  const statusCode = typeof meta === 'object' && meta !== null && 'statusCode' in meta
+    ? meta.statusCode : undefined;
+  const body = typeof meta === 'object' && meta !== null && 'body' in meta
+    ? meta.body : undefined;
+  const clusterStatus = typeof body === 'object' && body !== null && 'status' in body
+    ? body.status : undefined;
+  return {
+    error: error instanceof Error && ['ResponseError', 'ConnectionError', 'TimeoutError', 'NoLivingConnectionsError'].includes(error.name)
+      ? error.name : 'OpenSearch request failed',
+    ...(typeof statusCode === 'number' && Number.isInteger(statusCode) && statusCode >= 100 && statusCode <= 599
+      ? { httpStatus: statusCode } : {}),
+    ...(clusterStatus === 'red' || clusterStatus === 'yellow' || clusterStatus === 'green'
+      ? { clusterStatus } : {}),
+  };
+}
+
 export class OpenSearchBootstrapService {
   private client: OpenSearchNativeClient;
 
@@ -40,7 +60,6 @@ export class OpenSearchBootstrapService {
     const deadline = Date.now() + this.config.bootstrapTimeoutMs;
 
     logger.info('[OpenSearchBootstrap] Starting lexical/faceted bootstrap', {
-      url: this.config.opensearchUrl,
       maxRetries: this.config.maxRetries,
       bootstrapTimeoutMs: this.config.bootstrapTimeoutMs,
     });
@@ -75,12 +94,12 @@ export class OpenSearchBootstrapService {
           logger.info('[OpenSearchBootstrap] Cluster healthy', { status });
           return;
         }
-        logger.warn('[OpenSearchBootstrap] Cluster status not ready', { status });
+        logger.warn('[OpenSearchBootstrap] Cluster status not ready', { status: status === 'red' ? status : 'unknown' });
       } catch (error: unknown) {
         logger.warn('[OpenSearchBootstrap] Cluster health check failed', {
           attempt: attempt + 1,
           maxRetries: this.config.maxRetries,
-          error: error instanceof Error ? error.message : String(error),
+          ...safeBootstrapFailure(error),
         });
       }
 
@@ -149,7 +168,7 @@ export class OpenSearchBootstrapService {
     } catch (error) {
       logger.warn('[OpenSearchBootstrap] Could not read the index codec', {
         index: indexName,
-        error: error instanceof Error ? error.message : String(error),
+        ...safeBootstrapFailure(error),
       });
     }
   }
@@ -213,7 +232,7 @@ export class OpenSearchBootstrapService {
         if (attempt >= this.config.maxRetries) {
           logger.error(`[OpenSearchBootstrap] ${operationName} failed after max retries`, {
             attempts: attempt,
-            error: error instanceof Error ? error.message : String(error),
+            ...safeBootstrapFailure(error),
           });
           throw error;
         }
