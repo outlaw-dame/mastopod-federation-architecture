@@ -44,8 +44,8 @@ function serviceWithProjector(options: { fail?: boolean; maxProcessingAttempts?:
   const claim = vi.fn(async () => true);
   const send = vi.fn(async (_record: Record<string, unknown>) => []);
   const onApFirehoseEvent = options.fail
-    ? vi.fn(async () => { throw new Error('opensearch unavailable'); })
-    : vi.fn(async () => undefined);
+    ? vi.fn(async (): Promise<void> => { throw new Error('opensearch unavailable'); })
+    : vi.fn(async (): Promise<void> => undefined);
   (service as any).outboxIntentDeduper = { has, claim };
   (service as any).producer = { send };
   (service as any).projector = {
