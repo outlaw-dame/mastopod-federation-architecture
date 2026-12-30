@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createSearchIndexerService } from '../service/SearchIndexerService.js';
+import { PublicContentBatchError } from '../writer/PublicContentIndexWriter.js';
+import { OpenSearchBulkItemError, OpenSearchIncompleteOperationError } from '../writer/OpenSearchClient.js';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -87,6 +89,49 @@ describe('OS4 search replay ordering', () => {
     expect(heartbeat).not.toHaveBeenCalled();
     expect(pause).toHaveBeenCalledOnce();
     vi.clearAllTimers();
+  });
+
+  it.each([
+    Object.assign(new Error('Response Error'), { name: 'ResponseError', meta: { statusCode: 503 } }),
+    new PublicContentBatchError('OpenSearch bulk item failed', 0, new OpenSearchBulkItemError(503, { type: 'no_shard_available_action_exception' })),
+    new OpenSearchIncompleteOperationError('OpenSearch lifecycle deletion incomplete'),
+  ])('retains a backend-failed offset past the poison budget and resolves only after recovery: %s', async (failure) => {
+    vi.useFakeTimers();
+    const { service, claim, send, onApFirehoseEvent } = serviceWithProjector({ maxProcessingAttempts: 1 });
+    (service as any).isRunning = true;
+    const raw = JSON.stringify({ outboxIntentId: 'intent-os4', activity: { id: 'recoverable' } });
+    const { payload, resolveOffset, heartbeat, pause } = makePayload(raw);
+    onApFirehoseEvent.mockRejectedValue(failure);
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await (service as any).processBatch(payload);
+        expect(resolveOffset).not.toHaveBeenCalled();
+        expect(claim).not.toHaveBeenCalled();
+        expect(send).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(60_000);
+      }
+      expect(pause).toHaveBeenCalledTimes(3);
+      onApFirehoseEvent.mockResolvedValue(undefined);
+      await (service as any).processBatch(payload);
+      expect(claim).toHaveBeenCalledOnce();
+      expect(resolveOffset).toHaveBeenCalledOnce();
+      expect(resolveOffset).toHaveBeenCalledWith('17');
+      expect(heartbeat).toHaveBeenCalledOnce();
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      vi.clearAllTimers();
+    }
+  });
+
+  it('still isolates a deterministic bulk mapping error', async () => {
+    const { service, claim, send, onApFirehoseEvent } = serviceWithProjector({ maxProcessingAttempts: 1 });
+    onApFirehoseEvent.mockRejectedValue(new PublicContentBatchError('OpenSearch bulk item failed', 0,
+      new OpenSearchBulkItemError(400, { type: 'mapper_parsing_exception' })));
+    const { payload, resolveOffset } = makePayload(JSON.stringify({ activity: { id: 'malformed' } }));
+    await (service as any).processBatch(payload);
+    expect(send).toHaveBeenCalledOnce();
+    expect(resolveOffset).toHaveBeenCalledWith('17');
+    expect(claim).not.toHaveBeenCalled();
   });
 
   it('publishes the original payload to the governed DLQ before resolving a poison offset', async () => {
