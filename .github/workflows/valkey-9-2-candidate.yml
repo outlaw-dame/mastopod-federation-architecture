@@ -102,9 +102,16 @@ jobs:
   persisted-roundtrip:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        versionCheck: [strict, relaxed]
+    name: Persisted rollback (${{ matrix.versionCheck }})
     steps:
       - name: Prove legacy-format same-volume upgrade and rollback on disposable data
         shell: bash
+        env:
+          ROLLBACK_VERSION_CHECK: ${{ matrix.versionCheck }}
         run: |
           set -euo pipefail
           patch=valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc
@@ -117,9 +124,15 @@ jobs:
           cli() { docker exec valkey-roundtrip valkey-cli --raw "$@"; }
           json() { docker exec valkey-roundtrip valkey-cli --json "$@"; }
           start() {
-            docker run -d --name valkey-roundtrip --network none -v "$volume:/data" "$1" valkey-server --dir /data --appendonly yes --appendfsync everysec --rdbcompression yes --maxmemory 64mb --maxmemory-policy noeviction
-            for i in $(seq 1 40); do if cli ping 2>/dev/null | grep -qx PONG; then break; fi; sleep 1; done
-            test "$(cli ping)" = PONG
+            docker run -d --name valkey-roundtrip --network none -v "$volume:/data" "$1" valkey-server --dir /data --appendonly yes --appendfsync everysec --rdbcompression yes --rdb-version-check "${2:-strict}" --maxmemory 64mb --maxmemory-policy noeviction
+            for i in $(seq 1 40); do
+              if cli ping 2>/dev/null | grep -qx PONG; then return 0; fi
+              if [ "$(docker inspect --format '{{.State.Status}}' valkey-roundtrip)" = exited ]; then break; fi
+              sleep 1
+            done
+            docker inspect --format '{{.State.Status}} exit={{.State.ExitCode}}' valkey-roundtrip
+            docker logs --tail 100 valkey-roundtrip
+            return 1
           }
           stop() { docker stop --time 30 valkey-roundtrip; docker rm valkey-roundtrip; }
           start "$patch"
@@ -148,7 +161,9 @@ jobs:
           cli info persistence | tr -d '\r' | grep -qx 'aof_last_bgrewrite_status:ok'
           cli info persistence | tr -d '\r' | grep -qx 'aof_last_write_status:ok'
           stop
-          start "$patch"
+          # Relaxed is an upstream best-effort option, not a deployment recommendation.
+          # Keep the strict matrix lane as a non-compensatory rollback gate.
+          start "$patch" "$ROLLBACK_VERSION_CHECK"
           cli info server | tr -d '\r' | grep -qx 'valkey_version:9.1.5'
           json XPENDING pending workers | jq -e '.[0] == 1 and .[1] == "1000-0"'
           test "$(cli XLEN pending)" = 3
