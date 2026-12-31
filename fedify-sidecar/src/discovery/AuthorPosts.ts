@@ -80,7 +80,11 @@ export interface FeaturedAnswer {
 }
 
 export interface CommunityAnswer {
-  /** Posts it announced, newest first, without comments; `at` is when. They reach the app shortly after. */
+  /**
+   * Posts it announced, newest first; `at` is when. They reach the app shortly after. Comments are left out where the
+   * announcement holds them; one named only by its address is not read here first, so the app leaves it out when it
+   * arrives (it knows what a post answers).
+   */
   posts: Array<{ uri: string; at: string }>;
   /** False when its server didn't say, or it is no community. */
   read: boolean;
