@@ -231,12 +231,36 @@ describe("Inbound worker — conversation backfill", () => {
     await new Promise<void>((resolve) => memory.listen(0, "127.0.0.1", resolve));
     try {
       const { worker, redpanda } = setup({ memoryWebhookUrl: `http://127.0.0.1:${(memory.address() as AddressInfo).port}/ap/webhook/ingress` });
-      for (answer of [{ received: true }, { author: "https://elsewhere.example/users/x" }, { author: AUTHOR }]) await worker.passGone(POST);
+      for (answer of [{ received: true, errors: 0 }, { received: true, errors: 0, author: "https://elsewhere.example/users/x" }, { received: true, errors: 0, author: AUTHOR }]) await worker.passGone(POST);
       expect(received).toEqual(Array(3).fill(["gone", { type: "Delete", object: POST }]));
       expect(redpanda.publishTombstone).toHaveBeenCalledOnce();
       expect(redpanda.publishTombstone).toHaveBeenCalledWith(expect.objectContaining({ objectId: POST, actorUri: AUTHOR }));
     } finally {
       await new Promise<void>((resolve) => memory.close(() => resolve()));
+    }
+  });
+
+  it("does not acknowledge a backfilled Create or withdrawal when Memory reports errors in HTTP 200", async () => {
+    let answer: unknown = {received: true, errors: 1};
+    const memory=createServer((req,res)=>{req.resume();req.on("end",()=>res.end(JSON.stringify(answer)));});
+    await new Promise<void>(resolve=>memory.listen(0,"127.0.0.1",resolve));
+    try {
+      const {worker,triggers,redpanda}=setup({memoryWebhookUrl:`http://127.0.0.1:${(memory.address() as AddressInfo).port}/ap/webhook/ingress`});
+      worker.refreshConversation(POST);
+      const sink=triggers[0]!.sink;
+      await expect(sink.publish(verified(note()),"context",POST)).rejects.toThrow("Memory backfill acknowledgment failed");
+      await expect(worker.passGone(POST)).rejects.toThrow("Memory withdrawal acknowledgment failed");
+      expect(redpanda.publishTombstone).not.toHaveBeenCalled();
+      answer={received:true,errors:0,author:AUTHOR};
+      redpanda.publishTombstone.mockRejectedValueOnce(new Error("broker unavailable"));
+      await expect(worker.passGone(POST)).rejects.toThrow("Withdrawal tombstone publication failed");
+      await expect(worker.passGone(POST)).resolves.toBeUndefined();
+      expect(redpanda.publishTombstone).toHaveBeenCalledTimes(2);
+      const [first,second]=redpanda.publishTombstone.mock.calls;
+      expect(first![0].activityId).toBe(second![0].activityId);
+    } finally {
+      memory.closeAllConnections();
+      await new Promise<void>(resolve=>memory.close(()=>resolve()));
     }
   });
 
@@ -248,7 +272,7 @@ describe("Inbound worker — conversation backfill", () => {
       req.on("end", () => {
         received.push({ headers: req.headers, body: JSON.parse(raw) });
         res.statusCode = 200;
-        res.end("{}");
+        res.end(JSON.stringify({received:true,errors:0}));
       });
     });
     await new Promise<void>((resolve) => memory.listen(0, "127.0.0.1", resolve));

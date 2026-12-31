@@ -126,6 +126,23 @@ describe("RemoteFetchService", () => {
     expect(await guarded.svc.fetch({ url: `${base}/away` })).toEqual({ ok: false, status: 403, reason: "domain-blocked" });
   });
 
+  it("reports the actual final origin of a 410 without asserting it belongs to the requested object", async () => {
+    routes.set("/gone", (_req,res) => {res.statusCode=410;res.end();});
+    expect(await service().svc.fetch({url:`${base}/gone`})).toEqual(
+      {ok:false,status:410,reason:"remote-status",remoteStatus:410,finalUrl:`${base}/gone`});
+    const other=createServer((_req,res)=>{res.statusCode=410;res.end();});
+    await new Promise<void>(resolve=>other.listen(0,"127.0.0.1",resolve));
+    const otherUrl=`http://127.0.0.1:${(other.address() as AddressInfo).port}/gone`;
+    try {
+      routes.set("/gone-redirect",(_req,res)=>{res.statusCode=302;res.setHeader("location",otherUrl);res.end();});
+      expect(await service().svc.fetch({url:`${base}/gone-redirect`})).toEqual(
+        {ok:false,status:410,reason:"remote-status",remoteStatus:410,finalUrl:otherUrl});
+    } finally {
+      other.closeAllConnections();
+      await new Promise<void>(resolve=>other.close(()=>resolve()));
+    }
+  });
+
   it("stops after three redirects", async () => {
     routes.set("/loop", (_req, res) => {
       res.statusCode = 302;

@@ -837,9 +837,9 @@ export class InboundWorker {
     activity: unknown,
     actorUri: string,
     envelopeId: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const tombstone = contentRemovalTombstone(activity);
-    if (!tombstone) return;
+    if (!tombstone) return false;
     try {
       await this.redpanda.publishTombstone({
         activityId: String((activity as Record<string, unknown>)["id"] ?? ""),
@@ -847,11 +847,13 @@ export class InboundWorker {
         actorUri,
         deletedAt: Date.now(),
       });
+      return true;
     } catch (err: any) {
       logger.error("Failed to publish tombstone", {
         envelopeId,
         error: err?.message ?? String(err),
       });
+      return false;
     }
   }
 
@@ -2662,7 +2664,9 @@ export class InboundWorker {
           delivery: { forwarding: "skipped", recipientCount: 0, localRecipientCount: 0 },
         });
         // Memory shows threads from its own store: the post and its origin's counts go there too.
-        await this.forwardToMemory(create, { requestId, source: "conversation-backfill", counts: post.counts });
+        if (this.config.apRemoteWebhookUrl && !await this.forwardToMemory(create, {
+          requestId, source: "conversation-backfill", counts: post.counts, requireAcknowledged: true,
+        })) throw new Error("Memory backfill acknowledgment failed");
       },
       gone: (objectId: string) => this.passGone(objectId),
     };
@@ -2727,12 +2731,18 @@ export class InboundWorker {
    * post; search then lets go of it too, since it takes a deletion only from the author.
    */
   async passGone(postId: string): Promise<void> {
+    if (!this.config.apRemoteWebhookUrl) return;
     let author: unknown;
-    await this.forwardToMemory({ type: "Delete", object: postId }, { requestId: `gone:${postId}`, source: "gone", onAnswer: (answer) => { author = answer["author"]; } });
+    if (!await this.forwardToMemory({ type: "Delete", object: postId }, {
+      requestId: `gone:${postId}`, source: "gone", requireAcknowledged: true,
+      onAnswer: (answer) => { author = answer["author"]; },
+    })) throw new Error("Memory withdrawal acknowledgment failed");
     const host = httpsHost(postId);
     if (typeof author !== "string" || !host || httpsHost(author) !== host) return;
-    await this.publishContentRemovalTombstone(
-      { type: "Delete", id: `urn:fedify-sidecar:gone:${createHash("sha256").update(postId).digest("hex")}`, object: postId }, author, `gone:${postId}`);
+    if (!await this.publishContentRemovalTombstone(
+      { type: "Delete", id: `urn:fedify-sidecar:gone:${createHash("sha256").update(postId).digest("hex")}`, object: postId }, author, `gone:${postId}`)) {
+      throw new Error("Withdrawal tombstone publication failed");
+    }
   }
 
   /** Whether readPost, or a backfill, passed a post on recently. */
@@ -2746,7 +2756,7 @@ export class InboundWorker {
    */
   private async forwardToMemory(
     activity: Record<string, unknown>,
-    options: { requestId: string; source: string; counts?: PodCounts | null; onlyIfKnown?: boolean; onAnswer?: (answer: Record<string, unknown>) => void },
+    options: { requestId: string; source: string; counts?: PodCounts | null; onlyIfKnown?: boolean; requireAcknowledged?: boolean; onAnswer?: (answer: Record<string, unknown>) => void },
   ): Promise<boolean> {
     const url = this.config.apRemoteWebhookUrl;
     const secret = this.config.apRemoteWebhookSecret ?? "";
@@ -2772,10 +2782,14 @@ export class InboundWorker {
         bodyTimeout: 5000,
         headersTimeout: 5000,
       });
-      const ok = webhookResponse.statusCode >= 200 && webhookResponse.statusCode < 300;
-      if (ok && options.onAnswer) {
+      let ok = webhookResponse.statusCode >= 200 && webhookResponse.statusCode < 300;
+      if (ok && (options.onAnswer || options.requireAcknowledged)) {
         const answer: unknown = await webhookResponse.body.json().catch(() => null);
-        if (answer && typeof answer === "object") options.onAnswer(answer as Record<string, unknown>);
+        // Memory deliberately returns HTTP 200 even when ingestion reports
+        // errors. For durable backfill/withdrawal receipts, require the
+        // actual acknowledgment rather than treating transport as success.
+        if (options.requireAcknowledged && (!isRecord(answer) || answer["received"] !== true || answer["errors"] !== 0)) ok = false;
+        if (ok && options.onAnswer && isRecord(answer)) options.onAnswer(answer);
       } else releaseUndiciBody(webhookResponse.body);
       metrics.memoryApWebhookDeliveries.inc({ outcome: ok ? "delivered" : "refused" });
       if (!ok) {

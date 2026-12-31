@@ -850,6 +850,31 @@ export class ConversationBackfillService {
       if (!current) lost();
       return current;
     };
+    const isSameOrigin = (finalUrl: string | undefined): boolean => {
+      const requestedHost = httpsHostOf(id);
+      return !!requestedHost && typeof finalUrl === "string" && httpsHostOf(finalUrl) === requestedHost;
+    };
+    const settleGone = async (finalUrl: string | undefined): Promise<void> => {
+      if (!isSameOrigin(finalUrl) || pass.threadLeaseLost || !await renew() || pass.threadLeaseLost) {
+        lost();
+        await release();
+        this.emit({ kind: "post", outcome: "fetch-failed", route, reason: "gone-origin-or-lease-unverified" });
+        return;
+      }
+      try {
+        await sink.gone?.(id);
+      } catch {
+        // Do not cache a six-hour negative after losing the withdrawal
+        // receipt. Preserve any preceding known post and retry within the
+        // existing bounded policy; downstream IDs are stable on replay.
+        lost();
+        await release();
+        this.emit({ kind: "post", outcome: "fetch-failed", route, reason: "gone-publish-failed" });
+        return;
+      }
+      await remember({ negative: true });
+      this.emit({ kind: "post", outcome: "rejected", route, reason: "gone" });
+    };
     const previousFp = claim.previous?.fp;
     if (this.exhausted(pass) || pass.pausedHosts.has(hostOf(id))) {
       await release();
@@ -879,14 +904,30 @@ export class ConversationBackfillService {
       }
       if (transient && route === "root") pass.incomplete = true;
       if (!transient) {
-        if (fetched.reason === "remote-status" && fetched.status === 410 && await renew() && !pass.threadLeaseLost) await sink.gone?.(id).catch(() => undefined);
-        await remember({ negative: true });
+        if (fetched.reason === "remote-status" && fetched.status === 410) {
+          // A redirect target must not withdraw another origin's post. A
+          // failed downstream publication is not a completed observation.
+          await settleGone(fetched.finalUrl);
+          return { kind: "none" };
+        } else {
+          await remember({ negative: true });
+        }
       }
       this.emit({ kind: "post", outcome: "fetch-failed", route, reason: fetched.reason });
       return { kind: "none" };
     }
 
-    if (isTombstone(fetched.body, id) && await renew() && !pass.threadLeaseLost) await sink.gone?.(id).catch(() => undefined);
+    if (isTombstone(fetched.body, id)) {
+      await settleGone(fetched.finalUrl);
+      return { kind: "none" };
+    }
+    if (!isSameOrigin(fetched.finalUrl)) {
+      // A mismatched origin is not a verified negative or successful read.
+      lost();
+      await release();
+      this.emit({ kind: "post", outcome: "rejected", route, reason: "origin-mismatch" });
+      return { kind: "none" };
+    }
     const verdict = verifyOriginPost(id, fetched.body);
     if (!verdict.ok) {
       await remember({ negative: true });

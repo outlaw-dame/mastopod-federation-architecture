@@ -67,9 +67,9 @@ class MemoryClaims implements ConversationBackfillClaims {
   }
 }
 
-type Served = Record<string, unknown> | { status: number; reason?: RemoteFetchResult extends infer R ? any : never };
+type Served = Record<string, unknown> | { status: number; finalUrl?: string; reason?: RemoteFetchResult extends infer R ? any : never };
 
-function harness(served: Record<string, Served>, options: { screen?: (p: VerifiedOriginPost) => string | null; limits?: any } = {}) {
+function harness(served: Record<string, Served>, options: { screen?: (p: VerifiedOriginPost) => string | null; limits?: any; finalUrls?: Record<string, string> } = {}) {
   const requests: string[] = [];
   const events: ConversationBackfillEvent[] = [];
   const published: Array<{ id: string; route: string; counts: unknown }> = [];
@@ -79,9 +79,9 @@ function harness(served: Record<string, Served>, options: { screen?: (p: Verifie
     const doc = served[url];
     if (!doc) return { ok: false, status: 404, reason: "remote-status" };
     if ("status" in doc && typeof doc.status === "number" && !("id" in doc)) {
-      return { ok: false, status: doc.status, reason: (doc.reason as any) ?? "remote-status" };
+      return { ok: false, status: doc.status, reason: (doc.reason as any) ?? "remote-status", ...(doc.status === 410 ? {finalUrl: typeof doc.finalUrl === "string" ? doc.finalUrl : url} : {}) };
     }
-    return { ok: true, status: 200, contentType: "application/activity+json", body: structuredClone(doc), finalUrl: url, cached: false };
+    return { ok: true, status: 200, contentType: "application/activity+json", body: structuredClone(doc), finalUrl: options.finalUrls?.[url] ?? url, cached: false };
   };
   const service = new ConversationBackfillService({
     fetch,
@@ -579,6 +579,37 @@ describe("ConversationBackfillService", () => {
     const told: string[] = [];
     for (const id of [gone, tomb, lost]) await service.readPost(id!, { ...sink, gone: async (uri) => { told.push(uri); } });
     expect(told).toEqual([gone, tomb]);
+  });
+
+  it("requires a same-origin withdrawal and retries when a removal sink rejects", async () => {
+    const id="https://root.example/notes/gone", foreign="https://foreign.example/gone";
+    const served: Record<string, Served> = {[id]: {status:410,finalUrl:foreign}};
+    const h=harness(served);
+    const told:string[]=[];
+    const sink = {...h.sink,gone:async (uri:string)=>{told.push(uri); if(told.length===1)throw Error("receipt unavailable");}};
+    expect(await h.service.readPost(id,sink)).toBe(false);
+    expect(told).toEqual([]);
+    expect(h.claims.posts.has(id)).toBe(false);
+    served[id]={status:410,finalUrl:id};
+    expect(await h.service.readPost(id,sink)).toBe(false);
+    expect(told).toEqual([id]);
+    expect(h.claims.posts.has(id)).toBe(false);
+    expect(await h.service.readPost(id,sink)).toBe(false);
+    expect(told).toEqual([id,id]);
+    expect(h.claims.posts.get(id)).toEqual({negative:true});
+  });
+
+  it("refuses a Tombstone or successful post served by a foreign final origin", async () => {
+    const gone=ROOT+"/deleted", live=ROOT+"/live", foreign="https://foreign.example/response";
+    const h=harness({[gone]:{id:gone,type:"Tombstone"},[live]:post(live,"https://root.example/u/root")},
+      {finalUrls:{[gone]:foreign,[live]:foreign}});
+    const told:string[]=[];
+    const sink={...h.sink,gone:async(id:string)=>{told.push(id);}};
+    expect(await h.service.readPost(gone,sink)).toBe(false);
+    expect(await h.service.readPost(live,sink)).toBe(false);
+    expect(told).toEqual([]);
+    expect(h.published).toEqual([]);
+    expect(h.claims.posts.size).toBe(0);
   });
 
   it("tells who asked when no pass could start", async () => {
