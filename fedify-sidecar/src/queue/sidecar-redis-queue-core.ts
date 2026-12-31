@@ -752,7 +752,7 @@ export class RedisStreamsQueue {
     const state=this.outboxIntentStateKey(intent.intentId),current=await this.verifyDisposableManagedLocation(
       await readDisposableManagedLocation(this.redis as any,state,this.outboxIntentStreamKey,intent,source),source,intent);
     if(!current||current.phase==="parked")return null;
-    if(current.phase==="completed")return current.receipt;
+    if(current.phase==="completed")return current.kind==="withheld-terms"?current.receipt:null;
     if(current.messageId!==messageId)return null;
     // Only real existing content-terms policy rejection qualifies this
     // fixture's withheld disposition; no event/fanout/remote ACK is claimed.

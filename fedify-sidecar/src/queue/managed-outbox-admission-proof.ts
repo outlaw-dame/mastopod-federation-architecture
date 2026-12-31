@@ -70,9 +70,14 @@ local function location(state,stream,schedule,payloadKey,id,digest,rawSha,publis
     local payload=redis.call('HGET',payloadKey,id)
     if not payload then return nil end
     return {current[4],'parked',payload,delayed[1]}
-  elseif current[5]=='completed' and redis.call('HGET',state,'managedCompletedDigest')==digest and
-    redis.call('HGET',state,'managedCompletionKind')=='withheld-terms' and redis.call('HGET',state,'completedAt') then
-    return {current[4],'completed','withheld-terms'}
+  elseif current[5]=='completed' and redis.call('HGET',state,'managedCompletedDigest')==digest and redis.call('HGET',state,'completedAt') then
+    local kind=redis.call('HGET',state,'managedCompletionKind')
+    if kind=='withheld-terms' and redis.call('HEXISTS',state,'eventLogPublishedAt')==0 and redis.call('HEXISTS',state,'outboundEnqueuedAt')==0 then
+      return {current[4],'completed',kind}
+    elseif kind=='observed-zero-target' and redis.call('HGET',state,'managedEventDigest')==digest and
+      redis.call('HGET',state,'eventLogPublishedAt') and redis.call('HGET',state,'outboundEnqueuedAt') and redis.call('HGET',state,'jobCount')=='0' then
+      return {current[4],'completed',kind}
+    end
   end
   return nil
 end
@@ -108,7 +113,7 @@ return location(KEYS[1],KEYS[2],KEYS[3],KEYS[4],ARGV[4],ARGV[1],ARGV[2],ARGV[3])
 export type DisposableManagedLocation =
   {receipt:DisposableManagedAdmissionReceipt;phase:"ready";messageId:string}|
   {receipt:DisposableManagedAdmissionReceipt;phase:"parked";intent:OutboxIntent;payload:string;payloadSha:string}|
-  {receipt:DisposableManagedAdmissionReceipt;phase:"completed";kind:"withheld-terms"};
+  {receipt:DisposableManagedAdmissionReceipt;phase:"completed";kind:"withheld-terms"|"observed-zero-target"};
 
 function guard(stateKey:string,intentId:string){
   if(process.env["NODE_ENV"]!=="development"||process.env["MANAGED_OUTBOX_ADMISSION_DISPOSABLE"]!=="confirmed"||
@@ -129,7 +134,7 @@ export async function readDisposableManagedLocation(redis:StreamEvalClient,state
   if(!Array.isArray(result)||typeof result[0]!=="string")return null;
   const receipt={intentId:intent.intentId,bindingDigest,rawSha,messageId:result[0],sourcePublished:source.sourcePublished};
   if(result[1]==="ready"&&typeof result[2]==="string")return {receipt,phase:"ready",messageId:result[2]};
-  if(result[1]==="completed"&&result[2]==="withheld-terms")return {receipt,phase:"completed",kind:"withheld-terms"};
+  if(result[1]==="completed"&&(result[2]==="withheld-terms"||result[2]==="observed-zero-target"))return {receipt,phase:"completed",kind:result[2]};
   if(result[1]==="parked"&&typeof result[2]==="string"&&typeof result[3]==="string"){
     const delayed=JSON.parse(result[2]) as OutboxIntent;
     if(hash(result[2])!==result[3]||deriveDisposableManagedOutboxBinding(delayed,source).bindingDigest!==bindingDigest){
@@ -249,7 +254,7 @@ local state,stream,schedule,payloadKey=KEYS[1],KEYS[2],KEYS[3],KEYS[4]
 local digest,rawSha,published,id=ARGV[1],ARGV[2],ARGV[3],ARGV[4]
 local current=location(state,stream,schedule,payloadKey,id,digest,rawSha,published)
 if not current then return false end
-if current[2]=='completed' then return 1 end
+if current[2]=='completed' then return current[3]=='withheld-terms' and 1 or 0 end
 if current[2]~='ready' or current[3]~=ARGV[6] then return false end
 if redis.call('HEXISTS',state,'eventLogPublishedAt')==1 or redis.call('HEXISTS',state,'outboundEnqueuedAt')==1 or
   redis.call('HEXISTS',state,'completedAt')==1 then return false end
@@ -271,5 +276,5 @@ export async function qualifyDisposableManagedWithhold(redis:StreamEvalClient,st
   const ok=await redis.eval(WITHHOLD,{keys:storageKeys(state,stream),arguments:[...args,group,messageId,consumerId]});
   if(ok!==1)return null;
   const readback=await readDisposableManagedLocation(redis,state,stream,intent,source);
-  return readback?.phase==="completed"?readback:null;
+  return readback?.phase==="completed"&&readback.kind==="withheld-terms"?readback:null;
 }
