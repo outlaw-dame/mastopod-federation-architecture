@@ -20,7 +20,7 @@ if [ ! -f "${CA_KEY}" ] || [ ! -f "${CA_CERT}" ]; then
     -out "${CA_CERT}" >/dev/null 2>&1
 fi
 
-for host in sidecar gotosocial mastodon akkoma activitypods pixelfed.test bonfire.test misskey.test catodon.test sharkey.test iceshrimp.test mitra.test lemmy.test piefed.test friendica.test castopod.test inkwell.test peertube.test writefreely.test wafrn.test activitypods.test activitypods.internal; do
+for host in sidecar gotosocial mastodon akkoma activitypods pixelfed.test bonfire.test misskey.test catodon.test sharkey.test iceshrimp.test mitra.test lemmy.test piefed.test friendica.test castopod.test inkwell.test peertube.test writefreely.test wafrn.test activitypods.test activitypods.internal person.interop-own-domain.org; do
   key_path="${RUNTIME_DIR}/${host}.key"
   csr_path="${RUNTIME_DIR}/${host}.csr"
   crt_path="${RUNTIME_DIR}/${host}.crt"

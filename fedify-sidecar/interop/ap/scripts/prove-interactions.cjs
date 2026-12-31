@@ -13,6 +13,7 @@
 //               AP_INTEROP_ROUTER_HOST    where the proof router listens (default 127.0.0.1:443)
 //               AP_INTEROP_SKIP           comma-separated steps the server can't do (each is reported as unsupported)
 //               AP_INTEROP_OLD_POSTS      1 to also bring the server's posts into the Pod (prove-old-posts.cjs)
+//               AP_INTEROP_OWN_DOMAIN     a domain to use as the Pod account's own (prove-own-domain.cjs)
 //               AP_INTEROP_NAME_ACCOUNT   a script that adds an account to those the server's user has (Mastodon)
 //               AP_INTEROP_STEP_SECONDS   how long one step may wait (default 90)
 //
@@ -26,6 +27,7 @@ const https = require('https');
 const { execFileSync } = require('child_process');
 const { AS_PUBLIC, idOf, asArray, httpsUrl, fetchActor, TRANSPORTER_URL, TIMEOUT_MS, localRequire } = require('./pod-exchange.cjs');
 const { runOldPosts } = require('./prove-old-posts.cjs');
+const { runOwnDomain } = require('./prove-own-domain.cjs');
 
 const { ServiceBroker } = localRequire('moleculer');
 
@@ -235,6 +237,13 @@ function mastodonApi(call) {
       if (!account) throw new Error(`the server could not find ${uri}`);
       return account.id;
     },
+    async findByHandle(handle) {
+      const res = ok2xx(await call('GET', `/api/v2/search?type=accounts&resolve=true&limit=5&q=${encodeURIComponent(handle)}`), 'account search');
+      return asArray(res?.accounts).map(a => ({ id: a.id, uri: a.uri || a.url, shown: a.acct }));
+    },
+    async shownAs(accountId) {
+      return ok2xx(await call('GET', `/api/v1/accounts/${accountId}`), 'account').acct;
+    },
     async follow(accountId) {
       ok2xx(await call('POST', `/api/v1/accounts/${accountId}/follow`, {}), 'follow');
     },
@@ -306,6 +315,15 @@ function misskeyApi(call, origin) {
       const res = await api('ap/show', { uri });
       if (res?.type !== 'User') throw new Error(`the server could not find ${uri}`);
       return res.object.id;
+    },
+    async findByHandle(handle) {
+      const [username, host] = handle.replace(/^@/, '').split('@');
+      const user = await api('users/show', { username, host });
+      return [{ id: user.id, uri: user.uri, shown: `${user.username}@${user.host}` }];
+    },
+    async shownAs(userId) {
+      const user = await api('users/show', { userId });
+      return `${user.username}@${user.host}`;
     },
     async follow(userId) { await api('following/create', { userId }); },
     async following(userId) {
@@ -834,6 +852,11 @@ async function main(argv) {
           podHandle: handleOf(webId, dataset),
           serverHandle: handleOf(remoteActor, process.env.AP_INTEROP_REMOTE_USERNAME)
         });
+      }
+
+      // Last, because it changes the address the server knows the Pod account by.
+      if (process.env.AP_INTEROP_OWN_DOMAIN && !SKIP.has('server-follow-accepted-by-pod')) {
+        await runOwnDomain({ step, needs, state, pod, remote, marker, until, webId, username: dataset, domain: process.env.AP_INTEROP_OWN_DOMAIN });
       }
     }
   } finally {

@@ -193,6 +193,9 @@ jobs:
       INTERACTION_TARGETS: '["mastodon","akkoma","pleroma","misskey","catodon","sharkey","iceshrimp","lemmy","piefed","gotosocial","friendica"]'
       # Targets whose native lane also brings the server's posts into the Pod, as someone moving here does.
       OLD_POSTS_TARGETS: '["mastodon","sharkey","gotosocial"]'
+      # Targets whose native lane also gives the Pod account an address on a domain of its owner's.
+      OWN_DOMAIN_TARGETS: '["mastodon","akkoma","pleroma","misskey","catodon","sharkey","iceshrimp","gotosocial","friendica"]'
+      OWN_DOMAIN: person.interop-own-domain.org
       # Lanes whose interaction steps still have known gaps: they run and record every step, but don't fail
       # the lane. Friendica: deliveries both ways arrive for some steps and never for others, and it answers
       # 500 to a Pod's Delete (under study).
@@ -533,7 +536,7 @@ jobs:
           fi
           docker compose "${router_overlays[@]}" --profile real-activitypods up -d ap-proof-router
           AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_REAL_OVERLAY="${REAL_OVERLAY}" \
-            fedify-sidecar/interop/ap/scripts/configure-proof-router-hosts.sh "${TARGET_HOST}" "${ACTIVITYPODS_HOST}" \
+            fedify-sidecar/interop/ap/scripts/configure-proof-router-hosts.sh "${TARGET_HOST}" "${ACTIVITYPODS_HOST}" "${OWN_DOMAIN}" \
             | tee "${EVIDENCE_DIR}/proof-router-hosts.json"
           if [[ "${TARGET}" == mitra ]]; then
             # The nomadic account registers over TLS, so only once the router is up.
@@ -599,8 +602,8 @@ jobs:
           set -euo pipefail
           if curl -fsS --max-time 2 http://127.0.0.1:8080/health >/dev/null 2>&1; then exit 1; fi
           log="${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/activitypods-native.log"
-          if [[ "${OLD_POSTS_TARGETS}" == *"\"${TARGET}\""* ]]; then
-            # Imports keep where they stand in Postgres. The old server is on this machine's own network.
+          if [[ "${OLD_POSTS_TARGETS}${OWN_DOMAIN_TARGETS}" == *"\"${TARGET}\""* ]]; then
+            # Imports and own domains are kept in Postgres. The servers they lead to are on this machine's own network.
             docker run -d --rm --name ap-old-posts-db -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1:55432:5432 postgres:16-alpine > /dev/null
             for attempt in $(seq 1 60); do
               if docker exec ap-old-posts-db pg_isready -h 127.0.0.1 -U postgres > /dev/null 2>&1; then break; fi
@@ -680,6 +683,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${OLD_POSTS_TARGETS}" == *"\"${TARGET}\""* ]]; then export AP_INTEROP_OLD_POSTS=1; fi
+          if [[ "${OWN_DOMAIN_TARGETS}" == *"\"${TARGET}\""* ]]; then export AP_INTEROP_OWN_DOMAIN="${OWN_DOMAIN}"; fi
           origin="${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-origin.json"
           actor_uri="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).actorUri")"
           sender="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).senderUsername")"

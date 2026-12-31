@@ -204,4 +204,4 @@ async function runOldPosts({ step, needs, state, pod, remote, marker, until, pod
   });
 }
 
-module.exports = { runOldPosts };
+module.exports = { runOldPosts, podRequest };
