@@ -8,6 +8,7 @@ import { AtSearchProjector, InMemoryAtSearchConsentStore } from '../projectors/A
 import {
   HttpStandardSitePublicationFetcher,
   InMemoryStandardSitePublicationStore,
+  RedisStandardSitePublicationStore,
   type StandardSitePublicationFetcher,
   readStandardSiteDocument,
   standardSiteDocumentUrl,
@@ -324,6 +325,19 @@ describe('long-form formats from before standard.site', () => {
     await second.projector.onAtIngressEvent(commit('create', 'site.standard.document', '3mdocdocdocdo', leafletDocument('New', 'x')));
     await second.projector.onAtIngressEvent(commit('update', 'pub.leaflet.document', '3mdocdocdocdo', oldLeaflet('Old')));
     expect(await second.osClient.get(id('pub.leaflet.document'))).toBeNull();
+  });
+
+  it('notes a standard.site document for two weeks, and an older form for longer', async () => {
+    const kept = new Map<string, { value: string; seconds: number }>();
+    const store = new RedisStandardSitePublicationStore({
+      get: async (key) => kept.get(key)?.value ?? null,
+      set: async (key, value, _ex, seconds) => { kept.set(key, { value, seconds: Number(seconds) }); },
+    });
+    await store.noteLongForm(DID, 'a', 'pub.leaflet.document');
+    expect([...kept.values()]).toEqual([{ value: 'pub.leaflet.document', seconds: 180 * 86_400 }]);
+    await store.noteLongForm(DID, 'a', 'site.standard.document');
+    await store.noteLongForm(DID, 'a', 'pub.leaflet.document');
+    expect([...kept.values()]).toEqual([{ value: 'site.standard.document', seconds: 14 * 86_400 }]);
   });
 
   it('removes an old Leaflet document that goes back to being a draft', async () => {

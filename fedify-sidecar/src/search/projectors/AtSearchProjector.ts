@@ -394,7 +394,8 @@ export class AtSearchProjector {
           deletedAt: emittedAt || new Date().toISOString(),
         } satisfies SearchPublicDeleteV1 as any);
       }
-      if (before !== STANDARD_SITE_DOCUMENT) await this.publicationStore.noteLongForm?.(did, op.rkey, STANDARD_SITE_DOCUMENT);
+      // Noted again on every edit, since the note runs out.
+      await this.publicationStore.noteLongForm?.(did, op.rkey, STANDARD_SITE_DOCUMENT);
     }
 
     let url: string | null = null;
