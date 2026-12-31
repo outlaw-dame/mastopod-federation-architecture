@@ -56,6 +56,8 @@ import { spoolRequestBody } from './spoolBody';
  *                                                     Pods, read through the Pod's internal route;
  *                                                     the file decides the profile, and an opaque
  *                                                     GIF becomes a video with presentation "gif".
+ *                                                     With `avatar: true`, always a still PNG or JPEG
+ *                                                     (profile-image); a video is refused.
  *                                                     Kept like a temporary upload until publish
  *   POST   /internal/blobs/<sha256>/prepare?profile=<p>&mimeType=   rendition (see
  *                                                     processing/atprotoRenditions.ts) and
@@ -489,9 +491,11 @@ async function preparePodFile(
 ): Promise<true> {
   const body = await spoolRequestBody(request, path.join(dir, 'request.json'), 8_192);
   let sourceUrl: string;
+  let avatar: boolean;
   try {
-    const given = body ? (JSON.parse(await readFile(body.path, 'utf8')) as { sourceUrl?: unknown }).sourceUrl : undefined;
-    sourceUrl = normalizeSourceUrl(typeof given === 'string' ? given : '');
+    const given = body ? (JSON.parse(await readFile(body.path, 'utf8')) as { sourceUrl?: unknown; avatar?: unknown }) : {};
+    sourceUrl = normalizeSourceUrl(typeof given.sourceUrl === 'string' ? given.sourceUrl : '');
+    avatar = given.avatar === true;
   } catch {
     writeJson(response, 400, { error: 'sourceUrl is required' });
     return true;
@@ -516,14 +520,14 @@ async function preparePodFile(
   }
   const sourceSha256 = await sha256File(file);
   // As when the Pod publishes it (processVideoWorker): ATProto pictures don't move.
-  const asVideo = (await inspectGif(file, mimeType)).publishAs === 'video';
+  const asVideo = !avatar && (await inspectGif(file, mimeType)).publishAs === 'video';
   if (asVideo) {
     const converted = path.join(dir, 'gif.mp4');
     await convertGifToMp4(file, converted);
     file = converted;
     mimeType = 'video/mp4';
   }
-  const profile = mimeType.startsWith('video/') ? 'post-video' : 'post-image';
+  const profile = avatar ? 'profile-image' : mimeType.startsWith('video/') ? 'post-video' : 'post-image';
   // No record holds it yet, and a post may never go out: it waits out of public delivery until one does (publish).
   await prepareRendition(response, file, sourceSha256, mimeType, profile, dir, { temporary: true, ...(asVideo ? { presentation: 'gif' as const } : {}) });
   return true;

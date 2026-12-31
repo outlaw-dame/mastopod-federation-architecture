@@ -42,6 +42,13 @@ describe('POST /api/internal/atproto/media', () => {
     expect(lifecycle.trackTemporary).toHaveBeenCalledWith(expect.objectContaining({ did: DID, mimeType: 'video/mp4' }));
   });
 
+  it("asks for an avatar's own kind of picture", async () => {
+    const { ask, calls } = build(json({ sha256: SHA, size: 9, mimeType: 'image/jpeg', width: 80, height: 80 }));
+    const response = await ask({ canonicalAccountId: ALICE, url: FILE, avatar: true });
+    expect(response.json()).toMatchObject({ blob: { $type: 'blob', mimeType: 'image/jpeg', size: 9 } });
+    expect(calls).toEqual([{ url: 'http://pipeline.internal/internal/blobs/prepare-source', body: { sourceUrl: FILE, avatar: true } }]);
+  });
+
   it('refuses other callers, accounts with no Bluesky identity and requests without a file', async () => {
     const { ask, calls } = build(json({}));
     expect((await ask({ canonicalAccountId: ALICE, url: FILE }, 'wrong')).statusCode).toBe(401);

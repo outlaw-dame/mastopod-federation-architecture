@@ -69,9 +69,10 @@ export interface AtBlobStore {
   ): Promise<StoredBlobMetadata>;
   /**
    * The same for a file on one of our own Pods, by its address: the pipeline reads it from the Pod and picks the
-   * profile. `presentation` is "gif" for a GIF, which becomes a video. Null when there is no such file.
+   * profile, or makes a still PNG or JPEG for an avatar. `presentation` is "gif" for a GIF, which becomes a video. Null
+   * when there is no such file.
    */
-  preparePodFile?(did: string, sourceUrl: string): Promise<(StoredBlobMetadata & { presentation?: 'gif' }) | null>;
+  preparePodFile?(did: string, sourceUrl: string, avatar?: boolean): Promise<(StoredBlobMetadata & { presentation?: 'gif' }) | null>;
   /** Public CDN URL of a blob's bytes, when the store has one. */
   publicUrl?(cid: string, mimeType: string): Promise<string | null>;
 }
@@ -357,11 +358,11 @@ export class MediaPipelineAtBlobStore implements AtBlobStore {
     return this.storedRendition(did, await response.json());
   }
 
-  async preparePodFile(did: string, sourceUrl: string): Promise<(StoredBlobMetadata & { presentation?: 'gif' }) | null> {
+  async preparePodFile(did: string, sourceUrl: string, avatar = false): Promise<(StoredBlobMetadata & { presentation?: 'gif' }) | null> {
     const response = await this.request('/internal/blobs/prepare-source', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ sourceUrl })
+      body: JSON.stringify({ sourceUrl, ...(avatar ? { avatar: true } : {}) })
     }, Math.max(this.timeoutMs, VIDEO_PREPARE_TIMEOUT_MS));
     if (response.status === 404) {
       await response.arrayBuffer().catch(() => undefined);

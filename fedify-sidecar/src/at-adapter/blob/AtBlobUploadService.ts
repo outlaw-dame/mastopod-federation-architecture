@@ -39,8 +39,11 @@ export interface AtBlobUploadService {
   }): Promise<AtBlobRef>;
   /** The same, with the size of the picture that was made, where the pipeline says it. */
   ensureSizedRendition?(input: Parameters<AtBlobUploadService['ensureRendition']>[0]): Promise<SizedBlob>;
-  /** A file on one of our own Pods, ready for a post's embed; null when there is no such file or no pipeline to read it. */
-  ensurePodFile?(did: string, sourceUrl: string): Promise<(SizedBlob & { presentation?: 'gif' }) | null>;
+  /**
+   * A file on one of our own Pods, ready for a post's embed, or for a record's avatar (a PNG or JPEG of at most 1 MB);
+   * null when there is no such file or no pipeline to read it.
+   */
+  ensurePodFile?(did: string, sourceUrl: string, avatar?: boolean): Promise<(SizedBlob & { presentation?: 'gif' }) | null>;
   /** A WebVTT file for a video's captions; null when it isn't one, or is over the lexicon's limit. */
   ensureCaptions?(did: string, bytes: Uint8Array): Promise<AtBlobRef | null>;
   /**
@@ -150,8 +153,8 @@ export class DefaultAtBlobUploadService implements AtBlobUploadService {
     return { blob: await this.ensureBlob({ did: input.did, mediaId: input.sha256 ?? 'inline', mimeType: input.mimeType, bytes: input.bytes }) };
   }
 
-  async ensurePodFile(did: string, sourceUrl: string): Promise<(SizedBlob & { presentation?: 'gif' }) | null> {
-    const meta = await this.blobStore.preparePodFile?.(did, sourceUrl);
+  async ensurePodFile(did: string, sourceUrl: string, avatar = false): Promise<(SizedBlob & { presentation?: 'gif' }) | null> {
+    const meta = await this.blobStore.preparePodFile?.(did, sourceUrl, avatar);
     if (!meta) return null;
     if (this.lifecycle) await this.lifecycle.trackTemporary(meta);
     return {
