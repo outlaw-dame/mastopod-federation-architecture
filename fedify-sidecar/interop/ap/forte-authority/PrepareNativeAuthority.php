@@ -66,11 +66,17 @@ if (($argv[1] ?? '') === 'withdraw') {
     exit(0);
 }
 check_fixture(Account::account_total() === 0, 'refuse nonempty account store');
+fixture_phase('native-authoritative-email-validation');
+check_fixture(!Config::Get('system','disable_email_validation'), 'native email validation must remain enabled');
+check_fixture(!Config::Get('system','do_not_check_dns'), 'native DNS validation must remain enabled');
+check_fixture(z_dns_check('forte-fixture.test', true), 'native combined DNS checks');
+check_fixture(validate_email('fixturealpha@forte-fixture.test') && validate_email('fixturebeta@forte-fixture.test'), 'native fixture email validation');
+fwrite(STDERR, "actual native combined DNS and email validation passed\n");
 $public = [];
 foreach (['fixturealpha', 'fixturebeta'] as $nick) {
     fixture_phase('native-account-create-'.$nick);
     $credential = bin2hex(random_bytes(24));
-    $email = $nick.'@forte-managed.test';
+    $email = $nick.'@forte-fixture.test';
     $result = Account::create(['email'=>$email, 'password'=>$credential, 'password2'=>$credential]);
     if (!($result['success'] ?? false)) {
         // Native response includes sensitive credential fields. Emit only fixed
@@ -92,9 +98,9 @@ foreach (['fixturealpha', 'fixturebeta'] as $nick) {
         $passwordCheck = Account::check_password($credential);
         $count = Account::account_total();
         $countClass = $count === false ? 'unavailable' : match($count) {0=>'zero', 1=>'one', 2=>'two', default=>'unexpected'};
-        $dns = @dns_get_record('forte-managed.test', DNS_A + DNS_CNAME + DNS_AAAA + DNS_MX);
+        $dns = @dns_get_record('forte-fixture.test', DNS_A + DNS_CNAME + DNS_AAAA + DNS_MX);
         $dnsClass = $dns === false ? 'error' : (count($dns) === 0 ? 'empty' : 'records');
-        $nativeDns = z_dns_check('forte-managed.test', true) ? 'accepted' : 'rejected';
+        $nativeDns = z_dns_check('forte-fixture.test', true) ? 'accepted' : 'rejected';
         fwrite(STDERR, "native account diagnostic: category=$category invite=" . (($invite['error'] ?? true) ? 'rejected' : 'accepted')
             . ' email=' . (($emailCheck['error'] ?? true) ? 'rejected' : 'accepted')
             . ' password=' . (($passwordCheck['error'] ?? true) ? 'rejected' : 'accepted')

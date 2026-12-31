@@ -66,6 +66,21 @@ describe("people search", () => {
     expect(result.partial).toBe(false);
   });
 
+  it("finds an account by a domain of the person's own, when the account says so too", async () => {
+    const fetch = vi.fn(async () => ({
+      ok: true,
+      finalUrl: "https://ada.com/.well-known/webfinger",
+      body: { subject: "acct:ada@ada.com", links: [{ rel: "self", type: "application/activity+json", href: ap("ada") }] },
+    }));
+    const profile = (handle: string) =>
+      vi.fn(async ([id]: string[]) => [{ ok: true, profile: { protocol: "ap", id, handle, displayName: "Ada", avatarUrl: null, summary: null } }]);
+    const found = await build({ fetch, profiles: profile("@ada@ada.com") }).search.search("@ada@ada.com", 10);
+    expect(found.accounts[0]).toMatchObject({ actorUri: ap("ada"), exact: true });
+    // Any domain can point at any account.
+    const claimed = await build({ fetch, profiles: profile("@ada@masto.example") }).search.search("@ada@ada.com", 10);
+    expect(claimed.accounts).toEqual([]);
+  });
+
   it("goes on when one index is down, says so, and does not keep that answer", async () => {
     const cache = memoryCache();
     const { search } = build({ sources: [source("a", new Error("HTTP 503")), source("b", ["one"])], cache });

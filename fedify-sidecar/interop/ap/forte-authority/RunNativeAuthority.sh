@@ -8,7 +8,8 @@ set -euo pipefail
 : "${COMPOSER_IMAGE:?pin composer official image by sha256}"
 : "${POSTGRES_IMAGE:?pin postgres official image by sha256}"
 : "${NODE_IMAGE:?pin independent Node observer by sha256}"
-for image in "$PHP_IMAGE" "$COMPOSER_IMAGE" "$POSTGRES_IMAGE" "$NODE_IMAGE"; do
+: "${COREDNS_IMAGE:?pin official CoreDNS authoritative server by sha256}"
+for image in "$PHP_IMAGE" "$COMPOSER_IMAGE" "$POSTGRES_IMAGE" "$NODE_IMAGE" "$COREDNS_IMAGE"; do
   [[ "$image" =~ @sha256:[a-f0-9]{64}$ ]] || { echo 'unqualified image pin'; exit 2; }
 done
 source_sha=fed0024e5e81ccdc183b2e9d2e5d5a688bc3fb98
@@ -19,14 +20,16 @@ source_sha=fed0024e5e81ccdc183b2e9d2e5d5a688bc3fb98
 [[ ${GITHUB_ACTIONS:-} == true && ${FORTE_MANAGED_FIXTURE:-} == disposable-confirmed ]]
 work=$(mktemp -d "${RUNNER_TEMP}/forte-managed.XXXXXX")
 nonce=$(basename "$work" | tr '[:upper:].' '[:lower:]-')
-network="$nonce-net"; db="$nonce-db"; app="$nonce-app"; tag="$nonce-image"
+network="$nonce-net"; db="$nonce-db"; app="$nonce-app"; tag="$nonce-image"; dns="$nonce-dns"
+# One isolated fixture bridge; no published ports, no host DNS alteration.
+fixture_subnet=172.29.254.0/24; dns_ip=172.29.254.53; db_static_ip=172.29.254.10; app_static_ip=172.29.254.20
 phase=fixture-initialization
 step(){ phase="$1"; printf 'native fixture phase: %s\n' "$phase"; }
 cleanup(){
   rc=$?
   if (( rc != 0 )); then
     printf 'native fixture failed: phase=%s exit=%d\n' "$phase" "$rc" >&2
-    for container in "$app" "$db"; do
+    for container in "$app" "$db" "$dns"; do
       docker inspect --format '{{.Name}} state={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' "$container" 2>/dev/null || true
     done
     # Report only whether native output was produced, never dump raw stdout/logs.
@@ -34,7 +37,7 @@ cleanup(){
       if [[ -f "$work/public/$f" ]]; then printf '%s bytes=%s\n' "$f" "$(wc -c < "$work/public/$f")" >&2; fi
     done
   fi
-  docker rm -fv "$app" "$db" >/dev/null 2>&1 || true
+  docker rm -fv "$app" "$db" "$dns" >/dev/null 2>&1 || true
   docker network rm "$network" >/dev/null 2>&1 || true
   docker image rm "$tag" >/dev/null 2>&1 || true
   rm -rf "$work"
@@ -102,9 +105,64 @@ step independent-observer-image
 docker pull "$NODE_IMAGE" >/dev/null
 docker run --rm --network none "$NODE_IMAGE" node --version
 step isolated-network-and-postgres-start
-docker network create --internal "$network" >/dev/null
+docker network create --internal --subnet "$fixture_subnet" "$network" >/dev/null
+step isolated-authoritative-email-zone
+# .test is reserved for fixtures. Proper authoritative records, no forward,
+# no wildcard, no public domains, no SMTP service, no alternate upstream DNS.
+mkdir "$work/dns"
+cat > "$work/dns/Corefile" <<'CORE'
+forte-fixture.test:53 {
+    file /zones/email.db
+    errors
+}
+forte-managed.test:53 {
+    file /zones/actor.db
+    errors
+}
+forte-db:53 {
+    file /zones/db.db
+    errors
+}
+CORE
+cat > "$work/dns/email.db" <<DNS
+\$ORIGIN forte-fixture.test.
+\$TTL 60
+@ IN SOA ns.forte-fixture.test. hostmaster.forte-fixture.test. (1 60 60 60 60)
+@ IN NS ns.forte-fixture.test.
+@ IN A $dns_ip
+@ IN MX 10 mx.forte-fixture.test.
+ns IN A $dns_ip
+mx IN A $dns_ip
+DNS
+cat > "$work/dns/actor.db" <<DNS
+\$ORIGIN forte-managed.test.
+\$TTL 60
+@ IN SOA ns.forte-fixture.test. hostmaster.forte-fixture.test. (1 60 60 60 60)
+@ IN NS ns.forte-fixture.test.
+@ IN A $app_static_ip
+DNS
+cat > "$work/dns/db.db" <<DNS
+\$ORIGIN forte-db.
+\$TTL 60
+@ IN SOA ns.forte-fixture.test. hostmaster.forte-fixture.test. (1 60 60 60 60)
+@ IN NS ns.forte-fixture.test.
+@ IN A $db_static_ip
+DNS
+# Docker's internal bridge blocks ordinary external DNS forwarding. Point only
+# the native disposable app at the on-bridge authority directly, with no other
+# nameserver or host DNS edits. Preserve actual private aliases as exact records.
+printf 'nameserver %s\noptions ndots:1 timeout:2 attempts:2\n' "$dns_ip" > "$work/native-resolv.conf"
+chmod 644 "$work/dns/Corefile" "$work/dns/email.db" "$work/dns/actor.db" "$work/dns/db.db" "$work/native-resolv.conf"
+chmod 755 "$work/dns"
+docker pull "$COREDNS_IMAGE" >/dev/null
+docker run --rm --pull never --network none "$COREDNS_IMAGE" -version | grep -F 'CoreDNS-1.15.0'
+docker run -d --pull never --name "$dns" --network "$network" --ip "$dns_ip" \
+  --read-only --cap-drop ALL --cap-add NET_BIND_SERVICE --security-opt no-new-privileges \
+  -v "$work/dns:/zones:ro" "$COREDNS_IMAGE" -conf /zones/Corefile >/dev/null
+[[ $(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$dns") == "$dns_ip" ]]
+[[ $(docker inspect --format '{{len .HostConfig.PortBindings}}' "$dns") == 0 ]]
 password=$(openssl rand -hex 32)
-docker run -d --name "$db" --network "$network" --network-alias forte-db \
+docker run -d --name "$db" --network "$network" --network-alias forte-db --ip "$db_static_ip" \
   -e POSTGRES_USER=forte_fixture -e POSTGRES_DB=forte_fixture -e "POSTGRES_PASSWORD=$password" "$POSTGRES_IMAGE" >/dev/null
 step postgres-permanent-tcp-readiness
 # The official image starts a temporary socket-only server during init. Wait
@@ -154,7 +212,8 @@ printf 'DATABASE_URL="postgresql://forte_fixture:%s@forte-db:5432/forte_fixture?
 unset password
 chmod 644 "$work/htconfig.php" "$work/env.local" # enclosing directory 0700; fixture-only dummy DB credentials
 # CA mounted independently; no global TLS verification disable.
-docker run -d --name "$app" --network "$network" --network-alias forte-managed.test \
+docker run -d --name "$app" --network "$network" --network-alias forte-managed.test --ip "$app_static_ip" \
+  -v "$work/native-resolv.conf:/etc/resolv.conf:ro" \
   -v "$work/peer.key:/run/forte-tls/peer.key:ro" -v "$work/peer.crt:/run/forte-tls/peer.crt:ro" \
   -v "$work/ca.crt:/usr/local/share/ca-certificates/forte-fixture.crt:ro" \
   -v "$work/htconfig.php:/var/www/html/.htconfig.php:ro" \
@@ -185,6 +244,14 @@ ready_https(){
 ready_https
 # Native schema starts empty, native helper creates only disposable identities/posts.
 # No direct account/key/item inserts and no outbound transport.
+step scoped-native-peer-dns
+# Existing Docker service aliases must remain exact via the private authority's
+# explicit records. Assert the app container has only that nameserver.
+db_ip=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$db")
+app_ip=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$app")
+[[ "$db_ip" == "$db_static_ip" && "$app_ip" == "$app_static_ip" ]]
+[[ $(docker exec "$app" awk '/^nameserver[[:space:]]/ {print $2}' /etc/resolv.conf) == "$dns_ip" ]]
+docker exec --user www-data -e "EXPECTED_DB_IP=$db_ip" -e "EXPECTED_APP_IP=$app_ip" -e "EXPECTED_DNS_IP=$dns_ip" "$app" php -r 'if (gethostbyname("forte-db")!==getenv("EXPECTED_DB_IP") || gethostbyname("forte-managed.test")!==getenv("EXPECTED_APP_IP")) {fwrite(STDERR,"native private aliases mismatch\\n");exit(1);} $a=@dns_get_record("forte-fixture.test",DNS_A);$mx=@dns_get_record("forte-fixture.test",DNS_MX);$ns=@dns_get_record("forte-fixture.test",DNS_NS);$soa=@dns_get_record("forte-fixture.test",DNS_SOA);$aaaa=@dns_get_record("forte-fixture.test",DNS_AAAA);$cname=@dns_get_record("forte-fixture.test",DNS_CNAME);if (!is_array($a)||count($a)!==1||$a[0]["ip"]!==getenv("EXPECTED_DNS_IP")||!is_array($mx)||count($mx)!==1||rtrim($mx[0]["target"],".")!=="mx.forte-fixture.test"||!is_array($ns)||count($ns)!==1||rtrim($ns[0]["target"],".")!=="ns.forte-fixture.test"||!is_array($soa)||count($soa)!==1||$aaaa!==[]||$cname!==[]) {fwrite(STDERR,"native private DNS positive/NODATA contract failed\\n");exit(1);} echo "actual PHP private aliases and authoritative A/MX/NS/SOA, AAAA/CNAME NODATA passed\\n";'
 step locked-native-doctrine-postgres-connectivity
 # Exercise the exact locked driver's documented URL mapping and authenticated
 # database before native bootstrap. Do not change the upstream code or print URL.
