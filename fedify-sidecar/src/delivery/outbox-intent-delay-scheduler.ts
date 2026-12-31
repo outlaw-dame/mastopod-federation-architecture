@@ -4,6 +4,54 @@ import type { OutboxIntent } from "../queue/sidecar-redis-queue.js";
 import { logger } from "../utils/logger.js";
 
 export const OUTBOX_INTENT_PROMOTION_LUA = `
+        -- Lua cjson maps both JSON [] and {} to an empty table and encodes
+        -- either as {}. Preserve the exact original top-level targets array
+        -- instead of changing zero-recipient work into a malformed envelope.
+        -- The enclosing payload has already been decoded/validated by cjson.
+        -- Scan structural delimiters only, skipping escaped strings and
+        -- nested values; reject duplicate or non-array targets rather than
+        -- guessing their type from an empty Lua table.
+        local function targetsArrayJson(payload)
+          local cursor, depth, arrayStart, arrayEnd = 1, 0, nil, nil
+          while true do
+            local p = string.find(payload, '[{}%[%]"]', cursor)
+            if not p then break end
+            local ch = string.sub(payload, p, p)
+            if ch == '"' then
+              local finish = p
+              while true do
+                finish = string.find(payload, '"', finish + 1, true)
+                if not finish then return nil end
+                local prev = finish - 1
+                while prev > p and string.byte(payload, prev) == 92 do prev = prev - 1 end
+                if (finish - prev - 1) % 2 == 0 then break end
+              end
+              if depth == 1 then
+                local colon = string.find(payload, '%S', finish + 1)
+                if colon and string.sub(payload, colon, colon) == ':' and
+                   cjson.decode(string.sub(payload, p, finish)) == 'targets' then
+                  if arrayStart then return nil end
+                  arrayStart = string.find(payload, '%S', colon + 1)
+                  if not arrayStart or string.sub(payload, arrayStart, arrayStart) ~= '[' then return nil end
+                end
+              end
+              cursor = finish + 1
+            else
+              if ch == '[' or ch == '{' then
+                depth = depth + 1
+              else
+                if ch == ']' and depth == 2 and arrayStart and p > arrayStart and not arrayEnd then
+                  arrayEnd = p
+                end
+                depth = depth - 1
+              end
+              cursor = p + 1
+            end
+          end
+          if arrayStart and arrayEnd then return string.sub(payload, arrayStart, arrayEnd) end
+          return nil
+        end
+
         -- Bounded admission: promote only while the ready stream has room.
         -- Check due work before inspecting stream capacity. Do not fetch
         -- scheduled payloads when the ready stream has no admission room.
@@ -18,13 +66,15 @@ export const OUTBOX_INTENT_PROMOTION_LUA = `
           local payload = redis.call('HGET', KEYS[2], id)
           local valid = false
           local intent = nil
+          local targetsJson = nil
           if payload then
             local ok, decoded = pcall(cjson.decode, payload)
-            if ok and decoded and decoded.intentId == id and type(decoded.activityId) == 'string' and
+            if ok and type(decoded) == 'table' and decoded.intentId == id and type(decoded.activityId) == 'string' and
               type(decoded.actorUri) == 'string' and type(decoded.activity) == 'string' and
               type(decoded.targets) == 'table' and tonumber(decoded.createdAt) and
               tonumber(decoded.attempt) and tonumber(decoded.maxAttempts) and tonumber(decoded.notBeforeMs) then
-              valid = true
+              targetsJson = targetsArrayJson(payload)
+              valid = targetsJson ~= nil
               intent = decoded
             end
           end
@@ -40,7 +90,7 @@ export const OUTBOX_INTENT_PROMOTION_LUA = `
               'activityId', intent.activityId,
               'actorUri', intent.actorUri,
               'activity', intent.activity,
-              'targets', cjson.encode(intent.targets),
+              'targets', targetsJson,
               'createdAt', tostring(intent.createdAt),
               'attempt', tostring(intent.attempt),
               'maxAttempts', tostring(intent.maxAttempts),
