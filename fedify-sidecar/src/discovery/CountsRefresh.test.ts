@@ -46,6 +46,34 @@ describe("the counts another server states", () => {
     expect(await readStatedCounts({ fetch: async () => ({ ok: true, body: root, finalUrl: "https://elsewhere.example/claim" }) }, POST)).toBeNull();
   });
 
+  it("fills only missing AP totals from a proven public same-origin status, once and without crawling replies", async () => {
+    const doc = { id: POST, type: "Note", attributedTo: "https://m.example/users/cy", to: ["https://www.w3.org/ns/activitystreams#Public"],
+      likes: { totalItems: 0 }, shares: { totalItems: 2 }, replies: { id: POST + "/replies", first: { items: [] } } };
+    const ap = server({ [POST]: doc });
+    const rest = { id: "1", uri: POST, visibility: "public", reblog: null, favourites_count: 99, reblogs_count: 99, replies_count: 8 };
+    const statusGet = vi.fn(async (_url: string) => ({ body: rest, next: null }));
+    expect((await readStatedCounts(ap, POST, undefined, statusGet))?.counts).toEqual({ likeCount: 0, repostCount: 2, replyCount: 8 });
+    expect(ap.fetch).toHaveBeenCalledOnce();
+    expect(statusGet).toHaveBeenCalledExactlyOnceWith("https://m.example/api/v1/statuses/1");
+    statusGet.mockClear();
+    const complete = server({ [POST]: { ...doc, replies: { totalItems: 0 } } });
+    expect((await readStatedCounts(complete, POST, undefined, statusGet))?.counts).toEqual({ likeCount: 0, repostCount: 2, replyCount: 0 });
+    expect(statusGet).not.toHaveBeenCalled();
+    const privatePost = server({ [POST]: { ...doc, to: ["https://m.example/users/cy/followers"] } });
+    await readStatedCounts(privatePost, POST, undefined, statusGet);
+    expect(statusGet).not.toHaveBeenCalled();
+    for (const mismatch of [
+      { ...rest, uri: "https://elsewhere.example/posts/1" },
+      { ...rest, id: "2" },
+      { ...rest, visibility: "private" },
+      { ...rest, reblog: {} },
+      { ...rest, replies_count: -1 },
+    ]) {
+      expect((await readStatedCounts(ap, POST, undefined, async () => ({ body: mismatch, next: null })))?.counts).toEqual({ likeCount: 0, repostCount: 2 });
+    }
+    expect((await readStatedCounts(ap, POST, undefined, async () => { throw new Error("unavailable"); }))?.counts).toEqual({ likeCount: 0, repostCount: 2 });
+  });
+
   it("are left out when the total makes no sense, rather than guessed", async () => {
     for (const totalItems of [-1, 1.5, 1e20, "4"]) {
       const ap = server({ [POST]: { id: POST, likes: { totalItems, items: ["https://m.example/a"] }, shares: `${POST}/shares` }, [`${POST}/shares`]: { totalItems } });
