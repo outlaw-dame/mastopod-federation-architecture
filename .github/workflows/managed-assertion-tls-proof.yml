@@ -1,0 +1,118 @@
+name: Managed assertion TLS and retained witness proof (inactive)
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/managed-assertion-tls-proof.yml'
+      - 'fedify-sidecar/src/remote-fetch/**'
+      - 'fedify-sidecar/src/delivery/managed-original-create-proof.ts'
+      - 'fedify-sidecar/src/delivery/managed-original-witness*.ts'
+      - 'fedify-sidecar/src/delivery/inbound-worker.ts'
+      - 'fedify-sidecar/src/delivery/tests/ManagedOriginalWitnessAofProof.ts'
+      - 'fedify-sidecar/src/queue/**'
+      - 'fedify-sidecar/src/security/activitypub-egress-policy.ts'
+      - 'fedify-sidecar/package-lock.json'
+
+permissions:
+  contents: read
+
+jobs:
+  actual-managed-assertion-tls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: fedify-sidecar/package-lock.json
+      - name: Install pinned sidecar dependencies
+        run: npm ci --prefix fedify-sidecar
+      - name: Prepare isolated exact host and short-lived fixture CA
+        run: |
+          set -euo pipefail
+          umask 077
+          host_ip="$(ip -4 -o addr show docker0 | awk '{print $4}' | cut -d/ -f1)"
+          test -n "$host_ip"
+          echo "$host_ip managed-assertion.test" | sudo tee -a /etc/hosts
+          certdir="$(mktemp -d "$RUNNER_TEMP/managed-tls.XXXXXX")"
+          openssl genrsa -out "$certdir/ca.key" 2048
+          openssl req -x509 -new -key "$certdir/ca.key" -sha256 -days 1 -subj "/CN=Disposable managed assertion CA" -out "$certdir/ca.crt"
+          openssl genrsa -out "$certdir/peer.key" 2048
+          openssl req -new -key "$certdir/peer.key" -subj "/CN=managed-assertion.test" -out "$certdir/peer.csr"
+          printf 'subjectAltName=DNS:managed-assertion.test\nextendedKeyUsage=serverAuth\n' > "$certdir/peer.ext"
+          openssl x509 -req -in "$certdir/peer.csr" -CA "$certdir/ca.crt" -CAkey "$certdir/ca.key" -CAcreateserial -out "$certdir/peer.crt" -days 1 -sha256 -extfile "$certdir/peer.ext"
+          rm "$certdir/ca.key"
+          echo "MANAGED_ASSERTION_PRIVATE_IP=$host_ip" >> "$GITHUB_ENV"
+          echo "MANAGED_ASSERTION_CERT=$certdir/peer.crt" >> "$GITHUB_ENV"
+          echo "MANAGED_ASSERTION_KEY=$certdir/peer.key" >> "$GITHUB_ENV"
+          echo "NODE_EXTRA_CA_CERTS=$certdir/ca.crt" >> "$GITHUB_ENV"
+          echo "MANAGED_ASSERTION_TLS_DIR=$certdir" >> "$GITHUB_ENV"
+      - name: Actual trusted HTTPS peer and existing authenticated internal route
+        working-directory: fedify-sidecar
+        env:
+          NODE_ENV: development
+          AP_INTEROP_ENABLE_MEDIA_FIXTURES: 'true'
+          APDM_INTEROP_PRIVATE_HOSTS: managed-assertion.test
+        run: node --import tsx src/remote-fetch/ManagedAssertionTlsProof.ts
+      - name: Start isolated exact Valkey durable witness fixture
+        run: |
+          set -euo pipefail
+          docker volume create managed-witness-aof
+          docker run -d --name managed-witness-valkey --publish 127.0.0.1:30503:6379 \
+            --mount source=managed-witness-aof,target=/data \
+            valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc \
+            valkey-server --bind 0.0.0.0 --requirepass witness-disposable --appendonly yes --appendfsync always --save '' --dir /data
+          for attempt in {1..30}; do
+            if docker exec -e VALKEYCLI_AUTH=witness-disposable managed-witness-valkey valkey-cli ping | grep -qx PONG; then
+              docker exec managed-witness-valkey valkey-server --version | grep -F 'v=9.1.5'; exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+      - name: Store exact genuine managed original and pending existing queue witness
+        working-directory: fedify-sidecar
+        env:
+          NODE_ENV: development
+          APDM_COMPLETION_MARKER_V2_CUTOVER: fresh
+          MANAGED_WITNESS_FIXTURE: confirmed
+          MANAGED_WITNESS_REDIS_URL: redis://:witness-disposable@127.0.0.1:30503
+          MANAGED_WITNESS_EVIDENCE: ${{ runner.temp }}/managed-witness.json
+        run: node --import tsx src/delivery/tests/ManagedOriginalWitnessAofProof.ts
+      - name: Force replace broker retaining only the AOF volume
+        run: |
+          set -euo pipefail
+          docker rm -f managed-witness-valkey
+          docker run -d --name managed-witness-valkey --publish 127.0.0.1:30503:6379 \
+            --mount source=managed-witness-aof,target=/data \
+            valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc \
+            valkey-server --bind 0.0.0.0 --requirepass witness-disposable --appendonly yes --appendfsync always --save '' --dir /data
+          for attempt in {1..30}; do
+            if docker exec -e VALKEYCLI_AUTH=witness-disposable managed-witness-valkey valkey-cli ping | grep -qx PONG; then exit 0; fi
+            sleep 1
+          done
+          exit 1
+      - name: Verify exact retained original, current proof and non-activation quarantine
+        working-directory: fedify-sidecar
+        env:
+          NODE_ENV: development
+          APDM_COMPLETION_MARKER_V2_CUTOVER: fresh
+          MANAGED_WITNESS_FIXTURE: confirmed
+          MANAGED_WITNESS_REDIS_URL: redis://:witness-disposable@127.0.0.1:30503
+          MANAGED_WITNESS_EVIDENCE: ${{ runner.temp }}/managed-witness.json
+        run: node --import tsx src/delivery/tests/ManagedOriginalWitnessAofProof.ts verify
+      - name: Remove isolated witness broker and evidence
+        if: always()
+        run: |
+          docker rm -f managed-witness-valkey || true
+          docker volume rm managed-witness-aof || true
+          rm -f "${{ runner.temp }}/managed-witness.json"
+      - name: Remove isolated key material
+        if: always()
+        run: |
+          if [[ -n "${MANAGED_ASSERTION_TLS_DIR:-}" && "$MANAGED_ASSERTION_TLS_DIR" == "$RUNNER_TEMP"/managed-tls.* ]]; then
+            rm -rf -- "$MANAGED_ASSERTION_TLS_DIR"
+          fi

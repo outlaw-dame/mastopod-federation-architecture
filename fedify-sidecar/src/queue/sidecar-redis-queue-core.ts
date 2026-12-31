@@ -18,6 +18,7 @@
  * - Inbound and outbound streams are separate
  */
 
+import { parseManagedOriginalWitness, isSyntheticManagedEnvelope, type ManagedOriginalWitness } from "../delivery/managed-original-witness-codec.js";
 import { isFederationSuspended } from "../federation-blocks/active.js";
 import { createClient, RedisClientType } from "redis";
 import { logger } from "../utils/logger.js";
@@ -90,6 +91,9 @@ export interface InboundEnvelope {
    * by a trusted ingress runtime before being queued.
    */
   verification?: InboundEnvelopeVerification;
+  /** Present only for controlled managed proof candidates. null means a
+   * persisted invalid candidate requiring quarantine, never authorization. */
+  managedOriginal?: ManagedOriginalWitness | null;
 }
 
 /**
@@ -425,6 +429,12 @@ export class RedisStreamsQueue {
   async enqueueInbound(envelope: InboundEnvelope): Promise<void> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
+    let managedOriginal:ManagedOriginalWitness|null=null;
+    if(Object.hasOwn(envelope,"managedOriginal")){
+      if(isSyntheticManagedEnvelope(envelope.headers))throw Error("Synthetic managed original candidate refused");
+      managedOriginal=parseManagedOriginalWitness(envelope.managedOriginal,envelope.body,envelope.verification);
+      if(!managedOriginal||Buffer.byteLength(JSON.stringify(managedOriginal),"utf8")>32*1024)throw Error("Invalid managed original candidate");
+    }
     const messageId = await appendOneWithAdmission(this.redis as any, this.inboundStreamKey, [
       {
         envelopeId: envelope.envelopeId,
@@ -437,6 +447,7 @@ export class RedisStreamsQueue {
         attempt: envelope.attempt.toString(),
         notBeforeMs: envelope.notBeforeMs.toString(),
         verification: envelope.verification ? JSON.stringify(envelope.verification) : "",
+        ...(managedOriginal?{managedOriginal:JSON.stringify(managedOriginal)}:{}),
       },
     ], this.maxStreamLength);
 
@@ -507,7 +518,7 @@ export class RedisStreamsQueue {
   }
 
   private deserializeInboundEnvelope(messageId: string, fields: Record<string, string>): InboundEnvelope {
-    return {
+    const envelope:InboundEnvelope = {
       envelopeId: this.requireField(fields, "envelopeId", messageId),
       method: this.requireField(fields, "method", messageId),
       path: this.requireField(fields, "path", messageId),
@@ -519,6 +530,21 @@ export class RedisStreamsQueue {
       notBeforeMs: parseInt(fields["notBeforeMs"] || "0", 10),
       verification: this.parseInboundVerification(fields["verification"], messageId),
     };
+    if(!Object.hasOwn(fields,"managedOriginal"))return envelope;
+    // Field presence is significant. A malformed candidate cannot become an
+    // ordinary raw-body envelope with preverified transport. Never log raw
+    // data and let the existing worker quarantine/ACK the poison entry.
+    let witness:ManagedOriginalWitness|null=null;
+    try{
+      const raw=fields["managedOriginal"];
+      if(typeof raw==="string"&&Buffer.byteLength(raw,"utf8")<=32*1024&&!isSyntheticManagedEnvelope(envelope.headers)){
+        const decoded:unknown=JSON.parse(raw);
+        if(JSON.stringify(decoded)===raw)witness=parseManagedOriginalWitness(decoded,envelope.body,envelope.verification);
+      }
+    }catch{/* malformed persisted candidate */}
+    if(witness)return {...envelope,managedOriginal:witness};
+    const {verification:_untrusted,...without}=envelope;void _untrusted;
+    return {...without,managedOriginal:null};
   }
 
   private parseInboundVerification(
