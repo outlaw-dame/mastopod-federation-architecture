@@ -192,6 +192,9 @@ async function verify(): Promise<void> {
   if (!verdict.ok) {
     throw new Error(`conversation backfill proof failed:\n- ${verdict.failures.join("\n- ")}`);
   }
+  if (result.controlledBudget.paged.resumptionGrade !== "A") {
+    throw new Error("controlled public page resumption grade is not A");
+  }
 }
 
 async function main(): Promise<void> {

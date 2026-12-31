@@ -71,7 +71,7 @@ function setup(opts: {
   memoryWebhookUrl?: string;
   backfill?: boolean;
   threadKey?: string;
-  backfillResult?: { threadKey: string; incomplete?: boolean; truncated?: boolean; skippedCooldown?: boolean; cooldownRetrySeconds?: number };
+  backfillResult?: { threadKey: string; incomplete?: boolean; truncated?: boolean; skippedCooldown?: boolean; cooldownRetrySeconds?: number; continuationPending?: boolean };
   unaddressedPacks?: { observe: (activity: any, actor: string) => Promise<void> };
   stories?: { receive: (activity: any, actor: string) => Promise<{ success: boolean; error?: string } | null> };
 } = {}) {
@@ -201,11 +201,12 @@ describe("Inbound worker — conversation backfill", () => {
     await vi.waitFor(() => expect(ours.conversationRecheck.schedule).toHaveBeenCalledWith("ap", POST));
   });
 
-  it("defers transient and cooldown-skipped rechecks without retrying truncated page chains", async () => {
+  it("defers transient and cooldown-skipped rechecks and only retries truncated chains with a retained cursor", async () => {
     for (const [flags, retry] of [
       [{ skippedCooldown: true, cooldownRetrySeconds: 900 }, true],
       [{ incomplete: true, truncated: false }, true],
       [{ incomplete: true, truncated: true }, false],
+      [{ incomplete: false, truncated: true, continuationPending: true }, true],
       [{ incomplete: false, truncated: false }, false],
     ] as const) {
       const result = { threadKey: POST, ...flags };
@@ -218,6 +219,13 @@ describe("Inbound worker — conversation backfill", () => {
     const fixture = setup({ backfillResult: { threadKey: POST, incomplete: true } });
     fixture.worker.refreshConversation(POST);
     await vi.waitFor(() => expect(fixture.conversationRecheck.scheduleSoon).toHaveBeenCalledWith("ap", POST));
+  });
+
+  it("schedules a retained public continuation by the verified root, not the input reply", async () => {
+    const fixture=setup({backfillResult:{threadKey:POST,truncated:true,continuationPending:true}});
+    fixture.worker.refreshConversation("https://other.example/reply");
+    await vi.waitFor(()=>expect(fixture.conversationRecheck.scheduleSoon).toHaveBeenCalledWith("ap",POST));
+    expect(fixture.conversationRecheck.scheduleSoon).not.toHaveBeenCalledWith("ap","https://other.example/reply");
   });
 
   it("takes a deleted post out of search when Memory knows whose it was", async () => {
@@ -475,3 +483,4 @@ describe("stories announced by other servers", () => {
     expect(queue.enqueueInbound).toHaveBeenCalledOnce();
   });
 });
+
