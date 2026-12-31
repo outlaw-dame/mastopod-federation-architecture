@@ -21,7 +21,9 @@ function makeQueue() {
     ack: vi.fn().mockResolvedValue(undefined),
     moveToDlq: vi.fn().mockResolvedValue(undefined),
     isDomainBlocked: vi.fn().mockResolvedValue(false),
-    // Routing/authority test: use the exact actor profile from the existing\n    // loader cache; do not let a reserved example domain cause DNS/HTTP timing.\n    getCachedActorDoc: vi.fn(async (uri: string) => ({ id: uri, type: "Person" })),
+    // Routing/authority test: use the exact actor profile from the existing
+    // loader cache; do not let a reserved example domain cause DNS/HTTP timing.
+    getCachedActorDoc: vi.fn(async (uri: string) => ({ id: uri, type: "Person" })),
     cacheActorDoc: vi.fn().mockResolvedValue(undefined),
     getClaimIdleTimeMs: () => 60_000,
   } as any;
