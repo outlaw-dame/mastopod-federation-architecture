@@ -15,6 +15,13 @@ jobs:
   crash:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        broker:
+          - { version: '9.1.4', image: 'valkey/valkey:9.1.4-alpine@sha256:56729e68bdda139cbd3f6a2538683dc3523325fc5711ea1a379938f1b37893f0' }
+          - { version: '9.1.5', image: 'valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc' }
+    name: crash (${{ matrix.broker.version }})
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,7 +44,7 @@ jobs:
           volume=media-owner-aof-proof-data
           trap 'docker rm -f "$name" >/dev/null 2>&1 || true; docker volume rm "$volume" >/dev/null 2>&1 || true' EXIT
           docker volume create "$volume"
-          docker run -d --name "$name" -p 127.0.0.1:16379:6379 -v "$volume:/data" valkey/valkey:9.1.4-alpine valkey-server --dir /data --save "" --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
+          docker run -d --name "$name" -p 127.0.0.1:16379:6379 -v "$volume:/data" "${{ matrix.broker.image }}" valkey-server --dir /data --save "" --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
           wait_ready() {
             for delay in 1 2 4 8; do
               if docker exec "$name" valkey-cli ping | grep -qx PONG; then return 0; fi
@@ -46,10 +53,12 @@ jobs:
             return 1
           }
           wait_ready
+          docker exec "$name" valkey-cli info server | tr -d '\r' | grep -qx 'valkey_version:${{ matrix.broker.version }}'
           npx tsx scripts/proofOwnerRetryAof.ts prepare
           docker kill --signal KILL "$name"
           test "$(docker inspect --format '{{.State.ExitCode}}' "$name")" = 137
           docker start "$name"
           wait_ready
+          docker exec "$name" valkey-cli info server | tr -d '\r' | grep -qx 'valkey_version:${{ matrix.broker.version }}'
           npx tsx scripts/proofOwnerRetryAof.ts verify
           npx tsx scripts/proofMediaQueueMemory.ts
