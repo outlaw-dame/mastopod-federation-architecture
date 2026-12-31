@@ -9,6 +9,9 @@
  *   { "accounts": [{ "actorUri": "https://…" }, { "did": "did:plc:…" }] }
  *   → { "results": [{ "actorUri": "https://…", "ok": true }, { "did": "did:plc:…", "ok": false, "reason": "opt_out_tag" }] }
  *
+ * With "allowHiddenFromLoggedOut": true, an ATProto account isn't refused only because it hides from logged-out
+ * viewers. Starter packs ask this way: Bluesky lets anyone add such an account too.
+ *
  * With "show": true, an account that said yes also comes with what to show for it, under "account".
  *
  * "unreadable" means the account could not be checked just now, not that it said no.
@@ -179,10 +182,11 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
     }
     const consent = suggestions.consent;
     const show = body["show"] === true;
+    const allowHiddenFromLoggedOut = body["allowHiddenFromLoggedOut"] === true;
     const results = await inBatches(accounts, CONSENT_CONCURRENCY, async (account) => {
       let answer: ConsentAnswer;
       try {
-        answer = "did" in account ? await consent.checkDid(account.did) : await consent.checkActor(account.actorUri);
+        answer = "did" in account ? await consent.checkDid(account.did, { allowHiddenFromLoggedOut }) : await consent.checkActor(account.actorUri);
       } catch {
         answer = { ok: false, reason: "unreadable" };
       }

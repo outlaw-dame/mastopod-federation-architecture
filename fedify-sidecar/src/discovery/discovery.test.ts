@@ -157,6 +157,21 @@ describe("account consent", () => {
     )).toEqual({ ok: false, reason: "opt_out_tag" });
     expect(await new AccountConsentChecker({ ap: apReader({}), appView: vi.fn(), cache: memoryCache() }).checkDid("did:key:z6Mk")).toEqual({ ok: false, reason: "invalid_did" });
   });
+
+  it("lets an account hidden from logged-out viewers into packs only, and still honours no-search tags and blocks", async () => {
+    const did = "did:plc:abc123";
+    const labels = [{ val: "!no-unauthenticated" }];
+    const checker = (extra: Record<string, unknown> = {}) =>
+      new AccountConsentChecker({ ap: apReader({}), appView: vi.fn(async () => ({ did, handle: "z.example", labels, ...extra })), cache: memoryCache() });
+    const pack = { allowHiddenFromLoggedOut: true };
+    const both = checker();
+    expect(await both.checkDid(did, pack)).toMatchObject({ ok: true, account: { did } });
+    // The kept yes for a pack is not an answer for suggestions, nor the other way round.
+    expect(await both.checkDid(did)).toEqual({ ok: false, reason: "hidden_from_logged_out" });
+    expect(await both.checkDid(did, pack)).toMatchObject({ ok: true });
+    expect(await checker({ description: "#NoSearch" }).checkDid(did, pack)).toEqual({ ok: false, reason: "opt_out_tag" });
+    expect(await checker({ viewer: { blockedBy: true } }).checkDid(did, pack)).toEqual({ ok: false, reason: "blocked" });
+  });
 });
 
 describe("FediDB popular accounts", () => {
@@ -358,6 +373,9 @@ describe("discovery route", () => {
         { did: "did:plc:fine", ok: true },
       ],
     });
+    expect(consent.checkDid).toHaveBeenLastCalledWith("did:plc:fine", { allowHiddenFromLoggedOut: false });
+    await post(auth, { accounts: [{ did: "did:plc:fine" }], allowHiddenFromLoggedOut: true });
+    expect(consent.checkDid).toHaveBeenLastCalledWith("did:plc:fine", { allowHiddenFromLoggedOut: true });
     await app.close();
   });
 });
