@@ -31,6 +31,7 @@ import {
   type AccountConsentChecker,
   type ApReader,
   type AppViewGet,
+  type ConsentAnswer,
   type DiscoveryCache,
 } from "./AccountConsent.js";
 import { onePerPerson } from "./CrossNetwork.js";
@@ -44,8 +45,10 @@ const RESULT_TTL_SECONDS = 10 * 60;
 const CHECK_CONCURRENCY = 8;
 const MAX_JSON_BYTES = 1024 * 1024;
 const SOURCE_TIMEOUT_MS = 2500;
-/** Once accounts have been checked for this long, this many are enough to answer with. The other checks go on. */
-const SOON_MS = 1000;
+/** After this long, this many accounts are enough to answer with. The rest of the search goes on. */
+const SOON_MS = 700;
+/** After this long, the accounts found by then are checked without waiting for the other sources. */
+const FIRST_LOOK_MS = 350;
 const ENOUGH = 5;
 const POPULAR_MATCHES = 3;
 const ACCT = /^@?([a-zA-Z0-9_.-]{1,100})@([a-zA-Z0-9.-]{1,253}\.[a-zA-Z]{2,63})$/u;
@@ -259,6 +262,18 @@ export function alternate<T>(...lists: T[][]): T[] {
   return out;
 }
 
+/** A full fediverse address, an ATProto handle or a DID, rather than words. */
+const typesAddress = (query: string) => ACCT.test(query) || AT_HANDLE.test(query) || DID_PATTERN.test(query);
+
+/** Whom to check, best first: the networks in turn, without accounts under a hiding label. */
+function rank(atLeads: AtActorLead[][], fediverse: string[][], popular: string[] = []): string[] {
+  const hidden = new Set(atLeads.flat().filter((lead) => lead.labels.some((label) => HIDDEN_LABELS.has(label))).map((lead) => lead.did));
+  return alternate(
+    fuseRankings(atLeads.map((leads) => leads.map((lead) => lead.did))).filter((did) => !hidden.has(did)),
+    [...new Set([...popular, ...fuseRankings(fediverse)])],
+  );
+}
+
 export class PeopleSearch {
   /** Searches under way, by key. */
   private readonly running = new Map<string, Promise<PeopleSearchResult>>();
@@ -312,102 +327,122 @@ export class PeopleSearch {
     const now = this.deps.now ?? Date.now;
     const deadline = now() + (this.deps.budgetMs ?? 6000);
     const wanted = size * 2;
-    const [exactAnswer, at, servers, authors, popular] = await Promise.all([
-      // A failed look-up of a typed address (a host or the AppView not answering) is not "no such account": the
-      // result is then partial and not kept, so the same search a moment later can find them.
-      this.exact(query).then(
-        (profile) => ({ ok: true, profile }),
-        (error) => {
-          this.warn("address look-up", error);
-          return { ok: false, profile: null as AccountProfile | null };
-        },
-      ),
-      Promise.allSettled(this.deps.sources.map((source) => source.search(query, Math.min(wanted, 50)))),
-      Promise.allSettled((this.deps.apSources ?? []).map((source) => this.askServer(source, query, Math.min(wanted, 40)))),
-      this.indexedAuthors(query, wanted).then((ids) => ({ ok: true, ids }), (error) => {
-        this.warn("author index", error);
-        return { ok: false, ids: [] as string[] };
-      }),
-      this.popularMatches(query).catch(() => [] as string[]),
-    ]);
-
-    const hidden = new Set<string>();
-    const rankings: string[][] = [];
-    at.forEach((answer, index) => {
-      if (answer.status === "rejected") {
-        this.warn(this.deps.sources[index]!.name, answer.reason);
-        return;
-      }
-      rankings.push(answer.value.map((lead) => lead.did));
-      for (const lead of answer.value) if (lead.labels.some((label) => HIDDEN_LABELS.has(label))) hidden.add(lead.did);
-    });
-    const exact = exactAnswer.profile;
-    const fediverse: string[][] = [];
-    servers.forEach((answer, index) => {
-      if (answer.status === "fulfilled") fediverse.push(answer.value);
-      else this.warn(this.deps.apSources![index]!.name, answer.reason);
-    });
-    const answered = rankings.length + fediverse.length + (authors.ok ? 1 : 0);
-    if (!answered && !exact) throw new PeopleSearchUnavailableError();
-
-    const candidates = alternate(
-      fuseRankings(rankings).filter((did) => !hidden.has(did)),
-      [...new Set([...popular, ...fuseRankings([...fediverse, authors.ids])])],
-    ).filter((id) => id !== exact?.id).slice(0, wanted);
-
-    const found: (FoundPerson | null)[] = new Array(candidates.length).fill(null);
-    const checks: Parameters<typeof networkTotals>[0] = [];
-    let next = 0;
-    let unread = 0;
-    let cutShort = false;
-    let accepted = 0;
-    const peopleSoFar = async (): Promise<FoundPerson[]> => {
-      const people: FoundPerson[] = exact ? [fromProfile(exact)] : [];
+    // Both looks below share these, so nobody is checked twice.
+    const asked = new Map<string, Promise<ConsentAnswer>>();
+    const check = (id: string) => {
+      const known = asked.get(id);
+      if (known) return known;
+      const answer = id.startsWith("did:") ? this.deps.consent.checkDid(id) : this.deps.consent.checkActor(id);
+      asked.set(id, answer);
+      return answer;
+    };
+    const found = new Map<string, FoundPerson>();
+    const inOrder = async (ids: string[], first: FoundPerson[]): Promise<FoundPerson[]> => {
+      const people = [...first];
       const seen = new Set(people.map(identityOf));
-      for (const person of found) {
+      for (const id of ids) {
+        const person = found.get(id);
         if (!person || seen.has(identityOf(person))) continue;
         seen.add(identityOf(person));
         people.push(person);
       }
       return (await this.screened(onePerPerson(people))).slice(0, size);
     };
+    let candidates: string[] = [];
+    let exact: AccountProfile | null = null;
     let due = false;
     let answeredSoon = false;
     const answerSoon = () => {
-      if (!due || answeredSoon || accepted < ENOUGH) return;
+      if (!due || answeredSoon || candidates.filter((id) => found.has(id)).length < ENOUGH) return;
       answeredSoon = true;
       // When this fails the whole answer still comes.
-      peopleSoFar().then((accounts) => soon({ accounts, partial: true }), () => undefined);
+      inOrder(candidates, exact ? [fromProfile(exact)] : []).then((accounts) => soon({ accounts, partial: true }), () => undefined);
     };
-    const timer = setTimeout(() => { due = true; answerSoon(); }, SOON_MS);
-    // In order, stopping once the page is full: a check can cost a request to the account's own server.
-    await Promise.all(Array.from({ length: Math.min(CHECK_CONCURRENCY, candidates.length) }, async () => {
-      while (next < candidates.length && accepted < size) {
-        const index = next++;
-        if (now() >= deadline) { cutShort = true; return; }
-        const id = candidates[index]!;
-        const answer = id.startsWith("did:") ? await this.deps.consent.checkDid(id) : await this.deps.consent.checkActor(id);
-        checks.push({ protocol: id.startsWith("did:") ? "at" : "ap", answer });
-        if (!answer.ok) {
-          if (answer.reason === "unreadable") unread += 1;
-          continue;
-        }
+    const look = async (id: string): Promise<ConsentAnswer> => {
+      const answer = await check(id);
+      if (answer.ok) {
         const { featuredTags: _featured, ...account } = answer.account;
-        found[index] = { ...account, exact: false };
-        accepted += 1;
+        found.set(id, { ...account, exact: false });
         answerSoon();
       }
-    })).finally(() => clearTimeout(timer));
-
-    const allAnswered = answered === this.deps.sources.length + (this.deps.apSources?.length ?? 0) + 1 && exactAnswer.ok;
-    const result: PeopleSearchResult = {
-      accounts: await peopleSoFar(),
-      partial: !allAnswered || cutShort || unread > 0,
+      return answer;
     };
-    this.deps.logger?.info?.("discovery: people search answered", { ...networkTotals(checks), shown: shownByNetwork(result.accounts), partial: result.partial });
-    // Not kept when a source is missing or time ran out, so the next search can do better.
-    if (allAnswered && !cutShort) await this.deps.cache.set(key, JSON.stringify(result), "EX", RESULT_TTL_SECONDS).catch(() => undefined);
-    return result;
+    const soonTimer = setTimeout(() => { due = true; answerSoon(); }, SOON_MS);
+
+    const atLeads: AtActorLead[][] = this.deps.sources.map(() => []);
+    const apLeads: string[][] = (this.deps.apSources ?? []).map(() => []);
+    let allIn = false;
+    // One slow server holds nobody up: who the others found is checked meanwhile. Not for a typed address, whose
+    // account belongs first.
+    const firstLook = setTimeout(() => {
+      if (allIn || typesAddress(query)) return;
+      candidates = rank(atLeads, apLeads).slice(0, CHECK_CONCURRENCY);
+      for (const id of candidates) void look(id).catch(() => undefined);
+    }, FIRST_LOOK_MS);
+    try {
+      const [exactAnswer, at, servers, authors, popular] = await Promise.all([
+        // A failed look-up of a typed address (a host or the AppView not answering) is not "no such account": the
+        // result is then partial and not kept, so the same search a moment later can find them.
+        this.exact(query).then(
+          (profile) => ({ ok: true, profile }),
+          (error) => {
+            this.warn("address look-up", error);
+            return { ok: false, profile: null as AccountProfile | null };
+          },
+        ),
+        Promise.allSettled(this.deps.sources.map((source, index) => source.search(query, Math.min(wanted, 50))
+          .then((leads) => { atLeads[index] = leads; }))),
+        Promise.allSettled((this.deps.apSources ?? []).map((source, index) => this.askServer(source, query, Math.min(wanted, 40))
+          .then((leads) => { apLeads[index] = leads; }))),
+        this.indexedAuthors(query, wanted).then((ids) => ({ ok: true, ids }), (error) => {
+          this.warn("author index", error);
+          return { ok: false, ids: [] as string[] };
+        }),
+        this.popularMatches(query).catch(() => [] as string[]),
+      ]);
+
+      allIn = true;
+      at.forEach((answer, index) => { if (answer.status === "rejected") this.warn(this.deps.sources[index]!.name, answer.reason); });
+      servers.forEach((answer, index) => { if (answer.status === "rejected") this.warn(this.deps.apSources![index]!.name, answer.reason); });
+      exact = exactAnswer.profile;
+      const answered = [...at, ...servers].filter((answer) => answer.status === "fulfilled").length + (authors.ok ? 1 : 0);
+      if (!answered && !exact) throw new PeopleSearchUnavailableError();
+
+      candidates = rank(atLeads, [...apLeads, authors.ids], popular).filter((id) => id !== exact?.id).slice(0, wanted);
+      const checks: Parameters<typeof networkTotals>[0] = [];
+      let next = 0;
+      let unread = 0;
+      let cutShort = false;
+      let accepted = 0;
+      // In order, stopping once the page is full: a check can cost a request to the account's own server.
+      await Promise.all(Array.from({ length: Math.min(CHECK_CONCURRENCY, candidates.length) }, async () => {
+        while (next < candidates.length && accepted < size) {
+          const index = next++;
+          if (now() >= deadline) { cutShort = true; return; }
+          const id = candidates[index]!;
+          const answer = await look(id);
+          checks.push({ protocol: id.startsWith("did:") ? "at" : "ap", answer });
+          if (!answer.ok) {
+            if (answer.reason === "unreadable") unread += 1;
+            continue;
+          }
+          accepted += 1;
+        }
+      }));
+
+      const allAnswered = answered === this.deps.sources.length + (this.deps.apSources?.length ?? 0) + 1 && exactAnswer.ok;
+      const result: PeopleSearchResult = {
+        accounts: await inOrder(candidates, exact ? [fromProfile(exact)] : []),
+        partial: !allAnswered || cutShort || unread > 0,
+      };
+      this.deps.logger?.info?.("discovery: people search answered", { ...networkTotals(checks), shown: shownByNetwork(result.accounts), partial: result.partial });
+      // Not kept when a source is missing or time ran out, so the next search can do better.
+      if (allAnswered && !cutShort) await this.deps.cache.set(key, JSON.stringify(result), "EX", RESULT_TTL_SECONDS).catch(() => undefined);
+      return result;
+    } finally {
+      clearTimeout(soonTimer);
+      clearTimeout(firstLook);
+    }
   }
 
   /** A server this one blocks is never asked, and has nobody to add. */

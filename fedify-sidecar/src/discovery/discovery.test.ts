@@ -127,6 +127,20 @@ describe("account consent", () => {
     expect(failing.fetch).toHaveBeenCalledTimes(2);
   });
 
+  it("knows an ATProto account that is gone from one that could not be read", async () => {
+    const did = "did:plc:abc123";
+    const answering = (message: string) => {
+      const get = vi.fn(async () => { throw new Error(message); });
+      return { get, checker: new AccountConsentChecker({ ap: apReader({}), appView: get, cache: memoryCache() }) };
+    };
+    const gone = answering("HTTP 400 from public.api.bsky.app");
+    expect(await gone.checker.checkDid(did)).toEqual({ ok: false, reason: "gone" });
+    await gone.checker.checkDid(did);
+    expect(gone.get).toHaveBeenCalledTimes(1);
+    const busy = answering("HTTP 429 from public.api.bsky.app");
+    expect(await busy.checker.checkDid(did)).toEqual({ ok: false, reason: "unreadable" });
+  });
+
   it("checks ATProto profiles: logged-out label, bio and pinned post", async () => {
     const did = "did:plc:abc123";
     const profile = (extra: Record<string, unknown> = {}) => ({ did, handle: "z.bsky.social", displayName: "Z", description: "Music", ...extra });
