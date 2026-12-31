@@ -165,8 +165,9 @@ jobs:
             remote_version: WAFRN main of 2026-12-26 (codeberg.org/wafrn/wafrn-backend sha256:8223bc91c926d2d8508fc0fec13ca47858e22fed28a00758bff8270ed0f94958)
     env:
       FEDERATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      # ActivityPods master of 2026-12-31, with activity-pods #884 and #886 (Mitra and other strict servers can read a Pod's actor).
-      ACTIVITYPODS_SHA: '56a0e12201eddf330c37af9a01883d821631d197'
+      # ActivityPods of 2026-12-31, the head of activity-pods #890: with #884 and #886 (Mitra and other strict servers can
+      # read a Pod's actor), #889 (sign-up without w3id.org) and #890 (new threads reach Akkoma).
+      ACTIVITYPODS_SHA: 'ebd16a024c8e1cfe80500f62d8dcc99b2f6f463f'
       PIXELFED_SHA: 'e33026a9e5334d2c124a7321f8b15d4329b8961f'
       PIXELFED_IMAGE: ap-pixelfed:e33026a9e5334d2c124a7321f8b15d4329b8961f
       COMPOSE_FILE: fedify-sidecar/interop/ap/docker-compose.ap-interop.yml
