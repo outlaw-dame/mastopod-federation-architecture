@@ -15,7 +15,7 @@
  *   number of pages), since nothing else points at them. Members the public AppView leaves out of the list asked not
  *   to be shown in it (app.bsky.graph.referencelistoptout) or are gone, so they are left out here too.
  *
- * A pack may be asked for by its web page (bsky.app/starter-pack/…, a Mastodon, Pixelfed or Loops page): the answer
+ * A pack may be asked for by its web page (bsky.app/starter-pack/…, the short link Bluesky's share button gives, a Mastodon, Pixelfed or Loops page): the answer
  * names the pack's own address, read again from there, so a page can't speak for a pack on another server.
  *
  * Someone's bridged copy (Bridgy Fed) is shown as the person's own account, on whichever network that is, once.
@@ -54,6 +54,8 @@ const STARTERPACK_URI = new RegExp(`^at://${DID}/${STARTERPACK.replace(/\./g, '\
 const LIST_URI = new RegExp(`^at://${DID}/${LIST.replace(/\./g, '\\.')}/${RKEY}$`);
 const FEED_URI = /^at:\/\/(did:(?:plc:[a-z2-7]{24}|web:[A-Za-z0-9.%:-]{1,253}))\/app\.bsky\.feed\.generator\/[A-Za-z0-9._~:-]{1,512}$/;
 const BLUESKY_PAGE = /^\/(?:starter-pack|start)\/([^/]{1,300})\/([A-Za-z0-9._~:-]{1,512})\/?$/;
+/** What a short link's code looks like: go.bsky.app/<code>, which bsky.app shows as /starter-pack-short/<code>. */
+const SHORT_CODE = /^[A-Za-z0-9]{1,64}$/;
 const MEMBER_DID = /^did:(?:plc:[a-z2-7]{24}|web:[A-Za-z0-9.%:-]{1,253})$/;
 const CID = /^[a-z0-9]{8,128}$/;
 
@@ -142,6 +144,8 @@ export interface RemoteStarterPackReaderDeps {
   listOriginRecords?: (did: string, collection: string, options: { cursor?: string; limit?: number }) => Promise<ListPage>;
   /** The DID a handle belongs to, for packs named by their page on bsky.app. */
   resolveHandle?: (handle: string) => Promise<string | null>;
+  /** Where a Bluesky short link leads (blueskyShortLink); null when there is no such link. Throws when it cannot be asked now. */
+  shortLink?: (code: string) => Promise<string | null>;
   /** The public AppView, which leaves out members who asked not to be shown in the list. */
   appView?: (method: string, params: Record<string, string | string[]>) => Promise<unknown>;
   /** Which accounts are bridged copies, with the person's own account (OriginalAccounts). */
@@ -171,6 +175,31 @@ async function readLeft(cache: RemoteStarterPackReaderCache, listUri: string): P
 }
 
 const REFUSED_FETCH = new Set(['invalid-url', 'invalid-request', 'unsafe-target', 'domain-blocked', 'policy', 'unsupported-type', 'too-large', 'insecure-redirect', 'too-many-redirects', 'too-many-authors']);
+
+/** The code of a Bluesky short link, or null when the address is none. */
+function shortCodeOf(url: URL): string | null {
+  if (url.protocol !== 'https:') return null;
+  const path = url.pathname.replace(/\/$/, '');
+  const code = url.hostname === 'go.bsky.app' ? path.slice(1)
+    : url.hostname === 'bsky.app' && path.startsWith('/starter-pack-short/') ? path.slice('/starter-pack-short/'.length)
+      : '';
+  return SHORT_CODE.test(code) ? code : null;
+}
+
+/** Asks Bluesky's link service where a short link leads, as its own app does. Only the code is sent. */
+export function blueskyShortLink(userAgent: string, fetchImpl: typeof fetch = fetch): (code: string) => Promise<string | null> {
+  return async (code) => {
+    const response = await fetchImpl(`https://go.bsky.app/${code}`, {
+      headers: { accept: 'application/json', 'user-agent': userAgent },
+      redirect: 'error',
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (response.status === 404) return null;
+    if (!response.ok) throw new Error(`go.bsky.app answered ${response.status}`);
+    const body = await response.json() as { url?: unknown } | null;
+    return typeof body?.url === 'string' && body.url.length <= 2_048 ? body.url : null;
+  };
+}
 
 export class RemoteStarterPackReader {
   public constructor(private readonly deps: RemoteStarterPackReaderDeps) {}
@@ -218,10 +247,23 @@ export class RemoteStarterPackReader {
     return { state: 'found', pack: { ...pack, members, memberCount: pack.memberCount - (pack.members.length - members.length) } };
   }
 
-  /** The at:// address behind a starter pack's page on bsky.app; any other address as it is. Null: nobody has that handle. */
+  /**
+   * The at:// address behind a starter pack's page or short link; any other address as it is. Null: nobody has that
+   * handle, or the link leads to no pack.
+   */
   private async packOfPage(address: string): Promise<string | null> {
     if (!URL.canParse(address)) return address;
-    const url = new URL(address);
+    let url = new URL(address);
+    const code = shortCodeOf(url);
+    if (code) {
+      if (!this.deps.shortLink) throw new RemotePackUnavailableError('short links cannot be looked up here');
+      const target = await this.deps.shortLink(code).catch((error: unknown) => {
+        throw new RemotePackUnavailableError(error instanceof Error ? error.message : String(error));
+      });
+      if (!target || !URL.canParse(target)) return null;
+      url = new URL(target);
+      if (url.hostname !== 'bsky.app' || !BLUESKY_PAGE.test(url.pathname)) return null;
+    }
     const page = url.protocol === 'https:' && url.hostname === 'bsky.app' ? BLUESKY_PAGE.exec(url.pathname) : null;
     if (!page) return address;
     let actor: string;

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { noteListLeft, RemotePackUnavailableError, RemoteStarterPackReader } from './RemoteStarterPackReader.js';
+import { blueskyShortLink, noteListLeft, RemotePackUnavailableError, RemoteStarterPackReader } from './RemoteStarterPackReader.js';
 
 const CREATOR = 'did:plc:creatoraaaaaaaaaaaaaaaaa';
 const MEMBER_A = 'did:plc:memberaaaaaaaaaaaaaaaaaa';
@@ -163,6 +163,29 @@ describe('who Bluesky shows in a pack', () => {
       expect(await reader.read(page)).toMatchObject({ state: 'found', pack: { uri: PACK_URI } });
     }
     expect(await reader.read('https://bsky.app/starter-pack/nobody.example/3kpack')).toEqual({ state: 'absent' });
+  });
+
+  it('opens a pack by the short link Bluesky shares', async () => {
+    const shortLink = vi.fn(async (code: string) => ({
+      aB3xYz: `https://bsky.app/start/${CREATOR}/3kpack?ref=x`, other: 'https://bsky.app/profile/creator.example', evil: `https://evil.example/start/${CREATOR}/3kpack`,
+    } as Record<string, string>)[code] ?? null);
+    const reader = new RemoteStarterPackReader(atDeps({ shortLink }) as never);
+    for (const link of ['https://go.bsky.app/aB3xYz', 'https://go.bsky.app/aB3xYz/', 'https://bsky.app/starter-pack-short/aB3xYz']) {
+      expect(await reader.read(link)).toMatchObject({ state: 'found', pack: { uri: PACK_URI } });
+    }
+    for (const code of ['other', 'evil', 'gone']) expect(await reader.read(`https://go.bsky.app/${code}`)).toEqual({ state: 'absent' });
+    const down = new RemoteStarterPackReader(atDeps({ shortLink: async () => { throw new Error('down'); } }) as never);
+    await expect(down.read('https://go.bsky.app/aB3xYz')).rejects.toBeInstanceOf(RemotePackUnavailableError);
+  });
+
+  it('asks the link service as the Bluesky app does', async () => {
+    const answers = [Response.json({ url: 'https://bsky.app/start/x/y' }), new Response('{}', { status: 404 }), new Response('', { status: 503 })];
+    const fetchImpl = vi.fn(async () => answers.shift()!);
+    const ask = blueskyShortLink('test', fetchImpl as never);
+    expect(await ask('abc')).toBe('https://bsky.app/start/x/y');
+    expect(await ask('abc')).toBeNull();
+    await expect(ask('abc')).rejects.toThrow('503');
+    expect(fetchImpl).toHaveBeenCalledWith('https://go.bsky.app/abc', expect.objectContaining({ headers: expect.objectContaining({ accept: 'application/json' }) }));
   });
 });
 

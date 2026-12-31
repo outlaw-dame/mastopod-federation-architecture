@@ -285,7 +285,14 @@ export class AccountConsentChecker {
   }
 
   private async readAtProfile(did: string): Promise<ConsentAnswer> {
-    const profile = record(await this.deps.appView("app.bsky.actor.getProfile", { actor: did }));
+    let profile: Record<string, unknown> | null;
+    try {
+      profile = record(await this.deps.appView("app.bsky.actor.getProfile", { actor: did }));
+    } catch (error) {
+      // The AppView answers 400 for an account that was deleted, deactivated or taken down.
+      if (error instanceof Error && /^HTTP 400\b/u.test(error.message)) return { ok: false, reason: "gone" };
+      throw error;
+    }
     if (!profile || profile["did"] !== did) return { ok: false, reason: "unreadable" };
     const labels = asArray(profile["labels"]).map((label) => record(label)?.["val"]);
     if (labels.includes(NO_UNAUTHENTICATED)) return { ok: false, reason: "hidden_from_logged_out" };
