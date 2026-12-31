@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { ConversationRecheck } from "./ConversationRecheck.js";
+import { ConversationRecheck, recheckCooldown } from "./ConversationRecheck.js";
 
 /** Stand-in for the scheduler scripts, over maps; real Valkey is covered separately. */
 function fakeRedis() {
@@ -160,6 +160,38 @@ describe("conversation recheck", () => {
     await running;
     expect(redis.zsets.get("conversation-recheck:v2:due:ap")?.size).toBe(0);
     expect(await b.pollOnce()).toBe(0);
+  });
+
+  it("defers a recovered cooldown-skipped job past the 900-second claim before its final attempt", async () => {
+    let now = 0;
+    const redis = fakeRedis();
+    const a = new ConversationRecheck(redis, { delaySeconds: 1, now: () => now });
+    const b = new ConversationRecheck(redis, { delaySeconds: 1, now: () => now });
+    let finish!: (value: null) => void;
+    let began!: () => void;
+    const started = new Promise<void>(resolve => { began = resolve; });
+    a.register("ap", async () => { began(); return new Promise<null>(resolve => { finish = resolve; }); });
+    let completed = 0;
+    b.register("ap", async () => {
+      if (now < 902_000) return recheckCooldown(900);
+      completed++;
+      return true;
+    });
+    await a.schedule("ap", "https://x.example/cooldown-recovery");
+    now = 2000;
+    const running = a.pollOnce();
+    await started;
+    now += 121_000;
+    expect(await b.pollOnce()).toBe(1); // attempt 2 encounters the abandoned claim
+    finish(null);
+    await running;
+    now += 600_000;
+    expect(await b.pollOnce()).toBe(0); // do not spend attempt 3 at t=723s
+    expect(completed).toBe(0);
+    now += 300_001;
+    expect(await b.pollOnce()).toBe(1);
+    expect(completed).toBe(1);
+    expect(redis.zsets.get("conversation-recheck:v2:due:ap")?.size).toBe(0);
   });
 
   it("bounds recovery after recurrent worker loss", async () => {

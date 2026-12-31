@@ -243,7 +243,7 @@ describe("ConversationBackfillService", () => {
 
     await service.trigger({ postId: ROOT, includeNewThreads: true }, sink);
     const first = requests.length;
-    expect(await service.trigger({ postId: ROOT, includeNewThreads: true }, sink)).toMatchObject({ published: 0, skippedCooldown: true });
+    expect(await service.trigger({ postId: ROOT, includeNewThreads: true }, sink)).toMatchObject({ published: 0, skippedCooldown: true, cooldownRetrySeconds: 900 });
     // Second trigger: the root is known (no request) and the thread is in cooldown.
     expect(requests.length).toBe(first);
 

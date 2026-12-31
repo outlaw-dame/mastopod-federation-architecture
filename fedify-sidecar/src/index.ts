@@ -2939,11 +2939,14 @@ async function main() {
       };
       const bridgedCopies = new RedisBridgedCopyStore(remoteFetchCacheRedis as any);
       const boundedQueue = queue;
+      // Counts fallback and bridge-list reads share the existing cap, rather
+      // than buying another per-host budget for a missing AP count.
+      const publicStatusList = outsideList(userAgent, profileScreen,
+        // Mastodon allows 300 requests in five minutes. All replicas together stay below that.
+        (host) => boundedQueue.checkDomainRateLimit(`bridged-lists:${host}`, 50, 60), logger);
       const bridgedReactions = new BridgedReactions({
         appView: discoveryAppView(process.env, userAgent),
-        getList: outsideList(userAgent, profileScreen,
-          // Mastodon allows 300 requests in five minutes. All replicas together stay below that.
-          (host) => boundedQueue.checkDomainRateLimit(`bridged-lists:${host}`, 50, 60), logger),
+        getList: publicStatusList,
         cache: remoteFetchCacheRedis as any,
         onError: (error) => logger.warn("bridged reactions: could not be read", { error: error instanceof Error ? error.message : String(error) }),
       });
@@ -2957,6 +2960,7 @@ async function main() {
         }),
         redis: remoteFetchCacheRedis as any,
         isOurs,
+        statusGet: publicStatusList,
         bridged: { copies: bridgedCopies, reactions: bridgedReactions },
         pass: async (post, counts) => (await inboundWorker?.passOwnPost(post, counts, { onlyIfKnown: true })) ?? false,
         gone: async (uri) => { await inboundWorker?.passGone(uri); },

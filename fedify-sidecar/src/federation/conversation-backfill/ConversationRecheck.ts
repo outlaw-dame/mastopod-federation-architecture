@@ -21,8 +21,16 @@
 import { createHash } from "node:crypto";
 
 export type RecheckProtocol = "ap" | "at";
-/** Returns null when the backfill was busy and could not run (the post is tried again later). */
+/** Returns null when busy, or an explicit bounded delay for an existing thread cooldown. */
 export type RecheckHandler = (id: string) => Promise<unknown>;
+export interface RecheckCooldown { kind: "thread-cooldown"; retryAfterSeconds: number }
+export const recheckCooldown = (retryAfterSeconds: number): RecheckCooldown => ({ kind: "thread-cooldown", retryAfterSeconds });
+function cooldownOf(result: unknown): number | null {
+  if (!result || typeof result !== "object") return null;
+  const value = result as Partial<RecheckCooldown>;
+  return value.kind === "thread-cooldown" && typeof value.retryAfterSeconds === "number" &&
+    Number.isSafeInteger(value.retryAfterSeconds) && value.retryAfterSeconds > 0 ? value.retryAfterSeconds : null;
+}
 
 export interface ConversationRecheckRedis {
   eval(script: string, numKeys: number, ...args: (string | number)[]): Promise<unknown>;
@@ -212,8 +220,15 @@ export class ConversationRecheck {
           }, LEASE_MS / 3);
           heartbeat.unref?.();
           let outcome: "busy" | "run" | "failed" = "failed";
+          let delaySeconds = this.options.retryDelaySeconds ?? 600;
           try {
-            outcome = (await handler(id)) === null ? "busy" : "run";
+            const result = await handler(id);
+            const cooldown = cooldownOf(result);
+            outcome = result === null || cooldown !== null ? "busy" : "run";
+            // Crash recovery can occur before the 15-minute thread claim
+            // expires. Do not spend the final attempt on another guaranteed
+            // cooldown skip: wait at least the configured claim duration.
+            if (cooldown !== null) delaySeconds = Math.max(delaySeconds, cooldown);
           } catch (error) {
             this.options.logger?.warn("conversation recheck: backfill failed", { error: error instanceof Error ? error.message : String(error) });
           } finally {
@@ -224,7 +239,7 @@ export class ConversationRecheck {
           const settledAt = this.now();
           const retry = outcome === "busy" && tries < MAX_TRIES ? `${tries + 1}${soon} ${id}` : "";
           const settled = await this.redis.eval(SETTLE, 1, queue, member, expires, settledAt,
-            retry, settledAt + (this.options.retryDelaySeconds ?? 600) * 1000);
+            retry, settledAt + delaySeconds * 1000);
           if (Number(settled) === 1) this.options.onEvent?.(outcome);
         }
       }

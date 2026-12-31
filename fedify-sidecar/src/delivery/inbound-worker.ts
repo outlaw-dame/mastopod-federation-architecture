@@ -48,10 +48,10 @@ import type {
   ConversationBackfillSink,
   VerifiedOriginPost,
 } from "../federation/conversation-backfill/ConversationBackfillService.js";
-import { verifyOriginPost } from "../federation/conversation-backfill/ConversationBackfillService.js";
+import { DEFAULT_CONVERSATION_BACKFILL_LIMITS, verifyOriginPost } from "../federation/conversation-backfill/ConversationBackfillService.js";
 import type { PodCounts } from "../discovery/CountsRefresh.js";
 import { extractQuoteUri, readOriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
-import type { ConversationRecheck } from "../federation/conversation-backfill/ConversationRecheck.js";
+import { recheckCooldown, type ConversationRecheck } from "../federation/conversation-backfill/ConversationRecheck.js";
 import type { OriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
 import type { OriginReconciliationService } from "../federation/origin-reconciliation/OriginReconciliationService.js";
 import type { MRFAdminStore } from "../admin/mrf/store.js";
@@ -784,7 +784,8 @@ export class InboundWorker {
         // Cooldown is a deferral rather than successful completion. Retry
         // transient incomplete passes under the existing bounded recheck
         // policy, but do not repeatedly restart budget-truncated page chains.
-        return result?.skippedCooldown || (result?.incomplete && !result.truncated) ? null : result;
+        if (result?.skippedCooldown) return recheckCooldown(result.cooldownRetrySeconds ?? DEFAULT_CONVERSATION_BACKFILL_LIMITS.threadCooldownSeconds);
+        return result?.incomplete && !result.truncated ? null : result;
       });
     }
   }

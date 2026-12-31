@@ -217,6 +217,8 @@ export interface ConversationBackfillResult {
   incomplete: boolean;
   /** This attempt could not acquire the existing per-thread cooldown claim. */
   skippedCooldown: boolean;
+  /** On a cooldown skip, wait at least this long before spending another queued attempt. */
+  cooldownRetrySeconds?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -864,6 +866,7 @@ export class ConversationBackfillService {
       truncated: pass.truncated,
       incomplete: pass.incomplete || pass.unresolvedPost,
       skippedCooldown,
+      ...(skippedCooldown ? { cooldownRetrySeconds: this.limits.threadCooldownSeconds } : {}),
     };
   }
 

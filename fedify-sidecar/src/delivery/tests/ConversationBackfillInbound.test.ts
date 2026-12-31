@@ -71,7 +71,7 @@ function setup(opts: {
   memoryWebhookUrl?: string;
   backfill?: boolean;
   threadKey?: string;
-  backfillResult?: { threadKey: string; incomplete?: boolean; truncated?: boolean; skippedCooldown?: boolean };
+  backfillResult?: { threadKey: string; incomplete?: boolean; truncated?: boolean; skippedCooldown?: boolean; cooldownRetrySeconds?: number };
   unaddressedPacks?: { observe: (activity: any, actor: string) => Promise<void> };
   stories?: { receive: (activity: any, actor: string) => Promise<{ success: boolean; error?: string } | null> };
 } = {}) {
@@ -203,7 +203,7 @@ describe("Inbound worker — conversation backfill", () => {
 
   it("defers transient and cooldown-skipped rechecks without retrying truncated page chains", async () => {
     for (const [flags, retry] of [
-      [{ skippedCooldown: true }, true],
+      [{ skippedCooldown: true, cooldownRetrySeconds: 900 }, true],
       [{ incomplete: true, truncated: false }, true],
       [{ incomplete: true, truncated: true }, false],
       [{ incomplete: false, truncated: false }, false],
@@ -211,7 +211,9 @@ describe("Inbound worker — conversation backfill", () => {
       const result = { threadKey: POST, ...flags };
       const fixture = setup({ backfillResult: result });
       const handler = fixture.conversationRecheck.register.mock.calls[0][1];
-      expect(await handler(POST)).toEqual(retry ? null : result);
+      expect(await handler(POST)).toEqual("skippedCooldown" in flags
+        ? { kind: "thread-cooldown", retryAfterSeconds: 900 }
+        : retry ? null : result);
     }
     const fixture = setup({ backfillResult: { threadKey: POST, incomplete: true } });
     fixture.worker.refreshConversation(POST);
