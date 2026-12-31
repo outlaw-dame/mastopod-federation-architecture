@@ -71,7 +71,8 @@ COPY --chown=www-data:www-data src/ /var/www/html/
 RUN composer install --no-dev --prefer-dist --no-interaction --no-progress && composer check-platform-reqs --no-dev \
  && cp htaccess.dist .htaccess && mkdir -p store cache/smarty3 \
  && chown -R www-data:www-data store cache && chmod 700 store cache
-COPY PrepareNativeAuthority.php /opt/forte-proof/PrepareNativeAuthority.php
+RUN install -d -m 0755 /opt/forte-proof
+COPY --chmod=0444 PrepareNativeAuthority.php /opt/forte-proof/PrepareNativeAuthority.php
 DOCKER
 cat > "$work/apache.conf" <<'APACHE'
 <VirtualHost *:443>
@@ -176,6 +177,7 @@ ready_https
 step native-db-and-account-post-bootstrap
 # PHP emits only explicit fixture labels or sanitized exception class/file/line.
 # Preserve original stdout privately for exact JSON, never echo it on failure.
+docker exec --user www-data "$app" sh -ec 'test -x /opt/forte-proof && test -r /opt/forte-proof/PrepareNativeAuthority.php && test -r /var/www/html/boot.php && test -r /var/www/html/.htconfig.php; printf "native www-data fixture and startup files readable\\n"'
 docker exec --user www-data "$app" php -l /opt/forte-proof/PrepareNativeAuthority.php
 docker exec --user www-data -e FORTE_MANAGED_FIXTURE=disposable-confirmed "$app" php /opt/forte-proof/PrepareNativeAuthority.php > "$work/public/manifest.json"
 step native-public-manifest-parse
