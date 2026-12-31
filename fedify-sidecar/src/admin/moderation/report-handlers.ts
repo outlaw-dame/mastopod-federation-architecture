@@ -309,6 +309,14 @@ function buildRetryCanonicalEvent(
   };
 }
 
+/** Longer than every delivery attempt together takes: no news by then means it was lost, as in a restart. */
+const STUCK_AFTER_MS = 12 * 60 * 60 * 1000;
+
+function isStuck(state: { lastAttemptAt?: string }, now: string): boolean {
+  const last = Date.parse(state.lastAttemptAt ?? "");
+  return Number.isFinite(last) && Date.parse(now) - last >= STUCK_AFTER_MS;
+}
+
 async function runActivityPubRetry(
   caseRecord: ModerationCase,
   requestId: string,
@@ -317,7 +325,7 @@ async function runActivityPubRetry(
   service: Pick<ActivityPubReportForwardingService, "handleCanonicalEvent">,
 ): Promise<ReportForwardingRetryResult> {
   const existingState = caseRecord.forwarding?.activityPub;
-  if (existingState?.status === "pending" || existingState?.status === "queued") {
+  if ((existingState?.status === "pending" || existingState?.status === "queued") && !isStuck(existingState, observedAt)) {
     return {
       status: "pending",
       canonicalIntentId: existingState.canonicalIntentId,
@@ -359,7 +367,7 @@ async function runAtprotoRetry(
   service: Pick<AtprotoReportForwardingService, "handleCanonicalEvent">,
 ): Promise<ReportForwardingRetryResult> {
   const existingState = caseRecord.forwarding?.atproto;
-  if (existingState?.status === "pending") {
+  if (existingState?.status === "pending" && !isStuck(existingState, observedAt)) {
     return {
       status: "pending",
       canonicalIntentId: existingState.canonicalIntentId,

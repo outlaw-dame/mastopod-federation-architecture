@@ -314,8 +314,9 @@ export class ActivityPubReportForwardingService {
         id: activityId,
         type: "Flag",
         actor: moderationActorUri,
+        // Addressed to nobody, as Mastodon's is: a server that files what it gets by recipient would show the report to
+        // the very person it is about.
         object: resolvedSubject.flagObjectIds,
-        to: [resolvedSubject.targetActorUri],
         published: new Date().toISOString(),
         ...(flagContent ? { content: flagContent } : {}),
       };
@@ -517,21 +518,31 @@ export class ActivityPubReportForwardingService {
       caseRecord.subject.object.activityPubObjectId
       ?? safeOptionalActivityPubUrl(caseRecord.subject.object.canonicalUrl)
       ?? null;
-    let targetActorUri = safeOptionalActivityPubUrl(caseRecord.subject.owner?.activityPubActorUri) ?? null;
+    const statedActorUri = safeOptionalActivityPubUrl(caseRecord.subject.owner?.activityPubActorUri) ?? null;
+    let targetActorUri: string | null = null;
     let resolvedObjectUrl = fallbackObjectUrl;
 
-    if (!targetActorUri) {
-      if (!fallbackObjectUrl) {
-        throw new ActivityPubReportForwardingError(
-          "Reported ActivityPub object is missing both an owner actor URI and a resolvable object URI",
-          { retryable: false },
-        );
-      }
-
-      const objectDocument = await this.fetchActivityPubDocument(fallbackObjectUrl);
-      targetActorUri = extractObjectOwnerActorUri(objectDocument.document);
-      resolvedObjectUrl = extractObjectId(objectDocument.document) ?? resolvedObjectUrl;
+    if (!fallbackObjectUrl && !statedActorUri) {
+      throw new ActivityPubReportForwardingError(
+        "Reported ActivityPub object is missing both an owner actor URI and a resolvable object URI",
+        { retryable: false },
+      );
     }
+
+    // The post says who wrote it. The author an app gives counts only when the post can't be read (deleted, or not
+    // public), so that nobody is accused of someone else's post.
+    if (fallbackObjectUrl) {
+      try {
+        const { document } = await this.fetchActivityPubDocument(fallbackObjectUrl);
+        const author = extractObjectOwnerActorUri(document);
+        // A server speaks for its own accounts only.
+        if (author && new URL(author).host === new URL(fallbackObjectUrl).host) targetActorUri = author;
+        resolvedObjectUrl = extractObjectId(document) ?? resolvedObjectUrl;
+      } catch (error) {
+        if (!statedActorUri) throw error;
+      }
+    }
+    targetActorUri ??= statedActorUri;
 
     if (!targetActorUri) {
       throw new ActivityPubReportForwardingError(
@@ -655,13 +666,14 @@ export class ActivityPubReportForwardingService {
     };
   }
 
+  /** The server's own inbox before the reported person's: on some servers people can read all that comes to theirs. */
   private extractPreferredInbox(document: Record<string, unknown>): string {
-    const inbox = normalizeSafeInboxUrl(document["inbox"]);
-    if (inbox) return inbox;
-
     const endpoints = isRecord(document["endpoints"]) ? document["endpoints"] : null;
     const sharedInbox = normalizeSafeInboxUrl(endpoints?.["sharedInbox"]);
     if (sharedInbox) return sharedInbox;
+
+    const inbox = normalizeSafeInboxUrl(document["inbox"]);
+    if (inbox) return inbox;
 
     throw new ActivityPubReportForwardingError(
       "Resolved ActivityPub actor does not expose a safe inbox",

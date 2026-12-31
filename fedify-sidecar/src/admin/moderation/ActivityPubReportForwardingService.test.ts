@@ -156,7 +156,8 @@ describe("ActivityPubReportForwardingService", () => {
         {
           body: {
             id: "https://remote.example/users/bob",
-            inbox: "https://remote.example/inbox",
+            inbox: "https://remote.example/users/bob/inbox",
+            endpoints: { sharedInbox: "https://remote.example/inbox" },
           },
         },
       ],
@@ -201,13 +202,15 @@ describe("ActivityPubReportForwardingService", () => {
     expect(activity).toMatchObject({
       type: "Flag",
       actor: buildModerationActorUri("local.example"),
-      to: ["https://remote.example/users/bob"],
       object: [
         "https://remote.example/users/bob",
         "https://remote.example/notes/1",
       ],
       content: "Repeated abusive replies",
     });
+    // Neither the reporter nor an address that would put it in the reported person's own inbox.
+    expect(activity.to).toBeUndefined();
+    expect(enqueued.activity).not.toContain("alice");
 
     const updated = await caseStore.getCase("case-1");
     expect(updated?.forwarding?.activityPub).toMatchObject({
@@ -312,6 +315,36 @@ describe("ActivityPubReportForwardingService", () => {
       "https://remote.example/users/owner",
       "https://remote.example/notes/44",
     ]);
+  });
+
+  it.each([
+    ["the author the post names, not the one the app gave", { body: { attributedTo: "https://remote.example/users/owner" } }, "owner"],
+    ["no author who is on another server than the post", { body: { attributedTo: "https://innocent.example/users/x" } }, "stated"],
+    ["the author the app gave when the post is gone", { statusCode: 410 }, "stated"],
+  ])("tells the server about %s", async (_name, answer, expected) => {
+    const post = "https://remote.example/notes/44";
+    const caseStore = new InMemoryCaseStore([
+      makeCase({
+        subject: {
+          kind: "object",
+          object: { canonicalObjectId: post, activityPubObjectId: post },
+          owner: { activityPubActorUri: "https://remote.example/users/stated" },
+          authoritativeProtocol: "ap",
+        },
+        evidenceObjectRefs: [],
+      }),
+    ]);
+    const queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("msg-1") };
+    const actor = `https://remote.example/users/${expected}`;
+    const service = new ActivityPubReportForwardingService(
+      queue as any,
+      caseStore as any,
+      { domain: "local.example" },
+      undefined,
+      makeRequestMock({ [post]: [answer], [actor]: [{ body: { id: actor, inbox: `${actor}/inbox` } }] }) as any,
+    );
+    expect((await service.handleCanonicalEvent(makeEvent() as any)).status).toBe("queued");
+    expect(JSON.parse(queue.enqueueOutboxIntent.mock.calls[0]![0].activity).object).toEqual([actor, post]);
   });
 
   it("records delivered and failed outbound moderation report states", async () => {
