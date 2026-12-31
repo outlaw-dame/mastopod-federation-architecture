@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 const databases = { cache: 0, bull: 1, oidc: 2, general: 3, federation: 4, media: 5 } as const;
 type Role = keyof typeof databases;
 export type ReadCommand = (args: string[]) => Promise<unknown>;
-type LaneKind = "work" | "dlq" | "retry" | "payload";
+type LaneKind = "work" | "dlq" | "retry" | "payload" | "terminal_metadata";
 type Lane = { label: string; key: string; kind: LaneKind };
 
 function federationLanes(): Lane[] {
@@ -34,7 +34,11 @@ function mediaLanes(): Lane[] {
   const lanes: Lane[] = [];
   for (const slug of ["ingest","fetch","process:image","process:video","rendition:video","finalize"]) {
     const key = "media:" + slug;
-    lanes.push({ label: slug, key, kind: "work" }, { label: slug + "_retry", key: key + ":retry", kind: "retry" });
+    lanes.push({ label: slug, key, kind: "work" }, { label: slug + "_retry", key: key + ":retry", kind: "retry" },
+      // A terminal marker describes an already-pending source entry, not a
+      // second job. Its allocated bytes are separate; do not add its count
+      // to the stream backlog or PEL count.
+      { label: slug + "_pending_terminal", key: key + ":pending-terminal", kind: "terminal_metadata" });
   }
   lanes.push({ label: "media_dlq", key: "media:dlq", kind: "dlq" });
   return lanes;
@@ -92,7 +96,7 @@ export async function observeValkeyCapacity(read: ReadCommand, role: Role) {
   for (const lane of known) {
     const type = await safe(["TYPE",lane.key]);
     const memoryBytes = type === "none" ? 0 : numeric(await safe(["MEMORY","USAGE",lane.key,"SAMPLES","5"]));
-    const countCommand = lane.kind === "retry" ? "ZCARD" : lane.kind === "payload" ? "HLEN" : "XLEN";
+    const countCommand = lane.kind === "retry" ? "ZCARD" : (lane.kind === "payload" || lane.kind === "terminal_metadata") ? "HLEN" : "XLEN";
     const count = type === "none" ? 0 : numeric(await safe([countCommand,lane.key]));
     let groups: null | { pending: number | null; lag: number | null; oldestIdAgeMs: number | null; oldestIdIdleMs: number | null }[] = null;
     let groupCount: number | null = null;
