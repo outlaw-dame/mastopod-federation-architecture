@@ -70,9 +70,39 @@ $public = [];
 foreach (['fixturealpha', 'fixturebeta'] as $nick) {
     fixture_phase('native-account-create-'.$nick);
     $credential = bin2hex(random_bytes(24));
-    $result = Account::create(['email'=>$nick.'@forte-managed.test', 'password'=>$credential, 'password2'=>$credential]);
+    $email = $nick.'@forte-managed.test';
+    $result = Account::create(['email'=>$email, 'password'=>$credential, 'password2'=>$credential]);
+    if (!($result['success'] ?? false)) {
+        // Native response includes sensitive credential fields. Emit only fixed
+        // native category labels, never the response/message or raw resolver data.
+        $known = [
+            'required'=>t('Please enter the required information.'),
+            'invite-required'=>t('An invitation is required.') . EOL . t('Invitation could not be verified.') . EOL,
+            'invite-invalid'=>t('Invitation could not be verified.') . EOL,
+            'email-invalid'=>t('Not a valid email address') . EOL,
+            'email-policy'=>t('Your email domain is not among those allowed on this site'),
+            'ip-policy'=>t('Registration is not permitted'),
+            'email-duplicate'=>t('Your email address is already registered at this site.'),
+            'database-insert'=>t('Failed to store account information.')
+        ];
+        $category = array_search($result['message'] ?? null, $known, true);
+        $category = $category === false ? 'unclassified' : $category;
+        $invite = Account::check_invite('');
+        $emailCheck = Account::check_email($email, $_SERVER['REMOTE_ADDR'] ?? '');
+        $passwordCheck = Account::check_password($credential);
+        $count = Account::account_total();
+        $countClass = $count === false ? 'unavailable' : match($count) {0=>'zero', 1=>'one', 2=>'two', default=>'unexpected'};
+        $dns = @dns_get_record('forte-managed.test', DNS_A + DNS_CNAME + DNS_AAAA + DNS_MX);
+        $dnsClass = $dns === false ? 'error' : (count($dns) === 0 ? 'empty' : 'records');
+        $nativeDns = z_dns_check('forte-managed.test', true) ? 'accepted' : 'rejected';
+        fwrite(STDERR, "native account diagnostic: category=$category invite=" . (($invite['error'] ?? true) ? 'rejected' : 'accepted')
+            . ' email=' . (($emailCheck['error'] ?? true) ? 'rejected' : 'accepted')
+            . ' password=' . (($passwordCheck['error'] ?? true) ? 'rejected' : 'accepted')
+            . " account-count=$countClass native-dns=$nativeDns resolver=$dnsClass\n");
+        unset($credential, $result, $invite, $emailCheck, $passwordCheck, $dns, $known);
+        throw new FixtureFailure('native account creation');
+    }
     unset($credential);
-    check_fixture($result['success'] ?? false, 'native account creation');
     $accountId = (int)$result['account']['account_id'];
     unset($result);
     fixture_phase('native-channel-create-'.$nick);
