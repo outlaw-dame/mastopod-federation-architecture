@@ -558,6 +558,10 @@ async function startPod(webId, dataset, remoteActors) {
     async ownerToken() {
       return broker.call('auth.jwt.generateServerSignedToken', { payload: { webId } });
     },
+    // A document of another server, as the Pod reads it for its owner.
+    async read(url) {
+      return broker.call('fediverse-move.fetchDocument', { url, signAs: webId });
+    },
     async query(query) {
       return broker.call('triplestore.query', { query, accept: 'application/json', dataset, webId: 'system' });
     },
@@ -826,7 +830,7 @@ async function main(argv) {
       if (process.env.AP_INTEROP_OLD_POSTS === '1') {
         const handleOf = (uri, name) => `@${name}@${new URL(uri).host}`;
         await runOldPosts({
-          step, needs, state, pod, remote, call, marker, until, webId, dataset,
+          step, needs, state, pod, remote, marker, until, webId, dataset,
           podHandle: handleOf(webId, dataset),
           serverHandle: handleOf(remoteActor, process.env.AP_INTEROP_REMOTE_USERNAME)
         });

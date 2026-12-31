@@ -12,6 +12,7 @@ const { AS_PUBLIC, idOf, asArray } = require('./pod-exchange.cjs');
 const POD_BASE = process.env.AP_FEDERATION_BACKEND_BASE_URL || 'http://127.0.0.1:3000';
 const AP_ACCEPT = 'application/activity+json';
 const PREVIOUSLY = 'http://activitypods.org/ns/core#previously';
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const plain = html => String(html || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
 
 /** A small PNG no other post has. */
@@ -75,16 +76,12 @@ function podRequest(method, uri, { token, body, accept = 'application/json' } = 
   });
 }
 
-async function runOldPosts({ step, needs, state, pod, remote, call, marker, until, podHandle, serverHandle, webId, dataset }) {
+async function runOldPosts({ step, needs, state, pod, remote, marker, until, podHandle, serverHandle, webId, dataset }) {
   const tag = marker('old');
   const texts = { first: `${tag}first with <angles> & #OldPosts`, reply: `${tag}reply`, picture: `${tag}picture`, hidden: `${tag}hidden` };
   const alt = `${tag} a picture`;
-  const apDocument = async uri => {
-    const url = new URL(uri);
-    const res = await call('GET', `${url.pathname}${url.search}`, undefined, { accept: AP_ACCEPT, noAuth: true });
-    if (res.status !== 200 || !res.json) throw new Error(`${uri}: HTTP ${res.status}`);
-    return res.json;
-  };
+  // The original as the Pod reads it, signed: GoToSocial shows nothing to an unsigned request.
+  const originalOf = async name => pod.read(state.old[name]);
   const start = () => podRequest('POST', '/api/old-posts', { token: state.owner, body: { account: state.oldAccount } });
   const importNow = async () => {
     const { json } = await podRequest('GET', '/api/old-posts', { token: state.owner });
@@ -100,7 +97,7 @@ async function runOldPosts({ step, needs, state, pod, remote, call, marker, unti
     return now;
   };
   const copiesOf = async original => {
-    const rows = await pod.query(`SELECT DISTINCT ?post WHERE { ?post <${PREVIOUSLY}> <${original}> }`);
+    const rows = await pod.query(`SELECT DISTINCT ?post WHERE { ?post <${PREVIOUSLY}> <${original}> . FILTER(isIRI(?post)) }`);
     return asArray(rows).map(row => row.post?.value ?? row.post);
   };
 
@@ -132,7 +129,13 @@ async function runOldPosts({ step, needs, state, pod, remote, call, marker, unti
   if (!needs('oldAccount')) return;
 
   await step('old-posts-arrive', async () => {
-    const started = await start();
+    // Mastodon goes on showing the account as it was for a few minutes, so its owner may have to try again.
+    const deadline = Date.now() + 5 * 60_000;
+    let started = await start();
+    while (started.status === 409 && Date.now() < deadline) {
+      await sleep(15_000);
+      started = await start();
+    }
     if (started.status !== 200) throw new Error(`HTTP ${started.status} ${started.bytes.toString('utf8').slice(0, 300)}`);
     state.imported = await finished();
     return state.imported;
@@ -143,9 +146,9 @@ async function runOldPosts({ step, needs, state, pod, remote, call, marker, unti
   await step('old-posts-are-the-same', async () => {
     const wrong = [];
     for (const name of ['first', 'reply', 'picture']) {
-      const original = await apDocument(state.old[name]);
+      const original = await originalOf(name);
       const found = await copiesOf(state.old[name]);
-      if (found.length !== 1) { wrong.push(`${name}: ${found.length} copies`); continue; }
+      if (found.length !== 1) { wrong.push(`${name}: ${found.length} copies ${found.join(' ')}`); continue; }
       [copies[name]] = found;
       const res = await podRequest('GET', copies[name], { accept: AP_ACCEPT });
       const copy = res.json;
@@ -174,7 +177,7 @@ async function runOldPosts({ step, needs, state, pod, remote, call, marker, unti
   });
 
   await step('old-posts-keep-their-numbers', async () => {
-    const original = await apDocument(state.old.first);
+    const original = await originalOf('first');
     const { status, json } = await podRequest('GET', `/api/old-posts/original?post=${encodeURIComponent(copies.first)}`);
     if (status !== 200 || json?.original !== state.old.first) throw new Error(`HTTP ${status} ${JSON.stringify(json)}`);
     const said = original.likes && typeof original.likes === 'object' ? original.likes.totalItems ?? null : null;
@@ -189,7 +192,7 @@ async function runOldPosts({ step, needs, state, pod, remote, call, marker, unti
     if (now.added !== state.imported.added) throw new Error(`${now.added} posts after ${state.imported.added}`);
     for (const name of ['first', 'reply', 'picture']) {
       const found = await copiesOf(state.old[name]);
-      if (found.length !== 1) throw new Error(`${name}: ${found.length} copies`);
+      if (found.length !== 1) throw new Error(`${name}: ${found.length} copies ${found.join(' ')}`);
     }
   });
 
