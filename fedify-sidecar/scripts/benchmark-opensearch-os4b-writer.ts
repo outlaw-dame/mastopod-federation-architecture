@@ -81,8 +81,9 @@ async function run(mode: 'individual' | 'batch', repeat: number) {
   if (Number(count.body.count) !== docs) throw new Error(`${mode} count mismatch ${count.body.count}`);
   const check = await store.get(`ap:https://remote.example/posts/${docs - 1}`);
   if (!check?.text?.includes('kiwi orbit')) throw new Error(`${mode} readback failed`);
+  // A post filed under its own address needs no alias: one per post would never stop growing.
   const alias = await aliases.getByApUri(`https://remote.example/posts/${docs - 1}`);
-  if (alias !== `ap:https://remote.example/posts/${docs - 1}`) throw new Error(`${mode} alias publication failed`);
+  if (alias) throw new Error(`${mode} kept an alias for a post's own address`);
 
   return {
     mode,
