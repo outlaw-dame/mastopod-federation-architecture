@@ -13,6 +13,7 @@
 //               AP_INTEROP_ROUTER_HOST    where the proof router listens (default 127.0.0.1:443)
 //               AP_INTEROP_SKIP           comma-separated steps the server can't do (each is reported as unsupported)
 //               AP_INTEROP_OLD_POSTS      1 to also bring the server's posts into the Pod (prove-old-posts.cjs)
+//               AP_INTEROP_OLD_POSTS_MANY how many more posts to write and bring, timed
 //               AP_INTEROP_OWN_DOMAIN     a domain to use as the Pod account's own (prove-own-domain.cjs)
 //               AP_INTEROP_NAME_ACCOUNT   a script that adds an account to those the server's user has (Mastodon)
 //               AP_INTEROP_STEP_SECONDS   how long one step may wait (default 90)
