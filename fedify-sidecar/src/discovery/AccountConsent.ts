@@ -15,6 +15,7 @@
  * fetch the same profile again and a change of mind is seen within a day.
  */
 import { accountAddress } from "./AccountAddress.js";
+import { htmlToText } from "../utils/htmlToText.js";
 import { createHash } from "node:crypto";
 import { extractAtprotoTagsFromFacets, extractAtprotoTagsFromRecordTags, extractHashtagsFromActivityPubTags } from "../utils/hashtags.js";
 import {
@@ -117,13 +118,7 @@ export function sameOrigin(a: string, b: string): boolean {
 
 export function plainText(value: unknown, max = SUMMARY_MAX): string | null {
   if (typeof value !== "string") return null;
-  const text = value
-    .replace(/<br\s*\/?>/giu, " ")
-    .replace(/<\/p>/giu, " ")
-    .replace(/<[^>]*>/gu, "")
-    .replace(/&amp;/gu, "&").replace(/&lt;/gu, "<").replace(/&gt;/gu, ">").replace(/&quot;/gu, "\"").replace(/&#39;/gu, "'")
-    .replace(/\s+/gu, " ")
-    .trim();
+  const text = htmlToText(value).replace(/\s+/gu, " ").trim();
   return text ? text.slice(0, max) : null;
 }
 

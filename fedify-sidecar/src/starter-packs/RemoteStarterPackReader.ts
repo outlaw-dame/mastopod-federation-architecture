@@ -536,10 +536,13 @@ export class RemoteStarterPackReader {
     const verdicts = await mapLimit(candidates, AUTH_CONCURRENCY, async (candidate) =>
       candidate.authorization ? this.authorized(id, candidate.member, candidate.authorization) : 'ok');
     const members: RemotePackMember[] = [];
+    // People whose own server doesn't confirm them aren't in the pack, whatever its server counts.
+    let unconfirmed = readItems.filter((item) => item && idOf(item['featuredObject'])).length - candidates.length;
     candidates.forEach((candidate, index) => {
       const verdict = verdicts[index];
       if (verdict === 'ok') members.push({ id: candidate.member, ...(candidate.featuredAt ? { featuredAt: candidate.featuredAt } : {}) });
       else if (verdict === 'unknown') complete = false;
+      else unconfirmed += 1;
     });
 
     // A collection's name is plain text; its summary may be HTML (Mastodon renders summaries as HTML).
@@ -572,7 +575,7 @@ export class RemoteStarterPackReader {
         ...(createdAt ? { createdAt } : {}),
         ...(updatedAt ? { updatedAt } : {}),
         members,
-        memberCount: Math.max(totalItems, members.length),
+        memberCount: Math.max(totalItems - unconfirmed, members.length),
         feeds: [...new Set(feeds)].slice(0, MAX_PACK_FEEDS),
         complete,
       },
