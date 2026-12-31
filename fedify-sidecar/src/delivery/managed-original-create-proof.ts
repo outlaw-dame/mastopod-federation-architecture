@@ -103,13 +103,29 @@ export interface ManagedCreateProofEvidence extends ManagedCreateScope {
   originalDigest: string; normalizedDigest: string;
 }
 export type FetchManagedProofDocument = (uri: string) => Promise<RemoteJsonDocumentResult | null>;
+export interface ManagedCreateProofClassification {
+  grade: "exact-original-jcs" | "public-alias-compatibility-only";
+  evidence: ManagedCreateProofEvidence;
+}
+
+/** Fedify may authenticate the narrowly equivalent normalized Public map.
+ * Strict managed scope additionally requires Ed25519 over the original
+ * canonical JCS map itself. No normalization is applied before this test. */
+async function verifyExactJcsDocument(document: Json, proof: Json, publicKey: Uint8Array, signature: Uint8Array) {
+  if (stable(proof["@context"]) !== stable(document["@context"])) return false;
+  const { proofValue: _value, ...options } = proof;
+  void _value;
+  const key = await crypto.subtle.importKey("raw", new Uint8Array(publicKey), { name: "Ed25519" }, false, ["verify"]);
+  const hash = (value: Json) => createHash("sha256").update(stable(value)).digest();
+  return crypto.subtle.verify("Ed25519", key, new Uint8Array(signature), Buffer.concat([hash(options), hash(document)]));
+}
 
 /** No raw caller proof verdict is accepted. The supplied scope must eventually
  * come from the provider's exact current owner/root/parent decision. Testable
  * narrow helper only; does not admit, emit Add, persist or authorize delivery. */
-export async function verifyManagedOriginalCreate(input: {
+export async function classifyManagedOriginalCreateProof(input: {
   rawBody: string; normalizedBody: string; transportActorUri: string; scope: ManagedCreateScope;
-}, fetchFresh: FetchManagedProofDocument): Promise<ManagedCreateProofEvidence | null> {
+}, fetchFresh: FetchManagedProofDocument): Promise<ManagedCreateProofClassification | null> {
   try {
     const { scope, rawBody, normalizedBody, transportActorUri } = input;
     const owner = uri(scope.ownerUri), author = uri(scope.authorUri), root = uri(scope.rootUri),
@@ -179,7 +195,28 @@ export async function verifyManagedOriginalCreate(input: {
     if (!verified || verified.id?.href !== create.href || verified.actorId?.href !== author.href) return null;
     const { proof: _proof, ...document } = original;
     void _proof;
-    return { ...scope, verificationMethod: key.href, createDigest: digest(stable(document)),
-      proofDigest: digest(stable(proof)), originalDigest: digest(rawBody), normalizedDigest: digest(stable(normalized)) };
+    const publicBytes = base58btc.decode(keyDoc["publicKeyMultibase"] as string).subarray(2);
+    const exact = await verifyExactJcsDocument(document, proof, publicBytes, proofBytes);
+    // Diagnostic compatibility only: pinned Fedify's native serializer may
+    // emit aliases even when it signed both complete Public IRIs. Keep the
+    // actual signed digest distinct from the raw and projection hashes.
+    const { proof: _projectedProof, ...canonicalPublicDocument } = originalComparison;
+    void _projectedProof;
+    const aliasOnly = !exact && stable(document) !== stable(canonicalPublicDocument) &&
+      await verifyExactJcsDocument(canonicalPublicDocument, proof, publicBytes, proofBytes);
+    if (!exact && !aliasOnly) return null;
+    const signedDocument = exact ? document : canonicalPublicDocument;
+    return { grade: exact ? "exact-original-jcs" : "public-alias-compatibility-only",
+      evidence: { ...scope, verificationMethod: key.href, createDigest: digest(stable(signedDocument)),
+        proofDigest: digest(stable(proof)), originalDigest: digest(rawBody), normalizedDigest: digest(stable(normalized)) } };
   } catch { return null; }
+}
+
+/** Only exact original canonical JCS is eligible for the strict inactive
+ * managed path. Compatibility diagnostics are never admission evidence. */
+export async function verifyManagedOriginalCreate(input: {
+  rawBody: string; normalizedBody: string; transportActorUri: string; scope: ManagedCreateScope;
+}, fetchFresh: FetchManagedProofDocument): Promise<ManagedCreateProofEvidence | null> {
+  const classified = await classifyManagedOriginalCreateProof(input, fetchFresh);
+  return classified?.grade === "exact-original-jcs" ? classified.evidence : null;
 }

@@ -30,7 +30,7 @@ import { Create, Multikey, Note } from "@fedify/fedify/vocab";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import stable from "fast-json-stable-stringify";
 import { base58btc } from "multiformats/bases/base58";
-import { verifyManagedOriginalCreate } from "../../delivery/managed-original-create-proof.js";
+import { classifyManagedOriginalCreateProof, verifyManagedOriginalCreate } from "../../delivery/managed-original-create-proof.js";
 import { registerFedifyRoutes } from "../FedifyFastifyBridge.js";
 import { createFedifyAdapter, type VerifiedInboxDelivery } from "../FedifyFederationAdapter.js";
 
@@ -235,15 +235,35 @@ describe("Fedify shared inbox: only authenticated content is queued", () => {
     expect(delivery.status).toBeLessThan(300);
     expect(delivery.deliveries).toHaveLength(1);
     const forwarded = delivery.deliveries[0]!;
-    const input = { rawBody, normalizedBody: forwarded.body, transportActorUri: forwarded.verifiedActorUri, scope };
+    const compatibilityInput = { rawBody, normalizedBody: forwarded.body, transportActorUri: forwarded.verifiedActorUri, scope };
     const fresh = async (url: string) => url === ALICE
       ? { document: structuredClone(actor), resolvedUrl: url } : null;
     expect(original["to"]).toBe("as:Public");
     expect(JSON.parse(forwarded.body)["to"]).toBe(as + "#Public");
-    const evidence = await verifyManagedOriginalCreate(input, fresh);
-    expect(evidence).not.toBeNull();
     expect(await verifyObject(Create, original, { contextLoader: loader, documentLoader: loader })).not.toBeNull();
-    expect(evidence).toMatchObject({ ...scope, verificationMethod: ED_KEY });
+    const compatibility = await classifyManagedOriginalCreateProof(compatibilityInput, fresh);
+    expect(compatibility).toMatchObject({ grade: "public-alias-compatibility-only", evidence: { ...scope, verificationMethod: ED_KEY } });
+    expect(await verifyManagedOriginalCreate(compatibilityInput, fresh)).toBeNull();
+    const oneFieldOnly = JSON.stringify({ ...original, to: as + "#Public" });
+    expect(await classifyManagedOriginalCreateProof({ ...compatibilityInput, rawBody: oneFieldOnly }, fresh))
+      .toMatchObject({ grade: "public-alias-compatibility-only" });
+    expect(await verifyManagedOriginalCreate({ ...compatibilityInput, rawBody: oneFieldOnly }, fresh)).toBeNull();
+    const wrongAudience = JSON.stringify({ ...original, to: "https://wrong.example/private" });
+    expect(await classifyManagedOriginalCreateProof({ ...compatibilityInput, rawBody: wrongAudience }, fresh)).toBeNull();
+    // This is a distinct actual fixture delivery whose raw wire already has
+    // both full Public IRIs, not a reinterpretation of the earlier ingress.
+    const fullBody = forwarded.body;
+    const fullDelivery = await post(fullBody);
+    expect(fullDelivery.status).toBeLessThan(300);
+    expect(fullDelivery.deliveries).toHaveLength(1);
+    const fullForward = fullDelivery.deliveries[0]!;
+    const input = { rawBody: fullBody, normalizedBody: fullForward.body, transportActorUri: fullForward.verifiedActorUri, scope };
+    const classified = await classifyManagedOriginalCreateProof(input, fresh);
+    expect(classified).toMatchObject({ grade: "exact-original-jcs", evidence: { ...scope, verificationMethod: ED_KEY } });
+    const evidence = await verifyManagedOriginalCreate(input, fresh);
+    expect(evidence).toEqual(classified?.evidence);
+    expect(evidence?.createDigest).toEqual(compatibility?.evidence.createDigest);
+    expect(evidence?.originalDigest).not.toEqual(compatibility?.evidence.originalDigest);
     expect(await verifyManagedOriginalCreate(input, fresh)).toEqual(evidence); // same proof identity; no receipt/delivery
     expect(evidence?.createDigest).toMatch(/^[a-f0-9]{64}$/u);
     expect(await verifyManagedOriginalCreate({ ...input, transportActorUri: ownerUri }, fresh)).toBeNull();
@@ -274,6 +294,15 @@ describe("Fedify shared inbox: only authenticated content is queued", () => {
     const compactForward = compactDelivered.deliveries[0]!;
     expect(await verifyManagedOriginalCreate({ ...input, rawBody: compactBody,
       normalizedBody: compactForward.body, transportActorUri: compactForward.verifiedActorUri }, fresh)).not.toBeNull();
+    const exactAlias = { ...compact, to: "as:Public", object: { ...compact.object, to: "as:Public" } };
+    const aliasSignature = await webcrypto.subtle.sign("Ed25519", ed.privateKey, Buffer.concat([sha(options), sha(exactAlias)]));
+    const exactAliasBody = JSON.stringify({ ...exactAlias, proof: { ...options, proofValue: base58btc.encode(new Uint8Array(aliasSignature)) } });
+    const aliasDelivery = await post(exactAliasBody);
+    expect(aliasDelivery.status).toBeLessThan(300);
+    expect(aliasDelivery.deliveries).toHaveLength(1);
+    expect(await classifyManagedOriginalCreateProof({ ...input, rawBody: exactAliasBody,
+      normalizedBody: aliasDelivery.deliveries[0]!.body, transportActorUri: aliasDelivery.deliveries[0]!.verifiedActorUri }, fresh))
+      .toMatchObject({ grade: "exact-original-jcs" });
     expect(await verifyManagedOriginalCreate(input, async url => ({
       document: structuredClone(actor), resolvedUrl: url.replace("remote.example", "wrong.example"),
     }))).toBeNull();
@@ -294,7 +323,9 @@ describe("Fedify shared inbox: only authenticated content is queued", () => {
     const keyDocument = await new Multikey({ id: new URL(separateId), controller: new URL(ALICE), publicKey: ed.publicKey })
       .toJsonLd({ contextLoader: loader }) as Record<string, unknown>;
     const separateSigned = await signObject(typed, ed.privateKey, new URL(separateId), { contextLoader: loader, documentLoader: loader });
-    const separateBody = JSON.stringify(await separateSigned.toJsonLd({ contextLoader: loader }));
+    const separateWire = await separateSigned.toJsonLd({ contextLoader: loader }) as Record<string, unknown>;
+    const separateBody = JSON.stringify({ ...separateWire, to: as + "#Public",
+      object: { ...(separateWire["object"] as Record<string, unknown>), to: as + "#Public" } });
     const separateInput = { ...input, rawBody: separateBody, normalizedBody: separateBody };
     const actorWithReference = { ...actor, assertionMethod: [separateId] };
     const separateFresh = async (url: string) => url === ALICE

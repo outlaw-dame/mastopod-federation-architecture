@@ -14,7 +14,7 @@ import { createHash, createSign, generateKeyPairSync, type KeyObject } from "nod
 import Fastify, { type FastifyInstance } from "fastify";
 import { signRequest, signObject, generateCryptoKeyPair, preloadedContexts } from "@fedify/fedify";
 import { Create, Multikey } from "@fedify/fedify/vocab";
-import { verifyManagedOriginalCreate } from "../managed-original-create-proof.js";
+import { classifyManagedOriginalCreateProof, verifyManagedOriginalCreate } from "../managed-original-create-proof.js";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   TemporaryKeyFetchError,
@@ -168,18 +168,32 @@ describe("raw inbox ingress: verify before accepting", () => {
       object: { id: objectUri, type: "Note", attributedTo: SENDER, inReplyTo: rootUri, content: "synthetic reply", to: [as + "#Public"] } },
     { contextLoader: loader, documentLoader: loader });
     const signed = await signObject(create, ed.privateKey, new URL(edKeyId), { contextLoader: loader, documentLoader: loader });
-    const body = JSON.stringify(await signed.toJsonLd({ contextLoader: loader }));
+    const nativeWire = await signed.toJsonLd({ contextLoader: loader }) as Record<string, unknown>;
+    const aliasBody = JSON.stringify(nativeWire);
+    const fresh = async (url: string) => url === SENDER ? { resolvedUrl: url, document: structuredClone(actor) } : null;
+    expect(await classifyManagedOriginalCreateProof({ rawBody: aliasBody, normalizedBody: aliasBody,
+      transportActorUri: SENDER, scope }, fresh)).toMatchObject({ grade: "public-alias-compatibility-only" });
+    expect(await verifyManagedOriginalCreate({ rawBody: aliasBody, normalizedBody: aliasBody,
+      transportActorUri: SENDER, scope }, fresh)).toBeNull();
+    // Ordinary raw HTTP still queues the alias wire with valid transport.
+    expect((await post(cavageHeaders(aliasBody, senderKey.privateKey), aliasBody)).statusCode).toBe(202);
+    const aliasEnvelope = queue.enqueueInbound.mock.calls[0]![0] as InboundEnvelope;
+    expect(aliasEnvelope.body).toBe(aliasBody);
+    expect(await verifyManagedOriginalCreate({ rawBody: aliasEnvelope.body, normalizedBody: aliasEnvelope.body,
+      transportActorUri: aliasEnvelope.verification!.actorUri, scope }, fresh)).toBeNull();
+    // Actual raw HTTP sender transmits the already full-Public native map.
+    const body = JSON.stringify({ ...nativeWire, to: as + "#Public",
+      object: { ...(nativeWire["object"] as Record<string, unknown>), to: as + "#Public" } });
     expect((await post(cavageHeaders(body, senderKey.privateKey), body)).statusCode).toBe(202);
-    const envelope = queue.enqueueInbound.mock.calls[0]![0] as InboundEnvelope;
+    const envelope = queue.enqueueInbound.mock.calls[1]![0] as InboundEnvelope;
     expect(envelope.body).toBe(body);
     expect(envelope.verification?.actorUri).toBe(SENDER);
-    const fresh = async (url: string) => url === SENDER ? { resolvedUrl: url, document: structuredClone(actor) } : null;
     expect(await verifyManagedOriginalCreate({ rawBody: envelope.body, normalizedBody: JSON.stringify(JSON.parse(envelope.body)),
       transportActorUri: envelope.verification!.actorUri, scope }, fresh)).toMatchObject({ ...scope, verificationMethod: edKeyId });
     // An actual valid replacement HTTP signature alone is not author proof.
     const tampered = body.replace("synthetic reply", "modified reply");
     expect((await post(cavageHeaders(tampered, senderKey.privateKey), tampered)).statusCode).toBe(202);
-    const changed = queue.enqueueInbound.mock.calls[1]![0] as InboundEnvelope;
+    const changed = queue.enqueueInbound.mock.calls[2]![0] as InboundEnvelope;
     expect(changed.verification?.actorUri).toBe(SENDER);
     expect(await verifyManagedOriginalCreate({ rawBody: changed.body, normalizedBody: changed.body,
       transportActorUri: changed.verification!.actorUri, scope }, fresh)).toBeNull();
