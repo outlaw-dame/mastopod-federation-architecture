@@ -20,6 +20,11 @@ const digest = (value: string) => createHash("sha256").update(value).digest("hex
 const allowedContexts = new Set([AS, DI, "https://w3id.org/security/v1", "https://w3id.org/security/v2",
   "https://w3id.org/security/multikey/v1", "https://w3id.org/security/data-integrity/v1", "https://gotosocial.org/ns", "https://www.w3.org/ns/did/v1"]);
 const ref = (value: unknown) => typeof value === "string" ? value : record(value)?.["id"];
+function bareRef(value: unknown): unknown {
+  if (typeof value === "string") return value;
+  const object = record(value);
+  return object && Object.keys(object).length === 1 ? object["id"] : null;
+}
 function uri(value: unknown, fragment = false): URL | null {
   if (typeof value !== "string" || value.length > 2048) return null;
   try {
@@ -74,12 +79,14 @@ function safeKeyContext(value: unknown) {
     ? allowedContexts.has(context) : stable(context) === stable(assertionAlias));
 }
 function currentKeyRecord(key: Json, verificationMethod: string, author: string): boolean {
-  if (key["id"] !== verificationMethod || key["type"] !== "Multikey" || ref(key["controller"]) !== author ||
-      (key["owner"] !== undefined && ref(key["owner"]) !== author) ||
+  if (key["id"] !== verificationMethod || key["type"] !== "Multikey" || bareRef(key["controller"]) !== author ||
+      (key["owner"] !== undefined && bareRef(key["owner"]) !== author) ||
+      ["@id", "@type", "sec:controller", "sec:owner", "sec:publicKeyMultibase",
+        "https://w3id.org/security#controller", "https://w3id.org/security#owner", "https://w3id.org/security#publicKeyMultibase"].some(name => key[name] !== undefined) ||
       (key["@context"] !== undefined && !safeKeyContext(key["@context"])) ||
       ["secretKeyMultibase", "privateKeyPem", "privateKeyJwk"].some(name => key[name] !== undefined) ||
       ["revoked", "expires", "expiration"].some(name => key[name] !== undefined || key["sec:" + name] !== undefined ||
-        key["https://w3id.org/security#" + (name === "expires" ? "expiration" : name)] !== undefined)) return false;
+        key["https://w3id.org/security#" + name] !== undefined)) return false;
   const encoded = key["publicKeyMultibase"];
   if (typeof encoded !== "string" || encoded.length > 128) return false;
   try {
@@ -118,18 +125,18 @@ export async function verifyManagedOriginalCreate(input: {
     const pinnedContext = await (defaultContextFingerprint ??= new Create({}).toJsonLd().then(value => stable((value as Json)["@context"])));
     if (stable(contexts) !== stable([AS, DI]) && stable(contexts) !== pinnedContext) return null;
     if (!exactFields(original, ["@context", "id", "type", "actor", "context", "to", "object", "proof", "published", "updated"]) ||
-        original["type"] !== "Create" || original["id"] !== create.href || ref(original["actor"]) !== author.href ||
-        ref(original["context"]) !== history.href || !publicOnly(original) ||
+        original["type"] !== "Create" || original["id"] !== create.href || bareRef(original["actor"]) !== author.href ||
+        bareRef(original["context"]) !== history.href || !publicOnly(original) ||
         ["published", "updated"].some(name => original[name] !== undefined && typeof original[name] !== "string")) return null;
     const note = record(original["object"]), proof = record(original["proof"]);
     if (!note || !exactFields(note, ["id", "type", "attributedTo", "inReplyTo", "content", "to", "published", "updated", "summary", "name", "mediaType", "sensitive"]) ||
         typeof note["content"] !== "string" ||
         ["published", "updated", "summary", "name", "mediaType"].some(name => note[name] !== undefined && typeof note[name] !== "string") ||
         (note["sensitive"] !== undefined && typeof note["sensitive"] !== "boolean") || note["type"] !== "Note" || note["id"] !== object.href ||
-        ref(note["attributedTo"]) !== author.href || ref(note["inReplyTo"]) !== parent.href || !publicOnly(note) ||
+        bareRef(note["attributedTo"]) !== author.href || bareRef(note["inReplyTo"]) !== parent.href || !publicOnly(note) ||
         !proof || !exactFields(proof, ["@context", "type", "created", "cryptosuite", "proofPurpose", "proofValue", "verificationMethod"]) ||
         (proof["@context"] !== undefined && stable(proof["@context"]) !== stable(contexts)) || proof["type"] !== "DataIntegrityProof" || proof["cryptosuite"] !== "eddsa-jcs-2022" ||
-        proof["proofPurpose"] !== "assertionMethod" || typeof proof["proofValue"] !== "string" ||
+        proof["proofPurpose"] !== "assertionMethod" || typeof proof["proofValue"] !== "string" || proof["proofValue"].length > 128 ||
         typeof proof["created"] !== "string" || !Number.isFinite(Date.parse(proof["created"]))) return null;
     const proofBytes = base58btc.decode(proof["proofValue"]);
     if (proofBytes.length !== 64 || base58btc.encode(proofBytes) !== proof["proofValue"]) return null;
@@ -151,7 +158,8 @@ export async function verifyManagedOriginalCreate(input: {
       return doc;
     };
     const actor = await fetchExact(author.href);
-    if (actor["id"] !== author.href || actor["type"] !== "Person" || !safeKeyContext(actor["@context"])) return null;
+    if (actor["id"] !== author.href || actor["type"] !== "Person" || !safeKeyContext(actor["@context"]) ||
+      ["@id", "@type", "sec:assertionMethod", "https://w3id.org/security#assertionMethod"].some(name => actor[name] !== undefined)) return null;
     const assertions = Array.isArray(actor["assertionMethod"]) ? actor["assertionMethod"] : [actor["assertionMethod"]];
     const matches = assertions.filter(item => ref(item) === key.href);
     if (matches.length !== 1) return null;

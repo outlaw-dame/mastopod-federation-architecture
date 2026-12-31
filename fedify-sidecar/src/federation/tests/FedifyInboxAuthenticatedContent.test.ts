@@ -300,6 +300,22 @@ describe("Fedify shared inbox: only authenticated content is queued", () => {
     const separateFresh = async (url: string) => url === ALICE
       ? { document: actorWithReference, resolvedUrl: url } : url === separateId ? { document: keyDocument, resolvedUrl: url } : null;
     expect(await verifyManagedOriginalCreate(separateInput, separateFresh)).toMatchObject({ verificationMethod: separateId });
+    for (const conflicting of [
+      { "https://w3id.org/security#expires": "2030-01-01T00:00:00Z" },
+      { "https://w3id.org/security#expiration": "2030-01-01T00:00:00Z" },
+      { "https://w3id.org/security#controller": ownerUri },
+      { "@id": ownerUri },
+      { "sec:owner": ownerUri },
+    ]) {
+      expect(await verifyManagedOriginalCreate(separateInput, async url => url === ALICE
+        ? { document: actorWithReference, resolvedUrl: url } : url === separateId
+          ? { document: { ...keyDocument, ...conflicting }, resolvedUrl: url } : null)).toBeNull();
+    }
+    const smuggledReference = JSON.stringify({ ...original, actor: { id: ALICE, "@context": { id: "https://wrong.example/id" } } });
+    expect(await verifyManagedOriginalCreate({ ...input, rawBody: smuggledReference, normalizedBody: smuggledReference }, fresh)).toBeNull();
+    const duplicateActor = rawBody.slice(0, -1) + ',"actor":' + JSON.stringify(ALICE) + "}";
+    expect(await verifyManagedOriginalCreate({ ...input, rawBody: duplicateActor }, fresh)).toBeNull();
+
     expect(await verifyManagedOriginalCreate(separateInput, async url => url === ALICE
       ? { document: { ...actor, assertionMethod: [keyDocument] }, resolvedUrl: url } : url === separateId
         ? { document: { ...keyDocument, revoked: "2000-01-01T00:00:00Z" }, resolvedUrl: url } : null)).toBeNull();
