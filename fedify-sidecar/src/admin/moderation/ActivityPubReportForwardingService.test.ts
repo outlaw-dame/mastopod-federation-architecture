@@ -369,4 +369,49 @@ describe("ActivityPubReportForwardingService", () => {
     });
     expect(updated?.forwarding?.activityPub?.lastError).toContain("HTTP 410 Gone");
   });
+
+  it.each([
+    ["signs its question when the server shows accounts only to signed requests", true, "queued"],
+    ["gives up on such a server when it can't sign", false, "failed"],
+  ])("%s", async (_name, signs, status) => {
+    const target = "https://remote.example/users/bob";
+    const requestMock = makeRequestMock({
+      [target]: [{ statusCode: 401, body: "Request not signed" }, { body: { id: target, inbox: "https://remote.example/inbox" } }],
+    });
+    const signFetch = vi.fn(async () => (signs ? { date: "now", signature: "sig" } : null));
+    const queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("msg-1") };
+    const service = new ActivityPubReportForwardingService(
+      queue as any,
+      new InMemoryCaseStore([makeCase()]) as any,
+      { domain: "local.example", signFetch },
+      undefined,
+      requestMock as any,
+    );
+
+    expect(await service.handleCanonicalEvent(makeEvent() as any)).toMatchObject({ status });
+    expect(signFetch).toHaveBeenCalledWith(target);
+    const headers = requestMock.mock.calls.map((call) => (call as any[])[1].headers.signature);
+    expect(headers).toEqual(signs ? [undefined, "sig"] : [undefined]);
+  });
+
+  it.each([
+    [{ category: "child-safety", reason: "Look" }, "Child safety: Look"],
+    [{ category: "spam", reason: undefined }, "Spam"],
+    [{ category: "constructor", reason: undefined }, undefined],
+  ])("tells the other server's admins what it is about: %j", async (extra, content) => {
+    const target = "https://remote.example/users/bob";
+    const queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("msg-1") };
+    const service = new ActivityPubReportForwardingService(
+      queue as any,
+      new InMemoryCaseStore([makeCase(extra as any)]) as any,
+      { domain: "local.example" },
+      undefined,
+      makeRequestMock({ [target]: [{ body: { id: target, inbox: "https://remote.example/inbox" } }] }) as any,
+    );
+    await service.handleCanonicalEvent(makeEvent() as any);
+    const activity = JSON.parse(queue.enqueueOutboxIntent.mock.calls[0]![0].activity);
+    expect(activity.content).toBe(content);
+    // The reporter is never named to the other server.
+    expect(JSON.stringify(activity)).not.toContain("alice");
+  });
 });

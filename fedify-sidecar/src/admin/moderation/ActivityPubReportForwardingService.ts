@@ -105,6 +105,8 @@ interface ReportForwardingServiceConfig {
   fetchRetries?: number;
   fetchRetryBaseMs?: number;
   fetchRetryMaxMs?: number;
+  /** Signs a GET for a server that shows its accounts only to signed requests (authorized fetch). */
+  signFetch?: (url: string) => Promise<{ date: string; signature: string } | null>;
 }
 
 interface FetchActivityPubDocumentResult {
@@ -151,6 +153,7 @@ export class ActivityPubReportForwardingService {
   private readonly fetchRetries: number;
   private readonly fetchRetryBaseMs: number;
   private readonly fetchRetryMaxMs: number;
+  private readonly signFetch: ReportForwardingServiceConfig["signFetch"];
   private readonly requestImpl: typeof request;
   private readonly logger: ActivityPubReportForwardingLogger;
 
@@ -169,6 +172,7 @@ export class ActivityPubReportForwardingService {
     this.fetchRetries = Math.max(0, config.fetchRetries ?? DEFAULT_FETCH_RETRIES);
     this.fetchRetryBaseMs = Math.max(25, config.fetchRetryBaseMs ?? DEFAULT_FETCH_RETRY_BASE_MS);
     this.fetchRetryMaxMs = Math.max(this.fetchRetryBaseMs, config.fetchRetryMaxMs ?? DEFAULT_FETCH_RETRY_MAX_MS);
+    this.signFetch = config.signFetch;
     this.requestImpl = requestImpl;
     this.logger = logger ?? NOOP_LOGGER;
     this.domain = config.domain;
@@ -304,7 +308,7 @@ export class ActivityPubReportForwardingService {
         canonicalIntentId: event.canonicalIntentId,
         targetActorUri: resolvedSubject.targetActorUri,
       };
-      const flagContent = buildFlagContent(caseRecord.reason);
+      const flagContent = buildFlagContent(caseRecord);
       const activity = {
         "@context": "https://www.w3.org/ns/activitystreams",
         id: activityId,
@@ -390,7 +394,9 @@ export class ActivityPubReportForwardingService {
         };
       }
 
-      if (!forwardingError.retryable) {
+      // The other server's fault, even one that may pass: the report is marked failed, and the Pod asks again later.
+      // Throwing would hold every later report behind this one until that server answers.
+      if (error instanceof ActivityPubReportForwardingError) {
         await this.markFailed(caseRecord.id, {
           protocol: "activitypub",
           caseId,
@@ -556,6 +562,7 @@ export class ActivityPubReportForwardingService {
   private async fetchDocumentOnce(
     url: string,
     redirectCount: number,
+    signature: { date: string; signature: string } | null = null,
   ): Promise<FetchActivityPubDocumentResult> {
     let response: Dispatcher.ResponseData;
 
@@ -565,6 +572,7 @@ export class ActivityPubReportForwardingService {
         headers: {
           accept: ACCEPT_ACTIVITYPUB,
           "user-agent": this.userAgent,
+          ...(signature ?? {}),
         },
         headersTimeout: this.fetchTimeoutMs,
         bodyTimeout: this.fetchTimeoutMs,
@@ -609,6 +617,10 @@ export class ActivityPubReportForwardingService {
     }
 
     const bodyText = await response.body.text().catch(() => "");
+    if ((response.statusCode === 401 || response.statusCode === 403) && !signature && this.signFetch) {
+      const signed = await this.signFetch(url).catch(() => null);
+      if (signed) return this.fetchDocumentOnce(url, redirectCount, signed);
+    }
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw new ActivityPubReportForwardingError(
         `ActivityPub document fetch failed with HTTP ${response.statusCode}`,
@@ -856,11 +868,26 @@ function collectFlagObjectIds(
   return Array.from(ordered).slice(0, MAX_ACTIVITY_OBJECTS + 1);
 }
 
-function buildFlagContent(reason: string | undefined): string | undefined {
-  if (!reason) return undefined;
-  const trimmed = reason.trim();
-  if (!trimmed) return undefined;
-  return trimmed.slice(0, MAX_REASON_LENGTH);
+/** The words for what the reporter chose in an app. A Flag has no field for it, so the other server's admins read it. */
+const CATEGORY_WORDS: Readonly<Record<string, string>> = {
+  spam: "Spam",
+  scam: "Scam or fraud",
+  impersonation: "Impersonation",
+  harassment: "Harassment",
+  hate: "Hate",
+  "private-info": "Private information shared",
+  violence: "Violence or threats",
+  sexual: "Sexual content",
+  "intimate-images": "Intimate images shared without consent",
+  "child-safety": "Child safety",
+  "self-harm": "Self-harm or suicide",
+  illegal: "Illegal goods or activity",
+  copyright: "Copyright",
+};
+
+function buildFlagContent({ category, reason }: Pick<ModerationCase, "category" | "reason">): string | undefined {
+  const words = category && Object.hasOwn(CATEGORY_WORDS, category) ? CATEGORY_WORDS[category] : undefined;
+  return [words, reason?.trim()].filter(Boolean).join(": ").slice(0, MAX_REASON_LENGTH) || undefined;
 }
 
 function compactActivityPubForwardingState(
