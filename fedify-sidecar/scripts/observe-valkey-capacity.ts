@@ -23,9 +23,9 @@ function federationLanes(): Lane[] {
   for (const [label, env, dlqEnv, slug] of names) {
     const key = process.env[env] || "ap:queue:" + slug + ":v1";
     lanes.push({ label, key, kind: "work" }, { label: label + "_dlq", key: process.env[dlqEnv] || "ap:queue:dlq:" + slug + ":v1", kind: "dlq" });
-    if (label === "outbound") {
-      lanes.push({ label: "outbound_delayed", key: key + ":delayed:v1", kind: "retry" },
-        { label: "outbound_delayed_payload", key: key + ":delayed-payload:v1", kind: "payload" });
+    if (label === "outbound" || label === "outbox_intent") {
+      lanes.push({ label: label + "_delayed", key: key + ":delayed:v1", kind: "retry" },
+        { label: label + "_delayed_payload", key: key + ":delayed-payload:v1", kind: "payload" });
     }
   }
   return lanes;
