@@ -4,7 +4,10 @@
 import { performance } from 'node:perf_hooks';
 import { config } from '../src/config/config';
 import { initRedis, redis } from '../src/queue/redisClient';
-import { ackOwnedAndDelete, appendWithAdmission, ensureSingleWorkGroup, moveOwnedToDlq, promoteDueRetries } from '../src/queue/streamRetention';
+import { processMessage } from '../src/queue/secureWorker';
+import { fetchMediaResponseOnce } from '../src/utils/remoteFetchRetry';
+import { ackOwnedAndDelete, appendWithAdmission, ensureSingleWorkGroup, moveOwnedToDlq, promoteDueRetries,
+  claimPendingWithCleanup, pendingTerminalKey, readPendingTerminal, isStreamCapacityError } from '../src/queue/streamRetention';
 import { scheduleRetry } from '../src/queue/retryScheduler';
 
 const mode = process.argv[2];
@@ -19,19 +22,27 @@ const retry = prefix + ':retry-source';
 const retrySet = retry + ':retry';
 const dead = prefix + ':dead';
 const dlq = prefix + ':dlq';
+const terminal = prefix + ':terminal';
+const terminalDlq = terminal + ':dlq';
 const witnessKey = prefix + ':witness';
 const group = 'media';
 
 function assert(condition: unknown, label: string): asserts condition {
   if (!condition) throw Error('PROOF FAILED: ' + label);
 }
-interface Witness { pending: string; unread: string; retrySource: string; dueAt: number; deadSource: string; }
+interface Witness { pending: string; unread: string; retrySource: string; dueAt: number; deadSource: string; terminalSource: string; terminalMetadata: string; }
+async function capacityRefused(action: () => Promise<unknown>): Promise<boolean> {
+  try { await action(); return false; } catch (error) {
+    if (isStreamCapacityError(error)) return true;
+    throw error;
+  }
+}
 
 try {
   await initRedis();
   if (mode === 'prepare') {
     assert(await redis.exists(witnessKey) === 0, 'proof scope already exists');
-    for (const stream of [ready, retry, dead]) await ensureSingleWorkGroup(stream, group);
+    for (const stream of [ready, retry, dead, terminal]) await ensureSingleWorkGroup(stream, group);
     const pending = await appendWithAdmission(ready, { n: 'pending' }, 8);
     await redis.xReadGroup(group, 'lost-worker', [{ key: ready, id: '>' }], { COUNT: 1 });
     const unread = await appendWithAdmission(ready, { n: 'unread' }, 8);
@@ -42,13 +53,28 @@ try {
     const deadSource = await appendWithAdmission(dead, { n: 'dead' }, 8);
     await redis.xReadGroup(group, 'old', [{ key: dead, id: '>' }], { COUNT: 1 });
     assert(await moveOwnedToDlq(dead, group, 'old', deadSource, dlq, 8, { n: 'dead', originalId: deadSource }), 'DLQ preparation failed');
-    const witness: Witness = { pending, unread, retrySource, dueAt: parked.dueAtMs, deadSource };
+    const terminalSource = await appendWithAdmission(terminal, { n: 'origin-terminal' }, 8);
+    const first = (await redis.xReadGroup(group, 'old', [{ key: terminal, id: '>' }], { COUNT: 1 }))?.[0]?.messages[0];
+    assert(first?.id === terminalSource, 'terminal source not delivered');
+    await appendWithAdmission(terminalDlq, { n: 'full' }, 1);
+    let originCalls = 0;
+    const terminalObserved = Date.now();
+    assert(await capacityRefused(() => processMessage(terminal, group, 'old', first, async () => {
+      await fetchMediaResponseOnce(async () => {
+        originCalls++;
+        return { status: 429, headers: { get: () => '7200' } };
+      }, () => terminalObserved);
+    }, false, { stream: terminalDlq, capacity: 1 })), 'full DLQ did not retain terminal source');
+    const terminalMetadata = await readPendingTerminal(terminal, terminalSource);
+    assert(originCalls === 1 && terminalMetadata && JSON.parse(terminalMetadata).retryNotBeforeMs === String(terminalObserved + 7200000)
+      && (await redis.xPending(terminal, group)).pending === 1, 'terminal deadline not recorded before crash');
+    const witness: Witness = { pending, unread, retrySource, dueAt: parked.dueAtMs, deadSource, terminalSource, terminalMetadata };
     await redis.set(witnessKey, JSON.stringify(witness));
     const start = performance.now();
     const durable = await redis.sendCommand(['WAITAOF', '1', '0', '5000']);
     assert(Array.isArray(durable) && Number(durable[0]) === 1, 'durable prefix not confirmed');
     console.log(JSON.stringify({ phase: mode, confirmedLocalFsync: true, fsyncWaitMs: Math.round(performance.now() - start),
-      pending: 1, unread: 1, scheduled: 1, deadLetters: 1 }));
+      pending: 1, unread: 1, scheduled: 1, deadLetters: 1, terminalPending: 1, terminalOriginCalls: originCalls }));
   } else {
     const saved = await redis.get(witnessKey);
     assert(saved, 'durable witness missing after restart');
@@ -78,7 +104,32 @@ try {
     assert(await redis.xLen(ready) === 0 && await redis.xLen(retry) === 0 && await redis.zCard(retrySet) === 0 &&
       (await redis.xPending(ready, group)).pending === 0 && (await redis.xPending(retry, group)).pending === 0,
       'unexpected residual work');
-    console.log(JSON.stringify({ phase: mode, recoveredExact: 4, duplicateTransitions: 0, remainingPending: 0,
+    assert(await readPendingTerminal(terminal, witness.terminalSource) === witness.terminalMetadata &&
+      (await redis.xPending(terminal, group)).pending === 1 && await redis.xLen(terminalDlq) === 1,
+      'terminal marker or full DLQ not recovered exactly');
+    const terminalClaim = await claimPendingWithCleanup(terminal, group, 'new-worker', 0, '0-0', 1);
+    const terminalEntry = terminalClaim.messages[0];
+    assert(terminalEntry?.id === witness.terminalSource && terminalEntry.message.n === 'origin-terminal', 'terminal source not recovered');
+    const destination = { stream: terminalDlq, capacity: 1 };
+    let recontacted = 0;
+    const mustNotFetch = async (): Promise<void> => { recontacted++; throw Error('terminal origin recontact'); };
+    assert(await capacityRefused(() => processMessage(terminal, group, 'new-worker', terminalEntry, mustNotFetch, true, destination)),
+      'recovered full DLQ did not backpressure');
+    assert(recontacted === 0 && await readPendingTerminal(terminal, witness.terminalSource) === witness.terminalMetadata &&
+      await ackOwnedAndDelete(terminal, group, 'old', [witness.terminalSource]) === 0, 'post-crash reclaim contacted origin or rewrote deadline');
+    await redis.del(terminalDlq); // Isolated fixture capacity recovery.
+    await processMessage(terminal, group, 'new-worker', terminalEntry, mustNotFetch, true, destination);
+    const terminalOutcome = await redis.xRange(terminalDlq, '-', '+');
+    const expectedTerminal = JSON.parse(witness.terminalMetadata) as Record<string, string>;
+    const terminalMessage = terminalOutcome[0]?.message;
+    assert(recontacted === 0 && terminalOutcome.length === 1 && terminalMessage?.messageId === witness.terminalSource &&
+      terminalMessage.retryNotBeforeMs === expectedTerminal.retryNotBeforeMs && terminalMessage.failedAt === expectedTerminal.failedAt &&
+      terminalMessage.errorCode === expectedTerminal.errorCode && JSON.parse(terminalMessage.payload).n === 'origin-terminal' &&
+      (await redis.xPending(terminal, group)).pending === 0 && await redis.xLen(terminal) === 0 &&
+      await redis.hLen(pendingTerminalKey(terminal)) === 0, 'recovered terminal did not converge to one exact DLQ entry');
+    assert(!await moveOwnedToDlq(terminal, group, 'new-worker', witness.terminalSource, terminalDlq, 1,
+      { n: 'duplicate' }, witness.terminalMetadata), 'replayed terminal transition duplicated');
+    console.log(JSON.stringify({ phase: mode, recoveredExact: 5, terminalRecontacted: recontacted, terminalMetadataRemaining: 0, duplicateTransitions: 0, remainingPending: 0,
       staleAckRefused: true, confirmedPrefixOnly: true, everysecUnfsyncedLossNotExcluded: true }));
   }
 } finally {
