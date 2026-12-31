@@ -299,6 +299,7 @@ while [ "${attempt}" -le "${ATTEMPTS}" ]; do
   fi
   attempt=$((attempt + 1))
 done
+# Says which half is missing: the follow at the nomadic account, or its approval at the Pod.
 if [ "${TARGET}" = mitra ]; then query_count >&2 || true; fi
 
 if [ "${query_failures}" -eq "${ATTEMPTS}" ]; then

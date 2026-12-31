@@ -1,5 +1,5 @@
 # Mitra as the gateway of a nomadic account (FEP-ef61). The account itself lives in Minimitra on the host, which holds
-# its key (scripts/register-nomadic-account.sh). The database is on a network of its own, and thrown away.
+# its key (scripts/register-nomadic-account.sh). The database is reachable only inside this test, and thrown away.
 services:
   mitra-db:
     image: postgres:16-alpine
