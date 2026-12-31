@@ -9,10 +9,19 @@ async function json(path, init) {
   if (!response.ok) throw new Error(`${path}: ${response.status} ${(await response.text()).slice(0, 300)}`);
   return response.json();
 }
-const { access_token: token } = await json("/oauth/token", {
-  method: "POST",
-  headers: { "content-type": "application/json" },
-  body: JSON.stringify({ grant_type: "password", username, password: readFileSync(passwordFile, "utf8") }),
+const post = (path, body) =>
+  json(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+
+const redirect = "urn:ietf:wg:oauth:2.0:oob";
+const app = await post("/api/v1/apps", { client_name: "interop", redirect_uris: redirect, scopes: "read write" });
+const { access_token: token } = await post("/oauth/token", {
+  grant_type: "password",
+  client_id: app.client_id,
+  client_secret: app.client_secret,
+  redirect_uri: redirect,
+  scope: "read write",
+  username,
+  password: readFileSync(passwordFile, "utf8"),
 });
 const headers = { authorization: `Bearer ${token}` };
 const me = await json("/api/v1/accounts/verify_credentials", { headers });
