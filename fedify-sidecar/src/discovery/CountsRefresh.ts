@@ -14,7 +14,7 @@ import type { BridgedCopyStore } from "../search/aliases/BridgedCopyStore.js";
 import type { BridgedReactions } from "./BridgedReactions.js";
 import { isTombstone } from "../federation/conversation-backfill/ConversationBackfillService.js";
 import { type ApReader, httpsUrl, record, sameOrigin } from "./AccountConsent.js";
-import { readOriginPost } from "./OriginCounts.js";
+import { originCollection, readOriginPost } from "./OriginCounts.js";
 
 export const MAX_COUNTS_ASKED = 50;
 const MAX_READING = 6;
@@ -55,6 +55,7 @@ export async function readPodCounts(ap: ApReader, uri: string): Promise<CountedP
 /** Any other post: only what its server says, since one that gives no number may still have likes. Null when it says nothing. */
 export async function readStatedCounts(ap: ApReader, uri: string, onGone?: () => Promise<void>): Promise<CountedPost | null> {
   const fetched = await ap.fetch({ url: uri, bypassCache: true });
+  if (fetched.ok && !sameOrigin(fetched.finalUrl, uri)) return null;
   if (fetched.ok ? isTombstone(fetched.body, uri) : fetched.reason === "remote-status" && fetched.status === 410) {
     await onGone?.();
     return null;
@@ -69,7 +70,7 @@ export async function readStatedCounts(ap: ApReader, uri: string, onGone?: () =>
     const url = httpsUrl(collection ? collection["id"] : post[name]);
     if (!url || !sameOrigin(url, uri)) return undefined;
     const answer = await ap.fetch({ url, bypassCache: true });
-    return answer.ok ? stated(record(answer.body)) : undefined;
+    return stated(originCollection(answer, url, uri));
   };
   // Only a sound total counts: the items listed may be one page of many.
   const stated = (collection: Record<string, unknown> | null): number | undefined => readOriginEngagementCounts({ likes: collection })?.likeCount;
